@@ -380,6 +380,8 @@ async def control(db, w, c: Command, key, *, message=None, now=None):
     if act in {"approve", "decline", "stop_child"}:
         if not target or target.runner in {"self", "delivery"}:
             raise Conflict("委派不存在")
+        if act == "approve":
+            ensure(not w.progress.get("external_blocked"), "已撤回外送")
         if act == "stop_child":
             interrupt(target)
         else:

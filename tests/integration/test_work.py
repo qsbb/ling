@@ -461,3 +461,38 @@ async def test_single_shared_budget_and_agent_off(logged_in):
     await advance(env.settings, off)
     assert "delegate" not in off.inputs[0]["动作"]
     assert not await children.advance(env.settings, off)
+
+
+@pytest.mark.parametrize("withdraw", [True, False])
+async def test_bound_external_ticket(logged_in, monkeypatch, withdraw):
+    from ling.kernel.work import children
+    from tests.unit.test_agent_runners import install
+
+    install(monkeypatch, "codex", "completed")
+    env = logged_in
+    await configure(env, runners=["codex"])
+    wid = (await post(env, dict(objective="sample", material="未授权原文")))["id"]
+    await advance(env.settings, Model(dict(action="write", text="摘录")))
+    ref = (await get(env, wid))["latest"]
+    await advance(
+        env.settings, Model(dict(action="delegate", runner="codex", ref=ref, text="sample"))
+    )
+    item = await get(env, wid)
+    child = next(a for a in item["attempts"] if a["runner"] == "codex")
+    assert child["proposal"]["input"] == "摘录" and "未授权原文" not in str(child)
+    assert not await children.advance(env.settings, Model())
+    await command(env, wid, "approve", target=child["id"])
+    if withdraw:
+        await command(env, wid, "withdraw")
+    assert await children.advance(env.settings, Model()) is not withdraw
+    latest = await get(env, wid)
+    outcome = next(a for a in latest["attempts"] if a["runner"] == "codex")
+    assert outcome["state"] == ("cancelled" if withdraw else "returned")
+    assert latest["state"] == "ready"
+    if not withdraw:
+        assert outcome["receipt"]["report"] == "report"
+        assert outcome["receipt"]["native"] == "completed"
+        await command(env, wid, "withdraw")
+    m = Model(dict(action="write", text="独立完成"))
+    await advance(env.settings, m)
+    assert "report" not in str(m.inputs) and "codex" not in m.inputs[0]["可用助手"]

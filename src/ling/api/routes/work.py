@@ -6,11 +6,13 @@ from sqlalchemy import or_, select
 from ling.api.deps import DbSession, SettingsDep
 from ling.api.errors import LingError, not_found
 from ling.api.guards import OwnerAuth, OwnerWrite
+from ling.capabilities import agent_runners
 from ling.contracts.v1 import ErrorCode
 from ling.domains.agenda.timeline import resolve_plan_timezone
 from ling.domains.work import service
 from ling.domains.work.contracts import Command, Options, Request
 from ling.infra.models import WorkEvent, WorkPolicy, WorkRow
+from ling.kernel.work import external
 
 
 def no_cache(response: Response):
@@ -113,8 +115,13 @@ async def detail(wid: str, db: DbSession, auth: OwnerAuth, settings: SettingsDep
                 state=a.state,
                 revision=a.revision,
                 expires_at=a.expires_at,
-                receipt=a.receipt,
-                proposal=a.package if a.state == "approval" else None,
+                receipt=a.receipt
+                if a.runner in {"self", "delivery", "internal"}
+                or await external.authorized(db, w, a)
+                else {},
+                proposal=a.package
+                if a.state == "approval" and await external.authorized(db, w, a)
+                else None,
             )
             for a in await service.attempts(db, w)
         ],
@@ -173,7 +180,23 @@ async def change(
 @router.get("/agent-runners")
 async def options(db: DbSession, auth: OwnerAuth, settings: SettingsDep):
     revision, saved = await service.policy(db, settings.actor_id)
-    return dict(revision=revision, options=saved)
+    bindings = {}
+    for name in ["codex", "dsh", "pi"]:
+        spec = agent_runners.binding(name)
+        if spec:
+            bindings[name] = {
+                "image": spec.image,
+                "provider": spec.provider,
+                "model": spec.model,
+                "network": spec.network,
+                "protocol": agent_runners.protocol(name, spec),
+            }
+    return dict(revision=revision, options=saved, bindings=bindings)
+
+
+@router.post("/agent-runners/{name}/probe")
+async def probe(name: str, auth: OwnerWrite):
+    return await agent_runners.probe(name)
 
 
 @router.put("/agent-runners")

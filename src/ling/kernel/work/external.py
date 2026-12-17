@@ -1,0 +1,135 @@
+"""Execution tickets are bound to one export manifest and one host configuration."""
+
+import asyncio
+from contextlib import suppress
+
+from ling.capabilities import agent_runners
+from ling.domains.awareness.service import AwarenessService
+from ling.domains.work.service import artifact, current, digest, policy, record
+from ling.infra.db import session_scope
+from ling.infra.models import Window, WorkAttempt, WorkRow, utcnow
+from ling.kernel.tool_scope import external_allowed
+from ling.ports.agent import AgentRequest
+
+
+async def scope(db, w):
+    if w.progress.get("external_blocked"):
+        return None
+    if not w.window_id:
+        return {}
+    win = await db.get(Window, w.window_id)
+    if win is None:
+        return None
+    privacy = await AwarenessService(db).policy(w.subject_id)
+    if not await external_allowed(
+        db,
+        actor=w.actor_id,
+        subject=w.subject_id,
+        window_id=w.window_id,
+        revision=win.external_tools_revision,
+        privacy_revision=privacy.revision,
+    ):
+        return None
+    return {"window": win.external_tools_revision, "privacy": privacy.revision}
+
+
+async def ticket(db, w, name):
+    spec = agent_runners.binding(name)
+    origin = await scope(db, w)
+    if spec is None or origin is None:
+        return None
+    return {
+        "destination": spec.provider,
+        "model": spec.model,
+        "network": spec.network,
+        "binding": digest(spec.model_dump(mode="json")),
+        "origin": origin,
+        "protocol": agent_runners.protocol(name, spec),
+    }
+
+
+async def authorized(db, w, a):
+    if a.runner == "internal":
+        return True
+    proof = await ticket(db, w, a.runner)
+    if (
+        not proof
+        or a.package.get("ticket") != proof
+        or a.package.get("base") != digest(a.package.get("input"))
+    ):
+        return False
+    rev, opt = await policy(db, w.actor_id)
+    if rev != a.package.get("policy") or not opt.enabled or a.runner not in opt.runners:
+        return False
+    if a.package["ref"]:
+        ev = await artifact(db, w, a.package["ref"])
+        if not ev or ev.data["digest"] != a.package["base"]:
+            return False
+    return await current(db, w)
+
+
+async def perform(settings, wid, attempt, *, clock=utcnow):
+    from ling.kernel.work.children import valid, wake
+
+    async def permitted():
+        async with session_scope() as db:
+            w = await db.get(WorkRow, wid)
+            a = await db.get(WorkAttempt, attempt.id)
+            return a.state == "active" and await valid(db, w, a, settings, clock())
+
+    async def log(kind, sid, turn):
+        async with session_scope() as db:
+            w = await db.get(WorkRow, wid, with_for_update=True)
+            a = await db.get(WorkAttempt, attempt.id)
+            if w.state == "forgotten":
+                return
+            # Opaque native IDs only, never tool transcripts or reasoning.
+            a.receipt = {**a.receipt, "session": sid[:160], "turn": turn[:160], "native": kind}
+            record(db, w, "native", {"target": attempt.id, "state": kind})
+
+    state = "discarded"
+    result = {}
+    spec = agent_runners.binding(attempt.runner)
+    if spec and await permitted():
+        task = asyncio.create_task(
+            agent_runners.execute(
+                attempt.runner,
+                spec,
+                log,
+                AgentRequest(attempt.id, attempt.package["task"], attempt.package["input"]),
+            )
+        )
+        try:
+            while not task.done():
+                if not await permitted():
+                    task.cancel()
+                    break
+                await asyncio.wait({task}, timeout=1)
+            if not task.cancelled():
+                result = await task
+                state = "returned"
+        except asyncio.CancelledError:
+            if not task.cancelled() or asyncio.current_task().cancelling():
+                raise
+        except Exception:
+            state = "unknown"
+        finally:
+            if not task.done():
+                task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await task
+    async with session_scope() as db:
+        w = await db.get(WorkRow, wid, with_for_update=True)
+        a = await db.get(WorkAttempt, attempt.id)
+        now = clock()
+        if w.state == "forgotten":
+            a.state = "discarded"
+            return
+        if a.state != "active" or not await valid(db, w, a, settings, now):
+            a.state = "stop_unconfirmed" if state == "unknown" else "discarded"
+        elif state == "returned":
+            a.state = state
+            a.receipt = {**a.receipt, **result, "digest": digest(result["report"])}
+        else:
+            a.state = "failed" if a.receipt.get("native") in {"interrupted", "failed"} else state
+        wake(db, w, a, now)

@@ -24,6 +24,7 @@ from ling.infra.security import new_id
 from ling.kernel.behavior import request_behavior
 from ling.kernel.private_practice import emergency_stopped
 from ling.kernel.solitude import config
+from ling.kernel.work import external
 
 logger = logging.getLogger(__name__)
 LIMIT = 4
@@ -34,7 +35,11 @@ return 用 text 交回报告或作品并区分观察、假设和缺口。不能�
 
 async def available(db, w):
     _, opt = await policy(db, w.actor_id)
-    return ["internal"] if opt.internal else []
+    names = ["internal"] if opt.internal else []
+    for name in opt.runners:
+        if await external.ticket(db, w, name):
+            names.append(name)
+    return names
 
 
 async def context(db, w):
@@ -44,7 +49,7 @@ async def context(db, w):
         if a.runner in {"self", "delivery"} or a.revision != w.revision or a.epoch != w.epoch:
             continue
         info = {"id": a.id, "step": a.package.get("step"), "runner": a.runner, "state": a.state}
-        if a.state in {"question", "returned", "accepted"}:
+        if a.state in {"question", "returned", "accepted"} and await external.authorized(db, w, a):
             info["报告（待自行核对）"] = a.receipt.get("report", "")[:4000]
             info["digest"] = a.receipt.get("digest")
         result.append(info)
@@ -69,6 +74,10 @@ async def manage(db, w, d, now):
             "calls": 0,
             "plan": digest(w.progress.get("plan")),
         }
+        if d.runner != "internal":
+            ticket = await external.ticket(db, w, d.runner)
+            ensure(ticket)
+            package["ticket"] = ticket
         peers = [
             a
             for a in await attempts(db, w)
@@ -93,7 +102,7 @@ async def manage(db, w, d, now):
             revision=w.revision,
             runner=d.runner,
             package=package,
-            state="prepared",
+            state="prepared" if d.runner == "internal" else "approval",
             expires_at=now + timedelta(minutes=30),
         )
         db.add(child)
@@ -129,6 +138,7 @@ async def manage(db, w, d, now):
     else:
         ensure(a.state == "returned" and d.accept is not None and d.note.strip())
         if d.accept:
+            ensure(await external.authorized(db, w, a))
             ensure(digest(a.receipt["report"]) == a.receipt["digest"])
             ensure(a.package["plan"] == digest(w.progress.get("plan")), "原计划已变动")
             if a.package["ref"]:
@@ -156,6 +166,7 @@ async def valid(db, w, a, settings, now):
         and opt.enabled
         and rev == a.package.get("policy")
         and a.runner in await available(db, w)
+        and await external.authorized(db, w, a)
         and await current(db, w)
     )
 
@@ -231,6 +242,9 @@ async def advance(settings, router, *, clock=utcnow):
     if not claimed:
         return False
     wid, attempt, cfg = claimed
+    if attempt.runner != "internal":
+        await external.perform(settings, wid, attempt, clock=clock)
+        return True
     p = attempt.package
     view = {k: p[k] for k in ("task", "answer", "question", "observation") if k in p}
     view["remaining"] = LIMIT - p["calls"]
