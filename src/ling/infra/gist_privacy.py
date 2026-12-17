@@ -121,11 +121,15 @@ def available_batch(
 
 
 def not_folded(subject_id: str | None, retention_days: int) -> ColumnElement[bool]:
-    """Collapse only those events named by a currently readable revision or merge."""
-    from ling.infra.models import MemoryGist
+    """Honor the owner's decisions even when the temporary merge is no longer readable."""
+    from ling.infra.models import MemoryGist, MemoryGistDecision
 
     replacements = select(func.jsonb_array_elements_text(Batch.basis["folded"])).where(
         Batch.subject_id == subject_id if subject_id else true(), Batch.kind == "period",
         available_batch(retention_days=retention_days),
     ).correlate(None)
-    return MemoryGist.id.not_in(replacements)
+    retired = select(MemoryGistDecision.event_id).where(
+        MemoryGistDecision.subject_id == subject_id if subject_id else true(),
+        MemoryGistDecision.action == "retire",
+    ).correlate(None)
+    return and_(MemoryGist.id.not_in(replacements), MemoryGist.id.not_in(retired))

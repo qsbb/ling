@@ -20,7 +20,7 @@ class Decision(BaseModel):
     subject_id: str = Field(min_length=1, max_length=64)
     window_id: str = Field(min_length=1, max_length=64)
     through: int = Field(ge=1)
-    action: Literal["remove", "mute", "correct", "split"]
+    action: Literal["remove", "mute", "correct", "split", "retire", "ungroup"]
     sources: list[str] = Field(max_length=256)
     changed_at: AwareDatetime
 
@@ -28,8 +28,56 @@ class Decision(BaseModel):
 def blocked_for_rebuild(subject: str):
     return select(MemoryGistDecision.event_id).where(
         MemoryGistDecision.subject_id == subject, MemoryGistDecision.window_id == Message.window_id,
-        Message.id == any_(MemoryGistDecision.sources),
+        MemoryGistDecision.action != "ungroup", Message.id == any_(MemoryGistDecision.sources),
     ).correlate(Message).exists()
+
+
+def available_for_grouping():
+    """Do not offer rejected combinations again, including re-indexed originals."""
+    from sqlalchemy import Text, and_, cast, func, or_
+    from sqlalchemy.dialects.postgresql import ARRAY, JSONPATH
+
+    # The same words on a new occasion do not count as the same source. In the
+    # original batch a decision affects only the named event, not its siblings.
+    prior = MemoryGistDecision
+    support = func.jsonb_path_query_array(MemoryGist.evidence, cast("$.gist[*][*]", JSONPATH))
+    return ~select(prior.event_id).where(
+        prior.subject_id == MemoryGistBatch.subject_id, prior.window_id == MemoryGistBatch.window_id,
+        or_(
+            and_(prior.action == "retire", prior.event_id == MemoryGist.id),
+            and_(prior.action == "ungroup", or_(
+                prior.event_id == "group:" + MemoryGist.id,
+                and_(prior.batch_id != MemoryGistBatch.id, support.bool_op("?|")(cast(prior.sources, ARRAY(Text)))),
+            )),
+        ),
+    ).correlate(MemoryGist, MemoryGistBatch).exists()
+
+
+async def _remember_members(db: AsyncSession, event: MemoryGist, batch: MemoryGistBatch) -> None:
+    """Save the owner's choice independently of the temporary aggregate."""
+    from ling.domains.memory.gist_library import references
+
+    replacement = event.evidence.get("relationship") in {"merge", "update"}
+    basis = batch.basis or {}
+    ids = event.evidence.get("events") or basis.get("folded" if replacement else "members", [])
+    parents = basis.get("parents", {})
+    rows = await db.execute(select(MemoryGist, MemoryGistBatch).join(MemoryGistBatch).where(
+        MemoryGist.id.in_(ids), MemoryGistBatch.id.in_(parents), MemoryGistBatch.kind.in_(("history", "live")),
+        MemoryGistBatch.subject_id == batch.subject_id, MemoryGistBatch.window_id == batch.window_id,
+    ))
+    members = list(rows)
+    if not ids or len(members) != len(set(ids)) or any(parents.get(b.id) != b.version for _, b in members):
+        raise ValueError("invalid_period_members")
+    for member, parent in members:
+        # Publishing a replacement already incremented the parent revision.
+        # Replaying a pre-merge backup must retire that older revision. A
+        # rejected impression only prevents regrouping, leaving events usable.
+        await _store(db, Decision(
+            event_id=member.id if replacement else "group:" + member.id, batch_id=parent.id,
+            subject_id=parent.subject_id, window_id=parent.window_id,
+            through=max(1, parent.version - 1) if replacement else parent.version,
+            action="retire" if replacement else "ungroup", sources=references(member), changed_at=utcnow(),
+        ))
 
 
 async def remember_decision(
@@ -37,6 +85,8 @@ async def remember_decision(
 ) -> None:
     if action not in {"mute", "remove", "correct", "split"}:
         return
+    if batch.kind == "period":
+        await _remember_members(db, event, batch)
     await _store(db, Decision.model_validate({
         "event_id": event.id, "batch_id": batch.id, "subject_id": batch.subject_id, "window_id": batch.window_id,
         "through": batch.version, "action": action, "changed_at": utcnow(),
@@ -65,7 +115,7 @@ async def restore_decision(db: AsyncSession, marker: Decision) -> None:
     if prior and prior.through > marker.through:
         return
     await _store(db, marker)
-    if batch is None or batch.version > marker.through:
+    if marker.action == "ungroup" or batch is None or batch.version > marker.through:
         return
     await invalidate_periods(db, batch)
     if event:

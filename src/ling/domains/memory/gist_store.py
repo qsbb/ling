@@ -118,7 +118,7 @@ async def schedule(
 
     if await session.scalar(select(MemoryGistDecision.event_id).where(
         MemoryGistDecision.subject_id == subject_id, MemoryGistDecision.window_id == window.id,
-        MemoryGistDecision.sources.contains([source.id]),
+        MemoryGistDecision.action != "ungroup", MemoryGistDecision.sources.contains([source.id]),
     ).limit(1)):
         return None
     proof = await platform_proof(session, window, subject_id)

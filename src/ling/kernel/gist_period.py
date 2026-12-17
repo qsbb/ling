@@ -9,6 +9,7 @@ from pydantic import Field
 from sqlalchemy import delete, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from ling.domains.memory.gist_decisions import available_for_grouping
 from ling.domains.memory.gist_proposal import Shape, needs_compaction, validate_proposal
 from ling.domains.memory.gist_store import TOPIC, queue_period, withdraw_shares
 from ling.domains.memory.purge import claim_still_valid
@@ -87,7 +88,7 @@ async def _snapshot(db: AsyncSession, subject: str, window: str, days: int) -> d
     rows = await db.execute(select(Gist, Batch).join(Batch, Batch.id == Gist.batch_id).where(
         Batch.subject_id == subject, Batch.window_id == window,
         Batch.kind.in_(("live", "history")), Gist.muted.is_(False), Gist.id.not_in(assigned),
-        available_batch(retention_days=days),
+        available_for_grouping(), available_batch(retention_days=days),
     ).order_by(rank, Gist.mentioned_at, Gist.id).limit(PERIOD_LIMIT))
     items = sorted(rows.all(), key=lambda row: (row[0].mentioned_at, row[0].id))
     return {f"e{i}": (g, b) for i, (g, b) in enumerate(items)}
