@@ -1816,3 +1816,72 @@ for (const legacy of [true, false]) {
     expect(requests[2]).toMatchObject({ filename: '摘录.md', visibility: 'public', allow_work: true });
   }, TIMEOUT);
 }
+
+it('按实际工作进程显示探测状态，等待期间保留编辑中的设置', async ctx => {
+  if (skip(ctx)) return;
+  for (const width of [375, 1440]) {
+    const page = await openRoute('/extensions?tab=capabilities', { width, height: 830 }, 'extensions-page');
+    page.setDefaultTimeout(6500);
+    let stage = 0;
+    const submissions: unknown[] = [];
+    const pending = { id: 'job', state: 'queued', via: 'worker', available: false, requested_at: NOW };
+    const completed = { ...pending, state: 'done', available: true, checked_at: NOW, version: '0.3.0-rc.2', handshake: false };
+    const options = { enabled: true, internal: false, runners: [], budget: 32 };
+    const bindings = { dsh: { engine: 'podman', provider: 'fixture', model: 'test', protocol: 'headless', network: 'edge', image: 'registry.example.test/assistant@sha256:' + 'a'.repeat(64) } };
+    await page.route('**/v1/agent-runners**', async route => {
+      const req = route.request();
+      if (req.url().endsWith('/probe')) {
+        submissions.push(req.postDataJSON());
+        stage = 1;
+        return route.fulfill(json(pending));
+      }
+      if (req.method() === 'PUT') {
+        stage = 3;
+        return route.fulfill(json({ revision: 4, options: req.postDataJSON() }));
+      }
+      const probes = stage === 0 || stage === 3 ? {} : { dsh: completed };
+      if (stage === 1) stage = 2;
+      return route.fulfill(json({ revision: stage === 3 ? 4 : 3, options, bindings, binding_issues: { codex: 'invalid', pi: 'unbound' }, probes }));
+    });
+    await page.getByText('持续事项与助手', { exact: true }).click();
+    const form = page.locator('.work-settings');
+    expect(await form.getByLabel(/Codex · 配置无效/).isDisabled()).toBe(true);
+    expect(await form.getByLabel(/Pi Coding Agent · 未绑定/).isDisabled()).toBe(true);
+    const button = form.getByRole('button', { name: '探测连接' });
+    await form.getByLabel('允许内部助手').check();
+    await button.click();
+    await form.getByText(/等待工作进程/).waitFor();
+    expect(await button.isDisabled()).toBe(true);
+    await form.getByText(/仅版本/).waitFor();
+    expect(await form.textContent()).toContain('0.3.0-rc.2');
+    expect(await form.textContent()).not.toContain('握手成功');
+    expect(await form.getByLabel('允许内部助手').isChecked()).toBe(true);
+    expect(submissions).toEqual([{ via: 'worker', expected: 3 }]);
+    await form.getByText('运行限制', { exact: true }).click();
+    expect(await form.textContent()).toContain('/work/result.txt');
+    expect(await form.evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
+    await form.getByRole('button', { name: '保存设置' }).click();
+    await form.getByText('设置已保存').waitFor();
+    expect(await form.textContent()).not.toContain('0.3.0-rc.2');
+  }
+}, TIMEOUT);
+
+it('工作进程切换配置、缺运行时和缺凭据时不宣称可以执行', async ctx => {
+  if (skip(ctx)) return;
+  const page = await openRoute('/extensions?tab=capabilities', { width: 375, height: 850 }, 'extensions-page');
+  page.setDefaultTimeout(5000);
+  const spec = { provider: 'fixture', engine: 'docker', model: 'sample', protocol: 'dsh', network: 'none', image: 'example' };
+  const failed = { via: 'worker', available: false, state: 'failed', checked_at: NOW };
+  await page.route('**/v1/agent-runners**', route => route.fulfill(json({
+    revision: 4, options: { enabled: true, internal: false, runners: [], budget: 56 },
+    bindings: { dsh: spec, codex: { ...spec, protocol: 'codex' }, pi: { ...spec, protocol: 'pi' } },
+    probes: { dsh: { ...failed, reason: 'binding_changed' }, codex: { ...failed, reason: 'engine_missing' },
+      pi: { ...failed, reason: 'credentials_unavailable' } },
+  })));
+  await page.getByText('持续事项与助手', { exact: true }).click();
+  const form = page.locator('.work-settings');
+  await form.getByText(/工作进程与服务端的绑定不一致/).waitFor();
+  expect(await form.textContent()).toContain('找不到容器运行时');
+  expect(await form.textContent()).toContain('凭据文件不可用');
+  expect(await form.textContent()).not.toContain('握手成功');
+}, TIMEOUT);

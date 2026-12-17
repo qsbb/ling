@@ -1,25 +1,71 @@
 import { useEffect, useState } from 'react';
 import { explainError } from '../errors';
-import { work, type Runners } from '../work';
+import { work, type Probe, type Runners } from '../work';
 import '../work.css';
 
 const toolLabels = { http: 'HTTP 插件', mcp: 'MCP 工具', desktop: '记事本写入', video: '视频读取' };
 const runners = ['codex', 'dsh', 'pi'] as const;
 const titles = { codex: 'Codex', dsh: 'DeepSeek Harness', pi: 'Pi Coding Agent' };
 
+const failures: Record<string, string> = {
+  engine_missing: '找不到容器运行时，请检查工作进程的安装和权限',
+  credentials_unavailable: '凭据文件不可用，请检查工作进程的文件挂载',
+  binding_changed: '工作进程与服务端的绑定不一致，请核对配置',
+  unbound: '工作进程未绑定此助手',
+  invalid: '工作进程配置无效',
+  probe_failed: '探测未通过，请核对本地镜像和协议版本',
+};
+
+function pending(probe?: Probe) {
+  return probe?.state === 'queued' || probe?.state === 'running';
+}
+
+function observed(probe: Probe) {
+  if (probe.state === 'queued') return '正在等待工作进程';
+  if (probe.state === 'running') return '工作进程正在探测';
+  if (probe.state === 'expired') return '探测超时，请检查工作进程并重新探测';
+  const result = probe.available
+    ? probe.version + (probe.handshake ? ' · 握手成功' : ' · 仅版本')
+    : failures[probe.reason ?? ''] ?? '未能确认连接';
+  return [probe.via === 'worker' ? '工作进程' : '服务端', result,
+    probe.checked_at && new Date(probe.checked_at).toLocaleString()].filter(Boolean).join(' · ');
+}
+
 function Settings() {
   const [data, setData] = useState<Runners>();
   const [message, setMessage] = useState('');
   const [busy, setBusy] = useState(false);
-  const [probes, setProbes] = useState<Record<string, string>>({});
   const load = () => work.runners().then(setData).catch(e => setMessage(explainError(e).reason));
   useEffect(() => { void load(); }, []);
+  useEffect(() => {
+    if (!Object.values(data?.probes ?? {}).some(pending)) return;
+    let active = true;
+    const timer = setTimeout(async () => {
+      try {
+        const update = await work.runners();
+        if (!active) return;
+        if (data?.revision !== update.revision) {
+          setData(draft => draft && { ...draft, probes: {} });
+          setMessage('设置已更新，请重新读取');
+          return;
+        }
+        setData(draft => draft && { ...update, options: draft.options });
+      } catch (e) {
+        if (active) {
+          setData(draft => draft && { ...draft, probes: {} });
+          setMessage(explainError(e).reason);
+        }
+      }
+    }, 1200);
+    return () => { active = false; clearTimeout(timer); };
+  }, [data?.probes, data?.revision]);
   const probe = async (name: string) => {
+    if (!data) return;
+    setMessage('');
     setBusy(true);
     try {
-      const info = await work.probe(name);
-      const status = info.available ? info.version + (info.handshake ? ' · 握手成功' : ' · 仅版本') : '未连接，请检查运行环境';
-      setProbes(prev => ({ ...prev, [name]: status + ' · ' + new Date().toLocaleTimeString() }));
+      const info = await work.probe(name, data.revision);
+      setData(draft => draft && { ...draft, probes: { ...draft.probes, [name]: info } });
     } catch (e) { setMessage(explainError(e).reason); }
     finally { setBusy(false); }
   };
@@ -34,7 +80,7 @@ function Settings() {
     setBusy(true);
     try {
       const result = await work.save(options, data.revision);
-      setData({ ...data, ...result }); setMessage('设置已保存');
+      setData({ ...data, probes: {}, ...result }); setMessage('设置已保存');
     } catch (e) { setMessage(explainError(e).reason); }
     finally { setBusy(false); }
   };
@@ -57,15 +103,21 @@ function Settings() {
     {runners.map(name => {
       const spec = bindings[name];
       const selected = options.runners.includes(name);
+      const check = data.probes?.[name];
       return <div key={name} className="work-branch">
         <label><input type="checkbox" checked={selected} disabled={!spec && !selected}
           onChange={e => update({ runners: e.target.checked ? [...options.runners, name] : options.runners.filter(n => n !== name) })} />
-          {titles[name]}{!spec && ' · 未绑定'}</label>
+          {titles[name]}{!spec && (data.binding_issues?.[name] === 'invalid' ? ' · 配置无效' : ' · 未绑定')}</label>
         {spec && <>
           <p>{spec.provider} / {spec.model} · {spec.protocol} · 网络 {spec.network}</p>
-          <details><summary>隔离镜像</summary><small>{spec.image}</small></details>
-          <button className="button button--small" onClick={() => void probe(name)}>探测连接</button>
-          <small>{probes[name]}</small>
+          <details><summary>运行限制</summary>
+            <small>{spec.engine} {spec.image}</small>
+            <p>每次使用独立目录。只接收 /work/result.txt 或最终文字。探测时断网，不带凭据或任务资料，无法确认模型额度。</p>
+          </details>
+          <div className="work-actions">
+            <button className="button button--small" disabled={pending(check)} onClick={() => void probe(name)}>探测连接</button>
+            {check && <small role="status">{observed(check)}</small>}
+          </div>
         </>}
       </div>;
     })}

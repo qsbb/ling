@@ -80,10 +80,22 @@ export interface LinkedJob {
   state: string;
   at: string;
 }
+export interface Probe {
+  id?: string;
+  via?: 'worker' | 'api';
+  state?: 'queued' | 'running' | 'done' | 'failed' | 'expired';
+  available: boolean;
+  version?: string;
+  handshake?: boolean;
+  checked_at?: string;
+  reason?: string;
+}
 export interface Runners {
   revision: number;
   options: Options;
-  bindings: Record<string, { image: string; protocol: string; provider: string; model: string; network: string }>;
+  probes?: Record<string, Probe>;
+  binding_issues?: Record<string, string>;
+  bindings: Record<string, { engine?: string; image: string; protocol: string; provider: string; model: string; network: string }>;
 }
 
 const root = '/v1/work';
@@ -107,7 +119,7 @@ export const work = {
   runners: () => request<Runners>(runners),
   save: (data: Options, revision: number) =>
     request<Runners>(runners + '?expected=' + revision, { ...body(data), method: 'PUT' }),
-  probe: (name: string) => request<{ available: boolean; version?: string; handshake?: boolean }>(
-    runners + '/' + name + '/probe', body({}),
+  probe: (name: string, revision: number) => request<Probe>(
+    runners + '/' + name + '/probe', body({ via: 'worker', expected: revision }),
   ),
 };
