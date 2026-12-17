@@ -25,12 +25,13 @@ from ling.infra.db import session_scope
 from ling.infra.models import (
     ActivityRow,
     DesktopTaskRow,
+    IdempotencyKey,
     IntentRow,
     OutboxEvent,
     ScheduleSegmentRow,
     Window,
 )
-from ling.infra.security import SecretBox
+from ling.infra.security import SecretBox, new_id
 from ling.kernel import (
     action_choice,
     activity_creative,
@@ -267,11 +268,26 @@ async def _initiative_taken(session, actor, source):
     from ling.domains.work import service as work
     from ling.infra.models import WorkRow
 
-    return await session.scalar(select(IntentRow.id).where(
+    return await session.scalar(select(IdempotencyKey.id).where(
+        IdempotencyKey.scope == "life.initiative", IdempotencyKey.key == work.digest([actor, source]),
+    )) or await session.scalar(select(IntentRow.id).where(
         IntentRow.actor_id == actor, IntentRow.dedupe_key == f"initiative:{source}",
     )) or await session.scalar(select(WorkRow.id).where(
         WorkRow.actor_id == actor, WorkRow.request_key == work.digest([actor, None, None, ["life", source]]),
     ))
+
+
+async def _initiative_context(session, settings, cfg, revision, now):
+    from ling.kernel.work import boundaries
+
+    focus = await boundaries.attention(session, settings.actor_id, now)
+    permit = boundaries.permit(settings)
+    if focus is None or permit is None:
+        return None
+    return boundaries.priority_context(
+        policy=revision, config=cfg.revision, persona=(await boundaries.persona_view(session, cfg))[1],
+        focus=focus, permit=permit,
+    )
 
 
 async def consider(
@@ -306,7 +322,7 @@ async def consider(
         if enabled:
             from ling.domains.work.plan import life_view
 
-            initiatives = await life_view(session, settings.actor_id)
+            initiatives = await life_view(session, settings.actor_id, now)
             clues.update(initiatives)
         policy = await published_life_policy(session)
         presence = await PresenceService(session, actor_id=settings.actor_id, policy=policy).snapshot(now=now)
@@ -322,6 +338,7 @@ async def consider(
                 clues["可用能力"].append("保存作品新版本")
         cfg = await solitude.config(session, settings)
         menu = await solitude.menu(session, settings, cfg, activity_id=activity.id, now=now)
+        context = await _initiative_context(session, settings, cfg, work_revision, now) if enabled else None
         can_read = (router is not None and reflection_generation == menu.generation
                     and await solitude.may_offer(session, settings, cfg, now)
                     and await solitude.valid_lease(session, menu))
@@ -335,6 +352,8 @@ async def consider(
     motive += f"只返回 JSON，action 取 {actions}，选 act 时用 goal 写下一个具体目的。"
     if enabled:
         motive += "若想分几次继续自己的事，也可选 work，用 goal 给出目标。无需汇报。可用 goal_id 关联现有方向，或用 direction 留下新的长期方向。"
+        if context and any(item["可继续"] for item in initiatives["自己在做或做过的事"]):
+            motive += "也可选 resume_work，用 target 指定一件可继续的事的 id 优先做下一步，不必重复立项。"
     choice = await _decision(
         settings, router, motive, {"刚开始的时段": title, **clues},
         profile="life.action", timeout=MOTIVE_TIMEOUT_SECONDS, reflection_menu=menu,
@@ -342,7 +361,7 @@ async def consider(
     if enabled and choice.get("action") in ("reflect", "reread"):
         async with session_scope() as session:
             if ((await work.policy(session, settings.actor_id))[0] != work_revision
-                    or await life_view(session, settings.actor_id) != initiatives):
+                    or await life_view(session, settings.actor_id, now) != initiatives):
                 return
     if can_read and router is not None and choice.get("action") in ("reflect", "reread"):
         if choice["action"] == "reflect":
@@ -354,11 +373,15 @@ async def consider(
             await reconsider(settings, router, now=now, selected=menu)
         return
     goal = choice.get("goal")
-    if choice.get("action") == "rest":
-        diag.record("activity", "activity_decision", "skipped", stage="consider",
-                    code="chosen_rest", owner_only=True)
-        return
-    if choice.get("action") not in ({"act", "work"} if enabled else {"act"}) or not isinstance(goal, str) or not goal.strip():
+    if not isinstance(goal, str):
+        goal = ""
+    action = choice.get("action")
+    choosing = action == "resume_work" and enabled and context is not None and any(
+        item["可继续"] and item["id"] == choice.get("target") for item in initiatives["自己在做或做过的事"]
+    )
+    if action != "rest" and not choosing and (
+        action not in (("act", "work") if enabled else ("act",)) or not goal.strip()
+    ):
         diag.record("activity", "activity_decision", "degraded", stage="consider",
                     code="decision_unavailable", owner_only=True)
         logger.info("活动时段未取得有效决定")
@@ -368,7 +391,15 @@ async def consider(
         await work.serialize(session, "initiative:" + source_activity_id)
         if await _initiative_taken(session, settings.actor_id, source_activity_id):
             return
-        if menu.prior and not await solitude.same_menu(session, settings, await solitude.config(session, settings), menu):
+        await work.serialize(session, settings.actor_id)
+        cfg = await solitude.config(session, settings)
+        if (menu.prior or action in {"work", "resume_work"}) and not await solitude.same_menu(
+            session, settings, cfg, menu, writing=True,
+        ):
+            return
+        if action in {"resume_work", "work"} and (
+            context is None or context != await _initiative_context(session, settings, cfg, work_revision, now)
+        ):
             return
         if not await source_visibility(session, actor=settings.actor_id, ref=ref, window_id=None, subject_id=None, kind="act"):
             diag.record("activity", "activity_decision", "denied", stage="authorize",
@@ -377,8 +408,22 @@ async def consider(
         # Keep only the short handoff transaction locked, never the model call.
         if enabled and (
             (await work.policy(session, settings.actor_id))[0] != work_revision
-            or await life_view(session, settings.actor_id, lock=True) != initiatives
+            or await life_view(session, settings.actor_id, now, lock=True) != initiatives
         ):
+            return
+        if action == "rest" or choosing:
+            # A rest or a return to something existing creates neither intent nor new work.
+            # Keep only a deduplication key, even if the chosen draft is later forgotten.
+            if choosing:
+                from ling.infra.models import WorkRow
+
+                target = await session.get(WorkRow, choice["target"], with_for_update=True)
+                work.record(session, target, "priority", {"context": context})
+            else:
+                diag.record("activity", "activity_decision", "skipped", stage="consider",
+                            code="chosen_rest", owner_only=True)
+            session.add(IdempotencyKey(id=new_id("idem"), scope="life.initiative",
+                                       key=work.digest([settings.actor_id, source_activity_id])))
             return
         if choice["action"] == "work":
             from ling.domains.work.contracts import Request

@@ -270,7 +270,7 @@ async def wake_conditions(db, actor, now):
             record(db, w, "goal_changed")
 
 
-async def life_view(db, actor, *, lock=False):
+async def life_view(db, actor, now, *, lock=False):
     from ling.domains.work.service import current
 
     goal_query = (
@@ -292,7 +292,17 @@ async def life_view(db, actor, *, lock=False):
         work_query = work_query.with_for_update(read=True)
     goals = await db.scalars(goal_query)
     rows = await db.scalars(work_query)
+    own = []
+    for w in rows:
+        if await current(db, w):
+            own.append(
+                {
+                    **await life_summary(db, w),
+                    "version": w.cursor,
+                    "可继续": w.source["kind"] == "life" and await eligible(db, w, now),
+                }
+            )
     return {
         "长期方向": [{"id": g.id, "title": g.title} for g in goals],
-        "自己在做或做过的事": [await life_summary(db, w) for w in rows if await current(db, w)],
+        "自己在做或做过的事": own,
     }

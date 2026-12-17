@@ -12,9 +12,9 @@ from ling.kernel.independent_activity import _life_persona
 from ling.kernel.tool_view import EMERGENCY_STOP_FILENAME, EmergencyStopRegistry
 
 
-def permit(settings, w):
+def permit(settings, w=None):
     return EmergencyStopRegistry(settings.data_dir / EMERGENCY_STOP_FILENAME).permit(
-        w.window_id or "global"
+        w.window_id if w and w.window_id else "global"
     )
 
 
