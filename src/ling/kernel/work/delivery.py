@@ -51,6 +51,11 @@ def settle(db, w, a, state, now, **receipt):
     record(db, w, "delivery", {"state": state, "attempt": a.id})
     if w.state in {"delivering", "receipt"}:
         w.state = "completed" if state == "delivered" else "receipt"
+    if state == "delivered":
+        from ling.domains.work.plan import repeat
+
+        if repeat(w, now):
+            record(db, w, "next_cycle", {"due": w.wake_at.isoformat()})
 
 
 async def allowed(db, w, settings, now):

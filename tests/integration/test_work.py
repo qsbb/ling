@@ -276,3 +276,96 @@ async def test_platform_receipt(logged_in, endpoint, monkeypatch):
     assert len(peer.sent) == baseline + 1 and "末班车" in str(peer.sent[-1])
     assert state["delivery"]["operation"] and state["delivery"]["state"] in {"sent", "delivered"}
     assert (state["state"] == "completed") == (state["delivery"]["state"] == "delivered")
+
+
+async def test_graph_requires_verified_outputs_and_retains_independent_branches(logged_in):
+    env = logged_in
+    wid = (await post(env, dict(objective="汇总来源")))["id"]
+    nodes = [
+        {"name": "a", "task": "核对"},
+        {"name": "b", "task": "备选", "required": False},
+        {"name": "c", "task": "成稿", "any_of": ["a", "b"], "optional": ["b"]},
+    ]
+    model = Model(dict(action="plan", steps=nodes), dict(action="write", step="c", text="跳过证据"))
+    for _ in range(2):
+        assert await advance(env.settings, model)
+    state = await get(env, wid)
+    assert not state["latest"]
+    await command(env, wid, "resume")
+    model = Model(
+        dict(action="write", step="a", text="核对单"),
+        dict(action="plan", steps=[nodes[0], {**nodes[1], "task": "重查"}, nodes[2]]),
+        dict(action="write", step="c", text="正文"),
+    )
+    for _ in range(3):
+        assert await advance(env.settings, model)
+    assert set(model.inputs[-1]["已核验步骤"]) == {"a"}
+    state = await get(env, wid)
+    assert (await get(env, wid, "/artifacts/" + str(state["latest"])))["body"] == "正文"
+    bad = Model(dict(action="plan", steps=[{"name": "a", "task": "循环", "requires": ["a"]}]))
+    await advance(env.settings, bad)
+    assert (await get(env, wid))["plan"][2]["name"] == "c"
+
+
+async def test_knowledge_revision_and_conditional_wake(logged_in):
+    from ling.domains.goals.service import GoalsService
+    from ling.infra.models import GoalRow, KnowledgeItem
+    from tests.integration.test_tools_turn_wiring import _add_knowledge
+
+    env = logged_in
+    key = await _add_knowledge("蓝色站牌")
+    async with session_scope() as db:
+        g = await GoalsService(db, actor_id=env.settings.actor_id).create_goal(title="练习写作")
+    wid = (await post(env, dict(objective="站牌", goal_id=g.goal_id)))["id"]
+    m = Model(
+        dict(action="search", text="orchidcatalog"),
+        dict(action="write", text="旧资料"),
+        dict(action="wait", condition="goal_changed"),
+    )
+    for _ in range(3):
+        assert await advance(env.settings, m)
+    assert "蓝色站牌" in str(m.inputs[1]["上一步观察"])
+    assert not await advance(env.settings, m)
+    ref = (await get(env, wid))["latest"]
+    async with session_scope() as db:
+        (await db.get(KnowledgeItem, key)).claim = "红色站牌"
+        (await db.get(GoalRow, g.goal_id)).note = "改成诗"
+    await get(env, wid, "/artifacts/" + str(ref), 404)
+    another = Model(dict(action="search", text="orchidcatalog"), dict(action="ask", text="继续吗"))
+    for _ in range(2):
+        assert await advance(env.settings, another)
+    assert "改成诗" in str(another.inputs[0]) and "旧资料" not in str(another.inputs)
+    assert "红色站牌" in str(another.inputs[1]) and "蓝色站牌" not in str(another.inputs)
+    item = await get(env, wid)
+    await post(
+        env,
+        dict(action="answer", text="可以", target="other", expected=item["version"]),
+        path=f"/{wid}/commands",
+        code=409,
+    )
+    await command(env, wid, "answer", target=item["question_id"], text="可以")
+    assert (await get(env, wid))["state"] == "ready"
+
+
+async def test_recurrence_reconsiders_once_and_expires(logged_in):
+    env = logged_in
+    now = utcnow()
+    wid = (
+        await post(
+            env,
+            dict(
+                objective="周刊",
+                due=now.isoformat(),
+                interval_days=7,
+                deadline=(now + timedelta(days=10)).isoformat(),
+            ),
+        )
+    )["id"]
+    await advance(env.settings, Model(dict(action="write", text="本周")))
+    await advance(
+        env.settings, Model(dict(action="submit", ref=(await get(env, wid))["latest"], note="核对"))
+    )
+    assert not await advance(env.settings, Model())
+    assert (await get(env, wid))["revision"] == 2
+    assert not await advance(env.settings, Model(), clock=lambda: now + timedelta(days=11))
+    assert (await get(env, wid))["state"] == "expired"

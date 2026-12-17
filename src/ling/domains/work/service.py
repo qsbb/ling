@@ -144,6 +144,39 @@ async def current(db, w):
             )
             if not body or digest(body) != fp:
                 return False
+    return await knowledge_current(db, w)
+
+
+async def knowledge_current(db, w):
+    from ling.domains.knowledge.service import current_knowledge, knowledge_visible_to
+    from ling.infra.models import KnowledgeItem
+
+    refs = w.progress.get("knowledge", {})
+    if not refs:
+        return True
+    rows = await db.scalars(
+        select(KnowledgeItem).where(
+            KnowledgeItem.id.in_(refs), knowledge_visible_to(None), current_knowledge(utcnow())
+        )
+    )
+    return {
+        i.id: digest({"id": i.id, "title": i.topic[:120], "excerpt": i.claim[:500]}) for i in rows
+    } == refs
+
+
+async def refresh_sources(db, w, now):
+    if await knowledge_current(db, w):
+        return False
+    for a in await attempts(db, w):
+        interrupt(a)
+        a.package = {}
+        a.receipt = {}
+    w.revision += 1
+    w.epoch += 1
+    w.progress = {k: v for k, v in w.progress.items() if k in {"material", "external_blocked"}}
+    w.state = "ready"
+    w.wake_at = now
+    record(db, w, "sources_changed")
     return True
 
 

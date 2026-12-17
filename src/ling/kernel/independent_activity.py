@@ -296,6 +296,10 @@ async def consider(
 
         clues = await own_clues(session, settings.actor_id)
         enabled = (await work.policy(session, settings.actor_id))[1].enabled
+        if enabled:
+            from ling.domains.work.plan import life_view
+
+            clues.update(await life_view(session, settings.actor_id))
         policy = await published_life_policy(session)
         presence = await PresenceService(session, actor_id=settings.actor_id, policy=policy).snapshot(now=now)
         clues["当前状态"] = {"精力": presence.energy, "饱腹": presence.satiety}
@@ -322,7 +326,7 @@ async def consider(
     actions = "act、rest、reflect 或 reread" if can_read else "act 或 rest"
     motive += f"只返回 JSON，action 取 {actions}，选 act 时用 goal 写下一个具体目的。"
     if enabled:
-        motive += "若想分几次继续自己的事，也可选 work，用 goal 给出目标。无需汇报。"
+        motive += "若想分几次继续自己的事，也可选 work，用 goal 给出目标。无需汇报。可用 goal_id 关联现有方向，或用 direction 留下新的长期方向。"
     choice = await _decision(
         settings, router, motive, {"刚开始的时段": title, **clues},
         profile="life.action", timeout=MOTIVE_TIMEOUT_SECONDS, reflection_menu=menu,
@@ -358,8 +362,26 @@ async def consider(
             from ling.domains.work.contracts import Request
 
             if len(goal) <= 800:
-                await work.create(session, settings.actor_id, None, ["life", source_activity_id],
-                                  Request(objective=goal), segment=ref, now=now)
+                from ling.domains.goals.service import GoalsService
+                from ling.infra.models import WorkRow
+
+                await work.serialize(session, "initiative:" + source_activity_id)
+                key = ["life", source_activity_id]
+                if await session.scalar(select(WorkRow.id).where(
+                    WorkRow.request_key == work.digest([settings.actor_id, None, None, key])
+                )):
+                    return
+                direction = choice.get("direction")
+                goal_id = choice.get("goal_id")
+                if isinstance(direction, str) and direction.strip():
+                    item = await GoalsService(session, actor_id=settings.actor_id).create_goal(
+                        title=direction, horizon="long"
+                    )
+                    goal_id = item.goal_id
+                elif goal_id not in {g["id"] for g in clues["长期方向"]}:
+                    goal_id = None
+                await work.create(session, settings.actor_id, None, key,
+                                  Request(objective=goal, goal_id=goal_id), segment=ref, now=now)
             return
         await IntentService(session, actor_id=settings.actor_id).propose(
             source_kind="self",
