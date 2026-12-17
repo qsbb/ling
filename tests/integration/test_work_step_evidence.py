@@ -311,6 +311,10 @@ async def test_saved_branch_uses_the_evidence_available_when_written(logged_in, 
             w.progress = {**w.progress, "done": done, "evidence_inputs": inputs}
     assert (await get(e, wid))["sources_changed"]
     await command(e, wid, "refresh")
+    # Retaining a sound draft never carries consent over to a new revision.
+    assert (await get(e, wid))["delivery"]["state"] == "permission"
+    assert not await delivery.dispatch(e.settings) and not await messages(win)
+    await command(e, wid, "allow_delivery", text="deliver")
     view = await decide(e, "submit", ref=body, note="按原序幕交稿")
     if original:
         assert set(view["已核验步骤"]) == {"fog", "scene", "body"}
@@ -388,6 +392,10 @@ async def test_actual_read_from_before_the_step_stamp_upgrade(logged_in, action,
         await db.delete(await db.get(WorkEvent, (wid, old)))
     assert (await get(e, wid))["sources_changed"]
     await command(e, wid, "refresh")
+    # Retaining a sound draft never carries consent over to a new revision.
+    assert (await get(e, wid))["delivery"]["state"] == "permission"
+    assert not await delivery.dispatch(e.settings) and not await messages(win)
+    await command(e, wid, "allow_delivery", text="deliver")
     view = await decide(e, "submit", ref=ref, note="已核对原稿")
     assert bool(await delivery.dispatch(e.settings)) == retained
     assert await messages(win) == ([letter] if retained else [])
