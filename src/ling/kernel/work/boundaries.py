@@ -38,3 +38,8 @@ async def attention(db, actor, now):
     focus = await db.get(ActivityForeground, actor)
     latest = await db.scalar(turns.order_by(Turn.created_at.desc(), Turn.id).limit(1))
     return digest([latest, focus.receipt_ref if focus else None])
+
+
+def priority_context(*, policy, config, persona, focus, permit):
+    # Preference is a single decision. Only actual actions may move ActivityForeground.
+    return digest([policy, config, persona, focus, permit])

@@ -4,7 +4,7 @@ from datetime import UTC, datetime, timedelta
 from graphlib import CycleError, TopologicalSorter
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import select
+from sqlalchemy import select, tuple_
 
 from ling.domains.work.observations import life_summary
 from ling.domains.work.service import (
@@ -115,35 +115,85 @@ def sufficient(p):
     return all(not n["required"] or n["name"] in p.get("done", {}) for n in p.get("plan", []))
 
 
-async def choices(db, w, now, *, lock=False):
-    q = (
-        select(WorkRow)
-        .where(
-            WorkRow.actor_id == w.actor_id,
-            WorkRow.subject_id == w.subject_id,
-            WorkRow.window_id == w.window_id,
-            WorkRow.state == "ready",
-            WorkRow.id != w.id,
-            WorkRow.wake_at <= now,
-            (WorkRow.deadline.is_(None)) | (WorkRow.deadline > now),
-        )
-        .order_by(WorkRow.wake_at, WorkRow.id)
-        .limit(5)
+CANDIDATES = 5
+
+
+def missed(w, now):
+    return bool(
+        w.source.get("interval")
+        and not w.progress.get("attempt")
+        and w.source["missed"] == "skip"
+        and now - w.wake_at >= timedelta(days=w.source["interval"])
     )
+
+
+async def eligible(db, w, now):
+    """Only offer work that can actually take a decision at this time."""
+    from ling.domains.work import jobs
+
+    if (
+        w.state != "ready"
+        or not w.wake_at
+        or w.wake_at > now
+        or (w.deadline and w.deadline <= now)
+        or w.spent >= w.budget
+        or missed(w, now)
+    ):
+        return False
+    if w.source.get("job"):
+        job = await jobs.inspect(db, w)
+        if not job or job["state"] in jobs.PENDING:
+            return False
+    return True
+
+
+async def choices(db, w, now, *, lock=False):
     from ling.domains.work.service import current
 
+    q = select(WorkRow).where(
+        WorkRow.actor_id == w.actor_id,
+        WorkRow.subject_id == w.subject_id,
+        WorkRow.window_id == w.window_id,
+        WorkRow.state == "ready",
+        WorkRow.id != w.id,
+        WorkRow.wake_at <= now,
+        WorkRow.spent < WorkRow.budget,
+        (WorkRow.deadline.is_(None)) | (WorkRow.deadline > now),
+    )
+    # Seek from the previous page and wrap around once. Never store another title or text.
+    if after := w.progress.get("choice_after"):
+        later = tuple_(WorkRow.wake_at, WorkRow.id) > (datetime.fromisoformat(after[0]), after[1])
+        q = q.order_by(later.desc())
+    q = q.order_by(WorkRow.wake_at, WorkRow.id)
     if lock:
         q = q.with_for_update(read=True)
-    return [
-        {
-            "id": x.id,
-            "objective": x.objective,
-            "source": x.source["kind"],
-            "deadline": x.deadline.isoformat() if x.deadline else None,
-        }
-        for x in await db.scalars(q)
-        if await current(db, x)
-    ]
+    result = []
+    rows = await db.stream_scalars(q.execution_options(yield_per=CANDIDATES))
+    try:
+        async for item in rows:
+            if await eligible(db, item, now) and await current(db, item):
+                result.append(
+                    {
+                        "id": item.id,
+                        "version": item.cursor,
+                        "objective": item.objective,
+                        "source": item.source["kind"],
+                        "deadline": item.deadline.isoformat() if item.deadline else None,
+                    }
+                )
+                if len(result) == CANDIDATES:
+                    break
+    finally:
+        await rows.close()
+    return result
+
+
+async def rotate(db, w, choices):
+    if len(choices) == CANDIDATES:
+        last = await db.get(WorkRow, choices[-1]["id"])
+        update_progress(w, choice_after=[last.wake_at.isoformat(), last.id])
+    elif w.progress.get("choice_after"):
+        update_progress(w, choice_after=None)
 
 
 async def goal(db, w):

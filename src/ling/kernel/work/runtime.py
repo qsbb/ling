@@ -135,17 +135,48 @@ async def claim(settings, now):
             active.state = "ready"
             record(db, active, "lost_decision")
             await db.flush()
-        w = await db.scalar(
-            q.where(WorkRow.state == "ready", WorkRow.wake_at <= now)
-            .order_by(WorkRow.wake_at, WorkRow.id)
+        ready = q.where(WorkRow.state == "ready", WorkRow.wake_at <= now)
+        # Only the current event may name a preferred item. Rescheduling, control or
+        # taking the next step retires the choice without moving its actual due time.
+        selected = await db.execute(
+            ready.add_columns(WorkEvent.data)
+            .outerjoin(
+                WorkEvent,
+                (WorkEvent.work_id == WorkRow.id)
+                & (WorkEvent.seq == WorkRow.cursor)
+                & (WorkEvent.revision == WorkRow.revision)
+                & (WorkEvent.kind == "priority"),
+            )
+            .order_by(WorkEvent.at.desc().nullslast(), WorkRow.wake_at, WorkRow.id)
             .limit(1)
-            .with_for_update()
+            .with_for_update(of=WorkRow)
         )
-        if not w:
+        row = selected.first()
+        if not row:
             return
+        w, preference = row
         attention = await boundaries.attention(db, actor, now)
         if attention is None:
             return
+        if preference is not None:
+            cfg = await config(db, settings)
+            stamp = boundaries.priority_context(
+                policy=rev,
+                config=cfg.revision,
+                persona=(await boundaries.persona_view(db, cfg))[1],
+                focus=attention,
+                permit=boundaries.permit(settings, w),
+            )
+            if (
+                preference.get("context") != stamp
+                or not await plan.eligible(db, w, now)
+                or not await current(db, w)
+            ):
+                record(db, w, "priority_expired")
+                await db.flush()
+                w = await db.scalar(
+                    ready.order_by(WorkRow.wake_at, WorkRow.id).limit(1).with_for_update()
+                )
         from ling.domains.work.service import refresh_sources
 
         await refresh_sources(db, w, now)
@@ -154,12 +185,7 @@ async def claim(settings, now):
             w.state = "blocked"
         elif w.deadline and w.deadline <= now:
             w.state = "expired"
-        elif (
-            w.source.get("interval")
-            and not w.progress.get("attempt")
-            and w.source["missed"] == "skip"
-            and now - w.wake_at >= timedelta(days=w.source["interval"])
-        ):
+        elif plan.missed(w, now):
             plan.repeat(w, now, skipped=True)
             record(db, w, "missed")
             return
@@ -244,13 +270,18 @@ async def apply(db, w, a, d, now, view):
         observe(w, {"tool_attempt": d.target})
         record(db, w, "read_tool", {"target": d.target})
     elif d.action == "switch":
-        choices = await plan.choices(db, w, now)
-        ensure(any(item["id"] == d.target for item in choices))
+        ensure(any(item["id"] == d.target for item in view["其他可做的事"]))
         target = await db.get(WorkRow, d.target, with_for_update=True)
-        ensure(target and target.state == "ready" and target.wake_at <= now)
-        target.wake_at = min(w.wake_at, target.wake_at) - timedelta(microseconds=1)
-        w.wake_at = now + timedelta(seconds=1)
-        observe(w, {"switch": d.target}, progress=False)
+        ensure(target and await plan.eligible(db, target, now) and await current(db, target))
+        stamp = boundaries.priority_context(
+            policy=a.package["policy"],
+            config=a.package["config"],
+            persona=a.package["persona"],
+            focus=a.package["focus"],
+            permit=a.package["permit"],
+        )
+        record(db, target, "priority", {"context": stamp})
+        observe(w, {"switch": d.target})
         record(db, w, "switch")
     elif d.action == "plan":
         dropped = plan.plan(w, d.steps, await attempts(db, w))
@@ -389,6 +420,8 @@ async def apply(db, w, a, d, now, view):
             )
     else:
         raise Conflict("本步不可用")
+    if w.revision == a.revision:
+        await plan.rotate(db, w, view["其他可做的事"])
     if d.note and w.revision == a.revision:
         update_progress(w, note=d.note)
 
@@ -413,6 +446,7 @@ async def advance(settings, router, *, clock=utcnow):
         limit=20000,
     )
     async with session_scope() as db:
+        await serialize(db, settings.actor_id)
         w = await db.get(WorkRow, wid, with_for_update=True)
         a = await db.get(WorkAttempt, aid)
         now = clock()
