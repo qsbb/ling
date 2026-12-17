@@ -2470,6 +2470,7 @@ class ContextCompiler:
                     experience = await search_originals(
                         self._session, window=window_row, subject_id=subject_id, query=query,
                         earliest=asks_for_earliest(user_text), retention_days=self._memory_policy.max_retention_days,
+                        anchor_only=private_gists,
                         group_source_ids=snapshot.whole_group_source_ids, current_turn_id=current_turn_id,
                     )
                 if topic_boundaries:
@@ -3049,6 +3050,8 @@ class ContextCompiler:
             for ref in contribution.source_event_ids
             if ref.startswith(("message:", "shared:", "knowledge:", "media:"))
         )
+        if private_gists and experience is not None and experience.items:
+            context_sources.update(experience_refs & injected)
         for contribution in contributions:
             if contribution.lane == "relationship":
                 for ref in contribution.source_event_ids:
@@ -3062,7 +3065,7 @@ class ContextCompiler:
             for ref in hit.source_event_ids:
                 if ref.startswith("message:") and hit.visibility == Visibility.group_scope:
                     context_sources.add(f"shared:{ref.removeprefix('message:')}")
-                elif ref.startswith(("message:", "knowledge:", "media:", "gist:")):
+                elif ref.startswith(("message:", "knowledge:", "media:", "gist:", "gist_recent:")):
                     context_sources.add(ref)
         for message in usable:
             context_sources.update(message.context_sources)

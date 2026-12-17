@@ -469,6 +469,7 @@ async def search_originals(
     since: datetime | None = None,
     before: datetime | None = None,
     earliest: bool = False,
+    anchor_only: bool = False,
     current_turn_id: str | None = None,
     now: datetime | None = None,
 ) -> OriginalSearch:
@@ -506,6 +507,13 @@ async def search_originals(
     ordering = (ordered, rank.desc()) if earliest else (rank.desc(), ordered)
     candidates = await session.scalars(indexed.order_by(*ordering).limit(1))
     anchor = candidates.first()
+    if anchor_only:
+        # An imprecise cue, forwarded preview or truncated source cannot support a verbatim quote.
+        if not terms or not anchor or len(anchor.text) > MAX_ORIGINAL_CHARS or anchor.recovery_record_only:
+            return OriginalSearch("no_match", [])
+        if await has_forward_preview(session, window, anchor):
+            return OriginalSearch("not_visible", [])
+        return OriginalSearch("hit", evidence_items([anchor], []), anchor.id if earliest else None)
     if anchor is None:
         anchor = await session.scalar(base.order_by(*ordering).limit(1))
         if anchor is None:

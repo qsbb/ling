@@ -110,6 +110,7 @@ from ling.domains.memory.experience import (
     single_preference_answer,
     user_in,
 )
+from ling.domains.memory.gist_store import projections_current, uses_projection
 from ling.domains.memory.purge import has_open_purge
 from ling.domains.persona.service import PersonaIdSnapshot, PersonaSnapshot
 from ling.domains.speech.natural_voice import (
@@ -1612,6 +1613,7 @@ class TurnCoordinator:
                     if not held_by_me:
                         held_by_me = await wait_for_floor()
                         floor.held = held_by_me
+                    source_ids: list[str] = []
                     if held_by_me and not token.stopped:
                         current = await AudienceSnapshot.freeze(
                             session, subject_id=subject_id, window_id=window_id,
@@ -1619,7 +1621,6 @@ class TurnCoordinator:
                             whole_group_source_ids=audience.whole_group_source_ids if audience else frozenset(),
                         )
                         visible = current.allows_long_term_memory()
-                        source_ids = []
                         state = "no_match"
                         if preference:
                             slot, mode = preference
@@ -1672,6 +1673,7 @@ class TurnCoordinator:
                         delivered="" if token.stopped else delivered, target_label=None,
                         stopped=token.stopped, error=None, queue=queue, attempt=attempt, user_text=user_text,
                         floor_held=held_by_me, source_account=source_account, literal_reply=True,
+                        context_sources=source_ids if not is_group_window else (),
                     )
                     return
 
@@ -1968,6 +1970,7 @@ class TurnCoordinator:
                     index = next((i for i, m in enumerate(messages) if m.role != "system"), len(messages))
                     messages.insert(index, ChatMessageIn(role="system", content=group_guidance))
 
+                guarded_stream = guarded_stream or uses_projection(compiled.context_sources)
                 if lore:
                     worldbook_private = guarded_stream = True
                     # Added *after* the ordinary debugging snapshot. Do not retain the
@@ -2150,8 +2153,10 @@ class TurnCoordinator:
                     返回值是这个增量是否真的外发了（空串 = 没外发），
                     与原来那句 ``if not visible: continue`` 等价。
                     """
-                    nonlocal held_by_me, withheld, floor_settled
+                    nonlocal held_by_me, withheld, floor_settled, guarded_stream
                     nonlocal voice_probe_text, voice_probe_done, voice_probe_selected
+                    # Tools may have added a revision after the original context was compiled.
+                    guarded_stream = guarded_stream or uses_projection(compiled.context_sources)
                     if not delta and not reserve_only:
                         return ""
                     if voice_probe_selected:
@@ -2774,7 +2779,8 @@ class TurnCoordinator:
                         window_id=window_id,
                         subject_id=subject_id,
                         turn_id=turn_id,
-                        delivered="" if worldbook_private else delivered,
+                        delivered="" if worldbook_private or guarded_stream else delivered,
+                        context_sources=sorted(compiled.context_sources) if compiled else (),
                         target_label=target_label,
                         stopped=True,
                         error=None,
@@ -3620,6 +3626,15 @@ class TurnCoordinator:
                     len(delivered),
                 )
                 delivered = ""
+
+        if may_deliver and uses_projection(context_sources):
+            may_deliver = await projections_current(
+                conversation.session, sources=context_sources, subject_id=subject_id, window_id=window_id,
+            )
+            if not may_deliver:
+                delivered = ""
+                speech_text = None
+                private_choice = None
 
         # 最后一道闸：**完整标记与半截标记**都不许进库/外发。
         #
@@ -4526,7 +4541,12 @@ class TurnCoordinator:
                     else None
                 ),
                 experience_lookup=(
-                    partial(recall_experience, audience=audience, current_turn_id=turn_id)
+                    partial(
+                        recall_experience, audience=audience, current_turn_id=turn_id, context_sources=context_sources,
+                        allow_originals=(
+                            config.memory.gist_mode != "active" or audience.is_group or requests_wording(user_text)
+                        ),
+                    )
                     if audience is not None and audience.allows_long_term_memory()
                     and (
                         (requests_wording(user_text) if config.memory.gist_mode == "active" and not audience.is_group

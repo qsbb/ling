@@ -527,43 +527,49 @@ async def _gist_hits(
     result: list[MemoryHit] = []
 
     def hit(batch: Batch, key: str, kind: str, text: str, ids: list[str]) -> MemoryHit:
+        prefix = "gist_recent" if kind == "recent" else "gist"
         return MemoryHit(
             memory_id=key, kind=kind, text=text, origin=Origin.model_inference,
             visibility=Visibility(batch.visibility), confidence=0.75,
-            source_event_ids=[f"gist:{batch.id}:{batch.version}", *dict.fromkeys(f"message:{i}" for i in ids)],
+            source_event_ids=[f"{prefix}:{batch.id}:{batch.version}", *dict.fromkeys(f"message:{i}" for i in ids)],
             score=1.0 / (RRF_K + len(result) + 1), source_window_id=batch.window_id,
             valid_until=batch.recent_until if kind == "recent" else batch.valid_until,
         )
 
-    if needs_recent_topic(query.rsplit("\n", 1)[-1]):
+    followup = needs_recent_topic(query.rsplit("\n", 1)[-1])
+    if followup or any(topics):
         # A subsequent clear, pending revision or expired slice must not reopen an older question.
         newest = select(Batch.id).where(*scope).order_by(
             Batch.last_sequence.desc(), Batch.id.desc(),
         ).limit(1).correlate(None).scalar_subquery()
         latest = await session.scalar(select(Batch).where(
-            Batch.id == newest, available_batch(now=now), Batch.recent_until > now,
+            Batch.id == newest, available_batch(now=now, retention_days=retention_days), Batch.recent_until > now,
         ))
         if latest and latest.recent:
             state = latest.recent
-            result.append(hit(latest, latest.id, "recent", " ".join(
-                [state["topic"], *state["questions"]],
-            ), state["refs"]))
+            current = " ".join([state["topic"], *state["questions"]])
+            if followup or _word_match(current, topics, explicit=False):
+                result.append(hit(latest, latest.id, "recent", current, state["refs"]))
     terms = sorted(set().union(*topics), key=lambda term: (-len(term), term))[:32]
     if not terms:
         return result
     # Match first, so unrelated recent events cannot displace an older cue.
     document = func.lower(func.concat_ws(" ", Gist.title, Gist.gist, Gist.detail))
     matches = [document.contains(t.lower(), autoescape=True) for t in terms]
-    weight = sum(case((m, 1), else_=0) for m in matches)
+    weight = sum((case((m, 1), else_=0) for m in matches), literal(0))
     rows = await session.execute(
         select(Gist, Batch).join(Batch, Batch.id == Gist.batch_id).where(
-            *scope, available_batch(now=now), Gist.muted.is_(False), or_(*matches),
+            *scope, available_batch(now=now, retention_days=retention_days), Gist.muted.is_(False), or_(*matches),
         ).order_by(weight.desc(), Gist.mentioned_at.desc(), Gist.id).limit(_EPISODE_LIMIT)
     )
     for event, batch in rows:
         if _word_match(f"{event.title} {event.gist} {event.detail or ''}", topics, explicit=explicit):
             ids = [mid for refs in event.evidence["gist"] for mid in refs]
-            result.append(hit(batch, event.id, "gist", event.gist, ids))
+            text = event.gist
+            if event.detail and _word_match(event.detail, topics, explicit=True):
+                text = f"{text} {event.detail}"
+                ids.extend(event.evidence["detail"])
+            result.append(hit(batch, event.id, "gist", text, ids))
     return result
 
 

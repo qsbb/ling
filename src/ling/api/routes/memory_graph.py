@@ -110,11 +110,10 @@ async def event(event_id: str, auth: CurrentAuth, session: DbSession, response: 
             "id": event_id, "node_type": "event", "summary": item.title, "summary_origin": "gist",
             "experience": {
                 **gist_library.brief(item, batch), "gist": item.gist, "detail": item.detail,
-                "source_count": len(gist_library.references(item)),
             },
             "source_visibility": batch.visibility, "source_window_id": None, "confidence": None,
             "occurred_start": item.mentioned_at.isoformat(), "occurred_end": item.mentioned_at.isoformat(),
-            "source_ids": [], "source_event_ids": [], "source_count": 0, "sources": [],
+            "source_ids": [], "source_event_ids": [], "source_count": len(gist_library.references(item)), "sources": [],
         }
     result = await read_event(session, subject_id=auth.user.subject_id, event_id=event_id)
     if result is None:

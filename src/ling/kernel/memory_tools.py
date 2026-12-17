@@ -40,7 +40,7 @@ async def recall_current_fact(
         return "记录中有相互冲突的本人陈述，请询问哪一条现在有效。"
     if context_sources is not None:
         context_sources.update(
-            ref for hit in result.hits for ref in hit.source_event_ids if ref.startswith(("message:", "gist:"))
+            ref for hit in result.hits for ref in hit.source_event_ids if ref.startswith(("message:", "gist:", "gist_recent:"))
         )
     return render_evidence(result.hits) or empty
 
@@ -91,6 +91,7 @@ async def recall_shared_arrangement(
 
 async def recall_experience(
     args: dict[str, Any], *, audience: AudienceSnapshot, current_turn_id: str | None = None,
+    context_sources: set[str] | None = None, allow_originals: bool = True,
 ) -> str:
     """Look up a topic or time within the authenticated speaker's current window."""
     from datetime import UTC, datetime, timedelta
@@ -127,11 +128,14 @@ async def recall_experience(
         if not current.allows_long_term_memory() or policy.max_injected_memories <= 0:
             return "当前窗口没有可用的原话证据。"
         if mode == "originals":
+            if not allow_originals:
+                return "本轮没有请求核对原话。"
             result = await search_originals(
                 session, window=window, subject_id=audience.subject_id, query=query,
                 retention_days=policy.max_retention_days, group_source_ids=current.whole_group_source_ids,
                 since=at, before=at + timedelta(days=1) if at else None,
                 earliest=asks_for_earliest(query), current_turn_id=current_turn_id,
+                anchor_only=policy.gist_mode == "active" and not current.is_group,
             )
         else:
             slot = args.get("slot")
@@ -142,6 +146,10 @@ async def recall_experience(
                 retention_days=policy.max_retention_days, group_source_ids=current.whole_group_source_ids,
                 at=at,
             )
+    if context_sources is not None:
+        context_sources.update(
+            f"message:{item['message_id']}" for item in result.items if "message_id" in item
+        )
     return render_experience(result)
 
 
@@ -185,6 +193,6 @@ async def recall_memory_lookup(
         )
     if context_sources is not None:
         context_sources.update(
-            ref for hit in result.hits for ref in hit.source_event_ids if ref.startswith(("message:", "gist:"))
+            ref for hit in result.hits for ref in hit.source_event_ids if ref.startswith(("message:", "gist:", "gist_recent:"))
         )
     return render_evidence(result.hits) or empty

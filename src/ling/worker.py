@@ -5545,6 +5545,9 @@ async def handle_memory_archive(payload: dict) -> None:
         service = MemoryService(session, policy=await published_memory_policy(session))
         archived_rows = await service.archive_expired()
         archived_episodes = await service.archive_episodes(older_than_days=episode_days)
+        from ling.domains.memory.gist_store import expire_projections
+
+        await expire_projections(session, policy=service.policy)
         # 压缩级联：同槽位的多条低价值记忆并成一条高层摘要。
         # 参照实现把它放在"睡眠维护"里——不压缩的话，用几个月后
         # 证据车道会被一堆"用户喜欢过 X"的碎片占满。

@@ -3,16 +3,16 @@
 from __future__ import annotations
 
 import hashlib
+from collections.abc import Collection
 from datetime import timedelta
 
-from sqlalchemy import select
+from sqlalchemy import delete, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from ling.domains.awareness.service import AwarenessService
 from ling.domains.memory.gist_proposal import Proposal
 from ling.domains.memory.purge import current_generation
 from ling.infra.gist_privacy import PRIVATE, available_batch
-from ling.infra.models import MemoryGist, Message, OutboxEvent, Window, utcnow
+from ling.infra.models import MemoryGist, Message, OutboxEvent, SessionPolicyRow, Window, utcnow
 from ling.infra.models import MemoryGistBatch as Batch
 from ling.infra.security import new_id
 from ling.ports.config import MemoryPolicy
@@ -45,9 +45,9 @@ async def schedule(
         or source.recovery_record_only or not source.text.strip() or len(source.text) > MAX_SOURCE_LENGTH
     ):
         return None
-    access = await AwarenessService(session).policy(subject_id)
+    access = await session.get(SessionPolicyRow, subject_id, populate_existing=True)
     expires = source.created_at + timedelta(days=policy.max_retention_days)
-    if not access.allows_long_term_memory or expires <= utcnow():
+    if (access and access.mode == "sealed") or expires <= utcnow():
         return None
     await session.flush()
     scope = (Batch.subject_id == subject_id, Batch.window_id == window.id)
@@ -57,7 +57,7 @@ async def schedule(
     if (
         reply and reply.window_id == window.id and reply.turn_id == source.turn_id
         and reply.role == "actor" and not reply.context_sources and not reply.recovery_record_only
-        and (window.channel == "web" or reply.delivery_confirmed_at is not None)
+        and ((window.channel == "web" and reply.output_modality == "text") or reply.delivery_confirmed_at is not None)
         and reply.text.strip() and len(reply.text) <= MAX_SOURCE_LENGTH
     ):
         rows.append(reply)
@@ -73,7 +73,7 @@ async def schedule(
             id=new_id("gb"), subject_id=subject_id, window_id=window.id, actor_id=window.actor_id,
             persona_id=window.persona_id, visibility=window.visibility, channel=window.channel,
             account_ref=window.platform_account_ref, identity_ref=window.platform_identity,
-            access_revision=access.revision, version=0, message_ids=[], fingerprints={},
+            access_revision=access.revision if access else 0, version=0, message_ids=[], fingerprints={},
             last_at=source.created_at, last_sequence=source.sequence, valid_until=expires,
         )
         session.add(batch)
@@ -108,13 +108,15 @@ async def apply_proposal(
     session: AsyncSession, batch: Batch, proposal: Proposal,
     messages: dict[str, Message], previous: dict[str, MemoryGist],
 ) -> None:
-    """The proposal replaces the projection for the entire, still-live input slice."""
-    keep: set[str] = set()
+    """Apply a delta. Only an explicit revision changes an earlier event."""
+    known = {item.gist for item in previous.values()}
     for part in proposal.events:
+        narrative = "".join(clause.text for clause in part.gist)
+        if not part.previous and narrative in known:
+            continue
         item = previous[part.previous] if part.previous else MemoryGist(id=new_id("gist"), batch_id=batch.id)
-        keep.add(item.id)
         item.title = part.title.text
-        item.gist = "".join(clause.text for clause in part.gist)
+        item.gist = narrative
         item.detail = part.detail.text if part.detail else None
         item.evidence = {
             "title": [messages[k].id for k in part.title.refs],
@@ -123,11 +125,9 @@ async def apply_proposal(
         }
         item.mentioned_at = max(messages[k].created_at for clause in part.gist for k in clause.refs)
         session.add(item)
-    for old in previous.values():
-        if old.id not in keep:
-            await session.delete(old)
-    batch.recent = None
-    batch.recent_until = None
+    if "recent" in proposal.model_fields_set:
+        batch.recent = None
+        batch.recent_until = None
     if proposal.recent:
         batch.recent = {
             "topic": proposal.recent.topic.text,
@@ -138,3 +138,41 @@ async def apply_proposal(
         }
         batch.recent_until = min(batch.last_at + RECENT_TTL, batch.valid_until)
     batch.processed = batch.version
+
+def uses_projection(sources: Collection[str]) -> bool:
+    return any(ref.startswith(("gist:", "gist_recent:")) for ref in sources)
+
+
+async def projections_current(
+    session: AsyncSession, *, sources: Collection[str], subject_id: str, window_id: str,
+) -> bool:
+    """Re-check selected revisions before committing a reply or authorizing delivery."""
+    from ling.settings.service import published_memory_policy
+
+    policy = await published_memory_policy(session)
+    if policy.gist_mode != "active" or not policy.max_injected_memories:
+        return False
+    for ref in sources:
+        if not ref.startswith(("gist:", "gist_recent:")):
+            continue
+        kind, _, value = ref.partition(":")
+        batch_id, _, version = value.partition(":")
+        batch = await session.scalar(select(Batch).where(
+            Batch.id == batch_id, Batch.subject_id == subject_id, Batch.window_id == window_id,
+            available_batch(retention_days=policy.max_retention_days),
+        ).execution_options(populate_existing=True))
+        if not batch or str(batch.version) != version:
+            return False
+        if kind == "gist_recent" and (not batch.recent_until or batch.recent_until <= utcnow()):
+            return False
+    return True
+
+async def expire_projections(session: AsyncSession, *, policy: MemoryPolicy) -> None:
+    """Discard expired text in maintenance even when consolidation has since been disabled."""
+    now = utcnow()
+    await session.execute(update(Batch).where(Batch.recent_until <= now).values(
+        recent=None, recent_until=None,
+    ))
+    await session.execute(delete(Batch).where(
+        (Batch.valid_until <= now) | (Batch.last_at <= now - timedelta(days=policy.max_retention_days)),
+    ))

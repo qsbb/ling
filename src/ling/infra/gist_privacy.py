@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, timedelta
 
-from sqlalchemy import ColumnElement, and_, any_, func, or_, select
+from sqlalchemy import ColumnElement, and_, any_, func, or_, select, true
 
 from ling.infra.memory_privacy import active_message, open_purge_exists
 from ling.infra.models import (
@@ -20,8 +20,11 @@ from ling.infra.models import MemoryGistBatch as Batch
 PRIVATE = ("subject_private", "window_private")
 
 
-def available_batch(*, ready: bool = True, now: datetime | None = None) -> ColumnElement[bool]:
+def available_batch(
+    *, ready: bool = True, now: datetime | None = None, retention_days: int | None = None,
+) -> ColumnElement[bool]:
     """A missing dependency rejects the entire proposal, even if no phrase cited it."""
+    now = now or utcnow()
     scope = select(Window.id).where(
         Window.id == Batch.window_id, Window.subject_id == Batch.subject_id,
         Window.actor_id == Batch.actor_id, Window.persona_id == Batch.persona_id,
@@ -47,6 +50,7 @@ def available_batch(*, ready: bool = True, now: datetime | None = None) -> Colum
     count = select(func.count()).select_from(Message).where(
         Message.id == any_(Batch.message_ids), Message.window_id == Batch.window_id,
         active_message(), Message.recovery_record_only.is_(False),
+        Message.created_at > now - timedelta(days=retention_days) if retention_days is not None else true(),
         func.coalesce(func.cardinality(Message.context_sources), 0) == 0,
         func.encode(func.sha256(func.convert_to(Message.text, "UTF8")), "hex")
         == Batch.fingerprints[Message.id].astext,
@@ -55,13 +59,14 @@ def available_batch(*, ready: bool = True, now: datetime | None = None) -> Colum
                 Message.sender_subject_id == Batch.subject_id, Message.sender_subject_id.is_(None),
             )),
             and_(Message.role == "actor", attempt, or_(
-                Batch.channel == "web", Message.delivery_confirmed_at.is_not(None),
+                and_(Batch.channel == "web", Message.output_modality == "text"),
+                Message.delivery_confirmed_at.is_not(None),
             )),
         ),
     ).correlate(Batch).scalar_subquery()
     return and_(
         Batch.processed == Batch.version if ready else Batch.version > 0,
-        Batch.visibility.in_(PRIVATE), Batch.valid_until > (now or utcnow()), scope,
+        Batch.visibility.in_(PRIVATE), Batch.valid_until > now, scope,
         func.coalesce(access, 0) == Batch.access_revision, ~open_purge_exists(Batch.subject_id),
         func.cardinality(Batch.message_ids) > 0, count == func.cardinality(Batch.message_ids),
     )

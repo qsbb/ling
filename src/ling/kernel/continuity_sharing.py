@@ -56,6 +56,27 @@ class ShareEvidence:
     memory: MemoryRow
     source: Message
     window: Window
+    remembered: tuple[str, str] | None = None
+
+
+async def _recollection(session: AsyncSession, item: ShareEvidence, retention: int) -> tuple[str, str] | None:
+    """A place match alone never licenses copying private conversation into a draft."""
+    from ling.infra.gist_privacy import available_batch
+    from ling.infra.models import MemoryGist, MemoryGistBatch
+
+    rows = await session.execute(select(MemoryGist, MemoryGistBatch).join(
+        MemoryGistBatch, MemoryGistBatch.id == MemoryGist.batch_id,
+    ).where(
+        MemoryGistBatch.window_id == item.window.id, MemoryGistBatch.subject_id == item.memory.subject_id,
+        MemoryGistBatch.message_ids.contains([item.source.id]), MemoryGist.muted.is_(False),
+        available_batch(retention_days=retention),
+    ).order_by(MemoryGist.mentioned_at.desc(), MemoryGist.id))
+    for event, batch in rows:
+        if any(item.source.id in refs for refs in event.evidence["gist"]) and (
+            item.place.name in event.title or item.place.name in event.gist
+        ):
+            return (f"{batch.id}:{batch.version}:{event.id}", event.gist)
+    return None
 
 
 async def _source(
@@ -169,6 +190,8 @@ async def activity_candidates(session: AsyncSession, *, actor_id: str, now: date
         )
         if not audience.allows_long_term_memory() or await has_open_purge(session, subject_id=memory.subject_id):
             continue
+        if policy.gist_mode == "active" and not await _recollection(session, item, policy.max_retention_days):
+            continue
         seen.add(key)
         candidates.append(Candidate(
             subject_id=memory.subject_id, reason_code=REASON_ACTIVITY_DONE, source_event_id=f"activity:{activity.id}",
@@ -211,6 +234,11 @@ async def share_evidence(
         )
     ):
         return None
+    if policy.gist_mode == "active":
+        remembered = await _recollection(session, item, policy.max_retention_days)
+        if not remembered:
+            return None
+        return ShareEvidence(item.activity, item.place, item.memory, item.source, item.window, remembered)
     return item
 
 
@@ -223,14 +251,17 @@ async def _share_context_now(session: AsyncSession, row: ProactiveOpportunity, i
 
 
     current = await current_view(session, actor=row.actor_id, window=item.window)
+    refs = {"message_id": latest.id if latest else None, "activity_id": current.activity_id if current else None}
+    if item.remembered:
+        refs["experience"] = item.remembered[0]
     return ActivityDraftInput(
-        {"message_id": latest.id if latest else None, "activity_id": current.activity_id if current else None},
+        refs,
         {
             "模拟活动": item.activity.kind,
             "地点": item.place.name,
             "结束时间": str(item.activity.ended_at),
-            "当时聊过": item.memory.text[:240],
-            "最近的话题": latest.text[:240] if latest else None,
+            "当时聊过": item.remembered[1] if item.remembered else item.memory.text[:240],
+            "最近的话题": latest.text[:240] if latest and not item.remembered else None,
             "当前活动": current.attention.render() if current else None,
         },
     )

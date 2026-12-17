@@ -20,7 +20,7 @@ from ling.ports.config import MemoryPolicy
 
 def visible(subject: str, policy: MemoryPolicy, *, ready: bool = True) -> tuple:
     return (
-        Batch.subject_id == subject, available_batch(ready=ready),
+        Batch.subject_id == subject, available_batch(ready=ready, retention_days=policy.max_retention_days),
         Batch.last_at > utcnow() - timedelta(days=policy.max_retention_days),
     )
 
@@ -28,7 +28,8 @@ def visible(subject: str, policy: MemoryPolicy, *, ready: bool = True) -> tuple:
 def brief(item: Gist, batch: Batch) -> dict:
     return {
         "id": item.id, "title": item.title, "revision": batch.version,
-        "visibility": batch.visibility, "mentioned_at": item.mentioned_at.isoformat(), "muted": item.muted, "edited": item.edited,
+        "visibility": batch.visibility, "mentioned_at": item.mentioned_at.isoformat(),
+        "muted": item.muted, "edited": item.edited, "source_count": len(references(item)),
     }
 
 
@@ -69,7 +70,7 @@ async def graph_page(
         "id": f"{item['id']}-r{item['revision']}", "node_type": "event", "summary": item["title"],
         "summary_origin": "gist", "source_visibility": item["visibility"], "source_window_id": None,
         "occurred_start": item["mentioned_at"], "occurred_end": item["mentioned_at"],
-        "source_event_ids": [], "source_ids": [], "source_count": 0, "confidence": None,
+        "source_event_ids": [], "source_ids": [], "source_count": item["source_count"], "confidence": None,
     } for item in data["items"]]
     result = {
         "graph_version": "gist-v1", "pending": data["pending"], "generated_at": None, "events": events,

@@ -77,7 +77,6 @@ async def detail(
     item, batch = await _current(session, auth.user.subject_id, key, revision)
     return {
         **library.brief(item, batch), "gist": item.gist, "detail": item.detail,
-        "source_count": len(library.references(item)),
     }
 
 

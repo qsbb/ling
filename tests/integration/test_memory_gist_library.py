@@ -98,3 +98,30 @@ async def test_binding_change_denies_all_reads(logged_in: TestEnv, monkeypatch: 
     assert (await client.get(BASE)).json()["total"] == 0
     assert (await client.get(url + "/source/0?revision=1")).status_code == 404
     assert (await client.post(url, json={"revision": 1, "action": "remove"})).status_code == 404
+
+
+async def test_split_preserves_independent_titles_and_rejects_foreign_position(
+    logged_in: TestEnv, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    await consolidate(logged_in, monkeypatch)
+    client = logged_in.client
+    item, = (await client.get(BASE)).json()["items"]
+    url = f"{BASE}/{item['id']}"
+    parts = [
+        {"title": "绕路", "gist": "下班特地绕去旧书店附近。", "sources": [0]},
+        {"title": "街上的光", "gist": "雨后能看见路灯倒影。", "sources": [1]},
+    ]
+    change = {"revision": 1, "action": "split", "pieces": parts}
+    assert (await client.post(url, json=change)).status_code == 422
+    assert (await client.get(BASE)).json()["items"] == [item]
+    parts[1]["sources"] = [0]
+    assert (await client.post(url, json=change)).status_code == 200
+    assert (await client.get(url + "?revision=1")).status_code == 404
+    assert (await client.post(url, json=change)).status_code == 404
+    page = (await client.get(BASE)).json()
+    assert {row["title"] for row in page["items"]} == {"绕路", "街上的光"}
+    assert len({row["id"] for row in page["items"]}) == 2
+    for row in page["items"]:
+        assert row["id"] != item["id"]
+        original = await client.get(f"{BASE}/{row['id']}/source/0?revision=2")
+        assert original.json()["text"] == RAW
