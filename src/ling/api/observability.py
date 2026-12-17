@@ -116,6 +116,7 @@ _ROUTE_ACTIONS: dict[tuple[str, str], str] = {
     ("GET", "/v1/goals"): "读取目标",
     ("POST", "/v1/goals"): "记录方向",
     ("PATCH", "/v1/goals/{goal_id}"): "调整方向",
+    ("POST", "/v1/goals/{goal_id}/forget"): "遗忘方向",
     ("GET", "/v1/proactive"): "读取主动消息",
     ("GET", "/v1/attention/stats"): "读取注意力统计",
     ("GET", "/v1/together"): "读取共处会话",

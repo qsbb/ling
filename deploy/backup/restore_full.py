@@ -407,11 +407,44 @@ def replay_memory_privacy(
     )
 
 
+def replay_directions(
+    container: str, stage: Path, image: str, postgres: dict[str, str], original: Stack,
+) -> None:
+    """Keep only idempotency keys and evidence of revised or removed directions."""
+    from urllib.parse import quote
+
+    query = ("psql", "-U", "ling", "-d", "ling", "-At", "-v", "ON_ERROR_STOP=1", "-c")
+    exists = "SELECT to_regclass('idempotency_keys') IS NOT NULL"
+    if original.run("exec", "-T", "db", *query, exists).strip() != "t":
+        return
+    markers = json.loads(original.run("exec", "-T", "db", *query, """
+        SELECT COALESCE(json_agg(json_build_array(scope, key,
+            CASE WHEN scope = 'goal.revision' THEN result_ref END)), '[]')
+        FROM idempotency_keys WHERE scope IN ('goal.create', 'goal.revision')
+    """))
+    if not markers:
+        return
+    request = stage / "direction-markers.json"
+    write_private(request, json.dumps(markers).encode())
+    password = quote(postgres["POSTGRES_PASSWORD"], safe="")
+    docker(
+        "run", "--rm", "-i", "--pull", "never", "--network", f"container:{container}",
+        "-e", "LING_DATABASE_URL", "--entrypoint", "python", image,
+        "-m", "ling.domains.goals.restore", source=request,
+        values={"LING_DATABASE_URL": f"postgresql+asyncpg://ling:{password}@127.0.0.1/ling"},
+        timeout=180,
+    )
+
+
 def quarantine_work(
     container: str, stage: Path, image: str, postgres: dict[str, str], original: Stack | None,
+    *, replay_image: str | None = None,
 ) -> None:
-    """Run on the isolated target only. Work did not exist before migration 0146."""
+    """Run on the isolated target only. Directions predate the work queue."""
     from urllib.parse import quote
+
+    if original:
+        replay_directions(container, stage, replay_image or image, postgres, original)
 
     query = ("psql", "-U", "ling", "-d", "ling", "-At", "-v", "ON_ERROR_STOP=1", "-c")
     exists = "SELECT to_regclass('works') IS NOT NULL"
@@ -603,7 +636,7 @@ def restore_snapshot(stack: Stack, snapshot: Path) -> dict[str, Any]:
             privacy = collect_memory_privacy(stack)
             replay_image = original.get("api", {}).get("Image", tags["api"])
             replay_memory_privacy(container, stage, replay_image, postgres, privacy)
-            quarantine_work(container, stage, tags["api"], postgres, stack)
+            quarantine_work(container, stage, tags["api"], postgres, stack, replay_image=replay_image)
 
         try:
             for key, volume in volumes.items():

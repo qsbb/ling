@@ -197,6 +197,23 @@ class CommitmentView:
     conversation_source: bool = False
 
 
+def direction_key(row: GoalRow) -> str:
+    return _fingerprint([row.actor_id, row.id])
+
+
+def direction_revision(row: GoalRow) -> str:
+    return _fingerprint([direction_key(row), row.updated_at.astimezone(UTC).isoformat()])
+
+
+async def remember_direction(session: AsyncSession, row: GoalRow, *, forgotten: bool = False) -> None:
+    value = "forgotten" if forgotten else direction_revision(row)
+    await session.execute(
+        insert(IdempotencyKey).values(
+            id=new_id("idem"), scope="goal.revision", key=direction_key(row), result_ref=value,
+        ).on_conflict_do_update(index_elements=["scope", "key"], set_={"result_ref": value})
+    )
+
+
 class GoalsService:
     def __init__(self, session: AsyncSession, *, actor_id: str = "actor_ling") -> None:
         self._session = session
@@ -247,10 +264,7 @@ class GoalsService:
         await self._session.flush()
         return self._goal_view(row)
 
-    async def update_goal(
-        self, goal_id: str, *, progress: float | None = None, state: str | None = None,
-        title: str | None = None, note: str | None = None, expected: str | None = None,
-    ) -> GoalView:
+    async def _locked_goal(self, goal_id: str, expected: str | None) -> GoalRow:
         row = await self._session.scalar(
             select(GoalRow)
             .where(GoalRow.id == goal_id, GoalRow.actor_id == self._actor_id)
@@ -259,9 +273,22 @@ class GoalsService:
         )
         if row is None:
             raise KeyError(f"目标不存在: {goal_id}")
-        previous = self._goal_view(row)
-        if expected is not None and expected != previous.revision:
+        if expected is not None and expected != self._goal_view(row).revision:
             raise GoalConflict("方向已变化，请重新读取")
+        return row
+
+    async def forget_goal(self, goal_id: str, *, expected: str) -> None:
+        row = await self._locked_goal(goal_id, expected)
+        await remember_direction(self._session, row, forgotten=True)
+        await self._session.delete(row)
+        await self._session.flush()
+
+    async def update_goal(
+        self, goal_id: str, *, progress: float | None = None, state: str | None = None,
+        title: str | None = None, note: str | None = None, expected: str | None = None,
+    ) -> GoalView:
+        row = await self._locked_goal(goal_id, expected)
+        previous = self._goal_view(row)
         if progress is not None:
             row.progress = max(0.0, min(1.0, progress))
         if state is not None and state in {"active", "done", "dropped"}:
@@ -273,6 +300,7 @@ class GoalsService:
         if previous != self._goal_view(row):
             row.updated_at = max(utcnow(), row.updated_at + timedelta(microseconds=1))
             await self._session.flush()
+            await remember_direction(self._session, row)
         return self._goal_view(row)
 
     async def list_goals(self, *, state: str | None = None) -> list[GoalView]:

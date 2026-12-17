@@ -1079,6 +1079,26 @@ async def revise_goal(
     return asdict(goal)
 
 
+class GoalForget(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    expected: str = Field(min_length=1, max_length=80)
+
+
+@router.post("/goals/{goal_id}/forget")
+async def forget_goal(
+    goal_id: str, body: GoalForget, auth: OwnerWrite, session: DbSession, settings: SettingsDep,
+) -> dict:
+    await serialize_work(session, _actor_id(settings))
+    service = GoalsService(session, actor_id=_actor_id(settings))
+    try:
+        await service.forget_goal(goal_id, expected=body.expected)
+    except KeyError as exc:
+        raise not_found("方向不可用") from exc
+    except GoalConflict as exc:
+        raise LingError(ErrorCode.conflict, str(exc), status_code=409) from exc
+    return {"forgotten": True}
+
+
 @router.get("/commitments")
 async def list_commitments(
     auth: CurrentAuth,
