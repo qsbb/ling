@@ -31,7 +31,14 @@ from ling.api.deps import ConfigDep, CurrentAuth, DbSession, SettingsDep
 from ling.api.error_handlers import PublicValidationError
 from ling.api.errors import LingError, not_found
 from ling.api.guards import OwnerAuth, OwnerWrite, OwnerWriteAction, SameOriginWrite
-from ling.api.routes import activity_continuity, body, memory_gists, relationship_views, work
+from ling.api.routes import (
+    activity_continuity,
+    body,
+    memory_gists,
+    relationship_views,
+    saved_results,
+    work,
+)
 from ling.api.routes.memory_graph import disable_memory_read_jit
 from ling.audit import audit_event
 from ling.config import Settings
@@ -93,6 +100,7 @@ router.include_router(memory_gists.router)
 router.include_router(activity_continuity.router)
 router.include_router(work.router)
 router.include_router(body.router)
+router.include_router(saved_results.router)
 router.include_router(relationship_views.router)
 
 

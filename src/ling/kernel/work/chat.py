@@ -157,6 +157,7 @@ def describe(entries, *, can_authorize=False):
         "只在收到持续委托并决定接手时 start，按原来信登记本地工作。闲聊不用。"
         + permission
         + "旧委托用 find 加 query 搜本会话原话中的关键词，more 表示还有结果，可缩小范围。找不到或多项含义相近时向本人确认。"
+        "在原 Web 私聊约定仅保存的已核对定稿，可由委托人从本会话的「取阅作品」自行打开，不会主动发送。"
         "进度 status，暂停 pause、继续 resume、停止整项 cancel、回答问题 answer、撤回助手和工具外送 withdraw、取消本次发送 cancel_notice。撤销当前和后续周期的发送许可用 revoke_delivery，保留交付约定。"
         "due 是首次或改期后的开始时间。改开始用 reschedule，保留原稿。deadline 是整件事的截止时间。"
         "明确要求周期执行才在 start 同时填 due 和 interval_days。"

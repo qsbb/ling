@@ -7,6 +7,7 @@ import { usePersonaName } from '../personaName';
 import { navigate, routePath, sessionMode, useLocationHref } from '../route';
 import type { SendTurnOptions, UserInfo } from '../types';
 import { useChat, type UiMessage } from '../useChat';
+import { SavedResults } from './SavedResults';
 import { Composer } from './Composer';
 import { AlertIcon, PencilIcon } from './Icons';
 import { avatarInitial, avatarTone, MessageList, speakerLabel } from './MessageList';
@@ -687,6 +688,9 @@ export function ChatPage({
           )}
 
           <div className="chat-titlebar__actions">
+            {!platform && session && !session.archived && !session.receive_only && (
+              <SavedResults key={session.session_id} session={session.session_id} />
+            )}
             {!platform && session && !session.archived && !session.receive_only ? (
               <button
                 type="button"

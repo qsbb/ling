@@ -349,6 +349,10 @@ async def create(
     if req.window_id:
         win = await private(db, actor, subject, req.window_id)
         ensure(win, "需要有效的本人私聊")
+        if message and win.channel == "web" and req.delivery == "none":
+            from ling.domains.work.grants import reader
+
+            source["reader"] = await reader(db, subject)
         source.update(
             route=route(win),
             messages={message.id: digest(message.text)} if message else {},

@@ -5,6 +5,18 @@ from sqlalchemy import select
 from ling.infra.models import User, WorkEvent
 
 
+async def reader(db, subject, uid=None):
+    """Reading one's own saved commission never authorizes sending or managing it."""
+    from .service import digest
+
+    identities = (await db.execute(select(User.id, User.updated_at).where(
+        User.subject_id == subject, User.disabled.is_(False), User.must_change_password.is_(False)
+    ))).all()
+    if len(identities) != 1 or (uid and identities[0].id != uid):
+        return None
+    return digest([subject, identities[0].id, identities[0].updated_at.isoformat()])
+
+
 async def principal(db, subject):
     """An account revision changes on suspension, reassignment or credential change.
 
