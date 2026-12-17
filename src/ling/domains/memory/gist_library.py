@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from dataclasses import dataclass
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import and_, func, or_, select
+from sqlalchemy import and_, func, literal_column, or_, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ling.domains.memory.gist_history import eligible
@@ -58,6 +59,38 @@ def theme_projection():
     )
 
 
+@dataclass(frozen=True)
+class ListingCutoff:
+    at: datetime
+    pending: tuple[int, ...]
+
+    def includes(self):
+        # The current row version must have been committed before browsing.
+        bounds = and_(Gist.created_at <= self.at, Gist.updated_at <= self.at)
+        if self.pending:
+            writer = literal_column("memory_gists.xmin::text::bigint")
+            bounds = and_(bounds, writer.not_in(self.pending))
+        return bounds
+
+
+async def listing_cutoff(db: AsyncSession) -> ListingCutoff:
+    # A backfill can flush *before* page one but commit after it. PostgreSQL
+    # holds these transaction locks (including savepoints) until completion.
+    # A nonblocking read avoids holding a transaction open across HTTP requests.
+    through = utcnow()
+    writers = await db.scalars(text("""
+        SELECT DISTINCT tx.transactionid::text::bigint
+        FROM pg_locks tx
+        WHERE tx.locktype = 'transactionid' AND tx.granted AND tx.mode = 'ExclusiveLock'
+          AND (tx.pid IS NULL OR tx.pid IN (
+            SELECT pid FROM pg_locks
+            WHERE relation = 'memory_gists'::regclass AND granted
+              AND mode IN ('RowExclusiveLock', 'ShareRowExclusiveLock', 'AccessExclusiveLock')
+          ))
+    """))
+    return ListingCutoff(through, tuple(sorted(writers)))
+
+
 async def paging_scope(db: AsyncSession, subject: str) -> tuple[int, str, int, int, datetime | None]:
     """Recheck the reader's privacy choices even when they return to the same mode."""
     access = await db.get(SessionPolicyRow, subject)
@@ -75,7 +108,7 @@ async def paging_scope(db: AsyncSession, subject: str) -> tuple[int, str, int, i
 async def page(
     db: AsyncSession, subject: str, policy: MemoryPolicy, *, limit: int, offset: int, query: str = "",
     start: datetime | None = None, end: datetime | None = None, graph_events: bool = False,
-    through: datetime | None = None,
+    through: ListingCutoff | None = None,
     after: tuple[datetime, str] | None = None, cursor: Callable[[datetime, str], str] | None = None,
 ) -> dict:
     if policy.gist_mode != "active":
@@ -89,7 +122,7 @@ async def page(
     if through:
         # A backfill can have a much earlier mention date. Keep new or edited
         # events for the next listing, and always apply current visibility.
-        stmt = stmt.where(Gist.created_at <= through, Gist.updated_at <= through)
+        stmt = stmt.where(through.includes())
     if graph_events:
         stmt = stmt.where(theme_projection().is_not(True))
     if query:

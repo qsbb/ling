@@ -66,7 +66,7 @@ async def graph(
     limit: int = Query(default=100, ge=1, le=200),
     offset: int = Query(default=0, ge=0),
     part: GraphPart | None = Query(default=None),
-    snapshot: str | None = Query(default=None, max_length=512),
+    snapshot: str | None = Query(default=None, max_length=4096),
 ) -> dict:
     """Return period themes and independent event nodes for the star map.
 

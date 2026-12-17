@@ -27,7 +27,7 @@ def node(item: dict) -> dict:
 async def themes(
     db: AsyncSession, subject: str, policy: MemoryPolicy, *,
     start: datetime | None, end: datetime | None, key: str | None = None,
-    through: datetime | None = None,
+    through: library.ListingCutoff | None = None,
 ) -> list[dict]:
     """An impression groups its own evidence, never incidental sentences in the same batch."""
     if policy.gist_mode != "active":
@@ -36,7 +36,7 @@ async def themes(
         *library.visible(subject, policy), library.theme_projection(),
     )
     if through:
-        stmt = stmt.where(Gist.created_at <= through, Gist.updated_at <= through)
+        stmt = stmt.where(through.includes())
     if key is not None:
         item_id = key.rpartition("-r")[0]
         stmt = stmt.where(Gist.id == item_id)
@@ -55,7 +55,7 @@ async def themes(
         Batch.kind.in_(("live", "history")), not_folded(subject, policy.max_retention_days),
     )
     if through:
-        members = members.where(Gist.created_at <= through, Gist.updated_at <= through)
+        members = members.where(through.includes())
     if start:
         members = members.where(Gist.mentioned_at >= start)
     if end:
@@ -92,7 +92,7 @@ async def themes(
 
 async def graph_page(
     db: AsyncSession, subject: str, policy: MemoryPolicy, *, limit: int, offset: int,
-    start: datetime | None, end: datetime | None, part: str | None, through: datetime | None = None,
+    start: datetime | None, end: datetime | None, part: str | None, through: library.ListingCutoff | None = None,
 ) -> dict:
     state = "purging" if await has_open_purge(db, subject_id=subject) else "ready"
     grouped = [] if part == "events" else await themes(

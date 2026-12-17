@@ -48,7 +48,7 @@ async def _current(
 async def index(
     auth: CurrentAuth, session: DbSession, response: Response, request: Request,
     limit: int = Query(50, ge=1, le=200), offset: int = Query(0, ge=0, le=2147483647),
-    q: str = Query("", max_length=200), cursor: str | None = Query(None, max_length=512),
+    q: str = Query("", max_length=200), cursor: str | None = Query(None, max_length=4096),
     start: datetime | None = Query(None, alias="from"), end: datetime | None = Query(None, alias="to"),
 ) -> dict:
     from ling.api.routes.memory_graph import disable_memory_read_jit

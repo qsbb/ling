@@ -16,7 +16,6 @@ from ling.api.deps import CurrentAuth, DbSession
 from ling.api.errors import LingError
 from ling.contracts.v1 import ErrorCode
 from ling.domains.memory import gist_library as library
-from ling.infra.models import utcnow
 from ling.infra.security import load_signing_root_key
 from ling.ports.config import MemoryPolicy
 
@@ -24,16 +23,20 @@ from ling.ports.config import MemoryPolicy
 @dataclass(frozen=True)
 class Position:
     cipher: Fernet = field(repr=False)
-    through: datetime
+    through: library.ListingCutoff
     after: tuple[datetime, str] | None = None
+
+    def _bound(self) -> str:
+        pending = ",".join(str(tx) for tx in self.through.pending)
+        return f"{self.through.at.isoformat()}|{pending}"
 
     def cursor(self, at: datetime, item_id: str) -> str:
         # The library's stable sort key includes a private, precise timestamp.
-        return self.cipher.encrypt(f"{self.through.isoformat()}|{at.isoformat()}|{item_id}".encode()).decode()
+        return self.cipher.encrypt(f"{self._bound()}|{at.isoformat()}|{item_id}".encode()).decode()
 
     def snapshot(self) -> str:
         # The map supports jumping directly to page numbers and loads themes separately.
-        return self.cipher.encrypt(self.through.isoformat().encode()).decode()
+        return self.cipher.encrypt(self._bound().encode()).decode()
 
 
 def expired() -> LingError:
@@ -51,18 +54,22 @@ async def position(
         view, auth.user.id, subject, scope, policy.gist_mode, policy.max_retention_days, zone, query, start, end,
     ], default=str).encode()
     root = load_signing_root_key(request.app.state.settings)
-    key = hmac.digest(root, b"ling:gists:page:v3:" + filters, "sha256")
+    key = hmac.digest(root, b"ling:gists:page:v4:" + filters, "sha256")
     cipher = Fernet(base64.urlsafe_b64encode(key))
     if token is None:
-        return Position(cipher, utcnow())
+        return Position(cipher, await library.listing_cutoff(db))
     try:
         raw = token.encode("ascii")
         if base64.urlsafe_b64encode(base64.urlsafe_b64decode(raw)) != raw:
             raise ValueError
         value = cipher.decrypt(raw).decode()
+        first, pending, *rest = value.split("|", 2)
+        cutoff = library.ListingCutoff(
+            datetime.fromisoformat(first), tuple(int(tx) for tx in pending.split(",") if tx),
+        )
         if view == "graph":
-            return Position(cipher, datetime.fromisoformat(value))
-        first, stamp, item_id = value.split("|", 2)
-        return Position(cipher, datetime.fromisoformat(first), (datetime.fromisoformat(stamp), item_id))
+            return Position(cipher, cutoff)
+        stamp, item_id = rest[0].split("|", 1)
+        return Position(cipher, cutoff, (datetime.fromisoformat(stamp), item_id))
     except (ValueError, InvalidToken):
         raise expired() from None

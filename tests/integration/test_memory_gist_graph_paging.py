@@ -79,3 +79,38 @@ async def test_forgetting_one_source_expires_both_continuations(
     fresh = (await client.get(GRAPH)).json()
     assert fresh["total_events"] == 2
     assert any(row["id"].startswith("last-r") for row in fresh["events"])
+
+
+@pytest.mark.parametrize("nested", [False, True])
+async def test_only_committed_experiences_join_a_listing(
+    logged_in: TestEnv, monkeypatch: pytest.MonkeyPatch, nested: bool,
+) -> None:
+    import asyncio
+    from contextlib import nullcontext
+
+    await first_page(logged_in, monkeypatch)
+    client = logged_in.client
+    async with session_scope() as writer:
+        last = await writer.get_one(MemoryGist, "last")
+        async with writer.begin_nested() if nested else nullcontext():
+            writer.add(MemoryGist(
+                id="uncommitted", batch_id=last.batch_id, title="补回的雨夜", gist="后来还一起撑过伞。",
+                mentioned_at=last.mentioned_at + timedelta(days=1), evidence=last.evidence,
+            ))
+            await writer.flush()
+            # Reading the first page must not wait for consolidation to commit.
+            async with asyncio.timeout(10):
+                listing = (await client.get(BASE, params={"limit": 1})).json()
+                graph = (await client.get(GRAPH, params={"part": "events", "limit": 1})).json()
+            assert listing["total"] == graph["total_events"] == 2
+    fresh = (await client.get(BASE)).json()
+    assert fresh["total"] == 3 and fresh["items"][1]["id"] == "uncommitted"
+    current = (await client.get(GRAPH, params={"limit": 1, "offset": 1})).json()
+    assert current["total_events"] == 3 and current["events"][0]["summary"] == "补回的雨夜"
+    continued = (await client.get(BASE, params={"cursor": listing["next_cursor"]})).json()
+    following = (await client.get(GRAPH, params={
+        "snapshot": graph["snapshot"], "part": "events", "limit": 1, "offset": 1,
+    })).json()
+    assert continued["total"] == following["total_events"] == 2
+    assert [row["id"] for row in continued["items"]] == ["last"]
+    assert following["events"][0]["id"].startswith("last-r")
