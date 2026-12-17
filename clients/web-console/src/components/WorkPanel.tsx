@@ -8,6 +8,7 @@ import '../work.css';
 
 const labels: Record<string, string> = {
   tool: '等待工具', tool_registered: '登记工具调用', tool_started: '领取工具调用', tool_blocked: '工具未执行',
+  read_tool: '重读工具回执', approve_tool: '允许本次调用', tool_dispatch: '开始外部调用',
   tool_result: '记录工具结果', tool_late: '工具结果已过时', stop_tool: '停止调用', denied: '未获许可',
   plan_recovered: '找回保留稿', timeout: '调用超时',
   wait_job: '等待原作业', job_receipt: '取得作业结果', restore_review: '备份恢复后待核对', succeeded: '已成功', running: '进行中',
@@ -124,9 +125,22 @@ type Command = (action: string, data?: object) => void;
 const toolNames: Record<string, string> = { 'work.inspect': '核对稿件', 'clock.now': '查阅时间' };
 
 function ToolCall({ a, act }: { a: Assignment; act: Command }) {
-  const name = a.tool ? toolNames[a.tool] ?? a.tool : '工具调用';
+  const proposal = a.tool_proposal;
+  const name = proposal?.name ?? (a.tool ? toolNames[a.tool] ?? a.tool : '工具调用');
   return <div className="work-branch">
     <strong>{name} · {label(a.state)}</strong>
+    {a.state === 'approval' && <>
+      {proposal ? <>
+        <p>{proposal.kind.toUpperCase()} · {proposal.destination}</p>
+        <pre>{JSON.stringify(proposal.args, null, 2)}</pre>
+        <small>仅允许将这些参数发送一次，外部服务可能计费。有效至 {formatSessionTime(a.expires_at)}</small>
+      </> : <p>调用条件已变化，请拒绝后重新核对。</p>}
+      <div className="work-actions">
+        {proposal && <button className={button} onClick={() => act('approve_tool', { target: a.id })}>允许本次调用</button>}
+        <button className={button} onClick={() => act('stop_tool', { target: a.id })}>拒绝调用</button>
+      </div>
+    </>}
+    {a.state === 'unknown' && <p>未能核实这次调用，系统不会自动重发。</p>}
     {a.receipt.data && <details>
       <summary>查看工具结果</summary>
       {a.receipt.truncated && <small>仅显示部分结果</small>}
@@ -224,7 +238,7 @@ function Progress({ item, reload }: { item: Item; reload: () => void }) {
       setEvents(rows);
     }).catch(e => { if (live) { setDetail(undefined); setPreview(undefined); setError(explainError(e).reason); } });
     return () => { live = false; };
-  }, [item.id, item.version, item.revision, item.sources_changed]);
+  }, [item]);
   const act: Command = async (action, data = {}) => {
     setBusy(true); setError(''); setConfirm('');
     try { await work.command(detail ?? item, action, data); setText(''); revise(''); setPreview(undefined); }

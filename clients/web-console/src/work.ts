@@ -27,6 +27,7 @@ export interface Assignment {
   id: string;
   runner: string;
   tool?: string;
+  tool_proposal?: { name: string; kind: string; destination: string; args: Record<string, unknown> };
   state: string;
   expires_at: string;
   receipt: { data?: string; truncated?: boolean; observed_at?: string; report?: string; review?: string; native?: string; usage?: string; tokens?: number };
@@ -57,6 +58,7 @@ export interface WorkEvent {
 export interface Options {
   enabled: boolean;
   internal: boolean;
+  background_tools?: string[];
   budget: number;
   runners: string[];
 }

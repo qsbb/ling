@@ -1037,7 +1037,7 @@ it('通用能力页区分未绑定和可探测的助手，保存时带原设置�
     if (req.url().endsWith('/probe')) return route.fulfill(json({ available: true, handshake: true, version: 'example' }));
     if (req.method() === 'PUT') {
       saved = req.url().endsWith('?expected=3') && req.postDataJSON().internal === true &&
-        req.postDataJSON().runners.join() === 'pi';
+        req.postDataJSON().runners.join() === 'pi' && req.postDataJSON().background_tools?.join() === 'http';
       return route.fulfill(json({ revision: 4, options: req.postDataJSON() }));
     }
     return route.fulfill(json({ revision: 3, options: { enabled: true, internal: false, runners: [], budget: 32 },
@@ -1048,6 +1048,9 @@ it('通用能力页区分未绑定和可探测的助手，保存时带原设置�
   await page.getByRole('button', { name: '探测连接' }).click();
   await page.getByText(/握手成功/).waitFor();
   await page.getByLabel('允许内部助手').check();
+  await page.getByText('允许申请调用外部工具').click();
+  expect(await page.locator('.work-settings').getByLabel('MCP 工具').isChecked()).toBe(false);
+  await page.locator('.work-settings').getByLabel('HTTP 插件').check();
   await page.getByLabel('Pi Coding Agent').check();
   await page.locator('.work-settings').getByRole('button', { name: '保存设置' }).click();
   await page.getByText('设置已保存').waitFor();
@@ -1227,3 +1230,48 @@ it('持续事项把本地工具记录与助手区分开，停止调用后可以�
   await panel.getByText(/查阅时间 · 已停止/).waitFor();
   expect(stopped).toBe(true);
 }, TIMEOUT);
+
+for (const valid of [true, false]) {
+  it(`持续事项核对本次工具的参数和实际目的地 · 当前授权 ${valid}`, async ctx => {
+    if (skip(ctx)) return;
+    const page = await openRoute('/world', { width: valid ? 1440 : 375, height: 860 }, 'life-presence');
+    page.setDefaultTimeout(4500);
+    let allowed = true;
+    let confirmed = '';
+    await page.route('**/v1/work**', async route => {
+      const req = route.request();
+      const path = new URL(req.url()).pathname;
+      const item = { id: 'story', version: confirmed ? 12 : 11, revision: 1, objective: '核对站名',
+        state: 'tool', delivery: { mode: 'none', state: 'none' }, budget: 12, spent: 4 };
+      if (path === '/v1/work') return route.fulfill(json([item]));
+      if (path.endsWith('/events')) return route.fulfill(json([]));
+      if (path.endsWith('/commands')) {
+        const data = req.postDataJSON();
+        if (data.expected === 11 && data.target === 'station') confirmed = data.action;
+        return route.fulfill(json(item));
+      }
+      return route.fulfill(json({ ...item, requirements: '', plan: [], attempts: [{
+        id: 'station', runner: 'tool', tool: 'mcp_station', receipt: {}, state: confirmed ? (valid ? 'prepared' : 'cancelled') : 'approval', expires_at: NOW,
+        tool_proposal: !confirmed && allowed ? { name: '站牌查询', kind: 'mcp', args: { keyword: '海棠路' }, destination: 'https://example.org' } : null,
+      }] }));
+    });
+    await page.getByText('持续事项', { exact: true }).click();
+    await page.getByRole('button', { name: /核对站名/ }).click();
+    const panel = page.locator('.work-panel');
+    await panel.getByText(/https:\/\/example.org/).waitFor();
+    await panel.getByText(/海棠路/).waitFor();
+    expect(await panel.getByText('停止此助手').count()).toBe(0);
+    if (!valid) {
+      allowed = false;
+      await panel.getByRole('button', { name: '刷新', exact: true }).click();
+      await panel.getByText(/调用条件已变化/).waitFor();
+      expect(await panel.getByText(/海棠路/).count()).toBe(0);
+      expect(await panel.getByRole('button', { name: '允许本次调用' }).count()).toBe(0);
+      await panel.getByRole('button', { name: '拒绝调用' }).click();
+    } else {
+      await panel.getByRole('button', { name: '允许本次调用' }).click();
+    }
+    await panel.getByText(valid ? /mcp_station · 待执行/ : /mcp_station · 已停止/).waitFor();
+    expect(confirmed).toBe(valid ? 'approve_tool' : 'stop_tool');
+  }, TIMEOUT);
+}

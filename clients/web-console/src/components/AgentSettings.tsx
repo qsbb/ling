@@ -24,6 +24,7 @@ function Settings() {
   };
   if (!data) return <p>{message || '正在读取设置…'}</p>;
   const { options, bindings } = data;
+  const enabledTools = options.background_tools ?? [];
   const update = (values: Partial<typeof options>) => {
     setMessage('');
     setData({ ...data, options: { ...options, ...values } });
@@ -40,6 +41,17 @@ function Settings() {
     <label><input type="checkbox" checked={options.enabled} onChange={e => update({ enabled: e.target.checked })} />启用持续事项</label>
     <label>每份新事项的调用额度<input type="number" min="1" max="512" value={options.budget || ''}
       onChange={e => update({ budget: Number(e.target.value) })} /></label>
+    <details open={enabledTools.length > 0 || undefined}>
+      <summary>允许申请调用外部工具</summary>
+      <div className="work-actions">
+        {(['http', 'mcp'] as const).map(kind => <label key={kind}>
+          <input type="checkbox" checked={enabledTools.includes(kind)} onChange={e => update({
+            background_tools: e.target.checked ? [...enabledTools, kind] : enabledTools.filter(k => k !== kind),
+          })} />{kind === 'http' ? 'HTTP 插件' : 'MCP 工具'}
+        </label>)}
+      </div>
+      <small>仅限本人私聊已启用的工具。每次调用都要先在事项中核对参数。</small>
+    </details>
     <label><input type="checkbox" checked={options.internal} onChange={e => update({ internal: e.target.checked })} />允许内部助手</label>
     {runners.map(name => {
       const spec = bindings[name];
