@@ -10,7 +10,7 @@ from ling.contracts.v1 import Origin
 from ling.domains.consent.service import ConsentService
 from ling.domains.conversation.service import ConversationService
 from ling.domains.proactive.service import ProactivityService
-from ling.domains.work.service import artifact, current, policy, record
+from ling.domains.work.service import artifact, current, ensure, policy, record
 from ling.infra.db import session_scope
 from ling.infra.models import DeliveryReceiptRow, Window, WorkAttempt, WorkRow, utcnow
 from ling.infra.security import new_id
@@ -21,6 +21,10 @@ from ling.settings.user_preferences import effective_user_timezone
 
 
 def queue(db, w, ev, now):
+    ensure(
+        w.delivery["mode"] != "deliver" or w.delivery["state"] == "pending",
+        "交付约定尚待核实，不能收尾",
+    )
     if w.delivery["state"] != "pending":
         return
     if w.delivery["mode"] == "deliver":
@@ -47,8 +51,10 @@ def settle(db, w, a, state, now, **receipt):
     a.expires_at = now + timedelta(minutes=5)
     if w.delivery.get("attempt") != a.id:
         return
+    changed = w.delivery["state"] != state or w.delivery.get("inspect")
     w.delivery = {**w.delivery, "state": state, **receipt, "inspect": False}
-    record(db, w, "delivery", {"state": state, "attempt": a.id})
+    if changed:
+        record(db, w, "delivery", {"state": state, "attempt": a.id})
     if w.state in {"delivering", "receipt"}:
         w.state = "completed" if state == "delivered" else "receipt"
     if state == "delivered":
@@ -81,7 +87,16 @@ async def dispatch(settings, *, clock=utcnow):
                 WorkRow.delivery["state"].astext.in_(("queued", "sending", "unknown", "sent")),
             )
             .join(WorkAttempt, WorkAttempt.id == WorkRow.delivery["attempt"].astext)
-            .where((WorkAttempt.expires_at <= now) | (WorkRow.delivery["inspect"].astext == "true"))
+            .where(
+                (
+                    (WorkAttempt.expires_at <= now)
+                    & (
+                        (WorkRow.delivery["state"].astext != "unknown")
+                        | (WorkAttempt.receipt["operation"].astext.is_not(None))
+                    )
+                )
+                | (WorkRow.delivery["inspect"].astext == "true")
+            )
             .order_by(WorkAttempt.expires_at)
             .limit(1)
             .with_for_update(of=WorkRow, skip_locked=True)
@@ -108,8 +123,6 @@ async def dispatch(settings, *, clock=utcnow):
                 settle(db, w, a, "failed", now)
             else:
                 settle(db, w, a, "sent" if a.state == "sent" else "unknown", now)
-                if not op:
-                    a.expires_at = now + timedelta(days=3650)
             return True
         if a.epoch != w.epoch or a.state != "prepared" or not await allowed(db, w, settings, now):
             settle(db, w, a, "blocked", now)

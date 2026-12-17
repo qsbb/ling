@@ -116,8 +116,7 @@ async def detail(wid: str, db: DbSession, auth: OwnerAuth, settings: SettingsDep
                 revision=a.revision,
                 expires_at=a.expires_at,
                 receipt=a.receipt
-                if a.runner in {"self", "delivery", "internal"}
-                or await external.authorized(db, w, a)
+                if a.runner in {"self", "delivery"} or await external.authorized(db, w, a)
                 else {},
                 proposal=a.package
                 if a.state == "approval" and await external.authorized(db, w, a)

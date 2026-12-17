@@ -233,6 +233,7 @@ async def apply(db, w, a, d, now):
         record(db, w, "switch")
     elif d.action == "plan":
         plan.plan(w, d.steps)
+        await children.invalidate(db, w)
         observe(w, {"plan": [s.name for s in d.steps]}, progress=False)
         record(db, w, "plan", {"steps": w.progress["plan"]})
     elif d.action == "search":
@@ -287,6 +288,8 @@ async def apply(db, w, a, d, now):
         if ev.data["body"] != d.text or ev.data["digest"] != fp:
             raise RuntimeError("artifact readback failed")
         plan.bind(w, d.step, ev.seq, fp)
+        if d.step:
+            await children.invalidate(db, w)
         update_progress(w, latest=ev.seq)
         observe(w, {"saved": ev.seq, "digest": fp})
         await experience(db, w, a, now, "已保存并逐字读回一版文字", ev)
@@ -303,9 +306,10 @@ async def apply(db, w, a, d, now):
                 "请先核对或停止委派",
             )
             ensure(plan.sufficient(p), "计划中仍有未核验的步骤")
-            w.state = "completed"
-            w.wake_at = None
             delivery.queue(db, w, ev, now)
+            if w.delivery["mode"] != "deliver":
+                w.state = "completed"
+            w.wake_at = None
             record(
                 db,
                 w,

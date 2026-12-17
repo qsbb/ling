@@ -5,6 +5,7 @@ from contextlib import suppress
 
 from ling.capabilities import agent_runners
 from ling.domains.awareness.service import AwarenessService
+from ling.domains.work import plan
 from ling.domains.work.service import artifact, current, digest, policy, record
 from ling.infra.db import session_scope
 from ling.infra.models import Window, WorkAttempt, WorkRow, utcnow
@@ -49,6 +50,8 @@ async def ticket(db, w, name):
 
 
 async def authorized(db, w, a):
+    if w.revision != a.revision or w.epoch != a.epoch or not plan.matches(w, a):
+        return False
     if a.runner == "internal":
         return True
     proof = await ticket(db, w, a.runner)

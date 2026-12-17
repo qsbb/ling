@@ -8,6 +8,7 @@ from sqlalchemy import select
 
 from ling.domains.work import plan
 from ling.domains.work.service import (
+    UNKNOWN,
     artifact,
     attempts,
     current,
@@ -42,24 +43,39 @@ async def available(db, w):
     return names
 
 
+async def invalidate(db, w):
+    for a in await attempts(db, w):
+        if a.runner not in {"self", "delivery"} and not plan.matches(w, a):
+            interrupt(a)
+
+
 async def context(db, w):
     rows = await attempts(db, w)
     result = []
     for a in rows:
-        if a.runner in {"self", "delivery"} or a.revision != w.revision or a.epoch != w.epoch:
+        if (
+            a.runner in {"self", "delivery"}
+            or a.revision != w.revision
+            or a.epoch != w.epoch
+            or not plan.matches(w, a)
+        ):
             continue
         info = {"id": a.id, "step": a.package.get("step"), "runner": a.runner, "state": a.state}
         if a.state in {"question", "returned", "accepted"} and await external.authorized(db, w, a):
             info["报告（待自行核对）"] = a.receipt.get("report", "")[:4000]
             info["digest"] = a.receipt.get("digest")
         result.append(info)
-    return result[-12:]
+    # Never evict pending reviews behind a string of completed attempts.
+    pending = {"prepared", "active", "approval", "returned", "question"}
+    return [x for x in result if x["state"] not in pending][-8:] + [
+        x for x in result if x["state"] in pending
+    ]
 
 
 async def manage(db, w, d, now):
     if d.action == "delegate":
         ensure(d.runner in await available(db, w) and d.text and len(d.text) <= 1200)
-        plan.resolve(w.progress, d.step)
+        signature = plan.resolve(w.progress, d.step)
         ev = await artifact(db, w, d.ref)
         ensure(not d.ref or ev)
         material = ev.data["body"] if ev else ""
@@ -72,15 +88,32 @@ async def manage(db, w, d, now):
             "base": digest(material),
             "policy": rev,
             "calls": 0,
-            "plan": digest(w.progress.get("plan")),
+            "plan": signature,
         }
         if d.runner != "internal":
             ticket = await external.ticket(db, w, d.runner)
             ensure(ticket)
             package["ticket"] = ticket
+        all_attempts = await attempts(db, w)
+        if d.runner != "internal":
+            ensure(
+                not any(
+                    a.runner not in {"internal", "delivery", "self"}
+                    and a.state in UNKNOWN
+                    and (
+                        (d.step and d.step == a.package.get("step"))
+                        or (
+                            a.package.get("task") == d.text
+                            and a.package.get("base") == package["base"]
+                        )
+                    )
+                    for a in all_attempts
+                ),
+                "该外送结果尚未确认，不能重复派发",
+            )
         peers = [
             a
-            for a in await attempts(db, w)
+            for a in all_attempts
             if a.state in {"prepared", "active", "approval", "question", "returned"}
             and a.runner not in {"self", "delivery"}
         ]
@@ -126,6 +159,7 @@ async def manage(db, w, d, now):
         and a.runner not in {"self", "delivery"}
         and a.epoch == w.epoch
         and a.revision == w.revision
+        and plan.matches(w, a)
     )
     if d.action == "reply":
         ensure(a.state == "question" and d.text and a.runner == "internal")
@@ -140,13 +174,13 @@ async def manage(db, w, d, now):
         if d.accept:
             ensure(await external.authorized(db, w, a))
             ensure(digest(a.receipt["report"]) == a.receipt["digest"])
-            ensure(a.package["plan"] == digest(w.progress.get("plan")), "原计划已变动")
             if a.package["ref"]:
                 base = await artifact(db, w, a.package["ref"])
                 ensure(base and base.data["digest"] == a.package["base"])
             step = a.package["step"]
             plan.resolve(w.progress, step)
             plan.bind(w, step, a.id, a.receipt["digest"])
+            await invalidate(db, w)
         a.state = "accepted" if d.accept else "rejected"
         a.receipt = {**a.receipt, "review": d.note}
     record(db, w, d.action, {"target": a.id, "state": a.state})
@@ -158,6 +192,7 @@ async def valid(db, w, a, settings, now):
         w.actor_id == settings.actor_id
         and a.epoch == w.epoch
         and a.revision == w.revision
+        and plan.matches(w, a)
         and w.state
         in {"ready", "thinking", "children", "input", "budget", "goal_changed", "review"}
         and a.expires_at > now
@@ -265,6 +300,8 @@ async def advance(settings, router, *, clock=utcnow):
         if a.state != "active" or not await valid(db, w, a, settings, now):
             if a.state in {"active", "stopping"}:
                 a.state = "discarded"
+                if w.state != "forgotten":
+                    wake(db, w, a, now)
             return True
         internal_result(a, result)
         if a.state != "prepared":

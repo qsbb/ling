@@ -24,7 +24,7 @@ from .contracts import Command, Options, Request
 
 TERMINAL = {"cancelled", "completed", "forgotten"}
 RUNNING = {"prepared", "active", "approval"}
-UNKNOWN = {"unknown", "stopping"}
+UNKNOWN = {"unknown", "stopping", "stop_unconfirmed"}
 
 
 class Conflict(ValueError):
@@ -302,6 +302,18 @@ def interrupt(a):
         a.state = "cancelled"
 
 
+def reconsider(w, dispatches, now):
+    # Invalidate a parent that has already read the revoked answer. Unrelated
+    # siblings retain their leases. A waiting parent must also see the change.
+    if w.state not in {"thinking", "children"}:
+        return
+    for a in dispatches:
+        if a.id == w.progress.get("attempt") and a.state == "active":
+            interrupt(a)
+    w.state = "ready"
+    w.wake_at = now
+
+
 async def erase(db, w):
     for a in await attempts(db, w):
         interrupt(a)
@@ -384,6 +396,7 @@ async def control(db, w, c: Command, key, *, message=None, now=None):
             ensure(not w.progress.get("external_blocked"), "已撤回外送")
         if act == "stop_child":
             interrupt(target)
+            reconsider(w, dispatches, now)
         else:
             ensure(
                 target.state == "approval" and target.epoch == w.epoch and target.expires_at > now
@@ -407,8 +420,16 @@ async def control(db, w, c: Command, key, *, message=None, now=None):
         )
         if act == "allow_delivery":
             ensure(c.text in {"notify", "deliver"})
+            ensure(w.delivery["state"] in {"none", "cancelled", "failed", "blocked", "unsupported"})
             w.delivery = {"mode": c.text, "state": "pending"}
+            if w.state in {"negotiation", "receipt"}:
+                w.state = "ready"
+                w.wake_at = now
         else:
+            if w.delivery.get("state") == "queued":
+                for a in dispatches:
+                    if a.id == w.delivery["attempt"]:
+                        interrupt(a)
             if w.delivery["mode"] == "deliver" and w.state != "cancelled":
                 w.state = "negotiation"
                 w.wake_at = None
@@ -418,6 +439,7 @@ async def control(db, w, c: Command, key, *, message=None, now=None):
             if a.runner not in {"self", "internal", "delivery"}:
                 interrupt(a)
         update_progress(w, external_blocked=True)
+        reconsider(w, dispatches, now)
     else:
         if act == "answer":
             ensure(w.state == "input" and c.text and c.target == w.progress.get("question_id"))
@@ -443,6 +465,8 @@ async def control(db, w, c: Command, key, *, message=None, now=None):
         w.epoch += 1
         w.state = {"pause": "paused", "cancel": "cancelled"}.get(act, "ready")
         w.wake_at = (c.due if act == "reschedule" else now) if w.state == "ready" else None
+        if w.delivery["state"] == "queued":
+            w.delivery = {"mode": w.delivery["mode"], "state": "pending"}
         if w.state == "cancelled" and w.delivery["state"] in {"pending", "queued"}:
             w.delivery = {**w.delivery, "state": "cancelled"}
     record(

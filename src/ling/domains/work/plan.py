@@ -43,7 +43,36 @@ def resolve(p, name):
         node and name not in p.get("done", {}) and ready(p, node),
         "步骤缺少已核对的前置版本，或已完成",
     )
-    return digest([node, p.get("done", {})])
+    return signature(p, name)
+
+
+def signature(p, name):
+    """Bind the assigned node and its dependency versions, not unrelated branches."""
+    nodes = {n["name"]: n for n in p.get("plan", [])}
+    if not name:
+        return None if not nodes else "missing"
+    if name not in nodes:
+        return "missing"
+    branch = {}
+    pending = [name]
+    while pending:
+        key = pending.pop()
+        if key in branch:
+            continue
+        node = nodes[key]
+        branch[key] = [node, p.get("done", {}).get(key) if key != name else None]
+        pending.extend(node["requires"] + node["any_of"] + node["optional"])
+    return digest(branch)
+
+
+def matches(w, a):
+    name = a.package.get("step")
+    done = w.progress.get("done", {}).get(name)
+    return (
+        "plan" in a.package
+        and a.package["plan"] == signature(w.progress, name)
+        and (not done or done["ref"] == a.id)
+    )
 
 
 def bind(w, name, ref, fp):
