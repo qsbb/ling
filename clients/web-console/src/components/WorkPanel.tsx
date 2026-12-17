@@ -245,9 +245,50 @@ function Delivery({ item, act }: { item: Item; act: Command }) {
   </div>;
 }
 
+const EVENT_PAGE = 50;
+
+function History({ item, read }: { item: Item; read: (ref: number) => Promise<void> }) {
+  const [events, setEvents] = useState<WorkEvent[]>([]);
+  const [end, setEnd] = useState(0);
+  const [loading, setLoading] = useState(false);
+  const [failed, setFailed] = useState(false);
+  const [retry, setRetry] = useState(0);
+  const after = Math.max(0, end - EVENT_PAGE);
+  useEffect(() => {
+    if (!end) return;
+    let live = true;
+    setLoading(true);
+    setFailed(false);
+    work.events(item.id, after).then(rows => {
+      if (!live) return;
+      // A page can overlap the preceding one, or include a later revision.
+      const page = rows.filter(e => e.seq > after && e.seq <= end).reverse();
+      setEvents(current => page.length ? [...current, ...page] : []);
+    }).catch(() => {
+      if (live) { setEvents([]); setFailed(true); }
+    }).finally(() => { if (live) setLoading(false); });
+    return () => { live = false; };
+  }, [item.id, end, after, retry]);
+  return <details onToggle={e => {
+    if (e.currentTarget.open) setEnd(item.version);
+    else { setEnd(0); setEvents([]); setFailed(false); }
+  }}>
+    <summary>执行记录</summary>
+    {events.map(e => <div key={e.seq} className="work-event">
+      <time>{formatSessionTime(e.at)}</time>{label(e.kind)} {e.reason} {e.explanation}
+      {e.terms && <span>{deliveryNames[e.terms.from]} → {deliveryNames[e.terms.to]}</span>}
+      {e.kind === 'artifact' && e.readable && <button className={button}
+        onClick={() => void read(e.seq)}>打开 #{e.seq}</button>}
+    </div>)}
+    {loading ? <small>正在读取记录…</small> : failed ?
+      <button className={button} onClick={() => { setEnd(item.version); setRetry(r => r + 1); }}>重试读取记录</button>
+      : !events.length ? <small>暂无可读记录</small>
+        : after > 0 && <button className={button} onClick={() => setEnd(after)}>更早记录</button>}
+  </details>;
+}
+
 function Progress({ item, reload }: { item: Item; reload: () => void }) {
   const [detail, setDetail] = useState<Detail>();
-  const [events, setEvents] = useState<WorkEvent[]>([]);
   const [preview, setPreview] = useState<{ version: number; body: string }>();
   const [text, setText] = useState('');
   const [revisionText, revise] = useState('');
@@ -260,14 +301,13 @@ function Progress({ item, reload }: { item: Item; reload: () => void }) {
   useEffect(() => {
     let live = true;
     reading.current++;
-    Promise.all([work.detail(item.id), work.events(item.id)]).then(([data, rows]) => {
+    work.detail(item.id).then(data => {
       if (!live) return;
       if (data.version !== item.version || !!data.sources_changed !== !!item.sources_changed) {
         setDetail(undefined);
         return;
       }
       setDetail(data);
-      setEvents(rows);
     }).catch(e => { if (live) { setDetail(undefined); setPreview(undefined); setError(explainError(e).reason); } });
     return () => { live = false; };
   }, [item]);
@@ -342,14 +382,7 @@ function Progress({ item, reload }: { item: Item; reload: () => void }) {
       {detail.attempts.filter(a => !['self','delivery'].includes(a.runner)).map(a => a.runner === 'tool'
         ? <ToolCall key={a.id} a={a} act={act} />
         : <Branch key={a.id} a={a} act={act} />)}
-      <details><summary>执行记录</summary>
-        {events.map(e => <div key={e.seq} className="work-event">
-          <time>{formatSessionTime(e.at)}</time>{label(e.kind)} {e.reason} {e.explanation}
-          {e.terms && <span>{deliveryNames[e.terms.from]} → {deliveryNames[e.terms.to]}</span>}
-          {e.kind === 'artifact' && e.readable && e.revision === item.revision && <button className={button}
-            onClick={() => void read(e.seq)}>打开 #{e.seq}</button>}
-        </div>)}
-      </details>
+      {!item.sources_changed && <History key={item.version} item={item} read={read} />}
       <div className="work-actions">
         {item.external_blocked ? <small>已撤回外送</small> : !terminal && <button className={button} onClick={() => act('withdraw')}>撤回外送</button>}
         {(!terminal || (item.interval_days && item.state === 'completed')) &&

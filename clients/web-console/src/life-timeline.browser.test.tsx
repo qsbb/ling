@@ -1443,3 +1443,69 @@ it('持续事项同文另稿要提示再次写入并要求独立确认', async c
   await panel.getByText(/写入记事本 · 待执行/).waitFor();
   expect(approved).toBe(true);
 }, TIMEOUT);
+
+for (const width of [375, 1440]) {
+  it(`持续事项长记录在 ${width} 按需加载最新变化与更早的可读稿号`, async ctx => {
+    if (skip(ctx)) return;
+    const page = await openRoute('/world', { width, height: 880 }, 'life-presence');
+    page.setDefaultTimeout(4000);
+    const cursors: number[] = [];
+    let denied = false;
+    let version = 253;
+    await page.route('**/v1/work**', async route => {
+      const url = new URL(route.request().url());
+      const item = { id: 'long', version, revision: 2, state: 'ready', source: 'owner',
+        objective: '连载月刊', delivery: { mode: 'none', state: 'none' }, budget: 512, spent: 201 };
+      if (url.pathname === '/v1/work') return route.fulfill(json([item]));
+      if (url.pathname.endsWith('/events')) {
+        const after = Number(url.searchParams.get('after'));
+        cursors.push(after);
+        if (denied) return route.fulfill(json({ error: { code: 'not_found', message: '记录不可用' } }, 404));
+        const rows = Array.from({ length: 254 }, (_, i) => ({
+          seq: i + 1, revision: i < 150 ? 1 : 2, at: NOW, kind: 'artifact',
+          readable: [0, 129, 252, 253].includes(i), reason: '章节编号-' + (i + 1) + '-完',
+        }));
+        return route.fulfill(json(rows.filter(r => r.seq > after).slice(0, 200)));
+      }
+      if (url.pathname.endsWith('/artifacts/130')) return route.fulfill(json({ body: '保留的原始章节' }));
+      return route.fulfill(json({ ...item, plan: [], attempts: [] }));
+    });
+    await page.getByText('持续事项', { exact: true }).click();
+    const panel = page.locator('.work-panel');
+    const button = (name: string) => panel.getByRole('button', { name, exact: true });
+    await panel.getByRole('button', { name: /连载月刊/ }).click();
+    await button('暂停工作').waitFor();
+    expect(cursors).toEqual([]);
+    await panel.getByText('执行记录', { exact: true }).click();
+    await button('打开 #253').waitFor();
+    expect(cursors[0]).toBeGreaterThan(0);
+    expect(await panel.getByText(/章节编号-254-完/).count()).toBe(0);
+    expect(await button('打开 #252').count()).toBe(0);
+    for (let n = 0; n < 8 && cursors.at(-1) !== 0; n++) {
+      await Promise.all([
+        page.waitForResponse(r => new URL(r.url()).pathname.endsWith('/events')),
+        button('更早记录').click(),
+      ]);
+      await panel.getByText(new RegExp('章节编号-' + (cursors.at(-1)! + 1) + '-完')).waitFor();
+    }
+    await button('打开 #1').waitFor();
+    expect(cursors.at(-1)).toBe(0);
+    expect(await panel.locator('.work-event').count()).toBe(253);
+    expect(await button('更早记录').count()).toBe(0);
+    await button('打开 #130').click();
+    await panel.getByText('保留的原始章节').waitFor();
+    expect(await panel.evaluate(el => el.scrollWidth <= el.clientWidth + 1)).toBe(true);
+    version++;
+    denied = true;
+    await button('刷新').click();
+    await panel.getByText('保留的原始章节').waitFor({ state: 'detached' });
+    await panel.getByText('执行记录', { exact: true }).click();
+    await button('重试读取记录').waitFor();
+    expect(await panel.locator('.work-event').count()).toBe(0);
+    expect(await button('暂停工作').isEnabled()).toBe(true);
+    expect(await button('停止工作').isEnabled()).toBe(true);
+    denied = false;
+    await button('重试读取记录').click();
+    await button('打开 #254').waitFor();
+  }, TIMEOUT);
+}
