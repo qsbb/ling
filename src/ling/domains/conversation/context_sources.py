@@ -32,6 +32,7 @@ def media_source_available(*, now: datetime) -> ColumnElement[bool]:
 
 def context_sources_available(
     owner: type[Message] | type[WindowContext], *, group_sources: Collection[str] = (),
+    delivery_projections: Collection[str] = (),
 ) -> ColumnElement[bool]:
     from ling.domains.knowledge.service import current_knowledge, knowledge_visible_to
 
@@ -99,5 +100,13 @@ def context_sources_available(
         (kind == "knowledge", knowledge_available),
         else_=False,
     )
-    invalid = select(refs.c.ref).where(~func.coalesce(valid, False)).correlate(owner).exists()
+    # Only a retry of the original delivery has rechecked these exact revisions.
+    # Ordinary history, including a new conversation, gets no such exception.
+    available: ColumnElement[bool] = func.coalesce(valid, False)
+    if delivery_projections:
+        available = or_(
+            available,
+            kind.in_(("gist", "gist_recent", "gist_original", "gist_plan")) & refs.c.ref.in_(delivery_projections),
+        )
+    invalid = select(refs.c.ref).where(~available).correlate(owner).exists()
     return owner.context_sources.is_(None) | ~invalid

@@ -78,6 +78,12 @@ async def _restore(
     ).with_for_update().execution_options(populate_existing=True))
     if not row or not row.pending_group_delivery:
         return
+    for op in operations:
+        recorded = op.payload.get("reply_message_id") or op.payload.get("message_id")
+        if recorded is not None and recorded != row.id:
+            return
+        if op.payload.get("reply_attempt", 1 if not recorded else row.attempt) != row.attempt:
+            return
     original = await session.get(ConversationAttemptSnapshot, (turn.id, turn.attempt))
     settings = get_settings()
     if (not original or settings.actor_id != window.actor_id

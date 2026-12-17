@@ -1754,7 +1754,7 @@ class InboundBridge:
                 envelope=envelope,
                 turn_id=turn.id,
                 subject_id=subject_id,
-                text_len_readable=len(reply_text),
+                text_len_readable=len(reply_text), receipt=receipt,
                 addressed=addressed,
             )
             await conversation.correct_handled_for_turn(
@@ -2543,6 +2543,7 @@ class InboundBridge:
         turn_id: str,
         subject_id: str,
         text_len_readable: int,
+        receipt: ReplyReceiptTarget,
         addressed: bool,
     ) -> str:
         """落一条"该发但还没发"的投递记录，并返回用于核对的内部操作 id。
@@ -2566,8 +2567,12 @@ class InboundBridge:
                 f"返回时可见正文 {text_len_readable} 字"
             ),
         )
+        operation.payload = {
+            **operation.payload, "reply_attempt": receipt.attempt, "reply_window_id": receipt.window_id,
+            **({"reply_message_id": receipt.message_id} if receipt.message_id else {}),
+        }
         if is_group_window_ref(envelope.window_ref):
-            operation.payload = {**(operation.payload or {}), "group_addressed": addressed}
+            operation.payload = {**operation.payload, "group_addressed": addressed}
         return operation.id
 
     async def _record_followup(
@@ -3945,6 +3950,8 @@ class InboundBridge:
                 "group_paragraphs": is_group and not legacy_group_plan,
                 "group_max_parts": budget if is_group and not legacy_group_plan else None,
                 **({"group_part_max_chars": limit} if is_group else {}),
+                **({"reply_message_id": receipt.message_id, "reply_attempt": receipt.attempt}
+                   if receipt and receipt.message_id else {}),
             }
             async with gate.lock:
                 # 节奏与令牌桶都在锁内：同一窗口的两个轮次不会交错发送。

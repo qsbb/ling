@@ -96,6 +96,33 @@ class DeliveryOutcome:
         return self.receipt is not None and self.state is OperationState.succeeded
 
 
+def _same_reply(operation: Operation, requested: dict, actor_id: str, subject_id: str | None) -> bool:
+    """A part key prevents duplicates. Its receipt only proves the original delivery."""
+    recorded = operation.payload or {}
+    prior_id = recorded.get("message_id") if "speech" in recorded else recorded.get("reply_message_id")
+    current_id = requested.get("message_id") if "speech" in requested else requested.get("reply_message_id")
+    if not (current_id or prior_id):
+        return True
+    # Older text parts have no message id. They can match an unambiguous
+    # first attempt by recipient, plan, ordinal and nonempty content digest.
+    if (not prior_id and not requested.get("text_digest")) or (prior_id and prior_id != current_id):
+        return False
+    if (operation.actor_id, operation.subject_id) != (actor_id, subject_id):
+        return False
+    for key in (
+        "channel", "instance", "window_ref", "is_group", "target_instance_id", "onebot_account",
+        "reply_plan", "part_ordinal", "text_digest", "media_count", "chars",
+    ):
+        if recorded.get(key) != requested.get(key):
+            return False
+    if recorded.get("reply_attempt", 1) != requested.get("reply_attempt", 1):
+        return False
+    if "speech" in requested or "speech" in recorded:
+        digest = (requested.get("speech") or {}).get("digest")
+        return bool(digest and digest == (recorded.get("speech") or {}).get("digest"))
+    return True
+
+
 class DeliveryService:
     """唯一写入 operations / delivery_receipts 的地方。"""
 
@@ -282,27 +309,6 @@ class DeliveryService:
                 message, actor_id, subject_id, detail, error_code=ErrorCode.internal
             )
 
-        # **段级幂等的闸门放在能力校验之后、建 operation 之前。**
-        #
-        # 为什么必须在建 operation 之前：重投（OneBot 超时重发 / 事件认领被
-        # 释放）会重新规划一遍分段。`plan_id` 由 turn 派生、段序号稳定，所以
-        # 同一个 `(plan_id, ordinal)` 就是同一段内容。查这个键就能知道：
-        #   - succeeded → 已经真的发出去过 → **跳过**（重投不许重发第 1 段）
-        #   - uncertain → 可能发出去了 → **不重发**，交给对账（`reconcile`）
-        #   - failed    → 明确没发出去 → 可以再发
-        #   - 其它（running/proposed）= 正在发/上次发到一半 → 当 uncertain
-        #
-        # 为什么必须在能力校验**之后**：渠道不支持 / 文本超限这类"根本没打算
-        # 发"的情况，不该在幂等表里留下一个"这一段可能发过了"的记录——
-        # 那会让以后每一次重投都跳过它（而且是静默的）。
-        claim: IdempotencyKey | None = None
-        if plan_id is not None and part_ordinal is not None:
-            claim, claimed = await self._claim_part(plan_id, part_ordinal)
-            if not claimed:
-                existing = await self._replay_outcome(claim)
-                if existing is not None:
-                    return existing
-
         # 对账用：**内容摘要而不是正文**。没有平台 id 的投递只能靠"平台历史
         # 里有没有同文消息"作证据，但把正文抄进 operations 等于给内容开第二份
         # 副本；摘要能比对、不能还原。
@@ -375,6 +381,32 @@ class DeliveryService:
                 bind_attempt(connector, message, actor_id, subject_id, payload)
         if message.actions:
             payload["actions"] = [action.model_dump(mode="json") for action in message.actions]
+        # **段级幂等的闸门放在能力校验之后、建 operation 之前。**
+        #
+        # 为什么必须在建 operation 之前：重投（OneBot 超时重发 / 事件认领被
+        # 释放）会重新规划一遍分段。`plan_id` 由 turn 派生、段序号稳定，所以
+        # 同一个 `(plan_id, ordinal)` 就是同一个位置。能否复用回执还要看目标与内容。查这个键可知：
+        #   - succeeded → 已经真的发出去过 → **跳过**（重投不许重发第 1 段）
+        #   - uncertain → 可能发出去了 → **不重发**，交给对账（`reconcile`）
+        #   - failed    → 明确没发出去 → 可以再发
+        #   - 其它（running/proposed）= 正在发/上次发到一半 → 当 uncertain
+        #
+        # 为什么必须在能力校验**之后**：渠道不支持 / 文本超限这类"根本没打算
+        # 发"的情况，不该在幂等表里留下一个"这一段可能发过了"的记录——
+        # 那会让以后每一次重投都跳过它（而且是静默的）。
+        claim: IdempotencyKey | None = None
+        if plan_id is not None and part_ordinal is not None:
+            claim, claimed = await self._claim_part(plan_id, part_ordinal)
+            if not claimed:
+                existing = await self._replay_outcome(claim, payload, actor_id, subject_id)
+                if existing is not None:
+                    if existing.delivered and self._before_send is not None and not await self._before_send():
+                        return DeliveryOutcome(
+                            operation_id=existing.operation_id, state=OperationState.cancelled, receipt=None,
+                            detail="回复依据已失效，不沿用上次投递结果", skipped=True,
+                        )
+                    return existing
+
         operation = await self.create_operation(
             kind="delivery",
             actor_id=actor_id,
@@ -540,7 +572,9 @@ class DeliveryService:
             return existing, False
         return row, True
 
-    async def _replay_outcome(self, claim: IdempotencyKey | None) -> DeliveryOutcome | None:
+    async def _replay_outcome(
+        self, claim: IdempotencyKey | None, requested: dict, actor_id: str, subject_id: str | None,
+    ) -> DeliveryOutcome | None:
         """重投时看**上一段**发生了什么。返回 None 表示"可以再发"。"""
         operation: Operation | None = None
         if claim is not None and claim.result_ref:
@@ -571,6 +605,17 @@ class DeliveryService:
                 detail=operation.detail or "投递已取消", skipped=True,
             )
         if state is OperationState.succeeded:
+            if not last or last.state not in (DeliveryState.sent.value, DeliveryState.delivered.value):
+                return DeliveryOutcome(
+                    operation_id=operation.id, state=OperationState.uncertain, receipt=None,
+                    detail="找不到能证明本段已送达的回执，等待核对", skipped=True,
+                )
+            if not _same_reply(operation, requested, actor_id, subject_id):
+                # The ordinal is occupied. Neither resend nor transfer the old receipt.
+                return DeliveryOutcome(
+                    operation_id=operation.id, state=OperationState.cancelled, receipt=None,
+                    detail="已确认的投递属于另一条回复，本次不续发", skipped=True,
+                )
             return DeliveryOutcome(
                 operation_id=operation.id,
                 state=state,

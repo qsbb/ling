@@ -32,6 +32,7 @@ import logging
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from functools import partial
 from typing import TYPE_CHECKING
 
 from sqlalchemy import select
@@ -44,6 +45,7 @@ from ling.infra.models import (
     DeliveryReceiptRow,
     Message,
     Operation,
+    Turn,
     Window,
     utcnow,
 )
@@ -55,6 +57,10 @@ if TYPE_CHECKING:
     from sqlalchemy.ext.asyncio import AsyncSession
 
     from ling.ports.channel import ChannelConnector
+
+    PendingAuthorization = Callable[
+        [AsyncSession, str, str, str, tuple[str, ...], ChannelConnector], Awaitable[bool],
+    ]
 
 logger = logging.getLogger("ling.domains.goals.delivery_reconcile")
 
@@ -178,24 +184,96 @@ async def _due_pending() -> list[tuple[str, str, str, str, str, str | None]]:
     return rows
 
 
-async def _actor_reply(turn_id: str) -> tuple[str, int | None] | None:
-    """这一轮已经落库的正文（生成超时后由收尾路径写入）。"""
-    async with session_scope() as session:
-        row = (
-            await session.execute(
-                select(Message.text, Window.group_reply_max_parts)
-                .join(Window, Window.id == Message.window_id)
-                .where(Message.turn_id == turn_id, Message.role == "actor")
-                .order_by(Message.sequence.desc())
-                .limit(1)
-            )
-        ).one_or_none()
-    return (row.text, row.group_reply_max_parts) if row is not None and row.text else None
+@dataclass(frozen=True)
+class _PendingReply:
+    window_id: str
+    message_id: str
+    attempt: int
+    text: str = field(repr=False)
+    max_parts: int | None
+    sources: tuple[str, ...] = field(repr=False)
+    group: bool
+    instance: tuple[str, str] | None
+    account: str | None = field(repr=False)
+
+
+class _ChangedReply(Exception):
+    """Do not use the pending operation to deliver another draft."""
+
+
+async def _actor_reply(
+    session: AsyncSession, operation_id: str, turn_id: str,
+) -> _PendingReply | None:
+    op = await session.get(Operation, operation_id, populate_existing=True)
+    if not op or op.state not in {"proposed", "running"} or op.payload.get("turn_id") != turn_id:
+        raise _ChangedReply
+    # Old operations predate binding. Only an unambiguous first attempt is compatible.
+    expected = op.payload.get("reply_attempt", 1)
+    turn = await session.get(Turn, turn_id, populate_existing=True)
+    if (type(expected) is not int or expected < 1 or (turn and turn.attempt != expected)
+            or (not turn and "reply_attempt" in op.payload)):
+        raise _ChangedReply
+    candidates = (await session.execute(
+        select(Message, Window)
+        .join(Window, Window.id == Message.window_id)
+        .where(Message.turn_id == turn_id, Message.role == "actor", Message.attempt == expected)
+        .execution_options(populate_existing=True).limit(2)
+    )).all()
+    if not candidates:
+        return None
+    if len(candidates) != 1:
+        raise _ChangedReply
+    row, window = candidates[0]
+    group = window.visibility == Visibility.group_scope.value
+    if (not group and window.visibility not in (Visibility.subject_private.value, Visibility.window_private.value)):
+        raise _ChangedReply
+    if (window.archived or window.contact_unavailable or window.actor_id != op.actor_id
+            or op.payload.get("reply_window_id", window.id) != window.id
+            or op.payload.get("reply_message_id", row.id) != row.id
+            or op.payload.get("reply_plan") != f"plan_{turn_id}"
+            or op.payload.get("is_group", group) is not group
+            or group != is_group_window_ref(window.platform_reference)
+            or window.platform_reference != op.payload.get("window_ref")
+            or window.channel != op.payload.get("channel")
+            or (not group and op.subject_id and window.subject_id != op.subject_id)
+            or (turn and turn.window_id != window.id)
+            or row.retracted_at or row.recalled_at or row.memory_hidden_at or row.recovery_record_only):
+        raise _ChangedReply
+    if not row.text or row.state not in ("completed", "stopped"):
+        return None
+    return _PendingReply(
+        window.id, row.id, row.attempt, row.text, window.group_reply_max_parts,
+        tuple(row.context_sources or ()), group, window.trusted_instance_key, window.platform_account_ref,
+    )
+
+
+async def _still_authorized(
+    session: AsyncSession, operation_id: str, turn_id: str, subject_id: str | None,
+    reply: _PendingReply, connector: ChannelConnector, verify: PendingAuthorization | None,
+) -> bool:
+    if ((reply.instance and reply.instance != getattr(connector, "_ling_instance_key", None))
+            or (reply.account and reply.account != getattr(connector, "configured_account_id", None))):
+        return False
+    try:
+        if await _actor_reply(session, operation_id, turn_id) != reply:
+            return False
+    except _ChangedReply:
+        return False
+    if await session.scalar(select(Message.id).where(
+        Message.window_id == reply.window_id, Message.turn_id == turn_id, Message.role == "user",
+        (Message.retracted_at.is_not(None) | Message.recalled_at.is_not(None) | Message.memory_hidden_at.is_not(None)),
+    ).limit(1)):
+        return False
+    if not reply.sources:
+        return True
+    if verify is None or not subject_id:
+        return False
+    return await verify(session, reply.window_id, reply.message_id, subject_id, reply.sources, connector)
 
 
 async def _pending_group_window(
     session: AsyncSession, operation_id: str, turn_id: str, window_ref: str, connector: ChannelConnector,
-    *, reserve: bool, authorized: Callable[[AsyncSession, Window, str], Awaitable[bool]] | None,
+    *, message_id: str, reserve: bool, authorized: Callable[[AsyncSession, Window, str], Awaitable[bool]] | None,
 ) -> str | None:
     """Delayed generation is still the original group turn. Recheck before every part."""
     from ling.config import get_settings
@@ -210,7 +288,7 @@ async def _pending_group_window(
     pair = (await session.execute(select(Window, Message.attempt).join(
         Message, Message.window_id == Window.id,
     ).where(
-        Message.turn_id == turn_id, Message.role == "actor", Window.actor_id == op.actor_id,
+        Message.id == message_id, Message.turn_id == turn_id, Message.role == "actor", Window.actor_id == op.actor_id,
         Message.recalled_at.is_(None), Message.retracted_at.is_(None), Message.memory_hidden_at.is_(None),
     ).order_by(Message.sequence.desc()).limit(1))).first()
     if not pair:
@@ -277,6 +355,7 @@ async def reconcile_deliveries(
     connector_for_target: Callable[[str, str, str], Awaitable[ChannelConnector | None]] | None = None,
     settle_outcome: Callable[[AsyncSession, Operation, DeliveryReceiptRow], Awaitable[None]] | None = None,
     group_authorized: Callable[[AsyncSession, Window, str], Awaitable[bool]] | None = None,
+    pending_authorized: PendingAuthorization | None = None,
     limit: int = RECONCILE_BATCH,
     pause: Callable[[float], Awaitable[None]] | None = None,
     now: datetime | None = None,
@@ -353,7 +432,12 @@ async def reconcile_deliveries(
         subject_id,
     ) in await _due_pending():
         report.pending_scanned += 1
-        reply = await _actor_reply(turn_id)
+        try:
+            async with session_scope() as session:
+                reply = await _actor_reply(session, operation_id, turn_id)
+        except _ChangedReply:
+            await _settle_pending(operation_id, ok=False, detail="原回复或发送目标已变化，取消续发")
+            continue
         if reply is None:
             # 正文还没落库：给收尾一点时间；太久了就放弃（留痕）。
             age = await _pending_age_seconds(operation_id, moment=moment)
@@ -364,24 +448,14 @@ async def reconcile_deliveries(
                     detail="生成超时后一直没有等到正文落库，放弃续发（未投递）",
                 )
             continue
-        text, group_max_parts = reply
-        connector = await _resolve(
-            connector_for, channel, connector_for_window, window_ref
-        )
+        text, group_max_parts = reply.text, reply.max_parts
+        if reply.instance and connector_for_target is not None:
+            connector = await connector_for_target(channel, window_ref, reply.instance[1])
+        else:
+            connector = await _resolve(connector_for, channel, connector_for_window, window_ref)
         if connector is None:
             continue
-        # 群聊判定走**唯一实现**（`kernel/visibility.py`）。
-        #
-        # 这里是**降级路径**：`window_ref` 来自 operation 的 payload（:138），
-        # 手上没有 Window 行，读不到权威的 `visibility` 列。所以用
-        # `is_group_window_ref()` 从标识反推——它与原来的
-        # `":group:" in window_ref` **子串**匹配的区别是：不会把
-        # `onebot:private:group:123` 这类私聊标识误判成群聊。
-        #
-        # 误判的后果在这里是分条策略错：`plan_parts` 会按群聊的上限切分，
-        # 而实际是私聊——切出来的条数不对，可能多切（多发几条消息）或少切
-        # （被平台整条拒收）。
-        is_group = is_group_window_ref(window_ref)
+        is_group = reply.group
         caps = getattr(connector, "capabilities", None)
         part_limit = None
         if callable(caps):
@@ -407,16 +481,22 @@ async def reconcile_deliveries(
         for index, part in enumerate(sendable, 1):
             try:
                 async with session_scope() as session:
+                    guard = partial(
+                        _still_authorized, session, operation_id, turn_id, subject_id, reply, connector, pending_authorized,
+                    )
+                    if not await guard():
+                        ok, cancelled = False, True
+                        break
                     if is_group:
                         verified = await _pending_group_window(
                             session, operation_id, turn_id, window_ref, connector,
-                            reserve=index == 1, authorized=group_authorized,
+                            message_id=reply.message_id, reserve=index == 1, authorized=group_authorized,
                         )
                         if not verified or (reserved_window and verified != reserved_window):
                             ok, cancelled = False, True
                             break
                         reserved_window = verified
-                    outcome = await DeliveryService(session).deliver(
+                    outcome = await DeliveryService(session, before_send=guard).deliver(
                         connector=connector,
                         message=OutboundMessage(
                             operation_id=f"op_resume_{index}",
@@ -433,6 +513,8 @@ async def reconcile_deliveries(
                             "group_paragraphs": is_group and not legacy_group_plan,
                             "group_max_parts": budget if is_group and not legacy_group_plan else None,
                             "source": "delivery.reconcile",
+                            "reply_message_id": reply.message_id,
+                            "reply_attempt": reply.attempt,
                         },
                         plan_id=plan_id,
                         part_ordinal=index,
@@ -443,7 +525,7 @@ async def reconcile_deliveries(
                 )
                 ok, uncertain = False, True
                 break
-            if outcome.delivered or (outcome.skipped and outcome.state is OperationState.succeeded):
+            if outcome.delivered:
                 # skipped 且已送达 = 这一段早就发出去了（段级幂等命中）
                 sent += 1
                 # 续发也要有节奏：连发 5 段同样是刷屏（与 bridge 同一个理由，
@@ -459,13 +541,17 @@ async def reconcile_deliveries(
 
             async with session_scope() as session:
                 await settle_turn(session, reserved_window, turn_id, confirmed=sent, uncertain=uncertain)
-                if sent == len(parts):
-                    from sqlalchemy import update
+        if parts and sent == len(parts):
+            from sqlalchemy import update
 
+            async with session_scope() as session:
+                turn = await session.get(Turn, turn_id, with_for_update=True)
+                if not turn or (turn.window_id == reply.window_id and turn.attempt == reply.attempt):
                     await session.execute(update(Message).where(
-                        Message.window_id == reserved_window, Message.turn_id == turn_id, Message.role == "actor",
-                        Message.delivery_confirmed_at.is_(None), Message.retracted_at.is_(None),
-                        Message.recalled_at.is_(None), Message.memory_hidden_at.is_(None),
+                        Message.id == reply.message_id, Message.attempt == reply.attempt,
+                        Message.window_id == reply.window_id, Message.turn_id == turn_id, Message.role == "actor",
+                        Message.text == reply.text, Message.delivery_confirmed_at.is_(None),
+                        Message.retracted_at.is_(None), Message.recalled_at.is_(None), Message.memory_hidden_at.is_(None),
                     ).values(delivery_confirmed_at=utcnow()))
         if cancelled:
             await _settle_pending(

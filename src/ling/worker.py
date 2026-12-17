@@ -3910,6 +3910,7 @@ async def _reply_in_group_window(  # noqa: ANN001
                     "parts_total": len(parts),
                     "source": "attention.tick",
                     "group_turn_id": turn.id,
+                    **({"reply_message_id": reply_message_id, "reply_attempt": reply_attempt} if reply_message_id else {}),
                     "attention_source_id": getattr(result, "target_message_id", None),
                 },
             )
@@ -4448,9 +4449,11 @@ async def handle_delivery_reconcile(payload: dict) -> None:  # noqa: ARG001
                 )
 
     from ling.kernel.onebot_group_pilot import current_worker_source
+    from ling.kernel.pending_reply import pending_sources_current
 
     report = await reconcile_deliveries(
         connector_for=lambda _channel: None, connector_for_window=_connector_for,
+        pending_authorized=pending_sources_current,
         group_authorized=current_worker_source,
         connector_for_target=_connector_for_target, settle_outcome=_settle_outcome,
     )

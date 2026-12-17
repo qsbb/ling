@@ -65,6 +65,10 @@ async def _reconcile(monkeypatch, target, state):
 @pytest.mark.parametrize("late", [DeliveryState.failed, DeliveryState.delivered])
 async def test_group_worker_updates_original_slot_once(logged_in, monkeypatch, failed, late):
     fake, op_id, row_id, window = await _unknown(logged_in, monkeypatch, failed)
+    async with session_scope() as db:
+        stored = await db.get_one(Operation, op_id)
+        assert stored.payload["reply_message_id"] == row_id
+        assert stored.payload["reply_attempt"] == (await db.get_one(Message, row_id)).attempt
     await _reconcile(monkeypatch, op_id, late)
     sent = failed - 1 + int(late == DeliveryState.delivered)
     async with session_scope() as db:
@@ -94,12 +98,16 @@ async def test_group_worker_updates_original_slot_once(logged_in, monkeypatch, f
     assert len(fake.sent) == failed
 
 
-@pytest.mark.parametrize("invalid", ["digest", "key", "source", "layout", "disabled"])
+@pytest.mark.parametrize("invalid", ["digest", "key", "source", "layout", "disabled", "attempt", "draft"])
 async def test_late_receipt_preserves_budget_but_does_not_publish_unverified_text(logged_in, monkeypatch, invalid):
     fake, op_id, row_id, window = await _unknown(logged_in, monkeypatch, 2)
     async with session_scope() as db:
         op = await db.get(Operation, op_id)
-        if invalid == "digest":
+        if invalid == "attempt":
+            op.payload = {**op.payload, "reply_attempt": 2}
+        elif invalid == "draft":
+            op.payload = {**op.payload, "reply_message_id": "different"}
+        elif invalid == "digest":
             op.payload = {**op.payload, "text_digest": "wrong"}
         elif invalid == "layout":
             op.payload = {k: v for k, v in op.payload.items() if k != "group_part_max_chars"}
