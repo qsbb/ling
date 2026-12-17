@@ -330,6 +330,8 @@ async def test_precision_in_gist_gets_compacted_per_event(
     monkeypatch.setattr(worker, "_MEMORY_ROUTER", router)
     await worker.handle_memory_gist(await latest())
     assert len(router.calls) == 2 and router.calls[1]["topic"] == TITLE
+    assert router.calls[1]["draft"] == [candidate]
+    assert [m["id"] for m in router.calls[1]["messages"]] == ["a"]
     async with session_scope() as db:
         assert set(await db.scalars(select(MemoryGist.gist))) == {GIST, second["gist"][0]["text"]}
         recent = (await db.scalars(select(MemoryGistBatch.recent))).one()

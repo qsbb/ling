@@ -124,9 +124,10 @@ async def run(
                     router, cfg, profile="memory.extract", prompt=COMPACT, require_stop=True,
                     observation={
                         "persona": persona, "topic": event.title.text,
+                        "draft": [part.text for part in event.gist],
                         "messages": [m for m in observation["messages"] if m["id"] in refs],
                     },
-                    on_failure=failed.append, limit=2048, timeout=20, allow_fallback=False,
+                    on_failure=failed.append, limit=4096, timeout=35, allow_fallback=False,
                 )
                 if failed:
                     raise RuntimeError("经历压缩未完成")
