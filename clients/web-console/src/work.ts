@@ -27,7 +27,7 @@ export interface Assignment {
   id: string;
   runner: string;
   tool?: string;
-  tool_proposal?: { name: string; kind: string; destination: string; args: Record<string, unknown> };
+  tool_proposal?: { name: string; kind: string; destination: string; args: Record<string, unknown>; rewrite?: boolean };
   state: string;
   expires_at: string;
   receipt: { verified?: boolean; data?: string; truncated?: boolean; observed_at?: string; report?: string; review?: string; native?: string; usage?: string; tokens?: number };

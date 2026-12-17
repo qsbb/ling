@@ -1409,3 +1409,37 @@ it('持续事项从原私聊视频发起读取，单次核准后区分推断与�
   expect(await panel.getByText(/模型推断/).count()).toBe(0);
   expect(await panel.evaluate(el => el.scrollWidth <= el.clientWidth + 1)).toBe(true);
 }, TIMEOUT);
+
+it('持续事项同文另稿要提示再次写入并要求独立确认', async ctx => {
+  if (skip(ctx)) return;
+  const page = await openRoute('/world', { width: 375, height: 840 }, 'life-presence');
+  page.setDefaultTimeout(4000);
+  let approved = false;
+  await page.route('**/v1/work**', async route => {
+    const req = route.request();
+    const path = new URL(req.url()).pathname;
+    const item = { id: 'note', version: approved ? 25 : 24, revision: 2, objective: '第二次写入',
+      state: 'tool', delivery: { mode: 'none', state: 'none' }, latest: 22, budget: 30, spent: 9 };
+    if (path === '/v1/work') return route.fulfill(json([item]));
+    if (path.endsWith('/events')) return route.fulfill(json([]));
+    if (path.endsWith('/commands')) {
+      const data = req.postDataJSON();
+      approved = data.action === 'approve_rewrite' && data.expected === 24 && data.target === 'note2';
+      return route.fulfill(json(item));
+    }
+    return route.fulfill(json({ ...item, requirements: '', plan: [], attempts: [{
+      id: 'note2', runner: 'tool', tool: 'desktop.write', receipt: {}, state: approved ? 'prepared' : 'approval', expires_at: NOW,
+      tool_proposal: approved ? null : { name: '写入记事本', kind: 'desktop', rewrite: true,
+        args: { text: '保留这版' }, destination: '演示电脑' },
+    }] }));
+  });
+  await page.getByText('持续事项', { exact: true }).click();
+  const panel = page.locator('.work-panel');
+  await panel.getByRole('button', { name: /第二次写入/ }).click();
+  await panel.getByText(/相同文字此前已写入/).waitFor();
+  expect(await panel.getByRole('button', { name: '允许本次写入' }).count()).toBe(0);
+  expect(await panel.locator('pre').textContent()).toEqual('保留这版');
+  await panel.getByRole('button', { name: '确认再次写入' }).click();
+  await panel.getByText(/写入记事本 · 待执行/).waitFor();
+  expect(approved).toBe(true);
+}, TIMEOUT);

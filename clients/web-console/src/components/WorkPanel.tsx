@@ -8,7 +8,7 @@ import '../work.css';
 
 const labels: Record<string, string> = {
   tool: '等待工具', tool_registered: '登记工具调用', tool_started: '领取工具调用', tool_blocked: '工具未执行',
-  read_tool: '重读工具回执', approve_tool: '允许本次调用', tool_dispatch: '开始外部调用',
+  read_tool: '重读工具回执', approve_tool: '允许本次调用', approve_rewrite: '确认再次写入', tool_dispatch: '开始外部调用',
   tool_result: '记录工具结果', tool_late: '工具结果已过时', stop_tool: '停止调用', denied: '未获许可',
   plan_recovered: '找回保留稿', timeout: '调用超时',
   waiting_job: '等待作业回执', job_queued: '作业已排队',
@@ -148,6 +148,7 @@ const toolNames: Record<string, string> = { 'media.watch_video': '读取视频',
 function ToolCall({ a, act }: { a: Assignment; act: Command }) {
   const proposal = a.tool_proposal;
   const desktop = a.tool === 'desktop.write';
+  const rewrite = desktop && proposal?.rewrite === true;
   const video = a.tool === 'media.watch_video';
   const name = proposal?.name ?? (a.tool ? toolNames[a.tool] ?? a.tool : '工具调用');
   return <div className="work-branch">
@@ -157,12 +158,16 @@ function ToolCall({ a, act }: { a: Assignment; act: Command }) {
         <p>{desktop ? '配对电脑' : video ? '视频模型' : proposal.kind.toUpperCase()} · {proposal.destination}</p>
         {video ? <p>原私聊视频 · {String(proposal.args.evidence_id)}</p>
           : <pre>{desktop ? String(proposal.args.text) : JSON.stringify(proposal.args, null, 2)}</pre>}
-        <small>{desktop ? '将在电脑上打开记事本并写入上方原文。'
+        <small>{rewrite ? '相同文字此前已写入。确认后会再次打开记事本并写入上方原文。'
+          : desktop ? '将在电脑上打开记事本并写入上方原文。'
           : video ? '优先使用已有描述。否则将视频抽帧发送给上方模型，可能计费。'
           : '仅允许将这些参数发送一次，外部服务可能计费。'}有效至 {formatSessionTime(a.expires_at)}</small>
       </> : <p>调用条件已变化，请拒绝后重新核对。</p>}
       <div className="work-actions">
-        {proposal && <button className={button} onClick={() => act('approve_tool', { target: a.id })}>{desktop ? '允许本次写入' : video ? '允许本次读取' : '允许本次调用'}</button>}
+        {proposal && <button className={button}
+          onClick={() => act(rewrite ? 'approve_rewrite' : 'approve_tool', { target: a.id })}>
+          {rewrite ? '确认再次写入' : desktop ? '允许本次写入' : video ? '允许本次读取' : '允许本次调用'}
+        </button>}
         <button className={button} onClick={() => act('stop_tool', { target: a.id })}>拒绝调用</button>
       </div>
     </>}
