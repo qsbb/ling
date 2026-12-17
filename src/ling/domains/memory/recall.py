@@ -40,6 +40,8 @@ class RecallDiagnostics:
     assertion_paths: RecallPathCounts = field(default_factory=RecallPathCounts)
     episode_fetched: int = 0
     episode_deduped: int = 0
+    gist_candidates: int = 0
+    recent_candidates: int = 0
     filtered_out: int = 0
     absolute_gate_rejected: int = 0
     relative_floor_rejected: int = 0
@@ -604,6 +606,7 @@ def _scene_topics(query: str, topics: list[set[str]]) -> list[set[str]]:
 async def _gist_hits(
     session: AsyncSession, *, audience: MemoryAudience, allowed: set[str], topics: list[set[str]],
     query: str, explicit: bool, now: datetime, retention_days: int, half_life: float,
+    diagnostics: RecallDiagnostics,
 ) -> list[MemoryHit]:
     from datetime import timedelta
 
@@ -670,21 +673,41 @@ async def _gist_hits(
     document = func.lower(func.concat_ws(" ", Gist.title, Gist.gist, details))
     matches = [document.contains(t.lower(), autoescape=True) for t in terms]
     weight = sum((case((m, 1), else_=0) for m in matches), literal(0))
+    # A paraphrase may separate the characters of a compound. Among equal
+    # bigram hits, prefer wider cue coverage *before* the candidate cap.
+    # A single character never admits an event on its own.
+    cue = "".join(sorted({c for term in terms for c in term if "\u4e00" <= c <= "\u9fff"}))
+    missing = func.length(func.translate(literal(cue), document, ""))
     rows = await session.execute(
-        select(Gist, Batch).join(Batch, Batch.id == Gist.batch_id).where(
+        select(Gist, Batch, weight.label("matches"), missing.label("missing")).join(
+            Batch, Batch.id == Gist.batch_id,
+        ).where(
             *scope, available_batch(now=now, retention_days=retention_days, group_sources=group_sources),
             Gist.muted.is_(False), or_(*matches),
             not_folded(audience.subject_id, retention_days) if not group else literal(True),
-        ).order_by(weight.desc(), Gist.mentioned_at.desc(), Gist.id).limit(_EPISODE_LIMIT)
+        ).order_by(weight.desc(), missing, Gist.mentioned_at.desc(), Gist.id).limit(_EPISODE_LIMIT)
     )
     scene = _scene_topics(query, topics) if not group and not explicit else []
-    for event, batch in rows:
+    # Relaxing the normal gate for an explicit recollection can also
+    # retrieve unrelated scenes through a single verb. For a single cue,
+    # grant that exception only to the best lexical match(es).
+    single = explicit and not wants_history(query) and sum(
+        bool(_topic_tokens(part)) for part in _QUERY_CLAUSES.findall(query)
+    ) == 1
+    best: tuple[int, int] | None = None
+    for event, batch, count, omitted in rows:
         detail = event.detail if not group and batch.window_id == audience.window_id else None
         scene_match = (
             scene and batch.window_id == audience.window_id
             and _word_match(f"{event.title} {event.gist}", scene, explicit=False)
         )
-        if scene_match or _word_match(f"{event.title} {event.gist} {detail or ''}", topics, explicit=explicit):
+        candidate = f"{event.title} {event.gist} {detail or ''}"
+        if scene_match or _word_match(candidate, topics, explicit=explicit):
+            diagnostics.gist_candidates += 1
+            if best is None:
+                best = (count, omitted)
+            if single and (count, omitted) != best and not _word_match(candidate, topics, explicit=False):
+                continue
             ids = [mid for refs in event.evidence["gist"] for mid in refs]
             text = event.gist
             old = (now - event.mentioned_at).days >= half_life
@@ -821,11 +844,13 @@ async def recall(
         and service.policy.max_injected_memories > 0 and audience.subject_id == subject_id
         and audience.window_id == trace_window_id
     ):
-        eligible.extend(await _gist_hits(
+        recalled = await _gist_hits(
             session, audience=audience, allowed=allowed, topics=topics, query=query, explicit=explicit,
             now=now, retention_days=service.policy.max_retention_days,
-            half_life=service.policy.recency_half_life_days,
-        ))
+            half_life=service.policy.recency_half_life_days, diagnostics=diag,
+        )
+        diag.recent_candidates = sum(h.kind == "recent" for h in recalled)
+        eligible.extend(recalled)
     episode_order = {ep.id: i for i, ep in enumerate(episode_rows)}
     eligible.sort(key=lambda h: (-h.score, -h.confidence, episode_order.get(h.memory_id, -1)))
     clusters = _episode_clusters(episodes)
@@ -850,5 +875,8 @@ async def recall(
     diag.budget_truncated = max(0, len(above_floor) - limit)
     result.filtered_out = diag.filtered_out + diag.relative_floor_rejected
     result.hits = above_floor[:limit]
-    result.strategy = "rrf+mmr (assertion+episode)"
+    result.strategy = (
+        "rrf+mmr (assertion+gist)" if use_gists else
+        "rrf+mmr (assertion)" if records_on_request else "rrf+mmr (assertion+episode)"
+    )
     return await service._finish_recall(result, query, trace_window_id) if record_log else result

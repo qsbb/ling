@@ -2368,6 +2368,14 @@ class ContextCompiler:
             elif retrieved is not None:
                 recall, recall_dates, candidate_ids = retrieved
                 compiled_meta.update(candidate_ids)
+                if self._memory_policy.gist_mode == "active":
+                    # Counts only. An absent metric distinguishes a skipped or
+                    # unavailable lookup from an empty, authorized one.
+                    for kind in ("gist", "recent"):
+                        compiled_meta[f"{kind}_candidates"] = (
+                            recall.diagnostics.gist_candidates if kind == "gist" else recall.diagnostics.recent_candidates
+                        )
+                        compiled_meta[f"{kind}_shortlist"] = sum(h.kind == kind for h in recall.hits)
         recall.hits = [hit for hit in recall.hits if not blocks_topic(hit.text, topic_boundaries)]
         tentative_ids: set[str] = set()
         tone_only_ids: set[str] = set()
@@ -2611,6 +2619,9 @@ class ContextCompiler:
             selected = []
             memory_sources = {}
         selected_ids = [hit.memory_id for hit in selected]
+        if "gist_candidates" in compiled_meta:
+            for kind in ("gist", "recent"):
+                compiled_meta[f"{kind}_selected"] = sum(h.kind == kind for h in selected)
         if recall.hits:
             compiled_meta["evidence_selected"] = len(selected_ids)
             compiled_meta["evidence_dropped"] = len(recall.hits) - len(selected_ids)

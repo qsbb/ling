@@ -527,6 +527,19 @@ async def original_projection(
     return f"gist_original:{source.id}:{hashlib.sha256(repr(basis).encode()).hexdigest()}"
 
 
+def _interrupted_cue(topic: str) -> str | None:
+    """Recognize a short, interrupted phrase without treating a shared noun as a quote."""
+    runs = re.findall(r"[\u4e00-\u9fff]{2,}|[a-zA-Z0-9_]{2,}", topic)
+    if len(runs) != 1 or not re.fullmatch(r"[\u4e00-\u9fff]{4,12}", runs[0]):
+        return None
+    # Require an intact leading bigram, then at least 3/4 of the whole
+    # phrase in order within one clause, with a single short interjection.
+    cue = runs[0][:(3 * len(runs[0]) + 3) // 4]
+    return "|".join(
+        cue[:i] + "[，,、 ]?[一-鿿]{1,3}" + cue[i:] for i in range(2, len(cue))
+    )
+
+
 async def search_originals(
     session: AsyncSession,
     *,
@@ -565,14 +578,16 @@ async def search_originals(
         topic = _QUOTE_INSTRUCTIONS.sub(" ", topic)
     terms = sorted(_topic_tokens(topic), key=lambda term: (-len(term), term))[:12]
     rank: ColumnElement[int] = literal(0)
+    interrupted = _interrupted_cue(topic) if anchor_only and window.visibility in PRIVATE_VISIBILITIES else None
+    required = ((2 if anchor_only else 1) * len(terms) + 2) // 3
     if terms:
         matches = [Message.text.icontains(term, autoescape=True) for term in terms]
         for match in matches:
             rank += case((match, 1), else_=0)
-        # A single shared noun can be a useful memory cue, but cannot justify
-        # quoting a different utterance. Require two thirds of the topic grams.
-        coverage = 2 if anchor_only else 1
-        base = base.where(rank >= (coverage * len(terms) + 2) // 3)
+        matched = rank >= required
+        if interrupted:
+            matched = or_(matched, Message.text.regexp_match(interrupted))
+        base = base.where(matched)
     indexed = base.join(MemoryEpisode, MemoryEpisode.source_message_id == Message.id).where(
         MemoryEpisode.subject_id == subject_id, MemoryEpisode.window_id == window.id,
         MemoryEpisode.source_visibility == window.visibility,
@@ -580,8 +595,16 @@ async def search_originals(
     )
     ordered = Message.sequence.asc() if earliest else Message.sequence.desc()
     ordering = (ordered, rank.desc()) if earliest and not anchor_only else (rank.desc(), ordered)
-    candidates = await session.scalars(indexed.order_by(*ordering).limit(1))
-    anchor = candidates.first()
+    if interrupted:
+        matches_by_id = (await session.execute(
+            indexed.add_columns(rank).order_by(*ordering).limit(2)
+        )).all()
+        # A looser wording match has no authority to choose between sources.
+        if len(matches_by_id) > 1 and matches_by_id[0][1] < required:
+            return OriginalSearch("no_match", [])
+        anchor = matches_by_id[0][0] if matches_by_id else None
+    else:
+        anchor = await session.scalar(indexed.order_by(*ordering).limit(1))
     if anchor_only:
         # An imprecise cue, forwarded preview or truncated source cannot support a verbatim quote.
         if not terms or not anchor or len(anchor.text) > MAX_ORIGINAL_CHARS or anchor.recovery_record_only:
