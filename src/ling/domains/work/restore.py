@@ -6,6 +6,7 @@ import sys
 
 from sqlalchemy import select
 
+from ling.domains.knowledge.service import KnowledgeService
 from ling.domains.work.jobs import retire
 from ling.domains.work.service import attempts, erase, record, update_progress
 from ling.infra.models import WorkPolicy, WorkRow
@@ -14,6 +15,7 @@ from ling.infra.models import WorkPolicy, WorkRow
 async def quarantine(db, markers):
     # Old snapshots cannot prove that an effect has not occurred in the meantime.
     # Keep the budget spent, invalidate capabilities and require an explicit restart.
+    await KnowledgeService(db).suspend_restored_work_grants()
     for policy in await db.scalars(select(WorkPolicy).with_for_update()):
         policy.revision += 1
         policy.options = {

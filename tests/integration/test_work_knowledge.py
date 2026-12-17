@@ -21,6 +21,7 @@ async def add(e, body, *, visibility="public", source="user_statement"):
             topic="lilac",
             claim=body,
             visibility=visibility,
+            allow_work=visibility == "public",
             source_kind=source,
             source_url="https://archive.example.test/lilac" if source != "user_statement" else None,
         ),
@@ -54,6 +55,7 @@ async def test_owner_can_supply_an_update_without_publishing_private_or_other_pe
             source_url=None,
             owner_subject_id="subj_other",
             visibility="public",
+            allow_work=True,
         )
         assert other.item_id != private["item_id"]
     t = utcnow() + timedelta(minutes=2)
@@ -62,7 +64,12 @@ async def test_owner_can_supply_an_update_without_publishing_private_or_other_pe
     if source == "file":
         imported = await e.client.post(
             "/v1/knowledge/import",
-            json={"filename": "lilac.md", "content": "# lilac\n四月末花期", "visibility": "public"},
+            json={
+                "filename": "lilac.md",
+                "content": "# lilac\n四月末花期",
+                "visibility": "public",
+                "allow_work": True,
+            },
         )
         assert imported.status_code == 200, imported.text
         item = imported.json()["items"][0]
@@ -77,8 +84,13 @@ async def test_owner_can_supply_an_update_without_publishing_private_or_other_pe
     assert len(rows) == 1 and "四月末花期" in rows[0]["excerpt"]
     assert rows[0]["id"] == item["item_id"] and rows[0]["origin"] == "owner"
     assert rows[0]["source_kind"] == ("user_statement" if source == "file" else source)
-    assert item["visibility"] == "public" and item["editable"] and item["updated_at"]
-    assert private["visibility"] == "subject_private"
+    assert (
+        item["visibility"] == "public"
+        and item["allow_work"]
+        and item["editable"]
+        and item["updated_at"]
+    )
+    assert private["visibility"] == "subject_private" and not private["allow_work"]
     async with session_scope() as db:
         assert not (await search_observation(db, "lilac"))["items"]
         svc = KnowledgeService(db)
@@ -111,7 +123,7 @@ async def test_owner_revision_rechecks_before_any_reply_and_regrant_does_not_reu
     else:
         disabled = await patch(e, item, visibility="subject_private")
         if update == "restore":
-            await patch(e, disabled, visibility="public")
+            await patch(e, disabled, visibility="public", allow_work=True)
     assert (await get(e, wid))["sources_changed"]
     await get(e, wid, f"/artifacts/{old}", 404)
     t = utcnow() + timedelta(minutes=5)
@@ -136,12 +148,12 @@ async def test_visibility_can_be_changed_without_losing_a_concurrent_edit(logged
     assert "owner_subject_id" not in str(rows)
     await patch(e, rows[shared], code=404, visibility="subject_private")
     newer = await patch(e, mine, claim="新内容")
-    await patch(e, mine, code=409, visibility="public")
+    await patch(e, mine, code=409, visibility="public", allow_work=True)
     wid = (await post(e, dict(objective="花期")))["id"]
     await decide(e, "search", text="lilac")
     view = await decide(e, "wait", condition="knowledge_changed")
     assert "共有花期" in str(view) and "新内容" not in str(view)
-    changed = await patch(e, newer, visibility="public")
+    changed = await patch(e, newer, visibility="public", allow_work=True)
     assert changed["claim"] == "新内容"
     t = utcnow() + timedelta(minutes=3)
     await tick(e, t, dict(action="search", text="lilac"))
@@ -248,3 +260,77 @@ async def test_changed_material_can_displace_older_equal_ranked_entries(logged_i
         "记事1",
     ]
     assert (await get(e, wid))["state"] == "input"
+
+
+@pytest.mark.parametrize("method", ["import", "create"])
+async def test_old_client_or_material_edit_does_not_grant_work_access(logged_in, method):
+    e = logged_in
+    wid, before = await waiting(e)
+    if method == "import":
+        response = await e.client.post(
+            "/v1/knowledge/import",
+            json={"content": "# lilac\n旧版资料", "filename": "lilac.md", "visibility": "public"},
+        )
+        entry = response.json()["items"][0]
+    else:
+        entry = (
+            await e.client.post(
+                "/v1/knowledge", json=dict(topic="lilac", claim="旧版资料", visibility="public")
+            )
+        ).json()
+    async with session_scope() as db:
+        svc = KnowledgeService(db)
+        assert [h.item_id for h in await svc.search("lilac", subject_id=e.subject_id)] == [
+            entry["item_id"]
+        ]
+        assert not await svc.search("lilac", subject_id=e.subject_id, for_work=True)
+    assert not entry["allow_work"] and entry["visibility"] == "public"
+    changed = await patch(e, entry, claim="只在原范围使用", visibility="public")
+    assert not changed["allow_work"]
+    t = utcnow() + timedelta(minutes=2)
+    await tick(e, t)
+    assert (await get(e, wid))["spent"] == before["spent"]
+    await patch(e, changed, code=422, visibility="subject_private", allow_work=True)
+    await patch(e, changed, code=422, allow_work="yes")
+    current = await patch(e, changed, allow_work=True)
+    assert current["allow_work"] and current["updated_at"] != changed["updated_at"]
+    awake = await tick(e, t + timedelta(minutes=2), dict(action="search", text="lilac"))
+    assert awake["上一步观察"]["knowledge_changed"]
+    view = await tick(e, t + timedelta(minutes=3), dict(action="write", text="第一稿"))
+    assert "只在原范围使用" in str(view["上一步观察"])
+    old = (await get(e, wid))["latest"]
+    assert (await get(e, wid, f"/artifacts/{old}"))["body"] == "第一稿"
+    denied = await patch(e, current, allow_work=False)
+    assert not denied["allow_work"] and denied["visibility"] == "public"
+    assert (await get(e, wid))["sources_changed"]
+    again = await patch(e, denied, allow_work=True)
+    assert again["allow_work"] and (await get(e, wid))["sources_changed"]
+    await get(e, wid, f"/artifacts/{old}", 404)
+
+
+async def test_restore_suspends_background_use_of_personal_items_only(logged_in):
+    from ling.domains.work.restore import quarantine
+
+    e = logged_in
+    shared = await fact("lilac", "共享条目")
+    item = await add(e, "个人条目")
+    async with session_scope() as db:
+        svc = KnowledgeService(db)
+
+        async def lookup():
+            return {
+                h.item_id for h in await svc.search("lilac", subject_id=e.subject_id, for_work=True)
+            }
+
+        assert await lookup() == {shared, item["item_id"]}
+        await quarantine(db, {})
+        assert await lookup() == {shared}
+        assert {h.item_id for h in await svc.search("lilac", subject_id=e.subject_id)} == {
+            shared,
+            item["item_id"],
+        }
+    await patch(e, item, code=409, allow_work=True)
+    rows = (await e.client.get("/v1/knowledge")).json()["items"]
+    restored = next(it for it in rows if it["item_id"] == item["item_id"])
+    assert not restored["allow_work"]
+    assert (await patch(e, restored, allow_work=True))["allow_work"]

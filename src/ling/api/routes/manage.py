@@ -16,7 +16,15 @@ from datetime import UTC, datetime, time
 from typing import TYPE_CHECKING, Annotated, Any, Literal
 
 from fastapi import APIRouter, Query, Request, Response
-from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, StringConstraints, model_validator
+from pydantic import (
+    AwareDatetime,
+    BaseModel,
+    ConfigDict,
+    Field,
+    StrictBool,
+    StringConstraints,
+    model_validator,
+)
 from sqlalchemy import select
 
 from ling.api.deps import ConfigDep, CurrentAuth, DbSession, SettingsDep
@@ -1435,6 +1443,7 @@ class KnowledgeCreateRequest(BaseModel):
     source_kind: Literal["user_statement", "verified_source", "external_observation"] = "user_statement"
     ttl_hours: int | None = Field(default=None, ge=1, le=87600)
     visibility: Literal["subject_private", "public"] = "subject_private"
+    allow_work: StrictBool = False
 
 
 class KnowledgeImportRequest(BaseModel):
@@ -1444,6 +1453,7 @@ class KnowledgeImportRequest(BaseModel):
     content: str = Field(min_length=1, max_length=200000)
     ttl_hours: int | None = Field(default=None, ge=1, le=87600)
     visibility: Literal["subject_private", "public"] = "subject_private"
+    allow_work: StrictBool = False
 
 
 class KnowledgeUpdateRequest(BaseModel):
@@ -1455,6 +1465,7 @@ class KnowledgeUpdateRequest(BaseModel):
     claim: str | None = Field(default=None, min_length=1, max_length=4000)
     ttl_hours: int | None = Field(default=None, ge=1, le=87600)
     visibility: Literal["subject_private", "public"] | None = None
+    allow_work: StrictBool | None = None
 
 
 def _knowledge_item_dict(k: KnowledgeView) -> dict[str, Any]:
@@ -1463,6 +1474,7 @@ def _knowledge_item_dict(k: KnowledgeView) -> dict[str, Any]:
         "editable": k.editable,
         "updated_at": k.updated_at.isoformat() if k.updated_at else None,
         "visibility": k.visibility,
+        "allow_work": k.allow_work,
         "topic": k.topic,
         "claim": k.claim,
         "source_url": k.source_url,
@@ -1504,6 +1516,7 @@ async def add_knowledge(
             ttl_hours=body.ttl_hours,
             owner_subject_id=auth.user.subject_id,
             visibility=body.visibility,
+            allow_work=body.allow_work,
         )
     except ValueError as exc:
         raise LingError(ErrorCode.invalid_request, str(exc), status_code=422) from exc
@@ -1521,6 +1534,7 @@ async def import_knowledge(
             content=body.content,
             ttl_hours=body.ttl_hours,
             visibility=body.visibility,
+            allow_work=body.allow_work,
         )
     except ValueError as exc:
         raise LingError(ErrorCode.invalid_request, str(exc), status_code=422) from exc
@@ -1543,6 +1557,7 @@ async def update_knowledge(
             claim=body.claim,
             ttl_hours=ttl_arg,
             visibility=body.visibility,
+            allow_work=body.allow_work,
             expected_updated_at=body.expected_updated_at,
         )
     except KnowledgeChanged as exc:

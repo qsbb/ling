@@ -2685,6 +2685,8 @@ class KnowledgeItem(Base, TimestampMixin):
     visibility: Mapped[str] = mapped_column(
         String(32), default="subject_private", server_default="subject_private"
     )
+    # An older "public" selection did not mention use in ongoing work.
+    work_granted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
 
 class DeviceRow(Base, TimestampMixin):

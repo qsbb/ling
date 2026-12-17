@@ -15,7 +15,7 @@ from types import EllipsisType
 from typing import TYPE_CHECKING
 from urllib.parse import urlsplit
 
-from sqlalchemy import ColumnElement, SQLColumnExpression, or_, select
+from sqlalchemy import ColumnElement, SQLColumnExpression, inspect, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ling.infra.memory_privacy import open_purge_exists
@@ -44,7 +44,8 @@ def knowledge_visible_to(subject_id: str | SQLColumnExpression[str | None] | Non
 def work_knowledge_visible_to(subject_id: str | None) -> ColumnElement[bool]:
     """Personal entries are opt-in for their owner's work, never shared with other subjects."""
     return knowledge_visible_to(subject_id) & or_(
-        KnowledgeItem.owner_subject_id.is_(None), KnowledgeItem.visibility == "public",
+        KnowledgeItem.owner_subject_id.is_(None),
+        (KnowledgeItem.visibility == "public") & KnowledgeItem.work_granted_at.is_not(None),
     )
 
 
@@ -79,6 +80,7 @@ class KnowledgeView:
     visibility: str = "subject_private"
     editable: bool = False
     updated_at: datetime | None = None
+    allow_work: bool = False
 
 
 def _query_terms(query: str, *, min_len: int = 2) -> list[str]:
@@ -233,6 +235,7 @@ class KnowledgeService:
         ttl_hours: int | None = DEFAULT_TTL_HOURS,
         owner_subject_id: str | None = None,
         visibility: str = "subject_private",
+        allow_work: bool = False,
     ) -> KnowledgeView:
         if source_kind not in {"verified_source", "external_observation", "user_statement"}:
             raise ValueError("知识来源必须是已核验来源、外部观察或用户陈述")
@@ -254,6 +257,8 @@ class KnowledgeService:
         valid_until = (
             None if ttl_hours is None else now + timedelta(hours=max(1, ttl_hours))
         )
+        if allow_work and (not owner_subject_id or visibility != "public"):
+            raise ValueError("只有本人选择私聊和持续事项时可以授权")
         row = KnowledgeItem(
             id=new_id("kn"),
             topic=topic_clean[:200],
@@ -265,6 +270,7 @@ class KnowledgeService:
             confidence=max(0.0, min(1.0, confidence)),
             owner_subject_id=owner_subject_id,
             visibility=visibility,
+            work_granted_at=now if allow_work else None,
         )
         self._session.add(row)
         await self._session.flush()
@@ -429,12 +435,15 @@ class KnowledgeService:
         claim: str | None = None,
         ttl_hours: int | None | EllipsisType = ...,
         visibility: str | None = None,
+        allow_work: bool | None = None,
         expected_updated_at: datetime | None = None,
     ) -> KnowledgeView | None:
         """仅允许修改归属 owner_subject_id 的知识条目；跨主体或不存在返回 None。"""
         row = await self._owned_for_update(item_id, owner_subject_id, expected_updated_at)
         if row is None:
             return None
+        if allow_work and ((visibility or row.visibility) != "public" or not expected_updated_at):
+            raise ValueError("请先核对当前版本，再选择私聊和我的持续事项")
         now = datetime.now(UTC)
         if topic is not None:
             topic_clean = topic.strip()
@@ -454,8 +463,28 @@ class KnowledgeService:
             if visibility not in {"subject_private", "public"}:
                 raise ValueError("visibility 必须是 subject_private 或 public")
             row.visibility = visibility
+        if allow_work is False or row.visibility != "public":
+            row.work_granted_at = None
+        elif allow_work is True and row.work_granted_at is None:
+            row.work_granted_at = now
         await self._session.flush()
         return self._view(row, now)
+
+    async def suspend_restored_work_grants(self) -> None:
+        """A backup predates possible withdrawals. Preserve the owner's private use."""
+        # Offline recovery runs on the backup schema before normal startup
+        # migrations. Pre-grant backups have nothing to suspend.
+        connection = await self._session.connection()
+        columns = await connection.run_sync(
+            lambda conn: inspect(conn).get_columns(KnowledgeItem.__tablename__)
+        )
+        if not any(column["name"] == "work_granted_at" for column in columns):
+            return
+        await self._session.execute(
+            update(KnowledgeItem)
+            .where(KnowledgeItem.work_granted_at.is_not(None))
+            .values(work_granted_at=None, updated_at=datetime.now(UTC))
+        )
 
     async def _owned_for_update(
         self, item_id: str, owner_subject_id: str, expected_updated_at: datetime | None,
@@ -492,6 +521,7 @@ class KnowledgeService:
         content: str,
         ttl_hours: int | None = None,
         visibility: str = "subject_private",
+        allow_work: bool = False,
     ) -> list[KnowledgeView]:
         """按文档结构切分并批量写入 user_statement 知识条目。"""
         chunks = split_document_chunks(filename, content)
@@ -505,6 +535,7 @@ class KnowledgeService:
                 ttl_hours=ttl_hours,
                 owner_subject_id=owner_subject_id,
                 visibility=visibility,
+                allow_work=allow_work,
             )
             views.append(view)
         return views
@@ -538,4 +569,7 @@ class KnowledgeService:
             visibility=row.visibility if row.owner_subject_id else "public",
             editable=row.owner_subject_id is not None,
             updated_at=row.updated_at,
+            allow_work=row.owner_subject_id is None or (
+                row.visibility == "public" and row.work_granted_at is not None
+            ),
         )
