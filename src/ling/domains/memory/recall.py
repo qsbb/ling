@@ -679,21 +679,12 @@ async def _gist_hits(
     details = case((same, Gist.detail), else_=None) if not group else literal("")
     document = func.lower(func.concat_ws(" ", Gist.title, Gist.gist, details))
     matches = [document.contains(t.lower(), autoescape=True) for t in terms]
-    weight = sum((case((m, 1), else_=0) for m in matches), literal(0))
+    weight: ColumnElement[int] = sum((case((m, 1), else_=0) for m in matches), literal(0))
     # A paraphrase may separate the characters of a compound. Among equal
     # bigram hits, prefer wider cue coverage *before* the candidate cap.
     # A single character never admits an event on its own.
     cue = "".join(sorted({c for term in terms for c in term if "\u4e00" <= c <= "\u9fff"}))
-    missing = func.length(func.translate(literal(cue), document, ""))
-    rows = await session.execute(
-        select(Gist, Batch, weight.label("matches"), missing.label("missing")).join(
-            Batch, Batch.id == Gist.batch_id,
-        ).where(
-            *scope, available_batch(now=now, retention_days=retention_days, group_sources=group_sources),
-            Gist.muted.is_(False), or_(*matches),
-            not_folded(audience.subject_id, retention_days) if not group else literal(True),
-        ).order_by(weight.desc(), missing, Gist.mentioned_at.desc(), Gist.id).limit(_EPISODE_LIMIT)
-    )
+    missing: ColumnElement[int] = func.length(func.translate(literal(cue), document, ""))
     scene = _scene_topics(query, topics) if not group and not explicit else []
     # Relaxing the normal gate for an explicit recollection can also
     # retrieve unrelated scenes through a single verb. For a single cue,
@@ -701,15 +692,38 @@ async def _gist_hits(
     single = explicit and not wants_history(query) and sum(
         bool(_topic_tokens(part)) for part in _QUERY_CLAUSES.findall(query)
     ) == 1
+    filters = (
+        *scope, available_batch(now=now, retention_days=retention_days, group_sources=group_sources),
+        Gist.muted.is_(False), not_folded(audience.subject_id, retention_days) if not group else literal(True),
+    )
+    query_rows = select(Gist, Batch).join(Batch, Batch.id == Gist.batch_id).where(*filters)
+    by_source: ColumnElement[bool] = literal(False)
+    if single and not group and len(terms) >= 2 and _EXPLICIT_RECALL.search(query):
+        from ling.domains.memory.experience import asks_for_originals
+        from ling.domains.memory.gist_cues import citation_matches
+
+        if not asks_for_originals(query):
+            cues = citation_matches(audience.window_id, filters, terms, cue)
+            query_rows = query_rows.outerjoin(cues, cues.c.id == Gist.id)
+            by_source = cues.c.id.is_not(None)
+            # Two ways to find the same event. Do not double count a word
+            # merely because the model kept it when summarizing.
+            missing = case((cues.c.hits >= weight, func.least(missing, cues.c.missing)), else_=missing)
+            weight = func.greatest(weight, cues.c.hits)
+    rows = await session.execute(
+        query_rows.add_columns(weight.label("matches"), missing.label("missing"), by_source.label("by_source"))
+        .where(or_(*matches, by_source))
+        .order_by(weight.desc(), missing, Gist.mentioned_at.desc(), Gist.id).limit(_EPISODE_LIMIT)
+    )
     best: tuple[int, int] | None = None
-    for event, batch, count, omitted in rows:
+    for event, batch, count, omitted, cited in rows:
         detail = event.detail if not group and batch.window_id == audience.window_id else None
         scene_match = (
             scene and batch.window_id == audience.window_id
             and _word_match(f"{event.title} {event.gist}", scene, explicit=False)
         )
         candidate = f"{event.title} {event.gist} {detail or ''}"
-        if scene_match or _word_match(candidate, topics, explicit=explicit):
+        if cited or scene_match or _word_match(candidate, topics, explicit=explicit):
             diagnostics.gist_candidates += 1
             if best is None:
                 best = (count, omitted)
