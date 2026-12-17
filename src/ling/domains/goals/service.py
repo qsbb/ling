@@ -8,12 +8,15 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta, tzinfo
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from sqlalchemy import ColumnElement, SQLColumnExpression, and_, case, delete, func, or_, select
+from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ling.api.errors import not_found
@@ -21,6 +24,7 @@ from ling.domains.conversation.service import completed_actor_message
 from ling.infra.models import (
     CommitmentRow,
     GoalRow,
+    IdempotencyKey,
     MemoryPurgeTombstone,
     Message,
     Subject,
@@ -158,6 +162,15 @@ class GoalView:
     state: str
     progress: float
     note: str | None
+    revision: str
+
+
+class GoalConflict(ValueError):
+    pass
+
+
+def _fingerprint(value: object) -> str:
+    return hashlib.sha256(json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode()).hexdigest()
 
 
 @dataclass(frozen=True)
@@ -192,37 +205,79 @@ class GoalsService:
     # ---------------------------------------------------------- 目标
 
     async def create_goal(
-        self, *, title: str, horizon: str = "short", note: str | None = None
+        self, *, title: str, horizon: str = "short", note: str | None = None,
+        request_key: str | None = None,
     ) -> GoalView:
+        goal_id = new_id("goal")
+        title = title.strip()[:200]
+        if not title:
+            raise ValueError("方向不能为空")
+        if request_key is not None:
+            # Concurrent retries share an ID, even after a later change of mind.
+            scope = "goal.create"
+            key = _fingerprint([self._actor_id, request_key])
+            signature = _fingerprint([title, horizon, note])
+            inserted = await self._session.scalar(
+                insert(IdempotencyKey).values(
+                    id=new_id("idem"), scope=scope, key=key,
+                    result_ref=f"{goal_id}:{signature}",
+                )
+                .on_conflict_do_nothing(index_elements=["scope", "key"])
+                .returning(IdempotencyKey.id)
+            )
+            if not inserted:
+                result = await self._session.scalar(
+                    select(IdempotencyKey.result_ref).where(
+                        IdempotencyKey.scope == scope, IdempotencyKey.key == key
+                    )
+                )
+                previous, _, stamp = (result or "").partition(":")
+                if stamp != signature:
+                    raise GoalConflict("创建请求的内容已变化")
+                old = await self._session.get(GoalRow, previous)
+                if not old or old.actor_id != self._actor_id:
+                    raise GoalConflict("原方向已不可用")
+                return self._goal_view(old)
         row = GoalRow(
-            id=new_id("goal"),
-            actor_id=self._actor_id,
-            title=title.strip()[:200],
+            id=goal_id, actor_id=self._actor_id, title=title,
             horizon=horizon if horizon in {"short", "long"} else "short",
-            state="active",
-            progress=0.0,
-            note=note,
+            state="active", progress=0.0, note=note,
         )
         self._session.add(row)
         await self._session.flush()
         return self._goal_view(row)
 
     async def update_goal(
-        self, goal_id: str, *, progress: float | None = None, state: str | None = None
+        self, goal_id: str, *, progress: float | None = None, state: str | None = None,
+        title: str | None = None, note: str | None = None, expected: str | None = None,
     ) -> GoalView:
-        row = await self._session.get(GoalRow, goal_id)
-        if row is None or row.actor_id != self._actor_id:
+        row = await self._session.scalar(
+            select(GoalRow)
+            .where(GoalRow.id == goal_id, GoalRow.actor_id == self._actor_id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+        if row is None:
             raise KeyError(f"目标不存在: {goal_id}")
+        previous = self._goal_view(row)
+        if expected is not None and expected != previous.revision:
+            raise GoalConflict("方向已变化，请重新读取")
         if progress is not None:
             row.progress = max(0.0, min(1.0, progress))
         if state is not None and state in {"active", "done", "dropped"}:
             row.state = state
-        row.updated_at = utcnow()
-        await self._session.flush()
+        if title is not None:
+            row.title = title
+        if note is not None:
+            row.note = note or None
+        if previous != self._goal_view(row):
+            row.updated_at = max(utcnow(), row.updated_at + timedelta(microseconds=1))
+            await self._session.flush()
         return self._goal_view(row)
 
     async def list_goals(self, *, state: str | None = None) -> list[GoalView]:
-        stmt = select(GoalRow).where(GoalRow.actor_id == self._actor_id)
+        stmt = (select(GoalRow).where(GoalRow.actor_id == self._actor_id)
+                .order_by(GoalRow.updated_at.desc(), GoalRow.id))
         if state:
             stmt = stmt.where(GoalRow.state == state)
         rows = list((await self._session.execute(stmt)).scalars())
@@ -468,6 +523,7 @@ class GoalsService:
             horizon=row.horizon,
             state=row.state,
             progress=float(row.progress),
+            revision=row.updated_at.astimezone(UTC).isoformat(),
             note=row.note,
         )
 

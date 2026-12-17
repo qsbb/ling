@@ -368,7 +368,13 @@ async def goal(db, w):
     key = w.source.get("goal")
     g = await db.get(GoalRow, key) if key else None
     if g and g.actor_id == w.actor_id:
-        return dict(title=g.title, state=g.state, progress=g.progress, note=(g.note or "")[:800])
+        return dict(
+            title=g.title,
+            state=g.state,
+            progress=g.progress,
+            note=(g.note or "")[:800],
+            revision=g.updated_at.astimezone(UTC).isoformat(),
+        )
     return None
 
 
@@ -436,7 +442,7 @@ def wait_for_change(w, d, view, now):
         watch.update(query=obs["query"], stamp=search_stamp(obs))
     else:
         ensure(view["方向"], "没有关联方向")
-        watch.update(stamp=digest(view["方向"]))
+        watch.update(stamp=digest(view["方向"]), versioned=True)
     update_progress(w, watch=watch)
     w.state = d.condition
     w.wake_at = next_check(now, until)
@@ -506,7 +512,11 @@ async def wake_conditions(db, actor, now):
         if until and now >= until:
             release_wait(db, w, now, "wait_elapsed", {"wait_elapsed": w.state, **query})
         elif w.state == "goal_changed":
-            if digest(await goal(db, w)) != watch.get("stamp", w.progress.get("goal_stamp")):
+            current = await goal(db, w)
+            if current and not watch.get("versioned"):
+                # Existing waits were recorded before directions carried a revision.
+                current.pop("revision")
+            if digest(current) != watch.get("stamp", w.progress.get("goal_stamp")):
                 release_wait(db, w, now, "goal_updated", {"goal_changed": True})
         elif (
             query
@@ -528,7 +538,7 @@ async def life_view(db, actor, now, *, lock=False):
     goal_query = (
         select(GoalRow)
         .where(GoalRow.actor_id == actor, GoalRow.state == "active")
-        .order_by(GoalRow.updated_at.desc())
+        .order_by(GoalRow.updated_at.desc(), GoalRow.id)
         .limit(8)
     )
     work_query = (
@@ -540,7 +550,7 @@ async def life_view(db, actor, now, *, lock=False):
         .limit(8)
     )
     if lock:
-        goal_query = goal_query.with_for_update(read=True)
+        goal_query = goal_query.with_for_update()
         work_query = work_query.with_for_update(read=True)
     goals = await db.scalars(goal_query)
     rows = await db.scalars(work_query)
@@ -565,7 +575,15 @@ async def life_view(db, actor, now, *, lock=False):
             }
         )
     return {
-        "长期方向": [{"id": g.id, "title": g.title} for g in goals],
+        "长期方向": [
+            {
+                "id": g.id,
+                "title": g.title,
+                "note": (g.note or "")[:800],
+                "revision": g.updated_at.astimezone(UTC).isoformat(),
+            }
+            for g in goals
+        ],
         "自己在做或做过的事": own,
     }
 

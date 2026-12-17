@@ -8,7 +8,7 @@ from sqlalchemy import select
 from ling.domains.goals.service import GoalsService
 from ling.domains.knowledge.service import KnowledgeService
 from ling.infra.db import session_scope
-from ling.infra.models import GoalRow, KnowledgeItem, WorkEvent, WorkRow, utcnow
+from ling.infra.models import KnowledgeItem, WorkEvent, WorkRow, utcnow
 from tests.integration.test_work import Model, advance, command, configure, get, post
 from tests.integration.test_work_branches import decide
 from tests.integration.test_work_preservation import fact
@@ -163,8 +163,12 @@ async def test_goal_wait_survives_pause_and_has_a_bound(logged_in, signal):
     assert (await command(e, wid, "resume"))["state"] == "goal_changed"
     await tick(e, t + timedelta(minutes=1))
     if signal == "changed":
-        async with session_scope() as db:
-            (await db.get(GoalRow, g.goal_id)).note = "改成散步日记"
+        response = await e.client.patch(
+            "/v1/goals/" + g.goal_id,
+            headers={"Origin": "http://testserver"},
+            json={"expected": g.revision, "note": "改成散步日记"},
+        )
+        assert response.status_code == 200, response.text
     view = await tick(
         e,
         t + timedelta(hours=1 if signal == "changed" else 2),

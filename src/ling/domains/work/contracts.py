@@ -62,7 +62,8 @@ class Request(Strict):
     )
     requirements: str = Field(default="", max_length=3000)
     material: str = Field(default="", max_length=16000)
-    goal_id: str | None = Field(default=None, max_length=64)
+    goal_id: str | None = Field(default=None, min_length=1, max_length=64)
+    goal_revision: str | None = Field(default=None, min_length=1, max_length=80)
     due: AwareDatetime | None = None
     deadline: AwareDatetime | None = None
     delivery: Literal["none", "notify", "deliver"] = "none"
@@ -72,6 +73,8 @@ class Request(Strict):
 
     @model_validator(mode="after")
     def coherent(self):
+        if self.goal_revision is not None and not self.goal_id:
+            raise ValueError("请先选择一个方向")
         if self.require_job and not self.job:
             raise ValueError("请先选择需要核对的作业")
         if self.delivery != "none" and not self.window_id:

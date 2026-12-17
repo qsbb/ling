@@ -439,7 +439,7 @@ async def get_dashboard(
         plans = await service.upcoming(limit=5, on_date=today, timezone=user_timezone)
         goals_service = GoalsService(session, actor_id=actor_id)
         commitments = await goals_service.list_commitments(subject_id)
-        goals = await goals_service.list_goals(state="active")
+        goals = await goals_service.list_goals(state="active") if allow_actor_private else []
 
         appointments = []
         if await can_view_calendar():

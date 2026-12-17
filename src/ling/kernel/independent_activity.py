@@ -169,6 +169,7 @@ async def _decision(
         and data.get("上一步真实结果") is None and "已核对的设备副本" not in data
         and not data.get("续接活动") and allows_model_fallback(cfg, profile)
         and not (reflection_menu and reflection_menu.prior)
+        and not data.get("长期方向") and not data.get("自己在做或做过的事")
     )
     if not definitions:
         if "工具" in data:
@@ -349,9 +350,19 @@ async def consider(
             "想重读一段相处、重新考虑自己的看法，选 reread。两种回想都不联系任何人。"
         )
     actions = "act、rest、reflect 或 reread" if can_read else "act 或 rest"
+    if enabled and context is not None:
+        actions += "，也可选 work 或 direction"
     motive += f"只返回 JSON，action 取 {actions}，选 act 时用 goal 写下一个具体目的。"
-    if enabled:
-        motive += "若想分几次继续自己的事，也可选 work，用 goal 给出目标。无需汇报。可用 goal_id 关联现有方向，或用 direction 留下新的长期方向。"
+    if enabled and context is not None:
+        motive += (
+            "若想分几次继续自己的事，选 work，用 goal 给出目标。无需汇报。"
+            "可选填 goal_id 关联现有方向，或只填 direction 留下新的长期方向。"
+        )
+        motive += (
+            "想只留一个方向可选 action=direction，用 title 和可选的 note 写下，不用立项。"
+            "调整已有方向则用 action=direction、goal_id 和想改的 title、note 或 state"
+            "（active、done、dropped）。方向的变化不会替你处理答应别人的事。"
+        )
         if context and any(item["可继续"] for item in initiatives["自己在做或做过的事"]):
             motive += "也可选 resume_work，用 target 指定一件可继续的事的 id 优先做下一步，不必重复立项。"
     choice = await _decision(
@@ -379,7 +390,8 @@ async def consider(
     choosing = action == "resume_work" and enabled and context is not None and any(
         item["可继续"] and item["id"] == choice.get("target") for item in initiatives["自己在做或做过的事"]
     )
-    if action != "rest" and not choosing and (
+    remembering = action == "direction" and enabled and context is not None
+    if action != "rest" and not choosing and not remembering and (
         action not in (("act", "work") if enabled else ("act",)) or not goal.strip()
     ):
         diag.record("activity", "activity_decision", "degraded", stage="consider",
@@ -393,11 +405,11 @@ async def consider(
             return
         await work.serialize(session, settings.actor_id)
         cfg = await solitude.config(session, settings)
-        if (menu.prior or action in {"work", "resume_work"}) and not await solitude.same_menu(
+        if (menu.prior or action in {"work", "resume_work", "direction"}) and not await solitude.same_menu(
             session, settings, cfg, menu, writing=True,
         ):
             return
-        if action in {"resume_work", "work"} and (
+        if action in {"resume_work", "work", "direction"} and (
             context is None or context != await _initiative_context(session, settings, cfg, work_revision, now)
         ):
             return
@@ -411,10 +423,14 @@ async def consider(
             or await life_view(session, settings.actor_id, now, lock=True) != initiatives
         ):
             return
-        if action == "rest" or choosing:
-            # A rest or a return to something existing creates neither intent nor new work.
-            # Keep only a deduplication key, even if the chosen draft is later forgotten.
-            if choosing:
+        if action == "rest" or choosing or remembering:
+            # A decision without a new work or intent still consumes this opportunity.
+            if remembering:
+                from ling.domains.goals.directions import consider_direction
+
+                if not await consider_direction(session, settings.actor_id, choice, initiatives["长期方向"]):
+                    return
+            elif choosing:
                 from ling.infra.models import WorkRow
 
                 target = await session.get(WorkRow, choice["target"], with_for_update=True)
@@ -426,23 +442,28 @@ async def consider(
                                        key=work.digest([settings.actor_id, source_activity_id])))
             return
         if choice["action"] == "work":
+            from pydantic import ValidationError
+
+            from ling.domains.goals.directions import WorkChoice
+            from ling.domains.goals.service import GoalsService
             from ling.domains.work.contracts import Request
 
-            if len(goal) <= 800 and (await work.policy(session, settings.actor_id))[1].enabled:
-                from ling.domains.goals.service import GoalsService
-
-                key = ["life", source_activity_id]
-                direction = choice.get("direction")
-                goal_id = choice.get("goal_id")
-                if isinstance(direction, str) and direction.strip():
-                    item = await GoalsService(session, actor_id=settings.actor_id).create_goal(
-                        title=direction, horizon="long"
-                    )
-                    goal_id = item.goal_id
-                elif not isinstance(goal_id, str) or goal_id not in {g["id"] for g in clues["长期方向"]}:
-                    goal_id = None
-                await work.create(session, settings.actor_id, None, key,
-                                  Request(objective=goal, goal_id=goal_id), segment=ref, now=now)
+            try:
+                proposal = WorkChoice.model_validate(choice)
+            except ValidationError:
+                return
+            goal_id = proposal.goal_id
+            if goal_id and goal_id not in {g["id"] for g in initiatives["长期方向"]}:
+                return
+            if proposal.direction:
+                item = await GoalsService(session, actor_id=settings.actor_id).create_goal(
+                    title=proposal.direction, horizon="long"
+                )
+                goal_id = item.goal_id
+            await work.create(
+                session, settings.actor_id, None, ["life", source_activity_id],
+                Request(objective=proposal.goal, goal_id=goal_id), segment=ref, now=now,
+            )
             return
         await IntentService(session, actor_id=settings.actor_id).propose(
             source_kind="self",

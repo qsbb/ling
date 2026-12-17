@@ -192,6 +192,7 @@
           "horizon": "string",
           "note": "null",
           "progress": "number",
+          "revision": "string",
           "state": "string",
           "title": "string"
         }

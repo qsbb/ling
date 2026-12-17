@@ -1,6 +1,7 @@
 """Durable control and audience checks. All mutations serialize on the work row."""
 
 import json
+from datetime import UTC
 from hashlib import sha256
 
 from sqlalchemy import delete, select, text
@@ -298,6 +299,8 @@ async def create(
     scope = digest([actor, subject, req.window_id, key])
     await serialize(db, scope)
     fields = req.model_dump(mode="json")
+    if req.goal_revision is None:
+        fields.pop("goal_revision")
     if not req.require_job:
         fields.pop("require_job")
     if not req.checks:
@@ -315,17 +318,21 @@ async def create(
     _, opt = await policy(db, actor)
     ensure(opt.enabled, "持续事项已关闭")
     ensure(not req.deadline or req.deadline > now, "已超过有效期")
-    ensure(
-        not req.goal_id
-        or await db.scalar(
-            select(GoalRow.id).where(
+    if req.goal_id:
+        revision = await db.scalar(
+            select(GoalRow.updated_at)
+            .where(
                 GoalRow.id == req.goal_id,
                 GoalRow.actor_id == actor,
                 GoalRow.state == "active",
             )
-        ),
-        "方向不可用",
-    )
+            .with_for_update(read=True)
+        )
+        ensure(revision, "方向不可用")
+        ensure(
+            not req.goal_revision or req.goal_revision == revision.astimezone(UTC).isoformat(),
+            "方向已更新，请重新选择",
+        )
     source = {
         "checks": [item.model_dump() for item in req.checks],
         "kind": "life" if segment else "chat" if message else "owner",

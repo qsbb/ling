@@ -168,6 +168,7 @@ async def detail(wid: str, db: DbSession, auth: OwnerAuth, settings: SettingsDep
     return dict(
         **item,
         audience=audience,
+        direction=await plan.goal(db, w),
         job_result=await jobs.inspect(db, w),
         job_check=await jobs.check(db, w, ev),
         checks=w.source.get("checks", []),

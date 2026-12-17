@@ -15,7 +15,7 @@ from dataclasses import asdict
 from datetime import UTC, datetime, time
 from typing import TYPE_CHECKING, Annotated, Any, Literal
 
-from fastapi import APIRouter, Query, Request, Response
+from fastapi import APIRouter, Header, Query, Request, Response
 from pydantic import (
     AwareDatetime,
     BaseModel,
@@ -29,8 +29,8 @@ from sqlalchemy import select
 
 from ling.api.deps import ConfigDep, CurrentAuth, DbSession, SettingsDep
 from ling.api.error_handlers import PublicValidationError
-from ling.api.errors import LingError
-from ling.api.guards import OwnerWrite, OwnerWriteAction, SameOriginWrite
+from ling.api.errors import LingError, not_found
+from ling.api.guards import OwnerAuth, OwnerWrite, OwnerWriteAction, SameOriginWrite
 from ling.api.routes import activity_continuity, memory_gists, relationship_views, work
 from ling.api.routes.memory_graph import disable_memory_read_jit
 from ling.audit import audit_event
@@ -48,7 +48,9 @@ from ling.domains.activity.service import ActivityService, InvalidTransition
 from ling.domains.affect.service import AffectService
 from ling.domains.consent.service import KNOWN_SCOPES, ConsentService
 from ling.domains.conversation.service import ConversationService, completed_actor_message
+from ling.domains.goals.directions import DirectionChange
 from ling.domains.goals.service import (
+    GoalConflict,
     GoalsService,
     commitment_source_available,
     commitment_source_ref,
@@ -79,6 +81,7 @@ from ling.domains.memory.service import (
 )
 from ling.domains.proactive.service import ProactivityService
 from ling.domains.relationship.service import RelationshipService
+from ling.domains.work.service import serialize as serialize_work
 from ling.domains.world.service import WorldService
 
 if TYPE_CHECKING:  # 仅为类型标注：core 在端点内按需导入，避免装配期多一层依赖
@@ -1015,9 +1018,15 @@ def _activity_dict(view) -> dict:
 
 
 class GoalCreate(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
     title: str = Field(min_length=1, max_length=200)
-    horizon: str = "short"
-    note: str | None = None
+    horizon: Literal["short", "long"] = "short"
+    note: str | None = Field(default=None, max_length=800)
+
+
+class GoalEdit(DirectionChange):
+    expected: str = Field(min_length=1, max_length=80)
 
 
 class CommitmentCreate(BaseModel):
@@ -1029,31 +1038,45 @@ class CommitmentCreate(BaseModel):
 
 
 @router.get("/goals")
-async def list_goals(auth: CurrentAuth, session: DbSession, settings: SettingsDep) -> dict:
+async def list_goals(
+    auth: OwnerAuth, session: DbSession, settings: SettingsDep, response: Response,
+) -> dict:
     service = GoalsService(session, actor_id=_actor_id(settings))
-    goals = await service.list_goals()
-    return {
-        "goals": [
-            {
-                "goal_id": g.goal_id,
-                "title": g.title,
-                "horizon": g.horizon,
-                "state": g.state,
-                "progress": g.progress,
-                "note": g.note,
-            }
-            for g in goals
-        ]
-    }
+    response.headers["Cache-Control"] = "private, no-store"
+    return {"goals": [asdict(goal) for goal in await service.list_goals()]}
 
 
 @router.post("/goals")
 async def create_goal(
-    body: GoalCreate, auth: CurrentAuth, session: DbSession, settings: SettingsDep
+    body: GoalCreate, auth: OwnerWrite, session: DbSession, settings: SettingsDep,
+    request_key: str | None = Header(None, alias="Idempotency-Key", min_length=1, max_length=128),
 ) -> dict:
+    await serialize_work(session, _actor_id(settings))
     service = GoalsService(session, actor_id=_actor_id(settings))
-    goal = await service.create_goal(title=body.title, horizon=body.horizon, note=body.note)
-    return {"goal_id": goal.goal_id, "title": goal.title}
+    try:
+        goal = await service.create_goal(
+            title=body.title, horizon=body.horizon, note=body.note or None, request_key=request_key,
+        )
+    except GoalConflict as exc:
+        raise LingError(ErrorCode.conflict, str(exc), status_code=409) from exc
+    return asdict(goal)
+
+
+@router.patch("/goals/{goal_id}")
+async def revise_goal(
+    goal_id: str, body: GoalEdit, auth: OwnerWrite, session: DbSession, settings: SettingsDep,
+) -> dict:
+    await serialize_work(session, _actor_id(settings))
+    service = GoalsService(session, actor_id=_actor_id(settings))
+    try:
+        goal = await service.update_goal(
+            goal_id, expected=body.expected, title=body.title, state=body.state, note=body.note,
+        )
+    except KeyError as exc:
+        raise not_found("方向不可用") from exc
+    except GoalConflict as exc:
+        raise LingError(ErrorCode.conflict, str(exc), status_code=409) from exc
+    return asdict(goal)
 
 
 @router.get("/commitments")
