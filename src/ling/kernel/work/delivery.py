@@ -10,7 +10,7 @@ from ling.contracts.v1 import Origin
 from ling.domains.consent.service import ConsentService
 from ling.domains.conversation.service import ConversationService
 from ling.domains.proactive.service import ProactivityService
-from ling.domains.work.service import artifact, current, policy, record, route
+from ling.domains.work.service import artifact, current, policy, record, route, satisfies
 from ling.infra.db import session_scope
 from ling.infra.models import (
     DeliveryReceiptRow,
@@ -59,7 +59,7 @@ async def allowed(db, w, a, settings, now):
     if not (await policy(db, w.actor_id))[1].enabled:
         return False
     ev = await artifact(db, w, w.delivery["ref"])
-    return bool(ev and ev.seq == w.progress.get("latest"))
+    return bool(ev and ev.seq == w.progress.get("latest") and satisfies(w, ev))
 
 
 def message_body(w, ev):

@@ -31,7 +31,14 @@ export interface Assignment {
   receipt: { report?: string; review?: string; native?: string; usage?: string; tokens?: number };
   proposal?: { task: string; input: string; ticket: { destination: string; model: string; network: string } };
 }
+export interface TextCheck {
+  text: string;
+  present: boolean;
+}
 export interface Detail extends Item {
+  checks?: TextCheck[];
+  check_results?: (TextCheck & { passed: boolean })[];
+  discrepancies?: { ref: number; text: string; expected: string }[];
   requirements: string;
   plan: { name: string; task: string; requires: string[]; any_of: string[] }[];
   attempts: Assignment[];
@@ -44,6 +51,7 @@ export interface WorkEvent {
   reason?: string;
   readable?: boolean;
   terms?: { from: string; to: string };
+  explanation?: string;
 }
 export interface Options {
   enabled: boolean;

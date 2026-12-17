@@ -1151,3 +1151,45 @@ it('持续事项能区分本期通知、系列约定和实际发送授权', asyn
   await panel.getByText('授权整个系列', { exact: true }).waitFor({ state: 'detached' });
   expect(commands[2]).toEqual({ action: 'allow_delivery', text: 'deliver', series: true, expected: 9 });
 }, TIMEOUT);
+
+it('逐字验收只按本次保存的原文判断，用户可以修订条件', async ctx => {
+  if (skip(ctx)) return;
+  const page = await openRoute('/world', { width: 375, height: 920 }, 'life-presence');
+  page.setDefaultTimeout(5000);
+  const calls: Record<string, unknown>[] = [];
+  const item = { id: 'w-check', version: 2, revision: 1, source: 'owner', state: 'review',
+    objective: '原文验收', delivery: { mode: 'none', state: 'none' }, latest: 2, budget: 16, spent: 3,
+    plan: [], attempts: [], checks: [{ text: '石桥站', present: true }, { text: '内部注释', present: false }],
+    check_results: [{ text: '石桥站', present: true, passed: false }, { text: '内部注释', present: false, passed: true }] };
+  await page.route('**/v1/work**', async route => {
+    const req = route.request();
+    const path = new URL(req.url()).pathname;
+    if (req.method() === 'POST') {
+      calls.push(req.postDataJSON());
+      return route.fulfill(json(item, path === '/v1/work' ? 202 : 200));
+    }
+    if (path === '/v1/work') return route.fulfill(json(calls.length ? [item] : []));
+    if (path.endsWith('/events') || path.endsWith('sources')) return route.fulfill(json([]));
+    return route.fulfill(json(item));
+  });
+  await page.getByText('持续事项', { exact: true }).click();
+  const panel = page.locator('.work-panel');
+  const click = (name: string) => panel.getByRole('button', { name, exact: true }).click();
+  await click('新建事项');
+  await page.getByLabel('想交给她的事').fill(item.objective);
+  await panel.getByText('逐字验收', { exact: true }).click();
+  await page.getByLabel('必须包含').fill('石桥站');
+  await page.getByLabel('不得出现').fill('内部注释');
+  await click('登记事项');
+  await panel.getByRole('button', { name: /原文验收/ }).click();
+  expect(calls[0]?.checks).toEqual(item.checks);
+  await panel.getByText('缺少「石桥站」', { exact: true }).waitFor();
+  await click('改约与控制');
+  await panel.getByText('逐字验收', { exact: true }).click();
+  await panel.getByLabel('修订要求和材料').fill('换站名');
+  await page.getByLabel('必须包含').fill('东山站');
+  await click('更新要求');
+  await expect.poll(() => calls.length).toBe(2);
+  expect(calls[1]?.checks).toEqual([{ text: '东山站', present: true }, { text: '内部注释', present: false }]);
+  expect(await panel.evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
+}, TIMEOUT);

@@ -229,7 +229,10 @@ async def create(
     now = now or utcnow()
     scope = digest([actor, subject, req.window_id, key])
     await serialize(db, scope)
-    fp = digest(req.model_dump(mode="json"))
+    fields = req.model_dump(mode="json")
+    if not req.checks:
+        fields.pop("checks")
+    fp = digest(fields)
     old = await db.scalar(
         select(WorkRow).where(WorkRow.actor_id == actor, WorkRow.request_key == scope)
     )
@@ -254,6 +257,7 @@ async def create(
         "方向不可用",
     )
     source = {
+        "checks": [item.model_dump() for item in req.checks],
         "kind": "life" if segment else "chat" if message else "owner",
         "segment": segment,
         "goal": req.goal_id,
@@ -307,10 +311,22 @@ async def create(
         {
             "objective": w.objective,
             "requirements": w.requirements,
+            "checks": w.source["checks"],
             "due": (req.due or now).isoformat(),
         },
     )
     return w
+
+
+def text_evidence(w, body):
+    return [
+        {**item, "passed": (item["text"] in body) == item["present"]}
+        for item in w.source.get("checks", [])
+    ]
+
+
+def satisfies(w, ev):
+    return all(item["passed"] for item in text_evidence(w, ev.data["body"]))
 
 
 def live_artifact(w, ev):
@@ -401,6 +417,7 @@ async def forget_subject(db, subject_id, *, window_id=None, turn_id=None):
 
 
 def queue_delivery(db, w, ev, now, *, permit):
+    ensure(satisfies(w, ev), "该版本未满足逐字验收条件")
     # The chat turn can record a promise. Only an authenticated grant can dispatch.
     if w.delivery["state"] == "permission":
         if w.delivery["mode"] == "deliver":
@@ -462,6 +479,8 @@ async def control(db, w, c: Command, key, *, message=None, now=None, delivery_pe
     now = now or utcnow()
     cmd = digest(key)
     body = c.model_dump(mode="json")
+    if c.checks is None:
+        body.pop("checks")
     if not c.series and c.delivery is None:
         # Preserve idempotency keys written before explicit renegotiation.
         body.pop("series")
@@ -474,6 +493,7 @@ async def control(db, w, c: Command, key, *, message=None, now=None, delivery_pe
         ensure(prior.data["fingerprint"] == fp, "重复命令参数不同")
         return
     act = c.action
+    ensure(c.checks is None or (act == "revise" and not message))
     ensure((act == "change_delivery") == (c.delivery is not None))
     ensure(not c.series or (act == "allow_delivery" and w.source.get("interval")))
     terms = None
@@ -615,6 +635,8 @@ async def control(db, w, c: Command, key, *, message=None, now=None, delivery_pe
             ensure(w.delivery["state"] not in {"unknown", "sending", "sent", "delivered"})
             w.revision += 1
             w.requirements = c.text
+            if c.checks is not None:
+                w.source = {**w.source, "checks": [item.model_dump() for item in c.checks]}
             w.progress = {k: v for k, v in w.progress.items() if k == "external_blocked"}
             w.deadline = c.due or w.deadline
         if act == "answer":
@@ -640,6 +662,7 @@ async def control(db, w, c: Command, key, *, message=None, now=None, delivery_pe
             "due": c.due.isoformat() if c.due else None,
             "text": c.text if act in {"answer", "revise"} else None,
             "terms": terms,
+            "checks": w.source.get("checks", []) if act == "revise" else None,
             "series": c.series,
             "mode": c.text if act == "allow_delivery" else None,
         },

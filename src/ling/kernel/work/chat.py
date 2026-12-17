@@ -124,6 +124,20 @@ def tool(actor, subject, wid, turn, entries):
                 },
                 "id": {"type": "string"},
                 "delivery": {"type": "string", "enum": ["none", "notify", "deliver"]},
+                "checks": {
+                    "type": "array",
+                    "maxItems": 12,
+                    "description": "只在 start 时摘录来信中明确要求逐字包含或排除的原文，present 表示必须包含。",
+                    "items": {
+                        "type": "object",
+                        "additionalProperties": False,
+                        "required": ["text", "present"],
+                        "properties": {
+                            "text": {"type": "string", "maxLength": 180},
+                            "present": {"type": "boolean"},
+                        },
+                    },
+                },
                 "due": {"type": "string", "description": "改期或计划开始的带时区 ISO 时间"},
             },
             "required": ["action"],
@@ -145,12 +159,15 @@ def tool(actor, subject, wid, turn, entries):
                     body = message.text.strip()
                     req = Request(
                         objective=body[:800],
+                        checks=args.get("checks", []),
                         requirements=body[800:3800],
                         material=body[3800:],
                         delivery=args.get("delivery", "none"),
                         window_id=wid,
                         due=args.get("due"),
                     )
+                    if any(item.text not in body for item in req.checks):
+                        return "逐字要求需要引用来信原文"
                     w = await service.create(
                         db, actor, subject, ["chat", message.id], req, message=message
                     )

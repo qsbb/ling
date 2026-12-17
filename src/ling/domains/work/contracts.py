@@ -8,6 +8,7 @@ from pydantic import (
     ConfigDict,
     Field,
     StringConstraints,
+    field_validator,
     model_validator,
 )
 
@@ -26,7 +27,30 @@ class Options(Strict):
     budget: int = Field(default=32, ge=1, le=512, strict=True)
 
 
+class TextCheck(Strict):
+    text: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=180)]
+    present: bool = Field(default=True, strict=True)
+
+    @field_validator("text")
+    @classmethod
+    def single_line(cls, value):
+        if len(value.splitlines()) != 1:
+            raise ValueError("每项需为单行原文")
+        return value
+
+
+def consistent(checks):
+    for check in checks or []:
+        if check.present and any(
+            not other.present and other.text in check.text for other in checks
+        ):
+            raise ValueError("必含原文与禁止原文冲突")
+    return checks
+
+
 class Request(Strict):
+    checks: list[TextCheck] = Field(default_factory=list, max_length=12)
+    _check_text = field_validator("checks")(consistent)
     objective: Short
     job: str | None = Field(default=None, pattern=r"^(media|desktop):[a-zA-Z0-9_-]{1,64}$")
     requirements: str = Field(default="", max_length=3000)
@@ -51,6 +75,8 @@ class Request(Strict):
 
 
 class Command(Strict):
+    checks: list[TextCheck] | None = Field(default=None, max_length=12)
+    _check_text = field_validator("checks")(consistent)
     action: Literal[
         "pause",
         "resume",
@@ -114,3 +140,5 @@ class Decision(Strict):
     target: str | None = Field(default=None, max_length=64)
     condition: Literal["input", "children", "goal_changed"] | None = None
     accept: bool | None = Field(default=None, strict=True)
+    check_for: Literal["present", "absent", "inspect"] = "present"
+    explanation: Short | None = None

@@ -36,7 +36,9 @@ def plan(w, steps):
     dropped = len(done) != len(w.progress.get("done", {}))
     if dropped:
         latest = max((v["ref"] for v in done.values() if isinstance(v["ref"], int)), default=None)
-        update_progress(w, latest=latest, verified=None, note=None, observation=None)
+        update_progress(
+            w, latest=latest, verified=None, note=None, observation=None, discrepancies=[]
+        )
     update_progress(w, plan=list(nodes.values()), done=done)
     return dropped
 

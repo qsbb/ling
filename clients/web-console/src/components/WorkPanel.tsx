@@ -3,7 +3,7 @@ import { api } from '../api';
 import { explainError } from '../errors';
 import { formatSessionTime } from '../format';
 import type { GoalRecord, SessionRecord } from '../types';
-import { requestKey, work, type Assignment, type Detail, type Item, type WorkEvent, type LinkedJob } from '../work';
+import { requestKey, work, type Assignment, type Detail, type TextCheck, type Item, type WorkEvent, type LinkedJob } from '../work';
 import '../work.css';
 
 const labels: Record<string, string> = {
@@ -28,6 +28,23 @@ const label = (state: string) => labels[state] ?? state;
 const button = 'button button--small';
 const instant = (raw: string) => raw ? new Date(raw).toISOString() : null;
 
+function readChecks(form: FormData): TextCheck[] {
+  return ['include', 'exclude'].flatMap(key => String(form.get(key) || '').split('\n')
+    .map(line => line.trim()).filter(Boolean).map(text => ({ text, present: key === 'include' })));
+}
+
+function CheckFields({ checks = [] }: { checks?: TextCheck[] }) {
+  const lines = (present: boolean) => checks.filter(c => c.present === present).map(c => c.text).join('\n');
+  return <details>
+    <summary>逐字验收</summary>
+    <div className="work-pair">
+      <label>必须包含<textarea rows={2} name="include" defaultValue={lines(true)} /></label>
+      <label>不得出现<textarea rows={2} name="exclude" defaultValue={lines(false)} /></label>
+    </div>
+    <small>每行一项，每项最多 180 字，共 12 项。只核对成品中的原文。</small>
+  </details>;
+}
+
 function NewWork({ done }: { done: () => void }) {
   const [sessions, setSessions] = useState<SessionRecord[]>([]);
   const [goals, setGoals] = useState<GoalRecord[]>([]);
@@ -48,7 +65,7 @@ function NewWork({ done }: { done: () => void }) {
     event.preventDefault();
     const form = new FormData(event.currentTarget);
     const field = (key: string) => String(form.get(key) ?? '').trim();
-    const data = { objective: field('objective'), requirements: field('requirements'), material: field('material'),
+    const data = { checks: readChecks(form), objective: field('objective'), requirements: field('requirements'), material: field('material'),
       delivery, job: source || null, window_id: linked?.window_id || field('window') || null, goal_id: field('goal') || null,
       interval_days: repeat ? Number(repeat) : null, missed: field('missed') || 'once',
       due: instant(field('due')), deadline: instant(field('deadline')) };
@@ -63,6 +80,7 @@ function NewWork({ done }: { done: () => void }) {
   return <form onSubmit={submit} className="work-fields">
     <label>想交给她的事<input name="objective" maxLength={800} required /></label>
     <label>完成要求<textarea name="requirements" maxLength={3000} rows={2} /></label>
+    <CheckFields />
     <label>可用资料<textarea name="material" maxLength={16000} rows={3} /></label>
     {jobs.length > 0 && <label>接续已有作业<select value={source} onChange={e => { setSource(e.target.value); setRepeat(''); }}>
       <option value="">不关联</option>
@@ -166,6 +184,7 @@ function Progress({ item, reload }: { item: Item; reload: () => void }) {
   const [events, setEvents] = useState<WorkEvent[]>([]);
   const [preview, setPreview] = useState<{ version: number; body: string }>();
   const [text, setText] = useState('');
+  const [revisionText, revise] = useState('');
   const [date, setDate] = useState('');
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
@@ -188,7 +207,7 @@ function Progress({ item, reload }: { item: Item; reload: () => void }) {
   }, [item.id, item.version, item.revision, item.sources_changed]);
   const act: Command = async (action, data = {}) => {
     setBusy(true); setError(''); setConfirm('');
-    try { await work.command(detail ?? item, action, data); setText(''); setPreview(undefined); }
+    try { await work.command(detail ?? item, action, data); setText(''); revise(''); setPreview(undefined); }
     catch (e) { setError(explainError(e).reason); }
     finally { setBusy(false); reload(); }
   };
@@ -208,6 +227,12 @@ function Progress({ item, reload }: { item: Item; reload: () => void }) {
     {error && <p role="alert">{error}</p>}
     {detail && detail.version === item.version && <>
       {detail.requirements && <p>{detail.requirements}</p>}
+      {!!detail.checks?.length && <div className="work-branch">
+        {detail.check_results?.length ? detail.check_results.map((c, i) =>
+          <p key={i}>{c.passed ? '已通过' : c.present ? '缺少' : '需移除'}「{c.text}」</p>)
+          : detail.checks.map((c, i) => <p key={i}>{c.present ? '须含' : '排除'}「{c.text}」</p>)}
+      </div>}
+      {detail.discrepancies?.map((x, i) => <p key={i}>待核对 · 第 {x.ref} 稿{ x.expected === 'present' ? '未找到' : '包含' }「{x.text}」</p>)}
       <small>第 {item.revision} 版 · 已用 {item.spent} / {item.budget} 次调用
         {item.deadline && ' · 截止 ' + formatSessionTime(item.deadline)}</small>
       {detail.plan.length > 0 && <ol>{detail.plan.map(step => <li key={step.name}>{step.task}</li>)}</ol>}
@@ -226,18 +251,22 @@ function Progress({ item, reload }: { item: Item; reload: () => void }) {
       {item.state === 'input' && item.question_id && <label>{item.question || '需要补充资料'}<textarea value={text} onChange={e => setText(e.target.value)} /></label>}
       {item.state === 'input' && item.question_id && <button className={button} disabled={!text.trim()}
         onClick={() => act('answer', { text, target: item.question_id })}>提交回答</button>}
-      {more && canEdit && <div className="work-fields">
+      {more && canEdit && <form className="work-fields" onSubmit={event => {
+        event.preventDefault();
+        const checks = readChecks(new FormData(event.currentTarget));
+        act('revise', { text: revisionText, due: instant(date), checks });
+      }}>
         <label>调整时间<input type="datetime-local" value={date} onChange={e => setDate(e.target.value)} /></label>
-        <button className={button} disabled={!date} onClick={() => act('reschedule',{ due: instant(date) })}>改为此时开始</button>
-        <label>修订要求和材料<textarea value={text} onChange={e => setText(e.target.value)} /></label>
-        <button className={button} disabled={!text.trim()} onClick={() => act('revise',{ text, due: instant(date) })}>
-          更新要求{date && '及截止时间'}</button>
-      </div>}
+        <button type="button" className={button} disabled={!date} onClick={() => act('reschedule',{ due: instant(date) })}>改为此时开始</button>
+        <label>修订要求和材料<textarea value={revisionText} onChange={e => revise(e.target.value)} required /></label>
+        <CheckFields checks={detail.checks} />
+        <button className={button} disabled={!revisionText.trim()}>更新要求{date && '及截止时间'}</button>
+      </form>}
       <Delivery key={item.delivery.mode} item={item} act={act} />
       {detail.attempts.filter(a => !['self','delivery'].includes(a.runner)).map(a => <Branch key={a.id} a={a} act={act} />)}
       <details><summary>执行记录</summary>
         {events.map(e => <div key={e.seq} className="work-event">
-          <time>{formatSessionTime(e.at)}</time>{label(e.kind)} {e.reason}
+          <time>{formatSessionTime(e.at)}</time>{label(e.kind)} {e.reason} {e.explanation}
           {e.terms && <span>{deliveryNames[e.terms.from]} → {deliveryNames[e.terms.to]}</span>}
           {e.kind === 'artifact' && e.readable && e.revision === item.revision && <button className={button}
             onClick={() => void read(e.seq)}>打开 #{e.seq}</button>}

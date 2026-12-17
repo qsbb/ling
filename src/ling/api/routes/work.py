@@ -120,8 +120,12 @@ async def detail(wid: str, db: DbSession, auth: OwnerAuth, settings: SettingsDep
     w = await access(db, auth, settings, wid)
     if not await service.knowledge_current(db, w):
         return dict(**summary(w, stale=True), requirements="", plan=[], attempts=[])
+    ev = await service.artifact(db, w, w.progress.get("latest"))
     return dict(
         **summary(w),
+        checks=w.source.get("checks", []),
+        check_results=service.text_evidence(w, ev.data["body"]) if ev else [],
+        discrepancies=w.progress.get("discrepancies", []),
         requirements=w.requirements,
         plan=w.progress.get("plan", []),
         attempts=[
@@ -165,6 +169,7 @@ async def events(wid: str, db: DbSession, auth: OwnerAuth, settings: SettingsDep
             readable=e.kind == "artifact" and service.live_artifact(w, e),
             reason=e.data.get("reason"),
             terms=e.data.get("terms"),
+            explanation=e.data.get("explanation") if e.revision == w.revision else None,
         )
         for e in await db.scalars(q)
     ]
