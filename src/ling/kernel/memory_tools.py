@@ -135,7 +135,7 @@ async def recall_experience(
                 retention_days=policy.max_retention_days, group_source_ids=current.whole_group_source_ids,
                 since=at, before=at + timedelta(days=1) if at else None,
                 earliest=asks_for_earliest(query), current_turn_id=current_turn_id,
-                anchor_only=policy.gist_mode == "active" and not current.is_group,
+                anchor_only=policy.gist_mode == "active",
             )
         else:
             slot = args.get("slot")

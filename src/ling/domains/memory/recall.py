@@ -507,39 +507,104 @@ def _episode_clusters(episodes: list[MemoryEpisode]) -> dict[str, str]:
     return {ep.id: root(ep.id) for ep in episodes}
 
 
+async def cross_window_grants(
+    session: AsyncSession, *, subject_id: str, window_id: str,
+) -> dict[str, str]:
+    """Resolve both endpoints before ranking. The returned stamp binds a draft to this grant."""
+    import hashlib
+
+    from ling.domains.identity.service import IdentityService
+    from ling.infra.models import ConsentRule, SessionPolicyRow, Subject, Window, utcnow
+
+    target = await session.get(Window, window_id, populate_existing=True)
+    if (
+        not target or target.subject_id != subject_id or target.visibility != "subject_private"
+        or target.archived or target.recovery_owner_subject_id
+    ):
+        return {}
+    access = await session.get(SessionPolicyRow, subject_id, populate_existing=True)
+    if not access or access.mode != "continuous":
+        return {}
+    grant = (await session.execute(select(ConsentRule).where(
+        ConsentRule.subject_id == subject_id, ConsentRule.scope == "memory.cross_device",
+    ).execution_options(populate_existing=True))).scalar_one_or_none()
+    if not grant or not grant.granted or (grant.valid_until and grant.valid_until <= utcnow()):
+        return {}
+    owner = await session.get(Subject, subject_id, populate_existing=True)
+    if not owner or owner.merged_into is not None:
+        return {}
+    identity = IdentityService(session)
+    if target.channel != "web" and not await identity.owns_private_window(target, subject_id):
+        return {}
+    origins = await session.scalars(select(Window).where(
+        Window.id != target.id, Window.subject_id == subject_id, Window.actor_id == target.actor_id,
+        Window.persona_id == target.persona_id, Window.visibility == "subject_private",
+        Window.archived.is_(False), Window.recovery_owner_subject_id.is_(None),
+    ).execution_options(populate_existing=True))
+
+    def binding(w: Window) -> tuple:
+        return w.id, w.actor_id, w.persona_id, w.channel, w.trusted_instance_key, w.platform_account_ref, w.platform_identity, w.platform_reference
+
+    grants: dict[str, str] = {}
+    for origin in origins:
+        if origin.channel != "web" and not await identity.owns_private_window(origin, subject_id):
+            continue
+        key = (subject_id, access.revision, grant.id, grant.revision, binding(origin), binding(target))
+        grants[origin.id] = hashlib.sha256(repr(key).encode()).hexdigest()
+    return grants
+
+
 async def _gist_hits(
     session: AsyncSession, *, audience: MemoryAudience, allowed: set[str], topics: list[set[str]],
     query: str, explicit: bool, now: datetime, retention_days: int,
 ) -> list[MemoryHit]:
     from datetime import timedelta
 
-    from sqlalchemy import func
+    from sqlalchemy import and_, func
 
     from ling.infra.gist_privacy import available_batch
     from ling.infra.models import MemoryGist as Gist
     from ling.infra.models import MemoryGistBatch as Batch
 
+    group = audience.is_group
+    group_sources = audience.whole_group_source_ids if group else None
+    if group and not group_sources:
+        return []
+    grants = {}
+    if not group and getattr(audience, "cross_device_granted", False) and audience.window_visibility == "subject_private":
+        grants = await cross_window_grants(session, subject_id=audience.subject_id, window_id=audience.window_id)
+    same = Batch.window_id == audience.window_id
     scope = (
-        Batch.subject_id == audience.subject_id, Batch.window_id == audience.window_id,
         Batch.visibility == audience.window_visibility, Batch.visibility.in_(allowed),
+        same if group else and_(
+            Batch.subject_id == audience.subject_id,
+            or_(same, and_(Batch.window_id.in_(grants.keys()), Batch.kind != "confirmed")),
+        ),
         Batch.last_at > now - timedelta(days=retention_days),
     )
     result: list[MemoryHit] = []
 
     def hit(batch: Batch, key: str, kind: str, text: str, ids: list[str]) -> MemoryHit:
         prefix = "gist_recent" if kind == "recent" else "gist"
+        projection = f"{prefix}:{batch.id}:{batch.version}"
+        if batch.window_id != audience.window_id:
+            projection += ":" + grants[batch.window_id]
+        if group:
+            text = "本群成员曾提到（不一定是当前发言人）：" + text
+        if batch.kind == "period":
+            text = "那段时间的印象，可能已有变化：" + text
         return MemoryHit(
             memory_id=key, kind=kind, text=text, origin=Origin.model_inference,
             visibility=Visibility(batch.visibility), confidence=0.75,
-            source_event_ids=[f"{prefix}:{batch.id}:{batch.version}", *dict.fromkeys(f"message:{i}" for i in ids)],
+            source_event_ids=[projection, *dict.fromkeys(f"message:{i}" for i in ids)],
             score=1.0 / (RRF_K + len(result) + 1), source_window_id=batch.window_id,
             valid_until=batch.recent_until if kind == "recent" else batch.valid_until,
         )
 
     followup = needs_recent_topic(query.rsplit("\n", 1)[-1])
-    if followup or any(topics):
+    if not group and (followup or any(topics)):
         # A subsequent clear, pending revision or expired slice must not reopen an older question.
-        newest = select(Batch.id).where(*scope).order_by(
+        newest = select(Batch.id).where(*scope, same, Batch.kind == "live").order_by(
             Batch.last_sequence.desc(), Batch.id.desc(),
         ).limit(1).correlate(None).scalar_subquery()
         latest = await session.scalar(select(Batch).where(
@@ -554,20 +619,23 @@ async def _gist_hits(
     if not terms:
         return result
     # Match first, so unrelated recent events cannot displace an older cue.
-    document = func.lower(func.concat_ws(" ", Gist.title, Gist.gist, Gist.detail))
+    details = case((same, Gist.detail), else_=None) if not group else literal("")
+    document = func.lower(func.concat_ws(" ", Gist.title, Gist.gist, details))
     matches = [document.contains(t.lower(), autoescape=True) for t in terms]
     weight = sum((case((m, 1), else_=0) for m in matches), literal(0))
     rows = await session.execute(
         select(Gist, Batch).join(Batch, Batch.id == Gist.batch_id).where(
-            *scope, available_batch(now=now, retention_days=retention_days), Gist.muted.is_(False), or_(*matches),
+            *scope, available_batch(now=now, retention_days=retention_days, group_sources=group_sources),
+            Gist.muted.is_(False), or_(*matches),
         ).order_by(weight.desc(), Gist.mentioned_at.desc(), Gist.id).limit(_EPISODE_LIMIT)
     )
     for event, batch in rows:
-        if _word_match(f"{event.title} {event.gist} {event.detail or ''}", topics, explicit=explicit):
+        detail = event.detail if not group and batch.window_id == audience.window_id else None
+        if _word_match(f"{event.title} {event.gist} {detail or ''}", topics, explicit=explicit):
             ids = [mid for refs in event.evidence["gist"] for mid in refs]
             text = event.gist
-            if event.detail and _word_match(event.detail, topics, explicit=True):
-                text = f"{text} {event.detail}"
+            if detail and _word_match(detail, topics, explicit=True):
+                text = f"{text} {detail}"
                 ids.extend(event.evidence["detail"])
             result.append(hit(batch, event.id, "gist", text, ids))
     return result
@@ -626,10 +694,10 @@ async def recall(
         service, subjects, now, allowed, audience, include_history, set().union(*topics),
         entity_ids, diag.assertion_paths,
     )
-    private_gists = service.policy.gist_mode == "active" and not (audience and audience.is_group)
+    use_gists = service.policy.gist_mode == "active"
     candidates = []
     for row in rows:
-        if private_gists and row.kind == "episode":
+        if use_gists and row.kind == "episode":
             continue
         if row.visibility not in allowed or service._retention_expired(row, now):
             continue
@@ -643,7 +711,7 @@ async def recall(
                 continue
         candidates.append(row)
 
-    episode_rows = [] if private_gists else list((await session.execute(select(MemoryEpisode).where(
+    episode_rows = [] if use_gists else list((await session.execute(select(MemoryEpisode).where(
         MemoryEpisode.subject_id.in_(subjects), MemoryEpisode.archived_at.is_(None), active_source(MemoryEpisode),
     ).order_by(MemoryEpisode.occurred_at.desc(), MemoryEpisode.id.asc()).limit(_EPISODE_LIMIT))).scalars())
     diag.episode_fetched = len(episode_rows)
@@ -693,7 +761,8 @@ async def recall(
 
     # Rank ties between episodes by occurrence time, then by stable ID.
     if (
-        private_gists and audience and source_filter is None and audience.allows_long_term_memory()
+        use_gists and audience and source_filter is None and audience.allows_long_term_memory()
+        and (not audience.is_group or service.policy.shared_events == "enabled")
         and service.policy.max_injected_memories > 0 and audience.subject_id == subject_id
         and audience.window_id == trace_window_id
     ):

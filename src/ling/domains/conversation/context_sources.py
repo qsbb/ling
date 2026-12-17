@@ -62,12 +62,20 @@ def context_sources_available(
     ).where(
         ConfigRevision.state == "published",
     ).order_by(ConfigRevision.revision.desc()).limit(1).scalar_subquery()
+    # A borrowed private reply must not become local history. Return to the
+    # source through authorized retrieval. Group derivatives need all originals.
+    local = available_batch(now=now)
+    if group_sources:
+        sharing = select(config["shared_events"].as_string()).where(
+            ConfigRevision.state == "published",
+        ).order_by(ConfigRevision.revision.desc()).limit(1).scalar_subquery()
+        local = local | ((sharing == "enabled") & available_batch(now=now, group_sources=group_sources))
     gist_available = select(MemoryGistBatch.id).where(
         enabled,
         MemoryGistBatch.id == source_id, MemoryGistBatch.window_id == owner.window_id,
         cast(MemoryGistBatch.version, String) == func.split_part(refs.c.ref, ":", 3),
         or_(kind == "gist", MemoryGistBatch.recent_until > now),
-        available_batch(now=now),
+        local,
     ).correlate(refs, owner).exists()
     valid = case(
         (kind.in_(("gist", "gist_recent")), gist_available),

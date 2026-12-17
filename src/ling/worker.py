@@ -545,7 +545,7 @@ async def handle_exchange_reflection(payload: dict) -> None:
 async def handle_memory_gist(payload: dict) -> None:
     from ling.kernel.gist_refresh import run
 
-    await run(payload, _MEMORY_ROUTER, _config_reader)
+    await run(payload, _MEMORY_ROUTER, _config_reader, connector_for_window=_connector_for_window)
 
 
 @handler("memory.extract")
@@ -951,12 +951,16 @@ async def handle_memory_extract(payload: dict) -> None:
                         episode, source_text=source_text, window=window, mentions=mentions[:MAX_CANDIDATES],
                     )
 
-                    if not is_group and service.policy.gist_mode != "off" and source_visibility == window.visibility:
+                    if (
+                        service.policy.gist_mode != "off" and source_visibility == window.visibility
+                        and is_group == is_group_visibility(window.visibility)
+                    ):
                         from ling.domains.memory.gist_store import schedule
 
                         await schedule(
                             session, window=window, subject_id=subject_id, source=source,
-                            reply=reply if reply_id else None, policy=service.policy,
+                            reply=reply if not is_group and reply_id else None, policy=service.policy,
+                            group_sources=await review_sources() if is_group else None,
                         )
         picks = [c.index for c in candidates if isinstance(c, ImpressionPick)]
         # 单句保持既有原文留存。多句只有明确选中一条才留存，不能用首条代替未选择。

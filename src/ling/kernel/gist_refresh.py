@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -28,6 +28,7 @@ from ling.settings.window_policy import lock_dialogue_config
 
 async def run(
     payload: dict, router: ModelRouter | None, config: Callable[[AsyncSession], ConfigReader],
+    *, connector_for_window: Callable[[Window], Awaitable[object]] | None = None,
 ) -> None:
     lease = reflection.active_lease.get()
     candidate = select(Batch).where(
@@ -36,11 +37,29 @@ async def run(
     )
     async with session_scope() as db:
         cfg = await config(db).effective()
-        def pending():
-            # Rebind the time at each boundary, including after the model call.
-            return candidate.where(available_batch(ready=False, retention_days=cfg.memory.max_retention_days))
+        origin = await db.scalar(candidate.with_only_columns(Batch.window_id))
+        if not origin:
+            return
+        window = await db.get_one(Window, origin)
+        group = window.visibility == "group_scope"
 
-        batch = await db.scalar(pending())
+        async def pending(session: AsyncSession):
+            ids = None
+            if group:
+                from ling.kernel.group_history import verified_history
+
+                target = await session.get_one(Window, origin, populate_existing=True)
+                access = await verified_history(
+                    session, window=target, window_ref=target.platform_reference,
+                    connector=await connector_for_window(target) if connector_for_window else None,
+                    policy=cfg.memory,
+                )
+                ids = access.source_ids if access else frozenset()
+            return candidate.where(available_batch(
+                ready=False, retention_days=cfg.memory.max_retention_days, group_sources=ids,
+            ))
+
+        batch = await db.scalar(await pending(db))
         if not batch or not await claim_still_valid(db):
             return
         if lease and not await lease.valid(db, topic=TOPIC, lock=False):
@@ -51,7 +70,7 @@ async def run(
             raise RuntimeError("记忆整理模型未就绪")
         subject, window_id = batch.subject_id, batch.window_id
         messages, previous = await materials(db, batch)
-        persona = await reflection.reflection_persona(db, batch.persona_id, group=False)
+        persona = await reflection.reflection_persona(db, batch.persona_id, group=group)
         observation: dict = {
             "persona": persona,
             "messages": [{"id": k, "role": m.role, "text": m.text} for k, m in messages.items()],
@@ -60,6 +79,8 @@ async def run(
                 for k, e in previous.items()
             ],
         }
+        if group:
+            observation["audience"] = "这些发言来自同一位群成员，仅概括其在本群说过的事，不推测身份或私下偏好。"
         inputs = {k: m.text for k, m in messages.items()}
         ids = {k: m.id for k, m in messages.items()}
         old = {k: e.id for k, e in previous.items()}
@@ -76,7 +97,7 @@ async def run(
                 # One candidate per request. A compact response cannot clear the recent topic
                 # or silently take credit for a different event in the same slice.
                 async with session_scope() as db:
-                    if not await db.scalar(pending()) or not await claim_still_valid(db):
+                    if not await db.scalar(await pending(db)) or not await claim_still_valid(db):
                         return
                     if lease and not await lease.valid(db, topic=TOPIC, lock=False):
                         return
@@ -112,14 +133,14 @@ async def run(
         if not await claim_still_valid(db) or lease and not await lease.valid(db, topic=TOPIC):
             return
         await db.execute(select(Message.id).where(Message.id.in_(ids.values())).order_by(Message.id).with_for_update())
-        live = await db.scalar(pending().with_for_update())
+        live = await db.scalar((await pending(db)).with_for_update())
         if not live:
             return
         current = await config(db).effective()
         if current.memory.gist_mode == "off":
             return
         if current.revision != cfg.revision or persona != await reflection.reflection_persona(
-            db, live.persona_id, group=False,
+            db, live.persona_id, group=group,
         ):
             raise RuntimeError("记忆整理配置已变更")
         messages, previous = await materials(db, live)

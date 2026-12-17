@@ -66,7 +66,7 @@ async def verified_history(
                 ).group_by(IdempotencyKey.result_ref).having(func.count() == 1)
             )
             source_ids = frozenset(mid for mid, valid in rows if valid)
-            return GroupHistoryAccess(window.id, source_ids) if source_ids else skip("no_sources")
+            return GroupHistoryAccess(window.id, source_ids, provider=connector) if source_ids else skip("no_sources")
     except Exception as exc:  # noqa: BLE001 - unavailable proof suppresses shared recall
         logger.info("群历史可见性核验未完成 error=%s", type(exc).__name__)
         return skip("unavailable")

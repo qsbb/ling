@@ -3761,6 +3761,23 @@ class InboundBridge:
                         current is not None and not current.archived
                         and current.platform_reference == (pilot.target if pilot else envelope.window_ref)
                     )
+                    if window_matches and current:
+                        from ling.domains.memory.gist_store import (
+                            projections_current,
+                            uses_projection,
+                        )
+
+                        refs = await self._session.scalar(select(Message.context_sources).where(
+                            Message.turn_id == turn_id, Message.window_id == current.id,
+                            Message.attempt == delivery_turn.attempt, Message.role == "actor",
+                        ).order_by(Message.sequence.desc()).limit(1))
+                        if refs and uses_projection(refs):
+                            access = await self._group_history_access(current, envelope.window_ref) if is_group else None
+                            if not await projections_current(
+                                self._session, sources=refs, subject_id=subject_id, window_id=current.id,
+                                group_sources=(access.source_ids if access else frozenset()) if is_group else None,
+                            ):
+                                return False
                     # 票据续跑：一起看的其余几条也算这一轮的输入，撤回任何一条都中止。
                     if self._ticket and not is_group and await self._ticket.interrupted(
                         self._session, window_id=delivery_turn.window_id,

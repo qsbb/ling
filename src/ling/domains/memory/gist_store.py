@@ -34,12 +34,22 @@ async def enqueue(session: AsyncSession, batch: Batch) -> None:
 
 async def schedule(
     session: AsyncSession, *, window: Window, subject_id: str, source: Message,
-    reply: Message | None, policy: MemoryPolicy,
+    reply: Message | None, policy: MemoryPolicy, historical: bool = False,
+    group_sources: frozenset[str] | None = None,
 ) -> Batch | None:
     """Caller holds the subject lock. Replays and removed events keep their coverage."""
+    group = window.visibility == "group_scope"
+    if group:
+        if (
+            policy.shared_events != "enabled" or not group_sources or source.id not in group_sources
+            or source.sender_subject_id != subject_id or historical
+        ):
+            return None
+        reply = None
+    elif window.visibility not in PRIVATE or window.subject_id != subject_id or group_sources is not None:
+        return None
     if (
-        policy.gist_mode == "off" or window.visibility not in PRIVATE or window.archived
-        or window.subject_id != subject_id or window.recovery_owner_subject_id
+        policy.gist_mode == "off" or window.archived or window.recovery_owner_subject_id
         or source.window_id != window.id or source.role != "user"
         or source.sender_subject_id not in (None, subject_id) or source.context_sources
         or source.recovery_record_only or not source.text.strip() or len(source.text) > MAX_SOURCE_LENGTH
@@ -61,8 +71,9 @@ async def schedule(
         and reply.text.strip() and len(reply.text) <= MAX_SOURCE_LENGTH
     ):
         rows.append(reply)
+    kind = "history" if historical else "live"
     batch = await session.scalar(
-        select(Batch).where(*scope, available_batch(ready=False))
+        select(Batch).where(*scope, Batch.kind == kind, available_batch(ready=False, group_sources=group_sources))
         .order_by(Batch.last_sequence.desc(), Batch.id.desc()).limit(1).with_for_update()
     )
     if (
@@ -70,7 +81,7 @@ async def schedule(
         or abs(source.created_at - batch.last_at) > RECENT_TTL
     ):
         batch = Batch(
-            id=new_id("gb"), subject_id=subject_id, window_id=window.id, actor_id=window.actor_id,
+            id=new_id("gb"), kind=kind, subject_id=subject_id, window_id=window.id, actor_id=window.actor_id,
             persona_id=window.persona_id, visibility=window.visibility, channel=window.channel,
             account_ref=window.platform_account_ref, identity_ref=window.platform_identity,
             access_revision=access.revision if access else 0, version=0, message_ids=[], fingerprints={},
@@ -145,6 +156,7 @@ def uses_projection(sources: Collection[str]) -> bool:
 
 async def projections_current(
     session: AsyncSession, *, sources: Collection[str], subject_id: str, window_id: str,
+    group_sources: frozenset[str] | None = None,
 ) -> bool:
     """Re-check selected revisions before committing a reply or authorizing delivery."""
     from ling.settings.service import published_memory_policy
@@ -152,16 +164,34 @@ async def projections_current(
     policy = await published_memory_policy(session)
     if policy.gist_mode != "active" or not policy.max_injected_memories:
         return False
+    if group_sources is not None and (not group_sources or policy.shared_events != "enabled"):
+        return False
+    grants: dict[str, str] | None = None
     for ref in sources:
         if not ref.startswith(("gist:", "gist_recent:")):
             continue
         kind, _, value = ref.partition(":")
-        batch_id, _, version = value.partition(":")
+        batch_id, _, tail = value.partition(":")
+        version, _, grant = tail.partition(":")
         batch = await session.scalar(select(Batch).where(
-            Batch.id == batch_id, Batch.subject_id == subject_id, Batch.window_id == window_id,
-            available_batch(retention_days=policy.max_retention_days),
+            Batch.id == batch_id,
+            available_batch(group_sources=group_sources, retention_days=policy.max_retention_days),
         ).execution_options(populate_existing=True))
         if not batch or str(batch.version) != version:
+            return False
+        if group_sources is None and batch.subject_id != subject_id:
+            return False
+        if batch.window_id != window_id:
+            if (kind != "gist" or not grant or group_sources is not None
+                    or batch.visibility != "subject_private" or batch.kind == "confirmed"):
+                return False
+            if grants is None:
+                from ling.domains.memory.recall import cross_window_grants
+
+                grants = await cross_window_grants(session, subject_id=subject_id, window_id=window_id)
+            if grants.get(batch.window_id) != grant:
+                return False
+        elif grant:
             return False
         if kind == "gist_recent" and (not batch.recent_until or batch.recent_until <= utcnow()):
             return False

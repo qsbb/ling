@@ -2752,7 +2752,7 @@ class TurnCoordinator:
                     expression_env=expression_env,
                     channel_capabilities=channel_capabilities,
                     raw_chars=raw_chars,
-                    context_sources=sorted(compiled.context_sources),
+                    context_sources=sorted(compiled.context_sources), group_history=group_history,
                     recalled_keys=compiled.memory_ids,
                     speech_text=speech_text,
                     source_generation=source_generation,
@@ -3580,6 +3580,7 @@ class TurnCoordinator:
         private_choice: FollowupStream | None = None,
         voice_state: _VoiceTurn | None = None,
         context_sources: Sequence[str] = (),
+        group_history: GroupHistoryAccess | None = None,
         recalled_keys: Sequence[str] = (),
         recall_result: dict[str, str | None] | None = None,
         literal_reply: bool = False,
@@ -3628,8 +3629,19 @@ class TurnCoordinator:
                 delivered = ""
 
         if may_deliver and uses_projection(context_sources):
+            current_group = None
+            if group_history is not None and config is not None:
+                from ling.kernel.group_history import verified_history
+
+                target = await conversation.session.get_one(Window, window_id, populate_existing=True)
+                proof = await verified_history(
+                    conversation.session, window=target, window_ref=target.platform_reference,
+                    connector=group_history.provider, policy=config.memory,
+                )
+                current_group = proof.source_ids & group_history.source_ids if proof else frozenset()
             may_deliver = await projections_current(
                 conversation.session, sources=context_sources, subject_id=subject_id, window_id=window_id,
+                group_sources=current_group,
             )
             if not may_deliver:
                 delivered = ""
@@ -4544,12 +4556,12 @@ class TurnCoordinator:
                     partial(
                         recall_experience, audience=audience, current_turn_id=turn_id, context_sources=context_sources,
                         allow_originals=(
-                            config.memory.gist_mode != "active" or audience.is_group or requests_wording(user_text)
+                            config.memory.gist_mode != "active" or requests_wording(user_text)
                         ),
                     )
                     if audience is not None and audience.allows_long_term_memory()
                     and (
-                        (requests_wording(user_text) if config.memory.gist_mode == "active" and not audience.is_group
+                        (requests_wording(user_text) if config.memory.gist_mode == "active"
                          else asks_for_originals(user_text)) or fact_query(user_text)
                     )
                     and config.memory.max_injected_memories > 0 else None

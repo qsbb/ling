@@ -267,6 +267,7 @@ class GroupHistoryAccess:
     window_id: str
     source_ids: frozenset[str]
     status: str = "verified"
+    provider: object | None = field(default=None, repr=False, compare=False)
 
 
 @runtime_checkable
