@@ -224,11 +224,12 @@ async def change(key: str, body: Change, auth: SameOriginWrite, session: DbSessi
             session.add(target)
     if body.action in {"mute", "resume"}:
         item.muted = body.action == "mute"
-    if body.action in {"remove", "split"}:
-        await session.delete(item)
-    from ling.domains.memory.gist_store import invalidate_periods, queue_period
+    from ling.domains.memory.gist_store import invalidate_periods, queue_period, withdraw_shares
 
     await invalidate_periods(session, batch)
+    if body.action in {"remove", "split"}:
+        await withdraw_shares(session, MemoryGist.id == item.id, erase=True)
+        await session.delete(item)
     # Keep coverage to prevent a replay or a history import from undoing the user's choice.
     batch.version += 1
     batch.processed = batch.version

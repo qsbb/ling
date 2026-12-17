@@ -1545,8 +1545,14 @@ async def _append_conversation_message(
     from ling.domains.conversation.service import ConversationService
 
     conversation = ConversationService(session)
+    binding = await session.get(ProactiveDraftBinding, opportunity_id)
+    references = []
+    if binding and binding.target_window_id == window_id:
+        reference = ((binding.snapshot or {}).get("activity_context") or {}).get("experience")
+        if isinstance(reference, str) and reference.startswith("gist:"):
+            references.append(reference)
     message = await conversation.add_message(
-        window_id, role="actor", text=text, origin=Origin.simulated
+        window_id, role="actor", text=text, origin=Origin.simulated, context_sources=references,
     )
     logger.info(
         "主动消息已落库 window=%s message=%s opportunity=%s",

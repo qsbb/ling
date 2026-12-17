@@ -242,8 +242,6 @@ async def test_recent_tool_and_originals(logged_in: TestEnv, monkeypatch: pytest
 
 
 async def test_mute_invalidates_context_and_sharing(logged_in: TestEnv, monkeypatch: pytest.MonkeyPatch) -> None:
-    from types import SimpleNamespace
-
     from ling.domains.audience import AudienceSnapshot
     from ling.domains.conversation.context_sources import context_sources_available
     from ling.infra.models import Message
@@ -255,13 +253,10 @@ async def test_mute_invalidates_context_and_sharing(logged_in: TestEnv, monkeypa
         audience = await AudienceSnapshot.freeze(
             db, subject_id=logged_in.subject_id, window_id=window, window_visibility="subject_private",
         )
-        source = (await db.scalars(select(Message).where(Message.text == RAW))).one()
-        evidence = SimpleNamespace(
-            window=SimpleNamespace(id=window), memory=SimpleNamespace(subject_id=logged_in.subject_id),
-            source=source, place=SimpleNamespace(name="旧书店"),
+        matches = _recollection(365).where(
+            MemoryGistBatch.window_id == window, MemoryGistBatch.subject_id == logged_in.subject_id,
         )
-        projection = await _recollection(db, evidence, 365)
-        assert projection and projection[1] == GIST
+        assert (await db.execute(matches)).one().gist == GIST
         key = (await db.scalars(select(MemoryGist.id))).one()
     refs: set[str] = set()
     assert GIST in await recall_memory_lookup({"query": "路灯"}, audience=audience, context_sources=refs)
@@ -277,7 +272,7 @@ async def test_mute_invalidates_context_and_sharing(logged_in: TestEnv, monkeypa
     assert (await logged_in.client.get(url + "?revision=2")).json()["muted"]
     async with session_scope() as db:
         assert not await db.scalar(check)
-        assert not await _recollection(db, evidence, 365)
+        assert not (await db.execute(matches)).first()
     assert (await logged_in.client.post(url, json={"revision": 2, "action": "resume"})).status_code == 200
     assert GIST in await recall_memory_lookup({"query": "路灯"}, audience=audience)
     async with session_scope() as db:

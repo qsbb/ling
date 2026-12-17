@@ -6,7 +6,7 @@ import re
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 
-from sqlalchemy import func, or_, select, update
+from sqlalchemy import String, case, cast, func, literal, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ling.domains.consent.service import ConsentService
@@ -21,6 +21,7 @@ from ling.domains.proactive.sources import REASON_ACTIVITY_DONE, REASON_COMMITME
 from ling.domains.relationship.preferences import blocks_topic, preferences, share_pause
 from ling.infra.models import (
     ActivityRow,
+    ConsentRule,
     DeliveryReceiptRow,
     MemoryEpisode,
     MemoryRow,
@@ -53,60 +54,93 @@ _REFERENTIAL_PLACE = re.compile(r"(?:这|那)(?:条街|个地方|一带|里)")
 class ShareEvidence:
     activity: ActivityRow
     place: WorldPlace
-    memory: MemoryRow
-    source: Message
     window: Window
-    remembered: tuple[str, str] | None = None
+    subject_id: str
+    memory_id: str
+    conversation: str
+    boundary_text: str
+    experience: str | None = None
 
 
-async def _recollection(session: AsyncSession, item: ShareEvidence, retention: int) -> tuple[str, str] | None:
-    """A place match alone never licenses copying private conversation into a draft."""
-    from ling.infra.gist_privacy import available_batch
-    from ling.infra.models import MemoryGist, MemoryGistBatch
+def _recollection(retention: int):
+    """Project only an eligible event, without joining an assertion or its raw message."""
+    from ling.infra.gist_privacy import available_batch, not_folded
+    from ling.infra.models import MemoryGist as Gist
+    from ling.infra.models import MemoryGistBatch as Batch
 
-    rows = await session.execute(select(MemoryGist, MemoryGistBatch).join(
-        MemoryGistBatch, MemoryGistBatch.id == MemoryGist.batch_id,
-    ).where(
-        MemoryGistBatch.window_id == item.window.id, MemoryGistBatch.subject_id == item.memory.subject_id,
-        MemoryGistBatch.message_ids.contains([item.source.id]), MemoryGist.muted.is_(False),
-        available_batch(retention_days=retention),
-    ).order_by(MemoryGist.mentioned_at.desc(), MemoryGist.id))
-    for event, batch in rows:
-        if any(item.source.id in refs for refs in event.evidence["gist"]) and (
-            item.place.name in event.title or item.place.name in event.gist
-        ):
-            return (f"{batch.id}:{batch.version}:{event.id}", event.gist)
-    return None
+    return select(
+        Gist.id, Gist.gist, Gist.title, Gist.mentioned_at.label("at"),
+        Batch.subject_id, Batch.window_id,
+        ("gist:" + Batch.id + ":" + cast(Batch.version, String)).label("experience"),
+    ).join(Batch, Batch.id == Gist.batch_id).where(
+        available_batch(retention_days=retention), not_folded(None, retention),
+        Batch.visibility == "subject_private", Gist.muted.is_(False),
+        # Tentative impressions alone do not supply an event to share.
+        Gist.evidence["relationship"].astext.is_distinct_from("impression"),
+    )
+
+
+def _place_sources(now: datetime, retention: int, experiences: bool):
+    from sqlalchemy.orm import aliased
+
+    if experiences:
+        event = _recollection(retention).subquery().c
+        return select(
+            event.id, event.subject_id, event.window_id, event.at, event.gist.label("text"),
+            (event.title + " " + event.gist).label("boundary_text"),
+            event.experience, (event.title + " " + event.gist).label("cue"),
+        ).subquery()
+
+    previous = aliased(Message)
+    return select(
+        MemoryRow.id, MemoryRow.subject_id, MemoryRow.source_window_id.label("window_id"),
+        MemoryRow.valid_from.label("at"), MemoryRow.text, Message.text.label("boundary_text"),
+        literal(None, type_=String).label("experience"),
+        (MemoryRow.value + " " + case((
+            MemoryRow.value.op("~")(_REFERENTIAL_PLACE.pattern)
+            & (previous.window_id == Message.window_id) & (previous.sender_subject_id == MemoryRow.subject_id)
+            & (previous.role == "user") & previous.retracted_at.is_(None)
+            & previous.memory_hidden_at.is_(None), previous.text,
+        ), else_="")).label("cue"),
+    ).join(Message, Message.id == MemoryRow.source_message_id).outerjoin(
+        MemoryEpisode, MemoryEpisode.source_message_id == Message.id,
+    ).outerjoin(previous, previous.id == MemoryEpisode.previous_message_id).where(
+        MemoryRow.slot == "likes", MemoryRow.kind == "assertion",
+        MemoryRow.visibility == "subject_private", MemoryRow.source_visibility == "subject_private",
+        MemoryRow.retracted.is_(False), MemoryRow.archived_at.is_(None),
+        or_(MemoryRow.valid_until.is_(None), MemoryRow.valid_until > now),
+        Message.created_at >= now - timedelta(days=retention),
+        Message.created_at >= now - func.make_interval(0, 0, 0, MemoryRow.retention_days),
+        Message.window_id == MemoryRow.source_window_id, Message.role == "user",
+        Message.sender_subject_id == MemoryRow.subject_id, active_message(),
+    ).subquery()
 
 
 async def _source(
-    session: AsyncSession, *, actor_id: str, now: datetime, retention: int,
+    session: AsyncSession, *, actor_id: str, now: datetime, retention: int, experiences: bool,
     activity_id: str | None = None, memory_id: str | None = None, subject_id: str | None = None,
     window_id: str | None = None,
 ) -> list[ShareEvidence]:
     # The source itself supplies the private target. Session order or a similar
     # display name must never pick a different recipient.
-    from sqlalchemy.orm import aliased
-
-    previous = aliased(Message)
+    places = _place_sources(now, retention, experiences)
+    memory = places.c
     title = ActivityRow.simulation_action
     query = (
-        select(ActivityRow, WorldPlace, MemoryRow, Message, Window)
+        select(
+            ActivityRow, WorldPlace, Window, memory.subject_id, memory.id,
+            memory.text, memory.boundary_text, memory.experience,
+        )
         .select_from(ActivityRow)
         .join(WorldPlace, WorldPlace.id == ActivityRow.place_id)
-        .join(
-            MemoryRow, (MemoryRow.slot == "likes") & (MemoryRow.kind == "assertion"),
-        )
-        .join(Message, Message.id == MemoryRow.source_message_id)
-        .join(Window, Window.id == MemoryRow.source_window_id)
-        .outerjoin(MemoryEpisode, MemoryEpisode.source_message_id == Message.id)
-        .outerjoin(previous, previous.id == MemoryEpisode.previous_message_id)
+        .join(places, func.strpos(func.lower(memory.cue), func.lower(WorldPlace.name)) > 0)
+        .join(Window, Window.id == memory.window_id)
         .where(
             ActivityRow.actor_id == actor_id, WorldPlace.actor_id == actor_id,
             ActivityRow.origin == "simulated", ActivityRow.state == "completed",
             ActivityRow.completion_evidence.startswith("kind=simulated_outcome;"),
             ActivityRow.simulation_observed_at.is_not(None),
-            ActivityRow.ended_at <= now,
+            ActivityRow.ended_at <= now, memory.at <= ActivityRow.ended_at,
             ActivityRow.visibility.in_(("subject_private", "public")),
             or_(
                 ActivityRow.kind.op("~")(_PLACE_ACTIVITY.pattern),
@@ -114,25 +148,13 @@ async def _source(
                 (func.strpos(title, WorldPlace.name) > 0)
                 & title.op("~")("去|看见|见到|到达|取|走访|拜访"),
             ),
-            Window.actor_id == actor_id, Window.subject_id == MemoryRow.subject_id,
+            Window.actor_id == actor_id, Window.subject_id == memory.subject_id,
             Window.visibility == "subject_private", Window.archived.is_(False),
-            Window.channel.in_(("web", "onebot", "qqbot")),
-            MemoryRow.visibility == "subject_private", MemoryRow.source_visibility == "subject_private",
-            MemoryRow.retracted.is_(False), MemoryRow.archived_at.is_(None),
-            MemoryRow.valid_from <= ActivityRow.ended_at,
-            or_(MemoryRow.valid_until.is_(None), MemoryRow.valid_until > now),
-            Message.created_at >= now - timedelta(days=retention),
-            Message.created_at >= now - func.make_interval(0, 0, 0, MemoryRow.retention_days),
-            Message.window_id == Window.id, Message.role == "user", Message.sender_subject_id == Window.subject_id,
-            active_message(), func.length(WorldPlace.name) >= 2,
-            or_(
-                func.strpos(func.lower(MemoryRow.value), func.lower(WorldPlace.name)) > 0,
-                (MemoryRow.value.op("~")(_REFERENTIAL_PLACE.pattern))
-                & (previous.window_id == Window.id) & (previous.sender_subject_id == Window.subject_id)
-                & (previous.role == "user") & previous.retracted_at.is_(None)
-                & previous.memory_hidden_at.is_(None)
-                & (func.strpos(func.lower(previous.text), func.lower(WorldPlace.name)) > 0),
-            ),
+            Window.channel.in_(("web", "onebot", "qqbot")), func.length(WorldPlace.name) >= 2,
+            select(ConsentRule.id).where(
+                ConsentRule.subject_id == Window.subject_id, ConsentRule.scope == "proactive_contact",
+                ConsentRule.granted.is_(True), or_(ConsentRule.valid_until.is_(None), ConsentRule.valid_until > now),
+            ).correlate(Window).exists(),
         )
     )
     if activity_id is None:
@@ -140,26 +162,24 @@ async def _source(
     else:
         query = query.where(ActivityRow.id == activity_id)
     if memory_id is not None:
-        query = query.where(MemoryRow.id == memory_id)
+        query = query.where(memory.id == memory_id)
     if subject_id is not None:
-        query = query.where(MemoryRow.subject_id == subject_id)
+        query = query.where(memory.subject_id == subject_id)
     if window_id is not None:
         query = query.where(Window.id == window_id)
     rows = await session.execute(query.order_by(
-        ActivityRow.ended_at.desc(), MemoryRow.valid_from.desc(), MemoryRow.id,
+        ActivityRow.ended_at.desc(), memory.at.desc(), memory.id,
     ).limit(80))
     evidence = []
     eligible: dict[str, bool] = {}
-    for activity, place, memory, source, window in rows:
+    for row in rows:
+        activity = row[0]
         if activity_evidence_kind(activity) is not EvidenceKind.simulated_outcome:
             continue
-        # A matching interest supplies a recipient, never permission to recount
-        # another person's appointment. Recheck here for collection AND dispatch.
         if activity.id not in eligible:
             eligible[activity.id] = await can_recount(session, activity)
-        if not eligible[activity.id]:
-            continue
-        evidence.append(ShareEvidence(activity, place, memory, source, window))
+        if eligible[activity.id]:
+            evidence.append(ShareEvidence(*row))
     return evidence
 
 
@@ -175,28 +195,29 @@ async def activity_candidates(session: AsyncSession, *, actor_id: str, now: date
         return []
     candidates: list[Candidate] = []
     seen: set[tuple[str, str]] = set()
-    for item in await _source(session, actor_id=actor_id, now=now, retention=policy.max_retention_days):
-        activity, memory, window = item.activity, item.memory, item.window
-        key = (activity.id, memory.subject_id)
+    for item in await _source(
+        session, actor_id=actor_id, now=now, retention=policy.max_retention_days,
+        experiences=policy.gist_mode == "active",
+    ):
+        activity, window = item.activity, item.window
+        key = (activity.id, item.subject_id)
         if key in seen or activity.ended_at is None:
             continue
-        if not await _owns_target(session, window=window, subject_id=memory.subject_id):
+        if not await _owns_target(session, window=window, subject_id=item.subject_id):
             continue
-        grant = await ConsentService(session).get(memory.subject_id, "proactive_contact")
+        grant = await ConsentService(session).get(item.subject_id, "proactive_contact")
         if not grant.granted or (grant.valid_until is not None and grant.valid_until <= now):
             continue
         audience = await AudienceSnapshot.freeze(
-            session, subject_id=memory.subject_id, window_id=window.id, window_visibility=window.visibility,
+            session, subject_id=item.subject_id, window_id=window.id, window_visibility=window.visibility,
         )
-        if not audience.allows_long_term_memory() or await has_open_purge(session, subject_id=memory.subject_id):
-            continue
-        if policy.gist_mode == "active" and not await _recollection(session, item, policy.max_retention_days):
+        if not audience.allows_long_term_memory() or await has_open_purge(session, subject_id=item.subject_id):
             continue
         seen.add(key)
         candidates.append(Candidate(
-            subject_id=memory.subject_id, reason_code=REASON_ACTIVITY_DONE, source_event_id=f"activity:{activity.id}",
+            subject_id=item.subject_id, reason_code=REASON_ACTIVITY_DONE, source_event_id=f"activity:{activity.id}",
             reason="活动地点与此前的对话有关", not_before=activity.ended_at,
-            best_until=activity.ended_at + SHARE_LIFETIME, related_memory_id=memory.id,
+            best_until=activity.ended_at + SHARE_LIFETIME, related_memory_id=item.memory_id,
             target_window_id=window.id,
             source_consent_revision=grant.revision, source_target_fingerprint=target_fingerprint(window),
         ))
@@ -219,7 +240,7 @@ async def share_evidence(
     items = await _source(
         session, actor_id=row.actor_id, now=now, retention=policy.max_retention_days,
         activity_id=activity_id, memory_id=row.related_memory_id, subject_id=row.subject_id,
-        window_id=row.target_window_id,
+        window_id=row.target_window_id, experiences=policy.gist_mode == "active",
     )
     if not items:
         return None
@@ -234,11 +255,6 @@ async def share_evidence(
         )
     ):
         return None
-    if policy.gist_mode == "active":
-        remembered = await _recollection(session, item, policy.max_retention_days)
-        if not remembered:
-            return None
-        return ShareEvidence(item.activity, item.place, item.memory, item.source, item.window, remembered)
     return item
 
 
@@ -252,16 +268,16 @@ async def _share_context_now(session: AsyncSession, row: ProactiveOpportunity, i
 
     current = await current_view(session, actor=row.actor_id, window=item.window)
     refs = {"message_id": latest.id if latest else None, "activity_id": current.activity_id if current else None}
-    if item.remembered:
-        refs["experience"] = item.remembered[0]
+    if item.experience:
+        refs["experience"] = item.experience
     return ActivityDraftInput(
         refs,
         {
             "模拟活动": item.activity.kind,
             "地点": item.place.name,
             "结束时间": str(item.activity.ended_at),
-            "当时聊过": item.remembered[1] if item.remembered else item.memory.text[:240],
-            "最近的话题": latest.text[:240] if latest and not item.remembered else None,
+            "当时聊过": item.conversation[:240],
+            "最近的话题": latest.text[:240] if latest and not item.experience else None,
             "当前活动": current.attention.render() if current else None,
         },
     )
@@ -326,7 +342,7 @@ async def share_decision(
         if not await contact_grant_current(session, row, now):
             return ShareDecision("主动联系授权已失效", True)
         return ShareDecision("共同经历已不可用", True)
-    if blocks_topic(f"{topic} {item.place.name} {item.source.text}", boundaries):
+    if blocks_topic(f"{topic} {item.place.name} {item.boundary_text}", boundaries):
         return ShareDecision("用户已设定话题边界", True)
     if in_conversation:
         return None
@@ -396,12 +412,18 @@ async def _matching_shares(
 
 async def share_context(
     session: AsyncSession, *, window: Window, subject_id: str, text: str,
+    dependencies: list[str] | None = None,
 ) -> str:
     now = utcnow()
     matches = await _matching_shares(session, window=window, subject_id=subject_id, text=text, now=now)
     for row, item in matches:
         if await share_decision(session, row, now=now, in_conversation=True) is not None:
             continue
+        def linked(text: str, reference: str | None = item.experience) -> str:
+            if reference and dependencies is not None:
+                dependencies.append(reference)
+            return text
+
         web_saved = row.state == "sent" and window.channel == "web" and row.rejected_reason == "web"
         if web_saved or await _receipt(session, row, window=window) is not None:
             acknowledgement = None
@@ -418,12 +440,12 @@ async def share_context(
             }.get(row.acknowledgement or "", "对方是否阅读、理解或认可仍未知") if acknowledgement else (
                 "对方是否阅读、理解或认可仍未知"
             )
-            return f"关于{item.place.name}的分享已确认发出。{status}。"
+            return linked(f"关于{item.place.name}的分享已确认发出。{status}。")
         if row.state in {"failed", "uncertain"}:
             status = "未送达" if row.state == "failed" else "投递结果未知"
-            return f"稍早想分享{item.place.name}，{status}。避免把尝试当作已经发过。"
+            return linked(f"稍早想分享{item.place.name}，{status}。避免把尝试当作已经发过。")
         if row.state in {"candidate", "drafting", "bound_candidate"} and row.expires_at > now:
-            return (
+            return linked(
                 f"刚在模拟活动中经过{item.place.name}，当时想把这个经历说给对方。"
                 "可按眼前话题自然带一句，或者继续聊眼前的事。"
             )

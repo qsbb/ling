@@ -10,7 +10,7 @@ from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ling.domains.memory.gist_proposal import Shape, needs_compaction, validate_proposal
-from ling.domains.memory.gist_store import TOPIC
+from ling.domains.memory.gist_store import TOPIC, withdraw_shares
 from ling.domains.memory.purge import claim_still_valid
 from ling.infra.db import session_scope
 from ling.infra.gist_privacy import available_batch
@@ -140,6 +140,7 @@ async def run(
                 return
             if row.sealed and set((row.basis or {}).get("parents", {})).intersection(versions):
                 return
+        await withdraw_shares(db, *scope, Batch.sealed.is_(False), erase=True)
         await db.execute(delete(Batch).where(*scope, Batch.sealed.is_(False)))
         ordered = [e for e, _ in fresh.values()]
         newest = list(fresh.values())[-1][1]

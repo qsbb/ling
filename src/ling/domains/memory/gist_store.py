@@ -6,7 +6,7 @@ import hashlib
 from collections.abc import Collection
 from datetime import timedelta
 
-from sqlalchemy import delete, select, update
+from sqlalchemy import ColumnElement, case, delete, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ling.domains.memory.gist_proposal import Proposal
@@ -32,13 +32,36 @@ async def enqueue(session: AsyncSession, batch: Batch) -> None:
     ))
 
 
+async def withdraw_shares(
+    session: AsyncSession, *criteria: ColumnElement[bool], erase: bool = False,
+) -> None:
+    """Invalidate drafts before deleting or changing the event that licensed them."""
+    from ling.infra.models import ProactiveOpportunity as Share
+
+    events = select(MemoryGist.id).join(Batch).where(*criteria)
+    pending = Share.state.in_(("candidate", "bound_candidate", "drafting"))
+    query = update(Share).where(Share.related_memory_id.in_(events))
+    if not erase:
+        query = query.where(pending)
+    await session.execute(query.values(
+        state=case((pending, "rejected"), else_=Share.state),
+        rejected_reason=case((pending, "共同经历已不可用"), else_=Share.rejected_reason),
+        draft_text=None,
+    ).execution_options(synchronize_session=False))
+
+
 async def invalidate_periods(session: AsyncSession, batch: Batch) -> None:
-    if batch.kind not in {"history", "live"} or batch.visibility not in PRIVATE:
+    if batch.visibility not in PRIVATE or batch.version == 0:
         return
-    await session.execute(delete(Batch).where(
+    await withdraw_shares(session, Batch.id == batch.id)
+    if batch.kind not in {"history", "live"}:
+        return
+    old = (
         Batch.window_id == batch.window_id, Batch.kind == "period",
         Batch.basis["parents"].has_key(batch.id),
-    ).execution_options(synchronize_session=False))
+    )
+    await withdraw_shares(session, *old, erase=True)
+    await session.execute(delete(Batch).where(*old).execution_options(synchronize_session=False))
 
 
 async def queue_period(session: AsyncSession, batch: Batch) -> None:
@@ -234,6 +257,6 @@ async def expire_projections(session: AsyncSession, *, policy: MemoryPolicy) -> 
     await session.execute(update(Batch).where(Batch.recent_until <= now).values(
         recent=None, recent_until=None,
     ))
-    await session.execute(delete(Batch).where(
-        (Batch.valid_until <= now) | (Batch.last_at <= now - timedelta(days=policy.max_retention_days)),
-    ))
+    expired = (Batch.valid_until <= now) | (Batch.last_at <= now - timedelta(days=policy.max_retention_days))
+    await withdraw_shares(session, expired, erase=True)
+    await session.execute(delete(Batch).where(expired))

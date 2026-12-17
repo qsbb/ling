@@ -76,7 +76,7 @@ class _Platform(FakeOneBot):
 
 async def _base(
     logged_in: TestEnv, monkeypatch: pytest.MonkeyPatch, *, quiet_at: datetime | None = None,
-    route_id: str = CFG.instance_id,
+    route_id: str = CFG.instance_id, fact: str = FACT,
 ) -> tuple[_Platform, str]:
     transport = _Platform()
     connector = await _install(
@@ -92,9 +92,9 @@ async def _base(
         minute = local.hour * 60 + local.minute
         preferences.update(quiet_start_minute=(minute - 1) % 1440, quiet_end_minute=(minute + 1) % 1440)
     await _publish_dialogue(logged_in, preferences)
-    result = await _qq(logged_in, 682001, FACT, instance_id=route_id)
+    result = await _qq(logged_in, 682001, fact, instance_id=route_id)
     await _completed_prompt(result)
-    source = await _row(FACT)
+    source = await _row(fact)
     async with session_scope() as session:
         window = await session.get(Window, source.window_id)
         assert window is not None

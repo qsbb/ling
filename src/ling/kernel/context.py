@@ -1870,12 +1870,14 @@ class ContextCompiler:
         if snapshot.allows_long_term_memory() and not is_group and not low_information and history_scope != "opening":
             from ling.kernel.continuity_sharing import share_context
 
+            share_sources: list[str] = []
             continuity = await share_context(
-                self._session, window=window_row, subject_id=subject_id, text=user_text,
+                self._session, window=window_row, subject_id=subject_id, text=user_text, dependencies=share_sources,
             )
             if continuity:
                 contributions.append(ContextContribution(
                     lane="short_memory", text=continuity, origin=Origin.external_observation,
+                    source_event_ids=share_sources,
                     visibility=Visibility.subject_private, token_budget=DEFAULT_BUDGETS["short_memory"],
                 ))
 
@@ -3050,6 +3052,10 @@ class ContextCompiler:
             ref for contribution in contributions if contribution.lane == "capabilities"
             for ref in contribution.source_event_ids
             if ref.startswith(("message:", "shared:", "knowledge:", "media:"))
+        )
+        context_sources.update(
+            ref for contribution in contributions if contribution.lane == "short_memory"
+            for ref in contribution.source_event_ids if ref.startswith("gist:")
         )
         if use_gists and experience is not None and experience.items:
             context_sources.update(experience_refs & injected)
