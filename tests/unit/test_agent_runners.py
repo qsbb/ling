@@ -34,7 +34,9 @@ if kind=="codex":
     call("initialize",{"userAgent":"fixture/1"})
     assert read()["method"]=="initialized"
     if mode=="probe":sys.exit()
-    call("thread/start",{"thread":{"id":"root"}})
+    params=call("thread/start",{"thread":{"id":"root"},"model":"test","modelProvider":"other" if mode=="wrong" else "fixture","sandbox":{"type":"workspaceWrite"}})
+    assert params["modelProvider"]=="fixture" and params["model"]=="test"
+    if mode=="wrong":sys.exit()
     turn=call("turn/start",{"turn":{"id":"t"}})
     assert turn["threadId"]=="root" and "sample" in turn["input"][0]["text"]
     if mode=="lost":sys.exit()
@@ -44,6 +46,8 @@ if kind=="codex":
     send(id=67,method="item/commandExecution/requestApproval")
     assert read()["result"]["decision"]=="decline"
     send(method="turn/completed",params={"threadId":"root","turn":{"id":"wrong","status":"completed"}})
+    for _ in range(2):
+        send(method="thread/tokenUsage/updated",params={"threadId":"root","turnId":"t","tokenUsage":{"total":{"totalTokens":5}}})
     send(method="item/completed",params={"threadId":"root","turnId":"t","item":{"type":"agentMessage","text":"report"}})
     send(method="turn/completed",params={"threadId":"root","turn":{"id":"t","status":mode}})
 if kind=="dsh":
@@ -54,12 +58,16 @@ if kind=="dsh":
     sid=call("session/prompt",{"messageId":"input"})["sessionId"]
     wait=read()
     assert wait["method"]=="session/wait" and wait["params"]["sessionId"]==sid
+    if mode=="hang":
+        assert read()["method"]=="shutdown"
+        sys.exit()
     def emit(k,d):
         send(method="session.event",params={"sessionId":sid,"event":{"type":k,"data":d}})
     emit("agent/inbox/spliced",{"inserted":[{"id":"wrong" if mode=="stale" else "input"}]})
+    emit("agent/inbox/spliced",{"removedCount":1,"inserted":[]})
     if mode=="child":
         send(method="subagent.started",params={})
-    emit("assistant/message",{"message":{"content":[{"type":"text","text":"report"}]}})
+    emit("assistant/message",{"usage":{"totalTokens":5},"message":{"source":{"provider":"fixture","model":"other" if mode=="wrong" else "test"},"content":[{"type":"text","text":"report"}]}})
     if mode!="idle":
         emit("turn/end",{"reason":{"kind":"completed"}})
     send(id=wait["id"],result={})
@@ -70,7 +78,8 @@ if kind=="headless":
     send(type="final",sessionId="s",reason={"kind":"completed"},text="report")
     sys.exit(1 if mode=="nonzero" else 0)
 if kind=="pi":
-    rpc("get_state",{"sessionId":"s"})
+    rpc("get_state",{"sessionId":"s","model":{"provider":"fixture","id":"other" if mode=="wrong" else "test"}})
+    if mode=="wrong":sys.exit()
     if mode=="probe":sys.exit()
     rpc("prompt",{"disposition":mode if mode in ["handled","queued"] else "started"})
     if mode=="handled":sys.exit()
@@ -83,7 +92,7 @@ if kind=="pi":
         sys.exit()
     if mode!="failed":
         send(type="agent_start")
-        send(type="message_end",message={"role":"assistant","stopReason":"stop","content":[{"type":"text","text":"report"}]})
+        send(type="message_end",message={"role":"assistant","stopReason":"stop","provider":"fixture","model":"test","usage":{"totalTokens":5},"content":[{"type":"text","text":"report"}]})
     send(type="agent_settled",aborted=mode=="aborted")
     if mode in ["completed","queued"]:rpc("get_state",{"sessionId":"s"})
 """
@@ -114,6 +123,9 @@ def install(monkeypatch, kind, mode):
 @pytest.mark.parametrize(
     "kind,mode,success",
     [
+        ("codex", "wrong", False),
+        ("pi", "wrong", False),
+        ("dsh", "wrong", False),
         ("codex", "completed", True),
         ("codex", "interrupted", False),
         ("codex", "failed", False),
@@ -143,7 +155,9 @@ async def test_native(monkeypatch, kind, mode, success):
         "dsh" if kind == "headless" else kind, spec, log, AgentRequest("job", "sample", "excerpt")
     )
     if success:
-        assert (await call)["report"] == "report"
+        result = await call
+        assert result["report"] == "report"
+        assert result["tokens"] == (None if kind == "headless" else 5)
         assert events[-1][0] in {"completed", "settled"}
     else:
         with pytest.raises(ProtocolError):
@@ -156,7 +170,7 @@ async def test_handshake(monkeypatch, kind):
     assert (await runners.probe(kind))["handshake"]
 
 
-@pytest.mark.parametrize("kind", ["codex", "pi"])
+@pytest.mark.parametrize("kind", ["codex", "pi", "dsh"])
 async def test_cancel(monkeypatch, kind):
     spec = install(monkeypatch, kind, "hang")
     active = asyncio.Event()

@@ -66,7 +66,9 @@ def command(name, spec, container, folder, *, version=False):
             "--tools",
             "read,write,edit",
         ],
-        "dsh": ["--profile", "headless", "--json", "-"] if spec.headless else ["--profile", "sdk"],
+        "dsh": ["--profile", "headless", "--patch", "/work/.ling-route.yml", "--json", "-"]
+        if spec.headless
+        else ["--profile", "sdk"],
     }
     args = [
         spec.engine,
@@ -151,6 +153,17 @@ async def execute(name, spec, emit, request: AgentRequest | None = None):
         folder = os.path.join(root, "work")
         os.mkdir(folder)
         os.chmod(folder, 0o777)
+        if kind == "headless":
+            overrides = [
+                {
+                    "id": "agent-default-model",
+                    "config": {"provider": spec.provider, "model": spec.model},
+                },
+                {"id": "session-title-llm", "disabled": True},
+            ]
+            path = Path(folder, ".ling-route.yml")
+            path.write_text(json.dumps(overrides), encoding="utf-8")
+            path.chmod(0o444)
         version = None
         if request is None:
             version_proc = await spawn(command(name, spec, container, folder, version=True))
@@ -209,7 +222,8 @@ async def execute(name, spec, emit, request: AgentRequest | None = None):
             "file": bool(material),
             "session": s.sid,
             "turn": s.turn,
-            "usage": "unknown",
+            "usage": "reported" if s.tokens is not None else "unknown",
+            "tokens": s.tokens,
         }
 
 

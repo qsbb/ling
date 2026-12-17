@@ -21,7 +21,7 @@ def blocks(items):
 
 
 class Stream:
-    def __init__(self, process, emit):
+    def __init__(self, process, emit) -> None:
         self.io = process
         self.emit = emit
         self.sid = ""
@@ -30,6 +30,12 @@ class Stream:
         self.pending: deque[dict] = deque()
         self.kind = "jsonrpc"
         self.unresolved = False
+        self.tokens: int | None = None
+
+    def usage(self, data, *, cumulative=False):
+        total = (data or {}).get("totalTokens")
+        if type(total) is int and 0 <= total < 2**53:
+            self.tokens = total if cumulative else (self.tokens or 0) + total
 
     async def send(self, obj):
         self.io.stdin.write(
@@ -133,11 +139,17 @@ async def codex(s, spec, prompt):
             "approvalPolicy": "never",
             "sandbox": "workspace-write",
             "model": spec.model,
+            "modelProvider": spec.provider,
             "ephemeral": True,
         },
     )
     s.sid = session["thread"]["id"]
-    require(s.sid)
+    require(
+        s.sid
+        and session.get("modelProvider") == spec.provider
+        and session.get("model") == spec.model
+        and session.get("sandbox", {}).get("type") in {"workspaceWrite", "readOnly"}
+    )
     result = await s.call(
         "turn/start",
         {"threadId": s.sid, "input": [{"type": "text", "text": prompt, "text_elements": []}]},
@@ -151,6 +163,8 @@ async def codex(s, spec, prompt):
         data = obj.get("params", {})
         if data.get("threadId") != s.sid:
             continue
+        if obj.get("method") == "thread/tokenUsage/updated" and data.get("turnId") == s.turn:
+            s.usage(data["tokenUsage"]["total"], cumulative=True)
         item = data.get("item", {})
         if (
             obj.get("method") == "item/completed"
@@ -208,8 +222,11 @@ async def dsh(s, spec, prompt):
             continue
         event = p["event"]
         kind, data = event["type"], event["data"]
-        if kind == "agent/inbox/spliced":
-            seen = any(m.get("id") == s.turn for m in data["inserted"])
+        if kind == "agent/inbox/spliced" and data["inserted"]:
+            # Consuming an item emits another splice with an empty insertion.
+            # A different nonempty input cannot belong to this single-use session.
+            require(not seen and [m.get("id") for m in data["inserted"]] == [s.turn])
+            seen = True
         if not seen:
             continue
         if "seq" in event:
@@ -219,6 +236,9 @@ async def dsh(s, spec, prompt):
             answer = ""
             terminal = None
         elif kind == "assistant/message":
+            source = data["message"].get("source", {})
+            require(source.get("provider") == spec.provider and source.get("model") == spec.model)
+            s.usage(data.get("usage"))
             answer = blocks(data["message"]["content"])
         elif kind == "turn/end":
             terminal = data["reason"]["kind"]
@@ -254,6 +274,8 @@ async def pi(s, spec, prompt):
     require(s.sid and not state.get("isStreaming") and not state.get("pendingMessageCount"))
     if prompt is None:
         return "rpc/get_state"
+    selected = state.get("model") or {}
+    require(selected.get("provider") == spec.provider and selected.get("id") == spec.model)
     out = await s.call("prompt", {"message": prompt})
     status = out["disposition"]
     require(status in {"started", "queued"})
@@ -267,11 +289,14 @@ async def pi(s, spec, prompt):
             last = None
         if event["type"] == "message_end" and event["message"].get("role") == "assistant":
             last = event["message"]
+            s.usage(last.get("usage"))
         if event["type"] == "agent_settled":
             require(
                 started
                 and event.get("aborted") is False
                 and last
+                and last.get("model") == spec.model
+                and last.get("provider") == spec.provider
                 and not last.get("errorMessage")
                 and last.get("stopReason") == "stop"
                 and not s.unresolved

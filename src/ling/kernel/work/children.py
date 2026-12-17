@@ -61,7 +61,7 @@ async def context(db, w):
             continue
         info = {"id": a.id, "step": a.package.get("step"), "runner": a.runner, "state": a.state}
         if a.state in {"question", "returned", "accepted"} and await external.authorized(db, w, a):
-            info["报告（待自行核对）"] = a.receipt.get("report", "")[:4000]
+            info["报告（待自行核对）"] = a.receipt.get("report", "")
             info["digest"] = a.receipt.get("digest")
         result.append(info)
     # Never evict pending reviews behind a string of completed attempts.

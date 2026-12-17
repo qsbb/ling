@@ -100,6 +100,7 @@ function Branch({ a, act }: { a: Assignment; act: Command }) {
   const p = a.proposal;
   return <div className="work-branch">
     <strong>{a.runner === 'internal' ? '内部助手' : a.runner} · {label(a.state)}</strong>
+    {a.receipt.usage && <small>{a.receipt.tokens == null ? '用量未知' : '执行器报告 ' + a.receipt.tokens + ' tokens'}</small>}
     {p && <>
       <p>{p.ticket.destination} / {p.ticket.model} · 网络 {p.ticket.network} · 授权期限 {formatSessionTime(a.expires_at)}</p>
       <pre>{p.task}{p.input ? '\n\n' + p.input : ''}</pre>

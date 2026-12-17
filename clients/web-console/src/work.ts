@@ -23,7 +23,7 @@ export interface Assignment {
   runner: string;
   state: string;
   expires_at: string;
-  receipt: { report?: string; review?: string; native?: string; usage?: string };
+  receipt: { report?: string; review?: string; native?: string; usage?: string; tokens?: number };
   proposal?: { task: string; input: string; ticket: { destination: string; model: string; network: string } };
 }
 export interface Detail extends Item {

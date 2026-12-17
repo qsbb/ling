@@ -129,7 +129,7 @@ async def perform(settings, wid, attempt, *, clock=utcnow):
             a.state = "discarded"
             return
         if a.state != "active" or not await valid(db, w, a, settings, now):
-            a.state = "stop_unconfirmed" if state == "unknown" else "discarded"
+            a.state = "discarded" if state == "returned" else "stop_unconfirmed"
         elif state == "returned":
             a.state = state
             a.receipt = {**a.receipt, **result, "digest": digest(result["report"])}
