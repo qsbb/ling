@@ -7,7 +7,7 @@ from datetime import timedelta
 from sqlalchemy import select
 
 from ling.domains.work import plan
-from ling.domains.work.reviews import exchange_basis, review_basis
+from ling.domains.work.reviews import exchange_basis, export_basis, review_basis
 from ling.domains.work.service import (
     UNKNOWN,
     artifact,
@@ -220,7 +220,13 @@ async def manage(db, w, d, now, *, permit):
             expires_at=now + timedelta(minutes=30),
         )
         db.add(child)
-        record(db, w, "delegate", {"target": child.id, "runner": child.runner})
+        proposal = {"target": child.id, "runner": child.runner}
+        if child.runner != "internal":
+            child.package = {**package, "offer_until": child.expires_at.timestamp()}
+            proposal["basis"] = export_basis(child)
+        event = record(db, w, "delegate", proposal)
+        if child.runner != "internal":
+            child.package = {**child.package, "offer_event": event.seq}
         return
     if d.action == "wait":
         results = await context(db, w)
@@ -298,7 +304,15 @@ async def manage(db, w, d, now, *, permit):
         record(db, w, d.action, data)
 
 
-async def valid(db, w, a, settings, now):
+async def can_approve(db, w, a, settings, now):
+    return (
+        a.runner not in {"internal", "self", "delivery", "tool"}
+        and a.state == "approval"
+        and await valid(db, w, a, settings, now, for_approval=True)
+    )
+
+
+async def valid(db, w, a, settings, now, *, for_approval=False):
     rev, opt = await policy(db, w.actor_id)
     return (
         w.actor_id == settings.actor_id
@@ -323,9 +337,9 @@ async def valid(db, w, a, settings, now):
         and (not w.deadline or now < w.deadline)
         and opt.enabled
         and rev == a.package.get("policy")
-        and a.runner in await available(db, w)
-        and await external.authorized(db, w, a)
-        and await current(db, w)
+        and (for_approval or a.runner in await available(db, w))
+        and await external.authorized(db, w, a, require_runtime=not for_approval)
+        and (a.runner != "internal" or await current(db, w))
     )
 
 

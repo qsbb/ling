@@ -3,6 +3,54 @@
 from ling.infra.models import WorkAttempt, WorkEvent
 
 
+def export_basis(a):
+    """A proposal binds one recipient and the complete payload, not a mutable draft ID."""
+    from ling.domains.work.service import digest
+
+    transient = {"calls", "response_event", "offer_event", "grant_event"}
+    payload = {k: v for k, v in a.package.items() if k not in transient}
+    return digest([a.work_id, a.id, a.runner, a.revision, a.epoch, payload])
+
+
+async def export_current(db, w, a):
+    """The owner must approve the same offer that the worker received."""
+    p = a.package
+    seq = p.get("offer_event")
+    if a.work_id != w.id or type(seq) is not int:
+        return False
+    offer = await db.get(WorkEvent, (w.id, seq))
+    basis = export_basis(a)
+    if (
+        not offer
+        or offer.kind != "delegate"
+        or offer.revision != a.revision
+        or offer.data.get("target") != a.id
+        or offer.data.get("runner") != a.runner
+        or offer.data.get("basis") != basis
+    ):
+        return False
+    # The execution lease replaces the original deadline only after reservation.
+    if a.state in {"approval", "prepared"} and (
+        p.get("calls") != 0 or p.get("offer_until") != a.expires_at.timestamp()
+    ):
+        return False
+    if a.state == "approval":
+        return "grant_event" not in p
+    grant_seq = p.get("grant_event")
+    if type(grant_seq) is not int or grant_seq <= seq:
+        return False
+    grant = await db.get(WorkEvent, (w.id, grant_seq))
+    return bool(
+        grant
+        and grant.kind == "approve"
+        and grant.command
+        and grant.revision == a.revision
+        and grant.data.get("target") == a.id
+        and grant.data.get("offer") == seq
+        and grant.data.get("grant") == basis
+    )
+
+
 def review_basis(a):
     """What the parent reviewed. A later lease does not change this observation."""
     from ling.domains.work.service import digest
@@ -126,6 +174,14 @@ async def review_current(db, w, a, *, cycle=None):
             return False
     if a.runner == "internal":
         return True
+    # Older accepted observations are already sealed by the review event above.
+    # Unapproved or unfinished legacy offers can never be launched using that exception.
+    if {
+        "offer_event",
+        "grant_event",
+        "offer_until",
+    } & a.package.keys() and not await export_current(db, w, a):
+        return False
     # A review can survive a pause, but not withdrawal of this export grant.
     rev, opt = await policy(db, w.actor_id)
     if (

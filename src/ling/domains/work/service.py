@@ -21,7 +21,7 @@ from ling.infra.models import (
 from ling.infra.security import new_id
 
 from .contracts import Command, Options, Request
-from .reviews import reviews_current
+from .reviews import export_basis, reviews_current
 
 TERMINAL = {"cancelled", "completed", "forgotten"}
 RUNNING = {"prepared", "active", "approval", "waiting_job"}
@@ -752,7 +752,16 @@ async def change_delivery(db, w, mode, dispatches, now):
 
 
 async def control(
-    db, w, c: Command, key, *, message=None, now=None, delivery_permit=None, tool_check=None
+    db,
+    w,
+    c: Command,
+    key,
+    *,
+    message=None,
+    now=None,
+    delivery_permit=None,
+    tool_check=None,
+    child_check=None,
 ):
     """Caller owns the row lock. Chat may propose changes, never issue grants."""
     now = now or utcnow()
@@ -832,6 +841,7 @@ async def control(
 
     dispatches = await attempts(db, w)
     target = next((a for a in dispatches if a.id == c.target), None)
+    granted = None
     if act == "refresh":
         ensure(await refresh_sources(db, w, now), "当前不能更新材料，请先核对状态")
     elif act in {"approve_tool", "approve_rewrite"}:
@@ -862,6 +872,10 @@ async def control(
             raise Conflict("委派不存在")
         if act == "approve":
             ensure(not w.progress.get("external_blocked"), "已撤回外送")
+            ensure(
+                child_check and await child_check(target, now), "委派内容或权限已变化，请重新核对"
+            )
+            granted = target
         if act == "stop_child":
             interrupt(target)
             reconsider(w, dispatches, now)
@@ -986,12 +1000,17 @@ async def control(
             w.delivery = {"mode": w.delivery["mode"], "state": "pending"}
         if w.state == "cancelled" and w.delivery["state"] in {"pending", "queued", "permission"}:
             w.delivery = {**w.delivery, "state": "cancelled"}
-    record(
+    event = record(
         db,
         w,
         act,
         {
             "fingerprint": fp,
+            **(
+                {"offer": granted.package["offer_event"], "grant": export_basis(granted)}
+                if granted is not None
+                else {}
+            ),
             "target": c.target,
             "due": c.due.isoformat() if c.due else None,
             "text": c.text if act in {"answer", "revise"} else None,
@@ -1003,6 +1022,8 @@ async def control(
         },
         command=cmd,
     )
+    if granted is not None:
+        granted.package = {**granted.package, "grant_event": event.seq}
     if act in {"change_delivery", "cancel_notice"} and w.state == "completed":
         from .plan import repeat
 

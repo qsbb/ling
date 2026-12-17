@@ -6,7 +6,13 @@ from contextlib import suppress
 from ling.capabilities import agent_runners
 from ling.domains.awareness.service import AwarenessService
 from ling.domains.work import plan
-from ling.domains.work.reviews import exchanges_current, original_report, review_current
+from ling.domains.work.reviews import (
+    exchanges_current,
+    export_basis,
+    export_current,
+    original_report,
+    review_current,
+)
 from ling.domains.work.service import artifact, current, digest, policy, record
 from ling.infra.db import session_scope
 from ling.infra.models import Window, WorkAttempt, WorkRow, utcnow
@@ -35,8 +41,11 @@ async def scope(db, w):
     return {"window": win.external_tools_revision, "privacy": privacy.revision}
 
 
-async def ticket(db, w, name):
+async def ticket(db, w, name, *, require_runtime=True):
     spec = agent_runners.binding(name)
+    if spec is None and not require_runtime:
+        # API hosts need the same declaration but no access to the worker runtime.
+        spec, _ = agent_runners.declaration(name)
     origin = await scope(db, w)
     if spec is None or origin is None:
         return None
@@ -50,7 +59,7 @@ async def ticket(db, w, name):
     }
 
 
-async def authorized(db, w, a):
+async def authorized(db, w, a, *, require_runtime=True):
     if a.state == "accepted":
         return await review_current(db, w, a)
     if a.state in {"returned", "question", "rejected"}:
@@ -64,7 +73,9 @@ async def authorized(db, w, a):
         return False
     if a.runner == "internal":
         return True
-    proof = await ticket(db, w, a.runner)
+    if not await export_current(db, w, a):
+        return False
+    proof = await ticket(db, w, a.runner, require_runtime=require_runtime)
     if not proof or a.package.get("ticket") != proof:
         return False
     rev, opt = await policy(db, w.actor_id)
@@ -85,11 +96,24 @@ async def material_current(db, w, a):
 async def perform(settings, wid, attempt, *, clock=utcnow):
     from ling.kernel.work.children import valid, wake
 
+    spec = agent_runners.binding(attempt.runner)
+    basis = export_basis(attempt)
+
+    async def same_request(db, w, a):
+        return (
+            a.state == "active"
+            and spec is not None
+            and attempt.package.get("ticket", {}).get("binding")
+            == digest(spec.model_dump(mode="json"))
+            and basis == export_basis(a)
+            and await valid(db, w, a, settings, clock())
+        )
+
     async def permitted():
         async with session_scope() as db:
             w = await db.get(WorkRow, wid)
             a = await db.get(WorkAttempt, attempt.id)
-            return a.state == "active" and await valid(db, w, a, settings, clock())
+            return await same_request(db, w, a)
 
     async def log(kind, sid, turn):
         async with session_scope() as db:
@@ -101,10 +125,10 @@ async def perform(settings, wid, attempt, *, clock=utcnow):
             a.receipt = {**a.receipt, "session": sid[:160], "turn": turn[:160], "native": kind}
             record(db, w, "native", {"target": attempt.id, "state": kind})
 
-    state = "discarded"
+    state = "cancelled"
     result = {}
-    spec = agent_runners.binding(attempt.runner)
     if spec and await permitted():
+        state = "unknown"
         task = asyncio.create_task(
             agent_runners.execute(
                 attempt.runner,
@@ -139,7 +163,10 @@ async def perform(settings, wid, attempt, *, clock=utcnow):
         if w.state == "forgotten":
             a.state = "discarded"
             return
-        if a.state != "active" or not await valid(db, w, a, settings, now):
+        if state == "cancelled":
+            # No launch occurred. Only a started dispatch can have an unknown outcome.
+            a.state = "cancelled"
+        elif not await same_request(db, w, a):
             a.state = "discarded" if state == "returned" else "stop_unconfirmed"
         elif state == "returned":
             a.state = state

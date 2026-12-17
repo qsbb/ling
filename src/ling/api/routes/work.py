@@ -16,7 +16,7 @@ from ling.domains.work import jobs, plan, service
 from ling.domains.work.contracts import Command, Options, Request, Strict
 from ling.domains.work.observations import observed_drafts
 from ling.infra.models import WorkEvent, WorkPolicy, WorkRow, WorkRunnerProbe, utcnow
-from ling.kernel.work import boundaries, calls, domain_tools, external, probes
+from ling.kernel.work import boundaries, calls, children, domain_tools, external, probes
 
 
 def no_cache(response: Response):
@@ -180,7 +180,11 @@ async def attempt_view(db, w, a, settings):
             view["tool_proposal"] = await calls.proposal(db, w, a, settings, utcnow())
     elif a.runner in {"self", "delivery"}:
         view["receipt"] = a.receipt
-    elif await external.authorized(db, w, a):
+    elif (
+        await children.can_approve(db, w, a, settings, utcnow())
+        if a.state == "approval"
+        else await external.authorized(db, w, a, require_runtime=False)
+    ):
         p = a.package
         view.update(
             step=p.get("step"), task=p.get("task"), input_ref=p.get("ref"), receipt=a.receipt
@@ -255,6 +259,7 @@ async def change(
             data,
             ["owner", request_key],
             tool_check=lambda target, now: calls.proposal(db, w, target, settings, now),
+            child_check=lambda target, now: children.can_approve(db, w, target, settings, now),
             delivery_permit=boundaries.permit(settings, w)
             if data.action == "allow_delivery"
             else None,
