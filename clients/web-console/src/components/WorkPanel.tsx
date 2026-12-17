@@ -156,6 +156,7 @@ function Progress({ item, reload }: { item: Item; reload: () => void }) {
       {detail.plan.length > 0 && <ol>{detail.plan.map(step => <li key={step.name}>{step.task}</li>)}</ol>}
       <div className="work-actions">
         {item.latest && <button className={button} onClick={() => void read(item.latest!)}>查看作品</button>}
+        {item.last_cycle && <button className={button} onClick={() => void read(item.last_cycle!)}>上期作品</button>}
         {!terminal && <button className={button} onClick={() => act(item.state === 'paused' ? 'resume' : 'pause')}>
           {item.state === 'paused' ? '继续工作' : '暂停工作'}</button>}
         {['review','blocked'].includes(item.state) && <button className={button} onClick={() => act('resume')}>重新核对</button>}
@@ -163,8 +164,8 @@ function Progress({ item, reload }: { item: Item; reload: () => void }) {
         {!terminal && <button className={button} onClick={() => setMore(!more)}>改约与控制</button>}
       </div>
       {preview && <div><pre>{preview}</pre><button className={button} onClick={() => setPreview('')}>收起作品</button></div>}
-      {item.question_id && <label>{item.question || '需要补充资料'}<textarea value={text} onChange={e => setText(e.target.value)} /></label>}
-      {item.question_id && <button className={button} disabled={!text.trim()}
+      {item.state === 'input' && item.question_id && <label>{item.question || '需要补充资料'}<textarea value={text} onChange={e => setText(e.target.value)} /></label>}
+      {item.state === 'input' && item.question_id && <button className={button} disabled={!text.trim()}
         onClick={() => act('answer', { text, target: item.question_id })}>提交回答</button>}
       {more && !terminal && <div className="work-fields">
         <label>调整时间<input type="datetime-local" value={date} onChange={e => setDate(e.target.value)} /></label>

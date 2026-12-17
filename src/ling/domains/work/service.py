@@ -155,11 +155,12 @@ async def current(db, w):
     return await knowledge_current(db, w)
 
 
-async def knowledge_current(db, w):
+async def knowledge_current(db, w, *, refs=None):
     from ling.domains.knowledge.service import current_knowledge, knowledge_visible_to
     from ling.infra.models import KnowledgeItem
 
-    refs = w.progress.get("knowledge", {})
+    if refs is None:
+        refs = w.progress.get("knowledge", {})
     if not refs:
         return True
     rows = await db.scalars(
@@ -299,6 +300,12 @@ async def artifact(db, w, seq, *, historical=False):
         or digest(ev.data["body"]) != ev.data["digest"]
     ):
         return None
+    if ev.revision != w.revision:
+        last = w.progress.get("cycle", {})
+        if seq != last.get("ref") or not await knowledge_current(
+            db, w, refs=last.get("knowledge", {})
+        ):
+            return None
     return ev
 
 
@@ -475,6 +482,7 @@ async def control(db, w, c: Command, key, *, message=None, now=None):
             verified = w.progress.get("verified")
             ev = await artifact(db, w, verified)
             ensure(not verified or (ev and ev.seq == w.progress.get("latest")))
+            reconsider(w, dispatches, now)
             w.delivery = {"mode": c.text, "state": "pending"}
             if ev and w.state in {"completed", "permission", "receipt", "negotiation"}:
                 queue_delivery(db, w, ev, now)
@@ -482,6 +490,7 @@ async def control(db, w, c: Command, key, *, message=None, now=None):
                 w.state = "ready"
                 w.wake_at = now
         else:
+            ensure(w.delivery["mode"] != "none")
             if w.delivery.get("state") == "queued":
                 for a in dispatches:
                     if a.id == w.delivery["attempt"]:
@@ -504,7 +513,11 @@ async def control(db, w, c: Command, key, *, message=None, now=None):
         if act in {"resume", "reschedule", "answer"}:
             ensure(
                 w.state not in {"negotiation", "receipt", "expired", "delivering", "unknown"}
-                and (act == "answer" or not w.progress.get("question_id"))
+                and (
+                    act == "answer"
+                    or (act == "resume" and w.state == "paused")
+                    or not w.progress.get("question_id")
+                )
                 and w.delivery["state"] not in {"sending", "unknown", "sent"}
             )
         if act == "revise":
@@ -512,14 +525,16 @@ async def control(db, w, c: Command, key, *, message=None, now=None):
             ensure(w.delivery["state"] not in {"unknown", "sending", "sent", "delivered"})
             w.revision += 1
             w.requirements = c.text
-            w.progress = {k: v for k, v in w.progress.items() if k in {"external_blocked", "cycle"}}
+            w.progress = {k: v for k, v in w.progress.items() if k == "external_blocked"}
             w.deadline = c.due or w.deadline
         if act == "answer":
-            update_progress(w, answer=c.text, question_id=None)
+            update_progress(w, answer=c.text, question_id=None, question=None)
         for a in dispatches:
             interrupt(a)
         w.epoch += 1
         w.state = {"pause": "paused", "cancel": "cancelled"}.get(act, "ready")
+        if act == "resume" and w.progress.get("question_id"):
+            w.state = "input"
         w.wake_at = (c.due if act == "reschedule" else now) if w.state == "ready" else None
         if w.delivery["state"] == "queued":
             w.delivery = {"mode": w.delivery["mode"], "state": "pending"}

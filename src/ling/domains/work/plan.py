@@ -121,9 +121,11 @@ async def goal(db, w):
     return None
 
 
-def repeat(w, now):
+def repeat(w, now, *, skipped=False):
     days = w.source.get("interval")
-    if not days or w.state != "completed" or w.delivery["state"] not in {"none", "delivered"}:
+    if not days or (
+        not skipped and (w.state != "completed" or w.delivery["state"] not in {"none", "delivered"})
+    ):
         return False
     zone = ZoneInfo(w.source["tz"])
     start = datetime.fromisoformat(w.source["start"]).astimezone(zone)
@@ -135,7 +137,12 @@ def repeat(w, now):
     w.state = "ready"
     w.revision += 1
     w.epoch += 1
+    prior = w.progress.get("cycle")
+    if not skipped:
+        prior = {"ref": w.progress.get("verified"), "knowledge": w.progress.get("knowledge", {})}
     w.progress = {k: v for k, v in w.progress.items() if k in {"material", "external_blocked"}}
+    if prior:
+        update_progress(w, cycle=prior)
     w.wake_at = due.astimezone(UTC)
     mode = w.delivery["mode"]
     w.delivery = {"mode": mode, "state": "pending" if mode != "none" else "none"}

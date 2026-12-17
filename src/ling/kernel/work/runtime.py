@@ -163,11 +163,11 @@ async def claim(settings, now):
             w.state = "expired"
         elif (
             w.source.get("interval")
+            and not w.progress.get("attempt")
             and w.source["missed"] == "skip"
             and now - w.wake_at >= timedelta(days=w.source["interval"])
         ):
-            w.state = "completed"
-            plan.repeat(w, now)
+            plan.repeat(w, now, skipped=True)
             record(db, w, "missed")
             return
         elif w.spent >= w.budget:

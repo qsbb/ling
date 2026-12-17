@@ -10,6 +10,7 @@ export interface Item {
   wake_at?: string;
   deadline?: string;
   latest?: number;
+  last_cycle?: number;
   question?: string;
   question_id?: string;
   delivery: { mode: string; state: string; message?: string; operation?: string };

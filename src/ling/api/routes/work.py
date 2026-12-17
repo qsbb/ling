@@ -53,6 +53,7 @@ def summary(w):
         wake_at=w.wake_at,
         deadline=w.deadline,
         latest=p.get("latest"),
+        last_cycle=(p.get("cycle") or {}).get("ref"),
         question=p.get("question"),
         question_id=p.get("question_id"),
         delivery=w.delivery,
@@ -158,7 +159,7 @@ async def events(wid: str, db: DbSession, auth: OwnerAuth, settings: SettingsDep
 @router.get("/work/{wid}/artifacts/{ref}")
 async def read(wid: str, ref: int, db: DbSession, auth: OwnerAuth, settings: SettingsDep):
     w = await access(db, auth, settings, wid)
-    ev = await service.artifact(db, w, ref)
+    ev = await service.artifact(db, w, ref, historical=True)
     if not ev:
         raise not_found("版本不可用")
     return ev.data
