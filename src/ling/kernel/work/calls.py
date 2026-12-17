@@ -9,9 +9,8 @@ from jsonschema import Draft202012Validator
 from sqlalchemy import select
 
 from ling.capabilities.tools import ToolRisk, ToolSpec, build_default_registry
-from ling.domains.work.observations import observe, received
+from ling.domains.work.observations import material, observe, received
 from ling.domains.work.service import (
-    artifact,
     current,
     digest,
     ensure,
@@ -91,16 +90,6 @@ async def menu(db, w, settings):
     if assigned := await domain_tools.offer(db, w):
         local.append(assigned)
     return local + [offer.card for offer in await remote_tools.offers(db, w, settings)]
-
-
-async def material(db, w, refs):
-    contents = {}
-    for key in refs:
-        ev = await artifact(db, w, key)
-        if not ev:
-            return None
-        contents[key] = ev.data["body"]
-    return contents
 
 
 async def prepare(db, w, a, d, now, offered):

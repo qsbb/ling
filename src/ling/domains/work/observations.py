@@ -1,8 +1,12 @@
 """A real activity has one receipt. A repeated observation need not be new progress."""
 
+from sqlalchemy import select
+
 from ling.domains.activity.service import ActivityService
 from ling.domains.memory.self_timeline import SelfTimelineService
-from ling.domains.work.service import digest, record, update_progress
+from ling.domains.work.service import artifact, digest, progress_view, record, update_progress
+from ling.infra.models import WorkAttempt, WorkEvent
+from ling.ports.tool_ids import CLOCK_NOW_TOOL_ID
 
 
 async def experience(db, w, a, now, label, ev):
@@ -57,3 +61,76 @@ async def received(db, w, a, now, state, receipt=None):
             "work.inspect": "已核对稿件",
         }.get(p["tool"], "已收到外部工具的查询结果")
         await experience(db, w, a, now, label, ev)
+
+
+async def material(db, w, refs):
+    contents = {}
+    for key in refs:
+        ev = await artifact(db, w, key)
+        if not ev:
+            return None
+        contents[key] = ev.data["body"]
+    return contents
+
+
+async def _last_activity(db, w):
+    """Summarize actual activity, even when a wait or failed attempt was more recent."""
+    event = await db.scalar(
+        select(WorkEvent)
+        .where(
+            WorkEvent.work_id == w.id,
+            WorkEvent.revision == w.revision,
+            WorkEvent.activity_id.is_not(None),
+            WorkEvent.kind.in_(("artifact", "read", "check", "tool_result")),
+        )
+        .order_by(WorkEvent.seq.desc())
+        .limit(1)
+    )
+    if not event:
+        return {}
+    data = event.data
+    if event.kind == "artifact":
+        return {"saved": event.seq} if await artifact(db, w, event.seq) else {}
+    if event.kind in {"read", "check"}:
+        draft = await artifact(db, w, data["ref"])
+        if not draft or draft.data["digest"] != data["digest"]:
+            return {}
+        return {k: data[k] for k in ("ref", "match") if k in data}
+    call = await db.get(WorkAttempt, data["target"])
+    if (
+        not call
+        or (call.work_id, call.revision, call.runner, call.state)
+        != (w.id, w.revision, "tool", "succeeded")
+        or call.package.get("superseded")
+        or call.package.get("effect")
+        or data["digest"] != digest(call.receipt)
+        or call.receipt.get("call") != call.id
+        or call.receipt.get("outcome") != "succeeded"
+    ):
+        return {}
+    tool = call.receipt["tool"]
+    if tool == CLOCK_NOW_TOOL_ID:
+        return {"tool": tool, "observed_at": call.receipt.get("observed_at")}
+    if tool != "work.inspect":
+        return {}
+    refs = call.receipt["refs"]
+    drafts = await material(db, w, refs)
+    if drafts is None or digest(drafts) != call.package.get("input_digest"):
+        return {}
+    result = {"tool": tool, "refs": refs}
+    if len(refs) == 2:
+        result["逐行内容相同"] = drafts[refs[0]].splitlines() == drafts[refs[1]].splitlines()
+    return result
+
+
+async def life_summary(db, w):
+    p = await progress_view(db, w)
+    latest = await artifact(db, w, p.get("latest"))
+    return {
+        "id": w.id,
+        "objective": w.objective,
+        "state": w.state,
+        "现存稿号": latest.seq if latest else None,
+        "上次观察": await _last_activity(db, w),
+        "便笺": p.get("note"),
+    }

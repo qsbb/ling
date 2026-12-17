@@ -6,11 +6,11 @@ from zoneinfo import ZoneInfo
 
 from sqlalchemy import select
 
+from ling.domains.work.observations import life_summary
 from ling.domains.work.service import (
     Conflict,
     digest,
     ensure,
-    progress_view,
     record,
     refresh_sources,
     update_progress,
@@ -244,20 +244,5 @@ async def life_view(db, actor, *, lock=False):
     rows = await db.scalars(work_query)
     return {
         "长期方向": [{"id": g.id, "title": g.title} for g in goals],
-        "自己在做或做过的事": [
-            {
-                "id": w.id,
-                "objective": w.objective,
-                "state": w.state,
-                "上次观察": {
-                    k: v
-                    for k, v in (p.get("observation") or {}).items()
-                    if k in {"saved", "ref", "match"}
-                },
-                "便笺": p.get("note"),
-            }
-            for w in rows
-            if await current(db, w)
-            for p in [await progress_view(db, w)]
-        ],
+        "自己在做或做过的事": [await life_summary(db, w) for w in rows if await current(db, w)],
     }
