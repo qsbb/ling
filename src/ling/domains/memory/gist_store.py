@@ -32,6 +32,33 @@ async def enqueue(session: AsyncSession, batch: Batch) -> None:
     ))
 
 
+async def invalidate_periods(session: AsyncSession, batch: Batch) -> None:
+    if batch.kind not in {"history", "live"} or batch.visibility not in PRIVATE:
+        return
+    await session.execute(delete(Batch).where(
+        Batch.window_id == batch.window_id, Batch.kind == "period",
+        Batch.basis["parents"].has_key(batch.id),
+    ).execution_options(synchronize_session=False))
+
+
+async def queue_period(session: AsyncSession, batch: Batch) -> None:
+    if batch.kind not in {"history", "live"} or batch.visibility not in PRIVATE:
+        return
+    await session.flush()
+    other = await session.scalar(select(Batch.id).join(MemoryGist).where(
+        Batch.subject_id == batch.subject_id, Batch.window_id == batch.window_id,
+        Batch.id != batch.id, Batch.kind.in_(("live", "history")),
+        Batch.processed == Batch.version, MemoryGist.muted.is_(False),
+    ).limit(1))
+    if other:
+        session.add(OutboxEvent(
+            id=new_id("obx"), topic=TOPIC, subject_id=batch.subject_id,
+            forget_generation=await current_generation(session, batch.subject_id),
+            payload={"period": batch.id, "version": batch.version},
+            available_at=utcnow() + timedelta(seconds=60),
+        ))
+
+
 async def schedule(
     session: AsyncSession, *, window: Window, subject_id: str, source: Message,
     reply: Message | None, policy: MemoryPolicy, historical: bool = False,
@@ -88,6 +115,7 @@ async def schedule(
             last_at=source.created_at, last_sequence=source.sequence, valid_until=expires,
         )
         session.add(batch)
+    await invalidate_periods(session, batch)
     batch.message_ids = [*batch.message_ids, *(row.id for row in rows)]
     batch.fingerprints = {
         **batch.fingerprints, **{r.id: hashlib.sha256(r.text.encode()).hexdigest() for r in rows},
@@ -149,6 +177,9 @@ async def apply_proposal(
         }
         batch.recent_until = min(batch.last_at + RECENT_TTL, batch.valid_until)
     batch.processed = batch.version
+    if proposal.events:
+        await queue_period(session, batch)
+
 
 def uses_projection(sources: Collection[str]) -> bool:
     return any(ref.startswith(("gist:", "gist_recent:")) for ref in sources)

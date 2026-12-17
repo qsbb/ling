@@ -155,7 +155,7 @@ class Piece(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True, str_strip_whitespace=True)
     title: str = Field(min_length=1, max_length=120)
     gist: str = Field(min_length=1, max_length=240)
-    sources: list[int] = Field(min_length=1, max_length=16)
+    sources: list[int] = Field(min_length=1, max_length=256)
 
 
 class Change(BaseModel):
@@ -164,7 +164,7 @@ class Change(BaseModel):
     action: Literal["correct", "mute", "resume", "remove", "split", "forget"]
     title: str | None = Field(None, min_length=1, max_length=120)
     gist: str | None = Field(None, min_length=1, max_length=240)
-    position: int | None = Field(None, ge=0, le=15)
+    position: int | None = Field(None, ge=0, le=255)
     pieces: list[Piece] | None = Field(None, min_length=2, max_length=8)
 
 
@@ -180,6 +180,8 @@ async def change(key: str, body: Change, auth: SameOriginWrite, session: DbSessi
     messages = {m.id: m for m in await session.scalars(select(Message).where(Message.id.in_(refs)))}
     if set(refs) != messages.keys():
         raise _missing()
+    if batch.kind == "period" and body.action == "split":
+        raise _invalid()
     if body.action == "forget":
         if body.position is None or body.position >= len(refs):
             raise _invalid()
@@ -224,9 +226,13 @@ async def change(key: str, body: Change, auth: SameOriginWrite, session: DbSessi
         item.muted = body.action == "mute"
     if body.action in {"remove", "split"}:
         await session.delete(item)
+    from ling.domains.memory.gist_store import invalidate_periods, queue_period
+
+    await invalidate_periods(session, batch)
     # Keep coverage to prevent a replay or a history import from undoing the user's choice.
     batch.version += 1
     batch.processed = batch.version
     batch.recent = batch.recent_until = None
     batch.sealed = True
+    await queue_period(session, batch)
     return {"revision": batch.version}

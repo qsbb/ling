@@ -83,3 +83,55 @@ async def test_keep_only_confirmed_gist(logged_in: TestEnv, monkeypatch: pytest.
     assert data["gist"] in await recall_memory_lookup({"query": "路灯"}, audience=audience)
     assert RAW not in await recall_experience({"query": "路灯"}, audience=audience)
     assert (await client.get(BASE + "/history")).json()["eligible"] == 0
+
+
+async def test_everyday_experiences_form_one_revocable_impression(
+    logged_in: TestEnv, monkeypatch: pytest.MonkeyPatch,
+):
+    from datetime import timedelta
+
+    from ling.infra.models import MemoryGist, OutboxEvent
+    from tests.integration.test_memory_gists import Router, latest, proposal
+
+    client = logged_in.client
+    window = await consolidate(logged_in, monkeypatch)
+    async with session_scope() as db:
+        first = (await db.scalars(select(MemoryGistBatch))).one()
+        first.last_at -= timedelta(days=8)
+        initial = (await db.scalars(select(MemoryGist))).one()
+        initial.mentioned_at = first.last_at
+        original_key = initial.id
+    await submit(logged_in, window, "最近晚上不走那边了，我改去天桥等最后一趟电车。")
+    payload = await latest()
+    router = Router()
+    router.result = proposal("最近改到天桥看末班电车了。")
+    router.result["events"][0]["title"]["text"] = "天桥的电车"
+    monkeypatch.setattr(worker, "_MEMORY_ROUTER", router)
+    await worker.handle_memory_gist(payload)
+    async with session_scope() as db:
+        task = await db.scalar(select(OutboxEvent.payload).where(OutboxEvent.payload["period"].as_string().is_not(None)))
+        assert task and task["period"] == payload["batch_id"]
+    replacement = "以前看雨后路灯，后来改去天桥等电车。"
+    router.result = {"memories": [
+        {"kind": "update", "title": "换了晚上的去处", "gist": replacement, "refs": ["e0", "e1"]},
+    ]}
+    await worker.handle_memory_gist(task)
+    assert len(router.calls) == 2 and RAW not in str(router.calls[-1])
+    await worker.handle_memory_gist(task)
+    assert len(router.calls) == 2
+    result = (await client.get(BASE)).json()
+    row, = result["items"]
+    assert row["kind"] == "period" and row["relation"] == "update" and row["source_count"] == 2
+    assert result["total"] == 1
+    async with session_scope() as db:
+        audience = await AudienceSnapshot.freeze(
+            db, subject_id=logged_in.subject_id, window_id=window, window_visibility="subject_private",
+        )
+    assert replacement in await recall_memory_lookup({"query": "路灯"}, audience=audience)
+    edit = await client.post(f"{BASE}/{original_key}", json={
+        "action": "correct", "revision": 1, "title": "下班时的夜色", "gist": "曾经看过街上的灯。",
+    })
+    assert edit.status_code == 200, edit.text
+    assert (await client.get(f"{BASE}/{row['id']}?revision=1")).status_code == 404
+    assert replacement not in await recall_memory_lookup({"query": "路灯"}, audience=audience)
+    assert (await client.get(BASE)).json()["total"] == 2

@@ -10,7 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from ling.domains.memory.experience import has_forward_preview
 from ling.domains.memory.gist_store import TOPIC, enqueue, schedule
 from ling.domains.memory.purge import has_open_purge
-from ling.infra.gist_privacy import PRIVATE, available_batch
+from ling.infra.gist_privacy import PRIVATE, available_batch, not_folded
 from ling.infra.memory_privacy import active_message
 from ling.infra.models import MemoryEpisode, Message, OutboxEvent, Subject, Window, utcnow
 from ling.infra.models import MemoryGist as Gist
@@ -29,6 +29,7 @@ def brief(item: Gist, batch: Batch) -> dict:
     return {
         "id": item.id, "title": item.title, "revision": batch.version, "kind": batch.kind,
         "visibility": batch.visibility, "mentioned_at": item.mentioned_at.isoformat(),
+        "since": (batch.basis or {}).get("since"), "relation": item.evidence.get("relationship"),
         "muted": item.muted, "edited": item.edited, "source_count": len(references(item)),
     }
 
@@ -37,7 +38,9 @@ async def page(
     db: AsyncSession, subject: str, policy: MemoryPolicy, *, limit: int, offset: int, query: str = "",
     start: datetime | None = None, end: datetime | None = None,
 ) -> dict:
-    stmt = select(Gist, Batch).join(Batch, Batch.id == Gist.batch_id).where(*visible(subject, policy))
+    stmt = select(Gist, Batch).join(Batch, Batch.id == Gist.batch_id).where(
+        *visible(subject, policy), not_folded(subject, policy.max_retention_days),
+    )
     if query:
         stmt = stmt.where(func.lower(func.concat_ws(" ", Gist.title, Gist.gist)).contains(
             query.lower(), autoescape=True,

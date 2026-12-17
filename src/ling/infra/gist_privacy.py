@@ -80,3 +80,14 @@ def available_batch(
         ),
         count == func.cardinality(Batch.message_ids),
     )
+
+
+def not_folded(subject_id: str, retention_days: int) -> ColumnElement[bool]:
+    """Collapse only those events named by a currently readable revision or merge."""
+    from ling.infra.models import MemoryGist
+
+    replacements = select(func.jsonb_array_elements_text(Batch.basis["folded"])).where(
+        Batch.subject_id == subject_id, Batch.kind == "period",
+        available_batch(retention_days=retention_days),
+    ).correlate(None)
+    return MemoryGist.id.not_in(replacements)

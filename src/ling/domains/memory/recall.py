@@ -556,13 +556,13 @@ async def cross_window_grants(
 
 async def _gist_hits(
     session: AsyncSession, *, audience: MemoryAudience, allowed: set[str], topics: list[set[str]],
-    query: str, explicit: bool, now: datetime, retention_days: int,
+    query: str, explicit: bool, now: datetime, retention_days: int, half_life: float,
 ) -> list[MemoryHit]:
     from datetime import timedelta
 
     from sqlalchemy import and_, func
 
-    from ling.infra.gist_privacy import available_batch
+    from ling.infra.gist_privacy import available_batch, not_folded
     from ling.infra.models import MemoryGist as Gist
     from ling.infra.models import MemoryGistBatch as Batch
 
@@ -627,6 +627,7 @@ async def _gist_hits(
         select(Gist, Batch).join(Batch, Batch.id == Gist.batch_id).where(
             *scope, available_batch(now=now, retention_days=retention_days, group_sources=group_sources),
             Gist.muted.is_(False), or_(*matches),
+            not_folded(audience.subject_id, retention_days) if not group else literal(True),
         ).order_by(weight.desc(), Gist.mentioned_at.desc(), Gist.id).limit(_EPISODE_LIMIT)
     )
     for event, batch in rows:
@@ -634,7 +635,8 @@ async def _gist_hits(
         if _word_match(f"{event.title} {event.gist} {detail or ''}", topics, explicit=explicit):
             ids = [mid for refs in event.evidence["gist"] for mid in refs]
             text = event.gist
-            if detail and _word_match(detail, topics, explicit=True):
+            old = (now - event.mentioned_at).days >= half_life
+            if detail and (explicit or not old) and _word_match(detail, topics, explicit=True):
                 text = f"{text} {detail}"
                 ids.extend(event.evidence["detail"])
             result.append(hit(batch, event.id, "gist", text, ids))
@@ -769,6 +771,7 @@ async def recall(
         eligible.extend(await _gist_hits(
             session, audience=audience, allowed=allowed, topics=topics, query=query, explicit=explicit,
             now=now, retention_days=service.policy.max_retention_days,
+            half_life=service.policy.recency_half_life_days,
         ))
     episode_order = {ep.id: i for i, ep in enumerate(episode_rows)}
     eligible.sort(key=lambda h: (-h.score, -h.confidence, episode_order.get(h.memory_id, -1)))

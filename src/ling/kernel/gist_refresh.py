@@ -31,6 +31,11 @@ async def run(
     *, connector_for_window: Callable[[Window], Awaitable[object]] | None = None,
 ) -> None:
     lease = reflection.active_lease.get()
+    if "period" in payload:
+        from ling.kernel import gist_period
+
+        await gist_period.run(payload, router, config)
+        return
     if "sweep" in payload:
         from ling.domains.memory.gist_history import advance
 
