@@ -261,3 +261,80 @@ async def collect_video(db, w, job, *, permitted):
     w.source = {**w.source, "job": ref, "grant": result[0]}
     update_progress(w, job_digest=digest(result[1]))
     return "succeeded"
+
+
+async def proof(db, w, ev):
+    """The named job must support the exact claim being made about the submitted draft."""
+    if w.source.get("input_job") == "notepad:paired":
+        if not ev:
+            return None
+        from ling.infra.models import WorkAttempt, WorkEvent
+
+        calls = select(WorkAttempt).where(
+            WorkAttempt.work_id == w.id,
+            WorkAttempt.revision == w.revision,
+            WorkAttempt.runner == "tool",
+            WorkAttempt.state == "succeeded",
+        )
+        for call in await db.scalars(calls):
+            receipt = call.receipt
+            if (
+                call.package.get("domain") != "desktop"
+                or call.package.get("superseded")
+                or not call.package.get("request")
+                or call.package.get("approved") != call.package["request"]
+                or call.package.get("tool") != "desktop.write"
+                or call.package.get("args") != {"ref": ev.seq}
+                or receipt.get("refs") != [ev.seq]
+                or call.package.get("refs") != [ev.seq]
+                or call.package.get("input_digest") != digest({ev.seq: ev.data["body"]})
+                or receipt.get("call") != call.id
+                or receipt.get("tool") != "desktop.write"
+                or receipt.get("verified") is not True
+                or receipt.get("outcome") != "succeeded"
+            ):
+                continue
+            task = await db.get(DesktopTaskRow, (w.actor_id, call.id), populate_existing=True)
+            if not verified(task) or task.source != "work" or task.text != ev.data["body"]:
+                continue
+            accepted = await db.scalar(
+                select(WorkEvent.seq)
+                .where(
+                    WorkEvent.work_id == w.id,
+                    WorkEvent.revision == w.revision,
+                    WorkEvent.kind == "tool_result",
+                    WorkEvent.data["state"].astext == "succeeded",
+                    WorkEvent.activity_id.is_not(None),
+                    WorkEvent.data["target"].astext == call.id,
+                    WorkEvent.data["digest"].astext == digest(receipt),
+                )
+                .limit(1)
+            )
+            if accepted is not None:
+                return {"kind": "notepad", "ref": call.id}
+        return None
+    if ref := w.source.get("job"):
+        result = await inspect(db, w)
+        if (
+            not result
+            or result["state"] != "succeeded"
+            or digest(result) != w.progress.get("job_digest")
+        ):
+            return None
+        if result.get("verified") is True or result.get("description"):
+            return {
+                "kind": (w.source.get("input_job") or ref).partition(":")[0],
+                "ref": ref.partition(":")[2],
+            }
+    return None
+
+
+async def check(db, w, ev):
+    ref = w.source.get("input_job") or w.source.get("job")
+    if not ref:
+        return None
+    return {
+        "kind": ref.partition(":")[0],
+        "required": w.source.get("require_job", False),
+        "passed": bool(await proof(db, w, ev)),
+    }

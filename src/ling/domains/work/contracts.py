@@ -53,6 +53,7 @@ def consistent(checks):
 
 
 class Request(Strict):
+    require_job: bool = Field(default=False, strict=True)
     checks: list[TextCheck] = Field(default_factory=list, max_length=12)
     _check_text = field_validator("checks")(consistent)
     objective: Short
@@ -71,6 +72,8 @@ class Request(Strict):
 
     @model_validator(mode="after")
     def coherent(self):
+        if self.require_job and not self.job:
+            raise ValueError("请先选择需要核对的作业")
         if self.delivery != "none" and not self.window_id:
             raise ValueError("请选择原会话")
         if self.interval_days and not self.due:
@@ -81,6 +84,7 @@ class Request(Strict):
 
 
 class Command(Strict):
+    require_job: bool | None = Field(default=None, strict=True)
     checks: list[TextCheck] | None = Field(default=None, max_length=12)
     _check_text = field_validator("checks")(consistent)
     action: Literal[

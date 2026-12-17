@@ -236,6 +236,8 @@ async def create(
     scope = digest([actor, subject, req.window_id, key])
     await serialize(db, scope)
     fields = req.model_dump(mode="json")
+    if not req.require_job:
+        fields.pop("require_job")
     if not req.checks:
         fields.pop("checks")
     fp = digest(fields)
@@ -283,6 +285,8 @@ async def create(
     if req.job:
         from ling.domains.work import jobs
 
+        source["require_job"] = req.require_job
+
         ensure(subject and not message and not segment and not req.interval_days, "仅限一次性关联")
         if req.job.startswith(("notepad:", "video:")):
             grant = await jobs.select_input(
@@ -325,6 +329,7 @@ async def create(
             "objective": w.objective,
             "requirements": w.requirements,
             "checks": w.source["checks"],
+            "require_job": req.require_job,
             "due": (req.due or now).isoformat(),
         },
     )
@@ -459,19 +464,28 @@ async def forget_subject(db, subject_id, *, window_id=None, turn_id=None):
             await erase(db, w)
 
 
-def queue_delivery(db, w, ev, now, *, permit):
+async def completion_evidence(db, w, ev):
+    from ling.domains.work.jobs import proof
+
     ensure(satisfies(w, ev), "该版本未满足逐字验收条件")
+    receipt = await proof(db, w, ev) if w.source.get("require_job") else None
+    ensure(not w.source.get("require_job") or receipt, "还没有符合约定的成功作业回执")
+    return receipt
+
+
+async def queue_delivery(db, w, ev, now, *, permit):
+    receipt = await completion_evidence(db, w, ev)
     # The chat turn can record a promise. Only an authenticated grant can dispatch.
     if w.delivery["state"] == "permission":
         if w.delivery["mode"] == "deliver":
             w.state = "permission"
-        return
+        return receipt
     ensure(
         w.delivery["mode"] != "deliver" or w.delivery["state"] == "pending",
         "交付约定尚待核实，不能收尾",
     )
     if w.delivery["state"] != "pending":
-        return
+        return receipt
     ensure(permit is not None, "急停期间无法安排交付")
     if w.delivery["mode"] == "deliver":
         w.state = "delivering"
@@ -483,10 +497,11 @@ def queue_delivery(db, w, ev, now, *, permit):
         runner="delivery",
         state="prepared",
         expires_at=now,
-        package={"ref": ev.seq, "digest": ev.data["digest"], "permit": permit},
+        package={"ref": ev.seq, "digest": ev.data["digest"], "permit": permit, "job": receipt},
     )
     db.add(a)
     w.delivery = {**w.delivery, "state": "queued", "attempt": a.id, "ref": ev.seq}
+    return receipt
 
 
 async def change_delivery(db, w, mode, dispatches, now):
@@ -501,6 +516,7 @@ async def change_delivery(db, w, mode, dispatches, now):
     if verified:
         ev = await artifact(db, w, verified)
         ensure(ev and ev.seq == w.progress.get("latest"), "旧稿已变动，请先重新核对")
+        await completion_evidence(db, w, ev)
     for a in dispatches:
         if a.runner == "delivery" and a.id == w.delivery.get("attempt"):
             interrupt(a)
@@ -524,6 +540,8 @@ async def control(
     now = now or utcnow()
     cmd = digest(key)
     body = c.model_dump(mode="json")
+    if c.require_job is None:
+        body.pop("require_job")
     if c.checks is None:
         body.pop("checks")
     if not c.series and c.delivery is None:
@@ -539,6 +557,11 @@ async def control(
         return
     act = c.action
     ensure(c.checks is None or (act == "revise" and not message))
+    ensure(
+        c.require_job is None
+        or (act == "revise" and not message and (w.source.get("job") or w.source.get("input_job"))),
+        "只能由本人修订已关联的作业要求",
+    )
     ensure((act == "change_delivery") == (c.delivery is not None))
     ensure(not c.series or (act == "allow_delivery" and w.source.get("interval")))
     terms = None
@@ -660,7 +683,7 @@ async def control(
                 w.source = {**w.source, "series_delivery": c.text if c.series else None}
             w.delivery = {"mode": c.text, "state": "pending"}
             if ev and w.state in {"completed", "permission", "receipt", "negotiation"}:
-                queue_delivery(db, w, ev, now, permit=delivery_permit)
+                await queue_delivery(db, w, ev, now, permit=delivery_permit)
             elif w.state in {"negotiation", "receipt", "permission"}:
                 w.state = "ready"
                 w.wake_at = now
@@ -710,6 +733,8 @@ async def control(
             ensure(w.delivery["state"] not in {"unknown", "sending", "sent", "delivered"})
             w.revision += 1
             w.requirements = c.text
+            if c.require_job is not None:
+                w.source = {**w.source, "require_job": c.require_job}
             if c.checks is not None:
                 w.source = {**w.source, "checks": [item.model_dump() for item in c.checks]}
             w.progress = {k: v for k, v in w.progress.items() if k == "external_blocked"}
@@ -736,6 +761,7 @@ async def control(
             "text": c.text if act in {"answer", "revise"} else None,
             "terms": terms,
             "checks": w.source.get("checks", []) if act == "revise" else None,
+            "require_job": w.source.get("require_job") if act == "revise" else None,
             "series": c.series,
             "mode": c.text if act == "allow_delivery" else None,
         },

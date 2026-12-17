@@ -132,6 +132,7 @@ async def detail(wid: str, db: DbSession, auth: OwnerAuth, settings: SettingsDep
     return dict(
         **item,
         job_result=await jobs.inspect(db, w),
+        job_check=await jobs.check(db, w, ev),
         checks=w.source.get("checks", []),
         check_results=service.text_evidence(w, ev.data["body"]) if ev else [],
         discrepancies=w.progress.get("discrepancies", []),
