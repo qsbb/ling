@@ -261,7 +261,10 @@ async def change(key: str, body: Change, auth: SameOriginWrite, session: DbSessi
             target.title, target.gist = piece.title, piece.gist
             target.edited, target.detail = True, None
             target.mentioned_at = max(messages[mid].created_at for mid in ids)
+            relation = item.evidence.get("relationship")
             target.evidence = {"title": ids, "gist": [ids], "detail": []}
+            if relation and batch.kind == "period":
+                target.evidence["relationship"] = relation
             session.add(target)
     if body.action in {"mute", "resume"}:
         item.muted = body.action == "mute"

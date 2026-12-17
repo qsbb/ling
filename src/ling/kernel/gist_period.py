@@ -6,11 +6,11 @@ from collections.abc import Callable
 from typing import Literal
 
 from pydantic import Field
-from sqlalchemy import delete, select
+from sqlalchemy import delete, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ling.domains.memory.gist_proposal import Shape, needs_compaction, validate_proposal
-from ling.domains.memory.gist_store import TOPIC, withdraw_shares
+from ling.domains.memory.gist_store import TOPIC, queue_period, withdraw_shares
 from ling.domains.memory.purge import claim_still_valid
 from ling.infra.db import session_scope
 from ling.infra.gist_privacy import available_batch
@@ -32,11 +32,14 @@ PERIOD_PROMPT = """你在回看和同一人相处过的一段日子。材料是�
 "refs":["e0","e1"]}]}。kind 仅取 impression、merge、update。没有充分依据就返回 {"memories":[]}。"""
 
 
+PERIOD_LIMIT = 16
+
+
 class Memory(Shape):
     kind: Literal["merge", "update", "impression"]
     title: str = Field(min_length=1, max_length=72)
     gist: str = Field(min_length=1, max_length=72)
-    refs: list[str] = Field(min_length=2, max_length=16)
+    refs: list[str] = Field(min_length=2, max_length=PERIOD_LIMIT)
 
 
 class Review(Shape):
@@ -44,14 +47,22 @@ class Review(Shape):
 
 
 async def _snapshot(db: AsyncSession, subject: str, window: str, days: int) -> dict[str, tuple[Gist, Batch]]:
-    # Read the latest bounded set by observation time. Never feed synthetic
-    # summaries, imported prose, retrieval frequency or previous impressions back in.
+    # A completed merge must not be reopened when an unrelated story arrives.
+    # Edited periods keep their source set but do not prevent a new period.
+    assigned = select(func.jsonb_array_elements_text(Batch.basis["members"])).where(
+        Batch.subject_id == subject, Batch.window_id == window, Batch.kind == "period",
+        or_(Batch.sealed.is_(True), Batch.basis["closed"].as_boolean().is_(True)),
+        available_batch(retention_days=days),
+    ).correlate(None)
+    rank = func.row_number().over(partition_by=Gist.batch_id, order_by=(Gist.mentioned_at, Gist.id))
+    # Take turns across batches, so a prolific conversation cannot consume every slot.
     rows = await db.execute(select(Gist, Batch).join(Batch, Batch.id == Gist.batch_id).where(
         Batch.subject_id == subject, Batch.window_id == window,
-        Batch.kind.in_(("live", "history")), Gist.muted.is_(False),
+        Batch.kind.in_(("live", "history")), Gist.muted.is_(False), Gist.id.not_in(assigned),
         available_batch(retention_days=days),
-    ).order_by(Gist.mentioned_at.desc(), Gist.id).limit(16))
-    return {f"e{i}": (g, b) for i, (g, b) in enumerate(reversed(rows.all()))}
+    ).order_by(rank, Gist.mentioned_at, Gist.id).limit(PERIOD_LIMIT))
+    items = sorted(rows.all(), key=lambda row: (row[0].mentioned_at, row[0].id))
+    return {f"e{i}": (g, b) for i, (g, b) in enumerate(items)}
 
 
 def _parents(rows: dict[str, tuple[Gist, Batch]]) -> dict[str, int]:
@@ -81,8 +92,14 @@ async def run(
         versions = _parents(members)
         if len(versions) < 2:
             return
-        scope = (Batch.window_id == window, Batch.subject_id == subject, Batch.kind == "period")
-        if await db.scalar(select(Batch.id).where(*scope, Batch.basis["parents"] == versions).limit(1)):
+        cohort = [g.id for g, _ in members.values()]
+        scope = (
+            Batch.window_id == window, Batch.subject_id == subject, Batch.kind == "period",
+            Batch.sealed.is_(False), Batch.basis["closed"].as_boolean().is_not(True),
+        )
+        if await db.scalar(select(Batch.id).where(
+            *scope, Batch.basis["parents"] == versions, Batch.basis["members"] == cohort,
+        ).limit(1)):
             return
         persona = await reflection.reflection_persona(db, root.persona_id, group=False)
         material = [
@@ -132,16 +149,15 @@ async def run(
         ids = sorted({mid for _, b in members.values() for mid in b.message_ids})
         await db.execute(select(Message.id).where(Message.id.in_(ids)).order_by(Message.id).with_for_update())
         fresh = await _snapshot(db, subject, window, cfg.memory.max_retention_days)
-        if _parents(fresh) != versions or [g.id for g, _ in fresh.values()] != [g.id for g, _ in members.values()]:
+        if _parents(fresh) != versions or [g.id for g, _ in fresh.values()] != cohort:
             return
         prior = (await db.scalars(select(Batch).where(*scope).with_for_update())).all()
-        for row in prior:
-            if row.basis and row.basis["parents"] == versions:
-                return
-            if row.sealed and set((row.basis or {}).get("parents", {})).intersection(versions):
-                return
-        await withdraw_shares(db, *scope, Batch.sealed.is_(False), erase=True)
-        await db.execute(delete(Batch).where(*scope, Batch.sealed.is_(False)))
+        if any((b.basis or {}).get("parents") == versions and (b.basis or {}).get("members") == cohort for b in prior):
+            return
+        if prior:
+            await withdraw_shares(db, *scope, erase=True)
+            await db.execute(delete(Batch).where(*scope).execution_options(synchronize_session=False))
+        closed = bool(folded) or len(cohort) == PERIOD_LIMIT
         ordered = [e for e, _ in fresh.values()]
         newest = list(fresh.values())[-1][1]
         projection = Batch(
@@ -153,16 +169,22 @@ async def run(
             fingerprints={mid: digest for _, b in fresh.values() for mid, digest in b.fingerprints.items()},
             valid_until=min(b.valid_until for _, b in fresh.values()),
             basis={"binding": (newest.basis or {}).get("binding", {}), "parents": versions,
-                   "folded": sorted(fresh[k][0].id for k in folded),
+                   "members": cohort, "closed": closed, "folded": sorted(fresh[k][0].id for k in folded),
                    "since": ordered[0].mentioned_at.isoformat()},
         )
         db.add(projection)
         await db.flush()
         for item in review.memories:
             events = [fresh[k][0] for k in item.refs]
-            refs = list(dict.fromkeys(mid for e in events for clause in e.evidence["gist"] for mid in clause))
+            refs = list(dict.fromkeys(
+                mid for e in events for clause in [e.evidence["title"], *e.evidence["gist"]] for mid in clause
+            ))
             db.add(Gist(
                 id=new_id("gist"), batch_id=projection.id, title=item.title, gist=item.gist,
                 mentioned_at=max(e.mentioned_at for e in events),
                 evidence={"title": refs, "gist": [refs], "detail": [], "relationship": item.kind},
             ))
+        if closed:
+            remaining = await _snapshot(db, subject, window, cfg.memory.max_retention_days)
+            if len(_parents(remaining)) >= 2:
+                await queue_period(db, next(iter(remaining.values()))[1])
