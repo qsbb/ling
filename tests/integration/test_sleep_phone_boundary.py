@@ -1,45 +1,109 @@
-"""A scheduled sleep anchor must replace a preceding awake rest, not renew it."""
+"""A scheduled sleep anchor replaces awake rest and belongs to its own local day."""
 from datetime import timedelta
 
+import pytest
+from sqlalchemy import select
+
 from ling import worker
+from ling.domains.attention.availability import SLEEP_RECHECK
 from ling.domains.presence.service import PresenceService
+from ling.infra import models
 from ling.infra.db import session_scope
-from ling.infra.models import ScheduleSegmentRow, utcnow
+from ling.kernel import ticket_availability
 from ling.kernel.attention_tickets_runtime import process_due_tickets
+from ling.settings.user_preferences import save_user_timezone
+from tests.integration import test_activity_boundaries as agenda
 from tests.integration import test_attention_tickets as tickets
-from tests.integration.test_phone_schedule_fallback import _seed_ready_segment
+from tests.integration.test_life_schedule_worker import _insert_day_plan
 
 
-async def test_sleep_after_awake_rest_keeps_an_ordinary_notification_unread(logged_in, monkeypatch):
+@pytest.mark.parametrize("continuation", ["same_day", "sleep", "awake", "missing"])
+async def test_sleep_after_awake_rest_keeps_an_ordinary_notification_unread(
+    logged_in, monkeypatch, continuation,
+):
     monkeypatch.setattr(worker, "get_settings", lambda: logged_in.settings)
     peer = await tickets._setup(logged_in)
-    await _seed_ready_segment(kind="rest", title="坐下歇会")
-    await worker.handle_life_tick({})
     actor = logged_in.settings.actor_id
-    now = utcnow()
+    # The same 40-minute check crosses Shanghai midnight only in the last three cases.
+    boundary = agenda._at((21 if continuation == "same_day" else 23) * 60 + 30)
+    check = boundary + timedelta(minutes=40)
+    wake = check + SLEEP_RECHECK
+    now = boundary - timedelta(minutes=35)
     async with session_scope() as session:
-        scene = await PresenceService(session, actor_id=actor).scene()
-        assert scene.state == "rest" and scene.activity_id
-        previous = await session.get(ScheduleSegmentRow, "seg_qa_now")
-        assert previous is not None
-        boundary = now - timedelta(seconds=1)
-        previous.end_at = boundary
-        session.add(ScheduleSegmentRow(
-            id="seg_adjacent_sleep", plan_id=previous.plan_id, actor_id=actor,
-            parent_id=None, parent_key="", layer="block", kind="sleep", anchor_kind="sleep",
-            title="睡眠", start_at=boundary, end_at=now + timedelta(hours=2),
-            commitment_level="confirmed", status="current", is_leaf=True,
-            revision_created=previous.revision_created, source="rule",
-        ))
+        await save_user_timezone(session, subject_id=logged_in.subject_id, raw=agenda.TZ)
+    for module in (worker, models, ticket_availability):
+        monkeypatch.setattr(module, "utcnow", lambda: now)
 
-    # Repeated ticks must keep the sleep anchor detached from the ended activity.
+    plan = await _insert_day_plan(agenda.DAY, state="ready", revision=1)
+    await agenda._insert_segment(
+        plan, start_at=now, end_at=boundary, kind="rest", title="坐下歇会",
+    )
+    # Only the missing-plan counterexample has a stale row extending past midnight.
+    await agenda._insert_segment(
+        plan, start_at=boundary,
+        end_at=wake if continuation == "missing" else min(wake, agenda.WINDOW_END),
+        kind="sleep", anchor_kind="sleep", title="睡眠",
+    )
+    if continuation in {"sleep", "awake"}:
+        tomorrow = await _insert_day_plan(agenda.DAY + timedelta(days=1), state="ready", revision=1)
+        sleeping = continuation == "sleep"
+        await agenda._insert_segment(
+            tomorrow, start_at=agenda.WINDOW_END, end_at=wake,
+            kind="sleep" if sleeping else "free", anchor_kind="sleep" if sleeping else "",
+            title="睡眠" if sleeping else "自由时间",
+        )
+
+    await worker.handle_life_tick({})
+    async with session_scope() as session:
+        scene = await PresenceService(session, actor_id=actor).scene(now=now)
+        assert scene.state == "rest" and scene.activity_id
+
+    text = "饭后散步吗"
+    if continuation == "sleep":
+        # A notification queued in awake rest is due by the sleep boundary.
+        note = await tickets._say(logged_in, text, 97602)
+        assert note["decision"] == "deferred_attention"
+
+    # The last awake scene must still be live when the adjacent segment begins.
+    # An expired scene would be replaced even if the worker ignored its activity id.
+    now = boundary - timedelta(seconds=1)
+    await worker.handle_life_tick({})
+    now = boundary
+    async with session_scope() as session:
+        previous = await PresenceService(session, actor_id=actor).scene(now=now)
+        assert previous.state == "rest" and previous.activity_id == scene.activity_id
     await worker.handle_life_tick({})
     await worker.handle_life_tick({})
     async with session_scope() as session:
-        scene = await PresenceService(session, actor_id=actor).scene()
+        scene = await PresenceService(session, actor_id=actor).scene(now=now)
         assert scene.state == "rest" and scene.activity_id is None
-    note = await tickets._say(logged_in, "饭后散步吗", 97602)
-    assert note["decision"] == "deferred_attention"
-    assert await process_due_tickets(logged_in.app, now=now + timedelta(minutes=40)) == ["postponed"]
-    assert not tickets._sends(peer)
-    assert (await tickets._rows(["饭后散步吗"]))[0].attention_state == "unseen"
+    if continuation == "sleep":
+        assert await process_due_tickets(logged_in.app, now=now) == ["postponed"]
+    else:
+        note = await tickets._say(logged_in, text, 97602)
+        assert note["decision"] == "deferred_attention"
+    original, = await tickets._rows([text])
+    assert original.attention_state == "unseen" and not tickets._sends(peer)
+
+    now = check
+    if continuation in {"same_day", "sleep"}:
+        assert await process_due_tickets(logged_in.app, now=now) == ["postponed"]
+        assert not tickets._sends(peer)
+        unread, = await tickets._rows([text])
+        assert unread.id == original.id and unread.attention_state == "unseen" and not unread.turn_id
+        async with session_scope() as session:
+            ticket = (await session.scalars(select(models.AttentionTicketRow))).one()
+            assert ticket.state == "pending" and ticket.due_at == wake
+            before = await ticket_availability.current_ticket_availability(
+                session, actor, now=wake - timedelta(microseconds=1),
+            )
+            assert before.asleep
+        now = wake
+
+    assert await process_due_tickets(logged_in.app, now=now) == ["done"]
+    seen, = await tickets._rows([text])
+    assert seen.id == original.id and seen.attention_state == "seen" and seen.turn_id
+    sends = tickets._sends(peer)
+    assert sends
+    assert await process_due_tickets(logged_in.app, now=now + SLEEP_RECHECK) == []
+    assert tickets._sends(peer) == sends
