@@ -135,15 +135,19 @@ async def related_events(
 
 async def detail(db: AsyncSession, subject: str, policy: MemoryPolicy, item: Gist, batch: Batch) -> dict:
     result = {**brief(item, batch, await display_zone(db, subject)), "gist": item.gist, "detail": item.detail}
+    if timing := item.evidence.get("time_window"):
+        result["time_source"] = references(item).index(timing["source"])
     if batch.kind == "period" and item.evidence.get("relationship") != "impression":
         result["related"] = await related_events(db, subject, policy, item, batch)
     return result
 
 
 def references(item: Gist) -> list[str]:
+    timing = item.evidence.get("time_window")
     return list(dict.fromkeys(
         [mid for refs in item.evidence["gist"] for mid in refs]
         + item.evidence["title"] + item.evidence["detail"]
+        + ([timing["source"], timing["request"]] if timing else [])
     ))
 
 

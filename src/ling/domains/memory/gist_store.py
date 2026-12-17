@@ -216,6 +216,24 @@ async def apply_proposal(
     messages: dict[str, Message], previous: dict[str, MemoryGist],
 ) -> None:
     """Apply a delta. Only an explicit revision changes an earlier event."""
+    from ling.domains.memory.gist_time import locate_time_window
+
+    for discard in proposal.discard:
+        item = previous[discard.previous]
+        note = messages[discard.source]
+        referenced = {mid for clause in item.evidence["gist"] for mid in clause}
+        referenced.update(item.evidence["title"])
+        referenced.update(item.evidence["detail"])
+        if (
+            batch.visibility not in PRIVATE or batch.sealed or item.edited or item.muted or item.batch_id != batch.id
+            or note.role != "user"
+            or not referenced or not any(m.id in referenced for m in messages.values())
+            or any(m.sequence >= note.sequence for m in messages.values() if m.id in referenced)
+        ):
+            raise ValueError("cannot discard this interpretation")
+        # This is an unconfirmed inference in the open batch, never an
+        # instruction to erase messages, facts, or an owner's decisions.
+        await session.delete(item)
     known = {item.gist for item in previous.values()}
     for part in proposal.events:
         narrative = "".join(clause.text for clause in part.gist)
@@ -230,9 +248,11 @@ async def apply_proposal(
             "gist": [[messages[k].id for k in clause.refs] for clause in part.gist],
             "detail": [messages[k].id for k in part.detail.refs] if part.detail else [],
         }
+        if part.time_window and batch.visibility in PRIVATE:
+            item.evidence["time_window"] = locate_time_window(part.time_window, messages)
         item.mentioned_at = max(messages[k].created_at for clause in part.gist for k in clause.refs)
         session.add(item)
-    if "recent" in proposal.model_fields_set:
+    if "recent" in proposal.model_fields_set or proposal.discard:
         batch.recent = None
         batch.recent_until = None
     if proposal.recent and batch.kind == "live" and batch.visibility in PRIVATE:

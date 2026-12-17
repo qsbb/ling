@@ -2288,6 +2288,13 @@ class ContextCompiler:
                     limit=_MEMORY_SHORTLIST, trace_window_id=window_id, audience=snapshot,
                 )
                 candidate_ids = {}
+                if not snapshot.is_group and self._memory_policy.gist_mode == "active" and result.hits:
+                    from ling.domains.memory.gist_time import with_requested_times
+
+                    result.hits = await with_requested_times(
+                        session, result.hits, subject=subject_id, window=window_id,
+                        question=user_text, retention_days=self._memory_policy.max_retention_days,
+                    )
                 if not snapshot.is_group and result.strategy not in {"current_fact", "fact_conflict", "purge_pending"}:
                     try:
                         async with session.begin_nested():
