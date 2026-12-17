@@ -727,6 +727,93 @@ describe('记忆工作区：独立浏览器验收', () => {
   }, CASE_TIMEOUT);
 
   for (const mobile of [false, true]) {
+    it(`阶段印象与合并经历分别展开，不提前索取原件（${mobile ? '手机' : '桌面'}）`, async () => {
+      const { page } = await openWorkspace({ start: '学习设置', mobile });
+      const calls: string[] = [];
+      const event = {
+        id: 'gist_demo-r3', node_type: 'event', summary: '雨后的夜路', summary_origin: 'gist',
+        occurred_start: '2026-05-04', occurred_end: '2026-05-04', source_event_ids: [], source_ids: [],
+        source_visibility: 'subject_private', source_window_id: null, confidence: null, source_count: 2,
+      };
+      const events = ['去桥头散步', '河堤旁的长椅'].map((summary, n) => ({
+        ...event, id: `walk-${n}-r1`, summary, sources: [],
+        occurred_start: n ? '2026-05-02' : '2026-04-21', occurred_end: n ? '2026-05-02' : '2026-04-21',
+      }));
+      const gist = '记得对方下班之后偶尔会绕路去看街灯。';
+      const theme = {
+        id: 'theme-r4', summary_origin: 'period_gist', summary: '河边散步的日子',
+        source_visibility: 'subject_private', source_window_id: null,
+        event_ids: events.map(e => e.id), topic_terms: [], confidence: null,
+        period_start: '2026-04-21', period_end: '2026-05-02',
+      };
+      const base = { detail: null, muted: false, edited: false, kind: 'period', source_count: 2 };
+      await page.route('**/v1/memory**', route => {
+        const url = new URL(route.request().url());
+        calls.push(url.pathname + url.search);
+        if (url.pathname === '/v1/memory/graph') {
+          if (url.searchParams.get('part') === 'themes') return route.fulfill(json({
+            part: 'themes', state: 'ready', themes: [theme], total_themes: 1,
+          }));
+          return route.fulfill(json({
+            graph_version: 'gist-v1', part: 'events', generated_at: null, state: 'ready',
+            events: [event, ...events], total_events: 3, offset: 0, limit: 100, has_more: false,
+          }));
+        }
+        if (url.pathname.endsWith('/themes/theme-r4')) return route.fulfill(json({
+          ...theme, events, experience: {
+            ...base, id: 'theme', revision: 4, title: theme.summary, relation: 'impression',
+            gist: '记得那一阵子经常聊起小河边的风景。', since: theme.period_start,
+          },
+        }));
+        if (url.pathname.endsWith('/events/gist_older-r2')) return route.fulfill(json({
+          ...event, id: 'gist_older-r2', sources: [], experience: {
+            id: 'gist_older', title: '桥头的路灯', gist: '那次曾停在桥边看水光。', kind: 'live', revision: 2,
+            source_count: 1, muted: false, edited: false, detail: null,
+          },
+        }));
+        if (url.pathname.endsWith('/events/gist_demo-r3')) return route.fulfill(json({
+          ...event, sources: [], experience: {
+            ...base, id: 'gist_demo', revision: 3, title: event.summary, gist, relation: 'merge',
+            related: [{ id: 'gist_older', revision: 2, title: '桥头的路灯' }],
+          },
+        }));
+        return route.fallback();
+      });
+      await page.goto(`${baseUrl}/memory`);
+      const star = page.getByTestId('mg-theme-node');
+      await visible(star);
+      expect(calls.some(path => path.includes('/themes/'))).toBe(false);
+      await star.click();
+      const themePanel = page.getByTestId('mg-theme-inspector');
+      await visible(themePanel);
+      if (mobile && await themePanel.getAttribute('data-expanded') === 'false') {
+        await page.getByTestId('mg-sheet-toggle').click();
+      }
+      await visible(themePanel.getByText('记得那一阵子经常聊起小河边的风景。'));
+      await visible(themePanel.getByText('去桥头散步'));
+      expect(await themePanel.getByRole('button', { name: '只留大意' }).count()).toBe(0);
+      expect(calls.some(path => path.includes('/events/'))).toBe(false);
+      await themePanel.getByRole('button', { name: '收起详情面板' }).click();
+      // The theme is deliberately zoomed on small screens. Return to the overview
+      // before selecting an event outside that cluster.
+      if (mobile) await page.getByTestId('mg-fit-view').click();
+      await page.locator('[data-testid="mg-event-node"][data-event-id="gist_demo-r3"]').click();
+      const panel = page.getByTestId('mg-event-inspector');
+      await visible(panel);
+      if (mobile && await panel.getAttribute('data-expanded') === 'false') {
+        await page.getByTestId('mg-sheet-toggle').click();
+      }
+      await visible(panel.getByText(gist));
+      await panel.getByText('整理前的经历').click();
+      expect(calls.some(path => path.includes('gist_older'))).toBe(false);
+      await panel.getByRole('button', { name: '桥头的路灯' }).click();
+      await visible(panel.getByText('那次曾停在桥边看水光。'));
+      await panel.getByRole('button', { name: '返回整理后的经历' }).click();
+      await visible(panel.getByText(gist));
+      expect(calls.some(path => path.includes('/source/'))).toBe(false);
+      expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+    }, CASE_TIMEOUT);
+
     it(`私聊经历按需分层读取，纠正提交携带修订号（${mobile ? '手机' : '桌面'}）`, async () => {
       const { page } = await openWorkspace({ start: '学习设置', mobile });
       const title = '旧书店外的街道';
@@ -738,7 +825,7 @@ describe('记忆工作区：独立浏览器验收', () => {
       const scans: Array<{ action: string; run?: string }> = [];
       const event = {
         id: 'gist_demo-r3', node_type: 'event', summary: title, summary_origin: 'gist',
-        occurred_start: STAMP, occurred_end: STAMP, source_event_ids: [], source_ids: [],
+        occurred_start: '2026-05-04', occurred_end: '2026-05-04', source_event_ids: [], source_ids: [],
         source_visibility: 'subject_private', source_window_id: null, confidence: null, source_count: 1,
       };
       await page.route('**/v1/memory**', route => {
@@ -746,7 +833,7 @@ describe('记忆工作区：独立浏览器验收', () => {
         const url = new URL(req.url());
         calls.push(url.pathname + url.search);
         if (url.pathname.endsWith('/gists/history')) {
-          if (req.method() === 'GET') return route.fulfill(json({ state: 'idle', eligible: 48, queued: 0, skipped: 0 }));
+          if (req.method() === 'GET') return route.fulfill(json({ state: 'idle', eligible: 48, queued: 0, skipped: 0, excluded: { indirect: 3 } }));
           const data = req.postDataJSON();
           scans.push(data);
           return route.fulfill(json({
@@ -792,6 +879,8 @@ describe('记忆工作区：独立浏览器验收', () => {
       expect(await node.getAttribute('aria-label')).toContain(title);
       await page.getByRole('button', { name: '整理旧记录', exact: true }).click();
       await visible(page.getByText(/还有 48 条私聊/));
+      await page.getByText('未纳入的记录').click();
+      await visible(page.getByText('间接转述 3 条'));
       expect(scans).toEqual([]);
       for (const name of ['分批整理全部', '暂停', '继续整理', '停止后续批次']) {
         await page.getByRole('button', { name, exact: true }).click();
@@ -808,6 +897,7 @@ describe('记忆工作区：独立浏览器验收', () => {
         await page.getByTestId('mg-sheet-toggle').click();
       }
       await visible(panel.getByText(gist));
+      await visible(panel.getByText('2026-05-04', { exact: true }).first());
       expect(calls.some(path => path.includes('/source/'))).toBe(false);
       await panel.getByRole('button', { name: '核对原话' }).click();
       await visible(panel.getByText(original));

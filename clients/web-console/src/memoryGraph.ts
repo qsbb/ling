@@ -47,6 +47,7 @@ const GRAPH_ORIGIN_LABELS: Record<string, string> = {
   simulated: '模拟',
   source_compilation: '来源汇整',
   gist: '经历大意',
+  period_gist: '阶段印象',
   topic_compilation: '时期主题汇整',
 };
 
@@ -93,6 +94,9 @@ function pad2(value: number): string {
   return String(value).padStart(2, '0');
 }
 
+const dayOnly = (iso: string | null | undefined): iso is string =>
+  !!iso && /^\d{4}-\d{2}-\d{2}$/.test(iso) && !Number.isNaN(Date.parse(iso));
+
 export function parseIsoMs(iso: string | null | undefined): number | null {
   if (!iso) return null;
   const ms = Date.parse(iso);
@@ -100,6 +104,7 @@ export function parseIsoMs(iso: string | null | undefined): number | null {
 }
 
 export function formatGraphDateTime(iso: string | null | undefined): string {
+  if (dayOnly(iso)) return iso;
   const ms = parseIsoMs(iso);
   if (ms === null) return '时间未知';
   const d = new Date(ms);
@@ -107,6 +112,7 @@ export function formatGraphDateTime(iso: string | null | undefined): string {
 }
 
 export function formatGraphShortDate(iso: string | null | undefined): string {
+  if (dayOnly(iso)) return iso.replaceAll('-', '.');
   const ms = parseIsoMs(iso);
   if (ms === null) return '时间未知';
   const d = new Date(ms);
@@ -117,6 +123,9 @@ export function formatGraphDateRange(
   startIso: string | null | undefined,
   endIso: string | null | undefined,
 ): string {
+  if (dayOnly(startIso) && dayOnly(endIso)) {
+    return startIso === endIso ? startIso : `${startIso} – ${endIso}`;
+  }
   const startMs = parseIsoMs(startIso);
   const endMs = parseIsoMs(endIso);
   if (startMs === null && endMs === null) return '时间未知';
@@ -145,6 +154,7 @@ export function formatThemePeriod(
   periodStart: string | null | undefined,
   periodEnd: string | null | undefined,
 ): string {
+  if (dayOnly(periodStart)) return formatGraphDateRange(periodStart, periodEnd);
   const startMs = parseIsoMs(periodStart);
   const endMs = parseIsoMs(periodEnd);
   if (startMs === null) return '时期未知';

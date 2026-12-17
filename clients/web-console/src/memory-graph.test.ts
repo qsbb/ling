@@ -17,6 +17,8 @@ import { memoryTabFromHref, memoryTabHref } from './components/MemoryPage';
 import { activeNavId } from './components/Navigation';
 import {
   buildMemoryGraphLayout,
+  formatGraphDateRange,
+  formatGraphDateTime,
   formatThemePeriod,
   locateSessionMessage,
   MAX_UNLOADED_PIPS_PER_THEME,
@@ -975,4 +977,11 @@ describe('api.ts 记忆星图端点参数接线', () => {
     expect(calls[3]?.init?.method).toBe('POST');
     expect(calls[3]?.init?.body).toBe('{"max_sources":2000}');
   });
+});
+
+it('经历的提及日期不会被格式化成午夜或整月主题', () => {
+  expect(formatGraphDateTime('2026-06-04')).toBe('2026-06-04');
+  expect(formatGraphDateRange('2026-06-04', '2026-06-04')).toBe('2026-06-04');
+  expect(formatThemePeriod('2026-06-01', '2026-07-01')).toBe('2026-06-01 – 2026-07-01');
+  expect(formatGraphDateTime('2026-06-04T01:42:00Z')).toMatch(/\d\d:42/);
 });

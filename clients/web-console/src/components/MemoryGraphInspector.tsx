@@ -343,8 +343,12 @@ export function MemoryGraphInspector({
         ) : null}
 
         <div className="mg-inspector__body">
+          {themeDetail.status === 'ok' && themeDetail.data?.experience && (
+            <GistEditor key={themeDetail.data.id} item={themeDetail.data.experience}
+              onChanged={() => { onClose(); onReloadGraph(); }} />
+          )}
           <div className="mg-inspector__section-head">
-            <h4>主题包含的事件</h4>
+            <h4>{theme?.summary_origin === 'period_gist' ? '相关经历' : '主题包含的事件'}</h4>
             {themeDetail.status === 'ok' && themeDetail.data ? (
               <span className="mg-muted">{themeDetail.data.events.length} 件</span>
             ) : null}
@@ -417,7 +421,7 @@ export function MemoryGraphInspector({
                       <div className="mg-theme-event-card__foot">
                         <span>{ev.sources.length || ev.source_count} 条来源</span>
                         {openableCount > 0 ? <span>含 {openableCount} 条可定位原对话</span> : null}
-                        <span className="mg-theme-event-card__cta">查看来源 →</span>
+                        <span className="mg-theme-event-card__cta">{ev.summary_origin === 'gist' ? '看大意' : '查看来源'} →</span>
                       </div>
                     </button>
                   </li>

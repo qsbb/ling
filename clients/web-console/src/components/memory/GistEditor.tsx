@@ -3,6 +3,10 @@ import { api } from '../../api';
 import { explainError } from '../../errors';
 import type { GistDetail, GistHistory, GistSource } from '../../types';
 
+const excludedLabels = {
+  indirect: '间接转述', forward: '合并转发', length: '长度超限或空白', no_index: '缺少原件索引',
+} as const;
+
 export function GistControls({ pending, onReload }: { pending: number; onReload: () => void }) {
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState('');
@@ -65,6 +69,15 @@ export function GistControls({ pending, onReload }: { pending: number; onReload:
             {history.state === 'cancelled' && '已停止后续批次。'}
             {history.eligible !== undefined && `还有 ${history.eligible} 条私聊记录可检查。整理时会把获准的发言交给记忆模型。`}
           </span>
+          {history.excluded && Object.values(history.excluded).some(Boolean) && (
+            <details className="mg-muted">
+              <summary>未纳入的记录</summary>
+              {Object.entries(excludedLabels).map(([id, label]) => {
+                const count = history.excluded?.[id as keyof typeof excludedLabels];
+                return count ? <div key={id}>{label} {count} 条</div> : null;
+              })}
+            </details>
+          )}
           {!!history.eligible && <>
             <button type="button" className="ghost-button" disabled={busy} onClick={() => void queue('history')}>只整理最近一批</button>
             <button type="button" className="button button--small" disabled={busy} onClick={() => void scan('start')}>分批整理全部</button>
@@ -84,6 +97,7 @@ export function GistEditor({ item, onChanged }: { item: GistDetail; onChanged: (
   const [mode, setMode] = useState<Mode>('read');
   const [review, setReview] = useState<{ ticket: string; turns: number; events?: number; shares?: number } | null>(null);
   const [selected, setSelected] = useState<number | null>(null);
+  const [related, setRelated] = useState<GistDetail | null>(null);
   const [original, setOriginal] = useState<GistSource | null>(null);
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState('');
@@ -105,6 +119,30 @@ export function GistEditor({ item, onChanged }: { item: GistDetail; onChanged: (
       if (!request.signal.aborted) setOriginal(data);
     } catch (error) {
       if (!request.signal.aborted) setNotice(explainError(error).reason);
+    }
+  }
+
+  async function showRelated(link: NonNullable<GistDetail['related']>[number]) {
+    controller.current?.abort();
+    setOriginal(null);
+    setSelected(null);
+    setNotice('');
+    setBusy(true);
+    const request = new AbortController();
+    controller.current = request;
+    try {
+      const data = await api.memoryGraphEvent(`${link.id}-r${link.revision}`, request.signal);
+      if (request.signal.aborted) return;
+      const other = data.experience;
+      if (!other || other.id !== link.id || other.revision !== link.revision || other.kind === 'period') {
+        setNotice('这段经历已变化，请刷新星图。');
+        return;
+      }
+      setRelated(other);
+    } catch (error) {
+      if (!request.signal.aborted) setNotice(explainError(error).reason);
+    } finally {
+      if (!request.signal.aborted) setBusy(false);
     }
   }
 
@@ -166,15 +204,29 @@ export function GistEditor({ item, onChanged }: { item: GistDetail; onChanged: (
       : [{ title: item.title, gist: item.gist, sources: indexes }]);
     setMode(split ? 'split' : 'correct');
   }
+  if (related) return (
+    <section>
+      <button className="ghost-button" type="button" onClick={() => setRelated(null)}>返回整理后的经历</button>
+      <h4>{related.title}</h4>
+      <GistEditor key={related.id} item={related} onChanged={onChanged} />
+    </section>
+  );
   return (
     <div className="mg-gist">
       {item.kind === 'period' && <small>
-        {item.relation === 'impression' ? '阶段印象，可能已有变化' : item.relation === 'merge' ? '合并的经历' : '后来的更正'}
-        {item.since && ` · 从 ${new Date(item.since).toLocaleDateString()} 起`}
+        {item.relation === 'impression' ? '这段印象可能已有变化' : item.relation === 'merge' ? '合并的经历' : '后来的更正'}
+        {item.relation !== 'impression' && item.since && ` · 从 ${item.since.slice(0, 10)} 起`}
       </small>}
       {item.kind === 'confirmed' && <small>本人确认的大意，原话不再用于记忆</small>}
       <p>{item.gist}</p>
       {item.detail && <details><summary>回想细节</summary><p>{item.detail}</p></details>}
+      {item.kind === 'period' && item.relation !== 'impression' && !!item.related?.length && mode === 'read' && (
+        <details>
+          <summary>整理前的经历</summary>
+          {item.related.map(link => <button key={link.id} type="button" className="ghost-button"
+            disabled={busy} onClick={() => void showRelated(link)}>{link.title}</button>)}
+        </details>
+      )}
       {item.muted && <span className="mg-muted">已设为不主动提起</span>}
       {notice && <span role="alert">{notice}</span>}
       <div className="mg-gist-actions">
@@ -186,7 +238,7 @@ export function GistEditor({ item, onChanged }: { item: GistDetail; onChanged: (
       </div>
       {selected !== null && !original && !notice && <span role="status">正在核对原话…</span>}
       {original && <blockquote>
-        <small>{original.role === 'user' ? '我' : '角色'} · {new Date(original.at).toLocaleString()}</small>
+        <small>{original.role === 'user' ? '我' : '角色'} · {new Date(original.at).toLocaleString('zh-CN', { hour12: false })}</small>
         <p>{original.text}</p>
         {mode === 'read' && original.role === 'user' && <button type="button" className="ghost-button"
           disabled={busy} onClick={() => void preview('forget')}>忘掉这条来源</button>}
@@ -225,7 +277,7 @@ export function GistEditor({ item, onChanged }: { item: GistDetail; onChanged: (
           {mode === 'forget' && <p>这轮聊天仍可查看，原话和依赖它的内容将不再用于记忆。旧备份按保留期清理。此操作无法撤销。</p>}
           {mode === 'remove' && <p>从星图和回想中移除这段经历。原始记录仍可查看。</p>}
           {mode === 'retain' && <p>{review
-            ? `确认后将停用 ${review.turns} 轮原话及其派生记忆，可能影响同批其他经历。以下文字将作为你本人确认的新大意。此操作无法撤销。`
+            ? `确认后会停用 ${review.turns} 轮原话及其派生记忆，可能影响同批其他经历。聊天记录仍可查看。下面的大意将作为你确认的内容参与回忆。此操作无法撤销。`
             : '请核对并改写要保留的内容。原聊天仍可查看，原话不再作为历史或记忆送给模型。旧备份按保留期清理，已发出的内容无法收回。'}</p>}
           {(mode === 'split' || mode === 'correct' || mode === 'retain') && pieces.map((piece, index) => {
             const update = (patch: Partial<typeof piece>) =>

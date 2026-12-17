@@ -500,6 +500,7 @@ export interface ValidationIssue {
 export type GistMode = 'off' | 'shadow' | 'active' | 'records';
 
 export interface GistHistory {
+  excluded?: Partial<Record<'indirect' | 'forward' | 'length' | 'no_index', number>>;
   state: 'idle' | 'running' | 'paused' | 'complete' | 'cancelled';
   eligible?: number;
   run?: string;
@@ -508,6 +509,7 @@ export interface GistHistory {
 }
 
 export interface GistDetail {
+  related?: Array<Pick<GistDetail, 'id' | 'title' | 'revision'>>;
   kind?: 'live' | 'history' | 'period' | 'confirmed';
   since?: string | null;
   relation?: 'merge' | 'impression' | 'update' | null;
@@ -785,6 +787,7 @@ export interface MemoryGraphEventDetail extends MemoryGraphEvent {
 }
 
 export interface MemoryGraphThemeDetail extends MemoryGraphTheme {
+  experience?: GistDetail;
   events: MemoryGraphEventDetail[];
 }
 

@@ -244,6 +244,14 @@
   gap: 6px 12px;
 }
 .mg-gist-controls { justify-content: flex-end; font-size: .85rem; }
+.mg-gist-controls > details { flex-basis: 100%; line-height: 1.7; }
+.mg-gist-controls > details summary { cursor: pointer; }
+.mg-gist-controls > details div { padding-inline-start: 1.2em; }
+.mg-gist details > button { display: block; max-width: 100%; white-space: normal; text-align: start; }
+@media (max-width: 640px) {
+  .mg-gist-controls { justify-content: flex-start; }
+  .mg-gist-controls > [role="status"] { flex-basis: 100%; }
+}
 .mg-gist p { margin: 0; white-space: pre-wrap; line-height: 1.7; }
 .mg-gist summary { cursor: pointer; }
 .mg-gist blockquote {
@@ -255,7 +263,17 @@
 .mg-gist fieldset legend { margin-bottom: 8px; font-weight: 600; }
 .mg-gist input:not([type="checkbox"]), .mg-gist textarea {
   display: block;
+  box-sizing: border-box;
   width: 100%;
   margin-top: 4px;
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-md);
+  background: var(--paper-raised);
+  color: var(--ink);
   font: inherit;
+  line-height: 1.6;
 }
+.mg-gist textarea { min-height: 6em; resize: vertical; }
+.mg-gist .ghost-button { color: var(--ink-soft); }
+.mg-gist button:disabled { opacity: .6; }
