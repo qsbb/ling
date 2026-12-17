@@ -24,8 +24,9 @@ from datetime import datetime, timedelta
 from functools import partial
 from typing import TYPE_CHECKING, Any, TypedDict, cast
 
+from pydantic import ValidationError
 from sqlalchemy import delete, select, update
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ling.capabilities.action_menu import (
@@ -119,7 +120,7 @@ from ling.domains.speech.natural_voice import (
     stream_safe_speech,
     stream_safe_voice_and_silence,
 )
-from ling.infra.db import session_scope
+from ling.infra.db import independent_session_scope, session_scope
 from ling.infra.models import (
     ActorEvent,
     ActorState,
@@ -1731,8 +1732,13 @@ class TurnCoordinator:
                         and attempt == 1 and not focus_only):
                     from ling.kernel.work import chat as work_chat
 
-                    async with session_scope() as work_db:
-                        entries = await work_chat.menu(work_db, window.actor_id, subject_id, window_id)
+                    try:
+                        async with independent_session_scope() as work_db:
+                            entries = await work_chat.menu(work_db, window.actor_id, subject_id, window_id)
+                    except (SQLAlchemyError, ValidationError) as exc:
+                        # A failed lookup grants no work actions. Ordinary dialogue can still proceed.
+                        logger.warning("本轮持续事项不可用 type=%s", type(exc).__name__)
+                        entries = None
                     if entries is not None:
                         turn_tools = (*turn_tools, work_chat.tool(window.actor_id, subject_id, window_id, turn_id, entries))
                 if foreground_id := compiled.meta.get("foreground_activity_id"):

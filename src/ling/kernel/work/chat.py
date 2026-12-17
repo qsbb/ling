@@ -10,7 +10,7 @@ from ling.domains.awareness.service import AwarenessService, IsolationMode
 from ling.domains.consent.service import ConsentService
 from ling.domains.work import service
 from ling.domains.work.contracts import Command, Request
-from ling.infra.db import session_scope
+from ling.infra.db import independent_session_scope
 from ling.infra.memory_privacy import active_message
 from ling.infra.models import IdempotencyKey, Message, WorkRow
 from ling.infra.platform_messages import PLATFORM_MESSAGE_ID_SCOPE
@@ -148,7 +148,7 @@ def tool(actor, subject, wid, turn, entries):
 
     async def handle(args):
         try:
-            async with session_scope() as db:
+            async with independent_session_scope() as db:
                 win = await service.private(db, actor, subject, wid)
                 if not win or not (await published_dialogue_policy(db)).tools_enabled:
                     return "会话已变化"

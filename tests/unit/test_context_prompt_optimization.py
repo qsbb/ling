@@ -565,6 +565,7 @@ def run_turn(inputs, monkeypatch):
         yield inputs.session
 
     monkeypatch.setattr(turn_module, "session_scope", session_scope)
+    monkeypatch.setattr(turn_module, "independent_session_scope", session_scope)
     monkeypatch.setattr(turn_module, "save_prompt_snapshot", persisted_snapshots)
     monkeypatch.setattr(ConversationService, "set_turn_state", AsyncMock())
     monkeypatch.setattr(turn_module.TurnCoordinator, "_finalize", finalized)
