@@ -233,7 +233,7 @@ export function GistEditor({ item, onChanged }: { item: GistDetail; onChanged: (
         {indexes.map(i => <button key={i} type="button" disabled={busy || mode === 'forget'}
           className="button button--small" aria-pressed={selected === i}
           onClick={() => void open(selected === i ? null : i)}>
-          {selected === i ? '收起原话' : '核对原话'}{indexes.length > 1 ? ` ${i + 1}` : ''}
+          {selected === i ? '收起原话' : 'time_source' in item && item.time_source === i ? '核对时段原话' : '核对原话'}{indexes.length > 1 ? ` ${i + 1}` : ''}
         </button>)}
       </div>
       {selected !== null && !original && !notice && <span role="status">正在核对原话…</span>}
