@@ -1,6 +1,7 @@
 """A private direction can change without silently changing a commission."""
 
 import asyncio
+import json
 from datetime import timedelta
 
 import pytest
@@ -337,6 +338,7 @@ async def test_direction_watch_survives_upgrade_or_reverting_a_change(logged_in,
 async def test_personal_direction_is_not_copied_to_a_fallback_provider(
     logged_in, monkeypatch, source
 ):
+    from ling.kernel.independent_activity import _decision
     from tests.integration.test_chain_fallback_boundaries import _router, _routes
     from tests.integration.test_work_life_choice import create_self
 
@@ -350,6 +352,17 @@ async def test_personal_direction_is_not_copied_to_a_fallback_provider(
     _routes(monkeypatch, "life.action")
     requests = []
     await consider(e.settings, _router(requests, {"action": "rest"}), now=start, **signal)
+    assert [r.model_id for r in requests] == ["first"]
+    assert (TITLE in requests[0].messages[-1].content) == (source != "empty")
+
+    # Isolate the direction and work guards from the private body in every live decision.
+    context = json.loads(requests[0].messages[-1].content)
+    assert context.pop("自己的模拟身体")["mode"] == "awake"
+    requests = []
+    await _decision(
+        e.settings, _router(requests, {"action": "rest"}), "选择下一步", context,
+        profile="life.action",
+    )
     assert [r.model_id for r in requests] == (
         ["first", "second"] if source == "empty" else ["first"]
     )

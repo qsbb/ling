@@ -1714,17 +1714,24 @@ async def test_gate_uses_the_precise_channel_reason() -> None:
             return 0
 
     class _S:
+        async def scalar(self, _statement):
+            return None  # No simulated rest interval.
+
         async def execute(self, *_a, **_k):  # noqa: ANN002, ANN003
             return _Result()
 
     svc = ProactivityService(_S(), actor_id="actor_ling")  # type: ignore[arg-type]
-    decision = await svc.gate(
-        subject_id="subj_x",
-        subject_timezone="Asia/Shanghai",
-        channel_can_proactive=False,
-        channel_proactive_reason="LING_ONEBOT_PROACTIVE=0 的说明",
-    )
-    assert any("LING_ONEBOT_PROACTIVE" in r for r in decision.reasons), decision.reasons
+    reason = "LING_ONEBOT_PROACTIVE=0 的说明"
+    for available in (False, True):
+        decision = await svc.gate(
+            subject_id="subj_x",
+            subject_timezone="Asia/Shanghai",
+            now=datetime(2026, 1, 2, 4, tzinfo=UTC),
+            channel_can_proactive=available,
+            channel_proactive_reason=reason,
+        )
+        assert decision.allowed is available
+        assert decision.reasons == ([] if available else [reason])
 
 
 # ---------------------------------------------------------------- 草稿截断

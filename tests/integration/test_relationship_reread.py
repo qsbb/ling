@@ -57,7 +57,8 @@ async def test_role_chooses_whether_to_reconsider_and_cannot_revive_a_source(
             if profile == "life.action":
                 assert "河岸" not in prompt and "请她校对" not in prompt
                 if "reread" in prompt:
-                    assert "action 取 act、rest、reflect 或 reread" in prompt and "action 取 act 或 rest" not in prompt
+                    assert "action 取 act、rest、body、reflect 或 reread" in prompt
+                    assert prompt.count("action 取 ") == 1
                 if "reread" not in prompt:
                     answer = {"action": "rest"}
                 else:

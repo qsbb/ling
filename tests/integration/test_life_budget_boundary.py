@@ -10,12 +10,15 @@ from tests.integration.test_tools_turn_wiring import _bind_model, _web_turn
 from tests.integration.test_tools_turn_wiring import endpoint as endpoint
 
 
-async def test_recovery_after_a_quiet_day_does_not_require_a_chat(web_env, monkeypatch):
-    """A projected low must become the starting point for actual recovery at the next boundary."""
+@pytest.mark.parametrize(("initial", "at_start", "at_end"), [(31, 25, 65), (30, 30, 70)])
+async def test_recovery_after_a_quiet_day_does_not_require_a_chat(
+    web_env, monkeypatch, initial, at_start, at_end,
+):
+    """At -1.5/h, 31 reaches 25 after four hours. Starting at 30 leaves 40 min at +8/h."""
     await _seed_routine()
     await _seed_day()
     async with session_scope() as session:
-        session.add(PresenceState(actor_id=ACTOR, energy=30, social_load=20, satiety=70,
+        session.add(PresenceState(actor_id=ACTOR, energy=initial, social_load=20, satiety=70,
                                   settled_at=_at(540) - timedelta(hours=4), revision=0))
 
     async def state():
@@ -25,12 +28,12 @@ async def test_recovery_after_a_quiet_day_does_not_require_a_chat(web_env, monke
 
     await _tick(monkeypatch, 540)
     tired = await state()
-    assert tired[0] <= 25 and tired[1] == _at(540)
+    assert tired[:2] == (at_start, _at(540))
     await _tick(monkeypatch, 545)
     assert await state() == tired
     await _tick(monkeypatch, 840)
     recovered = await state()
-    assert recovered[0] > 25 and recovered[1] == _at(840) and recovered[2] > tired[2]
+    assert recovered[:2] == (at_end, _at(840)) and recovered[2] > tired[2]
 
 
 async def test_published_zero_decay_is_respected_at_the_boundary(logged_in, monkeypatch):
@@ -79,12 +82,13 @@ async def test_rest_recovers_even_without_another_day_plan(web_env, monkeypatch)
 
     await _seed_routine()
     async with session_scope() as session:
-        session.add(PresenceState(actor_id=ACTOR, energy=30, social_load=20, satiety=70,
+        session.add(PresenceState(actor_id=ACTOR, energy=31, social_load=20, satiety=70,
                                   settled_at=_at(540) - timedelta(hours=4), revision=0))
     for minute in (540, 540, 545, 840):
         await _tick(monkeypatch, minute)
     async with session_scope() as session:
         presence = PresenceService(session, actor_id=ACTOR)
-        assert (await presence.snapshot(now=_at(840))).availability != "resting"
+        snapshot = await presence.snapshot(now=_at(840))
+        assert snapshot.energy == 65 and snapshot.availability != "resting"
         row = await session.get(PresenceState, ACTOR)
-        assert row.revision == 1 and row.settled_at == _at(540)
+        assert (row.energy, row.revision, row.settled_at) == (25, 1, _at(540))
