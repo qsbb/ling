@@ -124,7 +124,17 @@ async def test_no_local_engine_needed_to_inspect_a_declared_binding(
 
 
 @pytest.mark.parametrize(
-    "outcome", ["connected", "unbound", "mismatch", "no_engine", "credentials", "failed", "revised"]
+    "outcome",
+    [
+        "connected",
+        "unbound",
+        "mismatch",
+        "no_engine",
+        "credentials",
+        "workspace",
+        "failed",
+        "revised",
+    ],
 )
 async def test_probe_claim_requires_the_bound_and_current_worker(
     logged_in, monkeypatch, tmp_path, outcome
@@ -143,7 +153,9 @@ async def test_probe_claim_requires_the_bound_and_current_worker(
     assert not launches and "sensitive.env" not in str(await info(e))
     await probe(e, revision=1, code=409)
     local.engine = outcome != "no_engine"
-    if outcome == "mismatch":
+    if outcome == "workspace":
+        monkeypatch.setenv("LING_WORK_RUNNER_DIR", str(tmp_path / "missing-workspace"))
+    elif outcome == "mismatch":
         monkeypatch.setenv(
             "LING_WORK_RUNNERS", json.dumps({"codex": {**MANIFEST, "model": "other"}})
         )
@@ -157,7 +169,7 @@ async def test_probe_claim_requires_the_bound_and_current_worker(
     assert sum(claimed) == (0 if outcome == "revised" else 1)
     monkeypatch.setenv("LING_WORK_RUNNERS", json.dumps({"codex": spec}))
     data = await info(e)
-    assert "sensitive.env" not in str(data)
+    assert "sensitive.env" not in str(data) and "missing-workspace" not in str(data)
     if outcome == "revised":
         assert not data["probes"]
     else:
@@ -174,6 +186,7 @@ async def test_probe_claim_requires_the_bound_and_current_worker(
                     "unbound": "unbound",
                     "no_engine": "engine_missing",
                     "credentials": "credentials_unavailable",
+                    "workspace": "workspace_unavailable",
                     "failed": "probe_failed",
                     "mismatch": "binding_changed",
                 }[outcome]

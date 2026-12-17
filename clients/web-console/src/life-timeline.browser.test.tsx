@@ -1871,11 +1871,12 @@ it('工作进程切换配置、缺运行时和缺凭据时不宣称可以执行'
   const page = await openRoute('/extensions?tab=capabilities', { width: 375, height: 850 }, 'extensions-page');
   page.setDefaultTimeout(5000);
   const spec = { provider: 'fixture', engine: 'docker', model: 'sample', protocol: 'dsh', network: 'none', image: 'example' };
+  let badWorkspace = false;
   const failed = { via: 'worker', available: false, state: 'failed', checked_at: NOW };
   await page.route('**/v1/agent-runners**', route => route.fulfill(json({
     revision: 4, options: { enabled: true, internal: false, runners: [], budget: 56 },
     bindings: { dsh: spec, codex: { ...spec, protocol: 'codex' }, pi: { ...spec, protocol: 'pi' } },
-    probes: { dsh: { ...failed, reason: 'binding_changed' }, codex: { ...failed, reason: 'engine_missing' },
+    probes: { dsh: { ...failed, reason: 'binding_changed' }, codex: { ...failed, reason: badWorkspace ? 'workspace_unavailable' : 'engine_missing' },
       pi: { ...failed, reason: 'credentials_unavailable' } },
   })));
   await page.getByText('持续事项与助手', { exact: true }).click();
@@ -1884,6 +1885,11 @@ it('工作进程切换配置、缺运行时和缺凭据时不宣称可以执行'
   expect(await form.textContent()).toContain('找不到容器运行时');
   expect(await form.textContent()).toContain('凭据文件不可用');
   expect(await form.textContent()).not.toContain('握手成功');
+  badWorkspace = true;
+  await form.getByRole('button', { name: '重新读取' }).click();
+  await form.getByText(/助手工作目录不可用/).waitFor();
+  expect(await form.textContent()).not.toContain('找不到容器运行时');
+  expect(await form.textContent()).toContain('凭据文件不可用');
 }, TIMEOUT);
 
 for (const width of [375, 1440]) {

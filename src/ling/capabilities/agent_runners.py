@@ -37,7 +37,7 @@ def declaration(name):
     if name not in NAMES:
         return None, "unbound"
     try:
-        raw = json.loads(os.environ.get("LING_WORK_RUNNERS", "{}"))
+        raw = json.loads(os.environ.get("LING_WORK_RUNNERS", "").strip() or "{}")
         if not isinstance(raw, dict):
             return None, "invalid"
         if name not in raw:
@@ -54,9 +54,35 @@ def declaration(name):
     return spec, None
 
 
+def scratch_root():
+    """The engine must see the same fresh bind source as the worker."""
+    value = os.environ.get("LING_WORK_RUNNER_DIR", "")
+    if not value:
+        return None
+    root = Path(value)
+    if not root.is_absolute() or "," in value or "\x00" in value:
+        raise ValueError("workspace_unavailable")
+    try:
+        info = root.lstat()
+    except OSError:
+        raise ValueError("workspace_unavailable") from None
+    if (
+        not stat.S_ISDIR(info.st_mode)
+        or info.st_mode & 0o077
+        or info.st_uid != os.geteuid()
+        or not os.access(root, os.W_OK | os.X_OK)
+    ):
+        raise ValueError("workspace_unavailable")
+    return root
+
+
 def host_issue(spec):
     if not shutil.which(spec.engine):
         return "engine_missing"
+    try:
+        scratch_root()
+    except (OSError, ValueError):
+        return "workspace_unavailable"
     if spec.credentials:
         try:
             if not spec.credentials.is_file() or not os.access(spec.credentials, os.R_OK):
@@ -174,7 +200,7 @@ async def execute(name, spec, emit, request: AgentRequest | None = None):
     container = "ling-" + (request.operation if request else uuid.uuid4().hex)
     require(re.fullmatch("[a-zA-Z0-9_-]{1,80}", container))
     kind = protocol(name, spec)
-    with tempfile.TemporaryDirectory(prefix="ling-agent-") as root:
+    with tempfile.TemporaryDirectory(prefix="ling-agent-", dir=scratch_root()) as root:
         folder = os.path.join(root, "work")
         os.mkdir(folder)
         os.chmod(folder, 0o777)

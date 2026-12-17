@@ -99,6 +99,7 @@ x-app-env: &app-env
   LING_ACCESS_GROUPS: ${LING_ACCESS_GROUPS:-}
   # 勿扰时段与"今日已发几条"按这个时区算；不填会退回 UTC（东八区错 8 小时）
   LING_USER_TIMEZONE: ${LING_USER_TIMEZONE:-}
+  LING_WORK_RUNNERS: ${LING_WORK_RUNNERS:-}
   LING_EMBEDDING_API_BASE: ${LING_EMBEDDING_API_BASE:-}
   LING_EMBEDDING_ACCOUNT_ID: ${LING_EMBEDDING_ACCOUNT_ID:-}
   LING_EMBEDDING_API_KEY: ${LING_EMBEDDING_API_KEY:-}
@@ -274,6 +275,7 @@ services:
       replicas: ${LING_WORKER_REPLICAS:-1}
     environment:
       <<: *app-env
+      LING_WORK_RUNNER_DIR: ${LING_WORK_RUNNER_DIR:-}
     volumes:
       # 只有数据卷：worker 不挂更新通道（没有 requests/status），也没有共享组。
       # 那两个更新通道路径只写在 api 的 environment 里（不进 x-app-env），

@@ -8,6 +8,7 @@ const runners = ['codex', 'dsh', 'pi'] as const;
 const titles = { codex: 'Codex', dsh: 'DeepSeek Harness', pi: 'Pi Coding Agent' };
 
 const failures: Record<string, string> = {
+  workspace_unavailable: '助手工作目录不可用，请检查工作进程的路径和权限',
   engine_missing: '找不到容器运行时，请检查工作进程的安装和权限',
   credentials_unavailable: '凭据文件不可用，请检查工作进程的文件挂载',
   binding_changed: '工作进程与服务端的绑定不一致，请核对配置',

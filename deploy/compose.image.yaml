@@ -132,6 +132,7 @@ x-app-env: &app-env
   LING_ACCESS_GROUPS: ${LING_ACCESS_GROUPS:-}
   # 勿扰时段与"今日已发几条"按这个时区算；不填会退回 UTC（东八区错 8 小时）
   LING_USER_TIMEZONE: ${LING_USER_TIMEZONE:-}
+  LING_WORK_RUNNERS: ${LING_WORK_RUNNERS:-}
   LING_EMBEDDING_API_BASE: ${LING_EMBEDDING_API_BASE:-}
   LING_EMBEDDING_ACCOUNT_ID: ${LING_EMBEDDING_ACCOUNT_ID:-}
   LING_EMBEDDING_API_KEY: ${LING_EMBEDDING_API_KEY:-}
@@ -283,6 +284,7 @@ services:
       replicas: ${LING_WORKER_REPLICAS:-1}
     environment:
       <<: *app-env
+      LING_WORK_RUNNER_DIR: ${LING_WORK_RUNNER_DIR:-}
       # 与 api 同一条必填插值：worker 跑的是同一个镜像摘要，把它自己跑的摘要
       # 也暴露给进程内诊断（/v1/version 之类的核对不依赖"猜"）。
       # worker 拿不到 LING_RUN_MIGRATIONS / LING_UPDATE_ENABLED / LING_UPDATE_*_DIR，
