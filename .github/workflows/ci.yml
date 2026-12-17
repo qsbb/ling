@@ -51,12 +51,20 @@ jobs:
         run: |
           sudo apt-get update
           # scripts/dev_env.sh is sourced by zsh in a regression test.
-          sudo apt-get install -y --no-install-recommends ffmpeg zsh
+          sudo apt-get install -y --no-install-recommends ffmpeg zsh postgresql-client-16
+          # Match the service. Newer pg_restore clients emit SET commands unknown to PostgreSQL 16.
+          echo "/usr/lib/postgresql/16/bin" >> "$GITHUB_PATH"
           python -m pip install -U pip build
           # 工作流测试要能解析 YAML，不能因缺少可选依赖而跳过。
           pip install -e ".[dev,speech-codecs]" "PyYAML>=6,<7"
           ffmpeg -version
           python -c "import pysilk"
+      - name: 核对 PostgreSQL 备份与恢复客户端
+        run: |
+          for tool in pg_dump pg_restore psql; do
+            test "$(command -v "$tool")" = "/usr/lib/postgresql/16/bin/$tool"
+            "$tool" --version
+          done
       - name: 静态检查
         if: matrix.shard == 1
         run: |
