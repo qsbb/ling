@@ -3125,6 +3125,9 @@ export interface MemoryConflictResolveResponse {
 export type KnowledgeSourceKind = 'user_statement' | 'verified_source' | 'external_observation';
 
 export interface KnowledgeItemRecord {
+  visibility?: 'subject_private' | 'public';
+  editable?: boolean;
+  updated_at?: string;
   item_id: string;
   topic: string;
   claim: string;
@@ -3162,6 +3165,7 @@ export interface KnowledgeImportResponse {
 }
 
 export interface KnowledgeUpdateRequest {
+  expected_updated_at?: string;
   topic?: string;
   claim?: string;
   ttl_hours?: number | null;

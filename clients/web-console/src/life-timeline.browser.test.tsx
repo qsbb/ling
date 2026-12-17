@@ -1536,7 +1536,7 @@ for (const width of [375, 1440]) {
     const panel = page.locator('.work-panel');
     const button = (name: string) => panel.getByRole('button', { name, exact: true });
     await panel.getByRole('button', { name: /花期日历/ }).click();
-    await panel.getByText('等待共享资料更新', { exact: false }).first().waitFor();
+    await panel.getByText('等待资料更新', { exact: false }).first().waitFor();
     await panel.getByText(query, { exact: false }).first().waitFor();
     await panel.getByText(/最晚等到/).waitFor();
     expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(width);
@@ -1551,5 +1551,96 @@ for (const width of [375, 1440]) {
     await panel.getByText(/最晚等到/).waitFor({ state: 'detached' });
     expect(await panel.getByText(query, { exact: false }).count()).toBe(0);
     expect(actions).toEqual(['pause', 'resume', 'reschedule']);
+  }, TIMEOUT);
+}
+
+for (const width of [375, 1440]) {
+  it(`本人资料在 ${width} 可以修订、撤回事项可用范围，导入不继承上一次选择`, async ctx => {
+    if (skip(ctx)) return;
+    const page = await openRoute('/world', { width, height: 880 }, 'life-presence');
+    page.setDefaultTimeout(3500);
+    const original = { item_id: 'ferry', topic: '渡口', claim: '旧时刻', source_kind: 'user_statement',
+      visibility: 'public', editable: true, observed_at: NOW, updated_at: NOW, expired: false };
+    const shared = { ...original, topic: '通用知识', claim: '共享记录', editable: false, item_id: 'shared' };
+    const requests: Array<Record<string, unknown>> = [];
+    let mine: typeof original | null = original;
+    const deletions: Array<string | null> = [];
+    let reject = false;
+    await page.route('**/v1/knowledge**', async route => {
+      const req = route.request();
+      if (req.method() === 'GET') return route.fulfill(json({ items: mine ? [mine, shared] : [shared] }));
+      if (req.method() === 'DELETE') {
+        deletions.push(new URL(req.url()).searchParams.get('expected_updated_at'));
+        if (reject) {
+          mine = { ...original, claim: '新的船期', updated_at: '2031-04-01T12:00:00+00:00' };
+          return route.fulfill(json({ error: { code: 'conflict', message: '条目已更新' } }, 409));
+        }
+        mine = null;
+        return route.fulfill(json({ item_id: 'ferry', deleted: true }));
+      }
+      const body = req.postDataJSON();
+      requests.push(body);
+      if (req.method() === 'PATCH') {
+        if (reject) return route.fulfill(json({ error: { code: 'conflict', message: '条目已更新' } }, 409));
+        mine = { ...mine, ...body, updated_at: '2031-02-02T00:00:00Z' };
+        return route.fulfill(json(mine!));
+      }
+      return route.fulfill(json(req.url().endsWith('import') ? { imported: 1, items: [] } : { ...original, ...body }));
+    });
+    await page.getByTestId('world-tab-lorebook').click();
+    const kb = page.getByTestId('knowledge-workspace');
+    const mineCard = kb.getByTestId('kb-item-ferry');
+    const sharedCard = kb.getByTestId('kb-item-shared');
+    const button = (name: string) => kb.getByRole('button', { name, exact: true });
+    await mineCard.getByText('私聊和我的持续事项', { exact: true }).waitFor();
+    await sharedCard.getByText('共享资料', { exact: true }).waitFor();
+    expect(await sharedCard.getByRole('button').count()).toBe(0);
+    await button('编辑').click();
+    await mineCard.getByLabel('内容').fill('   ');
+    await button('保存修改').click();
+    await kb.getByText('主题和内容不能为空', { exact: true }).waitFor();
+    expect(requests).toHaveLength(0);
+    await mineCard.getByLabel('内容').fill('新时刻');
+    await mineCard.getByLabel('可见范围').selectOption('subject_private');
+    await button('保存修改').click();
+    await mineCard.getByText('新时刻', { exact: true }).waitFor();
+    await mineCard.getByText('仅私聊', { exact: true }).waitFor();
+    expect(requests[0]).toMatchObject({ claim: '新时刻', visibility: 'subject_private', expected_updated_at: NOW });
+    expect(requests[0]).not.toHaveProperty('ttl_hours');
+    reject = true;
+    await button('编辑').click();
+    await mineCard.getByLabel('内容').fill('迟到的版本');
+    await button('保存修改').click();
+    await kb.getByRole('alert').first().waitFor();
+    expect(requests[1]!.expected_updated_at).toBe('2031-02-02T00:00:00Z');
+    await button('取消编辑').click();
+    await button('新建条目').click();
+    await kb.getByTestId('kb-input-topic').fill('新建');
+    await kb.getByTestId('kb-input-claim').fill('另一项');
+    await kb.getByLabel('可见范围').selectOption('public');
+    await kb.getByTestId('kb-submit-create').click();
+    await button('新建条目').waitFor();
+    expect(requests[2]!.visibility).toBe('public');
+    await kb.getByTestId('kb-file-input').setInputFiles({ name: '随手记.txt', mimeType: 'text/plain', buffer: Buffer.from('落日') });
+    await button('确认导入').waitFor();
+    expect(requests.length).toBe(3);
+    expect(await kb.getByLabel('可见范围').inputValue()).toBe('subject_private');
+    expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(width);
+    await button('确认导入').click();
+    await kb.getByText(/切片导入 1/).waitFor();
+    expect(requests[3]).toMatchObject({ filename: '随手记.txt', content: '落日', visibility: 'subject_private' });
+    await button('删除').click();
+    await button('取消删除').click();
+    expect(deletions).toEqual([]);
+    await button('删除').click();
+    await button('确认删除').click();
+    await kb.getByText('条目已有更新，未删除。', { exact: true }).waitFor();
+    await mineCard.getByText('新的船期', { exact: true }).waitFor();
+    expect(deletions).toEqual(['2031-02-02T00:00:00Z']);
+    reject = false;
+    await button('删除').click();
+    await button('确认删除').click();
+    await mineCard.waitFor({ state: 'detached' });
+    expect(deletions).toEqual(['2031-02-02T00:00:00Z', '2031-04-01T12:00:00+00:00']);
   }, TIMEOUT);
 }

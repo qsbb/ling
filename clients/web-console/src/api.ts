@@ -2388,9 +2388,10 @@ export const api = {
   },
 
   /** `DELETE /v1/knowledge/{id}`：删除一条知识条目。 */
-  deleteKnowledge(itemId: string): Promise<{ item_id: string; deleted: boolean }> {
+  deleteKnowledge(itemId: string, expectedUpdatedAt?: string): Promise<{ item_id: string; deleted: boolean }> {
+    const query = expectedUpdatedAt ? '?' + new URLSearchParams({ expected_updated_at: expectedUpdatedAt }) : '';
     return request<{ item_id: string; deleted: boolean }>(
-      `/v1/knowledge/${encodeURIComponent(itemId)}`,
+      `/v1/knowledge/${encodeURIComponent(itemId)}${query}`,
       { method: 'DELETE' },
     );
   },

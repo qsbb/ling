@@ -15,7 +15,7 @@ const labels: Record<string, string> = {
   wait_job: '等待原作业', job_receipt: '取得作业结果', restore_review: '备份恢复后待核对', succeeded: '已成功', running: '进行中',
   ready: '待继续', thinking: '正在考虑', completed: '已完成', paused: '已暂停', cancelled: '已停止',
   receipt: '等待交付核实', negotiation: '需要协商', review: '需要复核', expired: '已过期', children: '等待助手',
-  knowledge_changed: '等待共享资料更新', knowledge_updated: '共享资料有变化', wait_elapsed: '等候时间已到',
+  knowledge_changed: '等待资料更新', knowledge_updated: '资料有变化', wait_elapsed: '等候时间已到',
   goal_changed: '等待方向更新', goal_updated: '方向已更新', input: '等待补充', budget: '额度用完', delivering: '待交付',
   permission: '待本人授权', pending: '尚未发送', delivered: '已送达', queued: '等待发送', sending: '正在发送', sent: '已发出，送达待确认',
   unknown: '结果未知', failed: '未成功', blocked: '受限', unsupported: '渠道不支持', stop_unconfirmed: '停止未确认',
@@ -335,7 +335,7 @@ function Progress({ item, reload }: { item: Item; reload: () => void }) {
     {detail && detail.version === item.version && <>
       {detail.requirements && <p>{detail.requirements}</p>}
       {detail.waiting && !item.sources_changed && <div className="work-branch">
-        {item.state === 'paused' && <p>继续后仍等{detail.waiting.condition === 'knowledge_changed' ? '共享资料' : '方向'}更新</p>}
+        {item.state === 'paused' && <p>继续后仍等{detail.waiting.condition === 'knowledge_changed' ? '资料' : '方向'}更新</p>}
         {detail.waiting.query && <p>查找「{detail.waiting.query}」</p>}
         {detail.waiting.until && <small>最晚等到 {formatSessionTime(detail.waiting.until)}</small>}
       </div>}

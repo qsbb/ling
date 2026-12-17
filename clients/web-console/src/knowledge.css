@@ -201,8 +201,21 @@
   overflow-wrap: anywhere;
 }
 
+.kb__editor {
+  display: grid;
+  gap: 12px;
+  min-width: 0;
+}
+
+.kb__form-grid > *, .kb__editor > *, .kb .mem-field select {
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+
 .kb__card-foot {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
