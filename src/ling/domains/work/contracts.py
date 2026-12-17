@@ -66,6 +66,7 @@ class Command(Strict):
         "stop_child",
         "extend",
         "reconcile",
+        "refresh",
         "allow_delivery",
     ]
     expected: int = Field(ge=0, strict=True)

@@ -113,7 +113,8 @@ async def private(db, actor, subject, wid):
     return win
 
 
-async def current(db, w):
+async def origin_current(db, w):
+    """Can we still identify the original request and its audience?"""
     if w.state == "forgotten":
         return False
     if w.subject_id and (
@@ -152,7 +153,11 @@ async def current(db, w):
             "job_digest" in w.progress and w.progress["job_digest"] != digest(result)
         ):
             return False
-    return await knowledge_current(db, w)
+    return True
+
+
+async def current(db, w):
+    return await origin_current(db, w) and await knowledge_current(db, w)
 
 
 async def knowledge_current(db, w, *, refs=None):
@@ -176,21 +181,37 @@ async def knowledge_current(db, w, *, refs=None):
 async def refresh_sources(db, w, now):
     if await knowledge_current(db, w):
         return False
+    if w.state in TERMINAL or w.delivery.get("state") in {
+        "sending",
+        "sent",
+        "unknown",
+        "delivered",
+    }:
+        return False
     for a in await attempts(db, w):
         interrupt(a)
-        a.package = {}
-        a.receipt = {}
+        if a.runner not in {"delivery", "self"}:
+            # Keep the identity of unresolved effects, never their old material.
+            a.package = {k: v for k, v in a.package.items() if k in {"step", "base", "task_digest"}}
+            a.receipt = {
+                k: v for k, v in a.receipt.items() if k in {"session", "turn", "native", "tokens"}
+            }
     w.revision += 1
     w.epoch += 1
     w.progress = {k: v for k, v in w.progress.items() if k in {"material", "external_blocked"}}
-    w.state = "ready"
-    w.wake_at = now
+    update_progress(w, observation={"sources_changed": True})
+    if w.delivery["state"] in {"queued", "blocked", "failed", "unsupported"}:
+        w.delivery = {"mode": w.delivery["mode"], "state": "permission"}
+    if w.state not in {"paused", "expired", "negotiation", "budget"}:
+        if w.state != "ready" or not w.wake_at or w.wake_at < now:
+            w.wake_at = now
+        w.state = "ready"
     record(db, w, "sources_changed")
     return True
 
 
-async def visible(db, w, subject):
-    return (w.subject_id is None or w.subject_id == subject) and await current(db, w)
+async def manageable(db, w, subject):
+    return (w.subject_id is None or w.subject_id == subject) and await origin_current(db, w)
 
 
 async def create(
@@ -428,6 +449,8 @@ async def control(db, w, c: Command, key, *, message=None, now=None, delivery_pe
         "stop_child",
     }
     ensure(emergency or w.cursor == c.expected)
+    if not emergency and act not in {"reconcile", "refresh", "revise"}:
+        ensure(await knowledge_current(db, w), "引用资料已变动，请先重新核对")
     if act == "forget":
         await erase(db, w)
         return
@@ -457,7 +480,9 @@ async def control(db, w, c: Command, key, *, message=None, now=None, delivery_pe
             }
     dispatches = await attempts(db, w)
     target = next((a for a in dispatches if a.id == c.target), None)
-    if act in {"approve", "decline", "stop_child"}:
+    if act == "refresh":
+        ensure(await refresh_sources(db, w, now), "当前不能更新材料，请先核对状态")
+    elif act in {"approve", "decline", "stop_child"}:
         if not target or target.runner in {"self", "delivery"}:
             raise Conflict("委派不存在")
         if act == "approve":

@@ -35,17 +35,18 @@ async def access(db, auth, settings, wid, *, lock=False):
     if (
         not w
         or w.actor_id != settings.actor_id
-        or not await service.visible(db, w, auth.user.subject_id)
+        or not await service.manageable(db, w, auth.user.subject_id)
     ):
         raise not_found("事项不可用")
     return w
 
 
-def summary(w):
-    p = w.progress
+def summary(w, *, stale=False):
+    p = {} if stale else w.progress
     return dict(
         id=w.id,
-        objective=w.objective,
+        objective="引用资料已变动" if stale else w.objective,
+        sources_changed=stale,
         revision=w.revision,
         version=w.cursor,
         state=w.state,
@@ -56,11 +57,11 @@ def summary(w):
         last_cycle=(p.get("cycle") or {}).get("ref"),
         question=p.get("question"),
         question_id=p.get("question_id"),
-        delivery=w.delivery,
+        delivery={k: w.delivery[k] for k in ("state", "mode")} if stale else w.delivery,
         spent=w.spent,
         budget=w.budget,
         note=p.get("note"),
-        external_blocked=p.get("external_blocked", False),
+        external_blocked=w.progress.get("external_blocked", False),
     )
 
 
@@ -75,7 +76,11 @@ async def listing(db: DbSession, auth: OwnerAuth, settings: SettingsDep):
         )
         .order_by(WorkRow.updated_at.desc())
     )
-    return [summary(w) for w in await db.scalars(q) if await service.current(db, w)]
+    return [
+        summary(w, stale=not await service.knowledge_current(db, w))
+        for w in await db.scalars(q)
+        if await service.origin_current(db, w)
+    ]
 
 
 @router.get("/work-sources")
@@ -110,6 +115,8 @@ async def start(
 @router.get("/work/{wid}")
 async def detail(wid: str, db: DbSession, auth: OwnerAuth, settings: SettingsDep):
     w = await access(db, auth, settings, wid)
+    if not await service.knowledge_current(db, w):
+        return dict(**summary(w, stale=True), requirements="", plan=[], attempts=[])
     return dict(
         **summary(w),
         requirements=w.requirements,
@@ -136,6 +143,8 @@ async def detail(wid: str, db: DbSession, auth: OwnerAuth, settings: SettingsDep
 @router.get("/work/{wid}/events")
 async def events(wid: str, db: DbSession, auth: OwnerAuth, settings: SettingsDep, after: int = 0):
     w = await access(db, auth, settings, wid)
+    if not await service.knowledge_current(db, w):
+        return []
     q = (
         select(WorkEvent)
         .where(WorkEvent.work_id == w.id, WorkEvent.seq > after)
@@ -160,6 +169,8 @@ async def events(wid: str, db: DbSession, auth: OwnerAuth, settings: SettingsDep
 @router.get("/work/{wid}/artifacts/{ref}")
 async def read(wid: str, ref: int, db: DbSession, auth: OwnerAuth, settings: SettingsDep):
     w = await access(db, auth, settings, wid)
+    if not await service.knowledge_current(db, w):
+        raise not_found("版本不可用")
     ev = await service.artifact(db, w, ref, historical=True)
     if not ev:
         raise not_found("版本不可用")
@@ -186,7 +197,7 @@ async def change(
             if data.action == "allow_delivery"
             else None,
         )
-        return summary(w)
+        return summary(w, stale=not await service.knowledge_current(db, w))
     except service.Conflict as exc:
         raise conflict(exc) from exc
 

@@ -96,6 +96,7 @@ async def manage(db, w, d, now, *, permit):
         rev, _ = await policy(db, w.actor_id)
         package = {
             "task": d.text,
+            "task_digest": digest(d.text),
             "step": d.step,
             "input": material,
             "input_step": ev.data.get("step") if ev else None,
@@ -119,7 +120,10 @@ async def manage(db, w, d, now, *, permit):
                     and (
                         (d.step and d.step == a.package.get("step"))
                         or (
-                            a.package.get("task") == d.text
+                            (
+                                a.package.get("task") == d.text
+                                or a.package.get("task_digest") == package["task_digest"]
+                            )
                             and a.package.get("base") == package["base"]
                         )
                     )

@@ -6,7 +6,14 @@ from zoneinfo import ZoneInfo
 
 from sqlalchemy import select
 
-from ling.domains.work.service import Conflict, digest, ensure, record, update_progress
+from ling.domains.work.service import (
+    Conflict,
+    digest,
+    ensure,
+    record,
+    refresh_sources,
+    update_progress,
+)
 from ling.infra.models import GoalRow, WorkRow
 
 
@@ -168,7 +175,13 @@ async def wake_conditions(db, actor, now):
         .where(
             WorkRow.actor_id == actor,
             WorkRow.state.in_(("goal_changed", "input", "children", "ready")),
-            (WorkRow.state == "goal_changed") | (WorkRow.deadline <= now),
+            (WorkRow.state == "goal_changed")
+            | (WorkRow.deadline <= now)
+            | (
+                WorkRow.state.in_(("input", "children"))
+                & (WorkRow.progress["knowledge"] != {})
+                & (WorkRow.wake_at.is_(None) | (WorkRow.wake_at <= now))
+            ),
         )
         .with_for_update(skip_locked=True)
     )
@@ -178,9 +191,12 @@ async def wake_conditions(db, actor, now):
             w.epoch += 1
             w.wake_at = None
             record(db, w, "expired")
-        elif w.state == "goal_changed" and digest(await goal(db, w)) != w.progress.get(
-            "goal_stamp"
-        ):
+            continue
+        if w.progress.get("knowledge") and (not w.wake_at or w.wake_at <= now):
+            if await refresh_sources(db, w, now):
+                continue
+            w.wake_at = now + timedelta(minutes=1)
+        if w.state == "goal_changed" and digest(await goal(db, w)) != w.progress.get("goal_stamp"):
             w.state = "ready"
             w.wake_at = now
             record(db, w, "goal_changed")
