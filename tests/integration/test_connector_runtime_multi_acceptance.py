@@ -1396,9 +1396,12 @@ async def test_acquired_worker_connector_rechecks_committed_instance_change(
     old_objects: list[object] = []
     original_loader = worker._group_reply_connector
 
-    async def paused_loader(channel: str, window_ref: str):
-        connector = await original_loader(channel, window_ref)
-        if window_ref.startswith(f"{scope}-alpha:"):
+    async def paused_loader(channel: str, window_ref: str, *, instance_key: tuple[str, str]):
+        assert channel == scope
+        assert instance_key in {(scope, "alpha"), (scope, "bravo")}
+        assert window_ref.startswith(f"{scope}-{instance_key[1]}:")
+        connector = await original_loader(channel, window_ref, instance_key=instance_key)
+        if instance_key == (scope, "alpha"):
             assert connector is not None
             old_objects.append(connector)
             acquired.set()
