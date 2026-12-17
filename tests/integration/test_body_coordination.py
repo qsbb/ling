@@ -1,0 +1,269 @@
+"""Exercise the worker, life model, work model, owner UI and simulated time together."""
+
+import asyncio
+from datetime import timedelta
+
+import pytest
+from sqlalchemy import select
+
+from ling import worker
+from ling.domains.presence.body import Body
+from ling.domains.presence.outcomes import Proposal, Result
+from ling.infra.db import session_scope
+from ling.infra.models import ActivityRow, BodyEpisode, OutboxEvent, ScheduleSegmentRow, utcnow
+from ling.kernel.independent_activity import consider
+from ling.kernel.ticket_availability import current_ticket_availability
+from ling.ports.config import LifePolicy
+from tests.integration.test_phone_schedule_fallback import _seed_ready_segment
+from tests.integration.test_work import Model, advance, get, post
+
+pytestmark = pytest.mark.w0_web
+PATH = "/v1/life/body"
+DONE = {"subject": "self", "recipient": "self", "outcome": "done"}
+WRIST = dict(action="body", kind="practice", movement="钩针编织", region="右腕", method="粗柄")
+
+
+async def state(env):
+    response = await env.client.get(PATH)
+    assert response.status_code == 200 and "no-store" in response.headers["cache-control"]
+    return response.json()
+
+
+async def change(env, action, generation=0, *, status=200, **extra):
+    response = await env.client.post(
+        PATH,
+        headers={"Origin": "http://testserver"},
+        json=dict(action=action, generation=generation, **extra),
+    )
+    assert response.status_code == status, response.text
+    return response.json()
+
+
+async def start(env, monkeypatch):
+    monkeypatch.setattr(worker, "get_settings", lambda: env.settings)
+    await _seed_ready_segment(kind="rest", title="钩针编织")
+    await worker.handle_life_tick({})
+    async with session_scope() as db:
+        return await db.scalar(
+            select(ActivityRow.id).where(ActivityRow.schedule_segment_id == "seg_qa_now")
+        )
+
+
+async def bedtime(env):
+    now = utcnow()
+    async with session_scope() as db:
+        prev = await db.get_one(ScheduleSegmentRow, "seg_qa_now")
+        prev.end_at = now - timedelta(seconds=1)
+        db.add(
+            ScheduleSegmentRow(
+                id="seg_bed",
+                plan_id=prev.plan_id,
+                actor_id=env.settings.actor_id,
+                parent_id=None,
+                parent_key="",
+                layer="block",
+                kind="sleep",
+                anchor_kind="sleep",
+                title="就寝",
+                start_at=prev.end_at,
+                end_at=now + timedelta(hours=2),
+                commitment_level="confirmed",
+                status="current",
+                is_leaf=True,
+                revision_created=prev.revision_created,
+                source="rule",
+            )
+        )
+    await worker.handle_life_tick({})
+    await worker.handle_life_tick({})
+    async with session_scope() as db:
+        return (
+            (await db.scalars(select(OutboxEvent).where(OutboxEvent.topic == "life.bedtime")))
+            .one()
+            .payload
+        )
+
+
+def body(db, env):
+    return Body(db, env.settings.actor_id, env.settings.persona_id, LifePolicy())
+
+
+async def record(env, aid, key, choice, result, when, generation=0):
+    async with session_scope() as db:
+        return await body(db, env).record(
+            key=key,
+            now=when,
+            generation=generation,
+            segment_id="seg_qa_now",
+            activity_id=aid,
+            proposal=Proposal.model_validate(choice),
+            result=Result.model_validate(result),
+        )
+
+
+async def test_partial_replay_resume_and_correction(logged_in, monkeypatch):
+    env = logged_in
+    aid = await start(env, monkeypatch)
+    choice = dict(action="body", kind="eat", movement="吃午饭", meal="lunch")
+    assert (await state(env))["satiety"] == 70
+    model = Model(choice, {**DONE, "outcome": "partial", "portion": 40})
+    for _ in range(2):
+        await consider(env.settings, model, source_activity_id=aid, now=utcnow())
+    view = await state(env)
+    assert len(model.inputs) == 2
+    assert view["satiety"] == 82
+    (first,) = view["events"]
+    assert first["remaining"] == 60
+    resume = {**choice, "resume": first["id"]}
+    when = utcnow()
+    await asyncio.gather(
+        *(record(env, aid, "same", resume, {**DONE, "portion": 60}, when) for _ in range(2))
+    )
+    assert not await record(env, aid, "again", resume, {**DONE, "portion": 60}, utcnow())
+    view = await state(env)
+    assert view["satiety"] == 100 and len(view["events"]) == 2
+    view = await change(env, "withdraw", event="same")
+    assert view["satiety"] == 82 and view["events"][0]["remaining"] == 60
+    await change(env, "withdraw", event=first["id"], status=409)
+    view = await change(env, "withdraw", generation=1, event=first["id"])
+    assert view["satiety"] == 70 and not view["events"]
+
+
+async def test_separate_action_subject_capability_and_experience(logged_in, monkeypatch):
+    env = logged_in
+    aid = await start(env, monkeypatch)
+    for i, (kind, result) in enumerate(
+        [
+            ("prepare", DONE),
+            ("eat", {**DONE, "recipient": "other", "portion": 100}),
+            ("drink", {**DONE, "subject": "other"}),
+            ("voice", {**DONE, "outcome": "blocked"}),
+        ]
+    ):
+        await record(
+            env,
+            aid,
+            str(i),
+            dict(action="body", kind=kind, movement="准备或尝试"),
+            result,
+            utcnow(),
+        )
+    assert (await state(env))["satiety"] == (await state(env))["water"] == 70
+    await record(
+        env,
+        aid,
+        "water",
+        dict(action="body", kind="drink", movement="喝水"),
+        {**DONE, "portion": 100},
+        utcnow(),
+    )
+    assert (await state(env))["water"] == 95
+    await change(env, "profile", profile={"voice": False, "food": False, "traits": "靠光充能"})
+    await record(env, aid, "muted", {**WRIST, "kind": "voice"}, DONE, utcnow(), 1)
+    view = await state(env)
+    assert view["satiety"] is None
+    assert view["events"][0]["outcome"] == "blocked"
+    assert not await record(env, "wrong", "wrong", WRIST, DONE, utcnow(), 1)
+
+
+async def test_noticed_condition_and_tomorrow(logged_in, monkeypatch):
+    env = logged_in
+    aid = await start(env, monkeypatch)
+    now = utcnow()
+    await record(
+        env,
+        aid,
+        "first",
+        WRIST,
+        {
+            **DONE,
+            "sensation": "右手放松了",
+            "condition": "钩针编织",
+            "delay_minutes": 2,
+            "lasts_minutes": 30,
+        },
+        now,
+    )
+
+    async def view(title, minutes):
+        async with session_scope() as db:
+            return str(await body(db, env).view(now + timedelta(minutes=minutes), movement=title))
+
+    assert "右手放松了" not in await view("钩针编织", 3)
+    await record(env, aid, "left", {**WRIST, "region": "左腕"}, DONE, now + timedelta(minutes=4))
+    assert "右手放松了" not in await view("钩针编织", 4)
+    await record(env, aid, "second", WRIST, DONE, now + timedelta(minutes=5))
+    assert "右手放松了" in await view("钩针编织", 6)
+    assert "粗柄" not in await view("听音乐", 6)
+    tomorrow = now + timedelta(days=1)
+    from tests.integration.test_solitude import _start
+
+    opportunity = await _start(env, tomorrow, title="继续钩针编织")
+    model = Model(dict(action="rest"))
+    await consider(env.settings, model, now=tomorrow, **opportunity)
+    memories = model.inputs[0]["自己的模拟身体"]["events"]
+    assert any(
+        item.get("sensation") == "右手放松了" and item["current"] is False for item in memories
+    )
+    assert len(memories) == 3
+    async with session_scope() as db:
+        assert await body(db, env).correct(tomorrow, 0, "second", interpretation_only=False)
+    assert "右手放松了" not in await view("钩针编织", 1441)
+
+
+@pytest.mark.parametrize("when", ["scheduled", "before", "during"])
+async def test_sleep_and_work(logged_in, monkeypatch, when):
+    env = logged_in
+    wid = (await post(env, dict(objective="水彩笔")))["id"]
+    await start(env, monkeypatch)
+    payload = await bedtime(env)
+    sim = Model(dict(action="body", kind="sleep", movement="闭眼入睡", minutes=90), DONE)
+    monkeypatch.setattr(worker, "_MEMORY_ROUTER", sim)
+    plan = await state(env)
+    assert plan["bedtime"] and plan["mode"] == "awake" and not plan["events"]
+
+    async def fall_asleep():
+        await worker.handle_bedtime(payload)
+        await worker.handle_bedtime(payload)
+        assert (await state(env))["mode"] == "sleep"
+        assert len(sim.inputs) == 2
+        async with session_scope() as db:
+            assert (await current_ticket_availability(db, env.settings.actor_id)).asleep
+        return dict(action="write", text="过时的稿")
+
+    if when == "before":
+        await fall_asleep()
+    model = Model(fall_asleep if when == "during" else dict(action="write", text="收笔"))
+    await advance(env.settings, model)
+    assert len(model.inputs) == (0 if when == "before" else 1)
+    if model.inputs:
+        assert "计划就寝" in model.inputs[0]["生活"]["作息"]
+    saved = await get(env, wid)
+    assert (saved["latest"] is not None) == (when == "scheduled")
+    if when != "scheduled":
+        awake = await change(env, "interrupt", generation=1)
+        assert awake["mode"] == "awake" and awake["events"][0]["interrupted"]
+        late = utcnow() + timedelta(minutes=10)
+        assert await advance(
+            env.settings, Model(dict(action="write", text="醒后续写")), clock=lambda: late
+        )
+        assert (await get(env, wid))["latest"] is not None
+
+
+async def test_sleep_end_and_partial_settle(logged_in, monkeypatch):
+    env = logged_in
+    aid = await start(env, monkeypatch)
+    now = utcnow()
+    await record(
+        env, aid, "nap", dict(action="body", kind="sleep", movement="小睡", minutes=30), DONE, now
+    )
+    async with session_scope() as db:
+        svc = body(db, env)
+        after = now + timedelta(hours=1)
+        expected = await svc.view(after)
+        for step in range(1, 61):
+            await svc.presence.settle(now=now + timedelta(minutes=step))
+        actual = await svc.view(after)
+        assert actual == expected
+        assert actual["mode"] == "awake" and actual["satiety"] == 66
+        assert await db.get(BodyEpisode, "nap")

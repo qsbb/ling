@@ -25,6 +25,11 @@ async def persona_view(db, cfg):
 
 
 async def attention(db, actor, now):
+    from ling.domains.presence.body import rest
+
+    state = await rest(db, actor, now)
+    if state.occupied:
+        return None
     turns = (
         select(Turn.id).join(Window, Window.id == Turn.window_id).where(Window.actor_id == actor)
     )
@@ -37,7 +42,7 @@ async def attention(db, actor, now):
         return None
     focus = await db.get(ActivityForeground, actor)
     latest = await db.scalar(turns.order_by(Turn.created_at.desc(), Turn.id).limit(1))
-    return digest([latest, focus.receipt_ref if focus else None])
+    return digest([latest, focus.receipt_ref if focus else None, state.generation])
 
 
 def priority_context(*, policy, config, persona, focus, permit):

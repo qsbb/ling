@@ -199,6 +199,10 @@ class ProactivityService:
         reasons: list[str] = []
         if user_opted_out:
             reasons.append("用户已关闭主动联系")
+        from ling.domains.presence.service import resting_now
+
+        if await resting_now(self._session, self._actor_id, now):
+            reasons.append("当前在休息，稍后重新考虑")
         if actor_busy:
             reasons.append("角色当前正在与用户对话，避免打断")
         local = now.astimezone(tz)

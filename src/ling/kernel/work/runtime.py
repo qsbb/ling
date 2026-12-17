@@ -35,6 +35,7 @@ from ling.infra.models import WorkAttempt, WorkEvent, WorkRow, utcnow
 from ling.infra.security import new_id
 from ling.kernel.behavior import request_behavior
 from ling.kernel.private_practice import emergency_stopped
+from ling.kernel.simulated_life import work_context
 from ling.kernel.solitude import config
 from ling.kernel.work import boundaries, calls, children, delivery, external, probes
 from ling.settings.service import published_life_policy
@@ -267,7 +268,7 @@ async def claim(settings, now):
             w.id,
             a.id,
             cfg,
-            {**persona, "生活": asdict(presence), "关联作业": job, **view},
+            {**persona, "生活": {**asdict(presence), **await work_context(db, actor, now)}, "关联作业": job, **view},
         )
 
 

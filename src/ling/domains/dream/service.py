@@ -780,7 +780,7 @@ class DreamService:
         candidates.extend(self._signal_candidates(signals))
         candidates.extend(await self._unfinished_candidates(window))
         candidates.extend(await self._persona_candidates())
-        body = await self._body_candidate()
+        body = await self._body_candidate(window.wake_at)
         if body is not None:
             candidates.append(body)
         return select_cues(
@@ -1034,12 +1034,20 @@ class DreamService:
             )
         return out
 
-    async def _body_candidate(self) -> Candidate | None:
+    async def _body_candidate(self, now: datetime) -> Candidate | None:
+        from ling.domains.presence.service import PresenceService
+        from ling.settings.service import published_life_policy
+
         row = await self._session.get(PresenceState, self._actor_id)
         if row is None:
             return None
-        energy = float(row.energy)
-        satiety = float(row.satiety)
+        if row.settled_at > now:
+            return None
+        state = await PresenceService(
+            self._session, actor_id=self._actor_id, policy=await published_life_policy(self._session)
+        ).planning(now)
+        energy = float(state["energy"])
+        satiety = float(state.get("satiety", 100))
         ambience = max(0.0, min(1.0, max((60.0 - energy) / 60.0, (60.0 - satiety) / 60.0)))
         if ambience <= 0.0:
             return None

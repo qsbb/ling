@@ -649,3 +649,13 @@
 .life-reading summary { cursor: pointer; padding-block: 4px; }
 .life-reading > div { display: grid; gap: 4px; border-top: 1px solid var(--line); padding: 8px 0; }
 .life-reading q { padding-inline-start: 8px; border-inline-start: 2px solid var(--line); }
+
+.body-panel { margin-top: 18px; font-size: 14px; overflow-wrap: anywhere; }
+.body-panel > summary span { margin-left: auto; font-size: 13px; color: var(--ink-soft); }
+.body-panel__row { display: flex; align-items: center; gap: 8px 16px; flex-wrap: wrap; margin: 8px 0 16px; }
+.body-panel form { padding: 16px; border-radius: var(--radius-lg); background: var(--paper-raised); }
+.body-panel textarea { width: 100%; box-sizing: border-box; display: block; min-height: 80px; margin: 8px 0; resize: vertical; }
+.body-event { padding-block: 12px; border-top: 1px solid var(--line); line-height: 1.65; }
+.body-event summary { cursor: pointer; }
+.body-event p { margin: 6px 0; }
+.body-event time, .body-event small { color: var(--ink-soft); margin-right: 10px; font-variant-numeric: tabular-nums; }

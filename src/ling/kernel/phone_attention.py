@@ -227,6 +227,10 @@ async def _choose(
         return [], None
     if (await config.effective()).revision != effective.revision:
         return [], None
+    from ling.domains.presence.body import rest
+
+    if (await rest(session, actor_id, utcnow())).occupied:
+        return [], None
     picked = notices[index - 1]
     if interests[index - 1] and not await _interest(session, picked, now=utcnow(), effective=effective):
         return [], None
@@ -239,6 +243,14 @@ async def _select_phone_window(
 ) -> tuple[list[str], Notification | None]:
     """只为已启用行为模型的普通延迟群消息增加一次选择。未选中时保留未读。"""
     now = utcnow()
+    from ling.domains.presence.body import rest
+
+    if (await rest(session, settings.actor_id, now)).occupied and not (
+        await config.effective()
+    ).dialogue.direct_inbound_debug:
+        for key in due:
+            await scheduler.defer_claim(key, now=now)
+        return [], None
     ordinary: list[Notification] = []
     immediate: list[str] = []
     for key in due:

@@ -217,6 +217,12 @@ class SceneView:
         return f"你此刻的状态：{label}{suffix}"
 
 
+async def resting_now(session: AsyncSession, actor: str, now: datetime) -> bool:
+    from ling.domains.presence.body import rest
+
+    return (await rest(session, actor, now)).occupied
+
+
 class PresenceService:
     """生活状态的唯一写入方。"""
 
@@ -315,6 +321,19 @@ class PresenceService:
         if row is None:
             return self._view(70, 20, 70)
         return self._projected_view(row, now=now or utcnow())
+
+    async def planning(self, now: datetime) -> dict[str, int]:
+        """Neutral, applicable meters only. No episode text or authored private traits."""
+        row = await self._session.get(PresenceState, self._actor_id, populate_existing=True)
+        current = project(row, now, self._policy) if row else None
+        data = current.body if current else {}
+        profile = data.get("profile", {})
+        result = {"energy": current.energy if current else 70}
+        if profile.get("food", True):
+            result["satiety"] = current.satiety if current else 70
+        if profile.get("water", True):
+            result["water"] = round(data.get("water", 70))
+        return result
 
     async def conversation_snapshot(self) -> PresenceView:
         """首次生成时并发安全地建立状态，此后只投影，保留上次结算的时钟。"""

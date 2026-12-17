@@ -5341,7 +5341,12 @@ async def _advance_timeline_boundaries(
     presence = PresenceService(session, actor_id=actor_id, policy=await published_life_policy(session))
     await presence.settle_rest_boundary(now=now)
     view = await boundary_view(session, actor_id=actor_id, now=now)
-    await offer_activity(session, actor_id=actor_id, view=view, now=now)
+    from ling.domains.presence.body import rest
+    from ling.kernel.simulated_life import offer_bedtime
+
+    resting = await rest(session, actor_id, now)
+    if not resting.occupied:
+        await offer_activity(session, actor_id=actor_id, view=view, now=now)
     actions: list[str] = []
 
     scheduled = await activity.scheduled()
@@ -5358,6 +5363,7 @@ async def _advance_timeline_boundaries(
             actions.append(f"end_legacy:{item.activity_id}")
 
     if view.sleep is not None:
+        await offer_bedtime(session, actor_id, view.sleep, now)
         for item in await activity.scheduled():
             if item.state == "running":
                 await activity.transition(item.activity_id, "paused", now=now)
@@ -5372,6 +5378,9 @@ async def _advance_timeline_boundaries(
             reason=SCENE_REFRESH_REASON_SLEEP, now=now
         ):
             actions.append("scene:rest_ttl")
+        return actions
+
+    if resting.occupied:
         return actions
 
     # ③ 覆盖此刻的叶段：按段唯一去重起活动（重启/重复 tick 不会各开一个）。
@@ -5453,6 +5462,13 @@ async def handle_activity_notice(payload: dict) -> None:
     from ling.kernel.activity_notices import recognize
 
     await recognize(get_settings(), _MEMORY_ROUTER, **payload)
+
+
+@handler("life.bedtime")
+async def handle_bedtime(payload: dict) -> None:
+    from ling.kernel.simulated_life import bedtime
+
+    await bedtime(get_settings(), _MEMORY_ROUTER, **payload)
 
 
 @handler("activity.intent.consider")
@@ -8194,6 +8210,7 @@ OUTBOX_TOPICS: frozenset[str] = frozenset({
     "commitment.dispatch",
     # 已确认送达后由 activity_promises.offer 入队，无定时扫描。
     "activity.notice.recognize",
+    "life.bedtime",
     "activity.intent.consider",
     "activity.intent.step",
     "desktop.activity.decide",

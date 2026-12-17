@@ -1,0 +1,388 @@
+"""Simulated body. World observations stay private and cannot grant real capabilities."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from datetime import datetime, timedelta
+
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from ling.domains.presence.clock import adjust, interval, project
+from ling.domains.presence.outcomes import BodyProfile, Proposal, Result
+from ling.domains.presence.service import MEAL_SATIETY_GAIN, PresenceService
+from ling.infra.models import ActivityRow, BodyEpisode, PresenceState, ScheduleSegmentRow
+from ling.ports.config import LifePolicy
+
+
+@dataclass(frozen=True)
+class Rest:
+    mode: str
+    until: datetime | None
+    generation: int
+
+    @property
+    def occupied(self) -> bool:
+        return self.mode in {"sleep", "rest"}
+
+
+async def rest(db: AsyncSession, actor: str, now: datetime) -> Rest:
+    body = await db.scalar(select(PresenceState.body).where(PresenceState.actor_id == actor)) or {}
+    mode = interval(body, now)
+    return Rest(
+        mode,
+        datetime.fromisoformat(body["until"]) if mode != "awake" else None,
+        body.get("generation", 0),
+    )
+
+
+def _advance(row: PresenceState, **values) -> None:
+    row.body = {**row.body, **values, "generation": row.body.get("generation", 0) + 1}
+    row.revision += 1
+
+
+def experienced(event: BodyEpisode) -> bool:
+    return event.invalidated_at is None and event.result.get("outcome") in {"done", "partial"}
+
+
+def _visible(event: BodyEpisode, now: datetime) -> bool:
+    r = event.result
+    return bool(r.get("noticed_at") and datetime.fromisoformat(r["noticed_at"]) <= now)
+
+
+def _record(event: BodyEpisode, now: datetime) -> dict:
+    r = event.result
+    p = event.proposal
+    result = {
+        "id": event.id,
+        "at": event.occurred_at.isoformat(),
+        "kind": p["kind"],
+        "movement": p["movement"],
+        "region": p["region"],
+        "method": p["method"],
+        "outcome": r["outcome"],
+        "portion": r.get("portion", 0),
+        "remaining": r.get("remaining"),
+        "interrupted": bool(r.get("interrupted")),
+        "until": event.until.isoformat() if event.until else None,
+    }
+    if _visible(event, now):
+        result.update(
+            sensation=r["sensation"],
+            interpretation=r.get("interpretation", ""),
+            valid_until=r["valid_until"],
+            current=now < datetime.fromisoformat(r["valid_until"]),
+        )
+    return result
+
+
+class Body:
+    def __init__(self, db: AsyncSession, actor: str, persona: str, policy: LifePolicy):
+        self.db, self.actor, self.persona, self.policy = db, actor, persona, policy
+        self.presence = PresenceService(db, actor_id=actor, policy=policy)
+
+    def _events(self, now: datetime):
+        return (
+            select(BodyEpisode)
+            .join(ScheduleSegmentRow, BodyEpisode.segment_id == ScheduleSegmentRow.id)
+            .where(
+                BodyEpisode.actor_id == self.actor,
+                BodyEpisode.persona_id == self.persona,
+                BodyEpisode.invalidated_at.is_(None),
+                BodyEpisode.occurred_at <= now,
+                ScheduleSegmentRow.actor_id == self.actor,
+                ScheduleSegmentRow.status.not_in(("cancelled", "superseded")),
+            )
+            .order_by(BodyEpisode.occurred_at.desc(), BodyEpisode.id.desc())
+        )
+
+    async def view(self, now: datetime, *, movement: str = "", owner: bool = False) -> dict:
+        row = await self.db.get(PresenceState, self.actor, populate_existing=True)
+        current = project(row, now, self.policy) if row else None
+        data = current.body if current else {}
+        profile = BodyProfile.model_validate(data.get("profile", {}))
+        mode = interval(data, now)
+        state = dict(
+            mode=mode,
+            since=data.get("since") if mode != "awake" else None,
+            until=data.get("until") if mode != "awake" else None,
+            generation=data.get("generation", 0),
+            profile=profile.model_dump(),
+            energy=current.energy if current else 70,
+            satiety=(current.satiety if current else 70) if profile.food else None,
+            water=round(data.get("water", 70)) if profile.water else None,
+        )
+        events = []
+        for event in await self.db.scalars(self._events(now).limit(64)):
+            p = event.proposal
+            item = _record(event, now)
+            if owner:
+                item.update(activity=event.activity_id, segment=event.segment_id)
+            else:
+                if not experienced(event):
+                    continue
+                related = movement and any(
+                    token and token in movement
+                    for token in (p["movement"], p["region"], p["method"])
+                )
+                if item.get("remaining") and now - event.occurred_at > timedelta(days=1):
+                    item["remaining"] = None
+                if not related and not item.get("remaining"):
+                    continue
+                if p["kind"] == "voice" and not profile.voice:
+                    continue
+            events.append(item)
+            if len(events) >= (40 if owner else 6):
+                break
+        return {**state, "events": events}
+
+    async def interrupt(self, now: datetime, generation: int) -> bool:
+        row = await self.presence.settle(now=now)
+        if generation != row.body.get("generation", 0) or interval(row.body, now) == "awake":
+            return False
+        event = await self.db.get(BodyEpisode, row.body["episode"], with_for_update=True)
+        if not event or event.actor_id != self.actor or event.persona_id != self.persona:
+            return False
+        event.until = now
+        event.result = {**event.result, "interrupted": True}
+        _advance(row, until=now.isoformat())
+        await self.db.flush()
+        return True
+
+    async def configure(self, now: datetime, generation: int, profile: BodyProfile) -> bool:
+        row = await self.presence.settle(now=now)
+        if generation != row.body.get("generation", 0):
+            return False
+        _advance(row, profile=profile.model_dump())
+        await self.db.flush()
+        return True
+
+    async def correct(
+        self, now: datetime, generation: int, event_id: str, *, interpretation_only: bool
+    ) -> bool:
+        row = await self.presence.settle(now=now)
+        if generation != row.body.get("generation", 0):
+            return False
+        event = await self.db.scalar(
+            self._events(now).where(BodyEpisode.id == event_id).with_for_update(of=BodyEpisode)
+        )
+        if not event:
+            return False
+        if interpretation_only:
+            event.result = {**event.result, "interpretation": ""}
+        else:
+            if event.until and event.until > now and not await self.interrupt(now, generation):
+                return False
+            event.invalidated_at = now
+            # Invalidate only derived condition notices, not independent self reports.
+            for related in await self.db.scalars(
+                self._events(now).where(BodyEpisode.result["noticed_by"].astext == event.id)
+            ):
+                related.result = {**related.result, "noticed_at": None, "noticed_by": None}
+            if event.proposal.get("resume"):
+                original = await self.db.get(BodyEpisode, event.proposal["resume"])
+                if original and original.actor_id == self.actor and original.invalidated_at is None:
+                    original.result = {
+                        **original.result,
+                        "remaining": original.result["remaining"] + event.result["portion"],
+                    }
+            if event.result.get("gain"):
+                await self._replay_portions(row, event, now)
+        _advance(row)
+        await self.db.flush()
+        return True
+
+    async def _replay_portions(
+        self, row: PresenceState, original: BodyEpisode, now: datetime
+    ) -> None:
+        """Undo an intake through later saturation and depletion; never subtract it twice."""
+        kind = original.proposal["kind"]
+        amount = original.result["before"]
+        last = original.result["after"]
+        for later in await self.db.scalars(
+            select(BodyEpisode)
+            .where(
+                BodyEpisode.actor_id == self.actor,
+                BodyEpisode.occurred_at > original.occurred_at,
+                BodyEpisode.invalidated_at.is_(None),
+                BodyEpisode.proposal["kind"].astext == kind,
+            )
+            .order_by(BodyEpisode.occurred_at, BodyEpisode.id)
+        ):
+            if later.result.get("gain"):
+                before = later.result["before"]
+                amount = max(0, amount + before - last)
+                last = later.result["after"]
+                rebased = min(100, amount + later.result["gain"])
+                later.result = {**later.result, "before": amount, "after": rebased}
+                amount = rebased
+        current = row.body.get("water", 70) if kind == "drink" else row.body["balance"]["satiety"]
+        corrected = max(0, min(100, amount + current - last))
+        if kind == "drink":
+            row.body = {**row.body, "water": corrected}
+        else:
+            adjust(row, "satiety", corrected - current)
+
+    async def _notice(self, proposal: Proposal, now: datetime, attempt: str) -> None:
+        for event in await self.db.scalars(self._events(now).limit(64)):
+            r = event.result
+            if (
+                not experienced(event)
+                or not r.get("sensation")
+                or r.get("noticed_at")
+                or not datetime.fromisoformat(r["onset"])
+                <= now
+                < datetime.fromisoformat(r["valid_until"])
+                or event.proposal["region"] != proposal.region
+                or (r.get("condition") and r["condition"] != proposal.movement)
+            ):
+                continue
+            event.result = {**r, "noticed_at": now.isoformat(), "noticed_by": attempt}
+
+    async def record(
+        self,
+        *,
+        key: str,
+        now: datetime,
+        generation: int,
+        segment_id: str,
+        activity_id: str | None,
+        proposal: Proposal,
+        result: Result,
+    ) -> BodyEpisode | None:
+        """Apply a witnessed world result at most once, under the actor's settlement lock."""
+        row = await self.presence.settle(now=now)
+        prior = await self.db.get(BodyEpisode, key, populate_existing=True)
+        if prior:
+            return (
+                prior
+                if (prior.actor_id, prior.persona_id, prior.segment_id, prior.activity_id)
+                == (self.actor, self.persona, segment_id, activity_id)
+                else None
+            )
+        if (
+            generation != row.body.get("generation", 0)
+            or interval(row.body, now) != "awake"
+            or row.settled_at > now + timedelta(seconds=1)
+        ):
+            return None
+        segment = await self.db.get(ScheduleSegmentRow, segment_id, populate_existing=True)
+        if (
+            not segment
+            or segment.actor_id != self.actor
+            or segment.status != "current"
+            or not segment.start_at <= now < segment.end_at
+        ):
+            return None
+        if activity_id:
+            activity = await self.db.get(ActivityRow, activity_id, populate_existing=True)
+            if (
+                not activity
+                or activity.actor_id != self.actor
+                or activity.state != "running"
+                or activity.origin != "simulated"
+                or activity.schedule_segment_id != segment_id
+                or not activity.started_at
+                or activity.started_at > now
+            ):
+                return None
+        elif segment.anchor_kind != "sleep" or proposal.kind not in {"sleep", "rest"}:
+            return None
+        kind = proposal.kind
+        profile = BodyProfile.model_validate(row.body.get("profile", {}))
+        outcome = result.outcome
+        if (
+            result.subject != "self"
+            or result.recipient != "self"
+            or kind == "voice"
+            and not profile.voice
+            or kind == "drink"
+            and not profile.water
+            or kind == "eat"
+            and not profile.food
+        ):
+            outcome = "blocked"
+        until = None
+        facts: dict = {"outcome": outcome}
+        if kind in {"rest", "sleep"} and outcome == "partial":
+            facts["outcome"] = outcome = "unknown"
+        if outcome in {"done", "partial"}:
+            if kind in {"eat", "drink"}:
+                if not await self._consume(row, key, proposal, result, now, facts):
+                    return None
+            elif result.portion:
+                return None
+            if kind in {"sleep", "rest"}:
+                until = min(segment.end_at, now + timedelta(minutes=proposal.minutes))
+                _advance(
+                    row, mode=kind, since=now.isoformat(), until=until.isoformat(), episode=key
+                )
+            if kind in {"practice", "voice", "notice"}:
+                await self._notice(proposal, now, key)
+            if result.sensation:
+                onset = now + timedelta(minutes=result.delay_minutes)
+                noticed = not result.delay_minutes and not result.condition
+                facts.update(
+                    sensation=result.sensation,
+                    condition=result.condition,
+                    onset=onset.isoformat(),
+                    valid_until=(onset + timedelta(minutes=result.lasts_minutes)).isoformat(),
+                    noticed_at=now.isoformat() if noticed else None,
+                    interpretation=result.interpretation if noticed else "",
+                )
+        event = BodyEpisode(
+            id=key,
+            actor_id=self.actor,
+            persona_id=self.persona,
+            activity_id=activity_id,
+            segment_id=segment_id,
+            occurred_at=now,
+            until=until,
+            proposal=proposal.model_dump(),
+            result=facts,
+        )
+        self.db.add(event)
+        await self.db.flush()
+        return event
+
+    async def _consume(self, row, key, proposal, result, now, facts) -> bool:
+        remaining = 100
+        root = proposal.resume or key
+        if proposal.resume:
+            original = await self.db.scalar(self._events(now).where(BodyEpisode.id == root))
+            if (
+                not original
+                or original.proposal["kind"] != proposal.kind
+                or original.proposal["meal"] != proposal.meal
+                or not original.result.get("remaining")
+                or original.proposal["resume"]
+                or now - original.occurred_at > timedelta(days=1)
+            ):
+                return False
+            remaining = original.result["remaining"]
+        portion = result.portion
+        if not 0 < portion <= remaining or (result.outcome == "done") != (portion == remaining):
+            return False
+        if proposal.resume:
+            original.result = {**original.result, "remaining": remaining - portion}
+        food = proposal.kind == "eat"
+        before = (
+            row.body.get("balance", {}).get("satiety", row.satiety)
+            if food
+            else row.body.get("water", 70)
+        )
+        gain = (MEAL_SATIETY_GAIN[proposal.meal] if food else 25) * portion / 100
+        if food:
+            adjust(row, "satiety", gain)
+        else:
+            row.body = {**row.body, "water": min(100, before + gain)}
+        row.revision += 1
+        facts.update(
+            portion=portion,
+            remaining=0 if proposal.resume else remaining - portion,
+            root=root,
+            before=before,
+            after=min(100, before + gain),
+            gain=gain,
+        )
+        return True

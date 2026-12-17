@@ -1,0 +1,202 @@
+"""Coordinate a single private choice and a separate, bounded world observation."""
+
+from __future__ import annotations
+
+from datetime import timedelta
+
+from pydantic import ValidationError
+from sqlalchemy.dialects.postgresql import insert
+
+from ling.domains.agenda.timeline import boundary_view
+from ling.domains.presence.body import Body, rest
+from ling.domains.presence.outcomes import OPTIONS, SIMULATE, Proposal, Result
+from ling.domains.work import service as work
+from ling.infra.db import session_scope
+from ling.infra.models import ActivityRow, IdempotencyKey, OutboxEvent, ScheduleSegmentRow, utcnow
+from ling.infra.security import new_id
+from ling.kernel import solitude
+from ling.kernel.calendar_lineage import CalendarLineage
+from ling.kernel.private_practice import emergency_stopped
+
+TOPIC = "life.bedtime"
+
+
+async def offer_bedtime(db, actor, segment, now, *, attempt=0):
+    if now >= segment.end_at or attempt > 3:
+        return
+    # One decision at entry. Only a requested postponement can create another.
+    key = "bed_" + work.digest([actor, segment.segment_id, attempt])[:48]
+    await db.execute(
+        insert(OutboxEvent)
+        .values(
+            id=key,
+            topic=TOPIC,
+            payload={"segment": segment.segment_id, "attempt": attempt},
+            available_at=now,
+        )
+        .on_conflict_do_nothing(index_elements=[OutboxEvent.id])
+    )
+
+
+async def living(db, settings, cfg, now, title=""):
+    body = Body(db, settings.actor_id, cfg.persona_id, cfg.life)
+    return await body.view(now, movement=title)
+
+
+async def work_context(db, actor, now):
+    # Deliberately withhold the names, locations and reasons of private plans.
+    scheduled = (await boundary_view(db, actor_id=actor, now=now)).sleep
+    state = await rest(db, actor, now)
+    return {
+        "作息": "已到计划就寝时段，可以考虑收尾" if scheduled else "当前无就寝安排",
+        "实际休息": state.mode,
+    }
+
+
+async def _source(db, actor, now, segment_id, activity_id):
+    segment = await db.get(ScheduleSegmentRow, segment_id, populate_existing=True)
+    if (
+        not segment
+        or segment.actor_id != actor
+        or segment.status != "current"
+        or not segment.start_at <= now < segment.end_at
+    ):
+        return False
+    view = await boundary_view(db, actor_id=actor, now=now)
+    if not activity_id:
+        return bool(view.sleep and view.sleep.segment_id == segment_id)
+    activity = await db.get(ActivityRow, activity_id, populate_existing=True)
+    return bool(
+        view.active_leaf
+        and view.active_leaf.segment_id == segment_id
+        and activity
+        and activity.actor_id == actor
+        and activity.state == "running"
+        and activity.schedule_segment_id == segment_id
+        and activity.origin == "simulated"
+        and not await CalendarLineage(db, actor).activity(activity)
+    )
+
+
+async def perform(
+    settings, router, *, segment, activity, source, now, choice, cfg, baseline, focus, clock=utcnow
+):
+    from ling.kernel.independent_activity import _decision, _initiative_taken
+    from ling.kernel.work import boundaries
+
+    actor = settings.actor_id
+    try:
+        proposal = Proposal.model_validate(choice)
+    except ValidationError:
+        return
+    if not activity and proposal.kind not in {"sleep", "rest"}:
+        return
+    if not focus or emergency_stopped(settings) or baseline["mode"] != "awake":
+        return
+    key = work.digest([actor, source])
+    async with session_scope() as db:
+        await work.serialize(db, "initiative:" + source)
+        await work.serialize(db, actor)
+        if await _initiative_taken(db, actor, source) or not await _source(
+            db, actor, now, segment, activity
+        ):
+            return
+        if (
+            await boundaries.attention(db, actor, now) != focus
+            or (await solitude.config(db, settings)).revision != cfg.revision
+        ):
+            return
+        # A crashed call leaves an unresolved attempt. Never reroll its outcome.
+        db.add(IdempotencyKey(id=new_id("idem"), scope="life.initiative", key=key))
+        inputs = await living(db, settings, cfg, now, proposal.movement + proposal.region)
+        if inputs["generation"] != baseline["generation"]:
+            return
+    response = await _decision(
+        settings,
+        router,
+        SIMULATE,
+        {
+            "自己的模拟身体": inputs,
+            "尝试的动作": proposal.model_dump(),
+        },
+        profile="life.action",
+    )
+    try:
+        result = Result.model_validate(response)
+    except ValidationError:
+        result = Result(subject="self", recipient="self", outcome="unknown")
+    when = max(now, clock())
+    async with session_scope() as db:
+        await work.serialize(db, actor)
+        effective = await solitude.config(db, settings)
+        if (
+            effective.revision != cfg.revision
+            or effective.persona_id != cfg.persona_id
+            or emergency_stopped(settings)
+            or await boundaries.attention(db, actor, when) != focus
+            or not await _source(db, actor, when, segment, activity)
+        ):
+            return
+        await Body(db, actor, cfg.persona_id, cfg.life).record(
+            key=key,
+            now=when,
+            generation=inputs["generation"],
+            segment_id=segment,
+            activity_id=activity,
+            proposal=proposal,
+            result=result,
+        )
+
+
+async def bedtime(settings, router, *, segment, attempt=0, clock=utcnow):
+    from ling.kernel.independent_activity import _decision, _initiative_taken
+    from ling.kernel.work import boundaries
+
+    actor = settings.actor_id
+    source = "bed:" + work.digest([actor, segment, attempt])[:48]
+    now = clock()
+    if router is None or emergency_stopped(settings):
+        return
+    async with session_scope() as db:
+        if await _initiative_taken(db, actor, source):
+            return
+        sleep = (await boundary_view(db, actor_id=actor, now=now)).sleep
+        if not sleep or sleep.segment_id != segment:
+            return
+        cfg = await solitude.config(db, settings)
+        focus = await boundaries.attention(db, actor, now)
+        if not focus:
+            return
+        baseline = await living(db, settings, cfg, now)
+    choice = await _decision(
+        settings,
+        router,
+        "到了计划就寝时段。可以选 body 尝试入睡或小休，也可选 action=wait，minutes 为稍后再考虑的分钟数。"
+        "这里只能考虑 sleep、rest 或等待。" + OPTIONS,
+        {
+            "自己的模拟身体": baseline,
+            "时段剩余分钟": int((sleep.end_at - now).total_seconds() / 60),
+        },
+        profile="life.action",
+    )
+    if choice.get("action") == "wait":
+        minutes = choice.get("minutes", 15)
+        if type(minutes) is int and 1 <= minutes <= 480:
+            async with session_scope() as db:
+                await offer_bedtime(
+                    db, actor, sleep, now + timedelta(minutes=minutes), attempt=attempt + 1
+                )
+        return
+    await perform(
+        settings,
+        router,
+        segment=segment,
+        activity=None,
+        source=source,
+        now=now,
+        choice=choice,
+        cfg=cfg,
+        baseline=baseline,
+        focus=focus,
+        clock=clock,
+    )

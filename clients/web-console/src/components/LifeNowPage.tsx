@@ -29,6 +29,7 @@ import {
 import { ContinuityControls } from './ContinuityControls';
 import { ActivitySchedule } from './ActivitySchedule';
 import '../life-day.css';
+import { BodyPanel, useBody } from './BodyPanel';
 import { WorkDisclosure } from './WorkPanel';
 import { GoalDirections } from './GoalDirections';
 
@@ -326,6 +327,7 @@ export function LifeNowPage({ onBack, liveActivity, practiceOwner = false }: {
   const [error, setError] = useState<ExplainedError | null>(null);
   const [timelineFailed, setTimelineFailed] = useState(false);
   const [showRecords, setShowRecords] = useState(false);
+  const body = useBody(practiceOwner && tab === 'now');
 
   const openTab = (next: WorldTab) => {
     navigate(worldTabHref(next, href));
@@ -399,6 +401,7 @@ export function LifeNowPage({ onBack, liveActivity, practiceOwner = false }: {
         <LifeDay
           timeline={timeline}
           timelineFailed={timelineFailed}
+          rest={body.view}
           fallbackCurrent={activity?.current ?? null}
         />
 
@@ -430,6 +433,7 @@ export function LifeNowPage({ onBack, liveActivity, practiceOwner = false }: {
             </div>
           </details>
         ) : null}
+        {practiceOwner && <BodyPanel {...body} />}
         <LifeCalendarDisclosure />
         {practiceOwner && <WorkDisclosure syncVersion={syncVersion} />}
         <details

@@ -103,7 +103,6 @@ from ling.infra.models import (
     CoreMemoryRow,
     DayPlanRow,
     MemoryRow,
-    PresenceState,
     RelationshipState,
     SceneCommitRow,
     ScheduleIntentionRow,
@@ -2089,12 +2088,11 @@ async def _experience_summary(
     return [_short(str(item.summary), 120) for item in eligible]
 
 
-async def _presence_snapshot(session: AsyncSession, actor_id: str) -> dict[str, int] | None:
-    row = await session.get(PresenceState, actor_id)
-    if row is None:
-        return None
-    # 只读当前值：结算由 PresenceService 负责，这里不写任何状态。
-    return {"energy": int(row.energy), "satiety": int(row.satiety)}
+async def _presence_snapshot(session: AsyncSession, actor_id: str, now: datetime) -> dict[str, int]:
+    from ling.domains.presence.service import PresenceService
+    from ling.settings.service import published_life_policy
+
+    return await PresenceService(session, actor_id=actor_id, policy=await published_life_policy(session)).planning(now)
 
 
 async def _valid_places(session: AsyncSession, actor_id: str) -> list[dict[str, str]]:
@@ -3918,7 +3916,7 @@ async def ensure_day_plan(
         )
     ).as_dict()
     experiences = await _experience_summary(session, actor_id=actor_id, now=now)
-    presence = await _presence_snapshot(session, actor_id)
+    presence = await _presence_snapshot(session, actor_id, now)
     # 设计 §3A 的两块夜间输入：未来意向（短字段、每天 2 条/总 10 条）与记忆
     # （经历/核心记忆/关系/owner 授权摘要）。两块都在装配时压到 token 上限，
     # 过期清理由作业入口 `outline_work` 先做（零模型）。

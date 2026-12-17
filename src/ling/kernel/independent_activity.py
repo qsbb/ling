@@ -169,6 +169,7 @@ async def _decision(
         and data.get("上一步真实结果") is None and "已核对的设备副本" not in data
         and not data.get("续接活动") and allows_model_fallback(cfg, profile)
         and not (reflection_menu and reflection_menu.prior)
+        and not data.get("自己的模拟身体")
         and not data.get("长期方向") and not data.get("自己在做或做过的事")
     )
     if not definitions:
@@ -316,7 +317,12 @@ async def consider(
         if await _initiative_taken(session, settings.actor_id, source_activity_id):
             return
         from ling.domains.work import service as work
+        from ling.kernel import simulated_life
+        from ling.kernel.work import boundaries
 
+        focus = await boundaries.attention(session, settings.actor_id, now)
+        if not focus:
+            return
         clues = await own_clues(session, settings.actor_id)
         work_revision, work_policy = await work.policy(session, settings.actor_id)
         enabled = work_policy.enabled
@@ -338,6 +344,9 @@ async def consider(
             if local_workshop.writable(settings.data_dir, settings.actor_id):
                 clues["可用能力"].append("保存作品新版本")
         cfg = await solitude.config(session, settings)
+        baseline = await simulated_life.living(session, settings, cfg, now, title)
+        clues["自己的模拟身体"] = baseline
+        clues["当前状态"]["饱腹"] = baseline["satiety"]
         menu = await solitude.menu(session, settings, cfg, activity_id=activity.id, now=now)
         context = await _initiative_context(session, settings, cfg, work_revision, now) if enabled else None
         can_read = (router is not None and reflection_generation == menu.generation
@@ -349,7 +358,7 @@ async def consider(
             "想独处时回顾自己的生活、作品或一个问题，选 reflect，可用 question 写下想弄清的事。"
             "想重读一段相处、重新考虑自己的看法，选 reread。两种回想都不联系任何人。"
         )
-    actions = "act、rest、reflect 或 reread" if can_read else "act 或 rest"
+    actions = "act、rest、body、reflect 或 reread" if can_read else "act、rest 或 body"
     if enabled and context is not None:
         actions += "，也可选 work 或 direction"
     motive += f"只返回 JSON，action 取 {actions}，选 act 时用 goal 写下一个具体目的。"
@@ -365,10 +374,19 @@ async def consider(
         )
         if context and any(item["可继续"] for item in initiatives["自己在做或做过的事"]):
             motive += "也可选 resume_work，用 target 指定一件可继续的事的 id 优先做下一步，不必重复立项。"
+    motive += simulated_life.OPTIONS
     choice = await _decision(
         settings, router, motive, {"刚开始的时段": title, **clues},
         profile="life.action", timeout=MOTIVE_TIMEOUT_SECONDS, reflection_menu=menu,
     )
+    if choice.get("action") == "body":
+        await simulated_life.perform(settings, router, segment=segment.id, activity=source_activity_id,
+                                     source=source_activity_id, now=now, choice=choice, cfg=cfg,
+                                     baseline=baseline, focus=focus)
+        return
+    async with session_scope() as session:
+        if await boundaries.attention(session, settings.actor_id, now) != focus:
+            return
     if enabled and choice.get("action") in ("reflect", "reread"):
         async with session_scope() as session:
             if ((await work.policy(session, settings.actor_id))[0] != work_revision
@@ -405,6 +423,8 @@ async def consider(
             return
         await work.serialize(session, settings.actor_id)
         cfg = await solitude.config(session, settings)
+        if await boundaries.attention(session, settings.actor_id, now) != focus:
+            return
         if (menu.prior or action in {"work", "resume_work", "direction"}) and not await solitude.same_menu(
             session, settings, cfg, menu, writing=True,
         ):
@@ -532,6 +552,19 @@ async def step(
             return None
         return row
 
+    async def pause_for_rest(session, row, when, generation=None):
+        from ling.domains.activity.service import InvalidTransition
+        from ling.domains.presence.body import rest
+
+        state = await rest(session, settings.actor_id, when)
+        if state.occupied or (generation is not None and state.generation != generation):
+            try:
+                await continuity.move_work(session, row, now=when, due=state.until or when)
+            except InvalidTransition:
+                await continuity.move_work(session, row, now=when, cancel=True)
+            return None
+        return state.generation
+
     async def usable_source(session, row, now):
         intent = await session.get(IntentRow, row.intent_id)
         if not intent or (intent.explicit_deadline and intent.expires_at and intent.expires_at <= now):
@@ -550,6 +583,9 @@ async def step(
             await ActivityService(session, actor_id=settings.actor_id).transition(
                 row.id, "cancelled", checkpoint={**row.checkpoint, "outcome": reason}, now=now
             )
+            return
+        generation = await pause_for_rest(session, row, now)
+        if generation is None:
             return
         if not await continuity.review(session, settings, row, search_observation, now):
             return
@@ -651,6 +687,11 @@ async def step(
         )
     else:
         decision = await _decision(settings, router, prompt, context, profile="life.action")
+    async with session_scope() as session:
+        now = clock()
+        row = await load(session, lock=True)
+        if row is None or await pause_for_rest(session, row, now, generation) is None:
+            return
     execution = activity_search.execute(settings, router, row, revision, public, decision, clock)
     async with execution as public_result, session_scope() as session:
         if public_result is activity_search.DUPLICATE:
@@ -659,6 +700,8 @@ async def step(
         await desktop.lock_device(session, settings.actor_id)
         row = await load(session, lock=True)
         if row is None:
+            return
+        if public_result is None and await pause_for_rest(session, row, now, generation) is None:
             return
         svc = ActivityService(session, actor_id=settings.actor_id)
         if not await continuity.review(session, settings, row, search_observation, now):

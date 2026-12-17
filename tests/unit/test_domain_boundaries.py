@@ -151,8 +151,17 @@ ALLOWED: dict[tuple[str, str], str] = {
         "Self-motivated intents verify a memory through its public active-source and retention rules; "
         "the intent domain never writes another domain’s memory."
     ),
+    ("proactive/service.py", "ling.domains.presence.service"): (
+        "普通主动联系经 resting_now 复核实际休息，不读取任何私人体感或日程原文。"
+    ),
+    ("agenda/timeline.py", "ling.domains.presence.service"): (
+        "日程只通过 PresenceService.planning 获取当时适用的模拟状态。"
+    ),
+    ("dream/service.py", "ling.domains.presence.service"): (
+        "梦境素材通过 PresenceService.planning 读取醒来时可用的状态，不写入身体结果。"
+    ),
     ("agenda/replan.py", "ling.domains.presence.service"): (
-        "重排只经 PresenceService.snapshot 在提议时刻读取状态，不复制结算规则。"
+        "重排只经 PresenceService.planning 在提议时刻读取状态，不复制结算规则。"
     ),
     ("agenda/service.py", "ling.domains.world.service"): (
         "日程通过世界域公开接口读取天气和角色弧线，并委托世界域写入日记。"

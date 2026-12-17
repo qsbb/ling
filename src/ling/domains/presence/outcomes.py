@@ -1,0 +1,71 @@
+"""Private simulation contracts. Neither a proposal nor a world response is a real-world fact."""
+
+from __future__ import annotations
+
+from typing import Literal
+
+from pydantic import BaseModel, ConfigDict, Field, model_validator
+
+
+class Strict(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True, str_strip_whitespace=True)
+
+
+class BodyProfile(Strict):
+    traits: str = Field(default="", max_length=600)
+    food: bool = True
+    water: bool = True
+    voice: bool = True
+
+
+class Proposal(Strict):
+    action: Literal["body"]
+    kind: Literal["eat", "drink", "sleep", "rest", "voice", "practice", "prepare", "notice"]
+    movement: str = Field(min_length=1, max_length=72)
+    region: str = Field(default="", max_length=32)
+    method: str = Field(default="", max_length=64)
+    minutes: int = Field(default=15, ge=1, le=960)
+    meal: Literal["breakfast", "lunch", "dinner", "snack", "meal"] = "meal"
+    resume: str = Field(default="", max_length=64)
+
+    @model_validator(mode="after")
+    def validate_action(self) -> Proposal:
+        if self.kind == "practice" and not self.region:
+            raise ValueError("局部练习需要说明作用部位")
+        if self.resume and self.kind not in {"drink", "eat"}:
+            raise ValueError("只可继续未用完的同一份")
+        return self
+
+
+class Result(Strict):
+    subject: Literal["self", "other"]
+    recipient: Literal["self", "other"]
+    outcome: Literal["done", "partial", "blocked", "unknown"]
+    # Fraction of the original portion actually consumed on THIS attempt.
+    portion: int = Field(default=0, ge=0, le=100)
+    sensation: str = Field(default="", max_length=100)
+    condition: str = Field(default="", max_length=72)
+    delay_minutes: int = Field(default=0, ge=0, le=10080)
+    lasts_minutes: int = Field(default=60, ge=1, le=43200)
+    interpretation: str = Field(default="", max_length=100)
+
+
+OPTIONS = (
+    "rest 只表示略过机会。想在模拟生活中亲自做一个动作，可选 action=body，"
+    "kind 选 prepare（仅准备）、eat、drink、rest（实际小休）、sleep（尝试入睡）、"
+    "voice（实际用嗓）、practice（局部动作）或 notice（留意自己的感受）。"
+    "movement 写具体动作，region 写部位和侧别（practice 必填），method 写尝试方法。"
+    "休息可填 minutes，进食可填 meal（breakfast/lunch/dinner/snack/meal），"
+    "继续吃喝同一份可填 resume 为列出的原编号。不要预填结果。"
+)
+SIMULATE = (
+    "仅模拟虚构世界里这一次动作实际发生的第一段，按身体设定、可用条件和动作核对。"
+    "不能把意愿当作完成，不能添加他人经历、诊断、现实操作、权限、聊天或台词。"
+    "返回单个 JSON，subject 为实际行动者 self/other，recipient 为实际承受者 self/other，"
+    "outcome 选 done、partial、blocked 或 unknown。只有实际吃喝才填 portion，"
+    "表示这次新消耗的整份百分比整数，不能超过剩余。准备、给别人、没有入口均为零。"
+    "仅实际睡着或开始小休才给相应 done。可以无异常。"
+    "可选 sensation 写局部感受，condition 写下次何种动作才会显露（填动作原名），"
+    "delay_minutes 写延迟，lasts_minutes 写观察有效期。"
+    "仅当下已察觉才可用 interpretation 写暂时的理解，不把推测当病因。"
+)

@@ -118,6 +118,7 @@ interface LifeDayProps {
   fallbackCurrent?: ActivityResponse['current'] | null;
   /** 判断"此刻"的参照时刻（测试可钉住）。 */
   now?: Date;
+  rest?: import('./BodyPanel').BodyView | null;
 }
 
 /**
@@ -127,14 +128,15 @@ interface LifeDayProps {
  * 以前这一块自己按 `state === 'completed'` 另筛了一遍「今天留下的片段」，
  * 与时间线里那两处的口径都不一样——同一件事在页面上有三种说法。
  */
-export function LifeDay({ timeline, timelineFailed = false, fallbackCurrent, now }: LifeDayProps) {
+export function LifeDay({ timeline, timelineFailed = false, fallbackCurrent, rest, now }: LifeDayProps) {
   // 到期时刻跟着数据走：时间线里所有情景的有效期 + 兜底来源的那个。
   const at = useSceneClock(
     now,
     // 兜底来源（`/v1/activity` 的 current）不带有效期字段，所以没有可挂的到期时刻：
     // 那条路径上的"正在做"本来就不主张自己还在有效期内。
-    timeline?.facts.map((fact) => fact.scene_valid_until) ?? [],
+    [...(timeline?.facts.map((fact) => fact.scene_valid_until) ?? []), rest?.until],
   );
+  const actualRest = rest?.until && rest.mode !== 'awake' && Date.parse(rest.until) > at.valueOf() ? rest : null;
   const merged = timeline ? mergeDayTimeline(timeline) : null;
   const scene = timeline ? currentScene(timeline.facts, at) : null;
   /*
@@ -158,11 +160,20 @@ export function LifeDay({ timeline, timelineFailed = false, fallbackCurrent, now
       <section
         className={`life-hero ${headlineKind ? 'life-hero--active' : ''}`}
         data-testid="life-presence"
-        data-activity={headlineKind ? 'running' : 'unknown'}
+        data-activity={actualRest ? actualRest.mode : headlineKind ? 'running' : 'unknown'}
       >
         <div className="life-hero__copy">
           <div className="life-hero__eyebrow"><span className="life-hero__dot" />此刻的她</div>
-          {headlineKind ? (
+          {actualRest ? (
+            <>
+              <h2 data-testid="life-now-headline">{actualRest.mode === 'sleep' ? '正在睡觉' : '正在小休'}</h2>
+              <div className="life-hero__meta" data-testid="life-now-basis">
+                <span>模拟生活</span>
+                {actualRest.since && <span>{formatInZone(actualRest.since, timeline?.display_timezone ?? browserTimeZone())} 起</span>}
+                {actualRest.until && <span>预计到 {formatInZone(actualRest.until, timeline?.display_timezone ?? browserTimeZone())}</span>}
+              </div>
+            </>
+          ) : headlineKind ? (
             <>
               <h2 data-testid="life-now-headline">
                 {headlineName === '活动记录' ? '有活动进行中' : `正在${headlineName}`}
@@ -190,7 +201,7 @@ export function LifeDay({ timeline, timelineFailed = false, fallbackCurrent, now
             </h2>
           )}
         </div>
-        <LifeIllustration active={Boolean(headlineKind)} />
+        <LifeIllustration active={Boolean(headlineKind && !actualRest)} />
       </section>
 
       {timeline && next ? (

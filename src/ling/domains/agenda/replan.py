@@ -543,13 +543,13 @@ async def _running_activity(
     ).scalar_one_or_none()
 
 
-async def _presence(session: AsyncSession, *, actor_id: str, now: datetime) -> tuple[int, int]:
+async def _presence(session: AsyncSession, *, actor_id: str, now: datetime) -> tuple[int, int | None]:
     from ling.domains.presence.service import PresenceService
     from ling.settings.service import published_life_policy
 
     service = PresenceService(session, actor_id=actor_id, policy=await published_life_policy(session))
-    view = await service.snapshot(now=now)
-    return view.energy, view.satiety
+    values = await service.planning(now)
+    return values["energy"], values.get("satiety")
 
 
 async def _immovable_starts(
@@ -1153,7 +1153,7 @@ def build_replan_prompt(
     verdict: GateVerdict,
     now: datetime,
     timezone: str,
-    presence: tuple[int, int] | None,
+    presence: tuple[int, int | None] | None,
     valid_places: list[dict[str, str]] | None = None,
 ) -> str:
     """拼一次局部重排的 prompt（**有界**，不整段转发聊天原文）。
@@ -1176,7 +1176,8 @@ def build_replan_prompt(
         "（到下一个不可移动的安排为止）",
     ]
     if presence is not None:
-        lines.append(f"- 你的状态：精力 {presence[0]}/100，饱腹 {presence[1]}/100")
+        appetite = f"，饱腹 {presence[1]}/100" if presence[1] is not None else ""
+        lines.append(f"- 你的状态：精力 {presence[0]}/100{appetite}")
         lines.append("结合自己的需要、具体活动、是否需要出门及可用时间权衡。接受、调整或婉拒都可以。")
     lines.append("")
     lines.append("## 可改范围内现在的安排（可以换掉）")

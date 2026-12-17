@@ -1449,6 +1449,24 @@ class ActorState(Base):
     )
 
 
+class BodyEpisode(Base):
+    """A private attempt and one resulting observation in the role's simulated world."""
+
+    __tablename__ = "body_episodes"
+    __table_args__ = (Index("ix_body_actor_time", "actor_id", "occurred_at"),)
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    actor_id: Mapped[str] = mapped_column(String(64))
+    persona_id: Mapped[str] = mapped_column(String(64))
+    segment_id: Mapped[str] = mapped_column(String(64))
+    activity_id: Mapped[str | None] = mapped_column(String(64))
+    occurred_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    proposal: Mapped[dict] = mapped_column(JSONB)
+    result: Mapped[dict] = mapped_column(JSONB)
+    invalidated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
 class PresenceState(Base, TimestampMixin):
     """角色此刻的"生活状态"（精力、社交负担）。
 
