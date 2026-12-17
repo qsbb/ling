@@ -6,7 +6,8 @@ import sys
 
 from sqlalchemy import select
 
-from ling.domains.work.service import attempts, erase, interrupt, record, update_progress
+from ling.domains.work.jobs import retire
+from ling.domains.work.service import attempts, erase, record, update_progress
 from ling.infra.models import WorkPolicy, WorkRow
 
 
@@ -38,7 +39,7 @@ async def quarantine(db, markers):
         w.wake_at = None
         update_progress(w, external_blocked=True)
         for a in await attempts(db, w):
-            interrupt(a)
+            await retire(db, w, a)
             if a.state == "stopping":
                 a.state = "unknown"
             if a.runner not in {"delivery", "self"}:

@@ -2,7 +2,7 @@
 
 from ling.domains.activity.service import ActivityService
 from ling.domains.memory.self_timeline import SelfTimelineService
-from ling.domains.work.service import digest, update_progress
+from ling.domains.work.service import digest, record, update_progress
 
 
 async def experience(db, w, a, now, label, ev):
@@ -19,7 +19,7 @@ async def experience(db, w, a, now, label, ev):
         item.activity_id,
         receipt_ref=a.id,
         at=now,
-        foreground=True,
+        foreground=not a.package.get("domain"),
         last_operation=label,
     )
     await activity.transition(item.activity_id, "completed", completion_evidence=label, now=now)
@@ -35,3 +35,25 @@ def observe(w, obs, *, progress=True, basis=None):
     if stalled >= 2:
         w.state = "review"
         w.wake_at = None
+
+
+async def received(db, w, a, now, state, receipt=None):
+    """Record one actual tool result even if control reached us before the next poll."""
+    a.state = state
+    p = a.package
+    a.receipt = {
+        "call": a.id,
+        "tool": p["tool"],
+        "outcome": state,
+        "refs": p["refs"],
+        **(receipt or {}),
+    }
+    kind = "tool_blocked" if state in {"denied", "budget"} else "tool_result"
+    ev = record(db, w, kind, {"target": a.id, "state": state, "digest": digest(a.receipt)})
+    if state == "succeeded":
+        label = {
+            "desktop.write": "已通过记事本回读核对写入内容",
+            "clock.now": "已查阅时间",
+            "work.inspect": "已核对稿件",
+        }.get(p["tool"], "已收到外部工具的查询结果")
+        await experience(db, w, a, now, label, ev)

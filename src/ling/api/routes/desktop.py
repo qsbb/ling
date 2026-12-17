@@ -41,6 +41,7 @@ from ling.domains.memory.self_timeline import SelfTimelineService
 from ling.infra.models import ActivityRow, DesktopDeviceRow, DesktopTaskRow, utcnow
 from ling.infra.security import hash_token, new_token
 from ling.kernel.activity_continuity import may_claim_desktop
+from ling.kernel.work.domain_tools import valid_job
 
 router = APIRouter(prefix="/desktop", tags=["desktop"])
 LEASE_SECONDS = 20
@@ -309,7 +310,9 @@ async def poll_desktop(
     from connectors.desktop.qq_actions import busy as qq_input_busy
 
     assignment = None
-    if task is not None and not body.ready:
+    if task is not None and task.source == "work" and not await valid_job(session, settings, task.id, now):
+        tasks.finish(task, "cancelled" if task.state == "queued" else "interrupted", "authorization_revoked", now)
+    elif task is not None and not body.ready:
         tasks.finish(task, "interrupted", "desktop_unavailable", now)
         await _record_activity_step(session, task, now)
         device.paused = True
@@ -348,6 +351,10 @@ async def report_desktop(
         await session.commit()
         return DesktopReportResult(accepted=False)
 
+    if task.source == "work" and not await valid_job(session, settings, task.id, now):
+        tasks.finish(task, "interrupted", "authorization_revoked", now)
+        await session.commit()
+        return DesktopReportResult(accepted=False)
     device.last_seen_at = now
     if body.step == "aborted":
         if body.reason in INTERRUPTIONS:

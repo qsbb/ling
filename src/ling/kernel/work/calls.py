@@ -9,6 +9,7 @@ from jsonschema import Draft202012Validator
 from sqlalchemy import select
 
 from ling.capabilities.tools import ToolRisk, ToolSpec, build_default_registry
+from ling.domains.work.observations import observe, received
 from ling.domains.work.service import (
     artifact,
     current,
@@ -22,8 +23,7 @@ from ling.domains.work.service import (
 from ling.infra.db import session_scope
 from ling.infra.models import WorkAttempt, WorkRow, utcnow
 from ling.infra.security import new_id
-from ling.kernel.work import boundaries, remote_tools
-from ling.kernel.work.observations import experience, observe
+from ling.kernel.work import boundaries, domain_tools, remote_tools
 from ling.ports.tool_ids import CLOCK_NOW_TOOL_ID
 from ling.settings.service import published_dialogue_policy
 
@@ -88,6 +88,8 @@ async def menu(db, w, settings):
         for spec in registry().list_model_tools()
         if spec.tool_id in selected
     ]
+    if assigned := await domain_tools.offer(db, w):
+        local.append(assigned)
     return local + [offer.card for offer in await remote_tools.offers(db, w, settings)]
 
 
@@ -104,7 +106,11 @@ async def material(db, w, refs):
 async def prepare(db, w, a, d, now, offered):
     item = next((x for x in offered if x["id"] == d.tool), None)
     ensure(item and Draft202012Validator(item["schema"]).is_valid(d.args), "工具或参数不可用")
-    refs = [d.args[k] for k in ("ref", "compare") if k in d.args] if d.tool == INSPECT else []
+    refs = (
+        [d.args[k] for k in ("ref", "compare") if k in d.args]
+        if d.tool in {INSPECT, domain_tools.WRITE}
+        else []
+    )
     ensure(all(type(ref) is int for ref in refs), "稿号必须是整数")
     drafts = await material(db, w, refs)
     ensure(drafts is not None, "稿件不可用")
@@ -130,8 +136,12 @@ async def prepare(db, w, a, d, now, offered):
         },
     )
     if item.get("approval"):
-        effect = await remote_tools.propose(db, w, item, d.args)
-        call.package = {**call.package, "effect": effect, "request": remote_tools.signature(call)}
+        if item["kind"] == "desktop":
+            await domain_tools.prepare(db, w, call, item, drafts)
+        else:
+            effect = await remote_tools.propose(db, w, item, d.args)
+            call.package = {**call.package, "effect": effect}
+        call.package = {**call.package, "request": remote_tools.signature(call)}
         call.state = "approval"
     db.add(call)
     w.state = "tool"
@@ -170,7 +180,10 @@ async def available(db, w, a, settings, now):
     if p.get("effect"):
         if a.state != "approval" and p.get("approved") != remote_tools.signature(a):
             return None
-        return await remote_tools.binding(db, w, a, settings)
+        if not p.get("domain"):
+            return await remote_tools.binding(db, w, a, settings)
+        if p["request"] != remote_tools.signature(a):
+            return None
     drafts = await material(db, w, p["refs"])
     return drafts if drafts is not None and digest(drafts) == p["input_digest"] else None
 
@@ -179,8 +192,10 @@ async def proposal(db, w, a, settings, now):
     if a.state != "approval":
         return None
     offer = await available(db, w, a, settings, now)
-    if not offer:
+    if offer is None:
         return None
+    if a.package.get("domain"):
+        return await domain_tools.proposal(db, w, a, offer)
     return {
         "kind": offer.card["kind"],
         "name": offer.name,
@@ -192,7 +207,11 @@ async def proposal(db, w, a, settings, now):
 async def visible(db, w, a, settings):
     if a.revision != w.revision or not a.receipt or a.package.get("superseded"):
         return {}
-    if a.package.get("effect") and not await remote_tools.binding(db, w, a, settings):
+    if (
+        a.package.get("effect")
+        and not a.package.get("domain")
+        and not await remote_tools.binding(db, w, a, settings)
+    ):
         return {}
     keys = a.package.get("refs", [])
     drafts = await material(db, w, keys)
@@ -250,13 +269,6 @@ async def settle(db, w, a, now, state, receipt=None):
         w.state = "expired"
         w.wake_at = None
     p = a.package
-    a.receipt = {
-        "call": a.id,
-        "tool": p["tool"],
-        "outcome": state,
-        "refs": p["refs"],
-        **(receipt or {}),
-    }
     if w.state == "ready":
         observe(
             w,
@@ -264,17 +276,7 @@ async def settle(db, w, a, now, state, receipt=None):
             progress=state == "succeeded",
             basis=[p["tool"], p["args"], p["input_digest"]],
         )
-    kind = "tool_blocked" if state in {"denied", "budget"} else "tool_result"
-    ev = record(db, w, kind, {"target": a.id, "state": state, "digest": digest(a.receipt)})
-    if state == "succeeded":
-        label = (
-            "已收到外部工具的查询结果"
-            if p.get("effect")
-            else "已核对稿件"
-            if p["tool"] == INSPECT
-            else "已查阅时间"
-        )
-        await experience(db, w, a, now, label, ev)
+    await received(db, w, a, now, state, receipt)
 
 
 async def busy(db, actor, now):
@@ -316,11 +318,11 @@ async def reserve(settings, now):
                     WorkAttempt.runner == "tool",
                     (WorkAttempt.state == "prepared")
                     | (
-                        (WorkAttempt.state == "approval")
+                        (WorkAttempt.state.in_(("approval", "waiting_job")))
                         & ((WorkRow.wake_at <= now) | (WorkRow.deadline <= now))
                     )
                     | (
-                        WorkAttempt.state.in_(("active", "stopping", "approval"))
+                        WorkAttempt.state.in_(("active", "stopping", "approval", "waiting_job"))
                         & (WorkAttempt.expires_at <= now)
                     ),
                 )
@@ -337,6 +339,9 @@ async def reserve(settings, now):
             await settle(db, w, a, now, lost)
             return a, None
         drafts = await available(db, w, a, settings, now)
+        if a.state == "waiting_job":
+            finished = await domain_tools.collect(db, w, a, now, permitted=drafts is not None)
+            return (a, None) if finished else None
         if drafts is None or w.spent >= w.budget:
             await settle(db, w, a, now, "denied" if drafts is None else "budget")
             return a, None
@@ -348,6 +353,10 @@ async def reserve(settings, now):
             return None
         if focus != a.package["focus"]:
             await settle(db, w, a, now, "denied")
+            return a, None
+        if a.package.get("domain"):
+            if not await domain_tools.enqueue(db, w, a, drafts, now):
+                await settle(db, w, a, now, "denied")
             return a, None
         w.spent += 1
         a.state = "active"

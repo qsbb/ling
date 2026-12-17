@@ -111,3 +111,36 @@ async def queue_granted_write(
     grant.decision = "queued"
     grant.task_id = grant.request_id
     store_grant(device, grant)
+
+
+async def queue_work_write(
+    session: AsyncSession, device: DesktopDeviceRow, *, task_id: str, text: str,
+    now: datetime, until: datetime,
+) -> bool:
+    """The caller holds the pairing lock. Never displace a manual or life task."""
+    if (not device.token_hash or device.paused or not ready(device, now) or until <= now
+            or await session.scalar(select(DesktopTaskRow.id).where(
+                DesktopTaskRow.actor_id == device.actor_id, DesktopTaskRow.state.in_(ACTIVE)
+            ).limit(1))):
+        return False
+    session.add(DesktopTaskRow(
+        id=task_id, actor_id=device.actor_id, text=text, state="queued", created_at=now,
+        expires_at=min(until, now + QUEUE_TTL), source="work", authorized_until=until,
+    ))
+    return True
+
+
+async def work_task(
+    session: AsyncSession, actor: str, task_id: str, now: datetime, *, cancel: bool = False,
+) -> DesktopTaskRow | None:
+    device = await lock_device(session, actor)
+    task = await session.get(DesktopTaskRow, (actor, task_id), populate_existing=True)
+    if not task or task.source != "work":
+        return None
+    if task.state in ACTIVE:
+        if cancel or not device or device.paused:
+            finish(task, "cancelled" if task.state == "queued" else "interrupted",
+                   "authorization_revoked", now)
+        else:
+            await active_task(session, device, now)
+    return task

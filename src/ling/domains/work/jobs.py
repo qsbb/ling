@@ -102,4 +102,61 @@ async def menu(db, actor, subject):
                         at=row.requested_at if media else row.created_at,
                     )
                 )
+    from ling.domains.work.service import policy
+
+    _, opt = await policy(db, actor)
+    if opt.enabled and "desktop" in opt.background_tools:
+        device = await db.get(DesktopDeviceRow, actor)
+        if pairing(device):
+            options.append(
+                dict(
+                    ref="notepad:paired",
+                    name=device.name,
+                    state="available",
+                    at=device.last_seen_at,
+                    window_id=None,
+                )
+            )
     return options
+
+
+def pairing(device):
+    if not device or device.paused or not device.token_hash:
+        return None
+    return digest([device.actor_id, device.token_hash, device.name])
+
+
+async def select_input(db, actor, subject, window, ref, allowed):
+    if ref == "notepad:paired" and "desktop" in allowed:
+        return pairing(await db.get(DesktopDeviceRow, actor))
+    return None
+
+
+def verified(task):
+    return (
+        task
+        and task.state == "succeeded"
+        and task.step == "verified"
+        and task.finished_at is not None
+    )
+
+
+async def retire(db, w, a, *, forget=False):
+    """Stop only jobs created by this work. An independently linked job remains independent."""
+    from ling.domains.desktop import service as desktop
+    from ling.domains.work.service import interrupt
+
+    if a.package.get("domain") == "desktop" and (a.state == "waiting_job" or forget):
+        task = await desktop.work_task(db, w.actor_id, a.id, utcnow(), cancel=True)
+        if a.state == "waiting_job":
+            if not forget and verified(task):
+                from ling.domains.work.observations import received
+                from ling.domains.work.service import update_progress
+
+                await received(db, w, a, task.finished_at, "succeeded", {"verified": True})
+                update_progress(w, observation={"tool_attempt": a.id})
+            else:
+                a.state = "unknown" if not task or task.started_at else "cancelled"
+        if task and forget:
+            task.text = ""
+    interrupt(a)

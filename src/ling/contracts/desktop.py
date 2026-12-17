@@ -104,7 +104,7 @@ class DesktopTask(DesktopModel):
     created_at: datetime
     started_at: datetime | None
     finished_at: datetime | None
-    source: Literal["manual", "life"] = "manual"
+    source: Literal["manual", "life", "work"] = "manual"
     source_segment_id: str | None = None
 
 

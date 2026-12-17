@@ -23,7 +23,7 @@ from ling.infra.security import new_id
 from .contracts import Command, Options, Request
 
 TERMINAL = {"cancelled", "completed", "forgotten"}
-RUNNING = {"prepared", "active", "approval"}
+RUNNING = {"prepared", "active", "approval", "waiting_job"}
 UNKNOWN = {"unknown", "stopping", "stop_unconfirmed"}
 
 
@@ -188,14 +188,16 @@ async def refresh_sources(db, w, now):
         "delivered",
     }:
         return False
+    from ling.domains.work.jobs import retire
+
     for a in await attempts(db, w):
-        interrupt(a)
+        await retire(db, w, a)
         if a.runner not in {"delivery", "self"}:
             # Keep the identity of unresolved effects, never their old material.
             a.package = {
                 k: v
                 for k, v in a.package.items()
-                if k in {"step", "base", "task_digest", "effect", "sent"}
+                if k in {"step", "base", "task_digest", "effect", "sent", "domain"}
             }
             a.receipt = {
                 k: v for k, v in a.receipt.items() if k in {"session", "turn", "native", "tokens"}
@@ -282,9 +284,16 @@ async def create(
         from ling.domains.work import jobs
 
         ensure(subject and not message and not segment and not req.interval_days, "仅限一次性关联")
-        job = await jobs.read(db, actor, subject, req.window_id, req.job)
-        ensure(job, "作业不可用")
-        source.update(job=req.job, grant=job[0])
+        if req.job.startswith("notepad:"):
+            grant = await jobs.select_input(
+                db, actor, subject, req.window_id, req.job, opt.background_tools
+            )
+            ensure(grant, "选定的操作不可用")
+            source.update(input_job=req.job, input_grant=grant)
+        else:
+            job = await jobs.read(db, actor, subject, req.window_id, req.job)
+            ensure(job, "作业不可用")
+            source.update(job=req.job, grant=job[0])
     w = WorkRow(
         id=new_id("work"),
         actor_id=actor,
@@ -422,8 +431,10 @@ def reconsider(w, dispatches, now):
 
 
 async def erase(db, w):
+    from ling.domains.work.jobs import retire
+
     for a in await attempts(db, w):
-        interrupt(a)
+        await retire(db, w, a, forget=True)
         a.package = {}
         a.receipt = {}
     w.epoch += 1
@@ -576,6 +587,8 @@ async def control(
                 **w.source,
                 "messages": {**w.source["messages"], message.id: digest(message.text)},
             }
+    from ling.domains.work.jobs import retire
+
     dispatches = await attempts(db, w)
     target = next((a for a in dispatches if a.id == c.target), None)
     if act == "refresh":
@@ -595,7 +608,7 @@ async def control(
             and w.state == "tool"
             and w.progress.get("tool_attempt") == target.id
         )
-        interrupt(target)
+        await retire(db, w, target)
         w.state = "ready"
         w.wake_at = now
         update_progress(w, observation={"tool": target.package["tool"], "outcome": target.state})
@@ -666,7 +679,7 @@ async def control(
     elif act == "withdraw":
         for a in dispatches:
             if a.runner == "tool" and a.package.get("effect"):
-                interrupt(a)
+                await retire(db, w, a)
                 if w.state == "tool" and w.progress.get("tool_attempt") == a.id:
                     w.state = "ready"
                     w.wake_at = now
@@ -690,6 +703,8 @@ async def control(
                 )
                 and w.delivery["state"] not in {"sending", "unknown", "sent"}
             )
+        for a in dispatches:
+            await retire(db, w, a)
         if act == "revise":
             ensure(c.text and (not c.due or c.due > now))
             ensure(w.delivery["state"] not in {"unknown", "sending", "sent", "delivered"})
@@ -701,8 +716,6 @@ async def control(
             w.deadline = c.due or w.deadline
         if act == "answer":
             update_progress(w, answer=c.text, question_id=None, question=None)
-        for a in dispatches:
-            interrupt(a)
         w.epoch += 1
         w.state = {"pause": "paused", "cancel": "cancelled"}.get(act, "ready")
         if act == "resume" and w.progress.get("question_id"):

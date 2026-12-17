@@ -135,7 +135,17 @@ def from_request(w, args, schema):
 def signature(a):
     p = a.package
     return digest(
-        [a.id, a.work_id, a.revision, a.epoch, p["definition"], p["tool"], p["args"], p["permit"]]
+        [
+            a.id,
+            a.work_id,
+            a.revision,
+            a.epoch,
+            p["definition"],
+            p["input_digest"],
+            p["tool"],
+            p["args"],
+            p["permit"],
+        ]
     )
 
 

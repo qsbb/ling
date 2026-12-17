@@ -12,6 +12,7 @@ from sqlalchemy import select
 from ling.domains.presence.service import PresenceService
 from ling.domains.work import jobs, plan
 from ling.domains.work.contracts import Decision
+from ling.domains.work.observations import experience, observe
 from ling.domains.work.service import (
     Conflict,
     artifact,
@@ -34,7 +35,6 @@ from ling.kernel.behavior import request_behavior
 from ling.kernel.private_practice import emergency_stopped
 from ling.kernel.solitude import config
 from ling.kernel.work import boundaries, calls, children, delivery
-from ling.kernel.work.observations import experience, observe
 from ling.settings.service import published_life_policy
 
 logger = logging.getLogger(__name__)
