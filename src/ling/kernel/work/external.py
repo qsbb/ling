@@ -6,7 +6,7 @@ from contextlib import suppress
 from ling.capabilities import agent_runners
 from ling.domains.awareness.service import AwarenessService
 from ling.domains.work import plan
-from ling.domains.work.reviews import original_report, review_current
+from ling.domains.work.reviews import exchanges_current, original_report, review_current
 from ling.domains.work.service import artifact, current, digest, policy, record
 from ling.infra.db import session_scope
 from ling.infra.models import Window, WorkAttempt, WorkRow, utcnow
@@ -53,7 +53,10 @@ async def ticket(db, w, name):
 async def authorized(db, w, a):
     if a.state == "accepted":
         return await review_current(db, w, a)
-    if a.state in {"returned", "question", "rejected"} and not await original_report(db, w, a):
+    if a.state in {"returned", "question", "rejected"}:
+        if not await original_report(db, w, a):
+            return False
+    elif not await exchanges_current(db, w, a):
         return False
     if w.revision != a.revision or w.epoch != a.epoch or not plan.matches(w, a):
         return False

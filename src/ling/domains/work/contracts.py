@@ -143,6 +143,8 @@ class Decision(Strict):
         "dismiss",
         "review",
         "reply",
+        "follow_up",
+        "read_report",
         "switch",
     ]
     note: str = Field(default="", max_length=800)

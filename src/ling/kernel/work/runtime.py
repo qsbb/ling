@@ -53,7 +53,7 @@ stop 放下私人想法，委托则留待协商。可用 note 留简短进度。
 可直接做，或选 plan 用 steps 给出完整新计划，每项 name 是英文短标识，task 描述任务，requires 是必需前置名称列表，any_of 是至少一项，optional 是参考，required=false 表示非必做。
 需要重定计划时先用 plan 重新判断完整步骤；不需要分步可给空列表。有计划时 write 指定 step 才能完成该项，submit 在所有必做项已核对后收尾。search 用 text 查共享资料和本人允许事项使用的世界书条目。origin=owner 的资料限本人的这项用途，user_statement 仅为本人提供的内容，不代表外部核实。可用 switch 和 target 先做同范围另一件事。有关联方向可 wait，condition=goal_changed。刚 search 后可用 wait 配 condition=knowledge_changed 等同一查询的可用资料变化（也可等待从无到有），变化后自行决定是否重新查阅。这两种等待可加 until 设上限。
 有可用助手时可选 delegate，runner 选一位，text 只写分配给它的任务，ref 指给它的稿件，step 指计划节点。可继续委派独立事项或 wait 配 condition=children。
-reply 用 target 和 text 回答内部助手，dismiss 用 target 取消。review 用 target、accept 和 note 明确核对或退回。报告不能替代成品。"""
+reply 用 target 和 text 回答内部助手的提问。对待核对的内部报告可用 follow_up 向原助手追问，填 target 和 text。两者都只限原任务，可继续对话为真时才能使用。read_report 用 target 再读一份可回读的已采纳报告。dismiss 用 target 取消。review 用 target、accept 和 note 明确核对或退回。报告不能替代成品。"""
 
 
 async def snapshot(db, w, now, settings):
@@ -112,7 +112,7 @@ async def snapshot(db, w, now, settings):
         "动作": (["invoke"] if tools else [])
         + (["read_tool"] if any(x["readable"] for x in history) else [])
         + (["delegate"] if agents else [])
-        + (["reply", "review", "dismiss"] if assignments else [])
+        + children.actions(assignments)
         + (["switch"] if candidates else [])
         + ["search", "plan", "read", "write", "check", "submit", "ask", "wait", "stop"],
     }
@@ -258,12 +258,21 @@ async def claim(settings, now):
 
 async def apply(db, w, a, d, now, view):
     p = w.progress
-    if d.action in {"delegate", "reply", "review", "dismiss"} or (
+    if d.action in {"reply", "review", "follow_up"}:
+        ensure(
+            any(item["id"] == d.target and "digest" in item for item in view["委派"]),
+            "请先读到助手本次回报",
+        )
+    if d.action in {"delegate", "reply", "review", "follow_up", "dismiss"} or (
         d.action == "wait" and d.condition == "children"
     ):
         await children.manage(db, w, d, now, permit=a.package["permit"])
     elif d.action == "invoke":
         await calls.prepare(db, w, a, d, now, view["可用工具"])
+    elif d.action == "read_report":
+        ensure(any(x["id"] == d.target and x.get("可回读") for x in view["委派"]))
+        observe(w, {"report_id": d.target})
+        record(db, w, "read_report", {"target": d.target})
     elif d.action == "read_tool":
         ensure(
             any(x["readable"] and x["id"] == d.target for x in view["调用记录"]),

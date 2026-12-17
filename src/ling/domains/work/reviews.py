@@ -10,6 +10,57 @@ def review_basis(a):
     return digest([a.work_id, a.id, a.runner, a.revision, a.package, a.receipt])
 
 
+def exchange_basis(a, history):
+    from ling.domains.work.service import digest
+
+    p = a.package
+    return digest(
+        [a.work_id, a.id, a.revision, p.get("task"), p.get("ref"), p.get("base"), history]
+    )
+
+
+async def exchanges_current(db, w, a):
+    """Every assistant response and parent turn must still match the conversation."""
+    from ling.domains.work.service import digest
+
+    p = a.package
+    if "exchanges" not in p and "exchange_event" not in p:
+        return True
+    history = p.get("exchanges")
+    if a.runner != "internal" or not history or not isinstance(history, list):
+        return False
+    previous = None
+    for index, pair in enumerate(history):
+        if not isinstance(pair, dict) or pair.get("kind") not in ("reply", "follow_up"):
+            return False
+        reply_to, seq = pair.get("reply_to"), pair.get("seq")
+        if (
+            type(reply_to) is not int
+            or type(seq) is not int
+            or not (previous or 0) < reply_to < seq
+        ):
+            return False
+        answer = await db.get(WorkEvent, (w.id, reply_to))
+        instruction = await db.get(WorkEvent, (w.id, seq))
+        if (
+            not answer
+            or answer.kind != "child"
+            or answer.revision != a.revision
+            or answer.data.get("target") != a.id
+            or answer.data.get("exchange") != previous
+            or answer.data.get("state") != ("question" if pair["kind"] == "reply" else "returned")
+            or answer.data.get("digest") != digest(pair.get("prior"))
+            or not instruction
+            or instruction.revision != a.revision
+            or instruction.kind != pair["kind"]
+            or instruction.data.get("target") != a.id
+            or instruction.data.get("basis") != exchange_basis(a, history[: index + 1])
+        ):
+            return False
+        previous = seq
+    return p.get("exchange_event") == previous
+
+
 async def original_report(db, w, a):
     """Check the observation as received, including before a reviewer ever sees it."""
     from ling.domains.work.service import digest
@@ -30,6 +81,8 @@ async def original_report(db, w, a):
         and ev.data.get("target") == a.id
         and ev.data.get("state") == ("question" if a.state == "question" else "returned")
         and ev.data.get("digest") == a.receipt["digest"]
+        and ev.data.get("exchange") == a.package.get("exchange_event")
+        and await exchanges_current(db, w, a)
     )
 
 
