@@ -104,6 +104,23 @@ async def find(
     return (row[0], row[1]) if row else None
 
 
+async def related_events(
+    db: AsyncSession, subject: str, policy: MemoryPolicy, item: Gist, batch: Batch,
+) -> list[dict]:
+    """Open the underlying experiences only on an authorized period detail view."""
+    ids = item.evidence.get("events") if batch.kind == "period" else None
+    if not ids:
+        return []
+    parents = (batch.basis or {}).get("parents", {})
+    rows = await db.execute(select(Gist, Batch).join(Batch, Batch.id == Gist.batch_id).where(
+        Gist.id.in_(ids), Batch.id.in_(parents), Batch.kind.in_(("live", "history")),
+        Batch.window_id == batch.window_id, *visible(subject, policy),
+    ).order_by(Gist.mentioned_at, Gist.id))
+    return [
+        brief(event, parent) for event, parent in rows if parents.get(parent.id) == parent.version
+    ]
+
+
 def references(item: Gist) -> list[str]:
     return list(dict.fromkeys(
         [mid for refs in item.evidence["gist"] for mid in refs]

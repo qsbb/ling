@@ -141,9 +141,17 @@ async def test_everyday_experiences_form_one_revocable_impression(
             db, subject_id=logged_in.subject_id, window_id=window, window_visibility="subject_private",
         )
     assert replacement in await recall_memory_lookup({"query": "路灯"}, audience=audience)
-    edit = await client.post(f"{BASE}/{original_key}", json={
-        "action": "correct", "revision": 1, "title": "下班时的夜色", "gist": "曾经看过街上的灯。",
-    })
+    old_edit = {"action": "correct", "revision": 1, "title": "下班时的夜色", "gist": "曾经看过街上的灯。"}
+    # An old editor must reload its base after the merge. Underlying incidents
+    # remain available under the authorized period detail, without the transcript.
+    assert (await client.post(f"{BASE}/{original_key}", json=old_edit)).status_code == 409
+    detail = await client.get(f"{BASE}/{row['id']}?revision=1")
+    assert detail.status_code == 200 and RAW not in detail.text
+    related = detail.json()["related"]
+    assert len(related) == 2 and all("gist" not in event for event in related)
+    fresh = next(e["revision"] for e in related if e["id"] == original_key)
+    assert fresh > 1
+    edit = await client.post(f"{BASE}/{original_key}", json={**old_edit, "revision": fresh})
     assert edit.status_code == 200, edit.text
     assert (await client.get(f"{BASE}/{row['id']}?revision=1")).status_code == 404
     assert replacement not in await recall_memory_lookup({"query": "路灯"}, audience=audience)

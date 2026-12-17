@@ -27,7 +27,10 @@ PERIOD_PROMPT = """你在回看和同一人相处过的一段日子。材料是�
 按时间从早到晚读。只有不同经历共同支持时才写一句有时限、能修正的印象，不给人贴标签。
 同一事件被重复提起可合并，后来明确改口可修订。普通印象保留独立旧事，只有重复或已被改正
 的旧说法才用 merge 或 update。不要把不相干的事情拼在一起，不从频繁阅读推测偏好。
-不能补人物、动机、日程、钟点、承诺或送达结果。用原材料的编号逐条注明依据。
+不能补人物、动机、日程、钟点、承诺或送达结果。at 只用于判断先后，禁止在回想里写日期、钟点或统计次数。
+每条都要由至少两段相互有关的经历共同支持，refs 至少有两个不同编号。不可重复使用同一段来凑数。
+独立的两件事各自已经存好，不要再分条概括。如果只有各自独立的经历，直接返回 {"memories":[]}。
+同一件事的后续明确替换旧说法时选 update，保留当时与后来之别。不要把两次不同的事情说成同一件。
 只输出 JSON 对象 {"memories":[{"kind":"impression","title":"简短标题","gist":"一句回想",
 "refs":["e0","e1"]}]}。kind 仅取 impression、merge、update。没有充分依据就返回 {"memories":[]}。"""
 
@@ -44,6 +47,31 @@ class Memory(Shape):
 
 class Review(Shape):
     memories: list[Memory] = Field(max_length=6)
+
+
+def validate_review(proposal: dict, inputs: dict[str, str], parents: dict[str, str]) -> Review:
+    """A recurring impression requires independent episodes and an attributable paraphrase."""
+    review = Review.model_validate(proposal)
+    seen: set[str] = set()
+    folded: set[str] = set()
+    for item in review.memories:
+        refs = set(item.refs)
+        if item.gist in seen or len(refs) != len(item.refs) or not refs <= parents.keys():
+            raise ValueError("invalid period references")
+        seen.add(item.gist)
+        if len({parents[key] for key in refs}) < 2:
+            raise ValueError("insufficient independent events")
+        if item.kind != "impression":
+            if folded.intersection(refs):
+                raise ValueError("conflicting replacements")
+            folded.update(refs)
+        check = validate_proposal({"events": [{
+            "previous": None, "detail": None, "title": {"text": item.title, "refs": item.refs},
+            "gist": [{"text": item.gist, "refs": item.refs}],
+        }]}, inputs, set())
+        if needs_compaction(check.events[0], inputs):
+            raise ValueError("overly detailed period")
+    return review
 
 
 async def _snapshot(db: AsyncSession, subject: str, window: str, days: int) -> dict[str, tuple[Gist, Batch]]:
@@ -113,28 +141,10 @@ async def run(
     proposal = await behavior.request_behavior(
         router, cfg, profile="memory.extract", prompt=PERIOD_PROMPT, observation={
             "persona": persona, "experiences": material,
-        }, require_stop=True, limit=4096, timeout=45,
+        }, require_stop=True, limit=4096, timeout=45, allow_fallback=False,
     )
     try:
-        review = Review.model_validate(proposal)
-        seen: set[str] = set()
-        folded: set[str] = set()
-        for item in review.memories:
-            if item.gist in seen or not set(item.refs) <= members.keys():
-                raise ValueError
-            seen.add(item.gist)
-            if len({members[key][1].id for key in item.refs}) < 2:
-                raise ValueError
-            if item.kind != "impression":
-                if folded.intersection(item.refs):
-                    raise ValueError
-                folded.update(item.refs)
-            check = validate_proposal({"events": [{
-                "previous": None, "detail": None, "title": {"text": item.title, "refs": item.refs},
-                "gist": [{"text": item.gist, "refs": item.refs}],
-            }]}, inputs, set())
-            if needs_compaction(check.events[0]):
-                raise ValueError
+        review = validate_review(proposal, inputs, {key: b.id for key, (_, b) in members.items()})
     except ValueError:
         raise RuntimeError("阶段回想未通过核对") from None
 
@@ -157,6 +167,19 @@ async def run(
         if prior:
             await withdraw_shares(db, *scope, erase=True)
             await db.execute(delete(Batch).where(*scope).execution_options(synchronize_session=False))
+        folded = {key for item in review.memories if item.kind != "impression" for key in item.refs}
+        # Already compiled replies and drafts cite the batch revision. Once an event
+        # is superseded, retire that revision even if the underlying records survive.
+        # Seal the batch so a later append cannot re-open the replaced version.
+        replaced = {fresh[key][1].id: fresh[key][1] for key in folded}
+        if replaced:
+            await withdraw_shares(db, Batch.id.in_(replaced))
+            for parent in replaced.values():
+                parent.version += 1
+                parent.processed = parent.version
+                parent.sealed = True
+                parent.recent = parent.recent_until = None
+            versions = _parents(fresh)
         closed = bool(folded) or len(cohort) == PERIOD_LIMIT
         ordered = [e for e, _ in fresh.values()]
         newest = list(fresh.values())[-1][1]
@@ -182,7 +205,10 @@ async def run(
             db.add(Gist(
                 id=new_id("gist"), batch_id=projection.id, title=item.title, gist=item.gist,
                 mentioned_at=max(e.mentioned_at for e in events),
-                evidence={"title": refs, "gist": [refs], "detail": [], "relationship": item.kind},
+                evidence={
+                    "title": refs, "gist": [refs], "detail": [], "relationship": item.kind,
+                    "events": [event.id for event in events],
+                },
             ))
         if closed:
             remaining = await _snapshot(db, subject, window, cfg.memory.max_retention_days)

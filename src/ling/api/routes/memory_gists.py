@@ -104,9 +104,12 @@ async def detail(
 ) -> dict:
     _private(response)
     item, batch = await _current(session, auth.user.subject_id, key, revision)
-    return {
-        **library.brief(item, batch), "gist": item.gist, "detail": item.detail,
-    }
+    result = {**library.brief(item, batch), "gist": item.gist, "detail": item.detail}
+    if batch.kind == "period":
+        result["related"] = await library.related_events(
+            session, auth.user.subject_id, await published_memory_policy(session), item, batch,
+        )
+    return result
 
 
 @router.get("/{key}/source/{position}")

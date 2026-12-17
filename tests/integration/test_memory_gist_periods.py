@@ -124,3 +124,42 @@ async def test_two_workers_and_intervening_revision(logged_in, monkeypatch):
     assert len(router.calls) == 1
     async with session_scope() as db:
         assert not await db.scalar(select(MemoryGistBatch.id).where(MemoryGistBatch.kind == "period"))
+
+
+@pytest.mark.parametrize("kind", ["impression", "merge", "update"])
+async def test_only_replacements_retire_queued_replies(logged_in, monkeypatch, kind):
+    from ling.domains.memory.gist_store import projections_current
+
+    router = Router()
+    window, task = await _two_batches(logged_in, router, monkeypatch)
+    async with session_scope() as db:
+        ref = {f"gist:{task['period']}:{task['version']}"}
+        kwargs = {"sources": ref, "subject_id": logged_in.subject_id, "window_id": window}
+        assert await projections_current(db, **kwargs)
+    router.result = {"memories": [{
+        "kind": kind, "title": "夜路", "gist": "晚归的路上，桥边的夜色给人留下印象。", "refs": ["e0", "e1"],
+    }]}
+    monkeypatch.setattr(worker, "_MEMORY_ROUTER", router)
+    await worker.handle_memory_gist(task)
+    async with session_scope() as db:
+        assert await projections_current(db, **kwargs) is (kind == "impression")
+        parent = await db.get_one(MemoryGistBatch, task["period"])
+        assert parent.sealed is (kind != "impression")
+        assert parent.processed == parent.version
+    items = (await logged_in.client.get(BASE)).json()["items"]
+    assert len(items) == (3 if kind == "impression" else 1)
+
+
+def test_period_requires_independent_support_and_genuine_empty():
+    from ling.kernel.gist_period import validate_review
+
+    source = {"e0": "周末去桥边。", "e1": "早上又走了那条路。", "e2": "喜欢看窗外。"}
+    parents = {"e0": "first", "e1": "second", "e2": "first"}
+    plan = {"kind": "impression", "title": "桥上的风", "gist": "那阵子有时会去桥边走走。", "refs": ["e0", "e1"]}
+    assert validate_review({"memories": []}, source, parents).memories == []
+    assert validate_review({"memories": [plan]}, source, parents).memories[0].refs == plan["refs"]
+    for refs in (["e0"], ["e0", "e2"], ["e0", "e1", "e1"], ["e0", "absent"]):
+        with pytest.raises(ValueError):
+            validate_review({"memories": [{**plan, "refs": refs}]}, source, parents)
+    with pytest.raises(ValueError):
+        validate_review({}, source, parents)
