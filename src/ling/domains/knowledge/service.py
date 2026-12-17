@@ -41,6 +41,17 @@ def knowledge_visible_to(subject_id: str | SQLColumnExpression[str | None] | Non
     )
 
 
+def work_knowledge_visible_to(subject_id: str | None) -> ColumnElement[bool]:
+    """Personal entries are opt-in for their owner's work, never shared with other subjects."""
+    return knowledge_visible_to(subject_id) & or_(
+        KnowledgeItem.owner_subject_id.is_(None), KnowledgeItem.visibility == "public",
+    )
+
+
+class KnowledgeChanged(Exception):
+    """Another editor has saved this item since it was opened."""
+
+
 def current_knowledge(now: datetime) -> ColumnElement[bool]:
     return or_(KnowledgeItem.valid_until.is_(None), KnowledgeItem.valid_until > now)
 
@@ -65,6 +76,9 @@ class KnowledgeView:
     valid_until: datetime | None
     confidence: float
     expired: bool
+    visibility: str = "subject_private"
+    editable: bool = False
+    updated_at: datetime | None = None
 
 
 def _query_terms(query: str, *, min_len: int = 2) -> list[str]:
@@ -277,7 +291,8 @@ class KnowledgeService:
         return out[:limit]
 
     async def search(
-        self, query: str, *, limit: int = 3, subject_id: str | None = None
+        self, query: str, *, limit: int = 3, subject_id: str | None = None,
+        for_work: bool = False,
     ) -> list[KnowledgeView]:
         """按查询词检索知识（供上下文装配）。
 
@@ -301,8 +316,16 @@ class KnowledgeService:
             for t in terms[:8]
         ]
         stmt = select(KnowledgeItem).where(
-            or_(*conditions), current_knowledge(now), knowledge_visible_to(subject_id),
+            or_(*conditions), current_knowledge(now),
+            work_knowledge_visible_to(subject_id) if for_work else knowledge_visible_to(subject_id),
         )
+        if for_work:
+            # At equal confidence a recently corrected entry must be discoverable even
+            # when the earlier hits already filled the search result.
+            stmt = stmt.order_by(
+                KnowledgeItem.confidence.desc(), KnowledgeItem.updated_at.desc(), KnowledgeItem.id,
+            ).limit(limit)
+            return [self._view(row, now) for row in await self._session.scalars(stmt)]
         rows = list(
             (
                 await self._session.execute(
@@ -313,6 +336,15 @@ class KnowledgeService:
         out = [self._view(r, now) for r in rows]
         out.sort(key=lambda v: (-v.confidence, v.observed_at))
         return out[:limit]
+
+    async def work_sources(
+        self, ids: set[str], *, subject_id: str | None,
+    ) -> list[KnowledgeView]:
+        now = datetime.now(UTC)
+        rows = await self._session.scalars(select(KnowledgeItem).where(
+            KnowledgeItem.id.in_(ids), current_knowledge(now), work_knowledge_visible_to(subject_id),
+        ).execution_options(populate_existing=True))
+        return [self._view(row, now) for row in rows]
 
     async def search_for_audience(
         self, query: str, *, audience: AudienceSnapshot, limit: int = 3
@@ -397,15 +429,10 @@ class KnowledgeService:
         claim: str | None = None,
         ttl_hours: int | None | EllipsisType = ...,
         visibility: str | None = None,
+        expected_updated_at: datetime | None = None,
     ) -> KnowledgeView | None:
         """仅允许修改归属 owner_subject_id 的知识条目；跨主体或不存在返回 None。"""
-        row = await self._session.scalar(
-            select(KnowledgeItem).where(
-                KnowledgeItem.id == item_id,
-                KnowledgeItem.owner_subject_id == owner_subject_id,
-                ~open_purge_exists(KnowledgeItem.owner_subject_id),
-            )
-        )
+        row = await self._owned_for_update(item_id, owner_subject_id, expected_updated_at)
         if row is None:
             return None
         now = datetime.now(UTC)
@@ -430,14 +457,27 @@ class KnowledgeService:
         await self._session.flush()
         return self._view(row, now)
 
-    async def delete_item(self, item_id: str, *, owner_subject_id: str) -> bool:
-        """仅允许删除归属 owner_subject_id 的知识条目；跨主体或不存在返回 False。"""
+    async def _owned_for_update(
+        self, item_id: str, owner_subject_id: str, expected_updated_at: datetime | None,
+    ) -> KnowledgeItem | None:
         row = await self._session.scalar(
             select(KnowledgeItem).where(
                 KnowledgeItem.id == item_id,
                 KnowledgeItem.owner_subject_id == owner_subject_id,
-            )
+                ~open_purge_exists(KnowledgeItem.owner_subject_id),
+            ).with_for_update().execution_options(populate_existing=True)
         )
+        if row is None:
+            return None
+        if expected_updated_at is not None and row.updated_at != expected_updated_at:
+            raise KnowledgeChanged
+        return row
+
+    async def delete_item(
+        self, item_id: str, *, owner_subject_id: str, expected_updated_at: datetime | None = None,
+    ) -> bool:
+        """删除本人条目。若指定了原版本，拒绝删除后来修改过的内容。"""
+        row = await self._owned_for_update(item_id, owner_subject_id, expected_updated_at)
         if row is None:
             return False
         await self._session.delete(row)
@@ -495,4 +535,7 @@ class KnowledgeService:
             valid_until=valid,
             confidence=float(row.confidence),
             expired=self._expired(row, now),
+            visibility=row.visibility if row.owner_subject_id else "public",
+            editable=row.owner_subject_id is not None,
+            updated_at=row.updated_at,
         )

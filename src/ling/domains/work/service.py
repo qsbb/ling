@@ -161,28 +161,40 @@ async def current(db, w):
     return await origin_current(db, w) and await sources_current(db, w)
 
 
-async def valid_knowledge(db, refs):
-    from ling.domains.knowledge.service import current_knowledge, knowledge_visible_to
-    from ling.infra.models import KnowledgeItem
+def work_excerpt(item):
+    result = {"id": item.item_id, "title": item.topic[:120], "excerpt": item.claim[:500]}
+    if item.editable:
+        # A withdrawn then re-enabled item is a different grant, even with identical prose.
+        result.update(
+            origin="owner", source_kind=item.source_kind, revision=item.updated_at.isoformat()
+        )
+    return result
+
+
+async def search_observation(db, w, query):
+    from ling.domains.knowledge.service import KnowledgeService
+
+    hits = await KnowledgeService(db).search(query, subject_id=w.subject_id, for_work=True)
+    return {
+        "tool": "search",
+        "query": query,
+        "items": [work_excerpt(i) for i in hits if not i.expired],
+    }
+
+
+async def valid_knowledge(db, w, refs):
+    from ling.domains.knowledge.service import KnowledgeService
 
     if not refs:
         return {}
-    rows = await db.scalars(
-        select(KnowledgeItem).where(
-            KnowledgeItem.id.in_(refs), knowledge_visible_to(None), current_knowledge(utcnow())
-        )
-    )
-    return {
-        i.id: refs[i.id]
-        for i in rows
-        if digest({"id": i.id, "title": i.topic[:120], "excerpt": i.claim[:500]}) == refs[i.id]
-    }
+    rows = await KnowledgeService(db).work_sources(set(refs), subject_id=w.subject_id)
+    return {i.item_id: refs[i.item_id] for i in rows if digest(work_excerpt(i)) == refs[i.item_id]}
 
 
 async def knowledge_current(db, w, *, refs=None):
     if refs is None:
         refs = w.progress.get("knowledge", {})
-    return await valid_knowledge(db, refs) == refs
+    return await valid_knowledge(db, w, refs) == refs
 
 
 async def export_origin_current(db, w, a):
@@ -202,7 +214,7 @@ async def sources_current(db, w):
 
 async def refresh_sources(db, w, now):
     refs = w.progress.get("knowledge", {})
-    valid = await valid_knowledge(db, refs)
+    valid = await valid_knowledge(db, w, refs)
     if valid == refs and await reviews_current(db, w):
         return False
     if w.state in TERMINAL or w.delivery.get("state") in {

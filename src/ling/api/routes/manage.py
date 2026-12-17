@@ -16,7 +16,7 @@ from datetime import UTC, datetime, time
 from typing import TYPE_CHECKING, Annotated, Any, Literal
 
 from fastapi import APIRouter, Query, Request, Response
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, StringConstraints, model_validator
 from sqlalchemy import select
 
 from ling.api.deps import ConfigDep, CurrentAuth, DbSession, SettingsDep
@@ -46,7 +46,12 @@ from ling.domains.goals.service import (
     commitment_source_ref,
 )
 from ling.domains.identity.profile import ProfileService, ProfileUpdate
-from ling.domains.knowledge.service import PROCEDURE_SOURCE_SLOT, KnowledgeService, KnowledgeView
+from ling.domains.knowledge.service import (
+    PROCEDURE_SOURCE_SLOT,
+    KnowledgeChanged,
+    KnowledgeService,
+    KnowledgeView,
+)
 from ling.domains.memory.conflicts import (
     ConflictNotFoundError,
     find_conflicting_hit_ids,
@@ -1444,6 +1449,8 @@ class KnowledgeImportRequest(BaseModel):
 class KnowledgeUpdateRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
+    expected_updated_at: AwareDatetime | None = None
+
     topic: str | None = Field(default=None, min_length=1, max_length=160)
     claim: str | None = Field(default=None, min_length=1, max_length=4000)
     ttl_hours: int | None = Field(default=None, ge=1, le=87600)
@@ -1453,6 +1460,9 @@ class KnowledgeUpdateRequest(BaseModel):
 def _knowledge_item_dict(k: KnowledgeView) -> dict[str, Any]:
     return {
         "item_id": k.item_id,
+        "editable": k.editable,
+        "updated_at": k.updated_at.isoformat() if k.updated_at else None,
+        "visibility": k.visibility,
         "topic": k.topic,
         "claim": k.claim,
         "source_url": k.source_url,
@@ -1533,7 +1543,10 @@ async def update_knowledge(
             claim=body.claim,
             ttl_hours=ttl_arg,
             visibility=body.visibility,
+            expected_updated_at=body.expected_updated_at,
         )
+    except KnowledgeChanged as exc:
+        raise LingError(ErrorCode.conflict, "条目已有更新，请重新读取。", status_code=409) from exc
     except ValueError as exc:
         raise LingError(ErrorCode.invalid_request, str(exc), status_code=422) from exc
     if view is None:
@@ -1543,11 +1556,14 @@ async def update_knowledge(
 
 @router.delete("/knowledge/{item_id}")
 async def delete_knowledge(
-    item_id: str, auth: CurrentAuth, session: DbSession,
+    item_id: str, auth: CurrentAuth, session: DbSession, expected_updated_at: AwareDatetime | None = None,
 ) -> dict:
-    deleted = await KnowledgeService(session).delete_item(
-        item_id, owner_subject_id=auth.user.subject_id,
-    )
+    try:
+        deleted = await KnowledgeService(session).delete_item(
+            item_id, owner_subject_id=auth.user.subject_id, expected_updated_at=expected_updated_at,
+        )
+    except KnowledgeChanged as exc:
+        raise LingError(ErrorCode.conflict, "条目已有更新，未删除。", status_code=409) from exc
     if not deleted:
         raise LingError(ErrorCode.not_found, "知识条目不存在", status_code=404)
     return {"item_id": item_id, "deleted": True}

@@ -290,7 +290,7 @@ def wait_for_change(w, d, view, now):
         obs = w.progress.get("observation")
         ensure(
             obs and obs.get("tool") == "search" and obs == view["上一步观察"],
-            "请先实际查阅要等待的共享资料",
+            "请先实际查阅要等待的资料",
         )
         watch.update(query=obs["query"], stamp=search_stamp(obs))
     else:
@@ -313,8 +313,8 @@ def release_wait(db, w, now, event, obs):
     record(db, w, event)
 
 
-async def wake_conditions(db, actor, now, *, lookup):
-    from ling.domains.work.service import origin_current
+async def wake_conditions(db, actor, now):
+    from ling.domains.work.service import origin_current, search_observation
 
     conditions = ("goal_changed", "knowledge_changed")
     check_due = WorkRow.wake_at.is_(None) | (WorkRow.wake_at <= now)
@@ -363,7 +363,10 @@ async def wake_conditions(db, actor, now, *, lookup):
         elif w.state == "goal_changed":
             if digest(await goal(db, w)) != watch.get("stamp", w.progress.get("goal_stamp")):
                 release_wait(db, w, now, "goal_updated", {"goal_changed": True})
-        elif query and search_stamp(await lookup(db, watch["query"])) != watch["stamp"]:
+        elif (
+            query
+            and search_stamp(await search_observation(db, w, watch["query"])) != watch["stamp"]
+        ):
             # Only actual search actions bring new excerpts into a model input.
             release_wait(db, w, now, "knowledge_updated", {"knowledge_changed": True, **query})
 
