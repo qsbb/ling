@@ -38,6 +38,7 @@ class Selection:
     actions: tuple[Action, ...] = ()
     literal: bool = False
     rejected: bool = False
+    rejection: str = field(default="", compare=False, repr=False, kw_only=True)
     revisit: tuple[int, str] | None = None
     participation: str | None = None
     intention: dict[str, str] | None = field(default=None, repr=False)
@@ -225,12 +226,14 @@ class ActionMenu:
                 text, actions=bool(self.prompt), can_note=self.can_note,
                 preselected=self.preselected,
             )
-            if output is None or self.quoted.intersection(output.commands):
-                return Selection(rejected=True)
+            if output is None:
+                return Selection(rejected=True, rejection="group_format")
+            if self.quoted.intersection(output.commands):
+                return Selection(rejected=True, rejection="group_quoted_command")
             if output.intention:
                 effect = "note:" + output.intention["note"] if "note" in output.intention else "CLEAR_NOTE"
                 if effect in self.quoted:
-                    return Selection(rejected=True)
+                    return Selection(rejected=True, rejection="group_quoted_command")
             if output.literal:
                 return Selection(body=output.body, literal=True)
             return self._resolve(output.commands, output.body, output.intention)
@@ -269,7 +272,7 @@ class ActionMenu:
             if entries[0] == "沉默" and "旁听" in self.choices:
                 return Selection(actions=(Action("沉默"),))
             if entries[0] not in self.choices:
-                return reject
+                return Selection(rejected=True, rejection="group_unoffered")
             action = {"等待": "wait", "离开": "leave"}.get(entries[0], "listen")
             return Selection(actions=(Action("沉默"),), participation=action, intention=intention)
         if self.revisit and entries and entries[-1].startswith("再提 "):
@@ -301,7 +304,7 @@ class ActionMenu:
             elif item in self.choices:
                 controls.append(self.choices[item])
             else:
-                return reject
+                return Selection(rejected=True, rejection="group_unoffered") if self.group else reject
         return Selection(body, tuple(controls), intention=intention)
 
 
@@ -332,10 +335,10 @@ class Candidate:
     def finish(self) -> Selection:
         if self.menu.group:
             if self.finished or self.generation != self.menu.generation:
-                return Selection(rejected=True)
+                return Selection(rejected=True, rejection="group_target_changed")
             self.finished = True
         if self.truncated and self.held:
-            return Selection(rejected=True)
+            return Selection(rejected=True, rejection="group_truncated" if self.menu.group else "")
         return self.menu.parse(self.held)
 
 

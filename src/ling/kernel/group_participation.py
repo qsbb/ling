@@ -9,7 +9,7 @@ from datetime import timedelta
 from functools import partial
 from typing import TYPE_CHECKING
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -20,7 +20,14 @@ from ling.domains.attention.service import (
     FOCUS_TTL_MINUTES,
 )
 from ling.infra.group_budget import participation_counts
-from ling.infra.models import AttentionCursorRow, Message, Window, utcnow
+from ling.infra.models import (
+    AttentionCursorRow,
+    DeliveryReceiptRow,
+    Message,
+    Operation,
+    Window,
+    utcnow,
+)
 from ling.kernel.group_feedback import Feedback, fragments, still_visible
 from ling.kernel.onebot_group_pilot import current_worker_source
 from ling.kernel.visibility import is_group_visibility
@@ -113,25 +120,44 @@ async def _visible_changes(
         Message.window_id == window.id, Message.state == "completed",
         Message.retracted_at.is_(None), Message.recalled_at.is_(None), visible_to_model(),
     )
-    last = select(Message.delivery_confirmed_at).where(
+    speech = (await session.execute(select(
+        Message.id, Message.created_at, Message.delivery_confirmed_at,
+    ).where(
         *visible, Message.role == "actor", Message.text != "", Message.delivery_confirmed_at <= now,
-    ).order_by(Message.delivery_confirmed_at.desc()).limit(1).correlate(None).scalar_subquery()
+    ).order_by(Message.delivery_confirmed_at.desc(), Message.sequence.desc()).limit(1))).first()
+    if not speech:
+        return ""
+    confirmed = speech.delivery_confirmed_at
+    # The turn can be split into several bubbles. In particular, late recovery
+    # preserves the original reservation time for budget accounting. Bound
+    # chronology by the first delivered receipt of each part, not a replay.
+    receipts = select(
+        func.min(DeliveryReceiptRow.observed_at).label("observed"),
+    ).join(Operation, Operation.id == DeliveryReceiptRow.operation_id).where(
+        Operation.actor_id == window.actor_id,
+        Operation.kind == "delivery", Operation.created_at >= speech.created_at,
+        Operation.payload["reply_message_id"].as_string() == speech.id,
+        DeliveryReceiptRow.state == "delivered",
+    ).group_by(Operation.id).subquery()
+    observed = await session.scalar(select(func.max(receipts.c.observed)))
+    certain_after = max(confirmed, observed) if observed else confirmed
     rows = await session.execute(select(
         Message.id, Message.reply_to_message_id, Message.created_at, Message.platform_event_at,
-        last.label("confirmed"),
     ).where(
         *visible, Message.role == "user", Message.id.in_(ids), Message.created_at <= now,
         await visible_group_sender(session, window.id),
     ).order_by(Message.sequence))
     earlier: set[str] = set()
     total = quotes = late = uncertain = later = 0
-    for mid, reply_to, received, occurred, confirmed in rows:
+    for mid, reply_to, received, occurred in rows:
         if confirmed and received > confirmed:
-            if occurred and occurred + timedelta(seconds=1) <= confirmed:
+            # A draft necessarily precedes the first send. A platform second
+            # overlapping generation, transmission or confirmation is ambiguous.
+            if occurred and occurred + timedelta(seconds=1) <= min(speech.created_at, confirmed):
                 late += 1
                 earlier.add(mid)
                 continue
-            if occurred and confirmed < occurred <= received:
+            if occurred and certain_after < occurred <= received:
                 later += 1
             else:
                 uncertain += 1

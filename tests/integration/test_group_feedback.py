@@ -247,3 +247,16 @@ async def test_original_changes_affect_ordinary_and_nearby_history(room, loss):
     recent = await post(room, 80902, "蓝色能用吗？", OTHER_SENDER)
     nearby = await post(room, 80903, "[CQ:reply,id=80902]也想知道怎么挑颜色。", QQ_USER)
     assert recent.count(SAY) == nearby.count(SAY) == (1 if loss == "none" else 0)
+
+
+async def test_overlapping_platform_second_is_neither_late_nor_certainly_after(room):
+    from datetime import timedelta
+
+    await setup(room)
+    async with session_scope() as db:
+        response = await db.scalar(select(Message).where(Message.role == "actor"))
+        response.created_at = response.delivery_confirmed_at - timedelta(seconds=10)
+        overlapping = int(response.delivery_confirmed_at.timestamp()) - 4
+    prompt = await post(room, 80203, "可能正好撞在一起了。", OTHER_SENDER, time=overlapping)
+    assert "先后不确定" in prompt
+    assert "平台时间在确认之后的有" not in prompt and "晚到的旧消息" not in prompt

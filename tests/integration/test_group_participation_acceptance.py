@@ -225,7 +225,8 @@ async def test_late_group_response_cannot_write_over_a_new_attempt(room):
 
 
 @pytest.mark.parametrize("fixed", [True, False])
-async def test_unmarked_group_draft_is_never_forwarded_and_gets_one_fresh_choice(room, fixed):
+async def test_unmarked_group_draft_is_never_forwarded_and_gets_one_fresh_choice(room, fixed, caplog):
+    caplog.set_level("INFO")
     await room.configure(debug=True)
     draft, public = "这是没有标签的内部草稿", "我想听听你的看法。"
     room.answer = lambda _: _reply(public) if fixed and len(room.choices) > 1 else draft
@@ -236,6 +237,15 @@ async def test_unmarked_group_draft_is_never_forwarded_and_gets_one_fresh_choice
     assert "刚才缺少群聊标签" not in room.choices[0] and "刚才缺少群聊标签" in room.choices[1]
     assert room.peer.attempts == ([(GROUP, public)] if fixed else [])
     assert result["delivered"] is fixed
+    decisions = [
+        r.diagnostic for r in caplog.records
+        if getattr(r, "diagnostic", {}).get("action") == "group_decision"
+    ]
+    assert [(row["stage"], row["code"]) for row in decisions] == [
+        ("first", "group_missing_label"), ("retry", "group_speak" if fixed else "group_format"),
+    ]
+    assert all(row["owner_only"] for row in decisions)
+    assert draft not in str(decisions) and public not in str(decisions)
     async with session_scope() as db:
         message = (await db.scalars(select(Message).where(Message.role == "user"))).one()
         assert message.handled_as == ("replied" if fixed else "failed")

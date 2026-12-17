@@ -2417,16 +2417,21 @@ class TurnCoordinator:
                                             data={"turn_id": turn_id, "state": TurnState.stopped.value},
                                         ))
                                         return
-                                if selection.rejected or not await targets_still_visible(
+                                if selection.rejected:
+                                    stream_state.group_decision(selection.rejection or "group_format", "failed")
+                                    raise ModelError(ModelErrorKind.error, "本轮动作声明无效，已阻止发送", retriable=False)
+                                if not await targets_still_visible(
                                     session, selection=selection, window_id=window_id,
                                     sources=compiled.action_sources, senders=compiled.action_senders,
                                     source=source_account, subject=subject_id, origins=mention_origins,
                                 ):
+                                    stream_state.group_decision("group_target_changed", "denied")
                                     raise ModelError(ModelErrorKind.error, "本轮动作声明无效，已阻止发送", retriable=False)
                                 group_target = selection.first("引用") or selection.first("贴表情")
                                 selected_id = compiled.action_sources.get(group_target.target) if group_target else None
                                 if (self._poll_target_message_id and selected_id and group_view is None
                                         and selected_id != self._poll_target_message_id):
+                                    stream_state.group_decision("group_target_changed", "denied")
                                     raise ModelError(ModelErrorKind.error, "表达与本轮所选消息不一致", retriable=False)
                                 if group_view is not None and qq_browse is not None:
                                     from ling.kernel.group_participation import apply_choice
@@ -2442,6 +2447,7 @@ class TurnCoordinator:
                                         if not valid:
                                             await decision_tx.rollback()
                                     if not valid:
+                                        stream_state.group_decision("group_target_changed", "denied")
                                         raise ModelError(ModelErrorKind.error, "本群选择依据已经变化", retriable=False)
                                     qq_browse.participation = selection.participation or (
                                         "speak" if selection.body else
@@ -2449,6 +2455,13 @@ class TurnCoordinator:
                                     )
                                     # finish() reads from another session. Release source / cursor locks first.
                                     await session.commit()
+                                if candidate.menu.group:
+                                    code = {"listen": "group_listen", "wait": "group_wait", "leave": "group_leave"}.get(
+                                        selection.participation or "",
+                                        "group_speak" if selection.body else
+                                        "group_silent" if selection.first("沉默") else "group_react",
+                                    )
+                                    stream_state.group_decision(code, "succeeded")
                                 if not candidate.plain and candidate.held:
                                     # The action line itself never reaches partials or the stream.
                                     stream_state.delivered = selection.body
@@ -5063,9 +5076,11 @@ class TurnCoordinator:
                     state.target_label = target_label
                     return
                 if calls.calls and not tool_finish:
+                    state.group_decision("group_unfinished_tool", "failed")
                     raise ModelError(ModelErrorKind.error, "模型没有完成工具步骤，未执行", retriable=False)
                 proposals = calls.proposed()
                 if retry_group_format and proposals:
+                    state.group_decision("group_tool_retry", "denied")
                     raise ModelError(ModelErrorKind.error, "重选群聊输出时不执行工具", retriable=False)
                 if (proposals or ledger.explicit_tool_id) and (
                     stop_active or self._emergency_stops.is_stopped(window_id)
@@ -5084,6 +5099,7 @@ class TurnCoordinator:
                         await on_visible(state.delivered)
                         return
                     if tool_finish:
+                        state.group_decision("group_unfinished_tool", "failed")
                         raise ModelError(
                             ModelErrorKind.error,
                             "模型结束了工具步骤，但没有提供可解析的调用",
@@ -5096,6 +5112,9 @@ class TurnCoordinator:
                             and candidate and candidate.menu.group and not candidate.menu.preselected
                             and candidate.menu.prompt and not candidate.truncated and candidate_text
                             and not "".join(candidate_text).lstrip().startswith("<<<")):
+                        state.group_decision("group_missing_label", "retrying")
+                        state.group_retry = True
+                        state.group_recorded = False
                         retry_group_format = True
                         request_messages.insert(0, ChatMessageIn(
                             role="system", content="刚才缺少群聊标签。请按本轮可用标签重新选择一次，"
@@ -5168,6 +5187,7 @@ class TurnCoordinator:
             state.stopped = True
             state.delivered = ""
         except ModelError as exc:
+            state.group_decision("group_generation_failed", "failed")
             state.delivered = delivered
             state.target_label = target_label
             state.error = exc
@@ -5831,6 +5851,21 @@ class _StreamState:
     followup: FollowupStream | None = None
     candidate: Candidate | None = None
     selection: Selection | None = None
+    group_retry: bool = False
+    group_recorded: bool = False
+
+    def group_decision(self, code: str, outcome: str) -> None:
+        if self.group_recorded or not self.candidate or not self.candidate.menu.group:
+            return
+        # These are decision counts, independent of later transport receipts.
+        # No action arguments, message bodies or rejected drafts enter diagnostics.
+        record(
+            "dialogue", "group_decision", outcome,
+            stage="retry" if self.group_retry else "first", code=code,
+            owner_only=True, is_group=True,
+        )
+        self.group_recorded = True
+
     # 「这一轮被用户按了停止」必须跟着正文一起传出来。
     #
     # 它是**状态**而不是局部变量：生成循环在 `_stream_main_text` 里，而
