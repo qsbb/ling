@@ -421,6 +421,7 @@ class MediaDescriber:
                 ),
                 profile=VIDEO_PROFILE,
                 before_fallback=recheck,
+                before_request=before_call,
             )
             read = VideoRead(
                 text=text,
@@ -602,12 +603,15 @@ class MediaDescriber:
         videos: tuple[VideoPart, ...] = (),
         profile: str | None = None,
         before_fallback: AuthorizationCheck | None = None,
+        before_request: AuthorizationCheck | None = None,
     ) -> str:
         """一次视觉/视频调用。``profile`` 不给就用构造时绑定的职责。"""
         config = await self._config_reader.effective()  # type: ignore[attr-defined]
         messages = [
             ChatMessageIn(role="user", content=prompt, images=images, videos=videos)
         ]
+        if before_request:
+            await before_request()
         allow_fallback = allows_model_fallback(config, profile or self._profile)
         checks = {}
         if before_fallback is not None and allow_fallback:

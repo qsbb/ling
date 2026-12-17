@@ -87,7 +87,7 @@ async def menu(db, w, settings):
         for spec in registry().list_model_tools()
         if spec.tool_id in selected
     ]
-    if assigned := await domain_tools.offer(db, w):
+    if assigned := await domain_tools.offer(db, w, settings):
         local.append(assigned)
     return local + [offer.card for offer in await remote_tools.offers(db, w, settings)]
 
@@ -125,7 +125,7 @@ async def prepare(db, w, a, d, now, offered):
         },
     )
     if item.get("approval"):
-        if item["kind"] == "desktop":
+        if item["kind"] in {"desktop", "video"}:
             await domain_tools.prepare(db, w, call, item, drafts)
         else:
             effect = await remote_tools.propose(db, w, item, d.args)
@@ -184,7 +184,7 @@ async def proposal(db, w, a, settings, now):
     if offer is None:
         return None
     if a.package.get("domain"):
-        return await domain_tools.proposal(db, w, a, offer)
+        return await domain_tools.proposal(db, w, a, offer, settings)
     return {
         "kind": offer.card["kind"],
         "name": offer.name,

@@ -39,10 +39,12 @@ budget_denied`），`pending` 与 `running` 是非终态。终态**不可再变*
 from __future__ import annotations
 
 import asyncio
+import json
 from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
+from hashlib import sha256
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -58,7 +60,7 @@ from ling.domains.media.stickers import (
     StickerSighting,
     StickerTags,
 )
-from ling.infra.models import MediaReadJob, OutboxEvent
+from ling.infra.models import MediaEvidenceRow, MediaReadJob, OutboxEvent
 from ling.ops import diagnostics as diag
 from ling.ports.channel import ChannelError, StickerCollection
 
@@ -90,8 +92,11 @@ JOB_SCHEMA_VERSION = "v1"
 #: 身份**，不是可调参数；改它必须同时改读侧对结果格式的假设。
 MEDIA_READ_TOOL_VERSION = "media.video.read@1"
 
-#: outbox topic。第 3 步的 worker 会订阅它（本轮不注册）。
 MEDIA_READ_TOPIC = "media.video.read"
+# 旧消费者不认识持续事项的核准条件，不能把新请求当成手动读取。
+WORK_VIDEO_TOPIC = "work.video.read"
+WORK_VIDEO_PREFIX = "wvideo_"
+WorkCheck = Callable[[AsyncSession, MediaReadJob], Awaitable[bool]]
 
 #: 排队截止：登记后 15 分钟还没开始就由清理任务终结（裁决 §3 第 3 步）。
 #:
@@ -358,7 +363,7 @@ async def enqueue_read_job(
             session.add(
                 OutboxEvent(
                     id=event_id,
-                    topic=MEDIA_READ_TOPIC,
+                    topic=(WORK_VIDEO_TOPIC if call_id.startswith(WORK_VIDEO_PREFIX) else MEDIA_READ_TOPIC),
                     # payload **只放** call_id 与 schema 版本。作业的一切事实
                     # 都读库：放进 payload 等于让"消息里的状态"和"行里的状态"
                     # 各说各话，而 payload 是发出去就改不了的。
@@ -554,6 +559,16 @@ async def mark_model_started(
         return int(getattr(result, "rowcount", 0) or 0) == 1
 
 
+def video_digest(row: MediaEvidenceRow) -> str:
+    """Bind a successful read to the selected original and the persisted, possibly truncated result."""
+    fields = [
+        row.id, row.actor_id, row.subject_id, row.window_id, row.kind, row.media_ref,
+        row.source_event_id, row.consent_subject_id, row.consent_revision, row.description,
+        row.description_origin, row.updated_at.astimezone(UTC).isoformat(),
+    ]
+    return sha256(json.dumps(fields, separators=(",", ":")).encode()).hexdigest()
+
+
 async def commit_read_outcome(
     session: AsyncSession,
     *,
@@ -577,6 +592,13 @@ async def commit_read_outcome(
     from ling.infra.models import utcnow as _utcnow
 
     transition(JobState.running, outcome.state)
+    fingerprint = None
+    if outcome.succeeded and outcome.evidence_ref:
+        evidence = await session.get(MediaEvidenceRow, outcome.evidence_ref, populate_existing=True)
+        if evidence and evidence.description:
+            fingerprint = video_digest(evidence)
+    if outcome.succeeded and call_id.startswith(WORK_VIDEO_PREFIX) and not fingerprint:
+        return False
     moment = now or _utcnow()
     result = await session.execute(
         update(MediaReadJob)
@@ -589,6 +611,7 @@ async def commit_read_outcome(
             state=outcome.state.value,
             error_code=outcome.error_code,
             result_ref=outcome.evidence_ref if outcome.succeeded else None,
+            result_digest=fingerprint,
             completed_at=moment,
             lease_owner=None,
             lease_until=None,
@@ -676,6 +699,7 @@ async def run_read_job(
     lease_owner: str,
     describer: MediaDescriber | None = None,
     service_factory: Callable[[AsyncSession], MediaEvidenceService] | None = None,
+    work_check: WorkCheck | None = None,
     now: datetime | None = None,
 ) -> ReadOutcome:
     """执行一次后台视频读取：`pending → running → 终态`。
@@ -763,7 +787,7 @@ async def run_read_job(
         return MediaEvidenceService(session, actor_id=get_settings().actor_id)
 
     # 冻结本次读取的来源，下载和推理时不占行锁。
-    request = _VideoRequest(call_id, generation, service_factory or default_service)
+    request = _VideoRequest(call_id, generation, service_factory or default_service, work_check)
     try:
         async with session_scope() as session:
             source = await request.target(session)
@@ -998,18 +1022,22 @@ class _VideoRequest:
     call_id: str
     generation: int
     factory: Callable[[AsyncSession], MediaEvidenceService]
+    work_check: WorkCheck | None
 
     async def target(
         self, session: AsyncSession, source: EvidenceView | None = None, *, lock: bool = False,
     ) -> EvidenceView:
         """取件、发送、降级和落库重查同一授权。只在落库事务加锁。"""
         from ling.domains.media.service import MediaEvidenceError
-        from ling.infra.models import MediaEvidenceRow
 
         row = await session.get(MediaReadJob, self.call_id, with_for_update=lock)
         if not row or row.lease_generation != self.generation or row.state != JobState.running:
             raise _ReadStopped(JobState.unknown, "lease_lost")
         if row.cancel_requested_at:
+            raise _ReadStopped(JobState.cancelled, "cancel_requested")
+        if self.call_id.startswith(WORK_VIDEO_PREFIX) and (
+            not self.work_check or not await self.work_check(session, row)
+        ):
             raise _ReadStopped(JobState.cancelled, "cancel_requested")
         if lock:
             await session.get(MediaEvidenceRow, row.evidence_id, with_for_update=True)
@@ -1200,3 +1228,47 @@ async def settle_dead_jobs(*, call_id: str | None = None) -> int:
             stmt = stmt.where(MediaReadJob.call_id == call_id)
         result = await session.execute(stmt)
         return int(getattr(result, "rowcount", 0) or 0)
+
+
+class _NoVideoEvent(Exception):
+    pass
+
+
+async def queue_work_video(
+    db: AsyncSession, *, call_id: str, clip: MediaEvidenceRow, now: datetime, until: datetime,
+) -> bool:
+    """原作业和事件一起入队。发生冲突时，不能认领别的请求已经排好的作业。"""
+    if not call_id.startswith(WORK_VIDEO_PREFIX) or not clip.subject_id or until <= now:
+        return False
+    job = MediaReadJob(
+        call_id=call_id, actor_id=clip.actor_id, subject_id=clip.subject_id,
+        window_id=clip.window_id, evidence_id=clip.id, request_key=call_id,
+        tool_version=MEDIA_READ_TOOL_VERSION, mode="video", feedback_mode="evidence_only",
+        authorization_ref=f"{clip.subject_id}:{clip.consent_revision}",
+        requested_at=now, deadline=min(until, now + MEDIA_READ_QUEUE_DEADLINE),
+        state=JobState.pending,
+    )
+    try:
+        async with db.begin_nested():
+            if not await enqueue_read_job(db, job=job, now=now):
+                raise _NoVideoEvent
+    except (IntegrityError, _NoVideoEvent):
+        return False
+    return True
+
+
+async def work_video(
+    db: AsyncSession, call_id: str, *, actor: str, now: datetime, cancel: bool,
+) -> MediaReadJob | None:
+    if not call_id.startswith(WORK_VIDEO_PREFIX):
+        return None
+    job = await db.get(MediaReadJob, call_id, with_for_update=True, populate_existing=True)
+    if not job or job.actor_id != actor:
+        return None
+    if cancel and job.state in ACTIVE_STATES:
+        job.cancel_requested_at = job.cancel_requested_at or now
+        if job.state == JobState.pending:
+            job.state = JobState.cancelled
+            job.completed_at = now
+        await db.flush()
+    return job

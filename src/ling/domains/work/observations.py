@@ -56,6 +56,7 @@ async def received(db, w, a, now, state, receipt=None):
     ev = record(db, w, kind, {"target": a.id, "state": state, "digest": digest(a.receipt)})
     if state == "succeeded":
         label = {
+            "media.watch_video": "已取得所选视频的描述",
             "desktop.write": "已通过记事本回读核对写入内容",
             "clock.now": "已查阅时间",
             "work.inspect": "已核对稿件",

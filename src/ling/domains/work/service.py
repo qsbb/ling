@@ -284,7 +284,7 @@ async def create(
         from ling.domains.work import jobs
 
         ensure(subject and not message and not segment and not req.interval_days, "仅限一次性关联")
-        if req.job.startswith("notepad:"):
+        if req.job.startswith(("notepad:", "video:")):
             grant = await jobs.select_input(
                 db, actor, subject, req.window_id, req.job, opt.background_tools
             )

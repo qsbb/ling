@@ -41,7 +41,7 @@ from ling.capabilities.external_plugins_service import PLUGIN_COMPLETED_TOPIC
 from ling.config import get_settings, warn_deprecated_env
 from ling.contracts.v1 import CapabilityDescriptor, LightInteractionAction, ReplyTarget
 from ling.domains.media.errors import MediaRefError
-from ling.domains.media.jobs import MEDIA_READ_TOPIC, STICKER_TAG_TOPIC
+from ling.domains.media.jobs import MEDIA_READ_TOPIC, STICKER_TAG_TOPIC, WORK_VIDEO_TOPIC
 from ling.domains.memory.extract import stream_memory_extract
 from ling.domains.memory.group_jargon import GROUP_JARGON_TOPIC
 from ling.infra.coordination import DANGLING_TURN_MINUTES
@@ -1716,6 +1716,7 @@ def make_media_fetcher(
 # 持久预算账本。多个并发媒体作业会在"额度检查"落地前把调用数放大。
 
 
+@handler(WORK_VIDEO_TOPIC)
 @handler(MEDIA_READ_TOPIC)
 async def handle_media_video_read(payload: dict) -> None:
     """跑一次后台视频读取。**业务终态由 jobs 自己落库**，这里只负责翻译。
@@ -1734,6 +1735,7 @@ async def handle_media_video_read(payload: dict) -> None:
     所以没有任何分支会走到它——如果哪天有人加进来，必须在这里显式拒绝执行。
     """
     from ling.domains.media.jobs import ReadJobError, run_read_job
+    from ling.kernel.work.domain_tools import valid_video
 
     call_id = str(payload.get("call_id") or "")
     if not call_id:
@@ -1748,6 +1750,7 @@ async def handle_media_video_read(payload: dict) -> None:
             call_id=call_id,
             lease_owner=WORKER_ID,
             describer=describer,
+            work_check=lambda db, job: valid_video(db, get_settings(), job),
         )
     except ReadJobError as exc:
         # 取件类：还没花钱，让 outbox 重排。
@@ -2570,7 +2573,7 @@ async def _media_worker_loop(stop: asyncio.Event, *, poll_seconds: float = 2.0) 
             # 而这条事件只由媒体 worker 消费。
             await reclaim_expired_outbox_leases()
             count = 0
-            for topic in (MEDIA_READ_TOPIC, STICKER_TAG_TOPIC):
+            for topic in (MEDIA_READ_TOPIC, WORK_VIDEO_TOPIC, STICKER_TAG_TOPIC):
                 if stop.is_set():
                     break
                 count += await drain_outbox(limit=1, only_topic=topic)
@@ -7736,7 +7739,7 @@ async def settle_outbox_event(
     # 放在事务**外**：业务作业是另一张表，和这条事件的确认没有原子性要求
     # （事件已经 dead，重放由人来做；业务终态只是让用户看到确定的结论）。
     # 失败也不回滚事件确认——那会让一条已经放弃的事件又回到 pending。
-    if went_dead and claim.topic == MEDIA_READ_TOPIC:
+    if went_dead and claim.topic in {MEDIA_READ_TOPIC, WORK_VIDEO_TOPIC}:
         call_id = str(dict(claim.payload or {}).get("call_id") or "")
         if call_id:
             try:
@@ -8122,7 +8125,9 @@ PERIODIC_JOBS: tuple[PeriodicJob, ...] = (
 
 #: 普通 worker **不认领**的 topic：它们慢（分钟级），放进串行循环会把整条
 #: 队列堵死。每一个都必须有专用 worker 消费，否则事件会永远 pending。
-MEDIA_EXCLUDED_FROM_MAIN_WORKER: frozenset[str] = frozenset({MEDIA_READ_TOPIC, STICKER_TAG_TOPIC})
+MEDIA_EXCLUDED_FROM_MAIN_WORKER: frozenset[str] = frozenset(
+    {MEDIA_READ_TOPIC, WORK_VIDEO_TOPIC, STICKER_TAG_TOPIC}
+)
 
 # 由 outbox 投递的 topic（不是周期任务，是事件驱动）。
 # `schedule.*` / `dream.*` / `sleep.*` 由 `life.schedule` 在到期边界投递，
@@ -8170,6 +8175,7 @@ OUTBOX_TOPICS: frozenset[str] = frozenset({
     # 消费**：普通 worker 在 `run_forever` 里用 `exclude_topics` 排除它，
     # 否则一条慢视频会把撤回/摘要/日程全堵在后面。
     MEDIA_READ_TOPIC,
+    WORK_VIDEO_TOPIC,
     STICKER_TAG_TOPIC,
 })
 

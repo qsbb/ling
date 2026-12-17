@@ -1,22 +1,46 @@
 """Issue an approved job to the owning service, then wait for that service's facts."""
 
 from datetime import timedelta
+from urllib.parse import urlsplit
 from uuid import uuid4
 
 from pydantic import TypeAdapter
 
 from ling.contracts.desktop import NoteText
 from ling.domains.desktop import service as desktop
+from ling.domains.media import jobs as media
+from ling.domains.media.describe import VIDEO_PROFILE
 from ling.domains.work import jobs, service
 from ling.domains.work.service import digest, ensure, record
-from ling.infra.models import DesktopDeviceRow, WorkAttempt, WorkRow
+from ling.infra.models import DesktopDeviceRow, WorkAttempt, WorkRow, utcnow
+from ling.infra.security import new_id
+from ling.kernel.solitude import config
 from ling.kernel.work import external
 
+WATCH = "media.watch_video"
 WRITE = "desktop.write"
 NOTE = TypeAdapter(NoteText)
 
 
-async def offer(db, w):
+async def video_route(db, settings):
+    cfg = await config(db, settings)
+    target = cfg.resolve_profile(VIDEO_PROFILE)
+    if not target.usable or not target.provider_id or not target.model_id:
+        return None
+    provider = cfg.providers[target.provider_id]
+    if provider.kind == "fake" and not cfg.test_mode:
+        return None
+    binding = cfg.routing_binding(VIDEO_PROFILE)
+    name = f"{target.provider_id} / {target.model_id}"
+    host = urlsplit(provider.base_url or "").hostname
+    if host:
+        name += f" · {host}"
+    if binding and cfg.can_fallback(binding):
+        name += f"（备用 {binding.fallback_provider_id} / {binding.fallback_model_id}）"
+    return digest([cfg.revision, provider.kind, provider.base_url, name]), name
+
+
+async def offer(db, w, settings):
     ref = w.source.get("input_job")
     if not ref or w.source["kind"] != "owner" or w.progress.get("external_blocked"):
         return None
@@ -30,6 +54,17 @@ async def offer(db, w):
     if not grant or grant != w.source["input_grant"]:
         return None
     version = digest([grant, scope, revision])
+    if ref.startswith("video:") and not w.source.get("job"):
+        route = await video_route(db, settings)
+        if route:
+            return {
+                "id": WATCH,
+                "kind": "video",
+                "approval": True,
+                "version": digest([version, route[0]]),
+                "purpose": "读取委托人选定的原私聊视频，args 为空对象。描述来自视频取样或已有记录。",
+                "schema": {"type": "object", "properties": {}, "additionalProperties": False},
+            }
     if ref == "notepad:paired":
         last = w.progress.get("latest")
         doc = await service.artifact(db, w, last)
@@ -65,11 +100,21 @@ async def prepare(db, w, a, item, drafts):
                 row.state not in service.UNKNOWN | {"succeeded", "waiting_job"},
                 "相同作业已执行或结果不明，不能重复登记",
             )
-    a.id = str(uuid4())
+    a.id = new_id("wvideo") if item["kind"] == "video" else str(uuid4())
     a.package = {**a.package, "domain": item["kind"], "effect": key}
 
 
-async def proposal(db, w, a, drafts):
+async def proposal(db, w, a, drafts, settings):
+    if a.package["domain"] == "video":
+        route = await video_route(db, settings)
+        if not route:
+            return None
+        return dict(
+            kind="video",
+            name="读取视频",
+            destination=route[1],
+            args={"evidence_id": w.source["input_job"][6:]},
+        )
     device = await db.get(DesktopDeviceRow, w.actor_id)
     if not device or jobs.pairing(device) != w.source["input_grant"]:
         return None
@@ -82,14 +127,23 @@ async def proposal(db, w, a, drafts):
 
 
 async def enqueue(db, w, a, drafts, now):
-    device = await desktop.lock_device(db, w.actor_id)
-    if not device or jobs.pairing(device) != w.source["input_grant"]:
-        return False
     until = min(a.expires_at, w.deadline) if w.deadline else a.expires_at
-    if not await desktop.queue_work_write(
-        db, device, task_id=a.id, text=drafts[a.package["args"]["ref"]], now=now, until=until
-    ):
-        return False
+    if a.package["domain"] == "video":
+        clip = await jobs.video(
+            db, w.actor_id, w.subject_id, w.window_id, w.source["input_job"][6:]
+        )
+        if not clip or jobs.original(clip) != w.source["input_grant"]:
+            return False
+        if not await media.queue_work_video(db, call_id=a.id, clip=clip, now=now, until=until):
+            return False
+    else:
+        device = await desktop.lock_device(db, w.actor_id)
+        if not device or jobs.pairing(device) != w.source["input_grant"]:
+            return False
+        if not await desktop.queue_work_write(
+            db, device, task_id=a.id, text=drafts[a.package["args"]["ref"]], now=now, until=until
+        ):
+            return False
     a.state = "waiting_job"
     w.wake_at = now + timedelta(seconds=2)
     w.spent += 1
@@ -97,7 +151,11 @@ async def enqueue(db, w, a, drafts, now):
     return True
 
 
-async def valid_job(db, settings, task_id, now):
+async def valid_video(db, settings, job):
+    return await valid_job(db, settings, job.call_id, utcnow(), video=job)
+
+
+async def valid_job(db, settings, task_id, now, *, video=None):
     from ling.kernel.work.calls import available
 
     a = await db.get(WorkAttempt, task_id, populate_existing=True)
@@ -105,16 +163,30 @@ async def valid_job(db, settings, task_id, now):
         not a
         or a.state != "waiting_job"
         or a.runner != "tool"
-        or a.package.get("domain") != "desktop"
+        or a.package.get("domain") != ("video" if video else "desktop")
     ):
         return False
     w = await db.get(WorkRow, a.work_id, populate_existing=True)
-    return w is not None and await available(db, w, a, settings, now) is not None
+    if not w or await available(db, w, a, settings, now) is None:
+        return False
+    return video is None or (
+        (video.actor_id, video.window_id, video.subject_id, video.mode)
+        == (w.actor_id, w.window_id, w.subject_id, "video")
+        and w.source["input_job"] == "video:" + video.evidence_id
+    )
 
 
 async def collect(db, w, a, now, *, permitted):
     from ling.kernel.work.calls import settle
 
+    if a.package["domain"] == "video":
+        job = await media.work_video(db, a.id, actor=w.actor_id, now=now, cancel=not permitted)
+        state = await jobs.collect_video(db, w, job, permitted=permitted)
+        if state is None:
+            w.wake_at = now + timedelta(seconds=2)
+            return False
+        await settle(db, w, a, now, state, {"verified": state == "succeeded"})
+        return True
     task = await desktop.work_task(db, w.actor_id, a.id, now, cancel=not permitted)
     if task and task.state in desktop.ACTIVE:
         w.wake_at = now + timedelta(seconds=2)

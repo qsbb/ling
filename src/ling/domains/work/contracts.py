@@ -24,8 +24,8 @@ class Strict(BaseModel):
 class Options(Strict):
     enabled: bool = True
     internal: bool = False
-    background_tools: list[Literal["http", "mcp", "desktop"]] = Field(
-        default_factory=list, max_length=3
+    background_tools: list[Literal["http", "mcp", "desktop", "video"]] = Field(
+        default_factory=list, max_length=4
     )
     runners: list[Literal["codex", "dsh", "pi"]] = Field(default_factory=list, max_length=3)
     budget: int = Field(default=32, ge=1, le=512, strict=True)
@@ -56,7 +56,9 @@ class Request(Strict):
     checks: list[TextCheck] = Field(default_factory=list, max_length=12)
     _check_text = field_validator("checks")(consistent)
     objective: Short
-    job: str | None = Field(default=None, pattern=r"^(media|desktop|notepad):[a-zA-Z0-9_-]{1,64}$")
+    job: str | None = Field(
+        default=None, pattern=r"^(media|desktop|notepad|video):[a-zA-Z0-9_-]{1,64}$"
+    )
     requirements: str = Field(default="", max_length=3000)
     material: str = Field(default="", max_length=16000)
     goal_id: str | None = Field(default=None, max_length=64)

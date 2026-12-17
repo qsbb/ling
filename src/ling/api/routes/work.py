@@ -12,7 +12,7 @@ from ling.domains.agenda.timeline import resolve_plan_timezone
 from ling.domains.work import jobs, service
 from ling.domains.work.contracts import Command, Options, Request
 from ling.infra.models import WorkEvent, WorkPolicy, WorkRow, utcnow
-from ling.kernel.work import boundaries, calls, external
+from ling.kernel.work import boundaries, calls, domain_tools, external
 
 
 def no_cache(response: Response):
@@ -88,7 +88,13 @@ async def listing(db: DbSession, auth: OwnerAuth, settings: SettingsDep):
 
 @router.get("/work-sources")
 async def sources(db: DbSession, auth: OwnerAuth, settings: SettingsDep):
-    return await jobs.menu(db, settings.actor_id, auth.user.subject_id)
+    _, options = await service.policy(db, settings.actor_id)
+    video_ready = (
+        options.enabled
+        and "video" in options.background_tools
+        and bool(await domain_tools.video_route(db, settings))
+    )
+    return await jobs.menu(db, settings.actor_id, auth.user.subject_id, video_ready=video_ready)
 
 
 @router.post("/work", status_code=202)
@@ -125,6 +131,7 @@ async def detail(wid: str, db: DbSession, auth: OwnerAuth, settings: SettingsDep
     ev = await service.artifact(db, w, item["latest"])
     return dict(
         **item,
+        job_result=await jobs.inspect(db, w),
         checks=w.source.get("checks", []),
         check_results=service.text_evidence(w, ev.data["body"]) if ev else [],
         discrepancies=w.progress.get("discrepancies", []),
