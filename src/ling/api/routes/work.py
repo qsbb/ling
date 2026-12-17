@@ -217,7 +217,11 @@ async def attempt_view(db, w, a, settings):
                 follow_ups=sum(x["kind"] == "follow_up" for x in p.get("exchanges", [])),
             )
         if a.state == "approval":
-            view["proposal"] = {k: p[k] for k in ("task", "input", "ticket")}
+            view["proposal"] = {
+                "task": p["task"],
+                "input": p["input"],
+                "ticket": {k: v for k, v in p["ticket"].items() if k != "authority"},
+            }
     else:
         view["superseded"] = True
     return view

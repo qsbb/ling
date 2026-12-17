@@ -7,8 +7,6 @@ import json
 from dataclasses import dataclass
 from urllib.parse import urlsplit
 
-from sqlalchemy import select
-
 from ling.capabilities.mcp_client import (
     MCP_SERVERS_FILENAME,
     McpHttpClient,
@@ -18,7 +16,7 @@ from ling.capabilities.mcp_client import (
 from ling.capabilities.tool_plugins import ToolPlugin, load_tool_plugins, register_tool_plugin
 from ling.capabilities.tools import ToolOutcome, ToolRegistry
 from ling.domains.work.service import UNKNOWN, attempts, digest, ensure, policy
-from ling.infra.models import User, Window, utcnow
+from ling.infra.models import Window, utcnow
 from ling.kernel import mcp_tools
 from ling.kernel.work import external
 
@@ -101,11 +99,7 @@ async def offers(db, w, settings):
     if not options.enabled or not options.background_tools:
         return []
     scope = await external.scope(db, w)
-    if scope is None or not await db.scalar(
-        select(User.id)
-        .where(User.subject_id == w.subject_id, User.role == "owner", User.disabled.is_(False))
-        .limit(1)
-    ):
+    if scope is None:
         return []
     window = await db.get(Window, w.window_id)
     scope.update(policy=rev, channel=window.channel)

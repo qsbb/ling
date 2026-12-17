@@ -8,7 +8,7 @@ from sqlalchemy import select
 
 from ling.capabilities import agent_runners
 from ling.domains.awareness.service import AwarenessService
-from ling.domains.work import plan
+from ling.domains.work import grants, plan
 from ling.domains.work.reviews import (
     exchanges_current,
     export_basis,
@@ -88,8 +88,11 @@ async def cleanup(stop, settings):
 async def scope(db, w):
     if w.progress.get("external_blocked"):
         return None
+    authority = await grants.principal(db, w.subject_id)
+    if not authority:
+        return None
     if not w.window_id:
-        return {}
+        return {"authority": authority}
     win = await db.get(Window, w.window_id)
     if win is None:
         return None
@@ -103,7 +106,11 @@ async def scope(db, w):
         privacy_revision=privacy.revision,
     ):
         return None
-    return {"window": win.external_tools_revision, "privacy": privacy.revision}
+    return {
+        "window": win.external_tools_revision,
+        "privacy": privacy.revision,
+        "authority": authority,
+    }
 
 
 async def ticket(db, w, name, *, require_runtime=True):
@@ -111,8 +118,10 @@ async def ticket(db, w, name, *, require_runtime=True):
     if spec is None and not require_runtime:
         # API hosts need the same declaration but no access to the worker runtime.
         spec, _ = agent_runners.declaration(name)
+    if spec is None:
+        return None
     origin = await scope(db, w)
-    if spec is None or origin is None:
+    if origin is None:
         return None
     check = await probes.execution_check(db, w.actor_id, name, spec)
     if check is None:
@@ -123,6 +132,8 @@ async def ticket(db, w, name, *, require_runtime=True):
         "model": spec.model,
         "network": spec.network,
         "binding": digest(spec.model_dump(mode="json")),
+        # Accepted evidence depends on the source; new dispatch also needs a current approver.
+        "authority": origin.pop("authority"),
         "origin": origin,
         "protocol": agent_runners.protocol(name, spec),
     }
