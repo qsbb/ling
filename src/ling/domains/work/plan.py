@@ -84,7 +84,7 @@ def sufficient(p):
     return all(not n["required"] or n["name"] in p.get("done", {}) for n in p.get("plan", []))
 
 
-async def choices(db, w, now):
+async def choices(db, w, now, *, lock=False):
     q = (
         select(WorkRow)
         .where(
@@ -101,6 +101,8 @@ async def choices(db, w, now):
     )
     from ling.domains.work.service import current
 
+    if lock:
+        q = q.with_for_update(read=True)
     return [
         {
             "id": x.id,
@@ -173,16 +175,16 @@ async def wake_conditions(db, actor, now):
             record(db, w, "goal_changed")
 
 
-async def life_view(db, actor):
+async def life_view(db, actor, *, lock=False):
     from ling.domains.work.service import current
 
-    goals = await db.scalars(
+    goal_query = (
         select(GoalRow)
         .where(GoalRow.actor_id == actor, GoalRow.state == "active")
         .order_by(GoalRow.updated_at.desc())
         .limit(8)
     )
-    rows = await db.scalars(
+    work_query = (
         select(WorkRow)
         .where(
             WorkRow.actor_id == actor, WorkRow.subject_id.is_(None), WorkRow.state != "forgotten"
@@ -190,6 +192,11 @@ async def life_view(db, actor):
         .order_by(WorkRow.updated_at.desc())
         .limit(8)
     )
+    if lock:
+        goal_query = goal_query.with_for_update(read=True)
+        work_query = work_query.with_for_update(read=True)
+    goals = await db.scalars(goal_query)
+    rows = await db.scalars(work_query)
     return {
         "长期方向": [{"id": g.id, "title": g.title} for g in goals],
         "自己在做或做过的事": [

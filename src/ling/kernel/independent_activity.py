@@ -339,8 +339,7 @@ async def consider(
         settings, router, motive, {"刚开始的时段": title, **clues},
         profile="life.action", timeout=MOTIVE_TIMEOUT_SECONDS, reflection_menu=menu,
     )
-    if enabled:
-        # A forgotten title or note must not seed a new intention through this decision.
+    if enabled and choice.get("action") in ("reflect", "reread"):
         async with session_scope() as session:
             if ((await work.policy(session, settings.actor_id))[0] != work_revision
                     or await life_view(session, settings.actor_id) != initiatives):
@@ -374,6 +373,12 @@ async def consider(
         if not await source_visibility(session, actor=settings.actor_id, ref=ref, window_id=None, subject_id=None, kind="act"):
             diag.record("activity", "activity_decision", "denied", stage="authorize",
                         code="source_unavailable", executed=False, owner_only=True)
+            return
+        # Keep only the short handoff transaction locked, never the model call.
+        if enabled and (
+            (await work.policy(session, settings.actor_id))[0] != work_revision
+            or await life_view(session, settings.actor_id, lock=True) != initiatives
+        ):
             return
         if choice["action"] == "work":
             from ling.domains.work.contracts import Request

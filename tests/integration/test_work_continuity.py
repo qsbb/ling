@@ -162,9 +162,11 @@ async def test_forgotten_choice_invalidates_inflight_draft(logged_in):
     assert (await get(e, primary))["latest"]
 
 
-async def test_forgotten_initiative_during_choice(logged_in):
+@pytest.mark.parametrize("during", ["model", "handoff"])
+async def test_forgotten_initiative_during_choice(logged_in, monkeypatch, during):
     from datetime import timedelta
 
+    from ling.domains.work import service
     from ling.infra.models import utcnow
     from ling.kernel.independent_activity import consider
     from tests.integration.test_solitude import _start
@@ -179,13 +181,26 @@ async def test_forgotten_initiative_during_choice(logged_in):
     async def forget():
         (entry,) = model.inputs[-1]["自己在做或做过的事"]
         assert entry["id"] == old["id"]
-        await command(e, old["id"], "forget")
+        if during == "model":
+            await command(e, old["id"], "forget")
         return dict(action="work", goal=entry["objective"])
 
     later = now + timedelta(days=1)
     second = await _start(e, later)
+    if during == "handoff":
+        serialize = service.serialize
+
+        async def handoff(db, key):
+            await serialize(db, key)
+            if key == "initiative:" + second["source_activity_id"]:
+                monkeypatch.setattr(service, "serialize", serialize)
+                await command(e, old["id"], "forget")
+
+        monkeypatch.setattr(service, "serialize", handoff)
+
     model = Model(forget, dict(action="work", goal="新站名"))
     await consider(e.settings, model, now=later, **second)
+    await get(e, old["id"], code=404)
     assert (await e.client.get("/v1/work")).json() == []
     await consider(e.settings, model, now=later, **second)
     assert "旧站名" not in str(model.inputs[-1])
