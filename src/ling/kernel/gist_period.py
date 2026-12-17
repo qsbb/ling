@@ -20,7 +20,8 @@ from ling.infra.models import MemoryGistBatch as Batch
 from ling.infra.models import Message, Subject, Window
 from ling.infra.security import new_id
 from ling.kernel import behavior, reflection
-from ling.models.router import ModelRouter
+from ling.kernel.gist_metrics import GistAttempt
+from ling.models.router import ModelRouter, RequestWithdrawn
 from ling.ports.config import ConfigReader
 from ling.settings.window_policy import lock_dialogue_config
 
@@ -100,6 +101,7 @@ def _parents(rows: dict[str, tuple[Gist, Batch]]) -> dict[str, int]:
 
 async def run(
     payload: dict, router: ModelRouter | None, config: Callable[[AsyncSession], ConfigReader],
+    *, attempt: GistAttempt,
 ) -> None:
     lease = reflection.active_lease.get()
 
@@ -138,16 +140,36 @@ async def run(
         ]
         inputs = {key: e.title + " " + e.gist for key, (e, _) in members.items()}
     if not router or not cfg.resolve_profile("memory.extract").usable:
+        attempt.code = "model_unavailable"
         raise RuntimeError("阶段整理模型未就绪")
+
+    async def recheck() -> None:
+        async with session_scope() as db:
+            current = await config(db).effective()
+            if not current.memory.can_consolidate or not await valid(db):
+                raise RequestWithdrawn
+            if current.revision != cfg.revision or persona != await reflection.reflection_persona(
+                db, root.persona_id, group=False,
+            ):
+                raise RequestWithdrawn
+            fresh = await _snapshot(db, subject, window, current.memory.max_retention_days)
+            if _parents(fresh) != versions or [g.id for g, _ in fresh.values()] != cohort:
+                raise RequestWithdrawn
+
+    attempt.begin("review")
     proposal = await behavior.request_behavior(
         router, cfg, profile="memory.extract", prompt=PERIOD_PROMPT, observation={
             "persona": persona, "experiences": material,
-        }, require_stop=True, limit=4096, timeout=45, allow_fallback=False,
+        }, require_stop=True, limit=4096, timeout=45, allow_fallback=False, recheck_authorization=recheck,
+        observe=attempt.observe, on_failure=attempt.failed,
     )
     try:
         review = validate_review(proposal, inputs, {key: b.id for key, (_, b) in members.items()})
     except ValueError:
+        if attempt.code == "review":
+            attempt.code = "invalid_output"
         raise RuntimeError("阶段回想未通过核对") from None
+    attempt.code = "stale"
 
     async with session_scope() as db:
         await db.scalar(select(Subject.id).where(Subject.id == subject).with_for_update())
@@ -215,3 +237,4 @@ async def run(
             remaining = await _snapshot(db, subject, window, cfg.memory.max_retention_days)
             if len(_parents(remaining)) >= 2:
                 await queue_period(db, next(iter(remaining.values()))[1])
+    attempt.complete(len(review.memories), "stored" if review.memories else "empty")

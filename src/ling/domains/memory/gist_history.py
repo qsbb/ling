@@ -151,22 +151,23 @@ async def control(
     return status(row)
 
 
-async def advance(db: AsyncSession, payload: dict, policy: MemoryPolicy) -> None:
+async def advance(db: AsyncSession, payload: dict, policy: MemoryPolicy) -> int | None:
     subject = await db.scalar(select(Sweep.subject_id).where(Sweep.run_id == payload["sweep"]))
     if not subject:
-        return
+        return None
     await db.scalar(select(Subject.id).where(Subject.id == subject).with_for_update())
     row = await db.get(Sweep, subject, with_for_update=True, populate_existing=True)
     if not row or row.state != "running" or row.run_id != payload["sweep"] or row.step != payload.get("step"):
-        return
+        return None
     if not policy.can_consolidate or not await _available(db, subject):
         row.state = "paused"
-        return
+        return None
     query = await eligible(db, subject, policy, row.through)
     if row.cursor_at is not None:
         query = query.where(tuple_(Message.created_at, Message.id) > (row.cursor_at, row.cursor_id))
     page = (await db.execute(query.order_by(Message.created_at, Message.id).limit(PAGE + 1))).all()
     current = page[:PAGE]
+    added = 0
     if current:
         added = await schedule_history_page(
             db, rows=((msg, window) for msg, window in current), subject_id=subject, policy=policy,
@@ -180,3 +181,4 @@ async def advance(db: AsyncSession, payload: dict, policy: MemoryPolicy) -> None
         row.state = "complete"
     else:
         await _queue(db, row)
+    return added

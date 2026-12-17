@@ -190,6 +190,10 @@ if TYPE_CHECKING:
 # 排队最长等待：8 秒（32 × 0.25）。超过就放弃对外流式，
 # 内容仍落库，前端最终能拿到完整消息。
 logger = logging.getLogger("ling.kernel.turn")
+_GIST_COUNTS = (
+    "gist_candidates", "gist_shortlist", "gist_selected",
+    "recent_candidates", "recent_shortlist", "recent_selected",
+)
 
 ARBITER_WAIT_STEPS = 32
 ARBITER_WAIT_SECONDS = 0.25
@@ -2918,6 +2922,14 @@ class TurnCoordinator:
                 from ling.config import get_settings
 
                 meta = compiled.meta if compiled is not None else {}
+                if "gist_candidates" in meta:
+                    record(
+                        "memory", "recall", "observed", stage="gist", owner_only=True,
+                        attempt=attempt, turn_id=turn_id,
+                        gist_candidates=meta.get("gist_candidates"), gist_shortlist=meta.get("gist_shortlist"),
+                        gist_selected=meta.get("gist_selected"), recent_candidates=meta.get("recent_candidates"),
+                        recent_shortlist=meta.get("recent_shortlist"), recent_selected=meta.get("recent_selected"),
+                    )
                 # 分开统计两次调用。行为决策的首帧不代表对方看到了回复。
                 outcomes = behavior_state.outcomes + stream_state.outcomes
                 usage = [item.usage for item in outcomes if item.usage is not None]
@@ -3030,7 +3042,7 @@ class TurnCoordinator:
             for key in (
                 "group_history_status", "experience_recall", "experience_source_ids", "static_prefix_hash",
                 "system_message_count", "light_turn", "group_address", "participation_scenario",
-                "participation_scenario_source", "persona_revision",
+                "participation_scenario_source", "persona_revision", *_GIST_COUNTS,
             ):
                 if key in compiled.meta:
                     context[key] = compiled.meta[key]

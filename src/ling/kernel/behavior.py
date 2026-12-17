@@ -6,13 +6,18 @@ import asyncio
 import json
 import logging
 import time
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
+from typing import TypedDict
 
 from ling.models.router import ModelRouter, StreamOutcome
 from ling.ports.config import EffectiveConfig
 from ling.ports.model import ChatMessageIn, ImagePart, ModelChunkKind, ModelError
 
 logger = logging.getLogger(__name__)
+
+
+class _StreamChecks(TypedDict, total=False):
+    recheck_authorization: Callable[[], Awaitable[None]]
 
 
 def _unique_fields(pairs: list[tuple[str, object]]) -> dict:
@@ -28,6 +33,7 @@ async def request_behavior(
     router: ModelRouter, config: EffectiveConfig, *, prompt: str, observation: dict,
     profile: str = "life.action", timeout: float = 20, limit: int = 4096, require_stop: bool = False,
     allow_fallback: bool = False,
+    recheck_authorization: Callable[[], Awaitable[None]] | None = None,
     images: tuple[ImagePart, ...] = (),
     on_failure: Callable[[str], None] | None = None,
     cancelled: Callable[[], bool] | None = None, observe: Callable[[StreamOutcome], None] | None = None,
@@ -35,6 +41,9 @@ async def request_behavior(
     """只收一个 JSON 对象。即时外部动作还必须有唯一的正常结束帧。"""
     started = time.monotonic()
     status = "invalid"
+    checks: _StreamChecks = {}
+    if recheck_authorization:
+        checks["recheck_authorization"] = recheck_authorization
     try:
         text = ""
         done = False
@@ -42,6 +51,7 @@ async def request_behavior(
             async for chunk, outcome in router.stream(
                 config, profile=profile,
                 allow_fallback=allow_fallback and not require_stop,
+                **checks,
                 messages=[
                     ChatMessageIn(role="system", content=prompt),
                     ChatMessageIn(role="user", content=json.dumps(observation, ensure_ascii=False), images=images),

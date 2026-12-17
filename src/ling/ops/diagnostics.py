@@ -64,6 +64,7 @@ ACTIONS = {
     "worker": "后台服务",
     "embedding_backfill": "记忆向量补算",
     "memory_consolidate": "睡眠期记忆整理",
+    "gist_consolidate": "整理经历",
     "memory_purge": "记忆清理",
     "graph_rebuild": "记忆星图重建",
     "media_describe": "媒体描述",
@@ -234,6 +235,9 @@ _METRICS = frozenset(
         "parts_total",
         "parts_sent",
         "count",
+        "model_requests", "usage_reports", "prompt_tokens", "completion_tokens",
+        "gist_candidates", "gist_shortlist", "gist_selected",
+        "recent_candidates", "recent_shortlist", "recent_selected",
     ]
 )
 _FLAGS = frozenset(["retryable", "fallback", "called", "executed", "is_group"])
