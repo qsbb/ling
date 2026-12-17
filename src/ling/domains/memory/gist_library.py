@@ -10,12 +10,14 @@ from sqlalchemy import and_, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ling.domains.memory.gist_history import eligible
-from ling.domains.memory.gist_store import TOPIC, enqueue, schedule_history_page
+from ling.domains.memory.gist_retries import retry_pending as retry_pending
+from ling.domains.memory.gist_retries import summary
+from ling.domains.memory.gist_store import schedule_history_page
 from ling.domains.memory.purge import has_open_purge
 from ling.infra.gist_privacy import available_batch, not_folded
 from ling.infra.models import MemoryGist as Gist
 from ling.infra.models import MemoryGistBatch as Batch
-from ling.infra.models import Message, OutboxEvent, Subject, utcnow
+from ling.infra.models import Message, Subject, utcnow
 from ling.ports.config import MemoryPolicy
 
 
@@ -62,7 +64,7 @@ async def page(
     after: tuple[datetime, str] | None = None, cursor: Callable[[datetime, str], str] | None = None,
 ) -> dict:
     if policy.gist_mode != "active":
-        return {"items": [], "total": 0, "offset": offset, "limit": limit, "has_more": False, "pending": 0}
+        return {"items": [], "total": 0, "offset": offset, "limit": limit, "has_more": False, "pending": 0, "retryable": 0}
     stmt = select(Gist, Batch).join(Batch, Batch.id == Gist.batch_id).where(
         *visible(subject, policy), not_folded(subject, policy.max_retention_days),
     )
@@ -87,13 +89,11 @@ async def page(
     )).all()
     zone = await display_zone(db, subject)
     items = [brief(item, batch, zone) for item, batch in rows[:limit]]
-    pending = await db.scalar(select(func.count()).select_from(Batch).where(
-        *visible(subject, policy, ready=False), Batch.processed < Batch.version,
-    ))
+    progress = await summary(db, subject, policy)
     more = len(rows) > limit
     result = {
         "items": items, "total": total, "offset": offset, "limit": limit,
-        "has_more": more, "pending": pending,
+        "has_more": more, **progress,
     }
     if cursor:
         result["next_cursor"] = cursor(rows[limit - 1][0].mentioned_at, rows[limit - 1][0].id) if more else None
@@ -162,19 +162,3 @@ async def prepare_history(db: AsyncSession, subject: str, policy: MemoryPolicy) 
     return await schedule_history_page(
         db, rows=((msg, window) for msg, window in reversed(rows)), subject_id=subject, policy=policy,
     )
-
-
-async def retry_pending(db: AsyncSession, subject: str, policy: MemoryPolicy) -> int:
-    await db.scalar(select(Subject.id).where(Subject.id == subject).with_for_update())
-    running = select(OutboxEvent.id).where(
-        OutboxEvent.subject_id == subject, OutboxEvent.topic == TOPIC,
-        OutboxEvent.state.in_(("pending", "in_flight")),
-        OutboxEvent.payload["batch_id"].as_string() == Batch.id,
-        OutboxEvent.payload["version"].as_integer() == Batch.version,
-    ).correlate(Batch).exists()
-    batches = list(await db.scalars(select(Batch).where(
-        *visible(subject, policy, ready=False), Batch.version > Batch.processed, ~running,
-    ).order_by(Batch.updated_at).limit(32).with_for_update()))
-    for batch in batches:
-        await enqueue(db, batch)
-    return len(batches)

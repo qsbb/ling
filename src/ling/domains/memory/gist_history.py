@@ -102,6 +102,20 @@ async def preview(db: AsyncSession, subject: str, policy: MemoryPolicy) -> dict:
     return result
 
 
+async def interrupted(db: AsyncSession, subject: str, generation: int) -> str | None:
+    """An active scan with no worker for its current page needs a new step."""
+    active = select(OutboxEvent.id).where(
+        OutboxEvent.subject_id == subject, OutboxEvent.topic == TOPIC,
+        OutboxEvent.forget_generation == generation, OutboxEvent.state.in_(("pending", "in_flight")),
+        OutboxEvent.payload["sweep"].as_string() == Sweep.run_id,
+        OutboxEvent.payload["step"].as_integer() == Sweep.step,
+    ).correlate(Sweep).exists()
+    run = await db.scalar(select(Sweep.run_id).where(
+        Sweep.subject_id == subject, Sweep.state == "running", ~active,
+    ))
+    return run if run and await _available(db, subject) else None
+
+
 async def _queue(db: AsyncSession, row: Sweep) -> None:
     db.add(OutboxEvent(
         id=new_id("obx"), topic=TOPIC, subject_id=row.subject_id,
