@@ -20,6 +20,9 @@ def draft(title: str = TITLE, gist: str = GIST) -> dict:
 
 @pytest.mark.parametrize("raw, text", [
     (RAW, "我 怕 打 雷！"),
+    (RAW, "我怕打雷这件事"),
+    (RAW, "关于我怕打雷的话题"),
+    ("不要催我", "关于不要催我"),
     ("不要催我", "她交代“不要催我”。"),
     ("不要催我", "他说「不要催我」。"),
     ("I ran!", "Ｉ ＲＡＮ"),

@@ -135,6 +135,15 @@ def _copied(text: str, cited: list[str], *, span: int = 18) -> bool:
     bare = _ATTRIBUTION.sub("", content, count=1)
     if content in cited or (bare and bare in cited):
         return True
+    # A generic heading can surround the whole remark. Keep real context
+    # such as a person's name inside a description of their preferred address.
+    core = bare.removeprefix("关于")
+    for suffix in ("这件事情", "这件事", "这回事", "这句话", "这句话的事", "这件小事", "的事情", "的事", "的话题"):
+        if core.endswith(suffix):
+            core = core.removesuffix(suffix)
+            break
+    if core and core in cited:
+        return True
     # Changing only the person in the middle of an otherwise intact
     # sentence is still a quote. Keep a natural change of subject possible
     # for a compact fact such as “对方不喝酒”.
