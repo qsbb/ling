@@ -1193,3 +1193,37 @@ it('逐字验收只按本次保存的原文判断，用户可以修订条件', a
   expect(calls[1]?.checks).toEqual([{ text: '东山站', present: true }, { text: '内部注释', present: false }]);
   expect(await panel.evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
 }, TIMEOUT);
+
+it('持续事项把本地工具记录与助手区分开，停止调用后可以继续', async ctx => {
+  if (skip(ctx)) return;
+  const page = await openRoute('/world', { width: 375, height: 860 }, 'life-presence');
+  page.setDefaultTimeout(4500);
+  let stopped = false;
+  await page.route('**/v1/work**', async route => {
+    const req = route.request();
+    const path = new URL(req.url()).pathname;
+    const item = { id: 'story', version: stopped ? 9 : 8, revision: 1, objective: '比对旅行册',
+      state: stopped ? 'ready' : 'tool', delivery: { mode: 'none', state: 'none' }, budget: 12, spent: 4 };
+    if (path === '/v1/work') return route.fulfill(json([item]));
+    if (path.endsWith('/events')) return route.fulfill(json([]));
+    if (path.endsWith('/commands')) {
+      const data = req.postDataJSON();
+      stopped = data.action === 'stop_tool' && data.target === 'clock' && data.expected === 8;
+      return route.fulfill(json(item));
+    }
+    return route.fulfill(json({ ...item, requirements: '', plan: [], attempts: [
+      { id: 'diff', runner: 'tool', tool: 'work.inspect', receipt: { tool: 'work.inspect', data: '正文保持原样', truncated: true }, state: 'succeeded' },
+      { id: 'clock', runner: 'tool', tool: 'clock.now', receipt: {}, state: stopped ? 'cancelled' : 'prepared' },
+    ] }));
+  });
+  await page.getByText('持续事项', { exact: true }).click();
+  await page.getByRole('button', { name: /比对旅行册/ }).click();
+  const panel = page.locator('.work-panel');
+  await panel.getByText('查看工具结果').click();
+  await panel.getByText('正文保持原样').waitFor();
+  await panel.getByText(/仅显示部分结果/).waitFor();
+  expect(await panel.getByText('停止此助手').count()).toBe(0);
+  await panel.getByRole('button', { name: '停止调用' }).click();
+  await panel.getByText(/查阅时间 · 已停止/).waitFor();
+  expect(stopped).toBe(true);
+}, TIMEOUT);

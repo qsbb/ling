@@ -26,9 +26,10 @@ export interface Item {
 export interface Assignment {
   id: string;
   runner: string;
+  tool?: string;
   state: string;
   expires_at: string;
-  receipt: { report?: string; review?: string; native?: string; usage?: string; tokens?: number };
+  receipt: { data?: string; truncated?: boolean; observed_at?: string; report?: string; review?: string; native?: string; usage?: string; tokens?: number };
   proposal?: { task: string; input: string; ticket: { destination: string; model: string; network: string } };
 }
 export interface TextCheck {

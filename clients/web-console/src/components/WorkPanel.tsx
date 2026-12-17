@@ -7,6 +7,9 @@ import { requestKey, work, type Assignment, type Detail, type TextCheck, type It
 import '../work.css';
 
 const labels: Record<string, string> = {
+  tool: '等待工具', tool_registered: '登记工具调用', tool_started: '领取工具调用', tool_blocked: '工具未执行',
+  tool_result: '记录工具结果', tool_late: '工具结果已过时', stop_tool: '停止调用', denied: '未获许可',
+  plan_recovered: '找回保留稿', timeout: '调用超时',
   wait_job: '等待原作业', job_receipt: '取得作业结果', restore_review: '备份恢复后待核对', succeeded: '已成功', running: '进行中',
   ready: '待继续', thinking: '正在考虑', completed: '已完成', paused: '已暂停', cancelled: '已停止',
   receipt: '等待交付核实', negotiation: '需要协商', review: '需要复核', expired: '已过期', children: '等待助手',
@@ -117,6 +120,23 @@ function NewWork({ done }: { done: () => void }) {
 }
 
 type Command = (action: string, data?: object) => void;
+
+const toolNames: Record<string, string> = { 'work.inspect': '核对稿件', 'clock.now': '查阅时间' };
+
+function ToolCall({ a, act }: { a: Assignment; act: Command }) {
+  const name = a.tool ? toolNames[a.tool] ?? a.tool : '工具调用';
+  return <div className="work-branch">
+    <strong>{name} · {label(a.state)}</strong>
+    {a.receipt.data && <details>
+      <summary>查看工具结果</summary>
+      {a.receipt.truncated && <small>仅显示部分结果</small>}
+      <pre>{a.receipt.data}</pre>
+      {a.receipt.observed_at && <small>{formatSessionTime(a.receipt.observed_at)}</small>}
+    </details>}
+    {['prepared', 'active'].includes(a.state) &&
+      <button className={button} onClick={() => act('stop_tool', { target: a.id })}>停止调用</button>}
+  </div>;
+}
 
 function Branch({ a, act }: { a: Assignment; act: Command }) {
   const p = a.proposal;
@@ -263,7 +283,9 @@ function Progress({ item, reload }: { item: Item; reload: () => void }) {
         <button className={button} disabled={!revisionText.trim()}>更新要求{date && '及截止时间'}</button>
       </form>}
       <Delivery key={item.delivery.mode} item={item} act={act} />
-      {detail.attempts.filter(a => !['self','delivery'].includes(a.runner)).map(a => <Branch key={a.id} a={a} act={act} />)}
+      {detail.attempts.filter(a => !['self','delivery'].includes(a.runner)).map(a => a.runner === 'tool'
+        ? <ToolCall key={a.id} a={a} act={act} />
+        : <Branch key={a.id} a={a} act={act} />)}
       <details><summary>执行记录</summary>
         {events.map(e => <div key={e.seq} className="work-event">
           <time>{formatSessionTime(e.at)}</time>{label(e.kind)} {e.reason} {e.explanation}
