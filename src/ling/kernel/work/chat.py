@@ -1,9 +1,11 @@
 """A turn-local work menu bound to the witnessed private message."""
 
 import json
+from dataclasses import replace
 
 from pydantic import ValidationError
 from sqlalchemy import select
+from sqlalchemy.exc import SQLAlchemyError
 
 from ling.capabilities.tools import ToolRisk, ToolSpec
 from ling.domains.agenda.timeline import resolve_plan_timezone
@@ -143,11 +145,8 @@ async def menu(db, actor, subject, source):
     return await visible(db, actor, subject, source, cross_device=cross)
 
 
-def tool(actor, subject, wid, turn, entries):
-    candidates = {row["id"]: row for row in entries}
-    spec = ToolSpec(
-        "work_manage",
-        "1",
+def describe(entries):
+    return (
         "只在收到持续委托并决定接手时 start，按原来信登记本地工作。闲聊不用。已约定交稿选 delivery=deliver，只通知选 notify。两者均需本人在持续事项里另行授权，未获授权不能发。"
         "旧委托用 find 加 query 搜本会话原话中的关键词，more 表示还有结果，可缩小范围。找不到或多项含义相近时向本人确认。"
         "进度 status，暂停 pause、继续 resume、停止整项 cancel、回答问题 answer、撤回助手和工具外送 withdraw、取消本次发送 cancel_notice。"
@@ -166,7 +165,171 @@ def tool(actor, subject, wid, turn, entries):
                 for item in entries
             ],
             ensure_ascii=False,
-        ),
+        )
+    )
+
+
+class WorkView:
+    """Each menu and forwarded receipt is scoped to this private conversation."""
+
+    def __init__(self, actor, subject, window, entries):
+        self.actor = actor
+        self.subject = subject
+        self.window = window
+        self.menu_ids = [row["id"] for row in entries]
+        self.candidates = {row["id"]: row for row in entries}
+        self.disclosed = {}
+
+    async def permitted(self):
+        if not self.candidates:
+            return set(), set()
+        ok = set()
+        origins = set()
+        try:
+            async with independent_session_scope() as db:
+                if (
+                    not await service.private(db, self.actor, self.subject, self.window)
+                    or not (await service.policy(db, self.actor))[1].enabled
+                    or not (await published_dialogue_policy(db)).tools_enabled
+                ):
+                    return set(), set()
+                privacy = await AwarenessService(db).policy(self.subject)
+                cross = privacy.mode == IsolationMode.continuous and await ConsentService(
+                    db
+                ).is_active(self.subject, "memory.cross_device")
+                q = select(WorkRow).where(
+                    WorkRow.actor_id == self.actor,
+                    WorkRow.subject_id == self.subject,
+                    WorkRow.window_id.is_not(None),
+                    WorkRow.id.in_(self.candidates),
+                )
+                for w in await db.scalars(q):
+                    same = w.window_id == self.window
+                    before = self.candidates[w.id]
+                    if not (same or cross) or not await service.origin_current(db, w):
+                        continue
+                    if same:
+                        origins.add(w.id)
+                    if before.get("sources_changed"):
+                        if same and (w.cursor, w.state) == (before["version"], before["state"]):
+                            ok.add(w.id)
+                    elif (
+                        await service.sources_current(db, w)
+                        and await brief(db, w, same=same) == before
+                    ):
+                        ok.add(w.id)
+        except (SQLAlchemyError, ValidationError):
+            # The optional work menu may disappear; private facts cannot be assumed current.
+            return set(), set()
+        return ok, origins
+
+    async def current(self):
+        allowed, _ = await self.permitted()
+        return self.disclosed.keys() <= allowed
+
+    @staticmethod
+    def _omit_pairs(messages, readable):
+        # A model may have copied the old menu into a search phrase. Omit the
+        # original proposal and its matching result together, never invent arguments.
+        omitted = set()
+        history = []
+        for msg in messages:
+            if msg.role == "assistant" and msg.tool_calls:
+                kept = []
+                for call in msg.tool_calls:
+                    if call.name == "work_manage":
+                        try:
+                            args = call.parsed_arguments()
+                        except ValueError:
+                            args = {}
+                        if (
+                            not isinstance(args.get("id"), str)
+                            or args["id"] not in readable
+                            or "query" in args
+                            or "checks" in args
+                        ):
+                            omitted.add(call.provider_call_id)
+                            continue
+                    kept.append(call)
+                if not kept and not msg.content:
+                    continue
+                msg = replace(msg, tool_calls=tuple(kept))
+            if msg.role == "tool" and msg.provider_call_id in omitted:
+                continue
+            history.append(msg)
+        messages[:] = history
+
+    def _available(self, data, allowed):
+        if data.get("sources_changed") is True:
+            key = data.get("id")
+            return (
+                key in allowed
+                and self.candidates[key].get("sources_changed")
+                and data["state"] == self.candidates[key]["state"]
+            )
+        if "matches" in data:
+            for match in data["matches"]:
+                key = match["id"]
+                if (
+                    key not in allowed
+                    or match["objective"] != self.candidates[key].get("objective", "")[:72]
+                ):
+                    return False
+            return True
+        key = data.get("id")
+        return key in allowed and data == json.loads(receipt(self.candidates[key]))
+
+    async def project(self, definitions, messages):
+        """Refresh the menu and the tool history just before each outbound model call."""
+        allowed, origins = await self.permitted()
+        visible = {
+            k: tuple(
+                self.candidates[k].get(field) for field in ("objective", "progress", "question")
+            )
+            for k in allowed
+        }
+        if any(visible.get(k) != text for k, text in self.disclosed.items()):
+            self._omit_pairs(messages, allowed | origins)
+        self.disclosed = visible
+        for tool in definitions:
+            if tool["name"] == "work_manage":
+                tool["description"] = describe(
+                    [
+                        self.candidates[k]
+                        for k in self.menu_ids
+                        if k in allowed and not self.candidates[k].get("sources_changed")
+                    ]
+                )
+        for i, msg in enumerate(messages):
+            if msg.role != "tool":
+                continue
+            try:
+                payload = json.loads(msg.content)
+            except json.JSONDecodeError:
+                continue
+            if (
+                not isinstance(payload, dict)
+                or payload.get("tool_id") != "work_manage"
+                or not payload.get("data")
+            ):
+                continue
+            text = payload["data"]
+            # Data-free denials are plain text. A real work receipt is JSON.
+            if not payload.get("truncated") and (
+                not text.startswith("{") or self._available(json.loads(text), allowed)
+            ):
+                continue
+            payload["data"] = "这份事项详情已不可用，请重新查询当前状态"
+            messages[i] = replace(msg, content=json.dumps(payload, ensure_ascii=False))
+
+
+def tool(view, turn):
+    actor, subject, wid = view.actor, view.subject, view.window
+    candidates = view.candidates
+    spec = ToolSpec(
+        "work_manage",
+        "1",
+        describe(list(candidates.values())),
         ToolRisk.reversible,
         False,
         True,
@@ -306,7 +469,8 @@ def tool(actor, subject, wid, turn, entries):
                             )
                         ):
                             return "请回到原会话处理"
-                        return json.dumps(await brief(db, w, same=False))
+                        candidates[w.id] = await brief(db, w, same=False)
+                        return json.dumps(candidates[w.id])
                     if action != "status":
                         c = Command(
                             action=action,
@@ -317,10 +481,11 @@ def tool(actor, subject, wid, turn, entries):
                         )
                         await service.control(db, w, c, ["chat", message.id], message=message)
                         if not fresh:
-                            return json.dumps(
-                                {"id": w.id, "state": w.state, "sources_changed": True}
-                            )
-                return receipt(await brief(db, w))
+                            status = {"id": w.id, "state": w.state, "sources_changed": True}
+                            candidates[w.id] = {**status, "version": w.cursor}
+                            return json.dumps(status)
+                candidates[w.id] = await brief(db, w)
+                return receipt(candidates[w.id])
         except (service.Conflict, ValidationError):
             return "未更改，请核实原委托、内容长度或时间"
 

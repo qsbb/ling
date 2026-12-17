@@ -184,6 +184,7 @@ if TYPE_CHECKING:
     from ling.kernel.context import CompiledContext
     from ling.kernel.private_reply import TicketResume
     from ling.kernel.qq_browse import QQBrowse
+    from ling.kernel.work.chat import WorkView
     from ling.ports.channel import GroupJargonAudience
 
 # 排队等待参数：等不到就放弃对外流式（内容仍落库，前端能看到最终消息）
@@ -1719,6 +1720,7 @@ class TurnCoordinator:
                             logger.info("本轮无法读取 MCP 工具目录")
                 if qq_browse is not None:
                     qq_browse.bind_profile(profile)
+                work_view = None
                 turn_tools = qq_browse.specs() if qq_browse is not None else ()
                 if ((window.channel in {"onebot", "qqbot"} or (window.tool_grants or {}).get("tools"))
                         and self._settings and config.dialogue.tools_enabled
@@ -1744,7 +1746,8 @@ class TurnCoordinator:
                         logger.warning("本轮持续事项不可用 type=%s", type(exc).__name__)
                         entries = None
                     if entries is not None:
-                        turn_tools = (*turn_tools, work_chat.tool(window.actor_id, subject_id, window_id, turn_id, entries))
+                        work_view = work_chat.WorkView(window.actor_id, subject_id, window_id, entries)
+                        turn_tools = (*turn_tools, work_chat.tool(work_view, turn_id))
                 if foreground_id := compiled.meta.get("foreground_activity_id"):
                     from ling.kernel.activity_focus import conversation_focus_tool
 
@@ -1831,6 +1834,8 @@ class TurnCoordinator:
                     context_sources=compiled.context_sources,
                 )
                 tool_ledger.turn_id = turn_id
+                if "work_manage" in tool_ledger.turn_tool_ids:
+                    tool_ledger.work_view = work_view
                 if qq_browse is not None:
                     tool_ledger.take_media = qq_browse.take_originals
 
@@ -4841,6 +4846,17 @@ class TurnCoordinator:
         ) -> list[ChatMessageIn]:
             if request_guard:
                 await request_guard(scope)
+            work_view = ledger.work_view
+            if work_view and work_view.disclosed:
+                prior_check = scope.get("recheck_authorization")
+
+                async def recheck_work() -> None:
+                    if prior_check:
+                        await prior_check()
+                    if not await work_view.current():
+                        raise RequestWithdrawn
+
+                scope["recheck_authorization"] = recheck_work
             prepared = cast(list[ChatMessageIn], _repair_model_messages(source))
             candidate = state.candidate
             if candidate and candidate.menu.prompt:
@@ -4969,6 +4985,14 @@ class TurnCoordinator:
                 step_tools = allowed_names if rounds.batches < MAX_TOOL_BATCHES else (
                     set(ledger.turn_tool_ids) - {"work_manage"} or allowed_names
                 )
+                if ledger.work_view and "work_manage" in allowed_names:
+                    await ledger.work_view.project(definitions, request_messages)
+                    if pending_results:
+                        pending_ids = {m.provider_call_id for m in pending_results}
+                        pending_results = [
+                            m for m in request_messages
+                            if m.role == "tool" and m.provider_call_id in pending_ids
+                        ]
                 request_tools = tuple(
                     ToolDefinition(**tool) for tool in compile_tool_view(
                         definitions, role="assistant", allowed_tools=step_tools, stop_active=stop_active,
@@ -5841,6 +5865,7 @@ class _ToolLedger:
     """
 
     turn_id: str = ""
+    work_view: WorkView | None = None
     take_media: Callable[[], list[ChatMessageIn]] | None = None
     availability: ToolAvailability | None = None
     registry: ToolRegistry | None = None
