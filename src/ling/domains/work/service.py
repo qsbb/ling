@@ -458,48 +458,17 @@ def verification_basis(p):
 
 
 async def results_current(db, w, *, cycle=None):
-    """Follow only witnessed reads. Each event stores one predecessor, never a copy of the chain."""
-    from ling.domains.work.observations import observed_drafts
+    """Check the current edition and any earlier ones it actually used."""
+    from .lineage import predecessors_current
 
-    while True:
-        if not await _edition_current(db, w, cycle=cycle):
-            return False
-        p = cycle or w.progress
-        if "prior_read" not in p:
-            return True
-        link = p["prior_read"]
-        if not isinstance(link, dict) or type(link.get("seq")) is not int:
-            return False
-        read = await db.get(WorkEvent, (w.id, link["seq"]))
-        revision = cycle["revision"] if cycle else w.revision
-        if (
-            not read
-            or read.kind != "read"
-            or read.revision != revision
-            or not read.data.get("attempt")
-            or digest(read.data) != link.get("digest")
-            or not await observed_drafts(db, w, [read])
-        ):
-            return False
-        previous = read.data.get("previous")
-        if (
-            not isinstance(previous, dict)
-            or type(previous.get("revision")) is not int
-            or not 0 < previous["revision"] < revision
-            or type(previous.get("ref")) is not int
-            or not 0 < previous["ref"] < read.seq
-            or previous["ref"] != read.data.get("ref")
-            or (not cycle and p.get("cycle") != previous)
-            or not await knowledge_current(db, w, refs=previous.get("knowledge", {}))
-        ):
-            return False
-        original = await db.get(WorkEvent, (w.id, previous["ref"]))
-        if not original or original.data.get("digest") != read.data.get("digest"):
-            return False
-        cycle = previous
+    if not await _edition_current(db, w, cycle=cycle):
+        return False
+    if "prior_read" not in (cycle or w.progress):
+        return True
+    return await predecessors_current(db, w, cycle=cycle)
 
 
-async def _edition_current(db, w, *, cycle=None):
+async def _edition_current(db, w, *, cycle=None, evidence=None):
     """Bind every claimed result to the actual saved draft or reviewed answer."""
     from ling.domains.work.observations import observed_drafts
     from ling.domains.work.plan import legacy_inputs, ready, valid_inputs
@@ -542,13 +511,18 @@ async def _edition_current(db, w, *, cycle=None):
         refs.add(latest)
     if not refs:
         return not p.get("verified")
-    events = list(
-        await db.scalars(
-            select(WorkEvent).where(WorkEvent.work_id == w.id, WorkEvent.seq.in_(refs))
+    if evidence is None:
+        events = list(
+            await db.scalars(
+                select(WorkEvent).where(WorkEvent.work_id == w.id, WorkEvent.seq.in_(refs))
+            )
         )
-    )
-    if await observed_drafts(db, w, events) != refs:
-        return False
+        if await observed_drafts(db, w, events) != refs:
+            return False
+    else:
+        if not refs <= evidence.observed or not refs <= evidence.events.keys():
+            return False
+        events = [evidence.events[ref] for ref in refs]
     for ev in events:
         if not live_artifact(w, ev, cycle=cycle):
             return False
@@ -580,6 +554,8 @@ async def _edition_current(db, w, *, cycle=None):
             .order_by(WorkEvent.seq.desc())
             .limit(1)
         )
+    elif evidence is not None:
+        check = evidence.events.get(p["verification"])
     else:
         check = await db.get(WorkEvent, (w.id, p["verification"]))
     return bool(
