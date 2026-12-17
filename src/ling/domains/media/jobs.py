@@ -1,8 +1,7 @@
 """视频后台取证作业（`media.video.read`）的**状态机**与**入队投递**。
 
-本模块目前只落裁决 `docs/ASYNC-TOOL-DECISION.md` §3 的第 1、2 步：入口、持久
-状态、状态机的**纯函数**、以及"作业 + outbox 同事务入队"。执行（第 3 步）与
-预算/读侧（第 4 步）**不在本轮**，所以这里没有任何模型调用、没有 worker 注册。
+作业和 outbox 事件一起提交。后台读取先取得候选描述，提交时再次核对
+原件、授权和租约，再将描述和成功回执一起发布。
 
 ## 状态机
 
@@ -16,7 +15,7 @@
        ├──────────> expired
        └──────────> budget_denied
 
-**终态只有七个里的六个**（`succeeded/failed/timeout/unknown/cancelled/expired/
+终态共七种（`succeeded/failed/timeout/unknown/cancelled/expired/
 budget_denied`），`pending` 与 `running` 是非终态。终态**不可再变**——这一条是
 状态机唯一真正重要的性质：一个已经 `succeeded` 的作业被改成 `failed`，就会让
 "结果已经落库"和"作业说失败了"同时成立，而下游（读侧、对账）会按其中任意一个
@@ -45,6 +44,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from sqlalchemy import func, select, text, update
 from sqlalchemy.dialects.postgresql import insert
@@ -61,6 +61,10 @@ from ling.domains.media.stickers import (
 from ling.infra.models import MediaReadJob, OutboxEvent
 from ling.ops import diagnostics as diag
 from ling.ports.channel import ChannelError, StickerCollection
+
+if TYPE_CHECKING:
+    from ling.domains.media.describe import MediaDescriber, VideoRead
+    from ling.domains.media.service import EvidenceView, MediaEvidenceService
 
 __all__ = [
     "ACTIVE_STATES",
@@ -595,34 +599,6 @@ async def commit_read_outcome(
     return int(getattr(result, "rowcount", 0) or 0) == 1
 
 
-async def _cancel_requested(session: AsyncSession, call_id: str) -> bool:
-    """这个作业是否已经被要求取消（读一次，不做锁）。"""
-    from ling.infra.models import MediaReadJob
-
-    value = await session.scalar(
-        select(MediaReadJob.cancel_requested_at).where(MediaReadJob.call_id == call_id)
-    )
-    return value is not None
-
-
-async def _job_window(session: AsyncSession, call_id: str) -> tuple[str, str, str] | None:
-    """(window_id, evidence_id, subject_id)；作业不存在返回 None。"""
-    from ling.infra.models import MediaReadJob
-
-    row = (
-        await session.execute(
-            select(
-                MediaReadJob.window_id,
-                MediaReadJob.evidence_id,
-                MediaReadJob.subject_id,
-            ).where(MediaReadJob.call_id == call_id)
-        )
-    ).first()
-    if row is None:
-        return None
-    return str(row[0]), str(row[1]), str(row[2] or "")
-
-
 def classify_describe_error(exc: BaseException) -> ReadOutcome:
     """把媒体域的错误翻译成终态（**不抛**）。
 
@@ -698,30 +674,15 @@ async def run_read_job(
     *,
     call_id: str,
     lease_owner: str,
-    describer: object | None = None,
-    service_factory: Callable[[AsyncSession], object] | None = None,
+    describer: MediaDescriber | None = None,
+    service_factory: Callable[[AsyncSession], MediaEvidenceService] | None = None,
     now: datetime | None = None,
 ) -> ReadOutcome:
     """执行一次后台视频读取：`pending → running → 终态`。
 
-    ## 参数为什么是这个形状
-
-    ``describer`` 是可选的**已构造**的 `MediaDescriber`（worker 侧注入，复用
-    它的 `fetch_media` / router / config_reader）。不传就由 ``service_factory``
-    造一个——但生产路径**总是**注入，因为 worker 有渠道连接器与密钥缓存，
-    测试里也能塞一个假的。这样可以单测整条执行链而不用起 worker。
-
-    ``service_factory``：``(session) -> MediaEvidenceService`` 的工厂。传它而
-    不是直接传 service，是因为执行跨多个事务（认领 / 写 model_started_at /
-    提交终态），每个事务有自己的 session。
-
-    ## 返回值 vs 异常（这是本函数最重要的约定）
-
-    - **返回** :class:`ReadOutcome`：业务已经有结论了，**不要再跑**。调用方
-      必须把 outbox 事件正常确认（done）。**失败也返回**。
-    - **抛** :class:`ReadJobError`：取件类故障，**还没花钱**，请重排。
-
-    没有第三种情况。"模型调用之后"的任何异常都会被翻译成终态返回，绝不外抛。
+    worker 注入描述器用于取件和推理。各事务分别从 service_factory 取得证据服务。
+    取件前的临时故障抛出 ReadJobError 交给 outbox 重排。推理开始后，重放事件
+    只能查看已有状态。取消执行任务会保留未知结果并继续传播取消信号。
     """
     from ling.infra.db import session_scope
     from ling.infra.models import utcnow as _utcnow
@@ -792,43 +753,27 @@ async def run_read_job(
             await _settle_budget(call_id=call_id, budget_call_id=budget_call_id, ran=False)
             return await _already_settled_outcome(session, call_id)
         generation = await _lease_generation_of(session, call_id)
-        located = await _job_window(session, call_id)
-        if located is None:  # pragma: no cover - 刚认领过
-            return ReadOutcome(state=JobState.failed, error_code="job_missing")
-        window_id, evidence_id, _subject = located
 
     diag.record("media", "video_read", "started", stage="claim",
                 attempt=generation, owner_only=True)
-    factory = service_factory
-    if factory is None:
-        def factory(session):  # noqa: ANN001, ANN202
-            from ling.domains.media.service import MediaEvidenceService
+    def default_service(session: AsyncSession) -> MediaEvidenceService:
+        from ling.config import get_settings
+        from ling.domains.media.service import MediaEvidenceService
 
-            settings = _settings()
-            return MediaEvidenceService(session, actor_id=settings.actor_id)
+        return MediaEvidenceService(session, actor_id=get_settings().actor_id)
 
-    # ---------------------------------------------------------- 2. 执行前重检
-    #
-    # **取件之前**要重查三件事：作业还在不在这个窗口、授权还在不在、有没有
-    # 被取消。裁决："执行前及提交结果前重新检查窗口、授权、有效期和取消标记"。
-    #
-    # 这一段查库失败属于"取件类"（还没花钱）：抛出去让 outbox 退避重试。
+    # 冻结本次读取的来源，下载和推理时不占行锁。
+    request = _VideoRequest(call_id, generation, service_factory or default_service)
     try:
-        pre = await _pre_execution_check(
-            call_id=call_id,
-            window_id=window_id,
-            evidence_id=evidence_id,
-            factory=factory,
-        )
-    except ReadJobError:
-        raise
-    except Exception as exc:  # noqa: BLE001 - 查库抖动，还没花钱
+        async with session_scope() as session:
+            source = await request.target(session)
+    except _ReadStopped as exc:
+        await _settle(call_id=call_id, generation=generation, outcome=exc.outcome)
+        await _settle_budget(call_id=call_id, budget_call_id=budget_call_id, ran=False)
+        return exc.outcome
+    except Exception as exc:
+        await _settle_budget(call_id=call_id, budget_call_id=budget_call_id, ran=False)
         raise ReadJobError(f"执行前检查失败: {type(exc).__name__}") from exc
-
-    if pre is not None:
-        # 取消 / 撤权 / 证据消失：**已经有结论**，落终态并正常确认事件。
-        await _settle(call_id=call_id, generation=generation, outcome=pre)
-        return pre
 
     # ---------------------------------------------------------- 3. 模型之前
     #
@@ -843,18 +788,21 @@ async def run_read_job(
         async with session_scope() as session:
             return await _already_settled_outcome(session, call_id)
 
-    # ---------------------------------------------------------- 4. 调模型 + 写证据
-    #
-    # `describe_video` 内部会：取件（可能再抛取件类错误——但此时
-    # `model_started_at` 已写，**不能再重排**，否则可能第二次收费）→ 调模型 →
-    # 走 `MediaEvidenceService.describe` 写回证据。
-    #
-    # 所以下面的 except 一律翻译成终态，**不**抛。
+    async def check() -> None:
+        async with session_scope() as session:
+            await request.target(session, source)
+
+    # 只生成候选描述。把写入留到能同时锁定租约、核对原件并提交结果的事务。
+    produced = False
     try:
-        video_reader = describer  # MediaDescriber（worker 注入）
-        read = await video_reader.describe_video(  # type: ignore[attr-defined]
-            await _evidence_view(factory, evidence_id, window_id)
-        )
+        read = await describer.preview_video(source, before_call=check)
+        produced = not read.cached
+        outcome = await request.commit(source, read)
+    except _ReadStopped as exc:
+        outcome = exc.outcome
+        if not await _settle(call_id=call_id, generation=generation, outcome=outcome):
+            async with session_scope() as session:
+                outcome = await _already_settled_outcome(session, call_id)
     except asyncio.CancelledError:
         # **优雅退出**（SIGTERM）会取消这个任务。模型可能已经调用过，
         # 所以记 `unknown`——这正是"模型开始后崩溃"的等价情形。
@@ -870,36 +818,10 @@ async def run_read_job(
         # 关停时模型可能已经调用过 → 占额，不退款。
         await _settle_budget(call_id=call_id, budget_call_id=budget_call_id, ran=False)
         raise
-    except BaseException as exc:  # noqa: BLE001 - 模型之后的一切都必须落终态
+    except Exception as exc:
         outcome = classify_describe_error(exc)
         await _settle(call_id=call_id, generation=generation, outcome=outcome)
-        # 失败也占额：无法证明模型没被调用过。
-        await _settle_budget(call_id=call_id, budget_call_id=budget_call_id, ran=False)
-        return outcome
-
-    # ---------------------------------------------------------- 5. 提交结果前再查取消
-    #
-    # 裁决："晚到的内容禁止成为可消费证据"。`describe_video` 已经把描述写进
-    # 证据行了，所以这里要**撤回证据的可读性**——做法是把证据标成终态失败
-    # （`mark_describe_failed`），读侧就不会把它的描述当成有效内容。
-    try:
-        cancelled = await _cancel_requested_after_model(call_id=call_id, factory=factory, evidence_id=evidence_id, window_id=window_id)
-    except Exception:  # noqa: BLE001 - 查库失败不改变结论：结果已经拿到
-        cancelled = False
-
-    if cancelled:
-        outcome = ReadOutcome(
-            state=JobState.cancelled, error_code="cancel_requested_during_run"
-        )
-    else:
-        outcome = ReadOutcome(
-            state=JobState.succeeded,
-            evidence_ref=evidence_id,
-            observed=(getattr(read, "text", "") or "")[:200],
-        )
-    await _settle(call_id=call_id, generation=generation, outcome=outcome)
-    # 走到了这里说明模型真的产出过内容（无论结果最终是被采用还是被丢弃）。
-    await _settle_budget(call_id=call_id, budget_call_id=budget_call_id, ran=True)
+    await _settle_budget(call_id=call_id, budget_call_id=budget_call_id, ran=produced)
     return outcome
 
 
@@ -1011,6 +933,11 @@ async def _settle(*, call_id: str, generation: int, outcome: ReadOutcome) -> boo
         committed = await commit_read_outcome(
             session, call_id=call_id, lease_generation=generation, outcome=outcome
         )
+    _report_commit(call_id, outcome, committed)
+    return committed
+
+
+def _report_commit(call_id: str, outcome: ReadOutcome, committed: bool) -> None:
     if not committed:
         diag.record("media", "video_read", "skipped", stage="commit",
                     code="lease_lost", owner_only=True)
@@ -1034,7 +961,6 @@ async def _settle(*, call_id: str, generation: int, outcome: ReadOutcome) -> boo
         }.get(outcome.state, "failed")
         diag.record("media", "video_read", state, stage="commit", code=code,
                     retryable=False, owner_only=True)
-    return committed
 
 
 async def _already_settled_outcome(session: AsyncSession, call_id: str) -> ReadOutcome:
@@ -1062,95 +988,70 @@ async def _already_settled_outcome(session: AsyncSession, call_id: str) -> ReadO
     return ReadOutcome(state=state, error_code=row.error_code)
 
 
-async def _pre_execution_check(
-    *,
-    call_id: str,
-    window_id: str,
-    evidence_id: str,
-    factory: object,
-) -> ReadOutcome | None:
-    """取件前的三查：取消 / 证据可用 / 授权。命中返回终态，否则 None。
-
-    ## 为什么"授权"不在这里重新判一遍
-
-    撤权后"不许读"这条判据**本来就**在 `MediaEvidenceService.describe` 里
-    （描述前重新查 `media.inbound`），所以真正的写入点自带这道门——在这里再
-    实现一次两个可能的主体（上传者 / 窗口主人）只会让两处规则走散，而"哪一处
-    松了"是最难发现的错。
-
-    这里只判两件**执行特有**的事：
-
-    - 取消：作业自己的状态，证据服务不知道；
-    - 证据还在不在这个窗口、有没有过期：`get()` 是既有判据，直接复用。
-
-    撤权的情况会在第 4 步写证据时由服务拒绝，并被
-    :func:`classify_describe_error` 翻成 `failed/authorization_revoked`——
-    结论一样（不写描述、不留成功），只是判得更晚一点。**晚一点的代价是零**：
-    撤权后调模型本身就只是浪费一次调用，不会把内容写进证据。
-
-    查库异常**不**在这里吞：调用方把它当取件类故障抛出去（还没花钱，重排安全）。
-    """
-    from ling.infra.db import session_scope
-
-    async with session_scope() as session:
-        if await _cancel_requested(session, call_id):
-            return ReadOutcome(state=JobState.cancelled, error_code="cancel_requested")
-        view = await factory(session).get(evidence_id, window_id=window_id)  # type: ignore[operator]
-        if view is None:
-            return ReadOutcome(state=JobState.expired, error_code="evidence_unavailable")
-        return None
+class _ReadStopped(Exception):
+    def __init__(self, state: JobState, code: str):
+        self.outcome = ReadOutcome(state=state, error_code=code)
 
 
-async def _evidence_view(factory: object, evidence_id: str, window_id: str) -> object:
-    """取 `EvidenceView`（`describe_video` 的入参形状）。"""
-    from ling.infra.db import session_scope
+@dataclass(frozen=True)
+class _VideoRequest:
+    call_id: str
+    generation: int
+    factory: Callable[[AsyncSession], MediaEvidenceService]
 
-    async with session_scope() as session:
-        view = await factory(session).get(evidence_id, window_id=window_id)  # type: ignore[operator]
-    if view is None:
-        from ling.domains.media.errors import MediaRefPermanentError
+    async def target(
+        self, session: AsyncSession, source: EvidenceView | None = None, *, lock: bool = False,
+    ) -> EvidenceView:
+        """取件、发送、降级和落库重查同一授权。只在落库事务加锁。"""
+        from ling.domains.media.service import MediaEvidenceError
+        from ling.infra.models import MediaEvidenceRow
 
-        raise MediaRefPermanentError("证据在读取过程中消失了")
-    return view
+        row = await session.get(MediaReadJob, self.call_id, with_for_update=lock)
+        if not row or row.lease_generation != self.generation or row.state != JobState.running:
+            raise _ReadStopped(JobState.unknown, "lease_lost")
+        if row.cancel_requested_at:
+            raise _ReadStopped(JobState.cancelled, "cancel_requested")
+        if lock:
+            await session.get(MediaEvidenceRow, row.evidence_id, with_for_update=True)
+        service = self.factory(session)
+        view = await service.get(row.evidence_id, window_id=row.window_id)
+        if not view or view.kind != "video" or (source is not None and view != source):
+            raise _ReadStopped(JobState.expired, "evidence_unavailable")
+        if row.authorization_ref:
+            try:
+                who, rev = await service.ensure_description_authorized(
+                    row.evidence_id, window_id=row.window_id,
+                )
+            except MediaEvidenceError as exc:
+                raise _ReadStopped(JobState.failed, "authorization_revoked") from exc
+            if row.authorization_ref != f"{who}:{rev}":
+                raise _ReadStopped(JobState.failed, "authorization_revoked")
+        return view
 
+    async def commit(self, source: EvidenceView, read: VideoRead) -> ReadOutcome:
+        from ling.infra.db import session_scope
 
-async def _cancel_requested_after_model(
-    *, call_id: str, factory: object, evidence_id: str, window_id: str
-) -> bool:
-    """模型之后的取消重检；命中时把证据标成不可消费。
-
-    裁决原文："晚到的内容禁止成为可消费证据"。`describe_video` 已经调过
-    `MediaEvidenceService.describe` 把描述写进去了，所以这里用
-    `mark_describe_failed` 把它挪出"可读"集合——读侧（第 4 步）只认同窗口、
-    已授权、未过期的**成功**证据，标了 `describe_failed_at` 的不会被当成有效内容。
-
-    这是**尽力而为**：撤权/过期时 `mark_describe_failed` 自己也可能失败，
-    那时登记一条 WARNING，不改变"作业是 cancelled"的结论。
-    """
-    from ling.infra.db import session_scope
-
-    async with session_scope() as session:
-        if not await _cancel_requested(session, call_id):
-            return False
-        try:
-            await factory(session).mark_describe_failed(  # type: ignore[operator]
-                evidence_id, window_id=window_id, reason="读取被取消，结果不得成为证据"
+        async with session_scope() as session:
+            await self.target(session, source, lock=True)
+            row = await session.get(MediaReadJob, self.call_id)
+            assert row is not None
+            if read.cached:
+                if not source.description or read.text != source.description:
+                    raise _ReadStopped(JobState.failed, "evidence_unavailable")
+            else:
+                await self.factory(session).describe(
+                    row.evidence_id, window_id=row.window_id, description=read.text,
+                )
+            outcome = ReadOutcome(
+                state=JobState.succeeded, evidence_ref=row.evidence_id, observed=read.text[:200],
             )
-        except Exception as exc:  # noqa: BLE001 - 标记失败不改变结论
-            emit_job_log(
-                "media_read_cancel_mark_failed",
-                "取消之后的证据标记失败（结果仍按取消处理）",
-                call_id=call_id,
-                error_type=type(exc).__name__,
-            )
-        return True
-
-
-def _settings() -> object:
-    """延迟取 settings（jobs 是领域模块，不在导入期碰全局配置）。"""
-    from ling.config import get_settings
-
-    return get_settings()
+            if not await commit_read_outcome(
+                session, call_id=self.call_id, lease_generation=self.generation, outcome=outcome,
+            ):
+                # 回滚候选描述，绝不让失去租约的结果进入下一轮。
+                raise _ReadStopped(JobState.unknown, "lease_lost")
+        _report_commit(self.call_id, outcome, True)
+        return outcome
 
 
 def emit_job_log(event: str, message: str, **attributes: object) -> None:

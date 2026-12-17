@@ -333,7 +333,16 @@ class MediaDescriber:
         with _reading():
             return await self._describe_video(evidence, mode=mode)
 
-    async def _describe_video(self, evidence: EvidenceView, *, mode: str) -> VideoRead:
+    async def preview_video(
+        self, evidence: EvidenceView, *, before_call: AuthorizationCheck,
+    ) -> VideoRead:
+        """后台作业取得候选描述。由作业持有者在提交终态时决定是否写入。"""
+        with _reading():
+            return await self._describe_video(evidence, mode="frames", before_call=before_call)
+
+    async def _describe_video(
+        self, evidence: EvidenceView, *, mode: str, before_call: AuthorizationCheck | None = None,
+    ) -> VideoRead:
         """**按需**读一段视频（她在回复里写了 ``<<看视频 mX>>``）。
 
         与 ``describe_one`` 的区别：视频默认不进自动队列（见 ``describe_pending``），
@@ -347,7 +356,15 @@ class MediaDescriber:
 
         **同一条证据只读一次**：已经有描述就直接用缓存，不再调模型。
         """
-        recheck = await self._authorize(evidence)
+        check_consent = await self._authorize(evidence)
+
+        async def recheck() -> None:
+            await check_consent()
+            if before_call:
+                await before_call()
+
+        if before_call:
+            await before_call()
         if evidence.description:
             return VideoRead(
                 text=evidence.description, mode="cached", cached=True
@@ -417,6 +434,8 @@ class MediaDescriber:
         if not read.text.strip():
             record("media", "describe", "failed", stage="vision", code="empty", retryable=True)
             raise MediaDescribeError("模型没有返回任何描述", source=SOURCE_OTHER)
+        if before_call:
+            return read
         try:
             view = await self._service.describe(
                 evidence.evidence_id,

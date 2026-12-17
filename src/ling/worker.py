@@ -62,6 +62,7 @@ if TYPE_CHECKING:
     from sqlalchemy.ext.asyncio import AsyncSession
 
     from ling.domains.media.assets import GeneratedMediaService
+    from ling.domains.media.describe import MediaDescriber
     from ling.domains.speech.orchestration import SpeechOrchestrator
     from ling.infra.models import Window
     from ling.models.router import ModelRouter
@@ -1800,7 +1801,9 @@ async def handle_sticker_tag(payload: dict) -> None:
     )
 
 
-async def _build_video_describer(call_id: str) -> tuple[object | None, Callable[[], Awaitable[None]]]:
+async def _build_video_describer(
+    call_id: str,
+) -> tuple[MediaDescriber | None, Callable[[], Awaitable[None]]]:
     """造一个 `MediaDescriber` + 一个 close 函数。
     ## 为什么单独抽出来、还要回一个 close
 

@@ -84,8 +84,7 @@ ACTOR = "actor_ling"
 class _CountingDescriber:
     """数模型调用的假 describer。
 
-    `describe_video` 的副作用（写证据）由 `on_describe` 模拟：真实实现里那是
-    `MediaEvidenceService.describe`，而我们关心的是"**调了几次**"。
+    只返回候选描述，作业提交事务负责写入。
     """
 
     def __init__(self, *, mode: str = "ok", text: str = "视频里有人在做饭") -> None:
@@ -93,7 +92,7 @@ class _CountingDescriber:
         self.mode = mode
         self.text = text
 
-    async def describe_video(self, evidence: object, *, mode: str = "frames") -> object:
+    async def preview_video(self, evidence: object, *, before_call) -> object:
         self.calls += 1
         if self.mode == "fail":
             raise MediaDescribeError("模型炸了", retriable=True, source=SOURCE_OTHER)
@@ -130,12 +129,12 @@ class _ServiceStub:
             return None
         return row
 
-    async def mark_describe_failed(
-        self, evidence_id: str, *, window_id: str, reason: str
+    async def describe(
+        self, evidence_id: str, *, window_id: str, description: str,
     ) -> None:
-        row = self._store.get(evidence_id)
-        if row is not None:
-            row.describe_failed_at = datetime.now(UTC)  # type: ignore[attr-defined]
+        row = await self.get(evidence_id, window_id=window_id)
+        assert row
+        row.description = description  # type: ignore[attr-defined]
 
 
 def _factory(store: dict[str, object]):  # noqa: ANN202
@@ -152,7 +151,7 @@ async def _session_and_evidence(env: TestEnv) -> tuple[str, str, dict[str, objec
     """建一个真实窗口 + 一条视频证据，返回 (window_id, evidence_id, store)。
 
     `store` 是给 `_ServiceStub` 用的：它持有那份 `MediaEvidenceRow` 的 ORM 对象，
-    测试可以直接改（例如标 `describe_failed_at` 来验证"取消后不可消费"）。
+    测试可据此核对实际保存的描述。
     """
     r = await env.client.post("/v1/sessions", json={"title": "视频作业"})
     window_id = r.json()["session_id"]
@@ -407,6 +406,7 @@ async def test_needs_confirmation_never_executes(logged_in: TestEnv) -> None:  #
     assert describer.calls == 1
     row = await _job(call_id)
     assert row is not None and row.state == "succeeded"
+    assert store[evidence_id].description == describer.text
 
 
 # ================================================================ 第 3 条：取件类异常重排
@@ -712,8 +712,7 @@ async def test_cancel_before_execution_settles_cancelled(logged_in: TestEnv) -> 
 async def test_cancel_during_run_keeps_content_out_of_evidence(logged_in: TestEnv) -> None:  # noqa: F811
     """跑起来之后才取消：终态 `cancelled`，且**晚到内容不得成为可消费证据**。
 
-    断言点是 `describe_failed_at` 被写：读侧（第 4 步）只认没被标失败的证据，
-    所以这条内容不会进她下一轮的上下文。
+    只能在核对取消状态后落库，取消时不标记原件失败。
     """
     window_id, evidence_id, store = await _session_and_evidence(logged_in)
     call_id = await _make_job(window_id, evidence_id)
@@ -721,8 +720,8 @@ async def test_cancel_during_run_keeps_content_out_of_evidence(logged_in: TestEn
     class _CancelMidway(_CountingDescriber):
         """模型跑完、提交结果之前，用户点了取消。"""
 
-        async def describe_video(self, evidence: object, *, mode: str = "frames"):  # noqa: ANN201
-            result = await super().describe_video(evidence, mode=mode)
+        async def preview_video(self, evidence: object, *, before_call):  # noqa: ANN201
+            result = await super().preview_video(evidence, before_call=before_call)
             async with session_scope() as session:
                 row = await session.get(MediaReadJob, call_id, with_for_update=True)
                 assert row is not None
@@ -741,11 +740,8 @@ async def test_cancel_during_run_keeps_content_out_of_evidence(logged_in: TestEn
     assert row.state == "cancelled"
     assert row.result_ref is None, "取消的作业不许有结果引用"
 
-    # 晚到内容被逐出可读集合
-    evidence = store[evidence_id]
-    assert getattr(evidence, "describe_failed_at", None) is not None, (
-        "取消之后描述仍留在证据上——晚到内容会变成可消费证据"
-    )
+    assert store[evidence_id].description is None
+    assert store[evidence_id].describe_failed_at is None
 
 
 # ================================================================ 第 7 条：不产生对话副作用
@@ -1048,10 +1044,10 @@ async def test_slow_media_does_not_block_the_main_outbox(logged_in: TestEnv) -> 
     gate = asyncio.Event()
 
     class _Blocking(_CountingDescriber):
-        async def describe_video(self, evidence: object, *, mode: str = "frames"):  # noqa: ANN201
+        async def preview_video(self, evidence: object, *, before_call):  # noqa: ANN201
             self.calls += 1
             await gate.wait()  # 卡住，模拟"视频还在跑"
-            return await super().describe_video(evidence, mode=mode)
+            return await super().preview_video(evidence, before_call=before_call)
 
     describer = _Blocking()
     media_task = asyncio.create_task(_run(call_id, describer=describer, store=store))
@@ -1168,10 +1164,10 @@ async def test_registration_returns_fast_while_video_is_held(logged_in: TestEnv)
     gate = asyncio.Event()
 
     class _Blocking(_CountingDescriber):
-        async def describe_video(self, evidence: object, *, mode: str = "frames"):  # noqa: ANN201
+        async def preview_video(self, evidence: object, *, before_call):  # noqa: ANN201
             self.calls += 1
             await gate.wait()
-            return await super().describe_video(evidence, mode=mode)
+            return await super().preview_video(evidence, before_call=before_call)
 
     describer = _Blocking()
     media_task = asyncio.create_task(_run(call_id, describer=describer, store=store))
@@ -1316,7 +1312,7 @@ async def test_graceful_shutdown_mid_model_records_unknown_and_reraises(logged_i
     call_id = await _make_job(window_id, evidence_id)
 
     class _Cancelled(_CountingDescriber):
-        async def describe_video(self, evidence: object, *, mode: str = "frames"):  # noqa: ANN201
+        async def preview_video(self, evidence: object, *, before_call):  # noqa: ANN201
             self.calls += 1
             raise asyncio.CancelledError()
 
