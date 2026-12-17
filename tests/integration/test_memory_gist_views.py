@@ -26,8 +26,11 @@ async def test_visible_theme_revalidates_all_constituents(logged_in, monkeypatch
         "kind": "impression", "title": title, "gist": impression, "refs": ["e0", "e1"],
     }]}
     monkeypatch.setattr(worker, "_MEMORY_ROUTER", router)
-    await worker.handle_memory_gist(task)
     client = logged_in.client
+    before = (await client.get(GRAPH, params={"part": "events"})).json()
+    await worker.handle_memory_gist(task)
+    stale = await client.get(GRAPH, params={"part": "themes", "snapshot": before["snapshot"]})
+    assert stale.status_code == 200 and stale.json()["themes"] == []
     events = await client.get(GRAPH, params={"part": "events", "limit": 1})
     assert events.json()["total_events"] == 2 and events.json()["has_more"]
     assert title not in events.text

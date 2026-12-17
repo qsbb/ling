@@ -27,6 +27,7 @@ def node(item: dict) -> dict:
 async def themes(
     db: AsyncSession, subject: str, policy: MemoryPolicy, *,
     start: datetime | None, end: datetime | None, key: str | None = None,
+    through: datetime | None = None,
 ) -> list[dict]:
     """An impression groups its own evidence, never incidental sentences in the same batch."""
     if policy.gist_mode != "active":
@@ -34,6 +35,8 @@ async def themes(
     stmt = select(Gist, Batch).join(Batch, Batch.id == Gist.batch_id).where(
         *library.visible(subject, policy), library.theme_projection(),
     )
+    if through:
+        stmt = stmt.where(Gist.created_at <= through, Gist.updated_at <= through)
     if key is not None:
         item_id = key.rpartition("-r")[0]
         stmt = stmt.where(Gist.id == item_id)
@@ -51,6 +54,8 @@ async def themes(
         *library.visible(subject, policy), Gist.id.in_(ids), Gist.muted.is_(False),
         Batch.kind.in_(("live", "history")), not_folded(subject, policy.max_retention_days),
     )
+    if through:
+        members = members.where(Gist.created_at <= through, Gist.updated_at <= through)
     if start:
         members = members.where(Gist.mentioned_at >= start)
     if end:
@@ -87,14 +92,16 @@ async def themes(
 
 async def graph_page(
     db: AsyncSession, subject: str, policy: MemoryPolicy, *, limit: int, offset: int,
-    start: datetime | None, end: datetime | None, part: str | None,
+    start: datetime | None, end: datetime | None, part: str | None, through: datetime | None = None,
 ) -> dict:
     state = "purging" if await has_open_purge(db, subject_id=subject) else "ready"
-    grouped = [] if part == "events" else await themes(db, subject, policy, start=start, end=end)
+    grouped = [] if part == "events" else await themes(
+        db, subject, policy, start=start, end=end, through=through,
+    )
     if part == "themes":
         return {"part": part, "state": state, "themes": grouped, "total_themes": len(grouped)}
     data = await library.page(
-        db, subject, policy, limit=limit, offset=offset, start=start, end=end, graph_events=True,
+        db, subject, policy, limit=limit, offset=offset, start=start, end=end, graph_events=True, through=through,
     )
     events = [node(item) for item in data["items"]]
     result = {

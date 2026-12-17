@@ -2,13 +2,9 @@
 
 from __future__ import annotations
 
-import base64
-import hmac
-import json
 from datetime import datetime
 from typing import Literal
 
-from cryptography.fernet import Fernet, InvalidToken
 from fastapi import APIRouter, Query, Request, Response
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import select
@@ -16,12 +12,13 @@ from sqlalchemy import select
 from ling.api.deps import CurrentAuth, DbSession
 from ling.api.errors import LingError
 from ling.api.guards import SameOriginWrite
+from ling.api.routes import memory_paging
 from ling.contracts.v1 import ErrorCode
 from ling.domains.memory import gist_library as library
 from ling.domains.memory.forget_source import forget_source
 from ling.domains.memory.gist_proposal import validate_proposal
 from ling.infra.gist_privacy import available_batch
-from ling.infra.models import MemoryEpisode, MemoryGist, MemoryGistBatch, Message, utcnow
+from ling.infra.models import MemoryEpisode, MemoryGist, MemoryGistBatch, Message
 from ling.infra.security import load_signing_root_key, new_id
 from ling.settings.service import published_memory_policy
 
@@ -69,35 +66,15 @@ async def index(
         end = end.replace(tzinfo=zone)
     if start and end and start >= end:
         raise LingError(ErrorCode.invalid_request, "结束时间需要晚于开始时间", status_code=422)
-    # Bind the continuation to the reader and filters. The sort key carries
-    # an exact timestamp, while the ordinary library discloses only the day.
-    scope = await library.paging_scope(session, subject)
-    filters = json.dumps(
-        [auth.user.id, subject, scope, policy.max_retention_days, zone.key, q.strip(), start, end], default=str,
-    ).encode()
-    through = utcnow()
-    key = hmac.digest(load_signing_root_key(request.app.state.settings), b"ling:gists:page:v2:" + filters, "sha256")
-    cipher = Fernet(base64.urlsafe_b64encode(key))
-
-    def encode(at: datetime, item_id: str) -> str:
-        return cipher.encrypt(f"{through.isoformat()}|{at.isoformat()}|{item_id}".encode()).decode()
-
-    after = None
-    if cursor is not None:
-        try:
-            if offset:
-                raise ValueError
-            token = cursor.encode("ascii")
-            if base64.urlsafe_b64encode(base64.urlsafe_b64decode(token)) != token:
-                raise ValueError
-            first, stamp, last_id = cipher.decrypt(token).decode().split("|", 2)
-            through = datetime.fromisoformat(first)
-            after = (datetime.fromisoformat(stamp), last_id)
-        except (ValueError, InvalidToken):
-            raise LingError(ErrorCode.invalid_request, "翻页位置已失效，请从头浏览", status_code=422) from None
+    if cursor is not None and offset:
+        raise memory_paging.expired()
+    page = await memory_paging.position(
+        request, session, auth, policy, view="library", token=cursor,
+        start=start, end=end, zone=zone.key, query=q.strip(),
+    )
     return await library.page(
         session, subject, policy, limit=limit, offset=offset, query=q.strip(), start=start, end=end,
-        through=through, after=after, cursor=encode,
+        through=page.through, after=page.after, cursor=page.cursor,
     )
 
 

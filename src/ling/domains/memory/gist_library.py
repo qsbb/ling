@@ -17,7 +17,7 @@ from ling.domains.memory.purge import current_generation, has_open_purge
 from ling.infra.gist_privacy import available_batch, not_folded
 from ling.infra.models import MemoryGist as Gist
 from ling.infra.models import MemoryGistBatch as Batch
-from ling.infra.models import Message, SessionPolicyRow, Subject, utcnow
+from ling.infra.models import MemorySourceForgetMarker, Message, SessionPolicyRow, Subject, utcnow
 from ling.ports.config import MemoryPolicy
 
 
@@ -58,12 +58,17 @@ def theme_projection():
     )
 
 
-async def paging_scope(db: AsyncSession, subject: str) -> tuple[int, str, int]:
+async def paging_scope(db: AsyncSession, subject: str) -> tuple[int, str, int, int, datetime | None]:
     """Recheck the reader's privacy choices even when they return to the same mode."""
     access = await db.get(SessionPolicyRow, subject)
+    # A single-source forget is independent of the full-purge generation.
+    marker = MemorySourceForgetMarker
+    count, last = (await db.execute(
+        select(func.count(), func.max(marker.forgotten_at)).where(marker.subject_id == subject)
+    )).one()
     return (
         await current_generation(db, subject),
-        access.mode if access else "per_window", access.revision if access else 0,
+        access.mode if access else "per_window", access.revision if access else 0, count, last,
     )
 
 

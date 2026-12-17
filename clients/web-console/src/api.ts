@@ -752,6 +752,7 @@ function readGraph<T>(query: MemoryGraphQuery, signal?: AbortSignal, part?: 'eve
   if (query.to_at) params.set('to_at', query.to_at);
   if (query.limit !== undefined) params.set('limit', String(query.limit));
   if (query.offset !== undefined) params.set('offset', String(query.offset));
+  if (query.snapshot) params.set('snapshot', query.snapshot);
   if (part) params.set('part', part);
   const suffix = params.toString();
   return request<T>(`/v1/memory/graph${suffix ? `?${suffix}` : ''}`, {

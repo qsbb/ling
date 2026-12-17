@@ -4,13 +4,14 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 
-from fastapi import APIRouter, Query, Response
+from fastapi import APIRouter, Query, Request, Response
 from pydantic import BaseModel, Field
 from sqlalchemy import text
 
 from ling.api.deps import CurrentAuth, DbSession
 from ling.api.errors import LingError
 from ling.api.guards import OwnerWrite
+from ling.api.routes import memory_paging
 from ling.contracts.v1 import ErrorCode
 from ling.domains.memory import gist_graph, gist_library
 from ling.domains.memory.graph import (
@@ -56,6 +57,7 @@ def _validate_range(from_at: datetime | None, to_at: datetime | None) -> None:
 
 @router.get("")
 async def graph(
+    request: Request,
     response: Response,
     auth: CurrentAuth,
     session: DbSession,
@@ -64,6 +66,7 @@ async def graph(
     limit: int = Query(default=100, ge=1, le=200),
     offset: int = Query(default=0, ge=0),
     part: GraphPart | None = Query(default=None),
+    snapshot: str | None = Query(default=None, max_length=512),
 ) -> dict:
     """Return period themes and independent event nodes for the star map.
 
@@ -79,11 +82,23 @@ async def graph(
     await disable_memory_read_jit(session)
     response.headers["Cache-Control"] = "private, no-store"
     policy = await published_memory_policy(session)
+    if snapshot is not None and policy.gist_mode != "active":
+        raise memory_paging.expired()
     if policy.records_on_request:
-        return await gist_graph.graph_page(
+        page = None
+        if policy.gist_mode == "active":
+            zone = await gist_library.display_zone(session, auth.user.subject_id)
+            page = await memory_paging.position(
+                request, session, auth, policy, view="graph", token=snapshot,
+                start=from_at, end=to_at, zone=zone.key,
+            )
+        data = await gist_graph.graph_page(
             session, auth.user.subject_id, policy, limit=limit, offset=offset,
-            start=from_at, end=to_at, part=part,
+            start=from_at, end=to_at, part=part, through=page.through if page else None,
         )
+        if page and part != "themes" and data["state"] == "ready":
+            data["snapshot"] = snapshot or page.snapshot()
+        return data
     return await read_graph(
         session,
         subject_id=auth.user.subject_id,

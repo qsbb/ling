@@ -19,13 +19,21 @@ export function useGraphPage(
   active: boolean,
   { from_at, to_at, limit, offset }: MemoryGraphQuery,
   revision: number,
+  onExpired?: () => void,
 ) {
   const [graph, setGraph] = useState<GraphLoadState>(loading);
   const [phase, setPhase] = useState<ThemePhase>('ready');
   const retry = useRef<(() => void) | null>(null);
   const current = useRef<AbortController | null>(null);
 
+  // Keep only the opaque browsing position, never a cache of earlier titles.
+  const snapshot = useRef<string | undefined>(undefined);
+  useLayoutEffect(() => {
+    snapshot.current = undefined;
+  }, [active, from_at, to_at, limit, revision]);
+
   const invalidate = useCallback((cause: unknown) => {
+    snapshot.current = undefined;
     current.current?.abort();
     retry.current = null;
     setPhase('ready');
@@ -40,14 +48,26 @@ export function useGraphPage(
     const { signal } = controller;
     current.current = controller;
     const range = { from_at, to_at };
+    const stamp = snapshot.current;
+
+    function expired(cause: unknown, token?: string) {
+      if (!token || !(cause instanceof ApiError) || cause.status !== 422) return false;
+      invalidate(cause);
+      // One retry from the first page. A repeated failure there stays visible.
+      if (offset) onExpired?.();
+      return true;
+    }
 
     async function loadThemes(page: MemoryGraphResponse) {
       retry.current = null;
       setPhase('loading');
       try {
-        const result = await api.memoryGraphThemes(range, signal);
+        const result = await api.memoryGraphThemes(
+          page.snapshot ? { ...range, snapshot: page.snapshot } : range, signal,
+        );
         if (signal.aborted) return;
         if (result.state === 'purging') {
+          snapshot.current = undefined;
           setGraph({ status: 'ok', error: null, data: {
             ...page, state: 'purging', events: [], total_events: 0, has_more: false, generated_at: null,
           } });
@@ -61,6 +81,7 @@ export function useGraphPage(
         setPhase('ready');
       } catch (cause) {
         if (signal.aborted) return;
+        if (expired(cause, page.snapshot)) return;
         if (accessLost(cause)) return invalidate(cause);
         retry.current = () => void loadThemes(page);
         setPhase('failed');
@@ -70,8 +91,11 @@ export function useGraphPage(
     async function read() {
       if (signal.aborted) return;
       try {
-        const response = await api.memoryGraphEvents({ ...range, limit, offset }, signal);
+        const response = await api.memoryGraphEvents({
+          ...range, limit, offset, ...(stamp ? { snapshot: stamp } : {}),
+        }, signal);
         if (signal.aborted) return;
+        snapshot.current = response.state === 'purging' ? undefined : response.snapshot;
         if (!('part' in response)) {
           setGraph({ status: 'ok', data: response, error: null });
           return;
@@ -80,7 +104,7 @@ export function useGraphPage(
         setGraph({ status: 'ok', data: page, error: null });
         if (page.state !== 'purging' && page.total_events > 0) void loadThemes(page);
       } catch (cause) {
-        if (!signal.aborted) invalidate(cause);
+        if (!signal.aborted && !expired(cause, stamp)) invalidate(cause);
       }
     }
 
@@ -91,7 +115,7 @@ export function useGraphPage(
       current.current = null;
       retry.current = null;
     };
-  }, [active, from_at, to_at, limit, offset, revision, invalidate]);
+  }, [active, from_at, to_at, limit, offset, revision, invalidate, onExpired]);
 
   return { graph, phase, retryThemes: () => retry.current?.(), invalidate };
 }

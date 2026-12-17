@@ -344,3 +344,69 @@ it.each([
   expect(status.textContent).toBe(label);
   expect(screen.queryByRole('button', { name: /重试.*整理/ })).toBeNull();
 });
+
+it('连续翻页和后加载的主题沿用同一快照，手动刷新及重新进入时重新开始', async () => {
+  const data = { ...events, graph_version: 'gist-v1', snapshot: 'same-range' };
+  const pages = vi.spyOn(api, 'memoryGraphEvents').mockResolvedValue(data);
+  const groups = vi.spyOn(api, 'memoryGraphThemes').mockResolvedValue(themes);
+  const { result, rerender } = renderHook(
+    ({ active, offset, revision }) => useGraphPage(active, { limit: 100, offset, from_at: at }, revision),
+    { initialProps: { active: true, offset: 0, revision: 0 }, wrapper: StrictMode },
+  );
+  await waitFor(() => expect(groups).toHaveBeenCalledOnce());
+  expect(groups.mock.calls[0]![0]).toMatchObject({ snapshot: 'same-range' });
+  rerender({ active: true, offset: 100, revision: 0 });
+  await waitFor(() => expect(groups).toHaveBeenCalledTimes(2));
+  expect(pages.mock.calls[1]![0]).toMatchObject({ snapshot: 'same-range', offset: 100 });
+  rerender({ active: true, offset: 100, revision: 1 });
+  await waitFor(() => expect(groups).toHaveBeenCalledTimes(3));
+  expect(pages.mock.calls[2]![0]).not.toHaveProperty('snapshot');
+  rerender({ active: false, offset: 100, revision: 1 });
+  expect(result.current.graph.data).toBeNull();
+  rerender({ active: true, offset: 100, revision: 1 });
+  await waitFor(() => expect(groups).toHaveBeenCalledTimes(4));
+  expect(pages.mock.calls[3]![0]).not.toHaveProperty('snapshot');
+});
+
+it('主题接口拒绝旧快照时连同已展示的标题一起清除', async () => {
+  vi.spyOn(api, 'memoryGraphEvents').mockResolvedValue({ ...events, snapshot: 'old' });
+  const groups = vi.spyOn(api, 'memoryGraphThemes').mockRejectedValue(
+    new ApiError(422, 'invalid_request', '翻页位置已失效'),
+  );
+  const { result } = start();
+  await waitFor(() => expect(groups).toHaveBeenCalledOnce());
+  expect(result.current.graph).toMatchObject({ status: 'error', data: null });
+});
+
+it('星图请求在事件和主题两条实际地址上传递快照', async () => {
+  const fetcher = vi.fn(async (_path: string, _init: RequestInit) => Response.json({}));
+  vi.stubGlobal('fetch', fetcher);
+  const { signal } = new AbortController();
+  const range = { from_at: at, snapshot: 'opaque-1==' };
+  await api.memoryGraphEvents({ ...range, offset: 100 }, signal);
+  await api.memoryGraphThemes(range, signal);
+  const urls = fetcher.mock.calls.map(([path]) => new URL(path, 'http://testserver'));
+  expect(urls.map(u => u.searchParams.get('snapshot'))).toEqual([range.snapshot, range.snapshot]);
+});
+
+it('旧快照失效只请求回到首页一次，新请求丢弃原来的位置', async () => {
+  const pages = vi.spyOn(api, 'memoryGraphEvents')
+    .mockResolvedValueOnce({ ...events, snapshot: 'old' })
+    .mockRejectedValueOnce(new ApiError(422, 'invalid_request', '重新浏览'))
+    .mockResolvedValue({ ...events, snapshot: 'new' });
+  vi.spyOn(api, 'memoryGraphThemes').mockResolvedValue(themes);
+  const restart = vi.fn();
+  const { result, rerender } = renderHook(
+    ({ offset }) => useGraphPage(true, { limit: 100, offset }, 0, restart),
+    { initialProps: { offset: 0 }, wrapper: StrictMode },
+  );
+  await waitFor(() => expect(result.current.graph.data?.snapshot).toBe('old'));
+  rerender({ offset: 100 });
+  await waitFor(() => expect(restart).toHaveBeenCalledOnce());
+  expect(result.current.graph.data).toBeNull();
+  expect(pages.mock.calls[1]![0]).toMatchObject({ snapshot: 'old' });
+  rerender({ offset: 0 });
+  await waitFor(() => expect(result.current.graph.data?.snapshot).toBe('new'));
+  expect(pages.mock.calls[2]![0]).not.toHaveProperty('snapshot');
+  expect(restart).toHaveBeenCalledOnce();
+});

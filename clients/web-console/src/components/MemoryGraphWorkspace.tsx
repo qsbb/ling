@@ -1020,8 +1020,9 @@ export function MemoryGraphWorkspace({
     messageId: string;
   } | null>(null);
 
+  const restartGraph = useCallback(() => setOffset(0), []);
   const { graph: graphState, phase, retryThemes, invalidate } = useGraphPage(
-    active, { from_at: appliedFrom, to_at: appliedTo, limit, offset }, reloadNonce,
+    active, { from_at: appliedFrom, to_at: appliedTo, limit, offset }, reloadNonce, restartGraph,
   );
   const themeReqSeq = useRef(0);
   const eventReqSeq = useRef(0);

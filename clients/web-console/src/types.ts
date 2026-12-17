@@ -706,6 +706,7 @@ export interface MemoryListResponse {
 export type MemoryGraphState = 'ready' | 'purging' | 'empty' | (string & {});
 
 export interface MemoryGraphQuery {
+  snapshot?: string;
   from_at?: string | null;
   to_at?: string | null;
   limit?: number;
@@ -744,6 +745,7 @@ export interface MemoryGraphTheme {
 }
 
 export interface MemoryGraphResponse {
+  snapshot?: string;
   pending?: number;
   oldest_pending_seconds?: number | null;
   retryable?: number;
