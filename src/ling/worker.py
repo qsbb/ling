@@ -4416,8 +4416,10 @@ async def handle_delivery_reconcile(payload: dict) -> None:  # noqa: ARG001
 
     async def _settle_outcome(session: AsyncSession, operation: Operation, receipt: DeliveryReceiptRow) -> None:
         from ling.kernel.group_receipts import settle_reconciled_turn
+        from ling.kernel.private_receipts import settle_private_receipt
 
         await settle_reconciled_turn(session, operation, receipt)
+        await settle_private_receipt(session, operation, receipt, box)
         if operation.payload.get("source") == "proactive":
             await settle_reconciled_opportunity(session, operation, receipt)
         elif operation.payload.get("source") == "onebot.deferred_reply":
@@ -4448,12 +4450,15 @@ async def handle_delivery_reconcile(payload: dict) -> None:  # noqa: ARG001
                     row.id, operation_id=operation.id, delivery_state=receipt.state,
                 )
 
+    from ling.infra.security import SecretBox
     from ling.kernel.onebot_group_pilot import current_worker_source
     from ling.kernel.pending_reply import pending_sources_current
 
+    settings = get_settings()
+    box = SecretBox(settings) if settings.root_key or settings.secret_key_path.exists() else None
     report = await reconcile_deliveries(
         connector_for=lambda _channel: None, connector_for_window=_connector_for,
-        pending_authorized=pending_sources_current,
+        pending_authorized=pending_sources_current, reply_box=box,
         group_authorized=current_worker_source,
         connector_for_target=_connector_for_target, settle_outcome=_settle_outcome,
     )

@@ -1883,6 +1883,8 @@ class InboundBridge:
         ended = time.monotonic()
         if is_group and reply_text:
             await self._settle_group_delivery(window, turn, delivery, receipt=receipt, text=reply_text)
+        elif not is_group and reply_text and not delivery.delivered:
+            await self._retain_private_delivery(receipt, delivery, reply_text)
         delivery_status = (
             "confirmed" if delivery.delivered else
             "uncertain" if delivery.uncertain else
@@ -2367,6 +2369,24 @@ class InboundBridge:
             },
         )
 
+    async def _retain_private_delivery(
+        self, receipt: ReplyReceiptTarget, delivery: ReplyDelivery, text: str,
+    ) -> None:
+        from ling.infra.reply_transcript import retain_text
+
+        if not receipt.message_id or not delivery.confirmed_text:
+            return
+        turn = await self._session.get(Turn, receipt.turn_id, populate_existing=True, with_for_update=True)
+        if not turn or turn.window_id != receipt.window_id or turn.attempt != receipt.attempt:
+            return
+        row = await self._actor_reply(receipt)
+        if row and (not delivery.delivered or row.pending_group_delivery):
+            retain_text(
+                row, original=text, confirmed=delivery.confirmed_text, complete=delivery.delivered,
+                box=cast("SecretBox | None", self._secret_box),
+            )
+            await self._session.flush()
+
     async def _settle_group_delivery(
         self, window: Window, turn: Turn, delivery: ReplyDelivery, *, receipt: ReplyReceiptTarget, text: str,
     ) -> None:
@@ -2406,6 +2426,10 @@ class InboundBridge:
         receipt = ReplyReceiptTarget(message.window_id, turn.id, message.attempt, message.id)
         if sealed_only or message.pending_group_delivery:
             text = self._open_group_reply(message)
+            if not text and not sealed_only and message.pending_group_delivery:
+                from ling.infra.reply_transcript import original_text
+
+                text = original_text(message, cast("SecretBox | None", self._secret_box))
             return (text, receipt) if text else None
         if not message.text:
             return None
@@ -2471,6 +2495,8 @@ class InboundBridge:
         )
         if is_group and text:
             await self._settle_group_delivery(window, turn, delivery, receipt=receipt, text=text)
+        elif not is_group and text:
+            await self._retain_private_delivery(receipt, delivery, text)
         if self._ticket and self._ticket.followup_id:
             return self._interrupted_reply(turn, subject_id, delivery)
         if delivery.group_muted:
@@ -3949,7 +3975,7 @@ class InboundBridge:
                 "parts_total": len(parts),
                 "group_paragraphs": is_group and not legacy_group_plan,
                 "group_max_parts": budget if is_group and not legacy_group_plan else None,
-                **({"group_part_max_chars": limit} if is_group else {}),
+                ("group_part_max_chars" if is_group else "private_part_max_chars"): limit,
                 **({"reply_message_id": receipt.message_id, "reply_attempt": receipt.attempt}
                    if receipt and receipt.message_id else {}),
             }

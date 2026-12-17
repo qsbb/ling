@@ -633,6 +633,18 @@ class DeliveryService:
             skipped=True,
         )
 
+    async def final_refusal(self, outcome: DeliveryOutcome) -> bool:
+        """The IPC claim distinguishes a refusal from a block before any write."""
+        if outcome.state != OperationState.failed:
+            return False
+        operation = await self._session.get(Operation, outcome.operation_id)
+        if not operation or not operation.payload.get("onebot_binding"):
+            return False
+        from ling.capabilities.onebot_ipc_effects import matching_attempt
+
+        attempt = await matching_attempt(self._session, operation)
+        return bool(attempt and attempt.state == "refused")
+
     async def _latest_receipt(self, operation_id: str) -> DeliveryReceiptRow | None:
         return (
             await self._session.execute(

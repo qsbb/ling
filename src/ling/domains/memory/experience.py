@@ -221,7 +221,8 @@ async def pin_message(
     if private:
         eligibility = or_(eligibility, actor_delivered(window))
     message = await session.scalar(select(Message).where(
-        Message.id == message_id, Message.window_id == window.id, eligibility, active_message(),
+        Message.id == message_id, Message.window_id == window.id, eligibility,
+        active_message(include_confirmed_stops=private),
     ).with_for_update())
     if message is None:
         return None

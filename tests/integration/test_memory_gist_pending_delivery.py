@@ -72,6 +72,7 @@ async def test_part_replay_requires_same_message_attempt_and_content(logged_in: 
 @pytest.mark.parametrize("change", [
     "none", "mute", "new_attempt", "second_row", "withdraw", "between", "at_claim",
     "other_instance", "other_account", "other_audience", "other_plan", "other_window", "other_message",
+    "voice", "failed_generation",
 ])
 async def test_late_completion_rechecks_the_original_experience(
     logged_in: TestEnv, monkeypatch: pytest.MonkeyPatch, change: str,
@@ -107,6 +108,8 @@ async def test_late_completion_rechecks_the_original_experience(
             pending.payload = {**pending.payload, "reply_message_id": "other-draft"}
         if change == "new_attempt":
             turn.attempt += 1
+        if change == "failed_generation":
+            turn.state = "failed"
         if change in {"other_instance", "other_account"}:
             from dataclasses import replace
 
@@ -126,7 +129,7 @@ async def test_late_completion_rechecks_the_original_experience(
             db.add(Message(
                 id=f"draft_{index}", window_id=origin, turn_id=turn.id, attempt=turn.attempt,
                 role="actor", text=body if not index else "那我去看个展。", sequence=next_seq + index,
-                state="completed", origin="model_inference",
+                state="completed", origin="model_inference", output_modality="voice" if change == "voice" else "text",
                 context_sources=[f"gist:{batch.id}:{batch.version}"],
             ))
         key, revision, op = item.id, batch.version, pending.id
@@ -164,7 +167,9 @@ async def test_late_completion_rechecks_the_original_experience(
     async with session_scope() as db:
         current = await db.get_one(Message, "draft_0")
         operation = await db.get_one(Operation, op)
-        assert (current.delivery_confirmed_at is not None) is (change == "none")
+        assert (current.delivery_confirmed_at is not None) is (change in {"none", "between"})
+        if change == "between":
+            assert current.text == "好呀。"
         assert (operation.state == "succeeded") is (change == "none")
         if change == "second_row":
             assert (await db.get_one(Message, "draft_1")).delivery_confirmed_at is None

@@ -47,7 +47,6 @@ from ling.infra.models import (
     Operation,
     Turn,
     Window,
-    utcnow,
 )
 from ling.kernel.visibility import is_group_window_ref
 
@@ -56,6 +55,7 @@ if TYPE_CHECKING:
     # 运行时导入没有意义（本模块的函数体里按需导入它）。
     from sqlalchemy.ext.asyncio import AsyncSession
 
+    from ling.infra.security import SecretBox
     from ling.ports.channel import ChannelConnector
 
     PendingAuthorization = Callable[
@@ -202,8 +202,10 @@ class _ChangedReply(Exception):
 
 
 async def _actor_reply(
-    session: AsyncSession, operation_id: str, turn_id: str,
+    session: AsyncSession, operation_id: str, turn_id: str, box: SecretBox | None,
 ) -> _PendingReply | None:
+    from ling.infra.reply_transcript import original_text
+
     op = await session.get(Operation, operation_id, populate_existing=True)
     if not op or op.state not in {"proposed", "running"} or op.payload.get("turn_id") != turn_id:
         raise _ChangedReply
@@ -213,6 +215,10 @@ async def _actor_reply(
     if (type(expected) is not int or expected < 1 or (turn and turn.attempt != expected)
             or (not turn and "reply_attempt" in op.payload)):
         raise _ChangedReply
+    if turn and turn.state == "failed":
+        raise _ChangedReply
+    if turn and turn.state not in {"completed", "stopped"}:
+        return None
     candidates = (await session.execute(
         select(Message, Window)
         .join(Window, Window.id == Message.window_id)
@@ -241,8 +247,11 @@ async def _actor_reply(
         raise _ChangedReply
     if not row.text or row.state not in ("completed", "stopped"):
         return None
+    body = original_text(row, box)
+    if not body or row.output_modality != "text":
+        raise _ChangedReply
     return _PendingReply(
-        window.id, row.id, row.attempt, row.text, window.group_reply_max_parts,
+        window.id, row.id, row.attempt, body, window.group_reply_max_parts,
         tuple(row.context_sources or ()), group, window.trusted_instance_key, window.platform_account_ref,
     )
 
@@ -250,12 +259,13 @@ async def _actor_reply(
 async def _still_authorized(
     session: AsyncSession, operation_id: str, turn_id: str, subject_id: str | None,
     reply: _PendingReply, connector: ChannelConnector, verify: PendingAuthorization | None,
+    box: SecretBox | None,
 ) -> bool:
     if ((reply.instance and reply.instance != getattr(connector, "_ling_instance_key", None))
             or (reply.account and reply.account != getattr(connector, "configured_account_id", None))):
         return False
     try:
-        if await _actor_reply(session, operation_id, turn_id) != reply:
+        if await _actor_reply(session, operation_id, turn_id, box) != reply:
             return False
     except _ChangedReply:
         return False
@@ -356,6 +366,7 @@ async def reconcile_deliveries(
     settle_outcome: Callable[[AsyncSession, Operation, DeliveryReceiptRow], Awaitable[None]] | None = None,
     group_authorized: Callable[[AsyncSession, Window, str], Awaitable[bool]] | None = None,
     pending_authorized: PendingAuthorization | None = None,
+    reply_box: SecretBox | None = None,
     limit: int = RECONCILE_BATCH,
     pause: Callable[[float], Awaitable[None]] | None = None,
     now: datetime | None = None,
@@ -434,7 +445,7 @@ async def reconcile_deliveries(
         report.pending_scanned += 1
         try:
             async with session_scope() as session:
-                reply = await _actor_reply(session, operation_id, turn_id)
+                reply = await _actor_reply(session, operation_id, turn_id, reply_box)
         except _ChangedReply:
             await _settle_pending(operation_id, ok=False, detail="原回复或发送目标已变化，取消续发")
             continue
@@ -475,6 +486,7 @@ async def reconcile_deliveries(
         sent = 0
         ok = bool(parts)
         cancelled = False
+        refused = False
         sendable = parts[:budget] if is_group and not legacy_group_plan else parts
         reserved_window = None
         uncertain = False
@@ -482,7 +494,8 @@ async def reconcile_deliveries(
             try:
                 async with session_scope() as session:
                     guard = partial(
-                        _still_authorized, session, operation_id, turn_id, subject_id, reply, connector, pending_authorized,
+                        _still_authorized, session, operation_id, turn_id, subject_id,
+                        reply, connector, pending_authorized, reply_box,
                     )
                     if not await guard():
                         ok, cancelled = False, True
@@ -496,7 +509,8 @@ async def reconcile_deliveries(
                             ok, cancelled = False, True
                             break
                         reserved_window = verified
-                    outcome = await DeliveryService(session, before_send=guard).deliver(
+                    service = DeliveryService(session, before_send=guard)
+                    outcome = await service.deliver(
                         connector=connector,
                         message=OutboundMessage(
                             operation_id=f"op_resume_{index}",
@@ -512,6 +526,7 @@ async def reconcile_deliveries(
                             "parts_total": len(parts),
                             "group_paragraphs": is_group and not legacy_group_plan,
                             "group_max_parts": budget if is_group and not legacy_group_plan else None,
+                            ("group_part_max_chars" if is_group else "private_part_max_chars"): part_limit,
                             "source": "delivery.reconcile",
                             "reply_message_id": reply.message_id,
                             "reply_attempt": reply.attempt,
@@ -519,6 +534,7 @@ async def reconcile_deliveries(
                         plan_id=plan_id,
                         part_ordinal=index,
                     )
+                    refused = await service.final_refusal(outcome)
             except Exception as exc:  # noqa: BLE001
                 logger.warning(
                     "续发失败：op=%s 第 %d 段 %s", operation_id, index, type(exc).__name__
@@ -541,21 +557,30 @@ async def reconcile_deliveries(
 
             async with session_scope() as session:
                 await settle_turn(session, reserved_window, turn_id, confirmed=sent, uncertain=uncertain)
-        if parts and sent == len(parts):
-            from sqlalchemy import update
+        if sent:
+            from ling.infra.reply_transcript import retain_text
 
             async with session_scope() as session:
                 turn = await session.get(Turn, turn_id, with_for_update=True)
                 if not turn or (turn.window_id == reply.window_id and turn.attempt == reply.attempt):
-                    await session.execute(update(Message).where(
+                    row = await session.scalar(select(Message).where(
                         Message.id == reply.message_id, Message.attempt == reply.attempt,
-                        Message.window_id == reply.window_id, Message.turn_id == turn_id, Message.role == "actor",
-                        Message.text == reply.text, Message.delivery_confirmed_at.is_(None),
-                        Message.retracted_at.is_(None), Message.recalled_at.is_(None), Message.memory_hidden_at.is_(None),
-                    ).values(delivery_confirmed_at=utcnow()))
+                        Message.window_id == reply.window_id, Message.turn_id == turn_id,
+                    ).with_for_update())
+                    if row and tuple(row.context_sources or ()) == reply.sources:
+                        retain_text(
+                            row, original=reply.text, confirmed="\n".join(parts[:sent]),
+                            complete=sent == len(parts), box=reply_box,
+                        )
         if cancelled:
             await _settle_pending(
                 operation_id, ok=False, detail=f"已取消续发，已确认 {sent}/{len(parts)} 段",
+            )
+        elif refused:
+            # Do not create a new failed delivery every sweep for a permanently
+            # occupied claim. A pre-write interruption can still be retried.
+            await _settle_pending(
+                operation_id, ok=False, detail=f"发送已被拒绝，已确认 {sent}/{len(parts)} 段",
             )
         elif ok and sent == len(parts):
             report.resumed += 1

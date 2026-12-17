@@ -15,7 +15,7 @@ from ling.settings.service import published_memory_policy
 
 async def pending_sources_current(
     session: AsyncSession, window_id: str, message_id: str, subject_id: str,
-    sources: tuple[str, ...], connector: ChannelConnector,
+    sources: tuple[str, ...], connector: ChannelConnector | None,
 ) -> bool:
     window = await session.get(Window, window_id, populate_existing=True)
     if window is None or window.archived or window.contact_unavailable:
@@ -25,6 +25,8 @@ async def pending_sources_current(
         return False
     shared = None
     if group:
+        if connector is None:
+            return False
         access = await verified_history(
             session, window=window, window_ref=window.platform_reference,
             connector=connector, policy=await published_memory_policy(session),

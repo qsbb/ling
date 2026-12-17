@@ -272,13 +272,19 @@ def delivered_reply() -> ColumnElement[bool]:
     A proactive message without a dialogue turn can still have its own receipt.
     The existing visibility and source checks remain the caller's responsibility.
     """
+    from ling.infra.memory_privacy import confirmed_stop
+
     web = select(Window.id).where(
         Window.id == Message.window_id, Window.channel == "web",
     ).correlate(Message).exists()
+    stopped = and_(confirmed_stop(), ~web, select(Turn.id).where(
+        Turn.id == Message.turn_id, Turn.window_id == Message.window_id,
+        Turn.attempt == Message.attempt, Turn.state.in_((TurnState.stopped.value, TurnState.completed.value)),
+    ).correlate(Message).exists())
     return and_(
-        Message.role == "actor", Message.state == TurnState.completed.value,
-        Message.recalled_at.is_(None), Message.retracted_at.is_(None),
-        or_(Message.turn_id.is_(None), _current_attempt()),
+        Message.role == "actor", Message.recalled_at.is_(None), Message.retracted_at.is_(None),
+        or_(stopped, and_(Message.state == TurnState.completed.value,
+                          or_(Message.turn_id.is_(None), _current_attempt()))),
         or_(
             and_(web, Message.output_modality == "text"),
             and_(Message.output_modality == "voice", Message.speech_delivery_state == "delivered"),
@@ -2422,11 +2428,15 @@ class ConversationService:
         它们直接消失，用户感知是"刚才聊的事它都忘了"。
         真正决定用多少的是 token 预算，不是条数。
         """
+        from ling.infra.memory_privacy import confirmed_stop
         from ling.settings.connector_overrides import visible_group_sender
 
+        state = Message.state == TurnState.completed.value
+        if confirmed_replies:
+            state = state | confirmed_stop()
         conditions = [
             Message.window_id == window_id,
-            Message.state == TurnState.completed.value,
+            state,
             Message.role.in_(["user", "actor"]),
             await visible_group_sender(self._session, window_id),
             # **撤回分两种，判定用撤回那一刻冻结下来的
