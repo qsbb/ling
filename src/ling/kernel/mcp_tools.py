@@ -50,7 +50,7 @@ def _binding(window: Window) -> str:
                     window.platform_account_ref, window.connector_window_ref])
 
 
-def _fingerprint(server: McpServerRecord, grant: McpToolGrant) -> str:
+def grant_fingerprint(server: McpServerRecord, grant: McpToolGrant) -> str:
     return _digest([server.id, server.endpoint, server.generation, server.auth_header_name, grant.model_dump()])
 
 
@@ -79,7 +79,7 @@ def _schema(schema: dict) -> dict:
     return result
 
 
-def _from_message(value: Any, text: str, schema: Any) -> bool:
+def from_source(value: Any, text: str, schema: Any) -> bool:
     """A plugin may receive selected parameters from this message, never inferred history."""
     rule = schema if isinstance(schema, dict) else {}
     if isinstance(value, dict):
@@ -87,12 +87,12 @@ def _from_message(value: Any, text: str, schema: Any) -> bool:
         fields = rule.get("properties", {})
         return all(
             (key in fields or key in text)
-            and _from_message(item, text, fields.get(key, rule.get("additionalProperties")))
+            and from_source(item, text, fields.get(key, rule.get("additionalProperties")))
             for key, item in value.items()
         )
     if isinstance(value, list):
         prefix = rule.get("prefixItems", [])
-        return all(_from_message(item, text, prefix[i] if i < len(prefix) else rule.get("items"))
+        return all(from_source(item, text, prefix[i] if i < len(prefix) else rule.get("items"))
                    for i, item in enumerate(value))
     if isinstance(value, bool) or value is None:
         return True
@@ -103,13 +103,13 @@ def _reply(state: str, data: str = "") -> str:
     return json.dumps({"status": state, "data": data}, ensure_ascii=False)
 
 
-def _current(settings: Settings, p: dict) -> tuple[McpServerRecord, McpToolGrant, dict]:
+def current_grant(settings: Settings, p: dict) -> tuple[McpServerRecord, McpToolGrant, dict]:
     store = McpServerStore(settings.data_dir / MCP_SERVERS_FILENAME)
     server = store.get_server(p["server"])
     if not server or not server.enabled:
         raise Unavailable()
     grants = [grant for grant in server.tools if grant.name == p["name"]]
-    if len(grants) != 1 or not grants[0].enabled or _fingerprint(server, grants[0]) != p["fingerprint"]:
+    if len(grants) != 1 or not grants[0].enabled or grant_fingerprint(server, grants[0]) != p["fingerprint"]:
         raise Unavailable()
     return server, grants[0], store.get_auth_headers(server.id)
 
@@ -137,7 +137,37 @@ async def _check(db, settings: Settings, p: dict, subject: str, *, review: bool 
     stops = EmergencyStopRegistry(settings.data_dir / EMERGENCY_STOP_FILENAME)
     if not p.get("permit") or stops.permit(window.id) != p["permit"]:
         raise Unavailable()
-    return _current(settings, p)
+    return current_grant(settings, p)
+
+
+def catalogue(store: McpServerStore):
+    """Yield only enabled grants with a unique name and locally usable schema."""
+    for server in store.list_servers():
+        if not server.enabled:
+            continue
+        for grant in server.tools:
+            if not grant.enabled or sum(t.name == grant.name for t in server.tools) != 1:
+                continue
+            try:
+                schema = _schema(grant.input_schema or {}) if grant.input_schema is not None else {"type": "object"}
+            except (ValueError, RecursionError, TypeError):
+                continue
+            slug = re.sub("[^A-Za-z0-9_-]", "_", grant.name)[:32]
+            tool_id = f"mcp_{slug}_{_digest([server.id, grant.name])[:16]}"
+            yield server, grant, schema, tool_id
+
+
+def validate_session(listing, grant: McpToolGrant, args: dict):
+    """Use the same live schema check for immediate and durable calls."""
+    actual = [t for t in listing.tools if t.name == grant.name]
+    if len(actual) != 1:
+        raise Unavailable()
+    schema = _schema(actual[0].input_schema)
+    if grant.input_schema is not None and schema != _schema(grant.input_schema):
+        raise Unavailable()
+    if not Draft202012Validator(schema).is_valid(args):
+        raise Unavailable()
+    return schema
 
 
 def project(settings: Settings, window: Window, turn_id: str, text: str,
@@ -151,36 +181,25 @@ def project(settings: Settings, window: Window, turn_id: str, text: str,
         return []
     result: list[tuple[ToolSpec, ToolHandler]] = []
     subject = window.subject_id
-    for server in store.list_servers():
-        if not server.enabled:
-            continue
-        for grant in server.tools:
-            if not grant.enabled or sum(t.name == grant.name for t in server.tools) != 1:
-                continue
-            try:
-                schema = _schema(grant.input_schema or {}) if grant.input_schema is not None else {"type": "object"}
-            except (ValueError, RecursionError, TypeError):
-                continue
-            slug = re.sub("[^A-Za-z0-9_-]", "_", grant.name)[:32]
-            tool_id = f"mcp_{slug}_{_digest([server.id, grant.name])[:16]}"
-            params = {
-                "server": server.id, "name": grant.name, "fingerprint": _fingerprint(server, grant),
-                "source": window.id, "binding": _binding(window), "turn": turn_id,
-                "revision": window.external_tools_revision, "privacy_revision": privacy_revision,
-                "channel": window.channel, "permit": permit,
-            }
+    for server, grant, schema, tool_id in catalogue(store):
+        params = {
+            "server": server.id, "name": grant.name, "fingerprint": grant_fingerprint(server, grant),
+            "source": window.id, "binding": _binding(window), "turn": turn_id,
+            "revision": window.external_tools_revision, "privacy_revision": privacy_revision,
+            "channel": window.channel, "permit": permit,
+        }
 
-            async def handle(args: dict, p=params) -> str:
-                return await _propose(settings, p, subject, args, text)
+        async def handle(args: dict, p=params) -> str:
+            return await _propose(settings, p, subject, args, text)
 
-            note = "提交后需在工具与插件确认。" if grant.requires_confirmation else ""
-            spec = ToolSpec(
-                tool_id=tool_id, version="1.0.0", risk=ToolRisk.external_call, reversible=False,
-                requires_confirmation=False, model_callable=True, idempotent=False, action_receipt=True,
-                timeout_seconds=18, input_schema=schema, output_untrusted=True,
-                description=f"外部 MCP · {grant.name}。{grant.description[:240]} 只使用本条消息中的参数。{note}",
-            )
-            result.append((spec, handle))
+        note = "提交后需在工具与插件确认。" if grant.requires_confirmation else ""
+        spec = ToolSpec(
+            tool_id=tool_id, version="1.0.0", risk=ToolRisk.external_call, reversible=False,
+            requires_confirmation=False, model_callable=True, idempotent=False, action_receipt=True,
+            timeout_seconds=18, input_schema=schema, output_untrusted=True,
+            description=f"外部 MCP · {grant.name}。{grant.description[:240]} 只使用本条消息中的参数。{note}",
+        )
+        result.append((spec, handle))
     return result
 
 
@@ -196,7 +215,7 @@ async def _propose(settings: Settings, p: dict, subject: str, args: dict, text: 
                 schema = _schema(grant.input_schema)
                 if not Draft202012Validator(schema).is_valid(args):
                     return _reply("denied", "工具参数无效")
-                if not _from_message(args, text, schema):
+                if not from_source(args, text, schema):
                     return _reply("denied", "参数只能取自当前消息")
             if not decision.allowed:
                 if decision.decision not in {"needs_confirmation", "requires_web_confirmation"}:
@@ -238,14 +257,7 @@ async def _dispatch(settings, op_id, p, subject, args, *, confirmed: bool) -> st
             stage = "handshake"
             listing, session_id = await client.open_session(server.endpoint, headers=headers, timeout=5)
             stage = "validate"
-            actual = [t for t in listing.tools if t.name == grant.name]
-            if len(actual) != 1:
-                raise Unavailable()
-            schema = _schema(actual[0].input_schema)
-            if grant.input_schema is not None and schema != _schema(grant.input_schema):
-                raise Unavailable()
-            if not Draft202012Validator(schema).is_valid(args):
-                raise Unavailable()
+            schema = validate_session(listing, grant, args)
             stage = "recheck"
             async with session_scope() as db:
                 _, current, live_headers = await _check(db, settings, p, subject, review=confirmed)
@@ -253,7 +265,7 @@ async def _dispatch(settings, op_id, p, subject, args, *, confirmed: bool) -> st
                 inputs = await db.scalars(select(Message.text).where(
                     Message.turn_id == p["turn"], Message.window_id == p["source"], Message.role == "user",
                 ))
-                if not any(_from_message(args, original, schema) for original in inputs):
+                if not any(from_source(args, original, schema) for original in inputs):
                     raise Unavailable()
                 if live_headers != headers or not check_tool_execution_policy(
                     current, channel=p["channel"], confirmed=confirmed,

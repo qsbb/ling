@@ -192,7 +192,11 @@ async def refresh_sources(db, w, now):
         interrupt(a)
         if a.runner not in {"delivery", "self"}:
             # Keep the identity of unresolved effects, never their old material.
-            a.package = {k: v for k, v in a.package.items() if k in {"step", "base", "task_digest"}}
+            a.package = {
+                k: v
+                for k, v in a.package.items()
+                if k in {"step", "base", "task_digest", "effect", "sent"}
+            }
             a.receipt = {
                 k: v for k, v in a.receipt.items() if k in {"session", "turn", "native", "tokens"}
             }
@@ -502,7 +506,9 @@ async def change_delivery(db, w, mode, dispatches, now):
     return {"from": previous, "to": mode}
 
 
-async def control(db, w, c: Command, key, *, message=None, now=None, delivery_permit=None):
+async def control(
+    db, w, c: Command, key, *, message=None, now=None, delivery_permit=None, tool_check=None
+):
     """Caller owns the row lock. Chat may propose changes, never issue grants."""
     now = now or utcnow()
     cmd = digest(key)
@@ -574,6 +580,13 @@ async def control(db, w, c: Command, key, *, message=None, now=None, delivery_pe
     target = next((a for a in dispatches if a.id == c.target), None)
     if act == "refresh":
         ensure(await refresh_sources(db, w, now), "当前不能更新材料，请先核对状态")
+    elif act == "approve_tool":
+        if not target or target.runner != "tool" or target.state != "approval" or not tool_check:
+            raise Conflict("调用未在等待授权")
+        ensure(not message and await tool_check(target, now), "此调用已过期或条件已变化")
+        target.package = {**target.package, "approved": target.package["request"]}
+        target.state = "prepared"
+        w.wake_at = now
     elif act == "stop_tool":
         if not target or target.runner != "tool":
             raise Conflict("工具调用不存在")
@@ -652,7 +665,13 @@ async def control(db, w, c: Command, key, *, message=None, now=None, delivery_pe
             w.delivery = {**w.delivery, "state": "cancelled"}
     elif act == "withdraw":
         for a in dispatches:
-            if a.runner not in {"self", "internal", "delivery", "tool"}:
+            if a.runner == "tool" and a.package.get("effect"):
+                interrupt(a)
+                if w.state == "tool" and w.progress.get("tool_attempt") == a.id:
+                    w.state = "ready"
+                    w.wake_at = now
+                    update_progress(w, observation={"outcome": a.state, "withdrawn": True})
+            elif a.runner not in {"self", "internal", "delivery", "tool"}:
                 interrupt(a)
         update_progress(w, external_blocked=True)
         reconsider(w, dispatches, now)

@@ -11,7 +11,7 @@ from ling.contracts.v1 import ErrorCode
 from ling.domains.agenda.timeline import resolve_plan_timezone
 from ling.domains.work import jobs, service
 from ling.domains.work.contracts import Command, Options, Request
-from ling.infra.models import WorkEvent, WorkPolicy, WorkRow
+from ling.infra.models import WorkEvent, WorkPolicy, WorkRow, utcnow
 from ling.kernel.work import boundaries, calls, external
 
 
@@ -130,11 +130,11 @@ async def detail(wid: str, db: DbSession, auth: OwnerAuth, settings: SettingsDep
         discrepancies=w.progress.get("discrepancies", []),
         requirements=w.requirements,
         plan=w.progress.get("plan", []),
-        attempts=[await attempt_view(db, w, a) for a in await service.attempts(db, w)],
+        attempts=[await attempt_view(db, w, a, settings) for a in await service.attempts(db, w)],
     )
 
 
-async def attempt_view(db, w, a):
+async def attempt_view(db, w, a, settings):
     view = dict(
         id=a.id,
         runner=a.runner,
@@ -145,7 +145,9 @@ async def attempt_view(db, w, a):
         proposal=None,
     )
     if a.runner == "tool":
-        view.update(tool=a.package.get("tool"), receipt=await calls.visible(db, w, a))
+        view.update(tool=a.package.get("tool"), receipt=await calls.visible(db, w, a, settings))
+        if a.state == "approval":
+            view["tool_proposal"] = await calls.proposal(db, w, a, settings, utcnow())
     elif a.runner in {"self", "delivery"} or await external.authorized(db, w, a):
         view["receipt"] = a.receipt
         if a.state == "approval":
@@ -208,6 +210,7 @@ async def change(
             w,
             data,
             ["owner", request_key],
+            tool_check=lambda target, now: calls.proposal(db, w, target, settings, now),
             delivery_permit=boundaries.permit(settings, w)
             if data.action == "allow_delivery"
             else None,

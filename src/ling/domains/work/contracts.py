@@ -24,6 +24,7 @@ class Strict(BaseModel):
 class Options(Strict):
     enabled: bool = True
     internal: bool = False
+    background_tools: list[Literal["http", "mcp"]] = Field(default_factory=list, max_length=2)
     runners: list[Literal["codex", "dsh", "pi"]] = Field(default_factory=list, max_length=3)
     budget: int = Field(default=32, ge=1, le=512, strict=True)
 
@@ -91,6 +92,7 @@ class Command(Strict):
         "approve",
         "decline",
         "stop_child",
+        "approve_tool",
         "stop_tool",
         "extend",
         "reconcile",
@@ -127,6 +129,7 @@ class Decision(Strict):
         "plan",
         "search",
         "invoke",
+        "read_tool",
         "delegate",
         "dismiss",
         "review",

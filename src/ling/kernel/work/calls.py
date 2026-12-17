@@ -22,7 +22,7 @@ from ling.domains.work.service import (
 from ling.infra.db import session_scope
 from ling.infra.models import WorkAttempt, WorkRow, utcnow
 from ling.infra.security import new_id
-from ling.kernel.work import boundaries
+from ling.kernel.work import boundaries, remote_tools
 from ling.kernel.work.observations import experience, observe
 from ling.ports.tool_ids import CLOCK_NOW_TOOL_ID
 from ling.settings.service import published_dialogue_policy
@@ -78,7 +78,7 @@ async def menu(db, w, settings):
     selected = {CLOCK_NOW_TOOL_ID}
     if w.progress.get("latest"):
         selected.add(INSPECT)
-    return [
+    local = [
         {
             "id": spec.tool_id,
             "version": spec.version,
@@ -88,6 +88,7 @@ async def menu(db, w, settings):
         for spec in registry().list_model_tools()
         if spec.tool_id in selected
     ]
+    return local + [offer.card for offer in await remote_tools.offers(db, w, settings)]
 
 
 async def material(db, w, refs):
@@ -128,9 +129,13 @@ async def prepare(db, w, a, d, now, offered):
             "focus": a.package["focus"],
         },
     )
+    if item.get("approval"):
+        effect = await remote_tools.propose(db, w, item, d.args)
+        call.package = {**call.package, "effect": effect, "request": remote_tools.signature(call)}
+        call.state = "approval"
     db.add(call)
     w.state = "tool"
-    w.wake_at = None
+    w.wake_at = now + timedelta(seconds=30) if call.state == "approval" else now
     update_progress(w, tool_attempt=call.id)
     record(db, w, "tool_registered", {"target": call.id, "tool": d.tool})
 
@@ -162,12 +167,32 @@ async def available(db, w, a, settings, now):
     offered = await menu(db, w, settings)
     if not any(digest(item) == p["definition"] and item["id"] == p["tool"] for item in offered):
         return None
+    if p.get("effect"):
+        if a.state != "approval" and p.get("approved") != remote_tools.signature(a):
+            return None
+        return await remote_tools.binding(db, w, a, settings)
     drafts = await material(db, w, p["refs"])
     return drafts if drafts is not None and digest(drafts) == p["input_digest"] else None
 
 
-async def visible(db, w, a):
+async def proposal(db, w, a, settings, now):
+    if a.state != "approval":
+        return None
+    offer = await available(db, w, a, settings, now)
+    if not offer:
+        return None
+    return {
+        "kind": offer.card["kind"],
+        "name": offer.name,
+        "destination": offer.destination,
+        "args": a.package["args"],
+    }
+
+
+async def visible(db, w, a, settings):
     if a.revision != w.revision or not a.receipt or a.package.get("superseded"):
+        return {}
+    if a.package.get("effect") and not await remote_tools.binding(db, w, a, settings):
         return {}
     keys = a.package.get("refs", [])
     drafts = await material(db, w, keys)
@@ -176,14 +201,40 @@ async def visible(db, w, a):
     return a.receipt
 
 
-async def observation(db, w):
+async def history(db, w, settings):
+    query = (
+        select(WorkAttempt)
+        .where(
+            WorkAttempt.work_id == w.id,
+            WorkAttempt.revision == w.revision,
+            WorkAttempt.runner == "tool",
+        )
+        .order_by(WorkAttempt.created_at.desc(), WorkAttempt.id)
+        .limit(24)
+    )
+    rows = []
+    for call in await db.scalars(query):
+        receipt = await visible(db, w, call, settings)
+        rows.append(
+            {
+                "id": call.id,
+                "tool": call.package.get("tool"),
+                "state": call.state,
+                "readable": bool(receipt) and call.state == "succeeded",
+                "at": call.created_at.isoformat(),
+            }
+        )
+    return rows
+
+
+async def observation(db, w, settings):
     last = w.progress.get("observation")
     if not last or "tool_attempt" not in last:
         return last
     a = await db.get(WorkAttempt, last["tool_attempt"])
     if not a or a.work_id != w.id or a.runner != "tool":
         return None
-    return await visible(db, w, a) or {"outcome": "unavailable"}
+    return await visible(db, w, a, settings) or {"outcome": "unavailable"}
 
 
 async def settle(db, w, a, now, state, receipt=None):
@@ -216,7 +267,14 @@ async def settle(db, w, a, now, state, receipt=None):
     kind = "tool_blocked" if state in {"denied", "budget"} else "tool_result"
     ev = record(db, w, kind, {"target": a.id, "state": state, "digest": digest(a.receipt)})
     if state == "succeeded":
-        await experience(db, w, a, now, "已核对稿件" if p["tool"] == INSPECT else "已查阅时间", ev)
+        label = (
+            "已收到外部工具的查询结果"
+            if p.get("effect")
+            else "已核对稿件"
+            if p["tool"] == INSPECT
+            else "已查阅时间"
+        )
+        await experience(db, w, a, now, label, ev)
 
 
 async def busy(db, actor, now):
@@ -258,6 +316,10 @@ async def reserve(settings, now):
                     WorkAttempt.runner == "tool",
                     (WorkAttempt.state == "prepared")
                     | (
+                        (WorkAttempt.state == "approval")
+                        & ((WorkRow.wake_at <= now) | (WorkRow.deadline <= now))
+                    )
+                    | (
                         WorkAttempt.state.in_(("active", "stopping", "approval"))
                         & (WorkAttempt.expires_at <= now)
                     ),
@@ -271,12 +333,16 @@ async def reserve(settings, now):
             return None
         w, a = entry
         if a.state in {"active", "stopping"}:
-            await settle(db, w, a, now, "unknown")
+            lost = "failed" if a.package.get("effect") and not a.package.get("sent") else "unknown"
+            await settle(db, w, a, now, lost)
             return a, None
         drafts = await available(db, w, a, settings, now)
         if drafts is None or w.spent >= w.budget:
             await settle(db, w, a, now, "denied" if drafts is None else "budget")
             return a, None
+        if a.state == "approval":
+            w.wake_at = min(now + timedelta(seconds=30), a.expires_at)
+            return None
         focus = await boundaries.attention(db, w.actor_id, now)
         if focus is None:
             return None
@@ -294,13 +360,41 @@ async def dispatch(settings, *, clock=utcnow):
     claimed = await reserve(settings, clock())
     if not claimed:
         return False
-    call, drafts = claimed
-    if drafts is None:
+    call, inputs = claimed
+    if inputs is None:
         return True
     p = call.package
-    tools = registry(drafts)
-    spec = tools.spec(p["tool"])
-    result = await tools.call_untruncated(p["tool"], p["args"], internal_call_id=call.id)
+
+    async def mark():
+        async with session_scope() as db:
+            w = await db.get(WorkRow, call.work_id, with_for_update=True)
+            a = await db.get(WorkAttempt, call.id)
+            now = clock()
+            if (
+                a.state != "active"
+                or a.package.get("sent")
+                or await available(db, w, a, settings, now) != inputs
+                or await boundaries.attention(db, w.actor_id, now) != p["focus"]
+            ):
+                return False
+            a.package = {**a.package, "sent": True}
+            record(db, w, "tool_dispatch", {"target": call.id})
+        return True
+
+    if p.get("effect"):
+        state, receipt = await remote_tools.execute(settings, call, inputs, mark)
+    else:
+        tools = registry(inputs)
+        spec = tools.spec(p["tool"])
+        result = await tools.call_untruncated(p["tool"], p["args"], internal_call_id=call.id)
+        limit = spec.model_result_chars
+        state = result.outcome.value
+        receipt = {
+            "data": result.output[:limit],
+            "truncated": len(result.output) > limit,
+            "untrusted": result.untrusted,
+            "observed_at": result.observed_at.isoformat(),
+        }
     async with session_scope() as db:
         w = await db.get(WorkRow, call.work_id, with_for_update=True)
         a = await db.get(WorkAttempt, call.id)
@@ -308,14 +402,7 @@ async def dispatch(settings, *, clock=utcnow):
         if a.state not in {"active", "stopping"}:
             return True
         if a.state != "active" or await available(db, w, a, settings, now) is None:
-            await settle(db, w, a, now, "discarded")
-            return True
-        limit = spec.model_result_chars
-        receipt = {
-            "data": result.output[:limit],
-            "truncated": len(result.output) > limit,
-            "untrusted": result.untrusted,
-            "observed_at": result.observed_at.isoformat(),
-        }
-        await settle(db, w, a, now, result.outcome.value, receipt)
+            await settle(db, w, a, now, "unknown" if state == "unknown" else "discarded")
+        else:
+            await settle(db, w, a, now, state, receipt)
     return True

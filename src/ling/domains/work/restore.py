@@ -15,7 +15,12 @@ async def quarantine(db, markers):
     # Keep the budget spent, invalidate capabilities and require an explicit restart.
     for policy in await db.scalars(select(WorkPolicy).with_for_update()):
         policy.revision += 1
-        policy.options = {**policy.options, "internal": False, "runners": []}
+        policy.options = {
+            **policy.options,
+            "internal": False,
+            "runners": [],
+            "background_tools": [],
+        }
 
     for w in await db.scalars(
         select(WorkRow).where(WorkRow.state != "forgotten").with_for_update()
