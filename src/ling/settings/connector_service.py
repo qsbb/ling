@@ -427,16 +427,19 @@ async def validate_instance_config(
             keys.add((protocol, DEFAULT_INSTANCE_ID))
             running.add((protocol, DEFAULT_INSTANCE_ID))
     for protocol, other_id in keys - {(scope, instance_id)}:
+        # 切换成功时，另一个事务会同时改写生效指针、清空候选指针。
+        # 先保留候选修订，避免在切换前读到旧配置、切换后又读不到候选。
+        head = await session.get(ConnectorConfigHead, (protocol, other_id), populate_existing=True)
+        pending_id = head.candidate_revision_id if head is not None else None
         resolved = await ov.resolve_field_values(
             session, scope=protocol, instance_id=other_id, settings=settings,
             box=box, include_secrets=True,
         )
         candidates = [resolved.fields_by_key()]
-        head = await session.get(ConnectorConfigHead, (protocol, other_id))
-        if head is not None and head.candidate_revision_id:
+        if pending_id:
             pending = await ov.read_override_values(
                 session, scope=protocol, instance_id=other_id,
-                revision_id=head.candidate_revision_id, box=box, include_secrets=True,
+                revision_id=pending_id, box=box, include_secrets=True,
             )
             baseline = await ov.resolve_field_values(
                 session, scope=protocol, instance_id=other_id, settings=settings,

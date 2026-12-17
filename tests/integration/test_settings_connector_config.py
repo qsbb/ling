@@ -1025,6 +1025,74 @@ async def test_onebot_conflicting_concurrent_account_claims_have_one_winner(
     assert len(fake_runtime.applies) == 1
 
 
+@pytest.mark.parametrize("same_account", [True, False])
+async def test_onebot_claim_during_candidate_activation(
+    logged_in: TestEnv, fake_runtime: FakeRuntime, monkeypatch: pytest.MonkeyPatch,  # noqa: F811
+    same_account: bool,
+) -> None:
+    import asyncio
+
+    from ling.settings import connector_overrides
+
+    env = logged_in
+    for instance in ("left", "right"):
+        created = await env.client.post(f"{ENDPOINT}/onebot/instances", headers=ORIGIN, json={
+            "instance_id": instance, "display_name": instance, "enabled": True,
+        })
+        assert created.status_code == 201, created.text
+    fake_runtime.applies.clear()
+    entered, release = asyncio.Event(), asyncio.Event()
+    original_apply = fake_runtime.apply
+    original_read = connector_overrides.read_override_values
+
+    async def hold_activation(scope, **kwargs):
+        if kwargs["instance_id"] == "left":
+            entered.set()
+            await release.wait()
+        return await original_apply(scope, **kwargs)
+
+    async def save(instance, account):
+        return await _put(env, f"onebot?instance_id={instance}", {"set": {
+            "LING_ONEBOT_TRANSPORT": "reverse_ws", "LING_ONEBOT_SELF_ID": account,
+        }}, headers={"If-Match": "0"})
+
+    monkeypatch.setattr(fake_runtime, "apply", hold_activation)
+    first = asyncio.create_task(save("left", "100200300"))
+
+    async def promote_after_active_read(*args, **kwargs):
+        values = await original_read(*args, **kwargs)
+        if (kwargs.get("scope") == "onebot" and kwargs.get("instance_id") == "left"
+                and kwargs.get("revision_id") is None and not release.is_set()):
+            # The second request has read the old active values. Let the first
+            # commit its new active pointer and clear the pending one now.
+            release.set()
+            assert (await first).status_code == 202
+        return values
+
+    try:
+        async with asyncio.timeout(15):
+            await entered.wait()
+            monkeypatch.setattr(connector_overrides, "read_override_values", promote_after_active_read)
+            other = await save("right", "100200300" if same_account else "100200301")
+            assert release.is_set()
+    finally:
+        release.set()
+        await first
+    if same_account:
+        assert other.status_code == 409 and other.json()["error"]["detail"] == "account_conflict"
+        assert len(fake_runtime.applies) == 1
+    else:
+        assert other.status_code == 202 and len(fake_runtime.applies) == 2
+    async with session_scope() as session:
+        left = await session.get(ConnectorConfigHead, ("onebot", "left"))
+        right = await session.get(ConnectorConfigHead, ("onebot", "right"))
+        assert left and left.active_revision_id and not left.candidate_revision_id
+        if same_account:
+            assert right is None or not (right.active_revision_id or right.candidate_revision_id)
+        else:
+            assert right and right.active_revision_id and not right.candidate_revision_id
+
+
 async def test_onebot_ready_requires_verified_ws_not_just_an_open_socket(
     logged_in: TestEnv, fake_runtime: FakeRuntime, monkeypatch: pytest.MonkeyPatch,  # noqa: F811
 ) -> None:
