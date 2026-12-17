@@ -68,7 +68,7 @@ def _after_latest_memory_forget(subject_id: str | SQLColumnExpression[str]) -> C
     return ~forgotten
 
 
-def commitment_source_available() -> ColumnElement[bool]:
+def commitment_source_available(*, retained_since: datetime | None = None) -> ColumnElement[bool]:
     first = CommitmentRow.source_event_ids[0].as_string()
     actor_origin = and_(
         first.startswith("message:"),
@@ -79,7 +79,7 @@ def commitment_source_available() -> ColumnElement[bool]:
         Message.turn_id.is_not(None), first == func.concat("turn:", Message.turn_id),
         _user_commitment_source(CommitmentRow.subject_id),
     )
-    return select(Message.id).join(Window, Window.id == Message.window_id).where(
+    current = select(Message.id).join(Window, Window.id == Message.window_id).where(
         _commitment_source_ref_sql() == func.concat("message:", Message.id),
         Message.window_id == CommitmentRow.window_id,
         Window.subject_id == CommitmentRow.subject_id,
@@ -87,7 +87,13 @@ def commitment_source_available() -> ColumnElement[bool]:
         Window.visibility.in_(("subject_private", "window_private")),
         Window.archived.is_(False),
         or_(actor_origin, user_origin), _after_latest_memory_forget(CommitmentRow.subject_id),
-    ).correlate(CommitmentRow).exists()
+    )
+    if retained_since is not None:
+        current = current.where(
+            Message.created_at > retained_since, Message.recovery_record_only.is_(False),
+            Message.memory_hidden_at.is_(None),
+        )
+    return current.correlate(CommitmentRow).exists()
 
 
 def _user_commitment_source(subject_id: str | SQLColumnExpression[str]) -> ColumnElement[bool]:
@@ -327,11 +333,13 @@ class GoalsService:
         """改期：旧时间失效，仍是同一条承诺（保留证据链）。"""
         if new_due.tzinfo is None:
             raise ValueError("改期时间必须带时区")
-        row = await self._session.get(CommitmentRow, commitment_id)
+        row = await self._session.get(CommitmentRow, commitment_id, with_for_update=True, populate_existing=True)
         if row is None or row.actor_id != self._actor_id:
             raise KeyError(f"承诺不存在: {commitment_id}")
         if row.state in {"cancelled"}:
             raise ValueError("已取消的承诺不能改期")
+        if row.due_at != new_due:
+            row.previous_due_at = row.due_at
         row.due_at = new_due
         row.state = "active"
         row.delivery_operation_id = None

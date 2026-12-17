@@ -89,9 +89,9 @@ def context_sources_available(
         local,
     ).correlate(refs, owner).exists()
     valid = case(
-        # Verification is specific to the question. A verbatim answer must
-        # not bring the original back into an ordinary later prompt or summary.
-        (kind == "gist_original", False),
+        # An exact lookup only answers that question. Don't replay a quote
+        # or an obsolete appointment through a later ordinary prompt or summary.
+        (kind.in_(("gist_original", "gist_plan")), False),
         (kind.in_(("gist", "gist_recent")), gist_available),
         (kind == "message", message_available),
         (kind == "shared", message_available & source_id.in_(group_sources)),

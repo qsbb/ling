@@ -2300,11 +2300,20 @@ class ContextCompiler:
                     try:
                         async with session.begin_nested():
                             plans = await memory.recall_plans(
-                                query, actor_id=self._actor_id, subject_id=subject_id,
+                                user_text if records_on_request else query,
+                                actor_id=self._actor_id, subject_id=subject_id,
                                 window_id=window_id, limit=max_injected_memories,
                             )
                         if plans:
                             candidate_ids["plan_candidate_ids"] = [hit.memory_id for hit in plans]
+                            if records_on_request:
+                                sources = {
+                                    r for hit in plans for r in hit.source_event_ids if r.startswith("message:")
+                                }
+                                result.hits = [
+                                    hit for hit in result.hits if hit.kind not in {"recent", "gist"}
+                                    or sources.isdisjoint(hit.source_event_ids)
+                                ]
                             result.hits = [*plans, *result.hits]
                     except SQLAlchemyError as exc:
                         logger.info("承诺检索不可用 error=%s", type(exc).__name__)
@@ -3100,7 +3109,7 @@ class ContextCompiler:
             for ref in hit.source_event_ids:
                 if ref.startswith("message:") and hit.visibility == Visibility.group_scope:
                     context_sources.add(f"shared:{ref.removeprefix('message:')}")
-                elif ref.startswith(("message:", "knowledge:", "media:", "gist:", "gist_recent:")):
+                elif ref.startswith(("message:", "knowledge:", "media:", "gist:", "gist_recent:", "gist_plan:")):
                     context_sources.add(ref)
         for message in usable:
             context_sources.update(message.context_sources)

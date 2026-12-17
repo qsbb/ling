@@ -773,6 +773,13 @@ class MemoryService:
     async def recall_plans(
         self, query: str, *, actor_id: str, subject_id: str, window_id: str, limit: int,
     ) -> list[MemoryHit]:
+        if self.policy.records_on_request:
+            from ling.domains.memory.gist_plans import requested_plans
+
+            return await requested_plans(
+                self._session, query, actor_id=actor_id, subject=subject_id, window=window_id,
+                limit=min(limit, self.policy.max_injected_memories), retention_days=self.policy.max_retention_days,
+            )
         if not re.search(r"计划|打算|答应|承诺|约定|待办|到期|做完|要做|完成|\\b(?:plan|promise)\\b", query, re.I):
             return []
         terms = sorted(_topic_tokens(query), key=lambda term: (-len(term), term))[:_KEYWORD_QUERY_TERMS]

@@ -2530,6 +2530,7 @@ class CommitmentRow(Base, TimestampMixin):
     window_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
     text: Mapped[str] = mapped_column(Text)
     due_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
+    previous_due_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     timezone: Mapped[str] = mapped_column(String(64), default="Asia/Shanghai")
     state: Mapped[str] = mapped_column(String(24), default="active", index=True)
     delivery_operation_id: Mapped[str | None] = mapped_column(String(64), nullable=True)

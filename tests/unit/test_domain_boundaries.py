@@ -248,6 +248,9 @@ ALLOWED: dict[tuple[str, str], str] = {
     ("memory/service.py", "ling.domains.goals.service"): (
         "复用承诺域的证据校验并区分到期、提醒送达与实际履行。"
     ),
+    ("memory/gist_plans.py", "ling.domains.goals.service"): (
+        "单次核对登记日期时只读承诺域的公开来源、时区和状态判据，改期与取消仍由承诺域管理。"
+    ),
     ("memory/library.py", "ling.domains.goals.service"): (
         "记忆库只读承诺域的来源判据与状态，区分待履行和送达结果。"
     ),

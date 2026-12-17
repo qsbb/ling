@@ -269,7 +269,7 @@ async def apply_proposal(
         await queue_period(session, batch)
 
 
-_PROJECTIONS = ("gist:", "gist_recent:", "gist_original:")
+_PROJECTIONS = ("gist:", "gist_recent:", "gist_original:", "gist_plan:")
 
 
 def uses_projection(sources: Collection[str]) -> bool:
@@ -294,6 +294,15 @@ async def projections_current(
             continue
         kind, _, value = ref.partition(":")
         batch_id, _, tail = value.partition(":")
+        if kind == "gist_plan":
+            from ling.domains.memory.gist_plans import current_plan
+
+            if group_sources is not None or ref != await current_plan(
+                session, subject=subject_id, window=window_id, key=batch_id,
+                retention_days=policy.max_retention_days,
+            ):
+                return False
+            continue
         if kind == "gist_original":
             from ling.domains.memory.experience import original_projection
 
