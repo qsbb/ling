@@ -102,7 +102,7 @@ async def run(
 
     output = await behavior.request_behavior(
         router, cfg, profile="memory.extract", prompt=PROMPT, observation=observation,
-        require_stop=True, allow_fallback=False, limit=8192, timeout=45,
+        require_stop=True, allow_fallback=False, limit=8192, timeout=60,
     )
     try:
         proposal = validate_proposal(output, inputs, set(previous), before_compaction=True)
@@ -127,7 +127,7 @@ async def run(
                         "draft": [part.text for part in event.gist],
                         "messages": [m for m in observation["messages"] if m["id"] in refs],
                     },
-                    on_failure=failed.append, limit=4096, timeout=35, allow_fallback=False,
+                    on_failure=failed.append, limit=4096, timeout=40, allow_fallback=False,
                 )
                 if failed:
                     raise RuntimeError("经历压缩未完成")
@@ -135,6 +135,8 @@ async def run(
                 if part is None:
                     continue
                 event.gist = [part]
+                if needs_compaction(event, inputs):
+                    raise ValueError("unusable compressed recollection")
             events.append(event)
         proposal.events = events
         validate_proposal(proposal.model_dump(exclude_unset=True), inputs, set(previous))
