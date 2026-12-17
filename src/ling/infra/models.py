@@ -1978,8 +1978,24 @@ class MemoryEpisode(Base, TimestampMixin):
     )
 
 
+class MemoryGistSweep(Base):
+    """A resumable high-water mark. Transcript text never enters the job."""
+
+    __tablename__ = "memory_gist_sweeps"
+
+    subject_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    run_id: Mapped[str] = mapped_column(String(64))
+    state: Mapped[str] = mapped_column(String(16))
+    through: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    cursor_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    cursor_id: Mapped[str | None] = mapped_column(String(64))
+    queued: Mapped[int] = mapped_column(Integer, default=0)
+    skipped: Mapped[int] = mapped_column(Integer, default=0)
+    step: Mapped[int] = mapped_column(Integer, default=0)
+
+
 class MemoryGistBatch(Base, TimestampMixin):
-    """A bounded slice of one private conversation. Contains no transcript."""
+    """A bounded slice of one conversation, a derived impression or a confirmed gist."""
 
     __tablename__ = "memory_gist_batches"
     __table_args__ = (
@@ -1997,6 +2013,8 @@ class MemoryGistBatch(Base, TimestampMixin):
     account_ref: Mapped[str | None] = mapped_column(String(128), nullable=True)
     identity_ref: Mapped[str | None] = mapped_column(String(64), nullable=True)
     access_revision: Mapped[int] = mapped_column(Integer)
+    kind: Mapped[str] = mapped_column(String(16), default="live", server_default="live")
+    basis: Mapped[dict | None] = mapped_column(JSONB(none_as_null=True))
     message_ids: Mapped[list[str]] = mapped_column(ARRAY(String(64)))
     fingerprints: Mapped[dict] = mapped_column(JSONB, default=dict)
     version: Mapped[int] = mapped_column(Integer, default=1)
