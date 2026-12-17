@@ -1785,11 +1785,18 @@ export const api = {
       { cache: 'no-store', signal });
   },
 
+  gistImpact(item: GistDetail, action: 'forget' | 'remove', position?: number):
+      Promise<{ ticket: string; turns: number; events: number; shares: number }> {
+    return request(`/v1/memory/gists/${encodeURIComponent(item.id)}/impact`,
+      jsonInit('POST', { revision: item.revision, action, position }));
+  },
+
   changeGist(item: GistDetail, change:
     | { action: 'correct'; title: string; gist: string }
     | { action: 'split'; pieces: Array<{ title: string; gist: string; sources: number[] }> }
-    | { action: 'mute' | 'resume' | 'remove' }
-    | { action: 'forget'; position: number },
+    | { action: 'mute' | 'resume' }
+    | { action: 'remove'; ticket: string }
+    | { action: 'forget'; position: number; ticket: string },
   ): Promise<void> {
     return request(`/v1/memory/gists/${encodeURIComponent(item.id)}`,
       jsonInit('POST', { ...change, revision: item.revision }));
@@ -1804,7 +1811,7 @@ export const api = {
   },
 
   retainGist(item: GistDetail, title: string, gist: string, ticket?: string):
-      Promise<{ ticket?: string; turns?: number; id?: string }> {
+      Promise<{ ticket?: string; turns?: number; events?: number; shares?: number; id?: string }> {
     return request(`/v1/memory/gists/${encodeURIComponent(item.id)}/retain`,
       jsonInit('POST', { revision: item.revision, title, gist, ticket }));
   },

@@ -82,7 +82,7 @@ type Mode = 'read' | 'correct' | 'split' | 'remove' | 'forget' | 'retain';
 
 export function GistEditor({ item, onChanged }: { item: GistDetail; onChanged: () => void }) {
   const [mode, setMode] = useState<Mode>('read');
-  const [review, setReview] = useState<{ ticket: string; turns: number } | null>(null);
+  const [review, setReview] = useState<{ ticket: string; turns: number; events?: number; shares?: number } | null>(null);
   const [selected, setSelected] = useState<number | null>(null);
   const [original, setOriginal] = useState<GistSource | null>(null);
   const [busy, setBusy] = useState(false);
@@ -124,13 +124,32 @@ export function GistEditor({ item, onChanged }: { item: GistDetail; onChanged: (
     }
   }
 
+  async function preview(action: 'forget' | 'remove') {
+    const position = action === 'forget' ? selected : null;
+    if (action === 'forget' && position === null) return;
+    setNotice('');
+    setBusy(true);
+    setReview(null);
+    try {
+      const result = await api.gistImpact(item, action, position ?? undefined);
+      setReview(result);
+      setMode(action);
+    } catch (error) {
+      setNotice(explainError(error).reason);
+      setOriginal(null);
+      setSelected(null);
+    } finally {
+      setBusy(false);
+    }
+  }
+
   async function retain() {
     const { title, gist } = pieces[0]!;
     setBusy(true);
     setNotice('');
     try {
       const result = await api.retainGist(item, title, gist, review?.ticket);
-      if (result.ticket && result.turns) setReview({ ticket: result.ticket, turns: result.turns });
+      if (result.ticket && result.turns) setReview({ ticket: result.ticket, turns: result.turns, events: result.events, shares: result.shares });
       else if (result.id) onChanged();
       else setNotice('请重新核对大意和来源。');
     } catch (error) {
@@ -170,7 +189,7 @@ export function GistEditor({ item, onChanged }: { item: GistDetail; onChanged: (
         <small>{original.role === 'user' ? '我' : '角色'} · {new Date(original.at).toLocaleString()}</small>
         <p>{original.text}</p>
         {mode === 'read' && original.role === 'user' && <button type="button" className="ghost-button"
-          disabled={busy} onClick={() => setMode('forget')}>忘掉这条来源</button>}
+          disabled={busy} onClick={() => void preview('forget')}>忘掉这条来源</button>}
       </blockquote>}
       {mode === 'read' ? (
         <div className="mg-gist-actions">
@@ -187,7 +206,7 @@ export function GistEditor({ item, onChanged }: { item: GistDetail; onChanged: (
             onClick={() => void change({ action: item.muted ? 'resume' : 'mute' })}>
             {item.muted ? '允许主动提起' : '不主动提起'}
           </button>
-          <button className="ghost-button" disabled={busy} onClick={() => setMode('remove')}>移除经历</button>
+          <button className="ghost-button" disabled={busy} onClick={() => void preview('remove')}>移除经历</button>
         </div>
       ) : (
         <form onSubmit={event => {
@@ -196,10 +215,14 @@ export function GistEditor({ item, onChanged }: { item: GistDetail; onChanged: (
           if (mode === 'correct') void change({ action: 'correct', title: first.title, gist: first.gist });
           if (mode === 'retain') void retain();
           if (mode === 'split') void change({ action: 'split', pieces });
-          if (mode === 'remove') void change({ action: 'remove' });
-          if (mode === 'forget' && selected !== null) void change({ action: 'forget', position: selected });
+          if (mode === 'remove' && review) void change({ action: 'remove', ticket: review.ticket });
+          if (mode === 'forget' && selected !== null && review) {
+            void change({ action: 'forget', position: selected, ticket: review.ticket });
+          }
         }}>
-          {mode === 'forget' && <p>这轮发言和依赖它的整理结果将不再用于记忆。此操作无法撤销。</p>}
+          {review && review.events !== undefined && ['remove', 'forget', 'retain'].includes(mode) &&
+            <p>将停用 {review.events} 条经历{review.shares ? `，撤销 ${review.shares} 个待发分享` : ''}。</p>}
+          {mode === 'forget' && <p>这轮聊天仍可查看，原话和依赖它的内容将不再用于记忆。旧备份按保留期清理。此操作无法撤销。</p>}
           {mode === 'remove' && <p>从星图和回想中移除这段经历。原始记录仍可查看。</p>}
           {mode === 'retain' && <p>{review
             ? `确认后将停用 ${review.turns} 轮原话及其派生记忆，可能影响同批其他经历。以下文字将作为你本人确认的新大意。此操作无法撤销。`
@@ -223,11 +246,12 @@ export function GistEditor({ item, onChanged }: { item: GistDetail; onChanged: (
           })}
           <div className="mg-gist-actions">
             <button type="submit" className="button button--small"
-              disabled={busy || (mode === 'split' && pieces.some(p => !p.sources.length))}>
+              disabled={busy || (mode === 'split' && pieces.some(p => !p.sources.length))
+                || ((mode === 'forget' || mode === 'remove') && !review)}>
               {mode === 'retain' ? (review ? '确认仅保留大意' : '预览影响') : mode === 'forget' ? '确认忘掉' : mode === 'remove' ? '确认移除' : '保存'}
             </button>
             <button type="button" className="ghost-button" disabled={busy}
-              onClick={() => setMode('read')}>取消</button>
+              onClick={() => { setReview(null); setMode('read'); }}>取消</button>
           </div>
         </form>
       )}

@@ -754,6 +754,10 @@ describe('记忆工作区：独立浏览器验收', () => {
             run: 'test', queued: 12, skipped: 0,
           }));
         }
+        if (url.pathname.endsWith('/gist_demo/impact')) {
+          expect(req.postDataJSON()).toMatchObject({ revision: 3, action: 'remove' });
+          return route.fulfill(json({ ticket: 'erase', events: 2, shares: 1, turns: 0 }));
+        }
         if (url.pathname.endsWith('/gist_demo/retain')) {
           reviews.push(req.postDataJSON());
           return route.fulfill(json({ ticket: 'reviewed', turns: 1 }));
@@ -813,6 +817,10 @@ describe('记忆工作区：独立浏览器验收', () => {
       expect(reviews).toEqual([{ revision: 3, title, gist }]);
       await panel.getByRole('button', { name: '取消' }).click();
       expect(reviews).toHaveLength(1);
+      await panel.getByRole('button', { name: '移除经历' }).click();
+      await visible(panel.getByText(/停用 2 条经历，撤销 1 个待发分享/));
+      await panel.getByRole('button', { name: '取消' }).click();
+      expect(changes).toEqual([]);
       await panel.getByRole('button', { name: '纠正理解' }).click();
       await panel.getByLabel('大意', { exact: true }).fill('记得那排路灯。');
       await panel.getByRole('button', { name: '保存', exact: true }).click();

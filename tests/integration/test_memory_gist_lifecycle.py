@@ -63,7 +63,20 @@ async def test_keep_only_confirmed_gist(logged_in: TestEnv, monkeypatch: pytest.
     data = {"title": "雨里的街", "gist": "记得雨后那排路灯。", "revision": 1}
     preview = (await client.post(path, json=data)).json()
     assert preview["turns"] == 1 and (await client.get(original)).json()["text"] == RAW
+    from datetime import datetime
+
+    from ling.domains.memory import gist_retain
+
+    assert preview["events"] == 1 and preview["stops_memory_use"]
     confirm = dict(data, ticket=preview["ticket"])
+    with monkeypatch.context() as patch:
+        expires = datetime.fromisoformat(preview["expires_at"])
+        patch.setattr(gist_retain, "utcnow", lambda: expires)
+        assert (await client.post(path, json=confirm)).status_code == 422
+    remove = (await client.post(path.removesuffix("retain") + "impact", json={
+        "revision": 1, "action": "remove",
+    })).json()
+    assert (await client.post(path, json={**data, "ticket": remove["ticket"]})).status_code == 422
     assert (await client.post(path, json={**confirm, "gist": "记得街上的雨。"})).status_code == 422
     assert (await client.get(original)).status_code == 200
     result = await client.post(path, json=confirm)

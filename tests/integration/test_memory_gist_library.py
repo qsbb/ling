@@ -52,7 +52,14 @@ async def test_sky_to_source_and_forget(logged_in: TestEnv, monkeypatch: pytest.
     assert (await client.post(url, json={"revision": 1, "action": "remove"})).status_code == 409
     assert (await client.get(f"/v1/memory/graph/events/{event_id}")).status_code == 404
     assert (await client.get(url + "?revision=2")).json()["gist"] == "记得那排路灯。"
-    result = await client.post(url, json={"revision": 2, "action": "forget", "position": 0})
+    change = {"revision": 2, "action": "forget", "position": 0}
+    assert (await client.post(url, json=change)).status_code == 422
+    preview = await client.post(url + "/impact", json=change)
+    assert preview.status_code == 200 and "no-store" in preview.headers["cache-control"]
+    assert RAW not in preview.text and preview.json()["events"] == 1 and preview.json()["turns"] == 1
+    assert (await client.post(url, json={**change, "ticket": "0." + "a" * 64})).status_code == 422
+    assert (await client.get(url + "/source/0?revision=2")).json()["text"] == RAW
+    result = await client.post(url, json={**change, "ticket": preview.json()["ticket"]})
     assert result.status_code == 200, result.text
     assert (await client.get(url + "/source/0?revision=2")).status_code == 404
     assert (await client.get(BASE)).json()["total"] == 0
@@ -82,7 +89,11 @@ async def test_manual_history_and_removal(logged_in: TestEnv, monkeypatch: pytes
     await worker.handle_memory_gist(await latest())
     item, = (await client.get(BASE)).json()["items"]
     url = f"{BASE}/{item['id']}"
-    assert (await client.post(url, json={"revision": 1, "action": "remove"})).status_code == 200
+    change = {"revision": 1, "action": "remove"}
+    preview = (await client.post(url + "/impact", json=change)).json()
+    assert not preview["stops_memory_use"] and preview["turns"] == 0
+    assert (await client.post(url, json=change)).status_code == 422
+    assert (await client.post(url, json={**change, "ticket": preview["ticket"]})).status_code == 200
     assert (await client.get(BASE)).json()["total"] == 0
     assert RAW in (await client.get("/v1/memory?view=library&records=true")).text
     assert await queue("history") == 0

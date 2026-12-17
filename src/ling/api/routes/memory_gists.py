@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Literal
 
-from fastapi import APIRouter, Query, Response
+from fastapi import APIRouter, Query, Request, Response
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import select
 
@@ -17,7 +17,7 @@ from ling.domains.memory.forget_source import forget_source
 from ling.domains.memory.gist_proposal import validate_proposal
 from ling.infra.gist_privacy import available_batch
 from ling.infra.models import MemoryEpisode, MemoryGist, MemoryGistBatch, Message
-from ling.infra.security import new_id
+from ling.infra.security import load_signing_root_key, new_id
 from ling.settings.service import published_memory_policy
 
 router = APIRouter(prefix="/memory/gists", tags=["memory"])
@@ -133,22 +133,50 @@ class Retain(BaseModel):
     revision: int = Field(ge=1)
     title: str = Field(min_length=1, max_length=120)
     gist: str = Field(min_length=1, max_length=240)
-    ticket: str | None = Field(None, pattern=r"^[0-9a-f]{64}$")
+    ticket: str | None = Field(None, pattern=r"^[0-9]{1,12}\.[0-9a-f]{64}$")
 
 
 @router.post("/{key}/retain")
 async def only_gist(
-    key: str, body: Retain, auth: SameOriginWrite, session: DbSession, response: Response,
+    key: str, body: Retain, auth: SameOriginWrite, session: DbSession, response: Response, request: Request,
 ) -> dict:
     from ling.domains.memory.gist_retain import retain
 
     _private(response)
     item, batch = await _current(session, auth.user.subject_id, key, body.revision, lock=True)
     policy = await published_memory_policy(session)
-    result = await retain(session, item, batch, body.title, body.gist, body.ticket, policy.max_retention_days)
+    result = await retain(
+        session, item, batch, body.title, body.gist, body.ticket, policy.max_retention_days,
+        user_id=auth.user.id, signing_key=load_signing_root_key(request.app.state.settings),
+    )
     if result is None:
         raise _invalid()
     return result
+
+
+class Preview(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    action: Literal["remove", "forget"]
+    position: int | None = Field(None, ge=0, le=255)
+    revision: int = Field(ge=1)
+
+
+@router.post("/{key}/impact")
+async def preview_change(
+    key: str, body: Preview, auth: SameOriginWrite, session: DbSession, request: Request, response: Response,
+) -> dict:
+    from ling.domains.memory.gist_retain import impact
+
+    _private(response)
+    item, batch = await _current(session, auth.user.subject_id, key, body.revision, lock=True)
+    result = await impact(
+        session, item, batch, action=body.action, position=body.position, user_id=auth.user.id,
+        signing_key=load_signing_root_key(request.app.state.settings),
+        retention_days=(await published_memory_policy(session)).max_retention_days,
+    )
+    if result is None:
+        raise _invalid()
+    return result.review
 
 
 class Piece(BaseModel):
@@ -166,6 +194,7 @@ class Change(BaseModel):
     gist: str | None = Field(None, min_length=1, max_length=240)
     position: int | None = Field(None, ge=0, le=255)
     pieces: list[Piece] | None = Field(None, min_length=2, max_length=8)
+    ticket: str | None = Field(None, pattern=r"^[0-9]{1,12}\.[0-9a-f]{64}$")
 
 
 def _invalid() -> LingError:
@@ -173,13 +202,22 @@ def _invalid() -> LingError:
 
 
 @router.post("/{key}")
-async def change(key: str, body: Change, auth: SameOriginWrite, session: DbSession) -> dict:
+async def change(key: str, body: Change, auth: SameOriginWrite, session: DbSession, request: Request) -> dict:
     subject = auth.user.subject_id
     item, batch = await _current(session, subject, key, body.revision, lock=True)
     refs = library.references(item)
     messages = {m.id: m for m in await session.scalars(select(Message).where(Message.id.in_(refs)))}
     if set(refs) != messages.keys():
         raise _missing()
+    if body.action in {"forget", "remove"}:
+        from ling.domains.memory.gist_retain import impact
+
+        if not body.ticket or not await impact(
+            session, item, batch, action=body.action, position=body.position, ticket=body.ticket,
+            user_id=auth.user.id, signing_key=load_signing_root_key(request.app.state.settings),
+            retention_days=(await published_memory_policy(session)).max_retention_days,
+        ):
+            raise LingError(ErrorCode.invalid_request, "请重新预览影响，再确认操作", status_code=422)
     if batch.kind == "period" and body.action == "split":
         raise _invalid()
     if body.action == "forget":

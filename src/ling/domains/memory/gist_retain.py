@@ -2,60 +2,129 @@
 
 from __future__ import annotations
 
-import hashlib
 import hmac
 import json
-from datetime import timedelta
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
 
-from sqlalchemy import select
+from sqlalchemy import and_, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ling.domains.memory.forget_source import apply_source_forget
 from ling.domains.memory.gist_library import references
 from ling.domains.memory.gist_proposal import validate_proposal
 from ling.infra.gist_privacy import available_batch
-from ling.infra.models import MemoryGist, Message, utcnow
+from ling.infra.models import MemoryGist, Message, SessionPolicyRow, utcnow
 from ling.infra.models import MemoryGistBatch as Batch
+from ling.infra.models import ProactiveOpportunity as Share
 from ling.infra.security import new_id
+
+REVIEW_TTL = timedelta(minutes=15)
+
+
+@dataclass(frozen=True)
+class Impact:
+    originals: tuple[Message, ...]
+    review: dict
+
+
+async def impact(
+    db: AsyncSession, event: MemoryGist, batch: Batch, *, action: str,
+    user_id: str, signing_key: bytes, retention_days: int, ticket: str | None = None,
+    position: int | None = None, title: str | None = None, gist: str | None = None,
+) -> Impact | None:
+    """Preview and commit compute the same effect under the subject lock. No saved bearer tokens."""
+    linked = references(event)
+    if action == "forget":
+        if position is None or not 0 <= position < len(linked):
+            return None
+        linked = [linked[position]]
+    elif action == "retain":
+        if batch.kind not in {"live", "history"} or not title or not gist:
+            return None
+    elif action != "remove" or position is not None:
+        return None
+    inputs = list(await db.scalars(select(Message).where(
+        Message.id.in_(batch.message_ids), Message.window_id == batch.window_id,
+    ).order_by(Message.id).with_for_update()))
+    if not await db.scalar(select(Batch.id).where(
+        Batch.id == batch.id, available_batch(retention_days=retention_days),
+    )):
+        return None
+    turns = {m.turn_id for m in inputs if m.id in linked} if action != "remove" else set()
+    originals = tuple(m for m in inputs if m.role == "user" and m.turn_id in turns)
+    if action != "remove" and (
+        not turns or None in turns or len(originals) != len(turns)
+        or any(m.sender_subject_id not in (None, batch.subject_id) for m in originals)
+        or (action == "forget" and originals[0].id != linked[0])
+    ):
+        return None
+    if action == "retain":
+        material = {m.id: m.text for m in inputs if m.turn_id in turns}
+        try:
+            validate_proposal({"events": [{
+                "previous": None, "title": {"text": title, "refs": list(material)},
+                "gist": [{"text": gist, "refs": list(material)}], "detail": None,
+            }]}, material, set())
+        except ValueError:
+            return None
+
+    affected = or_(
+        MemoryGist.id == event.id,
+        and_(Batch.kind == "period", Batch.basis["parents"].has_key(batch.id)),
+    ) if action == "remove" else Batch.message_ids.overlap([m.id for m in originals])
+    changed = list(await db.execute(select(MemoryGist.id, Batch.version).join(Batch).where(
+        Batch.subject_id == batch.subject_id, Batch.window_id == batch.window_id,
+        available_batch(retention_days=retention_days), affected,
+    ).order_by(MemoryGist.id)))
+    # Any revision invalidates a prepared share even if it belonged to a sibling.
+    shares = list(await db.scalars(select(Share.id).where(
+        Share.subject_id == batch.subject_id, Share.target_window_id == batch.window_id,
+        Share.state.in_(("candidate", "drafting", "bound_candidate")),
+        Share.related_memory_id.in_(select(MemoryGist.id).where(or_(
+            MemoryGist.id.in_([key for key, _ in changed]), MemoryGist.batch_id == batch.id,
+        ))),
+    ).order_by(Share.id)))
+    rules = await db.get(SessionPolicyRow, batch.subject_id, populate_existing=True)
+    now = int(utcnow().timestamp())
+    issued = now
+    if ticket is not None:
+        stamp, _, _ = ticket.partition(".")
+        if not stamp.isdecimal() or len(stamp) > 12:
+            return None
+        issued = int(stamp)
+    expires = issued + int(REVIEW_TTL.total_seconds())
+    if issued > now or now >= expires:
+        return None
+    key = hmac.digest(signing_key, b"ling:memory:gist-review:v1", "sha256")
+    digest = hmac.digest(key, json.dumps([
+        issued, user_id, action, batch.subject_id, batch.window_id, batch.id, batch.version, event.id,
+        retention_days, rules.revision if rules else 0, position, title, gist, linked,
+        [m.id for m in originals], [tuple(row) for row in changed], shares, batch.fingerprints,
+    ], sort_keys=True).encode(), "sha256").hex()
+    token = f"{issued}.{digest}"
+    if ticket is not None and not hmac.compare_digest(ticket, token):
+        return None
+    return Impact(originals, {
+        "ticket": token, "expires_at": datetime.fromtimestamp(expires, UTC).isoformat(),
+        "turns": len(originals), "sources": len(linked), "events": len(changed), "shares": len(shares),
+        "chat_retained": True, "stops_memory_use": action != "remove",
+    })
 
 
 async def retain(
     db: AsyncSession, event: MemoryGist, batch: Batch, title: str, gist: str, ticket: str | None,
-    retention_days: int,
+    retention_days: int, *, user_id: str, signing_key: bytes,
 ) -> dict | None:
-    """The token binds the review to the material and choices. Authorization is checked independently."""
-    if batch.kind not in {"live", "history"}:
+    plan = await impact(
+        db, event, batch, action="retain", title=title, gist=gist, ticket=ticket,
+        retention_days=retention_days, user_id=user_id, signing_key=signing_key,
+    )
+    if not plan:
         return None
-    linked = references(event)
-    inputs = list(await db.scalars(select(Message).where(
-        Message.id.in_(batch.message_ids), Message.window_id == batch.window_id,
-    ).order_by(Message.id).with_for_update()))
-    turns = {m.turn_id for m in inputs if m.id in linked}
-    originals = [m for m in inputs if m.role == "user" and m.turn_id in turns]
-    if (
-        not turns or None in turns or len(originals) != len(turns)
-        or any(m.sender_subject_id not in (None, batch.subject_id) for m in originals)
-        or not await db.scalar(select(Batch.id).where(
-            Batch.id == batch.id, available_batch(retention_days=retention_days),
-        ))
-    ):
-        return None
-    material = {m.id: m.text for m in inputs}
-    try:
-        validate_proposal({"events": [{
-            "previous": None, "title": {"text": title, "refs": list(material)},
-            "gist": [{"text": gist, "refs": list(material)}], "detail": None,
-        }]}, material, set())
-    except ValueError:
-        return None
-    token = hashlib.sha256(json.dumps([
-        batch.subject_id, batch.window_id, batch.id, batch.version, event.id,
-        title, gist, linked, [m.id for m in originals],
-    ]).encode()).hexdigest()
     if ticket is None:
-        return {"ticket": token, "turns": len(originals), "sources": len(linked)}
-    if not hmac.compare_digest(ticket, token):
-        return None
+        return plan.review
+    originals = plan.originals
 
     now = utcnow()
     replacement = Batch(

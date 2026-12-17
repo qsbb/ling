@@ -68,7 +68,12 @@ async def test_private_outing_from_event(
         assert row.draft_text and "青桐街" in row.draft_text
     path = f"/v1/memory/gists/{gist.id}"
     if mode in {"mute", "forget"}:
-        response = await logged_in.client.post(path, json={"revision": 1, "action": mode, "position": 0})
+        update = {"revision": 1, "action": mode, "position": 0}
+        if mode == "forget":
+            preview = (await logged_in.client.post(path + "/impact", json=update)).json()
+            assert preview["shares"] == 1
+            update["ticket"] = preview["ticket"]
+        response = await logged_in.client.post(path, json=update)
         assert response.status_code == 200, response.text
         stopped, = await _candidates()
         assert not stopped.draft_text and stopped.state == "rejected"
