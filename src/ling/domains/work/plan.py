@@ -77,9 +77,35 @@ def plan(w, steps, assignments):
 
 
 def ready(p, node):
+    """A later alternative may unlock a new write, never justify an earlier one."""
     done = p.get("done", {})
-    return all(k in done for k in node["requires"]) and (
-        not node["any_of"] or any(k in done for k in node["any_of"])
+    name = node["name"]
+
+    def sequence(key):
+        ref = done.get(key, {}).get("ref")
+        return p.get("reviews", {}).get(ref) if isinstance(ref, str) else ref
+
+    cutoff = sequence(name)
+
+    def earlier(key):
+        seq = sequence(key)
+        return type(seq) is int and seq < cutoff
+
+    if name in done:
+        if type(cutoff) is not int:
+            return False
+        stamp = p.get("evidence_inputs", {}).get(name, {})
+        if not isinstance(stamp, dict) or not isinstance(stamp.get("drafts", {}), dict):
+            return False
+        for key, source in stamp.get("drafts", {}).items():
+            if done.get(key) != source or not earlier(key):
+                return False
+
+    def available(key):
+        return key in done and (cutoff is None or earlier(key))
+
+    return all(map(available, node["requires"])) and (
+        not node["any_of"] or any(map(available, node["any_of"]))
     )
 
 
@@ -147,12 +173,23 @@ def matches(w, a):
 def bind(w, name, ref, fp):
     if name:
         proof = {"ref": ref, "digest": fp}
+        p = w.progress
+        drafts = {}
+        if type(ref) is int:
+            # Only bind declared inputs. An unrelated branch stays independent
+            # even when its text happens to be the most recent draft.
+            node = next(n for n in p["plan"] if n["name"] == name)
+            seen = (p.get("latest"), (p.get("observation") or {}).get("ref"))
+            for key in node["requires"] + node["any_of"] + node["optional"]:
+                source = p.get("done", {}).get(key)
+                if source and source["ref"] in seen:
+                    drafts[key] = source
         update_progress(
             w,
             done={**w.progress.get("done", {}), name: proof},
             evidence_inputs={
                 **w.progress.get("evidence_inputs", {}),
-                name: evidence_inputs(w.progress, [name, proof]),
+                name: evidence_inputs(p, [name, proof], drafts=drafts),
             },
         )
 
@@ -447,17 +484,19 @@ async def life_view(db, actor, now, *, lock=False):
     }
 
 
-def evidence_inputs(p, proof):
+def evidence_inputs(p, proof, *, drafts=None):
     """Bind every source already shown, including indirect influence through notes."""
     refs = p.get("knowledge", {})
     reviews = sorted(p.get("reviews", {}))
+    data = [proof, refs]
+    stamp = {"sources": sorted(refs)}
     if reviews:
-        return {
-            "proof": digest([proof, refs, reviews]),
-            "sources": sorted(refs),
-            "reviews": reviews,
-        }
-    return {"proof": digest([proof, refs]), "sources": sorted(refs)}
+        stamp["reviews"] = reviews
+        data.append(reviews)
+    if drafts:
+        stamp["drafts"] = drafts
+        data.append(drafts)
+    return {**stamp, "proof": digest(data)}
 
 
 def valid_inputs(stamp, proof, valid, *, original=False):
@@ -475,6 +514,10 @@ def valid_inputs(stamp, proof, valid, *, original=False):
         if not original:
             return False
         data.append(reviews)
+    if "drafts" in stamp:
+        if not isinstance(stamp["drafts"], dict):
+            return False
+        data.append(stamp["drafts"])
     return stamp.get("proof") == digest(data)
 
 
@@ -551,7 +594,7 @@ async def retained(db, w, valid):
         keys = {k for stamp in node_inputs.values() for k in stamp["sources"]}
         basis = evidence_inputs({"knowledge": {k: valid[k] for k in keys}}, nodes)
         needs_plan = True
-    done, inputs = {}, {}
+    done, inputs, bases = {}, {}, {}
     for node in nodes:
         name = node["name"]
         proof = p.get("done", {}).get(name)
@@ -571,7 +614,19 @@ async def retained(db, w, valid):
         ):
             done[name] = proof
             inputs[name] = stamp
-    while lost := {n["name"] for n in nodes if n["name"] in done and not ready({"done": done}, n)}:
+            # Earlier writers recorded the actual latest draft on the event,
+            # before individual prerequisite versions were part of the stamp.
+            if "drafts" not in stamp and (base := ev.data.get("base")):
+                for key in node["any_of"] + node["optional"]:
+                    if p["done"].get(key, {}).get("ref") == base:
+                        bases[name] = key
+    candidate = {"done": done, "evidence_inputs": inputs}
+    while lost := {
+        name
+        for node in nodes
+        if (name := node["name"]) in done
+        and (not ready(candidate, node) or (name in bases and bases[name] not in done))
+    }:
         for name in lost:
             del done[name]
             del inputs[name]

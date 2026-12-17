@@ -239,3 +239,91 @@ async def test_life_keeps_the_lawful_decision_but_no_broken_preview(logged_in, l
     assert row["现存稿号"] == (ref if loss == "intact" else None)
     assert ("白色灯塔" in str(seen)) == (loss == "intact")
     assert row["上次观察"] == ({"saved": ref} if loss == "intact" else {})
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "earlier",
+        "later",
+        "legacy",
+        "both",
+        "read",
+        "optional",
+        "partial",
+        "old_both",
+        "old_earlier",
+    ],
+)
+async def test_saved_branch_uses_the_evidence_available_when_written(logged_in, case):
+    """A new possible input cannot qualify a scene that used a different draft."""
+    e = logged_in
+    win, wid = await create(e, "deliver")
+    alternatives = ["bridge", "fog"]
+    await decide(
+        e,
+        "plan",
+        steps=[
+            dict(name="bridge", task="桥边线索", required=False),
+            dict(name="fog", task="天气线索", required=False),
+            dict(
+                name="scene",
+                task="序幕",
+                **({"optional": alternatives} if case == "optional" else {"any_of": alternatives}),
+            ),
+            dict(name="body", task="正文", requires=["scene"]),
+        ],
+    )
+
+    async def save(name, body):
+        await decide(e, "write", step=name, text=body)
+        return (await get(e, wid))["latest"]
+
+    bridge, fog = "桥边停着旧车。", "山雾渐浓。"
+    original = case in {"earlier", "old_earlier"}
+    if original or case in {"both", "optional", "old_both"}:
+        other = await save("fog", fog)
+    if not original:
+        lost = await save("bridge", bridge)
+    if case == "read":
+        other = await save("fog", fog)
+        await decide(e, "read", ref=lost)
+    line = fog if original else bridge
+    scene = await save("scene", line + "灯亮了。")
+    if original:
+        lost = await save("bridge", bridge)
+    elif case in {"later", "legacy", "partial"}:
+        other = await save("fog", fog)
+    await decide(e, "read", ref=scene)
+    body = await save("body", line + "灯亮了，邮差出发了。")
+    async with session_scope() as db:
+        event = await db.get(WorkEvent, (wid, lost))
+        event.activity_id = None
+        if case in {"partial", "legacy", "old_both", "old_earlier"}:
+            # Older versions only stamped the step, sources and accepted reviews.
+            w = await db.get(WorkRow, wid)
+            done, inputs = dict(w.progress["done"]), dict(w.progress["evidence_inputs"])
+            for key, proof in done.items():
+                inputs[key] = {"proof": digest([[key, proof], {}]), "sources": []}
+            if case == "partial":
+                # A previous recovery already removed the sole earlier choice.
+                del done["bridge"], inputs["bridge"]
+            w.progress = {**w.progress, "done": done, "evidence_inputs": inputs}
+    assert (await get(e, wid))["sources_changed"]
+    await command(e, wid, "refresh")
+    view = await decide(e, "submit", ref=body, note="按原序幕交稿")
+    if original:
+        assert set(view["已核验步骤"]) == {"fog", "scene", "body"}
+        assert await delivery.dispatch(e.settings)
+        assert await messages(win) == [fog + "灯亮了，邮差出发了。"]
+        return
+    assert not await delivery.dispatch(e.settings)
+    assert await messages(win) == []
+    assert set(view["已核验步骤"]) == {"fog"}
+    assert view["已读回的最新稿"]["ref"] == other and bridge not in str(view)
+    for ref in (scene, body):
+        await get(e, wid, f"/artifacts/{ref}", 404)
+    assert results(await get(e, wid))["scene"] == ("ready", None)
+    await save("scene", fog + "天晴了。")
+    assert results(await get(e, wid))["body"] == ("ready", None)
+    assert await messages(win) == []
