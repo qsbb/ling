@@ -44,7 +44,9 @@ export interface Assignment {
   tool_proposal?: { name: string; kind: string; destination: string; args: Record<string, unknown>; rewrite?: boolean };
   state: string;
   expires_at: string;
-  receipt: { verified?: boolean; data?: string; truncated?: boolean; observed_at?: string; report?: string; review?: string; native?: string; usage?: string; tokens?: number };
+  receipt: { verified?: boolean; data?: string; truncated?: boolean; observed_at?: string;
+    report?: string; review?: string; output_kind?: 'file' | 'message'; assistant_reply?: string;
+    native?: string; usage?: string; tokens?: number };
   proposal?: { task: string; input: string; ticket: { destination: string; model: string; network: string } };
 }
 export interface TextCheck {

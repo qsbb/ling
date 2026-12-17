@@ -271,8 +271,17 @@ function Branch({ a, act, step }: { a: Assignment; act: Command; step?: string }
       <div className="work-actions"><button className={button} onClick={() => act('approve', { target: a.id })}>允许本次外送</button>
         <button className={button} onClick={() => act('decline', { target: a.id })}>拒绝</button></div>
     </>}
-    {a.receipt.report && <details><summary>{a.state === 'question' ? '助手提问' : '助手报告'}</summary><pre>{a.receipt.report}</pre>
-      {a.receipt.review && <p>核对意见 · {a.receipt.review}</p>}</details>}
+    {a.receipt.report && <>
+      <details>
+        <summary>{a.state === 'question' ? '助手提问' : a.receipt.output_kind === 'file' ? '交回文件' : '助手报告'}</summary>
+        <pre>{a.receipt.report}</pre>
+        {a.receipt.review && <p>核对意见 · {a.receipt.review}</p>}
+      </details>
+      {a.receipt.output_kind === 'file' && a.receipt.assistant_reply && <details>
+        <summary>助手说明</summary>
+        <pre>{a.receipt.assistant_reply}</pre>
+      </details>}
+    </>}
     {['active', 'prepared', 'question'].includes(a.state) &&
       <button className={button} onClick={() => act('stop_child', { target: a.id })}>停止此助手</button>}
   </div>;

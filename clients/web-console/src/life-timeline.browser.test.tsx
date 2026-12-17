@@ -2163,3 +2163,48 @@ for (const width of [375, 1440]) {
     expect(writes).toHaveLength(1);
   }, TIMEOUT);
 }
+
+for (const width of [375, 1440]) {
+  it(`在 ${width} 分开展示助手交回的文件、说明和核对意见，旧记录不推断文件来源`, async ctx => {
+    if (skip(ctx)) return;
+    const page = await openRoute('/world', { width, height: 880 }, 'life-presence');
+    page.setDefaultTimeout(5000);
+    const item = { id: 'paper', version: 4, revision: 1, state: 'ready', source: 'owner',
+      objective: '核对故事的列车时刻', delivery: { mode: 'none', state: 'none' }, budget: 16, spent: 4 };
+    const file = '<em>首班车 05:18</em>';
+    const explanation = '声称首班车是 05:10';
+    let superseded = false;
+    await page.route('**/v1/work**', route => {
+      const path = new URL(route.request().url()).pathname;
+      if (path === '/v1/work') return route.fulfill(json([{ ...item, version: superseded ? 5 : 4 }]));
+      const attempts = [
+        { id: 'doc', runner: 'pi', state: 'accepted', superseded, receipt: {
+          report: file, output_kind: 'file', file: true, assistant_reply: explanation, review: '按文件里的时间' } },
+        { id: 'note', runner: 'codex', state: 'returned', receipt: {
+          report: '只交回说明', output_kind: 'message', file: false } },
+        { id: 'old', runner: 'dsh', state: 'accepted', receipt: { report: '旧回复', file: true } },
+      ];
+      return route.fulfill(json({ ...item, version: superseded ? 5 : 4, plan: [], attempts }));
+    });
+    await page.getByText('持续事项', { exact: true }).click();
+    const panel = page.locator('.work-panel');
+    await panel.getByRole('button', { name: /核对故事的列车时刻/ }).click();
+    const doc = panel.locator('.work-branch').filter({ hasText: 'pi ·' });
+    await doc.getByText('交回文件', { exact: true }).click();
+    await doc.getByText(file, { exact: true }).waitFor();
+    expect(await doc.locator('em').count()).toBe(0);
+    expect(await doc.innerText()).not.toContain(explanation);
+    await doc.getByText('助手说明', { exact: true }).click();
+    expect(await doc.innerText()).toContain(explanation);
+    expect(await doc.innerText()).toContain('核对意见 · 按文件里的时间');
+    expect(await panel.getByText('交回文件', { exact: true }).count()).toBe(1);
+    expect(await panel.getByText('助手报告', { exact: true }).count()).toBe(2);
+    await assertNoHorizontalOverflow(page, '助手原文 ' + width, ['page']);
+    superseded = true;
+    await panel.getByRole('button', { name: '刷新', exact: true }).click();
+    await doc.getByText('交回文件', { exact: true }).waitFor({ state: 'detached' });
+    expect(await panel.getByText(file, { exact: true }).count()).toBe(0);
+    expect(await panel.getByText(explanation, { exact: true }).count()).toBe(0);
+    expect(await panel.getByText('助手报告', { exact: true }).count()).toBe(2);
+  }, TIMEOUT);
+}
