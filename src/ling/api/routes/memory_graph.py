@@ -12,7 +12,7 @@ from ling.api.deps import CurrentAuth, DbSession
 from ling.api.errors import LingError
 from ling.api.guards import OwnerWrite
 from ling.contracts.v1 import ErrorCode
-from ling.domains.memory import gist_library
+from ling.domains.memory import gist_graph, gist_library
 from ling.domains.memory.graph import (
     GraphPart,
     build_memory_graph,
@@ -80,7 +80,7 @@ async def graph(
     response.headers["Cache-Control"] = "private, no-store"
     policy = await published_memory_policy(session)
     if policy.records_on_request:
-        return await gist_library.graph_page(
+        return await gist_graph.graph_page(
             session, auth.user.subject_id, policy, limit=limit, offset=offset,
             start=from_at, end=to_at, part=part,
         )
@@ -106,15 +106,8 @@ async def event(event_id: str, auth: CurrentAuth, session: DbSession, response: 
         if not row or str(row[1].version) != revision:
             raise LingError(ErrorCode.not_found, "这件往事暂时不可用", status_code=404)
         item, batch = row
-        return {
-            "id": event_id, "node_type": "event", "summary": item.title, "summary_origin": "gist",
-            "experience": {
-                **gist_library.brief(item, batch), "gist": item.gist, "detail": item.detail,
-            },
-            "source_visibility": batch.visibility, "source_window_id": None, "confidence": None,
-            "occurred_start": item.mentioned_at.isoformat(), "occurred_end": item.mentioned_at.isoformat(),
-            "source_ids": [], "source_event_ids": [], "source_count": len(gist_library.references(item)), "sources": [],
-        }
+        current = await gist_library.detail(session, auth.user.subject_id, policy, item, batch)
+        return {**gist_graph.node(current), "experience": current, "sources": []}
     result = await read_event(session, subject_id=auth.user.subject_id, event_id=event_id)
     if result is None:
         raise LingError(ErrorCode.not_found, "这件往事暂时不可用", status_code=404)
@@ -124,6 +117,7 @@ async def event(event_id: str, auth: CurrentAuth, session: DbSession, response: 
 @router.get("/themes/{theme_id}")
 async def theme(
     theme_id: str,
+    response: Response,
     auth: CurrentAuth,
     session: DbSession,
     from_at: datetime | None = Query(default=None),
@@ -131,8 +125,15 @@ async def theme(
 ) -> dict:
     _validate_range(from_at, to_at)
     await disable_memory_read_jit(session)
-    if (await published_memory_policy(session)).records_on_request:
-        raise LingError(ErrorCode.not_found, "这个主题暂时不可用", status_code=404)
+    response.headers["Cache-Control"] = "private, no-store"
+    policy = await published_memory_policy(session)
+    if policy.records_on_request:
+        grouped = await gist_graph.themes(
+            session, auth.user.subject_id, policy, start=from_at, end=to_at, key=theme_id,
+        )
+        if not grouped:
+            raise LingError(ErrorCode.not_found, "这个主题暂时不可用", status_code=404)
+        return grouped[0]
     result = await read_theme(
         session, subject_id=auth.user.subject_id, theme_id=theme_id, from_at=from_at, to_at=to_at,
     )

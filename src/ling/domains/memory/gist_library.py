@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
 
-from sqlalchemy import func, select
+from sqlalchemy import and_, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ling.domains.memory.gist_history import eligible
@@ -24,24 +26,49 @@ def visible(subject: str, policy: MemoryPolicy, *, ready: bool = True) -> tuple:
     )
 
 
-def brief(item: Gist, batch: Batch) -> dict:
+async def display_zone(db: AsyncSession, subject: str) -> ZoneInfo:
+    from ling.config import get_settings
+    from ling.settings.user_preferences import effective_user_timezone
+
+    return ZoneInfo(await effective_user_timezone(
+        db, subject_id=subject, env=get_settings().user_timezone,
+    ))
+
+
+def brief(item: Gist, batch: Batch, zone: ZoneInfo) -> dict:
+    # Dates record when the subject talked about something. They are not
+    # evidence of the time the underlying event actually happened.
+    day = item.mentioned_at.astimezone(zone).date().isoformat()
+    since = item.evidence.get("since") or (batch.basis or {}).get("since")
+    start = datetime.fromisoformat(since).astimezone(zone).date().isoformat() if since else None
     return {
         "id": item.id, "title": item.title, "revision": batch.version, "kind": batch.kind,
-        "visibility": batch.visibility, "mentioned_at": item.mentioned_at.isoformat(),
-        "since": (batch.basis or {}).get("since"), "relation": item.evidence.get("relationship"),
+        "visibility": batch.visibility, "mentioned_at": day,
+        "since": start, "when": {"from": start or day, "to": day}, "precision": "day",
+        "actions": ["open"], "relation": item.evidence.get("relationship"),
         "muted": item.muted, "edited": item.edited, "source_count": len(references(item)),
     }
 
 
+def theme_projection():
+    return and_(
+        Batch.kind == "period", Gist.evidence["relationship"].astext == "impression",
+        Gist.evidence.has_key("events"),
+    )
+
+
 async def page(
     db: AsyncSession, subject: str, policy: MemoryPolicy, *, limit: int, offset: int, query: str = "",
-    start: datetime | None = None, end: datetime | None = None,
+    start: datetime | None = None, end: datetime | None = None, graph_events: bool = False,
+    after: tuple[datetime, str] | None = None, cursor: Callable[[datetime, str], str] | None = None,
 ) -> dict:
     if policy.gist_mode != "active":
         return {"items": [], "total": 0, "offset": offset, "limit": limit, "has_more": False, "pending": 0}
     stmt = select(Gist, Batch).join(Batch, Batch.id == Gist.batch_id).where(
         *visible(subject, policy), not_folded(subject, policy.max_retention_days),
     )
+    if graph_events:
+        stmt = stmt.where(theme_projection().is_not(True))
     if query:
         stmt = stmt.where(func.lower(func.concat_ws(" ", Gist.title, Gist.gist)).contains(
             query.lower(), autoescape=True,
@@ -51,40 +78,27 @@ async def page(
     if end:
         stmt = stmt.where(Gist.mentioned_at < end)
     total = await db.scalar(select(func.count()).select_from(stmt.subquery())) or 0
-    result = await db.execute(stmt.order_by(Gist.mentioned_at.desc(), Gist.id).limit(limit).offset(offset))
-    items = [brief(item, batch) for item, batch in result]
+    if after:
+        stamp, last_id = after
+        stmt = stmt.where(or_(
+            Gist.mentioned_at < stamp, and_(Gist.mentioned_at == stamp, Gist.id > last_id),
+        ))
+    rows = (await db.execute(
+        stmt.order_by(Gist.mentioned_at.desc(), Gist.id).limit(limit + 1).offset(offset)
+    )).all()
+    zone = await display_zone(db, subject)
+    items = [brief(item, batch, zone) for item, batch in rows[:limit]]
     pending = await db.scalar(select(func.count()).select_from(Batch).where(
         *visible(subject, policy, ready=False), Batch.processed < Batch.version,
     ))
-    return {
-        "items": items, "total": total, "offset": offset, "limit": limit,
-        "has_more": offset + len(items) < total, "pending": pending,
-    }
-
-
-async def graph_page(
-    db: AsyncSession, subject: str, policy: MemoryPolicy, *, limit: int, offset: int,
-    start: datetime | None, end: datetime | None, part: str | None,
-) -> dict:
-    state = "purging" if await has_open_purge(db, subject_id=subject) else "ready"
-    if part == "themes":
-        return {"part": part, "state": state, "themes": [], "total_themes": 0}
-    data = await page(db, subject, policy, limit=limit, offset=offset, start=start, end=end)
-    events = [{
-        "id": f"{item['id']}-r{item['revision']}", "node_type": "event", "summary": item["title"],
-        "summary_origin": "gist", "source_visibility": item["visibility"], "source_window_id": None,
-        "occurred_start": item["mentioned_at"], "occurred_end": item["mentioned_at"],
-        "source_event_ids": [], "source_ids": [], "source_count": item["source_count"], "confidence": None,
-    } for item in data["items"]]
+    more = len(rows) > limit
     result = {
-        "graph_version": "gist-v1", "pending": data["pending"], "generated_at": None, "events": events,
-        "gist_mode": policy.gist_mode, "gist_processing": policy.can_consolidate,
-        "total_events": data["total"], "limit": limit, "offset": offset, "has_more": data["has_more"],
-        "state": state,
+        "items": items, "total": total, "offset": offset, "limit": limit,
+        "has_more": more, "pending": pending,
     }
-    if part == "events":
-        return {"part": part, **result}
-    return {**result, "themes": [], "total_themes": 0, "unclustered_event_ids": [e["id"] for e in events]}
+    if cursor:
+        result["next_cursor"] = cursor(rows[limit - 1][0].mentioned_at, rows[limit - 1][0].id) if more else None
+    return result
 
 
 async def find(
@@ -114,9 +128,17 @@ async def related_events(
         Gist.id.in_(ids), Batch.id.in_(parents), Batch.kind.in_(("live", "history")),
         Batch.window_id == batch.window_id, *visible(subject, policy),
     ).order_by(Gist.mentioned_at, Gist.id))
+    zone = await display_zone(db, subject)
     return [
-        brief(event, parent) for event, parent in rows if parents.get(parent.id) == parent.version
+        brief(event, parent, zone) for event, parent in rows if parents.get(parent.id) == parent.version
     ]
+
+
+async def detail(db: AsyncSession, subject: str, policy: MemoryPolicy, item: Gist, batch: Batch) -> dict:
+    result = {**brief(item, batch, await display_zone(db, subject)), "gist": item.gist, "detail": item.detail}
+    if batch.kind == "period" and item.evidence.get("relationship") != "impression":
+        result["related"] = await related_events(db, subject, policy, item, batch)
+    return result
 
 
 def references(item: Gist) -> list[str]:

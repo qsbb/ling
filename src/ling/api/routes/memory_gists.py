@@ -2,8 +2,13 @@
 
 from __future__ import annotations
 
+import base64
+import hmac
+import json
+from datetime import datetime
 from typing import Literal
 
+from cryptography.fernet import Fernet, InvalidToken
 from fastapi import APIRouter, Query, Request, Response
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import select
@@ -44,15 +49,51 @@ async def _current(
 
 @router.get("")
 async def index(
-    auth: CurrentAuth, session: DbSession, response: Response,
+    auth: CurrentAuth, session: DbSession, response: Response, request: Request,
     limit: int = Query(50, ge=1, le=200), offset: int = Query(0, ge=0, le=2147483647),
-    q: str = Query("", max_length=200),
+    q: str = Query("", max_length=200), cursor: str | None = Query(None, max_length=512),
+    start: datetime | None = Query(None, alias="from"), end: datetime | None = Query(None, alias="to"),
 ) -> dict:
+    from ling.api.routes.memory_graph import disable_memory_read_jit
+
     _private(response)
     policy = await published_memory_policy(session)
     if policy.gist_mode != "active":
         raise _missing()
-    return await library.page(session, auth.user.subject_id, policy, limit=limit, offset=offset, query=q.strip())
+    await disable_memory_read_jit(session)
+    subject = auth.user.subject_id
+    zone = await library.display_zone(session, subject)
+    if start and start.tzinfo is None:
+        start = start.replace(tzinfo=zone)
+    if end and end.tzinfo is None:
+        end = end.replace(tzinfo=zone)
+    if start and end and start >= end:
+        raise LingError(ErrorCode.invalid_request, "结束时间需要晚于开始时间", status_code=422)
+    # Bind the continuation to the reader and filters. The sort key carries
+    # an exact timestamp, while the ordinary library discloses only the day.
+    filters = json.dumps([subject, q.strip(), start, end], default=str).encode()
+    key = hmac.digest(load_signing_root_key(request.app.state.settings), b"ling:gists:page:v1:" + filters, "sha256")
+    cipher = Fernet(base64.urlsafe_b64encode(key))
+
+    def encode(at: datetime, item_id: str) -> str:
+        return cipher.encrypt(f"{at.isoformat()}|{item_id}".encode()).decode()
+
+    after = None
+    if cursor is not None:
+        try:
+            if offset:
+                raise ValueError
+            token = cursor.encode("ascii")
+            if base64.urlsafe_b64encode(base64.urlsafe_b64decode(token)) != token:
+                raise ValueError
+            stamp, last_id = cipher.decrypt(token).decode().split("|", 1)
+            after = (datetime.fromisoformat(stamp), last_id)
+        except (ValueError, InvalidToken):
+            raise LingError(ErrorCode.invalid_request, "翻页位置已失效，请从头浏览", status_code=422) from None
+    return await library.page(
+        session, subject, policy, limit=limit, offset=offset, query=q.strip(), start=start, end=end,
+        after=after, cursor=encode,
+    )
 
 
 class Consolidate(BaseModel):
@@ -104,12 +145,9 @@ async def detail(
 ) -> dict:
     _private(response)
     item, batch = await _current(session, auth.user.subject_id, key, revision)
-    result = {**library.brief(item, batch), "gist": item.gist, "detail": item.detail}
-    if batch.kind == "period":
-        result["related"] = await library.related_events(
-            session, auth.user.subject_id, await published_memory_policy(session), item, batch,
-        )
-    return result
+    return await library.detail(
+        session, auth.user.subject_id, await published_memory_policy(session), item, batch,
+    )
 
 
 @router.get("/{key}/source/{position}")
@@ -265,7 +303,11 @@ async def change(key: str, body: Change, auth: SameOriginWrite, session: DbSessi
             target.edited, target.detail = True, None
             target.mentioned_at = max(messages[mid].created_at for mid in ids)
             relation = item.evidence.get("relationship")
-            target.evidence = {"title": ids, "gist": [ids], "detail": []}
+            links = {
+                k: item.evidence[k] for k in ("events", "since")
+                if k in item.evidence and body.action == "correct"
+            }
+            target.evidence = {"title": ids, "gist": [ids], "detail": [], **links}
             if relation and batch.kind == "period":
                 target.evidence["relationship"] = relation
             session.add(target)
