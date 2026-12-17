@@ -2919,6 +2919,7 @@ class MediaReadJob(Base):
     # 结果引用：成功时指向 **evidence_id**（描述写进那条证据，不另存一份副本）。
     # 为什么不是复制描述正文：证据是唯一的事实载体，复制一份就有两个"最新描述"。
     result_ref: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    result_digest: Mapped[str | None] = mapped_column(String(64), nullable=True)
 
     requested_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=utcnow, server_default=sa.text("now()")
