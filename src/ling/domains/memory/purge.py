@@ -520,7 +520,9 @@ async def purge_subject(
             getattr(knowledge, "rowcount", 0) or 0
         )
         from ling.domains.goals.service import forget_conversation_commitments
+        from ling.domains.work.service import forget_subject
 
+        await forget_subject(session, subject_id)
         await forget_conversation_commitments(session, subject_id=subject_id)
 
         # 4.8) 提示词快照。**这一处是最容易漏、也最严重的**：

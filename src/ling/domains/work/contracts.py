@@ -1,0 +1,110 @@
+"""Validated decisions. Authority, target, usage and outcomes never come from a model."""
+
+from typing import Annotated, Literal
+
+from pydantic import (
+    AwareDatetime,
+    BaseModel,
+    ConfigDict,
+    Field,
+    StringConstraints,
+    model_validator,
+)
+
+Short = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=800)]
+Body = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=16000)]
+
+
+class Strict(BaseModel):
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+
+
+class Options(Strict):
+    enabled: bool = True
+    internal: bool = False
+    runners: list[Literal["codex", "dsh", "pi"]] = Field(default_factory=list, max_length=3)
+    budget: int = Field(default=32, ge=1, le=512, strict=True)
+
+
+class Request(Strict):
+    objective: Short
+    requirements: str = Field(default="", max_length=3000)
+    material: str = Field(default="", max_length=16000)
+    goal_id: str | None = Field(default=None, max_length=64)
+    due: AwareDatetime | None = None
+    deadline: AwareDatetime | None = None
+    delivery: Literal["none", "notify", "deliver"] = "none"
+    window_id: str | None = Field(default=None, max_length=64)
+    interval_days: int | None = Field(default=None, ge=1, le=365, strict=True)
+    missed: Literal["skip", "once"] = "once"
+
+    @model_validator(mode="after")
+    def coherent(self):
+        if self.delivery != "none" and not self.window_id:
+            raise ValueError("请选择原会话")
+        if self.interval_days and not self.due:
+            raise ValueError("请选择首次时间")
+        if self.deadline and self.due and self.deadline <= self.due:
+            raise ValueError("截止时间过早")
+        return self
+
+
+class Command(Strict):
+    action: Literal[
+        "pause",
+        "resume",
+        "cancel",
+        "reschedule",
+        "revise",
+        "answer",
+        "forget",
+        "withdraw",
+        "cancel_notice",
+        "approve",
+        "decline",
+        "stop_child",
+        "extend",
+        "reconcile",
+        "allow_delivery",
+    ]
+    expected: int = Field(ge=0, strict=True)
+    text: Body | None = None
+    due: AwareDatetime | None = None
+    target: str | None = Field(default=None, max_length=64)
+
+
+class Step(Strict):
+    name: Annotated[str, StringConstraints(pattern=r"^[a-zA-Z0-9_-]{1,32}$")]
+    task: Short
+    requires: list[str] = Field(default_factory=list, max_length=16)
+    any_of: list[str] = Field(default_factory=list, max_length=16)
+    optional: list[str] = Field(default_factory=list, max_length=16)
+    required: bool = True
+
+
+class Decision(Strict):
+    action: Literal[
+        "read",
+        "write",
+        "check",
+        "wait",
+        "ask",
+        "submit",
+        "stop",
+        "plan",
+        "search",
+        "delegate",
+        "review",
+        "reply",
+        "switch",
+    ]
+    note: str = Field(default="", max_length=800)
+    text: Body | None = None
+    ref: int | None = Field(default=None, ge=1, strict=True)
+    step: str | None = Field(default=None, max_length=32)
+    steps: list[Step] = Field(default_factory=list, max_length=16)
+    until: AwareDatetime | None = None
+    runner: Literal["internal", "codex", "dsh", "pi"] | None = None
+    target: str | None = Field(default=None, max_length=64)
+    condition: Literal["input", "children", "goal_changed"] | None = None
+    accept: bool | None = Field(default=None, strict=True)

@@ -14,6 +14,14 @@ def _msg_id(ref):
 
 async def source_current(db, activity):
     refs = {r for r in (activity.source_event_ids or []) if isinstance(r, str)}
+    for ref in refs:
+        if ref.startswith("work:"):
+            from ling.domains.work.service import current
+            from ling.infra.models import WorkRow
+
+            item = await db.get(WorkRow, ref[5:])
+            if not item or item.actor_id != activity.actor_id or not await current(db, item):
+                return False
     intent = await db.get(IntentRow, activity.intent_id) if activity.intent_id else None
     if activity.intent_id and (not intent or intent.actor_id != activity.actor_id):
         return False
@@ -72,6 +80,8 @@ async def source_current(db, activity):
 
 async def unbound(db, activity):
     """Reads with no recipient must not turn a window-bound receipt into general self lore."""
+    if any(isinstance(r, str) and r.startswith("work:") for r in activity.source_event_ids or []):
+        return False  # Work experiences use their own audience-scoped projection.
     if not activity.intent_id:
         return True
     intent = await db.get(IntentRow, activity.intent_id)

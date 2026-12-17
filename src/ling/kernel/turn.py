@@ -1719,6 +1719,16 @@ class TurnCoordinator:
 
                     turn_tools = (*turn_tools, *await project_tools(settings=self._settings, source=window,
                         subject=subject_id, origin="turn:" + turn_id, resolve=self._capability_resolver))
+                if (self._settings and self._tool_registry is None and self._tool_calls_enabled is not False
+                        and config.dialogue.tools_enabled and not self._emergency_stops.is_stopped(window_id)
+                        and audience is not None and not audience.is_group and audience.mode is not IsolationMode.sealed
+                        and attempt == 1 and not focus_only):
+                    from ling.kernel.work import chat as work_chat
+
+                    async with session_scope() as work_db:
+                        entries = await work_chat.menu(work_db, window.actor_id, subject_id, window_id)
+                    if entries is not None:
+                        turn_tools = (*turn_tools, work_chat.tool(window.actor_id, subject_id, window_id, turn_id, entries))
                 if foreground_id := compiled.meta.get("foreground_activity_id"):
                     from ling.kernel.activity_focus import conversation_focus_tool
 
@@ -4859,7 +4869,7 @@ class TurnCoordinator:
         elif ledger.explicit_tool_id:
             batch_limit = 1
         else:
-            batch_limit = MAX_TOOL_CALLS_PER_TURN if ledger.turn_tool_ids else MAX_TOOL_BATCHES
+            batch_limit = MAX_TOOL_CALLS_PER_TURN if ledger.turn_tool_ids - {"work_manage"} else MAX_TOOL_BATCHES
         request_messages: list[ChatMessageIn] = list(messages)
         pending_results: list[ChatMessageIn] = []
         pinned_target = None
@@ -4871,7 +4881,7 @@ class TurnCoordinator:
                 tool_finish = False
                 stop_active = self._emergency_stops.permit(window_id) != ledger.permit
                 step_tools = allowed_names if rounds.batches < MAX_TOOL_BATCHES else (
-                    set(ledger.turn_tool_ids) or allowed_names
+                    set(ledger.turn_tool_ids) - {"work_manage"} or allowed_names
                 )
                 request_tools = tuple(
                     ToolDefinition(**tool) for tool in compile_tool_view(
@@ -5137,7 +5147,7 @@ class TurnCoordinator:
                 or call.name in ledger.turn_tool_ids
             )
             if (spec is None or not spec.model_callable or not allowed
-                    or (step > MAX_TOOL_BATCHES and call.name not in ledger.turn_tool_ids)):
+                    or (step > MAX_TOOL_BATCHES and call.name not in ledger.turn_tool_ids - {"work_manage"})):
                 _reject("tool_not_available", "这一轮没有开放这个工具，未执行")
                 continue
             try:

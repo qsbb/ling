@@ -7895,7 +7895,9 @@ async def run_forever(poll_seconds: float = 2.0) -> None:
     # 第二套信号处理器，也不用重复 init（见 `_media_worker_loop` 的说明）。
     from ling.kernel.onebot_intake import run_sync
     from ling.kernel.onebot_ipc import report_worker
+    from ling.kernel.work.runtime import run as run_work
 
+    work_task = asyncio.create_task(run_work(stop, settings, _MEMORY_ROUTER), name="work-worker")
     intake_sync = asyncio.create_task(run_sync(settings), name="onebot-intake-worker")
     onebot_reports = asyncio.create_task(report_worker(settings), name="onebot-ipc-worker")
     media_task = asyncio.create_task(
@@ -7977,6 +7979,9 @@ async def run_forever(poll_seconds: float = 2.0) -> None:
         # 下面已经 `dispose_engine()` 了，那条连接池被拆时会报一堆
         # "Event loop is closed"。`suppress(CancelledError)` 是因为这里正是
         # 我们自己取消的，那个异常是预期结果而不是错误。
+        work_task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await work_task
         intake_sync.cancel()
         onebot_reports.cancel()
         with contextlib.suppress(asyncio.CancelledError):

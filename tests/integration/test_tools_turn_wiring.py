@@ -244,10 +244,13 @@ def _tool_payload(
     endpoint: _ToolEndpoint,
     *,
     available: tuple[str, ...] = LOCAL_TOOLS,
+    private: bool = True,
 ) -> dict:
     assert len(endpoint.requests) == 2, endpoint.requests
     first, second = endpoint.requests
     tools = {item["function"]["name"]: item["function"] for item in first["tools"]}
+    if private and "knowledge_search" in available:
+        available = (*available, "work_manage")
     assert tuple(tools) == available
     if "clock_now" in tools:
         assert tools["clock_now"]["parameters"]["properties"]["tz"]["type"] == "string"
@@ -277,8 +280,8 @@ def _tool_payload(
     return payload
 
 
-def _assert_clock_result(endpoint: _ToolEndpoint) -> None:
-    payload = _tool_payload(endpoint)
+def _assert_clock_result(endpoint: _ToolEndpoint, *, private=True) -> None:
+    payload = _tool_payload(endpoint, private=private)
     assert payload["outcome"] == "succeeded", payload
     assert payload["untrusted"] is False
     label, value = payload["data"].split("：", 1)
@@ -396,13 +399,13 @@ async def test_group_worker_uses_published_switch(
     await worker.handle_attention_tick({})
 
     if knowledge:
-        payload = _tool_payload(endpoint)
+        payload = _tool_payload(endpoint, private=False)
         items = json.loads(payload["data"])["items"]
         assert [item["item_id"] for item in items] == [public_id]
         assert endpoint.reply == f"{RESULT_PREFIX}公共编号 K-210。"
         assert "K-211" not in json.dumps(endpoint.requests, ensure_ascii=False)
     else:
-        _assert_clock_result(endpoint)
+        _assert_clock_result(endpoint, private=False)
     assert [message.text for message in connector.sent] == [endpoint.reply]
 
 
@@ -965,7 +968,7 @@ async def test_video_tool_is_not_advertised_without_video_profile(
 
     first_request = endpoint.requests[0]
     advertised = {tool["function"]["name"] for tool in first_request["tools"]}
-    assert advertised == set(LOCAL_TOOLS)
+    assert advertised == {*LOCAL_TOOLS, "work_manage"}
 
 
 async def test_video_tool_reuses_window_scoped_media_authorization(

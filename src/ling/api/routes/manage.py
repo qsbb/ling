@@ -23,7 +23,7 @@ from ling.api.deps import ConfigDep, CurrentAuth, DbSession, SettingsDep
 from ling.api.error_handlers import PublicValidationError
 from ling.api.errors import LingError
 from ling.api.guards import OwnerWrite, OwnerWriteAction, SameOriginWrite
-from ling.api.routes import activity_continuity, relationship_views
+from ling.api.routes import activity_continuity, relationship_views, work
 from ling.api.routes.memory_graph import disable_memory_read_jit
 from ling.audit import audit_event
 from ling.config import Settings
@@ -74,6 +74,7 @@ if TYPE_CHECKING:  # 仅为类型标注：core 在端点内按需导入，避免
 
 router = APIRouter(tags=["manage"])
 router.include_router(activity_continuity.router)
+router.include_router(work.router)
 router.include_router(relationship_views.router)
 
 

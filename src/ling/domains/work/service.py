@@ -1,0 +1,424 @@
+"""Durable control and audience checks. All mutations serialize on the work row."""
+
+import json
+from hashlib import sha256
+
+from sqlalchemy import delete, select, text
+
+from ling.domains.awareness.service import AwarenessService, IsolationMode
+from ling.infra.memory_privacy import active_message, open_purge_exists
+from ling.infra.models import (
+    GoalRow,
+    MemoryPurgeTombstone,
+    Message,
+    Window,
+    WorkAttempt,
+    WorkEvent,
+    WorkPolicy,
+    WorkRow,
+    utcnow,
+)
+from ling.infra.security import new_id
+
+from .contracts import Command, Options, Request
+
+TERMINAL = {"cancelled", "completed", "forgotten"}
+RUNNING = {"prepared", "active", "approval"}
+UNKNOWN = {"unknown", "stopping"}
+
+
+class Conflict(ValueError):
+    pass
+
+
+def digest(value) -> str:
+    return sha256(
+        json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()
+    ).hexdigest()
+
+
+def ensure(condition, message="当前状态已变化，请刷新后再试"):
+    if not condition:
+        raise Conflict(message)
+
+
+async def policy(db, actor):
+    row = await db.get(WorkPolicy, actor)
+    return (row.revision, Options.model_validate(row.options)) if row else (0, Options())
+
+
+async def serialize(db, key):
+    await db.execute(
+        text("SELECT pg_advisory_xact_lock(hashtextextended(:key,0))"),
+        {"key": "work:" + key},
+    )
+
+
+def record(db, w, kind, data=None, *, command=None, activity=None):
+    w.cursor += 1
+    ev = WorkEvent(
+        work_id=w.id,
+        seq=w.cursor,
+        revision=w.revision,
+        kind=kind,
+        data=data or {},
+        command=command,
+        activity_id=activity,
+    )
+    db.add(ev)
+    return ev
+
+
+def update_progress(w, **values):
+    w.progress = {**w.progress, **values}
+
+
+def route(window):
+    return digest(
+        [
+            window.channel,
+            window.visibility,
+            window.platform_reference,
+            window.platform_account_ref,
+            window.trusted_instance_key,
+            window.platform_identity,
+        ]
+    )
+
+
+async def private(db, actor, subject, wid):
+    win = await db.get(Window, wid, populate_existing=True)
+    if (
+        not win
+        or win.actor_id != actor
+        or win.subject_id != subject
+        or win.archived
+        or win.recovery_owner_subject_id
+        or win.visibility not in {"subject_private", "window_private"}
+    ):
+        return None
+    if win.channel != "web":
+        from ling.domains.identity.service import IdentityService
+
+        if (
+            not win.trusted_instance_key
+            or win.contact_unavailable
+            or win.onebot_receive_only
+            or not await IdentityService(db).owns_private_window(win, subject)
+        ):
+            return None
+    privacy = await AwarenessService(db).policy(subject)
+    if privacy.mode == IsolationMode.sealed:
+        return None
+    return win
+
+
+async def current(db, w):
+    if w.state == "forgotten":
+        return False
+    if w.subject_id and (
+        await db.scalar(select(open_purge_exists(w.subject_id)))
+        or await db.scalar(
+            select(MemoryPurgeTombstone.id)
+            .where(
+                MemoryPurgeTombstone.subject_id == w.subject_id,
+                MemoryPurgeTombstone.requested_at >= w.created_at,
+            )
+            .limit(1)
+        )
+    ):
+        return False
+    if w.window_id:
+        win = await private(db, w.actor_id, w.subject_id, w.window_id)
+        if not win or route(win) != w.source["route"]:
+            return False
+        for key, fp in w.source.get("messages", {}).items():
+            body = await db.scalar(
+                select(Message.text).where(
+                    Message.id == key,
+                    Message.window_id == w.window_id,
+                    Message.role == "user",
+                    active_message(),
+                    Message.recovery_record_only.is_(False),
+                )
+            )
+            if not body or digest(body) != fp:
+                return False
+    return True
+
+
+async def visible(db, w, subject):
+    return (w.subject_id is None or w.subject_id == subject) and await current(db, w)
+
+
+async def create(
+    db,
+    actor,
+    subject,
+    key,
+    req: Request,
+    *,
+    message=None,
+    segment=None,
+    timezone="UTC",
+    now=None,
+):
+    now = now or utcnow()
+    scope = digest([actor, subject, req.window_id, key])
+    await serialize(db, scope)
+    fp = digest(req.model_dump(mode="json"))
+    old = await db.scalar(
+        select(WorkRow).where(WorkRow.actor_id == actor, WorkRow.request_key == scope)
+    )
+    if old:
+        ensure(
+            old.fingerprint == fp and await current(db, old),
+            "此请求已处理，不能更改原参数",
+        )
+        return old
+    _, opt = await policy(db, actor)
+    ensure(opt.enabled, "持续事项已关闭")
+    ensure(not req.deadline or req.deadline > now, "已超过有效期")
+    ensure(
+        not req.goal_id
+        or await db.scalar(
+            select(GoalRow.id).where(
+                GoalRow.id == req.goal_id,
+                GoalRow.actor_id == actor,
+                GoalRow.state == "active",
+            )
+        ),
+        "方向不可用",
+    )
+    source = {
+        "kind": "life" if segment else "chat" if message else "owner",
+        "segment": segment,
+        "goal": req.goal_id,
+        "tz": timezone,
+        "interval": req.interval_days,
+        "missed": req.missed,
+        "start": req.due.isoformat() if req.due else None,
+    }
+    if req.window_id:
+        win = await private(db, actor, subject, req.window_id)
+        ensure(win, "需要有效的本人私聊")
+        source.update(
+            route=route(win),
+            messages={message.id: digest(message.text)} if message else {},
+        )
+    w = WorkRow(
+        id=new_id("work"),
+        actor_id=actor,
+        subject_id=subject,
+        window_id=req.window_id,
+        request_key=scope,
+        fingerprint=fp,
+        source=source,
+        objective=req.objective,
+        requirements=req.requirements,
+        wake_at=req.due or now,
+        deadline=req.deadline,
+        budget=opt.budget,
+        created_at=now,
+        progress={"material": req.material},
+        delivery={
+            "mode": req.delivery,
+            "state": "none" if req.delivery == "none" else "pending",
+        },
+    )
+    db.add(w)
+    await db.flush()
+    ensure(await current(db, w), "来源不可用")
+    record(
+        db,
+        w,
+        "created",
+        {
+            "objective": w.objective,
+            "requirements": w.requirements,
+            "due": (req.due or now).isoformat(),
+        },
+    )
+    return w
+
+
+async def artifact(db, w, seq, *, historical=False):
+    ev = await db.get(WorkEvent, (w.id, seq)) if seq else None
+    if (
+        not ev
+        or ev.kind != "artifact"
+        or (not historical and ev.revision != w.revision)
+        or digest(ev.data["body"]) != ev.data["digest"]
+    ):
+        return None
+    return ev
+
+
+async def attempts(db, w):
+    return list(
+        await db.scalars(
+            select(WorkAttempt).where(WorkAttempt.work_id == w.id).order_by(WorkAttempt.created_at)
+        )
+    )
+
+
+def interrupt(a):
+    if a.state == "active":
+        a.state = "stopping"
+    elif a.state in {"approval", "prepared", "question", "returned"}:
+        a.state = "cancelled"
+
+
+async def erase(db, w):
+    for a in await attempts(db, w):
+        interrupt(a)
+        a.package = {}
+        a.receipt = {}
+    w.epoch += 1
+    w.objective = w.requirements = ""
+    w.state = "forgotten"
+    w.source = w.progress = w.delivery = {}
+    w.wake_at = None
+    await db.execute(delete(WorkEvent).where(WorkEvent.work_id == w.id))
+
+
+async def forget_subject(db, subject_id, *, window_id=None, turn_id=None):
+    q = select(WorkRow).where(WorkRow.subject_id == subject_id, WorkRow.state != "forgotten")
+    if window_id:
+        q = q.where(WorkRow.window_id == window_id)
+    if turn_id:
+        ids = set(await db.scalars(select(Message.id).where(Message.turn_id == turn_id)))
+        q = q.where(
+            WorkRow.window_id.in_(select(Message.window_id).where(Message.turn_id == turn_id))
+        )
+    for w in await db.scalars(q.with_for_update()):
+        if not turn_id or ids.intersection(w.source.get("messages", {})):
+            await erase(db, w)
+
+
+async def control(db, w, c: Command, key, *, message=None, now=None):
+    """Caller owns the row lock. Chat may propose changes, never issue grants."""
+    now = now or utcnow()
+    cmd = digest(key)
+    fp = digest(c.model_dump(mode="json"))
+    prior = await db.scalar(
+        select(WorkEvent).where(WorkEvent.work_id == w.id, WorkEvent.command == cmd)
+    )
+    if prior:
+        ensure(prior.data["fingerprint"] == fp, "重复命令参数不同")
+        return
+    act = c.action
+    emergency = act in {
+        "pause",
+        "withdraw",
+        "cancel",
+        "forget",
+        "cancel_notice",
+        "stop_child",
+    }
+    ensure(emergency or w.cursor == c.expected)
+    if act == "forget":
+        await erase(db, w)
+        return
+    ensure(
+        w.state not in TERMINAL or act in {"cancel_notice", "withdraw", "stop_child", "reconcile"}
+    )
+    if message:
+        ensure(
+            act
+            in {
+                "pause",
+                "resume",
+                "cancel",
+                "reschedule",
+                "revise",
+                "answer",
+                "withdraw",
+                "cancel_notice",
+            }
+        )
+        if act in {"revise", "answer"}:
+            w.source = {
+                **w.source,
+                "messages": {**w.source["messages"], message.id: digest(message.text)},
+            }
+    dispatches = await attempts(db, w)
+    target = next((a for a in dispatches if a.id == c.target), None)
+    if act in {"approve", "decline", "stop_child"}:
+        if not target or target.runner in {"self", "delivery"}:
+            raise Conflict("委派不存在")
+        if act == "stop_child":
+            interrupt(target)
+        else:
+            ensure(
+                target.state == "approval" and target.epoch == w.epoch and target.expires_at > now
+            )
+            target.state = "prepared" if act == "approve" else "cancelled"
+        if w.state == "children":
+            w.state = "ready"
+            w.wake_at = now
+    elif act == "extend":
+        _, opt = await policy(db, w.actor_id)
+        w.budget += opt.budget
+        if w.state == "budget":
+            w.state = "ready"
+            w.wake_at = now
+    elif act == "reconcile":
+        ensure(w.delivery.get("state") in {"unknown", "sent"})
+        w.delivery = {**w.delivery, "inspect": True}
+    elif act in {"allow_delivery", "cancel_notice"}:
+        ensure(
+            w.window_id and w.delivery["state"] not in {"sending", "delivered", "sent", "unknown"}
+        )
+        if act == "allow_delivery":
+            ensure(c.text in {"notify", "deliver"})
+            w.delivery = {"mode": c.text, "state": "pending"}
+        else:
+            if w.delivery["mode"] == "deliver" and w.state != "cancelled":
+                w.state = "negotiation"
+                w.wake_at = None
+            w.delivery = {**w.delivery, "state": "cancelled"}
+    elif act == "withdraw":
+        for a in dispatches:
+            if a.runner not in {"self", "internal", "delivery"}:
+                interrupt(a)
+        update_progress(w, external_blocked=True)
+    else:
+        if act == "answer":
+            ensure(w.state == "input" and c.text and c.target == w.progress.get("question_id"))
+        if act == "reschedule":
+            ensure(c.due and (not w.deadline or c.due < w.deadline))
+        if act in {"resume", "reschedule", "answer"}:
+            ensure(
+                w.state not in {"negotiation", "receipt", "expired", "delivering", "unknown"}
+                and (act == "answer" or not w.progress.get("question_id"))
+                and w.delivery["state"] not in {"sending", "unknown", "sent"}
+            )
+        if act == "revise":
+            ensure(c.text and (not c.due or c.due > now))
+            ensure(w.delivery["state"] not in {"unknown", "sending", "sent", "delivered"})
+            w.revision += 1
+            w.requirements = c.text
+            w.progress = {k: v for k, v in w.progress.items() if k in {"external_blocked", "cycle"}}
+            w.deadline = c.due or w.deadline
+        if act == "answer":
+            update_progress(w, answer=c.text, question_id=None)
+        for a in dispatches:
+            interrupt(a)
+        w.epoch += 1
+        w.state = {"pause": "paused", "cancel": "cancelled"}.get(act, "ready")
+        w.wake_at = (c.due if act == "reschedule" else now) if w.state == "ready" else None
+        if w.state == "cancelled" and w.delivery["state"] in {"pending", "queued"}:
+            w.delivery = {**w.delivery, "state": "cancelled"}
+    record(
+        db,
+        w,
+        act,
+        {
+            "fingerprint": fp,
+            "target": c.target,
+            "due": c.due.isoformat() if c.due else None,
+            "text": c.text if act in {"answer", "revise"} else None,
+        },
+        command=cmd,
+    )

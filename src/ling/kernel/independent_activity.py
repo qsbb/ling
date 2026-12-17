@@ -292,7 +292,10 @@ async def consider(
             )
         ):
             return
+        from ling.domains.work import service as work
+
         clues = await own_clues(session, settings.actor_id)
+        enabled = (await work.policy(session, settings.actor_id))[1].enabled
         policy = await published_life_policy(session)
         presence = await PresenceService(session, actor_id=settings.actor_id, policy=policy).snapshot(now=now)
         clues["当前状态"] = {"精力": presence.energy, "饱腹": presence.satiety}
@@ -318,6 +321,8 @@ async def consider(
         )
     actions = "act、rest、reflect 或 reread" if can_read else "act 或 rest"
     motive += f"只返回 JSON，action 取 {actions}，选 act 时用 goal 写下一个具体目的。"
+    if enabled:
+        motive += "若想分几次继续自己的事，也可选 work，用 goal 给出目标。无需汇报。"
     choice = await _decision(
         settings, router, motive, {"刚开始的时段": title, **clues},
         profile="life.action", timeout=MOTIVE_TIMEOUT_SECONDS, reflection_menu=menu,
@@ -336,7 +341,7 @@ async def consider(
         diag.record("activity", "activity_decision", "skipped", stage="consider",
                     code="chosen_rest", owner_only=True)
         return
-    if choice.get("action") != "act" or not isinstance(goal, str) or not goal.strip():
+    if choice.get("action") not in ({"act", "work"} if enabled else {"act"}) or not isinstance(goal, str) or not goal.strip():
         diag.record("activity", "activity_decision", "degraded", stage="consider",
                     code="decision_unavailable", owner_only=True)
         logger.info("活动时段未取得有效决定")
@@ -348,6 +353,13 @@ async def consider(
         if not await source_visibility(session, actor=settings.actor_id, ref=ref, window_id=None, subject_id=None, kind="act"):
             diag.record("activity", "activity_decision", "denied", stage="authorize",
                         code="source_unavailable", executed=False, owner_only=True)
+            return
+        if choice["action"] == "work":
+            from ling.domains.work.contracts import Request
+
+            if len(goal) <= 800:
+                await work.create(session, settings.actor_id, None, ["life", source_activity_id],
+                                  Request(objective=goal), segment=ref, now=now)
             return
         await IntentService(session, actor_id=settings.actor_id).propose(
             source_kind="self",

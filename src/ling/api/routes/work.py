@@ -1,0 +1,190 @@
+"""Owner controls, restricted to personal work and this owner's own private requests."""
+
+from fastapi import APIRouter, Depends, Header, Response
+from sqlalchemy import or_, select
+
+from ling.api.deps import DbSession, SettingsDep
+from ling.api.errors import LingError, not_found
+from ling.api.guards import OwnerAuth, OwnerWrite
+from ling.contracts.v1 import ErrorCode
+from ling.domains.agenda.timeline import resolve_plan_timezone
+from ling.domains.work import service
+from ling.domains.work.contracts import Command, Options, Request
+from ling.infra.models import WorkEvent, WorkPolicy, WorkRow
+
+
+def no_cache(response: Response):
+    response.headers["Cache-Control"] = "private, no-store"
+
+
+router = APIRouter(tags=["work"], dependencies=[Depends(no_cache)])
+
+
+def key(value: str = Header(alias="Idempotency-Key", min_length=1, max_length=128)):
+    return value
+
+
+def conflict(exc):
+    return LingError(ErrorCode.conflict, str(exc), status_code=409)
+
+
+async def access(db, auth, settings, wid, *, lock=False):
+    w = await db.get(WorkRow, wid, with_for_update=lock)
+    if (
+        not w
+        or w.actor_id != settings.actor_id
+        or not await service.visible(db, w, auth.user.subject_id)
+    ):
+        raise not_found("事项不可用")
+    return w
+
+
+def summary(w):
+    p = w.progress
+    return dict(
+        id=w.id,
+        objective=w.objective,
+        revision=w.revision,
+        version=w.cursor,
+        state=w.state,
+        source=w.source.get("kind"),
+        wake_at=w.wake_at,
+        deadline=w.deadline,
+        latest=p.get("latest"),
+        question=p.get("question"),
+        question_id=p.get("question_id"),
+        delivery=w.delivery,
+        spent=w.spent,
+        budget=w.budget,
+        note=p.get("note"),
+        external_blocked=p.get("external_blocked", False),
+    )
+
+
+@router.get("/work")
+async def listing(db: DbSession, auth: OwnerAuth, settings: SettingsDep):
+    q = (
+        select(WorkRow)
+        .where(
+            WorkRow.actor_id == settings.actor_id,
+            WorkRow.state != "forgotten",
+            or_(WorkRow.subject_id.is_(None), WorkRow.subject_id == auth.user.subject_id),
+        )
+        .order_by(WorkRow.updated_at.desc())
+    )
+    return [summary(w) for w in await db.scalars(q) if await service.current(db, w)]
+
+
+@router.post("/work", status_code=202)
+async def start(
+    data: Request,
+    db: DbSession,
+    auth: OwnerWrite,
+    settings: SettingsDep,
+    request_key: str = Depends(key),
+):
+    try:
+        tz, _ = await resolve_plan_timezone(db)
+        return summary(
+            await service.create(
+                db,
+                settings.actor_id,
+                auth.user.subject_id,
+                ["owner", request_key],
+                data,
+                timezone=tz,
+            )
+        )
+    except service.Conflict as exc:
+        raise conflict(exc) from exc
+
+
+@router.get("/work/{wid}")
+async def detail(wid: str, db: DbSession, auth: OwnerAuth, settings: SettingsDep):
+    w = await access(db, auth, settings, wid)
+    return dict(
+        **summary(w),
+        requirements=w.requirements,
+        plan=w.progress.get("plan", []),
+        attempts=[
+            dict(
+                id=a.id,
+                runner=a.runner,
+                state=a.state,
+                revision=a.revision,
+                expires_at=a.expires_at,
+                receipt=a.receipt,
+                proposal=a.package if a.state == "approval" else None,
+            )
+            for a in await service.attempts(db, w)
+        ],
+    )
+
+
+@router.get("/work/{wid}/events")
+async def events(wid: str, db: DbSession, auth: OwnerAuth, settings: SettingsDep, after: int = 0):
+    w = await access(db, auth, settings, wid)
+    q = (
+        select(WorkEvent)
+        .where(WorkEvent.work_id == w.id, WorkEvent.seq > after)
+        .order_by(WorkEvent.seq)
+        .limit(200)
+    )
+    return [
+        dict(
+            seq=e.seq,
+            kind=e.kind,
+            revision=e.revision,
+            at=e.at,
+            activity=e.activity_id,
+            digest=e.data.get("digest"),
+            reason=e.data.get("reason"),
+        )
+        for e in await db.scalars(q)
+    ]
+
+
+@router.get("/work/{wid}/artifacts/{ref}")
+async def read(wid: str, ref: int, db: DbSession, auth: OwnerAuth, settings: SettingsDep):
+    w = await access(db, auth, settings, wid)
+    ev = await service.artifact(db, w, ref)
+    if not ev:
+        raise not_found("版本不可用")
+    return ev.data
+
+
+@router.post("/work/{wid}/commands")
+async def change(
+    wid: str,
+    data: Command,
+    db: DbSession,
+    auth: OwnerWrite,
+    settings: SettingsDep,
+    request_key: str = Depends(key),
+):
+    w = await access(db, auth, settings, wid, lock=True)
+    try:
+        await service.control(db, w, data, ["owner", request_key])
+        return summary(w)
+    except service.Conflict as exc:
+        raise conflict(exc) from exc
+
+
+@router.get("/agent-runners")
+async def options(db: DbSession, auth: OwnerAuth, settings: SettingsDep):
+    revision, saved = await service.policy(db, settings.actor_id)
+    return dict(revision=revision, options=saved)
+
+
+@router.put("/agent-runners")
+async def configure(
+    data: Options, expected: int, db: DbSession, auth: OwnerWrite, settings: SettingsDep
+):
+    await service.serialize(db, settings.actor_id)
+    revision, _ = await service.policy(db, settings.actor_id)
+    if revision != expected:
+        raise conflict("设置已更新")
+    await db.merge(
+        WorkPolicy(actor_id=settings.actor_id, revision=revision + 1, options=data.model_dump())
+    )
+    return dict(revision=revision + 1, options=data)

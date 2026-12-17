@@ -4350,3 +4350,73 @@ class ModelCallEvidence(Base):
     data: Mapped[dict] = mapped_column(JSON)
     delivery: Mapped[str | None] = mapped_column(String(32))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
+
+
+class WorkRow(Base, TimestampMixin):
+    """One ongoing responsibility. Real activities are linked by work events."""
+
+    __tablename__ = "works"
+    __table_args__ = (
+        UniqueConstraint("actor_id", "request_key", name="uq_work_request"),
+        Index("ix_work_due", "actor_id", "state", "wake_at"),
+    )
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    actor_id: Mapped[str] = mapped_column(String(64))
+    subject_id: Mapped[str | None] = mapped_column(String(64), index=True)
+    window_id: Mapped[str | None] = mapped_column(String(64))
+    request_key: Mapped[str] = mapped_column(String(64))
+    fingerprint: Mapped[str] = mapped_column(String(64))
+    source: Mapped[dict] = mapped_column(JSONB)
+    objective: Mapped[str] = mapped_column(Text)
+    requirements: Mapped[str] = mapped_column(Text)
+    revision: Mapped[int] = mapped_column(default=1)
+    epoch: Mapped[int] = mapped_column(default=1)
+    cursor: Mapped[int] = mapped_column(default=0)
+    state: Mapped[str] = mapped_column(String(32), default="ready")
+    wake_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    deadline: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    budget: Mapped[int] = mapped_column()
+    spent: Mapped[int] = mapped_column(default=0)
+    delivery: Mapped[dict] = mapped_column(JSONB, default=dict)
+    progress: Mapped[dict] = mapped_column(JSONB, default=dict)
+
+
+class WorkEvent(Base):
+    __tablename__ = "work_events"
+    __table_args__ = (UniqueConstraint("work_id", "command", name="uq_work_command"),)
+
+    work_id: Mapped[str] = mapped_column(ForeignKey("works.id", ondelete="CASCADE"), primary_key=True)
+    seq: Mapped[int] = mapped_column(primary_key=True)
+    revision: Mapped[int] = mapped_column()
+    kind: Mapped[str] = mapped_column(String(40))
+    command: Mapped[str | None] = mapped_column(String(64))
+    activity_id: Mapped[str | None] = mapped_column(String(64), unique=True)
+    data: Mapped[dict] = mapped_column(JSONB)
+    at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class WorkAttempt(Base):
+    """Each reservation owns a unique dispatch key, even on worker restart."""
+
+    __tablename__ = "work_attempts"
+    __table_args__ = (Index("ix_work_attempt_state", "work_id", "state"),)
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    work_id: Mapped[str] = mapped_column(ForeignKey("works.id", ondelete="CASCADE"))
+    revision: Mapped[int] = mapped_column()
+    epoch: Mapped[int] = mapped_column()
+    runner: Mapped[str] = mapped_column(String(32))
+    state: Mapped[str] = mapped_column(String(32))
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    package: Mapped[dict] = mapped_column(JSONB, default=dict)
+    receipt: Mapped[dict] = mapped_column(JSONB, default=dict)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class WorkPolicy(Base):
+    __tablename__ = "work_policies"
+
+    actor_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    revision: Mapped[int] = mapped_column()
+    options: Mapped[dict] = mapped_column(JSONB)

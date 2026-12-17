@@ -241,6 +241,9 @@ async def apply_source_forget(
             turn_id=turn_id, forgotten_at=forgotten_at,
         ).on_conflict_do_nothing(index_elements=[MemorySourceForgetMarker.message_id])
     )
+    from ling.domains.work.service import forget_subject
+
+    await forget_subject(session, subject_id, window_id=window_id, turn_id=turn_id)
     await forget_conversation_commitments(session, subject_id=subject_id, window_id=window_id, turn_id=turn_id)
     refs = array([f"turn:{turn_id}", f"message:{message_id}"])
     assertion_ids = list(await session.scalars(select(MemoryRow.id).where(
