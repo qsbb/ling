@@ -27,6 +27,7 @@ const labels: Record<string, string> = {
   refresh: '重新核对资料', change_delivery: '更改交付约定', cancel_notice: '取消发送',
   allow_delivery: '授权发送', reconcile: '核对回执', extend: '增加额度', stop_child: '停止助手',
   decline: '拒绝委派', dismiss: '结束委派', reply: '回复助手', switch: '切换事项',
+  priority: '选为下一件事', priority_expired: '条件已变，取消优先顺序',
   revise: '更改要求', pause: '暂停', resume: '继续', reschedule: '改期', cancel: '停止', approve: '授权',
 };
 const label = (state: string) => labels[state] ?? state;

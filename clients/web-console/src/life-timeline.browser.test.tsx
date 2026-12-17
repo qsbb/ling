@@ -998,7 +998,10 @@ for (const width of [375, 1440]) {
         return route.fulfill(json(result, 202));
       }
       if (path === '/v1/work') return route.fulfill(json(created ? [result] : []));
-      if (path.endsWith('/events')) return route.fulfill(json([]));
+      if (path.endsWith('/events')) return route.fulfill(json([
+        { seq: 1, kind: 'priority', revision: 1, at: NOW },
+        { seq: 2, kind: 'priority_expired', revision: 1, at: NOW },
+      ]));
       if (path.endsWith('/artifacts/2')) return route.fulfill(json({ body: '<script>document.title="bad"</script>末班车' }));
       if (path.endsWith('/commands')) {
         paused = req.postDataJSON().action === 'pause' && req.postDataJSON().expected === 3;
@@ -1017,6 +1020,9 @@ for (const width of [375, 1440]) {
     await page.getByRole('button', { name: /夜班电车的故事/ }).click();
     expect(key.length).toBeGreaterThan(10);
     await page.getByText(/只交出许可摘录/).waitFor();
+    await page.locator('.work-panel').getByText('执行记录', { exact: true }).click();
+    await page.getByText(/选为下一件事/).waitFor();
+    await page.getByText(/取消优先顺序/).waitFor();
     await page.getByRole('button', { name: '查看作品' }).click();
     await page.getByText(/末班车/).waitFor();
     expect(await page.title()).not.toBe('bad');
