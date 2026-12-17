@@ -238,9 +238,12 @@ function Steps({ detail, read }: { detail: Detail; read: ReadDraft }) {
 function Branch({ a, act, step }: { a: Assignment; act: Command; step?: string }) {
   const p = a.proposal;
   const runner = a.runner === 'internal' ? '内部助手' : a.runner;
-  const stopNotice = a.local_stopped === true
-    ? <small>本机实例已退出，不会自动重发。</small>
-    : a.local_stopped === false ? <small>本机停止待核对，不会自动重发。</small> : null;
+  const stopNotice = <>
+    {a.input_withheld && <small>任务和材料未交出。</small>}
+    {a.local_stopped === true
+      ? <small>本机实例已退出，不会自动重发。</small>
+      : a.local_stopped === false ? <small>本机停止待核对，不会自动重发。</small> : null}
+  </>;
   if (a.superseded || (a.state === 'approval' && !p)) {
     const canEnd = ['approval', 'prepared', 'active', 'returned', 'question'].includes(a.state);
     return <div className="work-branch">

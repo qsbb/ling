@@ -1929,7 +1929,10 @@ for (const width of [375, 1440]) {
         id: 'closed', runner: 'codex', state: 'unknown', local_stopped: true,
         expires_at: NOW, receipt: {}, superseded: true,
       }, {
-        id: 'unconfirmed', runner: 'dsh', state: 'stop_unconfirmed', local_stopped: false,
+        id: 'blocked', runner: 'dsh', state: 'cancelled', local_stopped: true, input_withheld: true,
+        expires_at: NOW, receipt: {}, superseded: true,
+      }, {
+        id: 'unconfirmed', runner: 'dsh', state: 'stop_unconfirmed', local_stopped: false, input_withheld: true,
         expires_at: NOW, receipt: {}, superseded: true,
       }, {
         id: 'legacy', runner: 'pi', state: 'unknown', expires_at: NOW, receipt: {},
@@ -1947,6 +1950,12 @@ for (const width of [375, 1440]) {
     const closed = branches.filter({ hasText: 'codex · 结果未知' });
     const uncertain = branches.filter({ hasText: 'dsh · 停止未确认' });
     const old = branches.filter({ hasText: 'pi · 结果未知' });
+    const withheld = branches.filter({ hasText: 'dsh · 已停止' });
+    expect(await withheld.textContent()).toContain('任务和材料未交出');
+    expect(await withheld.textContent()).toContain('本机实例已退出');
+    expect(await uncertain.textContent()).toContain('任务和材料未交出');
+    expect(await closed.textContent()).not.toContain('任务和材料未交出');
+    expect(await old.textContent()).not.toContain('任务和材料未交出');
     expect(await closed.textContent()).toContain('本机实例已退出');
     expect(await closed.textContent()).not.toContain('外部已删除');
     expect(await uncertain.textContent()).toContain('本机停止待核对');
