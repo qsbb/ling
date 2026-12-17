@@ -53,9 +53,20 @@ async def change(data: Change, db: DbSession, auth: OwnerWrite, settings: Settin
         applied = data.profile and await body.configure(now, data.generation, data.profile)
     elif data.action == "interrupt":
         applied = await body.interrupt(now, data.generation)
+        if applied:
+            from ling.kernel.simulated_life import offer_bedtime
+
+            plan = await boundary_view(db, actor_id=settings.actor_id, now=now)
+            if plan.sleep:
+                await offer_bedtime(
+                    db, settings.actor_id, plan.sleep, now, after=data.generation + 1
+                )
     else:
         applied = data.event and await body.correct(
-            now, data.generation, data.event, interpretation_only=data.action == "clear_interpretation"
+            now,
+            data.generation,
+            data.event,
+            interpretation_only=data.action == "clear_interpretation",
         )
     if not applied:
         raise LingError(ErrorCode.conflict, "记录已变化或不可更改，请刷新后重试", status_code=409)

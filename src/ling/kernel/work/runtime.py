@@ -3,7 +3,6 @@
 import asyncio
 import contextlib
 import logging
-from dataclasses import asdict
 from datetime import timedelta
 
 from pydantic import ValidationError
@@ -231,9 +230,14 @@ async def claim(settings, now):
                 record(db, w, "job_receipt", {"state": job["state"]})
         cfg = await config(db, settings)
         persona, person_revision = await boundaries.persona_view(db, cfg)
-        presence = await PresenceService(
-            db, actor_id=actor, policy=await published_life_policy(db)
-        ).snapshot(now=now)
+        presence = PresenceService(db, actor_id=actor, policy=await published_life_policy(db))
+        status = await presence.snapshot(now=now)
+        life = {
+            "social_load": status.social_load,
+            "availability": status.availability,
+            **await presence.planning(now),
+            **await work_context(db, actor, now),
+        }
         try:
             offers = await children.capabilities(db, w)
             view = await snapshot(db, w, now, settings, offers)
@@ -268,7 +272,7 @@ async def claim(settings, now):
             w.id,
             a.id,
             cfg,
-            {**persona, "生活": {**asdict(presence), **await work_context(db, actor, now)}, "关联作业": job, **view},
+            {**persona, "生活": life, "关联作业": job, **view},
         )
 
 

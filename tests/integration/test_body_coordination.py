@@ -2,6 +2,7 @@
 
 import asyncio
 from datetime import timedelta
+from unittest.mock import AsyncMock
 
 import pytest
 from sqlalchemy import select
@@ -10,7 +11,14 @@ from ling import worker
 from ling.domains.presence.body import Body
 from ling.domains.presence.outcomes import Proposal, Result
 from ling.infra.db import session_scope
-from ling.infra.models import ActivityRow, BodyEpisode, OutboxEvent, ScheduleSegmentRow, utcnow
+from ling.infra.models import (
+    ActivityRow,
+    BodyEpisode,
+    OutboxEvent,
+    ScheduleSegmentRow,
+    Turn,
+    utcnow,
+)
 from ling.kernel.independent_activity import consider
 from ling.kernel.ticket_availability import current_ticket_availability
 from ling.ports.config import LifePolicy
@@ -267,3 +275,162 @@ async def test_sleep_end_and_partial_settle(logged_in, monkeypatch):
         assert actual == expected
         assert actual["mode"] == "awake" and actual["satiety"] == 66
         assert await db.get(BodyEpisode, "nap")
+
+
+@pytest.mark.parametrize("outcome", ["blocked", "partial", "done"])
+async def test_actual_action_supersedes_title_even_after_retraction(
+    logged_in, monkeypatch, outcome
+):
+    from ling.domains.activity.service import ActivityService
+
+    env = logged_in
+    aid = await start(env, monkeypatch)
+    await worker.handle_life_tick({})
+    await record(
+        env,
+        aid,
+        "listen",
+        {**WRIST, "kind": "voice", "movement": "试唱"},
+        {**DONE, "outcome": outcome, "sensation": "不公开的感受"},
+        utcnow(),
+    )
+    await worker.handle_life_tick({})
+    async with session_scope() as db:
+        act = await db.get(ActivityRow, aid)
+        assert "钩针编织" not in str(act.simulation_action)
+        assert bool(act.simulation_action) == (outcome != "blocked")
+        segment = await db.get_one(ScheduleSegmentRow, "seg_qa_now")
+        status = await ActivityService(db, actor_id=env.settings.actor_id).advance_simulation(
+            segment.id,
+            now=segment.end_at,
+            active=False,
+        )
+        if outcome == "blocked":
+            assert status is None and not act.completion_evidence
+        else:
+            assert status == "completed" and "用嗓" in act.completion_evidence
+            assert ("部分" in act.completion_evidence) == (outcome == "partial")
+            assert "不公开" not in act.completion_evidence
+    await change(env, "withdraw", event="listen")
+    async with session_scope() as db:
+        act = await db.get(ActivityRow, aid)
+        assert not act.simulation_observed_at and not act.simulation_action
+        assert "用嗓" not in (act.completion_evidence or "")
+
+
+async def test_wait_interrupt_and_decide_again(logged_in, monkeypatch):
+    env = logged_in
+    await start(env, monkeypatch)
+    payload = await bedtime(env)
+    async with session_scope() as db:
+        plan = await current_ticket_availability(db, env.settings.actor_id)
+        assert plan.asleep and not plan.ordinary.asleep
+    sleep = dict(action="body", kind="sleep", movement="闭眼", minutes=45)
+    sim = Model(sleep, DONE, dict(action="wait", minutes=5), sleep, DONE)
+    monkeypatch.setattr(worker, "_MEMORY_ROUTER", sim)
+    await worker.handle_bedtime(payload)
+    async with session_scope() as db:
+        assert (await current_ticket_availability(db, env.settings.actor_id)).ordinary.asleep
+        after = utcnow() + timedelta(minutes=60)
+        assert not (
+            await current_ticket_availability(db, env.settings.actor_id, now=after)
+        ).ordinary.asleep
+    awake = await change(env, "interrupt", generation=1)
+    assert awake["mode"] == "awake"
+    async with session_scope() as db:
+        again = (
+            await db.scalars(
+                select(OutboxEvent.payload).where(
+                    OutboxEvent.topic == "life.bedtime",
+                    OutboxEvent.payload["after"].as_integer() == 2,
+                )
+            )
+        ).one()
+    await worker.handle_bedtime(again)
+    await worker.handle_bedtime(again)
+    assert len(sim.inputs) == 3 and sim.inputs[-1]["刚才的休息已中断"]
+    assert (await state(env))["mode"] == "awake"
+    async with session_scope() as db:
+        retry = (
+            await db.scalars(
+                select(OutboxEvent).where(
+                    OutboxEvent.topic == "life.bedtime",
+                    OutboxEvent.payload["attempt"].as_integer() == 1,
+                )
+            )
+        ).one()
+    from ling.kernel.simulated_life import bedtime as choose
+
+    assert retry.available_at > utcnow()
+    await choose(env.settings, sim, **retry.payload, clock=lambda: retry.available_at)
+    async with session_scope() as db:
+        view = await body(db, env).view(retry.available_at, owner=True)
+        assert view["mode"] == "sleep" and len(view["events"]) == 2
+        assert not view["events"][0]["interrupted"] and view["events"][1]["interrupted"]
+
+
+async def test_work_only_gets_applicable_meters(logged_in, monkeypatch):
+    env = logged_in
+    await start(env, monkeypatch)
+    await change(env, "profile", profile={"water": False, "food": False, "traits": "靠光充能"})
+    await post(env, dict(objective="水彩笔"))
+    model = Model(dict(action="write", text="一个开头"))
+    assert await advance(env.settings, model)
+    shared = model.inputs[0]["生活"]
+    assert "energy" in shared and "satiety" not in shared and "water" not in shared
+    assert "靠光充能" not in str(model.inputs)
+    async with session_scope() as db:
+        other = Body(db, env.settings.actor_id, "other", LifePolicy())
+        assert "靠光充能" not in str(await other.view(utcnow(), owner=True))
+        assert "靠光充能" in str(await body(db, env).view(utcnow(), owner=True))
+
+
+@pytest.mark.parametrize("result", ["blocked", "unknown", "done"])
+async def test_only_reverse_a_consumed_portion(logged_in, monkeypatch, result):
+    env = logged_in
+    aid = await start(env, monkeypatch)
+    food = dict(action="body", kind="eat", movement="尝一口", meal="lunch")
+    await record(env, aid, "first", food, {**DONE, "outcome": "partial", "portion": 40}, utcnow())
+    await record(
+        env,
+        aid,
+        "more",
+        dict(food, resume="first"),
+        {**DONE, "outcome": result, "portion": 60 if result == "done" else 0},
+        utcnow(),
+    )
+    before = await state(env)
+    assert before["satiety"] == (100 if result == "done" else 82)
+    after = await change(env, "withdraw", event="more")
+    assert after["satiety"] == 82
+    assert [(item["id"], item["remaining"]) for item in after["events"]] == [("first", 60)]
+
+
+async def test_conversation_only_postpones_bedtime(logged_in, monkeypatch):
+    from tests.integration.test_work_chat_terms import open_window
+
+    env = logged_in
+    win = await open_window(env)
+    await start(env, monkeypatch)
+    await bedtime(env)
+    sim = Model(dict(action="body", kind="sleep", movement="躺下", minutes=60), DONE)
+    monkeypatch.setattr(worker, "_MEMORY_ROUTER", sim)
+    monkeypatch.setattr(worker, "refresh_memory_router_if_stale", AsyncMock())
+    async with session_scope() as db:
+        db.add(Turn(id="busy", window_id=win, client_turn_id="busy", state="streaming"))
+    assert await worker.drain_outbox(only_topic="life.bedtime") == 1
+    await worker.handle_life_tick({})
+    assert not sim.inputs
+    async with session_scope() as db:
+        (await db.get_one(Turn, "busy")).state = "completed"
+        pending = (
+            await db.scalars(
+                select(OutboxEvent).where(
+                    OutboxEvent.topic == "life.bedtime", OutboxEvent.state == "pending"
+                )
+            )
+        ).one()
+        assert pending.available_at > utcnow()
+        pending.available_at = utcnow() - timedelta(seconds=1)
+    assert await worker.drain_outbox(only_topic="life.bedtime") == 1
+    assert (await state(env))["mode"] == "sleep" and len(sim.inputs) == 2

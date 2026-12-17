@@ -518,6 +518,49 @@ class ActivityService:
             running = await self.transition(proposed.activity_id, "running", now=now)
             return SegmentStart("created", running)
 
+    async def refresh_simulation(self, activity_id: str) -> None:
+        """Redact private body details and supersede any previous schedule-title observation."""
+        from ling.infra.models import BodyEpisode
+
+        activity = await self._session.get(
+            ActivityRow, activity_id, with_for_update=True, populate_existing=True,
+        )
+        if not activity or activity.actor_id != self._actor_id or activity.origin != "simulated":
+            return
+        latest = await self._session.scalar(
+            select(BodyEpisode)
+            .where(
+                BodyEpisode.actor_id == activity.actor_id,
+                BodyEpisode.activity_id == activity.id,
+                BodyEpisode.segment_id == activity.schedule_segment_id,
+                BodyEpisode.invalidated_at.is_(None),
+                BodyEpisode.result["outcome"].astext.in_(("done", "partial")),
+            )
+            .order_by(BodyEpisode.occurred_at.desc(), BodyEpisode.id.desc())
+            .limit(1)
+        )
+        activity.simulation_action = None
+        activity.simulation_observed_at = None
+        if latest:
+            label = {
+                "eat": "进食", "drink": "喝水", "sleep": "入睡", "rest": "小休",
+                "practice": "练习", "voice": "用嗓", "prepare": "做准备", "notice": "留意感受",
+            }[latest.proposal["kind"]]
+            if latest.result["outcome"] == "partial":
+                label += "（进行了部分）"
+            activity.simulation_action = label
+            activity.simulation_observed_at = latest.occurred_at
+        if activity.state == "completed" and (activity.completion_evidence or "").startswith(
+            "kind=simulated_outcome;"
+        ):
+            activity.completion_evidence = (
+                encode_completion_evidence(
+                    EvidenceKind.simulated_outcome, f"模拟生活中已进行「{activity.simulation_action}」"
+                )
+                if latest
+                else encode_completion_evidence(EvidenceKind.clock_only, "原模拟结果已撤回")
+            )
+
     async def advance_simulation(
         self, segment_id: str, *, now: datetime, active: bool,
     ) -> str | None:
@@ -542,6 +585,15 @@ class ActivityService:
                 return "cancelled"
             if active and view.state == "running" and segment.start_at <= now < segment.end_at:
                 if view.started_at is not None and view.started_at < now and row.simulation_observed_at is None:
+                    from ling.infra.models import BodyEpisode
+
+                    # A blocked or retracted attempt cannot turn back into the planned action.
+                    if await self._session.scalar(
+                        select(BodyEpisode.id).where(
+                            BodyEpisode.activity_id == row.id, BodyEpisode.actor_id == self._actor_id,
+                        ).limit(1)
+                    ):
+                        return None
                     row.simulation_observed_at = now
                     row.simulation_action = segment.title
                     await self._session.flush()

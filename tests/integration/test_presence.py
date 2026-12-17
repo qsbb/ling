@@ -322,3 +322,21 @@ async def test_frequency_independent_settlement(logged_in: TestEnv, hours: int, 
     assert results[0] == results[1] == results[2]
     if hours == 8:
         assert (results[0].energy, results[0].satiety) == (58, 30)
+
+@pytest.mark.parametrize("minutes", [6, 18, 30, 42, 54])
+async def test_half_unit_does_not_depend_on_polling(logged_in, minutes):
+    from ling.infra.models import PresenceState
+
+    start = datetime(2026, 1, 1, tzinfo=UTC)
+    measurements = []
+    for step in (minutes, 1):
+        async with session_scope() as db:
+            actor = f"at-{step}-minutes"
+            db.add(PresenceState(actor_id=actor, energy=70, satiety=70, settled_at=start))
+            await db.flush()
+            presence = PresenceService(db, actor_id=actor)
+            for t in range(step, minutes + 1, step):
+                row = await presence.settle(now=start + timedelta(minutes=t))
+            measurements.append((row.energy,row.satiety,row.body["balance"],row.body["water"]))
+    assert measurements[0][1] == round(70-5*minutes/60)
+    assert measurements[0] == measurements[1]

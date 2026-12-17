@@ -310,7 +310,7 @@ async def test_flush_retry_after_seen_commit_resumes_instead_of_cancelling(
         resumed_calls.append(_ticket_resume)
         return {"accepted": True, "retry": False}
 
-    async def _fake_avail(_session, _actor_id):  # noqa: ANN001
+    async def _fake_avail(_session, _actor_id, *, now=None):  # noqa: ANN001
         return FREE
 
     async def _fake_flags(_app, _window_id):  # noqa: ANN001
@@ -551,7 +551,7 @@ async def test_flush_clears_stale_reply_to_when_latest_message_recalled(
         captured.append(_ticket_resume)
         return {"accepted": True, "retry": False}
 
-    async def _fake_avail(_session, _actor_id):  # noqa: ANN001
+    async def _fake_avail(_session, _actor_id, *, now=None):  # noqa: ANN001
         return FREE
 
     async def _fake_flags(_app, _window_id):  # noqa: ANN001

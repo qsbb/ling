@@ -4,6 +4,7 @@ from sqlalchemy import select
 
 from ling.domains.activity.service import ActivityService
 from ling.domains.memory.service import remember_completed_activity
+from ling.domains.presence.service import resting_now
 from ling.domains.work.service import artifact, digest, progress_view, record, update_progress
 from ling.infra.models import WorkAttempt, WorkEvent
 from ling.ports.tool_ids import CLOCK_NOW_TOOL_ID
@@ -23,7 +24,7 @@ async def experience(db, w, a, now, label, ev):
         item.activity_id,
         receipt_ref=a.id,
         at=now,
-        foreground=not a.package.get("domain"),
+        foreground=not a.package.get("domain") and not await resting_now(db, w.actor_id, now),
         last_operation=label,
     )
     await activity.transition(item.activity_id, "completed", completion_evidence=label, now=now)

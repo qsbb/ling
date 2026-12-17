@@ -21,17 +21,25 @@ from ling.kernel.private_practice import emergency_stopped
 TOPIC = "life.bedtime"
 
 
-async def offer_bedtime(db, actor, segment, now, *, attempt=0):
+async def offer_bedtime(db, actor, segment, now, *, attempt=0, after=0, busy=0):
     if now >= segment.end_at or attempt > 3:
         return
-    # One decision at entry. Only a requested postponement can create another.
-    key = "bed_" + work.digest([actor, segment.segment_id, attempt])[:48]
+    # Only an explicit interruption or requested postponement opens a new opportunity.
+    origin = [actor, segment.segment_id, attempt]
+    payload = {"segment": segment.segment_id, "attempt": attempt}
+    if after:
+        origin.append(after)
+        payload["after"] = after
+    if busy:
+        origin.extend(["busy", busy])
+        payload["busy"] = busy
+    key = "bed_" + work.digest(origin)[:48]
     await db.execute(
         insert(OutboxEvent)
         .values(
             id=key,
             topic=TOPIC,
-            payload={"segment": segment.segment_id, "attempt": attempt},
+            payload=payload,
             available_at=now,
         )
         .on_conflict_do_nothing(index_elements=[OutboxEvent.id])
@@ -148,12 +156,15 @@ async def perform(
         )
 
 
-async def bedtime(settings, router, *, segment, attempt=0, clock=utcnow):
+async def bedtime(settings, router, *, segment, attempt=0, after=0, busy=0, clock=utcnow):
     from ling.kernel.independent_activity import _decision, _initiative_taken
     from ling.kernel.work import boundaries
 
     actor = settings.actor_id
-    source = "bed:" + work.digest([actor, segment, attempt])[:48]
+    origin = [actor, segment, attempt]
+    if after:
+        origin.append(after)
+    source = "bed:" + work.digest(origin)[:48]
     now = clock()
     if router is None or emergency_stopped(settings):
         return
@@ -166,8 +177,22 @@ async def bedtime(settings, router, *, segment, attempt=0, clock=utcnow):
         cfg = await solitude.config(db, settings)
         focus = await boundaries.attention(db, actor, now)
         if not focus:
+            # A conversation in flight postpones an opportunity. Do not claim it
+            # as a choice to stay up. Retries never outlive this sleep anchor.
+            if not (await rest(db, actor, now)).occupied:
+                await offer_bedtime(
+                    db,
+                    actor,
+                    sleep,
+                    now + timedelta(minutes=1),
+                    attempt=attempt,
+                    after=after,
+                    busy=busy + 1,
+                )
             return
         baseline = await living(db, settings, cfg, now)
+        if after and baseline["generation"] != after:
+            return
     choice = await _decision(
         settings,
         router,
@@ -175,6 +200,7 @@ async def bedtime(settings, router, *, segment, attempt=0, clock=utcnow):
         "这里只能考虑 sleep、rest 或等待。" + OPTIONS,
         {
             "自己的模拟身体": baseline,
+            "刚才的休息已中断": bool(after),
             "时段剩余分钟": int((sleep.end_at - now).total_seconds() / 60),
         },
         profile="life.action",
@@ -183,8 +209,24 @@ async def bedtime(settings, router, *, segment, attempt=0, clock=utcnow):
         minutes = choice.get("minutes", 15)
         if type(minutes) is int and 1 <= minutes <= 480:
             async with session_scope() as db:
+                await work.serialize(db, "initiative:" + source)
+                if (
+                    await _initiative_taken(db, actor, source)
+                    or await boundaries.attention(db, actor, clock()) != focus
+                ):
+                    return
+                db.add(
+                    IdempotencyKey(
+                        id=new_id("idem"), scope="life.initiative", key=work.digest([actor, source])
+                    )
+                )
                 await offer_bedtime(
-                    db, actor, sleep, now + timedelta(minutes=minutes), attempt=attempt + 1
+                    db,
+                    actor,
+                    sleep,
+                    now + timedelta(minutes=minutes),
+                    attempt=attempt + 1,
+                    after=after,
                 )
         return
     await perform(

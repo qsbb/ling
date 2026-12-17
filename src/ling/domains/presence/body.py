@@ -8,6 +8,7 @@ from datetime import datetime, timedelta
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from ling.domains.activity.service import ActivityService
 from ling.domains.presence.clock import adjust, interval, project
 from ling.domains.presence.outcomes import BodyProfile, Proposal, Result
 from ling.domains.presence.service import MEAL_SATIETY_GAIN, PresenceService
@@ -58,6 +59,7 @@ def _record(event: BodyEpisode, now: datetime) -> dict:
         "at": event.occurred_at.isoformat(),
         "kind": p["kind"],
         "movement": p["movement"],
+        "meal": p["meal"] if p["kind"] == "eat" else None,
         "region": p["region"],
         "method": p["method"],
         "outcome": r["outcome"],
@@ -74,6 +76,14 @@ def _record(event: BodyEpisode, now: datetime) -> dict:
             current=now < datetime.fromisoformat(r["valid_until"]),
         )
     return result
+
+
+def _profile(data: dict, persona: str) -> BodyProfile:
+    profile = BodyProfile.model_validate(data.get("profile", {}))
+    if data.get("profile_owner") != persona:
+        # The same actor can change persona. Never give a new persona the former author's notes.
+        profile = profile.model_copy(update={"traits": ""})
+    return profile
 
 
 class Body:
@@ -100,7 +110,7 @@ class Body:
         row = await self.db.get(PresenceState, self.actor, populate_existing=True)
         current = project(row, now, self.policy) if row else None
         data = current.body if current else {}
-        profile = BodyProfile.model_validate(data.get("profile", {}))
+        profile = _profile(data, self.persona)
         mode = interval(data, now)
         state = dict(
             mode=mode,
@@ -129,7 +139,14 @@ class Body:
                     item["remaining"] = None
                 if not related and not item.get("remaining"):
                     continue
-                if p["kind"] == "voice" and not profile.voice:
+                if (
+                    p["kind"] == "voice"
+                    and not profile.voice
+                    or p["kind"] == "eat"
+                    and not profile.food
+                    or p["kind"] == "drink"
+                    and not profile.water
+                ):
                     continue
             events.append(item)
             if len(events) >= (40 if owner else 6):
@@ -153,7 +170,7 @@ class Body:
         row = await self.presence.settle(now=now)
         if generation != row.body.get("generation", 0):
             return False
-        _advance(row, profile=profile.model_dump())
+        _advance(row, profile=profile.model_dump(), profile_owner=self.persona)
         await self.db.flush()
         return True
 
@@ -179,7 +196,9 @@ class Body:
                 self._events(now).where(BodyEpisode.result["noticed_by"].astext == event.id)
             ):
                 related.result = {**related.result, "noticed_at": None, "noticed_by": None}
-            if event.proposal.get("resume"):
+            # Only a successful intake changed the original portion. A blocked
+            # or unknown attempt may name any ID and must not touch its balance.
+            if event.result.get("gain") and event.proposal.get("resume"):
                 original = await self.db.get(BodyEpisode, event.proposal["resume"])
                 if original and original.actor_id == self.actor and original.invalidated_at is None:
                     original.result = {
@@ -188,6 +207,11 @@ class Body:
                     }
             if event.result.get("gain"):
                 await self._replay_portions(row, event, now)
+            if event.activity_id:
+                await self.db.flush()
+                await ActivityService(self.db, actor_id=self.actor).refresh_simulation(
+                    event.activity_id
+                )
         _advance(row)
         await self.db.flush()
         return True
@@ -274,8 +298,11 @@ class Body:
             or not segment.start_at <= now < segment.end_at
         ):
             return None
+        activity = None
         if activity_id:
-            activity = await self.db.get(ActivityRow, activity_id, populate_existing=True)
+            activity = await self.db.get(
+                ActivityRow, activity_id, populate_existing=True, with_for_update=True
+            )
             if (
                 not activity
                 or activity.actor_id != self.actor
@@ -289,7 +316,7 @@ class Body:
         elif segment.anchor_kind != "sleep" or proposal.kind not in {"sleep", "rest"}:
             return None
         kind = proposal.kind
-        profile = BodyProfile.model_validate(row.body.get("profile", {}))
+        profile = _profile(row.body, self.persona)
         outcome = result.outcome
         if (
             result.subject != "self"
@@ -343,6 +370,9 @@ class Body:
         )
         self.db.add(event)
         await self.db.flush()
+        if activity:
+            await ActivityService(self.db, actor_id=self.actor).refresh_simulation(activity.id)
+            await self.db.flush()
         return event
 
     async def _consume(self, row, key, proposal, result, now, facts) -> bool:

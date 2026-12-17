@@ -54,6 +54,14 @@ def _energy(level: float, rising: bool, hours: float, policy: LifePolicy) -> tup
     return 100 - (elapsed - (100 - floor) / up) * down, False
 
 
+def _carry(value: float) -> float:
+    # One unit is an hour of a rate of one. Use thousandths of a microsecond
+    # as the grid so a minute at 5 units/hour does not lose 1/3 nanounit
+    # per settlement. Normalized values stay below the exact integer limit.
+    scale = 3600 * 1_000_000 * 1000
+    return round(min(100, max(0, value)) * scale) / scale
+
+
 def project(
     row: PresenceState, now: datetime, policy: LifePolicy, *, asleep: bool = False
 ) -> Projection:
@@ -93,9 +101,9 @@ def project(
             SATIETY_DECAY_PER_HOUR_AWAKE * (hours - sleep) + SATIETY_DECAY_PER_HOUR_ASLEEP * sleep
         )
     if needs.get("water", True):
-        body["water"] = round(max(0, body.get("water", 70) - 4 * (hours - sleep) - 2 * sleep), 9)
+        body["water"] = _carry(body.get("water", 70) - 4 * (hours - sleep) - 2 * sleep)
     values = {"energy": energy, "social_load": load, "satiety": food}
-    body["balance"] = {k: round(min(100, max(0, v)), 9) for k, v in values.items()}
+    body["balance"] = {k: _carry(v) for k, v in values.items()}
     body["recovering"] = rising
     return Projection(**{k: round(v) for k, v in body["balance"].items()}, body=body)
 
@@ -107,6 +115,6 @@ def adjust(row: PresenceState, name: str, gain: float) -> None:
     raw = balances.get(name, old)
     if round(raw) != old:
         raw = old
-    balances[name] = min(100, max(0, raw + gain))
+    balances[name] = _carry(raw + gain)
     setattr(row, name, round(balances[name]))
     row.body = {**body, "balance": balances}

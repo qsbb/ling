@@ -120,6 +120,12 @@ ALLOWED: dict[tuple[str, str], str] = {
     ("work/observations.py", "ling.domains.activity.service"): (
         "一次真实读写回执经活动服务记录独立活动与前景，不由事项写活动表。"
     ),
+    ("presence/body.py", "ling.domains.activity.service"): (
+        "通过活动域重建模拟动作的脱敏摘要，活动记录仍由活动域独占写入。"
+    ),
+    ("work/observations.py", "ling.domains.presence.service"): (
+        "旧作业回执仍可保存，休息中的本人不因此切换前景。"
+    ),
     ("work/observations.py", "ling.domains.memory.service"): (
         "活动完成后仅传角色和活动标识，经历由记忆服务按证据及来源重新核实和去重。"
     ),

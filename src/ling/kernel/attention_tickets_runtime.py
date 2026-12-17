@@ -212,7 +212,7 @@ async def _flush(app, claim: ClaimedTicket, *, now: datetime | None = None) -> s
         first_at = _utc(row.first_at)
         wait_reason = str(row.wait_reason or "")
         waited_kind = saved_ordinary_kind(row.busy_kind)
-        availability = await _current_availability(session, actor_id)
+        availability = await _current_availability(session, actor_id, now=moment)
 
     reply_when_available, rest_may_skip, delay_source, rest_source = await _dialogue_flags(app, window_id)
     if (
