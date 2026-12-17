@@ -15,7 +15,7 @@ from ling.domains.agenda.timeline import resolve_plan_timezone
 from ling.domains.work import jobs, plan, service
 from ling.domains.work.contracts import Command, Options, Request, Strict
 from ling.domains.work.observations import observed_drafts
-from ling.infra.models import WorkEvent, WorkPolicy, WorkRow, WorkRunnerProbe, utcnow
+from ling.infra.models import Window, WorkEvent, WorkPolicy, WorkRow, WorkRunnerProbe, utcnow
 from ling.kernel.work import boundaries, calls, children, domain_tools, external, probes
 
 
@@ -99,6 +99,20 @@ async def listing(db: DbSession, auth: OwnerAuth, settings: SettingsDep):
     ]
 
 
+def window_view(window):
+    return {
+        "window_id": window.id,
+        "title": window.display_name_override or window.title,
+        "channel": window.channel,
+    }
+
+
+@router.get("/work-windows")
+async def windows(db: DbSession, auth: OwnerAuth, settings: SettingsDep):
+    choices = await service.private_choices(db, settings.actor_id, auth.user.subject_id)
+    return [window_view(win) for win in choices]
+
+
 @router.get("/work-sources")
 async def sources(db: DbSession, auth: OwnerAuth, settings: SettingsDep):
     _, options = await service.policy(db, settings.actor_id)
@@ -138,9 +152,11 @@ async def start(
 @router.get("/work/{wid}")
 async def detail(wid: str, db: DbSession, auth: OwnerAuth, settings: SettingsDep):
     w = await access(db, auth, settings, wid)
+    audience = window_view(await db.get(Window, w.window_id)) if w.window_id else None
     if not await service.sources_current(db, w):
         return dict(
             **await summary(db, w, stale=True),
+            audience=audience,
             requirements="",
             plan=[],
             step_results=[],
@@ -151,6 +167,7 @@ async def detail(wid: str, db: DbSession, auth: OwnerAuth, settings: SettingsDep
     ev = await service.artifact(db, w, item["latest"])
     return dict(
         **item,
+        audience=audience,
         job_result=await jobs.inspect(db, w),
         job_check=await jobs.check(db, w, ev),
         checks=w.source.get("checks", []),

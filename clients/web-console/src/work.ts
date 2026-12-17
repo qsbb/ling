@@ -1,6 +1,12 @@
 import { request } from './api';
 
+export interface WorkWindow {
+  window_id: string;
+  title: string;
+  channel: string;
+}
 export interface Item {
+  audience?: WorkWindow | null;
   id: string;
   version: number;
   revision: number;
@@ -108,6 +114,7 @@ function body(data: unknown, key = requestKey()): RequestInit {
 }
 const item = (id: string) => root + '/' + encodeURIComponent(id);
 export const work = {
+  windows: () => request<WorkWindow[]>('/v1/work-windows'),
   sources: () => request<LinkedJob[]>('/v1/work-sources'),
   list: () => request<Item[]>(root),
   detail: (id: string) => request<Detail>(item(id)),

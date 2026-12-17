@@ -87,8 +87,7 @@ def route(window):
     )
 
 
-async def private(db, actor, subject, wid):
-    win = await db.get(Window, wid, populate_existing=True)
+async def _owned_private(db, actor, subject, win):
     if (
         not win
         or win.actor_id != actor
@@ -108,10 +107,33 @@ async def private(db, actor, subject, wid):
             or not await IdentityService(db).owns_private_window(win, subject)
         ):
             return None
-    privacy = await AwarenessService(db).policy(subject)
-    if privacy.mode == IsolationMode.sealed:
-        return None
     return win
+
+
+async def private(db, actor, subject, wid):
+    win = await db.get(Window, wid, populate_existing=True)
+    if not await _owned_private(db, actor, subject, win):
+        return None
+    privacy = await AwarenessService(db).policy(subject)
+    return None if privacy.mode == IsolationMode.sealed else win
+
+
+async def private_choices(db, actor, subject):
+    """Offer only original conversations that a newly registered request can use."""
+    if (await AwarenessService(db).policy(subject)).mode == IsolationMode.sealed:
+        return []
+    rows = await db.scalars(
+        select(Window)
+        .where(
+            Window.actor_id == actor,
+            Window.subject_id == subject,
+            Window.archived.is_(False),
+            Window.recovery_owner_subject_id.is_(None),
+            Window.visibility.in_(["subject_private", "window_private"]),
+        )
+        .order_by(Window.updated_at.desc(), Window.id)
+    )
+    return [win for win in rows if await _owned_private(db, actor, subject, win)]
 
 
 async def origin_current(db, w):

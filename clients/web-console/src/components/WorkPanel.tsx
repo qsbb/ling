@@ -2,8 +2,8 @@ import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react'
 import { api } from '../api';
 import { explainError } from '../errors';
 import { formatSessionTime } from '../format';
-import type { GoalRecord, SessionRecord } from '../types';
-import { requestKey, work, type Assignment, type Detail, type TextCheck, type Item, type WorkEvent, type LinkedJob } from '../work';
+import type { GoalRecord } from '../types';
+import { requestKey, work, type Assignment, type Detail, type TextCheck, type Item, type WorkEvent, type LinkedJob, type WorkWindow } from '../work';
 import '../work.css';
 
 const labels: Record<string, string> = {
@@ -60,20 +60,28 @@ function CheckFields({ checks = [] }: { checks?: TextCheck[] }) {
   </details>;
 }
 
+function windowTitle(w: WorkWindow) {
+  return [w.title, w.channel === 'web' ? 'Web' : w.channel, w.window_id.slice(-6)].join(' · ');
+}
+
 function NewWork({ done }: { done: () => void }) {
-  const [sessions, setSessions] = useState<SessionRecord[]>([]);
+  const [sessions, setSessions] = useState<WorkWindow[]>([]);
+  const [failedWindows, setFailedWindows] = useState(false);
   const [goals, setGoals] = useState<GoalRecord[]>([]);
   const [jobs, setJobs] = useState<LinkedJob[]>([]);
   const [source, setSource] = useState('');
   const linked = jobs.find(j => j.ref === source);
-  const original = sessions.find(s => (s.window_id || s.session_id) === linked?.window_id);
+  const original = sessions.find(s => s.window_id === linked?.window_id);
   const [delivery, setDelivery] = useState('none');
   const [repeat, setRepeat] = useState('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const previous = useRef({ fingerprint: '', key: '' });
   useEffect(() => {
-    api.listSessions({ ensureDefault: false }).then(setSessions).catch(() => setSessions([]));
+    work.windows().then(rows => {
+      if (Array.isArray(rows)) setSessions(rows);
+      else setFailedWindows(true);
+    }).catch(() => setFailedWindows(true));
     api.goals().then(data => setGoals(data.goals)).catch(() => setGoals([]));
     work.sources().then(rows => setJobs(rows)).catch(() => setJobs([]));
   }, []);
@@ -110,7 +118,7 @@ function NewWork({ done }: { done: () => void }) {
     {linked?.ref === 'notepad:paired'
       ? <small>每次写入前都要核对电脑和最新稿件。记事本最多写入 2000 字符。</small>
       : linked?.ref.startsWith('video:')
-        ? <small>{original?.display_name || original?.title || '原私聊'} · 读取前需核对本次视频和模型。</small>
+        ? <small>{original ? windowTitle(original) : '原私聊'} · 读取前需核对本次视频和模型。</small>
         : linked && <small>等原作业结束后继续。{linked.window_id ? '视频描述仅用于原私聊。' : '仅读取桌面执行状态。'}</small>}
     {linked && <JobRequirement key={linked.ref} kind={linked.ref.slice(0, linked.ref.indexOf(':'))} />}
     {goals.length > 0 && <label>关联方向<select name="goal">
@@ -131,12 +139,14 @@ function NewWork({ done }: { done: () => void }) {
       </select></label>
     </div>
     {repeat && delivery !== 'none' && <small>将授权按此周期发送到原私聊。可单独取消本期通知，或更改整个系列的约定。</small>}
-    {delivery !== 'none' && linked?.window_id && <p>授权发送到视频所在的原私聊</p>}
-    {delivery !== 'none' && !linked?.window_id && <label>授权发送到<select name="window" required defaultValue="">
-      <option value="" disabled>选择本人私聊</option>
-      {sessions.filter(s => !s.archived && !s.receive_only && !s.contact_unavailable && !s.title.includes(':group:')).map(s =>
-        <option key={s.session_id} value={s.window_id || s.session_id}>{s.display_name || s.title} · {s.channel || 'Web'}</option>)}
-    </select></label>}
+    {delivery !== 'none' && linked?.window_id && <p>授权发送到视频所在的原私聊 · {original ? windowTitle(original) : linked.window_id.slice(-6)}</p>}
+    {!linked?.window_id && <label>{delivery === 'none' ? '关联私聊' : '授权发送到'}
+      <select key={delivery === 'none' ? 'origin' : 'destination'} name="window" required={delivery !== 'none'} defaultValue="">
+        <option value="">{delivery === 'none' ? '不关联' : '选择本人私聊'}</option>
+        {sessions.map(s => <option key={s.window_id} value={s.window_id}>{windowTitle(s)}</option>)}
+      </select>
+    </label>}
+    {!linked?.window_id && failedWindows && <small role="alert">未能读取可用私聊，请重新打开表单。</small>}
     {error && <p role="alert">{error}</p>}
     <button className={button} disabled={busy}>登记事项</button>
   </form>;
@@ -269,6 +279,7 @@ function Delivery({ item, act }: { item: Item; act: Command }) {
   if (state === 'none' && !change) return null;
   return <div className="work-branch">
     <strong>{deliveryNames[mode]}{state !== 'none' && ' · ' + label(state)}</strong>
+    {item.audience && <div><small>原私聊 · {windowTitle(item.audience)}</small></div>}
     {series && item.series_authorized && <small> · 系列已授权</small>}
     <div className="work-actions">
       {grant && <>
@@ -463,7 +474,7 @@ function Progress({ item, reload }: { item: Item; reload: () => void }) {
         {detail.job_check && <JobRequirement key={item.version} {...detail.job_check} />}
         <button className={button} disabled={!revisionText.trim()}>更新要求{date && '及截止时间'}</button>
       </form>}
-      <Delivery key={item.delivery.mode} item={item} act={act} />
+      <Delivery key={item.delivery.mode} item={detail} act={act} />
       {detail.attempts.filter(a => !['self','delivery'].includes(a.runner)).map(a => a.runner === 'tool'
         ? <ToolCall key={a.id} a={a} act={act} />
         : <Branch key={a.id} a={a} act={act} step={detail.plan.find(node => node.name === a.step)?.task} />)}

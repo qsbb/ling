@@ -1941,3 +1941,60 @@ for (const width of [375, 1440]) {
     ]);
   }, TIMEOUT);
 }
+
+for (const width of [375, 1440]) {
+  it(`只保存作品时可选择本人私聊，发送前要重新选择目标 · ${width}`, async ctx => {
+    if (skip(ctx)) return;
+    const page = await openRoute('/world', { width, height: 880 }, 'life-presence');
+    page.setDefaultTimeout(4500);
+    const original = { window_id: 'window-000011', title: '航线:group:手记', channel: 'web' };
+    const incoming: Array<Record<string, unknown>> = [];
+    const item = { id: 'w9', version: 1, revision: 1, source: 'owner', objective: '私人草稿',
+      state: 'ready', delivery: { mode: 'none', state: 'none' }, can_deliver: true, budget: 32, spent: 0 };
+    await page.route('**/v1/work**', async route => {
+      const req = route.request();
+      const path = new URL(req.url()).pathname;
+      if (path === '/v1/work-windows') return route.fulfill(json([original]));
+      if (path === '/v1/work-sources') return route.fulfill(json([
+        { ref: 'video:sample', window_id: original.window_id, at: NOW, state: 'available' },
+      ]));
+      if (req.method() === 'POST') {
+        incoming.push(req.postDataJSON());
+        return route.fulfill(json(item, 202));
+      }
+      if (path === '/v1/work') return route.fulfill(json(incoming.length ? [item] : []));
+      if (path.endsWith('/events')) return route.fulfill(json([]));
+      return route.fulfill(json({ ...item, audience: original, requirements: '', plan: [], attempts: [] }));
+    });
+    await page.getByText('持续事项', { exact: true }).click();
+    const panel = page.locator('.work-panel');
+    await panel.getByRole('button', { name: '新建事项' }).click();
+    await panel.getByLabel('想交给她的事').fill(item.objective);
+    const origin = panel.getByLabel('关联私聊');
+    await origin.waitFor();
+    expect(await origin.inputValue()).toBe('');
+    await origin.selectOption(original.window_id);
+    expect(await origin.locator('option').count()).toBe(2);
+    expect(await origin.innerText()).toContain(original.title);
+    const mode = panel.getByRole('combobox', { name: '交付', exact: true });
+    await mode.selectOption('deliver');
+    const destination = panel.getByLabel('授权发送到');
+    expect(await destination.inputValue()).toBe('');
+    expect(await destination.evaluate(s => (s as HTMLSelectElement).required)).toBe(true);
+    await destination.selectOption(original.window_id);
+    await mode.selectOption('none');
+    expect(await origin.inputValue()).toBe('');
+    await panel.getByLabel('关联作业').selectOption('video:sample');
+    expect(await origin.count()).toBe(0);
+    await panel.getByText(/航线:group:手记.*读取前/).waitFor();
+    await panel.getByLabel('关联作业').selectOption('');
+    await origin.selectOption(original.window_id);
+    expect(await panel.evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
+    await panel.getByRole('button', { name: '登记事项' }).click();
+    await panel.getByRole('button', { name: /私人草稿/ }).click();
+    await panel.getByText(/原私聊 · 航线:group:手记/).waitFor();
+    expect(incoming).toHaveLength(1);
+    expect(incoming[0]).toMatchObject({ window_id: original.window_id, delivery: 'none', job: null });
+    expect(await panel.getByRole('button', { name: /授权交付|授权通知/ }).count()).toBe(0);
+  }, TIMEOUT);
+}
