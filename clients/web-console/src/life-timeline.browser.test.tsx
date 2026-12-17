@@ -1012,7 +1012,7 @@ for (const width of [375, 1440]) {
     await page.getByText('持续事项', { exact: true }).click();
     await page.getByRole('button', { name: '新建事项' }).click();
     await page.getByLabel('想交给她的事').fill(item.objective);
-    await page.getByLabel('接续已有作业').selectOption('media:sample');
+    await page.getByLabel('关联作业').selectOption('media:sample');
     await page.getByRole('button', { name: '登记事项' }).click();
     await page.getByRole('button', { name: /夜班电车的故事/ }).click();
     expect(key.length).toBeGreaterThan(10);
@@ -1037,7 +1037,7 @@ it('通用能力页区分未绑定和可探测的助手，保存时带原设置�
     if (req.url().endsWith('/probe')) return route.fulfill(json({ available: true, handshake: true, version: 'example' }));
     if (req.method() === 'PUT') {
       saved = req.url().endsWith('?expected=3') && req.postDataJSON().internal === true &&
-        req.postDataJSON().runners.join() === 'pi' && req.postDataJSON().background_tools?.join() === 'http';
+        req.postDataJSON().runners.join() === 'pi' && req.postDataJSON().background_tools?.join() === 'http,desktop';
       return route.fulfill(json({ revision: 4, options: req.postDataJSON() }));
     }
     return route.fulfill(json({ revision: 3, options: { enabled: true, internal: false, runners: [], budget: 32 },
@@ -1051,6 +1051,7 @@ it('通用能力页区分未绑定和可探测的助手，保存时带原设置�
   await page.getByText('允许申请调用外部工具').click();
   expect(await page.locator('.work-settings').getByLabel('MCP 工具').isChecked()).toBe(false);
   await page.locator('.work-settings').getByLabel('HTTP 插件').check();
+  await page.locator('.work-settings').getByLabel('记事本写入').check();
   await page.getByLabel('Pi Coding Agent').check();
   await page.locator('.work-settings').getByRole('button', { name: '保存设置' }).click();
   await page.getByText('设置已保存').waitFor();
@@ -1275,3 +1276,48 @@ for (const valid of [true, false]) {
     expect(confirmed).toBe(valid ? 'approve_tool' : 'stop_tool');
   }, TIMEOUT);
 }
+
+it('持续事项选定配对电脑后必须可见原稿和设备，接收队列并不等于验证', async ctx => {
+  if (skip(ctx)) return;
+  const page = await openRoute('/world', { width: 375, height: 840 }, 'life-presence');
+  page.setDefaultTimeout(4000);
+  let created = false;
+  let allowed = false;
+  const sample = '只在配对电脑上\n写一份夜车短文。';
+  await page.route('**/v1/work**', async route => {
+    const req = route.request();
+    const path = new URL(req.url()).pathname;
+    if (path === '/v1/work-sources') return route.fulfill(json([{ ref: 'notepad:paired', name: '演示电脑', state: 'available', at: NOW }]));
+    const item = { id: 'note', version: allowed ? 12 : 11, revision: 1, objective: '手写草稿',
+      state: 'tool', delivery: { mode: 'none', state: 'none' }, budget: 12, spent: 4 };
+    if (path === '/v1/work' && req.method() === 'POST') {
+      created = req.postDataJSON().job === 'notepad:paired' && !req.postDataJSON().window_id;
+      return route.fulfill(json(item, 202));
+    }
+    if (path === '/v1/work') return route.fulfill(json(created ? [item] : []));
+    if (path.endsWith('/events')) return route.fulfill(json([]));
+    if (path.endsWith('/commands')) {
+      const data = req.postDataJSON();
+      allowed = data.action === 'approve_tool' && data.target === 'desk' && data.expected === 11;
+      return route.fulfill(json(item));
+    }
+    return route.fulfill(json({ ...item, requirements: '', plan: [], attempts: [{
+      id: 'desk', runner: 'tool', tool: 'desktop.write', receipt: {}, state: allowed ? 'waiting_job' : 'approval', expires_at: NOW,
+      tool_proposal: allowed ? null : { name: '写入记事本', kind: 'desktop', args: { text: sample }, destination: '演示电脑' },
+    }] }));
+  });
+  await page.getByText('持续事项', { exact: true }).click();
+  const panel = page.locator('.work-panel');
+  await panel.getByRole('button', { name: '新建事项' }).click();
+  await panel.getByLabel('想交给她的事').fill('手写草稿');
+  await panel.getByLabel('关联作业').selectOption({ label: '写入记事本 · 演示电脑' });
+  expect(await panel.getByLabel('周期').isDisabled()).toBe(true);
+  await panel.getByRole('button', { name: '登记事项' }).click();
+  await panel.getByRole('button', { name: /手写草稿/ }).click();
+  await panel.getByText(/演示电脑/).waitFor();
+  expect(await panel.locator('pre').textContent()).toEqual(sample);
+  await panel.getByRole('button', { name: '允许本次写入' }).click();
+  await panel.getByText(/写入记事本 · 等待作业回执/).waitFor();
+  expect(await panel.getByText(/已核验写入/).count()).toBe(0);
+  expect(allowed).toBe(true);
+}, TIMEOUT);

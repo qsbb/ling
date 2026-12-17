@@ -3,6 +3,7 @@ import { explainError } from '../errors';
 import { work, type Runners } from '../work';
 import '../work.css';
 
+const toolLabels = { http: 'HTTP 插件', mcp: 'MCP 工具', desktop: '记事本写入' };
 const runners = ['codex', 'dsh', 'pi'] as const;
 const titles = { codex: 'Codex', dsh: 'DeepSeek Harness', pi: 'Pi Coding Agent' };
 
@@ -44,13 +45,13 @@ function Settings() {
     <details open={enabledTools.length > 0 || undefined}>
       <summary>允许申请调用外部工具</summary>
       <div className="work-actions">
-        {(['http', 'mcp'] as const).map(kind => <label key={kind}>
+        {(['http', 'mcp', 'desktop'] as const).map(kind => <label key={kind}>
           <input type="checkbox" checked={enabledTools.includes(kind)} onChange={e => update({
             background_tools: e.target.checked ? [...enabledTools, kind] : enabledTools.filter(k => k !== kind),
-          })} />{kind === 'http' ? 'HTTP 插件' : 'MCP 工具'}
+          })} />{toolLabels[kind]}
         </label>)}
       </div>
-      <small>仅限本人私聊已启用的工具。每次调用都要先在事项中核对参数。</small>
+      <small>插件和 MCP 仅限本人私聊。写入只限已配对的电脑。每次调用都需在事项中核对。</small>
     </details>
     <label><input type="checkbox" checked={options.internal} onChange={e => update({ internal: e.target.checked })} />允许内部助手</label>
     {runners.map(name => {

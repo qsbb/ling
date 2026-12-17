@@ -609,6 +609,8 @@ export function TaskRow({
         <span className="desktop-task__meta">
           {task.source === 'life' ? (
             <span className="desktop-tag" data-testid="desktop-task-source-life">来自授权</span>
+          ) : task.source === 'work' ? (
+            <span className="desktop-tag" data-testid="desktop-task-source-work">持续事项</span>
           ) : null}
           <span title={task.created_at}>{clockOf(task.created_at)}</span>
           {task.reason ? <code className="desktop-task__reason">{task.reason}</code> : null}

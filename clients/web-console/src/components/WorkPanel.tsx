@@ -11,6 +11,7 @@ const labels: Record<string, string> = {
   read_tool: '重读工具回执', approve_tool: '允许本次调用', tool_dispatch: '开始外部调用',
   tool_result: '记录工具结果', tool_late: '工具结果已过时', stop_tool: '停止调用', denied: '未获许可',
   plan_recovered: '找回保留稿', timeout: '调用超时',
+  waiting_job: '等待作业回执', job_queued: '作业已排队',
   wait_job: '等待原作业', job_receipt: '取得作业结果', restore_review: '备份恢复后待核对', succeeded: '已成功', running: '进行中',
   ready: '待继续', thinking: '正在考虑', completed: '已完成', paused: '已暂停', cancelled: '已停止',
   receipt: '等待交付核实', negotiation: '需要协商', review: '需要复核', expired: '已过期', children: '等待助手',
@@ -86,11 +87,15 @@ function NewWork({ done }: { done: () => void }) {
     <label>完成要求<textarea name="requirements" maxLength={3000} rows={2} /></label>
     <CheckFields />
     <label>可用资料<textarea name="material" maxLength={16000} rows={3} /></label>
-    {jobs.length > 0 && <label>接续已有作业<select value={source} onChange={e => { setSource(e.target.value); setRepeat(''); }}>
+    {jobs.length > 0 && <label>关联作业<select value={source} onChange={e => { setSource(e.target.value); setRepeat(''); }}>
       <option value="">不关联</option>
-      {jobs.map(j => <option key={j.ref} value={j.ref}>{j.window_id ? '视频读取' : '桌面写入'} · {formatSessionTime(j.at)} · {label(j.state)} · {j.ref.slice(-6)}</option>)}
+      {jobs.map(j => j.ref === 'notepad:paired'
+        ? <option key={j.ref} value={j.ref}>写入记事本 · {j.name}</option>
+        : <option key={j.ref} value={j.ref}>{j.window_id ? '视频读取' : '桌面写入'} · {formatSessionTime(j.at)} · {label(j.state)} · {j.ref.slice(-6)}</option>)}
     </select></label>}
-    {linked && <small>等原作业结束后继续。{linked.window_id ? '视频描述仅用于原私聊。' : '仅读取桌面执行状态。'}</small>}
+    {linked?.ref === 'notepad:paired'
+      ? <small>每次写入前都要核对电脑和最新稿件。记事本最多写入 2000 字符。</small>
+      : linked && <small>等原作业结束后继续。{linked.window_id ? '视频描述仅用于原私聊。' : '仅读取桌面执行状态。'}</small>}
     {goals.length > 0 && <label>关联方向<select name="goal">
       <option value="">不关联</option>{goals.filter(g => g.state === 'active').map(g =>
         <option key={g.goal_id} value={g.goal_id}>{g.title}</option>)}
@@ -122,32 +127,34 @@ function NewWork({ done }: { done: () => void }) {
 
 type Command = (action: string, data?: object) => void;
 
-const toolNames: Record<string, string> = { 'work.inspect': '核对稿件', 'clock.now': '查阅时间' };
+const toolNames: Record<string, string> = { 'desktop.write': '写入记事本', 'work.inspect': '核对稿件', 'clock.now': '查阅时间' };
 
 function ToolCall({ a, act }: { a: Assignment; act: Command }) {
   const proposal = a.tool_proposal;
+  const desktop = a.tool === 'desktop.write';
   const name = proposal?.name ?? (a.tool ? toolNames[a.tool] ?? a.tool : '工具调用');
   return <div className="work-branch">
     <strong>{name} · {label(a.state)}</strong>
     {a.state === 'approval' && <>
       {proposal ? <>
-        <p>{proposal.kind.toUpperCase()} · {proposal.destination}</p>
-        <pre>{JSON.stringify(proposal.args, null, 2)}</pre>
-        <small>仅允许将这些参数发送一次，外部服务可能计费。有效至 {formatSessionTime(a.expires_at)}</small>
+        <p>{desktop ? '配对电脑' : proposal.kind.toUpperCase()} · {proposal.destination}</p>
+        <pre>{desktop ? String(proposal.args.text) : JSON.stringify(proposal.args, null, 2)}</pre>
+        <small>{desktop ? '将在电脑上打开记事本并写入上方原文。' : '仅允许将这些参数发送一次，外部服务可能计费。'}有效至 {formatSessionTime(a.expires_at)}</small>
       </> : <p>调用条件已变化，请拒绝后重新核对。</p>}
       <div className="work-actions">
-        {proposal && <button className={button} onClick={() => act('approve_tool', { target: a.id })}>允许本次调用</button>}
+        {proposal && <button className={button} onClick={() => act('approve_tool', { target: a.id })}>{desktop ? '允许本次写入' : '允许本次调用'}</button>}
         <button className={button} onClick={() => act('stop_tool', { target: a.id })}>拒绝调用</button>
       </div>
     </>}
     {a.state === 'unknown' && <p>未能核实这次调用，系统不会自动重发。</p>}
+    {desktop && a.receipt.verified && <small>已核验写入</small>}
     {a.receipt.data && <details>
       <summary>查看工具结果</summary>
       {a.receipt.truncated && <small>仅显示部分结果</small>}
       <pre>{a.receipt.data}</pre>
       {a.receipt.observed_at && <small>{formatSessionTime(a.receipt.observed_at)}</small>}
     </details>}
-    {['prepared', 'active'].includes(a.state) &&
+    {['prepared', 'active', 'waiting_job'].includes(a.state) &&
       <button className={button} onClick={() => act('stop_tool', { target: a.id })}>停止调用</button>}
   </div>;
 }

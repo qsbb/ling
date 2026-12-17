@@ -42,7 +42,7 @@ export interface DesktopTask {
   created_at: string;
   started_at: string | null;
   finished_at: string | null;
-  source: 'manual' | 'life';
+  source: 'manual' | 'life' | 'work';
   source_segment_id: string | null;
 }
 

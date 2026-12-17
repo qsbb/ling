@@ -225,6 +225,12 @@ describe('任务块：状态、原因、步进与结果', () => {
     const manual = renderToStaticMarkup(
       h(TaskRow, { task: task({ state: 'succeeded', step: 'verified' }) }),
     );
+    const work = renderToStaticMarkup(
+      h(TaskRow, { task: task({ state: 'succeeded', step: 'verified', source: 'work' }) }),
+    );
+    expect(work).toContain('持续事项');
+    expect(work).not.toContain('来自授权');
+    expect(manual).not.toContain('持续事项');
     expect(life).toContain('来自授权');
     expect(manual).not.toContain('来自授权');
   });
