@@ -10,15 +10,31 @@ from sqlalchemy import select
 
 from ling import worker
 from ling.domains.activity.service import ActivityService
+from ling.domains.agenda.timeline import plan_day_for, plan_day_window
 from ling.domains.desktop import local_workshop
 from ling.infra.db import session_scope
-from ling.infra.models import IdempotencyKey, IntentRow, Message, OutboxEvent, RelationshipEvent
+from ling.infra.models import (
+    DayPlanRow,
+    IdempotencyKey,
+    IntentRow,
+    Message,
+    OutboxEvent,
+    RelationshipEvent,
+    ScheduleSegmentRow,
+)
 from ling.infra.solitude import SolitudeReflection
 from ling.kernel import independent_activity, solitude
 from ling.models.router import StreamOutcome
 from ling.ports.model import ModelChunk
 from tests.integration.test_life_model_routing import publish, target
-from tests.integration.test_life_timeline import _insert_plan, _insert_segment
+from tests.integration.test_life_timeline import (
+    DAY,
+    NEXT_DAY,
+    TZ,
+    _at,
+    _insert_plan,
+    _insert_segment,
+)
 
 pytestmark = pytest.mark.w0_web
 START = datetime(2026, 12, 1, 6, tzinfo=UTC)
@@ -27,9 +43,12 @@ THOUGHT = "走动时我更容易想出结尾。"
 
 
 async def _start(env, now, *, plan=None, refs=(), title="读自己的练习"):
-    pid = plan or await _insert_plan(now.date())
+    day = plan_day_for(now, TZ)
+    start, end = plan_day_window(day, TZ)
+    pid = plan or await _insert_plan(day)
     sid = await _insert_segment(
-        pid, start_at=now - timedelta(minutes=1), end_at=now + timedelta(minutes=10),
+        pid, start_at=max(start, now - timedelta(minutes=1)),
+        end_at=min(end, now + timedelta(minutes=10)),
         title=title, refs=refs,
     )
     async with session_scope() as db:
@@ -40,6 +59,25 @@ async def _start(env, now, *, plan=None, refs=(), title="读自己的练习"):
         await independent_activity.offer(db, actor=env.settings.actor_id, activity_id=aid, now=now)
         await db.flush()
         return (await db.get_one(OutboxEvent, f"offer_{aid}")).payload
+
+
+async def test_activity_slots_belong_to_each_side_of_local_midnight(logged_in):
+    midnight = _at(NEXT_DAY, 0)
+    before = midnight - timedelta(seconds=1)
+    assert before.date() == midnight.date()
+    await _start(logged_in, before)
+    await _start(logged_in, midnight)
+    async with session_scope() as db:
+        slots = (await db.execute(
+            select(DayPlanRow.plan_day, ScheduleSegmentRow.start_at, ScheduleSegmentRow.end_at)
+            .join(ScheduleSegmentRow, ScheduleSegmentRow.plan_id == DayPlanRow.id)
+            .where(DayPlanRow.actor_id == logged_in.settings.actor_id)
+            .order_by(DayPlanRow.plan_day)
+        )).all()
+    assert slots == [
+        (DAY, before - timedelta(minutes=1), midnight),
+        (NEXT_DAY, midnight, midnight + timedelta(minutes=10)),
+    ]
 
 
 class Route:
@@ -158,7 +196,7 @@ async def test_stale_work_or_binding_rejects_lookup_or_publication(logged_in, ro
     {"outcome": "lookup", "query": "以后再查"},
 ])
 async def test_self_review_cannot_send_or_take_another_daily_opportunity(logged_in, route, answer):
-    plan = await _insert_plan(route.now.date())
+    plan = await _insert_plan(plan_day_for(route.now, TZ))
     route.answers.extend([answer, answer])
     await worker.handle_activity_intent_consider(await _start(logged_in, route.now, plan=plan))
     assert "reflect" in route.entries[0] and "reread" in route.entries[0]
@@ -218,7 +256,7 @@ async def test_disabling_then_reenabling_does_not_reopen_a_queued_choice(logged_
 
 
 async def test_own_choice_can_use_the_note_or_ignore_it_without_any_desk(logged_in, route):
-    plan = await _insert_plan(route.now.date())
+    plan = await _insert_plan(plan_day_for(route.now, TZ))
     route.answers.append({"reflection": THOUGHT})
     await worker.handle_activity_intent_consider(await _start(logged_in, route.now, plan=plan))
     [saved] = await _history()
@@ -254,7 +292,7 @@ async def test_legacy_reread_can_revisit_a_revised_view_on_another_day(logged_in
     monkeypatch.setattr(worker, "_MEMORY_ROUTER", route)
     route.decision = {"action": "reread"}
     route.answers.extend([{"reflection": "上次我忍住了没抢话"}, {"outcome": "keep"}])
-    plan = await _insert_plan(route.now.date())
+    plan = await _insert_plan(plan_day_for(route.now, TZ))
     await worker.handle_activity_intent_consider(await _start(logged_in, route.now, plan=plan))
     route.now += timedelta(hours=1)
     route.decision = {"action": "reflect"}

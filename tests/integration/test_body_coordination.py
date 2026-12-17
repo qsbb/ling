@@ -8,6 +8,7 @@ import pytest
 from sqlalchemy import select
 
 from ling import worker
+from ling.domains.presence import service as presence
 from ling.domains.presence.body import Body
 from ling.domains.presence.outcomes import Proposal, Result
 from ling.infra.db import session_scope
@@ -22,7 +23,10 @@ from ling.infra.models import (
 from ling.kernel.independent_activity import consider
 from ling.kernel.ticket_availability import current_ticket_availability
 from ling.ports.config import LifePolicy
-from tests.integration.test_phone_schedule_fallback import _seed_ready_segment
+from ling.settings.user_preferences import save_user_timezone
+from tests.integration import test_phone_schedule_fallback as phone
+from tests.integration.test_life_timeline import DAY, _at
+from tests.integration.test_solitude import _start
 from tests.integration.test_work import Model, advance, get, post
 
 pytestmark = pytest.mark.w0_web
@@ -49,7 +53,7 @@ async def change(env, action, generation=0, *, status=200, **extra):
 
 async def start(env, monkeypatch):
     monkeypatch.setattr(worker, "get_settings", lambda: env.settings)
-    await _seed_ready_segment(kind="rest", title="钩针编织")
+    await phone._seed_ready_segment(kind="rest", title="钩针编织")
     await worker.handle_life_tick({})
     async with session_scope() as db:
         return await db.scalar(
@@ -174,10 +178,17 @@ async def test_separate_action_subject_capability_and_experience(logged_in, monk
     assert not await record(env, "wrong", "wrong", WRIST, DONE, utcnow(), 1)
 
 
-async def test_noticed_condition_and_tomorrow(logged_in, monkeypatch):
+@pytest.mark.parametrize("hour", [0, 14])
+async def test_noticed_condition_and_tomorrow(logged_in, monkeypatch, hour):
     env = logged_in
+    # At 00:30 in Shanghai the UTC date still belongs to the previous day.
+    now = _at(DAY, hour, 30)
+    async with session_scope() as db:
+        await save_user_timezone(db, subject_id=env.subject_id, raw=phone.TZ)
+    monkeypatch.setattr(phone, "_today", lambda: now)
+    monkeypatch.setattr(presence, "utcnow", lambda: now)
+    monkeypatch.setattr(worker, "utcnow", lambda: now)
     aid = await start(env, monkeypatch)
-    now = utcnow()
     await record(
         env,
         aid,
@@ -204,8 +215,6 @@ async def test_noticed_condition_and_tomorrow(logged_in, monkeypatch):
     assert "右手放松了" in await view("钩针编织", 6)
     assert "粗柄" not in await view("听音乐", 6)
     tomorrow = now + timedelta(days=1)
-    from tests.integration.test_solitude import _start
-
     opportunity = await _start(env, tomorrow, title="继续钩针编织")
     model = Model(dict(action="rest"))
     await consider(env.settings, model, now=tomorrow, **opportunity)
