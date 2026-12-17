@@ -6,6 +6,7 @@ from zoneinfo import ZoneInfo
 
 from sqlalchemy import select, tuple_
 
+from ling.domains.agenda.timeline import local_minute_instant
 from ling.domains.work.observations import life_summary
 from ling.domains.work.service import (
     Conflict,
@@ -270,13 +271,28 @@ def sufficient(p):
 CANDIDATES = 5
 
 
+def _occurrence(day, clock, zone):
+    """Use the same gap/fold rule as the agenda. Keep sub-minute precision on valid days."""
+    minute = clock.hour * 60 + clock.minute
+    instant = local_minute_instant(day, minute, zone.key)
+    local = instant.astimezone(zone)
+    if (local.hour, local.minute) == (clock.hour, clock.minute):
+        instant = instant.replace(second=clock.second, microsecond=clock.microsecond)
+    return instant
+
+
 def missed(w, now):
-    return bool(
-        w.source.get("interval")
-        and not w.progress.get("attempt")
-        and w.source["missed"] == "skip"
-        and now - w.wake_at >= timedelta(days=w.source["interval"])
-    )
+    days = w.source.get("interval")
+    if not days or w.progress.get("attempt") or w.source["missed"] != "skip":
+        return False
+    zone = ZoneInfo(w.source["tz"])
+    local = w.wake_at.astimezone(zone)
+    start = datetime.fromisoformat(w.source["start"]).astimezone(zone)
+    # A spring gap may have shifted this one occurrence. Keep the original time
+    # for the next one, unless the current wake was explicitly rescheduled.
+    anchor = start if _occurrence(local.date(), start, zone) == w.wake_at.astimezone(UTC) else local
+    following = _occurrence(local.date() + timedelta(days=days), anchor, zone)
+    return now.astimezone(UTC) >= following
 
 
 async def eligible(db, w, now):
@@ -367,9 +383,10 @@ def repeat(w, now, *, skipped=False):
     start = datetime.fromisoformat(w.source["start"]).astimezone(zone)
     local = now.astimezone(zone)
     index = max(1, (local.date() - start.date()).days // days)
-    due = start + timedelta(days=index * days)
-    if due <= local:
-        due += timedelta(days=days)
+    day = start.date() + timedelta(days=index * days)
+    due = _occurrence(day, start, zone)
+    if due <= now.astimezone(UTC):
+        due = _occurrence(day + timedelta(days=days), start, zone)
     prior = w.progress.get("cycle")
     if not skipped:
         prior = {
@@ -390,7 +407,7 @@ def repeat(w, now, *, skipped=False):
     w.progress = {k: v for k, v in w.progress.items() if k in {"material", "external_blocked"}}
     if prior:
         update_progress(w, cycle=prior)
-    w.wake_at = due.astimezone(UTC)
+    w.wake_at = due
     mode = w.delivery["mode"]
     grant = w.source.get("series_delivery") == mode
     w.delivery = {
