@@ -260,7 +260,9 @@ async def refresh_sources(db, w, now):
                 if k in {"step", "base", "task_digest", "effect", "sent", "domain"}
             }
             a.receipt = {
-                k: v for k, v in a.receipt.items() if k in {"session", "turn", "native", "tokens"}
+                k: v
+                for k, v in a.receipt.items()
+                if k in {"session", "turn", "native", "tokens", "local_stopped"}
             }
     w.revision += 1
     w.epoch += 1
@@ -632,6 +634,16 @@ async def attempts(db, w):
     )
 
 
+def awaits_child(w, a):
+    watched = w.progress.get("waiting_children")
+    return (
+        w.state == "children"
+        and w.epoch == a.epoch
+        and w.revision == a.revision
+        and (watched is None or a.id in watched)
+    )
+
+
 def interrupt(a):
     if a.state == "active":
         a.state = "stopping"
@@ -876,13 +888,14 @@ async def control(
             granted = target
         if act == "stop_child":
             interrupt(target)
-            reconsider(w, dispatches, now)
+            if w.state != "children" or awaits_child(w, target):
+                reconsider(w, dispatches, now)
         else:
             ensure(
                 target.state == "approval" and target.epoch == w.epoch and target.expires_at > now
             )
             target.state = "prepared" if act == "approve" else "cancelled"
-        if w.state == "children":
+        if awaits_child(w, target):
             w.state = "ready"
             w.wake_at = now
     elif act == "extend":

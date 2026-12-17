@@ -12,6 +12,7 @@ from ling.domains.work.service import (
     UNKNOWN,
     artifact,
     attempts,
+    awaits_child,
     current,
     digest,
     ensure,
@@ -75,6 +76,8 @@ async def context(db, w):
         ):
             continue
         info = {"id": a.id, "step": a.package.get("step"), "runner": a.runner, "state": a.state}
+        if type(a.receipt.get("local_stopped")) is bool:
+            info["本机执行已停止"] = a.receipt["local_stopped"]
         if a.state in {"question", "returned", "accepted"} and await external.authorized(db, w, a):
             info["任务"] = a.package.get("task")
             if a.state == "accepted":
@@ -231,10 +234,11 @@ async def manage(db, w, d, now, *, permit):
     if d.action == "wait":
         results = await context(db, w)
         if not any(x["state"] in {"returned", "question"} for x in results):
-            ensure(
-                any(x["state"] in {"prepared", "active", "approval"} for x in results),
-                "没有在途委派",
-            )
+            watching = [
+                x["id"] for x in results if x["state"] in {"prepared", "active", "approval"}
+            ]
+            ensure(watching, "没有在途委派")
+            update_progress(w, waiting_children=watching)
             w.state = "children"
             w.wake_at = None
         record(db, w, "wait_children")
@@ -344,7 +348,7 @@ async def valid(db, w, a, settings, now, *, for_approval=False):
 
 
 def wake(db, w, a, now):
-    if w.state == "children":
+    if awaits_child(w, a):
         w.state = "ready"
         w.wake_at = now
     data = {"target": a.id, "state": a.state}
@@ -355,7 +359,7 @@ def wake(db, w, a, now):
         event = record(db, w, "child", data)
         a.package = {**a.package, "response_event": event.seq}
     else:
-        record(db, w, "child", data)
+        record(db, w, "child", data).revision = a.revision
 
 
 async def reserve(settings, now):

@@ -1,7 +1,10 @@
 """Execution tickets are bound to one export manifest and one host configuration."""
 
 import asyncio
+import logging
 from contextlib import suppress
+
+from sqlalchemy import select
 
 from ling.capabilities import agent_runners
 from ling.domains.awareness.service import AwarenessService
@@ -18,6 +21,48 @@ from ling.infra.db import session_scope
 from ling.infra.models import Window, WorkAttempt, WorkRow, utcnow
 from ling.kernel.tool_scope import external_allowed
 from ling.ports.agent import AgentRequest
+
+logger = logging.getLogger(__name__)
+
+
+async def recover(settings):
+    from ling.kernel.work.children import wake
+
+    async def stopped(operation):
+        async with session_scope() as db:
+            w = await db.scalar(
+                select(WorkRow)
+                .join(WorkAttempt, WorkAttempt.work_id == WorkRow.id)
+                .where(WorkRow.actor_id == settings.actor_id, WorkAttempt.id == operation)
+                .with_for_update(of=WorkRow)
+            )
+            if not w or w.state == "forgotten":
+                return
+            a = await db.get(WorkAttempt, operation)
+            if (
+                not a
+                or a.runner not in agent_runners.NAMES
+                or a.state not in {"active", "stopping", "unknown", "stop_unconfirmed", "failed"}
+                or a.receipt.get("local_stopped") is True
+            ):
+                return
+            # Exit only settles the local process. A remote request could have been charged.
+            a.receipt = {**a.receipt, "local_stopped": True}
+            if a.state != "failed":
+                a.state = "unknown"
+            wake(db, w, a, utcnow())
+
+    return await agent_runners.recover(stopped)
+
+
+async def cleanup(stop, settings):
+    while not stop.is_set():
+        try:
+            await recover(settings)
+        except Exception as exc:
+            logger.warning("暂时无法核对助手工作目录 %s", type(exc).__name__)
+        with suppress(TimeoutError):
+            await asyncio.wait_for(stop.wait(), timeout=60)
 
 
 async def scope(db, w):
@@ -125,6 +170,12 @@ async def perform(settings, wid, attempt, *, clock=utcnow):
             a.receipt = {**a.receipt, "session": sid[:160], "turn": turn[:160], "native": kind}
             record(db, w, "native", {"target": attempt.id, "state": kind})
 
+    local_stopped = False
+
+    def stopped():
+        nonlocal local_stopped
+        local_stopped = True
+
     state = "cancelled"
     result = {}
     if spec and await permitted():
@@ -134,7 +185,12 @@ async def perform(settings, wid, attempt, *, clock=utcnow):
                 attempt.runner,
                 spec,
                 log,
-                AgentRequest(attempt.id, attempt.package["task"], attempt.package["input"]),
+                AgentRequest(
+                    attempt.id,
+                    attempt.package["task"],
+                    attempt.package["input"],
+                    on_local_stop=stopped,
+                ),
             )
         )
         try:
@@ -167,10 +223,15 @@ async def perform(settings, wid, attempt, *, clock=utcnow):
             # No launch occurred. Only a started dispatch can have an unknown outcome.
             a.state = "cancelled"
         elif not await same_request(db, w, a):
-            a.state = "discarded" if state == "returned" else "stop_unconfirmed"
+            if state == "returned":
+                a.state = "discarded"
+            else:
+                a.state = "unknown" if local_stopped else "stop_unconfirmed"
         elif state == "returned":
             a.state = state
             a.receipt = {**a.receipt, **result, "digest": digest(result["report"])}
         else:
             a.state = "failed" if a.receipt.get("native") in {"interrupted", "failed"} else state
+        if state == "unknown":
+            a.receipt = {**a.receipt, "local_stopped": local_stopped}
         wake(db, w, a, now)

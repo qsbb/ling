@@ -7,13 +7,12 @@ import os
 import re
 import shutil
 import stat
-import tempfile
-import uuid
 from pathlib import Path
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from ling.capabilities import agent_workspace
 from ling.capabilities.agent_protocol import ADAPTERS, Stream, require
 from ling.ports.agent import AgentRequest
 
@@ -54,33 +53,11 @@ def declaration(name):
     return spec, None
 
 
-def scratch_root():
-    """The engine must see the same fresh bind source as the worker."""
-    value = os.environ.get("LING_WORK_RUNNER_DIR", "")
-    if not value:
-        return None
-    root = Path(value)
-    if not root.is_absolute() or "," in value or "\x00" in value:
-        raise ValueError("workspace_unavailable")
-    try:
-        info = root.lstat()
-    except OSError:
-        raise ValueError("workspace_unavailable") from None
-    if (
-        not stat.S_ISDIR(info.st_mode)
-        or info.st_mode & 0o077
-        or info.st_uid != os.geteuid()
-        or not os.access(root, os.W_OK | os.X_OK)
-    ):
-        raise ValueError("workspace_unavailable")
-    return root
-
-
 def host_issue(spec):
     if not shutil.which(spec.engine):
         return "engine_missing"
     try:
-        scratch_root()
+        agent_workspace.scratch_root()
     except (OSError, ValueError):
         return "workspace_unavailable"
     if spec.credentials:
@@ -101,7 +78,7 @@ def protocol(name, spec):
     return "headless" if name == "dsh" and spec.headless else name
 
 
-def command(name, spec, container, folder, *, version=False):
+def command(name, spec, workspace, folder, *, version=False):
     native = {
         "codex": ["app-server"],
         "pi": [
@@ -128,7 +105,8 @@ def command(name, spec, container, folder, *, version=False):
         "-i",
         "--pull=never",
         "--name",
-        container,
+        workspace.root.name + ("-version" if version else ""),
+        *workspace.start(),
         "--cap-drop=ALL",
         "--security-opt=no-new-privileges",
         "--user=65534:65534",
@@ -176,32 +154,35 @@ async def spawn(args):
     )
 
 
-async def dispose(s, spec, container):
+async def dispose(s, workspace):
     proc = s.io
     if proc.returncode is None:
         with contextlib.suppress(Exception):
             async with asyncio.timeout(1):
                 await s.stop()
-        proc.stdin.close()
-        with contextlib.suppress(TimeoutError):
-            await asyncio.wait_for(proc.wait(), 2)
-    if proc.returncode is None:
-        with contextlib.suppress(ProcessLookupError):
-            proc.kill()
-        await proc.wait()
-        async with asyncio.timeout(8):
-            rm = await spawn([spec.engine, "rm", "-f", container])
-            require(await rm.wait() == 0)
+        if not await agent_workspace.finish(proc, 2):
+            if await agent_workspace.kill(proc):
+                await workspace.stop(spawn)
+            return False
+    if proc.returncode != 0:
+        await workspace.stop(spawn)
         return False
-    return proc.returncode == 0
+    workspace.closed = True
+    return True
+
+
+async def recover(notify):
+    return await agent_workspace.recover(spawn, notify)
 
 
 async def execute(name, spec, emit, request: AgentRequest | None = None):
-    container = "ling-" + (request.operation if request else uuid.uuid4().hex)
-    require(re.fullmatch("[a-zA-Z0-9_-]{1,80}", container))
+    operation = request.operation if request else None
+    require(operation is None or re.fullmatch("[a-zA-Z0-9_-]{1,75}", operation))
     kind = protocol(name, spec)
-    with tempfile.TemporaryDirectory(prefix="ling-agent-", dir=scratch_root()) as root:
-        folder = os.path.join(root, "work")
+    with agent_workspace.allocate(
+        spec.engine, operation, request.on_local_stop if request else None
+    ) as workspace:
+        folder = str(workspace.root / "work")
         os.mkdir(folder)
         os.chmod(folder, 0o777)
         if kind == "headless":
@@ -217,7 +198,7 @@ async def execute(name, spec, emit, request: AgentRequest | None = None):
             path.chmod(0o444)
         version = None
         if request is None:
-            version_proc = await spawn(command(name, spec, container, folder, version=True))
+            version_proc = await spawn(command(name, spec, workspace, folder, version=True))
             try:
                 async with asyncio.timeout(12):
                     version = (await version_proc.stdout.readline()).decode().strip()
@@ -230,8 +211,7 @@ async def execute(name, spec, emit, request: AgentRequest | None = None):
                         )
                     )
             finally:
-                if version_proc.returncode is None:
-                    await dispose(Stream(version_proc, emit), spec, container)
+                await dispose(Stream(version_proc, emit), workspace)
             if kind == "headless":
                 return {"version": version, "protocol": "headless", "handshake": False}
         prompt = (
@@ -246,7 +226,7 @@ async def execute(name, spec, emit, request: AgentRequest | None = None):
                 ensure_ascii=False,
             )
         )
-        proc = await spawn(command(name, spec, container, folder))
+        proc = await spawn(command(name, spec, workspace, folder))
         s = Stream(proc, emit)
         s.kind = kind
         try:
@@ -257,7 +237,7 @@ async def execute(name, spec, emit, request: AgentRequest | None = None):
                 if kind in {"dsh", "headless"}:
                     require(await proc.wait() == 0)
         finally:
-            clean = await dispose(s, spec, container)
+            clean = await dispose(s, workspace)
         # A completed event cannot certify a process that failed while finalizing its output.
         require(clean)
         if not request:

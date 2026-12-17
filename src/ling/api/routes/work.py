@@ -191,6 +191,8 @@ async def attempt_view(db, w, a, settings):
         receipt={},
         proposal=None,
     )
+    if a.runner in agent_runners.NAMES and type(a.receipt.get("local_stopped")) is bool:
+        view["local_stopped"] = a.receipt["local_stopped"]
     if a.runner == "tool":
         view.update(tool=a.package.get("tool"), receipt=await calls.visible(db, w, a, settings))
         if a.state == "approval":
