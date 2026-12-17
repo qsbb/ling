@@ -30,12 +30,18 @@ def citation_matches(
             Gist.evidence["gist"].contains(func.jsonb_build_array(func.jsonb_build_array(source.c.mid))),
         ).cte("gist_citations").prefix_with("MATERIALIZED")
     )
-    body = func.lower(Message.text)
+    # Fetch each cited message by its unique id before applying the window
+    # and content filters. OFFSET 0 keeps the lateral lookup from being flattened.
+    original = (
+        select(Message.text, Message.window_id, Message.role)
+        .where(Message.id == links.c.mid).correlate(links).offset(0).lateral()
+    )
+    body = func.lower(original.c.text)
     cited = (
         select(links.c.id, links.c.summary, func.string_agg(body, " ").label("evidence"))
-        .join(Message, Message.id == links.c.mid)
+        .select_from(links).join(original, true())
         .where(
-            Message.window_id == window_id, Message.role == "user",
+            original.c.window_id == window_id, original.c.role == "user",
             or_(*(body.contains(t.lower(), autoescape=True) for t in terms)),
         )
         .group_by(links.c.id, links.c.summary).subquery()
