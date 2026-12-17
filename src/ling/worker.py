@@ -3394,7 +3394,7 @@ async def _reply_in_group_window(  # noqa: ANN001
 
     群聊的自然分段与接入器即时回复使用同一套规则。
     """
-    from ling.domains.conversation.service import ConversationService
+    from ling.domains.conversation.service import ConversationService, ReplyReceiptTarget
     from ling.infra.security import new_id
     from ling.kernel.turn import CancelRegistry, StagedReply, TurnCoordinator
     from ling.settings.window_policy import (
@@ -3463,10 +3463,11 @@ async def _reply_in_group_window(  # noqa: ANN001
     group_interest = getattr(result, "group_interest", None)
     if group_interest is not None:
         turn.group_interest = group_interest
+    reply_attempt = int(turn.attempt or 1)
     await record_conversation_attempt_snapshot(
         session,
         turn_id=turn.id,
-        attempt=int(turn.attempt or 1),
+        attempt=reply_attempt,
         snapshot=snapshot,
     )
     # 轮次任务跑在**自己的会话**里（`TurnCoordinator._execute` 用 session_scope），
@@ -3512,6 +3513,7 @@ async def _reply_in_group_window(  # noqa: ANN001
 
     reply_text = ""
     staged_reply: StagedReply | None = None
+    reply_message_id: str | None = None
     state = "unknown"
     expression: dict | None = None
     actions: list[LightInteractionAction] = []
@@ -3534,6 +3536,7 @@ async def _reply_in_group_window(  # noqa: ANN001
             state = str(data.get("state") or name)
             message = data.get("message") or {}
             reply_text = str(message.get("text") or "")
+            reply_message_id = message.get("message_id")
             draft = data.get("staged_reply")
             if isinstance(draft, StagedReply):
                 staged_reply = draft
@@ -3663,10 +3666,12 @@ async def _reply_in_group_window(  # noqa: ANN001
             return False
         return True
 
+    receipt_target = ReplyReceiptTarget(window.id, turn.id, reply_attempt, reply_message_id)
     voice_message = await session.scalar(
         select(Message)
         .where(
-            Message.turn_id == turn.id,
+            Message.turn_id == turn.id, Message.window_id == window.id, Message.role == "actor",
+            Message.id == reply_message_id, Message.attempt == reply_attempt,
             Message.output_modality == "voice",
         )
         .order_by(Message.sequence.desc())
@@ -3710,7 +3715,7 @@ async def _reply_in_group_window(  # noqa: ANN001
         if evidence is not None:
             evidence.receipt_progress(int(delivered), 1, uncertain=pending_voice)
         if delivered:
-            await conversation.confirm_reply_delivery(turn.id, window_id=window.id)
+            await conversation.confirm_reply_delivery(receipt_target)
         return delivered, "" if delivered else "语音投递未确认"
     reply_text = reply_text.strip()
     if not reply_text and not actions:
@@ -3807,7 +3812,7 @@ async def _reply_in_group_window(  # noqa: ANN001
     refs = staged_reply.context_sources if staged_reply is not None else await session.scalar(
         select(Message.context_sources).where(
             Message.turn_id == turn.id, Message.window_id == window.id, Message.role == "actor",
-            Message.attempt == turn.attempt,
+            Message.id == reply_message_id, Message.attempt == reply_attempt,
         ).order_by(Message.sequence.desc()).limit(1)
     )
     before_send = memory_gate(refs, connector)
@@ -3937,7 +3942,7 @@ async def _reply_in_group_window(  # noqa: ANN001
     if sent < len(parts):
         return False, f"达到群聊回复条数上限，已发 {sent}/{len(parts)} 段"
     if not is_focused:
-        await conversation.confirm_reply_delivery(turn.id, window_id=window.id)
+        await conversation.confirm_reply_delivery(receipt_target)
         if (
             getattr(result, "single_reply_source", False) and result.target_message_id
             and not reply_target and not (expression or {}).get("at")

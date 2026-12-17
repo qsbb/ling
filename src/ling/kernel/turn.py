@@ -87,7 +87,12 @@ from ling.contracts.v1 import (
 )
 from ling.domains.awareness.service import IsolationMode
 from ling.domains.conversation.recall import finalize_recall_text
-from ling.domains.conversation.service import ConversationService, MessageView, ReplyReference
+from ling.domains.conversation.service import (
+    ConversationService,
+    MessageView,
+    ReplyReceiptTarget,
+    ReplyReference,
+)
 from ling.domains.deferred.markers import (
     DeferIntent,
     parse_defer_marker,
@@ -1880,7 +1885,7 @@ class TurnCoordinator:
                         cancelled=cancelled, observe=behavior_state.observe,
                     )
                     if choice and self._private_ticket and await self._private_ticket.interrupted(
-                        session, window_id=window_id, subject_id=subject_id, turn_id=turn_id,
+                        session, subject_id=subject_id, target=ReplyReceiptTarget(window_id, turn_id, attempt, None),
                     ):
                         await queue.put(TurnStreamEvent(
                             event="turn.stopped", data={"turn_id": turn_id, "state": TurnState.stopped.value},
@@ -2481,7 +2486,7 @@ class TurnCoordinator:
                 # 新输入在生成期间到达，先让下一批重新决定。旧草稿不触发延后、语音或记忆提炼。
                 if (self._private_ticket and not (stopped or token.stopped or error)
                         and await self._private_ticket.interrupted(
-                            session, window_id=window_id, subject_id=subject_id, turn_id=turn_id,
+                            session, subject_id=subject_id, target=ReplyReceiptTarget(window_id, turn_id, attempt, None),
                         )):
                     await queue.put(TurnStreamEvent(
                         event="turn.stopped", data={"turn_id": turn_id, "state": TurnState.stopped.value},

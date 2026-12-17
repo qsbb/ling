@@ -46,6 +46,7 @@ from ling.domains.conversation.service import (
     PLATFORM_MESSAGE_ORIGIN_SCOPE,
     ConversationService,
     MessageView,
+    ReplyReceiptTarget,
     ReplyReference,
     platform_message_origin_key,
 )
@@ -382,6 +383,7 @@ class TurnResult:
     recall_result: dict[str, str | None] | None = None
     actions: list[LightInteractionAction] = field(default_factory=list)
     reply_target: ReplyTarget | None = None
+    reply_message_id: str | None = None
 
     @property
     def suppressed(self) -> bool:
@@ -1093,14 +1095,14 @@ class InboundBridge:
                 enabled = effective.dialogue.group_reply_delivery_enabled
                 if source and enabled:
                     self.diagnostic_message_id = source
-                    body = await self._resumable_reply(previous_turn.id, sealed_only=True)
+                    body = await self._resumable_reply(previous_turn, sealed_only=True)
                     sticker_op = None if body else await self._sticker_operation(f"plan_{previous_turn.id}")
                     if body or sticker_op:
                         if audio:
                             await audio.before_effect()
                         return await self._resume_delivery(
                             envelope=envelope, turn=previous_turn, window=window, subject_id=subject_id,
-                            text=body or "", is_group=True, media_ids=media_ids, media_note=media_note,
+                            resume=body, is_group=True, media_ids=media_ids, media_note=media_note,
                             sticker=sticker_op.payload["sticker_emotion"] if sticker_op else None,
                             addressed=addressed,
                         )
@@ -1507,13 +1509,13 @@ class InboundBridge:
         # 也已经发出去几段**。那种情况只续发剩下的段：**不再调一次模型**
         # （二次生成会让同一轮出现两版不同的话，而段级幂等键是按第一版记的），
         # 也不重复落一条用户消息。
-        resumed_text = await self._resumable_reply(turn.id) if not is_group else None
+        resumed = await self._resumable_reply(turn) if not is_group else None
         resume_sticker = None
-        if not is_group and not resumed_text and turn.state == "completed":
+        if not is_group and not resumed and turn.state == "completed":
             previous = await self._sticker_operation(f"plan_{turn.id}")
             if previous is not None:
                 resume_sticker = previous.payload["sticker_emotion"]
-        if resumed_text or resume_sticker:
+        if resumed or resume_sticker:
             if audio:
                 await audio.before_effect()
             return await self._resume_delivery(
@@ -1521,7 +1523,7 @@ class InboundBridge:
                 turn=turn,
                 window=window,
                 subject_id=subject_id,
-                text=resumed_text or "",
+                resume=resumed,
                 is_group=is_group,
                 media_ids=media_ids,
                 media_note=media_note,
@@ -1579,6 +1581,8 @@ class InboundBridge:
             snapshot=runtime_snapshot,
         )
         control_reply = None
+        control_message = None
+        reply_attempt = turn.attempt
         if command is not None:
             from ling.contracts.v1 import Origin, TurnState
             from ling.kernel.continuity_commands import execute_command
@@ -1591,7 +1595,7 @@ class InboundBridge:
                     if reply_reference and reply_reference.message else None,
                     config=effective,
                 )
-                await conversation.add_message(
+                control_message = await conversation.add_message(
                     window.id, role="actor", text=control_reply,
                     turn_id=turn.id, attempt=turn.attempt, origin=Origin.tool_receipt,
                 )
@@ -1687,6 +1691,10 @@ class InboundBridge:
             ),
             shared_media_note=share_hint or (shared_watch.prompt if shared_watch is not None else ""),
             qq_browse=browse,
+        )
+        receipt = ReplyReceiptTarget(
+            window.id, turn.id, reply_attempt,
+            control_message.message_id if control_message else turn_result.reply_message_id,
         )
         reply_text = turn_result.text
         if ticket and ticket.followup_id:
@@ -1855,7 +1863,7 @@ class InboundBridge:
         self.diagnostic_stage = "send"
         if is_group:
             blocked = await self._prepare_group_delivery(
-                window, turn, subject_id, text=reply_text, exempt=addressed,
+                window, turn, subject_id, text=reply_text, exempt=addressed, receipt=receipt,
             )
             if blocked:
                 return blocked
@@ -1869,12 +1877,12 @@ class InboundBridge:
             **cast(Any, {"actions": turn_result.actions} if turn_result.actions else {}),
             **cast(Any, {"reply_target": turn_result.reply_target} if turn_result.reply_target else {}),
             # 段级幂等键由本轮 turn 派生（重投复用同一个 turn）
-            turn_id=turn.id,
+            turn_id=turn.id, receipt=receipt,
             group_max_parts=window.group_reply_max_parts,
         )
         ended = time.monotonic()
         if is_group and reply_text:
-            await self._settle_group_delivery(window, turn, delivery, text=reply_text)
+            await self._settle_group_delivery(window, turn, delivery, receipt=receipt, text=reply_text)
         delivery_status = (
             "confirmed" if delivery.delivered else
             "uncertain" if delivery.uncertain else
@@ -1902,7 +1910,7 @@ class InboundBridge:
         if ticket and ticket.followup_id:
             return self._interrupted_reply(turn, subject_id, delivery)
         if delivery.group_muted:
-            return await self._muted_reply(turn, subject_id, delivery, media_ids, media_note)
+            return await self._muted_reply(turn, subject_id, delivery, media_ids, media_note, receipt)
         if reply_text and delivery.parts_sent > 0:
             # 对方真的看见了，这一句才算进客套闭环的判据（看的是双方）。
             record_actor_utterance(
@@ -1952,7 +1960,7 @@ class InboundBridge:
         reason = describe_delivery(delivery)
         handled_as = "replied" if delivered else "failed"
         if delivered:
-            await conversation.confirm_reply_delivery(turn.id, window_id=window.id)
+            await conversation.confirm_reply_delivery(receipt)
             if reply_text and command is None and window.channel in {"onebot", "qqbot"}:
                 from ling.domains.relationship.continuity import note_impression
                 from ling.kernel.continuity_sharing import note_natural_continuation
@@ -1997,12 +2005,10 @@ class InboundBridge:
 
     async def _muted_reply(
         self, turn: Turn, subject_id: str, delivery: ReplyDelivery,
-        media_ids: list[str], media_note: str | None,
+        media_ids: list[str], media_note: str | None, receipt: ReplyReceiptTarget,
     ) -> BridgeResult:
         conversation = ConversationService(self._session, actor_id=self._actor_id, persona_id=self._persona_id)
-        await conversation.retain_confirmed_reply(
-            turn.id, window_id=turn.window_id, confirmed=delivery.confirmed_text,
-        )
+        await conversation.retain_confirmed_reply(receipt, confirmed=delivery.confirmed_text)
         if delivery.confirmed_text:
             record_actor_utterance(turn.window_id, delivery.confirmed_text, actor_id=self._actor_id)
         reason = describe_delivery(delivery)
@@ -2252,9 +2258,12 @@ class InboundBridge:
 
     # ------------------------------------------------------------ 重投续发
 
-    async def _actor_reply(self, window: Window, turn: Turn) -> Message | None:
+    async def _actor_reply(self, receipt: ReplyReceiptTarget) -> Message | None:
+        if not receipt.message_id:
+            return None
         return await self._session.scalar(select(Message).where(
-            Message.window_id == window.id, Message.turn_id == turn.id, Message.role == "actor",
+            Message.window_id == receipt.window_id, Message.turn_id == receipt.turn_id, Message.role == "actor",
+            Message.id == receipt.message_id, Message.attempt == receipt.attempt,
             Message.retracted_at.is_(None), Message.recalled_at.is_(None), Message.memory_hidden_at.is_(None),
         ).order_by(Message.sequence.desc()).limit(1).execution_options(populate_existing=True).with_for_update())
 
@@ -2286,7 +2295,7 @@ class InboundBridge:
 
     async def _prepare_group_delivery(
         self, window: Window, turn: Turn, subject_id: str, *, text: str, exempt: bool,
-        resuming: bool = False,
+        receipt: ReplyReceiptTarget, resuming: bool = False,
     ) -> BridgeResult | None:
         from ling.infra.models import ConversationAttemptSnapshot
         from ling.kernel.group_participation import same_group_persona
@@ -2304,7 +2313,7 @@ class InboundBridge:
             or attempt.instance_id != current.instance_id
         )
         budget = current.resolved.group_turn_budget
-        row = await self._actor_reply(window, turn) if text else None
+        row = await self._actor_reply(receipt) if text else None
         if resuming and text:
             # 仅同一原件、同一轮的密封计划能沿用已提交的占位。对账与遗忘
             # 都可能在首次读取密文之后完成，在消息行锁下再核一次。
@@ -2339,14 +2348,14 @@ class InboundBridge:
             ):
                 return None
         reason = "群聊人设或接收实例已变化" if changed else "群聊发言达到上限"
-        row = await self._actor_reply(window, turn)
+        row = await self._actor_reply(receipt)
         if row:
             row.pending_group_delivery = None
         if resuming and text and (row is None or row.delivery_confirmed_at is None):
             await settle_turn(self._session, window.id, turn.id, confirmed=0, uncertain=False)
         conversation = ConversationService(self._session, actor_id=self._actor_id, persona_id=self._persona_id)
         if row is None or row.delivery_confirmed_at is None:
-            await conversation.retain_confirmed_reply(turn.id, window_id=window.id, confirmed="")
+            await conversation.retain_confirmed_reply(receipt, confirmed="")
         await conversation.correct_handled_for_turn(turn.id, outcome="ignored", reason=reason)
         return BridgeResult(
             accepted=True, reason=reason, subject_id=subject_id, window_id=window.id,
@@ -2359,12 +2368,12 @@ class InboundBridge:
         )
 
     async def _settle_group_delivery(
-        self, window: Window, turn: Turn, delivery: ReplyDelivery, *, text: str,
+        self, window: Window, turn: Turn, delivery: ReplyDelivery, *, receipt: ReplyReceiptTarget, text: str,
     ) -> None:
         await settle_turn(
             self._session, window.id, turn.id, confirmed=delivery.parts_sent, uncertain=delivery.uncertain,
         )
-        row = await self._actor_reply(window, turn)
+        row = await self._actor_reply(receipt)
         if row is None:
             return
         if delivery.delivered:
@@ -2376,39 +2385,44 @@ class InboundBridge:
         await self._session.flush()
         if not delivery.delivered and delivery.parts_sent:
             conversation = ConversationService(self._session, actor_id=self._actor_id, persona_id=self._persona_id)
-            await conversation.confirm_reply_delivery(turn.id, window_id=window.id)
+            await conversation.confirm_reply_delivery(receipt)
 
-    async def _resumable_reply(self, turn_id: str, *, sealed_only: bool = False) -> str | None:
+    async def _resumable_reply(
+        self, turn: Turn, *, sealed_only: bool = False,
+    ) -> tuple[str, ReplyReceiptTarget] | None:
         """继续已写入的语音回复，或已有分段投递记录的文字回复。"""
         from ling.capabilities.delivery import PART_SCOPE
         from ling.infra.models import IdempotencyKey, Message
 
         message = await self._session.scalar(
             select(Message)
-            .where(Message.turn_id == turn_id, Message.role == "actor")
+            .where(Message.turn_id == turn.id, Message.window_id == turn.window_id,
+                   Message.attempt == turn.attempt, Message.role == "actor")
             .order_by(Message.sequence.desc())
             .limit(1)
         )
         if message is None or message.retracted_at or message.recalled_at or message.memory_hidden_at:
             return None
+        receipt = ReplyReceiptTarget(message.window_id, turn.id, message.attempt, message.id)
         if sealed_only or message.pending_group_delivery:
-            return self._open_group_reply(message)
+            text = self._open_group_reply(message)
+            return (text, receipt) if text else None
         if not message.text:
             return None
         # 合成可能已计费，即使还没有创建投递段，也要沿用同一条语音消息。
         if message.output_modality == "voice":
-            return str(message.text)
+            return str(message.text), receipt
         claimed = (
             await self._session.execute(
                 select(IdempotencyKey.key)
                 .where(
                     IdempotencyKey.scope == PART_SCOPE,
-                    IdempotencyKey.key.like(f"plan_{turn_id}:%"),
+                    IdempotencyKey.key.like(f"plan_{turn.id}:%"),
                 )
                 .limit(1)
             )
         ).scalar_one_or_none()
-        return str(message.text) if claimed else None
+        return (str(message.text), receipt) if claimed else None
 
     async def _sticker_operation(self, plan_id: str) -> Operation | None:
         from ling.capabilities.delivery import PART_SCOPE
@@ -2429,7 +2443,7 @@ class InboundBridge:
         turn: Turn,
         window: Window,
         subject_id: str,
-        text: str,
+        resume: tuple[str, ReplyReceiptTarget] | None,
         is_group: bool,
         media_ids: list[str],
         media_note: str | None,
@@ -2440,9 +2454,10 @@ class InboundBridge:
         from ling.domains.conversation.service import ConversationService
 
         self.diagnostic_stage = "send"
+        text, receipt = resume or ("", ReplyReceiptTarget(window.id, turn.id, turn.attempt, None))
         if is_group:
             blocked = await self._prepare_group_delivery(
-                window, turn, subject_id, text=text, exempt=addressed, resuming=True,
+                window, turn, subject_id, text=text, exempt=addressed, resuming=True, receipt=receipt,
             )
             if blocked:
                 return blocked
@@ -2451,15 +2466,15 @@ class InboundBridge:
             text=text,
             subject_id=subject_id,
             expression={"sticker": sticker} if sticker else {},
-            turn_id=turn.id,
+            turn_id=turn.id, receipt=receipt,
             group_max_parts=window.group_reply_max_parts,
         )
         if is_group and text:
-            await self._settle_group_delivery(window, turn, delivery, text=text)
+            await self._settle_group_delivery(window, turn, delivery, receipt=receipt, text=text)
         if self._ticket and self._ticket.followup_id:
             return self._interrupted_reply(turn, subject_id, delivery)
         if delivery.group_muted:
-            return await self._muted_reply(turn, subject_id, delivery, media_ids, media_note)
+            return await self._muted_reply(turn, subject_id, delivery, media_ids, media_note, receipt)
         delivered = delivery.delivered
         reason = describe_delivery(delivery)
         emit_event(
@@ -2480,7 +2495,7 @@ class InboundBridge:
             self._session, actor_id=self._actor_id, persona_id=self._persona_id,
         )
         if delivered:
-            await conversation.confirm_reply_delivery(turn.id, window_id=window.id)
+            await conversation.confirm_reply_delivery(receipt)
             await conversation.correct_handled_for_turn(turn.id, outcome="replied")
         else:
             await conversation.correct_handled_for_turn(
@@ -3567,6 +3582,7 @@ class InboundBridge:
             **({"qq_browse": qq_browse} if qq_browse is not None else {}),
         )
         reply_text = ""
+        reply_message_id: str | None = None
         partial_text = ""
         state = "unknown"
         expression: dict | None = None
@@ -3633,6 +3649,7 @@ class InboundBridge:
                     recall_result = data.get("recall_result")
                 state = str(data.get("state") or name)
                 message = data.get("message") or {}
+                reply_message_id = message.get("message_id")
                 reply_text = str(message.get("text") or "")
                 if message.get("output_modality") == "voice":
                     from ling.infra.models import Message
@@ -3678,6 +3695,7 @@ class InboundBridge:
             raw_chars = max(raw_chars, len(reply_text))
         return TurnResult(
             text=cleaned,
+            reply_message_id=reply_message_id,
             silent=silent,
             recall_result=recall_result,
             state="timeout" if timed_out else state,
@@ -3711,6 +3729,7 @@ class InboundBridge:
         turn_id: str | None = None,
         group_max_parts: int | None = None,
         legacy_group_plan: bool = False,
+        receipt: ReplyReceiptTarget | None = None,
         receipts: _ReceiptTimes | None = None,
     ) -> ReplyDelivery:
         """按顺序投递回复，返回确认的段数及是否仍有待确认的投递。
@@ -3755,6 +3774,11 @@ class InboundBridge:
             window_matches = True
             if turn_id:
                 delivery_turn = await self._session.get(Turn, turn_id, populate_existing=True)
+                if receipt and (
+                    not delivery_turn or receipt.turn_id != turn_id or delivery_turn.attempt != receipt.attempt
+                    or delivery_turn.window_id != receipt.window_id
+                ):
+                    return False
                 if delivery_turn is not None:
                     current = await self._session.get(Window, delivery_turn.window_id, populate_existing=True)
                     window_matches = (
@@ -3770,6 +3794,7 @@ class InboundBridge:
                         refs = await self._session.scalar(select(Message.context_sources).where(
                             Message.turn_id == turn_id, Message.window_id == current.id,
                             Message.attempt == delivery_turn.attempt, Message.role == "actor",
+                            *([Message.id == receipt.message_id] if receipt else []),
                         ).order_by(Message.sequence.desc()).limit(1))
                         if refs and uses_projection(refs):
                             access = await self._group_history_access(current, envelope.window_ref) if is_group else None
@@ -3779,9 +3804,8 @@ class InboundBridge:
                             ):
                                 return False
                     # 票据续跑：一起看的其余几条也算这一轮的输入，撤回任何一条都中止。
-                    if self._ticket and not is_group and await self._ticket.interrupted(
-                        self._session, window_id=delivery_turn.window_id,
-                        subject_id=subject_id, turn_id=turn_id, confirmed=confirmed,
+                    if self._ticket and not is_group and receipt and await self._ticket.interrupted(
+                        self._session, subject_id=subject_id, target=receipt, confirmed=confirmed,
                     ):
                         return False
                     source_match = Message.turn_id == turn_id
@@ -3819,6 +3843,7 @@ class InboundBridge:
                     Message.turn_id == turn_id,
                     Message.role == "actor",
                     Message.output_modality == "voice",
+                    *([Message.id == receipt.message_id, Message.attempt == receipt.attempt] if receipt else []),
                 )
                 .order_by(Message.sequence.desc())
                 .limit(1)

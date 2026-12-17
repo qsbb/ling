@@ -8,7 +8,11 @@ from sqlalchemy import update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ling.domains.attention.tickets import ClaimedTicket, followup_for
-from ling.domains.conversation.service import ConversationService, visible_to_model
+from ling.domains.conversation.service import (
+    ConversationService,
+    ReplyReceiptTarget,
+    visible_to_model,
+)
 from ling.infra.models import Message
 
 
@@ -24,9 +28,10 @@ class TicketResume:
     confirmed: str = ""
 
     async def interrupted(
-        self, session: AsyncSession, *, window_id: str, subject_id: str, turn_id: str,
+        self, session: AsyncSession, *, subject_id: str, target: ReplyReceiptTarget,
         confirmed: str = "",
     ) -> bool:
+        window_id = target.window_id
         next_batch = await followup_for(
             session, self.claim, window_id=window_id, subject_id=subject_id, merge=not confirmed,
             visible=visible_to_model(),
@@ -36,7 +41,7 @@ class TicketResume:
 
         # 待发内容不留在对话中。已发部分保留原回执，下一轮只接新消息。
         conversation = ConversationService(session, actor_id=next_batch.actor_id)
-        await conversation.retain_confirmed_reply(turn_id, window_id=window_id, confirmed=confirmed)
+        await conversation.retain_confirmed_reply(target, confirmed=confirmed)
         if not confirmed:
             await session.execute(update(Message).where(
                 Message.id.in_(self.message_ids), Message.window_id == window_id, Message.role == "user",

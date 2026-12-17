@@ -518,6 +518,16 @@ class ReplyReference:
     attachments: tuple[QuoteAttachment, ...] = ()
 
 
+@dataclass(frozen=True)
+class ReplyReceiptTarget:
+    """Identity captured from the reply before any asynchronous platform work."""
+
+    window_id: str
+    turn_id: str
+    attempt: int
+    message_id: str | None
+
+
 class ConversationService:
     def __init__(
         self, session: AsyncSession, *, actor_id: str = "actor_ling", persona_id: str | None = None
@@ -2292,39 +2302,56 @@ class ConversationService:
         )).all()
         return self._to_view(rows[0]) if len(rows) == 1 else None
 
-    async def retain_confirmed_reply(self, turn_id: str, *, window_id: str, confirmed: str) -> None:
-        """本轮已终止且不会续发。只把有回执的段留作角色说过的话。"""
-        from sqlalchemy import update
-
-        turn = await self._session.get(Turn, turn_id)
-        if turn is None or turn.window_id != window_id:
-            return
-        draft = update(Message).where(
-            Message.turn_id == turn_id, Message.window_id == window_id, Message.role == "actor",
-            Message.attempt == turn.attempt, Message.delivery_confirmed_at.is_(None),
+    async def _lock_reply_attempt(self, target: ReplyReceiptTarget) -> Turn | None:
+        return await self._session.scalar(
+            select(Turn).where(
+                Turn.id == target.turn_id, Turn.window_id == target.window_id,
+                Turn.attempt == target.attempt,
+            ).execution_options(populate_existing=True).with_for_update()
         )
-        if confirmed:
-            await self._session.execute(draft.values(text=confirmed))
-            await self.confirm_reply_delivery(turn_id, window_id=window_id)
-        else:
-            await self._session.execute(draft.values(text="", state=TurnState.stopped.value))
-            await self.set_turn_state(turn_id, TurnState.stopped)
 
-    async def confirm_reply_delivery(self, turn_id: str, *, window_id: str) -> None:
-        """Stamp the completed reply only after its full platform delivery is confirmed."""
+    async def retain_confirmed_reply(self, target: ReplyReceiptTarget, *, confirmed: str) -> None:
+        """只保留本次尝试中有回执的片段，不用迟到的回执覆盖另一次尝试。"""
         from sqlalchemy import update
 
-        turn = await self._session.get(Turn, turn_id, populate_existing=True)
-        if turn is None or turn.window_id != window_id or turn.state != TurnState.completed.value:
+        if await self._lock_reply_attempt(target) is None:
             return
-        confirmed = await self._session.scalars(update(Message).where(
-            Message.window_id == window_id, Message.turn_id == turn_id,
-            Message.role == "actor", Message.attempt == turn.attempt,
-            Message.state == TurnState.completed.value, Message.delivery_confirmed_at.is_(None),
-        ).values(delivery_confirmed_at=utcnow()).returning(Message.id))
-        from ling.domains.activity_promises import offer
+        if target.message_id is not None:
+            draft = update(Message).where(
+                Message.id == target.message_id, Message.turn_id == target.turn_id,
+                Message.window_id == target.window_id, Message.role == "actor",
+                Message.attempt == target.attempt, Message.delivery_confirmed_at.is_(None),
+                Message.state == TurnState.completed.value, Message.retracted_at.is_(None),
+                Message.recalled_at.is_(None), Message.memory_hidden_at.is_(None),
+            )
+            if confirmed:
+                await self._session.execute(draft.values(text=confirmed))
+                await self.confirm_reply_delivery(target)
+                return
+            stopped = await self._session.scalar(
+                draft.values(text="", state=TurnState.stopped.value).returning(Message.id)
+            )
+            if not stopped:
+                return
+        if not confirmed:
+            await self.set_turn_state(target.turn_id, TurnState.stopped)
 
-        for message_id in confirmed:
+    async def confirm_reply_delivery(self, target: ReplyReceiptTarget) -> None:
+        """One receipt covers only the draft selected before sending."""
+        from sqlalchemy import update
+
+        turn = await self._lock_reply_attempt(target)
+        if not target.message_id or not turn or turn.state != TurnState.completed.value:
+            return
+        message_id = await self._session.scalar(update(Message).where(
+            Message.id == target.message_id, Message.turn_id == target.turn_id,
+            Message.window_id == target.window_id, Message.role == "actor", Message.attempt == target.attempt,
+            Message.state == TurnState.completed.value, Message.delivery_confirmed_at.is_(None),
+            Message.recalled_at.is_(None), Message.retracted_at.is_(None), Message.memory_hidden_at.is_(None),
+        ).values(delivery_confirmed_at=utcnow()).returning(Message.id))
+        if message_id:
+            from ling.domains.activity_promises import offer
+
             await offer(self._session, actor=self._actor_id, message_id=message_id)
 
     async def append_confirmed_focus_part(

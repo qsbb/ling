@@ -101,3 +101,90 @@ async def test_pinning_and_reusing_a_reply_recheck_its_attempt(
         (await db.get_one(Message, message)).delivery_confirmed_at = None
     async with session_scope() as db:
         assert await db.scalar(live) is None
+
+
+@pytest.mark.parametrize("advance", [False, True])
+async def test_inbound_receipt_only_confirms_its_original_draft(
+    logged_in: TestEnv, monkeypatch: pytest.MonkeyPatch, advance: bool,
+) -> None:
+    from ling.kernel.bridge import InboundBridge
+    from tests.integration.test_independent_activity import _Platform
+    from tests.integration.test_independent_onebot import _install, _qq, _row
+    from tests.integration.test_onebot_loop import _bind
+
+    deliver = InboundBridge._deliver
+    originals: list[str] = []
+
+    async def late_receipt(self, **kwargs):
+        delivery = await deliver(self, **kwargs)
+        assert delivery.delivered
+        db = self._session
+        original = (await db.scalars(select(Message).where(
+            Message.turn_id == kwargs["turn_id"], Message.role == "actor",
+        ))).one()
+        assert original.delivery_confirmed_at is None
+        originals.append(original.id)
+        turn = await db.get_one(Turn, original.turn_id)
+        if advance:
+            turn.attempt += 1
+        db.add(Message(
+            id="later_draft", text="展出的照片都取回来了。", window_id=turn.window_id,
+            turn_id=turn.id, sequence=original.sequence + 1, role="actor", state=original.state,
+            attempt=turn.attempt, origin=original.origin, context_sources=[],
+        ))
+        await db.flush()
+        return delivery
+
+    monkeypatch.setattr(InboundBridge, "_deliver", late_receipt)
+    await _install(logged_in, _Platform())
+    await _bind(logged_in)
+    await _qq(logged_in, 682010, RAW)
+    window = (await _row(RAW)).window_id
+    assert len(originals) == 1
+    async with session_scope() as db:
+        draft = await db.get_one(Message, "later_draft")
+        assert draft.window_id == window and draft.delivery_confirmed_at is None
+        original = await db.get_one(Message, originals[0])
+        assert (original.delivery_confirmed_at is None) is advance
+
+
+async def test_delayed_receipt_does_not_accept_another_attempt_or_message(
+    logged_in: TestEnv, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from ling.domains.conversation.service import ConversationService, ReplyReceiptTarget
+
+    window, actor, turn_id = await reply(logged_in, monkeypatch)
+    newer, extra = "寄给你的书已经到了。", "书店也打烊啦。"
+    async with session_scope() as db:
+        original = await db.get_one(Message, actor)
+        turn = await db.get_one(Turn, turn_id)
+        delayed = ReplyReceiptTarget(window, turn_id, turn.attempt, actor)
+        turn.attempt += 1
+        current = ReplyReceiptTarget(window, turn_id, turn.attempt, "current")
+        for number, (key, body) in enumerate((("current", newer), ("extra", extra)), 1):
+            db.add(Message(
+                id=key, text=body, window_id=window, role="actor", turn_id=turn_id,
+                sequence=original.sequence + number, attempt=turn.attempt, state=original.state,
+                origin=original.origin, context_sources=[],
+            ))
+    async with session_scope() as db:
+        service = ConversationService(db)
+        await service.confirm_reply_delivery(delayed)
+        await service.retain_confirmed_reply(delayed, confirmed="错了。")
+        await service.retain_confirmed_reply(delayed, confirmed="")
+        assert (await db.get_one(Message, "current")).text == newer
+        assert (await db.get_one(Message, actor)).text == CLAIM
+        assert not await db.scalar(select(Message.id).where(
+            Message.turn_id == turn_id, Message.role == "actor", Message.delivery_confirmed_at.is_not(None),
+        ))
+    _, before = await render(logged_in, window, CHECK)
+    assert RAW in before and CLAIM not in before and newer not in before and extra not in before
+    async with session_scope() as db:
+        service = ConversationService(db)
+        await service.confirm_reply_delivery(current)
+        await service.confirm_reply_delivery(current)
+        assert (await db.get_one(Message, "current")).delivery_confirmed_at is not None
+        for key in (actor, "extra"):
+            assert (await db.get_one(Message, key)).delivery_confirmed_at is None
+    _, after = await render(logged_in, window, CHECK)
+    assert RAW in after and newer in after and CLAIM not in after and extra not in after
