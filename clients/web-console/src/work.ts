@@ -8,6 +8,7 @@ export interface Item {
   objective: string;
   note?: string;
   wake_at?: string;
+  waiting?: { condition: 'goal_changed' | 'knowledge_changed'; query?: string; until?: string } | null;
   deadline?: string;
   latest?: number;
   last_cycle?: number;

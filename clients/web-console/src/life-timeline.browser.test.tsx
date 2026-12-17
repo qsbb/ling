@@ -1509,3 +1509,47 @@ for (const width of [375, 1440]) {
     await button('打开 #254').waitFor();
   }, TIMEOUT);
 }
+
+for (const width of [375, 1440]) {
+  it(`持续事项在 ${width} 显示等待的事实和上限，可恢复条件或另行改期`, async ctx => {
+    if (skip(ctx)) return;
+    const page = await openRoute('/world', { width, height: 866 }, 'life-presence');
+    page.setDefaultTimeout(3000);
+    const actions: string[] = [];
+    const query = '春天花期' + 'lilac'.repeat(40);
+    let state = 'knowledge_changed';
+    let version = 5;
+    await page.route('**/v1/work**', async route => {
+      const path = new URL(route.request().url()).pathname;
+      if (path.endsWith('/commands')) {
+        const data = route.request().postDataJSON();
+        actions.push(data.action);
+        version++;
+        state = data.action === 'pause' ? 'paused' : data.action === 'resume' ? 'knowledge_changed' : 'ready';
+      }
+      const item = { id: 'watch', version, revision: 1, state, source: 'owner', objective: '花期日历',
+        delivery: { mode: 'none', state: 'none' }, budget: 20, spent: 2, wake_at: '2030-03-01T03:20:00Z',
+        waiting: state === 'ready' ? null : { condition: 'knowledge_changed', query, until: '2030-03-02T05:42:00Z' } };
+      return route.fulfill(json(path === '/v1/work' ? [item] : { ...item, plan: [], attempts: [] }));
+    });
+    await page.getByText('持续事项', { exact: true }).click();
+    const panel = page.locator('.work-panel');
+    const button = (name: string) => panel.getByRole('button', { name, exact: true });
+    await panel.getByRole('button', { name: /花期日历/ }).click();
+    await panel.getByText('等待共享资料更新', { exact: false }).first().waitFor();
+    await panel.getByText(query, { exact: false }).first().waitFor();
+    await panel.getByText(/最晚等到/).waitFor();
+    expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(width);
+    await button('暂停工作').click();
+    await button('继续工作').waitFor();
+    await panel.getByText(/继续后仍等/).waitFor();
+    await button('继续工作').click();
+    await button('暂停工作').waitFor();
+    await button('改约与控制').click();
+    await panel.getByLabel('调整时间').fill('2031-03-01T00:00');
+    await button('改为此时开始').click();
+    await panel.getByText(/最晚等到/).waitFor({ state: 'detached' });
+    expect(await panel.getByText(query, { exact: false }).count()).toBe(0);
+    expect(actions).toEqual(['pause', 'resume', 'reschedule']);
+  }, TIMEOUT);
+}
