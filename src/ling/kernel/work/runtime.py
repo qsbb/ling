@@ -36,7 +36,7 @@ from ling.infra.security import new_id
 from ling.kernel.behavior import request_behavior
 from ling.kernel.private_practice import emergency_stopped
 from ling.kernel.solitude import config
-from ling.kernel.work import boundaries, calls, children, delivery
+from ling.kernel.work import boundaries, calls, children, delivery, probes
 from ling.settings.service import published_life_policy
 
 logger = logging.getLogger(__name__)
@@ -576,7 +576,11 @@ async def run(stop, settings, current_router):
     async with asyncio.TaskGroup() as group:
         for _ in range(3):
             group.create_task(children.pump(stop, settings, current_router))
-        await _parent(stop, settings, current_router)
+        diagnostics = group.create_task(probes.pump(stop, settings))
+        try:
+            await _parent(stop, settings, current_router)
+        finally:
+            diagnostics.cancel()
 
 
 async def _parent(stop, settings, current_router):

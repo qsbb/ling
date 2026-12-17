@@ -1,7 +1,10 @@
 """Owner controls, restricted to personal work and this owner's own private requests."""
 
+from typing import Literal
+
 from fastapi import APIRouter, Depends, Header, Response
-from sqlalchemy import or_, select
+from pydantic import Field
+from sqlalchemy import delete, or_, select
 
 from ling.api.deps import DbSession, SettingsDep
 from ling.api.errors import LingError, not_found
@@ -10,10 +13,10 @@ from ling.capabilities import agent_runners
 from ling.contracts.v1 import ErrorCode
 from ling.domains.agenda.timeline import resolve_plan_timezone
 from ling.domains.work import jobs, plan, service
-from ling.domains.work.contracts import Command, Options, Request
+from ling.domains.work.contracts import Command, Options, Request, Strict
 from ling.domains.work.observations import observed_drafts
-from ling.infra.models import WorkEvent, WorkPolicy, WorkRow, utcnow
-from ling.kernel.work import boundaries, calls, domain_tools, external
+from ling.infra.models import WorkEvent, WorkPolicy, WorkRow, WorkRunnerProbe, utcnow
+from ling.kernel.work import boundaries, calls, domain_tools, external, probes
 
 
 def no_cache(response: Response):
@@ -264,23 +267,37 @@ async def change(
 @router.get("/agent-runners")
 async def options(db: DbSession, auth: OwnerAuth, settings: SettingsDep):
     revision, saved = await service.policy(db, settings.actor_id)
-    bindings = {}
-    for name in ["codex", "dsh", "pi"]:
-        spec = agent_runners.binding(name)
-        if spec:
-            bindings[name] = {
-                "image": spec.image,
-                "provider": spec.provider,
-                "model": spec.model,
-                "network": spec.network,
-                "protocol": agent_runners.protocol(name, spec),
-            }
-    return dict(revision=revision, options=saved, bindings=bindings)
+    return dict(
+        revision=revision, options=saved, **await probes.overview(db, settings.actor_id, revision)
+    )
+
+
+class ProbeRequest(Strict):
+    via: Literal["api", "worker"] = "api"
+    expected: int | None = Field(default=None, ge=0, strict=True)
 
 
 @router.post("/agent-runners/{name}/probe")
-async def probe(name: str, auth: OwnerWrite):
-    return await agent_runners.probe(name)
+async def probe(
+    name: str,
+    auth: OwnerWrite,
+    db: DbSession,
+    settings: SettingsDep,
+    response: Response,
+    data: ProbeRequest | None = None,
+    request_key: str | None = Header(None, alias="Idempotency-Key", min_length=1, max_length=128),
+):
+    if name not in agent_runners.NAMES:
+        raise not_found("执行器未绑定")
+    if data is not None and data.via == "worker":
+        try:
+            service.ensure(request_key and data.expected is not None, "缺少请求标识或设置版本")
+            item = await probes.enqueue(db, settings.actor_id, name, data.expected, request_key)
+        except service.Conflict as exc:
+            raise conflict(exc) from exc
+        response.status_code = 202
+        return item
+    return {"via": "api", **await agent_runners.probe(name), "checked_at": utcnow()}
 
 
 @router.put("/agent-runners")
@@ -294,4 +311,9 @@ async def configure(
     await db.merge(
         WorkPolicy(actor_id=settings.actor_id, revision=revision + 1, options=data.model_dump())
     )
-    return dict(revision=revision + 1, options=data)
+    await db.execute(delete(WorkRunnerProbe).where(WorkRunnerProbe.actor_id == settings.actor_id))
+    return dict(
+        revision=revision + 1,
+        options=data,
+        **await probes.overview(db, settings.actor_id, revision + 1),
+    )

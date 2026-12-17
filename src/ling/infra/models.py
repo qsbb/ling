@@ -4507,3 +4507,19 @@ class WorkPolicy(Base):
     actor_id: Mapped[str] = mapped_column(String(64), primary_key=True)
     revision: Mapped[int] = mapped_column()
     options: Mapped[dict] = mapped_column(JSONB)
+
+
+class WorkRunnerProbe(Base):
+    __tablename__ = "work_runner_probes"
+
+    actor_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    name: Mapped[str] = mapped_column(String(32), primary_key=True)
+    probe_id: Mapped[str] = mapped_column(String(64))
+    revision: Mapped[int] = mapped_column()
+    request_key: Mapped[str] = mapped_column(String(64))
+    binding: Mapped[str] = mapped_column(String(64))
+    state: Mapped[str] = mapped_column(String(32))
+    requested_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    checked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    result: Mapped[dict] = mapped_column(JSONB)
