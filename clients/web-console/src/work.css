@@ -66,3 +66,7 @@
 .work-steps span { min-width: 0; flex: 1 1 125px; }
 .work-steps strong { color: var(--ink-soft); font-size: 12px; }
 .work-steps li > small { display: block; }
+
+.goal-directions { margin: 22px 0; }
+.goal-directions .life-section { margin: 0 auto 0 0; }
+.goal-directions .life-list__main { flex: 1 1 145px; }

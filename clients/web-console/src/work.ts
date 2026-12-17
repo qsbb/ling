@@ -52,6 +52,7 @@ export interface TextCheck {
   present: boolean;
 }
 export interface Detail extends Item {
+  direction?: { title: string; state: string; note: string } | null;
   job_check?: { kind: 'desktop' | 'media' | 'notepad' | 'video'; required: boolean; passed: boolean };
   job_result?: { kind: 'media' | 'desktop'; state: string; description?: string; origin?: string; verified?: boolean };
   checks?: TextCheck[];

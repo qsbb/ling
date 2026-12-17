@@ -2,7 +2,6 @@ import { useCallback, useEffect, useState } from 'react';
 import { api } from '../api';
 import type {
   ActivityResponse,
-  GoalsResponse,
   LifeTimelineOut,
   ProactiveOpportunity,
   ProactiveResponse,
@@ -31,6 +30,7 @@ import { ContinuityControls } from './ContinuityControls';
 import { ActivitySchedule } from './ActivitySchedule';
 import '../life-day.css';
 import { WorkDisclosure } from './WorkPanel';
+import { GoalDirections } from './GoalDirections';
 
 export const WORLD_TABS: readonly PageTabSpec<WorldTab>[] = [
   { key: 'now', label: '此刻与日程', testid: 'world-tab-now' },
@@ -92,33 +92,22 @@ function LifeRecords({
   activity,
   proactive,
   syncVersion,
+  onDirectionChanged,
   onSyncProactive,
 }: {
   activity: ActivityResponse | null;
   proactive: ProactiveResponse | null;
   syncVersion: number;
+  onDirectionChanged?: () => void;
   onSyncProactive: () => Promise<void>;
 }) {
-  const [goalsData, setGoalsData] = useState<GoalsResponse | null>(null);
   const [error, setError] = useState<ExplainedError | null>(null);
   const [cancelling, setCancelling] = useState<string | null>(null);
 
-  const loadGoals = useCallback(async () => {
-    setError(null);
-    try {
-      setGoalsData(await api.goals());
-    } catch (cause) {
-      setError(explainError(cause));
-    }
-  }, []);
-
-  useEffect(() => {
-    void loadGoals();
-  }, [loadGoals, syncVersion]);
-
   const handleChanged = useCallback(async () => {
-    await Promise.all([loadGoals(), onSyncProactive()]);
-  }, [loadGoals, onSyncProactive]);
+    setError(null);
+    await onSyncProactive();
+  }, [onSyncProactive]);
 
   const handleCancelShare = async (opportunityId: string) => {
     setCancelling(opportunityId);
@@ -134,7 +123,6 @@ function LifeRecords({
   };
 
   const history = activity?.history ?? [];
-  const goals = goalsData?.goals ?? [];
 
   return (
     <div className="life-full-schedule__body life-records">
@@ -146,7 +134,7 @@ function LifeRecords({
           </button>
         </div>
       ) : null}
-      {!goalsData && !error ? <p className="page__hint">正在读取生活记录…</p> : null}
+      {onDirectionChanged && <GoalDirections syncVersion={syncVersion} onSaved={onDirectionChanged} />}
 
       <h2 className="life-section">活动记录</h2>
       {history.length > 0 ? (
@@ -194,22 +182,6 @@ function LifeRecords({
             <p className="page__hint">没有待发的主动机会。</p>
           )}
           <ProactiveHistory records={proactive.recent ?? []} defaultOpen />
-
-          <h2 className="life-section">目标</h2>
-          {goals.length ? (
-            <ul className="life-list">
-              {goals.map((goal) => (
-                <li key={goal.goal_id} className="life-list__row">
-                  <span className="life-list__main">{goal.title}</span>
-                  <span className="life-list__meta">
-                    {goal.horizon} · {goal.state} · {Math.round(goal.progress * 100)}%
-                  </span>
-                </li>
-              ))}
-            </ul>
-          ) : (
-            <p className="page__hint">还没有目标。</p>
-          )}
         </>
       ) : null}
     </div>
@@ -459,7 +431,7 @@ export function LifeNowPage({ onBack, liveActivity, practiceOwner = false }: {
           </details>
         ) : null}
         <LifeCalendarDisclosure />
-        {practiceOwner && <WorkDisclosure />}
+        {practiceOwner && <WorkDisclosure syncVersion={syncVersion} />}
         <details
           className="life-full-schedule life-records-disclosure"
           open={showRecords}
@@ -471,6 +443,7 @@ export function LifeNowPage({ onBack, liveActivity, practiceOwner = false }: {
               activity={activity}
               proactive={proactiveSummary}
               syncVersion={syncVersion}
+              onDirectionChanged={practiceOwner ? () => setSyncVersion(v => v + 1) : undefined}
               onSyncProactive={load}
             />
           ) : null}

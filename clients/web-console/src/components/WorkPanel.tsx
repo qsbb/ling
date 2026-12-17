@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
-import { api } from '../api';
+import { directionState, useDirections } from './GoalDirections';
 import { explainError } from '../errors';
 import { formatSessionTime } from '../format';
 import type { GoalRecord } from '../types';
@@ -64,10 +64,13 @@ function windowTitle(w: WorkWindow) {
   return [w.title, w.channel === 'web' ? 'Web' : w.channel, w.window_id.slice(-6)].join(' · ');
 }
 
-function NewWork({ done }: { done: () => void }) {
+function NewWork({ done, syncVersion }: { done: () => void; syncVersion: number }) {
   const [sessions, setSessions] = useState<WorkWindow[]>([]);
   const [failedWindows, setFailedWindows] = useState(false);
-  const [goals, setGoals] = useState<GoalRecord[]>([]);
+  const { goals, refresh, error: goalError } = useDirections(syncVersion);
+  const [goal, selectGoal] = useState<GoalRecord>();
+  const available = goals?.filter(g => g.state === 'active') ?? [];
+  const staleGoal = goal && !available.some(g => g.goal_id === goal.goal_id && g.revision === goal.revision);
   const [jobs, setJobs] = useState<LinkedJob[]>([]);
   const [source, setSource] = useState('');
   const linked = jobs.find(j => j.ref === source);
@@ -82,16 +85,16 @@ function NewWork({ done }: { done: () => void }) {
       if (Array.isArray(rows)) setSessions(rows);
       else setFailedWindows(true);
     }).catch(() => setFailedWindows(true));
-    api.goals().then(data => setGoals(data.goals)).catch(() => setGoals([]));
     work.sources().then(rows => setJobs(rows)).catch(() => setJobs([]));
   }, []);
   const submit = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
+    if (staleGoal) return;
     const form = new FormData(event.currentTarget);
     const field = (key: string) => String(form.get(key) ?? '').trim();
     const data = { checks: readChecks(form), objective: field('objective'), requirements: field('requirements'), material: field('material'),
       delivery, job: source || null, ...(linked ? { require_job: form.has('require_job') } : {}),
-      window_id: linked?.window_id || field('window') || null, goal_id: field('goal') || null,
+      window_id: linked?.window_id || field('window') || null, goal_id: goal?.goal_id ?? null, goal_revision: goal?.revision,
       interval_days: repeat ? Number(repeat) : null, missed: field('missed') || 'once',
       due: instant(field('due')), deadline: instant(field('deadline')) };
     const fingerprint = JSON.stringify(data);
@@ -99,7 +102,7 @@ function NewWork({ done }: { done: () => void }) {
     setBusy(true);
     setError('');
     try { await work.create(data, previous.current.key); done(); }
-    catch (e) { setError(explainError(e).reason); }
+    catch (e) { setError(explainError(e).reason); if (goal) void refresh(); }
     finally { setBusy(false); }
   };
   return <form onSubmit={submit} className="work-fields">
@@ -121,10 +124,15 @@ function NewWork({ done }: { done: () => void }) {
         ? <small>{original ? windowTitle(original) : '原私聊'} · 读取前需核对本次视频和模型。</small>
         : linked && <small>等原作业结束后继续。{linked.window_id ? '视频描述仅用于原私聊。' : '仅读取桌面执行状态。'}</small>}
     {linked && <JobRequirement key={linked.ref} kind={linked.ref.slice(0, linked.ref.indexOf(':'))} />}
-    {goals.length > 0 && <label>关联方向<select name="goal">
-      <option value="">不关联</option>{goals.filter(g => g.state === 'active').map(g =>
-        <option key={g.goal_id} value={g.goal_id}>{g.title}</option>)}
+    {(available.length > 0 || goal) && <label>关联方向<select name="goal"
+      value={staleGoal ? 'stale' : goal?.goal_id ?? ''}
+      onChange={e => selectGoal(available.find(g => g.goal_id === e.target.value))}>
+      {staleGoal && <option disabled value="stale">请重新选择</option>}
+      <option value="">不关联</option>
+      {available.map(g => <option key={g.goal_id} value={g.goal_id}>{g.title}</option>)}
     </select></label>}
+    {goalError && <p role="alert">暂时读不到方向。<button type="button" className={button} onClick={() => void refresh()}>重试</button></p>}
+    {staleGoal ? <p role="alert">所选方向已变化，请重新选择。</p> : goal?.note && <small>{goal.note}</small>}
     <div className="work-pair">
       <label>开始时间<input name="due" type="datetime-local" required={!!repeat} /></label>
       <label>截止时间<input name="deadline" type="datetime-local" /></label>
@@ -148,7 +156,7 @@ function NewWork({ done }: { done: () => void }) {
     </label>}
     {!linked?.window_id && failedWindows && <small role="alert">未能读取可用私聊，请重新打开表单。</small>}
     {error && <p role="alert">{error}</p>}
-    <button className={button} disabled={busy}>登记事项</button>
+    <button className={button} disabled={busy || !!staleGoal}>登记事项</button>
   </form>;
 }
 
@@ -419,6 +427,10 @@ function Progress({ item, reload }: { item: Item; reload: () => void }) {
     {error && <p role="alert">{error}</p>}
     {detail && detail.version === item.version && <>
       {detail.requirements && <p>{detail.requirements}</p>}
+      {detail.direction && !item.sources_changed && <div className="work-branch">
+        <p>关联方向 · {detail.direction.title} · {directionState(detail.direction.state)}</p>
+        {detail.direction.note && <small>{detail.direction.note}</small>}
+      </div>}
       {detail.waiting && !item.sources_changed && <div className="work-branch">
         {item.state === 'paused' && <p>继续后仍等{detail.waiting.condition === 'knowledge_changed' ? '资料' : '方向'}更新</p>}
         {detail.waiting.query && <p>查找「{detail.waiting.query}」</p>}
@@ -499,7 +511,7 @@ function Progress({ item, reload }: { item: Item; reload: () => void }) {
   </fieldset>;
 }
 
-export function WorkPanel() {
+export function WorkPanel({ syncVersion = 0 }: { syncVersion?: number }) {
   const [items, setItems] = useState<Item[]>([]);
   const [selected, select] = useState('');
   const [creating, create] = useState(false);
@@ -524,7 +536,7 @@ export function WorkPanel() {
       <button className={button} onClick={() => create(!creating)}>{creating ? '收起表单' : '新建事项'}</button>
       <button className={button} onClick={() => void load()}>刷新</button>
     </div>
-    {creating && <NewWork done={() => { create(false); void load(); }} />}
+    {creating && <NewWork syncVersion={syncVersion} done={() => { create(false); void load(); }} />}
     {error && <p role="alert">{error}</p>}
     {!error && !items.length && !creating && <p className="page__hint">还没有持续事项。</p>}
     {items.map(item => <article key={item.id}>
@@ -539,10 +551,10 @@ export function WorkPanel() {
   </div>;
 }
 
-export function WorkDisclosure() {
+export function WorkDisclosure({ syncVersion = 0 }: { syncVersion?: number }) {
   const [open, setOpen] = useState(false);
   return <details className="life-full-schedule" onToggle={e => setOpen(e.currentTarget.open)}>
     <summary>持续事项</summary>
-    {open && <WorkPanel />}
+    {open && <WorkPanel syncVersion={syncVersion} />}
   </details>;
 }

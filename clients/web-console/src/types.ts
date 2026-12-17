@@ -1862,6 +1862,7 @@ export interface ActivityResponse {
 
 export interface GoalRecord {
   goal_id: string;
+  revision: string;
   title: string;
   horizon: string;
   state: string;

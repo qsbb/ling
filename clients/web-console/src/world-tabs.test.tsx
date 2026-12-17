@@ -20,6 +20,7 @@ describe('LifeNowPage unified tabs and single h1', () => {
   it('keeps header and PageTabs mounted on tab=rhythm with a single h1 and deduplicated proactive fetch', async () => {
     window.history.replaceState(null, '', '/world');
     let proactiveCalls = 0;
+    let goalCalls = 0;
     vi.stubGlobal(
       'fetch',
       vi.fn(async (input: RequestInfo | URL) => {
@@ -74,7 +75,10 @@ describe('LifeNowPage unified tabs and single h1', () => {
             share_pause: { paused: false, until: null },
           });
         }
-        if (path === '/v1/goals') return json({ goals: [] });
+        if (path === '/v1/goals') {
+          goalCalls += 1;
+          return json({ goals: [] });
+        }
         if (path === '/v1/settings/config') {
           return json({
             life: {
@@ -99,7 +103,9 @@ describe('LifeNowPage unified tabs and single h1', () => {
     expect(proactiveCalls).toBe(1);
 
     fireEvent.click(screen.getByText('更多生活记录'));
-    await screen.findByRole('heading', { name: '目标' });
+    await screen.findByRole('heading', { name: '活动记录' });
+    expect(screen.queryByRole('region', { name: '方向' })).toBeNull();
+    expect(goalCalls).toBe(0);
     expect(proactiveCalls).toBe(1);
 
     fireEvent.click(screen.getByRole('tab', { name: '生活节奏' }));

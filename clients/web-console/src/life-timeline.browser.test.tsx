@@ -654,7 +654,7 @@ it('分享状态读取失败时保留投递历史，并区分暂停和可用状�
       await page.getByText('更多生活记录', { exact: true }).click();
       await page.getByRole('heading', { name: '活动记录', exact: true }).waitFor();
       await page.getByRole('heading', { name: '主动联系', exact: true }).waitFor();
-      await page.getByRole('heading', { name: '目标', exact: true }).waitFor();
+      await page.getByRole('heading', { name: '方向', exact: true }).waitFor();
       await assertNoHorizontalOverflow(page, 'life 375 更多记录', ['page']);
       await page.getByRole('tab', { name: '生活节奏' }).click();
       await page.getByText('改的是「它自己在干嘛」').waitFor();
@@ -2020,5 +2020,104 @@ for (const width of [375, 1440]) {
     expect(incoming).toHaveLength(1);
     expect(incoming[0]).toMatchObject({ window_id: original.window_id, delivery: 'none', job: null });
     expect(await panel.getByRole('button', { name: /授权交付|授权通知/ }).count()).toBe(0);
+  }, TIMEOUT);
+}
+
+for (const width of [375, 1440]) {
+  it(`独立方向可在 ${width} 修订，保留冲突草稿并同步关联选择`, async ctx => {
+    if (skip(ctx)) return;
+    const page = await openRoute('/world', { width, height: 880 }, 'life-presence');
+    page.setDefaultTimeout(5000);
+    const title = '黄昏的水彩';
+    let goals: Record<string, string>[] = [];
+    const keys: string[] = [];
+    const edits: Record<string, string>[] = [];
+    let work: Record<string, string> | undefined;
+    await page.route('**/v1/work**', route => {
+      const req = route.request();
+      const path = new URL(req.url()).pathname;
+      const item = { id: 'w1', version: 1, revision: 1, source: 'owner', objective: '继续调色',
+        state: 'ready', delivery: { mode: 'none', state: 'none' }, budget: 12, spent: 0 };
+      if (path === '/v1/work' && req.method() === 'POST') {
+        work = req.postDataJSON();
+        return route.fulfill(json(item, 202));
+      }
+      if (path === '/v1/work' && work) return route.fulfill(json([item]));
+      if (path === '/v1/work/w1') {
+        return route.fulfill(json({ ...item, requirements: '', direction: goals[0], plan: [], attempts: [] }));
+      }
+      return route.fulfill(json([]));
+    });
+    await page.route('**/v1/goals**', route => {
+      const req = route.request();
+      if (req.method() === 'GET') return route.fulfill(json({ goals }));
+      const body = req.postDataJSON();
+      if (req.method() === 'POST') {
+        keys.push(req.headers()['idempotency-key'] ?? '');
+        if (keys.length === 1) return route.abort();
+        goals = [{ ...body, goal_id: 'g1', revision: 'one', state: 'active' }];
+      } else {
+        edits.push({ ...body, path: new URL(req.url()).pathname, method: req.method() });
+        if (edits.length === 1) {
+          goals = [{ ...goals[0], revision: 'two', note: '另一端的想法' }];
+          return route.fulfill(json({ error: { code: 'conflict', message: '方向已更新' } }, 409));
+        }
+        goals = [{ ...goals[0], ...body, revision: 'v' + edits.length }];
+      }
+      return route.fulfill(json(goals[0]));
+    });
+    await page.getByText('持续事项', { exact: true }).click();
+    await page.getByRole('button', { name: '新建事项' }).click();
+    await page.getByLabel('想交给她的事').fill('继续调色');
+    await page.getByText('更多生活记录', { exact: true }).click();
+    const area = page.getByRole('region', { name: '方向', exact: true });
+    const button = (name: string) => area.getByRole('button', { name, exact: true });
+    await button('记一个方向').click();
+    await area.getByLabel('方向名称').fill(title);
+    await area.getByLabel('现在的想法').fill('在车站画晚霞');
+    await button('保存方向').click();
+    await area.getByRole('alert').waitFor();
+    expect(await area.getByLabel('方向名称').inputValue()).toBe(title);
+    await button('保存方向').click();
+    await button('调整' + title).waitFor();
+    expect(keys).toHaveLength(2);
+    expect(keys[0]).toBeTruthy();
+    expect(keys[1]).toBe(keys[0]);
+    expect(goals[0]).toMatchObject({ title, note: '在车站画晚霞', horizon: 'long' });
+    await page.getByLabel('关联方向').selectOption('g1');
+    await button('调整' + title).click();
+    await area.getByLabel('现在的想法').fill('本地尚未保存');
+    await button('保存方向').click();
+    await area.getByText('另一端的想法', { exact: true }).first().waitFor();
+    expect(await area.getByLabel('现在的想法').inputValue()).toBe('本地尚未保存');
+    expect(await button('保存方向').isDisabled()).toBe(true);
+    expect(edits).toHaveLength(1);
+    await assertNoHorizontalOverflow(page, '方向冲突 ' + width, ['page']);
+    await button('使用最新内容').click();
+    expect(await area.getByLabel('现在的想法').inputValue()).toBe('另一端的想法');
+    await area.getByLabel('当前打算').selectOption('dropped');
+    await area.getByLabel('现在的想法').fill('留到春天再想');
+    await button('保存方向').click();
+    await area.getByRole('listitem').getByText('留到春天再想', { exact: true }).waitFor();
+    expect(edits[1]).toMatchObject({ method: 'PATCH', path: '/v1/goals/g1', expected: 'two', state: 'dropped' });
+    expect(await area.innerText()).toContain('已放下');
+    expect(await area.innerText()).not.toMatch(/dropped|long|0%/);
+    const submit = page.getByRole('button', { name: '登记事项', exact: true });
+    await page.getByText('所选方向已变化，请重新选择。', { exact: true }).waitFor();
+    expect(await submit.isDisabled()).toBe(true);
+    await page.getByLabel('关联方向').selectOption('');
+    expect(await page.getByLabel('想交给她的事').inputValue()).toBe('继续调色');
+    expect(await submit.isDisabled()).toBe(false);
+    await button('调整' + title).click();
+    await area.getByLabel('当前打算').selectOption('active');
+    await button('保存方向').click();
+    await page.getByLabel('关联方向').selectOption('g1');
+    expect(edits[2]).toMatchObject({ expected: 'v2', state: 'active' });
+    await submit.click();
+    await page.getByRole('button', { name: /继续调色/ }).click();
+    expect(work).toMatchObject({ goal_id: 'g1', goal_revision: 'v3', objective: '继续调色' });
+    await page.getByText('关联方向 · 黄昏的水彩 · 还想做', { exact: true }).waitFor();
+    await page.locator('.work-detail').getByText('留到春天再想', { exact: true }).waitFor();
+    await assertNoHorizontalOverflow(page, '方向列表 ' + width, ['page']);
   }, TIMEOUT);
 }
