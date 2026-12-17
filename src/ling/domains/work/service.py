@@ -291,12 +291,27 @@ async def create(
     return w
 
 
+def live_artifact(w, ev):
+    if ev.revision != w.revision:
+        return False
+    step = ev.data.get("step")
+    done = w.progress.get("done", {})
+    if step:
+        return done.get(step) == {"ref": ev.seq, "digest": ev.data["digest"]}
+    # Earlier planned writes have no step label. Only the retained bindings prove
+    # which of those versions still belongs to the current plan.
+    if "step" not in ev.data and "plan" in w.progress:
+        return any(v["ref"] == ev.seq and v["digest"] == ev.data["digest"] for v in done.values())
+    return True
+
+
 async def artifact(db, w, seq, *, historical=False):
     ev = await db.get(WorkEvent, (w.id, seq)) if seq else None
     if (
         not ev
         or ev.kind != "artifact"
         or (not historical and ev.revision != w.revision)
+        or (ev.revision == w.revision and not live_artifact(w, ev))
         or digest(ev.data["body"]) != ev.data["digest"]
     ):
         return None

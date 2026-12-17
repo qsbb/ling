@@ -25,7 +25,13 @@ def plan(w, steps):
         if nodes[key] == old.get(key) and set(graph[key]) <= stable:
             stable.add(key)
     done = {k: v for k, v in w.progress.get("done", {}).items() if k in stable}
+    # A reintroduced step with the same name must earn fresh evidence.
+    dropped = len(done) != len(w.progress.get("done", {}))
+    if dropped:
+        latest = max((v["ref"] for v in done.values() if isinstance(v["ref"], int)), default=None)
+        update_progress(w, latest=latest, verified=None, note=None, observation=None)
     update_progress(w, plan=list(nodes.values()), done=done)
+    return dropped
 
 
 def ready(p, node):
@@ -72,6 +78,11 @@ def matches(w, a):
         "plan" in a.package
         and a.package["plan"] == signature(w.progress, name)
         and (not done or done["ref"] == a.id)
+        and (
+            not a.package.get("input_step")
+            or w.progress.get("done", {}).get(a.package["input_step"], {}).get("ref")
+            == a.package.get("ref")
+        )
     )
 
 

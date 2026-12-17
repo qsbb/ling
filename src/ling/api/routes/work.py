@@ -150,6 +150,7 @@ async def events(wid: str, db: DbSession, auth: OwnerAuth, settings: SettingsDep
             at=e.at,
             activity=e.activity_id,
             digest=e.data.get("digest"),
+            readable=e.kind == "artifact" and service.live_artifact(w, e),
             reason=e.data.get("reason"),
         )
         for e in await db.scalars(q)

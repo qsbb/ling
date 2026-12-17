@@ -98,6 +98,7 @@ async def manage(db, w, d, now, *, permit):
             "task": d.text,
             "step": d.step,
             "input": material,
+            "input_step": ev.data.get("step") if ev else None,
             "ref": d.ref,
             "base": digest(material),
             "policy": rev,

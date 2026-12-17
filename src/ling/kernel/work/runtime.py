@@ -257,9 +257,9 @@ async def apply(db, w, a, d, now):
         observe(w, {"switch": d.target}, progress=False)
         record(db, w, "switch")
     elif d.action == "plan":
-        plan.plan(w, d.steps)
+        dropped = plan.plan(w, d.steps)
         await children.invalidate(db, w)
-        observe(w, {"plan": [s.name for s in d.steps]}, progress=False)
+        observe(w, {"plan": [s.name for s in d.steps]}, progress=dropped)
         record(db, w, "plan", {"steps": w.progress["plan"]})
     elif d.action == "search":
         from ling.kernel.independent_activity import search_observation
@@ -306,7 +306,12 @@ async def apply(db, w, a, d, now):
         if last and last.data["digest"] == fp:
             observe(w, {"duplicate": last.seq}, progress=False)
             return
-        ev = record(db, w, "artifact", {"body": d.text, "digest": fp, "base": p.get("latest")})
+        ev = record(
+            db,
+            w,
+            "artifact",
+            {"body": d.text, "digest": fp, "base": p.get("latest"), "step": d.step},
+        )
         await db.flush()
         db.expire(ev, ["data"])
         await db.refresh(ev)
