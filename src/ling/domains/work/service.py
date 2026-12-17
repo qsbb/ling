@@ -874,6 +874,11 @@ async def control(
                 w.source = {**w.source, "checks": [item.model_dump() for item in c.checks]}
             w.progress = {k: v for k, v in w.progress.items() if k == "external_blocked"}
             w.deadline = c.due or w.deadline
+            if message and w.delivery["mode"] != "none":
+                # The model can witness new terms, but cannot grant the revised
+                # work the previous owner's send permission.
+                w.source = {**w.source, "series_delivery": None}
+                w.delivery = {"mode": w.delivery["mode"], "state": "permission"}
         if act == "answer":
             update_progress(w, answer=c.text, question_id=None, question=None)
         if act in {"reschedule", "cancel"}:
