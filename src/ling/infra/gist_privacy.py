@@ -56,6 +56,11 @@ def available_batch(
     """A missing dependency rejects the entire proposal, even if no phrase cited it."""
     now = now or utcnow()
     group = group_sources is not None
+    cutoffs: list[datetime | ColumnElement[datetime]] = []
+    if after is not None:
+        cutoffs.append(after)
+    if retention_days is not None:
+        cutoffs.append(now - timedelta(days=retention_days))
     origin = (
         and_(Batch.visibility == "group_scope", Batch.message_ids.contained_by(list(group_sources or ())))
         if group else Batch.visibility.in_(PRIVATE)
@@ -86,8 +91,7 @@ def available_batch(
     count = select(func.count()).select_from(Message).where(
         Message.id == any_(Batch.message_ids), Message.window_id == Batch.window_id,
         active_message(), Message.recovery_record_only.is_(False),
-        Message.created_at > after if after is not None else true(),
-        Message.created_at > now - timedelta(days=retention_days) if retention_days is not None else true(),
+        *(Message.created_at > cutoff for cutoff in cutoffs),
         func.coalesce(func.cardinality(Message.context_sources), 0) == 0,
         func.encode(func.sha256(func.convert_to(Message.text, "UTF8")), "hex")
         == Batch.fingerprints[Message.id].astext,
@@ -104,6 +108,8 @@ def available_batch(
     return and_(
         Batch.processed == Batch.version if ready else Batch.version > 0,
         origin, Batch.valid_until > now, scope,
+        # A confirmed memory has no original left to age out of the count below.
+        *(Batch.last_at > cutoff for cutoff in cutoffs),
         select(Subject.id).where(Subject.id == Batch.subject_id, Subject.merged_into.is_(None)).correlate(Batch).exists(),
         func.coalesce(access, "per_window") != "sealed", ~open_purge_exists(Batch.subject_id),
         or_(

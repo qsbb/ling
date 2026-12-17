@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Collection
 from datetime import datetime
 
-from sqlalchemy import ColumnElement, String, case, cast, func, or_, select
+from sqlalchemy import ColumnElement, Integer, String, case, cast, func, or_, select
 from sqlalchemy.orm import aliased
 
 from ling.infra.gist_privacy import available_batch
@@ -64,7 +64,12 @@ def context_sources_available(
     ).order_by(ConfigRevision.revision.desc()).limit(1).scalar_subquery()
     # A borrowed private reply must not become local history. Return to the
     # source through authorized retrieval. Group derivatives need all originals.
-    retention = select(config["max_retention_days"].as_integer()).where(
+    days = config["max_retention_days"].as_string()
+    retention = select(case(
+        (days.is_(None), 3650),
+        (days.op("~")("^[1-9][0-9]{0,3}$"), func.least(cast(days, Integer), 3650)),
+        else_=0,
+    )).where(
         ConfigRevision.state == "published",
     ).order_by(ConfigRevision.revision.desc()).limit(1).scalar_subquery()
     after = now - func.make_interval(0, 0, 0, func.coalesce(retention, 3650))

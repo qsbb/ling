@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from datetime import datetime, timedelta
+from datetime import datetime
 from zoneinfo import ZoneInfo
 
 from sqlalchemy import and_, func, or_, select
@@ -22,7 +22,6 @@ from ling.ports.config import MemoryPolicy
 def visible(subject: str, policy: MemoryPolicy, *, ready: bool = True) -> tuple:
     return (
         Batch.subject_id == subject, available_batch(ready=ready, retention_days=policy.max_retention_days),
-        Batch.last_at > utcnow() - timedelta(days=policy.max_retention_days),
     )
 
 
