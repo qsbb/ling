@@ -1037,7 +1037,7 @@ it('通用能力页区分未绑定和可探测的助手，保存时带原设置�
     if (req.url().endsWith('/probe')) return route.fulfill(json({ available: true, handshake: true, version: 'example' }));
     if (req.method() === 'PUT') {
       saved = req.url().endsWith('?expected=3') && req.postDataJSON().internal === true &&
-        req.postDataJSON().runners.join() === 'pi' && req.postDataJSON().background_tools?.join() === 'http,desktop';
+        req.postDataJSON().runners.join() === 'pi' && req.postDataJSON().background_tools?.join() === 'http,desktop,video';
       return route.fulfill(json({ revision: 4, options: req.postDataJSON() }));
     }
     return route.fulfill(json({ revision: 3, options: { enabled: true, internal: false, runners: [], budget: 32 },
@@ -1052,6 +1052,7 @@ it('通用能力页区分未绑定和可探测的助手，保存时带原设置�
   expect(await page.locator('.work-settings').getByLabel('MCP 工具').isChecked()).toBe(false);
   await page.locator('.work-settings').getByLabel('HTTP 插件').check();
   await page.locator('.work-settings').getByLabel('记事本写入').check();
+  await page.locator('.work-settings').getByLabel('视频读取').check();
   await page.getByLabel('Pi Coding Agent').check();
   await page.locator('.work-settings').getByRole('button', { name: '保存设置' }).click();
   await page.getByText('设置已保存').waitFor();
@@ -1320,4 +1321,63 @@ it('持续事项选定配对电脑后必须可见原稿和设备，接收队列�
   await panel.getByText(/写入记事本 · 等待作业回执/).waitFor();
   expect(await panel.getByText(/已核验写入/).count()).toBe(0);
   expect(allowed).toBe(true);
+}, TIMEOUT);
+
+it('持续事项从原私聊视频发起读取，单次核准后区分推断与人工描述', async ctx => {
+  if (skip(ctx)) return;
+  const page = await openRoute('/world', { width: 375, height: 840 }, 'life-presence');
+  page.setDefaultTimeout(4000);
+  let created = false;
+  let allowed = false;
+  let origin = 'model_inference';
+  await page.route('**/v1/work**', async route => {
+    const req = route.request();
+    const path = new URL(req.url()).pathname;
+    if (path === '/v1/work-sources') return route.fulfill(json([
+      { ref: 'video:demo_video', window_id: 'seaside', state: 'available', at: NOW },
+    ]));
+    const item = { id: 'clip', version: allowed ? 5 : 4, revision: 1, objective: '海边随笔',
+      state: allowed ? 'ready' : 'tool', delivery: { mode: 'none', state: 'none' }, budget: 12, spent: 4 };
+    if (path === '/v1/work' && req.method() === 'POST') {
+      created = req.postDataJSON().job === 'video:demo_video' && req.postDataJSON().window_id === 'seaside';
+      return route.fulfill(json(item, 202));
+    }
+    if (path === '/v1/work') return route.fulfill(json(created ? [item] : []));
+    if (path.endsWith('/events')) return route.fulfill(json([]));
+    if (path.endsWith('/commands')) {
+      const data = req.postDataJSON();
+      allowed = data.action === 'approve_tool' && data.target === 'watch' && data.expected === 4;
+      return route.fulfill(json(item));
+    }
+    return route.fulfill(json({ ...item, requirements: '', plan: [],
+      job_result: allowed ? { kind: 'media', state: 'succeeded', description: '取样画面以蓝色为主', origin } : null,
+      attempts: [{
+        id: 'watch', runner: 'tool', tool: 'media.watch_video', receipt: { verified: allowed },
+        state: allowed ? 'succeeded' : 'approval', expires_at: NOW,
+        tool_proposal: allowed ? null : { name: '读取视频', kind: 'video', args: { evidence_id: 'demo_video' },
+          destination: '演示 / 本地视觉' },
+      }] }));
+  });
+  await page.getByText('持续事项', { exact: true }).click();
+  const panel = page.locator('.work-panel');
+  await panel.getByRole('button', { name: '新建事项' }).click();
+  await panel.getByLabel('想交给她的事').fill('海边随笔');
+  await panel.getByLabel('关联作业').selectOption('video:demo_video');
+  expect(await panel.getByLabel('周期').isDisabled()).toBe(true);
+  await panel.getByText(/读取前需核对/).waitFor();
+  await panel.getByRole('button', { name: '登记事项' }).click();
+  await panel.getByRole('button', { name: /海边随笔/ }).click();
+  await panel.getByText(/演示 .* 本地视觉/).waitFor();
+  await panel.getByText(/demo_video/).waitFor();
+  await panel.getByText(/抽帧.*计费/).waitFor();
+  expect(await panel.getByText(/取样画面/).count()).toBe(0);
+  await panel.getByRole('button', { name: '允许本次读取' }).click();
+  await panel.getByText(/视频描述 · 模型推断/).click();
+  await panel.getByText('取样画面以蓝色为主').waitFor();
+  expect(allowed).toBe(true);
+  origin = 'human';
+  await panel.getByRole('button', { name: '刷新', exact: true }).click();
+  await panel.getByText(/视频描述 · 人工描述/).waitFor();
+  expect(await panel.getByText(/模型推断/).count()).toBe(0);
+  expect(await panel.evaluate(el => el.scrollWidth <= el.clientWidth + 1)).toBe(true);
 }, TIMEOUT);

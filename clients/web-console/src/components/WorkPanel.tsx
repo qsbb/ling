@@ -56,6 +56,7 @@ function NewWork({ done }: { done: () => void }) {
   const [jobs, setJobs] = useState<LinkedJob[]>([]);
   const [source, setSource] = useState('');
   const linked = jobs.find(j => j.ref === source);
+  const original = sessions.find(s => (s.window_id || s.session_id) === linked?.window_id);
   const [delivery, setDelivery] = useState('none');
   const [repeat, setRepeat] = useState('');
   const [busy, setBusy] = useState(false);
@@ -91,11 +92,15 @@ function NewWork({ done }: { done: () => void }) {
       <option value="">不关联</option>
       {jobs.map(j => j.ref === 'notepad:paired'
         ? <option key={j.ref} value={j.ref}>写入记事本 · {j.name}</option>
-        : <option key={j.ref} value={j.ref}>{j.window_id ? '视频读取' : '桌面写入'} · {formatSessionTime(j.at)} · {label(j.state)} · {j.ref.slice(-6)}</option>)}
+        : j.ref.startsWith('video:')
+          ? <option key={j.ref} value={j.ref}>读取原视频 · {formatSessionTime(j.at)} · {j.ref.slice(-6)}</option>
+          : <option key={j.ref} value={j.ref}>{j.window_id ? '视频读取' : '桌面写入'} · {formatSessionTime(j.at)} · {label(j.state)} · {j.ref.slice(-6)}</option>)}
     </select></label>}
     {linked?.ref === 'notepad:paired'
       ? <small>每次写入前都要核对电脑和最新稿件。记事本最多写入 2000 字符。</small>
-      : linked && <small>等原作业结束后继续。{linked.window_id ? '视频描述仅用于原私聊。' : '仅读取桌面执行状态。'}</small>}
+      : linked?.ref.startsWith('video:')
+        ? <small>{original?.display_name || original?.title || '原私聊'} · 读取前需核对本次视频和模型。</small>
+        : linked && <small>等原作业结束后继续。{linked.window_id ? '视频描述仅用于原私聊。' : '仅读取桌面执行状态。'}</small>}
     {goals.length > 0 && <label>关联方向<select name="goal">
       <option value="">不关联</option>{goals.filter(g => g.state === 'active').map(g =>
         <option key={g.goal_id} value={g.goal_id}>{g.title}</option>)}
@@ -127,22 +132,26 @@ function NewWork({ done }: { done: () => void }) {
 
 type Command = (action: string, data?: object) => void;
 
-const toolNames: Record<string, string> = { 'desktop.write': '写入记事本', 'work.inspect': '核对稿件', 'clock.now': '查阅时间' };
+const toolNames: Record<string, string> = { 'media.watch_video': '读取视频', 'desktop.write': '写入记事本', 'work.inspect': '核对稿件', 'clock.now': '查阅时间' };
 
 function ToolCall({ a, act }: { a: Assignment; act: Command }) {
   const proposal = a.tool_proposal;
   const desktop = a.tool === 'desktop.write';
+  const video = a.tool === 'media.watch_video';
   const name = proposal?.name ?? (a.tool ? toolNames[a.tool] ?? a.tool : '工具调用');
   return <div className="work-branch">
     <strong>{name} · {label(a.state)}</strong>
     {a.state === 'approval' && <>
       {proposal ? <>
-        <p>{desktop ? '配对电脑' : proposal.kind.toUpperCase()} · {proposal.destination}</p>
-        <pre>{desktop ? String(proposal.args.text) : JSON.stringify(proposal.args, null, 2)}</pre>
-        <small>{desktop ? '将在电脑上打开记事本并写入上方原文。' : '仅允许将这些参数发送一次，外部服务可能计费。'}有效至 {formatSessionTime(a.expires_at)}</small>
+        <p>{desktop ? '配对电脑' : video ? '视频模型' : proposal.kind.toUpperCase()} · {proposal.destination}</p>
+        {video ? <p>原私聊视频 · {String(proposal.args.evidence_id)}</p>
+          : <pre>{desktop ? String(proposal.args.text) : JSON.stringify(proposal.args, null, 2)}</pre>}
+        <small>{desktop ? '将在电脑上打开记事本并写入上方原文。'
+          : video ? '优先使用已有描述。否则将视频抽帧发送给上方模型，可能计费。'
+          : '仅允许将这些参数发送一次，外部服务可能计费。'}有效至 {formatSessionTime(a.expires_at)}</small>
       </> : <p>调用条件已变化，请拒绝后重新核对。</p>}
       <div className="work-actions">
-        {proposal && <button className={button} onClick={() => act('approve_tool', { target: a.id })}>{desktop ? '允许本次写入' : '允许本次调用'}</button>}
+        {proposal && <button className={button} onClick={() => act('approve_tool', { target: a.id })}>{desktop ? '允许本次写入' : video ? '允许本次读取' : '允许本次调用'}</button>}
         <button className={button} onClick={() => act('stop_tool', { target: a.id })}>拒绝调用</button>
       </div>
     </>}
@@ -268,6 +277,10 @@ function Progress({ item, reload }: { item: Item; reload: () => void }) {
     {error && <p role="alert">{error}</p>}
     {detail && detail.version === item.version && <>
       {detail.requirements && <p>{detail.requirements}</p>}
+      {detail.job_result?.description && <details className="work-branch">
+        <summary>视频描述 · {detail.job_result.origin === 'human' ? '人工描述' : '模型推断'}</summary>
+        <p>{detail.job_result.description}</p>
+      </details>}
       {!!detail.checks?.length && <div className="work-branch">
         {detail.check_results?.length ? detail.check_results.map((c, i) =>
           <p key={i}>{c.passed ? '已通过' : c.present ? '缺少' : '需移除'}「{c.text}」</p>)

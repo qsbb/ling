@@ -38,6 +38,7 @@ export interface TextCheck {
   present: boolean;
 }
 export interface Detail extends Item {
+  job_result?: { kind: 'media' | 'desktop'; state: string; description?: string; origin?: string; verified?: boolean };
   checks?: TextCheck[];
   check_results?: (TextCheck & { passed: boolean })[];
   discrepancies?: { ref: number; text: string; expected: string }[];
