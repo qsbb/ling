@@ -587,6 +587,20 @@ async def cross_window_grants(
     return grants
 
 
+# Mandarin particles can dominate the bigrams of a short conversational cue.
+# Apply this second pass to same-window summaries only, never to raw material.
+_SCENE_BREAK = re.compile(
+    r"(?:[这那]阵子|[这那]段时间|最后|最近|今晚|应该|[那这]边|后来|还是|到底|"
+    r"[呢吧啊吗呀嘛的得地了着又还也在就都])"
+)
+
+
+def _scene_topics(query: str, topics: list[set[str]]) -> list[set[str]]:
+    reduced = _topic_tokens(_SCENE_BREAK.sub(" ", query))
+    # Do not restore a clause excluded by the original question selector.
+    return [terms & reduced for terms in topics if terms & reduced]
+
+
 async def _gist_hits(
     session: AsyncSession, *, audience: MemoryAudience, allowed: set[str], topics: list[set[str]],
     query: str, explicit: bool, now: datetime, retention_days: int, half_life: float,
@@ -663,9 +677,14 @@ async def _gist_hits(
             not_folded(audience.subject_id, retention_days) if not group else literal(True),
         ).order_by(weight.desc(), Gist.mentioned_at.desc(), Gist.id).limit(_EPISODE_LIMIT)
     )
+    scene = _scene_topics(query, topics) if not group and not explicit else []
     for event, batch in rows:
         detail = event.detail if not group and batch.window_id == audience.window_id else None
-        if _word_match(f"{event.title} {event.gist} {detail or ''}", topics, explicit=explicit):
+        scene_match = (
+            scene and batch.window_id == audience.window_id
+            and _word_match(f"{event.title} {event.gist}", scene, explicit=False)
+        )
+        if scene_match or _word_match(f"{event.title} {event.gist} {detail or ''}", topics, explicit=explicit):
             ids = [mid for refs in event.evidence["gist"] for mid in refs]
             text = event.gist
             old = (now - event.mentioned_at).days >= half_life

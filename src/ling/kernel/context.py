@@ -2491,7 +2491,10 @@ class ContextCompiler:
                 sources = [
                     f"message:{item['message_id']}" for item in experience.items if "message_id" in item
                 ]
-                if explicit_facts or experience.first_message_id is not None or experience.state == "no_match":
+                if (
+                    explicit_facts or experience.first_message_id is not None
+                    or experience.state == "no_match" or (records_on_request and explicit_originals)
+                ):
                     # For specific recall questions, use the scoped lookup as the
                     # authority instead of mixing it with general memory summaries.
                     contributions = [

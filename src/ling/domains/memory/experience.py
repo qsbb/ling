@@ -68,8 +68,21 @@ def asks_for_originals(text: str) -> bool:
     return any(_QUOTE_QUESTION.match(text, match.end()) for match in _QUOTE_WORD.finditer(text))
 
 
+_SHOW_ORIGINAL = re.compile(
+    r"(?:想看(?:看|一下)?|(?:能否?|可以|请|给我|让我)看(?:看|一下)?).{0,18}原(?:话|文(?!字))"
+)
+_DECLINE_WORDING = re.compile(
+    r"(?:不(?:要|用|必|想|需要|愿|打算|希望)|无[须需]|没(?:有)?(?:说要|让|叫)|别|禁止)"
+    r"[^。！？\n]{0,22}原(?:话|文)|原(?:话|文)[，, ]*(?:不用|不必|不想|别|不需要)"
+)
+
+
 def requests_wording(text: str) -> bool:
     """Keep outcome questions separate from explicit requests for original wording."""
+    if _DECLINE_WORDING.search(text) or _OTHER_SPEAKER.search(text):
+        return False
+    if _SHOW_ORIGINAL.search(text):
+        return True
     return asks_for_originals(text) and bool(_VERBATIM.search(text)) and not _FOLLOWUP.search(text)
 
 
@@ -365,7 +378,8 @@ def recall_topic(text: str) -> str:
     return re.sub(
         r"最早|最初|第一次|一开始|原话|原文|之前|上次|后来|哪次|说了什么|怎么说的?|"
         r"上周|周[一二三四五六日天]|前天|昨天|什么|怎样|那件事|"
-        r"还记得|记不记得|请找一下|找一下|想知道|我们|我|你|说过|提过|提到|聊过|关于|的",
+        r"还记得|记不记得|请找一下|找一下|想知道|想看看?|看看|看一下|给我|那回|那时|当时|"
+        r"我们|我|你|说过|提过|提到|聊过|关于|的",
         " ", text,
     ).strip(" ？，。?!：:")
 
