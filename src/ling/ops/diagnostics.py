@@ -238,6 +238,7 @@ _METRICS = frozenset(
         "model_requests", "usage_reports", "prompt_tokens", "completion_tokens",
         "gist_candidates", "gist_shortlist", "gist_selected",
         "recent_candidates", "recent_shortlist", "recent_selected",
+        "context_chars", "history_chars", "record_chars",
     ]
 )
 _FLAGS = frozenset(["retryable", "fallback", "called", "executed", "is_group"])

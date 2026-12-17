@@ -3138,6 +3138,19 @@ class ContextCompiler:
             ]
         compiled_meta["system_message_count"] = len(system_messages)
         annotated = system_messages + annotated
+        if "gist_candidates" in compiled_meta:
+            # Count what survived both budgets. A transcript is distinct from
+            # facts derived from it. These lengths describe compiled text,
+            # not provider tokens or what a direct answer eventually sends.
+            compiled_meta["context_chars"] = sum(len(m.content) for m in annotated)
+            compiled_meta["history_chars"] = sum(len(m.content) for m in annotated if m.key == "history")
+            compiled_meta["record_chars"] = sum(
+                len(item["text"]) for item in (experience.items if experience else ())
+                if item["role"] in {"user", "actor"} and any(
+                    c.lane == "evidence" and f"message:{item['message_id']}" in c.source_event_ids
+                    and item["text"] in c.text for c in contributions
+                )
+            )
         # Use the same frozen profile as generation, without expression-only material.
         recall_persona = ""
         if recall_offer:

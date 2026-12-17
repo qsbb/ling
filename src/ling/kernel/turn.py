@@ -194,6 +194,7 @@ logger = logging.getLogger("ling.kernel.turn")
 _GIST_COUNTS = (
     "gist_candidates", "gist_shortlist", "gist_selected",
     "recent_candidates", "recent_shortlist", "recent_selected",
+    "context_chars", "history_chars", "record_chars",
 )
 
 ARBITER_WAIT_STEPS = 32
@@ -2934,6 +2935,8 @@ class TurnCoordinator:
                         gist_candidates=meta.get("gist_candidates"), gist_shortlist=meta.get("gist_shortlist"),
                         gist_selected=meta.get("gist_selected"), recent_candidates=meta.get("recent_candidates"),
                         recent_shortlist=meta.get("recent_shortlist"), recent_selected=meta.get("recent_selected"),
+                        context_chars=meta.get("context_chars"), history_chars=meta.get("history_chars"),
+                        record_chars=meta.get("record_chars"),
                     )
                 # 分开统计两次调用。行为决策的首帧不代表对方看到了回复。
                 outcomes = behavior_state.outcomes + stream_state.outcomes

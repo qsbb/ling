@@ -151,5 +151,8 @@ async def test_live_turn_preserves_actual_selection_counts(
         ]
         assert record["owner_only"] and GIST not in str(record) and question not in str(record)
         assert record["gist_candidates"] == record["gist_selected"] == 1 and record["recent_selected"] == 0
+        assert record["context_chars"] == counts["context_chars"] > len(GIST)
+        assert record["history_chars"] == counts["history_chars"] == 0
+        assert record["record_chars"] == counts["record_chars"] == 0
     finally:
         logger.removeHandler(handler)
