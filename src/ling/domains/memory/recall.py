@@ -661,9 +661,16 @@ async def _gist_hits(
             Batch.id == newest, available_batch(now=now, retention_days=retention_days), Batch.recent_until > now,
         ))
         if latest and latest.recent:
+            from ling.domains.memory.gist_choices import mentions_choice, read_choices
+
             state = latest.recent
             current = " ".join([state["topic"], *state["questions"]])
-            if followup or _word_match(current, topics, explicit=False):
+            options = None
+            if state.get("choice") and mentions_choice(query.rsplit("\n", 1)[-1], current):
+                options = await read_choices(session, latest, now=now, retention_days=retention_days)
+            if options:
+                current = f"{current} {options}"
+            if options or followup or _word_match(current, topics, explicit=False):
                 result.append(hit(latest, latest.id, "recent", current, state["refs"]))
     terms = sorted(set().union(*topics), key=lambda term: (-len(term), term))[:32]
     if not terms:

@@ -256,8 +256,15 @@ async def apply_proposal(
         batch.recent = None
         batch.recent_until = None
     if proposal.recent and batch.kind == "live" and batch.visibility in PRIVATE:
+        from ling.domains.memory.gist_choices import masked_choice
+
+        topic = proposal.recent.topic
+        summary, alias = masked_choice(topic.text, {k: messages[k].text for k in topic.refs})
+        if alias is not None and messages[alias].role != "user":
+            raise ValueError("invalid comparison source")
         batch.recent = {
-            "topic": proposal.recent.topic.text,
+            "topic": summary,
+            **({"choice": messages[alias].id} if alias is not None else {}),
             "questions": [q.text for q in proposal.recent.open_questions],
             "refs": list(dict.fromkeys(
                 messages[k].id for p in [proposal.recent.topic, *proposal.recent.open_questions] for k in p.refs
