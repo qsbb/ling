@@ -351,7 +351,13 @@ async def apply(db, w, a, d, now, view):
             db,
             w,
             "artifact",
-            {"body": d.text, "digest": fp, "base": p.get("latest"), "step": d.step},
+            {
+                "body": d.text,
+                "digest": fp,
+                "base": p.get("latest"),
+                "step": d.step,
+                "attempt": a.id,
+            },
         )
         if not d.step:
             proof = {"ref": ev.seq, "digest": fp}
@@ -383,11 +389,10 @@ async def apply(db, w, a, d, now, view):
             ensure(plan.sufficient(p), "计划中仍有未核验的步骤")
             ensure(not p.get("discrepancies") or d.explanation, "请修订或说明未通过的引文核对")
             receipt = await queue_delivery(db, w, ev, now, permit=a.package["permit"])
-            update_progress(w, verified=ev.seq)
             if w.delivery["mode"] != "deliver":
                 w.state = "completed"
             w.wake_at = None
-            record(
+            verification = record(
                 db,
                 w,
                 "verified",
@@ -395,12 +400,14 @@ async def apply(db, w, a, d, now, view):
                     "ref": d.ref,
                     "digest": ev.data["digest"],
                     "assessment": d.note,
+                    "steps": digest([p.get("done", {}), p.get("reviews", {})]),
                     "job": receipt,
                     "checks": text_evidence(w, ev.data["body"]),
                     "discrepancies": p.get("discrepancies", []),
                     "explanation": d.explanation,
                 },
             )
+            update_progress(w, verified=ev.seq, verification=verification.seq)
             if plan.repeat(w, now):
                 record(db, w, "next_cycle", {"due": w.wake_at.isoformat()})
         else:

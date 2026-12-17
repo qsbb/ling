@@ -11,6 +11,7 @@ from ling.domains.consent.service import ConsentService
 from ling.domains.conversation.service import ConversationService
 from ling.domains.proactive.service import ProactivityService
 from ling.domains.work.jobs import proof
+from ling.domains.work.plan import sufficient
 from ling.domains.work.service import artifact, current, policy, record, route, satisfies
 from ling.infra.db import session_scope
 from ling.infra.models import (
@@ -64,6 +65,8 @@ async def allowed(db, w, a, settings, now):
         not ev
         or a.revision != w.revision
         or ev.seq != w.progress.get("latest")
+        or ev.seq != w.progress.get("verified")
+        or not sufficient(w.progress)
         or a.package.get("ref") != ev.seq
         or a.package.get("digest") != ev.data["digest"]
         or not satisfies(w, ev)

@@ -1,0 +1,241 @@
+"""Read back the step's original event, before relying on the result or its derivatives."""
+
+import pytest
+
+from ling.domains.work.service import digest
+from ling.infra.db import session_scope
+from ling.infra.models import ActivityRow, WorkEvent, WorkRow, utcnow
+from ling.kernel.work import children, delivery
+from tests.integration.test_work import Model, command, configure, get
+from tests.integration.test_work_branches import decide
+from tests.integration.test_work_terms import create, messages, submit
+
+
+def results(detail):
+    return {x["name"]: (x["state"], x.get("ref")) for x in detail["step_results"]}
+
+
+async def test_step_projection_separates_dependency_status_report_and_actual_draft(logged_in):
+    e = logged_in
+    await configure(e, internal=True)
+    _, wid = await create(e, "none")
+    assert not (await get(e, wid))["plan"]
+    nodes = [
+        dict(name="opening", task="开场"),
+        dict(name="tree", task="树名", requires=["opening"]),
+        dict(name="spot", task="位置", required=False),
+        dict(name="ending", task="结尾", requires=["opening"], any_of=["tree", "spot"]),
+        dict(name="essay", task="附录", optional=["ending"], required=False),
+    ]
+    await decide(e, "plan", steps=nodes)
+    initial = await get(e, wid)
+    assert results(initial) == {
+        "opening": ("ready", None),
+        "tree": ("waiting", None),
+        "spot": ("ready", None),
+        "ending": ("waiting", None),
+        "essay": ("ready", None),
+    }
+    await decide(e, "write", step="opening", text="小树边是一条小路。")
+    current = await get(e, wid)
+    ref = current["latest"]
+    assert results(current)["opening"] == ("draft", ref)
+    assert results(current)["tree"] == ("ready", None)
+    await decide(e, "delegate", step="tree", text="核对树种", ref=ref, runner="internal")
+    job = next(row for row in (await get(e, wid))["attempts"] if row["runner"] == "internal")
+    assert job["step"] == "tree" and job["input_ref"] == ref and job["task"] == "核对树种"
+    assert "小树边" not in str(job)
+    await children.advance(e.settings, Model(dict(action="return", text="猜是梧桐")))
+    await decide(e, "follow_up", target=job["id"], text="哪一行？")
+    await children.advance(e.settings, Model(dict(action="return", text="没有提到树种")))
+    pending = await get(e, wid)
+    row = next(x for x in pending["attempts"] if x["id"] == job["id"])
+    assert row["calls"] == 2 and row["follow_ups"] == 1
+    assert "没有提到" in str(row) and "猜是梧桐" not in str(row) and "哪一行" not in str(row)
+    assert results(pending)["tree"] == ("ready", None) and results(pending)["ending"] == (
+        "waiting",
+        None,
+    )
+    await decide(e, "review", target=job["id"], accept=True, note="已按原文核对")
+    accepted = await get(e, wid)
+    assert results(accepted)["tree"] == ("accepted", job["id"]) and results(accepted)["ending"] == (
+        "ready",
+        None,
+    )
+    assert results(accepted)["spot"] == ("ready", None)
+    await decide(e, "plan", steps=[accepted["plan"][0]])
+    changed = await get(e, wid)
+    assert results(changed) == {"opening": ("draft", ref)}
+    retired = next(x for x in changed["attempts"] if x["id"] == job["id"])
+    assert retired["superseded"] and not retired["receipt"]
+    assert "核对树种" not in str(retired)
+
+
+async def broken(e, loss, when):
+    win, wid = await create(e, "deliver")
+    nodes = [
+        dict(name="start", task="开场"),
+        dict(name="other", task="独立页"),
+        dict(name="end", task="结尾", requires=["start"]),
+    ]
+    await decide(e, "plan", steps=nodes)
+    refs = {}
+    for key, body in zip(
+        ("start", "other", "end"), ("开场必须核对", "独立页可用", "结尾依赖开场"), strict=True
+    ):
+        await decide(e, "write", step=key, text=body)
+        refs[key] = (await get(e, wid))["latest"]
+    if when == "queued":
+        await submit(e, wid)
+        assert (await get(e, wid))["state"] == "delivering"
+    async with session_scope() as db:
+        w = await db.get(WorkRow, wid)
+        ev = await db.get(WorkEvent, (wid, refs["start"]))
+        if loss == "removed":
+            await db.delete(ev)
+        elif loss == "activity":
+            ev.activity_id = None
+        elif loss == "source":
+            row = await db.get(ActivityRow, ev.activity_id)
+            row.source_event_ids = ["work:another"]
+        elif loss == "receipt":
+            row = await db.get(ActivityRow, ev.activity_id)
+            row.attention = {**row.attention, "receipt_ref": "unrelated"}
+        elif loss == "content":
+            ev.data = {**ev.data, "body": "同号改动", "digest": digest("同号改动")}
+        elif loss == "step":
+            ev.data = {**ev.data, "step": "other"}
+        elif loss == "duplicate":
+            done = w.progress["done"]
+            w.progress = {**w.progress, "done": {**done, "start": done["other"]}}
+    return win, wid, refs
+
+
+@pytest.mark.parametrize("when", ["continue", "queued"])
+@pytest.mark.parametrize(
+    "loss", ["none", "removed", "activity", "receipt", "source", "content", "step", "duplicate"]
+)
+async def test_cannot_confirm_a_missing_intermediate_artifact(logged_in, loss, when):
+    e = logged_in
+    win, wid, refs = await broken(e, loss, when)
+    state = await get(e, wid)
+    if when == "queued":
+        assert await delivery.dispatch(e.settings)
+        assert await messages(win) == (["结尾依赖开场"] if loss == "none" else [])
+        return
+    if loss == "none":
+        assert not state["sources_changed"]
+        await submit(e, wid)
+        assert await delivery.dispatch(e.settings)
+        assert await messages(win) == ["结尾依赖开场"]
+        return
+    assert state["sources_changed"] and not state["latest"] and not state["plan"]
+    await get(e, wid, f"/artifacts/{refs['end']}", 404)
+    await command(e, wid, "refresh")
+    view = await decide(e, "ask", text="重核开场？")
+    assert "结尾依赖开场" not in str(view) and "同号改动" not in str(view)
+    assert view["已读回的最新稿"]["ref"] == refs["other"]
+    assert set(view["已核验步骤"]) == {"other"}
+    assert results(await get(e, wid))["other"] == ("draft", refs["other"])
+    await get(e, wid, f"/artifacts/{refs['end']}", 404)
+    assert await messages(win) == []
+
+
+@pytest.mark.parametrize("loss", ["intact", "first", "last", "activity", "review"])
+async def test_last_cycle_requires_the_basis_of_the_verified_work(logged_in, loss):
+    e = logged_in
+    _, wid = await create(e, "none", due=utcnow().isoformat(), interval_days=1)
+    await decide(
+        e, "plan", steps=[dict(name="a", task="选题"), dict(name="b", task="正文", requires=["a"])]
+    )
+    await decide(e, "write", step="a", text="槐树下")
+    first = (await get(e, wid))["latest"]
+    await decide(e, "write", step="b", text="槐树下的花香")
+    ref = (await get(e, wid))["latest"]
+    await submit(e, wid)
+    assert (await get(e, wid))["last_cycle"] == ref
+    async with session_scope() as db:
+        ev = await db.get(WorkEvent, (wid, first if loss in {"first", "activity"} else ref))
+        if loss in {"first", "last"}:
+            ev.data = {**ev.data, "body": "同号改动", "digest": digest("同号改动")}
+        elif loss == "activity":
+            await db.delete(await db.get(ActivityRow, ev.activity_id))
+        elif loss == "review":
+            from sqlalchemy import select
+
+            proof = await db.scalar(
+                select(WorkEvent).where(WorkEvent.work_id == wid, WorkEvent.kind == "verified")
+            )
+            proof.data = {**proof.data, "ref": first}
+    ok = loss == "intact"
+    current = await get(e, wid)
+    assert not current["sources_changed"] and current["state"] == "ready" and not current["latest"]
+    assert current["last_cycle"] == (ref if ok else None)
+    await get(e, wid, f"/artifacts/{ref}", 200 if ok else 404)
+
+
+@pytest.mark.parametrize("loss", ["intact", "content", "missing", "receipt", "review"])
+async def test_no_delivery_or_preview_for_an_unconfirmed_simple_draft(logged_in, loss):
+    from sqlalchemy import select
+
+    e = logged_in
+    win, wid = await create(e, "deliver")
+    await decide(e, "write", text="山林")
+    ref = (await get(e, wid))["latest"]
+    await submit(e, wid)
+    async with session_scope() as db:
+        ev = await db.get(WorkEvent, (wid, ref))
+        if loss == "content":
+            ev.data = {**ev.data, "body": "同号新稿", "digest": digest("同号新稿")}
+        elif loss == "missing":
+            await db.delete(ev)
+        elif loss == "receipt":
+            row = await db.get(ActivityRow, ev.activity_id)
+            row.attention = None
+        elif loss == "review":
+            proof = await db.scalar(
+                select(WorkEvent).where(WorkEvent.work_id == wid, WorkEvent.kind == "verified")
+            )
+            await db.delete(proof)
+    ok = loss == "intact"
+    item = await get(e, wid)
+    assert item["sources_changed"] != ok and item["latest"] == (ref if ok else None)
+    await get(e, wid, f"/artifacts/{ref}", 200 if ok else 404)
+    assert await delivery.dispatch(e.settings)
+    assert await messages(win) == (["山林"] if ok else [])
+
+
+@pytest.mark.parametrize("loss", ["intact", "lost", "retracted", "forgotten"])
+async def test_life_keeps_the_lawful_decision_but_no_broken_preview(logged_in, loss):
+    from datetime import timedelta
+
+    from tests.integration.test_work_life_feedback import choose
+    from tests.integration.test_work_preservation import fact
+    from tests.integration.test_work_sources import correct
+
+    e = logged_in
+    t = utcnow()
+    await choose(e, t, action="work", goal="写清晨的海灯")
+    (item,) = (await e.client.get("/v1/work")).json()
+    wid = item["id"]
+    sign = await fact("morninglamp", "白色灯塔")
+    await decide(e, "search", text="morninglamp")
+    await decide(e, "write", text="海边的清晨")
+    ref = (await get(e, wid))["latest"]
+    await decide(e, "stop", note="白色灯塔的段落先放下")
+    if loss == "lost":
+        async with session_scope() as db:
+            await db.delete(await db.get(WorkEvent, (wid, ref)))
+    if loss == "retracted":
+        await correct(sign)
+    if loss == "forgotten":
+        await command(e, wid, "forget")
+    seen = await choose(e, t + timedelta(days=1), action="rest")
+    if loss in {"forgotten", "retracted"}:
+        assert not seen
+        return
+    (row,) = seen
+    assert row["id"] == wid and row["state"] == "cancelled" and not row["可继续"]
+    assert row["现存稿号"] == (ref if loss == "intact" else None)
+    assert ("白色灯塔" in str(seen)) == (loss == "intact")
+    assert row["上次观察"] == ({"saved": ref} if loss == "intact" else {})

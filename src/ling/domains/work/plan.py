@@ -83,6 +83,20 @@ def ready(p, node):
     )
 
 
+def step_results(p):
+    results = []
+    for node in p.get("plan", []):
+        name = node["name"]
+        proof = p.get("done", {}).get(name)
+        if proof:
+            ref = proof["ref"]
+            state = "draft" if type(ref) is int else "accepted"
+            results.append(dict(name=name, state=state, ref=ref))
+        else:
+            results.append(dict(name=name, state="ready" if ready(p, node) else "waiting"))
+    return results
+
+
 def resolve(p, name):
     if not name and not p.get("plan"):
         return
@@ -259,6 +273,10 @@ def repeat(w, now, *, skipped=False):
             "knowledge": w.progress.get("knowledge", {}),
             "revision": w.revision,
             "reviews": w.progress.get("reviews", {}),
+            "done": w.progress.get("done", {}),
+            "evidence_inputs": w.progress.get("evidence_inputs", {}),
+            "retained": w.progress.get("retained", {}),
+            "verification": w.progress.get("verification"),
         }
     w.state = "ready"
     w.revision += 1
@@ -328,7 +346,11 @@ async def wake_conditions(db, actor, now):
             | ((WorkRow.state == "knowledge_changed") & check_due)
             | (
                 WorkRow.state.in_(("input", "children"))
-                & ((WorkRow.progress["knowledge"] != {}) | (WorkRow.progress["reviews"] != {}))
+                & (
+                    (WorkRow.progress["knowledge"] != {})
+                    | (WorkRow.progress["reviews"] != {})
+                    | (WorkRow.progress["done"] != {})
+                )
                 & check_due
             ),
         )
@@ -372,7 +394,13 @@ async def wake_conditions(db, actor, now):
 
 
 async def life_view(db, actor, now, *, lock=False):
-    from ling.domains.work.service import current
+    from ling.domains.work.service import (
+        TERMINAL,
+        current,
+        knowledge_current,
+        origin_current,
+        reviews_current,
+    )
 
     goal_query = (
         select(GoalRow)
@@ -395,14 +423,24 @@ async def life_view(db, actor, now, *, lock=False):
     rows = await db.scalars(work_query)
     own = []
     for w in rows:
-        if await current(db, w):
-            own.append(
-                {
-                    **await life_summary(db, w),
-                    "version": w.cursor,
-                    "可继续": w.source["kind"] == "life" and await eligible(db, w, now),
-                }
-            )
+        intact = await current(db, w)
+        # A lost draft does not erase the fact of stopping. Never use this
+        # fallback for a withdrawn source, a forgotten work or a live choice.
+        if not intact and not (
+            w.source["kind"] == "life"
+            and w.state in TERMINAL
+            and await origin_current(db, w)
+            and await knowledge_current(db, w)
+            and await reviews_current(db, w)
+        ):
+            continue
+        own.append(
+            {
+                **await life_summary(db, w, show_results=intact),
+                "version": w.cursor,
+                "可继续": intact and w.source["kind"] == "life" and await eligible(db, w, now),
+            }
+        )
     return {
         "长期方向": [{"id": g.id, "title": g.title} for g in goals],
         "自己在做或做过的事": own,
@@ -442,6 +480,7 @@ def valid_inputs(stamp, proof, valid, *, original=False):
 
 async def free_drafts(db, w, valid):
     """Find every independent draft before the changed source, not just the head."""
+    from ling.domains.work.observations import observed_drafts
     from ling.domains.work.service import live_artifact
 
     p = w.progress
@@ -460,17 +499,20 @@ async def free_drafts(db, w, valid):
     keep = {}
     used = set()
     latest = None
-    async for ev in rows:
-        if ev.data.get("step") or not live_artifact(w, ev):
-            continue
-        stamp = ev.data.get("basis")
-        if stamp is None and ev.seq == p.get("latest"):
-            stamp = p.get("draft_inputs")
-        if not valid_inputs(stamp, [None, {"ref": ev.seq, "digest": ev.data["digest"]}], valid):
-            continue
-        keep[str(ev.seq)] = ev.data["digest"]
-        latest = ev.seq
-        used.update(stamp["sources"])
+    async for batch in rows.partitions(32):
+        observed = await observed_drafts(db, w, batch)
+        for ev in batch:
+            if ev.seq not in observed or ev.data.get("step") or not live_artifact(w, ev):
+                continue
+            stamp = ev.data.get("basis")
+            if stamp is None and ev.seq == p.get("latest"):
+                stamp = p.get("draft_inputs")
+            proof = {"ref": ev.seq, "digest": ev.data["digest"]}
+            if not valid_inputs(stamp, [None, proof], valid):
+                continue
+            keep[str(ev.seq)] = ev.data["digest"]
+            latest = ev.seq
+            used.update(stamp["sources"])
     return dict(
         latest=latest,
         retained=keep,

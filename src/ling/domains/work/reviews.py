@@ -139,18 +139,18 @@ async def review_current(db, w, a, *, cycle=None):
 
 
 async def reviews_current(db, w, *, cycle=None):
-    refs = (cycle or w.progress).get("reviews", {})
-    if not cycle:
-        for name, proof in w.progress.get("done", {}).items():
-            if not isinstance(proof["ref"], str):
-                continue
-            source = await db.get(WorkAttempt, proof["ref"]) if proof["ref"] in refs else None
-            if (
-                not source
-                or source.package.get("step") != name
-                or source.receipt.get("digest") != proof["digest"]
-            ):
-                return False
+    p = cycle or w.progress
+    refs = p.get("reviews", {})
+    for name, proof in p.get("done", {}).items():
+        if not isinstance(proof["ref"], str):
+            continue
+        source = await db.get(WorkAttempt, proof["ref"]) if proof["ref"] in refs else None
+        if (
+            not source
+            or source.package.get("step") != name
+            or source.receipt.get("digest") != proof["digest"]
+        ):
+            return False
     for key in refs:
         a = await db.get(WorkAttempt, key)
         if not a or not await review_current(db, w, a, cycle=cycle):

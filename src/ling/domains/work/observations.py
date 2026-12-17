@@ -31,6 +31,20 @@ async def experience(db, w, a, now, label, ev):
     await remember_completed_activity(db, actor_id=w.actor_id, activity_id=item.activity_id)
 
 
+async def observed_drafts(db, w, events):
+    """Check one batch without copying any activity state into work."""
+    activity = ActivityService(db, actor_id=w.actor_id)
+    receipts = await activity.completed_receipts(
+        {ev.activity_id for ev in events if ev.activity_id}, kind="work", source="work:" + w.id
+    )
+    return {
+        ev.seq
+        for ev in events
+        if ev.activity_id in receipts
+        and ("attempt" not in ev.data or ev.data["attempt"] == receipts[ev.activity_id])
+    }
+
+
 def observe(w, obs, *, progress=True, basis=None):
     seen = w.progress.get("seen", [])
     fp = digest(obs if basis is None else basis)
@@ -124,14 +138,14 @@ async def _last_activity(db, w):
     return result
 
 
-async def life_summary(db, w):
-    p = await progress_view(db, w)
+async def life_summary(db, w, *, show_results=True):
+    p = await progress_view(db, w) if show_results else {}
     latest = await artifact(db, w, p.get("latest"))
     return {
         "id": w.id,
         "objective": w.objective,
         "state": w.state,
         "现存稿号": latest.seq if latest else None,
-        "上次观察": await _last_activity(db, w),
+        "上次观察": await _last_activity(db, w) if show_results else {},
         "便笺": p.get("note"),
     }

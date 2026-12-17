@@ -9,8 +9,9 @@ from ling.api.guards import OwnerAuth, OwnerWrite
 from ling.capabilities import agent_runners
 from ling.contracts.v1 import ErrorCode
 from ling.domains.agenda.timeline import resolve_plan_timezone
-from ling.domains.work import jobs, service
+from ling.domains.work import jobs, plan, service
 from ling.domains.work.contracts import Command, Options, Request
+from ling.domains.work.observations import observed_drafts
 from ling.infra.models import WorkEvent, WorkPolicy, WorkRow, utcnow
 from ling.kernel.work import boundaries, calls, domain_tools, external
 
@@ -135,7 +136,14 @@ async def start(
 async def detail(wid: str, db: DbSession, auth: OwnerAuth, settings: SettingsDep):
     w = await access(db, auth, settings, wid)
     if not await service.sources_current(db, w):
-        return dict(**await summary(db, w, stale=True), requirements="", plan=[], attempts=[])
+        return dict(
+            **await summary(db, w, stale=True),
+            requirements="",
+            plan=[],
+            step_results=[],
+            plan_required=False,
+            attempts=[],
+        )
     item = await summary(db, w)
     ev = await service.artifact(db, w, item["latest"])
     return dict(
@@ -147,6 +155,8 @@ async def detail(wid: str, db: DbSession, auth: OwnerAuth, settings: SettingsDep
         discrepancies=w.progress.get("discrepancies", []),
         requirements=w.requirements,
         plan=w.progress.get("plan", []),
+        step_results=plan.step_results(w.progress),
+        plan_required=w.progress.get("plan_required", False),
         attempts=[await attempt_view(db, w, a, settings) for a in await service.attempts(db, w)],
     )
 
@@ -165,10 +175,22 @@ async def attempt_view(db, w, a, settings):
         view.update(tool=a.package.get("tool"), receipt=await calls.visible(db, w, a, settings))
         if a.state == "approval":
             view["tool_proposal"] = await calls.proposal(db, w, a, settings, utcnow())
-    elif a.runner in {"self", "delivery"} or await external.authorized(db, w, a):
+    elif a.runner in {"self", "delivery"}:
         view["receipt"] = a.receipt
+    elif await external.authorized(db, w, a):
+        p = a.package
+        view.update(
+            step=p.get("step"), task=p.get("task"), input_ref=p.get("ref"), receipt=a.receipt
+        )
+        if a.runner == "internal":
+            view.update(
+                calls=p.get("calls", 0),
+                follow_ups=sum(x["kind"] == "follow_up" for x in p.get("exchanges", [])),
+            )
         if a.state == "approval":
-            view["proposal"] = a.package
+            view["proposal"] = {k: p[k] for k in ("task", "input", "ticket")}
+    else:
+        view["superseded"] = True
     return view
 
 
@@ -183,6 +205,8 @@ async def events(wid: str, db: DbSession, auth: OwnerAuth, settings: SettingsDep
         .order_by(WorkEvent.seq)
         .limit(200)
     )
+    items = list(await db.scalars(q))
+    readable = await observed_drafts(db, w, [e for e in items if service.live_artifact(w, e)])
     return [
         dict(
             seq=e.seq,
@@ -191,12 +215,12 @@ async def events(wid: str, db: DbSession, auth: OwnerAuth, settings: SettingsDep
             at=e.at,
             activity=e.activity_id,
             digest=e.data.get("digest"),
-            readable=e.kind == "artifact" and service.live_artifact(w, e),
+            readable=e.seq in readable,
             reason=e.data.get("reason"),
             terms=e.data.get("terms"),
             explanation=e.data.get("explanation") if e.revision == w.revision else None,
         )
-        for e in await db.scalars(q)
+        for e in items
     ]
 
 

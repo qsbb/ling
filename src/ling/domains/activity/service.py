@@ -325,6 +325,33 @@ class ActivityService:
         await self._session.flush()
         return self._view(row)
 
+    async def completed_receipts(
+        self, activity_ids: set[str], *, kind: str, source: str,
+    ) -> dict[str, str]:
+        """Return only the observed completion receipts for this actor and source."""
+        if not activity_ids:
+            return {}
+        rows = await self._session.execute(
+            sa.select(
+                ActivityRow.id, ActivityRow.attention, ActivityRow.source_event_ids,
+                ActivityRow.completion_evidence,
+            )
+            .where(
+                ActivityRow.actor_id == self._actor_id,
+                ActivityRow.id.in_(activity_ids),
+                ActivityRow.kind == kind,
+                ActivityRow.origin == "tool_receipt",
+                ActivityRow.state == "completed",
+                ActivityRow.completion_evidence.is_not(None),
+            )
+        )
+        return {
+            key: attention["receipt_ref"]
+            for key, attention, sources, evidence in rows
+            if source in sources and attention and attention.get("receipt_ref")
+            and parse_completion_evidence(evidence)[0] is EvidenceKind.observed
+        }
+
     async def _lock_focus(self) -> None:
         if self._session.get_bind().dialect.name == "postgresql":
             await self._session.execute(sa.text("SELECT pg_advisory_xact_lock(hashtextextended(:key,0))"),

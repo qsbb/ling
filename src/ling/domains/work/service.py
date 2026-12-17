@@ -209,13 +209,13 @@ async def export_origin_current(db, w, a):
 
 
 async def sources_current(db, w):
-    return await knowledge_current(db, w) and await reviews_current(db, w)
+    return await knowledge_current(db, w) and await results_current(db, w)
 
 
 async def refresh_sources(db, w, now):
     refs = w.progress.get("knowledge", {})
     valid = await valid_knowledge(db, w, refs)
-    if valid == refs and await reviews_current(db, w):
+    if valid == refs and await results_current(db, w):
         return False
     if w.state in TERMINAL or w.delivery.get("state") in {
         "sending",
@@ -390,24 +390,101 @@ def draft_data(ev):
     return {k: ev.data[k] for k in ("body", "digest", "base", "step") if k in ev.data}
 
 
-def live_artifact(w, ev):
-    if not isinstance(ev.data.get("body"), str) or digest(ev.data["body"]) != ev.data.get("digest"):
-        return False
-    if ev.revision != w.revision and (
-        ev.revision > w.revision
+def live_artifact(w, ev, *, cycle=None):
+    from ling.domains.work.plan import valid_inputs
+
+    p = cycle or w.progress
+    revision = cycle.get("revision", ev.revision) if cycle else w.revision
+    if (
+        ev.kind != "artifact"
         or not ev.activity_id
-        or w.progress.get("retained", {}).get(str(ev.seq)) != ev.data.get("digest")
+        or not isinstance(ev.data.get("body"), str)
+        or digest(ev.data["body"]) != ev.data.get("digest")
     ):
         return False
-    step = ev.data.get("step")
-    done = w.progress.get("done", {})
-    if step:
-        return done.get(step) == {"ref": ev.seq, "digest": ev.data["digest"]}
+    if ev.revision != revision and (
+        ev.revision > revision or p.get("retained", {}).get(str(ev.seq)) != ev.data["digest"]
+    ):
+        return False
+    proof = {"ref": ev.seq, "digest": ev.data["digest"]}
+    if step := ev.data.get("step"):
+        # Older cycles recorded only the verified head and no step map.
+        if cycle and "done" not in p:
+            return ev.seq == p.get("ref")
+        return p.get("done", {}).get(step) == proof
+    if "basis" in ev.data:
+        return valid_inputs(ev.data["basis"], [None, proof], p.get("knowledge", {}), original=True)
     # Earlier planned writes have no step label. Only the retained bindings prove
     # which of those versions still belongs to the current plan.
-    if "step" not in ev.data and "plan" in w.progress:
-        return any(v["ref"] == ev.seq and v["digest"] == ev.data["digest"] for v in done.values())
+    if "step" not in ev.data and "plan" in p:
+        return proof in p.get("done", {}).values()
     return True
+
+
+async def results_current(db, w, *, cycle=None):
+    """Bind every claimed result to the actual saved draft or reviewed answer."""
+    from ling.domains.work.observations import observed_drafts
+    from ling.domains.work.plan import ready, valid_inputs
+
+    p = cycle or w.progress
+    done = p.get("done", {})
+    nodes = {n["name"]: n for n in p.get("plan", [])}
+    drafts = {}
+    for name, proof in done.items():
+        if not cycle and (name not in nodes or not ready(p, nodes[name])):
+            return False
+        stamp = p.get("evidence_inputs", {}).get(name)
+        if stamp is not None and not valid_inputs(
+            stamp, [name, proof], p.get("knowledge", {}), original=True
+        ):
+            return False
+        ref = proof.get("ref")
+        if isinstance(ref, str):
+            continue
+        if type(ref) is not int or ref in drafts:
+            return False
+        drafts[ref] = name
+    if not await reviews_current(db, w, cycle=cycle):
+        return False
+    latest = cycle["ref"] if cycle else p.get("latest")
+    if not cycle and latest and latest not in drafts and nodes:
+        latest = (await progress_view(db, w)).get("latest")
+    refs = set(drafts)
+    if latest:
+        refs.add(latest)
+    if not refs:
+        return not p.get("verified")
+    events = list(
+        await db.scalars(
+            select(WorkEvent).where(WorkEvent.work_id == w.id, WorkEvent.seq.in_(refs))
+        )
+    )
+    if await observed_drafts(db, w, events) != refs:
+        return False
+    for ev in events:
+        if not live_artifact(w, ev, cycle=cycle):
+            return False
+        if (name := drafts.get(ev.seq)) and (
+            ev.data.get("step", name) != name or ev.data["digest"] != done[name]["digest"]
+        ):
+            return False
+    verified = cycle["ref"] if cycle else p.get("verified")
+    if not verified:
+        return True
+    if verified != latest:
+        return False
+    if p.get("verification") is None:
+        return True  # Pre-existing confirmation without an event pointer.
+    check = await db.get(WorkEvent, (w.id, p["verification"]))
+    head = next(ev for ev in events if ev.seq == verified)
+    return bool(
+        check
+        and check.kind == "verified"
+        and check.revision == (cycle["revision"] if cycle else w.revision)
+        and check.data.get("ref") == verified
+        and check.data.get("digest") == head.data["digest"]
+        and check.data.get("steps") == digest([done, p.get("reviews", {})])
+    )
 
 
 async def artifact(db, w, seq, *, historical=False):
@@ -415,7 +492,9 @@ async def artifact(db, w, seq, *, historical=False):
     if not ev or ev.kind != "artifact":
         return None
     if live_artifact(w, ev):
-        return ev
+        from ling.domains.work.observations import observed_drafts
+
+        return ev if await observed_drafts(db, w, [ev]) else None
     if (
         not historical
         or ev.revision >= w.revision
@@ -426,7 +505,7 @@ async def artifact(db, w, seq, *, historical=False):
     if (
         seq != last.get("ref")
         or not await knowledge_current(db, w, refs=last.get("knowledge", {}))
-        or not await reviews_current(db, w, cycle=last)
+        or not await results_current(db, w, cycle=last)
     ):
         return None
     return ev
