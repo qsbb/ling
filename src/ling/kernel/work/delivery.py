@@ -5,16 +5,24 @@ from datetime import timedelta
 from sqlalchemy import select
 
 from ling.capabilities.channels import load_window_connector
-from ling.capabilities.delivery import DeliveryService
+from ling.capabilities.delivery import PART_SCOPE, DeliveryService
 from ling.contracts.v1 import Origin
 from ling.domains.consent.service import ConsentService
 from ling.domains.conversation.service import ConversationService
 from ling.domains.proactive.service import ProactivityService
-from ling.domains.work.service import artifact, current, policy, record
+from ling.domains.work.service import artifact, current, policy, record, route
 from ling.infra.db import session_scope
-from ling.infra.models import DeliveryReceiptRow, Window, WorkAttempt, WorkRow, utcnow
+from ling.infra.models import (
+    DeliveryReceiptRow,
+    IdempotencyKey,
+    Operation,
+    Window,
+    WorkAttempt,
+    WorkRow,
+    utcnow,
+)
 from ling.kernel.work.boundaries import permit
-from ling.ports.channel import OutboundMessage
+from ling.ports.channel import OutboundMessage, delivery_text_digest
 from ling.settings.service import published_dialogue_policy
 from ling.settings.user_preferences import effective_user_timezone
 
@@ -54,6 +62,60 @@ async def allowed(db, w, a, settings, now):
     return bool(ev and ev.seq == w.progress.get("latest"))
 
 
+def message_body(w, ev):
+    return ev.data["body"] if w.delivery["mode"] == "deliver" else "已完成「" + w.objective + "」"
+
+
+def part_key(attempt_id):
+    return (IdempotencyKey.scope == PART_SCOPE) & (IdempotencyKey.key == attempt_id + ":0")
+
+
+async def recover_receipt(db, w, a):
+    """The channel transaction can commit before the work transaction records its ID."""
+    operation = await db.scalar(
+        select(Operation)
+        .join(IdempotencyKey, IdempotencyKey.result_ref == Operation.id)
+        .where(
+            part_key(a.id),
+            Operation.actor_id == w.actor_id,
+            Operation.subject_id == w.subject_id,
+            Operation.kind == "delivery",
+        )
+    )
+    if not operation or a.receipt.get("operation") not in {None, operation.id}:
+        return None, None
+    win = await db.get(Window, w.window_id)
+    ev = await artifact(db, w, a.package.get("ref"))
+    data = operation.payload
+    if (
+        not win
+        or route(win) != w.source.get("route")
+        or not ev
+        or ev.seq != w.delivery.get("ref")
+        or ev.data["digest"] != a.package.get("digest")
+        or data.get("reply_plan") != a.id
+        or data.get("part_ordinal") != 0
+        or data.get("source") != "work"
+        or data.get("is_group") is not False
+        or data.get("channel") != win.channel
+        or data.get("window_ref") != win.platform_reference
+        or not win.trusted_instance_key
+        or data.get("target_instance_id") != win.trusted_instance_key[1]
+        or data.get("text_digest") != delivery_text_digest(message_body(w, ev))
+    ):
+        return None, None
+    last = await db.scalar(
+        select(DeliveryReceiptRow)
+        .where(
+            DeliveryReceiptRow.operation_id == operation.id,
+            DeliveryReceiptRow.channel == win.channel,
+        )
+        .order_by(DeliveryReceiptRow.observed_at.desc(), DeliveryReceiptRow.id.desc())
+        .limit(1)
+    )
+    return operation.id, last
+
+
 async def dispatch(settings, *, clock=utcnow):
     now = clock()
     async with session_scope() as db:
@@ -64,12 +126,14 @@ async def dispatch(settings, *, clock=utcnow):
                 WorkRow.delivery["state"].astext.in_(("queued", "sending", "unknown", "sent")),
             )
             .join(WorkAttempt, WorkAttempt.id == WorkRow.delivery["attempt"].astext)
+            .where(WorkAttempt.work_id == WorkRow.id, WorkAttempt.runner == "delivery")
             .where(
                 (
                     (WorkAttempt.expires_at <= now)
                     & (
                         (WorkRow.delivery["state"].astext != "unknown")
                         | (WorkAttempt.receipt["operation"].astext.is_not(None))
+                        | select(IdempotencyKey.id).where(part_key(WorkAttempt.id)).exists()
                     )
                 )
                 | (WorkRow.delivery["inspect"].astext == "true")
@@ -83,23 +147,12 @@ async def dispatch(settings, *, clock=utcnow):
             return False
         a = await db.get(WorkAttempt, w.delivery["attempt"])
         if w.delivery["state"] != "queued":
-            op = a.receipt.get("operation")
-            last = (
-                await db.scalar(
-                    select(DeliveryReceiptRow)
-                    .where(DeliveryReceiptRow.operation_id == op)
-                    .order_by(DeliveryReceiptRow.observed_at.desc())
-                    .limit(1)
-                )
-                if op
-                else None
-            )
-            if last and last.state == "delivered":
-                settle(db, w, a, "delivered", now, receipt=last.id)
-            elif last and last.state in {"failed", "unsupported"}:
-                settle(db, w, a, "failed", now)
+            op, last = await recover_receipt(db, w, a)
+            evidence = {"operation": op} if op else {}
+            if last and last.state in {"delivered", "sent", "failed", "unsupported"}:
+                settle(db, w, a, last.state, now, receipt=last.id, **evidence)
             else:
-                settle(db, w, a, "sent" if a.state == "sent" else "unknown", now)
+                settle(db, w, a, "unknown", now, **evidence)
             return True
         if (
             a.epoch != w.epoch
@@ -122,9 +175,7 @@ async def dispatch(settings, *, clock=utcnow):
         if ev.data["digest"] != a.package["digest"] or permit(settings, w) != a.package["permit"]:
             settle(db, w, a, "blocked", now)
             return True
-        body = (
-            ev.data["body"] if w.delivery["mode"] == "deliver" else "已完成「" + w.objective + "」"
-        )
+        body = message_body(w, ev)
         if win.channel == "web":
             msg = await ConversationService(db, actor_id=w.actor_id).add_message(
                 win.id, role="actor", text=body, origin=Origin.tool_receipt
