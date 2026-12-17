@@ -313,6 +313,7 @@ async def test_restore_marker_clears_uncited_dependency(logged_in: TestEnv, monk
 
 @pytest.mark.parametrize(("source", "candidate"), [
     (RAW, "花了二十分钟去看旧书店旁的灯影。"),
+    ("下班后去看水里的路灯。朋友说灯影像银河在眨眼！", "对方说朋友形容“灯影像银河在眨眼”。"),
     ("下午四点才下班，去了书店外看倒影。", "下午四点绕路看倒影。"),
     ("下班专程去旧书店外欣赏积水映出的路灯。", "下班专程去旧书店外欣赏积水映出的路灯！"),
 ])
