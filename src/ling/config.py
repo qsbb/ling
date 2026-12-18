@@ -154,6 +154,9 @@ class Settings:
 
     # 测试/开发模式：允许 fake provider 与测试登录
     test_mode: bool = field(default_factory=lambda: _bool("LING_TEST_MODE", True))
+    agenda_observation_enabled: bool = field(
+        default_factory=lambda: _bool("LING_AGENDA_OBSERVATION_ENABLED", True),
+    )
 
     # 角色默认身份（单角色）
     actor_id: str = field(default_factory=lambda: os.environ.get("LING_ACTOR_ID", "actor_ling"))

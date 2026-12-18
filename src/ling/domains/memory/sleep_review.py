@@ -168,8 +168,17 @@ async def _night_life(
         ActivityRow.ended_at >= start, ActivityRow.ended_at < end,
         ActivityRow.visibility.in_(("public", "subject_private", "actor_private")),
     ).order_by(ActivityRow.ended_at.desc(), ActivityRow.id).limit(12))
+    from ling.infra.agenda_source_refs import stale_schedule_observations
+
+    activity_rows = list(activity_rows)
+    revoked = await stale_schedule_observations(
+        session, actor_id=night.actor_id, now=utcnow(),
+        segment_ids=[row.schedule_segment_id for row in activity_rows if row.schedule_segment_id],
+    )
     for activity in activity_rows:
         evidence, details = parse_completion_evidence(activity.completion_evidence)
+        if activity.schedule_segment_id in revoked:
+            details = "原活动内容的依据已撤回"
         if activity.state == "completed" and evidence is not EvidenceKind.clock_only:
             entries.append(LifeReviewEntry(
                 kind="activity", source_id=activity.id, text=details, status=evidence.value, at=activity.ended_at,
@@ -178,7 +187,9 @@ async def _night_life(
             segment = await session.get(ScheduleSegmentRow, activity.schedule_segment_id)
             if segment is not None and segment.actor_id == night.actor_id:
                 entries.append(LifeReviewEntry(
-                    kind="plan", source_id=segment.id, text=segment.title, status="cancelled", at=activity.ended_at,
+                    kind="plan", source_id=segment.id,
+                    text=segment.title if segment.id not in revoked else "原安排的依据已撤回",
+                    status="cancelled", at=activity.ended_at,
                 ))
     statements = await session.execute(select(RelationshipEvent, Message).join(
         Message, RelationshipEvent.source_event_ids[0].as_string() == ("message:" + Message.id),

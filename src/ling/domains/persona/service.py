@@ -97,6 +97,12 @@ class PersonaView:
     profile: PersonaProfile | None = None
     typing_chars_per_second: float = DEFAULT_TYPING_CHARS_PER_SECOND
 
+    def public_profile_voice(self, *, limit: int = 360) -> str:
+        """Profile wording permitted in a single-recipient drafting context."""
+        return render_entries(visible_entries(
+            self.profile, purpose="proactive", audience="private", decision=False,
+        ), limit=limit)
+
     def decision_context(
         self,
         scenario: str | None = None,

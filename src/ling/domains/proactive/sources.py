@@ -25,6 +25,8 @@ from datetime import UTC, datetime, timedelta
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from ling.ports.agenda import REASON_SCHEDULE_CONTACT as REASON_SCHEDULE_CONTACT
+
 # 结构化原因码。与给用户看的文案分开：
 # 文案可以变，原因码要能统计"哪类主动最常被忽略"。
 REASON_COMMITMENT_DUE = "commitment_due"
@@ -33,7 +35,6 @@ REASON_USER_ASKED_LATER = "user_asked_later"
 # 意图队列到期。她之前决定"稍后再提"的事到点了。
 # 与 user_asked_later 分开：那个是**用户**要求的稍后，这个是**她自己**的念头。
 REASON_INTENT_DUE = "intent_due"
-REASON_SCHEDULE_CONTACT = "schedule_contact"
 RECONSIDER_AT_DUE = (REASON_ACTIVITY_DONE, REASON_SCHEDULE_CONTACT)
 
 REASON_CODES = (

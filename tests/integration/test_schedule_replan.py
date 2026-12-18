@@ -701,7 +701,7 @@ async def test_replan_accept_rewrites_only_the_scope(web_env: TestEnv) -> None: 
     assert outcome.scope_end == _at(23 * 60)
     assert outcome.revision_before == 1 and outcome.revision_after == 2
     assert outcome.plan_id == ids["plan"]
-    assert outcome.superseded == 2 and outcome.created == 1
+    assert outcome.superseded == 1 and outcome.created == 1
 
     plan = await _plan_row(ids["plan"])
     assert str(plan.id) == ids["plan"], "plan_id 必须稳定"
@@ -712,14 +712,15 @@ async def test_replan_accept_rewrites_only_the_scope(web_env: TestEnv) -> None: 
     # 区间外：18:00 的晚饭、两段预计睡眠，逐字段不变
     for key in ("dinner", "sleep_night", "sleep_evening"):
         assert _digest(after[ids[key]]) == _digest(before[ids[key]]), key
-    # 区间内：19:00–21:00 与 21:00–22:00 被 superseded，新段 19:00–21:00
+    # 只替换与新段重叠的 19:00–21:00；候选区间内相邻的读书也应原样保留。
     async with session_scope() as session:
         old_work = await session.get(ScheduleSegmentRow, ids["work"])
         old_reading = await session.get(ScheduleSegmentRow, ids["reading"])
         created = await load_segments_at(session, plan_id=ids["plan"], revision=2)
     assert old_work is not None and old_work.status == "superseded"
-    assert old_reading is not None and old_reading.status == "superseded"
-    assert old_work.revision_ended == 2 and old_reading.revision_ended == 2
+    assert old_reading is not None and old_reading.status == "current"
+    assert _digest(after[ids["reading"]]) == _digest(before[ids["reading"]])
+    assert old_work.revision_ended == 2 and old_reading.revision_ended is None
     assert "turn:turn-accept-1" in list(old_work.source_event_ids)
     new_rows = [item for item in created if item.revision_created == 2]
     assert [(str(item.title), item.start_at, item.end_at) for item in new_rows] == [
@@ -1145,7 +1146,10 @@ async def test_low_reserves_inform_the_choice(web_env: TestEnv, decision: str) -
         responses=[_reply(decision=decision, spans=[(19 * 60, 20 * 60)] if decision == "accept" else [])],
     )
     assert router.calls == 1
-    assert "精力 9/100" in router.prompts[0] and "饱腹 2/100" in router.prompts[0]
+    # The provider request must still contain the projected values from the
+    # recorded PresenceState, now in the common observation protocol.
+    assert '"label": "精力", "value": 9, "unit": "/100"' in router.prompts[0]
+    assert '"label": "饱腹度", "value": 2, "unit": "/100"' in router.prompts[0]
     assert outcome.state == ("accepted" if decision == "accept" else "declined"), outcome
 
 

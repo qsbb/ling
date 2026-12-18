@@ -3545,6 +3545,7 @@ class ScheduleIntentionRow(Base, TimestampMixin):
     priority: Mapped[int] = mapped_column(Integer, default=50, server_default="50")
     calendar_selected_day: Mapped[date | None] = mapped_column(Date)
     calendar_duration_minutes: Mapped[int | None] = mapped_column(Integer)
+    observation_refs: Mapped[list] = mapped_column(JSON, default=list, server_default=sa.text("'[]'::json"))
     horizon_rev: Mapped[int] = mapped_column(Integer, default=1, server_default="1")
     # actor_private / subject_private / window_private / group_scope / public
     visibility: Mapped[str] = mapped_column(
@@ -4552,3 +4553,50 @@ class WorkRunnerProbe(Base):
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     checked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     result: Mapped[dict] = mapped_column(JSONB)
+
+
+class AgendaObservationItemRow(Base, TimestampMixin):
+    """One explicitly offered, actor-owned fact; never a copy of domain state."""
+
+    __tablename__ = "agenda_observation_items"
+    __table_args__ = (
+        CheckConstraint(
+            "valid_until IS NULL OR valid_from IS NULL OR valid_until > valid_from",
+            name="ck_agenda_observation_item_interval",
+        ),
+        CheckConstraint("revision > 0", name="ck_agenda_observation_item_revision"),
+        Index("ix_agenda_observation_item_visible", "actor_id", "enabled", "updated_at"),
+    )
+
+    actor_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    key: Mapped[str] = mapped_column(String(128), primary_key=True)
+    content: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False)
+    revision: Mapped[int] = mapped_column(Integer, nullable=False, default=1, server_default="1")
+    enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True, server_default=sa.true())
+    valid_from: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    valid_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class AgendaObservationControlRow(Base):
+    """Narrow owner switch for optional agenda contact, not confirmed duties."""
+
+    __tablename__ = "agenda_observation_controls"
+
+    actor_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    contact_paused: Mapped[bool] = mapped_column(
+        Boolean, default=False, server_default=sa.false(), nullable=False,
+    )
+    revision: Mapped[int] = mapped_column(Integer, default=0, server_default="0", nullable=False)
+
+
+class AgendaObservationCheckpointRow(Base):
+    """Private version cursor for one actor's local planning day."""
+
+    __tablename__ = "agenda_observation_checkpoints"
+
+    actor_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    plan_day: Mapped[date] = mapped_column(Date, primary_key=True)
+    stamp: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    generation: Mapped[int] = mapped_column(Integer, default=0, server_default="0", nullable=False)
+    pending_stamp: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    lease_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)

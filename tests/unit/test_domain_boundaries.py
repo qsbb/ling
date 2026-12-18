@@ -169,9 +169,6 @@ ALLOWED: dict[tuple[str, str], str] = {
     ("conversation/service.py", "ling.domains.attention.service"): (
         "保存群聊回复时由 attention 的 speech_binding 固定受众和有效人设，回执不能追认后来换过的账号。"
     ),
-    ("agenda/replan.py", "ling.domains.presence.service"): (
-        "重排只经 PresenceService.planning 在提议时刻读取状态，不复制结算规则。"
-    ),
     ("agenda/service.py", "ling.domains.world.service"): (
         "日程通过世界域公开接口读取天气和角色弧线，并委托世界域写入日记。"
     ),

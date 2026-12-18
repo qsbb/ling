@@ -34,8 +34,7 @@ end_at > window_start`（相交），**不是**"按 start_at 归到某一天"。
 ## 受众裁决
 
 库里 `visibility='actor_private'` 的段/活动/意向与梦只对 owner 返回正文：
-非 owner 拿不到正文，但会看到"存在私有内容"的标记（`has_private_content` +
-三个 `hidden_*` 计数 + `dream.restricted`）。`visibility` 为 `NULL` 的旧段
+非 owner 不接收正文、计数、私有计划版本、空档或记录存在性。`visibility` 为 `NULL` 的旧段
 **不猜**来源，按可见处理（与 `ScheduleSegmentRow.visibility` 的注释一致）。
 
 ## 四态可区分
@@ -52,6 +51,7 @@ import logging
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
+from typing import Literal
 
 from fastapi import APIRouter, Query, Response
 from pydantic import BaseModel, Field
@@ -81,11 +81,18 @@ from ling.domains.agenda.intents import IntentService, IntentView
 from ling.domains.agenda.timeline import (
     COMMITMENT_ANCHOR,
     SLEEP_ANCHOR,
+    ScopedDraft,
+    ScopeEdit,
+    ScopeError,
+    SegmentDraft,
+    StaleRevisionError,
     display_day_for,
     display_day_window,
     outline_due_at,
     plan_day_for,
     plan_day_window,
+    replace_scope,
+    scope_movable,
 )
 from ling.domains.evidence import activity_evidence_kind
 from ling.domains.identity.service import normalize_display_name
@@ -197,7 +204,7 @@ def visible_to(visibility: str | None, *, is_owner: bool) -> bool:
     """``actor_private`` 只对 owner 可见；``NULL``（旧段未知）按可见处理。"""
     if is_owner:
         return True
-    return str(visibility or "") != PRIVATE_VISIBILITY
+    return visibility in (None, "", "public")
 
 
 def viewer_is_owner(
@@ -337,7 +344,7 @@ def project_segments(
                 layer=row.layer,
                 is_leaf=bool(row.is_leaf),
                 status=str(row.status),
-                revision=int(row.revision_created or 0),
+                revision=int(row.revision_created or 0) if is_owner else 0,
                 source=str(row.source),
                 anchor_kind=str(row.anchor_kind or ""),
                 commitment_level=str(row.commitment_level),
@@ -577,29 +584,30 @@ async def _load_segment_rows(
     return [(row, plan_day) for row, plan_day in result.all()]
 
 
-async def _owner_contact_titles(
-    session: AsyncSession, rows: Sequence[tuple[ScheduleSegmentRow, date]], *, actor_id: str, now: datetime,
-) -> dict[str, str]:
-    """Recheck the private route before naming someone. Never edit the shared ORM segment."""
-    keys = {
-        f"segment:{row.id}": row.id for row, _ in rows
-        if row.status == "current" and row.visibility == "actor_private" and contact_cue(row)
-    }
-    if not keys:
-        return {}
-    contacts = await session.scalars(select(ProactiveOpportunity).where(
-        ProactiveOpportunity.actor_id == actor_id,
-        ProactiveOpportunity.reason_code == REASON_SCHEDULE_CONTACT,
-        ProactiveOpportunity.source_event_id.in_(keys),
-    ))
-    titles = {}
-    for item in contacts:
-        if item.source_event_id and (target := await planned_target(session, item, now)):
-            name = normalize_display_name(target[1].display_name)
-            label = f"考虑联系{name}" if name else "考虑私聊"
-            titles[keys[item.source_event_id]] = f"{label} · {item.reason}"
-    return titles
+def _private_timeline_ids(rows: Sequence[ScheduleSegmentRow]) -> set[str]:
+    hidden = private_segment_ids(rows) | private_calendar_ids(rows)
+    hidden.update(row.id for row in rows if not visible_to(row.visibility, is_owner=False))
+    for _ in range(2):  # at most three legal layers
+        hidden.update(row.id for row in rows if row.parent_id in hidden)
+    return hidden
 
+
+async def _revoked_agenda_segments(
+    session: AsyncSession, rows: Sequence[ScheduleSegmentRow], *, actor_id: str, now: datetime,
+) -> set[str]:
+    references = {
+        row.id: {r for r in row.source_event_ids or () if isinstance(r, str) and r.startswith("agenda_fact:authored:")}
+        for row in rows
+    }
+    if not any(references.values()):
+        return set()
+    from ling.infra.agenda_source_refs import current_authored_references
+
+    current = set(await current_authored_references(session, actor_id=actor_id, now=now))
+    hidden = {key for key, refs in references.items() if refs - current}
+    for _ in range(2):
+        hidden.update(row.id for row in rows if row.parent_id in hidden)
+    return hidden
 
 
 async def _load_facts(
@@ -658,7 +666,8 @@ async def _load_facts(
         parent = aliased(ScheduleSegmentRow)
         root = aliased(ScheduleSegmentRow)
         lineage = (
-            stmt.add_columns(leaf.id, leaf.source_event_ids, parent.source_event_ids, root.source_event_ids)
+            stmt.add_columns(leaf.id, leaf.source_event_ids, parent.source_event_ids, root.source_event_ids,
+                             leaf.visibility, parent.visibility, root.visibility)
             .outerjoin(leaf, and_(leaf.id == ActivityRow.schedule_segment_id, leaf.actor_id == actor_id))
             .outerjoin(parent, and_(parent.id == leaf.parent_id, parent.plan_id == leaf.plan_id))
             .outerjoin(root, and_(root.id == parent.parent_id, root.plan_id == parent.plan_id))
@@ -668,7 +677,7 @@ async def _load_facts(
         # otherwise private facts can displace public facts and reveal existence.
         stream = await session.stream(lineage.execution_options(yield_per=FACTS_LIMIT))
         try:
-            async for activity, leaf_id, leaf_refs, parent_refs, root_refs in stream:
+            async for activity, leaf_id, leaf_refs, parent_refs, root_refs, *ancestry in stream:
                 if (
                     (activity.schedule_segment_id and leaf_id is None)
                     or (activity.plan_id and activity.plan_id.startswith("lcal_"))
@@ -676,6 +685,8 @@ async def _load_facts(
                         activity.source_event_ids, leaf_refs, parent_refs, root_refs,
                     ))
                 ):
+                    continue
+                if not all(visible_to(v, is_owner=False) for v in (activity.visibility, *ancestry)):
                     continue
                 rows.append(activity)
                 if len(rows) >= FACTS_LIMIT:
@@ -781,11 +792,13 @@ async def _load_intents(
         item for item in items
         if is_owner or not item.source_ref.startswith(f"{CALENDAR_SOURCE}:")
     ]
-    for item in filtered[:INTENT_HORIZON_LIMIT]:
+    for item in filtered:
         if not visible_to(item.visibility, is_owner=is_owner):
             hidden += 1
             continue
         visible.append(_intent_summary(item))
+        if len(visible) >= INTENT_HORIZON_LIMIT:
+            break
     return tuple(visible), hidden
 
 
@@ -945,7 +958,7 @@ def build_timeline(
         facts=list(inputs.facts),
         intents=list(inputs.intents),
         dream=inputs.dream,
-        superseded_segment_count=projection.superseded_count,
+        superseded_segment_count=projection.superseded_count if inputs.is_owner else 0,
         hidden_segment_count=projection.hidden_count,
         hidden_fact_count=inputs.hidden_fact_count,
         hidden_intent_count=inputs.hidden_intent_count,
@@ -994,8 +1007,18 @@ class ActorDayView:
         segments = await visible_segments(
             session, actor_id, self.segments, subject_id=subject_id, is_owner=is_owner,
         )
+        if is_owner:
+            hidden = await _revoked_agenda_segments(
+                session, segments, actor_id=actor_id, now=datetime.now(UTC),
+            )
+        else:
+            hidden = _private_timeline_ids(segments)
+        segments = tuple(row for row in segments if row.id not in hidden and not contact_cue(row))
         return ActorDayView(
-            plan_day=self.plan_day, state=self.state, plan=self.plan, segments=segments,
+            plan_day=self.plan_day,
+            state=self.state if is_owner else (TimelineState.ready if segments else TimelineState.empty),
+            plan=self.plan if is_owner else None,
+            segments=segments,
         )
 
 
@@ -1051,8 +1074,8 @@ async def get_life_timeline(
     )
 
     try:
-        plan = await _load_plan(session, actor_id=actor_id, plan_day=window.plan_day)
-        last_model_outline_at = await _load_last_model_outline_at(session, actor_id=actor_id)
+        plan = await _load_plan(session, actor_id=actor_id, plan_day=window.plan_day) if is_owner else None
+        last_model_outline_at = await _load_last_model_outline_at(session, actor_id=actor_id) if is_owner else None
         segment_rows = await _load_segment_rows(
             session,
             actor_id=actor_id,
@@ -1064,9 +1087,16 @@ async def get_life_timeline(
             actor_id=actor_id, subject_id=auth.user.subject_id,
         )
         segment_rows = [(row, day) for row, day in segment_rows if row.id not in excluded]
-        contact_titles = await _owner_contact_titles(
-            session, segment_rows, actor_id=actor_id, now=now,
-        ) if is_owner else {}
+        private_rows = [row for row, _ in segment_rows]
+        hidden = _private_timeline_ids(private_rows) if not is_owner else set()
+        segment_rows = [(row, d) for row, d in segment_rows if not contact_cue(row) and row.id not in hidden
+                        and visible_to(row.visibility, is_owner=is_owner)]
+        contact_titles: dict[str, str] = {}
+        if is_owner:
+            hidden = await _revoked_agenda_segments(
+                session, [row for row, _ in segment_rows], actor_id=actor_id, now=now,
+            )
+            contact_titles = {key: "来源已失效的安排" for key in hidden}
         facts, hidden_facts = await _load_facts(
             session,
             actor_id=actor_id,
@@ -1077,17 +1107,16 @@ async def get_life_timeline(
         )
         report = await _load_dream_report(
             session, actor_id=actor_id, sleep_date=window.plan_day
-        )
+        ) if is_owner else None
         intents, hidden_intents = await _load_intents(
             session, actor_id=actor_id, plan_day=window.plan_day, is_owner=is_owner
         )
     except Exception as exc:  # noqa: BLE001 - 读失败要能被界面区分，不是 500
         logger.warning(
-            "生活时间轴读取失败（actor=%s day=%s）：%s: %s",
+            "生活时间轴读取失败（actor=%s day=%s）：%s",
             actor_id,
             display_day,
             type(exc).__name__,
-            exc,
         )
         try:
             # 一条失败的查询会让请求级 session 进入"需回滚"状态；
@@ -1116,12 +1145,188 @@ async def get_life_timeline(
             segment_rows=tuple(segment_rows),
             contact_titles=contact_titles,
             facts=facts,
-            hidden_fact_count=hidden_facts,
+            hidden_fact_count=hidden_facts if is_owner else 0,
             intents=intents,
-            hidden_intent_count=hidden_intents,
+            hidden_intent_count=hidden_intents if is_owner else 0,
             dream=dream_card(report, is_owner=is_owner),
-        )
+        ),
+        state=None if is_owner else (TimelineState.ready if segment_rows else TimelineState.empty),
     )
+
+
+class AgendaEdit(BaseModel):
+    model_config = {"extra": "forbid"}
+
+    operation: Literal["move", "correct", "cancel"]
+    start: datetime | None = None
+    end: datetime | None = None
+    title: str | None = Field(default=None, min_length=1, max_length=120)
+    revision: int | None = Field(default=None, ge=0)
+    previous_start: datetime | None = None
+    previous_end: datetime | None = None
+
+
+async def _agenda_owner(session: AsyncSession, auth: object) -> None:
+    if not _outline_owner_only(auth, await owner_subject_id(session)):
+        raise LingError(ErrorCode.not_found, "没有这个入口", status_code=404)
+
+
+def _edit_conflict() -> LingError:
+    return LingError(ErrorCode.conflict, "这项安排已变化或不可修改，请刷新", status_code=409)
+
+
+@router.get("/life/agenda-controls")
+async def get_agenda_controls(
+    auth: CurrentAuth, session: DbSession, settings: SettingsDep, day: date | None = Query(default=None, alias="date"),
+) -> dict:
+    """Separate private control plane; the public timeline never loads it."""
+    await _agenda_owner(session, auth)
+    now = datetime.now(UTC)
+    pair = await resolve_timezones(session, subject_id=auth.user.subject_id, env=settings.user_timezone)
+    day = day or display_day_for(now, pair.display_timezone)
+    window = resolve_dual_window(day, pair.display_timezone, pair.actor_timezone)
+    action_rows = await session.scalars(select(ProactiveOpportunity).where(
+        ProactiveOpportunity.actor_id == settings.actor_id,
+        ProactiveOpportunity.reason_code == REASON_SCHEDULE_CONTACT,
+        ProactiveOpportunity.not_before < window.display_end_at,
+        ProactiveOpportunity.expires_at > window.display_start_at,
+    ).order_by(ProactiveOpportunity.not_before, ProactiveOpportunity.id).limit(100))
+    opportunities = []
+    for row in action_rows:
+        receipt = row.delivery_state
+        state = "unknown" if row.state == "uncertain" or receipt in ("unknown", "uncertain") else (
+            "delivered" if receipt == "delivered" else "sent" if row.state == "sent" else
+            "failed" if row.state == "failed" else "closed" if row.state in ("rejected", "expired", "cancelled") or
+            _aware(row.expires_at) <= now else "consider"
+        )
+        target = await planned_target(session, row, now)
+        if not target and state != "unknown":
+            continue
+        new = (row.source_event_id or "").startswith("agenda-plan:")
+        opportunities.append({
+            "id": row.id, "state": state, "start": row.not_before, "end": row.expires_at,
+            "label": (normalize_display_name(target[1].display_name) or "私聊对象") if target else "私聊机会",
+            "source": "自主日程" if new else "旧日程",
+            "editable": bool(new and target and state == "consider" and row.state in ("candidate", "bound_candidate")
+                             and row.not_before is not None and _aware(row.not_before) > now),
+        })
+    segment_rows = await _load_segment_rows(
+        session, actor_id=settings.actor_id, window_start=window.display_start_at, window_end=window.display_end_at,
+    )
+    plans = {p.id: p for p in await session.scalars(select(DayPlanRow).where(
+        DayPlanRow.actor_id == settings.actor_id,
+        DayPlanRow.id.in_({row.plan_id for row, _ in segment_rows}),
+    ))}
+    hidden = await _revoked_agenda_segments(
+        session, [row for row, _ in segment_rows], actor_id=settings.actor_id, now=now,
+    )
+    editable = [{
+        "id": row.id, "title": row.title, "start": row.start_at, "end": row.end_at,
+        "revision": plans[row.plan_id].revision,
+        "source": "含作者授权状态" if any(
+            isinstance(ref, str) and ref.startswith("agenda_fact:authored:") for ref in row.source_event_ids or []
+        ) else {"model": "角色计划", "rule": "规则保底", "user": "主人调整"}.get(row.source, "原日程"),
+    } for row, _ in segment_rows if row.plan_id in plans and row.id not in hidden and _agenda_editable(row, now)]
+    return {"opportunities": opportunities, "editable_segments": editable}
+
+
+def _agenda_editable(row: ScheduleSegmentRow, now: datetime) -> bool:
+    return bool(
+        row.status == "current" and row.is_leaf and row.parent_id is None and
+        _aware(row.start_at) > now and scope_movable(row) and not contact_cue(row)
+        and not calendar_source_refs(row.source_event_ids)
+    )
+
+
+def _move_window(body: AgendaEdit, now: datetime) -> tuple[datetime, datetime]:
+    start, end = body.start, body.end
+    if not start or not end or start.utcoffset() is None or end.utcoffset() is None or not now < start < end:
+        raise LingError(ErrorCode.invalid_request, "请输入带时区的未来起止时间", status_code=422)
+    return start, end
+
+
+@router.patch("/life/agenda-controls/opportunities/{action_id}")
+async def edit_agenda_opportunity(
+    action_id: str, body: AgendaEdit, auth: CurrentAuth, session: DbSession, settings: SettingsDep,
+) -> dict:
+    await _agenda_owner(session, auth)
+    from ling.kernel.scheduled_contact import edit_planned_window
+
+    now = datetime.now(UTC)
+    row = await session.scalar(select(ProactiveOpportunity).where(
+        ProactiveOpportunity.id == action_id, ProactiveOpportunity.actor_id == settings.actor_id,
+        ProactiveOpportunity.reason_code == REASON_SCHEDULE_CONTACT,
+    ).with_for_update().execution_options(populate_existing=True))
+    if row is None or not await planned_target(session, row, now):
+        raise _edit_conflict()
+    if body.previous_start is None or body.previous_end is None:
+        raise _edit_conflict()
+    if body.operation == "cancel":
+        start = end = None
+    elif body.operation == "move":
+        start, end = _move_window(body, now)
+    else:
+        raise _edit_conflict()
+    if not await edit_planned_window(session, actor_id=settings.actor_id, action_id=action_id,
+                                     now=now, start=start, end=end,
+                                     expected_window=(body.previous_start, body.previous_end)):
+        raise _edit_conflict()
+    return {"updated": True}
+
+
+@router.patch("/life/agenda-controls/segments/{segment_id}")
+async def edit_agenda_segment(
+    segment_id: str, body: AgendaEdit, auth: CurrentAuth, session: DbSession, settings: SettingsDep,
+) -> dict:
+    await _agenda_owner(session, auth)
+    now = datetime.now(UTC)
+    segment = await session.get(ScheduleSegmentRow, segment_id)
+    if not segment or segment.actor_id != settings.actor_id or not _agenda_editable(segment, now):
+        raise _edit_conflict()
+    plan = await session.scalar(select(DayPlanRow).where(
+        DayPlanRow.id == segment.plan_id, DayPlanRow.actor_id == settings.actor_id,
+    ).with_for_update().execution_options(populate_existing=True))
+    if plan is None or body.revision != plan.revision:
+        raise _edit_conflict()
+    await session.refresh(segment)
+    if not _agenda_editable(segment, now) or await _revoked_agenda_segments(
+        session, [segment], actor_id=settings.actor_id, now=now,
+    ):
+        raise _edit_conflict()
+    start, end = segment.start_at, segment.end_at
+    title = segment.title
+    if body.operation == "move":
+        start, end = _move_window(body, now)
+    elif body.operation == "correct":
+        title = " ".join((body.title or "").split())
+        if not title:
+            raise _edit_conflict()
+    if start < plan.window_start_at or end > plan.window_end_at:
+        raise _edit_conflict()
+    lo, hi = min(start, segment.start_at), max(end, segment.end_at)
+    # A manual single-item edit must not delete neighbours in the range replacement.
+    others = await session.scalar(select(ScheduleSegmentRow.id).where(
+        ScheduleSegmentRow.plan_id == plan.id, ScheduleSegmentRow.status == "current",
+        ScheduleSegmentRow.id != segment.id, ScheduleSegmentRow.start_at < hi,
+        ScheduleSegmentRow.end_at > lo,
+    ).limit(1))
+    if others is not None:
+        raise _edit_conflict()
+    draft = SegmentDraft(
+        kind=segment.kind, title=title, start_at=start, end_at=end, place_id=segment.place_id,
+        layer=segment.layer, source="user",
+        visibility="actor_private" if body.operation == "correct" else segment.visibility,
+        intention_id=segment.intention_id, preparation_for_day=segment.preparation_for_day,
+        source_event_ids=segment.source_event_ids,
+    )
+    try:
+        result = await replace_scope(session, ScopeEdit(
+            plan, lo, hi, () if body.operation == "cancel" else (ScopedDraft(draft),),
+            expected_revision=body.revision,
+        ), now=now)
+    except (ScopeError, StaleRevisionError) as exc:
+        raise _edit_conflict() from exc
+    return {"updated": True, "revision": result.revision_after}
 
 
 # ---------------------------------------------------------------- 手动生成日程

@@ -25,7 +25,9 @@ from ling.domains.proactive.binding import (
 from ling.domains.proactive.draft import (
     ActivityDraftInput,
     choose_contact,
+    decide_window_contact,
     draft_for,
+    draft_window_recipient,
     trim_to_sentence,
 )
 from ling.domains.proactive.service import ShareDecision
@@ -85,6 +87,7 @@ async def draft_bound_pending(
     intent_source_ok=None,
     activity_input=None,
     only_reason: str | None = None,
+    only_opportunity_id: str | None = None,
 ) -> dict[str, int]:
     """Use short claims; never hold a database transaction during model generation."""
     now = utcnow()
@@ -95,6 +98,7 @@ async def draft_bound_pending(
             .where(
                 ProactiveOpportunity.actor_id == actor_id,
                 *([ProactiveOpportunity.reason_code == only_reason] if only_reason else []),
+                *([ProactiveOpportunity.id == only_opportunity_id] if only_opportunity_id else []),
                 ProactiveOpportunity.state.in_(("candidate", "drafting")),
                 ProactiveOpportunity.draft_text.is_(None),
                 draft_time_allowed(now),
@@ -174,6 +178,63 @@ async def draft_bound_pending(
                 return text
 
             persona = snapshot.persona.view
+            if activity is not None and activity.decision_context is not None:
+                decision = await decide_window_contact(
+                    opportunity=opportunity, router=router, config=speech, activity=activity,
+                    persona=persona.decision_context("private", purpose="proactive") if persona else "",
+                )
+                content = None
+                decline_reason = None
+                reconsider_at = decision.review_at if decision else None
+                if decision is not None and decision.decision == "pass":
+                    decline_reason = "角色选择这次不联系"
+                elif decision is not None and decision.decision == "draft":
+                    # Re-read the scoped materials and gate after the private decision. An
+                    # altered/revoked snapshot never unlocks a draft with stale content.
+                    async with session_scope() as session:
+                        current = await session.get(ProactiveOpportunity, opportunity_id)
+                        fresh = await activity_input(
+                            session, current, now=utcnow(), policy=snapshot.config.dialogue,
+                        ) if current is not None else None
+                    if isinstance(fresh, ShareDecision):
+                        if fresh.terminal:
+                            decline_reason = fresh.reason
+                        else:
+                            reconsider_at = utcnow() + timedelta(minutes=1)
+                    elif fresh is not None and fresh.references == activity.references:
+                        wording = await draft_window_recipient(
+                            opportunity=opportunity, router=router, config=speech, activity=fresh,
+                            voice=persona.public_profile_voice() if persona else "",
+                        )
+                        if wording is not None:
+                            if wording[0]:
+                                content = wording[1]
+                            else:
+                                decline_reason = "角色选择这次不联系"
+                    else:
+                        reconsider_at = utcnow() + timedelta(minutes=1)
+                async with session_scope() as session:
+                    if content:
+                        current = await session.get(ProactiveOpportunity, opportunity_id)
+                        checked = await activity_input(
+                            session, current, now=utcnow(), policy=snapshot.config.dialogue,
+                        ) if current is not None else None
+                        if isinstance(checked, ShareDecision):
+                            content = None
+                            if checked.terminal:
+                                decline_reason = checked.reason
+                            else:
+                                reconsider_at = utcnow() + timedelta(minutes=1)
+                        elif checked is None or checked.references != activity.references:
+                            content = None
+                            reconsider_at = utcnow() + timedelta(minutes=1)
+                    result = await finish_generation(
+                        session, claim=claim, text=content, reconsider_at=reconsider_at,
+                        decline_reason=decline_reason,
+                    )
+                drafted += result == "ready"
+                failed += result not in {"ready", "deferred"} and decline_reason is None
+                continue
             # 生活分享本身已有留给自己、稍后再想等选项，只作一次决定。
             contact: ContactChoice | None = "draft"
             if activity is None and persona is not None and visible_entries(

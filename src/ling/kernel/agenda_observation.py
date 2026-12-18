@@ -1,0 +1,221 @@
+"""Composition of opt-in life state sources; the agenda consumes only their projections."""
+from __future__ import annotations
+
+from collections.abc import Iterable
+from datetime import timedelta
+from typing import TYPE_CHECKING
+
+from sqlalchemy import or_, select
+
+from ling.domains.activity_sources import source_current
+from ling.domains.agenda.observation import ObserveRequest, OfferedFact
+from ling.domains.agenda.observation_sources import guarded_source, register_agenda_source
+from ling.domains.evidence import EvidenceKind, parse_completion_evidence
+from ling.domains.memory.self_timeline import SelfTimelineService
+from ling.domains.persona.living_state import LIVING_STATE_FILENAME, LivingStateStore
+from ling.domains.presence.body import rest
+from ling.domains.presence.service import PresenceService
+from ling.infra.agenda_source_refs import source_timestamp
+from ling.infra.models import (
+    ActivityRow,
+    AffectState,
+    GoalRow,
+    Message,
+    PresenceState,
+    ProactiveOpportunity,
+)
+from ling.kernel.agenda_contact_feedback import verified_contact_feedback
+from ling.ports.agenda import REASON_SCHEDULE_CONTACT
+from ling.settings.service import published_life_policy
+
+if TYPE_CHECKING:
+    from sqlalchemy.ext.asyncio import AsyncSession
+
+    from ling.config import Settings
+
+_installed = False
+
+def _clip(value: object, limit: int) -> str:
+    return value.strip()[:limit] if isinstance(value, str) else ""
+
+
+def _sources(db: AsyncSession, settings: Settings | None):
+    async def body(q: ObserveRequest) -> Iterable[OfferedFact]:
+        row = await db.get(PresenceState, q.actor_id, populate_existing=True)
+        if row is None:
+            return [OfferedFact(
+                "presence", q.actor_id, "模拟身体", "missing",
+                label="尚无已记录的身体观察", status="missing", volatile=True,
+            )]
+        presence = PresenceService(db, actor_id=q.actor_id, policy=await published_life_policy(db))
+        neutral = await presence.planning(q.now)
+        snapshot = await presence.snapshot(now=q.now)
+        descriptions = {
+            "energy": ("精力", "模拟精力余量"),
+            "satiety": ("饱腹度", "启用进食模拟时的饱腹程度"),
+            "water": ("水分余量", "启用饮水模拟时的模拟水分"),
+            "load": ("社交负担", "角色当前的模拟社交负荷"),
+        }
+        values = {**neutral, "load": snapshot.social_load}
+        facts = [OfferedFact(
+            key, q.actor_id, "模拟身体", str(row.revision), label=label, value=values[key],
+            unit="/100", explanation=meaning, volatile=True,
+        ) for key, (label, meaning) in descriptions.items() if key in values]
+        sleep = await rest(db, q.actor_id, q.now)
+        facts.append(OfferedFact(
+            "rest", q.actor_id, "模拟身体", str(row.revision),
+            label="当前作息状态", value=sleep.mode, volatile=True,
+        ))
+        return facts
+
+    async def affect(q: ObserveRequest) -> Iterable[OfferedFact]:
+        row = await db.scalar(
+            select(AffectState).where(
+                AffectState.actor_id == q.actor_id,
+                AffectState.scope == "global",
+                AffectState.updated_at <= q.now,
+            ).order_by(AffectState.intensity.desc(), AffectState.updated_at.desc()).limit(1)
+            .execution_options(populate_existing=True)
+        )
+        if row is None:
+            return []
+        now = q.now
+        age = max(0., (now - row.updated_at).total_seconds() / 3600)
+        strength = max(0., float(row.intensity) - float(row.decay_per_hour) * age)
+        if strength <= 0:
+            return []
+        return [OfferedFact(
+            "global_affect", q.actor_id, "对自己的感受", source_timestamp(row.updated_at),
+            text=f"情绪：{row.emotion}，当前强度 {strength:.2f}/1。", observed_at=row.updated_at,
+        )]
+
+    async def self_assessment(q: ObserveRequest) -> Iterable[OfferedFact]:
+        if settings is None:
+            return []
+        state = LivingStateStore(settings.data_dir / LIVING_STATE_FILENAME).get(q.actor_id)
+        if not state:
+            return []
+        # The domain provides only this explicit projection. No private notes or file content.
+        mood = _clip(state.mood_label, 40)
+        if not mood:
+            return []
+        return [OfferedFact(
+            "last_self_assessment", q.actor_id, "上次自评", f"{mood}:{state.social_battery:.2f}",
+            text=f"上次自评心情为{mood}，自评社交电量 {state.social_battery:.2f}/1。",
+        )]
+
+    async def goals(q: ObserveRequest) -> Iterable[OfferedFact]:
+        rows = (await db.scalars(select(GoalRow).where(
+            GoalRow.actor_id == q.actor_id, GoalRow.state == "active",
+        ).order_by(GoalRow.updated_at.desc(), GoalRow.id).limit(8))).all()
+        return [OfferedFact(
+            row.id, q.actor_id, "仍在意的目标", source_timestamp(row.updated_at),
+            text=_clip(row.title, 100),
+            explanation=_clip(row.note, 120), observed_at=row.updated_at,
+        ) for row in rows if _clip(row.title, 100)]
+
+    async def actual(q: ObserveRequest) -> Iterable[OfferedFact]:
+        # Most recent witnessed actions, not scheduled segment titles.
+        visibility = ("public",) if q.audience == "recipient" else ("public", "actor_private")
+        records = await SelfTimelineService(db, actor_id=q.actor_id).library_records(
+            allow_actor_private=q.audience == "actor", since=q.now - timedelta(days=3), limit=5,
+        )
+        items: list[OfferedFact] = [
+            OfferedFact(
+                exp.id, q.actor_id, f"有证据的经过（{exp.origin}）", source_timestamp(exp.updated_at),
+                text=_clip(exp.summary, 130), observed_at=exp.occurred_at,
+                visibility="public" if exp.visibility == act.visibility == "public" else "actor_private",
+            )
+            for exp, act in records if exp.occurred_at <= q.now and _clip(exp.summary, 130)
+        ]
+        if q.audience == "recipient":
+            return items
+        busy = await db.scalar(select(ActivityRow).where(
+            ActivityRow.actor_id == q.actor_id, ActivityRow.state == "running",
+            ActivityRow.visibility.in_(visibility), ActivityRow.started_at <= q.now,
+        ).order_by(ActivityRow.started_at.desc(), ActivityRow.id).limit(1))
+        if busy is not None:
+            # Do not project arbitrary checkpoint keys (tool inputs, credentials or private content).
+            has_source = await source_current(db, busy)
+            description = (_clip(busy.simulation_action, 100) if has_source else "") or f"正在进行{busy.kind}"
+            items.append(OfferedFact(
+                busy.id, q.actor_id, f"实际进行状态（{busy.origin}）", source_timestamp(busy.updated_at),
+                text=description, observed_at=busy.started_at, required=True,
+            ))
+        simulated = (await db.scalars(select(ActivityRow).where(
+            ActivityRow.actor_id == q.actor_id, ActivityRow.origin == "simulated",
+            ActivityRow.state == "completed", ActivityRow.visibility.in_(visibility),
+            ActivityRow.ended_at >= q.now - timedelta(days=3), ActivityRow.ended_at <= q.now,
+            ActivityRow.simulation_observed_at.is_not(None),
+        ).order_by(ActivityRow.ended_at.desc(), ActivityRow.id).limit(3))).all()
+        for activity in simulated:
+            kind, summary = parse_completion_evidence(activity.completion_evidence)
+            if kind is not EvidenceKind.simulated_outcome or not summary or not await source_current(db, activity):
+                continue
+            items.append(OfferedFact(
+                activity.id, q.actor_id, "已记录的模拟活动，不是现实动作", source_timestamp(activity.updated_at),
+                text=_clip(summary, 120), observed_at=activity.ended_at,
+            ))
+        return items
+
+
+    async def action_records(q: ObserveRequest) -> Iterable[OfferedFact]:
+        # Outcome is not the plan. Retain confirmed provider handoff vs unknown/declined separately.
+        where = [
+            ProactiveOpportunity.actor_id == q.actor_id,
+            ProactiveOpportunity.reason_code == REASON_SCHEDULE_CONTACT,
+            ProactiveOpportunity.created_at >= q.now - timedelta(days=3),
+            ProactiveOpportunity.created_at <= q.now,
+            or_(ProactiveOpportunity.delivery_operation_id.is_not(None),
+                ProactiveOpportunity.acknowledgement.is_not(None)),
+        ]
+        if q.subject_id:
+            where.append(ProactiveOpportunity.subject_id == q.subject_id)
+        rows = (await db.scalars(select(ProactiveOpportunity).where(*where)
+            .order_by(ProactiveOpportunity.created_at.desc()).limit(8))).all()
+        facts: list[OfferedFact] = []
+        statements = {
+            "promised": "对方明确说愿意，实际交接仍待核实，不重复问同一件事。",
+            "declined": "对方明确拒绝这次请求，不重复询问。",
+            "fulfilled": "对方明确表示已交接；这是对方陈述，不是独立的实物验证。",
+        }
+        for row in rows:
+            unknown = row.delivery_state in ("unknown", "uncertain", "submitted")
+            status = await verified_contact_feedback(db, row, now=q.now)
+            acknowledgement = str(status) if str(status) in statements else None
+            proof = None
+            if acknowledgement:
+                proof = await db.scalar(select(Message.created_at).where(Message.id == row.acknowledged_message_id))
+            if acknowledgement:
+                record = statements[acknowledgement]
+            elif unknown:
+                record = "原联系结果待核实，不重复发送。"
+            elif row.state == "sent":
+                record = "平台报告已发送；不能推断已读、答应或履行。"
+            else:
+                record = "已有相关操作记录，未证明履行。"
+            facts.append(OfferedFact(
+                row.id, q.actor_id, "联系执行记录",
+                f"{row.state}:{row.delivery_state}:{acknowledgement}", text=record,
+                subject_id=row.subject_id, required=unknown,
+                observed_at=proof or row.sent_at or row.created_at,
+            ))
+        return facts
+
+    return {
+        "action_receipt": guarded_source(db, "action_receipt", "联系执行记录", action_records),
+        "presence": guarded_source(db, "presence", "模拟身体", body, change_tracked=False),
+        "affect": guarded_source(db, "affect", "角色感受", affect),
+        "self_assessment": guarded_source(db, "self_assessment", "上次自评", self_assessment),
+        "goals": guarded_source(db, "goals", "当前目标", goals),
+        "actual": guarded_source(db, "actual", "实际活动和源证据", actual, audiences=frozenset({"actor", "recipient"})),
+    }
+
+
+def install_default_agenda_sources() -> None:
+    global _installed
+    if _installed:
+        return
+    for identity in ("presence", "affect", "self_assessment", "goals", "actual", "action_receipt"):
+        register_agenda_source(identity, lambda db, settings, k=identity: _sources(db, settings)[k])
+    _installed = True

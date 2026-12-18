@@ -100,7 +100,9 @@ from ling.domains.agenda.intents import (
     attach_preparation,
     ensure_target_window,
 )
+from ling.domains.agenda.observation import FACT_INSTRUCTION, Observation
 from ling.domains.evidence import fact_eligible_experiences
+from ling.infra.agenda_source_refs import stale_schedule_observations
 from ling.infra.local_time import resolve_local_minute as _local_minute_instant
 from ling.infra.models import (
     INTENTION_KINDS,
@@ -499,15 +501,8 @@ _OUTLINE_INSTRUCTIONS = """你是角色「{name}」的日计划器。
 {now_local}。可变部分从 {not_before_local} 开始（过去的时间不排）。
 
 硬规则（违反任何一条整份结果作废）：
-1. 只输出 JSON 对象，形如
-   {{"segments": [{{"kind": "...", "title": "...", "start_at": "ISO 带偏移",
-   "end_at": "ISO 带偏移", "place_id": null 或地点 ID, "flexibility": "flexible",
-   "intention_id": null 或输入里给出的意向短 ID}}],
-   "intention_proposals": [{{"theme": "...", "target_start_day": "YYYY-MM-DD",
-   "target_end_day": "YYYY-MM-DD", "source_ref": "输入里的短 ID"}}]}}
-   `intention_proposals` 可省略；**不要**输出解释、Markdown 代码块或其它字段。
-2. 这些是**意向**，不是已经发生的事。没有合适活动可以留空：
-   有 calendar_target 的输入允许 segments=[]；其他输入至少一段，不要为填满而安排。
+1. {output_instructions}
+2. 这些是**意向**，不是已经发生的事。没有合适活动可以留空，不要为填满而安排。
 3. 时间必须是带时区偏移的 ISO-8601，精确到分钟；`end_at` 必须晚于 `start_at`。
 4. 不得写过去；不得早于上面说的可变起点；不得跨出计划日窗口。
 5. 段与段之间**不得重叠**（可以有空档，空档表示还没决定，不是你随便填的理由）。
@@ -519,11 +514,11 @@ _OUTLINE_INSTRUCTIONS = """你是角色「{name}」的日计划器。
     也不能因为写在里面就当已定。`proposed`（候选）只能写成"可能/打算/也许"，
     不许写成"已经/答应了/一定/必须"；`confirmed` 也只是"已确认想去某段日期"，
     具体时段仍待定。
-11. 引用意向只能在 `intention_id` 里填 `future_intents.items[].id` 给出的**短 ID**；
+11. 引用意向只能填 `future_intents.items[].id` 给出的**短 ID**；
     不要编造 ID。只有出现在 `future_intents.prep_ready` 里（已确认且有可信准备
     依据）的意向，才允许为她写"为它做准备"的段。
     calendar_target 则是角色当天可以选择尝试的软事项：她可以不做。若挑中它，请在
-    它自己的日期范围内只安排一次、保留 intention_id，时长仅供参考；不要把它当约定。
+    它自己的日期范围内只安排一次、保留意向引用，时长仅供参考；不要把它当约定。
 12. `intention_proposals` 至多 2 条，只能是她**新的候选**（系统只会把它们记成
     `proposed`）：不得给状态/优先级/可见范围；`source_ref` 必须是输入里给出的
     短 ID（`future_intents.items[].id` 或 `memory.evidenced_experiences[].id`），
@@ -1127,6 +1122,7 @@ class PlannedBlock:
     preparation: bool = False
     calendar_target: bool = False
     contact: Contact | None = None
+    contact_window: bool = False
 
 
 @dataclass(frozen=True)
@@ -1178,14 +1174,95 @@ class OutlineOutput:
 
     segments: list[dict[str, object]]
     proposals: list[dict[str, object]]
+    choice: str = "revise"
+    observed_protocol: bool = False
 
 
-def parse_outline_output(raw: str) -> OutlineOutput:
+def _observation_proposal(
+    raw: str, planning: PlanningContext | None, *, parent: str | None = None,
+) -> OutlineOutput | None:
+    """The explicit, opted-in decision shape; legacy scoped calls stay readable."""
+    try:
+        payload = json.loads(raw)
+    except ValueError:
+        return None
+    if not isinstance(payload, dict) or "decision" not in payload or "items" not in payload:
+        return None
+    keys = {"decision", "items", "reason"} | ({"intention_proposals"} if parent is None else set())
+    if set(payload) - keys:
+        raise OutlineValidationError(["决策包含未定义字段"])
+    choice = payload["decision"]
+    items = payload["items"]
+    proposals = payload.get("intention_proposals", [])
+    if (
+        choice not in ("revise", "keep", "leave_open", "need_info") or not isinstance(items, list)
+        or not isinstance(proposals, list) or (choice == "revise") != bool(items or proposals)
+        or not isinstance(payload.get("reason", ""), str) or len(payload.get("reason", "")) > 200
+    ):
+        raise OutlineValidationError(["决策和操作数组不匹配"])
+    if planning is None or planning.observation is None:
+        raise OutlineValidationError(["统一观察未接入本次请求"])
+    converted: list[dict[str, object]] = []
+    for item in items:
+        if not isinstance(item, dict):
+            raise OutlineValidationError(["操作必须是对象"])
+        refs = item.get("based_on")
+        if not isinstance(refs, list) or any(
+            not isinstance(ref, str) or ref not in planning.fact_aliases for ref in refs
+        ):
+            raise OutlineValidationError(["只能引用这一轮实际送入的观察代号"])
+        window = item.get("window")
+        if not isinstance(window, list) or len(window) != 2:
+            raise OutlineValidationError(["操作需要两个时间边界"])
+        kind = item.get("op")
+        if kind == "reserve_time":
+            if set(item) - {"op", "based_on", "title", "window", "parent", "kind", "for", "place_id"}:
+                raise OutlineValidationError(["保留时间操作有未定义字段"])
+            if (parent is not None and item.get("parent") != parent) or (
+                parent is None and "parent" in item
+            ):
+                raise OutlineValidationError(["不能跨父段细化"])
+            row: dict[str, object] = {
+                "kind": item.get("kind", "leisure"), "title": item.get("title"),
+                "start_at": window[0], "end_at": window[1], "place_id": item.get("place_id"),
+            }
+            if parent is None:
+                row["intention_id"] = item.get("for")
+        elif kind == "consider_contact" and parent is None:
+            if set(item) - {"op", "based_on", "to", "window", "because", "reconsider_if", "about"}:
+                raise OutlineValidationError(["联系窗口操作有未定义字段"])
+            purpose, reconsider = item.get("because"), item.get("reconsider_if")
+            who = item.get("to")
+            if (
+                not isinstance(purpose, str) or not purpose.strip()
+                or not isinstance(reconsider, str) or not reconsider.strip()
+                or not isinstance(who, str) or who not in planning.people
+                or planning.register_window is None
+            ):
+                raise OutlineValidationError(["联系窗口需要本轮指定对象和明确重看条件"])
+            contact = {"to": who}
+            if "about" in item:
+                contact["about"] = item["about"]
+            row = {
+                "kind": "social", "title": f"{purpose.strip()}。重看条件：{reconsider.strip()}",
+                "start_at": window[0], "end_at": window[1], "contact": contact,
+                "_authored_refs": _planning_authored_refs(planning),
+            }
+        else:
+            raise OutlineValidationError(["这个决策入口不接受该操作"])
+        converted.append(row)
+    return OutlineOutput(converted, proposals, choice=choice, observed_protocol=True)
+
+
+def parse_outline_output(raw: str, *, planning: PlanningContext | None = None) -> OutlineOutput:
+
     """严格解析模型输出：只接受 ``{"segments": [...], "intention_proposals": [...]}``。
 
     ``intention_proposals`` 可缺省（等价于空）；两半都是数组，其它顶层字段一律
     非法。**不做宽容修**：宽容会把"模型没按契约输出"变成"我们猜它的意思"。
     """
+    if (observed := _observation_proposal(raw, planning)) is not None:
+        return observed
     text = raw.strip()
     if not text:
         raise OutlineValidationError(["输出为空"])
@@ -1222,6 +1299,7 @@ def validate_outline(
     valid_place_ids: set[str] | frozenset[str],
     future_intents: FutureIntentZone | None = None,
     planning: PlanningContext | None = None,
+    observed_protocol: bool = False,
 ) -> list[PlannedBlock]:
     """把模型输出校验成可入库的块；任何一条不合就整份拒收。
 
@@ -1261,7 +1339,7 @@ def validate_outline(
         if not isinstance(raw, dict):
             problems.append(f"{label} 不是对象")
             continue
-        unknown = set(raw) - _ALLOWED_KEYS
+        unknown = set(raw) - _ALLOWED_KEYS - ({"_authored_refs"} if observed_protocol else set())
         if unknown:
             problems.append(f"{label} 有未定义字段：{sorted(unknown)}")
             continue
@@ -1278,7 +1356,7 @@ def validate_outline(
             problems.append(f"{label}.title 长度必须在 1..120")
             continue
         claim = find_claim_marker(clean_title)
-        if claim is not None:
+        if claim is not None and not (observed_protocol and raw.get("contact") is not None):
             problems.append(
                 f"{label}.title 把意向写成了完成或承诺（出现「{claim}」）："
                 "计划段不是已发生的事，也不是对外承诺；请改成打算/可能的语气"
@@ -1350,7 +1428,10 @@ def validate_outline(
             problems.append(f"{label}.place_id 是未知地点：{place!r}")
             continue
         try:
-            contact = (planning or PlanningContext()).contact(raw, clean_title)
+            contact = (planning or PlanningContext()).contact(
+                raw, clean_title,
+                authored_refs=tuple(raw.get("_authored_refs", ())) if observed_protocol else (),
+            )
         except ValueError as exc:
             problems.append(f"{label}.contact {exc}")
             continue
@@ -1367,11 +1448,13 @@ def validate_outline(
                 intention_id=cited.intention_id if cited else None,
                 preparation=bool(cited and cited.state == "confirmed" and not cited.calendar_timezone),
                 calendar_target=bool(cited and cited.calendar_timezone),
+                contact_window=bool(contact and observed_protocol),
             )
         )
 
     # 互相重叠：排序后相邻比较即可（半开区间）。
-    ordered = sorted(blocks, key=lambda item: item.start_at)
+    occupied = [block for block in blocks if not block.contact_window]
+    ordered = sorted(occupied, key=lambda item: item.start_at)
     for previous, current in zip(ordered, ordered[1:], strict=False):
         if overlaps(previous.start_at, previous.end_at, current.start_at, current.end_at):
             problems.append(
@@ -1381,7 +1464,7 @@ def validate_outline(
             )
 
     # 压不可移动锚点：睡眠/confirmed 承诺不可移动。
-    for block in blocks:
+    for block in occupied:
         for anchor in anchors:
             if overlaps(block.start_at, block.end_at, anchor.start_at, anchor.end_at):
                 problems.append(
@@ -2148,6 +2231,7 @@ class FutureIntent:
     prep_ready: bool = False
     calendar_timezone: str | None = None
     calendar_duration_minutes: int | None = None
+    observation_refs: tuple[str, ...] = ()
 
     def as_dict(self) -> dict[str, object]:
         """给 prompt 的形状：只有设计 §3A 允许的短字段（无可见范围/证据/正文）。"""
@@ -2284,7 +2368,7 @@ async def load_future_intents(
 
     service = IntentService(session, actor_id=actor_id)
     horizon_end = plan_day + timedelta(days=FUTURE_INTENT_DAYS)
-    views = await service.list_active(start_day=plan_day, end_day=horizon_end)
+    views = await service.list_active(start_day=plan_day, end_day=horizon_end, now=now)
 
     eligible = [
         view for view in views if str(view.visibility) in INTENT_PROMPT_VISIBILITIES
@@ -2326,6 +2410,7 @@ async def load_future_intents(
                     view.target_timezone if view.source_ref.startswith(f"{CALENDAR_SOURCE}:") else None
                 ),
                 calendar_duration_minutes=view.calendar_duration_minutes,
+                observation_refs=view.observation_refs,
             )
         )
     omitted = len(eligible) - len(chosen)
@@ -2799,6 +2884,26 @@ class OutlineModelUnavailable(RuntimeError):
 # ---------------------------------------------------------------- 提示词
 
 
+def _planning_authored_refs(
+    context: PlanningContext, aliases: frozenset[str] | None = None,
+) -> tuple[str, ...]:
+    if isinstance(context.observation, Observation):
+        return context.observation.authored_references(context.fact_aliases if aliases is None else aliases)
+    return ()
+
+
+async def _observation_current(
+    context: PlanningContext, reader: PlanningReader | None, day: date, now: datetime, *,
+    refining: bool, scope_start: datetime, scope_end: datetime, target: str | None = None,
+) -> bool:
+    if not isinstance(context.observation, Observation) or reader is None:
+        return True
+    observed = (await reader(
+        day, now, refining, scope_start=scope_start, scope_end=scope_end, target=target,
+    )).observation
+    return isinstance(observed, Observation) and observed.stamp == context.observation.stamp
+
+
 def _fit_planning(
     context: PlanningContext, render: Callable[[PlanningContext], str], budget: int,
 ) -> tuple[str, PlanningContext]:
@@ -2813,12 +2918,29 @@ def _fit_planning(
             context = replace(context, topics=dict(list(context.topics.items())[:-1]))
         elif len(context.people) > 1:
             context = replace(context, people=dict(list(context.people.items())[:1]))
+        elif context.selected_facts is not None and context.selected_facts:
+            keep = context.selected_facts[:-1]
+            context = replace(context, selected_facts=keep)
+        elif isinstance(context.observation, Observation) and (
+            trimmed := context.observation.trim_one()
+        ) is not context.observation:
+            context = replace(context, observation=trimmed)
         elif context.situation:
-            context = replace(context, situation=dict(list(context.situation.items())[:-1]))
+            key = min(context.situation)
+            context = replace(context, situation={k: v for k, v in context.situation.items() if k != key})
         elif context.people:
-            context = PlanningContext()
+            context = replace(context, people={})
         else:
             return prompt, context
+
+
+def _observation_contact_help(planning: PlanningContext) -> str:
+    if not planning.people or planning.register_window is None:
+        return ""
+    return (
+        "consider_contact 带 to、window、because、reconsider_if 及 based_on；"
+        "to 取 people，有可说的 topics 时可附 about。联系窗口不占时间，不能写消息正文。"
+    )
 
 
 def build_outline_prompt(
@@ -2838,6 +2960,7 @@ def build_outline_prompt(
     intents: FutureIntentZone | None = None,
     memory: MemoryZone | None = None,
     planning: PlanningContext | None = None,
+    on_material: Callable[[FutureIntentZone, MemoryZone], None] | None = None,
 ) -> str:
     """把大纲输入快照拼成提示词。
 
@@ -2863,6 +2986,13 @@ def build_outline_prompt(
     intent_zone = intents or FutureIntentZone()
 
     def render(intent_view: FutureIntentZone, memory_view: MemoryZone) -> str:
+        if on_material:
+            on_material(intent_view, memory_view)
+        output_help = (
+            '只输出 {"segments":[{"kind":"...","title":"...","start_at":"ISO","end_at":"ISO",'
+            '"place_id":null,"intention_id":null}],"intention_proposals":[]}，不带解释或 Markdown。'
+            '没有意向可省略 intention_proposals。有 calendar_target 可以提交空段，其余至少一段。'
+        )
         snapshot = {
             "plan_day": plan_day.isoformat(),
             "timezone": timezone,
@@ -2880,8 +3010,22 @@ def build_outline_prompt(
         }
         if planning and planning.snapshot():
             snapshot["life"] = planning.snapshot()
+        contact_help = CONTACT_INSTRUCTION + "\n" if planning and planning.people else ""
+        if planning and planning.observation is not None:
+            snapshot["mode"] = "outline"
+            snapshot["scope"] = [not_before.isoformat(), window_end.isoformat()]
+            snapshot.pop("current_energy_satiety", None)
+            output_help = (
+                '只返回 {"decision":"revise|keep|leave_open|need_info","items":[],"reason":"…"}，无解释或 Markdown。'
+                "keep 保持原状，leave_open 不加安排，need_info 表示缺了必要事实。"
+                "只有 revise 带操作。reserve_time 带 title、kind、window 及 based_on；"
+                "kind 用已有类别；需要时 for 取 future_intents 的代号。"
+                '可只在 revise 时加 intention_proposals：[{"theme":"主题","target_start_day":"YYYY-MM-DD",'
+                '"target_end_day":"YYYY-MM-DD","source_ref":"来源短 ID"}]，遵守第 12 条。'
+            )
+            contact_help = FACT_INSTRUCTION + _observation_contact_help(planning) + "\n"
         return _OUTLINE_INSTRUCTIONS.format(
-            contact_instructions=CONTACT_INSTRUCTION + "\n" if planning and planning.people else "",
+            output_instructions=output_help, contact_instructions=contact_help,
             name=str(persona.get("name") or "她"),
             plan_day=plan_day.isoformat(),
             timezone=timezone,
@@ -3353,6 +3497,7 @@ class ScopeEdit:
     expected_revision: int | None = None
     reason_code: str = REASON_REPLAN_APPLIED
     source_ids: tuple[str, ...] = ()
+    replace_only_intersecting_drafts: bool = False
 
 
 @dataclass(frozen=True)
@@ -3544,6 +3689,12 @@ async def _replace_scope_in_txn(
         and overlaps(
             _aware(item.start_at), _aware(item.end_at), scope_start, scope_end
         )
+        and (not edit.replace_only_intersecting_drafts or any(
+            overlaps(
+                _aware(item.start_at), _aware(item.end_at),
+                _aware(part.draft.start_at), _aware(part.draft.end_at),
+            ) for part in edit.drafts
+        ))
     ]
     # 父段被替换 → 整棵子树一并替换。子段必落在父段区间内，所以"父段在作用域内
     # 且未开始"时子段也一定未开始；反过来，只有子段相交（父段更早开始）时父段
@@ -3614,6 +3765,7 @@ async def _replace_scope_in_txn(
                 source=draft.source,
                 revision_created=new_revision,
                 revision_ended=None,
+                visibility=draft.visibility,
                 source_event_ids=list(
                     dict.fromkeys(
                         [
@@ -3809,6 +3961,7 @@ async def _create_intention_proposals(
     proposals: Sequence[IntentProposal],
     plan_day: date,
     now: datetime,
+    observation_refs: tuple[str, ...] = (),
 ) -> int:
     """把模型提议落成 ``proposed``（**唯一**能落的状态），失败只记日志。
 
@@ -3836,6 +3989,7 @@ async def _create_intention_proposals(
                 source_kind="model",
                 source_ref=proposal.source_ref,
                 state="proposed",
+                observation_refs=observation_refs,
                 now=now,
             )
         except IntentError as exc:
@@ -3851,6 +4005,11 @@ async def _create_intention_proposals(
 
 
 # ---------------------------------------------------------------- 主入口
+
+
+async def agenda_persona_summary(session: AsyncSession, *, actor_id: str, now: datetime) -> str:
+    persona = await build_persona_projection(session, await _resolve_persona_id(session), actor_id=actor_id, now=now)
+    return json.dumps(persona.as_dict(), ensure_ascii=False, separators=(",", ":"))[:360]
 
 
 async def ensure_day_plan(
@@ -3965,7 +4124,6 @@ async def ensure_day_plan(
         )
     ).as_dict()
     experiences = await _experience_summary(session, actor_id=actor_id, now=now)
-    presence = await _presence_snapshot(session, actor_id, now)
     # 设计 §3A 的两块夜间输入：未来意向（短字段、每天 2 条/总 10 条）与记忆
     # （经历/核心记忆/关系/owner 授权摘要）。两块都在装配时压到 token 上限，
     # 过期清理由作业入口 `outline_work` 先做（零模型）。
@@ -3987,19 +4145,30 @@ async def ensure_day_plan(
 
     model_ready = await _outline_model_ready(router, config_reader)
     planning = (
-        await planning_reader(plan_day, now, False)
-        if planning_reader and model_ready else PlanningContext()
+        await planning_reader(plan_day, now, False, scope_start=not_before, scope_end=window_end)
+        if planning_reader and model_ready and not_before < window_end else PlanningContext()
     )
+    presence = None if planning.observation is not None else await _presence_snapshot(session, actor_id, now)
+    windows: list[PlannedBlock] = []
+    sent_intents, sent_memory = intents, memory
+
+    def retain_material(intents_view: FutureIntentZone, memory_view: MemoryZone) -> None:
+        nonlocal sent_intents, sent_memory
+        sent_intents, sent_memory = intents_view, memory_view
+
     prompt, planning = _fit_planning(
         planning,
         lambda context: build_outline_prompt(
             persona=persona, plan_day=plan_day, timezone=timezone, now=now,
             window_start=window_start, window_end=window_end, not_before=not_before,
             routine=routine, anchors=anchors, experiences=experiences, presence=presence,
-            places=places, intents=intents, memory=memory, planning=context,
+            places=places, intents=intents, memory=memory, planning=context, on_material=retain_material,
         ),
         OUTLINE_RESERVED_INPUT_TOKENS,
     )
+    traced = tuple(dict.fromkeys((
+        *_planning_authored_refs(planning), *(ref for intent in sent_intents.items for ref in intent.observation_refs),
+    )))
     for _attempt in range(OUTLINE_MAX_CALLS):
         if recovery_boundary is not None and utcnow() >= recovery_boundary:
             break
@@ -4007,6 +4176,9 @@ async def ensure_day_plan(
             # 没有可用模型：**一次都不调**（设计 §0：无可用模型 = 0 次），
             # 也不占预算行——否则"没绑职责"会白吃掉当日 quota。
             reason_code = "model_unavailable"
+            break
+        if planning.observation is not None and _estimate_text_tokens(prompt) > OUTLINE_RESERVED_INPUT_TOKENS:
+            reason_code = "observation_budget_exhausted"
             break
         reservation = await _reserve_call(
             session,
@@ -4025,21 +4197,36 @@ async def ensure_day_plan(
             raw = await _call_outline_model(
                 router=router, config_reader=config_reader, prompt=prompt
             )
-            output = parse_outline_output(raw)
-            blocks = validate_outline(
+            output = parse_outline_output(raw, planning=planning)
+            if output.choice == "need_info":
+                reason_code = "agenda_observation_incomplete"
+                await _finish_call(session, call_id=reservation.call_id, state="committed")
+                break
+            if output.choice in {"keep", "leave_open"} and int(row.revision or 0) > 0:
+                await _finish_call(session, call_id=reservation.call_id, state="committed")
+                return _outcome(
+                    row, state="unchanged", segments=await _count_current_segments(session, row.id),
+                    source=str(row.generation_source),
+                    reason_code="intentional_leave_open" if output.choice == "leave_open" else "intentional_keep",
+                    timezone=timezone, timezone_source=timezone_source, routine=routine, calls=calls,
+                )
+            blocks = [] if output.choice in {"keep", "leave_open"} or (
+                output.observed_protocol and not output.segments and output.proposals
+            ) else validate_outline(
                 output.segments,
                 window_start=window_start,
                 window_end=window_end,
                 not_before=not_before,
                 anchors=anchors,
                 valid_place_ids=place_ids,
-                future_intents=intents,
+                future_intents=sent_intents,
                 planning=planning,
+                observed_protocol=output.observed_protocol,
             )
             proposals = validate_intention_proposals(
                 output.proposals,
-                future_intents=intents,
-                memory=memory,
+                future_intents=sent_intents,
+                memory=sent_memory,
                 plan_day=plan_day,
                 today=plan_day_for(now, timezone),
             )
@@ -4098,11 +4285,16 @@ async def ensure_day_plan(
             )
             by_index = {link.block_index: link for link in prep_links}
             drafts = []
+            windows = []
             for index, block in enumerate(blocks):
+                if block.contact_window:
+                    if block.contact:
+                        windows.append(replace(block, contact=replace(block.contact, authored_refs=traced)))
+                    continue
                 link = by_index.get(index)
                 # 引用了意向的段留下 `intention:<id>` 审计足迹（不带标题）：
                 # 准备段还会由 `attach_preparation` 追加确认来源。
-                source_event_ids: list[str] = []
+                source_event_ids = list(traced)
                 if block.contact:
                     source_event_ids.append(block.contact.reference)
                 if block.intention_id:
@@ -4170,6 +4362,16 @@ async def ensure_day_plan(
             timezone_source=timezone_source, routine=routine, calls=calls,
         )
 
+    if not await _observation_current(
+        planning, planning_reader, plan_day, now,
+        refining=False, scope_start=not_before, scope_end=window_end,
+    ):
+        return _outcome(
+            row, state="busy", segments=await _count_current_segments(session, row.id),
+            source=str(row.generation_source), reason_code="stale_observation", timezone=timezone,
+            timezone_source=timezone_source, routine=routine, calls=calls,
+        )
+
     try:
         new_revision, inserted, created = await _commit_revision(
             session,
@@ -4203,6 +4405,12 @@ async def ensure_day_plan(
         for segment, draft in created:
             if draft.contact:
                 await planning.register(segment, draft.contact)
+    if planning.register_window:
+        for block in windows:
+            if block.contact is not None:
+                await planning.register_window(
+                    block.start_at, block.end_at, block.contact, plan_id=str(row.id), revision=new_revision,
+                )
     preparations = await _attach_preparations(
         session, actor_id=actor_id, created=created, now=now
     )
@@ -4212,6 +4420,7 @@ async def ensure_day_plan(
         proposals=proposals,
         plan_day=plan_day,
         now=now,
+        observation_refs=traced,
     )
     return _outcome(
         row,
@@ -4701,6 +4910,7 @@ async def load_coarse_segments(
     )
     if not rows:
         return []
+    revoked = await stale_schedule_observations(session, actor_id=rows[0].actor_id, now=moment, rows=rows)
     refined_parent_ids = {
         str(parent_id)
         for (parent_id,) in (
@@ -4728,7 +4938,7 @@ async def load_coarse_segments(
             visibility=item.visibility,
         )
         for item in rows
-        if str(item.id) not in refined_parent_ids and contact_cue(item) is None
+        if str(item.id) not in refined_parent_ids and contact_cue(item) is None and item.id not in revoked
     ]
 
 
@@ -4989,8 +5199,7 @@ def validate_refine_children(
 
 _REFINE_INSTRUCTIONS = """你是角色「{name}」的日程细化器：把一个**已有的粗块**拆成更小的子段。
 
-只输出一个 JSON 对象（不要解释、不要 Markdown 代码块）：
-{{"parent_id":"{parent_id}","children":[{{"layer":"{child_layer}","start_at":"<带时区偏移的 ISO-8601>","end_at":"<同上>","title":"<不超过 40 字>","kind":"<白名单里的一个>","place_id":null}}]}}
+{output_instructions}
 
 硬约束（违反任一条整份输出作废）：
 1. 只允许 {child_layer} 层；最多 {max_children} 个子段，每个至少 {min_minutes} 分钟；
@@ -5058,8 +5267,25 @@ def build_refine_prompt(
             snapshot["valid_places"] = sorted(target.place_ids)
         if planning and planning.snapshot():
             snapshot["life"] = planning.snapshot()
+        contact_help = CONTACT_INSTRUCTION + "\n" if planning and planning.people else ""
+        output_help = (
+            '仅返回 ' + json.dumps({
+                "parent_id": target.parent.segment_id,
+                "children": [{"layer": target.child_layer, "start_at": "ISO带偏移", "end_at": "ISO带偏移",
+                              "title": "不超过40字", "kind": "已有类别", "place_id": None}],
+            }, ensure_ascii=False, separators=(",", ":")) + "，不要解释。"
+        )
+        if planning and planning.observation is not None:
+            snapshot["mode"] = "refine"
+            snapshot["target"] = target.parent.segment_id
+            output_help = (
+                '只返回 {"decision":"revise|keep|leave_open|need_info","items":[],"reason":"…"}。'
+                "revise 只带 reserve_time，含 parent、title、kind、window 和 based_on。"
+                "未覆盖部分保持父段原意，不虚构已经做过的事；没有改动就不填 items。"
+            )
+            contact_help = FACT_INSTRUCTION + "\n"
         return _REFINE_INSTRUCTIONS.format(
-            contact_instructions=CONTACT_INSTRUCTION + "\n" if planning and planning.people else "",
+            output_instructions=output_help, contact_instructions=contact_help,
             name=persona_name,
             parent_id=target.parent.segment_id,
             child_layer=target.child_layer,
@@ -5129,6 +5355,7 @@ async def _commit_refinement(
     children: list[RefineChild],
     now: datetime,
     planning: PlanningContext | None = None,
+    preserve_remaining: bool = False,
 ) -> int:
     """CAS 提交一次细化：**父段 is_leaf 翻转 + 子段插入在同一事务**。
 
@@ -5164,8 +5391,18 @@ async def _commit_refinement(
         if int(getattr(parent_result, "rowcount", 0) or 0) != 1:
             # 父段在模型调用期间被改版/取消：整份细化丢弃，不写半套子段。
             raise StaleRevisionError(target.revision)
-        for child in children:
-            refs = [f"{REFINE_KIND}:{target.parent.segment_id}"]
+        to_create = list(children)
+        if preserve_remaining:
+            spans = _subtract_interval(
+                max(_aware(now), _aware(target.parent.start_at)), _aware(target.parent.end_at),
+                [(_aware(child.start_at), _aware(child.end_at)) for child in children],
+            )
+            to_create.extend(RefineChild(
+                layer=target.child_layer, kind=target.parent.kind, title=target.parent.title,
+                start_at=start, end_at=end, place_id=target.parent.place_id,
+            ) for start, end in spans if start < end)
+        for child in to_create:
+            refs = [f"{REFINE_KIND}:{target.parent.segment_id}", *_planning_authored_refs(planning)]
             if child.contact:
                 refs.append(child.contact.reference)
             segment = ScheduleSegmentRow(
@@ -5274,19 +5511,42 @@ async def refine_work(
         return replace(base, state="blocked", reason_code=REASON_BUDGET_EXHAUSTED)
 
     planning = (
-        await planning_reader(target.plan_day, moment, True)
+        await planning_reader(
+            target.plan_day, moment, True, scope_start=target.window_start,
+            scope_end=target.window_end, target=target.parent.title,
+        )
         if planning_reader else PlanningContext()
     )
     prompt, planning = _fit_planning(
         planning, lambda context: build_refine_prompt(target=target, now=moment, planning=context),
         REFINE_RESERVED_INPUT_TOKENS,
     )
+    if planning.observation is not None and _estimate_text_tokens(prompt) > REFINE_RESERVED_INPUT_TOKENS:
+        await _finish_call(session, call_id=reservation.call_id, state="failed", error_code=REASON_BUDGET_EXHAUSTED)
+        return replace(base, state="blocked", reason_code=REASON_BUDGET_EXHAUSTED)
     raw = ""
     try:
         raw = await _call_outline_model(
             router=router, config_reader=config_reader, prompt=prompt
         )
-        parent_id, raw_children = parse_refine_output(raw)
+        try:
+            observed = _observation_proposal(raw, planning, parent=target.parent.segment_id)
+        except OutlineValidationError as exc:
+            raise RefineValidationError(exc.problems) from exc
+        if observed is not None:
+            if observed.choice != "revise":
+                await _finish_call(session, call_id=reservation.call_id, state="committed")
+                return replace(
+                    base, state="unchanged", calls=1,
+                    reason_code={
+                        "need_info": "agenda_observation_incomplete", "keep": "intentional_keep",
+                        "leave_open": "intentional_leave_open",
+                    }[observed.choice],
+                )
+            parent_id = target.parent.segment_id
+            raw_children = [{"layer": target.child_layer, **child} for child in observed.segments]
+        else:
+            parent_id, raw_children = parse_refine_output(raw)
         if parent_id != target.parent.segment_id:
             raise RefineValidationError(
                 [f"parent_id 必须是本次给出的父段 id {target.parent.segment_id}"]
@@ -5335,9 +5595,17 @@ async def refine_work(
         )
         return replace(base, state="failed", calls=1, reason_code=reason_code)
 
+    if not await _observation_current(
+        planning, planning_reader, target.plan_day, moment, refining=True,
+        scope_start=target.window_start, scope_end=target.window_end, target=target.parent.title,
+    ):
+        await _finish_call(session, call_id=reservation.call_id, state="failed", error_code="stale_observation")
+        return replace(base, state="busy", calls=1, reason_code="stale_observation")
+
     try:
         revision_after = await _commit_refinement(
-            session, target=target, children=children, now=moment, planning=planning
+            session, target=target, children=children, now=moment, planning=planning,
+            preserve_remaining=observed is not None,
         )
     except StaleRevisionError:
         await _finish_call(
@@ -5400,6 +5668,7 @@ class BoundarySegment:
     # 段的受众范围（旧段为 NULL=未知）。开活动时**只许收窄**，不许放宽。
     visibility: str | None = None
     contact: bool = False
+    source_current: bool = True
 
     @property
     def is_sleep(self) -> bool:
@@ -5475,14 +5744,19 @@ async def boundary_view(
             )
         ).scalars()
     )
-    covering = tuple(_boundary_segment(item) for item in rows)
+    revoked = await stale_schedule_observations(session, actor_id=actor_id, now=moment, rows=rows)
+    covering = tuple(
+        _boundary_segment(item) if item.id not in revoked else replace(
+            _boundary_segment(item), title="原安排的来源已撤回", source_current=False,
+        ) for item in rows
+    )
     sleep = next((item for item in covering if item.is_sleep), None)
     commitment = next((item for item in covering if item.is_confirmed_anchor), None)
     active_leaf = next(
         (
             item
             for item in covering
-            if item.is_leaf and not item.contact and item.anchor_kind == "" and item.kind != SLEEP_ANCHOR
+            if item.is_leaf and item.source_current and not item.contact and item.anchor_kind == "" and item.kind != SLEEP_ANCHOR
         ),
         None,
     )

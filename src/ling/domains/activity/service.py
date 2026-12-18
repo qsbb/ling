@@ -583,6 +583,12 @@ class ActivityService:
                     checkpoint={**view.checkpoint, "reason_code": f"segment_{segment.status}"},
                 )
                 return "cancelled"
+            from ling.infra.agenda_source_refs import stale_schedule_observations
+
+            if await stale_schedule_observations(
+                self._session, actor_id=self._actor_id, now=now, rows=[segment],
+            ):
+                return None  # Do not turn a withdrawn description into progress or evidence.
             if active and view.state == "running" and segment.start_at <= now < segment.end_at:
                 if view.started_at is not None and view.started_at < now and row.simulation_observed_at is None:
                     from ling.infra.models import BodyEpisode

@@ -204,3 +204,24 @@ def test_private_delay_prompt_never_advertises_unoffered_actions():
     for disabled in ("戳", "提及", "沉默", "看视频", "撤回", "语音", "表情包"):
         assert disabled not in prompt
         assert menu.parse(f"<<动作 {menu.code} {disabled}>>").rejected
+
+
+def test_contact_continuation_is_an_offered_exact_action_not_an_ordinary_reply():
+    menu = ActionMenu.build(
+        TurnEnvironment(), sender=None, can_react=False, voice=False, delay=False, silence=True,
+        contact_continuation="existing-action-id",
+    )
+    menu.issue([])
+    command = f"<<动作 {menu.code} 续接事项 c1>>"
+    assert "existing-action-id" not in menu.prompt
+    assert menu.parse(command).first("续接事项") == Action("续接事项", "existing-action-id")
+    assert menu.parse(command + "\n我帮你看看。").rejected
+    assert menu.parse(command.replace("c1", "c2")).rejected
+    candidate = Candidate(menu)
+    assert candidate.feed("我帮你看看。") == "我帮你看看。"
+    assert candidate.finish().first("续接事项") is None
+    legacy = ActionMenu.build(
+        TurnEnvironment(), sender=None, can_react=False, voice=False, delay=False, silence=True,
+    )
+    legacy.issue([])
+    assert legacy.parse(f"<<动作 {legacy.code} 续接事项 c1>>").rejected

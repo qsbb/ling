@@ -4,7 +4,7 @@
 
 1. owner 能拿到段、意向与**梦正文**；
 2. 非 owner 拿不到梦正文，也看不到 `visibility=actor_private` 的段，
-   但能看到"存在私有内容"的标记；
+   也看不到私有存在性、计数、版本或实际空档；
 3. 用户时区 ≠ 角色时区时，展示窗口与计划日窗口**两套都对**；
 4. 23:30–00:30 的跨日段在两天各自被裁剪，并带 `continues_*`；
 5. 空 / 降级 / 失败 / 不可用四态返回不同的 `state`；
@@ -406,19 +406,25 @@ async def test_non_owner_cannot_read_private_segment_or_dream(
     assert response.status_code == 200, response.text
     body = response.json()
 
-    # 私密段不返回正文，但"存在私有内容"要能被界面说出来
-    segment_ids = {s["segment_id"] for s in body["segments"]}
+    segment_ids = {segment["segment_id"] for segment in body["segments"]}
     assert ids["private"] not in segment_ids
-    assert ids["child"] in segment_ids  # 非私密段照常
-    assert body["hidden_segment_count"] == 1
-    assert body["has_private_content"] is True
+    assert ids["child"] in segment_ids
+    assert body["hidden_segment_count"] == 0
+    assert body["has_private_content"] is False
+    assert body["dream"] is None
+    assert body["revision"] == 0 and body["generated_at"] is None
+    assert all(segment["revision"] == 0 for segment in body["segments"])
+    assert body["unplanned"] is None
 
-    # 梦：卡片在，正文与标题都不给
-    assert body["dream"] is not None
-    assert body["dream"]["restricted"] is True
-    assert body["dream"]["narrative"] is None
-    assert body["dream"]["title"] is None
-    assert body["dream"]["status"] == "ready"
+    async with _member_client(web_env) as client:
+        await _login(client)
+        controls = await client.get("/v1/life/agenda-controls")
+        assert controls.status_code == 404
+        edit = await client.patch(
+            f"/v1/life/agenda-controls/segments/{ids['private']}",
+            json={"operation": "cancel", "revision": 1},
+        )
+        assert edit.status_code == 404
 
 
 async def test_gaps_are_exact_for_owner_and_unknown_for_member(
@@ -463,7 +469,7 @@ async def test_gaps_are_exact_for_owner_and_unknown_for_member(
         )
     assert member_response.status_code == 200
     assert member_response.json()["unplanned"] is None
-    assert member_response.json()["hidden_segment_count"] == 1
+    assert member_response.json()["hidden_segment_count"] == 0
 
 
 async def test_explanation_and_last_success_are_scoped_to_actor(logged_in: TestEnv) -> None:
@@ -479,7 +485,7 @@ async def test_explanation_and_last_success_are_scoped_to_actor(logged_in: TestE
     assert datetime.fromisoformat(body["last_model_outline_at"].replace("Z", "+00:00")) == latest
 
 
-async def test_gap_scope_is_clipped_to_actual_plan_when_timezones_differ(
+async def test_member_cannot_infer_private_gap_scope_when_timezones_differ(
     web_env: TestEnv, logged_in: TestEnv
 ) -> None:
     await _insert_plan(DAY)
@@ -492,13 +498,11 @@ async def test_gap_scope_is_clipped_to_actual_plan_when_timezones_differ(
         assert saved.status_code == 200
         response = await client.get("/v1/life/timeline", params={"date": DAY.isoformat()})
     assert response.status_code == 200
-    coverage = response.json()["unplanned"]
-    assert coverage is not None
-    assert coverage["scope_start_at"].startswith("2026-11-08T05:00:00")
-    assert coverage["scope_end_at"].startswith("2026-11-08T16:00:00")
-    assert coverage["periods"] == [{
-        "start_at": coverage["scope_start_at"], "end_at": coverage["scope_end_at"]
-    }]
+    body = response.json()
+    assert body["unplanned"] is None
+    assert body["display_timezone"] == "America/New_York"
+    assert body["actor_timezone"] == TZ
+    assert body["display_window_start_at"].startswith("2026-11-08T05:00:00")
 
 
 # ---------------------------------------------------------------- ③ 双时区
@@ -753,7 +757,9 @@ async def test_generated_commitments_follow_their_own_subject_and_cancellation(
     async def titles(client: AsyncClient) -> list[str]:
         page = await client.get(f"/v1/life/timeline?date={DAY}")
         assert page.status_code == 200, page.text
-        assert page.json()["state"] == "degraded"
+        assert page.json()["state"] == ("degraded" if client is logged_in.client else "ready")
+        if client is not logged_in.client:
+            assert page.json()["plan_state"] is None
         rows = [s for s in page.json()["segments"] if s["anchor_kind"] == "commitment"]
         assert all(not row["is_leaf"] for row in rows)
         core = await _core(client)
@@ -944,3 +950,109 @@ async def test_bad_date_is_rejected_not_silently_ignored(logged_in: TestEnv) -> 
         "/v1/life/timeline", params={"date": "2026-13-45"}
     )
     assert response.status_code == 422, response.text
+
+
+async def test_agenda_owner_corrects_and_cancels_only_a_future_leaf(logged_in: TestEnv) -> None:
+    future_day = datetime.now(UTC).date() + timedelta(days=2)
+    plan = await _insert_plan(future_day)
+    target = await _insert_segment(
+        plan, start_at=_at(future_day, 10), end_at=_at(future_day, 11), title="旧标题",
+    )
+    neighbour = await _insert_segment(
+        plan, start_at=_at(future_day, 12), end_at=_at(future_day, 13), title="邻近不改",
+        commitment_level="confirmed",
+    )
+    url = "/v1/life/agenda-controls"
+    view = await logged_in.client.get(url, params={"date": future_day.isoformat()})
+    assert view.status_code == 200, view.text
+    editable, = view.json()["editable_segments"]
+    assert editable["id"] == target and editable["revision"] == 1
+    assert not view.json()["opportunities"]
+    wrong = await logged_in.client.patch(f"{url}/segments/{neighbour}", json={"operation": "cancel", "revision": 1})
+    assert wrong.status_code == 409
+    corrected = await logged_in.client.patch(
+        f"{url}/segments/{target}", json={"operation": "correct", "title": "修正标题", "revision": 1},
+    )
+    assert corrected.status_code == 200, corrected.text
+    assert corrected.json()["revision"] == 2
+    again = await logged_in.client.get(url, params={"date": future_day.isoformat()})
+    replacement, = again.json()["editable_segments"]
+    assert replacement["title"] == "修正标题" and replacement["id"] != target
+    stale = await logged_in.client.patch(
+        f"{url}/segments/{replacement['id']}", json={"operation": "cancel", "revision": 1},
+    )
+    assert stale.status_code == 409
+    cancelled = await logged_in.client.patch(
+        f"{url}/segments/{replacement['id']}", json={"operation": "cancel", "revision": 2},
+    )
+    assert cancelled.status_code == 200, cancelled.text
+    day = await logged_in.client.get("/v1/life/timeline", params={"date": future_day.isoformat()})
+    assert [row["segment_id"] for row in day.json()["segments"]] == [neighbour]
+    assert day.json()["facts"] == []
+
+
+async def test_member_response_does_not_change_when_private_sources_appear(
+    web_env: TestEnv, logged_in: TestEnv,
+) -> None:
+    plan = await _insert_plan(DAY)
+    await _insert_segment(plan, start_at=_at(DAY, 8), end_at=_at(DAY, 9), title="公开安排")
+    await _create_member()
+    async with _member_client(web_env) as client:
+        await _login(client)
+        url = f"/v1/life/timeline?date={DAY.isoformat()}"
+        before = await client.get(url)
+        assert before.status_code == 200
+        await _insert_segment(
+            plan, start_at=_at(DAY, 10), end_at=_at(DAY, 11), title="不可察觉私密安排",
+            visibility="actor_private",
+        )
+        async with session_scope() as session:
+            row = await session.get(DayPlanRow, plan)
+            row.revision += 1
+            row.last_error_code = "model_timeout"
+            session.add(ActivityRow(
+                id="private-appearance", actor_id=ACTOR, kind="check", state="running",
+                started_at=_at(DAY, 9), origin="simulated", visibility="actor_private",
+            ))
+        after = await client.get(url)
+        assert after.status_code == 200
+        assert after.json() == before.json()
+
+
+async def test_owner_cannot_recover_an_expired_fact_from_an_old_title(
+    logged_in: TestEnv,
+) -> None:
+    from ling.infra.agenda_source_refs import current_authored_references
+    from ling.infra.models import AgendaObservationItemRow
+
+    now = datetime.now(UTC)
+    future = now.date() + timedelta(days=2)
+    async with session_scope() as session:
+        fact = AgendaObservationItemRow(
+            actor_id=ACTOR, key="private_opaque_title_fact",
+            content={"text": "只用于本案例的可撤回事实"},
+            valid_until=now + timedelta(days=1),
+        )
+        session.add(fact)
+        await session.flush()
+        ref, = await current_authored_references(session, ACTOR, now)
+    plan = await _insert_plan(future)
+    segment = await _insert_segment(
+        plan, start_at=_at(future, 9), end_at=_at(future, 10), title="来自已授权状态的私标题",
+        visibility="actor_private", refs=(ref,),
+    )
+    url = f"/v1/life/timeline?date={future}"
+    controls = f"/v1/life/agenda-controls?date={future}"
+    first = await logged_in.client.get(url)
+    assert first.status_code == 200 and "来自已授权状态的私标题" in first.text
+    async with session_scope() as session:
+        fact = await session.get(AgendaObservationItemRow, (ACTOR, "private_opaque_title_fact"))
+        fact.valid_until = now - timedelta(seconds=1)
+    later = await logged_in.client.get(url)
+    assert later.status_code == 200
+    row, = later.json()["segments"]
+    assert row["title"] == "来源已失效的安排"
+    assert row["segment_id"] == segment
+    assert "来自已授权状态的私标题" not in later.text
+    edit_view = await logged_in.client.get(controls)
+    assert edit_view.status_code == 200 and edit_view.json()["editable_segments"] == []

@@ -102,6 +102,7 @@ class ActionMenu:
         group: bool = False,
         preselected: bool = False,
         can_note: bool = False,
+        contact_continuation: str | None = None,
     ) -> ActionMenu:
         menu = cls(
             delay=enabled and delay, revisit=enabled and revisit,
@@ -162,6 +163,8 @@ class ActionMenu:
             opts["语音"] = Action("语音")
         if silence and not group:
             opts["沉默"] = Action("沉默")
+            if contact_continuation:
+                opts["续接事项 c1"] = Action("续接事项", contact_continuation)
         if silence and group and not preselected:
             for verb in ("旁听", "等待", "离开"):
                 opts[verb] = Action(verb)
@@ -217,10 +220,12 @@ class ActionMenu:
             rules.append(needs_text + "需要正文。")
         if "语音" in verbs:
             rules.append("语音单独使用，下一行写朗读正文。")
-        standalone = ("延后", "沉默", "看视频")
+        standalone = ("延后", "沉默", "看视频", "续接事项")
         exclusive = "、".join(kind for kind in standalone if kind in verbs)
         if exclusive:
             rules.append(exclusive + "单独一行，不附正文。")
+        if "续接事项" in verbs:
+            rules.append("续接事项会在这段私聊重新判断一个已经到期的想法，不保证联系，不能另附正文。")
         if self.revisit:
             rules.append(
                 "私下留个念头可用「再提 分钟数 话题」配文字，或「沉默 | 再提 分钟数 话题」不发言。"
@@ -306,7 +311,9 @@ class ActionMenu:
                 return reject
             if verb in ("引用", "提及", "语音") and not body.strip():
                 return reject
-            if verb in ("看视频", "延后", "沉默", "旁听", "等待", "离开") and (len(entries) != 1 or body or intention):
+            if verb in ("看视频", "延后", "沉默", "旁听", "等待", "离开", "续接事项") and (
+                len(entries) != 1 or body or intention
+            ):
                 return reject
             if verb == "语音" and len(entries) != 1:
                 return reject

@@ -228,8 +228,10 @@ class SelfViewBuilder:
                 visibility=visibility,
             ))
 
+        from ling.domains.activity_sources import source_current
+
         for row in simulated:
-            if not await self._calendar.activity(row):
+            if await source_current(self._session, row) and not await self._calendar.activity(row):
                 view.fragments.append(SelfFragment(text=f"模拟生活中：{row.simulation_action}",
                                                    source="simulated_activity", origin=Origin.simulated,
                                                    visibility=Visibility(row.visibility)))

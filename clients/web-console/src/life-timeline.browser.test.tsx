@@ -2323,3 +2323,114 @@ for (const width of [375, 1440]) {
     }
   }, TIMEOUT);
 }
+
+for (const width of [1440, 375]) {
+  it(`自主日程在 ${width}px 分开待考虑与未知回执，只有可改项能修改`, async (ctx) => {
+    if (skip(ctx)) return;
+    const page = await openRoute('/world', { width, height: 930 }, 'life-presence');
+    const start = '2026-11-08T10:00:00+08:00';
+    const end = '2026-11-08T11:00:00+08:00';
+    let paused = false;
+    const edits: unknown[] = [];
+    await page.route('**/v1/life/agenda-controls**', route => route.fulfill(json({
+      opportunities: [
+        { id: 'open', label: '考虑找小雨谈谈', state: 'consider', source: '自主日程', start, end, editable: true },
+        { id: 'unknown', label: '待查旧操作', state: 'unknown', source: '自主日程', start, end, editable: false },
+      ],
+      editable_segments: [{ id: 'seg', title: '旧安排', source: 'model', start, end, revision: 6 }],
+    })));
+    await page.route('**/v1/life/agenda-controls/segments/seg', async route => {
+      edits.push(route.request().postDataJSON());
+      await route.fulfill(json({ updated: true }));
+    });
+    await page.route('**/v1/life/observations', route => route.fulfill(json({ contact_paused: paused })));
+    await page.route('**/v1/life/observations/contact-pause', async route => {
+      paused = route.request().postDataJSON().paused as boolean;
+      await route.fulfill(json({ updated: true }));
+    });
+    await page.reload();
+    await page.locator('[data-testid="life-full-schedule"]').evaluate(el => { (el as HTMLDetailsElement).open = true; });
+    const panel = page.getByTestId('agenda-controls');
+    await panel.waitFor();
+    expect(await panel.getByTestId('agenda-consider').getByRole('button', { name: '改期' }).count()).toBe(1);
+    expect(await panel.getByTestId('agenda-unknown').getByRole('button').count()).toBe(0);
+    await panel.getByRole('button', { name: '暂停日程主动联系' }).click();
+    await panel.getByRole('button', { name: '恢复日程主动联系' }).waitFor();
+    await panel.getByText('管理未来安排').click();
+    await panel.getByRole('button', { name: '纠正标题' }).click();
+    await panel.getByLabel('正确标题').fill('新的安排标题');
+    await panel.getByRole('button', { name: '保存修改' }).click();
+    await expect.poll(() => edits.length).toBe(1);
+    expect(edits[0]).toEqual({ operation: 'correct', title: '新的安排标题', revision: 6 });
+    const size = await panel.evaluate(el => ({ width: el.clientWidth, content: el.scrollWidth }));
+    expect(size.content).toBeLessThanOrEqual(size.width);
+    await assertNoHorizontalOverflow(page, 'agenda controls ' + width, ['timeline']);
+  }, TIMEOUT);
+}
+
+for (const width of [375, 1440]) {
+  it(`作者观察在 ${width}px 保留零和否、冲突草稿及删除确认`, async ctx => {
+    if (skip(ctx)) return;
+    const page = await openRoute('/world', { width, height: 930 }, 'life-presence');
+    const defaults = { enabled: true, text: '', unit: '', explanation: '', valid_from: null,
+      valid_until: null as string | null, revision: 1, status: 'known' };
+    let items = [
+      { ...defaults, key: 'zero', label: '剩余份数', value: 0 },
+      { ...defaults, key: 'false', label: '已答应出行', value: false },
+      { ...defaults, key: 'unknown', label: '抵达时间', value: null, status: 'unknown' },
+      { ...defaults, key: 'expired', label: '旧车票价格', value: 88, valid_until: '2020-01-01T00:00:00Z' },
+    ];
+    let conflictOnce = true;
+    const calls: { method: string; url: string; body?: Record<string, unknown> }[] = [];
+    await page.route('**/v1/life/agenda-controls**', route => route.fulfill(json({
+      opportunities: [], editable_segments: [],
+    })));
+    await page.route('**/v1/life/observations**', async route => {
+      const method = route.request().method();
+      const url = route.request().url();
+      if (method === 'GET') return route.fulfill(json({ items, contact_paused: false, revision: 0 }));
+      if (method === 'PUT') {
+        const body = route.request().postDataJSON();
+        calls.push({ method, url, body });
+        if (body.key === 'zero' && conflictOnce) {
+          conflictOnce = false;
+          items = items.map(item => item.key === 'zero' ? { ...item, value: 1, revision: 2 } : item);
+          return route.fulfill({ ...json({ error: { code: 'conflict', message: '新版本' } }), status: 409 });
+        }
+        const changed = { ...body, revision: (body.expected_revision ?? 0) + 1 };
+        items = items.map(item => item.key === body.key ? changed : item);
+        return route.fulfill(json(changed));
+      }
+      calls.push({ method, url });
+      items = items.filter(item => item.key !== 'false');
+      return route.fulfill(json({ forgotten: true }));
+    });
+    await page.reload();
+    await page.locator('[data-testid="life-full-schedule"]').evaluate(el => { (el as HTMLDetailsElement).open = true; });
+    await page.getByText('管理作者观察', { exact: true }).click();
+    const row = (name: string) => page.getByRole('listitem').filter({ hasText: name });
+    expect(await row('剩余份数').textContent()).toContain('已知 · 0');
+    expect(await row('已答应出行').textContent()).toContain('已知 · 否');
+    expect(await row('抵达时间').textContent()).toContain('未知');
+    expect(await row('旧车票价格').textContent()).toContain('已过期');
+    await row('剩余份数').getByRole('button', { name: '纠正观察' }).click();
+    await page.getByLabel('观察值').fill('2');
+    await page.getByRole('button', { name: '保存观察' }).click();
+    await page.getByText('已有新版本。已刷新列表，你的输入没有丢。').waitFor();
+    expect(await page.getByLabel('观察值').inputValue()).toBe('2');
+    await page.getByRole('button', { name: '已核对上方最新内容，用当前输入继续' }).click();
+    await page.getByRole('button', { name: '保存观察' }).click();
+    await expect.poll(() => calls[1]?.body?.expected_revision).toBe(2);
+    expect(calls[1]?.body?.value).toBe(2);
+    await row('已答应出行').getByRole('button', { name: '停用观察', exact: true }).click();
+    await row('已答应出行').getByText('已停用 · 否', { exact: false }).waitFor();
+    expect(calls[2]?.body?.value).toBe(false);
+    await row('已答应出行').getByRole('button', { name: '忘掉观察' }).click();
+    expect(calls).toHaveLength(3);
+    await page.getByRole('button', { name: '确认忘掉' }).click();
+    await expect.poll(() => calls[3]?.method).toBe('DELETE');
+    expect(calls[3]?.url).toContain('/false?expected_revision=2');
+    await row('已答应出行').waitFor({ state: 'detached' });
+    await assertNoHorizontalOverflow(page, 'observation controls ' + width, ['timeline']);
+  }, TIMEOUT);
+}

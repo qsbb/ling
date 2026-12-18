@@ -65,6 +65,7 @@ if TYPE_CHECKING:
     from ling.domains.media.describe import MediaDescriber
     from ling.domains.speech.orchestration import SpeechOrchestrator
     from ling.infra.models import Window
+    from ling.kernel.continuity_sharing import ContactContinuation
     from ling.models.router import ModelRouter
     from ling.ports.config import EffectiveConfig
 
@@ -2739,7 +2740,10 @@ async def handle_media_describe(payload: dict) -> None:
 
 
 @handler("proactive.dispatch")
-async def handle_proactive_dispatch(payload: dict) -> None:
+async def handle_proactive_dispatch(
+    payload: dict, *, continuation: ContactContinuation | None = None,
+    contact_connector: Callable[..., Awaitable[ChannelConnector | None]] | None = None,
+) -> None:
     """按已发布配置和投递限制处理有草稿的主动候选。"""
     from ling.domains.proactive.dispatch import dispatch_pending
     from ling.infra.security import SecretBox
@@ -2896,13 +2900,16 @@ async def handle_proactive_dispatch(payload: dict) -> None:
             session,
             actor_id=settings.actor_id,
             connector=None,
-            connector_for_window=_group_reply_connector,
+            connector_for_window=contact_connector or _group_reply_connector,
             deliver_to_web=True,
             config_reader=config,
             subject_timezone=instance_timezone,
             subject_timezones=await timezone_by_subject(session),
             voice_dispatch=deliver_voice,
-            review_share=lambda row, moment: share_decision(session, row, now=moment),
+            review_share=lambda row, moment: share_decision(
+                session, row, now=moment, continuation=continuation,
+            ),
+            only_opportunity_id=continuation.action_id if continuation else None,
             only_reason=payload.get("only_reason"),
         )
     if stats.get("skipped"):
@@ -2934,7 +2941,11 @@ async def handle_proactive_dispatch(payload: dict) -> None:
 
 
 @handler("proactive.draft")
-async def handle_proactive_draft(payload: dict) -> None:
+async def handle_proactive_draft(
+    payload: dict, *, continuation: ContactContinuation | None = None,
+    model_router: ModelRouter | None = None,
+    contact_connector: Callable[..., Awaitable[ChannelConnector | None]] | None = None,
+) -> None:
     """给主动候选生成开场白。**只生成、不发送。**
 
     主动联系的派发整段原本缺失。直接上线"发送"太冒险——用户没法判断
@@ -2945,7 +2956,7 @@ async def handle_proactive_draft(payload: dict) -> None:
     from ling.infra.security import SecretBox
     from ling.settings.service import ConfigService
 
-    router = _MEMORY_ROUTER
+    router = model_router if model_router is not None else _MEMORY_ROUTER
     if router is None:
         emit_event(
             logger,
@@ -2993,14 +3004,24 @@ async def handle_proactive_draft(payload: dict) -> None:
         from ling.kernel.continuity_sharing import activity_draft_context
         from ling.kernel.intent_handoff import speech_source_available
 
+        async def continuation_target(window: Window) -> ChannelConnector | None:
+            if contact_connector is None:
+                return await _connector_for_window(window)
+            return await contact_connector(
+                str(window.channel), window.platform_reference, instance_key=window.trusted_instance_key,
+            )
+
         stats = await draft_bound_pending(
             intent_source_ok=speech_source_available,
-            activity_input=partial(activity_draft_context, timezone=settings.user_timezone),
+            activity_input=partial(
+                activity_draft_context, timezone=settings.user_timezone, continuation=continuation,
+            ),
+            only_opportunity_id=continuation.action_id if continuation else None,
             only_reason=payload.get("only_reason"),
             actor_id=settings.actor_id,
             router=router,
             config=config,
-            connector_for_window=_connector_for_window,
+            connector_for_window=continuation_target,
             limit=int(payload.get("limit") or 5),
             voice_help_for=proactive_voice_help,
             interpret_draft=interpret_proactive_draft,
@@ -3012,6 +3033,28 @@ async def handle_proactive_draft(payload: dict) -> None:
             stats["failed"],
             stats["considered"],
         )
+
+
+async def run_contact_continuation(
+    continuation: ContactContinuation, *, model_router: ModelRouter | None = None,
+    contact_connector: Callable[..., Awaitable[ChannelConnector | None]] | None = None,
+) -> None:
+    """A scoped private-turn caller uses the same draft/dispatch/receipt as the timer."""
+    from ling.domains.proactive.sources import REASON_SCHEDULE_CONTACT
+    from ling.infra.models import ProactiveOpportunity
+    from ling.kernel.continuity_sharing import continuation_current
+
+    async with session_scope() as session:
+        row = await session.get(ProactiveOpportunity, continuation.action_id)
+        if row is None or not await continuation_current(
+            session, row, now=utcnow(), turn=continuation,
+        ):
+            return
+    scope = {"only_reason": REASON_SCHEDULE_CONTACT, "limit": 1}
+    await handle_proactive_draft(
+        scope, continuation=continuation, model_router=model_router, contact_connector=contact_connector,
+    )
+    await handle_proactive_dispatch(scope, continuation=continuation, contact_connector=contact_connector)
 
 
 @handler("proactive.scheduled")
@@ -7294,6 +7337,26 @@ async def _send_replan_notice(
     )
 
 
+
+@handler("schedule.observation-replan")
+async def handle_schedule_observation_replan(payload: dict) -> None:
+    """Source change notifications and the boundary scan share one durable claim."""
+    from ling.domains.agenda.state_replan import replan_on_observation_change
+
+    settings = get_settings()
+    if not settings.agenda_observation_enabled or _MEMORY_ROUTER is None:
+        return
+    # This isolated session owns only the short checkpoint claim and the local revision.
+    # No external message or attendance is produced by a state-change revision.
+    async with session_scope() as session:
+        state = await replan_on_observation_change(
+            session, actor_id=settings.actor_id, now=utcnow(), router=_MEMORY_ROUTER,
+            config_reader=_config_reader(session), lease_owner=f"{WORKER_ID}/observation",
+        )
+    if state in {"revised", "invalid", "source_unavailable", "model_error", "input_budget"}:
+        logger.info("schedule.observation_replan state=%s", state)
+
+
 @handler("schedule.replan")
 async def handle_schedule_replan(payload: dict) -> None:
     """聊天里的临时提议 → 硬门 → 意愿模型 → 局部修订（设计 §4）。
@@ -7974,6 +8037,9 @@ async def _run_claim(claim: OutboxClaim) -> bool:
 
 
 async def run_forever(poll_seconds: float = 2.0) -> None:
+    from ling.kernel.agenda_observation import install_default_agenda_sources
+
+    install_default_agenda_sources()
     warn_deprecated_env()
     settings = get_settings()
     init_engine(settings)
@@ -8172,6 +8238,7 @@ PERIODIC_JOBS: tuple[PeriodicJob, ...] = (
     # 生活调度：只查 DB 到期边界（21:00 目标日、00:00 接缝、梦窗口、结算），
     # 到期才把真正干活的作业投进 outbox。**这里不调模型**。
     PeriodicJob("life.schedule", handle_life_schedule, {}, LIFE_SCHEDULE_SECONDS),
+    PeriodicJob("schedule.observation-replan", handle_schedule_observation_replan, {}, LIFE_SCHEDULE_SECONDS),
     # `life.plan`（旧的"醒后排 1–3 件小事"）**不在这里**：新时间轴接管后，
     # 两套并行生成就是两份日程。它被移进 `LEGACY_MANUAL_TOPICS`，只剩手工
     # 触发；旧 `agenda_plans` 仍可读，手工小事仍走 AgendaService。
@@ -8267,6 +8334,7 @@ OUTBOX_TOPICS: frozenset[str] = frozenset({
     # `domains/conversation/service.add_message` 的接入点），handler 在这里跑
     # 硬门 + 意愿模型 + 局部修订。**不是**周期任务：没有提议就没有事件。
     "schedule.replan",
+    "schedule.observation-replan",
     "schedule.seam",
     "sleep.settle",
     # 睡眠期记忆整理：由 `life.schedule` 在**预计入睡后 30 分钟**投递，

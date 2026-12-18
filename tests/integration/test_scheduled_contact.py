@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 
 import pytest
@@ -171,8 +172,11 @@ async def test_day_plan_chooses_by_need_then_reconsiders_in_only_that_private_wi
     for word in ("甲私聊原文", "乙最近说杯子", "只对甲的心情", "群印象", "未授权印象", logged_in.subject_id):
         assert word not in prompt
     snapshot = json.loads(prompt.split("输入快照（JSON）：\n")[-1])
-    assert snapshot["current_energy_satiety"] == {"energy": 57, "satiety": 47, "water": 64}
-    assert snapshot["life"]["社交负担"] == 35
+    facts = {fact.get("label"): fact.get("value") for fact in snapshot["life"]["facts"]}
+    assert {key: facts[key] for key in ("精力", "饱腹度", "水分余量", "社交负担")} == {
+        "精力": 57, "饱腹度": 47, "水分余量": 64, "社交负担": 35,
+    }
+    assert "current_energy_satiety" not in snapshot
     assert sorted(card["我的好感"] for card in snapshot["life"]["people"].values()) == [12, 85]
     first, second = await _rows()
     assert (first.subject_id, first.target_window_id, first.not_before) == ("friend", "b", START)
@@ -211,6 +215,8 @@ async def test_day_plan_chooses_by_need_then_reconsiders_in_only_that_private_wi
 
 async def test_refinement_considers_fresh_state_and_can_add_a_short_private_slot(logged_in, monkeypatch):
     router = await _prepare(logged_in, monkeypatch)
+    # Explicit downgrade check; modern refine only reserves time in the existing parent.
+    monkeypatch.setattr(worker, "get_settings", lambda: replace(logged_in.settings, agenda_observation_enabled=False))
     router.schedule = lambda *_: {"segments": [_slot(START, "准备旅行", minutes=90)]}
     await _plan()
     assert not await _rows()

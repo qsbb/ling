@@ -9,6 +9,8 @@ from datetime import datetime, timedelta
 from sqlalchemy import String, case, cast, func, literal, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from ling.contracts.v1 import TurnState
+from ling.domains.agenda.contacts import CONTACT_PLAN_REF
 from ling.domains.consent.service import ConsentService
 from ling.domains.evidence import EvidenceKind, activity_evidence_kind
 from ling.domains.identity.service import IdentityService
@@ -36,6 +38,7 @@ from ling.infra.models import (
     ProactiveOpportunity,
     RelationshipState,
     SpeakLeaseRow,
+    Turn,
     Window,
     WorldPlace,
     utcnow,
@@ -45,7 +48,11 @@ from ling.kernel.activity_focus import current_view
 from ling.kernel.audience import AudienceSnapshot
 from ling.kernel.autonomy import make_situation_reader
 from ling.kernel.intent_handoff import contact_grant_current, speech_source_available
-from ling.kernel.scheduled_contact import scheduled_input
+from ling.kernel.scheduled_contact import (
+    modern_contact_disabled,
+    modern_contact_window_busy,
+    scheduled_input,
+)
 from ling.ports.config import DialoguePolicy
 from ling.settings.service import published_life_policy, published_memory_policy
 from ling.settings.user_preferences import load_user_timezone
@@ -289,16 +296,87 @@ async def _share_context_now(session: AsyncSession, row: ProactiveOpportunity, i
     )
 
 
+@dataclass(frozen=True)
+class ContactContinuation:
+    """Server-side selection from one exact private turn's trusted action menu."""
+
+    action_id: str
+    turn_id: str
+    window_id: str
+    subject_id: str
+
+
+async def continuation_current(
+    session: AsyncSession, row: ProactiveOpportunity, *, now: datetime, turn: ContactContinuation,
+) -> bool:
+    """Only the current holder and current inbound can waive the active-chat barrier."""
+    if (
+        row.id != turn.action_id or row.target_window_id != turn.window_id or row.subject_id != turn.subject_id
+        or row.reason_code != REASON_SCHEDULE_CONTACT or not (row.source_event_id or "").startswith(CONTACT_PLAN_REF)
+        or row.not_before is None or not row.not_before <= now < row.expires_at
+    ):
+        return False
+    lease = await session.scalar(select(SpeakLeaseRow.actor_id).join(
+        Window, SpeakLeaseRow.window_id == Window.id,
+    ).join(Turn, SpeakLeaseRow.turn_id == Turn.id).where(
+        SpeakLeaseRow.actor_id == row.actor_id, SpeakLeaseRow.window_id == turn.window_id,
+        SpeakLeaseRow.turn_id == turn.turn_id, SpeakLeaseRow.expires_at > now,
+        Window.actor_id == row.actor_id, Window.subject_id == turn.subject_id,
+        Window.visibility == "subject_private", Window.archived.is_(False),
+        Turn.window_id == turn.window_id, Turn.state == TurnState.streaming.value,
+    ))
+    if lease is None:
+        return False
+    inbound = (await session.execute(select(Message.turn_id, Message.sender_subject_id).where(
+        Message.window_id == turn.window_id, Message.role == "user", active_message(),
+    ).order_by(Message.sequence.desc()).limit(1))).first()
+    return inbound == (turn.turn_id, turn.subject_id)
+
+
+async def available_contact_continuation(
+    session: AsyncSession, *, actor_id: str, turn_id: str, window_id: str, subject_id: str, now: datetime,
+) -> str | None:
+    """Offer one existing due action; no motive or private material enters dialogue."""
+    from ling.domains.agenda.observation_sources import agenda_contact_paused
+
+    if await agenda_contact_paused(session, actor_id):
+        return None
+    row = await session.scalar(select(ProactiveOpportunity).where(
+        ProactiveOpportunity.actor_id == actor_id, ProactiveOpportunity.subject_id == subject_id,
+        ProactiveOpportunity.target_window_id == window_id,
+        ProactiveOpportunity.reason_code == REASON_SCHEDULE_CONTACT,
+        ProactiveOpportunity.source_event_id.startswith(CONTACT_PLAN_REF),
+        ProactiveOpportunity.state.in_(("candidate", "bound_candidate")),
+        ProactiveOpportunity.delivery_operation_id.is_(None), ProactiveOpportunity.delivery_state.is_(None),
+        ProactiveOpportunity.not_before <= now, ProactiveOpportunity.expires_at > now,
+    ).order_by(ProactiveOpportunity.not_before, ProactiveOpportunity.id).limit(1))
+    if row is None or modern_contact_disabled(row):
+        return None
+    turn = ContactContinuation(row.id, turn_id, window_id, subject_id)
+    if not await continuation_current(session, row, now=now, turn=turn):
+        return None
+    return row.id if await share_decision(session, row, now=now, continuation=turn) is None else None
+
+
 async def activity_draft_context(
     session: AsyncSession, row: ProactiveOpportunity, *, now: datetime, policy: DialoguePolicy, timezone: str | None,
+    continuation: ContactContinuation | None = None,
 ) -> ActivityDraftInput | ShareDecision:
     if not row.target_window_id:
         return ShareDecision("原会话目标已不可用", True)
     if row.reason_code == REASON_SCHEDULE_CONTACT:
+        from ling.domains.agenda.observation_sources import agenda_contact_paused
+
+        if modern_contact_disabled(row):
+            return ShareDecision("新版日程联系暂未启用")
+        if await agenda_contact_paused(session, row.actor_id):
+            return ShareDecision("可选日程联系已暂停")
+        if await modern_contact_window_busy(session, row, now):
+            return ShareDecision("当前有已确认安排，稍后复核")
         inputs = await scheduled_input(session, row, now)
         if inputs is None:
             return ShareDecision("私聊计划或授权已失效", True)
-        block = await share_decision(session, row, now=now, scheduled=inputs)
+        block = await share_decision(session, row, now=now, scheduled=inputs, continuation=continuation)
     else:
         item = await share_evidence(session, row, now=now)
         if item is None:
@@ -315,6 +393,10 @@ async def activity_draft_context(
     )
     if not gate.allowed:
         return ShareDecision("；".join(gate.reasons))
+    if row.reason_code == REASON_SCHEDULE_CONTACT:
+        # Modern scheduled contacts separate choice and wording; stored legacy windows
+        # have no separate choice call, so they can receive only the shared material.
+        return inputs
     # 每次想起这件事都重新看一眼自己的状态。感受只供这次选择，不作为发送许可或草稿失效条件。
     situation = await make_situation_reader(
         session, actor_id=row.actor_id, window_id=row.target_window_id, subject_id=row.subject_id,
@@ -334,6 +416,7 @@ async def share_decision(
     session: AsyncSession, row: ProactiveOpportunity, *, now: datetime, in_conversation: bool = False,
     evidence: ShareEvidence | None = None,
     scheduled: ActivityDraftInput | None = None,
+    continuation: ContactContinuation | None = None,
 ) -> ShareDecision | None:
     from ling.domains.result_notices import work_contact
 
@@ -343,6 +426,8 @@ async def share_decision(
         return ShareDecision("原来想提起这件事的来源现在不可用", True)
     if row.reason_code == REASON_COMMITMENT_DUE or row.kind in {"commitment_due", "user_asked_later"}:
         return None
+    if continuation is not None and not await continuation_current(session, row, now=now, turn=continuation):
+        return ShareDecision("这次私聊已不再持有该联系动作")
     if (await share_pause(session, row.subject_id, now=now)).paused:
         return ShareDecision("用户已暂停主动分享")
     rules = await preferences(
@@ -356,11 +441,19 @@ async def share_decision(
     topic = f"{row.reason} {row.draft_text or ''}"
     expected = None
     if row.reason_code == REASON_SCHEDULE_CONTACT:
+        from ling.domains.agenda.observation_sources import agenda_contact_paused
+
+        if modern_contact_disabled(row):
+            return ShareDecision("新版日程联系暂未启用")
+        if await agenda_contact_paused(session, row.actor_id):
+            return ShareDecision("可选日程联系已暂停")
+        if await modern_contact_window_busy(session, row, now):
+            return ShareDecision("当前有已确认安排，稍后复核")
         scheduled = scheduled or await scheduled_input(session, row, now)
         if scheduled is None:
             return ShareDecision("私聊计划或授权已失效", True)
         expected = scheduled.references
-        topic += f" {scheduled.context['当时想聊']}"
+        topic += f" {scheduled.context.get('topic') or scheduled.context.get('当时想聊', '')}"
     elif row.reason_code == REASON_ACTIVITY_DONE:
         item = evidence or await share_evidence(session, row, now=now)
         if item is None:
@@ -390,7 +483,7 @@ async def share_decision(
     busy = await session.scalar(select(SpeakLeaseRow.window_id).join(Window, Window.id == SpeakLeaseRow.window_id).where(
         SpeakLeaseRow.actor_id == row.actor_id, Window.subject_id == row.subject_id, SpeakLeaseRow.expires_at > now,
     ).limit(1))
-    if recent or busy:
+    if (recent or busy) and continuation is None:
         return ShareDecision("用户正在对话，稍后复核")
     if row.reason_code == REASON_SCHEDULE_CONTACT:
         return None

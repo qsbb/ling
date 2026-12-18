@@ -403,7 +403,7 @@ def test_private_segment_hidden_from_non_owner() -> None:
 def test_null_visibility_counts_as_visible() -> None:
     """旧段 ``visibility`` 为 NULL 表示"未知"，不猜成私有。"""
     assert visible_to(None, is_owner=False) is True
-    assert visible_to("subject_private", is_owner=False) is True
+    assert visible_to("subject_private", is_owner=False) is False
     assert visible_to("actor_private", is_owner=False) is False
     assert visible_to("actor_private", is_owner=True) is True
 

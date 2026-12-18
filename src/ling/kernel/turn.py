@@ -188,6 +188,7 @@ if TYPE_CHECKING:
     from ling.domains.memory.service import MemoryHit
     from ling.infra.coordination import LeaseResult, SpeakLeaseStore
     from ling.kernel.context import CompiledContext
+    from ling.kernel.continuity_sharing import ContactContinuation
     from ling.kernel.private_reply import TicketResume
     from ling.kernel.qq_browse import QQBrowse
     from ling.kernel.work.chat import WorkView
@@ -900,6 +901,7 @@ class TurnCoordinator:
         settings: Settings | None = None,
         capability_resolver: Callable | None = None,
         emergency_stop_registry: EmergencyStopRegistry | None = None,
+        contact_continuation: Callable[[ContactContinuation], Awaitable[None]] | None = None,
     ) -> None:
         self._router = router
         if emergency_stop_registry is not None:
@@ -931,6 +933,7 @@ class TurnCoordinator:
         self._speak_lease = speak_lease
         self._secret_reader = secret_reader
         self._deliver_gate = deliver_gate
+        self._contact_continuation = contact_continuation
         self._private_ticket = private_ticket
         if stage_reply_for_delivery and stream_log is not None:
             raise ValueError("staged replies require a private, non-replayable queue")
@@ -1958,6 +1961,24 @@ class TurnCoordinator:
                         binding = config.resolve_profile(VIDEO_PROFILE)
                         if not (binding.usable and binding.enabled):
                             videos = ()
+                    contact_continuation = None
+                    if (
+                        self._contact_continuation is not None
+                        and choose_in_reply and held_by_me and not is_group_window and not direct_inbound_debug
+                        and not (quoted_external_content or focus_only or lore)
+                        and self._settings is not None and self._settings.agenda_observation_enabled
+                        and (channel == "web" or (
+                            channel in {"onebot", "qqbot"} and window.trusted_instance_key is not None
+                            and channel_capabilities and channel_capabilities.enabled
+                            and channel_capabilities.supports_private and channel_capabilities.supports_proactive
+                        ))
+                    ):
+                        from ling.kernel.continuity_sharing import available_contact_continuation
+
+                        contact_continuation = await available_contact_continuation(
+                            session, actor_id=self._actor_id, turn_id=turn_id, window_id=window_id,
+                            subject_id=subject_id, now=utcnow(),
+                        )
                     menu = ActionMenu.build(
                         replace(expression_env, visible_message_ids=replyable_ids if caps_ready else {}),
                         sender=sender_ref[1:] if sender_ref else None, people=people,
@@ -1971,6 +1992,7 @@ class TurnCoordinator:
                         delay=compiled.action_delay and not direct_inbound_debug,
                         videos=() if native_read else videos,
                         enabled=not (quoted_external_content or focus_only or lore),
+                        contact_continuation=contact_continuation,
                     )
                     prompt = menu.issue(messages)
                     if prompt:
@@ -2784,6 +2806,20 @@ class TurnCoordinator:
 
                     delivered = strip_silence_marker(strip_defer_markers(delivered))
 
+                continuation_action = selected.first("续接事项") if selected is not None else None
+                if (
+                    self._contact_continuation is not None and continuation_action is not None
+                    and not delivered.strip()
+                    and held_by_me and not (lease_lost or stopped or token.stopped or error or worldbook_private)
+                ):
+                    from ling.kernel.continuity_sharing import ContactContinuation
+
+                    try:
+                        await self._contact_continuation(
+                            ContactContinuation(continuation_action.target, turn_id, window_id, subject_id),
+                        )
+                    except Exception as exc:  # deliveries are reconciled by the common ledger
+                        logger.warning("同一私聊事项未能完成处理 type=%s", type(exc).__name__)
                 await self._finalize(
                     config=config,
                     derive_input_facts=not quoted_external_content and not focus_only and not worldbook_private

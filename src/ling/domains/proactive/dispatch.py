@@ -555,6 +555,8 @@ async def _bound_delivery_target(
         selected = await eligible(original)
         if selected is not None:
             return selected
+    if opportunity.reason_code == REASON_SCHEDULE_CONTACT:
+        return None
     for window in sorted(windows, key=lambda item: item.channel == "web"):
         if window.id == binding.target_window_id:
             continue
@@ -632,6 +634,10 @@ async def _bound_delivery_target_allowed_in_session(
         if not effective.dialogue.proactive_delivery_enabled:
             return False
         original = window.id == binding.target_window_id
+        if opportunity.reason_code == REASON_SCHEDULE_CONTACT and (
+            not original or window.id != opportunity.target_window_id
+        ):
+            return False
         if original and target_fingerprint(window) != binding.snapshot["target_fingerprint"]:
             return False
         current = snapshot_metadata(await runtime_window_snapshot_in_session(session, config, window.id))
@@ -803,6 +809,7 @@ async def dispatch_pending(
     delivery_ledger: DeliveryLedgerStore | None = None,
     pre_send_auth_provider: Callable[[ProactiveOpportunity, Window | None], PreSendAuthSnapshot] | None = None,
     only_reason: str | None = None,
+    only_opportunity_id: str | None = None,
 ) -> dict[str, int | str]:
     """把有草稿的候选真的发出去。
 
@@ -886,6 +893,7 @@ async def dispatch_pending(
                 .where(
                     ProactiveOpportunity.actor_id == actor_id,
                     *([ProactiveOpportunity.reason_code == only_reason] if only_reason else []),
+                    *([ProactiveOpportunity.id == only_opportunity_id] if only_opportunity_id else []),
                     ProactiveOpportunity.state.in_(("candidate", "bound_candidate")),
                     ProactiveOpportunity.draft_text.is_not(None),
                     (ProactiveOpportunity.not_before.is_(None) | (ProactiveOpportunity.not_before <= moment)),
@@ -924,6 +932,8 @@ async def dispatch_pending(
                 raise _ShareBlocked(reason="；".join(gate.reasons))
             current_target = await session.get(Window, row.target_window_id, populate_existing=True)
             if target is None or current_target is None:
+                raise _ShareBlocked(reason="原会话目标已不可用", terminal=True)
+            if row.reason_code == REASON_SCHEDULE_CONTACT and target.id != row.target_window_id:
                 raise _ShareBlocked(reason="原会话目标已不可用", terminal=True)
             if current_target.archived or current_target.subject_id != row.subject_id:
                 raise _ShareBlocked(reason="原会话目标已不可用", terminal=True)
@@ -1226,6 +1236,14 @@ async def dispatch_pending(
                     reason=f"发送前校验未通过：{web_guard.reason}",
                 )
                 continue
+            if only_opportunity_id is not None:
+                # The live-turn override is specific and may disappear while
+                # the regular target and binding are being verified.
+                try:
+                    await continuity_gate(row, window)
+                except _ShareBlocked as block:
+                    await settle_blocked(row, block)
+                    continue
             await _append_conversation_message(
                 session,
                 window_id=window.id,

@@ -178,7 +178,7 @@ async def test_refined_calendar_activity_has_no_member_busy_time_or_hidden_count
             ),
             ActivityRow(
                 id="ordinary-activity", actor_id=ACTOR, kind="reading", state="running",
-                started_at=start + timedelta(minutes=5), origin="simulated", visibility="subject_private",
+                started_at=start + timedelta(minutes=5), origin="simulated", visibility="public",
             ),
             SceneCommitRow(
                 actor_id=ACTOR, state="errand", activity_id="private-refined-activity",

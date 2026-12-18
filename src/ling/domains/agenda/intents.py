@@ -406,6 +406,7 @@ class IntentView:
     updated_at: datetime
     calendar_selected_day: date | None = None
     calendar_duration_minutes: int | None = None
+    observation_refs: tuple[str, ...] = ()
 
     @property
     def is_terminal(self) -> bool:
@@ -541,6 +542,16 @@ class IntentService:
 
     async def get(self, intention_id: str) -> IntentView:
         row = await self._load(intention_id)
+        return await self._read_view(row)
+
+    async def _read_view(self, row: ScheduleIntentionRow) -> IntentView:
+        if row.observation_refs:
+            from ling.infra.agenda_source_refs import current_authored_references
+
+            if not set(row.observation_refs) <= await current_authored_references(
+                self._session, self._actor_id, _aware(None),
+            ):
+                return self._view(row, title="原意向的依据已撤回")
         return self._view(row)
 
     async def list_active(
@@ -550,6 +561,7 @@ class IntentService:
         end_day: date | None = None,
         states: Sequence[str] | None = None,
         limit: int | None = None,
+        now: datetime | None = None,
     ) -> list[IntentView]:
         """取未终态（或指定状态）的意向，按展望优先级排序。
 
@@ -576,6 +588,11 @@ class IntentService:
         if end_day is not None:
             stmt = stmt.where(ScheduleIntentionRow.target_start_day <= end_day)
         rows = list((await self._session.execute(stmt)).scalars())
+        if any(row.observation_refs for row in rows):
+            from ling.infra.agenda_source_refs import current_authored_references
+
+            current = await current_authored_references(self._session, self._actor_id, _aware(now))
+            rows = [row for row in rows if set(row.observation_refs or ()) <= current]
         rows.sort(
             key=lambda row: (
                 STATE_ORDER.get(str(row.state), 9),
@@ -615,6 +632,7 @@ class IntentService:
         prep_source_ref: str | None = None,
         prep_due_day: date | None = None,
         now: datetime | None = None,
+        observation_refs: tuple[str, ...] = (),
     ) -> IntentView:
         """创建一条意向。**只能**建 ``proposed`` 或带来源的 ``planned``。
 
@@ -656,6 +674,15 @@ class IntentService:
         vis = _clean_text(visibility, label="visibility", limit=32)
         if vis not in {item.value for item in Visibility}:
             raise IntentValidationError(f"未知的可见范围: {vis!r}")
+        if observation_refs:
+            from ling.infra.agenda_source_refs import authored_inputs, current_authored_references
+
+            if (
+                chosen_source != "model" or not authored_inputs(observation_refs) == set(observation_refs)
+                or not set(observation_refs) <= await current_authored_references(self._session, self._actor_id, moment)
+            ):
+                raise IntentValidationError("新意向的观察依据不可用")
+            vis = Visibility.actor_private.value
         if not 0 <= int(priority) <= 100:
             raise IntentValidationError(f"priority 必须在 0-100: {priority}")
 
@@ -677,7 +704,7 @@ class IntentService:
             if existing is not None:
                 # 同来源重放：返回原 ID，**不改**原行（终态也不复活）。放在"目标日是否
                 # 已过"之前：重放一条过期/终态的旧来源仍要拿到原 ID，而不是先报日期错。
-                return self._view(existing)
+                return await self._read_view(existing)
 
             ensure_target_window(
                 start_day=target_start_day,
@@ -713,6 +740,7 @@ class IntentService:
                 state=state,
                 source_kind=chosen_source,
                 source_ref=clean_ref,
+                observation_refs=list(dict.fromkeys(observation_refs)),
                 resolution_evidence_ref=None,
                 confirmation_source_ref=None,
                 confirmed_at=None,
@@ -741,7 +769,7 @@ class IntentService:
                 )
                 if existing is None:
                     raise
-                return self._view(existing)
+                return await self._read_view(existing)
 
             logger.info(
                 "schedule.intentions.created actor=%s intention=%s state=%s source=%s "
@@ -785,7 +813,7 @@ class IntentService:
             row = await self._load(intention_id)
             if row.state == "confirmed":
                 # 幂等：第一次确认的来源就是唯一来源，重复确认不改写它。
-                return self._view(row)
+                return await self._read_view(row)
             ensure_transition(current=str(row.state), target="confirmed")
             row.state = "confirmed"
             row.confirmed_at = moment
@@ -803,7 +831,7 @@ class IntentService:
             chosen_entry,
             row.revision,
         )
-        return self._view(row)
+        return await self._read_view(row)
 
     async def mark_planned(
         self,
@@ -822,7 +850,7 @@ class IntentService:
         async with self._lock_actor():
             row = await self._load(intention_id)
             if row.state == "planned":
-                return self._view(row)
+                return await self._read_view(row)
             ensure_transition(current=str(row.state), target="planned")
             row.state = "planned"
             row.resolution_evidence_ref = evidence
@@ -836,7 +864,7 @@ class IntentService:
             row.id,
             row.revision,
         )
-        return self._view(row)
+        return await self._read_view(row)
 
     # ------------------------------------------------------------ 终态
 
@@ -886,7 +914,7 @@ class IntentService:
             row.state,
             row.revision,
         )
-        return self._view(row)
+        return await self._read_view(row)
 
     async def expire_due(
         self, *, now: datetime | None = None, proposal_ttl: timedelta | None = PROPOSAL_TTL
@@ -1085,12 +1113,12 @@ class IntentService:
         name, _source = await resolve_plan_timezone(self._session)
         return name
 
-    def _view(self, row: ScheduleIntentionRow) -> IntentView:
+    def _view(self, row: ScheduleIntentionRow, *, title: str | None = None) -> IntentView:
         return IntentView(
             intention_id=str(row.id),
             actor_id=str(row.actor_id),
             kind=str(row.kind),
-            title=str(row.title),
+            title=title if title is not None else str(row.title),
             state=str(row.state),
             source_kind=str(row.source_kind),
             source_ref=str(row.source_ref),
@@ -1111,6 +1139,7 @@ class IntentService:
             updated_at=row.updated_at,
             calendar_selected_day=row.calendar_selected_day,
             calendar_duration_minutes=row.calendar_duration_minutes,
+            observation_refs=tuple(row.observation_refs or ()),
         )
 
     def _terminate(

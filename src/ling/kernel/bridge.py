@@ -2074,6 +2074,8 @@ class InboundBridge:
         if window.channel not in {"onebot", "qqbot"}:
             return
         from ling.domains.relationship.preferences import note_expression
+        from ling.infra.models import utcnow
+        from ling.kernel.agenda_contact_feedback import record_native_contact_feedback
         from ling.kernel.continuity_sharing import acknowledge_share
         from ling.kernel.handoff import HandoffService
 
@@ -2095,6 +2097,20 @@ class InboundBridge:
         if await IdentityService(self._session).resolve_account(
             envelope.connector_instance, envelope.account_ref or "",
         ) == subject_id:
+            if envelope.reply_to and window.visibility == "subject_private":
+                # Replayed/split intake can reuse an envelope for a different
+                # surviving local message. Never attach that envelope's quote.
+                native_id = self._platform_message_id(envelope)
+                if native_id is not None and native_id == await self._session.scalar(
+                    select(IdempotencyKey.result_ref).where(
+                        IdempotencyKey.scope == PLATFORM_MESSAGE_ID_SCOPE,
+                        IdempotencyKey.key == message.id,
+                    )
+                ):
+                    await record_native_contact_feedback(
+                        self._session, window=window, subject_id=subject_id, source=message,
+                        quoted_platform_id=envelope.reply_to, now=utcnow(),
+                    )
             await HandoffService(self._session, actor_id=self._actor_id).capture(
                 subject_id=subject_id, source_window=window, message=message,
             )

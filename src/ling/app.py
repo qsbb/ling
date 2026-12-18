@@ -209,6 +209,30 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     )
     app.state.router = ModelRouter(app.state.registry, app.state.quota)
 
+    async def contact_continuation(selection) -> None:
+        from ling.capabilities.channels import connector_for_instance
+        from ling.worker import run_contact_continuation
+
+        router = app.state.router
+        if router is None:
+            return
+
+        async def scoped_connector(channel, window_ref, *, instance_key=None):
+            if channel not in {"onebot", "qqbot"} or not instance_key or instance_key[0] != channel:
+                return None
+            connector = connector_for_instance(app, *instance_key)
+            if (
+                connector is None or connector.instance_id != window_ref.split(":", 1)[0]
+                or getattr(connector, "_ling_runtime_active", True) is False
+                or not connector.capabilities().enabled
+            ):
+                return None
+            return connector
+
+        await run_contact_continuation(selection, model_router=router, contact_connector=scoped_connector)
+
+    app.state.contact_continuation = contact_continuation
+
     # 记录本进程加载到哪一版配置；变了就重载（跨副本传播）。
     from ling.settings.refresh import RevisionWatcher, current_revision
 
@@ -525,6 +549,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     # `/v1/logs` 永远为空、日志里的 trace_id 全是 null，而进程看起来一切正常。
     setup_logging(role="api")
     settings = settings or get_settings()
+    from ling.kernel.agenda_observation import install_default_agenda_sources
+
+    install_default_agenda_sources()
     app = FastAPI(
         title="ling",
         version=__version__,
@@ -668,9 +695,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     # 只读生活时间轴（设计 §7）：双时区、计划/事实分层、未来意向与梦卡片。
     # 与 dashboard 一样**无条件注册**：它只读本项目自己的表，没有外部依赖。
     app.include_router(life_timeline_routes.router, prefix="/v1")
+    from ling.api.routes import agenda_state as agenda_state_routes
     from ling.api.routes import life_calendar as life_calendar_routes
 
     app.include_router(life_calendar_routes.router, prefix="/v1")
+    app.include_router(agenda_state_routes.router, prefix="/v1")
     # W2 管理端点：已实现未测试；前端未开放入口，只供鉴权后的 API 使用
     app.include_router(manage.router, prefix="/v1")
     if settings.qq_enabled and should_start_external_connectors(settings):

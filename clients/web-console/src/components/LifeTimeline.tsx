@@ -75,6 +75,7 @@ import type {
   LifeTimelineOut,
   LifeTimelineSegment,
 } from '../types';
+import { AgendaControls } from './AgendaControls';
 import { AlertIcon, ChevronIcon, RefreshIcon } from './Icons';
 import '../timeline.css';
 
@@ -768,7 +769,7 @@ export function GenerateScheduleButton({
 }
 
 export interface TimelinePanelApi extends OutlineJobApi {
-  lifeTimeline(): Promise<LifeTimelineOut>;
+  lifeTimeline(date?: string): Promise<LifeTimelineOut>;
 }
 
 export interface LifeTimelinePanelProps {
@@ -801,7 +802,7 @@ export function LifeTimelinePanel({
     setLoading(true);
     setError(null);
     try {
-      const next = await client.lifeTimeline();
+      const next = await client.lifeTimeline(initialTimeline?.display_date);
       setTimeline(next);
       onTimelineChange?.(next);
     } catch (cause) {
@@ -809,7 +810,7 @@ export function LifeTimelinePanel({
     } finally {
       setLoading(false);
     }
-  }, [client, onTimelineChange]);
+  }, [client, initialTimeline?.display_date, onTimelineChange]);
 
   useEffect(() => {
     if (initialTimeline === null) void load();
@@ -896,7 +897,13 @@ export function LifeTimelinePanel({
       ) : null}
 
       {timeline ? (
-        <LifeTimeline timeline={timeline} onRetry={() => void load()} />
+        <>
+          <LifeTimeline timeline={timeline} onRetry={() => void load()} />
+          {client === api ? (
+            <AgendaControls key={timeline.display_date} day={timeline.display_date}
+              timezone={timeline.display_timezone} onChange={() => void load()} />
+          ) : null}
+        </>
       ) : null}
     </div>
   );

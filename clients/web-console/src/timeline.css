@@ -934,3 +934,14 @@
 
 /* 合并视图之后不再有右栏，但 `.tl-body` 仍被别处引用；保持单列。 */
 .tl-body { grid-template-columns: minmax(0, 1fr); }
+
+.tl-agenda-controls { display: grid; gap: .75rem; min-width: 0; }
+.tl-agenda-controls:empty { display: none; }
+.tl-agenda-controls ul { padding-inline-start: 1.25rem; }
+.tl-agenda-controls li { overflow-wrap: anywhere; }
+.tl-agenda-controls li > span:last-child { display: inline-flex; flex-wrap: wrap; gap: .35rem; }
+.tl-agenda-controls form { display: flex; flex-wrap: wrap; gap: .5rem; }
+.tl-agenda-controls form label { display: grid; min-width: 0; }
+.tl-agenda-controls input { min-width: 0; max-width: 100%; }
+.tl-observations { min-width: 0; overflow-wrap: anywhere; }
+.tl-observations textarea, .tl-observations select { max-width: 100%; min-width: 0; }
