@@ -44,6 +44,7 @@ from ling.domains.attention import DECISION_TEXT_LIMIT
 from ling.domains.conversation.service import (
     PLATFORM_MESSAGE_ID_SCOPE,
     PLATFORM_MESSAGE_ORIGIN_SCOPE,
+    UNREAD_ATTENTION_STATES,
     ConversationService,
     MessageView,
     ReplyReceiptTarget,
@@ -465,6 +466,38 @@ def describe_timeout(result: TurnResult) -> str:
 
 class WindowOriginConflictError(RuntimeError):
     """历史窗口存在无法自动判定的实例归属。"""
+
+
+@dataclass(frozen=True)
+class _ContactQuote:
+    """Only the current turn may complete this native link when it opens the message."""
+
+    message_id: str
+    native_id: str
+    quoted_id: str
+    instance: str
+    account: str
+
+    async def matches(self, db: AsyncSession) -> bool:
+        return self.native_id == await db.scalar(select(IdempotencyKey.result_ref).where(
+            IdempotencyKey.scope == PLATFORM_MESSAGE_ID_SCOPE, IdempotencyKey.key == self.message_id,
+        ))
+
+    async def after_read(self, db: AsyncSession, window_id: str, subject_id: str) -> None:
+        from ling.infra.models import utcnow
+        from ling.kernel.agenda_contact_feedback import record_native_contact_feedback
+
+        if not await self.matches(db) or await IdentityService(db).resolve_account(self.instance, self.account) != subject_id:
+            return
+        window = await db.get(Window, window_id, populate_existing=True)
+        source = await db.scalar(select(Message).where(
+            Message.id == self.message_id, Message.window_id == window_id, Message.seen_at.is_not(None),
+        ).execution_options(populate_existing=True))
+        if window is not None and source is not None:
+            await record_native_contact_feedback(
+                db, window=window, subject_id=subject_id, source=source,
+                quoted_platform_id=self.quoted_id, now=utcnow(),
+            )
 
 
 class InboundBridge:
@@ -1582,9 +1615,10 @@ class InboundBridge:
             await self._settle_merged_inputs(
                 handled_as="replied", handled_reason=decision.reason, viewed_ids=decision_ids,
             )
+        pending_quote = None
         if not (audio and audio.restored):
             if command is None:
-                await self._note_continuity_input(window, user_row, envelope, subject_id, readable)
+                pending_quote = await self._note_continuity_input(window, user_row, envelope, subject_id, readable)
             await self._enqueue_shared_arrangement(user_row, envelope, subject_id, text, quoted_id)
         if decision is not None:
             await self._record_followup(
@@ -1690,6 +1724,7 @@ class InboundBridge:
             persona_id=runtime_snapshot.persona,
             choose_in_reply=pending_choice,
             pending_read_ids=(user_row.message_id, *self._merged_message_ids) if awaiting_view else (),
+            pending_quote=pending_quote,
             opened_through=opened_through,
             # "instance:external_id" —— 记忆按它记录来源账号
             source_account=f"{envelope.connector_instance}:{envelope.account_ref or ''}",
@@ -2070,9 +2105,9 @@ class InboundBridge:
 
     async def _note_continuity_input(
         self, window: Window, view: MessageView, envelope: InteractionEnvelope, subject_id: str, text: str,
-    ) -> None:
+    ) -> _ContactQuote | None:
         if window.channel not in {"onebot", "qqbot"}:
-            return
+            return None
         from ling.domains.relationship.preferences import note_expression
         from ling.infra.models import utcnow
         from ling.kernel.agenda_contact_feedback import record_native_contact_feedback
@@ -2081,7 +2116,8 @@ class InboundBridge:
 
         message = await self._session.get(Message, view.message_id)
         if message is None or message.memory_hidden_at is not None or message.retracted_at is not None:
-            return
+            return None
+        pending_quote = None
         group_id = group_id_from_window_ref(envelope.window_ref) if window.channel == "onebot" else None
         if group_id and text and not text.startswith("[戳一戳：") and "[合并转发记录" not in text:
             from ling.domains.memory.group_jargon import enqueue_group_jargon
@@ -2101,19 +2137,22 @@ class InboundBridge:
                 # Replayed/split intake can reuse an envelope for a different
                 # surviving local message. Never attach that envelope's quote.
                 native_id = self._platform_message_id(envelope)
-                if native_id is not None and native_id == await self._session.scalar(
-                    select(IdempotencyKey.result_ref).where(
-                        IdempotencyKey.scope == PLATFORM_MESSAGE_ID_SCOPE,
-                        IdempotencyKey.key == message.id,
+                if native_id:
+                    quote = _ContactQuote(
+                        message.id, native_id, envelope.reply_to, envelope.connector_instance, envelope.account_ref or "",
                     )
-                ):
-                    await record_native_contact_feedback(
-                        self._session, window=window, subject_id=subject_id, source=message,
-                        quoted_platform_id=envelope.reply_to, now=utcnow(),
-                    )
+                    if await quote.matches(self._session):
+                        if message.attention_state in UNREAD_ATTENTION_STATES and message.seen_at is None:
+                            pending_quote = quote
+                        else:
+                            await record_native_contact_feedback(
+                                self._session, window=window, subject_id=subject_id, source=message,
+                                quoted_platform_id=quote.quoted_id, now=utcnow(),
+                            )
             await HandoffService(self._session, actor_id=self._actor_id).capture(
                 subject_id=subject_id, source_window=window, message=message,
             )
+        return pending_quote
 
     # ------------------------------------------------------------ 消息 id
 
@@ -3608,6 +3647,7 @@ class InboundBridge:
         qq_browse: QQBrowse | None = None,
         choose_in_reply: bool = False,
         pending_read_ids: tuple[str, ...] = (),
+        pending_quote: _ContactQuote | None = None,
         opened_through: int = 0,
     ) -> TurnResult:
         """跑一轮，返回 ``TurnResult``（正文/状态/表达方式/失败原因/为什么没交付）。
@@ -3702,6 +3742,8 @@ class InboundBridge:
                 conversation = ConversationService(self._session, actor_id=self._actor_id)
                 await conversation.record_platform_open(window_id, through_sequence=opened_through)
                 await conversation.mark_seen(window_id, message_ids=list(pending_read_ids))
+                if pending_quote and pending_quote.message_id == pending_read_ids[0]:
+                    await pending_quote.after_read(self._session, window_id, subject_id)
                 await self._session.commit()
                 pending_read_ids = ()
             if name == "turn.deferred":

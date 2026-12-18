@@ -39,6 +39,7 @@ from ling.domains.agenda.timeline import (
     plan_day_for,
     resolve_plan_timezone,
 )
+from ling.domains.conversation.service import UNREAD_ATTENTION_STATES
 from ling.domains.identity.service import IdentityService, normalize_display_name
 from ling.domains.memory.experience import has_forward_preview
 from ling.domains.memory.self_timeline import SelfTimelineService
@@ -80,6 +81,7 @@ from ling.settings.user_preferences import load_user_timezone
 
 if TYPE_CHECKING:
     from ling.config import Settings
+    from ling.domains.agenda.observation import Audience, Observation
 
 
 @dataclass(frozen=True)
@@ -222,14 +224,42 @@ async def _topics(db: AsyncSession, actor: str, day: date, now: datetime) -> dic
 
 
 
+def _not_forgotten():
+    return ~select(MemorySourceForgetMarker.message_id).where(
+        MemorySourceForgetMarker.message_id == Message.id,
+    ).exists()
+
+
 def _visible_inbound(window_id: str, subject_id: str, now: datetime):
     return (
         Message.window_id == window_id, Message.sender_subject_id == subject_id,
         Message.role == "user", Message.recovery_record_only.is_(False),
         Message.retracted_at.is_(None), Message.memory_hidden_at.is_(None),
         Message.recalled_at.is_(None), Message.state == "completed", Message.created_at <= now,
+        _not_forgotten(),
     )
 
+
+def _unread_inbound():
+    return and_(Message.attention_state.in_(UNREAD_ATTENTION_STATES), Message.seen_at.is_(None))
+
+
+def readable_contact_text():
+    """Preserve old rows without attention metadata, never expose tracked unread text."""
+    return and_(
+        active_message(), Message.recovery_record_only.is_(False),
+        or_(Message.attention_state.is_(None), ~_unread_inbound()),
+        _not_forgotten(),
+    )
+
+
+async def _latest_contact_text(
+    db: AsyncSession, window: Window, person: Subject, now: datetime, days: int,
+) -> Message | None:
+    return await db.scalar(select(Message).where(
+        Message.window_id == window.id, Message.role == "user", Message.sender_subject_id == person.id,
+        readable_contact_text(), Message.created_at >= now - timedelta(days=days), Message.created_at <= now,
+    ).order_by(Message.sequence.desc()).limit(1).execution_options(populate_existing=True))
 
 
 PUBLIC_CHOICE_SCOPE = "public-result-contact-choice"
@@ -249,7 +279,7 @@ async def _public_contact_options(
     rows = await db.execute(_eligible(actor, now).add_columns(prior).order_by(
         func.md5(Subject.id + source_key), Window.last_message_at.desc().nulls_last(), Window.id,
     ).limit(64))
-    options = {}
+    options: dict[str, tuple[Recipient, dict[str, object]]] = {}
     seen = set()
     for window, subject, revision, policy, interacted in rows:
         if (
@@ -448,9 +478,6 @@ def _seen_carrier(window_id: str, subject_id: str, now: datetime):
     return select(Message).where(
         *_visible_inbound(window_id, subject_id, now),
         or_(Message.seen_at.is_not(None), Message.attention_state == "seen"),
-        ~select(MemorySourceForgetMarker.message_id).where(
-            MemorySourceForgetMarker.message_id == Message.id,
-        ).exists(),
     ).execution_options(populate_existing=True)
 
 
@@ -503,17 +530,17 @@ async def _inbound_version(db: AsyncSession, row: ProactiveOpportunity, now: dat
     # Only metadata, never an unread text column (nor an ORM Message object).
     query = select(
         func.coalesce(func.max(Message.sequence), 0),
-        func.count().filter(Message.attention_state == "unseen", Message.seen_at.is_(None)),
+        func.count().filter(_unread_inbound()),
     ).where(*_visible_inbound(row.target_window_id or "", row.subject_id or "", now))
     sequence, unread = (await db.execute(query)).one()
     return int(sequence), bool(unread)
 
 
-async def modern_contact_has_unread(
+async def scheduled_contact_has_unread(
     db: AsyncSession, row: ProactiveOpportunity, now: datetime,
 ) -> bool:
     return (
-        _life_request(row) and row.not_before is not None
+        row.reason_code == REASON_SCHEDULE_CONTACT and row.not_before is not None
         and row.not_before <= now < row.expires_at and (await _inbound_version(db, row, now))[1]
     )
 
@@ -718,7 +745,7 @@ def planning_reader(db: AsyncSession, actor: str, settings: Settings) -> Plannin
 
         scoped: dict[str, str] = {}
         if strict:
-            aliases = {}
+            aliases: dict[str, tuple[str, str]] = {}
             for alias, allowed in routes.items():
                 window = await db.get(Window, allowed.window)
                 person = await db.get(Subject, allowed.subject)
@@ -816,12 +843,7 @@ async def scheduled_input(
     context: dict[str, object] = {"当时想聊": cue}
     latest = None
     if person.trust_level != "stranger" and policy.max_injected_memories > 0 and not policy.records_on_request:
-        latest = await db.scalar(select(Message).where(
-            Message.window_id == window.id, Message.role == "user", Message.sender_subject_id == person.id,
-            Message.recovery_record_only.is_(False), active_message(),
-            ~select(MemorySourceForgetMarker.message_id).where(MemorySourceForgetMarker.message_id == Message.id).exists(),
-            Message.created_at >= now - timedelta(days=policy.max_retention_days), Message.created_at <= now,
-        ).order_by(Message.sequence.desc()).limit(1).execution_options(populate_existing=True))
+        latest = await _latest_contact_text(db, window, person, now, policy.max_retention_days)
         if latest and not latest.context_sources and not await has_forward_preview(db, window, latest):
             context["对方上次说"] = latest.text[:240]
     # Existing stored windows keep their legacy response format, not the old
@@ -969,12 +991,15 @@ async def _window_input(
         topic = (await _topics(db, row.actor_id, plan_day_for(now, plan_timezone), now)).get(topic_ref)
         if topic is None:
             return None
-    args = dict(
-        actor_id=row.actor_id, mode="contact", now=now, timezone=timezone,
-        scope_start=row.not_before, scope_end=row.expires_at, subject_id=person.id,
-        target=topic or metadata["cue"], budget=550, settings=get_settings(),
-    )
-    actor = None if clean_basis else await observe_agenda(db, **args, audience="actor")
+
+    async def observe(audience: Audience, hint: str | None) -> Observation:
+        return await observe_agenda(
+            db, actor_id=row.actor_id, mode="contact", now=now, timezone=timezone,
+            scope_start=row.not_before, scope_end=row.expires_at, subject_id=person.id,
+            target=hint, budget=550, settings=get_settings(), audience=audience,
+        )
+
+    actor = None if clean_basis else await observe("actor", topic or metadata["cue"])
     if life and not clean_basis and (
         actor is None or actor.required_omitted or not known_contact_need(actor, metadata["need"])
     ):
@@ -982,8 +1007,7 @@ async def _window_input(
         # request can no longer be checked. It's not a decision to abandon it.
         return ShareDecision("原需求的现状暂不可核实，先不联系")
     # Do not let a private selector supply text or a retrieval hint to the recipient stage.
-    args["target"] = topic
-    recipient = None if life else await observe_agenda(db, **args, audience="recipient")
+    recipient = None if life else await observe("recipient", topic)
     recipient_context: dict[str, object] = {
         "recipient": (normalize_display_name(person.display_name) or "")[:24] if person.trust_level != "stranger" else "",
         "topic": topic,
@@ -1001,12 +1025,7 @@ async def _window_input(
         not life and person.trust_level != "stranger"
         and policy.max_injected_memories > 0 and not policy.records_on_request
     ):
-        latest = await db.scalar(select(Message).where(
-            Message.window_id == window.id, Message.role == "user", Message.sender_subject_id == person.id,
-            Message.recovery_record_only.is_(False), active_message(),
-            ~select(MemorySourceForgetMarker.message_id).where(MemorySourceForgetMarker.message_id == Message.id).exists(),
-            Message.created_at >= now - timedelta(days=policy.max_retention_days), Message.created_at <= now,
-        ).order_by(Message.sequence.desc()).limit(1).execution_options(populate_existing=True))
+        latest = await _latest_contact_text(db, window, person, now, policy.max_retention_days)
         if latest and not latest.context_sources and not await has_forward_preview(db, window, latest):
             recipient_context["recent"] = latest.text[:240]
             decision_context["recent"] = latest.text[:240]
@@ -1028,7 +1047,7 @@ async def _window_input(
             "basis": "对方已允许主动联系的熟悉私聊" if is_public_result else "对方已允许主动联系的指定原私聊",
         }
     # Bind the draft to the admitted material, excluding ephemeral display time.
-    binding = [recipient_context, actor.stamp if actor else None, recipient.stamp if recipient else None]
+    binding: list[object] = [recipient_context, actor.stamp if actor else None, recipient.stamp if recipient else None]
     if life:
         binding += [topic_ref, inbound_version, purpose_revision, row.not_before.isoformat(), row.expires_at.isoformat()]
     context_hash = hashlib.sha256(json.dumps(binding, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
