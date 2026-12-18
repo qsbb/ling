@@ -54,6 +54,7 @@ from ling.ports.channel import (
     ChannelConnector,
     ChannelError,
     ChannelErrorKind,
+    MediaFetchError,
     OutboundMessage,
     RecallRequest,
     ReceiptQuery,
@@ -2017,24 +2018,30 @@ class OneBotV11Connector(ChannelConnector):
 
         from connectors.media_url import host_allowed, port_is_standard
 
-        parsed = urlparse(media_ref)
+        try:
+            parsed = urlparse(media_ref)
+        except ValueError as exc:
+            raise MediaFetchError(
+                ChannelErrorKind.unsupported, "媒体地址无效", code="media_address_missing", called=False,
+            ) from exc
         if parsed.scheme not in {"http", "https"}:
             # file:// 或本地路径：规范允许 OneBot 直接给本地文件路径，
             # 但那要求 OneBot 与 ling 同机。这里明确不支持，避免误读别的机器的路径。
-            raise ChannelError(
+            raise MediaFetchError(
                 ChannelErrorKind.unsupported,
-                "仅支持 http(s) 媒体地址；本地路径需 OneBot 与本服务同机",
+                "仅支持 http(s) 媒体地址，请提供平台可下载的链接",
+                code="media_address_missing", called=False,
             )
         host = (parsed.hostname or "").lower()
         if not host_allowed(host, self._config.media_allowed_hosts):
-            raise ChannelError(
+            raise MediaFetchError(
                 ChannelErrorKind.rejected,
-                f"OneBot 媒体域名不在白名单内: {host or '(空)'}",
+                "OneBot 媒体域名不在白名单内", code="media_host_denied", called=False,
             )
         if not port_is_standard(parsed):
-            raise ChannelError(
+            raise MediaFetchError(
                 ChannelErrorKind.rejected,
-                f"OneBot 媒体端口不是该协议的默认端口: {parsed.netloc}",
+                "OneBot 媒体端口不是该协议的默认端口", code="media_port_denied", called=False,
             )
 
         limit = self._config.media_max_bytes
@@ -2052,17 +2059,20 @@ class OneBotV11Connector(ChannelConnector):
             # 这里显式写出来，避免调用方注入的 client 打开了跟随。
             async with client.stream("GET", media_ref, follow_redirects=False) as response:
                 if response.status_code != 200:
-                    raise ChannelError(
+                    raise MediaFetchError(
                         ChannelErrorKind.rejected,
                         f"拉取 OneBot 媒体 HTTP {response.status_code}",
+                        code="media_http_error", called=True, http_status=response.status_code,
+                        retriable=response.status_code in {401, 403, 408, 425, 429} or response.status_code >= 500,
                     )
                 declared = response.headers.get("content-length")
                 if declared:
                     try:
                         if int(declared) > limit:
-                            raise ChannelError(
+                            raise MediaFetchError(
                                 ChannelErrorKind.rejected,
-                                f"媒体声明大小 {declared} 字节，超过上限 {limit}",
+                                f"媒体声明大小超过上限 {limit}", code="media_oversize", called=True,
+                                http_status=response.status_code,
                             )
                     except ValueError:
                         # 头部不是数字：不因此放行，交给下面的流式计数兜底
@@ -2072,9 +2082,10 @@ class OneBotV11Connector(ChannelConnector):
                 async for chunk in response.aiter_bytes():
                     total += len(chunk)
                     if total > limit:
-                        raise ChannelError(
+                        raise MediaFetchError(
                             ChannelErrorKind.rejected,
-                            f"媒体超过上限 {limit} 字节，已中断下载",
+                            f"媒体超过上限 {limit} 字节，已中断下载", code="media_oversize", called=True,
+                            http_status=response.status_code,
                         )
                     chunks.append(chunk)
                 mime = response.headers.get(
@@ -2082,8 +2093,9 @@ class OneBotV11Connector(ChannelConnector):
                 )
                 return b"".join(chunks), mime
         except httpx.HTTPError as exc:
-            raise ChannelError(
-                ChannelErrorKind.unreachable, f"媒体下载失败: {exc}", retriable=True
+            raise MediaFetchError(
+                ChannelErrorKind.unreachable, "媒体下载失败", retriable=True, called=True,
+                code="download_timeout" if isinstance(exc, httpx.TimeoutException) else "network_error",
             ) from exc
         finally:
             if owns:

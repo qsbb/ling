@@ -2845,6 +2845,9 @@ class MediaEvidenceRow(Base, TimestampMixin):
     )
     # 失败原因（截断到 200 字）。给运维看，不参与判定。
     describe_failed_reason: Mapped[str | None] = mapped_column(String(200), nullable=True)
+    # Temporary download faults pause automatic work only. An explicit read can still succeed.
+    download_failures: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    download_retry_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     source_event_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
     dedupe_key: Mapped[str] = mapped_column(String(192))
     expires_at: Mapped[datetime | None] = mapped_column(

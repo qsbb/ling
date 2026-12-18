@@ -1635,3 +1635,20 @@ def test_0064_raises_when_personas_table_missing() -> None:
             )
         except Exception as exc:  # noqa: BLE001
             warnings.warn(f"临时数据库 {database} 清理失败: {exc}", stacklevel=1)
+
+
+def test_download_retry_upgrade_preserves_existing_media_and_downgrades() -> None:
+    with _temporary_database() as url:
+        _run_alembic("upgrade", url, "0158_group_feedback")
+        asyncio.run(_execute(url, """
+            INSERT INTO media_evidence (id, actor_id, window_id, media_ref, dedupe_key, created_at, updated_at)
+            VALUES ('media_sample', 'actor', 'window', 'example.jpg', 'key', now(), now())
+        """))
+        _run_alembic("upgrade", url, "0159_media_download_retry")
+        assert asyncio.run(_fetch(url, """
+            SELECT media_ref, download_failures, download_retry_at, describe_failed_at
+            FROM media_evidence WHERE id = 'media_sample'
+        """)) == [("example.jpg", 0, None, None)]
+        _run_alembic("downgrade", url, "0158_group_feedback")
+        assert not ({"download_failures", "download_retry_at"} & _columns(url, "media_evidence").keys())
+        assert asyncio.run(_fetch(url, "SELECT media_ref FROM media_evidence")) == [("example.jpg",)]

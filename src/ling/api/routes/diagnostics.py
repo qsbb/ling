@@ -31,6 +31,7 @@ _EXACT = (
     "trace_id",
     "turn_id",
     "entry_id",
+    "media_id",
     "run_id",
     "call_id",
     "provider_id",
@@ -49,6 +50,7 @@ _LINKS = (
     "trace_id",
     "turn_id",
     "entry_id",
+    "media_id",
     "run_id",
     "attempt_id",
     "call_id",
@@ -120,6 +122,7 @@ class Filters(BaseModel):
     trace_id: Term | None = None
     turn_id: Term | None = None
     entry_id: Term | None = None
+    media_id: Term | None = None
     call_id: Term | None = None
     request_id: Term | None = None
     attempt_id: Term | None = None
@@ -240,6 +243,26 @@ async def _page(db: AsyncSession, f: Filters, *, owner: bool) -> dict[str, Any]:
             query.order_by(Event.diag_time.desc(), Event.cursor.desc()).limit(f.limit + 1)
         )
     ).all()
+    # Only a later success for this exact item can resolve the representative
+    # download. The group may include failures for other items or earlier runs.
+    recovered = {}
+    if f.view == "incidents" and owner and not missing:
+        media_ids = {
+            event.payload["media_id"] for event, *_ in rows[:f.limit]
+            if event.owner_only and event.payload.get("action") == "download"
+            and event.payload.get("media_id")
+        }
+        if media_ids:
+            media_id = p["media_id"].as_string()
+            success = p["outcome"].as_string() == "succeeded"
+            last_ok = func.max(Event.diag_time).filter(success)
+            last_failure = func.max(Event.diag_time).filter(~success)
+            recovered = dict((await db.execute(
+                select(media_id, last_ok).where(
+                    *visible, Event.owner_only.is_(True), p["domain"].as_string() == "media",
+                    p["action"].as_string() == "download", media_id.in_(media_ids),
+                ).group_by(media_id).having(last_ok > last_failure)
+            )).tuples().all())
     items = []
     for row in rows[: f.limit]:
         event = row[0]
@@ -250,6 +273,9 @@ async def _page(db: AsyncSession, f: Filters, *, owner: bool) -> dict[str, Any]:
         }
         item["cursor"] = event.cursor
         if f.view == "incidents":
+            if event.owner_only and item.get("action") == "download" and item.get("media_id") in recovered:
+                item["download_recovered_at"] = recovered[item["media_id"]].isoformat()
+                item["advice"] = "最近一项已重新下载，描述结果可在同一媒体的记录中核对。"
             item.update(
                 group=event.diag_group,
                 first_at=row.first,

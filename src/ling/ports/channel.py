@@ -104,6 +104,19 @@ class ChannelError(Exception):
         self.retriable = retriable
 
 
+class MediaFetchError(ChannelError):
+    """Structured download result. The message and locator never become diagnostic fields."""
+
+    def __init__(
+        self, kind: ChannelErrorKind, message: str, *, code: str, called: bool,
+        http_status: int | None = None, retriable: bool = False,
+    ) -> None:
+        super().__init__(kind, message, retriable=retriable)
+        self.code = code
+        self.called = called
+        self.http_status = http_status
+
+
 @dataclass(frozen=True)
 class StickerCollection:
     """可采集的群表情引用和该连接实例的采集策略。"""

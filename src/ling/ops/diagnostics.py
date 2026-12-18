@@ -145,6 +145,11 @@ _REASONS = {
     "group_leave": "选择离开",
     "group_speak": "选择发言",
     "group_react": "选择互动",
+    "media_address_missing": "缺少可下载的媒体地址",
+    "media_host_denied": "媒体来源域名不在允许范围内",
+    "media_port_denied": "媒体来源端口不受支持",
+    "media_oversize": "媒体大小超过上限",
+    "media_http_error": "媒体下载请求未成功",
     "download_error": "下载失败",
     "download_timeout": "下载超时",
     "media_ref_unavailable": "媒体引用不可用",
@@ -269,6 +274,7 @@ _REF_KEYS = frozenset(
         "request_id",
         "turn_id",
         "entry_id",
+        "media_id",
         "connection_id",
     ]
 )
@@ -373,7 +379,11 @@ def description(data: dict[str, Any]) -> tuple[str, str]:
     elif action == "graph_rebuild" and outcome in FAILURES:
         advice = "分别核对记忆整理和星图构建结果。已提交的整理无需重复执行。"
     elif outcome in FAILURES:
-        if code == "context_window_exceeded":
+        if action == "download" and data.get("next_retry_at"):
+            advice = "已安排稍后重试，可按媒体编号核对后续结果。"
+        elif action == "download" and data.get("retryable") is False:
+            advice = "已停止自动重试。请核对来源、链接有效期及大小限制，必要时重新提供媒体。"
+        elif code == "context_window_exceeded":
             advice = "请缩短本次输入或在供应商管理中核对该型号的上下文窗口。"
         elif http in (401, 403) or code in {"secret_missing", "unauthorized"}:
             advice = "核对当前实例使用的凭据和权限。"

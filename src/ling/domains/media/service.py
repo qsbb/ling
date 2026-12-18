@@ -25,9 +25,9 @@ from __future__ import annotations
 import hashlib
 from collections.abc import Sequence
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 
-from sqlalchemy import ColumnElement, and_, case, func, or_, select
+from sqlalchemy import ColumnElement, and_, case, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ling.domains.consent.service import ConsentService, ConsentView
@@ -175,6 +175,8 @@ class EvidenceView:
     # 有值 = 不再进待办队列；`description` 仍为 None（没看到 ≠ 内容为空）。
     describe_failed_at: datetime | None = None
     describe_failed_reason: str | None = None
+    download_failures: int = 0
+    download_retry_at: datetime | None = None
 
     @property
     def fact_eligible(self) -> bool:
@@ -194,7 +196,30 @@ class EvidenceView:
         **失败终态不算"需要描述"**：引用越界/超限/形式不支持是永久错误，
         重试同一个引用只会得到同一个结果。
         """
-        return self.description is None and self.describe_failed_at is None
+        return (
+            self.description is None and self.describe_failed_at is None
+            and self.download_failures <= len(DOWNLOAD_RETRY_DELAYS)
+        )
+
+
+# Keep new work moving between automatic attempts. After the last failure,
+# leave the evidence available to authorized explicit reads until its own expiry.
+DOWNLOAD_RETRY_DELAYS = (timedelta(minutes=2), timedelta(minutes=10), timedelta(hours=1))
+
+
+def _ready_for_description(actor_id: str, exclude_kinds: Sequence[str]) -> ColumnElement[bool]:
+    now = utcnow()
+    row = MediaEvidenceRow
+    conditions = [
+        row.actor_id == actor_id, row.description.is_(None), row.describe_failed_at.is_(None),
+        row.download_failures <= len(DOWNLOAD_RETRY_DELAYS),
+        or_(row.download_retry_at.is_(None), row.download_retry_at <= now),
+        or_(row.expires_at.is_(None), row.expires_at > now),
+        readable_media_evidence(now=now),
+    ]
+    if exclude_kinds:
+        conditions.append(row.kind.not_in(list(exclude_kinds)))
+    return and_(*conditions)
 
 
 class MediaEvidenceService:
@@ -347,6 +372,8 @@ class MediaEvidenceService:
         # 描述成功 = 之前那个"引用不可用"的终态不再成立（比如文件后来补上了）
         row.describe_failed_at = None
         row.describe_failed_reason = None
+        row.download_failures = 0
+        row.download_retry_at = None
         row.updated_at = utcnow()
         await self._session.flush()
         return _view(row)
@@ -380,6 +407,23 @@ class MediaEvidenceService:
                 return grant
         raise MediaEvidenceError(DESCRIPTION_DENIED)
 
+    async def defer_download(self, evidence: EvidenceView) -> datetime | None:
+        """Advance only the pending version that actually failed, never a newer success."""
+        attempt = evidence.download_failures
+        if attempt > len(DOWNLOAD_RETRY_DELAYS):
+            return None
+        now = utcnow()
+        due = now + DOWNLOAD_RETRY_DELAYS[attempt] if attempt < len(DOWNLOAD_RETRY_DELAYS) else None
+        row = MediaEvidenceRow
+        return await self._session.scalar(
+            update(row).where(
+                row.id == evidence.evidence_id, row.window_id == evidence.window_id,
+                row.actor_id == self._actor_id, row.download_failures == attempt,
+                row.media_ref == evidence.media_ref, row.description.is_(None), row.describe_failed_at.is_(None),
+            ).values(download_failures=attempt + 1, download_retry_at=due, updated_at=now)
+            .returning(row.download_retry_at)
+        )
+
     async def mark_describe_failed(
         self, evidence_id: str, *, window_id: str, reason: str
     ) -> EvidenceView:
@@ -395,15 +439,23 @@ class MediaEvidenceService:
         循环真的停下来。**不写进 `description`**：那会把"没看到"伪装成
         "看到了但没内容"，污染证据、也让 `fact_eligible` 误判。
 
-        只由**永久错误**调用；可重试的失败（网络抖动、模型超时）不标，
-        照旧每一轮重试。
+        只由永久错误调用。下载暂时失败另行安排重试。
         """
-        row = await self._require(evidence_id, window_id)
-        row.describe_failed_at = utcnow()
-        row.describe_failed_reason = reason.strip()[:200]
-        row.updated_at = utcnow()
-        await self._session.flush()
-        return _view(row)
+        # An explicit read may have completed while a background fetch was in flight.
+        row = MediaEvidenceRow
+        now = utcnow()
+        failed = await self._session.scalar(
+            update(row).where(
+                row.id == evidence_id, row.actor_id == self._actor_id, row.window_id == window_id,
+                row.description.is_(None), row.describe_failed_at.is_(None),
+                or_(row.expires_at.is_(None), row.expires_at > now),
+            ).values(download_retry_at=None, describe_failed_at=now,
+                     describe_failed_reason=reason.strip()[:200], updated_at=now)
+            .returning(row).execution_options(populate_existing=True, synchronize_session=False)
+        )
+        if failed is None:
+            raise MediaEvidenceError("媒体证据已处理或不再可用")
+        return _view(failed)
 
     # ---------------------------------------------------------------- 读取
 
@@ -453,32 +505,20 @@ class MediaEvidenceService:
 
         **排除已标成永久失败的行**（`describe_failed_at` 非空）：引用越界/
         超限/形式不支持不会自己变好，每轮重新捞出来重试就是无限重试。
-        可重试的失败不写这个字段，所以照旧留在队列里。
+        暂时下载失败的行只在到期且仍有自动尝试次数时入选。
 
         ``exclude_kinds``：**视频必须被排除**。视频只在"她主动说要看"时
         才读（见 ``domains/media/video.py``）——自动描述会把群里每一段
         视频都送进视频模型，那是白烧 token，而且她当时可能根本用不上。
         """
-        conditions = [
-            MediaEvidenceRow.actor_id == self._actor_id,
-            MediaEvidenceRow.window_id == window_id,
-            MediaEvidenceRow.description.is_(None),
-            MediaEvidenceRow.describe_failed_at.is_(None), readable_media_evidence(now=utcnow()),
-            or_(MediaEvidenceRow.expires_at.is_(None), MediaEvidenceRow.expires_at > utcnow()),
-        ]
-        if exclude_kinds:
-            conditions.append(MediaEvidenceRow.kind.not_in(list(exclude_kinds)))
-        rows = (
-            (
-                await self._session.execute(
-                    select(MediaEvidenceRow)
-                    .where(*conditions)
-                    .order_by(MediaEvidenceRow.created_at)
-                    .limit(limit)
-                )
-            )
-            .scalars()
-            .all()
+        rows = await self._session.scalars(
+            select(MediaEvidenceRow).where(
+                MediaEvidenceRow.window_id == window_id,
+                _ready_for_description(self._actor_id, exclude_kinds),
+            ).order_by(
+                func.coalesce(MediaEvidenceRow.download_retry_at, MediaEvidenceRow.created_at),
+                MediaEvidenceRow.created_at, MediaEvidenceRow.id,
+            ).limit(limit)
         )
         return [_view(row) for row in rows if not _expired(row)]
 
@@ -553,32 +593,13 @@ class MediaEvidenceService:
         两处不一致的话，一个只剩永久失败证据的窗口会每轮都被列出来，
         `describe_pending` 又捞不到东西——空转，而且日志里看不出原因。
         """
-        conditions = [
-            MediaEvidenceRow.actor_id == self._actor_id,
-            MediaEvidenceRow.description.is_(None),
-            MediaEvidenceRow.describe_failed_at.is_(None), readable_media_evidence(now=utcnow()),
-            or_(MediaEvidenceRow.expires_at.is_(None), MediaEvidenceRow.expires_at > utcnow()),
-        ]
-        if exclude_kinds:
-            conditions.append(MediaEvidenceRow.kind.not_in(list(exclude_kinds)))
-        rows = (
-            (
-                await self._session.execute(
-                    select(MediaEvidenceRow.window_id, MediaEvidenceRow.created_at)
-                    .where(*conditions)
-                    .order_by(MediaEvidenceRow.created_at)
-                    .limit(limit * 10)
-                )
-            )
-            .all()
+        row = MediaEvidenceRow
+        ready = func.coalesce(row.download_retry_at, row.created_at)
+        windows = await self._session.scalars(
+            select(row.window_id).where(_ready_for_description(self._actor_id, exclude_kinds))
+            .group_by(row.window_id).order_by(func.min(ready), row.window_id).limit(limit)
         )
-        seen: list[str] = []
-        for window_id, _created in rows:
-            if window_id not in seen:
-                seen.append(window_id)
-            if len(seen) >= limit:
-                break
-        return seen
+        return list(windows)
 
     async def fact_descriptions(self, *, window_id: str) -> list[str]:
         """可以当事实用的描述。
@@ -658,6 +679,8 @@ def _view(row: MediaEvidenceRow) -> EvidenceView:
         subject_id=row.subject_id,
         describe_failed_at=row.describe_failed_at,
         describe_failed_reason=row.describe_failed_reason,
+        download_failures=row.download_failures,
+        download_retry_at=row.download_retry_at,
     )
 
 

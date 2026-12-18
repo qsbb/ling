@@ -48,7 +48,8 @@ from ling.domains.media.video import (
     extract_frames,
     guess_video_suffix,
 )
-from ling.ops.diagnostics import new_ref, record, scope
+from ling.ops.diagnostics import digest_ref, new_ref, record, scope
+from ling.ports.channel import MediaFetchError
 from ling.ports.config import allows_model_fallback
 from ling.ports.model import ChatMessageIn, ImagePart, ModelError, ModelErrorKind, VideoPart
 
@@ -174,8 +175,9 @@ class VideoRead:
 
 
 @contextmanager
-def _reading() -> Iterator[None]:
-    with scope(call_id=new_ref(), owner_only=True):
+def _reading(evidence: EvidenceView) -> Iterator[None]:
+    media_id = digest_ref(f"media\0{evidence.window_id}\0{evidence.evidence_id}")
+    with scope(call_id=new_ref(), media_id=media_id, owner_only=True):
         try:
             yield
         except MediaEvidenceError:
@@ -251,30 +253,44 @@ class MediaDescriber:
 
         return recheck
 
-    async def _download(self, evidence: EvidenceView, *, video: bool = False) -> tuple[bytes, str]:
+    async def _download(
+        self, evidence: EvidenceView, *, video: bool = False, queued: bool = False,
+    ) -> tuple[bytes, str]:
         kind = "视频" if video else "媒体"
         try:
             data, mime = await self._fetch(evidence.media_ref)
         except MediaRefError as exc:
             record("media", "download", "failed", stage="reference",
-                   code="media_ref_unavailable", retryable=False)
-            raise MediaRefPermanentError(f"媒体引用不可用: {exc}") from exc
+                   code="media_ref_unavailable", retryable=False, called=False)
+            raise MediaRefPermanentError("媒体引用不可用") from exc
         except Exception as exc:
-            record("media", "download", "failed", stage="fetch",
-                   code="download_timeout" if isinstance(exc, TimeoutError) else "download_error",
-                   retryable=True)
-            raise MediaDescribeError(f"{kind}下载失败: {type(exc).__name__}", source=SOURCE_OTHER) from exc
+            result = exc if isinstance(exc, MediaFetchError) else None
+            code = result.code if result else "download_timeout" if isinstance(exc, TimeoutError) else "download_error"
+            retryable = result is None or result.retriable
+            due = None
+            if queued and retryable:
+                due = await self._service.defer_download(evidence)
+                retryable = due is not None
+            record(
+                "media", "download", "failed", stage="reference" if result and not result.called else "fetch",
+                code=code, called=result.called if result else None, http_status=result.http_status if result else None,
+                retryable=retryable, next_retry_at=due.isoformat() if due else None,
+                attempt=evidence.download_failures + 1 if queued else None,
+            )
+            if result and not result.retriable:
+                raise MediaRefPermanentError(f"{kind}引用不可用 ({code})") from exc
+            raise MediaDescribeError(f"{kind}下载失败 ({code})", source=SOURCE_OTHER, retriable=retryable) from exc
         if not data:
             record("media", "download", "failed", stage="reference", code="empty_media", retryable=False)
             raise MediaRefPermanentError(f"{kind}内容为空")
         record("media", "download", "succeeded", stage="fetch")
         return data, mime
 
-    async def describe_one(self, evidence: EvidenceView) -> str:
-        with _reading():
-            return await self._describe_one(evidence)
+    async def describe_one(self, evidence: EvidenceView, *, queued: bool = False) -> str:
+        with _reading(evidence):
+            return await self._describe_one(evidence, queued=queued)
 
-    async def _describe_one(self, evidence: EvidenceView) -> str:
+    async def _describe_one(self, evidence: EvidenceView, *, queued: bool) -> str:
         """描述一条证据并写回。返回描述文本。
 
         失败一律抛 ``MediaDescribeError`` 且**不写库**——留空让它下次重试。
@@ -298,7 +314,7 @@ class MediaDescriber:
         if evidence.description is not None:
             return evidence.description
 
-        data, mime = await self._download(evidence)
+        data, mime = await self._download(evidence, queued=queued)
 
         # 职责**不按 kind 自动切换**：视频要由调用方显式指定 VIDEO_PROFILE
         # （见该常量的注释——"她想看才看"，逐条自动描述会白烧 token）。
@@ -330,14 +346,14 @@ class MediaDescriber:
         return view.description or ""
 
     async def describe_video(self, evidence: EvidenceView, *, mode: str = "frames") -> VideoRead:
-        with _reading():
+        with _reading(evidence):
             return await self._describe_video(evidence, mode=mode)
 
     async def preview_video(
         self, evidence: EvidenceView, *, before_call: AuthorizationCheck,
     ) -> VideoRead:
         """后台作业取得候选描述。由作业持有者在提交终态时决定是否写入。"""
-        with _reading():
+        with _reading(evidence):
             return await self._describe_video(evidence, mode="frames", before_call=before_call)
 
     async def _describe_video(
@@ -468,7 +484,7 @@ class MediaDescriber:
         引用每一轮都被重新捞出来重试（每 60 秒一次，永远停不下来）。
         终态必须写进库，队列才真的会停下来。
 
-        可重试的失败（网络抖动、模型超时）**不标终态**，照旧下一轮重试。
+        临时下载失败限次退避，模型超时保留待办。两者都不标成引用永久失效。
 
         ## 为什么模型侧 ``auth`` / ``missing_secret`` 不标终态、而且整轮中止
 
@@ -489,7 +505,7 @@ class MediaDescriber:
         )
         for evidence in pending:
             try:
-                await self.describe_one(evidence)
+                await self.describe_one(evidence, queued=True)
             except MediaDescribeError as exc:
                 outcome.failed += 1
                 outcome.last_error = str(exc)

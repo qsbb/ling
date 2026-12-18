@@ -374,7 +374,7 @@ async def test_describe_pending_counts_permanent_failures(logged_in: TestEnv) ->
     assert outcome.described == 0
 
 
-async def test_permanent_failure_leaves_the_queue_for_real(logged_in: TestEnv) -> None:  # noqa: ARG001
+async def test_permanent_failure_leaves_the_queue_for_real(monkeypatch) -> None:
     """**回归锁**：永久失败的引用必须真的离开待办队列，不是只多一个计数。
 
     这是 L-3 的核心。只把 `retriable` 设成 False 是没用的——那个标志原来
@@ -384,10 +384,13 @@ async def test_permanent_failure_leaves_the_queue_for_real(logged_in: TestEnv) -
     所以这条用例跑**两轮** `describe_pending`，断言第二轮不再碰那条引用
     （`fetch` 调用次数不再增长），而可重试的那条**仍然**留在队列里重试。
     """
+    from ling.domains.media import service
     from ling.domains.media.errors import MediaRefError
 
     await _make_evidence(ref="file:/etc/passwd")
     await _make_evidence(ref="obj/net-down.jpg")
+    now = service.utcnow()
+    monkeypatch.setattr(service, "utcnow", lambda: now)
     calls: list[str] = []
 
     async def fetch(ref: str) -> tuple[bytes, str]:
@@ -403,8 +406,11 @@ async def test_permanent_failure_leaves_the_queue_for_real(logged_in: TestEnv) -
         )
         first = await describer.describe_pending(window_id=WINDOW)
         assert first.permanent_failures == 1
-
+        assert not await svc.pending(window_id=WINDOW)
+        now += service.DOWNLOAD_RETRY_DELAYS[0]
         second = await describer.describe_pending(window_id=WINDOW)
+        assert second.failed == 1 and not await svc.pending(window_id=WINDOW)
+        now += service.DOWNLOAD_RETRY_DELAYS[1]
 
     assert second.permanent_failures == 0, "第二轮还在重试永久失败的引用（无限重试没修好）"
     assert calls.count("file:/etc/passwd") == 1, (
@@ -503,8 +509,8 @@ async def test_describe_pending_continues_after_failure(logged_in: TestEnv) -> N
     async with session_scope() as session:
         svc = MediaEvidenceService(session, actor_id=ACTOR)
         still = await svc.pending(window_id=WINDOW)
-        assert len(still) == 1, "失败那条应该还在队列里"
-        assert "bad" in still[0].media_ref
+        assert not still, "本次失败不应立即再次占用队列"
+        assert await svc.windows_with_pending() == []
 
 
 async def test_describe_pending_empty_queue(logged_in: TestEnv) -> None:  # noqa: ARG001
@@ -919,3 +925,167 @@ async def test_windows_with_pending_empty_when_all_permanently_failed(
             "全部永久失败的窗口仍在 windows_with_pending() 里——"
             "`describe_failed_at.is_(None)` 过滤被删了？"
         )
+
+
+def _onebot_download(handler):
+    import httpx
+    from connectors.onebot.connector import OneBotV11Connector
+    from connectors.onebot.settings import OneBotConfig
+
+    return OneBotV11Connector(
+        OneBotConfig(api_base="https://unit.invalid", self_id="10001", instance_id="fixture",
+                     media_max_bytes=1024),
+        http=httpx.AsyncClient(transport=httpx.MockTransport(handler)),
+    )
+
+
+@pytest.mark.parametrize(("source", "status", "expected", "called", "terminal"), [
+    ("only-file.jpg", None, "media_address_missing", False, True),
+    ("https://media.invalid/secret", None, "media_host_denied", False, True),
+    ("https://gchat.qpic.cn:8443/secret", None, "media_port_denied", False, True),
+    ("https://gchat.qpic.cn/secret", 200, "media_oversize", True, True),
+    ("https://gchat.qpic.cn/secret", 404, "media_http_error", True, True),
+    ("https://gchat.qpic.cn/secret", 403, "media_http_error", True, False),
+    ("https://gchat.qpic.cn/secret", 503, "media_http_error", True, False),
+    ("https://gchat.qpic.cn/secret", None, "download_timeout", True, False),
+])
+async def test_download_classification_reaches_queue_and_diagnostics(source, status, expected, called, terminal, caplog):
+    import httpx
+
+    caplog.set_level("INFO")
+    calls = []
+
+    async def handler(request):
+        calls.append(request.url)
+        if status is None:
+            raise httpx.ReadTimeout("secret")
+        return httpx.Response(status, content=b"x" * 2048)
+
+    connector = _onebot_download(handler)
+    evidence_id = await _make_evidence(ref=source)
+    router = _StubRouter()
+    async with session_scope() as db:
+        svc = MediaEvidenceService(db, actor_id=ACTOR)
+        reader = MediaDescriber(service=svc, fetch_media=connector.fetch_media, router=router, config_reader=_StubConfig())
+        first = await reader.describe_pending(window_id=WINDOW)
+    async with session_scope() as db:
+        svc = MediaEvidenceService(db, actor_id=ACTOR)
+        view = await svc.get(evidence_id, window_id=WINDOW)
+        assert view.description is None and (view.describe_failed_at is not None) == terminal
+        assert "secret" not in str(view.describe_failed_reason)
+        assert not await svc.pending(window_id=WINDOW) and not await svc.windows_with_pending()
+    assert first.failed == 1 and first.permanent_failures == int(terminal)
+    assert len(calls) == int(called) and not router.seen
+    row, = [r.diagnostic for r in caplog.records if getattr(r, "diagnostic", {}).get("action") == "download"]
+    assert row["code"] == expected and row["called"] is called
+    assert row["retryable"] is not terminal and ("next_retry_at" in row) is not terminal
+    assert row.get("http_status") == status
+    assert row["owner_only"] and row["media_id"] != evidence_id
+    assert "secret" not in str(row) and source not in str(row)
+
+
+async def test_first_five_failures_do_not_starve_sixth_and_only_due_items_retry(monkeypatch, caplog):
+    from datetime import timedelta
+
+    import httpx
+
+    from ling.domains.media import service
+
+    caplog.set_level("INFO")
+    ready = False
+    calls = []
+
+    async def handler(request):
+        calls.append(request.url.path)
+        if not ready and request.url.path != "/good":
+            return httpx.Response(503)
+        return httpx.Response(200, content=(await _fetch_ok(""))[0], headers={"content-type": "image/png"})
+
+    connector = _onebot_download(handler)
+    ids = [await _make_evidence(ref=f"https://gchat.qpic.cn/{path}") for path in (*range(5), "good")]
+    router = _StubRouter()
+    now = service.utcnow()
+    monkeypatch.setattr(service, "utcnow", lambda: now)
+
+    async def tick():
+        async with session_scope() as db:
+            svc = MediaEvidenceService(db, actor_id=ACTOR)
+            windows = await svc.windows_with_pending()
+            reader = MediaDescriber(service=svc, fetch_media=connector.fetch_media, router=router, config_reader=_StubConfig())
+            return windows, await reader.describe_pending(window_id=WINDOW)
+
+    windows, first = await tick()
+    assert windows == [WINDOW] and first.failed == 5 and not router.seen
+    windows, second = await tick()
+    assert windows == [WINDOW] and second.described == 1 and calls[-1] == "/good"
+    assert len(calls) == 6 and len(router.seen) == 1
+    ready = True
+    now += service.DOWNLOAD_RETRY_DELAYS[0] - timedelta(microseconds=1)
+    assert (await tick())[0] == [] and len(calls) == 6
+    now += timedelta(microseconds=1)
+    windows, third = await tick()
+    assert windows == [WINDOW] and third.described == 5 and len(calls) == 11
+    async with session_scope() as db:
+        svc = MediaEvidenceService(db, actor_id=ACTOR)
+        view = await svc.get(ids[0], window_id=WINDOW)
+        assert view.download_failures == 0 and view.download_retry_at is None and view.description
+    rows = [r.diagnostic for r in caplog.records if getattr(r, "diagnostic", {}).get("action") == "download"]
+    assert len({row["media_id"] for row in rows}) == 6
+    assert {row["media_id"] for row in rows[:5]} == {row["media_id"] for row in rows[-5:]}
+
+
+async def test_download_budget_pauses_only_automatic_retries(monkeypatch, caplog):
+    from datetime import timedelta
+
+    from ling.domains.media import service
+
+    caplog.set_level("INFO")
+    calls = []
+
+    async def failing(ref):
+        calls.append(ref)
+        raise TimeoutError
+
+    evidence_id = await _make_evidence()
+    now = service.utcnow()
+    monkeypatch.setattr(service, "utcnow", lambda: now)
+    for index, delay in enumerate((*service.DOWNLOAD_RETRY_DELAYS, None), start=1):
+        async with session_scope() as db:
+            svc = MediaEvidenceService(db, actor_id=ACTOR)
+            reader = MediaDescriber(service=svc, fetch_media=failing, router=_StubRouter(), config_reader=_StubConfig())
+            outcome = await reader.describe_pending(window_id=WINDOW)
+            view = await svc.get(evidence_id, window_id=WINDOW)
+            assert outcome.failed == 1 and view.download_failures == index
+            assert view.download_retry_at == (now + delay if delay else None)
+            assert view.describe_failed_at is None and not await svc.windows_with_pending()
+        now += delay or timedelta(days=1)
+    async with session_scope() as db:
+        svc = MediaEvidenceService(db, actor_id=ACTOR)
+        assert not await svc.pending(window_id=WINDOW) and not await svc.windows_with_pending()
+        reader = MediaDescriber(service=svc, fetch_media=_fetch_ok, router=_StubRouter(), config_reader=_StubConfig())
+        assert await reader.describe_one(await svc.get(evidence_id, window_id=WINDOW))
+        assert (await svc.get(evidence_id, window_id=WINDOW)).download_failures == 0
+    rows = [r.diagnostic for r in caplog.records if getattr(r, "diagnostic", {}).get("action") == "download"
+            and r.diagnostic["outcome"] == "failed"]
+    assert len(rows) == len(calls) == len(service.DOWNLOAD_RETRY_DELAYS) + 1
+    assert not rows[-1]["retryable"] and "next_retry_at" not in rows[-1]
+
+
+async def test_late_download_failure_cannot_overwrite_explicit_description():
+    from ling.domains.media.service import MediaEvidenceError
+
+    evidence_id = await _make_evidence()
+    async with session_scope() as background:
+        svc = MediaEvidenceService(background, actor_id=ACTOR)
+        pending, = await svc.pending(window_id=WINDOW)
+        async with session_scope() as explicit:
+            await MediaEvidenceService(explicit, actor_id=ACTOR).describe(
+                evidence_id, window_id=WINDOW, description="真实内容", description_origin=ORIGIN_HUMAN,
+            )
+        assert await svc.defer_download(pending) is None
+        with pytest.raises(MediaEvidenceError):
+            await svc.mark_describe_failed(evidence_id, window_id=WINDOW, reason="引用失败")
+    async with session_scope() as db:
+        view = await MediaEvidenceService(db, actor_id=ACTOR).get(evidence_id, window_id=WINDOW)
+        assert view.description == "真实内容" and view.describe_failed_at is None
+        assert view.download_failures == 0 and view.download_retry_at is None

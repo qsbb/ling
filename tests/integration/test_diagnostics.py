@@ -324,3 +324,33 @@ async def test_late_flush_does_not_reorder_history_or_merge_http_routes(logged_i
     assert [r["occurrences"] for r in grouped["items"]] == [2, 1]
     assert grouped["items"][0]["cursor"] == rows[0]["cursor"]
     assert "private body" not in str(rows)
+
+
+async def test_media_history_is_scoped_to_one_item_and_export_realiases_it(logged_in, caplog):
+    media = diag.digest_ref("window-a/item")
+    other = diag.digest_ref("window-b/item")
+    with caplog.at_level(logging.INFO):
+        async with archive_events("worker"):
+            for item, outcome in ((media, "failed"), (other, "failed"), (media, "succeeded")):
+                with diag.scope(fresh=True, owner_only=True, media_id=item, run_id=diag.new_ref()):
+                    diag.record("media", "download", outcome, code="download_error" if outcome == "failed" else "")
+    page = await _page(logged_in, media_id=media)
+    assert [row["outcome"] for row in page["items"]] == ["succeeded", "failed"]
+    assert {row["media_id"] for row in page["items"]} == {media}
+    group, = (await _page(logged_in, view="incidents", media_id=media))["items"]
+    assert group["download_recovered_at"] == page["items"][0]["timestamp"]
+    unrelated, = (await _page(logged_in, view="incidents", media_id=other))["items"]
+    assert "download_recovered_at" not in unrelated
+    with caplog.at_level(logging.INFO), diag.scope(fresh=True, owner_only=True, media_id=media):
+        async with archive_events("worker"):
+            diag.record("media", "download", "failed", code="download_timeout")
+    assert all("download_recovered_at" not in r for r in (
+        await _page(logged_in, view="incidents", media_id=media)
+    )["items"])
+    export = await logged_in.client.get(URL + "/export", params={"media_id": media})
+    assert export.status_code == 200 and media not in export.text and other not in export.text
+    assert len({row["media_id"] for row in export.json()["items"]}) == 1
+    async with session_scope() as session:
+        await IdentityService(session).create_user(username="media_ops", password="ops-password", role="admin")
+    await logged_in.client.post("/v1/auth/login", json={"username": "media_ops", "password": "ops-password"})
+    assert not (await _page(logged_in, media_id=media))["items"]
