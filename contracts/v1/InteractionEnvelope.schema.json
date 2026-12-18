@@ -436,6 +436,24 @@
       "title": "Parts",
       "type": "array"
     },
+    "platform_mention_refs": {
+      "anyOf": [
+        {
+          "items": {
+            "maxLength": 128,
+            "minLength": 1,
+            "type": "string"
+          },
+          "maxItems": 32,
+          "type": "array"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Platform Mention Refs"
+    },
     "platform_mentions_people": {
       "anyOf": [
         {
