@@ -1285,6 +1285,7 @@ class ConversationService:
         context_sources: Sequence[str] = (),
         reply_to_message_id: str | None = None,
         attachments_json: Sequence[dict[str, Any]] | None = None,
+        _reserved_id: str | None = None,
     ) -> MessageView:
         if reply_to_message_id is not None:
             target_exists = await self._session.scalar(
@@ -1298,7 +1299,7 @@ class ConversationService:
         attachments_payload = [dict(item) for item in attachments_json] if attachments_json else None
         seq = sequence if sequence is not None else await self.next_sequence(window_id)
         row = Message(
-            id=new_id("msg"),
+            id=_reserved_id or new_id("msg"),
             window_id=window_id,
             turn_id=turn_id,
             role=role,
@@ -2379,6 +2380,7 @@ class ConversationService:
         window_id: str,
         turn_id: str,
         attempt: int,
+        message_id: str,
         part: str,
         origin: Origin,
         model_label: str | None,
@@ -2404,11 +2406,13 @@ class ConversationService:
             view = await self.add_message(
                 window_id, role="actor", text=part, turn_id=turn_id,
                 state=TurnState.completed, origin=origin, model_label=model_label,
-                attempt=attempt, context_sources=context_sources,
+                attempt=attempt, context_sources=context_sources, _reserved_id=message_id,
             )
             row = await self._session.get(Message, view.message_id)
             assert row is not None
             row.delivery_confirmed_at = utcnow()
+        elif row.id != message_id:
+            return None
         elif row.recalled_at is None and row.memory_hidden_at is None:
             row.text = f"{row.text}\n{part}"
         await self._session.flush()

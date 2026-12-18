@@ -818,6 +818,9 @@ class StagedReply:
     origin: Origin
     context_sources: tuple[str, ...]
     chose_voice: bool
+    # Every delivery part can name its eventual local message before it
+    # exists. Only a successful receipt promotes the confirmed part.
+    message_id: str = field(default_factory=lambda: new_id("msg"), init=False)
 
 
 def _visible_prose(pending: str) -> tuple[str, str]:
@@ -3279,7 +3282,7 @@ class TurnCoordinator:
     ) -> None:
         """Promote exactly the text the platform confirmed, never the rest of the draft."""
         message = await conversation.append_confirmed_focus_part(
-            window_id=window_id, turn_id=turn_id, attempt=draft.attempt,
+            window_id=window_id, turn_id=turn_id, attempt=draft.attempt, message_id=draft.message_id,
             part=part, origin=draft.origin, model_label=draft.model_label,
             context_sources=draft.context_sources,
         )

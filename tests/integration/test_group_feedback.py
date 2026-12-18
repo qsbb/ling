@@ -6,7 +6,7 @@ import pytest
 from sqlalchemy import select
 
 from ling.infra.db import session_scope
-from ling.infra.models import DeliveryReceiptRow, Message, PromptSnapshot, utcnow
+from ling.infra.models import DeliveryReceiptRow, Message, Operation, PromptSnapshot, utcnow
 from tests.integration.test_group_participation_acceptance import (
     GROUP,
     OTHER_SENDER,
@@ -141,7 +141,10 @@ async def test_order(room, late):
 
 @pytest.mark.parametrize(
     "change",
-    ["hidden", "recalled", "unconfirmed", "different_account", "stale_attempt", "source_retracted"],
+    [
+        "hidden", "recalled", "unconfirmed", "different_account", "stale_attempt",
+        "source_retracted", "missing_account", "missing_receipt", "changed_text",
+    ],
 )
 async def test_fragment_needs_current_delivered_source(room, change):
     from ling.infra.models import Window
@@ -156,6 +159,15 @@ async def test_fragment_needs_current_delivered_source(room, change):
         assert SAY in view.prompt()
         if change == "source_retracted":
             source.retracted_at = source.created_at
+        elif change == "missing_account":
+            op = await db.scalar(select(Operation).where(Operation.kind == "delivery"))
+            assert op.payload["onebot_account"]
+            op.payload = {key: value for key, value in op.payload.items() if key != "onebot_account"}
+        elif change == "missing_receipt":
+            receipt = await db.scalar(select(DeliveryReceiptRow).where(DeliveryReceiptRow.state == "delivered"))
+            await db.delete(receipt)
+        elif change == "changed_text":
+            last.text += "这句从未发送。"
         elif change == "hidden":
             last.memory_hidden_at = last.created_at
         elif change == "recalled":

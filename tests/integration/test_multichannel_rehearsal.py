@@ -9,8 +9,10 @@ from sqlalchemy import select
 
 from ling import worker
 from ling.infra.db import session_scope
-from ling.infra.models import CommitmentRow, Message, Operation, Turn, Window
+from ling.infra.models import CommitmentRow, DeliveryReceiptRow, Message, Operation, Turn, Window
+from ling.infra.onebot_identity import account_digest
 from ling.models.router import StreamOutcome
+from ling.ports.channel import delivery_text_digest
 from ling.ports.model import ModelChunk
 from tests.integration import test_onebot_loop as ob
 from tests.integration import test_qqbot_loop as qq
@@ -84,6 +86,9 @@ async def test_multichannel_rehearsal(logged_in, monkeypatch, outcome, check_nex
     env = logged_in
     peer = Peer()
     connector = ob._install(env, peer)
+    # The webhook uses the default managed instance, distinct from its
+    # connector namespace. The worker normally receives this key at startup.
+    monkeypatch.setattr(connector, "_ling_instance_key", ("onebot", "default"), raising=False)
     await ob._bind(env)
     _, qq_peer = qq._install(env)
     await qq._bind(env)
@@ -159,7 +164,7 @@ async def test_multichannel_rehearsal(logged_in, monkeypatch, outcome, check_nex
     monkeypatch.setattr(worker, "get_settings", lambda: settings)
 
     async def local_connector(window):
-        assert window.id in set(windows.values()) and window.trusted_instance_key
+        assert window.id in set(windows.values()) and window.trusted_instance_key == connector._ling_instance_key
         return connector
 
     monkeypatch.setattr(worker, "_connector_for_window", local_connector)
@@ -218,12 +223,28 @@ async def test_multichannel_rehearsal(logged_in, monkeypatch, outcome, check_nex
         assert actor_turn is not None and actor_turn.window_id == windows[A]
         if outcome == "sent":
             assert first_a.handled_as == "replied" and second_a.handled_as != "replied"
-            assert await s.scalar(select(Operation.id).where(
-                Operation.subject_id == first_a.sender_subject_id,
-                Operation.payload["source"].as_string() == "attention.tick",
-            ))
         else:
             assert first_a.handled_as != "replied"
+        retained = await s.scalar(select(Message).where(Message.turn_id == actor_turn.id, Message.role == "actor"))
+        if outcome in {"sent", "after_acceptance"}:
+            assert retained and retained.text.strip() == GROUP_REPLY and retained.delivery_confirmed_at
+            operation, receipt = (await s.execute(select(Operation, DeliveryReceiptRow).join(
+                DeliveryReceiptRow, DeliveryReceiptRow.operation_id == Operation.id,
+            ).where(
+                Operation.subject_id == first_a.sender_subject_id,
+                Operation.payload["source"].as_string() == "attention.tick",
+                Operation.payload["group_turn_id"].as_string() == actor_turn.id,
+                DeliveryReceiptRow.state.in_(("sent", "delivered")),
+            ))).one()
+            assert operation.state == "succeeded" and receipt.channel == "onebot"
+            data = operation.payload
+            assert data["reply_message_id"] == retained.id and data["reply_attempt"] == actor_turn.attempt
+            assert data["attention_source_id"] == first_a.id and data["reply_plan"] == f"focus_{first_a.id}"
+            assert data["part_ordinal"] == 1 and data["parts_total"] == (2 if outcome == "after_acceptance" else 1)
+            assert data["text_digest"] == delivery_text_digest(GROUP_REPLY)
+            assert data["target_instance_id"] == "default" and data["onebot_account"] == account_digest("10001")
+        else:
+            assert retained is None
         assert (first_a.retracted_at is not None) == (outcome in {"source_recalled", "after_acceptance"})
     after_focus = False
 
@@ -241,6 +262,7 @@ async def test_multichannel_rehearsal(logged_in, monkeypatch, outcome, check_nex
         if outcome == "sent":
             assert all(GROUP_REPLY in view for view in (messages.text, later_model, later_snapshot))
         elif outcome == "after_acceptance":
+            assert GROUP_NOTE not in later_model and GROUP_NOTE not in later_snapshot
             if NEVER_SENT_PART in all_views:
                 raise GhostDraftLeaked("unacknowledged OneBot remainder entered history or next prompt")
             assert all(GROUP_REPLY in view for view in (messages.text, later_model, later_snapshot))

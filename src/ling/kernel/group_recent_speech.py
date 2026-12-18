@@ -19,15 +19,22 @@ from ling.domains.conversation.service import (
     delivered_reply,
     visible_to_model,
 )
+from ling.infra.memory_privacy import open_purge_exists
 from ling.infra.models import (
     DeliveryReceiptRow,
+    IdempotencyKey,
+    MemoryPurgeTombstone,
     MemorySourceForgetMarker,
     Message,
     OneBotRecoveryReceiver,
     Operation,
+    SessionPolicyRow,
+    Subject,
+    Turn,
     Window,
 )
 from ling.infra.onebot_identity import account_digest
+from ling.infra.platform_messages import ONEBOT_VIEW_SOURCE_SCOPE
 from ling.kernel.onebot_group_pilot import current_worker_source, spellings
 from ling.ports.channel import delivery_text_digest
 from ling.settings.connector_overrides import ConnectorConfigError, resolve_field_values
@@ -94,8 +101,64 @@ def _receipts():
     )
 
 
+async def _attention_source(
+    db: AsyncSession, window: Window, row: Message, account: str, operations: Collection[Operation],
+) -> bool:
+    """A poll creates a fresh turn. Bind each part to the actual input in its earlier turn."""
+    first = next(iter(operations))
+    source_id = first.payload.get("attention_source_id")
+    if not isinstance(source_id, str) or not source_id or not first.subject_id:
+        return False
+    # Read only the source's identity and status, never the text of a withdrawn input.
+    source = (await db.execute(select(
+        Turn.client_turn_id, IdempotencyKey.result_ref, Message.retracted_at,
+    ).select_from(Message).join(
+        Turn, Turn.window_id == Message.window_id,
+    ).join(
+        IdempotencyKey, IdempotencyKey.key == Message.id,
+    ).join(Subject, Subject.id == Message.sender_subject_id).outerjoin(
+        SessionPolicyRow, SessionPolicyRow.subject_id == Subject.id,
+    ).where(
+        Turn.id == row.turn_id, Turn.attempt == row.attempt,
+        Message.id == source_id, Message.window_id == window.id, Message.role == "user",
+        Message.sequence < row.sequence, Message.sender_subject_id == first.subject_id,
+        Message.state == "completed", Message.recalled_at.is_(None), visible_to_model(),
+        IdempotencyKey.scope == ONEBOT_VIEW_SOURCE_SCOPE,
+        Subject.merged_into.is_(None), SessionPolicyRow.mode.is_distinct_from("sealed"),
+        ~open_purge_exists(Message.sender_subject_id),
+        ~select(MemorySourceForgetMarker.message_id).where(
+            MemorySourceForgetMarker.message_id == Message.id,
+        ).exists(),
+        ~select(MemoryPurgeTombstone.id).where(
+            MemoryPurgeTombstone.subject_id == Message.sender_subject_id,
+            MemoryPurgeTombstone.requested_at >= Message.created_at,
+        ).exists(),
+    ))).one_or_none()
+    if not source or not source.result_ref or account_digest(source.result_ref.split(":", 1)[0]) != account:
+        return False
+    focused = source.client_turn_id == f"focus_{source_id}"
+    if not focused and not source.client_turn_id.startswith("attn_"):
+        return False
+    # The platform can accept a focused part during a withdrawal. Only the
+    # independent, already dispatched part survives. visible_to_model on the
+    # reply still rules out any actual dependency on the withdrawn original.
+    if source.retracted_at and (
+        not focused or any(op.created_at >= source.retracted_at for op in operations)
+    ):
+        return False
+    expected_plan = source.client_turn_id if focused else f"plan_{row.turn_id}"
+    return all(
+        op.subject_id == first.subject_id and op.payload.get("source") == "attention.tick"
+        and op.payload.get("attention_source_id") == source_id
+        and op.payload.get("group_turn_id") == row.turn_id
+        and op.payload.get("reply_plan") == expected_plan
+        for op in operations
+    ) and await current_worker_source(db, window, source_id)
+
+
 async def _parts(
-    db: AsyncSession, window: Window, row: Message, account: str, anchor_at: datetime, *, quote: str | None,
+    db: AsyncSession, window: Window, row: Message, account: str, anchor_at: datetime, *,
+    quote: str | None, has_inputs: bool,
 ) -> tuple[str, tuple[str, ...], datetime] | None:
     rows = (await db.execute(select(Operation, DeliveryReceiptRow).where(
         *_operations(window, account), *_receipts(),
@@ -103,7 +166,8 @@ async def _parts(
         Operation.payload["reply_attempt"].as_string() == str(row.attempt),
         (Operation.payload["reply_plan"].as_string() == f"plan_{row.turn_id}")
         | (Operation.payload["group_turn_id"].as_string() == row.turn_id),
-    ).order_by(DeliveryReceiptRow.observed_at, DeliveryReceiptRow.id).limit(64))).all()
+    ).order_by(DeliveryReceiptRow.observed_at, DeliveryReceiptRow.id).limit(64)
+        .execution_options(populate_existing=True))).all()
     by_ordinal: dict[int, tuple[Operation, DeliveryReceiptRow]] = {}
     identifiers: dict[str, set[str]] = {}
     for operation, receipt in rows:
@@ -123,6 +187,10 @@ async def _parts(
             continue
         by_ordinal[ordinal] = (operation, receipt)
     if not by_ordinal or set(by_ordinal) != set(range(1, len(by_ordinal) + 1)):
+        return None
+    operations = [op for op, _ in by_ordinal.values()]
+    polled = any(op.payload.get("source") == "attention.tick" for op in operations)
+    if (not has_inputs or polled) and not await _attention_source(db, window, row, account, operations):
         return None
     first = by_ordinal[1][0].payload
     budget, size = first.get("group_max_parts"), first.get("group_part_max_chars")
@@ -163,6 +231,17 @@ async def _parts(
     else:
         text = "\n".join(part.strip() for part, _ in before)
     return text, tuple(dict.fromkeys(platform_ids)), max(row.delivery_confirmed_at, *(stamp for _, stamp in before))
+
+
+async def verified_feedback_speech(
+    db: AsyncSession, window: Window, row: Message, *, now: datetime, has_inputs: bool,
+) -> bool:
+    """The text-only choice prompt needs the same receipts as the native screen."""
+    account = await _current_account(db, window)
+    if not account:
+        return False
+    parts = await _parts(db, window, row, account, now, quote=None, has_inputs=has_inputs)
+    return parts is not None and parts[0] == row.text
 
 
 async def _unique_platform_id(db: AsyncSession, window: Window, account: str, platform_id: str) -> bool:
@@ -218,8 +297,6 @@ async def _read_group_speech(
         ).where(
             Message.window_id == window.id, Message.turn_id == row.turn_id, Message.role == "user",
         ))).all())
-        if not sources:
-            continue
         accessible = True
         for mid, withdrawn, recalled, forgotten, recovery, marker in sources:
             if (
@@ -230,7 +307,7 @@ async def _read_group_speech(
                 break
         if not accessible:
             continue
-        payload = await _parts(db, window, row, account, anchor_at, quote=quote)
+        payload = await _parts(db, window, row, account, anchor_at, quote=quote, has_inputs=bool(sources))
         if payload is None:
             continue
         text, raw_ids, confirmed_at = payload

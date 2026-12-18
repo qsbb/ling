@@ -16,6 +16,7 @@ from ling.domains.attention.participation import GroupBinding, group_binding, so
 from ling.domains.attention.service import FOCUS_TTL_MINUTES
 from ling.domains.conversation.service import delivered_reply, visible_to_model
 from ling.infra.models import Message, Window, utcnow
+from ling.kernel.group_recent_speech import verified_feedback_speech
 from ling.kernel.onebot_group_pilot import current_worker_source
 
 
@@ -90,6 +91,10 @@ async def fragments(
                 .order_by(Message.id)
             )
         )
+        if window.channel == "onebot" and not await verified_feedback_speech(
+            session, window, row, now=now, has_inputs=bool(inputs),
+        ):
+            continue
         related = tuple(dict.fromkeys((row.id, *refs, *inputs)))
         proof = await source_proof(
             session,

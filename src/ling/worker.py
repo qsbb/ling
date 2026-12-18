@@ -3617,7 +3617,10 @@ async def _reply_in_group_window(  # noqa: ANN001
             reply_message_id = message.get("message_id")
             draft = data.get("staged_reply")
             if isinstance(draft, StagedReply):
+                if draft.attempt != reply_attempt:
+                    return False, "群回复轮次已变化"
                 staged_reply = draft
+                reply_message_id = draft.message_id
                 reply_text = draft.text
             expression = data.get("expression") or expression
             actions, reply_target = read_light_interactions(data)
@@ -3989,6 +3992,8 @@ async def _reply_in_group_window(  # noqa: ANN001
                     "parts_total": len(parts),
                     "source": "attention.tick",
                     "group_turn_id": turn.id,
+                    **({"group_max_parts": budget, "group_part_max_chars": limit, "group_paragraphs": True}
+                       if is_group and speech is None else {}),
                     **({"reply_message_id": reply_message_id, "reply_attempt": reply_attempt} if reply_message_id else {}),
                     "attention_source_id": getattr(result, "target_message_id", None),
                 },
