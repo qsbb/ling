@@ -6,12 +6,13 @@ import hashlib
 import json
 import math
 import re
+from base64 import urlsafe_b64encode
 from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from typing import Literal
 
-from ling.infra.agenda_source_refs import authored_reference_token
+from ling.infra.agenda_source_refs import MODULE_REFERENCE_PREFIX, authored_reference_token
 
 Mode = Literal["outline", "refine", "replan", "contact", "solitude", "activity", "phone", "work"]
 MODES = ("outline", "refine", "replan", "contact", "solitude", "activity", "phone", "work")
@@ -183,6 +184,7 @@ class ObservationSource:
     audiences: frozenset[Audience] = frozenset({"actor"})
     change_tracked: bool = True
     resolve: Resolver | None = None
+    track_plan_inputs: bool = False
 
 
 @dataclass(frozen=True)
@@ -190,6 +192,23 @@ class ObservedFact:
     alias: str
     source: str
     fact: OfferedFact
+    plan_reference: str | None = None
+
+    def plan_link(self, request: ObserveRequest) -> str:
+        """Keep scope and stable identifiers only. Never persist the prompt or target hint."""
+        f = self.fact
+        context = [
+            self.source, f.key, request.mode, request.timezone,
+            request.scope_start.isoformat(), request.scope_end.isoformat(), request.strict_time,
+            f.sampled_at.isoformat() if f.sampled_at and not f.volatile else None,
+        ]
+        code = urlsafe_b64encode(json.dumps(context, separators=(",", ":")).encode()).decode().rstrip("=")
+        fingerprint = self.binding()
+        if f.volatile:
+            # A fresh reading of a moving gauge is not a withdrawal of the gauge.
+            access = [self.source, f.actor_id, f.key, f.original_ref, f.visibility, f.subject_id, f.status]
+            fingerprint = hashlib.sha256(json.dumps(access).encode()).hexdigest()
+        return f"{MODULE_REFERENCE_PREFIX}{code}:{fingerprint}"
 
     def binding(self) -> str:
         # No role prose, account, or timestamp-only resampling is reconstructed from this hash.
@@ -222,10 +241,15 @@ class Observation:
         return [item.fact.model_value(item.alias) for item in self.facts]
 
     def authored_references(self, aliases: frozenset[str] | None = None) -> tuple[str, ...]:
-        return tuple(
-            authored_reference(item.fact) for item in self.facts
-            if item.source == "authored" and (aliases is None or item.alias in aliases)
-        )
+        refs = []
+        for item in self.facts:
+            if aliases is not None and item.alias not in aliases:
+                continue
+            if item.source == "authored":
+                refs.append(authored_reference(item.fact))
+            elif item.plan_reference:
+                refs.append(item.plan_reference)
+        return tuple(refs)
 
     def trim_one(self) -> Observation:
         """Remove the lowest-priority optional fact, keeping surviving aliases."""
@@ -317,6 +341,14 @@ class ObservationRegistry:
                 available.add(source.identity)
         return possible, frozenset(available), frozenset(failed)
 
+    async def plan_links(self, request: ObserveRequest, keys: dict[str, frozenset[str]]) -> set[str]:
+        """Resolve each source once per original scope, independently of today's display budget."""
+        possible, _, _ = await self._collect(request, keys)
+        return {
+            ObservedFact("", source, item).plan_link(request) for source, item in possible
+            if self._sources[source].track_plan_inputs and item.status != "read_failed"
+        }
+
     async def check_bindings(self, request: ObserveRequest, expected: dict[tuple[str, str], str]) -> bool | None:
         if not expected:
             return True
@@ -331,10 +363,10 @@ class ObservationRegistry:
             for source, fact in possible if fact.status != "read_failed"
         }
         uncertain = False
-        for key, digest in expected.items():
-            if key[0] in failed:
+        for identity, digest in expected.items():
+            if identity[0] in failed:
                 uncertain = True
-            elif current.get(key) != digest:
+            elif current.get(identity) != digest:
                 return False
         return None if uncertain else True
 
@@ -369,7 +401,11 @@ class ObservationRegistry:
             alias = f"f{len(chosen) + 1}"
             proposed = [x.fact.model_value(x.alias) for x in chosen] + [item.model_value(alias)]
             if estimate_fact_tokens(proposed) <= request.budget:
-                chosen.append(ObservedFact(alias, source, item))
+                selected = ObservedFact(alias, source, item)
+                if (self._sources[source].track_plan_inputs and request.audience == "actor"
+                        and request.mode in {"outline", "refine", "replan"} and item.status != "read_failed"):
+                    selected = replace(selected, plan_reference=selected.plan_link(request))
+                chosen.append(selected)
             else:
                 missed_sources.add(source)
                 required_omitted |= item.required

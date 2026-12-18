@@ -159,7 +159,9 @@ def _parse(raw, targets, aliases, start, end):
     return payload["decision"], edits
 
 
-async def _targets(session, actor_id, plan_id, now, end):
+async def _targets(
+    session: AsyncSession, actor_id: str, plan_id: str, now: datetime, end: datetime,
+) -> dict[str, _Visible]:
     segments = (
         await session.scalars(
             select(ScheduleSegmentRow).where(
@@ -186,7 +188,20 @@ async def _targets(session, actor_id, plan_id, now, end):
         )
     ).all()
     revoked = await stale_schedule_observations(session, actor_id=actor_id, now=now, rows=segments)
-    current = await current_authored_references(session, actor_id, now) if contacts else frozenset()
+    materials = {}
+    required: set[str] = set()
+    for contact in contacts:
+        # The reason is actor-private and never copied into a recipient prompt.
+        try:
+            packed = json.loads(contact.reason)
+        except ValueError:
+            packed = None
+        motive = packed.get("motive", "") if isinstance(packed, dict) else ""
+        raw_refs = packed.get("facts", []) if isinstance(packed, dict) else None
+        links = authored_inputs(raw_refs) if isinstance(raw_refs, list) else None
+        materials[contact.id] = (motive, links)
+        required.update(links or ())
+    current = await current_authored_references(session, actor_id, now, required)
     out = {}
     for i, row in enumerate(segments, 1):
         lo, hi = _aware(row.start_at), _aware(row.end_at)
@@ -194,22 +209,18 @@ async def _targets(session, actor_id, plan_id, now, end):
             row.id, row.kind, row.title[:75] if row.id not in revoked else "原安排的依据已撤回", lo, hi,
             bool(lo > now and scope_movable(row)), plan_id, row.id not in revoked,
         )
-    for i, row in enumerate(contacts, 1):
-        lo, hi = _aware(row.not_before), _aware(row.expires_at)
-        place = (row.source_event_id or "").removeprefix(_STATE_REF)
-        # The reason is actor-private and never copied into a recipient prompt.
-        try:
-            packed = json.loads(row.reason)
-        except ValueError:
-            packed = None
-        motive = packed.get("motive", "") if isinstance(packed, dict) else ""
-        raw_refs = packed.get("facts", []) if isinstance(packed, dict) else []
-        allowed = isinstance(raw_refs, list) and authored_inputs(raw_refs) <= current
+    for i, contact in enumerate(contacts, 1):
+        if contact.not_before is None:
+            continue
+        lo, hi = _aware(contact.not_before), _aware(contact.expires_at)
+        place = (contact.source_event_id or "").removeprefix(_STATE_REF)
+        motive, links = materials[contact.id]
+        allowed = links is not None and links <= current
         label = (motive[:75] if isinstance(motive, str) and motive else "考虑一次私聊") if allowed else "原联系的依据已撤回"
         out[f"c{i}"] = _Visible(
-            row.id, "contact", label, lo, hi,
-            bool(row.state in {"candidate", "bound_candidate"} and row.delivery_operation_id is None
-                 and row.delivery_state is None and hi > now),
+            contact.id, "contact", label, lo, hi,
+            bool(contact.state in {"candidate", "bound_candidate"} and contact.delivery_operation_id is None
+                 and contact.delivery_state is None and hi > now),
             place, allowed,
         )
     return out
@@ -404,6 +415,8 @@ async def replan_on_observation_change(
     checkpoint = await session.get(
         AgendaObservationCheckpointRow, key, with_for_update=True, populate_existing=True,
     )
+    if checkpoint is None:
+        return "stale"
     if checkpoint.stamp == facts.stamp or (checkpoint.lease_until and _aware(checkpoint.lease_until) > now):
         return "unchanged" if checkpoint.stamp == facts.stamp else "busy"
     if not await claim_replan_budget_lane(session, actor_id=actor_id, plan_day=day):

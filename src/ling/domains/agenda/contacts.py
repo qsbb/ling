@@ -221,7 +221,7 @@ async def edit_planned_window(
         await db.delete(binding)
     row.draft_text = None
     row.output_modality = "text"
-    if start is None:
+    if start is None or end is None:
         row.state = "rejected"
         row.rejected_reason = "联系计划已取消"
     else:

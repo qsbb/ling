@@ -1543,8 +1543,8 @@ async def _commit_replan(
     days = sorted({day for day, _start, _end in pieces})
     rows = await _lock_plans(session, actor_id=actor_id, days=days)
     expected = dict(verdict.base_revisions)
-    for day, row in rows.items():
-        if day in expected and expected[day] != int(row.revision):
+    for day, locked in rows.items():
+        if day in expected and expected[day] != int(locked.revision):
             raise StaleRevisionError(expected[day])
 
     # 逐日切片：段从不跨午夜，所以一段必须整段落在某一格内。

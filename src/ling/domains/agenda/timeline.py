@@ -2900,7 +2900,7 @@ async def day_behavior_call_totals(
 
 async def reserve_behavior_call(
     session: AsyncSession, **kwargs: object
-) -> object | None:
+) -> _Reservation | None:
     """预约一次行为模型调用（预算闸 + 租约）；拿不到返回 ``None``。
 
     公开别名：阶段 3 的重排与大纲/细化共用同一张 ``behavior_model_calls``，
@@ -3042,7 +3042,7 @@ def build_outline_prompt(
             '"place_id":null,"intention_id":null}],"intention_proposals":[]}，不带解释或 Markdown。'
             '没有意向可省略 intention_proposals。有 calendar_target 可以提交空段，其余至少一段。'
         )
-        snapshot = {
+        snapshot: dict[str, object] = {
             "plan_day": plan_day.isoformat(),
             "timezone": timezone,
             "now_utc": now.astimezone(UTC).isoformat(),
@@ -5599,7 +5599,7 @@ async def refine_work(
                     }[observed.choice],
                 )
             parent_id = target.parent.segment_id
-            raw_children = [{"layer": target.child_layer, **child} for child in observed.segments]
+            raw_children: list[object] = [{"layer": target.child_layer, **child} for child in observed.segments]
         else:
             parent_id, raw_children = parse_refine_output(raw)
         if parent_id != target.parent.segment_id:

@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING
 from sqlalchemy import or_, select
 
 from ling.domains.activity_sources import source_current
-from ling.domains.agenda.observation import ObserveRequest, OfferedFact
+from ling.domains.agenda.observation import ObservationSource, ObserveRequest, OfferedFact
 from ling.domains.agenda.observation_sources import guarded_source, register_agenda_source
 from ling.domains.evidence import EvidenceKind, parse_completion_evidence
 from ling.domains.memory.self_timeline import SelfTimelineService
@@ -39,7 +39,7 @@ def _clip(value: object, limit: int) -> str:
     return value.strip()[:limit] if isinstance(value, str) else ""
 
 
-def _sources(db: AsyncSession, settings: Settings | None):
+def _sources(db: AsyncSession, settings: Settings | None) -> dict[str, ObservationSource]:
     async def body(q: ObserveRequest) -> Iterable[OfferedFact]:
         row = await db.get(PresenceState, q.actor_id, populate_existing=True)
         if row is None:
@@ -235,5 +235,10 @@ def install_default_agenda_sources() -> None:
     if _installed:
         return
     for identity in ("presence", "affect", "self_assessment", "goals", "actual", "action_receipt"):
-        register_agenda_source(identity, lambda db, settings, k=identity: _sources(db, settings)[k])
+        def factory(db: AsyncSession, settings: Settings | None, key: str = identity) -> ObservationSource:
+            return _sources(db, settings)[key]
+
+        # These live projections use domain-specific checks. Resolving them as
+        # plan dependencies can read the very plan being validated.
+        register_agenda_source(identity, factory, track_plan_inputs=False)
     _installed = True

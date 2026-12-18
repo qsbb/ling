@@ -595,19 +595,9 @@ def _private_timeline_ids(rows: Sequence[ScheduleSegmentRow]) -> set[str]:
 async def _revoked_agenda_segments(
     session: AsyncSession, rows: Sequence[ScheduleSegmentRow], *, actor_id: str, now: datetime,
 ) -> set[str]:
-    references = {
-        row.id: {r for r in row.source_event_ids or () if isinstance(r, str) and r.startswith("agenda_fact:authored:")}
-        for row in rows
-    }
-    if not any(references.values()):
-        return set()
-    from ling.infra.agenda_source_refs import current_authored_references
+    from ling.infra.agenda_source_refs import stale_schedule_observations
 
-    current = set(await current_authored_references(session, actor_id=actor_id, now=now))
-    hidden = {key for key, refs in references.items() if refs - current}
-    for _ in range(2):
-        hidden.update(row.id for row in rows if row.parent_id in hidden)
-    return hidden
+    return set(await stale_schedule_observations(session, actor_id=actor_id, rows=rows, now=now))
 
 
 async def _load_facts(

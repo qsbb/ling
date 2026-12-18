@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 from base64 import urlsafe_b64decode, urlsafe_b64encode
 from collections.abc import Awaitable, Callable, Iterable
+from dataclasses import replace
 from datetime import datetime, timedelta
 from hashlib import sha256
 from typing import TYPE_CHECKING
@@ -23,7 +24,12 @@ from ling.domains.agenda.observation import (
     OfferedFact,
     Resolver,
 )
-from ling.infra.agenda_source_refs import ACTOR_FACT_LIMIT, authored_version
+from ling.infra.agenda_source_refs import (
+    ACTOR_FACT_LIMIT,
+    MODULE_REFERENCE_PREFIX,
+    authored_version,
+    install_plan_resolver,
+)
 from ling.infra.models import (
     AgendaObservationControlRow,
     AgendaObservationItemRow,
@@ -45,11 +51,63 @@ async def lock_agenda_observation(db: AsyncSession, actor_id: str) -> None:
     await db.execute(select(func.pg_advisory_xact_lock(token)))
 
 
-def register_agenda_source(identity: str, factory: ExtraSource) -> None:
+def register_agenda_source(identity: str, factory: ExtraSource, *, track_plan_inputs: bool = True) -> None:
     """Explicit module registration. Loading arbitrary adapters from state/config is not allowed."""
     if not identity or identity in _extra_sources:
         raise ValueError("agenda source already registered")
-    _extra_sources[identity] = factory
+
+    def registered(db: AsyncSession, settings: Settings | None) -> ObservationSource:
+        return replace(factory(db, settings), track_plan_inputs=track_plan_inputs)
+
+    _extra_sources[identity] = registered
+    install_plan_resolver(_current_plan_links)
+
+
+async def _current_plan_links(
+    db: AsyncSession, actor: str, now: datetime, refs: frozenset[str],
+) -> frozenset[str]:
+    """Only a still-registered, accessible original can authorize a retained plan."""
+    from ling.config import get_settings
+
+    settings = get_settings()
+    if not settings.agenda_observation_enabled:
+        return frozenset()
+    groups: dict[ObserveRequest, dict[str, set[str]]] = {}
+    for ref in refs:
+        try:
+            code, digest = ref.removeprefix(MODULE_REFERENCE_PREFIX).split(":")
+            if len(code) > 4096 or len(digest) != 64:
+                continue
+            source, key, mode, tz, start, end, strict, sample = json.loads(
+                urlsafe_b64decode(code + "=" * (-len(code) % 4)),
+            )
+            if (mode not in {"outline", "refine", "replan"} or type(strict) is not bool
+                    or not all(isinstance(x, str) and x for x in (source, key, tz, start, end))):
+                continue
+            request = ObserveRequest(
+                actor_id=actor, mode=mode, now=now, timezone=tz, strict_time=strict,
+                scope_start=datetime.fromisoformat(start), scope_end=datetime.fromisoformat(end),
+                binding_time=datetime.fromisoformat(sample) if sample else None,
+            )
+            groups.setdefault(request, {}).setdefault(source, set()).add(key)
+        except (TypeError, ValueError, UnicodeError):
+            continue
+    current: set[str] = set()
+    for request, names in groups.items():
+        registry = ObservationRegistry()
+        for name in names:
+            factory = _extra_sources.get(name)
+            if factory is None:
+                continue
+            try:
+                source_adapter = factory(db, settings)
+                if source_adapter.identity == name:
+                    registry.register(source_adapter)
+            except Exception:
+                # A missing adapter cannot authorize a derivative from an older installation.
+                continue
+        current.update(await registry.plan_links(request, {name: frozenset(keys) for name, keys in names.items()}))
+    return refs.intersection(current)
 
 
 async def autonomous_life_paused(db: AsyncSession, actor_id: str) -> bool:
@@ -83,7 +141,8 @@ def guarded_source(
     read: Callable[[ObserveRequest], Awaitable[Iterable[OfferedFact]]],
     *,
     resolve: Resolver | None = None,
-    **opts: object,
+    audiences: frozenset[Audience] = frozenset({"actor"}),
+    change_tracked: bool = True,
 ) -> ObservationSource:
     async def safe_read(request: ObserveRequest) -> Iterable[OfferedFact]:
         # A failed optional database projection cannot abort the surrounding plan transaction.
@@ -95,8 +154,9 @@ def guarded_source(
         async with db.begin_nested():
             return tuple(await resolve(request, keys))
 
-    return ObservationSource(  # type: ignore[arg-type]
-        identity, label, safe_read, resolve=safe_resolve if resolve else None, **opts,
+    return ObservationSource(
+        identity, label, safe_read, resolve=safe_resolve if resolve else None,
+        audiences=audiences, change_tracked=change_tracked,
     )
 
 
@@ -208,7 +268,7 @@ async def observation_dependencies_current(
     db: AsyncSession, settings: Settings, refs: dict[str, str], *, now: datetime,
 ) -> bool | None:
     """Re-read original roles/scopes in batches independent of selected alias, ranking, and budget."""
-    groups: dict[tuple[str, str, str, str, str | None], dict[tuple[str, str], str]] = {}
+    groups: dict[tuple[Mode, str, str, str, str | None], dict[tuple[str, str], str]] = {}
     try:
         for key, digest in refs.items():
             if not key.startswith("observation:"):

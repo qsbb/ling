@@ -646,7 +646,7 @@ def planning_reader(db: AsyncSession, actor: str, settings: Settings) -> Plannin
             from ling.infra.agenda_source_refs import current_authored_references
 
             refs = sorted(set(choice.authored_refs))
-            if refs and not set(refs) <= await current_authored_references(db, actor, now):
+            if refs and not set(refs) <= await current_authored_references(db, actor, now, refs):
                 return None
             # Keep the same request across plan revisions/days and changed time windows.
             # A different proved need or intended purpose is independent, even in the same chat.
@@ -915,7 +915,7 @@ async def _window_input(
     refs = metadata.get("facts", [])
     if not isinstance(refs, list) or any(not isinstance(ref, str) for ref in refs):
         return None
-    if refs and not set(refs) <= await current_authored_references(db, row.actor_id, now):
+    if refs and not set(refs) <= await current_authored_references(db, row.actor_id, now, refs):
         return None
     topic_ref = metadata["topic"]
     topic = None

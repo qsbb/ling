@@ -549,7 +549,7 @@ class IntentService:
             from ling.infra.agenda_source_refs import current_authored_references
 
             if not set(row.observation_refs) <= await current_authored_references(
-                self._session, self._actor_id, _aware(None),
+                self._session, self._actor_id, _aware(None), row.observation_refs,
             ):
                 return self._view(row, title="原意向的依据已撤回")
         return self._view(row)
@@ -591,7 +591,10 @@ class IntentService:
         if any(row.observation_refs for row in rows):
             from ling.infra.agenda_source_refs import current_authored_references
 
-            current = await current_authored_references(self._session, self._actor_id, _aware(now))
+            current = await current_authored_references(
+                self._session, self._actor_id, _aware(now),
+                (ref for row in rows for ref in row.observation_refs or ()),
+            )
             rows = [row for row in rows if set(row.observation_refs or ()) <= current]
         rows.sort(
             key=lambda row: (
@@ -679,7 +682,9 @@ class IntentService:
 
             if (
                 chosen_source != "model" or not authored_inputs(observation_refs) == set(observation_refs)
-                or not set(observation_refs) <= await current_authored_references(self._session, self._actor_id, moment)
+                or not set(observation_refs) <= await current_authored_references(
+                    self._session, self._actor_id, moment, observation_refs,
+                )
             ):
                 raise IntentValidationError("新意向的观察依据不可用")
             vis = Visibility.actor_private.value
