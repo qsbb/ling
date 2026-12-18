@@ -1781,10 +1781,10 @@ class TurnCoordinator:
                         c.model_copy(update={"text": hide_link_locations(c.text)}) for c in compiled.contributions
                     ]
                     qq_browse.viewport.reply_locators = {
-                        local: (raw, MESSAGE_ID_MARKER.format(token=token))
+                        locator_source: (locator_raw, MESSAGE_ID_MARKER.format(token=locator_token))
                         for line in compiled.annotated
-                        if (local := line.source_message_id) and (token := line.source_reply_token)
-                        and (raw := replyable_ids.get(token))
+                        if (locator_source := line.source_message_id) and (locator_token := line.source_reply_token)
+                        and (locator_raw := replyable_ids.get(locator_token))
                     }
                     viewport = await qq_browse.initial()
                     native_group_screen = bool(
