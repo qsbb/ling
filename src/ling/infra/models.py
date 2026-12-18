@@ -635,6 +635,7 @@ class Message(Base):
         String(64), nullable=True, index=True
     )
     attachment_display: Mapped[str | None] = mapped_column(Text, nullable=True)
+    platform_mentions: Mapped[list[str] | None] = mapped_column(JSON(none_as_null=True), nullable=True)
     reply_to_message_id: Mapped[str | None] = mapped_column(
         String(64),
         ForeignKey("messages.id", ondelete="SET NULL", name="fk_messages_reply_to_message_id"),

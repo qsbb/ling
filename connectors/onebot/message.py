@@ -21,11 +21,13 @@ from html import escape
 from urllib.parse import urlsplit
 
 from ling.contracts.v1 import (
+    MAX_PLATFORM_MENTION_REFS,
     InputAttachment,
     InputPart,
     Modality,
     StickerIdentity,
     media_ref_is_valid,
+    valid_platform_mention_ref,
 )
 from ling.domains.world.bili_video import parse_video_url
 
@@ -97,6 +99,8 @@ class ParsedMessage:
     text: str = ""
     display_text: str = ""
     mention_ids: list[str] = field(default_factory=list)
+    # Separate from the legacy display and addressed-to-actor interpretation.
+    native_mention_refs: list[str] = field(default_factory=list)
     attachments: list[InputAttachment] = field(default_factory=list)
     parts: list[InputPart] = field(default_factory=list)
     media_refs: list[str] = field(default_factory=list)
@@ -253,6 +257,11 @@ def _handle_segment(
         _append_text(result, str(data.get("text") or ""))
     elif seg_type == "at":
         qq = str(data.get("qq") or "")
+        if (
+            valid_platform_mention_ref(qq) and qq not in result.native_mention_refs
+            and len(result.native_mention_refs) < MAX_PLATFORM_MENTION_REFS
+        ):
+            result.native_mention_refs.append(qq)
         result.has_at_segment = result.has_at_segment or bool(qq)
         if qq and qq != "all":
             result.mention_ids.append(qq)

@@ -31,6 +31,11 @@ from pydantic import (
 SCHEMA_VERSION: Literal["v1"] = "v1"
 
 IdStr = Annotated[str, Field(min_length=1, max_length=128)]
+MAX_PLATFORM_MENTION_REFS = 32
+
+
+def valid_platform_mention_ref(value: str) -> bool:
+    return value == "all" or (len(value) <= 32 and value.isascii() and value.isdecimal())
 
 
 def _json_integer(value: Any) -> Any:
@@ -386,6 +391,8 @@ class InteractionEnvelope(StrictModel):
     modality: Modality = Modality.text
     parts: list[InputPart] = Field(default_factory=list)
     platform_mentions_people: bool | None = None
+    # None = unavailable; [] = inspected native group message, no explicit @.
+    platform_mention_refs: list[IdStr] | None = Field(default=None, max_length=MAX_PLATFORM_MENTION_REFS)
     receiver_account_ref: IdStr | None = None
     attachments: list[InputAttachment] = Field(default_factory=list, max_length=128)
     # 文本片段用于决策；这里保留不算正文的显示内容（例如给角色自己的 @）。
@@ -402,6 +409,15 @@ class InteractionEnvelope(StrictModel):
     origin: Origin = Origin.user_statement
     consent_revision: int | None = Field(default=None, ge=0)
     trace_id: IdStr | None = None
+
+    @field_validator("platform_mention_refs")
+    @classmethod
+    def _valid_platform_mention_refs(cls, refs: list[str] | None) -> list[str] | None:
+        if refs is None:
+            return None
+        if any(not valid_platform_mention_ref(ref) for ref in refs):
+            raise ValueError("platform_mention_refs requires native numeric IDs or all")
+        return list(dict.fromkeys(refs))
 
     @field_validator("parts")
     @classmethod

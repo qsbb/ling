@@ -433,10 +433,13 @@ class MixedAudioClaim:
 
         # Retry only the same sender, receiver, window and content. Timestamps and
         # enriched display names can change on a redelivery and are not identities.
-        content = envelope.model_dump_json(include={
+        fields = {
             "connector_instance", "window_ref", "account_ref", "receiver_account_ref",
             "reply_to", "parts", "mentions_actor", "attachments",
-        })
+        }
+        if envelope.platform_mention_refs is not None:
+            fields.add("platform_mention_refs")
+        content = envelope.model_dump_json(include=fields)
         identity = f"{window.actor_id}:{window.id}:{subject_id}:{content}"
         digest = hashlib.sha256(identity.encode()).hexdigest()[:24]
         prefix = self.PENDING + digest + ":"

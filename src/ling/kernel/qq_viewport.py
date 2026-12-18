@@ -11,7 +11,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from connectors.onebot.message import CHAT_HTTP_URL
-from sqlalchemy import and_, func, or_, select
+from sqlalchemy import and_, func, or_, select, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased, load_only
@@ -77,9 +77,36 @@ async def record_view_source(db: AsyncSession, message_id: str, envelope: Intera
         room_name = _label(envelope.sender_name, 64).replace("\x00", "").strip()
         if room_name and not envelope.sender_is_anonymous and len(proof) + 1 < 128:
             proof += ":" + room_name[:127 - len(proof)]
-    await db.execute(insert(IdempotencyKey).values(
+    recorded = await db.scalar(insert(IdempotencyKey).values(
         id=new_id("idem"), key=message_id, scope=ONEBOT_VIEW_SOURCE_SCOPE, result_ref=proof,
-    ).on_conflict_do_nothing(index_elements=[IdempotencyKey.scope, IdempotencyKey.key]))
+    ).on_conflict_do_nothing(index_elements=[IdempotencyKey.scope, IdempotencyKey.key]).returning(IdempotencyKey.id))
+    if recorded and parts[1] == "group" and envelope.platform_mention_refs is not None:
+        # Write only the same event's newly recorded normal ingress bubble.
+        # Never backfill a historical row when redelivery sees richer metadata.
+        from ling.kernel.onebot_group_pilot import dispatch as pilot_dispatch
+
+        receiver_bound = Window.platform_account_ref == account
+        live = pilot_dispatch.get()
+        if live and live.receipt_id and live.account == account and live.target == envelope.window_ref:
+            # The admitted reverse-WS pilot deliberately uses a window without
+            # a platform_account_ref; its receipt already binds this exact event.
+            receipt = select(OneBotRecoveryInput.id).where(
+                OneBotRecoveryInput.id == live.receipt_id,
+                OneBotRecoveryInput.platform_id == str(int(mid)),
+                OneBotRecoveryInput.message_id == message_id,
+                OneBotRecoveryInput.status == "ordinary_claimed",
+            ).exists()
+            receiver_bound = or_(receiver_bound, and_(Window.platform_account_ref.is_(None), receipt))
+        await db.execute(update(Message).where(
+            Message.id == message_id,
+            Message.role == "user",
+            Message.platform_mentions.is_(None),
+            Message.window_id == Window.id,
+            Window.channel == "onebot",
+            Window.visibility == "group_scope",
+            func.coalesce(Window.connector_window_ref, Window.title) == envelope.window_ref,
+            receiver_bound,
+        ).values(platform_mentions=envelope.platform_mention_refs))
 
 
 class QQViewport:

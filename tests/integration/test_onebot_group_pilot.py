@@ -206,6 +206,10 @@ async def test_archive_reconnect_and_multiple_groups_use_stock_dispatch(logged_i
                     message = await db.get(Message, receipt.message_id)
                     window = await db.get(Window, message.window_id)
                     assert message.attention_state == "unseen"
+                    assert message.platform_mentions == []
+                    addressed = await db.scalar(select(OneBotRecoveryInput).where(OneBotRecoveryInput.platform_id == "462"))
+                    assert addressed is not None and addressed.message_id is not None
+                    assert (await db.get(Message, addressed.message_id)).platform_mentions == [RECEIVER]
                     assert await current_worker_source(db, window, message.id)
                     assert not await current_worker_source(db, window, "different-message")
                     binding = await db.get(OneBotRecoveryReceiver, (env.settings.actor_id, "default"))

@@ -1661,7 +1661,15 @@ class OneBotV11Connector(ChannelConnector):
 
         message_id = str(payload.get("message_id") or "")
         self_id = str(payload.get("self_id") or self._config.self_id or "")
-        _, parsed = self._parse_inbound_message(payload)
+        source, parsed = self._parse_inbound_message(payload)
+        native_mentions = None
+        if is_group and isinstance(source, (str, list)):
+            native_mentions = parsed.native_mention_refs
+            # A native all-only CQ in raw_message does not alter old addressing
+            # logic. Keep it as evidence when the rendered message is plain text.
+            raw = payload.get("raw_message")
+            if not native_mentions and not parsed.has_at_segment and isinstance(source, str) and isinstance(raw, str):
+                native_mentions = parse_message(raw).native_mention_refs
         # 去重键必须包含 self_id 与 message_id：同一 QQ 号下 message_id 唯一，
         # 但多实例共库时只靠 message_id 会互相覆盖。
         external_event_id = f"{self_id}:{message_id}" if message_id else new_id("obe")
@@ -1705,6 +1713,7 @@ class OneBotV11Connector(ChannelConnector):
             parts=[InputPart(modality=Modality.text, text=parsed.text), *parsed.parts],
             display_text=parsed.display_text if parsed.mention_ids or parsed.attachments or parsed.has_link_card else None,
             platform_mentions_people=bool(parsed.mention_ids),
+            platform_mention_refs=native_mentions,
             receiver_account_ref=str(self._config.self_id or payload.get("self_id") or "") or None,
             reply_to=parsed.reply_to_message_id,
             media_refs=parsed.media_refs,
