@@ -146,6 +146,7 @@ _REASONS = {
     "group_speak": "选择发言",
     "group_react": "选择互动",
     "media_address_missing": "缺少可下载的媒体地址",
+    "media_channel_unavailable": "来源渠道不可用，未发起下载",
     "media_host_denied": "媒体来源域名不在允许范围内",
     "media_port_denied": "媒体来源端口不受支持",
     "media_oversize": "媒体大小超过上限",
@@ -379,7 +380,13 @@ def description(data: dict[str, Any]) -> tuple[str, str]:
     elif action == "graph_rebuild" and outcome in FAILURES:
         advice = "分别核对记忆整理和星图构建结果。已提交的整理无需重复执行。"
     elif outcome in FAILURES:
-        if action == "download" and data.get("next_retry_at"):
+        if action == "download" and code == "media_channel_unavailable":
+            advice = "请检查该会话的来源渠道是否已启用并连接。"
+            if data.get("next_retry_at"):
+                advice += "已安排稍后重试。"
+            elif data.get("retryable") is False:
+                advice += "已停止自动重试。"
+        elif action == "download" and data.get("next_retry_at"):
             advice = "已安排稍后重试，可按媒体编号核对后续结果。"
         elif action == "download" and data.get("retryable") is False:
             advice = "已停止自动重试。请核对来源、链接有效期及大小限制，必要时重新提供媒体。"

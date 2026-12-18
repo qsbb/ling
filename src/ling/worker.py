@@ -55,7 +55,7 @@ from ling.kernel.visibility import (
     is_group_window_ref,
 )
 from ling.ops import diagnostics as diag
-from ling.ports.channel import ChannelConnector
+from ling.ports.channel import ChannelConnector, ChannelErrorKind, MediaFetchError
 from ling.ports.config import allows_model_fallback
 
 if TYPE_CHECKING:
@@ -1691,7 +1691,10 @@ def make_media_fetcher(
             )
         selected = await connector_loader() if connector_loader is not None else connector
         if selected is None:
-            raise RuntimeError("没有可用渠道下载远程媒体")
+            raise MediaFetchError(
+                ChannelErrorKind.unreachable, "没有可用渠道下载远程媒体",
+                code="media_channel_unavailable", called=False, retriable=True,
+            )
         return await selected.fetch_media(media_ref)  # type: ignore[attr-defined]
 
     return _fetch
@@ -2649,9 +2652,7 @@ async def run_media_worker_forever(poll_seconds: float = 2.0) -> None:
 async def handle_media_describe(payload: dict) -> None:
     """给待描述的媒体证据跑一遍视觉模型。
 
-    **拿不到就留空**：模型没绑定、下载失败、返回空——都不写描述，
-    让它留在队列里下次再试。写一句占位符会把"没看到"伪装成
-    "看到了但没内容"，既不诚实，又让重试永远发生不了。
+    拿不到内容时描述留空。下载临时失败限次退避，无效引用停止自动处理。
     """
     from ling.domains.media.describe import MediaDescriber
     from ling.domains.media.service import MediaEvidenceService
@@ -2727,14 +2728,7 @@ async def handle_media_describe(payload: dict) -> None:
             "证据**没有**被标成终态，仍留在队列里；修好配置后会重试。"
         )
     if permanent:
-        # 永久失败（引用越界/超限/形式不支持）**单独记一行**：它们不会自己好，
-        # 每轮都会被 `pending` 重新捞出来。混在"失败 N 条"里的话，
-        # "一直在重试临时故障"和"这条引用永远不可能成功"看起来一样。
-        logger.warning(
-            "媒体描述：%d 条引用本身不可用（越界/超限/形式不支持），"
-            "重试不会成功；需要人工清理这些证据行",
-            permanent,
-        )
+        logger.warning("媒体描述：%d 条引用不可用，已停止自动重试", permanent)
     if blocked:
         # 业务拒绝（撤权、过期）也落了终态，但**不是**引用不可用。
         # 不单独说一句的话，运维会把它当成"引用坏了"去查文件。

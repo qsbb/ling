@@ -271,8 +271,9 @@ class MediaDescriber:
             if queued and retryable:
                 due = await self._service.defer_download(evidence)
                 retryable = due is not None
+            stage = "reference" if result and not result.called else "fetch"
             record(
-                "media", "download", "failed", stage="reference" if result and not result.called else "fetch",
+                "media", "download", "failed", stage="prepare" if code == "media_channel_unavailable" else stage,
                 code=code, called=result.called if result else None, http_status=result.http_status if result else None,
                 retryable=retryable, next_retry_at=due.isoformat() if due else None,
                 attempt=evidence.download_failures + 1 if queued else None,

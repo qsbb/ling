@@ -212,13 +212,14 @@ async def test_remote_ref_without_channel_fails_loudly(logged_in: TestEnv) -> No
 
     静默返回空会让上层把"没拿到"当成"内容为空"，判定成不可重试的失败。
     """
-    import pytest as _pytest
-
+    from ling.ports.channel import MediaFetchError
     from ling.worker import make_media_fetcher
 
     fetch = make_media_fetcher(None)
-    with _pytest.raises(RuntimeError):
+    with pytest.raises(MediaFetchError) as error:
         await fetch("https://example.invalid/a.png")
+    assert error.value.code == "media_channel_unavailable"
+    assert not error.value.called and error.value.retriable
 
 
 # ---------------------------------------------------------------- file: 的边界

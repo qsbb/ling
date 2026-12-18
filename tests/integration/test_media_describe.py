@@ -1162,3 +1162,50 @@ async def test_download_schedules_only_before_expiration(monkeypatch, caplog, of
     row, = [r.diagnostic for r in caplog.records if getattr(r, "diagnostic", {}).get("action") == "download"]
     assert ("next_retry_at" in row) is (offset > 0) and row["retryable"] is (offset > 0)
     assert ("已安排" in row["advice"]) is (offset > 0)
+
+
+async def test_worker_distinguishes_unavailable_channel_and_fetches_once_on_recovery(logged_in, caplog, monkeypatch):
+    import httpx
+
+    from ling import worker
+    from ling.domains.media import service
+
+    caplog.set_level("INFO")
+    await _grant()
+    window = (await logged_in.client.post("/v1/sessions", json={"title": "媒体来源"})).json()["session_id"]
+    async with session_scope() as db:
+        view = await MediaEvidenceService(db, actor_id=ACTOR).record(
+            subject_id=SUBJECT, window_id=window, media_ref="https://gchat.qpic.cn/test.jpg",
+        )
+
+    attempts = []
+    fetches = []
+    router = _StubRouter()
+    now = service.utcnow()
+    monkeypatch.setattr(service, "utcnow", lambda: now)
+
+    async def image(request):
+        fetches.append(request.url.path)
+        return httpx.Response(200, content=(await _fetch_ok(""))[0], headers={"content-type": "image/png"})
+
+    async def source(row):
+        attempts.append(row.id)
+        return None if len(attempts) == 1 else _onebot_download(image)
+
+    monkeypatch.setattr(worker, "_connector_for_window", source)
+    monkeypatch.setattr(worker, "_MEMORY_ROUTER", router)
+    monkeypatch.setattr(worker, "get_settings", lambda: logged_in.settings)
+    await worker.handle_media_describe({})
+    await worker.handle_media_describe({})
+    assert attempts == [window] and not fetches and not router.seen
+    event, = [r for r in caplog.records if getattr(r, "diagnostic", {}).get("action") == "download"]
+    first = event.diagnostic
+    assert first["code"] == "media_channel_unavailable" and first["called"] is False
+    assert first["stage"] == "prepare" and first["retryable"] and "next_retry_at" in first
+    assert "渠道" in event.getMessage() and "渠道" in first["advice"]
+    now += service.DOWNLOAD_RETRY_DELAYS[0]
+    await worker.handle_media_describe({})
+    assert attempts == [window, window] and fetches == ["/test.jpg"] and len(router.seen) == 1
+    async with session_scope() as db:
+        actual = await MediaEvidenceService(db, actor_id=ACTOR).get(view.evidence_id, window_id=window)
+        assert actual.description and not actual.download_failures and actual.download_retry_at is None
