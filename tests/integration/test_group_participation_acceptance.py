@@ -650,3 +650,20 @@ async def test_rejected_group_tool_never_becomes_a_reply(room, on_retry, expecte
     assert not result["delivered"] and not room.peer.attempts
     inbound = [r.diagnostic for r in caplog.records if getattr(r, "diagnostic", {}).get("action") == "inbound"]
     assert inbound[-1]["code"] == expected and inbound[-1]["executed"] is False
+
+
+@pytest.mark.parametrize(("finish", "body", "reason"), [
+    ("length", "", "group_truncated"),
+    ("stop", "", "group_format"),
+    ("max_tokens", '{"reply":"表面完整"}', "group_truncated"),
+    ("max_output_tokens", '{"reply":"表面完整"}', "group_truncated"),
+    ("content_filter", '{"reply":"表面完整"}', "group_truncated"),
+])
+async def test_reselection_finish_reason_controls_delivery(room, finish, body, reason, caplog):
+    caplog.set_level("INFO")
+    await room.configure(debug=True)
+    room.answer = lambda _: "草稿" if len(room.choices) == 1 else ({"content": body}, finish)
+    result = await room.offer(72443, "今天怎么样？")
+    assert len(room.choices) == 2 and not result["delivered"] and not room.peer.attempts
+    inbound = [r.diagnostic for r in caplog.records if getattr(r, "diagnostic", {}).get("action") == "inbound"]
+    assert inbound[-1]["code"] == reason and inbound[-1]["executed"] is False

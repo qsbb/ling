@@ -349,7 +349,7 @@ class Candidate:
             if self.finished or self.generation != self.menu.generation:
                 return Selection(rejected=True, rejection="group_target_changed")
             self.finished = True
-        if self.truncated and self.held:
+        if self.truncated and (self.menu.group or self.held):
             return Selection(rejected=True, rejection="group_truncated" if self.menu.group else "")
         return self.menu.parse(self.held)
 

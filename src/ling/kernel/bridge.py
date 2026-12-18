@@ -52,6 +52,7 @@ from ling.domains.conversation.service import (
 )
 from ling.domains.identity.service import IdentityService
 from ling.domains.media.service import MediaEvidenceError, MediaEvidenceService
+from ling.inbound_diagnostics import GENERATION_FAILURES
 from ling.infra.group_budget import reserve_turn, settle_turn
 from ling.infra.group_claims import (
     can_reverse_wake,
@@ -390,6 +391,12 @@ class TurnResult:
         return bool(self.suppressed_reason)
 
 
+def _generation_code(result: TurnResult) -> str:
+    error = result.error or {}
+    detail = str(error.get("diagnostic_code") or "")
+    return detail if detail in GENERATION_FAILURES else str(error.get("code") or "")
+
+
 def describe_no_text(result: TurnResult) -> str:
     """轮次跑完了却没有可交付正文：**必须说出是哪一种**。
 
@@ -404,12 +411,14 @@ def describe_no_text(result: TurnResult) -> str:
     2026-11-07 事故里唯一能据以行动的句子，改它等于把已知的锚点拔掉。
     """
     state = result.state
-    code = str((result.error or {}).get("code") or "")
+    code = _generation_code(result)
     if result.suppressed_reason:
         return (
             f"她生成了 {result.raw_chars} 字但没有对外交付："
             f"{result.suppressed_reason}"
         )
+    if code in GENERATION_FAILURES:
+        return f"{GENERATION_FAILURES[code]}，未进入发送"
     if code:
         return f"轮次结束但没有可交付文本（state={state}，error={code}）"
     if result.raw_chars:
@@ -1814,11 +1823,7 @@ class InboundBridge:
             # 共用同一句 `state=completed`，于是"她明明回了却没发出来"
             # 在日志里长得跟"她不想说"一模一样。`describe_no_text` 把它们
             # 分开说。
-            from ling.inbound_diagnostics import GENERATION_FAILURES
-
-            error = turn_result.error or {}
-            detail_code = str(error.get("diagnostic_code") or "")
-            code = detail_code if detail_code in GENERATION_FAILURES else str(error.get("code") or "")
+            code = _generation_code(turn_result)
             reason = describe_no_text(turn_result)
             emit_event(
                 logger,

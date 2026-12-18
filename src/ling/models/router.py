@@ -25,6 +25,7 @@ from ling.models.tool_wire import ToolEndpointRejected, ToolOptionRejected, Tool
 from ling.ops.diagnostics import current_operation, current_trace, new_ref, record, scope
 from ling.ports.config import EffectiveConfig, ProfileBinding, ProviderConfig
 from ling.ports.model import (
+    OUTPUT_LIMIT_REASONS,
     ChatMessageIn,
     ModelChunk,
     ModelChunkKind,
@@ -112,7 +113,7 @@ class StreamOutcome:
         """Classify an exhausted stream, not the role's decision to stay silent."""
         if self.error is not None or self.text.strip() or self.tool_call_proposed:
             return None
-        if self.finish_reason in {"length", "max_tokens", "max_output_tokens"}:
+        if self.finish_reason in OUTPUT_LIMIT_REASONS:
             return "output_limit"
         return "empty" if self.finish_reason else "missing_finish"
 

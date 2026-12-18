@@ -168,6 +168,7 @@ from ling.ops.turn_telemetry import TURN_TELEMETRY_FILENAME, TurnTelemetryStore
 from ling.ports.channel import ChannelConnector, GroupHistoryAccess
 from ling.ports.config import EffectiveConfig
 from ling.ports.model import (
+    OUTPUT_LIMIT_REASONS,
     ChatMessageIn,
     ModelChunk,
     ModelError,
@@ -196,6 +197,7 @@ if TYPE_CHECKING:
 # 排队最长等待：8 秒（32 × 0.25）。超过就放弃对外流式，
 # 内容仍落库，前端最终能拿到完整消息。
 logger = logging.getLogger("ling.kernel.turn")
+_INCOMPLETE_REASONS = OUTPUT_LIMIT_REASONS | {"content_filter"}
 _GIST_COUNTS = (
     "gist_candidates", "gist_shortlist", "gist_selected",
     "recent_candidates", "recent_shortlist", "recent_selected",
@@ -3504,7 +3506,7 @@ class TurnCoordinator:
             ):
                 if getattr(token, "stopped", False):
                     break
-                if group and chunk.finish_reason in ("length", "content_filter"):
+                if group and chunk.finish_reason in _INCOMPLETE_REASONS:
                     return ""
                 if not chunk.delta:
                     continue
@@ -4912,7 +4914,7 @@ class TurnCoordinator:
                     **stream_scope,
                 ):
                     state.observe(outcome)
-                    if state.candidate and chunk.finish_reason in ("length", "content_filter"):
+                    if state.candidate and chunk.finish_reason in _INCOMPLETE_REASONS:
                         state.candidate.truncated = True
                     if outcome.target is not None and target_label is None:
                         target_label = outcome.target.label
@@ -5051,7 +5053,7 @@ class TurnCoordinator:
                     **tool_stream_scope,
                 ):
                     state.observe(outcome)
-                    if state.candidate and chunk.finish_reason in ("length", "content_filter"):
+                    if state.candidate and chunk.finish_reason in _INCOMPLETE_REASONS:
                         state.candidate.truncated = True
                     if pending_results:
                         ledger.record_forwarded(step=rounds.batches + 1, messages=pending_results)

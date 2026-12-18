@@ -299,16 +299,18 @@ def test_menu_exposes_only_resolvable_aliases_and_binds_all_interactions():
 
 
 @pytest.mark.parametrize(
-    "answer, expected",
+    "answer, expected, finish",
     [
-        ("<<<REPLY>>>一<<<SPLIT/>>>二<<<REPLY/>>>", "一\n二"),
-        ("<<<LISTEN/>>>", ""),
-        ("等他们发图再接话", ""),
-        ("正文\n<<旁听 | 打算 话题 以后再提>>", ""),
-        ("<<<REPLY>>>已读<<<REPLY/>>><<<TOPIC_NOTE>>>看情况<<<TOPIC_NOTE/>>>", ""),
+        ("<<<REPLY>>>一<<<SPLIT/>>>二<<<REPLY/>>>", "一\n二", "stop"),
+        ("<<<REPLY>>>一<<<REPLY/>>>", "", "max_output_tokens"),
+        ("<<<REPLY>>>一<<<REPLY/>>>", "", "max_tokens"),
+        ("<<<LISTEN/>>>", "", "stop"),
+        ("等他们发图再接话", "", "stop"),
+        ("正文\n<<旁听 | 打算 话题 以后再提>>", "", "stop"),
+        ("<<<REPLY>>>已读<<<REPLY/>>><<<TOPIC_NOTE>>>看情况<<<TOPIC_NOTE/>>>", "", "stop"),
     ],
 )
-async def test_group_follow_up_cannot_stream_or_persist_prior_controls(answer, expected):
+async def test_group_follow_up_cannot_stream_or_persist_prior_controls(answer, expected, finish):
     import asyncio
 
     from ling.kernel.turn import CancelRegistry, StopToken, TurnCoordinator
@@ -324,6 +326,7 @@ async def test_group_follow_up_cannot_stream_or_persist_prior_controls(answer, e
             assert "<<<REPLY>>>" in messages[-1].content
             for char in answer:
                 yield ModelChunk(delta=char), StreamOutcome()
+            yield ModelChunk(done=True, finish_reason=finish), StreamOutcome()
 
     coordinator = TurnCoordinator(
         router=Router(),
@@ -371,3 +374,13 @@ def test_reselection_cannot_silence_a_required_reply_or_grant_a_target():
     assert menu.parse('{"reply":"hi","quote":"82"}').rejected
     assert menu.parse('<<<QUOTE>>>000<<<QUOTE/>>><<<REPLY>>>hi<<<REPLY/>>>').rejected
     assert menu.parse('<<<REPLY>>>原形式也能安全解析。<<<REPLY/>>>').body == "原形式也能安全解析。"
+
+
+def test_group_reason_reaches_no_text_explanation_without_unknown_detail():
+    from ling.kernel.bridge import TurnResult, describe_no_text
+
+    failure = {"code": "provider_error", "diagnostic_code": "group_truncated"}
+    assert "截断" in describe_no_text(TurnResult(error=failure))
+    failure["diagnostic_code"] = "untrusted"
+    message = describe_no_text(TurnResult(error=failure))
+    assert "provider_error" in message and "untrusted" not in message

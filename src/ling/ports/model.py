@@ -650,6 +650,9 @@ class ToolCall:
         return parsed
 
 
+OUTPUT_LIMIT_REASONS = frozenset({"length", "max_tokens", "max_output_tokens"})
+
+
 class ModelChunkKind(StrEnum):
     """``ModelChunk`` 的可选单调类型。
 
