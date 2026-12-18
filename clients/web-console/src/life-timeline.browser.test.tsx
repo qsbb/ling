@@ -2434,3 +2434,138 @@ for (const width of [375, 1440]) {
     await assertNoHorizontalOverflow(page, 'observation controls ' + width, ['timeline']);
   }, TIMEOUT);
 }
+
+for (const width of [375, 1440]) {
+  it(`自主生活在 ${width}px 仅向 owner 显示独立暂停和可纠正、清除的个人理解`, async ctx => {
+    if (skip(ctx)) return;
+    const page = await openRoute('/world', { width, height: 930 }, 'life-presence');
+    let revision = 4;
+    let contact = false;
+    let autonomous = false;
+    const writes: unknown[] = [];
+    let note: { activity_id: string; text: string; kind: string; updated_at: string; source_types: string[] } | null = {
+      activity_id: 'old', text: '第一条个人理解', kind: 'reflection',
+      updated_at: '2026-11-08T08:00:00+08:00', source_types: ['作者观察'],
+    };
+    await page.route('**/v1/life/agenda-controls**', route => route.fulfill(json({
+      opportunities: [], editable_segments: [],
+    })));
+    await page.route('**/v1/life/observations', route => route.fulfill(json({
+      items: [], revision, contact_paused: contact, autonomous_paused: autonomous, autonomous_life_enabled: true,
+    })));
+    await page.route('**/v1/life/observations/*-pause', async route => {
+      const body = route.request().postDataJSON();
+      const kind = route.request().url().split('/').at(-1);
+      writes.push({ kind, ...body });
+      if (body.expected_revision !== revision) return route.fulfill({ ...json({ detail: 'conflict' }), status: 409 });
+      if (kind === 'autonomous-pause') autonomous = body.paused;
+      else contact = body.paused;
+      revision++;
+      return route.fulfill(json({ updated: true }));
+    });
+    await page.route('**/v1/life/reflection', async route => {
+      if (route.request().method() === 'GET') return route.fulfill(json(note));
+      const body = route.request().postDataJSON();
+      writes.push({ kind: 'edit', ...body });
+      if (note!.activity_id === 'old') {
+        note = { ...note!, activity_id: 'newer', text: '已在别处更新的内容' };
+        return route.fulfill({ ...json({ detail: 'conflict' }), status: 409 });
+      }
+      note = { ...note!, activity_id: 'mine', text: body.text };
+      return route.fulfill(json(note));
+    });
+    await page.route('**/v1/life/reflection/clear', async route => {
+      writes.push({ kind: 'clear', ...route.request().postDataJSON() });
+      note = null;
+      await route.fulfill({ status: 204 });
+    });
+    await page.reload();
+    await page.locator('[data-testid="life-full-schedule"]').evaluate(el => { (el as HTMLDetailsElement).open = true; });
+    const agenda = page.getByTestId('agenda-controls');
+    const pause = (name: string) => agenda.getByRole('button', { name, exact: true });
+    await pause('暂停自主生活').click();
+    await pause('恢复自主生活').waitFor();
+    await pause('暂停日程主动联系').click();
+    await pause('恢复日程主动联系').waitFor();
+    expect(await pause('恢复自主生活').isVisible()).toBe(true);
+    expect(writes).toEqual([
+      { kind: 'autonomous-pause', paused: true, expected_revision: 4 },
+      { kind: 'contact-pause', paused: true, expected_revision: 5 },
+    ]);
+
+    const reflection = page.getByTestId('private-reflection');
+    await reflection.getByText('个人理解（仅你可见）', { exact: true }).click();
+    await reflection.getByText('来源类型：作者观察', { exact: true }).waitFor();
+    expect(await reflection.locator('time').getAttribute('datetime')).toBe('2026-11-08T08:00:00+08:00');
+    await reflection.getByRole('button', { name: '纠正个人理解' }).click();
+    const draft = reflection.getByLabel('修正内容');
+    await draft.fill('我纠正的内容');
+    const save = reflection.getByRole('button', { name: '保存个人理解' });
+    await save.click();
+    await reflection.getByText('保留的个人理解：已在别处更新的内容', { exact: true }).waitFor();
+    expect(await save.isDisabled()).toBe(true);
+    expect(await draft.inputValue()).toBe('我纠正的内容');
+    await reflection.getByRole('button', { name: '已核对最新内容，保留我的输入' }).click();
+    await save.click();
+    await reflection.getByText('保留的个人理解：我纠正的内容', { exact: true }).waitFor();
+    await reflection.getByRole('button', { name: '清除个人理解' }).click();
+    expect(writes).toHaveLength(4);
+    await reflection.getByRole('button', { name: '确认清除' }).click();
+    await reflection.getByText('没有可查看的个人理解。', { exact: true }).waitFor();
+    expect(writes.slice(2)).toEqual([
+      { kind: 'edit', expected_activity_id: 'old', text: '我纠正的内容' },
+      { kind: 'edit', expected_activity_id: 'newer', text: '我纠正的内容' },
+      { kind: 'clear', expected_activity_id: 'mine' },
+    ]);
+    await assertNoHorizontalOverflow(page, 'private life controls ' + width, ['timeline']);
+    await page.close();
+  }, TIMEOUT);
+}
+
+it('非 owner 不请求独处私记或作者控制设置，也不渲染计数', async ctx => {
+  if (skip(ctx)) return;
+  const page = await openRoute('/world', { width: 375, height: 930 }, 'life-presence');
+  let privateReads = 0;
+  await page.route('**/v1/life/agenda-controls**', route => route.fulfill({
+    status: 403, contentType: 'application/json', body: '{}',
+  }));
+  await page.route('**/v1/life/observations**', route => { privateReads++; return route.fulfill(json({})); });
+  await page.route('**/v1/life/reflection**', route => { privateReads++; return route.fulfill(json(null)); });
+  const denied = page.waitForResponse(response => response.url().includes('/v1/life/agenda-controls')
+    && response.status() === 403);
+  await page.reload();
+  await page.locator('[data-testid="life-full-schedule"]').evaluate(el => { (el as HTMLDetailsElement).open = true; });
+  await denied;
+  await page.waitForLoadState('networkidle');
+  expect(privateReads).toBe(0);
+  expect(await page.getByTestId('agenda-controls').count()).toBe(0);
+  expect(await page.getByTestId('private-reflection').count()).toBe(0);
+  expect(await page.getByText('没有可查看的个人理解。').count()).toBe(0);
+  await page.close();
+}, TIMEOUT);
+
+it('owner 灰度未开启和暂缓私记，不伪造暂停状态或显示失效文字', async ctx => {
+  if (skip(ctx)) return;
+  const page = await openRoute('/world', { width: 375, height: 930 }, 'life-presence');
+  await page.route('**/v1/life/agenda-controls**', route => route.fulfill(json({
+    opportunities: [], editable_segments: [],
+  })));
+  await page.route('**/v1/life/observations', route => route.fulfill(json({
+    items: [], revision: 5, contact_paused: true, autonomous_paused: false, autonomous_life_enabled: false,
+  })));
+  await page.route('**/v1/life/reflection', route => route.fulfill(json({
+    activity_id: 'deferred-example', kind: 'deferred', text: '此旧句不得渲染',
+  })));
+  await page.reload();
+  await page.locator('[data-testid="life-full-schedule"]').evaluate(el => { (el as HTMLDetailsElement).open = true; });
+  const agenda = page.getByTestId('agenda-controls');
+  await agenda.getByText('自主生活当前未启用。').waitFor();
+  expect(await agenda.getByRole('button', { name: '暂停自主生活', exact: true }).count()).toBe(0);
+  expect(await agenda.getByRole('button', { name: '恢复日程主动联系', exact: true }).isVisible()).toBe(true);
+  const reflection = page.getByTestId('private-reflection');
+  await reflection.getByText('个人理解（仅你可见）', { exact: true }).click();
+  await reflection.getByText('这次暂缓形成个人理解。', { exact: true }).waitFor();
+  expect(await reflection.getByText('此旧句不得渲染').count()).toBe(0);
+  expect(await reflection.getByRole('button', { name: '纠正个人理解' }).count()).toBe(0);
+  await page.close();
+}, TIMEOUT);

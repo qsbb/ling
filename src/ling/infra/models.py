@@ -4578,7 +4578,7 @@ class AgendaObservationItemRow(Base, TimestampMixin):
 
 
 class AgendaObservationControlRow(Base):
-    """Narrow owner switch for optional agenda contact, not confirmed duties."""
+    """Independent owner controls for optional decisions, not confirmed duties."""
 
     __tablename__ = "agenda_observation_controls"
 
@@ -4586,6 +4586,10 @@ class AgendaObservationControlRow(Base):
     contact_paused: Mapped[bool] = mapped_column(
         Boolean, default=False, server_default=sa.false(), nullable=False,
     )
+    autonomous_paused: Mapped[bool] = mapped_column(
+        Boolean, default=False, server_default=sa.false(), nullable=False,
+    )
+    autonomous_epoch: Mapped[int] = mapped_column(Integer, default=0, server_default="0", nullable=False)
     revision: Mapped[int] = mapped_column(Integer, default=0, server_default="0", nullable=False)
 
 

@@ -7,13 +7,21 @@ import json
 import logging
 from collections.abc import Callable
 from datetime import datetime, timedelta
+from time import monotonic
 
 from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ling.config import Settings
 from ling.domains.activity.service import ActivityService, InvalidTransition
-from ling.domains.agenda.timeline import motivation_excerpts
+from ling.domains.agenda.observation import FACT_INSTRUCTION, ObserveRequest
+from ling.domains.agenda.observation_sources import (
+    autonomous_life_epoch,
+    observation_dependencies,
+    observation_dependencies_current,
+    read_observation,
+)
+from ling.domains.agenda.timeline import motivation_excerpts, resolve_plan_timezone
 from ling.domains.desktop import local_workshop
 from ling.domains.desktop import service as desktop
 from ling.domains.intent.service import IntentService
@@ -170,6 +178,7 @@ async def _decision(
         and not data.get("续接活动") and allows_model_fallback(cfg, profile)
         and not (reflection_menu and reflection_menu.prior)
         and not data.get("自己的模拟身体")
+        and "这一刻的观察" not in data
         and not data.get("长期方向") and not data.get("自己在做或做过的事")
     )
     if not definitions:
@@ -296,7 +305,26 @@ async def consider(
     settings: Settings, router: ModelRouter | None, *, source_activity_id: str, now: datetime,
     reflection_generation: int | None = None,
 ) -> None:
+    started = monotonic()
+    autonomous = settings.autonomous_life_enabled
+    epoch = 0
+    inputs: dict[str, str] = {}
+
+    async def still_open(db: AsyncSession, *, lock: bool = False) -> bool:
+        if not autonomous:
+            return True
+        if await autonomous_life_epoch(db, settings.actor_id, lock=lock) != epoch:
+            return False
+        moment = now + timedelta(seconds=monotonic() - started)
+        return moment < segment.end_at and await observation_dependencies_current(
+            db, settings, inputs, now=moment,
+        ) is True
+
     async with session_scope() as session:
+        if autonomous:
+            epoch = await autonomous_life_epoch(session, settings.actor_id)
+            if epoch is None:
+                return
         activity = await session.get(ActivityRow, source_activity_id)
         if (
             not activity
@@ -347,12 +375,25 @@ async def consider(
         baseline = await simulated_life.living(session, settings, cfg, now, title)
         clues["自己的模拟身体"] = baseline
         clues["当前状态"]["饱腹"] = baseline["satiety"]
+        if autonomous:
+            timezone, _ = await resolve_plan_timezone(session)
+            observation_request = ObserveRequest(
+                actor_id=settings.actor_id, mode="activity", now=now, timezone=timezone,
+                scope_start=now, scope_end=segment.end_at, target=title, budget=540, strict_time=True,
+            )
+            observation = await read_observation(session, observation_request, settings)
+            if observation.required_omitted:
+                return
+            clues["这一刻的观察"] = observation.model_facts()
+            inputs = observation_dependencies(observation, observation_request)
+            if any(item.source == "presence" and item.fact.status == "known" for item in observation.facts):
+                clues.pop("当前状态")
         menu = await solitude.menu(session, settings, cfg, activity_id=activity.id, now=now)
         context = await _initiative_context(session, settings, cfg, work_revision, now) if enabled else None
         can_read = (router is not None and reflection_generation == menu.generation
                     and await solitude.may_offer(session, settings, cfg, now)
                     and await solitude.valid_lease(session, menu))
-    motive = MOTIVE
+    motive = MOTIVE + (FACT_INSTRUCTION if autonomous else "")
     if can_read:
         motive += (
             "想独处时回顾自己的生活、作品或一个问题，选 reflect，可用 question 写下想弄清的事。"
@@ -379,10 +420,14 @@ async def consider(
         settings, router, motive, {"刚开始的时段": title, **clues},
         profile="life.action", timeout=MOTIVE_TIMEOUT_SECONDS, reflection_menu=menu,
     )
+    if autonomous:
+        async with session_scope() as session:
+            if not await still_open(session):
+                return
     if choice.get("action") == "body":
         await simulated_life.perform(settings, router, segment=segment.id, activity=source_activity_id,
                                      source=source_activity_id, now=now, choice=choice, cfg=cfg,
-                                     baseline=baseline, focus=focus)
+                                     baseline=baseline, focus=focus, observation_fence=still_open if autonomous else None)
         return
     async with session_scope() as session:
         if await boundaries.attention(session, settings.actor_id, now) != focus:
@@ -418,6 +463,8 @@ async def consider(
         return
     async with session_scope() as session:
         from ling.domains.intent.self_source import source_visibility
+        if not await still_open(session, lock=True):
+            return
         await work.serialize(session, "initiative:" + source_activity_id)
         if await _initiative_taken(session, settings.actor_id, source_activity_id):
             return

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Awaitable, Callable
 from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime
@@ -34,6 +35,7 @@ class ReflectionFailure(Exception):
 
 async def request_reflection(
     router: ModelRouter, config: EffectiveConfig, *, prompt: str, observation: dict,
+    recheck_authorization: Callable[[], Awaitable[None]] | None = None,
 ) -> dict:
     """Use one strict, tool-free request. A truncated answer is not a decision."""
     if config.reflection_mode not in {"follow", "explicit"}:
@@ -41,10 +43,16 @@ async def request_reflection(
 
     failures: list[str] = []
     try:
+        if recheck_authorization:
+            # First provider choice can have no quota wait. Fence it here, then
+            # use the existing router hook for any authorization gap inside it.
+            await recheck_authorization()
         answer = await request_behavior(
             router, config, profile="reflection", prompt=prompt, observation=observation,
-            require_stop=True, on_failure=failures.append,
+            require_stop=True, on_failure=failures.append, recheck_authorization=recheck_authorization,
         )
+    except ReflectionFailure:
+        raise
     except Exception:
         # In particular, don't propagate provider diagnostics containing raw input.
         raise ReflectionFailure("transport") from None

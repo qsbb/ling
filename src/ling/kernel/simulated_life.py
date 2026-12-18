@@ -87,7 +87,8 @@ async def _source(db, actor, now, segment_id, activity_id):
 
 
 async def perform(
-    settings, router, *, segment, activity, source, now, choice, cfg, baseline, focus, clock=utcnow
+    settings, router, *, segment, activity, source, now, choice, cfg, baseline, focus,
+    clock=utcnow, observation_fence=None,
 ):
     from ling.kernel.independent_activity import _decision, _initiative_taken
     from ling.kernel.work import boundaries
@@ -103,6 +104,8 @@ async def perform(
         return
     key = work.digest([actor, source])
     async with session_scope() as db:
+        if observation_fence is not None and not await observation_fence(db, lock=True):
+            return
         await work.serialize(db, "initiative:" + source)
         await work.serialize(db, actor)
         if await _initiative_taken(db, actor, source) or not await _source(
@@ -135,6 +138,8 @@ async def perform(
         result = Result(subject="self", recipient="self", outcome="unknown")
     when = max(now, clock())
     async with session_scope() as db:
+        if observation_fence is not None and not await observation_fence(db, lock=True):
+            return
         await work.serialize(db, actor)
         effective = await solitude.config(db, settings)
         if (

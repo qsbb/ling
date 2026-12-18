@@ -342,12 +342,16 @@ async def replan_on_observation_change(
 ) -> str:
     """Run in its own session. Checkpoint and quota commit *before* the remote model."""
     from ling.config import get_settings
-    from ling.domains.agenda.observation_sources import observe_agenda
+    from ling.domains.agenda.observation_sources import autonomous_life_epoch, observe_agenda
     from ling.infra.models import AgendaObservationCheckpointRow
     from ling.settings.window_policy import FixedConfigReader
 
     clock = monotonic()
     now = _aware(now)
+    settings = get_settings()
+    epoch = await autonomous_life_epoch(session, actor_id) if settings.autonomous_life_enabled else 0
+    if epoch is None:
+        return "autonomous_paused"
     tz, _ = await resolve_plan_timezone(session)
     day = plan_day_for(now, tz)
     plan = await load_day_plan(session, actor_id=actor_id, plan_day=day)
@@ -362,9 +366,11 @@ async def replan_on_observation_change(
         return await observe_agenda(
             session, actor_id=actor_id, mode="replan", now=at, timezone=tz,
             scope_start=now, scope_end=end, audience="actor", target=target_hint,
-            budget=360, settings=get_settings(),
+            budget=360, settings=settings,
         )
     facts = await observe(now)
+    if facts.required_omitted:
+        return "input_budget"
     key = {"actor_id": actor_id, "plan_day": day}
     checkpoint = await session.get(AgendaObservationCheckpointRow, key)
     if checkpoint and (
@@ -444,6 +450,9 @@ async def replan_on_observation_change(
         checkpoint.lease_until = moment + timedelta(minutes=5)
         await finish_behavior_call(session, call_id=call.call_id, state="failed", error_code=failure)
         return failure
+    if settings.autonomous_life_enabled and await autonomous_life_epoch(session, actor_id, lock=True) != epoch:
+        await finish_behavior_call(session, call_id=call.call_id, state="failed", error_code="stale")
+        return "stale"
     plan = await session.get(DayPlanRow, plan_id, with_for_update=True, populate_existing=True)
     if (plan is None or plan.actor_id != actor_id or int(plan.revision) != revision or moment >= end
             or (await observe(moment)).stamp != facts.stamp):

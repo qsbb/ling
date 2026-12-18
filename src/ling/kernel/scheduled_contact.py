@@ -9,6 +9,7 @@ from datetime import date, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
 from sqlalchemy import and_, func, or_, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ling.config import get_settings
@@ -20,6 +21,7 @@ from ling.domains.agenda.contacts import (
     PlanningContext,
     PlanningReader,
     contact_cue,
+    known_contact_need,
 )
 from ling.domains.agenda.contacts import edit_planned_window as edit_planned_window
 from ling.domains.agenda.intents import IntentService
@@ -34,7 +36,7 @@ from ling.domains.memory.self_timeline import SelfTimelineService
 from ling.domains.persona.service import active_persona_view
 from ling.domains.proactive.binding import target_fingerprint
 from ling.domains.proactive.draft import ActivityDraftInput
-from ling.domains.proactive.service import ProactivityService
+from ling.domains.proactive.service import ProactivityService, ShareDecision
 from ling.domains.proactive.sources import REASON_SCHEDULE_CONTACT
 from ling.domains.relationship.preferences import share_pause
 from ling.infra.memory_privacy import active_message, open_purge_exists
@@ -47,6 +49,7 @@ from ling.infra.models import (
     NaturalPersonProfile,
     ProactiveOpportunity,
     RelationshipState,
+    ScheduleIntentionRow,
     ScheduleSegmentRow,
     SessionPolicyRow,
     Subject,
@@ -190,6 +193,112 @@ async def _topics(db: AsyncSession, actor: str, day: date, now: datetime) -> dic
 
 
 
+def _visible_inbound(window_id: str, subject_id: str, now: datetime):
+    return (
+        Message.window_id == window_id, Message.sender_subject_id == subject_id,
+        Message.role == "user", Message.recovery_record_only.is_(False),
+        Message.retracted_at.is_(None), Message.memory_hidden_at.is_(None),
+        Message.recalled_at.is_(None), Message.state == "completed", Message.created_at <= now,
+    )
+
+
+def _seen_carrier(window_id: str, subject_id: str, now: datetime):
+    return select(Message).where(
+        *_visible_inbound(window_id, subject_id, now),
+        or_(Message.seen_at.is_not(None), Message.attention_state == "seen"),
+        ~select(MemorySourceForgetMarker.message_id).where(
+            MemorySourceForgetMarker.message_id == Message.id,
+        ).exists(),
+    ).execution_options(populate_existing=True)
+
+
+def _message_topic(message: Message) -> str:
+    material = json.dumps([message.window_id, message.sender_subject_id, message.sequence, message.text])
+    revision = hashlib.sha256(material.encode()).hexdigest()
+    return f"message:{message.id}:{revision}"
+
+
+async def _scoped_topics(
+    db: AsyncSession, window: Window, subject: Subject, now: datetime, *, reference: str | None = None,
+) -> dict[str, str]:
+    # The independently available basis must already be known in this exact private
+    # conversation. Mere actor intent or public-looking paraphrase is not an invitation.
+    policy = await published_memory_policy(db)
+    if subject.trust_level == "stranger" or policy.max_injected_memories <= 0 or policy.records_on_request:
+        return {}
+    query = _seen_carrier(window.id, subject.id, now).where(
+        Message.created_at >= now - timedelta(days=policy.max_retention_days),
+    )
+    if reference is not None:
+        kind, _, rest = reference.partition(":")
+        source_id, sep, _ = rest.partition(":")
+        if kind != "message" or not sep or not source_id:
+            return {}
+        query = query.where(Message.id == source_id)
+    known = list(await db.scalars(query.order_by(Message.sequence.desc()).limit(3)))
+    result = {}
+    for item in known:
+        if (
+            not item.text.strip() or item.context_sources
+            or item.attachments_json or item.attachment_display
+            or item.reply_to_message_id or await has_forward_preview(db, window, item)
+        ):
+            continue
+        token = _message_topic(item)
+        if reference is None or token == reference:
+            result[token] = item.text[:160]
+    return result
+
+
+def _life_request(row: ProactiveOpportunity) -> bool:
+    return (
+        (row.source_event_id or "").startswith(CONTACT_PLAN_REF)
+        and (row.dedupe_key or "").startswith("schedule_contact:request:")
+    )
+
+
+async def _inbound_version(db: AsyncSession, row: ProactiveOpportunity, now: datetime) -> tuple[int, bool]:
+    # Only metadata, never an unread text column (nor an ORM Message object).
+    query = select(
+        func.coalesce(func.max(Message.sequence), 0),
+        func.count().filter(Message.attention_state == "unseen", Message.seen_at.is_(None)),
+    ).where(*_visible_inbound(row.target_window_id or "", row.subject_id or "", now))
+    sequence, unread = (await db.execute(query)).one()
+    return int(sequence), bool(unread)
+
+
+async def modern_contact_has_unread(
+    db: AsyncSession, row: ProactiveOpportunity, now: datetime,
+) -> bool:
+    return (
+        _life_request(row) and row.not_before is not None
+        and row.not_before <= now < row.expires_at and (await _inbound_version(db, row, now))[1]
+    )
+
+
+async def _purpose_revision(db: AsyncSession, actor: str, reference: str | None) -> int | None:
+    if not reference:
+        return None
+    return await db.scalar(select(ScheduleIntentionRow.revision).where(
+        ScheduleIntentionRow.id == reference, ScheduleIntentionRow.actor_id == actor,
+        ScheduleIntentionRow.state.in_(("planned", "confirmed", "proposed")),
+    ))
+
+
+async def _same_live_request(
+    db: AsyncSession, *, key: str, actor: str, recipient: Recipient, now: datetime,
+) -> ProactiveOpportunity | None:
+    return await db.scalar(select(ProactiveOpportunity).where(
+        ProactiveOpportunity.dedupe_key == key, ProactiveOpportunity.actor_id == actor,
+        ProactiveOpportunity.subject_id == recipient.subject, ProactiveOpportunity.target_window_id == recipient.window,
+        ProactiveOpportunity.reason_code == REASON_SCHEDULE_CONTACT,
+        ProactiveOpportunity.state.in_(("candidate", "bound_candidate", "dispatching")),
+        ProactiveOpportunity.expires_at > now,
+        ProactiveOpportunity.source_consent_revision == recipient.revision,
+        ProactiveOpportunity.source_target_fingerprint == recipient.fingerprint,
+    ))
+
+
 async def _legacy_planning_situation(
     db: AsyncSession, actor: str, day: date, now: datetime, refining: bool, settings: Settings,
 ) -> tuple[dict[str, object], bool]:
@@ -259,12 +368,13 @@ def planning_reader(db: AsyncSession, actor: str, settings: Settings) -> Plannin
                     info["人设"] = persona.decision_context(purpose="agenda", audience="background", limit=100)
                 # The modern refine contract only changes subsegments, not contacts.
                 return PlanningContext(info, has_private_state=private, observation=observation)
+        strict = settings.agenda_observation_enabled and settings.autonomous_life_enabled
         dialogue = await published_dialogue_policy(db)
         if (
             not dialogue.proactive_delivery_enabled or dialogue.proactive_daily_limit <= 0
             or await agenda_contact_paused(db, actor)
         ):
-            return PlanningContext(info, has_private_state=private, observation=observation)
+            return PlanningContext(info, has_private_state=private, observation=observation, strict_contact=strict)
         people, routes = await _contacts(db, actor, day, now, settings, subject_id=target_subject_id)
         if people:
             info["对方当地勿扰"] = [
@@ -296,36 +406,94 @@ def planning_reader(db: AsyncSession, actor: str, settings: Settings) -> Plannin
             refs = sorted(set(choice.authored_refs))
             if refs and not set(refs) <= await current_authored_references(db, actor, now):
                 return None
-            # Reasons remain internal. Only a revalidated evidence reference can supply draft material.
-            metadata = json.dumps(
-                {"motive": choice.motive, "cue": choice.cue, "topic": choice.topic_ref, "facts": refs},
-                ensure_ascii=False, separators=(",", ":"),
-            )
+            # Keep the same request across plan revisions/days and changed time windows.
+            # A different proved need or intended purpose is independent, even in the same chat.
+            payload: dict[str, object] = {
+                "motive": choice.motive, "cue": choice.cue, "topic": choice.topic_ref, "facts": refs,
+            }
+            if strict:
+                if not choice.need_ref or not choice.topic_ref:
+                    return None
+                window = await db.get(Window, recipient.window, populate_existing=True)
+                person = await db.get(Subject, recipient.subject, populate_existing=True)
+                if window is None or person is None or not await _scoped_topics(
+                    db, window, person, now, reference=choice.topic_ref,
+                ):
+                    return None
+                payload.update(v=2, need=choice.need_ref, purpose=choice.purpose_ref)
+                identity = [actor, recipient.subject, recipient.window, choice.need_ref, choice.purpose_ref]
+                proposal = hashlib.sha256(json.dumps(identity).encode()).hexdigest()
+                key = f"schedule_contact:request:{proposal}"
+                if choice.purpose_ref and await _purpose_revision(db, actor, choice.purpose_ref) is None:
+                    return None
+                existing = await _same_live_request(db, key=key, actor=actor, recipient=recipient, now=now)
+                if existing is not None:
+                    # Finding the same need does not authorize editing or replaying a
+                    # previous delivery. Explicit rescheduling edits it in place.
+                    return existing.id
+            else:
+                proposal = hashlib.sha256(json.dumps([
+                    actor, plan_id, revision, recipient.subject, recipient.window,
+                    start.isoformat(), end.isoformat(), choice.topic_ref, *(refs or ()),
+                ]).encode()).hexdigest()
+                key = f"schedule_contact:action:{proposal}"
+            metadata = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
             if len(metadata) > 1000:
                 return None
-            # This key names a proposal in one committed plan revision. Rescheduling
-            # uses edit_planned_window, not a new proposal or text-based matching.
-            proposal = hashlib.sha256(json.dumps([
-                actor, plan_id, revision, recipient.subject, recipient.window,
-                start.isoformat(), end.isoformat(), choice.topic_ref, *(refs or ()),
-            ]).encode()).hexdigest()
-            item = await ProactivityService(db, actor_id=actor).propose(
-                kind=REASON_SCHEDULE_CONTACT, reason_code=REASON_SCHEDULE_CONTACT,
-                reason=metadata, visibility="actor_private",
-                subject_id=recipient.subject, target_window_id=recipient.window,
-                source_consent_revision=recipient.revision,
-                source_target_fingerprint=recipient.fingerprint,
-                source_event_id=f"{CONTACT_PLAN_REF}{plan_id}",
-                dedupe_key=f"schedule_contact:action:{proposal}",
-                not_before=start, best_until=end,
-            )
-            return item.opportunity_id if item is not None else None
+            async def propose():
+                return await ProactivityService(db, actor_id=actor).propose(
+                    kind=REASON_SCHEDULE_CONTACT, reason_code=REASON_SCHEDULE_CONTACT,
+                    reason=metadata, visibility="actor_private",
+                    subject_id=recipient.subject, target_window_id=recipient.window,
+                    source_consent_revision=recipient.revision,
+                    source_target_fingerprint=recipient.fingerprint,
+                    source_event_id=f"{CONTACT_PLAN_REF}{plan_id}",
+                    dedupe_key=key, not_before=start, best_until=end,
+                )
 
-        topics = await _topics(db, actor, day, now) if people else {}
-        aliases = {f"t{index}": topic for index, topic in enumerate(topics.items(), 1)}
+            if not strict:
+                item = await propose()
+                return item.opportunity_id if item is not None else None
+            try:
+                # Adjacent days lock different plan rows. Let the shared unique index
+                # serialize the same request without cancelling the rest of a losing plan.
+                async with db.begin_nested():
+                    item = await propose()
+            except IntegrityError as exc:
+                cause = getattr(exc.orig, "__cause__", None)
+                constraint = (
+                    getattr(exc.orig, "constraint_name", None)
+                    or getattr(getattr(exc.orig, "diag", None), "constraint_name", None)
+                    or getattr(cause, "constraint_name", None)
+                )
+                if constraint != "ux_proactive_dedupe":
+                    raise
+                item = None
+            if item is not None:
+                return item.opportunity_id
+            existing = await _same_live_request(db, key=key, actor=actor, recipient=recipient, now=now)
+            return existing.id if existing is not None else None
+
+
+        scoped: dict[str, str] = {}
+        if strict:
+            aliases = {}
+            for alias, allowed in routes.items():
+                window = await db.get(Window, allowed.window)
+                person = await db.get(Subject, allowed.subject)
+                if window is None or person is None:
+                    continue
+                for token, title in (await _scoped_topics(db, window, person, now)).items():
+                    name = f"t{len(aliases) + 1}"
+                    aliases[name] = (token, title)
+                    scoped[name] = alias
+        else:
+            topics = await _topics(db, actor, day, now) if people else {}
+            aliases = {f"t{index}": topic for index, topic in enumerate(topics.items(), 1)}
         return PlanningContext(
-            info, people, register, aliases, has_private_state=private,
+            info, people, None if strict else register, aliases, has_private_state=private,
             register_window=register_window if settings.agenda_observation_enabled else None, observation=observation,
+            strict_contact=strict, scoped_topics=scoped,
         )
 
     return read
@@ -349,7 +517,7 @@ async def planned_target(
 
 async def scheduled_input(
     db: AsyncSession, row: ProactiveOpportunity, now: datetime,
-) -> ActivityDraftInput | None:
+) -> ActivityDraftInput | ShareDecision | None:
     """Rebuild the single-recipient context. Never forward a mixed-audience title or motive."""
     if (row.source_event_id or "").startswith(CONTACT_PLAN_REF):
         return await _window_input(db, row, now)
@@ -415,13 +583,16 @@ async def scheduled_input(
 
 async def _control_revision(db: AsyncSession, actor_id: str) -> str:
     control = await db.get(AgendaObservationControlRow, actor_id, populate_existing=True)
-    return str(control.revision) if control else "0"
+    # The public CAS revision advances for either toggle, but only a contact
+    # pause/resume invalidates a drafting authorization.
+    return str(control.revision - control.autonomous_epoch) if control else "0"
 
 
 def modern_contact_disabled(row: ProactiveOpportunity) -> bool:
     return (
         (row.source_event_id or "").startswith(CONTACT_PLAN_REF)
-        and not get_settings().agenda_observation_enabled
+        and (not get_settings().agenda_observation_enabled
+             or (_life_request(row) and not get_settings().autonomous_life_enabled))
     )
 
 
@@ -443,7 +614,7 @@ async def modern_contact_window_busy(
 
 async def _window_input(
     db: AsyncSession, row: ProactiveOpportunity, now: datetime,
-) -> ActivityDraftInput | None:
+) -> ActivityDraftInput | ShareDecision | None:
     from ling.domains.agenda.observation_sources import observe_agenda
     from ling.infra.agenda_source_refs import current_authored_references
 
@@ -466,9 +637,13 @@ async def _window_input(
         metadata: Any = json.loads(row.reason)
     except ValueError:
         return None
+    life = _life_request(row)
+    fields = {"motive", "cue", "topic", "facts"}
+    if life:
+        fields |= {"v", "need", "purpose"}
     if (
         not isinstance(metadata, dict)
-        or set(metadata) - {"motive", "cue", "topic", "facts"}
+        or set(metadata) - fields
         or not isinstance(metadata.get("motive"), str)
         or not isinstance(metadata.get("cue"), str)
         or ("topic" not in metadata or metadata["topic"] is not None and not isinstance(metadata["topic"], str))
@@ -481,7 +656,27 @@ async def _window_input(
         return None
     topic_ref = metadata["topic"]
     topic = None
-    if topic_ref:
+    inbound_version = None
+    purpose_revision = None
+    if life:
+        if (
+            metadata.get("v") != 2 or not isinstance(metadata.get("need"), str)
+            or not metadata["need"].startswith("need:") or not topic_ref
+        ):
+            return None
+        purpose = metadata.get("purpose")
+        if purpose is not None and (
+            not isinstance(purpose, str)
+            or (purpose_revision := await _purpose_revision(db, row.actor_id, purpose)) is None
+        ):
+            return None
+        inbound_version, unread = await _inbound_version(db, row, now)
+        if unread:
+            return None
+        topic = (await _scoped_topics(db, window, person, now, reference=topic_ref)).get(topic_ref)
+        if topic is None:
+            return None
+    elif topic_ref:
         topic = (await _topics(db, row.actor_id, plan_day_for(now, plan.timezone), now)).get(topic_ref)
         if topic is None:
             return None
@@ -491,13 +686,17 @@ async def _window_input(
         target=topic or metadata["cue"], budget=550, settings=get_settings(),
     )
     actor = await observe_agenda(db, **args, audience="actor")
+    if life and (actor.required_omitted or not known_contact_need(actor, metadata["need"])):
+        # There is still an authorized topic, but the reason to consider this
+        # request can no longer be checked. It's not a decision to abandon it.
+        return ShareDecision("原需求的现状暂不可核实，先不联系")
     # Do not let a private selector supply text or a retrieval hint to the recipient stage.
     args["target"] = topic
-    recipient = await observe_agenda(db, **args, audience="recipient")
+    recipient = None if life else await observe_agenda(db, **args, audience="recipient")
     recipient_context: dict[str, object] = {
         "recipient": (normalize_display_name(person.display_name) or "")[:24] if person.trust_level != "stranger" else "",
         "topic": topic,
-        "facts": recipient.model_facts(),
+        "facts": recipient.model_facts() if recipient else [],
     }
     decision_context: dict[str, object] = {
         "mode": "contact", "target": "c1", "now": now.isoformat(), "timezone": timezone,
@@ -507,7 +706,10 @@ async def _window_input(
     }
     policy = await published_memory_policy(db)
     latest = None
-    if person.trust_level != "stranger" and policy.max_injected_memories > 0 and not policy.records_on_request:
+    if (
+        not life and person.trust_level != "stranger"
+        and policy.max_injected_memories > 0 and not policy.records_on_request
+    ):
         latest = await db.scalar(select(Message).where(
             Message.window_id == window.id, Message.role == "user", Message.sender_subject_id == person.id,
             Message.recovery_record_only.is_(False), active_message(),
@@ -523,10 +725,13 @@ async def _window_input(
     )
     if notes:
         decision_context["relationship"] = notes
+    if life:
+        decision_context["releasable_topic"] = {"id": "s1", "text": topic}
     # Bind the draft to the admitted material, excluding ephemeral display time.
-    context_hash = hashlib.sha256(json.dumps(
-        [recipient_context, actor.stamp, recipient.stamp], sort_keys=True, ensure_ascii=False,
-    ).encode()).hexdigest()
+    binding = [recipient_context, actor.stamp, recipient.stamp if recipient else None]
+    if life:
+        binding += [topic_ref, inbound_version, purpose_revision, row.not_before.isoformat(), row.expires_at.isoformat()]
+    context_hash = hashlib.sha256(json.dumps(binding, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
     return ActivityDraftInput(
         {"action": row.id, "context": context_hash, "agenda_control": await _control_revision(db, row.actor_id)},
         recipient_context, decision_context=decision_context,

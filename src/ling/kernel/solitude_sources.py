@@ -5,14 +5,16 @@ from __future__ import annotations
 import hashlib
 import json
 from dataclasses import dataclass
+from datetime import datetime
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ling.config import Settings
 from ling.domains.desktop import local_workshop
+from ling.domains.evidence import EvidenceKind, activity_evidence_kind
 from ling.domains.memory.recall import _bm25_scores
-from ling.infra.models import ActivityRow, ScheduleSegmentRow
+from ling.infra.models import ActivityRow, Persona, ScheduleSegmentRow, utcnow
 
 # Only a bounded selection is quoted. Explicit lookup can search older versions
 # in the authorised workshop inventory, using no other model or search provider.
@@ -43,6 +45,7 @@ def works(settings: Settings, *, query: str = "", skip: set[str] | None = None) 
     except (OSError, ValueError):
         return []
     candidates = []
+    digests = set()
     for file in files:
         if skip and "work:" + file in skip:
             continue
@@ -50,8 +53,9 @@ def works(settings: Settings, *, query: str = "", skip: set[str] | None = None) 
             item = _work(settings, file)
         except OSError:
             continue
-        if item:
+        if item and item.digest not in digests:
             candidates.append(item)
+            digests.add(item.digest)
         if not query and len(candidates) == MAX_EXCERPTS:
             break
     if not query:
@@ -104,20 +108,102 @@ async def activity(
     return Original("slot:" + activity_id, digest, material)
 
 
+def readable(settings: Settings, *, skip: set[str] | None = None) -> list[str]:
+    """A small menu of candidates. Listing does not open or mark anything read."""
+    try:
+        files = local_workshop.inventory(settings.data_dir, settings.actor_id)
+    except (OSError, ValueError):
+        return []
+    return [f for f in files if "work:" + f not in (skip or set())][:MAX_EXCERPTS]
+
+
+def one_work(settings: Settings, file: str) -> Original | None:
+    try:
+        return _work(settings, file)
+    except OSError:
+        return None
+
+
+def gap_original(settings: Settings, boundary_id: str, entry: dict) -> Original:
+    """Hash the original offer, never a guessed completed activity or current event lease."""
+    raw = {
+        "actor": settings.actor_id, "boundary": boundary_id,
+        **{k: entry.get(k) for k in ("start_at", "end_at", "plan_day", "timezone", "reflection_generation")},
+    }
+    digest = hashlib.sha256(json.dumps(raw, default=str, sort_keys=True).encode()).hexdigest()
+    return Original("gap:" + boundary_id, digest, {})
+
+
+async def verified_draft(
+    db: AsyncSession, settings: Settings, *, activity_id: str | None = None, prior_id: str | None = None,
+    now: datetime | None = None,
+) -> Original | None:
+    """The observed save is a fact. The derived wording is never an independent source."""
+    query = select(ActivityRow).where(
+        ActivityRow.actor_id == settings.actor_id, ActivityRow.visibility == "actor_private",
+        ActivityRow.origin == "tool_receipt", ActivityRow.kind == "writing", ActivityRow.state == "completed",
+        ActivityRow.checkpoint["solitude_draft"].is_not(None), ActivityRow.ended_at <= (now or utcnow()),
+    )
+    if activity_id:
+        query = query.where(ActivityRow.id == activity_id)
+    if prior_id:
+        query = query.where(ActivityRow.checkpoint["solitude_draft"]["prior_id"].as_string() == prior_id)
+    rows = await db.scalars(query.order_by(ActivityRow.ended_at.desc()).limit(8))
+    for row in rows:
+        if activity_evidence_kind(row) is not EvidenceKind.observed:
+            continue
+        proof = row.checkpoint.get("solitude_draft")
+        if not isinstance(proof, dict):
+            continue
+        try:
+            digest = local_workshop.derived_digest(settings.data_dir, settings.actor_id, proof["file"])
+        except (KeyError, OSError, ValueError):
+            continue
+        if digest == proof.get("sha256") and (row.attention or {}).get("receipt_ref") == "workshop:" + digest:
+            return Original("draft_receipt:" + row.id, digest, {"text": "已保存并逐字核对一份自己的私稿。"})
+    return None
+
+
+def source_types(sources: dict[str, str]) -> list[str]:
+    labels = {"observation": "观察", "gap": "独处时段", "work": "本人作品", "slot": "既有活动", "persona": "人设", "draft_receipt": "实际作品回执"}
+    return sorted({labels[k.partition(":")[0]] for k in sources if k.partition(":")[0] in labels})
+
+
 async def available(
     db: AsyncSession, settings: Settings, sources: dict[str, str], *, lock: bool = False,
+    now: datetime | None = None,
 ) -> bool | None:
+    observation_refs = {}
     for key, digest in sorted(sources.items()):
         kind, _, ident = key.partition(":")
+        if kind == "observation":
+            observation_refs[key] = digest
+            continue
+        if kind == "persona":
+            revision = await db.scalar(select(Persona.revision).where(Persona.id == ident))
+            if revision is None or str(revision) != digest:
+                return False
+            continue
         if kind == "work":
             try:
                 material = _work(settings, ident)
             except OSError:
                 return None
+        elif kind == "draft_receipt":
+            material = await verified_draft(db, settings, activity_id=ident, now=now)
         elif kind == "slot":
             material = await activity(db, settings, ident, lock=lock)
+        elif kind == "gap":
+            from ling.kernel import life_boundary
+
+            entry = await life_boundary.origin(db, settings, ident)
+            material = gap_original(settings, ident, entry) if entry else None
         else:
             return False
         if not material or material.digest != digest:
             return False
+    if observation_refs:
+        from ling.domains.agenda.observation_sources import observation_dependencies_current
+
+        return await observation_dependencies_current(db, settings, observation_refs, now=now or utcnow())
     return True

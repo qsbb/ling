@@ -945,3 +945,8 @@
 .tl-agenda-controls input { min-width: 0; max-width: 100%; }
 .tl-observations { min-width: 0; overflow-wrap: anywhere; }
 .tl-observations textarea, .tl-observations select { max-width: 100%; min-width: 0; }
+
+.tl-private-reflection { min-width: 0; overflow-wrap: anywhere; }
+.tl-private-reflection form label { flex-basis: 100%; }
+.tl-private-reflection textarea { min-width: 0; max-width: 100%; }
+.tl-reflection-actions { display: flex; flex-wrap: wrap; gap: .5rem; }

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import math
-from hashlib import sha256
 from typing import Literal
 
 from fastapi import APIRouter, Query
@@ -24,6 +23,7 @@ from ling.api.deps import CurrentAuth, DbSession, SettingsDep
 from ling.api.errors import LingError
 from ling.api.routes.life_timeline import viewer_is_owner
 from ling.contracts.v1 import ErrorCode
+from ling.domains.agenda.observation_sources import lock_agenda_observation
 from ling.infra.agenda_source_refs import ACTOR_FACT_LIMIT
 from ling.infra.models import (
     AgendaObservationControlRow,
@@ -86,8 +86,7 @@ async def _authorize(auth: CurrentAuth, session: DbSession) -> None:
 
 async def _lock(session: DbSession, actor_id: str) -> None:
     # Serializes both creation-vs-creation and the bounded collection count.
-    token = int.from_bytes(sha256(f"agenda-observations:{actor_id}".encode()).digest()[:8], "big", signed=True)
-    await session.execute(select(func.pg_advisory_xact_lock(token)))
+    await lock_agenda_observation(session, actor_id)
 
 
 def _conflict() -> LingError:
@@ -119,6 +118,8 @@ async def list_observations(auth: CurrentAuth, session: DbSession, settings: Set
     return {
         "items": [_item(row) for row in rows],
         "contact_paused": bool(control and control.contact_paused),
+        "autonomous_paused": bool(control and control.autonomous_paused),
+        "autonomous_life_enabled": settings.autonomous_life_enabled,
         "revision": int(control.revision if control else 0),
     }
 
@@ -197,3 +198,27 @@ async def set_contact_pause(
         control.revision += 1
     await session.flush()
     return {"contact_paused": bool(control.contact_paused), "revision": control.revision}
+
+
+@router.put("/autonomous-pause")
+async def set_autonomous_life_pause(
+    body: ContactPauseBody, auth: CurrentAuth, session: DbSession, settings: SettingsDep,
+) -> dict:
+    await _authorize(auth, session)
+    actor = settings.actor_id
+    await _lock(session, actor)
+    control = await session.get(AgendaObservationControlRow, actor, with_for_update=True, populate_existing=True)
+    revision = int(control.revision if control else 0)
+    if body.expected_revision is not None and body.expected_revision != revision:
+        raise _conflict()
+    if control is None:
+        control = AgendaObservationControlRow(
+            actor_id=actor, autonomous_paused=False, autonomous_epoch=0, revision=0,
+        )
+        session.add(control)
+    if control.autonomous_paused != body.paused:
+        control.autonomous_paused = body.paused
+        control.revision += 1
+        control.autonomous_epoch += 1
+    await session.flush()
+    return {"autonomous_paused": bool(control.autonomous_paused), "revision": control.revision}

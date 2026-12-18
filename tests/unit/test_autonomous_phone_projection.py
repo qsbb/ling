@@ -1,0 +1,98 @@
+"""No DB/socket: exercise real phone role prompt and serialized provider-bound input."""
+from __future__ import annotations
+
+import json
+from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+import pytest
+
+from ling.domains.agenda.observation import ObservationRegistry, ObservationSource, OfferedFact
+from ling.kernel import phone_attention as phone
+from ling.kernel.visibility import GROUP_VISIBILITY
+
+
+@pytest.mark.parametrize(("enabled", "paused"), [(True, False), (True, True), (False, False)])
+async def test_phone_opening_receives_only_current_actor_observations(monkeypatch, enabled, paused):
+    at = datetime(2026, 12, 18, 10, tzinfo=UTC)
+    settings = SimpleNamespace(actor_id="self", autonomous_life_enabled=enabled,
+                               agenda_observation_enabled=True)
+    effective = SimpleNamespace(revision=1, persona_id="p", dialogue=SimpleNamespace(
+        quiet_start=(0, 0), quiet_end=(0, 0)), life=None)
+    cfg = SimpleNamespace(effective=AsyncMock(return_value=effective))
+    window = SimpleNamespace(id="private-window-id", actor_id="self", visibility=GROUP_VISIBILITY,
+                             archived=False, contact_unavailable=False, trusted_instance_key=("onebot", "private"),
+                             platform_account_ref="account", platform_reference="target")
+    notice = phone.Notification(window.id, window.trusted_instance_key,
+                                window.platform_account_ref, window.platform_reference, ("private-message-id",), at)
+    state = SimpleNamespace(is_watching=False, next_look_at=None)
+    service = SimpleNamespace(current=AsyncMock(return_value=state), reserve_opportunity=AsyncMock(return_value=True),
+                              interval_from_schedule=lambda _: SimpleNamespace(minutes=5, used_default=False))
+    schedule = SimpleNamespace(value=SimpleNamespace(kind="reading"))
+    monkeypatch.setattr(phone, "PhoneService", lambda *a, **k: service)
+    monkeypatch.setattr(phone, "current_schedule", AsyncMock(return_value=("UTC", schedule)))
+    monkeypatch.setattr(phone, "PersonaService", lambda *_: SimpleNamespace(get_or_none=AsyncMock(return_value=None)))
+    monkeypatch.setattr(phone, "PresenceService", lambda *a, **k: SimpleNamespace(snapshot=AsyncMock(return_value=(
+        SimpleNamespace(energy=50, social_load=10, availability="available")
+    ))))
+    monkeypatch.setattr(phone, "_interest", AsyncMock(return_value=False))
+    monkeypatch.setattr(phone, "current_worker_source", AsyncMock(return_value=True))
+    monkeypatch.setattr(phone, "utcnow", lambda: at + timedelta(seconds=1))
+    from ling.domains.presence import body
+
+    monkeypatch.setattr(body, "rest", AsyncMock(return_value=SimpleNamespace(occupied=False)))
+    monkeypatch.setattr(phone, "autonomous_life_paused", AsyncMock(return_value=paused))
+
+    fact = OfferedFact("private-key", "self", "作者观察", "v1", label="空余位置", value=0)
+    other = OfferedFact("other-key", "other", "作者观察", "v1", text="other actor secret")
+    offered = [fact, other]
+    requests = []
+
+    async def read(request):
+        requests.append(request)
+        return offered
+
+    registry = ObservationRegistry([ObservationSource("authored", "作者", read)])
+
+    async def observe(_session, request, _settings):
+        return await registry.observe(request)
+
+    monkeypatch.setattr(phone, "read_observation", observe)
+
+    serialized = []
+
+    async def stream(_cfg, **kwargs):
+        serialized.append(kwargs["messages"])
+        chunk = SimpleNamespace(delta='{"action":"look","index":1}', done=True, finish_reason="stop",
+                                kind="delta", provider_call_id=None, is_tool_event=lambda: False)
+        yield chunk, SimpleNamespace(error=None, tool_call_proposed=False, fallback_used=False)
+
+    session = SimpleNamespace(
+        commit=AsyncMock(),
+        get=AsyncMock(side_effect=lambda cls, *a, **k: window if cls is phone.Window else SimpleNamespace(
+            state="idle", next_look_at=at + timedelta(minutes=5))),
+        scalars=AsyncMock(return_value=["private-message-id"]),
+    )
+    due, picked = await phone._choose(
+        session, settings=settings, router=SimpleNamespace(stream=stream), config=cfg,
+        notices=[notice], now=at, effective=effective,
+    )
+    assert due == [window.id] and picked
+    payload = serialized[0][1].content
+    model = json.loads(payload)
+    assert model["当前计划类别"] == "reading"
+    assert "群通知" in model
+    assert not any(secret in payload for secret in (
+        "private-window-id", "private-message-id", "private-key", "other actor secret",
+    ))
+    assert await picked.authorized(session, settings.actor_id)
+    if enabled and not paused:
+        assert model["facts"][0]["value"] == 0 and "精力" not in model
+        assert requests[0].mode == "phone" and requests[0].audience == "actor"
+        assert requests[0].subject_id is None and requests[0].strict_time
+        offered.remove(fact)
+        assert not await picked.authorized(session, settings.actor_id)
+        assert session.scalars.await_count == 2  # denied before touching the notice the third time
+    else:
+        assert "facts" not in model and model["精力"] == 50 and not requests

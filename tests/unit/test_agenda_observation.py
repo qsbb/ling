@@ -84,3 +84,60 @@ async def test_scopes_known_audience_before_budget_and_versions():
     assert clipped.trim_one() is clipped
     no_match = await registry.observe(replace(r, subject_id="c"))
     assert no_match.model_facts() == tight.model_facts()[:1]
+
+
+@pytest.mark.asyncio
+async def test_strict_observation_dedupes_resampling_and_derived_roots_before_versioning():
+    root = OfferedFact(
+        "rain-a", "main", "院子雨声", "1", text="屋檐有雨声", original_ref="sensory:rain-a",
+        evidence="observed", observed_at=NOW - timedelta(minutes=5),
+    )
+    readings = [root]
+    summaries: list[OfferedFact] = []
+
+    async def original(_):
+        return readings
+
+    async def index(_):
+        return summaries
+
+    reg = ObservationRegistry((
+        ObservationSource("original", "原件", original),
+        ObservationSource("index", "摘要", index),
+    ))
+    req = request(strict_time=True, budget=900)
+    first = await reg.observe(req)
+    assert len(first.facts) == 1
+    expected = {("original", root.key): first.facts[0].binding()}
+    readings[0] = replace(root, observed_at=NOW - timedelta(minutes=1))
+    summaries.extend(
+        replace(root, key=f"summary-{v}", revision=str(v), text=f"派生摘要 {v}", evidence="derived")
+        for v in (2, 3)
+    )
+    repeat = await reg.observe(req)
+    assert repeat.stamp == first.stamp and repeat.deferred_count == 0
+    assert [item["text"] for item in repeat.model_facts()] == [root.text]
+    assert await reg.check_bindings(replace(req, budget=0), expected) is True
+    readings.append(replace(root, key="rain-b", original_ref="sensory:rain-b"))
+    assert len((second := await reg.observe(req)).facts) == 2 and second.stamp != first.stamp
+    readings[:] = []
+    assert not (await reg.observe(req)).model_facts()
+    assert await reg.check_bindings(req, expected) is False
+
+
+@pytest.mark.asyncio
+async def test_strict_future_scope_and_recheck_do_not_export_stale_or_future_content():
+    async def authored(_):
+        return [
+            OfferedFact("old", "main", "证据", "1", text="不可用的短期内容", label="短期",
+                        valid_until=NOW + timedelta(hours=1)),
+            OfferedFact("future", "main", "证据", "1", text="还没发生的内容",
+                        observed_at=NOW + timedelta(hours=1)),
+            OfferedFact("required", "main", "拦截", "1", text="必须完整观察", required=True),
+        ]
+    reg = ObservationRegistry((ObservationSource("known", "有界", authored),))
+    req = request(strict_time=True, scope_start=NOW + timedelta(hours=2))
+    saved = await reg.observe(req)
+    assert [item["text"] for item in saved.model_facts() if "text" in item] == ["必须完整观察"]
+    assert any(item["status"] == "expired" for item in saved.model_facts())
+    assert (await reg.observe(replace(req, budget=0))).required_omitted

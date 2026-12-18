@@ -13,7 +13,8 @@ from typing import Literal
 
 from ling.infra.agenda_source_refs import authored_reference_token
 
-Mode = Literal["outline", "refine", "replan", "contact"]
+Mode = Literal["outline", "refine", "replan", "contact", "solitude", "activity", "phone", "work"]
+MODES = ("outline", "refine", "replan", "contact", "solitude", "activity", "phone", "work")
 Audience = Literal["actor", "recipient"]
 Visibility = Literal["actor_private", "subject_private", "public"]
 FactValue = str | int | float | bool | None
@@ -46,9 +47,10 @@ class ObserveRequest:
     audience: Audience = "actor"
     target: str | None = None
     budget: int = 420
+    strict_time: bool = False
 
     def __post_init__(self) -> None:
-        if self.mode not in ("outline", "refine", "replan", "contact"):
+        if self.mode not in MODES:
             raise ValueError("unknown observation purpose")
         if self.audience not in ("actor", "recipient"):
             raise ValueError("unknown observation audience")
@@ -81,10 +83,18 @@ class OfferedFact:
     valid_until: datetime | None = None
     required: bool = False
     volatile: bool = False
+    # An adapter can explicitly name the same authoritative root across summaries.
+    # Only scope-safe material can contribute. An original wins over its paraphrase.
+    original_ref: str | None = None
+    evidence: str = ""
 
     def __post_init__(self) -> None:
         if not self.key or not self.actor_id or not self.revision:
             raise ValueError("fact needs immutable source identity and revision")
+        if self.original_ref is not None and (not self.original_ref or len(self.original_ref) > 192):
+            raise ValueError("bounded authoritative root required")
+        if len(self.key) > 256 or len(self.revision) > 256 or len(self.evidence) > 40:
+            raise ValueError("bounded source identity and basis required")
         if self.status not in ("known", "unknown", "missing", "expired", "read_failed", "upcoming"):
             raise ValueError("unsupported observation status")
         if self.visibility not in ("actor_private", "subject_private", "public"):
@@ -114,11 +124,14 @@ class OfferedFact:
         return self.subject_id == request.subject_id
 
     def at(self, request: ObserveRequest) -> OfferedFact | None:
+        if request.strict_time and self.observed_at and self.observed_at > request.now:
+            return None
         if self.valid_from and request.now < self.valid_from:
             if self.valid_from >= request.scope_end or request.audience == "recipient":
                 return None
             return replace(self, status="upcoming", value=None, text="", explanation="")
-        if self.valid_until and request.now >= self.valid_until:
+        at = max(request.now, request.scope_start) if request.strict_time else request.now
+        if self.valid_until and at >= self.valid_until:
             if request.audience == "recipient":
                 return None
             return replace(self, status="expired", value=None, text="", explanation="")
@@ -128,6 +141,8 @@ class OfferedFact:
         item: dict[str, object] = {"id": alias, "kind": self.kind, "status": self.status}
         if self.label:
             item["label"] = self.label
+        if self.evidence:
+            item["evidence"] = self.evidence
         if self.observed_at:
             item["observed_at"] = self.observed_at.isoformat(timespec="minutes")
         if self.valid_until:
@@ -166,6 +181,15 @@ class ObservedFact:
     source: str
     fact: OfferedFact
 
+    def binding(self) -> str:
+        # No role prose, account, or timestamp-only resampling is reconstructed from this hash.
+        f = self.fact
+        signature = [self.source, f.actor_id, f.key, f.original_ref, f.revision, f.visibility,
+                     f.subject_id, f.status, f.kind, f.evidence, f.label, f.text, f.value, f.unit,
+                     f.explanation, f.valid_from.isoformat() if f.valid_from else None,
+                     f.valid_until.isoformat() if f.valid_until else None]
+        return hashlib.sha256(json.dumps(signature, separators=(",", ":"), ensure_ascii=False).encode()).hexdigest()
+
 
 @dataclass(frozen=True)
 class Observation:
@@ -173,6 +197,8 @@ class Observation:
     stamp: str
     deferred_count: int = 0
     source_failure: bool = False
+    coverage: tuple[tuple[str, str], ...] = ()
+    required_omitted: bool = False
 
     @property
     def private(self) -> bool:
@@ -244,12 +270,16 @@ class ObservationRegistry:
             raise ValueError("source registration must have a unique stable identity and audience")
         self._sources[source.identity] = source
 
-    async def observe(self, request: ObserveRequest) -> Observation:
+    async def _collect(
+        self, request: ObserveRequest, from_sources: frozenset[str] | None = None,
+    ) -> tuple[list[tuple[str, OfferedFact]], frozenset[str], frozenset[str]]:
         # Adapters share a request session. No concurrent calls on that session.
         possible: list[tuple[str, OfferedFact]] = []
-        versions: list[tuple[str, str, str, str]] = []
-        failure = False
+        available: set[str] = set()
+        failed: set[str] = set()
         for source in sorted(self._sources.values(), key=lambda item: item.identity):
+            if from_sources is not None and source.identity not in from_sources:
+                continue
             if request.audience not in source.audiences:
                 continue
             try:
@@ -257,7 +287,7 @@ class ObservationRegistry:
             except Exception:  # a bounded source failure is not a claim that its value is zero
                 if request.audience != "actor":
                     continue
-                failure = True
+                failed.add(source.identity)
                 offered = [OfferedFact(
                     key="unavailable", actor_id=request.actor_id,
                     kind="读取情况", revision="read_failed",
@@ -272,15 +302,63 @@ class ObservationRegistry:
                     continue
                 unique.add(item.key)
                 possible.append((source.identity, item))
-                if source.change_tracked and not item.volatile:
-                    versions.append((source.identity, item.key, item.revision, item.status))
+            if request.audience == "actor" or unique:
+                available.add(source.identity)
+        return possible, frozenset(available), frozenset(failed)
+
+    async def check_bindings(self, request: ObserveRequest, expected: dict[tuple[str, str], str]) -> bool | None:
+        if not expected:
+            return True
+        possible, _, failed = await self._collect(request, frozenset(source for source, _ in expected))
+        current = {
+            (source, fact.key): ObservedFact("", source, fact).binding()
+            for source, fact in possible if fact.status != "read_failed"
+        }
+        uncertain = False
+        for key, digest in expected.items():
+            if key[0] in failed:
+                uncertain = True
+            elif current.get(key) != digest:
+                return False
+        return None if uncertain else True
+
+    async def observe(self, request: ObserveRequest) -> Observation:
+        possible, available, failed = await self._collect(request)
         words = _words(request.target or "")
         possible.sort(key=lambda pair: _score(pair[1], request, words, pair[0]), reverse=True)
-        chosen: list[ObservedFact] = []
+        roots: set[str] = set()
+        raw_roots = {f.original_ref for _, f in possible if f.original_ref and f.evidence != "derived"}
+        distinct: list[tuple[str, OfferedFact]] = []
         for source, item in possible:
+            root = item.original_ref
+            if item.evidence == "derived" and (request.strict_time or root in raw_roots):
+                # A summary is not an independent observation. In strict mode, it
+                # cannot revive a missing/withdrawn original either.
+                continue
+            if root:
+                if root in roots:
+                    continue
+                roots.add(root)
+            distinct.append((source, item))
+        versions = [
+            (source, fact.key, ObservedFact("", source, fact).binding() if request.strict_time else fact.revision,
+             fact.status)
+            for source, fact in distinct
+            if self._sources[source].change_tracked and not fact.volatile
+        ]
+        chosen: list[ObservedFact] = []
+        missed_sources: set[str] = set()
+        required_omitted = False
+        for source, item in distinct:
             alias = f"f{len(chosen) + 1}"
             proposed = [x.fact.model_value(x.alias) for x in chosen] + [item.model_value(alias)]
             if estimate_fact_tokens(proposed) <= request.budget:
                 chosen.append(ObservedFact(alias, source, item))
+            else:
+                missed_sources.add(source)
+                required_omitted |= item.required
         stamp = hashlib.sha256(json.dumps(sorted(versions), separators=(",", ":")).encode()).hexdigest()
-        return Observation(tuple(chosen), stamp, len(possible) - len(chosen), failure)
+        # A recipient receives no coverage label for any adapter it couldn't read.
+        coverage = tuple((source, "read_failed" if source in failed else "partial" if source in missed_sources
+                          else "complete") for source in sorted(available)) if request.audience == "actor" else ()
+        return Observation(tuple(chosen), stamp, len(distinct) - len(chosen), bool(failed), coverage, required_omitted)

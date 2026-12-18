@@ -10,7 +10,10 @@ from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ling.config import Settings
+from ling.domains.agenda.timeline import resolve_plan_timezone
+from ling.infra.security import new_id
 from ling.infra.solitude import SolitudeReflection
+from ling.models.quota import local_day
 from ling.ports.config import EffectiveConfig
 
 
@@ -20,6 +23,7 @@ class Thought:
     kind: str
     text: str
     sources: dict[str, str]
+    updated_at: datetime
 
     def render(self) -> dict:
         return {"未决问题" if self.kind == "question" else "以前的体会": self.text}
@@ -51,12 +55,17 @@ async def clear(
 async def current(
     db: AsyncSession, settings: Settings, cfg: EffectiveConfig, now: datetime,
     *, validate: Callable[[dict[str, str]], Awaitable[bool | None]], prune: bool = True,
+    include_shelved: bool = False,
 ) -> Thought | None:
     if cfg.memory.max_injected_memories <= 0:
         return None
     latest = await db.scalar(_latest(settings.actor_id, cfg.persona_id))
     if not latest or not latest.text or latest.created_at > now:
         return None
+    if latest.kind == "shelved" and not include_shelved:
+        timezone, _ = await resolve_plan_timezone(db)
+        if local_day(latest.created_at, timezone) >= local_day(now, timezone):
+            return None
     expired = latest.created_at < now - timedelta(days=cfg.memory.max_retention_days)
     allowed = await validate(latest.sources) if latest.sources and not expired else False
     if not allowed:
@@ -66,7 +75,7 @@ async def current(
             latest.text = None
             latest.sources = {}
         return None
-    return Thought(latest.activity_id, latest.kind, latest.text, latest.sources)
+    return Thought(latest.activity_id, latest.kind, latest.text, latest.sources, latest.created_at)
 
 
 def _text(value: object) -> bool:
@@ -109,10 +118,60 @@ def conclusion(
 
 def remember(
     db: AsyncSession, *, settings: Settings, cfg: EffectiveConfig, now: datetime,
-    source_activity_id: str, prior: Thought | None, sources: dict[str, str], kind: str, text: str,
+    source_activity_id: str, prior: Thought | None, sources: dict[str, str], kind: str, text: str | None,
 ) -> None:
     db.add(SolitudeReflection(
         actor_id=settings.actor_id, persona_id=cfg.persona_id, activity_id=source_activity_id,
         parent_id=prior.activity_id if prior else None, created_at=now,
         sources=sources, text=text, kind=kind,
     ))
+
+def gap_decision(
+    answer: dict, *, allowed: set[str], basis: set[str], readable: set[str],
+    options: set[str], previous: str | None,
+) -> tuple[str, str | None] | None:
+    """Validate the exact per-round union, never interpret a note as an instruction."""
+    decision = answer.get("decision")
+    if not isinstance(decision, str) or decision not in allowed:
+        return None
+    fields = {"decision", "basis"}
+    if decision in {"keep", "revise"}:
+        fields.add("note")
+    if decision in {"read", "revise", "shelve", "drop", "choose"}:
+        fields.add("ref")
+    if set(answer) != fields:
+        return None
+    refs = answer["basis"]
+    if (not isinstance(refs, list) or any(not isinstance(ref, str) or ref not in basis for ref in refs)
+            or len(refs) != len(set(refs))):
+        return None
+    ref = answer.get("ref")
+    if "ref" in fields and not isinstance(ref, str):
+        return None
+    if decision == "read":
+        return (decision, ref) if ref in readable else None
+    if decision == "choose":
+        return (decision, ref) if ref in options else None
+    if decision in {"revise", "shelve", "drop"} and ref != previous:
+        return None
+    if "note" in fields:
+        note = answer["note"]
+        return (decision, note.strip()) if _text(note) else None
+    return decision, None
+
+
+async def correct(
+    db: AsyncSession, *, settings: Settings, cfg: EffectiveConfig, now: datetime,
+    expected_activity_id: str, text: str, validate: Callable[[dict[str, str]], Awaitable[bool | None]],
+) -> Thought | None:
+    """Under the publication lock, replace the visible head without changing persona or sources."""
+    if not _text(text):
+        return None
+    prior = await current(db, settings, cfg, now, validate=validate, prune=False, include_shelved=True)
+    if not prior or prior.activity_id != expected_activity_id:
+        return None
+    ident = new_id("note")
+    stamp = max(now, prior.updated_at + timedelta(microseconds=1))
+    remember(db, settings=settings, cfg=cfg, now=stamp, source_activity_id=ident,
+             prior=prior, sources=prior.sources, kind="reflection", text=text.strip())
+    return Thought(ident, "reflection", text.strip(), prior.sources, stamp)

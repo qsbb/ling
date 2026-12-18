@@ -50,6 +50,7 @@ from ling.kernel.autonomy import make_situation_reader
 from ling.kernel.intent_handoff import contact_grant_current, speech_source_available
 from ling.kernel.scheduled_contact import (
     modern_contact_disabled,
+    modern_contact_has_unread,
     modern_contact_window_busy,
     scheduled_input,
 )
@@ -373,8 +374,14 @@ async def activity_draft_context(
             return ShareDecision("可选日程联系已暂停")
         if await modern_contact_window_busy(session, row, now):
             return ShareDecision("当前有已确认安排，稍后复核")
+        if await modern_contact_has_unread(session, row, now):
+            return ShareDecision("原私聊有未读来信，暂缓联系")
         inputs = await scheduled_input(session, row, now)
+        if isinstance(inputs, ShareDecision):
+            return inputs
         if inputs is None:
+            if await modern_contact_has_unread(session, row, now):
+                return ShareDecision("原私聊有未读来信，暂缓联系")
             return ShareDecision("私聊计划或授权已失效", True)
         block = await share_decision(session, row, now=now, scheduled=inputs, continuation=continuation)
     else:
@@ -449,8 +456,14 @@ async def share_decision(
             return ShareDecision("可选日程联系已暂停")
         if await modern_contact_window_busy(session, row, now):
             return ShareDecision("当前有已确认安排，稍后复核")
+        if await modern_contact_has_unread(session, row, now):
+            return ShareDecision("原私聊有未读来信，暂缓联系")
         scheduled = scheduled or await scheduled_input(session, row, now)
+        if isinstance(scheduled, ShareDecision):
+            return scheduled
         if scheduled is None:
+            if await modern_contact_has_unread(session, row, now):
+                return ShareDecision("原私聊有未读来信，暂缓联系")
             return ShareDecision("私聊计划或授权已失效", True)
         expected = scheduled.references
         topic += f" {scheduled.context.get('topic') or scheduled.context.get('当时想聊', '')}"

@@ -18,7 +18,138 @@ type Observation = {
   unit: string; explanation: string; status: 'known' | 'unknown' | 'missing';
   enabled: boolean; valid_from: string | null; valid_until: string | null;
 };
-type Observations = { items: Observation[]; contact_paused: boolean; revision: number };
+type Observations = {
+  items: Observation[]; contact_paused: boolean; revision: number;
+  autonomous_life_enabled?: boolean; autonomous_paused?: boolean;
+};
+type Reflection = {
+  activity_id: string; kind: string; text: string;
+  updated_at?: string | null; source_types?: string[];
+};
+type ReflectionDraft = { activityId: string; text: string };
+const REFLECTION = '/v1/life/reflection';
+
+function accessDenied(cause: unknown) {
+  return cause instanceof ApiError && [401, 403, 404].includes(cause.status);
+}
+
+function ReflectionControls({ timezone }: { timezone: string }) {
+  const [note, setNote] = useState<Reflection | null>(null);
+  const [available, setAvailable] = useState(false);
+  const [draft, setDraft] = useState<ReflectionDraft | null>(null);
+  const [clearId, setClearId] = useState<string | null>(null);
+  const [pending, setPending] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [conflict, setConflict] = useState(false);
+  const [needsRead, setNeedsRead] = useState(false);
+  const [refresh, bump] = useState(0);
+
+  useEffect(() => {
+    let active = true;
+    const abort = new AbortController();
+    void request<Reflection | null>(REFLECTION, { signal: abort.signal, cache: 'no-store' }).then(current => {
+      if (!active) return;
+      setNote(current); setAvailable(true); setNeedsRead(false);
+      if (!current || ['deferred', 'dropped'].includes(current.kind)) {
+        setDraft(null); setConflict(false);
+      }
+    }).catch(cause => {
+      if (!active) return;
+      setNote(null); setAvailable(false);
+      setClearId(null);
+      if (accessDenied(cause)) {
+        setError(null); setDraft(null); setConflict(false);
+      } else {
+        setError('暂时无法读取个人理解。');
+      }
+    });
+    return () => { active = false; abort.abort(); };
+  }, [refresh]);
+
+  async function change(mode: 'edit' | 'clear', expectedId: string, draftText?: string) {
+    if (pending || needsRead || conflict || note?.activity_id !== expectedId) return;
+    setPending(true); setError(null);
+    try {
+      const current = await request<Reflection | null>(mode === 'edit' ? REFLECTION : REFLECTION + '/clear', {
+        method: mode === 'edit' ? 'PUT' : 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ expected_activity_id: expectedId, ...(mode === 'edit' ? { text: draftText } : {}) }),
+      });
+      setNote(mode === 'edit' ? current : null); setDraft(null); setClearId(null);
+    } catch (cause) {
+      setClearId(null);
+      if (accessDenied(cause)) {
+        setNote(null); setAvailable(false); setDraft(null); setConflict(false);
+      } else if (cause instanceof ApiError && cause.status === 409) {
+        setError(mode === 'edit'
+          ? '个人理解有新版本。请核对最新内容后再保存，你的输入仍在。'
+          : '个人理解有新版本，没有清除任何内容。请核对后再决定。');
+        setConflict(mode === 'edit');
+        setNote(null); setNeedsRead(true); bump(old => old + 1);
+      } else {
+        setError(mode === 'edit' ? '未能保存个人理解。' : '未能清除个人理解。');
+      }
+    } finally {
+      setPending(false);
+    }
+  }
+
+  if (!available && !error) return null;
+  const unavailableNote = note && ['deferred', 'dropped'].includes(note.kind);
+  const timestamp = note?.updated_at && Number.isFinite(Date.parse(note.updated_at))
+    ? new Intl.DateTimeFormat('zh-CN', {
+      timeZone: timezone, dateStyle: 'short', timeStyle: 'short',
+    }).format(new Date(note.updated_at)) : null;
+  const sourceTypes = note?.source_types;
+  return <details className="tl-private-reflection" data-testid="private-reflection">
+    <summary>个人理解（仅你可见）</summary>
+    {error ? <p role="alert">{error}{!available ? <> <button type="button" onClick={() => {
+      setError(null); bump(old => old + 1);
+    }}>重试读取个人理解</button></> : null}</p> : null}
+    {available && !needsRead && !note ? <p>没有可查看的个人理解。</p> : null}
+    {note && unavailableNote ? <p>{note.kind === 'deferred'
+      ? '这次暂缓形成个人理解。' : '这次没有保留个人理解。'}</p> : null}
+    {note && !unavailableNote ? <>
+      <p>{note.kind === 'question' ? '保留的问题' : '保留的个人理解'}：{note.text}</p>
+      {timestamp ? <p>更新时间：<time dateTime={note.updated_at ?? undefined}>{timestamp}</time></p> : null}
+      {sourceTypes?.length ? <p>来源类型：{sourceTypes.join('、')}</p> : null}
+      {!draft && !clearId ? <div className="tl-reflection-actions">
+        <button type="button" disabled={pending || needsRead} onClick={() => {
+          setError(null); setDraft({ activityId: note.activity_id, text: note.text });
+        }}>纠正个人理解</button>
+        <button type="button" disabled={pending || needsRead} onClick={() => {
+          setError(null); setClearId(note.activity_id);
+        }}>清除个人理解</button>
+      </div> : null}
+      {clearId ? <div>
+        <p>确定清除这条个人理解？清除后不会再使用这一条。</p>
+        <div className="tl-reflection-actions">
+          <button type="button" disabled={pending || clearId !== note.activity_id}
+            onClick={() => void change('clear', clearId)}>确认清除</button>
+          <button type="button" disabled={pending} onClick={() => setClearId(null)}>取消清除</button>
+        </div>
+      </div> : null}
+    </> : null}
+    {draft && available ? <form onSubmit={event => {
+      event.preventDefault();
+      if (draft.text.trim()) void change('edit', draft.activityId, draft.text.trim());
+    }}>
+      <label>修正内容 <textarea value={draft.text} maxLength={320} required onChange={event => {
+        const text = event.target.value;
+        setDraft(old => old ? { ...old, text } : old);
+      }} /></label>
+      {conflict && note && !unavailableNote && !needsRead ? <button type="button" onClick={() => {
+        setDraft({ ...draft, activityId: note.activity_id }); setConflict(false); setError(null);
+      }}>已核对最新内容，保留我的输入</button> : null}
+      <button type="submit" disabled={pending || conflict || needsRead || !draft.text.trim()
+        || draft.activityId !== note?.activity_id}>保存个人理解</button>
+      <button type="button" disabled={pending} onClick={() => {
+        setDraft(null); setConflict(false); setError(null);
+      }}>取消纠正</button>
+    </form> : null}
+  </details>;
+}
+
 type FactDraft = { key?: string; revision?: number; label: string; text: string; raw: string;
   valueType: 'none' | 'number' | 'boolean' | 'string'; unit: string; explanation: string;
   status: Observation['status']; enabled: boolean; from: string; until: string };
@@ -193,12 +324,12 @@ export function AgendaControls({ day, timezone, onChange }: {
   const [refresh, bump] = useState(0);
   useEffect(() => {
     let active = true;
-    void request<Controls>(`/v1/life/agenda-controls?date=${encodeURIComponent(day)}`)
+    void request<Controls>(`/v1/life/agenda-controls?date=${encodeURIComponent(day)}`, { cache: 'no-store' })
       .then(async (data) => {
         if (!active) return;
         setControls({ day, data });
         try {
-          const state = await request<Observations>(OBSERVATIONS);
+          const state = await request<Observations>(OBSERVATIONS, { cache: 'no-store' });
           if (active) {
             setObservations({ ...state, items: state.items ?? [] });
             setObservationsError(null);
@@ -229,7 +360,7 @@ export function AgendaControls({ day, timezone, onChange }: {
     timeZone: timezone, month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit',
   });
   const range = (entry: Entry) => `${date.format(new Date(entry.start))} 至 ${date.format(new Date(entry.end))}`;
-  async function mutate(path: string, method: 'PATCH' | 'PUT', body: object) {
+  async function mutate(path: string, method: 'PATCH' | 'PUT', body: object, refreshOnConflict = false) {
     if (busy) return;
     setBusy(true);
     setError(null);
@@ -239,7 +370,13 @@ export function AgendaControls({ day, timezone, onChange }: {
       bump((old) => old + 1);
       onChange();
     } catch (cause) {
-      setError(explainError(cause).reason);
+      if (refreshOnConflict && cause instanceof ApiError && cause.status === 409) {
+        setObservations(null);
+        setError('设置已在别处更新，正在刷新。请核对后再操作。');
+        bump(old => old + 1);
+      } else {
+        setError(explainError(cause).reason);
+      }
     } finally {
       setBusy(false);
     }
@@ -268,7 +405,16 @@ export function AgendaControls({ day, timezone, onChange }: {
           {observations.contact_paused ? '恢复日程主动联系' : '暂停日程主动联系'}
         </button>
       ) : null}
+      {observations?.autonomous_life_enabled === true && typeof observations.autonomous_paused === 'boolean' ? (
+        <button type="button" disabled={busy} className="button button--small" onClick={() =>
+          void mutate(`${OBSERVATIONS}/autonomous-pause`, 'PUT', {
+            paused: !observations.autonomous_paused, expected_revision: observations.revision,
+          }, true)}>
+          {observations.autonomous_paused ? '恢复自主生活' : '暂停自主生活'}
+        </button>
+      ) : observations?.autonomous_life_enabled === false ? <p>自主生活当前未启用。</p> : null}
       {error ? <p role="alert">{error}</p> : null}
+      <ReflectionControls timezone={timezone} />
       <ObservationControls state={observations} loadError={observationsError} busy={busy}
         changed={() => bump(old => old + 1)} />
       {(['consider', 'unknown', 'sent', 'delivered', 'failed', 'closed'] as const).map((state) => {

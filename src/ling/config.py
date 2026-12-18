@@ -158,6 +158,11 @@ class Settings:
         default_factory=lambda: _bool("LING_AGENDA_OBSERVATION_ENABLED", True),
     )
 
+    # New autonomous-life decisions remain opt-in during a reversible rollout.
+    autonomous_life_enabled: bool = field(
+        default_factory=lambda: _bool("LING_AUTONOMOUS_LIFE_ENABLED", False),
+    )
+
     # 角色默认身份（单角色）
     actor_id: str = field(default_factory=lambda: os.environ.get("LING_ACTOR_ID", "actor_ling"))
     persona_id: str = field(default_factory=lambda: os.environ.get("LING_PERSONA_ID", "persona_ling"))

@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import json
+from base64 import urlsafe_b64decode, urlsafe_b64encode
 from collections.abc import Awaitable, Callable, Iterable
 from datetime import datetime, timedelta
+from hashlib import sha256
 from typing import TYPE_CHECKING
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 
 from ling.domains.agenda.intents import IntentService
 from ling.domains.agenda.observation import (
@@ -35,11 +38,28 @@ ExtraSource = Callable[["AsyncSession", "Settings | None"], ObservationSource]
 _extra_sources: dict[str, ExtraSource] = {}
 
 
+async def lock_agenda_observation(db: AsyncSession, actor_id: str) -> None:
+    # Same lock as owner writes, including the case where no control row exists yet.
+    token = int.from_bytes(sha256(f"agenda-observations:{actor_id}".encode()).digest()[:8], "big", signed=True)
+    await db.execute(select(func.pg_advisory_xact_lock(token)))
+
+
 def register_agenda_source(identity: str, factory: ExtraSource) -> None:
     """Explicit module registration. Loading arbitrary adapters from state/config is not allowed."""
     if not identity or identity in _extra_sources:
         raise ValueError("agenda source already registered")
     _extra_sources[identity] = factory
+
+
+async def autonomous_life_paused(db: AsyncSession, actor_id: str) -> bool:
+    return await autonomous_life_epoch(db, actor_id) is None
+
+
+async def autonomous_life_epoch(db: AsyncSession, actor_id: str, *, lock: bool = False) -> int | None:
+    if lock:
+        await lock_agenda_observation(db, actor_id)
+    row = await db.get(AgendaObservationControlRow, actor_id, populate_existing=True)
+    return None if row and row.autonomous_paused else int(row.autonomous_epoch if row else 0)
 
 
 async def agenda_contact_paused(db: AsyncSession, actor_id: str) -> bool:
@@ -93,7 +113,7 @@ def _registry(db: AsyncSession, settings: Settings | None) -> ObservationRegistr
                 revision=authored_version(row),
                 label=_content_text(c.get("label"), 80), text=_content_text(c.get("text"), 300),
                 value=c.get("value"), unit=_content_text(c.get("unit"), 24),
-                explanation=_content_text(c.get("explanation"), 160), status=status,
+                explanation=_content_text(c.get("explanation"), 160), status=status, evidence="author_offered",
                 observed_at=row.updated_at, valid_from=row.valid_from, valid_until=row.valid_until,
             ))
         return for_row
@@ -108,6 +128,7 @@ def _registry(db: AsyncSession, settings: Settings | None) -> ObservationRegistr
         return [OfferedFact(
             row.intention_id, q.actor_id, "未来意向，不是约定或经历", str(row.horizon_rev),
             text=f"{row.title[:100]}（{row.state}，{row.target_start_day} 至 {row.target_end_day}）",
+            evidence="plan",
         ) for row in rows if row.visibility in {"actor_private", "public"}]
 
     if settings is not None and not settings.agenda_observation_enabled:
@@ -145,5 +166,69 @@ async def observe_agenda(
         actor_id=actor_id, mode=mode, now=now, timezone=timezone,
         scope_start=scope_start or now, scope_end=scope_end or now + timedelta(hours=12),
         subject_id=subject_id, audience=audience, target=target, budget=budget,
+        strict_time=bool(settings and settings.autonomous_life_enabled),
     )
+    return await read_observation(db, request, settings)
+
+
+async def read_observation(db: AsyncSession, request: ObserveRequest, settings: Settings | None) -> Observation:
+    if settings is not None and request.actor_id != settings.actor_id:
+        raise ValueError("observation actor does not match the runtime actor")
     return await _registry(db, settings).observe(request)
+
+
+def observation_dependencies(observation: Observation, request: ObserveRequest) -> dict[str, str]:
+    """Storage-only association links. Save no prompts, snippets or guessed references."""
+    if request.audience != "actor" or request.subject_id:
+        raise ValueError("retained autonomous notes may not depend on a recipient view")
+    refs: dict[str, str] = {}
+    for item in observation.facts:
+        if item.fact.volatile or item.fact.status not in {"known", "unknown", "missing"}:
+            continue
+        payload = [item.source, item.fact.key, request.mode, request.timezone,
+                   request.scope_start.isoformat(), request.scope_end.isoformat()]
+        token = urlsafe_b64encode(json.dumps(payload, separators=(",", ":")).encode()).decode().rstrip("=")
+        refs["observation:" + token] = item.binding()
+    return refs
+
+
+async def observation_dependencies_current(
+    db: AsyncSession, settings: Settings, refs: dict[str, str], *, now: datetime,
+) -> bool | None:
+    """Re-read original roles/scopes in batches independent of selected alias, ranking, and budget."""
+    groups: dict[tuple[str, str, str, str], dict[tuple[str, str], str]] = {}
+    try:
+        for key, digest in refs.items():
+            if not key.startswith("observation:"):
+                continue
+            code = key.removeprefix("observation:")
+            if not code or len(code) > 1600 or not isinstance(digest, str) or len(digest) != 64:
+                return False
+            source, fact_key, mode, timezone, start, end = json.loads(
+                urlsafe_b64decode(code + "=" * (-len(code) % 4)),
+            )
+            if not all(isinstance(part, str) and part for part in [source, fact_key, mode, timezone, start, end]):
+                return False
+            if mode not in {"solitude", "activity", "work"}:
+                return False
+            groups.setdefault((mode, timezone, start, end), {})[(source, fact_key)] = digest
+    except (ValueError, TypeError, UnicodeError):
+        return False
+    if not groups:
+        return True
+    registry = _registry(db, settings)
+    uncertain = False
+    for (mode, timezone, start, end), expected in groups.items():
+        try:
+            request = ObserveRequest(
+                actor_id=settings.actor_id, mode=mode, now=now, timezone=timezone,
+                scope_start=datetime.fromisoformat(start), scope_end=datetime.fromisoformat(end),
+                strict_time=True,
+            )
+        except ValueError:
+            return False
+        result = await registry.check_bindings(request, expected)
+        if result is False:
+            return False
+        uncertain |= result is None
+    return None if uncertain else True

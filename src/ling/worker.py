@@ -5543,6 +5543,14 @@ async def handle_bedtime(payload: dict) -> None:
 async def handle_activity_intent_consider(payload: dict) -> None:
     from ling.kernel.independent_activity import consider
 
+    if "life_boundary_id" in payload:
+        from ling.kernel.solitude import reflect_gap
+
+        if _MEMORY_ROUTER is not None and isinstance(payload["life_boundary_id"], str):
+            await reflect_gap(
+                get_settings(), _MEMORY_ROUTER, boundary_id=payload["life_boundary_id"], now=utcnow(),
+            )
+        return
     if "request_id" in payload:
         from ling.kernel.desktop_activity import decide_activity
 
@@ -5622,8 +5630,10 @@ async def handle_life_tick(payload: dict) -> None:
     from ling.domains.activity.service import ActivityService
     from ling.domains.agenda.service import AgendaService
     from ling.domains.presence.service import PresenceService
+    from ling.kernel.life_boundary import offer_if_free
 
-    actor_id = get_settings().actor_id
+    settings = get_settings()
+    actor_id = settings.actor_id
     now = utcnow()
     async with session_scope() as session:
         agenda = AgendaService(session, actor_id=actor_id)
@@ -5636,6 +5646,7 @@ async def handle_life_tick(payload: dict) -> None:
             )
             if actions:
                 logger.info("时间轴边界推进: %s", ", ".join(actions))
+            await offer_if_free(session, settings, now=now)
             return
 
         from ling.settings.service import published_life_policy
@@ -5673,6 +5684,7 @@ async def handle_life_tick(payload: dict) -> None:
             await presence.commit_scene(state="focus", activity_id=existing.activity_id, origin="simulated")
         if not due:
             await presence.clear_scene()
+            await offer_if_free(session, settings, now=now)
 
 
 @handler("memory.archive")

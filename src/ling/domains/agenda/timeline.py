@@ -90,6 +90,7 @@ from ling.domains.agenda.contacts import (
     PlanningContext,
     PlanningReader,
     contact_cue,
+    contact_need_ref,
 )
 from ling.domains.agenda.intents import (
     MAX_SEGMENT_TREE_NODES,
@@ -1180,10 +1181,19 @@ class OutlineOutput:
 
 def _observation_proposal(
     raw: str, planning: PlanningContext | None, *, parent: str | None = None,
+    future_intents: FutureIntentZone | None = None,
 ) -> OutlineOutput | None:
     """The explicit, opted-in decision shape; legacy scoped calls stay readable."""
+    def unique(fields: list[tuple[str, object]]) -> dict[str, object]:
+        result = dict(fields)
+        if len(result) != len(fields):
+            raise OutlineValidationError(["决策不能重复字段"])
+        return result
+
     try:
-        payload = json.loads(raw)
+        payload = json.loads(raw, object_pairs_hook=unique if planning and planning.observation is not None else None)
+    except OutlineValidationError:
+        raise
     except ValueError:
         return None
     if not isinstance(payload, dict) or "decision" not in payload or "items" not in payload:
@@ -1229,7 +1239,10 @@ def _observation_proposal(
             if parent is None:
                 row["intention_id"] = item.get("for")
         elif kind == "consider_contact" and parent is None:
-            if set(item) - {"op", "based_on", "to", "window", "because", "reconsider_if", "about"}:
+            admitted = {"op", "based_on", "to", "window", "because", "reconsider_if", "about"}
+            if planning.strict_contact:
+                admitted.update(("need", "for"))
+            if set(item) - admitted:
                 raise OutlineValidationError(["联系窗口操作有未定义字段"])
             purpose, reconsider = item.get("because"), item.get("reconsider_if")
             who = item.get("to")
@@ -1243,25 +1256,47 @@ def _observation_proposal(
             contact = {"to": who}
             if "about" in item:
                 contact["about"] = item["about"]
+            need = None
+            purpose_ref = None
+            if planning.strict_contact:
+                alias, topic = item.get("need"), item.get("about")
+                if (
+                    not isinstance(alias, str) or alias not in refs
+                    or not (need := contact_need_ref(planning, alias))
+                    or not isinstance(topic, str) or topic not in planning.topics
+                    or planning.scoped_topics.get(topic) != who
+                ):
+                    raise OutlineValidationError(["需要本轮已知需求及仅该收件人可说的独立话题"])
+                if "for" in item:
+                    cited = item["for"]
+                    intention = next((candidate for candidate in (future_intents or FutureIntentZone()).items
+                                      if candidate.short_id == cited), None)
+                    if not isinstance(cited, str) or intention is None:
+                        raise OutlineValidationError(["for 只能使用本轮显示的远期意向代号"])
+                    purpose_ref = intention.intention_id
             row = {
                 "kind": "social", "title": f"{purpose.strip()}。重看条件：{reconsider.strip()}",
                 "start_at": window[0], "end_at": window[1], "contact": contact,
                 "_authored_refs": _planning_authored_refs(planning),
             }
+            if planning.strict_contact:
+                row.update(_need_ref=need, _purpose_ref=purpose_ref)
         else:
             raise OutlineValidationError(["这个决策入口不接受该操作"])
         converted.append(row)
     return OutlineOutput(converted, proposals, choice=choice, observed_protocol=True)
 
 
-def parse_outline_output(raw: str, *, planning: PlanningContext | None = None) -> OutlineOutput:
+def parse_outline_output(
+    raw: str, *, planning: PlanningContext | None = None, future_intents: FutureIntentZone | None = None,
+) -> OutlineOutput:
 
     """严格解析模型输出：只接受 ``{"segments": [...], "intention_proposals": [...]}``。
 
     ``intention_proposals`` 可缺省（等价于空）；两半都是数组，其它顶层字段一律
     非法。**不做宽容修**：宽容会把"模型没按契约输出"变成"我们猜它的意思"。
     """
-    if (observed := _observation_proposal(raw, planning)) is not None:
+    if (observed := _observation_proposal(raw, planning, future_intents=future_intents)) is not None:
         return observed
     text = raw.strip()
     if not text:
@@ -1339,7 +1374,8 @@ def validate_outline(
         if not isinstance(raw, dict):
             problems.append(f"{label} 不是对象")
             continue
-        unknown = set(raw) - _ALLOWED_KEYS - ({"_authored_refs"} if observed_protocol else set())
+        internal = {"_authored_refs", "_need_ref", "_purpose_ref"} if observed_protocol else set()
+        unknown = set(raw) - _ALLOWED_KEYS - internal
         if unknown:
             problems.append(f"{label} 有未定义字段：{sorted(unknown)}")
             continue
@@ -1431,6 +1467,8 @@ def validate_outline(
             contact = (planning or PlanningContext()).contact(
                 raw, clean_title,
                 authored_refs=tuple(raw.get("_authored_refs", ())) if observed_protocol else (),
+                need_ref=raw.get("_need_ref") if observed_protocol else None,
+                purpose_ref=raw.get("_purpose_ref") if observed_protocol else None,
             )
         except ValueError as exc:
             problems.append(f"{label}.contact {exc}")
@@ -2937,6 +2975,13 @@ def _fit_planning(
 def _observation_contact_help(planning: PlanningContext) -> str:
     if not planning.people or planning.register_window is None:
         return ""
+    if planning.strict_contact:
+        return (
+            "consider_contact 带 to、window、because、reconsider_if、based_on、need 和 about。"
+            "need 必须是真正相关的已知 facts 代号，同时列在 based_on。"
+            "about 必须是 topics 中明确归给 to 的独立话题，缺一就不考虑联系。"
+            "如为某个已列远期意向，可用 for 引用它。窗口不占时间，不要写消息正文。"
+        )
     return (
         "consider_contact 带 to、window、because、reconsider_if 及 based_on；"
         "to 取 people，有可说的 topics 时可附 about。联系窗口不占时间，不能写消息正文。"
@@ -4177,7 +4222,10 @@ async def ensure_day_plan(
             # 也不占预算行——否则"没绑职责"会白吃掉当日 quota。
             reason_code = "model_unavailable"
             break
-        if planning.observation is not None and _estimate_text_tokens(prompt) > OUTLINE_RESERVED_INPUT_TOKENS:
+        if planning.observation is not None and (
+            _estimate_text_tokens(prompt) > OUTLINE_RESERVED_INPUT_TOKENS
+            or isinstance(planning.observation, Observation) and planning.observation.required_omitted
+        ):
             reason_code = "observation_budget_exhausted"
             break
         reservation = await _reserve_call(
@@ -4197,7 +4245,7 @@ async def ensure_day_plan(
             raw = await _call_outline_model(
                 router=router, config_reader=config_reader, prompt=prompt
             )
-            output = parse_outline_output(raw, planning=planning)
+            output = parse_outline_output(raw, planning=planning, future_intents=sent_intents)
             if output.choice == "need_info":
                 reason_code = "agenda_observation_incomplete"
                 await _finish_call(session, call_id=reservation.call_id, state="committed")
@@ -5521,7 +5569,10 @@ async def refine_work(
         planning, lambda context: build_refine_prompt(target=target, now=moment, planning=context),
         REFINE_RESERVED_INPUT_TOKENS,
     )
-    if planning.observation is not None and _estimate_text_tokens(prompt) > REFINE_RESERVED_INPUT_TOKENS:
+    if planning.observation is not None and (
+        _estimate_text_tokens(prompt) > REFINE_RESERVED_INPUT_TOKENS
+        or isinstance(planning.observation, Observation) and planning.observation.required_omitted
+    ):
         await _finish_call(session, call_id=reservation.call_id, state="failed", error_code=REASON_BUDGET_EXHAUSTED)
         return replace(base, state="blocked", reason_code=REASON_BUDGET_EXHAUSTED)
     raw = ""

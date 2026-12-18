@@ -18,6 +18,7 @@ from pathlib import Path
 MAX_BYTES = 8192
 _ACTIONS = {"open_work", "save_work", "check_python"}
 _NAME = re.compile(r"work-[a-f0-9]{24}\.(?:md|py)")
+_DERIVED_NAME = re.compile(r"derived-[a-f0-9]{24}\.md")
 _ACTOR = re.compile(r"[A-Za-z0-9_-]{1,128}")
 
 
@@ -66,8 +67,9 @@ def inventory(root: Path, actor: str) -> list[str]:
         return [name for _, name in sorted(versions, reverse=True)[:48]]
 
 
-def _read(directory: int, file: str) -> bytes:
-    if not isinstance(file, str) or not _NAME.fullmatch(file):
+def _read(directory: int, file: str, *, derived: bool = False) -> bytes:
+    pattern = _DERIVED_NAME if derived else _NAME
+    if not isinstance(file, str) or not pattern.fullmatch(file):
         raise ValueError("不在专属作品区内")
     fd = os.open(file, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
     with os.fdopen(fd, "rb") as handle:
@@ -96,20 +98,26 @@ def read_work(root: Path, actor: str, file: str) -> dict:
         return _receipt(file, _read(folder, file))
 
 
-def perform(root: Path, actor: str, activity: str, revision: int, choice: dict) -> dict:
+def derived_digest(root: Path, actor: str, file: str) -> str:
+    """Prove a saved version's bytes without exposing its source-dependent content."""
+    with _desk(root, actor) as folder:
+        return hashlib.sha256(_read(folder, file, derived=True)).hexdigest()
+
+
+def perform(root: Path, actor: str, activity: str, revision: int, choice: dict, *, derived: bool = False) -> dict:
     action = choice.get("action")
-    if action not in _ACTIONS:
+    if action not in _ACTIONS or (derived and action != "save_work"):
         raise ValueError("未知作品动作")
     with _desk(root, actor) as folder:
         if action == "save_work":
             form, text = choice.get("format"), choice.get("text")
-            if form not in ("md", "py") or not isinstance(text, str) or not text.strip():
+            if form not in (("md",) if derived else ("md", "py")) or not isinstance(text, str) or not text.strip():
                 raise ValueError("需要作品正文与 md 或 py 格式")
             data = text.encode("utf-8")
             if len(data) > MAX_BYTES:
                 raise ValueError("作品过长")
             key = hashlib.sha256(f"{activity}:{revision}".encode()).hexdigest()[:24]
-            file = f"work-{key}.{form}"
+            file = f"derived-{key}.md" if derived else f"work-{key}.{form}"
             try:
                 fd = os.open(
                     file, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=folder
@@ -121,7 +129,7 @@ def perform(root: Path, actor: str, activity: str, revision: int, choice: dict) 
                     handle.write(data)
                     handle.flush()
                     os.fsync(handle.fileno())
-            actual = _read(folder, file)
+            actual = _read(folder, file, derived=derived)
             if actual != data:
                 raise ValueError("已有版本与本次内容不一致，没有覆盖")
             summary = "已保存作品新版本并逐字读回"
@@ -138,6 +146,10 @@ def perform(root: Path, actor: str, activity: str, revision: int, choice: dict) 
             **_receipt(file, actual),
             "summary": summary,
         }
+        if derived:
+            # Other workshop readers cannot discover or open these files. The caller
+            # retains provenance, and can tell only that these bytes were really saved.
+            del result["text"], result["truncated"]
         if action == "check_python":
             if not file.endswith(".py"):
                 raise ValueError("只能检查 Python 作品")

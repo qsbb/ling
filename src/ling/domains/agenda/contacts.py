@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import date, datetime
@@ -9,6 +11,7 @@ from typing import TYPE_CHECKING, Protocol
 
 from sqlalchemy import select
 
+from ling.domains.agenda.observation import Observation, ObservedFact
 from ling.infra.models import ProactiveDraftBinding, ProactiveOpportunity
 from ling.ports.agenda import REASON_SCHEDULE_CONTACT
 
@@ -38,6 +41,8 @@ class Contact:
     motive: str
     topic_ref: str | None
     authored_refs: tuple[str, ...] = ()
+    need_ref: str | None = None
+    purpose_ref: str | None = None
 
     @property
     def reference(self) -> str:
@@ -66,6 +71,8 @@ class PlanningContext:
     register_window: RegisterContactWindow | None = None
     observation: PlanningObservation | None = None
     selected_facts: tuple[dict[str, object], ...] | None = None
+    strict_contact: bool = False
+    scoped_topics: dict[str, str] = field(default_factory=dict)
 
     @property
     def facts(self) -> tuple[dict[str, object], ...]:
@@ -92,12 +99,19 @@ class PlanningContext:
             return data
         topics = {key: title for key, (_ref, title) in self.topics.items()}
         result = {**data, "people": self.people, "topics": topics}
-        if self.register is not None:
+        if self.strict_contact:
+            result["topics"] = {
+                key: {"to": self.scoped_topics[key], "text": title}
+                for key, title in topics.items()
+                if self.scoped_topics.get(key) in self.people
+            }
+        elif self.register is not None:
             result["cues"] = CUES
         return result
 
     def contact(
         self, raw: dict, title: str, *, authored_refs: tuple[str, ...] = (),
+        need_ref: str | None = None, purpose_ref: str | None = None,
     ) -> Contact | None:
         item = raw.get("contact")
         if item is None:
@@ -107,16 +121,46 @@ class PlanningContext:
             or raw.get("kind") != "social" or raw.get("intention_id") is not None
             or not isinstance(item.get("to"), str) or item["to"] not in self.people
             or (self.register is None and self.register_window is None)
-            or (self.register is not None and item.get("cue", "聊聊") not in CUES)
+            or (not self.strict_contact and self.register is not None and item.get("cue", "聊聊") not in CUES)
             or ("cue" in item and not isinstance(item["cue"], str))
             or ("about" in item and (not isinstance(item["about"], str) or item["about"] not in self.topics))
         ):
             raise ValueError("私聊仅用本次 people、cues 和 topics，单列为 social 段")
+        if self.strict_contact and (
+            not need_ref or need_ref not in {
+                contact_need_ref(self, alias) for alias in self.fact_aliases
+            } or self.scoped_topics.get(item.get("about", "")) != item["to"]
+        ):
+            raise ValueError("联系需要已知需求和仅此收件人可说的独立依据")
+        if not self.strict_contact and (need_ref is not None or purpose_ref is not None):
+            raise ValueError("旧联系不接受新版请求引用")
         topic = self.topics[item["about"]][0] if "about" in item else None
         cue = item.get("cue", "聊聊")
         if not cue.strip() or len(cue) > 120:
             raise ValueError("私聊主题必须简短")
-        return Contact(item["to"], cue, title, topic, authored_refs)
+        return Contact(item["to"], cue, title, topic, authored_refs, need_ref, purpose_ref)
+
+
+def contact_need_ref(planning: PlanningContext, alias: str) -> str | None:
+    """Resolve only a known item actually admitted to this model request."""
+    observation = planning.observation
+    if not isinstance(observation, Observation) or alias not in planning.fact_aliases:
+        return None
+    for item in observation.facts:
+        if item.alias == alias:
+            return _fact_need_ref(item)
+    return None
+
+
+def _fact_need_ref(item: ObservedFact) -> str | None:
+    if item.fact.status != "known" or item.fact.volatile:
+        return None
+    data = json.dumps([item.fact.actor_id, item.source, item.fact.key], ensure_ascii=False)
+    return "need:" + hashlib.sha256(data.encode()).hexdigest()
+
+
+def known_contact_need(observation: Observation, reference: str) -> bool:
+    return any(_fact_need_ref(item) == reference for item in observation.facts)
 
 
 class PlanningReader(Protocol):

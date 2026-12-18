@@ -29,23 +29,36 @@ class PrivateThought(BaseModel):
     text: str
 
 
+class EditedThought(PrivateThought):
+    updated_at: AwareDatetime
+    source_types: list[str]
+
+
 class ClearThought(BaseModel):
     model_config = ConfigDict(extra="forbid")
     expected_activity_id: str = Field(min_length=1, max_length=64)
 
 
+class EditThought(ClearThought):
+    text: str = Field(min_length=1, max_length=320)
+
+
 @router.get("/life/reflection")
 async def latest_thought(
     auth: OwnerAuth, session: DbSession, settings: SettingsDep, response: Response,
-) -> PrivateThought | None:
+) -> EditedThought | PrivateThought | None:
     response.headers["Cache-Control"] = "no-store"
     cfg = await solitude.config(session, settings)
+    now = utcnow()
     note = await thoughts.current(
-        session, settings, cfg, utcnow(), prune=False,
-        validate=lambda refs: solitude_sources.available(session, settings, refs),
+        session, settings, cfg, now, prune=False, include_shelved=True,
+        validate=lambda refs: solitude_sources.available(session, settings, refs, now=now),
     )
     if not note:
         return None
+    if any(key.startswith("gap:") for key in note.sources):
+        return EditedThought(activity_id=note.activity_id, kind=note.kind, text=note.text, updated_at=note.updated_at,
+                             source_types=solitude_sources.source_types(note.sources))
     return PrivateThought(activity_id=note.activity_id, kind=note.kind, text=note.text)
 
 
@@ -57,14 +70,33 @@ async def clear_thoughts(
     # after taking the lock. A stale tab cannot delete a later revision.
     await lock_dialogue_config(session)
     cfg = await solitude.config(session, settings)
+    now = utcnow()
     note = await thoughts.current(
-        session, settings, cfg, utcnow(), prune=False,
-        validate=lambda refs: solitude_sources.available(session, settings, refs, lock=True),
+        session, settings, cfg, now, prune=False, include_shelved=True,
+        validate=lambda refs: solitude_sources.available(session, settings, refs, lock=True, now=now),
     )
     if not note or note.activity_id != body.expected_activity_id or not await thoughts.clear(
         session, actor=settings.actor_id, persona_id=cfg.persona_id, expected_activity_id=note.activity_id,
     ):
         raise LingError(ErrorCode.conflict, "想法已更新或不再可见，请刷新后再确认。", status_code=409)
+
+
+@router.put("/life/reflection")
+async def edit_thought(
+    body: EditThought, auth: OwnerWrite, session: DbSession, settings: SettingsDep, response: Response,
+) -> EditedThought:
+    response.headers["Cache-Control"] = "no-store"
+    await lock_dialogue_config(session)
+    cfg = await solitude.config(session, settings)
+    now = utcnow()
+    note = await thoughts.correct(
+        session, settings=settings, cfg=cfg, now=now, expected_activity_id=body.expected_activity_id,
+        text=body.text, validate=lambda refs: solitude_sources.available(session, settings, refs, lock=True, now=now),
+    )
+    if not note:
+        raise LingError(ErrorCode.conflict, "想法已更新、不再可见或文字无效。", status_code=409)
+    return EditedThought(activity_id=note.activity_id, kind=note.kind, text=note.text, updated_at=note.updated_at,
+                         source_types=solitude_sources.source_types(note.sources))
 
 
 class Amendment(BaseModel):
