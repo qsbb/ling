@@ -10,7 +10,8 @@ import { matches, ModelPicker, type PickerItem } from './ModelPicker';
 import { ModelSave } from './ModelSave';
 import { configuredFallback, roleMeta, toProviderDraft } from './shared';
 
-export type Edit = { kind: 'default' | 'advanced' | 'connections' }
+export type Edit = { kind: 'default'; addBackup?: boolean }
+  | { kind: 'advanced' | 'connections' }
   | { kind: 'role'; role: string }
   | { kind: 'group'; scene?: Scene; index?: number };
 
@@ -43,8 +44,7 @@ export function DistributionEditor({ edit, config, onDirty, onSecret, ...props }
   const row = routeOf(config, role);
   const roleRef = binding?.model_id ? binding : row?.effective;
   const ref = scope ? existing : edit.kind === 'default' ? routes.default_model : roleRef;
-  const initialBackup = scope ? backupOf(existing) :
-    edit.kind === 'role' ? configuredFallback(config.profiles, role, row) : null;
+  const initialBackup = edit.kind === 'role' ? configuredFallback(config.profiles, role, row) : backupOf(ref);
   const isSpeech = edit.kind === 'role' && role === speech;
   const reflection = edit.kind === 'role' && role === 'reflection';
   const original = edit.kind === 'role' && (
@@ -57,7 +57,7 @@ export function DistributionEditor({ edit, config, onDirty, onSecret, ...props }
   const showLimit = reflection && primary !== 'off';
   const invalidLimit = showLimit && (!/^\d+$/.test(limit) || !Number.isSafeInteger(Number(limit)));
   const [secondary, setSecondary] = useState(modelKey(initialBackup) || 'none');
-  const [addBackup, setAddBackup] = useState(Boolean(initialBackup));
+  const [addBackup, setAddBackup] = useState(Boolean(initialBackup || (edit.kind === 'default' && edit.addBackup)));
   const [scene, setScene] = useState<Scene | 'custom'>(existingScene ?? 'custom');
   const [members, setMembers] = useState(group?.endpoints ?? []);
   const [picking, setPicking] = useState(false);
@@ -80,7 +80,7 @@ export function DistributionEditor({ edit, config, onDirty, onSecret, ...props }
   const current = refs.get(primary);
   const backup = refs.get(secondary);
   const direct = (item: SpeechChoice) => profile(role, 'fixed', item);
-  const hasBackup = !!current && edit.kind !== 'default' && !!roleMeta(role)?.fallback;
+  const hasBackup = !!current && !!roleMeta(role)?.fallback;
   const eligible = items.filter(item => item.id !== primary &&
     (!isMedia(role) || refs.get(item.id)?.provider_id === current?.provider_id));
   const validBackup = eligible.some(i => i.id === secondary);
@@ -110,8 +110,9 @@ export function DistributionEditor({ edit, config, onDirty, onSecret, ...props }
     } else if (edit.kind === 'connections') {
       if (!staged.length) return null;
     } else if (edit.kind === 'default') {
-      if (!current) return null;
-      patch.model_routing = { ...routes, default_model: current };
+      const defaultModel = selectedBackup ? selected : current;
+      if (!defaultModel) return null;
+      patch.model_routing = { ...routes, default_model: defaultModel };
       if (!routes.default_model) patch.profiles = follow.map(r => profile(r, r === 'dialogue.group'
         && fresh && follow.includes('life.action') ? 'action' : 'default'));
     } else if (edit.kind === 'role') {
@@ -234,7 +235,7 @@ export function DistributionEditor({ edit, config, onDirty, onSecret, ...props }
             <p className="lx-note">具身交谈模型也负责选择当下可用的设备动作。</p>}
         </>}
         {!remove && <>
-          <ModelPicker label={edit.kind === 'default' ? '文本模型' : '首选模型'}
+          <ModelPicker label={edit.kind === 'default' && !addBackup ? '文本模型' : '首选模型'}
             items={[...options, ...items]} value={primary} onSelect={pick} onConnect={() => connect('primary')} />
           <div className="lx-between lx-wrap">
             <button className="lx-link" onClick={() => connect('primary')}>
@@ -246,7 +247,9 @@ export function DistributionEditor({ edit, config, onDirty, onSecret, ...props }
           {hasBackup && addBackup && <>
             <ModelPicker label="备用模型" value={badBackup ? 'none' : secondary} onSelect={setSecondary}
               items={[special('none', '不使用备用'), ...eligible]} onConnect={() => connect('backup')} />
-            <div className="lx-note">{isMedia(role) ? '原始媒体仅允许同一供应商的备用模型。' : '首选失败且允许重试时使用。'}</div>
+            <div className="lx-note">{isMedia(role) ? '原始媒体仅允许同一供应商的备用模型。'
+              : edit.kind === 'default' ? '首选失败时，跟随默认且允许重试的请求可切换到备用模型。自主反思只用首选。'
+                : '首选失败且允许重试时使用。'}</div>
           </>}
           {edit.kind === 'default' && !routes.default_model && <div>
             <h3>一起使用默认模型</h3>
@@ -258,7 +261,8 @@ export function DistributionEditor({ edit, config, onDirty, onSecret, ...props }
               <small>{fresh && k === 'dialogue.group' && follow.includes('life.action') ? '跟随行动判断' : source(config, k)}</small>
             </label>)}
           </div>}
-          {edit.kind === 'default' && routes.default_model && <p className="lx-note">仅跟随默认的职责会一起更换。独立分配和已停用项保留原设置。</p>}
+          {edit.kind === 'default' && routes.default_model && !addBackup &&
+            <p className="lx-note">仅跟随默认的职责会一起更换。独立分配和已停用项保留原设置。</p>}
           {reflection && (showLimit ? <>
             <label>每天额外的事后反思请求上限
               <input className="lx-input" type="number" inputMode="numeric" min={0} step={1} value={limit}

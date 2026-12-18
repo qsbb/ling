@@ -88,7 +88,6 @@
   .ms-routing .pm-overview-row .pm-name { padding-left:0 }
   .ms-routing .pm-panel > .lx-link { margin-bottom:10px }
   .ms-routing .pm-tabs { gap:15px }
-  .ms-routing .lx-shared .pm-shortcut { grid-row:3;grid-column:1/-1;justify-self:start }
 }
 @container lr (max-width: 500px) {
   .ms-routing .pm-tabs { gap:0;justify-content:space-between }

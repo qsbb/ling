@@ -77,6 +77,7 @@ export function ModelDistribution({ config, owner, onBack, onConfig, usage, prof
   const focusTarget = useRef('');
   const sheet = useRef<HTMLElement>(null);
   const route = config.model_routing;
+  const defaultBackup = backupOf(route.default_model);
   const chain = chains[index]!;
   const known = (r: string) => config.known_profiles.includes(r);
   const followers = textRoles.filter(k => known(k) && followsDefault(config, k));
@@ -172,7 +173,7 @@ export function ModelDistribution({ config, owner, onBack, onConfig, usage, prof
     if (state === '待配置') return row?.reason || '请配置模型';
     const recent = row?.effective && health?.health[`${row.effective.provider_id}/${row.effective.model_id}`];
     if (recent?.open || recent?.consecutive_failures) return '最近请求失败';
-    const fallback = configuredFallback(config.profiles, role, row);
+    const fallback = configuredFallback(config.profiles, role, row, defaultBackup);
     return fallbackWarning(role, fallback, row?.effective ?? null, config.providers, config.test_mode) || '';
   }
   function status(roles: string[]) {
@@ -186,7 +187,7 @@ export function ModelDistribution({ config, owner, onBack, onConfig, usage, prof
 
   function roleBlock(key: string) {
     const row = routeOf(config, key);
-    const backup = configuredFallback(config.profiles, key, row);
+    const backup = configuredFallback(config.profiles, key, row, defaultBackup);
     const state = source(config, key);
     const problem = issue(key);
     const summary = key === 'dialogue.group' ? '决定是否参与群聊、接哪条消息' : roleMeta(key)?.hint;
@@ -201,7 +202,7 @@ export function ModelDistribution({ config, owner, onBack, onConfig, usage, prof
         {state !== '环境变量' && !((key === speech) && paused) && <ModelValue value={row?.effective ?? row?.requested ?? null} />}
         {owner && <ChevronIcon />}
       </button>
-      {backup && <div className="lx-flex"><small>备用 · {describe(backup)}</small>{settingsButton(backup, key)}</div>}
+      {backup && <div className="lx-flex lx-wrap"><small>备用 · {describe(backup)}</small>{settingsButton(backup, key)}</div>}
       {problem && <div className="lx-warn">{problem}
         {owner && problem === '最近请求失败' && row?.effective && <button className="lx-link" onClick={() =>
           navigate('/logs?view=calls&' + new URLSearchParams({
@@ -307,12 +308,19 @@ export function ModelDistribution({ config, owner, onBack, onConfig, usage, prof
         <div><small>默认模型</small>
           {route.default_model ? <ModelValue value={route.default_model} /> : <b>尚未设置</b>}
           {route.default_model && reviewConnections(config, route.default_model) && <small className="lx-warn">连接或模型已停用</small>}
+          {defaultBackup && <small className="lx-backup">备用 · {describe(defaultBackup)}
+            {reviewConnections(config, defaultBackup) && <span className="lx-warn">（不可用）</span>}
+          </small>}
         </div>
         <div className="lx-follow">
           <small>{followers.length ? `${followers.length} 项跟随` : '暂无跟随项'}</small>
           {followers.length ? followers.map(roleName).join('、') : '现有职责保持原分配'}
         </div>
-        {settingsButton(route.default_model, 'default')}
+        {route.default_model && <div className="lx-flex lx-shared-tools">
+          {settingsButton(route.default_model, 'default')}
+          {owner && !defaultBackup && edit?.kind !== 'default' && <button className="lx-link"
+            onClick={() => open({ kind: 'default', addBackup: true })}><PlusIcon />备用模型</button>}
+        </div>}
         {saved === 'default' ? savedMessage : owner && <button className="lx-btn" aria-label={route.default_model ? '更换默认模型' : '设置默认模型'}
           onClick={() => open({ kind: 'default' })}><RefreshIcon />{route.default_model ? '更换模型' : '设置默认模型'}</button>}
       </section>

@@ -341,13 +341,14 @@ export type BindingMode = 'explicit' | 'slot' | 'fixed' | 'default' | 'action';
 
 export type ModelRef = { provider_id: string; model_id: string };
 export type Scene = 'message' | 'realtime' | 'live';
-export type SpeechChoice = ModelRef & {
-  fallback_provider_id: string | null;
-  fallback_model_id: string | null;
+export type ModelChoice = ModelRef & {
+  fallback_provider_id?: string | null;
+  fallback_model_id?: string | null;
 };
+export type SpeechChoice = Required<ModelChoice>;
 export type SpeechGroup = SpeechChoice & { endpoints: string[] };
 export interface ModelRouting {
-  default_model: ModelRef | null;
+  default_model: ModelChoice | null;
   paused: boolean;
   reflection_daily_limit?: number;
   scenes: Partial<Record<Scene, SpeechChoice>>;

@@ -1579,6 +1579,113 @@ async function openDistribution(width: number, owner = true, config = distributi
 }
 
 describe('模型分工与场景选择', () => {
+  it('默认模型只改备用也能保存、回读和清除，独立场景不变', async ctx => {
+    if (skip(ctx)) return;
+    const { page, config } = await openDistribution(1340);
+    const ui = page.locator('.ms-routing');
+    const card = ui.getByRole('region', { name: '默认模型' });
+    const edit = card.getByRole('button', { name: '更换默认模型' });
+    const backup = ui.getByRole('button', { name: /^备用模型，/ });
+    const save = ui.getByRole('button', { name: '保存', exact: true });
+    const original = config.model_routing;
+    const pair = { ...everyday, fallback_provider_id: 'green', fallback_model_id: 'swift' };
+    const writes: unknown[] = [];
+    await page.route('**/v1/settings/resolve', route =>
+      route.fulfill(json({ ...config, ...route.request().postDataJSON() })));
+    await page.route('**/v1/settings/models', route => {
+      const data = route.request().postDataJSON();
+      writes.push(data);
+      config.model_routing = data.model_routing;
+      return route.fulfill(json({ published_revision: ++config.revision }));
+    });
+
+    await card.getByRole('button', { name: '备用模型' }).click();
+    expect(await save.isDisabled()).toBe(true);
+    await backup.click();
+    expect(await ui.getByRole('option', { name: /swift.*studio/ }).count()).toBe(0);
+    await ui.getByRole('option', { name: /swift.*green/ }).click();
+    await ui.locator('.lx-impact').filter({ hasText: /另一条连接/ }).waitFor();
+    await save.click();
+    await card.getByText('备用 · swift · green').waitFor();
+    expect(writes).toEqual([{ expected_revision: 7, model_routing: { ...original, default_model: pair } }]);
+    expect(await ui.locator('[data-allocation="dialogue.fast"]').innerText()).toContain('备用 · swift · green');
+    expect(await ui.locator('.lx-scene').innerText()).not.toContain('green');
+
+    await page.setViewportSize({ width: 320, height: 760 });
+    await page.reload();
+    await card.getByText('备用 · swift · green').waitFor();
+    expect(await overflowX(page)).toBeLessThanOrEqual(1);
+    await edit.click();
+    expect(await backup.getAttribute('aria-label')).toContain('swift · green');
+    await backup.click();
+    await ui.getByRole('option', { name: /composer.*studio/ }).click();
+    await ui.locator('.lx-impact').filter({ hasText: /composer · studio/ }).waitFor();
+    await ui.getByRole('button', { name: '取消编辑' }).click();
+    await edit.click();
+    expect(await backup.getAttribute('aria-label')).toContain('swift · green');
+    await backup.click();
+    await ui.getByRole('option', { name: '不使用备用' }).click();
+    await ui.getByText(/移除原备用/).waitFor();
+    expect(await overflowX(page)).toBeLessThanOrEqual(1);
+    await save.click();
+    await card.getByRole('button', { name: '备用模型' }).waitFor();
+    expect(writes).toHaveLength(2);
+    expect(writes[1]).toEqual({ expected_revision: 8, model_routing: original });
+    expect(await card.innerText()).not.toContain('green');
+  }, TIMEOUT);
+
+  for (const [key, option] of [['dialogue.fast', '跟随默认'], ['dialogue.group', '跟随行动判断']] as const) {
+    it(`切换到默认备用时预览跨连接提醒 · ${option}`, async ctx => {
+      if (skip(ctx)) return;
+      const config = distributionConfig();
+      config.model_routing.default_model = { ...everyday, fallback_provider_id: 'green', fallback_model_id: 'swift' };
+      config.model_routing.paused = key === 'dialogue.fast';
+      config.profiles = config.profiles.map(p => p.profile === key ? { ...p, ...everyday, mode: 'fixed' } : p);
+      const inherited = config.profile_resolutions;
+      config.profile_resolutions = inherited.map(row =>
+        row.profile === key ? { ...row, source: 'explicit', follows: null } : row);
+      const { page } = await openDistribution(1340, true, config);
+      await page.route('**/v1/settings/resolve', route => route.fulfill(json({
+        ...config, ...route.request().postDataJSON(), profile_resolutions: inherited,
+      })));
+      const ui = page.locator('.ms-routing');
+      if (key === 'dialogue.group') await ui.locator('.lx-chain').filter({ hasText: '自主行为' }).click();
+      await ui.locator(`[data-allocation="${key}"] .lx-pick`).click();
+      const sheet = ui.getByRole('region', { name: '分配详情' });
+      await sheet.getByRole('button', { name: /^首选模型，/ }).click();
+      await sheet.getByRole('option', { name: new RegExp(option) }).click();
+      const changes = await sheet.locator('.lx-impact').innerText();
+      expect(changes).toContain('备用模型 swift · green');
+      expect(changes).toContain('另一条连接');
+    }, TIMEOUT);
+  }
+
+  it('默认备用未被预览或回读确认时不显示保存成功', async ctx => {
+    if (skip(ctx)) return;
+    const { page, config } = await openDistribution(375);
+    const ui = page.locator('.ms-routing');
+    let writes = 0;
+    await page.route('**/v1/settings/resolve', route =>
+      route.fulfill(json({ ...config, ...route.request().postDataJSON() })));
+    await page.route('**/v1/settings/resolve', route => route.fulfill(json(config)), { times: 1 });
+    await page.route('**/v1/settings/models', route => {
+      writes++;
+      return route.fulfill(json({ published_revision: ++config.revision }));
+    });
+    await ui.getByRole('button', { name: '更换默认模型' }).click();
+    await ui.getByRole('button', { name: '备用模型' }).click();
+    await ui.getByRole('button', { name: /^备用模型，/ }).click();
+    await ui.getByRole('option', { name: /composer.*studio/ }).click();
+    const save = ui.getByRole('button', { name: '保存', exact: true });
+    await ui.getByText(/分配预览不完整/).waitFor();
+    expect(await save.isDisabled()).toBe(true);
+    await ui.getByText('重新预览', { exact: true }).click();
+    await save.click();
+    await ui.getByText(/当前配置与预览不一致/).waitFor();
+    expect(await ui.getByText('已保存').count()).toBe(0);
+    expect(writes).toBe(1);
+  }, TIMEOUT);
+
   it('今日用量按供应商和职责显示调用次数、用量和缓存命中率，刷新后区分零与未知', async ctx => {
     if (skip(ctx)) return;
     const first = { calls: 2, cache_input_tokens: 1000, cached_tokens: 80, cache_hit_ratio: 0.08 };
@@ -1771,21 +1878,23 @@ describe('模型分工与场景选择', () => {
     expect(await drawer.locator('.ms-drawer-model').count()).toBe(2);
   }, TIMEOUT);
 
-  it('接入抽屉识别仅用于场景备用的型号，同名的另一条连接不受影响', async ctx => {
-    if (skip(ctx)) return;
-    const config = distributionConfig();
-    config.model_routing.scenes.realtime = {
-      ...studio, fallback_provider_id: 'studio', fallback_model_id: 'archive',
-    };
-    const { page, drawer } = await openConnection(config);
-    expect(await drawer.getByLabel('移除模型 archive').isDisabled()).toBe(true);
-    await drawer.getByLabel('关闭供应商配置').click();
-    const ui = page.locator('.ms-routing');
-    await ui.getByRole('button', { name: /^连接，/ }).click();
-    await ui.getByRole('option', { name: /green/ }).click();
-    await ui.getByText('连接设置与测试').click();
-    expect(await drawer.getByLabel('移除模型 archive').isEnabled()).toBe(true);
-  }, TIMEOUT);
+  for (const kind of ['默认', '场景']) {
+    it(`接入抽屉识别仅用于${kind}备用的型号，同名的另一条连接不受影响`, async ctx => {
+      if (skip(ctx)) return;
+      const config = distributionConfig();
+      const backup = { fallback_provider_id: 'studio', fallback_model_id: 'archive' };
+      if (kind === '默认') config.model_routing.default_model = { ...everyday, ...backup };
+      else config.model_routing.scenes.realtime = { ...studio, ...backup };
+      const { page, drawer } = await openConnection(config);
+      expect(await drawer.getByLabel('移除模型 archive').isDisabled()).toBe(true);
+      await drawer.getByLabel('关闭供应商配置').click();
+      const ui = page.locator('.ms-routing');
+      await ui.getByRole('button', { name: /^连接，/ }).click();
+      await ui.getByRole('option', { name: /green/ }).click();
+      await ui.getByText('连接设置与测试').click();
+      expect(await drawer.getByLabel('移除模型 archive').isEnabled()).toBe(true);
+    }, TIMEOUT);
+  }
 
   it('只展示已分配场景，搜索并区分同型号，收到保存响应后还要回读', async ctx => {
     if (skip(ctx)) return;
@@ -1890,6 +1999,7 @@ describe('模型分工与场景选择', () => {
     const ui = page.locator('.ms-routing');
     expect(await ui.getByText('添加分组').count()).toBe(0);
     expect(await ui.getByLabel('更换默认模型').count()).toBe(0);
+    expect(await ui.getByRole('button', { name: '备用模型' }).count()).toBe(0);
     expect(await ui.locator('.lx-pick').isDisabled()).toBe(true);
     await ui.getByText('查看分配').click();
     expect(await ui.locator('.lx-row').count()).toBe(6);
@@ -1911,7 +2021,7 @@ describe('模型分工与场景选择 · 保护未保存的更改', () => {
     await ui.locator('.lx-menu-add button').click();
     await ui.getByLabel('或填写模型 ID').fill('custom-primary');
     await ui.getByText('选用此模型').click();
-    await ui.getByText('备用模型', { exact: true }).click();
+    await ui.getByRole('region', { name: '分配详情' }).getByRole('button', { name: '备用模型', exact: true }).click();
     await ui.getByRole('button', { name: /^备用模型，/ }).click();
     await ui.locator('.lx-menu-add button').click();
     await ui.getByRole('button', { name: /^连接，/ }).click();

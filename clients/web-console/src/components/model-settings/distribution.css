@@ -51,7 +51,11 @@
 .ms-routing .lx-shared small { color:var(--olive) }
 .ms-routing .lx-shared .lx-identity b { font-size:20px;letter-spacing:-.4px }
 .ms-routing .lx-shared .lx-identity small { color:var(--mid);font-size:13px }
-.ms-routing .lx-shared .lx-follow { border-left:1px solid var(--edge);padding-left:21px;margin-left:8px;flex:1;font-size:13px;color:var(--mid) }
+.ms-routing .lx-shared .lx-backup { margin-top:3px;color:var(--mid);font-size:13px }
+.ms-routing .lx-shared .lx-btn,.ms-routing .lx-shared-tools button:not(.pm-shortcut) { flex:none }
+.ms-routing .lx-shared-tools .pm-shortcut { max-width:140px }
+.ms-routing .lx-shared-tools .pm-shortcut span { white-space:nowrap;overflow:hidden;text-overflow:ellipsis }
+.ms-routing .lx-shared .lx-follow { border-left:1px solid var(--edge);padding-left:21px;margin-left:8px;flex:1 0 10em;font-size:13px;color:var(--mid) }
 .ms-routing .lx-follow small { margin-bottom:4px }
 .ms-routing .lx-mark { display:grid;place-items:center;flex:none;background:var(--surface);color:var(--olive);height:40px;width:40px;border-radius:12px }
 .ms-routing .lx-shared .lx-mark { width:46px;height:46px;border-radius:14px;background:var(--solid);color:var(--reverse) }
@@ -169,12 +173,16 @@
 @keyframes lr-confirm{from{background:var(--sage);box-shadow:0 0 0 3px var(--mist)}to{background:var(--well);box-shadow:0 0 0 1px var(--rim)}}
 @keyframes lr-check{from{transform:scale(.85)}to{transform:scale(1)}}
 
+@container lr (740px < width <= 940px) {
+  .ms-routing .lx-shared-tools .pm-shortcut span { display:none }
+}
 @container lr (max-width:740px) {
   .ms-routing .lx-split { grid-template-columns:1fr }
   .ms-routing[data-step=home] .lx-sheet,.ms-routing[data-step=detail] :is(.lx-side,.lx-shared) { display:none }
   .ms-routing .lx-mobile { display:inline-flex;padding-inline:0;margin-bottom:6px }
   .ms-routing .lx-shared { display:grid;grid-template-columns:auto 1fr auto;gap:8px 12px;padding:14px;margin-bottom:16px }
   .ms-routing .lx-shared > div:first-of-type { max-width:100% }
+  .ms-routing .lx-shared-tools { grid-row:3;grid-column:1/-1;justify-content:space-between }
   .ms-routing .lx-shared .lx-follow { grid-row:2;grid-column:1/-1;display:flex;gap:7px;padding:8px 0 0;margin:0;border-left:none;border-top:1px solid var(--edge) }
   .ms-routing .lx-follow small { flex:none;margin:0 }
   .ms-routing .lx-sheet { padding:12px 16px }
@@ -196,6 +204,9 @@
   .ms-routing .lx-usage th:first-child { width:28% }
   .ms-routing .lx-shared .lx-mark,.ms-routing .lx-top small { display:none }
   .ms-routing .lx-shared { grid-template-columns:1fr auto }
+  .ms-routing .lx-shared > div:first-of-type { grid-column:1/-1 }
+  .ms-routing .lx-shared-tools { grid-column:1 }
+  .ms-routing .lx-shared > :is(.lx-btn,.lx-ok) { grid-column:2;grid-row:3 }
   .ms-routing .lx-shared .lx-identity { gap:2px 6px }
   .ms-routing .lx-chain { gap:7px;padding-inline:4px }
   .ms-routing .lx-chain .lx-dim { font-size:11px }

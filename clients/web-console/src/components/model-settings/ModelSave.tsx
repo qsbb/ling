@@ -1,9 +1,9 @@
 import { useEffect, useRef, useState } from 'react';
 import { api, ApiError } from '../../api';
 import { explainError } from '../../errors';
-import type { ModelPatch, ResolveResponse, SpeechChoice } from '../../types';
-import { backupOf, describe, modelKey, own, readMatches, roleName, routeOf, sceneKeys, scenes, speech, type Config } from './distribution';
-import { modelsEqual, targetChanged } from './shared';
+import type { ModelChoice, ModelPatch, ProfileDraftInput, ProfileResolution, ResolveResponse } from '../../types';
+import { backupOf, choice, describe, modelKey, own, readMatches, roleName, routeOf, sameChoice, sceneKeys, scenes, speech, type Config } from './distribution';
+import { configuredFallback, modelsEqual, targetChanged } from './shared';
 
 export function isDistribution(config: Awaited<ReturnType<typeof api.settingsConfig>>): config is Config {
   return !!config.model_routing && Array.isArray(config.speech_endpoints);
@@ -20,6 +20,12 @@ interface SaveProps {
   setPreserve: (roles: string[]) => void;
 }
 
+function roleChoice(profiles: ProfileDraftInput[], row: ProfileResolution | undefined, defaults: ModelChoice | null) {
+  if (!row) return null;
+  const primary = row.effective ?? profiles.find(p => p.profile === row.profile);
+  return primary && choice(primary, configuredFallback(profiles, row.profile, row, backupOf(defaults)));
+}
+
 function impact(config: Config, preview: ResolveResponse, patch: ModelPatch) {
   const changes: string[] = [];
   const warnings = new Set<string>();
@@ -28,15 +34,24 @@ function impact(config: Config, preview: ResolveResponse, patch: ModelPatch) {
   const direct = new Set(patch.profiles?.map(p => p.profile));
   const roles = new Set<string>();
   const next = patch.model_routing;
-  function backupChange(label: string, before?: SpeechChoice, after?: SpeechChoice) {
+  function backupChange(label: string, before?: ModelChoice | null, after?: ModelChoice | null) {
     const old = backupOf(before);
     const value = backupOf(after);
-    if (modelKey(old) === modelKey(value)) return;
-    changes.push(label + (value ? '备用 · ' + describe(value) : '将移除原备用 · ' + describe(old)));
-    if (value && after?.provider_id !== value.provider_id) warnings.add('重试时，请求内容可能发往另一条连接。');
+    const changed = modelKey(old) !== modelKey(value);
+    if (changed) changes.push(label + (value ? ' · 备用模型 ' + describe(value) : '将移除原备用 · ' + describe(old)));
+    if (value && after && after.provider_id !== value.provider_id && (changed || before?.provider_id !== after.provider_id))
+      warnings.add('重试时，请求内容可能发往另一条连接。');
   }
-  for (const item of patch.profiles ?? []) backupChange(roleName(item.profile), own(config, item.profile), item);
+  const profiles = [...(patch.profiles ?? []), ...config.profiles.filter(p => !direct.has(p.profile))];
+  for (const item of patch.profiles ?? []) {
+    // 首次设置默认模型时，跟随项共用下方的备用变更提示。
+    if (!config.model_routing.default_model && next?.default_model && (item.mode === 'default' || item.mode === 'action')) continue;
+    backupChange(roleName(item.profile),
+      roleChoice(config.profiles, routeOf(config, item.profile), config.model_routing.default_model),
+      roleChoice(profiles, routeOf(preview, item.profile), (next ?? config.model_routing).default_model));
+  }
   if (next) {
+    backupChange('默认模型', config.model_routing.default_model, next.default_model);
     for (const key of sceneKeys) {
       const old = config.model_routing.scenes[key];
       const ref = next.scenes[key];
@@ -124,6 +139,7 @@ export function ModelSave({ config, patch, saving, setSaving, cancel, saved, pre
         const data = await api.settingsResolve(patch);
         if (!active) return;
         const complete = data.speech_endpoints && data.model_routing &&
+          (!patch.model_routing || sameChoice(patch.model_routing.default_model, data.model_routing.default_model)) &&
           (patch.model_routing?.reflection_daily_limit === undefined ||
             patch.model_routing.reflection_daily_limit === data.model_routing.reflection_daily_limit) &&
           config.profile_resolutions.every(row => routeOf(data, row.profile)) &&

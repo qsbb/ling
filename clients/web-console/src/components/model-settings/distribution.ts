@@ -1,5 +1,5 @@
 import type {
-  ModelPatch, ModelRef, ModelRouting, ProfileDraftInput, ProviderDraftInput,
+  ModelChoice, ModelPatch, ModelRef, ModelRouting, ProfileDraftInput, ProviderDraftInput,
   ResolveResponse, Scene, SettingsConfig, SpeechChoice, SpeechEndpoint,
 } from '../../types';
 import { configuredFallback, providerEquals, providerHasCapability, roleMeta, toProviderDraft } from './shared';
@@ -30,9 +30,11 @@ export const own = (cfg: Config, role: string) => cfg.profiles.find(p => p.profi
 export const modelKey = (ref?: ModelRef | null) =>
   ref?.provider_id && ref.model_id ? JSON.stringify([ref.provider_id, ref.model_id]) : '';
 export const describe = (ref?: ModelRef | null) => ref?.model_id ? `${ref.model_id} · ${ref.provider_id}` : '未分配';
-export const backupOf = (ref?: SpeechChoice) =>
+export const backupOf = (ref?: ModelChoice | null) =>
   ref?.fallback_provider_id && ref.fallback_model_id ?
     { provider_id: ref.fallback_provider_id, model_id: ref.fallback_model_id } : null;
+export const sameChoice = (a?: ModelChoice | null, b?: ModelChoice | null) =>
+  modelKey(a) === modelKey(b) && modelKey(backupOf(a)) === modelKey(backupOf(b));
 export const choice = (ref: ModelRef, backup?: ModelRef | null): SpeechChoice => ({
   provider_id: ref.provider_id, model_id: ref.model_id, fallback_provider_id: backup?.provider_id || null,
   fallback_model_id: backup?.model_id || null,
@@ -102,6 +104,7 @@ export function modelOptions(config: Config, role: string, providers: ProviderDr
   }
   for (const row of config.profile_resolutions) add(row.effective);
   add(routing.default_model);
+  add(backupOf(routing.default_model));
   add(current);
   return { items, refs };
 }
@@ -121,6 +124,7 @@ export function providerUses(cfg: Config, id: string) {
   }
   const routing = cfg.model_routing;
   add(routing.default_model, '默认模型', 'default', '默认');
+  add(backupOf(routing.default_model), '默认模型的备用', 'default', '备用');
   for (const row of cfg.profile_resolutions) {
     const key = row.profile;
     const label = roleName(key);
@@ -172,17 +176,15 @@ export function readMatches(view: Config, patch: ModelPatch, preview?: ResolveRe
   for (const p of patch.profiles ?? []) {
     const read = own(view, p.profile);
     if (p.mode === 'unbound' ? !!read : !read || p.mode !== read.mode || p.enabled !== read.enabled
-      || modelKey(p) !== modelKey(read) || modelKey(backupOf(p)) !== modelKey(backupOf(read))) return false;
+      || !sameChoice(p, read)) return false;
   }
-  const same = (a?: SpeechChoice, b?: SpeechChoice) =>
-    modelKey(a) === modelKey(b) && modelKey(backupOf(a)) === modelKey(backupOf(b));
   const want = patch.model_routing;
   const got = view.model_routing;
-  if (want && (want.paused !== got.paused || modelKey(want.default_model) !== modelKey(got.default_model)
+  if (want && (want.paused !== got.paused || !sameChoice(want.default_model, got.default_model)
     || (want.reflection_daily_limit ?? 0) !== (got.reflection_daily_limit ?? 0)
-    || sceneKeys.some(k => !same(want.scenes[k], got.scenes[k]))
+    || sceneKeys.some(k => !sameChoice(want.scenes[k], got.scenes[k]))
     || want.groups.length !== got.groups.length
-    || want.groups.some((g, i) => !same(g, got.groups[i]) ||
+    || want.groups.some((g, i) => !sameChoice(g, got.groups[i]) ||
       JSON.stringify(g.endpoints) !== JSON.stringify(got.groups[i]?.endpoints)))) return false;
   return !preview || (preview.profile_resolutions.every(r => {
     const read = routeOf(view, r.profile);
