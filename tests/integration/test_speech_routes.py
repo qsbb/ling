@@ -3,6 +3,7 @@
 import pytest
 
 from tests.integration.test_life_model_routing import resolution, target
+from tests.integration.test_tools_turn_wiring import _web_reply
 from tests.integration.test_tools_turn_wiring import endpoint as endpoint
 from tests.test_economical_interaction import _configure
 
@@ -100,6 +101,67 @@ async def test_reject_unknown_invalid_or_duplicate_group_without_partial_write(l
     after = await read(c)
     assert after["revisions"] == initial["revisions"]
     assert after["log_access_denials"] == initial["log_access_denials"]
+
+
+async def test_default_backup_preview_publish_web_retry_and_clear(logged_in, monkeypatch, endpoint):
+    await _configure(logged_in, monkeypatch)
+    c = logged_in.client
+    initial = await read(c)
+    main = {"provider_id": "fixture", "model_id": "fixture-chat"}
+    pair = {**main, "fallback_provider_id": "standby", "fallback_model_id": "fixture-chat"}
+    changes = {
+        "model_routing": {"default_model": pair},
+        "profiles": [{"profile": role, "mode": "default"} for role in ("dialogue.fast", "life.action")],
+        "providers": [{"provider_id": "standby", "kind": "openai_compatible",
+                       "base_url": "https://backup.example.test/v1", "models": [{"model_id": "fixture-chat"}]}],
+    }
+    preview = await c.post("/v1/settings/resolve", json=changes)
+    assert preview.status_code == 200, preview.text
+    assert preview.json()["model_routing"]["default_model"] == pair
+    assert (await read(c))["revision"] == initial["revision"]
+    saved = await save(c, initial, **changes)
+    assert saved["model_routing"]["default_model"] == pair
+    assert route(saved, "message:web")["effective"] == main
+    assert not any("尚未分配" in issue["message"] and "standby" in issue["message"]
+                   for issue in saved["revisions"][0]["validation_errors"])
+    endpoint.fail_request = 1
+    endpoint.script = [({}, "stop"), ({"content": "听到了。"}, "stop"), ({"content": "还在呢。"}, "stop")]
+    assert await _web_reply(logged_in, text="在吗？") == "听到了。"
+    row, = (await c.get("/v1/logs/model-calls")).json()["items"]
+    assert [(a["provider_id"], a["fallback"]) for a in row["attempts"] if a["called"]] == [
+        ("fixture", False), ("standby", True),
+    ]
+    assert await _web_reply(logged_in, text="还在吗？") == "还在呢。"
+    assert len(endpoint.requests) == 3
+    latest = (await c.get("/v1/logs/model-calls")).json()["items"][0]
+    assert [a["provider_id"] for a in latest["attempts"] if a["called"]] == ["fixture"]
+    cleared = await save(c, saved, model_routing={"default_model": main})
+    assert cleared["model_routing"]["default_model"] == main
+    assert cleared["profiles"] == saved["profiles"]
+
+
+async def test_default_backup_rejects_invalid_pairs_without_publishing(logged_in):
+    c = logged_in.client
+    pair = {**target("main"), "fallback_provider_id": "other", "fallback_model_id": "off"}
+    scoped = await save(c, await read(c), model_routing={"scenes": {"message": pair}},
+                        providers=[{"provider_id": "other", "models": [{"model_id": "off"}]}])
+    # 已经停用的场景备用仍可保留原绑定，但不能借此把它新增为默认备用。
+    initial = await save(c, scoped, providers=[{"provider_id": "other", "models": [
+        {"model_id": "off", "enabled": False},
+    ]}])
+    for backup in [
+        {"fallback_provider_id": "fake"},
+        {"fallback_model_id": "other"},
+        {"fallback_provider_id": "fake", "fallback_model_id": "main"},
+        {"fallback_provider_id": "missing", "fallback_model_id": "main"},
+        {"fallback_provider_id": "other", "fallback_model_id": "off"},
+    ]:
+        response = await c.put("/v1/settings/models", json={
+            "expected_revision": initial["revision"],
+            "model_routing": {**initial["model_routing"], "default_model": {**target("main"), **backup}},
+        })
+        assert response.status_code == 422, response.text
+    assert (await read(c))["revisions"] == initial["revisions"]
 
 
 @pytest.mark.parametrize(("voice", "model"), [(False, "typed"), (True, "call")])

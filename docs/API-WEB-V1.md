@@ -343,7 +343,8 @@ cancelled/expired`。所以前端可以放心轮询 GET。
 
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
-| GET | `/v1/settings/config` | `{revision, state, test_mode, log_access_denials, providers[], profiles[], slots[], profile_resolutions[], revisions[]}` |
+| GET | `/v1/settings/config` | `{revision, state, test_mode, log_access_denials, providers[], profiles[], model_routing, speech_endpoints[], slots[], profile_resolutions[], revisions[]}` |
+| PUT | `/v1/settings/models` | `{expected_revision, providers?, profiles?, model_routing?, test_mode?, log_access_denials?}` → `{published_revision}`。所有者保存并发布模型分配，修订冲突返回 409 |
 | PUT | `/v1/settings/draft` | `{providers?, profiles?, slots?, test_mode?, log_access_denials?}` → 新草稿修订 `{revision, validation_errors}` |
 | POST | `/v1/settings/publish` | `{revision}` → `{published_revision}`（校验失败 422 + 错误列表） |
 | POST | `/v1/settings/rollback` | `{to_revision}` → `{published_revision}` |
@@ -356,7 +357,7 @@ cancelled/expired`。所以前端可以放心轮询 GET。
 | PUT | `/v1/settings/connectors/{scope}` | `{set: {KEY: value}, clear: [KEY]}` → `{operation_id, generation, state, changed, timings, error_code}`；scope 为 `onebot`/`qqbot`/`access`。`If-Match: <generation>` 必带（并发保存只有一个赢家）。202 = 已受理并尝试过，**终态看 `state`**（`active`/`unchanged`/`rolled_back`/`degraded`）。要求 `owner`，Cookie 登录时必须同源 |
 | GET | `/v1/settings/connectors/operations/{operation_id}` | `{operation_id, scope, state, generation, active_generation, started_at, activated_at, error_code, error_safe}`；202 之后用它确认**真的**生效了（必鉴权，owner） |
 | POST | `/v1/settings/connectors/reset` | 清空三个 scope 的覆盖（回退 env/默认）→ `{ok, results: [{scope, state, cleared[], operation_id?, error_code?}]}`；任一 scope 失败则 `ok=false` 并保留原 active（**不出现"部分恢复默认却报成功"**）（必鉴权，owner） |
-| POST | `/v1/settings/resolve` | `{providers?, profiles?, slots?, test_mode?}` → `{slots[], profile_resolutions[], memory_sources}`；按**草稿**算每个职责的生效模型，**只算不写** |
+| POST | `/v1/settings/resolve` | `{providers?, profiles?, model_routing?, slots?, test_mode?}` → `{revision, model_routing, speech_endpoints[], slots[], profile_resolutions[], memory_sources}`。只预览，不写入 |
 | POST | `/v1/settings/quick-config/preview` | 同上的 body → `{rows[], profiles[], inherited_changes[], summary}`。确认后按职责合并返回的 `profiles` |
 | GET | `/v1/settings/preferences` | `{schema_version, timezone, source, stored, env, default, common[], video_mode, video_modes[], video_mode_default}`；`source` 为 `preference` / `env` / `default`（必鉴权） |
 | PUT | `/v1/settings/preferences` | `{timezone?, video_mode?}` → 同上；**缺字段 / `null` = 这次不改，显式空串 `""` = 清掉**；非法值 `400 invalid_request`。**不进配置修订**：保存即生效，不跟发布/回滚走（详见 §4.3） |
@@ -376,6 +377,17 @@ timeout_seconds, max_output_tokens, daily_token_limit, ...}`。
 enabled, mode}`。原来这里的 `temperature / max_tokens / timeout_seconds / daily_cost_limit`
 已经移除：前三项跟着供应商走，温度改为**不发送**（用上游模型自己的默认值）。
 旧客户端仍可带这些键，服务端会忽略。
+
+**默认模型和备用模型**　`model_routing.default_model` 包含 `provider_id` 和 `model_id`。
+可同时指定 `fallback_provider_id` 和 `fallback_model_id` 作为唯一备用，两者须成对提供。
+主备可用不同供应商的同名型号，也可用同一供应商的不同型号。
+编辑时保留读取到的其他 `model_routing` 字段，尤其是场景和分组。移除备用时只在
+`default_model` 中保留首选的两个字段，省略整个 `model_routing` 会沿用已有设置。
+
+选择 `mode=default` 的文本职责共用该主备配置。群聊选话跟随行动判断时可沿用它的备用。
+独立分配的职责、场景和分组各用自己的设置。自主反思只使用首选。
+请求允许重试且尚未输出文字或提出工具调用时，首选失败才会尝试备用。
+`profile_resolutions[].effective` 仍显示首选，实际尝试顺序见调用记录。
 
 ### 4.1 默认槽位与「实际生效」
 

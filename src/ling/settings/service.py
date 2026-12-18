@@ -737,6 +737,19 @@ class ConfigService:
         for binding in _configured_profiles(payload):
             if not _binding_mode(binding).indirect and binding.get("enabled", True):
                 assigned.update([binding.get("provider_id"), binding.get("fallback_provider_id")])
+        routing = ModelRouting.model_validate(payload.get("model_routing", {}))
+        for ref in (routing.default_model, *routing.scenes.values(), *routing.groups):
+            if not ref:
+                continue
+            ids = [ref.provider_id]
+            if isinstance(ref, SpeechChoice) and ref.fallback_provider_id:
+                ids.append(ref.fallback_provider_id)
+            assigned.update(ids)
+            for pid in ids:
+                kind = str(providers.get(pid, {}).get("kind", ""))
+                if (not kind_supports_profile(kind, "dialogue.fast")
+                        or (kind == "fake" and not payload.get("test_mode"))):
+                    issues.append(ValidationIssue("model_routing", f"连接 {pid} 无法用于文本生成"))
         enabled_by_capability: dict[ModelCapability, list[str]] = {}
         for pid, cfg in providers.items():
             if not cfg.get("enabled", True):
@@ -757,18 +770,6 @@ class ConfigService:
                 )
             )
 
-        routing = ModelRouting.model_validate(payload.get("model_routing", {}))
-        for ref in (routing.default_model, *routing.scenes.values(), *routing.groups):
-            if not ref:
-                continue
-            ids = [ref.provider_id]
-            if isinstance(ref, SpeechChoice) and ref.fallback_provider_id:
-                ids.append(ref.fallback_provider_id)
-            for pid in ids:
-                kind = str(providers.get(pid, {}).get("kind", ""))
-                if (not kind_supports_profile(kind, "dialogue.fast")
-                        or (kind == "fake" and not payload.get("test_mode"))):
-                    issues.append(ValidationIssue("model_routing", f"连接 {pid} 无法用于文本生成"))
         seen_profiles: set[str] = set()
         for raw in _configured_profiles(payload):
             prof = raw.get("profile", "")

@@ -40,7 +40,8 @@ class SpeechGroup(SpeechChoice):
 
 class ModelRouting(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
-    default_model: ModelRef | None = None
+    # 没有备用的旧修订仍按原来的两个字段回显。
+    default_model: ModelRef | SpeechChoice | None = None
     scenes: dict[Scene, SpeechChoice] = Field(default_factory=dict)
     groups: tuple[SpeechGroup, ...] = ()
     paused: bool = False

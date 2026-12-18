@@ -49,7 +49,7 @@ from ling.ports.model import (
     required_capability,
     slot_for_profile,
 )
-from ling.ports.model_routing import ModelRouting, SpeechChoice
+from ling.ports.model_routing import ModelRef, ModelRouting, SpeechChoice
 from ling.settings.connector_service import ConnectorServiceError
 from ling.settings.service import (
     KNOWN_PROVIDER_KINDS,
@@ -1910,9 +1910,14 @@ async def save_models(
         ):
             raise LingError(ErrorCode.invalid_request, "渠道尚未接入、已停用或移除，请重新选择", status_code=422)
         before, after = current.model_routing, view.model_routing
-        for ref in (after.default_model, *after.scenes.values(), *after.groups):
-            if not ref or ref in (before.default_model, *before.scenes.values(), *before.groups):
-                continue
+        # 旧绑定可暂留停用型号，但从场景复制到默认（或反过来）是一次新选择。
+        changed: list[ModelRef] = [
+            ref for ref in (*after.scenes.values(), *after.groups)
+            if ref not in (*before.scenes.values(), *before.groups)
+        ]
+        if after.default_model and after.default_model != before.default_model:
+            changed.append(after.default_model)
+        for ref in changed:
             if not view.is_usable(ref.provider_id, ref.model_id):
                 raise LingError(ErrorCode.invalid_request, "请选择可用的模型", status_code=422)
             if isinstance(ref, SpeechChoice) and ref.fallback_provider_id and not view.is_usable(

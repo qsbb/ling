@@ -10,7 +10,13 @@ from enum import StrEnum
 from typing import Literal, Protocol, runtime_checkable
 
 from ling.ports.model import SLOT_LABELS, ModelTarget, kind_supports_profile, slot_for_profile
-from ling.ports.model_routing import ModelRef, ModelRouting, instance_scoped, message_endpoint
+from ling.ports.model_routing import (
+    ModelRef,
+    ModelRouting,
+    SpeechChoice,
+    instance_scoped,
+    message_endpoint,
+)
 
 
 class ResolutionSource(StrEnum):
@@ -646,7 +652,7 @@ class EffectiveConfig:
         return None
 
     def routing_binding(self, profile: str) -> ProfileBinding | None:
-        """运行时备用模型只取自当前负责选型的显式绑定。"""
+        """按分配来源取备用。单独指定相同的主模型不代表也选了默认备用。"""
         override = self._speech_binding(profile)
         if override:
             return override if override.enabled else None
@@ -654,9 +660,19 @@ class EffectiveConfig:
             # 只向获准主路由发送反思材料，不沿用父职责备用。
             return None
         binding = self.binding(self.followed_profile(profile) or profile)
-        if binding and binding.enabled and not binding.mode.indirect:
-            return binding
-        return None
+        if not binding or not binding.enabled:
+            return None
+        if binding.mode is BindingMode.default:
+            # 旧版规划和行动仅借上游首选。群聊选话可以沿用行动判断的主备。
+            if binding.profile != profile and profile != "dialogue.group":
+                return None
+            choice = self.model_routing.default_model
+            if isinstance(choice, SpeechChoice) and choice.fallback_provider_id:
+                return replace(
+                    binding, provider_id=choice.provider_id, model_id=choice.model_id,
+                    fallback_provider_id=choice.fallback_provider_id, fallback_model_id=choice.fallback_model_id,
+                )
+        return None if binding.mode.indirect else binding
 
     # ------------------------------------------------------------ 可用性
 

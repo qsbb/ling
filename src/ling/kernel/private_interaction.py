@@ -34,8 +34,10 @@ def can_share_dialogue(
     )
     if action is not None and (not action.enabled or not (action.follows_slot or both_default)):
         return False
-    if binding and binding.fallback_provider_id:
-        # The separate choice explicitly disallows sending its material to a fallback.
+    talk = config.routing_binding("dialogue.fast")
+    if talk and talk.fallback_provider_id and not both_default:
+        # Legacy action inheritance grants access to the primary only. Two explicit
+        # default selections share the same authorization for both candidates.
         return False
     target = config.resolve_profile("dialogue.fast")
     provider = config.providers.get(target.provider_id or "")

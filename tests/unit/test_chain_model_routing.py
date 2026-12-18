@@ -35,6 +35,7 @@ from ling.ports.model import (
     ModelErrorKind,
     VideoPart,
 )
+from ling.ports.model_routing import ModelRef, ModelRouting, SpeechChoice
 
 ROLES = ("life.plan", "life.action", "dialogue.fast", "memory.extract", "perception.vision")
 
@@ -246,8 +247,6 @@ async def test_incompatible_backup_is_rejected_even_for_an_old_revision(provider
 
 
 def test_shared_default_keeps_one_call_without_merging_separate_permissions():
-    from ling.ports.model_routing import ModelRef, ModelRouting, SpeechChoice
-
     cfg = _config(
         ProfileBinding("life.action", "", "", mode=BindingMode.default),
         ProfileBinding("dialogue.fast", "", "", mode=BindingMode.default),
@@ -262,3 +261,65 @@ def test_shared_default_keeps_one_call_without_merging_separate_permissions():
     pinned = ProfileBinding("life.action", "p", "shared", mode=BindingMode.fixed)
     snapshot.config = replace(cfg, profiles={**cfg.profiles, "life.action": pinned})
     assert not can_share_dialogue(snapshot, "你好", snapshot.config.for_speech("message:web"))
+
+
+def _with_default(*bindings):
+    default = SpeechChoice(
+        provider_id="p", model_id="shared", fallback_provider_id="other", fallback_model_id="shared-backup",
+    )
+    return replace(_config(*bindings), model_routing=ModelRouting(default_model=default))
+
+
+@pytest.mark.parametrize("primary_ok", [True, False])
+async def test_default_backup_reaches_text_callers_and_group_following_action(primary_ok):
+    roles = ["life.plan", "life.action", "dialogue.fast", "memory.extract"]
+    cfg = _with_default(
+        *(ProfileBinding(key, "", "", mode=BindingMode.default) for key in roles),
+        ProfileBinding("dialogue.group", "", "", mode=BindingMode.action),
+    )
+    calls = []
+    router = _router(calls, primary_ok=primary_ok)
+    reader = SimpleNamespace(effective=AsyncMock(return_value=cfg))
+    assert await _call_outline_model(router=router, config_reader=reader, prompt="plan")
+    await _choice(cfg, router, group=False)
+    results = [outcome async for _, outcome in router.stream(
+        cfg.for_speech("message:web"), profile="dialogue.fast", messages=[ChatMessageIn("user", "reply")],
+    )]
+    assert results[-1].target.provider_id == ("p" if primary_ok else "other")
+    assert results[-1].fallback_used is not primary_ok
+    # 这些职责共享供应商熔断状态。独立验证后两条路径也会先试首选。
+    router.reset_health()
+    assert await stream_memory_extract(router, cfg, "extract", "sample")
+    await _choice(cfg, router, group=True)
+    assert calls == [
+        (role, model, False) for role in [*roles, "dialogue.group"]
+        for model in (["shared"] if primary_ok else ["shared", "shared-backup"])
+    ]
+
+
+async def test_default_backup_respects_explicit_routes_and_primary_only_inheritance():
+    cfg = _with_default(
+        ProfileBinding("dialogue.fast", "", "", mode=BindingMode.default),
+        ProfileBinding("memory.extract", "", "", mode=BindingMode.default),
+        ProfileBinding("dialogue.group", "p", "shared", mode=BindingMode.fixed),
+    )
+    snapshot = SimpleNamespace(config=cfg, persona=SimpleNamespace(view=None))
+    assert not can_share_dialogue(snapshot, "你好", cfg.for_speech("message:web"))
+    for role in ["life.action", "life.plan", "reflection", "dialogue.group"]:
+        assert cfg.resolve_profile(role).model_id == "shared"
+        assert not allows_model_fallback(cfg, role)
+    scene = SpeechChoice(provider_id="p", model_id="shared")
+    scoped = replace(cfg, model_routing=cfg.model_routing.model_copy(update={"scenes": {"message": scene}}))
+    for view, role, retry in [
+        (scoped.for_speech("message:web"), "dialogue.fast", True),
+        (cfg, "dialogue.group", True),
+        (cfg, "reflection", True),
+        (cfg, "dialogue.fast", False),
+    ]:
+        calls = []
+        with pytest.raises(ModelError):
+            async for _ in _router(calls).stream(
+                view, profile=role, messages=[ChatMessageIn("user", "act")], allow_fallback=retry,
+            ):
+                pass
+        assert calls == [(role, "shared", False)]

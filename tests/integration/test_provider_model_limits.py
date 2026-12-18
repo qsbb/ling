@@ -168,7 +168,7 @@ async def test_disabled_models_keep_limits_and_bindings_until_reassigned(logged_
 
 async def test_removal_checks_default_and_all_primary_and_backup_references(logged_in):
     client = logged_in.client
-    names = ("default", "role", "backup", "scene", "scene-alt", "group", "group-alt", "slot")
+    names = ("default", "default-alt", "role", "backup", "scene", "scene-alt", "group", "group-alt", "slot")
 
     def choice(name, alt):
         return {**target(name), "fallback_provider_id": "fake", "fallback_model_id": alt}
@@ -178,7 +178,7 @@ async def test_removal_checks_default_and_all_primary_and_backup_references(logg
         "provider_id": "fake", "models": [{"model_id": name} for name in names],
     }], profiles=[{"profile": "life.plan", "mode": "fixed", **choice("role", "backup")}],
         model_routing={
-            "default_model": target("default"),
+            "default_model": choice("default", "default-alt"),
             "scenes": {"message": choice("scene", "scene-alt")},
             "groups": [{"endpoints": ["message:web"], **choice("group", "group-alt")}],
         })
