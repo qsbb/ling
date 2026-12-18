@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import hashlib
 import json
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
 from sqlalchemy import and_, func, or_, select
+from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -40,18 +42,21 @@ from ling.domains.agenda.timeline import (
 from ling.domains.identity.service import IdentityService, normalize_display_name
 from ling.domains.memory.experience import has_forward_preview
 from ling.domains.memory.self_timeline import SelfTimelineService
+from ling.domains.persona.profile import render_entries, visible_entries
 from ling.domains.persona.service import active_persona_view
 from ling.domains.proactive.binding import target_fingerprint
-from ling.domains.proactive.draft import ActivityDraftInput
+from ling.domains.proactive.draft import ActivityDraftInput, choose_public_contact
 from ling.domains.proactive.service import ProactivityService, ShareDecision
 from ling.domains.proactive.sources import REASON_SCHEDULE_CONTACT
 from ling.domains.relationship.preferences import share_pause
+from ling.infra.db import session_scope
 from ling.infra.memory_privacy import active_message, open_purge_exists
 from ling.infra.models import (
     AgendaObservationControlRow,
     AgendaOriginalExpressionRow,
     ConsentRule,
     DayPlanRow,
+    IdempotencyKey,
     MemorySourceForgetMarker,
     Message,
     NaturalPersonProfile,
@@ -63,6 +68,7 @@ from ling.infra.models import (
     Subject,
     Window,
 )
+from ling.infra.security import new_id
 from ling.kernel.calendar_lineage import CalendarLineage
 from ling.kernel.public_result_contact import public_result
 from ling.kernel.relationship_review import choice_notes
@@ -226,78 +232,173 @@ def _visible_inbound(window_id: str, subject_id: str, now: datetime):
 
 
 
-async def _familiar_result_recipient(db: AsyncSession, actor: str, now: datetime) -> Recipient | None:
-    # Use only relationship existence in this exact window, never the content
-    # of prior messages or the private summaries of any potential recipient.
-    last_seen = select(func.max(Message.created_at)).where(
+PUBLIC_CHOICE_SCOPE = "public-result-contact-choice"
+
+
+async def _public_contact_options(
+    db: AsyncSession, actor: str, source_key: str, now: datetime,
+) -> dict[str, tuple[Recipient, dict[str, object]]]:
+    # Date limits only this hint, never eligibility. No message texts are read.
+    prior = select(Message.id).where(
         Message.window_id == Window.id, Message.sender_subject_id == Subject.id,
         Message.role == "user", Message.recovery_record_only.is_(False),
         Message.retracted_at.is_(None), Message.memory_hidden_at.is_(None), Message.recalled_at.is_(None),
         Message.state == "completed", Message.created_at <= now, Message.created_at > now - timedelta(days=30),
         or_(Message.attention_state == "seen", Message.seen_at.is_not(None)),
-    ).correlate(Window, Subject).scalar_subquery()
-    rows = await db.execute(_eligible(actor, now).where(last_seen.is_not(None)).order_by(
-        last_seen.desc(), Window.id,
-    ).limit(8))
-    for window, subject, revision, policy in rows:
-        if await _owned(db, window) and not (await share_pause(db, subject.id, now=now)).paused:
-            return _recipient(window, subject, revision, policy)
-    return None
+    ).correlate(Window, Subject).exists()
+    rows = await db.execute(_eligible(actor, now).add_columns(prior).order_by(
+        func.md5(Subject.id + source_key), Window.last_message_at.desc().nulls_last(), Window.id,
+    ).limit(64))
+    options = {}
+    seen = set()
+    for window, subject, revision, policy, interacted in rows:
+        if (
+            subject.id in seen or not await _owned(db, window)
+            or (await share_pause(db, subject.id, now=now)).paused
+        ):
+            continue
+        seen.add(subject.id)
+        card: dict[str, object] = {"近来在原私聊有过已见互动": bool(interacted)}
+        if subject.trust_level != "stranger" and (name := normalize_display_name(subject.display_name)):
+            card["称呼"] = name[:24]
+        options[f"p{len(options) + 1}"] = (_recipient(window, subject, revision, policy), card)
+        if len(options) == 6:
+            break
+    return options
+
+
+async def _independent_contact_enabled(db: AsyncSession, settings: Settings) -> bool:
+    from ling.domains.agenda.observation_sources import agenda_contact_paused
+
+    if not (settings.autonomous_life_enabled and settings.agenda_observation_enabled):
+        return False
+    dialogue = await published_dialogue_policy(db)
+    return (
+        dialogue.proactive_delivery_enabled and dialogue.proactive_daily_limit > 0
+        and not await agenda_contact_paused(db, settings.actor_id)
+    )
+
+
+def _independent_key(actor: str, route: Recipient | None, need: str) -> str:
+    identity = [actor, "public_result", need] if route is None else [actor, route.subject, route.window, need, None]
+    proposal = hashlib.sha256(json.dumps(identity).encode()).hexdigest()
+    return f"schedule_contact:request:{proposal}"
+
+
+async def _register_independent(
+    db: AsyncSession, actor: str, route: Recipient, reference: str, t0: datetime, t1: datetime, *, public: bool,
+) -> str | None:
+    need = public_result_need(reference) if public else original_need(reference)
+    if not need or t0 >= t1:
+        return None
+    try:
+        async with db.begin_nested():
+            item = await ProactivityService(db, actor_id=actor).propose(
+                kind=REASON_SCHEDULE_CONTACT, reason_code=REASON_SCHEDULE_CONTACT,
+                reason=json.dumps({
+                    "v": 4 if public else 3, "need": need, "purpose": None, "facts": [], "cue": "分享",
+                    "motive": "考虑分享一个本人公开成果" if public else "考虑分享一段已有许可的本人原表达",
+                    "topic": reference,
+                }, ensure_ascii=False),
+                visibility="actor_private", subject_id=route.subject, target_window_id=route.window,
+                source_consent_revision=route.revision, source_target_fingerprint=route.fingerprint,
+                source_event_id=f"{CONTACT_PLAN_REF}independent-release",
+                dedupe_key=_independent_key(actor, None if public else route, need), not_before=t0, best_until=t1,
+            )
+            return item.opportunity_id if item is not None else None
+    except IntegrityError as exc:
+        cause = getattr(exc.orig, "__cause__", None)
+        constraint = (
+            getattr(exc.orig, "constraint_name", None)
+            or getattr(getattr(exc.orig, "diag", None), "constraint_name", None)
+            or getattr(cause, "constraint_name", None)
+        )
+        if constraint != "ux_proactive_dedupe":
+            raise
+        return None
+
+
+async def select_public_contact_for_sweep(
+    *, settings: Settings, clock: Callable[[], datetime], router, config_reader,
+) -> str | None:
+    """Once per public result, only when there are multiple eligible recipients."""
+    if not (settings.autonomous_life_enabled and settings.agenda_observation_enabled and router is not None):
+        return None
+    now = clock()
+    actor = settings.actor_id
+    async with session_scope() as db:
+        if not await _independent_contact_enabled(db, settings):
+            return None
+        result = await public_result(db, actor, now)
+        if result is None or not (need := public_result_need(result.reference)):
+            return None
+        key = _independent_key(actor, None, need)
+        if await db.scalar(select(ProactiveOpportunity.id).where(ProactiveOpportunity.dedupe_key == key)):
+            return None
+        ledger = await db.scalar(select(IdempotencyKey).where(
+            IdempotencyKey.scope == PUBLIC_CHOICE_SCOPE, IdempotencyKey.key == key,
+        ))
+        if ledger is not None:
+            return None
+        options = await _public_contact_options(db, actor, need, now)
+        if len(options) < 2:
+            return None
+        try:
+            config = await config_reader(db).effective()
+        except Exception:  # noqa: BLE001 - unavailable config is not a refusal
+            return None
+        persona = await active_persona_view(db)
+        # Group/shared entries only. Legacy unscoped narration and private
+        # persona data are not an independently public basis for choosing.
+        public_persona = render_entries(visible_entries(
+            persona.profile if persona else None, purpose="proactive", audience="group", decision=True,
+        ), limit=360)
+        claim = new_id("idem")
+        acquired = await db.scalar(insert(IdempotencyKey).values(
+            id=claim, scope=PUBLIC_CHOICE_SCOPE, key=key, result_ref="choosing", created_at=now,
+        ).on_conflict_do_nothing(index_elements=["scope", "key"]).returning(IdempotencyKey.id))
+    if not acquired:
+        return None
+    selection = await choose_public_contact(
+        source_key=claim, material=result.text,
+        recipients={alias: card for alias, (_, card) in options.items()}, persona=public_persona, router=router, config=config,
+    )
+    async with session_scope() as db:
+        ledger = await db.get(IdempotencyKey, claim, populate_existing=True, with_for_update=True)
+        if ledger is None or ledger.result_ref != "choosing":
+            return None
+        if selection not in options:
+            ledger.result_ref = "pass" if selection == "pass" else "model_unavailable_or_invalid"
+            return None
+        route = options[selection][0]
+        now = clock()
+        if (
+            not await _independent_contact_enabled(db, settings)
+            or route != await original_expression_recipient(
+                db, actor=actor, window_id=route.window, subject_id=route.subject, now=now,
+            )
+            or not await public_result(db, actor, now, reference=result.reference, lock=True)
+        ):
+            ledger.result_ref = "source_or_recipient_changed"
+            return None
+        action_id = await _register_independent(db, actor, route, result.reference, now, result.expires_at, public=True)
+        ledger.result_ref = "selected" if action_id else "already_claimed"
+        return action_id
 
 
 async def collect_independent_contact_opportunities(
     db: AsyncSession, *, settings: Settings, now: datetime,
-) -> None:
+) -> bool:
     """Put independently eligible material in the existing *optional* contact queue.
 
     This runs on the existing scheduled contact sweep, before the clean model
     choice. A mixed day-outline response cannot start, stop, or time this step.
     Neither source approval nor the candidate itself grants actual delivery.
+    Return True only when there is an unclaimed result needing model selection.
     """
-    from ling.domains.agenda.observation_sources import agenda_contact_paused
-
-    if not (settings.autonomous_life_enabled and settings.agenda_observation_enabled):
-        return
+    if not await _independent_contact_enabled(db, settings):
+        return False
     actor = settings.actor_id
-    dialogue = await published_dialogue_policy(db)
-    if (
-        not dialogue.proactive_delivery_enabled or dialogue.proactive_daily_limit <= 0
-        or await agenda_contact_paused(db, actor)
-    ):
-        return
-
-    async def register(
-        route: Recipient, reference: str, t0: datetime, t1: datetime, *, public: bool = False,
-    ) -> None:
-        need = public_result_need(reference) if public else original_need(reference)
-        if not need or not t0 <= now < t1:
-            return
-        identity = [actor, "public_result", need] if public else [actor, route.subject, route.window, need, None]
-        proposal = hashlib.sha256(json.dumps(identity).encode()).hexdigest()
-        try:
-            async with db.begin_nested():
-                await ProactivityService(db, actor_id=actor).propose(
-                    kind=REASON_SCHEDULE_CONTACT, reason_code=REASON_SCHEDULE_CONTACT,
-                    reason=json.dumps({
-                        "v": 4 if public else 3, "need": need, "purpose": None, "facts": [], "cue": "分享",
-                        "motive": "考虑分享一个本人公开成果" if public else "考虑分享一段已有许可的本人原表达",
-                        "topic": reference,
-                    }, ensure_ascii=False),
-                    visibility="actor_private", subject_id=route.subject, target_window_id=route.window,
-                    source_consent_revision=route.revision, source_target_fingerprint=route.fingerprint,
-                    source_event_id=f"{CONTACT_PLAN_REF}independent-release",
-                    dedupe_key=f"schedule_contact:request:{proposal}", not_before=t0, best_until=t1,
-                )
-        except IntegrityError as exc:
-            cause = getattr(exc.orig, "__cause__", None)
-            constraint = (
-                getattr(exc.orig, "constraint_name", None)
-                or getattr(getattr(exc.orig, "diag", None), "constraint_name", None)
-                or getattr(cause, "constraint_name", None)
-            )
-            if constraint != "ux_proactive_dedupe":
-                raise
-            # A concurrent sweep already claimed this exact independent source.
 
     grants = await db.scalars(select(AgendaOriginalExpressionRow).where(
         AgendaOriginalExpressionRow.actor_id == actor, AgendaOriginalExpressionRow.revoked_at.is_(None),
@@ -313,14 +414,34 @@ async def collect_independent_contact_opportunities(
             consent_revision=route.revision, target_fingerprint=route.fingerprint, now=now, reference=reference,
             window_start=grant.starts_at, window_end=grant.expires_at, exact_interval=True, lock=True,
         ):
-            await register(route, reference, grant.starts_at, grant.expires_at)
+            await _register_independent(db, actor, route, reference, grant.starts_at, grant.expires_at, public=False)
 
     result = await public_result(db, actor, now)
-    if (
-        result is not None and (route := await _familiar_result_recipient(db, actor, now)) is not None
-        and await public_result(db, actor, now, reference=result.reference, lock=True)
-    ):
-        await register(route, result.reference, now, result.expires_at, public=True)
+    if result is None or not (need := public_result_need(result.reference)):
+        return False
+    chosen_key = _independent_key(actor, None, need)
+    ledger = await db.scalar(select(IdempotencyKey).where(
+        IdempotencyKey.scope == PUBLIC_CHOICE_SCOPE, IdempotencyKey.key == chosen_key,
+    ).with_for_update())
+    if ledger is not None:
+        if ledger.result_ref == "choosing" and ledger.created_at + timedelta(minutes=2) <= now:
+            ledger.result_ref = "interrupted"
+        return False  # a previous multi-candidate choice must never fall back to a default
+    if await db.scalar(select(ProactiveOpportunity.id).where(ProactiveOpportunity.dedupe_key == chosen_key)):
+        return False
+    options = await _public_contact_options(db, actor, need, now)
+    if len(options) > 1:
+        return True
+    if len(options) != 1 or not await public_result(db, actor, now, reference=result.reference, lock=True):
+        return False
+    (route, _), = options.values()
+    # The same atomic reservation governs the single and multi-object branches.
+    claimed = await db.scalar(insert(IdempotencyKey).values(
+        id=new_id("idem"), scope=PUBLIC_CHOICE_SCOPE, key=chosen_key, result_ref="single", created_at=now,
+    ).on_conflict_do_nothing(index_elements=["scope", "key"]).returning(IdempotencyKey.id))
+    if claimed:
+        await _register_independent(db, actor, route, result.reference, now, result.expires_at, public=True)
+    return False
 
 
 def _seen_carrier(window_id: str, subject_id: str, now: datetime):

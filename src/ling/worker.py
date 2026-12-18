@@ -2743,6 +2743,7 @@ async def handle_media_describe(payload: dict) -> None:
 async def handle_proactive_dispatch(
     payload: dict, *, continuation: ContactContinuation | None = None,
     contact_connector: Callable[..., Awaitable[ChannelConnector | None]] | None = None,
+    only_opportunity_id: str | None = None,
 ) -> None:
     """按已发布配置和投递限制处理有草稿的主动候选。"""
     from ling.domains.proactive.dispatch import dispatch_pending
@@ -2909,7 +2910,7 @@ async def handle_proactive_dispatch(
             review_share=lambda row, moment: share_decision(
                 session, row, now=moment, continuation=continuation,
             ),
-            only_opportunity_id=continuation.action_id if continuation else None,
+            only_opportunity_id=continuation.action_id if continuation else only_opportunity_id,
             only_reason=payload.get("only_reason"),
         )
     if stats.get("skipped"):
@@ -2945,6 +2946,7 @@ async def handle_proactive_draft(
     payload: dict, *, continuation: ContactContinuation | None = None,
     model_router: ModelRouter | None = None,
     contact_connector: Callable[..., Awaitable[ChannelConnector | None]] | None = None,
+    only_opportunity_id: str | None = None,
 ) -> None:
     """给主动候选生成开场白。**只生成、不发送。**
 
@@ -3016,7 +3018,7 @@ async def handle_proactive_draft(
             activity_input=partial(
                 activity_draft_context, timezone=settings.user_timezone, continuation=continuation,
             ),
-            only_opportunity_id=continuation.action_id if continuation else None,
+            only_opportunity_id=continuation.action_id if continuation else only_opportunity_id,
             only_reason=payload.get("only_reason"),
             actor_id=settings.actor_id,
             router=router,
@@ -3062,12 +3064,17 @@ async def handle_scheduled_contact(payload: dict) -> None:
     """Minute slots can end before the next two independent five-minute sweeps."""
     from ling.domains.proactive.sources import REASON_SCHEDULE_CONTACT
     from ling.infra.models import ProactiveOpportunity
-    from ling.kernel.scheduled_contact import collect_independent_contact_opportunities
+    from ling.kernel.scheduled_contact import (
+        collect_independent_contact_opportunities,
+        select_public_contact_for_sweep,
+    )
 
     now = utcnow()
     settings = get_settings()
     async with session_scope() as session:
-        await collect_independent_contact_opportunities(session, settings=settings, now=now)
+        requires_pick = await collect_independent_contact_opportunities(session, settings=settings, now=now)
+    async with session_scope() as session:
+        now = utcnow()
         due = await session.scalar(select(ProactiveOpportunity.id).where(
             ProactiveOpportunity.actor_id == settings.actor_id,
             ProactiveOpportunity.reason_code == REASON_SCHEDULE_CONTACT,
@@ -3075,9 +3082,16 @@ async def handle_scheduled_contact(payload: dict) -> None:
             ProactiveOpportunity.not_before <= now,
             ProactiveOpportunity.expires_at > now,
         ).limit(1))
+    scope = {"only_reason": REASON_SCHEDULE_CONTACT}
     if due:
-        await handle_proactive_draft({"only_reason": REASON_SCHEDULE_CONTACT})
-        await handle_proactive_dispatch({"only_reason": REASON_SCHEDULE_CONTACT})
+        # Already-due short slots keep their existing path and priority.
+        await handle_proactive_draft(scope)
+        await handle_proactive_dispatch(scope)
+    if requires_pick and (selected := await select_public_contact_for_sweep(
+        settings=settings, clock=utcnow, router=_MEMORY_ROUTER, config_reader=_config_reader,
+    )):
+        await handle_proactive_draft(scope, only_opportunity_id=selected)
+        await handle_proactive_dispatch(scope, only_opportunity_id=selected)
 
 
 

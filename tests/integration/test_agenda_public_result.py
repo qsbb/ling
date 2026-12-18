@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from datetime import UTC, datetime, timedelta
 
@@ -9,19 +10,29 @@ import pytest
 from sqlalchemy import select
 
 from ling import worker
+from ling.domains.consent.service import ConsentService
 from ling.domains.conversation.service import ConversationService
 from ling.domains.memory.self_timeline import SelfTimelineService
 from ling.infra.db import session_scope
 from ling.infra.models import (
     ActivityRow,
+    IdempotencyKey,
     Message,
     Operation,
     ProactiveOpportunity,
     SelfExperienceRow,
+    Subject,
+    Window,
 )
 from ling.models.router import StreamOutcome
 from ling.ports.model import ModelChunk
-from tests.integration.test_agenda_original_expression import SECRET, _environment
+from tests.integration.test_agenda_original_expression import (
+    IDEA,
+    ROUTE,
+    SECRET,
+    _environment,
+)
+from tests.integration.test_agenda_original_expression import WORDING as ORIGINAL_WORDING
 from tests.integration.test_life_schedule_worker import ACTOR
 from tests.integration.test_livestream import (
     CUSTOM,
@@ -42,7 +53,7 @@ RECEIPT = "舞台和平台均已确认结束"
 OUT = "我刚结束了一场公开直播。"
 
 
-async def _public_broadcast(logged_in, monkeypatch, cut=None):
+async def _public_broadcast(logged_in, monkeypatch, cut=None, *, multiple=False):
     await _environment(logged_in, monkeypatch)
     await _publish_dialogue(logged_in, {"quiet_start_minute": 0, "quiet_end_minute": 0})
     # A familiar, authorized original window. Its earlier conversation was
@@ -54,6 +65,22 @@ async def _public_broadcast(logged_in, monkeypatch, cut=None):
         conversation = await db.get_one(Message, prior.message_id)
         conversation.created_at = datetime.now(UTC) - timedelta(hours=3)
         conversation.attention_state, conversation.seen_at = "seen", datetime.now(UTC) - timedelta(hours=2)
+        await ConsentService(db).revoke(subject_id=logged_in.subject_id, scope="proactive_contact")
+        if multiple:
+            db.add(Subject(id="friend_newest", display_name="最近联系的人"))
+            await db.flush()
+            db.add(Window(
+                id="original-newest", actor_id=ACTOR, subject_id="friend_newest", channel="web",
+                persona_id=logged_in.settings.persona_id, visibility="subject_private",
+            ))
+            await db.flush()
+            await ConsentService(db).grant(subject_id="friend_newest", scope="proactive_contact")
+            recent = await ConversationService(db, actor_id=ACTOR).add_message(
+                "original-newest", role="user", sender_subject_id="friend_newest", text="另一人的私聊正文",
+            )
+            item = await db.get_one(Message, recent.message_id)
+            item.created_at = datetime.now(UTC) - timedelta(hours=1)
+            item.attention_state, item.seen_at = "seen", datetime.now(UTC) - timedelta(minutes=55)
     configured = await logged_in.client.put(
         f"{CUSTOM}/bili-live", json={**ROOM_CONFIG, "obs_control": True, "token": SOURCE_TOKEN},
     )
@@ -107,14 +134,52 @@ async def _public_broadcast(logged_in, monkeypatch, cut=None):
         return activity.ended_at + timedelta(seconds=2)
 
 
+PUBLIC_OLDER = "如果发布公开成果，愿意先告诉不一定是最近聊过的小雨。"
+PUBLIC_NEWER = "公开成果愿意先告诉这次认识里最近联系的人。"
+PERSONA_SECRET = "仅所有者可见的人设绝不进入公开选择。"
+
+
+async def _public_persona(logged_in, *, prefer_newer=False):
+    from tests.integration.test_persona_profiles import _activate, _draft, _publish, _save
+
+    client = logged_in.client
+    path, draft = await _draft(client, display_name="公开创作者")
+    draft = await _save(client, path, draft, [
+        {"id": "shared", "text": PUBLIC_NEWER if prefer_newer else PUBLIC_OLDER,
+         "section": "relationships", "audience": "shared"},
+        {"id": "private", "text": PERSONA_SECRET, "section": "relationships", "audience": "owner"},
+    ])
+    await _activate(client, await _publish(client, path, draft))
+
+
 class _ResultRouter:
-    def __init__(self):
+    def __init__(self, *, result="pick"):
         self.calls = []
+        self.choice = result
+        self.choices = []
 
     async def stream(self, _config, *, messages, **_kwargs):
         body = json.loads(messages[-1].content)
         self.calls.append("\n".join(message.content for message in messages))
-        if body.get("mode") == "contact":
+        if body.get("mode") == "public_contact_choose":
+            self.choices.append(body)
+            labels = {card.get("称呼"): alias for alias, card in body["recipients"].items()}
+            assert set(labels) == {"小雨", "最近联系的人"}
+            assert all(card["近来在原私聊有过已见互动"] for card in body["recipients"].values())
+            if self.choice == "revoke":
+                async with session_scope() as db:
+                    await ConsentService(db).revoke(subject_id="friend", scope="proactive_contact")
+            assert PERSONA_SECRET not in body["persona"]
+            if self.choice == "prefer_newer":
+                assert PUBLIC_NEWER in body["persona"] and PUBLIC_OLDER not in body["persona"]
+                selected = labels["最近联系的人"]
+            else:
+                assert PUBLIC_OLDER in body["persona"] and PUBLIC_NEWER not in body["persona"]
+                selected = labels["小雨"]
+            answer = {"decision": "draft", "recipient": "p999" if self.choice == "invalid" else selected}
+            if self.choice == "pass":
+                answer = {"decision": "pass"}
+        elif body.get("mode") == "contact":
             assert body["releasable_topic"]["kind"] == "verified_public_result"
             answer = {"decision": "draft", "ref": "c1", "based_on": [], "reason": "考虑分享", "topic": "s1"}
         else:
@@ -171,3 +236,109 @@ async def test_verified_broadcast_receipt_lost_between_draft_and_handoff(logged_
     async with session_scope() as db:
         row, = list(await db.scalars(select(ProactiveOpportunity)))
         assert row.state == "rejected" and not row.delivery_operation_id and row.draft_text is None
+
+
+@pytest.mark.parametrize("selection", ["pick", "prefer_newer", "revoke", "invalid", "pass"])
+async def test_live_public_source_clean_model_selects_nonrecent_recipient_and_never_fans_out(
+    logged_in, monkeypatch, selection,
+):
+    due = await _public_broadcast(logged_in, monkeypatch, multiple=True)
+    await _public_persona(logged_in, prefer_newer=selection == "prefer_newer")
+    model = _ResultRouter(result=selection)
+    monkeypatch.setattr(worker, "_MEMORY_ROUTER", model)
+    _clock(monkeypatch, due)
+    await asyncio.gather(worker.handle_scheduled_contact({}), worker.handle_scheduled_contact({}))
+    await worker.handle_scheduled_contact({})
+    assert len(model.choices) == 1
+    assert all(
+        all(secret not in wire for secret in (SECRET, "公车改站", "另一人的私聊正文"))
+        for wire in model.calls
+    )
+    async with session_scope() as db:
+        ledger, = list(await db.scalars(select(IdempotencyKey).where(
+            IdempotencyKey.scope == "public-result-contact-choice",
+        )))
+        assert ledger.result_ref == {
+            "pick": "selected", "prefer_newer": "selected", "revoke": "source_or_recipient_changed",
+            "invalid": "model_unavailable_or_invalid", "pass": "pass",
+        }[selection]
+        candidates = list(await db.scalars(select(ProactiveOpportunity)))
+    if selection in {"pick", "prefer_newer"}:
+        row, = candidates
+        target = "b" if selection == "pick" else "original-newest"
+        assert row.target_window_id == target and len(model.calls) == 3
+        assert await _sent() == [(target, OUT)]
+    else:
+        assert not candidates and not await _sent() and len(model.calls) == 1
+
+
+async def test_interrupted_chooser_never_claims_again_or_becomes_a_role_pass(logged_in, monkeypatch):
+    moment = await _public_broadcast(logged_in, monkeypatch, multiple=True)
+    entered = asyncio.Event()
+    calls = []
+
+    class InterruptedRouter:
+        async def stream(self, _config, *, messages, **_kwargs):
+            calls.append(json.loads(messages[-1].content)["mode"])
+            entered.set()
+            await asyncio.Event().wait()
+            if False:
+                yield None
+
+    monkeypatch.setattr(worker, "_MEMORY_ROUTER", InterruptedRouter())
+    _clock(monkeypatch, moment)
+    running = asyncio.create_task(worker.handle_scheduled_contact({}))
+    await asyncio.wait_for(entered.wait(), timeout=4)
+    running.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await running
+    _clock(monkeypatch, moment + timedelta(minutes=3))
+    await worker.handle_scheduled_contact({})
+    async with session_scope() as db:
+        ledger, = list(await db.scalars(select(IdempotencyKey).where(
+            IdempotencyKey.scope == "public-result-contact-choice",
+        )))
+        assert ledger.result_ref == "interrupted"
+        assert not list(await db.scalars(select(ProactiveOpportunity)))
+    assert calls == ["public_contact_choose"] and not await _sent()
+
+
+
+async def test_due_original_short_window_finishes_before_public_recipient_selection(logged_in, monkeypatch):
+    from ling.api.routes import agenda_original_expression as original_routes
+
+    due = await _public_broadcast(logged_in, monkeypatch, multiple=True)
+    due = due.replace(second=0, microsecond=0) + timedelta(minutes=1)
+    monkeypatch.setattr(original_routes, "utcnow", lambda: due - timedelta(minutes=1))
+    approved = await logged_in.client.post(ROUTE, json={
+        "subject_id": "friend", "window_id": "b", "original_text": IDEA,
+        "confirm": "independent_original_for_this_private_window",
+        "starts_at": due.isoformat(), "expires_at": (due + timedelta(minutes=1)).isoformat(),
+    })
+    assert approved.status_code == 201, approved.text
+    decisions = []
+
+    class OrderingRouter:
+        async def stream(self, _config, *, messages, **_kwargs):
+            context = json.loads(messages[-1].content)
+            if context.get("mode") == "public_contact_choose":
+                assert await _sent() == [("b", ORIGINAL_WORDING)]
+                decisions.append("public-choice")
+                answer = {"decision": "pass"}
+            elif context.get("mode") == "contact":
+                assert context["releasable_topic"]["text"] == IDEA
+                decisions.append("original-choice")
+                answer = {"decision": "draft", "ref": "c1", "based_on": [], "reason": "准备写", "topic": "s1"}
+            else:
+                assert context["topic_kind"] == "new_original_expression"
+                decisions.append("original-draft")
+                answer = {"decision": "draft", "text": ORIGINAL_WORDING}
+            text = json.dumps(answer, ensure_ascii=False)
+            yield ModelChunk(delta=text), StreamOutcome()
+            yield ModelChunk(done=True, finish_reason="stop"), StreamOutcome(text=text)
+
+    monkeypatch.setattr(worker, "_MEMORY_ROUTER", OrderingRouter())
+    _clock(monkeypatch, due)
+    await worker.handle_scheduled_contact({})
+    assert decisions == ["original-choice", "original-draft", "public-choice"]
+    assert await _sent() == [("b", ORIGINAL_WORDING)]
