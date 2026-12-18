@@ -1781,22 +1781,25 @@ async def test_draft_for_actually_uses_the_sentence_trim() -> None:
     """`draft_for` 必须真的走句界截断——测 helper 不等于测接线。
 
     前一版只测 `trim_to_sentence`，把 `draft_for` 改回硬截断照样绿
-    （负例没响就是证据）。这里换成假 router，断言最终落库的文本。
+    （负例没响就是证据）。这里换成假 router，断言最终返回的文本。
     """
-    from types import SimpleNamespace
-
     from ling.domains.proactive.draft import draft_for
+    from ling.domains.proactive.sources import REASON_SCHEDULE_CONTACT, REASON_USER_ASKED_LATER
+    from ling.infra.models import ProactiveOpportunity
 
     # 句子长度必须**不整除** MAX_DRAFT_CHARS，否则硬截断也刚好落在句末，
     # 测试就空跑了（这个坑我踩了两次：20 字 × 200 正好整除）。
     long_text = "路过那家店。" * 100  # 6 字一句，200 会切在句子中间
     assert not long_text[:200].endswith("。"), "长度选得不对，测试会空跑"
 
+    requests: list[str] = []
+
     class _Router:
-        async def stream(self, *_a, **_k):  # noqa: ANN002, ANN003
+        async def stream(self, *_a: object, messages: list[ChatMessageIn], **_k: object):
             from ling.models.router import StreamOutcome
             from ling.ports.model import ModelChunk
 
+            requests.append(messages[-1].content)
             yield ModelChunk(delta=long_text), StreamOutcome()
             yield ModelChunk(done=True), StreamOutcome(text=long_text)
 
@@ -1804,16 +1807,21 @@ async def test_draft_for_actually_uses_the_sentence_trim() -> None:
         async def effective(self):  # noqa: ANN202
             return object()
 
-    opportunity = SimpleNamespace(reason="想说点日常", expires_at=None)
-    out = await draft_for(
-        None,  # type: ignore[arg-type]
-        opportunity=opportunity,
-        router=_Router(),
-        config_reader=_Cfg(),
+    now = datetime(2026, 1, 1, tzinfo=UTC)
+    opportunity = ProactiveOpportunity(
+        id="opp_trim", reason="想说点日常", reason_code=REASON_USER_ASKED_LATER,
+        expires_at=now + timedelta(hours=1),
     )
+    out = await draft_for(None, opportunity=opportunity, router=_Router(), config_reader=_Cfg(), now=now)
     assert out is not None
     assert len(out) <= 200
     assert out.endswith("。"), f"没走句界截断：{out[-8:]!r}"
+    assert out == long_text[:long_text.rindex("。", 0, 200) + 1]
+
+    # 相同动机若来自日程，缺少本轮活动上下文时不能直接生成普通草稿。
+    opportunity.reason_code = REASON_SCHEDULE_CONTACT
+    assert await draft_for(None, opportunity=opportunity, router=_Router(), config_reader=_Cfg(), now=now) is None
+    assert len(requests) == 1 and opportunity.reason in requests[0]
 
 
 # ---------------------------------------------------------------- 部署变量传递
