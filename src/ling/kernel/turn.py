@@ -1770,6 +1770,7 @@ class TurnCoordinator:
                 group_guidance = ""
                 native_group_screen = False
                 if qq_browse is not None:
+                    from ling.kernel.context import MESSAGE_ID_MARKER
                     from ling.kernel.qq_viewport import hide_link_locations
 
                     messages = [replace(m, content=hide_link_locations(m.content)) for m in messages]
@@ -1779,6 +1780,12 @@ class TurnCoordinator:
                     compiled.contributions[:] = [
                         c.model_copy(update={"text": hide_link_locations(c.text)}) for c in compiled.contributions
                     ]
+                    qq_browse.viewport.reply_locators = {
+                        local: (raw, MESSAGE_ID_MARKER.format(token=token))
+                        for line in compiled.annotated
+                        if (local := line.source_message_id) and (token := line.source_reply_token)
+                        and (raw := replyable_ids.get(token))
+                    }
                     viewport = await qq_browse.initial()
                     native_group_screen = bool(
                         is_group_window and qq_browse.native_tools and viewport and qq_browse.viewport.seen_message_ids
@@ -1827,6 +1834,9 @@ class TurnCoordinator:
                         group_guidance = guidance + "\n" + group_view.prompt()
                     if native_group_screen:
                         shown_self = qq_browse.viewport.shown_self_ids
+                        shown_members = qq_browse.viewport.seen_message_ids
+                        shown_locators = qq_browse.viewport.shown_reply_locator_ids
+                        located = qq_browse.viewport.reply_locators
                         compiled.context_sources.update(
                             f"message:{mid}" for mid in (shown_self | qq_browse.viewport.shown_author_source_ids)
                         )
@@ -1839,7 +1849,14 @@ class TurnCoordinator:
                             kept_messages, kept_annotations = [], []
                             for request, annotation in zip(messages, compiled.annotated, strict=True):
                                 local_id = annotation.source_message_id
-                                if local_id in shown_self and (
+                                if (annotation.role == "assistant" and annotation.lane == "history"
+                                        and compiled.meta.get("history_scope") != "earlier"):
+                                    # This screen, not an unscoped cached assistant row, owns prior QQ speech.
+                                    continue
+                                duplicate = local_id in shown_self or (
+                                    local_id in shown_members and (local_id not in located or local_id in shown_locators)
+                                )
+                                if duplicate and (
                                     annotation.lane == "history" or (annotation.lane == "quote" and skip_quotes)
                                 ):
                                     continue

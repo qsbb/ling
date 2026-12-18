@@ -183,7 +183,7 @@ async def open_group(
     session: AsyncSession, window: Window, *, persona_id: str | None = None, allow_note: bool = True,
     visible_ids: Iterable[str] = (), page_quotes: Mapping[str, str] | None = None,
     history: tuple[str, ...] = (),
-    displayed_speech_ids: Iterable[str] = (),
+    displayed_speech_ids: Iterable[str] | None = None,
 ) -> GroupView:
     from ling.kernel.inbound_intake import group_style_note
 
@@ -200,10 +200,13 @@ async def open_group(
             authorized=partial(current_worker_source, session, window),
         )
     feedback = Feedback()
-    if visible_ids and snapshot.binding:
+    displayed = None if displayed_speech_ids is None else frozenset(displayed_speech_ids)
+    if visible_ids and snapshot.binding and (displayed is None or displayed):
         feedback = await fragments(
             session, window, snapshot.binding, history=history,
-            displayed_speech_ids=frozenset(displayed_speech_ids),
+            # The native view already selected and checked the real speech. Do
+            # not substitute a shortcut from a local history row it never showed.
+            requested=displayed, displayed_speech_ids=displayed or (),
         )
         if feedback.text:
             facts.append(feedback.text)

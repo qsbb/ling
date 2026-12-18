@@ -120,6 +120,8 @@ class QQViewport:
         # These do not represent unread member inputs or broaden the tool whitelist.
         self.shown_self_ids: set[str] = set()
         self.shown_author_source_ids: set[str] = set()
+        self.reply_locators: dict[str, tuple[str, str]] = {}
+        self.shown_reply_locator_ids: set[str] = set()
         self._at: tuple[int, int] | None = None
         self._back: list[tuple[int, int]] = []
         self._quotes: dict[str, str] = {}
@@ -408,6 +410,9 @@ class QQViewport:
             if group:
                 entry["role"] = "user"
                 entry["mentions"] = mention_targets(row.platform_mentions, self.receiver, roster)
+                if (locator := self.reply_locators.get(row.id)) and mid in page and locator[0] == mid:
+                    entry["reply_locator"] = locator[1]
+                    self.shown_reply_locator_ids.add(row.id)
                 if quote:
                     author = None
                     target = self.page_quotes.get(row.id)

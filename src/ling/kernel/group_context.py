@@ -33,7 +33,7 @@ async def current_group_input(
 
     if window.channel != "onebot" or window.visibility != "group_scope" or window.archived or window.contact_unavailable:
         return None
-    if not turn_id or (platform_id is not None and not _stable_id(platform_id, signed=True)):
+    if (platform_id is None and not turn_id) or (platform_id is not None and not _stable_id(platform_id, signed=True)):
         return None
     mp, origin = aliased(IdempotencyKey), aliased(IdempotencyKey)
     recv = func.split_part(origin.result_ref, ":", 1)
@@ -44,7 +44,7 @@ async def current_group_input(
     ).join(
         origin, and_(origin.key == Message.id, origin.scope == ONEBOT_VIEW_SOURCE_SCOPE),
     ).where(
-        Message.window_id == window.id, Message.turn_id == turn_id, Message.role == "user",
+        Message.window_id == window.id, Message.role == "user",
         Message.state == "completed", Message.retracted_at.is_(None), Message.recalled_at.is_(None),
         visible_to_model(), await visible_group_sender(db, window.id), mid == mp.result_ref,
     )
@@ -52,6 +52,8 @@ async def current_group_input(
         query = query.where(recv == window.platform_account_ref)
     if platform_id is not None:
         query = query.where(mp.result_ref == platform_id)
+    else:
+        query = query.where(Message.turn_id == turn_id)
     rows = (await db.execute(query.limit(2).execution_options(populate_existing=True))).all()
     if len(rows) != 1 or not _stable_id(rows[0][1]) or not _stable_id(rows[0][2], signed=True):
         return None

@@ -254,6 +254,8 @@ class QQBrowse:
             )
         if not self.private_chat:
             guidance += "mentions 是明确的 @ 对象，quote 是引用的原发言人；标为「你」的是已确认送达的本人发言。"
+            if self.viewport.shown_reply_locator_ids:
+                guidance += "reply_locator 保留可引用的标签；翻页或打开仍用 message_id。"
         return [
             ChatMessageIn(role="system", content=(
                 guidance

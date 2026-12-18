@@ -5,7 +5,10 @@ from __future__ import annotations
 import json
 
 import pytest
+from sqlalchemy import select
 
+from ling.infra.db import session_scope
+from ling.infra.models import Operation
 from ling.kernel.qq_browse import QQBrowse
 from tests.integration.test_group_participation_acceptance import GROUP, PASS, _reply
 from tests.integration.test_group_participation_acceptance import room as room
@@ -132,6 +135,8 @@ async def test_same_words_from_two_speakers_and_a_recall_remain_distinct(room):
     screen = _extract(sent, "qq_viewport")["messages"]
     matches = {(row["role"], row["message_id"]) for row in screen if row["text"] == repeated}
     assert matches == {("assistant", "9001"), ("user", "80603")}
+    assert json.dumps(sent, ensure_ascii=False).count(repeated) == 2
+    assert next(row for row in screen if row["message_id"] == "80603")["reply_locator"] == "[msg_id:80603]"
     current = screen[-1]
     assert current["quote"]["author"]["speaker"] == "self"
     assert [item["target"] for item in current["mentions"]] == [TARGET]
@@ -145,4 +150,22 @@ async def test_same_words_from_two_speakers_and_a_recall_remain_distinct(room):
     row = _extract(after_recall, "qq_viewport")["messages"][-1]
     assert row["quote"] == {"message_id": "80602", "author": None}
     assert withdrawn not in json.dumps(after_recall, ensure_ascii=False)
+    assert len(room.peer.attempts) == 1
+
+
+async def test_missing_receipt_account_is_not_reintroduced_by_group_guidance(room):
+    await room.configure(debug=True)
+    spoken = "确有成功状态，但这轮缺少同一账号证据。"
+    room.answer = _reply(spoken)
+    assert (await _say(room, 80701, AUTHOR, "房间里有几盏灯？"))["delivered"]
+    async with session_scope() as db:
+        operation = await db.scalar(select(Operation).where(Operation.kind == "delivery"))
+        assert operation and operation.payload["onebot_account"]
+        operation.payload = {key: value for key, value in operation.payload.items() if key != "onebot_account"}
+    room.answer = PASS
+    before = len(room.payloads)
+    await _say(room, 80702, SPEAKER, "换个话题，散步吧。")
+    sent = room.payloads[before]["messages"]
+    assert spoken not in json.dumps(sent, ensure_ascii=False)
+    assert not any(row["role"] == "assistant" for row in _extract(sent, "qq_viewport")["messages"])
     assert len(room.peer.attempts) == 1

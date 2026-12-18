@@ -437,6 +437,7 @@ class CompiledMessage:
     system_layout: SystemLayout | None = field(default=None, repr=False, compare=False)
     # Turn-local deduplication between the short history and the actual QQ screen.
     source_message_id: str | None = field(default=None, repr=False, compare=False)
+    source_reply_token: str | None = field(default=None, repr=False, compare=False)
 
     def as_model_input(self) -> ChatMessageIn:
         layout = self.system_layout
@@ -2217,7 +2218,7 @@ class ContextCompiler:
                     message.retracted_at is not None or message.recalled_at is not None
                 ):
                     continue
-                if group_input is not None and message.role == "actor":
+                if is_group and window_row.channel == "onebot" and message.role == "actor":
                     if fresh := group_own.get(message.message_id):
                         message = fresh
                     elif not wants_earlier:
@@ -2973,6 +2974,7 @@ class ContextCompiler:
                     sender=name if role == "user" else None,
                     at=getattr(msg, "created_at", None),
                     source_message_id=msg.message_id if is_group else None,
+                    source_reply_token=mark if is_group else None,
                 )
             )
 
@@ -3112,6 +3114,7 @@ class ContextCompiler:
                     sender=quote_sender,
                     at=quoted.created_at,
                     source_message_id=quoted.message_id if is_group else None,
+                    source_reply_token=quote_mark if is_group else None,
                 )
             )
         current = f"{user_sender_name}：{user_text}" if user_sender_name else user_text
