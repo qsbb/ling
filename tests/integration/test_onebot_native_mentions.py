@@ -7,7 +7,15 @@ from sqlalchemy import select
 from ling.infra.db import session_scope
 from ling.infra.models import IdempotencyKey, Message
 from ling.infra.platform_messages import ONEBOT_VIEW_SOURCE_SCOPE
-from tests.integration.test_onebot_loop import CFG, GROUP, FakeOneBot, _bind, _event_body, _install, _post
+from tests.integration.test_onebot_loop import (
+    CFG,
+    GROUP,
+    FakeOneBot,
+    _bind,
+    _event_body,
+    _install,
+    _post,
+)
 
 pytestmark = pytest.mark.w0_web
 
