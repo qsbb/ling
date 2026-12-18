@@ -220,6 +220,7 @@ async def _choose(
         return [], None
     persona = await PersonaService(session).get_or_none(PersonaIdSnapshot(effective.persona_id))
     offered: PhoneObservation | None = None
+    state_inputs: dict[str, object]
     if settings.autonomous_life_enabled and settings.agenda_observation_enabled and not (
         await autonomous_life_paused(session, actor_id)
     ):

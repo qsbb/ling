@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import re
 from collections import Counter, defaultdict
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
 
 from connectors.onebot.message import CHAT_HTTP_URL
@@ -42,6 +42,9 @@ from ling.infra.platform_messages import (
 from ling.infra.security import new_id
 from ling.kernel.group_context import mention_targets, quoted_author
 from ling.kernel.onebot_recovery import _account_digest, _stable_id
+
+if TYPE_CHECKING:
+    from ling.kernel.group_recent_speech import GroupSpeech
 
 
 def hide_link_locations(text: str) -> str:
@@ -280,9 +283,12 @@ class QQViewport:
                     db, window, platform_id=quoted,
                     anchor_sequence=source[0].sequence, anchor_at=source[0].created_at,
                 )
-            if dest is None and own_pivot is None:
+            if dest is not None:
+                pivot = dest[0].sequence
+            elif own_pivot is not None:
+                pivot = own_pivot.message.sequence
+            else:
                 return unavailable
-            pivot = dest[0].sequence if dest else own_pivot.message.sequence
             before = await get(q.where(Message.sequence <= pivot), reverse=True, limit=self.size // 2)
             rows = before + await get(q.where(Message.sequence > pivot), limit=self.size - len(before))
             if at:
@@ -329,7 +335,7 @@ class QQViewport:
         labels, accounts = await ConversationService(db, actor_id=self.actor_id)._sender_labels(
             self.window_id, [r[0] for r in rows],
         )
-        own = ()
+        own: tuple[GroupSpeech, ...] = ()
         if group:
             from ling.kernel.group_recent_speech import recent_group_speech
 

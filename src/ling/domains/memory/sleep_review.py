@@ -163,14 +163,14 @@ async def _night_life(
         return entries
 
     start = end - timedelta(days=1)
-    activity_rows = await session.scalars(select(ActivityRow).where(
+    activities = await session.scalars(select(ActivityRow).where(
         ActivityRow.actor_id == night.actor_id,
         ActivityRow.ended_at >= start, ActivityRow.ended_at < end,
         ActivityRow.visibility.in_(("public", "subject_private", "actor_private")),
     ).order_by(ActivityRow.ended_at.desc(), ActivityRow.id).limit(12))
     from ling.infra.agenda_source_refs import stale_schedule_observations
 
-    activity_rows = list(activity_rows)
+    activity_rows = list(activities)
     revoked = await stale_schedule_observations(
         session, actor_id=night.actor_id, now=utcnow(),
         segment_ids=[row.schedule_segment_id for row in activity_rows if row.schedule_segment_id],

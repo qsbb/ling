@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from datetime import datetime, timedelta
 from time import monotonic
 
@@ -48,7 +48,7 @@ from ling.kernel import (
 )
 from ling.kernel import activity_continuity as continuity
 from ling.kernel.activity_focus import own_clues
-from ling.kernel.behavior import _unique_fields, request_behavior
+from ling.kernel.behavior import _StreamChecks, _unique_fields, request_behavior
 from ling.kernel.private_practice import emergency_stopped
 from ling.models.router import ModelRouter
 from ling.models.tool_wire import collect_wire
@@ -148,7 +148,8 @@ def action_formats(actions: list[str]) -> str:
 async def _decision(
     settings: Settings, router: ModelRouter | None, prompt: str, data: dict, *,
     profile: str, action_tools=(), wire_rows=None, timeout: float = 20.0, speech_endpoint: str | None = None,
-    reflection_menu: solitude.Menu | None = None, recheck_authorization=None,
+    reflection_menu: solitude.Menu | None = None,
+    recheck_authorization: Callable[[], Awaitable[None]] | None = None,
 ) -> dict:
     if router is None:
         return {}
@@ -187,7 +188,9 @@ async def _decision(
         and "这一刻的观察" not in data and "本次可回想" not in data
         and not data.get("长期方向") and not data.get("自己在做或做过的事")
     )
+    checks: _StreamChecks = {}
     if recheck_authorization:
+        checks["recheck_authorization"] = recheck_authorization
         try:
             await recheck_authorization()
         except life_association.Withdrawn:
@@ -200,7 +203,7 @@ async def _decision(
             return await request_behavior(
                 router, cfg, profile=profile, prompt=prompt, observation=context,
                 timeout=timeout, allow_fallback=can_retry,
-                **({"recheck_authorization": recheck_authorization} if recheck_authorization else {}),
+                **checks,
             )
         except life_association.Withdrawn:
             return {}
@@ -220,7 +223,7 @@ async def _decision(
                     profile=profile,
                     allow_fallback=can_retry,
                     **action_choice.options(definitions),
-                    **({"recheck_authorization": recheck_authorization} if recheck_authorization else {}),
+                    **checks,
                     messages=[
                         ChatMessageIn(role="system", content=prompt),
                         ChatMessageIn(role="user", content=json.dumps(context, ensure_ascii=False, separators=(",", ":"))),
@@ -323,7 +326,7 @@ async def consider(
 ) -> None:
     started = monotonic()
     autonomous = settings.autonomous_life_enabled
-    epoch = 0
+    epoch: int | None = 0
     inputs: dict[str, str] = {}
     restricted = False
     motives = None
@@ -335,7 +338,7 @@ async def consider(
             return False
         moment = now + timedelta(seconds=monotonic() - started)
         return (
-            moment < segment.end_at and await life_association.current(db, settings, inputs, now=moment, lock=lock)
+            moment < segment_end and await life_association.current(db, settings, inputs, now=moment, lock=lock)
             and (motives is None or await life_motives.current(db, settings, motives, now=moment, lock=lock))
         )
 
@@ -367,6 +370,7 @@ async def consider(
             or not (segment.start_at <= now < segment.end_at)
         ):
             return
+        segment_end = segment.end_at
         ref, title = f"segment:{segment.id}", segment.title
         if await _initiative_taken(session, settings.actor_id, source_activity_id):
             return
@@ -461,10 +465,11 @@ async def consider(
         clues.pop("可用能力", None)
     else:
         motive += simulated_life.OPTIONS
+    checks: _StreamChecks = {"recheck_authorization": recheck} if autonomous else {}
     choice = await _decision(
         settings, router, motive, {"刚开始的时段": title, **clues},
         profile="life.action", timeout=MOTIVE_TIMEOUT_SECONDS, reflection_menu=menu,
-        **({"recheck_authorization": recheck} if autonomous else {}),
+        **checks,
     )
     if autonomous:
         async with session_scope() as session:
@@ -864,10 +869,8 @@ async def step(
             action_tools=action_tools, wire_rows=wire,
         )
     else:
-        decision = await _decision(
-            settings, router, prompt, context, profile="life.action",
-            **({"recheck_authorization": before_association_model} if private_association else {}),
-        )
+        checks: _StreamChecks = {"recheck_authorization": before_association_model} if private_association else {}
+        decision = await _decision(settings, router, prompt, context, profile="life.action", **checks)
     if restricted_actions and not (
         decision in ({"action": "finish"}, {"action": "stop"})
         or (decision.get("action") == "postpone" and set(decision) == {"action", "not_before"})

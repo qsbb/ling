@@ -590,7 +590,7 @@ async def _save_gap_draft(
     prior = motive or selected.prior
     if prior is None:
         return "draft_unavailable"
-    ident = _motive_artifact(motive) if motive else selected.prior.activity_id
+    ident = _motive_artifact(prior) if isinstance(prior, life_motives.MotiveView) else prior.activity_id
     if (not local_workshop.writable(settings.data_dir, settings.actor_id)
             or await originals.verified_draft(db, settings, prior_id=ident, now=now)):
         return "draft_unavailable"

@@ -1070,8 +1070,9 @@ class ContextCompiler:
 
         group_window = is_group_visibility(window_row.visibility)
         is_group = is_group or group_window
-        if is_group and window_row.channel == "onebot" and quoted is not None and (
-            quoted.retracted_at is not None or quoted.recalled_at is not None
+        if (
+            is_group and window_row.channel == "onebot" and reply_reference is not None
+            and quoted is not None and (quoted.retracted_at is not None or quoted.recalled_at is not None)
         ):
             # The live group view can know a quote existed, not replay deleted text as a current utterance.
             quoted = None

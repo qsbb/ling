@@ -33,7 +33,7 @@ from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
 from functools import partial
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, TypeVar, cast
 
 from sqlalchemy import select, update
 
@@ -436,12 +436,13 @@ async def _probe_provider_reachability() -> None:
 
 
 Handler = Callable[[dict], Awaitable[None]]
+_Handler = TypeVar("_Handler", bound=Handler)
 
 HANDLERS: dict[str, Handler] = {}
 
 
-def handler(topic: str) -> Callable[[Handler], Handler]:
-    def register(fn: Handler) -> Handler:
+def handler(topic: str) -> Callable[[_Handler], _Handler]:
+    def register(fn: _Handler) -> _Handler:
         HANDLERS[topic] = fn
         return fn
 
