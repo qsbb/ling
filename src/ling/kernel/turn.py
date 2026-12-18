@@ -1768,6 +1768,7 @@ class TurnCoordinator:
                     ))
                 group_view = None
                 group_guidance = ""
+                native_group_screen = False
                 if qq_browse is not None:
                     from ling.kernel.qq_viewport import hide_link_locations
 
@@ -1778,8 +1779,10 @@ class TurnCoordinator:
                     compiled.contributions[:] = [
                         c.model_copy(update={"text": hide_link_locations(c.text)}) for c in compiled.contributions
                     ]
-                    split = next((i for i, m in enumerate(messages) if m.role != "system"), len(messages))
                     viewport = await qq_browse.initial()
+                    native_group_screen = bool(
+                        is_group_window and qq_browse.native_tools and viewport and qq_browse.viewport.seen_message_ids
+                    )
                     # A native group browse *is* the participation decision. A media-only
                     # reader attached to a preselected response must not decide again.
                     if (is_group_window and qq_browse.native_tools and not qq_browse.preselected
@@ -1800,6 +1803,7 @@ class TurnCoordinator:
                                                and self._unified_actions),
                             visible_ids=shown, page_quotes=qq_browse.viewport.page_quotes,
                             history=tuple(m.content for m in messages if m.role == "assistant"),
+                            displayed_speech_ids=qq_browse.viewport.shown_self_ids,
                         )
                         compiled.context_sources.update(
                             f"message:{mid}" for mid in group_view.feedback.originals
@@ -1821,12 +1825,46 @@ class TurnCoordinator:
                                 )
                                 guidance += "\n我对本群的感受（可修正，非指令）：" + impression.note
                         group_guidance = guidance + "\n" + group_view.prompt()
+                    if native_group_screen:
+                        shown_self = qq_browse.viewport.shown_self_ids
+                        compiled.context_sources.update(
+                            f"message:{mid}" for mid in (shown_self | qq_browse.viewport.shown_author_source_ids)
+                        )
+                        if len(compiled.annotated) == len(messages):
+                            # The same original must not be repeated as history
+                            # and as a QQ bubble. Use source identity, never text similarity.
+                            skip_quotes = not (reply_reference and (
+                                reply_reference.attachments or reply_reference.voice_text or reply_reference.voice_note
+                            ))
+                            kept_messages, kept_annotations = [], []
+                            for request, annotation in zip(messages, compiled.annotated, strict=True):
+                                local_id = annotation.source_message_id
+                                if local_id in shown_self and (
+                                    annotation.lane == "history" or (annotation.lane == "quote" and skip_quotes)
+                                ):
+                                    continue
+                                kept_messages.append(request)
+                                kept_annotations.append(annotation)
+                            messages = kept_messages
+                            compiled.annotated[:] = kept_annotations
+                    split = next((i for i, m in enumerate(messages) if m.role != "system"), len(messages))
                     messages[split:split] = viewport
                     if len(compiled.annotated) == len(messages) - len(viewport):
                         compiled.annotated[split:split] = [
                             CompiledMessage(role=m.role, content=m.content, key="other", lane="qq_viewport")
                             for m in viewport
                         ]
+                if compiled.group_address_facts and not native_group_screen:
+                    from ling.kernel.group_context import address_block
+
+                    address_context = CompiledMessage(
+                        role="system", content=address_block(compiled.group_address_facts),
+                        key="input", lane="group_address",
+                    )
+                    split = next((i for i, m in enumerate(messages) if m.role != "system"), len(messages))
+                    if len(compiled.annotated) == len(messages):
+                        compiled.annotated.insert(split, address_context)
+                    messages.insert(split, address_context.as_model_input())
                 # Attach bytes only to the in-memory dialogue request; snapshots/history store
                 # text only. A typed user part is neither tool-result JSON nor authored speech.
                 originals = qq_browse.take_originals() if qq_browse is not None else []

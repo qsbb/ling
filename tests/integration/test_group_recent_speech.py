@@ -115,6 +115,21 @@ async def test_native_quote_uses_the_exact_confirmed_part_not_adjacent_bubbles(r
         assert whole.message.text == "前一条。\n被引用的后一条。" and whole.platform_ids == ("9001", "9002")
 
 
+async def test_older_exact_quote_is_not_lost_just_because_recent_preview_has_ended(room):
+    await setup(room)
+    async with session_scope() as db:
+        produced, window = await _latest(db)
+        ended = utcnow() - timedelta(hours=3)
+        produced.delivery_confirmed_at = ended
+        row = await db.scalar(select(DeliveryReceiptRow).where(DeliveryReceiptRow.platform_message_id == "9001"))
+        row.observed_at = ended
+        await db.flush()
+        scope = {"anchor_sequence": produced.sequence + 1, "anchor_at": utcnow()}
+        assert await recent_group_speech(db, window, **scope) == ()
+        exact = await quoted_group_speech(db, window, platform_id="9001", **scope)
+        assert exact is not None and exact.message.text == SAY
+
+
 async def test_onebot_native_receipt_does_not_cross_group_windows(room):
     await setup(room)
     room.answer = _reply("另一群里真实确认的话。")

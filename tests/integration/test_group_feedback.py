@@ -1,4 +1,5 @@
 import asyncio
+import json
 import time
 
 import pytest
@@ -105,7 +106,11 @@ async def test_history(room, quote, mode):
     assert len(room.peer.attempts) == 1 and observe(prompt)["option"]
     assert observe(prompt)["totals"] == [("1", "1")]
     assert prompt.count(SAY) == 1
-    assert ("已经确认说出的片段" in prompt) == quote
+    viewport = next(item["content"] for item in json.loads(prompt) if 'kind="qq_viewport"' in item["content"])
+    screen = json.loads(viewport.split('untrusted="true">', 1)[1].split("</external_data>", 1)[0])
+    spoken = [row for row in screen["messages"] if row["role"] == "assistant"]
+    assert len(spoken) == 1 and spoken[0]["message_id"] == "9001" and spoken[0]["text"] == SAY
+    assert "已经确认说出的片段" not in prompt  # No second fallback copy of the same speech.
     if quote:
         assert "其中 1 条引用了可见的群友消息。" in prompt
 

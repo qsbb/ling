@@ -54,11 +54,9 @@ def same_group_persona(
 
 ACTIONS = {"listen": "继续旁听", "wait": "等待新进展", "leave": "离开这次浏览"}
 GROUP_OPTIONS = (
-    "看看谁在接谁的话、上次发言后有什么变化。结合你在这个群里想怎么相处，先决定现在想做什么。"
-    "可以因为兴趣、共同经历、好奇或玩笑加入，也可以继续听、等一等或去做别的事。"
-    "你可以改变主意，看过不用打招呼。"
-    "安静、几个人互相接话、没点名但接上你的话、致谢收尾和换话题都可能发生。"
-    "时间和条数不能证明别人冷落你。看这次话题是否还想参与，有新进展可以重新考虑。"
+    "看看谁在接谁的话。按你在这个群里的相处方式，可以旁听、等一等、去做别的事，"
+    "也可以自然接梗、换个话题。看过不用打招呼，也可以改变主意。"
+    "仅凭时间或条数不能判断谁在接你的话。"
 )
 CHOICE_OPTIONS = (
     '可以附加 "action"。回应时用 speak，不回应时可选 listen 继续旁听、wait 等新进展、'
@@ -185,6 +183,7 @@ async def open_group(
     session: AsyncSession, window: Window, *, persona_id: str | None = None, allow_note: bool = True,
     visible_ids: Iterable[str] = (), page_quotes: Mapping[str, str] | None = None,
     history: tuple[str, ...] = (),
+    displayed_speech_ids: Iterable[str] = (),
 ) -> GroupView:
     from ling.kernel.inbound_intake import group_style_note
 
@@ -202,7 +201,10 @@ async def open_group(
         )
     feedback = Feedback()
     if visible_ids and snapshot.binding:
-        feedback = await fragments(session, window, snapshot.binding, history=history)
+        feedback = await fragments(
+            session, window, snapshot.binding, history=history,
+            displayed_speech_ids=frozenset(displayed_speech_ids),
+        )
         if feedback.text:
             facts.append(feedback.text)
     return GroupView(snapshot, "\n".join(facts), feedback)

@@ -177,9 +177,10 @@ async def _unique_platform_id(db: AsyncSession, window: Window, account: str, pl
 
 async def _read_group_speech(
     db: AsyncSession, window: Window, *, anchor_sequence: int, anchor_at: datetime,
-    group_sources: Collection[str], limit: int, period: timedelta, quote: str | None = None,
+    group_sources: Collection[str], limit: int, period: timedelta | None, quote: str | None = None,
 ) -> tuple[GroupSpeech, ...]:
-    if anchor_sequence <= 0 or anchor_at.tzinfo is None or limit <= 0 or period <= timedelta(0):
+    if (anchor_sequence <= 0 or anchor_at.tzinfo is None or limit <= 0
+            or (period is not None and period <= timedelta(0))):
         return ()
     proof = await group_binding(db, window, None)
     if not proof or not (account := await _current_account(db, window)):
@@ -189,12 +190,14 @@ async def _read_group_speech(
     query = select(Message).where(
         Message.window_id == window.id, Message.sequence < anchor_sequence, Message.turn_id.is_not(None),
         Message.group_feedback_binding == proof.proof, Message.output_modality == "text",
-        Message.delivery_confirmed_at >= anchor_at - period, Message.delivery_confirmed_at < anchor_at,
+        Message.delivery_confirmed_at < anchor_at,
         Message.text != "", delivered_reply(), visible_to_model(group_sources=group_sources),
         ~select(MemorySourceForgetMarker.message_id).where(
             MemorySourceForgetMarker.message_id == Message.id,
         ).exists(),
     )
+    if period is not None:
+        query = query.where(Message.delivery_confirmed_at >= anchor_at - period)
     if quote is not None:
         query = query.where(select(Operation.id).where(
             *_operations(window, account), *_receipts(),
@@ -254,13 +257,13 @@ async def recent_group_speech(
 
 async def quoted_group_speech(
     db: AsyncSession, window: Window, *, platform_id: str, anchor_sequence: int, anchor_at: datetime,
-    group_sources: Collection[str] = (), period: timedelta = timedelta(hours=2),
+    group_sources: Collection[str] = (),
 ) -> GroupSpeech | None:
     quote = _native_id(platform_id)
     if quote is None:
         return None
     rows = await _read_group_speech(
         db, window, anchor_sequence=anchor_sequence, anchor_at=anchor_at,
-        group_sources=group_sources, limit=1, period=period, quote=quote,
+        group_sources=group_sources, limit=1, period=None, quote=quote,
     )
     return rows[0] if rows else None

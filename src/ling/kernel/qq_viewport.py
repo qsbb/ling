@@ -40,6 +40,7 @@ from ling.infra.platform_messages import (
     PLATFORM_MESSAGE_ID_SCOPE,
 )
 from ling.infra.security import new_id
+from ling.kernel.group_context import mention_targets, quoted_author
 from ling.kernel.onebot_recovery import _account_digest, _stable_id
 
 
@@ -116,6 +117,9 @@ class QQViewport:
         self.instance, self.receiver = connector_instance, receiver
         self.size = max(2, min(16, page_size))
         self.seen_message_ids: set[str] = set()
+        # These do not represent unread member inputs or broaden the tool whitelist.
+        self.shown_self_ids: set[str] = set()
+        self.shown_author_source_ids: set[str] = set()
         self._at: tuple[int, int] | None = None
         self._back: list[tuple[int, int]] = []
         self._quotes: dict[str, str] = {}
@@ -240,6 +244,11 @@ class QQViewport:
         q = await self._query(db, group_only=anchor_id is not None)
         if q is None or action not in {"current", "latest", "down", "up", "quote", "back"}:
             return unavailable
+        window = await db.get(Window, self.window_id)
+        if window is None:
+            return unavailable
+        group = window.visibility == "group_scope"
+        own_pivot = None
 
         async def get(query, *, reverse: bool = False, limit: int | None = None):
             order = Message.sequence.desc() if reverse else Message.sequence.asc()
@@ -262,9 +271,16 @@ class QQViewport:
             if source.proof.split(":")[2] != quoted:
                 return unavailable
             dest = await self._one(db, q, quoted)
-            if not dest:
+            if not dest and group:
+                from ling.kernel.group_recent_speech import quoted_group_speech
+
+                own_pivot = await quoted_group_speech(
+                    db, window, platform_id=quoted,
+                    anchor_sequence=source[0].sequence, anchor_at=source[0].created_at,
+                )
+            if dest is None and own_pivot is None:
                 return unavailable
-            pivot = dest[0].sequence
+            pivot = dest[0].sequence if dest else own_pivot.message.sequence
             before = await get(q.where(Message.sequence <= pivot), reverse=True, limit=self.size // 2)
             rows = before + await get(q.where(Message.sequence > pivot), limit=self.size - len(before))
             if at:
@@ -311,6 +327,37 @@ class QQViewport:
         labels, accounts = await ConversationService(db, actor_id=self.actor_id)._sender_labels(
             self.window_id, [r[0] for r in rows],
         )
+        own = ()
+        if group:
+            from ling.kernel.group_recent_speech import recent_group_speech
+
+            end = rows[-1][0]
+            own = await recent_group_speech(
+                db, window, anchor_sequence=end.sequence, anchor_at=end.created_at,
+                group_sources=frozenset(r[0].id for r in rows),
+            )
+            if anchor_id is None and action != "current":
+                # Older pages show their own bounded timeline, not the same last
+                # self reply repeated at the top of each page.
+                own = tuple(item for item in own if item.message.sequence >= rows[0][0].sequence)
+            if own_pivot and all(item.message.message_id != own_pivot.message.message_id for item in own):
+                own = (*own, own_pivot)
+
+        def sender(row, proof):
+            origin = (proof or "").split(":", 4)
+            account = origin[3] if len(origin) > 3 else ""
+            name = origin[4] if len(origin) > 4 else labels.get(row.sender_subject_id or "")
+            if account in ONEBOT_ANONYMOUS_SENDER_IDS:
+                return "匿名群友", None
+            return _label(name, 80), account or accounts.get(row.sender_subject_id or "")
+
+        roster = {}
+        members = {}
+        for row, _mid, proof in rows:
+            name, account = sender(row, proof)
+            if name and account and _stable_id(account):
+                roster[account] = name
+            members[row.id] = (name, account)
         # Dialogue short memory carries the grounded digest. Do not re-inject the
         # synthetic preview through a second native-tool viewport after that read.
         # The original handle stays navigable; explicit qq_open can read it again.
@@ -325,21 +372,23 @@ class QQViewport:
                 reads = await recent_reads(db, window=win, subject_id=win.subject_id or "",
                                            history_message_ids=candidates, history_turn_ids=set())
                 digested = {r.message_id for r in reads if r.kind == "forward" and r.digest}
-        rendered = []
+        rendered: list[tuple[int, dict[str, Any]]] = []
         self._quotes.clear()
         self.page_quotes.clear()
         # 平台编号仅在本页两端唯一时才足以描述引用。翻页缓存不能补齐缺席的原件。
         counts = Counter(mid for _, mid, _ in rows)
+        counts.update(mid for item in own for mid in item.platform_ids)
         page = {mid: row.id for row, mid, _ in rows if counts[mid] == 1}
+        self_by_mid = {
+            mid: item.message.message_id for item in own for mid in item.platform_ids if counts[mid] == 1
+        }
         for row, mid, proof in rows:
             origin = (proof or "").split(":", 4)
             quote = origin[2] if len(origin) > 2 else ""
-            sender = origin[3] if len(origin) > 3 else ""
-            anonymous = sender in ONEBOT_ANONYMOUS_SENDER_IDS
             if quote:
                 self._quotes[mid] = quote
-                if mid in page and quote in page:
-                    self.page_quotes[row.id] = page[quote]
+                if mid in page and (target := page.get(quote) or self_by_mid.get(quote)):
+                    self.page_quotes[row.id] = target
             self._messages[mid] = row.id
             self.seen_message_ids.add(row.id)
             chips = []
@@ -348,10 +397,57 @@ class QQViewport:
                 self._items[mid, num] = a.id
                 chips.append({"number": num, "kind": a.kind, "name": _label(a.display_name, 150),
                               "size_bytes": a.size_bytes})
-            rendered.append({"message_id": mid, "sender": "匿名群友" if anonymous else _label(
-                                 origin[4] if len(origin) > 4 else labels.get(row.sender_subject_id or ""), 80),
-                             "sender_account": None if anonymous else (sender or accounts.get(row.sender_subject_id or "")),
-                             "text": _label(row.attachment_display if row.id in digested else row.text, 480), "time": row.created_at.isoformat(),
-                             "unread": row.attention_state in UNREAD_ATTENTION_STATES and row.seen_at is None,
-                             "quote_message_id": quote or None, "attachments": chips})
-        return {"state": "ok", "messages": rendered, "has_older": bool(older), "has_newer": bool(newer)}
+            name, account = members[row.id]
+            entry = {
+                "message_id": mid, "sender": name, "sender_account": account,
+                "text": _label(row.attachment_display if row.id in digested else row.text, 480),
+                "time": row.created_at.isoformat(),
+                "unread": row.attention_state in UNREAD_ATTENTION_STATES and row.seen_at is None,
+                "quote_message_id": quote or None, "attachments": chips,
+            }
+            if group:
+                entry["role"] = "user"
+                entry["mentions"] = mention_targets(row.platform_mentions, self.receiver, roster)
+                if quote:
+                    author = None
+                    target = self.page_quotes.get(row.id)
+                    if target and target in members:
+                        other_name, other_account = members[target]
+                        author = quoted_author(self_spoke=False, name=other_name, account=other_account)
+                    elif target and target in self_by_mid.values():
+                        author = quoted_author(self_spoke=True)
+                    elif row.id == anchor_id:
+                        # A visible quote chip may identify an off-screen original.
+                        # Read only its identity, not an adjacent screen or any attachment.
+                        source = await self._one(db, q, quote)
+                        if source and source[0].sequence < row.sequence:
+                            other = source[0]
+                            other_name, other_account = sender(other, source.proof)
+                            author = quoted_author(self_spoke=False, name=other_name, account=other_account)
+                            self.shown_author_source_ids.add(other.id)
+                        elif source is None:
+                            from ling.kernel.group_recent_speech import quoted_group_speech
+
+                            source_own = await quoted_group_speech(
+                                db, window, platform_id=quote,
+                                anchor_sequence=row.sequence, anchor_at=row.created_at,
+                            )
+                            if source_own is not None:
+                                author = quoted_author(self_spoke=True)
+                                self.shown_author_source_ids.add(source_own.message.message_id)
+                    entry["quote"] = {"message_id": quote, "author": author}
+            rendered.append((row.sequence, entry))
+        for speech in own:
+            spoken = speech.message
+            self.shown_self_ids.add(spoken.message_id)
+            rendered.append((spoken.sequence, {
+                "role": "assistant", "sender": "你", "sender_account": None,
+                "message_id": next((mid for mid in speech.platform_ids if mid in self_by_mid), None),
+                "text": _label(spoken.text, 480), "time": speech.confirmed_at.isoformat(), "unread": False,
+                "quote_message_id": None, "attachments": [],
+            }))
+        rendered.sort(key=lambda item: item[0])
+        return {
+            "state": "ok", "messages": [entry for _, entry in rendered],
+            "has_older": bool(older), "has_newer": bool(newer),
+        }

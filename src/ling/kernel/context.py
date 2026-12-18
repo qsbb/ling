@@ -435,6 +435,8 @@ class CompiledMessage:
     sender: str | None = None
     at: datetime | None = None
     system_layout: SystemLayout | None = field(default=None, repr=False, compare=False)
+    # Turn-local deduplication between the short history and the actual QQ screen.
+    source_message_id: str | None = field(default=None, repr=False, compare=False)
 
     def as_model_input(self) -> ChatMessageIn:
         layout = self.system_layout
@@ -680,6 +682,7 @@ class CompiledContext:
     action_delay: bool = False
     # 只在原生看群真正进入参与选择时取用。None 代表没有生效人设，{} 代表采用目录默认值。
     group_scenarios: dict[str, str] | None = field(default=None, repr=False)
+    group_address_facts: dict[str, object] | None = field(default=None, repr=False)
 
     def summary(self) -> dict[str, object]:
         return {
@@ -1066,6 +1069,14 @@ class ContextCompiler:
 
         group_window = is_group_visibility(window_row.visibility)
         is_group = is_group or group_window
+        if is_group and window_row.channel == "onebot" and quoted is not None and (
+            quoted.retracted_at is not None or quoted.recalled_at is not None
+        ):
+            # The live group view can know a quote existed, not replay deleted text as a current utterance.
+            quoted = None
+            reply_reference = replace(reply_reference, message=None, attachments=(), voice_text="")
+            compiled_meta["reply_reference"] = "unresolved"
+            compiled_meta["reply_attachments"] = []
         dialogue_entries = visible_entries(
             persona.profile, purpose="dialogue", audience="group" if is_group else "private",
         )
@@ -2165,6 +2176,28 @@ class ContextCompiler:
         truncated = 0
         newer_at = datetime.now(UTC)
         greeting_since = newer_at - _GREETING_CONTINUITY
+        group_input = None
+        if is_group and not self._focus_only:
+            from ling.kernel.group_context import current_group_input
+
+            group_input = await current_group_input(
+                self._session, window_row, turn_id=current_turn_id, platform_id=current_message_platform_id,
+            )
+        group_own: dict[str, MessageView] = {}
+        if group_input is not None:
+            from ling.kernel.group_recent_speech import recent_group_speech
+
+            # The current bubble is a temporal boundary in both views, even if
+            # the client receives another message while this request is compiling.
+            cursor = group_input.message.sequence
+            newer_at = group_input.message.created_at
+            greeting_since = newer_at - _GREETING_CONTINUITY
+            group_own = {
+                speech.message.message_id: speech.message for speech in await recent_group_speech(
+                    self._session, window_row, anchor_sequence=cursor, anchor_at=newer_at,
+                    group_sources=group_memory_sources, period=_HISTORY_CONTINUITY, limit=4,
+                )
+            }
         while not self._focus_only and history_scope != "opening":
             page = await self._conversation.messages_for_prompt(
                 window_id,
@@ -2172,13 +2205,24 @@ class ContextCompiler:
                 after_sequence=through,
                 before_sequence=cursor,
                 group_sources=group_memory_sources,
-                confirmed_replies=records_on_request,
+                confirmed_replies=records_on_request or is_group,
             )
             if not page:
                 break
             exhausted = len(page) < page_size
             # `messages_for_prompt` 返回从旧到新；这里一路按"新 → 旧"处理。
-            newest_first = list(reversed(page))
+            newest_first = []
+            for message in reversed(page):
+                if is_group and window_row.channel == "onebot" and (
+                    message.retracted_at is not None or message.recalled_at is not None
+                ):
+                    continue
+                if group_input is not None and message.role == "actor":
+                    if fresh := group_own.get(message.message_id):
+                        message = fresh
+                    elif not wants_earlier:
+                        continue
+                newest_first.append(message)
             fetched.extend(newest_first)
             for msg in newest_first:
                 if current_turn_id and msg.turn_id == current_turn_id:
@@ -2237,6 +2281,20 @@ class ContextCompiler:
             )
 
         usable.reverse()
+        nearest_self = next(iter(group_own.values()), None)
+        if nearest_self is not None and not any(row.message_id == nearest_self.message_id for row in usable):
+            # An early short-history stop can land between a member's line
+            # and our real reply. Preserve that reply within the same token budget.
+            clipped = _fit_message_text(nearest_self.text, single_cap)
+            cost = estimate_tokens(clipped)
+            while used_tokens + cost > HISTORY_TOKEN_BUDGET and usable:
+                oldest = usable.pop(0)
+                used_tokens -= estimate_tokens(oldest.text)
+            if used_tokens + cost <= HISTORY_TOKEN_BUDGET:
+                fetched.append(nearest_self)
+                usable.append(replace(nearest_self, text=clipped))
+                usable.sort(key=lambda row: row.sequence)
+                used_tokens += cost
         dropped: list[MessageView] = []
         if wants_earlier and (budget_full or cap_hit):
             kept_ids = {m.message_id for m in usable}
@@ -2914,6 +2972,7 @@ class ContextCompiler:
                     # 发言没有署名，留 None 而不是编一个。
                     sender=name if role == "user" else None,
                     at=getattr(msg, "created_at", None),
+                    source_message_id=msg.message_id if is_group else None,
                 )
             )
 
@@ -3052,6 +3111,7 @@ class ContextCompiler:
                     lane="quote",
                     sender=quote_sender,
                     at=quoted.created_at,
+                    source_message_id=quoted.message_id if is_group else None,
                 )
             )
         current = f"{user_sender_name}：{user_text}" if user_sender_name else user_text
@@ -3119,7 +3179,7 @@ class ContextCompiler:
                     context_sources.add(ref)
         for message in usable:
             context_sources.update(message.context_sources)
-            if message.role == "user" and message.retracted_at is None:
+            if (message.role == "user" and message.retracted_at is None) or message.message_id in group_own:
                 context_sources.add(f"message:{message.message_id}")
         context_sources.update(f"message:{mid}" for mid in read_source_ids)
         if quoted is not None:
@@ -3172,6 +3232,13 @@ class ContextCompiler:
                 for c in contributions
                 if c.lane in {"persona", "constraints", "scenario"} and c.origin == Origin.user_statement
             )
+        group_address_facts = None
+        if group_input is not None:
+            from ling.kernel.group_context import fallback_addresses
+
+            group_address_facts = await fallback_addresses(
+                self._session, window_row, group_input, reply_reference, speaker_names,
+            )
         return CompiledContext(
             messages=[m.as_model_input() for m in annotated],
             contributions=contributions,
@@ -3191,6 +3258,7 @@ class ContextCompiler:
             recall_offer=recall_offer,
             recall_persona=recall_persona,
             group_scenarios=group_scenarios,
+            group_address_facts=group_address_facts,
         )
 
     async def _has_replyable_ids(self, window_id: str) -> bool:

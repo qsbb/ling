@@ -32,6 +32,7 @@ async def fragments(
     binding: GroupBinding | None,
     *,
     history: Sequence[str] = (),
+    displayed_speech_ids: Collection[str] = (),
     requested: Collection[str] | None = None,
     lock: bool = False,
 ) -> Feedback:
@@ -100,7 +101,7 @@ async def fragments(
             [proof, row.id, row.attempt, row.delivery_confirmed_at.isoformat(), row.text]
         )
         text = row.text.strip()
-        if not text or any(text in content for content in history):
+        if not text or row.id in displayed_speech_ids or any(text in content for content in history):
             continue
         from ling.kernel.qq_viewport import hide_link_locations
 
