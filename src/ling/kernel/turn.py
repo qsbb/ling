@@ -2418,21 +2418,22 @@ class TurnCoordinator:
                                         ))
                                         return
                                 if selection.rejected:
-                                    stream_state.group_decision(selection.rejection or "group_format", "failed")
-                                    raise ModelError(ModelErrorKind.error, "本轮动作声明无效，已阻止发送", retriable=False)
+                                    raise stream_state.action_error(
+                                        selection.rejection or "group_format", "本轮动作声明无效，已阻止发送",
+                                    )
                                 if not await targets_still_visible(
                                     session, selection=selection, window_id=window_id,
                                     sources=compiled.action_sources, senders=compiled.action_senders,
                                     source=source_account, subject=subject_id, origins=mention_origins,
                                 ):
-                                    stream_state.group_decision("group_target_changed", "denied")
-                                    raise ModelError(ModelErrorKind.error, "本轮动作声明无效，已阻止发送", retriable=False)
+                                    raise stream_state.action_error(
+                                        "group_target_changed", "本轮动作声明无效，已阻止发送", denied=True,
+                                    )
                                 group_target = selection.first("引用") or selection.first("贴表情")
                                 selected_id = compiled.action_sources.get(group_target.target) if group_target else None
                                 if (self._poll_target_message_id and selected_id and group_view is None
                                         and selected_id != self._poll_target_message_id):
-                                    stream_state.group_decision("group_target_changed", "denied")
-                                    raise ModelError(ModelErrorKind.error, "表达与本轮所选消息不一致", retriable=False)
+                                    raise stream_state.action_error("group_target_changed", "表达与本轮所选消息不一致", denied=True)
                                 if group_view is not None and qq_browse is not None:
                                     from ling.kernel.group_participation import apply_choice
 
@@ -2447,8 +2448,7 @@ class TurnCoordinator:
                                         if not valid:
                                             await decision_tx.rollback()
                                     if not valid:
-                                        stream_state.group_decision("group_target_changed", "denied")
-                                        raise ModelError(ModelErrorKind.error, "本群选择依据已经变化", retriable=False)
+                                        raise stream_state.action_error("group_target_changed", "本群选择依据已经变化", denied=True)
                                     qq_browse.participation = selection.participation or (
                                         "speak" if selection.body else
                                         "react" if selection.actions and not selection.first("沉默") else None
@@ -4434,6 +4434,7 @@ class TurnCoordinator:
                             "code": code.value if code else ErrorCode.internal.value,
                             "message": error.message,
                             "retriable": error.retriable,
+                            **({"diagnostic_code": error.diagnostic_code} if error.diagnostic_code else {}),
                         },
                         "message": actor_message.to_contract().model_dump(mode="json")
                         if actor_message
@@ -5022,7 +5023,7 @@ class TurnCoordinator:
                             m for m in request_messages
                             if m.role == "tool" and m.provider_call_id in pending_ids
                         ]
-                request_tools = tuple(
+                request_tools = () if retry_group_format else tuple(
                     ToolDefinition(**tool) for tool in compile_tool_view(
                         definitions, role="assistant", allowed_tools=step_tools, stop_active=stop_active,
                     )
@@ -5041,7 +5042,6 @@ class TurnCoordinator:
                     # 而不是再提出一批永远得不到执行的调用。
                     tool_choice=(
                         None if not request_tools else
-                        "none" if retry_group_format else
                         "required" if ledger.explicit_tool_id and not rounds.batches
                         else "none" if rounds.batches >= batch_limit else "auto"
                     ),
@@ -5076,12 +5076,10 @@ class TurnCoordinator:
                     state.target_label = target_label
                     return
                 if calls.calls and not tool_finish:
-                    state.group_decision("group_unfinished_tool", "failed")
-                    raise ModelError(ModelErrorKind.error, "模型没有完成工具步骤，未执行", retriable=False)
+                    raise state.action_error("group_unfinished_tool", "模型没有完成工具步骤，未执行")
                 proposals = calls.proposed()
                 if retry_group_format and proposals:
-                    state.group_decision("group_tool_retry", "denied")
-                    raise ModelError(ModelErrorKind.error, "重选群聊输出时不执行工具", retriable=False)
+                    raise state.action_error("group_tool_retry", "重选群聊输出时不执行工具", denied=True)
                 if (proposals or ledger.explicit_tool_id) and (
                     stop_active or self._emergency_stops.is_stopped(window_id)
                 ):
@@ -5099,12 +5097,7 @@ class TurnCoordinator:
                         await on_visible(state.delivered)
                         return
                     if tool_finish:
-                        state.group_decision("group_unfinished_tool", "failed")
-                        raise ModelError(
-                            ModelErrorKind.error,
-                            "模型结束了工具步骤，但没有提供可解析的调用",
-                            retriable=False,
-                        )
+                        raise state.action_error("group_unfinished_tool", "模型结束了工具步骤，但没有提供可解析的调用")
                     # A missing decision is not permission to speak. Ask once on
                     # the same context, without replaying the draft or any tools.
                     candidate = state.candidate
@@ -5116,10 +5109,9 @@ class TurnCoordinator:
                         state.group_retry = True
                         state.group_recorded = False
                         retry_group_format = True
-                        request_messages.insert(0, ChatMessageIn(
-                            role="system", content="刚才缺少群聊标签。请按本轮可用标签重新选择一次，"
-                            "不要调用工具或解释。要发言时把正文完整放进 <<<REPLY>>> 与 <<<REPLY/>>> 之间。",
-                        ))
+                        # Renew the trusted menu in place. Keep the audience, request
+                        # guard and any pinned tool results. Never replay the draft.
+                        candidate.menu.reselect = True
                         continue
                     for piece in candidate_text:
                         if getattr(token, "stopped", False):
@@ -5187,7 +5179,7 @@ class TurnCoordinator:
             state.stopped = True
             state.delivered = ""
         except ModelError as exc:
-            state.group_decision("group_generation_failed", "failed")
+            state.group_decision(exc.diagnostic_code or "group_generation_failed", "failed")
             state.delivered = delivered
             state.target_label = target_label
             state.error = exc
@@ -5853,6 +5845,11 @@ class _StreamState:
     selection: Selection | None = None
     group_retry: bool = False
     group_recorded: bool = False
+
+    def action_error(self, code: str, message: str, *, denied: bool = False) -> ModelError:
+        group = self.candidate and self.candidate.menu.group
+        self.group_decision(code, "denied" if denied else "failed")
+        return ModelError(ModelErrorKind.error, message, retriable=False, diagnostic_code=code if group else "")
 
     def group_decision(self, code: str, outcome: str) -> None:
         if self.group_recorded or not self.candidate or not self.candidate.menu.group:

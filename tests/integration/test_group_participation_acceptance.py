@@ -90,6 +90,7 @@ class _Replay:
         self.peer = _Peer()
         self.choices: list[str] = []
         self.tool_choices: list[str | None] = []
+        self.payloads: list[dict] = []
         self.outside: list[str] = []
         self.answer = PASS
         self.started = asyncio.Event()
@@ -99,7 +100,10 @@ class _Replay:
     async def model(self, request):
         body = json.loads(request.content)
         prompt = json.dumps(body["messages"], ensure_ascii=False)
-        if any(t["function"]["name"] == "qq_view" for t in body.get("tools", [])):
+        if "刚才缺少群聊标签" in prompt or any(
+            t["function"]["name"] == "qq_view" for t in body.get("tools", [])
+        ):
+            self.payloads.append(body)
             self.choices.append(prompt)
             self.tool_choices.append(body.get("tool_choice"))
             if not self.started.is_set():
@@ -109,6 +113,8 @@ class _Replay:
         else:
             self.outside.append(prompt)
             answer = '{"action":"look","index":1}' if "群通知" in prompt else "null"
+        if isinstance(answer, tuple):
+            return _model_response(*answer)
         return _model_response(with_action_code({"content": answer}, body), "stop")
 
     async def offer(self, mid, text, *, group=GROUP):
@@ -232,8 +238,11 @@ async def test_unmarked_group_draft_is_never_forwarded_and_gets_one_fresh_choice
     room.answer = lambda _: _reply(public) if fixed and len(room.choices) > 1 else draft
     result = await room.offer(72440, "你觉得呢？")
     assert len(room.choices) == 2 and draft not in room.choices[1]
-    assert room.tool_choices == ["auto", "none"]
-    assert all("<<<LISTEN/>>>" in prompt and "<<<LISTEN " not in prompt for prompt in room.choices)
+    assert room.tool_choices == ["auto", None]
+    assert room.payloads[0]["tools"] and "tools" not in room.payloads[1]
+    assert "tool_choice" not in room.payloads[1] and "你觉得呢？" in room.choices[1]
+    assert "<<<LISTEN/>>>" in room.choices[0] and "<<<LISTEN " not in room.choices[0]
+    assert "只输出一个 JSON 对象" in room.choices[1] and "分条发言" not in room.choices[1]
     assert "刚才缺少群聊标签" not in room.choices[0] and "刚才缺少群聊标签" in room.choices[1]
     assert room.peer.attempts == ([(GROUP, public)] if fixed else [])
     assert result["delivered"] is fixed
@@ -245,6 +254,9 @@ async def test_unmarked_group_draft_is_never_forwarded_and_gets_one_fresh_choice
         ("first", "group_missing_label"), ("retry", "group_speak" if fixed else "group_format"),
     ]
     assert all(row["owner_only"] for row in decisions)
+    if not fixed:
+        inbound = [r.diagnostic for r in caplog.records if getattr(r, "diagnostic", {}).get("action") == "inbound"]
+        assert inbound[-1]["code"] == "group_format" and inbound[-1]["executed"] is False
     assert draft not in str(decisions) and public not in str(decisions)
     async with session_scope() as db:
         message = (await db.scalars(select(Message).where(Message.role == "user"))).one()
@@ -607,3 +619,34 @@ async def test_text_only_choice_reads_own_note_but_public_expression_cannot(room
     assert conflict["handled_as"] == "failed" and not conflict["delivered"]
     assert conflict["decision"] != "silence" and len(expressions) == previous
     assert room.peer.attempts == [(GROUP, answer)]
+
+@pytest.mark.parametrize(("choice", "expected"), [
+    ('{"reply":"听起来挺有意思。"}', "听起来挺有意思。"),
+    ('{"action":"listen"}', None),
+])
+async def test_group_reselection_uses_explicit_choice_after_unmarked_draft(room, choice, expected, caplog):
+    caplog.set_level("INFO")
+    await room.configure(debug=True)
+    room.answer = lambda _: "我还没有决定" if len(room.choices) == 1 else choice
+    outcome = await room.offer(72441, "新来的风扇有点响。")
+    assert len(room.choices) == 2 and "我还没有决定" not in room.choices[1]
+    assert "新来的风扇" in room.choices[1] and "工具" in room.choices[1]
+    assert "tools" not in room.payloads[1]
+    assert room.peer.attempts == ([(GROUP, expected)] if expected else [])
+    assert outcome["delivered"] == bool(expected)
+    decisions = [r.diagnostic for r in caplog.records if getattr(r, "diagnostic", {}).get("action") == "group_decision"]
+    assert [r["code"] for r in decisions] == ["group_missing_label", "group_speak" if expected else "group_listen"]
+    assert decisions[-1]["stage"] == "retry"
+
+@pytest.mark.parametrize(("on_retry", "expected"), [(False, "tool_stream_invalid"), (True, "group_tool_retry")])
+async def test_rejected_group_tool_never_becomes_a_reply(room, on_retry, expected, caplog):
+    caplog.set_level("INFO")
+    await room.configure(debug=True)
+    call = {"index": 0, "id": "test-call", "type": "function", "function": {"name": "qq_view", "arguments": "{}"}}
+    proposal = ({"tool_calls": [call], "content": _reply("不能发送")}, "tool_calls" if on_retry else "stop")
+    room.answer = lambda _: "草稿" if on_retry and len(room.choices) == 1 else proposal
+    result = await room.offer(72442, "看见了吗？")
+    assert len(room.choices) == (2 if on_retry else 1)
+    assert not result["delivered"] and not room.peer.attempts
+    inbound = [r.diagnostic for r in caplog.records if getattr(r, "diagnostic", {}).get("action") == "inbound"]
+    assert inbound[-1]["code"] == expected and inbound[-1]["executed"] is False

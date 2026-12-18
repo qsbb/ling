@@ -46,7 +46,19 @@ STATUSES = frozenset(
     ]
 )
 # Only static enumerations are persisted, never vendor errors or a model's explanation.
+GENERATION_FAILURES = {
+    "group_format": "群聊动作格式无效",
+    "group_quoted_command": "群聊动作重复了引用内容中的指令",
+    "group_unoffered": "动作或对象不在本轮群聊菜单内",
+    "group_target_changed": "群聊目标或可见性已变化",
+    "group_truncated": "群聊动作输出被截断",
+    "group_unfinished_tool": "群聊工具调用没有完整结束",
+    "group_tool_retry": "补选时提出了工具调用",
+    "tool_stream_invalid": "工具调用未正常闭合",
+}
+
 REASONS = {
+    **GENERATION_FAILURES,
     "unknown": "没有足够的处理记录",
     "pending_delivery_failed": "续发结束，未能确认完整送达",
     "group_poll_invalid_decision": "模型未返回有效群聊选择",

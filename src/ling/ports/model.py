@@ -538,8 +538,10 @@ class ModelError(Exception):
         retriable: bool = True,
         *,
         http_status: int | None = None,
+        diagnostic_code: str = "",
     ) -> None:
         super().__init__(message)
+        self.diagnostic_code = diagnostic_code
         self.kind = kind
         self.message = message
         self.retriable = retriable

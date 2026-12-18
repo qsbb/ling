@@ -142,7 +142,7 @@ class ToolStreamError(ModelError):
         wire.update(finish_reason=reason, tool_fragments=fragments)
         wire_state(wire, "stream_error")
         detail = "工具流在调用完成前断开" if finish is None else "工具调用未正常闭合"
-        super().__init__(ModelErrorKind.error, detail, retriable=False)
+        super().__init__(ModelErrorKind.error, detail, retriable=False, diagnostic_code="tool_stream_invalid")
         self.finish_reason = reason
         self.fragments = fragments
 

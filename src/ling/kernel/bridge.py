@@ -1814,7 +1814,11 @@ class InboundBridge:
             # 共用同一句 `state=completed`，于是"她明明回了却没发出来"
             # 在日志里长得跟"她不想说"一模一样。`describe_no_text` 把它们
             # 分开说。
-            code = str((turn_result.error or {}).get("code") or "")
+            from ling.inbound_diagnostics import GENERATION_FAILURES
+
+            error = turn_result.error or {}
+            detail_code = str(error.get("diagnostic_code") or "")
+            code = detail_code if detail_code in GENERATION_FAILURES else str(error.get("code") or "")
             reason = describe_no_text(turn_result)
             emit_event(
                 logger,
@@ -1861,7 +1865,7 @@ class InboundBridge:
                 processing_status="ignored" if turn_result.suppressed else "failed",
                 processing_reason=(
                     "output_suppressed" if turn_result.suppressed else
-                    code if code in _SAFE_GENERATION_CODES else
+                    code if code in _SAFE_GENERATION_CODES or code in GENERATION_FAILURES else
                     "output_filtered" if turn_result.raw_chars else "no_deliverable_output"
                 ),
                 processing_stage="provider" if code in _PROVIDER_FAILURE_CODES else "generation",

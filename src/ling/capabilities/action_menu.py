@@ -10,7 +10,13 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ling.capabilities.action_codes import issue_code
-from ling.capabilities.group_tags import group_prompt, parse_group_output, quoted_actions
+from ling.capabilities.group_tags import (
+    group_prompt,
+    parse_group_output,
+    quoted_actions,
+    retry_envelope,
+    retry_prompt,
+)
 from ling.capabilities.tag_specs import MAX_TARGETS, TurnEnvironment, by_key
 from ling.contracts.v1 import EmojiLikeAction, LightInteractionAction, PokeAction, ReplyTarget
 from ling.domains.deferred.state import MAX_DELAY_SECONDS
@@ -71,6 +77,7 @@ class ActionMenu:
     revisit: bool = False
     group: bool = False
     preselected: bool = False
+    reselect: bool = False
     can_note: bool = False
     code: str = ""
     prompt: str = ""
@@ -170,6 +177,9 @@ class ActionMenu:
         if self.group:
             self.generation += 1
             self.quoted = quoted_actions(row.content for row in messages if row.role != "system")
+            if self.reselect and not self.preselected:
+                self.prompt = retry_prompt(allow_silence="旁听" in self.choices)
+                return self.prompt
             if self.delay:
                 entries.append("延后 90")
             self.prompt = group_prompt(
@@ -222,6 +232,8 @@ class ActionMenu:
 
     def parse(self, text: str) -> Selection:
         if self.group:
+            if self.reselect and not self.preselected and self.prompt:
+                text = retry_envelope(text)
             output = parse_group_output(
                 text, actions=bool(self.prompt), can_note=self.can_note,
                 preselected=self.preselected,

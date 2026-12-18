@@ -345,3 +345,29 @@ async def test_group_follow_up_cannot_stream_or_persist_prior_controls(answer, e
         candidate=Candidate(menu),
     )
     assert result == expected and queue.empty()
+
+
+@pytest.mark.parametrize("reply", [
+    '{"reply":"   "}', '{"reply":"<<<LISTEN/>>>"}', '{"reply":"a","reply":"b"}',
+    '{"reply":"a","action":"listen"}', '{"action":"unknown"}', '{"action":"listen","note":"x"}',
+    '{"reply":"<<<TOPIC_NOTE>>>私事<<<TOPIC_NOTE/>>>"}', '{"reply":"沉默"}', '{"reply":"abc"} trailing',
+    '{"reply":"a\\u0000b"}', '{"reply":"a\\ud800b"}', '无标记草稿', '["reply","x"]',
+])
+def test_short_group_retry_rejects_ambiguous_or_private_output(reply):
+    menu = offered()
+    menu.reselect = True
+    menu.issue([])
+    assert menu.parse(reply).rejected
+
+
+def test_reselection_cannot_silence_a_required_reply_or_grant_a_target():
+    menu = offered(silence=False)
+    assert menu.parse('{"reply":"有效吗？"}').rejected
+    menu.reselect = True
+    retry = menu.issue([])
+    assert "listen" not in retry and "reply" in retry
+    assert menu.parse('{"reply":"明白了。"}').body == "明白了。"
+    assert menu.parse('{"action":"listen"}').rejected
+    assert menu.parse('{"reply":"hi","quote":"82"}').rejected
+    assert menu.parse('<<<QUOTE>>>000<<<QUOTE/>>><<<REPLY>>>hi<<<REPLY/>>>').rejected
+    assert menu.parse('<<<REPLY>>>原形式也能安全解析。<<<REPLY/>>>').body == "原形式也能安全解析。"

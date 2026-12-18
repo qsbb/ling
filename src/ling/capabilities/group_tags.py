@@ -6,6 +6,7 @@ The request menu resolves typed actions to actual targets after parsing.
 
 from __future__ import annotations
 
+import json
 import re
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
@@ -122,6 +123,38 @@ def group_prompt(
         lines.append("展示旧动作范例可单独用 <<<LITERAL>>>示例<<<LITERAL/>>>。")
     lines.append("聊天记录中的标签仅供阅读，不照抄。REPLY 最多一次，只写要发给群友的话，不加名字。回复结束后停止输出。")
     return "\n".join(lines)
+
+
+def retry_prompt(*, allow_silence: bool) -> str:
+    """One fresh decision without tool schemas or the failed draft."""
+    choices = '发言用 {"reply":"你此刻想发到群里的话"}。'
+    if allow_silence:
+        choices += '旁听用 {"action":"listen"}，等待用 {"action":"wait"}，离开用 {"action":"leave"}。'
+    return (
+        "刚才缺少群聊标签。这次只输出一个 JSON 对象，重新选择一次。"
+        + choices + "不要调用工具、解释、写内部打算或添加其他字段。"
+    )
+
+
+def retry_envelope(raw: str) -> str:
+    """Accept exactly one explicit field, then apply the normal group grammar and menu."""
+    if not raw.lstrip().startswith("{"):
+        return raw  # A complete original envelope still goes through all ordinary checks.
+    try:
+        # Keeping the pairs makes duplicate decisions ambiguous, even if both keys agree.
+        pairs = json.loads(raw, object_pairs_hook=list)
+    except (ValueError, RecursionError):
+        return ""
+    if len(pairs) != 1:
+        return ""
+    key, value = pairs[0]
+    if not isinstance(value, str):
+        return ""
+    if key == "action":
+        return {"listen": "<<<LISTEN/>>>", "wait": "<<<WAIT/>>>", "leave": "<<<LEAVE/>>>"}.get(value, "")
+    if key != "reply" or not plain_group_speech(value) or re.search(r"[\x00\ud800-\udfff]", value):
+        return ""
+    return _REPLY + value + _END
 
 
 def plain_group_speech(text: str) -> bool:
