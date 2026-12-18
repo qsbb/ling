@@ -8,6 +8,7 @@ import json
 import pytest
 
 from ling.domains.agenda.state_replan import replan_on_observation_change
+from ling.domains.persona.living_state import LIVING_STATE_FILENAME, LivingStateStore
 from ling.infra.db import session_scope
 from ling.infra.models import (
     ActivityRow,
@@ -31,6 +32,12 @@ from tests.integration.test_schedule_replan import (
 
 pytestmark = pytest.mark.w0_web
 LABEL = "未经预设的冷凝收集瓶余量"
+
+
+@pytest.fixture(autouse=True)
+def _replan_settings(web_env, monkeypatch):
+    # Both replanning paths resolve their settings independently of the web app.
+    monkeypatch.setattr("ling.config.get_settings", lambda: web_env.settings)
 
 
 async def _publish():
@@ -114,6 +121,22 @@ async def test_current_activity_blocks_now_but_not_later(web_env):
         assert (await db.get(ActivityRow, "running-now")).state == "running"
         assert (await db.get(ScheduleSegmentRow, ids["dinner"])).status == "current"
         assert (await db.get(ScheduleSegmentRow, ids["reading"])).status == "current"
+
+
+async def test_replan_reads_the_local_self_assessment_once_per_change(web_env):
+    await _seed_routine()
+    await _seed_day()
+    router = _DecisionRouter()
+    assert await _state(router) == "no_observation_change"
+    assert router.calls == 0
+
+    mood = "期待周末去看芦苇"
+    LivingStateStore(web_env.settings.data_dir / LIVING_STATE_FILENAME).update(ACTOR, mood_label=mood)
+    assert await _state(router) == "kept"
+    assert router.calls == 1
+    assert any(mood in fact.get("text", "") for fact in router.requests[0]["facts"])
+    assert await _state(router) == "unchanged"
+    assert router.calls == 1
 
 
 async def test_new_observation_releases_only_identified_action(web_env):
