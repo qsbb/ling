@@ -76,6 +76,7 @@ from ling.contracts.v1 import (
     TodayOutlineItem,
 )
 from ling.domains.agenda.calendar import CALENDAR_SOURCE, calendar_source_refs
+from ling.domains.agenda.contacts import contact_cue
 from ling.domains.agenda.intents import IntentService, IntentView
 from ling.domains.agenda.timeline import (
     COMMITMENT_ANCHOR,
@@ -87,10 +88,13 @@ from ling.domains.agenda.timeline import (
     plan_day_window,
 )
 from ling.domains.evidence import activity_evidence_kind
+from ling.domains.identity.service import normalize_display_name
+from ling.domains.proactive.sources import REASON_SCHEDULE_CONTACT
 from ling.infra.models import (
     ActivityRow,
     DayPlanRow,
     DreamReportRow,
+    ProactiveOpportunity,
     SceneCommitRow,
     ScheduleSegmentRow,
 )
@@ -100,6 +104,7 @@ from ling.kernel.schedule_visibility import (
     private_segment_ids,
     visible_segments,
 )
+from ling.kernel.scheduled_contact import planned_target
 from ling.settings.user_preferences import load_user_timezone, owner_subject_id
 
 logger = logging.getLogger("ling.api.life_timeline")
@@ -286,6 +291,7 @@ def project_segments(
     window_start: datetime,
     window_end: datetime,
     is_owner: bool,
+    contact_titles: dict[str, str] | None = None,
 ) -> SegmentProjection:
     """裁剪、过滤受众、算出 ``continues_*``；当前段与已替代段分开计数。
 
@@ -336,7 +342,7 @@ def project_segments(
                 anchor_kind=str(row.anchor_kind or ""),
                 commitment_level=str(row.commitment_level),
                 place_id=row.place_id,
-                title=row.title,
+                title=contact_titles.get(row.id, row.title) if is_owner and contact_titles else row.title,
                 start_at=_aware(row.start_at),
                 end_at=_aware(row.end_at),
                 display_start_at=clipped[0],
@@ -571,6 +577,31 @@ async def _load_segment_rows(
     return [(row, plan_day) for row, plan_day in result.all()]
 
 
+async def _owner_contact_titles(
+    session: AsyncSession, rows: Sequence[tuple[ScheduleSegmentRow, date]], *, actor_id: str, now: datetime,
+) -> dict[str, str]:
+    """Recheck the private route before naming someone. Never edit the shared ORM segment."""
+    keys = {
+        f"segment:{row.id}": row.id for row, _ in rows
+        if row.status == "current" and row.visibility == "actor_private" and contact_cue(row)
+    }
+    if not keys:
+        return {}
+    contacts = await session.scalars(select(ProactiveOpportunity).where(
+        ProactiveOpportunity.actor_id == actor_id,
+        ProactiveOpportunity.reason_code == REASON_SCHEDULE_CONTACT,
+        ProactiveOpportunity.source_event_id.in_(keys),
+    ))
+    titles = {}
+    for item in contacts:
+        if item.source_event_id and (target := await planned_target(session, item, now)):
+            name = normalize_display_name(target[1].display_name)
+            label = f"考虑联系{name}" if name else "考虑私聊"
+            titles[keys[item.source_event_id]] = f"{label} · {item.reason}"
+    return titles
+
+
+
 async def _load_facts(
     session: AsyncSession,
     *,
@@ -780,6 +811,7 @@ class TimelineInputs:
     hidden_intent_count: int = 0
     dream: DreamCard | None = None
     note: str | None = None
+    contact_titles: dict[str, str] = field(default_factory=dict)
 
 
 def state_note(state: TimelineState, *, dream: DreamCard | None = None) -> str | None:
@@ -874,6 +906,7 @@ def build_timeline(
         window_start=window.display_start_at,
         window_end=window.display_end_at,
         is_owner=inputs.is_owner,
+        contact_titles=inputs.contact_titles,
     )
     state = state or derive_state(inputs.plan)
     plan = inputs.plan
@@ -1031,6 +1064,9 @@ async def get_life_timeline(
             actor_id=actor_id, subject_id=auth.user.subject_id,
         )
         segment_rows = [(row, day) for row, day in segment_rows if row.id not in excluded]
+        contact_titles = await _owner_contact_titles(
+            session, segment_rows, actor_id=actor_id, now=now,
+        ) if is_owner else {}
         facts, hidden_facts = await _load_facts(
             session,
             actor_id=actor_id,
@@ -1078,6 +1114,7 @@ async def get_life_timeline(
             plan=plan,
             last_model_outline_at=last_model_outline_at,
             segment_rows=tuple(segment_rows),
+            contact_titles=contact_titles,
             facts=facts,
             hidden_fact_count=hidden_facts,
             intents=intents,
