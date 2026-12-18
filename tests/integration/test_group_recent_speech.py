@@ -121,8 +121,9 @@ async def test_onebot_native_receipt_does_not_cross_group_windows(room):
     response = await room.offer(90705, "另一群看什么？", group=str(int(GROUP) + 1))
     assert response["delivered"]
     async with session_scope() as db:
-        produced, window = await _latest(db)
-        assert produced.text == "另一群里真实确认的话。"
+        produced = await db.scalar(select(Message).where(Message.role == "actor", Message.turn_id == response["turn_id"]))
+        assert produced is not None and produced.text == "另一群里真实确认的话。"
+        window = await db.get_one(Window, produced.window_id)
         kwargs = {"anchor_sequence": produced.sequence + 1, "anchor_at": utcnow() + timedelta(seconds=1)}
         assert await quoted_group_speech(db, window, platform_id="9001", **kwargs) is None
         match = await quoted_group_speech(db, window, platform_id="9002", **kwargs)
