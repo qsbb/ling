@@ -73,6 +73,7 @@ export interface Diagnostic {
   event_id?: string; connection_id?: string; operation_id: string; stage?: string; code?: string; instance_id?: string; service_instance_id?: string;
   task?: string; turn_id?: string; entry_id?: string; call_id?: string; run_id?: string;
   trace_id?: string; attempt_id?: string; request_id?: string;
+  media_id?: string; download_recovered_at?: string;
   model_id?: string; provider_id?: string; profile?: string; next_retry_at?: string;
   group?: string; first_at?: string; occurrences?: number; affected?: number;
   duration_ms?: number; timeout_ms?: number; http_status?: number; output_chars?: number;

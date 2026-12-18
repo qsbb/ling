@@ -91,6 +91,7 @@ _EXPORT = frozenset(
         "occurrences",
         "affected",
         "next_retry_at",
+        "download_recovered_at",
         "advice",
     )
 )
@@ -274,6 +275,8 @@ async def _page(db: AsyncSession, f: Filters, *, owner: bool) -> dict[str, Any]:
         item["cursor"] = event.cursor
         if f.view == "incidents":
             if event.owner_only and item.get("action") == "download" and item.get("media_id") in recovered:
+                item.pop("next_retry_at", None)
+                item.pop("retryable", None)
                 item["download_recovered_at"] = recovered[item["media_id"]].isoformat()
                 item["advice"] = "最近一项已重新下载，描述结果可在同一媒体的记录中核对。"
             item.update(

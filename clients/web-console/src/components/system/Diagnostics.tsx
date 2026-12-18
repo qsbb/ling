@@ -22,7 +22,7 @@ const outcomes: Record<string, string> = {
 const levels: Record<string, string> = { info: '信息', warning: '警告', error: '错误' };
 const ids = {
   operation_id: '操作编号', run_id: '运行编号', call_id: '调用编号',
-  turn_id: '轮次编号', entry_id: '消息记录编号', trace_id: '追踪编号',
+  turn_id: '轮次编号', entry_id: '消息记录编号', trace_id: '追踪编号', media_id: '媒体编号',
 };
 const advanced = {
   http_status: 'HTTP 状态码', stage: '阶段', profile: '配置', service_instance_id: '进程实例',
@@ -155,8 +155,11 @@ function facts(row: Diagnostic) {
   add('数量', row.count);
   add('尝试序号', row.attempt);
   add('使用备用', row.fallback);
-  add('允许重试', row.retryable);
-  if (row.next_retry_at) add('下次重试', dateText(row.next_retry_at));
+  if (row.download_recovered_at) add('重新下载成功', dateText(row.download_recovered_at));
+  else {
+    add('允许重试', row.retryable);
+    if (row.next_retry_at) add('下次重试', dateText(row.next_retry_at));
+  }
   return entries;
 }
 
@@ -165,10 +168,12 @@ function Summary({ row }: { row: Diagnostic }) {
   const [result, setResult] = useState('');
   const copy = async () => {
     const { timestamp, message, advice, http_status, code, duration_ms, output_chars, parts_sent, next_retry_at } = row;
+    const status = row.download_recovered_at ? '重新下载成功 ' + row.download_recovered_at
+      : next_retry_at && '下次重试 ' + next_retry_at;
     const text = [timestamp, [service(row), domain(row), outcome(row)].join(' · '), message,
       code, http_status != null && 'HTTP ' + http_status, duration_ms != null && duration(duration_ms),
       output_chars != null && output_chars + ' 字', parts_sent != null && '已发送 ' + parts_sent + ' 段',
-      next_retry_at && '下次重试 ' + next_retry_at, advice].filter(Boolean).join('\n');
+      status, advice].filter(Boolean).join('\n');
     setResult(await copyPlainText(text) ? '已复制' : '未能复制，请手动选择摘要。');
   };
   return <div className="sys-actions"><button type="button" className="button button--small" onClick={copy}>复制脱敏摘要</button>
@@ -200,6 +205,7 @@ function Detail({ row, filters }: { row: Diagnostic; filters: Record<string, str
       {row.operation_id && !filters.operation_id && <Link to={destination(historyPath, { operation_id: row.operation_id })}>本次操作记录 →</Link>}
       {row.run_id && !filters.run_id && <Link to={destination(historyPath, { run_id: row.run_id })}>同次运行 →</Link>}
       {row.call_id && !filters.call_id && <Link to={destination(historyPath, { call_id: row.call_id })}>同次调用 →</Link>}
+      {row.media_id && !filters.media_id && <Link to={destination(historyPath, { media_id: row.media_id })}>同一媒体 →</Link>}
       {row.entry_id && <Link to={destination(messagesPath, { entry: row.entry_id })}>消息排查 →</Link>}
       {row.turn_id && <Link to={destination(performancePath, { turn_id: row.turn_id })}>回复性能 →</Link>}
       {row.turn_id && row.domain === 'model' && <Link to={destination(callsPath, { reference: row.turn_id })}>模型选择 →</Link>}
@@ -223,7 +229,7 @@ const exportFields = new Set([
   'model_id', 'instance_id', 'group', 'timestamp', 'process', 'domain', 'action', 'level', 'message', 'outcome',
   'stage', 'code', 'http_status', 'duration_ms', 'timeout_ms', 'output_chars', 'attempt', 'retryable', 'fallback',
   'called', 'executed', 'revision', 'count', 'parts_total', 'parts_sent', 'first_at', 'occurrences', 'affected',
-  'next_retry_at', 'advice',
+  'next_retry_at', 'download_recovered_at', 'advice',
 ]);
 
 function Download({ query }: { query: Record<string, string> }) {
@@ -239,6 +245,7 @@ function Download({ query }: { query: Record<string, string> }) {
       if (active.signal.aborted) return;
       const { gap, before, oldest, latest } = response;
       const items = response.items.map(row => Object.fromEntries(Object.entries(row)
+        .filter(([key]) => !row.download_recovered_at || (key !== 'next_retry_at' && key !== 'retryable'))
         .filter(([key, value]) => exportFields.has(key) && ['string', 'number', 'boolean'].includes(typeof value))));
       const file = new Blob([JSON.stringify({ gap, before, oldest, latest, items }, null, 2)], { type: 'application/json' });
       const anchor = document.createElement('a');
@@ -261,18 +268,41 @@ function Gap({ page }: { page: DiagnosticPage }) {
   return page.gap ? <p role="alert" className="sys-alert">记录存在缺口。未找到结束记录时，无法判断是否恢复。</p> : null;
 }
 
+function recentRows(items: Diagnostic[]) {
+  // Each row represents the latest occurrence of one historical group. Join
+  // only its latest run, preserving independent counts and both drill-downs.
+  const paired = new Map<Diagnostic, Diagnostic>();
+  const hidden = new Set<Diagnostic>();
+  for (const batch of items) {
+    if (batch.domain !== 'media' || batch.action !== 'media_describe' || !batch.run_id ||
+        batch.outcome !== 'failed' || batch.code) continue;
+    const download = items.find(row => row.domain === 'media' && row.action === 'download' &&
+      row.outcome === 'failed' && row.run_id === batch.run_id && row.process === batch.process &&
+      row.service_instance_id === batch.service_instance_id);
+    if (download) {
+      hidden.add(batch);
+      paired.set(download, batch);
+    }
+  }
+  return items.filter(row => !hidden.has(row)).slice(0, 3).map(row => ({ row, batch: paired.get(row) }));
+}
+
 export function RecentIncidents() {
   const [since] = useState(() => new Date(Date.now() - 86400000).toISOString());
-  const source = useRecords({ view: 'incidents', since, limit: '3' });
+  const source = useRecords({ view: 'incidents', since, limit: '4' });
   return <section className="panel sys-group" aria-label="近期异常">
     <div className="sys-header"><h2>近 24 小时异常</h2><Link to={destination(incidentsPath, { since })}>查看全部 →</Link></div>
     <Notice {...source} />
     {source.value && <>
       <Gap page={source.value} />
       {!source.value.items.length && <small>可查记录中没有匹配的异常。</small>}
-      {source.value.items.map(row => <div key={row.group ?? row.cursor} className="sys-row">
+      {recentRows(source.value.items).map(({ row, batch }) => <div key={row.group ?? row.cursor} className="sys-row">
         <span><Link to={destination(historyPath, { since, group: row.group ?? '', operation_id: row.group ? '' : row.operation_id })}>
           {domain(row)} · {row.message}</Link><small>{row.occurrences} 次</small></span>
+        {(batch || row.download_recovered_at) && <span>
+          {batch?.run_id && <Link to={destination(historyPath, { run_id: batch.run_id })}>同批描述失败 →</Link>}
+          {row.download_recovered_at && <small>最近一项已重新下载</small>}
+        </span>}
       </div>)}
     </>}
   </section>;
@@ -289,7 +319,7 @@ export function Diagnostics({ view, params, owner }: { view: DiagnosticView; par
   const selected = rows.find(row => row.cursor === picked) ?? rows[0];
   const path = paths[view];
   const operation = filters.operation_id;
-  const linked = !!(filters.operation_id || filters.call_id || filters.run_id);
+  const linked = !!(filters.operation_id || filters.call_id || filters.run_id || filters.media_id);
   return <>
     <Header title={titles[view]} source={source}>
       <Link to={eventsPath}>实时事件</Link>

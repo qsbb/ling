@@ -210,3 +210,64 @@ it('只观察的群消息和真的等待处理分别呈现，均可用消息记�
   expect(screen.getByText('本条事件 →').getAttribute('href')).toBe(historyPath + '&entry_id=queued');
   expect(screen.queryByText(/不进入待回复队列/)).toBeNull();
 });
+
+const download = {
+  ...incident, domain: 'media', process: 'worker', action: 'download', message: '媒体下载 · 下载失败',
+  code: 'download_error', run_id: 'run_a', media_id: 'media_1', group: 'downloads', occurrences: 33,
+};
+const summary = {
+  ...download, cursor: 41, action: 'media_describe', message: '媒体描述 · 失败', code: '',
+  media_id: undefined, group: 'batch', occurrences: 3,
+};
+
+it('首页将最近一次同批下载和描述归在一行，按批次查证且不合计错误次数', async () => {
+  mount('overview', '/logs', url => url.pathname.endsWith('/overview')
+    ? { checks: [], diagnostics: true } : { ...page, gap: false, items: [
+      summary, { ...download, download_recovered_at: at }, incident,
+      { ...incident, group: 'another', message: '另一条异常' },
+    ] });
+  const source = await screen.findByRole('link', { name: /媒体下载/ });
+  const batch = screen.getByRole('link', { name: /同批描述失败/ });
+  expect(batch.closest('.sys-row')).toBe(source.closest('.sys-row'));
+  expect(new URL((batch as HTMLAnchorElement).href).searchParams.get('run_id')).toBe('run_a');
+  expect(new URL((source as HTMLAnchorElement).href).searchParams.get('group')).toBe('downloads');
+  expect(screen.getByText('33 次')).toBeTruthy();
+  expect(screen.getByText(/最近一项已重新下载/)).toBeTruthy();
+  expect(screen.getByText(/另一条异常/)).toBeTruthy();
+});
+
+it.each(['run_b', undefined])('运行编号不同或缺失时分别保留两条记录 %s', async run => {
+  mount('overview', '/logs', url => url.pathname.endsWith('/overview')
+    ? { checks: [], diagnostics: true } : { ...page, items: [summary, { ...download, run_id: run }] });
+  await screen.findByRole('link', { name: /媒体下载/ });
+  expect(screen.getByRole('link', { name: /媒体描述/ })).toBeTruthy();
+  expect(screen.queryByText(/同批描述失败|已重新下载/)).toBeNull();
+});
+
+it('媒体编号只关联同一份媒体的前后记录', async () => {
+  mount('events', historyPath, () => ({ ...page, items: [download] }));
+  const link = await screen.findByRole('link', { name: /同一媒体/ });
+  expect(new URL((link as HTMLAnchorElement).href).searchParams.get('media_id')).toBe('media_1');
+});
+
+it('重新下载成功后，详情、摘要和导出一致显示恢复时间', async () => {
+  const oldRetry = '2026-12-12T06:50:10Z';
+  const row = { ...download, download_recovered_at: at, next_retry_at: oldRetry };
+  mount('events', incidentsPath, () => ({ ...page, items: [row] }));
+  const files: string[] = [];
+  vi.stubGlobal('Blob', class { constructor(parts: string[]) { files.push(...parts); } });
+  Object.defineProperty(URL, 'createObjectURL', { value: () => 'blob:demo', configurable: true });
+  Object.defineProperty(URL, 'revokeObjectURL', { value: () => {}, configurable: true });
+  vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {});
+  expect(await screen.findByText('重新下载成功')).toBeTruthy();
+  expect(screen.queryByText('下次重试')).toBeNull();
+  fireEvent.click(screen.getByText('复制脱敏摘要'));
+  await screen.findByText('已复制');
+  const text = vi.mocked(copyPlainText).mock.calls.at(-1)?.[0];
+  expect(text).toContain('重新下载成功 ' + at);
+  expect(text).not.toContain('下次重试');
+  fireEvent.click(screen.getByText('导出本页脱敏记录'));
+  await waitFor(() => expect(files.length).toBe(1));
+  expect(JSON.parse(files[0]!).items[0].download_recovered_at).toBe(at);
+  expect(files[0]).not.toContain(oldRetry);
+});

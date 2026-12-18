@@ -333,7 +333,11 @@ async def test_media_history_is_scoped_to_one_item_and_export_realiases_it(logge
         async with archive_events("worker"):
             for item, outcome in ((media, "failed"), (other, "failed"), (media, "succeeded")):
                 with diag.scope(fresh=True, owner_only=True, media_id=item, run_id=diag.new_ref()):
-                    diag.record("media", "download", outcome, code="download_error" if outcome == "failed" else "")
+                    diag.record(
+                        "media", "download", outcome, code="download_error" if outcome == "failed" else "",
+                        next_retry_at="2026-12-18T12:00:00+00:00" if outcome == "failed" else None,
+                        retryable=True if outcome == "failed" else None,
+                    )
     page = await _page(logged_in, media_id=media)
     assert [row["outcome"] for row in page["items"]] == ["succeeded", "failed"]
     assert {row["media_id"] for row in page["items"]} == {media}
@@ -341,6 +345,13 @@ async def test_media_history_is_scoped_to_one_item_and_export_realiases_it(logge
     assert group["download_recovered_at"] == page["items"][0]["timestamp"]
     unrelated, = (await _page(logged_in, view="incidents", media_id=other))["items"]
     assert "download_recovered_at" not in unrelated
+    assert page["items"][1]["next_retry_at"] == unrelated["next_retry_at"]
+    assert "next_retry_at" not in group and "retryable" not in group
+    summary = await logged_in.client.get(URL + "/export", params={"view": "incidents", "media_id": media})
+    assert summary.status_code == 200 and media not in summary.text
+    exported, = summary.json()["items"]
+    assert exported["download_recovered_at"] == group["download_recovered_at"]
+    assert "next_retry_at" not in exported and "retryable" not in exported
     with caplog.at_level(logging.INFO), diag.scope(fresh=True, owner_only=True, media_id=media):
         async with archive_events("worker"):
             diag.record("media", "download", "failed", code="download_timeout")
