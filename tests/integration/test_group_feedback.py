@@ -173,6 +173,33 @@ async def test_fragment_needs_current_delivered_source(room, change):
         )
 
 
+async def test_latest_speech_rechecks_earlier_speech_as_a_dependency(room):
+    from ling.infra.models import Window
+    from ling.kernel.group_feedback import still_visible
+    from ling.kernel.group_participation import open_group
+
+    await setup(room)
+    result, prompt = await room.choose(80401, "配米色线呢？", _reply("米色也不错。"))
+    assert result["delivered"] and SAY in prompt
+    async with session_scope() as db:
+        earlier, latest = await db.scalars(
+            select(Message).where(Message.role == "actor").order_by(Message.sequence)
+        )
+        assert f"message:{earlier.id}" in latest.context_sources
+        source = await db.scalar(
+            select(Message).where(Message.role == "user").order_by(Message.sequence.desc())
+        )
+        win = await db.get(Window, latest.window_id)
+        view = await open_group(db, win, visible_ids=(source.id,), displayed_speech_ids=(latest.id,))
+        assert {earlier.id, latest.id} <= set(view.feedback.originals)
+        assert not view.feedback.text
+        assert await still_visible(db, win, view.feedback, view.snapshot.binding)
+
+        earlier.recalled_at = utcnow()
+        await db.flush()
+        assert not await still_visible(db, win, view.feedback, view.snapshot.binding)
+
+
 async def test_inflight_recall_cannot_send_or_leave_a_note(room):
     await setup(room)
     await post(room, 80511, "蓝色和黄色摆在一起了。", OTHER_SENDER)
