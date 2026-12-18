@@ -2308,6 +2308,8 @@ for (const width of [375, 1440]) {
       expect(await panel.evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
       await revoke.click();
       await revoke.waitFor({ state: 'detached' });
+      // The refreshed list hides the old detail before the new detail arrives.
+      await btn(inflight ? '核对回执' : '仅授权本期').waitFor();
       expect(calls).toEqual([{ action: 'revoke_delivery', expected: 11 }]);
       expect(await panel.textContent()).not.toContain('系列已授权');
       expect(await panel.textContent()).not.toContain('第 2 版授权');
