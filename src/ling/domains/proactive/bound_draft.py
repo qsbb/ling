@@ -29,7 +29,7 @@ from ling.domains.proactive.draft import (
     trim_to_sentence,
 )
 from ling.domains.proactive.service import ShareDecision
-from ling.domains.proactive.sources import REASON_ACTIVITY_DONE
+from ling.domains.proactive.sources import REASON_SCHEDULE_CONTACT, RECONSIDER_AT_DUE
 from ling.infra.db import session_scope
 from ling.infra.models import ProactiveDraftBinding, ProactiveOpportunity, Window, utcnow
 from ling.settings.window_policy import FixedConfigReader, runtime_window_snapshot
@@ -84,6 +84,7 @@ async def draft_bound_pending(
     limit: int = 5,
     intent_source_ok=None,
     activity_input=None,
+    only_reason: str | None = None,
 ) -> dict[str, int]:
     """Use short claims; never hold a database transaction during model generation."""
     now = utcnow()
@@ -93,6 +94,7 @@ async def draft_bound_pending(
             .outerjoin(ProactiveDraftBinding, ProactiveDraftBinding.opportunity_id == ProactiveOpportunity.id)
             .where(
                 ProactiveOpportunity.actor_id == actor_id,
+                *([ProactiveOpportunity.reason_code == only_reason] if only_reason else []),
                 ProactiveOpportunity.state.in_(("candidate", "drafting")),
                 ProactiveOpportunity.draft_text.is_(None),
                 draft_time_allowed(now),
@@ -133,7 +135,7 @@ async def draft_bound_pending(
             activity: ActivityDraftInput | None = None
             async with session_scope() as session:
                 row = await session.get(ProactiveOpportunity, opportunity_id)
-                if row and row.reason_code == REASON_ACTIVITY_DONE:
+                if row and row.reason_code in RECONSIDER_AT_DUE:
                     if not activity_input:
                         await release_preparing(session, claim=claim)
                         continue
@@ -200,6 +202,10 @@ async def draft_bound_pending(
                 except ValueError:
                     choice = None
                 action = choice.get("action") if isinstance(choice, dict) else None
+                if opportunity.reason_code == REASON_SCHEDULE_CONTACT:
+                    allowed = {"share": {"action", "text"}, "keep": {"action"}, "later": {"action", "after_minutes"}}
+                    if not isinstance(action, str) or set(choice) != allowed.get(action):
+                        action = None
                 text = None
                 if action == "share" and isinstance(choice.get("text"), str) and choice["text"].strip():
                     text = trim_to_sentence(choice["text"].strip())

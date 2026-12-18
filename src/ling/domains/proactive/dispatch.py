@@ -75,7 +75,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
 from ling.domains.proactive.service import ShareDecision
-from ling.domains.proactive.sources import REASON_ACTIVITY_DONE
+from ling.domains.proactive.sources import REASON_SCHEDULE_CONTACT, RECONSIDER_AT_DUE
 from ling.infra.delivery_ledger import (
     DeliveryLedgerStore,
     PreSendAuthSnapshot,
@@ -394,7 +394,7 @@ async def _claim_opportunity(
     ).with_for_update().execution_options(populate_existing=True))
     if current is None or current.state not in {"candidate", "bound_candidate", "dispatching"}:
         return "skipped"
-    if current.state != "dispatching" and current.draft_text is None and current.reason_code == REASON_ACTIVITY_DONE:
+    if current.state != "dispatching" and current.draft_text is None and current.reason_code in RECONSIDER_AT_DUE:
         return "skipped"
     if current.state != "dispatching" and current.not_before and current.not_before > now:
         return "skipped"
@@ -652,9 +652,9 @@ async def _bound_delivery_target_allowed_in_session(
         return False
 
 
-async def _reconsider_activity(session: AsyncSession, row: ProactiveOpportunity) -> None:
+async def _reconsider_contact(session: AsyncSession, row: ProactiveOpportunity) -> None:
     """Caller holds the opportunity lock. No delivery has begun."""
-    if row.reason_code != REASON_ACTIVITY_DONE or row.state not in {"candidate", "bound_candidate"}:
+    if row.reason_code not in RECONSIDER_AT_DUE or row.state not in {"candidate", "bound_candidate"}:
         return
     binding = await session.get(ProactiveDraftBinding, row.id, populate_existing=True)
     if binding is not None:
@@ -693,7 +693,7 @@ async def _release_pre_send_claim(
         opportunity.last_gate_allowed = False
         opportunity.last_gate_reasons = [reason]
         opportunity.last_gate_at = utcnow()
-        await _reconsider_activity(session, opportunity)
+        await _reconsider_contact(session, opportunity)
     await session.commit()
 
 
@@ -802,6 +802,7 @@ async def dispatch_pending(
     review_share: Callable[[ProactiveOpportunity, datetime], Awaitable[ShareDecision | None]] | None = None,
     delivery_ledger: DeliveryLedgerStore | None = None,
     pre_send_auth_provider: Callable[[ProactiveOpportunity, Window | None], PreSendAuthSnapshot] | None = None,
+    only_reason: str | None = None,
 ) -> dict[str, int | str]:
     """把有草稿的候选真的发出去。
 
@@ -884,6 +885,7 @@ async def dispatch_pending(
                 select(ProactiveOpportunity)
                 .where(
                     ProactiveOpportunity.actor_id == actor_id,
+                    *([ProactiveOpportunity.reason_code == only_reason] if only_reason else []),
                     ProactiveOpportunity.state.in_(("candidate", "bound_candidate")),
                     ProactiveOpportunity.draft_text.is_not(None),
                     (ProactiveOpportunity.not_before.is_(None) | (ProactiveOpportunity.not_before <= moment)),
@@ -904,6 +906,8 @@ async def dispatch_pending(
         checked = now or utcnow()
         if row.not_before and row.not_before > checked:
             raise _ShareBlocked(reason="通知已改期")
+        if row.reason_code == REASON_SCHEDULE_CONTACT and not row.target_window_id:
+            raise _ShareBlocked(reason="原会话目标已不可用", terminal=True)
         if row.target_window_id is not None:
             from ling.settings.user_preferences import load_user_timezone
 
@@ -939,7 +943,7 @@ async def dispatch_pending(
         row.last_gate_allowed = False
         row.last_gate_reasons = [str(block)]
         row.last_gate_at = now or utcnow()
-        if row.related_memory_id or row.reason_code == "intent_due":
+        if row.related_memory_id or row.reason_code in {"intent_due", REASON_SCHEDULE_CONTACT}:
             row.draft_text = None
         await settle(
             row, state="expired" if row.expires_at <= (now or utcnow()) else "rejected", reason=str(block),
@@ -1000,10 +1004,10 @@ async def dispatch_pending(
         row.last_gate_reasons = list(getattr(gate, "reasons", []))
         row.last_gate_at = checked_at
         if not getattr(gate, "allowed", False):
-            if row.reason_code == REASON_ACTIVITY_DONE:
+            if row.reason_code in RECONSIDER_AT_DUE:
                 await session.flush([row])
                 await session.refresh(row, with_for_update=True)
-                await _reconsider_activity(session, row)
+                await _reconsider_contact(session, row)
                 await session.commit()
                 continue
             # 门控没过就留着，不标 rejected——它只是"现在还不是时候"
@@ -1449,7 +1453,9 @@ async def dispatch_pending(
         )
 
         if outcome.delivered:
-            if (row.related_memory_id is not None or row.kind == "public_link") and selected_window is not None:
+            if selected_window is not None and (
+                row.related_memory_id is not None or row.kind == "public_link" or row.reason_code == REASON_SCHEDULE_CONTACT
+            ):
                 await _append_conversation_message(
                     session, window_id=selected_window.id, text=str(row.draft_text), opportunity_id=row.id,
                 )
@@ -1516,7 +1522,10 @@ async def settle_reconciled_opportunity(
     state = "sent" if receipt.state in {"sent", "delivered"} else "failed"
     if state == "sent":
         row.rejected_reason = None
-        if row.related_memory_id is not None and row.draft_text and row.target_window_id == data.get("target_window_id"):
+        if (
+            (row.related_memory_id is not None or row.reason_code == REASON_SCHEDULE_CONTACT)
+            and row.draft_text and row.target_window_id == data.get("target_window_id")
+        ):
             window = await session.get(Window, row.target_window_id, populate_existing=True) if row.target_window_id else None
             if (
                 window is not None and window.actor_id == row.actor_id and window.subject_id == row.subject_id
@@ -1548,7 +1557,15 @@ async def _append_conversation_message(
     binding = await session.get(ProactiveDraftBinding, opportunity_id)
     references = []
     if binding and binding.target_window_id == window_id:
-        reference = ((binding.snapshot or {}).get("activity_context") or {}).get("experience")
+        context = (binding.snapshot or {}).get("activity_context") or {}
+        if context.get("segment"):
+            from ling.domains.proactive.binding import target_fingerprint
+
+            # A receipt can arrive after the conversation was reassigned.
+            window = await session.get(Window, window_id, populate_existing=True, with_for_update=True)
+            if not window or target_fingerprint(window) != (binding.snapshot or {}).get("target_fingerprint"):
+                return
+        reference = context.get("experience")
         if isinstance(reference, str) and reference.startswith("gist:"):
             references.append(reference)
     message = await conversation.add_message(

@@ -72,7 +72,7 @@ import json
 import logging
 import re
 import zlib
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import UTC, date, datetime, timedelta
 from typing import TYPE_CHECKING, cast
@@ -83,6 +83,14 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ling.contracts.v1 import Visibility
+from ling.domains.agenda.contacts import (
+    CONTACT_INSTRUCTION,
+    CONTACT_TITLE,
+    Contact,
+    PlanningContext,
+    PlanningReader,
+    contact_cue,
+)
 from ling.domains.agenda.intents import (
     MAX_SEGMENT_TREE_NODES,
     IntentError,
@@ -525,7 +533,7 @@ _OUTLINE_INSTRUCTIONS = """你是角色「{name}」的日计划器。
 14. 用 `persona_summary` 的习惯、兴趣、价值观和边界选择可变活动；缺失项不猜。
     人设只影响可选安排，不能改睡眠或已确认约定，也不能编造现实经历。
 
-输入快照（JSON）：
+{contact_instructions}输入快照（JSON）：
 {snapshot}
 """
 
@@ -1118,6 +1126,7 @@ class PlannedBlock:
     intention_id: str | None = None
     preparation: bool = False
     calendar_target: bool = False
+    contact: Contact | None = None
 
 
 @dataclass(frozen=True)
@@ -1140,6 +1149,7 @@ class IntentProposal:
 
 _ALLOWED_KEYS = {
     "kind",
+    "contact",
     "title",
     "start_at",
     "end_at",
@@ -1211,6 +1221,7 @@ def validate_outline(
     anchors: list[Anchor] | tuple[Anchor, ...],
     valid_place_ids: set[str] | frozenset[str],
     future_intents: FutureIntentZone | None = None,
+    planning: PlanningContext | None = None,
 ) -> list[PlannedBlock]:
     """把模型输出校验成可入库的块；任何一条不合就整份拒收。
 
@@ -1338,8 +1349,14 @@ def validate_outline(
         if place is not None and (not isinstance(place, str) or place not in valid_place_ids):
             problems.append(f"{label}.place_id 是未知地点：{place!r}")
             continue
+        try:
+            contact = (planning or PlanningContext()).contact(raw, clean_title)
+        except ValueError as exc:
+            problems.append(f"{label}.contact {exc}")
+            continue
         blocks.append(
             PlannedBlock(
+                contact=contact,
                 kind=kind,
                 title=clean_title,
                 start_at=start,
@@ -2782,6 +2799,28 @@ class OutlineModelUnavailable(RuntimeError):
 # ---------------------------------------------------------------- 提示词
 
 
+def _fit_planning(
+    context: PlanningContext, render: Callable[[PlanningContext], str], budget: int,
+) -> tuple[str, PlanningContext]:
+    """Validate against exactly the aliases that fit in the model input."""
+    while True:
+        prompt = render(context)
+        if _estimate_text_tokens(prompt) <= budget:
+            return prompt, context
+        if len(context.people) > 2:
+            context = replace(context, people=dict(list(context.people.items())[:-1]))
+        elif context.topics:
+            context = replace(context, topics=dict(list(context.topics.items())[:-1]))
+        elif len(context.people) > 1:
+            context = replace(context, people=dict(list(context.people.items())[:1]))
+        elif context.situation:
+            context = replace(context, situation=dict(list(context.situation.items())[:-1]))
+        elif context.people:
+            context = PlanningContext()
+        else:
+            return prompt, context
+
+
 def build_outline_prompt(
     *,
     persona: dict[str, object],
@@ -2798,6 +2837,7 @@ def build_outline_prompt(
     places: list[dict[str, str]],
     intents: FutureIntentZone | None = None,
     memory: MemoryZone | None = None,
+    planning: PlanningContext | None = None,
 ) -> str:
     """把大纲输入快照拼成提示词。
 
@@ -2838,7 +2878,10 @@ def build_outline_prompt(
             "current_energy_satiety": presence,
             "valid_places": places,
         }
+        if planning and planning.snapshot():
+            snapshot["life"] = planning.snapshot()
         return _OUTLINE_INSTRUCTIONS.format(
+            contact_instructions=CONTACT_INSTRUCTION + "\n" if planning and planning.people else "",
             name=str(persona.get("name") or "她"),
             plan_day=plan_day.isoformat(),
             timezone=timezone,
@@ -2852,6 +2895,10 @@ def build_outline_prompt(
         )
 
     prompt = render(intent_zone, zone)
+    if planning and (len(planning.people) > 2 or planning.topics):
+        # Leave room for the day's actual memories and intentions before
+        # adding extra contacts and optional conversation topics.
+        return prompt
     # 总输入预算是**硬**上限：两块各自没超，也可能和锚点/人设/地点叠加后超过
     # `OUTLINE_RESERVED_INPUT_TOKENS`（预算行按它预留，超了就等于拿"应该够"当
     # 事实）。超了就对半压这两块——先砍低优先级内容，绝不砍锚点与人设。
@@ -2971,6 +3018,7 @@ class SegmentDraft:
     intention_id: str | None = None
     preparation_for_day: date | None = None
     calendar_intention_id: str | None = None
+    contact: Contact | None = None
     visibility: str | None = None
     # 来源 id 与 ``reason:<code>``。原因码只落这里和 `day_plans.last_error_code`
     # （设计 §6），不新增列/表。
@@ -3818,6 +3866,7 @@ async def ensure_day_plan(
     lease_owner: str | None = None,
     force: bool = False,
     recovery_boundary: datetime | None = None,
+    planning_reader: PlanningReader | None = None,
 ) -> OutlineOutcome:
     """确保某个**计划日**有一版可用大纲（幂等）。
 
@@ -3936,24 +3985,21 @@ async def ensure_day_plan(
     model_provider: str | None = None
     proposals: list[IntentProposal] = []
 
-    prompt = build_outline_prompt(
-        persona=persona,
-        plan_day=plan_day,
-        timezone=timezone,
-        now=now,
-        window_start=window_start,
-        window_end=window_end,
-        not_before=not_before,
-        routine=routine,
-        anchors=anchors,
-        experiences=experiences,
-        presence=presence,
-        places=places,
-        intents=intents,
-        memory=memory,
-    )
-
     model_ready = await _outline_model_ready(router, config_reader)
+    planning = (
+        await planning_reader(plan_day, now, False)
+        if planning_reader and model_ready else PlanningContext()
+    )
+    prompt, planning = _fit_planning(
+        planning,
+        lambda context: build_outline_prompt(
+            persona=persona, plan_day=plan_day, timezone=timezone, now=now,
+            window_start=window_start, window_end=window_end, not_before=not_before,
+            routine=routine, anchors=anchors, experiences=experiences, presence=presence,
+            places=places, intents=intents, memory=memory, planning=context,
+        ),
+        OUTLINE_RESERVED_INPUT_TOKENS,
+    )
     for _attempt in range(OUTLINE_MAX_CALLS):
         if recovery_boundary is not None and utcnow() >= recovery_boundary:
             break
@@ -3988,6 +4034,7 @@ async def ensure_day_plan(
                 anchors=anchors,
                 valid_place_ids=place_ids,
                 future_intents=intents,
+                planning=planning,
             )
             proposals = validate_intention_proposals(
                 output.proposals,
@@ -4056,6 +4103,8 @@ async def ensure_day_plan(
                 # 引用了意向的段留下 `intention:<id>` 审计足迹（不带标题）：
                 # 准备段还会由 `attach_preparation` 追加确认来源。
                 source_event_ids: list[str] = []
+                if block.contact:
+                    source_event_ids.append(block.contact.reference)
                 if block.intention_id:
                     source_event_ids.append(f"intention:{block.intention_id}")
                     if block.calendar_target:
@@ -4069,7 +4118,8 @@ async def ensure_day_plan(
                         kind=block.kind,
                         # The full text was needed by the planner, not the legacy timeline
                         # or chat. Owner calendar can still resolve the source intention.
-                        title="私人安排" if block.calendar_target else block.title,
+                        title=CONTACT_TITLE if block.contact else "私人安排" if block.calendar_target else block.title,
+                        contact=block.contact,
                         start_at=block.start_at,
                         end_at=block.end_at,
                         place_id=block.place_id,
@@ -4077,7 +4127,9 @@ async def ensure_day_plan(
                         intention_id=link.intention_id if link else None,
                         preparation_for_day=link.preparation_for_day if link else None,
                         calendar_intention_id=block.intention_id if block.calendar_target else None,
-                        visibility=Visibility.actor_private.value if block.calendar_target else None,
+                        visibility=(
+                            Visibility.actor_private.value if block.calendar_target or planning.private_output else None
+                        ),
                         source_event_ids=source_event_ids,
                     )
                 )
@@ -4147,6 +4199,10 @@ async def ensure_day_plan(
         )
     # 设计 §3A：段的准备关联与"模型新提议的意向"都在**同一事务**里落库。
     # 两者的失败都**不**推翻已经提交的这一版时间轴——原因码/日志留痕即可。
+    if planning.register:
+        for segment, draft in created:
+            if draft.contact:
+                await planning.register(segment, draft.contact)
     preparations = await _attach_preparations(
         session, actor_id=actor_id, created=created, now=now
     )
@@ -4231,6 +4287,7 @@ async def outline_work(
     force: bool = False,
     manual: bool = False,
     recovery_before: datetime | None = None,
+    planning_reader: PlanningReader | None = None,
 ) -> OutlineOutcome:
     """按**目标日 + 相位**跑一次大纲作业（调度唯一该调的入口）。
 
@@ -4284,6 +4341,7 @@ async def outline_work(
             session, actor_id=actor_id, router=router, config_reader=config_reader,
             plan_day=plan_day, now=moment, timezone=timezone, timezone_source=timezone_source,
             lease_owner=lease_owner, force=True, recovery_boundary=boundary,
+            planning_reader=planning_reader,
         )
         return replace(recovered, phase="recovery")
     await IntentService(session, actor_id=actor_id).expire_due(now=moment)
@@ -4341,6 +4399,7 @@ async def outline_work(
         timezone_source=timezone_source,
         lease_owner=lease_owner,
         force=force or forced_by_caller,
+        planning_reader=planning_reader,
     )
     return replace(outcome, phase=effective)
 
@@ -4499,6 +4558,7 @@ class CoarseSegment:
     start_at: datetime
     end_at: datetime
     place_id: str | None = None
+    visibility: str | None = None
 
 
 @dataclass(frozen=True)
@@ -4542,6 +4602,7 @@ class RefineChild:
     start_at: datetime
     end_at: datetime
     place_id: str | None = None
+    contact: Contact | None = None
 
 
 @dataclass(frozen=True)
@@ -4576,7 +4637,7 @@ class RefineValidationError(ValueError):
 
 
 _REFINE_OUTPUT_KEYS = {"parent_id", "children"}
-_REFINE_CHILD_KEYS = {"layer", "start_at", "end_at", "title", "kind", "place_id"}
+_REFINE_CHILD_KEYS = {"contact", "layer", "start_at", "end_at", "title", "kind", "place_id"}
 
 
 def refine_trigger_due(now: datetime, *, start_at: datetime) -> bool:
@@ -4664,9 +4725,10 @@ async def load_coarse_segments(
             start_at=_aware(item.start_at),
             end_at=_aware(item.end_at),
             place_id=item.place_id,
+            visibility=item.visibility,
         )
         for item in rows
-        if str(item.id) not in refined_parent_ids
+        if str(item.id) not in refined_parent_ids and contact_cue(item) is None
     ]
 
 
@@ -4796,6 +4858,7 @@ def validate_refine_children(
     window_end: datetime,
     anchors: Sequence[Anchor] = (),
     valid_place_ids: set[str] | frozenset[str] = frozenset(),
+    planning: PlanningContext | None = None,
 ) -> list[RefineChild]:
     """把模型输出校验成可入库的子段；任何一条不合就整份拒收。
 
@@ -4894,8 +4957,14 @@ def validate_refine_children(
         ):
             problems.append(f"{label} 压到了不可移动锚点")
             continue
+        try:
+            contact = (planning or PlanningContext()).contact(raw, clean_title)
+        except ValueError as exc:
+            problems.append(f"{label}.contact {exc}")
+            continue
         accepted.append(
             RefineChild(
+                contact=contact,
                 layer=layer,
                 kind=kind,
                 title=clean_title,
@@ -4932,7 +5001,7 @@ _REFINE_INSTRUCTIONS = """你是角色「{name}」的日程细化器：把一个
 6. 时间必须带时区偏移、精确到分钟（秒必须为 0），不要写本地朴素时间；
 7. kind 只能取：{kinds}；place_id 只能取输入给出的地点 id 或 null。
 
-输入：
+{contact_instructions}输入：
 {snapshot}
 """
 
@@ -4942,6 +5011,7 @@ def build_refine_prompt(
     target: RefineTarget,
     now: datetime,
     persona_name: str = "她",
+    planning: PlanningContext | None = None,
 ) -> str:
     """拼一次细化的提示词（设计 §0：输入 ≤ 1,000 token）。
 
@@ -4986,7 +5056,10 @@ def build_refine_prompt(
         }
         if with_places:
             snapshot["valid_places"] = sorted(target.place_ids)
+        if planning and planning.snapshot():
+            snapshot["life"] = planning.snapshot()
         return _REFINE_INSTRUCTIONS.format(
+            contact_instructions=CONTACT_INSTRUCTION + "\n" if planning and planning.people else "",
             name=persona_name,
             parent_id=target.parent.segment_id,
             child_layer=target.child_layer,
@@ -4997,7 +5070,7 @@ def build_refine_prompt(
             parent_end=target.parent.end_at.isoformat(),
             window_start=target.window_start.isoformat(),
             window_end=target.window_end.isoformat(),
-            snapshot=json.dumps(snapshot, ensure_ascii=False, indent=2),
+            snapshot=json.dumps(snapshot, ensure_ascii=False, separators=(",", ":")),
         )
 
     prompt = render(with_places=True, anchor_title_chars=24)
@@ -5055,6 +5128,7 @@ async def _commit_refinement(
     target: RefineTarget,
     children: list[RefineChild],
     now: datetime,
+    planning: PlanningContext | None = None,
 ) -> int:
     """CAS 提交一次细化：**父段 is_leaf 翻转 + 子段插入在同一事务**。
 
@@ -5065,6 +5139,7 @@ async def _commit_refinement(
     - 子段是 ``current``、``is_leaf=True``，``revision_created`` = 新版本号。
       其它段的 ``revision_created`` 不动：它们仍是 current，只是没被这次改动碰。
     """
+    planning = planning or PlanningContext()
     new_revision = target.revision + 1
     async with session.begin_nested():
         result = await session.execute(
@@ -5090,31 +5165,36 @@ async def _commit_refinement(
             # 父段在模型调用期间被改版/取消：整份细化丢弃，不写半套子段。
             raise StaleRevisionError(target.revision)
         for child in children:
-            session.add(
-                ScheduleSegmentRow(
-                    id=new_id("seg"),
-                    plan_id=target.plan_id,
-                    actor_id=target.actor_id,
-                    parent_id=target.parent.segment_id,
-                    parent_key=target.parent.segment_id,
-                    layer=child.layer,
-                    kind=child.kind,
-                    title=child.title,
-                    start_at=child.start_at,
-                    end_at=child.end_at,
-                    place_id=child.place_id,
-                    commitment_level="tentative",
-                    status="current",
-                    is_leaf=True,
-                    anchor_kind="",
-                    source="model",
-                    revision_created=new_revision,
-                    revision_ended=None,
-                    source_event_ids=[f"{REFINE_KIND}:{target.parent.segment_id}"],
-                    created_at=now,
-                    updated_at=now,
-                )
+            refs = [f"{REFINE_KIND}:{target.parent.segment_id}"]
+            if child.contact:
+                refs.append(child.contact.reference)
+            segment = ScheduleSegmentRow(
+                id=new_id("seg"),
+                plan_id=target.plan_id,
+                actor_id=target.actor_id,
+                parent_id=target.parent.segment_id,
+                parent_key=target.parent.segment_id,
+                layer=child.layer,
+                kind=child.kind,
+                title=CONTACT_TITLE if child.contact else child.title,
+                visibility=Visibility.actor_private.value if planning.private_output else target.parent.visibility,
+                start_at=child.start_at,
+                end_at=child.end_at,
+                place_id=child.place_id,
+                commitment_level="tentative",
+                status="current",
+                is_leaf=True,
+                anchor_kind="",
+                source="model",
+                revision_created=new_revision,
+                revision_ended=None,
+                source_event_ids=refs,
+                created_at=now,
+                updated_at=now,
             )
+            session.add(segment)
+            if child.contact and planning.register:
+                await planning.register(segment, child.contact)
         await session.flush()
     return new_revision
 
@@ -5130,6 +5210,7 @@ async def refine_work(
     config_reader: object | None = None,
     lease_owner: str | None = None,
     expect_key: str | None = None,
+    planning_reader: PlanningReader | None = None,
 ) -> RefineOutcome:
     """跑一次**近窗细化**作业（设计 §3 的 ``refine:`` 事件）。
 
@@ -5192,7 +5273,14 @@ async def refine_work(
     if reservation is None:
         return replace(base, state="blocked", reason_code=REASON_BUDGET_EXHAUSTED)
 
-    prompt = build_refine_prompt(target=target, now=moment)
+    planning = (
+        await planning_reader(target.plan_day, moment, True)
+        if planning_reader else PlanningContext()
+    )
+    prompt, planning = _fit_planning(
+        planning, lambda context: build_refine_prompt(target=target, now=moment, planning=context),
+        REFINE_RESERVED_INPUT_TOKENS,
+    )
     raw = ""
     try:
         raw = await _call_outline_model(
@@ -5211,6 +5299,7 @@ async def refine_work(
             window_end=target.window_end,
             anchors=target.anchors,
             valid_place_ids=target.place_ids,
+            planning=planning,
         )
         if not children:
             # 空结果是**失败**而不是"无事可做"：按一次尝试记账，当次不重试。
@@ -5248,7 +5337,7 @@ async def refine_work(
 
     try:
         revision_after = await _commit_refinement(
-            session, target=target, children=children, now=moment
+            session, target=target, children=children, now=moment, planning=planning
         )
     except StaleRevisionError:
         await _finish_call(
@@ -5310,6 +5399,7 @@ class BoundarySegment:
     is_leaf: bool
     # 段的受众范围（旧段为 NULL=未知）。开活动时**只许收窄**，不许放宽。
     visibility: str | None = None
+    contact: bool = False
 
     @property
     def is_sleep(self) -> bool:
@@ -5392,7 +5482,7 @@ async def boundary_view(
         (
             item
             for item in covering
-            if item.is_leaf and item.anchor_kind == "" and item.kind != SLEEP_ANCHOR
+            if item.is_leaf and not item.contact and item.anchor_kind == "" and item.kind != SLEEP_ANCHOR
         ),
         None,
     )
@@ -5423,6 +5513,7 @@ def _boundary_segment(row: ScheduleSegmentRow) -> BoundarySegment:
         commitment_level=str(row.commitment_level),
         is_leaf=bool(row.is_leaf),
         visibility=row.visibility,
+        contact=contact_cue(row) is not None,
     )
 
 

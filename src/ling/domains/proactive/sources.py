@@ -33,12 +33,15 @@ REASON_USER_ASKED_LATER = "user_asked_later"
 # 意图队列到期。她之前决定"稍后再提"的事到点了。
 # 与 user_asked_later 分开：那个是**用户**要求的稍后，这个是**她自己**的念头。
 REASON_INTENT_DUE = "intent_due"
+REASON_SCHEDULE_CONTACT = "schedule_contact"
+RECONSIDER_AT_DUE = (REASON_ACTIVITY_DONE, REASON_SCHEDULE_CONTACT)
 
 REASON_CODES = (
     REASON_COMMITMENT_DUE,
     REASON_ACTIVITY_DONE,
     REASON_USER_ASKED_LATER,
     REASON_INTENT_DUE,
+    REASON_SCHEDULE_CONTACT,
 )
 
 # 生活分享默认expect不期待回应：不能因为没人回就追问
@@ -48,6 +51,7 @@ REPLY_EXPECTED_BY_REASON = {
     REASON_USER_ASKED_LATER: True,
     # 自己的念头到期不等于要求对方回信——问了没回不该追问。
     REASON_INTENT_DUE: False,
+    REASON_SCHEDULE_CONTACT: False,
 }
 
 
@@ -128,6 +132,8 @@ __all__ = [
     "REASON_ACTIVITY_DONE",
     "REASON_CODES",
     "REASON_COMMITMENT_DUE",
+    "REASON_SCHEDULE_CONTACT",
+    "RECONSIDER_AT_DUE",
     "REASON_USER_ASKED_LATER",
     "REPLY_EXPECTED_BY_REASON",
     "Candidate",

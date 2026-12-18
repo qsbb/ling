@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING, Any
 
 from sqlalchemy import and_, delete, or_, select
 
-from ling.domains.proactive.sources import REASON_ACTIVITY_DONE
+from ling.domains.proactive.sources import REASON_ACTIVITY_DONE, RECONSIDER_AT_DUE
 from ling.infra.models import ProactiveDraftBinding, ProactiveOpportunity, Window, utcnow
 
 if TYPE_CHECKING:
@@ -106,7 +106,7 @@ def draft_time_allowed(now: datetime) -> ColumnElement[bool]:
         ProactiveOpportunity.not_before.is_(None),
         ProactiveOpportunity.not_before <= now,
         and_(
-            ProactiveOpportunity.reason_code.is_distinct_from(REASON_ACTIVITY_DONE),
+            *(ProactiveOpportunity.reason_code.is_distinct_from(code) for code in RECONSIDER_AT_DUE),
             ProactiveOpportunity.last_gate_allowed.is_not(False),
         ),
     )

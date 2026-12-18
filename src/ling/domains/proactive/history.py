@@ -5,6 +5,7 @@ from __future__ import annotations
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from ling.domains.proactive.sources import REASON_SCHEDULE_CONTACT
 from ling.infra.models import (
     DeliveryReceiptRow,
     Message,
@@ -105,7 +106,7 @@ async def recent_opportunities(
         result.append({
             "opportunity_id": row.id,
             "kind": row.kind,
-            "reason": row.reason,
+            "reason": "日程里的私聊打算" if row.reason_code == REASON_SCHEDULE_CONTACT else row.reason,
             "reason_code": row.reason_code,
             "has_source": row.source_event_id is not None,
             **({

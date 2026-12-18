@@ -116,6 +116,8 @@ class ProactivityService:
         draft_text: str | None = None,
     ) -> OpportunityView | None:
         """登记一个主动机会。``dedupe_key`` 已存在时返回 None（不重复登记）。"""
+        from ling.domains.proactive.sources import REASON_SCHEDULE_CONTACT
+
         if dedupe_key:
             existing = (
                 await self._session.execute(
@@ -134,8 +136,10 @@ class ProactivityService:
             kind=kind,
             reason=reason[:1000],
             state="candidate",
-            expires_at=best_until if related_memory_id and best_until else
-            (best_until or now) + timedelta(minutes=max(1, ttl_minutes)),
+            expires_at=(
+                best_until if best_until and (related_memory_id or reason_code == REASON_SCHEDULE_CONTACT)
+                else (best_until or now) + timedelta(minutes=max(1, ttl_minutes))
+            ),
             created_at=now,
             source_event_id=source_event_id,
             dedupe_key=dedupe_key,
@@ -413,11 +417,16 @@ class ProactivityService:
         self, subject_id: str | None = None,
         *, source_visible: Callable[[ProactiveOpportunity], Awaitable[bool]] | None = None,
     ) -> list[OpportunityView]:
+        from ling.domains.proactive.sources import REASON_SCHEDULE_CONTACT
+
+        # The private schedule is shown only in the owner timeline. Neither its
+        # rationale nor an unsent message belongs in the recipient's dashboard.
         stmt = select(ProactiveOpportunity, ProactiveDraftBinding.state).outerjoin(
             ProactiveDraftBinding, ProactiveDraftBinding.opportunity_id == ProactiveOpportunity.id
         ).where(
             ProactiveOpportunity.actor_id == self._actor_id,
             ProactiveOpportunity.state.in_(("candidate", "drafting", "bound_candidate")),
+            ProactiveOpportunity.reason_code.is_distinct_from(REASON_SCHEDULE_CONTACT),
         )
         if subject_id:
             stmt = stmt.where(ProactiveOpportunity.subject_id == subject_id)

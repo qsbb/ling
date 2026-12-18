@@ -2909,6 +2909,7 @@ async def handle_proactive_dispatch(payload: dict) -> None:
             subject_timezones=await timezone_by_subject(session),
             voice_dispatch=deliver_voice,
             review_share=lambda row, moment: share_decision(session, row, now=moment),
+            only_reason=payload.get("only_reason"),
         )
     if stats.get("skipped"):
         # 门控跳过要写清**为什么**：勿扰时段、日限额、没有会话…
@@ -3001,6 +3002,7 @@ async def handle_proactive_draft(payload: dict) -> None:
         stats = await draft_bound_pending(
             intent_source_ok=speech_source_available,
             activity_input=partial(activity_draft_context, timezone=settings.user_timezone),
+            only_reason=payload.get("only_reason"),
             actor_id=settings.actor_id,
             router=router,
             config=config,
@@ -3016,6 +3018,27 @@ async def handle_proactive_draft(payload: dict) -> None:
             stats["failed"],
             stats["considered"],
         )
+
+
+@handler("proactive.scheduled")
+async def handle_scheduled_contact(payload: dict) -> None:
+    """Minute slots can end before the next two independent five-minute sweeps."""
+    from ling.domains.proactive.sources import REASON_SCHEDULE_CONTACT
+    from ling.infra.models import ProactiveOpportunity
+
+    now = utcnow()
+    async with session_scope() as session:
+        due = await session.scalar(select(ProactiveOpportunity.id).where(
+            ProactiveOpportunity.actor_id == get_settings().actor_id,
+            ProactiveOpportunity.reason_code == REASON_SCHEDULE_CONTACT,
+            ProactiveOpportunity.state.in_(("candidate", "bound_candidate")),
+            ProactiveOpportunity.not_before <= now,
+            ProactiveOpportunity.expires_at > now,
+        ).limit(1))
+    if due:
+        await handle_proactive_draft({"only_reason": REASON_SCHEDULE_CONTACT})
+        await handle_proactive_dispatch({"only_reason": REASON_SCHEDULE_CONTACT})
+
 
 
 @handler("embedding.backfill")
@@ -6785,6 +6808,7 @@ async def handle_schedule_outline(payload: dict) -> None:
     from ling.audit import behavior_event
     from ling.domains.agenda.outline_jobs import FORCE_KEY
     from ling.domains.agenda.timeline import PHASE_CATCHUP, PHASE_DUE, PHASE_LATE, outline_work
+    from ling.kernel.scheduled_contact import planning_reader
 
     settings = get_settings()
     actor_id = str(payload.get("actor_id") or settings.actor_id)
@@ -6824,6 +6848,7 @@ async def handle_schedule_outline(payload: dict) -> None:
             force=bool(payload.get(FORCE_KEY)),
             manual=payload.get("manual") is True,
             recovery_before=recovery_before,
+            planning_reader=planning_reader(session, actor_id, settings),
         )
     if outcome.phase == "recovery" and outcome.state == "unchanged":
         diag.record("activity", "schedule_outline", "skipped", stage="reconcile",
@@ -6924,6 +6949,7 @@ async def handle_schedule_refine(payload: dict) -> None:
     """
     from ling.audit import behavior_event
     from ling.domains.agenda.timeline import refine_work
+    from ling.kernel.scheduled_contact import planning_reader
 
     settings = get_settings()
     actor_id = str(payload.get("actor_id") or settings.actor_id)
@@ -6940,6 +6966,7 @@ async def handle_schedule_refine(payload: dict) -> None:
             config_reader=_config_reader(session),
             lease_owner=f"{WORKER_ID}/refine",
             expect_key=expect_key,
+            planning_reader=planning_reader(session, actor_id, settings),
         )
     logger.info(
         "细化作业 day=%s parent=%s state=%s revision=%s→%s children=%s calls=%s reason=%s",
@@ -8186,6 +8213,7 @@ PERIODIC_JOBS: tuple[PeriodicJob, ...] = (
     # 收集阶段没有开关：它只登记候选，发不发由 proactive.dispatch 与
     # `proactive_delivery_enabled` 决定（见 handle_proactive_collect）。
     PeriodicJob("proactive.collect", handle_proactive_collect, {}, PROACTIVE_COLLECT_SECONDS),
+    PeriodicJob("proactive.scheduled", handle_scheduled_contact, {}, LIFE_SCHEDULE_SECONDS),
     PeriodicJob("proactive.draft", handle_proactive_draft, {}, PROACTIVE_DRAFT_SECONDS),
     PeriodicJob("proactive.dispatch", handle_proactive_dispatch, {}, PROACTIVE_DISPATCH_SECONDS),
     PeriodicJob("session.purge", handle_session_purge, {}, SESSION_PURGE_SECONDS),
