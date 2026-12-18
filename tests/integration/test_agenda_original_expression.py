@@ -22,6 +22,7 @@ from ling.infra.models import (
     AgendaOriginalExpressionRow,
     ConnectorInstance,
     Message,
+    OutboxEvent,
     ProactiveOpportunity,
     Window,
 )
@@ -141,17 +142,19 @@ async def _outline(monkeypatch, *, negative=None, private_trigger=True):
 
 
 class _OriginalRouter:
-    def __init__(self, before_words=None, *, pass_choice=False):
+    def __init__(self, before_words=None, *, pass_choice=False, original=IDEA, wording=WORDING):
         self.calls = []
         self.before_words = before_words
         self.pass_choice = pass_choice
+        self.original = original
+        self.wording = wording
 
     async def stream(self, _config, *, messages, profile, tools, allow_fallback, **_kwargs):
         assert profile == "dialogue.fast" and tools == () and not allow_fallback
         context = json.loads(messages[-1].content)
         self.calls.append((context, "\n".join(message.content for message in messages)))
         if context.get("mode") == "contact":
-            assert context["releasable_topic"]["text"] == IDEA
+            assert context["releasable_topic"]["text"] == self.original
             answer = {"decision": "draft", "ref": "c1", "based_on": [], "reason": "现在可说", "topic": "s1"}
             if self.pass_choice:
                 answer = {"decision": "pass", "ref": "c1", "based_on": [], "reason": "选择不说"}
@@ -159,7 +162,7 @@ class _OriginalRouter:
                 await self.before_words()
         else:
             assert context["topic_kind"] == "new_original_expression"
-            answer = {"decision": "draft", "text": WORDING}
+            answer = {"decision": "draft", "text": self.wording}
         text = json.dumps(answer, ensure_ascii=False)
         yield ModelChunk(delta=text), StreamOutcome()
         yield ModelChunk(done=True, finish_reason="stop"), StreamOutcome(text=text)
@@ -194,6 +197,45 @@ async def test_secret_without_original_approval_never_registers_contact(logged_i
     await _outline(monkeypatch, negative="unapproved")
     assert not await _collect()
     assert not await _sent()
+
+
+@pytest.mark.parametrize("far_future", [False, True])
+async def test_owner_may_allow_a_short_original_for_an_exact_open_or_long_future_interval(
+    logged_in, monkeypatch, far_future,
+):
+    await _environment(logged_in, monkeypatch)
+    monkeypatch.setattr(routes, "utcnow", lambda: START)
+    begins = START + (timedelta(days=8, seconds=14) if far_future else timedelta(seconds=-7))
+    ends = begins + (timedelta(days=4) if far_future else timedelta(minutes=9, seconds=28))
+    body = {**_body(), "original_text": "想你", "starts_at": begins.isoformat(), "expires_at": ends.isoformat()}
+    assert (await logged_in.client.post(ROUTE, json={**body, "original_text": "  "})).status_code == 422
+    assert (await logged_in.client.post(ROUTE, json={**body, "expires_at": body["starts_at"]})).status_code == 422
+    assert (await logged_in.client.post(ROUTE, json={
+        **body, "starts_at": (START - timedelta(minutes=2)).isoformat(),
+        "expires_at": (START - timedelta(minutes=1)).isoformat(),
+    })).status_code == 422
+    granted = await logged_in.client.post(ROUTE, json=body)
+    assert granted.status_code == 201, granted.text
+    async with session_scope() as db:
+        assert not await db.scalar(select(ProactiveOpportunity.id))
+        wake = await db.scalar(select(OutboxEvent).where(OutboxEvent.topic == "proactive.scheduled"))
+        assert wake is not None and wake.available_at == max(START, begins) and wake.payload == {}
+        assert not await db.scalar(select(OutboxEvent.id).where(OutboxEvent.topic == "schedule.observation-replan"))
+    model = _OriginalRouter(original="想你", wording="我有点想你。")
+    monkeypatch.setattr(worker, "_MEMORY_ROUTER", model)
+    if far_future:
+        _clock(monkeypatch, begins - timedelta(microseconds=1))
+        assert not await worker.claim_next_outbox_event(only_topic="proactive.scheduled")
+        assert not model.calls
+    _clock(monkeypatch, max(START, begins))
+    claim = await worker.claim_next_outbox_event(only_topic="proactive.scheduled")
+    assert claim and await worker._run_claim(claim)
+    await worker.handle_scheduled_contact({})
+    assert len(model.calls) == 2
+    assert await _sent() == [("b", "我有点想你。")]
+    async with session_scope() as db:
+        [candidate] = list(await db.scalars(select(ProactiveOpportunity)))
+        assert (candidate.not_before, candidate.expires_at) == (begins, ends)
 
 
 async def test_only_owner_can_authorize_existing_private_recipient_and_native_text(logged_in, monkeypatch):

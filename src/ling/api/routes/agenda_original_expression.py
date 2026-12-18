@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from datetime import timedelta
 from typing import Literal
 
 from fastapi import APIRouter
@@ -12,7 +11,7 @@ from sqlalchemy import select
 from ling.api.deps import CurrentAuth, DbSession, SettingsDep
 from ling.api.errors import LingError
 from ling.api.guards import OwnerWrite, OwnerWriteAction
-from ling.api.routes.agenda_state import _authorize, _wake
+from ling.api.routes.agenda_state import _authorize
 from ling.contracts.v1 import ErrorCode
 from ling.domains.agenda.observation_sources import lock_agenda_observation
 from ling.domains.agenda.original_expression import (
@@ -20,7 +19,7 @@ from ling.domains.agenda.original_expression import (
     origin_key,
     retire_pending_original_drafts,
 )
-from ling.infra.models import AgendaOriginalExpressionRow, utcnow
+from ling.infra.models import AgendaOriginalExpressionRow, OutboxEvent, utcnow
 from ling.infra.security import new_id
 from ling.kernel.scheduled_contact import original_expression_recipient
 
@@ -32,7 +31,7 @@ class OriginalExpressionApproval(BaseModel):
 
     subject_id: str = Field(min_length=1, max_length=64)
     window_id: str = Field(min_length=1, max_length=64)
-    original_text: str = Field(min_length=4, max_length=220)
+    original_text: str = Field(min_length=1, max_length=220)
     confirm: Literal["independent_original_for_this_private_window"]
     starts_at: AwareDatetime
     expires_at: AwareDatetime
@@ -65,12 +64,8 @@ async def approve_original_expression(
     now = utcnow()
     if not settings.autonomous_life_enabled or not settings.agenda_observation_enabled:
         raise LingError(ErrorCode.invalid_request, "自主生活尚未启用", status_code=422)
-    if not (now <= body.starts_at < body.expires_at <= now + timedelta(days=7)):
-        raise LingError(ErrorCode.invalid_request, "只允许明确的未来分享时段（七天内）", status_code=422)
-    if body.expires_at - body.starts_at > timedelta(days=2):
-        raise LingError(ErrorCode.invalid_request, "有效时段不得超过两天", status_code=422)
-    if any(moment.second or moment.microsecond for moment in (body.starts_at, body.expires_at)):
-        raise LingError(ErrorCode.invalid_request, "原表达的时段需精确到整分钟", status_code=422)
+    if body.starts_at >= body.expires_at or body.expires_at <= now:
+        raise LingError(ErrorCode.invalid_request, "分享时段需要明确起止，且必须还没有结束", status_code=422)
     actor = settings.actor_id
     await lock_agenda_observation(session, actor)
     recipient = await original_expression_recipient(
@@ -104,7 +99,11 @@ async def approve_original_expression(
     )
     session.add(row)
     await session.flush()
-    _wake(session, actor)
+    # Wake the existing contact worker at the exact boundary. Do not replan the
+    # mixed day outline or put the expression, its audience, or its basis in the event.
+    session.add(OutboxEvent(
+        id=new_id("outbox"), topic="proactive.scheduled", payload={}, available_at=max(now, body.starts_at),
+    ))
     return _view(row)
 
 
@@ -123,5 +122,4 @@ async def revoke_original_expression(
         row.revoked_at = utcnow()
         row.approved_text = ""
         await retire_pending_original_drafts(session, row)
-        _wake(session, settings.actor_id)
     return _view(row)
