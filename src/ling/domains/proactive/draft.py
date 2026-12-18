@@ -99,7 +99,7 @@ WINDOW_DECISION_PROMPT = """你正在决定现在是否要联系一个人。信�
 
 SCOPED_WINDOW_RULE = """
 若选择 draft，额外返回字段 "topic":"s1"。只有 releasable_topic 单独足以支持此刻找这个人、
-并能合理提出同一问题时，才能选择它。如果独立材料只支持另一件事、对方已答应、此刻的
+并能合理谈起同一件事时，才能选择它。如果独立材料只支持另一件事、对方已答应、此刻的
 唯一理由来自不能说的私事，不能借该材料举另一件事当由头：选 later 或 pass。
 """
 
@@ -200,9 +200,14 @@ async def draft_window_recipient(*, opportunity, router, config, activity, voice
     text_data = dict(activity.context, voice=voice)
     if not any(text_data.get(key) for key in ("topic", "facts", "recent")):
         return False, ""
+    system = WINDOW_RECIPIENT_PROMPT
+    if text_data.get("topic_kind") == "new_original_expression":
+        system += "\n这是你第一次提起自己的想法。不要把它写成对方说过、两人讨论过或已经做完的事情。"
+    if text_data.get("topic_kind") == "verified_public_result":
+        system += "\n这是第一次分享一项已有独立回执的本人公开成果。只说回执已经核实的事，不假称对方参与、聊过或看过。"
     answer = await _window_json(
         opportunity=opportunity, router=router, config=config,
-        system=WINDOW_RECIPIENT_PROMPT, context=text_data, purpose="schedule_contact_draft",
+        system=system, context=text_data, purpose="schedule_contact_draft",
     )
     if not answer or set(answer) != {"decision", "text"} or not isinstance(answer["text"], str):
         return None

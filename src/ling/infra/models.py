@@ -4604,3 +4604,28 @@ class AgendaObservationCheckpointRow(Base):
     generation: Mapped[int] = mapped_column(Integer, default=0, server_default="0", nullable=False)
     pending_stamp: Mapped[str | None] = mapped_column(String(64), nullable=True)
     lease_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class AgendaOriginalExpressionRow(Base):
+    """Owner-authorized original expression, never material copied from an observation or chat."""
+
+    __tablename__ = "agenda_original_expressions"
+    __table_args__ = (
+        CheckConstraint("expires_at > starts_at", name="ck_agenda_original_expression_interval"),
+        Index("ix_agenda_original_expression_route", "actor_id", "window_id", "expires_at"),
+    )
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    actor_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    subject_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    window_id: Mapped[str] = mapped_column(
+        ForeignKey("windows.id", ondelete="CASCADE"), nullable=False,
+    )
+    approved_text: Mapped[str] = mapped_column(Text, nullable=False)
+    origin_key: Mapped[str] = mapped_column(String(64), nullable=False)
+    content_digest: Mapped[str] = mapped_column(String(64), nullable=False)
+    consent_revision: Mapped[int] = mapped_column(Integer, nullable=False)
+    target_fingerprint: Mapped[str] = mapped_column(String(64), nullable=False)
+    starts_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)

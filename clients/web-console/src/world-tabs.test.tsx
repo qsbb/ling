@@ -17,14 +17,24 @@ function json(body: unknown, status = 200): Response {
 }
 
 describe('LifeNowPage unified tabs and single h1', () => {
-  it('keeps header and PageTabs mounted on tab=rhythm with a single h1 and deduplicated proactive fetch', async () => {
+  it.each([403, 200])('keeps the world shell and deduplicates proactive fetch when the owner gate returns %s without owner data', async (status) => {
     window.history.replaceState(null, '', '/world');
     let proactiveCalls = 0;
     let goalCalls = 0;
+    let gatedCalls = 0;
+    let ownerProbeCalls = 0;
     vi.stubGlobal(
       'fetch',
       vi.fn(async (input: RequestInfo | URL) => {
         const path = String(input);
+        if (path.startsWith('/v1/life/agenda-controls?')) {
+          ownerProbeCalls += 1;
+          return json({}, status);
+        }
+        if (path === '/v1/life/observations' || path === '/v1/life/reflection' || path === '/v1/life/motives') {
+          gatedCalls += 1;
+          return json(null, 403);
+        }
         if (path === '/v1/activity') return json({ current: null, history: [], note: '' });
         if (path === '/v1/life/timeline') {
           return json({
@@ -101,6 +111,7 @@ describe('LifeNowPage unified tabs and single h1', () => {
     await screen.findByTestId('life-now-headline');
     expect(container.querySelectorAll('h1')).toHaveLength(1);
     expect(proactiveCalls).toBe(1);
+    await waitFor(() => expect(ownerProbeCalls).toBeGreaterThan(0));
 
     fireEvent.click(screen.getByText('更多生活记录'));
     await screen.findByRole('heading', { name: '活动记录' });
@@ -115,5 +126,7 @@ describe('LifeNowPage unified tabs and single h1', () => {
     await screen.findByText('场景有效期（分钟）');
     expect(container.querySelectorAll('h1')).toHaveLength(1);
     expect(screen.getByRole('heading', { level: 1, name: '世界' })).toBeTruthy();
+    expect(gatedCalls).toBe(0);
+    expect(screen.queryByTestId('private-reflection')).toBeNull();
   });
 });

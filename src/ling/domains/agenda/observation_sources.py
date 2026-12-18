@@ -21,6 +21,7 @@ from ling.domains.agenda.observation import (
     ObservationSource,
     ObserveRequest,
     OfferedFact,
+    Resolver,
 )
 from ling.infra.agenda_source_refs import ACTOR_FACT_LIMIT, authored_version
 from ling.infra.models import (
@@ -80,6 +81,8 @@ def guarded_source(
     identity: str,
     label: str,
     read: Callable[[ObserveRequest], Awaitable[Iterable[OfferedFact]]],
+    *,
+    resolve: Resolver | None = None,
     **opts: object,
 ) -> ObservationSource:
     async def safe_read(request: ObserveRequest) -> Iterable[OfferedFact]:
@@ -87,7 +90,14 @@ def guarded_source(
         async with db.begin_nested():
             return tuple(await read(request))
 
-    return ObservationSource(identity, label, safe_read, **opts)  # type: ignore[arg-type]
+    async def safe_resolve(request: ObserveRequest, keys: frozenset[str]) -> Iterable[OfferedFact]:
+        assert resolve is not None
+        async with db.begin_nested():
+            return tuple(await resolve(request, keys))
+
+    return ObservationSource(  # type: ignore[arg-type]
+        identity, label, safe_read, resolve=safe_resolve if resolve else None, **opts,
+    )
 
 
 def _registry(db: AsyncSession, settings: Settings | None) -> ObservationRegistry:
@@ -187,6 +197,8 @@ def observation_dependencies(observation: Observation, request: ObserveRequest) 
             continue
         payload = [item.source, item.fact.key, request.mode, request.timezone,
                    request.scope_start.isoformat(), request.scope_end.isoformat()]
+        if item.fact.sampled_at is not None:
+            payload.append(item.fact.sampled_at.isoformat())
         token = urlsafe_b64encode(json.dumps(payload, separators=(",", ":")).encode()).decode().rstrip("=")
         refs["observation:" + token] = item.binding()
     return refs
@@ -196,7 +208,7 @@ async def observation_dependencies_current(
     db: AsyncSession, settings: Settings, refs: dict[str, str], *, now: datetime,
 ) -> bool | None:
     """Re-read original roles/scopes in batches independent of selected alias, ranking, and budget."""
-    groups: dict[tuple[str, str, str, str], dict[tuple[str, str], str]] = {}
+    groups: dict[tuple[str, str, str, str, str | None], dict[tuple[str, str], str]] = {}
     try:
         for key, digest in refs.items():
             if not key.startswith("observation:"):
@@ -204,26 +216,28 @@ async def observation_dependencies_current(
             code = key.removeprefix("observation:")
             if not code or len(code) > 1600 or not isinstance(digest, str) or len(digest) != 64:
                 return False
-            source, fact_key, mode, timezone, start, end = json.loads(
+            source, fact_key, mode, timezone, start, end, *sample = json.loads(
                 urlsafe_b64decode(code + "=" * (-len(code) % 4)),
             )
-            if not all(isinstance(part, str) and part for part in [source, fact_key, mode, timezone, start, end]):
+            if len(sample) > 1 or not all(isinstance(part, str) and part
+                                         for part in [source, fact_key, mode, timezone, start, end, *sample]):
                 return False
             if mode not in {"solitude", "activity", "work"}:
                 return False
-            groups.setdefault((mode, timezone, start, end), {})[(source, fact_key)] = digest
+            groups.setdefault((mode, timezone, start, end, sample[0] if sample else None), {})[(source, fact_key)] = digest
     except (ValueError, TypeError, UnicodeError):
         return False
     if not groups:
         return True
     registry = _registry(db, settings)
     uncertain = False
-    for (mode, timezone, start, end), expected in groups.items():
+    for (mode, timezone, start, end, sample), expected in groups.items():
         try:
             request = ObserveRequest(
                 actor_id=settings.actor_id, mode=mode, now=now, timezone=timezone,
                 scope_start=datetime.fromisoformat(start), scope_end=datetime.fromisoformat(end),
                 strict_time=True,
+                binding_time=datetime.fromisoformat(sample) if sample else None,
             )
         except ValueError:
             return False

@@ -2531,6 +2531,7 @@ it('非 owner 不请求独处私记或作者控制设置，也不渲染计数', 
   }));
   await page.route('**/v1/life/observations**', route => { privateReads++; return route.fulfill(json({})); });
   await page.route('**/v1/life/reflection**', route => { privateReads++; return route.fulfill(json(null)); });
+  await page.route('**/v1/life/motives**', route => { privateReads++; return route.fulfill(json(null)); });
   const denied = page.waitForResponse(response => response.url().includes('/v1/life/agenda-controls')
     && response.status() === 403);
   await page.reload();
@@ -2540,6 +2541,7 @@ it('非 owner 不请求独处私记或作者控制设置，也不渲染计数', 
   expect(privateReads).toBe(0);
   expect(await page.getByTestId('agenda-controls').count()).toBe(0);
   expect(await page.getByTestId('private-reflection').count()).toBe(0);
+  expect(await page.getByTestId('private-motives').count()).toBe(0);
   expect(await page.getByText('没有可查看的个人理解。').count()).toBe(0);
   await page.close();
 }, TIMEOUT);
@@ -2569,3 +2571,72 @@ it('owner 灰度未开启和暂缓私记，不伪造暂停状态或显示失效�
   expect(await reflection.getByRole('button', { name: '纠正个人理解' }).count()).toBe(0);
   await page.close();
 }, TIMEOUT);
+
+for (const width of [375, 1440]) {
+  it(`owner 动机在 ${width}px 可核对冲突、逐条清除且不渲染墓碑`, async ctx => {
+    if (skip(ctx)) return;
+    const page = await openRoute('/world', { width, height: 930 }, 'life-presence');
+    const props = { updated_at: '2026-11-08T08:00:00+08:00', source_types: ['观察'], tension: '尚未清楚' };
+    let items = [
+      { ...props, id: 'keep', revision: 1, state: 'active', text: '正在考虑的事' },
+      { ...props, id: 'shelf', revision: 2, state: 'shelved', text: '先放一下的事' },
+      { ...props, id: 'done', revision: 3, state: 'satisfied', text: '已满足不得渲染' },
+      { ...props, id: 'gone', revision: 4, state: 'closed', text: '已清除不得渲染' },
+    ];
+    const writes: unknown[] = [];
+    const tension = width === 1440 ? { tension: '已改说明' } : {};
+    await page.route('**/v1/life/agenda-controls**', route => route.fulfill(json({
+      opportunities: [], editable_segments: [],
+    })));
+    await page.route('**/v1/life/reflection', route => route.fulfill(json(null)));
+    await page.route('**/v1/life/motives', route => route.fulfill(json({ enabled: true, items })));
+    await page.route('**/v1/life/motives/*', async route => {
+      const url = new URL(route.request().url());
+      if (route.request().method() === 'DELETE') {
+        writes.push({ id: url.pathname.split('/').at(-1), revision: url.searchParams.get('expected_revision') });
+        items = items.filter(item => item.id !== 'shelf');
+        return route.fulfill({ status: 204 });
+      }
+      const body = route.request().postDataJSON();
+      writes.push(body);
+      if (body.expected_revision === 1) {
+        items = items.map(item => item.id === 'keep' ? { ...item, text: '已在别处更新动机', revision: 7 } : item);
+        return route.fulfill({ ...json({ detail: 'conflict' }), status: 409 });
+      }
+      items = items.map(item => item.id === 'keep' ? { ...item, text: body.text, tension: body.tension ?? item.tension, revision: 8 } : item);
+      return route.fulfill(json(items[0]));
+    });
+    await page.reload();
+    await page.locator('[data-testid="life-full-schedule"]').evaluate(el => { (el as HTMLDetailsElement).open = true; });
+    const panel = page.getByTestId('private-motives');
+    await panel.getByText('保留的动机（仅你可见）', { exact: true }).click();
+    const row = (name: string) => panel.getByRole('listitem').filter({ hasText: name });
+    await row('正在考虑的事').getByRole('button', { name: '纠正动机' }).click();
+    expect(await panel.getByText('暂放', { exact: true }).isVisible()).toBe(true);
+    expect(await panel.getByText('不得渲染', { exact: false }).count()).toBe(0);
+    const draft = panel.getByLabel('修正动机内容');
+    const save = panel.getByRole('button', { name: '保存动机' });
+    await draft.fill('保留我纠正的内容');
+    if (width === 1440) await panel.getByLabel('牵挂说明（可留空）').fill('已改说明');
+    await save.click();
+    await row('已在别处更新动机').waitFor();
+    expect(await draft.inputValue()).toBe('保留我纠正的内容');
+    expect(await save.isDisabled()).toBe(true);
+    await panel.getByRole('button', { name: '已核对最新动机，保留我的输入' }).click();
+    await save.click();
+    await row('保留我纠正的内容').waitFor();
+    await row('保留我纠正的内容').getByText(width === 1440 ? '牵挂：已改说明' : '牵挂：尚未清楚').waitFor();
+    await row('先放一下的事').getByRole('button', { name: '清除动机', exact: true }).click();
+    expect(writes).toHaveLength(2);
+    await panel.getByRole('button', { name: '确认清除动机' }).click();
+    await row('先放一下的事').waitFor({ state: 'detached' });
+    await row('保留我纠正的内容').waitFor();
+    expect(writes).toEqual([
+      { expected_revision: 1, text: '保留我纠正的内容', ...tension },
+      { expected_revision: 7, text: '保留我纠正的内容', ...tension },
+      { id: 'shelf', revision: '2' },
+    ]);
+    await assertNoHorizontalOverflow(page, 'motive controls ' + width, ['timeline']);
+    await page.close();
+  }, TIMEOUT);
+}

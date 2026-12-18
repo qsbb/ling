@@ -10,6 +10,7 @@ def import_all_models() -> None:
         media_assets,
         media_playback,
         models,
+        motives,
         private_practice,
         proactive_quota,
         qq_references,

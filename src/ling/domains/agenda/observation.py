@@ -48,6 +48,8 @@ class ObserveRequest:
     target: str | None = None
     budget: int = 420
     strict_time: bool = False
+    # Exact verification can reconstruct an explicitly time-derived projection.
+    binding_time: datetime | None = None
 
     def __post_init__(self) -> None:
         if self.mode not in MODES:
@@ -60,6 +62,10 @@ class ObserveRequest:
             raise ValueError("observation requires role and aware times")
         if self.scope_end <= self.scope_start or not 0 <= self.budget <= 4096:
             raise ValueError("invalid scope or budget")
+        if self.binding_time is not None and (
+            not _timestamp(self.binding_time) or self.binding_time > self.now
+        ):
+            raise ValueError("invalid bound observation time")
 
 
 @dataclass(frozen=True)
@@ -87,6 +93,7 @@ class OfferedFact:
     # Only scope-safe material can contribute. An original wins over its paraphrase.
     original_ref: str | None = None
     evidence: str = ""
+    sampled_at: datetime | None = None
 
     def __post_init__(self) -> None:
         if not self.key or not self.actor_id or not self.revision:
@@ -109,7 +116,8 @@ class OfferedFact:
             raise ValueError("string states must be succinct")
         if self.status == "known" and not (self.text or self.label):
             raise ValueError("a value without its meaning is not an observation")
-        if not all(t is None or _timestamp(t) for t in (self.observed_at, self.valid_from, self.valid_until)):
+        if not all(t is None or _timestamp(t)
+                   for t in (self.observed_at, self.valid_from, self.valid_until, self.sampled_at)):
             raise ValueError("observation times must be aware")
         if self.valid_from and self.valid_until and self.valid_until <= self.valid_from:
             raise ValueError("invalid validity interval")
@@ -164,6 +172,7 @@ class OfferedFact:
 
 
 Reader = Callable[[ObserveRequest], Awaitable[Iterable[OfferedFact]]]
+Resolver = Callable[[ObserveRequest, frozenset[str]], Awaitable[Iterable[OfferedFact]]]
 
 
 @dataclass(frozen=True)
@@ -173,6 +182,7 @@ class ObservationSource:
     read: Reader
     audiences: frozenset[Audience] = frozenset({"actor"})
     change_tracked: bool = True
+    resolve: Resolver | None = None
 
 
 @dataclass(frozen=True)
@@ -271,19 +281,20 @@ class ObservationRegistry:
         self._sources[source.identity] = source
 
     async def _collect(
-        self, request: ObserveRequest, from_sources: frozenset[str] | None = None,
+        self, request: ObserveRequest, keys_by_source: dict[str, frozenset[str]] | None = None,
     ) -> tuple[list[tuple[str, OfferedFact]], frozenset[str], frozenset[str]]:
         # Adapters share a request session. No concurrent calls on that session.
         possible: list[tuple[str, OfferedFact]] = []
         available: set[str] = set()
         failed: set[str] = set()
         for source in sorted(self._sources.values(), key=lambda item: item.identity):
-            if from_sources is not None and source.identity not in from_sources:
+            if keys_by_source is not None and source.identity not in keys_by_source:
                 continue
             if request.audience not in source.audiences:
                 continue
             try:
-                offered = list(await source.read(request))
+                keys = keys_by_source[source.identity] if keys_by_source is not None else None
+                offered = list(await source.resolve(request, keys) if keys and source.resolve else await source.read(request))
             except Exception:  # a bounded source failure is not a claim that its value is zero
                 if request.audience != "actor":
                     continue
@@ -309,7 +320,12 @@ class ObservationRegistry:
     async def check_bindings(self, request: ObserveRequest, expected: dict[tuple[str, str], str]) -> bool | None:
         if not expected:
             return True
-        possible, _, failed = await self._collect(request, frozenset(source for source, _ in expected))
+        by_source: dict[str, set[str]] = {}
+        for source, key in expected:
+            by_source.setdefault(source, set()).add(key)
+        possible, _, failed = await self._collect(
+            request, {source: frozenset(keys) for source, keys in by_source.items()},
+        )
         current = {
             (source, fact.key): ObservedFact("", source, fact).binding()
             for source, fact in possible if fact.status != "read_failed"

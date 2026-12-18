@@ -1616,13 +1616,13 @@ describe('记忆星图模型：时间、月份与依据', () => {
 
   it('导入条目缺发生时间时进入未知列，不拿记下时间顶替', () => {
     const model = chart([
-      starMemory('dated', '有发生时间', '2026-06-01T00:00:00Z', {
-        import_source: importedAt('r1', '2024-05-10T00:00:00Z', '2026-06-01T00:00:00Z'),
+      starMemory('dated', '有发生时间', new Date(2026, 5, 1, 12).toISOString(), {
+        import_source: importedAt('r1', new Date(2024, 4, 10, 12).toISOString(), new Date(2026, 5, 1, 12).toISOString()),
       }),
-      starMemory('unknown', '只有记下时间', '2026-07-01T00:00:00Z', {
-        import_source: importedAt('r2', null, '2026-07-01T00:00:00Z'),
+      starMemory('unknown', '只有记下时间', new Date(2026, 6, 1, 12).toISOString(), {
+        import_source: importedAt('r2', null, new Date(2026, 6, 1, 12).toISOString()),
       }),
-      starMemory('plain', '普通记忆', '2026-08-01T00:00:00Z'),
+      starMemory('plain', '普通记忆', new Date(2026, 7, 1, 12).toISOString()),
     ]);
     expect(model.unknownDateCount).toBe(1);
     expect(model.nodeMap.unknown!.dateKind).toBe('未知');
@@ -1668,8 +1668,8 @@ describe('记忆星图模型：时间、月份与依据', () => {
   });
 
   it('显微镜先区分发生与记下，再讲依据和前后经过', () => {
-    const row = starMemory('imported', '展览上拿到一张明信片', '2026-06-01T00:00:00Z', {
-      import_source: importedAt('r1', '2024-05-10T00:00:00Z', '2026-06-01T00:00:00Z'),
+    const row = starMemory('imported', '展览上拿到一张明信片', new Date(2026, 5, 1, 12).toISOString(), {
+      import_source: importedAt('r1', new Date(2024, 4, 10, 12).toISOString(), new Date(2026, 5, 1, 12).toISOString()),
       supersedes: 'older',
       source_event_ids: ['evt_show'],
     });
@@ -1682,8 +1682,8 @@ describe('记忆星图模型：时间、月份与依据', () => {
     expect(beats[2]?.detail).toContain('r1');
     expect(beats.at(-1)?.kind).toBe('evolution');
 
-    const unknown = starMemory('u', '不知道哪天发生的', '2026-06-01T00:00:00Z', {
-      import_source: importedAt('r2', null, '2026-06-01T00:00:00Z'),
+    const unknown = starMemory('u', '不知道哪天发生的', new Date(2026, 5, 1, 12).toISOString(), {
+      import_source: importedAt('r2', null, new Date(2026, 5, 1, 12).toISOString()),
     });
     const unknownBeats = buildMemoryMicroBeats(unknown, kindLabel, originLabel, labelVisibility);
     expect(unknownBeats[0]?.title).toBe('只有记下时间，没有发生时间');

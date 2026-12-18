@@ -27,10 +27,159 @@ type Reflection = {
   updated_at?: string | null; source_types?: string[];
 };
 type ReflectionDraft = { activityId: string; text: string };
+type Motive = {
+  id: string; revision: number; state: string;
+  text?: string | null; tension?: string | null;
+  updated_at?: string | null; source_types?: string[];
+};
+type Motives = { enabled: boolean; items: Motive[] };
+const MOTIVES = '/v1/life/motives';
 const REFLECTION = '/v1/life/reflection';
 
 function accessDenied(cause: unknown) {
   return cause instanceof ApiError && [401, 403, 404].includes(cause.status);
+}
+
+function MotiveControls({ timezone }: { timezone: string }) {
+  const [data, setData] = useState<Motives | null>(null);
+  const [draft, setDraft] = useState<{ id: string; revision: number; text: string; tension: string; tensionEdited: boolean } | null>(null);
+  const [remove, setRemove] = useState<Motive | null>(null);
+  const [pending, setPending] = useState(false);
+  const [conflict, setConflict] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [refresh, bump] = useState(0);
+  const [refreshing, setRefreshing] = useState(false);
+
+  function eraseEditor() {
+    setDraft(null); setRemove(null); setConflict(false);
+  }
+  useEffect(() => {
+    let active = true;
+    const abort = new AbortController();
+    void request<Motives>(MOTIVES, { signal: abort.signal, cache: 'no-store' }).then(current => {
+      if (!active) return;
+      setRefreshing(false);
+      if (typeof current?.enabled !== 'boolean' || !Array.isArray(current.items)) {
+        setData(null); eraseEditor(); setError(null);
+        return;
+      }
+      const items = current.enabled ? current.items.filter(item => item
+        && (item.state === 'active' || item.state === 'shelved')
+        && typeof item.text === 'string' && Boolean(item.text.trim())
+        && typeof item.id === 'string' && Number.isInteger(item.revision)) : [];
+      setData({ enabled: current.enabled, items });
+      setDraft(old => old && items.some(item => item.id === old.id) ? old : null);
+    }).catch(cause => {
+      if (!active) return;
+      setRefreshing(false);
+      setData(null);
+      if (accessDenied(cause)) {
+        eraseEditor(); setError(null);
+      } else {
+        setError('暂时无法读取动机。');
+      }
+    });
+    return () => { active = false; abort.abort(); };
+  }, [refresh]);
+
+  async function write(id: string, revision: number, content?: { text: string; tension?: string | null }) {
+    if (pending || refreshing || !data || conflict || !data.items.some(item => item.id === id && item.revision === revision)) return;
+    setPending(true); setError(null);
+    const path = `${MOTIVES}/${encodeURIComponent(id)}`;
+    try {
+      if (content !== undefined) {
+        await request(path, { method: 'PUT', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ expected_revision: revision, ...content }) });
+      } else {
+        await request(`${path}?expected_revision=${revision}`, { method: 'DELETE' });
+      }
+      eraseEditor(); setRefreshing(true); bump(old => old + 1);
+    } catch (cause) {
+      setRemove(null);
+      if (cause instanceof ApiError && [404, 409].includes(cause.status)) {
+        setData(null); setConflict(content !== undefined);
+        setError(content === undefined ? '这次没有清除动机。请核对最新状态后再决定。'
+          : '动机已更新或不再可见。若仍可见，请核对后再保存。');
+        bump(old => old + 1);
+      } else if (accessDenied(cause)) {
+        setData(null); eraseEditor();
+      } else {
+        setError(content === undefined ? '未能清除这条动机。' : '未能保存这条动机。');
+      }
+    } finally {
+      setPending(false);
+    }
+  }
+
+  if (!data?.enabled && !error) return null;
+  const editing = data?.items.find(item => item.id === draft?.id);
+  const date = new Intl.DateTimeFormat('zh-CN', { timeZone: timezone, dateStyle: 'short', timeStyle: 'short' });
+  return <details className="tl-private-reflection" data-testid="private-motives">
+    <summary>保留的动机（仅你可见）</summary>
+    {error ? <p role="alert">{error}
+      {!data && error === '暂时无法读取动机。' ? <> <button type="button" onClick={() => {
+        setError(null); bump(old => old + 1);
+      }}>重试读取动机</button></> : null}
+    </p> : null}
+    {refreshing ? <p>正在读取最新动机。</p> : null}
+    {!refreshing && data?.enabled && !data.items.length ? <p>没有可查看的动机。</p> : null}
+    {!refreshing && data?.items.length ? <ul>{data.items.map(item => <li key={item.id}>
+      <strong>{item.state === 'shelved' ? '暂放' : '仍在意'}</strong>：{item.text}
+      {typeof item.tension === 'string' && item.tension.trim() ? <p>牵挂：{item.tension}</p> : null}
+      {item.updated_at && Number.isFinite(Date.parse(item.updated_at)) ? <p>
+        更新时间：<time dateTime={item.updated_at}>{date.format(new Date(item.updated_at))}</time>
+      </p> : null}
+      {Array.isArray(item.source_types) && item.source_types.length ? <p>来源类型：{item.source_types.join('、')}</p> : null}
+      {!draft && !remove ? <div className="tl-reflection-actions">
+        <button type="button" disabled={pending} onClick={() => {
+          setError(null); setConflict(false); setDraft({
+            id: item.id, revision: item.revision, text: item.text ?? '',
+            tension: typeof item.tension === 'string' ? item.tension : '', tensionEdited: false,
+          });
+        }}>纠正动机</button>
+        <button type="button" disabled={pending} onClick={() => {
+          setError(null); setConflict(false); setRemove(item);
+        }}>清除动机</button>
+      </div> : null}
+      {remove?.id === item.id ? <div>
+        <p>确定清除这条动机？</p>
+        <div className="tl-reflection-actions">
+          <button type="button" disabled={pending || remove.revision !== item.revision}
+            onClick={() => void write(remove.id, remove.revision)}>确认清除动机</button>
+          <button type="button" disabled={pending} onClick={() => setRemove(null)}>取消清除动机</button>
+        </div>
+      </div> : null}
+    </li>)}</ul> : null}
+    {draft && editing ? <form onSubmit={event => {
+      event.preventDefault();
+      if (draft.text.trim()) void write(draft.id, draft.revision, {
+        text: draft.text.trim(),
+        ...(draft.tensionEdited ? { tension: draft.tension.trim() || null } : {}),
+      });
+    }}>
+      <label>修正动机内容 <input required maxLength={320} value={draft.text} onChange={event => {
+        const value = event.target.value;
+        setDraft(old => old ? { ...old, text: value } : old);
+      }} /></label>
+      <label>牵挂说明（可留空） <input maxLength={180} value={draft.tension} onChange={event => {
+        const value = event.target.value;
+        setDraft(old => old ? { ...old, tension: value, tensionEdited: true } : old);
+      }} /></label>
+      {conflict ? <button type="button" onClick={() => {
+        setDraft({
+          ...draft, revision: editing.revision,
+          tension: draft.tensionEdited ? draft.tension : typeof editing.tension === 'string' ? editing.tension : '',
+        });
+        setConflict(false); setError(null);
+      }}>已核对最新动机，保留我的输入</button> : null}
+      <button type="submit" disabled={pending || conflict || editing.revision !== draft.revision || !draft.text.trim()}>
+        保存动机
+      </button>
+      <button type="button" disabled={pending} onClick={() => {
+        eraseEditor(); setError(null);
+      }}>取消纠正动机</button>
+    </form> : null}
+  </details>;
 }
 
 function ReflectionControls({ timezone }: { timezone: string }) {
@@ -327,6 +476,13 @@ export function AgendaControls({ day, timezone, onChange }: {
     void request<Controls>(`/v1/life/agenda-controls?date=${encodeURIComponent(day)}`, { cache: 'no-store' })
       .then(async (data) => {
         if (!active) return;
+        // A stale proxy can return HTTP 200 with an unrelated body. It is not an owner grant.
+        if (!Array.isArray(data?.opportunities) || !Array.isArray(data?.editable_segments)) {
+          setControls(null);
+          setObservations(null);
+          setObservationsError(null);
+          return;
+        }
         setControls({ day, data });
         try {
           const state = await request<Observations>(OBSERVATIONS, { cache: 'no-store' });
@@ -415,6 +571,7 @@ export function AgendaControls({ day, timezone, onChange }: {
       ) : observations?.autonomous_life_enabled === false ? <p>自主生活当前未启用。</p> : null}
       {error ? <p role="alert">{error}</p> : null}
       <ReflectionControls timezone={timezone} />
+      <MotiveControls timezone={timezone} />
       <ObservationControls state={observations} loadError={observationsError} busy={busy}
         changed={() => bump(old => old + 1)} />
       {(['consider', 'unknown', 'sent', 'delivered', 'failed', 'closed'] as const).map((state) => {

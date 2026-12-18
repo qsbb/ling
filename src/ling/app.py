@@ -695,11 +695,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     # 只读生活时间轴（设计 §7）：双时区、计划/事实分层、未来意向与梦卡片。
     # 与 dashboard 一样**无条件注册**：它只读本项目自己的表，没有外部依赖。
     app.include_router(life_timeline_routes.router, prefix="/v1")
+    from ling.api.routes import agenda_original_expression as agenda_original_expression_routes
     from ling.api.routes import agenda_state as agenda_state_routes
     from ling.api.routes import life_calendar as life_calendar_routes
 
     app.include_router(life_calendar_routes.router, prefix="/v1")
     app.include_router(agenda_state_routes.router, prefix="/v1")
+    app.include_router(agenda_original_expression_routes.router, prefix="/v1")
     # W2 管理端点：已实现未测试；前端未开放入口，只供鉴权后的 API 使用
     app.include_router(manage.router, prefix="/v1")
     if settings.qq_enabled and should_start_external_connectors(settings):

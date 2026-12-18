@@ -162,6 +162,9 @@ class Settings:
     autonomous_life_enabled: bool = field(
         default_factory=lambda: _bool("LING_AUTONOMOUS_LIFE_ENABLED", False),
     )
+    life_motives_enabled: bool = field(
+        default_factory=lambda: _bool("LING_LIFE_MOTIVES_ENABLED", False),
+    )
 
     # 角色默认身份（单角色）
     actor_id: str = field(default_factory=lambda: os.environ.get("LING_ACTOR_ID", "actor_ling"))

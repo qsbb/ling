@@ -179,9 +179,17 @@ async def draft_bound_pending(
 
             persona = snapshot.persona.view
             if activity is not None and activity.decision_context is not None:
+                decision_persona = ""
+                if persona:
+                    decision_persona = (
+                        persona.public_profile_voice() if activity.context.get("topic_kind") in {
+                            "new_original_expression", "verified_public_result",
+                        }
+                        else persona.decision_context("private", purpose="proactive")
+                    )
                 decision = await decide_window_contact(
                     opportunity=opportunity, router=router, config=speech, activity=activity,
-                    persona=persona.decision_context("private", purpose="proactive") if persona else "",
+                    persona=decision_persona,
                 )
                 content = None
                 decline_reason = None

@@ -17,9 +17,6 @@ from ling.domains.activity.service import ActivityService, InvalidTransition
 from ling.domains.agenda.observation import FACT_INSTRUCTION, ObserveRequest
 from ling.domains.agenda.observation_sources import (
     autonomous_life_epoch,
-    observation_dependencies,
-    observation_dependencies_current,
-    read_observation,
 )
 from ling.domains.agenda.timeline import motivation_excerpts, resolve_plan_timezone
 from ling.domains.desktop import local_workshop
@@ -45,6 +42,8 @@ from ling.kernel import (
     activity_creative,
     activity_reading,
     activity_search,
+    life_association,
+    life_motives,
     solitude,
 )
 from ling.kernel import activity_continuity as continuity
@@ -72,6 +71,13 @@ MOTIVE = (
     "不需要调用工具、已有相同任务在进行或只想休息，选 rest。"
 )
 CHOOSE = "你在做自己的事。根据自己的目的、眼前的工具和上一步的真实结果选择下一步。资料是观察。"
+LIFE_ASSOCIATION_STOP = life_association.PROMPT + (
+    "此刻已经观察到停止点；可以 finish、stop 或 postpone，不把这些回想写成新任务或新事实。"
+)
+
+# These are descriptions for existing simulated body kinds, not new forced
+# reactions or text supplied by the mixed thought context.
+_LOCAL_BODY = {"drink": "喝水", "eat": "吃点东西", "rest": "小休", "sleep": "试着入睡"}
 
 
 def _life_persona(persona: PersonaView | None) -> dict:
@@ -142,7 +148,7 @@ def action_formats(actions: list[str]) -> str:
 async def _decision(
     settings: Settings, router: ModelRouter | None, prompt: str, data: dict, *,
     profile: str, action_tools=(), wire_rows=None, timeout: float = 20.0, speech_endpoint: str | None = None,
-    reflection_menu: solitude.Menu | None = None,
+    reflection_menu: solitude.Menu | None = None, recheck_authorization=None,
 ) -> dict:
     if router is None:
         return {}
@@ -178,17 +184,26 @@ async def _decision(
         and not data.get("续接活动") and allows_model_fallback(cfg, profile)
         and not (reflection_menu and reflection_menu.prior)
         and not data.get("自己的模拟身体")
-        and "这一刻的观察" not in data
+        and "这一刻的观察" not in data and "本次可回想" not in data
         and not data.get("长期方向") and not data.get("自己在做或做过的事")
     )
+    if recheck_authorization:
+        try:
+            await recheck_authorization()
+        except life_association.Withdrawn:
+            return {}
     if not definitions:
         if "工具" in data:
             end_actions = ["postpone", "finish", "stop"] if "上一步真实结果" in data else []
             prompt += action_formats([*data["工具"], *end_actions])
-        return await request_behavior(
-            router, cfg, profile=profile, prompt=prompt, observation=context,
-            timeout=timeout, allow_fallback=can_retry,
-        )
+        try:
+            return await request_behavior(
+                router, cfg, profile=profile, prompt=prompt, observation=context,
+                timeout=timeout, allow_fallback=can_retry,
+                **({"recheck_authorization": recheck_authorization} if recheck_authorization else {}),
+            )
+        except life_association.Withdrawn:
+            return {}
 
     prompt += " 只选一步。使用工具时只调用一个对应的原生工具，不要输出工具 JSON。"
     if "上一步真实结果" in data:
@@ -205,6 +220,7 @@ async def _decision(
                     profile=profile,
                     allow_fallback=can_retry,
                     **action_choice.options(definitions),
+                    **({"recheck_authorization": recheck_authorization} if recheck_authorization else {}),
                     messages=[
                         ChatMessageIn(role="system", content=prompt),
                         ChatMessageIn(role="user", content=json.dumps(context, ensure_ascii=False, separators=(",", ":"))),
@@ -255,7 +271,7 @@ async def _decision(
         if parsed["action"] not in {"finish", "stop", "postpone"}:
             return {}
         return parsed
-    except (ValueError, RecursionError, TimeoutError, ModelError):
+    except (ValueError, RecursionError, TimeoutError, ModelError, life_association.Withdrawn):
         return {}
 
 
@@ -309,6 +325,8 @@ async def consider(
     autonomous = settings.autonomous_life_enabled
     epoch = 0
     inputs: dict[str, str] = {}
+    restricted = False
+    motives = None
 
     async def still_open(db: AsyncSession, *, lock: bool = False) -> bool:
         if not autonomous:
@@ -316,9 +334,17 @@ async def consider(
         if await autonomous_life_epoch(db, settings.actor_id, lock=lock) != epoch:
             return False
         moment = now + timedelta(seconds=monotonic() - started)
-        return moment < segment.end_at and await observation_dependencies_current(
-            db, settings, inputs, now=moment,
-        ) is True
+        return (
+            moment < segment.end_at and await life_association.current(db, settings, inputs, now=moment, lock=lock)
+            and (motives is None or await life_motives.current(db, settings, motives, now=moment, lock=lock))
+        )
+
+    async def recheck() -> None:
+        async with session_scope() as session:
+            if not await still_open(session) or (
+                menu.prior and not await solitude.same_menu(session, settings, await solitude.config(session, settings), menu)
+            ):
+                raise life_association.Withdrawn
 
     async with session_scope() as session:
         if autonomous:
@@ -381,19 +407,29 @@ async def consider(
                 actor_id=settings.actor_id, mode="activity", now=now, timezone=timezone,
                 scope_start=now, scope_end=segment.end_at, target=title, budget=540, strict_time=True,
             )
-            observation = await read_observation(session, observation_request, settings)
+            association = await life_association.read(
+                session, settings, observation_request, option_key="activity:" + activity.id, exclude_activity=activity.id, cfg=cfg,
+            )
+            observation = association.observation
             if observation.required_omitted:
                 return
             clues["这一刻的观察"] = observation.model_facts()
-            inputs = observation_dependencies(observation, observation_request)
+            clues["本次可回想"] = association.material
+            restricted = bool(association.material)
+            inputs = association.refs
+            if life_motives.enabled(settings):
+                motives = await life_motives.read_motive_projection(session, settings, cfg=cfg, now=now)
+                if motives.facts:
+                    clues["最近仍在意、可以改口的几件事（不是事实）"] = motives.facts
+                    restricted = True
             if any(item.source == "presence" and item.fact.status == "known" for item in observation.facts):
                 clues.pop("当前状态")
         menu = await solitude.menu(session, settings, cfg, activity_id=activity.id, now=now)
         context = await _initiative_context(session, settings, cfg, work_revision, now) if enabled else None
-        can_read = (router is not None and reflection_generation == menu.generation
+        can_read = (not restricted and router is not None and reflection_generation == menu.generation
                     and await solitude.may_offer(session, settings, cfg, now)
                     and await solitude.valid_lease(session, menu))
-    motive = MOTIVE + (FACT_INSTRUCTION if autonomous else "")
+    motive = MOTIVE + (FACT_INSTRUCTION + life_association.PROMPT if autonomous else "")
     if can_read:
         motive += (
             "想独处时回顾自己的生活、作品或一个问题，选 reflect，可用 question 写下想弄清的事。"
@@ -415,15 +451,35 @@ async def consider(
         )
         if context and any(item["可继续"] for item in initiatives["自己在做或做过的事"]):
             motive += "也可选 resume_work，用 target 指定一件可继续的事的 id 优先做下一步，不必重复立项。"
-    motive += simulated_life.OPTIONS
+    if restricted:
+        motive = life_association.PROMPT + FACT_INSTRUCTION + (
+            '只返回 {"action":"rest"} 略过这次机会，不改变原安排。'
+        )
+        if enabled and context and any(item["可继续"] for item in initiatives["自己在做或做过的事"]):
+            motive += '也可返回 {"action":"resume_work","target":"已给出的可继续事项ID"}，不传新文字。'
+        motive += '想亲自试一次已有模拟动作，可用 {"action":"body","kind":"drink|eat|rest|sleep"}；休息可填 minutes。不要写其他文字。'
+        clues.pop("可用能力", None)
+    else:
+        motive += simulated_life.OPTIONS
     choice = await _decision(
         settings, router, motive, {"刚开始的时段": title, **clues},
         profile="life.action", timeout=MOTIVE_TIMEOUT_SECONDS, reflection_menu=menu,
+        **({"recheck_authorization": recheck} if autonomous else {}),
     )
     if autonomous:
         async with session_scope() as session:
             if not await still_open(session):
                 return
+    if restricted and (
+        choice.get("action") == "body" and isinstance(kind := choice.get("kind"), str)
+        and kind in _LOCAL_BODY and set(choice) <= {"action", "kind", "minutes"}
+    ):
+        choice = {**choice, "movement": _LOCAL_BODY[kind]}
+    elif restricted and not (
+        choice == {"action": "rest"}
+        or (choice.get("action") == "resume_work" and set(choice) == {"action", "target"})
+    ):
+        return
     if choice.get("action") == "body":
         await simulated_life.perform(settings, router, segment=segment.id, activity=source_activity_id,
                                      source=source_activity_id, now=now, choice=choice, cfg=cfg,
@@ -585,6 +641,33 @@ async def step(
 ) -> None:
     now = clock()
 
+    association = None
+    association_epoch = None
+    motive_view = None
+    previous_observation = None
+    restricted_actions = False
+
+    async def still_associated(session: AsyncSession, when: datetime, *, lock: bool = False) -> bool:
+        if association is None and motive_view is None:
+            return True
+        return (
+            await autonomous_life_epoch(session, settings.actor_id, lock=lock) == association_epoch
+            and (association is None or await life_association.current(
+                session, settings, association.refs, now=when, lock=lock,
+            ))
+            and (motive_view is None or await life_motives.current(session, settings, motive_view, now=when, lock=lock))
+        )
+
+    async def before_association_model() -> None:
+        async with session_scope() as session:
+            row = await load(session)
+            if (
+                row is None or row.checkpoint.get("observation") != previous_observation
+                or not await continuity.reread(session, settings, row, search_observation)
+                or not await still_associated(session, clock())
+            ):
+                raise life_association.Withdrawn
+
     async def load(session: AsyncSession, *, lock: bool = False):
         row = await session.get(ActivityRow, activity_id, with_for_update=lock)
         if (
@@ -714,11 +797,59 @@ async def step(
             if shares:
                 context["工具"].append("share_link")
                 context["可分享的公开来源"] = shares
+        # Reconsider only at an actual observed stopping point in an unbound
+        # private activity. Do not expose it to another audience or external tool.
+        if (settings.autonomous_life_enabled and row.visibility == "actor_private"
+                and not intent.subject_id and not intent.window_id and not write and not public
+                and (row.checkpoint.get("observation") or {}).get("tool") != "web.search"
+                and revision and context["上一步真实结果"] is not None):
+            association_epoch = await autonomous_life_epoch(session, settings.actor_id)
+            if association_epoch is None:
+                return
+            timezone, _ = await resolve_plan_timezone(session)
+            req = ObserveRequest(settings.actor_id, "activity", now, timezone,
+                                 now, now + timedelta(minutes=10), target=row.checkpoint["goal"],
+                                 budget=360, strict_time=True)
+            previous_observation = row.checkpoint.get("observation")
+            cfg = await solitude.config(session, settings)
+            candidate = await life_association.read(
+                session, settings, req, option_key="activity-stop:" + row.id, exclude_activity=row.id,
+                exclude_work=previous_observation.get("sha256") if previous_observation.get("tool") == "workshop" else None,
+                cfg=cfg,
+            )
+            if not candidate.observation.required_omitted and (
+                candidate.material
+                or any(item.fact.status == "known" and item.source != "presence" for item in candidate.observation.facts)
+            ):
+                association = candidate
+                context["这一刻的观察"] = candidate.observation.model_facts()
+                context["本次可回想"] = candidate.material
+            if life_motives.enabled(settings):
+                projection = await life_motives.read_motive_projection(
+                    session, settings, cfg=cfg, now=now,
+                )
+                if projection.facts:
+                    motive_view = projection
+                    context["最近仍在意、可以改口的几件事（不是事实）"] = motive_view.facts
+            restricted_actions = motive_view is not None or (association is not None and (
+                bool(association.material) or any(
+                    item.fact.is_private and not item.fact.volatile for item in association.observation.facts
+                )
+            ))
+            if restricted_actions:
+                # Opening/checking an already listed private original can't
+                # import free model prose into another artifact or audience.
+                context["工具"] = [name for name in context["工具"] if name in {"open_work", "check_python"}]
+    private_association = association is not None or motive_view is not None
     prompt = (
         CHOOSE + f" 现在是 {now.isoformat()}。"
         '得到所需结果后可返回 {"action":"finish"}，放弃用 {"action":"stop"}。'
         "延期用 action=postpone，not_before 填带时区的未来 ISO 时间。"
     )
+    if private_association:
+        prompt += LIFE_ASSOCIATION_STOP if restricted_actions else life_association.PROMPT
+        if restricted_actions and context["工具"]:
+            prompt += "也可用本次已列的只读本地动作，file 要完全等于一个已列作品标识。"
     if public or (row.checkpoint.get("observation") or {}).get("tool") == "web.search":
         prompt += activity_search.INSTRUCTIONS
     action_tools = []
@@ -733,11 +864,26 @@ async def step(
             action_tools=action_tools, wire_rows=wire,
         )
     else:
-        decision = await _decision(settings, router, prompt, context, profile="life.action")
+        decision = await _decision(
+            settings, router, prompt, context, profile="life.action",
+            **({"recheck_authorization": before_association_model} if private_association else {}),
+        )
+    if restricted_actions and not (
+        decision in ({"action": "finish"}, {"action": "stop"})
+        or (decision.get("action") == "postpone" and set(decision) == {"action", "not_before"})
+        or (
+            decision.get("action") in {"open_work", "check_python"}
+            and decision["action"] in context["工具"] and set(decision) == {"action", "file"}
+            and isinstance(decision["file"], str) and decision["file"] in context.get("自己的作品", ())
+        )
+    ):
+        return
     async with session_scope() as session:
         now = clock()
         row = await load(session, lock=True)
         if row is None or await pause_for_rest(session, row, now, generation) is None:
+            return
+        if not await still_associated(session, now):
             return
     execution = activity_search.execute(settings, router, row, revision, public, decision, clock)
     async with execution as public_result, session_scope() as session:
@@ -749,6 +895,8 @@ async def step(
         if row is None:
             return
         if public_result is None and await pause_for_rest(session, row, now, generation) is None:
+            return
+        if not await still_associated(session, now, lock=True):
             return
         svc = ActivityService(session, actor_id=settings.actor_id)
         if not await continuity.review(session, settings, row, search_observation, now):

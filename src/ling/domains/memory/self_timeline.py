@@ -227,7 +227,8 @@ class SelfTimelineService:
 
     async def library_records(
         self, *, allow_actor_private: bool, since: datetime | None = None,
-        experience_id: str | None = None, limit: int | None = None,
+        experience_id: str | None = None, experience_ids: frozenset[str] | None = None,
+        limit: int | None = None,
     ) -> list[tuple[SelfExperienceRow, ActivityRow]]:
         """Check activity evidence; a limited preview pages until it has enough visible rows."""
         if limit is not None and limit <= 0:
@@ -258,6 +259,10 @@ class SelfTimelineService:
             experience_filter.append(SelfExperienceRow.occurred_at >= since)
         if experience_id is not None:
             experience_filter.append(SelfExperienceRow.id == experience_id)
+        if experience_ids is not None:
+            if not experience_ids:
+                return []
+            experience_filter.append(SelfExperienceRow.id.in_(experience_ids))
         activity_filter = [
             ActivityRow.actor_id == self._actor_id,
             visible_activity,

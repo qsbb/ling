@@ -165,19 +165,41 @@ async def verified_draft(
 
 
 def source_types(sources: dict[str, str]) -> list[str]:
-    labels = {"observation": "观察", "gap": "独处时段", "work": "本人作品", "slot": "既有活动", "persona": "人设", "draft_receipt": "实际作品回执"}
+    labels = {"observation": "观察", "gap": "独处时段", "work": "本人作品", "slot": "既有活动",
+              "persona": "人设", "draft_receipt": "实际作品回执", "association": "可回看的经历",
+              "motive_access": "既有牵挂", "private_thought": "独处看法"}
     return sorted({labels[k.partition(":")[0]] for k in sources if k.partition(":")[0] in labels})
+
+
+def thought_digest(ident: str, kind: str, text: str) -> str:
+    return hashlib.sha256(json.dumps([ident, kind, text], ensure_ascii=False).encode()).hexdigest()
 
 
 async def available(
     db: AsyncSession, settings: Settings, sources: dict[str, str], *, lock: bool = False,
     now: datetime | None = None,
 ) -> bool | None:
-    observation_refs = {}
+    observation_refs: dict[str, str] = {}
+    association_refs: dict[str, str] = {}
+    motive_refs: dict[str, str] = {}
     for key, digest in sorted(sources.items()):
         kind, _, ident = key.partition(":")
         if kind == "observation":
             observation_refs[key] = digest
+            continue
+        if kind == "association":
+            association_refs[key] = digest
+            continue
+        if kind == "motive_access":
+            motive_refs[key] = digest
+            continue
+        if kind == "private_thought":
+            from ling.infra.solitude import SolitudeReflection
+
+            row = await db.get(SolitudeReflection, ident, populate_existing=True, with_for_update=lock)
+            if (not row or row.actor_id != settings.actor_id or not row.text
+                    or thought_digest(row.activity_id, row.kind, row.text) != digest):
+                return False
             continue
         if kind == "persona":
             revision = await db.scalar(select(Persona.revision).where(Persona.id == ident))
@@ -202,8 +224,19 @@ async def available(
             return False
         if not material or material.digest != digest:
             return False
+    at = now or utcnow()
+    if motive_refs:
+        from ling.kernel.life_motives import provenance_current
+
+        if not await provenance_current(db, settings, motive_refs, now=at, lock=lock):
+            return False
+    if association_refs:
+        from ling.kernel.life_association import current_extra
+
+        if (checked := await current_extra(db, settings, association_refs, now=at, lock=lock)) is not True:
+            return checked
     if observation_refs:
         from ling.domains.agenda.observation_sources import observation_dependencies_current
 
-        return await observation_dependencies_current(db, settings, observation_refs, now=now or utcnow())
+        return await observation_dependencies_current(db, settings, observation_refs, now=at)
     return True

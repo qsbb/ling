@@ -1,0 +1,138 @@
+"""Use the real gap, outbox, model packet, owner controls and locally verified action."""
+
+from __future__ import annotations
+
+import asyncio
+from dataclasses import replace
+from datetime import UTC, datetime, timedelta
+
+import pytest
+from sqlalchemy import func, select
+
+from ling import worker
+from ling.api.deps import get_settings_dep
+from ling.api.routes import activity_continuity
+from ling.infra.db import session_scope
+from ling.infra.models import ActivityRow, Message, SelfExperienceRow
+from ling.infra.motives import LifeMotive
+from ling.kernel import life_boundary
+from tests.integration.test_solitude import _desk
+from tests.integration.test_solitude import route as route  # noqa: F401
+
+pytestmark = pytest.mark.w0_web
+MOTIVES = "/v1/life/motives"
+FIRST = "想把阴雨里街道的声音留一句"
+SECOND = "想慢慢看清纸上不够明显的白点"
+
+
+@pytest.fixture
+async def motive_gap(logged_in, route, monkeypatch):
+    settings = replace(logged_in.settings, autonomous_life_enabled=True, life_motives_enabled=True)
+    route.now = datetime(2030, 5, 5, 5, tzinfo=UTC)
+    monkeypatch.setattr(worker, "get_settings", lambda: settings)
+    monkeypatch.setattr(activity_continuity, "utcnow", lambda: route.now + timedelta(seconds=30))
+    monkeypatch.setitem(logged_in.app.dependency_overrides, get_settings_dep, lambda: settings)
+
+    async def wake(answer, *, advance=True):
+        route.answers.append(answer)
+        await worker.handle_life_tick({})
+        await worker.handle_life_tick({})
+        claim = await worker.claim_next_outbox_event(only_topic=life_boundary.TOPIC)
+        assert claim and await worker._run_claim(claim)
+        assert not await worker.claim_next_outbox_event(only_topic=life_boundary.TOPIC)
+        if advance:
+            route.now += timedelta(days=1)
+        return route.entries[-1]
+
+    return wake
+
+
+async def _visible(env):
+    response = await env.client.get(MOTIVES)
+    assert response.status_code == 200, response.text
+    assert response.json()["enabled"]
+    return {row["text"]: row for row in response.json()["items"]}
+
+
+async def test_separate_motives_real_choice_and_private_writing(logged_in, motive_gap, route):
+    _desk(logged_in)
+    async with session_scope() as db:
+        initial_messages = await db.scalar(select(func.count(Message.id)))
+    await motive_gap({"decision": "remember_motive", "note": FIRST, "tension": "也不想打断阅读", "basis": []})
+    a = (await _visible(logged_in))[FIRST]
+    wire = await motive_gap({"decision": "remember_motive", "note": SECOND, "basis": ["m1"]})
+    assert FIRST in wire
+    rows = await _visible(logged_in)
+    b = rows[SECOND]
+    assert rows[FIRST]["id"] != b["id"] and rows[FIRST]["revision"] == a["revision"]
+    # Most recently created is first in this actual packet; older is the other alias.
+    wire = await motive_gap({"decision": "shelve_motive", "ref": "m2", "basis": ["m2"]})
+    assert FIRST in wire and SECOND in wire
+    rows = await _visible(logged_in)
+    assert rows[FIRST]["state"] == "shelved" and rows[SECOND]["revision"] == b["revision"]
+    assert rows[FIRST]["revision"] == a["revision"] + 1
+    # Future eligible gap reconsiders the shelved motive. Storage and a receipt,
+    # not model text, certify whether writing happened.
+    wire = await motive_gap({"decision": "write_motive", "ref": "mw1", "basis": ["m1"]})
+    assert FIRST in wire
+    async with session_scope() as db:
+        writing = await db.scalar(select(ActivityRow))
+        assert writing is not None and (writing.state, writing.origin) == ("completed", "tool_receipt")
+        assert "sha256" in writing.checkpoint["solitude_draft"]
+        assert await db.scalar(select(func.count(SelfExperienceRow.id))) == 1
+    wire = await motive_gap({"decision": "satisfy_motive", "ref": "m1", "basis": ["m1"]})
+    assert "已保存并逐字核对一份自己的私稿" in wire
+    assert set(await _visible(logged_in)) == {SECOND}
+    async with session_scope() as db:
+        first = await db.get_one(LifeMotive, a["id"])
+        assert first.state == "satisfied" and first.text is None
+        assert await db.scalar(select(func.count(ActivityRow.id))) == 1
+        assert await db.scalar(select(func.count(Message.id))) == initial_messages
+    assert route.calls == ["reflection"] * 5
+
+
+async def test_two_owner_edits_one_cas_and_mixed_derivative_withdrawal(logged_in, motive_gap, route):
+    await motive_gap({"decision": "remember_motive", "note": FIRST, "basis": []})
+    a = (await _visible(logged_in))[FIRST]
+    await motive_gap({"decision": "remember_motive", "note": SECOND, "basis": []})
+    assert set(await _visible(logged_in)) == {FIRST, SECOND}
+    a_path = f"{MOTIVES}/{a['id']}"
+    requests = await asyncio.gather(*[
+        logged_in.client.put(a_path, json={"expected_revision": a["revision"], "text": text})
+        for text in ["我只想听。", "我想回家写。"]
+    ])
+    assert sorted(result.status_code for result in requests) == [200, 409]
+    winner = next(result.json() for result in requests if result.status_code == 200)
+    current = await _visible(logged_in)
+    assert list(current) == [winner["text"]]
+    # The model did not list A as basis when writing B, but A was actually shown.
+    # B must not leak the earlier words through a mixed derivative.
+    async with session_scope() as db:
+        second = await db.scalar(select(LifeMotive).where(LifeMotive.text == SECOND))
+        assert second is not None and second.revision == 1
+    # Owner writes are timestamped +30 seconds; next model opens after that write.
+    route.now += timedelta(minutes=1)
+    route.before_reply = lambda _: _delete_during_model(logged_in, a_path, winner["revision"])
+    wire = await motive_gap({"decision": "revise_motive", "ref": "m1", "note": "不允许迟到内容覆盖", "basis": ["m1"]})
+    assert winner["text"] in wire and SECOND not in wire
+    assert await _visible(logged_in) == {}
+    async with session_scope() as db:
+        first = await db.get_one(LifeMotive, a["id"])
+        assert first.state == "erased" and first.text is None and first.revision == winner["revision"] + 1
+
+
+async def _delete_during_model(env, path, version):
+    response = await env.client.delete(path, params={"expected_revision": version})
+    assert response.status_code == 204, response.text
+
+
+async def test_existing_memory_archive_erases_expired_motive_body(logged_in, motive_gap, route, monkeypatch):
+    await motive_gap({"decision": "remember_motive", "note": FIRST, "basis": []})
+    item = (await _visible(logged_in))[FIRST]
+    route.now += timedelta(days=3651)
+    assert await _visible(logged_in) == {}
+    monkeypatch.setattr(worker, "get_settings", lambda: logged_in.settings)  # both new decisions disabled
+    await worker.handle_memory_archive({})
+    async with session_scope() as db:
+        row = await db.get_one(LifeMotive, item["id"])
+        assert row.state == "erased" and row.text is None and not row.sources and row.privacy_revision == 2

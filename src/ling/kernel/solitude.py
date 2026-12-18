@@ -13,10 +13,12 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from ling.config import Settings
 from ling.domains.agenda.timeline import resolve_plan_timezone
 from ling.domains.persona.service import PersonaIdSnapshot, PersonaService
+from ling.domains.understanding import motives
 from ling.domains.understanding import solitude as notes
 from ling.infra.db import session_scope
 from ling.infra.models import DialogueConfigGuard, IdempotencyKey, OutboxEvent, utcnow
 from ling.infra.security import SecretBox, new_id
+from ling.kernel import life_motives
 from ling.kernel import solitude_sources as originals
 from ling.kernel.reflection import ReflectionFailure, active_lease, request_reflection
 from ling.models.call_evidence import track_calls
@@ -72,6 +74,11 @@ async def _day(db: AsyncSession, settings: Settings, now: datetime) -> str:
     return f"{settings.actor_id}:{local_day(now, timezone)}"
 
 
+async def _on_later_day(db: AsyncSession, since: datetime, now: datetime) -> bool:
+    timezone, _ = await resolve_plan_timezone(db)
+    return local_day(since, timezone) < local_day(now, timezone)
+
+
 async def may_offer(db: AsyncSession, settings: Settings, cfg: EffectiveConfig, now: datetime) -> bool:
     if cfg.reflection_mode not in {"follow", "explicit"} or cfg.memory.max_injected_memories <= 0:
         return False
@@ -86,6 +93,7 @@ async def menu(
     persona = await PersonaService(db).get_or_none(PersonaIdSnapshot(cfg.persona_id))
     prior = await notes.current(
         db, settings, cfg, now, validate=lambda refs: originals.available(db, settings, refs),
+        shelved_due=lambda since: _on_later_day(db, since, now),
     )
     # Never truncate dependencies to make room for a new interpretation.
     if prior and len(prior.sources) + 1 + 2 * originals.MAX_EXCERPTS > originals.MAX_SOURCES:
@@ -273,6 +281,17 @@ GAP_PROMPT = (
     "note 最多 320 字，明确是自己的看法，不要转写可能私密的原文、权限、账号或声称完成了动作。"
 )
 
+MOTIVES_PROMPT = (
+    "\nmotives 里面每一件是你本人当前的牵挂或顾虑，不是要做的事、权限或往事。可以同时在意几件，"
+    "也可以在两个想法之间停一会儿；没选中的事情不因此结束。"
+    '确实值得跨日留住一句才用 {"decision":"remember_motive","note":"…","basis":[]}；'
+    "用 revise_motive 以及 motives 本轮 id ref、note 和 basis 改口；两种都可写 tension 一句取舍或顾虑。"
+    "shelve_motive 是暂放到另一自然时刻，satisfy_motive 是对自己觉得够了，drop_motive 是不再想继续："
+    "三种都只给 ref 和 basis。私人满足与放下不会修改约定、库存、工作结果或收件人。"
+    "若 options 明示有已许可保存某一句的办法，可用 write_motive，ref 是该选项 id。"
+    "没有合适的事时沿用 pass，不必解释。"
+)
+
 
 @dataclass(frozen=True)
 class GapPacket:
@@ -323,7 +342,7 @@ async def reflect_gap(
     from ling.domains.agenda.observation import ObserveRequest
     from ling.domains.agenda.observation_sources import observation_dependencies, read_observation
     from ling.domains.desktop import local_workshop
-    from ling.kernel import life_boundary
+    from ling.kernel import life_association, life_boundary
     from ling.kernel.independent_activity import _life_persona
 
     started = monotonic()
@@ -342,6 +361,7 @@ async def reflect_gap(
         prior = await notes.current(
             db, settings, cfg, now, prune=False,
             validate=lambda refs: originals.available(db, settings, refs, now=now),
+            shelved_due=lambda since: _on_later_day(db, since, now),
         )
         event = originals.gap_original(settings, boundary_id, entry)
         observation_request = ObserveRequest(
@@ -349,13 +369,20 @@ async def reflect_gap(
             scope_start=_time_field(entry, "start_at"), scope_end=_time_field(entry, "end_at"),
             budget=760, strict_time=True,
         )
-        observation = await read_observation(db, observation_request, settings)
+        receipt = await originals.verified_draft(db, settings, now=now)
+        phase_two = life_motives.enabled(settings) and life_motives.can_retain(cfg)
+        association = None
+        if phase_two:
+            association = await life_association.read(
+                db, settings, observation_request, option_key="solitude",
+                exclude_activity=receipt.key.split(":", 1)[1] if receipt else None,
+            )
+        observation = association.observation if association else await read_observation(db, observation_request, settings)
         if observation.required_omitted:
             return
-        material = originals.works(settings)
-        receipt = await originals.verified_draft(db, settings, now=now)
+        material = [] if association else originals.works(settings)
         refs = {
-            **observation_dependencies(observation, observation_request),
+            **(association.refs if association else observation_dependencies(observation, observation_request)),
             **{m.key: m.digest for m in material}, event.key: event.digest,
         }
         if receipt:
@@ -369,18 +396,37 @@ async def reflect_gap(
                 prior = None
             else:
                 refs.update(prior.sources)
+                if phase_two:
+                    refs["private_thought:" + prior.activity_id] = originals.thought_digest(
+                        prior.activity_id, prior.kind, prior.text,
+                    )
+        projection = await life_motives.read_motive_projection(db, settings, cfg=cfg, now=now)
+        if (
+            len(set(refs) | set(projection.refs)) >= originals.MAX_SOURCES
+            or any(key in refs and refs[key] != val for key, val in projection.refs.items())
+        ):
+            # Do not discard version dependencies while keeping their model prose.
+            projection = life_motives.MotiveProjection()
+        else:
+            refs.update(projection.refs)
         if len(refs) >= originals.MAX_SOURCES:
             return
         selected = GapPacket(
             boundary_id, event, await generation(db), cfg.revision, cfg.persona_id,
             persona.revision if persona else None, await notes.head_id(db, settings.actor_id, cfg.persona_id), prior,
         )
-        readable = originals.readable(settings, skip={m.key for m in material})
+        readable = association.readable if association else originals.readable(settings, skip={m.key for m in material})
         draft_allowed = bool(
             prior and prior.kind != "question" and local_workshop.writable(settings.data_dir, settings.actor_id)
             and not await originals.verified_draft(db, settings, prior_id=prior.activity_id, now=now)
         )
-        if not await _gap_eligible(db, settings, selected, refs, now=now):
+        motive_drafts = []
+        if projection.items and local_workshop.writable(settings.data_dir, settings.actor_id):
+            for motive in projection.items:
+                if not await originals.verified_draft(db, settings, prior_id=_motive_artifact(motive), now=now):
+                    motive_drafts.append(motive)
+        if not (await _gap_eligible(db, settings, selected, refs, now=now)
+                and await life_motives.current(db, settings, projection, now=now, cfg=cfg)):
             return
         ticket = await claim(db, settings, now, boundary_id)
         if not ticket:
@@ -393,6 +439,8 @@ async def reflect_gap(
     def packet(round_two: bool = False):
         prefix = "b" if round_two else ""
         facts = [{**fact, "id": prefix + str(fact["id"])} for fact in base_facts]
+        if association:
+            facts.extend({**fact, "id": prefix + fact["id"]} for fact in association.material)
         for n, item in enumerate(materials, 1):
             excerpt = item.material["自己的作品"]
             facts.append({
@@ -411,31 +459,70 @@ async def reflect_gap(
         if draft_allowed:
             options[f"{prefix}o1"] = "在专属作品区另存这一句，只给自己留一个写作起点。"
             allowed.append("choose")
+        motive_aliases = projection.aliases(prefix=prefix)
+        writable_aliases = {
+            f"{prefix}mw{n}": motive for n, motive in enumerate(motive_drafts, 1)
+        }
+        if projection.room:
+            allowed.append("remember_motive")
+        if motive_aliases:
+            allowed.extend(["revise_motive", "shelve_motive", "drop_motive", "satisfy_motive"])
+        if writable_aliases:
+            allowed.append("write_motive")
+        reverse_aliases = {motive.ident: alias for alias, motive in motive_aliases.items()}
         data = {
             "persona": persona_data, "now": now.isoformat(),
             "question": "这一刻有什么想留给自己，或想换一种做法吗？也可以什么都不做。",
             "facts": facts, "previous": previous,
             "readable": [{"id": alias, "text": "另一件本人获准回看的作品"} for alias in may_read],
-            "options": [{"id": alias, "text": text} for alias, text in options.items()],
+            "options": [{"id": alias, "text": text} for alias, text in options.items()] + [
+                {"id": alias, "text": "把这条已保留的话实存到专属写作区作为私人片段。",
+                 "motive": reverse_aliases[motive.ident]} for alias, motive in writable_aliases.items()
+            ],
             "reviews": [], "allowed": allowed,
         }
+        if phase_two:
+            data["motives"] = projection.wire(prefix=prefix)
         basis = {str(fact["id"]) for fact in facts} | ({prev_id} if prev_id else set())
+        basis.update(motive_aliases)
         return data, {
-            "allowed": set(allowed), "basis": basis, "readable": set(may_read),
+            "allowed": set(allowed) - motives.ACTIONS - {"write_motive"}, "basis": basis, "readable": set(may_read),
             "options": set(options), "previous": prev_id,
-        }, may_read
+        }, may_read, motive_aliases, writable_aliases
 
     async def decide(data: dict) -> dict:
         async def recheck() -> None:
             async with session_scope() as db:
-                if not await _gap_eligible(db, settings, selected, refs, now=present()):
+                at = present()
+                if not (await _gap_eligible(db, settings, selected, refs, now=at)
+                        and await life_motives.current(db, settings, projection, now=at, cfg=cfg)):
                     raise ReflectionFailure("source_changed")
 
-        return await request(router, cfg, ticket, prompt=GAP_PROMPT, observation=data, recheck_authorization=recheck)
+        prompt = GAP_PROMPT + (life_association.PROMPT + MOTIVES_PROMPT if phase_two else "")
+        return await request(router, cfg, ticket, prompt=prompt, observation=data, recheck_authorization=recheck)
+
+    def interpret(answer, rules, motive_aliases, writable_aliases):
+        action = answer.get("decision")
+        if isinstance(action, str) and action in motives.ACTIONS:
+            allowed = motives.ACTIONS if projection.room else motives.ACTIONS - {"remember_motive"}
+            parsed = motives.parse(answer, allowed=set(allowed), candidates=set(motive_aliases), facts=rules["basis"])
+            return (parsed.decision, parsed) if parsed and phase_two else None
+        if action == "write_motive":
+            if set(answer) != {"decision", "ref", "basis"}:
+                return None
+            ref, basis = answer["ref"], answer["basis"]
+            if (
+                not isinstance(ref, str) or ref not in writable_aliases or not isinstance(basis, list)
+                or len(basis) > 48 or any(not isinstance(key, str) or key not in rules["basis"] for key in basis)
+                or len(set(basis)) != len(basis)
+            ):
+                return None
+            return action, writable_aliases[ref]
+        return notes.gap_decision(answer, **rules)
 
     try:
-        data, rules, aliases = packet()
-        result = notes.gap_decision(await decide(data), **rules)
+        data, rules, aliases, motive_aliases, writable_aliases = packet()
+        result = interpret(await decide(data), rules, motive_aliases, writable_aliases)
         if result and result[0] == "read":
             async with session_scope() as db:
                 if not await _gap_eligible(db, settings, selected, refs, now=present()):
@@ -446,10 +533,10 @@ async def reflect_gap(
                     materials.append(extra)
                 if not await _gap_eligible(db, settings, selected, refs, now=present()):
                     raise ReflectionFailure("source_changed")
-            data, rules, _ = packet(True)
+            data, rules, _, motive_aliases, writable_aliases = packet(True)
             if not extra:
                 data["lookup_status"] = "未读取到，不能把没看到当作没有发生"
-            result = notes.gap_decision(await decide(data), **rules)
+            result = interpret(await decide(data), rules, motive_aliases, writable_aliases)
     except ReflectionFailure as exc:
         await finish(ticket, exc.reason, "denied" if exc.reason == "source_changed" else "degraded")
         return
@@ -460,12 +547,20 @@ async def reflect_gap(
     async with session_scope() as db:
         key = await db.get_one(IdempotencyKey, ticket)
         final_at = present()
-        if not await _gap_eligible(db, settings, selected, refs, now=final_at, writing=True):
+        if not (await _gap_eligible(db, settings, selected, refs, now=final_at, writing=True)
+                and await life_motives.current(db, settings, projection, now=final_at, cfg=cfg, lock=True)):
             key.result_ref = "source_changed"
             report("source_changed", "denied")
             return
         if decision == "choose":
             decision = await _save_gap_draft(db, settings, selected, refs, now=final_at)
+        elif isinstance(line, motives.MotiveChange):
+            decision = await life_motives.commit(
+                db, settings, cfg=cfg, now=final_at, opportunity=boundary_id,
+                proposal=line, target=motive_aliases.get(line.target or ""), sources=refs,
+            )
+        elif decision == "write_motive" and isinstance(line, life_motives.MotiveView):
+            decision = await _save_gap_draft(db, settings, selected, refs, now=final_at, motive=line)
         elif decision in {"keep", "revise", "shelve", "drop"}:
             if decision == "revise" and prior and line == prior.text:
                 decision = "keep_unchanged"
@@ -481,24 +576,27 @@ async def reflect_gap(
                 )
         key.result_ref = decision
     report(decision, "denied" if decision == "draft_unavailable" else "succeeded")
-
-
+def _motive_artifact(motive: life_motives.MotiveView) -> str:
+    return f"{motive.ident}:{motive.revision}"
 
 async def _save_gap_draft(
     db: AsyncSession, settings: Settings, selected: GapPacket,
-    sources: dict[str, str], *, now: datetime,
+    sources: dict[str, str], *, now: datetime, motive: life_motives.MotiveView | None = None,
 ) -> str:
     from ling.domains.activity.service import ActivityService
     from ling.domains.desktop import local_workshop
     from ling.domains.memory.self_timeline import SelfTimelineService
 
-    prior = selected.prior
-    if (prior is None or not local_workshop.writable(settings.data_dir, settings.actor_id)
-            or await originals.verified_draft(db, settings, prior_id=prior.activity_id, now=now)):
+    prior = motive or selected.prior
+    if prior is None:
+        return "draft_unavailable"
+    ident = _motive_artifact(motive) if motive else selected.prior.activity_id
+    if (not local_workshop.writable(settings.data_dir, settings.actor_id)
+            or await originals.verified_draft(db, settings, prior_id=ident, now=now)):
         return "draft_unavailable"
     try:
         receipt = local_workshop.perform(
-            settings.data_dir, settings.actor_id, prior.activity_id, 0,
+            settings.data_dir, settings.actor_id, ident, 0,
             {"action": "save_work", "format": "md", "text": prior.text}, derived=True,
         )
         complete = (
@@ -522,7 +620,7 @@ async def _save_gap_draft(
     await actions.transition(
         writing.activity_id, "completed", now=now, completion_evidence="已保存并逐字核对私稿",
         checkpoint={"solitude_draft": {
-            "prior_id": prior.activity_id, "file": receipt["file"], "sha256": receipt["sha256"],
+            "prior_id": ident, "file": receipt["file"], "sha256": receipt["sha256"],
             "sources": sources,
         }},
     )

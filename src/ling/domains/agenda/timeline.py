@@ -1261,12 +1261,15 @@ def _observation_proposal(
             if planning.strict_contact:
                 alias, topic = item.get("need"), item.get("about")
                 if (
-                    not isinstance(alias, str) or alias not in refs
-                    or not (need := contact_need_ref(planning, alias))
-                    or not isinstance(topic, str) or topic not in planning.topics
+                    not isinstance(topic, str) or topic not in planning.topics
                     or planning.scoped_topics.get(topic) != who
                 ):
-                    raise OutlineValidationError(["需要本轮已知需求及仅该收件人可说的独立话题"])
+                    raise OutlineValidationError(["需要仅该收件人可说的独立话题"])
+                if (
+                    not isinstance(alias, str) or alias not in refs
+                    or not (need := contact_need_ref(planning, alias))
+                ):
+                    raise OutlineValidationError(["需要本轮已知的独立需求"])
                 if "for" in item:
                     cited = item["for"]
                     intention = next((candidate for candidate in (future_intents or FutureIntentZone()).items
@@ -2978,9 +2981,10 @@ def _observation_contact_help(planning: PlanningContext) -> str:
     if planning.strict_contact:
         return (
             "consider_contact 带 to、window、because、reconsider_if、based_on、need 和 about。"
-            "need 必须是真正相关的已知 facts 代号，同时列在 based_on。"
-            "about 必须是 topics 中明确归给 to 的独立话题，缺一就不考虑联系。"
-            "如为某个已列远期意向，可用 for 引用它。窗口不占时间，不要写消息正文。"
+            "about 必须是 topics 中明确归给 to 的独立话题。"
+            "普通话题还需 need（真正相关的已知 facts 代号，写入 based_on），可 for 引用已列远期意向。"
+            "可分享的新原表达、公开成果由独立路径另行判断，不要在大纲猜测或转交它们。"
+            "窗口不占时间，不要写消息正文。"
         )
     return (
         "consider_contact 带 to、window、because、reconsider_if 及 based_on；"

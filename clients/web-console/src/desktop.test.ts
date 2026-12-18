@@ -287,20 +287,16 @@ describe('授权', () => {
 
   it('窗口校验：结束早于开始、已经过去、时间缺失各有不同的说法', () => {
     const now = Date.parse('2026-11-24T02:00:00Z');
-    expect(checkGrantWindow('2026-11-24T03:00', '2026-11-24T02:30', now)).toMatchObject({
+    // datetime-local is a local wall clock. Build inputs around the same instant in every TZ.
+    const localAt = (minutes: number) => isoToLocalInput(new Date(now + minutes * 60_000).toISOString());
+    expect(checkGrantWindow(localAt(60), localAt(30), now)).toMatchObject({
       ok: false, message: expect.stringContaining('晚于'),
     });
-    expect(checkGrantWindow('2026-11-24T00:00', '2026-11-24T01:00', now)).toMatchObject({
+    expect(checkGrantWindow(localAt(-120), localAt(-60), now)).toMatchObject({
       ok: false, message: expect.stringContaining('已经过去'),
     });
-    expect(checkGrantWindow('', '2026-11-24T05:00', now)).toMatchObject({ ok: false });
-    // 通道串是**本地墙钟**：拿本地串跟 UTC 的 now 比，结果取决于机器时区。
-    // 所以这一条用本地时间构造"未来 1 小时"，才在不同时区的机器上都成立。
-    const future = new Date(now + 3_600_000);
-    const later = new Date(now + 7_200_000);
-    expect(
-      checkGrantWindow(isoToLocalInput(future.toISOString()), isoToLocalInput(later.toISOString()), now),
-    ).toEqual({ ok: true });
+    expect(checkGrantWindow('', localAt(180), now)).toMatchObject({ ok: false });
+    expect(checkGrantWindow(localAt(60), localAt(120), now)).toEqual({ ok: true });
   });
 
   it('本地时间 ↔ 带时区 ISO 往返保持同一时刻', () => {
@@ -315,8 +311,12 @@ describe('授权', () => {
   });
 
   it('时段显示当天时不重复日期', () => {
-    const same = formatRange('2026-11-24T01:00:00Z', '2026-11-24T02:00:00Z');
+    const local = (day: number, hour: number) => new Date(2026, 10, day, hour).toISOString();
+    const same = formatRange(local(24, 1), local(24, 2));
     expect(same.match(/11 月 24 日/g) ?? []).toHaveLength(1);
+    const across = formatRange(local(24, 23), local(25, 1));
+    expect(across).toContain('11 月 24 日');
+    expect(across).toContain('11 月 25 日');
   });
 });
 

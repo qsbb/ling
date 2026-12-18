@@ -3062,11 +3062,14 @@ async def handle_scheduled_contact(payload: dict) -> None:
     """Minute slots can end before the next two independent five-minute sweeps."""
     from ling.domains.proactive.sources import REASON_SCHEDULE_CONTACT
     from ling.infra.models import ProactiveOpportunity
+    from ling.kernel.scheduled_contact import collect_independent_contact_opportunities
 
     now = utcnow()
+    settings = get_settings()
     async with session_scope() as session:
+        await collect_independent_contact_opportunities(session, settings=settings, now=now)
         due = await session.scalar(select(ProactiveOpportunity.id).where(
-            ProactiveOpportunity.actor_id == get_settings().actor_id,
+            ProactiveOpportunity.actor_id == settings.actor_id,
             ProactiveOpportunity.reason_code == REASON_SCHEDULE_CONTACT,
             ProactiveOpportunity.state.in_(("candidate", "bound_candidate")),
             ProactiveOpportunity.not_before <= now,
@@ -5707,7 +5710,14 @@ async def handle_memory_archive(payload: dict) -> None:
         archived_rows = await service.archive_expired()
         archived_episodes = await service.archive_episodes(older_than_days=episode_days)
         from ling.domains.memory.gist_store import expire_projections
+        from ling.domains.understanding.motives import expire
 
+        # Disabling new decisions is not a reason to retain old private bodies past their limit.
+        now = utcnow()
+        await expire(
+            session, actor=settings.actor_id, now=now,
+            before=now - timedelta(days=service.policy.max_retention_days),
+        )
         await expire_projections(session, policy=service.policy)
         # 压缩级联：同槽位的多条低价值记忆并成一条高层摘要。
         # 参照实现把它放在"睡眠维护"里——不压缩的话，用几个月后

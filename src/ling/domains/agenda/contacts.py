@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, Protocol
 from sqlalchemy import select
 
 from ling.domains.agenda.observation import Observation, ObservedFact
+from ling.domains.agenda.original_expression import opportunity_source, public_result_need
 from ling.infra.models import ProactiveDraftBinding, ProactiveOpportunity
 from ling.ports.agenda import REASON_SCHEDULE_CONTACT
 
@@ -126,12 +127,12 @@ class PlanningContext:
             or ("about" in item and (not isinstance(item["about"], str) or item["about"] not in self.topics))
         ):
             raise ValueError("私聊仅用本次 people、cues 和 topics，单列为 social 段")
-        if self.strict_contact and (
-            not need_ref or need_ref not in {
-                contact_need_ref(self, alias) for alias in self.fact_aliases
-            } or self.scoped_topics.get(item.get("about", "")) != item["to"]
-        ):
-            raise ValueError("联系需要已知需求和仅此收件人可说的独立依据")
+        if self.strict_contact:
+            about = item.get("about", "")
+            if self.scoped_topics.get(about) != item["to"]:
+                raise ValueError("联系需要仅此收件人可说的独立依据")
+            if not need_ref or need_ref not in {contact_need_ref(self, alias) for alias in self.fact_aliases}:
+                raise ValueError("联系需要本轮已知的独立需求")
         if not self.strict_contact and (need_ref is not None or purpose_ref is not None):
             raise ValueError("旧联系不接受新版请求引用")
         topic = self.topics[item["about"]][0] if "about" in item else None
@@ -201,6 +202,18 @@ async def edit_planned_window(
         or (expected_window is not None and (row.not_before, row.expires_at) != expected_window)
     ):
         return False
+    if start is not None and (reference := opportunity_source(row)):
+        if public_result_need(reference):
+            return False
+        from ling.domains.agenda.original_expression import authorized_originals
+
+        if not await authorized_originals(
+            db, actor_id=actor_id, window_id=row.target_window_id or "", subject_id=row.subject_id,
+            consent_revision=row.source_consent_revision or 0,
+            target_fingerprint=row.source_target_fingerprint or "", now=now, reference=reference,
+            window_start=start, window_end=end, exact_interval=True, lock=True,
+        ):
+            return False
     binding = await db.get(ProactiveDraftBinding, row.id, populate_existing=True)
     if binding is not None:
         if binding.state != "ready":

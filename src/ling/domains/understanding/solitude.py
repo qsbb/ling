@@ -10,10 +10,8 @@ from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ling.config import Settings
-from ling.domains.agenda.timeline import resolve_plan_timezone
 from ling.infra.security import new_id
 from ling.infra.solitude import SolitudeReflection
-from ling.models.quota import local_day
 from ling.ports.config import EffectiveConfig
 
 
@@ -56,16 +54,17 @@ async def current(
     db: AsyncSession, settings: Settings, cfg: EffectiveConfig, now: datetime,
     *, validate: Callable[[dict[str, str]], Awaitable[bool | None]], prune: bool = True,
     include_shelved: bool = False,
+    shelved_due: Callable[[datetime], Awaitable[bool]] | None = None,
 ) -> Thought | None:
     if cfg.memory.max_injected_memories <= 0:
         return None
     latest = await db.scalar(_latest(settings.actor_id, cfg.persona_id))
     if not latest or not latest.text or latest.created_at > now:
         return None
-    if latest.kind == "shelved" and not include_shelved:
-        timezone, _ = await resolve_plan_timezone(db)
-        if local_day(latest.created_at, timezone) >= local_day(now, timezone):
-            return None
+    if latest.kind == "shelved" and not (
+        include_shelved or (shelved_due is not None and await shelved_due(latest.created_at))
+    ):
+        return None
     expired = latest.created_at < now - timedelta(days=cfg.memory.max_retention_days)
     allowed = await validate(latest.sources) if latest.sources and not expired else False
     if not allowed:
@@ -174,4 +173,11 @@ async def correct(
     stamp = max(now, prior.updated_at + timedelta(microseconds=1))
     remember(db, settings=settings, cfg=cfg, now=stamp, source_activity_id=ident,
              prior=prior, sources=prior.sources, kind="reflection", text=text.strip())
+    if settings.life_motives_enabled:
+        # An explicit owner correction revokes derivative reads of the old words.
+        await db.execute(update(SolitudeReflection).where(
+            SolitudeReflection.activity_id == prior.activity_id,
+            SolitudeReflection.actor_id == settings.actor_id,
+            SolitudeReflection.persona_id == cfg.persona_id,
+        ).values(text=None, sources={}))
     return Thought(ident, "reflection", text.strip(), prior.sources, stamp)

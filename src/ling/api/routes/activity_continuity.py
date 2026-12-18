@@ -1,23 +1,25 @@
 """Schedule work and promises independently without creating a new executor."""
 
-from typing import Self
+from datetime import timedelta
+from typing import Annotated, Self
 
-from fastapi import APIRouter, Request, Response
+from fastapi import APIRouter, Query, Request, Response
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, StrictBool, model_validator
 from sqlalchemy import select
 
 from ling.api.deps import DbSession, SettingsDep
 from ling.api.errors import LingError, not_found
-from ling.api.guards import OwnerAuth, OwnerWrite
+from ling.api.guards import OwnerAuth, OwnerWrite, OwnerWriteAction
 from ling.contracts.v1 import ErrorCode
 from ling.domains.activity.service import InvalidTransition
 from ling.domains.desktop import service as desktop
+from ling.domains.understanding import motives
 from ling.domains.understanding import solitude as thoughts
 from ling.infra.models import ActivityCompletionNotice as Notice
 from ling.infra.models import utcnow
 from ling.kernel import activity_continuity as continuity
 from ling.kernel import activity_device_review as device_review
-from ling.kernel import solitude, solitude_sources
+from ling.kernel import life_motives, solitude, solitude_sources
 from ling.settings.window_policy import lock_dialogue_config
 
 router = APIRouter(tags=["activity"])
@@ -97,6 +99,107 @@ async def edit_thought(
         raise LingError(ErrorCode.conflict, "想法已更新、不再可见或文字无效。", status_code=409)
     return EditedThought(activity_id=note.activity_id, kind=note.kind, text=note.text, updated_at=note.updated_at,
                          source_types=solitude_sources.source_types(note.sources))
+
+
+class LifeMotiveView(BaseModel):
+    id: str
+    revision: int
+    state: str
+    text: str
+    tension: str | None
+    updated_at: AwareDatetime
+    source_types: list[str]
+
+
+class LifeMotivesView(BaseModel):
+    enabled: bool
+    items: list[LifeMotiveView]
+
+
+class MotiveCorrection(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    expected_revision: int = Field(ge=1, strict=True)
+    text: str = Field(min_length=1, max_length=motives.NOTE_CHARS)
+    tension: str | None = Field(default=None, min_length=1, max_length=motives.TENSION_CHARS)
+
+
+def _motive_view(row) -> LifeMotiveView:
+    return LifeMotiveView(
+        id=row.id, revision=row.revision, state=row.state, text=row.text,
+        tension=row.tension, updated_at=row.updated_at, source_types=solitude_sources.source_types(row.sources),
+    )
+
+
+@router.get("/life/motives")
+async def list_motives(
+    auth: OwnerAuth, session: DbSession, settings: SettingsDep, response: Response,
+) -> LifeMotivesView:
+    response.headers["Cache-Control"] = "no-store"
+    cfg = await solitude.config(session, settings)
+    if not life_motives.enabled(settings) or not life_motives.can_retain(cfg):
+        return LifeMotivesView(enabled=False, items=[])
+    now = utcnow()
+    rows = await motives.live_rows(
+        session, actor=settings.actor_id, persona=cfg.persona_id,
+        since=now - timedelta(days=cfg.memory.max_retention_days),
+    )
+    return LifeMotivesView(enabled=True, items=[
+        _motive_view(row) for row in rows if row.sources and row.updated_at <= now
+        and await solitude_sources.available(session, settings, row.sources, now=now) is True
+    ])
+
+
+def _stale_motive() -> LingError:
+    return LingError(ErrorCode.conflict, "牵挂已更新或无法核验，请刷新后再操作。", status_code=409)
+
+
+@router.put("/life/motives/{ident}")
+async def correct_motive(
+    ident: str, body: MotiveCorrection, auth: OwnerWrite, session: DbSession,
+    settings: SettingsDep, response: Response,
+) -> LifeMotiveView:
+    response.headers["Cache-Control"] = "no-store"
+    await lock_dialogue_config(session)
+    cfg = await solitude.config(session, settings)
+    now = utcnow()
+    text = motives.statement(body.text)
+    tension = None if body.tension is None else motives.statement(body.tension, limit=motives.TENSION_CHARS)
+    row = await motives.exact(session, actor=settings.actor_id, persona=cfg.persona_id, ident=ident, lock=True)
+    if (
+        not text or (body.tension is not None and tension is None)
+        or not life_motives.enabled(settings) or not life_motives.can_retain(cfg)
+        or row is None or row.state not in motives.VISIBLE or row.revision != body.expected_revision
+        or row.created_at < now - timedelta(days=cfg.memory.max_retention_days) or row.updated_at > now
+        or not row.sources or await solitude_sources.available(session, settings, row.sources, now=now, lock=True) is not True
+    ):
+        raise _stale_motive()
+    if "tension" not in body.model_fields_set:
+        tension = row.tension
+    if (row.text, row.tension) != (text, tension):
+        row.text, row.tension = text, tension
+        row.revision += 1
+        row.privacy_revision += 1
+        row.updated_at = now
+        # A previous self reference represented the superseded words, not a
+        # dependency on some other party. Keep the independently checked basis.
+        row.sources = {k: v for k, v in row.sources.items() if k != life_motives.BASIS_PREFIX + ident}
+    return _motive_view(row)
+
+
+@router.delete("/life/motives/{ident}", status_code=204)
+async def erase_motive(
+    ident: str, expected_revision: Annotated[int, Query(ge=1)], auth: OwnerWriteAction,
+    session: DbSession, settings: SettingsDep,
+) -> None:
+    # Erasure is permitted for a known id even after the feature is off or the
+    # source can no longer be read; no need to expose its prior content.
+    await lock_dialogue_config(session)
+    cfg = await solitude.config(session, settings)
+    row = await motives.exact(session, actor=settings.actor_id, persona=cfg.persona_id, ident=ident, lock=True)
+    if row is None or row.revision != expected_revision:
+        raise _stale_motive()
+    if row.state != "erased":
+        motives.erase(row, now=utcnow())
 
 
 class Amendment(BaseModel):

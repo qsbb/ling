@@ -25,6 +25,13 @@ from ling.domains.agenda.contacts import (
 )
 from ling.domains.agenda.contacts import edit_planned_window as edit_planned_window
 from ling.domains.agenda.intents import IntentService
+from ling.domains.agenda.original_expression import (
+    authorized_originals,
+    opportunity_source,
+    original_need,
+    public_result_need,
+    source_ref,
+)
 from ling.domains.agenda.timeline import (
     load_commitment_anchors,
     plan_day_for,
@@ -42,6 +49,7 @@ from ling.domains.relationship.preferences import share_pause
 from ling.infra.memory_privacy import active_message, open_purge_exists
 from ling.infra.models import (
     AgendaObservationControlRow,
+    AgendaOriginalExpressionRow,
     ConsentRule,
     DayPlanRow,
     MemorySourceForgetMarker,
@@ -56,6 +64,7 @@ from ling.infra.models import (
     Window,
 )
 from ling.kernel.calendar_lineage import CalendarLineage
+from ling.kernel.public_result_contact import public_result
 from ling.kernel.relationship_review import choice_notes
 from ling.settings.service import (
     published_dialogue_policy,
@@ -102,6 +111,20 @@ def _recipient(window: Window, person: Subject, grant: int, policy: int | None) 
 
 async def _owned(db: AsyncSession, window: Window) -> bool:
     return window.channel == "web" or await IdentityService(db).owns_private_window(window, window.subject_id)
+
+
+async def original_expression_recipient(
+    db: AsyncSession, *, actor: str, window_id: str, subject_id: str, now: datetime,
+) -> Recipient | None:
+    match = (await db.execute(_eligible(actor, now).where(
+        Window.id == window_id, Subject.id == subject_id,
+    ))).one_or_none()
+    if match is None:
+        return None
+    window, subject, grant, policy = match
+    if not await _owned(db, window) or (await share_pause(db, subject.id, now=now)).paused:
+        return None
+    return _recipient(window, subject, grant, policy)
 
 
 async def _contacts(
@@ -200,6 +223,104 @@ def _visible_inbound(window_id: str, subject_id: str, now: datetime):
         Message.retracted_at.is_(None), Message.memory_hidden_at.is_(None),
         Message.recalled_at.is_(None), Message.state == "completed", Message.created_at <= now,
     )
+
+
+
+async def _familiar_result_recipient(db: AsyncSession, actor: str, now: datetime) -> Recipient | None:
+    # Use only relationship existence in this exact window, never the content
+    # of prior messages or the private summaries of any potential recipient.
+    last_seen = select(func.max(Message.created_at)).where(
+        Message.window_id == Window.id, Message.sender_subject_id == Subject.id,
+        Message.role == "user", Message.recovery_record_only.is_(False),
+        Message.retracted_at.is_(None), Message.memory_hidden_at.is_(None), Message.recalled_at.is_(None),
+        Message.state == "completed", Message.created_at <= now, Message.created_at > now - timedelta(days=30),
+        or_(Message.attention_state == "seen", Message.seen_at.is_not(None)),
+    ).correlate(Window, Subject).scalar_subquery()
+    rows = await db.execute(_eligible(actor, now).where(last_seen.is_not(None)).order_by(
+        last_seen.desc(), Window.id,
+    ).limit(8))
+    for window, subject, revision, policy in rows:
+        if await _owned(db, window) and not (await share_pause(db, subject.id, now=now)).paused:
+            return _recipient(window, subject, revision, policy)
+    return None
+
+
+async def collect_independent_contact_opportunities(
+    db: AsyncSession, *, settings: Settings, now: datetime,
+) -> None:
+    """Put independently eligible material in the existing *optional* contact queue.
+
+    This runs on the existing scheduled contact sweep, before the clean model
+    choice. A mixed day-outline response cannot start, stop, or time this step.
+    Neither source approval nor the candidate itself grants actual delivery.
+    """
+    from ling.domains.agenda.observation_sources import agenda_contact_paused
+
+    if not (settings.autonomous_life_enabled and settings.agenda_observation_enabled):
+        return
+    actor = settings.actor_id
+    dialogue = await published_dialogue_policy(db)
+    if (
+        not dialogue.proactive_delivery_enabled or dialogue.proactive_daily_limit <= 0
+        or await agenda_contact_paused(db, actor)
+    ):
+        return
+
+    async def register(
+        route: Recipient, reference: str, t0: datetime, t1: datetime, *, public: bool = False,
+    ) -> None:
+        need = public_result_need(reference) if public else original_need(reference)
+        if not need or not t0 <= now < t1:
+            return
+        identity = [actor, "public_result", need] if public else [actor, route.subject, route.window, need, None]
+        proposal = hashlib.sha256(json.dumps(identity).encode()).hexdigest()
+        try:
+            async with db.begin_nested():
+                await ProactivityService(db, actor_id=actor).propose(
+                    kind=REASON_SCHEDULE_CONTACT, reason_code=REASON_SCHEDULE_CONTACT,
+                    reason=json.dumps({
+                        "v": 4 if public else 3, "need": need, "purpose": None, "facts": [], "cue": "分享",
+                        "motive": "考虑分享一个本人公开成果" if public else "考虑分享一段已有许可的本人原表达",
+                        "topic": reference,
+                    }, ensure_ascii=False),
+                    visibility="actor_private", subject_id=route.subject, target_window_id=route.window,
+                    source_consent_revision=route.revision, source_target_fingerprint=route.fingerprint,
+                    source_event_id=f"{CONTACT_PLAN_REF}independent-release",
+                    dedupe_key=f"schedule_contact:request:{proposal}", not_before=t0, best_until=t1,
+                )
+        except IntegrityError as exc:
+            cause = getattr(exc.orig, "__cause__", None)
+            constraint = (
+                getattr(exc.orig, "constraint_name", None)
+                or getattr(getattr(exc.orig, "diag", None), "constraint_name", None)
+                or getattr(cause, "constraint_name", None)
+            )
+            if constraint != "ux_proactive_dedupe":
+                raise
+            # A concurrent sweep already claimed this exact independent source.
+
+    grants = await db.scalars(select(AgendaOriginalExpressionRow).where(
+        AgendaOriginalExpressionRow.actor_id == actor, AgendaOriginalExpressionRow.revoked_at.is_(None),
+        AgendaOriginalExpressionRow.starts_at <= now, AgendaOriginalExpressionRow.expires_at > now,
+    ).order_by(AgendaOriginalExpressionRow.expires_at, AgendaOriginalExpressionRow.id).limit(32))
+    for grant in grants:
+        route = await original_expression_recipient(
+            db, actor=actor, window_id=grant.window_id, subject_id=grant.subject_id, now=now,
+        )
+        reference = source_ref(grant)
+        if route and await authorized_originals(
+            db, actor_id=actor, window_id=route.window, subject_id=route.subject,
+            consent_revision=route.revision, target_fingerprint=route.fingerprint, now=now, reference=reference,
+            window_start=grant.starts_at, window_end=grant.expires_at, exact_interval=True, lock=True,
+        ):
+            await register(route, reference, grant.starts_at, grant.expires_at)
+
+    result = await public_result(db, actor, now)
+    if (
+        result is not None and (route := await _familiar_result_recipient(db, actor, now)) is not None
+        and await public_result(db, actor, now, reference=result.reference, lock=True)
+    ):
+        await register(route, result.reference, now, result.expires_at, public=True)
 
 
 def _seen_carrier(window_id: str, subject_id: str, now: datetime):
@@ -414,6 +535,8 @@ def planning_reader(db: AsyncSession, actor: str, settings: Settings) -> Plannin
             if strict:
                 if not choice.need_ref or not choice.topic_ref:
                     return None
+                # Only a same-window already-discussed topic can come out of
+                # the mixed planner. New releases never enter this capability.
                 window = await db.get(Window, recipient.window, populate_existing=True)
                 person = await db.get(Subject, recipient.subject, populate_existing=True)
                 if window is None or person is None or not await _scoped_topics(
@@ -428,8 +551,6 @@ def planning_reader(db: AsyncSession, actor: str, settings: Settings) -> Plannin
                     return None
                 existing = await _same_live_request(db, key=key, actor=actor, recipient=recipient, now=now)
                 if existing is not None:
-                    # Finding the same need does not authorize editing or replaying a
-                    # previous delivery. Explicit rescheduling edits it in place.
                     return existing.id
             else:
                 proposal = hashlib.sha256(json.dumps([
@@ -474,7 +595,6 @@ def planning_reader(db: AsyncSession, actor: str, settings: Settings) -> Plannin
             existing = await _same_live_request(db, key=key, actor=actor, recipient=recipient, now=now)
             return existing.id if existing is not None else None
 
-
         scoped: dict[str, str] = {}
         if strict:
             aliases = {}
@@ -513,6 +633,26 @@ async def planned_target(
             or not await _owned(db, window)):
         return None
     return window, person
+
+
+async def original_contact_basis_available(
+    db: AsyncSession, opportunity: ProactiveOpportunity, now: datetime,
+) -> bool:
+    reference = opportunity_source(opportunity)
+    if reference is None:
+        return True
+    target = await planned_target(db, opportunity, now)
+    if target is None or opportunity.not_before is None:
+        return False
+    if public_result_need(reference):
+        result = await public_result(db, opportunity.actor_id, now, reference=reference)
+        return bool(result and opportunity.expires_at <= result.expires_at)
+    return bool(await authorized_originals(
+        db, actor_id=opportunity.actor_id, window_id=opportunity.target_window_id or "",
+        subject_id=opportunity.subject_id, consent_revision=opportunity.source_consent_revision or 0,
+        target_fingerprint=opportunity.source_target_fingerprint or "", now=now, reference=reference,
+        window_start=opportunity.not_before, window_end=opportunity.expires_at, exact_interval=True,
+    ))
 
 
 async def scheduled_input(
@@ -625,14 +765,16 @@ async def _window_input(
     ):
         return None
     plan_id = (row.source_event_id or "").removeprefix(CONTACT_PLAN_REF)
-    plan = await db.get(DayPlanRow, plan_id, populate_existing=True)
-    if plan is None or plan.actor_id != row.actor_id:
+    independent = plan_id == "independent-release"
+    plan = None if independent else await db.get(DayPlanRow, plan_id, populate_existing=True)
+    if not independent and (plan is None or plan.actor_id != row.actor_id):
         return None
     target = await planned_target(db, row, now)
     if target is None:
         return None
     window, person = target
-    timezone, _ = await load_user_timezone(db, subject_id=person.id, env=plan.timezone)
+    plan_timezone = plan.timezone if plan else get_settings().user_timezone
+    timezone, _ = await load_user_timezone(db, subject_id=person.id, env=plan_timezone)
     try:
         metadata: Any = json.loads(row.reason)
     except ValueError:
@@ -658,9 +800,15 @@ async def _window_input(
     topic = None
     inbound_version = None
     purpose_revision = None
+    is_original = life and metadata.get("v") == 3 and bool(original_need(topic_ref))
+    is_public_result = life and metadata.get("v") == 4 and bool(public_result_need(topic_ref))
+    clean_basis = is_original or is_public_result
+    if independent != clean_basis:
+        # Reject pre-separation candidate rows created by a mixed planner.
+        return None
     if life:
         if (
-            metadata.get("v") != 2 or not isinstance(metadata.get("need"), str)
+            metadata.get("v") != (4 if is_public_result else 3 if is_original else 2) or not isinstance(metadata.get("need"), str)
             or not metadata["need"].startswith("need:") or not topic_ref
         ):
             return None
@@ -673,11 +821,31 @@ async def _window_input(
         inbound_version, unread = await _inbound_version(db, row, now)
         if unread:
             return None
-        topic = (await _scoped_topics(db, window, person, now, reference=topic_ref)).get(topic_ref)
+        if is_public_result:
+            if public_result_need(topic_ref) != metadata["need"] or purpose is not None or refs:
+                return None
+            released = await public_result(db, row.actor_id, now, reference=topic_ref, lock=True)
+            if released is None or row.expires_at > released.expires_at:
+                return None
+            topic = released.text
+        elif is_original:
+            if (
+                original_need(topic_ref) != metadata["need"] or purpose is not None or refs
+            ):
+                return None
+            granted = await authorized_originals(
+                db, actor_id=row.actor_id, window_id=window.id, subject_id=person.id,
+                consent_revision=row.source_consent_revision or 0,
+                target_fingerprint=row.source_target_fingerprint or "", now=now, reference=topic_ref,
+                window_start=row.not_before, window_end=row.expires_at, exact_interval=True, lock=True,
+            )
+            topic = granted[0].approved_text if granted else None
+        else:
+            topic = (await _scoped_topics(db, window, person, now, reference=topic_ref)).get(topic_ref)
         if topic is None:
             return None
     elif topic_ref:
-        topic = (await _topics(db, row.actor_id, plan_day_for(now, plan.timezone), now)).get(topic_ref)
+        topic = (await _topics(db, row.actor_id, plan_day_for(now, plan_timezone), now)).get(topic_ref)
         if topic is None:
             return None
     args = dict(
@@ -685,8 +853,10 @@ async def _window_input(
         scope_start=row.not_before, scope_end=row.expires_at, subject_id=person.id,
         target=topic or metadata["cue"], budget=550, settings=get_settings(),
     )
-    actor = await observe_agenda(db, **args, audience="actor")
-    if life and (actor.required_omitted or not known_contact_need(actor, metadata["need"])):
+    actor = None if clean_basis else await observe_agenda(db, **args, audience="actor")
+    if life and not clean_basis and (
+        actor is None or actor.required_omitted or not known_contact_need(actor, metadata["need"])
+    ):
         # There is still an authorized topic, but the reason to consider this
         # request can no longer be checked. It's not a decision to abandon it.
         return ShareDecision("原需求的现状暂不可核实，先不联系")
@@ -702,7 +872,7 @@ async def _window_input(
         "mode": "contact", "target": "c1", "now": now.isoformat(), "timezone": timezone,
         "scope": [row.not_before.isoformat(), row.expires_at.isoformat()],
         "allowed": ["draft", "later", "pass"], "purpose": metadata["motive"],
-        "facts": actor.model_facts(),
+        "facts": actor.model_facts() if actor else [],
     }
     policy = await published_memory_policy(db)
     latest = None
@@ -719,16 +889,25 @@ async def _window_input(
         if latest and not latest.context_sources and not await has_forward_preview(db, window, latest):
             recipient_context["recent"] = latest.text[:240]
             decision_context["recent"] = latest.text[:240]
-    notes, _ = await choice_notes(
-        db, actor_id=row.actor_id, window_id=window.id, subject_id=person.id,
-        persona_id=None, group_policy=None,
-    )
-    if notes:
-        decision_context["relationship"] = notes
+    if not clean_basis:
+        notes, _ = await choice_notes(
+            db, actor_id=row.actor_id, window_id=window.id, subject_id=person.id,
+            persona_id=None, group_policy=None,
+        )
+        if notes:
+            decision_context["relationship"] = notes
     if life:
         decision_context["releasable_topic"] = {"id": "s1", "text": topic}
+    if clean_basis:
+        topic_kind = "verified_public_result" if is_public_result else "new_original_expression"
+        recipient_context["topic_kind"] = topic_kind
+        decision_context["releasable_topic"] = {"id": "s1", "text": topic, "kind": topic_kind}
+        decision_context["authorized_route"] = {
+            "recipient": recipient_context["recipient"],
+            "basis": "对方已允许主动联系的熟悉私聊" if is_public_result else "对方已允许主动联系的指定原私聊",
+        }
     # Bind the draft to the admitted material, excluding ephemeral display time.
-    binding = [recipient_context, actor.stamp, recipient.stamp if recipient else None]
+    binding = [recipient_context, actor.stamp if actor else None, recipient.stamp if recipient else None]
     if life:
         binding += [topic_ref, inbound_version, purpose_revision, row.not_before.isoformat(), row.expires_at.isoformat()]
     context_hash = hashlib.sha256(json.dumps(binding, sort_keys=True, ensure_ascii=False).encode()).hexdigest()

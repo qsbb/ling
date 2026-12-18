@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterable
-from datetime import timedelta
+from datetime import datetime, timedelta
 from typing import TYPE_CHECKING
 
 from sqlalchemy import or_, select
@@ -68,26 +68,30 @@ def _sources(db: AsyncSession, settings: Settings | None):
         ))
         return facts
 
-    async def affect(q: ObserveRequest) -> Iterable[OfferedFact]:
-        row = await db.scalar(
-            select(AffectState).where(
-                AffectState.actor_id == q.actor_id,
-                AffectState.scope == "global",
-                AffectState.updated_at <= q.now,
-            ).order_by(AffectState.intensity.desc(), AffectState.updated_at.desc()).limit(1)
-            .execution_options(populate_existing=True)
-        )
-        if row is None:
-            return []
-        now = q.now
-        age = max(0., (now - row.updated_at).total_seconds() / 3600)
+    def affect_projection(row: AffectState, sample: datetime, *, legacy: bool = False) -> OfferedFact | None:
+        age = (sample - row.updated_at).total_seconds() / 3600
         strength = max(0., float(row.intensity) - float(row.decay_per_hour) * age)
         if strength <= 0:
-            return []
-        return [OfferedFact(
-            "global_affect", q.actor_id, "对自己的感受", source_timestamp(row.updated_at),
+            return None
+        return OfferedFact(
+            "global_affect" if legacy else row.id, row.actor_id, "对自己的感受", source_timestamp(row.updated_at),
             text=f"情绪：{row.emotion}，当前强度 {strength:.2f}/1。", observed_at=row.updated_at,
-        )]
+            sampled_at=None if legacy else sample,
+        )
+
+    async def affect(q: ObserveRequest, keys: frozenset[str] | None = None) -> Iterable[OfferedFact]:
+        # Read the current permitted original. Reproduce the earlier numeric sample
+        # only if that exact row/revision is still available; time alone is not erasure.
+        legacy = keys == frozenset({"global_affect"}) and q.binding_time is None
+        at = q.binding_time or q.now
+        query = select(AffectState).where(
+            AffectState.actor_id == q.actor_id,
+            AffectState.scope == "global",
+            AffectState.updated_at <= at,
+        ).order_by(AffectState.intensity.desc(), AffectState.updated_at.desc())
+        query = query.limit(1) if keys is None or legacy else query.where(AffectState.id.in_(keys))
+        rows = await db.scalars(query.execution_options(populate_existing=True))
+        return [fact for row in rows if (fact := affect_projection(row, at, legacy=legacy))]
 
     async def self_assessment(q: ObserveRequest) -> Iterable[OfferedFact]:
         if settings is None:
@@ -104,21 +108,25 @@ def _sources(db: AsyncSession, settings: Settings | None):
             text=f"上次自评心情为{mood}，自评社交电量 {state.social_battery:.2f}/1。",
         )]
 
-    async def goals(q: ObserveRequest) -> Iterable[OfferedFact]:
-        rows = (await db.scalars(select(GoalRow).where(
+    async def goals(q: ObserveRequest, keys: frozenset[str] | None = None) -> Iterable[OfferedFact]:
+        query = select(GoalRow).where(
             GoalRow.actor_id == q.actor_id, GoalRow.state == "active",
-        ).order_by(GoalRow.updated_at.desc(), GoalRow.id).limit(8))).all()
+        ).order_by(GoalRow.updated_at.desc(), GoalRow.id)
+        query = query.limit(8) if keys is None else query.where(GoalRow.id.in_(keys))
+        rows = await db.scalars(query.execution_options(populate_existing=True))
         return [OfferedFact(
             row.id, q.actor_id, "仍在意的目标", source_timestamp(row.updated_at),
             text=_clip(row.title, 100),
             explanation=_clip(row.note, 120), observed_at=row.updated_at,
         ) for row in rows if _clip(row.title, 100)]
 
-    async def actual(q: ObserveRequest) -> Iterable[OfferedFact]:
+    async def actual(q: ObserveRequest, keys: frozenset[str] | None = None) -> Iterable[OfferedFact]:
         # Most recent witnessed actions, not scheduled segment titles.
         visibility = ("public",) if q.audience == "recipient" else ("public", "actor_private")
         records = await SelfTimelineService(db, actor_id=q.actor_id).library_records(
-            allow_actor_private=q.audience == "actor", since=q.now - timedelta(days=3), limit=5,
+            allow_actor_private=q.audience == "actor",
+            since=q.now - timedelta(days=3) if keys is None else None,
+            limit=5 if keys is None else None, experience_ids=keys,
         )
         items: list[OfferedFact] = [
             OfferedFact(
@@ -130,11 +138,12 @@ def _sources(db: AsyncSession, settings: Settings | None):
         ]
         if q.audience == "recipient":
             return items
-        busy = await db.scalar(select(ActivityRow).where(
+        busy_query = select(ActivityRow).where(
             ActivityRow.actor_id == q.actor_id, ActivityRow.state == "running",
             ActivityRow.visibility.in_(visibility), ActivityRow.started_at <= q.now,
-        ).order_by(ActivityRow.started_at.desc(), ActivityRow.id).limit(1))
-        if busy is not None:
+        ).order_by(ActivityRow.started_at.desc(), ActivityRow.id)
+        busy_query = busy_query.limit(1) if keys is None else busy_query.where(ActivityRow.id.in_(keys))
+        for busy in await db.scalars(busy_query):
             # Do not project arbitrary checkpoint keys (tool inputs, credentials or private content).
             has_source = await source_current(db, busy)
             description = (_clip(busy.simulation_action, 100) if has_source else "") or f"正在进行{busy.kind}"
@@ -142,13 +151,17 @@ def _sources(db: AsyncSession, settings: Settings | None):
                 busy.id, q.actor_id, f"实际进行状态（{busy.origin}）", source_timestamp(busy.updated_at),
                 text=description, observed_at=busy.started_at, required=True,
             ))
-        simulated = (await db.scalars(select(ActivityRow).where(
+        simulated_q = select(ActivityRow).where(
             ActivityRow.actor_id == q.actor_id, ActivityRow.origin == "simulated",
             ActivityRow.state == "completed", ActivityRow.visibility.in_(visibility),
-            ActivityRow.ended_at >= q.now - timedelta(days=3), ActivityRow.ended_at <= q.now,
+            ActivityRow.ended_at <= q.now,
             ActivityRow.simulation_observed_at.is_not(None),
-        ).order_by(ActivityRow.ended_at.desc(), ActivityRow.id).limit(3))).all()
-        for activity in simulated:
+        ).order_by(ActivityRow.ended_at.desc(), ActivityRow.id)
+        if keys is None:
+            simulated_q = simulated_q.where(ActivityRow.ended_at >= q.now - timedelta(days=3)).limit(3)
+        else:
+            simulated_q = simulated_q.where(ActivityRow.id.in_(keys))
+        for activity in await db.scalars(simulated_q):
             kind, summary = parse_completion_evidence(activity.completion_evidence)
             if kind is not EvidenceKind.simulated_outcome or not summary or not await source_current(db, activity):
                 continue
@@ -159,20 +172,23 @@ def _sources(db: AsyncSession, settings: Settings | None):
         return items
 
 
-    async def action_records(q: ObserveRequest) -> Iterable[OfferedFact]:
+    async def action_records(q: ObserveRequest, keys: frozenset[str] | None = None) -> Iterable[OfferedFact]:
         # Outcome is not the plan. Retain confirmed provider handoff vs unknown/declined separately.
         where = [
             ProactiveOpportunity.actor_id == q.actor_id,
             ProactiveOpportunity.reason_code == REASON_SCHEDULE_CONTACT,
-            ProactiveOpportunity.created_at >= q.now - timedelta(days=3),
             ProactiveOpportunity.created_at <= q.now,
             or_(ProactiveOpportunity.delivery_operation_id.is_not(None),
                 ProactiveOpportunity.acknowledgement.is_not(None)),
         ]
         if q.subject_id:
             where.append(ProactiveOpportunity.subject_id == q.subject_id)
-        rows = (await db.scalars(select(ProactiveOpportunity).where(*where)
-            .order_by(ProactiveOpportunity.created_at.desc()).limit(8))).all()
+        query = select(ProactiveOpportunity).where(*where).order_by(ProactiveOpportunity.created_at.desc())
+        query = (
+            query.where(ProactiveOpportunity.created_at >= q.now - timedelta(days=3)).limit(8)
+            if keys is None else query.where(ProactiveOpportunity.id.in_(keys))
+        )
+        rows = await db.scalars(query.execution_options(populate_existing=True))
         facts: list[OfferedFact] = []
         statements = {
             "promised": "对方明确说愿意，实际交接仍待核实，不重复问同一件事。",
@@ -203,12 +219,14 @@ def _sources(db: AsyncSession, settings: Settings | None):
         return facts
 
     return {
-        "action_receipt": guarded_source(db, "action_receipt", "联系执行记录", action_records),
+        "action_receipt": guarded_source(db, "action_receipt", "联系执行记录", action_records, resolve=action_records),
         "presence": guarded_source(db, "presence", "模拟身体", body, change_tracked=False),
-        "affect": guarded_source(db, "affect", "角色感受", affect),
+        "affect": guarded_source(db, "affect", "角色感受", affect, resolve=affect),
         "self_assessment": guarded_source(db, "self_assessment", "上次自评", self_assessment),
-        "goals": guarded_source(db, "goals", "当前目标", goals),
-        "actual": guarded_source(db, "actual", "实际活动和源证据", actual, audiences=frozenset({"actor", "recipient"})),
+        "goals": guarded_source(db, "goals", "当前目标", goals, resolve=goals),
+        "actual": guarded_source(
+            db, "actual", "实际活动和源证据", actual, resolve=actual, audiences=frozenset({"actor", "recipient"}),
+        ),
     }
 
 

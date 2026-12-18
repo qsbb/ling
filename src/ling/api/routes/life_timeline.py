@@ -111,7 +111,7 @@ from ling.kernel.schedule_visibility import (
     private_segment_ids,
     visible_segments,
 )
-from ling.kernel.scheduled_contact import planned_target
+from ling.kernel.scheduled_contact import original_contact_basis_available, planned_target
 from ling.settings.user_preferences import load_user_timezone, owner_subject_id
 
 logger = logging.getLogger("ling.api.life_timeline")
@@ -1199,6 +1199,10 @@ async def get_agenda_controls(
             "failed" if row.state == "failed" else "closed" if row.state in ("rejected", "expired", "cancelled") or
             _aware(row.expires_at) <= now else "consider"
         )
+        if state in {"consider", "closed", "failed"} and not await original_contact_basis_available(
+            session, row, now,
+        ):
+            continue
         target = await planned_target(session, row, now)
         if not target and state != "unknown":
             continue

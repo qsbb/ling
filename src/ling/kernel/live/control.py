@@ -7,6 +7,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ling.domains.activity.service import ActivityService
+from ling.domains.memory.self_timeline import SelfTimelineService
 from ling.infra.models import ConnectorInstance, LiveSessionRow, Operation, utcnow
 from ling.infra.security import new_id
 from ling.kernel.live.room import (
@@ -208,13 +209,26 @@ async def update_stage(session: AsyncSession, run: LiveSessionRow, report: Stage
         if report.obs_active and broadcast and runtime.get("start_operation"):
             run.runtime = {**run.runtime, "detail": "OBS 仍在推流，请在舞台端核实归属"}
         else:
-            if activity := runtime.get("activity_id"):
+            activity = runtime.get("activity_id")
+            public_completion = (
+                broadcast and obs_stopped and bool(platform_stopped) and bool(activity)
+                and bool(runtime.get("confirmed_live_at")) and bool(runtime.get("start_operation"))
+            )
+            if runtime.get("stop_operation") or public_completion:
+                await _operation(session, run, "stop", "succeeded")
+            if activity:
+                receipt = None
+                if public_completion:
+                    receipt = {"live_public_result": {
+                        "run": run.id, "start": runtime["start_operation"], "stop": run.runtime["stop_operation"],
+                        "observed_at": now.isoformat(),
+                    }}
                 await ActivityService(session, actor_id=run.actor_id).transition(
                     activity, "completed", completion_evidence="舞台与平台状态已结束",
-                    evidence_kind="observed",
+                    evidence_kind="observed", checkpoint=receipt, now=now,
                 )
-            if runtime.get("stop_operation"):
-                await _operation(session, run, "stop", "succeeded")
+                if public_completion:
+                    await SelfTimelineService(session, actor_id=run.actor_id).record_completed_activity(activity)
             if runtime.get("start_operation") and not runtime.get("activity_id"):
                 operation = await session.get(Operation, runtime["start_operation"])
                 if operation is not None and operation.state == "running":
