@@ -199,6 +199,7 @@ class EvidenceView:
         return (
             self.description is None and self.describe_failed_at is None
             and self.download_failures <= len(DOWNLOAD_RETRY_DELAYS)
+            and (self.download_failures == 0 or self.download_retry_at is not None)
         )
 
 
@@ -213,7 +214,7 @@ def _ready_for_description(actor_id: str, exclude_kinds: Sequence[str]) -> Colum
     conditions = [
         row.actor_id == actor_id, row.description.is_(None), row.describe_failed_at.is_(None),
         row.download_failures <= len(DOWNLOAD_RETRY_DELAYS),
-        or_(row.download_retry_at.is_(None), row.download_retry_at <= now),
+        or_(row.download_failures == 0, row.download_retry_at <= now),
         or_(row.expires_at.is_(None), row.expires_at > now),
         readable_media_evidence(now=now),
     ]
@@ -347,6 +348,7 @@ class MediaEvidenceService:
         window_id: str,
         description: str,
         description_origin: str = ORIGIN_MODEL,
+        only_if_missing: bool = False,
     ) -> EvidenceView:
         """给一条证据写描述。
 
@@ -358,12 +360,15 @@ class MediaEvidenceService:
         从来拿不到"发言人是谁以外的上下文"，只认上传者本人的话，
         主人授权过的群图仍然会在描述这一步被拒——等于没修。
         """
-        row = await self._require(evidence_id, window_id)
+        # Refresh and lock at write time, after the network and model calls.
+        row = await self._require(evidence_id, window_id, for_update=only_if_missing)
         consent_subject_id, consent = await self._description_consent(row, window_id)
 
         text = description.strip()
         if not text:
             raise MediaEvidenceError("描述不能为空")
+        if only_if_missing and row.description is not None:
+            return _view(row)
 
         row.description = text[:4000]
         row.description_origin = description_origin
@@ -414,6 +419,9 @@ class MediaEvidenceService:
             return None
         now = utcnow()
         due = now + DOWNLOAD_RETRY_DELAYS[attempt] if attempt < len(DOWNLOAD_RETRY_DELAYS) else None
+        if due and evidence.expires_at and due >= evidence.expires_at:
+            # Keep the real attempt count. A failed item with no due time is paused.
+            due = None
         row = MediaEvidenceRow
         return await self._session.scalar(
             update(row).where(
@@ -635,8 +643,18 @@ class MediaEvidenceService:
             return None
         return row
 
-    async def _require(self, evidence_id: str, window_id: str) -> MediaEvidenceRow:
-        row = await self._load(evidence_id)
+    async def _require(
+        self, evidence_id: str, window_id: str, *, for_update: bool = False,
+    ) -> MediaEvidenceRow:
+        if for_update:
+            row = await self._session.scalar(
+                select(MediaEvidenceRow).where(
+                    MediaEvidenceRow.id == evidence_id, MediaEvidenceRow.actor_id == self._actor_id,
+                    MediaEvidenceRow.window_id == window_id,
+                ).with_for_update().execution_options(populate_existing=True)
+            )
+        else:
+            row = await self._load(evidence_id)
         # 存在但属于别的窗口：对调用方表现成"不存在"，不泄漏
         if row is None or row.window_id != window_id:
             raise MediaEvidenceError("媒体证据不存在")

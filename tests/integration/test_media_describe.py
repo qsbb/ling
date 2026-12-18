@@ -1089,3 +1089,76 @@ async def test_late_download_failure_cannot_overwrite_explicit_description():
         view = await MediaEvidenceService(db, actor_id=ACTOR).get(evidence_id, window_id=WINDOW)
         assert view.description == "真实内容" and view.describe_failed_at is None
         assert view.download_failures == 0 and view.download_retry_at is None
+
+
+@pytest.mark.parametrize("human", [False, True])
+async def test_late_background_vision_keeps_first_completed_description(human):
+    from ling.infra.models import MediaEvidenceRow
+
+    evidence_id = await _make_evidence()
+    first = "先完成的描述"
+
+    class InFlight(_StubRouter):
+        async def stream(self, *args, **kwargs):
+            async with session_scope() as explicit:
+                svc = MediaEvidenceService(explicit, actor_id=ACTOR)
+                if human:
+                    await svc.describe(
+                        evidence_id, window_id=WINDOW, description=first, description_origin=ORIGIN_HUMAN,
+                    )
+                else:
+                    reader = MediaDescriber(
+                        service=svc, fetch_media=_fetch_ok, router=_StubRouter(text=first), config_reader=_StubConfig(),
+                    )
+                    assert await reader.describe_one(await svc.get(evidence_id, window_id=WINDOW)) == first
+            async for part in super().stream(*args, **kwargs):
+                yield part
+
+    async with session_scope() as background:
+        # Retain the stale ORM instance while the other transaction commits.
+        stale = await background.get(MediaEvidenceRow, evidence_id)
+        reader = MediaDescriber(
+            service=MediaEvidenceService(background, actor_id=ACTOR), fetch_media=_fetch_ok,
+            router=InFlight(text="晚返回的后台描述"), config_reader=_StubConfig(),
+        )
+        assert stale.description is None
+        assert (await reader.describe_pending(window_id=WINDOW)).described == 1
+    async with session_scope() as db:
+        view = await MediaEvidenceService(db, actor_id=ACTOR).get(evidence_id, window_id=WINDOW)
+        assert view.description == first and view.fact_eligible is human
+
+
+@pytest.mark.parametrize("offset", [-1, 0, 1])
+async def test_download_schedules_only_before_expiration(monkeypatch, caplog, offset):
+    from datetime import timedelta
+
+    from ling.domains.media import service
+
+    caplog.set_level("INFO")
+    await _grant()
+    now = service.utcnow()
+    due = now + service.DOWNLOAD_RETRY_DELAYS[0]
+    monkeypatch.setattr(service, "utcnow", lambda: now)
+
+    async def failing(ref):
+        raise TimeoutError
+
+    async with session_scope() as db:
+        svc = MediaEvidenceService(db, actor_id=ACTOR)
+        evidence = await svc.record(
+            subject_id=SUBJECT, window_id=WINDOW, media_ref="obj/short.jpg",
+            expires_at=due + timedelta(seconds=offset),
+        )
+        reader = MediaDescriber(service=svc, fetch_media=failing, router=_StubRouter(), config_reader=_StubConfig())
+        assert (await reader.describe_pending(window_id=WINDOW)).failed == 1
+        view = await svc.get(evidence.evidence_id, window_id=WINDOW)
+        assert view.download_failures == 1 and view.describe_failed_at is None
+        assert view.download_retry_at == (due if offset > 0 else None)
+        assert view.needs_description is (offset > 0)
+        assert not await svc.pending(window_id=WINDOW) and not await svc.windows_with_pending()
+        now = due
+        assert bool(await svc.pending(window_id=WINDOW)) is (offset > 0)
+        assert bool(await svc.windows_with_pending()) is (offset > 0)
+    row, = [r.diagnostic for r in caplog.records if getattr(r, "diagnostic", {}).get("action") == "download"]
+    assert ("next_retry_at" in row) is (offset > 0) and row["retryable"] is (offset > 0)
+    assert ("已安排" in row["advice"]) is (offset > 0)

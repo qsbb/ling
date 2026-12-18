@@ -293,7 +293,7 @@ class MediaDescriber:
     async def _describe_one(self, evidence: EvidenceView, *, queued: bool) -> str:
         """描述一条证据并写回。返回描述文本。
 
-        失败一律抛 ``MediaDescribeError`` 且**不写库**——留空让它下次重试。
+        失败抛 ``MediaDescribeError``，描述留空。后台下载失败时另记重试进度。
 
         ## 失败分成四类，``terminal`` 只对"引用本身不可用"为 True
 
@@ -335,6 +335,7 @@ class MediaDescriber:
                 window_id=evidence.window_id,
                 description=text,
                 description_origin=ORIGIN_MODEL,
+                only_if_missing=True,
             )
         except MediaEvidenceError as exc:
             # 撤权、过期、窗口不匹配都走这里——是业务拒绝，不是系统故障。
