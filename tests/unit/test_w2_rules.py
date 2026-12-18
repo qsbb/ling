@@ -1533,10 +1533,10 @@ async def test_media_describer_never_switches_profile_by_kind() -> None:
     这条防的是"顺手把 kind=video 自动路由到 perception.video"：那样队列里
     每个视频都会被读一遍，而且用户以为"她还没想看"的时候 token 已经烧掉了。
     """
-    from types import SimpleNamespace
+    from dataclasses import replace
 
     from ling.domains.media.describe import MediaDescriber
-    from ling.domains.media.service import EvidenceView
+    from ling.domains.media.service import ORIGIN_HUMAN, ORIGIN_MODEL, EvidenceView
     from ling.models.router import StreamOutcome
     from ling.ports.model import ModelChunk
 
@@ -1552,8 +1552,15 @@ async def test_media_describer_never_switches_profile_by_kind() -> None:
         async def ensure_description_authorized(self, evidence_id: str, *, window_id: str) -> None:
             assert (evidence_id, window_id) == ("media_1", "win_1")
 
-        async def describe(self, evidence_id, *, window_id, description, description_origin):  # noqa: ANN001, ARG002
-            return SimpleNamespace(description=description)
+        async def describe(
+            self, evidence_id: str, *, window_id: str, description: str,
+            description_origin: str = ORIGIN_MODEL, only_if_missing: bool = False,
+        ) -> EvidenceView:
+            assert (evidence_id, window_id) == ("media_1", "win_1")
+            assert (description, description_origin) == ("一段视频", ORIGIN_MODEL)
+            assert only_if_missing is True
+            # 人工描述在模型返回前写入，调用方应采用服务实际保留的内容。
+            return replace(evidence, description="已有人工描述", description_origin=ORIGIN_HUMAN)
 
     class _Cfg:
         async def effective(self):  # noqa: ANN202
@@ -1579,7 +1586,7 @@ async def test_media_describer_never_switches_profile_by_kind() -> None:
         router=_Router(),
         config_reader=_Cfg(),
     )
-    await describer.describe_one(evidence)
+    assert await describer.describe_one(evidence) == "已有人工描述"
 
     assert seen == ["perception.vision"], (
         f"职责被按 kind 自动切换了：{seen}。视频必须由调用方显式指定职责。"
