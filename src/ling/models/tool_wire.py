@@ -132,6 +132,21 @@ async def safe_error_object(response: httpx.Response) -> object:
     return None
 
 
+class ToolStreamError(ModelError):
+    """A tool proposal ended outside the tool protocol. It must never be replayed."""
+
+    def __init__(self, wire: dict[str, Any], finish: object, fragments: int) -> None:
+        reason = finish if finish in ("stop", "length", "content_filter", "tool_calls") else (
+            "eof" if finish is None else "other"
+        )
+        wire.update(finish_reason=reason, tool_fragments=fragments)
+        wire_state(wire, "stream_error")
+        detail = "工具流在调用完成前断开" if finish is None else "工具调用未正常闭合"
+        super().__init__(ModelErrorKind.error, detail, retriable=False)
+        self.finish_reason = reason
+        self.fragments = fragments
+
+
 class ToolEndpointRejected(ModelError):
     def __init__(self, status: int | None = None) -> None:
         super().__init__(

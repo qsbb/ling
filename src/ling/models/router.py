@@ -21,7 +21,7 @@ from ling.models.http_evidence import transport_code
 from ling.models.quota import TokenQuotaStore, estimate_tokens_for
 from ling.models.registry import ProviderRegistry, UnknownProviderError
 from ling.models.request_limits import ContextWindowExceeded, limit_request
-from ling.models.tool_wire import ToolEndpointRejected, ToolOptionRejected
+from ling.models.tool_wire import ToolEndpointRejected, ToolOptionRejected, ToolStreamError
 from ling.ops.diagnostics import current_operation, current_trace, new_ref, record, scope
 from ling.ports.config import EffectiveConfig, ProfileBinding, ProviderConfig
 from ling.ports.model import (
@@ -552,10 +552,11 @@ class ModelRouter:
                     exc.kind is ModelErrorKind.unsupported
                     or (exc.kind is ModelErrorKind.error and exc.http_status in {400, 413, 415, 422})
                 )
-                if not media_rejection and not isinstance(exc, ToolEndpointRejected):
+                counts_as_outage = not media_rejection and not isinstance(exc, (ToolEndpointRejected, ToolStreamError))
+                if counts_as_outage:
                     health.consecutive_failures += 1
                 health.last_error = exc.kind.value
-                if not media_rejection and not isinstance(exc, ToolEndpointRejected) and health.consecutive_failures >= self.BREAKER_THRESHOLD:
+                if counts_as_outage and health.consecutive_failures >= self.BREAKER_THRESHOLD:
                     health.opened_until = time.monotonic() + self.BREAKER_COOLDOWN_SECONDS
                     logger.warning(
                         "%s 连续失败 %d 次，熔断 %s 秒：这期间不再尝试它",
@@ -583,9 +584,9 @@ class ModelRouter:
                     exc.http_status,
                 )
                 outcome.error = exc
-                evidence["result"] = step["result"] = exc.kind.value
+                evidence["result"] = step["result"] = "tool_stream_invalid" if isinstance(exc, ToolStreamError) else exc.kind.value
                 last_error = exc
-                if outcome.delivered_any or outcome.tool_call_proposed:
+                if isinstance(exc, ToolStreamError) or outcome.delivered_any or outcome.tool_call_proposed:
                     # 已经交付过文本、或已经提出过工具调用：不换模型重放。
                     #
                     # 第二种是新加的（原来只看 `delivered_any`）。"提出了调用"
@@ -646,7 +647,10 @@ class ModelRouter:
         metrics: dict[str, Any] = dict(duration_ms=int(outcome.latency_ms), output_chars=len(outcome.text))
         if error := outcome.error:
             metrics["retryable"] = error.retriable
-            if error.http_status is not None:
+            if isinstance(error, ToolStreamError):
+                stage = "tool_" + error.finish_reason
+                metrics["count"] = error.fragments
+            elif error.http_status is not None:
                 metrics["http_status"] = error.http_status
                 stage = "http"
             elif error.kind == ModelErrorKind.timeout and error.__cause__ is not None:

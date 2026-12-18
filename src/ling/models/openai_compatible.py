@@ -38,6 +38,7 @@ import httpx
 from ling.models.http_evidence import observe_http, observe_stream
 from ling.models.tool_wire import (
     ToolEndpointRejected,
+    ToolStreamError,
     check_tools_error,
     explicit_tool_error,
     safe_error_object,
@@ -272,8 +273,8 @@ class OpenAICompatibleProvider(ModelUsageTracker):
                                 yield ModelChunk(delta=content)
                             finish = choice.get("finish_reason")
                             if finish:
-                                if assembler.has_open and finish != "tool_calls":
-                                    raise ModelError(ModelErrorKind.error, "工具调用未正常闭合", retriable=False)
+                                if assembler.has_open != (finish == "tool_calls"):
+                                    raise ToolStreamError(wire, finish, assembler.fragments)
                                 # 收尾：把每个 index 的完整调用一次性交出去
                                 # （OpenAI 在 ``finish_reason`` 之后不会再发
                                 # 这个 index 的分片）。``tool_calls`` 这个结束
@@ -283,7 +284,7 @@ class OpenAICompatibleProvider(ModelUsageTracker):
                                     yield event
                                 yield ModelChunk(done=True, finish_reason=str(finish))
                     if assembler.has_open:
-                        raise ModelError(ModelErrorKind.error, "工具流在调用完成前断开", retriable=False)
+                        raise ToolStreamError(wire, None, assembler.fragments)
         except httpx.TimeoutException as exc:
             raise ModelError(
                 ModelErrorKind.timeout, f"供应商 {self.provider_id} 响应超时", retriable=True
@@ -360,6 +361,7 @@ class _ToolCallAssembler:
     """
 
     def __init__(self) -> None:
+        self.fragments = 0
         self._order: list[int] = []
         self._entries: dict[int, dict[str, Any]] = {}
 
@@ -377,6 +379,20 @@ class _ToolCallAssembler:
         for raw in deltas:
             if not isinstance(raw, dict):
                 continue
+            # Some gateways emit an empty slot before either prose or a real call.
+            # Unknown fields or any actual payload must still require a proper end.
+            function = raw.get("function")
+            if (
+                raw.keys() <= {"index", "type", "id", "function"}
+                and raw.get("type") in (None, "function")
+                and raw.get("id") in (None, "")
+                and (function is None or (
+                    isinstance(function, dict) and function.keys() <= {"name", "arguments"}
+                    and all(value in (None, "") for value in function.values())
+                ))
+            ):
+                continue
+            self.fragments += 1
             try:
                 index = int(raw.get("index", len(self._order)))
             except (TypeError, ValueError):
@@ -384,7 +400,6 @@ class _ToolCallAssembler:
             is_new_index = index not in self._entries
             entry = self._entry(index)
             call_id = raw.get("id")
-            function = raw.get("function")
             name_part = ""
             args_part: str | None = None
             if isinstance(function, dict):

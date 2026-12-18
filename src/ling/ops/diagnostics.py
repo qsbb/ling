@@ -136,6 +136,7 @@ _REASONS = {
     "group_target_changed": "原件、可见性或动作对象已变化",
     "group_truncated": "参与选择输出被截断",
     "group_unfinished_tool": "工具调用没有完整结束",
+    "tool_stream_invalid": "工具调用未正常闭合",
     "group_tool_retry": "补选时提出了工具调用",
     "group_generation_failed": "参与选择请求失败",
     "group_listen": "选择旁听",
