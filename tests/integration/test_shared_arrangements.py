@@ -134,12 +134,16 @@ async def test_shared_arrangement_uses_linked_sources_and_whole_group_access(
     used_sources = (await compile("现在约在哪？")).context_sources
     reply_text = "之前回过的约定有白桦木门。"
     control_text = "普通群回复还提到了风筝。"
+    draft_text = "只写了草稿，没发出去。"
     async with session_scope() as session:
         conversation = ConversationService(session)
-        await conversation.add_message(
+        shared = await conversation.add_message(
             window_id, role="actor", text=reply_text, context_sources=sorted(used_sources),
         )
-        await conversation.add_message(window_id, role="actor", text=control_text)
+        control = await conversation.add_message(window_id, role="actor", text=control_text)
+        for reply in (shared, control):
+            (await session.get_one(Message, reply.message_id)).delivery_confirmed_at = datetime.now(UTC)
+        await conversation.add_message(window_id, role="actor", text=draft_text)
     for mode, proof, visible in (
         ("enabled", source_ids, True),
         ("enabled", frozenset(), False),
@@ -149,6 +153,7 @@ async def test_shared_arrangement_uses_linked_sources_and_whole_group_access(
         compiled = await compile("最早我们聊了什么？", mode=mode, ids=proof)
         history = "\n".join(message.content for message in compiled.annotated if message.lane == "history")
         assert control_text in history
+        assert draft_text not in history
         assert (reply_text in history) == visible
 
     private = (await env.client.post("/v1/sessions", json={"title": "安排询问"})).json()["session_id"]

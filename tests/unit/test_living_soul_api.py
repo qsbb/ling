@@ -208,7 +208,9 @@ def compile_context(tmp_path, monkeypatch):
             group_history=GroupHistoryAccess("window", frozenset({"group-message"})),
         )
         compiler._persona.get_or_none = AsyncMock(return_value=None)
-        compiler._conversation.get_window_for_turn = AsyncMock(return_value=SimpleNamespace(visibility=visibility))
+        compiler._conversation.get_window_for_turn = AsyncMock(
+            return_value=SimpleNamespace(visibility=visibility, channel="web")
+        )
         compiler._conversation.read_window_context = AsyncMock(return_value=None)
         compiler._conversation.messages_for_prompt = AsyncMock(return_value=[])
         compiler._has_replyable_ids = AsyncMock(return_value=False)
