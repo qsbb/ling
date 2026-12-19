@@ -271,4 +271,16 @@ async def test_fresh_group_voice_uses_asr_as_read_only_not_send(logged_in, monke
         assert asr and asr.mode == "observe" and asr.submission == "suppressed"
         assert asr.state == "succeeded" and not (asr.text or asr.payload or asr.result)
 
+    # A successful transcript must not trigger a separate automatic vision request.
+    from ling import worker
+
+    async def unexpected_window(window):
+        pytest.fail("An audio-only window should not be selected for image description")
+
+    monkeypatch.setattr(worker, "get_settings", lambda: logged_in.settings)
+    monkeypatch.setattr(worker, "_MEMORY_ROUTER", object())
+    monkeypatch.setattr(worker, "_connector_for_window", unexpected_window)
+    await worker.handle_media_describe({})
+    assert open_calls == ["new-voice.silk"]
+
     assert not [x for x in fake.sent if x["action"] == "send_group_msg"]

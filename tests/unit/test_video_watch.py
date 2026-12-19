@@ -489,7 +489,7 @@ async def test_video_is_not_in_the_auto_describe_queue() -> None:
         config_reader=_ConfigReader(),
     )
     await describer.describe_pending(window_id="w1")
-    assert seen["exclude"] == ("video",)
+    assert set(seen["exclude"]) == {"video", "audio"}
 
 
 # ------------------------------------------------------------------ 视频内容段

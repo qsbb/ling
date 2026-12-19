@@ -47,7 +47,9 @@ from ling.infra.security import new_id
 INBOUND_SCOPE = "media.inbound"
 DESCRIPTION_DENIED = f"授权已撤销或无法核对，不能描述（scope={INBOUND_SCOPE}）"
 
-KINDS = frozenset({"image", "audio", "video", "emoji"})
+IMAGE_KINDS = frozenset({"image", "emoji"})
+KINDS = IMAGE_KINDS | {"audio", "video"}
+NON_IMAGE_KINDS = tuple(sorted(KINDS - IMAGE_KINDS))
 
 # 描述来源。只有 human 的描述可以作为事实。
 ORIGIN_HUMAN = "human"

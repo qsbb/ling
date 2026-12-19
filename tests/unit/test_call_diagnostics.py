@@ -123,7 +123,7 @@ async def test_media_failure_before_vision_without_exposing_references(caplog, e
                             router=None, config_reader=None)
     with pytest.raises(MediaDescribeError):
         await reader.describe_one(SimpleNamespace(
-            evidence_id=PRIVATE, window_id=PRIVATE, media_ref=PRIVATE, description=None,
+            evidence_id=PRIVATE, window_id=PRIVATE, media_ref=PRIVATE, description=None, kind="image",
         ))
     failure, = events(caplog)
     assert failure["action"] == "download" and failure["stage"] == stage

@@ -172,39 +172,52 @@ async def test_describe_sends_image_to_vision_profile(logged_in: TestEnv) -> Non
     assert message.images[0].url.startswith("data:image/png;base64,")
 
 
-async def test_video_evidence_is_not_auto_routed_to_video_profile(  # noqa: ARG001
-    logged_in: TestEnv,
-) -> None:
-    """kind=video **不会**自动改职责——视频要由调用方显式指定才读。
+@pytest.mark.parametrize("kind", ["audio", "video"])
+async def test_visual_description_skips_non_images(logged_in, kind):
+    key = await _make_evidence(ref="obj/clip", kind=kind)
+    router = _StubRouter()
+    fetched = []
 
-    用户的要求是「不是每个视频都去读，只有她自己主动想读那个视频时才读」
-    （逐条自动描述白烧 token，而她当时可能根本用不上）。所以
-    `MediaDescriber` 只认构造时给的 ``profile``，**不按 evidence.kind 偷偷
-    切换**：接上"她想看才看"的入口时，由那一侧显式传
-    ``profile=VIDEO_PROFILE``。
+    async def fetch(ref):
+        fetched.append(ref)
+        return await _fetch_ok(ref)
 
-    这条钉住的是"没有偷偷改职责"：默认路径与改动前完全一致。
-    """
-    evidence_id = await _make_evidence(ref="obj/clip.mp4", kind="video")
-    router = _StubRouter(text="一段街上遛狗的视频")
+    async with session_scope() as db:
+        svc = MediaEvidenceService(db, actor_id=ACTOR)
+        reader = MediaDescriber(service=svc, fetch_media=fetch, router=router, config_reader=_StubConfig())
+        item = await svc.get(key, window_id=WINDOW)
+        assert item.kind == kind
+        assert not (await reader.describe_pending(window_id=WINDOW)).failed
+        with pytest.raises(MediaDescribeError):
+            await reader.describe_one(item)
+        assert not fetched and not router.seen
+        assert (await svc.get(key, window_id=WINDOW)).describe_failed_at is None
 
-    async def fetch(_ref: str) -> tuple[bytes, str]:
-        # 真正的视频文件 Pillow 打不开，`expand_animation` 会原样返回。
-        return b"fake-mp4-bytes", "video/mp4"
 
-    async with session_scope() as session:
-        svc = MediaEvidenceService(session, actor_id=ACTOR)
-        evidence = await svc.get(evidence_id, window_id=WINDOW)
-        assert evidence is not None and evidence.kind == "video"
-        describer = MediaDescriber(
-            service=svc, fetch_media=fetch, router=router, config_reader=_StubConfig()
-        )
-        await describer.describe_one(evidence)
+async def test_visual_queue_checks_file_type_and_keeps_image_and_emoji(logged_in):
+    """Even an image label and an image response header cannot turn audio into a picture."""
+    bad = await _make_evidence(ref="obj/not.png")
+    await _make_evidence(ref="obj/normal.png")
+    await _make_evidence(ref="obj/face", kind="emoji")
+    router = _StubRouter()
 
-    assert router.seen, "没有调用模型"
-    assert router.seen[0]["profile"] == "perception.vision", (
-        "职责被按 kind 自动切换了：视频必须由调用方显式指定 VIDEO_PROFILE"
-    )
+    async def fetch(ref):
+        if ref == "obj/not.png":
+            return b"RIFF\x10\x00\x00\x00WAVEfmt audio", "image/png"
+        if ref == "obj/face":
+            return b"GIF89a-sticker", "application/octet-stream"
+        return await _fetch_ok(ref)
+
+    async with session_scope() as db:
+        svc = MediaEvidenceService(db, actor_id=ACTOR)
+        reader = MediaDescriber(service=svc, fetch_media=fetch, router=router, config_reader=_StubConfig())
+        batch = await reader.describe_pending(window_id=WINDOW)
+        assert (batch.described, batch.permanent_failures) == (2, 1)
+        assert (await svc.get(bad, window_id=WINDOW)).describe_failed_at
+        assert not await svc.windows_with_pending()
+    assert [call["messages"][0].images[0].url.split(";")[0] for call in router.seen] == [
+        "data:image/png", "data:image/gif",
+    ]
 
 
 async def test_already_described_is_not_redone(logged_in: TestEnv) -> None:  # noqa: ARG001

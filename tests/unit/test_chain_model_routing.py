@@ -169,7 +169,8 @@ async def test_media_backup_keeps_original_provider(role, provider):
 async def test_media_backup_rechecks_evidence_before_sending(monkeypatch, mode, legacy, change):
     role = "perception.vision" if mode == "image" else "perception.video"
     reader = SimpleNamespace(effective=AsyncMock(return_value=_config(_primary(role))))
-    evidence = SimpleNamespace(evidence_id="ev", window_id="win", media_ref="ref", description=None)
+    evidence = SimpleNamespace(evidence_id="ev", window_id="win", media_ref="ref", description=None,
+                               kind="image" if mode == "image" else "video")
     row = SimpleNamespace(
         id="ev", subject_id="sender", description=None,
         consent_subject_id=None if legacy else "sender", consent_revision=0 if legacy else 1,
@@ -197,14 +198,15 @@ async def test_media_backup_rechecks_evidence_before_sending(monkeypatch, mode, 
             grants["owner"].granted = change == "switch"
 
     mime = "image/jpeg" if mode == "image" else "video/mp4"
+    original = b"\xff\xd8\xfforiginal" if mode == "image" else b"original"
     describer = MediaDescriber(
-        service=service, fetch_media=AsyncMock(return_value=(b"original", mime)),
+        service=service, fetch_media=AsyncMock(return_value=(original, mime)),
         router=_router(calls, on_request=receive), config_reader=reader,
     )
     request = (describer.describe_one(evidence) if mode == "image"
                else describer.describe_video(evidence, mode=mode))
     expected = (VideoPart.from_bytes(b"original") if mode == "native" else
-                ImagePart.from_bytes(b"frame" if mode == "frames" else b"original"))
+                ImagePart.from_bytes(b"frame" if mode == "frames" else original))
     if change == "unchanged":
         assert await request
         assert sent == [(expected,), (expected,)]

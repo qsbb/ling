@@ -2657,7 +2657,7 @@ async def handle_media_describe(payload: dict) -> None:
     拿不到内容时描述留空。下载临时失败限次退避，无效引用停止自动处理。
     """
     from ling.domains.media.describe import MediaDescriber
-    from ling.domains.media.service import MediaEvidenceService
+    from ling.domains.media.service import NON_IMAGE_KINDS, MediaEvidenceService
     from ling.infra.security import SecretBox
     from ling.settings.service import ConfigService
 
@@ -2674,13 +2674,8 @@ async def handle_media_describe(payload: dict) -> None:
     aborted = False
     async with session_scope() as session:
         service = MediaEvidenceService(session, actor_id=settings.actor_id)
-        # **视频不在这里读**：视频只在她主动写 ``<<看视频 mX>>`` 时才读
-        # （见 domains/media/video.py 与 domains/media/watch.py）。自动队列
-        # 里留着它，等于每 60 秒把群里每一段视频都送进视频模型——那是白烧
-        # token，而她当时可能根本用不上。
-        for window_id in await service.windows_with_pending(
-            limit=10, exclude_kinds=("video",)
-        ):
+        # 按图片队列的同一条件选窗口，避免纯语音或视频占满窗口名额。
+        for window_id in await service.windows_with_pending(limit=10, exclude_kinds=NON_IMAGE_KINDS):
             async def source_connector(window_id: str = window_id) -> object | None:
                 from ling.infra.models import Window
 

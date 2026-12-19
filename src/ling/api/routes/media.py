@@ -65,6 +65,7 @@ from ling.api.deps import CurrentAuth, DbSession, SettingsDep, authorize_message
 from ling.api.errors import LingError, not_found
 from ling.domains.media import exports as exports_mod
 from ling.domains.media.assets import AssetNotFound, AssetView, load_asset
+from ling.domains.media.image_format import sniff_image_mime as _sniff_image_mime
 from ling.domains.media.playback import (
     VoiceAsset,
     VoiceNotFound,
@@ -484,19 +485,6 @@ _ALLOWED_PREVIEW_IMAGE_MIMES = frozenset({
     "image/gif",
 })
 _MAX_PREVIEW_IMAGE_BYTES = 16 * 1024 * 1024
-
-
-def _sniff_image_mime(data: bytes) -> str | None:
-    """按文件魔数嗅探允许预览的图片 MIME；未知格式返回 ``None``。"""
-    if data.startswith(b"\x89PNG\r\n\x1a\n"):
-        return "image/png"
-    if data.startswith(b"\xff\xd8\xff"):
-        return "image/jpeg"
-    if data.startswith((b"GIF87a", b"GIF89a")):
-        return "image/gif"
-    if len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP":
-        return "image/webp"
-    return None
 
 
 def _read_local_preview_image(media_ref: str, *, media_root: Path) -> tuple[bytes, str] | None:

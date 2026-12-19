@@ -36,8 +36,11 @@ from ling.domains.media.errors import (
     MediaRefPermanentError,
 )
 from ling.domains.media.gif_collage import GIF_MAGIC_HEADERS, build_gif_3x3_collage
+from ling.domains.media.image_format import sniff_image_mime
 from ling.domains.media.service import (
     DESCRIPTION_DENIED,
+    IMAGE_KINDS,
+    NON_IMAGE_KINDS,
     ORIGIN_MODEL,
     EvidenceView,
     MediaEvidenceError,
@@ -315,10 +318,15 @@ class MediaDescriber:
         if evidence.description is not None:
             return evidence.description
 
-        data, mime = await self._download(evidence, queued=queued)
+        if evidence.kind not in IMAGE_KINDS:
+            raise MediaDescribeError("请使用对应的语音或视频读取入口", retriable=False)
 
-        # 职责**不按 kind 自动切换**：视频要由调用方显式指定 VIDEO_PROFILE
-        # （见该常量的注释——"她想看才看"，逐条自动描述会白烧 token）。
+        data, _ = await self._download(evidence, queued=queued)
+        mime = sniff_image_mime(data)
+        if mime is None:
+            record("media", "describe", "failed", stage="decode", code="media_ref_unavailable", retryable=False)
+            raise MediaRefPermanentError("内容不是可识别的图片")
+
         try:
             await recheck()
         except MediaEvidenceError as exc:
@@ -499,11 +507,9 @@ class MediaDescriber:
         ``break``，记一条 WARNING，其余证据原样留在队列里。
         """
         outcome = DescribeOutcome()
-        # **视频不进自动描述队列**：读视频是"她主动说要看"才发生的事
-        # （见 `domains/media/video.py`）。一视同仁地跑，等于把群里每一段
-        # 视频都送进视频模型——白烧 token，而她当时可能根本用不上。
+        # 语音由转写入口处理，视频由观看入口按需处理。
         pending = await self._service.pending(
-            window_id=window_id, limit=limit, exclude_kinds=("video",)
+            window_id=window_id, limit=limit, exclude_kinds=NON_IMAGE_KINDS
         )
         for evidence in pending:
             try:

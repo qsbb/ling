@@ -320,7 +320,7 @@ async def test_new_market_emoji_describes_only_the_selected_target_once(logged_i
 
     async def fake_fetch(ref):
         calls.append(ref)
-        return b"fake-jpeg", "image/jpeg"
+        return b"\xff\xd8\xfffake-jpeg", "image/jpeg"
 
     class Router:
         async def stream(self, cfg, *, profile, messages, allow_fallback):
