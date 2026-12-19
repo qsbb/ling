@@ -448,11 +448,21 @@ def record(
             if outcome in FAILURES
             else logging.INFO
         )
-        logger.log(
-            level,
-            message,
-            extra={"event_name": "diagnostic", "diagnostic": data, "trace_id": data["trace_id"]},
-        )
+        extra = {"event_name": "diagnostic", "diagnostic": data, "trace_id": data["trace_id"]}
+        # 容器日志只需区分中断原因。不要把整份诊断、原始结束帧或工具参数带出去。
+        if (
+            domain == "model" and action == "candidate" and code == "tool_stream_invalid"
+            and data.get("stage") in (
+                "tool_stop", "tool_length", "tool_content_filter", "tool_tool_calls",
+                "tool_eof", "tool_other",
+            )
+            and type(data.get("count")) is int
+        ):
+            extra["attributes"] = {
+                "code": code, "finish_reason": data["stage"].removeprefix("tool_"),
+                "tool_fragments": data["count"],
+            }
+        logger.log(level, message, extra=extra)
     except Exception:
         # Diagnostics must never change the outcome of the observed operation.
         return

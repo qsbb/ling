@@ -5,8 +5,10 @@ import json
 import httpx
 import pytest
 
+from ling.logging_setup import JsonFormatter
 from ling.models.openai_compatible import OpenAICompatibleProvider
 from ling.models.tool_wire import collect_wire
+from ling.ops import diagnostics
 from ling.ports.model import ChatMessageIn, ModelError, ModelRequest, ToolDefinition
 from tests.unit.test_chain_model_routing import _config, _primary, _router
 
@@ -74,12 +76,34 @@ async def test_wrong_tool_end_neither_executes_nor_opens_the_text_breaker(stream
         assert wire[0]["state"] == "stream_error"
         assert wire[0]["finish_reason"] == ({"untrusted-finish": "other", None: "eof"}.get(finish, finish))
         assert wire[0]["tool_fragments"] == 1
+        record = next(
+            r for r in reversed(caplog.records)
+            if getattr(r, "diagnostic", {}).get("code") == "tool_stream_invalid"
+        )
+        line = JsonFormatter(service="ling", version="test", role="worker").format(record)
+        assert json.loads(line)["attributes"] == {
+            "code": "tool_stream_invalid", "finish_reason": wire[0]["finish_reason"],
+            "tool_fragments": 1,
+        }
         for token in ("private-id", "private-args", "untrusted-finish"):
-            assert token not in str(wire) + caplog.text
+            assert token not in str(wire) + caplog.text + line
     responses.append([({"content": "ordinary"}, "stop")])
     text = [p.delta async for p, _ in router.stream(cfg, profile=ROLE, messages=messages)]
     assert "".join(text) == "ordinary"
     assert [item["model"] for item in requests] == [ROLE] * (router.BREAKER_THRESHOLD + 1)
+
+
+def test_tool_diagnostic_exports_only_known_reasons_and_integer_counts(caplog):
+    formatter = JsonFormatter(service="ling", version="test", role="worker")
+    for stage, count in (("tool_custom", 1), ("tool_eof", True), ("tool_length", -1)):
+        diagnostics.record("model", "candidate", "failed", code="tool_stream_invalid",
+                           stage=stage, count=count)
+        assert "attributes" not in json.loads(formatter.format(caplog.records[-1]))
+    diagnostics.record("model", "candidate", "failed", code="tool_stream_invalid",
+                       stage="tool_tool_calls", count=0, provider_id="private-provider")
+    assert json.loads(formatter.format(caplog.records[-1]))["attributes"] == {
+        "code": "tool_stream_invalid", "finish_reason": "tool_calls", "tool_fragments": 0,
+    }
 
 
 async def test_real_provider_faults_still_trip_breaker(stream):
