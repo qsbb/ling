@@ -1652,3 +1652,23 @@ def test_download_retry_upgrade_preserves_existing_media_and_downgrades() -> Non
         _run_alembic("downgrade", url, "0158_group_feedback")
         assert not ({"download_failures", "download_retry_at"} & _columns(url, "media_evidence").keys())
         assert asyncio.run(_fetch(url, "SELECT media_ref FROM media_evidence")) == [("example.jpg",)]
+
+
+def test_visual_retry_upgrade_keeps_download_state_and_downgrades() -> None:
+    with _temporary_database() as url:
+        previous = "0164_message_platform_mentions"
+        _run_alembic("upgrade", url, previous)
+        asyncio.run(_execute(url, """
+            INSERT INTO media_evidence
+            (id, actor_id, window_id, media_ref, dedupe_key, download_failures, created_at, updated_at)
+            VALUES ('ev', 'actor', 'window', 'example.jpg', 'key', 2, now(), now())
+        """))
+        _run_alembic("upgrade", url, "0165_media_vision_retry")
+        assert asyncio.run(_fetch(url, """
+            SELECT download_failures, vision_failures, vision_retry_at FROM media_evidence WHERE id = 'ev'
+        """)) == [(2, 0, None)]
+        _run_alembic("downgrade", url, previous)
+        assert not ({"vision_failures", "vision_retry_at"} & _columns(url, "media_evidence").keys())
+        assert asyncio.run(_fetch(url, "SELECT media_ref, download_failures FROM media_evidence")) == [
+            ("example.jpg", 2),
+        ]

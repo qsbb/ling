@@ -799,7 +799,8 @@ async def test_model_empty_reply_is_not_terminal(logged_in: TestEnv) -> None:  #
         svc = MediaEvidenceService(session, actor_id=ACTOR)
         view = await svc.get(evidence_id, window_id=WINDOW)
         assert view is not None and view.describe_failed_at is None
-        assert len(await svc.pending(window_id=WINDOW)) == 1
+        assert not await svc.pending(window_id=WINDOW)
+        assert view.vision_retry_at is not None and view.needs_description
 
 
 async def test_non_config_model_error_is_not_terminal_either(
@@ -845,7 +846,85 @@ async def test_non_config_model_error_is_not_terminal_either(
         assert view.describe_failed_at is None, (
             f"模型侧错误把证据标成了终态：{view.describe_failed_reason!r}"
         )
-        assert len(await svc.pending(window_id=WINDOW)) == 1, "证据离开了待办队列"
+        assert not await svc.pending(window_id=WINDOW)
+        assert view.vision_retry_at is not None and view.needs_description
+
+
+
+async def test_visual_failures_give_later_items_a_turn_and_resume_when_due(logged_in, monkeypatch):
+    from datetime import timedelta
+
+    from ling.domains.media import service
+
+    ids = [await _make_evidence(ref=f"obj/image_{i}.png") for i in range(6)]
+    now = service.utcnow()
+    monkeypatch.setattr(service, "utcnow", lambda: now)
+    requests = []
+    failing = True
+    router = _StubRouter()
+
+    async def fetch(ref):
+        requests.append(ref)
+        router._error = (
+            ModelError(ModelErrorKind.error, "model unavailable", retriable=True, http_status=500)
+            if failing and not ref.endswith("5.png") else None
+        )
+        return await _fetch_ok(ref)
+
+    async def tick():
+        async with session_scope() as db:
+            svc = MediaEvidenceService(db, actor_id=ACTOR)
+            reader = MediaDescriber(service=svc, fetch_media=fetch, router=router, config_reader=_StubConfig())
+            return await reader.describe_pending(window_id=WINDOW)
+
+    assert (await tick()).failed == 5
+    assert (await tick()).described == 1
+    assert requests == [f"obj/image_{i}.png" for i in range(6)]
+    now += service.VISION_RETRY_DELAYS[0] - timedelta(microseconds=1)
+    async with session_scope() as db:
+        svc = MediaEvidenceService(db, actor_id=ACTOR)
+        assert not await svc.windows_with_pending()
+        assert not await svc.pending(window_id=WINDOW)
+        item = await svc.get(ids[0], window_id=WINDOW)
+        assert item.vision_failures == 1 and item.download_failures == 0
+        assert item.vision_retry_at == now + timedelta(microseconds=1)
+
+    now += timedelta(microseconds=1)
+    failing = False
+    assert (await tick()).described == 5
+    async with session_scope() as db:
+        svc = MediaEvidenceService(db, actor_id=ACTOR)
+        assert not await svc.windows_with_pending()
+        assert await svc.defer_vision(item) is None
+        done = await svc.get(ids[0], window_id=WINDOW)
+        assert done.description and done.vision_failures == 0 and not done.vision_retry_at
+
+
+async def test_vision_retry_budget_does_not_disable_explicit_reads(logged_in, monkeypatch):
+    from ling.domains.media import service
+
+    key = await _make_evidence()
+    now = service.utcnow()
+    monkeypatch.setattr(service, "utcnow", lambda: now)
+    router = _StubRouter(text="")
+    for delay in (*service.VISION_RETRY_DELAYS, None):
+        async with session_scope() as db:
+            svc = MediaEvidenceService(db, actor_id=ACTOR)
+            reader = MediaDescriber(service=svc, fetch_media=_fetch_ok, router=router, config_reader=_StubConfig())
+            assert (await reader.describe_pending(window_id=WINDOW)).failed == 1
+            assert not await svc.windows_with_pending()
+            item = await svc.get(key, window_id=WINDOW)
+            assert item.vision_retry_at == (now + delay if delay else None)
+            assert item.describe_failed_at is None and item.needs_description == bool(delay)
+        if delay:
+            now += delay
+
+    router._text = "reviewed"
+    async with session_scope() as db:
+        svc = MediaEvidenceService(db, actor_id=ACTOR)
+        reader = MediaDescriber(service=svc, fetch_media=_fetch_ok, router=router, config_reader=_StubConfig())
+        assert not await svc.pending(window_id=WINDOW)
+        assert await reader.describe_one(await svc.get(key, window_id=WINDOW)) == "reviewed"
 
 
 async def test_windows_with_pending_excludes_permanently_failed_only(

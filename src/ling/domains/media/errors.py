@@ -89,6 +89,8 @@ class MediaDescribeError(Exception):
         self.terminal = terminal
         self.source = source
         self.model_kind = model_kind
+        self.attempt: int | None = None
+        self.next_retry_at: str | None = None
 
     @property
     def permanent_ref(self) -> bool:

@@ -2849,6 +2849,8 @@ class MediaEvidenceRow(Base, TimestampMixin):
     # Temporary download faults pause automatic work only. An explicit read can still succeed.
     download_failures: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
     download_retry_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    vision_failures: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    vision_retry_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     source_event_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
     dedupe_key: Mapped[str] = mapped_column(String(192))
     expires_at: Mapped[datetime | None] = mapped_column(

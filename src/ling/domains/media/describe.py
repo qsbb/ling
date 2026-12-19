@@ -192,7 +192,8 @@ def _reading(evidence: EvidenceView) -> Iterator[None]:
             elif exc.source == SOURCE_MODEL:
                 record("media", "describe", "failed",
                        stage="configuration" if exc.is_config_failure else "vision",
-                       code=str(exc.model_kind or "provider_error"), retryable=exc.retriable)
+                       code=str(exc.model_kind or "empty"), retryable=exc.retriable,
+                       next_retry_at=exc.next_retry_at, attempt=exc.attempt)
             raise
         except MediaReadError:
             record("media", "describe", "failed", stage="decode", code="video_unreadable")
@@ -292,7 +293,15 @@ class MediaDescriber:
 
     async def describe_one(self, evidence: EvidenceView, *, queued: bool = False) -> str:
         with _reading(evidence):
-            return await self._describe_one(evidence, queued=queued)
+            try:
+                return await self._describe_one(evidence, queued=queued)
+            except MediaDescribeError as exc:
+                if queued and exc.source == SOURCE_MODEL and not exc.is_config_failure:
+                    due = await self._service.defer_vision(evidence)
+                    exc.attempt = evidence.vision_failures + 1
+                    exc.next_retry_at = due.isoformat() if due else None
+                    exc.retriable = due is not None
+                raise
 
     async def _describe_one(self, evidence: EvidenceView, *, queued: bool) -> str:
         """描述一条证据并写回。返回描述文本。
@@ -306,7 +315,7 @@ class MediaDescriber:
         | 引用 ``SOURCE_REF`` | 越界、超限、形式不支持、内容为空 | False | **True** |
         | 模型 ``SOURCE_MODEL`` | 401、密钥缺失、职责未绑定、超时 | 视情况 | False |
         | 业务 ``SOURCE_BUSINESS`` | 撤权、过期、窗口不匹配 | False | True（非 ref） |
-        | 其余 ``SOURCE_OTHER`` | 网络抖动、模型返回空 | True | False |
+        | 其余 ``SOURCE_OTHER`` | 下载时网络抖动 | True | False |
 
         模型侧**永远**不标终态：密钥配错一次不该把队列里所有证据标死，
         否则修好密钥后它们已不在 ``pending()`` 里，再也不会重试。
@@ -333,10 +342,7 @@ class MediaDescriber:
             raise MediaDescribeError(str(exc), retriable=False, terminal=True, source=SOURCE_BUSINESS) from exc
         text = await self._ask_vision(data, mime, before_fallback=recheck)
         if not text.strip():
-            # 空回复等于没看到。留空，不写占位符，下一轮再试。
-            # 这是**模型**的临时状态（限流、截断、空 delta），不是引用坏了。
-            record("media", "describe", "failed", stage="vision", code="empty", retryable=True)
-            raise MediaDescribeError("模型没有返回任何描述", source=SOURCE_OTHER)
+            raise MediaDescribeError("模型没有返回任何描述", source=SOURCE_MODEL)
 
         try:
             view = await self._service.describe(
@@ -494,7 +500,7 @@ class MediaDescriber:
         引用每一轮都被重新捞出来重试（每 60 秒一次，永远停不下来）。
         终态必须写进库，队列才真的会停下来。
 
-        临时下载失败限次退避，模型超时保留待办。两者都不标成引用永久失效。
+        下载和视觉调用分别限次退避。暂停自动处理后，仍可在授权有效期内主动读取。
 
         ## 为什么模型侧 ``auth`` / ``missing_secret`` 不标终态、而且整轮中止
 

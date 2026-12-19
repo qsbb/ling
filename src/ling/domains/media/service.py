@@ -179,6 +179,8 @@ class EvidenceView:
     describe_failed_reason: str | None = None
     download_failures: int = 0
     download_retry_at: datetime | None = None
+    vision_failures: int = 0
+    vision_retry_at: datetime | None = None
 
     @property
     def fact_eligible(self) -> bool:
@@ -202,12 +204,15 @@ class EvidenceView:
             self.description is None and self.describe_failed_at is None
             and self.download_failures <= len(DOWNLOAD_RETRY_DELAYS)
             and (self.download_failures == 0 or self.download_retry_at is not None)
+            and self.vision_failures <= len(VISION_RETRY_DELAYS)
+            and (self.vision_failures == 0 or self.vision_retry_at is not None)
         )
 
 
 # Keep new work moving between automatic attempts. After the last failure,
 # leave the evidence available to authorized explicit reads until its own expiry.
 DOWNLOAD_RETRY_DELAYS = (timedelta(minutes=2), timedelta(minutes=10), timedelta(hours=1))
+VISION_RETRY_DELAYS = DOWNLOAD_RETRY_DELAYS
 
 
 def _ready_for_description(actor_id: str, exclude_kinds: Sequence[str]) -> ColumnElement[bool]:
@@ -217,6 +222,8 @@ def _ready_for_description(actor_id: str, exclude_kinds: Sequence[str]) -> Colum
         row.actor_id == actor_id, row.description.is_(None), row.describe_failed_at.is_(None),
         row.download_failures <= len(DOWNLOAD_RETRY_DELAYS),
         or_(row.download_failures == 0, row.download_retry_at <= now),
+        row.vision_failures <= len(VISION_RETRY_DELAYS),
+        or_(row.vision_failures == 0, row.vision_retry_at <= now),
         or_(row.expires_at.is_(None), row.expires_at > now),
         readable_media_evidence(now=now),
     ]
@@ -381,6 +388,8 @@ class MediaEvidenceService:
         row.describe_failed_reason = None
         row.download_failures = 0
         row.download_retry_at = None
+        row.vision_failures = 0
+        row.vision_retry_at = None
         row.updated_at = utcnow()
         await self._session.flush()
         return _view(row)
@@ -415,23 +424,32 @@ class MediaEvidenceService:
         raise MediaEvidenceError(DESCRIPTION_DENIED)
 
     async def defer_download(self, evidence: EvidenceView) -> datetime | None:
-        """Advance only the pending version that actually failed, never a newer success."""
-        attempt = evidence.download_failures
-        if attempt > len(DOWNLOAD_RETRY_DELAYS):
+        return await self._defer(evidence, vision=False)
+
+    async def defer_vision(self, evidence: EvidenceView) -> datetime | None:
+        return await self._defer(evidence, vision=True)
+
+    async def _defer(self, evidence: EvidenceView, *, vision: bool) -> datetime | None:
+        """Advance only the pending version that failed, never a later result."""
+        row = MediaEvidenceRow
+        attempt = evidence.vision_failures if vision else evidence.download_failures
+        delays = VISION_RETRY_DELAYS if vision else DOWNLOAD_RETRY_DELAYS
+        if attempt > len(delays):
             return None
         now = utcnow()
-        due = now + DOWNLOAD_RETRY_DELAYS[attempt] if attempt < len(DOWNLOAD_RETRY_DELAYS) else None
+        due = now + delays[attempt] if attempt < len(delays) else None
         if due and evidence.expires_at and due >= evidence.expires_at:
-            # Keep the real attempt count. A failed item with no due time is paused.
             due = None
-        row = MediaEvidenceRow
+        failures = row.vision_failures if vision else row.download_failures
+        retry_at = row.vision_retry_at if vision else row.download_retry_at
         return await self._session.scalar(
             update(row).where(
                 row.id == evidence.evidence_id, row.window_id == evidence.window_id,
-                row.actor_id == self._actor_id, row.download_failures == attempt,
-                row.media_ref == evidence.media_ref, row.description.is_(None), row.describe_failed_at.is_(None),
-            ).values(download_failures=attempt + 1, download_retry_at=due, updated_at=now)
-            .returning(row.download_retry_at)
+                row.actor_id == self._actor_id, row.download_failures == evidence.download_failures,
+                row.vision_failures == evidence.vision_failures, row.media_ref == evidence.media_ref,
+                row.description.is_(None), row.describe_failed_at.is_(None),
+            ).values({failures: attempt + 1, retry_at: due, row.updated_at: now})
+            .returning(retry_at)
         )
 
     async def mark_describe_failed(
@@ -459,7 +477,7 @@ class MediaEvidenceService:
                 row.id == evidence_id, row.actor_id == self._actor_id, row.window_id == window_id,
                 row.description.is_(None), row.describe_failed_at.is_(None),
                 or_(row.expires_at.is_(None), row.expires_at > now),
-            ).values(download_retry_at=None, describe_failed_at=now,
+            ).values(download_retry_at=None, vision_retry_at=None, describe_failed_at=now,
                      describe_failed_reason=reason.strip()[:200], updated_at=now)
             .returning(row).execution_options(populate_existing=True, synchronize_session=False)
         )
@@ -526,7 +544,8 @@ class MediaEvidenceService:
                 MediaEvidenceRow.window_id == window_id,
                 _ready_for_description(self._actor_id, exclude_kinds),
             ).order_by(
-                func.coalesce(MediaEvidenceRow.download_retry_at, MediaEvidenceRow.created_at),
+                func.greatest(MediaEvidenceRow.download_retry_at, MediaEvidenceRow.vision_retry_at,
+                              MediaEvidenceRow.created_at),
                 MediaEvidenceRow.created_at, MediaEvidenceRow.id,
             ).limit(limit)
         )
@@ -604,7 +623,7 @@ class MediaEvidenceService:
         `describe_pending` 又捞不到东西——空转，而且日志里看不出原因。
         """
         row = MediaEvidenceRow
-        ready = func.coalesce(row.download_retry_at, row.created_at)
+        ready = func.greatest(row.download_retry_at, row.vision_retry_at, row.created_at)
         windows = await self._session.scalars(
             select(row.window_id).where(_ready_for_description(self._actor_id, exclude_kinds))
             .group_by(row.window_id).order_by(func.min(ready), row.window_id).limit(limit)
@@ -701,6 +720,8 @@ def _view(row: MediaEvidenceRow) -> EvidenceView:
         describe_failed_reason=row.describe_failed_reason,
         download_failures=row.download_failures,
         download_retry_at=row.download_retry_at,
+        vision_failures=row.vision_failures,
+        vision_retry_at=row.vision_retry_at,
     )
 
 
