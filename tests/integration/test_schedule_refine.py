@@ -788,6 +788,46 @@ async def _refine_events() -> list[OutboxEvent]:
         )
 
 
+@pytest.mark.parametrize("constraint", ["rolling", "calls", "tokens"])
+async def test_scan_skips_blocked_windows_and_resumes_after_budget_returns(web_env, constraint):
+    from ling import worker
+    from ling.domains.agenda import timeline
+
+    await _seed_routine()
+    await _seed_day()
+
+    async def scan(minute):
+        async with session_scope() as db:
+            return await worker._schedule_refine(db, actor_id=ACTOR, now=_at(minute), timezone=TZ)
+
+    assert await scan(8 * 60)
+    result, router = await _refine(_at(8 * 60), responses=['{"parent_id":"other","children":[]}'])
+    assert result.reason_code == "refine_invalid" and router.calls == 1
+
+    if constraint != "rolling":
+        # Keep the same plan day but move the reservation outside the rolling window.
+        async with session_scope() as db:
+            call = await db.scalar(select(BehaviorModelCallRow))
+            call.created_at = _at(5 * 60)
+            if constraint == "tokens":
+                call.actual_tokens = timeline.REFINE_DAILY_TOKEN_BUDGET
+            else:
+                for index in range(1, timeline.REFINE_MAX_CALLS_PER_DAY):
+                    db.add(BehaviorModelCallRow(
+                        id=f"prior{index}", actor_id=ACTOR, plan_day=DAY, kind=timeline.REFINE_KIND,
+                        idempotency_key=f"prior{index}", attempt=1, state="failed",
+                        reserved_input_tokens=0, reserved_output_tokens=0, created_at=call.created_at,
+                    ))
+    for minute in (541, 542, 543):
+        assert await scan(minute) is None
+    assert len(await _refine_events()) == 1
+
+    # The next segment is outside the rolling window, but still on the same plan day.
+    next_event = await scan(13 * 60)
+    assert bool(next_event) == (constraint == "rolling")
+    assert len(await _calls()) == (timeline.REFINE_MAX_CALLS_PER_DAY if constraint == "calls" else 1)
+
+
 async def test_scan_enqueues_refine_once_per_window(
     web_env: TestEnv, monkeypatch: pytest.MonkeyPatch  # noqa: ARG001
 ) -> None:

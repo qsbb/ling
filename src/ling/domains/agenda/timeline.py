@@ -2718,6 +2718,12 @@ async def _day_call_totals(
     return calls, budget
 
 
+def _has_call_budget(
+    calls: int, tokens: int, *, reserved: int, max_calls: int | None, daily_token_budget: int
+) -> bool:
+    return (max_calls is None or calls < max_calls) and tokens + reserved <= daily_token_budget
+
+
 async def _reserve_call(
     session: AsyncSession,
     *,
@@ -2751,10 +2757,10 @@ async def _reserve_call(
     )
     # ``max_calls=None`` = 不按次数限制（只守 token 额度）。媒体域明确要求
     # 去掉次数上限；日程仍传具体数字，行为不变。
-    if max_calls is not None and calls >= max_calls:
-        return None
-    reserved = reserved_input_tokens + reserved_output_tokens
-    if budget + reserved > daily_token_budget:
+    if not _has_call_budget(
+        calls, budget, reserved=reserved_input_tokens + reserved_output_tokens,
+        max_calls=max_calls, daily_token_budget=daily_token_budget,
+    ):
         return None
     if attempt is None:
         attempt = calls + 1
@@ -5400,6 +5406,19 @@ async def _recent_refine_calls(
     )
 
 
+async def can_enqueue_refinement(
+    session: AsyncSession, *, actor_id: str, plan_day: date, now: datetime
+) -> bool:
+    """Read the current ledger without reserving anything. The worker rechecks before spending."""
+    if await _recent_refine_calls(session, actor_id=actor_id, now=now) >= REFINE_ROLLING_MAX_CALLS:
+        return False
+    calls, tokens = await _day_call_totals(session, actor_id=actor_id, plan_day=plan_day, kind=REFINE_KIND)
+    return _has_call_budget(
+        calls, tokens, reserved=REFINE_RESERVED_INPUT_TOKENS + REFINE_RESERVED_OUTPUT_TOKENS,
+        max_calls=REFINE_MAX_CALLS_PER_DAY, daily_token_budget=REFINE_DAILY_TOKEN_BUDGET,
+    )
+
+
 async def _commit_refinement(
     session: AsyncSession,
     *,
@@ -6592,6 +6611,7 @@ __all__ = [
     "load_coarse_segments",
     "load_day_plan",
     "load_future_intents",
+    "can_enqueue_refinement",
     "load_refine_target",
     "load_segments",
     "load_segments_at",

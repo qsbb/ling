@@ -6526,20 +6526,17 @@ async def _schedule_refine(
 ) -> str | None:
     """投递一次近窗细化（幂等键 = ``refine:{plan_id}:{revision}:{window_start}``）。
 
-    扫描本身**零模型**：只回答"现在有没有该细化的父段"。选择规则完全在
-    `timeline.load_refine_target` 里（最早未细化段 + 60 分钟触发 + 未来 3 小时
-    窗口），所以重复扫描要么没有目标，要么落在同一个幂等键上——不会被
-    每 60 秒的扫描反复投递、也不会每 5 分钟换一个父段重烧调用。
-
-    预算/滚动额度/失败不重试这些闸门在 `refine_work` 里（那里有事务和账本）；
-    这里只负责"到期投一次"。
+    父段开始后窗口起点会随分钟变化。入队前只读检查额度，避免生成已知
+    无法执行的新任务。执行时仍由 refine_work 核对目标、预算和租约。
     """
-    from ling.domains.agenda.timeline import load_refine_target
+    from ling.domains.agenda.timeline import can_enqueue_refinement, load_refine_target
 
     target = await load_refine_target(
         session, actor_id=actor_id, now=now, timezone=timezone
     )
-    if target is None:
+    if target is None or not await can_enqueue_refinement(
+        session, actor_id=actor_id, plan_day=target.plan_day, now=now
+    ):
         return None
     key = target.idempotency_key
     enqueued = await _enqueue_once(
