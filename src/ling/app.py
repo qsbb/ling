@@ -503,11 +503,12 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
 
     intake_sync = asyncio.create_task(run_sync(settings, app), name="onebot-intake-api")
     recovery_worker = asyncio.create_task(recovery_loop(app), name="onebot-receive-only")
+    from ling.api.backup_health import publish_backup_health
     from ling.ops import diagnostics as diag
     from ling.ops.event_archive import archive_events
 
     try:
-        async with archive_events("api"):
+        async with archive_events("api"), publish_backup_health(settings):
             diag.record("service", "startup", "succeeded", stage="ready")
             try:
                 yield

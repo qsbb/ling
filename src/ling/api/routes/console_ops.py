@@ -204,7 +204,7 @@ def _unread() -> tuple[Any, ...]:
 
 @router.get("/maintenance/overview")
 async def overview(request: Request, session: DbSession, auth: OwnerAuth, settings: SettingsDep) -> dict[str, Any]:
-    status = await collect_status(session)
+    status = await collect_status(session, data_dir=settings.data_dir)
     checks: list[dict[str, Any]] = []
     for item in status["items"]:
         name = item["name"]

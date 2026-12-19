@@ -18,7 +18,8 @@ from fastapi import APIRouter, Request
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from ling.api.deps import DbSession
+from ling.api.backup_health import backup_check
+from ling.api.deps import DbSession, SettingsDep
 from ling.api.guards import OwnerAuth, OwnerWriteAction
 from ling.infra.models import MemoryEpisode, MemoryRow, OutboxEvent, Turn
 
@@ -30,14 +31,13 @@ OUTBOX_OLDEST_WARN_MINUTES = 30
 DEAD_LETTER_WARN = 1
 STUCK_TURN_WARN_MINUTES = 15
 DISK_FREE_WARN_GB = 2.0
-BACKUP_AGE_WARN_HOURS = 48
 
 
 def _severity(item: dict) -> str:
     return str(item.get("severity") or "ok")
 
 
-async def collect_status(session: AsyncSession) -> dict:
+async def collect_status(session: AsyncSession, *, data_dir: Path | None = None) -> dict:
     """收集运维状态（供端点和告警推送共用）。
 
     抽成函数而不是只留在路由里：推送需要同一份判断，
@@ -142,40 +142,11 @@ async def collect_status(session: AsyncSession) -> dict:
     )
 
     # --- 3) 备份新鲜度 ---
-    backup_dir = os.environ.get("LING_BACKUP_DIR") or ""
-    backup_age_hours = None
-    if backup_dir and Path(backup_dir).is_dir():
-        dumps = sorted(
-            Path(backup_dir).glob("*.dump"), key=lambda p: p.stat().st_mtime, reverse=True
-        )
-        if dumps:
-            backup_age_hours = round(
-                (now.timestamp() - dumps[0].stat().st_mtime) / 3600, 1
-            )
-    items.append(
-        {
-            "name": "backup_age_hours",
-            "value": backup_age_hours,
-            "severity": (
-                "ok"
-                if backup_age_hours is not None
-                and backup_age_hours < BACKUP_AGE_WARN_HOURS
-                else "warn"
-            ),
-            "action": (
-                None
-                if backup_age_hours is not None
-                and backup_age_hours < BACKUP_AGE_WARN_HOURS
-                else (
-                    "超过 48 小时没有新备份，或未配置 LING_BACKUP_DIR；"
-                    "个人服务器只有一份数据源，丢了不会因为只有一个用户而变轻"
-                )
-            ),
-        }
-    )
+    if data_dir is None:
+        data_dir = Path(os.environ.get("LING_DATA_DIR") or ".")
+    items.append(backup_check(data_dir, now))
 
     # --- 4) 磁盘余量 ---
-    data_dir = os.environ.get("LING_DATA_DIR") or "."
     free_gb = None
     try:
         free_gb = round(shutil.disk_usage(data_dir).free / (1024**3), 2)
@@ -208,9 +179,9 @@ async def collect_status(session: AsyncSession) -> dict:
 
 
 @router.get("/ops")
-async def ops_status(session: DbSession, auth: OwnerAuth) -> dict:
+async def ops_status(session: DbSession, auth: OwnerAuth, settings: SettingsDep) -> dict:
     """运维状态：把"可能出问题的地方"变成可执行的告警项。"""
-    return await collect_status(session)
+    return await collect_status(session, data_dir=settings.data_dir)
 
 
 @router.post("/ops/notify")
@@ -218,7 +189,7 @@ async def ops_notify(session: DbSession, auth: OwnerWriteAction, request: Reques
     """手动触发一次告警推送（便于验证 webhook 配好没有）。"""
     from ling.ops.notify import notify_if_needed
 
-    status = await collect_status(session)
+    status = await collect_status(session, data_dir=request.app.state.settings.data_dir)
     url = getattr(request.app.state.settings, "alert_webhook_url", "") or ""
     return await notify_if_needed(
         session, status=status, webhook_url=url, base_url=str(request.base_url)

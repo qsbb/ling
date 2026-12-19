@@ -5987,14 +5987,14 @@ async def check_and_notify_alerts() -> dict:
         from ling.api.routes.ops import collect_status
 
         async with session_scope() as session:
-            status = await collect_status(session)
+            status = await collect_status(session, data_dir=settings.data_dir)
             if not url:
                 # 没配推送目标也要留下痕迹：日志里能看出"当时有告警"
                 if status.get("status") != "ok":
                     logger.warning(
                         "运维告警（未配置 LING_ALERT_WEBHOOK_URL，仅记日志）: %s",
                         ", ".join(
-                            i["name"]
+                            f"{i['name']}({i['reason']})" if i.get("reason") else i["name"]
                             for i in status["items"]
                             if i.get("severity") != "ok"
                         ),
