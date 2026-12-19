@@ -15,7 +15,7 @@ from sqlalchemy import delete, insert, select, text
 
 from ling.api.observability import _ROUTE_ACTIONS
 from ling.audit import _AUDIT_MESSAGES, _SECURITY_MESSAGES
-from ling.infra.db import independent_session_scope
+from ling.infra.db import independent_session_scope, session_scope
 from ling.infra.models import ConsoleEvent
 from ling.logging_setup import ContextFilter
 from ling.ops import diagnostics as diag
@@ -336,16 +336,27 @@ class ArchiveHandler(logging.Handler):
                 # Sequence allocation alone would let a later commit hide an earlier one.
                 await session.execute(text("SELECT pg_advisory_xact_lock(710238175291)"))
                 await session.execute(insert(ConsoleEvent), [_prepare(row) for row in batch])
-                loop = asyncio.get_running_loop()
-                if loop.time() >= self._clean_after:
-                    await _trim(session)
-                    self._clean_after = loop.time() + 60
         except Exception:
             self.acquire()
             try:
                 self.lost += len(batch) + max(0, lost - 1)
             finally:
                 self.release()
+            return
+
+        # Retention must never roll back a committed batch or occupy the writer's lock.
+        loop = asyncio.get_running_loop()
+        if loop.time() >= self._clean_after:
+            self._clean_after = loop.time() + 60
+            try:
+                async with asyncio.timeout(3), session_scope() as cleanup:
+                    if await cleanup.scalar(text("SELECT pg_try_advisory_xact_lock(710238175292)")):
+                        await _trim(cleanup)
+            except Exception as exc:
+                logging.getLogger(__name__).warning(
+                    "归档清理本轮未完成（%s），已保留新增事件", type(exc).__name__,
+                    extra={"buffer_exclude": True},
+                )
 
 
 @asynccontextmanager

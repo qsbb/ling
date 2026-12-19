@@ -115,6 +115,51 @@ async def test_real_groups_and_legacy_log_obey_roles(logged_in: TestEnv, caplog)
     assert (await env.client.get(URL + "/export")).status_code == 403
 
 
+async def test_slow_trim_cannot_undo_archive_or_trigger_cleanup_every_second(logged_in, monkeypatch, caplog):
+    from sqlalchemy import text
+
+    from ling.ops import event_archive
+
+    handler = ArchiveHandler("worker")
+    calls = []
+
+    async def slow_trim(session):
+        calls.append(True)
+        await session.execute(text("SELECT pg_sleep(3.25)"))
+
+    def add_event():
+        event = logging.LogRecord("ling.worker", logging.INFO, "", 1, "sample", (), None)
+        event.event_name = "delivery_reconciled"
+        handler.emit(event)
+
+    async def events():
+        async with session_scope() as session:
+            return list(await session.scalars(
+                select(ConsoleEvent.payload["event_name"].as_string())
+                .where(ConsoleEvent.payload["process"].as_string() == "worker")
+                .order_by(ConsoleEvent.cursor)
+            ))
+
+    monkeypatch.setattr(event_archive, "_trim", slow_trim)
+    add_event()
+    await handler.flush_batch()
+    assert handler.lost == 0
+    assert await events() == ["delivery_reconciled"]
+    assert calls == [True] and "归档清理" in caplog.text
+    add_event()
+    await handler.flush_batch()
+    assert calls == [True]
+    assert await events() == ["delivery_reconciled"] * 2
+
+    # Cleanup can run normally at its next deadline. A real write loss must still be visible.
+    monkeypatch.setattr(event_archive, "_trim", _trim)
+    handler._clean_after = 0
+    handler.lost = 1
+    add_event()
+    await handler.flush_batch()
+    assert (await events())[-2:] == ["archive_gap", "delivery_reconciled"]
+
+
 async def test_archive_gap_survives_filters_and_retention(logged_in: TestEnv):
     handler = ArchiveHandler("worker")
     handler.lost = 2

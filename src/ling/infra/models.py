@@ -4436,6 +4436,15 @@ class OneBotRecoveryInput(Base):
 
 class ConsoleEvent(Base):
     __tablename__ = "console_events"
+    # Each retention scan walks just its own descending cursor range.
+    __table_args__ = (
+        Index("ix_console_retention_group", "cursor",
+              postgresql_where=sa.text("diag_group IS NOT NULL")),
+        Index("ix_console_retention_operation", "cursor",
+              postgresql_where=sa.text("diag_group IS NULL AND diag_operation IS NOT NULL")),
+        Index("ix_console_retention_service", "cursor",
+              postgresql_where=sa.text("diag_group IS NULL AND diag_operation IS NULL")),
+    )
     diag_time: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), index=True)
     diag_operation: Mapped[str | None] = mapped_column(String(64), index=True)
     diag_group: Mapped[str | None] = mapped_column(String(32), index=True)
