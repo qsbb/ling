@@ -49,6 +49,7 @@ from ling.infra.models import (
     Window,
 )
 from ling.kernel.visibility import is_group_window_ref
+from ling.ports.channel import ChannelError, ChannelErrorKind
 
 if TYPE_CHECKING:
     # 只在注解里用：`ling.ports.channel` 是这个模块的下游依赖，
@@ -82,6 +83,7 @@ class ReconcileReport:
     scanned: int = 0
     delivered: int = 0
     still_uncertain: int = 0
+    query_errors: int = 0  # 查询异常单独统计，不等同于投递失败。
     failed: int = 0
     pending_scanned: int = 0
     resumed: int = 0
@@ -374,7 +376,7 @@ async def reconcile_deliveries(
     """对账 + 续发各跑一轮。**任何一条失败都不影响其它条**。
 
     ``connector_for(channel)`` 由调用方给（worker 里按渠道构造连接器）。
-    拿不到连接器就跳过——没有渠道可问时"保持 uncertain"才是诚实的。
+    连接器不可用时保留未知状态并延后核对，不凭查询错误判定投递失败。
     """
     from ling.capabilities.chunking import plan_parts
     from ling.ports.channel import OutboundMessage
@@ -385,14 +387,14 @@ async def reconcile_deliveries(
 
     # ---------------------------------------------------------------- 1) 对账
     for operation_id, channel, window_ref, instance_id in await _due_uncertain():
-        if instance_id is not None and connector_for_target is not None:
-            connector = await connector_for_target(channel, window_ref, instance_id)
-        else:
-            connector = await _resolve(connector_for, channel, connector_for_window, window_ref)
-        if connector is None:
-            continue
         report.scanned += 1
         try:
+            if instance_id is not None and connector_for_target is not None:
+                connector = await connector_for_target(channel, window_ref, instance_id)
+            else:
+                connector = await _resolve(connector_for, channel, connector_for_window, window_ref)
+            if connector is None:
+                raise ChannelError(ChannelErrorKind.unreachable, "投递连接器暂不可用")
             async with session_scope() as session:
                 outcome = await DeliveryService(session).reconcile(
                     connector, operation_id
@@ -403,11 +405,24 @@ async def reconcile_deliveries(
                     if operation is not None:
                         await settle_outcome(session, operation, outcome.receipt)
         except Exception as exc:  # noqa: BLE001 - 单条失败不能吞掉整轮
-            logger.warning(
-                "对账失败（保持 uncertain）：op=%s %s", operation_id, type(exc).__name__
-            )
+            report.query_errors += 1
+            code = exc.kind.value if isinstance(exc, ChannelError) else "reconcile_error"
+            # The query transaction has rolled back. Do not invent a receipt or replay the send.
+            state = None
+            try:
+                async with session_scope() as retry_session:
+                    state = await DeliveryService(retry_session).record_reconcile_error(operation_id, code)
+            except Exception as persist_error:
+                logger.error("对账退避记录失败 op=%s %s", operation_id, type(persist_error).__name__)
+            if state == OperationState.succeeded.value:
+                report.delivered += 1
+            elif state == OperationState.failed.value:
+                report.failed += 1
+            else:
+                report.still_uncertain += 1
+            logger.warning("回执查询异常 op=%s %s kind=%s", operation_id, type(exc).__name__, code)
             report.details.append(
-                {"operation_id": operation_id, "state": "error", "error": type(exc).__name__}
+                {"operation_id": operation_id, "state": state, "error": type(exc).__name__, "code": code}
             )
             await sleeper(RECONCILE_PAUSE_SECONDS)
             continue

@@ -657,6 +657,17 @@ class DeliveryService:
 
     # ------------------------------------------------------------ 对账
 
+    async def record_reconcile_error(self, operation_id: str, code: str) -> str | None:
+        """Record backoff in a fresh transaction after a failed receipt lookup."""
+        operation = await self._session.get(Operation, operation_id, with_for_update=True, populate_existing=True)
+        if operation is None or operation.kind != "delivery":
+            return None
+        # A receipt or another worker's backoff may have arrived since the scan.
+        now = utcnow()
+        if operation.state == OperationState.uncertain.value and reconcile_due(operation.payload, now=now):
+            _record_reconcile_attempt(operation, now=now, error=code)
+        return operation.state
+
     async def reconcile(self, connector: ChannelConnector, operation_id: str) -> DeliveryOutcome:
         """对账不确定投递：查平台真实状态，**不重发**。
 
@@ -832,12 +843,16 @@ class DeliveryService:
         )
 
 
-def _record_reconcile_attempt(operation: Operation, *, now: datetime) -> None:
+def _record_reconcile_attempt(operation: Operation, *, now: datetime, error: str | None = None) -> None:
     """未核实的投递只推迟或结束查询，始终保留 uncertain，禁止重发。"""
     payload = dict(operation.payload or {})
     attempts = int(payload.get("reconcile_attempts") or 0) + 1
     payload["reconcile_attempts"] = attempts
     payload["reconcile_at"] = now.isoformat()
+    if error is None:
+        payload.pop("reconcile_error", None)
+    else:
+        payload["reconcile_error"] = error
     payload.pop("reconcile_next_at", None)
     if operation.state != OperationState.uncertain.value:
         payload["reconciled"] = True

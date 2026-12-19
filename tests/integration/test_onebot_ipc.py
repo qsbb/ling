@@ -460,6 +460,101 @@ async def test_blocked_before_send_releases_only_its_own_claim(logged_in):
     assert sent == ["重新决策后的草稿", "原稿"]
 
 
+async def test_archived_window_receipt_error_is_bounded(logged_in, unused_tcp_port, monkeypatch):
+    from ling.capabilities.channels import load_window_connector
+    from ling.capabilities.delivery import (
+        RECONCILE_MAX_AGE_SECONDS,
+        RECONCILE_MAX_ATTEMPTS,
+        reconcile_due,
+    )
+    from ling.domains.goals.delivery_reconcile import reconcile_deliveries
+    from ling.infra.models import DeliveryReceiptRow, Operation
+    from ling.infra.onebot_identity import account_digest
+
+    env = logged_in
+    monkeypatch.setattr("ling.config.get_settings", lambda: env.settings)
+    async with _live(env, unused_tcp_port) as (conn, frames):
+        _, ref = await _due(env, conn)
+        connector = await load_window_connector("onebot", ref, instance_key=("onebot", INSTANCE))
+
+        def operation(key, age=0, attempts=0):
+            return Operation(
+                id=key, actor_id=env.settings.actor_id, subject_id=env.subject_id,
+                kind="delivery", state="uncertain", created_at=utcnow() - timedelta(seconds=age),
+                payload=dict(channel="onebot", instance=conn.instance_id, window_ref=ref,
+                             target_instance_id=INSTANCE, is_group=False, onebot_account=account_digest(ACCOUNT),
+                             text_digest="test", reconcile_attempts=attempts),
+            )
+
+        async def run():
+            return await reconcile_deliveries(connector_for=lambda _: connector, pause=lambda _: asyncio.sleep(0))
+
+        async with session_scope() as db:
+            window = await db.get(Window, "w_ipc")
+            window.archived = True
+            db.add_all([operation("fresh"), operation("old", RECONCILE_MAX_AGE_SECONDS + 1),
+                        operation("last", attempts=RECONCILE_MAX_ATTEMPTS - 1)])
+
+        first = await run()
+        assert first.scanned == first.still_uncertain == 3
+        assert first.query_errors == 3
+        assert first.delivered == first.failed == 0
+        assert not (await run()).scanned
+        assert not any(f["action"] == "get_friend_msg_history" for f in frames)
+        async with session_scope() as db:
+            assert not await db.scalar(select(DeliveryReceiptRow))
+            for key in ("fresh", "old", "last"):
+                op = await db.get(Operation, key)
+                assert op.state == "uncertain" and not reconcile_due(op.payload)
+                assert op.payload["reconcile_error"] == "unauthorized"
+                assert op.payload["reconcile_attempts"] == (RECONCILE_MAX_ATTEMPTS if key == "last" else 1)
+                assert bool(op.payload.get("reconcile_expired")) == (key != "fresh")
+            window = await db.get(Window, "w_ipc")
+            window.archived = False
+            op = await db.get(Operation, "fresh")
+            op.payload = dict(op.payload, reconcile_next_at=utcnow().isoformat())
+        again = await run()
+        assert again.scanned == again.still_uncertain == 1 and again.query_errors == 0
+        assert [f["action"] for f in frames].count("get_friend_msg_history") == 1
+        assert not any(f["action"].startswith("send") for f in frames)
+        async with session_scope() as db:
+            fresh = await db.get(Operation, "fresh")
+            assert "reconcile_error" not in fresh.payload and fresh.payload["reconcile_attempts"] == 2
+
+
+async def test_receipt_error_respects_concurrent_confirmation_and_survives_rollback(logged_in):
+    from ling.domains.goals.delivery_reconcile import reconcile_deliveries
+    from ling.infra.models import Operation
+
+    async def resolve(channel, ref, instance):
+        if ref == "bad-route":
+            raise ChannelError(ChannelErrorKind.unreachable, "private exception detail")
+        return SimpleNamespace(connector_id="test", query_receipt=query)
+
+    async def query(request):
+        async with session_scope() as db:
+            op = await db.get(Operation, request.operation_id)
+            op.state = "succeeded"
+        raise ChannelError(ChannelErrorKind.uncertain, "private exception detail")
+
+    async with session_scope() as db:
+        for ref in ("bad-route", "confirmed"):
+            db.add(Operation(id=ref, actor_id=logged_in.settings.actor_id, kind="delivery", state="uncertain",
+                             payload={"channel": "test", "target_instance_id": INSTANCE, "window_ref": ref}))
+
+    report = await reconcile_deliveries(connector_for=lambda _: None, connector_for_target=resolve,
+                                        pause=lambda _: asyncio.sleep(0))
+    assert report.scanned == report.query_errors == 2
+    assert report.still_uncertain == report.delivered == 1
+    assert "private exception detail" not in str(report.details)
+    async with session_scope() as db:
+        op = await db.get(Operation, "confirmed")
+        assert op.state == "succeeded" and "reconcile_attempts" not in op.payload
+        blocked = await db.get(Operation, "bad-route")
+        assert blocked.payload["reconcile_attempts"] == 1
+        assert blocked.payload["reconcile_error"] == "provider_unavailable"
+
+
 async def test_unverifiable_onebot_backlog_does_not_starve_new_receipts(logged_in):
     from ling.capabilities.delivery import RECONCILE_MAX_ATTEMPTS, reconcile_due
     from ling.domains.goals.delivery_reconcile import RECONCILE_BATCH, reconcile_deliveries
