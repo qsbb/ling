@@ -144,6 +144,8 @@ RELEASE_NOTE_KEYS = {"summary", "items", "url"}
 # updater.py 的「恢复点门禁为什么必须是独立顶层字段」）。
 BACKUP_GATE_KEYS = {
     "restore_point",
+    "manifest_at",
+    "backup_kind",
     "backup_id",
     "complete",
     "tombstones_state",
@@ -2040,6 +2042,8 @@ def test_idle_status_backup_gate_matches_backup_dir(ws: Workspace) -> None:
     assert gate["complete"] is True
     # backup_id 来自 manifest 文件名（不含路径，页面可直接显示）。
     assert gate["backup_id"] == "20260101-000000"
+    assert gate["manifest_at"] == "2026-01-01T00:00:00Z"
+    assert gate["backup_kind"] == "root"
     assert gate["tombstones_state"] == "ok"
     assert gate["media_state"] == "present"
     assert gate["keys_root"] == "present"
@@ -2088,6 +2092,8 @@ def test_backup_gate_is_refreshed_after_a_task(ws: Workspace) -> None:
     gate = status["backup_gate"]
     # 假备份脚本写到 <backup>/release-<id>/manifest-20260101-000000.txt（mtime 更新）。
     assert gate["backup_id"] == "20260101-000000", gate
+    assert gate["backup_kind"] == "release"
+    assert gate["manifest_at"] == "2026-01-01T00:00:00Z"
     assert gate["restore_point"] is True
     assert gate["reason"] == "ok"
 
@@ -2110,6 +2116,18 @@ def test_backup_gate_rejects_unusable_manifest(
     gate = ws.status()["backup_gate"]
     assert gate["restore_point"] is False
     assert gate["reason"] == reason
+    assert gate["manifest_at"] is None
+    assert gate["backup_kind"] is None
+
+
+def test_backup_gate_age_uses_only_valid_utc_manifest_time(ws: Workspace) -> None:
+    manifest = write_manifest(ws)
+    manifest.write_text(manifest.read_text().replace("2026-01-01T00:00:00Z", "private-text"))
+    result = run_updater(ws)
+    assert result.returncode == 0, (result.stdout, result.stderr)
+    gate = ws.status()["backup_gate"]
+    assert gate["manifest_at"] is None
+    assert "private-text" not in ws.status_text()
 
 
 def test_invalid_expected_current_values_are_rejected(ws: Workspace) -> None:

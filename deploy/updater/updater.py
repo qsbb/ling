@@ -154,6 +154,7 @@ cron/手动备份在备份根目录；更新器自己的快照在 ``release-<id>
 
 它只是**廉价的静态核对**（字段齐全、产物在位、状态允许恢复），不重算哈希：
 真正的哈希/身份门禁在复用实现里，每次更新都会把 manifest 与产物逐字节核一遍。
+通过静态核对后，``manifest_at`` 取清单里的 UTC 创建时间，``backup_kind`` 区分根目录与升级快照。
 ``checked_at`` 记录这份判断的时间。更新器在启动、任务结束、按需检查和空闲时定期刷新。
 
 ``reason`` 是码表码，不是文案：``backup_dir_unreadable`` / ``no_manifest`` /
@@ -1589,6 +1590,8 @@ def _empty_backup_gate(pub: ModuleType, reason: str) -> dict[str, Any]:
     return {
         "restore_point": False,
         "backup_id": None,
+        "manifest_at": None,
+        "backup_kind": None,
         "complete": False,
         "tombstones_state": None,
         "media_state": None,
@@ -1730,6 +1733,15 @@ def _manifest_gate(manifest: Path, pub: ModuleType) -> dict[str, Any]:
         gate["reason"] = "keys_missing"
         return gate
     gate["restore_point"] = True
+    # 复制旧清单会刷新文件 mtime。只接受 compose 备份脚本写入的 UTC 创建时间。
+    stamp = fields["created_at"]
+    if isinstance(stamp, str) and re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z", stamp):
+        try:
+            datetime.fromisoformat(stamp)
+        except ValueError:
+            pass
+        else:
+            gate["manifest_at"] = stamp
     gate["reason"] = "ok"
     return gate
 
@@ -1739,7 +1751,13 @@ def backup_gate(cfg: Config, pub: ModuleType) -> dict[str, Any]:
     manifest, reason = _latest_manifest(cfg.backup_dir)
     if manifest is None:
         return _empty_backup_gate(pub, reason or "no_manifest")
-    return _manifest_gate(manifest, pub)
+    gate = _manifest_gate(manifest, pub)
+    if gate["restore_point"]:
+        gate["backup_kind"] = (
+            "root" if manifest.parent == cfg.backup_dir else
+            "release" if manifest.parent.name.startswith("release-") else "other"
+        )
+    return gate
 
 
 def utc_now_text() -> str:
