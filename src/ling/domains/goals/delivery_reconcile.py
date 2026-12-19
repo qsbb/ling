@@ -52,8 +52,6 @@ from ling.kernel.visibility import is_group_window_ref
 from ling.ports.channel import ChannelError, ChannelErrorKind
 
 if TYPE_CHECKING:
-    # 只在注解里用：`ling.ports.channel` 是这个模块的下游依赖，
-    # 运行时导入没有意义（本模块的函数体里按需导入它）。
     from sqlalchemy.ext.asyncio import AsyncSession
 
     from ling.infra.security import SecretBox
@@ -84,6 +82,7 @@ class ReconcileReport:
     delivered: int = 0
     still_uncertain: int = 0
     query_errors: int = 0  # 查询异常单独统计，不等同于投递失败。
+    settlement_errors: int = 0
     failed: int = 0
     pending_scanned: int = 0
     resumed: int = 0
@@ -388,6 +387,7 @@ async def reconcile_deliveries(
     # ---------------------------------------------------------------- 1) 对账
     for operation_id, channel, window_ref, instance_id in await _due_uncertain():
         report.scanned += 1
+        lookup_complete = False
         try:
             if instance_id is not None and connector_for_target is not None:
                 connector = await connector_for_target(channel, window_ref, instance_id)
@@ -399,12 +399,25 @@ async def reconcile_deliveries(
                 outcome = await DeliveryService(session).reconcile(
                     connector, operation_id
                 )
+                lookup_complete = True
                 if (settle_outcome is not None and outcome.receipt is not None
                         and outcome.state in {OperationState.succeeded, OperationState.failed}):
                     operation = await session.get(Operation, operation_id)
                     if operation is not None:
                         await settle_outcome(session, operation, outcome.receipt)
         except Exception as exc:  # noqa: BLE001 - 单条失败不能吞掉整轮
+            if lookup_complete:
+                # 已取得回执，后续业务结算或提交失败。原事务已回滚，留待下轮重新核实。
+                # 此时扣掉最后一次查询额度会让真实回执永久失去落库机会。
+                report.settlement_errors += 1
+                report.still_uncertain += 1
+                logger.error("回执结算未完成 op=%s %s", operation_id, type(exc).__name__)
+                report.details.append({
+                    "operation_id": operation_id, "state": OperationState.uncertain.value,
+                    "error": type(exc).__name__, "code": "settlement_error",
+                })
+                await sleeper(RECONCILE_PAUSE_SECONDS)
+                continue
             report.query_errors += 1
             code = exc.kind.value if isinstance(exc, ChannelError) else "reconcile_error"
             # The query transaction has rolled back. Do not invent a receipt or replay the send.

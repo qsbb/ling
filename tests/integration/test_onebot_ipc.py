@@ -555,6 +555,48 @@ async def test_receipt_error_respects_concurrent_confirmation_and_survives_rollb
         assert blocked.payload["reconcile_error"] == "provider_unavailable"
 
 
+async def test_receipt_settlement_rollback_does_not_consume_query_budget(logged_in):
+    from ling.capabilities.delivery import RECONCILE_MAX_ATTEMPTS, reconcile_due
+    from ling.domains.goals.delivery_reconcile import reconcile_deliveries
+    from ling.infra.models import DeliveryReceiptRow, Operation
+
+    key = "retry_after_settlement_rollback"
+    prior = RECONCILE_MAX_ATTEMPTS - 1
+    async with session_scope() as db:
+        db.add(Operation(
+            id=key, actor_id=logged_in.settings.actor_id, kind="delivery", state="uncertain",
+            payload=dict(channel="test", window_ref="fixture", reconcile_attempts=prior),
+        ))
+
+    async def query(request):
+        return DeliveryReceipt(
+            operation_id=request.operation_id, receipt_id="receipt", channel="test",
+            state=DeliveryState.delivered, platform_message_id="42", observed_at=utcnow(),
+        )
+
+    async def fail_settlement(session, operation, receipt):
+        assert operation.state == "succeeded"
+        raise RuntimeError("fixture settlement unavailable")
+
+    connector = SimpleNamespace(connector_id="test", query_receipt=query)
+
+    async def run(settle=None):
+        return await reconcile_deliveries(
+            connector_for=lambda _: connector, pause=lambda _: asyncio.sleep(0), settle_outcome=settle,
+        )
+
+    first = await run(fail_settlement)
+    assert first.scanned == first.still_uncertain == 1 and first.query_errors == 0
+    assert first.settlement_errors == 1
+    async with session_scope() as db:
+        op = await db.get(Operation, key)
+        assert op.state == "uncertain" and reconcile_due(op.payload)
+        assert op.payload["reconcile_attempts"] == prior
+        assert not await db.scalar(select(DeliveryReceiptRow))
+    retry = await run()
+    assert retry.delivered == 1 and retry.settlement_errors == 0
+
+
 async def test_unverifiable_onebot_backlog_does_not_starve_new_receipts(logged_in):
     from ling.capabilities.delivery import RECONCILE_MAX_ATTEMPTS, reconcile_due
     from ling.domains.goals.delivery_reconcile import RECONCILE_BATCH, reconcile_deliveries

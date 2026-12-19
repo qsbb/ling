@@ -4555,6 +4555,7 @@ async def handle_delivery_reconcile(payload: dict) -> None:  # noqa: ARG001
             "delivered": report.delivered,
             "still_uncertain": report.still_uncertain,
             "query_errors": report.query_errors,
+            "settlement_errors": report.settlement_errors,
             "failed": report.failed,
             "pending_scanned": report.pending_scanned,
             "resumed": report.resumed,
