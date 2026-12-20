@@ -2351,8 +2351,48 @@ export interface FallbackNotice {
   reason: string | null;
 }
 
+type TimedPlan = { plan_id: string; title: string; start_at: string; end_at: string };
+type Gate = { delivery_enabled: boolean; gate_reason: string };
+type DashboardChannel = { channel: string; configured: boolean; reason: string; proactive_ready: boolean; proactive_reason: string; degraded?: boolean };
+
+// The server sends all fields on successful reads. Older v1 responses may lack
+// display metadata, and empty phone and candidate panels retain only parameters.
+export interface DashboardData {
+  activity: { activity_id: string; kind: string; state: string; origin: string; place_id: string | null; started_at: string | null };
+  affect: { emotion: string; intensity: number; cause: string | null; tone_hint: string; updated_at: string | null };
+  presence: {
+    availability: 'available' | 'low' | 'resting'; energy: number; social_load: number;
+    scene: { state: string; origin: string; expired: boolean; note: string };
+    fallback: FallbackNotice; describe: string; describe_note: string;
+  };
+  proactive: Gate & {
+    pending_count: number;
+    top: { opportunity_id: string; kind: string; reason: string; state: string; draft_text: string | null; output_modality: string; expires_at: string };
+  };
+  timeline: { items: { experience_id: string; kind?: string; summary: string; origin: string; occurred_at: string }[] };
+  media: { kind: string; started_at: string | null } & (
+    { in_my_session: true; activity_id: string | null } | { in_my_session: false }
+  );
+  today_outline: TodayOutlineOut;
+  intent_teaser: IntentTeaserOut;
+  agenda: {
+    appointments: TimedPlan[];
+    plans: (TimedPlan & { commitment_level: string; state: string })[];
+    commitments: { commitment_id: string; text: string; due_at: string; state: string }[];
+    goals: { goal_id: string; title: string; state: string }[];
+  };
+  phone: {
+    state: string; next_look_interval_minutes: number; fallback: FallbackNotice; watching_app: string | null;
+    watching_since: string | null; last_looked_at: string | null; next_look_at: string | null; last_result: string | null;
+  };
+  relationship: { familiarity: number; trust: number; boundaries: string[]; last_interaction_at: string | null };
+  memories: { items: { memory_id: string; kind: string; text: string; origin: string; confidence: number }[] };
+  connectivity: { channels: DashboardChannel[]; bound_model_roles: string[]; degraded?: boolean };
+}
+
 export interface DashboardSection {
   status: DashboardStatus;
+  reason?: 'forbidden';
   as_of: string;
   /** 只读，不做原地修改：`sections` 里的分段可能是可选的（见 `today_outline`）。 */
   data?: Readonly<Record<string, unknown>> | null;
@@ -2407,7 +2447,13 @@ export interface DashboardResponse {
 export type DashboardScope = 'core' | 'details';
 export type DashboardPayload = Omit<DashboardResponse, 'sections'> & {
   scope?: DashboardScope;
-  sections: Partial<DashboardResponse['sections']>;
+  layout?: 'overview';
+  timezone_source?: string;
+  sections: {
+    [K in keyof DashboardData]?: DashboardSection & {
+      data?: Readonly<Partial<DashboardData[K]> & Record<string, unknown>> | null;
+    };
+  };
 };
 
 

@@ -3,11 +3,12 @@
  * 每块标注采集时刻 as_of，区分 empty 与 unavailable，候选不等于已发送。
  */
 import { lazy, Suspense, createContext, useContext, useCallback, useEffect, useRef, useState } from 'react';
+import { panelNames } from '../dashboardPanels';
 import { DashboardRoom } from './DashboardRoom';
 import { RecentStories } from './DashboardStories';
 import type { DormMemory } from '../dorm/Dorm';
 import { navigate, useLocationHref } from '../route';
-import { api } from '../api';
+import { api, ApiError } from '../api';
 import {
   activityName, factOriginLabel, formatDayTimeInZone, formatInZone, formatRangeInZone,
   intentDayRange, intentSourceLabel, intentStateLabel,
@@ -158,7 +159,7 @@ export function Card({
   const snapshot = useContext(SnapshotTime);
   const snapshotMinute = Math.floor(Date.parse(snapshot?.generated_at ?? '') / 60_000);
   const asOf = section?.as_of;
-  const status = section?.status ?? (loading ? 'loading' : 'unavailable');
+  const status = section?.status ?? (loading ? 'loading' : 'missing');
   return (
     <section
       className={`dash-card dash-card--span${span}`}
@@ -182,6 +183,10 @@ export function Card({
       <div className="dash-card__body">
         {status === 'loading' ? (
           <p className="dash-card__muted" role="status">正在读取这块数据…</p>
+        ) : status === 'missing' ? (
+          <p className="dash-card__muted" role="status">服务端未返回这块数据。</p>
+        ) : status === 'unavailable' && section?.reason === 'forbidden' ? (
+          <p className="dash-card__muted" role="status">无权查看这块数据。</p>
         ) : status === 'unavailable' ? (
           /*
            * 分段级"读不到"必须和"确实没有"（`empty`）长得不一样：
@@ -309,7 +314,7 @@ function emptyText(title: string): string {
     case '最近记住的事':
       return '暂无可见的长期记忆';
     case '关系':
-      return '互动记录不足。';
+      return '尚无关系记录。';
     case '渠道与模型':
       return '尚未配置渠道或绑定模型。';
     default:
@@ -474,9 +479,6 @@ export function intentTeaserSourceLabel(value: unknown): string {
   return intentSourceLabel(String(value ?? '').trim());
 }
 
-/** 卡片拿不到区块时按"读不到"处理，不按"没有"处理。 */
-const MISSING_SECTION: DashboardSection = { status: 'unavailable', as_of: '' };
-
 // 摘要未选中时段，不等同于全天没有日程。
 export function TodayOutlineBody({ data, hasAppointments = false, onCalendar }: {
   data: Record<string, unknown>;
@@ -598,8 +600,8 @@ export function DashboardBody({
   loadingDetails?: boolean;
 }) {
   const s = data.sections;
-  const outline: DashboardSection = s.today_outline ?? MISSING_SECTION;
-  const intent: DashboardSection = s.intent_teaser ?? MISSING_SECTION;
+  const loadingSchedule = loadingDetails && data.layout === 'overview';
+  const loadingRecent = loadingDetails && data.layout !== 'overview';
   const appointments = s.agenda?.status === 'ok' ? s.agenda.data?.appointments : null;
   const presence = s.presence?.status === 'ok' ? s.presence.data : null;
   const affect = s.affect?.status === 'ok' ? s.affect.data : null;
@@ -670,7 +672,7 @@ export function DashboardBody({
             {/*
               媒体活动与手机状态相互独立。
             */}
-            {s.media && s.media.status !== 'empty' ? (
+            {s.media?.status !== 'empty' && (s.media || data.layout === 'overview') ? (
               <Card title="正在忙什么" span={6} section={s.media} onRetry={onRetry}>
                 {(d) => <MediaBody data={d} />}
               </Card>
@@ -691,12 +693,12 @@ export function DashboardBody({
                 <button type="button" className="dash__refresh" onClick={onOpenNow}>查看世界</button>
               </div>
 
-              <Card title="今天的安排" section={outline} renderWhenEmpty onRetry={onRetry}>
+              <Card title="今天的安排" section={s.today_outline} loading={loadingSchedule} renderWhenEmpty onRetry={onRetry}>
                 {(d) => <TodayOutlineBody data={d} onCalendar={calendar} hasAppointments={Array.isArray(appointments) && appointments.length > 0} />}
               </Card>
 
               {hasAgenda(s.agenda) ? (
-                <Card title="单独登记" section={s.agenda} renderWhenEmpty onRetry={onRetry}>
+                <Card title="单独登记" section={s.agenda} loading={loadingSchedule} renderWhenEmpty onRetry={onRetry}>
                   {(d) => <AgendaBody data={d} />}
                 </Card>
               ) : null}
@@ -704,7 +706,7 @@ export function DashboardBody({
               <Card
                 title="未来意向"
                 span={12}
-                section={intent}
+                section={s.intent_teaser} loading={loadingSchedule}
                 renderWhenEmpty
                 onRetry={onRetry}
               >
@@ -714,7 +716,7 @@ export function DashboardBody({
           )}
           recent={(
             <section className="dash-board__stream" data-zone="records" aria-label="近期生活">
-              <Card title="近期生活" section={s.timeline} loading={loadingDetails} onRetry={onRetry}
+              <Card title="近期生活" section={s.timeline} loading={loadingRecent} onRetry={onRetry}
                 action={{ label: '查看日记 ›', onClick: () => navigate('/world?tab=diary') }}>
                 {d => <RecentStories items={((d.items as Record<string, unknown>[]) ?? []).slice(0, CARD_LIST_PREVIEW)}
                   timezone={data.timezone} />}
@@ -750,7 +752,7 @@ export function DashboardBody({
                 )}
               </Card>
 
-              <Card title="手机" span={6} section={s.phone} renderWhenEmpty onRetry={onRetry}>
+              <Card title="手机" span={6} section={s.phone} loading={loadingSchedule} renderWhenEmpty onRetry={onRetry}>
                 {(d) => <PhoneBody data={d} asOf={s.phone?.as_of || data.generated_at} timezone={data.timezone} />}
               </Card>
 
@@ -759,7 +761,7 @@ export function DashboardBody({
                 不能发），用一句"没有待处理的候选"盖掉它，就等于把「渠道不支持主动
                 联系」这件事藏起来了。
               */}
-              <Card title="主动联系" span={6} section={s.proactive} loading={loadingDetails} renderWhenEmpty onRetry={onRetry}>
+              <Card title="主动联系" span={6} section={s.proactive} loading={loadingRecent} renderWhenEmpty onRetry={onRetry}>
                 {(d) => {
                   const pending = Number(d.pending_count ?? 0);
                   const draft = (d.top as Record<string, unknown> | null)?.draft_text;
@@ -812,8 +814,8 @@ export function DashboardBody({
                 {(d) => (
                   <>
                     <p className="dash-now__line">
-                      <strong>熟悉度 {Number(d.familiarity ?? 0).toFixed(2)}</strong>
-                      <span className="dash-now__kind">信任 {Number(d.trust ?? 0).toFixed(2)}</span>
+                      <strong>熟悉度 {Number(d.familiarity).toFixed(2)}</strong>
+                      <span className="dash-now__kind">信任 {Number(d.trust).toFixed(2)}</span>
                     </p>
                     <p className="dash-card__muted">
                       最近互动 · {d.last_interaction_at ? formatDayTimeInZone(String(d.last_interaction_at), data.timezone) : '还没有'}
@@ -844,7 +846,7 @@ export function DashboardBody({
                         <li key={String(ch.channel)} className="dash-list__row">
                           <span className="dash-list__kind">{String(ch.channel)}</span>
                           <span className="dash-list__text">
-                            {ch.configured ? '已配置' : `未配置${ch.reason ? `（${String(ch.reason)}）` : ''}`}
+                            {ch.degraded ? '暂时无法读取渠道状态' : ch.configured ? '已配置' : `未配置${ch.reason ? `（${String(ch.reason)}）` : ''}`}
                           </span>
                         </li>
                       ))}
@@ -923,7 +925,6 @@ function Overview({
    */
   const [refreshFailedAt, setRefreshFailedAt] = useState<string | null>(null);
 
-  const dataRef = useRef(data);
   const active = useRef<AbortController | null>(null);
   const [loadingDetails, setLoadingDetails] = useState(false);
   const [detailError, setDetailError] = useState(false);
@@ -937,14 +938,14 @@ function Overview({
     setDetailError(false);
 
     const store = (value: DashboardPayload) => {
-      dataRef.current = value;
       if (cache) cache.current = { data: value, cachedAt: Date.now() };
       setData(value);
     };
 
     try {
-      const core = await api.dashboard(signal, 'core');
+      const core = await api.dashboard(signal, 'core', 'overview');
       if (signal.aborted) return;
+      if (core.scope === 'details') throw new Error('未收到总览首屏');
       setLoading(false);
       setError(null);
       setRefreshFailedAt(null);
@@ -953,19 +954,34 @@ function Overview({
         store(core);
         return;
       }
-      store({ ...core, sections: { ...dataRef.current?.sections, ...core.sections } });
+      // A successful new core supersedes the previous viewer and permission snapshot.
+      store(core);
       setLoadingDetails(true);
       try {
-        const details = await api.dashboard(signal, 'details');
+        const details = await api.dashboard(signal, 'details', core.layout);
         if (signal.aborted) return;
+        if (details.scope !== 'details' || details.layout !== core.layout || details.timezone !== core.timezone) {
+          throw new Error('总览详情与首屏不匹配');
+        }
         store({ ...core, sections: { ...core.sections, ...details.sections } });
-      } catch {
-        if (!signal.aborted) setDetailError(true);
+      } catch (cause) {
+        if (signal.aborted) return;
+        if (cause instanceof ApiError && (cause.status === 401 || cause.status === 403)) throw cause;
+        const sections = { ...core.sections };
+        for (const key of panelNames('details', core.layout)) {
+          sections[key] = { status: 'unavailable', as_of: '', data: null };
+        }
+        store({ ...core, sections });
+        setDetailError(true);
       } finally {
         if (!signal.aborted) setLoadingDetails(false);
       }
     } catch (cause) {
       if (signal.aborted) return;
+      if (cause instanceof ApiError && (cause.status === 401 || cause.status === 403)) {
+        if (cache) cache.current = null;
+        setData(null);
+      }
       const explained = explainError(cause);
       setError((current) => current ?? explained);
       setRefreshFailedAt((current) => current ?? new Date().toISOString());
@@ -979,12 +995,15 @@ function Overview({
   }, [cache]);
 
   useEffect(() => {
-    void load();
+    // Let a synchronous unmount (including StrictMode's first cleanup) cancel the read before fetch.
+    let disposed = false;
+    queueMicrotask(() => { if (!disposed) void load(); });
     // In-flight refreshes never overlap, and navigating away cancels both phases.
     const timer = window.setInterval(() => {
       if (document.visibilityState === 'visible') void load();
     }, 60_000);
     return () => {
+      disposed = true;
       active.current?.abort();
       active.current = null;
       window.clearInterval(timer);
@@ -1021,8 +1040,7 @@ function Overview({
 
   const s = data.sections;
   const reload = () => void load();
-  const outline: DashboardSection = s.today_outline ?? MISSING_SECTION;
-  const outlineData = (outline.data ?? {}) as Partial<TodayOutlineOut>;
+  const outlineData = s.today_outline?.data ?? {};
   // 页头的一句话摘要：只说已经拿到的事实，读不到的块不在这里下结论。
   const displayDate = String(outlineData.display_date ?? '');
 
@@ -1055,7 +1073,7 @@ function Overview({
             </div>
           </header>
 
-          {data.sections.connectivity?.status === 'unavailable' ? (
+          {s.connectivity?.status === 'unavailable' && s.connectivity.reason !== 'forbidden' ? (
             // 页尾那块坏了，人在首屏根本滚不下去，而它正是"她没反应"最可能的原因。
             <a className="dash-jump" href="#dash-connectivity" data-testid="dash-connectivity-alert">
               暂时无法读取渠道与模型，查看详情

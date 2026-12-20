@@ -167,6 +167,7 @@ import type {
   ExternalPluginStatusResponse,
   EmergencyStopStatusResponse,
 } from './types';
+import { readDashboard } from './dashboardPanels';
 import type { SubjectDetailItems, SubjectDetailPage, SubjectDetailSection } from './relationshipDetail';
 import type { CurrentLive, LiveConnector, LiveConnectorInput, LivePlan, LiveSession, LiveViewer } from './live';
 import type { DesktopActivityStatus, DesktopStatus, DesktopTask } from './desktop';
@@ -929,9 +930,9 @@ export const api = {
   me(): Promise<AuthResponse> {
     return request<AuthResponse>('/v1/auth/me');
   },
-  dashboard(signal?: AbortSignal, scope?: DashboardScope): Promise<DashboardPayload> {
-    const query = scope ? '?scope=' + scope : '';
-    return request<DashboardPayload>('/v1/dashboard' + query, { signal });
+  async dashboard(signal?: AbortSignal, scope?: DashboardScope, layout?: 'overview'): Promise<DashboardPayload> {
+    const query = scope ? '?scope=' + scope + (layout ? '&layout=' + layout : '') : '';
+    return readDashboard(await request<unknown>('/v1/dashboard' + query, { signal }));
   },
   changeAccount(current: string, username: string): Promise<{ username: string }> {
     return request<{ username: string }>(

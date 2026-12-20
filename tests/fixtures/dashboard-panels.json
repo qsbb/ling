@@ -1,0 +1,196 @@
+{
+  "core": {
+    "schema_version": "v1",
+    "generated_at": "2026-11-08T02:30:00Z",
+    "timezone": "Asia/Shanghai",
+    "timezone_source": "preference",
+    "scope": "core",
+    "layout": "overview",
+    "sections": {
+      "activity": {
+        "status": "ok",
+        "as_of": "2026-11-08T02:30:00Z",
+        "data": {
+          "activity_id": "activity-a",
+          "kind": "画水彩",
+          "state": "running",
+          "place_id": "home",
+          "origin": "simulated",
+          "started_at": "2026-11-08T02:30:00Z"
+        }
+      },
+      "affect": {
+        "status": "ok",
+        "as_of": "2026-11-08T02:30:00Z",
+        "data": {
+          "emotion": "calm",
+          "intensity": 0.2,
+          "cause": null,
+          "tone_hint": "",
+          "updated_at": "2026-11-08T02:30:00Z"
+        }
+      },
+      "presence": {
+        "status": "ok",
+        "as_of": "2026-11-08T02:30:00Z",
+        "data": {
+          "availability": "available",
+          "energy": 80,
+          "social_load": 0,
+          "scene": {
+            "state": "focus",
+            "expired": false,
+            "origin": "simulated",
+            "note": "专注中（模拟）"
+          },
+          "fallback": {
+            "upstream": "scene",
+            "used": false,
+            "state": "ready",
+            "source": "upstream",
+            "reason": null
+          },
+          "describe": "",
+          "describe_note": ""
+        }
+      },
+      "media": {
+        "status": "ok",
+        "as_of": "2026-11-08T02:30:00Z",
+        "data": {
+          "kind": "video_watch",
+          "started_at": "2026-11-08T02:30:00Z",
+          "in_my_session": false
+        }
+      },
+      "proactive": {
+        "status": "empty",
+        "as_of": "2026-11-08T02:30:00Z",
+        "data": {
+          "delivery_enabled": false,
+          "gate_reason": "当前没有可用渠道"
+        }
+      },
+      "timeline": {
+        "status": "ok",
+        "as_of": "2026-11-08T02:30:00Z",
+        "data": {
+          "items": [
+            {
+              "experience_id": "experience-a",
+              "kind": "gardening",
+              "summary": "给薄荷浇了水",
+              "origin": "simulated",
+              "occurred_at": "2026-11-08T02:30:00Z"
+            }
+          ]
+        }
+      }
+    }
+  },
+  "details": {
+    "schema_version": "v1",
+    "generated_at": "2026-11-08T02:30:00Z",
+    "timezone": "Asia/Shanghai",
+    "timezone_source": "preference",
+    "scope": "details",
+    "layout": "overview",
+    "sections": {
+      "relationship": {
+        "status": "empty",
+        "as_of": "2026-11-08T02:30:00Z",
+        "data": null
+      },
+      "memories": {
+        "status": "unavailable",
+        "as_of": "2026-11-08T02:30:00Z",
+        "data": null,
+        "reason": "forbidden"
+      },
+      "connectivity": {
+        "status": "unavailable",
+        "as_of": "2026-11-08T02:30:00Z",
+        "data": null
+      },
+      "phone": {
+        "status": "empty",
+        "as_of": "2026-11-08T02:30:00Z",
+        "data": {
+          "next_look_interval_minutes": 10,
+          "fallback": {
+            "upstream": "schedule",
+            "used": true,
+            "state": "empty",
+            "source": "domain_default",
+            "reason": "暂无日程"
+          }
+        }
+      },
+      "today_outline": {
+        "status": "empty",
+        "as_of": "2026-11-08T02:30:00Z",
+        "data": {
+          "schema_version": "v1",
+          "state": "empty",
+          "display_date": "2026-11-08",
+          "display_timezone": "Asia/Shanghai",
+          "plan_day": "2026-11-08",
+          "actor_timezone": "Asia/Shanghai",
+          "items": [],
+          "note": null
+        }
+      },
+      "agenda": {
+        "status": "empty",
+        "as_of": "2026-11-08T02:30:00Z",
+        "data": null
+      },
+      "intent_teaser": {
+        "status": "empty",
+        "as_of": "2026-11-08T02:30:00Z",
+        "data": {
+          "schema_version": "v1",
+          "horizon_unplanned": true,
+          "items": [],
+          "note": null
+        }
+      }
+    }
+  },
+  "legacy": {
+    "schema_version": "v1",
+    "generated_at": "2026-11-08T02:30:00Z",
+    "timezone": "Asia/Shanghai",
+    "sections": {
+      "activity": {
+        "status": "empty",
+        "as_of": "2026-11-08T02:30:00Z"
+      },
+      "relationship": {
+        "status": "ok",
+        "as_of": "2026-11-08T02:30:00Z",
+        "data": {
+          "familiarity": 0,
+          "trust": 0,
+          "boundaries": [],
+          "last_interaction_at": "2026-11-08T02:30:00Z"
+        }
+      },
+      "timeline": {
+        "status": "empty",
+        "as_of": "2026-11-08T02:30:00Z",
+        "data": null
+      },
+      "connectivity": {
+        "status": "ok",
+        "as_of": "2026-11-08T02:30:00Z",
+        "data": {
+          "channels": [],
+          "bound_model_roles": [
+            "dialogue.fast"
+          ]
+        }
+      }
+    }
+  }
+}

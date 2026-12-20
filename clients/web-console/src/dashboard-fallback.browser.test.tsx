@@ -1,4 +1,5 @@
 // Vite + Chromium，以旧版后端带有冗长 fallback 的响应验证新视图。
+import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 import { chromium, type Browser, type BrowserContext, type Page } from 'playwright';
@@ -131,6 +132,7 @@ function json(body: unknown): { status: number; contentType: string; body: strin
 async function openDashboard(
   viewport: { width: number; height: number },
   payload: unknown,
+  fetchDashboard?: (url: URL) => Promise<unknown>,
 ): Promise<Page> {
   if (!browser || launchError) throw new Error(launchError ?? '浏览器未启动');
   const context = await browser.newContext({ viewport, reducedMotion: 'reduce' });
@@ -149,7 +151,7 @@ async function openDashboard(
     if (path === '/v1/version') return route.fulfill(json({ current: '0.0.5' }));
     if (path === '/v1/sessions') return route.fulfill(json({ sessions: [] }));
     if (path === '/v1/world/creative') return route.fulfill(json({ drafts: [] }));
-    if (path === '/v1/dashboard') return route.fulfill(json(payload));
+    if (path === '/v1/dashboard') return route.fulfill(json(fetchDashboard ? await fetchDashboard(url) : payload));
     return route.fulfill({
       status: 404,
       contentType: 'application/json',
@@ -184,6 +186,39 @@ async function checkLayout(page: Page) {
 
 for (const width of [1440, 375]) {
   const viewport = { width, height: width === 375 ? 667 : 900 };
+
+  it(`${width} 宿舍入口在详情等待时已可阅读，补齐后分别显示空态、无权和故障`, async ctx => {
+    if (skip(ctx)) return;
+    const { core, details } = JSON.parse(readFileSync('../../tests/fixtures/dashboard-panels.json', 'utf8'));
+    let release!: () => void;
+    const pending = new Promise<void>(resolve => { release = resolve; });
+    const requests: string[] = [];
+    const page = await openDashboard(viewport, core, async url => {
+      requests.push(url.search);
+      if (url.searchParams.get('scope') === 'details') {
+        await pending;
+        return details;
+      }
+      return core;
+    });
+    const board = page.locator('.dash-board');
+    try {
+      expect(requests).toEqual(['?scope=core&layout=overview', '?scope=details&layout=overview']);
+      expect(await board.getByText('画水彩').isVisible()).toBe(true);
+      expect(await board.getByText('给薄荷浇了水').isVisible()).toBe(true);
+      expect(await board.getByTestId('dash-今天的安排').innerText()).toContain('正在读取');
+      await checkLayout(page);
+    } finally {
+      release();
+    }
+    await board.getByText('暂无日程', { exact: true }).waitFor();
+    // The compact layout closes the previous disclosure when another one opens.
+    expect(await board.getByTestId('dash-渠道与模型').innerText()).toContain('暂时读不到');
+    await board.getByText('记忆与关系', { exact: true }).click();
+    expect(await board.getByTestId('dash-关系').innerText()).toContain('尚无关系记录');
+    expect(await board.getByTestId('dash-最近记住的事').innerText()).toContain('无权查看');
+    await checkLayout(page);
+  }, TIMEOUT);
 
   it(`${width}：日程已生成但没有当前时段，手机和场景保持各自的空态`, async (ctx) => {
     if (skip(ctx)) return;
