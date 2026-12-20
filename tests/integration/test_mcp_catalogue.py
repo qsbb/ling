@@ -81,6 +81,15 @@ class Catalogue:
                     "no_tools": {},
                     "no_schema": {"tools": [{"name": OTHER["name"]}]},
                     "bad_schema": {"tools": [{**OTHER, "inputSchema": {"type": "string"}}]},
+                    "bad_required": {"tools": [{**OTHER, "inputSchema": {
+                        **SCHEMA, "required": "name",
+                    }}]},
+                    "bad_nested": {"tools": [{**OTHER, "inputSchema": {
+                        **SCHEMA, "properties": {"items": {"type": "array", "items": {"type": "bad"}}},
+                    }}]},
+                    "bad_additional": {"tools": [{**OTHER, "inputSchema": {
+                        **SCHEMA, "additionalProperties": 0,
+                    }}]},
                     "conflict": {"tools": [{**TARGET, "inputSchema": {"type": "object"}}]},
                     "limit": {"tools": [], "nextCursor": "middle"},
                 }[mode]
@@ -136,6 +145,7 @@ async def test_probe_and_register_use_all_pages(logged_in, catalogue, mode, curs
 @pytest.mark.parametrize("mode", [
     "unknown", "absent", "offline", "rpc_error", "timeout", "cycle", "repeat",
     "bad_cursor", "malformed", "no_tools", "no_schema", "bad_schema", "conflict", "limit",
+    "bad_required", "bad_nested", "bad_additional",
 ])
 async def test_invalid_discovery_never_authorizes_partial_listing(logged_in, catalogue, mode, monkeypatch):
     client = logged_in.client

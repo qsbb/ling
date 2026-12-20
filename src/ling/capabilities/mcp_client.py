@@ -23,6 +23,7 @@ from typing import Any, Literal
 from urllib.parse import urlsplit
 
 import httpx
+from jsonschema import Draft202012Validator, SchemaError
 from pydantic import BaseModel, ConfigDict, Field
 
 MCP_PROTOCOL_VERSION = "2025-03-26"
@@ -484,8 +485,11 @@ class McpHttpClient:
         ):
             raise McpCatalogueError("工具名或参数结构无效")
         try:
+            # Validate every raw declaration, including unselected tools. Meta-schema
+            # validation does not resolve references supplied by the server.
+            Draft202012Validator.check_schema(schema)
             return McpToolSpec(name=name, description=item.get("description", ""), input_schema=schema)
-        except ValueError as exc:
+        except (SchemaError, ValueError, RecursionError) as exc:
             raise McpCatalogueError("工具声明无效") from exc
 
     async def call_tool(

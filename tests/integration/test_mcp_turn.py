@@ -62,7 +62,13 @@ async def _setup(env, endpoint, monkeypatch, case):
             result = {"tools": [target]}
             if not registering and case == "missing":
                 result = {"tools": [other]}
-            if not registering and case in ("later", "truncated", "revoked_late"):
+            if not registering and case in ("later", "truncated", "revoked_late", "sibling", "bad_sibling"):
+                if case in ("sibling", "bad_sibling"):
+                    other["inputSchema"] = {
+                        "type": "object", "properties": {"subject": {"type": "string"}},
+                        "required": ["subject"] if case == "sibling" else "subject",
+                        "x-example": True,
+                    }
                 if message["params"] == {}:
                     result = {"tools": [other if case == "later" else target], "nextCursor": "p/+2"}
                 else:
@@ -223,6 +229,7 @@ async def test_reviewed_action_has_one_claim(logged_in, endpoint, monkeypatch, c
     ("later", "succeeded", 2), ("truncated", "failed", 2), ("unsupported", "failed", 0),
     ("missing", "denied", 1), ("revoked_late", "denied", 2),
     ("closed", "denied", 1), ("closed_implicit", "denied", 1),
+    ("sibling", "succeeded", 2), ("bad_sibling", "failed", 2),
     ("boolean", "denied", 1), ("order", "succeeded", 1),
 ])
 async def test_dispatch_depends_on_current_complete_catalogue(
@@ -232,7 +239,7 @@ async def test_dispatch_depends_on_current_complete_catalogue(
     expected = ["initialize"]
     if listing_pages:
         expected += ["notifications/initialized"] + ["tools/list"] * listing_pages
-    if case in ("later", "order"):
+    if case in ("later", "order", "sibling"):
         expected.append("tools/call")
     assert events == expected
     if case == "revoked_late":
