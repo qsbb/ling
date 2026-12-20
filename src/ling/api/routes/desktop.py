@@ -35,6 +35,7 @@ from ling.contracts.desktop import (
 )
 from ling.contracts.v1 import ErrorCode
 from ling.domains.activity.service import ActivityService
+from ling.domains.activity_promises import on_completion
 from ling.domains.desktop import service as tasks
 from ling.domains.desktop.service import QUEUE_TTL
 from ling.domains.memory.self_timeline import SelfTimelineService
@@ -94,7 +95,7 @@ async def _record_activity_step(session: DbSession, task: DesktopTaskRow, now) -
     if task.state == "succeeded" and task.step == "verified":
         cp = {**row.checkpoint, **({"outcome": "verified"} if task.intent_id else {})}
         await svc.transition(row.id, "completed", completion_evidence="Windows 记事本回读与任务文本一致",
-                             evidence_kind="observed", checkpoint=cp, now=now)
+                             evidence_kind="observed", checkpoint=cp, now=now, on_intent_completed=on_completion)
         if not task.intent_id:
             await SelfTimelineService(session, actor_id=task.actor_id).record_completed_activity(row.id)
 

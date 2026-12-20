@@ -14,6 +14,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from ling.config import Settings
 from ling.domains.activity.service import ActivityService, InvalidTransition
+from ling.domains.activity_promises import on_completion
 from ling.domains.agenda.observation import FACT_INSTRUCTION, ObserveRequest
 from ling.domains.agenda.observation_sources import (
     autonomous_life_epoch,
@@ -1180,6 +1181,7 @@ async def step(
                 "completed",
                 evidence_kind="observed",
                 completion_evidence=evidence,
+                on_intent_completed=on_completion,
                 checkpoint={**cp, "outcome": "finished"},
                 now=now,
             )

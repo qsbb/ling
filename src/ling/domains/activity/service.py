@@ -25,6 +25,7 @@
 from __future__ import annotations
 
 import zlib
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 
@@ -215,6 +216,7 @@ class ActivityService:
         completion_evidence: str | None = None,
         checkpoint: dict | None = None,
         evidence_kind: EvidenceKind | str | None = None,
+        on_intent_completed: Callable[[AsyncSession, ActivityRow], Awaitable[None]] | None = None,
         now: datetime | None = None,
     ) -> ActivityView:
         """状态迁移。
@@ -242,6 +244,13 @@ class ActivityService:
             to_state != "completed" or row.origin != "simulated" or row.started_at is None
         ):
             raise InvalidTransition("只有已经开始的模拟活动可取得模拟完成结果")
+        # Independent activities require the caller's timeline and promise
+        # settlement. Refuse a missing coordinator before changing the row.
+        settle = None
+        if to_state == "completed" and row.intent_id:
+            if on_intent_completed is None:
+                raise InvalidTransition("完成意图活动时必须同时处理经历和通知承诺")
+            settle = on_intent_completed
         moment = now or utcnow()
         row.state = to_state
         if to_state == "running" and row.started_at is None:
@@ -261,10 +270,8 @@ class ActivityService:
             row.checkpoint = dict(checkpoint)
         row.updated_at = moment
         await self._session.flush()
-        if to_state == "completed" and row.intent_id:
-            from ling.domains.activity_promises import on_completion
-
-            await on_completion(self._session, row)
+        if settle is not None:
+            await settle(self._session, row)
         return self._view(row)
 
     @staticmethod
