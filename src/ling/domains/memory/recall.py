@@ -745,24 +745,37 @@ async def _gist_hits(
     single = explicit and not wants_history(query) and sum(
         bool(_topic_tokens(part)) for part in _QUERY_CLAUSES.findall(query)
     ) == 1
-    filters = (
+    batch_filters: tuple[ColumnElement[bool], ...] = (
         *scope, available_batch(now=now, retention_days=retention_days, group_sources=group_sources),
+    )
+    event_filters = (
         Gist.muted.is_(False), not_folded(audience.subject_id, retention_days) if not group else literal(True),
     )
-    query_rows = select(Gist, Batch).join(Batch, Batch.id == Gist.batch_id).where(*filters)
-    by_source: ColumnElement[bool] = literal(False)
+    cues = None
     if single and not group and len(terms) >= 2 and _EXPLICIT_RECALL.search(query):
         from ling.domains.memory.experience import asks_for_originals
         from ling.domains.memory.gist_cues import citation_matches
 
         if not asks_for_originals(query):
-            cues = citation_matches(audience.window_id, filters, terms, cue)
-            query_rows = query_rows.outerjoin(cues, cues.c.id == Gist.id)
-            by_source = cues.c.id.is_not(None)
-            # Two ways to find the same event. Do not double count a word
-            # merely because the model kept it when summarizing.
-            missing = case((cues.c.hits >= weight, func.least(missing, cues.c.missing)), else_=missing)
-            weight = func.greatest(weight, cues.c.hits)
+            # Both paths check the same batches in this statement. Resolve each
+            # batch before expanding its input ids into individual citations.
+            readable = (
+                select(Batch.id, Batch.window_id, Batch.visibility, Batch.kind, Batch.message_ids)
+                .where(*batch_filters).cte("gist_readable_batches").prefix_with("MATERIALIZED")
+            )
+            batch_filters = (Gist.batch_id.in_(select(readable.c.id)),)
+            cues = citation_matches(audience.window_id, readable, event_filters, terms, cue)
+    query_rows = (
+        select(Gist, Batch).join(Batch, Batch.id == Gist.batch_id)
+        .where(*batch_filters, *event_filters)
+    )
+    by_source: ColumnElement[bool] = literal(False)
+    if cues is not None:
+        query_rows = query_rows.outerjoin(cues, cues.c.id == Gist.id)
+        by_source = cues.c.id.is_not(None)
+        # Do not double count words shared by a summary and its citations.
+        missing = case((cues.c.hits >= weight, func.least(missing, cues.c.missing)), else_=missing)
+        weight = func.greatest(weight, cues.c.hits)
     rows = await session.execute(
         query_rows.add_columns(weight.label("matches"), missing.label("missing"), by_source.label("by_source"))
         .where(or_(*matches, by_source))

@@ -108,6 +108,32 @@ async def test_tied_terms_do_not_bury_the_scene(logged_in: TestEnv, monkeypatch:
     assert blocked.meta["gist_candidates"] == 0 and not blocked.memory_ids and "电影的经历" not in prompt
 
 
+async def test_citations_stay_with_their_own_summary(logged_in: TestEnv, monkeypatch: pytest.MonkeyPatch) -> None:
+    window, entry = await setup_story(logged_in, monkeypatch)
+    # The question has no direct match in this summary. Only A and B together
+    # supply the two cues. Newer siblings cite B alone, even though they use
+    # identical wording and their batch also contains A.
+    summary = "对方绕到旧书店附近却没进店，更在意雨后街面和水里的路灯。"
+    async with session_scope() as db:
+        saved = await db.get_one(MemoryGist, entry.id)
+        saved.gist = summary
+        second = (await db.scalars(select(Message.id).where(
+            Message.window_id == window, Message.text == B,
+        ))).one()
+        db.add_all(MemoryGist(
+            id=f"sibling_{n}", batch_id=entry.batch_id, title=entry.title, gist=summary,
+            mentioned_at=entry.mentioned_at + timedelta(seconds=n + 1),
+            evidence={**entry.evidence, "gist": [[second]]},
+        ) for n in range(_EPISODE_LIMIT + 1))
+    result, prompt = await render(logged_in, window, QUESTION)
+    assert result.meta["gist_candidates"] == 1 and result.memory_ids == [entry.id]
+    assert summary in prompt and A not in prompt and B not in prompt
+    async with session_scope() as db:
+        (await db.get_one(MemoryGist, entry.id)).muted = True
+    blocked, prompt = await render(logged_in, window, QUESTION)
+    assert blocked.meta["gist_candidates"] == 0 and summary not in prompt
+
+
 async def test_quoted_action_survives_independent_withdrawal(logged_in: TestEnv, monkeypatch: pytest.MonkeyPatch) -> None:
     window, entry = await setup_story(logged_in, monkeypatch)
     path = f"{BASE}/{entry.id}"

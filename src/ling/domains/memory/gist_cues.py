@@ -6,44 +6,50 @@ from sqlalchemy import CTE, ColumnElement, case, func, literal, or_, select, tru
 
 from ling.infra.gist_privacy import PRIVATE
 from ling.infra.models import MemoryGist as Gist
-from ling.infra.models import MemoryGistBatch as Batch
 from ling.infra.models import Message
 
 
 def citation_matches(
-    window_id: str, filters: tuple[ColumnElement[bool], ...], terms: list[str], cue: str,
+    window_id: str, readable: CTE, event_filters: tuple[ColumnElement[bool], ...],
+    terms: list[str], cue: str,
 ) -> CTE:
     """Only ids and scores leave this query. Use the same admission gate as summary search."""
     # Enumerate the bounded input ids, not every message in this window per event.
-    source = func.unnest(Batch.message_ids).table_valued("mid").render_derived()
+    source = func.unnest(readable.c.message_ids).table_valued("mid").render_derived()
     links = (
         select(
             Gist.id, func.lower(func.concat_ws(" ", Gist.title, Gist.gist)).label("summary"),
             source.c.mid,
         )
         .select_from(Gist)
-        .join(Batch, Batch.id == Gist.batch_id)
+        .join(readable, readable.c.id == Gist.batch_id)
         .join(source, true())
         .where(
-            *filters, Batch.window_id == window_id, Batch.visibility.in_(PRIVATE),
-            Batch.kind.in_(("live", "history")), Gist.edited.is_(False),
+            *event_filters, readable.c.window_id == window_id, readable.c.visibility.in_(PRIVATE),
+            readable.c.kind.in_(("live", "history")), Gist.edited.is_(False),
             Gist.evidence["gist"].contains(func.jsonb_build_array(func.jsonb_build_array(source.c.mid))),
         ).cte("gist_citations").prefix_with("MATERIALIZED")
     )
-    # Fetch each cited message by its unique id before applying the window
-    # and content filters. OFFSET 0 keeps the lateral lookup from being flattened.
+    # A single source may be cited by many events. Match each distinct message
+    # once and join back through the original links, never through batch id alone.
+    ids = select(links.c.mid).distinct().subquery()
     original = (
         select(Message.text, Message.window_id, Message.role)
-        .where(Message.id == links.c.mid).correlate(links).offset(0).lateral()
+        .where(Message.id == ids.c.mid).correlate(ids).offset(0).lateral()
     )
     body = func.lower(original.c.text)
-    cited = (
-        select(links.c.id, links.c.summary, func.string_agg(body, " ").label("evidence"))
-        .select_from(links).join(original, true())
+    # Materialize only the matching private citations inside this statement.
+    # Otherwise a nested loop can repeat the distinct lookup for every link.
+    matching = (
+        select(ids.c.mid, body.label("body")).select_from(ids).join(original, true())
         .where(
             original.c.window_id == window_id, original.c.role == "user",
             or_(*(body.contains(t.lower(), autoescape=True) for t in terms)),
-        )
+        ).cte("gist_matching_sources").prefix_with("MATERIALIZED")
+    )
+    cited = (
+        select(links.c.id, links.c.summary, func.string_agg(matching.c.body, " ").label("evidence"))
+        .select_from(links).join(matching, matching.c.mid == links.c.mid)
         .group_by(links.c.id, links.c.summary).subquery()
     )
     # A citation can cover multiple stories. Check for two distinct anchors
