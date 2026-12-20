@@ -53,7 +53,7 @@ from ling.domains.conversation.context_sources import (
     context_sources_available as context_sources_available,
 )
 from ling.domains.conversation.context_sources import media_source_available
-from ling.domains.group_audience import GROUP_CHANNELS, speech_binding
+from ling.domains.group_audience import GROUP_CHANNELS, UNVERIFIED_GROUP_BINDING, speech_binding
 from ling.infra.models import (
     ActorAccount,
     ActorEvent,
@@ -1413,6 +1413,7 @@ class ConversationService:
         reply_to_message_id: str | None = None,
         attachments_json: Sequence[dict[str, Any]] | None = None,
         _reserved_id: str | None = None,
+        _manual_group_binding: str | None = None,
     ) -> MessageView:
         if reply_to_message_id is not None:
             target_exists = await self._session.scalar(
@@ -1450,10 +1451,11 @@ class ConversationService:
         window = await self._session.get(Window, window_id)
         if window is not None:
             group_reply = role == "actor" and window.visibility == "group_scope"
-            if group_reply and window.channel in GROUP_CHANNELS:
-                # Manual sends have no turn but still belong to the current audience.
-                # Reserve NULL for pre-binding history, even if verification failed.
-                row.group_feedback_binding = await speech_binding(self._session, window) or "unverified"
+            if role == "actor" and _manual_group_binding is not None:
+                # The receipt can arrive after the window has even left group scope.
+                row.group_feedback_binding = _manual_group_binding
+            elif group_reply and window.channel in GROUP_CHANNELS:
+                row.group_feedback_binding = await speech_binding(self._session, window) or UNVERIFIED_GROUP_BINDING
             if group_reply and turn_id:
                 # The ordinary history and rolling summary must retain the
                 # same dependencies as a short confirmed-speech supplement.

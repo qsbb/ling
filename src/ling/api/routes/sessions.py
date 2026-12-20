@@ -47,6 +47,7 @@ from ling.domains.conversation.service import (
     split_window_ref,
     window_target,
 )
+from ling.domains.group_audience import GROUP_CHANNELS, UNVERIFIED_GROUP_BINDING, speech_binding
 from ling.infra.db import independent_session_scope
 from ling.infra.models import Message, PromptSnapshot, Window
 from ling.kernel.context import KEY_LABELS, KEY_ORDER, estimate_tokens
@@ -377,6 +378,35 @@ async def _owner_uploaded_image(conversation, settings, subject: str, window, me
                               ref="base64://" + b64encode(data).decode("ascii"), mime_type=mime), mime
 
 
+async def _onebot_manual_binding(
+    window: Window, *, subject: str, plan: str, instance: str, binding: str,
+) -> str:
+    """Keep the original audience if a OneBot confirmation outlives the request transaction."""
+    from sqlalchemy.dialects.postgresql import insert
+
+    from ling.capabilities.onebot_ipc_effects import Source, effect_key
+    from ling.infra.models import IdempotencyKey, OneBotEffectAttempt
+    from ling.infra.security import new_id
+
+    # The caller holds the same plan lock across retries. OneBot may already have
+    # committed its send even when the operation and the local message rolled back.
+    key = effect_key(Source(window.actor_id, subject, "manual", plan, 0), instance)
+    scope = "onebot.manual_group_binding"
+    async with independent_session_scope() as db:
+        attempt = await db.get(OneBotEffectAttempt, key)
+        if attempt and attempt.state != "not_written":
+            original = await db.scalar(select(IdempotencyKey.result_ref).where(
+                IdempotencyKey.scope == scope, IdempotencyKey.key == key,
+            ))
+            return original or UNVERIFIED_GROUP_BINDING
+        await db.execute(insert(IdempotencyKey).values(
+            id=new_id("idem"), scope=scope, key=key, result_ref=binding,
+        ).on_conflict_do_update(
+            constraint="uq_idempotency_scope_key", set_={"result_ref": binding},
+        ))
+    return binding
+
+
 async def _deliver_manual(conversation, connector, window, *, subject, text, outgoing, metadata, plan,
                           native_quote=None, reply_id=None) -> PlatformSendOut:
     from sqlalchemy.dialects.postgresql import insert
@@ -390,14 +420,25 @@ async def _deliver_manual(conversation, connector, window, *, subject, text, out
         sql_text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"),
         {"key": plan},
     )
+    is_group = window_target(window)[1] == "group"
+    payload = {"manual_window_id": window.id}
+    binding: str | None = None
+    if is_group and window.channel in GROUP_CHANNELS:
+        binding = await speech_binding(conversation.session, window) or UNVERIFIED_GROUP_BINDING
+        instance = getattr(connector, "_ling_instance_key", None)
+        if window.channel == "onebot" and instance:
+            binding = await _onebot_manual_binding(
+                window, subject=subject, plan=plan, instance=instance[1], binding=binding,
+            )
+        payload["manual_group_binding"] = binding
     outcome = await DeliveryService(conversation.session).deliver(
         connector=connector,
         message=OutboundMessage(
             operation_id="", window_ref=window.platform_reference, text=text, reply_to=native_quote,
-            is_group=window_target(window)[1] == "group", attachments=outgoing,
+            is_group=is_group, attachments=outgoing,
         ),
         actor_id=window.actor_id, subject_id=subject,
-        manual_send=True, payload_extra={"manual_window_id": window.id},
+        manual_send=True, payload_extra=payload,
         plan_id=plan, part_ordinal=0,
     )
     if not outcome.delivered:
@@ -419,8 +460,18 @@ async def _deliver_manual(conversation, connector, window, *, subject, text, out
     )
     if existing:
         return PlatformSendOut(state="sent", message_id=existing)
+    if outcome.skipped:
+        # A later reconciliation can be the first time we can write the message.
+        # Only the original operation can say which audience the send belonged to.
+        from ling.infra.models import Operation
+
+        operation = await conversation.session.get(Operation, outcome.operation_id)
+        recorded = operation.payload if operation else {}
+        if binding is not None or (recorded.get("is_group") and recorded.get("channel") in GROUP_CHANNELS):
+            binding = recorded.get("manual_group_binding") or UNVERIFIED_GROUP_BINDING
     saved = await conversation.add_message(
         window.id, role="actor", text=text, origin=Origin.tool_receipt,
+        _manual_group_binding=binding,
         reply_to_message_id=reply_id, attachments_json=metadata,
     )
     await conversation.session.execute(insert(IdempotencyKey).values(

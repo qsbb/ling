@@ -28,6 +28,8 @@ from ling.ports.config import EffectiveConfig
 from ling.settings.conversation_inheritance import resolve_conversation_settings
 
 GROUP_CHANNELS = frozenset({"onebot", "qqbot"})
+# NULL is reserved for pre-binding history. An unverified send must never match a later account.
+UNVERIFIED_GROUP_BINDING = "unverified"
 
 
 class GroupBinding(NamedTuple):
