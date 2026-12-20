@@ -25,7 +25,7 @@ from html import escape
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal
 
-from sqlalchemy import select, union_all
+from sqlalchemy import select, true, union_all
 from sqlalchemy import text as sql_text
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, AsyncSession
@@ -838,7 +838,7 @@ class ContextCompiler:
             return "stranger"
 
     async def _living_soul_context(
-        self, snapshot: AudienceSnapshot, *, is_group: bool, purge_open: bool,
+        self, snapshot: AudienceSnapshot, *, is_group: bool, purge_open: bool, current_turn_id: str | None = None,
     ) -> list[ContextContribution]:
         if purge_open or not snapshot.allows_long_term_memory():
             return []
@@ -879,16 +879,47 @@ class ContextCompiler:
             )
 
         try:
+            from ling.infra.memory_privacy import active_message
+            from ling.infra.models import Message, Window
+
+            store = OpenLoopStore(data_dir / OPEN_LOOPS_FILENAME)
+            refs = {
+                ref.removeprefix("message:") for item in store.list_loops(now=now)
+                if item.owner == "user" and item.subject_id == subject_id and item.state in {"open", "mentioned"}
+                for ref in item.source_event_ids if ref.startswith("message:")
+            }
+            # A new loop can be written before a reply succeeds. Never feed back the
+            # current input or a withdrawn source via a subsequent file projection.
+            allowed: set[str] = set()
+            if refs:
+                async with self._session.begin_nested():
+                    allowed = set(await self._session.scalars(select(Message.id).join(
+                        Window, Window.id == Message.window_id,
+                    ).where(
+                        Message.id.in_(refs), Message.role == "user", Message.sender_subject_id == subject_id,
+                        Message.recovery_record_only.is_(False), active_message(), Window.actor_id == self._actor_id,
+                        Window.archived.is_(False), Window.visibility == audience.value,
+                        Window.id == snapshot.window_id if is_group else Window.subject_id == subject_id,
+                        Message.turn_id.is_distinct_from(current_turn_id) if current_turn_id else true(),
+                    )))
             loops = select_loops_for_context(
-                OpenLoopStore(data_dir / OPEN_LOOPS_FILENAME), subject_id=subject_id,
-                is_group=is_group, now=now,
-                visible=lambda loop: loop.owner == "actor" or visible(loop.visibility, loop.source_event_ids),
+                store, subject_id=subject_id, is_group=is_group, now=now,
+                visible=lambda loop: loop.owner == "actor" or (
+                    visible(loop.visibility, loop.source_event_ids) and all(
+                        ref.removeprefix("message:") in allowed
+                        for ref in loop.source_event_ids if ref.startswith("message:")
+                    )
+                ),
             )
             for owner, visibility in (("user", audience), ("actor", Visibility.actor_private)):
                 text = render_open_loops_context([loop for loop in loops if loop.owner == owner])
                 if text:
                     contributions.append(ContextContribution(
                         lane="goals", text=text, origin=Origin.model_inference, visibility=visibility,
+                        source_event_ids=[
+                            ref for loop in loops if loop.owner == owner == "user"
+                            for ref in loop.source_event_ids if ref.startswith("message:")
+                        ],
                         token_budget=300,
                     ))
         except Exception as exc:  # noqa: BLE001 - 本地存储失败不阻断对话
@@ -2619,7 +2650,7 @@ class ContextCompiler:
         living_contributions: list[ContextContribution] = []
         try:
             living_contributions = await self._living_soul_context(
-                snapshot, is_group=is_group, purge_open=purge_in_progress,
+                snapshot, is_group=is_group, purge_open=purge_in_progress, current_turn_id=current_turn_id,
             )
         except Exception as exc:  # noqa: BLE001 - 可选上下文的装配失败不阻断对话
             logger.debug("活人演化上下文不可用 type=%s", type(exc).__name__)
@@ -3196,7 +3227,7 @@ class ContextCompiler:
             if visible_refs and experience.projection:
                 context_sources.add(experience.projection)
         for contribution in contributions:
-            if contribution.lane == "relationship":
+            if contribution.lane in {"relationship", "goals"}:
                 for ref in contribution.source_event_ids:
                     if ref.startswith("message:"):
                         # Only incoming messages have a platform history grant. The role's

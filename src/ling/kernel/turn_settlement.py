@@ -13,6 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from ling.contracts.v1 import ErrorCode, Origin, TurnState
 from ling.domains.conversation.service import ConversationService, ReplyReceiptTarget
+from ling.domains.proactive.unsent_drafts import DraftSelection
 from ling.infra import db
 from ling.infra.models import ActorEvent, Message, Subject, Turn, Window, utcnow
 from ling.infra.security import new_id
@@ -174,6 +175,9 @@ class TurnSettlement:
     result: TurnStreamEvent | None = None
     deferred: TurnStreamEvent | None = None
     event_id: str | None = None
+    source_ids: tuple[str, ...] = field(default=(), init=False, repr=False)
+    draft: DraftSelection | None = field(default=None, init=False, repr=False)
+    after_commit: Callable[[], Awaitable[None]] | None = field(default=None, init=False, repr=False)
     _private: _PrivateScope | None = field(default=None, init=False, repr=False)
 
     async def remember_private_scope(
@@ -197,7 +201,12 @@ class TurnSettlement:
         async with scope as session:
             yield session
         if self.result is not None:
-            self._publish(self.result)
+            await self._finish(self.result)
+
+    async def _finish(self, result: TurnStreamEvent) -> None:
+        if result is self.result and self.after_commit and result.event == "turn.completed":
+            await self.after_commit()
+        self._publish(result)
 
     def _publish(self, result: TurnStreamEvent) -> None:
         if self.deferred and result is self.result and result.event == "turn.completed":
@@ -222,7 +231,7 @@ class TurnSettlement:
                     and self.result.event == "turn.completed"
                     and (self.result.data.get("staged_reply") or self.result.data.get("message"))):
                 result._recheck = _local_check(self._private, self.target, self.event_id, self.result)
-        self._publish(result)
+        await self._finish(result)
 
     async def _resolve(self, session: AsyncSession, *, stopped: bool, text: str, changed: bool) -> TurnStreamEvent:
         target = self.target

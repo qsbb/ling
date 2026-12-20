@@ -141,6 +141,7 @@ from ling.infra.models import (
 from ling.kernel.arbiter import AcquireResult, SpeakerArbiter
 from ling.kernel.audience import AudienceSnapshot
 from ling.kernel.context import CompiledMessage, ContextCompiler, estimate_tokens, lane_key
+from ling.kernel.living_effects import flush_effects, input_ids, queue_incoming, queue_result
 from ling.kernel.marker_stream import (
     extract_light_interactions,
     stream_safe_all,
@@ -1228,7 +1229,19 @@ class TurnCoordinator:
                 # 数百毫秒；这段时间如果仍是 pending，出现"已受理但看不到在生成"
                 # 的错觉，停止信号也容易被误判为悬空轮次。
                 await conversation.set_turn_state(turn_id, TurnState.streaming, target=settlement.target)
+                window = await conversation.get_window_for_turn(window_id, subject_id=subject_id)
+                incoming = []
+                if window.channel == "web" and not (quoted_external_content or focus_only):
+                    settlement.source_ids = await input_ids(
+                        session, window_id=window_id, turn_id=turn_id, subject_id=subject_id,
+                    )
+                    for source_id in settlement.source_ids:
+                        incoming.append(await queue_incoming(
+                            session, window_id=window_id, subject_id=subject_id, message_id=source_id,
+                        ))
                 await session.commit()
+                for effect_id in incoming:
+                    await flush_effects(effect_id, data_dir=(settings or get_settings()).data_dir)
 
                 if token.stopped:
                     # 编译前就被要求停止：直接收敛，不浪费模型调用
@@ -1321,7 +1334,6 @@ class TurnCoordinator:
                             )
                             return
                 from ling.capabilities.voice_reply import VoiceReplyService, voice_help
-                from ling.config import get_settings
                 from ling.infra.security import SecretBox
                 from ling.settings.service import ConfigService
 
@@ -1404,6 +1416,7 @@ class TurnCoordinator:
                     is_group=is_group_window,
                     # 请求路径已把本轮用户消息落库，这里必须排除以免重复输入
                     current_turn_id=turn_id,
+                    defer_draft_use=window.channel == "web",
                     choose_in_reply=choose_in_reply,
                     # **当前这句**用本次称呼（群里 = 群名片优先）署名，而不是
                     # 库里那一列：`compile` 会优先用它，改名下一句就生效，
@@ -2478,6 +2491,10 @@ class TurnCoordinator:
                     # dependency set on every step, including replacement replies.
                     sources = compiled.context_sources
 
+                    def note_request(request: Sequence[ChatMessageIn]) -> None:
+                        # Replace, never union: an abandoned model step is not the selected request.
+                        settlement.draft = compiled.draft_in_request(request) if compiled is not None else None
+
                     async def protect_recall(scope: _StreamPrivacyOptions) -> None:
                         if not uses_projection(sources):
                             return
@@ -2508,7 +2525,7 @@ class TurnCoordinator:
                                 on_visible=_push_visible,
                                 state=stream_state,
                                 allow_fallback=not worldbook_private,
-                                request_guard=protect_recall,
+                                request_guard=protect_recall, note_request=note_request,
                             )
                             candidate = stream_state.candidate
                             if candidate and not (stream_state.error or stream_state.stopped or token.stopped):
@@ -2756,6 +2773,7 @@ class TurnCoordinator:
                             expression_env=expression_env,
                             raw_chars=raw_chars,
                             handled_as="deferred",
+                            source_generation=source_generation,
                         )
                         # 提前退出，事务确认后统一发布已准备的终态。
                         # `finally` 仍会回收发言权、清停止标记、关闭队列。
@@ -2829,7 +2847,8 @@ class TurnCoordinator:
                         # 时发生，普通轮次一次都不多）。换来的是"描述视频的那句
                         # 话一定拿得到观察"。
                         delivered = await self._stream_follow_up(
-                            messages=messages, candidate=stream_state.candidate, request_guard=protect_recall,
+                            messages=messages, candidate=stream_state.candidate,
+                            request_guard=protect_recall, note_request=note_request,
                             choose_in_reply=choose_in_reply,
                             instruction=self._watch_follow_up_fact(
                                 observation=observation, skipped=None,
@@ -2845,7 +2864,8 @@ class TurnCoordinator:
                         speech_text = None
                     elif skipped and (not delivered.strip() or withheld or must_rewrite):
                         delivered = await self._stream_follow_up(
-                            messages=messages, candidate=stream_state.candidate, request_guard=protect_recall,
+                            messages=messages, candidate=stream_state.candidate,
+                            request_guard=protect_recall, note_request=note_request,
                             choose_in_reply=choose_in_reply,
                             instruction=self._watch_follow_up_fact(
                                 observation=observation, skipped=str(skipped),
@@ -2868,7 +2888,8 @@ class TurnCoordinator:
                     requested_delay = defer_intent is not None and not delivered.strip()
                     if not speech_text and (requested_delay or is_explicit_silence(delivered)):
                         delivered = await self._stream_follow_up(
-                            messages=messages, candidate=stream_state.candidate, request_guard=protect_recall,
+                            messages=messages, candidate=stream_state.candidate,
+                            request_guard=protect_recall, note_request=note_request,
                             instruction="请现在直接回答前一条消息，只输出要发给对方的回复。",
                             config=config, profile=profile, turn_id=turn_id, token=token, queue=queue,
                             attempt=attempt, held_by_me=held_by_me and voice_state is None and not guarded_stream,
@@ -3051,8 +3072,6 @@ class TurnCoordinator:
             # 永远停不下来（那正是方案 3 的坑）。
             await self._clear_stop_marker(turn_id, attempt)
             try:
-                from ling.config import get_settings
-
                 meta = compiled.meta if compiled is not None else {}
                 if "gist_candidates" in meta:
                     record(
@@ -3571,6 +3590,7 @@ class TurnCoordinator:
         choose_in_reply: bool = False,
         candidate: Candidate | None = None,
         request_guard: Callable[[_StreamPrivacyOptions], Awaitable[None]] | None = None,
+        note_request: Callable[[Sequence[ChatMessageIn]], None] | None = None,
     ) -> str:
         """Generate a replacement reply within the existing turn."""
         group = bool(candidate and candidate.menu.group)
@@ -3596,14 +3616,17 @@ class TurnCoordinator:
         text = ""
         hold = ""
         speech_hold = ""
+        if note_request:
+            note_request(())
         try:
             scope = _stream_privacy(messages)
             if request_guard:
                 await request_guard(scope)
+            prepared = cast(list[ChatMessageIn], _repair_model_messages([*messages, follow_up]))
             async for chunk, _outcome in self._router.stream(
                 config,
                 profile=profile,
-                messages=cast(list[ChatMessageIn], _repair_model_messages([*messages, follow_up])),
+                messages=prepared,
                 **scope,
             ):
                 if getattr(token, "stopped", False):
@@ -3652,6 +3675,8 @@ class TurnCoordinator:
             text += choice.body
         if control:
             text += control.finish()
+        if note_request and text:
+            note_request(prepared)
         if probe:
             return stream_safe_speech(text)[0]
         cleaned, _refs = parse_watch_markers(stream_safe_speech(text)[0])
@@ -4425,68 +4450,80 @@ class TurnCoordinator:
                 text=user_text,
             )
             await conversation.session.flush()
-            # 对话后自主代谢（情绪惯性 / 社交电量 / 静默自愈 / 线头提取与闭合 / 暗梗共鸣）。
-            # 完全 fail-safe 隔离：purge 状态判定失败按 fail-closed (True) 处理，绝不阻断主回复。
-            try:
-                from ling.kernel.living_hooks import (
-                    is_mention_feedback,
-                    mentioned_memories,
-                    run_post_turn_metabolism,
-                )
+            if window_row.channel == "web":
+                from ling.kernel.living_hooks import heal_conflicts
 
-                metabolism_settings = self._settings or get_settings()
                 try:
-                    purge_open = await has_open_purge(
-                        conversation.session,
-                        subject_id=subject_id,
+                    async with conversation.session.begin_nested():
+                        await heal_conflicts(
+                            conversation.session, subject_id=subject_id, user_text=user_text,
+                            turn_id=turn_id, purge_open=await has_open_purge(conversation.session, subject_id=subject_id),
+                        )
+                except Exception as exc:
+                    logger.warning("跳过本轮记忆自愈 type=%s", type(exc).__name__)
+            else:
+                # 对话后自主代谢（情绪惯性 / 社交电量 / 静默自愈 / 线头提取与闭合 / 暗梗共鸣）。
+                # 完全 fail-safe 隔离：purge 状态判定失败按 fail-closed (True) 处理，绝不阻断主回复。
+                try:
+                    from ling.kernel.living_hooks import (
+                        is_mention_feedback,
+                        mentioned_memories,
+                        run_post_turn_metabolism,
                     )
-                except Exception:  # noqa: BLE001 - 无法确认遗忘状态时 fail-closed
-                    purge_open = True
-                previous_keys: tuple[str, ...] = ()
-                if not purge_open and is_mention_feedback(user_text):
+
+                    metabolism_settings = self._settings or get_settings()
                     try:
-                        async with conversation.session.begin_nested():
-                            previous = await conversation.session.scalar(
-                                select(ActorEvent).where(
-                                    ActorEvent.actor_id == self._actor_id,
-                                    ActorEvent.window_id == window_id,
-                                    ActorEvent.type == "turn.completed",
-                                ).order_by(ActorEvent.revision.desc()).limit(1)
-                            )
-                        if (
-                            previous is not None and previous.subject_id == subject_id
-                            and previous.causation_id and previous.causation_id != turn_id
-                        ):
-                            keys = previous.payload.get("recalled_keys")
-                            if isinstance(keys, list):
-                                async with conversation.session.begin_nested():
-                                    previous_keys = await mentioned_memories(
-                                        conversation.session, subject_id=subject_id, window_id=window_id,
-                                        turn_id=previous.causation_id, feedback=user_text,
-                                        recalled=[key for key in keys if isinstance(key, str)],
-                                    )
-                    except Exception as exc:  # noqa: BLE001 - 留痕读取失败不影响其余代谢
-                        logger.debug("上一轮召回记录不可用 type=%s", type(exc).__name__)
-                await run_post_turn_metabolism(
-                    allow_subjective_writes=allow_subjective_writes,
-                    session=conversation.session,
-                    data_dir=metabolism_settings.data_dir,
-                    actor_id=self._actor_id,
-                    subject_id=subject_id,
-                    user_text=user_text,
-                    reply_text=delivered,
-                    is_group=is_group_visibility(window_row.visibility),
-                    purge_open=purge_open,
-                    turn_id=turn_id,
-                    recalled_keys=previous_keys,
-                )
-            except Exception as exc:  # noqa: BLE001 - 代谢失败绝不阻断主回复
-                logger.debug(
-                    "对话后自主代谢失败 turn=%s subject=%s type=%s",
-                    turn_id,
-                    subject_id,
-                    type(exc).__name__,
-                )
+                        purge_open = await has_open_purge(
+                            conversation.session,
+                            subject_id=subject_id,
+                        )
+                    except Exception:  # noqa: BLE001 - 无法确认遗忘状态时 fail-closed
+                        purge_open = True
+                    previous_keys: tuple[str, ...] = ()
+                    if not purge_open and is_mention_feedback(user_text):
+                        try:
+                            async with conversation.session.begin_nested():
+                                previous = await conversation.session.scalar(
+                                    select(ActorEvent).where(
+                                        ActorEvent.actor_id == self._actor_id,
+                                        ActorEvent.window_id == window_id,
+                                        ActorEvent.type == "turn.completed",
+                                    ).order_by(ActorEvent.revision.desc()).limit(1)
+                                )
+                            if (
+                                previous is not None and previous.subject_id == subject_id
+                                and previous.causation_id and previous.causation_id != turn_id
+                            ):
+                                keys = previous.payload.get("recalled_keys")
+                                if isinstance(keys, list):
+                                    async with conversation.session.begin_nested():
+                                        previous_keys = await mentioned_memories(
+                                            conversation.session, subject_id=subject_id, window_id=window_id,
+                                            turn_id=previous.causation_id, feedback=user_text,
+                                            recalled=[key for key in keys if isinstance(key, str)],
+                                        )
+                        except Exception as exc:  # noqa: BLE001 - 留痕读取失败不影响其余代谢
+                            logger.debug("上一轮召回记录不可用 type=%s", type(exc).__name__)
+                    await run_post_turn_metabolism(
+                        allow_subjective_writes=allow_subjective_writes,
+                        session=conversation.session,
+                        data_dir=metabolism_settings.data_dir,
+                        actor_id=self._actor_id,
+                        subject_id=subject_id,
+                        user_text=user_text,
+                        reply_text=delivered,
+                        is_group=is_group_visibility(window_row.visibility),
+                        purge_open=purge_open,
+                        turn_id=turn_id,
+                        recalled_keys=previous_keys,
+                    )
+                except Exception as exc:  # noqa: BLE001 - 代谢失败绝不阻断主回复
+                    logger.debug(
+                        "对话后自主代谢失败 turn=%s subject=%s type=%s",
+                        turn_id,
+                        subject_id,
+                        type(exc).__name__,
+                    )
 
         # 角色事件的 `persona_id` 必须是**本轮真正用的那一套**。协调器可能
         # 拿到 None（= 每轮现解析），所以这里退回"这一轮对话服务手上那个 id"
@@ -4541,6 +4578,19 @@ class TurnCoordinator:
         )
 
         settlement.event_id = saved_event.id
+        if (state is TurnState.completed and not suppressed and derive_input_facts
+                and not worldbook_private and settlement.source_ids):
+            window_row = await conversation.get_window_for_turn(window_id, subject_id=subject_id)
+            effect_id = await queue_result(
+                conversation.session, event_id=saved_event.id, window=window_row, subject_id=subject_id,
+                turn_id=turn_id, attempt=attempt, generation=source_generation, source_ids=settlement.source_ids,
+                message_id=actor_message.message_id if actor_message else None,
+                draft=settlement.draft, allow_self=allow_subjective_writes,
+            )
+            if effect_id:
+                settlement.after_commit = partial(
+                    flush_effects, effect_id, data_dir=(self._settings or get_settings()).data_dir,
+                )
 
         # 随轮次提交事件任务，由 worker 在请求事务之外发送。
         if state is TurnState.completed and not worldbook_private:
@@ -4944,6 +4994,7 @@ class TurnCoordinator:
         window_id: str = "",
         allow_fallback: bool = True,
         request_guard: Callable[[_StreamPrivacyOptions], Awaitable[None]] | None = None,
+        note_request: Callable[[Sequence[ChatMessageIn]], None] | None = None,
     ) -> None:
         """一次主生成：普通轮次与工具轮次共用**同一个出口**。
 
@@ -5015,6 +5066,8 @@ class TurnCoordinator:
                     if state.candidate is active:
                         state.candidate = active = prepare_request(prepared, active, renew=True)
                 scope["before_fallback"] = rotate
+            if note_request:
+                note_request(prepared)
             return prepared
 
         if not ledger.enabled:

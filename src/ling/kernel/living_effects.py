@@ -11,7 +11,13 @@ from sqlalchemy import select
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from ling.domains.conversation.service import completed_actor_message, delivered_reply
 from ling.domains.persona.living_state import LIVING_STATE_FILENAME
+from ling.domains.proactive.unsent_drafts import (
+    UNSENT_DRAFTS_FILENAME,
+    DraftSelection,
+    UnsentDraftStore,
+)
 from ling.domains.relationship.strata import STRATA_FILENAME, SharedSymbol, StrataStore
 from ling.domains.world.open_loops import OPEN_LOOPS_FILENAME, OpenLoop, OpenLoopStore
 from ling.infra import db
@@ -22,6 +28,7 @@ from ling.infra.models import (
     Message,
     OutboxEvent,
     Subject,
+    Turn,
     Window,
     utcnow,
 )
@@ -150,9 +157,108 @@ async def _group_sources(
     )))
 
 
+async def input_ids(
+    session: AsyncSession, *, window_id: str, turn_id: str, subject_id: str, extra: tuple[str, ...] = (),
+) -> tuple[str, ...]:
+    """A deferred reply refers back to the original message, never to the continuation instruction."""
+    from ling.infra.models import DeferredReply
+
+    source_turn = turn_id
+    turn = await session.get(Turn, turn_id)
+    if (turn and turn.window_id == window_id and turn.client_turn_id.startswith("deferred:")
+            and not await session.scalar(select(Message.id).filter_by(turn_id=turn_id, role="user").limit(1))):
+        deferred = await session.get(DeferredReply, turn.client_turn_id.removeprefix("deferred:"))
+        if (not deferred or deferred.window_id != window_id or deferred.subject_id != subject_id
+                or deferred.state not in {"claimed", "delivered"}):
+            return ()
+        source_turn = deferred.source_turn_id
+    return tuple(await session.scalars(select(Message.id).where(
+        Message.window_id == window_id, Message.role == "user", Message.sender_subject_id == subject_id,
+        (Message.turn_id == source_turn) | Message.id.in_(extra),
+    ).order_by(Message.sequence)))
+
+
+async def queue_result(
+    session: AsyncSession, *, event_id: str, window: Window, subject_id: str, turn_id: str, attempt: int,
+    generation: int | None, source_ids: tuple[str, ...], message_id: str | None, draft: DraftSelection | None,
+    allow_self: bool,
+) -> str | None:
+    if generation is None or not source_ids or (draft is None and not message_id):
+        return None
+    version = None
+    if draft and draft.subject_id == subject_id and not is_group_visibility(window.visibility):
+        version = [draft.draft_id, draft.created_at.isoformat()]
+    return await _enqueue(
+        session, _digest("reply", turn_id, attempt), window, subject_id, generation,
+        event_id=event_id, turn_id=turn_id, attempt=attempt, source_ids=list(source_ids),
+        message_id=message_id, draft=version, allow_self=allow_self,
+    )
+
+
+def _record_draft(data_dir: Path, subject_id: str, packet: dict, text: str) -> None:
+    version = packet.get("draft")
+    if version is None:
+        return
+    store = UnsentDraftStore(data_dir / UNSENT_DRAFTS_FILENAME)
+    for row in store.list_drafts(subject_id=subject_id, include_mentioned=True):
+        if [row.draft_id, row.created_at.isoformat()] == version:
+            store.record_outcome(
+                subject_id=subject_id, draft=row.selection(), turn_id=packet["turn_id"],
+                attempt=packet["attempt"], reply_text=text,
+            )
+
+
+async def _reply(
+    session: AsyncSession, job: OutboxEvent, window: Window, subject_id: str, data_dir: Path,
+) -> None:
+    packet = job.payload
+    attempt = packet["attempt"]
+    turn = await session.get(Turn, packet["turn_id"], with_for_update=True)
+    if (not turn or turn.window_id != window.id or turn.state != "completed"
+            or type(attempt) is not int or turn.attempt != attempt):
+        return
+    event = await session.get(ActorEvent, packet["event_id"])
+    if (not event or event.type != "turn.completed" or event.actor_id != window.actor_id
+            or event.causation_id != turn.id or event.subject_id != subject_id or event.window_id != window.id
+            or (event.valid_until and event.valid_until <= utcnow())):
+        return
+    facts = event.payload
+    message_id = packet["message_id"]
+    if (facts.get("turn_id") != turn.id or facts.get("window_id") != window.id
+            or type(facts.get("attempt")) is not int or facts["attempt"] != attempt
+            or facts.get("suppressed") is not False or facts.get("staged") is not False
+            or "message_id" not in facts or facts["message_id"] != message_id):
+        return
+    for key in packet["source_ids"]:
+        if await _source(session, window, subject_id, key) is None:
+            return
+    if not message_id:
+        _record_draft(data_dir, subject_id, packet, "")
+        return
+    reply = await session.scalar(select(Message).where(
+        Message.id == message_id, Message.window_id == window.id, Message.turn_id == turn.id,
+        Message.attempt == attempt, Message.recovery_record_only.is_(False), Message.recall_attempted_at.is_(None),
+        active_message(), delivered_reply(), completed_actor_message(),
+    ).with_for_update())
+    if not reply:
+        return
+    _record_draft(data_dir, subject_id, packet, reply.text)
+    result = await run_post_turn_metabolism(
+        session=session, data_dir=data_dir, actor_id=window.actor_id, subject_id=subject_id,
+        user_text="", reply_text=reply.text, is_group=False,
+        purge_open=False, turn_id=turn.id, allow_subjective_writes=packet["allow_self"] is True,
+        effect=LivingEffect(job.id, await _acknowledged(session, data_dir), message_id, incoming=False),
+    )
+    if result.errors:
+        raise RuntimeError("incomplete reply effects")
+
+
 async def _apply(
     session: AsyncSession, job: OutboxEvent, window: Window, subject_id: str, data_dir: Path,
 ) -> None:
+    if "incoming_id" not in job.payload:
+        await _reply(session, job, window, subject_id, data_dir)
+        return
     message_id = job.payload["incoming_id"]
     source = await _source(session, window, subject_id, message_id)
     if source is None:
