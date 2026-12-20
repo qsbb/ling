@@ -150,6 +150,17 @@ jobs:
           tests/integration/test_media_read_execution.py::test_registration_returns_fast_while_video_is_held
         env:
           LING_TEST_MODE: "1"
+      - name: 入站诊断与记忆召回时序验收
+        if: matrix.shard == 2
+        # 诊断写入与清理有数据库级锁，召回到期会舍弃未返回的材料。保留真实时限。
+        run: >-
+          pytest --durations=10 -n 0
+          tests/integration/test_inbound_diagnostic_status.py
+          tests/integration/test_turn_mention_feedback.py
+          tests/integration/test_memory_gist_retrieval.py
+          tests/integration/test_diagnostics.py
+        env:
+          LING_TEST_MODE: "1"
       - name: 多实例真实投递与来源验收
         if: matrix.shard == 3
         # PostgreSQL advisory lock 按数据库隔离，不随 schema 隔离。
@@ -198,6 +209,10 @@ jobs:
           -p scripts.ci_shards --ci-shard=${{ matrix.shard }}
           --ignore=tests/integration/test_migrations.py
           --ignore=tests/integration/test_login_hardening.py
+          --ignore=tests/integration/test_inbound_diagnostic_status.py
+          --ignore=tests/integration/test_turn_mention_feedback.py
+          --ignore=tests/integration/test_memory_gist_retrieval.py
+          --ignore=tests/integration/test_diagnostics.py
           --ignore=tests/integration/test_shared_arrangements.py
           --ignore=tests/integration/test_desktop_tasks.py
           --ignore=tests/integration/test_work_job_terms.py
