@@ -798,7 +798,17 @@ async def receive_input(
                     )
             except Exception as exc:
                 logger.warning("沉默回顾未登记 type=%s", type(exc).__name__)
+        # 提前沉默不进入协调器。只按原私聊消息登记收信，跳过引用和代写的附件描述。
+        from ling.kernel.living_effects import flush_effects, queue_incoming
+
+        incoming = None
+        if window.visibility == "subject_private" and body.reply_to_message_id is None and not attachments_json:
+            incoming = await queue_incoming(
+                conversation.session, window_id=window.id, subject_id=subject_id, message_id=user_msg.message_id,
+            )
         await conversation.session.commit()
+        if incoming is not None:
+            await flush_effects(incoming, data_dir=settings.data_dir)
 
         def silent() -> Iterator[TurnStreamEvent]:
             yield TurnStreamEvent(
