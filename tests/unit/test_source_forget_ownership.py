@@ -15,34 +15,139 @@ OWNERS = {
 }
 
 
-def _writes(source):
-    """Identify direct SQLAlchemy Core writes, including named imports with aliases."""
-    tree = ast.parse(source)
-    aliases = {
-        item.asname: item.name
-        for node in ast.walk(tree) if isinstance(node, ast.ImportFrom)
-        for item in node.names if item.asname
-    }
+class _WriteScan(ast.NodeVisitor):
+    """Resolve lexical names and simple ORM row provenance on the withdrawal paths.
 
-    def name(expr):
-        if isinstance(expr, ast.Attribute):
-            return expr.attr
+    An arbitrary field name, raw SQL or a dynamic factory is not evidence of
+    which model will be changed. This is a source check, not SQL auditing.
+    """
+
+    def __init__(self):
+        self.bindings = {name: name for name in set.union(*OWNERS.values())}
+        self.bindings.update({name: name for name in ("insert", "update", "delete", "select", "models", "aliased", "list", "sa")})
+        self.models = set.union(*OWNERS.values())
+        self.writes = set()
+
+    def visit_Import(self, node):
+        for alias in node.names:
+            self.bindings[alias.asname or alias.name.split(".")[0]] = alias.name.split(".")[-1]
+
+    def visit_ImportFrom(self, node):
+        for alias in node.names:
+            self.bindings[alias.asname or alias.name] = alias.name
+            if node.module == "ling.infra.models":
+                self.models.add(alias.name)
+
+    def visit_FunctionDef(self, node):
+        outer = self.bindings
+        self.bindings = outer.copy()
+        args = node.args
+        for arg in [*args.posonlyargs, *args.args, *args.kwonlyargs, args.vararg, args.kwarg]:
+            if arg:
+                self.bindings[arg.arg] = self._annotation(arg.annotation)
+        for statement in node.body:
+            self.visit(statement)
+        self.bindings = outer
+
+    visit_AsyncFunctionDef = visit_FunctionDef
+
+    def _annotation(self, expr):
+        if isinstance(expr, ast.Constant) and isinstance(expr.value, str):
+            expr = ast.parse(expr.value, mode="eval").body
+        if isinstance(expr, ast.Subscript):
+            return self._annotation(expr.slice)
+        if isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.BitOr):
+            return self._annotation(expr.left) or self._annotation(expr.right)
+        return self._name(expr)
+
+    def _name(self, expr):
         if isinstance(expr, ast.Name):
-            return aliases.get(expr.id, expr.id)
+            return self.bindings.get(expr.id)
+        if isinstance(expr, ast.Attribute):
+            if expr.attr == "__table__":
+                return self._name(expr.value)
+            namespace = self._name(expr.value)
+            if namespace == "models":
+                self.models.add(expr.attr)
+                return expr.attr
+            if namespace in {"sa", "sqlalchemy"}:
+                return expr.attr
+        if isinstance(expr, ast.Subscript) and isinstance(expr.slice, ast.Constant):
+            return self._name(expr.value)
+        if isinstance(expr, ast.Await):
+            return self._name(expr.value)
+        if isinstance(expr, ast.IfExp):
+            return self._name(expr.body) or self._name(expr.orelse)
+        if isinstance(expr, ast.Call):
+            name = self._name(expr.func)
+            if name in self.models:
+                return name
+            if isinstance(expr.func, ast.Attribute):
+                name = expr.func.attr
+                if name in {"join", "where", "filter", "limit", "order_by", "with_for_update",
+                            "all", "one_or_none", "first", "scalar_one", "scalar_one_or_none"}:
+                    return self._name(expr.func.value)
+                if name in {"scalar", "scalars"} and not expr.args:
+                    return self._name(expr.func.value)
+            if name in {"get", "select", "scalar", "scalars", "execute", "aliased", "list"} and expr.args:
+                return self._name(expr.args[0])
         return None
 
-    writes = {
-        name(call.args[0])
-        for call in ast.walk(tree) if isinstance(call, ast.Call) and call.args
-        and name(call.func) in {"insert", "update", "delete"}
-    }
+    def visit_Assign(self, node):
+        self.generic_visit(node)
+        value = self._name(node.value)
+        for target in node.targets:
+            if isinstance(target, ast.Name):
+                self.bindings[target.id] = value
 
-    if any(
-        isinstance(node, ast.Attribute) and node.attr == "memory_hidden_at" and isinstance(node.ctx, ast.Store)
-        for node in ast.walk(tree)
-    ):
-        writes.add("Message")
-    return writes
+    def visit_AnnAssign(self, node):
+        self.generic_visit(node)
+        if isinstance(node.target, ast.Name):
+            self.bindings[node.target.id] = self._name(node.value) or self._annotation(node.annotation)
+
+    def visit_For(self, node):
+        if isinstance(node.target, ast.Name):
+            self.bindings[node.target.id] = self._name(node.iter)
+        self.generic_visit(node)
+
+    visit_AsyncFor = visit_For
+
+    def visit_Attribute(self, node):
+        if isinstance(node.ctx, (ast.Store, ast.Del)):
+            model = self._name(node.value)
+            if model in self.models:
+                self.writes.add(model)
+            elif node.attr == "memory_hidden_at":
+                self.writes.add("Message")
+        self.generic_visit(node)
+
+    def visit_Call(self, node):
+        method = self._name(node.func)
+        if isinstance(node.func, ast.Name) and node.func.id in {"setattr", "delattr"} and node.args:
+            target = self._name(node.args[0])
+            if target in self.models:
+                self.writes.add(target)
+        if method in {"insert", "update", "delete"} and node.args:
+            self.writes.add(self._name(node.args[0]) or "<unknown target>")
+        if isinstance(node.func, ast.Attribute):
+            target = self._name(node.func.value)
+            if target in self.models and node.func.attr in {"insert", "update", "delete"}:
+                self.writes.add(target)
+            if node.func.attr == "add_all" and node.args and isinstance(node.args[0], (ast.List, ast.Tuple)):
+                for item in node.args[0].elts:
+                    if (model := self._name(item)) in self.models:
+                        self.writes.add(model)
+            if node.func.attr in {"add", "delete", "merge"} and node.args:
+                model = self._name(node.args[0])
+                if model in self.models:
+                    self.writes.add(model)
+        self.generic_visit(node)
+
+
+def _writes(source):
+    scan = _WriteScan()
+    scan.visit(ast.parse(source))
+    return scan.writes
 
 
 def test_only_the_owner_issues_core_writes_for_each_withdrawal():
@@ -50,7 +155,13 @@ def test_only_the_owner_issues_core_writes_for_each_withdrawal():
         module = LING / "domains" / owner / "source_forget.py"
         assert _writes(module.read_text(encoding="utf-8")) == allowed, owner
     memory = LING / "domains/memory/forget_source.py"
-    assert _writes(memory.read_text(encoding="utf-8")).isdisjoint(set.union(*OWNERS.values()))
+    memory_writes = _writes(memory.read_text(encoding="utf-8"))
+    assert memory_writes.isdisjoint(set.union(*OWNERS.values()))
+    assert memory_writes == {
+        "EntityRow", "MemoryEmbeddingRow", "MemoryEntityRow", "MemoryEpisode",
+        "MemoryGistBatch", "MemoryImportForgetMarker", "MemoryRetrievalLog", "MemoryRow",
+        "MemorySourceForgetMarker", "OutboxEvent", "SharedArrangement",
+    }
     coordinator = LING / "kernel/forget_source.py"
     assert not _writes(coordinator.read_text(encoding="utf-8"))
 
@@ -65,3 +176,65 @@ def test_guard_distinguishes_owner_writes_from_joins_and_comments(statement):
     assert not _writes(read)
     assert _writes(read + statement) == {"RelationshipPreference"}
     assert _writes("command.memory_hidden_at = now") == {"Message"}
+
+
+@pytest.mark.parametrize(("statement", "model"), [
+    ("table = Letter.__table__\ntable.update()", "Message"),
+    ("item = await session.get(Event, ident)\nsetattr(item, 'note', None)", "RelationshipEvent"),
+    ("entries = (await session.execute(select(Event))).scalars().all()\nentries[0].note = None", "RelationshipEvent"),
+    ("alias = Letter\nchange(alias)", "Message"),
+    ("mutate = sa.delete\nrow = models.IntentRow\nmutate(row)", "IntentRow"),
+    ("row = await session.get(Event, ident)\ncopy = row\ncopy.note = None", "RelationshipEvent"),
+    ("event: Event | None = lookup()\nif event:\n    event.note = None", "RelationshipEvent"),
+    ("def redact(item: 'Event'):\n    item.note = None", "RelationshipEvent"),
+    ("evt = Event()\nevt.note = None", "RelationshipEvent"),
+    ("q = select(Event).join(Letter).where(Letter.id == mid)\n"
+     "row = await session.scalar(q)\nrow.note = None", "RelationshipEvent"),
+    ("for row in await session.scalars(select(Event)):\n    row.note = None", "RelationshipEvent"),
+    ("row = await session.get(Letter, mid)\nawait session.delete(row)", "Message"),
+    ("item = models.IntentRow()\nsession.add(item)", "IntentRow"),
+])
+def test_guard_tracks_local_targets_and_instance_writes(statement, model):
+    assert _writes(_IMPORTS + statement) == {model}
+
+
+_IMPORTS = (
+    "import sqlalchemy as sa\n"
+    "from sqlalchemy import update as change, select\n"
+    "from ling.infra import models\n"
+    "from ling.infra.models import Message as Letter, RelationshipEvent as Event\n"
+)
+
+
+def test_read_only_joins_unrelated_fields_and_shadowed_aliases_do_not_claim_a_write():
+    assert not _writes(_IMPORTS + """
+alias = Letter
+def examine():
+    row = session.scalar(select(Event).join(Letter))
+    return row.note
+def elsewhere(alias, row):
+    alias.note = row.note = None
+    cache.update(row)
+    secret = session.scalar(select(Event.id))
+    secret.note = None
+entry = session.get(Event, ident)
+entry = unrelated()
+entry.note = None
+text = "update(Letter)"
+# change(Event)
+""")
+
+
+def test_guard_detects_both_owners_in_a_batch():
+    assert _writes(_IMPORTS + "session.add_all([Letter(), Event()])") == {"Message", "RelationshipEvent"}
+
+
+def test_sibling_bindings_are_local():
+    assert _writes(_IMPORTS + """
+def first():
+    target = Event
+    change(target)
+def second():
+    target = Letter
+    change(target)
+""") == {"Message", "RelationshipEvent"}
