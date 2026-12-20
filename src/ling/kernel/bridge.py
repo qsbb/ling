@@ -302,6 +302,13 @@ class _ReceiptTimes:
     started: float
     first_ms: float | None = None
     last_ms: float | None = None
+    delivery_ms: float | None = None
+    total_ms: float | None = None
+
+    def finish(self, delivery_started: float) -> None:
+        ended = time.monotonic()
+        self.delivery_ms = (ended - delivery_started) * 1000
+        self.total_ms = (ended - self.started) * 1000
 
     def confirm(self) -> None:
         self.last_ms = (time.monotonic() - self.started) * 1000
@@ -1807,6 +1814,13 @@ class InboundBridge:
                     resume_text=pilot_dispatch.get() is None and not ticket,
                 )
                 await self._session.commit()
+            if turn_result.state == "receipts":
+                # 持久化读回只证明连续已确认的前缀，零段时仍需核对。
+                await self._observe_delivery(
+                    receipt, ReplyDelivery(
+                        turn_result.parts_sent, turn_result.parts_total, uncertain=not turn_result.parts_sent,
+                    ), channel=window.channel,
+                )
             return BridgeResult(
                 accepted=True, reason="原投递已确认" if complete else "原轮次已变化" if not pending_id else "正在核对回复",
                 subject_id=subject_id, window_id=window.id, turn_id=turn.id, decision="reply",
@@ -1997,36 +2011,14 @@ class InboundBridge:
             turn_id=turn.id, receipt=receipt,
             group_max_parts=window.group_reply_max_parts,
         )
-        ended = time.monotonic()
+        receipts.finish(delivery_started)
         if is_group and reply_text:
             await self._settle_group_delivery(window, turn, delivery, receipt=receipt, text=reply_text)
         elif not is_group and reply_text and not delivery.delivered:
             await self._retain_private_delivery(receipt, delivery, reply_text)
-        delivery_status = (
-            "confirmed" if delivery.delivered else
-            "uncertain" if delivery.uncertain else
-            "partial" if delivery.parts_sent else
-            "cancelled" if delivery.group_muted else "failed"
+        await self._observe_delivery(
+            receipt, delivery, channel=None if control_reply else window.channel, timing=receipts,
         )
-        await record_delivery(receipt.turn_id, delivery_status, attempt=receipt.attempt)
-        if not control_reply and self._settings is not None:
-            try:
-                store = TurnTelemetryStore(self._settings.data_dir / TURN_TELEMETRY_FILENAME)
-                await asyncio.to_thread(
-                    store.record_delivery,
-                    turn_id=receipt.turn_id,
-                    attempt=receipt.attempt,
-                    channel=window.channel,
-                    delivery_status=delivery_status,
-                    delivery_ms=(ended - delivery_started) * 1000,
-                    first_delivery_ms=receipts.first_ms,
-                    last_delivery_ms=receipts.last_ms,
-                    total_ms=(ended - receipts.started) * 1000,
-                    parts_sent=delivery.parts_sent,
-                    parts_total=delivery.parts_total,
-                )
-            except Exception as exc:  # noqa: BLE001 - 遥测失败不能改变投递结果
-                logger.debug("投递遥测写入失败 turn=%s type=%s", turn.id, type(exc).__name__)
         if ticket and ticket.followup_id:
             return self._interrupted_reply(turn, subject_id, delivery)
         if delivery.group_muted:
@@ -2613,6 +2605,35 @@ class InboundBridge:
             return operation
         return None
 
+    async def _observe_delivery(
+        self, receipt: ReplyReceiptTarget, delivery: ReplyDelivery, *,
+        channel: str | None, timing: _ReceiptTimes | None = None,
+    ) -> None:
+        """首发和恢复均使用原尝试的累计确认段数。恢复没有原轮次的单调时钟。"""
+        delivery_status = (
+            "confirmed" if delivery.delivered else
+            "uncertain" if delivery.uncertain else
+            "partial" if delivery.parts_sent else
+            "cancelled" if delivery.group_muted else "failed"
+        )
+        await record_delivery(receipt.turn_id, delivery_status, attempt=receipt.attempt)
+        if channel is None or self._settings is None:
+            return
+        try:
+            store = TurnTelemetryStore(self._settings.data_dir / TURN_TELEMETRY_FILENAME)
+            await asyncio.to_thread(
+                store.record_delivery,
+                turn_id=receipt.turn_id, attempt=receipt.attempt, channel=channel,
+                delivery_status=delivery_status,
+                delivery_ms=timing.delivery_ms if timing else None,
+                first_delivery_ms=timing.first_ms if timing else None,
+                last_delivery_ms=timing.last_ms if timing else None,
+                total_ms=timing.total_ms if timing else None,
+                parts_sent=delivery.parts_sent, parts_total=delivery.parts_total,
+            )
+        except Exception as exc:  # noqa: BLE001 - 遥测失败不能改变投递结果
+            logger.debug("投递遥测写入失败 turn=%s type=%s", receipt.turn_id, type(exc).__name__)
+
     async def _resume_delivery(
         self,
         *,
@@ -2682,6 +2703,7 @@ class InboundBridge:
                 turn.id, outcome="failed", reason=reason
             )
         await self._session.commit()
+        await self._observe_delivery(receipt, delivery, channel=window.channel)
         return BridgeResult(
             accepted=True,
             reason=reason,

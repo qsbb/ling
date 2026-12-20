@@ -274,7 +274,8 @@ class TurnTelemetryStore:
                         entry, created_at=created_at or previous.created_at,
                         delivery_status=previous.delivery_status, delivery_ms=previous.delivery_ms,
                         first_delivery_ms=previous.first_delivery_ms, last_delivery_ms=previous.last_delivery_ms,
-                        total_ms=previous.total_ms, parts_sent=previous.parts_sent, parts_total=previous.parts_total,
+                        total_ms=previous.total_ms if previous.total_ms is not None else entry.total_ms,
+                        parts_sent=previous.parts_sent, parts_total=previous.parts_total,
                     )
                 records[index] = entry
             self._write_atomic(records[-self.max_entries :])
@@ -287,8 +288,8 @@ class TurnTelemetryStore:
         return None
 
     def record_delivery(
-        self, *, turn_id: str, attempt: int, delivery_status: str, delivery_ms: float,
-        first_delivery_ms: float | None, last_delivery_ms: float | None, total_ms: float,
+        self, *, turn_id: str, attempt: int, delivery_status: str, delivery_ms: float | None,
+        first_delivery_ms: float | None, last_delivery_ms: float | None, total_ms: float | None,
         parts_sent: int, parts_total: int, channel: str | None = None,
     ) -> bool:
         """平台桥可先登记当前渠道的投递。未提供渠道时只补已有尝试。"""
@@ -305,12 +306,25 @@ class TurnTelemetryStore:
                     recall_ms=None, compile_ms=None, llm_ms=None, delivery_ms=None, total_ms=None,
                     prompt_tokens=0, completion_tokens=0, cached_tokens=0, cache_hit_ratio=0.0, memory_hits=0,
                 ))
-            records[index] = replace(
-                records[index], delivery_status=delivery_status, delivery_ms=_ms(delivery_ms),
-                first_delivery_ms=_ms(first_delivery_ms), last_delivery_ms=_ms(last_delivery_ms),
-                total_ms=_ms(total_ms), parts_sent=parts_sent, parts_total=parts_total,
+            current = records[index]
+            if (channel is not None and current.channel != channel) or current.parts_total not in (None, parts_total):
+                return False
+            # 同一计划的旧快照已被较新的累计结果覆盖。按幂等成功处理，不回退。
+            if ((current.parts_sent is not None and current.parts_sent > parts_sent)
+                    or (current.delivery_status == "confirmed" and delivery_status != "confirmed")):
+                return True
+            updated = replace(
+                current, delivery_status=delivery_status, parts_sent=parts_sent, parts_total=parts_total,
             )
-            self._write_atomic(records[-self.max_entries :])
+            # 续发、对账读回使用原来的实测耗时，不能拿重放时钟补首末段。
+            if delivery_ms is not None:
+                updated = replace(
+                    updated, delivery_ms=_ms(delivery_ms), first_delivery_ms=_ms(first_delivery_ms),
+                    last_delivery_ms=_ms(last_delivery_ms), total_ms=_ms(total_ms),
+                )
+            if updated != current:
+                records[index] = updated
+                self._write_atomic(records[-self.max_entries :])
             return True
 
     def list_recent(self, limit: int = 30) -> list[dict[str, Any]]:

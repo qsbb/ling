@@ -1,6 +1,7 @@
 """轮次耗时只把平台实际确认的分段计作送达。"""
 
 import asyncio
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -10,8 +11,9 @@ from sqlalchemy import select
 
 import ling.capabilities.chunking as chunking
 import ling.kernel.bridge as bridge
-from ling.infra.db import session_scope
-from ling.infra.models import DeliveryReceiptRow, Operation
+from ling.capabilities.delivery import DeliveryService
+from ling.infra.db import independent_session_scope, session_scope
+from ling.infra.models import DeliveryReceiptRow, ModelCallEvidence, Operation, Turn, Window, utcnow
 from ling.kernel.turn import TurnCoordinator
 from ling.ops.turn_telemetry import TURN_TELEMETRY_FILENAME, TurnTelemetryStore
 from tests.integration.conftest import TestEnv
@@ -182,3 +184,235 @@ def test_receipt_and_generation_share_only_the_same_attempt(tmp_path: Path, deli
     assert (row["first_delivery_ms"], row["last_delivery_ms"]) == (20, 20)
     assert (row["delivery_ms"], row["total_ms"], row["total_latency_ms"]) == (9, 24, 24)
     assert store.summarize()["total_turns"] == 3
+
+
+@pytest.fixture
+async def generation_recorded(monkeypatch: pytest.MonkeyPatch) -> asyncio.Event:
+    """重放前先取得生成统计，避免把迟到的编译耗时当作重放副作用。"""
+    loop = asyncio.get_running_loop()
+    written = asyncio.Event()
+    record = TurnTelemetryStore.record
+
+    def observe(self, **kwargs):
+        row = record(self, **kwargs)
+        loop.call_soon_threadsafe(written.set)
+        return row
+
+    monkeypatch.setattr(TurnTelemetryStore, "record", observe)
+    return written
+
+
+@pytest.mark.parametrize("initial", ["uncertain", "partial", "failed"])
+async def test_resume_updates_original_delivery_evidence(
+    logged_in: TestEnv, monkeypatch: pytest.MonkeyPatch, initial: str, generation_recorded: asyncio.Event,
+) -> None:
+    found = False
+    failures = {"failed": {1, 3}, "partial": {2}, "uncertain": set()}[initial]
+    actions = []
+
+    class Channel(FakeOneBot):
+        async def handler(self, request: httpx.Request) -> httpx.Response:
+            action = request.url.path.rsplit("/", 1)[-1]
+            actions.append(action)
+            if action == "get_friend_msg_history":
+                message = {
+                    "message_id": 9001, "time": int(time.time()),
+                    "message": self.sent[0]["body"]["message"], "sender": {"user_id": 10001},
+                }
+                return httpx.Response(200, json={
+                    "status": "ok", "retcode": 0, "data": {"messages": [message] if found else []},
+                })
+            reply = await super().handler(request)
+            if initial == "uncertain":
+                return httpx.Response(200, json={"status": "ok", "retcode": 0, "data": {}})
+            if len(self.sent) in failures:
+                return httpx.Response(200, json={"status": "failed", "retcode": 100, "data": None})
+            return httpx.Response(200, json={
+                **reply.json(), "data": {"message_id": 9000 + len(self.sent)},
+            })
+
+    channel = Channel()
+    connector = _install(logged_in, channel)
+    await _bind(logged_in)
+    text = "今天过得很好。" if initial == "uncertain" else _LONG_REPLY
+    router = _LongReplyRouter(logged_in.app.state.router, long_text=text)
+    monkeypatch.setattr(logged_in.app.state, "router", router)
+    monkeypatch.setattr(chunking, "PART_DELAY_SECONDS", 0.0)
+    event = _event_body(message="今天过得怎么样")
+    store = TurnTelemetryStore(logged_in.settings.data_dir / TURN_TELEMETRY_FILENAME)
+    bridge.reset_send_gates()
+    try:
+        first = (await _post(logged_in, event)).json()
+        await asyncio.wait_for(generation_recorded.wait(), bridge.TURN_WAIT_TIMEOUT_SECONDS)
+        tid = first["turn_id"]
+        total = first["parts_total"]
+        before = store.get(tid, attempt=1)
+        assert before is not None and before["delivery_status"] == initial
+        assert (before["parts_sent"], total) == {"partial": (1, 2), "uncertain": (0, 1), "failed": (0, 2)}[initial]
+        # 假路由不写模型调用证据。放入同轮、另一次尝试和另一轮的三个观察点。
+        async with independent_session_scope() as session:
+            for key, ref, attempt in [("current", tid, 1), ("newer", tid, 2), ("other", "other", 1)]:
+                session.add(ModelCallEvidence(
+                    id=key, kind="reply", reference=ref, attempt=attempt, sources=[], data={},
+                    created_at=utcnow(), delivery=initial if key == "current" else "unknown",
+                ))
+        if initial == "uncertain":
+            unresolved = (await _post(logged_in, event)).json()
+            assert not unresolved["delivered"] and len(channel.sent) == 1
+            assert store.get(tid, attempt=1)["delivery_status"] == "uncertain"
+            found = True
+            async with session_scope() as session:
+                op = (await session.scalars(select(Operation).where(
+                    Operation.payload["reply_plan"].as_string() == f"plan_{tid}",
+                ))).one()
+                assert (await DeliveryService(session).reconcile(connector, op.id)).delivered
+
+        if initial == "failed":
+            # 只有第一段在重投后成功，第二段仍被拒绝，整轮不能提前确认。
+            retry = (await _post(logged_in, event)).json()
+            assert not retry["delivered"] and retry["parts_sent"] == 1
+            mid = store.get(tid, attempt=1)
+            assert mid is not None and (mid["delivery_status"], mid["parts_sent"]) == ("partial", 1)
+            async with independent_session_scope() as session:
+                assert (await session.get_one(ModelCallEvidence, "current")).delivery == "partial"
+
+        resumed = (await _post(logged_in, event)).json()
+        assert resumed["turn_id"] == tid and resumed["delivered"]
+        assert resumed["parts_sent"] == resumed["parts_total"] == total
+        completed = store.get(tid, attempt=1)
+        assert (await _post(logged_in, event)).json()["duplicate"]
+        assert router.generation_calls == 1
+        assert actions == (
+            ["send_private_msg", "get_friend_msg_history", "get_friend_msg_history"]
+            if initial == "uncertain" else ["send_private_msg"] * (total + len(failures))
+        )
+        assert channel.sent.count(channel.sent[0]) == (2 if initial == "failed" else 1)
+        async with independent_session_scope() as session:
+            observed = (await session.execute(select(ModelCallEvidence.id, ModelCallEvidence.delivery)
+                .where(ModelCallEvidence.id.in_(("current", "newer", "other"))))).all()
+        assert dict(observed) == {"current": "confirmed", "newer": "unknown", "other": "unknown"}
+        assert completed is not None and completed["delivery_status"] == "confirmed"
+        assert completed["parts_sent"] == completed["parts_total"] == total
+        for key in ("channel", "delivery_ms", "total_ms", "first_delivery_ms", "last_delivery_ms"):
+            assert completed[key] == before[key], key
+        assert store.list_recent() == [completed]
+    finally:
+        bridge.reset_send_gates()
+
+
+@pytest.mark.parametrize("committed", [True, False])
+async def test_replay_checks_receipt_after_lost_commit_response(
+    logged_in: TestEnv, monkeypatch: pytest.MonkeyPatch, committed: bool, generation_recorded: asyncio.Event,
+) -> None:
+    channel = FakeOneBot()
+    _install(logged_in, channel)
+    await _bind(logged_in)
+    router = _LongReplyRouter(logged_in.app.state.router, long_text="等会儿见。")
+    monkeypatch.setattr(logged_in.app.state, "router", router)
+    event = _event_body(message="等会儿见吗")
+    deliver = DeliveryService.deliver
+    interrupted = []
+
+    async def interrupt_commit(self, **kwargs):
+        outcome = await deliver(self, **kwargs)
+        session = self._session
+        commit = session.commit
+
+        async def interrupt():
+            session.commit = commit
+            if committed:
+                await commit()
+            else:
+                await session.rollback()
+            interrupted.append(outcome.operation_id)
+            raise ConnectionError("投递事务中断")
+
+        session.commit = interrupt
+        return outcome
+
+    with monkeypatch.context() as fault:
+        fault.setattr(DeliveryService, "deliver", interrupt_commit)
+        assert not (await _post(logged_in, event)).json()["accepted"]
+    await asyncio.wait_for(generation_recorded.wait(), bridge.TURN_WAIT_TIMEOUT_SECONDS)
+    assert len(interrupted) == 1
+    store = TurnTelemetryStore(logged_in.settings.data_dir / TURN_TELEMETRY_FILENAME)
+    (before,) = store.list_recent()
+    assert before["delivery_status"] == "unknown" and before["parts_sent"] is None
+    replay = (await _post(logged_in, event)).json()
+    assert replay["turn_id"] == before["turn_id"] and replay["delivered"] is committed
+    assert len(channel.sent) == router.generation_calls == 1
+    async with independent_session_scope() as session:
+        receipts = (await session.execute(select(
+            DeliveryReceiptRow.operation_id, DeliveryReceiptRow.state,
+        ))).all()
+        assert receipts == ([(interrupted[0], "delivered")] if committed else [])
+    (row,) = (await logged_in.client.get("/v1/telemetry/turns")).json()["recent"]
+    assert row == store.get(before["turn_id"], attempt=1)
+    expected = dict(before)
+    if committed:
+        expected.update(delivery_status="confirmed", parts_sent=1, parts_total=1)
+    assert row == expected
+
+
+def test_resumed_delivery_matches_original_channel_and_plan(tmp_path: Path) -> None:
+    store = TurnTelemetryStore(tmp_path / TURN_TELEMETRY_FILENAME)
+    store.record(turn_id="a", channel="onebot", attempt=2, total_ms=7)
+    args = dict(
+        turn_id="a", attempt=2, delivery_ms=None, first_delivery_ms=None,
+        last_delivery_ms=None, total_ms=None, parts_sent=1, parts_total=2, delivery_status="partial",
+    )
+    assert not store.record_delivery(channel="qqbot", **args)
+    assert store.get("a", attempt=2)["delivery_status"] == "unknown"
+    assert store.record_delivery(channel="onebot", **args)
+    assert not store.record_delivery(channel="onebot", **dict(args, parts_total=1, delivery_status="confirmed"))
+    assert store.get("a", attempt=2)["delivery_status"] == "partial"
+    assert store.record_delivery(channel="onebot", **dict(args, parts_sent=2, delivery_status="confirmed"))
+    assert store.record_delivery(channel="onebot", **args)
+    (row,) = store.list_recent()
+    assert (row["delivery_status"], row["parts_sent"], row["parts_total"]) == ("confirmed", 2, 2)
+    assert row["total_ms"] == 7 and row["delivery_ms"] is None
+
+
+@pytest.mark.parametrize(("ordinals", "status", "count"), [
+    ((2,), "uncertain", 0), ((1,), "partial", 1), ((1, 2), "confirmed", 2),
+])
+async def test_closed_stream_observes_only_contiguous_committed_parts(
+    logged_in: TestEnv, monkeypatch: pytest.MonkeyPatch, ordinals: tuple[int, ...], status: str, count: int,
+) -> None:
+    """模拟投递已落库但终帧丢失。桥从 PG 读回连续段，不能再外发。"""
+    channel = FakeOneBot()
+    _install(logged_in, channel)
+    await _bind(logged_in)
+    store = TurnTelemetryStore(logged_in.settings.data_dir / TURN_TELEMETRY_FILENAME)
+
+    async def closed_stream(self, *, window_id, turn_id, subject_id, **kwargs):
+        async with independent_session_scope() as session:
+            window = await session.get_one(Window, window_id)
+            turn = await session.get_one(Turn, turn_id)
+            turn.state = "completed"
+            for ordinal in ordinals:
+                op = Operation(
+                    id=f"op_{ordinal}", kind="delivery", state="succeeded", actor_id=window.actor_id,
+                    subject_id=subject_id, payload={
+                        "reply_plan": f"plan_{turn_id}", "reply_attempt": turn.attempt,
+                        "channel": window.channel, "window_ref": window.platform_reference,
+                        "target_instance_id": window.origin_instance_id,
+                        "parts_total": 2, "part_ordinal": ordinal,
+                    },
+                )
+                session.add_all([op, DeliveryReceiptRow(
+                    id=f"receipt_{ordinal}", operation_id=op.id, channel=window.channel, state="delivered",
+                )])
+            store.record(turn_id=turn_id, attempt=turn.attempt, channel=window.channel)
+        queue = asyncio.Queue()
+        queue.put_nowait(None)
+        return queue
+
+    monkeypatch.setattr(TurnCoordinator, "run_turn", closed_stream)
+    response = (await _post(logged_in, _event_body())).json()
+    assert not channel.sent
+    assert response["delivered"] is (count == 2)
+    (row,) = store.list_recent()
+    assert row["turn_id"] == response["turn_id"]
+    assert (row["delivery_status"], row["parts_sent"], row["parts_total"]) == (status, count, 2)
+    assert row["first_delivery_ms"] is row["last_delivery_ms"] is row["delivery_ms"] is None
