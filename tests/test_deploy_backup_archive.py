@@ -1365,7 +1365,7 @@ def test_single_compose_file_stays_byte_identical_to_legacy(
     assert lines[0] == f"docker compose -p ling-test -f {compose_file} config -q"
     assert lines[1] == f"docker compose -p ling-test -f {compose_file} ps -q api"
     legacy = [lines[0], *lines[2:]]
-    # A/B：除探测外的 5 条 argv 与改动前逐字节一致（含选项顺序与空格）。
+    # 文件组和参数顺序固定。媒体归档脚本按实际存在的目录组装 tar 参数。
     assert legacy[0] == f"docker compose -p ling-test -f {compose_file} config -q"
     assert [line for line in legacy if " exec -T " in line] == [
         f"docker compose -p ling-test -f {compose_file} exec -T db pg_dump "
@@ -1375,7 +1375,9 @@ def test_single_compose_file_stays_byte_identical_to_legacy(
         # 根密钥脚本自带换行：这里断言的是 argv 前缀（含 `sh -c ` 前的那一个空格）。
         f"docker compose -p ling-test -f {compose_file} exec -T api sh -c ",
         f"docker compose -p ling-test -f {compose_file} exec -T api sh -c "
-        "if [ -d /data/media ]; then exec tar -cf - -C /data media; else exit 3; fi",
+        'set --; if [ -d /data/media ]; then set -- media; fi; '
+        'if [ -d /data/generated_media ]; then set -- "$@" generated_media; fi; '
+        '[ "$#" -gt 0 ] || exit 3; exec tar -cf - -C /data "$@"',
     ], legacy
     for line in lines:
         assert _compose_option_values(line, "-f") == [str(compose_file)], line
@@ -2343,6 +2345,42 @@ def test_drill_rejects_partial_media_even_if_all_known_names_are_present(tmp_pat
     manifest.write_text(manifest.read_text().replace("media_state=present", "media_state=partial"))
     run = _run_drill(tmp_path, drill_env, backup)
     assert run.proc.returncode != 0 and "media_state=partial" in run.proc.stderr
+
+
+def test_drill_checks_generated_media_against_database_digest(tmp_path, drill_env):
+    digest = hashlib.sha256(b"voice").hexdigest()
+    path = f"generated_media/{digest[:2]}/{digest}"
+    backup = _make_backup_dir(
+        tmp_path, media="media-20260101-000000.tar", refs=f"generated:{digest}:{path}\n",
+    )
+    missing = _run_drill(tmp_path, drill_env, backup)
+    assert missing.proc.returncode != 0 and path in missing.proc.stderr
+    archive = next(backup.glob("media-*.tar"))
+    manifest = next(backup.glob("manifest-*.txt"))
+    for content in (b"wrong", b"voice"):
+        previous = _sha256(archive)
+        archive.write_bytes(_tar_bytes({path: content}))
+        manifest.write_text(manifest.read_text().replace(previous, _sha256(archive)))
+        run = _run_drill(tmp_path, drill_env, backup)
+        if content == b"wrong":
+            assert run.proc.returncode != 0 and "登记摘要" in run.proc.stderr
+        else:
+            assert run.proc.returncode == 0, run.outputs()
+            assert "生成媒体 1 条" in run.proc.stdout
+
+
+def test_direct_backup_includes_generated_media_without_uploads(tmp_path, direct_env):
+    (tmp_path / "direct-bin" / "tar").unlink()  # 使用系统 tar，数据库命令仍用替身。
+    data = direct_env["data"]
+    (data / "media").rename(data / "offline")
+    (data / "generated_media").mkdir()
+    (data / "generated_media" / "audio").write_bytes(b"voice")
+    run = _run_backup(tmp_path, direct_env["env"])
+    assert run.proc.returncode == 0, run.outputs()
+    with tarfile.open(run.out / run.manifest()["media"]) as archive:
+        assert archive.extractfile("generated_media/audio").read() == b"voice"
+        assert "root.key" not in archive.getnames()
+        assert "offline/ev_new.jpg" not in archive.getnames()
 
 
 def test_drill_fails_when_media_ref_missing_from_archive(

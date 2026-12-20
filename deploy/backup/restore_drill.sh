@@ -8,7 +8,7 @@
 # 本脚本只读备份目录，不碰生产库、不做真实恢复上线；它回答三个问题：
 #   1) 这份 dump 能不能恢复（关键表数据在不在）；
 #   2) 墓碑与备份时记录**是否一致**（少了墓碑 = 已撤回记忆会复活）；
-#   3) `media_evidence.media_ref` 指向的实体文件**是否都在媒体归档里**
+#   3) 上传原件和仍可用的生成媒体是否都在归档里，生成内容与登记摘要是否一致
 #      （不备媒体字节的备份，恢复后引用全部悬空——库看起来完好，图全没了）。
 set -euo pipefail
 
@@ -274,75 +274,85 @@ if [[ "$EXPECTED" != "$RESTORED" ]]; then
   exit 1
 fi
 
-# ---- 媒体覆盖：media_ref 指向的文件是否都在媒体归档里 -------------------
-# 不备媒体字节时，`pg_restore` 与墓碑校验都发现不了问题：库看起来是好的，
-# 但 `media_evidence.media_ref`（file:/data/media/…）指向的文件全丢。
-# 旧版备份没有 media 字段 → 只能人工核对，这里给出可执行步骤。
-REFS_FILE="$(mktemp "${TMPDIR:-/tmp}/ling-drill-refs.XXXXXX")"
-LIST_FILE="$(mktemp "${TMPDIR:-/tmp}/ling-drill-list.XXXXXX")"
-cleanup_tmp() { rm -f "$REFS_FILE" "$LIST_FILE"; }
-trap cleanup_tmp EXIT
+# ---- 媒体覆盖 -----------------------------------------------------------
+if [[ -z "$MEDIA_NAME" ]]; then
+  echo "[drill] 旧清单没有媒体记录。请人工核对 /data/media 和 /data/generated_media 的原件。"
+  exit 0
+fi
 
-if ! drill_sql "SELECT DISTINCT media_ref FROM media_evidence WHERE media_ref IS NOT NULL ORDER BY media_ref" \
-    > "$REFS_FILE" 2>/dev/null; then
-  echo "[drill] 失败：无法核对 media_evidence.media_ref" >&2
+REFS_FILE="$(mktemp "${TMPDIR:-/tmp}/ling-drill-refs.XXXXXX")"
+trap 'rm -f "$REFS_FILE"' EXIT
+# 不导出外部 URL。生成媒体可通过旧 digest 或尚未过期的独立授权读取，
+# 只有两条路径都已失效时，清理任务才可以删掉内容。
+if ! drill_sql "
+  SELECT DISTINCT media_ref FROM media_evidence WHERE media_ref LIKE 'file:%'
+  UNION ALL
+  SELECT 'generated:' || a.digest || ':' || a.relative_path FROM media_assets a
+  WHERE a.ready_at IS NOT NULL AND (
+    (a.deleted_at IS NULL AND (a.expires_at IS NULL OR a.expires_at > now()))
+    OR EXISTS (SELECT FROM media_asset_grants g WHERE g.blob_digest = a.digest
+               AND g.deleted_at IS NULL AND (g.expires_at IS NULL OR g.expires_at > now()))
+  )" > "$REFS_FILE"; then
+  echo "[drill] 失败：无法核对 media_evidence、media_assets 或 media_asset_grants" >&2
   exit 1
 fi
-REF_COUNT="$(grep -c . "$REFS_FILE" || true)"
 
-if [[ -z "$MEDIA_NAME" ]]; then
-  echo "[drill] 提示：这份备份的 manifest 没有 media 字段（旧版备份）：它不含媒体字节。"
-  echo "  人工核对步骤："
-  echo "    1) 在有数据卷的机器上 docker compose exec -T api ls -l /data/media | wc -l"
-  echo "    2) 与恢复后库里 file: 开头的 media_ref 条数（当前 ${REF_COUNT} 条）对比"
-  echo "    3) 缺的档案需从其他副本或历史备份找回"
-  exit 0
-elif [[ "$MEDIA_NAME" == "absent" ]]; then
-  if [[ "$REF_COUNT" -gt 0 ]]; then
-    echo "[drill] 失败：这份备份不含媒体字节（manifest media=absent），" \
-      "但恢复后的库里有 ${REF_COUNT} 条 media_ref——引用全部悬空" >&2
+if [[ "$MEDIA_NAME" == absent ]]; then
+  if [[ -s "$REFS_FILE" ]]; then
+    echo "[drill] 失败：media=absent，但恢复后的库仍引用本地媒体" >&2
     exit 1
   fi
-  echo "  [drill] media=absent，且库里没有 media_ref：一致"
+  echo "  [drill] media=absent，且库里没有本地引用"
 else
-  MEDIA_TAR="$DIR/$MEDIA_NAME"
-  if ! command -v tar >/dev/null 2>&1; then
-    echo "[drill] 提示：本机没有 tar，无法展开媒体归档；请人工核对 ${REF_COUNT} 条 media_ref" >&2
-  elif ! tar -tf "$MEDIA_TAR" > "$LIST_FILE" 2>/dev/null; then
-    echo "[drill] 失败：媒体归档无法列出内容（归档损坏？）：$MEDIA_TAR" >&2
-    exit 1
-  else
-    echo "[drill] 校验媒体覆盖（${MEDIA_NAME}）"
-    TOTAL=0
-    MISSING=0
-    UNVERIFIABLE=0
-    while IFS= read -r ref; do
-      if [[ -z "$ref" ]]; then
-        continue
-      fi
-      # `pending:upload:…` 是上传过程中才存在的占位引用，不对应文件，跳过。
-      case "$ref" in
-        file:*"/media/"*) ;;
-        *)
-          UNVERIFIABLE=$((UNVERIFIABLE + 1))
-          continue
-          ;;
-      esac
-      TOTAL=$((TOTAL + 1))
-      rel="media/${ref##*/media/}"
-      if ! grep -Fxq "$rel" "$LIST_FILE"; then
-        MISSING=$((MISSING + 1))
-        if [[ $MISSING -le 5 ]]; then
-          echo "  [drill] 缺失：${rel}（media_ref=${ref}）" >&2
-        fi
-      fi
-    done <"$REFS_FILE"
-    echo "  media_ref 可核对 ${TOTAL} 条，归档中缺 ${MISSING} 条，无法核对 ${UNVERIFIABLE} 条"
-    if [[ $MISSING -gt 0 ]]; then
-      echo "[drill] 失败：媒体归档与库里的 media_ref 不一致——恢复后这些媒体会悬空" >&2
-      exit 1
-    fi
-  fi
+  echo "[drill] 校验媒体覆盖（${MEDIA_NAME}）"
+  # 一次流式扫描，不解包。只列名字无法识别空文件、软链接或同名损坏的生成内容。
+  python3 -I - "$REFS_FILE" "$DIR/$MEDIA_NAME" <<'PY'
+import hashlib
+import sys
+import tarfile
+
+originals = set()
+assets = {}
+with open(sys.argv[1], encoding="utf-8") as refs:
+    for line in refs:
+        ref = line.rstrip("\n")
+        if ref.startswith("file:") and "/media/" in ref:
+            originals.add("media/" + ref.rsplit("/media/", 1)[1])
+        elif ref.startswith("generated:"):
+            _, digest, path = ref.split(":", 2)
+            if path != f"generated_media/{digest[:2]}/{digest}":
+                sys.exit("[drill] 失败：生成媒体路径与摘要不一致")
+            assets[path] = digest
+        else:
+            sys.exit("[drill] 失败：无法识别本地媒体引用")
+
+required = originals.union(assets)
+found = set()
+try:
+    with tarfile.open(sys.argv[2], "r|*") as archive:
+        for member in archive:
+            name = member.name
+            if name not in required:
+                continue
+            if name in found or not member.isfile() or not member.size:
+                sys.exit(f"[drill] 失败：媒体原件重复、为空或不是普通文件（{name}）")
+            if name in assets:
+                digest = hashlib.sha256()
+                with archive.extractfile(member) as stream:
+                    for block in iter(lambda: stream.read(1024 * 1024), b""):
+                        digest.update(block)
+                if digest.hexdigest() != assets[name]:
+                    sys.exit(f"[drill] 失败：生成媒体内容与登记摘要不一致（{name}）")
+            found.add(name)
+except (OSError, tarfile.TarError) as exc:
+    sys.exit(f"[drill] 失败：媒体归档损坏（{exc}）")
+missing = required - found
+print(f"  media_ref 可核对 {len(originals)} 条，归档中缺 {len(originals - found)} 条，生成媒体 {len(assets)} 条")
+if missing:
+    for name in sorted(missing)[:5]:
+        print(f"  [drill] 缺失：{name}", file=sys.stderr)
+    sys.exit(f"[drill] 失败：恢复后有 {len(missing)} 个媒体引用悬空")
+PY
 fi
 
 if [ "$VIA_COMPOSE" = "1" ]; then

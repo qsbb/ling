@@ -60,8 +60,8 @@
 #     `LING_ROOT_KEY` 为空时由 `security.py` 首次自动生成到该文件；
 #     根密钥丢了，库里的凭据**全部解不开**（现象是"机器人突然连不上模型"，
 #     很难第一时间想到是密钥问题）；
-#   - `/data/media`：`media_evidence.media_ref`（形如 `file:/data/media/…`）
-#     指向的实体文件，不备就是"库回来了、图和语音全丢"，引用全部悬空。
+#   - `media/` 保存上传原件，`generated_media/` 保存角色生成的媒体。
+#     两者分别由 media_evidence 和 media_assets 引用，可能只有其中一个目录。
 # 只备 DB 的备份**看起来**成功（`pg_restore --list` 也过得去），所以这里必须
 # 把它们显式纳入，并在 manifest 里写清状态与哈希（未生成时写 absent，不静默跳过）。
 #
@@ -1323,7 +1323,7 @@ exec cat /data/root.key
       "这份备份恢复到新卷后，provider 凭据将无法解密" >&2
   fi
 
-  # ---- 媒体字节（app-data:/data/media）----
+  # ---- 媒体字节（app-data 中两个受管目录）----
   MEDIA_NAME=absent
   MEDIA_STATE=absent
   MEDIA_HASH=-
@@ -1348,14 +1348,14 @@ exec cat /data/root.key
   (
     umask 077
     read_app_data \
-      'if [ -d /data/media ]; then exec tar -cf - -C /data media; else exit 3; fi' \
+      'set --; if [ -d /data/media ]; then set -- media; fi; if [ -d /data/generated_media ]; then set -- "$@" generated_media; fi; [ "$#" -gt 0 ] || exit 3; exec tar -cf - -C /data "$@"' \
       "$MEDIA_TMP" "$MEDIA_ERR"
   )
   TAR_RC=$?
   set -e
   if [[ $TAR_RC -eq 3 ]]; then
     rm -f "$MEDIA_TMP" "$MEDIA_ERR"
-    echo "[backup] 容器内没有 /data/media（还没有任何媒体文件），manifest 记 media=absent"
+    echo "[backup] 容器内没有媒体目录，manifest 记 media=absent"
   else
     # GNU tar 的退出码语义：0 成功、1 归档过程中有文件正在被写入、2 致命错误。
     # 只有 >=2 才是真失败；1 交给下面的完整性校验兜底。
@@ -1507,8 +1507,13 @@ fi
 MEDIA_NAME=absent
 MEDIA_STATE=absent
 MEDIA_HASH=-
-MEDIA_DIR="$DATA_DIR/media"
-if [[ -d "$MEDIA_DIR" ]]; then
+MEDIA_DIRS=()
+for name in media generated_media; do
+  if [[ -d "$DATA_DIR/$name" ]]; then
+    MEDIA_DIRS+=("$name")
+  fi
+done
+if [[ ${#MEDIA_DIRS[@]} -gt 0 ]]; then
   MEDIA_NAME="media-$STAMP.tar"
   MEDIA_TMP="$OUT_DIR/.media-$STAMP.tar.part"
   # 与 compose 模式同一个理由：外层重定向创建 `.part` 走 `0666 & ~umask`
@@ -1517,8 +1522,8 @@ if [[ -d "$MEDIA_DIR" ]]; then
   # （ext4 得 0600，btrfs + trimacl 得 0700，两者同样安全；正式名由下面显式的
   # `chmod 600` 收成精确 0600）；
   # `if ! ( … )` 判定的仍是 **tar 自己的**退出码（子 shell 最后一条命令）。
-  if ! ( umask 077; tar -cf - -C "$DATA_DIR" media > "$MEDIA_TMP" ); then
-    echo "[backup] 媒体归档失败（${MEDIA_DIR}）" >&2
+  if ! ( umask 077; tar -cf - -C "$DATA_DIR" "${MEDIA_DIRS[@]}" > "$MEDIA_TMP" ); then
+    echo "[backup] 媒体归档失败（${MEDIA_DIRS[*]}）" >&2
     rm -f "$MEDIA_TMP"
     exit 5
   fi
@@ -1529,7 +1534,7 @@ if [[ -d "$MEDIA_DIR" ]]; then
   MEDIA_HASH="$(sha256_of "$OUT_DIR/$MEDIA_NAME")"
   echo "[backup] 已归档媒体字节到 $MEDIA_NAME"
 else
-  echo "[backup] 没有 ${MEDIA_DIR}（还没有任何媒体文件），manifest 记 media=absent"
+  echo "[backup] 没有媒体目录，manifest 记 media=absent"
 fi
 
 echo "[backup] 记录迁移版本"

@@ -360,7 +360,7 @@ deploy/backup/backup.sh /path/to/backup
 #   manifest-YYYYmmdd-HHMMSS.txt    清单：产物名 + 各产物 sha256 + keys_root/media 状态
 #   tombstones-YYYYmmdd-HHMMSS.txt  撤回墓碑 id（无撤回记录时为空；0 字节是合法产物，轮转也认它）
 #   keys/root.key                   根密钥（0600，**必须与 dump 分开保管**）
-#   media-YYYYmmdd-HHMMSS.tar       app-data:/data/media 的实体文件（图片/语音）
+#   media-YYYYmmdd-HHMMSS.tar       上传原件和生成媒体（media/ 与 generated_media/）
 #   （直接模式另有 version-YYYYmmdd-HHMMSS.txt：`SELECT version()` 的输出；
 #     compose 模式通过容器取不到，不产出这一件——它不是 manifest 的必需产物。）
 
@@ -431,7 +431,7 @@ deploy/backup/restore_drill.sh --into-empty-db \
    docker run --rm -v <proj>_app-data:/data -v /path/to/backup:/backup:ro alpine \
      sh -c 'cp /backup/keys/root.key /data/root.key \
             && chmod 600 /data/root.key && chown 10001:10001 /data/root.key'
-   # 媒体字节：归档里的顶层目录就是 media/
+   # 媒体字节：归档按实际存在的目录包含 media/、generated_media/
    docker run --rm -v <proj>_app-data:/data -v /path/to/backup:/backup:ro alpine \
      tar -xf /backup/media-YYYYmmdd-HHMMSS.tar -C /data
    ```
@@ -1456,7 +1456,7 @@ deploy/backup/backup.sh /mnt/backup/ling
 产物五件：`ling-YYYYmmdd-HHMMSS.dump`、`manifest-YYYYmmdd-HHMMSS.txt`、
 `tombstones-YYYYmmdd-HHMMSS.txt`（**无撤回记录时是 0 字节，这是合法产物**）、
 `keys/root.key`
-（根密钥）、`media-YYYYmmdd-HHMMSS.tar`（`/data/media` 的实体文件）。
+（根密钥）、`media-YYYYmmdd-HHMMSS.tar`（`/data/media` 和 `/data/generated_media` 下的文件）。
 后两者来自 `app-data` **命名卷**，宿主机上不能直接 `cp`，由 `backup.sh` 通过
 `docker compose exec -T api` 在容器内 `tar`/`cat` 流式取回；卷里没有对应内容时
 manifest 会**显式**写 `keys_root=absent` / `media=absent`，不会静默跳过。
@@ -1594,7 +1594,7 @@ compose 的 `.media-*.err` 也在同一个子 shell 里
 > 后重新录入 provider 凭据。判断依据只有 manifest 的 `keys_env_set`，不是把两个
 > 值拿出来比一比。
 
-`media-YYYYmmdd-HHMMSS.tar` 是 `/data/media` 的**全量**副本。两点要有心理准备：
+`media-YYYYmmdd-HHMMSS.tar` 是 `/data/media` 与 `/data/generated_media` 的**全量**副本。两点要有心理准备：
 
 - **空间按天线性累积，但脚本内置了可选轮转（默认关闭）**：每次备份（含每日 cron）
   都完整复制一份媒体；不显式给参数时 `backup.sh` **一份都不删**（默认行为与历史
@@ -1657,13 +1657,13 @@ compose 的 `.media-*.err` 也在同一个子 shell 里
   实际 manifest 份数可能多于 N——"最多 N 份"只对完整组合成立。
 
 - **耗时也随媒体体积增长**：执行器里 `BACKUP_TIMEOUT_SECONDS=1800`（`deploy/update/
-  executor.py`）现在是**含当前 `/data/media` 全量打包**的总预算；媒体卷几十 GB /
+  executor.py`）现在是**含两个媒体目录全量打包**的总预算；媒体卷几十 GB /
   慢盘时备份会超时 → `backup_failed` → 升级被阻断（fail closed，不丢数据但要重跑）。
-  要缩短**本次**打包时间只能从数据量/速度入手：先缩小 `/data/media`（清理不需要的
+  要缩短**本次**打包时间只能从数据量/速度入手：先缩小两个媒体目录（清理不需要的
   媒体或归档到冷存储）、调大 `BACKUP_TIMEOUT_SECONDS`、或换更快的磁盘/存储。
   **减少历史备份份数不会让本次 `tar` 变快**：执行器每次备份都新开
   `backups_dir/<request_id>` 目录、调用 `backup.sh` 时只传位置参数、**从不传
-  `--prune-*`**，本次打包的仍是当前 `/data/media` 全量。轮转（上一段）只省磁盘
+  `--prune-*`**，本次仍会打包两个媒体目录的全量文件。轮转（上一段）只省磁盘
   空间，不是超时的解法。
 
 **并发锁（同一备份目录不能被两个实例同时写）**：`backup.sh` 用 `mkdir` 做原子锁，
@@ -1783,6 +1783,9 @@ deploy/backup/restore_drill.sh /mnt/backup/ling/ling-YYYYmmdd-HHMMSS.dump ling_d
 
 - 无法读取关键表、墓碑导出状态异常、恢复后墓碑 ID 集合不一致、归档不完整时，
   演练失败。未发生撤回时，空的墓碑文件有效。
+- 有媒体归档时，演练通过 Python 3 标准库流式读取 tar，检查本地上传原件是否存在且非空，
+  并将可读生成媒体的文件内容与数据库摘要比对。它不会获取外部链接，上传原件缺少独立
+  摘要时也无法确认归档前的内容是否正确。
 - 演练检查备份时刻的撤回记录。正式恢复前仍要保留并重放备份之后的撤回和遗忘记录，
   核对结果未知的投递，再启动正常工作进程。
 - 直连测试不能证明容器的数据流、挂载卷或并发写入的一致性。
