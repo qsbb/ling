@@ -58,9 +58,14 @@ def _lose_completion(monkeypatch, mode):
         identity = dict(turn_id=self.target.turn_id, attempt=self.target.attempt)
         result.data.update(identity)
         candidates[self.target.turn_id] = result
-        if mode == "stale":
+        if mode in {"stale", "unbound", "missing_turn"}:
+            wrong = {"attempt": 2, "turn_id": self.target.turn_id}
+            if mode == "unbound":
+                wrong = {"turn_id": self.target.turn_id}
+            elif mode == "missing_turn":
+                wrong = {"attempt": 1}
             self.queue.put_nowait(TurnStreamEvent("turn.completed", {
-                **identity, "attempt": 2, "state": "completed", "message": {"text": "错误尝试"},
+                **wrong, "state": "completed", "message": {"text": "错误尝试"},
             }))
         elif mode != "eof":
             self.queue.put_nowait(TurnStreamEvent("turn.checking", identity))
@@ -75,7 +80,7 @@ def _lose_completion(monkeypatch, mode):
     return candidates
 
 
-@pytest.mark.parametrize("mode", ["checking", "eof", "stale"])
+@pytest.mark.parametrize("mode", ["checking", "eof", "stale", "unbound", "missing_turn"])
 async def test_inbound_uses_only_committed_attempt_after_queue_loss(logged_in, monkeypatch, mode):
     platform = onebot.FakeOneBot()
     onebot._install(logged_in, platform)

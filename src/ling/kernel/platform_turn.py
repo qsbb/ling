@@ -31,9 +31,20 @@ _TERMINALS = {"turn.completed", "turn.stopped", "turn.failed"}
 
 def _matches(item: TurnStreamEvent, target: ReplyReceiptTarget) -> bool:
     data = item.data
-    attempt = data.get("attempt", 1)
-    return (data.get("turn_id", target.turn_id) == target.turn_id
-            and type(attempt) is int and attempt == target.attempt)
+    attempt = data.get("attempt")
+    if item.event == "delta":
+        # The stream is private to this run and deltas only count as reading.
+        return (data.get("turn_id", target.turn_id) == target.turn_id
+                and ("attempt" not in data or (type(attempt) is int and attempt == target.attempt)))
+    if item.event == "turn.completed" and "attempt" not in data and "turn_id" not in data:
+        # A local staged object carries its own attempt. Untagged plain text
+        # has no such evidence and must go through a durable lookup.
+        from ling.kernel.turn import StagedReply
+
+        draft = data.get("staged_reply")
+        return (isinstance(draft, StagedReply) and type(draft.attempt) is int
+                and draft.attempt == target.attempt and not data.get("message"))
+    return (data.get("turn_id") == target.turn_id and type(attempt) is int and attempt == target.attempt)
 
 
 async def platform_events(

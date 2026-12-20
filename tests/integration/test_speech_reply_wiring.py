@@ -187,6 +187,8 @@ class _FakeCoordinator:
             TurnStreamEvent(
                 event="turn.completed",
                 data={
+                    "turn_id": kwargs["turn_id"],
+                    "attempt": 1,
                     "state": "completed",
                     "message": {"text": self.reply_text},
                     "expression": {"at": [], "quote": None, "poke": []},
