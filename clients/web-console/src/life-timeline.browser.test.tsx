@@ -1166,6 +1166,8 @@ it('持续事项能区分本期通知、系列约定和实际发送授权', asyn
   expect(await panel.evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
   await click('授权整个系列');
   await panel.getByText('授权整个系列', { exact: true }).waitFor({ state: 'detached' });
+  await panel.getByRole('button', { name: '撤销发送许可', exact: true }).waitFor();
+  expect(await panel.getByText('授权整个系列', { exact: true }).count()).toBe(0);
   expect(commands[2]).toEqual({ action: 'allow_delivery', text: 'deliver', series: true, expected: 9 });
 }, TIMEOUT);
 
@@ -1555,6 +1557,8 @@ for (const width of [375, 1440]) {
     await panel.getByLabel('调整时间').fill('2031-03-01T00:00');
     await button('改为此时开始').click();
     await panel.getByText(/最晚等到/).waitFor({ state: 'detached' });
+    await button('暂停工作').waitFor();
+    expect(await panel.getByText(/最晚等到/).count()).toBe(0);
     expect(await panel.getByText(query, { exact: false }).count()).toBe(0);
     expect(actions).toEqual(['pause', 'resume', 'reschedule']);
   }, TIMEOUT);
@@ -2188,10 +2192,15 @@ for (const width of [375, 1440]) {
       objective: '核对故事的列车时刻', delivery: { mode: 'none', state: 'none' }, budget: 16, spent: 4 };
     const file = '<em>首班车 05:18</em>';
     const explanation = '声称首班车是 05:10';
+    const updatedRequirement = '按最新时刻表复核';
     let superseded = false;
-    await page.route('**/v1/work**', route => {
+    let release!: () => void;
+    const reply = new Promise<void>(resolve => { release = resolve; });
+    await page.route('**/v1/work**', async route => {
       const path = new URL(route.request().url()).pathname;
-      if (path === '/v1/work') return route.fulfill(json([{ ...item, version: superseded ? 5 : 4 }]));
+      const version = superseded ? 5 : 4;
+      if (path === '/v1/work') return route.fulfill(json([{ ...item, version }]));
+      if (path === '/v1/work/paper' && superseded) await reply;
       const attempts = [
         { id: 'doc', runner: 'pi', state: 'accepted', superseded, receipt: {
           report: file, output_kind: 'file', file: true, assistant_reply: explanation, review: '按文件里的时间' } },
@@ -2199,7 +2208,8 @@ for (const width of [375, 1440]) {
           report: '只交回说明', output_kind: 'message', file: false } },
         { id: 'old', runner: 'dsh', state: 'accepted', receipt: { report: '旧回复', file: true } },
       ];
-      return route.fulfill(json({ ...item, version: superseded ? 5 : 4, plan: [], attempts }));
+      return route.fulfill(json({ ...item, version, plan: [], attempts,
+        requirements: superseded ? updatedRequirement : '' }));
     });
     await page.getByText('持续事项', { exact: true }).click();
     const panel = page.locator('.work-panel');
@@ -2213,14 +2223,41 @@ for (const width of [375, 1440]) {
     expect(await doc.innerText()).toContain(explanation);
     expect(await doc.innerText()).toContain('核对意见 · 按文件里的时间');
     expect(await panel.getByText('交回文件', { exact: true }).count()).toBe(1);
-    expect(await panel.getByText('助手报告', { exact: true }).count()).toBe(2);
+    const checkReports = async () => {
+      expect(await panel.getByText('助手报告', { exact: true }).count()).toBe(2);
+      for (const [runner, report] of [['codex', '只交回说明'], ['dsh', '旧回复']] as const) {
+        const branch = panel.locator('.work-branch').filter({ hasText: runner + ' ·' });
+        await branch.getByText('助手报告', { exact: true }).click();
+        await branch.getByText(report, { exact: true }).waitFor();
+      }
+    };
+    const checkFileRemoved = async () => {
+      const content = await panel.textContent();
+      for (const removed of ['交回文件', '助手说明', file, explanation, '按文件里的时间']) {
+        expect(content).not.toContain(removed);
+      }
+    };
+    await checkReports();
     await assertNoHorizontalOverflow(page, '助手原文 ' + width, ['page']);
+
+    // 列表先更新，旧详情已卸载时，新详情仍可能在路上。
+    const updated = panel.getByText(updatedRequirement, { exact: true });
     superseded = true;
-    await panel.getByRole('button', { name: '刷新', exact: true }).click();
-    await doc.getByText('交回文件', { exact: true }).waitFor({ state: 'detached' });
-    expect(await panel.getByText(file, { exact: true }).count()).toBe(0);
-    expect(await panel.getByText(explanation, { exact: true }).count()).toBe(0);
-    expect(await panel.getByText('助手报告', { exact: true }).count()).toBe(2);
+    try {
+      await Promise.all([
+        page.waitForRequest('**/v1/work/paper'),
+        panel.getByRole('button', { name: '刷新', exact: true }).click(),
+      ]);
+      await doc.getByText('交回文件', { exact: true }).waitFor({ state: 'detached' });
+      expect(await updated.count()).toBe(0);
+      await checkFileRemoved();
+    } finally {
+      release();
+    }
+    await updated.waitFor();
+    expect(await doc.count()).toBe(1);
+    await checkFileRemoved();
+    await checkReports();
   }, TIMEOUT);
 }
 
