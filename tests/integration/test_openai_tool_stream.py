@@ -23,8 +23,8 @@ class _Registry(ProviderRegistry):
         return super().get(replace(cfg, base_url="https://fixture.invalid"))
 
 
-def _frame(delta, finish=None):
-    choice = {"index": 0, "delta": delta, "finish_reason": finish}
+def _frame(delta, finish=None, *, choice_index=0):
+    choice = {"index": choice_index, "delta": delta, "finish_reason": finish}
     return "data: " + json.dumps({"choices": [choice]}, ensure_ascii=False) + "\r\n\r\n"
 
 
@@ -51,6 +51,10 @@ _USAGE = 'data: {"choices":[],"usage":{"prompt_tokens":3,"completion_tokens":4,"
     pytest.param(_START + _tool({"function": {"name": False}}) + _END, False, id="bad-name"),
     pytest.param(_START + _tool({"index": False, **_TAIL}, "tool_calls"), False, id="boolean-index"),
     pytest.param(_frame({"tool_calls": [False]}), False, id="malformed-first-frame"),
+    pytest.param(
+        _START + _frame({"tool_calls": [{"index": 0, **_TAIL}]}, "tool_calls", choice_index=1),
+        False, id="different-choice",
+    ),
 ])
 async def test_only_a_consistent_call_can_run_local_search(logged_in, monkeypatch, primary, search):
     activity_id = await new_activity(logged_in)

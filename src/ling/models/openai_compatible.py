@@ -69,11 +69,24 @@ class _InvalidToolFragment(ValueError):
 
 
 def _object(data: str) -> dict[str, Any] | None:
+    # JSON 默认只保留重名字段的最后一个值，装配时已无法发现相互矛盾的 id 或参数。
+    duplicate = tool_frame = False
+
+    def fields(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        nonlocal duplicate, tool_frame
+        obj = dict(pairs)
+        duplicate |= len(obj) != len(pairs)
+        tool_frame |= "tool_calls" in obj or obj.get("finish_reason") == "tool_calls"
+        return obj
+
     try:
-        value = json.loads(data)
+        value = json.loads(data, object_pairs_hook=fields)
     except (ValueError, RecursionError):
         return None
-    return value if isinstance(value, dict) else None
+    valid = isinstance(value, dict) and _valid_choices(value.get("choices"))
+    if tool_frame and (duplicate or not valid or value.get("error") is not None):
+        raise _InvalidToolFragment
+    return value if valid else None
 
 
 async def _stream_frames(response: httpx.Response) -> AsyncIterator[dict[str, Any] | None]:
@@ -98,19 +111,6 @@ async def _stream_frames(response: httpx.Response) -> AsyncIterator[dict[str, An
             parts.append(data)
     if parts:
         yield _object("\n".join(parts))
-
-
-def _has_tool_frame(choices: object) -> bool:
-    if not isinstance(choices, list):
-        return False
-    for choice in choices:
-        if isinstance(choice, dict):
-            delta = choice.get("delta")
-            if choice.get("finish_reason") == "tool_calls" or (
-                isinstance(delta, dict) and delta.get("tool_calls") is not None
-            ):
-                return True
-    return False
 
 
 def _valid_choices(choices: object) -> bool:
@@ -225,6 +225,7 @@ class OpenAICompatibleProvider(ModelUsageTracker):
         # 参数到 ``finish_reason`` 才拼完。放在 try 里、每行过一遍，
         # 是因为同一个响应可能先给几个 index 的开头再交错给参数。
         assembler = _ToolCallAssembler()
+        finished = False
         wire = wire_attempt(self.provider_id, request, payload, endpoint=url)
         try:
             async with (
@@ -275,8 +276,8 @@ class OpenAICompatibleProvider(ModelUsageTracker):
                             http_status=response.status_code,
                         )
                     async for parsed in _stream_frames(response):
-                        if parsed is None or not _valid_choices(parsed.get("choices")):
-                            if assembler.has_open or (parsed and _has_tool_frame(parsed.get("choices"))):
+                        if parsed is None:
+                            if assembler.has_open:
                                 raise ToolStreamError(wire, "malformed", assembler.fragments)
                             wire_state(wire, "stream_error")
                             raise ModelError(ModelErrorKind.error, "供应商返回了损坏的响应片段")
@@ -308,25 +309,36 @@ class OpenAICompatibleProvider(ModelUsageTracker):
                             # 个 delta 里（混合输出）。先发工具事件，再发文本，
                             # 与供应商给出的字段顺序一致；反过来会让"调用前的
                             # 那句话"排到调用之后。
-                            for event in assembler.feed(delta.get("tool_calls")):
-                                yield event
                             content = delta.get("content")
+                            finish = choice.get("finish_reason")
+                            events = assembler.feed(delta.get("tool_calls"), finished=finished)
+                            if assembler.has_open:
+                                # 请求只取一个候选。不同 choice 不能共用工具索引。
+                                index = choice.get("index", 0)
+                                if len(choices) != 1 or type(index) is not int or index != 0:
+                                    raise _InvalidToolFragment
+                                if finished and (content or finish):
+                                    raise _InvalidToolFragment
+                            for event in events:
+                                yield event
                             if content:
                                 yield ModelChunk(delta=content)
-                            finish = choice.get("finish_reason")
                             if finish:
                                 if assembler.has_open != (finish == "tool_calls"):
                                     raise ToolStreamError(wire, finish, assembler.fragments)
-                                # 收尾：把每个 index 的完整调用一次性交出去
-                                # （OpenAI 在 ``finish_reason`` 之后不会再发
-                                # 这个 index 的分片）。``tool_calls`` 这个结束
-                                # 原因本身不携带结果，所以不在这里变成文本。
-                                wire_finished(wire,assembler.has_open)
-                                for event in assembler.finalize():
-                                    yield event
-                                yield ModelChunk(done=True, finish_reason=str(finish))
+                                finished = True
+                                if not assembler.has_open:
+                                    wire_finished(wire, False)
+                                    yield ModelChunk(done=True, finish_reason=finish)
                     if assembler.has_open:
-                        raise ToolStreamError(wire, None, assembler.fragments)
+                        if not finished:
+                            raise ToolStreamError(wire, None, assembler.fragments)
+                        # 用量、心跳可跟在结束帧之后。读完整个响应才交付可执行调用，
+                        # 避免后续冲突或损坏到达时，调用方已经拿到完成事件。
+                        wire_finished(wire, True)
+                        for event in assembler.finalize():
+                            yield event
+                        yield ModelChunk(done=True, finish_reason="tool_calls")
         except _InvalidToolFragment:
             raise ToolStreamError(wire, "malformed", assembler.fragments) from None
         except httpx.TimeoutException as exc:
@@ -414,7 +426,7 @@ class _ToolCallAssembler:
             self._entries[index] = {"id": "", "name": "", "arguments": ""}
         return self._entries[index]
 
-    def feed(self, deltas: object) -> list[ModelChunk]:
+    def feed(self, deltas: object, *, finished: bool = False) -> list[ModelChunk]:
         """只把同一索引、身份一致的合法分片追加到调用。"""
         if deltas is None:
             return []
@@ -435,6 +447,9 @@ class _ToolCallAssembler:
             ):
                 raise _InvalidToolFragment
             function = function or {}
+            # 已知字段出现在错误层级时不能当作供应商扩展忽略。
+            if raw.keys() & {"name", "arguments"} or function.keys() & {"id", "index", "type", "function"}:
+                raise _InvalidToolFragment
             name_part = function.get("name")
             args_part = function.get("arguments")
             if not isinstance(name_part, str | None) or not isinstance(args_part, str | None):
@@ -446,6 +461,8 @@ class _ToolCallAssembler:
                     raise _InvalidToolFragment
                 continue
             self.fragments += 1
+            if finished:
+                raise _InvalidToolFragment
             # 兼容一次给出整个调用的无索引响应。已有分片时不能按到达顺序猜归属。
             if self._unindexed or ("index" not in raw and self.has_open):
                 raise _InvalidToolFragment

@@ -152,7 +152,8 @@ async def _reject_tool_stream(chat, body):
     pytest.param({"function": {"arguments": 17}}, id="invalid-arguments"),
     pytest.param({"function": {"name": []}}, id="invalid-name"),
     pytest.param({"index": False}, id="invalid-empty-slot"),
-    pytest.param({"arguments": "misplaced"}, id="misplaced-arguments"),
+    pytest.param({"id": "id", "arguments": "misplaced"}, id="misplaced-arguments"),
+    pytest.param({"function": {"id": "private-id", "arguments": ""}}, id="nested-id"),
 ])
 async def test_invalid_fragment_cannot_hide_between_two_valid_parts(chat, fragment):
     await _reject_tool_stream(
@@ -178,7 +179,10 @@ async def test_a_missing_index_must_not_join_an_existing_sparse_index(chat):
 
 async def test_interleaved_calls_preserve_ids_name_mapping_and_argument_boundaries(chat):
     run, responses, requests = chat
-    first = {"index": 3, "id": "search", "type": "function", "function": {"name": "knowledge_"}}
+    first = {
+        "index": 3, "id": "search", "type": "function", "function": {"name": "knowledge_"},
+        "extra_content": {"trace": "fixture"},
+    }
     start = _tools(first, CALL)
     middle = _tools(
         {"index": 3, "id": "search", "function": {"name": "search", "arguments": '{"query":'}},
@@ -186,7 +190,7 @@ async def test_interleaved_calls_preserve_ids_name_mapping_and_argument_boundari
         {"index": 0, "function": {"name": None, "arguments": ""}},
     )
     end = _tools(TAIL, {"index": 3, "function": {"arguments": '"新书"}'}}, finish="tool_calls")
-    responses.append(start + middle + end + "data: [DONE]\n\n")
+    responses.append(start + middle + end + _data({}) + _tools({"index": 3}) + "data: [DONE]\n\n")
     with collect_wire() as wire:
         parts = await run()
     assert requests == ["primary"] and wire[0]["model_selection"] == "selected"
@@ -220,3 +224,44 @@ async def test_single_compatible_call_can_omit_index_but_cannot_be_spliced(chat)
     requests.clear()
     unindexed = {"id": "id", "function": CALL["function"]}
     await _reject_tool_stream(chat, _tools(unindexed) + _tools(TAIL, finish="tool_calls"))
+
+
+@pytest.mark.parametrize("choice_index", [1, False, "0"])
+async def test_tool_part_from_another_choice_cannot_continue_a_call(chat, choice_index):
+    tail = {"index": choice_index, "delta": {"tool_calls": [TAIL]}, "finish_reason": "tool_calls"}
+    await _reject_tool_stream(chat, _tools(CALL) + "data: " + json.dumps({"choices": [tail]}) + "\n\n")
+
+
+async def test_two_choices_must_not_share_an_assembler(chat):
+    choices = [
+        {"delta": {"tool_calls": [CALL]}},
+        {"delta": {"tool_calls": [TAIL]}, "finish_reason": "tool_calls"},
+    ]
+    await _reject_tool_stream(chat, "data: " + json.dumps({"choices": choices}) + "\n\n")
+
+
+@pytest.mark.parametrize("duplicate", [
+    '"id":"private-id","id":"id","function":{"name":"read","arguments":"{}"}',
+    '"id":"id","function":{"name":"read","arguments":17,"arguments":"{}"}',
+])
+async def test_duplicate_tool_fields_cannot_be_overwritten_by_a_valid_last_value(chat, duplicate):
+    body = 'data: {"choices":[{"delta":{"tool_calls":[{"index":0,' + duplicate
+    await _reject_tool_stream(chat, body + '}]},"finish_reason":"tool_calls"}]}\n\n')
+
+
+@pytest.mark.parametrize("extra", [
+    _tools({"index": 0, "id": "private-id"}),
+    _data({}, "stop"),
+    _data({"content": "late"}),
+    "data: {damaged\n\n",
+])
+async def test_corruption_after_tool_finish_cannot_expose_a_completed_call(chat, extra):
+    await _reject_tool_stream(chat, _tools(CALL) + _tools(TAIL, finish="tool_calls") + extra)
+
+
+@pytest.mark.parametrize("frame", [
+    {"choices": [{"delta": {"tool_calls": [CALL]}}], "error": {"message": "interrupted"}},
+    {"choices": {"delta": {"tool_calls": [CALL]}}},
+])
+async def test_invalid_envelope_around_first_tool_cannot_trigger_backup(chat, frame):
+    await _reject_tool_stream(chat, "data: " + json.dumps(frame) + "\n\n")
