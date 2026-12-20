@@ -225,7 +225,7 @@ async def test_accepted_job_needs_authorized_and_observed_evidence(logged_in, li
     assert await messages(win) == []
 
 
-@pytest.mark.parametrize("when", ["thinking", "renegotiate"])
+@pytest.mark.parametrize("when", ["thinking", "renegotiate", "before_submit", "unchanged"])
 async def test_if_evidence_changes_the_old_decision_loses_effect(logged_in, linked, when):
     e = logged_in
     _, companion = linked
@@ -245,18 +245,38 @@ async def test_if_evidence_changes_the_old_decision_loses_effect(logged_in, link
         assert (await get(e, wid))["latest"] == ref
         assert (await get(e, wid, "/events"))[-1]["kind"] == "outdated"
     else:
+        # advance() also reports progress when the model's submission is rejected.
+        # Distinguish an unfinished draft from a verified one that lost its proof.
+        if when == "before_submit":
+            await change()
         done = Model(dict(action="submit", ref=ref, note="核对过"))
         assert await advance(e.settings, done, clock=lambda: future)
-        await change()
+        verified = when != "before_submit"
+        assert done.inputs[0]["作业验收"]["passed"] is verified
+        submitted = await get(e, wid)
+        events = await get(e, wid, "/events")
+        assert events[-1]["kind"] == ("verified" if verified else "invalid"), events[-1]
+        assert submitted["state"] == ("delivering" if verified else "ready")
+        if when == "renegotiate":
+            await change()
         await command(e, wid, "cancel_notice")
         item = await get(e, wid)
+        assert item["state"] == "negotiation"
+        assert item["job_check"]["passed"] is (when == "unchanged")
         await post(
             e,
             dict(action="change_delivery", expected=item["version"], delivery="none"),
             path=f"/{wid}/commands",
             key="revise-mode",
-            code=409,
+            code=409 if when == "renegotiate" else 200,
         )
-        assert (await get(e, wid))["state"] == "negotiation"
+        result = await get(e, wid)
+        if when == "renegotiate":
+            assert result["state"] == "negotiation"
+            assert result["version"] == item["version"]
+            assert result["delivery"] == item["delivery"]
+        else:
+            assert result["state"] == ("completed" if verified else "ready")
+            assert result["delivery"]["mode"] == "none"
     assert not await delivery.dispatch(e.settings, clock=lambda: future)
     assert await messages(win) == []
