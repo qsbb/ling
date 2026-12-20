@@ -1,9 +1,12 @@
 """Shared ORM imports are legitimate for reads. Mutations belong to the owner."""
 
 import ast
+import re
 from pathlib import Path
 
 import pytest
+
+from ling.infra import models
 
 LING = Path(__file__).resolve().parents[2] / "src" / "ling"
 OWNERS = {
@@ -15,18 +18,31 @@ OWNERS = {
 }
 
 
+# Only an executed, literal single statement with a leading DML verb is
+# classified. Do not treat a SQL example in a comment, log, or SELECT as DML.
+_TABLE_MODELS = {m.local_table.name: m.class_.__name__ for m in models.Base.registry.mappers}
+_IDENT = r'(?:"[^"]+"|[a-z_]\w*)'
+_LITERAL_WRITE = re.compile(
+    r"\A(?:\s|--[^\n]*(?:\n|$)|/\*.*?\*/)*"
+    r"(?:DELETE\s+FROM|INSERT\s+INTO|UPDATE|MERGE\s+INTO|TRUNCATE(?:\s+TABLE)?)\s+"
+    rf"(?:ONLY\s+)?(?:{_IDENT}\s*\.\s*)?(?P<table>{_IDENT})",
+    re.IGNORECASE | re.DOTALL,
+)
+
+
 class _WriteScan(ast.NodeVisitor):
     """Resolve lexical names and simple ORM row provenance on the withdrawal paths.
 
-    An arbitrary field name, raw SQL or a dynamic factory is not evidence of
+    An arbitrary field name, dynamic SQL or a dynamic factory is not evidence of
     which model will be changed. This is a source check, not SQL auditing.
     """
 
     def __init__(self):
         self.bindings = {name: name for name in set.union(*OWNERS.values())}
-        self.bindings.update({name: name for name in ("insert", "update", "delete", "select", "models", "aliased", "list", "sa")})
+        self.bindings.update({name: name for name in ("insert", "update", "delete", "select", "models", "aliased", "list", "sa", "text")})
         self.models = set.union(*OWNERS.values())
         self.writes = set()
+        self.sql = {}
 
     def visit_Import(self, node):
         for alias in node.names:
@@ -39,15 +55,16 @@ class _WriteScan(ast.NodeVisitor):
                 self.models.add(alias.name)
 
     def visit_FunctionDef(self, node):
-        outer = self.bindings
-        self.bindings = outer.copy()
+        outer, sql = self.bindings, self.sql
+        self.bindings, self.sql = outer.copy(), sql.copy()
         args = node.args
         for arg in [*args.posonlyargs, *args.args, *args.kwonlyargs, args.vararg, args.kwarg]:
             if arg:
                 self.bindings[arg.arg] = self._annotation(arg.annotation)
+                self.sql.pop(arg.arg, None)
         for statement in node.body:
             self.visit(statement)
-        self.bindings = outer
+        self.bindings, self.sql = outer, sql
 
     visit_AsyncFunctionDef = visit_FunctionDef
 
@@ -93,17 +110,28 @@ class _WriteScan(ast.NodeVisitor):
                 return self._name(expr.args[0])
         return None
 
+    def _literal_sql(self, expr):
+        if isinstance(expr, ast.Constant) and isinstance(expr.value, str):
+            return expr.value
+        if isinstance(expr, ast.Name):
+            return self.sql.get(expr.id)
+        if isinstance(expr, ast.Call) and self._name(expr.func) == "text" and expr.args:
+            return self._literal_sql(expr.args[0])
+        return None
+
     def visit_Assign(self, node):
         self.generic_visit(node)
         value = self._name(node.value)
         for target in node.targets:
             if isinstance(target, ast.Name):
                 self.bindings[target.id] = value
+                self.sql[target.id] = self._literal_sql(node.value)
 
     def visit_AnnAssign(self, node):
         self.generic_visit(node)
         if isinstance(node.target, ast.Name):
             self.bindings[node.target.id] = self._name(node.value) or self._annotation(node.annotation)
+            self.sql[node.target.id] = self._literal_sql(node.value)
 
     def visit_For(self, node):
         if isinstance(node.target, ast.Name):
@@ -130,6 +158,11 @@ class _WriteScan(ast.NodeVisitor):
         if method in {"insert", "update", "delete"} and node.args:
             self.writes.add(self._name(node.args[0]) or "<unknown target>")
         if isinstance(node.func, ast.Attribute):
+            if node.func.attr in {"execute", "exec_driver_sql", "executemany", "scalar", "scalars"} and node.args:
+                match = _LITERAL_WRITE.match(self._literal_sql(node.args[0]) or "")
+                if match:
+                    table = match["table"].strip('"').lower()
+                    self.writes.add(_TABLE_MODELS.get(table, f"<table {table}>"))
             target = self._name(node.func.value)
             if target in self.models and node.func.attr in {"insert", "update", "delete"}:
                 self.writes.add(target)
@@ -238,3 +271,24 @@ def second():
     target = Letter
     change(target)
 """) == {"Message", "RelationshipEvent"}
+
+
+@pytest.mark.parametrize("statement", [
+    '''await db.execute(text("DELETE FROM relationship_preferences WHERE id=:id"))''',
+    '''await db.exec_driver_sql(' /* cleanup */ UPDATE "public"."relationship_preferences" SET value=NULL')''',
+    '''from sqlalchemy import text as sql
+query = 'insert INTO relationship_preferences (value) VALUES (:value)'
+statement = sql(query)
+await db.execute(statement)''',
+])
+def test_literal_sql_identifies_the_owner_of_the_executed_statement(statement):
+    assert _writes(statement) == {"RelationshipPreference"}
+
+
+def test_sql_examples_reads_and_unknown_targets_do_not_imply_a_known_model():
+    assert not _writes("""
+unused = text("DELETE FROM relationship_preferences")
+await db.execute(text("SELECT 'UPDATE messages SET text=NULL'"))
+await db.execute(text("-- DELETE FROM messages\\nSELECT id FROM relationship_preferences"))
+await db.execute(text(f"DELETE FROM {table}"))
+""")
