@@ -1,0 +1,78 @@
+{
+  "stop": {
+    "stopping": {"turn_id": "t", "attempt": 2, "state": "stopping", "was_running": false},
+    "stopped": {"turn_id": "t", "attempt": 2, "state": "stopped", "was_running": false},
+    "failed": {"turn_id": "t", "attempt": 2, "state": "failed", "was_running": false},
+    "completed": {"turn_id": "t", "attempt": 2, "state": "completed", "was_running": false},
+    "late": {"turn_id": "t", "attempt": 1, "state": "completed", "was_running": false},
+    "invalid": {"turn_id": "t", "attempt": "2", "state": "stopped", "was_running": true},
+    "missing": {"turn_id": "t", "attempt": 2, "was_running": true},
+    "legacy": {"turn_id": "t", "state": "stopped", "was_running": true}
+  },
+  "resume": {
+    "stopping": [
+      {"event": "turn.resumed", "data": {"turn_id": "t", "attempt": 2, "from": 0, "complete": false, "state": "stopping", "retriable": false}}
+    ],
+    "stopped": [
+      {"event": "turn.resumed", "data": {"turn_id": "t", "attempt": 2, "from": 0, "complete": false, "state": "stopped", "retriable": true}},
+      {"event": "turn.finished", "data": {"turn_id": "t", "attempt": 2, "state": "stopped", "retriable": true}}
+    ],
+    "failed": [
+      {"event": "turn.resumed", "data": {"turn_id": "t", "attempt": 2, "from": 0, "complete": false, "state": "failed", "retriable": true}},
+      {"event": "turn.finished", "data": {"turn_id": "t", "attempt": 2, "state": "failed", "retriable": true}}
+    ],
+    "snapshot": [
+      {"event": "turn.resumed", "data": {"turn_id": "t", "attempt": 2, "from": 0, "complete": false, "state": "completed", "retriable": false}},
+      {"event": "turn.snapshot", "data": {"turn_id": "t", "attempt": 2, "text": "完整答复", "reason": "片段已清理，返回权威快照"}},
+      {"event": "turn.finished", "data": {"turn_id": "t", "attempt": 2, "state": "completed", "retriable": false}}
+    ],
+    "deferred": [
+      {"event": "turn.resumed", "data": {"turn_id": "t", "attempt": 2, "from": 0, "complete": false, "state": "completed", "retriable": false}},
+      {"event": "turn.deferred", "data": {"turn_id": "t", "attempt": 2, "applied_seconds": 30}},
+      {"event": "turn.finished", "data": {"turn_id": "t", "attempt": 2, "state": "completed", "retriable": false}}
+    ],
+    "duplicate": [
+      {"event": "turn.resumed", "data": {"turn_id": "t", "attempt": 2, "from": 0, "complete": true, "state": "completed", "retriable": false}},
+      {"event": "delta", "data": {"turn_id": "t", "attempt": 2, "sequence": 1, "text": "完整"}},
+      {"event": "delta", "data": {"turn_id": "t", "attempt": 2, "sequence": 1, "text": "完整"}},
+      {"event": "delta", "data": {"turn_id": "t", "attempt": 2, "sequence": 2, "text": "答复"}},
+      {"event": "turn.finished", "data": {"turn_id": "t", "attempt": 2, "state": "completed", "retriable": false}},
+      {"event": "turn.finished", "data": {"turn_id": "t", "attempt": 2, "state": "failed", "retriable": true}}
+    ],
+    "truncated": [
+      {"event": "turn.resumed", "data": {"turn_id": "t", "attempt": 2, "from": 0, "complete": false, "state": "completed", "retriable": false}}
+    ],
+    "late": [
+      {"event": "turn.snapshot", "data": {"turn_id": "t", "attempt": 1, "text": "旧稿"}},
+      {"event": "turn.finished", "data": {"turn_id": "t", "attempt": 1, "state": "failed"}}
+    ],
+    "missing": [
+      {"event": "turn.resumed", "data": {"turn_id": "t", "attempt": 2, "complete": true}},
+      {"event": "turn.snapshot", "data": {"turn_id": "t", "attempt": 2}},
+      {"event": "turn.finished", "data": {"turn_id": "t", "attempt": 2}},
+      {"event": "turn.finished", "data": {"attempt": 2, "state": "completed"}}
+    ],
+    "invalid": [
+      {"event": "turn.snapshot", "data": {"turn_id": "t", "attempt": 2, "text": 42}},
+      {"event": "turn.finished", "data": {"turn_id": "t", "attempt": 2, "state": "stopping"}},
+      {"event": "turn.finished", "data": {"turn_id": "t", "attempt": 2, "state": "failed", "retriable": "false"}}
+    ],
+    "legacy": [
+      {"event": "turn.snapshot", "data": {"turn_id": "t", "text": "完整答复"}},
+      {"event": "turn.finished", "data": {"turn_id": "t", "state": "completed"}}
+    ]
+  },
+  "phases": {
+    "full": {"status": "delivered", "reason": "delivery_confirmed", "parts_sent": 2, "parts_total": 2},
+    "partial": {"status": "delivery_unknown", "reason": "delivery_partial", "parts_sent": 1, "parts_total": 2},
+    "failed": {"status": "send_failed", "reason": "delivery_partial", "parts_sent": 1, "parts_total": 2},
+    "zero": {"status": "delivery_unknown", "reason": "delivery_uncertain", "parts_sent": 0, "parts_total": 2},
+    "unknown": {"status": "delivery_unknown", "reason": "delivery_uncertain"},
+    "legacy": {"status": "delivered", "reason": "delivery_confirmed"},
+    "missing": {"status": "delivery_unknown", "reason": "delivery_uncertain", "parts_total": 2},
+    "conflict": {"status": "delivered", "reason": "delivery_confirmed", "parts_sent": 1, "parts_total": 2},
+    "overflow": {"status": "delivered", "reason": "delivery_confirmed", "parts_sent": 3, "parts_total": 2},
+    "invalid": {"status": "delivered", "reason": "delivery_confirmed", "parts_sent": true, "parts_total": 1},
+    "empty": {"status": "delivered", "reason": "delivery_confirmed", "parts_sent": 0, "parts_total": 0}
+  }
+}

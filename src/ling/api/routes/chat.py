@@ -19,7 +19,7 @@ import logging
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 from fastapi import APIRouter, File, Request, UploadFile
 from fastapi.responses import StreamingResponse
@@ -55,7 +55,17 @@ from ling.application.chat_input import (
 from ling.application.chat_input import (
     refresh_config_if_stale as _refresh_config_if_stale,
 )
-from ling.contracts.v1 import ErrorCode, IdStr, MediaReadJobOut, TurnState
+from ling.contracts.turns import (
+    RESUME_STREAM,
+    ResumeData,
+    ResumeDelta,
+    StopReceipt,
+    TurnDeferred,
+    TurnFinished,
+    TurnResumed,
+    TurnSnapshot,
+)
+from ling.contracts.v1 import ErrorCode, ErrorResponse, IdStr, MediaReadJobOut, TurnState
 from ling.domains.conversation.service import ReplyReference
 from ling.infra.models import Message, Window
 from ling.kernel.turn import TurnCoordinator
@@ -732,7 +742,28 @@ async def _send_web(
 send_transcribed_turn = _send_web
 
 
-@router.get("/turns/{turn_id}/resume")
+_TURN_ERRORS: dict[int | str, dict[str, Any]] = {
+    401: {"model": ErrorResponse, "description": "未登录"},
+    404: {"model": ErrorResponse, "description": "轮次不存在或不可访问"},
+    409: {"model": ErrorResponse, "description": "尝试号不匹配或旧尝试没有可核对的记录"},
+}
+
+
+def _resume_sse(data: ResumeData) -> bytes:
+    return _sse(data.event, data.model_dump(mode="json", by_alias=True, exclude_unset=True))
+
+
+@router.get(
+    "/turns/{turn_id}/resume",
+    response_class=StreamingResponse,
+    responses={
+        **_TURN_ERRORS,
+        200: {
+            "description": "单次回放至当前游标。只有 turn.finished 是本次尝试的终帧。",
+            "content": {"text/event-stream": RESUME_STREAM},
+        },
+    },
+)
 async def resume_turn(
     turn_id: str,
     request: Request,
@@ -741,11 +772,12 @@ async def resume_turn(
     since: int = 0,
     attempt: int | None = None,
 ) -> StreamingResponse:
-    """断线续传：从游标 ``since`` 之后继续推送已产生的片段。
+    """从 since 之后回放一次。省略 attempt 时读取当前尝试。
 
-    - ``complete=false``（游标过期/片段已清理）时，先给一段权威文本快照，
-      不假装能续传（取舍：能明确说"接不上"比静默丢字更重要）。
-    - 终态轮次直接回放完整文本后结束，前端不需要再轮询。
+    turn.resumed 报告读回时的状态和游标。complete 只描述片段是否连续。
+    片段已清理时，有可用正文才返回 turn.snapshot，客户端用它替换原文。
+    delta 按 sequence 去重。turn.deferred 表示延后，不能据此确认送达。
+    没收到 turn.finished 时保留进度，继续按原尝试核对，不能重发消息。
     """
     turn = await conversation.get_turn(turn_id)
     if turn is None:
@@ -802,50 +834,39 @@ async def resume_turn(
             snapshot = request.app.state.cancels.partial(turn_id, attempt=effective_attempt)
 
     async def replay() -> AsyncIterator[bytes]:
-        yield _sse(
-            "turn.resumed",
-            {
-                "turn_id": turn_id,
-                "attempt": effective_attempt,
-                "from": max(0, since),
-                "complete": complete,
-                "state": state,
-                "retriable": retriable,
-            },
-        )
+        yield _resume_sse(TurnResumed.model_validate({
+            "turn_id": turn_id, "attempt": effective_attempt, "from": max(0, since),
+            "complete": complete, "state": state, "retriable": retriable,
+        }))
         if not complete and snapshot:
-            # 明确告诉前端：这是快照，不是续传
-            yield _sse(
-                "turn.snapshot",
-                {"turn_id": turn_id, "attempt": effective_attempt, "text": snapshot, "reason": "片段已清理，返回权威快照"},
-            )
+            yield _resume_sse(TurnSnapshot(
+                turn_id=turn_id, attempt=effective_attempt, text=snapshot,
+                reason="片段已清理，返回权威快照",
+            ))
         for chunk in chunks:
-            yield _sse(
-                "delta",
-                {
-                    "text": chunk.text,
-                    "turn_id": turn_id,
-                    "sequence": chunk.sequence,
-                    "attempt": chunk.attempt,
-                },
-            )
+            yield _resume_sse(ResumeDelta(
+                text=chunk.text, turn_id=turn_id, sequence=chunk.sequence, attempt=chunk.attempt,
+            ))
         if state in {"failed", "stopped", "completed"}:
             if plan := decision_info.pop("deferred", None):
-                yield _sse("turn.deferred", plan)
-            yield _sse(
-                "turn.finished",
-                {"turn_id": turn_id, "state": state, "attempt": effective_attempt,
-                 "retriable": retriable, **decision_info},
-            )
+                yield _resume_sse(TurnDeferred.model_validate(plan))
+            yield _resume_sse(TurnFinished.model_validate({
+                "turn_id": turn_id, "state": state, "attempt": effective_attempt,
+                "retriable": retriable, **decision_info,
+            }))
 
     return StreamingResponse(replay(), media_type="text/event-stream", headers=SSE_HEADERS)
 
 
-@router.post("/turns/{turn_id}/stop")
+@router.post("/turns/{turn_id}/stop", responses=_TURN_ERRORS)
 async def stop_turn(
     turn_id: str, request: Request, auth: CurrentAuth, conversation: ConversationDep,
     attempt: int | None = None,
-) -> dict[str, object]:
+) -> StopReceipt:
+    """停止当前尝试。stopping 仍需核对，completed、failed、stopped 保持原终态。
+
+    was_running 仅指本进程收到停止信号。停止旧尝试返回 409，不影响当前尝试。
+    """
     turn = await conversation.get_turn(turn_id)
     if turn is None:
         raise not_found("轮次不存在")
@@ -873,7 +894,9 @@ async def stop_turn(
     elif control is not None:
         with contextlib.suppress(Exception):
             await control.clear(turn_id, expected)
-    return {"turn_id": turn_id, "attempt": expected, "state": state.value, "was_running": signalled}
+    return StopReceipt.model_validate({
+        "turn_id": turn_id, "attempt": expected, "state": state, "was_running": signalled,
+    })
 
 
 @router.post("/turns/{turn_id}/retry")
