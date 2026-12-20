@@ -32,7 +32,7 @@ import sqlalchemy as sa
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from ling.domains.evidence import (
+from ling.domains.evidence_kinds import (
     EvidenceKind,
     encode_completion_evidence,
     evidence_kind_from_origin,

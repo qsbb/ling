@@ -23,9 +23,9 @@ from typing import TYPE_CHECKING
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-# 证据种类的判定放在跨域共享的纯规则模块（`domains/evidence.py`，不是某个域）：
+# 证据种类的判定放在跨域共享的纯规则模块（`domains/evidence_kinds.py`，不是某个域）：
 # presence 只读它，不复制"什么算事实"的第二套判据。
-from ling.domains.evidence import FACT_KINDS, EvidenceKind
+from ling.domains.evidence_kinds import FACT_KINDS, EvidenceKind
 from ling.domains.fallback import DependencyState, DependencyValue, ResolvedInput
 from ling.domains.presence.clock import (
     REST_RECOVER_THRESHOLD,
