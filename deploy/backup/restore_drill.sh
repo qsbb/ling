@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # 恢复演练：把备份恢复到**隔离数据库**，验证可用性、墓碑一致性与媒体覆盖。
-# 用法：deploy/backup/restore_drill.sh DUMP_FILE TARGET_URL
+# 用法：deploy/backup/restore_drill.sh [--into-empty-db] DUMP_FILE TARGET_URL
+# 直连加 --into-empty-db 时，只向已建的空演练库恢复，不创建或删除数据库。
 #
 # 绝不覆盖生产库：TARGET_URL 的库名必须以 _drill 结尾。
 #
@@ -11,7 +12,12 @@
 #      （不备媒体字节的备份，恢复后引用全部悬空——库看起来完好，图全没了）。
 set -euo pipefail
 
-DUMP="${1:?用法: $0 DUMP_FILE [TARGET_URL]}"
+INTO_EMPTY=0
+if [[ "${1:-}" == --into-empty-db ]]; then
+  INTO_EMPTY=1
+  shift
+fi
+DUMP="${1:?用法: $0 [--into-empty-db] DUMP_FILE [TARGET_URL]}"
 TARGET="${2:-}"
 
 # compose 模式：宿主机连不到库（数据库只在 compose 内网），
@@ -62,8 +68,7 @@ MANIFEST="$DIR/manifest-$STAMP.txt"
 TOMB_FILE="$DIR/tombstones-$STAMP.txt"
 
 # ---- 小工具 -------------------------------------------------------------
-# 校验产物哈希需要 sha256 工具；一个都没有时**跳过哈希校验并提示**，
-# 不引入新依赖也不因此判定备份无效（哈希只是加分项）。
+# 与 backup.sh 使用相同的 SHA-256 工具。
 SHA256_TOOL=""
 if command -v sha256sum >/dev/null 2>&1; then
   SHA256_TOOL=sha256sum
@@ -95,8 +100,82 @@ manifest_value() {
   return 0
 }
 
+verify_hash() {
+  local path="$1" key="$2" expected actual
+  expected="$(manifest_value "$MANIFEST" "$key")"
+  if [[ ! -f "$path" ]]; then
+    echo "[drill] 失败：${key} 对应的文件不存在（${path}）" >&2
+    exit 1
+  fi
+  if [[ -z "$SHA256_TOOL" || ! "$expected" =~ ^[0-9a-f]{64}$ ]]; then
+    echo "[drill] 失败：无法核验 ${key}，请检查清单和 SHA-256 工具" >&2
+    exit 1
+  fi
+  actual="$(sha256_of "$path")"
+  if [[ "$actual" != "$expected" ]]; then
+    echo "[drill] 失败：$key 与文件内容不符（$(basename "$path")）" >&2
+    exit 1
+  fi
+  echo "  [drill] $key 一致（$(basename "$path")）"
+}
+
+# 先查产物再动演练库，避免损坏的归档仍被导入。
+check_archive() {
+  local media_state
+  if [[ ! -f "$MANIFEST" ]]; then
+    echo "[drill] 失败：找不到备份清单 $MANIFEST" >&2
+    exit 1
+  fi
+  if ! awk -F= 'NF < 2 || seen[$1]++ {exit 1}' "$MANIFEST"; then
+    echo "[drill] 失败：清单有缺损或重复字段" >&2
+    exit 1
+  fi
+  if [[ "$(manifest_value "$MANIFEST" tombstones_state)" != ok ]]; then
+    echo "[drill] 失败：tombstones_state=FAILED、缺失或未知，不能用于恢复" >&2
+    exit 1
+  fi
+  if [[ "$(manifest_value "$MANIFEST" dump)" != "ling-$STAMP.dump" ||
+        "$(manifest_value "$MANIFEST" tombstones)" != "tombstones-$STAMP.txt" ]]; then
+    echo "[drill] 失败：dump 或墓碑文件名与清单不一致" >&2
+    exit 1
+  fi
+  echo "[drill] 校验产物哈希"
+  verify_hash "$DUMP" dump_sha256
+  verify_hash "$TOMB_FILE" tombstones_sha256
+  MEDIA_NAME="$(manifest_value "$MANIFEST" media)"
+  media_state="$(manifest_value "$MANIFEST" media_state)"
+  KEYS_ROOT="$(manifest_value "$MANIFEST" keys_root)"
+  KEYS_ENV="$(manifest_value "$MANIFEST" keys_env_set)"
+  if ! grep -Eq '^(keys_|media[=_])' "$MANIFEST"; then
+    return 0  # 早期仅备份数据库的清单，稍后提示人工核对。
+  fi
+  if [[ "$MEDIA_NAME" == "media-$STAMP.tar" && "$media_state" == present ]]; then
+    verify_hash "$DIR/$MEDIA_NAME" media_sha256
+  elif [[ "$MEDIA_NAME" != absent || "$media_state" != absent ]]; then
+    echo "[drill] 失败：media_state=${media_state}，媒体归档不完整或清单不一致" >&2
+    exit 1
+  fi
+  if [[ "$KEYS_ROOT" == present && "$(manifest_value "$MANIFEST" keys_root_file)" == keys/root.key ]]; then
+    # 密钥可能单独保管，或目录中的同名文件已被后续备份替换。
+    verify_hash "${LING_DRILL_ROOT_KEY_FILE:-$DIR/keys/root.key}" keys_root_sha256
+  elif [[ "$KEYS_ROOT" != absent ]]; then
+    echo "[drill] 失败：根密钥归档记录不完整" >&2
+    exit 1
+  fi
+  if [[ "$KEYS_ENV" == true ]]; then
+    echo "[drill] 需单独核对备份时生效的 LING_ROOT_KEY，文件哈希无法证明环境密钥可用"
+  elif [[ "$KEYS_ENV" != false ]]; then
+    echo "[drill] 失败：keys_env_set 缺失或未知" >&2
+    exit 1
+  fi
+}
+
 # ---- 重建隔离库并恢复 ---------------------------------------------------
 if [ "$VIA_COMPOSE" = "1" ]; then
+  if [[ "$INTO_EMPTY" == 1 ]]; then
+    echo "[drill] --into-empty-db 只支持直连 PostgreSQL" >&2
+    exit 2
+  fi
   # 显式给的文件组路径必须存在：exit 2（配置错误），与"目标库名不是 _drill"同码。
   # 演练的价值在于"用与生产**同一组** -f/env 验证"，静默少一个 -f 会让结论失真。
   if [[ -n "$COMPOSE_OVERRIDE" && ! -f "$COMPOSE_OVERRIDE" ]]; then
@@ -115,6 +194,7 @@ if [ "$VIA_COMPOSE" = "1" ]; then
     echo "拒绝执行：目标库名必须以 _drill 结尾（当前 ${DRILL_DB}）" >&2
     exit 2
   fi
+  check_archive
   echo "[drill] 重建隔离库 ${DRILL_DB}（容器 db）"
   docker compose "${COMPOSE_ARGS[@]}" exec -T db \
     psql -U "$PG_USER" -d postgres -c "DROP DATABASE IF EXISTS $DRILL_DB" >/dev/null 2>&1 || true
@@ -124,16 +204,35 @@ if [ "$VIA_COMPOSE" = "1" ]; then
   docker compose "${COMPOSE_ARGS[@]}" exec -T db \
     pg_restore --no-owner --no-privileges -U "$PG_USER" -d "$DRILL_DB" < "$DUMP"
 else
-  if [[ "$TARGET" != *_drill ]]; then
-    echo "拒绝执行：目标库名必须以 _drill 结尾（当前 ${TARGET}）" >&2
+  PG_URL="${TARGET/postgresql+asyncpg:\/\//postgresql://}"
+  PG_URL="${PG_URL/postgresql+psycopg:\/\//postgresql://}"
+  if [[ ! "$PG_URL" =~ ^postgresql://[^/?#]+/[a-z_][a-z0-9_]*_drill$ ]]; then
+    echo "拒绝执行：请提供 PostgreSQL 直连地址，目标库名必须以 _drill 结尾" >&2
     exit 2
   fi
-  PG_URL="${TARGET/postgresql+asyncpg:\/\//postgresql://}"
-  echo "[drill] 重建隔离库"
-  psql "${PG_URL%/*}/postgres" -c "DROP DATABASE IF EXISTS ${PG_URL##*/}" >/dev/null 2>&1 || true
-  psql "${PG_URL%/*}/postgres" -c "CREATE DATABASE ${PG_URL##*/}" >/dev/null
-  echo "[drill] 恢复"
-  pg_restore --no-owner --no-privileges --dbname "$PG_URL" "$DUMP"
+  check_archive
+  if [[ "$INTO_EMPTY" == 1 ]]; then
+    # 只连指定目标。已有业务表、视图、函数或自建 schema 时不能当作空库。
+    empty_db="$(psql -X "$PG_URL" -tAc "
+      SELECT current_database()
+      WHERE NOT EXISTS (SELECT FROM pg_namespace WHERE nspname !~ '^pg_'
+                        AND nspname NOT IN ('public', 'information_schema'))
+        AND NOT EXISTS (SELECT FROM pg_class WHERE relnamespace = 'public'::regnamespace)
+        AND NOT EXISTS (SELECT FROM pg_proc WHERE pronamespace = 'public'::regnamespace)
+        AND NOT EXISTS (SELECT FROM pg_type WHERE typnamespace = 'public'::regnamespace)")"
+    if [[ "$empty_db" != "${PG_URL##*/}" ]]; then
+      echo "[drill] 失败：目标必须是指定的演练空库" >&2
+      exit 1
+    fi
+    echo "[drill] 恢复到已建空库"
+    pg_restore --single-transaction --no-owner --no-privileges --dbname "$PG_URL" "$DUMP"
+  else
+    echo "[drill] 重建隔离库"
+    psql -X "${PG_URL%/*}/postgres" -c "DROP DATABASE IF EXISTS ${PG_URL##*/}" >/dev/null 2>&1 || true
+    psql -X "${PG_URL%/*}/postgres" -c "CREATE DATABASE ${PG_URL##*/}" >/dev/null
+    echo "[drill] 恢复"
+    pg_restore --no-owner --no-privileges --dbname "$PG_URL" "$DUMP"
+  fi
 fi
 
 # 隔离库查询入口：两种模式共用后面的校验逻辑，只有“怎么连库”不同。
@@ -142,39 +241,29 @@ drill_sql() {
     docker compose "${COMPOSE_ARGS[@]}" exec -T db \
       psql -U "$PG_USER" -d "$DRILL_DB" -tAc "$1"
   else
-    psql "$PG_URL" -tAc "$1"
+    psql -X "$PG_URL" -tAc "$1"
   fi
 }
 
 echo "[drill] 校验关键表"
-for table in users windows turns messages memories; do
-  count=$(drill_sql "SELECT count(*) FROM $table" 2>/dev/null || echo "MISSING")
+for table in users subjects windows turns messages memories actor_states actor_events activities \
+  memory_source_forget_markers memory_import_forget_markers memory_purge_tombstones \
+  memory_gist_decisions operations delivery_receipts idempotency_keys outbox_events provider_credentials; do
+  if ! count="$(drill_sql "SELECT count(*) FROM $table")" || [[ ! "$count" =~ ^[0-9]+$ ]]; then
+    echo "[drill] 失败：无法核对关键表 $table" >&2
+    exit 1
+  fi
+  if [[ "$table" == provider_credentials && "$count" != 0 && "$KEYS_ROOT" == absent && "$KEYS_ENV" != true ]]; then
+    echo "[drill] 失败：有 provider_credentials 但没有归档根密钥或环境密钥记录" >&2
+    exit 1
+  fi
   echo "  $table = $count"
 done
 
-# **墓碑必须和备份时记录的对上**。
-#
-# 原来这里只打印一个数字，没有基准可比——数字是 0 也算"校验通过"，
-# 而"0 个墓碑"恰恰是最危险的信号：要么备份时导出失败（那时 manifest
-# 会写 tombstones_state=FAILED），要么恢复把一个本该有墓碑的库恢复成了
-# 没有墓碑，已撤回的记忆就会复活。
-if [[ ! -f "$MANIFEST" ]]; then
-  echo "[drill] 失败：找不到备份清单 $MANIFEST" >&2
-  exit 1
-fi
-
-if grep -q '^tombstones_state=FAILED' "$MANIFEST"; then
-  echo "[drill] 失败：这份备份的墓碑清单导出失败，不能用于恢复" >&2
-  exit 1
-fi
-
-if [[ ! -f "$TOMB_FILE" ]]; then
-  echo "[drill] 失败：清单说墓碑已导出，但文件不存在（${TOMB_FILE}）" >&2
-  exit 1
-fi
-
+# compose 只写 id。直连 psql -tA 默认用竖线分隔 id 和可空的撤回时间。
+# 同时接受早期逗号格式。保留重复项，避免错误清单被去重后通过。
 echo "[drill] 校验墓碑仍在"
-EXPECTED="$(awk -F, '{print $1}' "$TOMB_FILE" | sed '/^[[:space:]]*$/d' | sort)"
+EXPECTED="$(awk -F'[|,]' '{print $1}' "$TOMB_FILE" | sed '/^[[:space:]]*$/d' | sort)"
 RESTORED="$(drill_sql "SELECT id FROM memories WHERE retracted = true ORDER BY id" | sed '/^[[:space:]]*$/d' | sort)"
 echo "  备份记录 $(printf '%s' "$EXPECTED" | grep -c . || true) 条，恢复后 $(printf '%s' "$RESTORED" | grep -c . || true) 条"
 
@@ -184,40 +273,6 @@ if [[ "$EXPECTED" != "$RESTORED" ]]; then
   echo "  **少了的墓碑是危险的**：那些已撤回的记忆会复活" >&2
   exit 1
 fi
-
-# ---- 产物哈希（manifest 里有才校验；旧版备份没有这些键，跳过并提示）----
-verify_hash() {
-  local path key expected actual
-  path="$1"
-  key="$2"
-  if [[ -z "$SHA256_TOOL" ]]; then
-    echo "  [drill] 提示：本机没有 sha256sum/shasum/openssl，跳过 $key 校验" >&2
-    return 0
-  fi
-  expected="$(manifest_value "$MANIFEST" "$key")"
-  if [[ -z "$expected" ]]; then
-    echo "  [drill] 提示：manifest 没有 ${key}（旧版备份），跳过：$(basename "$path")"
-    return 0
-  fi
-  if [[ "$expected" == "-" ]]; then
-    return 0
-  fi
-  if [[ ! -f "$path" ]]; then
-    echo "[drill] 失败：manifest 记了 ${key}，但文件不存在（${path}）" >&2
-    return 1
-  fi
-  actual="$(sha256_of "$path")"
-  if [[ "$actual" != "$expected" ]]; then
-    echo "[drill] 失败：$key 与文件内容不符（清单 ${expected}，实际 ${actual}）：${path}" >&2
-    return 1
-  fi
-  echo "  [drill] $key 一致（$(basename "$path")）"
-  return 0
-}
-
-echo "[drill] 校验产物哈希"
-verify_hash "$DUMP" dump_sha256 || exit 1
-verify_hash "$TOMB_FILE" tombstones_sha256 || exit 1
 
 # ---- 媒体覆盖：media_ref 指向的文件是否都在媒体归档里 -------------------
 # 不备媒体字节时，`pg_restore` 与墓碑校验都发现不了问题：库看起来是好的，
@@ -230,18 +285,18 @@ trap cleanup_tmp EXIT
 
 if ! drill_sql "SELECT DISTINCT media_ref FROM media_evidence WHERE media_ref IS NOT NULL ORDER BY media_ref" \
     > "$REFS_FILE" 2>/dev/null; then
-  echo "[drill] 提示：读不到 media_evidence.media_ref（表不存在？），跳过媒体核对" >&2
-  : > "$REFS_FILE"
+  echo "[drill] 失败：无法核对 media_evidence.media_ref" >&2
+  exit 1
 fi
 REF_COUNT="$(grep -c . "$REFS_FILE" || true)"
 
-MEDIA_NAME="$(manifest_value "$MANIFEST" media)"
 if [[ -z "$MEDIA_NAME" ]]; then
   echo "[drill] 提示：这份备份的 manifest 没有 media 字段（旧版备份）：它不含媒体字节。"
   echo "  人工核对步骤："
   echo "    1) 在有数据卷的机器上 docker compose exec -T api ls -l /data/media | wc -l"
   echo "    2) 与恢复后库里 file: 开头的 media_ref 条数（当前 ${REF_COUNT} 条）对比"
-  echo "    3) 缺的档案只能从其他副本/历史备份里找；找不到就让相关记忆的媒体标注为不可用"
+  echo "    3) 缺的档案需从其他副本或历史备份找回"
+  exit 0
 elif [[ "$MEDIA_NAME" == "absent" ]]; then
   if [[ "$REF_COUNT" -gt 0 ]]; then
     echo "[drill] 失败：这份备份不含媒体字节（manifest media=absent），" \
@@ -251,7 +306,6 @@ elif [[ "$MEDIA_NAME" == "absent" ]]; then
   echo "  [drill] media=absent，且库里没有 media_ref：一致"
 else
   MEDIA_TAR="$DIR/$MEDIA_NAME"
-  verify_hash "$MEDIA_TAR" media_sha256 || exit 1
   if ! command -v tar >/dev/null 2>&1; then
     echo "[drill] 提示：本机没有 tar，无法展开媒体归档；请人工核对 ${REF_COUNT} 条 media_ref" >&2
   elif ! tar -tf "$MEDIA_TAR" > "$LIST_FILE" 2>/dev/null; then
@@ -294,5 +348,5 @@ fi
 if [ "$VIA_COMPOSE" = "1" ]; then
   echo "[drill] 完成（隔离库 $DRILL_DB 未触碰生产库，墓碑一致）"
 else
-  echo "[drill] 完成：备份可恢复，墓碑一致。"
+  echo "[drill] 完成：数据库已恢复到隔离库，墓碑一致。"
 fi

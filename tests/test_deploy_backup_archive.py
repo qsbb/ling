@@ -450,6 +450,7 @@ case "$SQL" in
     cat "${RESTORED_TOMBSTONES:?}"
     ;;
   *"SELECT count(*) FROM"*)
+    [[ "$SQL" != "SELECT count(*) FROM ${PSQL_MISSING_TABLE:-}" ]] || exit 93
     echo "3"
     ;;
   *)
@@ -2180,11 +2181,15 @@ def _make_backup_dir(
         f"tombstones_sha256={_sha256(tombs)}",
     ]
     if with_media_fields:
+        key = backup / "keys" / "root.key"
+        key.parent.mkdir()
+        key.write_bytes(b"drill fixture")
         lines += [
             "keys_root=present",
             "keys_root_file=keys/root.key",
             "keys_root_source=file",
-            "keys_root_sha256=-",
+            f"keys_root_sha256={_sha256(key)}",
+            "keys_env_set=false",
         ]
         if media is None:
             lines += ["media=absent", "media_state=absent", "media_sha256=-"]
@@ -2225,6 +2230,7 @@ def drill_env(tmp_path: Path) -> dict[str, str]:
     env["REFS_PAYLOAD"] = str(tmp_path / "refs.payload")
     env["RESTORED_TOMBSTONES"] = str(restored)
     for key in (
+        "LING_DRILL_ROOT_KEY_FILE",
         "LING_BACKUP_VIA_COMPOSE",
         "LING_COMPOSE_PROJECT",
         "LING_COMPOSE_FILE",
@@ -2279,6 +2285,64 @@ def test_drill_passes_when_media_archive_covers_refs(
     run = _run_drill(tmp_path, drill_env, backup)
     assert run.proc.returncode == 0, run.outputs()
     assert "media_ref 可核对 2 条，归档中缺 0 条" in run.proc.stdout
+
+
+@pytest.mark.parametrize("separator", ["|", ","])
+def test_drill_compares_tombstone_ids_not_formatted_dates(tmp_path, drill_env, separator):
+    backup = _make_backup_dir(tmp_path, media=None, refs="")
+    tombs = next(backup.glob("tombstones-*.txt"))
+    manifest = next(backup.glob("manifest-*.txt"))
+    digest = _sha256(tombs)
+    tombs.write_text(f"mem_bbb{separator}2026-01-01 00:00:00+00\nmem_aaa{separator}\n")
+    manifest.write_text(manifest.read_text().replace(digest, _sha256(tombs)))
+    same = _run_drill(tmp_path, drill_env, backup)
+    assert same.proc.returncode == 0, same.outputs()
+    assert "备份记录 2 条，恢复后 2 条" in same.proc.stdout
+    Path(drill_env["RESTORED_TOMBSTONES"]).write_text("mem_aaa\nmem_ccc\n")
+    different = _run_drill(tmp_path, drill_env, backup)
+    assert different.proc.returncode != 0 and "墓碑不一致" in different.proc.stderr
+
+
+@pytest.mark.parametrize("table", ["users", "actor_events", "idempotency_keys", "media_evidence"])
+def test_drill_cannot_skip_a_missing_table(tmp_path, drill_env, table):
+    backup = _make_backup_dir(tmp_path, media=None, refs="")
+    failure = {"PSQL_REFS_FAIL": "1"} if table == "media_evidence" else {"PSQL_MISSING_TABLE": table}
+    run = _run_drill(tmp_path, drill_env, backup, **failure)
+    assert run.proc.returncode != 0, run.outputs()
+    assert table in run.proc.stderr
+
+
+@pytest.mark.parametrize("field", ["tombstones_state", "dump_sha256", "media", "media_state", "keys_root"])
+def test_drill_refuses_incomplete_current_manifest_before_restoring(tmp_path, drill_env, field):
+    backup = _make_backup_dir(tmp_path, media="media-20260101-000000.tar", refs="")
+    manifest = next(backup.glob("manifest-*.txt"))
+    lines = manifest.read_text().splitlines()
+    manifest.write_text("\n".join(line for line in lines if not line.startswith(field + "=")) + "\n")
+    run = _run_drill(tmp_path, drill_env, backup)
+    assert run.proc.returncode != 0 and "[drill] 失败" in run.proc.stderr, run.outputs()
+    assert not (tmp_path / "psql.calls").exists()
+    assert not (tmp_path / "pg_restore.calls").exists()
+
+
+def test_drill_checks_the_original_key_even_when_stored_separately(tmp_path, drill_env):
+    backup = _make_backup_dir(tmp_path, media=None, refs="")
+    key = backup / "keys" / "root.key"
+    original = key.rename(tmp_path / "separate.key")
+    missing = _run_drill(tmp_path, drill_env, backup)
+    assert missing.proc.returncode != 0 and "keys_root_sha256" in missing.proc.stderr
+    key.write_bytes(b"replacement")
+    changed = _run_drill(tmp_path, drill_env, backup)
+    assert changed.proc.returncode != 0 and "keys_root_sha256" in changed.proc.stderr
+    matched = _run_drill(tmp_path, drill_env, backup, LING_DRILL_ROOT_KEY_FILE=str(original))
+    assert matched.proc.returncode == 0, matched.outputs()
+
+
+def test_drill_rejects_partial_media_even_if_all_known_names_are_present(tmp_path, drill_env):
+    backup = _make_backup_dir(tmp_path, media="media-20260101-000000.tar", refs="file:/data/media/ev_001.jpg\n")
+    manifest = next(backup.glob("manifest-*.txt"))
+    manifest.write_text(manifest.read_text().replace("media_state=present", "media_state=partial"))
+    run = _run_drill(tmp_path, drill_env, backup)
+    assert run.proc.returncode != 0 and "media_state=partial" in run.proc.stderr
 
 
 def test_drill_fails_when_media_ref_missing_from_archive(

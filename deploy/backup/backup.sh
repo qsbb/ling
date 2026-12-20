@@ -1446,7 +1446,7 @@ pg_dump --no-owner --no-privileges --format=custom --file "$OUT_DIR/ling-$STAMP.
 
 echo "[backup] 记录撤回墓碑清单（恢复前必须核对）"
 TOMBSTONE_STATE=ok
-if ! psql "$PG_URL" -tAc \
+if ! psql -X "$PG_URL" -F '|' -tAc \
   "SELECT id, retracted_at FROM memories WHERE retracted = true ORDER BY retracted_at" \
   > "$OUT_DIR/tombstones-$STAMP.txt"; then
   TOMBSTONE_STATE=FAILED
@@ -1533,7 +1533,7 @@ else
 fi
 
 echo "[backup] 记录迁移版本"
-psql "$PG_URL" -tAc "SELECT version()" > "$OUT_DIR/version-$STAMP.txt"
+psql -X "$PG_URL" -tAc "SELECT version()" > "$OUT_DIR/version-$STAMP.txt"
 
 # manifest 里**不能**写完整连接串：它含数据库密码，
 # 而备份目录往往会被同步到别的机器/网盘，等于把密码一起搬走。

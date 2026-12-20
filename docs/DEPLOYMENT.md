@@ -389,9 +389,20 @@ deploy/backup/restore_drill.sh \
 （`partial` = 归档时有文件正在写入，可能漏掉刚上传的那一个）。
 `keys_root_source` 只说明"密钥字节从哪来"，`keys_env_set` 才说明"应用会不会
 优先用环境变量"——两者含义不同，见 §8.1。
-`restore_drill.sh` 只用其中 **dump / 墓碑 / 媒体** 三份哈希核对文件
-（`keys_root_sha256` **不在**演练脚本的校验范围内，见 §8.1），并检查恢复后库里
-每条 `media_ref`（`file:/data/media/…`）指向的文件是否都在媒体归档里。
+演练前，`restore_drill.sh` 会核对清单列出的 dump、墓碑、媒体和根密钥文件的
+SHA-256。根密钥分开保管时，请用 `LING_DRILL_ROOT_KEY_FILE` 指向该恢复点的副本。
+如果 `keys_env_set=true`，还要单独核对当时生效的环境密钥。演练不读取环境密钥。
+使用旧版仅含数据库和墓碑的清单时，按脚本提示人工核对媒体。
+
+默认演练会**删除并重建指定的演练库**。直连 PostgreSQL 时，如果已准备独立空库，
+可以用下面的命令。它只连接指定的目标，要求库名以 `_drill` 结尾，遇到已有业务表
+就退出。完成后，演练库留给操作者核对和清理。
+
+```bash
+deploy/backup/restore_drill.sh --into-empty-db \
+    /path/to/backup/ling-YYYYmmdd-HHMMSS.dump \
+    postgresql://deploy@127.0.0.1:5432/reading_drill
+```
 
 备份里**没有**的东西也要知道：provider 的明文密钥（库里只有 AES-GCM 密文）、
 数据库口令（只在 `deploy/.env` 里）。根密钥单独放在 `keys/root.key`（或
@@ -1451,10 +1462,9 @@ deploy/backup/backup.sh /mnt/backup/ling
 manifest 会**显式**写 `keys_root=absent` / `media=absent`，不会静默跳过。
 `manifest-*.txt` 同时记录四份产物的 `sha256`（`dump_sha256` /
 `tombstones_sha256` / `keys_root_sha256` / `media_sha256`）。其中
-`restore_drill.sh` 只核对 **dump / 墓碑 / 媒体** 三份；**keys 的哈希不在演练
-脚本的校验范围内**——自动核对它的是升级流程的备份校验（`deploy/update/executor.py`
-的 `_verify_backup_keys`，且只针对本次升级新建的那份备份目录），cron/历史备份
-目录里的 `keys/root.key` 需要**人工**按 manifest 核对（理由见下面几段）。
+演练脚本在重建目标库前核对这些文件。历史恢复点的根密钥可能已被轮转替换，
+请保留与每份清单对应的受限副本。
+
 备份**失败**（读取根密钥**出错**——区别于"文件不存在"，后者按 `absent` 记录且
 exit 0；媒体归档**致命**失败：compose 的 `tar` rc≥2 或 `tar -tf` 读不出目录、
 直接模式 `tar` 非零）时 `backup.sh` 非零退出，并删掉**本次**已产出的
@@ -1486,8 +1496,8 @@ dump 分开保管"），不要指望备份目录里留着多天的密钥副本�
 > 目录的 `keys/.root.key.prev.<pid>` 把原字节取回去。自动校验里核对 keys 哈希的是
 > **升级流程的备份校验**（`deploy/update/executor.py` 的 `_verify_backup_keys`：
 > `keys_root_sha256` 必须等于 `keys/root.key` 的实际字节，否则 `backup_failed`）；
-> `restore_drill.sh` **不**校验 keys——它只核对 dump / 墓碑 / 媒体三份哈希，遇到这种
-> 目录会**放过**，所以判断仍要人工按 manifest 的哈希核对。
+> `restore_drill.sh` 也会拒绝缺失或不匹配的归档密钥。请提供与清单匹配的
+> `LING_DRILL_ROOT_KEY_FILE`，不要用其他恢复点的密钥替换现有文件。
 
 `keys/.root.key.prev.<pid>` 与临时文件 `.root.key.part.<pid>` 都是**创建瞬间就
 "同机其他用户读不到"**（`backup.sh` 在 `umask 077` 的子 shell 里**用重定向创建**：
@@ -1769,45 +1779,14 @@ deploy/backup/restore_drill.sh /mnt/backup/ling/ling-YYYYmmdd-HHMMSS.dump ling_d
 目标库名必须以 `_drill` 结尾，脚本会拒绝覆盖生产库。compose 模式下第二个参数
 传**库名**（如 `ling_drill`），不是 DSN——宿主机连不到库，演练也进容器做。
 
-**本地 fake 演练的真实输出**（运行环境：本地 macOS + `bash 3.2`，
-`docker` / `psql` / `pg_restore` 全部是**替身脚本**，数据是 3 行假数据、
-2 条假 `media_ref`。**这不代表真实部署，也没有在真机上验证过**）：
+判断演练结果时，先看退出码和第一条报错。
 
-```
-[drill] 重建隔离库 ling_drill（容器 db）
-[drill] 恢复 dump
-[drill] 校验关键表
-  users = 3
-  windows = 3
-  turns = 3
-  messages = 3
-  memories = 3
-[drill] 校验墓碑仍在
-  备份记录 2 条，恢复后 2 条
-[drill] 校验产物哈希
-  [drill] dump_sha256 一致（ling-20261031-033827.dump）
-  [drill] tombstones_sha256 一致（tombstones-20261031-033827.txt）
-  [drill] media_sha256 一致（media-20261031-033827.tar）
-[drill] 校验媒体覆盖（media-20261031-033827.tar）
-  media_ref 可核对 2 条，归档中缺 0 条，无法核对 0 条
-[drill] 完成（隔离库 ling_drill 未触碰生产库，墓碑一致）
-```
-
-这份输出覆盖了**当前脚本的全部检查**：关键表计数、墓碑"备份时 vs 恢复后"的
-逐条比对、三个产物的 sha256，以及 `media_ref` ↔ 媒体归档的覆盖检查。它可以证明
-脚本逻辑与输出格式，但**不能**替代真机验证——尤其以下三件只有真机能证伪：
-
-1. `docker compose exec` 是否可靠透传容器内退出码（脚本靠 `exit 3` 区分
-   "文件/目录不存在"）；
-2. `tar -cf -` 经 `docker compose exec` 的 stdout 是否字节干净（被多路复用头污染
-   时会导致媒体永远备不出来）；
-3. 真实大媒体卷下的耗时/断流，以及并发上传时 GNU tar 的 `exit 1 → partial` 行为。
-
-> 历史提醒：本节早先贴过一份**重构前**的"实测"transcript，里面只有一行
-> `[drill] 校验`，**不含**产物哈希与媒体覆盖两段——那与现在的脚本不一致，已删除。
-> TASK59 新增的**备份侧根密钥归档（`backup.sh` 的 `keys/root.key`）**，以及**演练侧**的
-> 媒体归档 / 产物哈希 / `media_ref` 覆盖检查，**尚无真机验证记录**；真机跑通后请把
-> 真实输出替换到上面这段（并注明环境）。
+- 无法读取关键表、墓碑导出状态异常、恢复后墓碑 ID 集合不一致、归档不完整时，
+  演练失败。未发生撤回时，空的墓碑文件有效。
+- 演练检查备份时刻的撤回记录。正式恢复前仍要保留并重放备份之后的撤回和遗忘记录，
+  核对结果未知的投递，再启动正常工作进程。
+- 直连测试不能证明容器的数据流、挂载卷或并发写入的一致性。
+  请在自己的隔离环境中演练实际部署方式。
 
 ### 8.4 多副本下的配置变更
 
