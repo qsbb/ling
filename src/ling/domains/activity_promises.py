@@ -2,102 +2,27 @@
 No model or network calls: the caller owns the transaction. When completion and
 recognition race, both paths settle the same unique (activity, window) promise.
 """
-from sqlalchemy import and_, or_, select
+from sqlalchemy import select
 from sqlalchemy.dialects.postgresql import insert
 
 from ling.domains.activity_sources import source_current
-from ling.domains.conversation.service import completed_actor_message
+from ling.domains.conversation.service import notices
+from ling.domains.delivery_keys import target_fingerprint
 from ling.domains.evidence import EvidenceKind, activity_evidence_kind
 from ling.domains.intent.self_source import source_visibility
 from ling.domains.intent.service import IntentService
-from ling.domains.proactive.binding import target_fingerprint
 from ling.infra.models import ActivityCompletionNotice as Notice
-from ling.infra.models import ActivityRow, IntentRow, Message, OutboxEvent, Window
+from ling.infra.models import ActivityRow, IntentRow, Message
 from ling.infra.security import new_id
 
-RECOGNIZE = "activity.notice.recognize"
-
-
-def _visible(actor, window):
-    return (
-        select(ActivityRow)
-        .join(IntentRow, IntentRow.id == ActivityRow.intent_id)
-        .where(
-            ActivityRow.actor_id == actor,
-            IntentRow.actor_id == actor,
-            or_(
-                and_(
-                    ActivityRow.visibility.in_(("subject_private", "window_private", "public")),
-                    IntentRow.window_id == window.id,
-                    IntentRow.subject_id == window.subject_id,
-                ),
-                and_(
-                    ActivityRow.visibility == "public",
-                    IntentRow.visibility == "public",
-                    IntentRow.window_id.is_(None),
-                    IntentRow.subject_id.is_(None),
-                ),
-            ),
-        )
-    )
-
-
-async def delivered_source(db, *, message_id, actor):
-    pair = (
-        await db.execute(
-            select(Message, Window)
-            .join(Window, Window.id == Message.window_id)
-            .where(
-                Message.id == message_id,
-                Message.delivery_confirmed_at.is_not(None),
-                Message.recovery_record_only.is_(False),
-                completed_actor_message(),
-                Window.actor_id == actor,
-                Window.archived.is_(False),
-                Window.visibility.in_(("subject_private", "window_private")),
-            )
-        )
-    ).one_or_none()
-    return pair if pair and pair[0].text.strip() else None
-
-
-async def offer(db, *, actor, message_id):
-    source = await delivered_source(db, message_id=message_id, actor=actor)
-    if not source:
-        return
-    from ling.domains import result_notices
-
-    message, window = source
-    if await result_notices.offer(db, message):
-        # Do not also attach the same utterance to an unrelated foreground activity.
-        return
-    ids = list(
-        await db.scalars(
-            _visible(actor, window)
-            .with_only_columns(ActivityRow.id)
-            .where(
-                ActivityRow.state.in_(("proposed", "running", "paused")),
-            )
-        )
-    )
-    if ids:
-        db.add(
-            OutboxEvent(
-                id=new_id("out"),
-                topic=RECOGNIZE,
-                subject_id=window.subject_id,
-                payload={
-                    "message_id": message_id,
-                    "activity_ids": ids,
-                    "recipient": target_fingerprint(window),
-                },
-            )
-        )
+RECOGNIZE = notices.RECOGNIZE
+offer = notices.offer
+delivered_source = notices.delivered_source
 
 
 async def candidates_for(db, actor, window, ids, *, lock=False):
     query = (
-        _visible(actor, window)
+        notices.visible_activities(actor, window)
         .add_columns(IntentRow)
         .where(ActivityRow.id.in_(ids))
         .order_by(ActivityRow.id)

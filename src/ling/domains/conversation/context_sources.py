@@ -5,9 +5,10 @@ from __future__ import annotations
 from collections.abc import Collection
 from datetime import datetime
 
-from sqlalchemy import ColumnElement, Integer, String, case, cast, func, or_, select
+from sqlalchemy import ColumnElement, Integer, String, and_, case, cast, func, or_, select
 from sqlalchemy.orm import aliased
 
+from ling.contracts.v1 import TurnState
 from ling.infra.gist_privacy import available_batch
 from ling.infra.models import (
     ConfigRevision,
@@ -16,6 +17,8 @@ from ling.infra.models import (
     MemoryGistBatch,
     MemoryPurgeTombstone,
     Message,
+    Turn,
+    Window,
     WindowContext,
     utcnow,
 )
@@ -111,3 +114,74 @@ def context_sources_available(
         )
     invalid = select(refs.c.ref).where(~available).correlate(owner).exists()
     return owner.context_sources.is_(None) | ~invalid
+
+
+def visible_to_model(*, group_sources: Collection[str] = ()) -> ColumnElement[bool]:
+    """**能进模型上下文的消息**的 SQL 条件（唯一判据，三处共用）。
+
+    两种撤回的落点全在这里：
+
+    - 没被撤回 → 可见；
+    - 撤回但**她当时已看过**（`retracted_after_seen = true`）→ 仍可见
+      （渲染层加「（这条消息后来被撤回了）」）；
+    - 撤回且她没看过（`false`，以及迁移 0056 之前的 NULL 旧数据）→ 不可见。
+
+    为什么收成一个函数：这条判据同时被"历史取数""未读队列""摘要素材"用到，
+    三处各写一遍必然漂——而漂的后果是某一条路径把撤回的消息又捞回去，
+    而且**只在特定入口**出现，最难查。
+    """
+    return Message.recovery_record_only.is_(False) & Message.memory_hidden_at.is_(None) & context_sources_available(
+        Message, group_sources=group_sources,
+    ) & or_(
+        Message.retracted_at.is_(None),
+        Message.retracted_after_seen.is_(True),
+    )
+
+
+def _current_attempt() -> ColumnElement[bool]:
+    return select(Turn.id).where(
+        Turn.id == Message.turn_id,
+        Turn.window_id == Message.window_id,
+        Turn.attempt == Message.attempt,
+        Turn.state == TurnState.completed.value,
+    ).correlate(Message).exists()
+
+
+def delivered_reply() -> ColumnElement[bool]:
+    """Receipt for the retained message, never proof of any action described in its text.
+
+    A proactive message without a dialogue turn can still have its own receipt.
+    The existing visibility and source checks remain the caller's responsibility.
+    """
+    from ling.infra.memory_privacy import confirmed_stop
+
+    web = select(Window.id).where(
+        Window.id == Message.window_id, Window.channel == "web",
+    ).correlate(Message).exists()
+    stopped = and_(confirmed_stop(), ~web, select(Turn.id).where(
+        Turn.id == Message.turn_id, Turn.window_id == Message.window_id,
+        Turn.attempt == Message.attempt, Turn.state.in_((TurnState.stopped.value, TurnState.completed.value)),
+    ).correlate(Message).exists())
+    return and_(
+        Message.role == "actor", Message.recalled_at.is_(None), Message.retracted_at.is_(None),
+        or_(stopped, and_(Message.state == TurnState.completed.value,
+                          or_(Message.turn_id.is_(None), _current_attempt()))),
+        or_(
+            and_(web, Message.output_modality == "text"),
+            and_(Message.output_modality == "voice", Message.speech_delivery_state == "delivered"),
+            Message.delivery_confirmed_at.is_not(None),
+        ),
+    )
+
+
+def completed_actor_message(*, group_sources: Collection[str] = ()) -> ColumnElement[bool]:
+    # Use the retained final reply from the completed attempt.
+    return and_(
+        Message.role == "actor",
+        Message.state == TurnState.completed.value,
+        Message.memory_hidden_at.is_(None),
+        Message.retracted_at.is_(None),
+        Message.recalled_at.is_(None),
+        context_sources_available(Message, group_sources=group_sources),
+        _current_attempt(),
+    )

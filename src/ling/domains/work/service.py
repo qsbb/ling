@@ -1,12 +1,11 @@
 """Durable control and audience checks. All mutations serialize on the work row."""
 
-import json
 from datetime import UTC
-from hashlib import sha256
 
 from sqlalchemy import delete, select, text
 
 from ling.domains.awareness.service import AwarenessService, IsolationMode
+from ling.domains.delivery_keys import digest
 from ling.infra.memory_privacy import active_message, open_purge_exists
 from ling.infra.models import (
     GoalRow,
@@ -32,12 +31,6 @@ UNKNOWN = {"unknown", "stopping", "stop_unconfirmed"}
 
 class Conflict(ValueError):
     pass
-
-
-def digest(value) -> str:
-    return sha256(
-        json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()
-    ).hexdigest()
 
 
 def ensure(condition, message="当前状态已变化，请刷新后再试"):

@@ -5,13 +5,12 @@ from __future__ import annotations
 from sqlalchemy import select
 from sqlalchemy.dialects.postgresql import insert
 
-from ling.domains.conversation.service import delivered_reply, visible_to_model
-from ling.domains.proactive.binding import target_fingerprint
+from ling.domains.conversation.service import notices, visible_to_model
+from ling.domains.delivery_keys import target_fingerprint
 from ling.domains.work import grants, service
 from ling.infra.models import (
     IdempotencyKey,
     Message,
-    OutboxEvent,
     Turn,
     Window,
     WorkAttempt,
@@ -20,8 +19,10 @@ from ling.infra.models import (
 )
 from ling.infra.security import new_id
 
-TOPIC = "work.notice.recognize"
-SCOPE = "work.notice.origin"
+TOPIC = notices.WORK_TOPIC
+SCOPE = notices.WORK_SCOPE
+offer = notices.offer_work
+source = notices.work_source
 
 
 async def mention(db, w, incoming):
@@ -50,27 +51,6 @@ async def mention(db, w, incoming):
     )
 
 
-async def source(db, message_id, actor):
-    return (
-        await db.execute(
-            select(Message, Window)
-            .join(Window, Window.id == Message.window_id)
-            .where(
-                Message.id == message_id,
-                Message.state == "completed",
-                Message.turn_id.is_not(None),
-                Message.text != "",
-                Message.output_modality == "text",
-                Window.actor_id == actor,
-                Window.visibility.in_(("subject_private", "window_private")),
-                Window.archived.is_(False),
-                delivered_reply(),
-                visible_to_model(),
-            )
-        )
-    ).one_or_none()
-
-
 async def web_reply(db, window_id, turn_id, attempt, message_id):
     prefix = f"{turn_id}:{attempt}:"
     if not await db.scalar(
@@ -87,49 +67,6 @@ async def web_reply(db, window_id, turn_id, attempt, message_id):
         message = await db.get(Message, message_id)
         if message and message.window_id == window.id:
             await offer(db, message)
-
-
-async def offer(db, message) -> bool:
-    prefix = f"{message.turn_id}:{message.attempt}:"
-    origins = await db.execute(
-        select(IdempotencyKey.key, IdempotencyKey.result_ref)
-        .where(
-            IdempotencyKey.scope == SCOPE,
-            IdempotencyKey.key.startswith(prefix, autoescape=True),
-        )
-        .limit(9)
-    )
-    rows = origins.all()
-    # A single utterance about multiple open items is ambiguous. Never guess by similarity.
-    if len(rows) != 1:
-        return bool(rows)
-    key, original = rows[0]
-    wid, revision = key.removeprefix(prefix).split(":")
-    w = await db.get(WorkRow, wid)
-    if not w or w.window_id != message.window_id or str(w.revision) != revision:
-        return True
-    if not await source(db, message.id, w.actor_id):
-        return True
-    window = await db.get(Window, w.window_id)
-    await db.execute(
-        insert(OutboxEvent)
-        .values(
-            id="promise_" + service.digest([message.id, key])[:48],
-            topic=TOPIC,
-            subject_id=w.subject_id,
-            payload={
-                "work": wid,
-                "revision": w.revision,
-                "message": message.id,
-                "original": original,
-                "target": target_fingerprint(window),
-                "mode": w.delivery["mode"],
-                "digest": service.digest(message.text),
-            },
-        )
-        .on_conflict_do_nothing(index_elements=[OutboxEvent.id])
-    )
-    return True
 
 
 async def evidence(db, w, data):

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import hashlib
-import json
 import secrets
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -11,6 +10,7 @@ from typing import TYPE_CHECKING, Any
 
 from sqlalchemy import and_, delete, or_, select
 
+from ling.domains.delivery_keys import target_fingerprint
 from ling.domains.proactive.sources import REASON_ACTIVITY_DONE, RECONSIDER_AT_DUE
 from ling.infra.models import ProactiveDraftBinding, ProactiveOpportunity, Window, utcnow
 
@@ -36,15 +36,6 @@ class DraftClaim:
 
 def _aware(value: datetime) -> datetime:
     return value if value.tzinfo is not None else value.replace(tzinfo=UTC)
-
-
-def target_fingerprint(window: Window) -> str:
-    """Bind a draft to the original route without retaining the platform address."""
-    route = "" if window.channel == "web" else window.platform_reference
-    value = [window.id, window.actor_id, window.subject_id, window.visibility, window.channel,
-             window.origin_status, window.origin_scope, window.origin_instance_id, route]
-    raw = json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode()
-    return hashlib.sha256(raw).hexdigest()
 
 
 def snapshot_metadata(snapshot: RuntimeWindowSnapshot) -> dict[str, Any]:
