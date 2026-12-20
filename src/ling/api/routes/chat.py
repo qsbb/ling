@@ -1444,6 +1444,7 @@ async def resume_turn(
     actor_message = await conversation.session.scalar(
         select(Message)
         .where(
+            Message.window_id == turn.window_id,
             Message.turn_id == turn_id,
             Message.role == "actor",
             Message.attempt == effective_attempt,
@@ -1453,15 +1454,9 @@ async def resume_turn(
     )
     state = turn.state
     if historical:
-        # Turn is a mutable head. Earlier attempts have their own events, and
-        # older installations may have only the persisted reply to go by.
-        saved = await conversation.session.scalar(select(ActorEvent.type).where(
-            ActorEvent.causation_id == turn_id, ActorEvent.window_id == turn.window_id,
-            ActorEvent.type.in_(("turn.completed", "turn.stopped", "turn.failed")),
-            ActorEvent.payload["attempt"].as_integer() == effective_attempt,
-        ).order_by(ActorEvent.revision.desc()).limit(1))
+        saved = await conversation.saved_attempt_state(turn, attempt=effective_attempt)
         if saved:
-            state = saved.removeprefix("turn.")
+            state = saved
         elif actor_message and actor_message.state in {"completed", "failed", "stopped"}:
             state = actor_message.state
         else:

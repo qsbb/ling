@@ -54,6 +54,7 @@ from ling.domains.conversation.context_sources import (
 from ling.domains.conversation.context_sources import media_source_available
 from ling.infra.models import (
     ActorAccount,
+    ActorEvent,
     DeliveryReceiptRow,
     HandoffCapsuleRow,
     IdempotencyKey,
@@ -496,6 +497,11 @@ class TurnView:
 
 
 RETRIABLE_STATES = {TurnState.failed, TurnState.stopped}
+_RETRY_SOURCE = "turn.retry_source"
+
+
+def _retry_source_key(turn: Turn, attempt: int) -> str:
+    return json.dumps([turn.window_id, turn.id, attempt], separators=(",", ":"))
 
 
 def _as_utc(value: datetime) -> datetime:
@@ -1295,6 +1301,21 @@ class ConversationService:
         ).where(Message.turn_id == turn_id, Message.role == "actor").exists()
         return bool(await self._session.scalar(select(command | speech)))
 
+    async def saved_attempt_state(self, turn: Turn, *, attempt: int) -> str | None:
+        """Look up an immutable result without inferring it from the current head."""
+        event = await self._session.scalar(select(ActorEvent.type).where(
+            ActorEvent.causation_id == turn.id, ActorEvent.window_id == turn.window_id,
+            ActorEvent.type.in_(("turn.completed", "turn.stopped", "turn.failed")),
+            ActorEvent.payload["attempt"].as_integer() == attempt,
+        ).order_by(ActorEvent.revision.desc()).limit(1))
+        if event:
+            return event.removeprefix("turn.")
+        return await self._session.scalar(select(IdempotencyKey.result_ref).where(
+            IdempotencyKey.scope == _RETRY_SOURCE,
+            IdempotencyKey.key == _retry_source_key(turn, attempt),
+            IdempotencyKey.result_ref.in_(RETRIABLE_STATES),
+        ))
+
     async def bump_attempt(self, turn_id: str, *, expected_attempt: int | None = None) -> Turn:
         turn = await self._session.get(Turn, turn_id)
         if turn is None:
@@ -1302,11 +1323,25 @@ class ConversationService:
         # A concurrent stop, completion or retry may have won while the request
         # was preparing its input. Refresh under the same lock as finalization.
         await self._session.refresh(turn, with_for_update=True)
+        can_retry = turn.state in {*RETRIABLE_STATES, TurnState.stopping}
         if expected_attempt is not None:
-            if turn.attempt != expected_attempt or turn.state not in {*RETRIABLE_STATES, TurnState.stopping}:
+            if turn.attempt != expected_attempt or not can_retry:
                 raise LingError(ErrorCode.conflict, "轮次状态已变化，请刷新后查看", status_code=409)
             if await self.has_nonrepeatable_action(turn_id):
                 raise LingError(ErrorCode.conflict, "外部操作可能已执行，请先核对结果", status_code=409)
+        if can_retry:
+            # Recovery can settle a turn without an actor event. Preserve the
+            # locked outcome in the same transaction that replaces it. Once
+            # superseded, a stopping writer can no longer publish a reply.
+            outcome = TurnState.stopped.value if turn.state == TurnState.stopping else turn.state
+            saved = await self.saved_attempt_state(turn, attempt=turn.attempt)
+            if saved is None:
+                self._session.add(IdempotencyKey(
+                    id=new_id("idem"), scope=_RETRY_SOURCE,
+                    key=_retry_source_key(turn, turn.attempt), result_ref=outcome,
+                ))
+            elif saved != outcome:
+                raise LingError(ErrorCode.conflict, "轮次结果不一致，请刷新后查看", status_code=409)
         turn.attempt = int(turn.attempt or 1) + 1
         turn.state = TurnState.pending.value
         turn.error_code = None

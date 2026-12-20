@@ -232,8 +232,17 @@ class TurnSettlement:
         ).with_for_update())
         if row is None:
             raise LookupError("turn unavailable")
+        conversation = ConversationService(session)
         if row.attempt != target.attempt:
-            return TurnStreamEvent("turn.stopped", {"state": "stopped", "superseded": True})
+            prior = await conversation.saved_attempt_state(row, attempt=target.attempt)
+            if prior == TurnState.completed:
+                raise LookupError("superseded completion")
+            # A late cancellation ends this stream, but cannot change a
+            # failure already established by another process.
+            prior = prior or TurnState.stopped.value
+            return TurnStreamEvent(f"turn.{prior}", {
+                "state": prior, "superseded": True, "retriable": False,
+            })
 
         state = TurnState(row.state)
         if state in {TurnState.completed, TurnState.stopped, TurnState.failed}:
@@ -252,7 +261,6 @@ class TurnSettlement:
         if changed and state is not TurnState.stopping:
             # A duplicate caller must not terminate the task that owns this attempt.
             return TurnStreamEvent("turn.resumed", {"state": state.value, "replayed": True})
-        conversation = ConversationService(session)
         stopping = stopped or state is TurnState.stopping
         # Voice jobs reserve the provider call in an earlier transaction.
         # Leave billing reconciliation to recover_synthesis_jobs, but do not
