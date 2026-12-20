@@ -77,3 +77,38 @@ async def test_platform_silence_retains_only_the_read_original_once(logged_in, m
     assert len(choices.choice_calls) == int(mode != "unread") and not fake.sent
     assert {path: path.read_bytes() for path in before} == before
     assert draft.read_bytes() == content
+
+
+async def test_silent_ticket_keeps_distinct_originals_only_in_the_decision(logged_in, monkeypatch):
+    from datetime import timedelta
+
+    from ling.domains.attention import DECISION_TEXT_LIMIT
+    from ling.infra.models import utcnow
+    from ling.kernel.attention_tickets_runtime import process_due_tickets
+    from tests.integration import test_attention_tickets as tickets
+    from tests.integration.test_autonomy_choice import _Router
+    from tests.integration.test_tools_turn_wiring import _draft as draft_settings
+    from tests.integration.test_tools_turn_wiring import _publish
+
+    env = logged_in
+    fake = await tickets._setup(env)
+    await _publish(env, await draft_settings(env, {"dialogue": {"private_may_stay_silent": True}}))
+    choices = _Router(reply='{"respond":false,"reason":"只是听着","length":"brief"}')
+    monkeypatch.setattr(env.app.state, "router", choices)
+    symbols = _symbols(env)
+    texts = ["小雨伞", "小雨伞", "字" * DECISION_TEXT_LIMIT, "蓝莓汽水"]
+    for index, text in enumerate(texts, 951):
+        assert (await tickets._say(env, text, index))["decision"] == "deferred_attention"
+    async with independent_session_scope() as db:
+        assert not await db.scalar(select(OutboxEvent.id).filter_by(topic=TOPIC))
+    assert _counts(symbols, env) == {"小雨伞": 0, "蓝莓汽水": 0}
+    assert await process_due_tickets(env.app, now=utcnow() + timedelta(seconds=5)) == ["done"]
+    prompt, = [c["messages"][-1].content for c in choices.calls if c["profile"] == "life.action"]
+    assert prompt.count("小雨伞") == 2 and "字字" in prompt and "蓝莓汽水" not in prompt
+    async with independent_session_scope() as db:
+        originals = (await db.scalars(select(Message).order_by(Message.sequence))).all()
+        assert [r.text for r in originals] == texts
+        assert [r.seen_at is not None for r in originals] == [True, True, True, False]
+        jobs = list(await db.scalars(select(OutboxEvent).filter_by(topic=TOPIC)))
+        assert {j.payload["incoming_id"] for j in jobs} == {r.id for r in originals[:3]}
+    assert not fake.sent and _counts(symbols, env) == {"小雨伞": 2, "蓝莓汽水": 0}
