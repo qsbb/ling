@@ -6,7 +6,8 @@ import asyncio
 from contextlib import asynccontextmanager, nullcontext
 
 import pytest
-from sqlalchemy import select, text
+from sqlalchemy import event, select, text
+from sqlalchemy.engine import Engine
 
 from ling import worker
 from ling.infra import coordination
@@ -68,6 +69,44 @@ async def test_wait_distinguishes_overlapping_stop_read_from_idle_loans(
                     assert await poll is False
                 await extra.close()
                 await capture("after-release")
+
+
+@pytest.mark.parametrize("keep_extra", [False, True])
+async def test_wait_removes_only_invalidated_loan(logged_in, keep_extra):
+    # Hard invalidation checks the record back in with no DBAPI connection.
+    # A different idle connection is still held at the first boundary.
+    async with get_session_factory()() as extra:
+        expected = pytest.raises(AssertionError, match="after-discard") if keep_extra else nullcontext()
+        with expected:
+            async with observe_wait(logged_in) as capture:
+                async with get_session_factory()() as original:
+                    pid = await original.scalar(text("SELECT pg_backend_pid()"))
+                    if keep_extra:
+                        await extra.connection()
+                    await original.invalidate()
+                await capture("after-discard")
+                await extra.close()
+                async with session_scope() as replacement:
+                    assert await replacement.scalar(text("SELECT pg_backend_pid()")) != pid
+                await capture("after-replacement")
+
+
+async def test_wait_rejects_incomplete_sample_even_if_provider_recovers(logged_in):
+    def fail_reader(*_):
+        raise RuntimeError("reader unavailable")
+
+    with pytest.raises(AssertionError, match="missing-sample"):
+        async with observe_wait(logged_in) as capture:
+            async with session_scope() as session:
+                await session.execute(text("SELECT 1"))
+            await capture("first")
+            event.listen(Engine, "before_cursor_execute", fail_reader)
+            try:
+                with pytest.raises(RuntimeError, match="reader unavailable"):
+                    await capture("missing-sample")
+            finally:
+                event.remove(Engine, "before_cursor_execute", fail_reader)
+            await capture("last")
 
 
 async def test_embedding_backfill_releases_connection(logged_in, monkeypatch):

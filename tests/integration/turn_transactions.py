@@ -27,7 +27,10 @@ async def observe_wait(env):
     inspector = db.build_engine(env.settings, pool_size=1, max_overflow=0)
     watching = ContextVar("observing_request", default=False)
     seen: set[int] = set()
-    held: dict[int, _StopRead | None] = {}
+    # Keep the actual DBAPI loan until check-in, including during invalidation.
+    held: dict[object, tuple[int, _StopRead | None]] = {}
+    invalidating: dict[object, object] = {}
+    discarded: set[int] = set()
     polls: dict[asyncio.Task, _StopRead] = {}
     samples = []
     control = env.app.state.turn_control
@@ -42,30 +45,45 @@ async def observe_wait(env):
             return await read_stop(*args, **kwargs)
         finally:
             del polls[task]
-            poll.returned = all(owner is not poll for owner in held.values())
+            poll.returned = all(owner is not poll for _, owner in held.values())
             poll.done.set()
 
     def checkout(conn, *_):
         if watching.get():
             pid = conn.driver_connection.get_server_pid()
             seen.add(pid)
-            held[pid] = polls.get(asyncio.current_task())
+            discarded.discard(pid)
+            held[conn] = pid, polls.get(asyncio.current_task())
 
     def ran(connection, *_):
         if watching.get() and connection.engine is not inspector.sync_engine:
             # A connection already checked out before observation still counts.
-            pid = connection.connection.driver_connection.get_server_pid()
+            proxy = connection.connection
+            pid = proxy.driver_connection.get_server_pid()
             seen.add(pid)
-            held.setdefault(pid, None)
+            discarded.discard(pid)
+            held.setdefault(proxy.dbapi_connection, (pid, None))
 
-    def returned(conn, _):
-        if conn is not None:
-            held.pop(conn.driver_connection.get_server_pid(), None)
+    def invalidated(conn, record, _error):
+        # Hard invalidation sends checkin(None, record). Do not release the
+        # loan until that event, or infer a return from a missing server PID.
+        if conn in held:
+            invalidating[record] = conn
+
+    def returned(conn, record):
+        loan = held.pop(invalidating.pop(record, conn), None)
+        if conn is None and loan is not None:
+            discarded.add(loan[0])
 
     async def capture(phase):
         # Freeze ownership at the boundary. A subsequent check-in, a reused
         # PID, or an idle PostgreSQL sample cannot clear a request loan.
-        snapshot = held.copy()
+        snapshot = list(held.values())
+        all_discarded = bool(seen) and seen <= discarded
+        # A provider can recover from an exception raised by the observer.
+        # Leave the unfinished phase visible to the final assertion.
+        slot = len(samples)
+        samples.append((phase, None, [], False))
         pause = watching.set(False)
         try:
             async with inspector.connect() as reader:
@@ -77,7 +95,7 @@ async def observe_wait(env):
             watching.reset(pause)
 
         active, returned_polls = [], []
-        for pid, poll in snapshot.items():
+        for pid, poll in snapshot:
             if poll is not None:
                 # The provider remains blocked. A poll must finish without
                 # needing it to resume and must return the original checkout.
@@ -94,10 +112,11 @@ async def observe_wait(env):
                     continue
             active.append(pid)
         print("turn_wait", phase, "held", active, "checked-in polls", returned_polls, "pg", rows)
-        samples.append((phase, active, rows))
+        samples[slot] = (phase, active, rows, all_discarded)
 
     event.listen(Engine, "checkout", checkout)
     event.listen(Engine, "before_cursor_execute", ran)
+    event.listen(Engine, "invalidate", invalidated)
     event.listen(Engine, "checkin", returned)
     token = watching.set(True)
     try:
@@ -107,10 +126,13 @@ async def observe_wait(env):
         watching.reset(token)
         event.remove(Engine, "checkout", checkout)
         event.remove(Engine, "before_cursor_execute", ran)
+        event.remove(Engine, "invalidate", invalidated)
         event.remove(Engine, "checkin", returned)
         await inspector.dispose()
     assert len(samples) >= 2
-    for phase, active, rows in samples:
-        assert rows and set(active) <= {pid for pid, _, _ in rows}, phase
+    for phase, active, rows, all_discarded in samples:
+        assert active is not None, phase
+        assert rows or all_discarded, phase
+        assert set(active) <= {pid for pid, _, _ in rows}, phase
         assert not any(open_tx for pid, _, open_tx in rows if pid in active), samples
         assert not active, samples
