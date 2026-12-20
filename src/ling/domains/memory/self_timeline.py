@@ -225,6 +225,21 @@ class SelfTimelineService:
         eligible = await fact_eligible_experiences(self._session, rows, limit=limit)
         return [self._view(r) for r in eligible]
 
+    def _current_rows(
+        self, model: type[SelfExperienceRow] | type[ActivityRow] | type[Window],
+    ) -> ColumnElement[bool]:
+        # Refresh only the requested actor's candidates. Normal autoflush keeps
+        # pending edits in this transaction. If the caller explicitly suppressed
+        # it, omit their edits instead of replacing them with older stored text.
+        owned = model.actor_id == self._actor_id
+        if self._session.autoflush:
+            return owned
+        pending = {
+            row.id for row in (*self._session.dirty, *self._session.deleted)
+            if isinstance(row, model)
+        }
+        return and_(owned, model.id.not_in(pending)) if pending else owned
+
     async def library_records(
         self, *, allow_actor_private: bool, since: datetime | None = None,
         experience_id: str | None = None, experience_ids: frozenset[str] | None = None,
@@ -251,7 +266,7 @@ class SelfTimelineService:
                 verified_task,
             ))
         experience_filter = [
-            SelfExperienceRow.actor_id == self._actor_id,
+            self._current_rows(SelfExperienceRow),
             SelfExperienceRow.archived_at.is_(None),
             SelfExperienceRow.visibility.in_(allowed),
         ]
@@ -264,7 +279,7 @@ class SelfTimelineService:
                 return []
             experience_filter.append(SelfExperienceRow.id.in_(experience_ids))
         activity_filter = [
-            ActivityRow.actor_id == self._actor_id,
+            self._current_rows(ActivityRow),
             visible_activity,
             or_(ActivityRow.origin != "tool_receipt", receipt_id.is_(None), verified_task),
         ]
@@ -275,6 +290,7 @@ class SelfTimelineService:
                 .join(ActivityRow, SelfExperienceRow.dedupe_key == func.concat("activity:", ActivityRow.id))
                 .where(*experience_filter, *activity_filter)
                 .order_by(*order_by)
+                .execution_options(populate_existing=True)
             )
             rows = (await self._session.execute(query)).all()
             return await self._verify_library_rows([(experience, activity) for experience, activity in rows])
@@ -286,7 +302,7 @@ class SelfTimelineService:
         accepted: list[tuple[SelfExperienceRow, ActivityRow]] = []
         experience_query = select(SelfExperienceRow).where(
             *experience_filter, SelfExperienceRow.dedupe_key.like("activity:%"),
-        ).order_by(*order_by)
+        ).order_by(*order_by).execution_options(populate_existing=True)
         page_query = experience_query
         while True:
             page = list(await self._session.scalars(page_query.limit(batch_size)))
@@ -295,6 +311,7 @@ class SelfTimelineService:
             ids = {row.dedupe_key.removeprefix("activity:") for row in page}
             activities = {activity.id: activity for activity in await self._session.scalars(
                 select(ActivityRow).where(ActivityRow.id.in_(ids), *activity_filter)
+                .execution_options(populate_existing=True)
             )}
             accepted.extend(await self._verify_library_rows([
                 (row, activity) for row in page
@@ -348,18 +365,22 @@ class SelfTimelineService:
     async def conversation_records(self, window_id: str, subject_id: str, *, since: datetime, limit: int = 3):
         """Exact originating DM only. Other DMs, even another DM of the owner, are not interchangeable."""
         from ling.infra.models import IntentRow
-        window = await self._session.get(Window, window_id)
+        window = await self._session.scalar(
+            select(Window).where(Window.id == window_id, self._current_rows(Window))
+            .execution_options(populate_existing=True)
+        )
         if not window or window.actor_id != self._actor_id or window.archived or window.subject_id != subject_id or window.visibility != "subject_private":
             return []
         stmt = (select(SelfExperienceRow, ActivityRow)
                 .join(ActivityRow, SelfExperienceRow.dedupe_key == func.concat("activity:", ActivityRow.id))
                 .join(IntentRow, IntentRow.id == ActivityRow.intent_id)
-                .where(SelfExperienceRow.actor_id == self._actor_id, SelfExperienceRow.archived_at.is_(None),
-                       SelfExperienceRow.occurred_at >= since, ActivityRow.actor_id == self._actor_id,
+                .where(self._current_rows(SelfExperienceRow), SelfExperienceRow.archived_at.is_(None),
+                       SelfExperienceRow.occurred_at >= since, self._current_rows(ActivityRow),
                        IntentRow.actor_id == self._actor_id, IntentRow.window_id == window_id,
                        IntentRow.subject_id == subject_id, IntentRow.visibility.in_(("subject_private", "window_private")),
                        ActivityRow.visibility.in_(("subject_private", "window_private")))
-                .order_by(SelfExperienceRow.occurred_at.desc(), SelfExperienceRow.id.desc()))
+                .order_by(SelfExperienceRow.occurred_at.desc(), SelfExperienceRow.id.desc())
+                .execution_options(populate_existing=True))
         results = []
         for exp, act in await self._session.execute(stmt):
             if (activity_ids_of_experience(exp) == [act.id] and is_fact_eligible(act) and is_fact_eligible(exp)
@@ -375,11 +396,11 @@ class SelfTimelineService:
         """The simulation ledger is the simulated activity itself, never a real-world memory."""
         visible = ("public", "actor_private") if allow_actor_private else ("public",)
         rows = await self._session.scalars(select(ActivityRow).where(
-            ActivityRow.actor_id == self._actor_id, ActivityRow.state == "completed",
+            self._current_rows(ActivityRow), ActivityRow.state == "completed",
             ActivityRow.origin == "simulated", ActivityRow.simulation_observed_at.is_not(None),
             ActivityRow.completion_evidence.startswith("kind=simulated_outcome;"),
             ActivityRow.ended_at >= since, ActivityRow.visibility.in_(visible),
-        ).order_by(ActivityRow.ended_at.desc()))
+        ).order_by(ActivityRow.ended_at.desc()).execution_options(populate_existing=True))
         accepted = []
         for row in rows:
             if await unbound(self._session, row) and await source_current(self._session, row):
