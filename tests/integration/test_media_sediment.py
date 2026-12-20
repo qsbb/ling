@@ -24,10 +24,11 @@ from datetime import UTC, datetime, timedelta
 import pytest
 from sqlalchemy import select
 
-from ling.domains.media.sediment import SEDIMENT_SLOT, sediment_expired_evidence
+from ling.domains.media.service import SEDIMENT_SLOT
 from ling.infra.db import session_scope
 from ling.infra.models import MediaEvidenceRow, MemoryRow
 from ling.infra.security import new_id
+from ling.kernel.media_sediment import sediment_expired_evidence
 from tests.integration.conftest import TestEnv, logged_in, web_env  # noqa: F401 - fixtures
 
 pytestmark = pytest.mark.asyncio

@@ -5949,7 +5949,7 @@ async def handle_memory_archive(payload: dict) -> None:
         # 只能答不知道。
         sediment = None
         try:
-            from ling.domains.media.sediment import sediment_expired_evidence
+            from ling.kernel.media_sediment import sediment_expired_evidence
 
             sediment = await sediment_expired_evidence(
                 session, actor_id=settings.actor_id

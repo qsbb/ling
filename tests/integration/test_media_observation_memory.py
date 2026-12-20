@@ -9,10 +9,10 @@ from ling import worker
 from ling.domains.audience import visibility_set
 from ling.domains.consent.service import ConsentService
 from ling.domains.media.jobs import video_digest
-from ling.domains.media.sediment import sediment_expired_evidence
 from ling.domains.memory.service import MemoryService
 from ling.infra.db import session_scope
 from ling.infra.models import MediaEvidenceRow, MediaReadJob, MemoryRow, Message, utcnow
+from ling.kernel.media_sediment import sediment_expired_evidence
 from ling.settings.service import published_memory_policy
 from tests.integration.test_audience_snapshot import _snapshot, _window
 from tests.integration.test_media_sediment import _add_evidence, _sedimented
@@ -202,7 +202,8 @@ async def test_video_description_preserves_observed_extent(logged_in, status):
 async def test_memory_acceptance_requires_a_source_and_non_inferred_observation(logged_in):
     from dataclasses import replace
 
-    from ling.domains.media.sediment import accept_media_observation, expiring_observations
+    from ling.domains.media.sediment import expiring_observations
+    from ling.domains.memory.media import accept_media_observation
 
     e = logged_in
     now = utcnow()
