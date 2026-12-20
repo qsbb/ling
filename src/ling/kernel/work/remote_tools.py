@@ -11,13 +11,12 @@ from ling.capabilities.mcp_client import (
     MCP_SERVERS_FILENAME,
     McpHttpClient,
     McpServerStore,
-    check_tool_execution_policy,
 )
 from ling.capabilities.tool_plugins import ToolPlugin, load_tool_plugins, register_tool_plugin
 from ling.capabilities.tools import ToolOutcome, ToolRegistry
 from ling.domains.work.service import UNKNOWN, attempts, digest, ensure, policy
 from ling.infra.models import Window, utcnow
-from ling.kernel import mcp_tools
+from ling.kernel import mcp_execution
 from ling.kernel.work import external
 
 
@@ -65,7 +64,7 @@ def configured(settings, enabled, scope):
     if "mcp" in enabled:
         store = McpServerStore(settings.data_dir / MCP_SERVERS_FILENAME)
         try:
-            for server, grant, schema, name in mcp_tools.catalogue(store):
+            for server, grant, schema, name in mcp_execution.catalogue(store):
                 dest = destination(server.endpoint)
                 if grant.input_schema is None or not dest:
                     continue
@@ -73,7 +72,7 @@ def configured(settings, enabled, scope):
                     "server": server.id,
                     "channel": scope["channel"],
                     "name": grant.name,
-                    "fingerprint": mcp_tools.grant_fingerprint(server, grant),
+                    "fingerprint": mcp_execution.grant_fingerprint(server, grant),
                 }
                 yield Offer(
                     {
@@ -116,7 +115,7 @@ async def offers(db, w, settings):
 
 def from_request(w, args, schema):
     return len(json.dumps(args)) <= 4096 and any(
-        text and mcp_tools.from_source(args, text, schema)
+        text and mcp_execution.from_source(args, text, schema)
         for text in (
             w.objective,
             w.requirements,
@@ -170,12 +169,25 @@ async def binding(db, w, a, settings):
 
 
 async def execute(settings, call, offer, mark):
-    """Recheck all grants after discovery, then commit the dispatch marker before sending arguments."""
+    """Only the work transaction can approve the exact attempt and commit its send marker."""
     p = call.package
-    sent = False
-    try:
-        async with asyncio.timeout(18):
-            if offer.plugin:
+    if offer.server:
+        async def authorize(_schema: dict) -> bool:
+            # mark() rebinds the offer, material, revision and work permit.
+            return await mark()
+
+        exchange = mcp_execution.McpExchange()
+        await exchange.run(
+            settings, offer.server, p["args"], client=McpHttpClient(), confirmed=True,
+            timeout=18, authorize=authorize,
+        )
+        if exchange.state != "succeeded":
+            return exchange.state, None
+        output, truncated = exchange.text, exchange.truncated
+    else:
+        sent = False
+        try:
+            async with asyncio.timeout(18):
                 registry = ToolRegistry()
                 register_tool_plugin(
                     registry,
@@ -192,43 +204,14 @@ async def execute(settings, call, offer, mark):
                 )
                 if result.outcome != ToolOutcome.succeeded:
                     return "unknown", None
-                output = result.output
                 limit = registry.spec(p["tool"]).model_result_chars
-            else:
-                server, grant, headers = mcp_tools.current_grant(settings, offer.server)
-                client = McpHttpClient()
-                listing, session = await client.open_session(
-                    server.endpoint, headers=headers, timeout=5
-                )
-                try:
-                    mcp_tools.validate_session(listing, grant, p["args"])
-                except mcp_tools.Unavailable:
-                    return "denied", None
-                _, current, live_headers = mcp_tools.current_grant(settings, offer.server)
-                if (
-                    live_headers != headers
-                    or not check_tool_execution_policy(
-                        current, channel=offer.server["channel"], confirmed=True
-                    ).allowed
-                    or not await mark()
-                ):
-                    return "denied", None
-                if session:
-                    headers["Mcp-Session-Id"] = session
-                sent = True
-                reply = await client.call_tool(
-                    server.endpoint, grant.name, p["args"], headers=headers, timeout=8
-                )
-                if reply.is_error:
-                    return "failed", None
-                output = reply.text
-                limit = 1600
-        return "succeeded", {
-            "data": output[:limit],
-            "truncated": len(output) > limit,
-            "untrusted": True,
-            "observed_at": utcnow().isoformat(),
-        }
-    except Exception:
-        # An interrupted exchange after dispatch cannot prove non-execution.
-        return ("unknown" if sent else "failed"), None
+                output, truncated = result.output[:limit], len(result.output) > limit
+        except Exception:
+            # An interrupted exchange after dispatch cannot prove non-execution.
+            return ("unknown" if sent else "failed"), None
+    return "succeeded", {
+        "data": output,
+        "truncated": truncated,
+        "untrusted": True,
+        "observed_at": utcnow().isoformat(),
+    }

@@ -118,6 +118,19 @@ async def _setup(env, endpoint, monkeypatch, case):
         schema["examples"] = [{"keyword": "显示器", "extra": [True]}]
     elif case == "order":
         schema = dict(reversed(schema.items()))
+    if case == "after_check":
+        original = mcp_tools._check
+
+        async def revoke_after_read(*args, **kwargs):
+            permission = await original(*args, **kwargs)
+            if events and events[-1] == "tools/list":
+                disabled = await env.client.patch(
+                    "/v1/mcp/servers/" + server["id"], json={"enabled": False},
+                )
+                assert disabled.is_success
+            return permission
+
+        monkeypatch.setattr(mcp_tools, "_check", revoke_after_read)
     if case == "sealed":
         assert (await env.client.put("/v1/isolation", json={"mode": "sealed"})).is_success
     endpoint.script = [({"content": "好的。"}, "stop")]
@@ -228,6 +241,7 @@ async def test_reviewed_action_has_one_claim(logged_in, endpoint, monkeypatch, c
 @pytest.mark.parametrize(("case", "outcome", "listing_pages"), [
     ("later", "succeeded", 2), ("truncated", "failed", 2), ("unsupported", "failed", 0),
     ("missing", "denied", 1), ("revoked_late", "denied", 2),
+    ("after_check", "denied", 1),
     ("closed", "denied", 1), ("closed_implicit", "denied", 1),
     ("sibling", "succeeded", 2), ("bad_sibling", "failed", 2),
     ("boolean", "denied", 1), ("order", "succeeded", 1),
@@ -242,7 +256,7 @@ async def test_dispatch_depends_on_current_complete_catalogue(
     if case in ("later", "order", "sibling"):
         expected.append("tools/call")
     assert events == expected
-    if case == "revoked_late":
+    if case in ("revoked_late", "after_check"):
         record, = (await logged_in.client.get("/v1/mcp/servers")).json()["servers"]
         assert record["id"] == server["id"] and record["enabled"] is False
     reply, = [

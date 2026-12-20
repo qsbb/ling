@@ -10,7 +10,7 @@ import pytest
 from ling.capabilities.mcp_client import MCP_PROTOCOL_VERSION
 from ling.capabilities.tool_plugins import MANIFEST_NAME
 from ling.infra.models import utcnow
-from ling.kernel.work import calls
+from ling.kernel.work import calls, remote_tools
 from tests.integration.test_tool_activity import _change, _window
 from tests.integration.test_work import Model, advance, command, configure, get, post
 from tests.integration.test_work_branches import decide
@@ -48,13 +48,30 @@ async def peer():
                 service.sessions.append(fields.get("mcp-session-id"))
             if method == "initialize":
                 result = {"protocolVersion": MCP_PROTOCOL_VERSION, "serverInfo": {"name": "local", "version": "1.0"}}
+                if service.mode == "unsupported":
+                    result["protocolVersion"] = "2099-01-01"
             elif method == "notifications/initialized":
                 result = {}
             elif method == "tools/list":
                 if service.mode == "wait_list":
                     service.received.set()
                     await asyncio.wait_for(service.hold.wait(), 5)
-                result = {"tools": [{"name": "station", "inputSchema": service.schema}]}
+                station = {"name": "station", "inputSchema": service.schema}
+                sibling = {"name": "map", "inputSchema": {"type": "object"}}
+                result = {"tools": [station]}
+                if service.mode == "missing":
+                    result = {"tools": [sibling]}
+                if service.mode in {"second_page", "bad_other"}:
+                    if body["params"] == {}:
+                        first = station if service.mode == "bad_other" else sibling
+                        result = {"tools": [first], "nextCursor": "next:2/+"}
+                    else:
+                        assert body["params"] == {"cursor": "next:2/+"}
+                        if service.mode == "bad_other":
+                            sibling["inputSchema"]["required"] = "subject"
+                            result = {"tools": [sibling]}
+                        else:
+                            result = {"tools": [station]}
             else:
                 service.accepted.append(body if method == "plugin" else body["params"])
                 service.received.set()
@@ -394,3 +411,46 @@ async def test_approved_work_rechecks_the_original_schema(logged_in, peer, chang
     )
     assert peer.accepted == ([{"name": "station", "arguments": args}] if sent else [])
     assert attempt["state"] == ("succeeded" if sent else "denied")
+
+
+@pytest.mark.parametrize(("mode", "status", "pages", "sent"), [
+    ("unsupported", "failed", 0, False), ("missing", "denied", 1, False),
+    ("bad_other", "failed", 2, False), ("second_page", "succeeded", 2, True),
+    ("error", "failed", 1, True), ("lost", "unknown", 1, True),
+    ("after_check", "discarded", 1, False),
+])
+async def test_mcp_work_observes_the_final_permission_and_protocol(
+    logged_in, peer, monkeypatch, mode, status, pages, sent,
+):
+    wid, _, _, args, aid = await propose(logged_in, peer, "mcp")
+    await command(logged_in, wid, "approve_tool", target=aid)
+    peer.mode = mode
+    checked = []
+    real = remote_tools.execute
+
+    async def observe(settings, call, offer, mark):
+        async def authorized():
+            result = await mark()
+            checked.append(result)
+            if mode == "after_check":
+                response = await logged_in.client.patch(
+                    "/v1/mcp/servers/" + offer.server["server"], json={"enabled": False},
+                )
+                assert response.is_success
+            return result
+
+        return await real(settings, call, offer, authorized)
+
+    monkeypatch.setattr(remote_tools, "execute", observe)
+    assert await calls.dispatch(logged_in.settings)
+    item = await get(logged_in, wid)
+    attempt, = [a for a in item["attempts"] if a["id"] == aid]
+    expected = ["initialize"]
+    if pages:
+        expected += ["notifications/initialized"] + ["tools/list"] * pages
+    assert checked == ([True] if sent or mode == "after_check" else [])
+    assert peer.methods == expected + (["tools/call"] if sent else [])
+    assert peer.sessions == [None] + ["station-test"] * (len(peer.methods) - 1)
+    assert peer.accepted == ([{"name": "station", "arguments": args}] if sent else [])
+    assert attempt["state"] == status
+    assert "synthetic-auth-marker" not in str(item)

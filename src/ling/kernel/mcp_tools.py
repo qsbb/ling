@@ -2,35 +2,38 @@
 
 from __future__ import annotations
 
-import asyncio
-import hashlib
 import json
-import re
 import time
 from datetime import timedelta
-from typing import Any
 
-from jsonschema import Draft202012Validator, SchemaError
+from jsonschema import Draft202012Validator
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 
 from ling.capabilities.mcp_client import (
     MCP_SERVERS_FILENAME,
     McpHttpClient,
-    McpServerRecord,
     McpServerStore,
-    McpToolGrant,
     check_tool_execution_policy,
-    matches_input_schema,
 )
 from ling.capabilities.tools import ToolHandler, ToolRisk, ToolSpec
 from ling.config import Settings
 from ling.infra.db import session_scope
 from ling.infra.models import Message, Operation, Turn, User, Window, utcnow
 from ling.infra.security import SecretBox
+from ling.kernel.mcp_execution import (
+    McpExchange,
+    Unavailable,
+    catalogue,
+    current_grant,
+    from_source,
+    grant_fingerprint,
+)
+from ling.kernel.mcp_execution import digest as _digest
+from ling.kernel.mcp_execution import restricted_schema as _schema
+from ling.kernel.mcp_execution import validate_session as validate_session
 from ling.kernel.tool_scope import external_allowed
 from ling.kernel.tool_view import EMERGENCY_STOP_FILENAME, EmergencyStopRegistry
-from ling.models.http_evidence import transport_code
 from ling.ops.diagnostics import record
 
 KIND = "mcp.call"
@@ -38,81 +41,13 @@ WAIT = "awaiting_confirmation"
 TTL = timedelta(minutes=10)
 
 
-class Unavailable(ValueError):
-    pass
-
-
-def _digest(value) -> str:
-    return hashlib.sha256(json.dumps(value, sort_keys=True, allow_nan=False).encode()).hexdigest()
-
-
 def _binding(window: Window) -> str:
     return _digest([window.actor_id, window.subject_id, window.channel, window.visibility, window.trusted_instance_key,
                     window.platform_account_ref, window.connector_window_ref])
 
 
-def grant_fingerprint(server: McpServerRecord, grant: McpToolGrant) -> str:
-    return _digest([server.id, server.endpoint, server.generation, server.auth_header_name, grant.model_dump()])
-
-
-def _schema(schema: dict) -> dict:
-    # Do not let a remote schema trigger reference resolution or inject arbitrary regexes.
-    def check(value: Any, depth: int = 0) -> None:
-        if depth > 10:
-            raise Unavailable()
-        if isinstance(value, dict):
-            for key, child in value.items():
-                if key in {"$ref", "$dynamicRef", "$recursiveRef", "pattern", "patternProperties"}:
-                    raise Unavailable()
-                check(child, depth + 1)
-        elif isinstance(value, list):
-            for child in value:
-                check(child, depth + 1)
-
-    if len(json.dumps(schema)) > 12000 or schema.get("type", "object") != "object":
-        raise Unavailable()
-    check(schema)
-    result = {"type": "object", "properties": {}, **schema, "additionalProperties": False}
-    try:
-        Draft202012Validator.check_schema(result)
-    except SchemaError as exc:
-        raise Unavailable() from exc
-    return result
-
-
-def from_source(value: Any, text: str, schema: Any) -> bool:
-    """A plugin may receive selected parameters from this message, never inferred history."""
-    rule = schema if isinstance(schema, dict) else {}
-    if isinstance(value, dict):
-        # Schema field names are fixed. A dynamic key (e.g. a tag) is itself user data.
-        fields = rule.get("properties", {})
-        return all(
-            (key in fields or key in text)
-            and from_source(item, text, fields.get(key, rule.get("additionalProperties")))
-            for key, item in value.items()
-        )
-    if isinstance(value, list):
-        prefix = rule.get("prefixItems", [])
-        return all(from_source(item, text, prefix[i] if i < len(prefix) else rule.get("items"))
-                   for i, item in enumerate(value))
-    if isinstance(value, bool) or value is None:
-        return True
-    return str(value) in text
-
-
 def _reply(state: str, data: str = "") -> str:
     return json.dumps({"status": state, "data": data}, ensure_ascii=False)
-
-
-def current_grant(settings: Settings, p: dict) -> tuple[McpServerRecord, McpToolGrant, dict]:
-    store = McpServerStore(settings.data_dir / MCP_SERVERS_FILENAME)
-    server = store.get_server(p["server"])
-    if not server or not server.enabled:
-        raise Unavailable()
-    grants = [grant for grant in server.tools if grant.name == p["name"]]
-    if len(grants) != 1 or not grants[0].enabled or grant_fingerprint(server, grants[0]) != p["fingerprint"]:
-        raise Unavailable()
-    return server, grants[0], store.get_auth_headers(server.id)
 
 
 async def _check(db, settings: Settings, p: dict, subject: str, *, review: bool = False):
@@ -139,34 +74,6 @@ async def _check(db, settings: Settings, p: dict, subject: str, *, review: bool 
     if not p.get("permit") or stops.permit(window.id) != p["permit"]:
         raise Unavailable()
     return current_grant(settings, p)
-
-
-def catalogue(store: McpServerStore):
-    """Yield only enabled grants with a unique name and locally usable schema."""
-    for server in store.list_servers():
-        if not server.enabled:
-            continue
-        for grant in server.tools:
-            if not grant.enabled or sum(t.name == grant.name for t in server.tools) != 1:
-                continue
-            try:
-                schema = _schema(grant.input_schema or {}) if grant.input_schema is not None else {"type": "object"}
-            except (ValueError, RecursionError, TypeError):
-                continue
-            slug = re.sub("[^A-Za-z0-9_-]", "_", grant.name)[:32]
-            tool_id = f"mcp_{slug}_{_digest([server.id, grant.name])[:16]}"
-            yield server, grant, schema, tool_id
-
-
-def validate_session(listing, grant: McpToolGrant, args: dict):
-    """Use the same live schema check for immediate and durable calls."""
-    actual = [t for t in listing.tools if t.name == grant.name]
-    if len(actual) != 1 or not matches_input_schema(grant.input_schema, actual[0].input_schema):
-        raise Unavailable()
-    schema = _schema(actual[0].input_schema)
-    if not Draft202012Validator(schema).is_valid(args):
-        raise Unavailable()
-    return schema
 
 
 def project(settings: Settings, window: Window, turn_id: str, text: str,
@@ -241,65 +148,36 @@ async def _propose(settings: Settings, p: dict, subject: str, args: dict, text: 
 
 
 async def _dispatch(settings, op_id, p, subject, args, *, confirmed: bool) -> str:
-    state = "failed"
-    text = ""
-    sent = False
-    stage = "recheck"
-    code = ""
+    async def check_turn():
+        async with session_scope() as db:
+            return await _check(db, settings, p, subject, review=confirmed)
+
+    async def authorize(schema: dict) -> bool:
+        async with session_scope() as db:
+            await _check(db, settings, p, subject, review=confirmed)
+            # Includes legacy unbound grants and approvals after a delay.
+            inputs = await db.scalars(select(Message.text).where(
+                Message.turn_id == p["turn"], Message.window_id == p["source"], Message.role == "user",
+            ))
+            return any(from_source(args, original, schema) for original in inputs)
+
+    exchange = McpExchange()
     started = time.monotonic()
-    record("tool", "mcp", "started", owner_only=True, operation_id=op_id, stage=stage)
+    record("tool", "mcp", "started", owner_only=True, operation_id=op_id, stage=exchange.stage)
     try:
-        async with asyncio.timeout(14):
-            async with session_scope() as db:
-                server, grant, headers = await _check(db, settings, p, subject, review=confirmed)
-            client = McpHttpClient()
-            stage = "handshake"
-            listing, session_id = await client.open_session(server.endpoint, headers=headers, timeout=5)
-            stage = "validate"
-            schema = validate_session(listing, grant, args)
-            stage = "recheck"
-            async with session_scope() as db:
-                _, current, live_headers = await _check(db, settings, p, subject, review=confirmed)
-                # Also covers old grants without a saved schema and confirmations after a delay.
-                inputs = await db.scalars(select(Message.text).where(
-                    Message.turn_id == p["turn"], Message.window_id == p["source"], Message.role == "user",
-                ))
-                if not any(from_source(args, original, schema) for original in inputs):
-                    raise Unavailable()
-                if live_headers != headers or not check_tool_execution_policy(
-                    current, channel=p["channel"], confirmed=confirmed,
-                ).allowed:
-                    raise Unavailable()
-            if session_id:
-                headers["Mcp-Session-Id"] = session_id
-            stage = "dispatch"
-            record("tool", "mcp", "started", stage=stage, owner_only=True,
-                   operation_id=op_id, timeout_ms=8000)
-            sent = True
-            result = await client.call_tool(server.endpoint, grant.name, args, headers=headers, timeout=8)
-            stage = "receipt"
-            state = "failed" if result.is_error else "succeeded"
-            code = "tool_error" if result.is_error else ""
-            if not result.is_error:
-                text = result.text[:1600]
-    except Unavailable:
-        state = "denied"
-        code = "recheck"
-    except (Exception, asyncio.CancelledError) as exc:
-        state = "unknown" if sent else "failed"
-        code = transport_code(exc.__cause__ or exc)
-        if isinstance(exc, asyncio.CancelledError):
-            code = "cancelled"
-            raise
+        await exchange.run(
+            settings, p, args, client=McpHttpClient(), confirmed=confirmed, timeout=14,
+            before_connect=check_turn, authorize=authorize, operation_id=op_id,
+        )
     finally:
-        record("tool", "mcp", state, owner_only=True, operation_id=op_id, stage=stage, code=code,
-               duration_ms=int((time.monotonic() - started) * 1000),
-               executed=True if stage == "receipt" else None if sent else False)
+        record("tool", "mcp", exchange.state, owner_only=True, operation_id=op_id,
+               stage=exchange.stage, code=exchange.code, duration_ms=int((time.monotonic() - started) * 1000),
+               executed=True if exchange.stage == "receipt" else None if exchange.sent else False)
         async with session_scope() as db:
             op = await db.get(Operation, op_id, with_for_update=True)
             if op and op.state == "dispatching":
-                op.state = state
-    return _reply(state, text)
+                op.state = exchange.state
+    return _reply(exchange.state, exchange.text)
 
 
 def status(op: Operation) -> str:

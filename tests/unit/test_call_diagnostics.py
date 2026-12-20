@@ -152,10 +152,10 @@ async def test_mcp_timeout_before_or_after_dispatch(monkeypatch, caplog, handsha
     from contextlib import asynccontextmanager
 
     from ling.capabilities.mcp_client import McpClientError
-    from ling.kernel import mcp_tools
+    from ling.kernel import mcp_execution, mcp_tools
 
     caplog.set_level(logging.INFO, logger="ling.diagnostics")
-    grant = SimpleNamespace(name="lookup", input_schema={})
+    grant = SimpleNamespace(name="lookup", input_schema={}, enabled=True, requires_confirmation=False)
     server = SimpleNamespace(endpoint="https://unit.invalid/" + PRIVATE)
     operation = SimpleNamespace(state="dispatching")
     op_id = "mcp_" + new_ref()
@@ -174,7 +174,7 @@ async def test_mcp_timeout_before_or_after_dispatch(monkeypatch, caplog, handsha
     monkeypatch.setattr(mcp_tools, "session_scope", db)
     monkeypatch.setattr(mcp_tools, "McpHttpClient", lambda: client)
     monkeypatch.setattr(mcp_tools, "_check", AsyncMock(return_value=(server, grant, {})))
-    monkeypatch.setattr(mcp_tools, "check_tool_execution_policy", lambda *a, **kw: SimpleNamespace(allowed=True))
+    monkeypatch.setattr(mcp_execution, "current_grant", lambda *a: (server, grant, {}))
     await mcp_tools._dispatch(None, op_id, {"turn": "t", "source": "w", "channel": "web"},
                               "s", {}, confirmed=True)
     failure = events(caplog)[-1]
