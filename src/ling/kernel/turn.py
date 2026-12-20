@@ -182,6 +182,7 @@ from ling.ports.model import (
     kind_may_have_native_tools,
     profile_supports_native_tools,
 )
+from ling.ports.tool_ids import DEFAULT_TOOL_ALLOWLIST
 
 if TYPE_CHECKING:
     from ling.capabilities.tag_specs import TurnEnvironment
@@ -899,13 +900,7 @@ class TurnCoordinator:
         tool_calls_enabled: bool | None = None,
         tool_registry: ToolRegistry | None = None,
         # 知识查询还需按本轮受众注册。自主撤回在独立的行为请求中选择。
-        tool_allowlist: frozenset[str] = frozenset(
-            {
-                CLOCK_NOW_TOOL_ID, KNOWLEDGE_SEARCH_TOOL_ID, MEDIA_WATCH_VIDEO_TOOL_ID,
-                MEMORY_CURRENT_FACT_TOOL_ID, MEMORY_SOURCE_TOOL_ID, WEB_SEARCH_TOOL_ID,
-                MEMORY_EXPERIENCE_TOOL_ID, MEMORY_SHARED_ARRANGEMENT_TOOL_ID,
-            }
-        ),
+        tool_allowlist: frozenset[str] = DEFAULT_TOOL_ALLOWLIST,
         settings: Settings | None = None,
         capability_resolver: Callable | None = None,
         emergency_stop_registry: EmergencyStopRegistry | None = None,

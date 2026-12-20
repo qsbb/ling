@@ -60,14 +60,8 @@ from ling.ports.model import (
     Usage,
     media_request_error,
 )
-from ling.ports.tool_ids import (
-    CLOCK_NOW_TOOL_ID,
-    KNOWLEDGE_SEARCH_TOOL_ID,
-    MEDIA_WATCH_VIDEO_TOOL_ID,
-    MEMORY_EXPERIENCE_TOOL_ID,
-    MEMORY_SHARED_ARRANGEMENT_TOOL_ID,
-    WEB_SEARCH_TOOL_ID,
-)
+from ling.ports.tool_ids import TOOL_IDS_BY_WIRE_NAME as _TOOL_IDS_BY_WIRE_NAME
+from ling.ports.tool_ids import TOOL_WIRE_NAMES as _TOOL_WIRE_NAMES
 
 
 def _raise_known_api_error(error: object) -> None:
@@ -79,18 +73,6 @@ def _raise_known_api_error(error: object) -> None:
         raise ModelNotFoundError()
     if code in ("invalid_api_key", "invalid_authentication", "permission_denied"):
         raise ModelError(ModelErrorKind.auth, "供应商鉴权失败", retriable=False)
-
-
-# Chat Completions 的函数名不接受点号。领域工具 ID 仍用于权限与审计。
-_TOOL_WIRE_NAMES = {
-    CLOCK_NOW_TOOL_ID: "clock_now",
-    KNOWLEDGE_SEARCH_TOOL_ID: "knowledge_search",
-    MEDIA_WATCH_VIDEO_TOOL_ID: "media_watch_video",
-    WEB_SEARCH_TOOL_ID: "web_search",
-    MEMORY_EXPERIENCE_TOOL_ID: "memory_experience",
-    MEMORY_SHARED_ARRANGEMENT_TOOL_ID: "memory_shared_arrangement",
-}
-_TOOL_IDS_BY_WIRE_NAME = {name: tool_id for tool_id, name in _TOOL_WIRE_NAMES.items()}
 
 
 class OpenAICompatibleProvider(ModelUsageTracker):
