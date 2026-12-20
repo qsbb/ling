@@ -22,11 +22,13 @@
    位置**——测试文件挪到别处也不会指错。
 2. 扫不到足够多的 `.py` 就直接 FAIL（见 `MIN_SCANNED_FILES`）：
    路径写错的症状和"真的没有违规"一模一样，必须显式区分。
-3. 违规集合必须与 `ALLOWED` **完全相等**：多一处（新引入跨域依赖）
+3. 跨域导入的路径、模块和出现次数必须与 `ALLOWED` **完全相等**：多一处（新引入跨域依赖）
    FAIL，少一处（白名单陈旧）也 FAIL。
 4. `ALLOWED` 只允许 import 邻居域的**公开 `service` 模块**；把它扩到
    `*.models` / `*.table` 之类会 FAIL——"跨域读投影可以，改别人的表不行"
    （ADR-0001 §2）。
+
+5. 单文件共享模块和所有领域目录一起检查静态依赖环。函数内导入也计入。
 
 ## 这些为什么不修掉
 
@@ -65,8 +67,12 @@ ADR-0001「跨域读投影可以，改别人的表不行」。
 from __future__ import annotations
 
 import ast
+from collections import Counter
 from dataclasses import dataclass
+from graphlib import CycleError, TopologicalSorter
 from pathlib import Path
+
+import pytest
 
 import ling.domains
 
@@ -372,19 +378,20 @@ def _python_files(base: Path | None = None) -> list[Path]:
     return sorted(root.rglob("*.py"))
 
 
-def find_violations(root: Path | None = None) -> list[Violation]:
+def find_violations(root: Path | None = None, *, include_shared: bool = True) -> list[Violation]:
     """返回全部跨域 import（**不过滤白名单**，便于测试做集合比较）。"""
     base = root or DOMAINS_ROOT
     domains = _domain_names(base)
+    if include_shared:
+        domains.update(path.stem for path in base.glob("*.py") if path.stem != "__init__")
     violations: list[Violation] = []
     for path in _python_files(base):
         own = _domain_of(path, base)
+        if include_shared and path.parent == base and path.stem != "__init__":
+            own = path.stem
         if own is None:
             continue
-        try:
-            tree = ast.parse(path.read_text(encoding="utf-8"))
-        except SyntaxError:  # pragma: no cover - 语法错误由其他检查负责
-            continue
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
         package = _package_of(path, base)
         for other, module, lineno in _imported(tree, package=package, domains=domains):
             if other != own:
@@ -432,7 +439,7 @@ def test_no_cross_domain_imports() -> None:
     # 先确认扫描不是空的——否则下面的断言会因为"什么都没扫到"而假绿。
     assert _python_files(), f"没有扫描到任何文件：{DOMAINS_ROOT} 指错了"
 
-    violations = find_violations()
+    violations = find_violations(include_shared=False)
     unexpected = [v for v in violations if (v.path, v.module) not in ALLOWED]
     assert not unexpected, (
         "发现未列入白名单的跨域 import：\n"
@@ -446,13 +453,29 @@ def test_no_cross_domain_imports() -> None:
     )
 
 
+# These files currently have two distinct imports of the same public service.
+# A third import or an obsolete second one needs the same review as a new path.
+_DOUBLE_IMPORTS = {
+    ("agenda/service.py", "ling.domains.world.service"),
+    ("agenda/timeline.py", "ling.domains.persona.service"),
+    ("memory/library.py", "ling.domains.goals.service"),
+    ("memory/recall.py", "ling.domains.identity.service"),
+    ("work/service.py", "ling.domains.knowledge.service"),
+}
+
+
+def _import_counts(root: Path | None = None) -> Counter[tuple[str, str]]:
+    return Counter((v.path, v.module) for v in find_violations(root, include_shared=False))
+
+
 def test_whitelist_matches_actual_violations_exactly() -> None:
     """白名单必须既不缺也不多：新增跨域依赖 FAIL，陈旧条目同样 FAIL。
 
     只查"有没有漏网"会让白名单长成考古现场——删掉的 import 留在里面，
-    后来的人就分不清哪些还是真的。这条用集合相等把两边都锁住。
+    后来的人就分不清哪些还是真的。同一文件重复导入也要逐次核对。
     """
-    actual = {(v.path, v.module) for v in find_violations()}
+    counts = _import_counts()
+    actual = set(counts)
     missing = actual - set(ALLOWED)
     stale = set(ALLOWED) - actual
 
@@ -464,6 +487,30 @@ def test_whitelist_matches_actual_violations_exactly() -> None:
         + "\n".join(f"  {path} → {module}" for path, module in sorted(stale))
         + "\n如果是修掉了跨域 import，请把这条一起删掉。"
     )
+    assert counts == Counter(ALLOWED.keys()) + Counter(_DOUBLE_IMPORTS)
+
+
+def _check_acyclic(base: Path) -> None:
+    edges = find_violations(base)
+    graph: TopologicalSorter[str] = TopologicalSorter()
+    for edge in edges:
+        graph.add(edge.other, edge.own)
+    try:
+        graph.prepare()
+    except CycleError as error:
+        chain = error.args[1]
+        links = set(zip(chain, chain[1:], strict=False))
+        evidence = [str(e) for e in edges if (e.own, e.other) in links]
+        raise AssertionError("领域依赖环 " + " → ".join(chain) + "\n" + "\n".join(evidence)) from error
+
+
+def test_domains_and_shared_modules_have_no_cycles() -> None:
+    edges = find_violations()
+    owners = {edge.own for edge in edges}
+    # Confirm both sides of the old shared-module blind spot are actually scanned.
+    assert {"audience", "consent", "activity_sources", "memory", "conversation"} <= owners
+    assert not [e for e in edges if e.own in {"visibility", "delivery_keys", "evidence_kinds"}]
+    _check_acyclic(DOMAINS_ROOT)
 
 
 def test_whitelist_only_allows_public_service_modules() -> None:
@@ -626,3 +673,46 @@ def test_shared_rules_cannot_delegate_back_to_a_domain(tmp_path: Path) -> None:
         ("behavior_calls.py", "beta"), ("group_audience.py", "alpha"),
     }
     assert not any(v.path in shared for v in find_violations())
+
+
+def test_a_second_import_of_the_same_service_is_not_free(tmp_path: Path) -> None:
+    root = _fake_domains(tmp_path, {
+        "alpha/service.py": (
+            "from ling.domains.beta.service import one\n"
+            "def use():\n    from ..beta.service import two as local\n"
+        )
+    })
+    assert _import_counts(root) == {("alpha/service.py", "ling.domains.beta.service"): 2}
+
+
+@pytest.mark.parametrize("bridge", [
+    {"shared.py": "from . import alpha\n"},
+    {
+        "shared.py": "def read():\n    from .middle import value as raw\n",
+        "middle.py": "from .alpha import service as source\n",
+    },
+    {
+        "shared.py": "import ling.domains.beta.service as service\n",
+        "beta/service.py": "def use():\n    from .. import relay as module\n",
+        "relay.py": "from ling.domains.alpha.service import close_loop\n",
+    },
+])
+def test_cycles_through_new_shared_modules_report_the_imports(tmp_path: Path, bridge: dict[str, str]) -> None:
+    root = _fake_domains(tmp_path, {
+        "alpha/service.py": "from ling.domains import shared as rule\n",
+        **bridge,
+    })
+    assert {edge.path for edge in find_violations(root)} == {"alpha/service.py", *bridge}
+    with pytest.raises(AssertionError, match="领域依赖环") as error:
+        _check_acyclic(root)
+    assert "alpha/service.py:1" in str(error.value)
+    assert all(path in str(error.value) for path in bridge)
+
+
+def test_shared_reads_and_same_owner_imports_are_allowed(tmp_path: Path) -> None:
+    root = _fake_domains(tmp_path, {
+        "alpha/service.py": "from .. import shared\nfrom . import helper\n",
+        "shared.py": "from .beta import service\n# import ling.domains.alpha\n",
+        "beta/service.py": "'from .. import shared'\n",
+    })
+    _check_acyclic(root)
