@@ -41,17 +41,16 @@ from ling.api.errors import LingError, not_found
 from ling.api.web_chat_media import MAX_UPLOAD_BYTES, VIDEO_SUFFIXES, original_loader, sniff_upload
 from ling.application import chat_input
 from ling.application.chat_input import (
-    coordinator_for,
-    includes_turn_text,
-    mark_group_turn,
-    replay_decision,
-    turn_events,
-)
-from ling.application.chat_input import (
     evaluate_turn_decision as _evaluate_turn_decision,
 )
 from ling.application.chat_input import (
     group_turn_budget as _group_turn_budget,  # noqa: F401 - 兼容原预算查询入口
+)
+from ling.application.chat_input import (
+    includes_turn_text,
+    mark_group_turn,
+    replay_decision,
+    turn_events,
 )
 from ling.application.chat_input import (
     refresh_config_if_stale as _refresh_config_if_stale,
@@ -59,6 +58,7 @@ from ling.application.chat_input import (
 from ling.contracts.v1 import ErrorCode, IdStr, MediaReadJobOut, TurnState
 from ling.domains.conversation.service import ReplyReference
 from ling.infra.models import Message, Window
+from ling.kernel.turn import TurnCoordinator
 
 logger = logging.getLogger("ling.api.chat")
 
@@ -708,7 +708,7 @@ async def _send_web(
     recovery_owner: bool = False,
 ) -> StreamingResponse:
     accepted = await chat_input.receive_input(
-        request.app, window_id=session_id,
+        request.app.state.chat_runtime(settings, router_), window_id=session_id,
         source=chat_input.WebInput(
             subject_id=auth.user.subject_id, user_id=getattr(auth.user, "id", None),
             recovery_owner=recovery_owner, client_turn_id=body.client_turn_id,
@@ -716,7 +716,7 @@ async def _send_web(
             reply_to_message_id=body.reply_to_message_id,
             attachment_evidence_ids=tuple(body.attachment_evidence_ids), sticker_id=body.sticker_id,
         ),
-        conversation=conversation, router=router_, config=config, settings=settings,
+        conversation=conversation, config=config,
         evaluate=_evaluate_turn_decision, refresh=_refresh_config_if_stale,
         load_media=original_loader, media_type=_mime_from_media_ref,
     )
@@ -965,7 +965,8 @@ async def retry_turn(
     )
     await conversation.session.commit()
 
-    coordinator = coordinator_for(request.app, settings, router_, persona_id=persona_id)
+    runtime = request.app.state.chat_runtime(settings, router_)
+    coordinator: TurnCoordinator = runtime.coordinator(persona_id)
     media_loader = original_loader(
         config=effective, actor_id=settings.actor_id, subject_id=auth.user.subject_id,
         window_id=window.id, turn_id=turn_id, media_root=settings.data_dir / "media",
@@ -1005,7 +1006,7 @@ async def retry_turn(
             produced = produced or includes_turn_text(item)
             yield _sse(item.event, item.data)
         if produced:
-            mark_group_turn(request.app, window.visibility, window.id)
+            mark_group_turn(runtime, window.visibility, window.id)
 
     return StreamingResponse(
         _guarded(), media_type="text/event-stream", headers=SSE_HEADERS

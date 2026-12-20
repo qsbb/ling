@@ -488,8 +488,60 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         settings.node_role,
         _safe_db(settings.database_url),
     )
-    from ling.domains.speech.asr_runtime import stop_worker, worker_loop
-    asr_worker = asyncio.create_task(worker_loop(app), name="asr-worker")
+    from ling import worker
+    from ling.application import asr_runtime
+    from ling.application.chat_input import ChatRuntime
+    from ling.domains.speech.audio_input import MAX_INPUT_BYTES
+    from ling.infra.db import short_session_scope
+    from ling.kernel.channel_actions import app_resolver
+    from ling.kernel.turn import TurnCoordinator
+    from ling.settings.refresh import refresh_secrets
+
+    def chat_runtime(settings: Settings, router: ModelRouter) -> ChatRuntime:
+        """每次接收使用调用方的设置与路由，协调器共用当前进程的轮次控制。"""
+        def coordinator(persona_id: str | None) -> TurnCoordinator:
+            return TurnCoordinator(
+                unified_actions=True,
+                capability_resolver=app_resolver(app),
+                router=router,
+                settings=settings,
+                actor_id=settings.actor_id,
+                persona_id=persona_id,
+                cancels=app.state.cancels,
+                arbiter=app.state.arbiter,
+                stream_log=app.state.stream_log,
+                turn_control=app.state.turn_control,
+                speak_lease=app.state.speak_lease,
+                contact_continuation=app.state.contact_continuation,
+                secret_reader=app.state.secret_cache.get,
+            )
+
+        async def refresh() -> None:
+            watcher = app.state.revision_watcher
+            async with short_session_scope() as session:
+                if not await watcher.stale(session):
+                    return
+                await refresh_secrets(
+                    session, cache=app.state.secret_cache, box=app.state.secret_box,
+                    persona_id=None, test_mode_default=settings.test_mode,
+                    diagnosis=app.state.secret_diagnosis,
+                )
+                watcher.mark_loaded(await current_revision(session))
+
+        return ChatRuntime(
+            settings=settings, router=router, group_budget=app.state.group_budget,
+            coordinator=coordinator, refresh=refresh,
+        )
+
+    app.state.chat_runtime = chat_runtime
+
+    async def download_asr_audio(connector: object, ref: str, *, media_root: Path) -> bytes:
+        fetch = worker.make_media_fetcher(connector, media_root=media_root, max_bytes=MAX_INPUT_BYTES)
+        raw, _ = await fetch(ref)
+        return raw
+
+    app.state.download_asr_audio = download_asr_audio
+    asr_worker = asyncio.create_task(asr_runtime.worker_loop(app), name="asr-worker")
     # 私聊待看票据（连发合并 / 有空才回）的执行者。只有循环真的在跑，入站才会
     # 把私聊消息放进票据（`attention_tickets_active`）；没有循环 = 即时决策。
     from ling.kernel.attention_tickets_runtime import stop_loop, ticket_loop
@@ -521,7 +573,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         app.state.attention_tickets_active = False
         if ticket_worker is not None:
             await stop_loop(ticket_worker)
-        await stop_worker(asr_worker)
+        await asr_runtime.stop_worker(asr_worker)
         await connector_runtime.shutdown()
         await app.state.onebot_ipc.stop()
         await app.state.cancels.shutdown()

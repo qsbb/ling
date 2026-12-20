@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Any
 
 from sqlalchemy import and_, func, or_, select
 
+from ling.application import chat_input
 from ling.domains.conversation.service import ConversationService
 from ling.domains.media.assets import GeneratedMediaService
 from ling.domains.speech.audio_input import prepare_audio
@@ -222,15 +223,13 @@ async def _process_audio(
             raw = None
 
     if raw is None:
-        from ling.worker import make_media_fetcher
         connector, _ = _source_connector(app, payload, receiver)
         if checked and connector is not checked[0]:
             raise TranscriptionError("unavailable", "语音来源实例已切换")
-        fetch = make_media_fetcher(
-            connector, media_root=settings.data_dir / "media", max_bytes=10 * 1024 * 1024
-        )
         try:
-            raw, _ = await fetch(item["ref"])
+            raw = await app.state.download_asr_audio(
+                connector, item["ref"], media_root=settings.data_dir / "media",
+            )
         except ChannelError as exc:
             raise TranscriptionError("audio_download", "无法下载平台语音") from exc
 
@@ -487,19 +486,16 @@ async def submit_job(app, job_id: str, *, automatic: bool = False,
         if not outcome.get("accepted"):
             raise TranscriptionError("dispatch_failed", "转写结果暂时无法进入原会话，请稍后重试", 503)
     else:
-        from ling.application import chat_input
-
         settings = app.state.settings
         try:
             async with session_scope() as session:
                 receipt = await chat_input.receive_input(
-                    app, window_id=window_id,
+                    app.state.chat_runtime(settings, app.state.router), window_id=window_id,
                     source=chat_input.TranscribedInput(
                         subject_id=subject_id, job_id=job_id, message_id=source_id,
                         text=text, revision=result_revision,
                     ),
                     conversation=ConversationService(session, actor_id=settings.actor_id),
-                    router=app.state.router, settings=settings,
                     config=ConfigService(session, app.state.secret_box, test_mode_default=settings.test_mode,
                                          log_denials_default=settings.log_access_denials),
                 )

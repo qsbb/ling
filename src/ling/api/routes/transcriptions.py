@@ -9,10 +9,10 @@ from sqlalchemy import select
 
 from ling.api.deps import ConfigDep, ConversationDep, CurrentAuth, DbSession
 from ling.api.errors import LingError, not_found
+from ling.application.asr_runtime import media_service
 from ling.contracts.v1 import ErrorCode
 from ling.domains.consent.service import ConsentService
 from ling.domains.media.assets import AssetError
-from ling.domains.speech.asr_runtime import media_service
 from ling.domains.speech.audio_input import MAX_INPUT_BYTES, prepare_audio
 from ling.domains.speech.transcription import (
     TranscriptionError,

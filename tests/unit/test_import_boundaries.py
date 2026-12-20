@@ -20,7 +20,8 @@ FORBIDDEN = {
     "worker": {"api"},
     "kernel": {"api", "worker"},
     "capabilities": {"api", "worker", "kernel"},
-    "domains": {"api", "worker", "kernel", "capabilities"},
+    "domains": {"api", "worker", "application", "kernel", "capabilities"},
+    "application": {"api", "worker"},
     "settings": {"api", "kernel"},
     "models": {"kernel", "capabilities"},
 }
@@ -124,3 +125,31 @@ def test_guard_distinguishes_extra_occurrences_and_stale_allowlist() -> None:
     assert compare_violations(Counter(), Counter({known: 1})) == [
         "stale: domains/demo.py:run -> ling.api.errors (1 occurrence(s))"
     ]
+
+
+def test_application_is_between_entrypoints_and_domains(tmp_path: Path) -> None:
+    """上层接收用例可以读领域，业务规则不能反向依赖入口或编排。"""
+    speech = tmp_path / "domains" / "speech" / "rules.py"
+    speech.parent.mkdir(parents=True)
+    speech.write_text(
+        "from ling.application import chat_input\n"
+        "def adopt():\n"
+        "    from ...application.asr_runtime import submit_job\n"
+        "# import ling.application.not_an_import\n",
+        encoding="utf-8",
+    )
+    command = tmp_path / "application" / "intake.py"
+    command.parent.mkdir()
+    command.write_text(
+        "from ling.domains.speech import transcription\n"
+        "from ..api.routes import chat\n"
+        "async def download():\n"
+        "    import ling.worker as worker\n",
+        encoding="utf-8",
+    )
+    assert find_violations(tmp_path) == Counter({
+        ("domains/speech/rules.py", "<module>", "ling.application.chat_input"): 1,
+        ("domains/speech/rules.py", "adopt", "ling.application.asr_runtime.submit_job"): 1,
+        ("application/intake.py", "<module>", "ling.api.routes.chat"): 1,
+        ("application/intake.py", "download", "ling.worker"): 1,
+    })

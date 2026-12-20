@@ -167,7 +167,7 @@ async def test_edge_lifespan_skips_external_bot_connectors(
     monkeypatch.setattr(refresh_module, "current_revision", fake_revision)
     monkeypatch.setattr(ConnectorRuntime, "apply", fake_apply)
 
-    import ling.domains.speech.asr_runtime as asr_runtime
+    import ling.application.asr_runtime as asr_runtime
     import ling.infra.db as db_module
 
     monkeypatch.setattr(db_module, "get_session_factory", lambda: None)

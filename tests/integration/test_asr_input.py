@@ -12,7 +12,7 @@ import pytest
 from sqlalchemy import select, text
 
 import ling.app as app_module
-from ling.domains.speech.asr_runtime import submit_job
+from ling.application.asr_runtime import submit_job
 from ling.infra.asr_jobs import AsrJob
 from ling.infra.db import session_scope
 from ling.infra.models import Message

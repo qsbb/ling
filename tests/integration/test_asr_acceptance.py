@@ -21,7 +21,7 @@ import httpx
 import pytest
 from sqlalchemy import select
 
-from ling.domains.speech import asr_runtime
+from ling.application import asr_runtime
 from ling.infra.asr_jobs import AsrCallReservation, AsrJob
 from ling.infra.db import session_scope
 from ling.infra.models import Message, Turn

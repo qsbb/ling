@@ -10,10 +10,10 @@ import pytest
 import pytest_asyncio
 
 from ling.api.routes import version as version_routes
+from ling.application import asr_runtime
 from ling.domains.conversation.service import ConversationService
 from ling.domains.goals.service import GoalsService
 from ling.domains.relationship.preferences import set_share_pause
-from ling.domains.speech import asr_runtime
 from ling.infra.asr_jobs import AsrJob
 from ling.infra.db import session_scope
 from ling.infra.models import MemoryRow, Operation, RelationshipEvent, Turn, Window

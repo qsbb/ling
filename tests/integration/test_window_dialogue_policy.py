@@ -714,7 +714,9 @@ async def test_asr_explicit_false_overrides_true_global(
     logged_in.app.state.router = router
     decision_values = []
     generation_values = []
-    original = chat._evaluate_turn_decision
+    from ling.application import chat_input
+
+    original = chat_input.evaluate_turn_decision
 
     async def evaluate(*args, **kwargs):  # noqa: ANN002, ANN003, ANN202
         decision_values.append((await args[4].effective()).dialogue.private_may_stay_silent)
@@ -729,7 +731,7 @@ async def test_asr_explicit_false_overrides_true_global(
     async def available() -> Situation:
         return Situation(availability="available")
 
-    monkeypatch.setattr(chat, "_evaluate_turn_decision", evaluate)
+    monkeypatch.setattr(chat_input, "evaluate_turn_decision", evaluate)
     monkeypatch.setattr(chat.TurnCoordinator, "run_turn", generate)
     monkeypatch.setattr("ling.kernel.autonomy.make_situation_reader", lambda *args, **kwargs: available)
     created = await logged_in.client.post(

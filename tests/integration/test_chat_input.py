@@ -1,15 +1,15 @@
 """对比网页与语音任务的真实接收边界，外部识别和生成使用本地替身。"""
 from __future__ import annotations
 
+import asyncio
 from datetime import UTC, datetime, timedelta
 
 import pytest
 from sqlalchemy import select
 
 from ling.api.routes import chat
-from ling.application import chat_input
+from ling.application import asr_runtime, chat_input
 from ling.domains.conversation.service import ConversationService
-from ling.domains.speech import asr_runtime
 from ling.domains.speech.transcription import TranscriptionError
 from ling.infra.asr_jobs import AsrJob
 from ling.infra.db import session_scope
@@ -161,3 +161,41 @@ async def test_retraction_after_decision_rolls_back_adoption(logged_in: TestEnv,
         assert row.retracted_at and row.turn_id is None and not row.text
         assert not await check.scalar(select(Turn.id).where(Turn.window_id == window))
     assert not wire.requests
+
+
+@pytest.mark.parametrize("read_first", [False, True])
+async def test_web_generation_survives_unread_or_disconnected_stream(
+    logged_in: TestEnv, monkeypatch, read_first: bool,
+) -> None:
+    env = logged_in
+    window, _, _, wire = await _setup(env, monkeypatch)
+    receipts = []
+    original = chat_input.receive_input
+
+    async def observe(*args, **kwargs):
+        result = await original(*args, **kwargs)
+        receipts.append(result)
+        return result
+
+    class Disconnected(chat.StreamingResponse):
+        async def __call__(self, scope, receive, send):
+            if read_first:
+                event = await anext(self.body_iterator)
+                assert b"turn.started" in event
+                await self.body_iterator.aclose()
+            await send({"type": "http.response.start", "status": 204, "headers": []})
+            await send({"type": "http.response.body", "body": b""})
+
+    monkeypatch.setattr(chat_input, "receive_input", observe)
+    monkeypatch.setattr(chat, "StreamingResponse", Disconnected)
+    sent = await env.client.post(f"/v1/sessions/{window}/turns", json={
+        "client_turn_id": "one-stream", "text": "活动还顺利吗？",
+    })
+    assert sent.status_code == 204
+    receipt, = receipts
+    await asyncio.wait_for(receipt.wait_finished(), 12)
+    async with session_scope() as session:
+        turn = await session.get(Turn, receipt.turn_id)
+        assert turn.state == "completed" and turn.attempt == receipt.attempt
+    assert len(wire.requests) == 1
+    assert [m.role for m in await _messages(window)] == ["user", "actor"]

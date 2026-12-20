@@ -27,7 +27,7 @@ from ling.domains.speech.transcription import TranscriptionError, require_author
 from ling.infra.asr_jobs import AsrJob
 from ling.infra.models import ActorEvent, Message, Turn
 from ling.kernel.autonomy import ModelStatus, TurnChoice
-from ling.kernel.decision import TurnDecision
+from ling.kernel.decision import GroupBudgetRegistry, TurnDecision
 from ling.kernel.turn import ActorSequencer, TurnCoordinator, TurnStreamEvent
 from ling.logging_setup import emit_event
 from ling.models.call_evidence import collect_calls
@@ -36,6 +36,17 @@ from ling.ports.config import ConfigReader
 from ling.settings.service import ConfigService
 
 logger = logging.getLogger("ling.api.chat")
+
+
+@dataclass(frozen=True, slots=True)
+class ChatRuntime:
+    """由进程入口装配，接收用例无需访问 HTTP 应用或查找可选状态。"""
+
+    settings: Settings
+    router: ModelRouter
+    group_budget: GroupBudgetRegistry
+    coordinator: Callable[[str | None], TurnCoordinator]
+    refresh: Callable[[], Awaitable[None]]
 
 
 @dataclass(frozen=True, slots=True)
@@ -91,7 +102,7 @@ _observers: set[asyncio.Task[None]] = set()
 
 
 def _observe(
-    app: Any, *, turn_id: str, window_id: str, visibility: str,
+    runtime: ChatRuntime, *, turn_id: str, window_id: str, visibility: str,
     source: asyncio.Queue[TurnStreamEvent | None],
     updates: asyncio.Queue[TurnStreamEvent | None] | None,
 ) -> asyncio.Task[None]:
@@ -109,7 +120,7 @@ def _observe(
                 if updates is not None:
                     updates.put_nowait(item)
             if produced:
-                mark_group_turn(app, visibility, window_id)
+                mark_group_turn(runtime, visibility, window_id)
             emit_event(
                 logger,
                 logging.INFO if produced else logging.WARNING,
@@ -153,40 +164,14 @@ async def replay_decision(
     return {}
 
 
-def coordinator_for(
-    app: Any, settings: Settings, router_: ModelRouter, *, persona_id: str | None = None
-) -> TurnCoordinator:
-    from ling.kernel.channel_actions import app_resolver
-
-    return TurnCoordinator(
-        unified_actions=True,
-        capability_resolver=app_resolver(app),
-        router=router_,
-        settings=settings,
-        actor_id=settings.actor_id,
-        # 未传快照的调用方继续在本轮解析当前激活的人格。
-        persona_id=persona_id,
-        cancels=app.state.cancels,
-        arbiter=getattr(app.state, "arbiter", None),
-        stream_log=getattr(app.state, "stream_log", None),
-        turn_control=getattr(app.state, "turn_control", None),
-        speak_lease=getattr(app.state, "speak_lease", None),
-        contact_continuation=getattr(app.state, "contact_continuation", None),
-        # 嵌入/重排的 provider 构造时要同步拿密钥；本进程的缓存由启动预热与
-        # `refresh_config_if_stale` 维护。拿不到就退回环境变量（旧部署）。
-        secret_reader=getattr(app.state, "secret_cache", {}).get,
-    )
-
-
-def mark_group_turn(app: Any, window_visibility: str, window_id: str) -> None:
+def mark_group_turn(runtime: ChatRuntime, window_visibility: str, window_id: str) -> None:
     """只在**真正产出回复**时记账。
 
     注意：决定回复就记账，会让失败轮次也占掉额度。
     """
-    import time
 
-    budget = getattr(app.state, "group_budget", None)
-    if budget is not None and window_visibility == "group_scope" and window_id:
+    budget = runtime.group_budget
+    if window_visibility == "group_scope" and window_id:
         budget.budget(window_id).mark(time.time())
 
 
@@ -195,9 +180,6 @@ async def group_turn_budget(config: object) -> int:
 
     读配置失败不该阻断整轮对话——那属于"设置服务挂了"，
     不应该表现成"群里永远不接话"。
-
-    早先这里读的是 ``app.state.config_service``——**那个属性根本不存在**，
-    于是永远静默退回默认值，设置等于没生效。配置必须从依赖注入传进来。
     """
     from ling.kernel.decision import DecisionContext
 
@@ -210,7 +192,7 @@ async def group_turn_budget(config: object) -> int:
 
 
 async def _choose_by_autonomy(
-    app: Any,
+    runtime: ChatRuntime,
     ctx: object,
     text: str,
     config: object,
@@ -224,9 +206,6 @@ async def _choose_by_autonomy(
     combine_private: bool = False,
 ) -> TurnChoice:
     """Web 路径的「回不回」——与 QQ 用**同一个**选择器。
-
-    router 从 `app.state.router` 取（那个真实存在），配置由依赖注入传进来。
-    上一版读的 `app.state.config_service` 不存在，导致模型从未被调用。
     """
     from ling.kernel.autonomy import (
         AutonomyTurnService,
@@ -237,7 +216,7 @@ async def _choose_by_autonomy(
     from ling.settings.window_policy import FixedConfigReader
 
     return await AutonomyTurnService(
-        router=getattr(app.state, "router", None),
+        router=runtime.router,
         config_reader=config,
         situation_reader=make_situation_reader(
             config_session,
@@ -260,7 +239,7 @@ async def _choose_by_autonomy(
 
 
 async def evaluate_turn_decision(
-    app: Any,
+    runtime: ChatRuntime,
     window: object,
     text: str,
     subject_id: str,
@@ -282,11 +261,10 @@ async def evaluate_turn_decision(
     is_group = getattr(window, "visibility", "subject_private") == "group_scope"
     is_question, mentioned, explicitly_asked = classify_text(text)
     recent = 0
-    budget_registry = getattr(app.state, "group_budget", None)
+    budget_registry = runtime.group_budget
     window_id = getattr(window, "id", "")
-    import time
 
-    if budget_registry is not None and window_id:
+    if window_id:
         recent = budget_registry.budget(window_id).count(time.time())
 
     ctx = DecisionContext(
@@ -299,10 +277,8 @@ async def evaluate_turn_decision(
         group_turn_budget=await group_turn_budget(config),
     )
     # 与 QQ 路径共用同一个选择器（kernel/autonomy.py）。
-    # 原来这里是 `_ask_group_model`，它读 `app.state.config_service`——
-    # **该属性不存在**，于是永远返回 fallback，模型从未参与过。
     return await _choose_by_autonomy(
-        app,
+        runtime,
         ctx,
         text,
         config,
@@ -331,40 +307,12 @@ def includes_turn_text(item: TurnStreamEvent) -> bool:
     return isinstance(message, dict) and bool(message.get("text"))
 
 
-async def refresh_config_if_stale(app: Any) -> None:
-    """配置修订号变了就把密钥重载进本进程缓存（跨副本传播）。
-
-    每个进程各有一份内存缓存；不做这一步的话，在 A 副本保存的新密钥
-    对 B 副本不可见，worker 更是只在启动时读过一次。
-    """
-    watcher = getattr(app.state, "revision_watcher", None)
-    if watcher is None:
-        return
-    from ling.infra.db import short_session_scope
-    from ling.settings.refresh import current_revision, refresh_secrets
-
+async def refresh_config_if_stale(runtime: ChatRuntime) -> None:
+    """刷新其他进程发布的配置，暂时不可查时保持进程现有缓存。"""
     try:
-        async with short_session_scope() as session:
-            if not await watcher.stale(session):
-                return
-            settings = app.state.settings
-            await refresh_secrets(
-                session,
-                cache=app.state.secret_cache,
-                box=app.state.secret_box,
-                # 不走环境变量：没传就让 `ConfigService` 从 `Settings` 取
-                # （唯一来源），避免"这里抄一份、那里抄一份"。
-                persona_id=None,
-                test_mode_default=settings.test_mode,
-                diagnosis=getattr(app.state, "secret_diagnosis", None),
-            )
-            watcher.mark_loaded(await current_revision(session))
-    except Exception as exc:  # noqa: BLE001 - 刷新失败不能挡住本轮对话
-        import logging
-
-        logging.getLogger(__name__).info(
-            "配置刷新失败（沿用旧缓存）: %s", type(exc).__name__
-        )
+        await runtime.refresh()
+    except Exception as exc:
+        logger.info("配置刷新失败（沿用旧缓存）: %s", type(exc).__name__)
 
 
 async def _confirm_transcription(
@@ -398,20 +346,19 @@ async def _confirm_transcription(
 
 
 async def receive_input(
-    app: Any,
+    runtime: ChatRuntime,
     *,
     window_id: str,
     source: WebInput | TranscribedInput,
     conversation: ConversationService,
-    router: ModelRouter,
     config: ConfigService,
-    settings: Settings,
-    evaluate: Callable[..., Awaitable[TurnChoice]] = evaluate_turn_decision,
-    refresh: Callable[[Any], Awaitable[None]] = refresh_config_if_stale,
+    evaluate: Callable[..., Awaitable[TurnChoice]] | None = None,
+    refresh: Callable[[ChatRuntime], Awaitable[None]] = refresh_config_if_stale,
     load_media: Callable[..., Any] | None = None,
     media_type: Callable[[str], str | None] | None = None,
 ) -> AcceptedTurn:
     """只接收当前主体的 Web 会话输入。持久化完成后才启动独立的生成任务。"""
+    settings = runtime.settings
     subject_id = source.subject_id
     voice = source if isinstance(source, TranscribedInput) else None
     source_message_id = voice.message_id if voice else None
@@ -609,7 +556,7 @@ async def receive_input(
     if not text:
         raise LingError(ErrorCode.invalid_request, "消息不能为空", status_code=422)
 
-    await refresh(app)
+    await refresh(runtime)
     from ling.settings.window_policy import (
         FixedConfigReader,
         record_conversation_attempt_snapshot,
@@ -632,8 +579,9 @@ async def receive_input(
         from ling.kernel.private_interaction import can_share_dialogue
 
         with collect_calls("decision", effective.speech_endpoint) as calls:
-            decision = await evaluate(
-                app,
+            decide = evaluate or evaluate_turn_decision
+            decision = await decide(
+                runtime,
                 window,
                 text,
                 subject_id,
@@ -855,7 +803,7 @@ async def receive_input(
     )
     # 轮次任务使用自己的数据库会话：必须先提交请求会话，否则后台看不到 turn 行
     await conversation.session.commit()
-    coordinator = coordinator_for(app, settings, router, persona_id=persona_id)
+    coordinator = runtime.coordinator(persona_id)
     media_loader = load_media(
         config=effective, actor_id=settings.actor_id, subject_id=subject_id,
         window_id=window.id, turn_id=turn.id, media_root=settings.data_dir / "media",
@@ -898,7 +846,7 @@ async def receive_input(
 
     updates: asyncio.Queue[TurnStreamEvent | None] | None = asyncio.Queue() if not voice else None
     completion = _observe(
-        app, turn_id=turn.id, window_id=window.id, visibility=window.visibility,
+        runtime, turn_id=turn.id, window_id=window.id, visibility=window.visibility,
         source=queue, updates=updates,
     )
     return AcceptedTurn(turn.id, turn.attempt, (started,), updates, completion)

@@ -1247,7 +1247,7 @@ async def test_private_reply_is_split_and_reassembles(
 async def _quote_asr_fixture(
     env: TestEnv, monkeypatch, *, fail_first: bool = False, choose_listen: bool = True,
 ) -> tuple[list[str], dict[str, str]]:
-    from ling.domains.speech.asr_runtime import stop_worker
+    from ling.application.asr_runtime import stop_worker
     from ling.kernel.voice_quotes import VOICE_DECISION_PROMPT
     from ling.models.router import StreamOutcome
     from ling.ports.channel import ChannelError, ChannelErrorKind
@@ -1317,7 +1317,7 @@ def _old_record(message_id: int, filename: str) -> bytes:
 async def test_private_quote_transcribes_the_selected_old_voice_and_reuses_it(
     logged_in: TestEnv, monkeypatch,
 ) -> None:
-    from ling.domains.speech.asr_runtime import process_job, submit_job
+    from ling.application.asr_runtime import process_job, submit_job
 
     _install(logged_in, FakeOneBot())
     await _bind(logged_in)
@@ -1402,8 +1402,8 @@ async def test_private_quote_respects_the_models_choice_to_leave_audio_unread(
 async def test_private_quote_rechecks_audio_before_downloading(
     logged_in: TestEnv, monkeypatch, boundary: str, reason: str, state: str, note: str,
 ) -> None:
+    from ling.application.asr_runtime import process_job
     from ling.domains.media.service import MediaEvidenceService
-    from ling.domains.speech.asr_runtime import process_job
 
     _install(logged_in, FakeOneBot())
     await _bind(logged_in)
@@ -1491,7 +1491,7 @@ async def test_private_quote_cannot_open_voice_from_another_window_of_the_same_p
 async def test_private_quote_retries_download_on_a_new_explicit_request(
     logged_in: TestEnv, monkeypatch,
 ) -> None:
-    from ling.domains.speech.asr_runtime import process_job
+    from ling.application.asr_runtime import process_job
 
     _install(logged_in, FakeOneBot())
     await _bind(logged_in)

@@ -37,9 +37,9 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from sqlalchemy import null, select, text
 
 from ling.app import create_app
+from ling.application import asr_runtime
 from ling.capabilities.delivery import DeliveryService
 from ling.domains.identity.service import IdentityService
-from ling.domains.speech import asr_runtime
 from ling.infra.asr_jobs import AsrJob
 from ling.infra.db import init_engine, session_scope
 from ling.infra.models import (

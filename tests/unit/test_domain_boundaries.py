@@ -187,15 +187,6 @@ ALLOWED: dict[tuple[str, str], str] = {
     ("conversation/context_sources.py", "ling.domains.media.service"): (
         "对话历史复用媒体域的授权和来源判据，以便屏蔽引用了失效素材的答复及摘要。"
     ),
-    ("speech/asr_runtime.py", "ling.domains.conversation.service"): (
-        "识别完成后更新已登记源消息的转写，再复用 ConversationService 的消息与轮次接口。"
-    ),
-    ("speech/asr_runtime.py", "ling.domains.media.assets"): (
-        "ASR 输入必须持有受授权逻辑资产的租约并读取其字节，媒体资产服务是授权与 GC 的唯一入口。"
-    ),
-    ("speech/asr_runtime.py", "ling.domains.media.service"): (
-        "平台媒体引用需要沿用入站媒体的授权检查，识别前从 media service 查询证据权限。"
-    ),
     ("speech/transcription.py", "ling.domains.consent.service"): (
         "语音派生文本的读取和提交必须复查 media.inbound 授权，consent service 持有授权真相。"
     ),
