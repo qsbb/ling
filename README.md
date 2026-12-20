@@ -65,6 +65,8 @@ bash deploy/upgrade.sh
 
 ## 开发与验证
 
+先看[架构说明](docs/ARCHITECTURE.md)，跟踪一次对话从接收、选择材料到确认送达的过程。准备增加工具、模型、渠道或后台任务时，可按[开发与接入规范](docs/DEVELOPMENT.md)查找注册位置和验收用例。
+
 后端代码位于 [src/ling](src/ling)，其中 `kernel/` 编排对话，`domains/` 管理角色状态，`api/` 提供 HTTP 接口。[connectors](connectors) 负责渠道接入，[clients](clients) 包含 React Web 控制台与 Flutter 客户端。
 
 按[贡献指南](CONTRIBUTING.md#本地检查)准备隔离的 PostgreSQL 测试库后，可以用受控模型回放一天，检查日程、保存草稿、插入私聊、重新读取草稿和后台提炼。以下用例只使用本地测试数据，不调用付费模型。

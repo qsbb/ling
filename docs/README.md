@@ -14,6 +14,8 @@
 
 | 目标 | 文档 |
 | --- | --- |
+| 理解模块边界、数据流、授权和恢复 | [架构说明](ARCHITECTURE.md) |
+| 登记工具、模型、平台、任务或新材料并验收 | [开发与接入规范](DEVELOPMENT.md) |
 | 搭建开发环境、跑测试、提交变更 | [贡献指南](../CONTRIBUTING.md) |
 | 为新平台接入回复、引用、分段和互动 | [模型输出标签接入规范](OUTPUT-TAGS.md) |
 | 接入 HTTP API、核对数据结构 | [Web API](API-WEB-V1.md) · [v1 契约及示例](../contracts/examples/README.md) |

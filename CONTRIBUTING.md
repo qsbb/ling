@@ -1,5 +1,7 @@
 # 贡献指南
 
+[架构说明](docs/ARCHITECTURE.md)介绍领域归属、对话轮次与外部动作的恢复方式。[开发与接入规范](docs/DEVELOPMENT.md)列出扩展点、登记位置和测试入口。修改跨模块功能时，先确定谁拥有原件、谁有权使用它、哪个记录能证明执行结果。
+
 ## 本地启动
 
 从[部署手册的本地开发章节](docs/DEPLOYMENT.md#1-本地开发无-docker)配置 Python、PostgreSQL 和 Web 控制台。开发默认开启 `LING_TEST_MODE=1`；外部凭据、私有数据和本地设计草稿不要提交。
@@ -47,7 +49,9 @@ git diff --check
 
 ## 改行为之前先改契约
 
-`src/ling/contracts/v1.py` 是 v1 模型源文件，`contracts/` 保存导出的 JSON Schema。改动流程：
+[v1 模型](src/ling/contracts/v1.py)中需要导出的契约在 [contracts](contracts) 保存 JSON Schema。轮次续传与停止、近期入站回执等接口另有[专用响应模型](src/ling/contracts)。变更这些接口时，同时核对真实 HTTP 或事件流、客户端读取和旧版样本。
+
+修改已导出的 v1 模型时按以下步骤操作。
 
 1. 改 `src/ling/contracts/v1.py`
 2. 跑 `python scripts/export_contracts.py`
