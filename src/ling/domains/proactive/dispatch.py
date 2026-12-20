@@ -74,6 +74,7 @@ from sqlalchemy import and_, func, select, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
+from ling.domains.delivery_keys import digest, target_fingerprint
 from ling.domains.proactive.service import ShareDecision
 from ling.domains.proactive.sources import REASON_SCHEDULE_CONTACT, RECONSIDER_AT_DUE
 from ling.infra.delivery_ledger import (
@@ -1394,6 +1395,8 @@ async def dispatch_pending(
                     # 不会把 operation 交回来，事后只能靠 payload 反查。
                     payload_extra={
                         "opportunity_id": row.id, "source": "proactive",
+                        **({"link_binding": _link_binding(selected_window, row.draft_text)}
+                           if selected_window is not None and row.kind == "public_link" else {}),
                         **({"target_window_id": row.target_window_id} if row.target_window_id else {}),
                         **({"target_instance_id": selected_window.trusted_instance_key[1]}
                            if selected_window is not None and selected_window.trusted_instance_key else {}),
@@ -1471,9 +1474,7 @@ async def dispatch_pending(
         )
 
         if outcome.delivered:
-            if selected_window is not None and (
-                row.related_memory_id is not None or row.kind == "public_link" or row.reason_code == REASON_SCHEDULE_CONTACT
-            ):
+            if selected_window is not None and _records_message(row):
                 await _append_conversation_message(
                     session, window_id=selected_window.id, text=str(row.draft_text), opportunity_id=row.id,
                 )
@@ -1521,6 +1522,33 @@ async def dispatch_pending(
     }
 
 
+def _records_message(row: ProactiveOpportunity) -> bool:
+    return (
+        row.related_memory_id is not None or row.kind == "public_link"
+        or row.reason_code == REASON_SCHEDULE_CONTACT
+    )
+
+
+def _link_binding(window: Window, text: str | None) -> str:
+    # 同一窗口可能更换账号。原链接只留摘要，供迟到的回执核对。
+    return digest([target_fingerprint(window), window.platform_account_ref, text])
+
+
+def _matches_projection(
+    row: ProactiveOpportunity, window: Window, operation: Operation, receipt: DeliveryReceiptRow,
+) -> bool:
+    if row.kind != "public_link":
+        return window.visibility == "subject_private"
+    # 平台已确认的事实仍可结算。缺少投递时的绑定依据时，不能给当前受众补写正文。
+    return (
+        not window.archived
+        and receipt.operation_id == operation.id and bool(receipt.platform_message_id)
+        and window.visibility in {"subject_private", "group_scope"}
+        and operation.payload.get("is_group") is (window.visibility == "group_scope")
+        and operation.payload.get("link_binding") == _link_binding(window, row.draft_text)
+    )
+
+
 async def settle_reconciled_opportunity(
     session: AsyncSession, operation: Operation, receipt: DeliveryReceiptRow,
 ) -> None:
@@ -1540,15 +1568,14 @@ async def settle_reconciled_opportunity(
     state = "sent" if receipt.state in {"sent", "delivered"} else "failed"
     if state == "sent":
         row.rejected_reason = None
-        if (
-            (row.related_memory_id is not None or row.reason_code == REASON_SCHEDULE_CONTACT)
-            and row.draft_text and row.target_window_id == data.get("target_window_id")
-        ):
-            window = await session.get(Window, row.target_window_id, populate_existing=True) if row.target_window_id else None
+        if _records_message(row) and row.draft_text and row.target_window_id == data.get("target_window_id"):
+            window = await session.get(
+                Window, row.target_window_id, populate_existing=True, with_for_update=row.kind == "public_link",
+            ) if row.target_window_id else None
             if (
                 window is not None and window.actor_id == row.actor_id and window.subject_id == row.subject_id
-                and window.visibility == "subject_private" and window.platform_reference == data.get("window_ref")
-                and window.channel == receipt.channel
+                and window.platform_reference == data.get("window_ref") and window.channel == receipt.channel
+                and _matches_projection(row, window, operation, receipt)
             ):
                 await _append_conversation_message(
                     session, window_id=window.id, text=row.draft_text, opportunity_id=row.id,

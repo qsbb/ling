@@ -2,12 +2,14 @@
 
 from unittest.mock import AsyncMock
 
+import httpx
 import pytest
 from sqlalchemy import select
 
 from ling import worker
 from ling.capabilities import chunking
 from ling.domains.conversation.service import ConversationService
+from ling.domains.goals import delivery_reconcile
 from ling.domains.intent.service import IntentService
 from ling.domains.knowledge.service import KnowledgeService
 from ling.infra.db import session_scope
@@ -16,9 +18,11 @@ from ling.infra.models import (
     DeliveryReceiptRow,
     IntentRow,
     Message,
+    Operation,
     ProactiveOpportunity,
     Window,
     WorkAttempt,
+    utcnow,
 )
 from ling.kernel import im_share
 from ling.kernel.independent_activity import STEP
@@ -26,9 +30,9 @@ from ling.kernel.work import calls
 from tests.integration.book_catalogue import HOST
 from tests.integration.book_catalogue import catalogue as catalogue
 from tests.integration.book_shelf import ACCOUNT, LIST, OPERATION, Shelf, request_save
-from tests.integration.test_independent_activity import _base
+from tests.integration.test_independent_activity import _base, _Platform
 from tests.integration.test_independent_onebot import _consent, _qq
-from tests.integration.test_onebot_loop import GROUP, QQ_USER
+from tests.integration.test_onebot_loop import CFG, GROUP, QQ_USER
 from tests.integration.test_proactive_dispatch_policy import _publish_dialogue
 from tests.integration.test_tool_activity import _window
 from tests.integration.test_tools_turn_wiring import endpoint as endpoint
@@ -161,7 +165,23 @@ async def test_collection_does_not_grant_sharing(logged_in, endpoint, catalogue,
     assert platform.sent[start:] == [request] and len(shelf.writes) == 1
 
 
-async def test_owner_selected_group_link_stays_bound_to_that_group(logged_in, monkeypatch, catalogue):
+@pytest.mark.parametrize("late", [False, True])
+async def test_owner_selected_group_link_stays_bound_to_that_group(logged_in, monkeypatch, catalogue, late):
+    if late:
+        original = _Platform.handler
+
+        async def group_timeout(self, request):
+            if request.url.path == "/get_group_msg_history":
+                self.receipt_requested += 1
+                return httpx.Response(200, json={
+                    "status": "ok", "retcode": 0, "data": {"messages": self.confirmed},
+                })
+            response = await original(self, request)
+            if request.url.path == "/send_group_msg":
+                raise httpx.ReadTimeout("synthetic group timeout", request=request)
+            return response
+
+        monkeypatch.setattr(_Platform, "handler", group_timeout)
     env = logged_in
     monkeypatch.setattr(chunking, "PART_DELAY_SECONDS", 0)
     platform, private = await _base(env, monkeypatch)
@@ -193,4 +213,61 @@ async def test_owner_selected_group_link_stays_bound_to_that_group(logged_in, mo
     assert sent["action"] == "send_group_msg" and str(sent["body"]["group_id"]) == GROUP
     assert sent["body"]["message"] == [{"type": "text", "data": {"text": url}}]
     rows, receipts, history = await link_history(target, url)
+    if late:
+        assert len(rows) == 1 and rows[0].state == "uncertain" and not receipts and not history
+        await confirm_late(platform, sent, monkeypatch)
+        rows, receipts, history = await link_history(target, url)
     assert len(rows) == len(receipts) == len(history) == 1
+    assert platform.sent[start:] == [sent]
+
+
+@pytest.mark.parametrize("mode", ["late", "moved", "legacy", "content"])
+async def test_late_receipt_projects_only_the_original_account_and_link(
+    logged_in, endpoint, catalogue, monkeypatch, mode,
+):
+    env = logged_in
+    platform, start, target, shelf, url, *_ = await select_book(env, endpoint, catalogue, monkeypatch, mode)
+    platform.result = "timeout"
+    await worker.handle_intent_tick({})
+    await worker.handle_proactive_draft({})
+    await worker.handle_proactive_dispatch({})
+    await worker.handle_proactive_dispatch({})
+    request, = platform.sent[start:]
+    assert request["action"] == "send_private_msg" and str(request["body"]["user_id"]) == QQ_USER
+    assert request["body"]["message"] == [{"type": "text", "data": {"text": url}}]
+    rows, receipts, history = await link_history(target, url)
+    opportunity, = rows
+    assert opportunity.state == "uncertain" and opportunity.sent_at is None
+    assert not receipts and not history
+    async with session_scope() as db:
+        operation = await db.get(Operation, opportunity.delivery_operation_id)
+        assert operation.state == "uncertain"
+        if mode == "moved":
+            (await db.get(Window, target)).platform_account_ref = "another-account"
+        elif mode == "legacy":
+            # A historical operation cannot establish which platform account chose the link.
+            operation.payload = {k: v for k, v in operation.payload.items() if k != "link_binding"}
+        elif mode == "content":
+            (await db.get(ProactiveOpportunity, opportunity.id)).draft_text = url + "-different"
+    await confirm_late(platform, request, monkeypatch)
+    rows, receipts, history = await link_history(target, url)
+    final, = rows
+    assert final.id == opportunity.id and final.state == "sent" and final.sent_at
+    assert len(receipts) == 1 and len(history) == int(mode == "late")
+    assert receipts[0].operation_id == opportunity.delivery_operation_id
+    assert receipts[0].platform_message_id == "810012"
+    if mode == "content":
+        assert not (await link_history(target, url + "-different"))[2]
+    assert platform.sent[start:] == [request] and len(shelf.writes) == 1
+
+
+async def confirm_late(platform, request, monkeypatch):
+    platform.confirmed = [{
+        "message_id": 810012, "sender": {"user_id": int(CFG.self_id)},
+        "message": request["body"]["message"], "time": int(utcnow().timestamp()),
+    }]
+    monkeypatch.setattr(delivery_reconcile, "RECONCILE_PAUSE_SECONDS", 0)
+    await worker.handle_delivery_reconcile({})
+    await worker.handle_delivery_reconcile({})
+    await worker.handle_proactive_dispatch({})
+    assert platform.receipt_requested == 1
