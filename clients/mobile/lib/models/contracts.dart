@@ -102,6 +102,24 @@ class ChatMessage {
   bool get isFailed => state == 'failed';
   bool get isStopped => state == 'stopped';
 
+  ChatMessage withState(String next, {String? turnId, bool hide = false}) =>
+      ChatMessage(
+          messageId: messageId,
+          turnId: turnId ?? this.turnId,
+          role: role,
+          text: hide ? '' : text,
+          state: next,
+          sequence: sequence,
+          createdAt: createdAt,
+          attempt: attempt,
+          modelLabel: modelLabel,
+          errorCode: errorCode,
+          handledAs: handledAs,
+          handledReason: handledReason,
+          recalled: recalled || hide);
+
+  ChatMessage asRecalled() => withState(state, hide: true);
+
   factory ChatMessage.fromJson(Map<String, dynamic> json) => ChatMessage(
         messageId: json['message_id'] as String,
         turnId: json['turn_id'] as String?,

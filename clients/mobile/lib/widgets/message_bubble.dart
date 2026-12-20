@@ -4,7 +4,8 @@ import '../models/contracts.dart';
 
 /// 一条消息。状态必须可见：发送中 / 已完成 / 已停止 / 失败。
 class MessageBubble extends StatelessWidget {
-  const MessageBubble({super.key, required this.message, this.streaming = false});
+  const MessageBubble(
+      {super.key, required this.message, this.streaming = false});
 
   final ChatMessage message;
   final bool streaming;
@@ -12,24 +13,34 @@ class MessageBubble extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final isUser = !message.isActor;
+    if (message.recalled) {
+      return const Center(child: Text('消息已撤回'));
+    }
     final statusLabel = streaming
         ? '生成中'
         : switch (message.state) {
             'failed' => '失败',
             'stopped' => '已停止',
             'streaming' => '生成中',
-            _ => '已完成',
+            'completed' => '已完成',
+            'stopping' => '正在停止',
+            'pending' => '发送中',
+            'rejected' => '请求被拒绝',
+            'checking' => '正在核对',
+            _ => '待核对',
           };
 
     return Padding(
       padding: const EdgeInsets.symmetric(vertical: 6),
       child: Column(
-        crossAxisAlignment: isUser ? CrossAxisAlignment.end : CrossAxisAlignment.start,
+        crossAxisAlignment:
+            isUser ? CrossAxisAlignment.end : CrossAxisAlignment.start,
         children: [
           if (!isUser)
             const Padding(
               padding: EdgeInsets.only(left: 4, bottom: 4),
-              child: Text('ling', style: TextStyle(fontSize: 12, color: Colors.black45)),
+              child: Text('ling',
+                  style: TextStyle(fontSize: 12, color: Colors.black45)),
             ),
           Container(
             constraints: BoxConstraints(
@@ -55,7 +66,8 @@ class MessageBubble extends StatelessWidget {
                   statusLabel,
                   style: TextStyle(
                     fontSize: 11,
-                    color: message.isFailed ? Colors.red.shade400 : Colors.black38,
+                    color:
+                        message.isFailed ? Colors.red.shade400 : Colors.black38,
                   ),
                 ),
                 if (message.modelLabel != null) ...[
