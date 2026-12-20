@@ -21,6 +21,7 @@ from typing import TYPE_CHECKING, Any, cast
 
 from ling.contracts.v1 import new_id
 from ling.ports.tool_ids import (
+    BUILTIN_QUERY_IDS,
     CLOCK_NOW_TOOL_ID,
     KNOWLEDGE_SEARCH_TOOL_ID,
     MEDIA_WATCH_VIDEO_TOOL_ID,
@@ -29,6 +30,9 @@ from ling.ports.tool_ids import (
     MEMORY_SHARED_ARRANGEMENT_TOOL_ID,
     MEMORY_SOURCE_TOOL_ID,
     RECALL_TOOL_ID,
+    TOOL_WIRE_NAMES,
+    WEB_SEARCH_TOOL_ID,
+    query_wire_names,
 )
 
 if TYPE_CHECKING:
@@ -112,6 +116,18 @@ ToolHandler = Callable[[dict[str, Any]], Awaitable[str]]
 WatchVideo = Callable[[str, list[str]], Awaitable[dict[str, object]]]
 
 
+@dataclass(frozen=True)
+class QueryAssembly:
+    """Local assembly only. No arguments, bound material or executable handles."""
+
+    tool_id: str
+    wire_name: str
+    source: str
+    version: str | None
+    registered: bool
+    model_callable: bool
+
+
 class ToolRegistry:
     """白名单工具注册表。工具由主程序显式装配，不热加载任意代码。"""
 
@@ -145,6 +161,8 @@ class ToolRegistry:
         """
         if spec.tool_id in self._specs and not replace:
             raise ValueError(f"工具已注册: {spec.tool_id}")
+        if not callable(handler):
+            raise ValueError(f"工具缺少处理器: {spec.tool_id}")
         authorized = self._allow_irreversible if allow_irreversible is None else allow_irreversible
         if spec.risk in {ToolRisk.irreversible, ToolRisk.external_publish} and not authorized:
             raise PermissionError(
@@ -163,6 +181,22 @@ class ToolRegistry:
         result._specs.update(self._specs)
         result._handlers.update(self._handlers)
         return result
+
+    def query_assembly(self) -> tuple[QueryAssembly, ...]:
+        """Inspect this registry without evaluating factories or granting execution."""
+        result = []
+        for key in BUILTIN_QUERY_IDS:
+            spec = self.spec(key)
+            bound = spec is not None and callable(self._handlers.get(key))
+            result.append(QueryAssembly(
+                tool_id=key,
+                wire_name=TOOL_WIRE_NAMES[key],
+                source="turn" if key == WEB_SEARCH_TOOL_ID else "default",
+                version=spec.version if spec else None,
+                registered=bound,
+                model_callable=bool(bound and spec and spec.model_callable),
+            ))
+        return tuple(result)
 
     def list_specs(self) -> list[ToolSpec]:
         return sorted(self._specs.values(), key=lambda s: s.tool_id)
@@ -522,6 +556,33 @@ def _memory_source_tool(
     return handler
 
 
+@dataclass(frozen=True)
+class _QueryFactory:
+    tool_id: str
+    available: bool
+    build: Callable[[str], tuple[ToolSpec, ToolHandler]]
+
+
+def _bind_queries(registry: ToolRegistry, factories: tuple[_QueryFactory, ...]) -> None:
+    # Web search needs per-turn sources and an authorization callback. It is
+    # deliberately registered outside this factory, after the audience check.
+    expected = set(BUILTIN_QUERY_IDS) - {WEB_SEARCH_TOOL_ID}
+    names = query_wire_names(entry.tool_id for entry in factories)
+    if expected != names.keys():
+        raise ValueError(f"内置查询工厂与声明不匹配: {sorted(expected ^ names.keys())}")
+    for entry in factories:
+        if not callable(entry.build):
+            raise ValueError(f"内置查询缺少工厂: {entry.tool_id}")
+        if entry.available:
+            binding = entry.build(entry.tool_id)
+            if not isinstance(binding, tuple) or len(binding) != 2:
+                raise ValueError(f"内置查询工厂没有返回工具: {entry.tool_id}")
+            spec, handler = binding
+            if not isinstance(spec, ToolSpec) or spec.tool_id != entry.tool_id or spec.risk != ToolRisk.read_only:
+                raise ValueError(f"内置查询工厂返回错误声明: {entry.tool_id}")
+            registry.register(spec, handler)
+
+
 def build_default_registry(
     *,
     allow_irreversible: bool = False,
@@ -543,42 +604,46 @@ def build_default_registry(
     ``include_recall=False`` 是给"明确不要这个能力"的部署留的开关；默认开。
     """
     registry = ToolRegistry(allow_irreversible=allow_irreversible)
-    registry.register(
-        ToolSpec(
-            tool_id=CLOCK_NOW_TOOL_ID,
-            version="1.0.0",
-            description="读取当前时间（只读）",
-            risk=ToolRisk.read_only,
-            requires_confirmation=False,
-            reversible=True,
-            # 三条判据（缺一条都不该开放）：只读、无副作用、幂等。
-            # `diagnostics.echo` 虽然也只读，但它的输出是**模型自己给的输入**，
-            # 开放它等于让模型在两步之间"回声"自己的参数，没有信息增量，
-            # 反而给"伪造一次成功调用"提供了形状。`shell.readonly` 能读宿主机
-            # 状态，需要单独评审。`message.recall` 走确认回路。
-            model_callable=True,
-            # 本机时钟，不是第三方数据
-            output_untrusted=False,
-            # 参数 schema 必须**真实**：原来是空 dict，而空 schema 在官方
-            # 形状里等于"任意参数"，模型会照着自己编的 key 传值，
-            # 校验层只认 ``tz``，于是它收到的错误与它看到的不一致。
-            input_schema={
-                "type": "object",
-                "properties": {
-                    "tz": {
-                        "type": "string",
-                        "description": "IANA 时区名，例如 Asia/Shanghai；留空表示 UTC",
-                    },
-                },
-                "required": [],
-            },
-        ),
-        _clock_tool,
-    )
-    if knowledge_audience is not None and knowledge_audience.allows_long_term_memory():
-        registry.register(
+
+    def clock(tool_id: str) -> tuple[ToolSpec, ToolHandler]:
+        return (
             ToolSpec(
-                tool_id=KNOWLEDGE_SEARCH_TOOL_ID,
+                tool_id=tool_id,
+                version="1.0.0",
+                description="读取当前时间（只读）",
+                risk=ToolRisk.read_only,
+                requires_confirmation=False,
+                reversible=True,
+                # 三条判据（缺一条都不该开放）：只读、无副作用、幂等。
+                # `diagnostics.echo` 虽然也只读，但它的输出是**模型自己给的输入**，
+                # 开放它等于让模型在两步之间"回声"自己的参数，没有信息增量，
+                # 反而给"伪造一次成功调用"提供了形状。`shell.readonly` 能读宿主机
+                # 状态，需要单独评审。`message.recall` 走确认回路。
+                model_callable=True,
+                # 本机时钟，不是第三方数据
+                output_untrusted=False,
+                # 参数 schema 必须**真实**：原来是空 dict，而空 schema 在官方
+                # 形状里等于"任意参数"，模型会照着自己编的 key 传值，
+                # 校验层只认 ``tz``，于是它收到的错误与它看到的不一致。
+                input_schema={
+                    "type": "object",
+                    "properties": {
+                        "tz": {
+                            "type": "string",
+                            "description": "IANA 时区名，例如 Asia/Shanghai；留空表示 UTC",
+                        },
+                    },
+                    "required": [],
+                },
+            ),
+            _clock_tool,
+        )
+
+    def knowledge(tool_id: str) -> tuple[ToolSpec, ToolHandler]:
+        assert knowledge_audience is not None
+        return (
+            ToolSpec(
+                tool_id=tool_id,
                 version="1.0.0",
                 description="按关键词补查本地知识库，最多返回三条当前可读的资料及来源。",
                 risk=ToolRisk.read_only,
@@ -601,109 +666,119 @@ def build_default_registry(
             ),
             partial(_search_knowledge, audience=knowledge_audience, context_sources=context_sources),
         )
-        if current_fact_lookup is not None:
-            registry.register(
-                ToolSpec(
-                    tool_id=MEMORY_CURRENT_FACT_TOOL_ID,
-                    version="1.0.0",
-                    description=(
-                        "需要确认当前说话人的任职地点或住处时，补查一条仍有效的记忆。"
-                        "没有结果时表示缺少这类记录。用当前对话确认发生的变化。"
-                    ),
-                    risk=ToolRisk.read_only,
-                    requires_confirmation=False,
-                    reversible=True,
-                    model_callable=True,
-                    input_schema={
-                        "type": "object",
-                        "properties": {"slot": {
-                            "type": "string",
-                            "enum": ["works_at", "lives_in"],
-                            "description": "works_at 为任职地点，lives_in 为住处",
-                        }},
-                        "required": ["slot"],
-                        "additionalProperties": False,
-                    },
-                ),
-                current_fact_lookup,
-            )
-        if shared_arrangement_lookup is not None:
-            registry.register(
-                ToolSpec(
-                    tool_id=MEMORY_SHARED_ARRANGEMENT_TOOL_ID,
-                    version="1.0.0",
-                    description="补查本群有来源的共同约定，可问原始安排、现在的安排或是否完成。",
-                    risk=ToolRisk.read_only,
-                    requires_confirmation=False,
-                    reversible=True,
-                    model_callable=True,
-                    input_schema={
-                        "type": "object",
-                        "properties": {"query": {"type": "string", "minLength": 1, "maxLength": 160}},
-                        "required": ["query"],
-                        "additionalProperties": False,
-                    },
-                ),
-                shared_arrangement_lookup,
-            )
-        if memory_sources:
-            registry.register(
-                ToolSpec(
-                    tool_id=MEMORY_SOURCE_TOOL_ID,
-                    version="1.0.0",
-                    description=(
-                        "对方追问确切细节时，按本轮记忆的编号补查一小段原话。"
-                        "每轮可查一次，平常接话可直接用大意。"
-                    ),
-                    risk=ToolRisk.read_only,
-                    requires_confirmation=False,
-                    reversible=True,
-                    model_callable=True,
-                    model_result_chars=1_200,
-                    input_schema={
-                        "type": "object",
-                        "properties": {"ref": {
-                            "type": "string",
-                            "enum": list(memory_sources),
-                            "description": "本轮记忆里显示的编号",
-                        }},
-                        "required": ["ref"],
-                        "additionalProperties": False,
-                    },
-                ),
-                _memory_source_tool(
-                    knowledge_audience, memory_sources, context_sources=context_sources,
-                ),
-            )
-        if experience_lookup is not None:
-            registry.register(
-                ToolSpec(
-                    tool_id=MEMORY_EXPERIENCE_TOOL_ID,
-                    version="1.0.0",
-                    description="按当前说话人、话题和日期补查原话，或按时间核对有来源的事实。",
-                    risk=ToolRisk.read_only,
-                    requires_confirmation=False,
-                    reversible=True,
-                    model_callable=True,
-                    model_result_chars=1_200,
-                    input_schema={
-                        "type": "object",
-                        "properties": {
-                            "query": {"type": "string", "minLength": 1, "maxLength": 160},
-                            "mode": {"type": "string", "enum": ["originals", "past", "current"]},
-                            "slot": {"type": "string", "enum": ["likes", "works_at", "lives_in"]},
-                            "date": {"type": "string", "description": "要核对的 UTC 日期 YYYY-MM-DD"},
-                        },
-                        "required": ["query"],
-                        "additionalProperties": False,
-                    },
-                ),
-                experience_lookup,
-            )
-    if media_window_id and watch_video is not None:
-        registry.register(
+
+    def fact(tool_id: str) -> tuple[ToolSpec, ToolHandler]:
+        assert current_fact_lookup is not None
+        return (
             ToolSpec(
-                tool_id=MEDIA_WATCH_VIDEO_TOOL_ID,
+                tool_id=tool_id,
+                version="1.0.0",
+                description=(
+                    "需要确认当前说话人的任职地点或住处时，补查一条仍有效的记忆。"
+                    "没有结果时表示缺少这类记录。用当前对话确认发生的变化。"
+                ),
+                risk=ToolRisk.read_only,
+                requires_confirmation=False,
+                reversible=True,
+                model_callable=True,
+                input_schema={
+                    "type": "object",
+                    "properties": {"slot": {
+                        "type": "string",
+                        "enum": ["works_at", "lives_in"],
+                        "description": "works_at 为任职地点，lives_in 为住处",
+                    }},
+                    "required": ["slot"],
+                    "additionalProperties": False,
+                },
+            ),
+            current_fact_lookup,
+        )
+
+    def arrangement(tool_id: str) -> tuple[ToolSpec, ToolHandler]:
+        assert shared_arrangement_lookup is not None
+        return (
+            ToolSpec(
+                tool_id=tool_id,
+                version="1.0.0",
+                description="补查本群有来源的共同约定，可问原始安排、现在的安排或是否完成。",
+                risk=ToolRisk.read_only,
+                requires_confirmation=False,
+                reversible=True,
+                model_callable=True,
+                input_schema={
+                    "type": "object",
+                    "properties": {"query": {"type": "string", "minLength": 1, "maxLength": 160}},
+                    "required": ["query"],
+                    "additionalProperties": False,
+                },
+            ),
+            shared_arrangement_lookup,
+        )
+
+    def source(tool_id: str) -> tuple[ToolSpec, ToolHandler]:
+        assert memory_sources and knowledge_audience is not None
+        return (
+            ToolSpec(
+                tool_id=tool_id,
+                version="1.0.0",
+                description=(
+                    "对方追问确切细节时，按本轮记忆的编号补查一小段原话。"
+                    "每轮可查一次，平常接话可直接用大意。"
+                ),
+                risk=ToolRisk.read_only,
+                requires_confirmation=False,
+                reversible=True,
+                model_callable=True,
+                model_result_chars=1_200,
+                input_schema={
+                    "type": "object",
+                    "properties": {"ref": {
+                        "type": "string",
+                        "enum": list(memory_sources),
+                        "description": "本轮记忆里显示的编号",
+                    }},
+                    "required": ["ref"],
+                    "additionalProperties": False,
+                },
+            ),
+            _memory_source_tool(
+                knowledge_audience, memory_sources, context_sources=context_sources,
+            ),
+        )
+
+    def experience(tool_id: str) -> tuple[ToolSpec, ToolHandler]:
+        assert experience_lookup is not None
+        return (
+            ToolSpec(
+                tool_id=tool_id,
+                version="1.0.0",
+                description="按当前说话人、话题和日期补查原话，或按时间核对有来源的事实。",
+                risk=ToolRisk.read_only,
+                requires_confirmation=False,
+                reversible=True,
+                model_callable=True,
+                model_result_chars=1_200,
+                input_schema={
+                    "type": "object",
+                    "properties": {
+                        "query": {"type": "string", "minLength": 1, "maxLength": 160},
+                        "mode": {"type": "string", "enum": ["originals", "past", "current"]},
+                        "slot": {"type": "string", "enum": ["likes", "works_at", "lives_in"]},
+                        "date": {"type": "string", "description": "要核对的 UTC 日期 YYYY-MM-DD"},
+                    },
+                    "required": ["query"],
+                    "additionalProperties": False,
+                },
+            ),
+            experience_lookup,
+        )
+
+    def video(tool_id: str) -> tuple[ToolSpec, ToolHandler]:
+        assert media_window_id and watch_video is not None
+        return (
+            ToolSpec(
+                tool_id=tool_id,
                 version="1.0.0",
                 description=(
                     "读取当前会话中提示已列出的一个视频短引用。只使用提示中出现的引用。"
@@ -734,6 +809,17 @@ def build_default_registry(
                 context_sources=context_sources,
             ),
         )
+
+    readable = knowledge_audience is not None and knowledge_audience.allows_long_term_memory()
+    _bind_queries(registry, (
+        _QueryFactory(CLOCK_NOW_TOOL_ID, True, clock),
+        _QueryFactory(KNOWLEDGE_SEARCH_TOOL_ID, readable, knowledge),
+        _QueryFactory(MEMORY_CURRENT_FACT_TOOL_ID, readable and current_fact_lookup is not None, fact),
+        _QueryFactory(MEMORY_SHARED_ARRANGEMENT_TOOL_ID, readable and shared_arrangement_lookup is not None, arrangement),
+        _QueryFactory(MEMORY_SOURCE_TOOL_ID, readable and bool(memory_sources), source),
+        _QueryFactory(MEMORY_EXPERIENCE_TOOL_ID, readable and experience_lookup is not None, experience),
+        _QueryFactory(MEDIA_WATCH_VIDEO_TOOL_ID, bool(media_window_id) and watch_video is not None, video),
+    ))
     registry.register(
         ToolSpec(
             tool_id="diagnostics.echo",
@@ -807,6 +893,7 @@ __all__ = [
     "MEMORY_SOURCE_TOOL_ID",
     "MEDIA_WATCH_VIDEO_TOOL_ID",
     "RECALL_TOOL_ID",
+    "QueryAssembly",
     "RecallToolError",
     "ToolHandler",
     "ToolOutcome",
