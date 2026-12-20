@@ -569,6 +569,11 @@ async def test_crash_after_model_records_unknown_without_reburning(logged_in: Te
     outcome = await _run(call_id, describer=describer, store=store)
     assert describer.calls == 0, "unknown 的作业被重放时又调了模型（重复收费）"
     assert outcome.state is JobState.unknown
+    assert (await _job(call_id)).model_started_at == row.model_started_at
+    async with session_scope() as session:
+        assert not await session.scalar(select(BehaviorModelCallRow.id).where(
+            BehaviorModelCallRow.idempotency_key == f"video:{call_id}",
+        ))
 
 
 async def test_crash_after_commit_replays_result_without_model(logged_in: TestEnv) -> None:  # noqa: F811
@@ -1449,3 +1454,74 @@ async def test_missing_describer_leaks_no_reservation(logged_in: TestEnv) -> Non
     row = await _job(call_id)
     assert row is not None
     assert row.state == JobState.pending.value
+
+
+async def test_replayed_job_cannot_reserve_a_second_share(logged_in):
+    """Observe both an in-flight duplicate and a late replay of the same event."""
+    window_id, evidence_id, store = await _session_and_evidence(logged_in)
+    call_id = await _make_job(window_id, evidence_id)
+    started, release = asyncio.Event(), asyncio.Event()
+
+    class Held(_CountingDescriber):
+        async def preview_video(self, evidence, *, before_call):
+            async with session_scope() as db:
+                job = await db.get(MediaReadJob, call_id, with_for_update={"nowait": True})
+                assert job.state == "running" and job.model_started_at
+                hold = await db.scalar(select(BehaviorModelCallRow).where(
+                    BehaviorModelCallRow.idempotency_key == f"video:{call_id}",
+                ).with_for_update(nowait=True))
+                assert hold.state == "reserved"
+            started.set()
+            await release.wait()
+            return await super().preview_video(evidence, before_call=before_call)
+
+    first, other = Held(), _CountingDescriber()
+    async with asyncio.timeout(10), asyncio.TaskGroup() as tasks:
+        winner = tasks.create_task(_run(call_id, describer=first, store=store))
+        await started.wait()
+        try:
+            started_at = (await _job(call_id)).model_started_at
+            duplicate = await _run(call_id, describer=other, store=store)
+        finally:
+            release.set()
+    assert duplicate.state is JobState.running
+    assert winner.result().state is JobState.succeeded
+    assert (await _run(call_id, describer=other, store=store)).state is JobState.succeeded
+    assert first.calls == 1 and other.calls == 0
+    job = await _job(call_id)
+    assert job.model_started_at == started_at and job.lease_generation == 1
+    async with session_scope() as db:
+        rows = list(await db.scalars(select(BehaviorModelCallRow).where(
+            BehaviorModelCallRow.idempotency_key == f"video:{call_id}",
+        )))
+        assert [(row.attempt, row.state) for row in rows] == [(1, "committed")]
+
+
+async def test_rollback_between_reservation_and_claim_can_retry_once(logged_in, monkeypatch):
+    from ling.domains.media import jobs
+
+    window_id, evidence_id, store = await _session_and_evidence(logged_in)
+    call_id = await _make_job(window_id, evidence_id)
+    describer = _CountingDescriber()
+
+    async def interrupt(db, **kwargs):
+        assert await db.scalar(select(BehaviorModelCallRow.id).where(
+            BehaviorModelCallRow.idempotency_key == f"video:{call_id}",
+        ))
+        assert await claim_read_job(db, **kwargs)
+        raise RuntimeError("interrupt claim")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(jobs, "claim_read_job", interrupt)
+        with pytest.raises(RuntimeError, match="interrupt claim"):
+            await _run(call_id, describer=describer, store=store)
+    initial = await _job(call_id)
+    assert describer.calls == 0 and initial.state == "pending"
+    assert initial.lease_generation == 0 and initial.model_started_at is None
+    async with session_scope() as db:
+        assert not list(await db.scalars(select(BehaviorModelCallRow)))
+    assert (await _run(call_id, describer=describer, store=store)).state is JobState.succeeded
+    assert describer.calls == 1
+    async with session_scope() as db:
+        row, = await db.scalars(select(BehaviorModelCallRow))
+        assert row.state == "committed" and row.attempt == 1

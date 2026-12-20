@@ -713,68 +713,37 @@ async def run_read_job(
 
     moment = now or _utcnow()
 
-    # 描述器必须在**花钱和改状态之前**就确认存在。
-    #
-    # 这条检查原来在预算预留之后（第 3 步），于是 `describer is None` 这条
-    # 正常路径（worker 的模型路由还没就绪，`_build_video_describer` 返回 None）
-    # 每重排一次就漏一条 `reserved` 预留行：`_day_call_totals` 把 reserved
-    # 计入当日额度，而 `_reserve_call` 不看租约是否过期，于是这些行**当天
-    # 永久占额**。路由没就绪的那几个小时足以把 120k 额度吃光，之后所有视频
-    # 读取一起变成 budget_denied。检查挪到最前面，泄漏的源头就没有了。
     if describer is None:
         diag.record("media", "video_read", "skipped", stage="prepare",
                     code="router_unavailable", executed=False, owner_only=True)
         raise ReadJobError("没有可用的描述器（worker 未注入 MediaDescriber）")
 
-    # ---------------------------------------------------------- 0. 预算闸
-    #
-    # 模型调用前先**持久**预留额度（设计 §0 第 4 步）。为什么必须落库：
-    # 后台视频作业在 worker 里跑，而 worker 可以多副本。进程内计数器让
-    # 每个副本各算一份"今天还能看几个"——N 个副本烧 N 倍的钱，且看不出来。
-    #
-    # 用户明确要求「次数限制去掉」，所以这里**只有 token 额度**，没有次数上限。
-    #
-    # ## 为什么闸必须在认领之前
-    #
-    # 状态机的裁决是「没额度就永远不该进 `running`」，所以
-    # `ALLOWED_TRANSITIONS` 里**故意没有** `running -> budget_denied` 这条边，
-    # 只有 `pending -> budget_denied`。而认领会把行改成 running，于是
-    # "认领之后才发现没额度"这条路根本没有地方落终态。
-    #
-    # 曾经写成"先认领、再判预算、拿不到就落 budget_denied"，结果只要额度
-    # 真的用尽，`commit_read_outcome` 的第一行 `transition(running,
-    # budget_denied)` 就必抛 `InvalidJobTransition`。那不是 `ReadJobError`，
-    # worker 抓不到，一路抛到 outbox → 退避重试 5 次（每次同一结果）→ dead →
-    # 被对账落成 `failed/outbox_dead`。用户永远看不到 `budget_denied`，
-    # `chat.py` 里那句「这次额度不够，没有读」也永远不会出现，还白烧 5 次重试。
-    #
-    # 所以闸放在认领之前：在 `pending` 上判，`pending -> budget_denied` 是合法边。
-    reservation = await _reserve_budget(call_id=call_id, lease_owner=lease_owner)
-    if not reservation.ok:
-        # 拿不到预留：落 `budget_denied` 终态并正常确认事件——**不重排**。
-        # 预算不会因为重试而变多，重试只会让同一天的额度被反复探测。
-        denied = ReadOutcome(state=JobState.budget_denied, error_code="budget_denied")
-        if not await _deny_before_claim(call_id=call_id, outcome=denied):
-            # 认领前状态已经变了（别人抢先/已被取消）：如实读现状返回。
-            async with session_scope() as session:
-                return await _already_settled_outcome(session, call_id)
-        diag.record("media", "video_read", "denied", stage="budget",
-                    code="quota_exhausted", executed=False, owner_only=True)
-        return denied
-    budget_call_id = reservation.call_id
-
-    # ---------------------------------------------------------- 1. 认领
+    # 同一作业可能同时收到多个事件。只在这个短事务里锁作业，预留和
+    # 认领一起提交。取件及模型调用前已释放锁，启动标记仍单独提交。
     async with session_scope() as session:
-        claimed = await claim_read_job(
-            session, call_id=call_id, lease_owner=lease_owner, now=moment
+        pending = await session.scalar(
+            select(MediaReadJob.call_id).where(
+                MediaReadJob.call_id == call_id,
+                MediaReadJob.state == JobState.pending.value,
+                MediaReadJob.model_started_at.is_(None),
+            ).with_for_update()
         )
-        if not claimed:
-            # 抢不到：作业已经是终态、或者被别的 worker 拿走了。两种都不是
-            # 错误——outbox 至少一次投递，重复事件是常态。
-            #
-            # 但预算**已经预留了**，必须结清：认领失败说明这次根本不该执行，
-            # `reserved` 留在当天账上就是永久占额（`_reserve_call` 不看租约）。
-            await _settle_budget(call_id=call_id, budget_call_id=budget_call_id, ran=False)
+        if not pending:
+            return await _already_settled_outcome(session, call_id)
+
+        reservation = await _reserve_budget(session, call_id=call_id, lease_owner=lease_owner)
+        if not reservation.ok:
+            # 额度不足只允许 pending → budget_denied。
+            denied = ReadOutcome(state=JobState.budget_denied, error_code="budget_denied")
+            if not await _deny_before_claim(session, call_id=call_id, outcome=denied):
+                return await _already_settled_outcome(session, call_id)
+            diag.record("media", "video_read", "denied", stage="budget",
+                        code="quota_exhausted", executed=False, owner_only=True)
+            return denied
+
+        budget_call_id = reservation.call_id
+        if not await claim_read_job(session, call_id=call_id, lease_owner=lease_owner, now=moment):
+            await session.rollback()
             return await _already_settled_outcome(session, call_id)
         generation = await _lease_generation_of(session, call_id)
 
@@ -849,64 +818,36 @@ async def run_read_job(
     return outcome
 
 
-async def _reserve_budget(*, call_id: str, lease_owner: str) -> ReservationResult:
-    """在**认领之前**为这次后台读取预留预算。
-
-    独立成函数是因为它必须早于认领调用，而认领在 `run_read_job` 的开头；
-    内联会让"先花钱还是先改状态"这个顺序在读代码时看不出来。
-    """
+async def _reserve_budget(
+    session: AsyncSession, *, call_id: str, lease_owner: str,
+) -> ReservationResult:
+    """按后台视频的实际预留日计额，跟随本次认领事务。"""
     from ling.config import get_settings
     from ling.domains.media.budget import reserve_video_call
-    from ling.infra.db import session_scope
 
-    async with session_scope() as budget_session:
-        return await reserve_video_call(
-            budget_session,
-            # actor 是**全局唯一**的角色身份（不随请求变），从设置取即可；
-            # `run_read_job` 的入参里没有它，加一个只为传它会把调用点全改一遍。
-            actor_id=str(get_settings().actor_id),
-            idempotency_key=f"video:{call_id}",
-            lease_owner=lease_owner,
-        )
+    return await reserve_video_call(
+        session, actor_id=str(get_settings().actor_id),
+        idempotency_key=f"video:{call_id}", lease_owner=lease_owner,
+    )
 
 
-async def _deny_before_claim(*, call_id: str, outcome: ReadOutcome) -> bool:
-    """在 `pending` 上直接落 `budget_denied`（**不经过** `commit_read_outcome`）。
-
-    为什么不能用 `commit_read_outcome`：那个函数把 `WHERE ... AND
-    state='running'` 和 `transition(running, ...)` 都写死了——那是"执行完
-    才提交"的栅栏。预算拒绝发生在**认领之前**，行还是 `pending`，走那条路
-    只会抛 `InvalidJobTransition`（这正是之前的 P0）。
-
-    这里用条件更新把闸做在同一处：`WHERE state='pending'`，并清掉租约字段
-    （此时本来也没有租约，但保持与其它终态一致）。返回 False 表示行已经不是
-    `pending` 了——别人抢先执行、或已被取消/清理，此时**不改任何行**，
-    让调用方读现状返回。
-    """
-    from ling.infra.db import session_scope
-    from ling.infra.models import MediaReadJob
+async def _deny_before_claim(
+    session: AsyncSession, *, call_id: str, outcome: ReadOutcome,
+) -> bool:
+    """额度不足时终结待认领的作业，不留下启动或执行记录。"""
     from ling.infra.models import utcnow as _utcnow
 
     transition(JobState.pending, outcome.state)
-    moment = _utcnow()
-    async with session_scope() as session:
-        result = await session.execute(
-            update(MediaReadJob)
-            .where(
-                MediaReadJob.call_id == call_id,
-                MediaReadJob.state == JobState.pending.value,
-            )
-            .values(
-                state=outcome.state.value,
-                error_code=outcome.error_code,
-                result_ref=None,
-                completed_at=moment,
-                lease_owner=None,
-                lease_until=None,
-            )
-            .execution_options(synchronize_session=False)
+    result = await session.execute(
+        update(MediaReadJob)
+        .where(MediaReadJob.call_id == call_id, MediaReadJob.state == JobState.pending.value)
+        .values(
+            state=outcome.state.value, error_code=outcome.error_code, result_ref=None,
+            completed_at=_utcnow(), lease_owner=None, lease_until=None,
         )
-        denied = int(getattr(result, "rowcount", 0) or 0) == 1
+        .execution_options(synchronize_session=False)
+    )
+    denied = int(getattr(result, "rowcount", 0) or 0) == 1
     if denied:
         emit_job_log(
             "media_read_budget_denied",
