@@ -2622,6 +2622,7 @@ class ContextCompiler:
                     slot, mode = explicit_facts
                     experience = await search_facts(
                         self._session, window=window_row, subject_id=subject_id, slot=slot, mode=mode,
+                        audience=snapshot, policy=self._memory_policy,
                         retention_days=self._memory_policy.max_retention_days,
                         group_source_ids=snapshot.whole_group_source_ids,
                     )
@@ -2792,7 +2793,12 @@ class ContextCompiler:
                 source for contribution in contributions if contribution.lane == "evidence"
                 for source in contribution.source_event_ids
             }
-            compiled_meta["experience_recall"] = "injected" if experience_refs & injected else "not_injected"
+            # A focused fact replaces the other evidence. It has a private
+            # withdrawal dependency, but never a user-visible quote handle.
+            retained = bool(experience_refs & injected)
+            if experience.fact_source and explicit_facts:
+                retained = any(c.lane == "evidence" for c in contributions)
+            compiled_meta["experience_recall"] = "injected" if retained else "not_injected"
             compiled_meta["experience_source_ids"] = sorted(experience_refs & injected)
         if not any(c.lane == "evidence" for c in contributions):
             selected = []
@@ -2808,7 +2814,7 @@ class ContextCompiler:
             with contextlib.suppress(Exception):
                 await self._memory.reinforce(selected_ids)
 
-        # A same-window fact lookup already checked when the statement was valid.
+        # A focused fact lookup already checked when the statement was valid.
         # Keep old turns (including any verbatim reply) out of this focused answer.
         focused_fact = (
             explicit_facts is not None and compiled_meta.get("experience_recall") == "injected"
@@ -3257,6 +3263,11 @@ class ContextCompiler:
             ref for contribution in contributions if contribution.lane == "short_memory"
             for ref in contribution.source_event_ids if ref.startswith(("gist:", "handoff:"))
         )
+        if (
+            experience and experience.fact_source and experience.projection
+            and compiled_meta.get("experience_recall") == "injected"
+        ):
+            context_sources.update((experience.fact_source, experience.projection))
         if records_on_request and experience is not None and experience.items:
             visible_refs = experience_refs & injected
             context_sources.update(visible_refs)
