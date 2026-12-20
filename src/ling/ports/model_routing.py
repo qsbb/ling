@@ -8,11 +8,12 @@ from typing import Annotated, Literal, Self
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, TypeAdapter, model_validator
 
+from ling.ports.model import TEXT_ROLE_SPECS
+
 Name = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=512)]
 Scene = Literal["message", "realtime", "live"]
-TEXT_ROLES = frozenset({
-    "life.action", "life.plan", "dialogue.fast", "dialogue.group", "memory.extract", "reflection",
-})
+TEXT_ROLES = frozenset(role.profile for role in TEXT_ROLE_SPECS)
+DEFAULT_TEXT_ROLES = frozenset(role.profile for role in TEXT_ROLE_SPECS if role.allow_default)
 
 
 class ModelRef(BaseModel):

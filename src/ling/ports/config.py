@@ -9,8 +9,15 @@ from dataclasses import dataclass, field, replace
 from enum import StrEnum
 from typing import Literal, Protocol, runtime_checkable
 
-from ling.ports.model import SLOT_LABELS, ModelTarget, kind_supports_profile, slot_for_profile
+from ling.ports.model import (
+    SLOT_LABELS,
+    TEXT_ROLE_SPECS,
+    ModelTarget,
+    kind_supports_profile,
+    slot_for_profile,
+)
 from ling.ports.model_routing import (
+    TEXT_ROLES,
     ModelRef,
     ModelRouting,
     SpeechChoice,
@@ -47,17 +54,14 @@ class ResolutionSource(StrEnum):
 # 而页面只显示"不可用"——用户不知道这个能力曾经在。这是"界面说的必须等于
 # 实际发生的"的另一面：实际变差了，界面也得如实说出来。
 LEGACY_BORROW_FROM: dict[str, str] = {
-    "memory.extract": "dialogue.fast",
-    "dialogue.group": "dialogue.fast",
+    role.profile: role.legacy_borrow for role in TEXT_ROLE_SPECS if role.legacy_borrow is not None
 }
 
 
 # 固定跟随升级前调用的职责，保留用户对原职责的单独选择、停用和兼容行为。
 # 不允许用户自定义多级依赖，也不额外建默认槽位。
 PROFILE_FOLLOWS = {
-    "life.plan": "memory.extract",
-    "life.action": "dialogue.fast",
-    "reflection": "memory.extract",
+    role.profile: role.follows for role in TEXT_ROLE_SPECS if role.follows is not None
 }
 
 
@@ -751,7 +755,7 @@ class EffectiveConfig:
                 profile, ResolutionSource.unavailable,
                 reason="记忆提炼正在借用对话模型，请给记忆提炼或自主反思分配模型",
             )
-        if parent is None and profile not in PROFILE_FOLLOWS:
+        if profile not in TEXT_ROLES:
             return resolved
         if resolved.usable and resolved.provider_id:
             provider = self.providers[resolved.provider_id]

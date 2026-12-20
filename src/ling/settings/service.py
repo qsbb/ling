@@ -51,7 +51,7 @@ from ling.ports.model import (
     required_capability,
     slot_for_profile,
 )
-from ling.ports.model_routing import TEXT_ROLES, ModelRouting, SpeechChoice
+from ling.ports.model_routing import DEFAULT_TEXT_ROLES, ModelRouting, SpeechChoice
 
 # 可用的供应商协议：**从 `ProviderKind` 推导**，不在这里再抄一份。
 #
@@ -785,12 +785,13 @@ class ConfigService:
                     "profiles.reflection.fallback_provider_id", "自主反思只使用获准的首选模型",
                 ))
             if mode is BindingMode.default:
-                if prof == "reflection":
-                    issues.append(ValidationIssue(
-                        "profiles.reflection.mode", "自主反思只能跟随记忆提炼或单独指定模型",
-                    ))
-                elif prof not in TEXT_ROLES or not routing.default_model:
-                    issues.append(ValidationIssue(f"profiles.{prof}", "请先配置默认模型，且仅用于文本职责"))
+                if prof not in DEFAULT_TEXT_ROLES or not routing.default_model:
+                    if prof == "reflection":
+                        issues.append(ValidationIssue(
+                            "profiles.reflection.mode", "自主反思只能跟随记忆提炼或单独指定模型",
+                        ))
+                    else:
+                        issues.append(ValidationIssue(f"profiles.{prof}", "请先配置默认模型，且仅用于文本职责"))
                 continue
             if mode is BindingMode.action:
                 if prof != "dialogue.group":

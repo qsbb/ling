@@ -171,6 +171,52 @@ def normalize_provider_kind(kind: str) -> str:
     return LEGACY_PROVIDER_KIND_ALIASES.get(kind, kind)
 
 
+# ---------------------------------------------------------------- 默认槽位
+#
+# 五个「默认模型」槽位：用户先给五件**常做的事**各挑一个模型，再决定每个
+# 职责要不要单独指定。没单独指定的职责就跟着自己那个槽位走。
+#
+# 为什么不合并成一个"默认模型"：五件事对模型的要求真的不同——回消息要快，
+# 看图片/看视频必须有对应的多模态能力，写东西值得用贵的。合成一个就得在
+# 快与好之间二选一，而用户明明可以两个都要。
+class ProviderSlot(StrEnum):
+    """默认槽位的稳定键。**已发布的契约**：不要改成中文，也不要换拼写。"""
+
+    fast = "fast"
+    creation = "creation"
+    vision = "vision"
+    # 「看视频」与「识图」是两个槽位，不是同一个：
+    # 同一个 kind 下既有"只认图片"的模型，也有能看视频的模型；动画（GIF/动图）
+    # 走识图槽位还能凑合，真正的视频只有多模态视频模型才看得懂。合成一个
+    # 槽位就必须在"看得清图片"和"看得懂视频"之间二选一。
+    video = "video"
+    daily = "daily"
+
+
+@dataclass(frozen=True)
+class TextRole:
+    """可分配的文本职责。固定跟随与旧配置缺省借用有不同的授权边界。"""
+
+    profile: str
+    slot: ProviderSlot | None = None
+    follows: str | None = None
+    legacy_borrow: str | None = None
+    allow_default: bool = True
+
+
+# 视觉和视频也走 chat 协议，但不能跟随通用文本模型。群聊与行动判断之间
+# 有条件的跟随由 EffectiveConfig 根据已发布的绑定解析，保留原日常槽位。
+TEXT_ROLE_SPECS = (
+    TextRole("dialogue.fast", slot=ProviderSlot.fast),
+    TextRole("dialogue.group", slot=ProviderSlot.daily, legacy_borrow="dialogue.fast"),
+    # 提炼是异步任务，沿用创作槽位。旧配置未分配时仍可借用日常对话。
+    TextRole("memory.extract", slot=ProviderSlot.creation, legacy_borrow="dialogue.fast"),
+    TextRole("life.plan", follows="memory.extract"),
+    TextRole("life.action", follows="dialogue.fast"),
+    TextRole("reflection", follows="memory.extract", allow_default=False),
+)
+
+
 # 角色 → 它需要的能力。键必须与 `contracts/v1.ModelRole` 的取值一致
 # （`tests/unit/test_provider_capabilities.py` 盯着这一点）。
 #
@@ -178,11 +224,8 @@ def normalize_provider_kind(kind: str) -> str:
 # realtime.voice）意味着**服务端不对它们做能力约束**：它们既不在可绑清单里，
 # 也没有任何代码请求，给它们编一个能力只会凭空多一条假规则。
 PROFILE_CAPABILITIES: dict[str, ModelCapability] = {
-    "dialogue.fast": ModelCapability.chat,
+    **{role.profile: ModelCapability.chat for role in TEXT_ROLE_SPECS},
     "dialogue.deep": ModelCapability.chat,
-    "dialogue.group": ModelCapability.chat,
-    "life.plan": ModelCapability.chat,
-    "life.action": ModelCapability.chat,
     "perception.vision": ModelCapability.chat,
     # 看视频要的也是 ``chat``，**故意不新增 ``video`` 能力**。
     #
@@ -194,8 +237,6 @@ PROFILE_CAPABILITIES: dict[str, ModelCapability] = {
     # 不是取决于 kind。所以能力这里只表达"它走的是 chat 协议"，
     # "这个模型看不看得懂视频"由 SLOT_HINTS 说清楚，交给用户选。
     "perception.video": ModelCapability.chat,
-    "memory.extract": ModelCapability.chat,
-    "reflection": ModelCapability.chat,
     "memory.embed": ModelCapability.embed,
     "memory.rerank": ModelCapability.rerank,
     # 语音职责分别由合成和识别适配器提供。
@@ -293,29 +334,6 @@ def provider_native_tools_support(provider: object) -> bool:
     return bool(declared)
 
 
-
-# ---------------------------------------------------------------- 默认槽位
-#
-# 五个「默认模型」槽位：用户先给五件**常做的事**各挑一个模型，再决定每个
-# 职责要不要单独指定。没单独指定的职责就跟着自己那个槽位走。
-#
-# 为什么不合并成一个"默认模型"：五件事对模型的要求真的不同——回消息要快，
-# 看图片/看视频必须有对应的多模态能力，写东西值得用贵的。合成一个就得在
-# 快与好之间二选一，而用户明明可以两个都要。
-class ProviderSlot(StrEnum):
-    """默认槽位的稳定键。**已发布的契约**：不要改成中文，也不要换拼写。"""
-
-    fast = "fast"
-    creation = "creation"
-    vision = "vision"
-    # 「看视频」与「识图」是两个槽位，不是同一个：
-    # 同一个 kind 下既有"只认图片"的模型，也有能看视频的模型；动画（GIF/动图）
-    # 走识图槽位还能凑合，真正的视频只有多模态视频模型才看得懂。合成一个
-    # 槽位就必须在"看得清图片"和"看得懂视频"之间二选一。
-    video = "video"
-    daily = "daily"
-
-
 # 展示顺序与**给人看的名字**。名字放服务端而不是前端，理由与
 # `PROFILE_CAPABILITIES` 相同：同一个概念在界面、校验提示、错误文案里
 # 出现三次，写在前端就会和服务端走散。前端只负责排版。
@@ -352,21 +370,13 @@ SLOT_HINTS: dict[ProviderSlot, str] = {
 # 键必须与 `contracts/v1.ModelRole` 的取值一致
 # （`tests/unit/test_default_slots.py` 盯着这一点）。
 PROFILE_SLOTS: dict[str, ProviderSlot] = {
-    "dialogue.fast": ProviderSlot.fast,
-    "dialogue.group": ProviderSlot.daily,
+    **{role.profile: role.slot for role in TEXT_ROLE_SPECS if role.slot is not None},
     "perception.vision": ProviderSlot.vision,
     # 视频证据（kind=video）跟「视频」槽位。**注意**：媒体描述链路没有按 kind
     # 自动切职责（用户要求"她想看才看"，不逐条自动读），接线时由调用方显式
     # 指定 `VIDEO_PROFILE`。不跟「识图」走：用户可能只想给图片配一个便宜的
     # 视觉模型，看视频要另找能读多帧的模型——合成一个槽位就没法分别满足。
     "perception.video": ProviderSlot.video,
-    # 记忆提炼放「创作」而不是「快速」：
-    # - 「快速」是主回复链路，最在意延迟；提炼是每轮结束后的异步任务，
-    #   慢一点没关系，但质量直接决定"她记不记得住"。
-    # - `dialogue.deep` 被移出可绑清单之后，「创作」会一个成员都没有，
-    #   等于留一个永远空着的槽位给用户看。
-    # 没有可用的创作模型时保留借主对话的兼容行为。
-    "memory.extract": ProviderSlot.creation,
 }
 
 
@@ -793,6 +803,8 @@ __all__ = [
     "LEGACY_PROVIDER_KIND_ALIASES",
     "NATIVE_TOOLS_PROFILES",
     "PROFILE_CAPABILITIES",
+    "TEXT_ROLE_SPECS",
+    "TextRole",
     "PROVIDER_CAPABILITIES",
     "ChatMessageIn",
     "SystemLayout",
