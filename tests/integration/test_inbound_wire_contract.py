@@ -109,3 +109,24 @@ async def test_openapi_inbound_phase_is_typed_at_both_positions(web_env: TestEnv
 def test_schema_rejects_impossible_claims(case: str) -> None:
     with pytest.raises(ValidationError):
         InboundPhase.model_validate({**PHASES[case], "at": utcnow().isoformat(), "reason_label": "测试"})
+
+
+async def test_receipt_for_second_part_cannot_fill_first_part_of_shorter_plan(logged_in: TestEnv) -> None:
+    turn = new_id("turn")
+    for total in (1, 2):
+        await diag.publish_inbound(
+            scope="sample", event_id=f"plan{total}", channel="onebot", is_group=False, turn_id=turn,
+            status="delivery_unknown", reason="delivery_uncertain", parts_sent=0, parts_total=total,
+        )
+    async with session_scope() as session:
+        operation = new_id("op")
+        session.add(Operation(id=operation, actor_id=logged_in.settings.actor_id, kind="delivery", state="succeeded"))
+        session.add(IdempotencyKey(
+            id=new_id("idem"), scope="delivery_part", key=f"plan_{turn}:2", result_ref=operation,
+        ))
+        session.add(DeliveryReceiptRow(id=new_id("rcpt"), operation_id=operation, channel="onebot", state="sent"))
+    response = await logged_in.client.get(URL)
+    phases = [row["current"] for row in response.json()["items"]]
+    assert {(p["parts_total"], p["parts_sent"], p["status"]) for p in phases} == {
+        (1, 0, "delivery_unknown"), (2, 1, "delivery_unknown"),
+    }

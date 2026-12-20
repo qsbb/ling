@@ -427,9 +427,9 @@ def _label(phase: dict[str, Any]) -> dict[str, Any]:
 
 async def _part_receipts(
     session: AsyncSession, phases: list[dict[str, Any]]
-) -> dict[str, tuple[int, bool, datetime]]:
-    """Only inspect exact deterministic segment keys for known, bounded incomplete plans."""
-    keys: dict[str, str] = {}
+) -> dict[tuple[str, int], tuple[int, bool, datetime]]:
+    """Batch once, but count each ordinal only for plans that actually include it."""
+    keys: dict[str, set[tuple[str, int]]] = {}
     for current in phases:
         turn, total = current.get("turn_id"), current.get("parts_total")
         if (
@@ -439,7 +439,7 @@ async def _part_receipts(
             and 0 < total <= 32
         ):
             for ordinal in range(1, total + 1):
-                keys[f"plan_{turn}:{ordinal}"] = turn
+                keys.setdefault(f"plan_{turn}:{ordinal}", set()).add((turn, total))
     if not keys:
         return {}
     found = (
@@ -466,15 +466,15 @@ async def _part_receipts(
             .order_by(IdempotencyKey.key, DeliveryReceiptRow.observed_at.desc())
         )
     ).all()
-    result: dict[str, tuple[int, bool, datetime]] = {}
+    result: dict[tuple[str, int], tuple[int, bool, datetime]] = {}
     for key, state, observed in found:
-        turn = keys[key]
-        count, failed, latest = result.get(turn, (0, False, observed))
-        result[turn] = (
-            count + int(state in {"sent", "delivered"}),
-            failed or state in {"failed", "unsupported"},
-            max(latest, observed),
-        )
+        for plan in keys[key]:
+            count, failed, latest = result.get(plan, (0, False, observed))
+            result[plan] = (
+                count + int(state in {"sent", "delivered"}),
+                failed or state in {"failed", "unsupported"},
+                max(latest, observed),
+            )
     return result
 
 
@@ -667,9 +667,13 @@ async def recent_inbound(
                 op.updated_at,
                 turn_id=turn,
             )
-        elif current["status"] in {"send_failed", "delivery_unknown"} and turn in receipts and current.get("parts_total"):
-            total = current["parts_total"]
-            confirmed, failed, at = receipts[turn]
+        elif (
+            current["status"] in {"send_failed", "delivery_unknown"}
+            and turn
+            and (total := current.get("parts_total"))
+            and (receipt := receipts.get((turn, total)))
+        ):
+            confirmed, failed, at = receipt
             if confirmed == total:
                 overlay = _phase(
                     "delivered",
