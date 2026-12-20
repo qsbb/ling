@@ -15,16 +15,27 @@ try {
  });
  const r = await page.request.post(base+'/v1/auth/login',{data:{username:'tester',password:'tester-password'},headers:{Origin:base}});
  assert.equal(r.status(),200,await r.text());
- const detailFetch=page.waitForResponse(res=>new URL(res.url()).searchParams.get('scope')==='details');
+ const dashboardResponse = scope => res => {
+   const url = new URL(res.url());
+   return url.pathname === '/v1/dashboard' && url.searchParams.get('scope') === scope
+     && url.searchParams.get('layout') === 'overview';
+ };
+ const coreFetch = page.waitForResponse(dashboardResponse('core'));
+ const detailFetch = page.waitForResponse(dashboardResponse('details'));
  let start = Date.now();
  await page.goto(base+'/dashboard');
- await page.getByTestId('dash-此刻').waitFor({timeout:7000});
+ await page.getByRole('button', {name:'查看今天', exact:true}).click();
+ await page.getByTestId('dash-此刻').getByText('暂无当前活动记录').waitFor({timeout:7000});
  const coreVisible = Date.now()-start;
- await detailFetch;
- await page.getByTestId('dash-近期生活').waitFor();
+ const [core, details] = await Promise.all([coreFetch, detailFetch]);
+ assert.equal(core.status(), 200);
+ assert.equal(details.status(), 200);
+ await page.getByTestId('dash-近期生活').getByText('近三天暂无记录').waitFor();
  const dashAll = Date.now()-start;
- const dcore=responses.find(i=>i[0]==='/v1/dashboard?scope=core');
- const ddetails=responses.find(i=>i[0]==='/v1/dashboard?scope=details');
+ const [dcore, ddetails] = [core, details].map(res => {
+   const url = new URL(res.url());
+   return responses.find(i => i[0] === url.pathname + url.search);
+ });
  assert.ok(dcore && ddetails,JSON.stringify(responses));
  assert.ok(dcore[1] < ddetails[1]);
  console.log('DASH',JSON.stringify({coreVisible,dashAll,coreResponse:dcore[1]-start,detailsResponse:ddetails[1]-start}));
