@@ -15,11 +15,11 @@ from ling.api.guards import SameOriginWrite
 from ling.api.routes import memory_paging
 from ling.contracts.v1 import ErrorCode
 from ling.domains.memory import gist_library as library
-from ling.domains.memory.forget_source import forget_source
 from ling.domains.memory.gist_proposal import validate_proposal
 from ling.infra.gist_privacy import available_batch
 from ling.infra.models import MemoryEpisode, MemoryGist, MemoryGistBatch, Message
 from ling.infra.security import load_signing_root_key, new_id
+from ling.kernel.forget_source import forget_source
 from ling.settings.service import published_memory_policy
 
 router = APIRouter(prefix="/memory/gists", tags=["memory"])

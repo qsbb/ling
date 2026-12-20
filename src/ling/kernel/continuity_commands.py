@@ -12,7 +12,6 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from ling.contracts.v1 import Origin
 from ling.domains.memory.experience import pin_message
-from ling.domains.memory.forget_source import forget_source
 from ling.domains.memory.purge import has_open_purge
 from ling.domains.memory.service import MemoryService
 from ling.domains.relationship.preferences import (
@@ -23,6 +22,7 @@ from ling.domains.relationship.preferences import (
 )
 from ling.domains.relationship.service import RelationshipService
 from ling.infra.models import MemoryRow, Message, Window, utcnow
+from ling.kernel.forget_source import forget_source
 from ling.kernel.handoff import HandoffService
 from ling.ports.config import EffectiveConfig
 from ling.settings.user_preferences import load_user_timezone

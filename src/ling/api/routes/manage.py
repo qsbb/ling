@@ -726,7 +726,7 @@ async def read_memory_activity_source(
 async def forget_memory_source(
     memory_id: str, auth: CurrentAuth, session: DbSession,
 ) -> dict:
-    from ling.domains.memory.forget_source import forget_source
+    from ling.kernel.forget_source import forget_source
 
     if not await forget_source(session, subject_id=auth.user.subject_id, memory_id=memory_id):
         raise LingError(ErrorCode.not_found, "没有找到可遗忘的原始发言", status_code=404)

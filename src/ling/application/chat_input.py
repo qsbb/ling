@@ -18,16 +18,13 @@ from ling.config import Settings
 from ling.contracts.errors import LingError
 from ling.contracts.v1 import ErrorCode, Origin, TurnState
 from ling.domains.conversation.service import ConversationService, ReplyReference
-from ling.domains.memory.forget_source import (
-    FORGET_CLARIFICATION,
-    forget_from_conversation,
-    parse_forget_request,
-)
+from ling.domains.memory.forget_source import FORGET_CLARIFICATION, parse_forget_request
 from ling.domains.speech.transcription import TranscriptionError, require_authorized
 from ling.infra.asr_jobs import AsrJob
 from ling.infra.models import ActorEvent, Message, Turn
 from ling.kernel.autonomy import ModelStatus, TurnChoice
 from ling.kernel.decision import GroupBudgetRegistry, TurnDecision
+from ling.kernel.forget_source import forget_from_conversation
 from ling.kernel.turn import ActorSequencer, TurnCoordinator, TurnStreamEvent
 from ling.logging_setup import emit_event
 from ling.models.call_evidence import collect_calls
