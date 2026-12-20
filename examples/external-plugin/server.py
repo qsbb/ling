@@ -38,8 +38,8 @@ def manifest() -> dict[str, Any]:
         "name": "示例笔记插件",
         "description": "演示工具、命令、事件和宿主状态能力",
         "api_version": API_VERSION,
-        "min_host_version": "0.4.1",
-        "max_host_version": "0.4.1",
+        "min_host_version": "0.5.0",
+        "max_host_version": "0.5.0",
         "capabilities": ["tools", "commands", "events", "host.state"],
         "events": ["turn.completed"],
         "tools": [
