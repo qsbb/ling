@@ -22,6 +22,7 @@ from ling.api.backup_health import backup_check
 from ling.api.deps import DbSession, SettingsDep
 from ling.api.guards import OwnerAuth, OwnerWriteAction
 from ling.infra.models import MemoryEpisode, MemoryRow, OutboxEvent, Turn
+from ling.ops.worker_progress import worker_progress
 
 router = APIRouter(prefix="/v1/health", tags=["health"])
 
@@ -52,7 +53,7 @@ async def collect_status(session: AsyncSession, *, data_dir: Path | None = None)
             await session.execute(
                 select(func.count())
                 .select_from(OutboxEvent)
-                .where(OutboxEvent.state == "pending")
+                .where(OutboxEvent.state == "pending", OutboxEvent.available_at <= now)
             )
         ).scalar_one()
         or 0
@@ -70,7 +71,7 @@ async def collect_status(session: AsyncSession, *, data_dir: Path | None = None)
     oldest = (
         await session.execute(
             select(func.min(OutboxEvent.created_at)).where(
-                OutboxEvent.state == "pending"
+                OutboxEvent.state == "pending", OutboxEvent.available_at <= now
             )
         )
     ).scalar_one_or_none()
@@ -92,7 +93,7 @@ async def collect_status(session: AsyncSession, *, data_dir: Path | None = None)
                 else "ok"
             ),
             "action": (
-                "检查 worker 是否在跑；积压说明记忆/关系更新没有推进"
+                "查看到期任务、最近确认和租约，确认后台是否仍在推进"
                 if pending or oldest_minutes
                 else None
             ),
@@ -111,6 +112,8 @@ async def collect_status(session: AsyncSession, *, data_dir: Path | None = None)
             ),
         }
     )
+
+    items.extend(await worker_progress(session, now, warning_minutes=OUTBOX_OLDEST_WARN_MINUTES))
 
     # --- 2) 卡住的轮次 ---
     stuck_cutoff = now - timedelta(minutes=STUCK_TURN_WARN_MINUTES)

@@ -55,6 +55,7 @@ from ling.kernel.visibility import (
     is_group_window_ref,
 )
 from ling.ops import diagnostics as diag
+from ling.ops.worker_progress import MEDIA_CONSUMER_TOPICS
 from ling.ports.channel import ChannelConnector, ChannelErrorKind, MediaFetchError
 from ling.ports.config import allows_model_fallback
 
@@ -8502,7 +8503,6 @@ PERIODIC_JOBS: tuple[PeriodicJob, ...] = (
 
 #: 普通 worker **不认领**的 topic：它们慢（分钟级），放进串行循环会把整条
 #: 队列堵死。每一个都必须有专用 worker 消费，否则事件会永远 pending。
-MEDIA_CONSUMER_TOPICS = (MEDIA_READ_TOPIC, WORK_VIDEO_TOPIC, STICKER_TAG_TOPIC)
 MEDIA_EXCLUDED_FROM_MAIN_WORKER = frozenset(MEDIA_CONSUMER_TOPICS)
 
 # 由 outbox 投递的 topic（不是周期任务，是事件驱动）。
