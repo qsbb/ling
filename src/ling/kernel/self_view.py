@@ -15,14 +15,13 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta
+from datetime import datetime
 from typing import TYPE_CHECKING
 
-from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ling.contracts.v1 import Origin, Visibility
-from ling.infra.models import User, utcnow
+from ling.infra.models import utcnow
 from ling.kernel.calendar_lineage import CalendarLineage
 from ling.kernel.materials import ChatScope, MaterialReader
 
@@ -95,8 +94,6 @@ class SelfViewBuilder:
         self._session = session
         self._calendar = CalendarLineage(session, actor_id)
         self._actor_id = actor_id
-        self._subject_id = subject_id
-        self._window_id = window_id
         # sealed 时不注入任何跨窗口自我状态（见 ADR-0004）
         self._sealed = sealed
         self._is_group = is_group
@@ -201,52 +198,29 @@ class SelfViewBuilder:
             view.dropped.append(("self_timeline", "群聊不注入自我经历"))
             return
         try:
-            from ling.domains.memory.self_timeline import SelfTimelineService
-
-            owner = await self._session.scalar(select(User.id).where(
-                User.subject_id == self._subject_id, User.role == "owner", User.disabled.is_(False),
-            ).limit(1))
-            timeline = SelfTimelineService(self._session, actor_id=self._actor_id)
-            since = utcnow() - timedelta(days=1)
-            experiences = await timeline.conversation_records(self._window_id, self._subject_id, since=since)
-            experiences += await timeline.library_records(allow_actor_private=owner is not None, since=since)
-            simulated = await timeline.simulated_records(allow_actor_private=owner is not None, since=since)
+            timeline = await self._materials.timeline()
         except Exception:  # noqa: BLE001
             view.dropped.append(("self_timeline", "读取失败"))
             return
-        visible_count = 0
-        for experience, activity in experiences:
-            if visible_count >= 3:
-                break
-            if await self._calendar.activity(activity):
-                continue
-            visible_count += 1
-            origin = Origin.user_statement if activity.origin == "user_stated" else Origin(activity.origin)
+        for experience in timeline.experiences:
+            origin = Origin.user_statement if experience.origin == "user_stated" else Origin(experience.origin)
             label = {
                 Origin.tool_receipt: "有实际工具回执的动作",
                 Origin.simulated: "模拟生活经历",
                 Origin.user_statement: "经用户确认的经历",
             }.get(origin, "有证据的角色活动")
-            visibility = (
-                Visibility.public if experience.visibility == activity.visibility == "public"
-                else Visibility.subject_private if activity.visibility in {"subject_private", "window_private"}
-                else Visibility.actor_private
-            )
             view.fragments.append(SelfFragment(
                 text=f"{label}：{experience.summary}",
                 source="self_timeline",
                 origin=origin,
-                visibility=visibility,
+                visibility=experience.visibility,
             ))
 
-        from ling.domains.activity_sources import source_current
-
-        for row in simulated:
-            if await source_current(self._session, row) and not await self._calendar.activity(row):
-                view.fragments.append(SelfFragment(text=f"模拟生活中：{row.simulation_action}",
-                                                   source="simulated_activity", origin=Origin.simulated,
-                                                   visibility=Visibility(row.visibility)))
-                break
+        if simulated := timeline.simulation:
+            view.fragments.append(SelfFragment(
+                text=f"模拟生活中：{simulated.action}", source="simulated_activity",
+                origin=Origin.simulated, visibility=simulated.visibility,
+            ))
 
 
 def projected_agenda(projection: Projection) -> str:

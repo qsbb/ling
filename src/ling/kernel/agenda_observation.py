@@ -11,8 +11,6 @@ from ling.domains.activity_sources import source_current
 from ling.domains.agenda.observation import ObservationSource, ObserveRequest, OfferedFact
 from ling.domains.agenda.observation_sources import guarded_source, register_agenda_source
 from ling.domains.evidence import EvidenceKind, parse_completion_evidence
-from ling.domains.memory.self_timeline import SelfTimelineService
-from ling.domains.persona.living_state import LIVING_STATE_FILENAME, LivingStateStore
 from ling.domains.presence.body import rest
 from ling.infra.agenda_source_refs import source_timestamp
 from ling.infra.models import (
@@ -91,15 +89,11 @@ def _sources(db: AsyncSession, settings: Settings | None) -> dict[str, Observati
     async def living_state(q: ObserveRequest) -> Iterable[OfferedFact]:
         if settings is None:
             return []
-        state = LivingStateStore(settings.data_dir / LIVING_STATE_FILENAME).get(q.actor_id)
-        if not state:
+        reading = MaterialReader(db, q).living_state(settings.data_dir)
+        if reading is None:
             return []
-        # Keep the stored source and key stable for revalidation. Include provenance
-        # in the revision so even a manual confirmation of an equal value is visible.
         return [OfferedFact(
-            "last_self_assessment", q.actor_id, "角色状态",
-            f"{state.mood_source}:{state.mood_label[:40]}:{state.battery_source}:{state.social_battery:.2f}",
-            text=state.observation(),
+            "last_self_assessment", q.actor_id, "角色状态", reading.revision, text=reading.text,
         )]
 
     async def goals(q: ObserveRequest, keys: frozenset[str] | None = None) -> Iterable[OfferedFact]:
@@ -115,23 +109,18 @@ def _sources(db: AsyncSession, settings: Settings | None) -> dict[str, Observati
         ) for row in rows if _clip(row.title, 100)]
 
     async def actual(q: ObserveRequest, keys: frozenset[str] | None = None) -> Iterable[OfferedFact]:
-        # Most recent witnessed actions, not scheduled segment titles.
-        visibility = ("public",) if q.audience == "recipient" else ("public", "actor_private")
-        records = await SelfTimelineService(db, actor_id=q.actor_id).library_records(
-            allow_actor_private=q.audience == "actor",
-            since=q.now - timedelta(days=3) if keys is None else None,
-            limit=5 if keys is None else None, experience_ids=keys,
-        )
+        records = await MaterialReader(db, q).timeline(keys)
         items: list[OfferedFact] = [
             OfferedFact(
-                exp.id, q.actor_id, f"有证据的经过（{exp.origin}）", source_timestamp(exp.updated_at),
+                exp.key, q.actor_id, f"有证据的经过（{exp.origin}）", exp.revision,
                 text=_clip(exp.summary, 130), observed_at=exp.occurred_at,
-                visibility="public" if exp.visibility == act.visibility == "public" else "actor_private",
+                visibility="public" if exp.visibility == "public" else "actor_private",
             )
-            for exp, act in records if exp.occurred_at <= q.now and _clip(exp.summary, 130)
+            for exp in records.experiences if _clip(exp.summary, 130)
         ]
-        if q.audience == "recipient":
+        if q.audience == "recipient" or q.mode == "work":
             return items
+        visibility = ("public", "actor_private")
         busy_query = select(ActivityRow).where(
             ActivityRow.actor_id == q.actor_id, ActivityRow.state == "running",
             ActivityRow.visibility.in_(visibility), ActivityRow.started_at <= q.now,

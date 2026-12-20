@@ -3,14 +3,27 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import dataclass
-from datetime import datetime
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta
+from pathlib import Path
 
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from ling.contracts.v1 import Visibility
+from ling.domains.activity_sources import source_current
 from ling.domains.agenda.observation import ObserveRequest
+from ling.domains.memory.self_timeline import SelfTimelineService
+from ling.domains.persona.living_state import (
+    LIVING_STATE_FILENAME,
+    LivingStateStore,
+    render_living_state_hint,
+)
 from ling.domains.presence.service import PresenceService, PresenceView
-from ling.infra.models import PresenceState
+from ling.domains.proactive.unsent_drafts import DraftSelection, UnsentDraftStore
+from ling.infra.agenda_source_refs import source_timestamp
+from ling.infra.models import ActivityRow, PresenceState, SelfExperienceRow, User
+from ling.kernel.calendar_lineage import CalendarLineage
 from ling.ports.config import LifePolicy
 from ling.settings.service import published_life_policy
 
@@ -24,6 +37,8 @@ class ChatScope:
     sealed: bool
     is_group: bool
     policy: LifePolicy | None = None
+    purge_open: bool = False
+    window_visibility: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -37,6 +52,34 @@ class PresenceReading:
     status: PresenceView
     meters: Mapping[str, int]
     revision: int | None
+
+
+@dataclass(frozen=True, slots=True)
+class StateReading:
+    text: str = field(repr=False)
+    revision: str = field(repr=False)
+
+
+@dataclass(frozen=True, slots=True)
+class ExperienceReading:
+    key: str
+    revision: str
+    occurred_at: datetime
+    summary: str = field(repr=False)
+    origin: str
+    visibility: Visibility
+
+
+@dataclass(frozen=True, slots=True)
+class Simulation:
+    action: str = field(repr=False)
+    visibility: Visibility
+
+
+@dataclass(frozen=True, slots=True)
+class TimelineReading:
+    experiences: tuple[ExperienceReading, ...] = ()
+    simulation: Simulation | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -62,3 +105,122 @@ class MaterialReader:
         meters = {} if isinstance(q, ChatScope) else await service.planning(q.now)
         status = await service.snapshot(now=q.now)
         return PresenceReading(status, meters, row.revision if row is not None else None)
+
+    def living_state(self, data_dir: Path) -> StateReading | None:
+        q = self.request
+        if isinstance(q, WorkScope):
+            return None
+        if isinstance(q, ObserveRequest):
+            if q.audience != "actor" or q.mode == "work":
+                return None
+        elif q.sealed or q.purge_open:
+            return None
+
+        state = LivingStateStore(data_dir / LIVING_STATE_FILENAME).get(q.actor_id)
+        if state is None:
+            return None
+        if isinstance(q, ChatScope):
+            hint = render_living_state_hint(state, now=q.now)
+            return StateReading(hint, state.updated_at) if hint else None
+        # This revision is part of existing agenda bindings. An equal value
+        # with a changed attribution is a different observation.
+        revision = (
+            f"{state.mood_source}:{state.mood_label[:40]}:"
+            f"{state.battery_source}:{state.social_battery:.2f}"
+        )
+        return StateReading(state.observation(), revision)
+
+    def draft(self, store: UnsentDraftStore) -> DraftSelection | None:
+        q = self.request
+        if not isinstance(q, ChatScope) or q.sealed or q.is_group or q.purge_open:
+            return None
+        if q.window_visibility not in {"window_private", "subject_private"}:
+            return None
+        if not q.subject_id or not q.window_id:
+            return None
+        # Drafts are addressed to a subject. Only the caller knows whether the
+        # full text survived budgeting or reached a committed turn.
+        return store.candidate(
+            subject_id=q.subject_id,
+            is_group=q.is_group,
+            purge_open=q.purge_open,
+            now=q.now,
+        )
+
+    async def timeline(self, keys: frozenset[str] | None = None) -> TimelineReading:
+        q = self.request
+        if isinstance(q, WorkScope):
+            return TimelineReading()
+        since: datetime | None
+        if isinstance(q, ChatScope):
+            if q.sealed or q.is_group or q.purge_open or keys is not None:
+                return TimelineReading()
+            since = q.now - timedelta(days=1)
+            private = (
+                await self.db.scalar(
+                    select(User.id)
+                    .where(
+                        User.subject_id == q.subject_id,
+                        User.role == "owner",
+                        User.disabled.is_(False),
+                    )
+                    .limit(1)
+                )
+                is not None
+            )
+            limit = None
+        else:
+            if q.mode == "work":
+                return TimelineReading()
+            private = q.audience == "actor"
+            # Previously selected facts are rechecked by exact key, independently
+            # of the rolling preview and the number of newer activities.
+            since = q.now - timedelta(days=3) if keys is None else None
+            limit = 5 if keys is None else None
+
+        timeline = SelfTimelineService(self.db, actor_id=q.actor_id)
+        calendar = CalendarLineage(self.db, q.actor_id) if isinstance(q, ChatScope) else None
+        pairs: list[tuple[SelfExperienceRow, ActivityRow]] = []
+        if isinstance(q, ChatScope) and since is not None:
+            pairs.extend(
+                await timeline.conversation_records(q.window_id, q.subject_id, since=since)
+            )
+        pairs.extend(
+            await timeline.library_records(
+                allow_actor_private=private,
+                since=since,
+                limit=limit,
+                experience_ids=keys,
+            )
+        )
+        visible: list[ExperienceReading] = []
+        for experience, activity in pairs:
+            if experience.occurred_at > q.now:
+                continue
+            if calendar and await calendar.activity(activity):
+                continue
+            visibility = Visibility.actor_private
+            if experience.visibility == activity.visibility == "public":
+                visibility = Visibility.public
+            elif calendar and activity.visibility in {"subject_private", "window_private"}:
+                visibility = Visibility.subject_private
+            visible.append(
+                ExperienceReading(
+                    experience.id,
+                    source_timestamp(experience.updated_at),
+                    experience.occurred_at,
+                    experience.summary,
+                    experience.origin,
+                    visibility,
+                )
+            )
+            if calendar and len(visible) == 3:
+                break
+        if calendar and since is not None:
+            for row in await timeline.simulated_records(allow_actor_private=private, since=since):
+                if await source_current(self.db, row) and not await calendar.activity(row):
+                    return TimelineReading(
+                        tuple(visible),
+                        Simulation(row.simulation_action, Visibility(row.visibility)),
+                    )
+        return TimelineReading(tuple(visible))

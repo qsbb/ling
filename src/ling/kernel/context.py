@@ -93,6 +93,7 @@ from ling.infra.models import MemoryEpisode, MemoryRow, MessageAttachment
 from ling.infra.platform_window import split_window_ref
 from ling.kernel.living_effects import visible_statements
 from ling.kernel.living_hooks import MENTION_POLICIES_FILENAME, read_mention_policies
+from ling.kernel.materials import ChatScope, MaterialReader
 
 # 提示词分区注册表：车道清单、预算、牺牲次序、保护集合、展示分组的**唯一**来源。
 # 本文件不再手写任何一份车道表——下面那些模块级别名全是注册表的派生值。
@@ -840,16 +841,12 @@ class ContextCompiler:
             return "stranger"
 
     async def _living_soul_context(
-        self, snapshot: AudienceSnapshot, *, is_group: bool, purge_open: bool, current_turn_id: str | None = None,
+        self, snapshot: AudienceSnapshot, *, materials: MaterialReader, is_group: bool,
+        purge_open: bool, current_turn_id: str | None = None,
     ) -> list[ContextContribution]:
         if purge_open or not snapshot.allows_long_term_memory():
             return []
 
-        from ling.domains.persona.living_state import (
-            LIVING_STATE_FILENAME,
-            LivingStateStore,
-            render_living_state_hint,
-        )
         from ling.domains.relationship.strata import (
             STRATA_FILENAME,
             RelationalStance,
@@ -980,11 +977,9 @@ class ContextCompiler:
             ))
 
         try:
-            state = LivingStateStore(data_dir / LIVING_STATE_FILENAME).get(self._actor_id)
-            text = render_living_state_hint(state, now=now) if state is not None else ""
-            if text:
+            if reading := materials.living_state(data_dir):
                 contributions.append(ContextContribution(
-                    lane="self_state", text=text, origin=Origin.simulated, visibility=Visibility.actor_private,
+                    lane="self_state", text=reading.text, origin=Origin.simulated, visibility=Visibility.actor_private,
                     token_budget=160,
                 ))
         except Exception as exc:  # noqa: BLE001 - 本地存储失败不阻断对话
@@ -2675,10 +2670,16 @@ class ContextCompiler:
         # **空文本的车道整条不发**：一条 `content=""` 的 system 消息既没有任何
         # 信息，又会在快照里变成一个"看起来注入了、其实是空的"块。任何车道
         # （不只是人设）渲染出空串时都不该占消息位。
+        materials = MaterialReader(self._session, ChatScope(
+            self._actor_id, snapshot.frozen_at, snapshot.subject_id, snapshot.window_id,
+            sealed=not snapshot.allows_long_term_memory(), is_group=is_group or snapshot.is_group,
+            purge_open=purge_in_progress, window_visibility=snapshot.window_visibility,
+        ))
         living_contributions: list[ContextContribution] = []
         try:
             living_contributions = await self._living_soul_context(
-                snapshot, is_group=is_group, purge_open=purge_in_progress, current_turn_id=current_turn_id,
+                snapshot, materials=materials, is_group=is_group, purge_open=purge_in_progress,
+                current_turn_id=current_turn_id,
             )
         except Exception as exc:  # noqa: BLE001 - 可选上下文的装配失败不阻断对话
             logger.debug("活人演化上下文不可用 type=%s", type(exc).__name__)
@@ -2710,22 +2711,18 @@ class ContextCompiler:
         contributions.extend(living_contributions)
         draft_selection = None
         draft_contribution = None
-        if not is_group and not purge_in_progress and snapshot.allows_long_term_memory():
-            try:
-                data_dir = self._data_dir if self._data_dir is not None else get_settings().data_dir
-                drafts = UnsentDraftStore(data_dir / UNSENT_DRAFTS_FILENAME)
-                draft_selection = drafts.candidate(
-                    subject_id=subject_id, is_group=snapshot.is_group, purge_open=purge_in_progress,
-                    now=snapshot.frozen_at,
+        try:
+            data_dir = self._data_dir if self._data_dir is not None else get_settings().data_dir
+            drafts = UnsentDraftStore(data_dir / UNSENT_DRAFTS_FILENAME)
+            draft_selection = materials.draft(drafts)
+            if draft_selection is not None:
+                draft_contribution = ContextContribution(
+                    lane="self_state", text=draft_selection.prompt,
+                    origin=Origin.simulated, visibility=Visibility.subject_private, token_budget=120,
                 )
-                if draft_selection is not None:
-                    draft_contribution = ContextContribution(
-                        lane="self_state", text=draft_selection.prompt,
-                        origin=Origin.simulated, visibility=Visibility.subject_private, token_budget=120,
-                    )
-                    contributions.append(draft_contribution)
-            except Exception as exc:  # Optional file data must not interrupt dialogue.
-                logger.debug("未发草稿上下文不可用 type=%s", type(exc).__name__)
+                contributions.append(draft_contribution)
+        except Exception as exc:  # Optional file data must not interrupt dialogue.
+            logger.debug("未发草稿上下文不可用 type=%s", type(exc).__name__)
         contributions = [c for c in contributions if c.text.strip()]
 
         capped: list[ContextContribution] = []
