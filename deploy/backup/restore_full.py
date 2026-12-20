@@ -401,7 +401,7 @@ def replay_memory_privacy(
     docker(
         "run", "--rm", "-i", "--pull", "never", "--network", f"container:{container}",
         "-e", "LING_DATABASE_URL", "--entrypoint", "python", image,
-        "-m", "ling.domains.memory.restore_privacy",
+        *restore_entrypoint("ling.kernel.restore_privacy", "ling.domains.memory.restore_privacy"),
         source=request, values={"LING_DATABASE_URL": f"postgresql+asyncpg://ling:{password}@127.0.0.1/ling"},
         timeout=180,
     )
