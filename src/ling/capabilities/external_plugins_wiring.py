@@ -92,6 +92,9 @@ def external_tool_handler(plugin: ExternalPluginRow, spec: ToolSpec, name: str) 
             current = await service.get(plugin_id)
             if current is None or current.updated_at != updated_at:
                 raise PluginServiceError("插件登记已变更")
+            # This session has only read the registration. Keep its revision for the
+            # host's per-operation check, but give the connection back before HTTP.
+            await session.commit()
             effects = HostStateEffects()
             try:
                 text = await service.invoke(
