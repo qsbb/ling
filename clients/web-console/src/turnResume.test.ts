@@ -121,14 +121,13 @@ describe('applyResumeEvent', () => {
     expect(second.cursor).toBe(2);
   });
 
-  it('尝试号变了就作废旧游标与旧正文', () => {
+  it('原尝试的续传不能接管另一次尝试', () => {
     const first = fold(initialResumeProgress(''), [resumed({ complete: true }), delta(1, '旧')]);
     const second = fold(first, [
       resumed({ complete: true, from: 1, attempt: 2 }),
       { event: 'delta', data: { turn_id: TURN_ID, attempt: 2, sequence: 1, text: '新' } },
     ]);
-    expect(second.text).toBe('新');
-    expect(second.attempt).toBe(2);
+    expect(second).toEqual(first);
   });
 
   it('turn.finished 记下终态', () => {
@@ -370,6 +369,11 @@ describe('续传撤回结果的归属', () => {
     const final = finished('completed');
     const data = { ...final.data, decision: 'recall', recall_result: receipt, ...change };
     const progress = fold(initialResumeProgress(''), [resumed({}), { ...final, data }]);
+    if ('attempt' in change || 'turn_id' in change) {
+      expect(progress.finished).toBe(false);
+      expect(() => buildRecoveredFinal(TURN_ID, progress, [])).toThrow();
+      return;
+    }
     const recovered = buildRecoveredFinal(TURN_ID, progress, []);
     expect(recovered.data.decision).not.toBe('recall');
     expect(recovered.data.recall_result).toBeUndefined();
@@ -380,8 +384,67 @@ describe('续传撤回结果的归属', () => {
     const data = { ...final.data, decision: 'recall', recall_result: receipt };
     const progress = fold(initialResumeProgress(''), [resumed({}), { ...final, data }]);
     expect(buildRecoveredFinal(TURN_ID, progress, []).data.recall_result).toEqual(receipt);
-    const next = applyResumeEvent(progress, resumed({ attempt: 2, state: 'streaming' }));
+    const next = applyResumeEvent(initialResumeProgress(''), resumed({ attempt: 2, state: 'streaming' }));
     expect(next.finished).toBe(false);
-    expect(buildRecoveredFinal(TURN_ID, next, []).data.recall_result).toBeUndefined();
+    expect(next.recall).toBeUndefined();
+    expect(() => buildRecoveredFinal(TURN_ID, next, [])).toThrow();
+  });
+});
+
+describe('按原尝试查询', () => {
+  it('首个 GET 就带已知尝试，不串用其他轮、前次尝试或未知状态', async () => {
+    const calls: Array<[number, number | null]> = [];
+    const frame = (event: string, data: Record<string, unknown>) =>
+      ({ event, data: { turn_id: TURN_ID, attempt: 4, ...data } });
+    const outcome = await followTurnResume({
+      turnId: TURN_ID, initialAttempt: 4, initialText: '半句', sleep: noSleep,
+      signal: new AbortController().signal,
+      fetchResume: async (since, attempt) => {
+        calls.push([since, attempt]);
+        return calls.length === 1 ? sse([
+          resumed({ attempt: 4, complete: true }),
+          frame('delta', { sequence: 1, text: '新' }),
+          frame('delta', { sequence: 2, text: '别轮', turn_id: 'other' }),
+          frame('turn.snapshot', { attempt: 3, text: '错' }),
+          resumed({ attempt: 3, complete: true }),
+          frame('turn.finished', { attempt: 3, state: 'failed' }),
+          frame('turn.finished', { state: 'unknown' }),
+        ]) : sse([
+          frame('delta', { sequence: 2, text: '回复' }),
+          frame('turn.finished', { state: 'stopped', retriable: false }),
+        ]);
+      },
+    });
+    expect(calls).toEqual([[0, 4], [1, 4]]);
+    expect(outcome.progress).toMatchObject({ state: 'stopped', text: '新回复', retriable: false });
+    const stale = { ...message({ state: 'stopped', text: '旧' }), attempt: 3 };
+    expect(buildRecoveredFinal(TURN_ID, outcome.progress, [stale]).data)
+      .toMatchObject({ message: null, retriable: false, text: '新回复' });
+  });
+
+  it('409 不改成查询当前尝试，不把部分输出当作失败', async () => {
+    let requests = 0;
+    const outcome = await followTurnResume({
+      turnId: TURN_ID, initialAttempt: 4, initialText: '半句', sleep: noSleep,
+      signal: new AbortController().signal,
+      fetchResume: async () => { requests++; throw { status: 409 }; },
+    });
+    expect(requests).toBe(1);
+    expect(outcome).toMatchObject({ kind: 'gave_up', reason: 'conflict',
+      progress: { finished: false, text: '半句', attempt: 4 } });
+  });
+
+  it('保留延期和明确的禁止重试，不从缺失的消息推测沉默', () => {
+    const deferred = { turn_id: TURN_ID, attempt: 1, applied_seconds: 90 };
+    const progress = fold(initialResumeProgress(''), [
+      resumed({}), { event: 'turn.deferred', data: deferred }, finished('completed'),
+    ]);
+    expect(progress.deferred).toEqual(deferred);
+    const empty = fold(initialResumeProgress(''), [resumed({}), finished('completed')]);
+    expect(buildRecoveredFinal(TURN_ID, empty, []).data.decision).toBeUndefined();
+    const denied = fold(initialResumeProgress(''), [
+      resumed({}), { event: 'turn.finished', data: { ...finished('failed').data, retriable: false } },
+    ]);
+    expect(buildRecoveredFinal(TURN_ID, denied, []).data.error?.retriable).toBe(false);
   });
 });

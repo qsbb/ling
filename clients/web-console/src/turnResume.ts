@@ -18,14 +18,38 @@
  * 隔一会儿按游标再要一次，直到 `turn.finished`、连续失败或超时。
  */
 import { consumeSse, StreamAbortError } from './sse';
-import type { ChatMessage, SseEvent, TurnFinalData, TurnState } from './types';
+import type { ChatMessage, SseEvent, TurnDeferredData, TurnFinalData } from './types';
+
+export type TerminalState = 'completed' | 'failed' | 'stopped';
+export type TurnReceipt = TurnFinalData & { attempt?: number; retriable?: boolean };
+
+export function isTerminalState(value: unknown): value is TerminalState {
+  return value === 'completed' || value === 'stopped' || value === 'failed';
+}
+
+/** 老版服务端可能省略尝试号；不得把未知当作第一次。 */
+export function attemptOf(data: object): number | null {
+  const value = 'attempt' in data ? data.attempt : null;
+  return typeof value === 'number' && Number.isSafeInteger(value) && value > 0 ? value : null;
+}
+
+export function matchesTurn(data: object, turnId: string | null, attempt: number | null): boolean {
+  if ('turn_id' in data && turnId && data.turn_id !== turnId) return false;
+  if (!('attempt' in data) || data.attempt == null) return true;
+  const actual = attemptOf(data);
+  return actual !== null && (attempt === null || actual === attempt);
+}
 
 export interface ResumeProgress {
+  turnId?: string;
+  deferred?: TurnDeferredData;
+  decision?: string;
+  retriable?: boolean;
   /** 目前能拼出来的正文。 */
   text: string;
   /** 已拿到的最后一段续传序号；0 表示还没拿到任何带序号的片段。 */
   cursor: number;
-  /** 服务端认定的尝试号；第一次续传之前未知。 */
+  /** 优先沿用实时流给出的尝试号。 */
   attempt: number | null;
   /** 服务端最后报的轮次状态。 */
   state: string | null;
@@ -52,46 +76,45 @@ function stringField(data: Record<string, unknown>, key: string): string | null 
 /** 把一帧续传事件折进进度里。纯函数：同一帧重复到达不会让正文重复。 */
 export function applyResumeEvent(progress: ResumeProgress, event: SseEvent): ResumeProgress {
   const data = event.data;
+  const turnId = progress.turnId ?? stringField(data, 'turn_id') ?? undefined;
+  if (!matchesTurn(data, turnId ?? null, progress.attempt) || progress.finished) return progress;
+  const attempt = attemptOf(data) ?? progress.attempt;
+  const current = { ...progress, turnId, attempt };
   switch (event.event) {
     case 'turn.resumed': {
-      const attempt = numberField(data, 'attempt') ?? progress.attempt;
-      const from = numberField(data, 'from') ?? 0;
-      const state = stringField(data, 'state') ?? progress.state;
-      let { text, cursor } = progress;
-      // 换了一次尝试：旧游标和旧正文都属于上一次，作废。
-      if (progress.attempt !== null && attempt !== progress.attempt) {
-        text = '';
-        cursor = 0;
-      }
-      // 从头完整重放：接下来的 delta 就是全文，在空白上重建。
-      if (data.complete === true && from === 0) {
-        text = '';
-        cursor = 0;
-      }
-      return { attempt, state, text, cursor, finished: false };
+      const reset = data.complete === true && (numberField(data, 'from') ?? 0) === 0;
+      return {
+        ...current,
+        state: stringField(data, 'state') ?? progress.state,
+        retriable: typeof data.retriable === 'boolean' ? data.retriable : progress.retriable,
+        ...(reset ? { text: '', cursor: 0 } : {}),
+      };
     }
+    case 'turn.deferred':
+      return { ...current, deferred: data as unknown as TurnDeferredData };
     case 'turn.snapshot': {
       // 片段已清理，服务端给的是权威快照：整段替换，不是追加。
       const text = stringField(data, 'text');
-      return text === null ? progress : { ...progress, text };
+      return text === null ? progress : { ...current, text };
     }
     case 'delta': {
       const chunk = stringField(data, 'text');
       if (!chunk) return progress;
       const sequence = numberField(data, 'sequence');
-      if (sequence === null) return { ...progress, text: progress.text + chunk };
+      if (sequence === null) return { ...current, text: progress.text + chunk };
       if (sequence <= progress.cursor) return progress;
-      return { ...progress, text: progress.text + chunk, cursor: sequence };
+      return { ...current, text: progress.text + chunk, cursor: sequence };
     }
     case 'turn.finished': {
-      const state = stringField(data, 'state') ?? progress.state;
-      const turnId = stringField(data, 'turn_id');
-      const attempt = numberField(data, 'attempt');
-      const recall = state === 'completed' && data.decision === 'recall' && turnId
-        && attempt !== null && attempt === progress.attempt
+      if (!isTerminalState(data.state) || data.superseded === true) return progress;
+      const decision = stringField(data, 'decision') ?? undefined;
+      const recall = data.state === 'completed' && decision === 'recall' && turnId === data.turn_id && turnId
         ? { turnId, result: data.recall_result as TurnFinalData['recall_result'] }
         : undefined;
-      return { ...progress, state, finished: true, recall };
+      return {
+        ...current, state: data.state, finished: true, decision, recall,
+        retriable: typeof data.retriable === 'boolean' ? data.retriable : progress.retriable,
+      };
     }
     default:
       return progress;
@@ -104,7 +127,7 @@ export type FollowOutcome =
       kind: 'gave_up';
       progress: ResumeProgress;
       /** deadline：等太久；errors：连续失败；forbidden：轮次不存在或无权访问。 */
-      reason: 'deadline' | 'errors' | 'forbidden';
+      reason: 'deadline' | 'errors' | 'forbidden' | 'conflict';
       error: unknown;
     };
 
@@ -112,6 +135,8 @@ export interface FollowOptions {
   fetchResume: (since: number, attempt: number | null, signal: AbortSignal) => Promise<Response>;
   signal: AbortSignal;
   initialText: string;
+  turnId?: string;
+  initialAttempt?: number | null;
   onProgress?: (progress: ResumeProgress) => void;
   /** 两次续传之间的等待（毫秒），用完后沿用最后一个。 */
   delays?: readonly number[];
@@ -245,7 +270,11 @@ export async function followTurnResume(options: FollowOptions): Promise<FollowOu
     setTimer = (callback: () => void, ms: number): unknown => setTimeout(callback, ms),
     clearTimer = (handle: unknown) => clearTimeout(handle as ReturnType<typeof setTimeout>),
   } = options;
-  let progress = initialResumeProgress(options.initialText);
+  let progress: ResumeProgress = {
+    ...initialResumeProgress(options.initialText),
+    turnId: options.turnId,
+    attempt: options.initialAttempt ?? null,
+  };
   const startedAt = now();
   let consecutiveErrors = 0;
   let lastError: unknown = null;
@@ -271,9 +300,12 @@ export async function followTurnResume(options: FollowOptions): Promise<FollowOu
       onProgress?.(progress);
       if (progress.finished) return { kind: 'finished', progress };
     } catch (error) {
-      if (isAbort(error)) throw new StreamAbortError();
+      if (isAbort(error) && signal.aborted) throw new StreamAbortError();
+      if (progress.finished) return { kind: 'finished', progress };
+      onProgress?.(progress);
       lastError = error;
       const status = httpStatus(error);
+      if (status === 409) return { kind: 'gave_up', progress, reason: 'conflict', error };
       if (status === 401 || status === 403 || status === 404) {
         return { kind: 'gave_up', progress, reason: 'forbidden', error };
       }
@@ -295,7 +327,7 @@ export const DEFERRED_FALLBACK_REASON = '她说等会儿再回';
 
 export interface RecoveredFinal {
   eventName: 'turn.completed' | 'turn.stopped' | 'turn.failed';
-  data: TurnFinalData;
+  data: TurnReceipt;
 }
 
 /**
@@ -307,7 +339,10 @@ export function buildRecoveredFinal(
   progress: ResumeProgress,
   page: readonly ChatMessage[],
 ): RecoveredFinal {
-  const state = (progress.state ?? 'failed') as TurnState;
+  const { state } = progress;
+  if (!progress.finished || !isTerminalState(state) || (progress.turnId && progress.turnId !== turnId)) {
+    throw new Error('轮次结果尚未确认');
+  }
   const eventName: RecoveredFinal['eventName'] =
     state === 'completed' ? 'turn.completed' : state === 'stopped' ? 'turn.stopped' : 'turn.failed';
   if (eventName === 'turn.completed' && progress.recall?.turnId === turnId) {
@@ -320,20 +355,25 @@ export function buildRecoveredFinal(
   let user: ChatMessage | null = null;
   for (const message of page) {
     if (message.turn_id !== turnId) continue;
-    if (message.role === 'actor' && (actor === null || message.sequence > actor.sequence)) {
+    if (message.role === 'actor' && matchesTurn(message, turnId, progress.attempt)
+        && message.state === state && (actor === null || message.sequence > actor.sequence)) {
       actor = message;
     } else if (message.role === 'user' && user === null) {
       user = message;
     }
   }
-  const data: TurnFinalData = {
+  const data: TurnReceipt = {
+    retriable: progress.retriable,
+    attempt: progress.attempt ?? undefined,
     turn_id: turnId,
     state,
     message: actor,
     model_label: actor?.model_label ?? null,
   };
   if (actor === null) data.text = progress.text;
-  if (eventName === 'turn.completed' && actor === null && !progress.text.trim()) {
+  if (eventName === 'turn.completed' && actor === null && (
+    progress.decision === 'silence' || user?.handled_as === 'ignored' || user?.handled_as === 'deferred'
+  )) {
     // 完成了、没有正文、也没有落库的回复：这一轮是她选择不回，或者她说了
     // 过一会儿再回。两者都不留空气泡、把说明挂到用户消息上（处置同沉默），
     // 区别只在说法——理由以用户消息上的处置为准。
@@ -347,7 +387,7 @@ export function buildRecoveredFinal(
     }
   }
   if (eventName === 'turn.failed') {
-    data.error = { code: actor?.error_code ?? 'internal', message: '生成失败', retriable: true };
+    data.error = { code: actor?.error_code ?? 'internal', message: '生成失败', retriable: progress.retriable ?? true };
   }
   return { eventName, data };
 }
