@@ -48,6 +48,28 @@ class PluginRejected(RuntimeError):
     """The endpoint returned a well-formed error or refused the capability."""
 
 
+@dataclass
+class HostStateEffects:
+    """Only count host receipts returned after the state transaction committed."""
+
+    writes: int = 0
+    denied: bool = False
+    failed: bool = False
+
+    def record(self, calls: list[HostCall], results: list[HostResult]) -> None:
+        receipts = {item.call_id: item for item in results}
+        if len(receipts) != len(results) or receipts.keys() != {call.call_id for call in calls}:
+            raise PluginUnavailable("宿主回执与请求不匹配")
+        for call in calls:
+            receipt = receipts[call.call_id]
+            if not receipt.ok:
+                self.failed = True
+                if receipt.error == "capability_not_granted":
+                    self.denied = True
+            elif call.op == "set":
+                self.writes += 1
+
+
 @dataclass(frozen=True)
 class PluginHealth:
     ok: bool
@@ -129,6 +151,7 @@ class PluginClient:
         params: dict[str, Any],
         request_id: str,
         host_executor: Any | None = None,
+        effects: HostStateEffects | None = None,
     ) -> str:
         """Run one tool/command call; optional ``host_executor`` handles host_calls.
 
@@ -136,6 +159,7 @@ class PluginClient:
         It is only called for capabilities the plugin declared and the admin granted;
         the caller (runtime service) enforces that before invoking this method.
         """
+        effects = effects or HostStateEffects()
         host_results: list[HostResult] = []
         for _round in range(MAX_HOST_ROUNDS):
             request = InvokeRequest(
@@ -147,6 +171,12 @@ class PluginClient:
                 host_results=host_results,
             )
             payload = await self._post(endpoint, INVOKE_PATH, request.model_dump(mode="json"))
+            # Deliver the refused batch to the plugin, but never let its text
+            # upgrade the host decision or initiate another batch after failure.
+            if effects.failed:
+                raise PluginRejected("宿主状态操作未全部成功")
+            if payload.get("request_id") != request_id:
+                raise PluginUnavailable("插件回执与请求不匹配")
             if "error" in payload:
                 try:
                     failure = InvokeFailure.model_validate(payload)
@@ -164,10 +194,15 @@ class PluginClient:
                 return text[:8000]
             if host_executor is None:
                 raise PluginRejected("插件请求了未授权的宿主能力")
+            if len({call.call_id for call in success.host_calls}) != len(success.host_calls):
+                raise PluginRejected("同批宿主调用标识重复")
+            if _round + 1 == MAX_HOST_ROUNDS:
+                raise PluginRejected("插件宿主调用次数超过上限")
             result = host_executor(success.host_calls, request_id)
             if asyncio.iscoroutine(result):
                 result = await result
-            host_results = list(result)
+            host_results = [HostResult.model_validate(item) for item in result]
+            effects.record(success.host_calls, host_results)
         raise PluginRejected("插件宿主调用次数超过上限")
 
     async def emit_event(self, *, endpoint: str, event: PluginEvent) -> bool:

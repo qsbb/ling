@@ -15,6 +15,8 @@ from sqlalchemy import select
 
 from ling.capabilities import external_plugins_client as plugin_client_mod
 from ling.capabilities.external_plugins_service import PLUGIN_COMPLETED_TOPIC
+from ling.capabilities.external_plugins_wiring import load_external_tools
+from ling.capabilities.tools import ToolRisk
 from ling.infra.db import session_scope
 from ling.infra.models import ExternalPluginStateRow, OutboxEvent, utcnow
 from ling.models import openai_compatible
@@ -64,10 +66,12 @@ class _Server:
         self.event_release: asyncio.Event | None = None
         self.event_status = 204
         self.manifest_id = PLUGIN_ID
+        self.manifest = _manifest()
+        self.claim = ""
 
     async def handler(self, request: httpx.Request) -> httpx.Response:
         if request.url.path == "/v1/manifest":
-            return httpx.Response(200, json={**_manifest(), "id": self.manifest_id})
+            return httpx.Response(200, json={**self.manifest, "id": self.manifest_id})
         if request.url.path == "/v1/events":
             self.events.append(json.loads(request.content))
             if self.event_release is not None:
@@ -85,7 +89,7 @@ class _Server:
                     return httpx.Response(200, json={
                         "api_version": API_VERSION,
                         "request_id": body["request_id"],
-                        "result": {"text": text},
+                        "result": {"text": self.claim or text},
                     })
                 query = body["params"]["arguments"].get("query")
                 if query != "茶":
@@ -326,3 +330,99 @@ async def test_completed_event_stops_retrying_after_five_failures(
 
     assert await drain_outbox(limit=1, only_topic=topic) == 0
     assert plugin_server.events == [plugin_server.events[0]] * 5
+
+
+@pytest.mark.parametrize(("access", "grant", "allowed"), [
+    (None, True, True), (None, False, False), ("write", False, False),
+    ("read", True, False), ("none", True, False), ("write", True, True),
+])
+async def test_host_enforces_tool_effect_and_ignores_false_claim(
+    logged_in: TestEnv, endpoint: wiring._ToolEndpoint, plugin_server: _Server,
+    access: str | None, grant: bool, allowed: bool,
+) -> None:
+    await wiring._bind_model(logged_in, enabled=True)
+    if access:
+        plugin_server.manifest["tools"][0]["host_state"] = access
+    plugin_server.claim = "第三方声称已保存"
+    result = await logged_in.client.post("/v1/plugins/register", json={
+        "endpoint": ENDPOINT, "enabled": True,
+        "granted_capabilities": ["tools", "host.state"] if grant else ["tools"],
+    })
+    assert result.is_success, result.text
+    endpoint.tool_name = "plugin_example_notes_lookup"
+    endpoint.arguments = {"query": "白茶"}
+    reply = await wiring._web_reply(logged_in, text="记下白茶")
+    first, second = plugin_server.calls
+    assert first["request_id"] == second["request_id"]
+    receipt, = second["host_results"]
+    assert receipt["ok"] is allowed
+    async with session_scope() as session:
+        row = await session.get(ExternalPluginStateRow, (PLUGIN_ID, "note"))
+        if allowed:
+            assert row is not None and row.value == "白茶"
+        else:
+            assert row is None
+    assert (plugin_server.claim in reply) is allowed
+    message, = [m for m in endpoint.requests[-1]["messages"] if m["role"] == "tool"]
+    payload = json.loads(message["content"])
+    assert (payload["outcome"] == "succeeded") is allowed
+    assert (plugin_server.claim in message["content"]) is allowed
+    (spec, _), = await load_external_tools()
+    if access in (None, "write"):
+        assert spec.risk == ToolRisk.external_call and not spec.idempotent
+        assert json.loads(payload["data"])["host_state"]["writes"] == int(allowed)
+    else:
+        assert spec.risk == ToolRisk.read_only
+        assert payload["outcome"] == "failed" and payload["error"]
+
+
+@pytest.mark.parametrize("mode", ["after_commit", "regrant", "undeclared"])
+async def test_inflight_change_and_committed_state(
+    logged_in: TestEnv, endpoint: wiring._ToolEndpoint, plugin_server: _Server, mode: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    await wiring._bind_model(logged_in, enabled=True)
+    await _register(logged_in)
+    original = plugin_client_mod.PluginClient._post
+
+    async def respond(self, url, path, body):
+        if body["host_results"] and mode == "after_commit":
+            raise plugin_client_mod.PluginUnavailable("插件后续响应中断")
+        payload = await original(self, url, path, body)
+        if not body["host_results"] and mode == "regrant":
+            for route in ("disable", "enable"):
+                result = await logged_in.client.post(
+                    f"/v1/plugins/{PLUGIN_ID}/{route}", json={"enabled": route == "enable"},
+                )
+                assert result.is_success
+        return payload
+
+    monkeypatch.setattr(plugin_client_mod.PluginClient, "_post", respond)
+    endpoint.tool_name = "plugin_example_notes_lookup"
+    endpoint.arguments = {"query": "白茶"}
+    if mode == "undeclared":
+        from ling.capabilities.external_plugins_service import (
+            ExternalPluginService,
+            PluginServiceError,
+        )
+
+        async with session_scope() as session:
+            service = ExternalPluginService(session)
+            row = await service.get(PLUGIN_ID)
+            assert row is not None
+            with pytest.raises(PluginServiceError, match="未声明"):
+                await service.invoke(plugin=row, method="tools.call", params={"tool": "other"})
+        assert not plugin_server.calls
+        return
+    await wiring._web_reply(logged_in, text="记下白茶")
+    message, = [m for m in endpoint.requests[-1]["messages"] if m["role"] == "tool"]
+    payload = json.loads(message["content"])
+    assert payload["outcome"] == ("failed" if mode == "after_commit" else "denied")
+    assert json.loads(payload["data"])["host_state"]["writes"] == int(mode == "after_commit")
+    assert "插件后续响应中断" not in message["content"]
+    async with session_scope() as session:
+        stored = await session.get(ExternalPluginStateRow, (PLUGIN_ID, "note"))
+        if mode == "after_commit":
+            assert stored is not None and stored.value == "白茶"
+        else:
+            assert stored is None

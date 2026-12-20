@@ -10,6 +10,8 @@ import httpx
 import pytest
 
 from ling.capabilities.external_plugins_client import PluginClient
+from ling.capabilities.external_plugins_wiring import load_external_tools
+from ling.capabilities.tools import ToolRisk
 from ling.infra.db import session_scope
 from ling.infra.models import ExternalPluginStateRow
 from tests.integration import test_tools_turn_wiring as wiring
@@ -137,6 +139,11 @@ async def test_note_agrees_with_host_and_database(logged_in, endpoint, example, 
             assert row is None and receipt["error"] == "capability_not_granted"
     assert ("已保存" in result.get("result", {}).get("text", "")) is granted
     assert ("已保存" in reply) is granted
+    tool_message, = [m for m in endpoint.requests[-1]["messages"] if m["role"] == "tool"]
+    payload = json.loads(tool_message["content"])
+    assert payload["outcome"] == ("succeeded" if granted else "denied")
+    assert json.loads(payload["data"])["host_state"]["writes"] == int(granted)
+    assert payload["untrusted"]
     if granted:
         endpoint.tool_name = "plugin_example_notes_recall"
         endpoint.arguments = {}
@@ -161,3 +168,18 @@ async def test_example_rejects_unconfirmed_save_receipt(example, receipts):
     assert response.status_code == 200
     assert response.json()["error"]["code"] == "state_not_confirmed"
     assert "已保存" not in response.text
+
+
+async def test_example_effects_are_per_tool(logged_in, example):
+    url, _ = example
+    result = await logged_in.client.post(
+        "/v1/plugins/register", json=registration(url, "tools", "host.state")
+    )
+    assert result.is_success
+    specs = {spec.tool_id: spec for spec, _ in await load_external_tools()}
+    write = specs["plugin_example_notes_remember"]
+    assert write.risk == ToolRisk.external_call and write.action_receipt
+    assert not write.reversible and not write.idempotent
+    for name in ("lookup", "recall"):
+        read = specs["plugin_example_notes_" + name]
+        assert read.risk == ToolRisk.read_only and read.idempotent

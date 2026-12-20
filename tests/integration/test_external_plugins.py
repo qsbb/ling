@@ -48,6 +48,10 @@ def _manifest(**overrides: Any) -> dict[str, Any]:
                 "required": ["query"],
                 "additionalProperties": False,
             },
+        }, {
+            "name": "state_demo",
+            "description": "读写插件状态",
+            "input_schema": {"type": "object", "properties": {}},
         }],
         "commands": [{"name": "lookup", "pattern": "^/plugincmd example\\.notes lookup (.+)$"}],
     }

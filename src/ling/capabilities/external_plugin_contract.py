@@ -88,8 +88,15 @@ class _Strict(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
 
 
-class ToolDeclaration(_Strict):
+HostStateAccess = Literal["none", "read", "write"]
+
+
+class _InvocationDeclaration(_Strict):
     name: Annotated[str, Field(pattern=rf"^{_NAME_PATTERN}$")]
+    host_state: HostStateAccess | None = None
+
+
+class ToolDeclaration(_InvocationDeclaration):
     description: Annotated[str, Field(min_length=1, max_length=500)]
     input_schema: dict[str, Any]
 
@@ -103,8 +110,7 @@ class ToolDeclaration(_Strict):
         return value
 
 
-class CommandDeclaration(_Strict):
-    name: Annotated[str, Field(pattern=rf"^{_NAME_PATTERN}$")]
+class CommandDeclaration(_InvocationDeclaration):
     pattern: Annotated[str, Field(min_length=1, max_length=512)]
 
     @field_validator("pattern")
@@ -154,6 +160,10 @@ class PluginManifest(_Strict):
             raise ValueError("commands declared without capability")
         if "events" not in caps and self.events:
             raise ValueError("events declared without capability")
+        if "host.state" not in caps and any(
+            item.host_state in ("read", "write") for item in (*self.tools, *self.commands)
+        ):
+            raise ValueError("host_state access requires host.state capability")
         unknown = set(self.events) - SUPPORTED_EVENTS
         if unknown:
             raise ValueError("unsupported event type")

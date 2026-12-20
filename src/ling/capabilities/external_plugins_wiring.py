@@ -11,12 +11,14 @@ import json
 import re
 from typing import Any
 
+from ling.capabilities.external_plugins_client import HostStateEffects
 from ling.capabilities.external_plugins_service import (
     COMMAND_PREFIX,
     ExternalPluginService,
     PluginServiceError,
     _as_list,
     allows,
+    host_state_access,
     to_public,
 )
 from ling.capabilities.tools import ToolHandler, ToolRisk, ToolSpec
@@ -63,13 +65,16 @@ def external_tool_spec(
     schema = declaration.get("input_schema")
     if not name or not isinstance(schema, dict):
         return None
+    writable = host_state_access(plugin, declaration) == "write"
     return ToolSpec(
         tool_id=external_tool_id(plugin, name),
         version=plugin.version,
         description=str(declaration.get("description") or "")[:500],
-        risk=ToolRisk.read_only,
+        risk=ToolRisk.external_call if writable else ToolRisk.read_only,
         requires_confirmation=False,
-        reversible=True,
+        reversible=not writable,
+        idempotent=not writable,
+        action_receipt=writable,
         timeout_seconds=8.0,
         input_schema=schema,
         output_untrusted=True,
@@ -78,7 +83,7 @@ def external_tool_spec(
     )
 
 
-def external_tool_handler(plugin: ExternalPluginRow, name: str) -> ToolHandler:
+def external_tool_handler(plugin: ExternalPluginRow, spec: ToolSpec, name: str) -> ToolHandler:
     plugin_id, updated_at = plugin.id, plugin.updated_at
 
     async def handler(args: dict[str, Any]) -> str:
@@ -87,11 +92,29 @@ def external_tool_handler(plugin: ExternalPluginRow, name: str) -> ToolHandler:
             current = await service.get(plugin_id)
             if current is None or current.updated_at != updated_at:
                 raise PluginServiceError("插件登记已变更")
-            return await service.invoke(
-                plugin=current,
-                method="tools.call",
-                params={"tool": name, "arguments": args},
-            )
+            effects = HostStateEffects()
+            try:
+                text = await service.invoke(
+                    plugin=current,
+                    method="tools.call",
+                    params={"tool": name, "arguments": args},
+                    effects=effects,
+                )
+            except PluginServiceError:
+                if not spec.action_receipt or not (effects.failed or effects.writes):
+                    raise
+                # A later plugin failure cannot undo previously committed sets.
+                status = "denied" if effects.denied and not effects.writes else "failed"
+                text = ""
+            else:
+                if not spec.action_receipt:
+                    return text
+                status = "succeeded"
+            return json.dumps({
+                "status": status,
+                "host_state": {"writes": effects.writes},
+                "data": text,
+            }, ensure_ascii=False)
 
     return handler
 
@@ -105,7 +128,7 @@ async def load_external_tools() -> list[tuple[ToolSpec, ToolHandler]]:
             for declaration in _declarations(plugin, "tools"):
                 spec = external_tool_spec(plugin, declaration)
                 if spec is not None:
-                    definitions.append((spec, external_tool_handler(plugin, declaration["name"])))
+                    definitions.append((spec, external_tool_handler(plugin, spec, declaration["name"])))
     return definitions
 
 

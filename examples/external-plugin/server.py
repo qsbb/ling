@@ -45,6 +45,7 @@ def manifest() -> dict[str, Any]:
         "tools": [
             {
                 "name": "lookup",
+                "host_state": "none",
                 "description": "查询示例目录中的条目，返回一句话结果",
                 "input_schema": {
                     "type": "object",
@@ -55,6 +56,7 @@ def manifest() -> dict[str, Any]:
             },
             {
                 "name": "remember",
+                "host_state": "write",
                 "description": "把一句话写入插件自己的持久状态（演示 host.state）",
                 "input_schema": {
                     "type": "object",
@@ -65,12 +67,13 @@ def manifest() -> dict[str, Any]:
             },
             {
                 "name": "recall",
+                "host_state": "read",
                 "description": "读取插件此前记住的一句话",
                 "input_schema": {"type": "object", "properties": {}, "additionalProperties": False},
             },
         ],
         "commands": [
-            {"name": "lookup", "pattern": r"^/plugincmd example\.notes lookup (.+)$"},
+            {"name": "lookup", "host_state": "none", "pattern": r"^/plugincmd example\.notes lookup (.+)$"},
         ],
     }
 

@@ -175,3 +175,46 @@ async def test_invoke_error_response_is_rejected(monkeypatch: pytest.MonkeyPatch
             params={},
             request_id="plgreq_2",
         )
+
+
+@pytest.mark.parametrize("access", ["read", "write", "unlimited"])
+def test_state_access_requires_manifest_capability(access):
+    manifest = _manifest()
+    manifest["tools"][0]["host_state"] = access
+    with pytest.raises(ValidationError):
+        PluginManifest.model_validate(manifest)
+    manifest["capabilities"].append("host.state")
+    if access == "unlimited":
+        with pytest.raises(ValidationError):
+            PluginManifest.model_validate(manifest)
+    else:
+        assert PluginManifest.model_validate(manifest).tools[0].host_state == access
+
+
+@pytest.mark.parametrize("mismatch", ["request_id", "duplicate", "missing", "wrong_call"])
+async def test_invoke_checks_ids_and_requires_every_host_receipt(monkeypatch, mismatch):
+    received = []
+
+    async def respond(endpoint, path, body):
+        call = {
+            "call_id": "one", "op": "set", "key": "n", "value": "茶", "capability": "host.state",
+        }
+        return {
+            "api_version": API_VERSION,
+            "request_id": "other" if mismatch == "request_id" else body["request_id"],
+            "result": {"text": "已保存"},
+            "host_calls": [call, call] if mismatch == "duplicate" else [call],
+        }
+
+    async def execute(calls, request_id):
+        received.extend(calls)
+        return [] if mismatch == "missing" else [{"call_id": "different", "ok": True}]
+
+    client = PluginClient()
+    monkeypatch.setattr(client, "_post", respond)
+    with pytest.raises((PluginRejected, PluginUnavailable)):
+        await client.invoke(
+            endpoint="https://plugin.example.test", plugin_id="example.notes",
+            method="tools.call", params={}, request_id="req", host_executor=execute,
+        )
+    assert len(received) == (0 if mismatch in ("request_id", "duplicate") else 1)

@@ -19,12 +19,14 @@ from ling.capabilities.external_plugin_contract import (
     API_VERSION,
     HostCall,
     HostResult,
+    HostStateAccess,
     PluginEvent,
     PluginManifest,
     RegisterBody,
     version_in_range,
 )
 from ling.capabilities.external_plugins_client import (
+    HostStateEffects,
     PluginClient,
     PluginRejected,
     PluginUnavailable,
@@ -76,6 +78,16 @@ def allows(plugin: ExternalPluginRow, capability: str) -> bool:
         and capability in _as_list(plugin.capabilities)
         and capability in _as_list(plugin.granted_capabilities)
     )
+
+
+def host_state_access(plugin: ExternalPluginRow, declaration: dict[str, Any]) -> HostStateAccess:
+    """A legacy v1 declaration could request either operation if the plugin declared state."""
+    if "host.state" not in _as_list(plugin.capabilities):
+        return "none"
+    access = declaration.get("host_state")
+    if access is None or access == "write":
+        return "write"
+    return "read" if access == "read" else "none"
 
 
 def _subscribes_to_completed(plugin: ExternalPluginRow) -> bool:
@@ -289,9 +301,11 @@ class ExternalPluginService:
         ]
 
     def host_call_executor(
-        self, plugin: ExternalPluginRow, *, invocation_capability: str = "host.state"
+        self, plugin: ExternalPluginRow, *, invocation_capability: str = "host.state",
+        access: HostStateAccess = "write",
     ) -> Any:
         plugin_id, endpoint, created_at = plugin.id, plugin.endpoint, plugin.created_at
+        revision = plugin.updated_at
 
         async def execute(calls: list[HostCall], request_id: str) -> list[HostResult]:
             # Check the registration under the same short transaction as the state
@@ -302,6 +316,7 @@ class ExternalPluginService:
                     current is None
                     or current.endpoint != endpoint
                     or current.created_at != created_at
+                    or current.updated_at != revision
                     or not allows(current, invocation_capability)
                     or not allows(current, "host.state")
                 ):
@@ -311,6 +326,11 @@ class ExternalPluginService:
                     ]
                 results: list[HostResult] = []
                 for call in calls:
+                    if access == "none" or (call.op == "set" and access != "write"):
+                        results.append(HostResult(
+                            call_id=call.call_id, ok=False, error="capability_not_granted",
+                        ))
+                        continue
                     if call.value is not None and len(call.value) > MAX_STATE_VALUE_CHARS:
                         results.append(
                             HostResult(call_id=call.call_id, ok=False, error="state_value_too_large")
@@ -350,12 +370,22 @@ class ExternalPluginService:
         method: str,
         params: dict[str, Any],
         request_id: str | None = None,
+        effects: HostStateEffects | None = None,
     ) -> str:
         if not plugin.enabled or plugin.status not in {"ready", "registered"}:
             raise PluginServiceError("插件未启用")
         cap = "tools" if method == "tools.call" else "commands"
         if not allows(plugin, cap):
             raise PluginServiceError("插件未获得该能力授权")
+        name = params.get("tool" if cap == "tools" else "command")
+        declarations = [
+            item for item in _as_list(getattr(plugin, cap))
+            if isinstance(item, dict) and item.get("name") == name
+        ]
+        if len(declarations) != 1:
+            raise PluginServiceError("插件未声明此工具或命令")
+        access = host_state_access(plugin, declarations[0])
+        effects = effects or HostStateEffects()
         rid = request_id or new_id("plgreq")
         try:
             return await self._client.invoke(
@@ -364,9 +394,12 @@ class ExternalPluginService:
                 method=method,
                 params=params,
                 request_id=rid,
-                host_executor=self.host_call_executor(plugin, invocation_capability=cap),
+                host_executor=self.host_call_executor(plugin, invocation_capability=cap, access=access),
+                effects=effects,
             )
         except (PluginUnavailable, PluginRejected) as exc:
+            if effects.failed:
+                raise PluginServiceError("宿主状态操作未全部成功") from exc
             await self._mark_failure(plugin, exc)
             raise PluginServiceError("插件调用失败") from exc
 

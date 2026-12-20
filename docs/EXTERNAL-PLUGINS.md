@@ -56,6 +56,7 @@ Ling v1 允许第三方用一个独立 HTTP 服务提供工具、用户命令、
   "tools": [{
     "name": "lookup",
     "description": "查询目录",
+    "host_state": "none",
     "input_schema": {
       "type": "object",
       "properties": {"query": {"type": "string", "maxLength": 200}},
@@ -63,9 +64,19 @@ Ling v1 允许第三方用一个独立 HTTP 服务提供工具、用户命令、
       "additionalProperties": false
     }
   }],
-  "commands": [{"name": "lookup", "pattern": "^/plugincmd example\\.notes lookup (.+)$"}]
+  "commands": [{"name": "lookup", "host_state": "none", "pattern": "^/plugincmd example\\.notes lookup (.+)$"}]
 }
 ```
+
+工具和命令的可选字段 `host_state` 限定该入口最多能请求哪些宿主操作。使用 `read` 或 `write` 时还需在 `capabilities` 中声明 `host.state`，并由管理员单独授予。状态声明不会增加授权。
+
+| 声明 | 允许请求的宿主操作 | 示例 |
+|---|---|---|
+| `none` | 无 | 查询目录的工具和命令 `lookup` |
+| `read` | `get` | `recall` |
+| `write` | `get`、`set` | `remember` |
+
+旧 v1 清单省略字段时沿用插件级上限。声明了 `host.state` 的旧工具按可能写入处理，未声明的不能访问宿主状态。Ling 将可能写入的工具归为 `external_call`，不承诺可撤销或幂等。插件级授权在每批操作前复核，无额外的逐次确认。授权前请核实服务本身的外部行为，宿主只能约束通过本协议请求的状态操作。
 
 ### invoke（`POST /v1/invoke`）
 
@@ -125,6 +136,8 @@ Ling 执行后以同一 `request_id` 再 POST 一次，把结果放进 `host_res
 Ling 在每批宿主调用开始时复核启用状态和授权。每批成功的状态写入在返回 `host_results` 前提交。
 
 示例的 `remember` 发出一次 `set`，只有对应的 `call_set` 回执为 `ok: true` 时才报告插件笔记已保存。仅授予 `tools` 时，宿主返回 `ok: false` 和 `error: "capability_not_granted"`。拒绝、错配或无法确认时示例返回 `state_not_confirmed`。读取时只有成功的 `call_get` 才能解释为读到了笔记或当前没有笔记。插件笔记与角色记忆相互独立。
+
+同批 `call_id` 必须唯一，响应必须回显原始 `request_id`。任一宿主操作被拒后，Ling 将该批回执送回插件，忽略插件后续的成功声明和新请求。可写工具回传给模型的结果中，`status` 表示调用结果，`host_state.writes` 只统计已确认的 `set` 次数，`data` 保留成功调用的非可信插件文本。后续插件请求失败不会撤销已提交的写入。
 
 ### 事件（`POST /v1/events`）
 
