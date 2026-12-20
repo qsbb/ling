@@ -236,7 +236,7 @@ async def sources_current(db, w):
     return await knowledge_current(db, w) and await results_current(db, w)
 
 
-async def refresh_sources(db, w, now):
+async def refresh_sources(db, w, now, *, on_completed):
     refs = w.progress.get("knowledge", {})
     valid = await valid_knowledge(db, w, refs)
     if valid == refs and await results_current(db, w):
@@ -253,7 +253,7 @@ async def refresh_sources(db, w, now):
 
     keep = await retained(db, w, valid)
     for a in await attempts(db, w):
-        await retire(db, w, a)
+        await retire(db, w, a, on_completed=on_completed)
         if a.runner not in {"delivery", "self"}:
             # Keep the identity of unresolved effects, never their old material.
             a.package = {
@@ -684,7 +684,7 @@ async def erase(db, w):
     from ling.domains.work.jobs import retire
 
     for a in await attempts(db, w):
-        await retire(db, w, a, forget=True)
+        await retire(db, w, a, on_completed=None, forget=True)
         a.package = {}
         a.receipt = {}
     w.epoch += 1
@@ -784,6 +784,7 @@ async def control(
     c: Command,
     key,
     *,
+    on_completed,
     message=None,
     now=None,
     delivery_permit=None,
@@ -872,7 +873,10 @@ async def control(
     target = next((a for a in dispatches if a.id == c.target), None)
     granted = None
     if act == "refresh":
-        ensure(await refresh_sources(db, w, now), "当前不能更新材料，请先核对状态")
+        ensure(
+            await refresh_sources(db, w, now, on_completed=on_completed),
+            "当前不能更新材料，请先核对状态",
+        )
     elif act in {"approve_tool", "approve_rewrite"}:
         if not target or target.runner != "tool" or target.state != "approval" or not tool_check:
             raise Conflict("调用未在等待授权")
@@ -892,7 +896,7 @@ async def control(
             and w.state == "tool"
             and w.progress.get("tool_attempt") == target.id
         )
-        await retire(db, w, target)
+        await retire(db, w, target, on_completed=on_completed)
         w.state = "ready"
         w.wake_at = now
         update_progress(w, observation={"tool": target.package["tool"], "outcome": target.state})
@@ -985,7 +989,7 @@ async def control(
     elif act == "withdraw":
         for a in dispatches:
             if a.runner == "tool" and a.package.get("effect"):
-                await retire(db, w, a)
+                await retire(db, w, a, on_completed=on_completed)
                 if w.state == "tool" and w.progress.get("tool_attempt") == a.id:
                     w.state = "ready"
                     w.wake_at = now
@@ -1010,7 +1014,7 @@ async def control(
                 and w.delivery["state"] not in {"sending", "unknown", "sent"}
             )
         for a in dispatches:
-            await retire(db, w, a)
+            await retire(db, w, a, on_completed=on_completed)
         if act == "revise":
             ensure(c.text and (not c.due or c.due > now))
             ensure(w.delivery["state"] not in {"unknown", "sending", "sent", "delivered"})

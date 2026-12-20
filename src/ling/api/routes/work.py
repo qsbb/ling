@@ -12,6 +12,7 @@ from ling.api.guards import OwnerAuth, OwnerWrite
 from ling.capabilities import agent_runners
 from ling.contracts.v1 import ErrorCode
 from ling.domains.agenda.timeline import resolve_plan_timezone
+from ling.domains.memory.service import remember_completed_activity
 from ling.domains.work import grants, jobs, plan, service
 from ling.domains.work.contracts import Command, Options, Request, Strict
 from ling.domains.work.observations import observed_drafts
@@ -291,6 +292,7 @@ async def change(
             w,
             data,
             ["owner", request_key],
+            on_completed=remember_completed_activity,
             tool_check=lambda target, now: calls.proposal(db, w, target, settings, now),
             child_check=lambda target, now: children.can_approve(db, w, target, settings, now),
             delivery_permit=boundaries.permit(settings, w)

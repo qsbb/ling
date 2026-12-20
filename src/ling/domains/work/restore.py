@@ -9,7 +9,7 @@ from ling.domains.work.service import attempts, erase, record, update_progress
 from ling.infra.models import WorkPolicy, WorkRow, WorkRunnerProbe
 
 
-async def quarantine(db, markers):
+async def quarantine(db, markers, *, on_completed):
     # Old snapshots cannot prove that an effect has not occurred in the meantime.
     # Keep the budget spent, invalidate capabilities and require an explicit restart.
     await KnowledgeService(db).suspend_restored_work_grants()
@@ -47,7 +47,7 @@ async def quarantine(db, markers):
         w.wake_at = None
         update_progress(w, external_blocked=True)
         for a in await attempts(db, w):
-            await retire(db, w, a)
+            await retire(db, w, a, on_completed=on_completed)
             if a.state == "stopping":
                 a.state = "unknown"
             if a.runner not in {"delivery", "self"}:

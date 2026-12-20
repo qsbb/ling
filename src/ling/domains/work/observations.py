@@ -3,7 +3,6 @@
 from sqlalchemy import select
 
 from ling.domains.activity.service import ActivityService
-from ling.domains.memory.service import remember_completed_activity
 from ling.domains.presence.service import resting_now
 from ling.domains.work.service import artifact, digest, progress_view, record, update_progress
 from ling.infra.models import WorkAttempt, WorkEvent
@@ -78,13 +77,6 @@ async def record_tool_result(db, w, a, now, state, receipt=None) -> str | None:
         }.get(p["tool"], "已收到外部工具的查询结果")
         return await complete_activity(db, w, a, now, label, ev)
     return None
-
-
-async def received(db, w, a, now, state, receipt=None):
-    """Settle a verified job when a control command arrives before the next poll."""
-    activity_id = await record_tool_result(db, w, a, now, state, receipt)
-    if activity_id is not None:
-        await remember_completed_activity(db, actor_id=w.actor_id, activity_id=activity_id)
 
 
 async def material(db, w, refs):

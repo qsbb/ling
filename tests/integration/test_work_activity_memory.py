@@ -18,7 +18,9 @@ from ling.infra.models import (
 from ling.kernel.work import calls
 from tests.integration import test_desktop_tasks as desktop
 from tests.integration.test_desktop_tasks import linked as linked
+from tests.integration.test_tools_turn_wiring import endpoint as endpoint
 from tests.integration.test_work import Model, advance, command, get, post
+from tests.integration.test_work_chat_terms import call, turn
 from tests.integration.test_work_notepad import queue
 from tests.integration.test_work_tools import invoke
 from tests.integration.test_work_video import Viewer, enqueue
@@ -147,6 +149,22 @@ async def test_video_ready_before_control_is_counted_only_if_retained(logged_in,
         assert [r[0] for r in items] == ([] if action == "forget" else ["tool_result"])
         if items:
             assert "已取得所选视频的描述" in items[0][-1]
+
+
+async def test_chat_cancellation_retains_the_previous_verified_read(logged_in, endpoint, monkeypatch):
+    e = logged_in
+    win, _, wid, aid, payload = await enqueue(e, monkeypatch, Viewer())
+    await worker.handle_media_video_read(payload)
+    assert (await get(e, wid))["state"] != "cancelled"
+    async with session_scope() as db:
+        assert (await db.get_one(WorkAttempt, aid)).state == "waiting_job"
+        assert await _receipts(db, e.settings.actor_id, wid) == []
+    await turn(e, endpoint, win, "这个先取消吧", call(0, "cancel", id=wid))
+    assert (await get(e, wid))["state"] == "cancelled"
+    async with session_scope() as db:
+        items = await _receipts(db, e.settings.actor_id, wid)
+        assert [r[0] for r in items] == ["tool_result"]
+        assert (await db.get_one(WorkAttempt, aid)).state == "succeeded"
 
 
 async def test_verified_desktop_result_before_pause_has_an_experience(logged_in, linked):

@@ -11,6 +11,7 @@ from ling.capabilities.tools import ToolRisk, ToolSpec
 from ling.domains.agenda.timeline import resolve_plan_timezone
 from ling.domains.awareness.service import AwarenessService, IsolationMode
 from ling.domains.consent.service import ConsentService
+from ling.domains.memory.service import remember_completed_activity
 from ling.domains.work import grants, service
 from ling.domains.work.contracts import Command, Request
 from ling.infra.db import independent_session_scope
@@ -509,7 +510,10 @@ def tool(view, turn):
                             text=message.text if action in {"revise", "answer"} else None,
                             target=w.progress.get("question_id") if action == "answer" else None,
                         )
-                        await service.control(db, w, c, ["chat", message.id], message=message)
+                        await service.control(
+                            db, w, c, ["chat", message.id], message=message,
+                            on_completed=remember_completed_activity,
+                        )
                         if not fresh:
                             status = {"id": w.id, "state": w.state, "sources_changed": True}
                             candidates[w.id] = {**status, "version": w.cursor}

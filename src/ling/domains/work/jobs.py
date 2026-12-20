@@ -1,6 +1,9 @@
 """Read an explicitly linked job in its original domain. No duplicate queue or receipt."""
 
+from typing import Protocol
+
 from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from ling.domains.desktop.service import work_task
 from ling.domains.media.service import (
@@ -199,30 +202,37 @@ def verified(task):
     )
 
 
-async def retire(db, w, a, *, forget=False):
+class CompletedActivityHandler(Protocol):
+    async def __call__(
+        self, session: AsyncSession, *, actor_id: str, activity_id: str,
+    ) -> bool: ...
+
+
+async def retire(db, w, a, *, on_completed: CompletedActivityHandler | None, forget=False):
     """Stop only jobs created by this work. An independently linked job remains independent."""
-    from ling.domains.work.service import interrupt
+    from ling.domains.work.observations import record_tool_result
+    from ling.domains.work.service import interrupt, update_progress
+
+    async def verified_result(at):
+        # Settle before the caller replaces the revision or clears the receipt.
+        activity_id = await record_tool_result(db, w, a, at, "succeeded", {"verified": True})
+        if activity_id is None or on_completed is None:
+            raise RuntimeError("已验证的工作缺少活动或接收方")
+        await on_completed(db, actor_id=w.actor_id, activity_id=activity_id)
+        update_progress(w, observation={"tool_attempt": a.id})
 
     if a.package.get("domain") == "video" and a.state == "waiting_job":
-        from ling.domains.work.observations import received
-        from ling.domains.work.service import update_progress
-
         job = await cancel_work_video(db, a.id, actor=w.actor_id, now=utcnow())
         state = await collect_video(db, w, job, permitted=not forget)
-        if state == "succeeded":
-            await received(db, w, a, job.completed_at, state, {"verified": True})
-            update_progress(w, observation={"tool_attempt": a.id})
+        if job is not None and state == "succeeded":
+            await verified_result(job.completed_at)
         else:
             a.state = state or "unknown"
     if a.package.get("domain") == "desktop" and (a.state == "waiting_job" or forget):
         task = await work_task(db, w.actor_id, a.id, utcnow(), cancel=True, forget=forget)
         if a.state == "waiting_job":
-            if not forget and verified(task):
-                from ling.domains.work.observations import received
-                from ling.domains.work.service import update_progress
-
-                await received(db, w, a, task.finished_at, "succeeded", {"verified": True})
-                update_progress(w, observation={"tool_attempt": a.id})
+            if not forget and task is not None and verified(task):
+                await verified_result(task.finished_at)
             else:
                 a.state = "unknown" if not task or task.started_at else "cancelled"
     interrupt(a)

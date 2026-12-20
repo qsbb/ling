@@ -460,7 +460,7 @@ def release_wait(db, w, now, event, obs):
     record(db, w, event)
 
 
-async def wake_conditions(db, actor, now):
+async def wake_conditions(db, actor, now, *, on_completed):
     from ling.domains.work.service import origin_current, search_observation
 
     conditions = ("goal_changed", "knowledge_changed")
@@ -500,7 +500,7 @@ async def wake_conditions(db, actor, now):
                 w.wake_at = None
                 record(db, w, "blocked")
                 continue
-            if await refresh_sources(db, w, now):
+            if await refresh_sources(db, w, now, on_completed=on_completed):
                 continue
         watch = w.progress.get("watch") or {}
         until = datetime.fromisoformat(watch["until"]) if watch.get("until") else None

@@ -140,7 +140,7 @@ async def claim(settings, now):
         if not opt.enabled or emergency_stopped(settings) or await calls.busy(db, actor, now):
             return
         q = select(WorkRow).where(WorkRow.actor_id == actor)
-        await plan.wake_conditions(db, actor, now)
+        await plan.wake_conditions(db, actor, now, on_completed=remember_completed_activity)
         await db.flush()
         active = await db.scalar(q.where(WorkRow.state == "thinking").with_for_update())
         if active:
@@ -195,7 +195,7 @@ async def claim(settings, now):
                 )
         from ling.domains.work.service import refresh_sources
 
-        await refresh_sources(db, w, now)
+        await refresh_sources(db, w, now, on_completed=remember_completed_activity)
         permit = boundaries.permit(settings, w)
         if permit is None or not await current(db, w):
             w.state = "blocked"
@@ -535,7 +535,7 @@ async def advance(settings, router, *, clock=utcnow):
         rev, opt = await policy(db, w.actor_id)
         from ling.domains.work.service import refresh_sources
 
-        if await refresh_sources(db, w, now):
+        if await refresh_sources(db, w, now, on_completed=remember_completed_activity):
             a.state = "discarded"
             return True
         if not await current(db, w) or boundaries.permit(settings, w) is None or not opt.enabled:

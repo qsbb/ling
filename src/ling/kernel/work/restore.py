@@ -4,7 +4,12 @@ import asyncio
 import json
 import sys
 
-from ling.domains.work.restore import quarantine
+from ling.domains.memory.service import remember_completed_activity
+from ling.domains.work import restore
+
+
+async def quarantine(db, markers):
+    await restore.quarantine(db, markers, on_completed=remember_completed_activity)
 
 
 async def main(markers):

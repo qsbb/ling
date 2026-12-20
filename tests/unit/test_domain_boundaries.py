@@ -126,9 +126,6 @@ ALLOWED: dict[tuple[str, str], str] = {
     ("work/observations.py", "ling.domains.presence.service"): (
         "旧作业回执仍可保存，休息中的本人不因此切换前景。"
     ),
-    ("work/observations.py", "ling.domains.memory.service"): (
-        "活动完成后仅传角色和活动标识，经历由记忆服务按证据及来源重新核实和去重。"
-    ),
     ("work/restore.py", "ling.domains.knowledge.service"): (
         "离线恢复时由知识服务暂停备份中的个人资料授权，保留原私聊范围。"
     ),
