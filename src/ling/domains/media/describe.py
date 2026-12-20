@@ -237,7 +237,11 @@ class MediaDescriber:
         router: object,
         config_reader: object,
         profile: str = VISION_PROFILE,
+        before_io: Callable[[], Awaitable[None]] | None = None,
     ) -> None:
+        # Only the owner of a queue session can end its transaction here.
+        # Inline callers keep their existing unit of work.
+        self._before_io = before_io
         self._service = service
         self._fetch = fetch_media
         self._router = router
@@ -249,11 +253,17 @@ class MediaDescriber:
         current_grant = partial(
             self._service.ensure_description_authorized, evidence.evidence_id, window_id=evidence.window_id,
         )
+        if self._before_io:
+            current_grant = partial(current_grant, expected=evidence)
         original = await current_grant()
+        if self._before_io:
+            await self._before_io()
 
         async def recheck() -> None:
             if await current_grant() != original:
                 raise MediaEvidenceError(DESCRIPTION_DENIED)
+            if self._before_io:
+                await self._before_io()
 
         return recheck
 
@@ -351,6 +361,7 @@ class MediaDescriber:
                 description=text,
                 description_origin=ORIGIN_MODEL,
                 only_if_missing=True,
+                expected=evidence,
             )
         except MediaEvidenceError as exc:
             # 撤权、过期、窗口不匹配都走这里——是业务拒绝，不是系统故障。
@@ -550,6 +561,7 @@ class MediaDescriber:
                         evidence.evidence_id,
                         window_id=evidence.window_id,
                         reason=str(exc),
+                        expected=evidence,
                     )
                 except MediaEvidenceError:
                     # 窗口不匹配 / 记录不在了：终态没有意义，跳过即可
@@ -648,6 +660,13 @@ class MediaDescriber:
             checks["before_fallback"] = before_fallback
         chunks: list[str] = []
         try:
+            # Decoding and config lookup may take time. Recheck the same input
+            # just before sending it, including any model fallback.
+            if self._before_io:
+                if before_fallback:
+                    await before_fallback()
+                else:
+                    await self._before_io()
             async for chunk, outcome in self._router.stream(  # type: ignore[attr-defined]
                 config,
                 profile=profile or self._profile,

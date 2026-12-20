@@ -2832,13 +2832,15 @@ async def handle_media_describe(payload: dict) -> None:
             async def source_connector(window_id: str = window_id) -> object | None:
                 from ling.infra.models import Window
 
-                window = await session.get(Window, window_id)
+                async with session_scope() as lookup:
+                    window = await lookup.get(Window, window_id)
                 if window is None:
                     return None
                 return await _connector_for_window(window)
 
             describer = MediaDescriber(
                 service=service,
+                before_io=session.commit,
                 fetch_media=make_media_fetcher(
                     None, connector_loader=source_connector,
                     media_root=settings.data_dir / "media", max_bytes=settings.max_body_bytes,

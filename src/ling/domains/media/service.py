@@ -215,6 +215,17 @@ DOWNLOAD_RETRY_DELAYS = (timedelta(minutes=2), timedelta(minutes=10), timedelta(
 VISION_RETRY_DELAYS = DOWNLOAD_RETRY_DELAYS
 
 
+def _same_source(evidence: EvidenceView) -> ColumnElement[bool]:
+    """A result or a failure belongs to the item fetched, even if its row was reused."""
+    row = MediaEvidenceRow
+    return and_(
+        row.id == evidence.evidence_id, row.window_id == evidence.window_id,
+        row.media_ref == evidence.media_ref, row.kind == evidence.kind,
+        row.subject_id == evidence.subject_id, row.origin == evidence.origin,
+        row.visibility == evidence.visibility,
+    )
+
+
 def _ready_for_description(actor_id: str, exclude_kinds: Sequence[str]) -> ColumnElement[bool]:
     now = utcnow()
     row = MediaEvidenceRow
@@ -358,6 +369,7 @@ class MediaEvidenceService:
         description: str,
         description_origin: str = ORIGIN_MODEL,
         only_if_missing: bool = False,
+        expected: EvidenceView | None = None,
     ) -> EvidenceView:
         """给一条证据写描述。
 
@@ -370,7 +382,9 @@ class MediaEvidenceService:
         主人授权过的群图仍然会在描述这一步被拒——等于没修。
         """
         # Refresh and lock at write time, after the network and model calls.
-        row = await self._require(evidence_id, window_id, for_update=only_if_missing)
+        row = await self._require(
+            evidence_id, window_id, for_update=only_if_missing, expected=expected,
+        )
         consent_subject_id, consent = await self._description_consent(row, window_id)
 
         text = description.strip()
@@ -395,10 +409,10 @@ class MediaEvidenceService:
         return _view(row)
 
     async def ensure_description_authorized(
-        self, evidence_id: str, *, window_id: str
+        self, evidence_id: str, *, window_id: str, expected: EvidenceView | None = None,
     ) -> tuple[str, int]:
         """确认当前入站授权，返回本次实际使用的授权主体和修订号。"""
-        row = await self._require(evidence_id, window_id)
+        row = await self._require(evidence_id, window_id, expected=expected)
         subject, consent = await self._description_consent(row, window_id)
         return subject, consent.revision
 
@@ -444,16 +458,16 @@ class MediaEvidenceService:
         retry_at = row.vision_retry_at if vision else row.download_retry_at
         return await self._session.scalar(
             update(row).where(
-                row.id == evidence.evidence_id, row.window_id == evidence.window_id,
-                row.actor_id == self._actor_id, row.download_failures == evidence.download_failures,
-                row.vision_failures == evidence.vision_failures, row.media_ref == evidence.media_ref,
+                _same_source(evidence), row.actor_id == self._actor_id,
+                row.download_failures == evidence.download_failures,
+                row.vision_failures == evidence.vision_failures,
                 row.description.is_(None), row.describe_failed_at.is_(None),
             ).values({failures: attempt + 1, retry_at: due, row.updated_at: now})
             .returning(retry_at)
         )
 
     async def mark_describe_failed(
-        self, evidence_id: str, *, window_id: str, reason: str
+        self, evidence_id: str, *, window_id: str, reason: str, expected: EvidenceView | None = None,
     ) -> EvidenceView:
         """把一条证据标成**描述永久失败**（引用越界/超限/形式不支持）。
 
@@ -475,6 +489,7 @@ class MediaEvidenceService:
         failed = await self._session.scalar(
             update(row).where(
                 row.id == evidence_id, row.actor_id == self._actor_id, row.window_id == window_id,
+                *([_same_source(expected)] if expected is not None else []),
                 row.description.is_(None), row.describe_failed_at.is_(None),
                 or_(row.expires_at.is_(None), row.expires_at > now),
             ).values(download_retry_at=None, vision_retry_at=None, describe_failed_at=now,
@@ -666,14 +681,18 @@ class MediaEvidenceService:
 
     async def _require(
         self, evidence_id: str, window_id: str, *, for_update: bool = False,
+        expected: EvidenceView | None = None,
     ) -> MediaEvidenceRow:
-        if for_update:
-            row = await self._session.scalar(
-                select(MediaEvidenceRow).where(
-                    MediaEvidenceRow.id == evidence_id, MediaEvidenceRow.actor_id == self._actor_id,
-                    MediaEvidenceRow.window_id == window_id,
-                ).with_for_update().execution_options(populate_existing=True)
+        if for_update or expected is not None:
+            query = select(MediaEvidenceRow).where(
+                MediaEvidenceRow.id == evidence_id, MediaEvidenceRow.actor_id == self._actor_id,
+                MediaEvidenceRow.window_id == window_id,
             )
+            if expected is not None:
+                query = query.where(_same_source(expected))
+            if for_update:
+                query = query.with_for_update()
+            row = await self._session.scalar(query.execution_options(populate_existing=True))
         else:
             row = await self._load(evidence_id)
         # 存在但属于别的窗口：对调用方表现成"不存在"，不泄漏
