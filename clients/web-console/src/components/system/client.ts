@@ -65,6 +65,18 @@ export interface AssemblyCatalog {
   issues: { component: string; id: string | null; code: string }[];
 }
 
+export interface WindowAssembly {
+  checked_at: string;
+  capabilities: { id: string; state: string; reasons: string[] }[];
+  pending: {
+    delivery_uncertain: number;
+    delivery_expired: number;
+    turn_checking: number;
+    action_receipts: number;
+    action_confirmation: number;
+  };
+}
+
 export interface Task {
   id: string;
   title: string;
@@ -120,6 +132,13 @@ export const system = {
     const result = await read<AssemblyCatalog>('health/assembly', signal);
     for (const rows of [result.processes, result.topics, result.tools, result.platforms, result.models, result.issues]) {
       if (!Array.isArray(rows) || rows.some(row => !row || typeof row !== 'object')) throw Error();
+    }
+    return result;
+  },
+  windowAssembly: async (signal: AbortSignal, windowId: string) => {
+    const result = await read<WindowAssembly>('health/assembly/windows/' + encodeURIComponent(windowId), signal);
+    if (!Array.isArray(result.capabilities) || result.capabilities.some(row => !row || typeof row.id !== 'string')) {
+      throw Error();
     }
     return result;
   },

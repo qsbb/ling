@@ -35,3 +35,34 @@
   .assembly-rows li { grid-template-columns: minmax(0, 1fr) auto; }
   .assembly-rows small { grid-area: 2 / 1 / auto / -1; }
 }
+
+.assembly-picker label {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  align-items: center;
+  gap: 12px;
+  flex: 1 1 160px;
+  max-width: 480px;
+  min-width: 0;
+}
+.assembly-pending {
+  display: grid;
+  grid-template-columns: minmax(0, 2fr) minmax(0, 3fr);
+  gap: 20px;
+}
+.assembly-pending dl { display: flex; gap: 12px; padding-top: 8px; }
+.assembly-pending dl > div { flex: 1; }
+.assembly-pending dt { font-size: 13px; color: var(--ink-soft); }
+.assembly-pending dd { font-variant-numeric: tabular-nums; font-size: 18px; font-weight: 600; }
+.assembly-pending dd[data-pending=true] { color: var(--warn); }
+@container system (max-width: 660px) {
+  .assembly-pending { grid-template-columns: 1fr; gap: 14px; }
+  .assembly-pending dl { flex-direction: column; gap: 5px; }
+  .assembly-pending dl > div { display: flex; align-items: center; justify-content: space-between; }
+  .assembly-pending dd { font-size: 14px; }
+}
+@container system (max-width: 480px) {
+  .sys-controls.assembly-picker { align-items: flex-end; }
+  .assembly-picker label { grid-template-columns: minmax(0, 1fr); gap: 6px; }
+  .assembly-picker .button { min-height: 38px; }
+}

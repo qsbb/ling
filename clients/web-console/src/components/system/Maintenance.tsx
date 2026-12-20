@@ -5,6 +5,7 @@ import { describeJob, describeStage } from '../../about/source';
 import { navigate } from '../../route';
 import { system, type Check, type Preview, type Task } from './client';
 import { Assembly } from './Assembly';
+import { WindowDiagnostics } from './WindowDiagnostics';
 import { RecentIncidents } from './Diagnostics';
 import { dateText, incidentsPath, failure, Filters, Header, Link, Notice, shortId, Split, tasksPath, useRead } from './common';
 
@@ -126,7 +127,7 @@ function Issue({ item, disabled }: { item: Check; disabled: boolean }) {
   </>;
 }
 
-const checkViews = { general: '常规检查', assembly: '装配清单' };
+const checkViews = { general: '常规检查', assembly: '装配清单', window: '窗口诊断' };
 
 export function Checks() {
   const [view, setView] = useState<keyof typeof checkViews>('general');
@@ -138,6 +139,7 @@ export function Checks() {
     <Filters label="检查范围" choices={checkViews} value={view} set={setView} />
     {view === 'general' && <GeneralChecks source={source} />}
     {view === 'assembly' && <Assembly />}
+    {view === 'window' && <WindowDiagnostics />}
   </>;
 }
 
