@@ -33,9 +33,7 @@ from typing import TYPE_CHECKING, Literal
 from sqlalchemy import select
 
 from ling.capabilities.delivery import (
-    DeliveryOutcome,
     DeliveryService,
-    ReceiptLookup,
     group_reply_budget,
     reconcile_due,
 )
@@ -51,6 +49,7 @@ from ling.infra.models import (
 )
 from ling.kernel.visibility import is_group_window_ref
 from ling.ports.channel import ChannelError, ChannelErrorKind
+from ling.ports.delivery import DeliveryOutcome, ReceiptClaim
 
 if TYPE_CHECKING:
     from sqlalchemy.ext.asyncio import AsyncSession
@@ -390,7 +389,7 @@ async def _settle_pending(
 
 
 async def _end_lookup(
-    operation_id: str, revision: datetime, lookup: ReceiptLookup | None, code: str | None,
+    operation_id: str, revision: datetime, lookup: ReceiptClaim | None, code: str | None,
 ) -> str | None:
     """失败、取消或结算回滚后独立释放。数据库暂不可用时由租约到期兜底。"""
     try:
@@ -438,7 +437,7 @@ async def reconcile_deliveries(
     for operation_id, channel, window_ref, instance_id, revision in due:
         report.scanned += 1
         lookup_complete = False
-        lookup: ReceiptLookup | None = None
+        lookup: ReceiptClaim | None = None
         try:
             if instance_id is not None and connector_for_target is not None:
                 connector = await connector_for_target(channel, window_ref, instance_id)
@@ -452,7 +451,7 @@ async def reconcile_deliveries(
                 outcome = plan
             else:
                 lookup = plan
-                receipt = await lookup.fetch(connector)
+                receipt = await plan.fetch(connector)
                 lookup_complete = True
                 async with session_scope() as session:
                     outcome = await DeliveryService(session).finish_reconcile(connector, lookup, receipt)

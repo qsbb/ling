@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 
 from sqlalchemy import select, text
@@ -38,6 +38,7 @@ from ling.ports.channel import (
     delivery_text_digest,
     iter_outbound_attachments,
 )
+from ling.ports.delivery import DeliveryOutcome, ReceiptClaim
 
 # ---------------------------------------------------------------- 段级幂等
 #
@@ -70,14 +71,8 @@ _QUERY_SECONDS = RECONCILE_BACKOFF_SECONDS[0]
 
 
 @dataclass(frozen=True)
-class ReceiptLookup:
-    """一次查询的只读输入。定时任务提交认领后再等待平台，不携带会话或 ORM 对象。"""
-
-    request: ReceiptQuery = field(repr=False)
-    revision: datetime
-    previous_id: str | None
-    saved: DeliveryReceipt | None = field(repr=False)
-    claim_until: datetime | None
+class ReceiptLookup(ReceiptClaim):
+    """按认领时的查询条件取回回执，平台等待和超时留在投递能力层。"""
 
     async def fetch(self, connector: ChannelConnector) -> DeliveryReceipt:
         if self.saved is not None:
@@ -89,39 +84,6 @@ class ReceiptLookup:
             raise TimeoutError
         async with asyncio.timeout(remaining):
             return await connector.query_receipt(self.request)
-
-
-@dataclass(frozen=True)
-class DeliveryOutcome:
-    # 本地 operations 行主键。不是平台侧幂等键：connector 不透传 operation_id。
-    operation_id: str
-    state: OperationState
-    receipt: DeliveryReceiptRow | None
-    detail: str
-    # 这一段**没有真的再发一次**：它上一次已经送达（succeeded），
-    # 或还停在 uncertain（等对账）。重投时靠它区分"跳过"与"刚发出去"。
-    skipped: bool = False
-
-    @property
-    def delivered(self) -> bool:
-        """**唯一**的"这条真的送达了吗"判据。
-
-        为什么要有这个属性：原来两个调用点各写一种拼法——
-        `bridge` 判 `receipt.state in {"delivered", "sent"}`，
-        `worker` 判 `state == "succeeded"`。
-
-        两者当前等价（`deliver()` 里 sent/delivered 都映射成 succeeded），
-        但这是**两份定义同一个事实**。将来若给 `deliver` 加一个新成功态，
-        只有一处会被记得改，另一处会静默把成功当失败。
-
-        集中成一个属性之后，改规则只有一处。
-
-        未获投递授权时，操作会被取消，没有平台回执。缺少回执一律视为未送达。
-
-        方向很重要：宁可把"其实发了"记成没发（用户会看到重试或对账），
-        也不要把"没发出去"记成送达（用户什么都看不到，而本地记录说成功了）。
-        """
-        return self.receipt is not None and self.state is OperationState.succeeded
 
 
 def _same_reply(operation: Operation, requested: dict, actor_id: str, subject_id: str | None) -> bool:
@@ -245,7 +207,7 @@ class DeliveryService:
         # 退化成老行为（每次都发）——调用方必须自己保证这是有意的。
         plan_id: str | None = None,
         part_ordinal: int | None = None,
-    ) -> DeliveryOutcome:
+    ) -> DeliveryOutcome[DeliveryReceiptRow]:
         if not await self.instance_available(connector):
             return await self._unsupported(message, actor_id, subject_id, "这个连接器实例已停止或配置已更新")
         caps = connector.capabilities()
@@ -602,7 +564,7 @@ class DeliveryService:
 
     async def _replay_outcome(
         self, claim: IdempotencyKey | None, requested: dict, actor_id: str, subject_id: str | None,
-    ) -> DeliveryOutcome | None:
+    ) -> DeliveryOutcome[DeliveryReceiptRow] | None:
         """重投时看**上一段**发生了什么。返回 None 表示"可以再发"。"""
         operation: Operation | None = None
         if claim is not None and claim.result_ref:
@@ -661,7 +623,7 @@ class DeliveryService:
             skipped=True,
         )
 
-    async def final_refusal(self, outcome: DeliveryOutcome) -> bool:
+    async def final_refusal(self, outcome: DeliveryOutcome[DeliveryReceiptRow]) -> bool:
         """The IPC claim distinguishes a refusal from a block before any write."""
         if outcome.state != OperationState.failed:
             return False
@@ -695,7 +657,7 @@ class DeliveryService:
 
     async def record_reconcile_error(
         self, operation_id: str, code: str | None, *,
-        revision: datetime | None = None, lookup: ReceiptLookup | None = None,
+        revision: datetime | None = None, lookup: ReceiptClaim | None = None,
     ) -> str | None:
         """只为仍对应本次认领的失败退避。取消或结算回滚只释放认领。"""
         if lookup is None and not await self._try_reconcile(operation_id):
@@ -717,7 +679,7 @@ class DeliveryService:
             _record_reconcile_attempt(operation, now=now, error=code)
         return operation.state
 
-    async def reconcile(self, connector: ChannelConnector, operation_id: str) -> DeliveryOutcome:
+    async def reconcile(self, connector: ChannelConnector, operation_id: str) -> DeliveryOutcome[DeliveryReceiptRow]:
         """对账不确定投递：查平台真实状态，**不重发**。
 
         收敛规则（`docs/OUTBOUND-DELIVERY-RESEARCH.md` §5 P0-2）：
@@ -738,7 +700,7 @@ class DeliveryService:
 
     async def prepare_reconcile(
         self, connector: ChannelConnector, operation_id: str, *, revision: datetime | None = None,
-    ) -> ReceiptLookup | DeliveryOutcome:
+    ) -> ReceiptLookup | DeliveryOutcome[DeliveryReceiptRow]:
         """定时扫描携带发现时的修订。显式即时查询仍可主动查证已有回执。"""
         if not await self._try_reconcile(operation_id):
             return _skipped_lookup(operation_id)
@@ -817,8 +779,8 @@ class DeliveryService:
         return ReceiptLookup(request, operation.updated_at, last.id if last else None, saved, until)
 
     async def finish_reconcile(
-        self, connector: ChannelConnector, lookup: ReceiptLookup, receipt: DeliveryReceipt,
-    ) -> DeliveryOutcome:
+        self, connector: ChannelConnector, lookup: ReceiptClaim, receipt: DeliveryReceipt,
+    ) -> DeliveryOutcome[DeliveryReceiptRow]:
         """在结算事务内重查原操作及上一次凭据。迟到的结果不能覆盖更新的事实。"""
         operation_id = lookup.request.operation_id
         operation = await self._session.get(Operation, operation_id, with_for_update=True, populate_existing=True)
@@ -924,7 +886,7 @@ class DeliveryService:
         detail: str,
         *,
         error_code: ErrorCode = ErrorCode.unsupported_capability,
-    ) -> DeliveryOutcome:
+    ) -> DeliveryOutcome[DeliveryReceiptRow]:
         operation = await self.create_operation(
             kind="delivery",
             actor_id=actor_id,
@@ -952,11 +914,11 @@ class DeliveryService:
         )
 
 
-def _skipped_lookup(operation_id: str) -> DeliveryOutcome:
+def _skipped_lookup(operation_id: str) -> DeliveryOutcome[DeliveryReceiptRow]:
     return DeliveryOutcome(operation_id, OperationState.uncertain, None, "已有核对者或原投递已变化", skipped=True)
 
 
-def _release_lookup(operation: Operation, lookup: ReceiptLookup) -> bool:
+def _release_lookup(operation: Operation, lookup: ReceiptClaim) -> bool:
     if lookup.claim_until is None:
         return True
     payload = dict(operation.payload)
