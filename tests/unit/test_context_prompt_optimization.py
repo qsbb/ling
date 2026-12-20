@@ -588,11 +588,12 @@ def run_turn(inputs, monkeypatch):
             },
         )
         router = ModelRouter(SimpleNamespace(provider_for=lambda config, binding: provider))
+        cancels = turn_module.CancelRegistry()
         coordinator = turn_module.TurnCoordinator(
             router=router,
             actor_id=ACTOR,
             persona_id="persona-test",
-            cancels=turn_module.CancelRegistry(),
+            cancels=cancels,
             speak_lease=lease,
             settings=SimpleNamespace(data_dir=inputs.data_dir),
         )
@@ -600,8 +601,16 @@ def run_turn(inputs, monkeypatch):
             window_id=WINDOW, subject_id=SUBJECT, turn_id=turn_id, user_text=user_text, config=config
         )
         events = []
-        while (event := await asyncio.wait_for(queue.get(), timeout=3)) is not None:
-            events.append(event)
+        # The terminal marker follows lease cleanup and telemetry persistence.
+        # Bound the whole run, including cleanup, independently of recall's own deadline.
+        try:
+            async with asyncio.timeout(15):
+                while (event := await queue.get()) is not None:
+                    events.append(event)
+            assert not cancels.is_running(turn_id)
+            assert queue.empty()
+        finally:
+            await cancels.shutdown()
         return events, finalized, persisted_snapshots
 
     return run
@@ -776,14 +785,31 @@ async def test_stream_wait_excludes_lease_consumer_and_quota_time(tmp_path, run_
 
 @pytest.mark.parametrize("state", ["ok", "timeout", "skipped"])
 async def test_turn_measures_recall_inside_compile(tmp_path, run_turn, monkeypatch, state):
-    if state == "timeout":
-        async def trip(coro, *, timeout_seconds):
-            coro.close()
-            return None, True
+    started, cancelled = asyncio.Event(), asyncio.Event()
+    recall = MemoryService.recall
 
-        monkeypatch.setattr(context_module, "with_recall_budget_breaker", trip)
-    await run_turn(StreamFixture(), turn_id=state, user_text="嗯" if state == "skipped" else QUERY)
+    async def observe(self, *args, **kwargs):
+        started.set()
+        if state == "timeout":
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                cancelled.set()
+                raise
+        return await recall(self, *args, **kwargs)
+
+    monkeypatch.delenv("LING_RECALL_TIMEOUT_SECONDS", raising=False)
+    monkeypatch.setattr(MemoryService, "recall", observe)
+    events, finalized, _ = await run_turn(
+        StreamFixture(), turn_id=state, user_text="嗯" if state == "skipped" else QUERY,
+    )
+    assert started.is_set() is (state != "skipped")
+    assert cancelled.is_set() is (state == "timeout")
+    assert any(event.event == "delta" for event in events)
+    finalized.assert_awaited_once()
+    assert finalized.await_args.kwargs["error"] is None
     (record,) = TurnTelemetryStore(tmp_path / TURN_TELEMETRY_FILENAME).list_recent()
+    assert record["turn_id"] == state
     assert record["recall_status"] == state
     assert record["delivery_ms"] is None
     if state == "skipped":
