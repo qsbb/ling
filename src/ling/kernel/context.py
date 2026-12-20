@@ -18,7 +18,7 @@ import math
 import os
 import re
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from html import escape
@@ -26,8 +26,7 @@ from itertools import batched
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal
 
-from sqlalchemy import select, true, union_all
-from sqlalchemy import text as sql_text
+from sqlalchemy import event, select, true, union_all
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, AsyncSession
 
@@ -730,6 +729,7 @@ class ContextCompiler:
         memory_policy: MemoryPolicy | None = None,
         model_config: EffectiveConfig | None = None,
         secret_reader: Callable[[str], str | None] | None = None,
+        before_recall: Callable[[], Awaitable[None]] | None = None,
         # 这一轮所在渠道的能力声明（`connector.capabilities()`）。
         #
         # ``None`` 表示**没有外部渠道**（Web 面板 / 内部直发），不是"没传"。
@@ -790,6 +790,7 @@ class ContextCompiler:
         self._memory_policy = memory_policy or MemoryPolicy()
         self._model_config = model_config
         self._secret_reader = secret_reader
+        self._before_recall = before_recall
         self._memory = MemoryService(
             session,
             policy=self._memory_policy,
@@ -2463,17 +2464,27 @@ class ContextCompiler:
                 if isinstance(bind, AsyncConnection):
                     bind = bind.engine
                 if isinstance(bind, AsyncEngine):
-                    async with AsyncSession(bind) as recall_session, recall_session.begin():
-                        # 统计信息更新后，多层来源校验可能触发耗时的 JIT 编译。
-                        # 只影响本次独立召回，提交或回滚后恢复连接原值。
-                        await recall_session.execute(sql_text("SET LOCAL jit = off"))
+                    async with AsyncSession(bind, expire_on_commit=False) as recall_session:
+                        # Reapply this local setting for each short transaction,
+                        # including the source checks following inference.
+                        @event.listens_for(recall_session.sync_session, "after_begin")
+                        def disable_jit(_session, _transaction, connection):
+                            connection.exec_driver_sql("SET LOCAL jit = off")
+
                         memory = MemoryService(
                             recall_session, policy=self._memory_policy, config=self._model_config,
                             secret_reader=self._secret_reader,
+                            release_for_inference=recall_session.commit,
                         )
-                        return await retrieve(recall_session, memory)
+                        result = await retrieve(recall_session, memory)
+                        await recall_session.commit()
+                        return result
                 return await retrieve(self._session, self._memory)
 
+            # Finish the owner's reads before spawning the independent task.
+            # It can outlive the budget and must never use the turn session.
+            if self._before_recall:
+                await self._before_recall()
             recall_started = time.monotonic()
             recall_task = asyncio.create_task(automatic_recall())
 

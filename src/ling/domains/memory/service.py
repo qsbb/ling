@@ -16,7 +16,7 @@ from __future__ import annotations
 import logging
 import math
 import re
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from contextlib import nullcontext
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
@@ -289,8 +289,11 @@ class MemoryService:
         policy: MemoryPolicy | None = None,
         config: EffectiveConfig | None = None,
         secret_reader: Callable[[str], str | None] | None = None,
+        release_for_inference: Callable[[], Awaitable[None]] | None = None,
     ) -> None:
         self._session = session
+        # Only a dedicated recall session may split its own transaction.
+        self._release_for_inference = release_for_inference
         # 记忆策略来自已发布配置的 memory 段。不传时用默认值，
         # 因此未配置时行为与抽取常量之前完全一致。
         #
@@ -1315,6 +1318,8 @@ class MemoryService:
             vectors = await self._load_vectors(rows)
             if not vectors:
                 return {}
+            if self._release_for_inference:
+                await self._release_for_inference()
             query_vec = (await self._embedder.embed([query]))[0]  # type: ignore[union-attr]
         except EmbeddingError:
             record("memory", "embed", "degraded", stage="retrieve", code="vector_unavailable", owner_only=True)
@@ -1361,6 +1366,8 @@ class MemoryService:
                 MAX_LAZY_EMBEDS,
             )
             missing = missing[:MAX_LAZY_EMBEDS]
+        if self._release_for_inference:
+            await self._release_for_inference()
         try:
             embedded = await self._embedder.embed([get_text(r) for r in missing])  # type: ignore[union-attr]
         except EmbeddingError:
@@ -1397,6 +1404,8 @@ class MemoryService:
 
         top_n = min(len(hits), self._policy.rerank_top_n)
         head, tail = _rerank_batch(hits, top_n)
+        if self._release_for_inference:
+            await self._release_for_inference()
         try:
             pairs = await self._reranker.rerank(  # type: ignore[union-attr]
                 query, [h.text for h in head], top_n=len(head)

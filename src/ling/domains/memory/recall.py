@@ -795,23 +795,8 @@ async def _gist_hits(
     return result
 
 
-async def recall(
-    service: MemoryService, *, subject_id: str, query: str, visibility_allow: set[Visibility],
-    limit: int, now: datetime | None, trace_window_id: str | None,
-    source_filter: Callable[[MemoryRow | MemoryEpisode], bool] | None, include_history: bool,
-    audience: MemoryAudience | None, fact_slot: str | None,
-    record_log: bool, include_merged_subjects: bool,
-) -> RecallResult:
+async def _recall_subjects(session: AsyncSession, subject_id: str) -> set[str]:
     from ling.domains.identity.service import IdentityService
-    from ling.domains.memory.purge import open_purge_subjects
-    from ling.domains.memory.service import active_source
-
-    now = now or datetime.now(UTC)
-    result = RecallResult()
-    diag = result.diagnostics
-    session = service._session
-    if limit <= 0:
-        return result
 
     subjects = await IdentityService(session).subject_group(subject_id)
     if len(subjects) > 1:
@@ -819,7 +804,69 @@ async def recall(
             select(User.subject_id).where(User.subject_id.in_(subjects)).distinct().limit(2)
         ))
         if len(principals) > 1:
-            subjects = {subject_id}
+            return {subject_id}
+    return subjects
+
+
+async def _unchanged_sources(
+    service: MemoryService, rows: list[MemoryRow], episodes: list[MemoryEpisode],
+    *, subject_id: str, subjects: set[str], audience: MemoryAudience | None,
+    allowed: set[str], include_history: bool, now: datetime,
+) -> set[str]:
+    """Recheck the original candidate versions before reranking or using a late result."""
+    from ling.domains.memory.purge import open_purge_subjects
+    from ling.domains.memory.service import active_source
+
+    session = service._session
+    owners = subjects & await _recall_subjects(session, subject_id)
+    if not owners or await open_purge_subjects(session, subject_ids=list(owners)):
+        return set()
+    accepted: set[str] = set()
+    for model, candidates, content in (
+        (MemoryRow, rows, MemoryRow.text), (MemoryEpisode, episodes, MemoryEpisode.summary),
+    ):
+        if not candidates:
+            continue
+        versions = {
+            item.id: (item.subject_id, item.updated_at, item.source_message_id,
+                      item.text if isinstance(item, MemoryRow) else item.summary)
+            for item in candidates
+            if not (service._retention_expired(item, now) if isinstance(item, MemoryRow)
+                    else service._episode_retention_expired(item, now))
+        }
+        stmt = select(model.id, model.subject_id, model.updated_at, model.source_message_id, content).where(
+            model.id.in_(versions.keys()), model.subject_id.in_(owners), model.archived_at.is_(None),
+            model.visibility.in_(allowed), audience_predicate(model, audience), active_source(model),
+        )
+        if model is MemoryRow:
+            stmt = stmt.where(MemoryRow.retracted.is_(False))
+            if not include_history:
+                stmt = stmt.where(or_(MemoryRow.valid_until.is_(None), MemoryRow.valid_until > now))
+        for key, owner, changed, source, text in await session.execute(stmt):
+            if versions.get(key) == (owner, changed, source, text):
+                accepted.add(key)
+    return accepted
+
+
+async def recall(
+    service: MemoryService, *, subject_id: str, query: str, visibility_allow: set[Visibility],
+    limit: int, now: datetime | None, trace_window_id: str | None,
+    source_filter: Callable[[MemoryRow | MemoryEpisode], bool] | None, include_history: bool,
+    audience: MemoryAudience | None, fact_slot: str | None,
+    record_log: bool, include_merged_subjects: bool,
+) -> RecallResult:
+    from ling.domains.memory.purge import open_purge_subjects
+    from ling.domains.memory.service import active_source
+
+    explicit_time = now
+    now = now or datetime.now(UTC)
+    result = RecallResult()
+    diag = result.diagnostics
+    session = service._session
+    if limit <= 0:
+        return result
+
+    subjects = await _recall_subjects(session, subject_id)
     if await open_purge_subjects(session, subject_ids=list(subjects)):
         result.strategy = "purge_pending"
         return result
@@ -893,6 +940,12 @@ async def recall(
     scored: list[MemoryHit] = []
     # Both pools already passed the audience and retention checks. This
     # request has one query, one embedder and one shared lazy-fill allowance.
+    async def recheck_sources() -> set[str]:
+        return await _unchanged_sources(
+            service, candidates, episodes, subject_id=subject_id, subjects=subjects,
+            audience=audience, allowed=allowed, include_history=include_history, now=explicit_time or datetime.now(UTC),
+        )
+
     vectors = {}
     if service._embedder and (candidates or episodes):
         combined = [
@@ -902,6 +955,10 @@ async def recall(
             query, combined, cache_only=not record_log,
             text_of=lambda row: row.text if isinstance(row, MemoryRow) else row.summary,
         )
+        if service._release_for_inference:
+            current_ids = await recheck_sources()
+            candidates = [item for item in candidates if item.id in current_ids]
+            episodes = [item for item in episodes if item.id in current_ids]
     for pool, is_episode, record_type in ((candidates, False, "memory"), (episodes, True, "experience")):
         linked = await _linked_ids(session, entity_ids, record_type, pool)
         scored.extend(_ranked_hits(
@@ -917,6 +974,9 @@ async def recall(
     ))
     if service._reranker is not None and scored:
         scored = await service._rerank_hits(query, scored)
+        if service._release_for_inference:
+            current_ids = await recheck_sources()
+            scored = [hit for hit in scored if hit.memory_id in current_ids]
     eligible = []
     for hit in scored:
         rerank = (hit.raw_signals or {}).get("rerank")

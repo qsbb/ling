@@ -1412,6 +1412,7 @@ class TurnCoordinator:
                     # 因为别人在设置页换了模型而中途换掉向量空间。
                     model_config=config,
                     secret_reader=self._secret_reader,
+                    before_recall=session.commit,
                     # 渠道能力决定提示词能列哪些动作（见 `run_turn` 的说明）。
                     channel_capabilities=channel_capabilities,
                     group_history=group_history,
