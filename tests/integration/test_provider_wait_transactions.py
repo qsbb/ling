@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import asynccontextmanager, nullcontext
 
 import pytest
 from sqlalchemy import select, text
 
 from ling import worker
-from ling.infra.db import session_scope
+from ling.infra import coordination
+from ling.infra.db import get_session_factory, session_scope
 from ling.infra.models import MemoryEmbeddingRow, SpeechSynthesisJob
 from tests.integration import test_embedding_backfill as vectors
 from tests.integration import test_voice_reply_acceptance as voice
@@ -25,6 +27,47 @@ async def test_inspector_detects_a_held_transaction(logged_in):
                 await session.execute(text("SELECT 1"))
                 await capture("deliberate-hold")
                 await capture("deliberate-hold")
+
+
+@pytest.mark.parametrize("loan", ["none", "child", "poll"])
+async def test_wait_distinguishes_overlapping_stop_read_from_idle_loans(
+    logged_in, monkeypatch, loan,
+):
+    # Pause a real control lookup after its SELECT, before its connection returns.
+    queried, release = asyncio.Event(), asyncio.Event()
+    control = logged_in.app.state.turn_control
+
+    async with get_session_factory()() as extra:
+        @asynccontextmanager
+        async def pause_lookup():
+            async with session_scope() as session:
+                yield session
+                if loan == "poll":
+                    # A control read that leaks a second checkout must fail too.
+                    await extra.connection()
+                queried.set()
+                await release.wait()
+
+        monkeypatch.setattr(coordination, "session_scope", pause_lookup)
+        expected = nullcontext() if loan == "none" else pytest.raises(AssertionError, match="overlap")
+        with expected:
+            async with observe_wait(logged_in) as capture:
+                if loan == "child":
+                    # Checked out in a different task, idle, no SQL executed.
+                    await asyncio.create_task(extra.connection())
+                poll = asyncio.create_task(control.is_stop_requested("test-stop"))
+                try:
+                    async with asyncio.timeout(5):
+                        await queried.wait()
+                    assert not poll.done()
+                    # The sampler snapshots both loans before the next loop iteration.
+                    asyncio.get_running_loop().call_soon(release.set)
+                    await capture("overlap")
+                finally:
+                    release.set()
+                    assert await poll is False
+                await extra.close()
+                await capture("after-release")
 
 
 async def test_embedding_backfill_releases_connection(logged_in, monkeypatch):
