@@ -28,6 +28,7 @@ from sqlalchemy.sql.elements import ColumnElement
 from ling.contracts.v1 import Visibility
 from ling.domains.awareness.service import AwarenessService, IsolationMode
 from ling.domains.consent.service import ConsentService
+from ling.domains.visibility import readable_visibilities
 from ling.infra.models import MemoryEpisode, MemoryRow
 
 # 群聊里允许出现的来源可见范围。**只有本群**的 group_scope 与 public。
@@ -173,25 +174,6 @@ class AudienceSnapshot:
             "handoff_capsule": self.allows_handoff_capsule(),
             "cross_device": self.cross_device_granted,
         }
-
-
-def readable_visibilities(*, is_group: bool, cross_device_granted: bool) -> set[Visibility]:
-    """**唯一权威实现**：本轮可读取的记忆可见范围。
-
-    这条规则曾有四份独立实现（本模块、AudienceSnapshot 内部、
-    ConsentService、PolicyGate）。每份看起来都一样，但没有任何东西
-    保证它们一致——改一处忘另一处就会出现"要么泄漏、要么锁死"。
-    现在全部委托到这里，并有测试断言各路径结果相同。
-
-    注意：**永不包含 admin_only**。管理视图需要单独授权通道，
-    不能靠"往允许集里加一项"实现。
-    """
-    if is_group:
-        return {Visibility.group_scope, Visibility.public}
-    base = {Visibility.subject_private, Visibility.window_private, Visibility.public}
-    if cross_device_granted:
-        base.add(Visibility.actor_private)
-    return base
 
 
 def visibility_set(snapshot: AudienceSnapshot) -> set[Visibility]:

@@ -16,6 +16,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ling.contracts.v1 import AudienceRule, Visibility
+from ling.domains.visibility import readable_visibilities
 from ling.infra.models import ConsentRule, utcnow
 from ling.infra.security import new_id
 
@@ -170,13 +171,7 @@ class ConsentService:
         )
 
     def allowed_visibilities(self, *, is_group: bool, cross_device_granted: bool) -> set[Visibility]:
-        """本轮可读取的记忆可见范围集合（委托到唯一权威实现）。
-
-        保留这个方法是为了让 consent 域的调用方不必直接依赖 kernel，
-        但规则本身必须来自 domains.audience.readable_visibilities。
-        """
-        from ling.domains.audience import readable_visibilities
-
+        """从显式授权和受众计算可读范围。"""
         return readable_visibilities(
             is_group=is_group,
             cross_device_granted=cross_device_granted,
