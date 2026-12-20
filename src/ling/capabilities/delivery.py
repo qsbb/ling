@@ -8,8 +8,9 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 
 from sqlalchemy import select, text
@@ -18,6 +19,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from ling.contracts.v1 import (
     DEFAULT_GROUP_REPLY_MAX_PARTS,
+    DeliveryReceipt,
     DeliveryState,
     EmojiLikeAction,
     ErrorCode,
@@ -61,6 +63,32 @@ def group_reply_budget(connector: ChannelConnector, window_ref: str, maximum: in
 RECONCILE_MAX_ATTEMPTS = 6
 RECONCILE_BACKOFF_SECONDS = (60, 120, 300, 600, 1200, 1800)
 RECONCILE_MAX_AGE_SECONDS = 24 * 3600
+
+
+# 定时查询最多等首轮退避的时长，另留一轮给取消和结算。进程退出也不会永久占用。
+_QUERY_SECONDS = RECONCILE_BACKOFF_SECONDS[0]
+
+
+@dataclass(frozen=True)
+class ReceiptLookup:
+    """一次查询的只读输入。定时任务提交认领后再等待平台，不携带会话或 ORM 对象。"""
+
+    request: ReceiptQuery = field(repr=False)
+    revision: datetime
+    previous_id: str | None
+    saved: DeliveryReceipt | None = field(repr=False)
+    claim_until: datetime | None
+
+    async def fetch(self, connector: ChannelConnector) -> DeliveryReceipt:
+        if self.saved is not None:
+            return self.saved
+        if self.claim_until is None:
+            return await connector.query_receipt(self.request)
+        remaining = (self.claim_until - utcnow()).total_seconds() - _QUERY_SECONDS
+        if remaining <= 0:
+            raise TimeoutError
+        async with asyncio.timeout(remaining):
+            return await connector.query_receipt(self.request)
 
 
 @dataclass(frozen=True)
@@ -657,14 +685,35 @@ class DeliveryService:
 
     # ------------------------------------------------------------ 对账
 
-    async def record_reconcile_error(self, operation_id: str, code: str) -> str | None:
-        """Record backoff in a fresh transaction after a failed receipt lookup."""
-        operation = await self._session.get(Operation, operation_id, with_for_update=True, populate_existing=True)
+    async def _try_reconcile(self, operation_id: str) -> bool:
+        # 即时查证归调用者事务所有。定时任务只在认领的短事务内持有这把锁，
+        # 提交后由原操作上的到期时间接替，两个入口都不能抢走在途查询。
+        return bool(await self._session.scalar(
+            text("SELECT pg_try_advisory_xact_lock(hashtextextended(:key, 0))"),
+            {"key": f"delivery:reconcile:{operation_id}"},
+        ))
+
+    async def record_reconcile_error(
+        self, operation_id: str, code: str | None, *,
+        revision: datetime | None = None, lookup: ReceiptLookup | None = None,
+    ) -> str | None:
+        """只为仍对应本次认领的失败退避。取消或结算回滚只释放认领。"""
+        if lookup is None and not await self._try_reconcile(operation_id):
+            return None
+        operation = await self._session.get(
+            Operation, operation_id, with_for_update={"skip_locked": True}, populate_existing=True,
+        )
         if operation is None or operation.kind != "delivery":
             return None
-        # A receipt or another worker's backoff may have arrived since the scan.
+        if lookup is not None:
+            if not _release_lookup(operation, lookup):
+                return operation.state
+            revision = lookup.revision
+        if revision is not None and operation.updated_at != revision:
+            return operation.state
         now = utcnow()
-        if operation.state == OperationState.uncertain.value and reconcile_due(operation.payload, now=now):
+        if (code is not None and operation.state == OperationState.uncertain.value
+                and reconcile_due(operation.payload, now=now)):
             _record_reconcile_attempt(operation, now=now, error=code)
         return operation.state
 
@@ -682,17 +731,39 @@ class DeliveryService:
         - 平台给出**两个独立否证**（连接器只在那种情况下给 ``failed``）→
           ``failed``。此时仍然**不重发**（重发由调用方明确决定）。
         """
-        operation = await self._session.get(Operation, operation_id)
+        lookup = await self.prepare_reconcile(connector, operation_id)
+        if isinstance(lookup, DeliveryOutcome):
+            return lookup
+        return await self.finish_reconcile(connector, lookup, await lookup.fetch(connector))
+
+    async def prepare_reconcile(
+        self, connector: ChannelConnector, operation_id: str, *, revision: datetime | None = None,
+    ) -> ReceiptLookup | DeliveryOutcome:
+        """定时扫描携带发现时的修订。显式即时查询仍可主动查证已有回执。"""
+        if not await self._try_reconcile(operation_id):
+            return _skipped_lookup(operation_id)
+        operation = await self._session.get(
+            Operation, operation_id, populate_existing=True,
+            with_for_update={"skip_locked": True} if revision is not None else None,
+        )
         if operation is None:
+            if revision is not None:
+                return _skipped_lookup(operation_id)
             raise KeyError(f"operation 不存在: {operation_id}")
         payload = dict(operation.payload or {})
+        if operation.kind != "delivery" or _in_future(payload.get("reconcile_claim_until"), utcnow()):
+            return _skipped_lookup(operation_id)
+        if revision is not None and (
+            operation.updated_at != revision or operation.state != OperationState.uncertain.value
+            or not reconcile_due(payload)
+        ):
+            return _skipped_lookup(operation_id)
         last = await self._latest_receipt(operation_id)
         onebot = connector.connector_id == "onebot" and getattr(connector, "_ling_instance_key", None)
         saved = None
         if onebot:
             from ling.capabilities.onebot_ipc_effects import (
                 can_query,
-                check_evidence,
                 confirmed_receipt,
                 matching_attempt,
             )
@@ -706,38 +777,76 @@ class DeliveryService:
                 return DeliveryOutcome(operation.id, OperationState.uncertain, last, "原投递账号或窗口无法核对")
             attempt = await matching_attempt(self._session, operation)
             saved = confirmed_receipt(attempt)
-        receipt = saved or await connector.query_receipt(
-            ReceiptQuery(
-                operation_id=operation_id,
-                platform_message_id=last.platform_message_id if last else None,
-                # 没有平台 id 时的兜底证据：会话 + 内容摘要 + 发出时间。
-                window_ref=payload.get("window_ref"),
-                text_digest=payload.get("text_digest"),
-                sent_at=operation.created_at,
-                # 发往群聊还是私聊：**这里手上有权威数据，不要让它去推断**。
-                # 这个值是发送时写进 payload 的（`:217` 正常投递、`:498`
-                # 超时续发的 `delivery.pending` 也会写），来自
-                # `OutboundMessage.is_group`——是显式的业务语义。
-                #
-                # 为什么必须传：不传的话连接器只能从 `window_ref` 里找
-                # `":group:"` 反推。字符串是拼接出来的约定，不是受约束的
-                # 类型，会误判（见 `ports/channel.py:167` 起的契约说明）。
-                # 而查历史接口选错就直接查不到 → 那条消息永远停在
-                # `uncertain`，用户看到的是"发出去了但一直不确定"。
-                #
-                # **绝不写成 `bool(payload.get("is_group"))`**：
-                # `bool(None)` 是 `False`，会把这个字段上线前发出的旧
-                # operation（payload 里没这个 key）全部当成"确认私聊"，
-                # 反而把误判方向固定死。`None` 的语义是"调用方不知道，
-                # 请连接器退回自己的推断"——这正是旧数据该走的路。
-                # 见 `ports/channel.py` 里 `is_group` 的三态说明，以及
-                # 该字段下方「为什么不是 `bool = False`」一节。
-                is_group=payload.get("is_group"),
-            )
+        if payload.get("reconciled") and operation.state in {"succeeded", "failed"}:
+            if (last is None or last.channel != connector.connector_id
+                    or payload.get("instance") not in (None, getattr(connector, "instance_id", None))):
+                return _skipped_lookup(operation_id)
+            return DeliveryOutcome(operation_id, OperationState(operation.state), last, "原投递已核对", skipped=True)
+        request = ReceiptQuery(
+            operation_id=operation_id,
+            platform_message_id=last.platform_message_id if last else None,
+            # 没有平台 id 时的兜底证据：会话 + 内容摘要 + 发出时间。
+            window_ref=payload.get("window_ref"),
+            text_digest=payload.get("text_digest"),
+            sent_at=operation.created_at,
+            # 发往群聊还是私聊：**这里手上有权威数据，不要让它去推断**。
+            # 这个值是发送时写进 payload 的（`:217` 正常投递、`:498`
+            # 超时续发的 `delivery.pending` 也会写），来自
+            # `OutboundMessage.is_group`——是显式的业务语义。
+            #
+            # 为什么必须传：不传的话连接器只能从 `window_ref` 里找
+            # `":group:"` 反推。字符串是拼接出来的约定，不是受约束的
+            # 类型，会误判（见 `ports/channel.py:167` 起的契约说明）。
+            # 而查历史接口选错就直接查不到 → 那条消息永远停在
+            # `uncertain`，用户看到的是"发出去了但一直不确定"。
+            #
+            # **绝不写成 `bool(payload.get("is_group"))`**：
+            # `bool(None)` 是 `False`，会把这个字段上线前发出的旧
+            # operation（payload 里没这个 key）全部当成"确认私聊"，
+            # 反而把误判方向固定死。`None` 的语义是"调用方不知道，
+            # 请连接器退回自己的推断"——这正是旧数据该走的路。
+            # 见 `ports/channel.py` 里 `is_group` 的三态说明，以及
+            # 该字段下方「为什么不是 `bool = False`」一节。
+            is_group=payload.get("is_group"),
         )
-        if onebot:
+        until = None
+        if revision is not None:
+            until = utcnow() + timedelta(seconds=2 * _QUERY_SECONDS)
+            operation.payload = {**payload, "reconcile_claim_until": until.isoformat()}
+            await self._session.flush()
+        return ReceiptLookup(request, operation.updated_at, last.id if last else None, saved, until)
+
+    async def finish_reconcile(
+        self, connector: ChannelConnector, lookup: ReceiptLookup, receipt: DeliveryReceipt,
+    ) -> DeliveryOutcome:
+        """在结算事务内重查原操作及上一次凭据。迟到的结果不能覆盖更新的事实。"""
+        operation_id = lookup.request.operation_id
+        operation = await self._session.get(Operation, operation_id, with_for_update=True, populate_existing=True)
+        if operation is None or not _release_lookup(operation, lookup):
+            return _skipped_lookup(operation_id)
+        if (operation.updated_at != lookup.revision or operation.kind != "delivery"
+                or (lookup.claim_until is not None and (
+                    utcnow() >= lookup.claim_until or operation.state != OperationState.uncertain.value
+                ))):
+            return _skipped_lookup(operation_id)
+        last = await self._latest_receipt(operation_id)
+        if (last.id if last else None) != lookup.previous_id:
+            return _skipped_lookup(operation_id)
+        if connector.connector_id == "onebot" and getattr(connector, "_ling_instance_key", None):
+            from ling.capabilities.onebot_ipc_effects import (
+                can_query,
+                check_evidence,
+                confirmed_receipt,
+                matching_attempt,
+            )
+
+            if not can_query(connector, operation.payload):
+                return _skipped_lookup(operation_id)
+            attempt = await matching_attempt(self._session, operation)
+            if lookup.saved is not None and confirmed_receipt(attempt) != lookup.saved:
+                return _skipped_lookup(operation_id)
             receipt = await check_evidence(
-                self._session, operation, receipt, last, attempt=attempt, from_claim=saved is not None
+                self._session, operation, receipt, last, attempt=attempt, from_claim=lookup.saved is not None,
             )
         now = datetime.now(UTC)
         if receipt.state in {DeliveryState.sent, DeliveryState.delivered}:
@@ -843,6 +952,20 @@ class DeliveryService:
         )
 
 
+def _skipped_lookup(operation_id: str) -> DeliveryOutcome:
+    return DeliveryOutcome(operation_id, OperationState.uncertain, None, "已有核对者或原投递已变化", skipped=True)
+
+
+def _release_lookup(operation: Operation, lookup: ReceiptLookup) -> bool:
+    if lookup.claim_until is None:
+        return True
+    payload = dict(operation.payload)
+    if payload.pop("reconcile_claim_until", None) != lookup.claim_until.isoformat():
+        return False
+    operation.payload = payload
+    return True
+
+
 def _record_reconcile_attempt(operation: Operation, *, now: datetime, error: str | None = None) -> None:
     """未核实的投递只推迟或结束查询，始终保留 uncertain，禁止重发。"""
     payload = dict(operation.payload or {})
@@ -868,22 +991,25 @@ def reconcile_due(payload: dict, *, now: datetime | None = None) -> bool:
     """这条 uncertain operation 现在该不该再对一次账。
 
     依据 `payload` 里由 :meth:`DeliveryService.reconcile` 写下的
-    `reconcile_next_at` / `reconcile_expired`，**不另存状态**：
+    `reconcile_next_at` / `reconcile_expired` 和在途核对租约，**不另存状态**：
     operations 表没有专门的列，而加列要迁移（迁移不在本次改动范围）。
     """
     moment = now or datetime.now(UTC)
     if payload.get("reconcile_expired"):
         return False
-    next_at = payload.get("reconcile_next_at")
-    if not next_at:
-        return True
+    return not any(_in_future(payload.get(key), moment) for key in ("reconcile_next_at", "reconcile_claim_until"))
+
+
+def _in_future(value: object, moment: datetime) -> bool:
+    if not value:
+        return False
     try:
-        due = datetime.fromisoformat(str(next_at))
+        due = datetime.fromisoformat(str(value))
     except ValueError:
-        return True
+        return False
     if due.tzinfo is None:
         due = due.replace(tzinfo=UTC)
-    return moment >= due
+    return moment < due
 
 
 def _reconcile_expired(created_at: datetime | None, *, attempts: int) -> bool:

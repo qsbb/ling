@@ -1,11 +1,5 @@
 """投递对账与续发：让 `uncertain` 与"该发未发"**真的收敛**。
 
-## 为什么需要这一层
-
-`DeliveryService.reconcile()` 早就写好了，但**没有任何生产调用方**——
-线上 `uncertain` 等于永久悬空：既不会变成已送达，也不会有人再去查一次。
-`docs/OUTBOUND-DELIVERY-RESEARCH.md` 把这条列为 P0-2。
-
 这一层负责两件事（都由 worker 的 `delivery.reconcile` 周期任务调用）：
 
 1. **对账**：扫 `operations.kind='delivery' AND state='uncertain'`，
@@ -27,17 +21,24 @@
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import logging
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from functools import partial
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 from sqlalchemy import select
 
-from ling.capabilities.delivery import DeliveryService, group_reply_budget, reconcile_due
+from ling.capabilities.delivery import (
+    DeliveryOutcome,
+    DeliveryService,
+    ReceiptLookup,
+    group_reply_budget,
+    reconcile_due,
+)
 from ling.contracts.v1 import OperationState, Visibility
 from ling.infra.db import session_scope
 from ling.infra.models import (
@@ -95,20 +96,18 @@ class ReconcileReport:
 
 
 async def _pause(seconds: float) -> None:
-    import asyncio
-
     if seconds > 0:
         await asyncio.sleep(seconds)
 
 
-async def _due_uncertain() -> list[tuple[str, str, str, str | None]]:
+async def _due_uncertain() -> list[tuple[str, str, str, str | None, datetime]]:
     """取出到期的投递及发送时的渠道定位。"""
-    rows: list[tuple[str, str, str, str | None]] = []
+    rows: list[tuple[str, str, str, str | None, datetime]] = []
     async with session_scope() as session:
         # 过期投递永久保留 uncertain。按批读取，跳过退避中的记录后再计数，
         # 避免固定长度的队首全是不可查记录，后面的回执永远轮不到。
         result = await session.stream(
-            select(Operation.id, Operation.payload)
+            select(Operation.id, Operation.payload, Operation.updated_at)
             .where(
                 Operation.kind == "delivery",
                 Operation.state == OperationState.uncertain.value,
@@ -117,7 +116,7 @@ async def _due_uncertain() -> list[tuple[str, str, str, str | None]]:
             .order_by(Operation.created_at, Operation.id)
             .execution_options(yield_per=RECONCILE_BATCH)
         )
-        async for operation_id, data in result:
+        async for operation_id, data, revision in result:
             payload = data or {}
             if not reconcile_due(payload):
                 continue
@@ -127,6 +126,7 @@ async def _due_uncertain() -> list[tuple[str, str, str, str | None]]:
                     str(payload.get("channel") or ""),
                     str(payload.get("window_ref") or payload.get("instance") or ""),
                     payload.get("target_instance_id"),
+                    revision,
                 )
             )
             if len(rows) >= RECONCILE_BATCH:
@@ -389,6 +389,20 @@ async def _settle_pending(
         operation.detail = detail[:500]
 
 
+async def _end_lookup(
+    operation_id: str, revision: datetime, lookup: ReceiptLookup | None, code: str | None,
+) -> str | None:
+    """失败、取消或结算回滚后独立释放。数据库暂不可用时由租约到期兜底。"""
+    try:
+        async with session_scope() as session:
+            return await DeliveryService(session).record_reconcile_error(
+                operation_id, code, revision=revision, lookup=lookup,
+            )
+    except Exception as exc:
+        logger.error("回执核对收尾失败 op=%s %s", operation_id, type(exc).__name__)
+        return None
+
+
 async def reconcile_deliveries(
     *,
     # 值的真实契约：一个渠道连接器（`DeliveryService.reconcile/deliver` 要的
@@ -405,6 +419,7 @@ async def reconcile_deliveries(
     limit: int = RECONCILE_BATCH,
     pause: Callable[[float], Awaitable[None]] | None = None,
     now: datetime | None = None,
+    phase: Literal["all", "receipts", "pending"] = "all",
 ) -> ReconcileReport:
     """对账 + 续发各跑一轮。**任何一条失败都不影响其它条**。
 
@@ -419,9 +434,11 @@ async def reconcile_deliveries(
     moment = now or datetime.now(UTC)
 
     # ---------------------------------------------------------------- 1) 对账
-    for operation_id, channel, window_ref, instance_id in await _due_uncertain():
+    due = await _due_uncertain() if phase != "pending" else []
+    for operation_id, channel, window_ref, instance_id, revision in due:
         report.scanned += 1
         lookup_complete = False
+        lookup: ReceiptLookup | None = None
         try:
             if instance_id is not None and connector_for_target is not None:
                 connector = await connector_for_target(channel, window_ref, instance_id)
@@ -430,19 +447,33 @@ async def reconcile_deliveries(
             if connector is None:
                 raise ChannelError(ChannelErrorKind.unreachable, "投递连接器暂不可用")
             async with session_scope() as session:
-                outcome = await DeliveryService(session).reconcile(
-                    connector, operation_id
-                )
+                plan = await DeliveryService(session).prepare_reconcile(connector, operation_id, revision=revision)
+            if isinstance(plan, DeliveryOutcome):
+                outcome = plan
+            else:
+                lookup = plan
+                receipt = await lookup.fetch(connector)
                 lookup_complete = True
-                if (settle_outcome is not None and outcome.receipt is not None
-                        and outcome.state in {OperationState.succeeded, OperationState.failed}):
-                    operation = await session.get(Operation, operation_id)
-                    if operation is not None:
-                        await settle_outcome(session, operation, outcome.receipt)
+                async with session_scope() as session:
+                    outcome = await DeliveryService(session).finish_reconcile(connector, lookup, receipt)
+                    if (settle_outcome is not None and outcome.receipt is not None
+                            and outcome.state in {OperationState.succeeded, OperationState.failed}):
+                        operation = await session.get(Operation, operation_id)
+                        if operation is not None:
+                            await settle_outcome(session, operation, outcome.receipt)
+            if outcome.skipped:
+                if lookup is not None:
+                    await sleeper(RECONCILE_PAUSE_SECONDS)
+                continue
+        except asyncio.CancelledError:
+            if lookup is not None:
+                await _end_lookup(operation_id, revision, lookup, None)
+            raise
         except Exception as exc:  # noqa: BLE001 - 单条失败不能吞掉整轮
             if lookup_complete:
                 # 已取得回执，后续业务结算或提交失败。原事务已回滚，留待下轮重新核实。
                 # 此时扣掉最后一次查询额度会让真实回执永久失去落库机会。
+                await _end_lookup(operation_id, revision, lookup, None)
                 report.settlement_errors += 1
                 report.still_uncertain += 1
                 logger.error("回执结算未完成 op=%s %s", operation_id, type(exc).__name__)
@@ -454,13 +485,7 @@ async def reconcile_deliveries(
                 continue
             report.query_errors += 1
             code = exc.kind.value if isinstance(exc, ChannelError) else "reconcile_error"
-            # The query transaction has rolled back. Do not invent a receipt or replay the send.
-            state = None
-            try:
-                async with session_scope() as retry_session:
-                    state = await DeliveryService(retry_session).record_reconcile_error(operation_id, code)
-            except Exception as persist_error:
-                logger.error("对账退避记录失败 op=%s %s", operation_id, type(persist_error).__name__)
+            state = await _end_lookup(operation_id, revision, lookup, code)
             if state == OperationState.succeeded.value:
                 report.delivered += 1
             elif state == OperationState.failed.value:
@@ -494,6 +519,9 @@ async def reconcile_deliveries(
             (outcome.detail or "")[:120],
         )
         await sleeper(RECONCILE_PAUSE_SECONDS)
+
+    if phase == "receipts":
+        return report
 
     # ---------------------------------------------------------------- 2) 续发
     for (
