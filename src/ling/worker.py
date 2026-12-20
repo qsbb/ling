@@ -33,7 +33,7 @@ from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
 from functools import partial
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, TypeVar, cast
+from typing import TYPE_CHECKING, Any, Literal, TypeVar, cast
 
 from sqlalchemy import select, update
 
@@ -4638,14 +4638,22 @@ async def _group_reply_delivery_enabled(config) -> bool | None:  # noqa: ANN001
     return bool(effective.dialogue.group_reply_delivery_enabled)
 
 
+@dataclass
+class _ReceiptRun:
+    """仅在当前 worker 调度期间存在。停机时可以中断查证，不能打断正在续发的动作。"""
+
+    query: bool
+    recover: bool
+    stop: asyncio.Event
+    lookup: asyncio.Task[None] | None = None
+
+
 @handler("delivery.reconcile")
-async def handle_delivery_reconcile(payload: dict) -> None:  # noqa: ARG001
+async def handle_delivery_reconcile(payload: dict) -> None:
     """把"结果未知"和"该发未发"两种投递推进到确定的结局。
 
-    `DeliveryService.reconcile()` 早就写好，但**一直没有生产调用方**
-    （只有测试调它），所以线上 `uncertain` 等于永久悬空——既不会变成已送达，
-    也不会有人再查一次。这条周期任务就是它的调用方
-    （`docs/OUTBOUND-DELIVERY-RESEARCH.md` §5 P0-2）。
+    独立计时只核对已经发出的操作。恢复轮次、续发和其他可能外发的动作
+    仍由主循环在串行边界执行。直接调用默认保持完整流程。
 
     两件事：
     1. `state='uncertain'` 的投递 → 问平台（`get_msg` / 回显 / 历史内容比对）；
@@ -4653,12 +4661,31 @@ async def handle_delivery_reconcile(payload: dict) -> None:  # noqa: ARG001
 
     **绝不因为对账失败就重发**：查不到 ≠ 没发出去。
     """
+    run = payload.get("_receipt_run")
+    if not isinstance(run, _ReceiptRun):
+        await _reconcile_phase("all")
+        return
+    if run.query and not run.stop.is_set():
+        run.lookup = asyncio.create_task(_reconcile_phase("receipts"), name="receipt-lookup")
+        try:
+            await run.lookup
+        except asyncio.CancelledError:
+            if not run.stop.is_set():
+                raise
+        finally:
+            run.lookup = None
+    if run.recover and not run.stop.is_set():
+        await _reconcile_phase("pending")
+
+
+async def _reconcile_phase(phase: Literal["all", "receipts", "pending"]) -> None:
     from ling.domains.goals.delivery_reconcile import reconcile_deliveries
     from ling.domains.goals.service import GoalsService
     from ling.domains.proactive.dispatch import settle_reconciled_opportunity
     from ling.infra.models import CommitmentRow, DeliveryReceiptRow, Message, Operation
 
-    await recover_dangling_turns()
+    if phase != "receipts":
+        await recover_dangling_turns()
 
     async def _connector_for(channel: str, window_ref: str):  # noqa: ANN202
         try:
@@ -4724,14 +4751,15 @@ async def handle_delivery_reconcile(payload: dict) -> None:  # noqa: ARG001
     from ling.kernel.pending_reply import pending_sources_current
     from ling.kernel.platform_turn import reconcile_checks
 
-    await reconcile_checks()
+    if phase != "receipts":
+        await reconcile_checks()
     settings = get_settings()
     box = SecretBox(settings) if settings.root_key or settings.secret_key_path.exists() else None
     report = await reconcile_deliveries(
         connector_for=lambda _channel: None, connector_for_window=_connector_for,
         pending_authorized=pending_sources_current, reply_box=box, on_confirmed=queue_confirmed,
         group_authorized=current_worker_source,
-        connector_for_target=_connector_for_target, settle_outcome=_settle_outcome,
+        connector_for_target=_connector_for_target, settle_outcome=_settle_outcome, phase=phase,
     )
     if not report.touched:
         return
@@ -8293,9 +8321,17 @@ async def run_forever(poll_seconds: float = 2.0) -> None:
         raise SystemExit(1)
     await recover_dangling_turns()
     stop = asyncio.Event()
+    receipt_task: asyncio.Task[None] | None = None
+    receipt_run: _ReceiptRun | None = None
 
     def _stop(*_: object) -> None:
+        if stop.is_set():
+            return
         stop.set()
+        if receipt_run is not None and receipt_run.lookup is not None:
+            receipt_run.lookup.cancel()
+        elif receipt_task is not None:
+            receipt_task.cancel()
 
     loop = asyncio.get_running_loop()
     for sig in (signal.SIGTERM, signal.SIGINT):
@@ -8353,28 +8389,61 @@ async def run_forever(poll_seconds: float = 2.0) -> None:
         last_run: dict[str, float] = {}
         reconcile = next((job for job in PERIODIC_JOBS if job.topic == "delivery.reconcile"), None)
 
-        async def run_due(job: PeriodicJob) -> None:
+        async def dispatch(job: PeriodicJob, payload: dict) -> None:
             now = time.monotonic()
-            if job.topic in last_run and not _should_run_maintenance(last_run[job.topic], now, interval=job.interval):
-                return
-            last_run[job.topic] = now
             with diag.scope(fresh=True, task=job.topic, run_id=diag.new_ref(), owner_only=True):
                 # Frequent empty scans must not evict useful history.
                 report_scan = job.interval >= 300 and job.topic != "embedding.backfill"
                 if report_scan:
                     diag.record("task", "periodic", "started", stage="dispatch")
-                failure = await _guarded(job.topic, job.run, job.payload)
+                failure = await _guarded(job.topic, job.run, payload)
                 if failure is not None or report_scan:
                     diag.record("task", "periodic", "failed" if failure is not None else "succeeded",
                                 stage="dispatch", code="handler_failed" if failure else "",
                                 duration_ms=int((time.monotonic() - now) * 1000))
-            if job is reconcile:
-                # A slow receipt lookup must not occupy every subsequent checkpoint.
-                last_run[job.topic] = time.monotonic()
 
-        async def check_receipts() -> None:
-            if reconcile and not stop.is_set():
-                await run_due(reconcile)
+        async def run_due(job: PeriodicJob) -> None:
+            now = time.monotonic()
+            if job.topic in last_run and not _should_run_maintenance(last_run[job.topic], now, interval=job.interval):
+                return
+            last_run[job.topic] = now
+            await dispatch(job, job.payload)
+
+        # 主循环和计时器共享同一次认领。慢处理期间只有查证到期，续发仍等串行边界。
+        # 在事件循环内先认领再 await，两个入口不会同时运行整批，也不会积攒待执行的 tick。
+        next_query = next_recovery = 0.0
+
+        async def check_receipts(*, background: bool = False) -> None:
+            nonlocal next_query, next_recovery, receipt_run
+            if reconcile is None or stop.is_set() or receipt_run is not None:
+                return
+            now = time.monotonic()
+            query = now >= next_query
+            recover = not background and now >= next_recovery
+            if not (query or recover):
+                return
+            receipt_run = _ReceiptRun(query, recover, stop)
+            try:
+                await dispatch(reconcile, {**reconcile.payload, "_receipt_run": receipt_run})
+            finally:
+                deadline = time.monotonic() + reconcile.interval
+                if query:
+                    next_query = deadline
+                if recover:
+                    next_recovery = deadline
+                receipt_run = None
+
+        async def watch_receipts() -> None:
+            while not stop.is_set():
+                delay = poll_seconds if receipt_run is not None else min(poll_seconds, next_query - time.monotonic())
+                try:
+                    await asyncio.wait_for(stop.wait(), timeout=max(0.01, delay))
+                except TimeoutError:
+                    await check_receipts(background=True)
+
+        await check_receipts()
+        if reconcile is not None and not stop.is_set():
+            receipt_task = asyncio.create_task(watch_receipts(), name="delivery-receipts")
 
         while not stop.is_set():
             await check_receipts()
@@ -8417,6 +8486,10 @@ async def run_forever(poll_seconds: float = 2.0) -> None:
             except TimeoutError:
                 continue
     finally:
+        _stop()
+        if receipt_task is not None:
+            with contextlib.suppress(asyncio.CancelledError):
+                await receipt_task
         # 先停媒体线：它可能正卡在 `wait_for(stop.wait())` 或一次 drain 里。
         # `cancel()` 之后**必须 await**——不 await 的话任务可能还在跑，而
         # 下面已经 `dispose_engine()` 了，那条连接池被拆时会报一堆
