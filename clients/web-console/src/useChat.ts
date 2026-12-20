@@ -204,6 +204,8 @@ export interface UiMessage {
   local: boolean;
   attempt: number | null;
   checking?: boolean;
+  /** 消息历史通常只带终态，没有本次尝试能否重试的回执。 */
+  retryNeedsCheck?: boolean;
   /** 她选择不回时的理由。非空才显示。 */
   silenceReason: string | null;
   /** 发言人显示名（群名片优先、其次昵称）。她自己的消息与网页自己发的话都是 null。 */
@@ -294,6 +296,7 @@ function buildServerMessage(message: ChatMessage): UiMessage {
       && !message.recalled_at && !message.retracted_at && !('retriable' in message && message.retriable === false),
     local: false,
     attempt: attemptOf(message),
+    retryNeedsCheck: attemptOf(message) !== null && !('retriable' in message),
     silenceReason:
       message.handled_as === 'ignored' || message.handled_as === 'missed' || message.handled_as === 'deferred'
         ? (message.handled_reason ?? '')
@@ -317,8 +320,11 @@ function buildServerMessage(message: ChatMessage): UiMessage {
 function mapServerMessages(messages: ChatMessage[]): UiMessage[] {
   const latest = new Map<string, UiMessage>();
   const result = messages.map(buildServerMessage);
+  const recalled = new Set(result.filter(item => item.role === 'user' && item.recalledAt)
+    .map(item => item.turnId));
   for (const item of result) {
     if (!item.turnId || item.role !== 'actor' || item.system) continue;
+    if (recalled.has(item.turnId)) item.retriable = false;
     const previous = latest.get(item.turnId);
     if (previous && (previous.attempt ?? 0) > (item.attempt ?? 0)) {
       item.retriable = false;
@@ -370,6 +376,7 @@ interface PumpOptions {
   sessionId: string;
   clientTurnId: string | null;
   retryAttempt?: number | null;
+  checkRetryState?: TurnState;
   text: string | null;
   turnId: string | null;
   actorKey: string;
@@ -530,6 +537,7 @@ export function mergeLatestPage(prev: UiMessage[], latest: UiMessage[]): UiMessa
         attempt: fresh.attempt ?? message.attempt,
         // 消息页不一定有重试许可，不能抹掉同次终态的明确拒绝。
         retriable: fresh.retriable && (!isTerminalState(message.state) || message.retriable),
+        retryNeedsCheck: isTerminalState(message.state) ? message.retryNeedsCheck : fresh.retryNeedsCheck,
         recalledAt: fresh.recalledAt ?? message.recalledAt,
         recalledByActor: fresh.recalledByActor || message.recalledByActor,
         clientTurnId: message.clientTurnId ?? fresh.clientTurnId,
@@ -1689,6 +1697,25 @@ export function useChat(
 
       try {
         try {
+          // 历史页没有提供重试资格时，点击重试才查原尝试，避免对每条历史都做请求。
+          if (kind === 'retry' && turnId && options.checkRetryState) {
+            const id = turnId;
+            patchLive({ state: 'checking' });
+            const outcome = await followTurnResume({
+              turnId: id, initialAttempt: options.retryAttempt, initialText: '',
+              fetchResume: (since, current, signal) => api.resumeTurn(id, since, current, signal),
+              signal: reader.signal, idleMs: STREAM_IDLE_MS, maxConsecutiveErrors: 1, deadlineMs: 0,
+            });
+            if (!owned()) return;
+            if (outcome.kind !== 'finished' || outcome.progress.state !== options.checkRetryState
+                || outcome.progress.retriable === false) {
+              setNotice({ kind: 'info', text: outcome.kind === 'finished'
+                ? '这次尝试已不能重试。' : '未能核对本轮状态，未发起重试。' });
+              await loadMessages(sessionId);
+              return;
+            }
+            patchLive({ state: 'connecting' });
+          }
           const response = kind === 'send'
             ? await api.sendTurn(sessionId, clientTurnId ?? '', options.text ?? '', reader.signal, options.sendOptions)
             : await api.retryTurn(turnId ?? '', reader.signal, options.retryAttempt);
@@ -1942,13 +1969,15 @@ export function useChat(
       );
       if (!existing?.retriable || existing.recalledAt
           || (requestedAttempt !== undefined && existing.attempt !== requestedAttempt)) return;
+      const user = messagesRef.current.find(message => message.turnId === turnId && message.role === 'user');
+      if (user?.recalledAt) return;
       // 服务端接受重试之前保留上一次的文本和状态。新尝试有单独的消息。
       setMessages(prev => prev.map(message => message.turnId === turnId
         ? { ...message, retriable: false } : message));
-      const user = messagesRef.current.find(message => message.turnId === turnId && message.role === 'user');
       void pump({
         kind: 'retry', sessionId, clientTurnId: null, text: null, turnId,
         retryAttempt: existing.attempt,
+        checkRetryState: existing.retryNeedsCheck ? existing.state : undefined,
         actorKey: `retry-actor-${newClientTurnId()}`,
         userKey: user?.key ?? null,
       });

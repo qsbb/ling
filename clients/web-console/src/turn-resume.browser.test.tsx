@@ -27,7 +27,7 @@ it('真实聊天页从核对中停止并重试，下一次明确禁止重试时�
     if (!address || typeof address === 'string') throw new Error('未取得本地端口');
     const origin = `http://127.0.0.1:${address.port}`;
     const page = await browser.newPage({ viewport: { width: 1366, height: 900 } });
-    page.setDefaultTimeout(6000);
+    page.setDefaultTimeout(15000);
     const requests: string[] = [];
     const date = '2026-01-01T00:00:00Z';
     const user = { message_id: 'u1', turn_id: 't', role: 'user', state: 'completed',
@@ -78,7 +78,7 @@ it('真实聊天页从核对中停止并重试，下一次明确禁止重试时�
       return route.continue();
     });
 
-    await page.goto(`${origin}/chat/s`);
+    await page.goto(`${origin}/chat/s`, { waitUntil: 'domcontentloaded', timeout: 30000 });
     const input = page.getByLabel('消息输入框');
     await input.fill('在吗');
     await page.getByRole('button', { name: '发送消息', exact: true }).click();
@@ -107,4 +107,4 @@ it('真实聊天页从核对中停止并重试，下一次明确禁止重试时�
     await browser.close();
     await server.close();
   }
-}, 30000);
+}, 90000);

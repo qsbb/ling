@@ -127,6 +127,8 @@ interface Routes {
   stop?: () => Response | Promise<Response>;
   retry?: () => Response;
   messages: () => unknown[];
+  initial?: unknown[];
+  active?: object;
 }
 
 function installRoutes(routes: Routes): string[] {
@@ -146,7 +148,7 @@ function installRoutes(routes: Routes): string[] {
         return routes.send();
       }
       if (url.startsWith(`/v1/sessions/${SESSION_ID}/messages`)) {
-        return json({ schema_version: 'v1', messages: sent ? routes.messages() : [], active_turn: null });
+        return json({ schema_version: 'v1', messages: sent ? routes.messages() : routes.initial ?? [], active_turn: routes.active ?? null });
       }
       if (url === '/v1/sessions' || url.startsWith('/v1/sessions?')) {
         return json({ schema_version: 'v1', sessions: [SESSION, { ...SESSION, session_id: 'other' }] });
@@ -487,4 +489,54 @@ it('已停止的同 ID 回放也服从错误体内的重试限制', async () => 
   expect(result.current.messages.at(-1)).toMatchObject({ state: 'stopped', retriable: false, attempt: 4 });
   act(() => result.current.retry(TURN_ID));
   expect(calls.filter(c => c.includes('/retry'))).toHaveLength(0);
+});
+
+it.each([true, false, null])('重开窗口后按已保存的尝试核对重试资格，许可为 %s', async allowed => {
+  const original = { ...ACTOR_MESSAGE, attempt: 4, state: 'failed', text: '半句' };
+  const calls = installRoutes({
+    send: conflict, initial: [USER_MESSAGE, original], messages: () => [],
+    resume: () => allowed === null ? conflict() : sse([
+      frame('turn.resumed', 4, { state: 'failed', retriable: allowed }),
+      frame('turn.finished', 4, { state: 'failed', retriable: allowed }),
+    ]),
+    retry: () => sse([started(5), frame('turn.completed', 5, { text: '完整' })]),
+  });
+  const { result } = await mountChat();
+  await waitFor(() => expect(result.current.messages.at(-1)?.attempt).toBe(4));
+  act(() => result.current.retry(TURN_ID, 2));
+  expect(calls.filter(c => c.includes('/retry'))).toHaveLength(0);
+  act(() => result.current.retry(TURN_ID, 4));
+  await waitFor(() => expect(result.current.live).toBeNull());
+  expect(calls.filter(c => c.includes('/turns/'))).toEqual([
+    'GET /v1/turns/turn-1/resume?since=0&attempt=4',
+    ...(allowed ? ['POST /v1/turns/turn-1/retry?attempt=4'] : []),
+  ]);
+  expect(result.current.messages.at(-1)?.text).toBe(allowed ? '完整' : '半句');
+});
+
+it('撤回了原消息的轮次不可从历史点击重试', async () => {
+  const calls = installRoutes({
+    send: conflict, retry: conflict, resume: conflict, messages: () => [],
+    initial: [{ ...USER_MESSAGE, retracted_at: USER_MESSAGE.created_at },
+      { ...ACTOR_MESSAGE, state: 'stopped', attempt: 2 }],
+  });
+  const { result } = await mountChat();
+  await waitFor(() => expect(result.current.messages.at(-1)?.attempt).toBe(2));
+  expect(result.current.messages.at(-1)?.retriable).toBe(false);
+  act(() => result.current.retry(TURN_ID, 2));
+  expect(calls.some(c => c.includes('/retry'))).toBe(false);
+});
+
+it('从历史接回后停止使用服务端尝试号，被拒时不清空消息', async () => {
+  const calls = installRoutes({
+    send: conflict, stop: conflict, resume: conflict, messages: () => [],
+    initial: [USER_MESSAGE], active: { turn_id: TURN_ID, attempt: 8, state: 'streaming' },
+  });
+  const { result } = await mountChat();
+  await waitFor(() => expect(result.current.activeTurn?.attempt).toBe(8));
+  await act(async () => { await result.current.stop(); });
+  expect(calls).toContain('POST /v1/turns/turn-1/stop?attempt=8');
+  expect(result.current.activeTurn?.state).toBe('streaming');
+  expect(result.current.messages[0]?.text).toBe('在吗');
+  expect(result.current.notice?.text).toContain('拒绝');
 });
