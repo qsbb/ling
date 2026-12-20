@@ -7,6 +7,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from ling.capabilities.mcp_client import MCP_PROTOCOL_VERSION
 from ling.capabilities.tool_plugins import MANIFEST_NAME
 from ling.infra.models import utcnow
 from ling.kernel.work import calls
@@ -46,7 +47,7 @@ async def peer():
             if method != "plugin":
                 service.sessions.append(fields.get("mcp-session-id"))
             if method == "initialize":
-                result = {"serverInfo": {"name": "local", "version": "1.0"}}
+                result = {"protocolVersion": MCP_PROTOCOL_VERSION, "serverInfo": {"name": "local", "version": "1.0"}}
             elif method == "notifications/initialized":
                 result = {}
             elif method == "tools/list":

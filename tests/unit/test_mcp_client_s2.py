@@ -141,7 +141,7 @@ async def test_probe_sse_single_frame_response() -> None:
                 {
                     "jsonrpc": "2.0",
                     "id": body["id"],
-                    "result": {"serverInfo": {"name": "sse-server", "version": "0.9.0"}},
+                    "result": {"protocolVersion": MCP_PROTOCOL_VERSION, "serverInfo": {"name": "sse-server", "version": "0.9.0"}},
                 }
             )
             return httpx.Response(
@@ -434,7 +434,7 @@ def test_mcp_routes_owner_only_writes_and_sanitized_crud(tmp_path: Path) -> None
                 json={
                     "jsonrpc": "2.0",
                     "id": body["id"],
-                    "result": {"serverInfo": {"name": "route-mcp", "version": "2.0.0"}},
+                    "result": {"protocolVersion": MCP_PROTOCOL_VERSION, "serverInfo": {"name": "route-mcp", "version": "2.0.0"}},
                 },
             )
         return httpx.Response(
@@ -442,7 +442,7 @@ def test_mcp_routes_owner_only_writes_and_sanitized_crud(tmp_path: Path) -> None
             json={
                 "jsonrpc": "2.0",
                 "id": body["id"],
-                "result": {"tools": [{"name": "lookup", "description": "Lookup item"}]},
+                "result": {"tools": [{"name": "lookup", "description": "Lookup item", "inputSchema": {"type": "object"}}]},
             },
         )
 
@@ -494,3 +494,89 @@ def test_mcp_routes_owner_only_writes_and_sanitized_crud(tmp_path: Path) -> None
     del_resp = owner_client.delete(f"/v1/mcp/servers/{server_id}")
     assert del_resp.status_code == 200
     assert del_resp.json() == {"id": server_id, "deleted": True}
+
+
+@pytest.mark.parametrize("version", [None, "2099-01-01", 123])
+async def test_open_session_requires_supported_version_before_ready(version):
+    methods = []
+
+    def respond(request):
+        body = json.loads(request.content)
+        methods.append(body["method"])
+        result = {"protocolVersion": version} if version is not None else {}
+        return httpx.Response(200, json={"jsonrpc": "2.0", "id": body.get("id"), "result": result})
+
+    client = McpHttpClient(transport=httpx.MockTransport(respond))
+    with pytest.raises(McpClientError, match="协议版本"):
+        await client.open_session("https://mcp.example.test/rpc")
+    assert methods == ["initialize"]
+
+
+@pytest.mark.parametrize("mode", ["ok", "delay", "changed_session", "cycle"])
+async def test_paginated_session_keeps_one_budget_and_session(mode):
+    import asyncio
+
+    methods = []
+    ids = []
+    cursor = "Opaque+1/=% "
+
+    async def respond(request):
+        body = json.loads(request.content)
+        method = body["method"]
+        methods.append(method)
+        if method != "initialize":
+            assert request.headers["Mcp-Session-Id"] == "first"
+        if method == "notifications/initialized":
+            return httpx.Response(202)
+        assert body["id"] not in ids
+        ids.append(body["id"])
+        headers = {}
+        if method == "initialize":
+            result = {"protocolVersion": MCP_PROTOCOL_VERSION}
+            headers["Mcp-Session-Id"] = "first"
+        elif method == "tools/list" and not body["params"]:
+            result = {"tools": [], "nextCursor": cursor}
+        elif method == "tools/list":
+            assert body["params"] == {"cursor": cursor}
+            if mode == "delay":
+                await asyncio.sleep(0.3)
+            if mode == "changed_session":
+                headers["Mcp-Session-Id"] = "second"
+            result = {"tools": [{"name": "ping", "inputSchema": {"type": "object"}}]}
+            if mode == "cycle":
+                result["nextCursor"] = cursor
+        else:
+            assert method == "tools/call"
+            result = {"content": [{"type": "text", "text": "pong"}]}
+        return httpx.Response(
+            200, headers=headers, json={"jsonrpc": "2.0", "id": body["id"], "result": result},
+        )
+
+    url = "https://mcp.example.test/rpc"
+    client = McpHttpClient(transport=httpx.MockTransport(respond))
+    if mode == "ok":
+        listing, session = await client.open_session(url)
+        assert [item.name for item in listing.tools] == ["ping"] and session == "first"
+        result = await client.call_tool(url, "ping", headers={"Mcp-Session-Id": session})
+        assert result.text == "pong" and methods[-1] == "tools/call"
+    else:
+        with pytest.raises(McpClientError, match="目录不完整"):
+            await client.open_session(url, timeout=0.1 if mode == "delay" else 5.0)
+        assert methods == ["initialize", "notifications/initialized", "tools/list", "tools/list"]
+
+
+async def test_explicit_absence_of_tool_capability_stops_discovery():
+    methods = []
+
+    def respond(request):
+        body = json.loads(request.content)
+        methods.append(body["method"])
+        return httpx.Response(200, json={
+            "jsonrpc": "2.0", "id": body.get("id"),
+            "result": {"protocolVersion": MCP_PROTOCOL_VERSION, "capabilities": {}},
+        })
+
+    client = McpHttpClient(transport=httpx.MockTransport(respond))
+    with pytest.raises(McpClientError, match="工具能力"):
+        await client.open_session("https://mcp.example.test/rpc")
+    assert methods == ["initialize"]

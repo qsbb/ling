@@ -11,6 +11,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import secrets
@@ -27,12 +28,25 @@ from pydantic import BaseModel, ConfigDict, Field
 MCP_PROTOCOL_VERSION = "2025-03-26"
 MCP_SERVERS_FILENAME = "mcp_servers.json"
 _MAX_ENDPOINT_LENGTH = 500
+_MAX_CATALOGUE_PAGES = 32  # Bound even a peer that keeps issuing fresh cursors.
+_CALL_REQUEST_ID = 3  # Preserve the single-page sequence 1 (init), 2 (list), 3 (call).
 _MAX_RESPONSE_BYTES = 1024 * 1024  # 1 MiB
 _NON_INTERACTIVE_CHANNELS = frozenset({"onebot", "qqbot", "wechat", "bilibili"})
 
 
 class McpClientError(RuntimeError):
     """MCP 通信、协议解析或远端 JSON-RPC 返回错误。"""
+
+
+class McpNegotiationError(McpClientError):
+    """The server did not negotiate a supported tool session."""
+
+
+class McpCatalogueError(McpClientError):
+    """No item from an unfinished or ambiguous listing may authorize execution."""
+
+    def __init__(self, reason: str) -> None:
+        super().__init__(f"MCP 工具目录不完整，{reason}")
 
 
 def validate_mcp_endpoint(url: str) -> str:
@@ -230,7 +244,7 @@ def _extract_sse_json(body_text: str) -> dict[str, Any]:
             continue
         try:
             obj = json.loads(data_str)
-        except ValueError:
+        except (ValueError, RecursionError):
             continue
         if isinstance(obj, dict):
             parsed_objects.append(obj)
@@ -297,7 +311,7 @@ class McpHttpClient:
 
     @staticmethod
     def _parse_rpc_response(response: httpx.Response, request_id: int) -> dict[str, Any]:
-        if response.status_code >= 400:
+        if not response.is_success:
             raise McpClientError(f"MCP 服务返回 HTTP {response.status_code}")
         raw = response.content
         if len(raw) > _MAX_RESPONSE_BYTES:
@@ -309,7 +323,7 @@ class McpHttpClient:
         else:
             try:
                 payload = response.json()
-            except ValueError as exc:
+            except (ValueError, RecursionError) as exc:
                 raise McpClientError("MCP 响应不是有效 JSON") from exc
 
         if not isinstance(payload, dict):
@@ -317,12 +331,8 @@ class McpHttpClient:
         if payload.get("jsonrpc") != "2.0" or type(payload.get("id")) is not int or payload["id"] != request_id:
             raise McpClientError("MCP 回执与请求不匹配")
         if payload.get("error") is not None:
-            err = payload["error"]
-            if isinstance(err, dict):
-                code = err.get("code", "unknown")
-                msg = err.get("message", "JSON-RPC error")
-                raise McpClientError(f"MCP JSON-RPC 错误 ({code}): {msg}")
-            raise McpClientError(f"MCP JSON-RPC 错误: {err}")
+            # Remote error messages may echo credentials, arguments or cursors.
+            raise McpClientError("MCP JSON-RPC 请求失败")
         result = payload.get("result")
         if not isinstance(result, dict):
             raise McpClientError("MCP 响应缺少有效的 result 对象")
@@ -340,10 +350,10 @@ class McpHttpClient:
         req_headers = self._build_headers(headers, session_id=session_id)
         try:
             response = await client.post(endpoint, json=payload, headers=req_headers)
-        except (httpx.HTTPError, httpx.InvalidURL) as exc:
-            raise McpClientError(f"无法连接 MCP 服务: {exc}") from exc
+        except (httpx.HTTPError, httpx.InvalidURL, UnicodeError) as exc:
+            raise McpClientError("无法连接 MCP 服务") from exc
         result = self._parse_rpc_response(response, payload["id"])
-        next_session = response.headers.get("mcp-session-id") or session_id
+        next_session = response.headers.get("mcp-session-id", session_id)
         return result, next_session
 
     async def probe(
@@ -371,67 +381,95 @@ class McpHttpClient:
                 "clientInfo": {"name": "ling", "version": "0.1.1"},
             },
         }
-        list_payload = {
-            "jsonrpc": "2.0",
-            "id": 2,
-            "method": "tools/list",
-            "params": {},
-        }
-        async with httpx.AsyncClient(
-            timeout=timeout,
-            transport=self._transport,
-            follow_redirects=False,
-            trust_env=False,
-        ) as client:
-            init_result, session_id = await self._post_rpc(
-                client, validated, init_payload, headers=headers
-            )
-            server_info = init_result.get("serverInfo")
-            if not isinstance(server_info, dict):
-                server_info = {}
-            server_name = str(server_info.get("name") or "unknown")
-            server_version = str(server_info.get("version") or "")
+        try:
+            async with asyncio.timeout(timeout), httpx.AsyncClient(
+                timeout=timeout, transport=self._transport, follow_redirects=False, trust_env=False,
+            ) as client:
+                init, session_id = await self._post_rpc(client, validated, init_payload, headers=headers)
+                if init.get("protocolVersion") != MCP_PROTOCOL_VERSION:
+                    raise McpNegotiationError("MCP 协议版本缺失或不受支持")
+                # Some older peers omit capabilities entirely. An explicit
+                # capabilities object without tools does not offer tools/list.
+                if "capabilities" in init:
+                    capabilities = init["capabilities"]
+                    if not isinstance(capabilities, dict) or not isinstance(capabilities.get("tools"), dict):
+                        raise McpNegotiationError("MCP 服务未声明工具能力")
+                try:
+                    ready = await client.post(
+                        validated, headers=self._build_headers(headers, session_id=session_id),
+                        json={"jsonrpc": "2.0", "method": "notifications/initialized"},
+                    )
+                except (httpx.HTTPError, httpx.InvalidURL, UnicodeError) as exc:
+                    raise McpClientError("MCP 初始化通知失败") from exc
+                if not ready.is_success or ready.headers.get("mcp-session-id", session_id) != session_id:
+                    raise McpClientError("MCP 服务未接受当前会话初始化")
+                tools = await self._list_tools(client, validated, headers, session_id)
+        except TimeoutError as exc:
+            raise McpCatalogueError("已超过探测时间上限") from exc
 
-            try:
-                ready = await client.post(
-                    validated, headers=self._build_headers(headers, session_id=session_id),
-                    json={"jsonrpc": "2.0", "method": "notifications/initialized"},
-                )
-            except httpx.HTTPError as exc:
-                raise McpClientError("MCP 初始化通知失败") from exc
-            if not ready.is_success:
-                raise McpClientError("MCP 服务未接受初始化通知")
-            list_result, session_id = await self._post_rpc(
-                client, validated, list_payload, headers=headers, session_id=session_id
-            )
-
-        raw_tools = list_result.get("tools", [])
-        if not isinstance(raw_tools, list):
-            raise McpClientError("MCP tools/list 响应的 tools 字段必须是列表")
-
-        tools: list[McpToolSpec] = []
-        for item in raw_tools:
-            if not isinstance(item, dict):
-                continue
-            raw_name = item.get("name")
-            if not isinstance(raw_name, str) or not raw_name.strip():
-                continue
-            raw_schema = item.get("inputSchema")
-            if not isinstance(raw_schema, dict):
-                alt_schema = item.get("input_schema")
-                raw_schema = alt_schema if isinstance(alt_schema, dict) else {}
-            tools.append(
-                McpToolSpec(
-                    name=raw_name.strip(),
-                    description=str(item.get("description") or ""),
-                    input_schema=raw_schema,
-                )
-            )
+        info = init.get("serverInfo")
+        info = info if isinstance(info, dict) else {}
         return McpProbeResult(
-            server_name=server_name,
-            server_version=server_version,
+            server_name=str(info.get("name") or "unknown"),
+            server_version=str(info.get("version") or ""),
             tools=tools,
         ), session_id
+
+    async def _list_tools(
+        self, client: httpx.AsyncClient, endpoint: str,
+        headers: Mapping[str, str] | None, session_id: str | None,
+    ) -> list[McpToolSpec]:
+        tools: dict[str, McpToolSpec] = {}
+        seen: set[str] = set()
+        params: dict[str, str] = {}
+        for page in range(_MAX_CATALOGUE_PAGES):
+            try:
+                listing, current_session = await self._post_rpc(
+                    client, endpoint,
+                    {
+                        "jsonrpc": "2.0", "id": 2 if page == 0 else _CALL_REQUEST_ID + page,
+                        "method": "tools/list", "params": params,
+                    },
+                    headers=headers, session_id=session_id,
+                )
+            except McpClientError as exc:
+                raise McpCatalogueError("读取分页失败") from (exc.__cause__ or exc)
+            if current_session != session_id:
+                raise McpCatalogueError("分页会话发生变化")
+            items = listing.get("tools")
+            if not isinstance(items, list):
+                raise McpCatalogueError("缺少有效的工具列表")
+            for item in items:
+                tool = self._parse_tool(item)
+                if tool.name in tools:
+                    raise McpCatalogueError("存在同名工具")
+                tools[tool.name] = tool
+            if "nextCursor" not in listing:
+                return list(tools.values())
+            cursor = listing["nextCursor"]
+            if not isinstance(cursor, str) or cursor in seen:
+                raise McpCatalogueError("分页游标无效或重复")
+            seen.add(cursor)
+            params = {"cursor": cursor}
+        raise McpCatalogueError("已超过分页上限")
+
+    @staticmethod
+    def _parse_tool(item: Any) -> McpToolSpec:
+        if not isinstance(item, dict):
+            raise McpCatalogueError("工具声明无效")
+        name = item.get("name")
+        schema = item.get("inputSchema", item.get("input_schema"))
+        if (
+            not isinstance(name, str) or not name or name != name.strip()
+            or not isinstance(schema, dict)
+            or schema.get("type", "object") != "object"
+            or not isinstance(schema.get("properties", {}), dict)
+        ):
+            raise McpCatalogueError("工具名或参数结构无效")
+        try:
+            return McpToolSpec(name=name, description=item.get("description", ""), input_schema=schema)
+        except ValueError as exc:
+            raise McpCatalogueError("工具声明无效") from exc
 
     async def call_tool(
         self,
@@ -448,7 +486,7 @@ class McpHttpClient:
             raise ValueError("tool_name 不能为空")
         payload = {
             "jsonrpc": "2.0",
-            "id": 3,
+            "id": _CALL_REQUEST_ID,
             "method": "tools/call",
             "params": {
                 "name": tool_name.strip(),

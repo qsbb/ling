@@ -8,7 +8,7 @@ import httpx
 import pytest
 from sqlalchemy import select
 
-from ling.capabilities.mcp_client import McpHttpClient
+from ling.capabilities.mcp_client import MCP_PROTOCOL_VERSION, McpHttpClient
 from ling.infra.db import session_scope
 from ling.infra.models import Operation
 from ling.kernel import mcp_tools
@@ -45,7 +45,7 @@ async def _setup(env, endpoint, monkeypatch, case):
         if method == "initialize":
             if case == "review_handshake":
                 raise httpx.ReadTimeout("synthetic handshake timeout")
-            result = {"serverInfo": {"name": "local", "version": "1.0"}}
+            result = {"protocolVersion": MCP_PROTOCOL_VERSION, "serverInfo": {"name": "local", "version": "1.0"}}
         elif method == "notifications/initialized":
             return httpx.Response(202)
         elif method == "tools/list":
