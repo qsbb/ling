@@ -365,6 +365,23 @@ def _entity_links(entity_ids: list[str], record_type: str):
     )
 
 
+def audience_predicate(
+    model: type[MemoryRow] | type[MemoryEpisode], audience: MemoryAudience | None,
+) -> ColumnElement[bool]:
+    """Owner previews may aggregate records, but have no window-private grant."""
+    if audience is None:
+        return (model.visibility != "window_private") & (model.source_visibility != "window_private")
+    return audience.episode_predicate() if model is MemoryEpisode else audience.memory_row_predicate()
+
+
+def visible_to_audience(row: MemoryRow | MemoryEpisode, audience: MemoryAudience | None) -> bool:
+    if audience is None:
+        return "window_private" not in (row.visibility, row.source_visibility)
+    if isinstance(row, MemoryEpisode):
+        return audience.episode_visible(row)
+    return audience.memory_row_visible(row)
+
+
 async def _assertion_candidates(
     service: MemoryService, subjects: set[str], now: datetime, allowed: set[str],
     audience: MemoryAudience | None, include_history: bool, terms: set[str], entity_ids: list[str],
@@ -376,11 +393,10 @@ async def _assertion_candidates(
         MemoryRow.subject_id.in_(subjects), MemoryRow.retracted.is_(False),
         MemoryRow.archived_at.is_(None), active_source(MemoryRow),
         or_(MemoryRow.valid_from.is_(None), MemoryRow.valid_from <= now),
+        audience_predicate(MemoryRow, audience),
     )
-    if audience is not None:
-        base = base.where(audience.memory_row_predicate())
-        if service.policy.records_on_request:
-            base = base.where(or_(MemoryRow.source_message_id.is_(None), MemoryRow.source_window_id == audience.window_id))
+    if audience is not None and service.policy.records_on_request:
+        base = base.where(or_(MemoryRow.source_message_id.is_(None), MemoryRow.source_window_id == audience.window_id))
     recent_order = (MemoryRow.updated_at.desc(), MemoryRow.id.asc())
     # Keep the legacy recent-pool rejection count. Supplementary paths spend
     # their budgets only on rows within the requested visibility and lifetime.
@@ -842,7 +858,7 @@ async def recall(
             continue
         if source_filter is not None and not source_filter(row):
             continue
-        if audience is not None and not audience.memory_row_visible(row):
+        if not visible_to_audience(row, audience):
             continue
         if row.valid_until is not None and not include_history:
             until = row.valid_until
@@ -858,9 +874,8 @@ async def recall(
             MemoryEpisode.subject_id.in_(subjects), MemoryEpisode.archived_at.is_(None),
             MemoryEpisode.visibility.in_(allowed), active_source(MemoryEpisode),
             MemoryEpisode.occurred_at > now - timedelta(days=service.write_retention_days()),
+            audience_predicate(MemoryEpisode, audience),
         )
-        if audience is not None:
-            query_episodes = query_episodes.where(audience.episode_predicate())
         episode_rows = list(await session.scalars(query_episodes.order_by(
             MemoryEpisode.occurred_at.desc(), MemoryEpisode.id.asc(),
         ).limit(_EPISODE_LIMIT)))
@@ -869,7 +884,7 @@ async def recall(
         ep for ep in episode_rows if ep.visibility in allowed
         and not service._episode_retention_expired(ep, now)
         and (source_filter is None or source_filter(ep))
-        and (audience is None or audience.episode_visible(ep))
+        and visible_to_audience(ep, audience)
     ]
     diag.filtered_out = len(rows) - len(candidates) + len(episode_rows) - len(episodes)
 

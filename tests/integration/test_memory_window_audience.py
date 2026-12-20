@@ -13,7 +13,13 @@ from ling.infra.db import session_scope
 from ling.infra.models import MemoryEpisode, MemoryRow, Message
 from tests.integration.conftest import TestEnv
 from tests.integration.test_audience_snapshot import _snapshot, _window
-from tests.integration.test_episode_audience_budget import ANSWER, OTHER, _dialogue, _recall
+from tests.integration.test_episode_audience_budget import (
+    ANSWER,
+    OTHER,
+    QUESTION,
+    _dialogue,
+    _recall,
+)
 
 pytestmark = pytest.mark.w0_web
 
@@ -24,7 +30,7 @@ SUBJECT = "subject_private"
 
 async def _write(
     db, subject, window, marker, *, model=MemoryEpisode, visibility=SUBJECT,
-    source=SUBJECT, original=None, at=None,
+    source=SUBJECT, original=None, at=None, slot=None,
 ):
     service = MemoryService(db)
     text = "雪松码头的礼物是" + marker
@@ -41,7 +47,7 @@ async def _write(
             source_event_ids=["event-" + marker],
         ),
         subject_id=subject, source_window_id=window, source_visibility=source,
-        source_message_id=original, occurred_at=at,
+        source_message_id=original, occurred_at=at, slot=slot,
     )
     assert key is not None
     return key
@@ -160,3 +166,66 @@ async def test_group_limited_record_with_public_source_stays_in_its_group(
         prompt = await _dialogue(env, group, monkeypatch, "group-" + group)
         assert LOCAL in prompt and (ANSWER in prompt) is (group == left)
         assert {hit.memory_id for hit in result.hits} == ({first, shared} if group == left else {shared})
+
+
+@pytest.mark.parametrize("model,slot", [
+    (MemoryEpisode, None), (MemoryRow, None), (MemoryRow, "works_at"),
+])
+async def test_window_limits_without_snapshot(logged_in: TestEnv, model, slot):
+    env = logged_in
+    window = await _window(env)
+    async with session_scope() as db:
+        shared = await _write(db, env.subject_id, window, LOCAL, model=model, slot=slot)
+        await _write(db, env.subject_id, window, ANSWER, model=model, slot=slot, visibility=WINDOW)
+        await _write(db, env.subject_id, window, OTHER, model=model, slot=slot, source=WINDOW)
+    async with session_scope() as db:
+        # Neither an audit window nor an extra permissive filter is an audience grant.
+        async def preview():
+            return await MemoryService(db).recall(
+                subject_id=env.subject_id, query=QUESTION, visibility_allow={Visibility(SUBJECT), Visibility(WINDOW)},
+                trace_window_id=window, source_filter=lambda row: True, fact_slot=slot, record_log=False,
+            )
+
+        result = await preview()
+        assert [hit.memory_id for hit in result.hits] == [shared]
+        if slot is None:
+            counts = result.diagnostics
+            assert (counts.episode_fetched if model is MemoryEpisode else counts.assertion_paths.recent) == 1
+
+        # Previews do not autoflush. SQL still sees the shared version, so the
+        # narrower in-session record must be rejected by the per-row check.
+        row = await db.get_one(model, shared)
+        for field in ("visibility", "source_visibility"):
+            setattr(row, field, WINDOW)
+            narrowed = await preview()
+            assert not narrowed.hits
+            if slot is None:
+                counts = narrowed.diagnostics
+                assert (counts.episode_fetched if model is MemoryEpisode else counts.assertion_paths.recent) == 1
+            setattr(row, field, SUBJECT)
+
+
+@pytest.mark.parametrize("model", [MemoryEpisode, MemoryRow])
+async def test_owner_debug_without_snapshot_keeps_aggregate_scopes(logged_in: TestEnv, model):
+    env = logged_in
+    window = await _window(env)
+    group = await _window(env, visibility="group_scope")
+    async with session_scope() as db:
+        private = await _write(db, env.subject_id, window, LOCAL, model=model)
+        common = await _write(db, env.subject_id, window, "蓝布帽", model=model, visibility="public", source="public")
+        grouped = await _write(
+            db, env.subject_id, group, "银沙漏", model=model, visibility="group_scope", source="group_scope",
+        )
+        await _write(db, env.subject_id, window, ANSWER, model=model, visibility=WINDOW)
+        await _write(db, env.subject_id, window, OTHER, model=model, source=WINDOW)
+
+    for scope, expected in (("private", {private, common, grouped}), ("group", {common, grouped})):
+        response = await env.client.post("/v1/memory/recall-debug", json={"query": QUESTION, "scope": scope})
+        assert response.status_code == 200
+        result = response.json()
+        assert {hit["memory_id"] for hit in result["hits"]} == expected
+        assert ANSWER not in response.text and OTHER not in response.text
+        if scope == "private":
+            counts = result["diagnostics"]
+            fetched = counts["episode_fetched"] if model is MemoryEpisode else counts["assertion_paths"]["recent"]
+            assert fetched == len(expected)
