@@ -68,7 +68,9 @@ class ProviderRegistry:
                 chunk_delay=float(cfg.extra.get("chunk_delay", 0.05)),
                 fail_after_chunks=cfg.extra.get("fail_after_chunks"),
             )
-        if kind in {ProviderKind.openai_compatible.value, ProviderKind.local.value}:
+        if kind in {ProviderKind.openai_compatible, ProviderKind.local, ProviderKind.mimo_chat}:
+            if kind == ProviderKind.mimo_chat and not (cfg.base_url or "").strip():
+                raise UnknownProviderError("MiMo 对话连接缺少 base_url")
             # 延迟 import：避免未使用 provider 时引入 httpx 初始化开销
             from ling.models.openai_compatible import OpenAICompatibleProvider
 
