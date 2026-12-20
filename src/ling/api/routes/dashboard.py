@@ -365,8 +365,9 @@ async def get_dashboard(
 
     async def relationship() -> dict:
         service = RelationshipService(session, actor_id=actor_id)
-        state = await service.state(subject_id)
-        view = service.view(state)
+        view = await service.current(subject_id)
+        if view is None:
+            return _section(SECTION_EMPTY)
         return _section(
             SECTION_OK,
             {

@@ -127,14 +127,11 @@ def _patch_dashboard_services(
         def __init__(self, session, *, actor_id):  # noqa: ANN001
             pass
 
-        async def state(self, subject_id):  # noqa: ANN001, ANN202
-            return object()
-
-        def view(self, state):  # noqa: ANN001, ANN202
+        async def current(self, subject_id):  # noqa: ANN001, ANN202
             return SimpleNamespace(
                 familiarity=0.5,
                 trust=0.5,
-                boundaries={},
+                boundaries=[],
                 last_interaction_at=None,
             )
 
@@ -305,6 +302,7 @@ async def test_dashboard_deduplicates_actor_timezone_and_actor_day(
     assert body["schema_version"] == "v1"
     assert body["timezone"] == "Asia/Shanghai"
     assert session.appointment_reads == 1
+    assert body["sections"]["relationship"]["data"]["trust"] == 0.5
     assert body["sections"]["agenda"]["status"] == "empty"
     assert body["sections"]["today_outline"]["status"] == "empty"
     assert body["sections"]["intent_teaser"]["status"] == "empty"

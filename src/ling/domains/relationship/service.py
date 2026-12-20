@@ -11,7 +11,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import UTC, datetime
 
-from sqlalchemy import select
+from sqlalchemy import Select, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ling.contracts.v1 import Origin
@@ -50,17 +50,25 @@ class RelationshipService:
         self._session = session
         self._actor_id = actor_id
 
+    def _projection(self, subject_id: str) -> Select[tuple[RelationshipState]]:
+        return select(RelationshipState).where(
+            RelationshipState.actor_id == self._actor_id,
+            RelationshipState.subject_id == subject_id,
+        )
+
+    async def current(self, subject_id: str) -> RelationshipView | None:
+        """只读快照。未建立投影和真实的零分互动需要分开呈现。"""
+        state = await self._session.scalar(self._projection(subject_id))
+        return self.view(state) if state is not None else None
+
     async def state(self, subject_id: str, *, for_update: bool = False) -> RelationshipState:
-        """读取关系投影。
+        """取得可写的关系投影，缺失时创建。只读展示使用 current。
 
         ``for_update=True`` 时加行锁：投影更新是"读出 → 计算 → 写回"，
         多副本并发下两个 worker 同时读到旧值会丢失一次更新
         （真实的并发风险）。加锁保证串行提交。
         """
-        stmt = select(RelationshipState).where(
-            RelationshipState.actor_id == self._actor_id,
-            RelationshipState.subject_id == subject_id,
-        )
+        stmt = self._projection(subject_id)
         if for_update:
             stmt = stmt.with_for_update()
         row = (await self._session.execute(stmt)).scalar_one_or_none()
@@ -85,13 +93,7 @@ class RelationshipService:
             )
             await self._session.flush()
             # 重读（此时一定存在；带锁保证后续更新串行）
-            stmt2 = select(RelationshipState).where(
-                RelationshipState.actor_id == self._actor_id,
-                RelationshipState.subject_id == subject_id,
-            )
-            if for_update:
-                stmt2 = stmt2.with_for_update()
-            row = (await self._session.execute(stmt2)).scalar_one()
+            row = (await self._session.execute(stmt)).scalar_one()
         return row
 
     async def record_event(

@@ -119,6 +119,12 @@ async def test_failed_section_does_not_poison_the_rest(logged_in, monkeypatch) -
     """一块查询失败后，其它块照常返回（整页不变成错误页）。"""
     from ling.domains.memory.service import MemoryService
 
+    # Positive control after the rollback requires an actual relationship.
+    posted = await logged_in.client.post("/v1/relationship/events", json={
+        "kind": "warmth", "source_event_ids": ["dashboard-input"],
+    })
+    assert posted.status_code == 200
+
     async def boom(self, *_args, **_kwargs):  # noqa: ANN001
         raise RuntimeError("模拟数据库错误")
 
@@ -129,6 +135,7 @@ async def test_failed_section_does_not_poison_the_rest(logged_in, monkeypatch) -
     sections = response.json()["sections"]
     assert sections["memories"]["status"] == "unavailable"
     assert sections["relationship"]["status"] == "ok"
+    assert sections["relationship"]["data"]["familiarity"] > 0
     assert sections["connectivity"]["status"] == "ok"
 
 
