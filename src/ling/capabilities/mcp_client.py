@@ -665,6 +665,8 @@ class McpServerStore:
                     raise ValueError("工具名称不能为空")
                 current = existing_by_name.get(tool_name)
                 if current is not None:
+                    if current.input_schema is None and patch_dict.get("input_schema") is not None:
+                        current.input_schema = patch_dict["input_schema"]
                     if patch_dict.get("description") is not None:
                         current.description = str(patch_dict["description"])
                     if patch_dict.get("enabled") is not None:
@@ -675,6 +677,7 @@ class McpServerStore:
                     new_grant = McpToolGrant(
                         name=tool_name,
                         description=str(patch_dict.get("description") or ""),
+                        input_schema=patch_dict.get("input_schema"),
                         enabled=bool(patch_dict.get("enabled", False)),
                         requires_confirmation=bool(patch_dict.get("requires_confirmation", False)),
                     )

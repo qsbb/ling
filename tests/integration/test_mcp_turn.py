@@ -26,6 +26,8 @@ async def _setup(env, endpoint, monkeypatch, case):
     await _bind_model(env, search_sources=None)
     wid = await _window(env)
     events = []
+    registration_events = []
+    registering = True
     schema = dict(SCHEMA)
     params: dict = {"keyword": "previous-private-message" if case == "history" else "显示器"}
     if case in ("dynamic", "private_key"):
@@ -38,20 +40,39 @@ async def _setup(env, endpoint, monkeypatch, case):
         message = json.loads(request.content)
         method = message["method"]
         assert request.headers.get("X-Test") == SECRET
-        events.append(method)
+        (registration_events if registering else events).append(method)
         headers = {"Mcp-Session-Id": "synthetic-session"}
         if method != "initialize":
             assert request.headers.get("Mcp-Session-Id") == "synthetic-session"
         if method == "initialize":
-            if case == "review_handshake":
+            if not registering and case == "review_handshake":
                 raise httpx.ReadTimeout("synthetic handshake timeout")
             result = {"protocolVersion": MCP_PROTOCOL_VERSION, "serverInfo": {"name": "local", "version": "1.0"}}
+            if not registering and case == "unsupported":
+                result["protocolVersion"] = "2099-01-01"
         elif method == "notifications/initialized":
             return httpx.Response(202)
         elif method == "tools/list":
-            if case == "pause_during_probe":
+            if not registering and case == "pause_during_probe":
                 assert (await _change(env, wid, 0, True)).is_success
-            result = {"tools": [{"name": "lookup.docs", "inputSchema": schema}]}
+            target = {"name": "lookup.docs", "inputSchema": schema}
+            other = {"name": "other", "inputSchema": {"type": "object"}}
+            result = {"tools": [target]}
+            if not registering and case == "missing":
+                result = {"tools": [other]}
+            if not registering and case in ("later", "truncated", "revoked_late"):
+                if message["params"] == {}:
+                    result = {"tools": [other if case == "later" else target], "nextCursor": "p/+2"}
+                else:
+                    assert message["params"] == {"cursor": "p/+2"}
+                    if case == "truncated":
+                        return httpx.Response(503)
+                    if case == "revoked_late":
+                        disabled = await env.client.patch(
+                            "/v1/mcp/servers/" + server["id"], json={"enabled": False},
+                        )
+                        assert disabled.is_success
+                    result = {"tools": [target if case == "later" else other]}
         else:
             assert method == "tools/call"
             assert message["params"] == {"name": "lookup.docs", "arguments": params}
@@ -78,6 +99,8 @@ async def _setup(env, endpoint, monkeypatch, case):
     })
     assert registered.is_success and SECRET not in registered.text
     server = registered.json()
+    assert registration_events == ["initialize", "notifications/initialized", "tools/list"]
+    registering = False
     assert server["tools"][0]["input_schema"] == schema
     if case == "changed":
         schema["required"] = []
@@ -185,3 +208,29 @@ async def test_reviewed_action_has_one_claim(logged_in, endpoint, monkeypatch, c
     assert [r.diagnostic["stage"] for r in records if r.diagnostic["outcome"] == "succeeded"] == (
         ["receipt"] if case == "review" else []
     )
+
+
+@pytest.mark.parametrize(("case", "outcome", "listing_pages"), [
+    ("later", "succeeded", 2), ("truncated", "failed", 2), ("unsupported", "failed", 0),
+    ("missing", "denied", 1), ("revoked_late", "denied", 2),
+])
+async def test_dispatch_depends_on_current_complete_catalogue(
+    logged_in, endpoint, monkeypatch, case, outcome, listing_pages,
+):
+    events, server, _ = await _setup(logged_in, endpoint, monkeypatch, case)
+    expected = ["initialize"]
+    if listing_pages:
+        expected += ["notifications/initialized"] + ["tools/list"] * listing_pages
+    if case == "later":
+        expected.append("tools/call")
+    assert events == expected
+    if case == "revoked_late":
+        record, = (await logged_in.client.get("/v1/mcp/servers")).json()["servers"]
+        assert record["id"] == server["id"] and record["enabled"] is False
+    reply, = [
+        json.loads(m["content"]) for m in endpoint.requests[-1]["messages"] if m["role"] == "tool"
+    ]
+    async with session_scope() as db:
+        op, = (await db.scalars(select(Operation).where(Operation.kind == mcp_tools.KIND))).all()
+        assert op.state == reply["outcome"] == outcome
+    assert ("public-receipt" in reply["data"]) == (outcome == "succeeded")

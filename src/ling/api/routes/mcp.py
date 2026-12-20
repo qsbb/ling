@@ -13,6 +13,8 @@ from ling.capabilities.mcp_client import (
     MCP_SERVERS_FILENAME,
     McpClientError,
     McpHttpClient,
+    McpNegotiationError,
+    McpProbeResult,
     McpServerStore,
     McpToolGrant,
 )
@@ -94,6 +96,31 @@ def _build_probe_headers(
     return {header_name: token}
 
 
+async def _probe(
+    request: Request, endpoint: str, headers: dict[str, str] | None,
+) -> McpProbeResult:
+    try:
+        return await _get_client(request).probe(endpoint, headers=headers)
+    except ValueError as exc:
+        raise LingError(ErrorCode.invalid_request, str(exc), status_code=422) from exc
+    except McpClientError as exc:
+        raise LingError(
+            ErrorCode.provider_error, str(exc), status_code=502,
+            retriable=not isinstance(exc, McpNegotiationError),
+        ) from exc
+
+
+def _check_schemas(
+    listing: McpProbeResult, expected: dict[str, dict[str, Any] | None],
+) -> dict[str, dict[str, Any]]:
+    # A missing tool is evidence of a change only after a complete listing.
+    schemas = {tool.name: tool.input_schema for tool in listing.tools}
+    for name, schema in expected.items():
+        if name not in schemas or (schema is not None and schemas[name] != schema):
+            raise LingError(ErrorCode.invalid_request, "工具目录已变化，请重新探测", status_code=422)
+    return schemas
+
+
 @router.post("/mcp/probe")
 async def probe_mcp_server(
     body: McpProbeRequest,
@@ -101,16 +128,7 @@ async def probe_mcp_server(
     request: Request,
 ) -> dict[str, Any]:
     _require_owner(auth)
-    client = _get_client(request)
-    headers = _build_probe_headers(body.auth_header_name, body.auth_token)
-    try:
-        result = await client.probe(body.endpoint, headers=headers)
-    except ValueError as exc:
-        raise LingError(ErrorCode.invalid_request, str(exc), status_code=422) from exc
-    except McpClientError as exc:
-        raise LingError(
-            ErrorCode.provider_error, str(exc), status_code=502, retriable=True
-        ) from exc
+    result = await _probe(request, body.endpoint, _build_probe_headers(body.auth_header_name, body.auth_token))
     return {
         "server_name": result.server_name,
         "server_version": result.server_version,
@@ -137,23 +155,18 @@ async def register_mcp_server(
 ) -> dict[str, Any]:
     _require_owner(auth)
     store = _get_store(settings)
-    schemas = {}
-    # Older consoles omit the probed schema. Resolve it once at registration, not on every chat.
-    if any(tool.enabled and tool.input_schema is None for tool in body.tools):
-        try:
-            listing = await _get_client(request).probe(
-                body.endpoint, headers=_build_probe_headers(body.auth_header_name, body.auth_token),
-            )
-        except (ValueError, McpClientError) as exc:
-            raise LingError(ErrorCode.invalid_request, "无法核对工具参数，请重新探测", status_code=422) from exc
-        schemas = {tool.name: tool.input_schema for tool in listing.tools}
-        if any(tool.enabled and tool.input_schema is None and tool.name not in schemas for tool in body.tools):
-            raise LingError(ErrorCode.invalid_request, "工具目录已变化，请重新探测", status_code=422)
+    expected = {tool.name: tool.input_schema for tool in body.tools}
+    if len(expected) != len(body.tools):
+        raise LingError(ErrorCode.invalid_request, "工具授权名称重复", status_code=422)
+    # New consoles supply a preview schema. Older ones ask the host to fill it
+    # in. Neither can vouch for the negotiated version or a complete catalogue.
+    listing = await _probe(request, body.endpoint, _build_probe_headers(body.auth_header_name, body.auth_token))
+    schemas = _check_schemas(listing, expected)
     grants = [
         McpToolGrant(
             name=tool.name,
             description=tool.description,
-            input_schema=tool.input_schema if tool.input_schema is not None else schemas.get(tool.name),
+            input_schema=schemas[tool.name],
             enabled=tool.enabled,
             requires_confirmation=tool.requires_confirmation,
         )
@@ -176,16 +189,41 @@ async def register_mcp_server(
 async def update_mcp_server(
     server_id: str,
     body: McpUpdateRequest,
+    request: Request,
     auth: CurrentAuth,
     settings: SettingsDep,
 ) -> dict[str, Any]:
     _require_owner(auth)
     store = _get_store(settings)
-    tool_patches = (
-        [patch.model_dump(exclude_none=True) for patch in body.tools]
-        if body.tools is not None
-        else None
-    )
+    # Pausing a server or toggling the local switch for existing grants does
+    # not assert remote readiness. A new grant must bind the current schema.
+    tool_patches = None
+    if body.tools:
+        server = store.get_server(server_id)
+        if server is None:
+            raise LingError(ErrorCode.not_found, "MCP 服务不存在", status_code=404)
+        if len({patch.name for patch in body.tools}) != len(body.tools):
+            raise LingError(ErrorCode.invalid_request, "工具授权名称重复", status_code=422)
+        saved = {tool.name: tool for tool in server.tools}
+        expected: dict[str, dict[str, Any] | None] = {}
+        for patch in body.tools:
+            grant = saved.get(patch.name)
+            if grant is None:
+                expected[patch.name] = None
+            elif (patch.enabled is True and not grant.enabled) or (
+                grant.requires_confirmation and patch.requires_confirmation is False
+                and (grant.enabled if patch.enabled is None else patch.enabled)
+            ):
+                expected[patch.name] = grant.input_schema
+        tool_patches = [patch.model_dump(exclude_none=True) for patch in body.tools]
+        if expected:
+            listing = await _probe(request, server.endpoint, store.get_auth_headers(server_id))
+            schemas = _check_schemas(listing, expected)
+            if store.get_server(server_id) != server:
+                raise LingError(ErrorCode.conflict, "MCP 授权已变化，请刷新后再试", status_code=409)
+            for item in tool_patches:
+                if item["name"] in expected:
+                    item["input_schema"] = schemas[item["name"]]
     try:
         record = store.update_server(
             server_id,

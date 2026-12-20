@@ -133,6 +133,13 @@ async def install(e, peer, kind):
             },
         )
         assert r.is_success, r.text
+        # Registration checks the live catalogue, without invoking a tool.
+        # Track proposal and approved execution separately below.
+        assert peer.methods == ["initialize", "notifications/initialized", "tools/list"]
+        assert peer.sessions == [None, "station-test", "station-test"]
+        assert not peer.accepted
+        peer.methods.clear()
+        peer.sessions.clear()
 
 
 async def new(e, peer, kind):

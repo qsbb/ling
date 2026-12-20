@@ -535,11 +535,13 @@ async def test_paginated_session_keeps_one_budget_and_session(mode):
             result = {"protocolVersion": MCP_PROTOCOL_VERSION}
             headers["Mcp-Session-Id"] = "first"
         elif method == "tools/list" and not body["params"]:
+            if mode == "delay":
+                await asyncio.sleep(0.1)
             result = {"tools": [], "nextCursor": cursor}
         elif method == "tools/list":
             assert body["params"] == {"cursor": cursor}
             if mode == "delay":
-                await asyncio.sleep(0.3)
+                await asyncio.sleep(0.1)
             if mode == "changed_session":
                 headers["Mcp-Session-Id"] = "second"
             result = {"tools": [{"name": "ping", "inputSchema": {"type": "object"}}]}
@@ -561,7 +563,7 @@ async def test_paginated_session_keeps_one_budget_and_session(mode):
         assert result.text == "pong" and methods[-1] == "tools/call"
     else:
         with pytest.raises(McpClientError, match="目录不完整"):
-            await client.open_session(url, timeout=0.1 if mode == "delay" else 5.0)
+            await client.open_session(url, timeout=0.16 if mode == "delay" else 5.0)
         assert methods == ["initialize", "notifications/initialized", "tools/list", "tools/list"]
 
 
