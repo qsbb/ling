@@ -3674,6 +3674,7 @@ export interface UnsentDraftRecord {
   draft_id: string;
   text: string;
   reason_unsent: string;
+  selected_for_prompt?: boolean;
   created_at: string;
   expires_at: string;
   mentioned: boolean;

@@ -131,7 +131,7 @@ def test_ls_c6_draft_is_subject_scoped_latest_and_consumed_once(tmp_path):
     assert consume_unsent_draft(store, is_group=False, purge_open=True, **kwargs) is None
     assert consume_unsent_draft(store, subject_id="another", is_group=False, now=NOW) is None
     used = consume_unsent_draft(store, is_group=False, **kwargs)
-    assert used == replace(draft, mentioned=True)
+    assert used == replace(draft, selected_for_prompt=True)
     reopened = UnsentDraftStore(store.path)
     reopened.add_draft(draft, now=NOW)
     assert reopened.list_drafts(**kwargs, include_mentioned=True) == [used]
@@ -154,4 +154,4 @@ def test_ls_c6_concurrent_consumers_have_exactly_one_winner(tmp_path):
         second = pool.submit(consume)
         results = [first.result(timeout=15), second.result(timeout=15)]
     assert results.count(None) == 1
-    assert results.count(replace(draft, mentioned=True)) == 1
+    assert results.count(replace(draft, selected_for_prompt=True)) == 1

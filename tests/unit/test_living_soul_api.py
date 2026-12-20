@@ -130,8 +130,9 @@ def test_ls_c7_reads_are_mounted_authenticated_and_fail_closed(api, stores):
     assert stores.drafts.list_drafts(subject_id=SUBJECT)[0].mentioned is False
     assert client.get("/v1/living/unsent-drafts", headers=bearer("other")).json()["drafts"][0]["text"] == "别人的草稿"
     purging.clear()
-    assert stores.drafts.consume(subject_id=SUBJECT, now=NOW).mentioned is True
-    assert client.get("/v1/living/unsent-drafts", headers=member).json()["drafts"][0]["mentioned"] is True
+    assert stores.drafts.consume(subject_id=SUBJECT, now=NOW).selected_for_prompt is True
+    used = client.get("/v1/living/unsent-drafts", headers=member).json()["drafts"][0]
+    assert used["selected_for_prompt"] is True and used["mentioned"] is False
 
 
 def test_ls_c7_owner_create_and_patch_reject_unknown_fields(api):
@@ -218,7 +219,10 @@ def compile_context(tmp_path, monkeypatch):
         monkeypatch.setattr(purge, "has_open_purge", AsyncMock(
             return_value=purging, side_effect=RuntimeError("purge status unavailable") if purge_error else None,
         ))
-        return await compiler.compile(subject_id=SUBJECT, window_id="window", user_text="hi", is_group=is_group)
+        return await compiler.compile(
+            subject_id=SUBJECT, window_id="window", user_text="hi", is_group=is_group,
+            current_turn_id="test-turn",
+        )
 
     return run
 

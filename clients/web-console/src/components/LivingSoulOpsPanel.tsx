@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { ApiError, api } from '../api';
 import { explainError, type ExplainedError } from '../errors';
+import { draftStatus } from '../living-evidence';
 import type {
   LivingStateResponse,
   LivingStrataResponse,
@@ -219,12 +220,12 @@ export function LivingSoulOpsPanel(): React.ReactElement {
 
       {unsent.length > 0 ? (
         <section className="panel mem-section">
-          <h2>未发出的关心草稿（仅私聊留白）</h2>
+          <h2>私聊草稿</h2>
           <ul className="mem-core-list world-section__list">
             {unsent.map((d) => (
               <li key={d.draft_id} className="mem-core-item">
                 <div className="mem-core-item__head">
-                  <span className="mem-core-item__label">{d.mentioned ? '已自然提起' : '待自然提起'}</span>
+                  <span className="mem-core-item__label">{draftStatus(d)}</span>
                   <span className="mem-core-item__meta">{d.reason_unsent}</span>
                 </div>
                 <p className="mem-core-item__text">{d.text}</p>

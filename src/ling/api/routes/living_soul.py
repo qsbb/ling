@@ -97,6 +97,7 @@ class DraftRecord(BaseModel):
     created_at: datetime
     expires_at: datetime
     mentioned: bool
+    selected_for_prompt: bool
 
 
 class DraftsResponse(BaseModel):

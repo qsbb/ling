@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState, type ReactElement } from 'react';
 import { api } from '../../api';
 import { copyPlainText } from '../../clipboard';
 import { formatSessionTime } from '../../format';
+import { draftStatus } from '../../living-evidence';
 import type {
   LivingStateResponse,
   SelfCanonRecord,
@@ -541,7 +542,7 @@ export function ChatInspectorDrawer({
 
               <div className="chat-inspector__card">
                 <div className="chat-inspector__card-head">
-                  <h3 className="chat-inspector__card-title">说过的与咽回去的</h3>
+                  <h3 className="chat-inspector__card-title">草稿与自述</h3>
                   <span className="chat-inspector__count">
                     台账 {povCanon.length} · 草稿 {povDrafts.length}
                   </span>
@@ -550,7 +551,7 @@ export function ChatInspectorDrawer({
                   <div className="chat-inspector__pov-list">
                     {povDrafts.slice(0, 3).map((draft) => (
                       <p key={draft.draft_id} className="chat-inspector__note">
-                        <span className="chat-inspector__tag">未发草稿</span>
+                        <span className="chat-inspector__tag">{draftStatus(draft)}</span>
                         {draft.text.slice(0, 64)}
                         {draft.text.length > 64 ? '…' : ''}
                       </p>
@@ -570,7 +571,7 @@ export function ChatInspectorDrawer({
                     ))}
                   </div>
                 ) : povDrafts.length === 0 ? (
-                  <p className="chat-inspector__note">暂无未发草稿或近期自述记录。</p>
+                  <p className="chat-inspector__note">暂无草稿或近期自述记录。</p>
                 ) : null}
               </div>
             </section>

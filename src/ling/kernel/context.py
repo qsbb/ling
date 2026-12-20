@@ -18,7 +18,7 @@ import math
 import os
 import re
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from html import escape
@@ -81,6 +81,11 @@ from ling.domains.persona.service import (
     render_entries,
     view_is_empty,
     visible_entries,
+)
+from ling.domains.proactive.unsent_drafts import (
+    UNSENT_DRAFTS_FILENAME,
+    DraftSelection,
+    UnsentDraftStore,
 )
 from ling.infra.json_store import as_utc
 from ling.infra.models import MemoryEpisode, MemoryRow, MessageAttachment
@@ -685,6 +690,17 @@ class CompiledContext:
     group_scenarios: dict[str, str] | None = field(default=None, repr=False)
     group_address_facts: dict[str, object] | None = field(default=None, repr=False)
 
+    unsent_draft: DraftSelection | None = field(default=None, repr=False)
+
+    def draft_in_request(self, messages: Sequence[ChatMessageIn]) -> DraftSelection | None:
+        """Recheck the rendered system prompt after any request-specific edits."""
+        draft = self.unsent_draft
+        if draft is not None and any(
+            m.role == "system" and draft.prompt in m.content.splitlines() for m in messages
+        ):
+            return draft
+        return None
+
     def summary(self) -> dict[str, object]:
         return {
             "lanes": [c.lane for c in self.contributions],
@@ -832,11 +848,6 @@ class ContextCompiler:
             LivingStateStore,
             render_living_state_hint,
         )
-        from ling.domains.proactive.unsent_drafts import (
-            UNSENT_DRAFTS_FILENAME,
-            UnsentDraftStore,
-            consume_unsent_draft,
-        )
         from ling.domains.relationship.strata import (
             STRATA_FILENAME,
             RelationalStance,
@@ -962,21 +973,6 @@ class ContextCompiler:
         except Exception as exc:  # noqa: BLE001 - 自述台账失败不阻断对话
             logger.debug("角色自述上下文不可用 type=%s", type(exc).__name__)
 
-        try:
-            draft = consume_unsent_draft(
-                UnsentDraftStore(data_dir / UNSENT_DRAFTS_FILENAME),
-                subject_id=subject_id, is_group=is_group, now=now,
-            )
-            if draft is not None:
-                text = " ".join(draft.text.split())[:180]
-                if text:
-                    contributions.append(ContextContribution(
-                        lane="self_state", text=f"曾想发给对方的一句关心（仅作背景）：{text}",
-                        origin=Origin.simulated, visibility=Visibility.subject_private, token_budget=120,
-                    ))
-        except Exception as exc:  # noqa: BLE001 - 本地存储失败不阻断对话
-            logger.debug("未发草稿上下文不可用 type=%s", type(exc).__name__)
-
         return contributions
 
     async def compile(
@@ -989,6 +985,7 @@ class ContextCompiler:
         extra_contributions: list[ContextContribution] | None = None,
         history_limit: int = 200,
         current_turn_id: str | None = None,
+        defer_draft_use: bool = False,
         # 当前这条消息是谁说的（群聊才有意义）。
         # 历史里每条都带署名了，当前这条要单独追加，所以也得带——
         # 否则"刚开口那个人"反而是唯一没署名的一句。
@@ -2652,6 +2649,24 @@ class ContextCompiler:
             except Exception:  # noqa: BLE001 - 情绪读不到不应阻断对话
                 pass
         contributions.extend(living_contributions)
+        draft_selection = None
+        draft_contribution = None
+        if not is_group and not purge_in_progress and snapshot.allows_long_term_memory():
+            try:
+                data_dir = self._data_dir if self._data_dir is not None else get_settings().data_dir
+                drafts = UnsentDraftStore(data_dir / UNSENT_DRAFTS_FILENAME)
+                draft_selection = drafts.candidate(
+                    subject_id=subject_id, is_group=snapshot.is_group, purge_open=purge_in_progress,
+                    now=snapshot.frozen_at,
+                )
+                if draft_selection is not None:
+                    draft_contribution = ContextContribution(
+                        lane="self_state", text=draft_selection.prompt,
+                        origin=Origin.simulated, visibility=Visibility.subject_private, token_budget=120,
+                    )
+                    contributions.append(draft_contribution)
+            except Exception as exc:  # Optional file data must not interrupt dialogue.
+                logger.debug("未发草稿上下文不可用 type=%s", type(exc).__name__)
         contributions = [c for c in contributions if c.text.strip()]
 
         capped: list[ContextContribution] = []
@@ -2688,6 +2703,20 @@ class ContextCompiler:
         contributions = _apply_total_budget(
             contributions, compiled_meta, preserve_static=self._coalesce_system,
         )
+        if draft_selection is not None:
+            if not any(c is draft_contribution for c in contributions):
+                draft_selection = None
+            elif current_turn_id and not defer_draft_use:
+                # Keep one-off selection for callers that do not report committed outcomes.
+                # Previews, dropped contributions and deferred attempts never claim here.
+                claimed = None
+                try:
+                    claimed = drafts.consume(subject_id=subject_id, expected=draft_selection)
+                except Exception as exc:
+                    logger.debug("草稿选用记录不可用 type=%s", type(exc).__name__)
+                if claimed is None:
+                    contributions = [c for c in contributions if c is not draft_contribution]
+                    draft_selection = None
         if experience is not None and experience.items:
             experience_refs = {
                 f"message:{item['message_id']}" for item in experience.items if "message_id" in item
@@ -3263,6 +3292,7 @@ class ContextCompiler:
             recall_persona=recall_persona,
             group_scenarios=group_scenarios,
             group_address_facts=group_address_facts,
+            unsent_draft=draft_selection,
         )
 
     async def _has_replyable_ids(self, window_id: str) -> bool:
