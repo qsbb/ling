@@ -11,10 +11,10 @@ import { UsageDetails, UsageSummary } from './DailyUsage';
 import { Glyph, matches } from './ModelPicker';
 import { isDistribution } from './ModelSave';
 import {
-  backupOf, chains, describe, followsDefault, groupLabel, isMedia, own, roleName,
+  activeFallback, backupOf, chains, describe, followsDefault, groupLabel, isMedia, own, roleName,
   routeOf, sceneKeys, scenes, source, sourceName, speech, textRoles, type Config,
 } from './distribution';
-import { configuredFallback, fallbackWarning, providerEquals, roleMeta, toProviderDraft } from './shared';
+import { fallbackWarning, providerEquals, roleMeta, toProviderDraft } from './shared';
 import { VideoModeSection } from './VideoModeSection';
 import { ProviderManager } from './ProviderManager';
 import { useModelGuard } from './useModelGuard';
@@ -173,7 +173,7 @@ export function ModelDistribution({ config, owner, onBack, onConfig, usage, prof
     if (state === '待配置') return row?.reason || '请配置模型';
     const recent = row?.effective && health?.health[`${row.effective.provider_id}/${row.effective.model_id}`];
     if (recent?.open || recent?.consecutive_failures) return '最近请求失败';
-    const fallback = configuredFallback(config.profiles, role, row, defaultBackup);
+    const fallback = activeFallback(config.profiles, role, row, defaultBackup);
     return fallbackWarning(role, fallback, row?.effective ?? null, config.providers, config.test_mode) || '';
   }
   function status(roles: string[]) {
@@ -187,7 +187,7 @@ export function ModelDistribution({ config, owner, onBack, onConfig, usage, prof
 
   function roleBlock(key: string) {
     const row = routeOf(config, key);
-    const backup = configuredFallback(config.profiles, key, row, defaultBackup);
+    const backup = key === speech && paused ? null : activeFallback(config.profiles, key, row, defaultBackup);
     const state = source(config, key);
     const problem = issue(key);
     const summary = key === 'dialogue.group' ? '决定是否参与群聊、接哪条消息' : roleMeta(key)?.hint;

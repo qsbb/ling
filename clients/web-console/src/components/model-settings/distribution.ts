@@ -1,5 +1,5 @@
 import type {
-  ModelChoice, ModelPatch, ModelRef, ModelRouting, ProfileDraftInput, ProviderDraftInput,
+  ModelChoice, ModelPatch, ModelRef, ModelRouting, ProfileDraftInput, ProfileResolution, ProviderDraftInput,
   ResolveResponse, Scene, SettingsConfig, SpeechChoice, SpeechEndpoint,
 } from '../../types';
 import { configuredFallback, providerEquals, providerHasCapability, roleMeta, toProviderDraft } from './shared';
@@ -11,11 +11,19 @@ export const speech = 'dialogue.fast';
 export const chains = roleGroups.map(({ title, hint, roles }) => ({
   title, hint, roles: roles.map(role => role.key),
 }));
-const names: Record<string, string> = {
-  [speech]: '说话模型', 'dialogue.group': '群聊选话', 'memory.embed': '记忆嵌入',
-  'memory.rerank': '结果重排', 'perception.vision': '图片理解', 'perception.video': '视频理解',
-};
-export const roleName = (key: string) => names[key] ?? roleMeta(key)?.label ?? key;
+export function roleName(key: string) {
+  const role = roleMeta(key);
+  return role?.distributionLabel ?? role?.label ?? key;
+}
+
+// 编辑和删除检查仍需保留已停用的历史绑定。生效视图只显示当前职责可用的分配。
+export function activeFallback(
+  profiles: ProfileDraftInput[], key: string, route?: ProfileResolution, defaultBackup: ModelRef | null = null,
+) {
+  if (route?.enabled === false || route?.effective === null) return null;
+  return configuredFallback(profiles.filter(p => p.enabled), key, route, defaultBackup);
+}
+
 export const scenes: Record<Scene, string> = { message: '消息对话', realtime: '实时交谈', live: '直播发言' };
 export const sceneKeys = Object.keys(scenes) as Scene[];
 const text = roleGroups.flatMap(group => group.roles).filter(role => 'text' in role && role.text);

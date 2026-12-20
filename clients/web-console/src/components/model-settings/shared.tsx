@@ -24,6 +24,7 @@ import type {
 export interface RoleMeta {
   key: string;
   label: string;
+  distributionLabel?: string;
   /** 模型行里的职责小标签，最多两个字。 */
   short: string;
   hint: string;
@@ -55,6 +56,7 @@ export const PRIMARY_ROLES: RoleMeta[] = [
   },
   {
     key: 'dialogue.fast',
+    distributionLabel: '说话模型',
     fallback: 'chat',
     label: '日常对话',
     short: '日常',
@@ -62,6 +64,7 @@ export const PRIMARY_ROLES: RoleMeta[] = [
   },
   {
     key: 'dialogue.group',
+    distributionLabel: '群聊选话',
     fallback: 'chat',
     label: '群聊',
     short: '群聊',
@@ -69,6 +72,7 @@ export const PRIMARY_ROLES: RoleMeta[] = [
   },
   {
     key: 'perception.vision',
+    distributionLabel: '图片理解',
     fallback: 'same-provider',
     label: '看图片',
     short: '图片',
@@ -78,6 +82,7 @@ export const PRIMARY_ROLES: RoleMeta[] = [
     // 与「看图片」分开列：能看图片的模型大多看不了视频。合成一条，
     // 用户就只能二选一——为了图片配便宜的、视频跟着废，或者为了视频配贵的。
     key: 'perception.video',
+    distributionLabel: '视频理解',
     fallback: 'same-provider',
     label: '看视频',
     short: '视频',
@@ -120,12 +125,14 @@ export const PRIMARY_ROLES: RoleMeta[] = [
 export const EXTRA_ROLES: RoleMeta[] = [
   {
     key: 'memory.embed',
+    distributionLabel: '记忆嵌入',
     label: '嵌入',
     short: '嵌入',
     hint: '将文字转成向量，按含义检索记忆',
   },
   {
     key: 'memory.rerank',
+    distributionLabel: '结果重排',
     label: '重排',
     short: '重排',
     hint: '把检索到的记忆按相关度排序',
