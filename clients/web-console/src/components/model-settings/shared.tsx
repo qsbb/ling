@@ -6,6 +6,7 @@
  * 1 处"，用户会不知道该信谁。
  */
 
+import roleGroups from './roleGroups.json';
 import type {
   BindingMode,
   ProbeResult,
@@ -638,16 +639,10 @@ export interface RoleGroup {
   keys: string[];
 }
 
-export const ROLE_GROUPS: readonly RoleGroup[] = [
-  { title: '生活规划', keys: ['life.plan'] },
-  { title: '自主行为', keys: ['life.action'] },
-  { title: '语言与互动', keys: ['dialogue.fast', 'dialogue.group'] },
-  { title: '反思记忆', keys: ['memory.extract', 'reflection', 'memory.embed', 'memory.rerank'] },
-  {
-    title: '感知与语音',
-    keys: ['perception.vision', 'perception.video', 'speech.asr', 'speech.tts'],
-  },
-];
+export const ROLE_GROUPS: readonly RoleGroup[] = roleGroups.map(({ title, roles }) => ({
+  title,
+  keys: roles.map(role => role.key),
+}));
 
 /**
  * **界面上真的会渲染出来**的职责，按分组顺序。

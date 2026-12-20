@@ -1,0 +1,44 @@
+[
+  {
+    "title": "生活规划",
+    "hint": "日程安排与临时调整",
+    "roles": [
+      { "key": "life.plan", "text": true, "allowDefault": true }
+    ]
+  },
+  {
+    "title": "自主行为",
+    "hint": "行动判断、群聊选话",
+    "roles": [
+      { "key": "life.action", "text": true, "allowDefault": true },
+      { "key": "dialogue.group", "text": true, "allowDefault": true }
+    ]
+  },
+  {
+    "title": "语言与互动",
+    "hint": "回复与主动发言",
+    "roles": [
+      { "key": "dialogue.fast", "text": true, "allowDefault": true }
+    ]
+  },
+  {
+    "title": "反思记忆",
+    "hint": "提炼、反思与检索",
+    "roles": [
+      { "key": "memory.extract", "text": true, "allowDefault": true },
+      { "key": "reflection", "text": true, "allowDefault": false },
+      { "key": "memory.embed" },
+      { "key": "memory.rerank" }
+    ]
+  },
+  {
+    "title": "感知与语音",
+    "hint": "图像与音视频",
+    "roles": [
+      { "key": "perception.vision" },
+      { "key": "perception.video" },
+      { "key": "speech.asr" },
+      { "key": "speech.tts" }
+    ]
+  }
+]

@@ -3,17 +3,14 @@ import type {
   ResolveResponse, Scene, SettingsConfig, SpeechChoice, SpeechEndpoint,
 } from '../../types';
 import { configuredFallback, providerEquals, providerHasCapability, roleMeta, toProviderDraft } from './shared';
+import roleGroups from './roleGroups.json';
 import type { PickerItem } from './ModelPicker';
 
 export type Config = SettingsConfig & { model_routing: ModelRouting; speech_endpoints: SpeechEndpoint[] };
 export const speech = 'dialogue.fast';
-export const chains = [
-  { title: '生活规划', hint: '日程安排与临时调整', roles: ['life.plan'] },
-  { title: '自主行为', hint: '行动判断、群聊选话', roles: ['life.action', 'dialogue.group'] },
-  { title: '语言与互动', hint: '回复与主动发言', roles: [speech] },
-  { title: '反思记忆', hint: '提炼、反思与检索', roles: ['memory.extract', 'reflection', 'memory.embed', 'memory.rerank'] },
-  { title: '感知与语音', hint: '图像与音视频', roles: ['perception.vision', 'perception.video', 'speech.asr', 'speech.tts'] },
-];
+export const chains = roleGroups.map(({ title, hint, roles }) => ({
+  title, hint, roles: roles.map(role => role.key),
+}));
 const names: Record<string, string> = {
   [speech]: '说话模型', 'dialogue.group': '群聊选话', 'memory.embed': '记忆嵌入',
   'memory.rerank': '结果重排', 'perception.vision': '图片理解', 'perception.video': '视频理解',
@@ -21,8 +18,9 @@ const names: Record<string, string> = {
 export const roleName = (key: string) => names[key] ?? roleMeta(key)?.label ?? key;
 export const scenes: Record<Scene, string> = { message: '消息对话', realtime: '实时交谈', live: '直播发言' };
 export const sceneKeys = Object.keys(scenes) as Scene[];
-export const defaultRoles = ['life.plan', 'life.action', 'dialogue.group', speech, 'memory.extract'];
-export const textRoles = [...defaultRoles, 'reflection'];
+const text = roleGroups.flatMap(group => group.roles).filter(role => 'text' in role && role.text);
+export const defaultRoles = text.filter(role => 'allowDefault' in role && role.allowDefault).map(role => role.key);
+export const textRoles = text.map(role => role.key);
 export const isMedia = (role: string) => role.startsWith('perception.');
 export const routeOf = (cfg: Pick<Config, 'profile_resolutions'>, role: string) =>
   cfg.profile_resolutions.find(r => r.profile === role);
