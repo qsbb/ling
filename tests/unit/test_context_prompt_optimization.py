@@ -234,27 +234,14 @@ def inputs(tmp_path, monkeypatch):
     )
     monkeypatch.setattr(
         RelationshipService,
-        "state",
+        "current",
         AsyncMock(
-            return_value=SimpleNamespace(
+            return_value=RelationshipView(
                 subject_id=SUBJECT,
                 familiarity=0.4,
                 trust=0.3,
                 boundaries=[RELATIONSHIP_BOUNDARY],
                 last_interaction_at=None,
-            )
-        ),
-    )
-    monkeypatch.setattr(
-        RelationshipService,
-        "view",
-        staticmethod(
-            lambda row: RelationshipView(
-                row.subject_id,
-                row.familiarity,
-                row.trust,
-                row.boundaries,
-                row.last_interaction_at,
             )
         ),
     )

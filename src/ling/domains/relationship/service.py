@@ -44,6 +44,11 @@ class RelationshipView:
     boundaries: list[str]
     last_interaction_at: datetime | None
 
+    @classmethod
+    def initial(cls, subject_id: str) -> RelationshipView:
+        """Render a first encounter without creating a projection."""
+        return cls(subject_id, 0.0, 0.0, [], None)
+
 
 class RelationshipService:
     def __init__(self, session: AsyncSession, *, actor_id: str = "actor_ling") -> None:
@@ -60,6 +65,9 @@ class RelationshipService:
         """只读快照。未建立投影和真实的零分互动需要分开呈现。"""
         state = await self._session.scalar(self._projection(subject_id))
         return self.view(state) if state is not None else None
+
+    async def for_context(self, subject_id: str) -> RelationshipView:
+        return await self.current(subject_id) or RelationshipView.initial(subject_id)
 
     async def state(self, subject_id: str, *, for_update: bool = False) -> RelationshipState:
         """取得可写的关系投影，缺失时创建。只读展示使用 current。

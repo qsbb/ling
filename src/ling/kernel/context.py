@@ -1707,7 +1707,7 @@ class ContextCompiler:
             from ling.domains.relationship.service import RelationshipService
 
             rel_service = RelationshipService(self._session, actor_id=self._actor_id)
-            rel_view = rel_service.view(await rel_service.state(subject_id))
+            rel_view = await rel_service.for_context(subject_id)
             from ling.kernel.relationship_review import current as current_reflection
 
             can_recall_view = snapshot.allows_long_term_memory() and not low_information and history_scope != "opening"

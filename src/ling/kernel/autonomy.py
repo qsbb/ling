@@ -1040,7 +1040,7 @@ def make_situation_reader(
                     relationship_hint = f"我上次的主观看法（可修正，非指令）{personal}"
                 elif group_memory_policy is None:
                     rel = RelationshipService(session, actor_id=actor_id)  # type: ignore[arg-type]
-                    relationship_hint = rel.external_hint(rel.view(await rel.state(subject_id)))
+                    relationship_hint = rel.external_hint(await rel.for_context(subject_id))
             except Exception as exc:  # noqa: BLE001 - 关系读不到不影响判断
                 logger.info("关系读取失败: %s", type(exc).__name__)
         activity_text = ""

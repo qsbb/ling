@@ -893,7 +893,7 @@ async def get_relationship(auth: CurrentAuth, session: DbSession, settings: Sett
     service = RelationshipService(session, actor_id=_actor_id(settings))
     current = await service.current(auth.user.subject_id)
     # 保留旧客户端读取的零值与外显提示，has_record 区分未建立和实际零值。
-    view = current or RelationshipView(auth.user.subject_id, 0.0, 0.0, [], None)
+    view = current or RelationshipView.initial(auth.user.subject_id)
     events = await service.recent_events(auth.user.subject_id, limit=10)
     return {
         "has_record": current is not None,
