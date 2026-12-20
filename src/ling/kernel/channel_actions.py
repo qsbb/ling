@@ -8,7 +8,6 @@ response remains unknown. A read/observation is not a send or proof of membershi
 from __future__ import annotations
 
 import asyncio
-import hashlib
 import inspect
 import json
 from dataclasses import dataclass, replace
@@ -19,6 +18,16 @@ from jsonschema import Draft202012Validator
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from ling.capabilities import action_settlement
+from ling.capabilities.action_settlement import (
+    ACTIVITY_TERMINAL,
+    KIND,
+    STATES,
+    action_identity,
+    digest,
+    enqueue_activity_receipt,
+    lock_action,
+)
 from ling.capabilities.tools import ToolHandler, ToolRisk, ToolSpec
 from ling.config import Settings
 from ling.infra.db import independent_session_scope
@@ -36,7 +45,6 @@ from ling.kernel.activity_focus import conversation_surface
 from ling.ports.channel import ChannelError
 from ling.settings.service import ConfigService
 
-KIND = "qq.capability"
 WAIT = "awaiting_confirmation"
 
 
@@ -62,20 +70,7 @@ PRIVATE_ACTIONS = {
     ),
 }
 PRIVATE_WRITES = frozenset().union(*(actions.writes for actions in PRIVATE_ACTIONS.values()))
-STATES = frozenset(
-    {
-        "observed",
-        "submitted",
-        "succeeded",
-        "denied",
-        "unsupported",
-        "waiting_human",
-        "failed",
-        "unknown",
-    }
-)
 ACTIVE_APPLY = {WAIT, "dispatching", "unknown", "submitted", "waiting_human"}
-ACTIVITY_TERMINAL = {"observed", "succeeded", "denied", "unsupported", "failed", "cancelled"}
 SENSITIVE = {
     "token",
     "access_token",
@@ -91,14 +86,6 @@ SENSITIVE = {
 
 class ScopeError(ValueError):
     pass
-
-
-def digest(value: Any) -> str:
-    return hashlib.sha256(
-        json.dumps(
-            value, sort_keys=True, ensure_ascii=False, separators=(",", ":"), allow_nan=False
-        ).encode()
-    ).hexdigest()
 
 
 def catalog() -> list[dict]:
@@ -962,35 +949,10 @@ async def check_dispatch_claim(settings: Settings, op_id: str) -> None:
 
 async def _finish(op_id: str, channel: str, result: dict) -> dict:
     async with independent_session_scope() as db:
-        op = await db.scalar(select(Operation).where(Operation.id == op_id).with_for_update())
-        if op is None:
+        settled = await action_settlement.settle_action(db, op_id, channel, result)
+        if settled is None:
             raise ScopeError("operation_not_found")
-        # A late return from the original dispatcher can resolve the watch's unknown.
-        # A separate authenticated observation that already resolved it always wins.
-        if op.state != "dispatching" and not (
-            op.state == "unknown"
-            and op.payload.get("evidence_type") == "dispatch_claim_without_receipt"
-        ):
-            return public_operation(op)
-        evidence = {
-            key: str(result[key])[:256]
-            for key in ("evidence_type", "evidence_ref")
-            if result.get(key)
-        }
-        op.state = str(result["status"])
-        op.detail = str(result.get("safe_summary") or op.state)[:512]
-        op.payload = {**op.payload, **evidence}
-        db.add(
-            DeliveryReceiptRow(
-                id=new_id("rcpt"),
-                operation_id=op.id,
-                channel=channel,
-                state=op.state,
-                action_evidence=evidence,
-            )
-        )
-        await enqueue_activity_receipt(db, op)
-        return public_operation(op)
+        return public_operation(settled.operation)
 
 
 async def valid_device_operation(
@@ -1004,7 +966,7 @@ async def valid_device_operation(
     reconciliation: bool = False,
 ) -> bool:
     """Companion lease/final-submit recheck using server-bound state, never model/provider metadata."""
-    op = await db.get(Operation, operation_id, populate_existing=True)
+    op = await lock_action(db, operation_id)
     if (
         not op
         or op.actor_id != settings.actor_id
@@ -1022,6 +984,42 @@ async def valid_device_operation(
     ):
         return False
     return await _current_grant(db, settings, op)
+
+
+async def device_action_identity(
+    db: AsyncSession,
+    settings: Settings,
+    *,
+    operation_id: str,
+    window_id: str,
+    tool_id: str,
+    subject_id: str,
+    same_window: bool,
+    arguments: dict | None = None,
+    application: tuple[str, str] | None = None,
+) -> str | None:
+    """Issue and verify the same operation identity for offer, pickup, permit and report."""
+    if not await valid_device_operation(
+        db, settings, operation_id=operation_id, window_id=window_id, tool_id=tool_id,
+        subject_id=subject_id, reconciliation=application is not None,
+    ):
+        return None
+    op = await db.get(Operation, operation_id)
+    if not op or not op.payload.get("digest"):
+        return None
+    if same_window and op.payload.get("source") != window_id:
+        return None
+    if application is not None and (
+        tool_id != "qq_membership_apply"
+        or op.state not in {"submitted", "unknown"}
+        or op.payload.get("apply_key") != digest(["onebot", *application])
+    ):
+        return None
+    if arguments is not None and op.payload["digest"] != digest(
+        [tool_id, op.payload["binding"], arguments]
+    ):
+        return None
+    return action_identity(op)
 
 
 async def _current_grant(db, settings, op):
@@ -1066,29 +1064,6 @@ async def _current_grant(db, settings, op):
         db, subject_id=subject_id, window_id=source.id, window_visibility=source.visibility
     )
     return audience.mode.value != "sealed"
-
-
-def _activity_receipt_statement(op: Operation):
-    """Receipt consumer rechecks the intent before a paused activity becomes eligible again."""
-    if str(op.payload.get("origin", "")).startswith("activity:") and op.state in ACTIVITY_TERMINAL:
-        from sqlalchemy.dialects.postgresql import insert
-
-        return (
-            insert(OutboxEvent)
-            .values(
-                id="qqproof_" + digest([op.id, op.state])[:40],
-                topic="qq.action.observed",
-                payload={"operation_id": op.id, "contract": 1},
-                state="pending",
-            )
-            .on_conflict_do_nothing(index_elements=["id"])
-        )
-
-
-async def enqueue_activity_receipt(db, op) -> None:
-    statement = _activity_receipt_statement(op)
-    if statement is not None:
-        await db.execute(statement)
 
 
 async def activity_receipt(db, settings, row, obs):

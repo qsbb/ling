@@ -7,8 +7,6 @@ import re
 from time import time
 
 from fastapi import APIRouter, HTTPException, Request, Response
-from sqlalchemy import select
-from sqlalchemy.dialects.postgresql import insert
 
 from connectors.desktop.qq_actions import (
     INPUT_LEASE,
@@ -26,7 +24,6 @@ from connectors.sdk.qq_contract import (
     CALL_WRITE,
     GROUP_NAMES,
     HANG,
-    OUTCOMES,
     READ_ACTIONS,
     SEARCH,
     Assignment,
@@ -42,8 +39,13 @@ from connectors.sdk.qq_contract import (
 from ling.api.deps import DbSession, SettingsDep
 from ling.api.guards import OwnerAuth, OwnerWrite, OwnerWriteAction
 from ling.api.routes.desktop import _companion, _require_pairing
+from ling.capabilities import action_settlement
+from ling.capabilities.action_settlement import (
+    ApplicationReadback,
+    claim_call_transition,
+)
 from ling.domains.desktop.service import lock_device
-from ling.infra.models import DeliveryReceiptRow, IdempotencyKey, Operation, Window, utcnow
+from ling.infra.models import Window, utcnow
 from ling.infra.security import new_id
 
 router = APIRouter(prefix="/desktop/qq", tags=["desktop"])
@@ -99,21 +101,21 @@ async def revoke(_auth: OwnerWriteAction, session: DbSession, settings: Settings
     return {"granted": False}
 
 
-async def _authorized(db, settings, task, g):
-    from ling.kernel.channel_actions import valid_device_operation
+async def _identity(db, settings, task, g, *, pickup=False):
+    from ling.kernel.channel_actions import device_action_identity
 
-    if task.capability_id in SEARCH | CALL_WORK:
-        op = await db.get(Operation, task.operation_id)
-        if not op or op.payload.get("source") != g["window_id"]:
-            return False
-    return await valid_device_operation(
+    if task.receiver != g["receiver"] or not target_granted(g, task.capability_id, task.target):
+        return None
+    return await device_action_identity(
         db,
         settings,
         operation_id=task.operation_id,
         window_id=g["window_id"],
         subject_id=g["subject_id"],
         tool_id=task.capability_id.replace(".", "_"),
-        reconciliation=task.mode == "observe_only",
+        same_window=task.capability_id in SEARCH | CALL_WORK,
+        arguments=task.args if pickup and task.mode == "execute" else None,
+        application=(task.receiver, task.target) if task.mode == "observe_only" else None,
     )
 
 
@@ -133,19 +135,10 @@ def _finish(device, g, job, receipt):
 async def reconcile(
     body: Reconcile, request: Request, _auth: OwnerWrite, session: DbSession, settings: SettingsDep
 ) -> dict:
-    from ling.kernel.channel_actions import digest
-
     device = _require_pairing(await lock_device(session, settings.actor_id))
     g = grant_of(device)
     if device.paused or not g or body.group_number not in g["targets"] or APPLY not in live(g):
         raise HTTPException(409, "同账号的目标或客户端当前不可观察")
-    op = await session.get(Operation, body.operation_id)
-    if (
-        not op
-        or op.state not in {"submitted", "unknown"}
-        or op.payload.get("apply_key") != digest(["onebot", g["receiver"], body.group_number])
-    ):
-        raise HTTPException(409, "只能核对原账号与原群的待定申请")
     task = Assignment(
         operation_id=body.operation_id,
         capability_id=APPLY,
@@ -155,8 +148,9 @@ async def reconcile(
         ticket=new_id("ui"),
         mode="observe_only",
     )
-    if not await _authorized(session, settings, task, g):
-        raise HTTPException(409, "原操作不再获准")
+    identity = await _identity(session, settings, task, g)
+    if not identity:
+        raise HTTPException(409, "只能核对仍获准的原账号与原群待定申请")
     previous = g.get("job") or {}
     if (
         previous.get("state") in {"offered", "picked", "crossed"}
@@ -167,14 +161,18 @@ async def reconcile(
         **g,
         "job": {
             "operation_id": task.operation_id,
-            "digest": op.payload["digest"],
+            "digest": identity,
             "ticket": task.ticket,
             "envelope": request.app.state.secret_box.encrypt(task.model_dump_json()),
             "state": "offered",
             "until": time() + INPUT_LEASE,
         },
     }
-    return {"state": "observation_requested", "operation_id": op.id, "can_submit": False}
+    return {
+        "state": "observation_requested",
+        "operation_id": task.operation_id,
+        "can_submit": False,
+    }
 
 
 def _record_ref(box, task, proof):
@@ -186,70 +184,19 @@ def _record_ref(box, task, proof):
     )
 
 
-async def _reconciled(session, task, proof, box):
-    from ling.kernel.channel_actions import digest
-
-    code = proof.code
-    entry = OUTCOMES.get(code)
-    if (
-        task.target != proof.target
-        or task.receiver != proof.receiver
-        or not entry
-        or code
-        not in {
-            "group_pending",
-            "already_member",
-            "member_confirmed",
-            "application_approved",
-            "application_rejected",
-            "application_expired",
-        }
-    ):
-        return result(
-            task.operation_id,
-            "unknown",
-            "not_observed",
-            "没有回读到原账号、原目标的申请或成员记录。",
+async def _reconciled(session, task, proof, box, identity):
+    if task.target == proof.target and task.receiver == proof.receiver:
+        readback = ApplicationReadback(
+            task.receiver, task.target, proof.code, _record_ref(box, task, proof)
         )
-    op = await session.scalar(
-        select(Operation).where(Operation.id == task.operation_id).with_for_update()
-    )
-    if not op or op.state not in {"submitted", "unknown"}:
-        return result(task.operation_id, "unknown", "state_changed", "原操作已变化；本次没有改写。")
-    ref = _record_ref(box, task, proof)
-    same = bool(ref and ref == (op.payload or {}).get("evidence_ref"))
-    state, kind = entry.status, "correlated_" + code
-    if same and code == "already_member":
-        state = "succeeded"  # exact original native record id and current membership
-    if not same:
-        state, kind = "observed", "uncorrelated_" + code
-    summary = (
-        entry.summary
-        if same
-        else "已在当前账号核对目标状态，但不能归因于 Ling 的原申请。" + entry.summary
-    )
-    receipt_id = "ui_" + digest([op.id, kind, ref])[:32]
-    if not await session.get(DeliveryReceiptRow, receipt_id):
-        session.add(
-            DeliveryReceiptRow(
-                id=receipt_id,
-                operation_id=op.id,
-                channel="onebot",
-                state=state,
-                action_evidence={
-                    "evidence_type": kind,
-                    "safe_summary": summary,
-                    **({"evidence_ref": ref} if same else {}),
-                },
-            )
+        settled = await action_settlement.settle_action(
+            session, task.operation_id, "onebot", readback, expected=identity
         )
-    if same:
-        op.state, op.detail = state, summary
-        op.payload = {**op.payload, "evidence_type": kind}
-        from ling.kernel.channel_actions import enqueue_activity_receipt
-
-        await enqueue_activity_receipt(session, op)
-    return result(op.id, state, kind, summary)
+        if settled and settled.receipt:
+            return settled.receipt
+    return result(
+        task.operation_id, "unknown", "not_observed", "没有回读到原账号、原目标的申请或成员记录。"
+    )
 
 
 @router.post("/companion/poll")
@@ -283,7 +230,8 @@ async def poll(
     ):
         return {"task": None}
     task = Assignment.model_validate_json(request.app.state.secret_box.decrypt(job["envelope"]))
-    if not await _authorized(session, settings, task, g):
+    identity = await _identity(session, settings, task, g, pickup=True)
+    if not identity or (task.mode == "observe_only" and job["digest"] != identity):
         _finish(
             device,
             g,
@@ -295,26 +243,6 @@ async def poll(
         return {"task": None}
     if task.capability_id not in offered:
         return {"task": None}
-    if task.mode == "execute":
-        from ling.kernel.channel_actions import binding, digest
-
-        op = await session.get(Operation, task.operation_id)
-        win = await session.get(Window, g["window_id"])
-        if (
-            not op
-            or not win
-            or op.payload.get("digest")
-            != digest([task.capability_id.replace(".", "_"), binding(win), task.args])
-        ):
-            _finish(
-                device,
-                g,
-                job,
-                result(
-                    task.operation_id, "denied", "proposal_changed", "设备任务与已批准参数不一致。"
-                ),
-            )
-            return {"task": None}
     # The answer is delivered once; later authorization/receipt checks need no copy.
     redacted = task.model_copy(
         update={"args": {k: v for k, v in task.args.items() if k != "verification_answer"}}
@@ -324,6 +252,7 @@ async def poll(
         "job": {
             **job,
             "state": "picked",
+            "identity": identity,
             "envelope": request.app.state.secret_box.encrypt(redacted.model_dump_json()),
         },
     }
@@ -347,7 +276,9 @@ async def _ticket(body: Ticket, request, session, settings):
     task = Assignment.model_validate_json(request.app.state.secret_box.decrypt(job["envelope"]))
     win = await session.get(Window, g["window_id"])
     if (
-        not win
+        task.operation_id != body.operation_id
+        or task.ticket != body.ticket
+        or not win
         or win.archived
         or win.contact_unavailable
         or win.subject_id != g["subject_id"]
@@ -360,7 +291,8 @@ async def _ticket(body: Ticket, request, session, settings):
         or not target_granted(g, task.capability_id, task.target)
     ):
         raise HTTPException(409, "QQ 窗口或授权已变化")
-    if not await _authorized(session, settings, task, g):
+    identity = await _identity(session, settings, task, g)
+    if not identity or job.get("identity") != identity:
         crossed = job["state"] == "crossed"
         _finish(
             device,
@@ -409,18 +341,7 @@ async def cross(body: Ticket, request: Request, session: DbSession, settings: Se
             task.call_media,
             "connected" if task.capability_id == HANG else "incoming",
         )
-        won = await session.scalar(
-            insert(IdempotencyKey)
-            .values(
-                id=new_id("idem"),
-                scope="qq_native_call_transition",
-                key=key,
-                result_ref=task.operation_id,
-            )
-            .on_conflict_do_nothing(index_elements=["scope", "key"])
-            .returning(IdempotencyKey.id)
-        )
-        if not won:
+        if not await claim_call_transition(session, task.operation_id, key):
             return {"permitted": False}
     # A second host/process cannot obtain another irreversible permit for this attempt.
     device.qq_grant = {**g, "job": {**job, "state": "crossed"}}
@@ -432,7 +353,9 @@ async def cross(body: Ticket, request: Request, session: DbSession, settings: Se
 async def report(body: Proof, request: Request, session: DbSession, settings: SettingsDep) -> dict:
     device, g, job, task = await _ticket(body, request, session, settings)
     if task.mode == "observe_only":
-        receipt = await _reconciled(session, task, body, request.app.state.secret_box)
+        receipt = await _reconciled(
+            session, task, body, request.app.state.secret_box, job["identity"]
+        )
     else:
         receipt = decode(task, body, crossed=job["state"] == "crossed")
         if receipt["evidence_type"] in {"matching_names", "live_call"}:
