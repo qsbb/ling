@@ -57,7 +57,7 @@ async def _work(env, patch, *, choice=None, change=None, rest=False):
             result = {"action": "finish"}
         raw = json.dumps(result, ensure_ascii=False)
         yield ModelChunk(delta=raw), StreamOutcome()
-        yield ModelChunk(done=True), StreamOutcome(text=raw)
+        yield ModelChunk(done=True, finish_reason="stop"), StreamOutcome(text=raw)
 
     patch.setattr(worker, "_MEMORY_ROUTER", SimpleNamespace(stream=stream))
     await worker.handle_life_tick({})

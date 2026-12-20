@@ -48,13 +48,13 @@ from ling.kernel import (
 )
 from ling.kernel import activity_continuity as continuity
 from ling.kernel.activity_focus import own_clues
-from ling.kernel.behavior import _StreamChecks, _unique_fields, request_behavior
+from ling.kernel.behavior import BehaviorResponse, _StreamChecks, request_behavior
 from ling.kernel.private_practice import emergency_stopped
 from ling.models.router import ModelRouter
 from ling.models.tool_wire import collect_wire
 from ling.ops import diagnostics as diag
 from ling.ports.config import allows_model_fallback
-from ling.ports.model import ChatMessageIn, ModelChunkKind, ModelError, ToolDefinition
+from ling.ports.model import ChatMessageIn, ModelError, ToolDefinition
 from ling.settings.service import ConfigService, published_life_policy
 
 logger = logging.getLogger(__name__)
@@ -148,7 +148,7 @@ def action_formats(actions: list[str]) -> str:
 async def _decision(
     settings: Settings, router: ModelRouter | None, prompt: str, data: dict, *,
     profile: str, action_tools=(), wire_rows=None, timeout: float = 20.0, speech_endpoint: str | None = None,
-    reflection_menu: solitude.Menu | None = None,
+    reflection_menu: solitude.Menu | None = None, audience_bound: bool = False,
     recheck_authorization: Callable[[], Awaitable[None]] | None = None,
 ) -> dict:
     if router is None:
@@ -180,11 +180,16 @@ async def _decision(
     definitions = (*external, *local_choices)
     # 只重试没有外部操作或工具结果的首次本地选择。
     can_retry = (
-        profile == "life.action" and not action_tools
+        profile == "life.action" and not action_tools and not audience_bound
+        and recheck_authorization is None and speech_endpoint is None
+        and ("上一步真实结果" in data or "刚开始的时段" in data)
+        and not {"write", "reach_out", "share_link"}.intersection(data.get("工具", ()))
         and data.get("上一步真实结果") is None and "已核对的设备副本" not in data
         and not data.get("续接活动") and allows_model_fallback(cfg, profile)
         and not (reflection_menu and reflection_menu.prior)
-        and not data.get("自己的模拟身体")
+        and not data.get("自己的模拟身体") and not data.get("自己的作品")
+        and not data.get("最近仍在意、可以改口的几件事（不是事实）")
+        and not data.get("手上未完") and not isinstance(data.get("眼前"), dict)
         and "这一刻的观察" not in data and "本次可回想" not in data
         and not data.get("长期方向") and not data.get("自己在做或做过的事")
     )
@@ -202,7 +207,7 @@ async def _decision(
         try:
             return await request_behavior(
                 router, cfg, profile=profile, prompt=prompt, observation=context,
-                timeout=timeout, allow_fallback=can_retry,
+                timeout=timeout, require_stop=True, allow_fallback=can_retry,
                 **checks,
             )
         except life_association.Withdrawn:
@@ -211,10 +216,9 @@ async def _decision(
     prompt += " 只选一步。使用工具时只调用一个对应的原生工具，不要输出工具 JSON。"
     if "上一步真实结果" in data:
         prompt += " 结束或延期只返回 JSON。"
-    text = ""
+    response = BehaviorResponse(allow_fallback=can_retry, native_tools=True)
     call = None
     call_id = None
-    finish = None
     try:
         with collect_wire() as wire:
             async with asyncio.timeout(timeout):
@@ -229,49 +233,30 @@ async def _decision(
                         ChatMessageIn(role="user", content=json.dumps(context, ensure_ascii=False, separators=(",", ":"))),
                     ],
                 ):
-                    if finish is not None or outcome.error is not None or (
-                        outcome.fallback_used and not can_retry
-                    ):
-                        return {}
-                    if (
-                        chunk.is_tool_event()
-                        or chunk.kind == ModelChunkKind.tool_call
-                        or chunk.provider_call_id is not None
-                    ):
+                    if response.feed(chunk, outcome):
                         event = chunk.tool_call
                         key = chunk.provider_call_id or (event.provider_call_id if event else "")
-                        if call is not None or not key.strip() or (call_id and call_id != key):
+                        if call is not None or not isinstance(key, str) or not key.strip() or (call_id and call_id != key):
                             return {}
                         call_id = key
                         if event and event.provider_call_id != key:
                             return {}
                         if chunk.tool_call_complete:
-                            if not event or event.name not in {spec.name for spec in definitions}:
+                            if not event or not isinstance(event.name, str) or event.name not in {
+                                spec.name for spec in definitions
+                            }:
                                 return {}
                             call = event
-                    if chunk.done:
-                        if chunk.finish_reason not in {"stop", "end_turn", "tool_calls"}:
-                            return {}
-                        finish = chunk.finish_reason
-                    elif chunk.finish_reason is not None:
-                        return {}
-                    text += chunk.delta or ""
-                    if len(text) > 4096:
-                        return {}
         if wire_rows is not None:
             wire_rows.extend(wire)
-        if finish == "tool_calls":
+        if response.finish == "tool_calls":
             if call is None:
                 return {}
             if call.name.startswith("activity_"):
                 return action_choice.resolve(call, local_choices) or {}
             return {"action": _QQ_TOOL, "name": call.name, "args": call.parsed_arguments()}
-        if call_id or not finish:
-            return {}
-        parsed = json.loads(text, object_pairs_hook=_unique_fields)
-        if not isinstance(parsed, dict) or not isinstance(parsed.get("action"), str):
-            return {}
-        if parsed["action"] not in {"finish", "stop", "postpone"}:
+        parsed = response.decision()
+        if parsed.get("action") not in ("finish", "stop", "postpone"):
             return {}
         return parsed
     except (ValueError, RecursionError, TimeoutError, ModelError, life_association.Withdrawn):
@@ -863,19 +848,19 @@ async def step(
         action_tools = await project_tools(settings=settings, source=window, subject=intent.subject_id,
             origin=f"activity:{activity_id}:{revision}", resolve=capability_resolver)
     wire: list[dict] = []
-    if action_tools:
+    if action_tools or intent.subject_id or intent.window_id:
         decision = await _decision(
             settings, router, prompt, context, profile="life.action",
-            action_tools=action_tools, wire_rows=wire,
+            action_tools=action_tools, wire_rows=wire, audience_bound=True,
         )
     else:
         checks: _StreamChecks = {"recheck_authorization": before_association_model} if private_association else {}
         decision = await _decision(settings, router, prompt, context, profile="life.action", **checks)
-    if restricted_actions and not (
+    if restricted_actions and decision and not (
         decision in ({"action": "finish"}, {"action": "stop"})
         or (decision.get("action") == "postpone" and set(decision) == {"action", "not_before"})
         or (
-            decision.get("action") in {"open_work", "check_python"}
+            decision.get("action") in ("open_work", "check_python")
             and decision["action"] in context["工具"] and set(decision) == {"action", "file"}
             and isinstance(decision["file"], str) and decision["file"] in context.get("自己的作品", ())
         )

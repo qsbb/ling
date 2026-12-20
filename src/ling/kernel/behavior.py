@@ -7,11 +7,11 @@ import json
 import logging
 import time
 from collections.abc import Awaitable, Callable
-from typing import TypedDict
+from typing import Never, TypedDict
 
 from ling.models.router import ModelRouter, StreamOutcome
 from ling.ports.config import EffectiveConfig
-from ling.ports.model import ChatMessageIn, ImagePart, ModelChunkKind, ModelError
+from ling.ports.model import ChatMessageIn, ImagePart, ModelChunk, ModelChunkKind, ModelError
 
 logger = logging.getLogger(__name__)
 
@@ -27,6 +27,59 @@ def _unique_fields(pairs: list[tuple[str, object]]) -> dict:
             raise ValueError("duplicate field")
         result[key] = value
     return result
+
+
+def _reject_constant(value: str) -> Never:
+    raise ValueError("invalid JSON number")
+
+
+class BehaviorResponse:
+    """一份决定只能来自同一次输出。是否允许备用与是否需要确认结束分别判断。"""
+
+    def __init__(
+        self, *, allow_fallback: bool, require_stop: bool = True, native_tools: bool = False, limit: int = 4096,
+    ) -> None:
+        self._allow_fallback = allow_fallback
+        self._require_stop = require_stop
+        self._native_tools = native_tools
+        self._limit = limit
+        self._fallback: bool | None = None
+        self._text = ""
+        self._proposed = False
+        self.finish: str | None = None
+
+    def feed(self, chunk: ModelChunk, outcome: StreamOutcome) -> bool:
+        """返回是否有需要调用方核验的工具片段。无效响应不得继续拼接。"""
+        if outcome.error is not None or (outcome.fallback_used and not self._allow_fallback):
+            raise ValueError("unusable model response")
+        tool = chunk.is_tool_event() or chunk.kind == ModelChunkKind.tool_call or chunk.provider_call_id is not None
+        self._proposed |= tool or outcome.tool_call_proposed
+        if self._fallback is not None and self._fallback != outcome.fallback_used:
+            raise ValueError("mixed model responses")
+        if chunk.delta or self._proposed or chunk.done:
+            self._fallback = outcome.fallback_used
+        if not isinstance(chunk.delta, str) or len(self._text) + len(chunk.delta) > self._limit:
+            raise ValueError("invalid behavior text")
+        self._text += chunk.delta
+        if self._proposed and (not self._native_tools or self._text.strip()):
+            raise ValueError("unexpected or ambiguous tool proposal")
+        if self._require_stop:
+            if self.finish is not None or (not chunk.done and chunk.finish_reason is not None):
+                raise ValueError("unexpected finish")
+            if chunk.done:
+                accepted = ("tool_calls",) if self._proposed else ("stop", "end_turn")
+                if chunk.finish_reason not in accepted:
+                    raise ValueError("incomplete decision")
+                self.finish = chunk.finish_reason
+        return tool
+
+    def decision(self) -> dict:
+        if self._proposed or (self._require_stop and self.finish is None):
+            raise ValueError("missing text decision")
+        value = json.loads(self._text, object_pairs_hook=_unique_fields, parse_constant=_reject_constant)
+        if not isinstance(value, dict):
+            raise ValueError("expected one JSON object")
+        return value
 
 
 async def request_behavior(
@@ -45,12 +98,11 @@ async def request_behavior(
     if recheck_authorization:
         checks["recheck_authorization"] = recheck_authorization
     try:
-        text = ""
-        done = False
+        response = BehaviorResponse(allow_fallback=allow_fallback, require_stop=require_stop, limit=limit)
         async with asyncio.timeout(timeout):
             async for chunk, outcome in router.stream(
                 config, profile=profile,
-                allow_fallback=allow_fallback and not require_stop,
+                allow_fallback=allow_fallback,
                 **checks,
                 messages=[
                     ChatMessageIn(role="system", content=prompt),
@@ -62,29 +114,11 @@ async def request_behavior(
                 if cancelled and cancelled():
                     status = "cancelled"
                     return {}
-                if (outcome.error is not None or chunk.is_tool_event()
-                        or chunk.kind == ModelChunkKind.tool_call or chunk.provider_call_id is not None):
-                    return {}
-                if require_stop:
-                    if done or outcome.tool_call_proposed or outcome.fallback_used:
-                        return {}
-                    if chunk.done:
-                        if chunk.finish_reason not in {"stop", "end_turn"}:
-                            return {}
-                        done = True
-                    elif chunk.finish_reason is not None:
-                        return {}
-                text += chunk.delta or ""
-                if len(text) > limit:
-                    return {}
-        if require_stop and not done:
-            return {}
+                response.feed(chunk, outcome)
         if time.monotonic() - started >= timeout:
             status = "timeout"
             return {}
-        parsed = json.loads(text, object_pairs_hook=_unique_fields)
-        if not isinstance(parsed, dict):
-            return {}
+        parsed = response.decision()
         status = "object"
         return parsed
     except TimeoutError:

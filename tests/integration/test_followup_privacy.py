@@ -162,7 +162,9 @@ async def test_activity_followup_keeps_original_source(logged_in, monkeypatch, c
         aid = await db.scalar(select(ActivityRow.id).where(ActivityRow.intent_id == original.intent_id))
 
     async def choose(*args, **kwargs):
-        yield ModelChunk(delta='{"action":"reach_out","goal":"想再聊一聊青桐街"}'), StreamOutcome()
+        yield ModelChunk(
+            delta='{"action":"reach_out","goal":"想再聊一聊青桐街"}', done=True, finish_reason="stop",
+        ), StreamOutcome()
 
     monkeypatch.setattr(worker, "_MEMORY_ROUTER", SimpleNamespace(stream=choose))
     await worker.handle_activity_intent_step({"activity_id": aid, "step": 0})

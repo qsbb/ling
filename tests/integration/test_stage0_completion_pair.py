@@ -74,7 +74,7 @@ async def test_two_completions_one_prior_promise_one_receiver(logged_in, monkeyp
         else:
             answer = notice if after else statement
         yield ModelChunk(delta=answer), StreamOutcome()
-        yield ModelChunk(done=True), StreamOutcome(text=answer)
+        yield ModelChunk(done=True, finish_reason="stop"), StreamOutcome(text=answer)
 
     monkeypatch.setattr(logged_in.app.state.router, "stream", model)
     monkeypatch.setattr(worker, "_MEMORY_ROUTER", logged_in.app.state.router)

@@ -189,7 +189,7 @@ async def test_self_started_activity_real_result_interrupt_resume_no_share(
                 now[0] += timedelta(minutes=2)
         raw = json.dumps(output, ensure_ascii=False)
         yield ModelChunk(delta=raw), StreamOutcome()
-        yield ModelChunk(done=True), StreamOutcome(text=raw)
+        yield ModelChunk(done=True, finish_reason="stop"), StreamOutcome(text=raw)
 
     monkeypatch.setattr(worker, "_MEMORY_ROUTER", SimpleNamespace(stream=stream))
     await worker.handle_life_tick({})
@@ -289,7 +289,7 @@ async def test_search_output_is_not_an_instruction(logged_in, monkeypatch):
             )
         output = json.dumps(answer, ensure_ascii=False)
         yield ModelChunk(delta=output), StreamOutcome()
-        yield ModelChunk(done=True), StreamOutcome(text=output)
+        yield ModelChunk(done=True, finish_reason="stop"), StreamOutcome(text=output)
 
     monkeypatch.setattr(worker, "_MEMORY_ROUTER", SimpleNamespace(stream=decide))
     for chosen in (False, True):

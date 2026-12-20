@@ -186,7 +186,10 @@ async def test_pending_provider_checks_actual_work_version_before_transport(logg
         assert await db.scalar(select(func.count(IntentRow.id))) == 0
 
 
-async def test_existing_step_after_real_read_can_stop_without_a_new_tool_or_timer(logged_in, lifecycle, route):
+@pytest.mark.parametrize("finish", ["stop", "length"])
+async def test_existing_step_after_real_read_can_stop_without_a_new_tool_or_timer(
+    logged_in, lifecycle, route, finish,
+):
     from ling.domains.desktop import local_workshop
     from ling.domains.intent.service import IntentService
     from ling.infra.models import ActivityRow, DayPlanRow
@@ -217,6 +220,14 @@ async def test_existing_step_after_real_read_can_stop_without_a_new_tool_or_time
         (await db.get_one(OutboxEvent, f"step_{ident}_0")).state = "done"
         activity_continuity.enqueue(db, await db.get_one(ActivityRow, ident), route.now)
     route.decision = {"action": "stop"}
+    original = route.stream
+
+    async def choose(*args, **kwargs):
+        assert not kwargs["allow_fallback"]
+        async for chunk, outcome in original(*args, **kwargs):
+            yield replace(chunk, finish_reason=finish), outcome
+
+    route.stream = choose
     claim = await worker.claim_next_outbox_event(only_topic=independent_activity.STEP)
     assert claim and claim.event_id == f"step_{ident}_1"
     assert await worker._run_claim(claim)
@@ -225,9 +236,14 @@ async def test_existing_step_after_real_read_can_stop_without_a_new_tool_or_time
     assert "此刻已经观察到停止点" in route.entries[-1]
     async with session_scope() as db:
         row = await db.get_one(ActivityRow, ident)
-        assert row.state == "cancelled" and row.checkpoint["outcome"] == "stopped"
         assert row.completion_evidence is None
-        assert not await db.scalar(select(OutboxEvent.id).where(OutboxEvent.id == f"step_{ident}_2"))
+        retry = await db.get(OutboxEvent, f"step_{ident}_2")
+        if finish == "stop":
+            assert row.state == "cancelled" and row.checkpoint["outcome"] == "stopped"
+            assert retry is None
+        else:
+            assert row.state == "paused" and row.checkpoint["outcome"] == "decision_unavailable"
+            assert row.checkpoint["observation"] == observed and retry is not None
 
 
 async def test_disabling_automatic_recall_keeps_current_authorized_facts(logged_in, lifecycle, route):

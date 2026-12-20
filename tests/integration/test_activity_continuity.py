@@ -219,8 +219,9 @@ async def test_derived_memory_only_in_originating_dm_and_revocation_wins(logged_
             select(ActivityRow.id).where(ActivityRow.intent_id == intent.intent_id)
         )
 
-    async def choose(_s, _r, _p, ctx, *, profile):
+    async def choose(_s, _r, _p, ctx, *, profile, audience_bound, action_tools, wire_rows):
         assert profile == "life.action"
+        assert audience_bound and not action_tools and not wire_rows
         return (
             {"action": "finish"} if ctx["上一步真实结果"] else {"action": "search", "query": "水彩"}
         )
@@ -313,7 +314,7 @@ async def test_choice_unavailable_preserves_progress_for_one_review(logged_in, m
         async def stream(self, *args, **kwargs):
             self.calls += 1
             answer = json.dumps({"action": action}) if action != "malformed" else "..."
-            yield ModelChunk(delta=answer), StreamOutcome()
+            yield ModelChunk(delta=answer, done=True, finish_reason="stop"), StreamOutcome()
 
     router = Router()
     monkeypatch.setattr(worker, "_MEMORY_ROUTER", None if action == "unavailable" else router)

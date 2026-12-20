@@ -61,6 +61,9 @@ async def test_activity_requires_a_single_complete_native_proposal(monkeypatch):
     assert await choose(complete, complete, end) == {}
     assert await choose(complete, end, end) == {}
     assert await choose(complete, stop) == {}
+    assert await choose(ModelChunk(delta='{"action":"stop"}'), complete, end) == {}
+    assert await choose(complete, ModelChunk(delta='{"action":"stop"}'), end) == {}
+    assert await choose(ModelChunk(delta='{"action":"stop"}', finish_reason="stop"), stop) == {}
     assert (
         await choose(ModelChunk(tool_call=ToolCall("c", "qq_write"), tool_call_complete=True), end)
         == {}

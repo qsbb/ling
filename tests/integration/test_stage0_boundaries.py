@@ -61,7 +61,7 @@ async def test_only_one_actual_call_at_the_new_information_boundary(logged_in, m
     async def observe(config, *, messages, **opts):
         calls.append(messages[-1].content)
         yield ModelChunk(delta='{"action":"rest"}'), StreamOutcome()
-        yield ModelChunk(done=True), StreamOutcome(text='{"action":"rest"}')
+        yield ModelChunk(done=True, finish_reason="stop"), StreamOutcome(text='{"action":"rest"}')
 
     monkeypatch.setattr(worker, "_MEMORY_ROUTER", SimpleNamespace(stream=observe))
     await _seed_day()

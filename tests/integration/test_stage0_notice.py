@@ -111,7 +111,7 @@ async def test_completion_notifies_only_a_confirmed_promise(linked, logged_in, m
         else:
             reply = receipt_text if completed else statement
         yield ModelChunk(delta=reply), StreamOutcome()
-        yield ModelChunk(done=True), StreamOutcome(text=reply)
+        yield ModelChunk(done=True, finish_reason="stop"), StreamOutcome(text=reply)
 
     completed = False
     monkeypatch.setattr(logged_in.app.state.router, "stream", model)

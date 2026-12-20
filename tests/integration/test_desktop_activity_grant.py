@@ -71,7 +71,7 @@ async def test_life_worker_spends_one_grant_and_records_only_verified_activity(
             "invalid": "我去写一段吧",
         }.get(outcome, '{"action":"write"}')
         yield ModelChunk(delta=output), StreamOutcome()
-        yield ModelChunk(done=True), StreamOutcome(text=output)
+        yield ModelChunk(done=True, finish_reason="stop"), StreamOutcome(text=output)
 
     monkeypatch.setattr(worker, "_MEMORY_ROUTER", SimpleNamespace(stream=stream))
     body = {
