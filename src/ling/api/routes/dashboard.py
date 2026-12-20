@@ -1,4 +1,7 @@
-"""仪表盘：一次请求返回首屏需要的所有片段。
+"""仪表盘按需返回首屏、详情或完整快照。
+
+保留原有 core 与 details 分组。Web 通过 layout=overview 选择较小的首屏，
+只取当前事实、主动联系候选和近期生活，日程与其余面板由同布局的详情补齐。
 
 ## 为什么是一个聚合接口
 
@@ -26,7 +29,7 @@
 
 - `ok`：查到了且非空
 - `empty`：查到了，但确实没有内容（"她此刻没有登记中的活动"）
-- `unavailable`：查询本身失败
+- `unavailable`：查询失败或无权读取，明确拒绝时附上 reason=forbidden
 
 **空数据和查询失败不能混在一起**：前者是事实，后者是故障。混在一起会让
 "她没在做什么"和"读不到她在做什么"长得一模一样，而这两件事的处理方式完全不同。
@@ -42,7 +45,8 @@ import time
 from datetime import UTC, datetime, timedelta
 from typing import Any, Literal
 
-from fastapi import APIRouter, Request
+from fastapi import APIRouter, HTTPException, Request
+from pydantic import TypeAdapter
 from sqlalchemy import select
 
 from ling.api.deps import ConfigDep, CurrentAuth, DbSession, SettingsDep
@@ -54,14 +58,23 @@ from ling.api.routes.life_timeline import (
     intent_horizon,
     intent_teaser_items,
     load_actor_day,
-    resolve_actor_timezone,
     select_today_outline,
     state_note,
     viewer_is_owner,
     visible_to,
 )
 from ling.api.routes.memory_graph import disable_memory_read_jit
+from ling.contracts.dashboard import (
+    CoreSections,
+    DashboardResponse,
+    DetailSections,
+    FullSections,
+    OverviewSections,
+    RemainingSections,
+)
+from ling.contracts.errors import LingError
 from ling.contracts.v1 import (
+    ErrorCode,
     FallbackNotice,
     IntentTeaserOut,
     TimelineState,
@@ -90,6 +103,7 @@ from ling.domains.relationship.service import RelationshipService
 from ling.infra.models import ActivityRow, AgendaPlanRow
 from ling.kernel.calendar_lineage import CalendarLineage
 from ling.logging_setup import emit_event
+from ling.ports.config import LifePolicy
 from ling.settings.service import published_life_policy
 from ling.settings.user_preferences import owner_subject_id
 
@@ -109,6 +123,11 @@ MEMORY_LIMIT = 3
 SECTION_OK = "ok"
 SECTION_EMPTY = "empty"
 SECTION_UNAVAILABLE = "unavailable"
+
+# 取数和校验用同一份分组，单块的无效响应在进入整页序列化前就地隔离。
+_PANEL_ADAPTERS: dict[str, TypeAdapter[Any]] = {
+    key: TypeAdapter(field.rebuild_annotation()) for key, field in FullSections.model_fields.items()
+}
 
 
 def _section(status: str, data: Any = None) -> dict:
@@ -157,19 +176,27 @@ async def _guard(name: str, coro: Any, session: Any) -> dict:
     会话搞脏，于是模型绑定也被读成空）。
     """
     try:
-        return await coro
+        result = await coro
+        _PANEL_ADAPTERS[name].validate_python(result)
+        return result
     except Exception as exc:  # noqa: BLE001 - 单块失败不能拖垮首屏
-        logger.warning(
-            "仪表盘片段 %s 查询失败：%s: %s", name, type(exc).__name__, exc
-        )
+        # 校验异常可能包含原始数据，只记录片段名和异常类型。
+        logger.warning("仪表盘片段 %s 读取失败（%s）", name, type(exc).__name__)
         try:
             await session.rollback()
         except Exception:  # noqa: BLE001 - 回滚都失败就交给上层的请求生命周期
             logger.warning("仪表盘片段 %s 回滚失败", name)
-        return _section(SECTION_UNAVAILABLE)
+        unavailable = _section(SECTION_UNAVAILABLE)
+        if (
+            isinstance(exc, LingError) and exc.code == ErrorCode.forbidden
+        ) or (
+            isinstance(exc, (HTTPException, LingError)) and exc.status_code == 403
+        ):
+            unavailable["reason"] = "forbidden"
+        return unavailable
 
 
-@router.get("/dashboard")
+@router.get("/dashboard", response_model=DashboardResponse, response_model_exclude_unset=True)
 async def get_dashboard(
     request: Request,
     auth: CurrentAuth,
@@ -177,6 +204,7 @@ async def get_dashboard(
     settings: SettingsDep,
     config: ConfigDep,
     scope: Literal["all", "core", "details"] = "all",
+    layout: Literal["overview"] | None = None,
 ) -> dict:
     actor_id = settings.actor_id
     subject_id = auth.user.subject_id
@@ -198,7 +226,8 @@ async def get_dashboard(
     # 同时保留惰性求值，让各片段继续享有 `_guard` 的故障隔离（单块失败不拖垮整页）。
     cached_actor_timezone: str | None = None
     cached_actor_day: DependencyValue[ActorDayView] | None = None
-    cached_actor_day_moment: datetime | None = None
+    snapshot_moment = datetime.now(UTC)
+    cached_life_policy: LifePolicy | None = None
     cached_purge_open: bool | None = None
     cached_owner_subject_loaded = False
     cached_owner_subject: str | None = None
@@ -206,14 +235,20 @@ async def get_dashboard(
     async def get_actor_timezone() -> str:
         nonlocal cached_actor_timezone
         if cached_actor_timezone is None:
-            cached_actor_timezone, _source = await resolve_actor_timezone(
-                session, env=settings.user_timezone
-            )
+            owner = await get_owner_subject()
+            if owner == subject_id:
+                cached_actor_timezone = user_timezone
+            else:
+                cached_actor_timezone, _ = await load_user_timezone(
+                    session, subject_id=owner, env=settings.user_timezone
+                )
         return cached_actor_timezone
 
     async def can_view_calendar() -> bool:
         return viewer_is_owner(
-            role=auth.user.role, subject_id=subject_id, owner_subject=await get_owner_subject(),
+            role=auth.user.role,
+            subject_id=subject_id,
+            owner_subject=None if allow_actor_private else await get_owner_subject(),
         )
 
     async def visible_day(moment: datetime, timezone: str) -> ActorDayView:
@@ -222,15 +257,14 @@ async def get_dashboard(
             session, actor_id=actor_id, subject_id=subject_id, is_owner=await can_view_calendar(),
         )
 
-    async def get_actor_day(moment: datetime) -> DependencyValue[ActorDayView]:
+    async def get_actor_day() -> DependencyValue[ActorDayView]:
         # Share the bounded result (including timeout) across the outline and phone
         # cards. A post-hoc duration check cannot release the HTTP response.
-        nonlocal cached_actor_day, cached_actor_day_moment
+        nonlocal cached_actor_day
         if cached_actor_day is None:
             actor_timezone = await get_actor_timezone()
-            cached_actor_day_moment = moment
             cached_actor_day = await read_within_budget(
-                visible_day(moment, actor_timezone),
+                visible_day(snapshot_moment, actor_timezone),
                 upstream="schedule",
                 budget=SCHEDULE_READ_BUDGET_SECONDS,
             )
@@ -385,7 +419,8 @@ async def get_dashboard(
 
         不暴露原始数值的判断方式给前端各自解读——那会出现每处一套阈值。
         """
-        service = PresenceService(session, actor_id=actor_id, policy=await published_life_policy(session))
+        policy = cached_life_policy or await published_life_policy(session)
+        service = PresenceService(session, actor_id=actor_id, policy=policy)
         view = await service.snapshot()
         # 场景（她此刻在做什么）是有有效期的：过期就是**不知道**，不是"还在做"。
         # 这里用 presence 域的默认回退（`unknown`），并把"这次是不是回退"标出来，
@@ -444,7 +479,7 @@ async def get_dashboard(
 
         appointments = []
         if await can_view_calendar():
-            moment = cached_actor_day_moment or datetime.now(UTC)
+            moment = snapshot_moment
             _, end = local_day_bounds(display_day_for(moment, user_timezone), user_timezone)
             stmt = select(AgendaPlanRow).where(
                 AgendaPlanRow.actor_id == actor_id,
@@ -519,9 +554,9 @@ async def get_dashboard(
         今天（角色规范时区）。两套时区不同时它们可以不是同一天，前端不许
         用浏览器本地时区再算一次。
         """
-        moment = datetime.now(UTC)
+        moment = snapshot_moment
         actor_timezone = await get_actor_timezone()
-        read = await get_actor_day(moment)
+        read = await get_actor_day()
         view = read.value
         if read.state is not DependencyState.ready or view is None:
             return _section(SECTION_UNAVAILABLE)
@@ -558,7 +593,7 @@ async def get_dashboard(
         `source_ref` 非空的条目，并把 ``source_kind`` 一起给出，用户能看出
         是谁提的。
         """
-        moment = datetime.now(UTC)
+        moment = snapshot_moment
         actor_timezone = await get_actor_timezone()
         plan_day = plan_day_for(moment, actor_timezone)
         start_day, end_day = intent_horizon(plan_day)
@@ -581,7 +616,7 @@ async def get_dashboard(
             return _section(SECTION_EMPTY)
         service = SelfTimelineService(session, actor_id=actor_id)
         events = await service.library_records(
-            allow_actor_private=allow_actor_private, since=datetime.now(UTC) - timedelta(days=3),
+            allow_actor_private=allow_actor_private, since=snapshot_moment - timedelta(days=3),
             limit=5,
         )
         if not events:
@@ -607,7 +642,9 @@ async def get_dashboard(
 
         # 让分段 guard 报出读取失败，不能把它误报成「未配置模型」。
         # 先读本地模型绑定，避免外部/慢速渠道探测超时时顺带丢掉 bound_model_roles。
+        nonlocal cached_life_policy
         effective = await config.effective()
+        cached_life_policy = effective.life
         bound = [name for name, binding in effective.profiles.items() if binding.provider_id]
 
         try:
@@ -653,9 +690,8 @@ async def get_dashboard(
         # 「下次什么时候看手机」由日程决定（在忙拉长、睡着不排）。日程是**上游**：
         # 还没生成 / 生成失败 / 读不到时，用本域自己的默认节奏跑这一次，
         # 并在 `fallback` 里说清"这次用了默认值，因为……"。见 `domains/fallback.py`。
-        moment = cached_actor_day_moment or datetime.now(UTC)
-        schedule = await get_actor_day(moment)
-        dependency = schedule_dependency(schedule.value, now=moment)
+        schedule = await get_actor_day()
+        dependency = schedule_dependency(schedule.value, now=snapshot_moment)
         if schedule.state is not DependencyState.ready:
             dependency = DependencyValue(
                 state=schedule.state, upstream="schedule", reason=schedule.reason,
@@ -763,28 +799,32 @@ async def get_dashboard(
             data["activity_id"] = holder.get("activity_id")
         return _section(SECTION_OK, data)
 
-    # Keep the existing full contract for older clients. Core does not even
-    # construct coroutines for recent records, relationship state or diagnostics.
-    readers = (
-        ("activity", activity, "core"),
-        ("affect", affect, "core"),
-        ("proactive", proactive, "details"),
-        ("memories", memories, "details"),
-        ("relationship", relationship, "details"),
-        ("connectivity", connectivity, "details"),
-        ("presence", presence, "core"),
+    selected = FullSections.model_fields
+    if scope == "core":
+        selected = (OverviewSections if layout == "overview" else CoreSections).model_fields
+    elif scope == "details":
+        selected = (RemainingSections if layout == "overview" else DetailSections).model_fields
+    readers = {
+        "activity": activity,
+        "affect": affect,
+        "proactive": proactive,
+        "memories": memories,
+        "relationship": relationship,
+        # 同时请求这两块时，复用已读的配置快照。
+        "connectivity": connectivity,
+        "presence": presence,
         # 服务共享同一份时段快照，agenda 按摘要展示过的约定来源去重。
-        ("today_outline", today_outline, "core"),
-        ("phone", phone, "core"),
-        ("agenda", agenda, "core"),
-        ("intent_teaser", intent_teaser, "core"),
-        ("timeline", timeline, "details"),
-        ("media", media, "core"),
-    )
+        "today_outline": today_outline,
+        "phone": phone,
+        "agenda": agenda,
+        "intent_teaser": intent_teaser,
+        "timeline": timeline,
+        "media": media,
+    }
     sections = {}
     timings = {}
-    for name, read, group in readers:
-        if scope != "all" and scope != group:
+    for name, read in readers.items():
+        if name not in selected:
             continue
         started = time.perf_counter()
         sections[name] = await _guard(name, read(), session)
@@ -805,4 +845,5 @@ async def get_dashboard(
         "timezone_source": timezone_source.value,
         "sections": sections,
         **({"scope": scope} if scope != "all" else {}),
+        **({"layout": layout} if scope != "all" and layout else {}),
     }

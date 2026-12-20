@@ -50,13 +50,15 @@ class _FakeConfig:
         }
 
     async def effective(self) -> Any:
-        return SimpleNamespace(profiles=self._profiles)
+        from ling.ports.config import LifePolicy
+
+        return SimpleNamespace(profiles=self._profiles, life=LifePolicy())
 
 
 def _patch_dashboard_services(
     monkeypatch: pytest.MonkeyPatch,
     *,
-    tz_calls: list[int],
+    tz_calls: list[str],
     day_calls: list[int],
     day_delay: float = 0.0,
     channel_fn: Any = None,
@@ -67,10 +69,7 @@ def _patch_dashboard_services(
     from ling.settings import user_preferences
 
     async def fake_load_user_timezone(session, *, subject_id, env):  # noqa: ANN001, ANN202
-        return "Asia/Shanghai", TimezoneSource.default
-
-    async def fake_resolve_actor_timezone(session, *, env=None):  # noqa: ANN001, ANN202
-        tz_calls.append(1)
+        tz_calls.append(subject_id)
         return "Asia/Shanghai", TimezoneSource.default
 
     async def fake_load_actor_day(session, *, actor_id, now, actor_timezone):  # noqa: ANN001, ANN202
@@ -149,8 +148,8 @@ def _patch_dashboard_services(
         async def snapshot(self):  # noqa: ANN202
             return SimpleNamespace(
                 availability="available",
-                energy=0.8,
-                social_load=0.1,
+                energy=80,
+                social_load=10,
                 describe=lambda: "",
             )
 
@@ -243,7 +242,6 @@ def _patch_dashboard_services(
         ]
 
     monkeypatch.setattr(user_preferences, "load_user_timezone", fake_load_user_timezone)
-    monkeypatch.setattr(dashboard_module, "resolve_actor_timezone", fake_resolve_actor_timezone)
     monkeypatch.setattr(dashboard_module, "load_actor_day", fake_load_actor_day)
     monkeypatch.setattr(dashboard_module, "owner_subject_id", fake_owner_subject_id)
     monkeypatch.setattr(dashboard_module, "has_open_purge", fake_has_open_purge)
@@ -283,8 +281,8 @@ def _dashboard_args() -> tuple[Any, Any, _FakeSession, Any, _FakeConfig]:
 async def test_dashboard_deduplicates_actor_timezone_and_actor_day(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """get_dashboard() calls resolve_actor_timezone and load_actor_day at most once."""
-    tz_calls: list[int] = []
+    """The viewer is the owner. Read their preference and day exactly once."""
+    tz_calls: list[str] = []
     day_calls: list[int] = []
     _patch_dashboard_services(monkeypatch, tz_calls=tz_calls, day_calls=day_calls)
     request, auth, session, settings, config = _dashboard_args()
@@ -297,7 +295,8 @@ async def test_dashboard_deduplicates_actor_timezone_and_actor_day(
         config=config,
     )
 
-    assert len(tz_calls) == 1, f"expected 1 resolve_actor_timezone call, got {len(tz_calls)}"
+    assert tz_calls == ["subject-owner"]
+    assert body["sections"]["presence"]["data"]["energy"] == 80
     assert len(day_calls) == 1, f"expected 1 load_actor_day call, got {len(day_calls)}"
     assert body["schema_version"] == "v1"
     assert body["timezone"] == "Asia/Shanghai"
@@ -316,7 +315,7 @@ async def test_dashboard_degrades_connectivity_on_slow_probe_timeout(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Slow channel_connectivity exceeds tight timeout and degrades cleanly without failing."""
-    tz_calls: list[int] = []
+    tz_calls: list[str] = []
     day_calls: list[int] = []
 
     async def slow_channels(session, *, settings, app):  # noqa: ANN001, ANN202
@@ -360,7 +359,7 @@ async def test_dashboard_cached_actor_day_still_honors_schedule_budget(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """When load_actor_day exceeds SCHEDULE_READ_BUDGET_SECONDS, phone still falls back."""
-    tz_calls: list[int] = []
+    tz_calls: list[str] = []
     day_calls: list[int] = []
     _patch_dashboard_services(
         monkeypatch,
