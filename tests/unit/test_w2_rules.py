@@ -1524,29 +1524,23 @@ async def test_vision_sends_animation_frames_as_a_collage() -> None:
 
 
 async def test_media_describer_never_switches_profile_by_kind() -> None:
-    """职责只来自构造参数，**不按 evidence.kind 偷换**。
-
-    用户的要求是「不是每个视频都去读，只有她自己主动想读那个视频时才读」
-    （逐条自动描述白烧 token）。所以 `MediaDescriber` 默认用 `profile` 参数
-    （识图），视频要由那一侧的调用方显式传 `VIDEO_PROFILE`。
-
-    这条防的是"顺手把 kind=video 自动路由到 perception.video"：那样队列里
-    每个视频都会被读一遍，而且用户以为"她还没想看"的时候 token 已经烧掉了。
-    """
+    """自动识图拒绝音视频，图片使用默认职责并尊重并发写入的人工描述。"""
     from dataclasses import replace
 
     from ling.domains.media.describe import MediaDescriber
+    from ling.domains.media.errors import MediaDescribeError
     from ling.domains.media.service import ORIGIN_HUMAN, ORIGIN_MODEL, EvidenceView
     from ling.models.router import StreamOutcome
     from ling.ports.model import ModelChunk
 
     seen: list[str] = []
+    downloads: list[str] = []
 
     class _Router:
         async def stream(self, config, *, profile, messages, **kw):  # noqa: ANN001, ANN003, ARG002
             seen.append(profile)
-            yield ModelChunk(delta="一段视频"), StreamOutcome()
-            yield ModelChunk(done=True), StreamOutcome(text="一段视频")
+            yield ModelChunk(delta="一张动图"), StreamOutcome()
+            yield ModelChunk(done=True), StreamOutcome(text="一张动图")
 
     class _Svc:
         async def ensure_description_authorized(self, evidence_id: str, *, window_id: str) -> None:
@@ -1555,19 +1549,22 @@ async def test_media_describer_never_switches_profile_by_kind() -> None:
         async def describe(
             self, evidence_id: str, *, window_id: str, description: str,
             description_origin: str = ORIGIN_MODEL, only_if_missing: bool = False,
+            expected: EvidenceView | None = None,
         ) -> EvidenceView:
             assert (evidence_id, window_id) == ("media_1", "win_1")
-            assert (description, description_origin) == ("一段视频", ORIGIN_MODEL)
+            assert (description, description_origin) == ("一张动图", ORIGIN_MODEL)
             assert only_if_missing is True
+            assert expected == image
             # 人工描述在模型返回前写入，调用方应采用服务实际保留的内容。
-            return replace(evidence, description="已有人工描述", description_origin=ORIGIN_HUMAN)
+            return replace(image, description="已有人工描述", description_origin=ORIGIN_HUMAN)
 
     class _Cfg:
         async def effective(self):  # noqa: ANN202
             return object()
 
-    async def _fetch(_ref: str) -> tuple[bytes, str]:
-        return b"fake-mp4", "video/mp4"
+    async def _fetch(ref: str) -> tuple[bytes, str]:
+        downloads.append(ref)
+        return _gif_bytes(), "image/gif"
 
     evidence = EvidenceView(
         evidence_id="media_1",
@@ -1586,11 +1583,16 @@ async def test_media_describer_never_switches_profile_by_kind() -> None:
         router=_Router(),
         config_reader=_Cfg(),
     )
-    assert await describer.describe_one(evidence) == "已有人工描述"
+    for item in (evidence, replace(evidence, kind="audio", media_ref="obj/voice.wav")):
+        with pytest.raises(MediaDescribeError) as exc:
+            await describer.describe_one(item)
+        assert exc.value.retriable is False
+        assert downloads == [] and seen == []
 
-    assert seen == ["perception.vision"], (
-        f"职责被按 kind 自动切换了：{seen}。视频必须由调用方显式指定职责。"
-    )
+    image = replace(evidence, kind="image", media_ref="obj/animation.gif")
+    assert await describer.describe_one(image) == "已有人工描述"
+    assert downloads == ["obj/animation.gif"]
+    assert seen == ["perception.vision"]
 
 
 # ---------------------------------------------------------------- 表达方式由她选
