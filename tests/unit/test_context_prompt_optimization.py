@@ -410,7 +410,7 @@ async def test_ph_c2_effective_living_state_replaces_affect_and_preserves_lane_a
     optimized = await inputs.compile()
     static, dynamic = _system_texts(optimized)
 
-    assert "此刻有点累" in dynamic and SELF_ACTIVITY in dynamic
+    assert "社交电量偏低（来源不明）" in dynamic and SELF_ACTIVITY in dynamic
     assert "认识这个人" in dynamic and RELATIONSHIP_BOUNDARY in dynamic
     assert SHARED_SYMBOL in dynamic and "第一次一起看展" in dynamic
     assert any(

@@ -234,7 +234,7 @@ async def get_state(auth: CurrentAuth, session: DbSession, settings: SettingsDep
     if await has_open_purge(session, subject_id=auth.user.subject_id):
         return None
     store = LivingStateStore(settings.data_dir / LIVING_STATE_FILENAME)
-    return store.get(settings.actor_id) or LivingPersonaState(actor_id=settings.actor_id)
+    return store.get(settings.actor_id) or LivingPersonaState.initial(settings.actor_id)
 
 
 @router.patch("/living/state", response_model=LivingPersonaState)
@@ -245,6 +245,10 @@ async def patch_state(
     if await has_open_purge(session, subject_id=auth.user.subject_id):
         raise LingError(ErrorCode.forbidden, "记忆清理期间无法调整角色状态", status_code=403)
     changes = body.model_dump(mode="json", exclude_none=True)
+    if body.mood_label is not None:
+        changes["mood_source"] = "owner"
+    if body.social_battery is not None:
+        changes["battery_source"] = "owner"
     if body.current_obsessions is not None:
         changes["current_obsessions"] = [CurrentObsession(**item) for item in changes["current_obsessions"]]
     store = LivingStateStore(settings.data_dir / LIVING_STATE_FILENAME)

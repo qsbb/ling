@@ -107,8 +107,8 @@ def test_ls_c5_battery_hint_and_obsession_expiry_survive_round_trip(tmp_path):
     for state in (restored, high):
         assert "胶片摄影" in render_living_state_hint(state, now=NOW)
         assert "过期沉迷" not in render_living_state_hint(state, now=NOW)
-    assert "简短随性" in render_living_state_hint(restored, now=NOW)
-    assert "简短随性" not in render_living_state_hint(high, now=NOW)
+    assert "社交电量偏低（来源不明）" in render_living_state_hint(restored, now=NOW)
+    assert "社交电量偏低（来源不明）" not in render_living_state_hint(high, now=NOW)
     assert render_living_state_hint(LivingPersonaState("actor", social_battery=0.35), now=NOW) == ""
 
     daytime = compute_social_battery(local_hour=12, recent_turns_1h=0)

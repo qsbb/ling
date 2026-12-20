@@ -3647,12 +3647,16 @@ export interface CurrentObsessionRecord {
   enthusiasm: number;
 }
 
+export type LivingValueSource = 'unknown' | 'default' | 'estimated' | 'owner' | 'self_assessment';
+
 export interface LivingStateResponse {
   actor_id: string;
   valence: number;
   arousal: number;
   mood_label: string;
+  mood_source?: LivingValueSource;
   social_battery: number;
+  battery_source?: Exclude<LivingValueSource, 'self_assessment'>;
   current_obsessions: CurrentObsessionRecord[];
   soft_catchphrases: string[];
   updated_at: string;

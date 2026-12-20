@@ -2,7 +2,7 @@ import { useCallback, useEffect, useState, type ReactElement } from 'react';
 import { api } from '../../api';
 import { copyPlainText } from '../../clipboard';
 import { formatSessionTime } from '../../format';
-import { draftStatus } from '../../living-evidence';
+import { draftStatus, sourceLabel } from '../../living-evidence';
 import type {
   LivingStateResponse,
   SelfCanonRecord,
@@ -455,11 +455,11 @@ export function ChatInspectorDrawer({
                   <div className="chat-inspector__pov-block">
                     <div className="chat-inspector__chips">
                       <span className="chat-inspector__pill">
-                        {povState.mood_label || '平静'}
+                        心情（{sourceLabel(povState.mood_source)}） {povState.mood_label || '—'}
                       </span>
                       {batteryPercent !== null ? (
                         <span className="chat-inspector__pill">
-                          社交电量 {batteryPercent}%
+                          社交电量（{sourceLabel(povState.battery_source)}） {batteryPercent}%
                         </span>
                       ) : null}
                     </div>
@@ -467,7 +467,7 @@ export function ChatInspectorDrawer({
                       <div
                         className="chat-inspector__battery"
                         role="progressbar"
-                        aria-label="社交电量"
+                        aria-label={`社交电量（${sourceLabel(povState.battery_source)}）`}
                         aria-valuenow={batteryPercent}
                         aria-valuemin={0}
                         aria-valuemax={100}

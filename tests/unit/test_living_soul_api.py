@@ -233,7 +233,7 @@ def prompt(compiled):
 
 @pytest.mark.asyncio
 async def test_context_real_compile_wires_all_four_sources_and_respects_hard_gates(compile_context, stores, tmp_path):
-    markers = ("私聊线头", "水彩练习", "私聊暗梗", "私聊里程碑", "简短随性", "还顺利吗？")
+    markers = ("私聊线头", "水彩练习", "私聊暗梗", "私聊里程碑", "社交电量偏低（来源不明）", "还顺利吗？")
     absent = await compile_context(data_dir=tmp_path / "empty")
     for kwargs in ({"purging": True}, {"sealed": True}, {"purge_error": True}):
         gated = await compile_context(**kwargs)
@@ -269,7 +269,7 @@ async def test_context_group_source_is_checked_before_ranking_and_draft_stays_pr
 async def test_context_continues_when_an_optional_store_is_corrupt(compile_context, stores):
     stores.strata.path.write_text("{bad json", encoding="utf-8")
     context = prompt(await compile_context())
-    assert "hi" in context and "私聊线头" in context and "简短随性" in context and "还顺利吗？" in context
+    assert "hi" in context and "私聊线头" in context and "社交电量偏低（来源不明）" in context and "还顺利吗？" in context
 
 
 def test_self_canon_read_is_authenticated_scoped_and_fail_closed(api, tmp_path):

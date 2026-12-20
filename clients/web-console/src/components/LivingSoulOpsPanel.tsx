@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { ApiError, api } from '../api';
 import { explainError, type ExplainedError } from '../errors';
-import { draftStatus } from '../living-evidence';
+import { draftStatus, sourceLabel } from '../living-evidence';
 import type {
   LivingStateResponse,
   LivingStrataResponse,
@@ -116,9 +116,9 @@ export function LivingSoulOpsPanel(): React.ReactElement {
             <div className="mem-debug__metric-group">
               <div className="mem-debug__metric-title">情绪与电量</div>
               <div className="mem-debug__metric-row">
-                <span>情绪 <strong>{state.mood_label}</strong></span>
+                <span>心情（{sourceLabel(state.mood_source)}） <strong>{state.mood_label || '—'}</strong></span>
                 <span>效价 <strong>{state.valence.toFixed(2)}</strong></span>
-                <span>社交电量 <strong>{Math.round(state.social_battery * 100)}%</strong></span>
+                <span>社交电量（{sourceLabel(state.battery_source)}） <strong>{Math.round(state.social_battery * 100)}%</strong></span>
               </div>
             </div>
             <div className="mem-debug__metric-group">

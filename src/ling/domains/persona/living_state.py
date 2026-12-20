@@ -8,7 +8,7 @@ from collections.abc import Mapping
 from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 
 from pydantic import Field
 
@@ -46,6 +46,14 @@ class CurrentObsession:
     enthusiasm: float
 
 
+BatterySource = Literal["estimated", "owner", "unknown", "default"]
+MoodSource = Literal[BatterySource, "self_assessment"]
+_SOURCE_LABELS = {
+    "estimated": "程序估算", "owner": "所有者设置", "unknown": "来源不明",
+    "default": "默认值", "self_assessment": "角色自评",
+}
+
+
 @dataclass
 class LivingPersonaState:
     actor_id: str
@@ -63,6 +71,20 @@ class LivingPersonaState:
     subject_moods: Annotated[dict[str, dict[str, float | str]], Field(exclude=True)] = field(
         default_factory=dict,
     )
+    # An old file can contain either manual or calculated values. Do not guess.
+    mood_source: MoodSource = "unknown"
+    battery_source: BatterySource = "unknown"
+
+    @classmethod
+    def initial(cls, actor_id: str) -> LivingPersonaState:
+        return cls(actor_id=actor_id, mood_source="default", battery_source="default")
+
+    def observation(self) -> str:
+        """Shared by both planners. Only actor-wide values enter this projection."""
+        mood = self.mood_label.strip()[:40]
+        parts = [f"心情（{_SOURCE_LABELS[self.mood_source]}）为{mood}"] if mood else []
+        parts.append(f"社交电量（{_SOURCE_LABELS[self.battery_source]}）为 {self.social_battery:.2f}/1")
+        return "，".join(parts) + "。"
 
 
 @dataclass(frozen=True)
@@ -140,8 +162,12 @@ class LivingStateStore:
 
     def update(self, actor_id: str, **changes) -> LivingPersonaState:
         with lock_json(self.path):
-            state = self._load(actor_id) or LivingPersonaState(actor_id=actor_id)
+            state = self._load(actor_id) or LivingPersonaState.initial(actor_id)
             if changes:
+                if "mood_label" in changes:
+                    changes.setdefault("mood_source", "unknown")
+                if "social_battery" in changes:
+                    changes.setdefault("battery_source", "unknown")
                 state = replace(state, **changes, updated_at=_timestamp())
                 atomic_write_json(self.path, asdict(state))
             return state
@@ -228,6 +254,7 @@ def apply_subject_mood_inertia(
         "valence": next_valence,
         "arousal": next_arousal,
         "mood_label": resolved_label,
+        "mood_source": "self_assessment" if explicit_label else "estimated",
         "updated_at": now_iso,
     }
     if len(next_moods) > MAX_SUBJECT_MOODS:
@@ -297,7 +324,7 @@ def render_living_state_hint(state: LivingPersonaState, *, now: datetime | None 
     current = as_utc(now or datetime.now(UTC))
     lines = []
     if state.social_battery < 0.35:
-        lines.append("此刻有点累，说话可以更简短随性。")
+        lines.append(f"社交电量偏低（{_SOURCE_LABELS[state.battery_source]}）。")
     active = [
         item for item in state.current_obsessions
         if as_utc(item.started_at) <= current < as_utc(item.expires_at) and item.topic.strip()

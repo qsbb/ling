@@ -593,9 +593,9 @@ async def _legacy_planning_situation(
     try:
         state = LivingStateStore(settings.data_dir / LIVING_STATE_FILENAME).get(actor)
         if state:
-            info["上次自评"] = [state.mood_label[:20], round(state.social_battery, 2)]
+            info["角色状态"] = state.observation()
     except (OSError, ValueError, TypeError, KeyError, AttributeError):
-        pass  # An unavailable optional self-assessment is not evidence of calm.
+        pass  # An unavailable state projection is not evidence of calm.
     if refining:
         persona = await active_persona_view(db)
         if persona:
@@ -606,7 +606,7 @@ async def _legacy_planning_situation(
     goals = await GoalsService(db, actor_id=actor).list_goals(state="active")
     if goals:
         info["自己正在考虑的目标"] = [[g.title[:40], (g.note or "")[:40]] for g in goals[:3]]
-    private = bool(goals or "上次自评" in info or "未来意向" in info or "情绪" in info)
+    private = bool(goals or "角色状态" in info or "未来意向" in info or "情绪" in info)
     return info, private
 
 

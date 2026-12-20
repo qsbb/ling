@@ -303,7 +303,7 @@ async def run_post_turn_metabolism(
         state_store = LivingStateStore(base_dir / LIVING_STATE_FILENAME)
         existing = state_store.get(actor_id)
         if existing is None:
-            base_state = LivingPersonaState(actor_id=actor_id, updated_at=current.isoformat())
+            base_state = LivingPersonaState.initial(actor_id)
             elapsed_hours = 0.0
         else:
             base_state = existing
@@ -348,7 +348,12 @@ async def run_post_turn_metabolism(
         next_state = replace(
             next_state,
             social_battery=battery,
+            battery_source="estimated",
             mood_label=global_label,
+            mood_source=(
+                ("self_assessment" if mood_label_override else "estimated")
+                if affect_global else base_state.mood_source
+            ),
             updated_at=current.isoformat(),
         )
         state_store.save(next_state)

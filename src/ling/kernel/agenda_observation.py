@@ -93,19 +93,18 @@ def _sources(db: AsyncSession, settings: Settings | None) -> dict[str, Observati
         rows = await db.scalars(query.execution_options(populate_existing=True))
         return [fact for row in rows if (fact := affect_projection(row, at, legacy=legacy))]
 
-    async def self_assessment(q: ObserveRequest) -> Iterable[OfferedFact]:
+    async def living_state(q: ObserveRequest) -> Iterable[OfferedFact]:
         if settings is None:
             return []
         state = LivingStateStore(settings.data_dir / LIVING_STATE_FILENAME).get(q.actor_id)
         if not state:
             return []
-        # The domain provides only this explicit projection. No private notes or file content.
-        mood = _clip(state.mood_label, 40)
-        if not mood:
-            return []
+        # Keep the stored source and key stable for revalidation. Include provenance
+        # in the revision so even a manual confirmation of an equal value is visible.
         return [OfferedFact(
-            "last_self_assessment", q.actor_id, "上次自评", f"{mood}:{state.social_battery:.2f}",
-            text=f"上次自评心情为{mood}，自评社交电量 {state.social_battery:.2f}/1。",
+            "last_self_assessment", q.actor_id, "角色状态",
+            f"{state.mood_source}:{state.mood_label[:40]}:{state.battery_source}:{state.social_battery:.2f}",
+            text=state.observation(),
         )]
 
     async def goals(q: ObserveRequest, keys: frozenset[str] | None = None) -> Iterable[OfferedFact]:
@@ -222,7 +221,7 @@ def _sources(db: AsyncSession, settings: Settings | None) -> dict[str, Observati
         "action_receipt": guarded_source(db, "action_receipt", "联系执行记录", action_records, resolve=action_records),
         "presence": guarded_source(db, "presence", "模拟身体", body, change_tracked=False),
         "affect": guarded_source(db, "affect", "角色感受", affect, resolve=affect),
-        "self_assessment": guarded_source(db, "self_assessment", "上次自评", self_assessment),
+        "self_assessment": guarded_source(db, "self_assessment", "角色状态", living_state),
         "goals": guarded_source(db, "goals", "当前目标", goals, resolve=goals),
         "actual": guarded_source(
             db, "actual", "实际活动和源证据", actual, resolve=actual, audiences=frozenset({"actor", "recipient"}),
