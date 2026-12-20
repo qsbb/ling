@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import math
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -74,6 +74,8 @@ class LivingPersonaState:
     # An old file can contain either manual or calculated values. Do not guess.
     mood_source: MoodSource = "unknown"
     battery_source: BatterySource = "unknown"
+    # Receipts stay with the increment until the outbox confirms it. Never expose them to a caller.
+    effect_keys: Annotated[list[str], Field(exclude=True)] = field(default_factory=list, repr=False, compare=False)
 
     @classmethod
     def initial(cls, actor_id: str) -> LivingPersonaState:
@@ -159,6 +161,20 @@ class LivingStateStore:
     def save(self, state: LivingPersonaState) -> None:
         with lock_json(self.path):
             atomic_write_json(self.path, asdict(state))
+
+    def apply_effect(
+        self, actor_id: str, *, change: Callable[[LivingPersonaState | None], LivingPersonaState],
+        claim: Callable[[list[str]], list[str] | None],
+    ) -> bool:
+        """Replace the value and its receipt together, under the same lock as owner edits."""
+        with lock_json(self.path):
+            state = self._load(actor_id)
+            keys = claim(state.effect_keys if state else [])
+            if keys is None:
+                return False
+            updated = replace(change(state), effect_keys=keys)
+            atomic_write_json(self.path, asdict(updated))
+            return True
 
     def update(self, actor_id: str, **changes) -> LivingPersonaState:
         with lock_json(self.path):

@@ -110,6 +110,28 @@ class StrataStore:
     def upsert_milestone(self, milestone: RelationshipMilestone) -> None:
         self._upsert("milestones", "milestone_id", asdict(milestone))
 
+    def count_hits(
+        self, subject_id: str, *, matches: Callable[[SharedSymbol], bool],
+        claim: Callable[[list[str]], list[str] | None],
+    ) -> int:
+        """Apply all matching increments and the receipt in one file replacement."""
+        if not self.path.exists():
+            return 0
+        with lock_json(self.path):
+            payload = self._load()
+            keys = claim(payload.get("effect_keys", []))
+            if keys is None:
+                return 0
+            hits = 0
+            for record in payload["symbols"]:
+                if record["subject_id"] == subject_id and matches(SharedSymbol(**record)):
+                    record["hit_count"] += 1
+                    hits += 1
+            if hits:
+                payload["effect_keys"] = keys
+                atomic_write_json(self.path, payload)
+            return hits
+
     def claim_symbols(self, symbols: list[SharedSymbol], *, now: datetime) -> list[SharedSymbol]:
         """在锁内核实选择结果仍有效，避免并发轮次重复使用同一暗梗。"""
         if not symbols:

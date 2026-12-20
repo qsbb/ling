@@ -18,6 +18,7 @@ import re
 from collections.abc import Sequence
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
+from hashlib import sha256
 from pathlib import Path
 from typing import Literal
 from uuid import uuid4
@@ -78,6 +79,7 @@ async def mentioned_memories(
     recalled: Sequence[str], feedback: str,
 ) -> tuple[str, ...]:
     """Only update an unambiguous reference in the preceding delivered reply."""
+    from ling.domains.conversation.service import delivered_reply
     from ling.domains.memory.service import active_source
     from ling.infra.memory_privacy import active_message
     from ling.infra.models import MemoryRow, Message
@@ -86,7 +88,7 @@ async def mentioned_memories(
         return ()
     reply = await session.scalar(select(Message.text).where(
         Message.turn_id == turn_id, Message.window_id == window_id,
-        Message.role == "actor", active_message(),
+        Message.role == "actor", active_message(), delivered_reply(),
     ).order_by(Message.sequence.desc()).limit(1))
     if not reply:
         return ()
@@ -122,7 +124,7 @@ def read_mention_policies(path: Path) -> dict[str, dict[str, MentionPolicy]]:
 
 
 def _update_mentioned_memories(
-    path: Path, subject_id: str, recalled_keys: Sequence[str], user_text: str,
+    path: Path, subject_id: str, recalled_keys: Sequence[str], user_text: str, effect: LivingEffect | None = None,
 ) -> None:
     explicit_refusal = _DO_NOT_MENTION.search(user_text)
     reaction = "别提这个" if explicit_refusal else user_text
@@ -130,6 +132,11 @@ def _update_mentioned_memories(
         return
     with lock_json(path):
         policies = read_mention_policies(path)
+        receipts = json.loads(path.read_text(encoding="utf-8")).get("effect_keys", []) if path.exists() else []
+        if effect:
+            receipts = effect.claim(receipts)
+            if receipts is None:
+                return
         subject = policies.setdefault(subject_id, {})
         changed = False
         for key in dict.fromkeys(recalled_keys):
@@ -141,7 +148,7 @@ def _update_mentioned_memories(
                 subject[key] = updated
                 changed = True
         if changed:
-            atomic_write_json(path, policies)
+            atomic_write_json(path, {**policies, **({"effect_keys": receipts} if receipts else {})})
 
 # 兼容别名：设计文档中的 plan_auto_heal 对应 self_healing.detect_conflict_resolution。
 plan_auto_heal = detect_conflict_resolution
@@ -325,6 +332,63 @@ async def battery_context(
     return BatteryContext(hour, recent or 0, activity)
 
 
+@dataclass(frozen=True)
+class LivingEffect:
+    """A single retained user message, or the latest confirmed prefix of one reply."""
+
+    key: str
+    acknowledged: frozenset[str]
+    message_id: str
+    incoming: bool
+    prior_chars: int = 0
+    group_sources: frozenset[str] = frozenset()
+
+    def claim(self, keys: list[str]) -> list[str] | None:
+        if self.key in keys:
+            return None
+        pending = [key for key in keys if key not in self.acknowledged]
+        # Back off instead of losing an unacknowledged increment.
+        if len(pending) >= 256:
+            raise RuntimeError("unsettled living effects")
+        return [*pending, self.key]
+
+    def visible(self, visibility: str, sources: list[str], *, is_group: bool) -> bool:
+        if not is_group:
+            return visibility == "subject_private"
+        return visibility == "group_scope" and bool(sources) and all(
+            ref.removeprefix("message:") in self.group_sources for ref in sources
+        )
+
+
+async def heal_conflicts(
+    session: AsyncSession | None, *, subject_id: str, user_text: str,
+    turn_id: str | None, purge_open: bool, result: PostTurnMetabolismResult | None = None,
+) -> None:
+    """Keep the database repair inside the original transaction."""
+    result = result or PostTurnMetabolismResult()
+    if not purge_open and session is not None and subject_id and user_text.strip():
+        try:
+            async with session.begin_nested():
+                active_conflicts = await scan_subject_conflicts(session, subject_id=subject_id)
+                if active_conflicts:
+                    actions = plan_auto_heal(
+                        user_text,
+                        active_conflicts,
+                        evidence_turn_id=turn_id,
+                    )
+                    if actions:
+                        healed = await apply_auto_heal(
+                            session,
+                            subject_id=subject_id,
+                            actions=actions,
+                        )
+                        result.auto_healed = int(healed)
+        except Exception as exc:  # noqa: BLE001 - 单步隔离，绝不阻断主回复
+            msg = f"auto_heal:{type(exc).__name__}"
+            result.errors.append(msg)
+            logger.debug("对话后静默记忆自愈失败 subject=%s err=%s", subject_id, msg)
+
+
 async def run_post_turn_metabolism(
     *,
     session: AsyncSession | None,
@@ -343,6 +407,7 @@ async def run_post_turn_metabolism(
     self_assessment: SelfMoodAssessment | None = None,
     allow_subjective_writes: bool = True,
     recalled_keys: Sequence[str] = (),
+    effect: LivingEffect | None = None,
 ) -> PostTurnMetabolismResult:
     """执行对话后自主代谢，单步隔离异常。"""
     result = PostTurnMetabolismResult()
@@ -364,10 +429,8 @@ async def run_post_turn_metabolism(
         except Exception as exc:
             logger.debug("社交电量估算背景不可用 type=%s", type(exc).__name__)
 
-    # 步骤 1：情绪惯性与社交电量
-    try:
-        state_store = LivingStateStore(base_dir / LIVING_STATE_FILENAME)
-        existing = state_store.get(actor_id)
+    # Estimate the incoming stimulus once. Only a confirmed response costs a turn.
+    def changed(existing: LivingPersonaState | None) -> LivingPersonaState:
         if existing is None:
             base_state = LivingPersonaState.initial(actor_id)
             elapsed_hours = 0.0
@@ -378,6 +441,17 @@ async def run_post_turn_metabolism(
             except (TypeError, ValueError):
                 elapsed_hours = 0.0
 
+        if effect is not None and not effect.incoming:
+            return replace(
+                base_state,
+                social_battery=update_social_battery(
+                    base_state.social_battery, elapsed_hours=elapsed_hours,
+                    turns_in_burst=already_charged + 1, already_charged=already_charged,
+                    local_hour=local_hour if local_hour is not None else current.hour,
+                    current_activity=current_activity,
+                ),
+                battery_source="estimated", updated_at=current.isoformat(),
+            )
         if self_assessment is not None:
             delta_valence = self_assessment.valence_delta
             delta_arousal = self_assessment.arousal_delta
@@ -402,7 +476,7 @@ async def run_post_turn_metabolism(
         battery = update_social_battery(
             base_state.social_battery,
             elapsed_hours=elapsed_hours,
-            turns_in_burst=1 if recent_turns_1h is None else recent_turns_1h,
+            turns_in_burst=0 if effect else (1 if recent_turns_1h is None else recent_turns_1h),
             already_charged=already_charged,
             local_hour=hour,
             current_activity=current_activity,
@@ -423,35 +497,25 @@ async def run_post_turn_metabolism(
             ),
             updated_at=current.isoformat(),
         )
-        state_store.save(next_state)
-        result.state_updated = True
+        return next_state
+
+    try:
+        state_store = LivingStateStore(base_dir / LIVING_STATE_FILENAME)
+        if effect is None:
+            state_store.save(changed(state_store.get(actor_id)))
+            result.state_updated = True
+        elif not effect.prior_chars:
+            result.state_updated = state_store.apply_effect(actor_id, change=changed, claim=effect.claim)
     except Exception as exc:  # noqa: BLE001 - 单步隔离，绝不阻断主回复
         msg = f"living_state:{type(exc).__name__}"
         result.errors.append(msg)
         logger.debug("对话后情绪惯性更新失败 actor=%s err=%s", actor_id, msg)
 
-    # 步骤 2：静默记忆自愈（purge_open=True 严禁写入）
-    if not purge_open and session is not None and subject_id and user_text.strip():
-        try:
-            async with session.begin_nested():
-                active_conflicts = await scan_subject_conflicts(session, subject_id=subject_id)
-                if active_conflicts:
-                    actions = plan_auto_heal(
-                        user_text,
-                        active_conflicts,
-                        evidence_turn_id=turn_id,
-                    )
-                    if actions:
-                        healed = await apply_auto_heal(
-                            session,
-                            subject_id=subject_id,
-                            actions=actions,
-                        )
-                        result.auto_healed = int(healed)
-        except Exception as exc:  # noqa: BLE001 - 单步隔离，绝不阻断主回复
-            msg = f"auto_heal:{type(exc).__name__}"
-            result.errors.append(msg)
-            logger.debug("对话后静默记忆自愈失败 subject=%s err=%s", subject_id, msg)
+    if effect is None:
+        await heal_conflicts(
+            session, subject_id=subject_id, user_text=user_text, turn_id=turn_id,
+            purge_open=purge_open, result=result,
+        )
 
     # 步骤 3：未竟牵挂自动提取与闭合（purge_open=True 严禁写入）
     if not purge_open and subject_id and user_text.strip():
@@ -464,6 +528,7 @@ async def run_post_turn_metabolism(
                 if loop.owner == "user"
                 and loop.subject_id == subject_id
                 and loop.state in {"open", "mentioned"}
+                and (not effect or effect.visible(loop.visibility, loop.source_event_ids, is_group=is_group))
             ]
 
             # 3a. 自动闭合已有活跃线头
@@ -499,8 +564,12 @@ async def run_post_turn_metabolism(
                 if not title or title in seen_candidate_titles:
                     continue
                 seen_candidate_titles.add(title)
+                identifier = (
+                    sha256(f"{effect.key}:{title}".encode()).hexdigest()[:24] if effect else uuid4().hex[:12]
+                )
                 new_loop = OpenLoop(
-                    loop_id=f"loop_{uuid4().hex[:12]}",
+                    loop_id=f"loop_{identifier}",
+                    source_event_ids=[f"message:{effect.message_id}"] if effect else [],
                     owner="user",
                     subject_id=subject_id,
                     visibility=visibility,
@@ -526,7 +595,18 @@ async def run_post_turn_metabolism(
     if not purge_open and subject_id and (has_text or has_rel_signal):
         try:
             strata_store = StrataStore(base_dir / STRATA_FILENAME)
-            if has_text:
+            if effect and has_text:
+                text = user_text if effect.incoming else reply_text
+                previous = text[:effect.prior_chars]
+                result.symbols_bumped = strata_store.count_hits(
+                    subject_id, claim=effect.claim,
+                    matches=lambda symbol: (
+                        effect.visible(symbol.visibility, symbol.source_event_ids, is_group=is_group)
+                        and bool(symbol.phrase.strip())
+                        and symbol.phrase.strip() in text and symbol.phrase.strip() not in previous
+                    ),
+                )
+            elif has_text:
                 combined_text = f"{user_text}\n{reply_text}"
                 for symbol in strata_store.list_symbols(subject_id):
                     if is_group and symbol.visibility == "subject_private":
@@ -563,7 +643,9 @@ async def run_post_turn_metabolism(
 
     if not purge_open and subject_id and recalled_keys:
         try:
-            _update_mentioned_memories(base_dir / MENTION_POLICIES_FILENAME, subject_id, recalled_keys, user_text)
+            _update_mentioned_memories(
+                base_dir / MENTION_POLICIES_FILENAME, subject_id, recalled_keys, user_text, effect,
+            )
         except Exception as exc:  # noqa: BLE001 - 单步隔离，绝不阻断主回复
             result.errors.append(f"mention_policy:{type(exc).__name__}")
             logger.debug("对话后记忆提及策略更新失败 type=%s", type(exc).__name__)

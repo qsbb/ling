@@ -547,6 +547,14 @@ async def handle_exchange_reflection(payload: dict) -> None:
         await exchange_reflection.run(get_settings(), _MEMORY_ROUTER, payload, _connector_for_window, lease)
 
 
+@handler("living.project")
+async def handle_living_effects(payload: dict) -> None:
+    from ling.kernel.living_effects import project_effects
+
+    if not payload.get("purged"):
+        await project_effects(payload["effect_id"], data_dir=get_settings().data_dir, claimed=True)
+
+
 @handler("memory.gist.refresh")
 async def handle_memory_gist(payload: dict) -> None:
     from ling.kernel.gist_refresh import run
@@ -8528,6 +8536,7 @@ MEDIA_EXCLUDED_FROM_MAIN_WORKER = frozenset(MEDIA_CONSUMER_TOPICS)
 # `schedule.*` / `dream.*` / `sleep.*` 由 `life.schedule` 在到期边界投递，
 # 真正的模型调用发生在这些 handler 里（认领事务之外，见 outbox 小节）。
 OUTBOX_TOPICS: frozenset[str] = frozenset({
+    "living.project",
     "qq.action.reserved",
     "qq.action.observed",
     "qq.action.check_claim",
