@@ -34,8 +34,12 @@ from ling.kernel.onebot_deferred import current_onebot_target
 
 def _personal_contact(item: IntentRow | IntentView) -> bool:
     # 用户约定的完成通知走 notice 自己的约定，活动中临时想起的联系走个人授权。
-    return item.source_kind == "message" or (
-        item.source_kind == "activity" and (item.source_ref or "").startswith("activity:")
+    # 自主活动选中的链接也要检查个人主动联系许可。用户手选的 share_msg 另有逐次授权。
+    ref = item.source_ref or ""
+    return (
+        item.source_kind == "message"
+        or (item.source_kind == "activity" and ref.startswith("activity:"))
+        or (item.source_kind == "event" and ref.startswith("share_act:"))
     )
 
 
