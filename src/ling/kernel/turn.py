@@ -130,6 +130,7 @@ from ling.infra.db import independent_session_scope, session_scope
 from ling.infra.models import (
     ActorEvent,
     ActorState,
+    ExternalPluginRow,
     Message,
     OutboxEvent,
     PromptSnapshot,
@@ -162,7 +163,12 @@ from ling.kernel.self_recall import choose_recall, execute_recall, rejected
 from ling.kernel.stream_log import StreamLog
 from ling.kernel.tool_scope import external_allowed
 from ling.kernel.tool_view import EMERGENCY_STOP_FILENAME, EmergencyStopRegistry, compile_tool_view
-from ling.kernel.turn_settlement import StagedReply, TurnSettlement, TurnStreamEvent
+from ling.kernel.turn_settlement import (
+    StagedReply,
+    TurnSettlement,
+    TurnSourceChanged,
+    TurnStreamEvent,
+)
 from ling.kernel.visibility import is_group_visibility
 from ling.logging_setup import emit_event
 from ling.models.call_evidence import track_calls
@@ -1301,6 +1307,7 @@ class TurnCoordinator:
                 source_generation = await session.scalar(
                     select(Subject.forget_generation).where(Subject.id == subject_id)
                 )
+                settlement.remember_input(window, subject_id, source_generation)
                 if self._stream_log is None:
                     await settlement.remember_private_scope(
                         session, window, actor_id=self._actor_id, subject_id=subject_id,
@@ -1449,6 +1456,10 @@ class TurnCoordinator:
                     recall_connector=recall_connector,
                 )
                 compile_ms = (time.monotonic() - compile_started) * 1000
+                # Context reads and recall bookkeeping are complete. The request
+                # and the window used to prepare it must not track later ORM reads.
+                await session.commit()
+                session.expunge_all()
                 messages = list(compiled.messages)
                 # 上下文里每条入站消息都带了 `[msg_id:…]`（见
                 # `ContextCompiler`）。这里取出"她这轮真的看见过哪些 id"，
@@ -1606,6 +1617,9 @@ class TurnCoordinator:
                         )
                         return
                     ext_pid, ext_cmd, ext_text = ext_command
+                    if session.in_transaction():
+                        # A retry has read the prior reservation.
+                        await session.commit()
                     try:
                         async with session_scope() as ext_session:
                             ext_service = ExternalPluginService(ext_session)
@@ -1614,6 +1628,7 @@ class TurnCoordinator:
                                 raise PluginServiceError("插件未启用")
                             if find_command(ext_row, ext_cmd) is None:
                                 raise PluginServiceError("插件没有这个命令")
+                            await ext_session.commit()
                             # The command may outlive a rolled-back reply. Commit the reservation
                             # separately so neither a stop nor a retry can send it twice.
                             async with independent_session_scope() as reservation:
@@ -1622,18 +1637,23 @@ class TurnCoordinator:
                                 )
                             async with independent_session_scope() as dispatch:
                                 await ConversationService(dispatch).begin_command(settlement.target, command_id)
+                                await settlement.check_attempt(dispatch, lock=True)
                                 permitted = await external_allowed(
-                                    ext_session, actor=self._actor_id, window_id=window_id, subject=subject_id,
+                                    dispatch, actor=self._actor_id, window_id=window_id, subject=subject_id,
                                     revision=window.external_tools_revision,
                                     privacy_revision=audience.revision if audience else None,
                                 )
-                                identity = ext_row.endpoint, ext_row.created_at
-                                await ext_session.refresh(ext_row)
+                                current_plugin = await dispatch.get(
+                                    ExternalPluginRow, ext_pid, with_for_update={"read": True},
+                                )
                                 if token.stopped:
                                     raise asyncio.CancelledError
                                 if (not permitted or self._emergency_stops.permit(window_id) != command_permit
-                                        or identity != (ext_row.endpoint, ext_row.created_at)
-                                        or find_command(ext_row, ext_cmd) is None):
+                                        or current_plugin is None or not current_plugin.enabled
+                                        or current_plugin.endpoint != ext_row.endpoint
+                                        or current_plugin.created_at != ext_row.created_at
+                                        or current_plugin.updated_at != ext_row.updated_at
+                                        or find_command(current_plugin, ext_cmd) is None):
                                     raise PluginServiceError("当前会话已暂停使用外部工具")
                             if token.stopped or self._emergency_stops.permit(window_id) != command_permit:
                                 raise asyncio.CancelledError
@@ -1951,6 +1971,9 @@ class TurnCoordinator:
                     memory_sources=compiled.memory_sources,
                     context_sources=compiled.context_sources,
                 )
+                if session.in_transaction():
+                    # The optional group viewport has now been materialized.
+                    await session.commit()
                 tool_ledger.turn_id = turn_id
                 if "work_manage" in tool_ledger.turn_tool_ids:
                     tool_ledger.work_view = work_view
@@ -2111,6 +2134,9 @@ class TurnCoordinator:
                         compiled.meta["system_message_count"] = insert_at+1
                     stream_state.candidate = Candidate(menu)
 
+                if session.in_transaction():
+                    # Only the action menu and contact candidates have been read.
+                    await session.commit()
                 if not tool_ledger.explicit_guidance:
                     await self._capture_prompt_snapshot(
                         window_id=window_id,
@@ -2337,15 +2363,16 @@ class TurnCoordinator:
                         voice_probe_done = True
                     # 这里**不**累积 `delivered`：累积点是 `_visible`（它无条件
                     # 收原文）。原来这两处都记一次，正文会被重复叠加一倍。
-                    self._cancels.set_partial(
-                        turn_id,
-                        ""
-                        if voice_state or voice_probe_selected or voice_probe_text or guarded_stream
-                        else strip_all_markers(strip_context_bracket_tags(
-                            stream_safe_voice_and_silence(delivered)[0]
-                        )),
-                        attempt=attempt,
-                    )
+                    if channel != "web":
+                        self._cancels.set_partial(
+                            turn_id,
+                            ""
+                            if voice_state or voice_probe_selected or voice_probe_text or guarded_stream
+                            else strip_all_markers(strip_context_bracket_tags(
+                                stream_safe_voice_and_silence(delivered)[0]
+                            )),
+                            attempt=attempt,
+                        )
 
                     # 没有发言权就不对外输出（注意：原先照样推 delta，
                     # 等于"排队"是假的）。文字仍累积在缓冲，取得占用后
@@ -2361,6 +2388,9 @@ class TurnCoordinator:
                             held_by_me = True
                             floor.held = True
                         elif await wait_for_floor():
+                            if channel == "web":
+                                async with session_scope() as current:
+                                    await settlement.check_attempt(current)
                             held_by_me = True
                             floor.held = True
                             await queue.put(
@@ -2408,8 +2438,10 @@ class TurnCoordinator:
                     await batches.push(visible)
                     return visible
 
+                web_partial = ""
+
                 async def _emit_batch(visible: str) -> None:
-                    nonlocal first_delta_ms
+                    nonlocal first_delta_ms, web_partial
                     nonlocal held_by_me, floor_settled, lease_lost
                     if not held_by_me or token.stopped:
                         return
@@ -2461,6 +2493,14 @@ class TurnCoordinator:
                     # rechecking the lease. A stop can arrive during the lock wait.
                     if token.stopped:
                         return
+                    if visible and channel == "web":
+                        # Resume and the live stream must see the same authorized prefix.
+                        async with session_scope() as current:
+                            await settlement.check_attempt(current)
+                        if token.stopped:
+                            return
+                        web_partial += visible
+                        self._cancels.set_partial(turn_id, web_partial, attempt=attempt)
                     if self._stream_log is not None:
                         self._stream_log.append(turn_id=turn_id, attempt=attempt, text=visible)
                     if not visible:
@@ -2500,19 +2540,21 @@ class TurnCoordinator:
                         # Replace, never union: an abandoned model step is not the selected request.
                         settlement.draft = compiled.draft_in_request(request) if compiled is not None else None
 
-                    async def protect_recall(scope: _StreamPrivacyOptions) -> None:
-                        if not uses_projection(sources):
-                            return
-
-                        async def ensure_current() -> None:
-                            if not await _projection_allowed(
-                                session, sources=sources, subject_id=subject_id, window_id=window_id,
+                    async def ensure_current() -> None:
+                        async with session_scope() as current:
+                            await settlement.check_attempt(current)
+                            if uses_projection(sources) and not await _projection_allowed(
+                                current, sources=sources, subject_id=subject_id, window_id=window_id,
                                 group_history=group_history, config=config,
                             ):
                                 raise RequestWithdrawn
 
+                    async def protect_recall(scope: _StreamPrivacyOptions) -> None:
                         await ensure_current()
-                        scope["recheck_authorization"] = ensure_current
+                        if uses_projection(sources):
+                            scope["recheck_authorization"] = ensure_current
+
+                    tool_ledger.before_call = ensure_current
 
                     with collect_wire() as wire_rows:
                         purpose = "combined" if choose_in_reply else "group_reply" if is_group_window else "reply"
@@ -2999,6 +3041,8 @@ class TurnCoordinator:
             except (Exception, asyncio.CancelledError):
                 await settlement.recover(stopped=True)
             raise
+        except TurnSourceChanged:
+            await settlement.recover(stopped=True)
         except TurnAttemptChanged:
             await settlement.recover(stopped=token.stopped, changed=True)
         except Exception as exc:  # noqa: BLE001 - independently verify the outcome
@@ -4150,6 +4194,8 @@ class TurnCoordinator:
             if str(voice_window.channel or "") in {"web", ""} or row.speech_state != "ready":
                 await record_voice_reply(conversation.session, row)
             actor_message = conversation._to_view(row)
+        if state is TurnState.completed and recall_result is None:
+            await settlement.check_attempt(conversation.session, lock=True)
         await conversation.set_turn_state(
             turn_id,
             state,
@@ -5416,6 +5462,8 @@ class TurnCoordinator:
             if schema_problem:
                 _reject("invalid_arguments", schema_problem, outcome="failed")
                 continue
+            if ledger.before_call is not None:
+                await ledger.before_call()
             if ledger.explicit_tool_id or call.name in ledger.external_tool_ids:
                 try:
                     async with session_scope() as current:
@@ -6027,6 +6075,7 @@ class _ToolLedger:
     """
 
     turn_id: str = ""
+    before_call: Callable[[], Awaitable[None]] | None = None
     work_view: WorkView | None = None
     take_media: Callable[[], list[ChatMessageIn]] | None = None
     availability: ToolAvailability | None = None

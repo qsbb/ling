@@ -8,11 +8,15 @@ from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from dataclasses import dataclass, field
 
-from sqlalchemy import select, update
+from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ling.contracts.v1 import ErrorCode, Origin, TurnState
-from ling.domains.conversation.service import ConversationService, ReplyReceiptTarget
+from ling.domains.conversation.service import (
+    ConversationService,
+    ReplyReceiptTarget,
+    TurnAttemptChanged,
+)
 from ling.domains.proactive.unsent_drafts import DraftSelection
 from ling.infra import db
 from ling.infra.models import ActorEvent, Message, Subject, Turn, Window, utcnow
@@ -50,10 +54,10 @@ class TurnStreamEvent:
 
 
 @dataclass(frozen=True)
-class _PrivateScope:
+class _InputScope:
     actor_id: str
     subject_id: str
-    generation: int
+    generation: int | None
     audience: tuple[object, ...]
     sources: frozenset[str]
 
@@ -62,7 +66,12 @@ def _audience(window: Window) -> tuple[object, ...]:
     return (
         window.channel, window.visibility, window.subject_id, window.origin_status,
         window.origin_instance_id, window.connector_window_ref, window.platform_identity,
+        window.platform_account_ref, window.archived,
     )
+
+
+class TurnSourceChanged(RuntimeError):
+    """A proposal no longer belongs to the audience or inputs that produced it."""
 
 
 async def recheck_private_result(item: TurnStreamEvent) -> TurnStreamEvent | None:
@@ -79,7 +88,7 @@ async def recheck_private_result(item: TurnStreamEvent) -> TurnStreamEvent | Non
 
 
 def _local_check(
-    scope: _PrivateScope, target: ReplyReceiptTarget, event_id: str, candidate: TurnStreamEvent,
+    scope: _InputScope, target: ReplyReceiptTarget, event_id: str, candidate: TurnStreamEvent,
 ) -> _Recheck:
     # A local closure cannot be pickled into a job. Copies of the item share
     # the same claim and cannot release the candidate twice.
@@ -96,7 +105,7 @@ def _local_check(
 
 
 async def _verify_private(
-    scope: _PrivateScope, target: ReplyReceiptTarget, event_id: str, candidate: TurnStreamEvent,
+    scope: _InputScope, target: ReplyReceiptTarget, event_id: str, candidate: TurnStreamEvent,
     session: AsyncSession, item: TurnStreamEvent,
 ) -> TurnStreamEvent | None:
     if (item.data.get("turn_id") != target.turn_id or type(item.data.get("attempt")) is not int
@@ -178,7 +187,42 @@ class TurnSettlement:
     source_ids: tuple[str, ...] = field(default=(), init=False, repr=False)
     draft: DraftSelection | None = field(default=None, init=False, repr=False)
     after_commit: Callable[[], Awaitable[None]] | None = field(default=None, init=False, repr=False)
-    _private: _PrivateScope | None = field(default=None, init=False, repr=False)
+    _private: _InputScope | None = field(default=None, init=False, repr=False)
+    _inputs: _InputScope | None = field(default=None, init=False, repr=False)
+
+    def remember_input(self, window: Window, subject_id: str, generation: int | None) -> None:
+        self._inputs = _InputScope(
+            window.actor_id, subject_id, generation, _audience(window), frozenset(self.source_ids),
+        )
+
+    async def check_attempt(self, session: AsyncSession, *, lock: bool = False) -> None:
+        """One snapshot per outgoing batch. Only lock for dispatch or final settlement."""
+        scope, target = self._inputs, self.target
+        if scope is None:
+            return
+        generation = select(Subject.forget_generation).where(Subject.id == scope.subject_id)
+        inputs = select(Message.id).where(
+            Message.window_id == target.window_id, Message.id.in_(scope.sources), Message.role == "user",
+            Message.sender_subject_id == scope.subject_id, Message.retracted_at.is_(None),
+            Message.recalled_at.is_(None), Message.memory_hidden_at.is_(None),
+        )
+        if lock:
+            generation = generation.with_for_update()
+            inputs = inputs.with_for_update()
+        # Count the selected (and, on commit, locked) originals, never unrelated history.
+        count = select(func.count()).select_from(inputs.subquery()).scalar_subquery()
+        query = select(Turn.state, Window, generation.scalar_subquery(), count).join_from(
+            Turn, Window, Window.id == Turn.window_id,
+        ).where(
+            Turn.id == target.turn_id, Turn.window_id == target.window_id, Turn.attempt == target.attempt,
+        ).execution_options(populate_existing=True)
+        row = (await session.execute(query.with_for_update() if lock else query)).one_or_none()
+        if row is None or row[0] != TurnState.streaming.value:
+            raise TurnAttemptChanged(target.turn_id)
+        _, window, current_generation, visible = row
+        if (window.actor_id != scope.actor_id or _audience(window) != scope.audience
+                or current_generation != scope.generation or visible != len(scope.sources)):
+            raise TurnSourceChanged
 
     async def remember_private_scope(
         self, session: AsyncSession, window: Window, *, actor_id: str,
@@ -192,7 +236,7 @@ class TurnSettlement:
         ids = frozenset(sources)
         if poll_target:
             ids = ids.union((poll_target,))
-        self._private = _PrivateScope(actor_id, subject_id, generation, _audience(window), ids)
+        self._private = _InputScope(actor_id, subject_id, generation, _audience(window), ids)
 
     @asynccontextmanager
     async def transaction(
