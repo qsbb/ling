@@ -92,7 +92,10 @@ async def test_openapi_describes_wire_data_and_not_a_json_stream(web_env: TestEn
         "turn_id", "state", "attempt", "was_running",
     }
     assert set(replay["200"]["content"]) == {"text/event-stream"}
-    events = replay["200"]["content"]["text/event-stream"]["itemSchema"]["oneOf"]
+    stream = replay["200"]["content"]["text/event-stream"]
+    assert stream["schema"]["type"] == "string"
+    assert all(key in {"schema", "example", "examples", "encoding"} or key.startswith("x-") for key in stream)
+    events = stream["x-itemSchema"]["oneOf"]
     fields = {
         entry["properties"]["event"]["const"]: entry["properties"]["data"]["contentSchema"]
         for entry in events

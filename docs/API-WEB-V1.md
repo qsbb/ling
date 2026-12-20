@@ -109,6 +109,8 @@ data: {"turn_id":"turn_...","error":{"code":"provider_timeout","message":"...","
 省略 `attempt` 则读取当前尝试。首次读回从 0 开始，后续使用同一尝试已接收的
 最大 `sequence`。每帧的 `data` 是 JSON，包含 `turn_id` 和正整数 `attempt`。
 旧版可省略尝试号，客户端保留未知值。不同轮次、不同尝试的帧不能互相补全。
+OpenAPI 在 `text/event-stream` 的 `x-itemSchema.oneOf` 列出各事件，
+每项的 `properties.data.contentSchema` 描述解码后的 JSON 字段。
 
 | 事件 | 其他字段 | 含义 |
 | --- | --- | --- |

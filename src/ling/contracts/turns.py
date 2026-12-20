@@ -99,7 +99,9 @@ def _data_schema(model: type[ResumeData]) -> dict[str, Any]:
 # Keep the response a stream. Each event's data line carries one JSON document.
 RESUME_STREAM = {
     "schema": {"type": "string"},
-    "itemSchema": {
+    # OpenAPI 3.1 Media Type Objects only allow extensions for per-event
+    # schemas. Keep the body a string for generators that do not read these.
+    "x-itemSchema": {
         "oneOf": [
             {
                 "type": "object",
