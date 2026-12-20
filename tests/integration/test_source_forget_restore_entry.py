@@ -22,10 +22,10 @@ from tests.integration.test_source_forget_scope import (
 pytestmark = pytest.mark.w0_web
 
 
-async def _run(env, **markers):
+async def _run(env, module="ling.kernel.restore_privacy", **markers):
     assert env.schema and env.schema == env.settings.db_search_path
     process = await asyncio.create_subprocess_exec(
-        sys.executable, "-m", "ling.domains.memory.restore_privacy",
+        sys.executable, "-m", module,
         stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
         env={
             "LING_DATABASE_URL": env.settings.database_url,
@@ -76,3 +76,10 @@ async def test_import_marker_also_clears_a_restored_copy_after_an_account_split(
         del expected[table.__name__, "away"]
     expected["WindowContext", "new"] = copied["WindowContext", "new"]
     assert await _snapshot() == expected
+
+
+async def test_stale_restore_command_cannot_report_a_false_success(web_env):
+    before = await _seed()
+    status, error = await _run(web_env, "ling.domains.memory.restore_privacy", sources=[SOURCE])
+    assert status != 0 and "遗忘恢复入口已更新" in error
+    assert await _snapshot() == before

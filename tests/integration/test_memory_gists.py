@@ -289,8 +289,9 @@ async def test_mute_invalidates_context_and_sharing(logged_in: TestEnv, monkeypa
 
 
 async def test_restore_marker_clears_uncited_dependency(logged_in: TestEnv, monkeypatch: pytest.MonkeyPatch) -> None:
-    from ling.domains.memory.restore_privacy import ForgetState, ForgottenSource, replay_forgetting
+    from ling.domains.memory.restore_privacy import ForgetState, ForgottenSource
     from ling.infra.models import Message, utcnow
+    from ling.kernel.restore_privacy import replay_forgetting
 
     window = await start(logged_in)
     other = "刚才还遇到了小松。"

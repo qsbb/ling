@@ -1,22 +1,18 @@
-"""Forget a sourced memory and the material derived from its conversation turn."""
+"""Find and erase memory material for a verified source, including restored copies."""
 
 import re
 from dataclasses import dataclass
 from datetime import datetime
 
-from sqlalchemy import and_, case, cast, delete, or_, select, update
+from sqlalchemy import Select, and_, case, cast, delete, or_, select, update
 from sqlalchemy.dialects.postgresql import JSONB, array, insert
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import aliased
 
-from ling.domains.goals.service import forget_conversation_commitments
+from ling.domains.memory.gist_store import withdraw_shares
+from ling.domains.memory.graph import clear_memory_graph
 from ling.domains.memory.purge import PURGEABLE_TOPICS
 from ling.infra.models import (
-    ActivityRow,
-    AwarenessItemRow,
     EntityRow,
-    HandoffCapsuleRow,
-    IntentRow,
     MemoryEmbeddingRow,
     MemoryEntityRow,
     MemoryEpisode,
@@ -27,14 +23,8 @@ from ling.infra.models import (
     MemorySourceForgetMarker,
     Message,
     OutboxEvent,
-    ProactiveOpportunity,
-    PromptSnapshot,
-    RelationshipEvent,
-    RelationshipPreference,
     SharedArrangement,
     SharedArrangementEvidence,
-    Window,
-    WindowContext,
 )
 
 _FORGET_COMMAND = re.compile(r"(?:请)?(?:帮我)?忘(?:掉|记)(?P<target>[^\r\n]{1,240})")
@@ -107,10 +97,10 @@ async def match_source(
     return source.id, source_turn
 
 
-async def apply_import_forget(
+async def erase_import(
     session: AsyncSession, *, source_key: str, subject_id: str, forgotten_at: datetime,
-) -> None:
-    """Remove an archive record and its corrections, including newly restored copies."""
+) -> set[str]:
+    """The archive key follows its corrections across account splits."""
     await session.execute(insert(MemoryImportForgetMarker).values(
         source_key=source_key, subject_id=subject_id, forgotten_at=forgotten_at,
     ).on_conflict_do_nothing(index_elements=[MemoryImportForgetMarker.source_key]))
@@ -118,44 +108,49 @@ async def apply_import_forget(
         MemoryRow.import_key == source_key,
     ).returning(MemoryRow.id, MemoryRow.subject_id))).all()
     await _delete_memory_derivatives(session, [row.id for row in rows], [])
-    for owner_id in {row.subject_id for row in rows}:
-        await _clear_window_derivatives(session, owner_id)
+    return {row.subject_id for row in rows}
 
 
-async def apply_source_forget(
+async def mark_source(
     session: AsyncSession, *, subject_id: str, message_id: str, window_id: str, turn_id: str,
     forgotten_at: datetime,
 ) -> None:
-    """Apply an authenticated source marker to a live or staged database."""
     await session.execute(
         insert(MemorySourceForgetMarker).values(
             message_id=message_id, subject_id=subject_id, window_id=window_id,
             turn_id=turn_id, forgotten_at=forgotten_at,
         ).on_conflict_do_nothing(index_elements=[MemorySourceForgetMarker.message_id])
     )
-    from ling.domains.work.service import forget_subject
 
-    await forget_subject(session, subject_id, window_id=window_id, turn_id=turn_id)
-    await forget_conversation_commitments(session, subject_id=subject_id, window_id=window_id, turn_id=turn_id)
-    refs = array([f"turn:{turn_id}", f"message:{message_id}"])
+
+@dataclass(frozen=True)
+class SourceRecords:
+    assertions: list[str]
+    episodes: list[str]
+
+
+async def collect_records(
+    session: AsyncSession, *, subject_id: str, message_id: str, turn_id: str, refs: tuple[str, ...],
+) -> SourceRecords:
     assertion_ids = list(await session.scalars(select(MemoryRow.id).where(
         MemoryRow.subject_id == subject_id,
         or_(
             MemoryRow.turn_id == turn_id,
             MemoryRow.source_message_id == message_id,
-            cast(MemoryRow.source_event_ids, JSONB).has_any(refs),
+            cast(MemoryRow.source_event_ids, JSONB).has_any(array(refs)),
         ),
     )))
     episode_ids = list(await session.scalars(select(MemoryEpisode.id).where(
         MemoryEpisode.subject_id == subject_id,
         or_(MemoryEpisode.turn_id == turn_id, MemoryEpisode.source_message_id == message_id),
     )))
+    return SourceRecords(assertion_ids, episode_ids)
 
-    await session.execute(update(Message).where(
-        Message.window_id == window_id, or_(Message.turn_id == turn_id, Message.id == message_id),
-    ).values(memory_hidden_at=forgotten_at))
-    from ling.domains.memory.gist_store import withdraw_shares
 
+async def erase_records(
+    session: AsyncSession, *, subject_id: str, message_id: str, turn_id: str, records: SourceRecords,
+) -> None:
+    assertion_ids, episode_ids = records.assertions, records.episodes
     affected = (
         MemoryGistBatch.subject_id == subject_id,
         MemoryGistBatch.message_ids.contains([message_id]),
@@ -184,64 +179,20 @@ async def apply_source_forget(
     await _delete_memory_derivatives(session, assertion_ids, episode_ids)
     await session.execute(delete(MemoryRow).where(MemoryRow.id.in_(assertion_ids)))
     await session.execute(delete(MemoryEpisode).where(MemoryEpisode.id.in_(episode_ids)))
-    from ling.domains.memory.graph import clear_memory_graph
-
     await clear_memory_graph(session, subject_id=subject_id)
-    await session.execute(delete(RelationshipPreference).where(
-        RelationshipPreference.subject_id == subject_id, RelationshipPreference.source_message_id == message_id,
-    ))
-    # 跟进可能直接引用原消息，也可能引用由消息发起的活动。
-    refs_for_message = (f"msg:{message_id}", f"message:{message_id}")
-    parent = aliased(IntentRow)
-    activities = select("activity:" + ActivityRow.id).join(parent, ActivityRow.intent_id == parent.id).where(
-        parent.subject_id == subject_id, parent.window_id == window_id, parent.source_kind == "message",
-        parent.source_ref.in_(refs_for_message),
-    )
-    linked = (
-        IntentRow.subject_id == subject_id, IntentRow.window_id == window_id,
-        IntentRow.kind == "reach_out", or_(
-            and_(IntentRow.source_kind == "message", IntentRow.source_ref.in_(refs_for_message)),
-            and_(IntentRow.source_kind == "activity", IntentRow.source_ref.in_(activities)),
-        ),
-    )
-    await session.execute(update(IntentRow).where(*linked).values(
-        goal="来源已遗忘", rationale=None,
-        state=case((IntentRow.state == "open", "dropped"), else_=IntentRow.state),
-    ))
-    await session.execute(update(ProactiveOpportunity).where(
-        ProactiveOpportunity.subject_id == subject_id,
-        ProactiveOpportunity.source_event_id.in_(select("intent:" + IntentRow.id).where(*linked)),
-        ProactiveOpportunity.state.in_(("candidate", "drafting", "bound_candidate")),
-    ).values(state="rejected", reason="来源已遗忘", rejected_reason="来源已遗忘", draft_text=None))
-    await session.execute(update(ProactiveOpportunity).where(
-        ProactiveOpportunity.subject_id == subject_id,
-        or_(
-            ProactiveOpportunity.related_memory_id.in_(assertion_ids),
-            ProactiveOpportunity.related_memory_id.in_(select(MemoryRow.id).join(
-                MemoryEpisode, MemoryEpisode.source_message_id == MemoryRow.source_message_id,
-            ).where(
-                MemoryRow.subject_id == subject_id, MemoryEpisode.previous_message_id == message_id,
-            )),
-        ),
-        ProactiveOpportunity.state.in_(("candidate", "drafting", "bound_candidate")),
-    ).values(state="rejected", rejected_reason="共同经历已不可用", draft_text=None))
-    await session.execute(update(RelationshipEvent).where(
-        or_(
-            and_(RelationshipEvent.subject_id == subject_id, RelationshipEvent.turn_id == turn_id),
-            and_(
-                RelationshipEvent.kind.in_(("subjective_view", "group_view")),
-                cast(RelationshipEvent.source_event_ids, JSONB).has_any(refs),
-            ),
-        ),
-    ).values(note=None))
-    await session.execute(delete(AwarenessItemRow).where(
-        AwarenessItemRow.subject_id == subject_id,
-        cast(AwarenessItemRow.source_event_ids, JSONB).has_any(refs),
-    ))
 
-    # These stores currently retain whole-window aggregates, with no per-claim
-    # provenance. Clear the affected subject's cached copies and the source window.
-    await _clear_window_derivatives(session, subject_id, window_id)
+
+def dependent_records(*, subject_id: str, previous_message_id: str) -> Select[tuple[str]]:
+    """A surviving experience may have depended on the previous message for context."""
+    return select(MemoryRow.id).join(
+        MemoryEpisode, MemoryEpisode.source_message_id == MemoryRow.source_message_id,
+    ).where(
+        MemoryRow.subject_id == subject_id, MemoryEpisode.previous_message_id == previous_message_id,
+    )
+
+
+async def clear_retrieval_logs(session: AsyncSession, windows: Select[tuple[str]]) -> None:
+    await session.execute(delete(MemoryRetrievalLog).where(MemoryRetrievalLog.window_id.in_(windows)))
 
 
 async def _delete_memory_derivatives(
@@ -263,17 +214,4 @@ async def _delete_memory_derivatives(
         ))
     await session.execute(delete(MemoryEmbeddingRow).where(
         MemoryEmbeddingRow.memory_id.in_([*memory_ids, *episode_ids]),
-    ))
-
-
-async def _clear_window_derivatives(
-    session: AsyncSession, subject_id: str, window_id: str | None = None,
-) -> None:
-    windows = select(Window.id).where(or_(Window.subject_id == subject_id, Window.id == window_id))
-    await session.execute(delete(WindowContext).where(WindowContext.window_id.in_(windows)))
-    await session.execute(delete(PromptSnapshot).where(PromptSnapshot.window_id.in_(windows)))
-    await session.execute(delete(MemoryRetrievalLog).where(MemoryRetrievalLog.window_id.in_(windows)))
-    await session.execute(delete(HandoffCapsuleRow).where(
-        HandoffCapsuleRow.subject_id == subject_id,
-        HandoffCapsuleRow.source_window_id.in_(windows),
     ))

@@ -1,14 +1,24 @@
 """Resolve a source for its owner and withdraw its effects in the caller's transaction."""
 
+from datetime import datetime
+
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from ling.domains.awareness import source_forget as awareness
 from ling.domains.conversation import source_forget as conversation
-from ling.domains.goals.service import commitment_source_available, commitment_source_ref
+from ling.domains.goals.service import (
+    commitment_source_available,
+    commitment_source_ref,
+    forget_conversation_commitments,
+)
+from ling.domains.intent import source_forget as intent
 from ling.domains.memory import forget_source as memory
 from ling.domains.memory.astrbot_import import lock_archive_account
-from ling.domains.memory.forget_source import apply_import_forget, apply_source_forget
 from ling.domains.memory.service import active_source
+from ling.domains.proactive import source_forget as proactive
+from ling.domains.relationship import source_forget as relationship
+from ling.domains.work.service import forget_subject
 from ling.infra.models import (
     CommitmentRow,
     MemoryEpisode,
@@ -125,3 +135,56 @@ async def forget_from_conversation(
         turn_id=source_turn, forgotten_at=now,
     )
     return message_id
+
+
+async def apply_import_forget(
+    session: AsyncSession, *, source_key: str, subject_id: str, forgotten_at: datetime,
+) -> None:
+    owners = await memory.erase_import(
+        session, source_key=source_key, subject_id=subject_id, forgotten_at=forgotten_at,
+    )
+    for owner_id in owners:
+        await _clear_window_derivatives(session, owner_id)
+
+
+async def apply_source_forget(
+    session: AsyncSession, *, subject_id: str, message_id: str, window_id: str, turn_id: str,
+    forgotten_at: datetime,
+) -> None:
+    """Apply a verified message marker and all invalidations in the existing transaction."""
+    await memory.mark_source(
+        session, subject_id=subject_id, message_id=message_id, window_id=window_id,
+        turn_id=turn_id, forgotten_at=forgotten_at,
+    )
+    await forget_subject(session, subject_id, window_id=window_id, turn_id=turn_id)
+    await forget_conversation_commitments(session, subject_id=subject_id, window_id=window_id, turn_id=turn_id)
+    refs = (f"turn:{turn_id}", f"message:{message_id}")
+    records = await memory.collect_records(
+        session, subject_id=subject_id, message_id=message_id, turn_id=turn_id, refs=refs,
+    )
+    await conversation.hide_turn(
+        session, window_id=window_id, turn_id=turn_id, message_id=message_id, forgotten_at=forgotten_at,
+    )
+    await memory.erase_records(
+        session, subject_id=subject_id, message_id=message_id, turn_id=turn_id, records=records,
+    )
+    await relationship.remove_preference(session, subject_id=subject_id, message_id=message_id)
+    intent_refs = await intent.withdraw_followups(
+        session, subject_id=subject_id, window_id=window_id, message_id=message_id,
+    )
+    await proactive.reject_pending(
+        session, subject_id=subject_id, intent_refs=intent_refs, memory_ids=records.assertions,
+        dependent_ids=memory.dependent_records(subject_id=subject_id, previous_message_id=message_id),
+    )
+    await relationship.redact_notes(session, subject_id=subject_id, turn_id=turn_id, refs=refs)
+    await awareness.remove_facts(session, subject_id=subject_id, refs=refs)
+    await _clear_window_derivatives(session, subject_id, window_id)
+
+
+async def _clear_window_derivatives(
+    session: AsyncSession, subject_id: str, window_id: str | None = None,
+) -> None:
+    windows = conversation.affected_windows(subject_id, window_id)
+    await conversation.clear_context(session, windows)
+    await memory.clear_retrieval_logs(session, windows)
+    await conversation.clear_handoffs(session, subject_id=subject_id, windows=windows)

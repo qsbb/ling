@@ -6,11 +6,11 @@ import hmac
 import json
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from typing import Protocol
 
 from sqlalchemy import and_, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from ling.domains.memory.forget_source import apply_source_forget
 from ling.domains.memory.gist_library import references
 from ling.domains.memory.gist_proposal import validate_proposal
 from ling.infra.gist_privacy import available_batch
@@ -112,9 +112,17 @@ async def impact(
     })
 
 
+class SourceWithdrawal(Protocol):
+    async def __call__(
+        self, session: AsyncSession, /, *, subject_id: str, message_id: str, window_id: str,
+        turn_id: str, forgotten_at: datetime,
+    ) -> None: ...
+
+
 async def retain(
     db: AsyncSession, event: MemoryGist, batch: Batch, title: str, gist: str, ticket: str | None,
     retention_days: int, *, user_id: str, signing_key: bytes,
+    withdraw: SourceWithdrawal,
 ) -> dict | None:
     plan = await impact(
         db, event, batch, action="retain", title=title, gist=gist, ticket=ticket,
@@ -137,7 +145,7 @@ async def retain(
     )
     muted = event.muted
     for source in originals:
-        await apply_source_forget(
+        await withdraw(
             db, subject_id=replacement.subject_id, message_id=source.id, window_id=replacement.window_id,
             turn_id=source.turn_id or source.id, forgotten_at=now,
         )

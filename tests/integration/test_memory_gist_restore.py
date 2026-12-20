@@ -7,9 +7,10 @@ from sqlalchemy import delete, select
 
 from ling import worker
 from ling.domains.memory.gist_decisions import Decision
-from ling.domains.memory.restore_privacy import ForgetState, replay_forgetting
+from ling.domains.memory.restore_privacy import ForgetState
 from ling.infra.db import session_scope
 from ling.infra.models import MemoryGist, MemoryGistBatch, MemoryGistDecision
+from ling.kernel.restore_privacy import replay_forgetting
 from tests.integration.conftest import TestEnv
 from tests.integration.test_memory_gist_library import BASE
 from tests.integration.test_memory_gists import GIST, RAW, Router, latest, proposal, start

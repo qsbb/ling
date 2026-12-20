@@ -19,7 +19,7 @@ from ling.domains.memory.gist_proposal import validate_proposal
 from ling.infra.gist_privacy import available_batch
 from ling.infra.models import MemoryEpisode, MemoryGist, MemoryGistBatch, Message
 from ling.infra.security import load_signing_root_key, new_id
-from ling.kernel.forget_source import forget_source
+from ling.kernel.forget_source import apply_source_forget, forget_source
 from ling.settings.service import published_memory_policy
 
 router = APIRouter(prefix="/memory/gists", tags=["memory"])
@@ -170,6 +170,7 @@ async def only_gist(
     policy = await published_memory_policy(session)
     result = await retain(
         session, item, batch, body.title, body.gist, body.ticket, policy.max_retention_days,
+        withdraw=apply_source_forget,
         user_id=auth.user.id, signing_key=load_signing_root_key(request.app.state.settings),
     )
     if result is None:

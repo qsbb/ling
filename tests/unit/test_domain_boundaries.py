@@ -105,9 +105,6 @@ class Violation:
 
 
 ALLOWED: dict[tuple[str, str], str] = {
-    ("memory/forget_source.py", "ling.domains.work.service"): (
-        "遗忘原消息时由事项服务按主体、窗口和来源撤销关联记录，与原消息同事务。"
-    ),
     ("memory/purge.py", "ling.domains.work.service"): (
         "清除主体记忆时委托事项服务停止尝试并清除正文，避免恢复时重新带入。"
     ),
@@ -222,9 +219,6 @@ ALLOWED: dict[tuple[str, str], str] = {
     ),
     ("goals/service.py", "ling.domains.conversation.service"): (
         "对话承诺只读取当前完成的原回复，并核对发言窗口和准确正文。"
-    ),
-    ("memory/forget_source.py", "ling.domains.goals.service"): (
-        "由承诺域删除引用被遗忘轮次发言的承诺，保留无关提醒。"
     ),
     ("memory/purge.py", "ling.domains.goals.service"): (
         "由承诺域移除当前用户的对话承诺，保留独立创建的提醒。"

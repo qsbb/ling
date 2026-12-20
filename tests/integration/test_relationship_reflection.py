@@ -344,8 +344,8 @@ async def test_review_bound_and_explicit_clear_do_not_resurrect_a_stale_edit(
 async def test_forget_removes_dependent_revisions_and_behavior_respects_active_persona(
     logged_in: TestEnv,
 ) -> None:
-    from ling.domains.memory.forget_source import apply_source_forget
     from ling.kernel.autonomy import make_situation_reader
+    from ling.kernel.forget_source import apply_source_forget
     from ling.kernel.relationship_review import revise
 
     wid = (await logged_in.client.post("/v1/sessions", json={"title": "校对"})).json()["session_id"]

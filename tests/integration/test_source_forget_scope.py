@@ -6,10 +6,11 @@ from datetime import UTC, datetime, timedelta
 import pytest
 from sqlalchemy import event, select
 
-from ling.domains.memory.forget_source import apply_import_forget, apply_source_forget
-from ling.domains.memory.restore_privacy import ForgetState, replay_forgetting
+from ling.domains.memory.restore_privacy import ForgetState
 from ling.infra import models as m
 from ling.infra.db import session_scope
+from ling.kernel.forget_source import apply_import_forget, apply_source_forget
+from ling.kernel.restore_privacy import replay_forgetting
 
 pytestmark = pytest.mark.w0_web
 

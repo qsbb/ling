@@ -6,7 +6,7 @@ import pytest
 from sqlalchemy import select
 
 from ling.domains.conversation.service import ConversationService
-from ling.domains.memory.restore_privacy import ForgetState, ForgottenSource, replay_forgetting
+from ling.domains.memory.restore_privacy import ForgetState, ForgottenSource
 from ling.infra.db import session_scope
 from ling.infra.models import (
     MemoryRow,
@@ -15,6 +15,7 @@ from ling.infra.models import (
     OutboxEvent,
     Subject,
 )
+from ling.kernel.restore_privacy import replay_forgetting
 from tests.integration.conftest import TestEnv
 
 pytestmark = pytest.mark.w0_web

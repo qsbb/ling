@@ -9,11 +9,11 @@ from ling.api.deps import ConfigDep, DbSession, SettingsDep
 from ling.api.errors import LingError, not_found
 from ling.api.guards import OwnerAuth, OwnerWriteAction
 from ling.contracts.v1 import ErrorCode
-from ling.domains.memory.forget_source import apply_source_forget
 from ling.domains.relationship.concepts import display_revision
 from ling.infra.models import Message, RelationshipEvent, Subject, Turn, Window, utcnow
 from ling.infra.security import new_id
 from ling.kernel import relationship_review as review
+from ling.kernel.forget_source import apply_source_forget
 from ling.kernel.group_history import verified_history
 from ling.settings.window_policy import locked_window_policy
 

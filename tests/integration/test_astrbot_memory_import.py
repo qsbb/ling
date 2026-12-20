@@ -22,7 +22,7 @@ from ling.contracts.v1 import Visibility
 from ling.domains.identity.service import IdentityService
 from ling.domains.memory import astrbot_import as importer
 from ling.domains.memory.entities import EntityService
-from ling.domains.memory.restore_privacy import ForgetState, ForgottenImport, replay_forgetting
+from ling.domains.memory.restore_privacy import ForgetState, ForgottenImport
 from ling.domains.memory.service import MemoryService, render_evidence
 from ling.infra.db import session_scope
 from ling.infra.models import (
@@ -37,6 +37,7 @@ from ling.infra.models import (
     Window,
 )
 from ling.kernel.audience import AudienceSnapshot
+from ling.kernel.restore_privacy import replay_forgetting
 from tests.integration.conftest import TestEnv
 
 pytestmark = pytest.mark.w0_web
