@@ -22,10 +22,13 @@ OWNERS = {
 # classified. Do not treat a SQL example in a comment, log, or SELECT as DML.
 _TABLE_MODELS = {m.local_table.name: m.class_.__name__ for m in models.Base.registry.mappers}
 _IDENT = r'(?:"[^"]+"|[a-z_]\w*)'
+# PostgreSQL comments separate tokens even without spaces. Finish each block
+# at its own delimiter so a later comment in a SELECT cannot swallow the SELECT.
+_GAP = r"(?:\s|--[^\n]*(?:\n|\Z)|(?>/\*.*?\*/))"
 _LITERAL_WRITE = re.compile(
-    r"\A(?:\s|--[^\n]*(?:\n|$)|/\*.*?\*/)*"
-    r"(?:DELETE\s+FROM|INSERT\s+INTO|UPDATE|MERGE\s+INTO|TRUNCATE(?:\s+TABLE)?)\s+"
-    rf"(?:ONLY\s+)?(?:{_IDENT}\s*\.\s*)?(?P<table>{_IDENT})",
+    rf"\A{_GAP}*(?:DELETE{_GAP}+FROM|INSERT{_GAP}+INTO|UPDATE|MERGE{_GAP}+INTO|"
+    rf"TRUNCATE(?:{_GAP}+TABLE)?){_GAP}+(?:ONLY{_GAP}+)?"
+    rf"(?:{_IDENT}{_GAP}*\.{_GAP}*)?(?P<table>{_IDENT})",
     re.IGNORECASE | re.DOTALL,
 )
 
@@ -106,7 +109,7 @@ class _WriteScan(ast.NodeVisitor):
                     return self._name(expr.func.value)
                 if name in {"scalar", "scalars"} and not expr.args:
                     return self._name(expr.func.value)
-            if name in {"get", "select", "scalar", "scalars", "execute", "aliased", "list"} and expr.args:
+            if name in {"get", "get_one", "select", "scalar", "scalars", "execute", "aliased", "list"} and expr.args:
                 return self._name(expr.args[0])
         return None
 
@@ -115,8 +118,11 @@ class _WriteScan(ast.NodeVisitor):
             return expr.value
         if isinstance(expr, ast.Name):
             return self.sql.get(expr.id)
-        if isinstance(expr, ast.Call) and self._name(expr.func) == "text" and expr.args:
-            return self._literal_sql(expr.args[0])
+        if isinstance(expr, ast.Call):
+            if self._name(expr.func) == "text" and expr.args:
+                return self._literal_sql(expr.args[0])
+            if isinstance(expr.func, ast.Attribute) and expr.func.attr == "bindparams":
+                return self._literal_sql(expr.func.value)
         return None
 
     def visit_Assign(self, node):
@@ -184,10 +190,14 @@ def _writes(source):
 
 
 def test_only_the_owner_issues_core_writes_for_each_withdrawal():
+    _check_ownership(LING)
+
+
+def _check_ownership(root):
     for owner, allowed in OWNERS.items():
-        module = LING / "domains" / owner / "source_forget.py"
+        module = root / "domains" / owner / "source_forget.py"
         assert _writes(module.read_text(encoding="utf-8")) == allowed, owner
-    memory = LING / "domains/memory/forget_source.py"
+    memory = root / "domains/memory/forget_source.py"
     memory_writes = _writes(memory.read_text(encoding="utf-8"))
     assert memory_writes.isdisjoint(set.union(*OWNERS.values()))
     assert memory_writes == {
@@ -195,7 +205,7 @@ def test_only_the_owner_issues_core_writes_for_each_withdrawal():
         "MemoryGistBatch", "MemoryImportForgetMarker", "MemoryRetrievalLog", "MemoryRow",
         "MemorySourceForgetMarker", "OutboxEvent", "SharedArrangement",
     }
-    coordinator = LING / "kernel/forget_source.py"
+    coordinator = root / "kernel/forget_source.py"
     assert not _writes(coordinator.read_text(encoding="utf-8"))
 
 
@@ -291,4 +301,41 @@ unused = text("DELETE FROM relationship_preferences")
 await db.execute(text("SELECT 'UPDATE messages SET text=NULL'"))
 await db.execute(text("-- DELETE FROM messages\\nSELECT id FROM relationship_preferences"))
 await db.execute(text(f"DELETE FROM {table}"))
+""")
+
+
+@pytest.mark.parametrize("statement", [
+    'row = await db.get_one(RelationshipPreference, key)\nrow.text = value',
+    'row = await db.get_one(RelationshipPreference, key)\nawait db.delete(row)',
+    'await db.execute(text("UPDATE /* owner */ relationship_preferences SET text=:v"))',
+    'await db.execute(text("UPDATE relationship_preferences SET text=:v").bindparams(v="new"))',
+    'statement = text(\'DELETE/**/FROM -- why\\n ONLY "public" /* table */ . relationship_preferences\')\n'
+    'await db.execute(statement.bindparams())',
+])
+def test_relationship_writes_still_belong_only_to_the_owner(statement, tmp_path):
+    assert _writes(statement) == {"RelationshipPreference"}
+    owner = Path("domains/relationship/source_forget.py")
+    memory = Path("domains/memory/forget_source.py")
+    coordinator = Path("kernel/forget_source.py")
+    for path in [*(Path("domains", name, "source_forget.py") for name in OWNERS), memory, coordinator]:
+        (tmp_path / path).parent.mkdir(parents=True)
+        (tmp_path / path).write_bytes((LING / path).read_bytes())
+
+    for path in (owner, memory, coordinator):
+        source = (LING / path).read_text(encoding="utf-8")
+        (tmp_path / path).write_text(source + "\n" + statement, encoding="utf-8")
+        if path == owner:
+            _check_ownership(tmp_path)
+        else:
+            with pytest.raises(AssertionError):
+                _check_ownership(tmp_path)
+        (tmp_path / path).write_text(source, encoding="utf-8")
+
+
+def test_get_one_reads_and_bound_selects_are_not_writes():
+    assert not _writes("""
+row = await db.get_one(RelationshipPreference, key)
+value = row.text
+query = text("/* note */ SELECT '/* sample */ UPDATE relationship_preferences' WHERE id=:key")
+await db.execute(query.bindparams(key="DELETE FROM relationship_preferences"))
 """)
