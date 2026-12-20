@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import re
+import time
 import xml.etree.ElementTree as element_tree
 from contextlib import asynccontextmanager, nullcontext
 from dataclasses import dataclass, replace
@@ -784,12 +785,20 @@ async def test_stream_wait_excludes_lease_consumer_and_quota_time(tmp_path, run_
 
 
 @pytest.mark.parametrize("state", ["ok", "timeout", "skipped"])
-async def test_turn_measures_recall_inside_compile(tmp_path, run_turn, monkeypatch, state):
-    started, cancelled = asyncio.Event(), asyncio.Event()
+async def test_turn_measures_recall_inside_compile(tmp_path, run_turn, monkeypatch, state, inputs):
+    cancelled = asyncio.Event()
+    attempts = []
+    measurements = []
     recall = MemoryService.recall
+    compile_context = ContextCompiler.compile
+
+    async def measure(self, *args, **kwargs):
+        context = await compile_context(self, *args, **kwargs)
+        measurements.append(context.meta.get("recall_ms"))
+        return context
 
     async def observe(self, *args, **kwargs):
-        started.set()
+        attempts.append(asyncio.current_task())
         if state == "timeout":
             try:
                 await asyncio.Event().wait()
@@ -799,12 +808,21 @@ async def test_turn_measures_recall_inside_compile(tmp_path, run_turn, monkeypat
         return await recall(self, *args, **kwargs)
 
     monkeypatch.delenv("LING_RECALL_TIMEOUT_SECONDS", raising=False)
+    monkeypatch.setattr(ContextCompiler, "compile", measure)
     monkeypatch.setattr(MemoryService, "recall", observe)
+    provider = StreamFixture()
     events, finalized, _ = await run_turn(
-        StreamFixture(), turn_id=state, user_text="嗯" if state == "skipped" else QUERY,
+        provider, turn_id=state, user_text="嗯" if state == "skipped" else QUERY,
     )
-    assert started.is_set() is (state != "skipped")
     assert cancelled.is_set() is (state == "timeout")
+    if state == "skipped":
+        assert not attempts
+    else:
+        # This double propagates cancellation immediately. An external adapter may still be cleaning up.
+        (attempt,) = attempts
+        assert attempt.done() and attempt.cancelled() is (state == "timeout")
+    (request,) = provider.requests
+    assert any(inputs.evidence in m.content for m in request.messages) is (state == "ok")
     assert any(event.event == "delta" for event in events)
     finalized.assert_awaited_once()
     assert finalized.await_args.kwargs["error"] is None
@@ -812,7 +830,12 @@ async def test_turn_measures_recall_inside_compile(tmp_path, run_turn, monkeypat
     assert record["turn_id"] == state
     assert record["recall_status"] == state
     assert record["delivery_ms"] is None
+    (measured_ms,) = measurements
     if state == "skipped":
-        assert record["recall_ms"] is None
+        assert measured_ms is None and record["recall_ms"] is None
     else:
         assert 0 <= record["recall_ms"] <= record["compile_ms"] <= record["total_ms"]
+        assert record["recall_ms"] == round(measured_ms, 2)
+        if state == "timeout":
+            # ContextCompiler defaults to 2.5 s. Event-loop timers can fire one clock tick early.
+            assert measured_ms >= (2.5 - time.get_clock_info("monotonic").resolution) * 1000
