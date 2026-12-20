@@ -7,11 +7,12 @@ import hashlib
 import logging
 import re
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, get_args
 
 from sqlalchemy import delete, func, or_, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from ling.contracts.inbound import MAX_PARTS, InboundStatus
 from ling.infra.asr_jobs import AsrJob
 from ling.infra.db import independent_session_scope
 from ling.infra.models import (
@@ -30,21 +31,7 @@ from ling.logging_setup import log_buffer_stats
 
 logger = logging.getLogger(__name__)
 HISTORY_LIMIT = 8
-STATUSES = frozenset(
-    [
-        "waiting",
-        "processing",
-        "model_silence",
-        "rule_skip",
-        "processing_failed",
-        "provider_failed",
-        "generation_failed",
-        "send_failed",
-        "delivery_unknown",
-        "delivered",
-        "unknown",
-    ]
-)
+STATUSES = frozenset(get_args(InboundStatus))
 # Only static enumerations are persisted, never vendor errors or a model's explanation.
 GENERATION_FAILURES = {
     "group_format": "群聊动作格式无效",
@@ -222,6 +209,24 @@ _CHECKED_DECISIONS = {
 }
 
 
+def _project_parts(phase: dict[str, Any]) -> None:
+    """Keep explicit zero and absent counts distinct, including on legacy rows."""
+    sent, total = phase.get("parts_sent"), phase.get("parts_total")
+    if sent is None and total is None:
+        return  # A whole-message receipt can exist without a segment plan.
+    if (
+        (sent is not None and (type(sent) is not int or not 0 <= sent <= MAX_PARTS))
+        or (total is not None and (type(total) is not int or not 0 < total <= MAX_PARTS))
+        or (sent is not None and total is not None and sent > total)
+    ):
+        phase.pop("parts_sent", None)
+        phase.pop("parts_total", None)
+    elif sent == total or phase["status"] != "delivered":
+        return
+    if phase["status"] == "delivered":
+        phase.update(status="delivery_unknown", reason="delivery_uncertain")
+
+
 def _phase(status: str, reason: str, moment: datetime, **details: Any) -> dict[str, Any]:
     phase: dict[str, Any] = {
         "at": moment.astimezone(UTC).isoformat(),
@@ -232,9 +237,9 @@ def _phase(status: str, reason: str, moment: datetime, **details: Any) -> dict[s
         if type(details.get(key)) is bool:
             phase[key] = details[key]
     for key in ("parts_sent", "parts_total"):
-        n = details.get(key)
-        if type(n) is int and 0 <= n <= 10_000:
-            phase[key] = n
+        if details.get(key) is not None:
+            phase[key] = details[key]
+    _project_parts(phase)
     for entry in (details.get("settings") or [])[:10]:
         if (
             isinstance(entry, dict)
@@ -406,17 +411,26 @@ async def _write(
     await session.execute(delete(InboundDiagnostic).where(InboundDiagnostic.id.in_(trim)))
 
 
+def _public_phase(raw: dict[str, Any]) -> dict[str, Any]:
+    # Reapply the same allowlist when reading historical records. In particular
+    # never let a stale reason label, a free-form detail or a boolean count out.
+    details = {k: raw[k] for k in (*_AT, "hard_rule", "turn_id", "settings", "parts_sent", "parts_total") if k in raw}
+    if due := raw.get("next_check_at"):
+        details["next_check_at"] = datetime.fromisoformat(due)
+    return _phase(raw.get("status", "unknown"), raw.get("reason", "unknown"),
+                  datetime.fromisoformat(raw["at"]), **details)
+
+
 def _label(phase: dict[str, Any]) -> dict[str, Any]:
     return {**phase, "reason_label": REASONS.get(phase["reason"], REASONS["unknown"])}
 
 
 async def _part_receipts(
-    session: AsyncSession, rows: list[InboundDiagnostic]
+    session: AsyncSession, phases: list[dict[str, Any]]
 ) -> dict[str, tuple[int, bool, datetime]]:
     """Only inspect exact deterministic segment keys for known, bounded incomplete plans."""
     keys: dict[str, str] = {}
-    for row in rows:
-        current = row.phases[-1]
+    for current in phases:
         turn, total = current.get("turn_id"), current.get("parts_total")
         if (
             current["status"] in {"send_failed", "delivery_unknown"}
@@ -623,12 +637,11 @@ async def recent_inbound(
         if asr_ids
         else {}
     )
-    receipts = await _part_receipts(session, rows)
+    latest = [_public_phase(row.phases[-1]) for row in rows]
+    receipts = await _part_receipts(session, latest)
     items = []
-    for row in rows:
-        phases = list(row.phases)
-        current = phases[-1]
-        history = phases[:-1]
+    for row, current in zip(rows, latest, strict=True):
+        history = [_public_phase(phase) for phase in row.phases[:-1]]
         overlay: dict[str, Any] | None = None
         ticket = tickets.get(row.ticket_id) if row.ticket_id else None
         defer = defers.get(row.defer_id) if row.defer_id else None
@@ -654,7 +667,7 @@ async def recent_inbound(
                 op.updated_at,
                 turn_id=turn,
             )
-        elif turn in receipts and current.get("parts_total"):
+        elif current["status"] in {"send_failed", "delivery_unknown"} and turn in receipts and current.get("parts_total"):
             total = current["parts_total"]
             confirmed, failed, at = receipts[turn]
             if confirmed == total:
@@ -667,6 +680,7 @@ async def recent_inbound(
                     parts_total=total,
                 )
             elif failed and current["status"] == "delivery_unknown":
+                confirmed = max(confirmed, current.get("parts_sent", 0))
                 overlay = _phase(
                     "send_failed",
                     "delivery_partial" if confirmed else "delivery_not_confirmed",
@@ -677,7 +691,7 @@ async def recent_inbound(
                 )
             elif confirmed > current.get("parts_sent", 0):
                 overlay = _phase(
-                    "delivery_unknown",
+                    current["status"],
                     "delivery_partial",
                     at,
                     turn_id=turn,

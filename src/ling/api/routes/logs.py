@@ -32,7 +32,8 @@ from fastapi import APIRouter, Query, Request
 
 from ling.api.deps import CurrentAuth, DbSession
 from ling.api.errors import LingError
-from ling.contracts.v1 import ErrorCode
+from ling.contracts.inbound import InboundResponse
+from ling.contracts.v1 import ErrorCode, ErrorResponse
 from ling.logging_setup import (
     LEVEL_ORDER,
     LOG_KINDS,
@@ -129,14 +130,23 @@ async def list_logs(
     }
 
 
-@router.get("/logs/inbound")
+@router.get(
+    "/logs/inbound",
+    response_model=InboundResponse,
+    response_model_exclude_unset=True,
+    responses={code: {"model": ErrorResponse} for code in (401, 403, 404)},
+)
 async def list_inbound_status(
     request: Request, auth: CurrentAuth, session: DbSession, limit: Annotated[int, Query(ge=1, le=200)] = 50,
     entry_id: Annotated[str | None, Query(pattern=r"^in_[a-f0-9]{40}$", max_length=43)] = None,
     message_id: Annotated[str | None, Query(pattern=r"^msg_[a-f0-9]{24}$", max_length=28)] = None,
     onebot: Annotated[str | None, Query(min_length=1, max_length=16)] = None,
 ) -> dict[str, Any]:
-    """Latest per-source facts across API/worker processes; no transcript or legacy guessing."""
+    """所有者和管理员可核对近期入站记录。按 OneBot 实例过滤仅限所有者。
+
+    current 和 history 中的 parts_sent 是渠道已确认的段数。缺计数不补零，
+    部分确认时仍应区分 send_failed 和 delivery_unknown。确认发送不能推断已读。
+    """
     from ling.inbound_diagnostics import recent_inbound
 
     if auth.user.role not in LOG_VIEWER_ROLES:
