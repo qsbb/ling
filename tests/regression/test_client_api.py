@@ -109,7 +109,9 @@ def test_response_shapes_do_not_serialize_fixture_values_or_map_keys() -> None:
 async def test_api_account(capture: Capture) -> None:
     await capture.raw("login", json={"username": "tester", "password": "tester-password"})
     await capture.raw("me")
-    await capture.raw("dashboard")
+    dashboard = await capture.raw("dashboard")
+    relationship = dashboard.json()["sections"]["relationship"]
+    assert relationship["status"] == "empty" and relationship["data"] is None
     await capture.raw("userPreferences")
     await capture.raw("setTimezone", json={"timezone": "UTC"})
     await capture.raw("setVideoMode", json={"video_mode": "native"})
