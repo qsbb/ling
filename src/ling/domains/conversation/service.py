@@ -1236,15 +1236,42 @@ class ConversationService:
         if not turn or turn.state != TurnState.streaming.value:
             raise TurnAttemptChanged(target.turn_id)
         recall = recall_message_id is not None
+        if not recall and target.attempt > 1:
+            pending = await self.pending_command_id(turn.id)
+            if pending is None:
+                raise LingError(ErrorCode.conflict, "无法确认原指令尚未发送", status_code=409)
+            return pending
         command_id = await self._session.scalar(
             insert(IdempotencyKey).values(
                 id=new_id("recall" if recall else "plgreq"), key=turn.id,
-                scope="turn.recall" if recall else "turn.external_command", result_ref=recall_message_id,
+                scope="turn.recall" if recall else "turn.external_command",
+                result_ref=recall_message_id if recall else "not_sent",
             ).on_conflict_do_nothing(index_elements=["scope", "key"]).returning(IdempotencyKey.id)
         )
         if command_id is None:
             raise LingError(ErrorCode.conflict, "外部操作可能已执行，请先核对结果", status_code=409)
         return command_id
+
+    async def pending_command_id(self, turn_id: str) -> str | None:
+        # Legacy turns have no reservation. Absence cannot prove non-execution.
+        return await self._session.scalar(select(IdempotencyKey.id).where(
+            IdempotencyKey.scope == "turn.external_command", IdempotencyKey.key == turn_id,
+            IdempotencyKey.result_ref == "not_sent",
+        ))
+
+    async def begin_command(self, target: ReplyReceiptTarget, command_id: str) -> None:
+        """Commit the transition to unknown before the first byte can leave."""
+        from sqlalchemy import update
+
+        turn = await self._lock_reply_attempt(target)
+        if not turn or turn.state != TurnState.streaming.value:
+            raise TurnAttemptChanged(target.turn_id)
+        claimed = await self._session.scalar(update(IdempotencyKey).where(
+            IdempotencyKey.scope == "turn.external_command", IdempotencyKey.key == turn.id,
+            IdempotencyKey.id == command_id, IdempotencyKey.result_ref == "not_sent",
+        ).values(result_ref=None).returning(IdempotencyKey.id))
+        if claimed is None:
+            raise LingError(ErrorCode.conflict, "原指令可能已发送，请先核对结果", status_code=409)
 
     async def record_command_response(self, command_id: str) -> None:
         """The plugin responded. This does not prove any downstream effect."""
@@ -1257,7 +1284,11 @@ class ConversationService:
     async def has_nonrepeatable_action(self, turn_id: str) -> bool:
         # A new attempt would use a new message ID and bypass per-message TTS deduplication.
         command = select(IdempotencyKey.id).where(
-            IdempotencyKey.scope.in_(("turn.external_command", "turn.recall")), IdempotencyKey.key == turn_id,
+            IdempotencyKey.key == turn_id,
+            or_(IdempotencyKey.scope == "turn.recall", and_(
+                IdempotencyKey.scope == "turn.external_command",
+                IdempotencyKey.result_ref.is_distinct_from("not_sent"),
+            )),
         ).exists()
         speech = select(SpeechSynthesisJob.id).join(
             Message, Message.id == SpeechSynthesisJob.message_id,

@@ -1544,14 +1544,13 @@ class TurnCoordinator:
                 withheld = False
 
                 # 外部插件的显式用户命令：/plugincmd <plugin_id> <command> <text>
-                # 不在模型回路里执行，但仍受同一受众门（非密封私聊、首次尝试）约束。
+                # 仍受非密封私聊限制。只有已留存未发送凭据的显式命令可以重试。
                 audience = compiled.snapshot if isinstance(compiled.snapshot, AudienceSnapshot) else None
                 external_scope = (
                     not window.external_tools_paused
                     and audience is not None
                     and not audience.is_group
                     and audience.mode is not IsolationMode.sealed
-                    and attempt == 1
                 )
                 ext_command = parse_external_command(user_text)
                 if ext_command is not None:
@@ -1559,6 +1558,7 @@ class TurnCoordinator:
                         self._tool_calls_enabled is not False
                         and config.dialogue.tools_enabled
                         and external_scope
+                        and (attempt == 1 or await conversation.pending_command_id(turn_id) is not None)
                     )
                     command_permit = self._emergency_stops.permit(window_id)
                     if not ext_allowed or command_permit is None:
@@ -1600,19 +1600,23 @@ class TurnCoordinator:
                                 command_id = await ConversationService(reservation).reserve_external_action(
                                     settlement.target,
                                 )
-                            permitted = await external_allowed(
-                                ext_session, actor=self._actor_id, window_id=window_id, subject=subject_id,
-                                revision=window.external_tools_revision,
-                                privacy_revision=audience.revision if audience else None,
-                            )
-                            identity = ext_row.endpoint, ext_row.created_at
-                            await ext_session.refresh(ext_row)
-                            if token.stopped:
+                            async with independent_session_scope() as dispatch:
+                                await ConversationService(dispatch).begin_command(settlement.target, command_id)
+                                permitted = await external_allowed(
+                                    ext_session, actor=self._actor_id, window_id=window_id, subject=subject_id,
+                                    revision=window.external_tools_revision,
+                                    privacy_revision=audience.revision if audience else None,
+                                )
+                                identity = ext_row.endpoint, ext_row.created_at
+                                await ext_session.refresh(ext_row)
+                                if token.stopped:
+                                    raise asyncio.CancelledError
+                                if (not permitted or self._emergency_stops.permit(window_id) != command_permit
+                                        or identity != (ext_row.endpoint, ext_row.created_at)
+                                        or find_command(ext_row, ext_cmd) is None):
+                                    raise PluginServiceError("当前会话已暂停使用外部工具")
+                            if token.stopped or self._emergency_stops.permit(window_id) != command_permit:
                                 raise asyncio.CancelledError
-                            if (not permitted or self._emergency_stops.permit(window_id) != command_permit
-                                    or identity != (ext_row.endpoint, ext_row.created_at)
-                                    or find_command(ext_row, ext_cmd) is None):
-                                raise PluginServiceError("当前会话已暂停使用外部工具")
                             delivered = await ext_service.invoke(
                                 request_id=command_id,
                                 plugin=ext_row,
@@ -1738,7 +1742,7 @@ class TurnCoordinator:
                     and self._tool_registry is None
                     and config.dialogue.tools_enabled
                     and self._tool_calls_enabled is not False
-                    and external_scope
+                    and external_scope and attempt == 1
                 ):
                     try:
                         external_tool_defs = await load_external_tools()

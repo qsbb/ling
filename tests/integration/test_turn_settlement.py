@@ -364,3 +364,40 @@ async def test_recall_survives_turn_commit_interruption(
     async with db.independent_session_scope() as reader:
         assert (await reader.get(Message, second)).recall_state == "recalled"
         assert (await reader.get(Message, first)).recall_state is None
+
+
+@pytest.mark.parametrize("revoked", [False, True])
+async def test_explicit_command_not_dispatched_can_retry_with_current_permission(
+    logged_in, monkeypatch, endpoint, plugin_server, revoked,  # noqa: F811
+):
+    from ling.kernel import turn
+
+    await wiring._bind_model(logged_in, enabled=True)
+    await _register(logged_in)
+    window = await new_window(logged_in)
+    path = f"/v1/sessions/{window}/turns"
+    client = logged_in.client
+    hits = []
+
+    async def before_dispatch(*args, **kwargs):
+        hits.append("before")
+        raise ConnectionError("preflight unavailable")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(turn, "external_allowed", before_dispatch)
+        wire = await read_sse(await client.post(path, json=dict(INPUT, text="/plugincmd example.notes lookup 茶")))
+    tid = wire[0][1]["turn_id"]
+    assert hits == ["before"] and not plugin_server.calls
+    assert wire[-1][0] == "turn.failed" and wire[-1][1]["error"]["retriable"] is True
+    if revoked:
+        revoked_response = await client.post("/v1/plugins/example.notes/disable")
+        assert revoked_response.status_code == 200
+    retry = await client.post(f"/v1/turns/{tid}/retry?attempt=1")
+    assert retry.status_code == 200
+    result = (await read_sse(retry))[-1]
+    assert result[0] == "turn.completed" and result[1]["attempt"] == 2
+    if revoked:
+        assert not plugin_server.calls
+    else:
+        assert [call["method"] for call in plugin_server.calls] == ["commands.call"]
+        assert "插件返回的真实结果" in result[1]["message"]["text"]
