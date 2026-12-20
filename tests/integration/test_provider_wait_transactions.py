@@ -79,18 +79,30 @@ async def test_voice_reply_releases_connection_and_keeps_reservation(logged_in, 
     await voice._assert_audio_playback(logged_in, row.id, voice._wav_bytes())
 
 
-async def test_recovery_during_synthesis_keeps_uncertain_claim(logged_in, monkeypatch):
+@pytest.mark.parametrize("cancelled", [False, True])
+async def test_recovery_during_synthesis_keeps_uncertain_claim(logged_in, monkeypatch, cancelled):
     from datetime import timedelta
 
-    from ling.capabilities.voice_reply import recover_synthesis_jobs
+    from ling.capabilities.voice_reply import VoiceReplyService, recover_synthesis_jobs
     from ling.domains.speech.orchestration import SYNTHESIS_SCOPE, SynthesisState, decode_state
     from ling.infra.models import IdempotencyKey, utcnow
 
     model = voice._VoiceModelEndpoint("<<动作 {code} 语音>>\n不应在恢复后出现。")
-    tts = voice._VoiceTtsEndpoint()
+    tts = voice._VoiceTtsEndpoint(cancel_after_start=cancelled)
     voice._install_voice_runtime(logged_in, monkeypatch, model, tts)
     await voice._publish_voice_settings(logged_in)
     recovered = []
+    interrupted = asyncio.Event()
+    synthesize = VoiceReplyService.synthesize
+
+    async def observe(*args, **kwargs):
+        try:
+            return await synthesize(*args, **kwargs)
+        except asyncio.CancelledError:
+            interrupted.set()
+            raise
+
+    monkeypatch.setattr(VoiceReplyService, "synthesize", observe)
 
     async def recover(_body):
         async with session_scope() as db:
@@ -100,6 +112,7 @@ async def test_recovery_during_synthesis_keeps_uncertain_claim(logged_in, monkey
     tts.on_request = recover
     window, events = await voice._start_web_turn(logged_in)
     assert len(tts.calls) == 1 and recovered == [1]
+    assert interrupted.is_set() is cancelled
     row, = await voice._actor_messages(window)
     assert row.speech_state == "cancelled" and not row.audio_asset_id
     assert "不应在恢复后出现" not in voice._event_text(events)

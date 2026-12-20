@@ -363,8 +363,12 @@ class VoiceReplyService:
                         before_synthesis=allowed,
                     )
                 )
-        except SynthesisClaimLost:
+        except SynthesisClaimLost as lost:
             message.speech_state = "cancelled"
+            # The final claim check can run while cancellation is unwinding.
+            # Preserve the recovery result and still notify the caller.
+            if isinstance(lost.__context__, asyncio.CancelledError):
+                raise lost.__context__ from None
             return False
         except asyncio.CancelledError:
             # Cancellation cannot establish whether the provider billed the request.
