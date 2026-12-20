@@ -19,11 +19,13 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ling.api.backup_health import backup_check
-from ling.api.deps import ConfigDep, DbSession, SettingsDep
+from ling.api.deps import ConfigDep, ConversationDep, DbSession, SettingsDep
+from ling.api.errors import not_found
 from ling.api.guards import OwnerAuth, OwnerWriteAction
 from ling.infra.models import MemoryEpisode, MemoryRow, OutboxEvent, Turn
 from ling.kernel.tool_view import EMERGENCY_STOP_FILENAME, EmergencyStopRegistry
 from ling.ops.assembly import Assembly, read_assembly
+from ling.ops.window_assembly import WindowAssembly, read_window_assembly
 from ling.ops.worker_progress import worker_progress
 
 router = APIRouter(prefix="/v1/health", tags=["health"])
@@ -196,6 +198,26 @@ async def assembly(
         external_enabled=state.external_connectors_enabled,
         stops=EmergencyStopRegistry(state.settings.data_dir / EMERGENCY_STOP_FILENAME),
         observation_minutes=OUTBOX_OLDEST_WARN_MINUTES,
+    )
+
+
+@router.get("/assembly/windows/{window_id}")
+async def window_assembly(
+    window_id: str, request: Request, response: Response, session: DbSession, auth: OwnerAuth,
+    conversation: ConversationDep, config: ConfigDep,
+) -> WindowAssembly:
+    """仅限所有者本人的当前会话。诊断不能作为执行凭据。"""
+    state = request.app.state
+    window = await conversation.get_window(window_id, subject_id=auth.user.subject_id)
+    if (window.actor_id != state.settings.actor_id or window.historical_parent_id is not None
+            or window.visibility not in {"subject_private", "window_private", "group_scope"}):
+        raise not_found("会话不存在")
+    response.headers["Cache-Control"] = "no-store"
+    return await read_window_assembly(
+        session, window, config=await config.effective(), tools=getattr(state, "tools", None),
+        runtime=getattr(state, "connector_runtime", None), external_enabled=state.external_connectors_enabled,
+        stops=EmergencyStopRegistry(state.settings.data_dir / EMERGENCY_STOP_FILENAME),
+        search_key=state.settings.brave_search_api_key,
     )
 
 
