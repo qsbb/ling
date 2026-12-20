@@ -1331,6 +1331,7 @@ export function useChat(
               ? 'stopped'
               : 'failed';
         const finalState = (data.state ?? fallbackState) as TurnState;
+        const retryAllowed = data.retriable ?? data.error?.retriable ?? (finalState === 'stopped');
         setTyping((target) => {
           if (target?.actorKey !== actorKey) return target;
           if (finalState !== 'completed' || serverMessage?.output_modality === 'voice'
@@ -1353,7 +1354,7 @@ export function useChat(
             errorMessage: explained.reason,
             errorDetail: [explained.hint, explained.detail].filter(Boolean).join(' · ') || null,
             errorTraceId: explained.traceId,
-            retriable: data.retriable ?? data.error?.retriable ?? false,
+            retriable: retryAllowed,
             local: false,
           });
         } else if (eventName === 'turn.completed' && data.decision === 'recall' && !serverMessage) {
@@ -1431,7 +1432,7 @@ export function useChat(
             errorMessage: null,
             errorDetail: null,
             errorTraceId: null,
-            retriable: serverMessage.state === 'stopped' && data.retriable !== false,
+            retriable: serverMessage.state === 'stopped' && retryAllowed,
             recalledAt: serverMessage.recalled_at ?? serverMessage.retracted_at ?? null,
             recalledByActor: Boolean(serverMessage.recalled_at),
             local: false,
@@ -1455,7 +1456,7 @@ export function useChat(
             errorMessage: null,
             errorDetail: null,
             errorTraceId: null,
-            retriable: finalState === 'stopped' && data.retriable !== false,
+            retriable: finalState === 'stopped' && retryAllowed,
             local: false,
           });
         }

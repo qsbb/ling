@@ -406,6 +406,8 @@ function ErrorCard({ message, onRetry, onResend, onOpenSettings }: {
 }) {
   const isUser = message.role === 'user';
   const canRetry = !isUser && message.turnId !== null && message.retriable;
+  const detail = !isUser && message.turnId && !message.retriable
+    ? '本轮不能重试，请先核对执行结果。' : message.errorDetail;
   const canResend = isUser && message.retriable && message.local && message.clientTurnId !== null;
   return (
     <div className="message-error" role="alert">
@@ -413,7 +415,7 @@ function ErrorCard({ message, onRetry, onResend, onOpenSettings }: {
         <AlertIcon />
         <span>{message.errorMessage ?? (isUser ? '发送失败' : '生成失败')}</span>
       </div>
-      {message.errorDetail ? <p className="message-error__hint">{message.errorDetail}</p> : null}
+      {detail ? <p className="message-error__hint">{detail}</p> : null}
       <div className="message-error__actions">
         {canResend ? (
           <button type="button" className="button button--small" onClick={() => onResend(message)}>

@@ -152,7 +152,7 @@ function installRoutes(routes: Routes): string[] {
         return json({ schema_version: 'v1', sessions: [SESSION, { ...SESSION, session_id: 'other' }] });
       }
       if (url.startsWith('/v1/sessions/other/messages')) return json({ messages: [], active_turn: null });
-      if (url.includes('/recall-proposals')) return json({ schema_version: 'v1', proposals: [] });
+      if (url.includes('/recall-proposals')) return json([]);
       if (url.includes('/voice-messages')) return json({ schema_version: 'v1', voice_messages: [] });
       return json({ schema_version: 'v1' });
     }),
@@ -472,4 +472,19 @@ it('切走再回来，旧停止回执和旧流都不可结算新消息', async (
   await act(async () => stop(conflict()));
   expect(result.current.notice).toBeNull();
   expect(result.current.messages.at(-1)).toMatchObject({ text: '本次', attempt: 6 });
+});
+
+it('已停止的同 ID 回放也服从错误体内的重试限制', async () => {
+  const calls = installRoutes({
+    send: () => sse([frame('turn.started', 4, { replayed: true }),
+      frame('turn.stopped', 4, { state: 'stopped', text: '已暂停', error: { retriable: false } })]),
+    resume: conflict,
+    messages: () => [USER_MESSAGE],
+  });
+  const { result } = await mountChat();
+  act(() => result.current.send('在吗'));
+  await waitFor(() => expect(result.current.live).toBeNull());
+  expect(result.current.messages.at(-1)).toMatchObject({ state: 'stopped', retriable: false, attempt: 4 });
+  act(() => result.current.retry(TURN_ID));
+  expect(calls.filter(c => c.includes('/retry'))).toHaveLength(0);
 });

@@ -202,6 +202,8 @@ export function ChatPage({
     ? `以 Ling 发送到${heading.title}`
     : mode === 'agent' ? '给 Ling 发消息' : undefined;
   const stopping = chat.live?.state === 'stopping' || chat.activeTurn?.state === 'stopping';
+  const checking = chat.live?.state === 'checking';
+  const progressLabel = stopping ? '正在停止' : checking ? '正在核对' : '生成中';
   const elapsed = useElapsed(chat.live?.startedAt ?? null);
   const canBatchPin = Boolean(
     session && !session.archived && !session.receive_only && variant !== 'group',
@@ -679,7 +681,7 @@ export function ChatPage({
                   ) : null}
                   {busy && !platform ? (
                     <span className="chat-titlebar__stat chat-titlebar__stat--busy" data-testid="generating-badge">
-                      {elapsed ? `生成中 · 已等待 ${elapsed}` : '生成中…'}
+                      {elapsed ? `${progressLabel} · 已等待 ${elapsed}` : `${progressLabel}…`}
                     </span>
                   ) : null}
                 </p>
@@ -961,6 +963,7 @@ export function ChatPage({
               destinationHint={destinationHint}
               busy={busy}
               stopping={stopping}
+              checking={checking}
               disabled={!chat.currentId || chat.bootstrapping || Boolean(mode && chat.currentId !== sessionId)}
               sessionId={chat.currentId}
               onSend={handleSend}

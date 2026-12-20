@@ -22,6 +22,7 @@ export interface ComposerSelectionBar {
 export interface ComposerProps {
   busy: boolean;
   stopping: boolean;
+  checking?: boolean;
   disabled: boolean;
   platform?: boolean;
   destinationHint?: string;
@@ -117,6 +118,7 @@ function SmileIcon({ size = 18 }: { size?: number }) {
 export function Composer({
   busy,
   stopping,
+  checking = false,
   disabled,
   platform = false,
   destinationHint,
@@ -718,7 +720,7 @@ export function Composer({
           rows={1}
           placeholder={
             busy
-              ? platform ? '正在发送…' : '正在回应…可随时停止'
+              ? platform ? '正在发送…' : stopping ? '正在停止…' : checking ? '正在核对…' : '正在回应…可随时停止'
               : attachments.length > 0
                 ? '附言（可选），按 Enter 直接发送图片'
                 : destinationHint ?? '说点什么吧'
