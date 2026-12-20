@@ -2008,14 +2008,15 @@ class InboundBridge:
             "partial" if delivery.parts_sent else
             "cancelled" if delivery.group_muted else "failed"
         )
-        await record_delivery(turn.id, delivery_status, attempt=int(turn.attempt or 1))
+        await record_delivery(receipt.turn_id, delivery_status, attempt=receipt.attempt)
         if not control_reply and self._settings is not None:
             try:
                 store = TurnTelemetryStore(self._settings.data_dir / TURN_TELEMETRY_FILENAME)
                 await asyncio.to_thread(
                     store.record_delivery,
-                    turn_id=turn.id,
-                    attempt=int(turn.attempt or 1),
+                    turn_id=receipt.turn_id,
+                    attempt=receipt.attempt,
+                    channel=window.channel,
                     delivery_status=delivery_status,
                     delivery_ms=(ended - delivery_started) * 1000,
                     first_delivery_ms=receipts.first_ms,

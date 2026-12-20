@@ -140,6 +140,13 @@ class TurnTelemetryRecord:
         )
 
 
+def _attempt_index(records: list[TurnTelemetryRecord], turn_id: str, attempt: int) -> int | None:
+    for index in reversed(range(len(records))):
+        if (records[index].turn_id, records[index].attempt) == (turn_id, attempt):
+            return index
+    return None
+
+
 class TurnTelemetryStore:
     """基于本地 JSON 文件的环形轮次可观测性存储（原子写入）。"""
 
@@ -255,7 +262,21 @@ class TurnTelemetryStore:
 
         with lock_json(self.path):
             records = self._read_records()
-            records.append(entry)
+            index = _attempt_index(records, entry.turn_id, attempt)
+            if index is None:
+                records.append(entry)
+            else:
+                previous = records[index]
+                # 终帧发布后，桥可能先于生成任务的收尾写入。
+                # 即使没有一段得到确认，也要保留投递状态和端到端耗时。
+                if previous.parts_total is not None:
+                    entry = replace(
+                        entry, created_at=created_at or previous.created_at,
+                        delivery_status=previous.delivery_status, delivery_ms=previous.delivery_ms,
+                        first_delivery_ms=previous.first_delivery_ms, last_delivery_ms=previous.last_delivery_ms,
+                        total_ms=previous.total_ms, parts_sent=previous.parts_sent, parts_total=previous.parts_total,
+                    )
+                records[index] = entry
             self._write_atomic(records[-self.max_entries :])
         return entry
 
@@ -268,23 +289,29 @@ class TurnTelemetryStore:
     def record_delivery(
         self, *, turn_id: str, attempt: int, delivery_status: str, delivery_ms: float,
         first_delivery_ms: float | None, last_delivery_ms: float | None, total_ms: float,
-        parts_sent: int, parts_total: int,
+        parts_sent: int, parts_total: int, channel: str | None = None,
     ) -> bool:
-        """Attach channel acknowledgements only to this generation attempt."""
+        """平台桥可先登记当前渠道的投递。未提供渠道时只补已有尝试。"""
         with lock_json(self.path):
             records = self._read_records()
-            for index in reversed(range(len(records))):
-                record = records[index]
-                if (record.turn_id, record.attempt) != (turn_id, attempt):
-                    continue
-                records[index] = replace(
-                    record, delivery_status=delivery_status, delivery_ms=_ms(delivery_ms),
-                    first_delivery_ms=_ms(first_delivery_ms), last_delivery_ms=_ms(last_delivery_ms),
-                    total_ms=_ms(total_ms), parts_sent=parts_sent, parts_total=parts_total,
-                )
-                self._write_atomic(records)
-                return True
-        return False
+            index = _attempt_index(records, turn_id, attempt)
+            if index is None:
+                if not channel:
+                    return False
+                # 生成统计仍在收尾。未测得的耗时留空，不计入均值。
+                index = len(records)
+                records.append(TurnTelemetryRecord(
+                    turn_id=turn_id, attempt=attempt, channel=channel, model_id="",
+                    recall_ms=None, compile_ms=None, llm_ms=None, delivery_ms=None, total_ms=None,
+                    prompt_tokens=0, completion_tokens=0, cached_tokens=0, cache_hit_ratio=0.0, memory_hits=0,
+                ))
+            records[index] = replace(
+                records[index], delivery_status=delivery_status, delivery_ms=_ms(delivery_ms),
+                first_delivery_ms=_ms(first_delivery_ms), last_delivery_ms=_ms(last_delivery_ms),
+                total_ms=_ms(total_ms), parts_sent=parts_sent, parts_total=parts_total,
+            )
+            self._write_atomic(records[-self.max_entries :])
+            return True
 
     def list_recent(self, limit: int = 30) -> list[dict[str, Any]]:
         if limit <= 0:
