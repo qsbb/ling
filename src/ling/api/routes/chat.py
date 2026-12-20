@@ -41,7 +41,7 @@ from ling.api.error_handlers import PublicValidationError
 from ling.api.errors import LingError, not_found
 from ling.api.web_chat_media import MAX_UPLOAD_BYTES, VIDEO_SUFFIXES, original_loader, sniff_upload
 from ling.audit import audit_event
-from ling.contracts.v1 import ErrorCode, IdStr, MediaReadJobOut, TurnState
+from ling.contracts.v1 import ErrorCode, IdStr, MediaReadJobOut, Origin, TurnState
 from ling.domains.conversation.service import ReplyReference
 from ling.domains.memory.forget_source import (
     FORGET_CLARIFICATION,
@@ -49,9 +49,9 @@ from ling.domains.memory.forget_source import (
     parse_forget_request,
 )
 from ling.infra.models import ActorEvent, Message, Turn, Window
-from ling.kernel.autonomy import TurnChoice
+from ling.kernel.autonomy import ModelStatus, TurnChoice
 from ling.kernel.decision import TurnDecision
-from ling.kernel.turn import TurnCoordinator, TurnStreamEvent
+from ling.kernel.turn import ActorSequencer, TurnCoordinator, TurnStreamEvent
 from ling.logging_setup import emit_event
 from ling.models.call_evidence import collect_calls
 from ling.ports.config import ConfigReader
@@ -1280,6 +1280,20 @@ async def send_transcribed_turn(
         # 沉默不是丢弃：消息已落库，只是不产生 actor 回复。
         # 前端需要知道"角色选择了不说话"，而不是永远等一个不会来的回复。
         await conversation.set_turn_state(turn.id, TurnState.completed)
+        # This branch bypasses the coordinator. Persist the choice alongside
+        # the completed turn even when optional reflection is disabled or fails.
+        sequencer = ActorSequencer(conversation.session, actor_id=settings.actor_id, persona_id=persona_id)
+        await sequencer.commit_event(
+            type="turn.completed", subject_id=auth.user.subject_id,
+            window_id=window.id, causation_id=turn.id,
+            origin=Origin.model_inference if decision.model_status is ModelStatus.ok else Origin.verified_source,
+            payload={
+                "turn_id": turn.id, "window_id": window.id, "attempt": turn.attempt,
+                "decision": TurnDecision.silence.value, "decision_hard": decision.hard,
+                "model_status": decision.model_status.value,
+                "chars": 0, "message_id": None, "staged": False, "suppressed": False,
+            },
+        )
         if (decision.model_participated and effective.model_routing.reflection_daily_limit
                 and not attachments_json and reply_reference is None and window.channel == "web"):
             from ling.kernel.exchange_reflection import offer_silence
