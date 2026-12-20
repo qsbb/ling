@@ -311,6 +311,13 @@ async def timeline(
 def _summarize(event_type: str, payload: dict) -> str:
     if event_type == "turn.completed":
         chars = payload.get("chars", 0)
+        if (
+            payload.get("decision") == "silence" and chars == 0
+            and payload.get("message_id") is None
+            and payload.get("deferred") is None and payload.get("recall_result") is None
+            and not payload.get("staged") and not payload.get("suppressed")
+        ):
+            return "本轮未发言"
         model = payload.get("model") or "未知模型"
         return f"完成一轮回复（{chars} 字，{model}）"
     if event_type == "persona.updated":

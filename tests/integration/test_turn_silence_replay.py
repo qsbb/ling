@@ -58,6 +58,8 @@ async def test_replay_keeps_original_web_choice_without_calling_model_again(logg
         assert event.payload["decision"] == "silence" and event.payload["attempt"] == 1
         assert event.payload["message_id"] is None and not event.payload["staged"] and not event.payload["suppressed"]
         assert "我听见了" not in str(event.payload) and INPUT["text"] not in str(event.payload)
+        timeline = (await client.get("/v1/actor/timeline")).json()["events"]
+        assert [row["summary"] for row in timeline if row["id"] == event.id] == ["本轮未发言"]
     _, same_source, same_replies, same_events = await _facts(tid)
     assert same_source.id == source.id
     assert [m.id for m in same_replies] == [m.id for m in replies]
@@ -110,3 +112,38 @@ async def test_policy_silence_is_not_attributed_to_a_model(logged_in, monkeypatc
     event, = events
     assert not messages and event.origin != "model_inference"
     assert event.payload["model_status"] == "not_asked" and event.payload["decision_hard"] is True
+
+
+async def test_timeline_distinguishes_explicit_silence_from_zero_chars(logged_in):
+    window = await new_window(logged_in)
+    payloads = {
+        "silent": {"decision": "silence", "chars": 0, "message_id": None, "staged": False, "suppressed": False},
+        "early": {"decision": "silence", "decision_hard": True, "model_status": "not_asked"},
+        "empty": {"chars": 0},
+        "reply": {"decision": "reply", "chars": 6, "model": "dialogue"},
+        "deferred": {"deferred": {"turn_id": "deferred"}, "chars": 0},
+        "recall": {"recall_result": {"state": "recalled"}, "chars": 0},
+        "mixed": {"decision": "silence", "chars": 4},
+        "reserved": {"decision": "silence", "message_id": "msg_voice"},
+        "staged": {"decision": "silence", "staged": True},
+        "held": {"decision": "silence", "suppressed": True},
+        "later": {"decision": "silence", "deferred": {"turn_id": "later"}},
+        "withdrawal": {"decision": "silence", "recall_result": {"state": "recalled"}},
+    }
+    ids = {}
+    async with db.session_scope() as session:
+        writer = ActorSequencer(
+            session, actor_id=logged_in.settings.actor_id, persona_id=logged_in.settings.persona_id,
+        )
+        for name, payload in payloads.items():
+            event = await writer.commit_event(
+                type="turn.completed", window_id=window, subject_id=logged_in.subject_id,
+                origin=Origin.verified_source, causation_id=name, payload=payload,
+            )
+            ids[event.id] = name
+    response = await logged_in.client.get("/v1/actor/timeline")
+    assert response.status_code == 200
+    summaries = {ids[row["id"]]: row["summary"] for row in response.json()["events"] if row["id"] in ids}
+    assert summaries.keys() == payloads.keys()
+    assert summaries["reply"] == "完成一轮回复（6 字，dialogue）"
+    assert {key for key, text in summaries.items() if text == "本轮未发言"} == {"silent", "early"}
