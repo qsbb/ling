@@ -83,6 +83,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ling.contracts.v1 import Visibility
+from ling.domains import behavior_calls
 from ling.domains.agenda.contacts import (
     CONTACT_INSTRUCTION,
     CONTACT_TITLE,
@@ -2678,50 +2679,11 @@ def _estimate_json_tokens(payload: object) -> int:
 # ---------------------------------------------------------------- 预算与租约
 
 
-@dataclass(frozen=True)
-class _Reservation:
-    call_id: str
-    attempt: int
-    provider_id: str | None = None
-
-
 async def _day_call_totals(
     session: AsyncSession, *, actor_id: str, plan_day: date, kind: str = OUTLINE_KIND
 ) -> tuple[int, int]:
-    """当日该 actor 的 ``kind``（默认大纲）调用次数与已预留/已用 token 上界。
-
-    细化（``refine``）与大纲**各算各的账**：设计 §0 的预算表把它们列成两行，
-    共用一张 ``behavior_model_calls`` 但按 ``kind`` 分开计。
-    """
-    rows = (
-        await session.execute(
-            select(
-                BehaviorModelCallRow.state,
-                BehaviorModelCallRow.reserved_input_tokens,
-                BehaviorModelCallRow.reserved_output_tokens,
-                BehaviorModelCallRow.actual_tokens,
-            ).where(
-                BehaviorModelCallRow.actor_id == actor_id,
-                BehaviorModelCallRow.plan_day == plan_day,
-                BehaviorModelCallRow.kind == kind,
-                BehaviorModelCallRow.state.in_(["reserved", "committed", "failed"]),
-            )
-        )
-    ).all()
-    calls = len(rows)
-    budget = sum(
-        int(input_tokens)
-        + int(output_tokens)
-        + (0 if actual is None else max(0, int(actual) - int(input_tokens) - int(output_tokens)))
-        for _state, input_tokens, output_tokens, actual in rows
-    )
-    return calls, budget
-
-
-def _has_call_budget(
-    calls: int, tokens: int, *, reserved: int, max_calls: int | None, daily_token_budget: int
-) -> bool:
-    return (max_calls is None or calls < max_calls) and tokens + reserved <= daily_token_budget
+    """手动大纲预检仍默认使用大纲的计划日额度。"""
+    return await behavior_calls.day_totals(session, actor_id=actor_id, plan_day=plan_day, kind=kind)
 
 
 async def _reserve_call(
@@ -2742,79 +2704,14 @@ async def _reserve_call(
     # 重排要按"同一聊天窗口每小时 ≤1 次"计额（设计 §4），所以得把窗口记下来。
     # 大纲/细化不传（空串），行为与以前完全一致。
     window_id: str = "",
-) -> _Reservation | None:
-    """预约一次行为模型调用（预算闸 + lease），拿不到返回 ``None``。
-
-    默认参数就是**大纲**的口径（既有调用点行为不变）；细化传自己的
-    ``kind``/上限/预算/租约——设计 §0 把它们列成两张额度。
-
-    并发安全三层（设计 §3）：``UNIQUE(actor,kind,key,attempt)`` 让同一 attempt
-    只有一个赢家；``lease_until`` 让过期抢占只能开新 attempt；预算表落库，
-    重启后旧预留仍计入当日上限，避免重复烧钱。
-    """
-    calls, budget = await _day_call_totals(
-        session, actor_id=actor_id, plan_day=plan_day, kind=kind
-    )
-    # ``max_calls=None`` = 不按次数限制（只守 token 额度）。媒体域明确要求
-    # 去掉次数上限；日程仍传具体数字，行为不变。
-    if not _has_call_budget(
-        calls, budget, reserved=reserved_input_tokens + reserved_output_tokens,
+) -> behavior_calls.Reservation | None:
+    """默认使用大纲额度。细化与重排传入各自的计划日、次数、额度和租期。"""
+    return await behavior_calls.reserve(
+        session, actor_id=actor_id, plan_day=plan_day, kind=kind,
+        idempotency_key=idempotency_key, now=now, lease_owner=lease_owner,
         max_calls=max_calls, daily_token_budget=daily_token_budget,
-    ):
-        return None
-    if attempt is None:
-        attempt = calls + 1
-    call_id = new_id("bcall")
-    try:
-        async with session.begin_nested():
-            session.add(
-                BehaviorModelCallRow(
-                    id=call_id,
-                    actor_id=actor_id,
-                    plan_day=plan_day,
-                    kind=kind,
-                    window_id=window_id,
-                    idempotency_key=idempotency_key,
-                    attempt=attempt,
-                    state="reserved",
-                    reserved_input_tokens=reserved_input_tokens,
-                    reserved_output_tokens=reserved_output_tokens,
-                    lease_owner=lease_owner,
-                    lease_until=now + timedelta(seconds=lease_seconds),
-                    # 显式写调用时刻：滚动额度（细化每 3 小时一次）要按**这次**
-                    # 调用的时间算，不能用"行被 flush 的那一瞬"（测试固定时钟时
-                    # 两者会不同）。生产里 `now` 就是真实时钟，行为不变。
-                    created_at=now,
-                    updated_at=now,
-                )
-            )
-            await session.flush()
-    except IntegrityError:
-        # 另一个 worker 抢先占了同一个 attempt：本次不做（下一轮再试）。
-        return None
-    return _Reservation(call_id=call_id, attempt=attempt)
-
-
-async def _finish_call(
-    session: AsyncSession,
-    *,
-    call_id: str,
-    state: str,
-    actual_tokens: int | None = None,
-    provider_id: str | None = None,
-    error_code: str | None = None,
-) -> None:
-    await session.execute(
-        update(BehaviorModelCallRow)
-        .where(BehaviorModelCallRow.id == call_id)
-        .values(
-            state=state,
-            actual_tokens=actual_tokens,
-            provider_id=provider_id,
-            error_code=error_code,
-            lease_until=None,
-            updated_at=utcnow(),
-        )
+        reserved_input_tokens=reserved_input_tokens, reserved_output_tokens=reserved_output_tokens,
+        lease_seconds=lease_seconds, attempt=attempt, window_id=window_id,
     )
 
 
@@ -2895,29 +2792,10 @@ async def call_behavior_model(
     )
 
 
-async def day_behavior_call_totals(
-    session: AsyncSession, *, actor_id: str, plan_day: date, kind: str
-) -> tuple[int, int]:
-    """某 ``kind`` 当日的 (调用次数, 已用/已预留 token 上界)。"""
-    return await _day_call_totals(
-        session, actor_id=actor_id, plan_day=plan_day, kind=kind
-    )
-
-
-async def reserve_behavior_call(
-    session: AsyncSession, **kwargs: object
-) -> _Reservation | None:
-    """预约一次行为模型调用（预算闸 + 租约）；拿不到返回 ``None``。
-
-    公开别名：阶段 3 的重排与大纲/细化共用同一张 ``behavior_model_calls``，
-    只是 ``kind`` 不同、额度不同（设计 §0 的三行额度）。
-    """
-    return await _reserve_call(session, **kwargs)  # type: ignore[arg-type]
-
-
-async def finish_behavior_call(session: AsyncSession, **kwargs: object) -> None:
-    """结清一次预留（``committed`` / ``failed`` + 实际 token / 原因码）。"""
-    await _finish_call(session, **kwargs)  # type: ignore[arg-type]
+# 保留重排及既有服务入口的导入路径。
+day_behavior_call_totals = behavior_calls.day_totals
+reserve_behavior_call = _reserve_call
+finish_behavior_call = behavior_calls.finish
 
 
 class OutlineModelUnavailable(RuntimeError):
@@ -4258,10 +4136,10 @@ async def ensure_day_plan(
             output = parse_outline_output(raw, planning=planning, future_intents=sent_intents)
             if output.choice == "need_info":
                 reason_code = "agenda_observation_incomplete"
-                await _finish_call(session, call_id=reservation.call_id, state="committed")
+                await finish_behavior_call(session, call_id=reservation.call_id, state="committed")
                 break
             if output.choice in {"keep", "leave_open"} and int(row.revision or 0) > 0:
-                await _finish_call(session, call_id=reservation.call_id, state="committed")
+                await finish_behavior_call(session, call_id=reservation.call_id, state="committed")
                 return _outcome(
                     row, state="unchanged", segments=await _count_current_segments(session, row.id),
                     source=str(row.generation_source),
@@ -4290,7 +4168,7 @@ async def ensure_day_plan(
             )
         except OutlineValidationError as exc:
             reason_code = "outline_invalid"
-            await _finish_call(
+            await finish_behavior_call(
                 session, call_id=reservation.call_id, state="failed", error_code=reason_code
             )
             # 同预算内修复一次：把逐条原因带回去，再要一份完整 JSON。
@@ -4300,7 +4178,7 @@ async def ensure_day_plan(
             # 预检之后配置被换掉：照样走规则大纲，且**原因码保持语义化**，
             # 不让 `unsupported_capability` 冒充"模型不支持这个任务"。
             reason_code = "model_unavailable"
-            await _finish_call(
+            await finish_behavior_call(
                 session,
                 call_id=reservation.call_id,
                 state="failed",
@@ -4309,7 +4187,7 @@ async def ensure_day_plan(
             break
         except (TimeoutError, ModelError, Exception) as exc:  # noqa: BLE001
             reason_code = _model_error_code(exc)
-            await _finish_call(
+            await finish_behavior_call(
                 session,
                 call_id=reservation.call_id,
                 state="failed",
@@ -4323,7 +4201,7 @@ async def ensure_day_plan(
             # ``ConfigReader`` 只在 ``TYPE_CHECKING`` 里导入，所以必须用**字符串**
             # 形式传给 ``cast``：``cast`` 的第一个参数运行期会求值，裸名字会 NameError。
             reader = cast("ConfigReader", config_reader)
-            await _finish_call(
+            await finish_behavior_call(
                 session,
                 call_id=reservation.call_id,
                 state="committed",
@@ -5413,7 +5291,7 @@ async def can_enqueue_refinement(
     if await _recent_refine_calls(session, actor_id=actor_id, now=now) >= REFINE_ROLLING_MAX_CALLS:
         return False
     calls, tokens = await _day_call_totals(session, actor_id=actor_id, plan_day=plan_day, kind=REFINE_KIND)
-    return _has_call_budget(
+    return behavior_calls.has_budget(
         calls, tokens, reserved=REFINE_RESERVED_INPUT_TOKENS + REFINE_RESERVED_OUTPUT_TOKENS,
         max_calls=REFINE_MAX_CALLS_PER_DAY, daily_token_budget=REFINE_DAILY_TOKEN_BUDGET,
     )
@@ -5596,7 +5474,7 @@ async def refine_work(
         _estimate_text_tokens(prompt) > REFINE_RESERVED_INPUT_TOKENS
         or isinstance(planning.observation, Observation) and planning.observation.required_omitted
     ):
-        await _finish_call(session, call_id=reservation.call_id, state="failed", error_code=REASON_BUDGET_EXHAUSTED)
+        await finish_behavior_call(session, call_id=reservation.call_id, state="failed", error_code=REASON_BUDGET_EXHAUSTED)
         return replace(base, state="blocked", reason_code=REASON_BUDGET_EXHAUSTED)
     raw = ""
     try:
@@ -5609,7 +5487,7 @@ async def refine_work(
             raise RefineValidationError(exc.problems) from exc
         if observed is not None:
             if observed.choice != "revise":
-                await _finish_call(session, call_id=reservation.call_id, state="committed")
+                await finish_behavior_call(session, call_id=reservation.call_id, state="committed")
                 return replace(
                     base, state="unchanged", calls=1,
                     reason_code={
@@ -5637,7 +5515,7 @@ async def refine_work(
         )
         if not children:
             # 空结果是**失败**而不是"无事可做"：按一次尝试记账，当次不重试。
-            await _finish_call(
+            await finish_behavior_call(
                 session,
                 call_id=reservation.call_id,
                 state="failed",
@@ -5647,7 +5525,7 @@ async def refine_work(
                 base, state="failed", calls=1, reason_code=REASON_REFINE_EMPTY
             )
     except RefineValidationError:
-        await _finish_call(
+        await finish_behavior_call(
             session,
             call_id=reservation.call_id,
             state="failed",
@@ -5661,7 +5539,7 @@ async def refine_work(
         )
     except (TimeoutError, ModelError, Exception) as exc:  # noqa: BLE001
         reason_code = _model_error_code(exc)
-        await _finish_call(
+        await finish_behavior_call(
             session,
             call_id=reservation.call_id,
             state="failed",
@@ -5673,7 +5551,7 @@ async def refine_work(
         planning, planning_reader, target.plan_day, moment, refining=True,
         scope_start=target.window_start, scope_end=target.window_end, target=target.parent.title,
     ):
-        await _finish_call(session, call_id=reservation.call_id, state="failed", error_code="stale_observation")
+        await finish_behavior_call(session, call_id=reservation.call_id, state="failed", error_code="stale_observation")
         return replace(base, state="busy", calls=1, reason_code="stale_observation")
 
     try:
@@ -5682,7 +5560,7 @@ async def refine_work(
             preserve_remaining=observed is not None,
         )
     except StaleRevisionError:
-        await _finish_call(
+        await finish_behavior_call(
             session,
             call_id=reservation.call_id,
             state="failed",
@@ -5698,7 +5576,7 @@ async def refine_work(
     # 第一个参数运行期会被求值，写裸名字会 NameError。
     reader = cast("ConfigReader", config_reader)
     provider_id = _resolved_provider_id(await reader.effective(), REFINE_PROFILE)
-    await _finish_call(
+    await finish_behavior_call(
         session,
         call_id=reservation.call_id,
         state="committed",

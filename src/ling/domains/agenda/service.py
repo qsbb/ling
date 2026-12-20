@@ -169,15 +169,9 @@ class AgendaService:
     ) -> str | None:
         """在共享的 `behavior_model_calls` 账本里预留一次模型调用。
 
-        **为什么由 agenda 转一手**：那张表与"调用前预留 + 租约"的并发语义是
-        本域引入并维护的（唯一约束、attempt、不退款）。别的域（如媒体）要复用它
-        时，必须经本域的公开入口，而不是直接 import `agenda.timeline`——后者
-        是内部实现模块，跨域依赖它等于把内部细节变成对外契约（ADR-0001）。
-
-        返回 ``call_id``；拿不到（超预算/超次数/并发抢占失败）返回 ``None``。
-
-        ``max_calls=None`` 表示**不按次数限制**，只守 token 额度。媒体域要这个
-        是因为用户明确要求去掉次数限制；日程那边照旧传具体数字。
+        保留日程服务的既有入口。共享账本按用途分开统计，调用方指定计日、
+        次数、token 额度和租期。max_calls=None 时只按 token 额度检查。
+        获得预留时返回 call_id，额度不足或并发未获预留时返回 None。
         """
         from ling.domains.agenda.timeline import reserve_behavior_call
 

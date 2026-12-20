@@ -208,16 +208,6 @@ ALLOWED: dict[tuple[str, str], str] = {
         "mark_missed，不碰 conversation 的表和模型——消息状态的唯一写入方"
         "仍是 conversation 域。"
     ),
-    ("media/budget.py", "ling.domains.agenda.service"): (
-        "后台视频作业在 worker 里跑，而 worker 可多副本——进程内计数器会让每个"
-        "副本各算一份预算，N 个副本烧 N 倍的钱。所以必须用共享的 "
-        "behavior_model_calls 账本，而它的并发语义（唯一约束/attempt/失败不退款）"
-        "由 agenda 维护：media 只调 AgendaService.reserve_model_call / "
-        "finish_model_call 这两个公开入口，不 import agenda.timeline（内部实现"
-        "模块）、不碰那张表、不拼 SQL。"
-        "（最初版本直接 import 了 agenda.timeline，被本闸门拦下后改成经"
-        "service 转一手——这条注释记录的就是那次修正。）"
-    ),
     ("media/sediment.py", "ling.domains.memory.service"): (
         "媒体沉降要把「她真的看过、但描述即将过期」的证据写成长期记忆"
         "（用户原话：看过的视频过期后经筛选走记忆入库流程）。写记忆的唯一"
@@ -351,7 +341,10 @@ def _domain_of(path: Path, base: Path) -> str | None:
     except ValueError:
         return None
     parts = rel.parts
-    # 必须至少有 <域>/<文件>.py 两层，否则不算域内文件（如 domains/__init__.py）
+    # 共用规则也要检查，防止从子域挪到根目录后再调回原服务。
+    if rel.as_posix() == "behavior_calls.py":
+        return path.stem
+    # 其他文件只统计子域目录内的导入。
     return parts[0] if len(parts) > 1 else None
 
 
@@ -659,3 +652,17 @@ def test_gate_catches_multiple_violations_in_one_file(tmp_path: Path) -> None:
     )
     got = {v.other for v in find_violations(fake)}
     assert got == {"beta", "gamma"}, f"只抓到 {got}"
+
+
+def test_budget_ledger_cannot_delegate_back_to_a_domain(tmp_path: Path) -> None:
+    assert (DOMAINS_ROOT / "behavior_calls.py").is_file()
+    fake = _fake_domains(tmp_path, {
+        "behavior_calls.py": (
+            '# from ling.domains.alpha.service import ignored\n'
+            'def reserve():\n'
+            '    from .beta.service import claim\n'
+            '    return claim()\n'
+        ),
+    })
+    assert [(v.path, v.other) for v in find_violations(fake)] == [("behavior_calls.py", "beta")]
+    assert not any(v.path == "behavior_calls.py" for v in find_violations())

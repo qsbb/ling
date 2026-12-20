@@ -17,7 +17,7 @@
   赢家；
 - 租约过期只能开新 attempt（旧 attempt 的预算**不退款**——与设计稿一致：
   模型可能已经调用过，退回去就等于允许重复烧钱）；
-- 预留金额与 `model_started_at` 同事务落库，崩溃后重启仍计入当日上限。
+- 预留提交后重启仍计入当日上限。作业另在调用模型之前提交 `model_started_at`。
 
 新增一张表只会多一套要与它保持一致的状态。
 
@@ -43,6 +43,8 @@ from dataclasses import dataclass
 from datetime import UTC, date, datetime
 
 from sqlalchemy.ext.asyncio import AsyncSession
+
+from ling.domains import behavior_calls
 
 logger = logging.getLogger("ling.domains.media.budget")
 
@@ -104,14 +106,10 @@ async def reserve_video_call(
 
     调用方负责提交事务。
     """
-    # 经 agenda 的**公开 service** 入口，不直接 import 它的内部 `timeline`
-    # 模块：账本的并发语义（唯一约束/attempt/不退款）由那边维护，跨域只该
-    # 依赖对外的 service 契约（ADR-0001）。
-    from ling.domains.agenda.service import AgendaService
-
     moment = now or datetime.now(UTC)
     day = plan_day or moment.date()
-    call_id = await AgendaService(session, actor_id=actor_id).reserve_model_call(
+    reservation = await behavior_calls.reserve(
+        session, actor_id=actor_id,
         kind=VIDEO_WATCH_KIND,
         plan_day=day,
         idempotency_key=idempotency_key,
@@ -123,10 +121,8 @@ async def reserve_video_call(
         reserved_output_tokens=VIDEO_RESERVED_OUTPUT_TOKENS,
         lease_seconds=VIDEO_LEASE_SECONDS,
     )
-    if call_id is None:
-        # 两种原因合并成一句是不行的：一种是"今天真的用完了"，
-        # 一种是"同时又别人在抢同一个 attempt"。前者该如实说，
-        # 后者重试就行。这里保守地都说成"预算闸没放行"，并记日志区分。
+    if reservation is None:
+        # 并发占用和额度不足都可能发生，此处只记录未获预留。
         logger.info(
             "后台视频预算闸未放行 actor=%s key=%s day=%s",
             actor_id,
@@ -135,7 +131,7 @@ async def reserve_video_call(
         )
         return ReservationResult(reason="后台视频预算闸本次没有放行")
 
-    return ReservationResult(call_id=call_id)
+    return ReservationResult(call_id=reservation.call_id)
 
 
 async def finish_video_call(
@@ -152,12 +148,8 @@ async def finish_video_call(
     已被调用但我们拿不到结果）。**两者都占额**：无法证明没调用过就退款，
     等于允许重复花钱。
     """
-    from ling.config import get_settings
-    from ling.domains.agenda.service import AgendaService
-
-    await AgendaService(
-        session, actor_id=str(get_settings().actor_id)
-    ).finish_model_call(
+    await behavior_calls.finish(
+        session,
         call_id=call_id,
         state=state,
         actual_tokens=actual_tokens,
