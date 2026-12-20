@@ -8,10 +8,11 @@ from datetime import UTC, datetime
 
 import pytest
 from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from ling.domains.awareness.service import IsolationMode
 from ling.domains.conversation.service import ConversationService
-from ling.infra.db import session_scope
+from ling.infra.db import build_engine, session_scope
 from ling.infra.models import Message, OutboxEvent, SharedArrangement, SharedArrangementEvidence
 from ling.kernel.audience import AudienceSnapshot
 from ling.kernel.context import ContextCompiler
@@ -53,8 +54,18 @@ async def _say(env: TestEnv, mid: int, text: str, *, user: int, group: int = int
     assert response.status_code == 200 and response.json()["accepted"], response.text
 
 
+@pytest.fixture
+async def recall_engine(logged_in: TestEnv):
+    # A second connection would hide the caller keeping its transaction open during recall.
+    engine = build_engine(logged_in.settings, pool_size=1, max_overflow=0)
+    try:
+        yield engine
+    finally:
+        await engine.dispose()
+
+
 async def test_shared_arrangement_uses_linked_sources_and_whole_group_access(
-    logged_in: TestEnv,
+    logged_in: TestEnv, recall_engine,
 ) -> None:
     env = logged_in
     _install(env, _FakeOneBot())
@@ -105,13 +116,22 @@ async def test_shared_arrangement_uses_linked_sources_and_whole_group_access(
     source_ids = frozenset((proposal.message_id, confirmation.message_id, reschedule.message_id))
 
     async def compile(query: str, *, mode="enabled", window=window_id, ids=source_ids, who=reader):
-        async with session_scope() as session:
-            return await ContextCompiler(
+        async with AsyncSession(recall_engine, expire_on_commit=False) as session:
+            result = await ContextCompiler(
                 session, memory_policy=MemoryPolicy(shared_events=mode),
-                group_history=GroupHistoryAccess(window, ids),
+                group_history=GroupHistoryAccess(window, ids), before_recall=session.commit,
             ).compile(
                 subject_id=who, window_id=window, user_text=query, is_group=True, history_limit=10,
             )
+            await session.commit()
+        # Missing access and a failed lookup can both leave the evidence lane empty.
+        assert not result.meta.get("recall_budget_tripped"), result.meta.get("recall_ms")
+        assert "recall_error" not in result.meta
+        if query == "早安":
+            assert result.meta.get("memory_recall_skipped") == "low_information"
+        elif mode == "enabled" and ids and window == window_id:
+            assert "shared_memory_candidate_ids" in result.meta
+        return result
 
     def evidence_text(compiled):
         evidence = [c.text for c in compiled.contributions if c.lane == "evidence"]
