@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import re
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
@@ -145,8 +145,15 @@ class SelfCanonEntry:
     created_at: datetime
     expires_at: datetime | None = None
     superseded: bool = False
+    source_message_id: str | None = field(default=None, repr=False)
 
     def __post_init__(self) -> None:
+        if self.source_message_id is not None and (
+            not isinstance(self.source_message_id, str)
+            or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", self.source_message_id)
+            or self.source != "reply" or self.visibility != "subject_private" or not self.subject_id
+        ):
+            raise ValueError("invalid private reply reference")
         if self.category not in _VALID_CATEGORIES:
             raise ValueError(f"invalid category: {self.category!r}")
         if self.source not in _VALID_SOURCES:
@@ -180,6 +187,9 @@ class SelfCanonEntry:
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> SelfCanonEntry:
+        # Only legacy entries omit the key. A malformed reference must not lift the visibility check.
+        if "source_message_id" in data and data["source_message_id"] is None:
+            raise ValueError("missing private reply reference")
         return cls(
             entry_id=str(data["entry_id"]),
             actor_id=str(data["actor_id"]),
@@ -191,6 +201,7 @@ class SelfCanonEntry:
             created_at=as_utc(data["created_at"]),
             expires_at=as_utc(data["expires_at"]) if data.get("expires_at") is not None else None,
             superseded=bool(data.get("superseded", False)),
+            source_message_id=data.get("source_message_id"),
         )
 
 
@@ -226,7 +237,11 @@ class SelfCanonStore:
     def _write_entries_unlocked(self, entries: Sequence[SelfCanonEntry]) -> None:
         payload = {
             "schema_version": SELF_CANON_SCHEMA_VERSION,
-            "entries": [entry.to_dict() for entry in entries],
+            "entries": [
+                {**entry.to_dict(), "source_message_id": entry.source_message_id}
+                if entry.source_message_id else entry.to_dict()
+                for entry in entries
+            ],
         }
         atomic_write_json(self.path, payload)
 

@@ -271,13 +271,15 @@ def _extract_extra_loops(user_text: str, *, now: datetime) -> list[dict]:
 
 def remember_self_statements(
     *, data_dir: Path, reply_text: str, actor_id: str, subject_id: str, is_group: bool, now: datetime,
+    source_message_id: str | None = None,
 ) -> int:
     store = SelfCanonStore(data_dir / SELF_CANON_FILENAME)
     added = 0
     for entry in extract_self_statements(
         reply_text, actor_id=actor_id, subject_id=subject_id, is_group=is_group,
     ):
-        if store.add_entry(replace(entry, created_at=now)).entry_id == entry.entry_id:
+        entry = replace(entry, created_at=now, source_message_id=source_message_id)
+        if store.add_entry(entry).entry_id == entry.entry_id:
             added += 1
     return added
 
@@ -636,6 +638,7 @@ async def run_post_turn_metabolism(
             result.self_canon_added = remember_self_statements(
                 data_dir=base_dir, reply_text=reply_text, actor_id=actor_id,
                 subject_id=subject_id, is_group=is_group, now=current,
+                source_message_id=effect.message_id if effect else None,
             )
         except Exception as exc:  # noqa: BLE001 - 单步隔离，绝不阻断主回复
             result.errors.append(f"self_canon:{type(exc).__name__}")

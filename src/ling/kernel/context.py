@@ -712,6 +712,37 @@ class CompiledContext:
         }
 
 
+async def visible_statements(
+    session: AsyncSession, *, actor_id: str, subject_id: str, message_ids: set[str],
+) -> dict[str, str]:
+    """A local self-statement is usable only while its exact private reply remains current."""
+    from sqlalchemy.orm import aliased
+
+    from ling.domains.conversation.service import completed_actor_message, delivered_reply
+    from ling.infra.memory_privacy import active_message, open_purge_exists
+    from ling.infra.models import MemoryPurgeTombstone, Message, Window
+
+    original = aliased(Message)
+    invalid_input = select(original.id).where(
+        original.turn_id == Message.turn_id, original.role == "user",
+        original.retracted_at.is_not(None) | original.recalled_at.is_not(None)
+        | original.memory_hidden_at.is_not(None) | original.recovery_record_only.is_(True)
+        | original.sender_subject_id.is_distinct_from(subject_id),
+    ).correlate(Message).exists()
+    forgotten = select(MemoryPurgeTombstone.id).where(
+        MemoryPurgeTombstone.subject_id == subject_id, MemoryPurgeTombstone.requested_at >= Message.created_at,
+    ).correlate(Message).exists()
+    return dict((await session.execute(select(Message.id, Message.text).join(
+        Window, Window.id == Message.window_id,
+    ).where(
+        Message.id.in_(message_ids), Message.recovery_record_only.is_(False),
+        Message.recall_attempted_at.is_(None), active_message(), completed_actor_message(), delivered_reply(),
+        Window.visibility == "subject_private", Window.actor_id == actor_id, Window.subject_id == subject_id,
+        Window.archived.is_(False), Window.contact_unavailable_reason.is_(None),
+        ~invalid_input, ~forgotten, ~open_purge_exists(subject_id),
+    ))).tuples().all())
+
+
 class ContextCompiler:
     def __init__(
         self,
@@ -880,7 +911,7 @@ class ContextCompiler:
 
         try:
             from ling.infra.memory_privacy import active_message
-            from ling.infra.models import Message, Window
+            from ling.infra.models import MemoryPurgeTombstone, Message, Window
 
             store = OpenLoopStore(data_dir / OPEN_LOOPS_FILENAME)
             refs = {
@@ -899,6 +930,10 @@ class ContextCompiler:
                         Message.id.in_(refs), Message.role == "user", Message.sender_subject_id == subject_id,
                         Message.recovery_record_only.is_(False), active_message(), Window.actor_id == self._actor_id,
                         Window.archived.is_(False), Window.visibility == audience.value,
+                        ~select(MemoryPurgeTombstone.id).where(
+                            MemoryPurgeTombstone.subject_id == subject_id,
+                            MemoryPurgeTombstone.requested_at >= Message.created_at,
+                        ).correlate(Message).exists(),
                         Window.id == snapshot.window_id if is_group else Window.subject_id == subject_id,
                         Message.turn_id.is_distinct_from(current_turn_id) if current_turn_id else true(),
                     )))
@@ -994,11 +1029,22 @@ class ContextCompiler:
             entries = SelfCanonStore(data_dir / SELF_CANON_FILENAME).list_active(
                 self._actor_id, subject_id=subject_id, is_group=is_group, now=now,
             )
+            refs = {entry.source_message_id for entry in entries if entry.source_message_id}
+            if refs:
+                async with self._session.begin_nested():
+                    texts = await visible_statements(
+                        self._session, actor_id=self._actor_id, subject_id=subject_id, message_ids=refs,
+                    ) if not is_group else {}
+                entries = [
+                    entry for entry in entries if not entry.source_message_id
+                    or entry.statement in texts.get(entry.source_message_id, "")
+                ]
             text = render_self_canon_hint(entries)
             if text:
                 contributions.append(ContextContribution(
                     lane="self_state", text=text, origin=Origin.model_inference,
                     visibility=Visibility.public if is_group else Visibility.subject_private,
+                    source_event_ids=[f"message:{e.source_message_id}" for e in entries if e.source_message_id],
                     token_budget=240,
                 ))
         except Exception as exc:  # noqa: BLE001 - 自述台账失败不阻断对话
@@ -3227,7 +3273,9 @@ class ContextCompiler:
             if visible_refs and experience.projection:
                 context_sources.add(experience.projection)
         for contribution in contributions:
-            if contribution.lane in {"relationship", "goals"}:
+            if contribution.lane == "relationship" or (
+                contribution.lane in {"goals", "self_state"} and contribution in living_contributions
+            ):
                 for ref in contribution.source_event_ids:
                     if ref.startswith("message:"):
                         # Only incoming messages have a platform history grant. The role's
