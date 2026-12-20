@@ -64,6 +64,10 @@ from ling.ports.tool_ids import TOOL_IDS_BY_WIRE_NAME as _TOOL_IDS_BY_WIRE_NAME
 from ling.ports.tool_ids import TOOL_WIRE_NAMES as _TOOL_WIRE_NAMES
 
 
+class _InvalidToolFragment(ValueError):
+    """流已涉及工具，不能按尚未输出的普通请求切换备用。"""
+
+
 def _object(data: str) -> dict[str, Any] | None:
     try:
         value = json.loads(data)
@@ -96,6 +100,19 @@ async def _stream_frames(response: httpx.Response) -> AsyncIterator[dict[str, An
         yield _object("\n".join(parts))
 
 
+def _has_tool_frame(choices: object) -> bool:
+    if not isinstance(choices, list):
+        return False
+    for choice in choices:
+        if isinstance(choice, dict):
+            delta = choice.get("delta")
+            if choice.get("finish_reason") == "tool_calls" or (
+                isinstance(delta, dict) and delta.get("tool_calls") is not None
+            ):
+                return True
+    return False
+
+
 def _valid_choices(choices: object) -> bool:
     if choices is None:
         return True  # 用量、心跳或单独的错误事件
@@ -108,9 +125,6 @@ def _valid_choices(choices: object) -> bool:
         if delta is None:
             continue
         if not isinstance(delta, dict) or not isinstance(delta.get("content"), str | None):
-            return False
-        calls = delta.get("tool_calls")
-        if calls is not None and (not isinstance(calls, list) or any(not isinstance(c, dict) for c in calls)):
             return False
     return True
 
@@ -262,7 +276,7 @@ class OpenAICompatibleProvider(ModelUsageTracker):
                         )
                     async for parsed in _stream_frames(response):
                         if parsed is None or not _valid_choices(parsed.get("choices")):
-                            if assembler.has_open:
+                            if assembler.has_open or (parsed and _has_tool_frame(parsed.get("choices"))):
                                 raise ToolStreamError(wire, "malformed", assembler.fragments)
                             wire_state(wire, "stream_error")
                             raise ModelError(ModelErrorKind.error, "供应商返回了损坏的响应片段")
@@ -313,6 +327,8 @@ class OpenAICompatibleProvider(ModelUsageTracker):
                                 yield ModelChunk(done=True, finish_reason=str(finish))
                     if assembler.has_open:
                         raise ToolStreamError(wire, None, assembler.fragments)
+        except _InvalidToolFragment:
+            raise ToolStreamError(wire, "malformed", assembler.fragments) from None
         except httpx.TimeoutException as exc:
             raise ModelError(
                 ModelErrorKind.timeout, f"供应商 {self.provider_id} 响应超时", retriable=True
@@ -390,52 +406,55 @@ class _ToolCallAssembler:
 
     def __init__(self) -> None:
         self.fragments = 0
-        self._order: list[int] = []
+        self._unindexed = False
         self._entries: dict[int, dict[str, Any]] = {}
 
     def _entry(self, index: int) -> dict[str, Any]:
         if index not in self._entries:
             self._entries[index] = {"id": "", "name": "", "arguments": ""}
-            self._order.append(index)
         return self._entries[index]
 
     def feed(self, deltas: object) -> list[ModelChunk]:
-        """吃一个 ``delta.tool_calls``（可能是 None / 列表 / 脏数据）。"""
-        if not isinstance(deltas, list):
+        """只把同一索引、身份一致的合法分片追加到调用。"""
+        if deltas is None:
             return []
+        if not isinstance(deltas, list):
+            raise _InvalidToolFragment
         out: list[ModelChunk] = []
         for raw in deltas:
             if not isinstance(raw, dict):
-                continue
-            # Some gateways emit an empty slot before either prose or a real call.
-            # Unknown fields or any actual payload must still require a proper end.
+                raise _InvalidToolFragment
+            index = raw.get("index", 0)
+            call_id = raw.get("id")
             function = raw.get("function")
             if (
-                raw.keys() <= {"index", "type", "id", "function"}
-                and raw.get("type") in (None, "function")
-                and raw.get("id") in (None, "")
-                and (function is None or (
-                    isinstance(function, dict) and function.keys() <= {"name", "arguments"}
-                    and all(value in (None, "") for value in function.values())
-                ))
+                type(index) is not int or index < 0
+                or not isinstance(call_id, str | None)
+                or raw.get("type") not in (None, "function")
+                or not isinstance(function, dict | None)
             ):
+                raise _InvalidToolFragment
+            function = function or {}
+            name_part = function.get("name")
+            args_part = function.get("arguments")
+            if not isinstance(name_part, str | None) or not isinstance(args_part, str | None):
+                raise _InvalidToolFragment
+
+            # 兼容端点的空占位不占用索引。先验类型，避免把 false、0 等误当成空片段。
+            if not (call_id or name_part or args_part):
+                if raw.keys() - {"index", "type", "id", "function"} or function.keys() - {"name", "arguments"}:
+                    raise _InvalidToolFragment
                 continue
             self.fragments += 1
-            try:
-                index = int(raw.get("index", len(self._order)))
-            except (TypeError, ValueError):
-                index = len(self._order)
+            # 兼容一次给出整个调用的无索引响应。已有分片时不能按到达顺序猜归属。
+            if self._unindexed or ("index" not in raw and self.has_open):
+                raise _InvalidToolFragment
+            self._unindexed = "index" not in raw
             is_new_index = index not in self._entries
             entry = self._entry(index)
-            call_id = raw.get("id")
-            name_part = ""
-            args_part: str | None = None
-            if isinstance(function, dict):
-                if isinstance(function.get("name"), str):
-                    name_part = function["name"]
-                if isinstance(function.get("arguments"), str):
-                    args_part = function["arguments"]
-            if isinstance(call_id, str) and call_id and not entry["id"]:
+            if call_id:
+                if entry["id"] and entry["id"] != call_id:
+                    raise _InvalidToolFragment
                 entry["id"] = call_id
             if name_part:
                 entry["name"] += name_part
@@ -456,16 +475,15 @@ class _ToolCallAssembler:
                         provider_call_id=entry["id"] or None,
                     )
                 )
-            if args_part is not None:
+            if args_part:
                 entry["arguments"] += args_part
-                if args_part:
-                    out.append(
-                        ModelChunk(
-                            kind=ModelChunkKind.tool_call,
-                            tool_arguments_delta=args_part,
-                            provider_call_id=entry["id"] or None,
-                        )
+                out.append(
+                    ModelChunk(
+                        kind=ModelChunkKind.tool_call,
+                        tool_arguments_delta=args_part,
+                        provider_call_id=entry["id"] or None,
                     )
+                )
         return out
 
     @property
@@ -475,8 +493,7 @@ class _ToolCallAssembler:
     def finalize(self) -> list[ModelChunk]:
         """流结束时为每个 index 产出一次"参数已齐全"（幂等，可重复调用）。"""
         out: list[ModelChunk] = []
-        for index in self._order:
-            entry = self._entries[index]
+        for index, entry in self._entries.items():
             out.append(
                 ModelChunk(
                     kind=ModelChunkKind.tool_call,
@@ -490,7 +507,7 @@ class _ToolCallAssembler:
                     tool_call_complete=True,
                 )
             )
-        self._order.clear()
+        self._unindexed = False
         self._entries.clear()
         return out
 
