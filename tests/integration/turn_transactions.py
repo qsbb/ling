@@ -22,7 +22,7 @@ class _StopRead:
 
 
 @asynccontextmanager
-async def observe_wait(env):
+async def observe_wait(env, *, expected_phases=None):
     """Use a separate pool so observation never waits for the request to check in."""
     inspector = db.build_engine(env.settings, pool_size=1, max_overflow=0)
     watching = ContextVar("observing_request", default=False)
@@ -129,7 +129,9 @@ async def observe_wait(env):
         event.remove(Engine, "invalidate", invalidated)
         event.remove(Engine, "checkin", returned)
         await inspector.dispose()
-    assert len(samples) >= 2
+    if expected_phases is not None:
+        assert [s[0] for s in samples] == expected_phases, samples
+    assert len(samples) >= 2, samples
     for phase, active, rows, all_discarded in samples:
         assert active is not None, phase
         assert rows or all_discarded, phase
