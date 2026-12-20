@@ -298,6 +298,7 @@ async def timeline(
                 "origin": e.origin,
                 "visibility": e.visibility,
                 "revision": e.revision,
+                **({"original_revision": e.original_revision} if e.original_revision is not None else {}),
                 "occurred_at": e.occurred_at.isoformat() if e.occurred_at else None,
                 "window_id": e.window_id,
                 "summary": _summarize(e.type, e.payload or {}),

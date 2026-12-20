@@ -6,10 +6,11 @@ import asyncio
 
 import pytest
 from sqlalchemy import text
+from sqlalchemy.exc import IntegrityError
 
 from ling.contracts.v1 import Origin
 from ling.infra import db
-from ling.infra.models import ActorState
+from ling.infra.models import ActorEvent, ActorState
 from ling.kernel.turn import ActorSequencer, StaleRevisionError
 
 ACTOR = "shared-actor"
@@ -157,3 +158,36 @@ async def test_persona_and_chat_publish_both_events_when_their_commits_overlap(l
     ]
     assert events[0]["id"] != events[1]["id"]
     assert events[1]["window_id"] == window_id
+
+
+async def test_direct_duplicate_revision_is_rejected_by_the_database(web_env):
+    async with db.session_scope() as seed:
+        assert await _write(seed, "first") == 1
+    with pytest.raises(IntegrityError) as exc:
+        async with db.session_scope() as session:
+            session.add(ActorEvent(
+                id="different-event", actor_id=ACTOR, persona_id="other-persona",
+                type="second", origin=Origin.user_statement.value, visibility="subject_private",
+                revision=1, payload={"name": "second"},
+            ))
+    assert "uq_actor_event_revision" in str(exc.value)
+    assert await _read() == (1, [("first", 1)])
+
+
+
+async def test_timeline_exposes_the_old_revision_only_for_mapped_events(logged_in):
+    async with db.session_scope() as session:
+        session.add_all([
+            ActorEvent(
+                id="mapped", actor_id=logged_in.settings.actor_id, persona_id="p", type="turn.completed",
+                origin=Origin.model_inference.value, visibility="subject_private", revision=3, original_revision=2,
+            ),
+            ActorEvent(
+                id="normal", actor_id=logged_in.settings.actor_id, persona_id="p", type="turn.completed",
+                origin=Origin.model_inference.value, visibility="subject_private", revision=4,
+            ),
+        ])
+    timeline = (await logged_in.client.get("/v1/actor/timeline")).json()["events"]
+    assert [(e["id"], e["revision"]) for e in timeline] == [("normal", 4), ("mapped", 3)]
+    assert "original_revision" not in timeline[0]
+    assert timeline[1]["original_revision"] == 2

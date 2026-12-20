@@ -252,7 +252,10 @@ class ActorEvent(Base):
     """权威角色事件时间线（ActorSequencer 唯一写入）。"""
 
     __tablename__ = "actor_events"
-    __table_args__ = (Index("ix_actor_events_actor_time", "actor_id", "occurred_at"),)
+    __table_args__ = (
+        Index("ix_actor_events_actor_time", "actor_id", "occurred_at"),
+        UniqueConstraint("actor_id", "revision", name="uq_actor_event_revision"),
+    )
 
     id: Mapped[str] = mapped_column(String(64), primary_key=True)
     actor_id: Mapped[str] = mapped_column(String(64), index=True)
@@ -269,6 +272,8 @@ class ActorEvent(Base):
     causation_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
     correlation_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
     revision: Mapped[int] = mapped_column(Integer, default=0)
+    # Only set on ambiguous or displaced legacy events. References use the immutable id.
+    original_revision: Mapped[int | None] = mapped_column(Integer, nullable=True)
     payload: Mapped[dict] = mapped_column(JSON, default=dict)
 
 
@@ -1446,6 +1451,9 @@ class ActorState(Base):
 
     actor_id: Mapped[str] = mapped_column(String(64), primary_key=True)
     revision: Mapped[int] = mapped_column(Integer, default=0)
+    # Migration provenance for restoring an untouched counter on downgrade.
+    original_revision: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    repaired_revision: Mapped[int | None] = mapped_column(Integer, nullable=True)
     persona_id: Mapped[str] = mapped_column(String(64))
     last_event_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True
