@@ -26,6 +26,7 @@ from typing import TYPE_CHECKING, Any, TypedDict, cast
 
 from pydantic import ValidationError
 from sqlalchemy import delete, select, update
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -587,17 +588,39 @@ class ActorSequencer:
         self._actor_id = actor_id
         self._persona_id = persona_id
 
-    async def _state(self) -> ActorState:
-        state = await self._session.get(ActorState, self._actor_id)
-        if state is None:
-            state = ActorState(actor_id=self._actor_id, revision=0, persona_id=self._persona_id)
-            self._session.add(state)
-            await self._session.flush()
-        return state
+    async def _current_revision(self) -> int:
+        revision = await self._session.scalar(
+            select(ActorState.revision).where(ActorState.actor_id == self._actor_id)
+        )
+        return int(revision or 0)
 
     async def next_revision(self) -> int:
-        state = await self._state()
-        return int(state.revision) + 1
+        """只读预览，真正的序号在事件所在事务内分配。"""
+        return await self._current_revision() + 1
+
+    async def _advance(self, expected: int | None) -> int:
+        # PostgreSQL rechecks this predicate against the winning row after
+        # waiting for a concurrent writer. A cached ORM instance cannot do so.
+        now = utcnow()
+        changes = {"revision": ActorState.revision + 1, "last_event_at": now}
+        if expected is not None and expected != 0:
+            # Never manufacture a missing row for a stale nonzero expectation.
+            statement = update(ActorState).where(
+                ActorState.actor_id == self._actor_id, ActorState.revision == expected,
+            ).values(**changes).returning(ActorState).execution_options(synchronize_session=False)
+            row = await self._session.scalar(statement.execution_options(populate_existing=True))
+        else:
+            insert = pg_insert(ActorState).values(
+                actor_id=self._actor_id, persona_id=self._persona_id, revision=1, last_event_at=now,
+            ).on_conflict_do_update(
+                index_elements=[ActorState.actor_id], set_=changes,
+                where=ActorState.revision == 0 if expected == 0 else None,
+            ).returning(ActorState)
+            row = await self._session.scalar(insert.execution_options(populate_existing=True))
+        if row is None:
+            current = await self._current_revision()
+            raise StaleRevisionError(f"角色状态已推进到 revision {current}，期望 {expected}")
+        return int(row.revision)
 
     async def commit_event(
         self,
@@ -611,13 +634,7 @@ class ActorSequencer:
         expected_revision: int | None = None,
         causation_id: str | None = None,
     ) -> ActorEvent:
-        state = await self._state()
-        if expected_revision is not None and int(state.revision) != expected_revision:
-            raise StaleRevisionError(
-                f"角色状态已推进到 revision {state.revision}，期望 {expected_revision}"
-            )
-        state.revision = int(state.revision) + 1
-        state.last_event_at = utcnow()
+        revision = await self._advance(expected_revision)
         event = ActorEvent(
             id=new_id("evt"),
             actor_id=self._actor_id,
@@ -630,7 +647,7 @@ class ActorSequencer:
             occurred_at=utcnow(),
             observed_at=utcnow(),
             causation_id=causation_id,
-            revision=state.revision,
+            revision=revision,
             payload=payload,
         )
         self._session.add(event)
