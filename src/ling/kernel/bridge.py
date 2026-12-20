@@ -3764,7 +3764,7 @@ class InboundBridge:
         recall_result = None
         target = ReplyReceiptTarget(window_id, turn_id, attempt, None)
         async for event in platform_events(
-            queue, target=target, actor_id=self._actor_id, timeout=TURN_WAIT_TIMEOUT_SECONDS,
+            queue, target=target, actor_id=self._actor_id, subject_id=subject_id, timeout=TURN_WAIT_TIMEOUT_SECONDS,
         ):
             if event.event == "turn.timeout":
                 # **超时不等于没内容**：已经流出来的部分还在（`CancelRegistry`

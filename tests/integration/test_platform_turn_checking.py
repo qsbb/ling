@@ -44,9 +44,10 @@ def _lose_completion(monkeypatch, mode):
             else:
                 payload.setdefault("suppressed", False)
                 payload.setdefault("staged", mode == "private")
-                payload.setdefault("message_id", await self._session.scalar(select(Message.id).filter_by(
-                    turn_id=payload["turn_id"], role="actor", attempt=payload["attempt"],
-                )))
+                if "message_id" not in payload:
+                    payload["message_id"] = await self._session.scalar(select(Message.id).filter_by(
+                        turn_id=payload["turn_id"], role="actor", attempt=payload["attempt"],
+                    ))
         return await commit(self, **kwargs)
 
     monkeypatch.setattr(ActorSequencer, "commit_event", save)
@@ -220,3 +221,55 @@ async def test_checking_decisions_attempts_and_contiguous_receipts(web_env):
         assert (await read())[1]["parts_sent"] == 2
         op.payload = {**op.payload, "reply_attempt": 1}
         assert (await read())[0] == "turn.checking"
+
+
+@pytest.mark.parametrize("invalid", ["expired", "recalled", "subject"])
+async def test_checked_inbound_requires_live_event_and_reply(logged_in, monkeypatch, invalid):
+    from unittest.mock import AsyncMock
+
+    platform = onebot.FakeOneBot()
+    connector = onebot._install(logged_in, platform)
+    await onebot._bind(logged_in)
+    candidates = _lose_completion(monkeypatch, "unverified")
+    response = (await onebot._post(logged_in, onebot._event_body())).json()
+    assert response["handled_as"] == "pending"
+    turn_id, = candidates
+    async with session_scope() as db:
+        actor = (await db.scalars(select(Message).filter_by(turn_id=turn_id, role="actor"))).one()
+        event = (await db.scalars(select(ActorEvent).filter_by(causation_id=turn_id, type="turn.completed"))).one()
+        event.payload = {**event.payload, "suppressed": False, "staged": False, "message_id": actor.id}
+        if invalid == "expired":
+            event.valid_until = utcnow() - timedelta(seconds=1)
+        elif invalid == "recalled":
+            actor.recall_attempted_at = utcnow()
+        else:
+            event.subject_id = "different"
+        window = await db.get_one(groups.Window, actor.window_id)
+        connector._ling_instance_key = window.trusted_instance_key
+    monkeypatch.setattr(worker, "_group_reply_connector", AsyncMock(return_value=connector))
+    await worker.handle_delivery_reconcile({})
+    assert not platform.sent
+    async with session_scope() as db:
+        marker = (await db.scalars(select(Operation).filter_by(kind="turn.checking"))).one()
+        assert marker.state in {"cancelled", "proposed"}
+
+
+async def test_expired_checking_jobs_outside_batch_never_fail_or_regenerate(web_env, monkeypatch):
+    from ling.domains.goals import delivery_reconcile
+
+    monkeypatch.setattr(delivery_reconcile, "RECONCILE_BATCH", 1)
+    now = utcnow()
+    async with session_scope() as db:
+        for i, reason in enumerate(("turn_checking", "turn_dispatching")):
+            db.add(DeferredReply(
+                id=f"waiting-{i}", actor_id="actor_ling", window_id="window", source_turn_id=f"source-{i}",
+                state="claimed", reason=reason, chosen_due_at=now - timedelta(minutes=10),
+                hard_deadline_at=now - timedelta(minutes=5), lease_until=now - timedelta(seconds=30),
+                model_started_at=now - timedelta(minutes=9),
+            ))
+    await worker.handle_deferred_reply_sweep({})
+    async with session_scope() as db:
+        rows = list(await db.scalars(select(DeferredReply).order_by(DeferredReply.id)))
+        assert [(row.state, row.reason) for row in rows] == [
+            ("uncertain", "turn_checking"), ("uncertain", "turn_dispatching"),
+        ]

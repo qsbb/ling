@@ -218,10 +218,20 @@ async def _actor_reply(
     if (type(expected) is not int or expected < 1 or (turn and turn.attempt != expected)
             or (not turn and "reply_attempt" in op.payload)):
         raise _ChangedReply
-    if op.payload.get("reason") == "turn_checking" and (
-        not turn or turn.state != "completed" or not op.payload.get("reply_message_id")
-    ):
-        raise _ChangedReply
+    if op.payload.get("reason") == "turn_checking":
+        from ling.infra.models import ActorEvent
+
+        event_id = op.payload.get("reply_event_id")
+        if not turn or turn.state != "completed" or not event_id or not op.payload.get("reply_message_id"):
+            raise _ChangedReply
+        event = await session.get(ActorEvent, event_id, populate_existing=True)
+        if (not event or event.type != "turn.completed" or event.causation_id != turn_id
+                or event.actor_id != op.actor_id or event.subject_id != op.subject_id
+                or event.window_id != turn.window_id or (event.valid_until and event.valid_until <= datetime.now(UTC))
+                or event.payload.get("message_id") != op.payload["reply_message_id"]
+                or event.payload.get("attempt") != expected or event.payload.get("suppressed") is not False
+                or event.payload.get("staged") is not False):
+            raise _ChangedReply
     if turn and turn.state == "failed":
         raise _ChangedReply
     if turn and turn.state not in {"completed", "stopped"}:
@@ -243,7 +253,7 @@ async def _actor_reply(
     if (window.archived or window.contact_unavailable or window.actor_id != op.actor_id
             or (op.payload.get("reason") == "turn_checking"
                 and (op.payload.get("instance") != list(window.trusted_instance_key or ())
-                     or row.state != "completed"))
+                     or row.state != "completed" or row.recall_attempted_at))
             or op.payload.get("reply_window_id", window.id) != window.id
             or op.payload.get("reply_message_id", row.id) != row.id
             or op.payload.get("reply_plan") != f"plan_{turn_id}"

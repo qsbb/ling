@@ -1942,9 +1942,17 @@ async def _deferred_sweep_once(*, now: datetime | None = None) -> dict[str, int]
     第 3 步不在这里做，因为生成要调模型（几十秒），不能待在扫描的短事务里。
     """
     from ling.domains.deferred import service as deferred
+    from ling.infra.models import DeferredReply
 
     counts = {"requeued": 0, "failed": 0, "expired": 0}
+    now = now or utcnow()
     async with session_scope() as session:
+        # The bounded reconciliation batch may have skipped expired claims.
+        # Expiry ends permission to send, but cannot disprove a commit or receipt.
+        await session.execute(update(DeferredReply).where(
+            DeferredReply.state == "claimed", DeferredReply.reason.in_(("turn_checking", "turn_dispatching")),
+            (DeferredReply.lease_until <= now) | (DeferredReply.hard_deadline_at <= now),
+        ).values(state="uncertain", lease_owner=None, lease_until=None))
         reclaimed = await deferred.reclaim_expired_leases(session, now=now)
         counts["requeued"] = reclaimed["requeued"]
         counts["failed"] = reclaimed["failed"]
@@ -2275,7 +2283,7 @@ async def _run_deferred_turn(
 
     target = ReplyReceiptTarget(window_id, turn_id, int(turn.attempt), None)
     async for event in platform_events(
-        queue, target=target, actor_id=settings.actor_id, timeout=float(HARD_DEADLINE_SECONDS),
+        queue, target=target, actor_id=settings.actor_id, subject_id=subject_id, timeout=float(HARD_DEADLINE_SECONDS),
     ):
         name, data = event.event, cast(dict, event.data)
         if name == "turn.timeout":
@@ -2368,10 +2376,11 @@ async def _recheck_deferred() -> None:
                 Turn.window_id == row.window_id, Turn.client_turn_id == f"deferred:{job_id}",
             ))
             if not turn_id:
+                row.updated_at = utcnow()
                 continue
             # A deferred job creates exactly one new logical turn. Never borrow a retry.
             target = ReplyReceiptTarget(row.window_id, turn_id, 1, None)
-            result = await saved_result(session, target, row.actor_id)
+            result = await saved_result(session, target, row.actor_id, subject_id=row.subject_id)
             data: dict = result.data
             message = data.get("message") or {}
             now = utcnow()
@@ -3723,7 +3732,7 @@ async def _reply_in_group_window(  # noqa: ANN001
     from ling.kernel.platform_turn import platform_events, remember_check
 
     target = ReplyReceiptTarget(window.id, turn.id, reply_attempt, None)
-    async for event in platform_events(queue, target=target, actor_id=settings.actor_id, timeout=180.0):
+    async for event in platform_events(queue, target=target, actor_id=settings.actor_id, subject_id=subject_id, timeout=180.0):
         name, data = event.event, cast(dict, event.data)
         if name == "turn.receipts":
             if evidence is not None:
@@ -3762,6 +3771,10 @@ async def _reply_in_group_window(  # noqa: ANN001
                 if evidence is not None:
                     evidence.status, evidence.reason = "model_silence", f"self_recall_{recall['state']}"
                 return False, recall["note"]
+            if data.get("decision") == "deferred_by_floor":
+                if evidence is not None:
+                    evidence.status, evidence.reason = "rule_skip", "deferred_by_floor"
+                return False, "本轮未取得发言权"
             if evidence is not None and data.get("decision") == "silence":
                 action = getattr(qq_browse, "participation", None)
                 evidence.status, evidence.reason = "model_silence", (
@@ -5032,7 +5045,9 @@ async def handle_attention_tick(payload: dict) -> None:
                         if result.focused:
                             result = await scheduler.confirm_focused_action(result)
                         replied += 1
-                    elif delivery_evidence.status == "model_silence" and not delivery_evidence.reason.startswith("self_recall_"):
+                    elif ((delivery_evidence.status == "model_silence"
+                           and not delivery_evidence.reason.startswith("self_recall_"))
+                          or delivery_evidence.reason in {"turn.superseded", "turn.deferred", "deferred_by_floor"}):
                         text_delivered = None
                         result = await scheduler.mark_reply_inactive(result, reason=delivery_evidence.reason)
                     elif delivery_evidence.status == "waiting":

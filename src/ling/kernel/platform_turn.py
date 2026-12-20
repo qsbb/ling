@@ -7,7 +7,7 @@ import logging
 from collections.abc import AsyncIterator
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import select, true
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ling.domains.conversation.service import ReplyReceiptTarget
@@ -37,7 +37,7 @@ def _matches(item: TurnStreamEvent, target: ReplyReceiptTarget) -> bool:
 
 
 async def platform_events(
-    queue: asyncio.Queue, *, target: ReplyReceiptTarget, actor_id: str, timeout: float,
+    queue: asyncio.Queue, *, target: ReplyReceiptTarget, actor_id: str, subject_id: str, timeout: float,
 ) -> AsyncIterator[TurnStreamEvent]:
     """Accept a single matching outcome. Deltas prove reading, never delivery."""
     deferred = None
@@ -68,7 +68,7 @@ async def platform_events(
         elif item.event in {"turn.checking", "turn.resumed"}:
             break
 
-    result = await recheck(target, actor_id, item)
+    result = await recheck(target, actor_id, item, subject_id=subject_id)
     saved_delay = result.data.get("deferred")
     if result.event == "turn.completed" and isinstance(saved_delay, dict):
         yield TurnStreamEvent("turn.deferred", saved_delay)
@@ -76,7 +76,7 @@ async def platform_events(
 
 
 async def recheck(
-    target: ReplyReceiptTarget, actor_id: str, item: TurnStreamEvent | None = None,
+    target: ReplyReceiptTarget, actor_id: str, item: TurnStreamEvent | None = None, *, subject_id: str,
 ) -> TurnStreamEvent:
     try:
         async with asyncio.timeout(5):
@@ -85,7 +85,7 @@ async def recheck(
             if item and item.event == "turn.checking" and verify:
                 candidate = await verify(item)
             async with db.independent_session_scope() as session:
-                return await saved_result(session, target, actor_id, candidate)
+                return await saved_result(session, target, actor_id, candidate, subject_id=subject_id)
     except Exception as exc:  # A missing connection cannot prove that the write failed.
         logger.warning("轮次确认暂不可用 turn=%s attempt=%s type=%s",
                        target.turn_id, target.attempt, type(exc).__name__)
@@ -94,7 +94,7 @@ async def recheck(
 
 async def saved_result(
     session: AsyncSession, target: ReplyReceiptTarget, actor_id: str,
-    candidate: TurnStreamEvent | None = None,
+    candidate: TurnStreamEvent | None = None, *, subject_id: str | None = None,
 ) -> TurnStreamEvent:
     pair = (await session.execute(select(Turn, Window).join(Window, Window.id == Turn.window_id).where(
         Turn.id == target.turn_id, Turn.window_id == target.window_id, Window.actor_id == actor_id,
@@ -113,14 +113,16 @@ async def saved_result(
     if turn.state != "completed":
         return checking
 
-    events = [payload for payload in await session.scalars(select(ActorEvent.payload).where(
+    events = [event for event in await session.scalars(select(ActorEvent).where(
         ActorEvent.causation_id == turn.id, ActorEvent.window_id == window.id,
         ActorEvent.actor_id == actor_id, ActorEvent.type == "turn.completed",
-    )) if type(payload.get("attempt")) is int and payload["attempt"] == target.attempt
-        and payload.get("turn_id") == turn.id and payload.get("window_id") == window.id]
+        ActorEvent.subject_id == subject_id if subject_id else true(),
+        ActorEvent.valid_until.is_(None) | (ActorEvent.valid_until > utcnow()),
+    )) if type(event.payload.get("attempt")) is int and event.payload["attempt"] == target.attempt
+        and event.payload.get("turn_id") == turn.id and event.payload.get("window_id") == window.id]
     if len(events) != 1:
         return checking
-    payload = events[0]
+    payload = events[0].payload
     data: dict[str, Any] = {"state": "completed", "turn_id": turn.id, "attempt": turn.attempt}
     if payload.get("recall_result"):
         data.update(decision="recall", recall_result=payload["recall_result"])
@@ -131,6 +133,7 @@ async def saved_result(
     elif payload.get("suppressed") is True:
         data.update(decision="deferred_by_floor", suppressed_reason="本轮未取得发言权")
     elif (payload.get("staged") is True and payload.get("suppressed") is False
+          and "message_id" in payload and payload["message_id"] is None
           and candidate and candidate.event == "turn.completed" and _matches(candidate, target)
           and candidate.data.get("turn_id") == turn.id and candidate.data.get("attempt") == turn.attempt
           and candidate.data.get("staged_reply") is not None):
@@ -140,12 +143,18 @@ async def saved_result(
             Message.id == payload["message_id"], Message.turn_id == turn.id, Message.window_id == window.id,
             Message.attempt == turn.attempt, Message.role == "actor", Message.state == "completed",
             Message.retracted_at.is_(None), Message.recalled_at.is_(None), Message.memory_hidden_at.is_(None),
-            Message.recovery_record_only.is_(False),
+            Message.recovery_record_only.is_(False), Message.recall_attempted_at.is_(None),
         ))
         if not row or not row.text or row.pending_group_delivery or row.delivery_confirmed_at:
             return checking
-        data.update(message=dict(message_id=row.id, text=row.text, output_modality=row.output_modality,
-                                 speech_state=row.speech_state))
+        if (candidate and candidate.event == "turn.completed" and _matches(candidate, target)
+                and candidate.data.get("turn_id") == turn.id and candidate.data.get("attempt") == turn.attempt
+                and isinstance(message := candidate.data.get("message"), dict)
+                and message.get("message_id") == row.id):
+            return candidate
+        data.update(reply_event_id=events[0].id, message=dict(
+            message_id=row.id, text=row.text, output_modality=row.output_modality, speech_state=row.speech_state,
+        ))
     else:
         return checking
     return TurnStreamEvent("turn.completed", data)
@@ -174,7 +183,7 @@ async def _previous_delivery(
         if (type(total) is not int or total <= 0 or type(part) is not int or not 1 <= part <= total
                 or data.get("parts_total") != total or data.get("channel") != window.channel
                 or data.get("window_ref") != window.platform_reference
-                or (window.trusted_instance_key and data.get("target_instance_id") is not None
+                or (window.trusted_instance_key and window.channel == "onebot"
                     and data.get("target_instance_id") != window.trusted_instance_key[1])
                 or (window.visibility != "group_scope" and op.subject_id != window.subject_id)
                 or type(data.get("reply_attempt")) is not int or data["reply_attempt"] != target.attempt):
@@ -245,12 +254,12 @@ async def reconcile_checks() -> None:
             marker.updated_at = utcnow()
             info = marker.payload
             target = ReplyReceiptTarget(info["reply_window_id"], info["turn_id"], info["reply_attempt"], None)
-            result = await saved_result(session, target, marker.actor_id)
+            result = await saved_result(session, target, marker.actor_id, subject_id=marker.subject_id)
             data: dict = result.data
-            if result.event == "turn.checking" or (marker.state == "running" and result.event != "turn.receipts"):
-                continue
             if result.event == "turn.superseded":
                 marker.state = "cancelled"
+                continue
+            if result.event == "turn.checking" or (marker.state == "running" and result.event != "turn.receipts"):
                 continue
             source = await session.get(Message, info["source_id"]) if info.get("source_id") else None
             window = await session.get(Window, target.window_id)
@@ -281,7 +290,8 @@ async def reconcile_checks() -> None:
                       and source.turn_id == target.turn_id and source.sender_subject_id == marker.subject_id):
                     marker.kind = "delivery.pending"
                     marker.payload = {**info, "reply_plan": f"plan_{target.turn_id}",
-                                      "reason": "turn_checking", "reply_message_id": message["message_id"]}
+                                      "reason": "turn_checking", "reply_message_id": message["message_id"],
+                                      "reply_event_id": data["reply_event_id"]}
             if outcome:
                 marker.state = "succeeded"
                 marker.detail = outcome
