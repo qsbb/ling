@@ -34,9 +34,11 @@ import logging
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
+from functools import partial
 from typing import Any
 
 from ling.infra.models import DEFAULT_INSTANCE_ID
+from ling.settings.connector_fields import SCOPE_ACCESS, SCOPES
 from ling.settings.connector_service import (
     ConnectorServiceError,
     SwapOutcome,
@@ -93,6 +95,8 @@ class ConnectorRuntime:
         values: dict[str, Any] | None = None,
     ) -> None:
         key = (scope, instance_id)
+        if key in self._plans and self._plans[key] is not factory:
+            raise ValueError(f"重复注册接入器实例工厂 {scope}/{instance_id}")
         self._plans[key] = factory
         if instances is not None:
             self._instances[key] = instances
@@ -119,7 +123,32 @@ class ConnectorRuntime:
     def register_factory(
         self, scope: str, factory: Callable[[str, dict[str, Any]], Awaitable[SwapPlan]]
     ) -> None:
+        if scope in self._factories and self._factories[scope] is not factory:
+            raise ValueError(f"重复注册接入器协议工厂 {scope}")
         self._factories[scope] = factory
+
+    def registration_status(self, instance_id: str = DEFAULT_INSTANCE_ID) -> dict[str, str]:
+        """只读装配信息。既不调用工厂，也不枚举账号、配置和运行时对象。"""
+        scopes = set(SCOPES) | self._factories.keys() | {scope for scope, _ in self._plans}
+        return {
+            scope: (
+                "settings" if scope == SCOPE_ACCESS else
+                "instance" if (scope, instance_id) in self._plans else
+                "factory" if scope in self._factories else "missing"
+            ) for scope in sorted(scopes)
+        }
+
+    def _factory_for(
+        self, scope: str, instance_id: str,
+    ) -> Callable[[dict[str, Any]], Awaitable[SwapPlan]] | None:
+        # Scope defaults are not instance registrations. A later explicit binding
+        # should work whether or not the default has already been used.
+        key = (scope, instance_id)
+        if key in self._plans:
+            return self._plans[key]
+        if scope in self._factories:
+            return partial(self._factories[scope], instance_id)
+        return None
 
     def components(self, scope: str, instance_id: str = DEFAULT_INSTANCE_ID) -> dict[str, Any]:
         return dict(self._instances.get((scope, instance_id)) or {})
@@ -270,15 +299,13 @@ class ConnectorRuntime:
         # 白名单等"下一个请求生效"的 scope 没有需要重建的连接。
         # 但**仍然要记录新快照**：入站判断读的是它。
         key = (scope, instance_id)
-        factory = self._plans.get(key)
-        if factory is None and scope in self._factories:
-            async def factory(candidate: dict[str, Any]) -> SwapPlan:
-                return await self._factories[scope](instance_id, candidate)
-            self._plans[key] = factory
+        factory = self._factory_for(scope, instance_id)
         old_values = dict(self._effective.get((scope, instance_id)) or {})
         old_instances = dict(self._instances.get((scope, instance_id)) or {})
 
         if factory is None:
+            if scope != SCOPE_ACCESS:
+                return SwapOutcome(ok=False, error_code="missing_factory", error_safe="接入器尚未注册启动工厂")
             self._effective[key] = dict(values)
             timings["listener_ready_at"] = round(time.monotonic() - started, 4)
             return SwapOutcome(ok=True, health="ok", timings=timings, stop_calls=0)
@@ -382,14 +409,9 @@ class ConnectorRuntime:
         self, scope: str, old_values: dict[str, Any], *, instance_id: str
     ) -> tuple[bool, dict[str, Any]]:
         """用**旧配置**重建实例（旧对象已经 stop，不保证能再 start）。"""
-        key = (scope, instance_id)
-        factory = self._plans.get(key)
-        if factory is None and scope in self._factories:
-            async def factory(candidate: dict[str, Any]) -> SwapPlan:
-                return await self._factories[scope](instance_id, candidate)
-            self._plans[key] = factory
+        factory = self._factory_for(scope, instance_id)
         if factory is None:
-            return True, {}
+            return scope == SCOPE_ACCESS, {}
         try:
             plan = await factory(dict(old_values))
             instances = await plan.start()

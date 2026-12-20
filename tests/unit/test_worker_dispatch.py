@@ -28,20 +28,21 @@ handler 注册了却没有任何调度来源时，它**等于不存在**：
 ## 四条不变式
 
 1. 每个 `HANDLERS` 里的 topic 必须在 `PERIODIC_JOBS` / `OUTBOX_TOPICS` /
-   `LEGACY_MANUAL_TOPICS` 之一
-2. 后三者里的每个 topic 必须真的注册了 handler
+   `LEGACY_MANUAL_TOPICS` / `LEGACY_OUTBOX_TOPICS` 之一
+2. 声明里的每个 topic 必须真的注册了 handler
 3. `OUTBOX_TOPICS` 里的每个 topic 必须真的有人在 enqueue 它
 4. `LEGACY_MANUAL_TOPICS` 不得同时出现在自动派发源里（否则"手工"就是空话）
 """
 
 from __future__ import annotations
 
+import ast
 import pathlib
-import re
 
 from ling.worker import (
     HANDLERS,
     LEGACY_MANUAL_TOPICS,
+    LEGACY_OUTBOX_TOPICS,
     OUTBOX_TOPICS,
     PERIODIC_JOBS,
     _should_run_maintenance,
@@ -58,7 +59,7 @@ def test_every_handler_has_a_dispatch_source() -> None:
     这是最要紧的一条：`media.describe` 和 `self.timeline` 都是这么白躺的。
     有意不自动跑的，必须在 `LEGACY_MANUAL_TOPICS` 里写出来。
     """
-    dispatched = PERIODIC_TOPICS | OUTBOX_TOPICS | LEGACY_MANUAL_TOPICS
+    dispatched = PERIODIC_TOPICS | OUTBOX_TOPICS | LEGACY_MANUAL_TOPICS | LEGACY_OUTBOX_TOPICS
     orphans = sorted(set(HANDLERS) - dispatched)
     assert not orphans, (
         f"这些 handler 注册了但没有任何派发源：{orphans}\n"
@@ -69,7 +70,7 @@ def test_every_handler_has_a_dispatch_source() -> None:
 
 def test_no_dispatch_entry_without_a_handler() -> None:
     """反过来：声明了要派发却没人注册 handler，会静默什么都不发生。"""
-    declared = PERIODIC_TOPICS | OUTBOX_TOPICS | LEGACY_MANUAL_TOPICS
+    declared = PERIODIC_TOPICS | OUTBOX_TOPICS | LEGACY_MANUAL_TOPICS | LEGACY_OUTBOX_TOPICS
     ghosts = sorted(declared - set(HANDLERS))
     assert not ghosts, f"这些 topic 声明了但没注册 handler：{ghosts}"
 
@@ -89,14 +90,118 @@ def test_periodic_jobs_point_at_the_registered_function() -> None:
         )
 
 
+def _keywords(call: ast.Call) -> dict[str, ast.expr]:
+    return {entry.arg: entry.value for entry in call.keywords if entry.arg is not None}
+
+
+def _additions(node: ast.AST):
+    for call in ast.walk(node):
+        if not (isinstance(call, ast.Call) and isinstance(call.func, ast.Attribute)
+                and call.func.attr == "add" and len(call.args) == 1):
+            continue
+        event = call.args[0]
+        if isinstance(event, ast.Call) and isinstance(event.func, ast.Name) and event.func.id == "OutboxEvent":
+            yield _keywords(event)
+
+
+def _writes(tree: ast.Module):
+    yield from _additions(tree)
+    # Only count calls to the worker helper if its parameter still reaches session.add.
+    forwards = any(
+        isinstance(fields.get("topic"), ast.Name) and fields["topic"].id == "topic"
+        for fn in tree.body if isinstance(fn, ast.AsyncFunctionDef) and fn.name == "_enqueue_once"
+        for fields in _additions(fn)
+    )
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Await) or not isinstance(node.value, ast.Call):
+            continue
+        call = node.value
+        if forwards and isinstance(call.func, ast.Name) and call.func.id == "_enqueue_once":
+            yield _keywords(call)
+    helpers = {node.name: node for node in tree.body if isinstance(node, ast.FunctionDef)}
+    for fn in ast.walk(tree):
+        if not isinstance(fn, ast.AsyncFunctionDef):
+            continue
+        bindings = {target.id: node.value for node in ast.walk(fn) if isinstance(node, ast.Assign)
+                    for target in node.targets if isinstance(target, ast.Name)}
+        for node in ast.walk(fn):
+            if not isinstance(node, ast.Await) or not isinstance(node.value, ast.Call):
+                continue
+            call = node.value
+            if (isinstance(call.func, ast.Attribute) and call.func.attr in {"execute", "scalars"}
+                    and call.args):
+                yield from _insert_fields(call.args[0], bindings, helpers)
+
+
+def _insert_fields(stmt, bindings, helpers):
+    # Follow the actual submitted statement through SQLAlchemy's method chain,
+    # a local variable, or a synchronous builder returning that statement.
+    while isinstance(stmt, ast.Call) and isinstance(stmt.func, ast.Attribute):
+        target = stmt.func.value
+        if stmt.func.attr == "values" and ast.unparse(target) == "insert(OutboxEvent)":
+            if stmt.args and isinstance(stmt.args[0], ast.ListComp):
+                row = stmt.args[0].elt
+                if isinstance(row, ast.Dict):
+                    yield {k.value: v for k, v in zip(row.keys, row.values, strict=True)
+                           if isinstance(k, ast.Constant)}
+            else:
+                yield _keywords(stmt)
+            return
+        stmt = target
+    if isinstance(stmt, ast.Name) and stmt.id in bindings:
+        yield from _insert_fields(bindings[stmt.id], {}, helpers)
+    if isinstance(stmt, ast.Call) and isinstance(stmt.func, ast.Name) and stmt.func.id in helpers:
+        for ret in ast.walk(helpers[stmt.func.id]):
+            if isinstance(ret, ast.Return):
+                yield from _insert_fields(ret.value, {}, {})
+
+
+def _producers(source: str):
+    tree = ast.parse(source)
+    constants = {target.id: node.value.value for node in tree.body if isinstance(node, ast.Assign)
+                 and isinstance(node.value, ast.Constant) for target in node.targets if isinstance(target, ast.Name)}
+    for fields in _writes(tree):
+        state = fields.get("state")
+        if state and (not isinstance(state, ast.Constant) or state.value != "pending"):
+            continue
+        topic = fields.get("topic")
+        for branch in (topic.body, topic.orelse) if isinstance(topic, ast.IfExp) else (topic,):
+            if isinstance(branch, ast.Constant) and isinstance(branch.value, str):
+                yield branch.value
+            if isinstance(branch, ast.Name) and isinstance(constants.get(branch.id), str):
+                yield constants[branch.id]
+
+
 def test_outbox_topics_are_actually_enqueued() -> None:
-    """`OUTBOX_TOPICS` 里的每个 topic 必须真的有人在入队。"""
-    blob = "\n".join(p.read_text(encoding="utf-8") for p in SRC.rglob("*.py"))
-    missing: list[str] = []
-    for topic in sorted(OUTBOX_TOPICS):
-        if not re.search(rf'["\']{re.escape(topic)}["\']', blob):
-            missing.append(topic)
-    assert not missing, f"这些 outbox topic 没人入队：{missing}"
+    produced = set()
+    for path in SRC.rglob("*.py"):
+        source = path.read_text(encoding="utf-8")
+        if "OutboxEvent" in source:
+            produced.update(_producers(source))
+    assert produced == OUTBOX_TOPICS, {
+        "没有生产入口": sorted(OUTBOX_TOPICS - produced), "遗漏的事件主题": sorted(produced - OUTBOX_TOPICS),
+    }
+
+
+def test_producer_guard_rejects_declarations_and_unconnected_helpers():
+    source = """
+OUTBOX_TOPICS = {"only.declared"}
+# session.add(OutboxEvent(topic="comment"))
+"session.add(OutboxEvent(topic='doc'))"
+OutboxEvent(topic="unused")
+session.add(OtherEvent(topic="other"))
+session.add(OutboxEvent(topic="terminal", state="done"))
+session.add(OutboxEvent(topic="direct"))
+async def _enqueue_once(session, topic):
+    session.add(OutboxEvent(topic=topic))
+async def schedule(session):
+    await _enqueue_once(session, topic="forwarded")
+    unused = insert(OutboxEvent).values(topic="unsubmitted")
+    event = insert(OutboxEvent).values(topic="submitted")
+    await session.execute(event)
+"""
+    assert set(_producers(source)) == {"direct", "forwarded", "submitted"}
+    assert set(_producers(source.replace("topic=topic", "topic=ignored"))) == {"direct", "submitted"}
 
 
 def test_legacy_topics_are_not_auto_scheduled() -> None:
@@ -161,11 +266,17 @@ def test_replan_topic_is_enqueued_from_the_turn_side() -> None:
       回读那一条消息即可。
     """
     turn = (SRC / "kernel" / "turn.py").read_text(encoding="utf-8")
-    assert "note_schedule_proposal" in turn, "轮次收尾没有接提议提取的入口"
+    calls = [node for node in ast.walk(ast.parse(turn))
+             if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+             and node.func.id == "note_schedule_proposal"]
+    assert len(calls) == 1, "轮次收尾应有唯一提议提取入口"
     replan = (SRC / "domains" / "agenda" / "replan.py").read_text(encoding="utf-8")
-    assert '"schedule.replan"' in replan
-    payload_block = replan.split('topic="schedule.replan"', 1)[1].split(")", 1)[0]
-    assert '"text"' not in payload_block, "outbox payload 里不该出现聊天原文"
+    payload, = [fields["payload"] for fields in _writes(ast.parse(replan))
+                if isinstance(fields.get("topic"), ast.Constant) and fields["topic"].value == "schedule.replan"]
+    assert isinstance(payload, ast.Dict)
+    assert {ast.literal_eval(key) for key in payload.keys} == {
+        "actor_id", "turn_id", "window_id", "signal_kind", "enqueued_at",
+    }
 
 
 def test_job_intervals_are_sane() -> None:

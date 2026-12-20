@@ -443,6 +443,8 @@ HANDLERS: dict[str, Handler] = {}
 
 def handler(topic: str) -> Callable[[_Handler], _Handler]:
     def register(fn: _Handler) -> _Handler:
+        if topic in HANDLERS and HANDLERS[topic] is not fn:
+            raise ValueError(f"重复注册后台任务 {topic}")
         HANDLERS[topic] = fn
         return fn
 
@@ -2702,7 +2704,7 @@ async def _media_worker_loop(stop: asyncio.Event, *, poll_seconds: float = 2.0) 
             # 而这条事件只由媒体 worker 消费。
             await reclaim_expired_outbox_leases()
             count = 0
-            for topic in (MEDIA_READ_TOPIC, WORK_VIDEO_TOPIC, STICKER_TAG_TOPIC):
+            for topic in MEDIA_CONSUMER_TOPICS:
                 if stop.is_set():
                     break
                 count += await drain_outbox(limit=1, only_topic=topic)
@@ -2740,6 +2742,7 @@ async def run_media_worker_forever(poll_seconds: float = 2.0) -> None:
     处理器——同进程里那等于两套连接池、两次 schema 等待、后者覆盖前者的信号。
     同进程请用 `_media_worker_loop(stop)`。
     """
+    dispatch_manifest()
     from ling.domains.media.jobs import MEDIA_READ_TOPIC as _TOPIC
 
     settings = get_settings()
@@ -8484,9 +8487,8 @@ PERIODIC_JOBS: tuple[PeriodicJob, ...] = (
 
 #: 普通 worker **不认领**的 topic：它们慢（分钟级），放进串行循环会把整条
 #: 队列堵死。每一个都必须有专用 worker 消费，否则事件会永远 pending。
-MEDIA_EXCLUDED_FROM_MAIN_WORKER: frozenset[str] = frozenset(
-    {MEDIA_READ_TOPIC, WORK_VIDEO_TOPIC, STICKER_TAG_TOPIC}
-)
+MEDIA_CONSUMER_TOPICS = (MEDIA_READ_TOPIC, WORK_VIDEO_TOPIC, STICKER_TAG_TOPIC)
+MEDIA_EXCLUDED_FROM_MAIN_WORKER = frozenset(MEDIA_CONSUMER_TOPICS)
 
 # 由 outbox 投递的 topic（不是周期任务，是事件驱动）。
 # `schedule.*` / `dream.*` / `sleep.*` 由 `life.schedule` 在到期边界投递，
@@ -8503,7 +8505,7 @@ OUTBOX_TOPICS: frozenset[str] = frozenset({
     "life.bedtime",
     "activity.intent.consider",
     "activity.intent.step",
-    "desktop.activity.decide",
+    "proactive.scheduled",  # 原样表达会在开始时唤醒定时联系任务
     "private_practice.run",
     "dream.generate",
     "livestream.decide",
@@ -8550,6 +8552,36 @@ OUTBOX_TOPICS: frozenset[str] = frozenset({
 LEGACY_MANUAL_TOPICS: frozenset[str] = frozenset({"life.plan"})
 
 
+# New requests go through activity.intent.consider. Keep draining old installations.
+LEGACY_OUTBOX_TOPICS = frozenset({"desktop.activity.decide"})
+
+
+def dispatch_manifest() -> dict[str, tuple[str, ...]]:
+    """核对当前进程的装配，只返回主题和触发方式，不执行任务。"""
+    periodic: set[str] = set()
+    for job in PERIODIC_JOBS:
+        if job.topic in periodic or HANDLERS.get(job.topic) is not job.run or job.interval <= 0:
+            raise ValueError(f"周期任务重复或绑定无效 {job.topic}")
+        periodic.add(job.topic)
+    media = set(MEDIA_CONSUMER_TOPICS)
+    if len(media) != len(MEDIA_CONSUMER_TOPICS) or media != MEDIA_EXCLUDED_FROM_MAIN_WORKER or not media <= OUTBOX_TOPICS:
+        raise ValueError(f"媒体任务与主队列排除项不一致 {sorted(media | MEDIA_EXCLUDED_FROM_MAIN_WORKER)}")
+    sources = {
+        "periodic": periodic, "outbox": OUTBOX_TOPICS - media, "media": media,
+        "legacy": LEGACY_OUTBOX_TOPICS, "manual": LEGACY_MANUAL_TOPICS,
+    }
+    topics = set(HANDLERS).union(*sources.values())
+    manifest = {}
+    for topic in sorted(topics):
+        kinds = tuple(kind for kind, names in sources.items() if topic in names)
+        if topic not in HANDLERS or not kinds:
+            raise ValueError(f"缺少后台任务处理器或派发来源 {topic}")
+        if len(kinds) > 1 and kinds != ("periodic", "outbox"):
+            raise ValueError(f"后台派发来源冲突 {topic}")
+        manifest[topic] = kinds
+    return manifest
+
+
 async def _guarded(name: str, fn, payload: dict) -> BaseException | None:  # noqa: ANN001
     """跑一个后台任务，失败只记日志并**返回**异常（不抛）。
 
@@ -8572,6 +8604,7 @@ def registered_topics() -> list[str]:
 
 
 def main() -> None:
+    dispatch_manifest()
     asyncio.run(run_forever())
 
 
