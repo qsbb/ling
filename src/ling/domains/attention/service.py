@@ -57,6 +57,7 @@ from ling.domains.conversation.service import (
     completed_actor_message,
     visible_to_model,
 )
+from ling.domains.group_audience import speech_binding as speech_binding
 from ling.infra.group_claims import eligible_for_group_poll
 from ling.infra.models import AttentionCursorRow, Message, Window, utcnow
 from ling.ports.channel import GroupJargonAudience
@@ -1390,11 +1391,3 @@ __all__ = [
     "PollResult",
     "build_batch_text",
 ]
-
-
-async def speech_binding(session: AsyncSession, window: Window) -> str | None:
-    """Pin the audience and persona at draft time, before any delivery confirmation."""
-    from ling.domains.attention.participation import group_binding
-
-    binding = await group_binding(session, window, None)
-    return binding.proof if binding else None

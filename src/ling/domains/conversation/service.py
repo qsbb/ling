@@ -25,6 +25,7 @@ from sqlalchemy import (
     bindparam,
     case,
     delete,
+    false,
     func,
     literal,
     or_,
@@ -52,6 +53,7 @@ from ling.domains.conversation.context_sources import (
     context_sources_available as context_sources_available,
 )
 from ling.domains.conversation.context_sources import media_source_available
+from ling.domains.group_audience import GROUP_CHANNELS, speech_binding
 from ling.infra.models import (
     ActorAccount,
     ActorEvent,
@@ -1448,9 +1450,10 @@ class ConversationService:
         window = await self._session.get(Window, window_id)
         if window is not None:
             if role == "actor" and turn_id and window.visibility == "group_scope":
-                from ling.domains.attention.service import speech_binding
-
-                row.group_feedback_binding = await speech_binding(self._session, window)
+                if window.channel in GROUP_CHANNELS:
+                    # NULL belongs to pre-binding history. A new, unverifiable draft
+                    # cannot acquire another account's proof at delivery or replay.
+                    row.group_feedback_binding = await speech_binding(self._session, window) or "unverified"
                 # The ordinary history and rolling summary must retain the
                 # same dependencies as a short confirmed-speech supplement.
                 originals = await self._session.scalars(select(Message.id).where(
@@ -2596,8 +2599,6 @@ class ConversationService:
         ]
         window = await self._session.get(Window, window_id)
         if window and window.visibility == "group_scope":
-            from ling.domains.attention.service import speech_binding
-
             proof = await speech_binding(self._session, window)
             original = aliased(Message)
             # Older replies have no explicit references. A withdrawal or
@@ -2609,13 +2610,18 @@ class ConversationService:
                 or_(original.retracted_at.is_not(None), original.recalled_at.is_not(None),
                     original.memory_hidden_at.is_not(None)),
             ).correlate(Message).exists()
-            conditions.append(or_(
-                Message.role == "user",
-                ~unavailable & or_(
-                    Message.group_feedback_binding.is_(None),
-                    Message.group_feedback_binding == proof,
-                ),
-            ))
+            # Pre-binding replies can still use the original-message checks,
+            # but a disabled or no longer attributable group cannot reuse them.
+            eligible = or_(
+                Message.group_feedback_binding.is_(None),
+                Message.group_feedback_binding == proof,
+            )
+            if proof is None and window.channel in GROUP_CHANNELS:
+                eligible = false()
+            conditions.append(or_(Message.role == "user", ~unavailable & eligible))
+        else:
+            # A window that left group scope cannot reuse its former group's proof.
+            conditions.append(Message.group_feedback_binding.is_(None))
         if confirmed_replies:
             conditions.append(or_(Message.role == "user", delivered_reply()))
         if after_sequence > 0:

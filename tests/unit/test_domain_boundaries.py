@@ -166,9 +166,6 @@ ALLOWED: dict[tuple[str, str], str] = {
     ("dream/service.py", "ling.domains.presence.service"): (
         "梦境素材通过 PresenceService.planning 读取醒来时可用的状态，不写入身体结果。"
     ),
-    ("conversation/service.py", "ling.domains.attention.service"): (
-        "保存群聊回复时由 attention 的 speech_binding 固定受众和有效人设，回执不能追认后来换过的账号。"
-    ),
     ("agenda/service.py", "ling.domains.world.service"): (
         "日程通过世界域公开接口读取天气和角色弧线，并委托世界域写入日记。"
     ),
@@ -333,7 +330,7 @@ def _domain_of(path: Path, base: Path) -> str | None:
         return None
     parts = rel.parts
     # 共用规则也要检查，防止从子域挪到根目录后再调回原服务。
-    if rel.as_posix() == "behavior_calls.py":
+    if rel.as_posix() in {"behavior_calls.py", "group_audience.py"}:
         return path.stem
     # 其他文件只统计子域目录内的导入。
     return parts[0] if len(parts) > 1 else None
@@ -645,9 +642,11 @@ def test_gate_catches_multiple_violations_in_one_file(tmp_path: Path) -> None:
     assert got == {"beta", "gamma"}, f"只抓到 {got}"
 
 
-def test_budget_ledger_cannot_delegate_back_to_a_domain(tmp_path: Path) -> None:
-    assert (DOMAINS_ROOT / "behavior_calls.py").is_file()
+def test_shared_rules_cannot_delegate_back_to_a_domain(tmp_path: Path) -> None:
+    shared = {"behavior_calls.py", "group_audience.py"}
+    assert all((DOMAINS_ROOT / name).is_file() for name in shared)
     fake = _fake_domains(tmp_path, {
+        "group_audience.py": "import ling.domains.alpha.service as checker\n",
         "behavior_calls.py": (
             '# from ling.domains.alpha.service import ignored\n'
             'def reserve():\n'
@@ -655,5 +654,7 @@ def test_budget_ledger_cannot_delegate_back_to_a_domain(tmp_path: Path) -> None:
             '    return claim()\n'
         ),
     })
-    assert [(v.path, v.other) for v in find_violations(fake)] == [("behavior_calls.py", "beta")]
-    assert not any(v.path == "behavior_calls.py" for v in find_violations())
+    assert {(v.path, v.other) for v in find_violations(fake)} == {
+        ("behavior_calls.py", "beta"), ("group_audience.py", "alpha"),
+    }
+    assert not any(v.path in shared for v in find_violations())
