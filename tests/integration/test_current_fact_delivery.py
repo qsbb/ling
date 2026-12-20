@@ -148,3 +148,42 @@ async def test_tool_continuation_rechecks_the_grant_after_reading(logged_in, end
     else:
         assert any(m["role"] == "tool" and VALUE in m["content"] for m in endpoint.requests[1]["messages"])
         assert VALUE in json.dumps(events, ensure_ascii=False)
+
+
+@pytest.mark.parametrize("change", ["none", "revoke", "correct", "retract"])
+async def test_generated_fact_is_checked_again_before_streaming(logged_in, endpoint, monkeypatch, change):
+    env = logged_in
+    await _bind_model(env, enabled=True)
+    await qq._consent(env, "memory.cross_device")
+    source, dest = await new_window(env), await new_window(env)
+    fact, mid = await _store(env, source, VALUE)
+    endpoint.tool_name = "memory_current_fact"
+    endpoint.arguments = {"slot": "likes"}
+    router = env.app.state.router
+    stream = router.stream
+    generated = []
+
+    async def inspect(*args, **kwargs):
+        async for chunk, outcome in stream(*args, **kwargs):
+            if VALUE in (chunk.delta or ""):
+                generated.append(chunk.delta)
+                if change == "revoke":
+                    await qq._consent(env, "memory.cross_device", granted=False)
+                elif change in {"correct", "retract"}:
+                    async with independent_session_scope() as session:
+                        if change == "correct":
+                            (await session.get_one(MemoryRow, fact)).value = "鹤鸣路"
+                        else:
+                            (await session.get_one(Message, mid)).retracted_at = utcnow()
+            yield chunk, outcome
+
+    monkeypatch.setattr(router, "stream", inspect)
+    response = await env.client.post(
+        f"/v1/sessions/{dest}/turns", json={"client_turn_id": "in_flight", "text": "帮我确认街道的记录。"},
+    )
+    events = await read_sse(response)
+    assert generated and len(endpoint.requests) == 2
+    assert any(m["role"] == "tool" and VALUE in m["content"] for m in endpoint.requests[1]["messages"])
+    visible = json.dumps(events, ensure_ascii=False)
+    assert (VALUE in visible) == (change == "none")
+    assert all(mark not in visible for mark in (mid, fact, source, "晚钟", "current_fact:"))
