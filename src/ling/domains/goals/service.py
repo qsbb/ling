@@ -21,6 +21,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from ling.api.errors import not_found
 from ling.domains.conversation.service import completed_actor_message
+from ling.infra.memory_privacy import has_open_purge
 from ling.infra.models import (
     CommitmentRow,
     GoalRow,
@@ -368,8 +369,6 @@ class GoalsService:
             )
         sources = list(source_event_ids or [])
         if user_message_id is not None or any(ref.startswith("message:") for ref in sources):
-            from ling.domains.memory.service import has_open_purge
-
             await self._session.execute(select(Subject.id).where(Subject.id == subject_id).with_for_update())
             if not window_id:
                 raise ValueError("请选择原始会话中的一条承诺发言")

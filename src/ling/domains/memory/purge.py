@@ -118,7 +118,7 @@ from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncSession, async_sessionmaker
 
 from ling.domains.memory.local_purge import purge_local_subject_state
-from ling.infra.memory_privacy import OPEN_PURGE_STATES, open_purge_exists
+from ling.infra.memory_privacy import OPEN_PURGE_STATES, has_open_purge
 from ling.infra.models import (
     AwarenessItemRow,
     CoreMemoryRow,
@@ -879,11 +879,6 @@ async def pending_tombstones(session: AsyncSession, *, limit: int = 20) -> list[
 #
 # `failed` 意味着"用户以为删了但数据还在"，后台还会重试。这时放行读取，
 # 等于用一次清理失败换一次泄漏。宁可多黑一段时间。
-
-
-async def has_open_purge(session: AsyncSession, *, subject_id: str) -> bool:
-    """该主体是否有未清理完的墓碑。"""
-    return bool(await session.scalar(select(open_purge_exists(subject_id))))
 
 
 async def open_purge_subjects(
