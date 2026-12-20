@@ -2,6 +2,7 @@
 
 from typing import Any
 
+from ling.domains.memory.experience import current_fact_evidence
 from ling.domains.memory.extract import ALLOWED_SLOTS
 from ling.domains.memory.service import MemoryService, render_evidence
 from ling.infra.db import session_scope
@@ -17,6 +18,8 @@ async def recall_current_fact(
     if not isinstance(slot, str) or slot not in ALLOWED_SLOTS:
         raise ValueError("不支持的事实类型。")
     empty = "没有查到可用的当前记录。"
+    if not audience.allows_long_term_memory():
+        return empty
     async with session_scope() as session:
         window = await session.get(Window, audience.window_id)
         if window is None or window.archived or window.visibility != audience.window_visibility:
@@ -31,10 +34,9 @@ async def recall_current_fact(
         policy = await published_memory_policy(session)
         if not current.allows_long_term_memory() or policy.max_injected_memories <= 0:
             return empty
-        result = await MemoryService(session, policy=policy).recall(
-            subject_id=audience.subject_id, query=slot, fact_slot=slot, limit=1,
-            visibility_allow=visibility_set(audience) & visibility_set(current),
-            trace_window_id=window.id, audience=current,
+        result = await current_fact_evidence(
+            session, memory=MemoryService(session, policy=policy), window=window, slot=slot,
+            audience=audience, current=current, record_log=True,
         )
     if result.strategy == "fact_conflict":
         return "记录中有相互冲突的本人陈述，请询问哪一条现在有效。"
@@ -93,7 +95,7 @@ async def recall_experience(
     args: dict[str, Any], *, audience: AudienceSnapshot, current_turn_id: str | None = None,
     context_sources: set[str] | None = None, allow_originals: bool = True, requested_text: str | None = None,
 ) -> str:
-    """Look up a topic or time within the authenticated speaker's current window."""
+    """Keep originals local. Only a current fact can use an authorized private source."""
     from datetime import UTC, datetime, timedelta
 
     from ling.domains.memory.experience import (
@@ -152,9 +154,11 @@ async def recall_experience(
             result = await search_facts(
                 session, window=window, subject_id=audience.subject_id, slot=slot, mode=mode,
                 retention_days=policy.max_retention_days, group_source_ids=current.whole_group_source_ids,
-                at=at,
+                at=at, audience=audience, policy=policy,
             )
     if context_sources is not None:
+        if result.fact_source:
+            context_sources.add(result.fact_source)
         if result.projection:
             context_sources.add(result.projection)
         context_sources.update(
