@@ -235,9 +235,6 @@ ALLOWED: dict[tuple[str, str], str] = {
     ("goals/service.py", "ling.domains.conversation.service"): (
         "对话承诺只读取当前完成的原回复，并核对发言窗口和准确正文。"
     ),
-    ("goals/service.py", "ling.domains.memory.service"): (
-        "只读整库遗忘挂起状态，依据失效时停止登记承诺。"
-    ),
     ("memory/forget_source.py", "ling.domains.goals.service"): (
         "由承诺域删除引用被遗忘轮次发言的承诺，保留无关提醒。"
     ),
@@ -273,10 +270,6 @@ ALLOWED: dict[tuple[str, str], str] = {
     ),
     ("memory/library.py", "ling.domains.knowledge.service"): (
         "记忆库只读投影复用知识域的来源归属和时效判据。"
-    ),
-    ("identity/service.py", "ling.domains.memory.service"): (
-        "身份拆分由身份域锁住两端。记忆域在同一事务内按来源账号归还记忆和对象证据，"
-        "身份域只读取归位条数。"
     ),
     ("memory/shared_events.py", "ling.domains.identity.service"): (
         "群约定通过身份服务核对来源账号当前仍属于原贡献者。只读公开服务。"

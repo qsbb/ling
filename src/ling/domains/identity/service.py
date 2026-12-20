@@ -304,6 +304,14 @@ class LoginResult:
     expires_at: datetime
 
 
+@dataclass(frozen=True)
+class DetachedSubject:
+    """拆分时锁定的旧归属和来源账号，不授予登录或跨端召回权限。"""
+
+    previous: str
+    source_accounts: tuple[str, ...]
+
+
 class IdentityService:
     """账号与登录。口令用 scrypt，令牌只存哈希。"""
 
@@ -823,53 +831,31 @@ class IdentityService:
         await self._session.flush()
         return subject
 
-    async def unmerge_subject(self, source_id: str) -> dict:
-        """把 source 从合并里拆出来。
-
-        除了清指针，还要**把合并期间写的记忆送回原主**：那段时间解析出的
-        主体是 target，新记忆记在 target 名下，但 `source_account` 一直写着
-        "是哪个号说的"。按它归位，拆开之后两边都不串。
-        """
-        from ling.domains.memory.service import restore_account_memories
-
+    async def detach_subject(self, source_id: str) -> DetachedSubject | None:
+        """只解除身份指针。锁保留到调用方完成同一事务中的来源归位。"""
         source = await self._session.get(Subject, source_id)
         if source is None:
             raise ValueError("subject 不存在")
-        previous = getattr(source, "merged_into", None)
+        previous = source.merged_into
         if not previous:
-            return {"source_id": source_id, "restored_memories": 0}
+            return None
         locked = await self._session.scalars(
             select(Subject).where(Subject.id.in_((source_id, previous)))
             .order_by(Subject.id).with_for_update().execution_options(populate_existing=True)
         )
-        locked.all()
-        if source.merged_into != previous:
+        if source not in locked.all() or source.merged_into != previous:
             raise ValueError("身份归属已变化，请刷新后重试")
 
-        accounts = (
-            await self._session.execute(
-                select(ActorAccount).where(
-                    ActorAccount.subject_id == source_id,
-                    ActorAccount.revoked_at.is_(None),
-                )
-            )
-        ).scalars().all()
-        labels = [
-            f"{a.connector_instance}:{a.external_account_id}" for a in accounts
-        ]
-
-        restored = await restore_account_memories(self._session, subject_id=source_id, source_accounts=labels)
-
+        # 与合并、导入一致，先锁主体再锁账号。等待中的解绑提交后应排除该号。
+        accounts = await self._session.execute(
+            select(ActorAccount.connector_instance, ActorAccount.external_account_id)
+            .where(ActorAccount.subject_id == source_id, ActorAccount.revoked_at.is_(None))
+            .order_by(ActorAccount.id).with_for_update()
+        )
+        labels = tuple(f"{instance}:{account}" for instance, account in accounts)
         source.merged_into = None
         await self._session.flush()
-        logger.info(
-            "拆分 subject：%s（从 %s 拆出，归位 %d 条记忆）", source_id, previous, restored
-        )
-        return {
-            "source_id": source_id,
-            "was_merged_into": previous,
-            "restored_memories": restored,
-        }
+        return DetachedSubject(previous, labels)
 
     async def resolve_or_provision(
         self,

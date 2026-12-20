@@ -2533,6 +2533,7 @@ async def test_merge_is_lossless_and_reversible(logged_in: TestEnv) -> None:
     """
     from sqlalchemy import select
 
+    from ling.application.subject_split import unmerge_subject
     from ling.domains.identity.service import IdentityService
     from ling.infra.db import session_scope
     from ling.infra.models import MemoryRow
@@ -2580,7 +2581,7 @@ async def test_merge_is_lossless_and_reversible(logged_in: TestEnv) -> None:
 
     # 拆开：指针清掉，一切回到原样
     async with session_scope() as session:
-        await IdentityService(session).unmerge_subject(b)
+        await unmerge_subject(session, b)
     async with session_scope() as session:
         ident = IdentityService(session)
         assert await ident.canonical_subject(b) == b
@@ -2595,6 +2596,7 @@ async def test_unmerge_returns_memories_written_during_merge(logged_in: TestEnv)
     """
     from sqlalchemy import select
 
+    from ling.application.subject_split import unmerge_subject
     from ling.contracts.v1 import Origin, Visibility
     from ling.domains.identity.service import IdentityService
     from ling.domains.memory.service import MemoryProposal, MemoryService
@@ -2622,7 +2624,7 @@ async def test_unmerge_returns_memories_written_during_merge(logged_in: TestEnv)
         )
 
     async with session_scope() as session:
-        out = await IdentityService(session).unmerge_subject(b)
+        out = await unmerge_subject(session, b)
     assert out["restored_memories"] >= 1, f"没归位：{out}"
 
     async with session_scope() as session:

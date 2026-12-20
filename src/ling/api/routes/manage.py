@@ -40,6 +40,7 @@ from ling.api.routes import (
     work,
 )
 from ling.api.routes.memory_graph import disable_memory_read_jit
+from ling.application import subject_split
 from ling.audit import audit_event
 from ling.config import Settings
 from ling.contracts.v1 import (
@@ -2609,15 +2610,10 @@ async def unmerge_subject(source_id: str, auth: OwnerWriteAction, session: DbSes
     除了清指针，还会按 `source_account` 把**合并期间写在别人名下**的记忆
     送回原主——否则拆开之后 A 还会想起 B 说过的话。
     """
-    from ling.api.errors import LingError
-    from ling.contracts.v1 import ErrorCode
-    from ling.domains.identity.service import IdentityService
-
     try:
-        result = await IdentityService(session).unmerge_subject(source_id)
+        return await subject_split.unmerge_subject(session, source_id)
     except ValueError as exc:
         raise LingError(ErrorCode.invalid_request, str(exc), status_code=422) from exc
-    return result
 
 
 @router.post("/accounts/bind")
