@@ -174,3 +174,38 @@ async def test_deferred_receipt_does_not_repeat_the_original_input(logged_in, mo
     # Two independent inbound messages have the same text. A continuation is not a third one.
     assert hits["拿不定主意"] == 2
     assert hits["原问题"] == int(outcome in {"sent", "checking"})
+
+
+@pytest.mark.parametrize("late", [DeliveryState.failed, DeliveryState.delivered])
+async def test_group_receipt_replay_never_recharges_or_uses_the_sealed_suffix(logged_in, monkeypatch, late):
+    from ling.kernel.living_effects import queue_confirmed
+    from tests.integration.test_group_late_receipts import _unknown
+
+    env = logged_in
+    store = _setup(env, monkeypatch)
+    fake, op_id, row_id, window_id = await _unknown(env, monkeypatch, failed=2)
+    async with session_scope() as db:
+        source = (await db.scalars(select(Message).filter_by(window_id=window_id, role="user"))).one()
+        assert source.sender_subject_id == env.subject_id
+    for phrase in ("第一句", "第二句"):
+        store.upsert_symbol(SharedSymbol(
+            phrase, env.subject_id, "group_scope", phrase, "日常", 0, None, [f"message:{source.id}"],
+        ))
+    await _drain()
+    hits = _counts(store, env)
+    assert (hits["第一句"], hits["第二句"]) == (1, 0)
+    battery = _battery(env)
+    await _reconcile(monkeypatch, op_id, late)
+    await _drain()
+    hits = _counts(store, env)
+    assert (hits["第一句"], hits["第二句"]) == (1, int(late == DeliveryState.delivered))
+    assert battery == _battery(env) and battery < 0.85
+    paths = (store.path, env.settings.data_dir / LIVING_STATE_FILENAME)
+    before = [p.read_bytes() for p in paths]
+    async with session_scope() as db:
+        row = await db.get_one(Message, row_id)
+        assert ("第二句" in row.text) == (late == DeliveryState.delivered)
+        await queue_confirmed(db, row)
+        await queue_confirmed(db, row)
+    assert not await worker.claim_next_outbox_event(only_topic=TOPIC)
+    assert [p.read_bytes() for p in paths] == before and len(fake.sent) == 2
