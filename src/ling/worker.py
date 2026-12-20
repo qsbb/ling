@@ -8165,6 +8165,7 @@ async def release_outbox_leases() -> int:
 async def drain_outbox(
     limit: int = 50,
     *,
+    between_claims: Callable[[], Awaitable[None]] | None = None,
     exclude_topics: frozenset[str] = frozenset(),
     only_topic: str | None = None,
 ) -> int:
@@ -8202,6 +8203,9 @@ async def drain_outbox(
             diag.record("task", "outbox", "started", stage="claim", attempt=claim.attempts + 1,
                         code="lease_reclaimed" if claim.reclaimed else "")
             processed += int(await _run_claim(claim))
+        # No lease, transaction or task context crosses the checkpoint.
+        if between_claims:
+            await between_claims()
     return processed
 
 
@@ -8321,8 +8325,34 @@ async def run_forever(poll_seconds: float = 2.0) -> None:
         # 周期任务统一走注册表：加了一个 handler 就必须在 PERIODIC_JOBS
         # 里登记，否则 test_worker_dispatch 会红。这样"注册了但没人派发"
         # 在结构上就不可能——media.describe 和 self.timeline 就是这么白躺的。
-        next_run: dict[str, float] = {job.topic: 0.0 for job in PERIODIC_JOBS}
+        last_run: dict[str, float] = {}
+        reconcile = next((job for job in PERIODIC_JOBS if job.topic == "delivery.reconcile"), None)
+
+        async def run_due(job: PeriodicJob) -> None:
+            now = time.monotonic()
+            if job.topic in last_run and not _should_run_maintenance(last_run[job.topic], now, interval=job.interval):
+                return
+            last_run[job.topic] = now
+            with diag.scope(fresh=True, task=job.topic, run_id=diag.new_ref(), owner_only=True):
+                # Frequent empty scans must not evict useful history.
+                report_scan = job.interval >= 300 and job.topic != "embedding.backfill"
+                if report_scan:
+                    diag.record("task", "periodic", "started", stage="dispatch")
+                failure = await _guarded(job.topic, job.run, job.payload)
+                if failure is not None or report_scan:
+                    diag.record("task", "periodic", "failed" if failure is not None else "succeeded",
+                                stage="dispatch", code="handler_failed" if failure else "",
+                                duration_ms=int((time.monotonic() - now) * 1000))
+            if job is reconcile:
+                # A slow receipt lookup must not occupy every subsequent checkpoint.
+                last_run[job.topic] = time.monotonic()
+
+        async def check_receipts() -> None:
+            if reconcile and not stop.is_set():
+                await run_due(reconcile)
+
         while not stop.is_set():
+            await check_receipts()
             try:
                 if _should_run_maintenance(last_maintenance, time.monotonic()):
                     await enqueue_maintenance()
@@ -8331,24 +8361,12 @@ async def run_forever(poll_seconds: float = 2.0) -> None:
             except Exception as exc:  # noqa: BLE001
                 logger.warning("维护任务投递失败: %s", exc)
             for job in PERIODIC_JOBS:
-                if not _should_run_maintenance(
-                    next_run[job.topic], time.monotonic(), interval=job.interval
-                ):
-                    continue
-                next_run[job.topic] = time.monotonic()
-                # 每件事各自 try：一件失败不能吞掉后面几件，它们彼此无关
-                with diag.scope(fresh=True, task=job.topic, run_id=diag.new_ref(), owner_only=True):
-                    # Frequent empty scans must not evict useful history. Keep
-                    # every failure and record actual work in domain handlers.
-                    report_scan = job.interval >= 300 and job.topic != "embedding.backfill"
-                    if report_scan:
-                        diag.record("task", "periodic", "started", stage="dispatch")
-                    started = time.monotonic()
-                    failure = await _guarded(job.topic, job.run, job.payload)
-                    if failure is not None or report_scan:
-                        diag.record("task", "periodic", "failed" if failure is not None else "succeeded",
-                                    stage="dispatch", code="handler_failed" if failure else "",
-                                    duration_ms=int((time.monotonic() - started) * 1000))
+                if stop.is_set():
+                    break
+                if job is not reconcile:
+                    await check_receipts()
+                    await run_due(job)
+            await check_receipts()
             # 告警检查与维护分开计时：维护是小时级，告警要分钟级，
             # 否则"worker 刚挂"这类事要等一小时才发现。
             if _should_run_maintenance(last_alert_check, time.monotonic(), interval=ALERT_CHECK_SECONDS):
@@ -8361,7 +8379,8 @@ async def run_forever(poll_seconds: float = 2.0) -> None:
                 # **排除媒体 topic**：慢视频会把这条串行循环堵住，而撤回/摘要/
                 # 日程都排在同一条队列上。媒体由 `_media_worker_loop` 这条
                 # 独立循环消费（并发 1，见上面 create_task），两条线互不影响。
-                count = await drain_outbox(exclude_topics=MEDIA_EXCLUDED_FROM_MAIN_WORKER)
+                await check_receipts()
+                count = await drain_outbox(exclude_topics=MEDIA_EXCLUDED_FROM_MAIN_WORKER, between_claims=check_receipts)
                 last_progress = _poll_progress("main_poll", last_progress)
                 if count:
                     logger.info("outbox 处理 %d 条", count)

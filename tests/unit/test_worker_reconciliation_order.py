@@ -1,0 +1,69 @@
+"""Exercise the real serial worker with a gated generation and a deterministic clock."""
+
+import asyncio
+from contextlib import nullcontext
+from dataclasses import replace
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
+
+from ling import worker
+
+
+async def test_due_receipts_have_priority_at_serial_boundaries(monkeypatch):
+    clock = SimpleNamespace(now=1000.0)
+    monkeypatch.setattr(worker, "time", SimpleNamespace(monotonic=lambda: clock.now))
+    monkeypatch.setattr(worker, "init_engine", Mock())
+    monkeypatch.setattr(worker, "get_settings", lambda: SimpleNamespace(env="test", phone_shadow_enabled=False))
+    monkeypatch.setattr(asyncio.get_running_loop(), "add_signal_handler", Mock())
+    for name in ("wait_for_schema", "recover_dangling_turns", "init_memory_router", "enqueue_maintenance",
+                 "enqueue_window_summaries", "check_and_notify_alerts", "release_outbox_leases",
+                 "dispose_engine", "_media_worker_loop"):
+        monkeypatch.setattr(worker, name, AsyncMock(return_value=True))
+    for path in ("onebot_intake.run_sync", "onebot_ipc.report_worker", "work.runtime.run"):
+        monkeypatch.setattr(f"ling.kernel.{path}", AsyncMock())
+    monkeypatch.setattr("ling.ops.event_archive.archive_events", lambda _: nullcontext())
+    entered, release = asyncio.Event(), asyncio.Event()
+    timeline = []
+
+    async def slow(_):
+        timeline.append("enter")
+        entered.set()
+        await release.wait()
+        clock.now += worker.DELIVERY_RECONCILE_SECONDS
+        timeline.append("leave")
+
+    async def check(_):
+        timeline.append("check")
+
+    async def other(_):
+        timeline.append("other")
+
+    async def run_claim(claim):
+        timeline.append(claim.event_id)
+        clock.now += worker.DELIVERY_RECONCILE_SECONDS if claim.event_id == "first" else 0
+        return True
+
+    claims = [worker.OutboxClaim(key, "memory.archive", {}, 0) for key in ("first", "next")]
+    monkeypatch.setattr(worker, "refresh_memory_router_if_stale", AsyncMock())
+    monkeypatch.setattr(worker, "reclaim_expired_outbox_leases", AsyncMock(return_value=0))
+    monkeypatch.setattr(worker, "_run_claim", run_claim)
+    monkeypatch.setattr(worker, "claim_next_outbox_event", AsyncMock(side_effect=[*claims, asyncio.CancelledError]))
+    replacements = {"delivery.reconcile": check, "attention.tick": slow}
+    jobs = []
+    for job in worker.PERIODIC_JOBS:
+        run = replacements.get(job.topic, other)
+        monkeypatch.setitem(worker.HANDLERS, job.topic, run)
+        jobs.append(replace(job, run=run))
+    monkeypatch.setattr(worker, "PERIODIC_JOBS", tuple(jobs))
+    task = asyncio.create_task(worker.run_forever())
+    try:
+        await asyncio.wait_for(entered.wait(), timeout=3)
+        during = timeline.copy()
+    finally:
+        release.set()
+        await asyncio.wait_for(asyncio.gather(task, return_exceptions=True), timeout=3)
+    assert during == ["check", "enter"], timeline
+    assert timeline[:5] == ["check", "enter", "leave", "check", "other"]
+    assert timeline[-3:] == ["first", "check", "next"]
+    assert timeline.count("check") == 3
+    assert task.cancelled()
