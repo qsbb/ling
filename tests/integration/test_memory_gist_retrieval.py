@@ -2,14 +2,18 @@
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 from datetime import timedelta
 
 import pytest
 from sqlalchemy import select, update
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from ling import worker
-from ling.infra.db import session_scope
-from ling.infra.models import MemoryGist, Message
+from ling.domains.memory.gist_store import projections_current
+from ling.domains.memory.recall import _EPISODE_LIMIT
+from ling.infra.db import build_engine, session_scope
+from ling.infra.models import MemoryGist, Message, utcnow
 from ling.kernel.context import ContextCompiler
 from ling.settings.service import published_memory_policy
 from tests.integration.conftest import TestEnv
@@ -47,11 +51,16 @@ async def setup_story(env: TestEnv, monkeypatch):
     return window, entry
 
 
-async def render(env: TestEnv, window: str, q: str):
-    async with session_scope() as db:
-        result = await ContextCompiler(db, memory_policy=await published_memory_policy(db)).compile(
+async def render(env: TestEnv, window: str, q: str, *, session: AsyncSession | None = None):
+    async with (nullcontext(session) if session is not None else session_scope()) as db:
+        # The real turn releases the parent's connection before starting automatic recall.
+        result = await ContextCompiler(
+            db, memory_policy=await published_memory_policy(db), before_recall=db.commit,
+        ).compile(
             subject_id=env.subject_id, window_id=window, user_text=q,
         )
+    assert not result.meta.get("recall_budget_tripped"), result.meta.get("recall_ms")
+    assert "recall_error" not in result.meta, result.meta.get("recall_error")
     return result, "\n".join(m.content for m in result.annotated)
 
 
@@ -72,9 +81,31 @@ async def test_tied_terms_do_not_bury_the_scene(logged_in: TestEnv, monkeypatch:
     assert "电影" not in prompt and B not in prompt
     assert result.meta["gist_candidates"] > result.meta["gist_selected"] == 1
     assert result.meta["gist_shortlist"] >= 1
-    movie, prompt = await render(logged_in, window, "你还记得一起去看电影的事吗？")
+    # Keep one connection for the caller and the independent lookup to share.
+    engine = build_engine(logged_in.settings, pool_size=1, max_overflow=0)
+    try:
+        async with AsyncSession(engine, expire_on_commit=False) as db:
+            movie, prompt = await render(logged_in, window, "你还记得一起去看电影的事吗？", session=db)
+            await db.commit()
+    finally:
+        await engine.dispose()
+    assert movie.meta["gist_candidates"] == _EPISODE_LIMIT
     assert movie.memory_ids and movie.memory_ids[0].startswith("movie_") and "电影的经历" in prompt
     assert STORY not in prompt
+
+    # The shared batch still depends on inputs that none of the films cited.
+    refs = {ref for ref in movie.context_sources if ref.startswith("gist:")}
+    assert refs
+    async with session_scope() as db:
+        assert await projections_current(db, sources=refs, subject_id=logged_in.subject_id, window_id=window)
+        source = (await db.scalars(select(Message).where(
+            Message.window_id == window, Message.text == "谢谢，晚安。",
+        ))).one()
+        source.memory_hidden_at = utcnow()
+    async with session_scope() as db:
+        assert not await projections_current(db, sources=refs, subject_id=logged_in.subject_id, window_id=window)
+    blocked, prompt = await render(logged_in, window, "你还记得一起去看电影的事吗？")
+    assert blocked.meta["gist_candidates"] == 0 and not blocked.memory_ids and "电影的经历" not in prompt
 
 
 async def test_quoted_action_survives_independent_withdrawal(logged_in: TestEnv, monkeypatch: pytest.MonkeyPatch) -> None:
