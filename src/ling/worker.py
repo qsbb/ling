@@ -2770,6 +2770,7 @@ async def run_media_worker_forever(poll_seconds: float = 2.0) -> None:
     """
     dispatch_manifest()
     from ling.domains.media.jobs import MEDIA_READ_TOPIC as _TOPIC
+    from ling.ops.event_archive import archive_events
 
     settings = get_settings()
     init_engine(settings)
@@ -2796,7 +2797,9 @@ async def run_media_worker_forever(poll_seconds: float = 2.0) -> None:
         _TOPIC in HANDLERS,
     )
     try:
-        await _media_worker_loop(stop, poll_seconds=poll_seconds)
+        # 归档由进程入口持有。组合运行时两条循环共用 run_forever 的归档。
+        async with archive_events("worker"):
+            await _media_worker_loop(stop, poll_seconds=poll_seconds)
     finally:
         with contextlib.suppress(Exception):
             await release_outbox_leases()
