@@ -269,8 +269,11 @@ async def test_tentative_hint_keeps_conflicting_assertions_in_the_conflict_secti
     ) in _prompt(compiled)
 
 
-async def test_turn_records_recall_for_the_next_reaction(inputs, monkeypatch):
-    # Web delivery completes at finalize. IM waits for a platform receipt.
+async def test_turn_records_recall_for_the_next_reaction(inputs, post_turn, monkeypatch):
+    from ling.kernel.living_effects import _feedback
+
+    # Finalization records the event. The living-effects consumer handles the
+    # original input and the confirmed reply after commit, in separate steps.
     monkeypatch.setattr(await inputs.session.get(Window, WINDOW), "channel", "web")
     first = await inputs.compile()
     assert first.memory_ids == ["memory-test"]
@@ -314,8 +317,11 @@ async def test_turn_records_recall_for_the_next_reaction(inputs, monkeypatch):
     reply = "还记得那次航海展吗？我比较喜欢喝拿铁。"
     await finish("first", "说说近况吧", reply, first.memory_ids)
     permission.assert_awaited_once()
-    assert "我比较喜欢喝拿铁" in _prompt(await inputs.compile())
+    assert "我比较喜欢喝拿铁" not in _prompt(await inputs.compile())
     assert events[-1].payload["recalled_keys"] == ["memory-test"]
+    await post_turn(user_text="", reply_text=reply)
+    assert "我比较喜欢喝拿铁" in _prompt(await inputs.compile())
+
     def read_previous(statement):
         col = statement.column_descriptions[0]
         if col["entity"] is turn.ActorEvent:
@@ -325,8 +331,13 @@ async def test_turn_records_recall_for_the_next_reaction(inputs, monkeypatch):
         return None
 
     session.scalar.side_effect = read_previous
+    execute = session.execute
     session.execute = AsyncMock(return_value=[("memory-test", "上周参观了航海展", "航海展")])
-    await finish("reaction", "别提这件事了", "好，我们聊点别的。")
+    source = SimpleNamespace(text="别提这件事了", created_at=inputs.clock)
+    keys = await _feedback(session, await session.get(Window, WINDOW), source, SUBJECT)
+    assert keys == ("memory-test",)
+    await post_turn(user_text=source.text, recalled_keys=keys)
+    session.execute = execute
     session.scalar.side_effect = None
     session.scalar.return_value = None
     after = await inputs.compile()

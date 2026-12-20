@@ -11,7 +11,7 @@ from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
@@ -95,17 +95,36 @@ class ContextInputs:
 
 @pytest.fixture
 def inputs(tmp_path, monkeypatch):
+    class EmptyRows(list):
+        def all(self):
+            return self
+
+        def scalars(self):
+            return self
+
+        def tuples(self):
+            return self
+
+        def scalar_one_or_none(self):
+            return None
+
+    async def execute(statement):
+        # This fixture starts from a turn with no persisted user messages.
+        # The independent attempt check sees the same window and generation.
+        columns = statement.column_descriptions
+        attempt = len(columns) == 4 and columns[1].get("expr") is Window
+        result = EmptyRows()
+        result.one_or_none = lambda: (TurnState.streaming.value, window, None, 0) if attempt else None
+        return result
+
     session = SimpleNamespace(
         scalar=AsyncMock(return_value=None),
+        scalars=AsyncMock(return_value=EmptyRows()),
         commit=AsyncMock(),
+        expunge_all=Mock(),
+        in_transaction=Mock(return_value=False),
         begin_nested=nullcontext,
-        execute=AsyncMock(
-            return_value=SimpleNamespace(
-                tuples=lambda: SimpleNamespace(all=lambda: []),
-                # No proven platform binding for the private work menu in this fixture.
-                scalar_one_or_none=lambda: None,
-            )
-        ),
+        execute=AsyncMock(side_effect=execute),
     )
     data = ContextInputs(
         tmp_path,
@@ -573,6 +592,7 @@ def run_turn(inputs, monkeypatch):
     async def run(provider, *, turn_id, lease=None, user_text="嗯"):
         config = EffectiveConfig(
             revision=3,
+            test_mode=True,
             providers={"fixture": ProviderConfig(provider_id="fixture", kind="fake", enabled=True)},
             profiles={
                 "dialogue.fast": ProfileBinding(
