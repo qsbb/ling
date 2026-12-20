@@ -1085,6 +1085,8 @@ def _log_inbound_behavior(
         outcome, status = "delivered", "已回复"
     elif result.delivery_uncertain:
         outcome, status = "reply_delivery_uncertain", "决定回复，未确认送达"
+    elif result.processing_status == "waiting" and result.processing_reason == "turn_checking":
+        outcome, status = "deferred_attention", "正在核对回复"
     elif result.processing_status == "waiting" and result.processing_reason == "generation_timeout_pending_delivery":
         outcome, status = "deferred_attention", "等待续发核对"
     elif result.decision == "reply" or result.reply_text:

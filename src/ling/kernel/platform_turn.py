@@ -268,7 +268,7 @@ async def reconcile_checks() -> None:
             result = await saved_result(session, target, marker.actor_id, subject_id=marker.subject_id)
             data: dict = result.data
             if result.event == "turn.superseded":
-                marker.state = "cancelled"
+                marker.state, marker.detail = "cancelled", "turn_superseded"
                 continue
             if result.event == "turn.checking" or (marker.state == "running" and result.event != "turn.receipts"):
                 continue
@@ -305,7 +305,11 @@ async def reconcile_checks() -> None:
                                       "reply_event_id": data["reply_event_id"]}
             if outcome:
                 marker.state = "succeeded"
-                marker.detail = outcome
+                marker.detail = data.get("decision") if outcome == "ignored" else outcome
+                if outcome == "recall" and isinstance(recall := data.get("recall_result"), dict):
+                    state = recall.get("state")
+                    if state in ("recalled", "uncertain", "unsupported", "expired", "not_found", "rejected"):
+                        marker.detail = f"self_recall_{state}"
                 if source.handled_as == "pending" and source.handled_reason == "turn_checking":
                     source.handled_as, source.handled_reason = outcome, "turn_reconciled"
                 if info.get("poll_id"):

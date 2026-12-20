@@ -107,6 +107,10 @@ REASONS = {
     "model_deferred": "模型选择稍后回复",
     "turn_checking": "正在核对本次回复的保存和送达结果",
     "turn_superseded": "原轮次已被替换",
+    "turn_failed": "已核实原轮次生成失败",
+    "turn_stopped": "原轮次已停止",
+    "turn_cancelled": "原消息或接收目标已变化，取消续发",
+    "turn_recall": "本轮处理的是撤回请求",
     "generation_timeout_pending_delivery": "生成超时，留待续发核对",
     "output_suppressed": "生成内容被发言仲裁拦下",
     "output_filtered": "输出清理后没有可发内容",
@@ -202,6 +206,20 @@ def _digest(*parts: str) -> str:
 
 def event_diagnostic_id(scope: str, event_id: str) -> str:
     return _digest("event", scope, event_id)
+
+
+# A successful check can confirm silence, a stopped generation or a recall.
+# Only a confirmed delivery may use the delivered phase.
+_CHECKED_DECISIONS = {
+    "replied": ("delivered", "delivery_confirmed"),
+    "silence": ("model_silence", "model_chose_silence"),
+    "deferred_by_floor": ("rule_skip", "output_suppressed"),
+    "recall": ("model_silence", "turn_recall"),
+    "stopped": ("rule_skip", "turn_stopped"),
+    "failed": ("generation_failed", "turn_failed"),
+    "deferred": ("waiting", "model_deferred"),
+    **{name: ("model_silence", name) for name in REASONS if name.startswith("self_recall_")},
+}
 
 
 def _phase(status: str, reason: str, moment: datetime, **details: Any) -> dict[str, Any]:
@@ -562,6 +580,7 @@ async def recent_inbound(
                 select(
                     DeferredReply.id,
                     DeferredReply.state,
+                    DeferredReply.reason,
                     DeferredReply.delivery_target["window_ref"]
                     .as_string()
                     .is_not(None)
@@ -579,10 +598,13 @@ async def recent_inbound(
             await session.execute(
                 select(
                     Operation.id,
+                    Operation.kind,
                     Operation.state,
+                    Operation.detail,
+                    Operation.payload["turn_id"].as_string().label("turn_id"),
                     Operation.updated_at,
                 ).where(
-                    Operation.kind == "delivery.pending",
+                    Operation.kind.in_(("delivery.pending", "turn.checking")),
                     Operation.id.in_([r.pending_id for r in rows if r.pending_id]),
                 )
             )
@@ -612,8 +634,17 @@ async def recent_inbound(
         defer = defers.get(row.defer_id) if row.defer_id else None
         op = pending.get(row.pending_id) if row.pending_id else None
         turn = current.get("turn_id")
-        if (
-            op
+        if op and current["reason"] == "turn_checking" and op.turn_id != turn:
+            op = None
+        if op and op.kind == "turn.checking" and current["reason"] == "turn_checking":
+            if op.state == "cancelled":
+                reason = "turn_superseded" if op.detail == "turn_superseded" else "turn_cancelled"
+                overlay = _phase("rule_skip", reason, op.updated_at, turn_id=turn)
+            elif op.state == "succeeded" and op.detail in _CHECKED_DECISIONS:
+                status, reason = _CHECKED_DECISIONS[op.detail]
+                overlay = _phase(status, reason, op.updated_at, turn_id=turn)
+        elif (
+            op and op.kind == "delivery.pending"
             and current["reason"] in {"generation_timeout_pending_delivery", "turn_checking"}
             and op.state in {"succeeded", "failed"}
         ):
@@ -678,6 +709,10 @@ async def recent_inbound(
                 overlay = _phase("delivery_unknown", "defer_failed", defer.updated_at)
             elif defer.state == "cancelled":
                 overlay = _phase("rule_skip", "defer_cancelled", defer.updated_at)
+            elif defer.reason in {"turn_checking", "turn_dispatching"}:
+                overlay = _phase("waiting", "turn_checking", defer.updated_at)
+            elif defer.state == "uncertain":
+                overlay = _phase("delivery_unknown", "delivery_uncertain", defer.updated_at)
             elif defer.state == "claimed":
                 overlay = _phase("processing", "inbound_processing", defer.updated_at)
         elif (
