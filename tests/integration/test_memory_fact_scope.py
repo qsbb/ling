@@ -9,6 +9,7 @@ from ling.domains.audience import visibility_set
 from ling.domains.memory.service import MemoryService
 from ling.infra.db import session_scope
 from ling.infra.models import MemoryRow
+from ling.kernel.memory_tools import recall_current_fact
 from tests.integration.conftest import TestEnv
 from tests.integration.test_audience_snapshot import _snapshot, _window
 from tests.integration.test_identity_binding import _other_subject
@@ -229,3 +230,55 @@ async def test_current_cross_device_grant_does_not_widen_a_window_limited_source
         assert (await db.get_one(MemoryRow, recent)).superseded_by is None
     await grant(False)
     assert await _current(env, left) == await _current(env, right) == []
+
+@pytest.mark.parametrize("mismatch", [
+    "subject", "record", "source", "window", "unlocated", "event", "origin", "account", "message", "kind",
+    "different-value", "same-source",
+])
+async def test_single_value_retry_preserves_scope_and_fact(logged_in: TestEnv, mismatch: str):
+    env = logged_in
+    window, other = await _window(env), await _window(env)
+    old_scope = (SUBJECT, SUBJECT) if mismatch != "unlocated" else (WINDOW, SUBJECT)
+    location = window if mismatch != "unlocated" else None
+    at = datetime.now(UTC)
+    turn = "same-turn-same-slot"
+    before = await _write(env.subject_id, location, OLD, at, scope=old_scope, turn=turn)
+    assert before
+    audience = await _snapshot(env, other)
+    visible = await recall_current_fact({"slot": "works_at"}, audience=audience)
+    assert (OLD in visible) == (mismatch != "unlocated")
+
+    # Keep the value unchanged in the scope cases. Checking only the value
+    # would still copy the restricted wording into the earlier, wider record.
+    value = NEW if mismatch == "different-value" else OLD
+    updated = f"用户的工作地点是{value}，备注为柳叶"
+    owner = await _other_subject() if mismatch == "subject" else env.subject_id
+    async with session_scope() as db:
+        attempted = await MemoryService(db).propose(
+            MemoryProposal(
+                proposal_id="retry-place", kind="episode" if mismatch == "kind" else "assertion", text=updated,
+                visibility=Visibility.window_private if mismatch == "record" else Visibility(old_scope[0]),
+                origin=Origin.external_observation if mismatch == "origin" else Origin.user_statement,
+                source_event_ids=["different-event" if mismatch == "event" else f"event-{OLD}"],
+            ),
+            subject_id=owner, source_window_id=other if mismatch == "window" else location,
+            source_visibility=WINDOW if mismatch == "source" else SUBJECT,
+            source_account="other-account" if mismatch == "account" else None,
+            source_message_id="other-message" if mismatch == "message" else None,
+            slot="works_at", value=value, occurred_at=at, turn_id=turn,
+        )
+
+    rendered = await recall_current_fact({"slot": "works_at"}, audience=audience)
+    if mismatch == "same-source":
+        assert updated in rendered
+    else:
+        assert rendered == visible
+    async with session_scope() as db:
+        original = await db.get_one(MemoryRow, before)
+        assert original.value == OLD
+        assert original.text == (updated if mismatch == "same-source" else f"用户在{OLD}工作")
+        assert original.superseded_by is None and original.valid_until is None
+    if mismatch in {"same-source", "different-value"}:
+        assert attempted == before
+    else:
+        assert attempted is None

@@ -520,6 +520,26 @@ class MemoryService:
                 lookup = lookup.where(func.coalesce(func.trim(MemoryRow.value), "") == (value or ""))
             existing = await self._session.scalar(lookup)
             if existing is not None:
+                if is_single_value(slot):
+                    # 同轮同槽只足以判重。只有同一原件、同一范围才可复用原记录。
+                    if (
+                        existing.subject_id != subject_id or existing.kind != proposal.kind
+                        or existing.origin != proposal.origin.value
+                        or existing.visibility != proposal.visibility.value
+                        or existing.source_visibility != source_visibility
+                        or existing.source_window_id != source_window_id
+                        or existing.source_message_id != source_message_id
+                        or existing.source_account != source_account
+                        or existing.source_event_ids != proposal.source_event_ids
+                        or (
+                            _fact_requires_window(proposal.visibility.value, source_visibility)
+                            and not (source_window_id or "").strip()
+                        )
+                    ):
+                        return None
+                    # 首次写入的值决定事实。重试只能刷新同值措辞。
+                    if existing.value != (value or None):
+                        return existing.id
                 replacement = proposal.text.strip()
                 if (
                     existing.subject_id == subject_id
