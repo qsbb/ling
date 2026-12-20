@@ -1655,7 +1655,8 @@ class ContextCompiler:
                     subject_id=subject_id,
                     window_id=window_id,
                     sealed=snapshot.mode.value == "sealed",
-                    is_group=bool(getattr(snapshot, "is_group", False)),
+                    is_group=is_group or snapshot.is_group,
+                    initialize_presence=bool(current_turn_id),
                     life_policy=self._model_config.life if self._model_config else None,
                 ).build()
                 self_view = self_view.for_ordinary_turn()

@@ -9,7 +9,6 @@ from pydantic import ValidationError
 from sqlalchemy import select
 
 from ling.domains.memory.service import remember_completed_activity
-from ling.domains.presence.service import PresenceService
 from ling.domains.work import grants, jobs, plan
 from ling.domains.work.contracts import Decision
 from ling.domains.work.observations import complete_activity, observe
@@ -34,11 +33,11 @@ from ling.infra.db import session_scope
 from ling.infra.models import WorkAttempt, WorkEvent, WorkRow, utcnow
 from ling.infra.security import new_id
 from ling.kernel.behavior import request_behavior
+from ling.kernel.materials import MaterialReader, WorkScope
 from ling.kernel.private_practice import emergency_stopped
 from ling.kernel.simulated_life import work_context
 from ling.kernel.solitude import config
 from ling.kernel.work import boundaries, calls, children, delivery, external, probes
-from ling.settings.service import published_life_policy
 
 logger = logging.getLogger(__name__)
 
@@ -231,12 +230,12 @@ async def claim(settings, now):
                 record(db, w, "job_receipt", {"state": job["state"]})
         cfg = await config(db, settings)
         persona, person_revision = await boundaries.persona_view(db, cfg)
-        presence = PresenceService(db, actor_id=actor, policy=await published_life_policy(db))
-        status = await presence.snapshot(now=now)
+        presence = await MaterialReader(db, WorkScope(actor, now)).presence()
+        assert presence is not None  # Work retains neutral defaults without a recorded row.
         life = {
-            "social_load": status.social_load,
-            "availability": status.availability,
-            **await presence.planning(now),
+            "social_load": presence.status.social_load,
+            "availability": presence.status.availability,
+            **presence.meters,
             **await work_context(db, actor, now),
         }
         try:

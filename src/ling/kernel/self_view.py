@@ -24,6 +24,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from ling.contracts.v1 import Origin, Visibility
 from ling.infra.models import User, utcnow
 from ling.kernel.calendar_lineage import CalendarLineage
+from ling.kernel.materials import ChatScope, MaterialReader
 
 if TYPE_CHECKING:
     from ling.kernel.disclosure import Projection
@@ -89,6 +90,7 @@ class SelfViewBuilder:
         sealed: bool = False,
         is_group: bool = False,
         life_policy: LifePolicy | None = None,
+        initialize_presence: bool = False,
     ) -> None:
         self._session = session
         self._calendar = CalendarLineage(session, actor_id)
@@ -98,7 +100,9 @@ class SelfViewBuilder:
         # sealed 时不注入任何跨窗口自我状态（见 ADR-0004）
         self._sealed = sealed
         self._is_group = is_group
-        self._life_policy = life_policy
+        self._initialize_presence = initialize_presence
+        self._scope = ChatScope(actor_id, utcnow(), subject_id, window_id, sealed, is_group, life_policy)
+        self._materials = MaterialReader(session, self._scope)
 
     async def build(self) -> SelfView:
         view = SelfView()
@@ -118,11 +122,18 @@ class SelfViewBuilder:
 
     async def _add_presence(self, view: SelfView) -> None:
         try:
-            from ling.domains.presence.service import PresenceService
+            reading = await self._materials.presence()
+            if reading is not None:
+                presence = reading.status
+            elif self._initialize_presence:
+                # Only a real generation may initialize. Use the winner of a concurrent insert.
+                from ling.domains.presence.service import PresenceService
 
-            presence = await PresenceService(
-                self._session, actor_id=self._actor_id, policy=self._life_policy
-            ).conversation_snapshot()
+                presence = await PresenceService(
+                    self._session, actor_id=self._actor_id, policy=self._scope.policy
+                ).conversation_snapshot()
+            else:
+                return
         except Exception:  # noqa: BLE001 - 状态读不到不影响对话
             view.dropped.append(("presence", "读取失败"))
             return

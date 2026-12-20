@@ -14,19 +14,17 @@ from ling.domains.evidence import EvidenceKind, parse_completion_evidence
 from ling.domains.memory.self_timeline import SelfTimelineService
 from ling.domains.persona.living_state import LIVING_STATE_FILENAME, LivingStateStore
 from ling.domains.presence.body import rest
-from ling.domains.presence.service import PresenceService
 from ling.infra.agenda_source_refs import source_timestamp
 from ling.infra.models import (
     ActivityRow,
     AffectState,
     GoalRow,
     Message,
-    PresenceState,
     ProactiveOpportunity,
 )
 from ling.kernel.agenda_contact_feedback import verified_contact_feedback
+from ling.kernel.materials import MaterialReader
 from ling.ports.agenda import REASON_SCHEDULE_CONTACT
-from ling.settings.service import published_life_policy
 
 if TYPE_CHECKING:
     from sqlalchemy.ext.asyncio import AsyncSession
@@ -41,29 +39,26 @@ def _clip(value: object, limit: int) -> str:
 
 def _sources(db: AsyncSession, settings: Settings | None) -> dict[str, ObservationSource]:
     async def body(q: ObserveRequest) -> Iterable[OfferedFact]:
-        row = await db.get(PresenceState, q.actor_id, populate_existing=True)
-        if row is None:
+        reading = await MaterialReader(db, q).presence()
+        if reading is None:
             return [OfferedFact(
                 "presence", q.actor_id, "模拟身体", "missing",
                 label="尚无已记录的身体观察", status="missing", volatile=True,
             )]
-        presence = PresenceService(db, actor_id=q.actor_id, policy=await published_life_policy(db))
-        neutral = await presence.planning(q.now)
-        snapshot = await presence.snapshot(now=q.now)
         descriptions = {
             "energy": ("精力", "模拟精力余量"),
             "satiety": ("饱腹度", "启用进食模拟时的饱腹程度"),
             "water": ("水分余量", "启用饮水模拟时的模拟水分"),
             "load": ("社交负担", "角色当前的模拟社交负荷"),
         }
-        values = {**neutral, "load": snapshot.social_load}
+        values = {**reading.meters, "load": reading.status.social_load}
         facts = [OfferedFact(
-            key, q.actor_id, "模拟身体", str(row.revision), label=label, value=values[key],
+            key, q.actor_id, "模拟身体", str(reading.revision), label=label, value=values[key],
             unit="/100", explanation=meaning, volatile=True,
         ) for key, (label, meaning) in descriptions.items() if key in values]
         sleep = await rest(db, q.actor_id, q.now)
         facts.append(OfferedFact(
-            "rest", q.actor_id, "模拟身体", str(row.revision),
+            "rest", q.actor_id, "模拟身体", str(reading.revision),
             label="当前作息状态", value=sleep.mode, volatile=True,
         ))
         return facts
