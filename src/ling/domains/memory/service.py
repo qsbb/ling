@@ -329,7 +329,7 @@ def _summary_text(slot: str, values: list[str]) -> str:
     return f"{prefix}：{'、'.join(values)}"
 
 
-# 单值槽位：同一主体同时只能有一个有效值。
+# 单值槽位：同一主体在同一受众和来源范围内同时只能有一个有效值。
 # 住址、名字、职业、生日这类改了就是改了；不关闭旧值的话，
 # 「我住杭州」和「我住苏州」会同时有效，模型可能挑旧的回答
 # （"改口后仍按旧事实回答"这类问题）。
@@ -345,6 +345,11 @@ SINGLE_VALUE_SLOTS = {
 
 def is_single_value(slot: str | None) -> bool:
     return str(slot or "") in SINGLE_VALUE_SLOTS
+
+
+def _fact_requires_window(visibility: str, source_visibility: str) -> bool:
+    local = {Visibility.window_private, Visibility.group_scope}
+    return visibility in local or source_visibility in local
 
 
 def _explicit_preference_target(value: str | None, text: str) -> bool:
@@ -1081,7 +1086,21 @@ class MemoryService:
             MemoryRow.visibility == visibility,
             MemoryRow.source_visibility == source_visibility,
         ]
-        if source_visibility in {"group_scope", "window_private"}:
+        same_window = _fact_requires_window(visibility, source_visibility)
+        if not same_window and visibility == Visibility.actor_private:
+            # 按写入时的授权判断能否跨窗修订，迟到的消息不能沿用事发时的授权。
+            grant = (await self._session.execute(
+                select(ConsentRule.granted, ConsentRule.valid_until).where(
+                    ConsentRule.subject_id == subject_id, ConsentRule.scope == "memory.cross_device",
+                ).with_for_update(read=True)
+            )).one_or_none()
+            same_window = grant is None or not grant.granted or (
+                grant.valid_until is not None and grant.valid_until <= utcnow()
+            )
+        if same_window:
+            # 记录和原件任一限窗就要核实同窗，缺失的两个位置不能相互作证。
+            if not source_window_id or not source_window_id.strip():
+                return [], None
             conditions.append(MemoryRow.source_window_id == source_window_id)
         start = func.coalesce(MemoryRow.valid_from, MemoryRow.created_at)
         previous = list(await self._session.scalars(
