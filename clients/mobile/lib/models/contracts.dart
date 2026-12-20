@@ -64,6 +64,9 @@ class ChatSession {
 
 int? _attempt(Object? value) => value is int && value > 0 ? value : null;
 
+bool _hasValidAttempt(Map<String, dynamic> data) =>
+    !data.containsKey('attempt') || _attempt(data['attempt']) != null;
+
 bool isTerminalState(String? state) =>
     state == 'stopped' || state == 'completed' || state == 'failed';
 
@@ -119,6 +122,19 @@ class ChatMessage {
           recalled: recalled || hide);
 
   ChatMessage asRecalled() => withState(state, hide: true);
+
+  static ChatMessage? fromEvent(Object? raw) {
+    if (raw is! Map<String, dynamic> ||
+        (raw['attempt'] != null && _attempt(raw['attempt']) == null)) {
+      return null;
+    }
+    try {
+      return ChatMessage.fromJson(raw);
+    } on TypeError {
+      // Incomplete nested JSON must not escape a stream listener.
+      return null;
+    }
+  }
 
   factory ChatMessage.fromJson(Map<String, dynamic> json) => ChatMessage(
         messageId: json['message_id'] as String,
@@ -195,13 +211,36 @@ class StopReceipt {
   final bool? wasRunning;
   final bool? retriable;
 
-  factory StopReceipt.fromJson(Map<String, dynamic> json) => StopReceipt(
-        turnId: json['turn_id'] as String,
-        state: json['state'] as String? ?? 'unknown',
-        attempt: _attempt(json['attempt']),
-        wasRunning: json['was_running'] as bool?,
-        retriable: json['retriable'] as bool?,
-      );
+  factory StopReceipt.fromJson(Map<String, dynamic> json) {
+    final id = json['turn_id'];
+    if (id is! String ||
+        id.isEmpty ||
+        !_hasValidAttempt(json) ||
+        (json.containsKey('superseded') && json['superseded'] != false) ||
+        (json.containsKey('was_running') && json['was_running'] is! bool) ||
+        (json.containsKey('retriable') && json['retriable'] is! bool) ||
+        (json.containsKey('state') && json['state'] is! String)) {
+      throw const FormatException('停止回执无效');
+    }
+    return StopReceipt(
+      turnId: id,
+      state: json['state'] as String? ?? 'unknown',
+      attempt: _attempt(json['attempt']),
+      wasRunning: json['was_running'] as bool?,
+      retriable: json['retriable'] as bool?,
+    );
+  }
+}
+
+class ResumeHeader {
+  const ResumeHeader(this.state, this.from, this.complete, this.retriable);
+
+  final String? state;
+  final int? from;
+  final bool? complete;
+  final bool? retriable;
+
+  bool get rebuild => complete == true && from == 0;
 }
 
 class ChatEvent {
@@ -210,11 +249,68 @@ class ChatEvent {
   final String name;
   final Map<String, dynamic> data;
 
+  /// Validate before dispatch. A missing legacy field is distinct from a
+  /// malformed value, especially when matching a retry or replacing a draft.
+  static ChatEvent? fromWire(String name, Object? data) {
+    if (data is! Map<String, dynamic> || !_hasValidAttempt(data)) return null;
+    final id = data['turn_id'];
+    if ((data.containsKey('turn_id') && (id is! String || id.isEmpty)) ||
+        (data.containsKey('retriable') && data['retriable'] is! bool) ||
+        (data.containsKey('superseded') && data['superseded'] is! bool) ||
+        (data['state'] != null && data['state'] is! String) ||
+        (data['text'] != null && data['text'] is! String)) {
+      return null;
+    }
+    final error = data['error'];
+    if (error is Map<String, dynamic> &&
+        ((error['message'] != null && error['message'] is! String) ||
+            (error['retriable'] != null && error['retriable'] is! bool))) {
+      return null;
+    }
+    final frame = ChatEvent(name: name, data: data);
+    switch (name) {
+      case 'turn.resumed':
+        final cursor = data['from'];
+        if ((data.containsKey('from') && (cursor is! int || cursor < 0)) ||
+            (data.containsKey('complete') && data['complete'] is! bool)) {
+          return null;
+        }
+      case 'turn.snapshot':
+        if (data['text'] is! String) return null;
+      case 'delta':
+        final sequence = data['sequence'];
+        if (data['text'] is! String ||
+            (data.containsKey('sequence') &&
+                (sequence is! int || sequence <= 0))) {
+          return null;
+        }
+      case 'turn.deferred':
+        if (id == null ||
+            (data.containsKey('clamped') && data['clamped'] is! bool) ||
+            (data.containsKey('requested_seconds') &&
+                data['requested_seconds'] is! int) ||
+            (data.containsKey('applied_seconds') &&
+                data['applied_seconds'] is! int)) {
+          return null;
+        }
+      case 'turn.finished':
+        if (id == null ||
+            !frame.isTerminal ||
+            (data['decision'] != null && data['decision'] is! String)) {
+          return null;
+        }
+    }
+    return frame;
+  }
+
   String? get turnId => data['turn_id'] as String?;
+  String? get state => data['state'] as String?;
+  ResumeHeader get resumeHeader => ResumeHeader(
+      state, data['from'] as int?, data['complete'] as bool?, retriable);
+  int? get sequence => data['sequence'] as int?;
+  String? get snapshot => data['text'] as String?;
   String get delta => data['text'] as String? ?? '';
-  ChatMessage? get message => data['message'] == null
-      ? null
-      : ChatMessage.fromJson(data['message'] as Map<String, dynamic>);
+  ChatMessage? get message => ChatMessage.fromEvent(data['message']);
   String? get errorMessage {
     final error = data['error'];
     if (error is Map<String, dynamic>) return error['message'] as String?;

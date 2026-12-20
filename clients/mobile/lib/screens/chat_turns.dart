@@ -221,7 +221,11 @@ class ChatTurns extends ChangeNotifier {
             const Duration(minutes: 10);
         if (rejected || turn.failures >= 3 || expired) {
           turn.paused = true;
-          notice = rejected ? '查询被拒绝，尚未确认本轮结果。' : '本轮结果待核对。';
+          notice = switch (error) {
+            LingApiException(statusCode: 409) => '无法核对这次尝试，正在读取最新消息。',
+            LingApiException(rejected: true) => '查询被拒绝，尚未确认本轮结果。',
+            _ => '本轮结果待核对。',
+          };
           unawaited(load());
         } else {
           _timer =
@@ -238,7 +242,10 @@ class ChatTurns extends ChangeNotifier {
   }
 
   void _event(_Turn turn, ChatEvent event, {required bool resuming}) {
-    if (!turn.matches(event.turnId, event.attempt) ||
+    if ((event.name == 'turn.finished' &&
+            turn.attempt != null &&
+            event.attempt == null) ||
+        !turn.matches(event.turnId, event.attempt) ||
         (event.data['attempt'] != null && event.attempt == null)) {
       return;
     }
@@ -249,17 +256,15 @@ class ChatTurns extends ChangeNotifier {
       turn.accepted = true;
       final input = messages.indexWhere((m) => m.messageId == turn.inputId);
       if (input >= 0) {
-        final raw = event.data['user_message'];
+        final user = ChatMessage.fromEvent(event.data['user_message']);
         final original = messages[input];
         if (messages.any((m) => m.role == 'user' && m.turnId == turn.id)) {
           messages.removeAt(input);
         } else {
           messages[input] = original.withState('completed', turnId: turn.id);
         }
-        if (raw is Map<String, dynamic> &&
-            raw['turn_id'] == turn.id &&
-            raw['role'] == 'user') {
-          _upsert(ChatMessage.fromJson(raw));
+        if (user != null && user.turnId == turn.id && user.role == 'user') {
+          _upsert(user);
         }
       }
     }
@@ -272,6 +277,7 @@ class ChatTurns extends ChangeNotifier {
       unawaited(load());
     } else if (event.isTerminal) {
       final message = event.message;
+      if (event.data['message'] != null && message == null) return;
       if (message != null &&
           (!message.isActor ||
               !turn.matches(message.turnId, message.attempt))) {
@@ -284,28 +290,29 @@ class ChatTurns extends ChangeNotifier {
     } else {
       switch (event.name) {
         case 'turn.started':
-          turn.stopping |= event.data['state'] == 'stopping';
+          turn.stopping |= event.state == 'stopping';
         case 'turn.checking':
           turn.checking = true;
         case 'turn.resumed':
           turn.checking = true;
-          turn.stopping |= event.data['state'] == 'stopping';
-          turn.retriable = event.retriable;
-          if (resuming &&
-              event.data['complete'] == true &&
-              event.data['from'] == 0) {
+          final header = event.resumeHeader;
+          turn.stopping |= header.state == 'stopping';
+          turn.retriable = header.retriable ?? turn.retriable;
+          if (resuming && header.rebuild) {
             turn.replay = '';
             turn.cursor = 0;
           }
         case 'turn.snapshot':
+          final snapshot = event.snapshot;
+          if (snapshot == null) return;
           turn.replay = null;
-          turn.text = event.delta;
+          turn.text = snapshot;
         case 'turn.deferred':
           turn.deferred = true;
         case 'delta':
           if (turn.stopping && !resuming) return;
-          final sequence = event.data['sequence'];
-          if (sequence is int) {
+          final sequence = event.sequence;
+          if (sequence != null) {
             if (sequence <= (resuming ? turn.cursor : turn.liveSequence)) {
               return;
             }
@@ -356,7 +363,8 @@ class ChatTurns extends ChangeNotifier {
       final receipt = await api.stop(turn.id!, attempt: turn.attempt);
       if (!_owns(turn)) return;
       turn.stopRequested = false;
-      if (!turn.matches(receipt.turnId, receipt.attempt)) {
+      if ((turn.attempt != null && receipt.attempt == null) ||
+          !turn.matches(receipt.turnId, receipt.attempt)) {
         notice = '停止回执与本次请求不符，尚未确认停止。';
       } else if (isTerminalState(receipt.state)) {
         turn.attempt ??= receipt.attempt;
@@ -374,9 +382,11 @@ class ChatTurns extends ChangeNotifier {
     } catch (error) {
       if (!_owns(turn)) return;
       turn.stopRequested = false;
-      notice = error is LingApiException && error.rejected
-          ? '停止请求被拒绝。'
-          : '未能确认停止结果。';
+      notice = switch (error) {
+        LingApiException(statusCode: 409) => '停止请求被拒绝，本次尝试已失效。',
+        LingApiException(rejected: true) => '停止请求被拒绝。',
+        _ => '未能确认停止结果。',
+      };
     }
     notifyListeners();
   }
@@ -396,7 +406,8 @@ class ChatTurns extends ChangeNotifier {
       if (receipt is Map<String, dynamic> &&
           receipt['state'] == 'recalled' &&
           receipt['message_id'] is String &&
-          DateTime.tryParse(receipt['recalled_at'] as String? ?? '') != null) {
+          receipt['recalled_at'] is String &&
+          DateTime.tryParse(receipt['recalled_at'] as String) != null) {
         final id = receipt['message_id'];
         final target =
             messages.indexWhere((m) => m.isActor && m.messageId == id);

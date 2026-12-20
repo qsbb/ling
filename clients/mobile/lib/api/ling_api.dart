@@ -152,8 +152,11 @@ class LingApi {
     if (response.statusCode != 200) {
       throw LingApiException.fromResponse(response);
     }
-    return StopReceipt.fromJson(
-        jsonDecode(utf8.decode(response.bodyBytes)) as Map<String, dynamic>);
+    final body = jsonDecode(utf8.decode(response.bodyBytes));
+    if (body is! Map<String, dynamic>) {
+      throw const FormatException('无法读取停止回执');
+    }
+    return StopReceipt.fromJson(body);
   }
 
   Stream<ChatEvent> _events(http.Request request) async* {
@@ -173,9 +176,8 @@ class LingApi {
     await for (final line in lines) {
       if (line.isEmpty) {
         if (name.isNotEmpty && data.isNotEmpty) {
-          yield ChatEvent(
-              name: name,
-              data: jsonDecode(data.join('\n')) as Map<String, dynamic>);
+          final event = ChatEvent.fromWire(name, jsonDecode(data.join('\n')));
+          if (event != null) yield event;
         }
         data.clear();
         name = '';
