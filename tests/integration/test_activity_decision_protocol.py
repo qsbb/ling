@@ -95,6 +95,8 @@ async def test_activity_choice_requires_confirmed_stop(logged_in, monkeypatch, n
     {"自己的作品": ["私人手稿.md"]},
     {"工具": ["search", "write"]},
     {"工具": ["search", "reach_out"]},
+    {"工具": ["search", "public_search"]},
+    {"工具": ["search", "start_live"]},
     {"本次可回想": ["当天的日记"]},
     {"自己的模拟身体": {"mode": "awake"}},
     {"最近仍在意、可以改口的几件事（不是事实）": ["没说出口的心愿"]},

@@ -11,6 +11,7 @@ from typing import Any, TypedDict
 
 from jsonschema import Draft202012Validator
 
+from ling.kernel.behavior import parse_behavior_object
 from ling.ports.model import ToolCall, ToolDefinition
 
 
@@ -80,13 +81,20 @@ def definitions(offered: Sequence[str]) -> tuple[ToolDefinition, ...]:
     )
 
 
+def arguments(call: ToolCall) -> dict[str, Any]:
+    if not isinstance(call.arguments, str):
+        raise ValueError("invalid action arguments")
+    # 与 ToolCall 一样允许无参数操作省略空对象。
+    return parse_behavior_object(call.arguments.strip() or "{}")
+
+
 def resolve(call: ToolCall, offered: Sequence[ToolDefinition]) -> dict[str, Any] | None:
     spec = next((x for x in offered if x.name == call.name), None)
     if not spec or not call.provider_call_id.strip():
         return None
     try:
-        args = call.parsed_arguments()
-    except ValueError:
+        args = arguments(call)
+    except (ValueError, RecursionError):
         return None
     if not Draft202012Validator(spec.parameters).is_valid(args):
         return None

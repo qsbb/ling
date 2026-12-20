@@ -68,6 +68,17 @@ async def test_activity_requires_a_single_complete_native_proposal(monkeypatch):
         await choose(ModelChunk(tool_call=ToolCall("c", "qq_write"), tool_call_complete=True), end)
         == {}
     )
+
+    def proposal(name, arguments):
+        return ModelChunk(tool_call=ToolCall("call1", name, arguments), tool_call_complete=True)
+
+    assert await choose(proposal("activity_search", '{"query":"水彩"}'), end) == {
+        "action": "search", "query": "水彩",
+    }
+    for name in ("activity_search", "qq_read"):
+        assert await choose(proposal(name, '{"query":"墨","query":"水彩"}'), end) == {}
+        assert await choose(proposal(name, '{"value":NaN}'), end) == {}
+
     cfg.dialogue.tools_enabled = False
     assert await choose(complete, end) == {}
     assert await choose(ModelChunk(delta='{"action":"search","query":"雨"}'), stop) == {

@@ -183,7 +183,7 @@ async def _decision(
         profile == "life.action" and not action_tools and not audience_bound
         and recheck_authorization is None and speech_endpoint is None
         and ("上一步真实结果" in data or "刚开始的时段" in data)
-        and not {"write", "reach_out", "share_link"}.intersection(data.get("工具", ()))
+        and set(data.get("工具", ())) <= {"search", "open_work", "check_python", "save_work", activity_creative.ACTION}
         and data.get("上一步真实结果") is None and "已核对的设备副本" not in data
         and not data.get("续接活动") and allows_model_fallback(cfg, profile)
         and not (reflection_menu and reflection_menu.prior)
@@ -254,7 +254,7 @@ async def _decision(
                 return {}
             if call.name.startswith("activity_"):
                 return action_choice.resolve(call, local_choices) or {}
-            return {"action": _QQ_TOOL, "name": call.name, "args": call.parsed_arguments()}
+            return {"action": _QQ_TOOL, "name": call.name, "args": action_choice.arguments(call)}
         parsed = response.decision()
         if parsed.get("action") not in ("finish", "stop", "postpone"):
             return {}

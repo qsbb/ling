@@ -33,6 +33,14 @@ def _reject_constant(value: str) -> Never:
     raise ValueError("invalid JSON number")
 
 
+def parse_behavior_object(text: str) -> dict:
+    """行为文本和原生动作参数都只允许一个无歧义的 JSON 对象。"""
+    value = json.loads(text, object_pairs_hook=_unique_fields, parse_constant=_reject_constant)
+    if not isinstance(value, dict):
+        raise ValueError("expected one JSON object")
+    return value
+
+
 class BehaviorResponse:
     """一份决定只能来自同一次输出。是否允许备用与是否需要确认结束分别判断。"""
 
@@ -76,10 +84,7 @@ class BehaviorResponse:
     def decision(self) -> dict:
         if self._proposed or (self._require_stop and self.finish is None):
             raise ValueError("missing text decision")
-        value = json.loads(self._text, object_pairs_hook=_unique_fields, parse_constant=_reject_constant)
-        if not isinstance(value, dict):
-            raise ValueError("expected one JSON object")
-        return value
+        return parse_behavior_object(self._text)
 
 
 async def request_behavior(
