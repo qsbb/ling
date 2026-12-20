@@ -7,7 +7,8 @@ import hashlib
 import json
 import logging
 import os
-from collections.abc import Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import asynccontextmanager
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from typing import cast
@@ -24,6 +25,7 @@ from ling.domains.speech.orchestration import (
     SYNTHESIS_SCOPE,
     SpeechArtifact,
     SpeechOrchestrator,
+    SynthesisClaimLost,
     SynthesisOutcome,
     SynthesisRequest,
     SynthesisState,
@@ -243,6 +245,25 @@ class VoiceReplyService:
             ),
         )
 
+    @asynccontextmanager
+    async def _provider_scope(self, job: SpeechSynthesisJob) -> AsyncIterator[None]:
+        # The message and character reservation are already durable. Persist the
+        # provider claim too, then leave no connection checked out during TTS.
+        running = select(SpeechSynthesisJob.id).where(
+            SpeechSynthesisJob.id == job.id,
+            SpeechSynthesisJob.state == "running",
+        ).with_for_update()
+        if await self.session.scalar(running) is None:
+            raise SynthesisClaimLost
+        await self.session.commit()
+        try:
+            yield
+        finally:
+            # Startup recovery locks this same job before settling the claim.
+            # A late provider response must never undo its uncertain result.
+            if await self.session.scalar(running) is None:
+                raise SynthesisClaimLost
+
     async def synthesize(
         self,
         message: Message,
@@ -327,6 +348,7 @@ class VoiceReplyService:
                     self.session,
                     tts=prepared.provider,
                     media=self.media,
+                    provider_scope=lambda: self._provider_scope(job),
                 ).synthesize(
                     SynthesisRequest(
                         turn_id=message.turn_id or message.id,
@@ -341,6 +363,9 @@ class VoiceReplyService:
                         before_synthesis=allowed,
                     )
                 )
+        except SynthesisClaimLost:
+            message.speech_state = "cancelled"
+            return False
         except asyncio.CancelledError:
             # Cancellation cannot establish whether the provider billed the request.
             record("speech", "tts", "unknown", stage="synthesis", code="cancelled",

@@ -86,6 +86,7 @@ import asyncio
 import hashlib
 import logging
 from collections.abc import Awaitable, Callable
+from contextlib import AbstractAsyncContextManager, nullcontext
 from dataclasses import dataclass, field
 from datetime import timedelta
 from enum import StrEnum
@@ -444,6 +445,10 @@ class SynthesisOutcome:
 # --------------------------------------------------------------------------- #
 
 
+class SynthesisClaimLost(Exception):
+    """The caller's durable reservation was settled by a different process."""
+
+
 class SpeechOrchestrator:
     """把「要发语音」变成「存储里有一段音频」。
 
@@ -457,7 +462,9 @@ class SpeechOrchestrator:
         *,
         tts: TtsProvider,
         media: MediaSink,
+        provider_scope: Callable[[], AbstractAsyncContextManager[None]] = nullcontext,
     ) -> None:
+        self._provider_scope = provider_scope
         self._session = session
         self._tts = tts
         self._media = media
@@ -520,6 +527,9 @@ class SpeechOrchestrator:
 
         try:
             artifact = await self._run_synthesis(request, text)
+        except SynthesisClaimLost:
+            # The other process owns both the result and the idempotency key.
+            raise
         except asyncio.CancelledError:
             # The provider may have accepted and billed the request before the
             # local task was cancelled. Keep the idempotency record fail-closed.
@@ -688,7 +698,10 @@ class SpeechOrchestrator:
             voice=voice,
             response_format=request.response_format,
         )
-        start, payload, end = await self._collect(tts_request, voice)
+        # Only the owner of the transaction can release it. Resume before
+        # persisting bytes, usage or a provider error, including cancellation.
+        async with self._provider_scope():
+            start, payload, end = await self._collect(tts_request, voice)
 
         # 时长/采样率优先取上游给的。上游没给就**留 None**，不估算：
         # 假时长会让"她说完了没"的判断建立在编造的数字上。

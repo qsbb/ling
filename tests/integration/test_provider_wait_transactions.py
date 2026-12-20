@@ -1,0 +1,114 @@
+"""Check connections at actual media, embedding and speech provider boundaries."""
+
+from __future__ import annotations
+
+import asyncio
+
+import pytest
+from sqlalchemy import select, text
+
+from ling import worker
+from ling.infra.db import session_scope
+from ling.infra.models import MemoryEmbeddingRow, SpeechSynthesisJob
+from tests.integration import test_embedding_backfill as vectors
+from tests.integration import test_voice_reply_acceptance as voice
+from tests.integration.turn_transactions import observe_wait
+
+pytestmark = pytest.mark.w0_web
+
+
+async def test_inspector_detects_a_held_transaction(logged_in):
+    async with session_scope() as session:
+        await session.execute(text("SELECT 1"))
+        with pytest.raises(AssertionError, match="deliberate-hold"):
+            async with observe_wait(logged_in) as capture:
+                await session.execute(text("SELECT 1"))
+                await capture("deliberate-hold")
+                await capture("deliberate-hold")
+
+
+async def test_embedding_backfill_releases_connection(logged_in, monkeypatch):
+    await vectors._clean()
+    try:
+        ids = await vectors._seed_memories(2)
+        stub = vectors._install_stub(monkeypatch)
+        embed = stub.embed
+
+        async def slow(texts):
+            await capture("embedding-enter")
+            result = await embed(texts)
+            await capture("embedding-return")
+            return result
+
+        monkeypatch.setattr(stub, "embed", slow)
+        async with observe_wait(logged_in) as capture:
+            await worker.handle_embedding_backfill({})
+        await worker.handle_embedding_backfill({})
+        assert len(stub.batches) == 1
+        async with session_scope() as db:
+            rows = await db.scalars(select(MemoryEmbeddingRow.memory_id).where(
+                MemoryEmbeddingRow.model_id == stub.model_id,
+            ))
+            assert sorted(rows) == ids
+    finally:
+        await vectors._clean()
+
+
+async def test_voice_reply_releases_connection_and_keeps_reservation(logged_in, monkeypatch):
+    model = voice._VoiceModelEndpoint("<<动作 {code} 语音>>\n听见了吗？")
+    tts = voice._VoiceTtsEndpoint()
+    voice._install_voice_runtime(logged_in, monkeypatch, model, tts)
+    await voice._publish_voice_settings(logged_in)
+    observed = []
+
+    async def inspect(_body):
+        await capture("tts-enter")
+        async with session_scope() as db:
+            observed.extend(await db.scalars(select(SpeechSynthesisJob.state)))
+        await asyncio.sleep(0)
+        await capture("tts-return")
+
+    tts.on_request = inspect
+    async with observe_wait(logged_in) as capture:
+        window, events = await voice._start_web_turn(logged_in)
+    assert len(tts.calls) == 1 and observed == ["running"]
+    reply = voice._completed_message(events)
+    assert reply["audio_asset_id"]
+    row, = await voice._actor_messages(window)
+    assert row.speech_state == "ready"
+    await voice._assert_audio_playback(logged_in, row.id, voice._wav_bytes())
+
+
+async def test_recovery_during_synthesis_keeps_uncertain_claim(logged_in, monkeypatch):
+    from datetime import timedelta
+
+    from ling.capabilities.voice_reply import recover_synthesis_jobs
+    from ling.domains.speech.orchestration import SYNTHESIS_SCOPE, SynthesisState, decode_state
+    from ling.infra.models import IdempotencyKey, utcnow
+
+    model = voice._VoiceModelEndpoint("<<动作 {code} 语音>>\n不应在恢复后出现。")
+    tts = voice._VoiceTtsEndpoint()
+    voice._install_voice_runtime(logged_in, monkeypatch, model, tts)
+    await voice._publish_voice_settings(logged_in)
+    recovered = []
+
+    async def recover(_body):
+        async with session_scope() as db:
+            await db.execute(text("SET LOCAL lock_timeout = '2s'"))
+            recovered.append(await recover_synthesis_jobs(db, cutoff=utcnow() + timedelta(minutes=1)))
+
+    tts.on_request = recover
+    window, events = await voice._start_web_turn(logged_in)
+    assert len(tts.calls) == 1 and recovered == [1]
+    row, = await voice._actor_messages(window)
+    assert row.speech_state == "cancelled" and not row.audio_asset_id
+    assert "不应在恢复后出现" not in voice._event_text(events)
+    async with session_scope() as db:
+        assert await db.scalar(select(SpeechSynthesisJob.state).where(
+            SpeechSynthesisJob.message_id == row.id,
+        )) == "uncertain"
+        ref = await db.scalar(select(IdempotencyKey.result_ref).where(
+            IdempotencyKey.scope == SYNTHESIS_SCOPE,
+            IdempotencyKey.key == f"{row.turn_id}:{row.id}",
+        ))
+        assert decode_state(ref)[0] is SynthesisState.uncertain
