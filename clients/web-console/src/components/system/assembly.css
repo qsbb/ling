@@ -1,0 +1,37 @@
+.assembly-runtime {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 16px;
+}
+.assembly-runtime > div {
+  display: flex;
+  align-content: flex-start;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 4px 10px;
+}
+.assembly-runtime dt { width: 100%; color: var(--ink-soft); font-size: 13px; }
+.assembly-runtime dd:first-of-type { font-weight: 600; }
+.assembly-runtime dd:has(small) { width: 100%; }
+.assembly-issues, .assembly-rows { margin: 0; padding: 0; list-style: none; }
+.assembly-group { border-top: 1px solid var(--line); }
+.assembly-group summary { cursor: pointer; padding-top: 14px; }
+.assembly-group summary::marker { color: var(--accent); }
+.assembly-group summary :is(strong, small) { margin-right: 12px; }
+.assembly-group[open] summary { margin-bottom: 12px; }
+.assembly-rows li {
+  display: grid;
+  align-items: center;
+  grid-template-columns: minmax(120px, 1fr) minmax(0, 3fr) auto;
+  gap: 4px 12px;
+  padding-block: 10px;
+  border-top: 1px solid var(--line-hairline);
+}
+.assembly-rows li > strong { font-weight: 500; }
+@container system (max-width: 660px) {
+  .assembly-runtime { grid-template-columns: 1fr; gap: 12px; }
+  .assembly-runtime dt { width: 4.5em; }
+  .assembly-runtime dd:has(small) { padding-inline-start: calc(4.5em + 10px); }
+  .assembly-rows li { grid-template-columns: minmax(0, 1fr) auto; }
+  .assembly-rows small { grid-area: 2 / 1 / auto / -1; }
+}

@@ -48,6 +48,23 @@ export interface Check {
   href: string | null;
 }
 
+interface Registration {
+  id: string;
+  expected_processes: string[];
+  state: string;
+}
+
+export interface AssemblyCatalog {
+  checked_at: string;
+  observation_minutes: number;
+  processes: { id: string; evidence: string; observed_at: string | null; queue_state: string | null }[];
+  topics: { id: string; sources: string[]; consumer: string | null; state: string }[];
+  tools: (Registration & { source: string; binding: string })[];
+  platforms: (Registration & { sources: string[]; binding: string; local_instances: number | null })[];
+  models: (Registration & { source: string; capability: string | null; fell_back: boolean })[];
+  issues: { component: string; id: string | null; code: string }[];
+}
+
 export interface Task {
   id: string;
   title: string;
@@ -99,6 +116,13 @@ function write<T>(path: string, payload: object) {
 }
 
 export const system = {
+  assembly: async (signal: AbortSignal) => {
+    const result = await read<AssemblyCatalog>('health/assembly', signal);
+    for (const rows of [result.processes, result.topics, result.tools, result.platforms, result.models, result.issues]) {
+      if (!Array.isArray(rows) || rows.some(row => !row || typeof row !== 'object')) throw Error();
+    }
+    return result;
+  },
   modelCalls: (signal: AbortSignal, params: Record<string, string>) =>
     read<{ items: RecordedCall[] }>('logs/model-calls', signal, params),
   traces: (signal: AbortSignal, entry_id = '', message_id = '', onebot = '') =>

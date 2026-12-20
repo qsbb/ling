@@ -4,6 +4,7 @@ import { imageUpdateStageLabel, imageUpdateTaskStateText, imageUpdateVerificatio
 import { describeJob, describeStage } from '../../about/source';
 import { navigate } from '../../route';
 import { system, type Check, type Preview, type Task } from './client';
+import { Assembly } from './Assembly';
 import { RecentIncidents } from './Diagnostics';
 import { dateText, incidentsPath, failure, Filters, Header, Link, Notice, shortId, Split, tasksPath, useRead } from './common';
 
@@ -125,11 +126,24 @@ function Issue({ item, disabled }: { item: Check; disabled: boolean }) {
   </>;
 }
 
+const checkViews = { general: '常规检查', assembly: '装配清单' };
+
 export function Checks() {
-  const source = useRead(system.overview);
+  const [view, setView] = useState<keyof typeof checkViews>('general');
+  const source = useRead(system.overview, 0, view !== 'general');
+  return <>
+    <Header title="系统检查" source={view === 'general' ? source : undefined}>
+      <Link to="/logs">待处理</Link><Link to={tasksPath}>维护任务</Link>
+    </Header>
+    <Filters label="检查范围" choices={checkViews} value={view} set={setView} />
+    {view === 'general' && <GeneralChecks source={source} />}
+    {view === 'assembly' && <Assembly />}
+  </>;
+}
+
+function GeneralChecks({ source }: { source: ReturnType<typeof useRead<{ checks: Check[] }>> }) {
   const checks = source.value?.checks ?? [];
   return <>
-    <Header title="系统检查" source={source}><Link to="/logs">待处理</Link><Link to={tasksPath}>维护任务</Link></Header>
     <Notice {...source} />
     {source.value && !checks.length && <p>当前服务没有提供检查结果。</p>}
     {groups.map((group) => {
