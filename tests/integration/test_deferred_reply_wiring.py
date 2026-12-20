@@ -30,7 +30,7 @@ from contextlib import nullcontext
 from dataclasses import replace
 from functools import partial
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, Mock, call
 
 import pytest
 from sqlalchemy import func, select
@@ -70,8 +70,14 @@ async def test_run_forever_actually_dispatches_periodic_jobs(monkeypatch: pytest
     now = ticks[0]
     calls: list[tuple[float, str, str]] = []
 
+    # 对账误走普通周期分支也能收到同样的标记。让实际处理器分出查证和续发两阶段。
+    phase = AsyncMock()
+    monkeypatch.setattr(worker_module, "_reconcile_phase", phase)
+
     async def record(topic: str, payload: dict) -> None:
         calls.append((now, topic, payload["probe"]))
+        if topic == "delivery.reconcile":
+            await worker_module.handle_delivery_reconcile(payload)
         if topic == SWEEP_TOPIC and now == ticks[0]:
             raise RuntimeError("首轮扫描失败，其他任务和下次到期扫描仍应执行")
 
@@ -123,6 +129,7 @@ async def test_run_forever_actually_dispatches_periodic_jobs(monkeypatch: pytest
         for job in jobs
         if tick == ticks[0] or tick >= job.interval
     )
+    assert phase.await_args_list == [call("receipts"), call("pending")]
     assert guarded.await_count == len(calls)
     for invocation in guarded.await_args_list:
         topic, handler, payload = invocation.args
