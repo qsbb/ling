@@ -96,6 +96,16 @@ PY
 - 自己实现独立服务时，先看[插件协议](EXTERNAL-PLUGINS.md)和[可运行的示例服务](../examples/external-plugin/server.py)。由所有者或管理员通过 `POST /v1/plugins/register` 登记，核对 ID、兼容版本、启停与授权。`commands` 允许显式命令，`tools` 才允许作为模型工具。事件与 `host.state` 单独授权。示例里的 `/plugincmd example.notes lookup 茶` 需要该插件已经启用并获准执行命令。写笔记时核对对应操作的成功回执，只有插件返回“已保存”仍不足以确认写入。
 - 对已有 MCP 服务，由所有者先用 `POST /v1/mcp/probe` 查看完整目录，再通过 `POST /v1/mcp/servers` 逐项授权。探测不会授予权限。[聊天](../src/ling/kernel/mcp_tools.py)和[持续事项](../src/ling/kernel/work/remote_tools.py)共用 `McpExchange.run` 来协商会话、检查目录与参数、复查服务授权和分类结果。聊天核对本次消息与确认，事项核对自己的委托材料和批准版本。即使来自同一个人，两边也不能互借许可。目录缺页或定义变动时停止调用。详见 [MCP 接入](MCP.md)。
 
+### 用同一个书目服务验证三个入口
+
+开头的例子有可运行的集成测试。[书目](../tests/integration/book_catalogue.py)和[书单](../tests/integration/book_shelf.py)由测试服务提供，生产环境需要接入自己的服务。可以按下面的顺序替换适配器并检查结果。
+
+1. [查书](../tests/integration/test_book_workflow.py)时，先在服务目录登记查询。分别从聊天和持续事项提出同一请求，检查实际送出的参数。撤掉其中一边的授权后，另一边仍应按自己的条件工作。工具未出现在完整目录时，登记应失败。
+2. [收藏](../tests/integration/test_book_workflow_shelf.py)时，先确认书、目标书单和批准的内容。对端已写入但本地提交失败时保留未知状态。只有能独立核实原操作的适配器才可构造 [`VerifiedMcpWrite`](../src/ling/kernel/work/controlled_receipts.py)，调用 `settle_mcp_write` 补记结果。普通 MCP 服务没有统一的写入回查协议。无法核实时，不能凭模型输出补记成功或自动重发。
+3. [分享](../tests/integration/test_book_workflow_share.py)时，重新检查链接、收件人、窗口、账号和主动联系许可。失败后先确认对端是否收到了原操作。即使后来查到送达，账号换绑或内容改变后也不能把它记进另一个人的对话。
+
+检查跨窗信息时，区分提炼后的事实和原句。[实际聊天请求](../tests/integration/test_cross_window_context.py)演示了如何同时检查可用内容、预算裁剪与撤销。保留内部来源便于发送前复核，模型和用户可见的引用列表不能自动获得原件标识。
+
 ### 平台、动作与结果
 
 新接入器先读[贡献指南](../CONTRIBUTING.md)里的平台接入规范，再看[连接器运行时](../src/ling/kernel/connector_runtime.py)。需要按实例启停时，在应用启动处用 `register_factory` 登记生成 `SwapPlan` 的工厂，核对设置范围、实例切换和停止路径。[`speech.json` 的读取逻辑](../src/ling/ports/model_routing.py)只登记发言用途，平台收发还要接入实际连接器。区分平台协议必需的凭据与 Ling 额外提供的可选校验。
