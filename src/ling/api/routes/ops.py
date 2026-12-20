@@ -14,14 +14,16 @@ import shutil
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
-from fastapi import APIRouter, Request
+from fastapi import APIRouter, Request, Response
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ling.api.backup_health import backup_check
-from ling.api.deps import DbSession, SettingsDep
+from ling.api.deps import ConfigDep, DbSession, SettingsDep
 from ling.api.guards import OwnerAuth, OwnerWriteAction
 from ling.infra.models import MemoryEpisode, MemoryRow, OutboxEvent, Turn
+from ling.kernel.tool_view import EMERGENCY_STOP_FILENAME, EmergencyStopRegistry
+from ling.ops.assembly import Assembly, read_assembly
 from ling.ops.worker_progress import worker_progress
 
 router = APIRouter(prefix="/v1/health", tags=["health"])
@@ -179,6 +181,22 @@ async def collect_status(session: AsyncSession, *, data_dir: Path | None = None)
         "warnings": len(warnings),
         "items": items,
     }
+
+
+@router.get("/assembly")
+async def assembly(
+    request: Request, response: Response, session: DbSession, auth: OwnerAuth, config: ConfigDep,
+) -> Assembly:
+    """本进程的装配、已发布设置和独立消费者的观测证据。"""
+    response.headers["Cache-Control"] = "no-store"
+    state = request.app.state
+    return await read_assembly(
+        session, config=await config.effective(), manifest=getattr(state, "worker_manifest", None),
+        tools=getattr(state, "tools", None), runtime=getattr(state, "connector_runtime", None),
+        external_enabled=state.external_connectors_enabled,
+        stops=EmergencyStopRegistry(state.settings.data_dir / EMERGENCY_STOP_FILENAME),
+        observation_minutes=OUTBOX_OLDEST_WARN_MINUTES,
+    )
 
 
 @router.get("/ops")

@@ -38,7 +38,8 @@ from functools import partial
 from typing import Any
 
 from ling.infra.models import DEFAULT_INSTANCE_ID
-from ling.settings.connector_fields import SCOPE_ACCESS, SCOPES
+from ling.settings.connector_fields import SCOPE_ACCESS, SCOPE_QQBOT, SCOPES
+from ling.settings.connector_overrides import ConnectorRuntimeSettings
 from ling.settings.connector_service import (
     ConnectorServiceError,
     SwapOutcome,
@@ -133,10 +134,22 @@ class ConnectorRuntime:
         return {
             scope: (
                 "settings" if scope == SCOPE_ACCESS else
-                "instance" if (scope, instance_id) in self._plans else
-                "factory" if scope in self._factories else "missing"
+                "instance" if callable(self._plans.get((scope, instance_id))) else
+                "factory" if callable(self._factories.get(scope)) else "missing"
             ) for scope in sorted(scopes)
         }
+
+    def local_state(self, scope: str, instance_id: str) -> str:
+        """Inspect published components only. Attachment does not imply a live connection."""
+        key = (scope, instance_id)
+        if scope == SCOPE_QQBOT and key in self._effective:
+            settings = ConnectorRuntimeSettings().with_values(scope, self._effective[key])
+            if not settings.qqbot_enabled:
+                return "disabled"
+        connector = self.connector(scope, instance_id)
+        if connector is not None and getattr(connector, "_ling_runtime_active", False) is True:
+            return "attached"
+        return "unobserved"
 
     def _factory_for(
         self, scope: str, instance_id: str,

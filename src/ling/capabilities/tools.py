@@ -40,6 +40,11 @@ if TYPE_CHECKING:
     from ling.domains.memory.service import MemoryHit
 
 
+ECHO_TOOL_ID = "diagnostics.echo"
+SHELL_TOOL_ID = "shell.readonly"
+MANUAL_TOOL_IDS = (ECHO_TOOL_ID, SHELL_TOOL_ID, RECALL_TOOL_ID)
+
+
 class ToolRisk(StrEnum):
     read_only = "read_only"
     reversible = "reversible"
@@ -134,6 +139,7 @@ class ToolRegistry:
     def __init__(self, *, allow_irreversible: bool = False) -> None:
         self._specs: dict[str, ToolSpec] = {}
         self._handlers: dict[str, ToolHandler] = {}
+        self._conditional_queries: set[str] = set()
         self._allow_irreversible = allow_irreversible
 
     def register(
@@ -180,6 +186,7 @@ class ToolRegistry:
         result = ToolRegistry(allow_irreversible=self._allow_irreversible)
         result._specs.update(self._specs)
         result._handlers.update(self._handlers)
+        result._conditional_queries.update(self._conditional_queries)
         return result
 
     def query_assembly(self) -> tuple[QueryAssembly, ...]:
@@ -197,6 +204,22 @@ class ToolRegistry:
                 model_callable=bool(bound and spec and spec.model_callable),
             ))
         return tuple(result)
+
+    def builtin_binding(self, key: str) -> str:
+        """Distinguish an intentionally unbound query from a missing handler."""
+        wire = TOOL_WIRE_NAMES.get(key)
+        if wire and wire != key and wire in self._specs:
+            return "conflict"
+        spec = self.spec(key)
+        if spec is None and key not in self._handlers:
+            if key in self._conditional_queries or key == WEB_SEARCH_TOOL_ID:
+                return "conditional"
+            return "missing"
+        if spec is None or not callable(self._handlers.get(key)):
+            return "missing"
+        if spec.tool_id != key or (key in MANUAL_TOOL_IDS and spec.model_callable):
+            return "conflict"
+        return "bound"
 
     def list_specs(self) -> list[ToolSpec]:
         return sorted(self._specs.values(), key=lambda s: s.tool_id)
@@ -573,7 +596,9 @@ def _bind_queries(registry: ToolRegistry, factories: tuple[_QueryFactory, ...]) 
     for entry in factories:
         if not callable(entry.build):
             raise ValueError(f"内置查询缺少工厂: {entry.tool_id}")
-        if entry.available:
+        if not entry.available:
+            registry._conditional_queries.add(entry.tool_id)
+        else:
             binding = entry.build(entry.tool_id)
             if not isinstance(binding, tuple) or len(binding) != 2:
                 raise ValueError(f"内置查询工厂没有返回工具: {entry.tool_id}")
@@ -822,7 +847,7 @@ def build_default_registry(
     ))
     registry.register(
         ToolSpec(
-            tool_id="diagnostics.echo",
+            tool_id=ECHO_TOOL_ID,
             version="1.0.0",
             description="回显参数，用于链路诊断（不执行外部动作）",
             risk=ToolRisk.read_only,
@@ -833,7 +858,7 @@ def build_default_registry(
     )
     registry.register(
         ToolSpec(
-            tool_id="shell.readonly",
+            tool_id=SHELL_TOOL_ID,
             version="1.0.0",
             description="执行白名单只读命令（date/uptime/whoami）",
             risk=ToolRisk.read_only,

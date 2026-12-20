@@ -533,6 +533,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
             coordinator=coordinator, refresh=refresh,
         )
 
+    app.state.worker_manifest = worker.dispatch_manifest
     app.state.chat_runtime = chat_runtime
 
     async def download_asr_audio(connector: object, ref: str, *, media_root: Path) -> bytes:
