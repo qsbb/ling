@@ -283,6 +283,7 @@ def update_social_battery(
     *,
     elapsed_hours: float,
     turns_in_burst: int = 1,
+    already_charged: int = 0,
     local_hour: int = 14,
     current_activity: str | None = None,
 ) -> float:
@@ -305,9 +306,13 @@ def update_social_battery(
     decay = 0.5 ** (elapsed / half_life)
     recovered = baseline + (battery - baseline) * decay
 
+    def drain(turns: int) -> float:
+        return BATTERY_TURN_COST * turns + 0.005 * turns * max(0, turns - 1)
+
     turns = max(0, int(turns_in_burst))
-    drain = BATTERY_TURN_COST * turns + 0.005 * turns * max(0, turns - 1)
-    return _clamp(recovered - drain)
+    # Prior exchanges affect fatigue, but their cost is already in current_battery.
+    paid = min(turns, max(0, int(already_charged)))
+    return _clamp(recovered - (drain(turns) - drain(paid)))
 
 
 def compute_social_battery(

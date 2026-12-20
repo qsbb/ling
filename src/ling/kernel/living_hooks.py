@@ -1,6 +1,6 @@
 """对话后自主代谢钩子（Post-Turn Metabolism）。
 
-在一轮对话成功回复并落盘后，以完全隔离的 fail-safe 方式异步推进角色生命状态：
+由轮次收尾调用，各步骤隔离异常。此兼容入口本身不保证调用方已提交事务。
 1. 情绪惯性与社交电量更新（``LivingStateStore``）；
 2. 静默记忆自愈（``scan_subject_conflicts`` + ``detect_conflict_resolution`` + ``apply_auto_heal``）；
 3. 未竟牵挂自动提取与闭合（``OpenLoopStore``）；
@@ -21,8 +21,9 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Literal
 from uuid import uuid4
+from zoneinfo import ZoneInfo
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ling.domains.memory.conflicts import scan_subject_conflicts
@@ -274,6 +275,56 @@ def remember_self_statements(
     return added
 
 
+@dataclass(frozen=True)
+class BatteryContext:
+    local_hour: int
+    previous_turns: int
+    activity: str | None
+
+
+async def battery_context(
+    session: AsyncSession, *, actor_id: str, turn_id: str, now: datetime,
+) -> BatteryContext:
+    """Read only the actor's clock, interaction count and current activity kind."""
+    from ling.domains.activity_sources import source_current
+    from ling.domains.agenda.timeline import resolve_plan_timezone
+    from ling.domains.conversation.service import delivered_reply
+    from ling.domains.presence.body import rest
+    from ling.infra.memory_privacy import open_purge_exists
+    from ling.infra.models import ActivityForeground, ActivityRow, ActorEvent, Message
+
+    zone, _ = await resolve_plan_timezone(session)
+    hour = now.astimezone(ZoneInfo(zone)).hour
+    # Filter the indexed event timeline by actor and hour. Only count retained
+    # replies to the current attempt, once per turn even for multipart output.
+    recent = await session.scalar(
+        select(func.count(Message.turn_id.distinct()))
+        .select_from(ActorEvent)
+        .join(Message, (Message.turn_id == ActorEvent.causation_id) & (Message.window_id == ActorEvent.window_id))
+        .where(
+            ActorEvent.actor_id == actor_id, ActorEvent.type.in_(("turn.completed", "turn.stopped")),
+            ActorEvent.occurred_at > now - timedelta(hours=1), ActorEvent.occurred_at <= now,
+            Message.turn_id != turn_id, Message.memory_hidden_at.is_(None),
+            Message.recovery_record_only.is_(False), ~open_purge_exists(ActorEvent.subject_id),
+            delivered_reply(),
+        )
+    )
+    resting = await rest(session, actor_id, now)
+    activity = None
+    if resting.occupied:
+        activity = resting.mode
+    else:
+        pointer = await session.get(ActivityForeground, actor_id)
+        if pointer and pointer.observed_at <= now and pointer.target_ref.startswith("activity:"):
+            row = await session.get(ActivityRow, pointer.target_ref.removeprefix("activity:"))
+            if (
+                row and row.actor_id == actor_id and row.state == "running"
+                and row.started_at and row.started_at <= now and await source_current(session, row)
+            ):
+                activity = row.kind
+    return BatteryContext(hour, recent or 0, activity)
+
+
 async def run_post_turn_metabolism(
     *,
     session: AsyncSession | None,
@@ -286,7 +337,7 @@ async def run_post_turn_metabolism(
     purge_open: bool,
     now: datetime | None = None,
     local_hour: int | None = None,
-    recent_turns_1h: int = 1,
+    recent_turns_1h: int | None = None,
     current_activity: str | None = None,
     turn_id: str | None = None,
     self_assessment: SelfMoodAssessment | None = None,
@@ -297,6 +348,21 @@ async def run_post_turn_metabolism(
     result = PostTurnMetabolismResult()
     current = as_utc(now or datetime.now(UTC))
     base_dir = Path(data_dir)
+
+    already_charged = 0
+    if session is not None and turn_id and not purge_open:
+        try:
+            async with session.begin_nested():
+                context = await battery_context(session, actor_id=actor_id, turn_id=turn_id, now=current)
+            if local_hour is None:
+                local_hour = context.local_hour
+            if current_activity is None:
+                current_activity = context.activity
+            if recent_turns_1h is None:
+                already_charged = context.previous_turns
+                recent_turns_1h = already_charged + 1
+        except Exception as exc:
+            logger.debug("社交电量估算背景不可用 type=%s", type(exc).__name__)
 
     # 步骤 1：情绪惯性与社交电量
     try:
@@ -336,7 +402,8 @@ async def run_post_turn_metabolism(
         battery = update_social_battery(
             base_state.social_battery,
             elapsed_hours=elapsed_hours,
-            turns_in_burst=recent_turns_1h,
+            turns_in_burst=1 if recent_turns_1h is None else recent_turns_1h,
+            already_charged=already_charged,
             local_hour=hour,
             current_activity=current_activity,
         )
