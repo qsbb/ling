@@ -6,13 +6,10 @@ import contextlib
 import logging
 from dataclasses import asdict
 from datetime import UTC, datetime, timedelta
-from types import SimpleNamespace
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any
 
 from sqlalchemy import and_, func, or_, select
-from starlette.requests import Request
 
-from ling.api.deps import AuthContext
 from ling.domains.conversation.service import ConversationService
 from ling.domains.media.assets import GeneratedMediaService
 from ling.domains.speech.audio_input import prepare_audio
@@ -25,7 +22,7 @@ from ling.domains.speech.transcription import (
 )
 from ling.infra.asr_jobs import AsrCallReservation, AsrJob
 from ling.infra.db import session_scope
-from ling.infra.models import Message
+from ling.infra.models import Message, Turn
 from ling.infra.security import load_signing_root_key
 from ling.ops.diagnostics import new_ref, record, scope
 from ling.ports.channel import ChannelError
@@ -49,7 +46,11 @@ def media_service(session, app) -> GeneratedMediaService:
 
 async def check_access(app, session, job: AsrJob) -> str | None:
     window = await require_authorized(session, job)
+    if window.actor_id != job.actor_id or job.actor_id != app.state.settings.actor_id:
+        raise TranscriptionError("forbidden", "语音不属于当前角色", 403)
     if job.payload.get("envelope"):
+        if window.channel == "web" or window.channel != job.payload.get("channel", "onebot"):
+            raise TranscriptionError("unavailable", "语音来源渠道已变更")
         from ling.kernel.access import check_access as check_channel
         from ling.kernel.visibility import group_id_from_window_ref
         env = job.payload["envelope"]
@@ -70,6 +71,11 @@ async def check_access(app, session, job: AsrJob) -> str | None:
         # envelope may contain the platform's own unverified claim.
         _source_connector(app, job.payload, window.platform_account_ref)
         return window.platform_account_ref
+    if (
+        window.channel != "web" or window.subject_id != job.subject_id
+        or window.onebot_receive_only or window.recovery_owner_subject_id is not None
+    ):
+        raise TranscriptionError("forbidden", "语音不属于当前网页会话", 403)
     return None
 
 
@@ -406,12 +412,28 @@ async def submit_job(app, job_id: str, *, automatic: bool = False,
             msg = await ConversationService(session, actor_id=job.actor_id).add_message(
                 job.window_id, role="user", text="", sender_subject_id=job.subject_id, handled_as="pending_asr")
             job.source_message_id = msg.message_id
-        source = await session.get(Message, job.source_message_id)
-        if source is None or source.window_id != job.window_id or source.retracted_at is not None:
+        source = await session.get(Message, job.source_message_id, populate_existing=True, with_for_update=True)
+        if (
+            source is None or source.window_id != job.window_id or source.retracted_at is not None
+            or source.recalled_at is not None or source.memory_hidden_at is not None
+        ):
             raise TranscriptionError("cancelled", "原消息已删除或撤回")
+        if not job.payload.get("envelope"):
+            if source.role != "user" or source.sender_subject_id != job.subject_id:
+                raise TranscriptionError("forbidden", "原消息的发件人不匹配", 403)
+            if source.turn_id is not None:
+                # 旧任务可能已被采用，仅缺提交确认。即使后面已有新消息也不能改写原文。
+                prior = await session.get(Turn, source.turn_id)
+                if prior is None or prior.window_id != job.window_id or prior.client_turn_id != f"asr:{job_id}":
+                    raise TranscriptionError("cancelled", "原消息已由其他轮次处理")
+                job.submission = "committed"
+                job.submitted_at = datetime.now(UTC)
+                return
+            if source.handled_as != "pending_asr":
+                raise TranscriptionError("cancelled", "原消息已处理")
         later = await session.scalar(select(Message.id).where(
             Message.window_id == job.window_id, Message.sequence > source.sequence).limit(1))
-        if later or not receiver:
+        if later or (job.payload.get("envelope") and not receiver):
             source.text = text
         if later:
             source.handled_as = "ignored"
@@ -424,6 +446,7 @@ async def submit_job(app, job_id: str, *, automatic: bool = False,
         job.lease_until = datetime.now(UTC) + timedelta(seconds=450)
         payload = dict(job.payload)
         source_id, subject_id, window_id = source.id, job.subject_id, job.window_id
+        result_revision = job.revision
     # Do not publish the transcript to the original message while its receiving
     # account is still being checked. No platform request holds a database lock.
     try:
@@ -464,18 +487,28 @@ async def submit_job(app, job_id: str, *, automatic: bool = False,
         if not outcome.get("accepted"):
             raise TranscriptionError("dispatch_failed", "转写结果暂时无法进入原会话，请稍后重试", 503)
     else:
-        from ling.api.routes.chat import SendTurnBody, send_transcribed_turn
-        async with session_scope() as session:
-            settings = app.state.settings
-            request = Request({"type": "http", "app": app, "path": "/v1/asr/internal", "headers": []})
-            response = await send_transcribed_turn(
-                window_id, SendTurnBody(client_turn_id=f"asr:{job_id}", text=text), request,
-                cast(AuthContext, SimpleNamespace(user=SimpleNamespace(subject_id=subject_id))),
-                ConversationService(session, actor_id=settings.actor_id), app.state.router,
-                ConfigService(session, app.state.secret_box, test_mode_default=settings.test_mode),
-                settings, source_message_id=source_id)
-            async for _ in response.body_iterator:
-                pass
+        from ling.application import chat_input
+
+        settings = app.state.settings
+        try:
+            async with session_scope() as session:
+                receipt = await chat_input.receive_input(
+                    app, window_id=window_id,
+                    source=chat_input.TranscribedInput(
+                        subject_id=subject_id, job_id=job_id, message_id=source_id,
+                        text=text, revision=result_revision,
+                    ),
+                    conversation=ConversationService(session, actor_id=settings.actor_id),
+                    router=app.state.router, settings=settings,
+                    config=ConfigService(session, app.state.secret_box, test_mode_default=settings.test_mode,
+                                         log_denials_default=settings.log_access_denials),
+                )
+        except TranscriptionError as exc:
+            await _suppress_submission(job_id, exc)
+            raise
+        # 已接收和已生成分开。作业提交状态随原消息一起落库，等待期间不占用会话。
+        await receipt.wait_finished()
+        return
     async with session_scope() as session:
         job = await session.get(AsrJob, job_id)
         if job is None:
