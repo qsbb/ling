@@ -34,6 +34,8 @@ from ling.infra.models import MemoryEpisode, MemoryRow
 _GROUP_ALLOWED_SOURCES = {"group_scope", "public"}
 # 私聊里允许出现的来源可见范围。群里说的话默认不进私聊。
 _PRIVATE_ALLOWED_SOURCES = {"subject_private", "window_private", "public"}
+# 记录可以比原件更窄。任一侧限窗或限群时，都要能核实是同一个窗口。
+_WINDOW_SCOPES = frozenset({"window_private", "group_scope"})
 
 
 @dataclass(frozen=True)
@@ -67,68 +69,60 @@ class AudienceSnapshot:
         return self.mode is not IsolationMode.sealed and not self.is_group
 
     def memory_row_visible(self, row: MemoryRow) -> bool:
-        """一条长期记忆是否可以在**本窗口**出现。
-
-        三道独立的门，缺一不可：
-        1. 模式允许读长期记忆
-        2. 记录自身的 visibility 在本受众可见集合内
-        3. **来源核对**：群聊内容只能在本群用；别的群或私聊内容不进群
-        """
-        if not self.allows_long_term_memory():
-            return False
-        if row.visibility not in self._allowed_visibilities():
-            return False
-        if not self._group_source_eligible(row.source_visibility, row.source_message_id):
-            return False
         return self._source_allowed(
-            source_visibility=getattr(row, "source_visibility", "subject_private"),
-            source_window_id=getattr(row, "source_window_id", None),
+            row.visibility, row.source_visibility, row.source_window_id, row.source_message_id,
         )
 
     def episode_visible(self, episode: MemoryEpisode) -> bool:
-        if not self.allows_long_term_memory():
-            return False
-        if episode.visibility not in self._allowed_visibilities():
-            return False
-        if not self._group_source_eligible(episode.source_visibility, episode.source_message_id):
-            return False
         return self._source_allowed(
-            source_visibility=getattr(episode, "source_visibility", "subject_private"),
-            source_window_id=episode.window_id,
+            episode.visibility, episode.source_visibility, episode.window_id, episode.source_message_id,
         )
 
     def memory_row_predicate(self) -> ColumnElement[bool]:
-        """Apply the source boundary before a limited SQL candidate search."""
         return self._source_predicate(
-            MemoryRow.source_visibility, MemoryRow.source_window_id, MemoryRow.source_message_id,
+            MemoryRow.visibility, MemoryRow.source_visibility, MemoryRow.source_window_id, MemoryRow.source_message_id,
         )
 
     def episode_predicate(self) -> ColumnElement[bool]:
-        """Preselect on the same audience as episode_visible, before spending the pool."""
-        if not self.allows_long_term_memory():
-            return false()
-        return MemoryEpisode.visibility.in_(self._allowed_visibilities()) & self._source_predicate(
-            MemoryEpisode.source_visibility, MemoryEpisode.window_id, MemoryEpisode.source_message_id,
+        return self._source_predicate(
+            MemoryEpisode.visibility, MemoryEpisode.source_visibility, MemoryEpisode.window_id,
+            MemoryEpisode.source_message_id,
         )
 
     def _source_predicate(
-        self, source: SQLColumnExpression[str], window_id: SQLColumnExpression[str | None],
-        message_id: SQLColumnExpression[str | None],
+        self, visibility: SQLColumnExpression[str], source: SQLColumnExpression[str],
+        window_id: SQLColumnExpression[str | None], message_id: SQLColumnExpression[str | None],
     ) -> ColumnElement[bool]:
-        eligible = source.in_(self._allowed_sources())
+        """在查询限量前取记录与来源受众的交集，逐条复核见 _source_allowed。"""
+        if not self.allows_long_term_memory():
+            return false()
+        eligible = visibility.in_(self._allowed_visibilities()) & source.in_(self._allowed_sources())
+        scoped = visibility.in_(_WINDOW_SCOPES) | source.in_(_WINDOW_SCOPES)
+        same_window = window_id == self.window_id if self._has_window() else false()
+        eligible = eligible & or_(~scoped, same_window)
         if not self.is_group:
-            return eligible & or_(source != "window_private", window_id == self.window_id)
+            return eligible
+        # 群聊原件仍需本轮的可读凭据，公开原件只受记录本身的范围约束。
         return eligible & or_(
-            source != "group_scope",
-            (window_id == self.window_id) & message_id.is_not(None) & message_id.in_(self.whole_group_source_ids),
+            source != "group_scope", message_id.is_not(None) & message_id.in_(self.whole_group_source_ids),
         )
 
-    def _group_source_eligible(self, visibility: str, source_id: str | None) -> bool:
-        return (
-            not self.is_group
-            or visibility != "group_scope"
-            or (source_id is not None and source_id in self.whole_group_source_ids)
+    def _source_allowed(
+        self, visibility: str, source: str, window_id: str | None, message_id: str | None,
+    ) -> bool:
+        if not self.allows_long_term_memory() or visibility not in self._allowed_visibilities():
+            return False
+        if source not in self._allowed_sources():
+            return False
+        scoped = visibility in _WINDOW_SCOPES or source in _WINDOW_SCOPES
+        if scoped and (not self._has_window() or window_id != self.window_id):
+            return False
+        return source != "group_scope" or (
+            message_id is not None and message_id in self.whole_group_source_ids
         )
+
+    def _has_window(self) -> bool:
+        return bool(self.window_id and self.window_id.strip())
 
     def _allowed_visibilities(self) -> set[str]:
         # 委托到唯一权威实现，避免规则漂移
@@ -139,16 +133,6 @@ class AudienceSnapshot:
                 cross_device_granted=self.cross_device_granted,
             )
         }
-
-    def _source_allowed(self, *, source_visibility: str, source_window_id: str | None) -> bool:
-        """来源核对——这是"群 A 不进群 B"的真正防线。
-
-        - 来源是群聊内容（group_scope）：必须就是本窗口这个群
-        - 其他来源（私聊/窗口级）：只在私聊窗口可用；群聊里绝不出现
-        """
-        return source_visibility in self._allowed_sources() and (
-            source_visibility not in {"group_scope", "window_private"} or source_window_id == self.window_id
-        )
 
     def _allowed_sources(self) -> set[str]:
         return _GROUP_ALLOWED_SOURCES if self.is_group else _PRIVATE_ALLOWED_SOURCES
