@@ -21,7 +21,7 @@ from ling.domains.conversation.service import ConversationService, ReplyReferenc
 from ling.domains.memory.forget_source import FORGET_CLARIFICATION, parse_forget_request
 from ling.domains.speech.transcription import TranscriptionError, require_authorized
 from ling.infra.asr_jobs import AsrJob
-from ling.infra.models import ActorEvent, Message, Turn
+from ling.infra.models import ActorEvent, Message, Turn, User, Window
 from ling.kernel.autonomy import ModelStatus, TurnChoice
 from ling.kernel.decision import GroupBudgetRegistry, TurnDecision
 from ling.kernel.forget_source import forget_from_conversation
@@ -194,7 +194,7 @@ async def _choose_by_autonomy(
     text: str,
     config: object,
     *,
-    config_session: object,
+    config_session: AsyncSession,
     actor_id: str,
     window_id: str,
     subject_id: str,
@@ -215,6 +215,9 @@ async def _choose_by_autonomy(
     return await AutonomyTurnService(
         router=runtime.router,
         config_reader=config,
+        # At this point the chooser has materialized the persona and situation.
+        # No turn, transcript adoption or reply decision has been written yet.
+        before_model_call=config_session.commit,
         situation_reader=make_situation_reader(
             config_session,
             actor_id=actor_id,
@@ -242,7 +245,7 @@ async def evaluate_turn_decision(
     subject_id: str,
     config: object,
     *,
-    config_session: object,
+    config_session: AsyncSession,
     actor_id: str,
     persona_id: str | None = None,
     direct_inbound_debug: bool = False,
@@ -340,6 +343,26 @@ async def _confirm_transcription(
         raise TranscriptionError("cancelled", "原消息已变更或撤回")
     job.submission = "committed"
     job.submitted_at = datetime.now(UTC)
+
+
+async def _lock_decision_target(
+    session: AsyncSession, window: Window, source: WebInput | TranscribedInput,
+) -> None:
+    """Keep this turn's settings, but never accept a stale audience or account."""
+    target = select(Window.id).where(
+        Window.id == window.id, Window.actor_id == window.actor_id,
+        Window.subject_id == source.subject_id, Window.channel == "web",
+        Window.visibility == window.visibility, Window.archived == window.archived,
+        Window.recovery_owner_subject_id.is_(None),
+    )
+    if isinstance(source, WebInput) and source.user_id is not None:
+        target = target.where(select(User.id).where(
+            User.id == source.user_id, User.subject_id == source.subject_id, User.disabled.is_(False),
+        ).exists())
+    if await session.scalar(target.with_for_update()) is None:
+        if isinstance(source, TranscribedInput):
+            raise TranscriptionError("forbidden", "原会话已变更", 403)
+        raise LingError(ErrorCode.conflict, "会话或账号权限已变更，请核对后重试", status_code=409)
 
 
 async def receive_input(
@@ -592,6 +615,8 @@ async def receive_input(
                     and not attachments_json and reply_reference is None and can_share_dialogue(snapshot, text, effective)
                 ),
             )
+        if decision.model_status is not ModelStatus.not_asked:
+            await _lock_decision_target(conversation.session, window, source)
     else:
         decision = TurnChoice(respond=True, reason="处理定向遗忘请求")
 
