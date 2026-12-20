@@ -64,6 +64,57 @@ from ling.ports.tool_ids import TOOL_IDS_BY_WIRE_NAME as _TOOL_IDS_BY_WIRE_NAME
 from ling.ports.tool_ids import TOOL_WIRE_NAMES as _TOOL_WIRE_NAMES
 
 
+def _object(data: str) -> dict[str, Any] | None:
+    try:
+        value = json.loads(data)
+    except (ValueError, RecursionError):
+        return None
+    return value if isinstance(value, dict) else None
+
+
+async def _stream_frames(response: httpx.Response) -> AsyncIterator[dict[str, Any] | None]:
+    """兼容每行一个对象和同一 SSE 事件内的多行 data，损坏的事件交给调用方拒绝。"""
+    parts: list[str] = []
+    async for line in response.aiter_lines():
+        line = line.strip()
+        if not line and parts:
+            yield _object("\n".join(parts))
+            parts.clear()
+        if not line.startswith("data:"):
+            continue
+        data = line[5:].strip()
+        if data == "[DONE]":
+            break
+        if not parts and data.lower() in {"", "ping", "[ping]", "heartbeat", "keep-alive"}:
+            continue
+        # 有些兼容端点的完整对象之间没有空行。只缓存可能跨行的对象。
+        if not parts and (frame := _object(data)) is not None:
+            yield frame
+        else:
+            parts.append(data)
+    if parts:
+        yield _object("\n".join(parts))
+
+
+def _valid_choices(choices: object) -> bool:
+    if choices is None:
+        return True  # 用量、心跳或单独的错误事件
+    if not isinstance(choices, list):
+        return False
+    for choice in choices:
+        if not isinstance(choice, dict) or not isinstance(choice.get("finish_reason"), str | None):
+            return False
+        delta = choice.get("delta")
+        if delta is None:
+            continue
+        if not isinstance(delta, dict) or not isinstance(delta.get("content"), str | None):
+            return False
+        calls = delta.get("tool_calls")
+        if calls is not None and (not isinstance(calls, list) or any(not isinstance(c, dict) for c in calls)):
+            return False
+    return True
+
+
 def _raise_known_api_error(error: object) -> None:
     """Only use machine-readable codes, never echo provider text or credentials."""
     if not isinstance(error, dict):
@@ -209,17 +260,12 @@ class OpenAICompatibleProvider(ModelUsageTracker):
                             retriable=response.status_code >= 500,
                             http_status=response.status_code,
                         )
-                    async for line in response.aiter_lines():
-                        line = line.strip()
-                        if not line or not line.startswith("data:"):
-                            continue
-                        data = line[5:].strip()
-                        if data == "[DONE]":
-                            break
-                        try:
-                            parsed = json.loads(data)
-                        except json.JSONDecodeError:
-                            continue
+                    async for parsed in _stream_frames(response):
+                        if parsed is None or not _valid_choices(parsed.get("choices")):
+                            if assembler.has_open:
+                                raise ToolStreamError(wire, "malformed", assembler.fragments)
+                            wire_state(wire, "stream_error")
+                            raise ModelError(ModelErrorKind.error, "供应商返回了损坏的响应片段")
                         if parsed.get("error") is not None:
                             wire_state(wire, "stream_error")
                             _raise_known_api_error(parsed["error"])
