@@ -151,6 +151,8 @@ async def _due_pending() -> list[tuple[str, str, str, str, str, str | None]]:
                 Operation.state.in_(
                     [OperationState.proposed.value, OperationState.running.value]
                 ),
+                # A recovered send already crossed its one-time dispatch boundary.
+                (Operation.state != "running") | Operation.payload["reason"].as_string().is_distinct_from("turn_checking"),
             )
             .order_by(Operation.created_at.asc())
             .limit(RECONCILE_BATCH)
@@ -216,6 +218,10 @@ async def _actor_reply(
     if (type(expected) is not int or expected < 1 or (turn and turn.attempt != expected)
             or (not turn and "reply_attempt" in op.payload)):
         raise _ChangedReply
+    if op.payload.get("reason") == "turn_checking" and (
+        not turn or turn.state != "completed" or not op.payload.get("reply_message_id")
+    ):
+        raise _ChangedReply
     if turn and turn.state == "failed":
         raise _ChangedReply
     if turn and turn.state not in {"completed", "stopped"}:
@@ -235,6 +241,9 @@ async def _actor_reply(
     if (not group and window.visibility not in (Visibility.subject_private.value, Visibility.window_private.value)):
         raise _ChangedReply
     if (window.archived or window.contact_unavailable or window.actor_id != op.actor_id
+            or (op.payload.get("reason") == "turn_checking"
+                and (op.payload.get("instance") != list(window.trusted_instance_key or ())
+                     or row.state != "completed"))
             or op.payload.get("reply_window_id", window.id) != window.id
             or op.payload.get("reply_message_id", row.id) != row.id
             or op.payload.get("reply_plan") != f"plan_{turn_id}"
@@ -347,6 +356,20 @@ async def _settle_pending(
         operation = await session.get(Operation, operation_id)
         if operation is None:
             return
+        if operation.payload.get("reason") == "turn_checking":
+            if retry:
+                # Do not repeat a send whose transaction may have lost its acknowledgement.
+                operation.detail = detail[:500]
+                return
+            info = operation.payload
+            turn = await session.get(Turn, info["turn_id"], with_for_update=True)
+            source = await session.get(Message, info["source_id"], with_for_update=True)
+            if (turn and turn.attempt == info["reply_attempt"] and turn.window_id == info["reply_window_id"]
+                    and source and source.window_id == turn.window_id and source.turn_id == turn.id
+                    and source.role == "user" and source.handled_as == "pending"
+                    and source.handled_reason == "turn_checking" and not source.retracted_at):
+                source.handled_as = "replied" if ok else "failed"
+                source.handled_reason = "turn_reconciled"
         if retry:
             operation.state = OperationState.proposed.value
         else:
@@ -511,6 +534,14 @@ async def reconcile_deliveries(
             text, is_group=is_group, max_part_chars=part_limit, max_group_parts=budget,
             legacy_group_plan=legacy_group_plan,
         )
+        async with session_scope() as session:
+            marker = await session.get(Operation, operation_id, with_for_update=True)
+            if marker is None:
+                continue
+            if marker.payload.get("reason") == "turn_checking":
+                if marker.state != "proposed":
+                    continue
+                marker.state = "running"
         sent = 0
         ok = bool(parts)
         cancelled = False

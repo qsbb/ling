@@ -41,7 +41,7 @@ class _Delivery(FakeOneBot):
         return response
 
 
-@pytest.mark.parametrize("outcome", ["sent", "disabled", "recalled", "preempted", "rebound", "ack_lost"])
+@pytest.mark.parametrize("outcome", ["sent", "disabled", "recalled", "preempted", "rebound", "ack_lost", "checking", "changed"])
 async def test_onebot_deferred_reply_rechecks_current_input_and_real_receipt(
     logged_in: TestEnv, monkeypatch: pytest.MonkeyPatch, outcome: str,
 ) -> None:
@@ -147,6 +147,10 @@ async def test_onebot_deferred_reply_rechecks_current_input_and_real_receipt(
         fake.lose_ack = True
 
     output = "当时的原问题已经想清楚了。"
+    if outcome in {"checking", "changed"}:
+        from tests.integration.test_platform_turn_checking import _lose_completion
+
+        candidates = _lose_completion(monkeypatch, "unverified")
     if outcome == "preempted":
         processing = asyncio.create_task(worker.handle_deferred_reply_sweep({}))
         try:
@@ -158,13 +162,31 @@ async def test_onebot_deferred_reply_rechecks_current_input_and_real_receipt(
             await asyncio.wait_for(processing, timeout=10)
     else:
         await worker.handle_deferred_reply_sweep({})
+    if outcome in {"checking", "changed"}:
+        from ling.infra.models import ActorEvent, Turn
+
+        turn_id, = candidates
+        assert not fake.sent[before:]
+        async with session_scope() as session:
+            reply = await session.get_one(DeferredReply, job_id)
+            assert reply.state == "claimed" and reply.reason == "turn_checking"
+            assert (await session.get_one(Turn, turn_id)).state == "completed"
+            actor = (await session.scalars(select(Message).filter_by(turn_id=turn_id, role="actor"))).one()
+            assert actor.text == output and actor.state == "completed"
+            saved = (await session.scalars(select(ActorEvent).filter_by(causation_id=turn_id, type="turn.completed"))).one()
+            saved.payload = {**saved.payload, "suppressed": False, "staged": False, "message_id": actor.id}
+            if outcome == "changed":
+                (await session.get_one(Turn, turn_id)).attempt = 2
+        await worker.handle_deferred_reply_sweep({})
     await worker.handle_deferred_reply_sweep({})
 
     # 续发没有新入站，只能生成正文，不能重做接话或自主撤回决策。
-    assert calls == ([("reply", "dialogue.fast")] if outcome in {"sent", "preempted", "ack_lost"} else [])
+    assert calls == ([("reply", "dialogue.fast")] if outcome in {"sent", "preempted", "ack_lost", "checking", "changed"} else [])
     external_calls = fake.sent[before:]
     expected = {
         "sent": ("delivered", None),
+        "checking": ("delivered", None),
+        "changed": ("cancelled", "turn.superseded"),
         "disabled": ("cancelled", "target_changed"),
         "recalled": ("cancelled", "source_unavailable"),
         "preempted": ("cancelled", "new_input"),
@@ -177,16 +199,16 @@ async def test_onebot_deferred_reply_rechecks_current_input_and_real_receipt(
         operations = list(await session.scalars(select(Operation).where(
             Operation.payload["deferred_reply_id"].as_string() == job_id,
         )))
-        if outcome in {"sent", "ack_lost"}:
+        if outcome in {"sent", "ack_lost", "checking"}:
             sent, = external_calls
             assert sent["action"] == "send_private_msg" and sent["body"]["user_id"] == QQ_USER
             assert output in str(sent["body"])
             operation, = operations
-            assert operation.state == ("succeeded" if outcome == "sent" else "uncertain")
-            assert resolved == [instance_key]
+            assert operation.state == ("uncertain" if outcome == "ack_lost" else "succeeded")
+            assert resolved == [instance_key] * (2 if outcome == "checking" else 1)
         else:
             assert external_calls == [] and operations == []
-        assert bool(settled.delivered_turn_id) is (outcome == "sent")
+        assert bool(settled.delivered_turn_id) is (outcome in {"sent", "checking"})
         if outcome == "ack_lost":
             assert settled.lease_owner is None and settled.lease_until is None
             assert settled.finished_at is None

@@ -105,6 +105,8 @@ REASONS = {
     "self_recall_not_found": "平台没有找到待撤回的发言",
     "self_recall_rejected": "未满足撤回条件，没有执行",
     "model_deferred": "模型选择稍后回复",
+    "turn_checking": "正在核对本次回复的保存和送达结果",
+    "turn_superseded": "原轮次已被替换",
     "generation_timeout_pending_delivery": "生成超时，留待续发核对",
     "output_suppressed": "生成内容被发言仲裁拦下",
     "output_filtered": "输出清理后没有可发内容",
@@ -612,7 +614,7 @@ async def recent_inbound(
         turn = current.get("turn_id")
         if (
             op
-            and current["reason"] == "generation_timeout_pending_delivery"
+            and current["reason"] in {"generation_timeout_pending_delivery", "turn_checking"}
             and op.state in {"succeeded", "failed"}
         ):
             overlay = _phase(
@@ -683,7 +685,7 @@ async def recent_inbound(
             and current["status"] == "waiting"
             and ticket
             and current["reason"]
-            not in {"generation_timeout_pending_delivery", "asr_queued", "model_deferred"}
+            not in {"turn_checking", "generation_timeout_pending_delivery", "asr_queued", "model_deferred"}
         ):
             if ticket.state == "pending":
                 current = {**current, "next_check_at": ticket.due_at.astimezone(UTC).isoformat()}

@@ -386,6 +386,8 @@ class TurnResult:
     actions: list[LightInteractionAction] = field(default_factory=list)
     reply_target: ReplyTarget | None = None
     reply_message_id: str | None = None
+    parts_sent: int = 0
+    parts_total: int = 0
 
     @property
     def suppressed(self) -> bool:
@@ -1537,6 +1539,15 @@ class InboundBridge:
             client_turn_id=client_turn_id,
             config_revision=effective.revision,
         )
+        from ling.kernel.platform_turn import pending_check
+
+        checking = await pending_check(self._session, ReplyReceiptTarget(window.id, turn.id, turn.attempt, None))
+        if checking:
+            return BridgeResult(
+                accepted=True, reason="正在核对原轮次", subject_id=subject_id, window_id=window.id,
+                turn_id=turn.id, decision="reply", handled_as="pending", processing_status="waiting",
+                processing_reason="turn_checking", processing_pending_id=checking,
+            )
         await decision_calls.save(turn.id, attempt=int(turn.attempt or 1), sources=self._merged_message_ids)
         if interest is not None:
             turn.group_interest = interest.telemetry()
@@ -1579,6 +1590,16 @@ class InboundBridge:
                 media_ids=media_ids,
                 media_note=media_note,
                 sticker=resume_sticker,
+            )
+
+        if turn.state != "pending" or await conversation.has_nonrepeatable_action(turn.id):
+            # A duplicate envelope may arrive after the request was dispatched
+            # but before intake stored its result. Do not start a second tool run.
+            return BridgeResult(
+                accepted=True, reason="已处理原轮次，未重复生成", subject_id=subject_id,
+                window_id=window.id, turn_id=turn.id, decision="reply",
+                processing_status="waiting" if turn.state in {"pending", "streaming", "stopping"} else "ignored",
+                processing_reason="turn_checking" if turn.state in {"pending", "streaming", "stopping"} else "turn_superseded",
             )
 
         # 规则要求回复时还没有查看证据。等主对话实际处理后再确认，避免
@@ -1719,6 +1740,7 @@ class InboundBridge:
             window_id=window.id,
             subject_id=subject_id,
             turn_id=turn.id,
+            attempt=reply_attempt,
             text=text,
             effective=effective,
             persona_id=runtime_snapshot.persona,
@@ -1752,6 +1774,27 @@ class InboundBridge:
         reply_text = turn_result.text
         if ticket and ticket.followup_id:
             return self._interrupted_reply(turn, subject_id)
+        if turn_result.state in {"checking", "superseded", "receipts"}:
+            from ling.kernel.platform_turn import remember_check
+
+            complete = 0 < turn_result.parts_total == turn_result.parts_sent
+            pending_id = None
+            if not complete and turn_result.state != "superseded":
+                pending_id = await remember_check(
+                    self._session, target=receipt, actor_id=self._actor_id, subject_id=subject_id,
+                    window=window, source_id=user_row.message_id, addressed=addressed,
+                    resume_text=pilot_dispatch.get() is None and not ticket,
+                )
+                await self._session.commit()
+            return BridgeResult(
+                accepted=True, reason="原投递已确认" if complete else "原轮次已变化" if not pending_id else "正在核对回复",
+                subject_id=subject_id, window_id=window.id, turn_id=turn.id, decision="reply",
+                handled_as="replied" if complete else "pending" if pending_id else None,
+                delivered=complete, parts_sent=turn_result.parts_sent, parts_total=turn_result.parts_total,
+                processing_status="replied" if complete else "waiting" if pending_id else "ignored",
+                processing_reason="delivery_confirmed" if complete else "turn_checking" if pending_id else "turn_superseded",
+                processing_pending_id=pending_id,
+            )
         if turn_result.recall_result and not turn_result.timed_out:
             recall = turn_result.recall_result
             return BridgeResult(
@@ -2860,10 +2903,15 @@ class InboundBridge:
             return await conversation.create_turn(
                 window_id, client_turn_id=client_turn_id, config_revision=config_revision
             )
+        from ling.kernel.platform_turn import pending_check
+
+        if await pending_check(self._session, ReplyReceiptTarget(window_id, existing.id, existing.attempt, None)):
+            return existing
+        if existing.state in {"pending", "stopping", "failed"} and await conversation.has_nonrepeatable_action(existing.id):
+            return existing
         if existing.state in {
             TurnState.failed.value,
             TurnState.pending.value,
-            "stopping",
         }:
             existing.state = TurnState.pending.value
             existing.error_code = None
@@ -3626,6 +3674,7 @@ class InboundBridge:
         turn_id: str,
         text: str,
         effective: object,
+        attempt: int = 1,
         persona_id: str | None = None,
         source_account: str | None = None,
         # 当前这条入站消息的平台 message id（连接器给的）。上下文靠它渲染
@@ -3663,9 +3712,8 @@ class InboundBridge:
         "没有可交付文本（state=completed）"——两种完全不同的故障在日志里
         长得一模一样。
         """
-        import asyncio
-
         from ling.kernel.marker_stream import read_light_interactions, strip_all_markers
+        from ling.kernel.platform_turn import platform_events
 
         queue = await self._coordinator.run_turn(  # type: ignore[attr-defined]
             window_id=window_id,
@@ -3714,12 +3762,11 @@ class InboundBridge:
         deferred_id: str | None = None
         silent = False
         recall_result = None
-        while True:
-            try:
-                event = await asyncio.wait_for(
-                    queue.get(), timeout=TURN_WAIT_TIMEOUT_SECONDS
-                )
-            except TimeoutError:
+        target = ReplyReceiptTarget(window_id, turn_id, attempt, None)
+        async for event in platform_events(
+            queue, target=target, actor_id=self._actor_id, timeout=TURN_WAIT_TIMEOUT_SECONDS,
+        ):
+            if event.event == "turn.timeout":
                 # **超时不等于没内容**：已经流出来的部分还在（`CancelRegistry`
                 # 逐 delta 记着），而且生成任务仍在跑、最终会把正文写进
                 # `messages`。所以这里**不能**当作"没有可交付文本"收场。
@@ -3731,10 +3778,11 @@ class InboundBridge:
                     len(partial_text),
                 )
                 break
-            if event is None:
-                break
-            name = getattr(event, "event", "")
-            data = getattr(event, "data", {}) or {}
+            name = event.event
+            data: dict = event.data
+            if name in {"turn.checking", "turn.superseded", "turn.receipts"}:
+                return TurnResult(state=name[5:], parts_sent=data.get("parts_sent", 0),
+                                  parts_total=data.get("parts_total", 0))
             # 首次生成内容或确认本轮决策时就记下已读。对方可能在生成后、发送前撤回。
             if pending_read_ids and (
                 name in {"turn.completed", "turn.deferred"} or (name == "delta" and data.get("text"))
@@ -3776,8 +3824,12 @@ class InboundBridge:
                         message.get("message_id"),
                         populate_existing=True,
                     )
-                    if voice_message is not None:
+                    if (voice_message and voice_message.turn_id == turn_id
+                            and voice_message.window_id == window_id and voice_message.attempt == attempt
+                            and voice_message.role == "actor"):
                         reply_text = voice_message.text
+                    else:
+                        return TurnResult(state="checking")
                 verbatim = name == "turn.completed" and data.get("verbatim") is True
                 expression = data.get("expression") or expression
                 actions, reply_target = read_light_interactions(data)

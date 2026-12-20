@@ -2048,9 +2048,12 @@ async def _discard_onebot_deferred_text(turn_id: str, *, cancelled: bool) -> Non
 
     state = TurnState.stopped if cancelled else TurnState.failed
     async with session_scope() as session:
+        turn = await session.get(Turn, turn_id, with_for_update=True)
+        if not turn or turn.attempt != 1:
+            return
         await ConversationService(session).set_turn_state(turn_id, state)
         await session.execute(
-            update(Message).where(Message.turn_id == turn_id, Message.role == "actor")
+            update(Message).where(Message.turn_id == turn_id, Message.role == "actor", Message.attempt == 1)
             .values(state=state.value, handled_as="failed")
         )
 
@@ -2066,8 +2069,25 @@ async def _send_onebot_deferred(
     blocked = await _onebot_deferred_reason(reply_id, claim_generation)
     if blocked:
         return "cancelled", blocked, ""
+    from ling.infra.models import Message
+    from ling.kernel.pending_reply import pending_sources_current
+
     async with session_scope() as session:
-        result = await DeliveryService(session).deliver(
+        async def still_valid() -> bool:
+            if await _onebot_deferred_reason(reply_id, claim_generation):
+                return False
+            row = await session.scalar(select(Message).join(Turn, Turn.id == Message.turn_id).where(
+                Turn.id == turn_id, Turn.client_turn_id == f"deferred:{reply_id}",
+                Turn.state == "completed", Turn.attempt == 1, Message.attempt == Turn.attempt,
+                Message.window_id == Turn.window_id, Message.role == "actor", Message.state == "completed",
+                Message.retracted_at.is_(None), Message.recalled_at.is_(None), Message.memory_hidden_at.is_(None),
+                Message.recovery_record_only.is_(False), Message.output_modality == "text", Message.text == text,
+            ).execution_options(populate_existing=True))
+            return row is not None and (not row.context_sources or await pending_sources_current(
+                session, row.window_id, row.id, subject_id, tuple(row.context_sources), connector,
+            ))
+
+        result = await DeliveryService(session, before_send=still_valid).deliver(
             connector=connector, actor_id=get_settings().actor_id, subject_id=subject_id,
             message=OutboundMessage(
                 operation_id=new_id("op"), window_ref=target["window_ref"], text=text, is_group=False,
@@ -2075,10 +2095,12 @@ async def _send_onebot_deferred(
             plan_id=f"plan_{turn_id}", part_ordinal=1,
             payload_extra={"source": "onebot.deferred_reply", "deferred_reply_id": reply_id,
                            "claim_generation": claim_generation, "claim_owner": WORKER_ID,
-                           "deferred_turn_id": turn_id},
+                           "deferred_turn_id": turn_id, "reply_attempt": 1, "parts_total": 1},
         )
     if result.state.value == "uncertain":
         return "uncertain", "delivery_uncertain", ""
+    if result.state.value == "cancelled":
+        return "cancelled", "source_unavailable", ""
     if not result.delivered:
         return "failed", f"delivery_{result.state}", ""
     return "delivered", "", turn_id
@@ -2246,18 +2268,26 @@ async def _run_deferred_turn(
     reply_text = ""
     state = "unknown"
     voice = False
-    while True:
-        try:
-            event = await asyncio.wait_for(queue.get(), timeout=float(HARD_DEADLINE_SECONDS))
-        except TimeoutError:
-            if delivery_target is not None:
-                cancels.stop(turn_id)
-                await _discard_onebot_deferred_text(turn_id, cancelled=False)
-            return "failed", "generation_timeout", ""
-        if event is None:
-            break
-        name = getattr(event, "event", "")
-        data = getattr(event, "data", {}) or {}
+    from ling.domains.conversation.service import ReplyReceiptTarget
+    from ling.kernel.platform_turn import platform_events
+
+    target = ReplyReceiptTarget(window_id, turn_id, int(turn.attempt), None)
+    async for event in platform_events(
+        queue, target=target, actor_id=settings.actor_id, timeout=float(HARD_DEADLINE_SECONDS),
+    ):
+        name, data = event.event, cast(dict, event.data)
+        if name == "turn.timeout":
+            cancels.stop(turn_id)
+        if name in {"turn.checking", "turn.timeout"}:
+            return "checking", "turn_checking", ""
+        if name == "turn.receipts":
+            if data["parts_sent"] == data["parts_total"]:
+                return "delivered", "", turn_id
+            return "uncertain", "delivery_uncertain", ""
+        if name in {"turn.superseded", "turn.deferred", "turn.stopped"}:
+            return "cancelled", name, ""
+        if data.get("decision") in {"silence", "recall", "deferred_by_floor"}:
+            return "cancelled", data["decision"], ""
         if name in {"turn.completed", "turn.stopped", "turn.failed"}:
             state = str(data.get("state") or name)
             message = data.get("message") or {}
@@ -2303,10 +2333,93 @@ async def _run_deferred_turn(
     if await _deferred_input_preempted(window_id, input_sequence):
         return "cancelled", deferred.PREEMPT_REASON_NEW_INPUT, ""
 
-    if not reply_text.strip():
+    if state != "completed" or not reply_text.strip():
         return "failed", f"no_text:{state}", ""
 
     return "delivered", "", turn_id
+
+
+async def _recheck_deferred() -> None:
+    """Revisit the same generated turn; never claim it as another model request."""
+    from ling.domains.conversation.service import ReplyReceiptTarget
+    from ling.domains.deferred import service as deferred
+    from ling.domains.deferred.state import DeferredReplyState
+    from ling.domains.goals.delivery_reconcile import RECONCILE_BATCH
+    from ling.infra.models import DeferredReply
+    from ling.kernel.platform_turn import saved_result
+
+    async with session_scope() as session:
+        jobs = list(await session.scalars(select(DeferredReply.id).where(
+            DeferredReply.actor_id == get_settings().actor_id,
+            DeferredReply.state.in_(("claimed", "uncertain")),
+            DeferredReply.reason.in_(("turn_checking", "turn_dispatching")),
+        ).order_by(DeferredReply.updated_at).limit(RECONCILE_BATCH)))
+    for job_id in jobs:
+        async with session_scope() as session:
+            row = await session.scalar(select(DeferredReply).where(
+                DeferredReply.id == job_id, DeferredReply.state.in_(("claimed", "uncertain")),
+                DeferredReply.reason.in_(("turn_checking", "turn_dispatching")),
+            ).with_for_update(skip_locked=True))
+            if not row:
+                continue
+            turn_id = await session.scalar(select(Turn.id).where(
+                Turn.window_id == row.window_id, Turn.client_turn_id == f"deferred:{job_id}",
+            ))
+            if not turn_id:
+                continue
+            # A deferred job creates exactly one new logical turn. Never borrow a retry.
+            target = ReplyReceiptTarget(row.window_id, turn_id, 1, None)
+            result = await saved_result(session, target, row.actor_id)
+            data: dict = result.data
+            message = data.get("message") or {}
+            now = utcnow()
+            live = bool(row.lease_until and now < min(row.lease_until, row.hard_deadline_at))
+            row.updated_at = now
+            if result.event == "turn.receipts" and data["parts_sent"] == data["parts_total"]:
+                await deferred.finish(session, reply_id=row.id, target=DeferredReplyState.delivered,
+                                      delivered_turn_id=turn_id)
+                continue
+            if result.event == "turn.completed" and message and not row.delivery_target:
+                ok = message["output_modality"] == "text" or message["speech_state"] == "ready"
+                await deferred.finish(
+                    session, reply_id=row.id,
+                    target=DeferredReplyState.delivered if ok else DeferredReplyState.failed,
+                    delivered_turn_id=turn_id if ok else None, reason=None if ok else "voice_not_delivered",
+                )
+                continue
+            if result.event in {"turn.stopped", "turn.superseded", "turn.failed"} or data.get("decision") or data.get("deferred"):
+                cancelled = row.state == "claimed" and result.event != "turn.failed"
+                await deferred.finish(
+                    session, reply_id=row.id, target=DeferredReplyState.cancelled if cancelled else DeferredReplyState.failed,
+                    reason=data.get("decision") or result.event,
+                )
+                continue
+            if not live:
+                if row.state == "claimed":
+                    await deferred.finish(session, reply_id=row.id, target=DeferredReplyState.uncertain,
+                                          reason=row.reason)
+                continue
+            if not message or not row.delivery_target or row.reason == "turn_dispatching":
+                continue
+            # Commit the single right to dispatch before any I/O. A crash after this
+            # point can only be resolved by evidence for the same operation.
+            row.reason = "turn_dispatching"
+            row.lease_owner = WORKER_ID
+            destination = row.delivery_target
+        blocked = await _onebot_deferred_reason(row.id, row.claim_generation)
+        connector = None if blocked else await _group_reply_connector(
+            "onebot", destination["window_ref"], instance_key=("onebot", destination["instance_id"]),
+        )
+        if (not connector or connector.instance_id != destination["window_ref"].rpartition(":private:")[0]
+                or message["output_modality"] != "text"):
+            outcome, reason, sent = "cancelled", blocked or "channel_unavailable", ""
+        else:
+            outcome, reason, sent = await _send_onebot_deferred(
+                reply_id=row.id, claim_generation=row.claim_generation, turn_id=turn_id,
+                subject_id=str(row.subject_id or ""), text=message["text"],
+                target=destination, connector=connector,
+            )
+        await _settle_deferred(row, outcome=outcome, reason=reason, delivered_turn_id=sent)
 
 
 @handler("deferred.reply.sweep")
@@ -2333,6 +2446,7 @@ async def handle_deferred_reply_sweep(payload: dict) -> None:  # noqa: ARG001
     5 秒跑一次，一旦因为某个 bug 每次调一次模型，账单会以 17280 次/天 烧。
     """
 
+    await _recheck_deferred()
     counts = await _deferred_sweep_once()
     if counts["expired"]:
         logger.info("延后回复：%d 条到硬截止仍未交付，已终结", counts["expired"])
@@ -2374,6 +2488,16 @@ async def _settle_deferred(  # noqa: ANN001
     from ling.domains.deferred import service as deferred
     from ling.domains.deferred.state import DeferredReplyState
 
+    if outcome == "checking":
+        from ling.infra.models import DeferredReply
+
+        # Preserve the existing claim and deadline, never requeue the model.
+        async with session_scope() as session:
+            await session.execute(update(DeferredReply).where(
+                DeferredReply.id == claimed.id, DeferredReply.state == "claimed",
+                DeferredReply.lease_owner == WORKER_ID, DeferredReply.claim_generation == claimed.claim_generation,
+            ).values(reason="turn_checking"))
+        return
     if outcome == "delivered":
         async with session_scope() as session:
             await deferred.finish(
@@ -3593,18 +3717,29 @@ async def _reply_in_group_window(  # noqa: ANN001
     reply_target: ReplyTarget | None = None
     failure = ""
     from ling.kernel.marker_stream import read_light_interactions
+    from ling.kernel.platform_turn import platform_events, remember_check
 
-    while True:
-        try:
-            event = await asyncio.wait_for(queue.get(), timeout=180.0)
-        except TimeoutError:
+    target = ReplyReceiptTarget(window.id, turn.id, reply_attempt, None)
+    async for event in platform_events(queue, target=target, actor_id=settings.actor_id, timeout=180.0):
+        name, data = event.event, cast(dict, event.data)
+        if name == "turn.receipts":
             if evidence is not None:
-                evidence.reason = "group_generation_timeout"
-            return False, "生成超时"
-        if event is None:
-            break
-        name = getattr(event, "event", "")
-        data = getattr(event, "data", {}) or {}
+                evidence.receipt_progress(data["parts_sent"], data["parts_total"],
+                                          uncertain=data["parts_sent"] != data["parts_total"])
+            if data["parts_sent"] == data["parts_total"]:
+                return True, ""
+        if name in {"turn.checking", "turn.timeout", "turn.receipts"}:
+            if evidence is not None:
+                evidence.status, evidence.reason = "waiting", "turn_checking"
+            await remember_check(
+                session, target=target, actor_id=settings.actor_id, subject_id=subject_id, window=window,
+                source_id=result.target_message_id, poll_id=getattr(result, "poll_log_id", None),
+            )
+            return False, "正在核对群聊回复"
+        if name in {"turn.superseded", "turn.deferred"}:
+            if evidence is not None:
+                evidence.status, evidence.reason = "rule_skip", name
+            return False, "群回复轮次已变化或延后"
         if name in {"turn.completed", "turn.stopped", "turn.failed"}:
             state = str(data.get("state") or name)
             message = data.get("message") or {}
@@ -3648,6 +3783,8 @@ async def _reply_in_group_window(  # noqa: ANN001
                 )
     if evidence is not None and evidence.status == "model_silence":
         return False, ""
+    if state != "completed":
+        return False, failure or "本轮没有完成"
     if qq_browse is not None and qq_browse.chosen_source:
         # The initial page anchor only determines what to show. The model may
         # explicitly address an earlier participant on the same admitted page.
@@ -3715,6 +3852,10 @@ async def _reply_in_group_window(  # noqa: ANN001
         return still_visible
 
     async def admit_group_send(*, speaking: bool = True) -> bool:
+        if not await session.scalar(select(Turn.id).where(
+            Turn.id == turn.id, Turn.window_id == window.id, Turn.attempt == reply_attempt,
+        )):
+            return False
         # A stale poll must not take a newer message's receipt or another speaker's identity.
         target = getattr(result, "target_message_id", None)
         if (runtime_snapshot is not None and not await _group_reply_delivery_enabled(config)):
@@ -4508,7 +4649,14 @@ async def handle_delivery_reconcile(payload: dict) -> None:  # noqa: ARG001
 
             reply = await session.get(DeferredReply, operation.payload.get("deferred_reply_id"),
                                       with_for_update=True, populate_existing=True)
-            if (reply and reply.state == "uncertain" and reply.actor_id == operation.actor_id
+            turn_id = operation.payload.get("deferred_turn_id")
+            turn = await session.get(Turn, turn_id, populate_existing=True) if turn_id else None
+            if (reply and turn and turn.window_id == reply.window_id and turn.client_turn_id == f"deferred:{reply.id}"
+                    and turn.attempt == operation.payload.get("reply_attempt", 1)
+                    and operation.payload.get("reply_plan") == f"plan_{turn.id}"
+                    and receipt.operation_id == operation.id and receipt.channel == "onebot"
+                    and reply.delivery_target and operation.payload.get("window_ref") == reply.delivery_target["window_ref"]
+                    and reply.state == "uncertain" and reply.actor_id == operation.actor_id
                     and reply.subject_id == operation.subject_id
                     and reply.claim_generation == operation.payload.get("claim_generation")):
                 ok = receipt.state in {"sent", "delivered"}
@@ -4532,7 +4680,9 @@ async def handle_delivery_reconcile(payload: dict) -> None:  # noqa: ARG001
     from ling.infra.security import SecretBox
     from ling.kernel.onebot_group_pilot import current_worker_source
     from ling.kernel.pending_reply import pending_sources_current
+    from ling.kernel.platform_turn import reconcile_checks
 
+    await reconcile_checks()
     settings = get_settings()
     box = SecretBox(settings) if settings.root_key or settings.secret_key_path.exists() else None
     report = await reconcile_deliveries(
@@ -4843,7 +4993,7 @@ async def handle_attention_tick(payload: dict) -> None:
                         runtime_snapshot=snapshot, evidence=delivery_evidence,
                         qq_browse=browse, allow_delivery=can_send,
                     )
-                    text_delivered = None if delivery_evidence.status in {"model_silence", "rule_skip"} else delivered
+                    text_delivered = None if delivery_evidence.status in {"model_silence", "rule_skip", "waiting"} else delivered
                     replied += int(delivered)
                 except Exception as exc:  # noqa: BLE001 - this window must not interrupt other looks
                     await session.rollback()
@@ -4879,6 +5029,12 @@ async def handle_attention_tick(payload: dict) -> None:
                         if result.focused:
                             result = await scheduler.confirm_focused_action(result)
                         replied += 1
+                    elif delivery_evidence.status == "model_silence" and not delivery_evidence.reason.startswith("self_recall_"):
+                        text_delivered = None
+                        result = await scheduler.mark_reply_inactive(result, reason=delivery_evidence.reason)
+                    elif delivery_evidence.status == "waiting":
+                        text_delivered = None
+                        result = await scheduler.mark_reply_inactive(result, reason="turn_checking", waiting=True)
                     elif delivery_evidence.reason.startswith("self_recall_"):
                         result = await scheduler.mark_self_recall(result, reason=failure)
                     else:

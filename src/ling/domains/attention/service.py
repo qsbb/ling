@@ -913,6 +913,8 @@ class GroupAttentionScheduler:
             return result
         if delivered:
             outcome = "reacted" if action == "react" else "replied"
+        elif status == "waiting":
+            outcome = "checking"
         elif status in {"model_silence", "rule_skip"}:
             outcome = "ignored"
         else:
@@ -921,7 +923,7 @@ class GroupAttentionScheduler:
         for mid in read_ids:
             selected = mid == result.target_message_id
             await conversation.mark_handled(
-                mid, handled_as=outcome if selected else "ignored",
+                mid, handled_as=("pending" if outcome == "checking" else outcome) if selected else "ignored",
                 handled_reason=reason if selected else "group_poll_not_selected",
             )
         if result.poll_log_id:
@@ -932,6 +934,21 @@ class GroupAttentionScheduler:
             result, read_count=len(read_ids), diagnostic_candidates=read_ids, llm_calls=1,
             decision=outcome, reason=reason, participation=action,
         )
+
+    async def mark_reply_inactive(self, result: PollResult, *, reason: str, waiting: bool = False) -> PollResult:
+        """Do not turn an unresolved attempt into a reply or a failed generation."""
+        from ling.infra.models import AttentionPollLogRow
+
+        decision = "checking" if waiting else "ignored"
+        if result.target_message_id:
+            await ConversationService(self._session, actor_id=self._actor_id).mark_handled(
+                result.target_message_id, handled_as="pending" if waiting else "ignored", handled_reason=reason,
+            )
+        if result.poll_log_id:
+            row = await self._session.get(AttentionPollLogRow, result.poll_log_id)
+            if row is not None and row.window_id == result.window_id:
+                row.decision, row.reason = decision, reason
+        return replace(result, decision=decision, reason=reason)
 
     async def mark_self_recall(self, result: PollResult, *, reason: str) -> PollResult:
         """她选择撤回，未另发文字。不要记成已回复或触发投递失败处理。"""
