@@ -1449,11 +1449,12 @@ class ConversationService:
         self._session.add(row)
         window = await self._session.get(Window, window_id)
         if window is not None:
-            if role == "actor" and turn_id and window.visibility == "group_scope":
-                if window.channel in GROUP_CHANNELS:
-                    # NULL belongs to pre-binding history. A new, unverifiable draft
-                    # cannot acquire another account's proof at delivery or replay.
-                    row.group_feedback_binding = await speech_binding(self._session, window) or "unverified"
+            group_reply = role == "actor" and window.visibility == "group_scope"
+            if group_reply and window.channel in GROUP_CHANNELS:
+                # Manual sends have no turn but still belong to the current audience.
+                # Reserve NULL for pre-binding history, even if verification failed.
+                row.group_feedback_binding = await speech_binding(self._session, window) or "unverified"
+            if group_reply and turn_id:
                 # The ordinary history and rolling summary must retain the
                 # same dependencies as a short confirmed-speech supplement.
                 originals = await self._session.scalars(select(Message.id).where(

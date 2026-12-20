@@ -20,6 +20,8 @@ from ling.infra.models import (
 )
 from ling.infra.platform_messages import ONEBOT_VIEW_SOURCE_SCOPE
 from tests.integration.test_group_intention import room as room
+from tests.integration.test_onebot_loop import CFG, FakeOneBot
+from tests.integration.test_platform_manual_send import _window
 
 pytestmark = pytest.mark.w0_web
 
@@ -137,3 +139,47 @@ async def test_pre_binding_replies_still_need_an_available_group(room):
         (await db.get(ConnectorInstance, ("onebot", "intent"))).enabled = False
         assert await _replies(db, room) == []
         assert (await db.get(Message, "legacy")).group_feedback_binding is None
+
+
+async def test_manual_group_send_stays_with_its_original_persona_without_a_turn(logged_in):
+    sid = await _window(logged_in, FakeOneBot())
+    async with session_scope() as db:
+        window = await db.get(Window, sid)
+        window.platform_account_ref = CFG.self_id
+        if not await db.get(ConnectorInstance, window.trusted_instance_key):
+            db.add(ConnectorInstance(scope="onebot", instance_id="default", display_name="测试实例"))
+        await db.flush()
+        expected = await speech_binding(db, window)
+        assert expected
+    response = await logged_in.client.post(
+        f"/v1/sessions/{sid}/send", json={"client_message_id": "group-manual", "text": "群内发送"},
+    )
+    assert response.status_code == 200 and response.json()["state"] == "sent", response.text
+    mid = response.json()["message_id"]
+    async with session_scope() as db:
+        row = await db.get(Message, mid)
+        assert row.turn_id is None and not row.context_sources
+        assert await _replies(db, window) == [mid]
+        db.add(WindowDialogueOverride(
+            window_id=sid, updated_by="tester", overrides={"persona_id": "new-persona"},
+        ))
+        await db.flush()
+        assert await _replies(db, window) == []
+        assert row.group_feedback_binding == expected
+
+
+async def test_qqbot_reply_without_a_turn_cannot_borrow_a_replacement_account(room):
+    async with session_scope() as db:
+        window = await db.get(Window, room.id)
+        window.channel = window.origin_scope = "qqbot"
+        db.add(ConnectorInstance(scope="qqbot", instance_id="intent", display_name="测试实例"))
+        await db.flush()
+        expected = await speech_binding(db, window)
+        assert expected
+        item = await ConversationService(db).add_message(room.id, role="actor", text="群消息")
+        assert await _replies(db, window) == [item.message_id]
+    async with session_scope() as db:
+        (await db.get(Window, room.id)).platform_account_ref = "100200302"
+        await db.flush()
+        assert await _replies(db, room) == []
+        assert (await db.get(Message, item.message_id)).group_feedback_binding == expected
