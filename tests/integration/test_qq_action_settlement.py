@@ -124,6 +124,7 @@ async def _prepare(env, linked, *, state="submitted"):
 async def _ticket(linked, code="member_confirmed", record=RECORD):
     owner, companion = linked
     request = await owner.post(URL + "/reconcile", json={"operation_id": OP, "group_number": GROUP})
+    assert request.status_code == 200, request.text
     assert request.json()["can_submit"] is False
     task = (await companion.post(URL + "/companion/poll", json=HEART)).json()["task"]
     assert task["mode"] == "observe_only" and task["operation_id"] == OP
@@ -145,7 +146,7 @@ async def _ledger():
         ).all()
         return (
             op.state,
-            op.payload["evidence_type"],
+            op.payload.get("evidence_type"),
             sorted(r.state for r in rows),
             [e.payload["operation_id"] for e in events],
         )
@@ -195,6 +196,7 @@ async def test_readbacks_preserve_best_evidence_and_never_attribute_other_record
     for ref in (None, "manual_join", "manual_join"):
         proof = await _ticket(linked, "already_member", ref)
         assert (await companion.post(REPORT, json=proof)).json() == {"accepted": True}
+        assert (await _ledger())[:2] == ("unknown", "group_pending")
     assert await _ledger() == ("unknown", "group_pending", ["observed", "observed", "unknown"], [])
     for code in ("group_pending", "application_approved", "group_pending"):
         proof = await _ticket(linked, code)
@@ -273,3 +275,204 @@ async def test_report_rollback_retry_and_duplicate_delivery_resume_only_once(
             )
         ).all() == ["step_a_3"]
         assert RECORD not in json.dumps(row.checkpoint)
+
+
+async def test_durable_device_ack_survives_lost_dispatcher(linked, logged_in):
+    """A report accepted by the API must survive loss of both its caller and device lease."""
+    from connectors.desktop.qq_actions import apply_to_group, qq_execution_settings
+    from connectors.onebot.connector import OneBotV11Connector
+    from connectors.onebot.settings import OneBotConfig
+
+    from tests.integration.test_qq_client_capability_bridge import NAMESPACE
+
+    win = await _prepare(logged_in, linked, state="dispatching")
+    owner, companion = linked
+    connector = OneBotV11Connector(OneBotConfig(instance_id=NAMESPACE, self_id=ACCOUNT))
+    with qq_execution_settings(logged_in.settings):
+        waiting = asyncio.create_task(
+            apply_to_group(
+                connector=connector,
+                window=win,
+                receiver=ACCOUNT,
+                subject_id=win.subject_id,
+                group_number=GROUP,
+                operation_id=OP,
+            )
+        )
+    try:
+        async with asyncio.timeout(5):
+            while not (
+                task := (await companion.post(URL + "/companion/poll", json=HEART)).json()["task"]
+            ):
+                await asyncio.sleep(0.02)
+        assert task["mode"] == "execute"
+        ids = {"operation_id": OP, "ticket": task["ticket"]}
+        assert (await companion.post(URL + "/companion/cross", json=ids)).json()["permitted"]
+        assert not (await companion.post(URL + "/companion/cross", json=ids)).json()["permitted"]
+        proof = {
+            **ids,
+            "target": GROUP,
+            "receiver": ACCOUNT,
+            "code": "group_pending",
+            "record_ref": RECORD,
+        }
+        assert (await companion.post(REPORT, json=proof)).json() == {"accepted": True}
+        assert (await companion.post(REPORT, json=proof)).status_code == 409
+    finally:
+        waiting.cancel()
+        await asyncio.gather(waiting, return_exceptions=True)
+    assert (await owner.put(URL + "/grant", json=GRANT)).status_code == 200
+    assert (await companion.post(URL + "/companion/poll", json=HEART)).json()["task"] is None
+    assert await _ledger() == ("submitted", "group_pending", ["submitted"], [])
+    proof = await _ticket(linked)
+    assert (await companion.post(REPORT, json=proof)).json()["accepted"]
+    assert await _ledger() == (
+        "succeeded",
+        "correlated_member_confirmed",
+        ["submitted", "succeeded"],
+        [OP],
+    )
+
+
+@pytest.mark.parametrize("change", ["record", "receipt", "proposal"])
+async def test_application_requires_original_submission_even_before_new_observation(
+    linked, logged_in, change
+):
+    await _prepare(logged_in, linked)
+    async with session_scope() as db:
+        op = await db.get(Operation, OP)
+        if change == "receipt":
+            await db.delete(
+                await db.scalar(
+                    select(DeliveryReceiptRow).where(DeliveryReceiptRow.operation_id == OP)
+                )
+            )
+        elif change == "proposal":
+            op.payload = {**op.payload, "digest": actions.digest(["new_args"])}
+        else:
+            op.payload = {**op.payload, "evidence_ref": _label(logged_in, "other_record")}
+    owner, companion = linked
+    request = await owner.post(URL + "/reconcile", json={"operation_id": OP, "group_number": GROUP})
+    assert request.status_code == 409
+    assert (await companion.post(URL + "/companion/poll", json=HEART)).json()["task"] is None
+    assert (await _ledger())[:2] == ("submitted", "group_pending")
+
+
+@pytest.mark.parametrize("case", ["commit_lost", "rollback", "other_operation", "replaced"])
+async def test_confirmation_settles_only_original_report_without_second_dispatch(
+    logged_in, monkeypatch, case
+):
+    from types import SimpleNamespace
+
+    from sqlalchemy.exc import OperationalError
+
+    from ling.capabilities import qq_catalog
+    from tests.integration.test_qq_client_capability_bridge import NAMESPACE
+
+    settings = logged_in.settings
+    win = await seed(settings)
+    await _bind_model(logged_in, enabled=True)
+
+    async def account():
+        return ACCOUNT
+
+    async def version(*args, **kwargs):
+        return None
+
+    peer = SimpleNamespace(
+        configured_account_id=ACCOUNT, instance_id=NAMESPACE, verified_recovery_receiver=account
+    )
+    monkeypatch.setattr(qq_catalog, "observe_version", version)
+    monkeypatch.setattr(actions, "app_resolver", lambda app: lambda target: peer)
+    async with session_scope() as db:
+        await actions.set_grants(
+            db,
+            actor=win.actor_id,
+            window_id=win.id,
+            revision=0,
+            tools=[TOOL],
+            target_window_id=win.id,
+        )
+    scope = actions.Scope(win.actor_id, win.subject_id, win.id, "turn:qa", 1)
+    proposal = await actions.propose(
+        settings, scope, lambda target: peer, TOOL, {"group_number": GROUP}
+    )
+    key = proposal["id"]
+    calls = []
+
+    async def dispatch(**request):
+        calls.append(
+            (request["operation_id"], request["receiver"], request["args"]["group_number"])
+        )
+        if case == "replaced":
+            async with session_scope() as db:
+                op = await db.get(Operation, key)
+                op.payload = {**op.payload, "digest": actions.digest(["other"])}
+        return {
+            "operation_id": "other" if case == "other_operation" else key,
+            "status": "submitted",
+            "evidence_type": "group_pending",
+            "evidence_ref": _label(logged_in, RECORD),
+            "data": {"private": "only this call"},
+        }
+
+    monkeypatch.setattr(qq_catalog, "execute_capability", dispatch)
+    commit = AsyncSession.commit
+    interrupted = False
+
+    async def interrupt(db):
+        nonlocal interrupted
+        if calls and not interrupted and case in {"rollback", "commit_lost"}:
+            await db.flush()
+            if await db.scalar(
+                select(DeliveryReceiptRow.id).filter_by(operation_id=key, state="submitted")
+            ):
+                interrupted = True
+                if case == "commit_lost":
+                    await commit(db)
+                raise OperationalError("commit", {}, ConnectionError("interrupted"))
+        await commit(db)
+
+    monkeypatch.setattr(AsyncSession, "commit", interrupt)
+    path = "/v1/settings/qq-capabilities/operations/" + key + "/confirm"
+    confirm = {"digest": proposal["digest"]}
+    response = await logged_in.client.post(path, json=confirm)
+    again = await logged_in.client.post(path, json=confirm)
+    assert calls == [(key, ACCOUNT, GROUP)]
+    async with session_scope() as db:
+        op = await db.get(Operation, key)
+        rows = (
+            await db.scalars(
+                select(DeliveryReceiptRow.state).where(DeliveryReceiptRow.operation_id == key)
+            )
+        ).all()
+        if case == "replaced":
+            assert response.status_code == again.status_code == 409
+            assert op.state == "dispatching" and rows == ["confirmed"]
+        elif case == "other_operation":
+            assert response.json()["state"] == again.json()["state"] == "unknown"
+            assert "data" not in response.json() and not op.payload.get("evidence_ref")
+            assert sorted(rows) == ["confirmed", "unknown"]
+        else:
+            assert interrupted
+            assert response.json()["state"] == again.json()["state"] == "submitted"
+            assert sorted(rows) == ["confirmed", "submitted"]
+            assert op.payload["evidence_ref"] == _label(logged_in, RECORD)
+
+
+async def test_existing_submitted_operation_still_needs_its_opaque_native_record(linked, logged_in):
+    await _prepare(logged_in, linked)
+    async with session_scope() as db:
+        op = await db.get(Operation, OP)
+        row = await db.get(DeliveryReceiptRow, op.payload["application_receipt"])
+        # Existing operations predate the local pointer and retain the original native label.
+        op.payload = {k: v for k, v in op.payload.items() if k != "application_receipt"}
+        row.action_evidence = {
+            "evidence_type": "group_pending",
+            "evidence_ref": _label(logged_in, RECORD),
+        }
+    for ref, state in (("other_record", "submitted"), (RECORD, "succeeded")):
+        proof = await _ticket(linked, record=ref)
+        assert (await linked[1].post(REPORT, json=proof)).json() == {"accepted": True}
+        assert (await _ledger())[0] == state
+    assert (await _ledger())[2:] == (["observed", "submitted", "succeeded"], [OP])

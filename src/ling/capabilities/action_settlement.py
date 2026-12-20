@@ -36,9 +36,37 @@ def digest(value: Any) -> str:
 
 
 def action_identity(op: Operation) -> str:
-    """保留原提案和原生记录。超时观察只改变状态和证据类别，迟到回执仍可核准。"""
-    payload = {k: v for k, v in op.payload.items() if k != "evidence_type"}
-    return digest([op.id, op.kind, op.actor_id, op.subject_id, payload])
+    """原提案不随结算结果变化，同一派发的迟到回执仍可核准。"""
+    outputs = {"evidence_type", "evidence_ref", "application_receipt"}
+    payload = {k: v for k, v in op.payload.items() if k not in outputs}
+    return digest([op.id, op.kind, op.actor_id, op.subject_id, str(op.created_at), payload])
+
+
+def observation_identity(op: Operation) -> str:
+    return digest(
+        [action_identity(op), op.payload.get("evidence_ref"), op.payload.get("application_receipt")]
+    )
+
+
+async def original_application_current(
+    db: AsyncSession, op: Operation, *, lock: bool = False
+) -> bool:
+    """新申请沿首次提交回执确认原件。旧申请仍须通过操作绑定及原生记录逐项核对。"""
+    if "application_receipt" not in op.payload:
+        return True
+    key = op.payload["application_receipt"]
+    if not isinstance(key, str) or not key:
+        return False
+    original = await db.get(DeliveryReceiptRow, key, populate_existing=True, with_for_update=lock)
+    return bool(
+        original
+        and original.operation_id == op.id
+        and original.channel == "onebot"
+        and original.state in {"submitted", "unknown"}
+        and isinstance(original.action_evidence, dict)
+        and original.action_evidence.get("action_identity") == action_identity(op)
+        and original.action_evidence.get("evidence_ref") == op.payload.get("evidence_ref")
+    )
 
 
 async def lock_action(db: AsyncSession, op_id: str) -> Operation | None:
@@ -164,13 +192,17 @@ async def settle_action(
     op = await lock_action(db, op_id)
     if op is None:
         return None
-    if expected is not None and action_identity(op) != expected:
-        return Settlement(op)
     if isinstance(report, ApplicationReadback):
-        if not expected or channel != "onebot":
-            return Settlement(op)
+        if (
+            channel != "onebot"
+            or observation_identity(op) != expected
+            or not await original_application_current(db, op, lock=True)
+        ):
+            return None
         decision = _application_result(op, report)
     else:
+        if expected is not None and action_identity(op) != expected:
+            return None
         decision = _dispatch_result(op, report)
     if decision is None:
         return Settlement(op)
@@ -184,13 +216,22 @@ async def settle_action(
         prior = await db.get(DeliveryReceiptRow, decision.receipt_id)
         if prior is not None:
             return Settlement(op, receipt)
+    evidence = decision.evidence
+    if (
+        not isinstance(report, ApplicationReadback)
+        and channel == "onebot"
+        and op.payload.get("tool") == "qq_membership_apply"
+        and decision.state in {"submitted", "unknown"}
+    ):
+        evidence = {**evidence, "action_identity": action_identity(op)}
+        op.payload = {**op.payload, "application_receipt": decision.receipt_id}
     db.add(
         DeliveryReceiptRow(
             id=decision.receipt_id,
             operation_id=op.id,
             channel=channel,
             state=decision.state,
-            action_evidence=decision.evidence,
+            action_evidence=evidence,
         )
     )
     if decision.advance:

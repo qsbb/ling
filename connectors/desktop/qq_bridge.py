@@ -431,6 +431,12 @@ async def report(body: Proof, request: Request, session: DbSession, settings: Se
             ref = _record_ref(request.app.state.secret_box, task, body)
             if ref:
                 receipt["evidence_ref"] = ref
+        # The device lease can be replaced as soon as this request commits. The
+        # dispatcher may already have disappeared, so persist the proof with the lease.
+        if not await action_settlement.settle_action(
+            session, task.operation_id, "onebot", receipt, expected=job["identity"]
+        ):
+            raise HTTPException(409, "原操作已变化，不能登记本次回执")
     private_data = (
         receipt.pop("data", None)
         if receipt["evidence_type"] in {"live_call", "matching_names"}

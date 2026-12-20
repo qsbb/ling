@@ -16,13 +16,13 @@ from typing import Any
 
 from jsonschema import Draft202012Validator
 from sqlalchemy import func, select
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ling.capabilities import action_settlement
 from ling.capabilities.action_settlement import (
     ACTIVITY_TERMINAL,
     KIND,
-    STATES,
     action_identity,
     digest,
     enqueue_activity_receipt,
@@ -46,6 +46,7 @@ from ling.ports.channel import ChannelError
 from ling.settings.service import ConfigService
 
 WAIT = "awaiting_confirmation"
+STATES = action_settlement.STATES
 
 
 @dataclass(frozen=True)
@@ -872,6 +873,7 @@ async def dispatch(
             )
         op.payload = {k: v for k, v in p.items() if k != "sealed"}
         channel = target.channel
+        claim = action_identity(op)
         # Crash recovery is observation only. Even if the transport was never actually
         # reached, neither this watch nor an old/restarted worker may repeat dispatch.
         db.add(
@@ -884,11 +886,14 @@ async def dispatch(
             )
         )
     # This commit marks the side-effect boundary. Never switch route/replay on lost acknowledgement.
+    async def finish(report: dict) -> dict:
+        return await _finish(op_id, channel, report, expected=claim)
+
     try:
         from connectors.desktop.qq_actions import qq_execution_settings
 
         if not _permit_matches(settings, p):
-            return await _finish(op_id, channel, {
+            return await finish({
                 "status": "denied", "evidence_type": "emergency_stop_changed",
                 "safe_summary": "急停状态已变化，原操作未派发",
             })
@@ -902,23 +907,23 @@ async def dispatch(
                 operation_id=op_id,
                 subject_id=scope.subject,
             )
-        if not isinstance(result, dict) or result.get("status") not in STATES:
-            result = {"status": "unknown", "evidence_type": "invalid_receipt"}
-        if result.get("status") in {"submitted", "succeeded", "observed"} and not result.get(
-            "evidence_type"
-        ):
-            result = {"status": "unknown", "evidence_type": "missing_evidence"}
+        if not isinstance(result, dict):
+            result = {}
     except asyncio.CancelledError:
         await asyncio.shield(
-            _finish(
-                op_id, channel, {"status": "unknown", "evidence_type": "interrupted_after_dispatch"}
-            )
+            finish({"status": "unknown", "evidence_type": "interrupted_after_dispatch"})
         )
         raise
     except Exception:
         result = {"status": "unknown", "evidence_type": "connection_or_receipt_lost"}
-    out = await _finish(op_id, channel, result)
-    if "data" in result:
+    out = await finish(result)
+    if (
+        "data" in result
+        and result.get("operation_id", op_id) == op_id
+        and result.get("status") == out["state"]
+        and result.get("evidence_type") == out["evidence_type"]
+        and result.get("evidence_ref") == out["evidence_ref"]
+    ):
         out["data"] = result["data"]  # scoped to this tool call, not persisted to logs/receipts
     return out
 
@@ -947,12 +952,23 @@ async def check_dispatch_claim(settings: Settings, op_id: str) -> None:
         _receipt(db, op, target, op.state, evidence)
 
 
-async def _finish(op_id: str, channel: str, result: dict) -> dict:
-    async with independent_session_scope() as db:
-        settled = await action_settlement.settle_action(db, op_id, channel, result)
-        if settled is None:
-            raise ScopeError("operation_not_found")
-        return public_operation(settled.operation)
+async def _finish(
+    op_id: str, channel: str, result: dict, *, expected: str | None = None
+) -> dict:
+    async def record() -> dict:
+        async with independent_session_scope() as db:
+            settled = await action_settlement.settle_action(
+                db, op_id, channel, result, expected=expected
+            )
+            if settled is None:
+                raise ScopeError("proposal_changed" if expected else "operation_not_found")
+            return public_operation(settled.operation)
+
+    try:
+        return await record()
+    except SQLAlchemyError:
+        # 本地提交可能已经成功。新事务锁内核对同一份回执，绝不重新派发。
+        return await record()
 
 
 async def valid_device_operation(
@@ -966,12 +982,20 @@ async def valid_device_operation(
     reconciliation: bool = False,
 ) -> bool:
     """Companion lease/final-submit recheck using server-bound state, never model/provider metadata."""
+    return await _device_operation(
+        db, settings, operation_id, window_id, tool_id, subject_id, reconciliation
+    ) is not None
+
+
+async def _device_operation(
+    db: AsyncSession, settings: Settings, operation_id: str, window_id: str, tool_id: str,
+    subject_id: str, reconciliation: bool,
+) -> Operation | None:
     op = await lock_action(db, operation_id)
     if (
         not op
         or op.actor_id != settings.actor_id
         or op.subject_id != subject_id
-        or op.kind != KIND
         or op.state
         not in (
             {"submitted", "unknown", "dispatching", "waiting_human"}
@@ -981,9 +1005,10 @@ async def valid_device_operation(
         or op.payload.get("target") != window_id
         or op.payload.get("tool") != tool_id
         or (not reconciliation and not _permit_matches(settings, op.payload))
+        or not await _current_grant(db, settings, op)
     ):
-        return False
-    return await _current_grant(db, settings, op)
+        return None
+    return op
 
 
 async def device_action_identity(
@@ -999,12 +1024,9 @@ async def device_action_identity(
     application: tuple[str, str] | None = None,
 ) -> str | None:
     """Issue and verify the same operation identity for offer, pickup, permit and report."""
-    if not await valid_device_operation(
-        db, settings, operation_id=operation_id, window_id=window_id, tool_id=tool_id,
-        subject_id=subject_id, reconciliation=application is not None,
-    ):
-        return None
-    op = await db.get(Operation, operation_id)
+    op = await _device_operation(
+        db, settings, operation_id, window_id, tool_id, subject_id, application is not None
+    )
     if not op or not op.payload.get("digest"):
         return None
     if same_window and op.payload.get("source") != window_id:
@@ -1019,6 +1041,8 @@ async def device_action_identity(
         [tool_id, op.payload["binding"], arguments]
     ):
         return None
+    if application is not None:
+        return action_settlement.observation_identity(op)
     return action_identity(op)
 
 
@@ -1027,6 +1051,8 @@ async def _current_grant(db, settings, op):
     window_id = op.payload.get("target")
     tool_id = op.payload.get("tool")
     if not subject_id or not window_id or not tool_id or not op.payload.get("source"):
+        return False
+    if not await action_settlement.original_application_current(db, op):
         return False
     source = await db.get(Window, op.payload.get("source"), populate_existing=True)
     target = await db.get(Window, window_id, populate_existing=True)
