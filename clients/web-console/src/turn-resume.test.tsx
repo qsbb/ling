@@ -10,13 +10,14 @@
  * 2. 流正常关闭但没有终态 → 续传报完成、没有正文 → 按沉默收尾，
  *    理由来自用户消息的 `handled_reason`，**不留空气泡**。
  *    未接线时：本地空气泡留下（只做 loadMessages，本地气泡无 messageId 不会被替换）→ 红。
- * 3. 续传接口 404 → 只请求一次就退回原有失败展示，不打转。
+ * 3. 续传接口 404 → 只请求一次，保留未确认状态和已收到的正文。
  *
  * 帧形状照后端 `resume_turn` 的真实输出：`turn.resumed` / `delta`（带 sequence）
  * / `turn.finished`（只有 state，没有 decision、没有 message）。
  */
-import { act, cleanup, renderHook, waitFor } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, renderHook, waitFor } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { MessageList } from './components/MessageList';
 import { useChat } from './useChat';
 
 vi.mock('./personaName', () => ({ usePersonaName: () => '灵' }));
@@ -25,6 +26,7 @@ afterEach(() => {
   cleanup();
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
+  vi.useRealTimers();
   window.history.replaceState(null, '', '/');
 });
 
@@ -121,7 +123,9 @@ function json(body: unknown, status = 200): Response {
 
 interface Routes {
   send: () => Response;
-  resume: () => Response;
+  resume: () => Response | Promise<Response>;
+  stop?: () => Response | Promise<Response>;
+  retry?: () => Response;
   messages: () => unknown[];
 }
 
@@ -134,6 +138,8 @@ function installRoutes(routes: Routes): string[] {
       const url = String(input);
       const method = init?.method ?? 'GET';
       calls.push(`${method} ${url}`);
+      if (url.includes('/stop')) return routes.stop?.();
+      if (url.includes('/retry')) return routes.retry?.();
       if (url.includes('/resume')) return routes.resume();
       if (method === 'POST' && url === `/v1/sessions/${SESSION_ID}/turns`) {
         sent = true;
@@ -143,8 +149,9 @@ function installRoutes(routes: Routes): string[] {
         return json({ schema_version: 'v1', messages: sent ? routes.messages() : [], active_turn: null });
       }
       if (url === '/v1/sessions' || url.startsWith('/v1/sessions?')) {
-        return json({ schema_version: 'v1', sessions: [SESSION] });
+        return json({ schema_version: 'v1', sessions: [SESSION, { ...SESSION, session_id: 'other' }] });
       }
+      if (url.startsWith('/v1/sessions/other/messages')) return json({ messages: [], active_turn: null });
       if (url.includes('/recall-proposals')) return json({ schema_version: 'v1', proposals: [] });
       if (url.includes('/voice-messages')) return json({ schema_version: 'v1', voice_messages: [] });
       return json({ schema_version: 'v1' });
@@ -244,7 +251,7 @@ describe('断线续传', () => {
     expect(view.result.current.messages.filter((message) => message.role === 'actor')).toHaveLength(0);
   });
 
-  it('续传接口 404：只试一次，退回原来的失败展示', async () => {
+  it('续传接口 404：只试一次，保留未确认状态', async () => {
     const calls = installRoutes({
       send: () => brokenSse([STARTED, { event: 'delta', data: { text: '在的，', turn_id: TURN_ID } }]),
       resume: () =>
@@ -262,7 +269,207 @@ describe('断线续传', () => {
     });
     expect(calls.filter((call) => call.includes('/resume'))).toHaveLength(1);
     const actor = view.result.current.messages.find((message) => message.role === 'actor');
-    expect(actor?.state).toBe('failed');
+    expect(actor?.state).not.toBe('failed');
+    expect(actor?.retriable).toBe(false);
+    expect(view.result.current.notice?.text).toContain('核对');
     expect(actor?.text).toBe('在的，');
   });
+});
+
+function frame(event: string, attempt: number, data: Record<string, unknown> = {}): Frame {
+  return { event, data: { turn_id: TURN_ID, attempt, ...data } };
+}
+
+function started(attempt: number): Frame {
+  return frame('turn.started', attempt, { state: 'streaming', user_message: USER_MESSAGE });
+}
+
+const conflict = () => json({ error: { code: 'conflict', message: '尝试已过期', retriable: false } }, 409);
+
+describe('实际聊天与轮次请求', () => {
+  it.each(['turn.checking', 'turn.resumed'])('%s 不终结，在原尝试上核对并忽略过期结果', async event => {
+    let resolve!: (value: Response) => void;
+    const calls = installRoutes({
+      send: () => sse([
+        frame('turn.started', 4, { replayed: true }),
+        frame('delta', 4, { text: '半句' }),
+        frame('delta', 3, { text: '旧' }),
+        frame('turn.failed', 3, { state: 'failed' }),
+        frame(event, 4, { retriable: false, complete: false }),
+      ]),
+      resume: () => new Promise(done => { resolve = done; }),
+      messages: () => [USER_MESSAGE],
+    });
+    const { result } = await mountChat();
+    act(() => result.current.send('在吗'));
+    await waitFor(() => expect(calls).toContain(`GET /v1/turns/${TURN_ID}/resume?since=0&attempt=4`));
+    expect(result.current.live?.state).toBe('checking');
+    expect(result.current.messages.at(-1)).toMatchObject({ text: '半句', attempt: 4, retriable: false });
+    act(() => result.current.retry(TURN_ID));
+    resolve(sse([
+      frame('turn.resumed', 4, { complete: true, from: 0 }),
+      frame('turn.snapshot', 4, { text: '整句' }),
+      frame('turn.finished', 4, { state: 'completed' }),
+    ]));
+    await waitFor(() => expect(result.current.live).toBeNull());
+    expect(result.current.messages.map(m => m.text)).toEqual(['在吗', '整句']);
+    expect(calls.filter(c => c.endsWith('/turns') || c.includes('/retry'))).toHaveLength(1);
+  });
+
+  it('重试按实际尝试号，旧帧、二次重试被拒都不覆盖上次结果', async () => {
+    let count = 0;
+    const calls = installRoutes({
+      send: () => sse([started(3), frame('turn.stopped', 3, { state: 'stopped', text: '初稿' })]),
+      retry: () => ++count === 1 ? sse([
+        started(5), frame('turn.completed', 3, { state: 'completed' }),
+        frame('turn.failed', 5, { state: 'failed', text: '新稿', retriable: true }),
+      ]) : conflict(),
+      resume: conflict,
+      messages: () => [USER_MESSAGE],
+    });
+    const { result } = await mountChat();
+    act(() => result.current.send('在吗'));
+    await waitFor(() => expect(result.current.live).toBeNull());
+    const list = () => <MessageList messages={result.current.messages} activeTurn={null}
+      live={result.current.live} loading={false} onStop={result.current.stop}
+      onRetry={result.current.retry} onResend={result.current.resend} onOpenSettings={vi.fn()} />;
+    const ui = render(list());
+    fireEvent.click(ui.getByText('继续这一轮'));
+    await waitFor(() => expect(result.current.live).toBeNull());
+    expect(result.current.messages.at(-1)).toMatchObject({ attempt: 5, state: 'failed', text: '新稿' });
+    ui.rerender(list());
+    expect(ui.queryByText('继续这一轮')).toBeNull();
+    act(() => result.current.retry(TURN_ID));
+    await waitFor(() => expect(result.current.live).toBeNull());
+    expect(calls.filter(c => c.includes('/retry'))).toEqual([
+      `POST /v1/turns/${TURN_ID}/retry?attempt=3`, `POST /v1/turns/${TURN_ID}/retry?attempt=5`,
+    ]);
+    expect(result.current.messages.at(-1)).toMatchObject({ state: 'failed', text: '新稿', retriable: false });
+    expect(result.current.messages[0]?.text).toBe('在吗');
+    expect(result.current.notice?.text).toContain('拒绝');
+  });
+
+  it('失败回执禁止重试时，消息页刷新后也不能重放', async () => {
+    const actor = { ...ACTOR_MESSAGE, state: 'failed', attempt: 6 };
+    const calls = installRoutes({
+      send: () => sse([started(6), frame('turn.failed', 6, {
+        state: 'failed', message: actor, error: { code: 'internal', retriable: false },
+      })]),
+      messages: () => [USER_MESSAGE, actor], resume: conflict,
+    });
+    const { result } = await mountChat();
+    act(() => result.current.send('在吗'));
+    await waitFor(() => expect(result.current.live).toBeNull());
+    expect(result.current.messages.at(-1)).toMatchObject({ attempt: 6, retriable: false });
+    act(() => result.current.retry(TURN_ID));
+    expect(calls.some(c => c.includes('/retry'))).toBe(false);
+  });
+
+  it.each(['stopping', 'stopped', 'completed', 'failed', 'unknown', 'rejected'])(
+    '停止返回 %s 时按证据更新', async state => {
+      let stream!: ReadableStreamDefaultController<Uint8Array>;
+      const calls = installRoutes({
+        send: () => new Response(new ReadableStream({ start(controller) {
+          stream = controller;
+          stream.enqueue(encode([started(7), frame('delta', 7, { text: '一半' })]));
+        } })),
+        stop: () => state === 'rejected' ? conflict() : json({ turn_id: TURN_ID, attempt: 7, state }),
+        resume: () => sse([frame('turn.finished', 7, { state: 'stopped' })]),
+        messages: () => [USER_MESSAGE],
+      });
+      const { result } = await mountChat();
+      act(() => result.current.send('在吗'));
+      await waitFor(() => expect(result.current.messages.at(-1)?.text).toBe('一半'));
+      await act(async () => { await result.current.stop(); });
+      expect(calls).toContain(`POST /v1/turns/${TURN_ID}/stop?attempt=7`);
+      if (state === 'stopping') {
+        expect(result.current.live?.state).toBe('stopping');
+        stream.close();
+        await waitFor(() => expect(result.current.live).toBeNull());
+        expect(calls).toContain(`GET /v1/turns/${TURN_ID}/resume?since=0&attempt=7`);
+        expect(result.current.messages.at(-1)?.state).toBe('stopped');
+      } else if (state === 'unknown' || state === 'rejected') {
+        expect(result.current.messages.at(-1)?.state).not.toBe('stopped');
+        expect(result.current.notice?.text).toContain(state === 'unknown' ? '确认' : '拒绝');
+        stream.enqueue(encode([frame('turn.completed', 7, { state: 'completed' })]));
+        stream.close();
+        await waitFor(() => expect(result.current.live).toBeNull());
+        expect(result.current.messages.at(-1)?.state).toBe('completed');
+      } else {
+        await waitFor(() => expect(result.current.live).toBeNull());
+        expect(result.current.messages.at(-1)).toMatchObject({ state, text: '一半' });
+      }
+    },
+  );
+});
+
+it('停止等不到终帧只改为核对；旧版不发送虚构尝试号，完成仍有效', async () => {
+  let resume!: (response: Response) => void;
+  const calls = installRoutes({
+    send: () => new Response(new ReadableStream({ start(c) {
+      c.enqueue(encode([STARTED, { event: 'delta', data: { text: '部分' } }]));
+    } })),
+    stop: () => json({ turn_id: TURN_ID, state: 'stopping' }),
+    resume: () => new Promise(done => { resume = done; }),
+    messages: () => [USER_MESSAGE, ACTOR_MESSAGE],
+  });
+  const { result } = await mountChat();
+  act(() => result.current.send('在吗'));
+  await waitFor(() => expect(result.current.messages.at(-1)?.text).toBe('部分'));
+  vi.useFakeTimers();
+  await act(async () => { await result.current.stop(); });
+  await act(async () => { await vi.advanceTimersByTimeAsync(5_100); });
+  expect(calls).toContain(`POST /v1/turns/${TURN_ID}/stop`);
+  expect(calls).toContain(`GET /v1/turns/${TURN_ID}/resume?since=0`);
+  expect(result.current.messages.at(-1)).toMatchObject({ state: 'stopping', retriable: false, text: '部分' });
+  vi.useRealTimers();
+  resume(sse([{ event: 'turn.finished', data: { turn_id: TURN_ID, state: 'completed' } }]));
+  await waitFor(() => expect(result.current.live).toBeNull());
+  expect(result.current.messages.at(-1)).toMatchObject({ state: 'completed', text: ACTOR_MESSAGE.text });
+});
+
+it('恢复流保留真实延期，过期尝试的撤回回执无效', async () => {
+  installRoutes({
+    send: () => sse([started(2), frame('turn.checking', 2)]),
+    resume: () => sse([
+      frame('turn.finished', 1, { state: 'completed', decision: 'recall' }),
+      frame('turn.deferred', 2, { applied_seconds: 90 }),
+      frame('turn.finished', 2, { state: 'completed' }),
+    ]),
+    messages: () => [USER_MESSAGE],
+  });
+  const { result } = await mountChat();
+  act(() => result.current.send('在吗'));
+  await waitFor(() => expect(result.current.live).toBeNull());
+  expect(result.current.messages).toHaveLength(1);
+  expect(result.current.messages[0]?.silenceReason).toContain('等会儿');
+  expect(result.current.notice).toBeNull();
+});
+
+it('切走再回来，旧停止回执和旧流都不可结算新消息', async () => {
+  let stop!: (response: Response) => void;
+  let next = false;
+  installRoutes({
+    send: () => next ? sse([started(6), frame('turn.completed', 6, { text: '本次' })])
+      : new Response(new ReadableStream({ start(c) { c.enqueue(encode([started(2)])); } })),
+    stop: () => new Promise(done => { stop = done; }),
+    resume: conflict,
+    messages: () => [],
+  });
+  const { result, rerender } = renderHook((id: string) => useChat(id, () => undefined), { initialProps: SESSION_ID });
+  await waitFor(() => expect(result.current.currentId).toBe(SESSION_ID));
+  act(() => result.current.send('在吗'));
+  await waitFor(() => expect(result.current.live?.turnId).toBe(TURN_ID));
+  act(() => { void result.current.stop(); });
+  rerender('other');
+  await waitFor(() => expect(result.current.currentId).toBe('other'));
+  expect(result.current.messages).toEqual([]);
+  rerender(SESSION_ID);
+  await waitFor(() => expect(result.current.currentId).toBe(SESSION_ID));
+  next = true;
+  act(() => result.current.send('在吗'));
+  await waitFor(() => expect(result.current.live).toBeNull());
+  await act(async () => stop(conflict()));
+  expect(result.current.notice).toBeNull();
+  expect(result.current.messages.at(-1)).toMatchObject({ text: '本次', attempt: 6 });
 });

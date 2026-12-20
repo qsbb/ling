@@ -1150,8 +1150,9 @@ export const api = {
       signal,
     );
   },
-  retryTurn(turnId: string, signal: AbortSignal) {
-    return postStream(`/v1/turns/${encodeURIComponent(turnId)}/retry`, null, signal);
+  retryTurn(turnId: string, signal: AbortSignal, attempt: number | null = null) {
+    const query = attempt === null ? '' : `?attempt=${attempt}`;
+    return postStream(`/v1/turns/${encodeURIComponent(turnId)}/retry${query}`, null, signal);
   },
   /**
    * `GET /v1/turns/{id}/resume`：断线续传（SSE，一次性回放到此刻为止）。
@@ -1168,8 +1169,9 @@ export const api = {
       signal,
     });
   },
-  stopTurn(turnId: string): Promise<StopResponse> {
-    return request<StopResponse>(`/v1/turns/${encodeURIComponent(turnId)}/stop`, {
+  stopTurn(turnId: string, attempt: number | null = null): Promise<StopResponse & { attempt?: number }> {
+    const query = attempt === null ? '' : `?attempt=${attempt}`;
+    return request<StopResponse>(`/v1/turns/${encodeURIComponent(turnId)}/stop${query}`, {
       method: 'POST',
     });
   },

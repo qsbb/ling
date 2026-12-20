@@ -97,7 +97,7 @@ export interface MessageListProps {
   /** 还有更早的历史（决定顶部那行是"读取更早"还是"已经到头"）。 */
   hasMoreHistory?: boolean;
   onLoadOlder?: () => void;
-  onRetry: (turnId: string) => void;
+  onRetry: (turnId: string, attempt?: number | null) => void;
   onResend: (message: UiMessage) => void;
   onStop: () => void;
   onOpenSettings: () => void;
@@ -364,6 +364,7 @@ export function statusText(
   liveTurnId: string | null,
   variant: DialogueVariant = 'web',
 ): string {
+  if (message.checking) return '正在核对…';
   if (message.role === 'user') {
     switch (message.state) {
       case 'pending':
@@ -399,13 +400,13 @@ export function statusText(
 
 function ErrorCard({ message, onRetry, onResend, onOpenSettings }: {
   message: UiMessage;
-  onRetry: (turnId: string) => void;
+  onRetry: (turnId: string, attempt?: number | null) => void;
   onResend: (message: UiMessage) => void;
   onOpenSettings: () => void;
 }) {
   const isUser = message.role === 'user';
   const canRetry = !isUser && message.turnId !== null && message.retriable;
-  const canResend = isUser && message.local && message.clientTurnId !== null;
+  const canResend = isUser && message.retriable && message.local && message.clientTurnId !== null;
   return (
     <div className="message-error" role="alert">
       <div className="message-error__head">
@@ -423,7 +424,7 @@ function ErrorCard({ message, onRetry, onResend, onOpenSettings }: {
           <button
             type="button"
             className="button button--small button--primary"
-            onClick={() => onRetry(message.turnId as string)}
+            onClick={() => onRetry(message.turnId as string, message.attempt)}
           >
             <RefreshIcon /> {retryLabel(message.state)}
           </button>
@@ -929,7 +930,7 @@ function MessageDetails({
   type Fact = { label: string; value: string; title?: string };
   const candidates: Array<Fact | null> = [
     message.modelLabel ? { label: '模型', value: formatModelLabel(message.modelLabel), title: message.modelLabel } : null,
-    message.attempt > 1 ? { label: '尝试', value: `第 ${message.attempt} 次`, title: clock } : null,
+    (message.attempt ?? 0) > 1 ? { label: '尝试', value: `第 ${message.attempt} 次`, title: clock } : null,
   ];
   const facts = candidates.filter((item): item is Fact => item !== null);
 
@@ -1247,21 +1248,21 @@ export function MessageList({
     const canRetryActor =
       message.role !== 'user' &&
       message.turnId !== null &&
-      ((message.state === 'failed' && message.retriable) || message.state === 'stopped');
+      message.retriable && (message.state === 'failed' || message.state === 'stopped');
     if (canRetryActor && message.turnId) {
       const turnId = message.turnId;
       items.push({
         id: 'retry',
         label: message.state === 'stopped' ? '继续这一轮' : retryLabel(message.state),
         dividerBefore: items.length > 0,
-        onSelect: () => onRetry(turnId),
+        onSelect: () => onRetry(turnId, message.attempt),
       });
     }
 
     const canResendUser =
       message.role === 'user' &&
       (message.state === 'failed' || message.state === 'stopped') &&
-      message.local &&
+      message.retriable && message.local &&
       message.clientTurnId !== null;
     if (canResendUser) {
       items.push({
@@ -1728,7 +1729,7 @@ export function MessageList({
                             <MediaTokens text={displayBodyText} own={row.own} />
                           </span>
                         ) : quote || attachments.length > 0 ? null : streaming ? (
-                          <span className="message__typing" aria-label="正在生成">
+                          <span className="message__typing" aria-label={message.checking ? '正在核对' : '正在生成'}>
                             <i />
                             <i />
                             <i />
@@ -1835,11 +1836,11 @@ export function MessageList({
                         {rowStatus}
                       </span>
                     ) : null}
-                    {message.state === 'stopped' && message.turnId ? (
+                    {message.state === 'stopped' && message.turnId && message.retriable ? (
                       <button
                         type="button"
                         className="button button--small"
-                        onClick={() => onRetry(message.turnId as string)}
+                        onClick={() => onRetry(message.turnId as string, message.attempt)}
                       >
                         <RefreshIcon /> 继续这一轮
                       </button>
@@ -1920,7 +1921,7 @@ export function MessageList({
             {actorAvatar}
             <div className="message__body">
               <div className="message__bubble message__bubble--streaming">
-                <span className="message__typing" aria-label="服务端仍在生成">
+                <span className="message__typing" aria-label={activeTurn.state === 'stopping' ? '正在停止' : '服务端仍在生成'}>
                   <i />
                   <i />
                   <i />
@@ -1929,10 +1930,10 @@ export function MessageList({
               <div className={`message__meta${actorOnRight ? ' message__meta--own' : ''}`}>
                 <span className="state state--streaming">
                   <span className="state__pulse" aria-hidden="true" />
-                  服务端仍在生成
+                  {activeTurn.state === 'stopping' ? '正在停止…' : '服务端仍在生成'}
                 </span>
-                <span className="message__attempt">刷新不会中断生成</span>
-                <button type="button" className="button button--small" onClick={onStop}>
+                {activeTurn.state !== 'stopping' && <span className="message__attempt">刷新不会中断生成</span>}
+                <button type="button" className="button button--small" disabled={activeTurn.state === 'stopping'} onClick={onStop}>
                   <StopIcon size={12} /> 停止
                 </button>
               </div>

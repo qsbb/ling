@@ -19,8 +19,11 @@ import {
 import type { VoiceMessageView } from './components/VoicePlayer';
 import { newClientTurnId } from './format';
 import { navigate, routePath, sessionMode } from './route';
-import { consumeSse, StreamAbortError, StreamTimeoutError } from './sse';
-import { buildRecoveredFinal, followTurnResume } from './turnResume';
+import { consumeSse, StreamAbortError } from './sse';
+import {
+  attemptOf, buildRecoveredFinal, followTurnResume, isTerminalState, matchesTurn,
+  type TurnReceipt,
+} from './turnResume';
 import {
   mergeRecallProposals,
   proposalFromServer,
@@ -38,7 +41,6 @@ import type {
   SessionRecord,
   SseEvent,
   TurnDeferredData,
-  TurnFinalData,
   TurnStartedData,
   TurnState,
   TurnView,
@@ -200,7 +202,8 @@ export interface UiMessage {
   errorTraceId: string | null;
   retriable: boolean;
   local: boolean;
-  attempt: number;
+  attempt: number | null;
+  checking?: boolean;
   /** 她选择不回时的理由。非空才显示。 */
   silenceReason: string | null;
   /** 发言人显示名（群名片优先、其次昵称）。她自己的消息与网页自己发的话都是 null。 */
@@ -239,7 +242,8 @@ export interface LiveTurn {
   sessionId: string;
   turnId: string | null;
   actorKey: string;
-  state: 'connecting' | 'streaming' | 'stopping';
+  attempt?: number | null;
+  state: 'connecting' | 'streaming' | 'stopping' | 'checking';
   stopRequested: boolean;
   startedAt: number;
 }
@@ -257,6 +261,10 @@ export interface Notice {
 function optionalText(value: string | null | undefined): string | null {
   const text = (value ?? '').trim();
   return text || null;
+}
+
+function rejected(error: unknown): error is ApiError {
+  return error instanceof ApiError && error.status >= 400 && error.status < 500 && error.status !== 408;
 }
 
 function buildServerMessage(message: ChatMessage): UiMessage {
@@ -282,11 +290,12 @@ function buildServerMessage(message: ChatMessage): UiMessage {
     errorMessage: explained?.reason ?? null,
     errorDetail: explained?.hint ?? null,
     errorTraceId: null,
-    retriable: message.state === 'failed' || message.state === 'stopped',
+    retriable: (message.state === 'failed' || message.state === 'stopped')
+      && !message.recalled_at && !message.retracted_at && !('retriable' in message && message.retriable === false),
     local: false,
-    attempt: 1,
+    attempt: attemptOf(message),
     silenceReason:
-      message.handled_as === 'ignored' || message.handled_as === 'missed'
+      message.handled_as === 'ignored' || message.handled_as === 'missed' || message.handled_as === 'deferred'
         ? (message.handled_reason ?? '')
         : null,
     senderName: optionalText(message.sender_name),
@@ -306,7 +315,19 @@ function buildServerMessage(message: ChatMessage): UiMessage {
 }
 
 function mapServerMessages(messages: ChatMessage[]): UiMessage[] {
-  return messages.map(buildServerMessage);
+  const latest = new Map<string, UiMessage>();
+  const result = messages.map(buildServerMessage);
+  for (const item of result) {
+    if (!item.turnId || item.role !== 'actor' || item.system) continue;
+    const previous = latest.get(item.turnId);
+    if (previous && (previous.attempt ?? 0) > (item.attempt ?? 0)) {
+      item.retriable = false;
+    } else {
+      if (previous) previous.retriable = false;
+      latest.set(item.turnId, item);
+    }
+  }
+  return result;
 }
 
 function emptyActor(key: string, turnId: string | null): UiMessage {
@@ -330,7 +351,7 @@ function emptyActor(key: string, turnId: string | null): UiMessage {
     errorTraceId: null,
     retriable: false,
     local: true,
-    attempt: 1,
+    attempt: null,
     silenceReason: null,
     senderName: null,
     senderId: null,
@@ -348,6 +369,7 @@ interface PumpOptions {
   kind: 'send' | 'retry';
   sessionId: string;
   clientTurnId: string | null;
+  retryAttempt?: number | null;
   text: string | null;
   turnId: string | null;
   actorKey: string;
@@ -381,7 +403,7 @@ export interface ChatState {
   loadError: ExplainedError | null;
   send: (text: string, options?: SendTurnOptions) => void;
   resend: (message: UiMessage) => void;
-  retry: (turnId: string) => void;
+  retry: (turnId: string, attempt?: number | null) => void;
   stop: () => void;
   toggleReaction: (messageId: string, emoji: string) => Promise<void>;
   reloadMessages: () => void;
@@ -490,7 +512,12 @@ export function mergeLatestPage(prev: UiMessage[], latest: UiMessage[]): UiMessa
   for (const message of prev) {
     const fresh =
       byKey.get(message.key)
-      ?? (message.messageId ? byId.get(message.messageId) : undefined);
+      ?? (message.messageId ? byId.get(message.messageId) : undefined)
+      // 同请求重放可能不给 user_message，终态也可能只带正文。
+      ?? (!message.messageId && message.turnId ? latest.find((item) =>
+        item.turnId === message.turnId && item.role === message.role && !item.system
+        && (item.role === 'user' || (item.attempt === message.attempt && isTerminalState(item.state))),
+      ) : undefined);
     if (fresh) {
       /*
        * 服务端说了算。`key` 用服务端那条的：本地 key 只是"还没落库"时的临时
@@ -500,6 +527,11 @@ export function mergeLatestPage(prev: UiMessage[], latest: UiMessage[]): UiMessa
       claimed.add(fresh.key);
       merged.set(fresh.key, {
         ...fresh,
+        attempt: fresh.attempt ?? message.attempt,
+        // 消息页不一定有重试许可，不能抹掉同次终态的明确拒绝。
+        retriable: fresh.retriable && (!isTerminalState(message.state) || message.retriable),
+        recalledAt: fresh.recalledAt ?? message.recalledAt,
+        recalledByActor: fresh.recalledByActor || message.recalledByActor,
         clientTurnId: message.clientTurnId ?? fresh.clientTurnId,
       });
       continue;
@@ -581,6 +613,7 @@ export function useChat(
   const lastReportedReadSeqRef = useRef<Record<string, number>>({});
   const liveRef = useRef<LiveTurn | null>(null);
   const abortRef = useRef<AbortController | null>(null);
+  const stopLiveRef = useRef<(() => Promise<void>) | null>(null);
   const messagesRef = useRef<UiMessage[]>([]);
   const activeTurnRef = useRef<TurnView | null>(null);
   const recallProposalsRef = useRef<RecallProposalView[]>([]);
@@ -1002,6 +1035,10 @@ export function useChat(
     let cancelled = false;
     abortRef.current?.abort();
     abortRef.current = null;
+    stopLiveRef.current = null;
+    historyRevision.current++;
+    activeTurnRef.current = null;
+    setNotice(null);
     commitLive(null);
     setActiveTurn(null);
     setTyping(null);
@@ -1171,7 +1208,20 @@ export function useChat(
       const { kind, sessionId, actorKey, userKey, clientTurnId } = options;
       const controller = new AbortController();
       abortRef.current = controller;
+      historyRevision.current++;
+      setLoadingMessages(false);
       setTyping(null);
+      setNotice(null);
+      let reader = new AbortController();
+      const interrupt = () => reader.abort();
+      controller.signal.addEventListener('abort', interrupt, { once: true });
+      let stopTimer: number | undefined;
+      let attempt: number | null = null;
+      let lastSequence = 0;
+      let accepted = false;
+      let stopping = false;
+      let following = false;
+      let superseded = false;
       let turnId = options.turnId;
       let accumulated = '';
       let terminal = false;
@@ -1189,15 +1239,17 @@ export function useChat(
         sessionId,
         turnId,
         actorKey,
+        attempt,
         state: 'connecting',
         stopRequested: false,
         startedAt: Date.now(),
       });
 
-      const owned = () => currentIdRef.current === sessionId;
+      const owned = () => currentIdRef.current === sessionId
+        && abortRef.current === controller && !controller.signal.aborted;
       const patchLive = (patch: Partial<LiveTurn>) => {
         const current = liveRef.current;
-        if (!current || current.sessionId !== sessionId || current.actorKey !== actorKey) return;
+        if (!owned() || !current || current.sessionId !== sessionId || current.actorKey !== actorKey) return;
         commitLive({ ...current, ...patch });
       };
       const updateActor = (patch: Partial<UiMessage>) => {
@@ -1263,8 +1315,14 @@ export function useChat(
        */
       let deferredInfo: TurnDeferredData | null = null;
 
-      const applyFinal = (eventName: string, data: TurnFinalData) => {
+      const applyFinal = (eventName: string, data: TurnReceipt) => {
+        if (terminal || !owned()) return;
         terminal = true;
+        window.clearTimeout(stopTimer);
+        attempt = attemptOf(data) ?? attempt ?? (data.message && attemptOf(data.message)) ?? null;
+        updateActor({ turnId, attempt, checking: false });
+        if (typeof data.text === 'string' && data.text) accumulated = data.text;
+        if (data.decision === 'deferred_by_floor') accumulated = '';
         const serverMessage = (data.message ?? null) as ChatMessage | null;
         const fallbackState: TurnState =
           eventName === 'turn.completed'
@@ -1288,14 +1346,14 @@ export function useChat(
           );
           updateActor({
             messageId: serverMessage?.message_id ?? null,
-            text: typeof data.text === 'string' ? data.text : accumulated,
+            text: serverMessage?.text ?? accumulated,
             state: 'failed',
             modelLabel: (data.model_label ?? serverMessage?.model_label ?? null) as string | null,
             errorCode: explained.code,
             errorMessage: explained.reason,
             errorDetail: [explained.hint, explained.detail].filter(Boolean).join(' · ') || null,
             errorTraceId: explained.traceId,
-            retriable: explained.retriable || finalState === 'failed',
+            retriable: data.retriable ?? data.error?.retriable ?? false,
             local: false,
           });
         } else if (eventName === 'turn.completed' && data.decision === 'recall' && !serverMessage) {
@@ -1320,7 +1378,7 @@ export function useChat(
             setNotice({ kind: 'error', text: note || '无法确认这条消息是否已撤回。' });
           }
           return;
-        } else if (deferredInfo && !serverMessage && !accumulated) {
+        } else if (finalState === 'completed' && deferredInfo && !serverMessage) {
           /*
            * 她**选择**过一会儿再回：这一轮确实没有正文，但**不是**空回复。
            *
@@ -1342,7 +1400,7 @@ export function useChat(
           }
           setActiveTurn(null);
           return;
-        } else if (data.decision === 'silence' && !serverMessage && !accumulated) {
+        } else if (finalState === 'completed' && data.decision === 'silence' && !serverMessage) {
           // 她选择不说话。**不能**留一个空气泡——那会渲染成「（无内容）」，
           // 看起来像生成失败，和"她这次不想说"完全是两回事。
           // 理由挂到用户那条消息上，界面上显示「她没回：<原因>」。
@@ -1356,6 +1414,8 @@ export function useChat(
           }
           setActiveTurn(null);
           return;
+        } else if (finalState === 'completed' && !serverMessage && !accumulated) {
+          removeActor();
         } else if (serverMessage) {
           updateActor({
             messageId: serverMessage.message_id,
@@ -1371,7 +1431,9 @@ export function useChat(
             errorMessage: null,
             errorDetail: null,
             errorTraceId: null,
-            retriable: serverMessage.state === 'stopped',
+            retriable: serverMessage.state === 'stopped' && data.retriable !== false,
+            recalledAt: serverMessage.recalled_at ?? serverMessage.retracted_at ?? null,
+            recalledByActor: Boolean(serverMessage.recalled_at),
             local: false,
             ...(serverMessage.reply_to_message_id !== undefined
               ? { replyToMessageId: serverMessage.reply_to_message_id }
@@ -1393,7 +1455,7 @@ export function useChat(
             errorMessage: null,
             errorDetail: null,
             errorTraceId: null,
-            retriable: finalState === 'stopped',
+            retriable: finalState === 'stopped' && data.retriable !== false,
             local: false,
           });
         }
@@ -1426,42 +1488,87 @@ export function useChat(
         setActiveTurn(null);
         void loadVoices(sessionId);
         if (userKey) updateUser({ state: 'completed', local: false });
-        /*
-         * 终态之后再对齐一次权威历史。**这是重连回放的必需动作，不是保险**：
-         *
-         * `GET /turns/{id}/resume` 的补发帧里只有 `turn.resumed`、缺失的
-         * `delta` 和一条 `turn.finished`。自主撤回已按终态回执处理。
-         * 沉默轮次（`decision === 'silence'`，以及 `deferred_by_floor`）
-         * 在续传里**没有任何标记**，前端只能看到"回放结束、没有正文"。
-         * 那一轮的真相应由 `GET /sessions/{id}/messages` 给出：
-         * 用户消息上是 `handled_as=ignored` + `handled_reason`，
-         * 界面据此画"她没回：<理由>"，而不是一个空气泡或一句生成失败。
-         *
-         * 对普通轮次这一步是幂等的（`mergeLatestPage` 按 `message_id` 合并，
-         * 空回复的本地占位气泡也已经在 `applyFinal` 里按 `decision` 拆掉了），
-         * 代价是一次 GET。
-         *
-         * 续传路径（`recoverViaResume`）先拿一次权威页拼出终态再调到这里，
-         * 这条对齐仍会再跑一次：它同时兜住"终态那一拍列表可能比写库早"。
-         */
+        // 历史补齐消息编号和语音等信息，按消息身份合并。
         void loadMessages(sessionId);
       };
 
+      const showChecking = () => {
+        if (terminal || !owned()) return;
+        const state = stopping ? 'stopping' : 'checking';
+        patchLive({ turnId, attempt, state });
+        updateActor({ attempt, checking: !stopping, state: stopping ? 'stopping' : 'pending' });
+      };
+
+      stopLiveRef.current = async () => {
+        if (!owned() || terminal || stopping || liveRef.current?.stopRequested) return;
+        if (!accepted || !turnId) {
+          setNotice({ kind: 'info', text: '还没收到轮次编号，请稍后再停止。' });
+          return;
+        }
+        patchLive({ stopRequested: true });
+        try {
+          const result = await api.stopTurn(turnId, attempt);
+          if (!owned() || terminal) return;
+          if (result.turn_id !== turnId || !matchesTurn(result, turnId, attempt)) {
+            setNotice({ kind: 'info', text: '停止回执与本次请求不符，尚未确认停止。' });
+            patchLive({ stopRequested: false });
+            return;
+          }
+          attempt ??= attemptOf(result);
+          if (isTerminalState(result.state)) {
+            // 请求停止和生成可能同时完成。只认权威状态，历史页再补齐正文。
+            applyFinal(`turn.${result.state}`, result);
+            interrupt();
+          } else if (result.state === 'stopping') {
+            stopping = true;
+            setTyping(null);
+            showChecking();
+            // 等待实时流给出最终结果。超时只切到原尝试的只读查询。
+            if (!following) stopTimer = window.setTimeout(interrupt, STOP_FALLBACK_MS);
+          } else {
+            patchLive({ stopRequested: false, attempt });
+            setNotice({ kind: 'info', text: '尚未确认停止，继续接收本轮结果。' });
+          }
+        } catch (error) {
+          if (!owned() || terminal) return;
+          patchLive({ stopRequested: false });
+          setNotice({ kind: 'error', text: rejected(error) ? '停止请求被拒绝。' : '未能确认停止结果。' });
+        }
+      };
+
       const handleEvent = (event: SseEvent) => {
-        if (!owned()) return;
+        if (!owned() || terminal || superseded || !matchesTurn(event.data, turnId, attempt)) return;
+        const incoming = attemptOf(event.data);
+        if (options.retryAttempt != null && incoming !== null && incoming <= options.retryAttempt) return;
+        if (!accepted && event.event !== 'turn.started' && event.event !== 'turn.checking') return;
+        if (event.event === 'ping' || event.event === 'heartbeat') return;
+        if (typeof event.data.turn_id === 'string') turnId ??= event.data.turn_id;
+        if (!turnId) return;
+        if (event.data.superseded === true) {
+          superseded = true;
+          interrupt();
+          return;
+        }
+        if (incoming !== null && attempt === null) {
+          attempt = incoming;
+          patchLive({ attempt });
+          updateActor({ attempt });
+        }
         switch (event.event) {
           case 'turn.started': {
+            if (accepted) break;
+            accepted = true;
             const data = event.data as unknown as TurnStartedData;
             const speed = data.typing_chars_per_second;
             if (!data.replayed && typeof speed === 'number' && speed >= 0.1 && speed <= 100) {
               setTyping({ actorKey, messageId: null, charsPerSecond: speed });
             }
-            if (typeof data.turn_id === 'string') turnId = data.turn_id;
             if (typeof data.test_mode === 'boolean') onTestMode(data.test_mode);
-            if (data.user_message) {
+            if (data.user_message && data.user_message.turn_id === turnId) {
               updateUser({
                 messageId: data.user_message.message_id,
-                turnId: data.user_message.turn_id,
+                turnId,
+                attempt: attemptOf(data.user_message),
                 state: data.user_message.state,
                 createdAt: data.user_message.created_at,
                 local: false,
@@ -1488,15 +1595,21 @@ export function useChat(
                   : {}),
               });
             } else if (userKey) {
-              updateUser({ state: 'completed', local: false });
+              updateUser({ turnId, state: 'completed', local: false });
             }
+            stopping = data.state === 'stopping';
+            const state = stopping ? 'stopping' : 'streaming';
             ensureActor();
-            updateActor({ turnId, state: 'streaming' });
-            patchLive({ turnId, state: 'streaming' });
+            updateActor({ turnId, attempt, state });
+            patchLive({ turnId, attempt, state });
             break;
           }
           case 'delta': {
-            if (liveRef.current?.stopRequested) break;
+            if (stopping) break;
+            if (typeof event.data.sequence === 'number') {
+              if (event.data.sequence <= lastSequence) break;
+              lastSequence = event.data.sequence;
+            }
             const data = event.data as unknown as DeltaData;
             const chunk = typeof data.text === 'string' ? data.text : '';
             if (!chunk) break;
@@ -1505,182 +1618,122 @@ export function useChat(
             updateActor({ text: accumulated, state: 'streaming' });
             break;
           }
-          case 'turn.deferred': {
-            /*
-             * 她**选择**过一会儿再回。服务端在原轮 `_finalize` 之前发这个事件，
-             * 所以它一定先于 `turn.completed`（有服务端用例钉这个顺序）。
-             *
-             * 这里的职责只有两条：
-             * 1. 把"她在等"挂到用户那条消息上（和"她没回"同一个位置，
-             *    因为对用户来说都是"暂时没有回复"）；
-             * 2. **不画空气泡**——延后不是"她回了一条空的"。
-             */
-            const data = event.data as unknown as TurnDeferredData;
-            if (typeof data.turn_id === 'string') turnId = data.turn_id;
-            deferredInfo = data;
+          case 'turn.checking':
+          case 'turn.resumed':
+            accepted = true;
+            ensureActor();
+            updateActor({ turnId });
+            updateUser({ turnId, state: 'completed', local: false });
+            showChecking();
             break;
-          }
+          case 'turn.deferred':
+            deferredInfo = event.data as unknown as TurnDeferredData;
+            break;
           case 'turn.completed':
           case 'turn.stopped':
           case 'turn.failed': {
-            const data = event.data as unknown as TurnFinalData;
-            if (typeof data.turn_id === 'string') turnId = data.turn_id;
-            applyFinal(event.event, data);
+            const data = event.data as unknown as TurnReceipt;
+            if (data.message && (data.message.role !== 'actor'
+                || !matchesTurn(data.message, turnId, attempt))) break;
+            // 旧版同 ID 回放可能用 turn.failed 携带仍在生成或已停止的状态。
+            if (data.state != null && !isTerminalState(data.state)) {
+              showChecking();
+              break;
+            }
+            applyFinal(data.state ? `turn.${data.state}` : event.event, data);
             break;
           }
-          case 'ping':
-          case 'heartbeat':
-            break;
-          default:
-            break;
         }
       };
 
-      /**
-       * 实时流断了、但服务端已经认领了这一轮（拿到过 `turn_id`）：用续传把
-       * 这一轮接回来，而不是当场判"生成失败"。
-       *
-       * 返回 `true` 表示终态已经由续传落到界面上（与实时终态走同一个
-       * `applyFinal`），调用方不再报错；`false` 表示接不回来（轮次不存在、
-       * 连续失败、等太久），调用方按原来的方式处理。
-       *
-       * 期间 `live` 保持不变：轮询那条路径（`activeTurn`）在 `live` 存在时
-       * 不会启动，同一轮不会被两条路径同时追。停止按钮也照常可用。
-       */
-      const recoverViaResume = async (): Promise<boolean> => {
-        const resumeTurnId = turnId;
-        if (!resumeTurnId || terminal || !owned()) return false;
-        patchLive({ turnId: resumeTurnId, state: 'streaming' });
+      const recoverViaResume = async (id: string) => {
+        window.clearTimeout(stopTimer);
+        following = true;
+        reader = new AbortController();
+        showChecking();
         const outcome = await followTurnResume({
-          fetchResume: (since, attempt, signal) => api.resumeTurn(resumeTurnId, since, attempt, signal),
-          signal: controller.signal,
+          turnId: id,
+          initialAttempt: attempt,
+          fetchResume: (since, current, signal) => api.resumeTurn(id, since, current, signal),
+          signal: reader.signal,
           initialText: accumulated,
           idleMs: STREAM_IDLE_MS,
           onProgress: (progress) => {
-            if (!owned() || liveRef.current?.stopRequested) return;
-            // 快照/重放给的是**整段**正文：替换，不追加；空的不覆盖已有文字。
+            if (!owned() || terminal) return;
+            attempt = progress.attempt;
+            stopping ||= progress.state === 'stopping';
+            showChecking();
             if (progress.text && progress.text !== accumulated) {
               accumulated = progress.text;
-              ensureActor();
-              updateActor({ text: accumulated, state: 'streaming' });
+              updateActor({ text: accumulated });
             }
           },
         });
-        if (outcome.kind !== 'finished' || !owned()) return false;
-        if (outcome.progress.text) accumulated = outcome.progress.text;
-        let page: ChatMessage[] | null = null;
-        try {
-          // 本轮自主撤回已有执行结果，历史页暂不可用也能按实时流的规则收尾。
-          page = outcome.progress.recall?.turnId === resumeTurnId
-            ? []
-            : (await api.messages(sessionId, PAGE_SIZE)).messages;
-        } catch {
-          page = null;
+        if (outcome.kind !== 'finished' || !owned() || terminal) return;
+        const { progress } = outcome;
+        attempt = progress.attempt;
+        deferredInfo = progress.deferred ?? deferredInfo;
+        let page: ChatMessage[] = [];
+        if (!progress.recall) {
+          try {
+            page = (await api.messages(sessionId, PAGE_SIZE)).messages;
+          } catch {
+            // 终帧仍可核对。暂取不到历史不能推断沉默或失败。
+          }
         }
-        // 等消息页期间本轮可能已被中止（停止兜底到点、切会话）。`owned()` 只核对会话，
-        // 拦不住：停止兜底后同一会话里可能已经发出了新一轮，迟到的终态会覆盖已停止的
-        // 气泡、清掉新一轮的 activeTurn。按取消收尾，调用方对它什么都不做。
-        if (controller.signal.aborted) throw new StreamAbortError();
-        // 拿不到权威页、又没有正文：分不清"她没回"和"语音回复"，交还给原路径。
-        if (page === null && !accumulated) return false;
-        const recovered = buildRecoveredFinal(resumeTurnId, outcome.progress, page ?? []);
-        if (!owned()) return false;
+        if (!owned() || terminal) return;
+        const recovered = buildRecoveredFinal(id, progress, page);
         applyFinal(recovered.eventName, recovered.data);
-        return true;
       };
 
       try {
-        const response =
-          kind === 'send'
-            ? await api.sendTurn(
-                sessionId,
-                options.clientTurnId ?? '',
-                options.text ?? '',
-                controller.signal,
-                options.sendOptions,
-              )
-            : await api.retryTurn(turnId ?? '', controller.signal);
-        streamServerNowMs = serverNowMsFromResponse(response);
-        await consumeSse(response, handleEvent, {
-          signal: controller.signal,
-          idleMs: STREAM_IDLE_MS,
-        });
-        if (!terminal && owned()) {
-          // 流被网关提前关闭/幂等重放未给终态：先续传，接不回来再以服务端消息为准
-          if (!(await recoverViaResume())) await loadMessages(sessionId);
+        try {
+          const response = kind === 'send'
+            ? await api.sendTurn(sessionId, clientTurnId ?? '', options.text ?? '', reader.signal, options.sendOptions)
+            : await api.retryTurn(turnId ?? '', reader.signal, options.retryAttempt);
+          streamServerNowMs = serverNowMsFromResponse(response);
+          await consumeSse(response, handleEvent, { signal: reader.signal, idleMs: STREAM_IDLE_MS });
+        } catch (error) {
+          if (!owned() || terminal) return;
+          if (rejected(error)) {
+            const explained = explainError(error);
+            if (kind === 'send') {
+              updateUser({
+                state: 'failed', errorCode: explained.code, errorMessage: explained.reason,
+                errorDetail: explained.hint || null, errorTraceId: explained.traceId,
+                retriable: explained.retriable && error.status !== 409,
+              });
+            }
+            setNotice({ kind: 'error', text: kind === 'retry' ? '重试请求被拒绝。' : `发送被拒绝：${explained.reason}` });
+            if (kind === 'retry') await loadMessages(sessionId);
+            return;
+          }
         }
-      } catch (error) {
-        if (error instanceof StreamAbortError) return;
-        if (!owned()) return;
-        /*
-         * 流已建立（有 `turn_id`）之后的传输层故障——网络断开、读超时——
-         * 不等于这一轮失败：服务端多半还在生成，或者已经生成完了。
-         * 先续传；HTTP 层明确拒绝（`ApiError`）的不续传，那是服务端的结论。
-         */
-        if (turnId && !(error instanceof ApiError)) {
+        if (terminal || !owned()) return;
+        if (turnId && accepted && !superseded) {
           try {
-            if (await recoverViaResume()) return;
-          } catch (resumeError) {
-            if (resumeError instanceof StreamAbortError) return;
-          }
-          if (!owned()) return;
-        }
-        const explained: ExplainedError =
-          error instanceof StreamTimeoutError
-            ? {
-                reason: '实时连接超时',
-                hint: `${error.message}；可以停止本轮或重试。`,
-                retriable: true,
-                code: 'timeout',
-                detail: null,
-                traceId: null,
-              }
-            : explainError(error);
-        if (!turnId) {
-          removeActor();
-          updateUser({
-            state: 'failed',
-            errorCode: explained.code,
-            errorMessage: explained.reason,
-            errorDetail: explained.hint || null,
-            errorTraceId: explained.traceId,
-            retriable: explained.retriable,
-          });
-          setNotice({
-            kind: 'error',
-            text: `发送失败：${explained.reason}`,
-            detail: explained.hint || undefined,
-          });
-        } else {
-          ensureActor();
-          updateActor({
-            state: 'failed',
-            text: accumulated,
-            errorCode: explained.code,
-            errorMessage: explained.reason,
-            errorDetail: [explained.hint, explained.detail].filter(Boolean).join(' · ') || null,
-            errorTraceId: explained.traceId,
-            retriable: explained.retriable,
-          });
-          if (error instanceof StreamTimeoutError) {
-            setActiveTurn({
-              turn_id: turnId,
-              state: 'streaming',
-              attempt: 1,
-              model_label: null,
-              error_code: null,
-              retriable: false,
-            });
-          } else if (error instanceof ApiError) {
-            setNotice({ kind: 'error', text: explained.reason, detail: explained.hint || undefined });
-            await loadMessages(sessionId);
+            await recoverViaResume(turnId);
+          } catch (error) {
+            if (error instanceof StreamAbortError && !owned()) return;
           }
         }
+        if (terminal || !owned()) return;
+        if (superseded) removeActor();
+        else if (accepted) showChecking();
+        else if (kind === 'send') updateUser({ checking: true, retriable: false });
+        setNotice({ kind: 'info', text: superseded
+          ? '本次尝试已被替换，正在读取最新消息。'
+          : '结果尚未确认，请刷新消息核对。' });
+        await loadMessages(sessionId);
       } finally {
-        if (abortRef.current === controller) abortRef.current = null;
-        const current = liveRef.current;
-        if (current && current.actorKey === actorKey) commitLive(null);
-        reloadSessions();
+        window.clearTimeout(stopTimer);
+        controller.signal.removeEventListener('abort', interrupt);
+        if (owned()) {
+          abortRef.current = null;
+          stopLiveRef.current = null;
+          commitLive(null);
+          reloadSessions();
+        }
       }
     },
     [addRecallProposals, commitLive, loadMessages, loadRecallProposals, onTestMode, reloadSessions],
@@ -1783,7 +1836,7 @@ export function useChat(
           errorTraceId: null,
           retriable: false,
           local: true,
-          attempt: 1,
+          attempt: null,
           silenceReason: null,
           senderName: null,
           senderId: null,
@@ -1814,7 +1867,8 @@ export function useChat(
   const resend = useCallback(
     (message: UiMessage) => {
       const sessionId = currentIdRef.current;
-      if (!sessionId || !message.clientTurnId || liveRef.current) return;
+      if (!sessionId || !message.clientTurnId || liveRef.current || !message.retriable
+          || !message.local || message.turnId || !messagesRef.current.includes(message)) return;
       setMessages((prev) =>
         prev.map((item) =>
           item.key === message.key
@@ -1879,104 +1933,57 @@ export function useChat(
   }, []);
 
   const retry = useCallback(
-    (turnId: string) => {
+    (turnId: string, requestedAttempt?: number | null) => {
       const sessionId = currentIdRef.current;
-      if (!sessionId || !turnId || liveRef.current) return;
-      const existing = messagesRef.current.find(
-        (message) => message.role === 'actor' && message.turnId === turnId,
+      if (!sessionId || !turnId || liveRef.current || activeTurnRef.current) return;
+      const existing = [...messagesRef.current].reverse().find(
+        (message) => message.role === 'actor' && !message.system && message.turnId === turnId,
       );
-      const actorKey = existing?.key ?? `retry-actor-${turnId}`;
-      setMessages((prev) => {
-        const next = prev.map((message) =>
-          message.key === actorKey
-            ? {
-                ...message,
-                text: '',
-                state: 'pending' as TurnState,
-                errorCode: null,
-                errorMessage: null,
-                errorDetail: null,
-                errorTraceId: null,
-                retriable: false,
-                attempt: message.attempt + 1,
-                local: true,
-                modelLabel: null,
-                silenceReason: null,
-              }
-            : message,
-        );
-        return next.some((message) => message.key === actorKey)
-          ? next
-          : [...next, emptyActor(actorKey, turnId)];
-      });
-      setActiveTurn(null);
+      if (!existing?.retriable || existing.recalledAt
+          || (requestedAttempt !== undefined && existing.attempt !== requestedAttempt)) return;
+      // 服务端接受重试之前保留上一次的文本和状态。新尝试有单独的消息。
+      setMessages(prev => prev.map(message => message.turnId === turnId
+        ? { ...message, retriable: false } : message));
+      const user = messagesRef.current.find(message => message.turnId === turnId && message.role === 'user');
       void pump({
-        kind: 'retry',
-        sessionId,
-        clientTurnId: null,
-        text: null,
-        turnId,
-        actorKey,
-        userKey: null,
+        kind: 'retry', sessionId, clientTurnId: null, text: null, turnId,
+        retryAttempt: existing.attempt,
+        actorKey: `retry-actor-${newClientTurnId()}`,
+        userKey: user?.key ?? null,
       });
     },
     [pump],
   );
 
   const stop = useCallback(async () => {
-    const current = liveRef.current;
-    const turnId = current?.turnId ?? activeTurnRef.current?.turn_id ?? null;
-    if (!turnId) return;
-    if (current) {
-      setTyping(null);
-      commitLive({ ...current, state: 'stopping', stopRequested: true });
-      const stoppingKey = current.actorKey;
-      setMessages((prev) =>
-        prev.map((message) =>
-          message.key === stoppingKey && (message.state === 'streaming' || message.state === 'pending')
-            ? { ...message, state: 'stopping' }
-            : message,
-        ),
-      );
-      // 兜底：服务端若没有在 5 秒内给出终态，本地按停止收敛并以消息接口校准
-      window.setTimeout(() => {
-        const still = liveRef.current;
-        if (still && still.actorKey === stoppingKey) {
-          setMessages((prev) =>
-            prev.map((message) =>
-              message.key === stoppingKey
-                ? { ...message, state: 'stopped', retriable: true, errorMessage: null }
-                : message,
-            ),
-          );
-          commitLive(null);
-          abortRef.current?.abort();
-          abortRef.current = null;
-          const sessionId = currentIdRef.current;
-          if (sessionId) void loadMessages(sessionId);
-        }
-      }, STOP_FALLBACK_MS);
-    }
+    if (liveRef.current) return stopLiveRef.current?.();
+    const current = activeTurnRef.current;
+    const sessionId = currentIdRef.current;
+    if (!current || !sessionId || current.state === 'stopping') return;
+    const revision = historyRevision.current;
+    const owned = () => currentIdRef.current === sessionId && revision === historyRevision.current
+      && !liveRef.current && activeTurnRef.current?.turn_id === current.turn_id
+      && activeTurnRef.current.attempt === current.attempt;
     try {
-      const result = await api.stopTurn(turnId);
-      if (result.state !== 'stopping') {
-        setActiveTurn((prev) => (prev && prev.turn_id === turnId ? null : prev));
-        if (!liveRef.current) {
-          window.setTimeout(() => {
-            const sessionId = currentIdRef.current;
-            if (sessionId) void loadMessages(sessionId);
-          }, 250);
-        }
+      const result = await api.stopTurn(current.turn_id, attemptOf(current));
+      if (!owned()) return;
+      if (result.turn_id !== current.turn_id || !matchesTurn(result, current.turn_id, attemptOf(current))) {
+        setNotice({ kind: 'info', text: '停止回执与本次请求不符，尚未确认停止。' });
+      } else if (result.state === 'stopping') {
+        setActiveTurn({ ...current, state: 'stopping' });
+        return;
+      } else if (isTerminalState(result.state)) {
+        setActiveTurn(null);
       } else {
-        setActiveTurn((prev) =>
-          prev && prev.turn_id === turnId ? { ...prev, state: 'stopping' } : prev,
-        );
+        setNotice({ kind: 'info', text: '尚未确认停止，正在读取最新消息。' });
       }
+      await loadMessages(sessionId);
     } catch (error) {
-      const explained = explainError(error);
-      setNotice({ kind: 'error', text: `停止失败：${explained.reason}`, detail: explained.hint || undefined });
+      if (!owned()) return;
+      setNotice({ kind: 'error', text: rejected(error) ? '停止请求被拒绝。' : '未能确认停止结果。' });
+      await loadMessages(sessionId);
     }
-  }, [commitLive, loadMessages]);
+  }, [loadMessages]);
 
   const createSession = useCallback(() => {
     if (mode === 'platform' || liveRef.current) return;
