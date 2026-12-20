@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import react from '@vitejs/plugin-react';
 import { chromium, type Browser, type BrowserContext } from 'playwright';
@@ -228,3 +229,30 @@ describe('入站消息状态 /logs Chromium', () => {
     expect(await deniedPage.getByText('do not display server details').count()).toBe(0);
   });
 });
+
+it('实际日志接口与历史行只按成对的分段证据显示比例', async () => {
+  const samples: { phases: Record<string, { reason: string }> } =
+    JSON.parse(readFileSync(new URL('../../../tests/fixtures/turn_receipts.json', import.meta.url), 'utf8'));
+  const items = Object.entries(samples.phases).map(([id, raw]) => inbound(
+    id, { at, reason_label: raw.reason, ...raw } as InboundTracePhase,
+  ));
+  items[0]!.history = [{ at, ...samples.phases.conflict, reason_label: '旧错误标签' } as InboundTracePhase];
+  const page = await openLogs({ reads: 0, items });
+  const row = (id: string) => page.locator(`[data-message-id="${id}"]`);
+  await row('full').getByText('已回复', { exact: true }).waitFor();
+  for (const id of Object.keys(samples.phases)) {
+    const item = row(id);
+    await item.locator('summary').first().click();
+    const summary = await item.locator('summary').first().innerText();
+    expect(summary).toContain(id === 'full' || id === 'legacy' ? '已回复' : id === 'failed' ? '失败 · 发送' : '投递未确认');
+    const details = await item.locator('dl').first().innerText();
+    if (id === 'full') expect(details).toContain('2 / 2');
+    else if (id === 'zero') expect(details).toContain('0 / 2');
+    else if (['partial', 'failed', 'conflict'].includes(id)) expect(details).toContain('1 / 2');
+    else expect(details).not.toContain('段获渠道确认');
+  }
+  await row('full').getByText('先前阶段（1）').click();
+  const history = await row('full').getByTestId('inbound-trace-history').innerText();
+  expect(history).toContain('投递未确认');
+  expect(history).not.toContain('旧错误标签');
+}, 15000);

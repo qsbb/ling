@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
 import { api, ApiError } from '../api';
+import { displayPhase } from '../inboundContract';
 import type { InboundTraceEntry, InboundTracePhase, InboundTraceResponse } from '../types';
 
 const POLL_MS = 2000;
@@ -61,7 +62,7 @@ const channels: Record<string, string> = {
 };
 
 function phaseReason(phase: InboundTracePhase): string {
-  return phase.reason_label;
+  return typeof phase.reason_label === 'string' ? phase.reason_label : '';
 }
 
 function PhaseFacts({ phase, groupEvidence = false, historical = false }: { phase: InboundTracePhase; groupEvidence?: boolean; historical?: boolean }) {
@@ -98,7 +99,12 @@ function PhaseFacts({ phase, groupEvidence = false, historical = false }: { phas
 }
 
 export function TraceRow({ entry, expanded }: { entry: InboundTraceEntry; expanded?: boolean }) {
-  const { current, id, history, channel, is_group: isGroup } = entry;
+  const { id, channel, is_group: isGroup } = entry;
+  if (!entry.current || typeof entry.current !== 'object') {
+    return <li className="logs__trace-row">处理状态未确认</li>;
+  }
+  const current = displayPhase(entry.current);
+  const history = Array.isArray(entry.history) ? entry.history.filter(Boolean).map(displayPhase) : [];
   const groupEvidence = channel === 'onebot' && isGroup === true;
   return (
     <li className="logs__trace-row" data-testid="inbound-trace-row" data-message-id={id}>
@@ -149,6 +155,9 @@ export function InboundMessageStatus({
       try {
         const updated = await api.getInboundTraces(abort.signal, entryId);
         if (abort.signal.aborted) return;
+        if (!Array.isArray(updated?.items) || updated.items.some(item => !item || typeof item.id !== 'string')) {
+          throw new Error('缺少入站记录');
+        }
         setData(updated);
         setError(null);
       } catch (cause) {
