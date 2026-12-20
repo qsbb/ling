@@ -77,7 +77,7 @@ from ling.kernel.autonomy import (
     shared_air_guard,
 )
 from ling.kernel.decision import DecisionContext, GroupAddress, classify_text
-from ling.kernel.living_effects import queue_for_target
+from ling.kernel.living_effects import flush_effects, queue_for_target, queue_incoming
 from ling.kernel.living_receipts import default_onebot_origin
 from ling.kernel.onebot_group_pilot import dispatch as pilot_dispatch
 from ling.kernel.private_reply import TicketResume
@@ -1416,6 +1416,25 @@ class InboundBridge:
         else:
             await conversation.record_platform_open(window.id, through_sequence=opened_through)
         viewed = decision_ids is None or resume_message_id in decision_ids
+
+        async def finish_without_turn(view: MessageView) -> None:
+            # Only inputs covered by an actual model decision. A missed item or a
+            # display label for media must not become a statement from its sender.
+            effects: list[str | None] = []
+            if command is None and readable and not (
+                audio or media_ids or media_note or envelope.attachments or envelope.reply_to
+                or share_hint or bare_mention or poke_banter or text.startswith("[戳一戳：") or "[合并转发记录" in text
+            ):
+                for mid in (*self._merged_message_ids, view.message_id):
+                    if decision_ids is None or mid in decision_ids:
+                        effects.append(await queue_incoming(
+                            self._session, window_id=window.id, subject_id=subject_id, message_id=mid,
+                        ))
+            await self._session.commit()
+            if self._settings is not None:
+                for effect in effects:
+                    await flush_effects(effect, data_dir=self._settings.data_dir)
+
         if decision is not None and not decision.respond and (command is None or is_group):
             msg = await conversation.adopt_input(
                 resume_message_id, window.id,
@@ -1458,7 +1477,7 @@ class InboundBridge:
             )
             if audio:
                 await audio.finish()
-            await self._session.commit()
+            await finish_without_turn(msg)
             return BridgeResult(
                 accepted=True,
                 # 只给**理由**，动作（"没接话"）由日志层按 decision 补。
@@ -1524,7 +1543,7 @@ class InboundBridge:
             await self._enqueue_shared_arrangement(msg, envelope, subject_id, text, quoted_id)
             if audio:
                 await audio.finish()
-            await self._session.commit()
+            await finish_without_turn(msg)
             return BridgeResult(
                 accepted=True, reason=reason, decision="reply" if decision else "browse",
                 subject_id=subject_id, window_id=window.id, handled_as="ignored",
