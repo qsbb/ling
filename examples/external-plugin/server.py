@@ -38,8 +38,8 @@ def manifest() -> dict[str, Any]:
         "name": "示例笔记插件",
         "description": "演示工具、命令、事件和宿主状态能力",
         "api_version": API_VERSION,
-        "min_host_version": "0.0.14",
-        "max_host_version": "0.0.14",
+        "min_host_version": "0.4.1",
+        "max_host_version": "0.4.1",
         "capabilities": ["tools", "commands", "events", "host.state"],
         "events": ["turn.completed"],
         "tools": [
@@ -99,19 +99,30 @@ def _handle_invoke(payload: dict[str, Any]) -> dict[str, Any]:
     request_id = str(payload.get("request_id") or "")
     method = payload.get("method")
     params = payload.get("params") or {}
-    host_results = {
-        str(item.get("call_id")): item for item in (payload.get("host_results") or [])
-        if isinstance(item, dict)
-    }
+    host_results = payload.get("host_results", [])
 
-    if host_results:
-        # Second round: read the result of state.set / state.get.
-        note = host_results.get("call_set")
-        got = host_results.get("call_get")
-        if isinstance(got, dict) and got.get("ok"):
-            value = got.get("value") or "（还没有记住任何内容）"
+    if host_results != []:
+        # Each example tool issues exactly one host call. A null value is
+        # normal for a successful set; a missing or refused receipt is not.
+        expected = {"remember": "call_set", "recall": "call_get"}.get(params.get("tool"))
+        receipt = host_results[0] if isinstance(host_results, list) and len(host_results) == 1 else None
+        if (
+            method != "tools.call"
+            or expected is None
+            or not isinstance(receipt, dict)
+            or receipt.get("call_id") != expected
+            or receipt.get("ok") is not True
+            or receipt.get("error") is not None
+        ):
+            return {
+                "api_version": API_VERSION,
+                "request_id": request_id,
+                "error": {"code": "state_not_confirmed", "message": "宿主未确认本次笔记操作"},
+            }
+        if expected == "call_set":
+            value = "插件笔记已保存"
         else:
-            value = str((note or {}).get("value") or "已保存")
+            value = receipt.get("value") or "（还没有记住任何内容）"
         return {
             "api_version": API_VERSION,
             "request_id": request_id,

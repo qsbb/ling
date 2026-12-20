@@ -12,12 +12,12 @@ Ling v1 允许第三方用一个独立 HTTP 服务提供工具、用户命令、
 
    它只监听本机；容器部署时改用 API/worker 都能访问的私有地址，不公布到公网。
 
-2. 管理员登记并启用（owner/admin）：
+2. 使用已登录 owner/admin 的会话登记并启用。以下请求需携带该会话的认证信息。
 
    ```bash
    curl -X POST http://127.0.0.1:6520/v1/plugins/register \
      -H 'Content-Type: application/json' \
-     -d '{"endpoint":"http://127.0.0.1:8096","expected_id":"example.notes","granted_capabilities":["tools","commands","events","host.state"],"enabled":true}'
+     -d '{"endpoint":"http://127.0.0.1:8096","expected_id":"example.notes","granted_capabilities":["tools","commands","events","host.state"],"enabled":false}'
 
    curl -X POST http://127.0.0.1:6520/v1/plugins/example.notes/enable \
      -H 'Content-Type: application/json' -d '{"enabled":true}'
@@ -25,7 +25,7 @@ Ling v1 允许第三方用一个独立 HTTP 服务提供工具、用户命令、
 
    登记时 Ling 会 GET `{endpoint}/v1/manifest`，校验版本区间和能力白名单。能力逐项声明、逐项授予；未声明的能力不会被调用。
 
-3. 使用：
+3. 发布对话工具开关后，在允许外部调用的非密封私聊中使用。
 
    - 用户命令：在非密封私聊发送 `/plugincmd example.notes lookup 茶`。
    - 模型工具：开启原生工具后，模型可在非密封私聊的首次尝试中调用 `plugin_example_notes_lookup` 等工具。插件结果按不可信数据包裹后回灌。模型工具名冲突时，当轮隐藏冲突项。
@@ -49,8 +49,8 @@ Ling v1 允许第三方用一个独立 HTTP 服务提供工具、用户命令、
   "version": "1.0.0",
   "name": "示例笔记插件",
   "api_version": "ling-plugin/1",
-  "min_host_version": "0.0.14",
-  "max_host_version": "0.0.14",
+  "min_host_version": "0.4.1",
+  "max_host_version": "0.4.1",
   "capabilities": ["tools", "commands", "events", "host.state"],
   "events": ["turn.completed"],
   "tools": [{
@@ -124,6 +124,8 @@ Ling 执行后以同一 `request_id` 再 POST 一次，把结果放进 `host_res
 `get` 返回 `value` 字符串或 `null`。每次值最多 4096 字符，默认 TTL 7 天；按 `plugin_id` 隔离，插件 A 读不到 B 的键。
 Ling 在每批宿主调用开始时复核启用状态和授权。每批成功的状态写入在返回 `host_results` 前提交。
 
+示例的 `remember` 发出一次 `set`，只有对应的 `call_set` 回执为 `ok: true` 时才报告插件笔记已保存。仅授予 `tools` 时，宿主返回 `ok: false` 和 `error: "capability_not_granted"`。拒绝、错配或无法确认时示例返回 `state_not_confirmed`。读取时只有成功的 `call_get` 才能解释为读到了笔记或当前没有笔记。插件笔记与角色记忆相互独立。
+
 ### 事件（`POST /v1/events`）
 
 ```json
@@ -170,7 +172,3 @@ Ling 在每批宿主调用开始时复核启用状态和授权。每批成功的
 - PostgreSQL 整库备份覆盖：登记记录（端点、版本、能力、启用状态）、插件状态键值与过期时间。
 - 部署侧备份：`LING_DATA_DIR/tool-plugins.json`（旧入口配置）需随应用数据目录一起备份。
 - 示例插件自身的日志与临时数据由插件开发者自行管理，不属于 Ling 备份承诺。
-
-## 设计文档
-
-调研、方案取舍、能力权限对照、冻结验收判据保存在仓库本地 `docs/design/external-plugins-v1-*.md`（该目录按仓库约定不推送）。
