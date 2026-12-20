@@ -81,7 +81,8 @@ async def test_effects_are_causal_across_attempts(logged_in, monkeypatch, mode):
         assert LivingStateStore(data / LIVING_STATE_FILENAME).get(env.settings.actor_id).social_battery < state.social_battery
 
 
-async def test_loop_enters_only_a_later_visible_request(logged_in, monkeypatch):
+@pytest.mark.parametrize("change", ["keep", "retract", "delete"])
+async def test_loop_enters_only_a_later_visible_request(logged_in, monkeypatch, change):
     from ling.infra import db
     from ling.infra.models import Message, utcnow
     from ling.models.fake import FakeProvider
@@ -93,7 +94,7 @@ async def test_loop_enters_only_a_later_visible_request(logged_in, monkeypatch):
     async def stream(self, request):
         if request.profile.startswith("dialogue"):
             prompts.append("\n".join(m.content for m in request.messages if m.role == "system"))
-        yield ModelChunk(delta=ANSWER)
+        yield ModelChunk(delta=ANSWER if len(prompts) == 1 else "嗯，我在。")
         yield ModelChunk(done=True, finish_reason="stop")
 
     monkeypatch.setattr(FakeProvider, "stream", stream)
@@ -106,12 +107,18 @@ async def test_loop_enters_only_a_later_visible_request(logged_in, monkeypatch):
         assert events[-1][0] == "turn.completed"
         return await _facts(events[0][1]["turn_id"])
 
-    _, original, _, _ = await chat("source", INPUT)
+    _, original, statements, _ = await chat("source", INPUT)
     _, _, following, _ = await chat("seen", "我今天有空。")
     assert "面试" not in prompts[0] and "面试" in prompts[1]
     assert CANON in prompts[1]
-    assert f"message:{original.id}" in following[0].context_sources
+    refs = {f"message:{original.id}", f"message:{statements[0].id}"}
+    assert refs <= set(following[0].context_sources)
     async with db.session_scope() as session:
-        (await session.get(Message, original.id)).retracted_at = utcnow()
-    await chat("withdrawn", "聊点别的。")
-    assert "面试" not in prompts[2]
+        source = await session.get_one(Message, original.id)
+        if change == "retract":
+            source.retracted_at = utcnow()
+        if change == "delete":
+            await session.delete(source)
+    _, _, checked, _ = await chat("later", "聊点别的。")
+    assert ("面试" in prompts[2], CANON in prompts[2]) == (change == "keep", change == "keep")
+    assert set(checked[0].context_sources or ()) & refs == (refs if change == "keep" else set())

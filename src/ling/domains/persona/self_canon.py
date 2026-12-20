@@ -15,6 +15,7 @@ from ling.infra.json_store import as_utc, atomic_write_json, lock_json
 
 SELF_CANON_FILENAME = "self_canon.json"
 SELF_CANON_SCHEMA_VERSION = 1
+SELF_CANON_CONTEXT_LIMIT = 8
 
 SelfCanonCategory = Literal["meal", "activity", "preference", "plan", "experience"]
 SelfCanonSource = Literal["reply", "agenda", "diary"]
@@ -272,10 +273,10 @@ class SelfCanonStore:
         subject_id: str | None = None,
         is_group: bool = False,
         now: datetime | None = None,
-        limit: int = 8,
+        limit: int | None = SELF_CANON_CONTEXT_LIMIT,
     ) -> list[SelfCanonEntry]:
         """列出当前活跃的自述记录；群聊绝不泄露 ``subject_private`` 条目。"""
-        if limit <= 0:
+        if limit is not None and limit <= 0:
             return []
         current_time = as_utc(now) if now is not None else datetime.now(UTC)
         with lock_json(self.path):

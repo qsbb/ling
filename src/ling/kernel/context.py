@@ -22,6 +22,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from html import escape
+from itertools import batched
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal
 
@@ -90,6 +91,7 @@ from ling.domains.proactive.unsent_drafts import (
 from ling.infra.json_store import as_utc
 from ling.infra.models import MemoryEpisode, MemoryRow, MessageAttachment
 from ling.infra.platform_window import split_window_ref
+from ling.kernel.living_effects import visible_statements
 from ling.kernel.living_hooks import MENTION_POLICIES_FILENAME, read_mention_policies
 
 # 提示词分区注册表：车道清单、预算、牺牲次序、保护集合、展示分组的**唯一**来源。
@@ -712,37 +714,6 @@ class CompiledContext:
         }
 
 
-async def visible_statements(
-    session: AsyncSession, *, actor_id: str, subject_id: str, message_ids: set[str],
-) -> dict[str, str]:
-    """A local self-statement is usable only while its exact private reply remains current."""
-    from sqlalchemy.orm import aliased
-
-    from ling.domains.conversation.service import completed_actor_message, delivered_reply
-    from ling.infra.memory_privacy import active_message, open_purge_exists
-    from ling.infra.models import MemoryPurgeTombstone, Message, Window
-
-    original = aliased(Message)
-    invalid_input = select(original.id).where(
-        original.turn_id == Message.turn_id, original.role == "user",
-        original.retracted_at.is_not(None) | original.recalled_at.is_not(None)
-        | original.memory_hidden_at.is_not(None) | original.recovery_record_only.is_(True)
-        | original.sender_subject_id.is_distinct_from(subject_id),
-    ).correlate(Message).exists()
-    forgotten = select(MemoryPurgeTombstone.id).where(
-        MemoryPurgeTombstone.subject_id == subject_id, MemoryPurgeTombstone.requested_at >= Message.created_at,
-    ).correlate(Message).exists()
-    return dict((await session.execute(select(Message.id, Message.text).join(
-        Window, Window.id == Message.window_id,
-    ).where(
-        Message.id.in_(message_ids), Message.recovery_record_only.is_(False),
-        Message.recall_attempted_at.is_(None), active_message(), completed_actor_message(), delivered_reply(),
-        Window.visibility == "subject_private", Window.actor_id == actor_id, Window.subject_id == subject_id,
-        Window.archived.is_(False), Window.contact_unavailable_reason.is_(None),
-        ~invalid_input, ~forgotten, ~open_purge_exists(subject_id),
-    ))).tuples().all())
-
-
 class ContextCompiler:
     def __init__(
         self,
@@ -1021,24 +992,34 @@ class ContextCompiler:
 
         try:
             from ling.domains.persona.self_canon import (
+                SELF_CANON_CONTEXT_LIMIT,
                 SELF_CANON_FILENAME,
+                SelfCanonEntry,
                 SelfCanonStore,
                 render_self_canon_hint,
             )
 
-            entries = SelfCanonStore(data_dir / SELF_CANON_FILENAME).list_active(
-                self._actor_id, subject_id=subject_id, is_group=is_group, now=now,
+            candidates = SelfCanonStore(data_dir / SELF_CANON_FILENAME).list_active(
+                self._actor_id, subject_id=subject_id, is_group=is_group, now=now, limit=None,
             )
-            refs = {entry.source_message_id for entry in entries if entry.source_message_id}
-            if refs:
-                async with self._session.begin_nested():
-                    texts = await visible_statements(
-                        self._session, actor_id=self._actor_id, subject_id=subject_id, message_ids=refs,
-                    ) if not is_group else {}
-                entries = [
-                    entry for entry in entries if not entry.source_message_id
+            # Missing or withdrawn private replies do not consume a slot. Fetch
+            # only one page of source text at a time and never retain it in context.
+            entries: list[SelfCanonEntry] = []
+            for page in batched(candidates, SELF_CANON_CONTEXT_LIMIT):
+                refs = {entry.source_message_id for entry in page if entry.source_message_id}
+                texts = {}
+                if refs and not is_group:
+                    async with self._session.begin_nested():
+                        texts = await visible_statements(
+                            self._session, actor_id=self._actor_id, subject_id=subject_id, message_ids=refs,
+                        )
+                entries.extend(
+                    entry for entry in page if not entry.source_message_id
                     or entry.statement in texts.get(entry.source_message_id, "")
-                ]
+                )
+                if len(entries) >= SELF_CANON_CONTEXT_LIMIT:
+                    entries = entries[:SELF_CANON_CONTEXT_LIMIT]
+                    break
             text = render_self_canon_hint(entries)
             if text:
                 contributions.append(ContextContribution(

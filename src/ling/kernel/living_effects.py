@@ -108,6 +108,53 @@ async def _source(
     ).with_for_update())
 
 
+async def visible_statements(
+    session: AsyncSession, *, actor_id: str, subject_id: str, message_ids: set[str],
+) -> dict[str, str]:
+    """Check the exact originals recorded for each private reply, including merged inputs."""
+    forgotten = select(MemoryPurgeTombstone.id).where(
+        MemoryPurgeTombstone.subject_id == subject_id, MemoryPurgeTombstone.requested_at >= Message.created_at,
+    ).correlate(Message).exists()
+    replies = (await session.execute(select(
+        Message.id, Message.text, Message.turn_id, Message.attempt, Window,
+    ).join_from(Message, Window, Window.id == Message.window_id).where(
+        Message.id.in_(message_ids), Message.recovery_record_only.is_(False),
+        Message.recall_attempted_at.is_(None), active_message(), completed_actor_message(), delivered_reply(),
+        Window.visibility == "subject_private", Window.actor_id == actor_id, Window.subject_id == subject_id,
+        Window.archived.is_(False), Window.contact_unavailable_reason.is_(None),
+        ~forgotten, ~open_purge_exists(subject_id),
+    ))).all()
+    by_key = {
+        _digest("reply", turn_id, attempt): (message_id, text, window)
+        for message_id, text, turn_id, attempt, window in replies if turn_id
+    }
+    if not by_key:
+        return {}
+    # A deleted input leaves no row to reject. Require every original stable ID
+    # from the same transaction, never a substitute from the same turn or window.
+    required: dict[str, set[tuple[str, str]]] = {}
+    for key, packet in await session.execute(select(OutboxEvent.id, OutboxEvent.payload).join(
+        Subject, Subject.id == OutboxEvent.subject_id,
+    ).where(
+        OutboxEvent.id.in_(list(by_key)), OutboxEvent.topic == TOPIC, OutboxEvent.subject_id == subject_id,
+        OutboxEvent.forget_generation == Subject.forget_generation, OutboxEvent.state != "cancelled",
+    )):
+        message_id, _, window = by_key[key]
+        sources = packet.get("source_ids")
+        if (packet.get("message_id") == message_id and packet.get("window_id") == window.id
+                and packet.get("binding") == _binding(window) and isinstance(sources, list) and sources
+                and all(isinstance(ref, str) and ref for ref in sources)):
+            required[key] = {(window.id, ref) for ref in sources}
+    if not required:
+        return {}
+    source_ids = {ref for pairs in required.values() for _, ref in pairs}
+    available = set((await session.execute(select(Message.window_id, Message.id).where(
+        Message.id.in_(source_ids), Message.role == "user", Message.sender_subject_id == subject_id,
+        Message.recovery_record_only.is_(False), active_message(), ~forgotten,
+    ))).tuples().all())
+    return {by_key[key][0]: by_key[key][1] for key, ids in required.items() if ids <= available}
+
+
 async def _feedback(
     session: AsyncSession, window: Window, source: Message, subject_id: str,
 ) -> tuple[str, ...]:

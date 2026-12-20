@@ -40,7 +40,9 @@ def test_private_source_survives_storage_but_not_public_json(tmp_path):
             SelfCanonEntry.from_dict({**initial.to_dict(), "source_message_id": invalid})
 
 
-@pytest.mark.parametrize("fault", ["recall", "input", "attempt", "group", "forgotten", "hidden"])
+@pytest.mark.parametrize("fault", [
+    "recall", "input", "attempt", "group", "forgotten", "hidden", "crowded", "remove-input", "substitute",
+])
 async def test_next_request_rechecks_the_original_reply(logged_in, monkeypatch, fault):
     env = logged_in
     _answer(monkeypatch, ANSWER)
@@ -63,11 +65,34 @@ async def test_next_request_rechecks_the_original_reply(logged_in, monkeypatch, 
 
     current = await context()
     assert any(CANON in m.content for m in current.messages if m.role == "system")
+    if fault == "crowded":
+        from dataclasses import replace
+
+        store = SelfCanonStore(env.settings.data_dir / SELF_CANON_FILENAME)
+        valid, = store.list_active(env.settings.actor_id, subject_id=env.subject_id)
+        # Two pages of newer entries whose private sources have disappeared.
+        for index in range(16):
+            store.add_entry(replace(
+                valid, entry_id=f"invalid_{index}", statement=f"我喜欢失效饮料{index}",
+                source_message_id=f"gone_{index}", created_at=utcnow(),
+            ))
+        assert len(store.list_active(env.settings.actor_id, subject_id=env.subject_id)) == 8
+        current = await context()
+        prompt = "\n".join(m.content for m in current.messages if m.role == "system")
+        assert CANON in prompt and "失效饮料" not in prompt
+        assert not any(ref.startswith("message:gone_") for ref in current.context_sources)
     async with session_scope() as db:
-        if fault == "recall":
+        if fault in {"recall", "crowded"}:
             (await db.get_one(Message, reply.id)).recalled_at = utcnow()
         if fault == "input":
             (await db.get_one(Message, source.id)).retracted_at = utcnow()
+        if fault in {"remove-input", "substitute"}:
+            await db.delete(await db.get_one(Message, source.id))
+            if fault == "substitute":
+                db.add(Message(
+                    id="different-original", window_id=wid, role="user", sender_subject_id=env.subject_id,
+                    text=source.text, turn_id=turn.id, sequence=source.sequence,
+                ))
         if fault == "attempt":
             (await db.get_one(Turn, turn.id)).attempt += 1
         if fault == "group":
