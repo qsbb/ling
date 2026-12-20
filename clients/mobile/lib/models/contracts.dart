@@ -27,7 +27,8 @@ class AuthState {
     return AuthState(
       userId: user['id'] as String,
       username: user['username'] as String,
-      displayName: user['display_name'] as String? ?? user['username'] as String,
+      displayName:
+          user['display_name'] as String? ?? user['username'] as String,
       subjectId: user['subject_id'] as String,
       role: user['role'] as String? ?? 'member',
       configRevision: json['config_revision'] as int? ?? 0,
@@ -55,10 +56,16 @@ class ChatSession {
         sessionId: json['session_id'] as String,
         title: json['title'] as String? ?? '新的对话',
         messageCount: json['message_count'] as int? ?? 0,
-        updatedAt: DateTime.tryParse(json['updated_at'] as String? ?? '') ?? DateTime.now(),
+        updatedAt: DateTime.tryParse(json['updated_at'] as String? ?? '') ??
+            DateTime.now(),
         archived: json['archived'] as bool? ?? false,
       );
 }
+
+int? _attempt(Object? value) => value is int && value > 0 ? value : null;
+
+bool isTerminalState(String? state) =>
+    state == 'stopped' || state == 'completed' || state == 'failed';
 
 class ChatMessage {
   const ChatMessage({
@@ -71,6 +78,10 @@ class ChatMessage {
     required this.createdAt,
     this.modelLabel,
     this.errorCode,
+    this.attempt,
+    this.recalled = false,
+    this.handledAs,
+    this.handledReason,
   });
 
   final String messageId;
@@ -82,6 +93,10 @@ class ChatMessage {
   final DateTime createdAt;
   final String? modelLabel;
   final String? errorCode;
+  final int? attempt;
+  final bool recalled;
+  final String? handledAs;
+  final String? handledReason;
 
   bool get isActor => role == 'actor';
   bool get isFailed => state == 'failed';
@@ -92,9 +107,14 @@ class ChatMessage {
         turnId: json['turn_id'] as String?,
         role: json['role'] as String,
         text: json['text'] as String? ?? '',
-        state: json['state'] as String? ?? 'completed',
+        state: json['state'] as String? ?? 'unknown',
+        attempt: _attempt(json['attempt']),
+        recalled: json['recalled_at'] != null || json['retracted_at'] != null,
+        handledAs: json['handled_as'] as String?,
+        handledReason: json['handled_reason'] as String?,
         sequence: json['sequence'] as int? ?? 0,
-        createdAt: DateTime.tryParse(json['created_at'] as String? ?? '') ?? DateTime.now(),
+        createdAt: DateTime.tryParse(json['created_at'] as String? ?? '') ??
+            DateTime.now(),
         modelLabel: json['model_label'] as String?,
         errorCode: json['error_code'] as String?,
       );
@@ -112,7 +132,7 @@ class TurnView {
 
   final String turnId;
   final String state;
-  final int attempt;
+  final int? attempt;
   final bool retriable;
   final String? errorCode;
   final String? modelLabel;
@@ -120,7 +140,7 @@ class TurnView {
   factory TurnView.fromJson(Map<String, dynamic> json) => TurnView(
         turnId: json['turn_id'] as String,
         state: json['state'] as String,
-        attempt: json['attempt'] as int? ?? 1,
+        attempt: _attempt(json['attempt']),
         retriable: json['retriable'] as bool? ?? false,
         errorCode: json['error_code'] as String?,
         modelLabel: json['model_label'] as String?,
@@ -143,6 +163,29 @@ class MessagePage {
       );
 }
 
+class StopReceipt {
+  const StopReceipt(
+      {required this.turnId,
+      required this.state,
+      this.attempt,
+      this.wasRunning,
+      this.retriable});
+
+  final String turnId;
+  final String state;
+  final int? attempt;
+  final bool? wasRunning;
+  final bool? retriable;
+
+  factory StopReceipt.fromJson(Map<String, dynamic> json) => StopReceipt(
+        turnId: json['turn_id'] as String,
+        state: json['state'] as String? ?? 'unknown',
+        attempt: _attempt(json['attempt']),
+        wasRunning: json['was_running'] as bool?,
+        retriable: json['retriable'] as bool?,
+      );
+}
+
 class ChatEvent {
   const ChatEvent({required this.name, required this.data});
 
@@ -160,6 +203,29 @@ class ChatEvent {
     return null;
   }
 
-  bool get isFailure => name == 'turn.failed';
-  bool get isTerminal => name == 'turn.completed' || name == 'turn.stopped' || isFailure;
+  int? get attempt => _attempt(data['attempt']);
+  bool get superseded => data['superseded'] == true;
+  bool? get retriable {
+    final error = data['error'];
+    return data['retriable'] as bool? ??
+        (error is Map<String, dynamic> ? error['retriable'] as bool? : null);
+  }
+
+  String? get terminalState {
+    if (superseded) return null;
+    // 旧版重放的 turn.failed 也可能带 streaming / stopped。
+    final fallback = switch (name) {
+      'turn.completed' => 'completed',
+      'turn.stopped' => 'stopped',
+      'turn.failed' => 'failed',
+      'turn.finished' => null,
+      _ => null,
+    };
+    if (fallback == null && name != 'turn.finished') return null;
+    final state = data['state'] as String? ?? fallback;
+    return isTerminalState(state) ? state : null;
+  }
+
+  bool get isFailure => terminalState == 'failed';
+  bool get isTerminal => terminalState != null;
 }

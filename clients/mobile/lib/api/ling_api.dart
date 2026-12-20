@@ -85,7 +85,8 @@ class LingApi {
     if (response.statusCode != 200) {
       throw LingApiException.fromResponse(response);
     }
-    final data = jsonDecode(utf8.decode(response.bodyBytes)) as Map<String, dynamic>;
+    final data =
+        jsonDecode(utf8.decode(response.bodyBytes)) as Map<String, dynamic>;
     return (data['sessions'] as List<dynamic>)
         .map((e) => ChatSession.fromJson(e as Map<String, dynamic>))
         .toList();
@@ -118,66 +119,70 @@ class LingApi {
     );
   }
 
-  /// 发送并流式接收。事件名与 Web 完全一致。
-  Stream<ChatEvent> send(String sessionId, String text, {required String clientTurnId}) async* {
+  Stream<ChatEvent> send(String sessionId, String text,
+      {required String clientTurnId}) {
     final request = http.Request(
-      'POST',
-      Uri.parse('$baseUrl/v1/sessions/$sessionId/turns'),
-    );
+        'POST', Uri.parse('$baseUrl/v1/sessions/$sessionId/turns'));
     request.headers.addAll(_headers);
     request.body = jsonEncode({'client_turn_id': clientTurnId, 'text': text});
-    final response = await _client.send(request);
-    if (response.statusCode != 200) {
-      throw LingApiException(
-        code: 'provider_error',
-        message: '发送失败 HTTP ${response.statusCode}',
-        retriable: true,
-      );
-    }
-    yield* _parseSse(response.stream);
+    return _events(request);
   }
 
-  Stream<ChatEvent> retry(String turnId) async* {
-    final request = http.Request(
-      'POST',
-      Uri.parse('$baseUrl/v1/turns/$turnId/retry'),
-    );
-    request.headers.addAll(_headers);
-    final response = await _client.send(request);
+  Uri _turnUri(String turnId, String action, int? attempt, {int? since}) {
+    final query = {
+      if (attempt != null) 'attempt': '$attempt',
+      if (since != null) 'since': '$since',
+    };
+    final uri =
+        Uri.parse('$baseUrl/v1/turns/${Uri.encodeComponent(turnId)}/$action');
+    return query.isEmpty ? uri : uri.replace(queryParameters: query);
+  }
+
+  Stream<ChatEvent> retry(String turnId, {int? attempt}) =>
+      _events(http.Request('POST', _turnUri(turnId, 'retry', attempt)));
+
+  Stream<ChatEvent> resume(String turnId, {int? attempt, int since = 0}) =>
+      _events(http.Request(
+          'GET', _turnUri(turnId, 'resume', attempt, since: since)));
+
+  Future<StopReceipt> stop(String turnId, {int? attempt}) async {
+    final response = await _client
+        .post(_turnUri(turnId, 'stop', attempt), headers: _headers)
+        .timeout(const Duration(seconds: 30));
     if (response.statusCode != 200) {
-      // `_client.send` 给的是 StreamedResponse，而 `fromResponse` 只收 Response：
-      // 错误分支必须先把 body 读出来，才能取到服务端的错误契约（code/message）。
+      throw LingApiException.fromResponse(response);
+    }
+    return StopReceipt.fromJson(
+        jsonDecode(utf8.decode(response.bodyBytes)) as Map<String, dynamic>);
+  }
+
+  Stream<ChatEvent> _events(http.Request request) async* {
+    request.headers.addAll({..._headers, 'Accept': 'text/event-stream'});
+    final response =
+        await _client.send(request).timeout(const Duration(seconds: 30));
+    if (response.statusCode != 200) {
       throw LingApiException.fromResponse(await _readErrorResponse(response));
     }
-    yield* _parseSse(response.stream);
-  }
-
-  Future<void> stop(String turnId) async {
-    await _client.post(
-      Uri.parse('$baseUrl/v1/turns/$turnId/stop'),
-      headers: _headers,
-    );
-  }
-
-  Stream<ChatEvent> _parseSse(Stream<List<int>> bytes) async* {
-    var buffer = '';
-    String eventName = '';
-    await for (final chunk in bytes.transform(utf8.decoder)) {
-      buffer += chunk;
-      while (buffer.contains('\n\n')) {
-        final index = buffer.indexOf('\n\n');
-        final raw = buffer.substring(0, index);
-        buffer = buffer.substring(index + 2);
-        for (final line in raw.split('\n')) {
-          if (line.startsWith('event: ')) {
-            eventName = line.substring(7).trim();
-          } else if (line.startsWith('data: ')) {
-            yield ChatEvent(
-              name: eventName,
-              data: jsonDecode(line.substring(6)) as Map<String, dynamic>,
-            );
-          }
+    // 按行解析，兼容 UTF-8 跨块、CRLF、心跳和多行 data。
+    final lines = response.stream
+        .timeout(const Duration(seconds: 45))
+        .transform(utf8.decoder)
+        .transform(const LineSplitter());
+    var name = '';
+    final data = <String>[];
+    await for (final line in lines) {
+      if (line.isEmpty) {
+        if (name.isNotEmpty && data.isNotEmpty) {
+          yield ChatEvent(
+              name: name,
+              data: jsonDecode(data.join('\n')) as Map<String, dynamic>);
         }
+        data.clear();
+        name = '';
+      } else if (line.startsWith('event:')) {
+        name = line.substring(6).trim();
+      } else if (line.startsWith('data:')) {
+        data.add(line.substring(5).trimLeft());
       }
     }
   }
@@ -215,18 +220,30 @@ Future<http.Response> _readErrorResponse(
 }
 
 class LingApiException implements Exception {
-  LingApiException({required this.code, required this.message, required this.retriable});
+  LingApiException(
+      {required this.code,
+      required this.message,
+      required this.retriable,
+      this.statusCode});
 
   final String code;
   final String message;
   final bool retriable;
+  final int? statusCode;
+  bool get rejected =>
+      statusCode != null &&
+      statusCode! >= 400 &&
+      statusCode! < 500 &&
+      statusCode != 408;
 
   factory LingApiException.fromResponse(http.Response response) {
     try {
-      final body = jsonDecode(utf8.decode(response.bodyBytes)) as Map<String, dynamic>;
+      final body =
+          jsonDecode(utf8.decode(response.bodyBytes)) as Map<String, dynamic>;
       final error = body['error'] as Map<String, dynamic>?;
       if (error != null) {
         return LingApiException(
+          statusCode: response.statusCode,
           code: error['code'] as String? ?? 'internal',
           message: error['message'] as String? ?? '请求失败',
           retriable: error['retriable'] as bool? ?? false,
@@ -236,6 +253,7 @@ class LingApiException implements Exception {
       // 响应不是契约形状，落到下面的兜底
     }
     return LingApiException(
+      statusCode: response.statusCode,
       code: 'internal',
       message: '请求失败 HTTP ${response.statusCode}',
       retriable: response.statusCode >= 500,
