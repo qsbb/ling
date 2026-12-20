@@ -103,16 +103,54 @@ data: {"turn_id":"turn_...","error":{"code":"provider_timeout","message":"...","
 失败时**已产出的文本仍保留**（`message.state = "failed"`，`text` 为已交付部分），
 前端不得把它当作完整回复。`turn.stopped` 同形状，`state = "stopped"`。
 
-`POST /v1/turns/{turn_id}/stop` → `{turn_id, state, was_running}`。停止后服务端不再写入
-新增量，已写入部分保留。
+### 按尝试读回
 
-停止是**条件迁移**：只有 `pending`/`streaming` 会迁到 `stopping`。如果协调器已经提交
-`stopped`/`failed`/`completed`，停止请求不会覆盖终态（否则该轮会永久不可重试）。
-悬空的 `stopping`（进程重启遗留）会被修正为 `stopped`。
+`GET /v1/turns/{turn_id}/resume?attempt=2&since=0` 返回一次 `text/event-stream` 回放。
+省略 `attempt` 则读取当前尝试。首次读回从 0 开始，后续使用同一尝试已接收的
+最大 `sequence`。每帧的 `data` 是 JSON，包含 `turn_id` 和正整数 `attempt`。
+旧版可省略尝试号，客户端保留未知值。不同轮次、不同尝试的帧不能互相补全。
 
-`POST /v1/turns/{turn_id}/retry` → 与发送相同的 SSE。只允许重试 `failed`/`stopped` 的轮次，
-且必须仍属于调用者窗口；成功轮次重试返回 409。若协调器仍在收尾，服务端会有界等待
-（最多约 3 秒）后继续，而不是立即拒绝。
+| 事件 | 其他字段 | 含义 |
+| --- | --- | --- |
+| `turn.resumed` | `from`、`complete`、`state`、`retriable` | 读回时的状态。仅当 `complete=true` 且 `from=0` 时从头重建文本 |
+| `delta` | `sequence`、`text` | 按序号去重追加 |
+| `turn.snapshot` | `text`、`reason` | 片段已清理时用快照替换已有文本。无可用快照时保留进度 |
+| `turn.deferred` | 记录中的延后计划，可含 `applied_seconds`、`requested_seconds`、`clamped` 和 `due_at` | 本轮选择延后，后续投递须另行确认 |
+| `turn.finished` | `state`、`retriable`，可含 `decision` 和 `recall_result` | 本次尝试的终态为 `completed`、`failed` 或 `stopped` |
+
+`complete` 只说明片段是否连续。未收齐终帧时保留进度，继续核对原尝试。
+已保存的旧尝试可以读回，但不能直接重试。找不到该次尝试或无法核实时返回 409。
+空正文不能证明角色选择沉默，需核对决定或消息记录。
+
+### 停止与重试
+
+`POST /v1/turns/{turn_id}/stop?attempt=2` 的响应示例如下。
+
+```json
+{"turn_id":"t","attempt":2,"state":"stopping","was_running":false}
+```
+
+`was_running` 只表示本进程是否通知到了运行中的任务。收到 `stopping` 时继续等待
+终帧或读回。停止和提交可能同时发生，已确定的 `completed`、`failed`、`stopped`
+会原样返回。重复停止时，没有运行中任务的 `stopping` 可以转为 `stopped`。
+省略尝试号时目标为当前尝试。明确指定过期尝试会返回 409，不停止新尝试。
+
+未登录返回 401，轮次不存在或不属于当前用户返回 404。请求被拒绝、断线、返回字段
+缺失或状态无法识别时，不能仅凭停止请求宣布已停。核对完成后从消息接口读取已保存的回复。
+
+`POST /v1/turns/{turn_id}/retry?attempt=2` 返回与发送相同的 SSE。只有当前尝试
+`failed` 或 `stopped` 且允许重试时才可重试。成功轮次重试返回 409。
+若协调器仍在收尾，服务端会有界等待（最多约 3 秒）后继续。
+
+### 近期分段回执
+
+所有者和管理员可通过 `GET /v1/logs/inbound` 核对近期入站消息。
+`items[].current` 和 `items[].history[]` 使用相同的阶段结构，历史不含当前阶段。
+当两项均有记录时，`parts_sent` 是渠道已确认的段数，`parts_total` 是正整数总段数。
+例如 `1 / 2` 时，`send_failed` 表示已知发送失败，`delivery_unknown` 表示其余结果尚未确认。
+`0 / 2` 表示尚无已确认的段。缺项、越界或相互矛盾时，不补零或推断全部成功。
+整条回复有独立确认时可以只返回 `delivered` 而没有分段计数。渠道确认不能证明已读。
+普通成员访问返回 403。按 OneBot 实例核对连接仅限所有者。
 
 ## 3A. 撤回她自己的发言
 
