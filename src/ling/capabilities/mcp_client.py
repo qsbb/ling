@@ -49,6 +49,23 @@ class McpCatalogueError(McpClientError):
         super().__init__(f"MCP 工具目录不完整，{reason}")
 
 
+def matches_input_schema(expected: dict[str, Any] | None, actual: dict[str, Any]) -> bool:
+    """Compare the original JSON declarations, before restricting outbound arguments.
+
+    Missing previews are filled from the current listing. Legacy unbound grants
+    still need the live argument check. An explicit empty object is a binding.
+    """
+    if expected is None:
+        return True
+    # Mapping equality conflates JSON booleans and numbers, including in nested lists.
+    try:
+        return json.dumps(expected, sort_keys=True, allow_nan=False) == json.dumps(
+            actual, sort_keys=True, allow_nan=False,
+        )
+    except (ValueError, TypeError, RecursionError):
+        return False
+
+
 def validate_mcp_endpoint(url: str) -> str:
     """校验 MCP 服务端点 URL。
 

@@ -127,7 +127,7 @@ async def install(e, peer, kind):
                         "description": "站牌资料",
                         "enabled": True,
                         "requires_confirmation": True,
-                        "input_schema": SCHEMA,
+                        "input_schema": peer.schema,
                     }
                 ],
             },
@@ -373,3 +373,24 @@ async def test_awaiting_approval_expires_and_stale_confirmation_does_not_run(log
     await calls.dispatch(e.settings, clock=lambda: utcnow() + timedelta(hours=1))
     assert (await get(e, wid))["state"] == "ready"
     assert not peer.methods
+
+
+@pytest.mark.parametrize("change", ["closed", "order", "boolean"])
+async def test_approved_work_rechecks_the_original_schema(logged_in, peer, change):
+    peer.schema = {**SCHEMA, "examples": [{"keyword": "海棠路站", "extra": [0]}]}
+    wid, _, _, args, aid = await propose(logged_in, peer, "mcp")
+    await command(logged_in, wid, "approve_tool", target=aid)
+    peer.schema = {
+        "order": dict(reversed(peer.schema.items())),
+        "closed": {**peer.schema, "additionalProperties": False},
+        "boolean": {**peer.schema, "examples": [{"keyword": "海棠路站", "extra": [False]}]},
+    }[change]
+    assert await calls.dispatch(logged_in.settings)
+    item = await get(logged_in, wid)
+    attempt, = [a for a in item["attempts"] if a["id"] == aid]
+    sent = change == "order"
+    assert peer.methods == ["initialize", "notifications/initialized", "tools/list"] + (
+        ["tools/call"] if sent else []
+    )
+    assert peer.accepted == ([{"name": "station", "arguments": args}] if sent else [])
+    assert attempt["state"] == ("succeeded" if sent else "denied")

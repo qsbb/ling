@@ -29,6 +29,8 @@ async def _setup(env, endpoint, monkeypatch, case):
     registration_events = []
     registering = True
     schema = dict(SCHEMA)
+    if case == "boolean":
+        schema["examples"] = [{"keyword": "显示器", "extra": [1]}]
     params: dict = {"keyword": "previous-private-message" if case == "history" else "显示器"}
     if case in ("dynamic", "private_key"):
         schema["properties"] = {
@@ -91,7 +93,7 @@ async def _setup(env, endpoint, monkeypatch, case):
     env.app.state.mcp_client = offline()
     tool = {"name": "lookup.docs", "enabled": case != "disabled", "description": "查看指定资料",
             "requires_confirmation": case.startswith("review")}
-    if case != "old_console":
+    if case not in ("old_console", "closed_implicit"):
         tool["input_schema"] = schema
     registered = await env.client.post("/v1/mcp/servers", json={
         "name": "test MCP", "endpoint": "https://mcp.example.test/tools", "auth_header_name": "X-Test",
@@ -104,6 +106,12 @@ async def _setup(env, endpoint, monkeypatch, case):
     assert server["tools"][0]["input_schema"] == schema
     if case == "changed":
         schema["required"] = []
+    elif case in ("closed", "closed_implicit", "review_changed"):
+        schema["additionalProperties"] = False
+    elif case == "boolean":
+        schema["examples"] = [{"keyword": "显示器", "extra": [True]}]
+    elif case == "order":
+        schema = dict(reversed(schema.items()))
     if case == "sealed":
         assert (await env.client.put("/v1/isolation", json={"mode": "sealed"})).is_success
     endpoint.script = [({"content": "好的。"}, "stop")]
@@ -152,7 +160,7 @@ async def test_native_mcp_receipt(logged_in, endpoint, monkeypatch, case):
 
 @pytest.mark.parametrize("case", [
     "review", "review_cancel", "review_revoked", "review_stop", "review_paused",
-    "review_handshake", "review_timeout",
+    "review_handshake", "review_timeout", "review_changed",
 ])
 async def test_reviewed_action_has_one_claim(logged_in, endpoint, monkeypatch, case, caplog):
     env = logged_in
@@ -185,12 +193,13 @@ async def test_reviewed_action_has_one_claim(logged_in, endpoint, monkeypatch, c
     if case == "review_cancel":
         assert (await env.client.post(path + "/cancel", json=body)).is_success
     results = await asyncio.gather(*(env.client.post(path + "/confirm", json=body) for _ in range(2)))
-    confirmed = case in ("review", "review_timeout", "review_handshake")
+    confirmed = case in ("review", "review_timeout", "review_handshake", "review_changed")
     assert sorted(r.status_code for r in results) == ([200, 409] if confirmed else [409, 409])
     assert events.count("tools/call") == int(case in ("review", "review_timeout"))
     entry = (await env.client.get(BASE)).json()["events"][0]
     expected = {"review": "succeeded", "review_cancel": "cancelled",
-                "review_handshake": "failed", "review_timeout": "unknown"}.get(case, "expired")
+                "review_handshake": "failed", "review_timeout": "unknown",
+                "review_changed": "denied"}.get(case, "expired")
     assert entry["steps"] == [{"tool": "mcp", "status": expected}]
     assert not entry["review"]
     records = [r for r in caplog.records if getattr(r, "diagnostic", {}).get("action") == "mcp"
@@ -213,6 +222,8 @@ async def test_reviewed_action_has_one_claim(logged_in, endpoint, monkeypatch, c
 @pytest.mark.parametrize(("case", "outcome", "listing_pages"), [
     ("later", "succeeded", 2), ("truncated", "failed", 2), ("unsupported", "failed", 0),
     ("missing", "denied", 1), ("revoked_late", "denied", 2),
+    ("closed", "denied", 1), ("closed_implicit", "denied", 1),
+    ("boolean", "denied", 1), ("order", "succeeded", 1),
 ])
 async def test_dispatch_depends_on_current_complete_catalogue(
     logged_in, endpoint, monkeypatch, case, outcome, listing_pages,
@@ -221,7 +232,7 @@ async def test_dispatch_depends_on_current_complete_catalogue(
     expected = ["initialize"]
     if listing_pages:
         expected += ["notifications/initialized"] + ["tools/list"] * listing_pages
-    if case == "later":
+    if case in ("later", "order"):
         expected.append("tools/call")
     assert events == expected
     if case == "revoked_late":

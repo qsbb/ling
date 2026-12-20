@@ -17,6 +17,7 @@ from ling.capabilities.mcp_client import (
     McpProbeResult,
     McpServerStore,
     McpToolGrant,
+    matches_input_schema,
 )
 from ling.contracts.v1 import ErrorCode
 
@@ -116,7 +117,7 @@ def _check_schemas(
     # A missing tool is evidence of a change only after a complete listing.
     schemas = {tool.name: tool.input_schema for tool in listing.tools}
     for name, schema in expected.items():
-        if name not in schemas or (schema is not None and schemas[name] != schema):
+        if name not in schemas or not matches_input_schema(schema, schemas[name]):
             raise LingError(ErrorCode.invalid_request, "工具目录已变化，请重新探测", status_code=422)
     return schemas
 

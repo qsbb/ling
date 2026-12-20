@@ -23,6 +23,7 @@ HANDSHAKE = ["initialize", "notifications/initialized"]
 class Catalogue:
     def __init__(self):
         self.mode = "last"
+        self.single_schema = SCHEMA
         self.methods = []
         self.ids = set()
         self.cursors = []
@@ -55,7 +56,7 @@ class Catalogue:
             cursor = body["params"].get("cursor")
             self.cursors.append(cursor)
             if mode == "single":
-                result = {"tools": [OTHER, TARGET]}
+                result = {"tools": [OTHER, {**TARGET, "inputSchema": self.single_schema}]}
             elif mode == "missing":
                 result = {"tools": [OTHER]}
             elif cursor is None:
@@ -243,3 +244,32 @@ async def test_revocation_during_grant_probe_is_not_overwritten(logged_in, catal
     assert response.status_code == 409
     assert (await client.get("/v1/mcp/servers")).json()["servers"] == revisions
     assert len(revisions) == 1 and not revisions[0]["enabled"] and not revisions[0]["tools"][0]["enabled"]
+
+
+@pytest.mark.parametrize(("change", "accepted"), [
+    ("order", True), ("closed", False), ("boolean", False),
+])
+async def test_registration_and_new_permission_bind_the_raw_schema(logged_in, catalogue, change, accepted):
+    client = logged_in.client
+    catalogue.mode = "single"
+    original = {**SCHEMA, "examples": [{"name": "河", "optional": [0]}]}
+    catalogue.single_schema = original
+    saved = await register(client, [{**TOOLS[0], "enabled": False}])
+    assert saved.is_success and saved.json()["tools"][0]["input_schema"] == original
+    path = "/v1/mcp/servers/" + saved.json()["id"]
+    catalogue.single_schema = {
+        "order": dict(reversed(original.items())),
+        "closed": {**original, "additionalProperties": False},
+        "boolean": {**original, "examples": [{"name": "河", "optional": [False]}]},
+    }[change]
+    explicit = await register(client, [{**TOOLS[0], "input_schema": original}])
+    enable = await client.patch(path, json={"tools": [{"name": TARGET["name"], "enabled": True}]})
+    for response in (explicit, enable):
+        assert response.status_code == (200 if accepted else 422), response.text
+        if not accepted:
+            assert "目录已变化" in response.text
+    servers = (await client.get("/v1/mcp/servers")).json()["servers"]
+    assert len(servers) == 1 + int(accepted)
+    stored, = [s for s in servers if s["id"] == saved.json()["id"]]
+    assert stored["tools"][0]["enabled"] is accepted
+    assert stored["tools"][0]["input_schema"]["examples"][0]["optional"][0] is not False

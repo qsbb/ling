@@ -582,3 +582,33 @@ async def test_explicit_absence_of_tool_capability_stops_discovery():
     with pytest.raises(McpClientError, match="工具能力"):
         await client.open_session("https://mcp.example.test/rpc")
     assert methods == ["initialize"]
+
+
+def test_legacy_unbound_grant_uses_a_live_restricted_schema_for_chat_only(tmp_path):
+    from ling.capabilities.mcp_client import MCP_SERVERS_FILENAME, McpProbeResult
+    from ling.kernel import mcp_tools
+    from ling.kernel.work import remote_tools
+
+    store = McpServerStore(tmp_path / MCP_SERVERS_FILENAME)
+    stored = store.register_server(
+        name="demo", endpoint="https://library.example.test/",
+        tools=[McpToolGrant(name="lookup", enabled=True)],
+    )
+    grant, = stored.tools
+    assert grant.input_schema is None
+    listing = McpProbeResult(server_name="demo", server_version="1", tools=[
+        McpToolSpec(name="lookup", input_schema={
+            "type": "object", "properties": {"book": {"type": "string"}},
+            "additionalProperties": True,
+        }),
+    ])
+    (_, _, projected, _), = mcp_tools.catalogue(store)
+    assert projected == {"type": "object"}
+    allowed = mcp_tools.validate_session(listing, grant, {"book": "茶经"})
+    assert allowed["additionalProperties"] is False
+    assert listing.tools[0].input_schema["additionalProperties"] is True
+    with pytest.raises(mcp_tools.Unavailable):
+        mcp_tools.validate_session(listing, grant, {"book": "茶经", "extra": "越界"})
+    with pytest.raises(mcp_tools.Unavailable):
+        mcp_tools.validate_session(listing, grant.model_copy(update={"input_schema": {}}), {"book": "茶经"})
+    assert not list(remote_tools.configured(SimpleNamespace(data_dir=tmp_path), ["mcp"], {"channel": "web"}))

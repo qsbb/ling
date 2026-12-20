@@ -21,6 +21,7 @@ from ling.capabilities.mcp_client import (
     McpServerStore,
     McpToolGrant,
     check_tool_execution_policy,
+    matches_input_schema,
 )
 from ling.capabilities.tools import ToolHandler, ToolRisk, ToolSpec
 from ling.config import Settings
@@ -160,11 +161,9 @@ def catalogue(store: McpServerStore):
 def validate_session(listing, grant: McpToolGrant, args: dict):
     """Use the same live schema check for immediate and durable calls."""
     actual = [t for t in listing.tools if t.name == grant.name]
-    if len(actual) != 1:
+    if len(actual) != 1 or not matches_input_schema(grant.input_schema, actual[0].input_schema):
         raise Unavailable()
     schema = _schema(actual[0].input_schema)
-    if grant.input_schema is not None and schema != _schema(grant.input_schema):
-        raise Unavailable()
     if not Draft202012Validator(schema).is_valid(args):
         raise Unavailable()
     return schema

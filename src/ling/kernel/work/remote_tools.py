@@ -200,7 +200,10 @@ async def execute(settings, call, offer, mark):
                 listing, session = await client.open_session(
                     server.endpoint, headers=headers, timeout=5
                 )
-                mcp_tools.validate_session(listing, grant, p["args"])
+                try:
+                    mcp_tools.validate_session(listing, grant, p["args"])
+                except mcp_tools.Unavailable:
+                    return "denied", None
                 _, current, live_headers = mcp_tools.current_grant(settings, offer.server)
                 if (
                     live_headers != headers
