@@ -4,19 +4,38 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from dataclasses import dataclass, field
 
 from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from ling.contracts.v1 import ErrorCode, TurnState
+from ling.contracts.v1 import ErrorCode, Origin, TurnState
 from ling.domains.conversation.service import ConversationService, ReplyReceiptTarget
 from ling.infra import db
-from ling.infra.models import ActorEvent, Message, Turn
+from ling.infra.models import ActorEvent, Message, Subject, Turn, Window, utcnow
+from ling.infra.security import new_id
 
 logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class StagedReply:
+    """Worker-local output, not a conversation message or a resumable SSE event."""
+
+    text: str = field(repr=False)
+    attempt: int
+    model_label: str | None
+    origin: Origin
+    context_sources: tuple[str, ...]
+    chose_voice: bool
+    # Every delivery part can name its eventual local message before it
+    # exists. Only a successful receipt promotes the confirmed part.
+    message_id: str = field(default_factory=lambda: new_id("msg"), init=False)
+
+
+type _Recheck = Callable[[AsyncSession, TurnStreamEvent], Awaitable[TurnStreamEvent | None]]
 
 
 @dataclass
@@ -24,7 +43,126 @@ class TurnStreamEvent:
     """SSE 事件的服务端表示。"""
 
     event: str
-    data: dict[str, object] = field(default_factory=dict)
+    data: dict[str, object] = field(default_factory=dict, repr=False)
+    # Process-local capability. Never place this or the draft in checking.data.
+    _recheck: _Recheck | None = field(default=None, init=False, repr=False, compare=False)
+
+
+@dataclass(frozen=True)
+class _PrivateScope:
+    actor_id: str
+    subject_id: str
+    generation: int
+    audience: tuple[object, ...]
+    sources: frozenset[str]
+
+
+def _audience(window: Window) -> tuple[object, ...]:
+    return (
+        window.channel, window.visibility, window.subject_id, window.origin_status,
+        window.origin_instance_id, window.connector_window_ref, window.platform_identity,
+    )
+
+
+async def recheck_private_result(item: TurnStreamEvent) -> TurnStreamEvent | None:
+    """Consume a local candidate once. Delivery still requires fresh authorization and receipts."""
+    if not isinstance(item, TurnStreamEvent) or item.event != "turn.checking" or item._recheck is None:
+        return None
+    # Take before awaiting so two consumers cannot both obtain a draft.
+    check, item._recheck = item._recheck, None
+    try:
+        async with asyncio.timeout(5), db.independent_session_scope() as session:
+            return await check(session, item)
+    except Exception:
+        return None
+
+
+def _local_check(
+    scope: _PrivateScope, target: ReplyReceiptTarget, event_id: str, candidate: TurnStreamEvent,
+) -> _Recheck:
+    # A local closure cannot be pickled into a job. Copies of the item share
+    # the same claim and cannot release the candidate twice.
+    claimed = False
+
+    async def check(session: AsyncSession, item: TurnStreamEvent) -> TurnStreamEvent | None:
+        nonlocal claimed
+        if claimed:
+            return None
+        claimed = True
+        return await _verify_private(scope, target, event_id, candidate, session, item)
+
+    return check
+
+
+async def _verify_private(
+    scope: _PrivateScope, target: ReplyReceiptTarget, event_id: str, candidate: TurnStreamEvent,
+    session: AsyncSession, item: TurnStreamEvent,
+) -> TurnStreamEvent | None:
+    if (item.data.get("turn_id") != target.turn_id or type(item.data.get("attempt")) is not int
+            or item.data.get("attempt") != target.attempt
+            or candidate.event != "turn.completed" or candidate.data.get("state") != "completed"
+            or candidate.data.get("turn_id") != target.turn_id or candidate.data.get("suppressed_reason")):
+        return None
+    current = await session.scalar(select(Turn).where(
+        Turn.id == target.turn_id, Turn.window_id == target.window_id,
+        Turn.attempt == target.attempt, Turn.state == TurnState.completed.value,
+    ).with_for_update())
+    if current is None:
+        return None
+    event = await session.get(ActorEvent, event_id)
+    if (event is None or event.actor_id != scope.actor_id or event.subject_id != scope.subject_id
+            or event.window_id != target.window_id or event.causation_id != target.turn_id
+            or event.type != candidate.event or (event.valid_until and event.valid_until <= utcnow())):
+        return None
+    facts = event.payload
+    draft = candidate.data.get("staged_reply")
+    message = candidate.data.get("message")
+    if (facts.get("window_id") != target.window_id or facts.get("turn_id") != target.turn_id
+            or type(facts.get("attempt")) is not int or facts["attempt"] != target.attempt
+            or facts.get("suppressed") is not False or facts.get("staged") is not (draft is not None)
+            or "message_id" not in facts or (draft is None) == (message is None)):
+        return None
+
+    window = await session.get(Window, target.window_id)
+    if (window is None or window.actor_id != scope.actor_id or window.archived
+            or not window.channel or window.channel == "web" or _audience(window) != scope.audience):
+        return None
+    generation = await session.scalar(select(Subject.forget_generation).where(Subject.id == scope.subject_id))
+    if generation != scope.generation:
+        return None
+    if scope.sources:
+        available = await session.scalars(select(Message.id).where(
+            Message.window_id == target.window_id, Message.role == "user", Message.id.in_(scope.sources),
+            Message.retracted_at.is_(None), Message.recalled_at.is_(None), Message.memory_hidden_at.is_(None),
+        ))
+        if frozenset(available) != scope.sources:
+            return None
+
+    replies = (await session.scalars(select(Message).where(
+        Message.turn_id == target.turn_id, Message.window_id == target.window_id,
+        Message.role == "actor", Message.attempt == target.attempt,
+    ).limit(2))).all()
+    if draft is not None:
+        # A promoted draft now belongs to the receipt path. Never send it again.
+        if (not isinstance(draft, StagedReply) or draft.attempt != target.attempt
+                or replies or facts["message_id"] is not None):
+            return None
+    else:
+        if len(replies) != 1 or not isinstance(message, dict):
+            return None
+        reply = replies[0]
+        if (reply.id != facts["message_id"] or message.get("message_id") != reply.id
+                or reply.state != "completed" or reply.retracted_at or reply.recalled_at
+                or reply.memory_hidden_at or reply.delivery_confirmed_at or reply.recall_attempted_at
+                or reply.speech_delivery_state == "delivered" or reply.output_modality != message.get("output_modality")
+                or (reply.output_modality != "voice" and message.get("text") != reply.text)
+                or (reply.output_modality == "voice" and (
+                    reply.speech_state != "ready" or not reply.audio_asset_id
+                    or message.get("audio_asset_id") != reply.audio_asset_id
+                ))):
+            return None
+    candidate.data["attempt"] = target.attempt
+    return candidate
 
 
 @dataclass
@@ -36,6 +174,21 @@ class TurnSettlement:
     result: TurnStreamEvent | None = None
     deferred: TurnStreamEvent | None = None
     event_id: str | None = None
+    _private: _PrivateScope | None = field(default=None, init=False, repr=False)
+
+    async def remember_private_scope(
+        self, session: AsyncSession, window: Window, *, actor_id: str,
+        subject_id: str, generation: int | None, poll_target: str | None,
+    ) -> None:
+        if not window.channel or window.channel == "web" or generation is None:
+            return
+        sources = await session.scalars(select(Message.id).where(
+            Message.turn_id == self.target.turn_id, Message.window_id == window.id, Message.role == "user",
+        ))
+        ids = frozenset(sources)
+        if poll_target:
+            ids = ids.union((poll_target,))
+        self._private = _PrivateScope(actor_id, subject_id, generation, _audience(window), ids)
 
     @asynccontextmanager
     async def transaction(
@@ -65,6 +218,10 @@ class TurnSettlement:
             result = TurnStreamEvent("turn.checking", {
                 "retriable": False, "reason": "正在核对回复是否已保存，请勿重复发送",
             })
+            if (self._private and self.event_id and self.result
+                    and self.result.event == "turn.completed"
+                    and (self.result.data.get("staged_reply") or self.result.data.get("message"))):
+                result._recheck = _local_check(self._private, self.target, self.event_id, self.result)
         self._publish(result)
 
     async def _resolve(self, session: AsyncSession, *, stopped: bool, text: str, changed: bool) -> TurnStreamEvent:

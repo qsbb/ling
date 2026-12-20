@@ -161,7 +161,7 @@ from ling.kernel.self_recall import choose_recall, execute_recall, rejected
 from ling.kernel.stream_log import StreamLog
 from ling.kernel.tool_scope import external_allowed
 from ling.kernel.tool_view import EMERGENCY_STOP_FILENAME, EmergencyStopRegistry, compile_tool_view
-from ling.kernel.turn_settlement import TurnSettlement, TurnStreamEvent
+from ling.kernel.turn_settlement import StagedReply, TurnSettlement, TurnStreamEvent
 from ling.kernel.visibility import is_group_visibility
 from ling.logging_setup import emit_event
 from ling.models.call_evidence import track_calls
@@ -828,21 +828,6 @@ def _repair_model_messages(
         return list(messages)
 
 
-@dataclass(frozen=True)
-class StagedReply:
-    """Worker-local output, not a conversation message or a resumable SSE event."""
-
-    text: str
-    attempt: int
-    model_label: str | None
-    origin: Origin
-    context_sources: tuple[str, ...]
-    chose_voice: bool
-    # Every delivery part can name its eventual local message before it
-    # exists. Only a successful receipt promotes the confirmed part.
-    message_id: str = field(default_factory=lambda: new_id("msg"), init=False)
-
-
 def _visible_prose(pending: str) -> tuple[str, str]:
     """Keep protocol examples in prose, but never stream private or context-only data."""
     from ling.domains.conversation.recall import stream_safe_recall, strip_recall_markers
@@ -958,7 +943,7 @@ class TurnCoordinator:
         self._deliver_gate = deliver_gate
         self._contact_continuation = contact_continuation
         self._private_ticket = private_ticket
-        if stage_reply_for_delivery and stream_log is not None:
+        if (stage_reply_for_delivery or stage_group_text) and stream_log is not None:
             raise ValueError("staged replies require a private, non-replayable queue")
         self._poll_target_message_id = poll_target_message_id
         self._stage_reply_for_delivery = stage_reply_for_delivery
@@ -1303,6 +1288,11 @@ class TurnCoordinator:
                 source_generation = await session.scalar(
                     select(Subject.forget_generation).where(Subject.id == subject_id)
                 )
+                if self._stream_log is None:
+                    await settlement.remember_private_scope(
+                        session, window, actor_id=self._actor_id, subject_id=subject_id,
+                        generation=source_generation, poll_target=self._poll_target_message_id,
+                    )
                 channel = window.channel or ""
                 from ling.domains.relationship.continuity import (
                     reply_boundaries,
@@ -4516,12 +4506,28 @@ class TurnCoordinator:
             actor_id=self._actor_id,
             persona_id=str(event_persona_id or ""),
         )
+        # 没有取得发言权就不能把正文交出去。
+        # 此前实现的缺陷：原先 delta 被压住了，但最终 turn.completed 仍带
+        # 完整 message —— 前端会把整段渲染出来，等于"排队"只挡了一半，
+        # 用户照样同时看到两个窗口的回复。
+        # 生成的内容仍落库（可审计、可重放），只是不对外交付。
+        suppressed = has_output and not floor_held
+        staged_reply = None
+        if stage_delivery and state is TurnState.completed and (delivered or actions) and not suppressed:
+            staged_reply = StagedReply(
+                text=delivered, attempt=attempt, model_label=target_label,
+                origin=Origin.tool_receipt if literal_reply else Origin.model_inference,
+                context_sources=tuple(context_sources), chose_voice=chose_voice,
+            )
         saved_event = await sequencer.commit_event(
             type=f"turn.{state.value}",
             payload={
                 "turn_id": turn_id,
                 "window_id": window_id,
                 "chars": len(delivered),
+                "suppressed": suppressed,
+                "staged": staged_reply is not None,
+                "message_id": actor_message.message_id if actor_message else None,
                 "model": target_label,
                 "error": code.value if code else None,
                 **interaction_output,
@@ -4578,12 +4584,6 @@ class TurnCoordinator:
             return
 
         event_name = "turn.stopped" if state is TurnState.stopped else "turn.completed"
-        # 没有取得发言权就不能把正文交出去。
-        # 此前实现的缺陷：原先 delta 被压住了，但最终 turn.completed 仍带
-        # 完整 message —— 前端会把整段渲染出来，等于"排队"只挡了一半，
-        # 用户照样同时看到两个窗口的回复。
-        # 生成的内容仍落库（可审计、可重放），只是不对外交付。
-        suppressed = has_output and not floor_held
         settlement.result = TurnStreamEvent(
             event=event_name,
             data={
@@ -4629,15 +4629,7 @@ class TurnCoordinator:
                     if suppressed
                     else None
                 ),
-                **({"staged_reply": StagedReply(
-                    text=delivered,
-                    attempt=attempt,
-                    model_label=target_label,
-                    origin=Origin.tool_receipt if literal_reply else Origin.model_inference,
-                    context_sources=tuple(context_sources),
-                    chose_voice=chose_voice,
-                )} if stage_delivery and state is TurnState.completed
-                    and (delivered or actions) and not suppressed else {}),
+                **({"staged_reply": staged_reply} if staged_reply else {}),
                 "message": (
                     None
                     if suppressed
