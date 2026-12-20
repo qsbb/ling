@@ -1231,9 +1231,14 @@ class TurnCoordinator:
                 await conversation.set_turn_state(turn_id, TurnState.streaming, target=settlement.target)
                 window = await conversation.get_window_for_turn(window_id, subject_id=subject_id)
                 incoming = []
-                if window.channel == "web" and not (quoted_external_content or focus_only):
+                # Use persisted inputs only, never the combined ticket or a continuation instruction.
+                poll_source = self._poll_target_message_id
+                if not quoted_external_content and (not focus_only or poll_source):
+                    extra = self._private_ticket.message_ids if self._private_ticket else (
+                        (poll_source,) if poll_source else ()
+                    )
                     settlement.source_ids = await input_ids(
-                        session, window_id=window_id, turn_id=turn_id, subject_id=subject_id,
+                        session, window_id=window_id, turn_id=turn_id, subject_id=subject_id, extra=extra,
                     )
                     for source_id in settlement.source_ids:
                         incoming.append(await queue_incoming(
@@ -1416,7 +1421,7 @@ class TurnCoordinator:
                     is_group=is_group_window,
                     # 请求路径已把本轮用户消息落库，这里必须排除以免重复输入
                     current_turn_id=turn_id,
-                    defer_draft_use=window.channel == "web",
+                    defer_draft_use=True,
                     choose_in_reply=choose_in_reply,
                     # **当前这句**用本次称呼（群里 = 群名片优先）署名，而不是
                     # 库里那一列：`compile` 会优先用它，改名下一句就生效，
@@ -4450,80 +4455,16 @@ class TurnCoordinator:
                 text=user_text,
             )
             await conversation.session.flush()
-            if window_row.channel == "web":
-                from ling.kernel.living_hooks import heal_conflicts
+            from ling.kernel.living_hooks import heal_conflicts
 
-                try:
-                    async with conversation.session.begin_nested():
-                        await heal_conflicts(
-                            conversation.session, subject_id=subject_id, user_text=user_text,
-                            turn_id=turn_id, purge_open=await has_open_purge(conversation.session, subject_id=subject_id),
-                        )
-                except Exception as exc:
-                    logger.warning("跳过本轮记忆自愈 type=%s", type(exc).__name__)
-            else:
-                # 对话后自主代谢（情绪惯性 / 社交电量 / 静默自愈 / 线头提取与闭合 / 暗梗共鸣）。
-                # 完全 fail-safe 隔离：purge 状态判定失败按 fail-closed (True) 处理，绝不阻断主回复。
-                try:
-                    from ling.kernel.living_hooks import (
-                        is_mention_feedback,
-                        mentioned_memories,
-                        run_post_turn_metabolism,
+            try:
+                async with conversation.session.begin_nested():
+                    await heal_conflicts(
+                        conversation.session, subject_id=subject_id, user_text=user_text,
+                        turn_id=turn_id, purge_open=await has_open_purge(conversation.session, subject_id=subject_id),
                     )
-
-                    metabolism_settings = self._settings or get_settings()
-                    try:
-                        purge_open = await has_open_purge(
-                            conversation.session,
-                            subject_id=subject_id,
-                        )
-                    except Exception:  # noqa: BLE001 - 无法确认遗忘状态时 fail-closed
-                        purge_open = True
-                    previous_keys: tuple[str, ...] = ()
-                    if not purge_open and is_mention_feedback(user_text):
-                        try:
-                            async with conversation.session.begin_nested():
-                                previous = await conversation.session.scalar(
-                                    select(ActorEvent).where(
-                                        ActorEvent.actor_id == self._actor_id,
-                                        ActorEvent.window_id == window_id,
-                                        ActorEvent.type == "turn.completed",
-                                    ).order_by(ActorEvent.revision.desc()).limit(1)
-                                )
-                            if (
-                                previous is not None and previous.subject_id == subject_id
-                                and previous.causation_id and previous.causation_id != turn_id
-                            ):
-                                keys = previous.payload.get("recalled_keys")
-                                if isinstance(keys, list):
-                                    async with conversation.session.begin_nested():
-                                        previous_keys = await mentioned_memories(
-                                            conversation.session, subject_id=subject_id, window_id=window_id,
-                                            turn_id=previous.causation_id, feedback=user_text,
-                                            recalled=[key for key in keys if isinstance(key, str)],
-                                        )
-                        except Exception as exc:  # noqa: BLE001 - 留痕读取失败不影响其余代谢
-                            logger.debug("上一轮召回记录不可用 type=%s", type(exc).__name__)
-                    await run_post_turn_metabolism(
-                        allow_subjective_writes=allow_subjective_writes,
-                        session=conversation.session,
-                        data_dir=metabolism_settings.data_dir,
-                        actor_id=self._actor_id,
-                        subject_id=subject_id,
-                        user_text=user_text,
-                        reply_text=delivered,
-                        is_group=is_group_visibility(window_row.visibility),
-                        purge_open=purge_open,
-                        turn_id=turn_id,
-                        recalled_keys=previous_keys,
-                    )
-                except Exception as exc:  # noqa: BLE001 - 代谢失败绝不阻断主回复
-                    logger.debug(
-                        "对话后自主代谢失败 turn=%s subject=%s type=%s",
-                        turn_id,
-                        subject_id,
-                        type(exc).__name__,
-                    )
+            except Exception as exc:
+                logger.warning("跳过本轮记忆自愈 type=%s", type(exc).__name__)
 
         # 角色事件的 `persona_id` 必须是**本轮真正用的那一套**。协调器可能
         # 拿到 None（= 每轮现解析），所以这里退回"这一轮对话服务手上那个 id"
@@ -4578,14 +4519,16 @@ class TurnCoordinator:
         )
 
         settlement.event_id = saved_event.id
-        if (state is TurnState.completed and not suppressed and derive_input_facts
-                and not worldbook_private and settlement.source_ids):
+        if (not suppressed and not worldbook_private and settlement.source_ids
+                and (state is TurnState.completed or (state is TurnState.stopped and actor_message))):
             window_row = await conversation.get_window_for_turn(window_id, subject_id=subject_id)
             effect_id = await queue_result(
                 conversation.session, event_id=saved_event.id, window=window_row, subject_id=subject_id,
                 turn_id=turn_id, attempt=attempt, generation=source_generation, source_ids=settlement.source_ids,
-                message_id=actor_message.message_id if actor_message else None,
-                draft=settlement.draft, allow_self=allow_subjective_writes,
+                message_id=(actor_message.message_id if actor_message else
+                            staged_reply.message_id if staged_reply else None),
+                staged=staged_reply is not None,
+                draft=settlement.draft, allow_self=allow_subjective_writes and derive_input_facts,
             )
             if effect_id:
                 settlement.after_commit = partial(

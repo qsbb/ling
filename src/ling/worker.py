@@ -49,6 +49,14 @@ from ling.infra.db import dispose_engine, init_engine, session_scope
 from ling.infra.models import OutboxEvent, Turn, utcnow
 from ling.kernel import exchange_reflection, reflection
 from ling.kernel import relationship_review as review
+from ling.kernel.living_effects import (
+    flush_effects,
+    queue_confirmed,
+    queue_deferred,
+    queue_for_target,
+    queue_statement,
+)
+from ling.kernel.living_receipts import default_onebot_origin
 from ling.kernel.visibility import (
     GROUP_VISIBILITY,
     is_group_visibility,
@@ -620,6 +628,7 @@ async def handle_memory_extract(payload: dict) -> None:
         logger.warning("memory.extract 缺少必要字段，跳过")
         return
 
+    statement_id: str | None = None
     async with session_scope() as session:
         # 策略**现读**已发布修订：每个 outbox 事件一次事务，没有轮次快照可继承。
         # 不传的话写入的留期一律落回列默认 365，设置页的 max_retention_days
@@ -912,19 +921,12 @@ async def handle_memory_extract(payload: dict) -> None:
                         )
                 if valid and record_private_statement and observed.delivery_confirmed_at is not None:
                     from ling.domains.memory.purge import has_open_purge
-                    from ling.kernel.living_hooks import remember_self_statements
 
                     if (
                         await reflection.legacy_writes_allowed(session, turn_id, live, subject_id=subject_id)
                         and not await has_open_purge(session, subject_id=subject_id)
                     ):
-                        try:
-                            remember_self_statements(
-                                data_dir=get_settings().data_dir, actor_id=window.actor_id, subject_id=subject_id,
-                                reply_text=observed.text, is_group=False, now=observed.delivery_confirmed_at,
-                            )
-                        except Exception as exc:
-                            logger.warning("已送达的自述未保存 type=%s", type(exc).__name__)
+                        statement_id = await queue_statement(session, observed)
 
         if dossier and dossier_digest and source is not None and window is not None:
             await organizer.record(
@@ -1040,6 +1042,8 @@ async def handle_memory_extract(payload: dict) -> None:
                     session, memory_id=memory_id, subject_id=subject_id, slot=cand.slot,
                     value=cand.value, source_text=source_text,
                 )
+    if statement_id:
+        await flush_effects(statement_id, data_dir=get_settings().data_dir)
     logger.info("memory.extract 完成 turn=%s", turn_id)
 
 
@@ -2114,7 +2118,8 @@ async def _send_onebot_deferred(
             plan_id=f"plan_{turn_id}", part_ordinal=1,
             payload_extra={"source": "onebot.deferred_reply", "deferred_reply_id": reply_id,
                            "claim_generation": claim_generation, "claim_owner": WORKER_ID,
-                           "deferred_turn_id": turn_id, "reply_attempt": 1, "parts_total": 1},
+                           "deferred_turn_id": turn_id, "reply_attempt": 1, "parts_total": 1,
+                           **default_onebot_origin(connector, ("onebot", target["instance_id"]), target["window_ref"])},
         )
     if result.state.value == "uncertain":
         return "uncertain", "delivery_uncertain", ""
@@ -2396,8 +2401,9 @@ async def _recheck_deferred() -> None:
             live = bool(row.lease_until and now < min(row.lease_until, row.hard_deadline_at))
             row.updated_at = now
             if result.event == "turn.receipts" and data["parts_sent"] == data["parts_total"]:
-                await deferred.finish(session, reply_id=row.id, target=DeferredReplyState.delivered,
-                                      delivered_turn_id=turn_id)
+                if await deferred.finish(session, reply_id=row.id, target=DeferredReplyState.delivered,
+                                         delivered_turn_id=turn_id):
+                    await queue_deferred(session, turn_id)
                 continue
             if result.event == "turn.completed" and message and not row.delivery_target:
                 ok = message["output_modality"] == "text" or message["speech_state"] == "ready"
@@ -2520,7 +2526,7 @@ async def _settle_deferred(  # noqa: ANN001
         return
     if outcome == "delivered":
         async with session_scope() as session:
-            await deferred.finish(
+            finished = await deferred.finish(
                 session,
                 reply_id=claimed.id,
                 target=DeferredReplyState.delivered,
@@ -2530,6 +2536,8 @@ async def _settle_deferred(  # noqa: ANN001
                 # 只能靠猜。
                 delivered_turn_id=delivered_turn_id or None,
             )
+            if finished and delivered_turn_id:
+                await queue_deferred(session, delivered_turn_id)
         return
     if outcome == "cancelled":
         # 抢占/授权失效：**不发任何东西**。新轮已经把旧输入一起处理了，
@@ -3959,6 +3967,7 @@ async def _reply_in_group_window(  # noqa: ANN001
             evidence.receipt_progress(int(delivered), 1, uncertain=pending_voice)
         if delivered:
             await conversation.confirm_reply_delivery(receipt_target)
+            await queue_for_target(session, receipt_target)
         return delivered, "" if delivered else "语音投递未确认"
     reply_text = reply_text.strip()
     if not reply_text and not actions:
@@ -4184,11 +4193,13 @@ async def _reply_in_group_window(  # noqa: ANN001
                 conversation, window_id=window.id, turn_id=turn.id,
                 draft=staged_reply, part=part,
             )
+            await queue_for_target(session, receipt_target)
             await session.commit()
     if sent < len(parts):
         return False, f"达到群聊回复条数上限，已发 {sent}/{len(parts)} 段"
     if not is_focused:
         await conversation.confirm_reply_delivery(receipt_target)
+        await queue_for_target(session, receipt_target)
         if (
             getattr(result, "single_reply_source", False) and result.target_message_id
             and not reply_target and not (expression or {}).get("at")
@@ -4645,7 +4656,7 @@ async def handle_delivery_reconcile(payload: dict) -> None:  # noqa: ARG001
     from ling.domains.goals.delivery_reconcile import reconcile_deliveries
     from ling.domains.goals.service import GoalsService
     from ling.domains.proactive.dispatch import settle_reconciled_opportunity
-    from ling.infra.models import CommitmentRow, DeliveryReceiptRow, Operation
+    from ling.infra.models import CommitmentRow, DeliveryReceiptRow, Message, Operation
 
     await recover_dangling_turns()
 
@@ -4665,6 +4676,10 @@ async def handle_delivery_reconcile(payload: dict) -> None:  # noqa: ARG001
 
         await settle_reconciled_turn(session, operation, receipt)
         await settle_private_receipt(session, operation, receipt, box)
+        if receipt.state in {"sent", "delivered"}:
+            message_id = operation.payload.get("reply_message_id") or operation.payload.get("message_id")
+            if isinstance(message_id, str) and (retained := await session.get(Message, message_id)):
+                await queue_confirmed(session, retained)
         if operation.payload.get("source") == "proactive":
             await settle_reconciled_opportunity(session, operation, receipt)
         elif operation.payload.get("source") == "onebot.deferred_reply":
@@ -4685,12 +4700,14 @@ async def handle_delivery_reconcile(payload: dict) -> None:  # noqa: ARG001
                     and reply.subject_id == operation.subject_id
                     and reply.claim_generation == operation.payload.get("claim_generation")):
                 ok = receipt.state in {"sent", "delivered"}
-                await deferred.finish(
+                finished = await deferred.finish(
                     session, reply_id=reply.id,
                     target=DeferredReplyState.delivered if ok else DeferredReplyState.failed,
                     delivered_turn_id=operation.payload.get("deferred_turn_id") if ok else None,
                     reason=None if ok else "delivery_failed",
                 )
+                if ok and finished:
+                    await queue_deferred(session, turn.id)
         elif operation.payload.get("source") == "commitment":
             row = await session.scalar(select(CommitmentRow).where(
                 CommitmentRow.id == operation.payload.get("commitment_id"),
@@ -4712,7 +4729,7 @@ async def handle_delivery_reconcile(payload: dict) -> None:  # noqa: ARG001
     box = SecretBox(settings) if settings.root_key or settings.secret_key_path.exists() else None
     report = await reconcile_deliveries(
         connector_for=lambda _channel: None, connector_for_window=_connector_for,
-        pending_authorized=pending_sources_current, reply_box=box,
+        pending_authorized=pending_sources_current, reply_box=box, on_confirmed=queue_confirmed,
         group_authorized=current_worker_source,
         connector_for_target=_connector_for_target, settle_outcome=_settle_outcome,
     )

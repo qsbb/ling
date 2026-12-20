@@ -7,11 +7,16 @@ import logging
 from hashlib import sha256
 from pathlib import Path
 
-from sqlalchemy import select
+from sqlalchemy import select, true
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from ling.domains.conversation.service import completed_actor_message, delivered_reply
+from ling.domains.conversation.service import (
+    ReplyReceiptTarget,
+    completed_actor_message,
+    context_sources_available,
+    delivered_reply,
+)
 from ling.domains.persona.living_state import LIVING_STATE_FILENAME
 from ling.domains.proactive.unsent_drafts import (
     UNSENT_DRAFTS_FILENAME,
@@ -37,8 +42,10 @@ from ling.kernel.living_hooks import (
     LivingEffect,
     is_mention_feedback,
     mentioned_memories,
+    remember_self_statements,
     run_post_turn_metabolism,
 )
+from ling.kernel.living_receipts import confirmed_segments
 from ling.kernel.visibility import is_group_visibility
 
 logger = logging.getLogger(__name__)
@@ -53,6 +60,7 @@ def _binding(window: Window) -> str:
     return _digest(
         window.actor_id, window.subject_id, window.channel, window.visibility, window.origin_status,
         window.origin_instance_id, window.connector_window_ref, window.platform_identity,
+        *((window.platform_reference,) if window.channel != "web" else ()),
     )
 
 
@@ -181,9 +189,12 @@ async def input_ids(
 async def queue_result(
     session: AsyncSession, *, event_id: str, window: Window, subject_id: str, turn_id: str, attempt: int,
     generation: int | None, source_ids: tuple[str, ...], message_id: str | None, draft: DraftSelection | None,
-    allow_self: bool,
+    allow_self: bool, staged: bool = False,
 ) -> str | None:
-    if generation is None or not source_ids or (draft is None and not message_id):
+    if (generation is None or not source_ids or (draft is None and not message_id)
+            or window.visibility not in {"subject_private", "group_scope"}):
+        return None
+    if not is_group_visibility(window.visibility) and window.subject_id != subject_id:
         return None
     version = None
     if draft and draft.subject_id == subject_id and not is_group_visibility(window.visibility):
@@ -191,8 +202,64 @@ async def queue_result(
     return await _enqueue(
         session, _digest("reply", turn_id, attempt), window, subject_id, generation,
         event_id=event_id, turn_id=turn_id, attempt=attempt, source_ids=list(source_ids),
-        message_id=message_id, draft=version, allow_self=allow_self,
+        message_id=message_id, staged=staged, draft=version, allow_self=allow_self,
     )
+
+
+async def queue_confirmed(session: AsyncSession, row: Message) -> None:
+    await _queue_parts(session, row, statement_only=False)
+
+
+async def queue_statement(session: AsyncSession, row: Message) -> str | None:
+    """Only the existing private reflection path can approve a platform self-statement."""
+    return await _queue_parts(session, row, statement_only=True)
+
+
+async def _queue_parts(session: AsyncSession, row: Message, *, statement_only: bool) -> str | None:
+    """Join the transaction that retained the confirmed prefix. No message text in the outbox."""
+    if not row.turn_id or row.role != "actor":
+        return None
+    parent = await session.get(OutboxEvent, _digest("reply", row.turn_id, row.attempt))
+    if (not parent or parent.topic != TOPIC or not parent.subject_id or parent.state == "cancelled"
+            or parent.payload.get("message_id") != row.id or parent.payload.get("window_id") != row.window_id):
+        return None
+    window = await session.get(Window, row.window_id)
+    if not window or parent.payload["binding"] != _binding(window):
+        return None
+    parts = await confirmed_segments(session, row, window, parent.subject_id, parent.payload["source_ids"])
+    if statement_only:
+        if not parts or window.visibility != "subject_private" or row.output_modality != "text":
+            return None
+        return await _enqueue(
+            session, _digest("statement", row.id, len(parts)), window, parent.subject_id, parent.forget_generation,
+            parent_id=parent.id, ordinal=len(parts), statement_only=True,
+        )
+    for index in range(1, len(parts) + 1):
+        await _enqueue(
+            session, _digest("segment", row.id, index), window, parent.subject_id, parent.forget_generation,
+            parent_id=parent.id, ordinal=index,
+        )
+    return None
+
+
+async def queue_for_target(session: AsyncSession, target: ReplyReceiptTarget) -> None:
+    if not target.message_id:
+        return
+    await session.flush()
+    row = await session.get(Message, target.message_id, populate_existing=True)
+    if (row and row.turn_id == target.turn_id and row.window_id == target.window_id
+            and row.attempt == target.attempt):
+        await queue_confirmed(session, row)
+
+
+async def queue_deferred(session: AsyncSession, turn_id: str) -> None:
+    # A deferred turn has no new user message. Its own job must have reached 'delivered'.
+    await session.flush()
+    parent = await session.get(OutboxEvent, _digest("reply", turn_id, 1))
+    if parent and parent.topic == TOPIC and parent.payload.get("message_id"):
+        await queue_for_target(session, ReplyReceiptTarget(
+            parent.payload["window_id"], turn_id, 1, parent.payload["message_id"],
+        ))
 
 
 def _record_draft(data_dir: Path, subject_id: str, packet: dict, text: str) -> None:
@@ -208,46 +275,108 @@ def _record_draft(data_dir: Path, subject_id: str, packet: dict, text: str) -> N
             )
 
 
+async def _still_allowed(session: AsyncSession, turn: Turn, subject_id: str) -> bool:
+    """A delayed file retry must respect a subsequent change in the publication or the persona."""
+    from ling.infra.models import ConfigRevision
+    from ling.kernel.reflection import legacy_writes_allowed
+    from ling.models.registry import bootstrap_config
+    from ling.settings.service import effective_from_payload
+
+    live = await session.scalar(select(ConfigRevision).where(
+        ConfigRevision.state == "published",
+    ).order_by(ConfigRevision.revision.desc()).limit(1))
+    config = effective_from_payload(
+        live.payload, revision=live.revision, persona_default="", log_denials_default=True,
+    ) if live else bootstrap_config()
+    return await legacy_writes_allowed(session, turn.id, config, subject_id=subject_id)
+
+
 async def _reply(
     session: AsyncSession, job: OutboxEvent, window: Window, subject_id: str, data_dir: Path,
 ) -> None:
     packet = job.payload
+    ordinal = packet.get("ordinal")
+    statement_only = packet.get("statement_only") is True
+    kind = "statement" if statement_only else "segment"
+    if ordinal is not None:
+        if type(ordinal) is not int or ordinal < 1 or window.channel == "web":
+            return
+        parent = await session.get(OutboxEvent, packet["parent_id"])
+        if (not parent or parent.topic != TOPIC or parent.subject_id != subject_id or parent.state == "cancelled"
+                or parent.forget_generation != job.forget_generation or parent.payload.get("window_id") != window.id
+                or parent.payload.get("binding") != _binding(window)
+                or job.id != _digest(kind, parent.payload.get("message_id"), ordinal)):
+            return
+        packet = parent.payload
     attempt = packet["attempt"]
-    turn = await session.get(Turn, packet["turn_id"], with_for_update=True)
-    if (not turn or turn.window_id != window.id or turn.state != "completed"
+    turn = await session.get(Turn, packet["turn_id"], with_for_update={"nowait": True})
+    if (not turn or turn.window_id != window.id or turn.state not in {"completed", "stopped"}
             or type(attempt) is not int or turn.attempt != attempt):
         return
     event = await session.get(ActorEvent, packet["event_id"])
-    if (not event or event.type != "turn.completed" or event.actor_id != window.actor_id
+    if (not event or event.type != f"turn.{turn.state}" or event.actor_id != window.actor_id
             or event.causation_id != turn.id or event.subject_id != subject_id or event.window_id != window.id
             or (event.valid_until and event.valid_until <= utcnow())):
         return
     facts = event.payload
     message_id = packet["message_id"]
+    staged = packet.get("staged", False)
     if (facts.get("turn_id") != turn.id or facts.get("window_id") != window.id
             or type(facts.get("attempt")) is not int or facts["attempt"] != attempt
-            or facts.get("suppressed") is not False or facts.get("staged") is not False
-            or "message_id" not in facts or facts["message_id"] != message_id):
+            or facts.get("suppressed") is not False or facts.get("staged") is not staged
+            or "message_id" not in facts or facts["message_id"] != (None if staged else message_id)):
         return
     for key in packet["source_ids"]:
         if await _source(session, window, subject_id, key) is None:
             return
-    if not message_id:
+    if not message_id or (window.channel != "web" and ordinal is None):
+        if turn.state != "completed":
+            return
+        if message_id and packet.get("draft") and not await session.scalar(select(Message.id).where(
+            Message.id == message_id, Message.turn_id == turn.id, Message.window_id == window.id,
+            Message.attempt == attempt, Message.recall_attempted_at.is_(None), completed_actor_message(),
+        )):
+            return
         _record_draft(data_dir, subject_id, packet, "")
         return
+    group = is_group_visibility(window.visibility)
+    stopped = turn.state == "stopped"
     reply = await session.scalar(select(Message).where(
         Message.id == message_id, Message.window_id == window.id, Message.turn_id == turn.id,
         Message.attempt == attempt, Message.recovery_record_only.is_(False), Message.recall_attempted_at.is_(None),
-        active_message(), delivered_reply(), completed_actor_message(),
+        active_message(include_confirmed_stops=stopped),
+        (context_sources_available(Message) & delivered_reply()) if stopped else completed_actor_message(),
+        delivered_reply() if window.channel == "web" else true(),
     ).with_for_update())
     if not reply:
         return
-    _record_draft(data_dir, subject_id, packet, reply.text)
+    text, prior_chars = reply.text, 0
+    if ordinal is not None:
+        parts = await confirmed_segments(session, reply, window, subject_id, packet["source_ids"])
+        if ordinal > len(parts):
+            return
+        prior_chars = len("\n".join(parts[:ordinal - 1]))
+        text = "\n".join(parts[:ordinal])
+    if reply.output_modality == "voice":
+        text = ""
+    if statement_only:
+        if (ordinal and not group and text and reply.delivery_confirmed_at
+                and await _still_allowed(session, turn, subject_id)):
+            remember_self_statements(
+                data_dir=data_dir, reply_text=text, actor_id=window.actor_id, subject_id=subject_id,
+                is_group=False, now=reply.delivery_confirmed_at, source_message_id=reply.id,
+            )
+        return
+    _record_draft(data_dir, subject_id, packet, text)
     result = await run_post_turn_metabolism(
         session=session, data_dir=data_dir, actor_id=window.actor_id, subject_id=subject_id,
-        user_text="", reply_text=reply.text, is_group=False,
-        purge_open=False, turn_id=turn.id, allow_subjective_writes=packet["allow_self"] is True,
-        effect=LivingEffect(job.id, await _acknowledged(session, data_dir), message_id, incoming=False),
+        user_text="", reply_text=text, is_group=group, purge_open=False, turn_id=turn.id,
+        allow_subjective_writes=(window.channel == "web" and not group and packet["allow_self"] is True
+                                 and await _still_allowed(session, turn, subject_id)),
+        effect=LivingEffect(
+            job.id, await _acknowledged(session, data_dir), message_id, incoming=False,
+            prior_chars=prior_chars, group_sources=await _group_sources(session, window, subject_id, data_dir),
+        ),
     )
     if result.errors:
         raise RuntimeError("incomplete reply effects")

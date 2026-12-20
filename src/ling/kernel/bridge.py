@@ -77,6 +77,8 @@ from ling.kernel.autonomy import (
     shared_air_guard,
 )
 from ling.kernel.decision import DecisionContext, GroupAddress, classify_text
+from ling.kernel.living_effects import queue_for_target
+from ling.kernel.living_receipts import default_onebot_origin
 from ling.kernel.onebot_group_pilot import dispatch as pilot_dispatch
 from ling.kernel.private_reply import TicketResume
 from ling.kernel.qq_browse import QQBrowse, mentioned_card_kinds
@@ -2059,6 +2061,7 @@ class InboundBridge:
         handled_as = "replied" if delivered else "failed"
         if delivered:
             await conversation.confirm_reply_delivery(receipt)
+            await queue_for_target(self._session, receipt)
             if reply_text and command is None and window.channel in {"onebot", "qqbot"}:
                 from ling.domains.relationship.continuity import note_impression
                 from ling.kernel.continuity_sharing import note_natural_continuation
@@ -2107,6 +2110,7 @@ class InboundBridge:
     ) -> BridgeResult:
         conversation = ConversationService(self._session, actor_id=self._actor_id, persona_id=self._persona_id)
         await conversation.retain_confirmed_reply(receipt, confirmed=delivery.confirmed_text)
+        await queue_for_target(self._session, receipt)
         if delivery.confirmed_text:
             record_actor_utterance(turn.window_id, delivery.confirmed_text, actor_id=self._actor_id)
         reason = describe_delivery(delivery)
@@ -2512,6 +2516,8 @@ class InboundBridge:
                 box=cast("SecretBox | None", self._secret_box),
             )
             await self._session.flush()
+        if not delivery.delivered:
+            await queue_for_target(self._session, receipt)
 
     async def _settle_group_delivery(
         self, window: Window, turn: Turn, delivery: ReplyDelivery, *, receipt: ReplyReceiptTarget, text: str,
@@ -2532,6 +2538,7 @@ class InboundBridge:
         if not delivery.delivered and delivery.parts_sent:
             conversation = ConversationService(self._session, actor_id=self._actor_id, persona_id=self._persona_id)
             await conversation.confirm_reply_delivery(receipt)
+            await queue_for_target(self._session, receipt)
 
     async def _resumable_reply(
         self, turn: Turn, *, sealed_only: bool = False,
@@ -2648,6 +2655,7 @@ class InboundBridge:
         )
         if delivered:
             await conversation.confirm_reply_delivery(receipt)
+            await queue_for_target(self._session, receipt)
             await conversation.correct_handled_for_turn(turn.id, outcome="replied")
         else:
             await conversation.correct_handled_for_turn(
@@ -4131,7 +4139,8 @@ class InboundBridge:
                 "group_paragraphs": is_group and not legacy_group_plan,
                 "group_max_parts": budget if is_group and not legacy_group_plan else None,
                 ("group_part_max_chars" if is_group else "private_part_max_chars"): limit,
-                **({"reply_message_id": receipt.message_id, "reply_attempt": receipt.attempt}
+                **({"reply_message_id": receipt.message_id, "reply_attempt": receipt.attempt,
+                    **default_onebot_origin(self._connector, self._trusted_instance_key, envelope.window_ref)}
                    if receipt and receipt.message_id else {}),
             }
             async with gate.lock:

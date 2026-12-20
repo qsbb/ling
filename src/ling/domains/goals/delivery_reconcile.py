@@ -400,6 +400,7 @@ async def reconcile_deliveries(
     settle_outcome: Callable[[AsyncSession, Operation, DeliveryReceiptRow], Awaitable[None]] | None = None,
     group_authorized: Callable[[AsyncSession, Window, str], Awaitable[bool]] | None = None,
     pending_authorized: PendingAuthorization | None = None,
+    on_confirmed: Callable[[AsyncSession, Message], Awaitable[None]] | None = None,
     reply_box: SecretBox | None = None,
     limit: int = RECONCILE_BATCH,
     pause: Callable[[float], Awaitable[None]] | None = None,
@@ -641,6 +642,8 @@ async def reconcile_deliveries(
                             row, original=reply.text, confirmed="\n".join(parts[:sent]),
                             complete=sent == len(parts), box=reply_box,
                         )
+                        if on_confirmed is not None:
+                            await on_confirmed(session, row)
         if cancelled:
             await _settle_pending(
                 operation_id, ok=False, detail=f"已取消续发，已确认 {sent}/{len(parts)} 段",
