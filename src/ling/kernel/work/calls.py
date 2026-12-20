@@ -9,7 +9,8 @@ from jsonschema import Draft202012Validator
 from sqlalchemy import select
 
 from ling.capabilities.tools import ToolRisk, ToolSpec, build_default_registry
-from ling.domains.work.observations import material, observe, received
+from ling.domains.memory.service import remember_completed_activity
+from ling.domains.work.observations import material, observe, record_tool_result
 from ling.domains.work.service import (
     artifact,
     current,
@@ -273,7 +274,9 @@ async def settle(db, w, a, now, state, receipt=None):
             progress=state == "succeeded",
             basis=[p["tool"], p["args"], p["input_digest"]],
         )
-    await received(db, w, a, now, state, receipt)
+    activity_id = await record_tool_result(db, w, a, now, state, receipt)
+    if activity_id is not None:
+        await remember_completed_activity(db, actor_id=w.actor_id, activity_id=activity_id)
 
 
 async def busy(db, actor, now):

@@ -8,10 +8,11 @@ from datetime import timedelta
 from pydantic import ValidationError
 from sqlalchemy import select
 
+from ling.domains.memory.service import remember_completed_activity
 from ling.domains.presence.service import PresenceService
 from ling.domains.work import grants, jobs, plan
 from ling.domains.work.contracts import Decision
-from ling.domains.work.observations import experience, observe
+from ling.domains.work.observations import complete_activity, observe
 from ling.domains.work.service import (
     Conflict,
     artifact,
@@ -274,6 +275,11 @@ async def claim(settings, now):
             cfg,
             {**persona, "生活": life, "关联作业": job, **view},
         )
+
+
+async def experience(db, w, a, now, label, ev):
+    activity_id = await complete_activity(db, w, a, now, label, ev)
+    await remember_completed_activity(db, actor_id=w.actor_id, activity_id=activity_id)
 
 
 async def apply(db, w, a, d, now, view):

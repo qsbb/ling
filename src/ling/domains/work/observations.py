@@ -10,7 +10,7 @@ from ling.infra.models import WorkAttempt, WorkEvent
 from ling.ports.tool_ids import CLOCK_NOW_TOOL_ID
 
 
-async def experience(db, w, a, now, label, ev):
+async def complete_activity(db, w, a, now, label, ev) -> str:
     activity = ActivityService(db, actor_id=w.actor_id)
     # Keep private materials in the work projection, never in a global activity title.
     item = await activity.propose(
@@ -29,7 +29,7 @@ async def experience(db, w, a, now, label, ev):
     )
     await activity.transition(item.activity_id, "completed", completion_evidence=label, now=now)
     ev.activity_id = item.activity_id
-    await remember_completed_activity(db, actor_id=w.actor_id, activity_id=item.activity_id)
+    return item.activity_id
 
 
 async def observed_drafts(db, w, events):
@@ -56,7 +56,7 @@ def observe(w, obs, *, progress=True, basis=None):
         w.wake_at = None
 
 
-async def received(db, w, a, now, state, receipt=None):
+async def record_tool_result(db, w, a, now, state, receipt=None) -> str | None:
     """Record one actual tool result even if control reached us before the next poll."""
     a.state = state
     p = a.package
@@ -76,7 +76,15 @@ async def received(db, w, a, now, state, receipt=None):
             "clock.now": "已查阅时间",
             "work.inspect": "已核对稿件",
         }.get(p["tool"], "已收到外部工具的查询结果")
-        await experience(db, w, a, now, label, ev)
+        return await complete_activity(db, w, a, now, label, ev)
+    return None
+
+
+async def received(db, w, a, now, state, receipt=None):
+    """Settle a verified job when a control command arrives before the next poll."""
+    activity_id = await record_tool_result(db, w, a, now, state, receipt)
+    if activity_id is not None:
+        await remember_completed_activity(db, actor_id=w.actor_id, activity_id=activity_id)
 
 
 async def material(db, w, refs):
