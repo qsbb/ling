@@ -89,6 +89,9 @@ def test_each_python_has_all_shards_and_one_copy_of_serial_gates(jobs):
     assert {x.split("::")[-1].rsplit("/", 1)[-1] for x in serial} == {
         "test_migrations.py",
         "test_login_hardening.py",
+        "test_shared_arrangements.py",
+        "test_desktop_tasks.py",
+        "test_work_job_terms.py",
         "test_connector_runtime_multi_acceptance.py",
         "test_conversation_is_not_slowed_by_a_queued_job",
         "test_registration_returns_fast_while_video_is_held",
