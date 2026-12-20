@@ -16,7 +16,6 @@ from ling.infra.agenda_source_refs import source_timestamp
 from ling.infra.models import (
     ActivityRow,
     AffectState,
-    GoalRow,
     Message,
     ProactiveOpportunity,
 )
@@ -97,11 +96,7 @@ def _sources(db: AsyncSession, settings: Settings | None) -> dict[str, Observati
         )]
 
     async def goals(q: ObserveRequest, keys: frozenset[str] | None = None) -> Iterable[OfferedFact]:
-        query = select(GoalRow).where(
-            GoalRow.actor_id == q.actor_id, GoalRow.state == "active",
-        ).order_by(GoalRow.updated_at.desc(), GoalRow.id)
-        query = query.limit(8) if keys is None else query.where(GoalRow.id.in_(keys))
-        rows = await db.scalars(query.execution_options(populate_existing=True))
+        rows = await MaterialReader(db, q).goals(keys)
         return [OfferedFact(
             row.id, q.actor_id, "仍在意的目标", source_timestamp(row.updated_at),
             text=_clip(row.title, 100),

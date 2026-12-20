@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -21,8 +21,10 @@ from ling.domains.persona.living_state import (
 )
 from ling.domains.presence.service import PresenceService, PresenceView
 from ling.domains.proactive.unsent_drafts import DraftSelection, UnsentDraftStore
+from ling.domains.work import plan
+from ling.domains.work.service import current
 from ling.infra.agenda_source_refs import source_timestamp
-from ling.infra.models import ActivityRow, PresenceState, SelfExperienceRow, User
+from ling.infra.models import ActivityRow, GoalRow, PresenceState, SelfExperienceRow, User, WorkRow
 from ling.kernel.calendar_lineage import CalendarLineage
 from ling.ports.config import LifePolicy
 from ling.settings.service import published_life_policy
@@ -45,6 +47,29 @@ class ChatScope:
 class WorkScope:
     actor_id: str
     now: datetime
+    work_id: str
+    subject_id: str | None
+    window_id: str | None
+    revision: int
+    goal_id: str | None
+
+    @classmethod
+    def capture(cls, work: WorkRow, now: datetime) -> WorkScope:
+        return cls(
+            work.actor_id,
+            now,
+            work.id,
+            work.subject_id,
+            work.window_id,
+            work.revision,
+            work.source.get("goal"),
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class Commission:
+    material: str | None = field(repr=False)
+    direction: dict[str, object] | None = field(repr=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -224,3 +249,41 @@ class MaterialReader:
                         Simulation(row.simulation_action, Visibility(row.visibility)),
                     )
         return TimelineReading(tuple(visible))
+
+    async def _goal_rows(self, keys: frozenset[str] | None = None) -> Sequence[GoalRow]:
+        """Resolve the selected keys again, never widening a work grant to other active goals."""
+        q = self.request
+        if isinstance(q, ChatScope):
+            return ()
+        query = select(GoalRow).where(GoalRow.actor_id == q.actor_id)
+        if isinstance(q, WorkScope):
+            if not q.goal_id or keys is not None:
+                return ()
+            # A paused/dropped direction is still useful to the work explicitly linked to it.
+            query = query.where(GoalRow.id == q.goal_id)
+        else:
+            if q.audience != "actor" or q.mode == "work":
+                return ()
+            query = query.where(GoalRow.state == "active").order_by(
+                GoalRow.updated_at.desc(), GoalRow.id
+            )
+            query = query.limit(8) if keys is None else query.where(GoalRow.id.in_(keys))
+        return (await self.db.scalars(query.execution_options(populate_existing=True))).all()
+
+    async def goals(self, keys: frozenset[str] | None = None) -> Sequence[GoalRow]:
+        if not isinstance(self.request, ObserveRequest):
+            return ()
+        return await self._goal_rows(keys)
+
+    async def commission(self, work: WorkRow) -> Commission | None:
+        """Read the locked work row's own material after checking its sources and recipient."""
+        q = self.request
+        if not isinstance(q, WorkScope) or q != WorkScope.capture(work, q.now):
+            return None
+        if not await current(self.db, work):
+            return None
+        # Keep the refreshed row in this session for the domain's projection.
+        # Its shape and revision must agree with the wake-up condition.
+        linked = await self._goal_rows()
+        direction = await plan.goal(self.db, work) if linked else None
+        return Commission(work.progress.get("material"), direction)

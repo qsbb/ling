@@ -33,7 +33,7 @@ from ling.infra.db import session_scope
 from ling.infra.models import WorkAttempt, WorkEvent, WorkRow, utcnow
 from ling.infra.security import new_id
 from ling.kernel.behavior import request_behavior
-from ling.kernel.materials import MaterialReader, WorkScope
+from ling.kernel.materials import Commission, MaterialReader, WorkScope
 from ling.kernel.private_practice import emergency_stopped
 from ling.kernel.simulated_life import work_context
 from ling.kernel.solitude import config
@@ -60,7 +60,7 @@ stop 放下私人想法，委托则留待协商。可用 note 留简短进度。
 reply 用 target 和 text 回答内部助手的提问。对待核对的内部报告可用 follow_up 向原助手追问，填 target 和 text。两者都只限原任务，可继续对话为真时才能使用。read_report 用 target 再读一份可回读的已采纳报告。dismiss 用 target 取消。review 用 target、accept 和 note 明确核对或退回。交回方式为文本文件时，报告是本机读到的文件内容，另附说明仅代表助手的说法。报告不能替代成品。"""
 
 
-async def snapshot(db, w, now, settings, offers):
+async def snapshot(db, w, now, settings, offers, commission: Commission):
     p = w.progress
     last = await artifact(db, w, p.get("latest"))
     if p.get("latest") and not last:
@@ -78,7 +78,6 @@ async def snapshot(db, w, now, settings, offers):
         ref = cycle.get("ref")
         if ref and (head := await artifact(db, w, ref, historical=True)):
             previous = {"ref": ref, "revision": cycle.get("revision", head.revision)}
-    direction = await plan.goal(db, w)
     candidates = await plan.choices(db, w, now)
     history = await calls.history(db, w, settings)
     tools = await calls.menu(db, w, settings)
@@ -92,7 +91,7 @@ async def snapshot(db, w, now, settings, offers):
         "可用助手": agents,
         **({"外部助手能力": external} if external else {}),
         "委派": assignments,
-        "方向": direction,
+        "方向": commission.direction,
         "其他可做的事": candidates,
         "计划": p.get("plan"),
         "需要重定计划": p.get("plan_required", False),
@@ -108,7 +107,7 @@ async def snapshot(db, w, now, settings, offers):
         "交付": w.delivery,
         "发送许可": await grants.view(db, w),
         "剩余调用": w.budget - w.spent,
-        "授权材料": p.get("material"),
+        "授权材料": commission.material,
         "补充": p.get("answer"),
         "便笺": p.get("note"),
         "上一步观察": await calls.observation(db, w, settings),
@@ -196,7 +195,10 @@ async def claim(settings, now):
 
         await refresh_sources(db, w, now, on_completed=remember_completed_activity)
         permit = boundaries.permit(settings, w)
-        if permit is None or not await current(db, w):
+        scope = WorkScope.capture(w, now)
+        materials = MaterialReader(db, scope)
+        commission = await materials.commission(w) if permit is not None else None
+        if commission is None:
             w.state = "blocked"
         elif w.deadline and w.deadline <= now:
             w.state = "expired"
@@ -230,7 +232,7 @@ async def claim(settings, now):
                 record(db, w, "job_receipt", {"state": job["state"]})
         cfg = await config(db, settings)
         persona, person_revision = await boundaries.persona_view(db, cfg)
-        presence = await MaterialReader(db, WorkScope(actor, now)).presence()
+        presence = await materials.presence()
         assert presence is not None  # Work retains neutral defaults without a recorded row.
         life = {
             "social_load": presence.status.social_load,
@@ -240,7 +242,7 @@ async def claim(settings, now):
         }
         try:
             offers = await children.capabilities(db, w)
-            view = await snapshot(db, w, now, settings, offers)
+            view = await snapshot(db, w, now, settings, offers, commission)
         except Conflict:
             w.state = "review"
             record(db, w, "changed")
@@ -269,7 +271,7 @@ async def claim(settings, now):
         db.add(a)
         update_progress(w, attempt=a.id)
         return (
-            w.id,
+            scope,
             a.id,
             cfg,
             {**persona, "生活": life, "关联作业": job, **view},
@@ -503,7 +505,8 @@ async def advance(settings, router, *, clock=utcnow):
     claimed = await claim(settings, clock())
     if not claimed:
         return False
-    wid, aid, cfg, view = claimed
+    scope, aid, cfg, view = claimed
+    wid = scope.work_id
     choice = await request_behavior(
         router,
         cfg,
@@ -537,7 +540,11 @@ async def advance(settings, router, *, clock=utcnow):
         if await refresh_sources(db, w, now, on_completed=remember_completed_activity):
             a.state = "discarded"
             return True
-        if not await current(db, w) or boundaries.permit(settings, w) is None or not opt.enabled:
+        # Keep the original authority outside the prompt. Even identical text
+        # under a different subject, window, direction or revision is a new input.
+        checked = WorkScope.capture(w, scope.now)
+        commission = await MaterialReader(db, checked).commission(w)
+        if commission is None or boundaries.permit(settings, w) is None or not opt.enabled:
             w.state = "blocked"
         elif w.deadline and w.deadline <= now:
             w.state = "expired"
@@ -549,7 +556,8 @@ async def advance(settings, router, *, clock=utcnow):
             or (await boundaries.persona_view(db, cfg))[1] != a.package["persona"]
             or await boundaries.attention(db, w.actor_id, now) != a.package["focus"]
             or await grants.view(db, w) != view["发送许可"]
-            or await plan.goal(db, w) != view["方向"]
+            or checked != scope
+            or commission != Commission(view["授权材料"], view["方向"])
             or await plan.choices(db, w, a.created_at, lock=True) != view["其他可做的事"]
             or digest(await children.capabilities(db, w)) != a.package.get("assistants")
             or await calls.menu(db, w, settings) != view["可用工具"]
