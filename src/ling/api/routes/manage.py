@@ -88,7 +88,7 @@ from ling.domains.memory.service import (
     wants_history,
 )
 from ling.domains.proactive.service import ProactivityService
-from ling.domains.relationship.service import RelationshipService
+from ling.domains.relationship.service import RelationshipService, RelationshipView
 from ling.domains.work.service import serialize as serialize_work
 from ling.domains.world.service import WorldService
 
@@ -891,10 +891,12 @@ class RelationshipEventBody(BaseModel):
 @router.get("/relationship")
 async def get_relationship(auth: CurrentAuth, session: DbSession, settings: SettingsDep) -> dict:
     service = RelationshipService(session, actor_id=_actor_id(settings))
-    state = await service.state(auth.user.subject_id)
-    view = service.view(state)
+    current = await service.current(auth.user.subject_id)
+    # 保留旧客户端读取的零值与外显提示，has_record 区分未建立和实际零值。
+    view = current or RelationshipView(auth.user.subject_id, 0.0, 0.0, [], None)
     events = await service.recent_events(auth.user.subject_id, limit=10)
     return {
+        "has_record": current is not None,
         "familiarity": view.familiarity,
         "trust": view.trust,
         "boundaries": view.boundaries,
