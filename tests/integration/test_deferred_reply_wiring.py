@@ -11,8 +11,7 @@
 
 1. **调度来源真实存在**：`run_forever` 的周期循环里读到的是 `PERIODIC_JOBS`，
    所以断言"`deferred.reply.sweep` 在 `PERIODIC_JOBS` 里、`run` 就是注册的
-   handler、interval 是秒级"。同时断言 `run_forever` 的源码真的遍历
-   `PERIODIC_JOBS`——只断言常量表存在，等于假设调度逻辑没被改掉。
+   handler、interval 是秒级"。运行主循环，核对每项处理器真正收到的参数和派发时机。
 2. **空扫描零模型**：没有任何到期行时跑一次 handler，`behavior_model_calls`
    行数不增。它每 5 秒跑一次，一旦退化成"每次调一次模型"，账单会以
    17280 次/天 的速度烧。
@@ -22,8 +21,16 @@
 
 from __future__ import annotations
 
+import asyncio
 import inspect
 import pathlib
+import signal
+from collections.abc import Callable
+from contextlib import nullcontext
+from dataclasses import replace
+from functools import partial
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 from sqlalchemy import func, select
@@ -54,19 +61,73 @@ def test_sweep_is_in_periodic_jobs_and_points_at_the_handler() -> None:
     assert 0 < job.interval <= 10, f"扫描间隔 {job.interval}s 对'她自己选 5 秒'而言太长"
 
 
-def test_run_forever_actually_dispatches_periodic_jobs() -> None:
-    """**光有常量表不够**：主循环必须真的遍历它。
+@pytest.mark.asyncio
+async def test_run_forever_actually_dispatches_periodic_jobs(monkeypatch: pytest.MonkeyPatch) -> None:
+    """真跑三轮，核对首轮、尚未到期和延后回复恰好到期时各处理器收到的参数。"""
+    jobs = worker_module.PERIODIC_JOBS
+    sweep = next(job for job in jobs if job.topic == SWEEP_TOPIC)
+    ticks = (0.0, min(job.interval for job in jobs) / 2, sweep.interval)
+    now = ticks[0]
+    calls: list[tuple[float, str, str]] = []
 
-    这条断言的是 `run_forever` 的源码里存在
-    `for job in PERIODIC_JOBS:` + `await _guarded(job.topic, job.run, job.payload)`
-    这对组合。它是"表存在但没人读"这类 P0 的唯一静态防线——那种 bug 运行时
-    完全安静，所有测试都绿。
-    """
-    source = inspect.getsource(worker_module.run_forever)
-    assert "for job in PERIODIC_JOBS:" in source, "run_forever 不再遍历 PERIODIC_JOBS"
-    assert "_guarded(job.topic, job.run, job.payload)" in source, (
-        "run_forever 遍历了 PERIODIC_JOBS 却没有调用 job.run：表只是被读了一下"
+    async def record(topic: str, payload: dict) -> None:
+        calls.append((now, topic, payload["probe"]))
+        if topic == SWEEP_TOPIC and now == ticks[0]:
+            raise RuntimeError("首轮扫描失败，其他任务和下次到期扫描仍应执行")
+
+    # 保留实际登记的主题和间隔。给每项不同的入参，防止错传空字典也通过。
+    probes = tuple(
+        replace(job, run=partial(record, job.topic), payload={**job.payload, "probe": job.topic})
+        for job in jobs
     )
+    monkeypatch.setattr(worker_module, "PERIODIC_JOBS", probes)
+    for job in probes:
+        monkeypatch.setitem(worker_module.HANDLERS, job.topic, job.run)
+
+    # 仅推进 worker 自己的时钟。每轮走到主队列时推进一次，末轮用真实停机回调退出。
+    signals: dict[int, Callable[[], None]] = {}
+    remaining = iter(ticks[1:])
+
+    async def advance(**kwargs: object) -> int:
+        nonlocal now
+        try:
+            now = next(remaining)
+        except StopIteration:
+            signals[signal.SIGTERM]()
+        return 0
+
+    monkeypatch.setattr(asyncio.get_running_loop(), "add_signal_handler", signals.__setitem__)
+    monkeypatch.setattr(worker_module, "time", SimpleNamespace(monotonic=lambda: now))
+    monkeypatch.setattr(worker_module, "drain_outbox", advance)
+    monkeypatch.setattr(worker_module, "get_settings", lambda: SimpleNamespace(env="test", phone_shadow_enabled=False))
+    monkeypatch.setattr(worker_module, "init_engine", Mock())
+    monkeypatch.setattr(worker_module, "wait_for_schema", AsyncMock(return_value=True))
+    for name in (
+        "init_memory_router", "recover_dangling_turns", "enqueue_maintenance", "enqueue_window_summaries",
+        "check_and_notify_alerts", "_media_worker_loop", "release_outbox_leases", "dispose_engine",
+    ):
+        monkeypatch.setattr(worker_module, name, AsyncMock(return_value=0))
+    for path in ("onebot_intake.run_sync", "onebot_ipc.report_worker", "work.runtime.run"):
+        monkeypatch.setattr(f"ling.kernel.{path}", AsyncMock())
+    monkeypatch.setattr("ling.kernel.agenda_observation.install_default_agenda_sources", Mock())
+    monkeypatch.setattr("ling.ops.event_archive.archive_events", lambda _: nullcontext())
+
+    guarded = AsyncMock(wraps=worker_module._guarded)
+    monkeypatch.setattr(worker_module, "_guarded", guarded)
+    async with asyncio.timeout(3):
+        await worker_module.run_forever(poll_seconds=0)
+
+    assert sorted(calls) == sorted(
+        (tick, job.topic, job.topic)
+        for tick in ticks
+        for job in jobs
+        if tick == ticks[0] or tick >= job.interval
+    )
+    assert guarded.await_count == len(calls)
+    for invocation in guarded.await_args_list:
+        topic, handler, payload = invocation.args
+        assert handler is worker_module.HANDLERS[topic]
+        assert payload["probe"] == topic
 
 
 def test_migration_exists_for_the_table() -> None:
