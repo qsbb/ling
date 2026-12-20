@@ -163,7 +163,7 @@ def _config(*, with_extract: bool = True) -> EffectiveConfig:
         if with_extract
         else {}
     )
-    return EffectiveConfig(revision=1, providers=providers, profiles=profiles)
+    return EffectiveConfig(revision=1, providers=providers, profiles=profiles, test_mode=True)
 
 
 async def _seed_routine(*, wake: int = WAKE_MINUTE, rest: int = REST_MINUTE) -> None:
