@@ -21,7 +21,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 
-from sqlalchemy import or_
+from sqlalchemy import SQLColumnExpression, false, or_
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.sql.elements import ColumnElement
 
@@ -99,15 +99,28 @@ class AudienceSnapshot:
 
     def memory_row_predicate(self) -> ColumnElement[bool]:
         """Apply the source boundary before a limited SQL candidate search."""
-        source = MemoryRow.source_visibility
+        return self._source_predicate(
+            MemoryRow.source_visibility, MemoryRow.source_window_id, MemoryRow.source_message_id,
+        )
+
+    def episode_predicate(self) -> ColumnElement[bool]:
+        """Preselect on the same audience as episode_visible, before spending the pool."""
+        if not self.allows_long_term_memory():
+            return false()
+        return MemoryEpisode.visibility.in_(self._allowed_visibilities()) & self._source_predicate(
+            MemoryEpisode.source_visibility, MemoryEpisode.window_id, MemoryEpisode.source_message_id,
+        )
+
+    def _source_predicate(
+        self, source: SQLColumnExpression[str], window_id: SQLColumnExpression[str | None],
+        message_id: SQLColumnExpression[str | None],
+    ) -> ColumnElement[bool]:
         eligible = source.in_(self._allowed_sources())
         if not self.is_group:
-            return eligible & or_(source != "window_private", MemoryRow.source_window_id == self.window_id)
+            return eligible & or_(source != "window_private", window_id == self.window_id)
         return eligible & or_(
             source != "group_scope",
-            (MemoryRow.source_window_id == self.window_id)
-            & MemoryRow.source_message_id.is_not(None)
-            & MemoryRow.source_message_id.in_(self.whole_group_source_ids),
+            (window_id == self.window_id) & message_id.is_not(None) & message_id.in_(self.whole_group_source_ids),
         )
 
     def _group_source_eligible(self, visibility: str, source_id: str | None) -> bool:

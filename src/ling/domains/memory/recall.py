@@ -6,7 +6,7 @@ import math
 import re
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from itertools import zip_longest
 from typing import TYPE_CHECKING
 
@@ -850,9 +850,20 @@ async def recall(
                 continue
         candidates.append(row)
 
-    episode_rows = [] if records_on_request else list((await session.execute(select(MemoryEpisode).where(
-        MemoryEpisode.subject_id.in_(subjects), MemoryEpisode.archived_at.is_(None), active_source(MemoryEpisode),
-    ).order_by(MemoryEpisode.occurred_at.desc(), MemoryEpisode.id.asc()).limit(_EPISODE_LIMIT))).scalars())
+    episode_rows: list[MemoryEpisode] = []
+    if not records_on_request:
+        # A busy audience must not use another audience's recent-episode slots.
+        # Keep the per-row checks below, including any dynamic caller veto.
+        query_episodes = select(MemoryEpisode).where(
+            MemoryEpisode.subject_id.in_(subjects), MemoryEpisode.archived_at.is_(None),
+            MemoryEpisode.visibility.in_(allowed), active_source(MemoryEpisode),
+            MemoryEpisode.occurred_at > now - timedelta(days=service.write_retention_days()),
+        )
+        if audience is not None:
+            query_episodes = query_episodes.where(audience.episode_predicate())
+        episode_rows = list(await session.scalars(query_episodes.order_by(
+            MemoryEpisode.occurred_at.desc(), MemoryEpisode.id.asc(),
+        ).limit(_EPISODE_LIMIT)))
     diag.episode_fetched = len(episode_rows)
     episodes = [
         ep for ep in episode_rows if ep.visibility in allowed
