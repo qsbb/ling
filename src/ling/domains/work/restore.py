@@ -1,9 +1,5 @@
 """Reconcile a restored work queue offline, before starting either writer."""
 
-import asyncio
-import json
-import sys
-
 from sqlalchemy import inspect, select, update
 
 from ling.domains.knowledge.service import KnowledgeService
@@ -68,17 +64,5 @@ async def quarantine(db, markers):
         record(db, w, "restore_review")
 
 
-async def main(markers):
-    from ling.config import Settings
-    from ling.infra.db import dispose_engine, init_engine, session_scope
-
-    init_engine(Settings())
-    try:
-        async with session_scope() as db:
-            await quarantine(db, markers)
-    finally:
-        await dispose_engine()
-
-
 if __name__ == "__main__":
-    asyncio.run(main(json.load(sys.stdin)))
+    raise SystemExit("请使用配套的整包恢复工具调用 ling.kernel.work.restore")

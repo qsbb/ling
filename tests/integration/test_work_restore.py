@@ -11,10 +11,10 @@ import pytest
 from deploy.backup import restore_full
 from sqlalchemy.engine import make_url
 
-from ling.domains.work.restore import quarantine
 from ling.infra.db import session_scope
 from ling.infra.models import WorkRow
 from ling.kernel.work import children, delivery
+from ling.kernel.work.restore import quarantine
 from tests.integration.test_migrations import (
     _current_version,
     _execute,

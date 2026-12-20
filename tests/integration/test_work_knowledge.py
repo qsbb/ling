@@ -309,7 +309,7 @@ async def test_old_client_or_material_edit_does_not_grant_work_access(logged_in,
 
 
 async def test_restore_suspends_background_use_of_personal_items_only(logged_in):
-    from ling.domains.work.restore import quarantine
+    from ling.kernel.work.restore import quarantine
 
     e = logged_in
     shared = await fact("lilac", "共享条目")

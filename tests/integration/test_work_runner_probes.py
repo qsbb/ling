@@ -10,10 +10,9 @@ import pytest
 from sqlalchemy import select
 
 from ling.capabilities import agent_runners as runners
-from ling.domains.work import restore
 from ling.infra.db import session_scope
 from ling.infra.models import WorkAttempt, WorkRow, utcnow
-from ling.kernel.work import runtime
+from ling.kernel.work import restore, runtime
 from tests.integration.test_work import configure
 from tests.unit.test_agent_runners import PEER
 

@@ -5,10 +5,10 @@ from datetime import timedelta
 import pytest
 from sqlalchemy import select
 
-from ling.domains.work.restore import quarantine
 from ling.infra.db import session_scope
 from ling.infra.models import Message, WorkAttempt, WorkRow, utcnow
 from ling.kernel.work import delivery
+from ling.kernel.work.restore import quarantine
 from tests.integration.test_work import Model, advance, command, get, post
 from tests.integration.test_work_branches import decide
 

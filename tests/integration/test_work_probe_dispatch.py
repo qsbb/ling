@@ -207,7 +207,7 @@ async def test_a_probe_does_not_create_or_replace_the_parents_review(
     ["version", "wrong-cli", "protocol", "flag", "interface", "late", "no-time", "restore", "none"],
 )
 async def test_only_the_same_completed_worker_probe_is_reusable(logged_in, monkeypatch, problem):
-    from ling.domains.work import restore
+    from ling.kernel.work import restore
 
     e = logged_in
     host = await start(e, monkeypatch)
