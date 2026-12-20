@@ -1179,6 +1179,7 @@ class ConversationService:
         state: TurnState,
         *,
         target: ReplyReceiptTarget | None = None,
+        recall_performed: bool = False,
         error_code: ErrorCode | None = None,
         error_detail: str | None = None,
         model_label: str | None = None,
@@ -1192,6 +1193,9 @@ class ConversationService:
             allowed = {TurnState.pending} if state is TurnState.streaming else {TurnState.streaming}
             if state is TurnState.stopped:
                 allowed.update({TurnState.stopping, TurnState.pending})
+            elif state is TurnState.completed and recall_performed:
+                # A stop racing a completed withdrawal cannot undo its receipt.
+                allowed.add(TurnState.stopping)
             if not turn or turn_id != target.turn_id or turn.state not in allowed:
                 raise TurnAttemptChanged(turn_id)
         turn.state = state.value
@@ -1224,14 +1228,18 @@ class ConversationService:
         await self._session.flush()
         return bool(getattr(result, "rowcount", 0))
 
-    async def claim_external_command(self, target: ReplyReceiptTarget) -> str:
-        """Reserve once before handing a command to an external process."""
+    async def reserve_external_action(
+        self, target: ReplyReceiptTarget, *, recall_message_id: str | None = None,
+    ) -> str:
+        """Reserve once before an action whose effects outlive the turn transaction."""
         turn = await self._lock_reply_attempt(target)
         if not turn or turn.state != TurnState.streaming.value:
             raise TurnAttemptChanged(target.turn_id)
+        recall = recall_message_id is not None
         command_id = await self._session.scalar(
             insert(IdempotencyKey).values(
-                id=new_id("plgreq"), scope="turn.external_command", key=turn.id,
+                id=new_id("recall" if recall else "plgreq"), key=turn.id,
+                scope="turn.recall" if recall else "turn.external_command", result_ref=recall_message_id,
             ).on_conflict_do_nothing(index_elements=["scope", "key"]).returning(IdempotencyKey.id)
         )
         if command_id is None:
@@ -1249,7 +1257,7 @@ class ConversationService:
     async def has_nonrepeatable_action(self, turn_id: str) -> bool:
         # A new attempt would use a new message ID and bypass per-message TTS deduplication.
         command = select(IdempotencyKey.id).where(
-            IdempotencyKey.scope == "turn.external_command", IdempotencyKey.key == turn_id,
+            IdempotencyKey.scope.in_(("turn.external_command", "turn.recall")), IdempotencyKey.key == turn_id,
         ).exists()
         speech = select(SpeechSynthesisJob.id).join(
             Message, Message.id == SpeechSynthesisJob.message_id,

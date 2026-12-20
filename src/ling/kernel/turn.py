@@ -1597,7 +1597,7 @@ class TurnCoordinator:
                             # The command may outlive a rolled-back reply. Commit the reservation
                             # separately so neither a stop nor a retry can send it twice.
                             async with independent_session_scope() as reservation:
-                                command_id = await ConversationService(reservation).claim_external_command(
+                                command_id = await ConversationService(reservation).reserve_external_action(
                                     settlement.target,
                                 )
                             permitted = await external_allowed(
@@ -1995,6 +1995,12 @@ class TurnCoordinator:
                                 except Exception:  # noqa: BLE001 - 外发闸不可用时不能操作平台
                                     may_recall = False
                             if may_recall:
+                                # The target has its own durable receipt. Also bind the
+                                # requesting turn so a rollback cannot pick another target.
+                                async with independent_session_scope() as reservation:
+                                    await ConversationService(reservation).reserve_external_action(
+                                        settlement.target, recall_message_id=choice.message_id,
+                                    )
                                 result = await execute_recall(
                                     offer, choice, connector=recall_connector, cancelled=cancelled,
                                 )
@@ -4112,6 +4118,7 @@ class TurnCoordinator:
             turn_id,
             state,
             target=settlement.target,
+            recall_performed=recall_result is not None and recall_result["state"] != "rejected",
             error_code=code,
             error_detail=error.message if error else None,
             model_label=target_label,

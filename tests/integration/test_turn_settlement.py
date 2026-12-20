@@ -19,6 +19,12 @@ from tests.integration.test_external_plugins_turn import (
     plugin_server,  # noqa: F401
     wiring,
 )
+from tests.integration.test_self_recall import (
+    CONTINUE,
+    RECALL,
+    _web,
+    dialogue,  # noqa: F401
+)
 from tests.regression.chat_fixture import (
     FIRST,
     SECOND,
@@ -307,3 +313,54 @@ async def test_confirm_before_announcement_and_keep_live_deltas(logged_in, monke
     response = await logged_in.client.post(path, json=INPUT)
     assert response.status_code == 200
     assert sequence.index("delta") < sequence.index("committed") < sequence.index("turn.completed")
+
+
+@pytest.mark.parametrize("mode", ["commit", "ack", "stop"])
+async def test_recall_survives_turn_commit_interruption(
+    logged_in, monkeypatch, dialogue, mode,  # noqa: F811
+):
+    dialogue.replies.extend(["第一条", "第二条"])
+    dialogue.decisions.extend([(CONTINUE, "stop"), (RECALL, "stop")])
+    wid = await new_window(logged_in)
+    first = (await _web(logged_in, wid, "first"))[-1][1]["message"]["message_id"]
+    second = (await _web(logged_in, wid, "second"))[-1][1]["message"]["message_id"]
+    if mode == "stop":
+        from ling.kernel import turn
+
+        withdraw = turn.execute_recall
+        hits = []
+
+        async def stop_after_receipt(*args, **kwargs):
+            result = await withdraw(*args, **kwargs)
+            async with db.independent_session_scope() as reader:
+                tid = await reader.scalar(select(Turn.id).where(
+                    Turn.window_id == wid, Turn.client_turn_id == "withdraw",
+                ))
+            stop = await logged_in.client.post(f"/v1/turns/{tid}/stop?attempt=1")
+            if stop.json()["state"] == "stopping":
+                hits.append(mode)
+            return result
+
+        monkeypatch.setattr(turn, "execute_recall", stop_after_receipt)
+    else:
+        hits = _fault(monkeypatch, mode)
+    expected = "turn.failed" if mode == "commit" else "turn.completed"
+    events = await _web(logged_in, wid, "withdraw", expected=expected)
+    assert hits == [mode]
+    assert [name for name, _ in events if name in TERMINAL] == [expected]
+    done = events[-1][1]
+    tid = done["turn_id"]
+    replay = (await _web(logged_in, wid, "withdraw", expected=expected))[-1][1]
+    resume = await read_sse(await logged_in.client.get(f"/v1/turns/{tid}/resume?attempt=1"))
+    if mode != "commit":
+        result = done["recall_result"]
+        assert result["state"] == "recalled" and result["message_id"] == second
+        assert result == replay["recall_result"] == resume[-1][1]["recall_result"]
+    else:
+        assert done["error"]["retriable"] is replay["error"]["retriable"] is False
+        assert resume[-1][1]["retriable"] is False
+    assert (await logged_in.client.post(f"/v1/turns/{tid}/retry?attempt=1")).status_code == 409
+    assert dialogue.calls == ["language", "behavior", "language", "behavior"]
+    async with db.independent_session_scope() as reader:
+        assert (await reader.get(Message, second)).recall_state == "recalled"
+        assert (await reader.get(Message, first)).recall_state is None
