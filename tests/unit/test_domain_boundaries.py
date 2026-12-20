@@ -147,10 +147,6 @@ ALLOWED: dict[tuple[str, str], str] = {
     ("persona/profile_import.py", "ling.domains.role_inheritance.service"): (
         "人设导入复用角色继承服务公开的文档分段及证据锚点校验，避免重复解析不可信文档。"
     ),
-    ("intent/self_source.py", "ling.domains.memory.service"): (
-        "Self-motivated intents verify a memory through its public active-source and retention rules; "
-        "the intent domain never writes another domain’s memory."
-    ),
     ("proactive/service.py", "ling.domains.presence.service"): (
         "普通主动联系经 resting_now 复核实际休息，不读取任何私人体感或日程原文。"
     ),
@@ -240,9 +236,6 @@ ALLOWED: dict[tuple[str, str], str] = {
     ),
     ("memory/service.py", "ling.domains.conversation.service"): (
         "角色感受和固定回复复用对话域的只读判据，核对轮次、撤回和所引用来源。"
-    ),
-    ("memory/service.py", "ling.domains.media.service"): (
-        "素材整理衍生的情节沿用媒体域的授权主体与版本判据。"
     ),
     ("memory/library.py", "ling.domains.media.service"): (
         "记忆库只读取当前媒体授权允许的素材摘要及其可信来源。"

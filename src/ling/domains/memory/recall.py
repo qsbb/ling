@@ -21,12 +21,12 @@ from ling.domains.memory.recall_query import (
     is_progress_update,
     needs_recent_topic,
 )
+from ling.domains.memory_sources import ACTOR_IMPRESSION_SLOT
 from ling.infra.models import MemoryEntityRow, MemoryEpisode, MemoryRow, User, Window
 
 if TYPE_CHECKING:
     from ling.domains.memory.service import MemoryAudience, MemoryService
 
-ACTOR_IMPRESSION_SLOT = "actor_impression"
 _PROCEDURE_SOURCE_SLOT = "knowledge_procedure"
 
 

@@ -104,7 +104,7 @@ async def source_visibility(
         )
     if prefix == "memory" and window_id and subject_id:
         from ling.domains.audience import AudienceSnapshot
-        from ling.domains.memory.service import MemoryService, active_source
+        from ling.domains.memory_sources import active_source, effective_retention_days
         from ling.infra.memory_privacy import open_purge_exists
         from ling.settings.service import published_memory_policy
 
@@ -138,7 +138,8 @@ async def source_visibility(
             )
         )
         if memory and audience.memory_row_visible(memory):
-            service = MemoryService(session, policy=await published_memory_policy(session))
-            if memory.created_at + timedelta(days=service.effective_retention_days(memory)) > now:
+            policy = await published_memory_policy(session)
+            days = effective_retention_days(memory, max_retention_days=policy.max_retention_days)
+            if memory.created_at + timedelta(days=days) > now:
                 return memory.visibility
     return None
