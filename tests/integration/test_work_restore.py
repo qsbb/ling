@@ -107,12 +107,15 @@ def test_downgrade_preserves_work_and_offline_restore_replays_markers(monkeypatc
             def local(*args, source=None, **kwargs):
                 if args[0] == "exec":
                     return query(target, args[-1])
-                assert args[-2:] == ("-m", "ling.domains.work.restore")
+                entry = args[args.index("fixture") + 1:]
+                assert entry == restore_full.restore_entrypoint(
+                    "ling.kernel.work.restore", "ling.domains.work.restore"
+                )
                 assert (
                     "fixture" not in source.read_text() and len(json.loads(source.read_text())) == 3
                 )
                 subprocess.run(
-                    [sys.executable, *args[-2:]],
+                    [sys.executable, *entry],
                     input=source.read_bytes(),
                     check=True,
                     env={

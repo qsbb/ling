@@ -436,6 +436,32 @@ def replay_directions(
     )
 
 
+# Restore runs inside the image saved with the database. Select an available
+# entry before running any recovery code. Import and execution errors must escape.
+RESTORE_ENTRYPOINT = """
+import sys
+from importlib.util import find_spec
+from runpy import run_module
+
+current, legacy = sys.argv[1:]
+del sys.argv[1:]
+parts = current.split(".")
+for length in range(1, len(parts) + 1):
+    spec = find_spec(".".join(parts[:length]))
+    if spec is None or (length < len(parts) and spec.submodule_search_locations is None):
+        target = legacy
+        break
+else:
+    target = current
+run_module(target, run_name="__main__", alter_sys=True)
+"""
+
+
+def restore_entrypoint(current: str, legacy: str) -> tuple[str, ...]:
+    """Use fixed module names as arguments. The marker document stays on stdin."""
+    return "-c", RESTORE_ENTRYPOINT, current, legacy
+
+
 def quarantine_work(
     container: str, stage: Path, image: str, postgres: dict[str, str], original: Stack | None,
     *, replay_image: str | None = None,
@@ -463,7 +489,8 @@ def quarantine_work(
     docker(
         "run", "--rm", "-i", "--pull", "never", "--network", f"container:{container}",
         "-e", "LING_DATABASE_URL", "--entrypoint", "python", image,
-        "-m", "ling.domains.work.restore", source=request,
+        *restore_entrypoint("ling.kernel.work.restore", "ling.domains.work.restore"),
+        source=request,
         values={"LING_DATABASE_URL": f"postgresql+asyncpg://ling:{password}@127.0.0.1/ling"},
         timeout=180,
     )
