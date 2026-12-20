@@ -24,6 +24,8 @@ export class StreamAbortError extends Error {
 }
 
 export interface ConsumeOptions {
+  /** 轮次只接受以空行结束的 JSON 对象，不能凭截断帧的事件名推定终态。 */
+  strictFrames?: boolean;
   /** 外部取消（切换会话、卸载组件）。 */
   signal?: AbortSignal;
   /** 无新数据的超时毫秒数；0 表示不设超时。 */
@@ -54,7 +56,7 @@ function idleTimer(ms: number): IdleTimer {
   };
 }
 
-function parseBlock(raw: string): SseEvent | null {
+function parseBlock(raw: string, strict = false): SseEvent | null {
   let event = 'message';
   const dataLines: string[] = [];
   for (const line of raw.split('\n')) {
@@ -74,11 +76,14 @@ function parseBlock(raw: string): SseEvent | null {
   let data: Record<string, unknown>;
   try {
     const parsed: unknown = JSON.parse(rawData);
-    data =
-      parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)
-        ? (parsed as Record<string, unknown>)
-        : { value: parsed };
+    if (parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      data = parsed as Record<string, unknown>;
+    } else {
+      if (strict) return null;
+      data = { value: parsed };
+    }
   } catch {
+    if (strict) return null;
     data = { raw: rawData };
   }
   return { event, data };
@@ -131,7 +136,7 @@ export async function consumeSse(
       while (boundary >= 0) {
         const block = buffer.slice(0, boundary);
         buffer = buffer.slice(boundary + 2);
-        const event = parseBlock(block);
+        const event = parseBlock(block, options.strictFrames);
         if (event) onEvent(event);
         boundary = buffer.indexOf('\n\n');
       }
@@ -139,7 +144,7 @@ export async function consumeSse(
 
     if (options.signal?.aborted) throw new StreamAbortError();
     buffer = (buffer + decoder.decode()).replace(/\r\n/g, '\n').trim();
-    if (buffer) {
+    if (buffer && !options.strictFrames) {
       const event = parseBlock(buffer);
       if (event) onEvent(event);
     }

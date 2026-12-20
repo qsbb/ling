@@ -15,6 +15,8 @@
  * 帧形状照后端 `resume_turn` 的真实输出：`turn.resumed` / `delta`（带 sequence）
  * / `turn.finished`（只有 state，没有 decision、没有 message）。
  */
+import { readFileSync } from 'node:fs';
+import { URL as NodeURL } from 'node:url';
 import { act, cleanup, fireEvent, render, renderHook, waitFor } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { MessageList } from './components/MessageList';
@@ -539,4 +541,128 @@ it('从历史接回后停止使用服务端尝试号，被拒时不清空消息'
   expect(result.current.activeTurn?.state).toBe('streaming');
   expect(result.current.messages[0]?.text).toBe('在吗');
   expect(result.current.notice?.text).toContain('拒绝');
+});
+
+describe('两端共用的轮次回执', () => {
+  // The production Web build runs tsc without the repository's test fixtures.
+  const samples: { resume: Record<string, Frame[]>; stop: Record<string, object> } =
+    JSON.parse(readFileSync(new NodeURL('../../../tests/fixtures/turn_receipts.json', import.meta.url), 'utf8'));
+  const frames = (name: string) => {
+    const data = samples.resume[name];
+    if (!data) throw new Error(`Missing resume fixture: ${name}`);
+    return data;
+  };
+  const start = (legacy: boolean) => [
+    { event: 'turn.started', data: { turn_id: 't', state: 'streaming', ...(!legacy && { attempt: 2 }) } },
+    { event: 'delta', data: { turn_id: 't', text: '半句' } },
+  ];
+
+  it.each(['snapshot', 'duplicate', 'legacy', 'deferred', 'failed', 'stopped'] as const)(
+    '通过真实续传处理 %s', async key => {
+      const calls = installRoutes({
+        send: () => sse(start(key === 'legacy')),
+        resume: () => sse(frames(key)),
+        messages: () => [],
+      });
+      const { result } = await mountChat();
+      act(() => result.current.send('在吗'));
+      await waitFor(() => expect(result.current.live).toBeNull());
+      expect(calls.filter(c => c.includes('/resume'))).toEqual([
+        'GET /v1/turns/t/resume?since=0' + (key === 'legacy' ? '' : '&attempt=2'),
+      ]);
+      const actors = result.current.messages.filter(m => m.role === 'actor');
+      if (key === 'deferred') {
+        expect(actors).toHaveLength(0);
+        expect(result.current.messages.at(-1)?.silenceReason).toContain('等会儿再回');
+      } else if (key === 'failed' || key === 'stopped') {
+        expect(actors).toMatchObject([{ state: key, text: '半句', retriable: true }]);
+      } else {
+        expect(actors).toMatchObject([{ state: 'completed', text: '完整答复' }]);
+      }
+    },
+  );
+
+  it.each(['missing', 'invalid', 'late', 'truncated', 'stopping'] as const)(
+    '续传 %s 时保留已有文本，继续查同一尝试', async key => {
+      let rounds = 0;
+      const calls = installRoutes({
+        send: () => sse(start(false)),
+        resume: () => {
+          if (++rounds > 1) return sse(frames('snapshot'));
+          if (key === 'missing') return sse([...frames('missing'), ...frames('legacy').slice(-1)]);
+          if (key !== 'truncated') return sse(frames(key));
+          const raw = encode([...frames('truncated'), frames('failed')[1]!]);
+          return new Response(raw.slice(0, -2));
+        },
+        messages: () => [],
+      });
+      const { result } = await mountChat();
+      act(() => result.current.send('在吗'));
+      await waitFor(() => expect(rounds).toBe(1));
+      expect(result.current.live?.state).toBe(key === 'stopping' ? 'stopping' : 'checking');
+      expect(result.current.messages.at(-1)).toMatchObject({ text: '半句', retriable: false });
+      await waitFor(() => expect(result.current.live).toBeNull(), { timeout: 3000 });
+      expect(calls.filter(c => c.includes('/resume'))).toEqual(Array(2).fill('GET /v1/turns/t/resume?since=0&attempt=2'));
+      expect(result.current.messages.at(-1)).toMatchObject({ text: '完整答复', state: 'completed' });
+    },
+  );
+
+  it.each([[409, '无法核对这次尝试'], [403, '当前无法访问']] as const)(
+    '续传被拒 %s 后保留进度并按原因提示', async (status, message) => {
+      const calls = installRoutes({
+        send: () => sse(start(false)),
+        resume: () => json({ error: { message: '不要展示服务端细节' } }, status),
+        messages: () => [],
+      });
+      const { result } = await mountChat();
+      act(() => result.current.send('在吗'));
+      await waitFor(() => expect(result.current.live).toBeNull());
+      expect(calls.filter(c => c.includes('/resume'))).toHaveLength(1);
+      expect(result.current.messages.at(-1)).toMatchObject({ text: '半句', retriable: false });
+      expect(result.current.notice?.text).toContain(message);
+      expect(result.current.notice?.text).not.toContain('不要展示');
+    },
+  );
+
+  it.each(['stopping', 'failed', 'completed', 'stopped', 'missing', 'late', 'invalid', 'legacy',
+    'unbound', 'badSignal', 'conflict', 'denied'] as const)(
+    '停止请求 %s 不依赖 was_running', async key => {
+      let stream!: ReadableStreamDefaultController<Uint8Array>;
+      const calls = installRoutes({
+        send: () => new Response(new ReadableStream({ start(controller) {
+          stream = controller;
+          controller.enqueue(encode(start(key === 'legacy')));
+        } })),
+        stop: () => {
+          if (key === 'conflict') return conflict();
+          if (key === 'denied') return json({}, 403);
+          if (key === 'unbound') return json(samples.stop.legacy);
+          if (key === 'badSignal') return json({ ...samples.stop.stopped, was_running: 'true' });
+          return json(samples.stop[key]);
+        },
+        resume: () => sse(frames('stopped')),
+        messages: () => [],
+      });
+      const { result } = await mountChat();
+      act(() => result.current.send('在吗'));
+      await waitFor(() => expect(result.current.messages.at(-1)?.text).toBe('半句'));
+      await act(async () => { await result.current.stop(); });
+      expect(calls).toContain('POST /v1/turns/t/stop' + (key === 'legacy' ? '' : '?attempt=2'));
+      const pending = ['late', 'missing', 'invalid', 'unbound', 'badSignal', 'conflict', 'denied'].includes(key);
+      if (pending) {
+        expect(result.current.live?.state).toBe('streaming');
+        const detail = key === 'conflict' ? '尝试已失效' : key === 'denied' ? '请求被拒绝' : '确认';
+        expect(result.current.notice?.text).toContain(detail);
+        stream.enqueue(encode([{ event: 'turn.completed', data: { turn_id: 't', attempt: 2, state: 'completed' } }]));
+        stream.close();
+      } else if (key === 'stopping') {
+        expect(result.current.live?.state).toBe('stopping');
+        stream.close();
+      }
+      await waitFor(() => expect(result.current.live).toBeNull());
+      const state = pending ? 'completed'
+        : key === 'stopping' || key === 'legacy' ? 'stopped' : key;
+      expect(result.current.messages.at(-1)).toMatchObject({ state, text: '半句' });
+    },
+  );
 });

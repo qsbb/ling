@@ -20,6 +20,7 @@ import type { VoiceMessageView } from './components/VoicePlayer';
 import { newClientTurnId } from './format';
 import { navigate, routePath, sessionMode } from './route';
 import { consumeSse, StreamAbortError } from './sse';
+import { isResumeFrame, readStopReceipt } from './turnContract';
 import {
   attemptOf, buildRecoveredFinal, followTurnResume, isTerminalState, matchesTurn,
   type TurnReceipt,
@@ -263,6 +264,11 @@ export interface Notice {
 function optionalText(value: string | null | undefined): string | null {
   const text = (value ?? '').trim();
   return text || null;
+}
+
+function stopError(error: unknown): string {
+  if (!rejected(error)) return '未能确认停止结果。';
+  return error.status === 409 ? '停止请求被拒绝，本次尝试已失效。' : '停止请求被拒绝。';
 }
 
 function rejected(error: unknown): error is ApiError {
@@ -1516,8 +1522,13 @@ export function useChat(
         }
         patchLive({ stopRequested: true });
         try {
-          const result = await api.stopTurn(turnId, attempt);
+          const result = readStopReceipt(await api.stopTurn(turnId, attempt), attempt);
           if (!owned() || terminal) return;
+          if (!result) {
+            patchLive({ stopRequested: false });
+            setNotice({ kind: 'info', text: '尚未确认停止，继续接收本轮结果。' });
+            return;
+          }
           if (result.turn_id !== turnId || !matchesTurn(result, turnId, attempt)) {
             setNotice({ kind: 'info', text: '停止回执与本次请求不符，尚未确认停止。' });
             patchLive({ stopRequested: false });
@@ -1541,7 +1552,7 @@ export function useChat(
         } catch (error) {
           if (!owned() || terminal) return;
           patchLive({ stopRequested: false });
-          setNotice({ kind: 'error', text: rejected(error) ? '停止请求被拒绝。' : '未能确认停止结果。' });
+          setNotice({ kind: 'error', text: stopError(error) });
         }
       };
 
@@ -1636,7 +1647,7 @@ export function useChat(
             showChecking();
             break;
           case 'turn.deferred':
-            deferredInfo = event.data as unknown as TurnDeferredData;
+            if (isResumeFrame(event) && event.event === 'turn.deferred') deferredInfo = event.data;
             break;
           case 'turn.completed':
           case 'turn.stopped':
@@ -1655,6 +1666,7 @@ export function useChat(
         }
       };
 
+      let unresolved = '结果尚未确认，请刷新消息核对。';
       const recoverViaResume = async (id: string) => {
         window.clearTimeout(stopTimer);
         following = true;
@@ -1678,7 +1690,12 @@ export function useChat(
             }
           },
         });
-        if (outcome.kind !== 'finished' || !owned() || terminal) return;
+        if (!owned() || terminal) return;
+        if (outcome.kind === 'gave_up') {
+          if (outcome.reason === 'conflict') unresolved = '无法核对这次尝试，正在读取最新消息。';
+          if (outcome.reason === 'forbidden') unresolved = '当前无法访问这轮对话，请核对账号和消息。';
+          return;
+        }
         const { progress } = outcome;
         attempt = progress.attempt;
         deferredInfo = progress.deferred ?? deferredInfo;
@@ -1720,7 +1737,7 @@ export function useChat(
             ? await api.sendTurn(sessionId, clientTurnId ?? '', options.text ?? '', reader.signal, options.sendOptions)
             : await api.retryTurn(turnId ?? '', reader.signal, options.retryAttempt);
           streamServerNowMs = serverNowMsFromResponse(response);
-          await consumeSse(response, handleEvent, { signal: reader.signal, idleMs: STREAM_IDLE_MS });
+          await consumeSse(response, handleEvent, { signal: reader.signal, idleMs: STREAM_IDLE_MS, strictFrames: true });
         } catch (error) {
           if (!owned() || terminal) return;
           if (rejected(error)) {
@@ -1751,7 +1768,7 @@ export function useChat(
         else if (kind === 'send') updateUser({ checking: true, retriable: false });
         setNotice({ kind: 'info', text: superseded
           ? '本次尝试已被替换，正在读取最新消息。'
-          : '结果尚未确认，请刷新消息核对。' });
+          : unresolved });
         await loadMessages(sessionId);
       } finally {
         window.clearTimeout(stopTimer);
@@ -1995,9 +2012,12 @@ export function useChat(
       && !liveRef.current && activeTurnRef.current?.turn_id === current.turn_id
       && activeTurnRef.current.attempt === current.attempt;
     try {
-      const result = await api.stopTurn(current.turn_id, attemptOf(current));
+      const attempt = attemptOf(current);
+      const result = readStopReceipt(await api.stopTurn(current.turn_id, attempt), attempt);
       if (!owned()) return;
-      if (result.turn_id !== current.turn_id || !matchesTurn(result, current.turn_id, attemptOf(current))) {
+      if (!result) {
+        setNotice({ kind: 'info', text: '尚未确认停止，正在读取最新消息。' });
+      } else if (result.turn_id !== current.turn_id || !matchesTurn(result, current.turn_id, attempt)) {
         setNotice({ kind: 'info', text: '停止回执与本次请求不符，尚未确认停止。' });
       } else if (result.state === 'stopping') {
         setActiveTurn({ ...current, state: 'stopping' });
@@ -2010,7 +2030,7 @@ export function useChat(
       await loadMessages(sessionId);
     } catch (error) {
       if (!owned()) return;
-      setNotice({ kind: 'error', text: rejected(error) ? '停止请求被拒绝。' : '未能确认停止结果。' });
+      setNotice({ kind: 'error', text: stopError(error) });
       await loadMessages(sessionId);
     }
   }, [loadMessages]);

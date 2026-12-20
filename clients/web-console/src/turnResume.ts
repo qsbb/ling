@@ -18,27 +18,11 @@
  * 隔一会儿按游标再要一次，直到 `turn.finished`、连续失败或超时。
  */
 import { consumeSse, StreamAbortError } from './sse';
+import { isResumeFrame, isTerminalState, matchesTurn, readRecallResult } from './turnContract';
 import type { ChatMessage, SseEvent, TurnDeferredData, TurnFinalData } from './types';
 
-export type TerminalState = 'completed' | 'failed' | 'stopped';
+export { attemptOf, isTerminalState, matchesTurn, type TerminalState } from './turnContract';
 export type TurnReceipt = TurnFinalData & { attempt?: number; retriable?: boolean };
-
-export function isTerminalState(value: unknown): value is TerminalState {
-  return value === 'completed' || value === 'stopped' || value === 'failed';
-}
-
-/** 老版服务端可能省略尝试号；不得把未知当作第一次。 */
-export function attemptOf(data: object): number | null {
-  const value = 'attempt' in data ? data.attempt : null;
-  return typeof value === 'number' && Number.isSafeInteger(value) && value > 0 ? value : null;
-}
-
-export function matchesTurn(data: object, turnId: string | null, attempt: number | null): boolean {
-  if ('turn_id' in data && turnId && data.turn_id !== turnId) return false;
-  if (!('attempt' in data) || data.attempt == null) return true;
-  const actual = attemptOf(data);
-  return actual !== null && (attempt === null || actual === attempt);
-}
 
 export interface ResumeProgress {
   turnId?: string;
@@ -63,61 +47,37 @@ export function initialResumeProgress(text: string): ResumeProgress {
   return { text, cursor: 0, attempt: null, state: null, finished: false };
 }
 
-function numberField(data: Record<string, unknown>, key: string): number | null {
-  const value = data[key];
-  return typeof value === 'number' && Number.isFinite(value) ? value : null;
-}
-
-function stringField(data: Record<string, unknown>, key: string): string | null {
-  const value = data[key];
-  return typeof value === 'string' ? value : null;
-}
-
 /** 把一帧续传事件折进进度里。纯函数：同一帧重复到达不会让正文重复。 */
 export function applyResumeEvent(progress: ResumeProgress, event: SseEvent): ResumeProgress {
-  const data = event.data;
-  const turnId = progress.turnId ?? stringField(data, 'turn_id') ?? undefined;
-  if (!matchesTurn(data, turnId ?? null, progress.attempt) || progress.finished) return progress;
-  const attempt = attemptOf(data) ?? progress.attempt;
-  const current = { ...progress, turnId, attempt };
-  switch (event.event) {
-    case 'turn.resumed': {
-      const reset = data.complete === true && (numberField(data, 'from') ?? 0) === 0;
+  if (progress.finished || !isResumeFrame(event)) return progress;
+  const { event: name, data } = event;
+  const turnId = progress.turnId ?? data.turn_id;
+  if (!matchesTurn(data, turnId ?? null, progress.attempt)) return progress;
+  const current = { ...progress, turnId, attempt: data.attempt ?? progress.attempt };
+  switch (name) {
+    case 'turn.resumed':
       return {
         ...current,
-        state: stringField(data, 'state') ?? progress.state,
-        retriable: typeof data.retriable === 'boolean' ? data.retriable : progress.retriable,
-        ...(reset ? { text: '', cursor: 0 } : {}),
+        state: data.state ?? progress.state,
+        retriable: data.retriable ?? progress.retriable,
+        ...(data.complete && data.from === 0 ? { text: '', cursor: 0 } : {}),
       };
-    }
     case 'turn.deferred':
-      return { ...current, deferred: data as unknown as TurnDeferredData };
-    case 'turn.snapshot': {
-      // 片段已清理，服务端给的是权威快照：整段替换，不是追加。
-      const text = stringField(data, 'text');
-      return text === null ? progress : { ...current, text };
-    }
-    case 'delta': {
-      const chunk = stringField(data, 'text');
-      if (!chunk) return progress;
-      const sequence = numberField(data, 'sequence');
-      if (sequence === null) return { ...current, text: progress.text + chunk };
-      if (sequence <= progress.cursor) return progress;
-      return { ...current, text: progress.text + chunk, cursor: sequence };
-    }
+      return { ...current, deferred: data };
+    case 'turn.snapshot':
+      return { ...current, text: data.text };
+    case 'delta':
+      if (!data.text || (data.sequence !== undefined && data.sequence <= progress.cursor)) return progress;
+      return { ...current, text: progress.text + data.text, cursor: data.sequence ?? progress.cursor };
     case 'turn.finished': {
-      if (!isTerminalState(data.state) || data.superseded === true) return progress;
-      const decision = stringField(data, 'decision') ?? undefined;
-      const recall = data.state === 'completed' && decision === 'recall' && turnId === data.turn_id && turnId
-        ? { turnId, result: data.recall_result as TurnFinalData['recall_result'] }
-        : undefined;
+      if (progress.attempt !== null && data.attempt === undefined) return progress;
+      const recall = data.state === 'completed' && data.decision === 'recall'
+        ? { turnId: data.turn_id, result: readRecallResult(data.recall_result) } : undefined;
       return {
-        ...current, state: data.state, finished: true, decision, recall,
-        retriable: typeof data.retriable === 'boolean' ? data.retriable : progress.retriable,
+        ...current, state: data.state, finished: true, decision: data.decision, recall,
+        retriable: data.retriable ?? progress.retriable,
       };
     }
-    default:
-      return progress;
   }
 }
 
@@ -294,7 +254,7 @@ export async function followTurnResume(options: FollowOptions): Promise<FollowOu
         (event) => {
           progress = applyResumeEvent(progress, event);
         },
-        { signal, idleMs },
+        { signal, idleMs, strictFrames: true },
       );
       consecutiveErrors = 0;
       onProgress?.(progress);
