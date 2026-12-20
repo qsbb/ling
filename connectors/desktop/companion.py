@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from contextlib import suppress
+from collections.abc import Iterator
+from contextlib import contextmanager, suppress
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from time import monotonic
@@ -28,6 +29,15 @@ class DesktopExecutionError(Exception):
     def __init__(self, reason: CompanionIssue) -> None:
         super().__init__(reason)
         self.reason = reason
+
+
+@contextmanager
+def _editor_step() -> Iterator[None]:
+    # A local editor timeout is also an OSError. Keep it distinct from a lost report.
+    try:
+        yield
+    except TimeoutError as exc:
+        raise DesktopExecutionError("editor_error") from exc
 
 
 class NotepadEditor(Protocol):
@@ -73,23 +83,26 @@ class DesktopCompanion:
             await self._notepad(assignment, deadline)
         except DesktopExecutionError as exc:
             await self._abort(assignment, exc.reason)
-        except OSError:
-            await self._abort(assignment, "editor_error")
         except (httpx.HTTPError, TimeoutError):
             # Give up this attempt even if reconnecting is immediate.
             with suppress(httpx.HTTPError, TimeoutError):
                 await self._abort(assignment, "connection_lost")
             raise
+        except OSError:
+            await self._abort(assignment, "editor_error")
 
     async def _notepad(self, task: DesktopAssignment, deadline: float) -> None:
         with TemporaryDirectory(prefix="ling-notepad-", ignore_cleanup_errors=True) as folder:
-            await self.editor.open(Path(folder), deadline)
+            with _editor_step():
+                await self.editor.open(Path(folder), deadline)
             if not await self._report(task, DesktopReport(lease_token=task.lease_token, step="opened")):
                 return
-            self.editor.write(task.text, deadline)
+            with _editor_step():
+                self.editor.write(task.text, deadline)
             if not await self._report(task, DesktopReport(lease_token=task.lease_token, step="written")):
                 return
-            readback = normalize_note(self.editor.read(deadline))
+            with _editor_step():
+                readback = normalize_note(self.editor.read(deadline))
             if readback != task.text:
                 # A changed editor's content is not part of the receipt.
                 raise DesktopExecutionError("readback_mismatch")

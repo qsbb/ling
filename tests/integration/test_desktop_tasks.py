@@ -175,6 +175,100 @@ async def test_companion_never_writes_after_losing_the_step_response(linked, mon
     assert editor.steps == ["opened"]
 
 
+@pytest.mark.parametrize("error", [TimeoutError, httpx.ReadTimeout])
+async def test_lost_written_ack_interrupts_without_repeating_the_write(linked, monkeypatch, error):
+    owner, companion = linked
+    queued = await _queue(owner)
+    post = companion.post
+    reports = []
+    claims = []
+
+    async def lose_written(url, **kwargs):
+        result = await post(url, **kwargs)
+        result.raise_for_status()
+        if url == POLL:
+            claims.append(result.json()["task"])
+            return result
+        assert url == f"{PATH}/companion/tasks/{queued['id']}/report"
+        body = kwargs["json"]
+        assert body["lease_token"] == claims[0]["lease_token"]
+        assert result.json()["accepted"]
+        reports.append((body["step"], body.get("reason")))
+        if body["step"] == "written":
+            committed, = (await owner.get(PATH)).json()["tasks"]
+            assert (committed["state"], committed["step"]) == ("running", "written")
+            if error is TimeoutError:
+                # Let the companion's own request deadline expire after commit.
+                await asyncio.Event().wait()
+            raise httpx.ReadTimeout("lost the write acknowledgement")
+        return result
+
+    monkeypatch.setattr(companion, "post", lose_written)
+    editor = TestEditor()
+    runner = DesktopCompanion(companion, editor)
+    async with asyncio.timeout(desktop.LEASE_SECONDS):
+        with pytest.raises(error):
+            await runner.tick()
+    await runner.tick()
+    status = (await owner.get(PATH)).json()
+    task, = status["tasks"]
+    assert status["paused"] is True
+    assert (task["state"], task["step"], task["reason"]) == ("interrupted", "written", "connection_lost")
+    assert claims[0]["id"] == queued["id"] and claims[1:] == [None]
+    assert reports == [("opened", None), ("written", None), ("aborted", "connection_lost")]
+    assert editor.steps == ["opened", "written"]
+
+
+@pytest.mark.parametrize("error", [OSError, TimeoutError])
+async def test_editor_write_error_does_not_signal_connection_loss(linked, error):
+    owner, companion = linked
+
+    class BrokenEditor(TestEditor):
+        def write(self, text: str, deadline: float) -> None:
+            self.steps.append("write_attempt")
+            raise error("editor unavailable")
+
+    await _queue(owner)
+    editor = BrokenEditor()
+    runner = DesktopCompanion(companion, editor)
+    await runner.tick()
+    await runner.tick()
+    status = (await owner.get(PATH)).json()
+    task, = status["tasks"]
+    assert status["paused"] is False
+    assert (task["state"], task["step"], task["reason"]) == ("failed", "opened", "editor_error")
+    assert editor.steps == ["opened", "write_attempt"]
+
+
+async def test_cancelled_written_report_does_not_abort_or_replay(linked, monkeypatch):
+    owner, companion = linked
+    await _queue(owner)
+    post = companion.post
+    steps = []
+
+    async def cancel_written(url, **kwargs):
+        result = await post(url, **kwargs)
+        if url != POLL:
+            steps.append(kwargs["json"]["step"])
+            assert result.json()["accepted"]
+            if steps[-1] == "written":
+                raise asyncio.CancelledError
+        return result
+
+    monkeypatch.setattr(companion, "post", cancel_written)
+    editor = TestEditor()
+    runner = DesktopCompanion(companion, editor)
+    with pytest.raises(asyncio.CancelledError):
+        await runner.tick()
+    await runner.tick()
+    status = (await owner.get(PATH)).json()
+    task, = status["tasks"]
+    assert status["paused"] is False
+    assert (task["state"], task["step"], task["reason"]) == ("running", "written", None)
+    assert steps == ["opened", "written"]
+    assert editor.steps == ["opened", "written"]
+
+
 async def test_readback_requires_exact_text_order_and_holder(linked):
     owner, companion = linked
     await _queue(owner)
