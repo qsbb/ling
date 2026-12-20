@@ -111,8 +111,19 @@ async def _until(predicate, timeout=3):
 
 async def test_receipt_committed_before_slow_generation_returns(logged_in, monkeypatch):
     timeline = {}
-    release = asyncio.Event()
+    release, scan_finished = asyncio.Event(), asyncio.Event()
     connector = FakeConnector()
+    dispatch = worker._guarded
+
+    async def observe_batch(name, fn, payload):
+        result = await dispatch(name, fn, payload)
+        # 回执可以先于同一批的续发提交。整批结束前不能据一次读库断言没有续发。
+        if name == "delivery.reconcile" and "query_started" in timeline and not scan_finished.is_set():
+            timeline["batch_finished"] = utcnow()
+            scan_finished.set()
+        return result
+
+    monkeypatch.setattr(worker, "_guarded", observe_batch)
 
     async def query(request):
         timeline["query_started"] = utcnow()
@@ -126,9 +137,11 @@ async def test_receipt_committed_before_slow_generation_returns(logged_in, monke
     task, stop = await _start(monkeypatch, logged_in, connector, release, timeline)
     try:
         try:
-            inside = await _until(lambda state, *_: state["ready"] == "succeeded", timeout=1.5)
+            await asyncio.wait_for(scan_finished.wait(), timeout=1.5)
         except TimeoutError:
-            inside = await _snapshot()
+            # 同时记录释放后能否成功，区分调度停滞与夹具里根本没有可查回执。
+            timeline["scan_timeout"] = utcnow()
+        inside = await _snapshot()
         timeline["observed_inside"] = utcnow()
         release.set()
         after = await _until(lambda state, events, *_: (
@@ -150,7 +163,9 @@ async def test_receipt_committed_before_slow_generation_returns(logged_in, monke
     assert timeline["receipt_due"] <= timeline["receipt_claimed"] <= timeline["query_started"]
     assert timeline["query_started"] <= timeline["receipt_written"]
     assert timeline["model_finished"] <= timeline["slow_done"] <= timeline["next_claimed"]
-    assert timeline["receipt_written"] <= timeline["observed_inside"] <= timeline["model_finished"]
+    assert "scan_timeout" not in timeline
+    assert timeline["receipt_written"] <= timeline["batch_finished"]
+    assert timeline["batch_finished"] <= timeline["observed_inside"] <= timeline["model_finished"]
     assert state["plan"] == "proposed" and state["future"] == "uncertain"
     assert events["slow"] == "in_flight" and events["next"] == "pending"
     assert progress["worker_main"]["state"] == "stalled" and progress["worker_main"]["active"] == 1
