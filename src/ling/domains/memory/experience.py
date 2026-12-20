@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import re
+from collections.abc import Collection
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from typing import Literal, Protocol
@@ -16,7 +17,7 @@ from ling.contracts.v1 import MemoryProposal, Origin, Visibility
 from ling.domains.audience import AudienceSnapshot, visibility_set
 from ling.domains.conversation.service import context_sources_available, delivered_reply
 from ling.domains.goals.service import readable_commitment
-from ling.domains.memory.extract import Candidate
+from ling.domains.memory.extract import ALLOWED_SLOTS, Candidate
 from ling.domains.memory.purge import has_open_purge
 from ling.domains.memory.recall import RecallResult, platform_proof
 from ling.domains.memory.recall_query import (
@@ -28,10 +29,12 @@ from ling.domains.memory.service import MemoryService, _topic_tokens, active_sou
 from ling.infra.memory_privacy import active_message
 from ling.infra.models import (
     CommitmentRow,
+    ConsentRule,
     MemoryEpisode,
     MemoryRow,
     Message,
     MessageAttachment,
+    SessionPolicyRow,
     Subject,
     Turn,
     Window,
@@ -40,6 +43,7 @@ from ling.infra.models import (
 from ling.ports.config import MemoryPolicy
 
 PINNED_SLOT = "pinned_message"
+CURRENT_FACT_PREFIX = "current_fact:"
 EXTERNAL_READ_LABELS = {
     "forward": "合并转发", "link": "网页", "file": "文件",
     "audio": "语音转写", "image": "图像描述", "emoji": "表情描述", "video": "视频预览",
@@ -410,7 +414,8 @@ async def current_fact_evidence(
 ) -> RecallResult:
     """Use the same conflict and validity rules for a focused question and a tool call."""
     cross = (
-        window.visibility == "subject_private" and audience.window_visibility == current.window_visibility == window.visibility
+        window.visibility == "subject_private" and audience.revision == current.revision
+        and audience.window_visibility == current.window_visibility == window.visibility
         and audience.window_id == current.window_id == window.id
         and audience.subject_id == current.subject_id == window.subject_id
         and audience.allows_long_term_memory() and current.allows_long_term_memory()
@@ -440,11 +445,19 @@ async def current_fact_evidence(
 
     # A private statement may supply its extracted value, never the source text or a quote handle.
     found = (await session.execute(
-        select(Window, Message.id, MemoryRow.value)
+        select(Window, Message.id, Message.text, MemoryRow.value, MemoryRow.consent_revision, ConsentRule)
         .join(Message, Message.window_id == Window.id)
         .join(MemoryRow, MemoryRow.source_message_id == Message.id)
+        .join(ConsentRule, ConsentRule.subject_id == Window.subject_id)
+        .join(Subject, Subject.id == Window.subject_id)
+        .outerjoin(SessionPolicyRow, SessionPolicyRow.subject_id == Window.subject_id)
         .where(
             MemoryRow.id == hit.memory_id, MemoryRow.source_window_id == Window.id,
+            Subject.merged_into.is_(None), ConsentRule.scope == "memory.cross_device", ConsentRule.granted.is_(True),
+            ConsentRule.updated_at <= audience.frozen_at,
+            or_(ConsentRule.valid_until.is_(None), ConsentRule.valid_until > utcnow()),
+            func.coalesce(SessionPolicyRow.revision, 0) == current.revision,
+            func.coalesce(SessionPolicyRow.mode, "per_window") == current.mode.value,
             Window.subject_id == audience.subject_id, Window.actor_id == window.actor_id,
             Window.persona_id == window.persona_id, Window.visibility == "subject_private",
             Window.archived.is_(False), Window.recovery_owner_subject_id.is_(None),
@@ -455,15 +468,62 @@ async def current_fact_evidence(
     )).one_or_none()
     if not found:
         return RecallResult()
-    source, message_id, value = found
+    source, message_id, text, value, revision, grant = found
     if not value or window.recovery_owner_subject_id or window.contact_unavailable or source.contact_unavailable:
         return RecallResult()
+    bindings = []
     for endpoint in (window, source):
-        if await platform_proof(session, endpoint, audience.subject_id) is None:
+        proof = await platform_proof(session, endpoint, audience.subject_id)
+        if proof is None:
             return RecallResult()
+        bindings.append((
+            endpoint.id, endpoint.actor_id, endpoint.persona_id, endpoint.channel,
+            endpoint.platform_account_ref, endpoint.platform_identity, proof,
+        ))
+    # A new permission or a revised statement cannot revive a previously generated answer.
+    basis = (
+        audience.subject_id, current.revision, grant.id, grant.revision, bindings,
+        message_id, text, hit.memory_id, revision, slot, value,
+    )
+    projection = f"{CURRENT_FACT_PREFIX}{slot}:{hashlib.sha256(repr(basis).encode()).hexdigest()}"
     return replace(result, hits=[replace(
-        hit, text=Candidate(slot, value).text(), source_event_ids=[f"message:{message_id}"],
+        hit, text=Candidate(slot, value).text(), source_event_ids=[f"message:{message_id}", projection],
     )])
+
+
+async def fact_projections_current(
+    session: AsyncSession, *, subject_id: str, window_id: str, sources: Collection[str], policy: MemoryPolicy,
+) -> bool:
+    """Re-run the focused lookup for each borrowed fact before continuing or delivering."""
+    window = await session.get(Window, window_id, populate_existing=True)
+    if (
+        not window or window.archived or window.subject_id != subject_id or window.visibility != "subject_private"
+        or policy.records_on_request or policy.max_injected_memories <= 0
+    ):
+        return False
+    current = await AudienceSnapshot.freeze(
+        session, subject_id=subject_id, window_id=window_id, window_visibility=window.visibility,
+    )
+    if not current.allows_long_term_memory() or not current.cross_device_granted:
+        return False
+    memory = MemoryService(session, policy=policy)
+    facts = {ref for ref in sources if ref.startswith(CURRENT_FACT_PREFIX)}
+    for ref in facts:
+        slot = ref.removeprefix(CURRENT_FACT_PREFIX).partition(":")[0]
+        if slot not in ALLOWED_SLOTS:
+            return False
+        result = await current_fact_evidence(
+            session, memory=memory, window=window, slot=slot, audience=current, current=current,
+        )
+        if not result.hits:
+            return False
+        hit = result.hits[0]
+        if (
+            hit.fact_slot != slot or not hit.source_window_id or hit.source_window_id == window_id
+            or ref not in hit.source_event_ids or not set(hit.source_event_ids).issubset(sources)
+        ):
+            return False
+    return bool(facts)
 
 
 async def search_facts(
@@ -528,8 +588,9 @@ async def search_facts(
     )
     for hit in result.hits:
         if hit.fact_slot == slot and hit.source_window_id and hit.source_window_id != window.id:
+            message, projection = hit.source_event_ids
             return OriginalSearch(
-                "hit", [{"role": "current_fact", "text": hit.text}], fact_source=hit.source_event_ids[0],
+                "hit", [{"role": "current_fact", "text": hit.text}], fact_source=message, projection=projection,
             )
     return local
 
@@ -574,8 +635,6 @@ async def original_projection(
     group_sources: frozenset[str] | None, retention_days: int, now: datetime | None = None,
 ) -> str | None:
     """Bind one use of an exact quote to its speaker, text, route and permission."""
-    from ling.infra.models import SessionPolicyRow
-
     window = await session.get(Window, window_id, populate_existing=True)
     if not window or window.archived or window.recovery_owner_subject_id:
         return None

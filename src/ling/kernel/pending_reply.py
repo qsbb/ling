@@ -8,6 +8,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ling.domains.conversation.context_sources import context_sources_available
+from ling.domains.memory.experience import CURRENT_FACT_PREFIX, fact_projections_current
 from ling.domains.memory.gist_store import projections_current as gists_current
 from ling.domains.memory.gist_store import uses_projection as uses_gist
 from ling.infra.models import Message, Window
@@ -18,7 +19,7 @@ from ling.settings.service import published_memory_policy
 
 
 def uses_projection(sources: Collection[str]) -> bool:
-    return uses_gist(sources) or any(ref.startswith("handoff:") for ref in sources)
+    return uses_gist(sources) or any(ref.startswith(("handoff:", CURRENT_FACT_PREFIX)) for ref in sources)
 
 
 async def projections_current(
@@ -34,8 +35,16 @@ async def projections_current(
         for ref in handoffs:
             if not await service.authorized(ref, subject_id=subject_id, current_window_id=window_id):
                 return False
+    facts = any(ref.startswith(CURRENT_FACT_PREFIX) for ref in sources)
+    if facts and (
+        group_sources is not None or not await fact_projections_current(
+            session, sources=sources, subject_id=subject_id, window_id=window_id,
+            policy=await published_memory_policy(session),
+        )
+    ):
+        return False
     if not uses_gist(sources):
-        return bool(handoffs)
+        return bool(handoffs) or facts
     return await gists_current(
         session, sources=sources, subject_id=subject_id, window_id=window_id, group_sources=group_sources,
     )

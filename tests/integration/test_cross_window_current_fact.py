@@ -85,12 +85,14 @@ async def test_qq_correction_in_authorized_web_lookups_without_a_quote_handle(lo
     assert audience.mode.value == "per_window" and audience.cross_device_granted
     refs = set()
     tool = await recall_current_fact({"slot": "likes"}, audience=audience, context_sources=refs)
-    assert CURRENT in tool and refs == {f"message:{change.id}"}
+    assert CURRENT in tool and f"message:{change.id}" in refs and len(refs) == 2
+    projection = next(ref for ref in refs if ref.startswith("current_fact:"))
     refs.clear()
     evidence = await recall_experience(
         {"slot": "likes", "mode": "current", "query": QUESTION}, audience=audience, context_sources=refs,
     )
-    assert CURRENT in evidence and refs == {f"message:{change.id}"}
+    assert CURRENT in evidence and refs == {f"message:{change.id}", projection}
+    assert projection not in evidence + tool
     for hidden in (INITIAL, CORRECTION, "旧书店", "银鸢编号", old.id, change.id, change.window_id, facts[change.id].id):
         assert hidden not in evidence + tool
     sent = len(remote.sent)
@@ -100,7 +102,8 @@ async def test_qq_correction_in_authorized_web_lookups_without_a_quote_handle(lo
 
     for mode in ("sealed", "per_window"):
         assert (await env.client.put("/v1/isolation", json={"mode": mode})).is_success
-        lookups = await _lookups(await _snapshot(env, await new_window(env)))
+        audience = await _snapshot(env, await new_window(env))
+        lookups = await _lookups(audience)
         assert all((CURRENT in text) == (mode == "per_window") for text in lookups)
 
     notice = qq._event_body(post_type="notice", notice_type="friend_recall", message_id=732002)

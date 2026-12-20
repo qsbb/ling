@@ -95,7 +95,7 @@ def context_sources_available(
     valid = case(
         # An exact lookup only answers that question. Don't replay a quote
         # or an obsolete appointment through a later ordinary prompt or summary.
-        (kind.in_(("gist_original", "gist_plan")), False),
+        (kind.in_(("gist_original", "gist_plan", "current_fact")), False),
         (kind.in_(("gist", "gist_recent")), gist_available),
         (kind == "message", message_available),
         (kind == "shared", message_available & source_id.in_(group_sources)),
@@ -109,7 +109,7 @@ def context_sources_available(
     if delivery_projections:
         available = or_(
             available,
-            kind.in_(("gist", "gist_recent", "gist_original", "gist_plan", "handoff"))
+            kind.in_(("gist", "gist_recent", "gist_original", "gist_plan", "handoff", "current_fact"))
             & refs.c.ref.in_(delivery_projections),
         )
     invalid = select(refs.c.ref).where(~available).correlate(owner).exists()

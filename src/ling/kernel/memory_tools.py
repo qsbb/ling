@@ -2,7 +2,7 @@
 
 from typing import Any
 
-from ling.domains.memory.experience import current_fact_evidence
+from ling.domains.memory.experience import CURRENT_FACT_PREFIX, current_fact_evidence
 from ling.domains.memory.extract import ALLOWED_SLOTS
 from ling.domains.memory.service import MemoryService, render_evidence
 from ling.infra.db import session_scope
@@ -42,7 +42,8 @@ async def recall_current_fact(
         return "记录中有相互冲突的本人陈述，请询问哪一条现在有效。"
     if context_sources is not None:
         context_sources.update(
-            ref for hit in result.hits for ref in hit.source_event_ids if ref.startswith(("message:", "gist:", "gist_recent:"))
+            ref for hit in result.hits for ref in hit.source_event_ids
+            if ref.startswith(("message:", "gist:", "gist_recent:", CURRENT_FACT_PREFIX))
         )
     return render_evidence(result.hits) or empty
 
