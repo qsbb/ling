@@ -21,14 +21,8 @@
 
 ## 它**不能**证明什么
 
-- **证明不了用户真的看不到泄露。** 这里测的是纯函数与一次 `_visible` 组合
-  规则的复刻。从 `queue.put(TurnStreamEvent(event="delta"))`
-  到 SSE 到浏览器渲染的那一段没有覆盖；那需要端到端。
-- **证明不了最终落库的正文是干净的。** 那由 `parse_expression` 负责，
-  本文件只断言 `strip_bracket_tags` 这一道出口清洗。
-- **证明不了 `turn.speaking` 的 `caught_up` 字段。** 它只过
-  `strip_all_markers`（只认尖括号），方括号标签会穿过它——这是已知的另一条
-  路径，不在本文件的断言范围内（见 `test_caught_up_path_is_not_covered_here`）。
+- 排队测试从轮次事件队列读取 `turn.speaking` 与 `delta`，不覆盖 SSE 传输、
+  浏览器渲染或最终落库。单独测试 `parse_expression` 只验证解析结果。
 - 前四条"正文不许丢"用的是**不扣留**判据（`hold == ""`），它**证明不了**
   释放时机，只证明没有扣住。
 
@@ -46,6 +40,8 @@ import ast
 import dataclasses
 import re
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -59,6 +55,13 @@ from ling.kernel.marker_stream import (
     strip_all_markers,
     strip_bracket_tags,
 )
+from ling.ports.model import ModelChunk
+from tests.unit.test_context_prompt_optimization import StreamFixture
+from tests.unit.test_context_prompt_optimization import inputs as inputs_fixture
+from tests.unit.test_context_prompt_optimization import run_turn as run_turn_fixture
+
+inputs = inputs_fixture
+run_turn = run_turn_fixture
 
 _SRC = Path(__file__).resolve().parents[2] / "src" / "ling"
 _TURN = _SRC / "kernel" / "turn.py"
@@ -424,26 +427,39 @@ def test_align_check_runs_against_the_real_prefix_table() -> None:
     assert len(_BRACKET_PREFIXES) >= 3, f"前缀表太短，像是被清空了：{_BRACKET_PREFIXES}"
 
 
-# ---------------------------------------------------------------- 5. 已知未覆盖的路径
+# ---------------------------------------------------------------- 5. 排队后取得发言权
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "已知缺陷：turn.speaking 的 caught_up 只过 strip_all_markers（只认尖括号），"
-        "方括号标签会原样穿过。修好之后这条会 XPASS 并因 strict=True 变红，"
-        "提醒把 xfail 去掉。"
-    ),
-)
-def test_caught_up_path_strips_bracket_tags() -> None:
-    """`turn.speaking` 的 `caught_up` 应当也剥方括号标签。
+async def test_queued_turn_emits_only_visible_body_once(run_turn) -> None:
+    """首片才获得发言权。补齐可能为空，两种事件合起来应恰好得到一份正文。"""
 
-    这条**现在就红**（xfail strict），因为实测
-    `strip_all_markers("[at:123] 你好") == "[at:123] 你好"`。
-    它是本文件唯一一条覆盖"另一条出口路径"的测试，刻意标成 xfail 而不是删掉：
-    删掉就等于把这条路径从视野里移除。
-    """
-    assert "[at" not in strip_all_markers("[at:123] 你好")
+    class QueuedStream(StreamFixture):
+        async def stream(self, request):
+            self.requests.append(request)
+            # 末尾半个方括号使本片走方括号分支，前面的撤回标记仍需清理。
+            for piece in ("[at:1002", "00300]你<<撤", "回 r1>>好[1][po", "ke:100200300]"):
+                yield ModelChunk(delta=piece)
+            yield ModelChunk(done=True, finish_reason="stop")
+
+    lease = SimpleNamespace(
+        acquire=AsyncMock(return_value=SimpleNamespace(
+            acquired=False, queue_position=1, holder_window_id="other", reason="busy"
+        )),
+        try_promote=AsyncMock(return_value=True),
+        extend=AsyncMock(return_value=True),
+        release=AsyncMock(return_value=True),
+    )
+    events, finalized, _ = await run_turn(QueuedStream(), turn_id="queued-markers", lease=lease)
+    finalized.assert_awaited_once()
+    assert finalized.await_args.kwargs["error"] is None
+    lease.try_promote.assert_awaited_once()
+    states = [e.event for e in events if e.event in {"turn.queued", "turn.speaking"}]
+    assert states == ["turn.queued", "turn.speaking"]
+    (caught_up,) = [e.data["caught_up"] for e in events if e.event == "turn.speaking"]
+    speaking = next(i for i, e in enumerate(events) if e.event == "turn.speaking")
+    assert not any(e.event == "delta" for e in events[:speaking])
+    deltas = [e.data["text"] for e in events if e.event == "delta"]
+    assert caught_up + "".join(deltas) == "你好[1]"
 
 
 def test_parse_expression_is_what_ultimately_hides_the_tag() -> None:
