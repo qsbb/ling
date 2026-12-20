@@ -52,6 +52,14 @@ _USAGE = 'data: {"choices":[],"usage":{"prompt_tokens":3,"completion_tokens":4,"
     pytest.param(_START + _tool({"index": False, **_TAIL}, "tool_calls"), False, id="boolean-index"),
     pytest.param(_frame({"tool_calls": [False]}), False, id="malformed-first-frame"),
     pytest.param(
+        _START + 'data: {"tool_calls":[{"index":0,"id":"op-two"}]}\n\n' + _END,
+        False, id="misplaced-tool-calls",
+    ),
+    pytest.param(
+        'data: {"usage":17,"choices":[{"delta":{"tool_calls":[{"index":0,"function":false}]}}]}\n\n',
+        False, id="usage-beside-bad-call",
+    ),
+    pytest.param(
         _START + _frame({"tool_calls": [{"index": 0, **_TAIL}]}, "tool_calls", choice_index=1),
         False, id="different-choice",
     ),

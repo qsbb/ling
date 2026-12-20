@@ -265,3 +265,38 @@ async def test_corruption_after_tool_finish_cannot_expose_a_completed_call(chat,
 ])
 async def test_invalid_envelope_around_first_tool_cannot_trigger_backup(chat, frame):
     await _reject_tool_stream(chat, "data: " + json.dumps(frame) + "\n\n")
+
+
+@pytest.mark.parametrize("position", ["root", "choice", "message"])
+async def test_tool_calls_in_the_wrong_object_cannot_be_skipped(chat, position):
+    wrong = {"tool_calls": [{"index": 0, "id": "private-id"}]}
+    choice = {"delta": {}}
+    frame = {"choices": [choice]}
+    if position == "root":
+        frame.update(wrong)
+    elif position == "choice":
+        choice.update(wrong)
+    else:
+        choice["message"] = wrong
+    middle = "data: " + json.dumps(frame) + "\n\n"
+    await _reject_tool_stream(chat, _tools(CALL) + middle + _tools(TAIL, finish="tool_calls"))
+
+
+@pytest.mark.parametrize("usage", [17, {"prompt_tokens": "bad"}, {"prompt_tokens_details": True}])
+async def test_corrupt_usage_cannot_mask_a_tool_and_allow_retry(chat, usage):
+    frame = {"choices": [{"delta": {"tool_calls": [CALL]}}], "usage": usage}
+    start = "data: " + json.dumps(frame) + "\n\n"
+    await _reject_tool_stream(chat, start + _tools(TAIL, finish="tool_calls"))
+
+
+async def test_a_call_and_usage_can_share_the_first_event(chat):
+    run, responses, requests = chat
+    frame = {
+        "choices": [{"delta": {"tool_calls": [CALL]}}],
+        "usage": {"prompt_tokens": 2, "completion_tokens": 3, "total_tokens": 5},
+    }
+    responses.append("data: " + json.dumps(frame) + "\n\n" + _tools(TAIL, finish="tool_calls"))
+    parts = await run()
+    assert requests == ["primary"]
+    assert [p.tool_call.parsed_arguments() for p, _ in parts if p.tool_call_complete] == [{"file": "旧稿"}]
+    assert parts[-1][1].usage.total_tokens == 5

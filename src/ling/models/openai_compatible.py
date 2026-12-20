@@ -31,7 +31,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import AsyncIterator, Callable
-from typing import Any
+from typing import Any, NamedTuple
 
 import httpx
 
@@ -68,15 +68,26 @@ class _InvalidToolFragment(ValueError):
     """流已涉及工具，不能按尚未输出的普通请求切换备用。"""
 
 
-def _object(data: str) -> dict[str, Any] | None:
+class _Frame(NamedTuple):
+    data: dict[str, Any]
+    has_tools: bool
+
+
+def _object(data: str) -> _Frame | None:
     # JSON 默认只保留重名字段的最后一个值，装配时已无法发现相互矛盾的 id 或参数。
-    duplicate = tool_frame = False
+    duplicate = False
+    tool_delta = tool_end = None
 
     def fields(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-        nonlocal duplicate, tool_frame
+        nonlocal duplicate, tool_delta, tool_end
         obj = dict(pairs)
         duplicate |= len(obj) != len(pairs)
-        tool_frame |= "tool_calls" in obj or obj.get("finish_reason") == "tool_calls"
+        if obj.get("tool_calls") is not None:
+            duplicate |= tool_delta is not None
+            tool_delta = obj
+        if obj.get("finish_reason") == "tool_calls":
+            duplicate |= tool_end is not None
+            tool_end = obj
         return obj
 
     try:
@@ -84,12 +95,22 @@ def _object(data: str) -> dict[str, Any] | None:
     except (ValueError, RecursionError):
         return None
     valid = isinstance(value, dict) and _valid_choices(value.get("choices"))
-    if tool_frame and (duplicate or not valid or value.get("error") is not None):
-        raise _InvalidToolFragment
-    return value if valid else None
+    has_tools = tool_delta is not None or tool_end is not None
+    if has_tools:
+        if duplicate or not valid or value.get("error") is not None:
+            raise _InvalidToolFragment
+        # 只有该候选的 delta 能提出工具，只有候选自身能确认结束。
+        choices = value.get("choices") or []
+        if (
+            len(choices) != 1
+            or (tool_delta is not None and tool_delta is not choices[0].get("delta"))
+            or (tool_end is not None and tool_end is not choices[0])
+        ):
+            raise _InvalidToolFragment
+    return _Frame(value, has_tools) if valid else None
 
 
-async def _stream_frames(response: httpx.Response) -> AsyncIterator[dict[str, Any] | None]:
+async def _stream_frames(response: httpx.Response) -> AsyncIterator[_Frame | None]:
     """兼容每行一个对象和同一 SSE 事件内的多行 data，损坏的事件交给调用方拒绝。"""
     parts: list[str] = []
     async for line in response.aiter_lines():
@@ -172,6 +193,18 @@ class OpenAICompatibleProvider(ModelUsageTracker):
         if self._api_key:
             headers["Authorization"] = f"Bearer {self._api_key}"
         return headers
+
+    def _usage(self, usage: dict[str, Any]) -> Usage:
+        details = usage.get("prompt_tokens_details") or {}
+        cached = self._cached_tokens(details.get("cached_tokens"))
+        if cached is None:
+            cached = self._cached_tokens(usage.get("prompt_cache_hit_tokens"))
+        return Usage(
+            prompt_tokens=int(usage.get("prompt_tokens", 0) or 0),
+            completion_tokens=int(usage.get("completion_tokens", 0) or 0),
+            total_tokens=int(usage.get("total_tokens", 0) or 0),
+            cached_tokens=cached,
+        )
 
     async def stream(self, request: ModelRequest) -> AsyncIterator[ModelChunk]:
         self.last_usage = None
@@ -275,12 +308,13 @@ class OpenAICompatibleProvider(ModelUsageTracker):
                             retriable=response.status_code >= 500,
                             http_status=response.status_code,
                         )
-                    async for parsed in _stream_frames(response):
-                        if parsed is None:
+                    async for frame in _stream_frames(response):
+                        if frame is None:
                             if assembler.has_open:
                                 raise ToolStreamError(wire, "malformed", assembler.fragments)
                             wire_state(wire, "stream_error")
                             raise ModelError(ModelErrorKind.error, "供应商返回了损坏的响应片段")
+                        parsed = frame.data
                         if parsed.get("error") is not None:
                             wire_state(wire, "stream_error")
                             _raise_known_api_error(parsed["error"])
@@ -292,16 +326,13 @@ class OpenAICompatibleProvider(ModelUsageTracker):
                             raise ModelError(ModelErrorKind.error, "供应商在响应流中返回错误")
                         usage = parsed.get("usage")
                         if usage:
-                            details = usage.get("prompt_tokens_details") or {}
-                            cached = self._cached_tokens(details.get("cached_tokens"))
-                            if cached is None:
-                                cached = self._cached_tokens(usage.get("prompt_cache_hit_tokens"))
-                            self.last_usage = Usage(
-                                prompt_tokens=int(usage.get("prompt_tokens", 0) or 0),
-                                completion_tokens=int(usage.get("completion_tokens", 0) or 0),
-                                total_tokens=int(usage.get("total_tokens", 0) or 0),
-                                cached_tokens=cached,
-                            )
+                            try:
+                                self.last_usage = self._usage(usage)
+                            except (AttributeError, TypeError, ValueError, OverflowError):
+                                # 统计字段解析失败不能把同帧的提案误判为尚未输出。
+                                if frame.has_tools or assembler.has_open:
+                                    raise _InvalidToolFragment from None
+                                raise
                         choices = parsed.get("choices") or []
                         for choice in choices:
                             delta = choice.get("delta") or {}
