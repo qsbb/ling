@@ -2205,8 +2205,8 @@ for (const width of [375, 1440]) {
         { id: 'doc', runner: 'pi', state: 'accepted', superseded, receipt: {
           report: file, output_kind: 'file', file: true, assistant_reply: explanation, review: '按文件里的时间' } },
         { id: 'note', runner: 'codex', state: 'returned', receipt: {
-          report: '只交回说明', output_kind: 'message', file: false } },
-        { id: 'old', runner: 'dsh', state: 'accepted', receipt: { report: '旧回复', file: true } },
+          report: '只交回说明 · v' + version, output_kind: 'message', file: false } },
+        { id: 'old', runner: 'dsh', state: 'accepted', receipt: { report: '旧回复 · v' + version, file: true } },
       ];
       return route.fulfill(json({ ...item, version, plan: [], attempts,
         requirements: superseded ? updatedRequirement : '' }));
@@ -2223,12 +2223,13 @@ for (const width of [375, 1440]) {
     expect(await doc.innerText()).toContain(explanation);
     expect(await doc.innerText()).toContain('核对意见 · 按文件里的时间');
     expect(await panel.getByText('交回文件', { exact: true }).count()).toBe(1);
-    const checkReports = async () => {
+    const checkReports = async (version: 4 | 5) => {
       expect(await panel.getByText('助手报告', { exact: true }).count()).toBe(2);
       for (const [runner, report] of [['codex', '只交回说明'], ['dsh', '旧回复']] as const) {
         const branch = panel.locator('.work-branch').filter({ hasText: runner + ' ·' });
         await branch.getByText('助手报告', { exact: true }).click();
-        await branch.getByText(report, { exact: true }).waitFor();
+        await branch.getByText(report + ' · v' + version, { exact: true }).waitFor();
+        if (version === 5) expect(await branch.textContent()).not.toContain(report + ' · v4');
       }
     };
     const checkFileRemoved = async () => {
@@ -2237,7 +2238,7 @@ for (const width of [375, 1440]) {
         expect(content).not.toContain(removed);
       }
     };
-    await checkReports();
+    await checkReports(4);
     await assertNoHorizontalOverflow(page, '助手原文 ' + width, ['page']);
 
     // 列表先更新，旧详情已卸载时，新详情仍可能在路上。
@@ -2257,7 +2258,7 @@ for (const width of [375, 1440]) {
     await updated.waitFor();
     expect(await doc.count()).toBe(1);
     await checkFileRemoved();
-    await checkReports();
+    await checkReports(5);
   }, TIMEOUT);
 }
 
