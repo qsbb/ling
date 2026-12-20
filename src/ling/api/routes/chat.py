@@ -48,7 +48,7 @@ from ling.domains.memory.forget_source import (
     forget_from_conversation,
     parse_forget_request,
 )
-from ling.infra.models import Message, Window
+from ling.infra.models import ActorEvent, Message, Turn, Window
 from ling.kernel.autonomy import TurnChoice
 from ling.kernel.decision import TurnDecision
 from ling.kernel.turn import TurnCoordinator, TurnStreamEvent
@@ -86,13 +86,10 @@ class SendTurnBody(BaseModel):
         return self
 
 
-async def _replay_recall(
+async def _replay_decision(
     conversation: ConversationDep, *, window_id: str, turn_id: str, attempt: int,
 ) -> dict:
-    """只读该窗口、该次生成已经记录的回执，不重新解释任何消息文本。"""
-    from sqlalchemy import select
-
-    from ling.infra.models import ActorEvent
+    """只读该窗口、该次生成已经记录的决定和回执，不重新解释消息文本。"""
 
     payload = await conversation.session.scalar(
         select(ActorEvent.payload).where(
@@ -100,8 +97,14 @@ async def _replay_recall(
             ActorEvent.causation_id == turn_id, ActorEvent.payload["attempt"].as_integer() == attempt,
         ).order_by(ActorEvent.occurred_at.desc()).limit(1)
     )
-    result = (payload or {}).get("recall_result")
-    return {"decision": "recall", "recall_result": result} if isinstance(result, dict) else {}
+    payload = payload or {}
+    if isinstance(result := payload.get("recall_result"), dict):
+        return {"decision": "recall", "recall_result": result}
+    if isinstance(plan := payload.get("deferred"), dict) and plan.get("turn_id") == turn_id:
+        return {"deferred": {**plan, "attempt": attempt}}
+    if payload.get("decision") == "silence":
+        return {"decision": "silence"}
+    return {}
 
 
 def _sse(event: str, data: dict) -> bytes:
@@ -280,8 +283,6 @@ async def _turn_events(queue: asyncio.Queue[TurnStreamEvent | None]) -> AsyncIte
 
 
 def _includes_turn_text(item: TurnStreamEvent) -> bool:
-    if item.event == "delta":
-        return bool(item.data.get("text"))
     if item.event not in {"turn.completed", "turn.stopped"}:
         return False
     message = item.data.get("message")
@@ -949,8 +950,7 @@ async def send_transcribed_turn(
     if window.channel != "web":
         raise LingError(ErrorCode.conflict, "平台会话使用渠道发送，不能启动网页对话轮次", status_code=409)
 
-    existing = await conversation.find_turn(window.id, body.client_turn_id)
-    if existing is not None:
+    async def replay_existing(existing: Turn) -> StreamingResponse:
         view = await conversation.turn_view(existing)
         from ling.infra.models import ConversationAttemptSnapshot
 
@@ -978,7 +978,7 @@ async def send_transcribed_turn(
         if actor_message is None and actor_msg is not None:
             actor_message = conversation._to_view(actor_msg)
         replay_test_mode = None if snapshot_record is None else snapshot_record.test_mode
-        recall_info = await _replay_recall(
+        decision_info = await _replay_decision(
             conversation, window_id=window.id, turn_id=existing.id, attempt=attempt,
         ) if actor_msg is None and view.state is TurnState.completed else {}
 
@@ -987,16 +987,20 @@ async def send_transcribed_turn(
                 "turn.started",
                 {
                     "turn_id": existing.id,
+                    "attempt": attempt,
                     "state": view.state.value,
                     "replayed": True,
                     "test_mode": replay_test_mode,
                 },
             )
             if view.state is TurnState.completed:
+                if plan := decision_info.pop("deferred", None):
+                    yield _sse("turn.deferred", plan)
                 yield _sse(
                     "turn.completed",
                     {
                         "turn_id": existing.id,
+                        "attempt": attempt,
                         "state": view.state.value,
                         "model_label": actor_message.model_label if actor_message is not None else None,
                         "message": (
@@ -1004,38 +1008,36 @@ async def send_transcribed_turn(
                             if actor_message is not None else None
                         ),
                         "replayed": True,
-                        **recall_info,
+                        **decision_info,
                     },
                 )
             elif view.state in {TurnState.pending, TurnState.streaming, TurnState.stopping}:
-                yield _sse(
-                    "turn.failed",
-                    {
-                        "turn_id": existing.id,
-                        "state": view.state.value,
-                        "error": {
-                            "code": ErrorCode.conflict.value,
-                            "message": "该轮次仍在生成中，请等待或先停止",
-                            "retriable": False,
-                        },
-                    },
-                )
+                yield _sse("turn.resumed", {
+                    "turn_id": existing.id, "attempt": attempt, "state": view.state.value,
+                    "replayed": True, "complete": False, "from": 0,
+                })
             else:
                 yield _sse(
-                    "turn.failed",
+                    "turn.stopped" if view.state is TurnState.stopped else "turn.failed",
                     {
                         "turn_id": existing.id,
+                        "attempt": attempt,
                         "state": view.state.value,
                         "text": actor_message.to_contract().text if actor_message else "",
                         "error": {
                             "code": (view.error_code or ErrorCode.cancelled).value,
-                            "message": "该轮次此前未完成，可点击重试",
+                            "message": "该轮次此前未完成，可点击重试" if view.retriable
+                            else "外部操作可能已执行，请先核对结果",
                             "retriable": view.retriable,
                         },
                     },
                 )
 
         return StreamingResponse(replay(), media_type="text/event-stream", headers=SSE_HEADERS)
+
+    existing = await conversation.find_turn(window.id, body.client_turn_id)
+    if existing is not None:
+        return await replay_existing(existing)
 
     reply_reference: ReplyReference | None = None
     if body.reply_to_message_id is not None:
@@ -1163,9 +1165,17 @@ async def send_transcribed_turn(
     else:
         decision = TurnChoice(respond=True, reason="处理定向遗忘请求")
 
-    turn = await conversation.create_turn(
-        window.id, client_turn_id=body.client_turn_id, config_revision=effective.revision
-    )
+    try:
+        async with conversation.session.begin_nested():
+            turn = await conversation.create_turn(
+                window.id, client_turn_id=body.client_turn_id, config_revision=effective.revision
+            )
+    except IntegrityError:
+        # Another request may have committed the same id since our initial read.
+        existing = await conversation.find_turn(window.id, body.client_turn_id)
+        if existing is None:
+            raise
+        return await replay_existing(existing)
     turn.speech_endpoint = effective.speech_endpoint
     if forget is None:
         await calls.save(turn.id, attempt=turn.attempt)
@@ -1205,13 +1215,13 @@ async def send_transcribed_turn(
 
         async def forget_response() -> AsyncIterator[bytes]:
             yield _sse("turn.started", {
-                "turn_id": turn.id, "state": TurnState.streaming.value,
+                "turn_id": turn.id, "attempt": turn.attempt, "state": TurnState.streaming.value,
                 "user_message": user_msg.to_contract().model_dump(mode="json"),
                 "test_mode": effective.test_mode, "decision": "reply",
                 "config_revision": effective.revision,
             })
             yield _sse("turn.completed", {
-                "turn_id": turn.id, "state": TurnState.completed.value,
+                "turn_id": turn.id, "attempt": turn.attempt, "state": TurnState.completed.value,
                 "model_label": None, "decision": "reply",
                 "message": reply.to_contract().model_dump(mode="json"),
             })
@@ -1292,6 +1302,7 @@ async def send_transcribed_turn(
                 "turn.started",
                 {
                     "turn_id": turn.id,
+                    "attempt": turn.attempt,
                     "state": TurnState.streaming.value,
                     "user_message": user_msg.to_contract().model_dump(mode="json"),
                     "test_mode": effective.test_mode,
@@ -1310,6 +1321,7 @@ async def send_transcribed_turn(
                 "turn.completed",
                 {
                     "turn_id": turn.id,
+                    "attempt": turn.attempt,
                     "state": TurnState.completed.value,
                     "model_label": None,
                     "decision": TurnDecision.silence.value,
@@ -1358,6 +1370,7 @@ async def send_transcribed_turn(
         "turn.started",
         {
             "turn_id": turn.id,
+            "attempt": turn.attempt,
             "state": TurnState.streaming.value,
             "typing_chars_per_second": snapshot.persona.typing_chars_per_second,
             "user_message": user_msg.to_contract().model_dump(mode="json"),
@@ -1375,8 +1388,11 @@ async def send_transcribed_turn(
     async def _guarded() -> AsyncIterator[bytes]:
         produced = False
         started_at = time.perf_counter()
+        outcome = "unknown"
         yield started
         async for item in _turn_events(queue):
+            if item.event in {"turn.completed", "turn.stopped", "turn.failed"}:
+                outcome = str(item.data["state"])
             produced = produced or _includes_turn_text(item)
             yield _sse(item.event, item.data)
         if produced:
@@ -1386,11 +1402,11 @@ async def send_transcribed_turn(
         emit_event(
             logger,
             logging.INFO if produced else logging.WARNING,
-            event_name="turn_completed",
-            message="轮次完成" if produced else "轮次结束但没有产出",
+            event_name="turn_completed" if outcome == "completed" else f"turn_{outcome}",
+            message="轮次流结束",
             attributes={
                 "turn_id": turn.id,
-                "outcome": "delivered" if produced else "no_text",
+                "outcome": ("delivered" if produced else "no_text") if outcome == "completed" else outcome,
                 "source": "web",
                 "duration_ms": round((time.perf_counter() - started_at) * 1000, 1),
             },
@@ -1421,9 +1437,9 @@ async def resume_turn(
     await conversation.get_window(turn.window_id, subject_id=auth.user.subject_id)
     effective_attempt = attempt if attempt is not None else int(turn.attempt or 1)
 
-    from sqlalchemy import select
-
-    from ling.infra.models import Message
+    historical = effective_attempt != turn.attempt
+    if not 1 <= effective_attempt <= turn.attempt:
+        raise LingError(ErrorCode.conflict, "没有这次尝试，请刷新后查看", status_code=409)
 
     actor_message = await conversation.session.scalar(
         select(Message)
@@ -1435,9 +1451,27 @@ async def resume_turn(
         .order_by(Message.sequence.desc())
         .limit(1)
     )
-    recall_info = await _replay_recall(
+    state = turn.state
+    if historical:
+        # Turn is a mutable head. Earlier attempts have their own events, and
+        # older installations may have only the persisted reply to go by.
+        saved = await conversation.session.scalar(select(ActorEvent.type).where(
+            ActorEvent.causation_id == turn_id, ActorEvent.window_id == turn.window_id,
+            ActorEvent.type.in_(("turn.completed", "turn.stopped", "turn.failed")),
+            ActorEvent.payload["attempt"].as_integer() == effective_attempt,
+        ).order_by(ActorEvent.revision.desc()).limit(1))
+        if saved:
+            state = saved.removeprefix("turn.")
+        elif actor_message and actor_message.state in {"completed", "failed", "stopped"}:
+            state = actor_message.state
+        else:
+            raise LingError(ErrorCode.conflict, "无法确认该次尝试的结果，请刷新后查看", status_code=409)
+    retriable = not historical and state in {"failed", "stopped"} and not (
+        await conversation.has_nonrepeatable_action(turn_id)
+    )
+    decision_info = await _replay_decision(
         conversation, window_id=turn.window_id, turn_id=turn_id, attempt=effective_attempt,
-    ) if actor_message is None and turn.state == "completed" else {}
+    ) if actor_message is None and state == "completed" else {}
     voice_reply = actor_message is not None and actor_message.output_modality == "voice"
 
     stream_log = getattr(request.app.state, "stream_log", None)
@@ -1451,9 +1485,10 @@ async def resume_turn(
     # 兜底文本：进程内存里的半成品（单实例）或已落库的 actor 消息（多实例）
     snapshot = ""
     if not complete and not voice_reply:
-        snapshot = request.app.state.cancels.partial(turn_id)
-        if not snapshot and actor_message is not None:
+        if actor_message is not None:
             snapshot = conversation._to_view(actor_message).to_contract().text
+        elif not historical and state in {"pending", "streaming", "stopping"}:
+            snapshot = request.app.state.cancels.partial(turn_id, attempt=effective_attempt)
 
     async def replay() -> AsyncIterator[bytes]:
         yield _sse(
@@ -1463,14 +1498,15 @@ async def resume_turn(
                 "attempt": effective_attempt,
                 "from": max(0, since),
                 "complete": complete,
-                "state": turn.state,
+                "state": state,
+                "retriable": retriable,
             },
         )
         if not complete and snapshot:
             # 明确告诉前端：这是快照，不是续传
             yield _sse(
                 "turn.snapshot",
-                {"turn_id": turn_id, "text": snapshot, "reason": "片段已清理，返回权威快照"},
+                {"turn_id": turn_id, "attempt": effective_attempt, "text": snapshot, "reason": "片段已清理，返回权威快照"},
             )
         for chunk in chunks:
             yield _sse(
@@ -1482,10 +1518,13 @@ async def resume_turn(
                     "attempt": chunk.attempt,
                 },
             )
-        if turn.state in {"failed", "stopped", "completed"}:
+        if state in {"failed", "stopped", "completed"}:
+            if plan := decision_info.pop("deferred", None):
+                yield _sse("turn.deferred", plan)
             yield _sse(
                 "turn.finished",
-                {"turn_id": turn_id, "state": turn.state, "attempt": effective_attempt, **recall_info},
+                {"turn_id": turn_id, "state": state, "attempt": effective_attempt,
+                 "retriable": retriable, **decision_info},
             )
 
     return StreamingResponse(replay(), media_type="text/event-stream", headers=SSE_HEADERS)
@@ -1493,67 +1532,37 @@ async def resume_turn(
 
 @router.post("/turns/{turn_id}/stop")
 async def stop_turn(
-    turn_id: str, request: Request, auth: CurrentAuth, conversation: ConversationDep
+    turn_id: str, request: Request, auth: CurrentAuth, conversation: ConversationDep,
+    attempt: int | None = None,
 ) -> dict[str, object]:
     turn = await conversation.get_turn(turn_id)
     if turn is None:
         raise not_found("轮次不存在")
     await conversation.get_window(turn.window_id, subject_id=auth.user.subject_id)
-    cancels = request.app.state.cancels
-    signalled = cancels.stop(turn_id)
-    # 停止信号的作用域是 **(turn_id, attempt)**，必须用数据库里当前的
-    # attempt：轮次可能已经重试过（attempt≥2），写错 attempt 就等于写进
-    # 别人的那一轮（旧 attempt 的行）——那正是"重试永远没回复"的成因之一。
-    attempt = int(turn.attempt or 1)
+    expected = turn.attempt if attempt is None else attempt
+    # Serialize with retry and the final state write before signalling any local task.
+    await conversation.session.refresh(turn, with_for_update={"key_share": True})
+    if expected != turn.attempt:
+        raise LingError(ErrorCode.conflict, "该次尝试已结束，请刷新后查看", status_code=409)
     control = getattr(request.app.state, "turn_control", None)
-    # 跨实例：本实例可能没有这个轮次（它跑在别的实例上），
-    # 写一条持久化停止信号，由轮次侧轮询发现。
-    #
-    # **只在轮次仍未终结时写**：已终结的轮次没有任何读者，写进去只是
-    # 给表里堆垃圾（历史上这些垃圾标记会永久卡住同 turn_id 的后续重试）。
-    # 但"未终结"不能只看数据库状态：协调器可能已经提交终态、而本地
-    # cancels 里还有 task 在收尾，这种情况标记仍然有用（收尾阶段也要能停）。
-    write_marker = turn.state in {
-        TurnState.pending.value,
-        TurnState.streaming.value,
-        TurnState.stopping.value,
-    } or cancels.is_running(turn_id)
-    if control is not None and write_marker:
-        await control.request_stop(turn_id, attempt)
-    elif control is not None and turn.state in {
-        TurnState.completed.value,
-        TurnState.stopped.value,
-        TurnState.failed.value,
-    }:
-        # 迟到/重复的停止请求：顺手清掉本 attempt 的残留标记，
-        # 让"点了停止但轮次已经结束"不再往表里留一条永不过期的行。
+    state = TurnState(turn.state)
+    signalled = False
+    if state in {TurnState.pending, TurnState.streaming, TurnState.stopping}:
+        signalled = request.app.state.cancels.stop(turn_id, attempt=expected)
+        if control is not None:
+            await control.request_stop(turn_id, expected)
+        if state is not TurnState.stopping:
+            state = TurnState.stopping
+            await conversation.set_turn_state(turn_id, state)
+        elif not signalled:
+            # Repeated stop after a process restart. A late writer still has
+            # to match both the attempt and the source state.
+            state = TurnState.stopped
+            await conversation.set_turn_state(turn_id, state)
+    elif control is not None:
         with contextlib.suppress(Exception):
-            await control.clear(turn_id, attempt)
-    # 条件更新：只允许从"未终结"状态迁到 stopping。
-    # 协调器可能已经先一步提交 stopped/failed/completed，这里绝不能覆盖它。
-    moved = await conversation.transition_turn_if(
-        turn_id,
-        from_states={TurnState.pending, TurnState.streaming},
-        to_state=TurnState.stopping,
-    )
-    if moved:
-        return {
-            "turn_id": turn_id,
-            "state": TurnState.stopping.value,
-            "was_running": signalled,
-        }
-    current = await conversation.get_turn(turn_id)
-    state = current.state if current is not None else turn.state
-    if state == TurnState.stopping.value and not signalled:
-        # 进程重启等导致的悬空 stopping：落库修正，避免前端永远转圈且无法重试
-        fixed = await conversation.transition_turn_if(
-            turn_id,
-            from_states={TurnState.stopping},
-            to_state=TurnState.stopped,
-        )
-        if fixed:
-            return {"turn_id": turn_id, "state": TurnState.stopped.value, "was_running": False}
-    return {"turn_id": turn_id, "state": state, "was_running": signalled}
+            await control.clear(turn_id, expected)
+    return {"turn_id": turn_id, "attempt": expected, "state": state.value, "was_running": signalled}
 
 
 @router.post("/turns/{turn_id}/retry")
@@ -1565,11 +1574,15 @@ async def retry_turn(
     router_: RouterDep,
     config: ConfigDep,
     settings: SettingsDep,
+    attempt: int | None = None,
 ) -> StreamingResponse:
     turn = await conversation.get_turn(turn_id)
     if turn is None:
         raise not_found("轮次不存在")
     window = await conversation.get_window(turn.window_id, subject_id=auth.user.subject_id)
+    expected = turn.attempt if attempt is None else attempt
+    if expected != turn.attempt:
+        raise LingError(ErrorCode.conflict, "该次尝试已结束，请刷新后查看", status_code=409)
     if turn.state == TurnState.completed.value:
         raise LingError(ErrorCode.conflict, "该轮次已完成，不能重试", status_code=409)
     if turn.state in {TurnState.pending.value, TurnState.streaming.value}:
@@ -1583,15 +1596,6 @@ async def retry_turn(
                 break
         if cancels.is_running(turn_id):
             raise LingError(ErrorCode.conflict, "正在停止，请稍候再重试", status_code=409)
-        refreshed = await conversation.get_turn(turn_id)
-        if refreshed is not None:
-            turn = refreshed
-    if turn.state == TurnState.stopping.value:
-        # 悬空 stopping（进程重启或协调器已结束）：修正为 stopped 后再重试
-        await conversation.transition_turn_if(
-            turn_id, from_states={TurnState.stopping}, to_state=TurnState.stopped
-        )
-
     from ling.settings.window_policy import (
         record_conversation_attempt_snapshot,
         runtime_window_snapshot,
@@ -1640,7 +1644,7 @@ async def retry_turn(
     # 不删除上一轮已交付的文本：设计文档 §4.3「已经送达的句子不能假装撤回」。
     # 重试产生一条新的 actor 消息（attempt+1），界面按 attempt 编组展示，
     # 用户能看到"上一段未完成"和"重新回答"，而不是旧文本凭空消失。
-    bumped = await conversation.bump_attempt(turn_id)
+    bumped = await conversation.bump_attempt(turn_id, expected_attempt=expected)
     new_attempt = int(bumped.attempt or 1)
     await record_conversation_attempt_snapshot(
         conversation.session,

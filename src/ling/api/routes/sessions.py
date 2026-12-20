@@ -713,7 +713,7 @@ async def list_messages(
     active = await conversation.active_turn(session_id)
     active_view = None
     if active is not None:
-        partial = request.app.state.cancels.partial(active.id)
+        partial = request.app.state.cancels.partial(active.id, attempt=active.attempt)
         if not operator:
             voice_message = await conversation.session.scalar(select(Message.id).where(
                 Message.turn_id == active.id, Message.output_modality == "voice",

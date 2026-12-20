@@ -1,6 +1,7 @@
 [
   {
     "data": {
+      "attempt": "integer",
       "config_revision": "integer",
       "decision": "string",
       "decision_hard": "boolean",
@@ -46,6 +47,7 @@
   },
   {
     "data": {
+      "attempt": "integer",
       "text": "string",
       "turn_id": "string"
     },
@@ -53,6 +55,7 @@
   },
   {
     "data": {
+      "attempt": "integer",
       "chunks": "integer",
       "decision": "string",
       "expression": {

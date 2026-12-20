@@ -176,6 +176,17 @@ async def test_stop_during_generation_then_retry_same_turn(
     assert retry[-1][1]["message"]["text"] == FIRST + SECOND
     assert_stream_snapshot("retry", retry)
 
+    # The current turn row now says completed, while its first attempt stopped.
+    for attempt, expected, text in [(1, "stopped", FIRST), (2, "completed", FIRST + SECOND)]:
+        resume = await http_client.get(f"/v1/turns/{turn_id}/resume?attempt={attempt}")
+        frames = [event async for event in sse_events(resume)]
+        assert [(name, item["attempt"], item["state"]) for name, item in frames
+                if name in {"turn.resumed", "turn.finished"}] == [
+            ("turn.resumed", attempt, expected), ("turn.finished", attempt, expected),
+        ]
+        assert "".join(item["text"] for name, item in frames if name == "delta") == text
+    assert (await http_client.post(f"/v1/turns/{turn_id}/retry?attempt=1")).status_code == 409
+
 
 async def test_deferred_sse_then_worker_delivery(
     logged_in: TestEnv, http_client: AsyncClient, monkeypatch: pytest.MonkeyPatch
@@ -203,6 +214,14 @@ async def test_deferred_sse_then_worker_delivery(
     assert events[1][1]["clamped"] is False
     assert events[1][1]["requested_seconds"] == events[1][1]["applied_seconds"] == 300
     assert_stream_snapshot("defer", events)
+    replay = await http_client.post(f"/v1/sessions/{session_id}/turns", json=send_body())
+    repeated = [event async for event in sse_events(replay)]
+    assert [name for name, _ in repeated] == ["turn.started", "turn.deferred", "turn.completed"]
+    assert repeated[1][1] == events[1][1] and len(provider.requests) == 1
+    resumed = await http_client.get(f"/v1/turns/{events[0][1]['turn_id']}/resume")
+    restored = [event async for event in sse_events(resumed)]
+    assert [name for name, _ in restored] == ["turn.resumed", "turn.deferred", "turn.finished"]
+    assert restored[1][1] == events[1][1]
 
     async with session_scope() as session:
         row = (await session.scalars(select(DeferredReply))).one()
@@ -232,3 +251,33 @@ async def test_deferred_sse_then_worker_delivery(
     (actor,) = [msg for msg in messages if msg["role"] == "actor"]
     assert actor["turn_id"] == row.delivered_turn_id
     assert actor["text"] == answer
+
+
+async def test_disconnect_during_generation_then_reconnect_to_saved_attempt(
+    logged_in: TestEnv, http_client: AsyncClient,
+) -> None:
+    session_id = await new_window(logged_in)
+    provider, release = gated_provider()
+    install_provider(logged_in, provider)
+    path = f"/v1/sessions/{session_id}/turns"
+    try:
+        async with http_client.stream("POST", path, json=send_body()) as response:
+            stream = sse_events(response)
+            started, first = await anext(stream), await anext(stream)
+            tid = started[1]["turn_id"]
+            assert first[1]["text"] == FIRST
+        # The socket is closed, but generation has not received a stop.
+        assert logged_in.app.state.cancels.is_running(tid)
+    finally:
+        release.set()
+    async with asyncio.timeout(10):
+        while logged_in.app.state.cancels.is_running(tid):
+            await asyncio.sleep(0.01)
+    logged_in.app.state.stream_log.clear(turn_id=tid)
+    resume = await http_client.get(f"/v1/turns/{tid}/resume")
+    frames = [event async for event in sse_events(resume)]
+    assert [name for name, _ in frames] == ["turn.resumed", "turn.snapshot", "turn.finished"]
+    assert frames[1][1]["text"] == FIRST + SECOND and frames[-1][1]["state"] == "completed"
+    replay = [event async for event in sse_events(await http_client.post(path, json=send_body()))]
+    assert replay[-1][1]["message"]["text"] == FIRST + SECOND
+    assert replay[0][1]["turn_id"] == tid and len(provider.requests) == 1

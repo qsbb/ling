@@ -1,6 +1,7 @@
 [
   {
     "data": {
+      "attempt": "integer",
       "replayed": "boolean",
       "state": "string",
       "test_mode": "boolean",
@@ -10,6 +11,7 @@
   },
   {
     "data": {
+      "attempt": "integer",
       "message": {
         "attachments": [],
         "attempt": "integer",

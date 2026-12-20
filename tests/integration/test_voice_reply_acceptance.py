@@ -1037,17 +1037,47 @@ async def test_stop_during_tts_discards_late_audio_without_text_fallback(
     tts.release.set()
     response = await asyncio.wait_for(response_task, timeout=20)
     events = await read_sse(response)
-    message = _completed_message(events)
+    assert [name for name, _ in events if name in {"turn.completed", "turn.stopped", "turn.failed"}] == [
+        "turn.stopped"
+    ]
+    message = events[-1][1]["message"]
     assert len(tts.calls) == 1
     assert canonical not in _event_text(events)
     assert message["output_modality"] == "voice"
     assert message["speech_state"] == "cancelled"
     assert message["audio_asset_id"] is None
     assert message["text"] == ""
-    assert (
-        not await _actor_messages(window_id)
-        or (await _actor_messages(window_id))[0].speech_state == "cancelled"
-    )
+    stored, = await _actor_messages(window_id)
+    assert (stored.state, stored.speech_state, stored.audio_asset_id) == ("stopped", "cancelled", None)
+    async with session_scope() as session:
+        assert await session.scalar(select(Turn.state).where(Turn.id == turn_id)) == "stopped"
+        assert await session.scalar(select(SpeechSynthesisJob.state).where(
+            SpeechSynthesisJob.message_id == stored.id
+        )) == "cancelled"
+    history = await read_sse(await env.client.get(f"/v1/turns/{turn_id}/resume?attempt=1"))
+    assert history[-1][1]["state"] == "stopped" and canonical not in _event_text(history)
+
+
+async def test_rollback_after_synthesis_never_reissues_paid_request(
+    logged_in: TestEnv, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tests.integration.test_turn_settlement import _fault
+
+    env = logged_in
+    canonical = "已调用合成的脚本不应在故障时泄漏或重复计费。"
+    model = _VoiceModelEndpoint(f"<<动作 {{code}} 语音>>\n{canonical}")
+    tts = _VoiceTtsEndpoint()
+    _install_voice_runtime(env, monkeypatch, model, tts)
+    await _publish_voice_settings(env)
+    hits = _fault(monkeypatch, "commit")
+    window_id, events = await _start_web_turn(env)
+    assert hits == ["commit"] and len(tts.calls) == 1
+    assert events[-1][0] == "turn.failed" and canonical not in _event_text(events)
+    assert events[-1][1]["error"]["retriable"] is False
+    stored, = await _actor_messages(window_id)
+    assert (stored.state, stored.speech_state, stored.audio_asset_id) == ("failed", "cancelled", None)
+    retry = await env.client.post(f"/v1/turns/{stored.turn_id}/retry?attempt=1")
+    assert retry.status_code == 409 and len(tts.calls) == 1
 
 
 async def test_cancelled_persisted_synthesis_is_uncertain_and_not_retried(
@@ -1150,6 +1180,9 @@ async def test_cancelled_persisted_synthesis_is_uncertain_and_not_retried(
         )
         assert synthesis_key is not None
         assert decode_state(synthesis_key.result_ref)[0] is SynthesisState.uncertain
+    turn_id = terminal["turn_id"]
+    assert (await env.client.post(f"/v1/turns/{turn_id}/retry?attempt=1")).status_code == 409
+    assert len(tts.calls) == 1
     ordinary = await env.client.get(f"/v1/sessions/{window_id}/messages")
     assert ordinary.status_code == 200, ordinary.text
     assert canonical not in ordinary.text

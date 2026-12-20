@@ -61,6 +61,7 @@ from ling.infra.models import (
     Message,
     MessageReaction,
     Operation,
+    SpeechSynthesisJob,
     Subject,
     Turn,
     Window,
@@ -532,6 +533,10 @@ class ReplyReceiptTarget:
     turn_id: str
     attempt: int
     message_id: str | None
+
+
+class TurnAttemptChanged(RuntimeError):
+    """The attempt has stopped, been superseded or was already claimed."""
 
 
 class ConversationService:
@@ -1173,13 +1178,22 @@ class ConversationService:
         turn_id: str,
         state: TurnState,
         *,
+        target: ReplyReceiptTarget | None = None,
         error_code: ErrorCode | None = None,
         error_detail: str | None = None,
         model_label: str | None = None,
     ) -> Turn:
-        turn = await self._session.get(Turn, turn_id)
-        if turn is None:
-            raise not_found("轮次不存在")
+        if target is None:
+            turn = await self._session.get(Turn, turn_id)
+            if turn is None:
+                raise not_found("轮次不存在")
+        else:
+            turn = await self._lock_reply_attempt(target)
+            allowed = {TurnState.pending} if state is TurnState.streaming else {TurnState.streaming}
+            if state is TurnState.stopped:
+                allowed.update({TurnState.stopping, TurnState.pending})
+            if not turn or turn_id != target.turn_id or turn.state not in allowed:
+                raise TurnAttemptChanged(turn_id)
         turn.state = state.value
         turn.error_code = error_code.value if error_code else None
         turn.error_detail = error_detail
@@ -1210,13 +1224,50 @@ class ConversationService:
         await self._session.flush()
         return bool(getattr(result, "rowcount", 0))
 
-    async def bump_attempt(self, turn_id: str) -> Turn:
+    async def claim_external_command(self, target: ReplyReceiptTarget) -> str:
+        """Reserve once before handing a command to an external process."""
+        turn = await self._lock_reply_attempt(target)
+        if not turn or turn.state != TurnState.streaming.value:
+            raise TurnAttemptChanged(target.turn_id)
+        command_id = await self._session.scalar(
+            insert(IdempotencyKey).values(
+                id=new_id("plgreq"), scope="turn.external_command", key=turn.id,
+            ).on_conflict_do_nothing(index_elements=["scope", "key"]).returning(IdempotencyKey.id)
+        )
+        if command_id is None:
+            raise LingError(ErrorCode.conflict, "外部操作可能已执行，请先核对结果", status_code=409)
+        return command_id
+
+    async def record_command_response(self, command_id: str) -> None:
+        """The plugin responded. This does not prove any downstream effect."""
+        from sqlalchemy import update
+
+        await self._session.execute(update(IdempotencyKey).where(
+            IdempotencyKey.id == command_id, IdempotencyKey.scope == "turn.external_command",
+        ).values(result_ref="responded"))
+
+    async def has_nonrepeatable_action(self, turn_id: str) -> bool:
+        # A new attempt would use a new message ID and bypass per-message TTS deduplication.
+        command = select(IdempotencyKey.id).where(
+            IdempotencyKey.scope == "turn.external_command", IdempotencyKey.key == turn_id,
+        ).exists()
+        speech = select(SpeechSynthesisJob.id).join(
+            Message, Message.id == SpeechSynthesisJob.message_id,
+        ).where(Message.turn_id == turn_id, Message.role == "actor").exists()
+        return bool(await self._session.scalar(select(command | speech)))
+
+    async def bump_attempt(self, turn_id: str, *, expected_attempt: int | None = None) -> Turn:
         turn = await self._session.get(Turn, turn_id)
         if turn is None:
             raise not_found("轮次不存在")
-        # 同一会话里可能已加载过该实例（如路由先 get_turn 做校验），
-        # 直接 `expire` 保证 attempt 基于数据库当前值递增，而不是内存旧值。
-        await self._session.refresh(turn)
+        # A concurrent stop, completion or retry may have won while the request
+        # was preparing its input. Refresh under the same lock as finalization.
+        await self._session.refresh(turn, with_for_update=True)
+        if expected_attempt is not None:
+            if turn.attempt != expected_attempt or turn.state not in {*RETRIABLE_STATES, TurnState.stopping}:
+                raise LingError(ErrorCode.conflict, "轮次状态已变化，请刷新后查看", status_code=409)
+            if await self.has_nonrepeatable_action(turn_id):
+                raise LingError(ErrorCode.conflict, "外部操作可能已执行，请先核对结果", status_code=409)
         turn.attempt = int(turn.attempt or 1) + 1
         turn.state = TurnState.pending.value
         turn.error_code = None
@@ -1237,7 +1288,7 @@ class ConversationService:
             attempt=int(turn.attempt or 1),
             model_label=turn.model_label,
             error_code=code,
-            retriable=state in RETRIABLE_STATES,
+            retriable=state in RETRIABLE_STATES and not await self.has_nonrepeatable_action(turn.id),
             partial_text=partial_text,
         )
 

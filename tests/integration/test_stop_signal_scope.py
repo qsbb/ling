@@ -372,7 +372,11 @@ async def test_immediate_retry_while_old_turn_running(logged_in: TestEnv) -> Non
     assert [n for n, _ in events_1][-1] == "turn.stopped", (
         f"旧轮次没有停下来（标记被误清）: {[n for n, _ in events_1]}"
     )
-    assert (await _turn_row(turn_id)).state == "stopped"
+    # attempt 1 can terminate its own stream but cannot claim attempt 2.
+    row = await _turn_row(turn_id)
+    assert (row.attempt, row.state) == (new_attempt, "pending")
+    assert events_1[-1][1]["attempt"] == 1
+    assert not await _actor_messages(turn_id)
 
     # 旧轮次终结后重试：必须真的跑完
     queue2 = await _run(

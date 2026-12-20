@@ -92,6 +92,7 @@ from ling.domains.conversation.service import (
     MessageView,
     ReplyReceiptTarget,
     ReplyReference,
+    TurnAttemptChanged,
 )
 from ling.domains.deferred.markers import (
     DeferIntent,
@@ -159,6 +160,7 @@ from ling.kernel.self_recall import choose_recall, execute_recall, rejected
 from ling.kernel.stream_log import StreamLog
 from ling.kernel.tool_scope import external_allowed
 from ling.kernel.tool_view import EMERGENCY_STOP_FILENAME, EmergencyStopRegistry, compile_tool_view
+from ling.kernel.turn_settlement import TurnSettlement, TurnStreamEvent
 from ling.kernel.visibility import is_group_visibility
 from ling.logging_setup import emit_event
 from ling.models.call_evidence import track_calls
@@ -573,14 +575,6 @@ async def purge_expired_prompt_snapshots(
         )
     return {"scrubbed": scrubbed, "deleted": deleted}
 
-@dataclass
-class TurnStreamEvent:
-    """SSE 事件的服务端表示。"""
-
-    event: str
-    data: dict[str, object] = field(default_factory=dict)
-
-
 class StaleRevisionError(RuntimeError):
     pass
 
@@ -677,22 +671,28 @@ class CancelRegistry:
 
     def __init__(self) -> None:
         self._tokens: dict[str, StopToken] = {}
+        self._attempts: dict[str, int] = {}
         self._tasks: dict[str, asyncio.Task] = {}
         self._force_cancel_tasks: dict[str, asyncio.Task] = {}
         self._watchers: set[asyncio.Task] = set()
         # 流式中的半成品文本（内存态）：刷新后前端可继续显示
         self._partial: dict[str, str] = {}
 
-    def set_partial(self, turn_id: str, text: str) -> None:
-        self._partial[turn_id] = text
+    def set_partial(self, turn_id: str, text: str, *, attempt: int = 1) -> None:
+        if self._attempts.get(turn_id, 1) == attempt:
+            self._partial[turn_id] = text
 
-    def partial(self, turn_id: str) -> str:
+    def partial(self, turn_id: str, *, attempt: int | None = None) -> str:
+        if attempt is not None and self._attempts.get(turn_id, 1) != attempt:
+            return ""
         return self._partial.get(turn_id, "")
 
     def register(
         self, turn_id: str, token: StopToken, task: asyncio.Task, *,
-        watcher: asyncio.Task | None = None,
+        watcher: asyncio.Task | None = None, attempt: int = 1,
     ) -> None:
+        self._partial.pop(turn_id, None)
+        self._attempts[turn_id] = attempt
         self._tokens[turn_id] = token
         self._tasks[turn_id] = task
         if watcher is not None:
@@ -710,6 +710,7 @@ class CancelRegistry:
     def discard(self, turn_id: str, *, task: asyncio.Task | None = None) -> None:
         if task is not None and self._tasks.get(turn_id) is not task:
             return
+        self._attempts.pop(turn_id, None)
         self._tokens.pop(turn_id, None)
         self._tasks.pop(turn_id, None)
         self._partial.pop(turn_id, None)
@@ -717,13 +718,15 @@ class CancelRegistry:
         if watchdog is not None and not watchdog.done() and not watchdog.cancelling():
             watchdog.cancel()
 
-    def stop(self, turn_id: str) -> bool:
+    def stop(self, turn_id: str, *, attempt: int | None = None) -> bool:
         """请求停止。
 
         先设优雅停止令牌（保留已交付文本），再安排一个**有界兜底**：
         真实模型的 chunk 间隔可能很长，只等令牌会让轮次长时间停在
         stopping（前端一直显示生成中）。超时后强制取消任务。
         """
+        if attempt is not None and self._attempts.get(turn_id) != attempt:
+            return False
         token = self._tokens.get(turn_id)
         if token is None:
             return False
@@ -1091,9 +1094,10 @@ class TurnCoordinator:
                 control.watch(turn_id, token, attempt),  # type: ignore[attr-defined]
                 name=f"stopwatch:{turn_id}",
             )
-        self._cancels.register(turn_id, token, task, watcher=watcher)
+        self._cancels.register(turn_id, token, task, watcher=watcher, attempt=attempt)
 
         def _cleanup(done: asyncio.Task) -> None:
+            queue.put_nowait(None)  # Always close, even when cleanup or lease release fails.
             self._cancels.discard(turn_id, task=done)
             if watcher is not None and not watcher.done() and not watcher.cancelling():
                 watcher.cancel()
@@ -1134,6 +1138,8 @@ class TurnCoordinator:
         dialogue_media: Callable[[], Awaitable[list[ChatMessageIn]]] | None = None,
     ) -> None:
         started_at = time.monotonic()
+        settlement = TurnSettlement(ReplyReceiptTarget(window_id, turn_id, attempt, None), queue)
+        expression_env: TurnEnvironment | None = None
         compile_ms: float | None = None
         first_delta_ms: float | None = None
         floor_wait_ms: float | None = None
@@ -1208,7 +1214,7 @@ class TurnCoordinator:
                         )
                     )
 
-            async with session_scope() as session:
+            async with settlement.transaction(session_scope()) as session:
                 # 这一轮用哪套人格：**在本轮自己的会话里解析一次**，之后整轮
                 # 一致（窗口归属、提示词、角色事件都同一个 id）。解析在这里
                 # 而不是构造时——协调器可能跨多轮复用，中间切换人格要能生效。
@@ -1224,7 +1230,7 @@ class TurnCoordinator:
                 # 上下文编译含记忆检索/关系/情绪等多条查询，真实模型场景可能耗时
                 # 数百毫秒；这段时间如果仍是 pending，出现"已受理但看不到在生成"
                 # 的错觉，停止信号也容易被误判为悬空轮次。
-                await conversation.set_turn_state(turn_id, TurnState.streaming)
+                await conversation.set_turn_state(turn_id, TurnState.streaming, target=settlement.target)
                 await session.commit()
 
                 if token.stopped:
@@ -1242,7 +1248,7 @@ class TurnCoordinator:
                         target_label=None,
                         stopped=True,
                         error=None,
-                        queue=queue,
+                        settlement=settlement,
                         attempt=attempt,
                         user_text=user_text,
                         floor_held=held_by_me,
@@ -1309,7 +1315,7 @@ class TurnCoordinator:
                                 derive_input_facts=not quoted_external_content and not focus_only,
                                 conversation=conversation, persona_id=persona_id, window_id=window_id,
                                 subject_id=subject_id, turn_id=turn_id, delivered=delivered, target_label=None,
-                                stopped=False, error=None, queue=queue, attempt=attempt, floor_held=held_by_me,
+                                stopped=False, error=None, settlement=settlement, attempt=attempt, floor_held=held_by_me,
                             )
                             return
                 from ling.capabilities.voice_reply import VoiceReplyService, voice_help
@@ -1494,7 +1500,7 @@ class TurnCoordinator:
                             "本轮不允许在此窗口回复：" + "；".join(verdict.reasons),
                             retriable=False,
                         ),
-                        queue=queue,
+                        settlement=settlement,
                         attempt=attempt,
                         user_text=user_text,
                         floor_held=held_by_me,
@@ -1519,7 +1525,7 @@ class TurnCoordinator:
                         target_label=None,
                         stopped=True,
                         error=None,
-                        queue=queue,
+                        settlement=settlement,
                         attempt=attempt,
                         user_text=user_text,
                         floor_held=held_by_me,
@@ -1570,7 +1576,7 @@ class TurnCoordinator:
                             target_label=None,
                             stopped=False,
                             error=None,
-                            queue=queue,
+                            settlement=settlement,
                             attempt=attempt,
                             user_text=user_text,
                             floor_held=held_by_me,
@@ -1588,17 +1594,32 @@ class TurnCoordinator:
                                 raise PluginServiceError("插件未启用")
                             if find_command(ext_row, ext_cmd) is None:
                                 raise PluginServiceError("插件没有这个命令")
-                            if self._emergency_stops.permit(window_id) != command_permit or not await external_allowed(
+                            # The command may outlive a rolled-back reply. Commit the reservation
+                            # separately so neither a stop nor a retry can send it twice.
+                            async with independent_session_scope() as reservation:
+                                command_id = await ConversationService(reservation).claim_external_command(
+                                    settlement.target,
+                                )
+                            permitted = await external_allowed(
                                 ext_session, actor=self._actor_id, window_id=window_id, subject=subject_id,
                                 revision=window.external_tools_revision,
                                 privacy_revision=audience.revision if audience else None,
-                            ):
+                            )
+                            identity = ext_row.endpoint, ext_row.created_at
+                            await ext_session.refresh(ext_row)
+                            if token.stopped:
+                                raise asyncio.CancelledError
+                            if (not permitted or self._emergency_stops.permit(window_id) != command_permit
+                                    or identity != (ext_row.endpoint, ext_row.created_at)
+                                    or find_command(ext_row, ext_cmd) is None):
                                 raise PluginServiceError("当前会话已暂停使用外部工具")
                             delivered = await ext_service.invoke(
+                                request_id=command_id,
                                 plugin=ext_row,
                                 method="commands.call",
                                 params={"command": ext_cmd, "arguments": {"text": ext_text}},
                             )
+                            await ConversationService(ext_session).record_command_response(command_id)
                     except PluginServiceError:
                         delivered = "插件调用失败，请检查插件是否已启用且服务可用。"
                     await self._finalize(
@@ -1614,7 +1635,7 @@ class TurnCoordinator:
                         target_label=None,
                         stopped=False,
                         error=None,
-                        queue=queue,
+                        settlement=settlement,
                         attempt=attempt,
                         user_text=user_text,
                         floor_held=held_by_me,
@@ -1691,7 +1712,7 @@ class TurnCoordinator:
                         conversation=conversation, persona_id=persona_id, window_id=window_id,
                         subject_id=subject_id, turn_id=turn_id,
                         delivered="" if token.stopped else delivered, target_label=None,
-                        stopped=token.stopped, error=None, queue=queue, attempt=attempt, user_text=user_text,
+                        stopped=token.stopped, error=None, settlement=settlement, attempt=attempt, user_text=user_text,
                         floor_held=held_by_me, source_account=source_account, literal_reply=True,
                         context_sources=(
                             [*source_ids, lookup.projection] if source_ids and lookup.projection
@@ -1954,9 +1975,7 @@ class TurnCoordinator:
                     if choice and self._private_ticket and await self._private_ticket.interrupted(
                         session, subject_id=subject_id, target=ReplyReceiptTarget(window_id, turn_id, attempt, None),
                     ):
-                        await queue.put(TurnStreamEvent(
-                            event="turn.stopped", data={"turn_id": turn_id, "state": TurnState.stopped.value},
-                        ))
+                        settlement.result = TurnStreamEvent("turn.stopped", {"state": "stopped"})
                         return
                     if choice or token.stopped:
                         result = None
@@ -1986,7 +2005,7 @@ class TurnCoordinator:
                             derive_input_facts=not quoted_external_content and qq_browse is None,
                             conversation=conversation, persona_id=persona_id, window_id=window_id,
                             subject_id=subject_id, turn_id=turn_id, delivered="", target_label=None,
-                            stopped=stopped, error=None, queue=queue, attempt=attempt, user_text=user_text,
+                            stopped=stopped, error=None, settlement=settlement, attempt=attempt, user_text=user_text,
                             floor_held=held_by_me, source_account=source_account,
                             recall_result=None if stopped else result or rejected("本轮未能执行撤回"),
                             source_generation=source_generation,
@@ -2295,6 +2314,7 @@ class TurnCoordinator:
                         else strip_all_markers(strip_context_bracket_tags(
                             stream_safe_voice_and_silence(delivered)[0]
                         )),
+                        attempt=attempt,
                     )
 
                     # 没有发言权就不对外输出（注意：原先照样推 delta，
@@ -2421,7 +2441,7 @@ class TurnCoordinator:
                     await queue.put(
                         TurnStreamEvent(
                             event="delta",
-                            data={"text": visible, "turn_id": turn_id},
+                            data={"text": visible, "turn_id": turn_id, "attempt": attempt},
                         )
                     )
 
@@ -2486,19 +2506,7 @@ class TurnCoordinator:
                                         Turn.id == turn_id, Turn.window_id == window_id, Turn.attempt == attempt,
                                     ))
                                     if live_state != TurnState.streaming.value:
-                                        # Finalizing an obsolete response would overwrite the newer
-                                        # attempt's state, even if its public body was discarded.
-                                        if live_state == TurnState.stopping.value:
-                                            await session.execute(update(Turn).where(
-                                                Turn.id == turn_id, Turn.window_id == window_id,
-                                                Turn.attempt == attempt, Turn.state == TurnState.stopping.value,
-                                            ).values(state=TurnState.stopped.value, updated_at=utcnow()))
-                                            await session.commit()
-                                        await queue.put(TurnStreamEvent(
-                                            event="turn.stopped",
-                                            data={"turn_id": turn_id, "state": TurnState.stopped.value},
-                                        ))
-                                        return
+                                        raise TurnAttemptChanged(turn_id)
                                 if selection.rejected:
                                     raise stream_state.action_error(
                                         selection.rejection or "group_format", "本轮动作声明无效，已阻止发送",
@@ -2587,9 +2595,7 @@ class TurnCoordinator:
                         and await self._private_ticket.interrupted(
                             session, subject_id=subject_id, target=ReplyReceiptTarget(window_id, turn_id, attempt, None),
                         )):
-                    await queue.put(TurnStreamEvent(
-                        event="turn.stopped", data={"turn_id": turn_id, "state": TurnState.stopped.value},
-                    ))
+                    settlement.result = TurnStreamEvent("turn.stopped", {"state": "stopped"})
                     return
                 if worldbook_private and (token.stopped or await worldbook_lore() != lore):
                     delivered = ""
@@ -2713,9 +2719,7 @@ class TurnCoordinator:
                         # `turn.deferred` 必须**先于** `turn.completed` 发出：
                         # 前端靠这个顺序决定显示"她说等一会儿"还是"她回了
                         # 一条空的"（后者是 bug 的样子）。
-                        await queue.put(
-                            TurnStreamEvent(event="turn.deferred", data=defer_plan)
-                        )
+                        settlement.deferred = TurnStreamEvent("turn.deferred", defer_plan)
                         await self._finalize(
                             config=config,
                             derive_input_facts=not quoted_external_content and not focus_only,
@@ -2730,7 +2734,7 @@ class TurnCoordinator:
                             target_label=target_label,
                             stopped=False,
                             error=None,
-                            queue=queue,
+                            settlement=settlement,
                             attempt=attempt,
                             user_text=user_text,
                             floor_held=held_by_me,
@@ -2741,7 +2745,7 @@ class TurnCoordinator:
                             raw_chars=raw_chars,
                             handled_as="deferred",
                         )
-                        # 提前退出：`_finalize` 已经落库并发了终态事件。
+                        # 提前退出，事务确认后统一发布已准备的终态。
                         # `finally` 仍会回收发言权、清停止标记、关闭队列。
                         return
                 # **先补回扣住的正文，再解析标记**。顺序不能反。
@@ -2824,7 +2828,7 @@ class TurnCoordinator:
                             turn_id=turn_id,
                             token=token,
                             queue=queue,
-                            held_by_me=held_by_me and voice_state is None and not guarded_stream,
+                            attempt=attempt, held_by_me=held_by_me and voice_state is None and not guarded_stream,
                         )
                         speech_text = None
                     elif skipped and (not delivered.strip() or withheld or must_rewrite):
@@ -2840,7 +2844,7 @@ class TurnCoordinator:
                             turn_id=turn_id,
                             token=token,
                             queue=queue,
-                            held_by_me=held_by_me and voice_state is None and not guarded_stream,
+                            attempt=attempt, held_by_me=held_by_me and voice_state is None and not guarded_stream,
                         )
                         speech_text = None
                     # 正文非空时：观察已经写进证据，下一轮上下文会自动带上
@@ -2855,7 +2859,7 @@ class TurnCoordinator:
                             messages=messages, candidate=stream_state.candidate, request_guard=protect_recall,
                             instruction="请现在直接回答前一条消息，只输出要发给对方的回复。",
                             config=config, profile=profile, turn_id=turn_id, token=token, queue=queue,
-                            held_by_me=held_by_me and voice_state is None and not guarded_stream,
+                            attempt=attempt, held_by_me=held_by_me and voice_state is None and not guarded_stream,
                         )
                         stopped = token.stopped
 
@@ -2899,7 +2903,7 @@ class TurnCoordinator:
                     target_label=target_label,
                     stopped=stopped,
                     error=error,
-                    queue=queue,
+                    settlement=settlement,
                     attempt=attempt,
                     user_text=user_text,
                     floor_held=held_by_me,
@@ -2916,8 +2920,12 @@ class TurnCoordinator:
                 )
         except asyncio.CancelledError:
             # 进程关闭或超时强制取消：尽力落库
+            if settlement.result is not None:
+                # Cancellation during COMMIT may follow a successful write.
+                await settlement.recover(stopped=True)
+                raise
             try:
-                async with session_scope() as session:
+                async with settlement.transaction(session_scope()) as session:
                     # 被取消时也要落库：这里重新解析一次人格（与主路径同一口径），
                     # 否则 `persona_id=None` 的协调器会把空 id 写进角色事件。
                     cancelled_persona_id = await self._resolve_persona_id(session)
@@ -2941,7 +2949,7 @@ class TurnCoordinator:
                         target_label=target_label,
                         stopped=True,
                         error=None,
-                        queue=queue,
+                        settlement=settlement,
                         attempt=attempt,
                         user_text=user_text,
                         floor_held=held_by_me,
@@ -2950,10 +2958,12 @@ class TurnCoordinator:
                         replyable_ids=replyable_ids,
                         expression_env=expression_env,
                     )
-            except Exception:  # noqa: BLE001 - 关闭路径不掩盖原始取消
-                pass
+            except (Exception, asyncio.CancelledError):
+                await settlement.recover(stopped=True)
             raise
-        except Exception as exc:  # noqa: BLE001 - 兜底：任何异常都必须让前端看到
+        except TurnAttemptChanged:
+            await settlement.recover(stopped=token.stopped, changed=True)
+        except Exception as exc:  # noqa: BLE001 - independently verify the outcome
             error_code = getattr(getattr(exc, "code", None), "value", None)
             import traceback
 
@@ -2965,24 +2975,10 @@ class TurnCoordinator:
                 frame.filename.rsplit("/", 1)[-1],
                 frame.lineno,
             )
-            await queue.put(
-                TurnStreamEvent(
-                    event="turn.failed",
-                    data={
-                        "turn_id": turn_id,
-                        "state": TurnState.failed.value,
-                        "text": "" if voice_state or voice_probe_selected or guarded_stream
-                        else strip_all_markers(strip_context_bracket_tags(
-                            stream_safe_voice_and_silence(delivered)[0]
-                        )),
-                        "error": {
-                            "code": ErrorCode.internal.value,
-                            "message": "服务端内部错误，请重试",
-                            "retriable": True,
-                            "detail": type(exc).__name__,
-                        },
-                    },
-                )
+            await settlement.recover(
+                stopped=token.stopped,
+                text="" if voice_state or voice_probe_selected or guarded_stream or worldbook_private
+                else strip_all_markers(strip_context_bracket_tags(stream_safe_voice_and_silence(delivered)[0])),
             )
         finally:
             total_ms = (time.monotonic() - started_at) * 1000
@@ -3100,7 +3096,6 @@ class TurnCoordinator:
                 )
             except Exception as exc:  # noqa: BLE001 - 遥测写入失败不影响对话收尾
                 logger.debug("轮次遥测写入失败 turn=%s type=%s", turn_id, type(exc).__name__)
-            await queue.put(None)
 
     async def _capture_prompt_snapshot(
         self,
@@ -3560,6 +3555,7 @@ class TurnCoordinator:
         token: object,
         queue: asyncio.Queue[TurnStreamEvent | None],
         held_by_me: bool,
+        attempt: int = 1,
         choose_in_reply: bool = False,
         candidate: Candidate | None = None,
         request_guard: Callable[[_StreamPrivacyOptions], Awaitable[None]] | None = None,
@@ -3628,7 +3624,7 @@ class TurnCoordinator:
                     await queue.put(
                         TurnStreamEvent(
                             event="delta",
-                            data={"text": visible, "turn_id": turn_id},
+                            data={"text": visible, "turn_id": turn_id, "attempt": attempt},
                         )
                     )
         except RequestWithdrawn:
@@ -3712,7 +3708,7 @@ class TurnCoordinator:
         target_label: str | None,
         stopped: bool,
         error: ModelError | None,
-        queue: asyncio.Queue[TurnStreamEvent | None],
+        settlement: TurnSettlement,
         attempt: int = 1,
         user_text: str = "",
         worldbook_private: bool = False,
@@ -4044,7 +4040,13 @@ class TurnCoordinator:
                     row.speech_state = "cancelled"
                 else:
                     async def still_allowed() -> bool:
-                        if voice_state.token.stopped:
+                        nonlocal stopped
+                        # A stop on a different process can precede the local signal.
+                        active = await conversation.session.scalar(select(Turn.state).where(
+                            Turn.id == turn_id, Turn.window_id == window_id, Turn.attempt == attempt,
+                        ))
+                        if voice_state.token.stopped or active != TurnState.streaming:
+                            stopped = True
                             return False
                         from ling.infra.models import Window
 
@@ -4086,7 +4088,10 @@ class TurnCoordinator:
                         window = await conversation.get_window_for_turn(
                             window_id, subject_id=subject_id
                         )
-                        if ready and str(window.channel or "") in {"web", ""}:
+                        if stopped and row.speech_state == "cancelled":
+                            row.state = TurnState.stopped.value
+                            state = TurnState.stopped
+                        elif ready and str(window.channel or "") in {"web", ""}:
                             row.speech_delivery_state = "delivered"
                     except asyncio.CancelledError:
                         row.speech_state = "cancelled"
@@ -4106,6 +4111,7 @@ class TurnCoordinator:
         await conversation.set_turn_state(
             turn_id,
             state,
+            target=settlement.target,
             error_code=code,
             error_detail=error.message if error else None,
             model_label=target_label,
@@ -4163,7 +4169,7 @@ class TurnCoordinator:
         elif chose_voice and actor_message is not None and actor_message.speech_state != "ready":
             await conversation.correct_handled_for_turn(
                 turn_id,
-                outcome="failed",
+                outcome="stopped" if state is TurnState.stopped else "failed",
                 reason="语音未生成，没有对外交付",
             )
         elif state is TurnState.completed and has_output and floor_held:
@@ -4482,7 +4488,7 @@ class TurnCoordinator:
             actor_id=self._actor_id,
             persona_id=str(event_persona_id or ""),
         )
-        await sequencer.commit_event(
+        saved_event = await sequencer.commit_event(
             type=f"turn.{state.value}",
             payload={
                 "turn_id": turn_id,
@@ -4491,7 +4497,10 @@ class TurnCoordinator:
                 "model": target_label,
                 "error": code.value if code else None,
                 **interaction_output,
-                **({"recall_result": recall_result, "attempt": attempt} if recall_result else {}),
+                "attempt": attempt,
+                **({"recall_result": recall_result} if recall_result else {}),
+                **({"deferred": settlement.deferred.data} if settlement.deferred else {}),
+                **({"decision": "silence"} if handled_as == "silence" else {}),
                 **({"recalled_keys": list(recalled_keys)} if state is TurnState.completed and delivered and recalled_keys and (
                     forget_generation == source_generation or source_generation is None
                 ) else {}),
@@ -4501,6 +4510,8 @@ class TurnCoordinator:
             window_id=window_id,
             causation_id=turn_id,
         )
+
+        settlement.event_id = saved_event.id
 
         # 随轮次提交事件任务，由 worker 在请求事务之外发送。
         if state is TurnState.completed and not worldbook_private:
@@ -4516,27 +4527,25 @@ class TurnCoordinator:
                 logger.warning("外部插件事件入队失败", exc_info=True)
 
         if state is TurnState.failed and error is not None:
-            await queue.put(
-                TurnStreamEvent(
-                    event="turn.failed",
-                    data={
-                        "turn_id": turn_id,
-                        "state": state.value,
-                        "text": ""
-                        if actor_message and actor_message.output_modality == "voice"
-                        else delivered,
-                        "model_label": target_label,
-                        "error": {
-                            "code": code.value if code else ErrorCode.internal.value,
-                            "message": error.message,
-                            "retriable": error.retriable,
-                            **({"diagnostic_code": error.diagnostic_code} if error.diagnostic_code else {}),
-                        },
-                        "message": actor_message.to_contract().model_dump(mode="json")
-                        if actor_message
-                        else None,
+            settlement.result = TurnStreamEvent(
+                event="turn.failed",
+                data={
+                    "turn_id": turn_id,
+                    "state": state.value,
+                    "text": ""
+                    if actor_message and actor_message.output_modality == "voice"
+                    else delivered,
+                    "model_label": target_label,
+                    "error": {
+                        "code": code.value if code else ErrorCode.internal.value,
+                        "message": error.message,
+                        "retriable": error.retriable,
+                        **({"diagnostic_code": error.diagnostic_code} if error.diagnostic_code else {}),
                     },
-                )
+                    "message": actor_message.to_contract().model_dump(mode="json")
+                    if actor_message
+                    else None,
+                },
             )
             return
 
@@ -4547,72 +4556,70 @@ class TurnCoordinator:
         # 用户照样同时看到两个窗口的回复。
         # 生成的内容仍落库（可审计、可重放），只是不对外交付。
         suppressed = has_output and not floor_held
-        await queue.put(
-            TurnStreamEvent(
-                event=event_name,
-                data={
-                    "turn_id": turn_id,
-                    "state": state.value,
-                    "model_label": target_label,
-                    # 每一轮都要能回答"为什么说/没说"（可审计）
-                    "decision": "deferred_by_floor" if suppressed else (
-                        "recall" if recall_result else "silence" if handled_as == "silence" else "reply"
-                    ),
-                    "chunks": planned_chunks,
-                    # 清洗前的原始字数：调用方据此区分「模型没说话」与
-                    # 「说了但被洗空」。**不记正文**——它可能正是被禁止外发的
-                    # 标记残片，而且日志只需要一个数字。
-                    "raw_chars": raw_chars,
-                    **(interaction_output if not suppressed else {}),
-                    **({"verbatim": True} if chosen and channel_capabilities and not suppressed else {}),
-                    # 她选了什么表达方式（@ / 引用 / 拍一拍）。
-                    # 投递层据此真的做出来；正文里已经剥掉了标记。
-                    "expression": (
-                        {
-                            "at": list(expression.at) if expression is not None else [],
-                            "quote": expression.quote if expression is not None else None,
-                            "poke": list(expression.poke) if expression is not None else [],
-                            # 投递前二次核对表情包冷却。
-                            "sticker": sticker_choice if not suppressed else None,
-                        }
-                        if expression is not None or (sticker_choice and not suppressed)
+        settlement.result = TurnStreamEvent(
+            event=event_name,
+            data={
+                "turn_id": turn_id,
+                "state": state.value,
+                "model_label": target_label,
+                # 每一轮都要能回答"为什么说/没说"（可审计）
+                "decision": "deferred_by_floor" if suppressed else (
+                    "recall" if recall_result else "silence" if handled_as == "silence" else "reply"
+                ),
+                "chunks": planned_chunks,
+                # 清洗前的原始字数：调用方据此区分「模型没说话」与
+                # 「说了但被洗空」。**不记正文**——它可能正是被禁止外发的
+                # 标记残片，而且日志只需要一个数字。
+                "raw_chars": raw_chars,
+                **(interaction_output if not suppressed else {}),
+                **({"verbatim": True} if chosen and channel_capabilities and not suppressed else {}),
+                # 她选了什么表达方式（@ / 引用 / 拍一拍）。
+                # 投递层据此真的做出来；正文里已经剥掉了标记。
+                "expression": (
+                    {
+                        "at": list(expression.at) if expression is not None else [],
+                        "quote": expression.quote if expression is not None else None,
+                        "poke": list(expression.poke) if expression is not None else [],
+                        # 投递前二次核对表情包冷却。
+                        "sticker": sticker_choice if not suppressed else None,
+                    }
+                    if expression is not None or (sticker_choice and not suppressed)
+                    else None
+                ),
+                # 她想引用但 id 对不上（不是真消息）——留痕，别让它静默消失。
+                # 引用是**装饰**：去掉它正文照发，不能让整条消息失败。
+                "quote_dropped": dropped_quote,
+                "recall_proposals": [],
+                **({"recall_result": recall_result} if recall_result else {}),
+                "suppressed_reason": (
+                    (
+                        "本轮中途失去发言权（租约被另一个窗口接管），"
+                        "后续内容不再对外交付"
+                        if floor_lost
+                        else "另一个窗口正在说话，本轮未取得发言权，内容未对外交付"
+                    )
+                    if suppressed
+                    else None
+                ),
+                **({"staged_reply": StagedReply(
+                    text=delivered,
+                    attempt=attempt,
+                    model_label=target_label,
+                    origin=Origin.tool_receipt if literal_reply else Origin.model_inference,
+                    context_sources=tuple(context_sources),
+                    chose_voice=chose_voice,
+                )} if stage_delivery and state is TurnState.completed
+                    and (delivered or actions) and not suppressed else {}),
+                "message": (
+                    None
+                    if suppressed
+                    else (
+                        actor_message.to_contract().model_dump(mode="json")
+                        if actor_message
                         else None
-                    ),
-                    # 她想引用但 id 对不上（不是真消息）——留痕，别让它静默消失。
-                    # 引用是**装饰**：去掉它正文照发，不能让整条消息失败。
-                    "quote_dropped": dropped_quote,
-                    "recall_proposals": [],
-                    **({"recall_result": recall_result} if recall_result else {}),
-                    "suppressed_reason": (
-                        (
-                            "本轮中途失去发言权（租约被另一个窗口接管），"
-                            "后续内容不再对外交付"
-                            if floor_lost
-                            else "另一个窗口正在说话，本轮未取得发言权，内容未对外交付"
-                        )
-                        if suppressed
-                        else None
-                    ),
-                    **({"staged_reply": StagedReply(
-                        text=delivered,
-                        attempt=attempt,
-                        model_label=target_label,
-                        origin=Origin.tool_receipt if literal_reply else Origin.model_inference,
-                        context_sources=tuple(context_sources),
-                        chose_voice=chose_voice,
-                    )} if stage_delivery and state is TurnState.completed
-                        and (delivered or actions) and not suppressed else {}),
-                    "message": (
-                        None
-                        if suppressed
-                        else (
-                            actor_message.to_contract().model_dump(mode="json")
-                            if actor_message
-                            else None
-                        )
-                    ),
-                },
-            )
+                    )
+                ),
+            },
         )
 
     # ------------------------------------------------------ 原生工具回路

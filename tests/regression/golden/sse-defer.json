@@ -1,6 +1,7 @@
 [
   {
     "data": {
+      "attempt": "integer",
       "config_revision": "integer",
       "decision": "string",
       "decision_hard": "boolean",
@@ -47,6 +48,7 @@
   {
     "data": {
       "applied_seconds": "integer",
+      "attempt": "integer",
       "clamped": "boolean",
       "delay_id": "string",
       "due_at": "string",
@@ -59,6 +61,7 @@
   },
   {
     "data": {
+      "attempt": "integer",
       "chunks": "integer",
       "decision": "string",
       "expression": "null",

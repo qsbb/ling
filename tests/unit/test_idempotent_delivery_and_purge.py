@@ -227,11 +227,12 @@ async def test_final_im_text_is_clean_before_storage_and_event(
         add_message=AsyncMock(side_effect=add_message),
         set_turn_state=AsyncMock(),
     )
-    queue = asyncio.Queue()
+    settlement = turn.TurnSettlement(turn.ReplyReceiptTarget("window", "turn", 1, None), asyncio.Queue())
     await coordinator._finalize(
         conversation=conversation, window_id="window", subject_id="subject", turn_id="turn",
         delivered="**hello**\nOutput stopped.", target_label=None, stopped=True, error=None,
-        queue=queue,
+        settlement=settlement,
     )
     assert conversation.add_message.await_args.kwargs["text"] == expected
-    assert queue.get_nowait().data["message"]["text"] == expected
+    assert settlement.queue.empty()
+    assert settlement.result.data["message"]["text"] == expected

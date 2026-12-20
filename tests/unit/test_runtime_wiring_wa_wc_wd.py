@@ -293,7 +293,8 @@ async def test_turn_records_recall_for_the_next_reaction(inputs, monkeypatch):
     events = []
 
     async def commit_event(self, **kwargs):
-        events.append(SimpleNamespace(**kwargs))
+        events.append(SimpleNamespace(id="fixture", **kwargs))
+        return events[-1]
 
     monkeypatch.setattr(turn.ActorSequencer, "commit_event", commit_event)
     coordinator = turn.TurnCoordinator(
@@ -304,7 +305,8 @@ async def test_turn_records_recall_for_the_next_reaction(inputs, monkeypatch):
     async def finish(turn_id, user_text, reply_text, recalled_keys=()):
         await coordinator._finalize(
             conversation=ConversationService(session, actor_id=ACTOR, persona_id="persona-test"),
-            window_id=WINDOW, subject_id=SUBJECT, turn_id=turn_id, queue=asyncio.Queue(),
+            window_id=WINDOW, subject_id=SUBJECT, turn_id=turn_id,
+            settlement=turn.TurnSettlement(turn.ReplyReceiptTarget(WINDOW, turn_id, 1, None), asyncio.Queue()),
             delivered=reply_text, target_label=None, stopped=False, error=None,
             user_text=user_text, literal_reply=True, recalled_keys=recalled_keys,
         )
