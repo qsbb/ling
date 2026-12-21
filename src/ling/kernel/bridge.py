@@ -4215,8 +4215,11 @@ class InboundBridge:
                     plan_id=plan_id if use_plan else None,
                     part_ordinal=index if use_plan else None,
                 )
-                if receipts is not None and not outcome.skipped and outcome.delivered:
-                    receipts.confirm()
+                if not outcome.skipped and outcome.delivered:
+                    if receipts is not None:
+                        receipts.confirm()
+                    if is_group and receipt and turn_id:
+                        await settle_turn(self._session, receipt.window_id, turn_id, confirmed=index, uncertain=False)
                 # 每段结束就提交：已发的段与段键必须**先落库**，否则重投时
                 # 看不到它们，等于幂等键不存在。
                 await self._session.commit()
@@ -4256,8 +4259,11 @@ class InboundBridge:
                     outcome = await service.reconcile(
                         self._connector, outcome.operation_id  # type: ignore[arg-type]
                     )
-                    if receipts is not None and outcome.state is OperationState.succeeded:
-                        receipts.confirm()
+                    if outcome.state is OperationState.succeeded:
+                        if receipts is not None:
+                            receipts.confirm()
+                        if is_group and receipt and turn_id:
+                            await settle_turn(self._session, receipt.window_id, turn_id, confirmed=index, uncertain=False)
                     await self._session.commit()
                     if outcome.state is OperationState.succeeded:
                         if sent == 0 and self.direct_inbound_debug:

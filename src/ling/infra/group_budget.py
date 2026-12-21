@@ -45,15 +45,21 @@ async def participation_counts(
     # Web messages are visible directly. Older actor events without an associated
     # generation were inserted by the channel, and have no draft phase.
     confirmed_at = func.coalesce(Message.delivery_confirmed_at, Message.created_at)
+    # A completed message carries the time of the *last* bubble. A reservation
+    # already confirmed at the start of the turn takes precedence over it.
+    prefix = window_id + ":"
+    earlier_turn = select(IdempotencyKey.id).where(
+        IdempotencyKey.scope == _SCOPE, IdempotencyKey.key == prefix + Message.turn_id,
+        IdempotencyKey.created_at < cutoff, IdempotencyKey.result_ref.not_in(("", "pending")),
+    ).exists()
     rows = await session.execute(select(Message.turn_id, Message.id).join(
         Window, Window.id == Message.window_id,
     ).where(
         Message.window_id == window_id, Message.role == "actor", Message.text != "",
-        Message.state == "completed", confirmed_at >= cutoff,
+        Message.state == "completed", confirmed_at >= cutoff, ~earlier_turn,
         (Message.delivery_confirmed_at.is_not(None) | (Window.channel == "web") | Message.turn_id.is_(None)),
     ))
     parts = {turn or mid: 1 for turn, mid in rows}
-    prefix = window_id + ":"
     marks = await session.execute(select(IdempotencyKey.key, IdempotencyKey.result_ref).where(
         IdempotencyKey.scope == _SCOPE, IdempotencyKey.key.startswith(prefix, autoescape=True),
         IdempotencyKey.created_at >= cutoff,
@@ -116,7 +122,7 @@ async def reserve_turn(
         allowed = not exhausted(limit, counts.occupied - own)
     if active and allowed:
         if prior is not None:
-            if not own:
+            if not own and prior.result_ref in (None, "", "pending"):
                 prior.created_at, prior.result_ref = utcnow(), "pending"
             admitted = True
         else:
@@ -170,7 +176,12 @@ async def active_reservation(
 async def expire_reservations(session: AsyncSession) -> None:
     # Transport deduplication and reconciliation use permanent operation keys,
     # independent of the longest supported rolling window.
+    cutoff = utcnow() - timedelta(minutes=MAX_MINUTES)
+    # Keep the start until even the final bubble has aged out of every window.
+    recent_tail = select(Message.id).where(
+        Message.window_id + ":" + Message.turn_id == IdempotencyKey.key,
+        Message.role == "actor", Message.delivery_confirmed_at >= cutoff,
+    ).exists()
     await session.execute(delete(IdempotencyKey).where(
-        IdempotencyKey.scope == _SCOPE,
-        IdempotencyKey.created_at < utcnow() - timedelta(minutes=MAX_MINUTES),
+        IdempotencyKey.scope == _SCOPE, IdempotencyKey.created_at < cutoff, ~recent_tail,
     ))

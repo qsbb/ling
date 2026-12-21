@@ -16,12 +16,14 @@ from sqlalchemy import select
 
 from ling import worker
 from ling.capabilities import chunking
+from ling.infra import group_budget
 from ling.infra.db import session_scope
 from ling.infra.models import (
     AttentionCursorRow,
     ConnectorInstance,
     DeliveryReceiptRow,
     GroupIntentionRow,
+    IdempotencyKey,
     Message,
     Operation,
     PhoneStateRow,
@@ -487,6 +489,30 @@ async def test_onebot_intention_crosses_worker_and_live_ingress(room, first_poll
             DeliveryReceiptRow.state == "delivered",
         )))
         assert sorted(receipts) == ["9001", "9002"]
+
+
+@pytest.mark.parametrize("poll", [False, True])
+async def test_window_starts_at_first_receipt_even_with_a_late_last_bubble(room, monkeypatch, poll):
+    await room.configure(debug=not poll)
+    start = utcnow()
+    last = start + timedelta(seconds=15)
+    monkeypatch.setattr(group_budget, "utcnow", lambda: last if len(room.peer.attempts) > 1 else start)
+    await room.choose(70415, "现在散热如何？", _reply("正常了。<<<SPLIT/>>>风扇换成了灰色的。"), poll=poll)
+    assert len(room.peer.attempts) == 2
+    async with session_scope() as db:
+        reply = (await db.scalars(select(Message).where(Message.role == "actor"))).one()
+        marker = (await db.scalars(select(IdempotencyKey).where(
+            IdempotencyKey.scope == "group_turn_reservation",
+        ))).one()
+        assert marker.created_at == start
+        reply.delivery_confirmed_at = last
+        await db.flush()
+        monkeypatch.setattr(group_budget, "utcnow", lambda: start + timedelta(seconds=59))
+        counts = await group_budget.participation_counts(db, reply.window_id, minutes=1)
+        assert (counts.occupied, counts.parts) == (1, 2)
+        monkeypatch.setattr(group_budget, "utcnow", lambda: start + timedelta(seconds=65))
+        assert (await group_budget.participation_counts(db, reply.window_id, minutes=1)).occupied == 0
+        assert (await group_budget.participation_counts(db, reply.window_id, minutes=2)).occupied == 1
 
 
 @pytest.mark.parametrize(("reject", "confirmed"), [(None, (1, 2)), (1, (0, 0)), (2, (1, 1))])
