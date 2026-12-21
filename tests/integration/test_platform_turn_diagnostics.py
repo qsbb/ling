@@ -64,6 +64,7 @@ async def test_deferred_terminal_status_takes_priority_over_last_progress(logged
     for i, (terminal, reason, status) in enumerate([
         ("failed", "no_text:failed", "generation_failed"),
         ("failed", "voice_not_delivered", "send_failed"),
+        ("failed", "delivery_failed", "send_failed"),
         ("uncertain", "turn_dispatching", "delivery_unknown"),
         ("uncertain", "turn_checking", "delivery_unknown"),
     ], 1):

@@ -102,7 +102,7 @@ class _Replay:
     async def model(self, request):
         body = json.loads(request.content)
         prompt = json.dumps(body["messages"], ensure_ascii=False)
-        if "刚才缺少群聊标签" in prompt or any(
+        if "刚才缺少群聊标签" in prompt or "本群又有新消息" in prompt or any(
             t["function"]["name"] == "qq_view" for t in body.get("tools", [])
         ):
             self.payloads.append(body)
@@ -558,6 +558,85 @@ async def test_listen_or_leave_can_change_the_next_opportunity_without_sending(r
         row = (await db.scalars(select(Message).where(Message.text == text))).one()
         assert row.attention_state == ("seen" if listening else "unseen")
     assert not room.peer.attempts
+
+
+@pytest.mark.parametrize("poll", [False, True])
+@pytest.mark.parametrize("change,final", [("改成周六集合", "那周六见。"), ("一只路过的猫", "那周五见。"), ("不用来了", "")])
+async def test_late_message_gets_one_fresh_group_choice(room, poll, change, final):
+    await room.configure(debug=False)
+    room.release.clear()
+    old = "那周五见。"
+    room.answer = lambda prompt: (_reply(final) if final else PASS) if change in prompt else _reply(old)
+    if poll:
+        await room.offer(70641, "周五集合？")
+        pending = asyncio.create_task(worker.handle_attention_tick({}))
+    else:
+        pending = asyncio.create_task(room.offer(70641, MENTION + "周五集合？"))
+    try:
+        await asyncio.wait_for(room.started.wait(), 15)
+        later = await asyncio.wait_for(room.offer(70642, change), 8)
+        assert later["decision"] == "deferred_attention", later
+        assert not room.peer.attempts
+    finally:
+        room.release.set()
+        await pending
+    assert len(room.choices) == 2
+    assert change not in room.choices[0] and change in room.choices[1]
+    assert old not in room.choices[1]
+    assert room.peer.attempts == ([(GROUP, final)] if final else [])
+    async with session_scope() as db:
+        late = (await db.scalars(select(Message).where(Message.text == change))).one()
+        assert late.attention_state == "unseen"
+
+
+@pytest.mark.parametrize("poll", [False, True])
+async def test_input_changed_at_first_send_does_not_leave_a_resumable_draft(room, poll, monkeypatch):
+    from ling.capabilities.delivery import DeliveryService
+
+    original = DeliveryService.deliver
+    intercepted = False
+
+    async def change_before_send(self, *args, **kwargs):
+        nonlocal intercepted
+        if not intercepted:
+            intercepted = True
+            update = await asyncio.wait_for(room.offer(70644, "刚改了，周六集合。"), 8)
+            assert update["decision"] == "deferred_attention", update
+        return await original(self, *args, **kwargs)
+
+    monkeypatch.setattr(DeliveryService, "deliver", change_before_send)
+    await room.configure(debug=False)
+    await room.choose(70643, ("" if poll else MENTION) + "周五集合？", _reply("周五见。"), poll=poll)
+    assert intercepted and len(room.choices) == 1 and not room.peer.attempts
+    async with session_scope() as db:
+        assert not await db.scalar(select(Message.id).where(Message.pending_group_delivery.is_not(None)))
+        assert not await db.scalar(select(IdempotencyKey.id).where(IdempotencyKey.scope == "group_turn_reservation"))
+        assert await db.scalar(select(Message.attention_state).where(Message.text == "刚改了，周六集合。")) == "unseen"
+
+
+async def test_recheck_stops_if_group_keeps_changing(room, monkeypatch):
+    model = room.model
+
+    async def changing_model(request):
+        if "本群又有新消息" in request.content.decode():
+            await room.offer(70648, "最后确定周日。")
+        return await model(request)
+
+    factory = partial(httpx.AsyncClient, transport=httpx.MockTransport(changing_model))
+    monkeypatch.setattr(openai_compatible.httpx, "AsyncClient", factory)
+    await room.configure(debug=False)
+    room.release.clear()
+    room.answer = _reply("周五见。")
+    pending = asyncio.create_task(room.offer(70646, MENTION + "周五集合？"))
+    try:
+        await asyncio.wait_for(room.started.wait(), 15)
+        await room.offer(70647, "改成周六。")
+    finally:
+        room.release.set()
+        await pending
+    assert len(room.choices) == 2 and not room.peer.attempts
+    async with session_scope() as db:
+        assert await db.scalar(select(Message.attention_state).where(Message.text == "最后确定周日。")) == "unseen"
 
 
 async def test_worker_cannot_take_the_same_message_during_direct_generation(room):

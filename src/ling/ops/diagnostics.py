@@ -133,6 +133,7 @@ _REASONS = {
     "group_format": "参与选择格式无效",
     "group_quoted_command": "参与选择重复了引用内容中的动作",
     "group_unoffered": "所选动作或对象不在本轮菜单内",
+    "group_input_changed": "本群有新消息，需按最新内容判断",
     "group_target_changed": "原件、可见性或动作对象已变化",
     "group_truncated": "参与选择输出被截断",
     "group_unfinished_tool": "工具调用没有完整结束",

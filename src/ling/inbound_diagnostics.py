@@ -38,6 +38,7 @@ GENERATION_FAILURES = {
     "group_format": "群聊动作格式无效",
     "group_quoted_command": "群聊动作重复了引用内容中的指令",
     "group_unoffered": "动作或对象不在本轮群聊菜单内",
+    "group_input_changed": "本群有新消息，需按最新内容判断",
     "group_target_changed": "群聊目标或可见性已变化",
     "group_truncated": "群聊动作输出被截断",
     "group_unfinished_tool": "群聊工具调用没有完整结束",
@@ -721,10 +722,13 @@ async def recent_inbound(
                     turn_id=defer.delivered_turn_id,
                 )
             elif defer.state == "failed":
-                failure = "send_failed" if defer.reason == "voice_not_delivered" else (
-                    "generation_failed" if (defer.reason or "").startswith(("no_text:", "model:", "router"))
-                    else "processing_failed"
-                )
+                defer_reason = defer.reason or ""
+                if defer_reason == "voice_not_delivered" or defer_reason.startswith("delivery_"):
+                    failure = "send_failed"
+                elif defer_reason.startswith(("no_text:", "model:", "router")):
+                    failure = "generation_failed"
+                else:
+                    failure = "processing_failed"
                 overlay = _phase(failure, "defer_failed", defer.updated_at)
             elif defer.state == "cancelled":
                 overlay = _phase("rule_skip", "defer_cancelled", defer.updated_at)

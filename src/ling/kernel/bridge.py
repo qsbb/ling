@@ -24,6 +24,7 @@ import re
 import time
 import uuid
 import zlib
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 from typing import TYPE_CHECKING, Any, TypedDict, cast
@@ -78,7 +79,7 @@ from ling.kernel.autonomy import (
     shared_air_guard,
 )
 from ling.kernel.decision import DecisionContext, GroupAddress, classify_text
-from ling.kernel.group_arrivals import group_registered
+from ling.kernel.group_arrivals import group_registered, inputs_current
 from ling.kernel.living_effects import flush_effects, queue_for_target, queue_incoming
 from ling.kernel.living_receipts import default_onebot_origin
 from ling.kernel.onebot_group_pilot import dispatch as pilot_dispatch
@@ -2003,10 +2004,21 @@ class InboundBridge:
             )
             if blocked:
                 return blocked
+        stale_group_input = False
+
+        async def first_group_check() -> bool:
+            nonlocal stale_group_input
+            stale_group_input = not await inputs_current(
+                self._session, window.id, through=opened_through,
+                admitted=(user_row.message_id,), browse=browse,
+            )
+            return not stale_group_input
+
         delivery_started = time.monotonic()
         delivery = await self._deliver(
             envelope=envelope,
             receipts=receipts,
+            **cast(Any, {"first_group_check": first_group_check} if is_group and control_reply is None else {}),
             text=reply_text,
             subject_id=subject_id,
             expression=turn_result.expression or {},
@@ -2024,6 +2036,17 @@ class InboundBridge:
         await self._observe_delivery(
             receipt, delivery, channel=None if control_reply else window.channel, timing=receipts,
         )
+        if stale_group_input:
+            stale_reply = await self._actor_reply(receipt)
+            if stale_reply and not stale_reply.delivery_confirmed_at:
+                stale_reply.pending_group_delivery = None
+            reason = "首发前群聊内容已变化，已放下旧稿"
+            await conversation.correct_handled_for_turn(turn.id, outcome="ignored", reason=reason)
+            return BridgeResult(
+                accepted=True, subject_id=subject_id, window_id=window.id, turn_id=turn.id,
+                decision="silence", handled_as="ignored", reason=reason,
+                processing_status="ignored", processing_reason="group_input_changed", processing_hard_rule=True,
+            )
         if ticket and ticket.followup_id:
             return self._interrupted_reply(turn, subject_id, delivery)
         if delivery.group_muted:
@@ -3953,6 +3976,7 @@ class InboundBridge:
         turn_id: str | None = None,
         group_max_parts: int | None = None,
         legacy_group_plan: bool = False,
+        first_group_check: Callable[[], Awaitable[bool]] | None = None,
         receipt: ReplyReceiptTarget | None = None,
         receipts: _ReceiptTimes | None = None,
     ) -> ReplyDelivery:
@@ -4006,6 +4030,13 @@ class InboundBridge:
                 self._session, sources=sources, subject_id=subject_id, window_id=current.id,
                 group_sources=(access.source_ids if access else frozenset()) if is_group else None,
             )
+
+        sent = 0
+
+        async def before_send() -> bool:
+            if not await projection_allowed():
+                return False
+            return sent > 0 or first_group_check is None or await first_group_check()
 
         async def delivery_allowed(confirmed: str = "") -> bool:
             nonlocal projection
@@ -4111,7 +4142,7 @@ class InboundBridge:
                         window_ref=envelope.window_ref,
                         subject_id=subject_id,
                         is_group=is_group,
-                        **cast(Any, {"before_send": projection_allowed} if projection else {}),
+                        **cast(Any, {"before_send": before_send} if projection or first_group_check else {}),
                         **cast(Any, {"actions": actions} if actions else {}),
                         **cast(Any, {"reply_target": reply_target} if reply_target else {}),
                     )
@@ -4142,7 +4173,7 @@ class InboundBridge:
         # 同一轮重投复用段号和开始投递时的条数上限。
         plan_id = f"plan_{turn_id}" if turn_id else f"plan_{uuid.uuid4().hex[:16]}"
         use_plan = turn_id is not None
-        service = DeliveryService(self._session, before_send=projection_allowed)
+        service = DeliveryService(self._session, before_send=before_send)
         saved_budget = None
         if is_group and use_plan and not legacy_group_plan:
             legacy_group_plan, saved_budget = await service.original_group_plan(plan_id)
@@ -4167,7 +4198,6 @@ class InboundBridge:
         # "这个 id 我到底见过没有"（NapCat 对无效 reply 只会静默丢该段）。
         # 这里只负责把它塞进出站消息。
         gate = _gate_for(envelope.window_ref)
-        sent = 0
         skipped = 0
         attempted = 0
         uncertain = False

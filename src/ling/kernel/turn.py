@@ -2532,6 +2532,11 @@ class TurnCoordinator:
 
                     tool_ledger.before_call = ensure_current
 
+                    async def refresh_group() -> ChatMessageIn | None:
+                        assert qq_browse is not None
+                        await ensure_current()
+                        return await qq_browse.refresh_group(sources)
+
                     with collect_wire() as wire_rows:
                         purpose = "combined" if choose_in_reply else "group_reply" if is_group_window else "reply"
                         async with track_calls(purpose, turn_id, attempt=attempt), batches:
@@ -2549,6 +2554,7 @@ class TurnCoordinator:
                                 state=stream_state,
                                 allow_fallback=not worldbook_private,
                                 request_guard=protect_recall, note_request=note_request,
+                                refresh_group=refresh_group if group_view is not None else None,
                             )
                             candidate = stream_state.candidate
                             if candidate and not (stream_state.error or stream_state.stopped or token.stopped):
@@ -2579,6 +2585,10 @@ class TurnCoordinator:
                                 if group_view is not None and qq_browse is not None:
                                     from ling.kernel.group_participation import apply_choice
 
+                                    if not await qq_browse.group_inputs_current():
+                                        raise stream_state.action_error(
+                                            "group_input_changed", "本群消息已变化，保留新消息等待查看", denied=True,
+                                        )
                                     async with session.begin_nested() as decision_tx:
                                         valid = await qq_browse.claim_group_read(
                                             session, turn_id, selected_id=selected_id,
@@ -4953,6 +4963,7 @@ class TurnCoordinator:
         allow_fallback: bool = True,
         request_guard: Callable[[_StreamPrivacyOptions], Awaitable[None]] | None = None,
         note_request: Callable[[Sequence[ChatMessageIn]], None] | None = None,
+        refresh_group: Callable[[], Awaitable[ChatMessageIn | None]] | None = None,
     ) -> None:
         """一次主生成：普通轮次与工具轮次共用**同一个出口**。
 
@@ -5135,6 +5146,7 @@ class TurnCoordinator:
         pending_results: list[ChatMessageIn] = []
         pinned_target = None
         retry_group_format = False
+        refreshed_group = False
         try:
             while True:
                 calls = _ToolCallStream()
@@ -5152,7 +5164,7 @@ class TurnCoordinator:
                             m for m in request_messages
                             if m.role == "tool" and m.provider_call_id in pending_ids
                         ]
-                request_tools = () if retry_group_format else tuple(
+                request_tools = () if retry_group_format or refreshed_group else tuple(
                     ToolDefinition(**tool) for tool in compile_tool_view(
                         definitions, role="assistant", allowed_tools=step_tools, stop_active=stop_active,
                     )
@@ -5164,7 +5176,7 @@ class TurnCoordinator:
                     config,
                     profile=profile,
                     messages=await wire(
-                        request_messages, tool_stream_scope, renew=rounds.batches > 0 or retry_group_format,
+                        request_messages, tool_stream_scope, renew=rounds.batches > 0 or retry_group_format or refreshed_group,
                     ),
                     tools=request_tools,
                     # 批次用满后必须**不再提调用**：预算没了就该说实话，
@@ -5207,7 +5219,7 @@ class TurnCoordinator:
                 if calls.calls and not tool_finish:
                     raise state.action_error("group_unfinished_tool", "模型没有完成工具步骤，未执行")
                 proposals = calls.proposed()
-                if retry_group_format and proposals:
+                if (retry_group_format or refreshed_group) and proposals:
                     raise state.action_error("group_tool_retry", "重选群聊输出时不执行工具", denied=True)
                 if (proposals or ledger.explicit_tool_id) and (
                     stop_active or self._emergency_stops.is_stopped(window_id)
@@ -5230,7 +5242,19 @@ class TurnCoordinator:
                     # A missing decision is not permission to speak. Ask once on
                     # the same context, without replaying the draft or any tools.
                     candidate = state.candidate
-                    if (not retry_group_format and not stop_active and not ledger.explicit_tool_id
+                    if (refresh_group and not refreshed_group and not stop_active and not ledger.explicit_tool_id
+                            and candidate and candidate.menu.prompt and not candidate.truncated):
+                        update = await refresh_group()
+                        if update is not None:
+                            # Keep the same trusted menu and any tool results. The abandoned
+                            # draft never enters the next prompt, history or delivery plan.
+                            request_messages.append(update)
+                            refreshed_group = True
+                            state.group_decision("group_input_changed", "retrying")
+                            state.group_retry = True
+                            state.group_recorded = False
+                            continue
+                    if (not retry_group_format and not refreshed_group and not stop_active and not ledger.explicit_tool_id
                             and candidate and candidate.menu.group and not candidate.menu.preselected
                             and candidate.menu.prompt and not candidate.truncated and candidate_text
                             and not "".join(candidate_text).lstrip().startswith("<<<")):

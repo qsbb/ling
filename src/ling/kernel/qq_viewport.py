@@ -188,6 +188,19 @@ class QQViewport:
             base = base.where(or_(proof, and_(origin.id.is_(None), item)))
         return base
 
+    async def newer_group_inputs(self, db: AsyncSession, through: int) -> set[str] | None:
+        """Use the exact same account proofs and visibility rules as the displayed page."""
+        q = await self._query(db, group_only=True)
+        if q is None:
+            return None
+        ids = q.with_only_columns(Message.id)
+        seen = self.seen_message_ids
+        if seen and set(await db.scalars(ids.where(Message.id.in_(seen)))) != seen:
+            return None
+        return set(await db.scalars(ids.where(
+            Message.sequence > through, Message.id.not_in(seen),
+        ).limit(self.size + 1)))
+
     async def witnessed_turn(self, db: AsyncSession, turn_id: str) -> str | None:
         q = await self._query(db)
         if q is None:

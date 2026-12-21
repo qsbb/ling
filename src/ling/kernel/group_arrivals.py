@@ -40,3 +40,30 @@ async def receive_in_order(
             task.add_done_callback(active.discard)
             # A failed, ignored or private frame only signals on completion.
             await ready.wait()
+
+
+
+async def inputs_current(session, window_id: str, *, through: int, admitted: tuple[str, ...], browse) -> bool:
+    """Check the current room at first emission. Never use a different audience to refresh."""
+    from sqlalchemy import func, select
+
+    from ling.domains.conversation.service import visible_to_model
+    from ling.infra.models import Message
+    from ling.settings.connector_overrides import visible_group_sender
+
+    if browse is not None and getattr(browse, "participation", None) and not browse.preselected:
+        return await browse.group_inputs_current()
+    # The text-only and focused selectors can see a narrower set of messages.
+    # Do not append the full QQ page to their public expression step.
+    if not through and admitted:
+        through = await session.scalar(select(func.max(Message.sequence)).where(
+            Message.window_id == window_id, Message.id.in_(admitted),
+        )) or 0
+    if not through:
+        return not admitted
+    return not await session.scalar(select(Message.id).where(
+        Message.window_id == window_id, Message.role == "user", Message.state == "completed",
+        Message.sequence > through, Message.id.not_in(admitted),
+        Message.retracted_at.is_(None), Message.recalled_at.is_(None), visible_to_model(),
+        await visible_group_sender(session, window_id),
+    ).limit(1))

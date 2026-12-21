@@ -3718,16 +3718,38 @@ async def _reply_in_group_window(  # noqa: ANN001
     from ling.infra.group_budget import reserve_turn, settle_turn
     from ling.infra.models import Message, Window
 
+    confirmed = 0
+    stale_input = False
+
+    async def first_group_check() -> bool:
+        nonlocal stale_input
+        from ling.kernel.group_arrivals import inputs_current
+
+        admitted = tuple(getattr(result, "diagnostic_candidates", ()) or ())
+        target = getattr(result, "target_message_id", None)
+        if not admitted and target:
+            admitted = (target,)
+        if not confirmed and not await inputs_current(
+            session, window.id, through=0, admitted=admitted, browse=qq_browse,
+        ):
+            stale_input = True
+            if evidence is not None:
+                evidence.status, evidence.reason = "rule_skip", "group_input_changed"
+            return False
+        return True
+
     def memory_gate(
         sources: list[str] | tuple[str, ...] | None, sender: object,
     ) -> Callable[[], Awaitable[bool]] | None:
         from ling.kernel.pending_reply import projections_current, uses_projection
 
         if not sources or not uses_projection(sources):
-            return None
+            return first_group_check
         refs, target_ref = tuple(sources), window.platform_reference
 
         async def still_visible() -> bool:
+            if not await first_group_check():
+                return False
             # The speaker can remain visible even when a different input to a
             # shared recollection was withdrawn during typing or speech synthesis.
             current = await session.get(Window, window.id, populate_existing=True)
@@ -3827,7 +3849,7 @@ async def _reply_in_group_window(  # noqa: ANN001
         )
         pending_voice = voice_message.speech_delivery_state == "uncertain"
         await settle_turn(session, window.id, turn.id, confirmed=int(delivered), uncertain=pending_voice)
-        if evidence is not None:
+        if evidence is not None and not stale_input:
             evidence.receipt_progress(int(delivered), 1, uncertain=pending_voice)
         if delivered:
             await conversation.confirm_reply_delivery(receipt_target)
@@ -3935,7 +3957,6 @@ async def _reply_in_group_window(  # noqa: ANN001
     service = DeliveryService(session, before_send=before_send)
     plan_id = f"focus_{result.target_message_id}" if is_focused else f"plan_{turn.id}"
     sent = 0
-    confirmed = 0
     sendable = parts[:budget] if is_group and speech is None else parts
     for index, part in enumerate(sendable, 1):
         if index > 1 and PART_DELAY_SECONDS > 0:
@@ -4039,7 +4060,7 @@ async def _reply_in_group_window(  # noqa: ANN001
             return False, f"投递异常：{type(exc).__name__}"
         # `delivered` 是唯一判据，不在这里另写一种拼法。
         if not outcome.delivered:
-            if evidence is not None:
+            if evidence is not None and not stale_input:
                 evidence.receipt_progress(confirmed, len(parts), uncertain=outcome.state.value == "uncertain")
             await settle_turn(session, window.id, turn.id, confirmed=confirmed,
                               uncertain=outcome.state.value == "uncertain")
