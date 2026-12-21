@@ -195,6 +195,7 @@ function originLabel(
 
 function WindowOriginBinding({
   sessionId,
+  isGroup,
   policy,
   personas,
   onSaved,
@@ -202,6 +203,7 @@ function WindowOriginBinding({
   sessionId: string;
   policy: WindowDialoguePolicy;
   personas: PersonaSummary[];
+  isGroup: boolean;
   onSaved: (policy: WindowDialoguePolicy) => void;
 }) {
   const [options, setOptions] = useState<WindowOriginBindingOptions | null>(null);
@@ -339,6 +341,8 @@ function WindowOriginBinding({
             {originLabel(preview.current, options)}{' → '}
             {preview.target?.display_name || '来源未知'}
           </p>
+          {isGroup && policy.origin_status === 'known' &&
+            <p>确认后会清除这个账号的本群背景。</p>}
           {FIELDS.filter((definition) => {
             const before = preview.current.fields[definition.key];
             const after = preview.proposed.fields[definition.key];
@@ -638,6 +642,7 @@ export function WindowPolicy({ sessionId, onClose, accessTarget, groupReplyLimit
           </div>
           {policy.origin_status !== 'not_applicable' ? (
             <WindowOriginBinding
+              isGroup={groupReplyLimit !== undefined}
               sessionId={sessionId}
               policy={policy}
               personas={personas}

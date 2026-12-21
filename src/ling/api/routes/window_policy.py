@@ -717,7 +717,15 @@ async def _binding_plan(
         {current.resolved.persona_id.value, proposed.resolved.persona_id.value},
         lock=False,
     )
+    from ling.infra.group_jargon import GroupWindowAdvice
+
+    # Both binding and advice updates lock this window first. An old tab cannot
+    # discard text another tab saved after the destructive change was previewed.
+    advice_revision = await session.scalar(select(GroupWindowAdvice.revision).where(
+        GroupWindowAdvice.window_id == window.id,
+    )) if window.visibility == "group_scope" else None
     state = {
+        "advice_revision": advice_revision,
         "current": _state(current, window, persona_revisions),
         "manually_bound": window.origin_manually_bound,
         "reference": reference,
@@ -852,6 +860,9 @@ async def put_origin_binding(
     from ling.infra.group_jargon import GroupWindowAdvice
 
     await session.execute(delete(GroupWindowAdvice).where(GroupWindowAdvice.window_id == window.id))
+    if candidate and window.visibility == "group_scope" and window.connector_window_ref is None:
+        # Persist exactly the platform reference validated in the signed preview.
+        window.connector_window_ref = _binding_reference(window)
     window.origin_scope = None if candidate is None else candidate.scope
     window.origin_instance_id = None if candidate is None else candidate.instance_id
     window.origin_status = "unknown" if candidate is None else "known"

@@ -267,3 +267,39 @@ async def test_audit_failure_rolls_back_policy_and_default_instance(
     async with session_scope() as session:
         assert await session.get(ConnectorInstance, ("onebot", "default")) is None
         assert not (await session.scalars(select(ConversationPolicyAudit))).all()
+
+
+
+async def test_group_binding_pins_title_and_rejects_stale_advice_preview(logged_in: TestEnv):
+    env = logged_in
+    await _instance(env)
+    ref = "onebot-alpha:group:100200301"
+    wid = await _window(env, title=ref)
+    async with session_scope() as db:
+        window = await db.get_one(Window, wid)
+        window.visibility = "group_scope"
+        window.connector_window_ref = None
+    url = f"/v1/sessions/{wid}/origin-binding"
+    advice = f"/v1/group-culture/windows/{wid}/advice"
+    bind = {"scope": "onebot", "instance_id": "alpha"}
+    clear = {"scope": None, "instance_id": None}
+
+    async def preview(body):
+        response = await env.client.post(f"{url}/preview", json=body, headers=ORIGIN)
+        assert response.status_code == 200, response.text
+        return {**body, "preview_token": response.json()["preview_token"]}
+
+    assert (await env.client.put(url, json=await preview(bind), headers=ORIGIN)).status_code == 200
+    async with session_scope() as db:
+        assert (await db.get_one(Window, wid)).connector_window_ref == ref
+    stale = await preview(clear)
+    original = (await env.client.get(advice)).json()
+    assert original["instance_id"] == "alpha"
+    saved = await env.client.put(advice, json={**original, "text": "这里熟人很多"}, headers=ORIGIN)
+    assert saved.status_code == 200, saved.text
+    assert (await env.client.put(url, json=stale, headers=ORIGIN)).status_code == 409
+    assert (await env.client.get(advice)).json() == saved.json()
+    assert (await env.client.put(url, json=await preview(clear), headers=ORIGIN)).status_code == 200
+    assert (await env.client.get(advice)).status_code == 404
+    assert (await env.client.put(url, json=await preview(bind), headers=ORIGIN)).status_code == 200
+    assert (await env.client.get(advice)).json()["text"] == ""
