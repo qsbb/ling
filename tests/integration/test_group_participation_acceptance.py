@@ -614,6 +614,26 @@ async def test_input_changed_at_first_send_does_not_leave_a_resumable_draft(room
         assert await db.scalar(select(Message.attention_state).where(Message.text == "刚改了，周六集合。")) == "unseen"
 
 
+@pytest.mark.parametrize("poll", [False, True])
+async def test_correction_between_registration_and_first_screen_is_visible(room, monkeypatch, poll):
+    await room.configure(debug=False)
+    original = QQBrowse.initial
+    change = "集合改到周六了。"
+
+    async def arrive_before_view(browse):
+        later = await asyncio.wait_for(room.offer(70651, change), 8)
+        assert later["decision"] == "deferred_attention"
+        return await original(browse)
+
+    monkeypatch.setattr(QQBrowse, "initial", arrive_before_view)
+    await room.choose(
+        70650, ("" if poll else MENTION) + "周五集合吗？",
+        lambda prompt: _reply("周六见。") if change in prompt else _reply("周五见。"), poll=poll,
+    )
+    assert change in room.choices[-1]
+    assert room.peer.attempts == [(GROUP, "周六见。")]
+
+
 async def test_recheck_stops_if_group_keeps_changing(room, monkeypatch):
     model = room.model
 

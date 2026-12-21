@@ -117,6 +117,7 @@ class QQBrowse:
         self._read_offsets: dict[str, int] = {}
         self._last_page_size = 0
         self._opened_through = 0
+        self._opening_page_end = 0
 
     @staticmethod
     def profile_encodes_tools(router, config, profile: str) -> bool:
@@ -227,6 +228,9 @@ class QQBrowse:
     async def initial(self) -> list[ChatMessageIn]:
         # 群聊直入也以本轮原件收尾，避免并发抵达的新消息把点名者挤出首屏。
         view = await self._view("current", anchor_id=self.poll_target or self.current_source_id)
+        # The room badge covers arrivals up to opening. This anchored page may
+        # actually end earlier. Later pages add witnessed IDs, never fill gaps.
+        self._opening_page_end = self.viewport.page_end_sequence
         immediate = []
         for row in view.get("messages", []):
             if row["message_id"] != self.current_mid and row["message_id"] not in self.batch_media_mids:
@@ -268,7 +272,7 @@ class QQBrowse:
         from ling.ports.model import ModelError, ModelErrorKind
 
         async with session_scope() as session:
-            delta = await self.viewport.newer_group_inputs(session, self._opened_through)
+            delta = await self.viewport.newer_group_inputs(session, self._opening_page_end)
         if delta == set():
             return None
         if delta is None:
@@ -292,7 +296,7 @@ class QQBrowse:
 
     async def group_inputs_current(self) -> bool:
         async with session_scope() as session:
-            return await self.viewport.newer_group_inputs(session, self._opened_through) == set()
+            return await self.viewport.newer_group_inputs(session, self._opening_page_end) == set()
 
     async def _card_context(self, view: dict) -> list[ChatMessageIn]:
         """Private/ordinary text-only providers can still open an unambiguous referenced card."""
