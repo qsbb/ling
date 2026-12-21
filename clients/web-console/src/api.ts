@@ -142,6 +142,7 @@ import type {
   WardrobeItemInput,
   TurnTelemetryResponse,
   GroupCultureSettings,
+  GroupAdviceValue,
   GroupCultureSettingsPatch,
   GroupJargonInput,
   GroupJargonItem,
@@ -2592,6 +2593,12 @@ export const api = {
    *
    * 从没保存过设置的群也会出现，带后端默认值、`updated_at` 为 null。后端不给群名。
    */
+  groupAdvice(sessionId: string, signal?: AbortSignal) {
+    return request<GroupAdviceValue>('/v1/group-culture/windows/' + encodeURIComponent(sessionId) + '/advice', { signal });
+  },
+  saveGroupAdvice(sessionId: string, value: GroupAdviceValue) {
+    return request<GroupAdviceValue>('/v1/group-culture/windows/' + encodeURIComponent(sessionId) + '/advice', jsonInit('PUT', value));
+  },
   async listGroupCultures(signal?: AbortSignal): Promise<GroupCultureSettings[]> {
     const raw = await request<GroupCultureSettings[] | { items?: GroupCultureSettings[] }>(
       '/v1/group-culture/groups',

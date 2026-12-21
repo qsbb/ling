@@ -54,7 +54,8 @@ class Reflection:
         if collective is not None:
             schema += (
                 '。可另放 {"group_relationship":{"view":"我在这个群的感受"}}，结构同上。'
-                "分清个人和群，不把一人看成全群。此前对本群的看法：" + (collective.note or "无")
+                "分清个人和群，不把一人看成全群。可以记下这里的聊天习惯、何时自己愿意加入，"
+                "也可以不改。有新经历再修正，旧看法本身不算新证据。此前对本群的看法：" + (collective.note or "无")
             )
         return schema + "\n"
 
@@ -216,6 +217,24 @@ async def current(
     ):
         return empty
     return Reflection(last.note, refs, last.id, group)
+
+
+async def focused_group_note(
+    db: AsyncSession, *, window: Window, speakers: set[str | None], sources: frozenset[str],
+    policy: MemoryPolicy, persona_id: str | None,
+) -> str:
+    """A focused chooser can read a collective impression, never a member's private card."""
+    if (not speakers or not sources or not persona_id or window.visibility != "group_scope"
+            or policy.shared_events != "enabled"):
+        return ""
+    subjects = {sid for sid in speakers if sid}
+    if len(subjects) != len(speakers) or (await _proofs(db, subjects)).keys() != subjects:
+        return ""
+    view = await current(
+        db, window=window, subject_id=min(subjects), policy=policy, group_sources=sources,
+        persona_id=persona_id, group=True, local=True,
+    )
+    return view.note if view else ""
 
 
 async def choice_notes(

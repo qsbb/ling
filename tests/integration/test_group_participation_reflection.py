@@ -109,8 +109,12 @@ async def test_observed_silence_changes_later_choice_only_for_original_audience(
         assert await choice(sid, "off") == ("", "")
         db.add(Subject(id="another-member", display_name="同群成员", trust_level="known"))
         assert await choice("another-member") == ("", event.note)
+        focus = dict(window=window, speakers={sid, "another-member"}, sources=frozenset({mid}),
+                     policy=MemoryPolicy(shared_events="enabled"), persona_id=room.env.settings.persona_id)
+        assert FIRST in await review.focused_group_note(db, **focus)
         db.add(SessionPolicyRow(subject_id="another-member", mode="sealed"))
         assert await choice("another-member") == ("", "")
+        assert not await review.focused_group_note(db, **focus)
     tomorrow = utcnow() + timedelta(days=1)
     monkeypatch.setattr(review, "utcnow", lambda: tomorrow)
     before = await _choice_prompt(room.env, wid, sid)
@@ -187,3 +191,44 @@ async def test_role_can_explicitly_clear_its_group_view_without_resurrecting_a_p
         assert notes[0].note == "{}" and FIRST in notes[1].note
     assert FIRST not in await _choice_prompt(room.env, wid, sid)
     assert not room.peer.attempts
+
+
+@pytest.mark.parametrize("poll", [False, True])
+async def test_owner_advice_has_one_window_and_no_implied_experience(room, poll):
+    await _configure(room)
+    if poll:
+        assert (await room.offer(83701, "一起看画？"))["decision"] == "deferred_attention"
+    else:
+        await room.choose(83701, MENTION + "一起看画？", PASS)
+    client = room.env.client
+    account = (await client.get("/v1/group-culture/groups")).json()[0]["accounts"][0]
+    wid = account["session_id"]
+    path = f"/v1/group-culture/windows/{wid}/advice"
+    initial = (await client.get(path)).json()
+    assert initial == {"instance_id": "default", "text": "", "revision": None}
+    note = "大家经常把过程图分几次发完。"
+    body = {**initial, "text": note}
+    assert (await client.put(path, json=body, headers={"Origin": "https://untrusted.test"})).status_code == 403
+    saved = await client.put(path, json=body)
+    assert saved.status_code == 200, saved.text
+    assert (await client.put(path, json=body)).status_code == 409
+    _, prompt = await room.choose(83702, ("" if poll else MENTION) + "我的画。", PASS, poll=poll)
+    assert prompt.count(note) == 1 and "用户补充的本群背景" in prompt
+    assert not any(note in raw for raw in room.outside)
+    _, other = await room.choose(83703, MENTION + "另一张画。", PASS, group="100200399")
+    assert note not in other
+    async with session_scope() as db:
+        from ling.domains.memory.group_advice import read_advice
+
+        group = await db.get_one(Window, wid)
+        assert (await read_advice(db, group)).text == note
+        from ling.infra.models import ConnectorInstance
+
+        db.add(ConnectorInstance(scope="onebot", instance_id="other", display_name="另一个接收账号"))
+        await db.flush()
+        group.origin_instance_id = "other"
+        assert await read_advice(db, group) is None
+        await db.rollback()
+    assert (await client.put(path, json={**saved.json(), "text": ""})).status_code == 200
+    _, cleared = await room.choose(83704, MENTION + "请看最后这张。", PASS)
+    assert note not in cleared

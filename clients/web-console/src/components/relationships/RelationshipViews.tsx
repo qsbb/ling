@@ -216,6 +216,7 @@ export function RelationshipViews() {
   const [notice, setNotice] = useState('');
   const [query, setQuery] = useState('');
   const [selected, setSelected] = useState('');
+  const [linkedGroup, setLinkedGroup] = useState(() => new URLSearchParams(window.location.search).get('group'));
   useEffect(() => {
     const controller = new AbortController();
     const { signal } = controller;
@@ -236,6 +237,7 @@ export function RelationshipViews() {
   if (!scopes) return <p role="status">正在读取可查看的对象…</p>;
   const term = query.trim().toLowerCase();
   const groups = collectScopes(scopes.filter((item) =>
+    (!linkedGroup || (item.kind === 'group' && item.window_id === linkedGroup)) &&
     [item.subject_name, scopeTitle(item)].join(' ').toLowerCase().includes(term)));
   // 已选窗口消失时不代选另一个人，尤其是刚清空看法之后。
   const windows = selected ? groups.find((group) => group.some((item) => item.scope_id === selected)) : groups[0];
@@ -246,9 +248,11 @@ export function RelationshipViews() {
       {notice && <p className="banner banner--ok" role="status">{notice}</p>}
       <div className="id-layout reflection-layout">
         <aside className="id-roster" aria-label="看法对象">
+          {linkedGroup && <button type="button" className="ghost-button"
+            onClick={() => setLinkedGroup(null)}>查看全部对象</button>}
           <input type="search" className="input input--small" placeholder="搜索人物、群或会话"
             aria-label="搜索人物、群或会话" value={query} onChange={(event) => { setQuery(event.target.value); select(''); }} />
-          {groups.length === 0 ? <p className="page__hint">{term ? '没有匹配的对象。' : '暂无可查看的对象。'}</p> : (
+          {groups.length === 0 ? <p className="page__hint">{term ? '没有匹配的对象。' : linkedGroup ? '本群暂无可查看的看法。' : '暂无可查看的对象。'}</p> : (
             <div className="identity-list id-roster__list reflection-people">
               {groups.map((group) => {
                 const first = group[0]!;

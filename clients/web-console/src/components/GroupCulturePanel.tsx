@@ -1,11 +1,8 @@
+import { GroupAdvice } from './GroupAdvice';
 /**
  * 对话设置「群聊」中的分群设置（QQ Phase 3，后端 `/v1/group-culture/*`）。
  *
- * 后端把**群聊性格**（活跃度 / 复读意愿 / 戳一戳偏好）和**黑话开关**存在同一份
- * 「群设置」里，按群各一份。所以这里只有一个 QQ 群选择器，放在最上面；
- * 下面两张卡片都作用于当前所选的群：
- *
- * - **群聊性格**：滑块拖动时不发请求，点「保存」才 PATCH 改了的键。
+ * 本群背景按接收窗口独立保存。跟读、戳一戳与词条管理仍使用旧群设置。
  * - **群黑话与梗**：「自动学习黑话」「允许共同群友跨群带出本群梗」两个开关，
  *   以及词条列表。开关类改动（群开关、词条可见性、启停）点了就存：先改界面，
  *   失败再回滚并报错。
@@ -20,7 +17,6 @@ import {
   POKE_OPTIONS,
   SOURCE_LABELS,
   VISIBILITY_LABELS,
-  activityLabel,
   crossGroupEffective,
   jargonInputFrom,
   nextVisibility,
@@ -28,7 +24,6 @@ import {
   normalizeTerm,
   personalityDraftFrom,
   personalityPatch,
-  repeatLabel,
   type PersonalityDraft,
 } from '../groupCulture';
 import type {
@@ -110,7 +105,7 @@ export function GroupCulturePanel(): React.ReactElement {
       }
       try {
         const saved = normalizeCulture(await api.updateGroupCultureSettings(groupId, patch));
-        setGroups((current) => current.map((g) => (g.group_id === groupId ? saved : g)));
+        setGroups((current) => current.map((g) => (g.group_id === groupId ? { ...saved, accounts: g.accounts } : g)));
         return null;
       } catch (err) {
         if (before) setGroups((current) => current.map((g) => (g.group_id === groupId ? before : g)));
@@ -126,7 +121,7 @@ export function GroupCulturePanel(): React.ReactElement {
         <div className="gc-picker__row">
           <div className="gc-picker__text">
             <h2 id="gc-picker-title">QQ 群聊</h2>
-            <p className="panel__note">群聊性格和黑话都按群分开设置。</p>
+            <p className="panel__note">在这里补充群背景、调整互动偏好和管理黑话。</p>
           </div>
           {groups.length > 0 ? (
             <label className="field gc-picker__select">
@@ -191,7 +186,7 @@ export function GroupPersonalityCard({ group, onPatch }: { group: GroupCultureSe
       setError(failure);
       return;
     }
-    setNotice('群聊性格已保存。');
+    setNotice('群互动偏好已保存。');
   }
 
   const update = (next: Partial<PersonalityDraft>) => {
@@ -203,58 +198,27 @@ export function GroupPersonalityCard({ group, onPatch }: { group: GroupCultureSe
     <section className="panel gc-card" data-testid="group-personality-card" aria-labelledby="gc-personality-title">
       <div className="panel__head">
         <div>
-          <h2 id="gc-personality-title">群聊性格</h2>
-          <p className="panel__note">她在{groupLabel(group.group_id)}里是什么样的人。是否回应和发送还取决于群聊规则与发言权限。</p>
+          <h2 id="gc-personality-title">{groupLabel(group.group_id)} · 群互动</h2>
         </div>
       </div>
+      {group.accounts?.map(account =>
+        <GroupAdvice key={account.session_id} sessionId={account.session_id} />)}
+      {!group.accounts?.length && <p className="panel__note">确认接收账号后可给本群补充背景。</p>}
 
       {error ? <ErrorBanner error={error} /> : null}
       {notice ? <div className="banner banner--ok" role="status">{notice}</div> : null}
 
       <form className="gc-personality" onSubmit={(e) => void save(e)}>
-        <div className="gc-slider">
-          <label className="gc-slider__label" htmlFor="gc-activity">
-            群聊活跃度 <span className="gc-slider__value">{draft.activity}</span>
-          </label>
-          <div className="gc-slider__track">
-            <span className="gc-slider__end">潜水型</span>
-            <input
-              id="gc-activity"
-              type="range"
-              min={0}
-              max={100}
-              step={5}
-              value={draft.activity}
-              data-testid="group-activity-slider"
-              aria-valuetext={`${draft.activity}，${activityLabel(draft.activity)}`}
-              onChange={(e) => update({ activity: Number(e.target.value) })}
-            />
-            <span className="gc-slider__end">话痨型</span>
-          </div>
-          <p className="gc-slider__hint">{activityLabel(draft.activity)}</p>
-        </div>
-
-        <div className="gc-slider">
-          <label className="gc-slider__label" htmlFor="gc-repeat">
-            复读机意愿 <span className="gc-slider__value">{draft.repeat}</span>
-          </label>
-          <div className="gc-slider__track">
-            <span className="gc-slider__end">从不</span>
-            <input
-              id="gc-repeat"
-              type="range"
-              min={0}
-              max={100}
-              step={5}
-              value={draft.repeat}
-              data-testid="group-repeat-slider"
-              aria-valuetext={`${draft.repeat}，${repeatLabel(draft.repeat)}`}
-              onChange={(e) => update({ repeat: Number(e.target.value) })}
-            />
-            <span className="gc-slider__end">见就跟</span>
-          </div>
-          <p className="gc-slider__hint">{repeatLabel(draft.repeat)}</p>
-        </div>
+        {group.activity_level !== 0.5 && <div className="gc-slider__hint">
+          旧版活跃度为 {Math.round(group.activity_level * 100)}，未填写背景时仍作为用户建议。
+          <button type="button" className="ghost-button" disabled={saving || draft.activity === 50}
+            onClick={() => update({ activity: 50 })}>移除旧建议</button>
+        </div>}
+        <label className="gc-slider__label">
+          <input type="checkbox" checked={draft.repeat !== 0}
+            onChange={e => update({ repeat: e.target.checked ? 20 : 0 })} />
+          允许跟读
+        </label>
 
         <fieldset className="gc-poke">
           <legend className="gc-slider__label">被戳一戳时</legend>
@@ -287,7 +251,7 @@ export function GroupPersonalityCard({ group, onPatch }: { group: GroupCultureSe
             disabled={!dirty || saving}
             data-testid="group-personality-save"
           >
-            {saving ? '保存中…' : '保存群聊性格'}
+            {saving ? '保存中…' : '保存互动偏好'}
           </button>
           {dirty ? (
             <button

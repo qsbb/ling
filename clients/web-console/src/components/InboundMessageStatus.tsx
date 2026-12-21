@@ -1,3 +1,4 @@
+import { describeLimit } from './GroupLimitInput';
 import { useEffect, useState } from 'react';
 import { api, ApiError } from '../api';
 import { displayPhase } from '../inboundContract';
@@ -42,7 +43,7 @@ const settingLabels: Record<string, string> = {
   'dialogue.inbound_merge_enabled': '连发合并',
   'dialogue.group_attention_deferred': '普通群消息稍后查看',
   'dialogue.group_reply_delivery_enabled': '群聊回复投递',
-  'dialogue.group_turn_budget': '群聊发言预算',
+  'dialogue.group_turn_budget': '普通接话上限',
 };
 
 const scopeLabels: Record<string, string> = {
@@ -80,7 +81,8 @@ function PhaseFacts({ phase, groupEvidence = false, historical = false }: { phas
       {phase.settings?.map(({ key, source, value }) => (
         <div className="logs__trace-fact" key={key}>
           <dt>生效设置</dt>
-          <dd>{settingLabels[key] ?? key}（<code>{key}</code>） · {scopeLabels[source] ?? source} · {typeof value === 'boolean' ? (value ? '开启' : '关闭') : value}</dd>
+          <dd>{settingLabels[key] ?? key}（<code>{key}</code>） · {scopeLabels[source] ?? source} · {typeof value === 'boolean' ? (value ? '开启' : '关闭')
+            : key === 'dialogue.group_turn_budget' ? describeLimit(value) : String(value)}</dd>
         </div>
       ))}
       {showMentions ? (

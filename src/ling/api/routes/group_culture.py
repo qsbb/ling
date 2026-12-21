@@ -5,10 +5,13 @@ from typing import Annotated
 
 from fastapi import APIRouter, Path, Response
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_validator
+from sqlalchemy import select
 
 from ling.api.deps import DbSession, SettingsDep
-from ling.api.errors import not_found
+from ling.api.errors import LingError, not_found
 from ling.api.guards import OwnerAuth, OwnerWriteAction
+from ling.contracts.v1 import ErrorCode
+from ling.domains.memory.group_advice import address, read_advice
 from ling.domains.memory.group_jargon import (
     JargonVisibility,
     PokePreference,
@@ -20,7 +23,10 @@ from ling.domains.memory.group_jargon import (
     save_culture_settings,
     save_manual_jargon,
 )
-from ling.infra.models import utcnow
+from ling.infra.group_jargon import GroupWindowAdvice
+from ling.infra.models import Window, utcnow
+from ling.infra.security import new_id
+from ling.kernel.visibility import group_id_from_window_ref
 
 router = APIRouter(prefix="/group-culture", tags=["group-culture"])
 GroupId = Annotated[str, Path(min_length=1, max_length=64, pattern=r"^[a-zA-Z0-9_.-]+$")]
@@ -68,10 +74,24 @@ class CultureInput(BaseModel):
     poke_preference: PokePreference = "auto"
 
 
+class GroupAccount(BaseModel):
+    session_id: str
+    instance_id: str
+
+
+class Advice(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
+    instance_id: str = Field(min_length=1, max_length=16)
+    revision: str | None = Field(max_length=64)
+    text: str = Field(max_length=400)
+
+
 class CultureOut(CultureInput):
     model_config = ConfigDict(from_attributes=True)
 
     group_id: str
+    accounts: list[GroupAccount] = Field(default_factory=list)
     updated_at: datetime | None = None
 
 
@@ -86,10 +106,55 @@ def _jargon_out(row, now: datetime) -> JargonOut:
 
 @router.get("/groups", response_model=list[CultureOut])
 async def groups(_auth: OwnerAuth, session: DbSession, settings: SettingsDep):
-    return [
-        CultureOut.model_validate(row) if row.updated_at is not None else CultureOut(group_id=row.group_id)
-        for row in await list_cultures(session, actor_id=settings.actor_id)
-    ]
+    output = []
+    accounts: dict[str, list[GroupAccount]] = {}
+    windows = await session.scalars(select(Window).where(
+        Window.actor_id == settings.actor_id, Window.channel == "onebot", Window.archived.is_(False),
+        Window.visibility == "group_scope", Window.origin_status == "known",
+    ).order_by(Window.origin_instance_id, Window.id))
+    for window in windows:
+        group_id = group_id_from_window_ref(window.connector_window_ref)
+        key = address(window)
+        if group_id and key:
+            accounts.setdefault(group_id, []).append(GroupAccount(session_id=window.id, instance_id=key[2]))
+    for row in await list_cultures(session, actor_id=settings.actor_id):
+        item = CultureOut.model_validate(row) if row.updated_at is not None else CultureOut(group_id=row.group_id)
+        item.accounts = accounts.get(row.group_id, [])
+        output.append(item)
+    return output
+
+
+async def _group_window(session: DbSession, actor_id: str, session_id: str, *, lock: bool = False) -> Window:
+    query = select(Window).where(Window.id == session_id, Window.actor_id == actor_id)
+    window = await session.scalar((query.with_for_update() if lock else query).execution_options(populate_existing=True))
+    if not window or not address(window):
+        raise not_found("找不到能确认接收账号的群聊")
+    return window
+
+
+@router.get("/windows/{session_id}/advice", response_model=Advice)
+async def get_advice(session_id: str, _auth: OwnerAuth, session: DbSession, settings: SettingsDep):
+    window = await _group_window(session, settings.actor_id, session_id)
+    row = await read_advice(session, window)
+    return Advice(instance_id=window.origin_instance_id or "", revision=row.revision if row else None,
+                  text=row.text if row else "")
+
+
+@router.put("/windows/{session_id}/advice", response_model=Advice)
+async def put_advice(
+    session_id: str, body: Advice, _auth: OwnerWriteAction, session: DbSession, settings: SettingsDep,
+):
+    window = await _group_window(session, settings.actor_id, session_id, lock=True)
+    old = await read_advice(session, window)
+    if body.instance_id != window.origin_instance_id or body.revision != (old.revision if old else None):
+        raise LingError(ErrorCode.conflict, "账号或群背景已更改，请重新打开后再编辑", status_code=409)
+    revision = new_id("advice")
+    await session.merge(GroupWindowAdvice(
+        window_id=window.id, actor_id=window.actor_id, scope=window.channel, instance_id=body.instance_id,
+        group_ref=window.connector_window_ref, text=body.text, revision=revision,
+    ))
+    await session.flush()
+    return Advice(instance_id=body.instance_id, revision=revision, text=body.text)
 
 
 @router.get("/{group_id}/jargon", response_model=list[JargonOut])

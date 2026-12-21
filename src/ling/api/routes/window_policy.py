@@ -846,6 +846,12 @@ async def put_origin_binding(
         await _require_live_connector_instance(
             session, scope=candidate.scope, instance_id=candidate.instance_id, create_default=True
         )
+    # 撤回账号绑定时立即清除旧群背景。重新绑定也不能恢复已撤销的内容。
+    from sqlalchemy import delete
+
+    from ling.infra.group_jargon import GroupWindowAdvice
+
+    await session.execute(delete(GroupWindowAdvice).where(GroupWindowAdvice.window_id == window.id))
     window.origin_scope = None if candidate is None else candidate.scope
     window.origin_instance_id = None if candidate is None else candidate.instance_id
     window.origin_status = "unknown" if candidate is None else "known"

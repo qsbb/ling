@@ -52,3 +52,17 @@ class GroupCultureSettings(Base):
     repeat_willingness: Mapped[float] = mapped_column(sa.Float, server_default="0.2")
     poke_preference: Mapped[str] = mapped_column(sa.String(16), server_default="auto")
     updated_at: Mapped[datetime] = mapped_column(sa.DateTime(timezone=True), server_default=sa.func.now())
+
+
+class GroupWindowAdvice(Base):
+    """Owner input, bound to the exact receiving window and trusted account."""
+
+    __tablename__ = "group_window_advice"
+
+    window_id: Mapped[str] = mapped_column(sa.String(64), sa.ForeignKey("windows.id", ondelete="CASCADE"), primary_key=True)
+    actor_id: Mapped[str] = mapped_column(sa.String(64))
+    scope: Mapped[str] = mapped_column(sa.String(16))
+    instance_id: Mapped[str] = mapped_column(sa.String(16))
+    group_ref: Mapped[str] = mapped_column(sa.String(256))
+    text: Mapped[str] = mapped_column(sa.String(400))
+    revision: Mapped[str] = mapped_column(sa.String(64))

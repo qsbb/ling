@@ -2533,7 +2533,7 @@ export interface InboundTracePhase {
   reason: string;
   reason_label: string;
   next_check_at?: string;
-  settings?: { key: string; source: string; value: boolean | number }[];
+  settings?: { key: string; source: string; value: boolean | GroupLimit }[];
   parts_sent?: number;
   parts_total?: number;
   hard_rule?: boolean;
@@ -3609,8 +3609,15 @@ export interface GroupJargonInput {
 }
 
 /** `GET /v1/group-culture/groups` 的一项 / `PATCH .../settings` 的响应（后端 `CultureOut`）。 */
+export interface GroupAdviceValue {
+  text: string;
+  revision: string | null;
+  instance_id: string;
+}
+
 export interface GroupCultureSettings {
   group_id: string;
+  accounts?: { session_id: string; instance_id: string }[];
   /** 自动从群聊里学黑话（后端默认关）。 */
   jargon_learning_enabled: boolean;
   /**

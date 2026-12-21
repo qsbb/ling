@@ -83,6 +83,7 @@ export function normalizeCulture(raw: Partial<GroupCultureSettings> & { group_id
   const poke = raw.poke_preference;
   return {
     group_id: raw.group_id,
+    ...(raw.accounts ? { accounts: raw.accounts } : {}),
     jargon_learning_enabled:
       typeof raw.jargon_learning_enabled === 'boolean'
         ? raw.jargon_learning_enabled

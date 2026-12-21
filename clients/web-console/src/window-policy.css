@@ -123,3 +123,8 @@
 .group-account-fields label { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem; }
 .group-accounts summary, .memory-form__row summary { cursor: pointer; margin-block: .4rem; }
 .group-accounts select { max-width: 100%; }
+
+.group-advice { margin-block: .85rem; min-width: 0; }
+.group-advice textarea { width: 100%; resize: vertical; box-sizing: border-box; }
+.group-advice a { margin-inline-start: .6rem; }
+.group-advice .panel__note { margin: .4rem 0; }

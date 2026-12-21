@@ -101,7 +101,8 @@ describe('入站消息状态 /logs Chromium', () => {
   it('等待不是失败，按消息 ID 更新为渠道已确认，连发合并仍保留每条消息', async () => {
     const wait = phase('waiting', 'debounce', '正在等待你说完', {
       next_check_at: nextCheck,
-      settings: [{ key: 'dialogue.inbound_merge_enabled', source: 'global', value: true }],
+      settings: [{ key: 'dialogue.inbound_merge_enabled', source: 'global', value: true },
+        { key: 'dialogue.group_turn_budget', source: 'global', value: { minutes: 17, turns: 8 } }],
     });
     const sleep = phase('waiting', 'sleep', '她正在睡觉，消息还在等候', {
       settings: [
@@ -124,7 +125,9 @@ describe('入站消息状态 /logs Chromium', () => {
       await secondRow.getByText(name, { exact: false }).waitFor();
     }
     expect(await secondRow.getByText('当前会话 · 关闭', { exact: false }).count()).toBe(2);
+    expect(await first.innerText()).toContain('17 分钟内 8 轮');
     const sent = phase('delivered', 'platform_accepted', '渠道确认已送达', {
+      settings: [{ key: 'dialogue.group_turn_budget', source: 'global', value: 'unlimited' }],
       at: second, turn_id: 'merged-turn', parts_sent: 2, parts_total: 2,
     });
     state.items = [inbound('in2', sent, { history: [sleep] }), inbound('in1', sent, { history: [wait] })];
@@ -136,7 +139,9 @@ describe('入站消息状态 /logs Chromium', () => {
     expect(await first.getByText('merged-turn').isVisible()).toBe(true);
     expect(await secondRow.getByText('merged-turn').isVisible()).toBe(true);
     expect(await first.getByText('正在等待你说完').isVisible()).toBe(false);
+    expect(await first.innerText()).toContain('不限');
     await first.getByText('先前阶段（1）').click();
+    expect(await first.innerText()).toContain('17 分钟内 8 轮');
     expect(await first.getByText('正在等待你说完', { exact: false }).isVisible()).toBe(true);
     expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(375);
   }, 15000);

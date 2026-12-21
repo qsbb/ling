@@ -1,3 +1,4 @@
+import { GroupAdvice } from './GroupAdvice';
 import { GroupLimitInput, describeLimit, validLimit } from './GroupLimitInput';
 import { dialogueTabHref } from '../tabs';
 import type { GroupLimit } from '../types';
@@ -569,6 +570,8 @@ export function WindowPolicy({ sessionId, onClose, accessTarget, groupReplyLimit
         <button type="button" className="ghost-button" onClick={onClose}>关闭</button>
       </div>
       {accessTarget ? <WindowAllowlist key={`${accessTarget.kind}:${accessTarget.id}`} target={accessTarget} /> : null}
+      {groupReplyLimit !== undefined && policy?.origin_status === 'known' &&
+        <GroupAdvice key={sessionId + ':' + policy.instance_id} sessionId={sessionId} />}
       {groupReplyLimit !== undefined
         ? <GroupReplyLimit sessionId={sessionId} initial={groupReplyLimit} onSaved={onGroupReplyLimitSaved} />
         : null}

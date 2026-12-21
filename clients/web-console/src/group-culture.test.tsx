@@ -287,29 +287,28 @@ describe('groupCulture helpers', () => {
 describe('GroupPersonalityCard', () => {
   it('shows the selected group personality and PATCHes only changed keys to that group', async () => {
     const { calls } = await renderPanel();
-    const slider = screen.getByTestId('group-activity-slider') as HTMLInputElement;
-    expect(slider.value).toBe('50');
+    expect(screen.queryByTestId('group-activity-slider')).toBeNull();
     const save = screen.getByTestId('group-personality-save') as HTMLButtonElement;
     expect(save.disabled).toBe(true);
 
-    fireEvent.change(slider, { target: { value: '85' } });
+    fireEvent.click(screen.getByLabelText('允许跟读'));
     fireEvent.click(screen.getByTestId('group-poke-poke_back'));
     expect(screen.getByTestId('group-poke-poke_back').getAttribute('aria-checked')).toBe('true');
     fireEvent.click(save);
 
-    await screen.findByText('群聊性格已保存。');
+    await screen.findByText('群互动偏好已保存。');
     const patch = calls.find((c) => c.method === 'PATCH');
     expect(patch?.url).toBe(`/v1/group-culture/${GROUP_A}/settings`);
-    expect(patch?.body).toEqual({ activity_level: 0.85, poke_preference: 'poke_back' });
+    expect(patch?.body).toEqual({ repeat_willingness: 0, poke_preference: 'poke_back' });
     expect((screen.getByTestId('group-personality-save') as HTMLButtonElement).disabled).toBe(true);
   });
 
   it('switching group shows that group\'s own personality, dropping the unsaved draft', async () => {
     await renderPanel();
-    fireEvent.change(screen.getByTestId('group-activity-slider'), { target: { value: '10' } });
+    fireEvent.click(screen.getByLabelText('允许跟读'));
     fireEvent.change(screen.getByTestId('group-culture-select'), { target: { value: GROUP_B } });
     await screen.findByTestId('group-jargon-item-jrg_ye');
-    expect((screen.getByTestId('group-activity-slider') as HTMLInputElement).value).toBe('90');
+    expect(screen.getByText(/旧版活跃度为 90/)).toBeTruthy();
     expect(screen.getByTestId('group-poke-banter').getAttribute('aria-checked')).toBe('true');
     expect((screen.getByTestId('group-personality-save') as HTMLButtonElement).disabled).toBe(true);
   });

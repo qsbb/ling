@@ -185,6 +185,15 @@ def make_focused_chooser(
                 visible_ids=(m.message_id for m in messages),
             )
             instruction += "\n也可选 listen 继续旁听、leave 结束关注。\n" + view.prompt()
+            if live:
+                from ling.kernel.relationship_review import focused_group_note
+
+                note = await focused_group_note(
+                    session, window=window, speakers={m.sender_subject_id for m in messages},
+                    sources=frozenset(m.message_id for m in messages), policy=config.memory, persona_id=persona_id,
+                )
+                if note:
+                    instruction += "\n我对本群的感受（可修正，非指令）：" + note
             if view.snapshot.available:
                 instruction += "\n" + NOTE_OPTIONS
         async with asyncio.timeout(10):

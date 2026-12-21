@@ -133,3 +133,28 @@ it('keeps the account limit independent from the global value and binds the prev
   const change = { set: { group_turn_budget: 'unlimited' }, clear: [] };
   expect(calls).toEqual([change, { ...change, preview_token: 'review' }]);
 });
+
+
+it('saves optional group background to the current session without saving the example', async () => {
+  const calls: unknown[] = [];
+  const initial = { instance_id: 'alpha', revision: null, text: '' };
+  vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    expect(String(input)).toBe('/v1/group-culture/windows/w1/advice');
+    if (init?.body) {
+      const body = JSON.parse(String(init.body));
+      calls.push(body);
+      return json({ ...body, revision: 'updated' });
+    }
+    return json(initial);
+  }));
+  const { GroupAdvice } = await import('./components/GroupAdvice');
+  render(<GroupAdvice sessionId="w1" />);
+  const editor = await screen.findByLabelText(/本群背景/);
+  expect((editor as HTMLTextAreaElement).value).toBe('');
+  expect(calls).toHaveLength(0);
+  fireEvent.change(editor, { target: { value: '常分开发图' } });
+  fireEvent.click(screen.getByText('保存背景'));
+  await screen.findByText('已保存');
+  expect(calls).toEqual([{ ...initial, text: '常分开发图' }]);
+  expect(screen.getByText('查看 Ling 对本群的看法').getAttribute('href')).toBe('/relationships?tab=views&group=w1');
+});
