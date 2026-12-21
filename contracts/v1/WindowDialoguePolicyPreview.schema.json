@@ -1,5 +1,28 @@
 {
   "$defs": {
+    "TimedLimit": {
+      "additionalProperties": false,
+      "properties": {
+        "minutes": {
+          "maximum": 1440,
+          "minimum": 1,
+          "title": "Minutes",
+          "type": "integer"
+        },
+        "turns": {
+          "maximum": 10000,
+          "minimum": 1,
+          "title": "Turns",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "minutes",
+        "turns"
+      ],
+      "title": "TimedLimit",
+      "type": "object"
+    },
     "WindowDialoguePolicyBooleanField": {
       "additionalProperties": false,
       "description": "布尔字段只接受 JSON boolean。",
@@ -100,15 +123,41 @@
     },
     "WindowDialoguePolicyIntegerField": {
       "additionalProperties": false,
-      "description": "预算字段只接受 JSON integer。",
+      "description": "旧整数和自定义的上限都作为一个字段继承。",
       "properties": {
         "effective": {
-          "title": "Effective",
-          "type": "integer"
+          "anyOf": [
+            {
+              "const": "unlimited",
+              "type": "string"
+            },
+            {
+              "maximum": 20,
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "$ref": "#/$defs/TimedLimit"
+            }
+          ],
+          "title": "Effective"
         },
         "global_value": {
-          "title": "Global Value",
-          "type": "integer"
+          "anyOf": [
+            {
+              "const": "unlimited",
+              "type": "string"
+            },
+            {
+              "maximum": 20,
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "$ref": "#/$defs/TimedLimit"
+            }
+          ],
+          "title": "Global Value"
         },
         "has_instance_override": {
           "title": "Has Instance Override",
@@ -121,7 +170,16 @@
         "instance_override": {
           "anyOf": [
             {
+              "const": "unlimited",
+              "type": "string"
+            },
+            {
+              "maximum": 20,
+              "minimum": 1,
               "type": "integer"
+            },
+            {
+              "$ref": "#/$defs/TimedLimit"
             },
             {
               "type": "null"
@@ -132,7 +190,16 @@
         "session_override": {
           "anyOf": [
             {
+              "const": "unlimited",
+              "type": "string"
+            },
+            {
+              "maximum": 20,
+              "minimum": 1,
               "type": "integer"
+            },
+            {
+              "$ref": "#/$defs/TimedLimit"
             },
             {
               "type": "null"

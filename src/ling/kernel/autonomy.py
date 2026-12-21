@@ -368,7 +368,7 @@ class AutonomyTurnService:
                 if window:
                     group_view = await open_group(
                         group_session, window, persona_id=group_persona_id, allow_note=bool(group_sources),
-                        visible_ids=group_sources,
+                        visible_ids=group_sources, limit=ctx.group_turn_budget,
                     )
                     if group_view.snapshot.available:
                         prompt += NOTE_OPTIONS

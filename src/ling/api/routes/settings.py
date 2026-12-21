@@ -27,6 +27,7 @@ from ling.contracts.v1 import (
     ConnectorView,
     ErrorCode,
 )
+from ling.group_limits import GroupLimit
 from ling.infra.models import DEFAULT_INSTANCE_ID, utcnow
 from ling.ports.config import (
     MAX_INJECTED_MEMORIES,
@@ -198,7 +199,7 @@ class VoiceIn(BaseModel):
 class DialoguePolicyIn(BaseModel):
     """⑤ 对话与主动性 的策略。免打扰用"当天分钟数"，因为跨午夜是常态。"""
 
-    group_turn_budget: int | None = Field(default=None, ge=1, le=20)
+    group_turn_budget: GroupLimit | None = None
     proactive_daily_limit: int | None = Field(default=None, ge=0, le=20)
     quiet_start_minute: int | None = Field(default=None, ge=0, le=1439)
     quiet_end_minute: int | None = Field(default=None, ge=0, le=1439)

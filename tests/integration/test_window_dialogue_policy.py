@@ -261,6 +261,9 @@ async def test_six_field_partial_updates_and_persona_tristate_persist(
         {"set": {"group_turn_budget": True}, "clear": []},
         {"set": {"group_turn_budget": 0}, "clear": []},
         {"set": {"group_turn_budget": 21}, "clear": []},
+        {"set": {"group_turn_budget": {"minutes": 0, "turns": 1}}, "clear": []},
+        {"set": {"group_turn_budget": {"minutes": 1, "turns": True}}, "clear": []},
+        {"set": {"group_turn_budget": {"minutes": 1, "turns": 2, "note": "x"}}, "clear": []},
         {"set": {"group_turn_budget": "7"}, "clear": []},
         {"set": {"persona_id": ""}, "clear": []},
         {"set": {"persona_id": "missing-persona"}, "clear": []},
@@ -847,3 +850,17 @@ async def test_policy_write_is_confined_to_owned_subject(logged_in: TestEnv) -> 
     current = (await logged_in.client.get(f"/v1/sessions/{window}/dialogue-policy")).json()
     assert current["override"] is None and current["session_revision"] == 0
     assert (await save(logged_in, window, False, token)).status_code == 200
+
+
+async def test_limit_inherits_or_replaces_both_dimensions(logged_in: TestEnv) -> None:
+    window = await create_window(logged_in)
+    key = "group_turn_budget"
+    for value in ({"minutes": 15, "turns": 25}, "unlimited", None):
+        change = {"set": {key: value} if value else {}, "clear": [] if value else [key]}
+        proposed = await preview_operation(logged_in, window, change)
+        assert proposed.status_code == 200, proposed.text
+        saved = await save_operation(logged_in, window, change, proposed.json()["preview_token"])
+        assert saved.status_code == 200, saved.text
+        field = saved.json()["fields"][key]
+        assert field["effective"] == (value or "unlimited")
+        assert field["source"] == ("session" if value else "global")

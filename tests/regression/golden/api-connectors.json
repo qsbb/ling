@@ -560,8 +560,8 @@
           "source": "string"
         },
         "group_turn_budget": {
-          "effective": "integer",
-          "global_value": "integer",
+          "effective": "string",
+          "global_value": "string",
           "has_instance_override": "boolean",
           "has_session_override": "boolean",
           "instance_override": "null",
@@ -633,8 +633,8 @@
             "source": "string"
           },
           "group_turn_budget": {
-            "effective": "integer",
-            "global_value": "integer",
+            "effective": "string",
+            "global_value": "string",
             "has_instance_override": "boolean",
             "has_session_override": "boolean",
             "instance_override": "null",
@@ -702,8 +702,8 @@
             "source": "string"
           },
           "group_turn_budget": {
-            "effective": "integer",
-            "global_value": "integer",
+            "effective": "string",
+            "global_value": "string",
             "has_instance_override": "boolean",
             "has_session_override": "boolean",
             "instance_override": "null",
@@ -770,8 +770,8 @@
             "source": "string"
           },
           "group_turn_budget": {
-            "effective": "integer",
-            "global_value": "integer",
+            "effective": "string",
+            "global_value": "string",
             "has_instance_override": "boolean",
             "has_session_override": "boolean",
             "instance_override": "null",
@@ -841,8 +841,8 @@
             "source": "string"
           },
           "group_turn_budget": {
-            "effective": "integer",
-            "global_value": "integer",
+            "effective": "string",
+            "global_value": "string",
             "has_instance_override": "boolean",
             "has_session_override": "boolean",
             "instance_override": "null",
@@ -923,8 +923,8 @@
             "source": "string"
           },
           "group_turn_budget": {
-            "effective": "integer",
-            "global_value": "integer",
+            "effective": "string",
+            "global_value": "string",
             "has_instance_override": "boolean",
             "has_session_override": "boolean",
             "instance_override": "null",
@@ -994,7 +994,7 @@
           },
           "group_turn_budget": {
             "effective": "integer",
-            "global_value": "integer",
+            "global_value": "string",
             "has_instance_override": "boolean",
             "has_session_override": "boolean",
             "instance_override": "null",
@@ -1119,8 +1119,8 @@
           "source": "string"
         },
         "group_turn_budget": {
-          "effective": "integer",
-          "global_value": "integer",
+          "effective": "string",
+          "global_value": "string",
           "has_instance_override": "boolean",
           "has_session_override": "boolean",
           "instance_override": "null",
@@ -1191,8 +1191,8 @@
           "source": "string"
         },
         "group_turn_budget": {
-          "effective": "integer",
-          "global_value": "integer",
+          "effective": "string",
+          "global_value": "string",
           "has_instance_override": "boolean",
           "has_session_override": "boolean",
           "instance_override": "null",
@@ -1266,7 +1266,7 @@
         },
         "group_turn_budget": {
           "effective": "integer",
-          "global_value": "integer",
+          "global_value": "string",
           "has_instance_override": "boolean",
           "has_session_override": "boolean",
           "instance_override": "null",
@@ -1357,8 +1357,8 @@
           "source": "string"
         },
         "group_turn_budget": {
-          "effective": "integer",
-          "global_value": "integer",
+          "effective": "string",
+          "global_value": "string",
           "has_instance_override": "boolean",
           "has_session_override": "boolean",
           "instance_override": "null",

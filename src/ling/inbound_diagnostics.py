@@ -13,6 +13,7 @@ from sqlalchemy import delete, func, or_, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ling.contracts.inbound import MAX_PARTS, InboundStatus
+from ling.group_limits import valid_limit
 from ling.infra.asr_jobs import AsrJob
 from ling.infra.db import independent_session_scope
 from ling.infra.models import (
@@ -246,12 +247,8 @@ def _phase(status: str, reason: str, moment: datetime, **details: Any) -> dict[s
             and entry.get("key") in _SETTING_KEYS
             and entry.get("source") in _SOURCES
             and (
-                type(entry.get("value")) is bool
-                or (
-                    entry["key"] == "dialogue.group_turn_budget"
-                    and type(entry.get("value")) is int
-                    and 0 <= entry["value"] <= 1000
-                )
+                valid_limit(entry.get("value")) if entry["key"] == "dialogue.group_turn_budget"
+                else type(entry.get("value")) is bool
             )
         ):
             phase.setdefault("settings", []).append(

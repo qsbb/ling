@@ -8,6 +8,7 @@ from datetime import timedelta
 from sqlalchemy import delete, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from ling.group_limits import MAX_MINUTES, RECENT_MINUTES, GroupLimit, exhausted, period
 from ling.infra.models import (
     DeliveryReceiptRow,
     IdempotencyKey,
@@ -19,7 +20,6 @@ from ling.infra.models import (
 from ling.infra.security import new_id
 
 _SCOPE = "group_turn_reservation"
-_MINUTES = 5
 
 
 @dataclass(frozen=True)
@@ -27,18 +27,19 @@ class ParticipationCounts:
     turns: int
     parts: int
     pending: int
+    minutes: int = RECENT_MINUTES
 
     @property
     def occupied(self) -> int:
         return self.turns + self.pending
 
     def describe(self) -> str:
-        text = f"本群最近{_MINUTES}分钟已确认发言 {self.turns} 轮，共 {self.parts} 条。"
+        text = f"本群最近{self.minutes}分钟已确认发言 {self.turns} 轮，共 {self.parts} 条。"
         return text + (f"另有 {self.pending} 轮发送尚未确认。" if self.pending else "")
 
 
 async def participation_counts(
-    session: AsyncSession, window_id: str, *, minutes: int = _MINUTES,
+    session: AsyncSession, window_id: str, *, minutes: int = RECENT_MINUTES,
 ) -> ParticipationCounts:
     cutoff = utcnow() - timedelta(minutes=minutes)
     # Web messages are visible directly. Older actor events without an associated
@@ -86,11 +87,11 @@ async def participation_counts(
             turn = name.removeprefix("plan_")
             pending.discard(turn)
             parts[turn] = max(parts.get(turn, 0), count)
-    return ParticipationCounts(len(parts), sum(parts.values()), len(pending))
+    return ParticipationCounts(len(parts), sum(parts.values()), len(pending), minutes)
 
 
 async def reserve_turn(
-    session: AsyncSession, window_id: str, turn_id: str, *, limit: int, exempt: bool = False,
+    session: AsyncSession, window_id: str, turn_id: str, *, limit: GroupLimit, exempt: bool = False,
     resume_plan: bool = False,
 ) -> bool:
     """Serialize the final admission only. Release the row lock before network I/O."""
@@ -105,10 +106,15 @@ async def reserve_turn(
         prior = await session.scalar(select(IdempotencyKey).where(
             IdempotencyKey.scope == _SCOPE, IdempotencyKey.key == f"{window_id}:{turn_id}",
         ).with_for_update().execution_options(populate_existing=True))
-    cutoff = utcnow() - timedelta(minutes=_MINUTES)
+    minutes = period(limit)
+    cutoff = utcnow() - timedelta(minutes=minutes)
     own = int(prior is not None and prior.created_at >= cutoff)
     admitted = False
-    if active and (exempt or (await participation_counts(session, window_id)).occupied - own < limit):
+    allowed = exempt or limit == "unlimited"
+    if active and not allowed:
+        counts = await participation_counts(session, window_id, minutes=minutes)
+        allowed = not exhausted(limit, counts.occupied - own)
+    if active and allowed:
         if prior is not None:
             if not own:
                 prior.created_at, prior.result_ref = utcnow(), "pending"
@@ -139,7 +145,7 @@ async def settle_marker(
     previous = int(saved) if saved.isdecimal() else 0
     if confirmed > previous:
         marker.result_ref = f"partial:{confirmed}" if uncertain else str(confirmed)
-        if not late:
+        if not late and previous == 0:
             marker.created_at = utcnow()
     elif not uncertain and confirmed == previous:
         if confirmed:
@@ -157,14 +163,14 @@ async def active_reservation(
     """Serialize late receipts without extending an expired reservation."""
     return await session.scalar(select(IdempotencyKey).where(
         IdempotencyKey.scope == _SCOPE, IdempotencyKey.key == f"{window_id}:{turn_id}",
-        IdempotencyKey.created_at >= utcnow() - timedelta(minutes=_MINUTES),
+        IdempotencyKey.created_at >= utcnow() - timedelta(minutes=MAX_MINUTES),
     ).with_for_update().execution_options(populate_existing=True))
 
 
 async def expire_reservations(session: AsyncSession) -> None:
     # Transport deduplication and reconciliation use permanent operation keys,
-    # independent of this five-minute resource window.
+    # independent of the longest supported rolling window.
     await session.execute(delete(IdempotencyKey).where(
         IdempotencyKey.scope == _SCOPE,
-        IdempotencyKey.created_at < utcnow() - timedelta(minutes=_MINUTES),
+        IdempotencyKey.created_at < utcnow() - timedelta(minutes=MAX_MINUTES),
     ))

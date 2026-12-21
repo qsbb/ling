@@ -11,6 +11,7 @@ from dataclasses import dataclass, field
 from enum import StrEnum
 
 from ling.domains.personal_facts import reported_speech
+from ling.group_limits import MAX_MINUTES, RECENT_MINUTES, GroupLimit, exhausted, maximum, period
 
 
 class GroupAddress(StrEnum):
@@ -60,7 +61,7 @@ class DecisionContext:
     # 群内近期角色已发言次数（用于防刷屏）
     recent_actor_turns: int = 0
     # 该窗口 5 分钟内的发言次数上限
-    group_turn_budget: int = 3
+    group_turn_budget: GroupLimit = "unlimited"
     # 用户明确要求回答（"ling 你说呢"）
     explicitly_asked: bool = False
     # 消息是否只是表情/图片等无文本内容
@@ -178,12 +179,12 @@ class DecisionEngine:
             )
 
         # 群内已刷屏：硬性不答，避免变成噪音源
-        if ctx.recent_actor_turns >= ctx.group_turn_budget:
+        if exhausted(ctx.group_turn_budget, ctx.recent_actor_turns):
             return DecisionResult(
                 decision=TurnDecision.silence,
                 reason=(
                     f"本群近期角色已发言 {ctx.recent_actor_turns} 次"
-                    f"（上限 {ctx.group_turn_budget}），本轮不插话"
+                    f"（{period(ctx.group_turn_budget)} 分钟上限 {maximum(ctx.group_turn_budget)}），本轮不插话"
                 ),
                 skip_code="group_budget_exceeded",
                 silent_ack="react",
@@ -228,27 +229,28 @@ class GroupTurnBudget:
     """群内发言频率（单进程内存态；多实例需换持久化）。"""
 
     window_id: str
-    window_seconds: int = 300
-    limit: int = 3
+    window_seconds: int = RECENT_MINUTES * 60
+    limit: int | None = None
     _marks: list[float] = field(default_factory=list)
 
     def mark(self, now: float) -> None:
         self._marks.append(now)
         self._prune(now)
 
-    def count(self, now: float) -> int:
+    def count(self, now: float, *, minutes: int | None = None) -> int:
         self._prune(now)
-        return len(self._marks)
+        cutoff = now - (self.window_seconds if minutes is None else minutes * 60)
+        return sum(mark >= cutoff for mark in self._marks)
 
     def _prune(self, now: float) -> None:
-        cutoff = now - self.window_seconds
+        cutoff = now - max(self.window_seconds, MAX_MINUTES * 60)
         self._marks = [m for m in self._marks if m >= cutoff]
 
 
 class GroupBudgetRegistry:
     """按窗口维护群聊发言预算。"""
 
-    def __init__(self, *, window_seconds: int = 300, limit: int = 3) -> None:
+    def __init__(self, *, window_seconds: int = RECENT_MINUTES * 60, limit: int | None = None) -> None:
         self._budgets: dict[str, GroupTurnBudget] = {}
         self._window_seconds = window_seconds
         self._limit = limit

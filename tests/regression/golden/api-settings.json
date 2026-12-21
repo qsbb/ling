@@ -167,7 +167,7 @@
         "group_attention_deferred": "boolean",
         "group_mention_requires_reply": "boolean",
         "group_reply_delivery_enabled": "boolean",
-        "group_turn_budget": "integer",
+        "group_turn_budget": "string",
         "inbound_merge_enabled": "boolean",
         "private_may_stay_silent": "boolean",
         "proactive_daily_limit": "integer",

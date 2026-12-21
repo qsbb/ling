@@ -9,6 +9,8 @@ from __future__ import annotations
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Literal, TypeVar
 
+from ling.group_limits import GroupLimit, valid_limit
+
 if TYPE_CHECKING:
     from collections.abc import Mapping
 
@@ -30,7 +32,7 @@ class ResolvedConversationSettings:
     private_may_stay_silent: ResolvedField[bool]
     group_mention_requires_reply: ResolvedField[bool]
     group_attention_deferred: ResolvedField[bool]
-    group_turn_budget: ResolvedField[int]
+    group_turn_budget: ResolvedField[GroupLimit]
     rest_may_skip: ResolvedField[bool]
 
     def apply_dialogue(self, config: EffectiveConfig) -> EffectiveConfig:
@@ -71,8 +73,8 @@ def validate_conversation_overrides(overrides: Mapping[str, object]) -> None:
             if type(value) is not bool:
                 raise ValueError(f"{key} 必须是布尔值")
         elif key == "group_turn_budget":
-            if type(value) is not int or not 1 <= value <= 20:
-                raise ValueError("group_turn_budget 必须是 1 到 20 的整数")
+            if not valid_limit(value):
+                raise ValueError("group_turn_budget 需要不限或有效的时长和轮数")
         elif value is not None and (not isinstance(value, str) or not value.strip()):
             raise ValueError("persona_id 必须是非空人格 ID 或 null")
 

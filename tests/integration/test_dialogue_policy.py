@@ -28,7 +28,7 @@ ACTOR = "actor_ling"
 
 DEFAULTS = {
     "direct_inbound_debug": False,
-    "group_turn_budget": 3,
+    "group_turn_budget": "unlimited",
     "proactive_daily_limit": 2,
     # 免打扰默认关闭（起点==终点恒不成立），见 ports/config.py 的说明
     "quiet_start_minute": 0,
@@ -574,3 +574,9 @@ async def test_unknown_voice_willingness_is_rejected(logged_in: TestEnv) -> None
         "/v1/settings/draft", json={"dialogue": {"voice_willingness": "loud"}}
     )
     assert response.status_code == 422, response.text
+
+
+async def test_custom_group_budget_publishes_as_one_value(logged_in):
+    for value in ({"minutes": 42, "turns": 23}, "unlimited", 6):
+        body = await _publish(logged_in, {"dialogue": {"group_turn_budget": value}})
+        assert body["dialogue"]["group_turn_budget"] == value

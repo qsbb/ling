@@ -9,6 +9,7 @@ from dataclasses import dataclass, field, replace
 from enum import StrEnum
 from typing import Literal, Protocol, runtime_checkable
 
+from ling.group_limits import GroupLimit
 from ling.ports.model import (
     SLOT_LABELS,
     TEXT_ROLE_SPECS,
@@ -321,7 +322,7 @@ class DialoguePolicy:
 
     两组参数分别对应「要不要接话」和「要不要主动找你」：
 
-    - ``group_turn_budget``：每个群最近五分钟的发言轮数上限，被点名可超出。
+    - ``group_turn_budget``：普通接话可选滚动上限，点名豁免，旧整数沿用五分钟。
     - ``proactive_daily_limit``：每天最多主动联系几次。调大会变成骚扰。
     - ``quiet_*_minute``：免打扰时段（按**用户**时区）。跨午夜是常态，
       所以用"起止分钟"而不是排序好的区间。
@@ -332,7 +333,7 @@ class DialoguePolicy:
     direct_inbound_debug: bool = False
     """新入站跳过模拟等待。私聊直接回复，群聊立即判断是否参与。"""
 
-    group_turn_budget: int = 3
+    group_turn_budget: GroupLimit = "unlimited"
     proactive_daily_limit: int = 2
     # 免打扰窗（当天分钟数）。**默认关闭**：起点等于终点时恒不成立
     # （见 domains/proactive/service.py 的 `_in_quiet_hours`）。

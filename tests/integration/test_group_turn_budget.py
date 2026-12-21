@@ -117,3 +117,29 @@ async def test_poll_log_distinguishes_waiting_from_generation_failure(logged_in)
         assert (row.decision, row.reason, row.llm_calls) == ("ignored", "group_wait", 1)
         assert (await db.get(Message, target)).handled_as == "ignored"
         assert (await db.get(Message, old)).handled_as is None
+
+
+async def test_unlimited_and_custom_period_use_the_same_reservations(logged_in):
+    from datetime import timedelta
+
+    from ling.infra.models import IdempotencyKey
+    from ling.ports.config import DialoguePolicy
+
+    window = await _group_window(logged_in)
+    limit = DialoguePolicy().group_turn_budget
+    assert limit == "unlimited"
+    async with session_scope() as session:
+        for i in range(6):
+            assert await reserve_turn(session, window, str(i), limit=limit)
+            await settle_turn(session, window, str(i), confirmed=2, uncertain=False)
+        assert not await reserve_turn(session, window, "one", limit={"minutes": 10, "turns": 6})
+        await session.execute(update(IdempotencyKey).where(
+            IdempotencyKey.key.startswith(window + ":")
+        ).values(created_at=utcnow() - timedelta(minutes=7)))
+        await session.commit()
+        assert not await reserve_turn(session, window, "two", limit={"minutes": 10, "turns": 6})
+        assert await reserve_turn(session, window, "three", limit={"minutes": 10, "turns": 7})
+        assert await reserve_turn(session, window, "four", limit={"minutes": 6, "turns": 6})
+        assert not await reserve_turn(session, window, "five", limit=2)
+        assert await reserve_turn(session, window, "five", limit="unlimited")
+        assert not await reserve_turn(session, window, "five", limit="unlimited")

@@ -33,6 +33,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, cast
 
+from ling.group_limits import GroupLimit, exhausted, period
 from ling.infra.db import session_scope
 from ling.infra.models import utcnow
 from ling.kernel.inbound_aggregator import (
@@ -1319,7 +1320,7 @@ def _repeat_chain(
 
 async def plan_group_interest(
     session: AsyncSession, window: Window, *, group_id: str, text: str,
-    addressed: bool, budget: int, policy: DialoguePolicy, env_timezone: str | None,
+    addressed: bool, budget: GroupLimit, policy: DialoguePolicy, env_timezone: str | None,
     audience: GroupJargonAudience | None = None, can_react: bool = False,
     recheck: bool = False, subject_id: str | None = None,
 ) -> GroupInterestPlan:
@@ -1341,7 +1342,7 @@ async def plan_group_interest(
         return evaluate_group_interest(addressed=True)
     culture = await session.get(GroupCultureSettings, group_id)
     now = utcnow()
-    turns = await recent_actor_turns(session, window.id)
+    turns = await recent_actor_turns(session, window.id, minutes=period(budget))
     last_reply = await session.scalar(select(func.max(Message.delivery_confirmed_at)).where(
         Message.window_id == window.id, Message.role == "actor",
         Message.delivery_confirmed_at >= now - timedelta(minutes=5),
@@ -1352,8 +1353,8 @@ async def plan_group_interest(
         is_quiet = _in_quiet_hours(
             now.astimezone(ZoneInfo(zone)).time(), clock_time(*policy.quiet_start), clock_time(*policy.quiet_end),
         )
-    if is_quiet or turns >= budget:
-        return evaluate_group_interest(quiet_hours=is_quiet, budget_exhausted=turns >= budget)
+    if is_quiet or exhausted(budget, turns):
+        return evaluate_group_interest(quiet_hours=is_quiet, budget_exhausted=exhausted(budget, turns))
 
     # Use only visible vocabulary for this group. Private memory or another group's
     # entities must not influence whether the bot decides to speak here.

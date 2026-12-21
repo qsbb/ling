@@ -23,6 +23,7 @@ from ling.domains.attention.focused import (
 )
 from ling.domains.attention.service import FocusedChooser, focused_messages
 from ling.domains.conversation.service import ConversationService, MessageView, visible_to_model
+from ling.group_limits import exhausted, period
 from ling.infra.models import Message, Window, utcnow
 from ling.kernel.calendar_lineage import CalendarLineage
 from ling.kernel.visibility import is_group_visibility
@@ -135,7 +136,8 @@ def make_focused_chooser(
     from ling.kernel.autonomy import GROUP_PROFILE, make_persona_reader
 
     async def choose(messages: Sequence[MessageView], names: dict[str, str]) -> FocusedChoice:
-        if await recent_actor_turns(session, window_id) >= config.dialogue.group_turn_budget:
+        limit = config.dialogue.group_turn_budget
+        if exhausted(limit, await recent_actor_turns(session, window_id, minutes=period(limit))):
             return FocusedChoice("pass", reason="group_budget_exceeded", model_calls=0)
         persona = await make_persona_reader(session, persona_id=persona_id, scenario="group_unaddressed")()
         state = await readiness(utcnow()) if readiness is not None else None
@@ -179,7 +181,7 @@ def make_focused_chooser(
         view = None
         if window:
             view = await open_group(
-                session, window, persona_id=persona_id, allow_note=live,
+                session, window, persona_id=persona_id, allow_note=live, limit=limit,
                 visible_ids=(m.message_id for m in messages),
             )
             instruction += "\n也可选 listen 继续旁听、leave 结束关注。\n" + view.prompt()

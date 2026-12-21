@@ -28,6 +28,8 @@ from pydantic import (
     field_validator,
 )
 
+from ling.group_limits import GroupLimit
+
 SCHEMA_VERSION: Literal["v1"] = "v1"
 
 IdStr = Annotated[str, Field(min_length=1, max_length=128)]
@@ -754,14 +756,14 @@ class WindowDialoguePolicyBooleanField(StrictModel):
 
 
 class WindowDialoguePolicyIntegerField(StrictModel):
-    """预算字段只接受 JSON integer。"""
+    """旧整数和自定义的上限都作为一个字段继承。"""
 
-    global_value: StrictInt
-    instance_override: StrictInt | None
+    global_value: GroupLimit
+    instance_override: GroupLimit | None
     has_instance_override: bool
-    session_override: StrictInt | None
+    session_override: GroupLimit | None
     has_session_override: bool
-    effective: StrictInt
+    effective: GroupLimit
     source: DialoguePolicySource
 
 

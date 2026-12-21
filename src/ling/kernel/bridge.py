@@ -53,6 +53,7 @@ from ling.domains.conversation.service import (
 )
 from ling.domains.identity.service import IdentityService
 from ling.domains.media.service import MediaEvidenceError, MediaEvidenceService
+from ling.group_limits import GroupLimit, period
 from ling.inbound_diagnostics import GENERATION_FAILURES
 from ling.infra.group_budget import reserve_turn, settle_turn
 from ling.infra.group_claims import (
@@ -283,7 +284,7 @@ class BridgeResult:
     processing_reason: str | None = None
     processing_stage: str | None = None
     processing_hard_rule: bool | None = None
-    processing_setting: dict[str, str | bool | int] | None = None
+    processing_setting: dict[str, str | bool | GroupLimit] | None = None
     processing_next_check_at: datetime | None = None
     processing_busy_kind: str | None = None
     processing_ticket_id: str | None = None
@@ -3538,7 +3539,7 @@ class InboundBridge:
             ),
         )
 
-    def _resolved_processing_setting(self, key: str) -> dict[str, str | bool | int] | None:
+    def _resolved_processing_setting(self, key: str) -> dict[str, str | bool | GroupLimit] | None:
         if self._runtime_snapshot is None:
             return None
         field = getattr(self._runtime_snapshot.resolved, key)
@@ -3580,7 +3581,6 @@ class InboundBridge:
         if targets_other:
             text_mentioned = explicitly_asked = replied_to_actor = False
         mentioned = channel_mentioned or text_mentioned or replied_to_actor
-        recent = await self._recent_actor_turns(window.id)
         budget = DecisionContext.group_turn_budget
         config_reader = self._config_service()
         persona_id = self._persona_id
@@ -3593,7 +3593,8 @@ class InboundBridge:
         else:
             # 配置读失败退回默认，不阻断对话。
             with contextlib.suppress(Exception):
-                budget = int((await config_reader.effective()).dialogue.group_turn_budget)
+                budget = (await config_reader.effective()).dialogue.group_turn_budget
+        recent = await self._recent_actor_turns(window.id, budget) if is_group else 0
         ctx = DecisionContext(
             is_group=is_group,
             mentioned=mentioned,
@@ -3676,10 +3677,10 @@ class InboundBridge:
             authorized=authorized if is_group and group_source else None,
         )
 
-    async def _recent_actor_turns(self, window_id: str) -> int:
+    async def _recent_actor_turns(self, window_id: str, limit: GroupLimit) -> int:
         from ling.domains.attention.service import recent_actor_turns
 
-        return await recent_actor_turns(self._session, window_id)
+        return await recent_actor_turns(self._session, window_id, minutes=period(limit))
 
     def _current_capabilities(self):
         """这条入站消息**所属渠道**的能力声明，喂给提示词决定能列哪些动作。

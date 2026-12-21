@@ -19,6 +19,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from ling.api.errors import LingError
 from ling.contracts.v1 import ErrorCode, ModelRole
+from ling.group_limits import GroupLimit, valid_limit
 from ling.infra.models import ConfigRevision, ProviderCredential, utcnow
 from ling.infra.security import SecretBox, new_id
 from ling.models.registry import bootstrap_config
@@ -2003,19 +2004,21 @@ def _merge_dialogue(current: object, patch: dict) -> dict:
 # ------------------------------------------------------------------ 对话策略
 
 
+def _read_group_limit(raw: object) -> GroupLimit:
+    if valid_limit(raw):
+        return raw
+    if type(raw) is int:
+        # 保留旧版容错。新版组合由接口整体验证，不拆开继承。
+        return min(20, max(1, raw))
+    return DialoguePolicy().group_turn_budget
+
+
 def _dialogue_policy(raw: object) -> DialoguePolicy:
     """从修订 payload 读出对话节奏与主动门槛。缺键 → 默认值。"""
     data = raw if isinstance(raw, dict) else {}
     d = DialoguePolicy()
     return DialoguePolicy(
-        group_turn_budget=int(
-            _clamp_in(
-                _DIALOGUE_BOUNDS,
-                "group_turn_budget",
-                data.get("group_turn_budget"),
-                d.group_turn_budget,
-            )
-        ),
+        group_turn_budget=_read_group_limit(data.get("group_turn_budget")),
         proactive_daily_limit=int(
             _clamp_in(
                 _DIALOGUE_BOUNDS,

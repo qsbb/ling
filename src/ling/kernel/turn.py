@@ -1878,6 +1878,7 @@ class TurnCoordinator:
                             allow_note=bool(audience and audience.mode is not IsolationMode.sealed
                                                and self._unified_actions),
                             visible_ids=shown, page_quotes=qq_browse.viewport.page_quotes,
+                            limit=config.dialogue.group_turn_budget,
                             history=tuple(m.content for m in messages if m.role == "assistant"),
                             displayed_speech_ids=qq_browse.viewport.shown_self_ids,
                         )

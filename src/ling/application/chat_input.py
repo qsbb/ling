@@ -20,6 +20,7 @@ from ling.contracts.v1 import ErrorCode, Origin, TurnState
 from ling.domains.conversation.service import ConversationService, ReplyReference
 from ling.domains.memory.forget_source import FORGET_CLARIFICATION, parse_forget_request
 from ling.domains.speech.transcription import TranscriptionError, require_authorized
+from ling.group_limits import GroupLimit, period
 from ling.infra.asr_jobs import AsrJob
 from ling.infra.models import ActorEvent, Message, Turn, User, Window
 from ling.kernel.autonomy import ModelStatus, TurnChoice
@@ -172,7 +173,7 @@ def mark_group_turn(runtime: ChatRuntime, window_visibility: str, window_id: str
         budget.budget(window_id).mark(time.time())
 
 
-async def group_turn_budget(config: object) -> int:
+async def group_turn_budget(config: object) -> GroupLimit:
     """群聊发言预算来自已发布配置；读不到就用契约默认值。
 
     读配置失败不该阻断整轮对话——那属于"设置服务挂了"，
@@ -183,7 +184,7 @@ async def group_turn_budget(config: object) -> int:
     default = DecisionContext.group_turn_budget
     try:
         effective = await config.effective()  # type: ignore[attr-defined]
-        return int(effective.dialogue.group_turn_budget)
+        return effective.dialogue.group_turn_budget
     except Exception:  # noqa: BLE001 - 配置读失败退回默认
         return default
 
@@ -264,8 +265,9 @@ async def evaluate_turn_decision(
     budget_registry = runtime.group_budget
     window_id = getattr(window, "id", "")
 
+    limit = await group_turn_budget(config)
     if window_id:
-        recent = budget_registry.budget(window_id).count(time.time())
+        recent = budget_registry.budget(window_id).count(time.time(), minutes=period(limit))
 
     ctx = DecisionContext(
         is_group=is_group,
@@ -274,7 +276,7 @@ async def evaluate_turn_decision(
         is_question=is_question,
         recent_actor_turns=recent,
         has_meaningful_text=DecisionEngine.has_meaningful_text(text),
-        group_turn_budget=await group_turn_budget(config),
+        group_turn_budget=limit,
     )
     # 与 QQ 路径共用同一个选择器（kernel/autonomy.py）。
     return await _choose_by_autonomy(

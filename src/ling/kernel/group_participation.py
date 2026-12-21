@@ -19,6 +19,7 @@ from ling.domains.attention.service import (
     FOCUS_INTERVAL_SECONDS,
     FOCUS_TTL_MINUTES,
 )
+from ling.group_limits import GroupLimit, period
 from ling.infra.group_budget import participation_counts
 from ling.infra.models import (
     AttentionCursorRow,
@@ -183,12 +184,12 @@ async def open_group(
     session: AsyncSession, window: Window, *, persona_id: str | None = None, allow_note: bool = True,
     visible_ids: Iterable[str] = (), page_quotes: Mapping[str, str] | None = None,
     history: tuple[str, ...] = (),
-    displayed_speech_ids: Iterable[str] | None = None,
+    displayed_speech_ids: Iterable[str] | None = None, limit: GroupLimit = "unlimited",
 ) -> GroupView:
     from ling.kernel.inbound_intake import group_style_note
 
     visible_ids = tuple(visible_ids)
-    facts = [(await participation_counts(session, window.id)).describe()]
+    facts = [(await participation_counts(session, window.id, minutes=period(limit))).describe()]
     if changes := await _visible_changes(session, window, visible_ids, page_quotes):
         facts.append(changes)
     if style := await group_style_note(session, window):
