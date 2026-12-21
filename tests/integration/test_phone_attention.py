@@ -266,3 +266,38 @@ async def test_only_a_selected_reply_with_permission_can_enter_delivery(logged_i
     async with session_scope() as db:
         assert (await db.get(Message, mid)).attention_state == "seen"
     assert (await _phone(logged_in)).last_looked_at
+
+
+@pytest.mark.parametrize("global_defer,local_defer", [(True, True), (False, True), (True, False)])
+async def test_phone_opens_only_under_its_window_policy(
+    logged_in, monkeypatch, endpoint, global_defer, local_defer,
+):
+    from tests.integration.test_window_dialogue_policy import preview_operation, save_operation
+
+    fake = await _prepare(logged_in, monkeypatch)
+    mid, wid = await _enqueue(logged_in)
+    req = {"set": {"group_attention_deferred": local_defer}, "clear": []}
+    preview = await preview_operation(logged_in, wid, req)
+    saved = await save_operation(logged_in, wid, req, preview.json()["preview_token"])
+    assert saved.status_code == 200, saved.text
+    await _publish(logged_in, await _draft(logged_in, {"dialogue": {"group_attention_deferred": global_defer}}))
+    effective = (await logged_in.client.get(f"/v1/sessions/{wid}/dialogue-policy")).json()["fields"]
+    assert effective["group_attention_deferred"]["source"] == "session"
+    if local_defer:
+        text = "这张画册只在打开群聊后可见"
+        response = await _post(logged_in, _event_body(
+            message_id=45991, message_type="group", sub_type="normal",
+            group_id=int(GROUP), message=text, raw_message=text,
+        ))
+        assert response.json()["decision"] == "deferred_attention"
+        endpoint.script.append(({"content": '{"action":"leave"}'}, "stop"))
+    endpoint.script.append(PASS)
+    await worker.handle_attention_tick({})
+    inputs = [json.dumps(r["messages"], ensure_ascii=False) for r in endpoint.requests]
+    assert inputs and ("群通知" in inputs[0]) == local_defer
+    if local_defer:
+        assert all(text not in prompt for prompt in inputs)
+    async with session_scope() as session:
+        row = await session.get(Message, mid)
+        assert row.attention_state == ("unseen" if local_defer else "seen")
+    assert not any("send_" in i["action"] for i in fake.sent)

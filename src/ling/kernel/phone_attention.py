@@ -49,6 +49,7 @@ from ling.models.router import ModelRouter
 from ling.ports.config import EffectiveConfig
 from ling.settings.connector_overrides import visible_group_sender
 from ling.settings.service import ConfigService
+from ling.settings.window_policy import runtime_window_snapshot
 
 logger = logging.getLogger(__name__)
 
@@ -311,7 +312,12 @@ async def _select_phone_window(
         if cursor and cursor.last_call_at and now - cursor.last_call_at < timedelta(seconds=MIN_LLM_INTERVAL_SECONDS):
             await scheduler.defer_claim(key, now=now)
         else:
-            ordinary.append(notice)
+            # 通知尚未打开，按实际接收账号和会话的生效设置分流。
+            snapshot = await runtime_window_snapshot(config, key)
+            if snapshot.resolved.group_attention_deferred.value:
+                ordinary.append(notice)
+            else:
+                immediate.append(key)
     if not ordinary:
         return immediate, None
 
@@ -323,8 +329,7 @@ async def _select_phone_window(
             immediate.append(selected.window_id)
         else:
             effective = await config.effective()
-            if (effective.dialogue.direct_inbound_debug or not effective.dialogue.group_attention_deferred
-                    or not effective.resolve_profile("life.action").usable):
+            if effective.dialogue.direct_inbound_debug or not effective.resolve_profile("life.action").usable:
                 return [n.window_id for n in ordinary], None
             immediate, selected = await _choose(
                 session, settings=settings, router=router, config=config, notices=ordinary,
