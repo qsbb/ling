@@ -248,9 +248,45 @@ def extract_user_loops_from_turn(user_text: str, *, now: datetime | None = None)
     return user_loop_changes(user_text, now=now)[0]
 
 
-def user_loop_changes(user_text: str, *, now: datetime | None = None) -> tuple[list[dict], set[str]]:
+@dataclass(frozen=True)
+class LoopResolution:
+    kind: str
+    start: datetime | None = None
+    end: datetime | None = None
+
+    def matches(self, title: str, expected_at: datetime | None) -> bool:
+        if self.kind not in title:
+            return False
+        if self.start is None or self.end is None:
+            return True
+        return expected_at is not None and self.start <= _as_utc(expected_at) < self.end
+
+
+def _resolution(kind: str, clause: str, now: datetime) -> LoopResolution | None:
+    if _PAST.search(clause):
+        return None
+    timing = _TIME_ANCHOR.search(clause)
+    if not timing:
+        return LoopResolution(kind)
+    expected = _expected_at(clause, timing, now)
+    if expected is None:
+        return None
+    part = next((p for p in _DAYPART_HOURS if clause.startswith(p, timing.end())), "")
+    if _CLOCK.match(clause, timing.end() + len(part)):
+        return LoopResolution(kind, expected, expected + timedelta(minutes=1))
+    # “明天”指一整天。用于提醒的默认钟点不能拿来识别是哪场考试。
+    midnight = expected.astimezone(now.tzinfo).replace(hour=0, minute=0)
+    period = part or ("晚上" if timing["day"] == "今晚" else "")
+    start, end = {
+        "早上": (5, 12), "上午": (0, 12), "中午": (11, 14), "下午": (12, 18),
+        "傍晚": (17, 20), "晚上": (18, 24),
+    }.get(period, (0, 24))
+    return LoopResolution(kind, _as_utc(midnight + timedelta(hours=start)), _as_utc(midnight + timedelta(hours=end)))
+
+
+def user_loop_changes(user_text: str, *, now: datetime | None = None) -> tuple[list[dict], set[LoopResolution]]:
     """Opening and closing a concern both require a statement about the speaker."""
-    closed: set[str] = set()
+    closed: set[LoopResolution] = set()
     anchor_now = now or _utc_now()
     if anchor_now.tzinfo is None:
         anchor_now = anchor_now.replace(tzinfo=UTC)
@@ -284,19 +320,19 @@ def user_loop_changes(user_text: str, *, now: datetime | None = None) -> tuple[l
             # “没取消”“不会取消”保留原计划。不要把相邻句的否定读成取消。
             denied = re.search(r"(?:没(?:有)?|不会|并未|不打算|尚未|还未|未|不)(?:再|被)?取消", clause)
             if not denied and (_CLOSED.search(clause) or _RESOLVED.search(clause)):
-                kind = event[0] if event else last_event[0] if last_event else None
-                if kind is not None and _RESOLVED.search(clause):
-                    closed.add(kind)
-                if kind is not None and not _PAST.search(clause):
-                    timing = _TIME_ANCHOR.search(clause)
-                    if timing:
-                        candidates.pop((kind, _expected_at(clause, timing, anchor_now)), None)
-                    elif last_event and last_event[0] == kind:
-                        candidates.pop(last_event, None)
-                    else:
-                        matches = [key for key in candidates if key[0] == kind]
-                        if len(matches) == 1:
-                            candidates.pop(matches[0], None)
+                # Only an omitted subject can carry the last event forward.
+                # An unrecognized noun (e.g. 电影取消了) describes something else.
+                implicit = re.fullmatch(
+                    r"(?:不过|但|但是|后来|结果|又|现在)?(?:这件事|那个|这个|它)?"
+                    r"(?:已经|刚刚|刚|临时|又)?(?:被)?(?:取消了?|结束了|完成了|不去了|通过了)[呀啊呢]?", clause,
+                )
+                kind = event[0] if event else last_event[0] if implicit and last_event else None
+                if kind and (resolution := _resolution(kind, clause, anchor_now)):
+                    matches = [key for key in candidates if resolution.matches(*key)]
+                    if len(matches) == 1:
+                        candidates.pop(matches[0])
+                    elif not matches and event and _RESOLVED.search(clause):
+                        closed.add(resolution)
                 last_event = None
                 continue
             if not event:

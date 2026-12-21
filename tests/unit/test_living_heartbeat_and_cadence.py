@@ -467,3 +467,18 @@ def test_plan_delivery_chunks_splits_natural_speech_with_delay_cap() -> None:
     low_arousal = plan_delivery_chunks(speech, social_battery=0.8, arousal=0.1)
     high_arousal = plan_delivery_chunks(speech, social_battery=0.8, arousal=0.9)
     assert sum(c.delay_ms for c in high_arousal) < sum(c.delay_ms for c in low_arousal)
+
+
+
+@pytest.mark.parametrize("when,count", [("明天", 0), ("后天", 1), ("后天下午", 0)])
+async def test_loop_resolution_only_closes_the_applicable_date(tmp_path, when, count):
+    async def observe(text):
+        return await run_post_turn_metabolism(
+            session=None, data_dir=tmp_path, actor_id="a", subject_id="p",
+            user_text=text, reply_text="", is_group=False, purge_open=False,
+            now=datetime(2026, 11, 29, 14, 0, tzinfo=UTC),
+        )
+
+    assert (await observe("我后天上午十点考试。")).loops_opened == 1
+    result = await observe(f"{when}的考试取消了。")
+    assert not result.errors and result.loops_resolved == count

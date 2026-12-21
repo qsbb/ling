@@ -448,9 +448,9 @@ async def run_post_turn_metabolism(
 
             extracted, closed = user_loop_changes(user_text, now=current)
             resolved_ids: set[str] = set()
-            for event in closed:
-                # A broad event type cannot identify which of several appointments ended.
-                matches = [loop for loop in active_subject_loops if event in loop.title]
+            for resolution in closed:
+                # Never close another date's appointment just because its title matches.
+                matches = [loop for loop in active_subject_loops if resolution.matches(loop.title, loop.expected_at)]
                 if len(matches) == 1 and matches[0].loop_id not in resolved_ids:
                     loop = matches[0]
                     if loop_store.resolve_loop(loop.loop_id, outcome_note=user_text.strip()[:120], now=current):
