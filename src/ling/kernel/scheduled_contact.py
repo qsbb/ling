@@ -172,8 +172,8 @@ async def _contacts(
                 card["熟悉"] = round(familiarity, 2)
             if isinstance(view, dict):
                 if type(view.get("affinity")) is int:
-                    card["我的好感"] = view["affinity"]
-                for key, label in (("relationship", "关系"), ("impression", "我的印象")):
+                    card["用户设定的好感"] = view["affinity"]
+                for key, label in (("relationship", "用户设定的关系"), ("impression", "用户补充的印象")):
                     if isinstance(view.get(key), str) and view[key].strip():
                         card[label] = view[key][:36]
         if window.last_message_at:

@@ -17,12 +17,11 @@ export function ScenarioEditor({ scenarios, drafts, onChange }: ScenarioEditorPr
       <div className="scenario-block__head">
         <h3>场景处理</h3>
         <span className="panel__count">
-          {customCount > 0 ? `${customCount} 条自己写的` : '全部用默认'}
+          {customCount > 0 ? `${customCount} 条自己写的` : '全部跟随人设'}
         </span>
       </div>
       <p className="panel__note">
-        不同场合她该怎么做，会在这个场合真的出现时注入提示词。空着就用默认（灰色字），
-        写了自己的话按你写的来。
+        只补充这个场景特有的偏好。留空时跟随人设，灰字是示例，选用并保存后才生效。
       </p>
       <div className="scenarios">
         {scenarios.map((scenario) => {
@@ -35,7 +34,7 @@ export function ScenarioEditor({ scenarios, drafts, onChange }: ScenarioEditorPr
                 <span
                   className={`scenario__state${custom ? ' scenario__state--custom' : ''}`}
                 >
-                  {custom ? '自己写的' : '默认'}
+                  {custom ? '自己写的' : '跟随人设'}
                 </span>
                 {custom ? (
                   <button
@@ -44,9 +43,13 @@ export function ScenarioEditor({ scenarios, drafts, onChange }: ScenarioEditorPr
                     onClick={() => onChange(scenario.key, '')}
                     data-testid={`scenario-reset-${scenario.key}`}
                   >
-                    恢复默认
+                    恢复跟随
                   </button>
-                ) : null}
+                ) : (
+                  <button type="button" className="button button--small scenario__reset"
+                    onClick={() => onChange(scenario.key, scenario.default_text)}
+                    data-testid={`scenario-example-${scenario.key}`}>采用示例</button>
+                )}
               </div>
               <p className="scenario__when">{scenario.when}</p>
               <textarea

@@ -277,24 +277,15 @@ def select_symbols_for_context(
     return sorted(symbols, key=lambda symbol: (-symbol.hit_count, symbol.symbol_id))[:limit]
 
 
-_STANCE_HINTS: dict[RelationalStance, str] = {
-    "new": "保持礼貌，留一点初识的分寸。",
-    "familiar": "可以用熟悉一点的口吻，给彼此留空间。",
-    "close": "可以轻松地开个玩笑，偶尔分享自己的小烦恼。",
-    "deep_trust": "可以自然地关心对方，也尊重彼此的界限。",
-}
-
-
 def render_relational_context(
     stance: RelationalStance, symbols: list[SharedSymbol], milestones: list[RelationshipMilestone],
     *, is_group: bool = False,
 ) -> str:
     allowed_symbols = [item for item in symbols if not is_group or item.visibility == "group_scope"][:2]
     allowed_milestones = [item for item in milestones if not is_group or item.visibility == "group_scope"]
-    if stance == "new" and not allowed_symbols and not allowed_milestones:
-        return ""
-    lines = [_STANCE_HINTS[stance]]
-    lines.extend(f"熟悉的说法（顺口才提）：{item.phrase}（{item.meaning[:120]}）" for item in allowed_symbols)
+    # 旧阶段只保留作历史统计，不根据阶段给角色指定措辞。
+    lines: list[str] = []
+    lines.extend(f"共同用语：{item.phrase}（{item.meaning[:120]}）" for item in allowed_symbols)
     if allowed_milestones:
         item = max(allowed_milestones, key=lambda entry: (entry.date, entry.milestone_id))
         lines.append(f"共同经历：{item.title}（{item.summary[:120]}）")

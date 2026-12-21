@@ -136,7 +136,7 @@ async def test_replay(room, debug, defer, mandatory):
         assert_participation_scenario(prompt, addressed=addressed)
         flags = observe(prompt)
         assert flags["persona"] and flags["option"] is not required
-        assert bool(flags["force"]) is required
+        assert len(flags["force"]) == int(required)
         assert flags["totals"] == [(str(confirmed), str(confirmed))]
         if queued and confirmed:
             # 前几条虽在首屏历史里，本批只认领了刚入队的一条。
@@ -194,14 +194,14 @@ async def test_optional_address_uses_current_original_not_history_or_reply_requi
 
 
 async def test_native_scenario_follows_persona_edits_and_empty_persona(room):
-    from ling.domains.persona.scenarios import render
+    from ling.domains.persona.scenarios import SCENARIO_BY_KEY
 
     await set_scenarios(room)
     await room.configure(debug=True)
     silent = "<<<LISTEN/>>>"
     _, first = await room.choose(71301, "我试过了。", silent)
     assert_participation_scenario(first, addressed=False)
-    default = render({}, "group_unaddressed")
+    default = SCENARIO_BY_KEY["group_unaddressed"].default
     assert default and default not in first
     for mid, narrative in enumerate((PERSONA * 100, ""), 71302):
         updated = await room.env.client.put("/v1/persona", json={
@@ -210,12 +210,12 @@ async def test_native_scenario_follows_persona_edits_and_empty_persona(room):
         })
         assert updated.status_code == 200, updated.text
         _, prompt = await room.choose(mid, "又换了一种。", silent)
-        assert prompt.count(default) == int(bool(narrative))
+        assert default not in prompt
         assert ORDINARY not in prompt and CALLED not in prompt
         async with session_scope() as db:
             snapshot = await db.scalar(select(PromptSnapshot).order_by(PromptSnapshot.created_at.desc()))
             ctx = snapshot.payload["context"]
-            assert ctx.get("participation_scenario_source") == ("default" if narrative else None)
+            assert ctx.get("participation_scenario_source") is None
             if narrative:
                 assert ctx["persona_revision"] == updated.json()["revision"]
     assert not room.peer.attempts

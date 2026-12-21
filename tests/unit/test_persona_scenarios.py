@@ -38,10 +38,9 @@ def test_every_scenario_has_default_and_explanation() -> None:
         assert len(scenario.default) <= MAX_SCENARIO_CHARS
 
 
-def test_effective_text_falls_back_to_default() -> None:
-    default = SCENARIO_BY_KEY["group"].default
-    assert effective_text({}, "group") == default
-    assert effective_text(None, "group") == default
+def test_examples_are_opt_in_for_every_audience() -> None:
+    for key in SCENARIO_BY_KEY:
+        assert effective_text({}, key) == effective_text(None, key) == render({}, key) == ""
 
 
 def test_override_wins_and_is_trimmed() -> None:
@@ -50,10 +49,8 @@ def test_override_wins_and_is_trimmed() -> None:
     assert is_custom({}, "group") is False
 
 
-def test_blank_override_means_default_not_silence() -> None:
-    """空串 = 恢复默认。这是"清空"唯一的表示，不能读成"这个场景不要提示"。"""
-    default = SCENARIO_BY_KEY["private"].default
-    assert effective_text({"private": "   "}, "private") == default
+def test_blank_override_adds_no_instruction() -> None:
+    assert effective_text({"private": "   "}, "private") == ""
     assert is_custom({"private": "   "}, "private") is False
 
 
@@ -64,7 +61,7 @@ def test_unknown_key_is_ignored_by_readers() -> None:
 
 
 def test_render_prefixes_label() -> None:
-    rendered = render({}, "group_mentioned")
+    rendered = render({"group_mentioned": SCENARIO_BY_KEY["group_mentioned"].default}, "group_mentioned")
     assert rendered.startswith("【群里被点名】")
     assert SCENARIO_BY_KEY["group_mentioned"].default in rendered
 

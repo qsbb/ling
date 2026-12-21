@@ -1236,10 +1236,7 @@ class ContextCompiler:
             # 通用表达在这里编译。参与场景由独立选话或原生浏览二选一，
             # 后者从本轮同一份人设取值，不能把参与偏好放进可复用的通用前缀。
             #
-            # **只认用户写过的覆盖**（`scenario_prompts` 里的键），不用
-            # `scenarios.render()` 的内置默认：内置默认是"场景行为规则"，属于
-            # 人设的一部分，没写过就不该替用户发出去。
-            from ling.domains.persona.scenarios import SCENARIO_BY_KEY
+            from ling.domains.persona.scenarios import SCENARIO_BY_KEY, effective_text
 
             scenario_key = "group" if is_group else "private"
             overrides = getattr(persona, "scenario_prompts", None) or {}
@@ -1248,13 +1245,9 @@ class ContextCompiler:
                     key: overrides[key] for key in ("group_mentioned", "group_unaddressed") if key in overrides
                 }
                 compiled_meta["persona_revision"] = getattr(persona, "revision", None)
-            override_text = overrides.get(scenario_key)
+            override_text = effective_text(overrides, scenario_key)
             scenario = SCENARIO_BY_KEY.get(scenario_key)
-            if (
-                scenario is not None
-                and isinstance(override_text, str)
-                and override_text.strip()
-            ):
+            if scenario is not None and override_text:
                 contributions.append(
                     ContextContribution(
                         lane="scenario",
@@ -1723,7 +1716,7 @@ class ContextCompiler:
             has_view = personal and personal.note
             if is_group:
                 # 群聊只说"认识"，既不暴露数值也不暴露私聊里约定的边界
-                text = "你在群聊里。对说话的人保持普通礼貌，不要提及私下关系细节。"
+                text = "你在群聊里。不要提及私下关系细节。"
             else:
                 text = "" if has_view else f"你和这个人：{rel_service.external_hint(rel_view)}。"
                 topic_boundaries = [label for label in rel_view.boundaries if isinstance(label, str)]

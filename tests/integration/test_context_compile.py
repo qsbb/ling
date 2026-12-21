@@ -136,7 +136,7 @@ async def test_group_window_hides_relationship_boundaries(logged_in: TestEnv) ->
         )
     joined = "\n".join(m.content for m in compiled.messages)
     assert "不要叫我昵称" not in joined
-    assert "普通礼貌" in joined
+    assert "不要提及私下关系细节" in joined and "普通礼貌" not in joined
 
 
 async def test_lane_budget_is_enforced(logged_in: TestEnv) -> None:

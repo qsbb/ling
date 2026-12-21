@@ -1,6 +1,6 @@
 """人设 API：场景提示词的存取与生效。
 
-只覆盖"接口这一层能保证的东西"：写进去能读回来、空串等于恢复默认、
+只覆盖"接口这一层能保证的东西"：写进去能读回来、空串等于跟随人设、
 未知键必须报错而不是静默丢弃。至于提示词有没有进上下文，见
 `test_context_compile.py` 里的场景车道用例。
 """
@@ -32,7 +32,7 @@ async def test_renaming_persona_invalidates_name_cache(logged_in) -> None:
 
 
 async def test_persona_exposes_scenario_catalog(logged_in: TestEnv) -> None:
-    """默认情况下全部场景都在，且都标着"用的是默认"。"""
+    """默认情况下全部场景都在，且都标着"无补充"。"""
     response = await logged_in.client.get("/v1/persona")
     assert response.status_code == 200, response.text
     body = response.json()
@@ -46,14 +46,13 @@ async def test_persona_exposes_scenario_catalog(logged_in: TestEnv) -> None:
         "live",
     }
     for scenario in scenarios.values():
-        assert scenario["text"] == scenario["default_text"]
+        assert scenario["text"] == "" and scenario["default_text"]
         assert scenario["custom"] is False
         assert scenario["label"] and scenario["when"]
 
 
 async def test_scenario_override_roundtrip(logged_in: TestEnv) -> None:
     """写一条场景覆盖：读回来要变、标记要变成 custom、其它场景不受影响。"""
-    private_default = _default_of(await _persona(logged_in), "private")
 
     response = await logged_in.client.put(
         "/v1/persona",
@@ -66,14 +65,13 @@ async def test_scenario_override_roundtrip(logged_in: TestEnv) -> None:
     assert scenarios["group"]["text"] == "群里基本不接话，除非有人点名"
     assert scenarios["group"]["custom"] is True
     # 只覆盖了一条，别的仍该是默认
-    assert scenarios["private"]["text"] == private_default
+    assert scenarios["private"]["text"] == ""
     assert scenarios["private"]["custom"] is False
     assert body["scenario_prompts"] == {"group": "群里基本不接话，除非有人点名"}
 
 
 async def test_blank_override_restores_default(logged_in: TestEnv) -> None:
-    """空串是"恢复默认"的唯一表示：库里不该留一个空串当覆盖。"""
-    default = _default_of(await _persona(logged_in), "group_unaddressed")
+    """空串是"跟随人设"的唯一表示：库里不该留一个空串当覆盖。"""
     await logged_in.client.put(
         "/v1/persona", json={"scenario_prompts": {"group_unaddressed": "先插一句试试"}}
     )
@@ -83,7 +81,7 @@ async def test_blank_override_restores_default(logged_in: TestEnv) -> None:
     assert response.status_code == 200, response.text
     body = response.json()
     scenarios = {s["key"]: s for s in body["scenarios"]}
-    assert scenarios["group_unaddressed"]["text"] == default
+    assert scenarios["group_unaddressed"]["text"] == ""
     assert scenarios["group_unaddressed"]["custom"] is False
     assert body["scenario_prompts"] == {}
 
@@ -123,7 +121,3 @@ async def _persona(env: TestEnv) -> dict:
     response = await env.client.get("/v1/persona")
     assert response.status_code == 200, response.text
     return response.json()
-
-
-def _default_of(body: dict, key: str) -> str:
-    return next(s["default_text"] for s in body["scenarios"] if s["key"] == key)

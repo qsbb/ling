@@ -85,7 +85,7 @@ class Router:
             if self.schedule:
                 result = self.schedule(snapshot, people)
             else:
-                shopper = next(key for key, card in people.items() if "挑杯子" in card.get("我的印象", ""))
+                shopper = next(key for key, card in people.items() if "挑杯子" in card.get("用户补充的印象", ""))
                 friend = next(key for key in people if key != shopper)
                 result = {"segments": [
                     _slot(START, "想问问挑杯子的诀窍", shopper),
@@ -177,7 +177,7 @@ async def test_day_plan_chooses_by_need_then_reconsiders_in_only_that_private_wi
         "精力": 57, "饱腹度": 47, "水分余量": 64, "社交负担": 35,
     }
     assert "current_energy_satiety" not in snapshot
-    assert sorted(card["我的好感"] for card in snapshot["life"]["people"].values()) == [12, 85]
+    assert sorted(card["用户设定的好感"] for card in snapshot["life"]["people"].values()) == [12, 85]
     first, second = await _rows()
     assert (first.subject_id, first.target_window_id, first.not_before) == ("friend", "b", START)
     assert (second.subject_id, second.target_window_id, second.not_before) == (logged_in.subject_id, "a", LATER)
@@ -231,7 +231,7 @@ async def test_refinement_considers_fresh_state_and_can_add_a_short_private_slot
         )
 
     def refine(snapshot, people):
-        person = next(key for key, card in people.items() if card.get("我的好感") == 12)
+        person = next(key for key, card in people.items() if card.get("用户设定的好感") == 12)
         slot = _slot(START, "问问能否借个背包", person, "借东西", 5)
         topics = snapshot["life"]["topics"]
         slot["contact"]["about"] = next(key for key, label in topics.items() if "背包" in label)
@@ -485,7 +485,7 @@ async def test_planner_cannot_publish_a_private_card_through_an_ordinary_title(l
     router = await _prepare(logged_in, monkeypatch)
 
     def mixed(_snapshot, people):
-        private = next(card["我的印象"] for card in people.values() if card.get("我的好感") == 85)
+        private = next(card["用户补充的印象"] for card in people.values() if card.get("用户设定的好感") == 85)
         return {"segments": [_slot(START, "想想" + private, minutes=90)]}
 
     router.schedule = mixed

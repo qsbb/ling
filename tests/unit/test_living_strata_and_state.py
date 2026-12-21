@@ -67,6 +67,8 @@ def test_ls_c3_renders_only_audience_appropriate_milestone_and_symbol(tmp_path):
     assert "群内暗梗" in group and "群内散步" in group
     assert "私聊暗梗" not in group and "深夜长谈" not in group
     assert render_relational_context("new", [], []) == ""
+    assert render_relational_context("deep_trust", [], []) == ""
+    assert render_relational_context("close", [private, public], store.list_milestones("subject"), is_group=True) == group
 
 
 @pytest.mark.parametrize(

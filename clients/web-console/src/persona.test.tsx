@@ -101,7 +101,7 @@ describe('场景草稿与 payload', () => {
     });
   });
 
-  it('全部清空时发送空对象（= 全部恢复默认），而不是不带这个字段', () => {
+  it('全部清空时发送空对象（= 全部恢复跟随），而不是不带这个字段', () => {
     expect(scenarioPayload({ private: '', group: '' })).toEqual({});
   });
 });
@@ -116,22 +116,23 @@ describe('场景编辑区渲染', () => {
     }
   });
 
-  it('没写过时标「默认」，且不出现「恢复默认」', () => {
+  it('没写过时标「跟随人设」，且不出现「恢复跟随」', () => {
     const html = render({ drafts: {} });
-    expect(html).toContain('全部用默认');
-    expect(html).not.toContain('恢复默认');
+    expect(html).toContain('全部跟随人设');
+    expect(html.match(/采用示例/g)).toHaveLength(SCENARIOS.length);
+    expect(html).not.toContain('恢复跟随');
   });
 
-  it('写过的那条标「自己写的」，并给出「恢复默认」', () => {
+  it('写过的那条标「自己写的」，并给出「恢复跟随」', () => {
     const html = render({ drafts: { group: '群里只接技术问题' } });
     expect(html).toContain('自己写的');
     expect(html).toContain('1 条自己写的');
     expect(html).toContain('群里只接技术问题');
-    expect(html).toContain('恢复默认');
-    expect(html.match(/恢复默认/g) ?? []).toHaveLength(1);
+    expect(html).toContain('恢复跟随');
+    expect(html.match(/恢复跟随/g) ?? []).toHaveLength(1);
   });
 
-  it('恢复默认是清空输入框，而不是把默认文本填进去', () => {
+  it('恢复跟随是清空输入框，而不是把默认文本填进去', () => {
     const html = render({ drafts: { group: '自己写的' }, onChange: () => undefined });
     expect(html).toContain('data-testid="scenario-reset-group"');
     expect(scenarioPayload({ group: '' })).toEqual({});

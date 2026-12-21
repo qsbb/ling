@@ -88,7 +88,7 @@ class GroupView:
 
 def participation_scenario(compiled: CompiledContext, address: GroupAddress) -> str:
     """按当前入站选择一次，普通提示快照只记依据与场景键。"""
-    from ling.domains.persona.scenarios import is_custom, render
+    from ling.domains.persona.scenarios import render
     from ling.kernel.autonomy import scenario_key_for
     from ling.kernel.decision import DecisionContext
 
@@ -100,7 +100,7 @@ def participation_scenario(compiled: CompiledContext, address: GroupAddress) -> 
     text = render(overrides, key)
     if text:
         compiled.meta["participation_scenario"] = key
-        compiled.meta["participation_scenario_source"] = "custom" if is_custom(overrides, key) else "default"
+        compiled.meta["participation_scenario_source"] = "custom"
     return text
 
 

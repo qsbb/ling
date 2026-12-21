@@ -122,7 +122,6 @@ from ling.domains.memory.purge import has_open_purge
 from ling.domains.persona.service import PersonaIdSnapshot, PersonaSnapshot
 from ling.domains.speech.natural_voice import (
     extract_dual_reply_and_speech,
-    should_reply_with_voice,
     stream_safe_speech,
     stream_safe_voice_and_silence,
 )
@@ -1374,33 +1373,8 @@ class TurnCoordinator:
                 if prepared is not None:
                     voice_state = _VoiceTurn(cast(VoiceReplyService, voice_service), prepared, token)
                 voice_prompt = voice_help(config.dialogue.voice_willingness, unified=self._unified_actions) if prepared else ""
-                if prepared is not None:
-                    from zoneinfo import ZoneInfo
-
-                    from ling.domains.persona.living_state import (
-                        LIVING_STATE_FILENAME,
-                        LivingStateStore,
-                    )
-                    from ling.settings.user_preferences import load_user_timezone
-
-                    try:
-                        living = LivingStateStore(settings.data_dir / LIVING_STATE_FILENAME).get(self._actor_id)
-                        timezone, _ = await load_user_timezone(
-                            session, subject_id=subject_id, env=settings.user_timezone,
-                        )
-                        preferred, _ = should_reply_with_voice(
-                            channel_supports_voice=channel_audio,
-                            user_sent_voice=user_sent_voice,
-                            local_hour=datetime.now(ZoneInfo(timezone)).hour,
-                            arousal=living.arousal if living else 0.0,
-                            social_battery=living.social_battery if living else 0.85,
-                            has_code_or_links="`" in user_text or "://" in user_text,
-                            text_length=len(user_text.strip()),
-                        )
-                        if preferred:
-                            voice_prompt += "当前语境适合考虑一句简短语音，仍请按对方意愿和回复内容自行选择。"
-                    except (OSError, ValueError, KeyError) as exc:
-                        logger.debug("语音情境不可用 type=%s", type(exc).__name__)
+                if prepared is not None and user_sent_voice:
+                    voice_prompt += "对方本轮发来语音。"
                 compile_started = time.monotonic()
                 compiled = await ContextCompiler(
                     session,
@@ -3966,9 +3940,7 @@ class TurnCoordinator:
         chose_voice = choice.explicit and choice.speak
         if choice.explicit:
             delivered = "" if choice.rejected else choice.text
-        # 表达层：先去掉客服式追问，再按语义分段。
-        # 顺序不能反——先分段会把"还有什么可以帮你吗"单独切成一段，
-        # 之后就不好判断它是尾句了。
+        # 只清理协议和姓名前缀。完整保留邀请、提问等正文。
         segments: list[str] = [delivered] if delivered else []
         expression = None
         sticker_choice: str | None = None
@@ -3977,11 +3949,6 @@ class TurnCoordinator:
             sticker_choice = sticker.target
         if delivered and not verbatim:
             from ling.capabilities.chunking import plan_parts
-            from ling.capabilities.followup import strip_service_tail
-
-            cleaned, stripped = strip_service_tail(delivered)
-            if stripped:
-                delivered = cleaned
 
             # 她偶尔会照抄人设里"示例语气"的对话记录格式，给自己每条加
             # 「她：」前缀。这是格式残留，不是她的表达——剥掉。

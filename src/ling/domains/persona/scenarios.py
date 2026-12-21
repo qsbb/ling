@@ -16,8 +16,7 @@
 
 ## 空串的语义
 
-覆盖值为空串表示"回到内置默认"，不是"这个场景不要提示"。想弱化某条
-默认，就直接在文本里写出来（例如"不必刻意回应"），不要清空。
+没有明确设定时不增加行为要求。default 仅供编辑器展示示例，主动采用后才生效。
 """
 
 from __future__ import annotations
@@ -91,14 +90,14 @@ def known_keys() -> set[str]:
 
 
 def effective_text(prompts: Mapping[str, str] | None, key: str) -> str:
-    """这条场景当前生效的文本：覆盖优先，没有覆盖就用内置默认。"""
+    """只返回用户选择的场景补充。"""
     scenario = SCENARIO_BY_KEY.get(key)
     if scenario is None:
         return ""
     override = (prompts or {}).get(key)
     if isinstance(override, str) and override.strip():
         return override.strip()
-    return scenario.default
+    return ""
 
 
 def is_custom(prompts: Mapping[str, str] | None, key: str) -> bool:
@@ -120,7 +119,7 @@ def render(prompts: Mapping[str, str] | None, key: str) -> str:
 def clean_overrides(raw: Mapping[str, object] | None) -> dict[str, str]:
     """清洗写入前的覆盖值：只留已知键、去空白、超长截断、空串丢弃。
 
-    空串在这里被丢弃而不是存下来，是为了让"恢复默认"只有一种表示——
+    空串在这里被丢弃而不是存下来，是为了让"跟随人设"只有一种表示——
     存一个空串和不存在这条覆盖，读出来必须是同一个结果。
     """
     cleaned: dict[str, str] = {}

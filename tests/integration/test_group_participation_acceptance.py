@@ -667,3 +667,10 @@ async def test_reselection_finish_reason_controls_delivery(room, finish, body, r
     assert len(room.choices) == 2 and not result["delivered"] and not room.peer.attempts
     inbound = [r.diagnostic for r in caplog.records if getattr(r, "diagnostic", {}).get("action") == "inbound"]
     assert inbound[-1]["code"] == reason and inbound[-1]["executed"] is False
+
+
+async def test_real_offer_reaches_the_channel_without_semantic_cleanup(room):
+    await room.configure(debug=False)
+    offer = "我去拿伞。要不要我去接你？"
+    await room.choose(72363, MENTION + "外面雨好大。", _reply(offer))
+    assert "".join(text for _, text in room.peer.attempts) == offer

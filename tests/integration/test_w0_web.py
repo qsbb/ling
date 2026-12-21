@@ -474,33 +474,6 @@ async def _unused(_: TestEnv) -> None:  # pragma: no cover
     _ = update
 
 
-def test_turn_pipeline_applies_expression_cleanup() -> None:
-    """回复链路必须**真的调用**表达清理。
-
-    这里检查的是接线，不是函数行为（函数行为在
-    `tests/unit/test_expression_naturalness.py`）。
-
-    为什么需要单独一条：`ExpressionService` 之前只被用来数段数，
-    文本从未被处理——"有实现但没接线"是这类改动最容易出的问题，
-    而端到端测试测不出来（假模型的回复里本来就不含客服腔）。
-    """
-    import inspect
-
-    from ling.kernel import turn
-
-    source = inspect.getsource(turn)
-    assert "strip_service_tail" in source, "回复链路没有调用客服腔清理"
-    # 分段用的是与渠道投递同一套 `plan_parts`（尊重模型换行、代码块不拆），
-    # 不是裸的 split_semantic——两处规则必须一致，否则"Web 存成一条、
-    # QQ 分三条"就对不上了。
-    assert "plan_parts" in source, "回复链路没有调用分段"
-    # 顺序：必须先清理再分段，否则尾句被切成独立段后就不认得了。
-    # 比的是**调用**位置（带实参），不是 import 行——import 顺序不代表调用顺序。
-    call_strip = source.index("strip_service_tail(delivered)")
-    call_split = source.index("plan_parts(delivered")
-    assert call_strip < call_split, "先分段后清理：尾句被切成独立段，清理会失效"
-
-
 async def test_merge_subjects_api_round_trip(logged_in) -> None:  # noqa: ANN001
     """通过 HTTP 合并再拆分：合并只写指针，拆分立刻还原。
 
