@@ -68,6 +68,7 @@ describe('dialogue policy & tool status', () => {
     await screen.findByText(/私聊直接回复，群聊立即判断是否开口/);
     fireEvent.click(screen.getByTestId('dialogue-tab-groups'));
     await screen.findByText('群里被点名必须回');
+    expect(screen.getByText(/沿用旧版五分钟上限/)).toBeTruthy();
     expect(screen.getByText(/只 @ 别人时仍由她判断/)).toBeTruthy();
     expect(screen.getByText(/每群单独计数/)).toBeTruthy();
   });

@@ -34,6 +34,7 @@ export function GroupLimitInput({ value, parent, id, disabled, onChange }: {
         value={current.turns || ''} onChange={event => onChange({ ...current, turns: Number(event.target.value) })} />
         轮</label>
     </div>}
+    {typeof value === 'number' && <small>沿用旧版五分钟上限，可改时长、轮数或选择不限。</small>}
     {custom && !validLimit(current) && <small role="status">请填写 1–1440 分钟、1–10000 轮的整数。</small>}
   </div>;
 }
