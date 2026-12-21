@@ -141,9 +141,6 @@ ALLOWED: dict[tuple[str, str], str] = {
     ("work/service.py", "ling.domains.knowledge.service"): (
         "复查引用材料时沿用知识服务的共享范围和有效期条件，不自行放宽可读范围。"
     ),
-    ("proactive/bound_draft.py", "ling.domains.persona.service"): (
-        "主动联络从公开接口获取当次用途与受众可见的档案，选择联系时排除仅供表达的条目。"
-    ),
     ("media/feed.py", "ling.domains.persona.service"): (
         "视频选择只消费已按用途和受众过滤的兴趣值对象，由人设服务统一提供话题规范化。"
     ),
