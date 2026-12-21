@@ -122,7 +122,7 @@ REASONS = {
     "ticket_closed": "票据已结束，但缺少最终处理证据",
     "ticket_claimed": "已开始复查消息",
     "defer_cancelled": "延后任务已取消",
-    "defer_failed": "延后任务失败，未确认交付",
+    "defer_failed": "延后任务未能完成",
     "defer_fallback": "平台已确认送达兜底回复",
     "private_direct": "私聊直接对话",
     "clarify_no_text": "没有可读正文，需要澄清",
@@ -721,13 +721,17 @@ async def recent_inbound(
                     turn_id=defer.delivered_turn_id,
                 )
             elif defer.state == "failed":
-                overlay = _phase("delivery_unknown", "defer_failed", defer.updated_at)
+                failure = "send_failed" if defer.reason == "voice_not_delivered" else (
+                    "generation_failed" if (defer.reason or "").startswith(("no_text:", "model:", "router"))
+                    else "processing_failed"
+                )
+                overlay = _phase(failure, "defer_failed", defer.updated_at)
             elif defer.state == "cancelled":
                 overlay = _phase("rule_skip", "defer_cancelled", defer.updated_at)
-            elif defer.reason in {"turn_checking", "turn_dispatching"}:
-                overlay = _phase("waiting", "turn_checking", defer.updated_at)
             elif defer.state == "uncertain":
                 overlay = _phase("delivery_unknown", "delivery_uncertain", defer.updated_at)
+            elif defer.reason in {"turn_checking", "turn_dispatching"}:
+                overlay = _phase("waiting", "turn_checking", defer.updated_at)
             elif defer.state == "claimed":
                 overlay = _phase("processing", "inbound_processing", defer.updated_at)
         elif (

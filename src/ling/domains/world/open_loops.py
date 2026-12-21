@@ -257,6 +257,7 @@ def user_loop_changes(user_text: str, *, now: datetime | None = None) -> tuple[l
     current = _as_utc(anchor_now)
     candidates: dict[tuple[str, datetime | None], dict] = {}
     unquoted_text = _QUOTED.sub("。", user_text)
+    last_event: tuple[str, datetime | None] | None = None
     for sentence in re.findall(r"[^。！？!?；;\n]+[？?]?", unquoted_text):
         if sentence.endswith(("？", "?")) or re.search(r"[“”‘’「」『』\"]", sentence):
             continue
@@ -264,7 +265,6 @@ def user_loop_changes(user_text: str, *, now: datetime | None = None) -> tuple[l
             continue
         attributed_to_other = False
         pending_quote = False
-        last_event = None
         for raw_clause in re.split(r"[，,]", sentence):
             clause = raw_clause.strip()
             if _THIRD_PARTY.search(clause):
@@ -281,15 +281,23 @@ def user_loop_changes(user_text: str, *, now: datetime | None = None) -> tuple[l
             event = _EVENT.search(clause)
             if re.search(r"(?:吗|么|吧)$", clause):
                 continue
-            if _RESOLVED.search(clause):
-                if event:
-                    closed.add(event[0])
-                elif last_event:
-                    closed.add(last_event[0])
-            if _CLOSED.search(clause) or _RESOLVED.search(clause):
-                if last_event is not None and (not event or event[0] == last_event[0]):
-                    candidates.pop(last_event, None)
-                    last_event = None
+            # “没取消”“不会取消”保留原计划。不要把相邻句的否定读成取消。
+            denied = re.search(r"(?:没(?:有)?|不会|并未|不打算|尚未|还未|未|不)(?:再|被)?取消", clause)
+            if not denied and (_CLOSED.search(clause) or _RESOLVED.search(clause)):
+                kind = event[0] if event else last_event[0] if last_event else None
+                if kind is not None and _RESOLVED.search(clause):
+                    closed.add(kind)
+                if kind is not None and not _PAST.search(clause):
+                    timing = _TIME_ANCHOR.search(clause)
+                    if timing:
+                        candidates.pop((kind, _expected_at(clause, timing, anchor_now)), None)
+                    elif last_event and last_event[0] == kind:
+                        candidates.pop(last_event, None)
+                    else:
+                        matches = [key for key in candidates if key[0] == kind]
+                        if len(matches) == 1:
+                            candidates.pop(matches[0], None)
+                last_event = None
                 continue
             if not event:
                 continue

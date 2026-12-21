@@ -1161,12 +1161,12 @@ class ContextCompiler:
         compiled_meta["persona_chars"] = len(persona_text)
         group_scenarios = None
 
-        if persona_empty:
+        if persona_empty and not getattr(persona, "scenario_prompts", None):
             logger.warning(
                 "本轮未注入人设（persona_id=%s），可检查人设内容或人设读取失败日志",
                 persona.persona_id or self._persona_id,
             )
-        else:
+        if not persona_empty:
             if persona_text.strip():
                 contributions.append(
                     ContextContribution(
@@ -1222,32 +1222,32 @@ class ContextCompiler:
                     )
                 )
 
-            # 场景提示：只有"此刻真的成立"的那一条进来。
-            #
-            # 通用表达在这里编译。参与场景由独立选话或原生浏览二选一，
-            # 后者从本轮同一份人设取值，不能把参与偏好放进可复用的通用前缀。
-            #
-            from ling.domains.persona.scenarios import SCENARIO_BY_KEY, effective_text
+        # 场景提示：只有"此刻真的成立"的那一条进来。
+        #
+        # 通用表达在这里编译。参与场景由独立选话或原生浏览二选一，
+        # 后者从本轮同一份人设取值，不能把参与偏好放进可复用的通用前缀。
+        #
+        from ling.domains.persona.scenarios import SCENARIO_BY_KEY, effective_text
 
-            scenario_key = "group" if is_group else "private"
-            overrides = getattr(persona, "scenario_prompts", None) or {}
-            if is_group:
-                group_scenarios = {
-                    key: overrides[key] for key in ("group_mentioned", "group_unaddressed") if key in overrides
-                }
-                compiled_meta["persona_revision"] = getattr(persona, "revision", None)
-            override_text = effective_text(overrides, scenario_key)
-            scenario = SCENARIO_BY_KEY.get(scenario_key)
-            if scenario is not None and override_text:
-                contributions.append(
-                    ContextContribution(
-                        lane="scenario",
-                        text=f"此刻的场景：{scenario.label}\n{override_text.strip()}",
-                        origin=Origin.user_statement,
-                        visibility=Visibility.subject_private,
-                        token_budget=DEFAULT_BUDGETS["scenario"],
-                    )
+        scenario_key = "group" if is_group else "private"
+        overrides = getattr(persona, "scenario_prompts", None) or {}
+        if is_group:
+            group_scenarios = {
+                key: overrides[key] for key in ("group_mentioned", "group_unaddressed") if key in overrides
+            }
+            compiled_meta["persona_revision"] = getattr(persona, "revision", None)
+        override_text = effective_text(overrides, scenario_key)
+        scenario = SCENARIO_BY_KEY.get(scenario_key)
+        if scenario is not None and override_text:
+            contributions.append(
+                ContextContribution(
+                    lane="scenario",
+                    text=f"此刻的场景：{scenario.label}\n{override_text.strip()}",
+                    origin=Origin.user_statement,
+                    visibility=Visibility.subject_private,
+                    token_budget=DEFAULT_BUDGETS["scenario"],
                 )
+            )
 
         # --- 统一取数出口（隐私边界在此）---
         # 所有进入模型输入的内容都经 AudienceSnapshot 裁决：

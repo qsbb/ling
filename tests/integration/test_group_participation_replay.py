@@ -277,3 +277,17 @@ async def test_progress_uses_only_visible_originals_after_delivery(room):
         assert "上次确认发言后" not in await progress()
         only_reply = await progress(reply)
         assert "当前可见 1 条新群消息。" in only_reply and "引用" not in only_reply
+
+
+async def test_scenario_only_persona_keeps_authored_preferences(room):
+    await room.configure(debug=True)
+    result = await room.env.client.put("/v1/persona", json={
+        "display_name": "小岚", "system_prompt": "", "traits": {}, "boundaries": [],
+        "scenario_prompts": {"group": GENERAL, "group_mentioned": CALLED, "group_unaddressed": ORDINARY},
+    })
+    assert result.status_code == 200
+    _, first = await room.choose(71908, MENTION + "来看看。", "<<<LISTEN/>>>")
+    assert_participation_scenario(first, addressed=True)
+    _, second = await room.choose(71909, "大家猜猜。", "<<<LISTEN/>>>")
+    assert_participation_scenario(second, addressed=False)
+    assert "叙事边界：无" not in first + second

@@ -128,6 +128,9 @@ async def test_loop_enters_only_a_later_visible_request(logged_in, monkeypatch, 
     ("你明天有考试吗？", False), ("如果我明天有考试就好了。", False),
     ("“我明天有考试”是剧本里的台词。", False), ("我明天有考试，取消了。", False),
     ("我朋友明天要参加比赛。", False),
+    ("我明天有考试。考试取消了。", False), ("我明天有考试。取消了。", False),
+    ("我明天有考试，考试没取消。", True), ("我明天的考试不会取消。", True),
+    ("我昨天的面试取消了，明天有面试。", True),
 ])
 async def test_open_loop_uses_complete_statement(logged_in, monkeypatch, text, remember):
     from ling.models.fake import FakeProvider
