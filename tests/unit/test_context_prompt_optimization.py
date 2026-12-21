@@ -388,7 +388,7 @@ async def test_optional_profile_failure_keeps_private_relationship_boundaries(in
     assert "私聊名片" not in dynamic
 
 
-async def test_ph_c2_effective_living_state_replaces_affect_and_preserves_lane_audit(inputs):
+async def test_ph_c2_energy_and_phrases_do_not_replace_affect_and_preserve_lane_audit(inputs):
     inputs.save_living_state(battery=0.2)
     store = strata.StrataStore(inputs.data_dir / strata.STRATA_FILENAME)
     store.upsert_symbol(
@@ -425,7 +425,7 @@ async def test_ph_c2_effective_living_state_replaces_affect_and_preserves_lane_a
         for section in re.split(r"(?m)^## ", dynamic)
     )
     assert dynamic.count("你和这个人") <= 1
-    assert AFFECT_HINT not in dynamic
+    assert dynamic.count(AFFECT_HINT) == 1
     assert all(word not in static + dynamic for word in ("不改变任何权限", "叙事边界：无"))
     assert {"persona", "constraints", "self_state", "relationship", "core_memory", "evidence"} <= {
         c.lane for c in optimized.contributions
@@ -435,9 +435,10 @@ async def test_ph_c2_effective_living_state_replaces_affect_and_preserves_lane_a
         for c in optimized.contributions
     )
 
-    inputs.save_living_state(battery=0.8)
+    inputs.save_living_state(battery=0.8, phrases=["小蘑菇来了"])
     unfolded = await inputs.compile(coalesce_system=False)
     assert len(_system_texts(unfolded)) > 2
+    assert "小蘑菇来了" in "\n".join(_system_texts(unfolded))
     assert sum(message.content.find(AFFECT_HINT) >= 0 for message in unfolded.messages) == 1
     assert not any("不改变任何权限" in message.content for message in unfolded.messages)
     assert any(message.content == CORE_MEMORY for message in unfolded.messages)

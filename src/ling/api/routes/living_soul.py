@@ -245,8 +245,12 @@ async def patch_state(
     if await has_open_purge(session, subject_id=auth.user.subject_id):
         raise LingError(ErrorCode.forbidden, "记忆清理期间无法调整角色状态", status_code=403)
     changes = body.model_dump(mode="json", exclude_none=True)
-    if body.mood_label is not None:
-        changes["mood_source"] = "owner"
+    if "mood_label" in body.model_fields_set:
+        if body.mood_label and body.mood_label.strip():
+            changes.update(mood_label=body.mood_label.strip(), mood_source="owner")
+        else:
+            changes.update(mood_label=LivingPersonaState(actor_id=settings.actor_id).mood_label,
+                           mood_source="default")
     if body.social_battery is not None:
         changes["battery_source"] = "owner"
     if body.current_obsessions is not None:

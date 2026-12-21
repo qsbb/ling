@@ -113,7 +113,9 @@ async def test_equal_values_do_not_share_provenance(logged_in: TestEnv):
     assert (await env.client.patch("/v1/living/state", json={"mood_source": "self_assessment"})).status_code == 422
     await _assess(env, SelfMoodAssessment(0, 0, affect_global=True))
     for view in await _views(env):
-        assert "心情（程序估算）" in view and "自评" not in view
+        assert "心情（所有者设置）" in view and "自评" not in view
+    reset = await env.client.patch("/v1/living/state", json={"mood_label": None})
+    assert reset.status_code == 200 and reset.json()["mood_source"] == "default"
 
 
 async def test_old_or_missing_state_does_not_invent_a_source(logged_in: TestEnv):
@@ -130,3 +132,60 @@ async def test_old_or_missing_state_does_not_invent_a_source(logged_in: TestEnv)
         assert "自评" not in view
     legacy = await _state(env)
     assert legacy["mood_source"] == legacy["battery_source"] == "unknown"
+
+
+@pytest.mark.parametrize("phrase,battery,manual", [(False, .85, False), (True, .85, False), (False, .15, False),
+                                                   (True, .15, True)])
+async def test_real_prompt_keeps_affect_independent_of_energy_and_style(
+    logged_in: TestEnv, monkeypatch, phrase, battery, manual,
+):
+    from ling.domains.affect.service import AffectService
+
+    env = logged_in
+    window = await _window(env)
+    calls = []
+    store = LivingStateStore(env.settings.data_dir / LIVING_STATE_FILENAME)
+    store.update(env.settings.actor_id, social_battery=battery,
+                 soft_catchphrases=["小蘑菇来了"] if phrase else [])
+    if manual:
+        await env.client.patch("/v1/living/state", json={"mood_label": "还在惦记那场画展"})
+    async with session_scope() as db:
+        await AffectService(db, actor_id=env.settings.actor_id).nudge("curious", .86, decay_per_hour=0)
+
+    async def reply(self, request):
+        if request.profile == "dialogue.fast":
+            calls.append(request)
+        yield ModelChunk(delta="我听着呢。")
+        yield ModelChunk(done=True, finish_reason="stop")
+
+    monkeypatch.setattr(FakeProvider, "stream", reply)
+    response = await env.client.post(
+        f"/v1/sessions/{window}/turns", json={"text": "我不开心", "client_turn_id": "test-feeling"},
+    )
+    assert response.status_code == 200 and calls
+    prompt = "\n".join(m.content for m in calls[0].messages if m.role == "system")
+    assert ("小蘑菇来了" in prompt) == phrase
+    assert ("社交电量偏低" in prompt) == (battery < .35)
+    assert ("整体好奇" in prompt) != manual
+    if manual:
+        assert "还在惦记那场画展" in prompt
+        assert (await _state(env))["mood_source"] == "owner"
+
+
+async def test_owner_mood_is_private_even_for_owner_in_group(logged_in):
+    from ling.kernel.materials import ChatScope, MaterialReader
+
+    env = logged_in
+    await env.client.patch("/v1/living/state", json={"mood_label": "惦记画展"})
+    async with session_scope() as db:
+        for group, sealed, purge, other, allowed in (
+            (False, False, False, False, True), (True, False, False, False, False),
+            (False, True, False, False, False), (False, False, True, False, False),
+            (False, False, False, True, False),
+        ):
+            reader = MaterialReader(db, ChatScope(
+                env.settings.actor_id, datetime.now(UTC), "other" if other else env.subject_id,
+                "test", sealed, group, purge_open=purge, window_visibility="group_scope" if group else "subject_private",
+            ))
+            state = reader.living_state(env.settings.data_dir)
+            assert bool(state and state.explicit_mood and await reader.is_owner_chat()) == allowed

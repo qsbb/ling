@@ -60,7 +60,7 @@ async def test_post_turn_metabolism_updates_state_and_opens_then_resolves_loop(t
 
     state = LivingStateStore(tmp_path / LIVING_STATE_FILENAME).get("actor_ling")
     assert state is not None
-    assert state.valence > 0.2
+    assert state.valence == pytest.approx(0.2)
     assert 0.0 <= state.social_battery <= 1.0
 
     loops = OpenLoopStore(tmp_path / OPEN_LOOPS_FILENAME).list_loops(now=now)
@@ -108,7 +108,7 @@ async def test_post_turn_metabolism_updates_state_and_opens_then_resolves_loop(t
     state_night = LivingStateStore(tmp_path / LIVING_STATE_FILENAME).get("actor_ling")
     assert state_night is not None
     assert state_night.social_battery < state.social_battery
-    assert state_night.valence < state.valence
+    assert state_night.valence == pytest.approx(state.valence)
 
     loops_after = OpenLoopStore(tmp_path / OPEN_LOOPS_FILENAME).list_loops(now=later)
     assert len(loops_after) == 1

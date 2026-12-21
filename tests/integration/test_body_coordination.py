@@ -333,7 +333,7 @@ async def test_wait_interrupt_and_decide_again(logged_in, monkeypatch):
     payload = await bedtime(env)
     async with session_scope() as db:
         plan = await current_ticket_availability(db, env.settings.actor_id)
-        assert plan.asleep and not plan.ordinary.asleep
+        assert not plan.asleep and not plan.ordinary.asleep
     sleep = dict(action="body", kind="sleep", movement="闭眼", minutes=45)
     sim = Model(sleep, DONE, dict(action="wait", minutes=5), sleep, DONE)
     monkeypatch.setattr(worker, "_MEMORY_ROUTER", sim)

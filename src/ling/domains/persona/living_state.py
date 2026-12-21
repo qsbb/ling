@@ -262,6 +262,8 @@ def apply_subject_mood_inertia(
         BASE_AROUSAL + (prev_arousal - BASE_AROUSAL) * decay + _STIMULUS_WEIGHT * _finite(delta_arousal),
     )
     explicit_label = (mood_label or "").strip()[:20]
+    if not explicit_label and isinstance(prev, dict) and prev.get("mood_source") == "self_assessment":
+        explicit_label = str(prev.get("mood_label") or "")[:20]
     resolved_label = explicit_label or _derive_subject_mood_label(next_valence, next_arousal)
     now_iso = _timestamp()
 

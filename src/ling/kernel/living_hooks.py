@@ -153,14 +153,6 @@ def _update_mentioned_memories(
 # 兼容别名：设计文档中的 plan_auto_heal 对应 self_healing.detect_conflict_resolution。
 plan_auto_heal = detect_conflict_resolution
 
-_POSITIVE_CUES = re.compile(
-    r"开心|高兴|谢谢|感谢|太好了|太棒了|夸|真棒|厉害|喜欢你|爱你|哈哈|嘿嘿|嘻嘻|好耶|加油|顺利|真好"
-)
-_PLAYFUL_TEASE_CUES = re.compile(r"(?:好)?讨厌\s*[~～啦呀嘛]|讨厌死[啦了]?\s*[~～]")
-_NEGATIVE_CUES = re.compile(
-    r"难过|压力|好烦|烦死|崩了|崩溃|生气|讨厌|委屈|焦虑|累死|失落|糟糕|倒霉|想哭|郁闷|气死"
-)
-
 
 @dataclass
 class PostTurnMetabolismResult:
@@ -173,23 +165,6 @@ class PostTurnMetabolismResult:
     symbols_bumped: int = 0
     errors: list[str] = field(default_factory=list)
     self_canon_added: int = 0
-
-
-def _estimate_emotional_stimulus(user_text: str, reply_text: str) -> tuple[float, float]:
-    """轻量规则估算本轮对话的情感刺激 `(delta_valence, delta_arousal)`。"""
-    combined = f"{user_text or ''}\n{reply_text or ''}"
-    # 先剥离撒娇式“讨厌~ / 讨厌啦”，避免被负面词正则误伤
-    tease_hits = len(_PLAYFUL_TEASE_CUES.findall(combined))
-    cleaned = _PLAYFUL_TEASE_CUES.sub(" ", combined) if tease_hits else combined
-    pos_hits = len(_POSITIVE_CUES.findall(cleaned)) + tease_hits
-    neg_hits = len(_NEGATIVE_CUES.findall(cleaned))
-    if pos_hits > neg_hits:
-        return 0.45, 0.25
-    if neg_hits > pos_hits:
-        return -0.45, 0.20
-    if pos_hits > 0:
-        return 0.0, 0.15
-    return 0.05, 0.05
 
 
 def _derive_mood_label(valence: float, arousal: float, social_battery: float) -> str:
@@ -394,14 +369,15 @@ async def run_post_turn_metabolism(
             mood_label_override = self_assessment.mood_label
             affect_global = self_assessment.affect_global
         else:
-            delta_valence, delta_arousal = _estimate_emotional_stimulus(user_text, reply_text)
+            # 对方的自述不能用作角色的自评。无自评时只按时间衰减。
+            delta_valence = delta_arousal = 0.0
             mood_label_override = None
-            # 群聊兜底只更新该说话人的情绪层，绝不让群聊噪音拖垮全局或污染他人私聊情绪
             affect_global = not is_group
 
+        # 群里未明确自评的对话也不写入这个人的私下情绪层。
         next_state = apply_subject_mood_inertia(
             base_state,
-            subject_id=subject_id,
+            subject_id="" if is_group and self_assessment is None else subject_id,
             delta_valence=delta_valence,
             delta_arousal=delta_arousal,
             elapsed_hours=elapsed_hours,
@@ -417,10 +393,13 @@ async def run_post_turn_metabolism(
             local_hour=hour,
             current_activity=current_activity,
         )
+        update_mood = affect_global and (
+            bool(mood_label_override) or base_state.mood_source not in {"owner", "self_assessment"}
+        )
         global_label = (
             (mood_label_override or _derive_mood_label(next_state.valence, next_state.arousal, battery))
-            if affect_global
-            else next_state.mood_label
+            if update_mood
+            else base_state.mood_label
         )
         next_state = replace(
             next_state,
@@ -429,7 +408,7 @@ async def run_post_turn_metabolism(
             mood_label=global_label,
             mood_source=(
                 ("self_assessment" if mood_label_override else "estimated")
-                if affect_global else base_state.mood_source
+                if update_mood else base_state.mood_source
             ),
             updated_at=current.isoformat(),
         )

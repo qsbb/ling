@@ -83,6 +83,7 @@ class PresenceReading:
 class StateReading:
     text: str = field(repr=False)
     revision: str = field(repr=False)
+    explicit_mood: str = field(default="", repr=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -146,7 +147,12 @@ class MaterialReader:
             return None
         if isinstance(q, ChatScope):
             hint = render_living_state_hint(state, now=q.now)
-            return StateReading(hint, state.updated_at) if hint else None
+            mood = ""
+            if (not q.is_group and q.window_visibility in {"subject_private", "window_private"}
+                    and state.mood_source in {"owner", "self_assessment"} and state.mood_label.strip()):
+                source = "所有者设置" if state.mood_source == "owner" else "角色自评"
+                mood = f"心情（{source}）为{state.mood_label.strip()[:40]}"
+            return StateReading(hint, state.updated_at, mood) if hint or mood else None
         # This revision is part of existing agenda bindings. An equal value
         # with a changed attribution is a different observation.
         revision = (
@@ -172,6 +178,13 @@ class MaterialReader:
             now=q.now,
         )
 
+    async def is_owner_chat(self) -> bool:
+        q = self.request
+        return (isinstance(q, ChatScope) and not (q.sealed or q.is_group or q.purge_open)
+                and await self.db.scalar(select(User.id).where(
+                    User.subject_id == q.subject_id, User.role == "owner", User.disabled.is_(False),
+                ).limit(1)) is not None)
+
     async def timeline(self, keys: frozenset[str] | None = None) -> TimelineReading:
         q = self.request
         if isinstance(q, WorkScope):
@@ -181,18 +194,7 @@ class MaterialReader:
             if q.sealed or q.is_group or q.purge_open or keys is not None:
                 return TimelineReading()
             since = q.now - timedelta(days=1)
-            private = (
-                await self.db.scalar(
-                    select(User.id)
-                    .where(
-                        User.subject_id == q.subject_id,
-                        User.role == "owner",
-                        User.disabled.is_(False),
-                    )
-                    .limit(1)
-                )
-                is not None
-            )
+            private = await self.is_owner_chat()
             limit = None
         else:
             if q.mode == "work":

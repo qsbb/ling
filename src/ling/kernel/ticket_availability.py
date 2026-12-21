@@ -27,14 +27,9 @@ async def current_ticket_availability(
         view = await presence.snapshot(now=now)
         scene = await presence.scene(now=now)
         if (scene.state == "rest" and not scene.activity_id) or scene.expired:
-            # Preserve the scheduled quiet interval, without claiming actual sleep.
+            # 日程只说明计划；实际入睡以已生效的身体活动为准。独立免打扰规则照常生效。
             plan = await boundary_view(session, actor_id=actor_id, now=now)
-            if plan.sleep:
-                neutral = read_availability(
-                    presence_availability=view.availability, scene_state=None,
-                )
-                return Availability("asleep", ordinary_kind=neutral.kind)
-            if plan.has_plan and scene.state == "rest" and not scene.activity_id:
+            if plan.sleep or (plan.has_plan and scene.state == "rest" and not scene.activity_id):
                 return read_availability(presence_availability=view.availability, scene_state=None)
     except Exception as exc:  # noqa: BLE001 - no observed state; do not invent a delay
         logger.info("有空度读取失败，按有空处理: %s", type(exc).__name__)

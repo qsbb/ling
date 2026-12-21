@@ -842,7 +842,7 @@ class ContextCompiler:
             return "stranger"
 
     async def _living_soul_context(
-        self, snapshot: AudienceSnapshot, *, materials: MaterialReader, is_group: bool,
+        self, snapshot: AudienceSnapshot, *, is_group: bool,
         purge_open: bool, current_turn_id: str | None = None,
     ) -> list[ContextContribution]:
         if purge_open or not snapshot.allows_long_term_memory():
@@ -976,15 +976,6 @@ class ContextCompiler:
                 visibility=Visibility.public if is_group else Visibility.subject_private,
                 token_budget=1200,
             ))
-
-        try:
-            if reading := materials.living_state(data_dir):
-                contributions.append(ContextContribution(
-                    lane="self_state", text=reading.text, origin=Origin.simulated, visibility=Visibility.actor_private,
-                    token_budget=160,
-                ))
-        except Exception as exc:  # noqa: BLE001 - 本地存储失败不阻断对话
-            logger.debug("角色状态上下文不可用 type=%s", type(exc).__name__)
 
         try:
             from ling.domains.persona.self_canon import (
@@ -2683,36 +2674,46 @@ class ContextCompiler:
         living_contributions: list[ContextContribution] = []
         try:
             living_contributions = await self._living_soul_context(
-                snapshot, materials=materials, is_group=is_group, purge_open=purge_in_progress,
+                snapshot, is_group=is_group, purge_open=purge_in_progress,
                 current_turn_id=current_turn_id,
             )
         except Exception as exc:  # noqa: BLE001 - 可选上下文的装配失败不阻断对话
             logger.debug("活人演化上下文不可用 type=%s", type(exc).__name__)
-        living_state_available = any(
-            c.lane == "self_state" and c.visibility == Visibility.actor_private and c.text.strip()
-            for c in living_contributions
-        )
-        if not living_state_available and snapshot.mode.value != "sealed":
+        explicit_mood = ""
+        try:
+            data_dir = self._data_dir if self._data_dir is not None else get_settings().data_dir
+            reading = materials.living_state(data_dir)
+            if reading and reading.text:
+                living_contributions.append(ContextContribution(
+                    lane="self_state", text=reading.text, origin=Origin.simulated, visibility=Visibility.actor_private,
+                    token_budget=160,
+                ))
+            if reading and reading.explicit_mood and await materials.is_owner_chat():
+                explicit_mood = reading.explicit_mood
+        except Exception as exc:  # noqa: BLE001 - 状态文件不可用时仍可读取独立的情绪记录
+            logger.debug("角色状态上下文不可用 type=%s", type(exc).__name__)
+        if not purge_in_progress and snapshot.mode.value != "sealed":
+            tones = [explicit_mood] if explicit_mood else []
             try:
                 from ling.domains.affect.service import AffectService
 
                 affect = AffectService(self._session, actor_id=self._actor_id)
-                global_tone = (await affect.current()).tone_hint()
+                if not tones and (global_tone := (await affect.current()).tone_hint()):
+                    tones.append(f"整体{global_tone}")
                 window_view = await affect.for_window(window_id)
-                tones = [f"整体{global_tone}"] if global_tone else []
                 if (
                     window_view is not None and window_view.intensity >= 0.15
                     and (window_tone := window_view.tone_hint())
                 ):
-                    tones.append(window_tone)
-                if tones:
-                    contributions.insert(affect_index, ContextContribution(
-                        lane="self_state", text="你现在的状态：" + "；".join(tones) + "。",
-                        origin=Origin.simulated, visibility=Visibility.actor_private,
-                        token_budget=DEFAULT_BUDGETS["self_state"],
-                    ))
-            except Exception:  # noqa: BLE001 - 情绪读不到不应阻断对话
+                    tones.append(f"在本次会话中{window_tone}")
+            except Exception:  # noqa: BLE001 - 保留已有的明确状态
                 pass
+            if tones:
+                contributions.insert(affect_index, ContextContribution(
+                    lane="self_state", text="你现在的状态：" + "；".join(tones) + "。",
+                    origin=Origin.simulated, visibility=Visibility.actor_private,
+                    token_budget=DEFAULT_BUDGETS["self_state"],
+                ))
         contributions.extend(living_contributions)
         draft_selection = None
         draft_contribution = None

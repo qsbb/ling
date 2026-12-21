@@ -36,9 +36,9 @@ class AffectView:
         mapping = {
             "calm": "语气平稳",
             "warm": "语气偏暖",
-            "tired": "有点疲倦，回复更短",
-            "curious": "好奇，愿意多问一句",
-            "uneasy": "有点不安，措辞更谨慎",
+            "tired": "有点疲倦",
+            "curious": "好奇",
+            "uneasy": "有点不安",
             "content": "心情不错",
         }
         return mapping.get(self.emotion, "")

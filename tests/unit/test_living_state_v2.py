@@ -153,7 +153,7 @@ async def test_post_turn_metabolism_self_assessment_teasing_and_group_isolation(
     assert res_tease.state_updated is True
     state1 = LivingStateStore(tmp_path / LIVING_STATE_FILENAME).get("actor_ling")
     assert state1 is not None
-    assert float(state1.subject_moods["sub_priv"]["valence"]) > 0.2
+    assert float(state1.subject_moods["sub_priv"]["valence"]) == pytest.approx(0.2)
     priv_before_group = dict(state1.subject_moods["sub_priv"])
     global_before_group = (state1.valence, state1.arousal, state1.mood_label)
 
@@ -175,7 +175,7 @@ async def test_post_turn_metabolism_self_assessment_teasing_and_group_isolation(
     assert state2 is not None
     assert (state2.valence, state2.arousal, state2.mood_label) == global_before_group
     assert state2.subject_moods["sub_priv"] == priv_before_group
-    assert float(state2.subject_moods["sub_noisy"]["valence"]) < 0.2
+    assert "sub_noisy" not in state2.subject_moods
 
     # 3. 显式传入与关键词相反的 SelfMoodAssessment → 必须跟随自评而非正则
     assessment = SelfMoodAssessment(
@@ -269,3 +269,16 @@ def test_bidirectional_derive_stance_and_strata_temperature(tmp_path: Path) -> N
     assert t2.repair_score == pytest.approx(1.5)
     assert t2.net_friction == pytest.approx(0.5)
     assert StrataStore(strata_path).get_temperature("sub_x").net_friction == pytest.approx(0.5)
+
+
+@pytest.mark.parametrize("words", ["我很开心", "我不开心", "我很难过", "是的"])
+async def test_user_emotion_is_not_a_self_assessment(tmp_path, words):
+    result = await run_post_turn_metabolism(
+        session=None, data_dir=tmp_path, actor_id="a", subject_id="s", user_text=words,
+        reply_text="听到了", is_group=False, purge_open=False,
+    )
+    assert result.state_updated
+    state = LivingStateStore(tmp_path / LIVING_STATE_FILENAME).get("a")
+    assert state.valence == pytest.approx(0.2)
+    assert state.arousal == pytest.approx(0.3)
+    assert state.subject_moods["s"]["valence"] == pytest.approx(0.2)
