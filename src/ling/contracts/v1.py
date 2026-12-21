@@ -28,7 +28,7 @@ from pydantic import (
     field_validator,
 )
 
-from ling.group_limits import GroupLimit
+from ling.infra.group_limits import GroupLimit
 
 SCHEMA_VERSION: Literal["v1"] = "v1"
 

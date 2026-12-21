@@ -11,7 +11,14 @@ from dataclasses import dataclass, field
 from enum import StrEnum
 
 from ling.domains.personal_facts import reported_speech
-from ling.group_limits import MAX_MINUTES, RECENT_MINUTES, GroupLimit, exhausted, maximum, period
+from ling.infra.group_limits import (
+    MAX_MINUTES,
+    RECENT_MINUTES,
+    GroupLimit,
+    exhausted,
+    maximum,
+    period,
+)
 
 
 class GroupAddress(StrEnum):

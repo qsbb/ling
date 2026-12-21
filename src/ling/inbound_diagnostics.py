@@ -13,9 +13,9 @@ from sqlalchemy import delete, func, or_, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ling.contracts.inbound import MAX_PARTS, InboundStatus
-from ling.group_limits import valid_limit
 from ling.infra.asr_jobs import AsrJob
 from ling.infra.db import independent_session_scope
+from ling.infra.group_limits import valid_limit
 from ling.infra.models import (
     AttentionTicketRow,
     DeferredReply,

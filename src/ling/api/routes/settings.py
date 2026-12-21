@@ -27,7 +27,7 @@ from ling.contracts.v1 import (
     ConnectorView,
     ErrorCode,
 )
-from ling.group_limits import GroupLimit
+from ling.infra.group_limits import GroupLimit
 from ling.infra.models import DEFAULT_INSTANCE_ID, utcnow
 from ling.ports.config import (
     MAX_INJECTED_MEMORIES,

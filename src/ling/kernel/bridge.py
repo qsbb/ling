@@ -54,7 +54,6 @@ from ling.domains.conversation.service import (
 )
 from ling.domains.identity.service import IdentityService
 from ling.domains.media.service import MediaEvidenceError, MediaEvidenceService
-from ling.group_limits import GroupLimit, period
 from ling.inbound_diagnostics import GENERATION_FAILURES
 from ling.infra.group_budget import reserve_turn, settle_turn
 from ling.infra.group_claims import (
@@ -63,6 +62,7 @@ from ling.infra.group_claims import (
     eligible_for_group_poll,
     pending_direct_source,
 )
+from ling.infra.group_limits import GroupLimit, period
 from ling.infra.models import IdempotencyKey, Message, Operation, Turn, Window
 from ling.infra.platform_messages import media_event_key
 from ling.infra.security import new_id

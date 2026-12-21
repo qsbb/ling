@@ -9,7 +9,7 @@ from dataclasses import dataclass, field, replace
 from enum import StrEnum
 from typing import Literal, Protocol, runtime_checkable
 
-from ling.group_limits import GroupLimit
+from ling.infra.group_limits import GroupLimit
 from ling.ports.model import (
     SLOT_LABELS,
     TEXT_ROLE_SPECS,

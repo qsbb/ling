@@ -19,8 +19,8 @@ from ling.domains.attention.service import (
     FOCUS_INTERVAL_SECONDS,
     FOCUS_TTL_MINUTES,
 )
-from ling.group_limits import GroupLimit, period
 from ling.infra.group_budget import participation_counts
+from ling.infra.group_limits import GroupLimit, period
 from ling.infra.models import (
     AttentionCursorRow,
     DeliveryReceiptRow,

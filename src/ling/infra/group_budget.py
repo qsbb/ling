@@ -8,7 +8,7 @@ from datetime import timedelta
 from sqlalchemy import delete, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from ling.group_limits import MAX_MINUTES, RECENT_MINUTES, GroupLimit, exhausted, period
+from ling.infra.group_limits import MAX_MINUTES, RECENT_MINUTES, GroupLimit, exhausted, period
 from ling.infra.models import (
     DeliveryReceiptRow,
     IdempotencyKey,

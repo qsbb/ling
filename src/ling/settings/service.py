@@ -19,7 +19,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from ling.api.errors import LingError
 from ling.contracts.v1 import ErrorCode, ModelRole
-from ling.group_limits import GroupLimit, valid_limit
+from ling.infra.group_limits import GroupLimit, valid_limit
 from ling.infra.models import ConfigRevision, ProviderCredential, utcnow
 from ling.infra.security import SecretBox, new_id
 from ling.models.registry import bootstrap_config

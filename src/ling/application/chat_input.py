@@ -20,8 +20,8 @@ from ling.contracts.v1 import ErrorCode, Origin, TurnState
 from ling.domains.conversation.service import ConversationService, ReplyReference
 from ling.domains.memory.forget_source import FORGET_CLARIFICATION, parse_forget_request
 from ling.domains.speech.transcription import TranscriptionError, require_authorized
-from ling.group_limits import GroupLimit, period
 from ling.infra.asr_jobs import AsrJob
+from ling.infra.group_limits import GroupLimit, period
 from ling.infra.models import ActorEvent, Message, Turn, User, Window
 from ling.kernel.autonomy import ModelStatus, TurnChoice
 from ling.kernel.decision import GroupBudgetRegistry, TurnDecision

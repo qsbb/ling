@@ -9,7 +9,7 @@ from __future__ import annotations
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Literal, TypeVar
 
-from ling.group_limits import GroupLimit, valid_limit
+from ling.infra.group_limits import GroupLimit, valid_limit
 
 if TYPE_CHECKING:
     from collections.abc import Mapping

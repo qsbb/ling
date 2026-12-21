@@ -58,8 +58,8 @@ from ling.domains.conversation.service import (
     visible_to_model,
 )
 from ling.domains.group_audience import speech_binding as speech_binding
-from ling.group_limits import RECENT_MINUTES, period
 from ling.infra.group_claims import eligible_for_group_poll
+from ling.infra.group_limits import RECENT_MINUTES, period
 from ling.infra.models import AttentionCursorRow, Message, Window, utcnow
 from ling.ports.channel import GroupJargonAudience
 

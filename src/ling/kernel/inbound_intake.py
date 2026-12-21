@@ -33,8 +33,8 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, cast
 
-from ling.group_limits import GroupLimit, exhausted, period
 from ling.infra.db import session_scope
+from ling.infra.group_limits import GroupLimit, exhausted, period
 from ling.infra.models import utcnow
 from ling.kernel.inbound_aggregator import (
     InboundTurnItem,

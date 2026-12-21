@@ -23,7 +23,7 @@ from ling.domains.attention.focused import (
 )
 from ling.domains.attention.service import FocusedChooser, focused_messages
 from ling.domains.conversation.service import ConversationService, MessageView, visible_to_model
-from ling.group_limits import exhausted, period
+from ling.infra.group_limits import exhausted, period
 from ling.infra.models import Message, Window, utcnow
 from ling.kernel.calendar_lineage import CalendarLineage
 from ling.kernel.visibility import is_group_visibility
