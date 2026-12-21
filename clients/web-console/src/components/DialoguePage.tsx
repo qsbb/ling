@@ -115,7 +115,7 @@ const GROUP_FIELDS: PolicyField[] = [
   {
     key: 'group_turn_budget',
     label: '普通接话上限',
-    hint: '每群单独计数，一轮可分多条发送。点名可超出上限。',
+    hint: '每群单独计数，一轮可分多条发送。被点名时可超出上限，回了仍计入之后的轮数。',
     kind: 'limit',
   },
 ];

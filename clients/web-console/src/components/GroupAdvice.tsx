@@ -40,7 +40,7 @@ export function GroupAdvice({ sessionId }: { sessionId: string }) {
           onChange={e => { edit(e.target.value); setSaved(false); }}
           placeholder="例如，大家经常把过程图分几次发完。" />
       </label>
-      <p className="panel__note">仅在这个账号打开本群后参考。请只写适合本群知道的内容，留空可清除。</p>
+      <p className="panel__note">只在这个账号的本群使用。请写适合群里知道的内容。清空后，已有的旧版活跃度建议会重新生效。</p>
       <button type="button" className="ghost-button" disabled={busy || record.text === draft.trim()}
         onClick={() => void save()}>保存背景</button>
       {saved && <span role="status">{record.text ? '已保存' : '已清除'}</span>}
