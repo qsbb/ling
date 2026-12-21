@@ -136,6 +136,27 @@ async def test_group_retry_exposes_confirmed_text_only_and_counts_once(logged_in
         assert (await db.scalars(select(Message).where(Message.role == "user"))).one().turn_id == first["turn_id"]
 
 
+@pytest.mark.parametrize("failure", [1, 2])
+async def test_group_retry_after_a_correction_distinguishes_zero_and_partial_delivery(logged_in, monkeypatch, failure):
+    fake = await _setup(logged_in, required=True, debug=False, fake=_FakeOneBot(fail_sends={failure}))
+    stub = _TextRouter(logged_in.app.state.router, "周五见。\n\n我带伞。")
+    monkeypatch.setattr(logged_in.app.state, "router", stub)
+    monkeypatch.setattr(chunking, "PART_DELAY_SECONDS", 0.0)
+    payload = _group("[CQ:at,qq=10001]周五见？")
+    first = await _post(logged_in, payload)
+    assert first["parts_sent"] == failure - 1
+    assert (await _post(logged_in, _group("改周六了。", mid=702)))["decision"] == "deferred_attention"
+    before = list(fake.texts())
+    retried = await _post(logged_in, payload)
+    assert stub.generation_calls == 1
+    assert fake.texts()[len(before):] == ([] if failure == 1 else ["我带伞。"])
+    assert bool(retried.get("delivered")) is (failure == 2)
+    async with session_scope() as db:
+        row = (await db.scalars(select(Message).where(Message.role == "actor"))).one()
+        assert not row.pending_group_delivery
+        assert not (await participation_counts(db, row.window_id)).pending
+
+
 @pytest.mark.parametrize("change", ["none", "budget", "persona"])
 async def test_group_restart_after_reservation_before_first_send(logged_in, monkeypatch, change):
     from ling.kernel.bridge import InboundBridge

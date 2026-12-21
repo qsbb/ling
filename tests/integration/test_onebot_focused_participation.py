@@ -25,12 +25,14 @@ from tests.integration.test_onebot_loop import (
 
 
 @pytest.mark.usefixtures("enabled_group_replies")
-@pytest.mark.parametrize(("mode", "choice", "sent_action"), [
-    ("shadow", '{"action":"speak","focus":1}', None),
-    ("on", '{"action":"speak","focus":1}', "send_group_msg"),
-    ("on", '{"action":"react","focus":1}', "set_msg_emoji_like"),
+@pytest.mark.parametrize(("mode", "choice", "sent_action", "late"), [
+    ("shadow", '{"action":"speak","focus":1}', None, False),
+    ("on", '{"action":"speak","focus":1}', "send_group_msg", False),
+    ("on", '{"action":"react","focus":1}', "set_msg_emoji_like", False),
+    ("on", '{"action":"react","focus":1}', None, True),
+    ("on", '{"action":"speak","focus":1}', None, True),
 ])
-async def test_focused_participation_real_entrypoint(logged_in, monkeypatch, mode, choice, sent_action):
+async def test_focused_participation_real_entrypoint(logged_in, monkeypatch, mode, choice, sent_action, late):
     fake = FakeOneBot()
     connector = _install(logged_in, fake)
     await _bind(logged_in)
@@ -86,12 +88,29 @@ async def test_focused_participation_real_entrypoint(logged_in, monkeypatch, mod
         first_subject = input_rows[0].sender_subject_id
         assert first_subject and first_subject != input_rows[1].sender_subject_id
 
+    if late:
+        from ling.capabilities.delivery import DeliveryService
+
+        original = DeliveryService.deliver
+        async def change_before_send(self, *args, **kwargs):
+            update = (await _post(logged_in, body(804, "看错了，那家还在。"))).json()
+            assert update["decision"] == "deferred_attention"
+            return await original(self, *args, **kwargs)
+
+        monkeypatch.setattr(DeliveryService, "deliver", change_before_send)
+
     await worker.handle_attention_tick({})
-    await worker.handle_attention_tick({})
+    if not late:
+        await worker.handle_attention_tick({})
     actual = [entry for entry in fake.sent[before:] if entry["action"] != "get_group_member_info"]
     assert [entry["action"] for entry in actual] == ([sent_action] if sent_action else [])
     assert len([prompt for profile, prompt in profiles if profile == "dialogue.group"]) == 1
     async with session_scope() as session:
+        if late:
+            assert await session.scalar(select(Message.attention_state).where(
+                Message.text == "看错了，那家还在。",
+            )) == "unseen"
+            return
         first_row = await session.get(Message, input_rows[0].id)
         assert first_row.handled_as == {
             None: "pending", "send_group_msg": "replied", "set_msg_emoji_like": "reacted",

@@ -2037,16 +2037,7 @@ class InboundBridge:
             receipt, delivery, channel=None if control_reply else window.channel, timing=receipts,
         )
         if stale_group_input:
-            stale_reply = await self._actor_reply(receipt)
-            if stale_reply and not stale_reply.delivery_confirmed_at:
-                stale_reply.pending_group_delivery = None
-            reason = "首发前群聊内容已变化，已放下旧稿"
-            await conversation.correct_handled_for_turn(turn.id, outcome="ignored", reason=reason)
-            return BridgeResult(
-                accepted=True, subject_id=subject_id, window_id=window.id, turn_id=turn.id,
-                decision="silence", handled_as="ignored", reason=reason,
-                processing_status="ignored", processing_reason="group_input_changed", processing_hard_rule=True,
-            )
+            return await self._abandon_group_reply(turn, subject_id, receipt)
         if ticket and ticket.followup_id:
             return self._interrupted_reply(turn, subject_id, delivery)
         if delivery.group_muted:
@@ -2662,6 +2653,21 @@ class InboundBridge:
         except Exception as exc:  # noqa: BLE001 - 遥测失败不能改变投递结果
             logger.debug("投递遥测写入失败 turn=%s type=%s", receipt.turn_id, type(exc).__name__)
 
+    async def _abandon_group_reply(
+        self, turn: Turn, subject_id: str, receipt: ReplyReceiptTarget,
+    ) -> BridgeResult:
+        conversation = ConversationService(self._session, actor_id=self._actor_id, persona_id=self._persona_id)
+        stale_reply = await self._actor_reply(receipt)
+        if stale_reply and not stale_reply.delivery_confirmed_at:
+            stale_reply.pending_group_delivery = None
+        reason = "首发前群聊内容已变化，已放下旧稿"
+        await conversation.correct_handled_for_turn(turn.id, outcome="ignored", reason=reason)
+        return BridgeResult(
+            accepted=True, subject_id=subject_id, window_id=receipt.window_id, turn_id=turn.id,
+            decision="silence", handled_as="ignored", reason=reason,
+            processing_status="ignored", processing_reason="group_input_changed", processing_hard_rule=True,
+        )
+
     async def _resume_delivery(
         self,
         *,
@@ -2687,10 +2693,36 @@ class InboundBridge:
             )
             if blocked:
                 return blocked
+        stale_group_input = False
+
+        async def check_first_emission() -> bool:
+            nonlocal stale_group_input
+            from ling.capabilities.delivery import PART_SCOPE
+
+            # A confirmed part fixes the original plan even if the process died
+            # before updating the transcript. Unknown results wait for settlement.
+            acknowledged = await self._session.scalar(
+                select(Operation.id).join(IdempotencyKey, IdempotencyKey.result_ref == Operation.id).where(
+                    IdempotencyKey.scope == PART_SCOPE, IdempotencyKey.key == f"plan_{turn.id}:1",
+                    Operation.state == "succeeded", Operation.actor_id == self._actor_id,
+                )
+            )
+            if acknowledged:
+                return True
+            originals = tuple(await self._session.scalars(select(Message.id).where(
+                Message.window_id == window.id, Message.turn_id == turn.id, Message.role == "user",
+                Message.retracted_at.is_(None), Message.recalled_at.is_(None), Message.memory_hidden_at.is_(None),
+            )))
+            stale_group_input = not originals or not await inputs_current(
+                self._session, window.id, through=0, admitted=originals, browse=None,
+            )
+            return not stale_group_input
+
         delivery = await self._deliver(
             envelope=envelope,
             text=text,
             subject_id=subject_id,
+            **cast(Any, {"first_group_check": check_first_emission} if is_group else {}),
             expression={"sticker": sticker} if sticker else {},
             turn_id=turn.id, receipt=receipt,
             group_max_parts=window.group_reply_max_parts,
@@ -2699,6 +2731,8 @@ class InboundBridge:
             await self._settle_group_delivery(window, turn, delivery, receipt=receipt, text=text)
         elif not is_group and text:
             await self._retain_private_delivery(receipt, delivery, text)
+        if stale_group_input:
+            return await self._abandon_group_reply(turn, subject_id, receipt)
         if self._ticket and self._ticket.followup_id:
             return self._interrupted_reply(turn, subject_id, delivery)
         if delivery.group_muted:

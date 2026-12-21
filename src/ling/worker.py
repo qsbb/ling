@@ -3447,7 +3447,19 @@ async def _deliver_focused_reaction(
         return None, "participation_already_claimed"
     if await _focused_reply_source(session, config, window, result) != platform_id:
         return None, "focus_no_longer_available"
-    outcome = await DeliveryService(session).deliver(
+
+    stale = False
+
+    async def current_batch() -> bool:
+        nonlocal stale
+        from ling.kernel.group_arrivals import inputs_current
+
+        stale = not await inputs_current(
+            session, window.id, through=0, admitted=result.read_message_ids or (result.target_message_id,), browse=None,
+        )
+        return not stale and await _focused_reply_source(session, config, window, result) == platform_id
+
+    outcome = await DeliveryService(session, before_send=current_batch).deliver(
         connector=connector,
         message=OutboundMessage(
             operation_id=new_id("op"), window_ref=window.platform_reference,
@@ -3456,6 +3468,8 @@ async def _deliver_focused_reaction(
         actor_id=window.actor_id, subject_id=result.speaker_subject_id,
         plan_id=f"focus_{result.target_message_id}", part_ordinal=1,
     )
+    if stale:
+        return None, "group_input_changed"
     if evidence is not None:
         evidence.receipt_progress(int(outcome.delivered), 1, uncertain=outcome.state.value == "uncertain")
     return outcome.delivered, "" if outcome.delivered else outcome.state.value
