@@ -178,6 +178,7 @@ async def test_only_played_viewers_belong_to_room_memory(logged_in, monkeypatch,
     wav = buffer.getvalue()
     spec = AudioSpec("audio/wav", "wav", "pcm_s16le", 16000, 1)
     prompts = []
+    rules = []
     spoken = []
 
     class Provider:
@@ -197,6 +198,7 @@ async def test_only_played_viewers_belong_to_room_memory(logged_in, monkeypatch,
     class Router:
         async def stream(self, _effective, *, profile, messages):
             assert profile == "dialogue.fast"
+            rules.append(messages[0].content)
             prompts.append(messages[-1].content)
             text = "谢谢你问起今天的配乐。"
             visible = json.loads(prompts[-1]).get("可看的弹幕", [])
@@ -274,6 +276,8 @@ async def test_only_played_viewers_belong_to_room_memory(logged_in, monkeypatch,
         ))
         speech_id = await reply(run_id, comment(run_id))
         public_prompt = json.loads(prompts[-1])
+        assert "reply_to" in rules[-1] and "序号 1 的观众" in rules[-1]
+        assert "只输出实际说的话" not in rules[-1] and rules[-1].count("跳过") == 1
         assert "期待管弦乐主题 ×3" in public_prompt["近期公开弹幕摘要"]
         assert "digest-viewer" not in prompts[-1]
         remember = f"{RUNS}/{run_id}/viewers"
@@ -290,6 +294,8 @@ async def test_only_played_viewers_belong_to_room_memory(logged_in, monkeypatch,
             "id": "first-id", "name": "改名后的观众",
         }))
         assert "改名后的观众" in prompts[-1]
+        assert "开口时直接输出说的话" in rules[-1] and "reply_to" not in rules[-1]
+        assert rules[-1].count("跳过") == 1
         assert "近期公开弹幕摘要" not in json.loads(prompts[-1])
         assert "常问电影配乐" in prompts[-1]
         assert "喜欢分享电影配乐，语言简练" in prompts[-1]
