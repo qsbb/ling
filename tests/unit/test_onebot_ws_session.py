@@ -312,3 +312,43 @@ async def test_explicit_reply_account_must_match_the_login(self_id):
             assert server.transport.status()["reason"] == "account_mismatch"
             assert not server.transport.status()["actions"]["last_confirmed_send_at"]
             assert not server.transport.ready
+
+
+
+async def test_reverse_group_intake_waits_for_registration_but_not_generation(monkeypatch):
+    from ling.kernel.group_arrivals import group_registered
+
+    entered, durable, finish, following = (asyncio.Event() for _ in range(4))
+    order = []
+
+    async def process(app, connector, payload, **kwargs):
+        index = payload["message_id"]
+        order.append(index)
+        if index == 1:
+            entered.set()
+            await durable.wait()
+            group_registered()
+            await finish.wait()
+        else:
+            following.set()
+        return {"accepted": True}
+
+    async def events():
+        for number in (1, 2):
+            yield json.dumps({**EVENT, "message_type": "group", "message_id": number})
+
+    monkeypatch.setattr("ling.kernel.inbound_intake.process_inbound_payload", process)
+    server = OneBotWsServer(host="127.0.0.1", port=0, app=object(), connector=_connector())
+    running = asyncio.create_task(server._ingest(object(), events(), None, None))
+    try:
+        await asyncio.wait_for(entered.wait(), 2)
+        await asyncio.sleep(0)
+        assert order == [1]
+        durable.set()
+        await asyncio.wait_for(following.wait(), 2)
+        assert order == [1, 2] and not running.done()
+    finally:
+        finish.set()
+        durable.set()
+        await asyncio.wait_for(running, 2)
+    assert server.clients == 0

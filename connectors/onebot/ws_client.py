@@ -10,6 +10,7 @@ import random
 
 from websockets.asyncio.client import connect
 
+from ling.kernel.group_arrivals import receive_in_order
 from ling.ports.channel import ChannelConnector
 
 from .ws_session import MAX_FRAME, WsTransport
@@ -128,8 +129,7 @@ class OneBotWsClient:
                         if events is not None:
                             delay = self._min
                             logger.info("OneBot 正向 WS 已连接")
-                            async for raw in events:
-                                await self.handle_raw(raw)
+                            await receive_in_order(events, self.handle_raw)
             except asyncio.CancelledError:
                 self.connected = False
                 logger.info("OneBot WS 客户端已停止")

@@ -43,6 +43,7 @@ from typing import Any
 
 from connectors.inbound_access import source_allowed
 
+from ling.kernel.group_arrivals import receive_in_order
 from ling.kernel.onebot_group_pilot import Pilot
 from ling.ports.channel import ChannelConnector
 
@@ -411,7 +412,8 @@ class OneBotWsServer:
                         self._active_pilot = pilot
                         await self._publish_connection(scope[1])
                         logger.info("OneBot 当前连接已核对接收账号")
-            async for raw in events:
+
+            async def dispatch(raw: str | bytes) -> None:
                 await self.handle_raw(
                     raw, recovery_transport_verified=(recovery_verified and recovery_epoch is not None
                         and self._generation_sockets.get(ws) is recovery_peer),
@@ -421,6 +423,8 @@ class OneBotWsServer:
                     _observation=(recovery_peer.observation
                                   if recovery_epoch is not None and recovery_peer else None),
                 )
+
+            await receive_in_order(events, dispatch)
         except asyncio.CancelledError:
             raise
         except Exception as exc:  # noqa: BLE001 - 单个连接出错不影响其它

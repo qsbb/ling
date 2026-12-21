@@ -78,6 +78,7 @@ from ling.kernel.autonomy import (
     shared_air_guard,
 )
 from ling.kernel.decision import DecisionContext, GroupAddress, classify_text
+from ling.kernel.group_arrivals import group_registered
 from ling.kernel.living_effects import flush_effects, queue_for_target, queue_incoming
 from ling.kernel.living_receipts import default_onebot_origin
 from ling.kernel.onebot_group_pilot import dispatch as pilot_dispatch
@@ -1381,6 +1382,7 @@ class InboundBridge:
                 await self._remember_platform_message_id(resume_message_id, envelope)
                 registered = True
             await self._session.commit()
+            group_registered()
 
         # 直入群聊先登记本条原件，再固定请求前的未读边界。原生 QQ 视窗在成功打开时自行记录。
         opened_through = 0 if group_browse else await conversation.latest_sequence(window.id)
@@ -1706,6 +1708,8 @@ class InboundBridge:
         if audio:
             await audio.checkpoint(user_row.message_id)
         await self._session.commit()
+        if is_group:
+            group_registered()
         if audio:
             await audio.before_effect()
 
