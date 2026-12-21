@@ -122,3 +122,33 @@ async def test_loop_enters_only_a_later_visible_request(logged_in, monkeypatch, 
     _, _, checked, _ = await chat("later", "聊点别的。")
     assert ("面试" in prompts[2], CANON in prompts[2]) == (change == "keep", change == "keep")
     assert set(checked[0].context_sources or ()) & refs == (refs if change == "keep" else set())
+
+@pytest.mark.parametrize("text,remember", [
+    ("我今晚要答辩。", True), ("我明天有考试。", True),
+    ("你明天有考试吗？", False), ("如果我明天有考试就好了。", False),
+    ("“我明天有考试”是剧本里的台词。", False), ("我明天有考试，取消了。", False),
+    ("我朋友明天要参加比赛。", False),
+])
+async def test_open_loop_uses_complete_statement(logged_in, monkeypatch, text, remember):
+    from ling.models.fake import FakeProvider
+    from ling.ports.model import ModelChunk
+
+    prompts = []
+
+    async def stream(self, request):
+        if request.profile.startswith("dialogue"):
+            prompts.append("\n".join(m.content for m in request.messages if m.role == "system"))
+        yield ModelChunk(delta="我在听。")
+        yield ModelChunk(done=True, finish_reason="stop")
+
+    monkeypatch.setattr(FakeProvider, "stream", stream)
+    for key, line in (("first", text), ("later", "看看新画册。")):
+        wid = await _window(logged_in)
+        events = await read_sse(await logged_in.client.post(
+            f"/v1/sessions/{wid}/turns", json={"client_turn_id": key, "text": line},
+        ))
+        assert events[-1][0] == "turn.completed"
+    store = OpenLoopStore(logged_in.settings.data_dir / OPEN_LOOPS_FILENAME)
+    assert len(prompts) == 2
+    assert bool(store.list_loops()) == remember
+    assert ("你心底记挂着的近况" in prompts[1]) == remember

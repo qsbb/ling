@@ -27,7 +27,7 @@ PreferenceKind = Literal["boundary", "expression"]
 
 _BOUNDARY = re.compile(
     r"^(?:请|以后|下次|麻烦)?(?:不(?:要|想)再(?:提(?!醒)及?|谈|说|聊)|"
-    r"别(?:再|跟我|主动)*(?:提(?!醒)及?|聊|谈|说)|停止提(?!醒)及?)\s*[：:\s]*([^。！!？?，,\n]{2,80})"
+    r"别(?:再|跟我|主动)*(?:提(?!醒)及?|聊|谈|说)|停止提(?!醒)及?)\s*[：:\s]*([^。.!！?？，,；;\n]{2,80})[。！!.]*"
 )
 _DONT_NUDGE = re.compile(
     r"^(?:(?:请|以后|下次|麻烦)?(?:不要(?:再|临时|一直)?|别(?:再|老|临时)?)"
@@ -46,10 +46,13 @@ def normalize_key(text: str) -> str:
 def boundary_from_message(text: str) -> str | None:
     if _DONT_NUDGE.fullmatch(text.strip()):
         return "催促"
-    match = _BOUNDARY.match(text.strip())
+    # Only a complete, unqualified request can change a persistent boundary.
+    match = _BOUNDARY.fullmatch(text.strip())
     if match is None:
         return None
     topic = match.group(1).strip(" 「」“”")
+    if topic.endswith(("吗", "呢", "么")) or re.search(r"除非|如果|否则|不过|只要|但是|仅限|的话就|才怪|开玩笑", topic):
+        return None
     return topic.removesuffix("的话题").removesuffix("这个话题").removesuffix("了").strip() or None
 
 

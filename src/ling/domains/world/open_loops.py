@@ -181,7 +181,7 @@ class OpenLoopStore:
             return count
 
 
-_EVENT = re.compile(r"面试|体检|考试|补考|期末考|感冒|发烧|上线|出差|约会|看医生|看病|复诊|手术")
+_EVENT = re.compile(r"面试|体检|考试|补考|期末考|感冒|发烧|上线|出差|约会|看医生|看病|复诊|手术|汇报|答辩|比赛|演出")
 _RELATIONS = r"朋友|同事|同学|室友|队友|家人|爸妈|妈妈|爸爸|孩子|老板|客户"
 _THIRD_PARTY = re.compile(
     rf"(?:我的?|别人家)(?:{_RELATIONS})|^(?:{_RELATIONS})|(?<!其)(?:他|她|你|别人)|听说|据说"
@@ -196,10 +196,14 @@ _CLOSED = re.compile(
     rf"(?:(?:不|(?<!还)没(?:有)?|未)(?:去|参加|安排)?|不(?:用|会|打算|想|必|能|再|需要).{{0,6}})(?:{_EVENT.pattern})"
     r"|取消|结束了|完成了|通过了|考完了|考过了|(?<!没)好了|痊愈|已康复|出院了|回来了|成功了|面完了|已经上线(?:了)?$|已经做完"
 )
-_DAY_OFFSETS = {"今天": 0, "明天": 1, "后天": 2, "大后天": 3}
+_RESOLVED = re.compile(
+    r"(?<!没)(?<!没有)(?:取消了?|完成了|通过了|结束了|成功了|搞定了|考完了|考过了|面完了|"
+    r"答辩完了|演完了|比完了|结果出来了|拿到了|不去了)|(?:考试|面试|答辩)过了"
+)
+_DAY_OFFSETS = {"今晚": 0, "今天": 0, "明天": 1, "后天": 2, "大后天": 3}
 _WEEKDAYS = "一二三四五六日天"
 _TIME_ANCHOR = re.compile(
-    rf"(?P<day>大后天|后天|明天|今天)|(?P<week>下周|下星期|本周|这周|这个星期|(?:周|星期)(?=[{_WEEKDAYS}末]))(?P<weekday>[{_WEEKDAYS}])?"
+    rf"(?P<day>大后天|后天|明天|今天|今晚)|(?P<week>下周|下星期|本周|这周|这个星期|(?:周|星期)(?=[{_WEEKDAYS}末]))(?P<weekday>[{_WEEKDAYS}])?"
     r"|(?P<month>\d{1,2})月(?P<date>\d{1,2})[日号]"
 )
 _DAYPART_HOURS = {"早上": 9, "上午": 10, "中午": 12, "下午": 15, "傍晚": 18, "晚上": 20}
@@ -212,11 +216,11 @@ _CLOCK = re.compile(
 
 def _expected_at(clause: str, anchor: re.Match[str], now: datetime) -> datetime | None:
     daypart = next((part for part in _DAYPART_HOURS if clause.startswith(part, anchor.end())), "")
-    hour, minute = _DAYPART_HOURS.get(daypart, 12), 0
+    hour, minute = _DAYPART_HOURS.get(daypart, 20 if anchor["day"] == "今晚" else 12), 0
     clock = _CLOCK.match(clause, anchor.end() + len(daypart))
     if clock:
         hour = _CHINESE_HOURS[clock["hour"]] if clock["hour"] in _CHINESE_HOURS else int(clock["hour"])
-        if daypart in {"中午", "下午", "傍晚", "晚上"} and hour < 12:
+        if (anchor["day"] == "今晚" or daypart in {"中午", "下午", "傍晚", "晚上"}) and hour < 12:
             hour += 12
         minute = 30 if clock["half"] else int(clock["minute"] or clock["cn_minute"] or 0)
     try:
@@ -241,6 +245,12 @@ def _expected_at(clause: str, anchor: re.Match[str], now: datetime) -> datetime 
 
 def extract_user_loops_from_turn(user_text: str, *, now: datetime | None = None) -> list[dict]:
     """抽取第一人称或省略主语的未竟近况，返回构造用户线头所需的事件字段。"""
+    return user_loop_changes(user_text, now=now)[0]
+
+
+def user_loop_changes(user_text: str, *, now: datetime | None = None) -> tuple[list[dict], set[str]]:
+    """Opening and closing a concern both require a statement about the speaker."""
+    closed: set[str] = set()
     anchor_now = now or _utc_now()
     if anchor_now.tzinfo is None:
         anchor_now = anchor_now.replace(tzinfo=UTC)
@@ -250,12 +260,15 @@ def extract_user_loops_from_turn(user_text: str, *, now: datetime | None = None)
     for sentence in re.findall(r"[^。！？!?；;\n]+[？?]?", unquoted_text):
         if sentence.endswith(("？", "?")) or re.search(r"[“”‘’「」『』\"]", sentence):
             continue
+        if re.search(r"假如|如果|要是|假设|例如|台词|举个例子|听人说", sentence):
+            continue
         attributed_to_other = False
         pending_quote = False
         last_event = None
         for raw_clause in re.split(r"[，,]", sentence):
             clause = raw_clause.strip()
             if _THIRD_PARTY.search(clause):
+                last_event = None
                 attributed_to_other = True
                 pending_quote = _REPORT_INTRO.search(clause) is not None
                 continue
@@ -266,12 +279,19 @@ def extract_user_loops_from_turn(user_text: str, *, now: datetime | None = None)
             attributed_to_other = False
             pending_quote = False
             event = _EVENT.search(clause)
-            if _CLOSED.search(clause):
+            if re.search(r"(?:吗|么|吧)$", clause):
+                continue
+            if _RESOLVED.search(clause):
+                if event:
+                    closed.add(event[0])
+                elif last_event:
+                    closed.add(last_event[0])
+            if _CLOSED.search(clause) or _RESOLVED.search(clause):
                 if last_event is not None and (not event or event[0] == last_event[0]):
                     candidates.pop(last_event, None)
                     last_event = None
                 continue
-            if not event or re.search(r"(?:吗|么|吧)$|假如|如果", clause):
+            if not event:
                 continue
             anchor = _TIME_ANCHOR.search(clause)
             suspense = _SUSPENSE.search(clause)
@@ -288,7 +308,7 @@ def extract_user_loops_from_turn(user_text: str, *, now: datetime | None = None)
                 "expected_at": expected,
                 "expires_at": max(expected or current, current) + timedelta(days=7),
             })
-    return list(candidates.values())
+    return list(candidates.values()), closed
 
 
 def select_loops_for_context(

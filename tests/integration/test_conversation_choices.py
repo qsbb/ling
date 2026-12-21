@@ -217,3 +217,18 @@ def test_pressure_leaves_independent_content_alone():
     assert respect_boundaries("快点交作业！我把书带来了。", ["催促"]) == "我把书带来了。"
     assert respect_boundaries("我不会催促你。", ["催促"]) == "我不会催促你。"
     assert respect_boundaries("你还记得月考吗？今天有雨。", ["月考"]) == "今天有雨。"
+
+@pytest.mark.parametrize("text,expected", [
+    ("请别再提画展。", ["画展"]), ("别再提画展，除非我先问你。", []),
+    ("别再提画展，刚才那句是台词。", []), ("别再提画展？我没说过这话。", []),
+    ("别再提画展了吗？", []), ("别再提画展了。", ["画展"]),
+])
+async def test_only_unambiguous_boundaries_persist(logged_in, text, expected):
+    from ling.domains.relationship.preferences import preferences
+    from tests.integration.test_tools_turn_wiring import _web_turn
+
+    await _web_turn(logged_in, text=text)
+    async with session_scope() as db:
+        rules = await preferences(db, actor_id=logged_in.settings.actor_id,
+                                  subject_id=logged_in.subject_id, scope="private", active_only=True)
+        assert [r.text for r in rules if r.kind == "boundary"] == expected
