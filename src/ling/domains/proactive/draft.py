@@ -245,17 +245,8 @@ async def draft_window_recipient(*, opportunity, router, config, activity, voice
         return True, trim_to_sentence(answer["text"].strip())
     return None
 
-DRAFT_PROMPT = """你要主动找对方说一句话。
-
-给你的是你**想找对方的原因**（这是你自己的想法，不是要发出去的句子）。
-请把它变成一句自然、口语的开场白。
-
-要求：
-- 只输出这句话本身，不要引号、不要解释、不要加"我想说"之类的说明
-- 一到两句，像随口开的口
-- 不要复述"原因"这句话，那是你的念头不是台词
-- 不要提"我注意到""系统提示"这类暴露机制的词
-"""
+DRAFT_PROMPT = """请根据角色设定和这次联系的缘由拟写要发给对方的内容。
+只输出正文。不要把内部缘由、系统说明或尚未执行的动作写成已经发生的事实。"""
 
 ContactChoice = Literal["draft", "wait", "skip"]
 

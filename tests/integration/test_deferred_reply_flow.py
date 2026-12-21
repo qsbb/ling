@@ -11,7 +11,7 @@
 2. **重复扫描只产生一个新轮次**（断言 8 后半）：两次 sweep 之间 turn 数只 +1。
 3. **新输入抢占 → 外发 0 次**（断言 10）：延后期间来了新用户消息，到点后
    既不生成也不投递，落 `cancelled(reason=new_input)`。
-4. **硬截止兜底**：生成不出正文时发确定性短句，且**不声称送达**。
+4. **生成失败**：保留系统失败状态，不能代替角色发话。
 5. **窗口归档 → 不投递**（lead 的第 6 条要求）：延后期间窗口被归档，到点
    必须 `cancelled(reason=window_gone)` 而不是发出去。
 
@@ -521,14 +521,11 @@ async def test_group_window_is_refused_instead_of_delivering(
 # ------------------------------------------------------------------ 硬截止兜底
 
 
-async def test_generation_failure_uses_deterministic_fallback(
+async def test_generation_failure_is_not_turned_into_an_actor_message(
     web_env: TestEnv,  # noqa: F811
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """生成不出正文 → 发**确定性兜底短句**，且 `fallback_used=True`。
-
-    兜底那句只陈述可核实的事实，不承诺、不假装送达。
-    """
+    """生成失败与再次扫描都不会产生角色台词或送达记录。"""
     class _EmptyRouter:
         calls = 0
 
@@ -550,14 +547,14 @@ async def test_generation_failure_uses_deterministic_fallback(
     await _sweep_at(NOW + timedelta(seconds=45))
 
     messages = await _actor_messages("win_def")
-    assert messages == [worker_module.DEFERRED_FALLBACK_TEXT], (
-        f"没有发兜底短句，实际：{messages}"
-    )
+    assert messages == []
+    await _sweep_at(NOW + timedelta(minutes=5))
+    assert await _actor_messages("win_def") == []
     async with session_scope() as session:
         stored = await session.scalar(select(DeferredReply))
-    assert stored is not None
-    assert stored.state == DeferredReplyState.delivered.value
-    assert stored.fallback_used is True, "用了兜底却没标出来 = 声称她当时想清楚了"
+    assert stored is not None and stored.reason
+    assert stored.state == DeferredReplyState.failed.value
+    assert not stored.fallback_used and stored.delivered_turn_id is None
 
 
 async def test_missing_router_marks_failed_without_delivered_turn(

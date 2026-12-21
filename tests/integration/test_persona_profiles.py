@@ -7,6 +7,8 @@ import zipfile
 from contextlib import asynccontextmanager
 from dataclasses import replace
 
+import pytest
+
 from ling.api.routes import persona_profiles
 from ling.domains.media import feed
 from ling.domains.role_inheritance.extraction import InheritanceError
@@ -475,3 +477,50 @@ async def test_activity_keep_is_a_decision_not_an_expression_request(logged_in, 
     row, = await _candidates()
     assert row.state == "rejected" and not row.draft_text
     assert len(prompts) == 1 and "分享前想想约定" in prompts[0] and "沿途的风铃" not in prompts[0]
+
+
+@pytest.mark.parametrize("kind", ["text", "entry", "unrelated", "expression"])
+async def test_ordinary_contact_can_wait_with_any_persona_format(logged_in, monkeypatch, kind):
+    from ling import worker
+    from ling.infra.db import session_scope
+    from ling.infra.models import ProactiveOpportunity, utcnow
+    from tests.integration.test_proactive_draft_binding import _seed
+
+    client = logged_in.client
+    mark = "我不急着打扰朋友，打算晚点再考虑。"
+    root = await client.post("/v1/personas", json={
+        "display_name": "小岚", "system_prompt": "" if kind == "entry" else mark,
+    })
+    assert root.status_code == 201
+    publication = root.json()
+    if kind != "text":
+        base, draft = await _draft(client, persona_id=publication["persona_id"])
+        entry = {"id": "story", "text": mark if kind == "entry" else "我收藏旧地图。"}
+        if kind == "expression":
+            entry.update(section="expression", text="用短句。")
+        draft = await _save(client, base, draft, [entry])
+        publication = await _publish(client, base, draft)
+    await _activate(client, publication)
+    await create_window(logged_in)
+    key = "op-ordinary"
+    await _seed(logged_in, key)
+    calls = []
+
+    class Router:
+        async def stream(self, config, *, profile, messages, **kwargs):
+            prompt = messages[0].content
+            calls.append(prompt)
+            text = "wait" if "输出 draft" in prompt else "周末有空聊聊吗？"
+            yield ModelChunk(delta=text), StreamOutcome()
+            yield ModelChunk(done=True, finish_reason="stop"), StreamOutcome(text=text)
+
+    async def no_connector(window):
+        return None
+
+    monkeypatch.setattr(worker, "_MEMORY_ROUTER", Router())
+    monkeypatch.setattr(worker, "_connector_for_window", no_connector)
+    await worker.handle_proactive_draft({})
+    assert len(calls) == 1 and all(word in calls[0] for word in (mark, "draft", "wait", "skip"))
+    async with session_scope() as db:
+        row = await db.get(ProactiveOpportunity, key)
+        assert row.draft_text is None and row.state == "candidate" and row.not_before > utcnow()

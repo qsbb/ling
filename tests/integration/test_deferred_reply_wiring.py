@@ -22,7 +22,6 @@
 from __future__ import annotations
 
 import asyncio
-import inspect
 import pathlib
 import signal
 from collections.abc import Callable
@@ -214,44 +213,3 @@ async def test_sweep_with_no_due_rows_does_not_touch_deferred_rows(web_env: Test
     assert stored is not None
     assert stored.state == "pending", "还没到点的记录被扫描改掉了"
     assert after == before, "没有到期行却调了模型"
-
-
-# ------------------------------------------------------------------ 兜底文本
-
-
-def test_fallback_text_is_a_module_constant() -> None:
-    """兜底短句必须是**模块级常量**：它会被测试断言，也可能被前端引用。
-
-    在函数里拼字符串，一旦改动就没人知道是哪一处变的。
-    """
-    text = worker_module.DEFERRED_FALLBACK_TEXT
-    assert isinstance(text, str)
-    assert 10 <= len(text) <= 120, f"兜底短句长度 {len(text)} 不像一句人话"
-    # 只陈述可核实的事实：不承诺、不假装送达、不编造理由。
-    for forbidden in ("马上回", "我这就", "稍等一下", "对不起让你久等"):
-        assert forbidden not in text, f"兜底短句里出现了无法核实的承诺：{forbidden}"
-    # 必须明确承认"还没回答"——这是这句话唯一的存在理由。
-    assert "还没" in text or "没有" in text
-
-
-def test_fallback_text_is_a_literal_not_computed() -> None:
-    """兜底短句必须是**字面量赋值**，不能在 import 时算出来。
-
-    为什么不用 `importlib.reload` 验：reload `ling.worker` 会重建 `HANDLERS`，
-    而别的模块持有的是旧 dict —— 那会把测试之间的状态搅乱（比它要证明的东西
-    更糟）。改为读源码：`DEFERRED_FALLBACK_TEXT = "…"` 这一行必须是纯字符串
-    字面量，没有函数调用、没有格式化。
-    """
-    source = inspect.getsource(worker_module)
-    marker = "DEFERRED_FALLBACK_TEXT = "
-    line = next(
-        (ln.strip() for ln in source.splitlines() if ln.strip().startswith(marker)),
-        None,
-    )
-    assert line is not None, "找不到 DEFERRED_FALLBACK_TEXT 的赋值"
-    value = line[len(marker):]
-    assert value.startswith('"') and value.endswith('"'), (
-        f"兜底短句不是字符串字面量：{value!r}"
-    )
-    assert "{" not in value, "兜底短句里出现了格式化占位符：它必须是固定的"
-    assert value[1:-1] == worker_module.DEFERRED_FALLBACK_TEXT

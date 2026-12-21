@@ -1929,17 +1929,6 @@ async def handle_media_read_cleanup(payload: dict) -> None:
         )
 
 
-#: 硬截止兜底短句。**模块级常量**，不在函数里拼字符串：
-#: 它会被测试断言、也可能被前端引用，拼出来的字符串一旦改动就没人知道
-#: 是哪一处变的。
-#:
-#: 这句话必须只陈述**可核实的事实**：「想晚点回」是真的（她登记过），
-#: 「没能及时整理好」是真的（生成超时或失败），「你刚才的问题我还没有回答」
-#: 也是真的（确实没答）。它**不**说"我马上回""刚才在忙"这类无从核实的话，
-#: 更不能暗示已送达。
-DEFERRED_FALLBACK_TEXT = "刚才想晚点回你，但没能及时整理好；你刚才的问题我还没有回答。"
-
-
 async def _deferred_sweep_once(*, now: datetime | None = None) -> dict[str, int]:
     """跑一轮延后回复扫描。**零模型、短事务**，返回统计。
 
@@ -2503,7 +2492,7 @@ async def handle_deferred_reply_sweep(payload: dict) -> None:  # noqa: ARG001
 async def _settle_deferred(  # noqa: ANN001
     claimed, *, outcome: str, reason: str, delivered_turn_id: str = ""
 ) -> None:
-    """把生成结果落成终态；需要时补一句兜底短句。**绝不谎报送达**。
+    """根据真实生成和投递结果记录终态。失败留给系统处理。
 
     ## 这是唯一写终态的地方
 
@@ -2553,149 +2542,19 @@ async def _settle_deferred(  # noqa: ANN001
             )
         return
 
-    if reason == "voice_not_delivered" or claimed.delivery_target is not None:
-        async with session_scope() as session:
-            await deferred.finish(
-                session,
-                reply_id=claimed.id,
-                target=(DeferredReplyState.uncertain if outcome == "uncertain" else DeferredReplyState.failed),
-                reason=reason,
-                lease_owner=WORKER_ID,
-                claim_generation=int(claimed.claim_generation),
-            )
-        return
-
-    # outcome == failed：到硬截止仍无可交付正文 → 发确定性短句。
-    #
-    # 这一句是**她确实说过"等会儿"之后**的交代，不是主动补话：内容只陈述
-    # 可核实的事实，不承诺、不假装送达。
-    delivered = await _deliver_deferred_fallback(
-        window_id=claimed.window_id, subject_id=str(claimed.subject_id or "")
-    )
+    # 生成失败与回执不明都没有新的可发送内容。保留原租约和代次校验。
+    target = DeferredReplyState.uncertain if outcome == "uncertain" else DeferredReplyState.failed
     async with session_scope() as session:
-        if delivered:
-            await deferred.finish(
-                session,
-                reply_id=claimed.id,
-                target=DeferredReplyState.delivered,
-                reason=reason,
-                lease_owner=WORKER_ID,
-                claim_generation=int(claimed.claim_generation),
-                fallback_used=True,
-            )
-        else:
-            # 兜底也发不出去：**写 failed**，并且**不写** delivered_turn_id。
-            # 状态 failed + 有轮次 id 是自相矛盾的记录，会让对账无从判断。
-            await deferred.finish(
-                session,
-                reply_id=claimed.id,
-                target=DeferredReplyState.failed,
-                reason=f"{reason}+fallback_undeliverable",
-                lease_owner=WORKER_ID,
-                claim_generation=int(claimed.claim_generation),
-            )
+        await deferred.finish(
+            session, reply_id=claimed.id, target=target, reason=reason,
+            lease_owner=WORKER_ID, claim_generation=int(claimed.claim_generation),
+        )
     emit_event(
-        logger,
-        logging.INFO if delivered else logging.WARNING,
-        event_name="deferred_fallback_used" if delivered else "deferred_fallback_failed",
-        message="延后回复没生成出正文，发了兜底短句" if delivered else "延后回复兜底也没发出去",
-        attributes={
-            "reply_id": claimed.id,
-            "window_id": claimed.window_id,
-            "reason": reason,
-            "delivered": delivered,
-            "cause": "system",
-        },
+        logger, logging.WARNING, event_name="deferred_reply_incomplete",
+        message="延后回复未确认送达" if outcome == "uncertain" else "延后回复未完成",
+        attributes={"reply_id": claimed.id, "window_id": claimed.window_id,
+                    "reason": reason, "cause": "system"},
     )
-
-
-async def _deliver_deferred_fallback(*, window_id: str, subject_id: str) -> bool:
-    """把兜底短句落成一条消息并（有渠道时）真的发出去。返回**是否确认送达**。
-
-    没有渠道（纯 Web 会话）时：落库即算送达——Web 面板本身就是投递面，用户
-    打开就能看到。有渠道时以平台回执为准，`uncertain` 一律按**没送达**处理
-    （宁可下次不再发，也不要重复发一条）。
-    """
-    from sqlalchemy import select
-
-    from ling.capabilities.chunking import plan_parts
-    from ling.contracts.v1 import Origin
-    from ling.domains.conversation.service import ConversationService
-    from ling.infra.models import Window
-    from ling.infra.security import new_id
-
-    settings = get_settings()
-    async with session_scope() as session:
-        window = await session.scalar(select(Window).where(Window.id == window_id))
-        if window is None:
-            return False
-        conversation = ConversationService(
-            session, actor_id=settings.actor_id, persona_id=settings.persona_id
-        )
-        await conversation.add_message(
-            window_id,
-            role="actor",
-            text=DEFERRED_FALLBACK_TEXT,
-            # `model_inference`：这句话是**代码**生成的确定性文本，不是模型
-            # 推出来的。用 `simulated` 会把它说成"模拟生成的内容"，而它其实
-            # 是一条关于系统自身状态的事实陈述。
-            origin=Origin.model_inference,
-            handled_as="deferred",
-            handled_reason="hard_deadline_fallback",
-        )
-        channel = str(window.channel or "")
-        window_ref = window.platform_reference
-        is_group = is_group_visibility(window.visibility)
-
-    if channel in {"", "web"} or not window_ref:
-        # 没有外部渠道：落库即送达（Web 面板就是投递面）。
-        return channel in {"", "web"}
-
-    connector = await _connector_for_window(window)
-    if connector is None:
-        return False
-    caps = getattr(connector, "capabilities", None)
-    limit = None
-    if callable(caps):
-        with contextlib.suppress(Exception):
-            limit = int(caps().max_text_length) or None
-    parts = plan_parts(DEFERRED_FALLBACK_TEXT, is_group=is_group, max_part_chars=limit)
-    if not parts:
-        return False
-
-    from ling.capabilities.delivery import DeliveryService
-    from ling.ports.channel import OutboundMessage
-
-    async with session_scope() as session:
-        service = DeliveryService(session)
-        plan_id = f"plan_deferred_{new_id('dfr')}"
-        for index, part in enumerate(parts, 1):
-            try:
-                outcome = await service.deliver(
-                    connector=connector,  # type: ignore[arg-type]
-                    message=OutboundMessage(
-                        operation_id=new_id("op"),
-                        window_ref=window_ref,
-                        text=part,
-                        is_group=is_group,
-                    ),
-                    actor_id=settings.actor_id,
-                    subject_id=subject_id,
-                    payload_extra={
-                        "reply_plan": plan_id,
-                        "part_ordinal": index,
-                        "parts_total": len(parts),
-                        "source": "deferred.reply.sweep",
-                        "fallback": True,
-                    },
-                )
-            except Exception as exc:  # noqa: BLE001 - 异常按"没送达"处理
-                logger.warning("延后回复兜底投递异常：%s", type(exc).__name__)
-                return False
-            # `delivered` 是唯一判据。`uncertain` 绝不当作已送达。
-            if not outcome.delivered:
-                return False
-    return True
 
 
 async def _media_worker_loop(stop: asyncio.Event, *, poll_seconds: float = 2.0) -> None:

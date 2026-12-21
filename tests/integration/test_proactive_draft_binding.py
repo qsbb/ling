@@ -153,7 +153,7 @@ async def test_fallback_requires_equivalent_persona_and_policy(logged_in):
     same_values['fields']['group_turn_budget']['source'] = 'session'
     assert equivalent_settings(metadata, same_values)
     changed = deepcopy(metadata)
-    changed['fields']['group_turn_budget']['value'] += 1
+    changed['fields']['group_turn_budget']['value'] = {'minutes': 20, 'turns': 8}
     assert not equivalent_settings(metadata, changed)
     changed = deepcopy(metadata)
     changed['persona_revision'] = (changed['persona_revision'] or 0) + 1
@@ -258,6 +258,10 @@ async def test_generated_draft_stays_with_its_target_or_equivalent_fallback(logg
             self.prompts = []
 
         async def stream(self, config, *, profile, messages, **kwargs):
+            if "输出 draft" in messages[0].content:
+                yield ModelChunk(delta="draft"), StreamOutcome()
+                yield ModelChunk(done=True, finish_reason="stop"), StreamOutcome(text="draft")
+                return
             self.prompts.append('\n'.join(str(message.content) for message in messages))
             async with session_scope() as session:
                 await save_window_overrides(session, window_id=first, expected_revision=1,
@@ -327,6 +331,10 @@ async def test_concurrent_bound_drafting_invokes_model_once(logged_in):
         calls = 0
 
         async def stream(self, config, *, profile, messages, **kwargs):
+            if "输出 draft" in messages[0].content:
+                yield ModelChunk(delta="draft"), StreamOutcome()
+                yield ModelChunk(done=True, finish_reason="stop"), StreamOutcome(text="draft")
+                return
             self.calls += 1
             entered.set()
             await asyncio.wait_for(release.wait(), 10)
@@ -400,6 +408,10 @@ async def test_old_draft_worker_cannot_overwrite_a_new_bound_draft(logged_in):
             self.text, self.pause = text, pause
 
         async def stream(self, config, *, profile, messages, **kwargs):
+            if "输出 draft" in messages[0].content:
+                yield ModelChunk(delta="draft"), StreamOutcome()
+                yield ModelChunk(done=True, finish_reason="stop"), StreamOutcome(text="draft")
+                return
             if self.pause:
                 old_started.set()
                 await asyncio.wait_for(release_old.wait(), 10)
@@ -496,6 +508,10 @@ async def test_unavailable_voice_cannot_be_saved_as_a_voice_draft(logged_in, mon
 
     class Router:
         async def stream(self, config, *, profile, messages, **kwargs):
+            if "输出 draft" in messages[0].content:
+                yield ModelChunk(delta="draft"), StreamOutcome()
+                yield ModelChunk(done=True, finish_reason="stop"), StreamOutcome(text="draft")
+                return
             yield ModelChunk(delta='[speak] synthetic greeting'), StreamOutcome()
             yield ModelChunk(done=True), StreamOutcome(text='[speak] synthetic greeting')
 
