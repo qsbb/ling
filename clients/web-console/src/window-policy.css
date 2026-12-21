@@ -104,3 +104,22 @@
     flex-basis: 100%;
   }
 }
+
+.group-limit-input,
+.group-limit-input__fields {
+  display: flex;
+  gap: .5rem;
+  flex-wrap: wrap;
+  align-items: center;
+  min-width: 0;
+}
+.group-limit-input select { max-width: 100%; }
+.group-limit-input__fields label { display: flex; align-items: center; gap: .35rem; }
+.group-limit-input__fields input { width: 5rem; max-width: 100%; }
+.group-limit-input small { color: var(--text-muted); }
+
+.group-accounts { padding: 1rem; margin-block: 1rem; }
+.group-account-fields { display: grid; gap: .75rem; justify-items: start; margin-top: 1rem; }
+.group-account-fields label { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem; }
+.group-accounts summary, .memory-form__row summary { cursor: pointer; margin-block: .4rem; }
+.group-accounts select { max-width: 100%; }

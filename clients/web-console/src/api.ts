@@ -1,3 +1,4 @@
+import type { GroupLimit } from './types';
 import type { NaturalPersonProfile, NaturalPersonUpdate } from "./person-profile";
 import type { PracticeProposal, PracticeRecord } from "./privatePractice";
 import type { OrdinaryWorldbook, WorldbookChange } from "./worldbook-chat";
@@ -601,12 +602,12 @@ export interface WindowDialoguePolicyBooleanField {
 }
 
 export interface WindowDialoguePolicyIntegerField {
-  global_value: number;
-  instance_override: number | null;
+  global_value: GroupLimit;
+  instance_override: GroupLimit | null;
   has_instance_override: boolean;
-  session_override: number | null;
+  session_override: GroupLimit | null;
   has_session_override: boolean;
-  effective: number;
+  effective: GroupLimit;
   source: WindowDialoguePolicySource;
 }
 
@@ -619,14 +620,14 @@ export interface WindowDialoguePolicyFields {
   rest_may_skip: WindowDialoguePolicyBooleanField;
 }
 
-export type WindowDialoguePolicyValue = boolean | number | string | null;
+export type WindowDialoguePolicyValue = boolean | GroupLimit | string | null;
 
 export interface WindowDialoguePolicySet {
   persona_id?: string | null;
   private_may_stay_silent?: boolean;
   group_mention_requires_reply?: boolean;
   group_attention_deferred?: boolean;
-  group_turn_budget?: number;
+  group_turn_budget?: GroupLimit;
   rest_may_skip?: boolean;
 }
 

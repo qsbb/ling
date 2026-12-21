@@ -1,3 +1,4 @@
+import { GroupAccounts } from './GroupAccounts';
 import { useCallback, useMemo, useRef, useState, type SetStateAction } from 'react';
 import { explainError, type ExplainedError } from '../errors';
 import {
@@ -106,12 +107,16 @@ const GROUP_FIELDS: PolicyField[] = [
     kind: 'bool',
   },
   {
+    key: 'group_attention_deferred',
+    label: '普通消息先看一段',
+    hint: '等几条消息一起看。关闭后即时判断，被点名仍单独处理。',
+    kind: 'bool',
+  },
+  {
     key: 'group_turn_budget',
-    label: '群聊发言预算',
-    hint: '每个群最近 5 分钟内的发言轮数上限。一轮可分多条发送，被点名时可超出上限。',
-    step: 1,
-    min: 1,
-    max: 20,
+    label: '普通接话上限',
+    hint: '每群单独计数，一轮可分多条发送。点名可超出上限。',
+    kind: 'limit',
   },
 ];
 
@@ -124,6 +129,7 @@ const TABS: readonly PageTabSpec<DialogueTab>[] = [
 
 export function DialoguePage({ onBack }: DialoguePageProps) {
   const tab = dialogueTabFromHref(useLocationHref());
+  const [groupRevision, refreshAccounts] = useState(0);
   return (
     <section className="page settings-view dialogue-settings">
       <SectionHeader title="对话设置" onBack={onBack}>
@@ -133,8 +139,9 @@ export function DialoguePage({ onBack }: DialoguePageProps) {
         <PolicyForm embedded title="回复规则" hint="" section="dialogue" fields={REPLY_FIELDS} onBack={onBack} />
       </PageTabPanel>
       <PageTabPanel tab="groups" current={tab}>
-        <PolicyForm embedded title="群聊" hint=""
+        <PolicyForm embedded title="群聊" hint="" onPublished={() => refreshAccounts(n => n + 1)}
           section="dialogue" fields={[{ title: '群聊回复', icon: <RelationshipsIcon />, fields: GROUP_FIELDS }]} onBack={onBack} />
+        <GroupAccounts key={groupRevision} />
         <GroupCulturePanel />
       </PageTabPanel>
       <PageTabPanel tab="voice" current={tab}>

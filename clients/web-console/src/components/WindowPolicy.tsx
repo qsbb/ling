@@ -1,3 +1,6 @@
+import { GroupLimitInput, describeLimit, validLimit } from './GroupLimitInput';
+import { dialogueTabHref } from '../tabs';
+import type { GroupLimit } from '../types';
 import { WorldbookScope } from './WorldbookScope';
 import { useEffect, useState } from 'react';
 import '../window-policy.css';
@@ -50,10 +53,10 @@ const FIELDS: PolicyFieldDefinition[] = [
     key: 'group_attention_deferred',
     label: '群聊判断',
     kind: 'boolean',
-    trueLabel: '先进入队列',
+    trueLabel: '先看一段',
     falseLabel: '即时判断',
   },
-  { key: 'group_turn_budget', label: '群聊发言预算', kind: 'integer' },
+  { key: 'group_turn_budget', label: '普通接话上限', kind: 'integer' },
   {
     key: 'rest_may_skip',
     label: '休息时',
@@ -91,7 +94,7 @@ function selectionFor(field: PolicyFieldState, definition: PolicyFieldDefinition
     return current.value === null ? 'persona:none' : `persona:${String(current.value)}`;
   }
   if (definition.kind === 'boolean') return current.value === true ? 'value:true' : 'value:false';
-  return `value:${String(current.value)}`;
+  return JSON.stringify(current.value);
 }
 
 function sourceLabel(source: WindowDialoguePolicySource): string {
@@ -112,7 +115,7 @@ function valueLabel(
   personas: PersonaSummary[],
 ): string {
   if (definition.kind === 'persona') return personaName(typeof value === 'string' ? value : null, personas);
-  if (definition.kind === 'integer') return `${String(value)} 次`;
+  if (definition.kind === 'integer') return describeLimit(value as GroupLimit);
   return value === true ? definition.trueLabel ?? '开启' : definition.falseLabel ?? '关闭';
 }
 
@@ -127,7 +130,7 @@ function selectionValue(
       : { inherited: false, value: selection.slice('persona:'.length) };
   }
   if (definition.kind === 'boolean') return { inherited: false, value: selection === 'value:true' };
-  return { inherited: false, value: Number(selection.slice('value:'.length)) };
+  return { inherited: false, value: JSON.parse(selection) as GroupLimit };
 }
 
 function changeFor(
@@ -142,7 +145,7 @@ function changeFor(
     const selected = selectionValue(definition, selections[definition.key]);
     if (selected.inherited) {
       if (current.hasOverride) clear.push(definition.key);
-    } else if (!current.hasOverride || selected.value !== current.value) {
+    } else if (!current.hasOverride || JSON.stringify(selected.value) !== JSON.stringify(current.value)) {
       Object.assign(set, { [definition.key]: selected.value });
     }
   }
@@ -511,7 +514,8 @@ export function WindowPolicy({ sessionId, onClose, accessTarget, groupReplyLimit
   }, [sessionId]);
 
   const change = policy ? changeFor(policy, selections) : null;
-  const canPreview = change !== null && changedFields(change).length > 0;
+  const canPreview = change !== null && changedFields(change).length > 0
+    && validLimit(change.set.group_turn_budget ?? 'inherit');
 
   async function previewPolicy() {
     if (!change || !canPreview) return;
@@ -576,7 +580,12 @@ export function WindowPolicy({ sessionId, onClose, accessTarget, groupReplyLimit
           <div aria-label="对话规则">
             {FIELDS.map((definition) => {
               const field = fieldState(policy, definition.key);
-              const id = `window-policy-${definition.key}`;
+              const id = 'window-policy-' + definition.key;
+              const parent = field.has_instance_override ? '账号 ' + policy.instance_id : '全局';
+              const inherited = field.has_instance_override ? field.instance_override : field.global_value;
+              const follow = '跟随' + parent + ' · ' + valueLabel(definition, inherited, personas);
+              const link = dialogueTabHref('groups') + (field.has_instance_override
+                ? '&account=' + encodeURIComponent(policy.instance_scope + '/' + policy.instance_id) : '');
               return (
                 <div key={definition.key} style={{
                   display: 'grid',
@@ -590,16 +599,22 @@ export function WindowPolicy({ sessionId, onClose, accessTarget, groupReplyLimit
                   <div>
                     <label htmlFor={id}>{definition.label}</label>
                     <output style={{ display: 'block', color: 'var(--text-muted, #766e61)', fontSize: '0.85rem' }}>
-                      {valueLabel(definition, field.effective, personas)} · {sourceLabel(field.source)}
+                      {valueLabel(definition, field.effective, personas)} · {field.source === 'instance'
+                        ? '账号 ' + policy.instance_id : sourceLabel(field.source)}
                     </output>
+                    {definition.key.startsWith('group_') && <a href={link}>查看{parent}设置</a>}
                   </div>
-                  <select
+                  {definition.kind === 'integer' ? (
+                    <GroupLimitInput id={id} parent={follow} disabled={busy}
+                      value={selections[definition.key] === 'inherit' ? 'inherit' : JSON.parse(selections[definition.key])}
+                      onChange={value => updateSelection(definition.key, value === 'inherit' ? value : JSON.stringify(value))} />
+                  ) : <select
                     id={id}
                     value={selections[definition.key]}
                     disabled={busy}
                     onChange={(event) => updateSelection(definition.key, event.target.value)}
                   >
-                    <option value="inherit">继承上层</option>
+                    <option value="inherit">{follow}</option>
                     {definition.kind === 'persona' ? (
                       <>
                         <option value="persona:none">不注入人格</option>
@@ -607,15 +622,13 @@ export function WindowPolicy({ sessionId, onClose, accessTarget, groupReplyLimit
                           <option key={option.value} value={option.value}>{option.label}</option>
                         ))}
                       </>
-                    ) : definition.kind === 'boolean' ? (
+                    ) : (
                       <>
                         <option value="value:true">{definition.trueLabel}</option>
                         <option value="value:false">{definition.falseLabel}</option>
                       </>
-                    ) : Array.from({ length: 20 }, (_, index) => index + 1).map((value) => (
-                      <option key={value} value={`value:${value}`}>{value} 次</option>
-                    ))}
-                  </select>
+                    )}
+                  </select>}
                 </div>
               );
             })}

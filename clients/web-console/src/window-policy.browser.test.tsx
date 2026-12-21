@@ -11,7 +11,7 @@ let address = '';
 let error: string | null = null;
 const contexts: BrowserContext[] = [];
 
-type TestPolicyValue = string | boolean | number | null;
+type TestPolicyValue = string | boolean | number | { minutes: number; turns: number } | null;
 type TestFieldKey =
   | 'persona_id'
   | 'private_may_stay_silent'
@@ -297,18 +297,21 @@ describe('Web 会话对话设置', () => {
       const panel = page.getByRole('region', { name: '会话设置' });
       await panel.getByText('全局人格 · 全局').waitFor();
       await panel.getByText('不允许选择沉默 · 本会话').waitFor();
-      await panel.getByText('即时判断 · 平台实例').waitFor();
+      await panel.getByText('即时判断 · 账号 test-instance').waitFor();
+      expect(await panel.getByLabel('群聊判断').locator('option').first().textContent()).toContain('跟随账号 test-instance');
       await panel.getByLabel('私聊可沉默').selectOption('inherit');
       await panel.getByLabel('人格').selectOption('persona:none');
       await panel.getByLabel('群聊判断').selectOption('value:false');
-      await panel.getByLabel('群聊发言预算').selectOption('value:8');
+      await panel.getByLabel('普通接话上限').selectOption('custom');
+      await panel.getByRole('spinbutton', { name: '分钟内' }).fill('17');
+      await panel.getByRole('spinbutton', { name: '轮' }).fill('8');
       await panel.getByRole('button', { name: '预览更改' }).click();
       await panel.getByText('不允许选择沉默 · 本会话 → 允许沉默 · 全局').waitFor();
       await panel.getByText('即时判断 · 平台实例 → 即时判断 · 本会话').waitFor();
       expect(requests[0]).toEqual({
         method: 'preview',
         body: {
-          set: { persona_id: null, group_attention_deferred: false, group_turn_budget: 8 },
+          set: { persona_id: null, group_attention_deferred: false, group_turn_budget: { minutes: 17, turns: 8 } },
           clear: ['private_may_stay_silent'],
         },
       });
@@ -318,7 +321,7 @@ describe('Web 会话对话设置', () => {
       expect(requests[1]).toEqual({
         method: 'save',
         body: {
-          set: { persona_id: null, group_attention_deferred: false, group_turn_budget: 8 },
+          set: { persona_id: null, group_attention_deferred: false, group_turn_budget: { minutes: 17, turns: 8 } },
           clear: ['private_may_stay_silent'],
           preview_token: 'token-1',
         },
@@ -332,16 +335,18 @@ describe('Web 会话对话设置', () => {
     const { page, requests } = await openChat('owner', 375, 'known', 'onebot');
     await page.getByRole('button', { name: '会话设置' }).click();
     const panel = page.getByRole('region', { name: '会话设置' });
-    await panel.getByLabel('群聊发言预算').selectOption('value:8');
+    await panel.getByLabel('普通接话上限').selectOption('custom');
+      await panel.getByRole('spinbutton', { name: '分钟内' }).fill('17');
+      await panel.getByRole('spinbutton', { name: '轮' }).fill('8');
     await panel.getByRole('button', { name: '预览更改' }).click();
     await panel.getByRole('button', { name: '返回修改' }).click();
-    await panel.getByLabel('群聊发言预算').selectOption('value:9');
+    await panel.getByRole('spinbutton', { name: '轮' }).fill('9');
     await panel.getByRole('button', { name: '预览更改' }).click();
     expect(requests).toEqual([
-      { method: 'preview', body: { set: { group_turn_budget: 8 }, clear: [] } },
-      { method: 'preview', body: { set: { group_turn_budget: 9 }, clear: [] } },
+      { method: 'preview', body: { set: { group_turn_budget: { minutes: 17, turns: 8 } }, clear: [] } },
+      { method: 'preview', body: { set: { group_turn_budget: { minutes: 17, turns: 9 } }, clear: [] } },
     ]);
-    await panel.getByText('9 次 · 本会话').waitFor();
+    await panel.getByText('17 分钟内 9 轮 · 本会话').waitFor();
   }, 20000);
 
   it('历史平台窗口来源未知时不套用实例覆盖', async (ctx) => {
@@ -350,7 +355,7 @@ describe('Web 会话对话设置', () => {
     await page.getByRole('button', { name: '会话设置' }).click();
     const panel = page.getByRole('region', { name: '会话设置' });
     await panel.getByText('平台实例来源未知', { exact: false }).waitFor();
-    await panel.getByText('先进入队列 · 全局', { exact: true }).waitFor();
+    await panel.getByText('先看一段 · 全局', { exact: true }).waitFor();
     expect(await panel.getByText('即时判断 · 平台实例', { exact: true }).count()).toBe(0);
   }, 20000);
 

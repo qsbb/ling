@@ -918,9 +918,12 @@ export interface LifePolicy {
   max_live_plans: number;
 }
 
+export type GroupLimit = number | 'unlimited' | { minutes: number; turns: number };
+
 export interface DialoguePolicy {
   direct_inbound_debug?: boolean;
-  group_turn_budget: number;
+  group_turn_budget: GroupLimit;
+  group_attention_deferred?: boolean;
   proactive_daily_limit: number;
   quiet_start_minute: number;
   quiet_end_minute: number;

@@ -69,7 +69,7 @@ describe('dialogue policy & tool status', () => {
     fireEvent.click(screen.getByTestId('dialogue-tab-groups'));
     await screen.findByText('群里被点名必须回');
     expect(screen.getByText(/只 @ 别人时仍由她判断/)).toBeTruthy();
-    expect(screen.getByText(/最近 5 分钟内的发言轮数上限/)).toBeTruthy();
+    expect(screen.getByText(/每群单独计数/)).toBeTruthy();
   });
 
   it('loads tool status via api.toolStatus()', async () => {
@@ -97,4 +97,39 @@ describe('dialogue policy & tool status', () => {
       expect.objectContaining({ cache: 'no-store', credentials: 'same-origin' }),
     );
   });
+});
+
+
+
+it('keeps the account limit independent from the global value and binds the preview', async () => {
+  const base = { has_instance_override: false, instance_override: null };
+  const fields = {
+    group_mention_requires_reply: { ...base, global_value: false },
+    group_attention_deferred: { ...base, global_value: true },
+    group_turn_budget: { ...base, global_value: 6 },
+  };
+  const calls: unknown[] = [];
+  vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input);
+    if (url.endsWith('/instances')) return json({ items: [{ display_name: '一号', instance_id: 'alpha' }] });
+    if (url.includes('dialogue-policy')) {
+      if (init?.body) calls.push(JSON.parse(String(init.body)));
+      if (url.endsWith('/preview')) return json({ proposed: { fields, affected_active_windows: 1,
+        affected_archived_windows: 0 }, preview_token: 'review' });
+      return json({ fields });
+    }
+    return json({ dialogue: { group_turn_budget: 'unlimited' } });
+  }));
+  const { GroupAccounts } = await import('./components/GroupAccounts');
+  render(<GroupAccounts />);
+  fireEvent.click(screen.getByText('按账号设置'));
+  await screen.findByText(/一号 · onebot/);
+  fireEvent.change(screen.getByLabelText(/接收账号/), { target: { value: 'onebot/alpha' } });
+  await screen.findByText('跟随全局 · 5 分钟内 6 轮');
+  fireEvent.change(screen.getByLabelText('普通接话上限'), { target: { value: 'unlimited' } });
+  fireEvent.click(screen.getByText('预览账号变更'));
+  fireEvent.click(await screen.findByText('确认保存账号设置'));
+  await screen.findByText('已保存账号设置');
+  const change = { set: { group_turn_budget: 'unlimited' }, clear: [] };
+  expect(calls).toEqual([change, { ...change, preview_token: 'review' }]);
 });

@@ -9,7 +9,8 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react';
 import { api } from '../api';
 import { explainError, type ExplainedError } from '../errors';
-import type { SettingsConfig } from '../types';
+import { GroupLimitInput } from './GroupLimitInput';
+import type { GroupLimit, SettingsConfig } from '../types';
 import { voiceIssueFromError } from '../voiceSettings';
 import { AlertIcon, ArrowLeftIcon, RefreshIcon } from './Icons';
 
@@ -21,7 +22,7 @@ export interface PolicyField {
    * number：普通数字。minutes：存的是"当天第几分钟"，但用时间选择器编辑。
    * 让用户手填 1380 表示 23:00 是不可用的。
    */
-  kind?: 'number' | 'minutes' | 'bool';
+  kind?: 'number' | 'minutes' | 'bool' | 'limit';
   /**
    * 'any' 表示不限制步长。**整数用 1，小数一律用 'any'。**
    * HTML 的 step 以 min 为基准，写死步长很容易让默认值自己就非法。
@@ -137,7 +138,7 @@ export interface BeforeSaveBlock {
   message: string;
 }
 
-type Values = Record<string, number>;
+type Values = Record<string, GroupLimit | boolean>;
 
 /**
  * `error.field` 收敛成表单里的短名。
@@ -315,7 +316,17 @@ export function PolicyForm({
     kind === 'bool' ? Boolean(values[key]) !== Boolean(initial[key]) : values[key] !== initial[key],
   ).length : 0;
 
-  const renderField = (field: PolicyField) => values && (
+  const renderField = (field: PolicyField) => values && (field.kind === 'limit' ? (
+    <details key={field.key} className="memory-form__row" open={initial?.[field.key] !== 'unlimited'}>
+      <summary>更多设置 · {field.label}</summary>
+      <label htmlFor={field.key} className="memory-form__hint">{field.hint}</label>
+      <GroupLimitInput id={field.key} disabled={disabled}
+        value={(values[field.key] ?? 'unlimited') as GroupLimit}
+        onChange={limit => {
+          if (limit !== 'inherit') setValues({ ...values, [field.key]: limit });
+        }} />
+    </details>
+  ) :
     <label key={field.key} className="memory-form__row">
       <span className="memory-form__head">
         <span className="memory-form__label">{field.label}</span>
@@ -328,7 +339,7 @@ export function PolicyForm({
             onChange={(event) =>
               setValues((current) =>
                 current
-                  ? { ...current, [field.key]: event.target.checked ? 1 : 0 }
+                  ? { ...current, [field.key]: field.key === 'group_attention_deferred' ? event.target.checked : event.target.checked ? 1 : 0 }
                   : current,
               )
             }
@@ -338,7 +349,7 @@ export function PolicyForm({
             className="memory-form__input"
             type="time"
             disabled={disabled}
-            value={minutesToHhmm(values[field.key] ?? 0)}
+            value={minutesToHhmm(Number(values[field.key] ?? 0))}
             onChange={(event) =>
               setValues((current) =>
                 current
@@ -352,7 +363,7 @@ export function PolicyForm({
             className="memory-form__input"
             type="number"
             disabled={disabled}
-            value={values[field.key] ?? ''}
+            value={String(values[field.key] ?? '')}
             step={field.step ?? 'any'}
             min={field.min}
             max={field.max}
