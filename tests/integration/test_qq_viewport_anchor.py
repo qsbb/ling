@@ -43,6 +43,39 @@ def _view(win):
     return QQViewport(win.id, win.actor_id, INSTANCE, RECEIVER)
 
 
+async def test_backfilled_quote_is_readable_but_only_a_new_arrival_interrupts_delivery(postgres_session_factory):
+    from ling.kernel.group_arrivals import inputs_current
+
+    async with postgres_session_factory() as db:
+        group = _window("100200321")
+        db.add(group)
+        await db.flush()
+        question = await _post(db, group, 1)
+        await db.flush()
+        view = _view(group)
+        await view.navigate(db, anchor_id=question.id)
+        through = view.page_end_sequence
+        assert through == 1
+        old = await _post(db, group, 2)
+        old.text = "[file]"
+        old.attention_state = "seen"
+        old.handled_reason = "quoted_file_backfill"
+        await db.flush()
+        quoted = await _view(group).navigate(db, anchor_id=old.id)
+        assert quoted["messages"][-1]["text"] == old.text
+        assert await view.newer_group_inputs(db, through) == set()
+        for boundary in (through, 0):
+            assert await inputs_current(db, group.id, through=boundary, admitted=(question.id,), browse=None)
+
+        fresh = await _post(db, group, 3)
+        fresh.text = old.text
+        fresh.attention_state = "seen"
+        await db.flush()
+        assert await view.newer_group_inputs(db, through) == {fresh.id}
+        for boundary in (through, 0):
+            assert not await inputs_current(db, group.id, through=boundary, admitted=(question.id,), browse=None)
+
+
 async def test_first_page_ends_at_poll_target_even_after_a_full_screen_of_new_arrivals(postgres_session_factory):
     async with postgres_session_factory() as db:
         group = _window("100200310")

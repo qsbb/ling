@@ -2,7 +2,7 @@
 
 import hashlib
 
-from sqlalchemy import select
+from sqlalchemy import ColumnElement, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
 
@@ -12,9 +12,15 @@ FOCUSED_ACCOUNT_KEY = "qq_focused_group_sender"
 PLATFORM_MESSAGE_ID_SCOPE = "platform_msgid"
 PLATFORM_MESSAGE_ORIGIN_SCOPE = "platform_message_origin"
 ONEBOT_VIEW_SOURCE_SCOPE = "onebot_view_source"
+QUOTED_FILE_BACKFILL = "quoted_file_backfill"
 ONEBOT_ANONYMOUS_SENDER = "-"
 # Older OneBot implementations used this number as the group-anonymous placeholder.
 ONEBOT_ANONYMOUS_SENDER_IDS = frozenset({ONEBOT_ANONYMOUS_SENDER, "80000000"})
+
+
+def group_input_after(sequence: int) -> ColumnElement[bool]:
+    """A recovered quote gets a new sequence, but is still part of the original input."""
+    return (Message.sequence > sequence) & Message.handled_reason.is_distinct_from(QUOTED_FILE_BACKFILL)
 
 
 def notification_key(legacy: str, receiver: str | None, window_ref: str) -> str:

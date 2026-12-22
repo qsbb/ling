@@ -28,7 +28,11 @@ from ling.infra.models import (
     OneBotRecoveryRoute,
     Window,
 )
-from ling.infra.platform_messages import PLATFORM_MESSAGE_ID_SCOPE, recall_keys
+from ling.infra.platform_messages import (
+    PLATFORM_MESSAGE_ID_SCOPE,
+    QUOTED_FILE_BACKFILL,
+    recall_keys,
+)
 from ling.infra.security import new_id
 from ling.kernel.onebot_group_pilot import Pilot, dispatch, spellings
 from ling.kernel.onebot_recovery import _lock_receiver, _observable, _stable_id
@@ -324,7 +328,7 @@ async def recover_file_quote(
             text="[file]",
             origin=Origin.external_observation,
             attention_state="seen",
-            handled_reason="quoted_file_backfill",
+            handled_reason=QUOTED_FILE_BACKFILL,
             sender_subject_id=author,
         )
         row = await db.get(Message, msg.message_id)

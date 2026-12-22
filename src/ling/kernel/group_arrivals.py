@@ -49,6 +49,7 @@ async def inputs_current(session, window_id: str, *, through: int, admitted: tup
 
     from ling.domains.conversation.service import visible_to_model
     from ling.infra.models import Message
+    from ling.infra.platform_messages import group_input_after
     from ling.settings.connector_overrides import visible_group_sender
 
     if browse is not None and getattr(browse, "participation", None) and not browse.preselected:
@@ -63,7 +64,7 @@ async def inputs_current(session, window_id: str, *, through: int, admitted: tup
         return not admitted
     return not await session.scalar(select(Message.id).where(
         Message.window_id == window_id, Message.role == "user", Message.state == "completed",
-        Message.sequence > through, Message.id.not_in(admitted),
+        group_input_after(through), Message.id.not_in(admitted),
         Message.retracted_at.is_(None), Message.recalled_at.is_(None), visible_to_model(),
         await visible_group_sender(session, window_id),
     ).limit(1))

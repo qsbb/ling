@@ -38,6 +38,7 @@ from ling.infra.platform_messages import (
     ONEBOT_ANONYMOUS_SENDER_IDS,
     ONEBOT_VIEW_SOURCE_SCOPE,
     PLATFORM_MESSAGE_ID_SCOPE,
+    group_input_after,
 )
 from ling.infra.security import new_id
 from ling.kernel.group_context import mention_targets, quoted_author
@@ -198,7 +199,7 @@ class QQViewport:
         if seen and set(await db.scalars(ids.where(Message.id.in_(seen)))) != seen:
             return None
         return set(await db.scalars(ids.where(
-            Message.sequence > through, Message.id.not_in(seen),
+            group_input_after(through), Message.id.not_in(seen),
         ).limit(self.size + 1)))
 
     async def witnessed_turn(self, db: AsyncSession, turn_id: str) -> str | None:
