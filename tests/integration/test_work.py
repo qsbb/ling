@@ -19,9 +19,11 @@ class Model:
     def __init__(self, *script):
         self.script = list(script)
         self.inputs = []
+        self.rules = []
 
     async def stream(self, config, *, messages, **kwargs):
         self.inputs.append(json.loads(messages[-1].content))
+        self.rules.append(messages[0].content)
         reply = self.script.pop(0)
         if callable(reply):
             reply = await reply()
@@ -399,6 +401,8 @@ async def test_internal_siblings_and_review(logged_in):
     for _ in range(3):
         await advance(env.settings, parent)
     assert (await get(env, wid))["state"] == "children"
+    assert "delegate" in parent.inputs[0]["动作"] and "delegate" in parent.rules[0]
+    assert "dismiss" not in parent.rules[0] and "dismiss" in parent.rules[1]
     entered = asyncio.Event()
     both = asyncio.Event()
 
@@ -460,6 +464,7 @@ async def test_single_shared_budget_and_agent_off(logged_in):
     off = Model(dict(action="delegate", runner="internal", text="不可用"))
     await advance(env.settings, off)
     assert "delegate" not in off.inputs[0]["动作"]
+    assert "delegate" not in off.rules[0] and "write" in off.rules[0]
     assert not await children.advance(env.settings, off)
 
 

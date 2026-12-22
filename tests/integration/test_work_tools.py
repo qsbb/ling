@@ -35,6 +35,7 @@ async def test_work_direct_tools_without_any_assistant(logged_in):
     view = m.inputs[0]
     assert not view["可用助手"] and "delegate" not in view["动作"]
     assert "invoke" in view["动作"]
+    assert "invoke" in m.rules[0] and "delegate" not in m.rules[0] and "read_tool" not in m.rules[0]
     assert {item["id"] for item in view["可用工具"]} == {"clock.now", "work.inspect"}
     item = await get(e, wid)
     attempt = next(x for x in item["attempts"] if x["runner"] == "tool")
@@ -46,6 +47,7 @@ async def test_work_direct_tools_without_any_assistant(logged_in):
     await command(e, wid, "resume")
     second = Model(invoke("clock.now", tz="Asia/Tokyo"))
     assert await advance(e.settings, second)
+    assert "read_tool" in second.inputs[0]["动作"] and "read_tool" in second.rules[0]
     obs = second.inputs[0]["上一步观察"]
     assert obs["outcome"] == "succeeded" and obs["call"] == attempt["id"]
     assert "-原站" in obs["data"] and "+新站" in obs["data"]
