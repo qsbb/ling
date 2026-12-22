@@ -182,17 +182,17 @@ export const VOICE_KIND_OPTIONS: readonly VoiceKindOption[] = [
   {
     value: 'minimax_tts',
     label: 'MiniMax',
-    detail: '手填 voice_id；可另行调整语速、音量、音高与情绪。',
+    detail: '填入 voice_id，可调语速、音量、音高和情绪。',
   },
   {
     value: 'fishaudio_tts',
     label: 'FishAudio',
-    detail: '手填 reference_id，只此一项；这家没有语速/音量/音高参数。',
+    detail: '填入 reference_id。',
   },
   {
     value: 'mimo_tts',
     label: '小米 MiMo',
-    detail: '上传一段参考音频，用它的音色说话；不需要填 ID。',
+    detail: '上传参考音频。',
   },
 ];
 

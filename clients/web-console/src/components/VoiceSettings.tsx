@@ -178,10 +178,7 @@ export function VoiceSettings({
       {/* ---------------------------------------------------------- 音色 */}
       <section className="voice-form__block" data-testid="voice-voice">
         <h2 className="voice-form__title">她用谁的声音</h2>
-        <p className="voice-form__intro">
-          三家音色参数各管各的：同一个名字在三家是不同的值，页面不会替你翻译，也不会跨家预填。
-          不选就等于不使用音色。
-        </p>
+        {kind !== null && <p className="voice-form__intro">切换服务会清空当前音色参数。</p>}
 
         <div className="voice-form__choices voice-form__choices--kinds" role="radiogroup" aria-label="音色类型">
           <label
@@ -199,9 +196,8 @@ export function VoiceSettings({
             />
             <span className="voice-form__choice-body">
               <span className="voice-form__choice-label">不使用音色</span>
-              <span className="voice-form__choice-detail">
-                她会只发文字。这是默认状态，也是最不会出错的状态。
-              </span>
+              {kind === null && <span className="voice-form__choice-detail" role="status"
+                data-testid="voice-not-configured">当前只发文字</span>}
             </span>
           </label>
           {VOICE_KIND_OPTIONS.map((option) => (
@@ -226,13 +222,6 @@ export function VoiceSettings({
             </label>
           ))}
         </div>
-
-        {/* 没选 kind：**一个音色字段都不显示**，并如实说"只会发文字"。 */}
-        {kind === null ? (
-          <p className="voice-form__note" role="status" data-testid="voice-not-configured">
-            还没有配音色：她现在只会发文字。选了上面任意一家，下面的参数才会出现并生效。
-          </p>
-        ) : null}
 
         {/* ------------------------------------------------ MiniMax / FishAudio */}
         {kind === 'minimax_tts' || kind === 'fishaudio_tts' ? (
