@@ -26,12 +26,16 @@ from ling.domains.conversation.service import (
 )
 from ling.infra.models import (
     IdempotencyKey,
+    MediaEvidenceRow,
+    MemoryPurgeTombstone,
     Message,
     MessageAttachment,
     OneBotRecoveryInput,
     OneBotRecoveryReceiver,
     OneBotRecoveryRoute,
+    Turn,
     Window,
+    utcnow,
 )
 from ling.infra.platform_messages import (
     ONEBOT_ANONYMOUS_SENDER,
@@ -135,6 +139,8 @@ class QQViewport:
         self.page_quotes: dict[str, str] = {}
         self._messages: dict[str, str] = {}
         self._items: dict[tuple[str, int], str] = {}
+        self.picture_sources: set[str] = set()
+        self.picture_attachments: set[str] = set()
 
     @property
     def page_end_sequence(self) -> int:
@@ -265,8 +271,61 @@ class QQViewport:
         ).execution_options(populate_existing=True))
         return (line[0], a) if a else None
 
+    async def _group_pictures(
+        self, db: AsyncSession, window: Window, attachments: list[str],
+    ) -> dict[str, dict[str, Any]]:
+        """Only already-described items from the actual opening page. Never fetch on display."""
+        from ling.domains.conversation.context_sources import media_source_available
+        from ling.domains.media.service import ORIGIN_MODEL
+        from ling.kernel.context import DEFAULT_BUDGETS, estimate_tokens
+        from ling.kernel.onebot_group_pilot import current_worker_source
+
+        query = await self._query(db, group_only=True, require_binding=not window.platform_account_ref)
+        if query is None:
+            return {}
+        a, e = MessageAttachment, MediaEvidenceRow
+        forgotten = select(MemoryPurgeTombstone.id).where(
+            MemoryPurgeTombstone.subject_id == Message.sender_subject_id,
+            MemoryPurgeTombstone.requested_at >= Message.created_at,
+        ).correlate(Message).exists()
+        # Match the evidence to the author and original event as well as the numbered attachment.
+        rows = await db.execute(query.join(a, a.message_id == Message.id).join(
+            e, e.id == a.evidence_id,
+        ).outerjoin(Turn, Turn.id == Message.turn_id).where(
+            a.id.in_(attachments), a.actor_id == self.actor_id, a.window_id == window.id,
+            a.platform_ref["receiver"].as_string() == self.receiver,
+            a.platform_ref["instance"].as_string() == self.instance,
+            e.actor_id == self.actor_id, e.window_id == window.id,
+            e.subject_id == Message.sender_subject_id, e.kind == a.kind,
+            or_(e.source_event_id == Turn.client_turn_id, e.source_event_id == func.concat("message:", Message.id),
+                e.source_event_id == func.concat(self.receiver, ":", query.selected_columns.mid)),
+            e.description.is_not(None), e.describe_failed_at.is_(None),
+            media_source_available(now=utcnow()), ~forgotten,
+        ).with_only_columns(
+            Message.id, a.id, e.id, e.description_origin, e.description,
+        ).order_by(Message.sequence.desc(), a.ordinal))
+        remaining = DEFAULT_BUDGETS["media"]
+        allowed: dict[str, bool] = {}
+        previews: dict[str, dict[str, Any]] = {}
+        for message_id, aid, evidence_id, origin, body in rows:
+            if message_id not in allowed:
+                allowed[message_id] = await current_worker_source(db, window, message_id)
+            if not allowed[message_id] or not body:
+                continue
+            self.picture_sources.update((f"message:{message_id}", f"media:{evidence_id}"))
+            text = hide_link_locations(body)
+            field = "visual_inference" if origin == ORIGIN_MODEL else "description"
+            cost = estimate_tokens(text)
+            if cost <= remaining:
+                previews[aid] = {field: text}
+                remaining -= cost
+            else:
+                previews[aid] = {"description_omitted": True}
+        return previews
+
     async def navigate(self, db: AsyncSession, action: str = "current",
-                       message_id: str | None = None, *, anchor_id: str | None = None) -> dict[str, Any]:
+                       message_id: str | None = None, *, anchor_id: str | None = None,
+                       picture_context: bool = False) -> dict[str, Any]:
         """Only the trusted caller may end the first group page at a local source."""
         unavailable = {"state": "unavailable", "messages": []}
         if anchor_id is not None and (
@@ -416,6 +475,15 @@ class QQViewport:
         counts = Counter(mid for _, mid, _ in rows)
         counts.update(mid for item in own for mid in item.platform_ids)
         page = {mid: row.id for row, mid, _ in rows if counts[mid] == 1}
+        previews = {}
+        if group and picture_context:
+            # The screen owns all visible pictures, even when a prior read is no longer authorized.
+            self.picture_attachments = {
+                a.id for items in by_message.values() for a in items if a.kind in {"image", "emoji"}
+            }
+            pictures = [a.id for source in page.values() for a in by_message[source] if a.kind in {"image", "emoji"}]
+            if pictures:
+                previews = await self._group_pictures(db, window, pictures)
         self_by_mid = {
             mid: item.message.message_id for item in own for mid in item.platform_ids if counts[mid] == 1
         }
@@ -433,7 +501,7 @@ class QQViewport:
                 num = a.ordinal + 1
                 self._items[mid, num] = a.id
                 chips.append({"number": num, "kind": a.kind, "name": _label(a.display_name, 150),
-                              "size_bytes": a.size_bytes})
+                              "size_bytes": a.size_bytes, **previews.get(a.id, {})})
             name, account = members[row.id]
             entry = {
                 "message_id": mid, "sender": name, "sender_account": account,

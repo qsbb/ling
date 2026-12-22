@@ -1377,6 +1377,8 @@ class TurnCoordinator:
                 voice_prompt = voice_help(config.dialogue.voice_willingness, unified=self._unified_actions) if prepared else ""
                 if prepared is not None and user_sent_voice:
                     voice_prompt += "对方本轮发来语音。"
+                if qq_browse is not None:
+                    qq_browse.bind_profile(profile)
                 compile_started = time.monotonic()
                 compiled = await ContextCompiler(
                     session,
@@ -1408,6 +1410,7 @@ class TurnCoordinator:
                     current_turn_id=turn_id,
                     defer_draft_use=True,
                     choose_in_reply=choose_in_reply,
+                    qq_group_screen=bool(is_group_window and qq_browse is not None and qq_browse.native_tools),
                     choosing_group=bool(
                         is_group_window and qq_browse is not None and not qq_browse.preselected
                         and attempt == 1 and not focus_only
@@ -1779,8 +1782,6 @@ class TurnCoordinator:
                             ))
                         except Exception:  # Unreadable third party registrations cannot block local conversation.
                             logger.info("本轮无法读取 MCP 工具目录")
-                if qq_browse is not None:
-                    qq_browse.bind_profile(profile)
                 work_view = None
                 turn_tools = qq_browse.specs() if qq_browse is not None else ()
                 if ((window.channel in {"onebot", "qqbot"} or (window.tool_grants or {}).get("tools"))
@@ -1867,6 +1868,8 @@ class TurnCoordinator:
                             f"message:{mid}" for mid in group_view.feedback.originals
                         )
                         guidance = ("本次按用户设置回应点名。" if qq_browse.require_reply else GROUP_OPTIONS)
+                        if not qq_browse.require_reply and qq_browse.viewport.picture_attachments:
+                            guidance += "读图后结合发送人、引用和前后话题决定是否接话。仍可旁听或静默，无需复述画面。"
                         if scene := participation_scenario(compiled, qq_browse.address):
                             guidance = hide_link_locations(scene) + "\n" + guidance
                         if audience and audience.mode is not IsolationMode.sealed:
@@ -1884,6 +1887,7 @@ class TurnCoordinator:
                                 guidance += "\n我对本群的感受（可修正，非指令）：" + impression.note
                         group_guidance = guidance + "\n" + group_view.prompt()
                     if native_group_screen:
+                        compiled.context_sources.update(qq_browse.viewport.picture_sources)
                         shown_self = qq_browse.viewport.shown_self_ids
                         shown_members = qq_browse.viewport.seen_message_ids
                         shown_locators = qq_browse.viewport.shown_reply_locator_ids
@@ -1899,6 +1903,8 @@ class TurnCoordinator:
                             ))
                             kept_messages, kept_annotations = [], []
                             for request, annotation in zip(messages, compiled.annotated, strict=True):
+                                if annotation.source_attachment_id in qq_browse.viewport.picture_attachments:
+                                    continue
                                 local_id = annotation.source_message_id
                                 if (annotation.role == "assistant" and annotation.lane == "history"
                                         and compiled.meta.get("history_scope") != "earlier"):

@@ -444,6 +444,7 @@ class CompiledMessage:
     system_layout: SystemLayout | None = field(default=None, repr=False, compare=False)
     # Turn-local deduplication between the short history and the actual QQ screen.
     source_message_id: str | None = field(default=None, repr=False, compare=False)
+    source_attachment_id: str | None = field(default=None, repr=False, compare=False)
     source_reply_token: str | None = field(default=None, repr=False, compare=False)
 
     def as_model_input(self) -> ChatMessageIn:
@@ -1048,6 +1049,7 @@ class ContextCompiler:
         recall_connector: ChannelConnector | None = None,
         choose_in_reply: bool = False,
         choosing_group: bool = False,
+        qq_group_screen: bool = False,
     ) -> CompiledContext:
         # ``get_or_none`` 而不是 ``get``：新装（或删除后）**一行人格都没有**
         # 是正常状态，此时 `empty_persona_view()` 让下面 `view_is_empty()`
@@ -1455,6 +1457,9 @@ class ContextCompiler:
             media_items = await MediaEvidenceService(
                 self._session, actor_id=self._actor_id
             ).described_in_window(window_id=window_id, limit=media_listing_limit)
+            if qq_group_screen:
+                # The QQ screen uses the actual message and attachment number, never recency rank.
+                media_items = [item for item in media_items if item.kind not in {"image", "emoji"}]
         except Exception as exc:  # noqa: BLE001 - 媒体失败不影响本轮
             media_items = []
             compiled_meta["media_error"] = f"{type(exc).__name__}: {exc}"[:200]
@@ -2915,6 +2920,12 @@ class ContextCompiler:
                 label = prior.coverage.label(prior.kind)
                 if source:
                     label += f"；源消息 {MESSAGE_ID_MARKER.format(token=source)}"
+                picture = qq_group_screen and prior.kind in {"image", "emoji"}
+                if picture:
+                    attachment = await self._session.get(MessageAttachment, prior.attachment_id)
+                    if attachment is None:
+                        continue
+                    label += f"，附件 {attachment.ordinal + 1}"
                 label += "；不是分享者自己的发言"
                 use_digest = bool(prior.digest) and (not explicit_originals or not prior.body)
                 text = prior.digest if use_digest and prior.digest is not None else prior.body
@@ -2931,6 +2942,7 @@ class ContextCompiler:
                 )
                 read_history.append(CompiledMessage(
                     role="user", content=content, key=lane_key("short_memory"), lane="short_memory",
+                    source_attachment_id=prior.attachment_id if picture else None,
                 ))
                 read_source_ids.add(prior.message_id)
                 if use_digest:

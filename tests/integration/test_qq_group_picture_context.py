@@ -14,6 +14,7 @@ from sqlalchemy import select
 
 from ling.infra.db import session_scope
 from ling.infra.models import (
+    MediaEvidenceRow,
     Message,
     MessageAttachment,
     OneBotRecoveryInput,
@@ -58,10 +59,13 @@ async def group(logged_in, endpoint, monkeypatch, enabled_group_replies):
             {"profile": key, "provider_id": "fixture", "model_id": "fixture-chat"}
             for key in ("dialogue.fast", "dialogue.group", "memory.extract", "perception.vision")
         ],
-        "dialogue": {"inbound_merge_enabled": False, "group_attention_deferred": False},
+        "dialogue": {"inbound_merge_enabled": False, "group_attention_deferred": False,
+                     "group_mention_requires_reply": True},
     }))
     await _grant_inbound(env)
     sent, fetched = [], []
+    fetching, release = asyncio.Event(), asyncio.Event()
+    release.set()
 
     async def platform(request):
         action = request.url.path.rsplit("/", 1)[-1]
@@ -72,6 +76,8 @@ async def group(logged_in, endpoint, monkeypatch, enabled_group_replies):
 
     async def fetch(ref):
         fetched.append(ref)
+        fetching.set()
+        await asyncio.wait_for(release.wait(), 15)
         return PNG, "image/png"
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(platform)) as http:
@@ -97,18 +103,24 @@ async def group(logged_in, endpoint, monkeypatch, enabled_group_replies):
             async with websockets.connect(f"ws://127.0.0.1:{port}", additional_headers={
                 "Authorization": "Bearer offline", "X-Self-ID": RECEIVER,
             }) as socket:
-                async def post(mid, parts, *steps, sender=SENDER, room=GROUP):
-                    endpoint.requests.clear()
-                    endpoint.script[:] = [*steps, _answer("null")]
+                async def send(mid, parts, *, sender=SENDER, room=GROUP):
                     await socket.send(json.dumps({
                         **_message(mid, "", group=room), "time": int(time.time()),
                         "user_id": sender, "message": parts,
                     }))
+
+                async def post(mid, parts, *steps, **kwargs):
+                    endpoint.requests.clear()
+                    endpoint.script[:] = [*steps, _answer("null")]
+                    await send(mid, parts, **kwargs)
                     result = await asyncio.wait_for(done.get(), timeout=30)
                     assert result and result["accepted"], result
                     return result
 
-                yield SimpleNamespace(post=post, sent=sent, fetched=fetched, calls=endpoint.requests)
+                yield SimpleNamespace(
+                    post=post, sent=sent, fetched=fetched, calls=endpoint.requests,
+                    send=send, fetching=fetching, release=release, done=done,
+                )
         finally:
             await server.stop()
 
@@ -173,3 +185,128 @@ async def test_read_requires_the_current_group_receipt_and_receiver(group):
             assert await reads(), key
         ctx.read_observations = [{**ctx.read_observations[0], "platform_id": "21439"}]
         assert not await reads()
+
+
+def _screen(messages):
+    opening = '<external_data kind="qq_viewport" untrusted="true">'
+    [text] = [m["content"] for m in messages if opening in m["content"]]
+    return json.loads(text.split(opening, 1)[1].split("</external_data>", 1)[0])["messages"]
+
+
+async def test_album_stays_with_original_sender_and_numbers_after_listening(group):
+    await group.post(21436, "前面说的是雨具。", _answer(LISTEN), sender=SENDER + 1)
+    descriptions = [BLUE, "白色雨衣。", "黑色胶鞋。", "粉色小伞。"]
+    steps = [step for n in (3, 1, 4, 2)
+             for step in (_open(21437, n), _answer(descriptions[n - 1]))]
+    await group.post(21437, [pic(f"{i}.png") for i in range(1, 6)], *steps, _answer(LISTEN))
+    before, photo = _screen(group.calls[0]["messages"])
+    assert "雨具" in before["text"] and before["sender_account"] != photo["sender_account"]
+    assert all("visual_inference" not in item for item in photo["attachments"])
+    decision = group.calls[8]["messages"]
+    tools = [json.loads(json.loads(m["content"])["data"]) for m in decision if m["role"] == "tool"]
+    assert len(tools) == 4
+    await group.post(21438, "第一张和第四张有什么不同？", _answer(LISTEN), sender=SENDER + 1)
+    follow = group.calls[0]["messages"]
+    first, album, last = _screen(follow)
+    assert [m["message_id"] for m in (first, album, last)] == ["21436", "21437", "21438"]
+    assert first["sender_account"] == last["sender_account"] != album["sender_account"]
+    assert "雨具" in first["text"] and "第四张" in last["text"]
+    assert [(a["number"], a.get("visual_inference")) for a in album["attachments"]] == list(
+        enumerate([*descriptions, None], 1)
+    )
+    assert all(json.dumps(follow, ensure_ascii=False).count(d) == 1 for d in descriptions)
+    for item, n in zip(tools, (3, 1, 4, 2), strict=True):
+        assert (item["message_id"], item["item_number"]) == ("21437", n)
+        assert descriptions[n - 1] in item["body"]
+    assert "读图后" in str(decision) and "旁听" in str(decision)
+    assert group.fetched == ["3.png", "1.png", "4.png", "2.png"]
+    assert not group.sent
+
+
+async def test_quoted_picture_keeps_explicit_mention_policy_and_records_sources(group):
+    await group.post(21437, [pic()], _open(21437, 1), _answer(BLUE), _answer(LISTEN))
+    result = await group.post(21438, [
+        {"type": "reply", "data": {"id": "21437"}},
+        {"type": "at", "data": {"qq": RECEIVER}},
+        {"type": "text", "data": {"text": "这把伞是什么颜色？"}},
+    ], _answer(REPLY), sender=SENDER + 1)
+    messages = group.calls[0]["messages"]
+    photo, question = _screen(messages)
+    assert question["quote_message_id"] == photo["message_id"] == "21437"
+    assert photo["sender_account"] != question["sender_account"]
+    assert "按用户设置回应点名" in str(messages) and "仍可旁听或静默" not in str(messages)
+    assert str(messages).count(BLUE) == 1
+    assert result["delivered"] and len(group.sent) == 1 and group.fetched == ["photo.png"]
+    async with session_scope() as db:
+        attachment = (await db.scalars(select(MessageAttachment))).one()
+        reply = (await db.scalars(select(Message).where(Message.role == "actor"))).one()
+        assert {f"message:{attachment.message_id}", f"media:{attachment.evidence_id}"} <= set(reply.context_sources)
+
+
+@pytest.mark.parametrize("change", ["revoke", "withdraw", "wrong_event", "other_group"])
+async def test_picture_cannot_reappear_through_another_context_lane(group, logged_in, change):
+    await group.post(21437, [pic()], _open(21437, 1), _answer(BLUE), _answer(LISTEN))
+    await group.post(21438, "接着看刚才的图片。", _answer(LISTEN))
+    assert BLUE in str(group.calls[0]["messages"])
+    if change == "revoke":
+        await _grant_inbound(logged_in, granted=False)
+        await _grant_inbound(logged_in)  # A new grant must not revive earlier descriptions.
+    elif change == "withdraw":
+        async with session_scope() as db:
+            attachment = (await db.scalars(select(MessageAttachment))).one()
+            source = await db.get_one(Message, attachment.message_id)
+            source.retracted_at = source.created_at
+    elif change == "wrong_event":
+        async with session_scope() as db:
+            evidence = (await db.scalars(select(MediaEvidenceRow))).one()
+            evidence.source_event_id = f"{RECEIVER}:21438"
+    await group.post(21439, "还记得之前的图片吗？", _answer(LISTEN),
+                     room=GROUP + 1 if change == "other_group" else GROUP)
+    messages = group.calls[0]["messages"]
+    assert "还记得" in str(messages) and BLUE not in str(messages)
+    assert group.fetched == ["photo.png"] and not group.sent
+
+
+async def test_omitted_description_keeps_its_number_and_can_be_reopened(group, monkeypatch):
+    from ling.kernel.context import DEFAULT_BUDGETS, estimate_tokens
+
+    other = "黑色胶鞋。"
+    await group.post(21437, [pic(), pic("boots.png")], _open(21437, 1), _answer(BLUE),
+                     _open(21437, 2), _answer(other), _answer(LISTEN))
+    monkeypatch.setitem(DEFAULT_BUDGETS, "media", estimate_tokens(BLUE))
+    await group.post(21438, "再看第二张。", _open(21437, 2), _answer(LISTEN))
+    first = group.calls[0]["messages"]
+    shown, omitted = _screen(first)[0]["attachments"]
+    assert shown["number"] == 1 and shown["visual_inference"] == BLUE
+    assert omitted["number"] == 2 and omitted["description_omitted"]
+    assert other not in str(first)
+    reopened = group.calls[1]["messages"][-1]
+    assert reopened["role"] == "tool" and other in reopened["content"]
+    assert group.fetched == ["photo.png", "boots.png"] and not group.sent
+
+
+async def test_correction_during_photo_download_reaches_choice_with_the_open_result(group):
+    correction = "发错图了，先别回。"
+    group.release.clear()
+    pending = asyncio.create_task(group.post(
+        21437, [pic()], _open(21437, 1), _answer(BLUE), _answer(REPLY), _answer(LISTEN), _answer(LISTEN),
+    ))
+    try:
+        await asyncio.wait_for(group.fetching.wait(), 10)
+        await group.send(21438, correction)
+        async with asyncio.timeout(10):
+            while True:
+                async with session_scope() as db:
+                    if await db.scalar(select(Message.id).where(Message.text == correction)):
+                        break
+                await asyncio.sleep(0.025)
+    finally:
+        group.release.set()
+        await pending
+    assert (await asyncio.wait_for(group.done.get(), 30))["accepted"]
+    initial, updated = [request["messages"] for request in group.calls
+                        if any(m["role"] == "tool" for m in request["messages"])]
+    assert correction not in str(initial) and BLUE in str(initial)
+    assert correction in str(updated) and BLUE in str(updated)
+    assert "这把伞是蓝色的" not in str(updated)
+    assert not group.sent and group.fetched == ["photo.png"]
