@@ -1551,7 +1551,7 @@ export type PersonaSummary = Persona & {
    * 没有摘要时靠它说明"写了 N 字，点开看"。为 0 = 真的没写。
    */
   system_prompt_chars?: number;
-  /** `PersonaListItem.has_content`：与注入侧 `persona_is_empty()` 同一个判据。 */
+  /** 列表可确认的设定，含场景补充。某一轮的可用内容另按受众和用途选择。 */
   has_content?: boolean;
   trait_count?: number;
   boundary_count?: number;

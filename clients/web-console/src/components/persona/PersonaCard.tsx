@@ -162,7 +162,7 @@ export function PersonaCard({
           className="persona-card__summary persona-card__summary--empty"
           data-testid={`persona-summary-${id}`}
         >
-          （未设置人设：不会注入任何角色设定）
+          未设置人设正文或通用设定
         </p>
       )}
 

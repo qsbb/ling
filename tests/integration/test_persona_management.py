@@ -131,6 +131,16 @@ async def test_list_card_hides_prompt_body(logged_in: TestEnv) -> None:
     assert card["has_content"] is True
 
 
+async def test_list_card_includes_scenarios_but_does_not_expose_them(logged_in: TestEnv) -> None:
+    created = await logged_in.client.post("/v1/personas", json={
+        "display_name": "小禾", "scenario_prompts": {"group_mentioned": "点我时再聊陶艺"},
+    })
+    assert created.status_code == 201
+    card = (await logged_in.client.get("/v1/personas")).json()["items"][0]
+    assert card["has_content"] and card["scenario_count"] == 1 and card["system_prompt_chars"] == 0
+    assert "点我时再聊陶艺" not in str(card)
+
+
 async def test_empty_persona_card_reports_no_content(logged_in: TestEnv) -> None:
     """只有名字、三列全空 → `has_content=false`（与注入侧同一条判据）。"""
     created = await logged_in.client.post("/v1/personas", json={"display_name": "空壳"})

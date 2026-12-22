@@ -489,7 +489,7 @@ describe('无人设时的空状态', () => {
     const prompt = page.getByTestId('persona-field-system-prompt');
     // 关键回归：不许预填任何"默认人设"。
     expect(await prompt.inputValue()).toBe('');
-    expect(await prompt.getAttribute('placeholder')).toContain('不填则不注入人设');
+    expect(await prompt.getAttribute('placeholder')).toContain('留空只省略这段正文');
     expect(await page.getByTestId('persona-field-name').inputValue()).toBe('');
     expect(await page.getByTestId('persona-field-boundaries').inputValue()).toBe('');
     // traits：框里是合法的 `{}`，但**不是用户写的**——placeholder 在，提醒"没写过"。

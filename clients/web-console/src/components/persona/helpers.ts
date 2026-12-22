@@ -19,10 +19,11 @@ export function scenarioDraftsFrom(persona: Persona): Record<string, string> {
 }
 
 export function personaHasContent(persona: PersonaSummary): boolean {
-  if (typeof persona.system_prompt === 'string') {
-    return persona.system_prompt.trim() !== '';
-  }
   if (persona.has_content !== undefined) return persona.has_content === true;
+  if (persona.trait_count || persona.boundary_count || persona.scenario_count) return true;
+  if (Object.keys(persona.traits ?? {}).length || persona.boundaries?.some((text) => text.trim())) return true;
+  if (Object.values(persona.scenario_prompts ?? {}).some((text) => text.trim())) return true;
+  if (typeof persona.system_prompt === 'string') return persona.system_prompt.trim() !== '';
   const chars = persona.system_prompt_chars;
   if (typeof chars === 'number') return chars > 0;
   return true;

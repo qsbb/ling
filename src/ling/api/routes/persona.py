@@ -83,8 +83,8 @@ class PersonaListItem(BaseModel):
 
     ``is_active`` 由服务端算：前端自己拿 ``GET /persona`` 的 id 去比也可以，
     但"当前是谁"的判据只能有一份（见 `domains/persona/current.py`）。
-    ``has_content`` 用的就是 `persona_is_empty()` 同一个判据——它决定卡片上
-    显示"暂未填写"还是"已写 N 字"，与注入侧是否真的会注入**是同一个答案**。
+    ``has_content`` 表示列表可确认的设定，包括场景补充。它不披露私密档案，
+    也不保证每个场景都能读到这些内容。
     """
 
     persona_id: str
@@ -163,7 +163,7 @@ def _item(view: PersonaView, *, active_id: str) -> PersonaListItem:
         name=view.name,
         display_name=view.display_name,
         is_active=view.persona_id == active_id,
-        has_content=not view_is_empty(view, profile_text=shared_profile),
+        has_content=bool(view.scenario_prompts) or not view_is_empty(view, profile_text=shared_profile),
         system_prompt_chars=len(view.system_prompt or ""),
         trait_count=len(view.traits or {}),
         boundary_count=len(view.boundaries or []),

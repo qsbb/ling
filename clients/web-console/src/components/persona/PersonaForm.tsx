@@ -233,7 +233,7 @@ export function PersonaForm({
             rows={8}
             maxLength={8000}
             value={systemPrompt}
-            placeholder="不填则不注入人设：模型只会收到功能提示词，不会扮演任何角色。"
+            placeholder="留空只省略这段正文。特质、边界、档案和场景补充仍可按用途生效。"
             onChange={(event) => setSystemPrompt(event.target.value)}
             data-testid="persona-field-system-prompt"
           />

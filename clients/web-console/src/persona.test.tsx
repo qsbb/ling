@@ -287,7 +287,15 @@ describe('人格卡片渲染', () => {
     expect(other).not.toContain('persona-card--active');
   });
 
-  it('system_prompt 为空时显示灰色「未设置人设」，不是空白', () => {
+  it('仅有场景时卡片显示已有设定，列表不展开正文', () => {
+    for (const extra of [{ scenario_prompts: { group: '群里爱聊陶艺' } }, { scenario_count: 1 }, { traits: { tone: '慢' } }]) {
+      const html = renderCard({ item: { ...ACTIVE_ITEM, system_prompt: '', ...extra } });
+      expect(html).toContain('点开查看人设内容');
+      expect(html).not.toContain('群里爱聊陶艺');
+    }
+  });
+
+  it('只有名字时显示灰色「未设置人设」', () => {
     const html = renderCard({ item: { ...ACTIVE_ITEM, system_prompt: '' } });
     expect(html).toContain('未设置人设');
     expect(html).toContain('persona-card__summary--empty');
