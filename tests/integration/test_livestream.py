@@ -578,3 +578,13 @@ async def test_native_broadcast_requires_a_single_closed_tool():
     assert await choice(proposal, closed, closed) == "unavailable"
     assert await choice(ModelChunk(delta="开播", done=True, finish_reason="stop")) == "unavailable"
     assert await choice(ModelChunk(delta="等待", done=True, finish_reason="stop")) == "wait"
+
+
+
+def test_speech_skip_is_a_complete_marker():
+    from ling.kernel.live.speech import is_speech_skip
+
+    for marker in ("跳过", "「跳过」。", "“跳过。”", '"跳过".', "  跳过！"):
+        assert is_speech_skip(marker)
+    for sentence in ("不要跳过这段", "跳过这一段。", "他说「跳过」", "跳过？"):
+        assert not is_speech_skip(sentence)

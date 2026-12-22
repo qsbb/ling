@@ -42,6 +42,11 @@ def public_speech_prompt(*, batch: bool, companion: bool) -> str:
     return audience + role + output + "这次不说话就只返回「跳过」。"
 
 
+def is_speech_skip(text: str) -> bool:
+    """Only a whole skip marker is silent. Never remove words from real speech."""
+    return text.strip(' \t\r\n「」『』“”‘’"\'。.!！…') == "跳过"
+
+
 def select_public_reply(raw: str, pending: dict) -> tuple[str, dict]:
     """Numbers are local to this witnessed batch; display names are never addresses."""
     options = pending.get("visible_comments") or []
@@ -161,7 +166,7 @@ async def build_speech(
                     selected_expires = datetime.fromisoformat(selected["at"]) + timedelta(seconds=30)
                 text = strip_bracket_tags(strip_all_markers(strip_defer_markers(output)))
                 text = " ".join(text.split())[:160]
-                if text and text != "跳过" and await allowed():
+                if text and not is_speech_skip(text) and await allowed():
                     message = await session.get(Message, speech_id)
                     if message is not None and options:
                         # A crash left audio but no bound target. Don't attach the draft
