@@ -893,6 +893,18 @@ class ConfigRevision(Base):
     note: Mapped[str | None] = mapped_column(Text, nullable=True)
 
 
+class LegacyGroupLimitSource(Base):
+    """仅供迁移 0169 回退时还原旧配置中缺省或空值的形态。"""
+
+    __tablename__ = "legacy_group_limit_sources"
+
+    revision_id: Mapped[str] = mapped_column(
+        String(64), ForeignKey("config_revisions.id", ondelete="CASCADE"), primary_key=True
+    )
+    dialogue_kind: Mapped[str] = mapped_column(Text)
+    null_limit: Mapped[bool] = mapped_column(Boolean)
+
+
 class ProviderCredential(Base):
     """供应商凭据：密文 + 后四位 + 指纹。原文永不回传浏览器/日志。"""
 
@@ -4009,6 +4021,7 @@ __all__ = [
     "AffectState",
     "CommitmentRow",
     "ConfigRevision",
+    "LegacyGroupLimitSource",
     "ConsentRule",
     "AttentionCursorRow",
     "AttentionPollLogRow",
