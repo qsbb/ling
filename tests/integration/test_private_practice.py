@@ -4,7 +4,6 @@ from __future__ import annotations
 import asyncio
 import json
 from datetime import UTC, datetime, timedelta
-from types import SimpleNamespace
 from uuid import uuid4
 
 import httpx
@@ -18,6 +17,7 @@ from ling.infra.db import session_scope
 from ling.infra.models import ActivityRow, MemoryRow, OutboxEvent
 from ling.infra.private_practice import PrivatePracticeRow
 from ling.kernel import private_practice as practice
+from ling.models.router import StreamOutcome
 from ling.ports.model import ModelChunk
 
 PATH = "/v1/private-practice"
@@ -53,7 +53,7 @@ class Model:
             self.started.set()
             await self.release.wait()
             result = self.note
-        yield ModelChunk(delta=json.dumps(result, ensure_ascii=False), done=True), SimpleNamespace(error=None)
+        yield ModelChunk(delta=json.dumps(result, ensure_ascii=False), done=True), StreamOutcome()
 
 
 @pytest.fixture

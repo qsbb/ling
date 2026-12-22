@@ -14,6 +14,7 @@ from sqlalchemy import select
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from ling.contracts.model_output import parse_model_json
 from ling.contracts.v1 import Origin, Visibility, new_id
 from ling.domains.media.service import MediaEvidenceService
 from ling.domains.media.text_reader import MAX_CHARS
@@ -41,8 +42,8 @@ _ADDRESS = re.compile(r"(?:[a-z][a-z0-9+.-]*://|www\.)" + CHAT_URL_TAIL, re.I)
 
 def _grounded_fact(raw: str, observed: str) -> str | None:
     try:
-        answer = json.loads(raw)
-    except ValueError:
+        answer = parse_model_json(raw)
+    except (ValueError, RecursionError):
         return None
     if not isinstance(answer, dict):
         return None

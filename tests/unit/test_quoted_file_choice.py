@@ -25,6 +25,7 @@ B = QuotedFileCandidate(5, "file", "B.md", None)
         (['{"action":"read","items":[5,2]}'], (A, B), False, {2, 5}),
         (['{"action":"read","items":[5]}'], (A, B), False, {5}),
         (['{"action":"read","items":[5,5]}'], (A, B), False, set()),
+        (['{"action":"skip","action":"read","items":[5]}'], (A, B), False, set()),
         (['{"action":"read","items":[5,7]}'], (A, B), False, set()),
         (['{"action":"read","items":[5,true]}'], (A, B), False, set()),
         (['{"action":"read","items":[5,2.0]}'], (A, B), False, set()),
@@ -46,11 +47,19 @@ async def test_choice_reads_only_on_small_explicit_action(chunks, candidates, im
         }
         for delta in chunks:
             yield ModelChunk(delta=delta), StreamOutcome()
+        yield ModelChunk(done=True, finish_reason="stop"), StreamOutcome()
 
     assert await choose_quoted_files(
         SimpleNamespace(stream=stream), object(), "看你有没有空过一眼",
         candidates, allow_implicit=implicit,
     ) == expected
+
+
+async def test_unfinished_choice_is_not_permission_to_open_a_quoted_file():
+    async def stream(config, *, messages, **kwargs):
+        yield ModelChunk(delta='{"action":"read","items":[2]}'), StreamOutcome()
+
+    assert not await choose_quoted_files(SimpleNamespace(stream=stream), object(), "看看", (A, B))
 
 
 async def test_failed_choice_never_authorizes_a_download_even_if_it_started_to_say_read():

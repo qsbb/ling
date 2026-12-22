@@ -24,6 +24,7 @@ from ling.domains.speech.transcription import QuotedVoiceSource, quote_was_retra
 from ling.infra.asr_jobs import AsrJob
 from ling.infra.models import MediaEvidenceRow
 from ling.infra.platform_messages import media_event_key
+from ling.models.behavior import BehaviorResponse
 from ling.ports.config import allows_model_fallback
 from ling.ports.model import ChatMessageIn, ModelError
 
@@ -113,25 +114,19 @@ async def _quoted_choice_response(
 ) -> object:
     if router is None or not text.strip():
         return None
-    chunks: list[str] = []
-    characters = 0
+    fallback = allows_model_fallback(config, "life.action")
+    response = BehaviorResponse(allow_fallback=fallback, accept_bare_done=True, limit=512)
     try:
         async with asyncio.timeout(8):
             async for chunk, outcome in router.stream(
-                config, profile="life.action", allow_fallback=allows_model_fallback(config, "life.action"),
+                config, profile="life.action", allow_fallback=fallback,
                 messages=[
                     ChatMessageIn(role="system", content=prompt),
                     ChatMessageIn(role="user", content=text),
                 ],
             ):
-                if outcome.error is not None:
-                    return None
-                if chunk.delta:
-                    characters += len(chunk.delta)
-                    if characters > 512:
-                        return None
-                    chunks.append(chunk.delta)
-        return json.loads("".join(chunks))
+                response.feed(chunk, outcome)
+        return response.decision()
     except (ModelError, TimeoutError, ValueError, RecursionError):
         return None
 

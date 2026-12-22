@@ -136,6 +136,7 @@ def test_identical_named_viewers_can_be_chosen_from_one_batch_without_mixing_rec
     text, target = select_public_reply('{"reply_to":2,"text":"你好呀"}', offer)
     assert (text, target["account_ref"]) == ("你好呀", "one")
     assert select_public_reply('{"reply_to":"同名","text":"错了"}', offer)[0] == ""
+    assert select_public_reply('{"reply_to":1,"reply_to":2,"text":"错了"}', offer)[0] == ""
     offer.update(phase="sent", comment=target, text=text)
     settle_speech(run, speech_id=offer["id"], state="completed", played_ms=500)
     assert set(run.runtime["interacted"]) == {"one"}

@@ -15,6 +15,7 @@ from sqlalchemy import Select, delete, func, select
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from ling.contracts.model_output import parse_model_json
 from ling.infra.db import session_scope
 from ling.infra.group_jargon import GroupCultureSettings, GroupJargon
 from ling.infra.models import (
@@ -219,7 +220,7 @@ def parse_jargon(raw: str, messages: Collection[str]) -> dict[str, dict[str, str
     raw = raw.strip()
     if raw.startswith("```") and raw.endswith("```"):
         raw = raw.partition("\n")[2][:-3].strip()
-    parsed = json.loads(raw)
+    parsed = parse_model_json(raw)
     if not isinstance(parsed, list):
         raise ValueError("群词汇提取结果应为 JSON 数组")
     terms: dict[str, dict[str, str]] = {}

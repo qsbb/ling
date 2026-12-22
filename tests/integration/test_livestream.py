@@ -14,6 +14,7 @@ from ling.domains.identity.service import IdentityService
 from ling.infra.db import session_scope
 from ling.infra.models import ActivityRow, ActorAccount, MemoryRow, Operation, OutboxEvent
 from ling.kernel.live.autonomy import consider_start
+from ling.models.router import StreamOutcome
 from ling.ports.model import ModelChunk
 from ling.ports.speech import (
     AudioSpec,
@@ -206,7 +207,7 @@ async def test_only_played_viewers_belong_to_room_memory(logged_in, monkeypatch,
                 # Two real account IDs post identical text, with the same displayed
                 # name. Choosing position 2 must not save the newer participant.
                 text = json.dumps({"reply_to": 2, "text": text}, ensure_ascii=False)
-            yield ModelChunk(delta=text, done=True), SimpleNamespace(error=None)
+            yield ModelChunk(delta=text, done=True, finish_reason="stop"), StreamOutcome(text=text)
 
     async def no_router_refresh():
         pass

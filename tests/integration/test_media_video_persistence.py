@@ -26,6 +26,8 @@ class Viewer:
     async def stream(self, config, *, profile, messages, **kwargs):
         self.calls.append(profile)
         frames = messages[-1].images
+        assert f"按时间排列的 {len(frames)} 帧" in messages[-1].content
+        assert "不推断帧间动作" in messages[-1].content
         assert frames and all(frame.url.startswith("data:image/jpeg;base64,") for frame in frames)
         if self.during:
             await self.during()

@@ -7,6 +7,7 @@ from datetime import datetime, timedelta
 
 from ling.capabilities.voice_reply import VoiceReplyService
 from ling.config import Settings
+from ling.contracts.model_output import parse_model_json
 from ling.domains.deferred.markers import strip_defer_markers
 from ling.domains.persona.scenarios import effective_text
 from ling.infra.db import session_scope
@@ -14,6 +15,7 @@ from ling.infra.models import LiveSessionRow, LiveViewerRow, Message, Persona, W
 from ling.infra.security import SecretBox
 from ling.kernel.activity_focus import current_view
 from ling.kernel.marker_stream import strip_all_markers, strip_bracket_tags
+from ling.models.behavior import BehaviorResponse
 from ling.models.call_evidence import track_calls
 from ling.models.router import ModelRouter
 from ling.ports.model import ChatMessageIn
@@ -46,8 +48,8 @@ def select_public_reply(raw: str, pending: dict) -> tuple[str, dict]:
     chosen = pending["comment"]
     if options and raw.lstrip().startswith(("{", "```")):
         try:
-            choice = json.loads(raw)
-        except ValueError:
+            choice = parse_model_json(raw)
+        except (ValueError, RecursionError):
             return "", chosen
         if not isinstance(choice, dict):
             return "", chosen
@@ -106,7 +108,6 @@ async def build_speech(
             persona = await session.get(Persona, window.persona_id) if window else None
             public = {
                 # 只有明确供公开直播使用的作者设定可以随称呼上场。
-                "我的名字": persona.display_name if persona else "Ling",
                 "公开表达": effective_text(persona.scenario_prompts if persona else None, "live"),
                 "公开主题": run.runtime["topic"],
                 "称呼": comment["display_name"] or "一位观众",
@@ -115,6 +116,8 @@ async def build_speech(
                 "主播称呼": run.runtime.get("host_name") or "主播",
                 "主持人递话" if comment.get("operator_cue") else "当前弹幕": comment["text"],
             }
+            if persona and persona.display_name.strip():
+                public["我的名字"] = persona.display_name
             # The live decision can follow a witnessed public step; personal chats and
             # private task checkpoints are never part of its input.
             current = await current_view(session, actor=run.actor_id, window=window) if window else None
@@ -138,7 +141,7 @@ async def build_speech(
             if prepared is None or router is None:
                 detail = "直播语音未就绪，请检查模型、TTS 和角色音色"
             else:
-                parts = []
+                response = BehaviorResponse(allow_fallback=True, accept_bare_done=True, limit=None)
                 speech = effective.for_speech(live_endpoint(run.connector_id))
                 async with track_calls("live", speech_id):
                     async for chunk, outcome in router.stream(speech, profile="dialogue.fast", messages=[
@@ -152,9 +155,8 @@ async def build_speech(
                     ]):
                         if outcome.error is not None:
                             raise outcome.error
-                        if chunk.delta:
-                            parts.append(chunk.delta)
-                output, selected = select_public_reply("".join(parts), pending)
+                        response.feed(chunk, outcome)
+                output, selected = select_public_reply(response.text(), pending)
                 if selected.get("at"):
                     selected_expires = datetime.fromisoformat(selected["at"]) + timedelta(seconds=30)
                 text = strip_bracket_tags(strip_all_markers(strip_defer_markers(output)))

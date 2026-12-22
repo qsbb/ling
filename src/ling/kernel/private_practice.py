@@ -13,11 +13,13 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ling.config import Settings
+from ling.domains.persona.service import PersonaIdSnapshot, PersonaService, fit_lines, format_traits
 from ling.infra.db import session_scope
-from ling.infra.models import OutboxEvent, Persona, User
+from ling.infra.models import OutboxEvent, User
 from ling.infra.private_practice import PrivatePracticeRow
 from ling.infra.security import SecretBox
 from ling.kernel.tool_view import EMERGENCY_STOP_FILENAME, EmergencyStopRegistry
+from ling.models.behavior import BehaviorResponse
 from ling.models.router import ModelRouter
 from ling.ports.config import EffectiveConfig
 from ling.ports.model import ChatMessageIn, ModelError
@@ -90,8 +92,10 @@ async def _snapshot(session: AsyncSession, settings: Settings) -> tuple[Effectiv
     cfg = await ConfigService(
         session, SecretBox(settings), test_mode_default=settings.test_mode, persona_id=settings.persona_id,
     ).effective()
-    persona = await session.get(Persona, cfg.persona_id)
-    projection: dict = {"name": persona.display_name, "traits": canonical(persona.traits)[:800]} if persona else {}
+    persona = await PersonaService(session).get_or_none(PersonaIdSnapshot(cfg.persona_id))
+    projection: dict = {
+        "name": persona.display_name, "traits": fit_lines(format_traits(persona.traits_for()), 800),
+    } if persona else {}
     projection["revision"] = persona.revision if persona else 0
     return cfg, projection
 
@@ -100,7 +104,7 @@ async def _choose(router: ModelRouter | None, cfg: EffectiveConfig, prompt: str,
                   intake: dict, seconds: float) -> dict | None:
     if router is None or seconds <= 0:
         return None
-    text = ""
+    response = BehaviorResponse(allow_fallback=False, accept_bare_done=True, limit=8192)
     try:
         async with asyncio.timeout(min(15, seconds)):
             async for chunk, outcome in router.stream(
@@ -108,14 +112,8 @@ async def _choose(router: ModelRouter | None, cfg: EffectiveConfig, prompt: str,
                 messages=[ChatMessageIn(role="system", content=prompt),
                           ChatMessageIn(role="user", content=canonical(intake))],
             ):
-                if (
-                    outcome.error is not None or chunk.is_tool_event() or chunk.finish_reason == "length"
-                    or len(text) + len(chunk.delta or "") > 8192
-                ):
-                    return None
-                text += chunk.delta or ""
-        result = json.loads(text)
-        return result if isinstance(result, dict) else None
+                response.feed(chunk, outcome)
+        return response.decision()
     except (TimeoutError, ModelError, ValueError, RecursionError):
         return None
 

@@ -16,6 +16,7 @@ from datetime import UTC, datetime
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from ling.contracts.model_output import parse_model_json
 from ling.domains.conversation.service import ConversationService
 from ling.infra.db import session_scope
 from ling.infra.models import (
@@ -280,8 +281,8 @@ async def visible_read_for_source(
 
 def _validated_digest(raw: str, body: str) -> str | None:
     try:
-        result = json.loads(raw)
-    except ValueError:
+        result = parse_model_json(raw)
+    except (ValueError, RecursionError):
         return None
     if not isinstance(result, dict) or result.keys() != {"gist", "key_points"}:
         return None

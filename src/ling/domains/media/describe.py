@@ -27,6 +27,7 @@ from dataclasses import dataclass
 from functools import partial
 from typing import TYPE_CHECKING
 
+from ling.contracts.model_output import parse_model_json
 from ling.domains.media.errors import (
     SOURCE_BUSINESS,
     SOURCE_MODEL,
@@ -85,16 +86,10 @@ DESCRIBE_PROMPT = (
     "用一两句中文回答，不要加解释、不要提问。"
 )
 
-# 视频专用提示。**不能沿用图片那句**：对着视频说"这是一张图片"会让模型
-# 按单帧作答（描述成一张截图），"在动什么、大概是什么内容"整个丢掉。
-#
-# 目前**没有调用方**：等"她想看才看"的入口接线时，那一侧必须用这句，
-# 而不是 `DESCRIBE_PROMPT`。先留在这里，是因为它属于"怎么问"的一部分，
-# 写在未来的调用方只会被抄错。
+# 原生视频和抽帧共用描述任务，只有抽帧路径可以声明看到了哪些取样。
 VIDEO_DESCRIBE_PROMPT = (
     "你在看用户发来的一段视频。请描述这段视频里发生了什么："
     "画面里有谁/什么、在做什么、场景是什么。"
-    "如果是按时间先后给出的几帧，请把它们当成同一段视频来描述。"
     "看不清就说不确定，不要猜测视频之外的背景、地点或人物身份。"
     "用一两句中文回答，不要加解释、不要提问。"
 )
@@ -449,13 +444,12 @@ class MediaDescriber:
             if fallback_reason:
                 record("media", "describe", "degraded", stage="frames", code="video_fallback", fallback=True)
             sample = await extract_frames(data, suffix=guess_video_suffix(mime))
-            prompt = VIDEO_DESCRIBE_PROMPT
+            prompt = (
+                f"{VIDEO_DESCRIBE_PROMPT}你只看到了按时间排列的 {sample.count} 帧。"
+                "只描述可见片段，不推断帧间动作、声音或结局。"
+            )
             if sample.long_video:
-                prompt = (
-                    f"{VIDEO_DESCRIBE_PROMPT}"
-                    f"（这段视频较长，你只看到全片等间隔取样的 {sample.count} 帧，"
-                    "请在描述里说明这只是其中一部分。）"
-                )
+                prompt += "这是长视频的等间隔取样，描述中请说明只看到部分画面。"
             await recheck()
             text = await self._ask(
                 prompt=prompt,
@@ -578,7 +572,6 @@ class MediaDescriber:
     async def classify_sticker_tags(
         self, data: bytes, mime: str, *, before_fallback: AuthorizationCheck,
     ) -> StickerTags:
-        from pydantic import ValidationError
 
         from ling.domains.media.stickers import EMOTION_TAGS, StickerTags
 
@@ -598,8 +591,8 @@ class MediaDescriber:
         if raw.startswith("```") and raw.endswith("```"):
             raw = raw.partition("\n")[2][:-3].strip()
         try:
-            return StickerTags.model_validate_json(raw)
-        except ValidationError:
+            return StickerTags.model_validate(parse_model_json(raw))
+        except (ValueError, RecursionError):
             raise ValueError("视觉模型返回的表情包标签格式无效") from None
 
     async def _ask_vision(

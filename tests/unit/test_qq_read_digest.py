@@ -50,5 +50,20 @@ def test_digest_requires_source_evidence(valid):
     result = cache._validated_digest(proposal, body)
     if valid:
         assert result is not None and "周六早上见。" in result
+        assert cache._validated_digest('{"gist":"不同的意思",' + proposal[1:], body) is None
     else:
         assert result is None
+
+
+def test_duplicate_evidence_and_visibility_are_not_permissions():
+    from ling.domains.memory.group_jargon import parse_jargon
+    from ling.kernel.qq_browse_aftercare import _grounded_fact
+
+    observed = "集合时间已经改为早上八点。"
+    fact = '{"fact":"八点集合","evidence":"改为早上八点"}'
+    assert _grounded_fact(fact, observed) == "八点集合"
+    assert _grounded_fact('{"evidence":"其他话题",' + fact[1:], observed) is None
+    term = '{"term":"琥珀叶","meaning":"纪念书签","visibility":"group_only"}'
+    assert parse_jargon(f"[{term}]", ["换一张琥珀叶"])["琥珀叶"]["visibility"] == "group_only"
+    with pytest.raises(ValueError):
+        parse_jargon("[" + term[:-1] + ',"visibility":"cross_group_ok"}]', ["换一张琥珀叶"])
