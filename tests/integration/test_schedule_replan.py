@@ -24,9 +24,9 @@ import logging
 from datetime import UTC, date, datetime, timedelta
 
 import pytest
-from sqlalchemy import delete, func, select
+from sqlalchemy import func, select
 
-from ling.domains.agenda.replan import REPLAN_NOTICE_TEXTS, note_schedule_proposal, replan_work
+from ling.domains.agenda.replan import note_schedule_proposal, replan_work
 from ling.domains.agenda.timeline import (
     ScopedDraft,
     ScopeEdit,
@@ -46,7 +46,6 @@ from ling.infra.models import (
     CommitmentRow,
     DayPlanRow,
     Message,
-    Operation,
     OutboxEvent,
     PresenceState,
     ScheduleChangeRequestRow,
@@ -57,7 +56,6 @@ from ling.infra.models import (
 )
 from ling.infra.security import new_id
 from ling.models.router import StreamOutcome
-from ling.ports.channel import ChannelError, ChannelErrorKind
 from ling.ports.config import (
     EffectiveConfig,
     ProfileBinding,
@@ -983,7 +981,7 @@ async def test_model_unavailable_defers_without_budget_row(web_env: TestEnv) -> 
 # ---------------------------------------------------------------- 硬门
 
 
-async def test_sleep_window_declines_without_model(web_env: TestEnv) -> None:  # noqa: ARG001
+async def test_sleep_window_defers_without_model(web_env: TestEnv) -> None:  # noqa: ARG001
     """睡眠窗内的提议 → 硬门拒绝，**一次模型都不调**，计划不动。"""
     await _seed_routine()
     ids = await _seed_day()
@@ -995,11 +993,11 @@ async def test_sleep_window_declines_without_model(web_env: TestEnv) -> None:  #
         turn_id="turn-sleep-1",
         responses=[_reply(spans=[(23 * 60 + 40, 23 * 60 + 55)])],
     )
-    assert outcome.state == "declined"
+    assert outcome.state == "deferred"
     assert outcome.reason_code == "sleep_window", outcome
-    assert outcome.decision == "decline"
+    assert outcome.decision == "defer"
     assert router.calls == 0, "睡眠窗内不该调模型"
-    assert outcome.notice and "安排不变" in outcome.notice
+    assert outcome.notice and "没有改动" in outcome.notice
 
     after = await _snapshots(ids["plan"])
     assert {k: _digest(v) for k, v in after.items()} == {
@@ -1008,11 +1006,11 @@ async def test_sleep_window_declines_without_model(web_env: TestEnv) -> None:  #
     plan = await _plan_row(ids["plan"])
     assert plan.revision == 1
     requests = await _change_requests()
-    assert requests[0].decision == "decline"
+    assert requests[0].decision == "defer"
     assert requests[0].reason_code == "sleep_window"
 
 
-async def test_confirmed_commitment_conflict_declines_without_model(  # noqa: ARG001
+async def test_confirmed_commitment_conflict_defers_without_model(  # noqa: ARG001
     web_env: TestEnv,
 ) -> None:
     """话里点名的时间撞上已确认承诺（`CommitmentRow`）→ 拒绝，不调模型。"""
@@ -1040,7 +1038,7 @@ async def test_confirmed_commitment_conflict_declines_without_model(  # noqa: AR
         turn_id="turn-cmt-1",
         responses=[_reply(spans=[(19 * 60, 20 * 60)])],
     )
-    assert outcome.state == "declined"
+    assert outcome.state == "deferred"
     assert outcome.reason_code == "commitment_conflict", outcome
     assert router.calls == 0
 
@@ -1052,7 +1050,7 @@ async def test_confirmed_commitment_conflict_declines_without_model(  # noqa: AR
     assert plan.revision == 1
 
 
-async def test_running_activity_declines(web_env: TestEnv) -> None:  # noqa: ARG001
+async def test_running_activity_defers(web_env: TestEnv) -> None:  # noqa: ARG001
     """有 running 活动时重排被拒绝（正在发生的事实不能被抹掉）。"""
     await _seed_routine()
     await _seed_day()
@@ -1079,12 +1077,12 @@ async def test_running_activity_declines(web_env: TestEnv) -> None:  # noqa: ARG
         turn_id="turn-run-1",
         responses=[_reply(spans=[(19 * 60, 20 * 60)])],
     )
-    assert outcome.state == "declined"
+    assert outcome.state == "deferred"
     assert outcome.reason_code == "activity_running", outcome
     assert router.calls == 0
 
 
-async def test_confirmed_segment_covering_now_declines(web_env: TestEnv) -> None:  # noqa: ARG001
+async def test_confirmed_segment_covering_now_defers(web_env: TestEnv) -> None:  # noqa: ARG001
     """此刻正处在一段已确认安排里 → 拒绝，**不浪费一次模型调用**。"""
     await _seed_routine()
     ids = await _seed_day()
@@ -1119,7 +1117,7 @@ async def test_confirmed_segment_covering_now_declines(web_env: TestEnv) -> None
         turn_id="turn-covering-1",
         responses=[_reply(spans=[(19 * 60, 20 * 60)])],
     )
-    assert outcome.state == "declined"
+    assert outcome.state == "deferred"
     assert outcome.reason_code == "commitment_conflict", outcome
     assert router.calls == 0
 
@@ -1569,18 +1567,7 @@ async def test_timeline_endpoint_shows_the_plan_was_changed(logged_in: TestEnv) 
 
 # ---------------------------------------------------------------- 回一句话
 #
-# 缺口：拒绝/推迟一次临时提议时，原来只往 `schedule_change_requests` 与行为
-# 日志里记一笔，**用户收不到任何回话**——提议像掉进了黑洞。下面这组用例钉住
-# 补上的那一层：
-#
-# - 说不说：只有 `declined`/`deferred` 才回；闲聊与"已经改了"一个字都不多说；
-# - 说什么：按原因码给固定短句（`REPLAN_NOTICE_TEXTS`）；
-# - 怎么送达：先落库（Web 能看到），有可主动推送的渠道再真发；
-#   没有渠道就只落库并记 `web_only`，**不声称发送**；
-# - 幂等与失败隔离：同一 `turn_id` 只回一条；投递炸了主线不受影响。
-#
-# 一律走**真正的 handler**（`handle_schedule_replan`）而不是直接调
-# `replan_work`——回话就在 handler 里，绕过去等于没测。
+# Directly exercise the real handler with an available outbound channel.
 
 
 class _NoticeConnector:
@@ -1754,29 +1741,9 @@ async def _actor_messages(window_id: str) -> list[Message]:
         )
 
 
-def _notice_events(caplog: pytest.LogCaptureFixture) -> list[dict]:
-    """这一轮 `replan_notice` 行为事件的 attributes（按出现顺序）。
-
-    `emit_event` 把整份 payload 塞在 record.attributes 里，业务字段在它的
-    嵌套 ``attributes`` 下——和读面板日志时看到的形状一致。
-    """
-    events: list[dict] = []
-    for record in caplog.records:
-        if record.name != "ling.behavior":
-            continue
-        if getattr(record, "event_name", "") != "replan_notice":
-            continue
-        payload = getattr(record, "attributes", {}) or {}
-        events.append(dict(payload.get("attributes") or payload))
-    return events
-
-
-async def test_declined_turn_gets_one_reply_on_web(
-    web_env: TestEnv,  # noqa: ARG001
-    monkeypatch: pytest.MonkeyPatch,
-    caplog: pytest.LogCaptureFixture,
+async def test_sleep_is_deferred_without_fabricating_web_chat(
+    web_env: TestEnv, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """被拒绝的一次提议：她**回一句**、落库到同一个窗口；没有渠道时只说 web_only。"""
     await _seed_routine(rest=22 * 60)
     await _seed_plan()
     window_id = await _window(window_id="win-notice-web")
@@ -1794,76 +1761,10 @@ async def test_declined_turn_gets_one_reply_on_web(
         )
 
     messages = await _actor_messages(window_id)
-    assert len(messages) == 1, "拒绝了一次提议，却没有一句回话"
-    assert messages[0].text == REPLAN_NOTICE_TEXTS["sleep_window"]
-    assert messages[0].origin == "simulated", "这是她说的一句话"
-    assert messages[0].turn_id is None, (
-        "不能挂在同一个 turn_id 上：那一轮她的正文已经在库里，"
-        "多一条会让「续发/对账取这一轮正文」取到这句回话"
-    )
-
-    # 决定照旧记在账上：回话不是决定本身，也不能替代它
-    requests = await _change_requests()
-    assert [(row.decision, row.reason_code) for row in requests] == [
-        ("decline", "sleep_window")
+    assert not messages
+    assert [(row.decision, row.reason_code) for row in await _change_requests()] == [
+        ("defer", "sleep_window")
     ]
-
-    events = _notice_events(caplog)
-    assert len(events) == 1, events
-    assert events[0]["delivery"] == "web_only"
-    assert events[0]["reason_code"] == "sleep_window"
-    assert events[0]["stage"] == "done"
-    assert events[0]["message_id"] == messages[0].id, "事件要指回那条消息"
-
-
-async def test_declined_turn_is_really_delivered_when_a_channel_exists(
-    web_env: TestEnv,  # noqa: ARG001
-    monkeypatch: pytest.MonkeyPatch,
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    """有可主动推送的渠道：这句话真的发到**这个窗口**的平台 ref，并记 sent。"""
-    await _seed_routine(rest=22 * 60)
-    await _seed_plan()
-    ref = "onebot-x:private:10001"
-    window_id = await _window(
-        window_id="win-notice-qq", title=ref, channel="onebot"
-    )
-    await _seed_user_turn(
-        turn_id="turn-notice-qq", window_id=window_id, text="我们去看电影吧"
-    )
-    connector = _NoticeConnector()
-    _install_channel(monkeypatch, connector)
-
-    with caplog.at_level(logging.INFO):
-        await _handle_replan(
-            monkeypatch,
-            now=_at(23 * 60 + 30),
-            turn_id="turn-notice-qq",
-            window_id=window_id,
-        )
-
-    assert connector.attempts == 1
-    assert len(connector.sent) == 1
-    sent = connector.sent[0]
-    assert sent.text == REPLAN_NOTICE_TEXTS["sleep_window"]
-    assert sent.window_ref == ref, "收件人必须是窗口的平台标识，不是本地 Window.id"
-    assert sent.is_group is False
-
-    # 本地同样有一条：Web 端不该因为"发到 QQ 了"就看不到这句话
-    assert [item.text for item in await _actor_messages(window_id)] == [
-        REPLAN_NOTICE_TEXTS["sleep_window"]
-    ]
-    events = _notice_events(caplog)
-    assert [(item["delivery"], item["stage"]) for item in events] == [
-        ("sent", "done")
-    ], events
-
-    # 回执与段的幂等身份都留在 operations 里（平台看不到那个 id，本地要查得到）
-    async with session_scope() as session:
-        operations = list((await session.execute(select(Operation))).scalars())
-    assert len(operations) == 1
-    assert operations[0].state == "succeeded"
-    assert operations[0].payload["reply_plan"] == "replan_notice:turn-notice-qq"
 
 
 async def _deferred_reply_case(
@@ -1913,15 +1814,11 @@ async def test_deferred_reply_for_window_hourly_limit(
         seeded_window_id=window_id,
         reserved_input=0,
     )
-    assert [item.text for item in messages] == ["今天安排就不动了"]
+    assert not messages
     requests = await _change_requests()
     assert [(row.decision, row.reason_code) for row in requests] == [
         ("defer", "window_hourly_limit")
     ]
-    events = _notice_events(caplog)
-    assert [(item["reason_code"], item["delivery"], item["stage"]) for item in events] == [
-        ("window_hourly_limit", "web_only", "done")
-    ], events
 
 
 async def test_deferred_reply_for_budget_exhausted(
@@ -1941,18 +1838,11 @@ async def test_deferred_reply_for_budget_exhausted(
         seeded_window_id="win-elsewhere",
         reserved_input=2400,
     )
-    assert [item.text for item in messages] == ["今天安排就不动了"]
-    assert REPLAN_NOTICE_TEXTS["budget_exhausted"] == REPLAN_NOTICE_TEXTS[
-        "window_hourly_limit"
-    ], "频率闸与预算闸对用户是同一件事，分开说就把内部账本漏进聊天了"
+    assert not messages
     requests = await _change_requests()
     assert [(row.decision, row.reason_code) for row in requests] == [
         ("defer", "budget_exhausted")
     ]
-    events = _notice_events(caplog)
-    assert [(item["reason_code"], item["delivery"], item["stage"]) for item in events] == [
-        ("budget_exhausted", "web_only", "done")
-    ], events
 
 
 async def test_plain_chat_and_accepted_turns_get_no_reply(
@@ -2003,15 +1893,10 @@ async def test_plain_chat_and_accepted_turns_get_no_reply(
     assert connector.attempts == 0
 
 
-async def test_same_turn_replies_exactly_once(
+async def test_repeated_defer_never_sends_a_scripted_reply(
     web_env: TestEnv,  # noqa: ARG001
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """同一 `turn_id` 重复消费：消息 1 条、连接器只被调 1 次。
-
-    两层都要挡住：第二次消费时 `replan_work` 返回 `duplicate`（决定层），
-    即使把决定记录清掉重跑，回话层自己的认领也不许再发第二条。
-    """
     await _seed_routine(rest=22 * 60)
     await _seed_plan()
     window_id = await _window(
@@ -2031,63 +1916,8 @@ async def test_same_turn_replies_exactly_once(
     await _handle_replan(monkeypatch, **kwargs)
     await _handle_replan(monkeypatch, **kwargs)  # 重复消费 → duplicate → 不回
 
-    assert len(await _actor_messages(window_id)) == 1
-    assert connector.attempts == 1
-    assert len(await _change_requests()) == 1, "重复消费不该再记一次决定"
-
-    # 把决定记录清掉再跑：这次连 duplicate 都没有，只靠回话层的认领挡
-    async with session_scope() as session:
-        await session.execute(delete(ScheduleChangeRequestRow))
-    await _handle_replan(monkeypatch, **kwargs)
-
-    assert len(await _actor_messages(window_id)) == 1, "同一轮说出了第二句回话"
-    assert connector.attempts == 1, "重复消费把同一句话又发了一遍"
-
-
-@pytest.mark.parametrize(
-    ("error", "expected"),
-    [
-        (ChannelError(ChannelErrorKind.uncertain, "网关超时"), "uncertain"),
-        (ChannelError(ChannelErrorKind.rejected, "平台拒收"), "failed"),
-        (RuntimeError("连接器崩了"), "failed"),
-    ],
-)
-async def test_delivery_failure_never_fails_the_job(
-    web_env: TestEnv,  # noqa: ARG001
-    monkeypatch: pytest.MonkeyPatch,
-    caplog: pytest.LogCaptureFixture,
-    error: BaseException,
-    expected: str,
-) -> None:
-    """投递炸了：作业不失败、决定照旧、本地照样有这句话，**不重发**。"""
-    await _seed_routine(rest=22 * 60)
-    await _seed_plan()
-    window_id = await _window(
-        window_id="win-notice-boom", title="onebot-x:private:10004", channel="onebot"
-    )
-    await _seed_user_turn(
-        turn_id="turn-notice-boom", window_id=window_id, text="我们去看电影吧"
-    )
-    connector = _NoticeConnector(error=error)
-    _install_channel(monkeypatch, connector)
-
-    with caplog.at_level(logging.INFO):
-        # 不抛就是第一层验收：回话失败不许让整个 replan 作业失败
-        await _handle_replan(
-            monkeypatch,
-            now=_at(23 * 60 + 30),
-            turn_id="turn-notice-boom",
-            window_id=window_id,
-        )
-
-    assert connector.attempts == 1, "不确定/失败都不许重发"
-    assert await _actor_messages(window_id), "投递失败不该把本地那句话一起丢掉"
-    requests = await _change_requests()
-    assert [(row.decision, row.reason_code) for row in requests] == [
-        ("decline", "sleep_window")
-    ], "投递失败影响了 replan 的决定记录"
-    events = _notice_events(caplog)
-    assert [(item["delivery"], item["stage"]) for item in events] == [
-        (expected, "deliver")
-    ], events
-
+    assert not await _actor_messages(window_id)
+    assert connector.attempts == 0
+    assert [(row.decision, row.reason_code) for row in await _change_requests()] == [
+        ("defer", "sleep_window")
+    ]
