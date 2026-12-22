@@ -429,6 +429,8 @@ async def share_decision(
     from ling.domains.result_notices import work_contact
 
     if row.reason_code == "action_test":
+        if not row.target_window_id:
+            return ShareDecision("原会话目标已不可用", True)
         recipient = await original_expression_recipient(
             session, actor=row.actor_id, subject_id=row.subject_id, window_id=row.target_window_id, now=now,
         )

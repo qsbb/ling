@@ -319,6 +319,19 @@ async def test_final_failures_window_and_source(logged_in):
     assert [x["source"] for x in failures["save_work"]] == ["日常", "功能测试"]
 
 
+async def test_contact_without_a_window_stops_before_recipient_lookup(monkeypatch):
+    from datetime import UTC, datetime
+
+    from ling.kernel import continuity_sharing
+
+    lookup = AsyncMock()
+    monkeypatch.setattr(continuity_sharing, "original_expression_recipient", lookup)
+    target = SimpleNamespace(reason_code="action_test", target_window_id=None, actor_id="actor", subject_id="subject")
+    result = await continuity_sharing.share_decision(AsyncMock(), target, now=datetime.now(UTC))
+    assert result and result.terminal and "原会话" in result.reason
+    lookup.assert_not_awaited()
+
+
 @pytest.mark.parametrize("interrupt", [False, True])
 async def test_contact_voice_with_new_inbound(logged_in, monkeypatch, interrupt):
     from ling.domains.conversation.service import ConversationService
