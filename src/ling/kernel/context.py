@@ -2149,7 +2149,8 @@ class ContextCompiler:
                     text=expression_help,
                     origin=Origin.verified_source,
                     visibility=Visibility.subject_private,
-                    token_budget=DEFAULT_BUDGETS["capabilities"],
+                    # Keep the speech protocol after the optional, bounded voice preference.
+                    token_budget=DEFAULT_BUDGETS["capabilities"] + (len(self._voice_help) + 1) // 2,
                 )
             )
         # 旧的"第二段 `[quote:…]` 说明"已**删除**：引用怎么写、id 从哪来，

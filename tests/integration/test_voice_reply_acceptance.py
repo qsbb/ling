@@ -496,6 +496,7 @@ async def _publish_voice_settings(
     with_tts: bool = True,
     with_voice: bool = True,
     tools_enabled: bool = False,
+    preference: str = "",
 ) -> None:
     providers = [MODEL_PROVIDER]
     profiles = [
@@ -516,7 +517,7 @@ async def _publish_voice_settings(
         )
     dialogue: dict = {
         "tools_enabled": tools_enabled,
-        # Keep autonomy's model call out of the scripted tool-turn response order.
+        "voice_preference": preference,
         "private_may_stay_silent": False,
     }
     if with_voice:
@@ -621,9 +622,12 @@ async def test_web_final_speak_is_one_hidden_voice_message_with_playback(
     model = _VoiceModelEndpoint(f"<<动作 {{code}} 语音>>\n{canonical}")
     tts = _VoiceTtsEndpoint()
     _install_voice_runtime(env, monkeypatch, model, tts)
-    await _publish_voice_settings(env)
+    advice = "轻声念诗" * 124 + "长文末尾"
+    await _publish_voice_settings(env, preference=advice)
 
     window_id, events = await _start_web_turn(env)
+    prompt = json.dumps(model.requests[-1]["messages"], ensure_ascii=False)
+    assert advice in prompt and "只供朗读" in prompt
     participant_output = _event_text(events)
     message = _completed_message(events)
 
@@ -730,9 +734,11 @@ async def test_speak_without_usable_tts_is_rejected_without_text_leak(
         env,
         with_tts=missing_part != "binding",
         with_voice=missing_part != "voice",
+        preference="没有音色时也想念诗",
     )
 
     window_id, events = await _start_web_turn(env)
+    assert model.requests and "没有音色时也想念诗" not in json.dumps(model.requests, ensure_ascii=False)
     message = _completed_message(events)
     assert not tts.calls, tts.calls
     assert canonical not in _event_text(events)
