@@ -172,23 +172,17 @@ class QQBrowse:
         ids = ((target,) if getattr(result, "focused", False) else
                tuple(getattr(result, "diagnostic_candidates", ()) or (target,)))
         choosing = existing is not None and getattr(result, "decision", "") == "browse"
-        if existing is not None:
-            existing.preselected = not choosing
-        if choosing:
-            existing.poll_claim = getattr(result, "browse_claim", None)
-            existing.poll_sources = ids
-            existing.poll_target = target
         if window.channel != "onebot" or not any(ids):
-            return existing
+            return None
         rows = (await db.execute(select(MessageAttachment, IdempotencyKey.result_ref).join(
             IdempotencyKey, IdempotencyKey.key == MessageAttachment.message_id,
         ).where(MessageAttachment.message_id.in_(ids), MessageAttachment.window_id == window.id,
                 MessageAttachment.actor_id == window.actor_id, MessageAttachment.kind.in_(VISUAL_KINDS),
                 IdempotencyKey.scope == PLATFORM_MESSAGE_ID_SCOPE))).all()
-        if not rows:
-            return existing
         reader = existing
         if reader is None:
+            if not rows:
+                return None
             conn = await connector_for(window)
             identity = getattr(conn, "verified_recovery_receiver", None)
             if not callable(identity):
@@ -197,6 +191,14 @@ class QQBrowse:
                                      timezone=settings.user_timezone, group_media_turn=True)
         if reader is not None:
             reader.preselected = not choosing
+            if choosing:
+                reader.poll_claim = getattr(result, "browse_claim", None)
+                reader.poll_sources = ids
+                reader.poll_target = target
+            else:
+                # Scope before pagination so a later page cannot displace the
+                # chosen image or supply an unrelated card on automatic lookup.
+                reader.viewport.batch_sources = frozenset(ids)
             reader.batch_media_mids = {mid for item, mid in rows if mid and
                 item.platform_ref.get("receiver") == reader.receiver and
                 item.platform_ref.get("instance") == reader.connector.instance_id}

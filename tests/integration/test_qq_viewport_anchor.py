@@ -5,7 +5,7 @@ import pytest
 
 from ling.contracts.v1 import InteractionEnvelope
 from ling.domains.attention.service import MAX_BATCH
-from ling.infra.models import IdempotencyKey, Message, Window, utcnow
+from ling.infra.models import IdempotencyKey, Message, MessageAttachment, Window, utcnow
 from ling.infra.platform_messages import PLATFORM_MESSAGE_ID_SCOPE
 from ling.kernel.qq_viewport import QQViewport, record_view_source
 
@@ -41,6 +41,32 @@ async def _post(db, win, seq, *, receiver=RECEIVER, proven=True):
 
 def _view(win):
     return QQViewport(win.id, win.actor_id, INSTANCE, RECEIVER)
+
+
+async def test_preselection_limits_navigation_and_old_handles_but_not_arrival_checks(postgres_session_factory):
+    async with postgres_session_factory() as db:
+        group = _window("100200322")
+        db.add(group)
+        await db.flush()
+        first, second = [await _post(db, group, n) for n in (1, 2)]
+        await db.flush()
+        for msg in (first, second):
+            db.add(MessageAttachment(
+                id="photo-" + msg.id, window_id=group.id, actor_id=group.actor_id, message_id=msg.id,
+                kind="image", ordinal=0, platform_ref={"instance": INSTANCE, "receiver": RECEIVER},
+            ))
+        await db.flush()
+        view = _view(group)
+        await view.navigate(db)
+        assert await view.target(db, "91002", 1)
+        view.batch_sources = frozenset({first.id})
+        assert await view.target(db, "91001", 1)
+        assert await view.target(db, "91002", 1) is None
+        latest = await view.navigate(db, "latest")
+        assert [row["message_id"] for row in latest["messages"]] == ["91001"]
+        fresh = await _post(db, group, 3)
+        await db.flush()
+        assert await view.newer_group_inputs(db, through=2) == {fresh.id}
 
 
 async def test_backfilled_quote_is_readable_but_only_a_new_arrival_interrupts_delivery(postgres_session_factory):

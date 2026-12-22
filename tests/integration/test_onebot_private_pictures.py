@@ -194,10 +194,10 @@ async def test_only_selected_prior_original_reaches_same_dialogue(logged_in, mon
     assert not any(k == "vision" for k, _ in calls)
 
 
-async def test_deferred_group_turn_projects_admitted_image_not_a_stale_window_image(logged_in, monkeypatch, endpoint):
+async def _deferred_group(logged_in, monkeypatch, *, native):
     from ling import worker
 
-    calls, state = await prepare(logged_in, monkeypatch, native=True, vision=False)
+    calls, state = await prepare(logged_in, monkeypatch, native=native, vision=False)
     await _publish(logged_in, await _draft(logged_in, {"dialogue": {"group_attention_deferred": True}}))
     connector = logged_in.app.state.onebot_connector
 
@@ -210,6 +210,53 @@ async def test_deferred_group_turn_projects_admitted_image_not_a_stale_window_im
     monkeypatch.setattr(worker, "_connector_for_window", window_connector)
     monkeypatch.setattr(connector, "verified_recovery_receiver", receiver)
     monkeypatch.setattr(worker, "get_settings", lambda: logged_in.settings)
+    return calls, state
+
+
+@pytest.mark.parametrize("position", ["visible", "next", "displaced"])
+async def test_preselected_group_attachments_stay_on_the_decision_page(logged_in, monkeypatch, endpoint, position):
+    from ling import worker
+    from ling.capabilities.web_read import PublicWebPage
+    from ling.domains.attention import DECISION_TEXT_LIMIT
+    from ling.infra.models import Message
+
+    calls, state = await _deferred_group(logged_in, monkeypatch, native=False)
+    state["group_respond"] = True
+    url = "https://events.example.test/meeting"
+    fetched = []
+
+    async def read_page(location):
+        fetched.append(location)
+        return PublicWebPage("活动", location, "测试页面正文", False)
+
+    monkeypatch.setattr("ling.capabilities.web_read.read_public_page", read_page)
+    send = partial(post, logged_in, message_type="group", sub_type="normal", group_id=int(GROUP))
+    body = "看看这个链接 " + (url if position == "visible" else "甲" * DECISION_TEXT_LIMIT)
+    assert (await send(31101, words(body), pic()))["decision"] == "deferred_attention"
+    if position != "visible":
+        if position == "displaced":
+            # More bubbles than the QQ reader's default page size.
+            for i in range(8):
+                await send(31200 + i, words("稍后再说"))
+        await send(31300, words("另一页 " + url), pic("later.png"))
+    assert not calls
+    await worker.handle_attention_tick({})
+    assert [kind for kind, _ in calls].count("group_choice") == 1, calls
+    assert [ref for kind, ref in calls if kind == "fetch"] == ["photo.png"], calls
+    assert fetched == ([url] if position == "visible" else [])
+    assert ("direct", "image_url") in calls
+    assert any(item["action"] == "send_group_msg" for item in state["sent"])
+    async with session_scope() as db:
+        inputs = (await db.scalars(select(Message).where(Message.role == "user").order_by(Message.sequence))).all()
+        assert len(inputs) == {"visible": 1, "next": 2, "displaced": 10}[position]
+        assert inputs[0].attention_state == "seen"
+        assert all(m.attention_state == "unseen" for m in inputs[1:])
+
+
+async def test_deferred_group_turn_projects_admitted_image_not_a_stale_window_image(logged_in, monkeypatch, endpoint):
+    from ling import worker
+
+    calls, state = await _deferred_group(logged_in, monkeypatch, native=True)
     reply = await post(logged_in, 31101, pic(), message_type="group", sub_type="normal", group_id=int(GROUP))
     assert reply["decision"] == "deferred_attention" and not calls
     await worker.handle_attention_tick({})

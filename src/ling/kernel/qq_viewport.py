@@ -120,6 +120,9 @@ class QQViewport:
         self.window_id, self.actor_id = window_id, actor_id
         self.instance, self.receiver = connector_instance, receiver
         self.size = max(2, min(16, page_size))
+        # A preselected group reply may inspect attachments on its admitted
+        # messages only. Arrival checks still need the whole visible window.
+        self.batch_sources: frozenset[str] | None = None
         self.seen_message_ids: set[str] = set()
         # These do not represent unread member inputs or broaden the tool whitelist.
         self.shown_self_ids: set[str] = set()
@@ -238,6 +241,8 @@ class QQViewport:
     async def target(self, db: AsyncSession, message_id: str, item_number: int) -> tuple[Message, MessageAttachment] | None:
         if type(item_number) is not int:
             return None
+        if self.batch_sources is not None and self._messages.get(message_id) not in self.batch_sources:
+            return None
         aid = self._items.get((message_id, item_number))
         q = await self._query(db) if aid else None
         line = await self._one(db, q, message_id) if q is not None else None
@@ -263,6 +268,8 @@ class QQViewport:
         q = await self._query(db, group_only=anchor_id is not None)
         if q is None or action not in {"current", "latest", "down", "up", "quote", "back"}:
             return unavailable
+        if self.batch_sources is not None:
+            q = q.where(Message.id.in_(self.batch_sources))
         window = await db.get(Window, self.window_id)
         if window is None:
             return unavailable
