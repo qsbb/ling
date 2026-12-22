@@ -6,6 +6,7 @@ import asyncio
 import json
 import logging
 from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
 from datetime import datetime, timedelta
 from time import monotonic
 from typing import Literal
@@ -39,6 +40,7 @@ from ling.infra.models import (
     DesktopTaskRow,
     IdempotencyKey,
     IntentRow,
+    Operation,
     OutboxEvent,
     ScheduleSegmentRow,
     Window,
@@ -624,6 +626,16 @@ async def _usable_write(session: AsyncSession, actor: str, now: datetime):
     return device, grant
 
 
+@dataclass
+class SelectedStep:
+    action: str
+    intent: str
+    offered: bool = False
+    decision: dict | None = None
+    observation: dict | None = None
+    save_failed: bool = False
+
+
 async def step(
     settings: Settings,
     router: ModelRouter | None,
@@ -632,6 +644,7 @@ async def step(
     revision: int,
     clock: Callable[[], datetime],
     capability_resolver=None,
+    selected: SelectedStep | None = None,
 ) -> None:
     now = clock()
 
@@ -851,6 +864,12 @@ async def step(
         from ling.kernel.channel_actions import project_tools
         action_tools = await project_tools(settings=settings, source=window, subject=intent.subject_id,
             origin=f"activity:{activity_id}:{revision}", resolve=capability_resolver)
+    if selected is not None:
+        if (intent.subject_id or intent.window_id or row.visibility != "actor_private"
+                or selected.action not in context["工具"]):
+            return
+        selected.offered = True
+        context["此刻已有的意愿"] = selected.intent
     wire: list[dict] = []
     if action_tools or intent.subject_id or intent.window_id:
         decision = await _decision(
@@ -860,6 +879,10 @@ async def step(
     else:
         checks: _StreamChecks = {"recheck_authorization": before_association_model} if private_association else {}
         decision = await _decision(settings, router, prompt, context, profile="life.action", **checks)
+    if selected is not None:
+        selected.decision = decision
+        if decision.get("action") != selected.action:
+            return
     if restricted_actions and decision and not (
         decision in ({"action": "finish"}, {"action": "stop"})
         or (decision.get("action") == "postpone" and set(decision) == {"action", "not_before"})
@@ -1022,6 +1045,11 @@ async def step(
                 last_operation=summary, stopping_place=summary, waiting_environment=False,
                 resume_point="按已核实进度决定续读、换来源或结束",
             )
+            if selected is not None:
+                selected.observation = obs
+            elif obs["status"] in {"failed","timeout"}:
+                session.add(Operation(id=new_id("op"),kind="activity_failure",actor_id=row.actor_id,
+                                      state="failed",payload={"feature":action}))
             continuity.enqueue(session, row, now)
             if lease:
                 lease.completed = obs["status"] == "succeeded"
@@ -1068,6 +1096,8 @@ async def step(
             await svc.save_checkpoint(row.id, cp)
             await svc.observe(row.id, receipt_ref=draft.draft_id, at=now, focus="创作草稿",
                               step=obs["summary"], last_operation=obs["summary"], waiting_environment=False)
+            if selected is not None:
+                selected.observation = draft.to_dict()
             continuity.enqueue(session, row, now)
         elif isinstance(action, str) and action in desk_actions:
             intent = await session.get(IntentRow, row.intent_id)
@@ -1078,6 +1108,11 @@ async def step(
             try:
                 obs = local_workshop.perform(settings.data_dir, row.actor_id, row.id, revision, decision)
             except (OSError, UnicodeError, ValueError):
+                if selected is not None:
+                    selected.save_failed = True
+                elif action in {"save_work","open_work"}:
+                    session.add(Operation(id=new_id("op"),kind="activity_failure",actor_id=row.actor_id,
+                                          state="failed",payload={"feature":action}))
                 # Never count an inaccessible/replaced file or mismatched readback as completion.
                 await svc.transition(row.id, "paused", checkpoint={**cp, "outcome": "work_unavailable"}, now=now)
                 return
@@ -1089,6 +1124,8 @@ async def step(
             await svc.observe(row.id, receipt_ref=f"work:{row.id}:{revision}:{obs['sha256']}", at=now,
                               focus="自己的作品区", step=obs["summary"], last_operation=obs["summary"],
                               stopping_place=obs["file"], waiting_environment=False, resume_point=obs["file"])
+            if selected is not None:
+                selected.observation = obs
             session.add(OutboxEvent(id=f"step_{row.id}_{revision + 1}", topic=STEP, available_at=now,
                                     payload={"activity_id": row.id, "step": revision + 1}))
         elif action == "write" and grant_id:

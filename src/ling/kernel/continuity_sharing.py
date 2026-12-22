@@ -51,6 +51,7 @@ from ling.kernel.intent_handoff import contact_grant_current, speech_source_avai
 from ling.kernel.scheduled_contact import (
     modern_contact_disabled,
     modern_contact_window_busy,
+    original_expression_recipient,
     scheduled_contact_has_unread,
     scheduled_input,
 )
@@ -427,6 +428,22 @@ async def share_decision(
 ) -> ShareDecision | None:
     from ling.domains.result_notices import work_contact
 
+    if row.reason_code == "action_test":
+        recipient = await original_expression_recipient(
+            session, actor=row.actor_id, subject_id=row.subject_id, window_id=row.target_window_id, now=now,
+        )
+        binding = await session.get(ProactiveDraftBinding, row.id)
+        # Voice delivery reserves its own actor message before synthesis. A new
+        # inbound message (including a NULL turn_id) must still invalidate it.
+        latest = await session.scalar(select(Message.sequence).where(
+            Message.window_id == row.target_window_id,
+            or_(Message.turn_id.is_distinct_from(f"proactive_{row.id}"),
+                Message.role != "actor", Message.output_modality.is_distinct_from("voice")),
+        ).order_by(Message.sequence.desc()).limit(1))
+        if (not recipient or recipient.revision != row.source_consent_revision
+                or recipient.fingerprint != row.source_target_fingerprint or not binding
+                or (binding.snapshot or {}).get("last_sequence") != latest):
+            return ShareDecision("会话或联系授权已经变化", True)
     if blocked := await work_contact(session, row):
         return ShareDecision(blocked, True)
     if not await speech_source_available(session, row, now=now):

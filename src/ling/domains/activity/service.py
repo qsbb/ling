@@ -186,7 +186,7 @@ class ActivityService:
         await self._session.flush()
         return self._view(row)
 
-    async def accept_intent(self, item, *, now: datetime, reason: str | None = None) -> str:
+    async def accept_intent(self, item, *, now: datetime, reason: str | None = None, enqueue: bool = True) -> str:
         """Register the activity and its first decision alongside the intent handoff."""
         row = ActivityRow(
             id=new_id("act"), intent_id=item.intent_id, actor_id=self._actor_id, kind="independent",
@@ -196,7 +196,7 @@ class ActivityService:
             checkpoint={"outcome": reason} if reason else {"goal": item.goal, "step": 0},
         )
         self._session.add(row)
-        if not reason:
+        if not reason and enqueue:
             self._session.add(OutboxEvent(id=f"step_{row.id}_0", topic="activity.intent.step",
                                           available_at=now, payload={"activity_id": row.id, "step": 0}))
         await self._session.flush()

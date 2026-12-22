@@ -261,33 +261,9 @@ class VoiceReplyService:
             if await self.session.scalar(running) is None:
                 raise SynthesisClaimLost
 
-    async def synthesize(
-        self,
-        message: Message,
-        *,
-        prepared: PreparedVoice,
-        subject_id: str | None,
-        allowed: Callable[[], Awaitable[bool]],
-        speech_text: str | None = None,
-    ) -> bool:
-        script = speech_text or message.text
-        message.output_modality = "voice"
-        message.speech_state = "synthesizing"
-        if not await allowed():
-            message.speech_state = "cancelled"
-            return False
-        if len(script) > 1000:
-            message.speech_state = "failed"
-            return False
-        job = await self.session.scalar(
-            select(SpeechSynthesisJob).where(
-                SpeechSynthesisJob.message_id == message.id,
-            )
-        )
-        if job is not None:
-            # A previous process may have paid the provider. Never blindly repeat it.
-            message.speech_state = "failed"
-            return False
+    async def reserve_characters(
+        self, *, prepared: PreparedVoice, script: str, message_id: str,
+    ) -> SpeechSynthesisJob | None:
         # Serialize reservations across workers without holding a lock during HTTP.
         if self.session.get_bind().dialect.name == "postgresql":
             await self.session.execute(
@@ -319,13 +295,10 @@ class VoiceReplyService:
             prepared.daily_characters > 0
             and int(used or 0) + len(script) > prepared.daily_characters
         ):
-            message.speech_state = "failed"
-            record("speech", "tts", "denied", stage="quota", code="quota_exhausted",
-                   provider_id=prepared.provider_id, turn_id=message.turn_id, owner_only=True, called=False)
-            return False
+            return None
         job = SpeechSynthesisJob(
             id=new_id("tts"),
-            message_id=message.id,
+            message_id=message_id,
             provider_id=prepared.provider_id,
             model_id=prepared.model_id,
             config_revision=prepared.intent.config_revision,
@@ -337,6 +310,41 @@ class VoiceReplyService:
         )
         self.session.add(job)
         await self.session.commit()
+        return job
+
+    async def synthesize(
+        self,
+        message: Message,
+        *,
+        prepared: PreparedVoice,
+        subject_id: str | None,
+        allowed: Callable[[], Awaitable[bool]],
+        speech_text: str | None = None,
+    ) -> bool:
+        script = speech_text or message.text
+        message.output_modality = "voice"
+        message.speech_state = "synthesizing"
+        if not await allowed():
+            message.speech_state = "cancelled"
+            return False
+        if len(script) > 1000:
+            message.speech_state = "failed"
+            return False
+        job = await self.session.scalar(
+            select(SpeechSynthesisJob).where(
+                SpeechSynthesisJob.message_id == message.id,
+            )
+        )
+        if job is not None:
+            # A previous process may have paid the provider. Never blindly repeat it.
+            message.speech_state = "failed"
+            return False
+        job = await self.reserve_characters(prepared=prepared, script=script, message_id=message.id)
+        if job is None:
+            message.speech_state = "failed"
+            record("speech", "tts", "denied", stage="quota", code="quota_exhausted",
+                   provider_id=prepared.provider_id, turn_id=message.turn_id, owner_only=True, called=False)
+            return False
         try:
             with scope(call_id=job.id, provider_id=job.provider_id, model_id=job.model_id,
                        turn_id=message.turn_id, owner_only=True):

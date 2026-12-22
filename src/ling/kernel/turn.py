@@ -846,6 +846,16 @@ def _visible_prose(pending: str) -> tuple[str, str]:
     return strip_context_bracket_tags(strip_recall_markers(ready)), held
 
 
+@dataclass
+class Initiative:
+    """A private, self-initiated turn has no new inbound message."""
+    wish: str
+    queries: list[str] = field(default_factory=list)
+    executed: list[dict[str, str]] = field(default_factory=list)
+    offered: set[str] = field(default_factory=set)
+    results: list[PromptToolResult] = field(default_factory=list)
+
+
 class TurnCoordinator:
     """一轮对话的执行器。每次运行开自己的数据库会话。"""
 
@@ -895,6 +905,7 @@ class TurnCoordinator:
         # 普通对话无需额外的投递检查时不传。
         deliver_gate: Callable[[], Awaitable[bool]] | None = None,
         # Focused QQ uses a private worker queue, then promotes only confirmed parts.
+        initiative: Initiative | None = None,
         stage_reply_for_delivery: bool = False,
         stage_group_text: bool = False,
         # Group workers create one coordinator per batch. Only the selected
@@ -949,6 +960,7 @@ class TurnCoordinator:
             raise ValueError("staged replies require a private, non-replayable queue")
         self._poll_target_message_id = poll_target_message_id
         self._poll_history_before = poll_history_before
+        self._initiative = initiative
         self._stage_reply_for_delivery = stage_reply_for_delivery
         self._stage_group_text = stage_group_text
         self._allow_self_recall = allow_self_recall
@@ -1401,6 +1413,7 @@ class TurnCoordinator:
                     shared_media_note=shared_media_note,
                     direct_inbound_debug=direct_inbound_debug,
                 ).compile(
+                    initiative=self._initiative.wish if self._initiative else "",
                     subject_id=subject_id,
                     window_id=window_id,
                     user_text=user_text,
@@ -2653,6 +2666,11 @@ class TurnCoordinator:
                 except ModelError as exc:
                     error = exc
                 finally:
+                    if self._initiative:
+                        self._initiative.executed.extend(tool_ledger.executed)
+                        self._initiative.results.extend(tool_ledger.forwarded)
+                        if tool_ledger.availability:
+                            self._initiative.offered.update(t.name for t in tool_ledger.availability.tools)
                     if wire_rows or tool_ledger.forwarded or tool_ledger.enabled:
                         await self._attach_tool_transcript(
                             turn_id=turn_id, attempt=attempt, results=tool_ledger.forwarded,
@@ -3821,6 +3839,7 @@ class TurnCoordinator:
         source_generation: int | None = None,
         derive_input_facts: bool = True,
     ) -> None:
+        derive_input_facts = derive_input_facts and self._initiative is None
         if error is not None:
             state = TurnState.failed
             code: ErrorCode | None = ErrorCode(error.kind.value)
@@ -4689,7 +4708,9 @@ class TurnCoordinator:
         explicit_search = explicit_search_query(user_text)
         first_word = user_text.strip().split(maxsplit=1)[:1]
         plugin_requested = first_word == ["/plugin"]
-        search_requested = explicit_search is not None or has_explicit_search_command(user_text)
+        search_requested = self._initiative is None and (
+            explicit_search is not None or has_explicit_search_command(user_text)
+        )
         explicit_request = plugin_requested or search_requested
 
         def unavailable(reason: str, guidance: str = "") -> _ToolLedger:
@@ -5490,6 +5511,9 @@ class TurnCoordinator:
                 "rejected": "denied", "blocked": "denied", "awaiting_confirmation": "waiting",
                 "unsupported": "skipped", "cancelled": "cancelled",
             }.get(state, "unknown")
+            if (self._initiative and call.name == WEB_SEARCH_TOOL_ID and state == "succeeded"
+                    and isinstance(args.get("query"), str)):
+                self._initiative.queries.append(args["query"])
             metadata = _tool_metadata(call.name, args, spec, result)
             record("tool", "invoke", disposition, stage="dispatch", call_id=diagnostic_id,
                    task=family, provider_id=metadata.get("source"),

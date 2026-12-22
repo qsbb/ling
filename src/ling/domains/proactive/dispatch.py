@@ -894,7 +894,8 @@ async def dispatch_pending(
                 .where(
                     ProactiveOpportunity.actor_id == actor_id,
                     *([ProactiveOpportunity.reason_code == only_reason] if only_reason else []),
-                    *([ProactiveOpportunity.id == only_opportunity_id] if only_opportunity_id else []),
+                    *([ProactiveOpportunity.id == only_opportunity_id] if only_opportunity_id else
+                      [ProactiveOpportunity.reason_code.is_distinct_from("action_test")]),
                     ProactiveOpportunity.state.in_(("candidate", "bound_candidate")),
                     ProactiveOpportunity.draft_text.is_not(None),
                     (ProactiveOpportunity.not_before.is_(None) | (ProactiveOpportunity.not_before <= moment)),
@@ -1525,7 +1526,7 @@ async def dispatch_pending(
 def _records_message(row: ProactiveOpportunity) -> bool:
     return (
         row.related_memory_id is not None or row.kind == "public_link"
-        or row.reason_code == REASON_SCHEDULE_CONTACT
+        or row.reason_code in {REASON_SCHEDULE_CONTACT, "action_test"}
     )
 
 
@@ -1583,6 +1584,11 @@ async def settle_reconciled_opportunity(
     await ProactivityService(session, actor_id=row.actor_id).mark(
         row.id, state=state, reason=receipt.detail if state == "failed" else None, delivery_state=receipt.state,
     )
+    if row.reason_code == "action_test":
+        record = await session.get(Operation,row.id,with_for_update=True)
+        if record and record.kind == "action_test" and record.actor_id == row.actor_id:
+            record.state = "ok" if state == "sent" else "failed"
+            record.detail = "平台最终确认投递失败" if state == "failed" else None
     await _settle_daily_quota(session, opportunity_id=row.id, delivery_state=state)
     await _set_claim_result(session, opportunity_id=row.id, state=state)
 
@@ -1603,13 +1609,14 @@ async def _append_conversation_message(
     references = []
     if binding and binding.target_window_id == window_id:
         context = (binding.snapshot or {}).get("activity_context") or {}
-        if context.get("segment"):
+        if context.get("segment") or "turn_sources" in (binding.snapshot or {}):
             from ling.domains.proactive.binding import target_fingerprint
 
             # A receipt can arrive after the conversation was reassigned.
             window = await session.get(Window, window_id, populate_existing=True, with_for_update=True)
             if not window or target_fingerprint(window) != (binding.snapshot or {}).get("target_fingerprint"):
                 return
+        references.extend((binding.snapshot or {}).get("turn_sources", []))
         reference = context.get("experience")
         if isinstance(reference, str) and reference.startswith("gist:"):
             references.append(reference)

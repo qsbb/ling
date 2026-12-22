@@ -25,7 +25,7 @@ async def listen_to_voice(
     session: AsyncSession, *, window: Window, evidence: EvidenceView, author: str, message_id: str,
     fetch: Callable[[str], Awaitable[tuple[bytes, str]]],
     visible: Callable[[], Awaitable[bool]], config: EffectiveConfig,
-    secret_box: SecretBox, timezone: str | None,
+    secret_box: SecretBox, timezone: str | None, request_key: str | None = None,
 ) -> tuple[str, str]:
     """Only the ephemeral returned text may enter the dialog; store billing and outcome, not audio/text."""
     async def secret(provider: str) -> str | None:
@@ -70,7 +70,7 @@ async def listen_to_voice(
         if limit > 0 and used + prepared.duration_seconds > limit:
             return "quota", ""
         billing.add(AsrJob(
-            id=job_id, mode="observe", state="running", submission="suppressed", request_key=job_id,
+            id=job_id, mode="observe", state="running", submission="suppressed", request_key=request_key or job_id,
             fingerprint=evidence.evidence_id, actor_id=window.actor_id, window_id=window.id,
             subject_id=author, source_message_id=message_id, attempt=1,
             provider_id=binding.provider_id, config_revision=config.revision,

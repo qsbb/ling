@@ -497,7 +497,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     from ling.kernel.turn import TurnCoordinator
     from ling.settings.refresh import refresh_secrets
 
-    def chat_runtime(settings: Settings, router: ModelRouter) -> ChatRuntime:
+    def chat_runtime(settings: Settings, router: ModelRouter, *, initiative=None, deliver_gate=None) -> ChatRuntime:
         """每次接收使用调用方的设置与路由，协调器共用当前进程的轮次控制。"""
         def coordinator(persona_id: str | None) -> TurnCoordinator:
             return TurnCoordinator(
@@ -509,10 +509,13 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
                 persona_id=persona_id,
                 cancels=app.state.cancels,
                 arbiter=app.state.arbiter,
-                stream_log=app.state.stream_log,
+                stream_log=None if initiative else app.state.stream_log,
+                initiative=initiative,
+                deliver_gate=deliver_gate,
+                stage_reply_for_delivery=initiative is not None,
                 turn_control=app.state.turn_control,
                 speak_lease=app.state.speak_lease,
-                contact_continuation=app.state.contact_continuation,
+                contact_continuation=None if initiative else app.state.contact_continuation,
                 secret_reader=app.state.secret_cache.get,
             )
 
@@ -535,6 +538,8 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
 
     app.state.worker_manifest = worker.dispatch_manifest
     app.state.chat_runtime = chat_runtime
+    app.state.proactive_dispatch = worker.handle_proactive_dispatch
+    app.state.make_media_fetcher = worker.make_media_fetcher
 
     async def download_asr_audio(connector: object, ref: str, *, media_root: Path) -> bytes:
         fetch = worker.make_media_fetcher(connector, media_root=media_root, max_bytes=MAX_INPUT_BYTES)
@@ -624,6 +629,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     from ling.api.body_limit import BodySizeLimitMiddleware
     from ling.api.observability import observability_middleware
     from ling.api.routes import (
+        action_tests,
         actor,
         auth,
         backup_restore,
@@ -723,6 +729,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(mcp_routes.router, prefix="/v1")
     app.include_router(stickers_routes.router, prefix="/v1")
     app.include_router(group_culture.router, prefix="/v1")
+    app.include_router(action_tests.router, prefix="/v1")
     app.include_router(world_extras_routes.router, prefix="/v1")
     app.include_router(living_soul_routes.router, prefix="/v1")
     app.include_router(telemetry_routes.router, prefix="/v1")

@@ -1029,6 +1029,7 @@ class ContextCompiler:
         user_text: str,
         is_group: bool = False,
         extra_contributions: list[ContextContribution] | None = None,
+        initiative: str = "",
         history_limit: int = 200,
         poll_history_before: int | None = None,
         current_turn_id: str | None = None,
@@ -3250,11 +3251,11 @@ class ContextCompiler:
             current = f"{MESSAGE_ID_MARKER.format(token=current_mark)} {current}"
         annotated.append(
             CompiledMessage(
-                role="user",
-                content=current,
-                key="input",
-                lane="input",
-                sender=user_sender_name,
+                role="system" if initiative else "user",
+                content=f"此刻自己的意愿：{initiative}。ta 是当前私聊的对方。此刻没有新的来信。" if initiative else current,
+                key="system" if initiative else "input",
+                lane="self_state" if initiative else "input",
+                sender=None if initiative else user_sender_name,
             )
         )
         # 收尾校验用的映射：token → 原始平台 id。**当前这句也在里面**——

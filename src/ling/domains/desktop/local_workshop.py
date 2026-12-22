@@ -98,6 +98,15 @@ def read_work(root: Path, actor: str, file: str) -> dict:
         return _receipt(file, _read(folder, file))
 
 
+def saved_text(root: Path, actor: str, file: str, digest: str) -> str:
+    """Owner readback of the exact committed version, without expanding model context."""
+    with _desk(root, actor) as folder:
+        data = _read(folder, file)
+    if hashlib.sha256(data).hexdigest() != digest:
+        raise ValueError("作品版本已变化")
+    return data.decode("utf-8")
+
+
 def derived_digest(root: Path, actor: str, file: str) -> str:
     """Prove a saved version's bytes without exposing its source-dependent content."""
     with _desk(root, actor) as folder:
