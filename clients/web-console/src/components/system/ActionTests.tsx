@@ -11,10 +11,10 @@ type Feature = {
 };
 type Incident = { at: string; reason: string; source: string };
 type Failures = Record<string, Incident[]>;
-type Work = { title: string; text: string; image?: string };
+type Work = { title: string; text: string; image?: string; written?: boolean };
 type Result = {
   status: 'ok' | 'failed' | 'blocked' | 'unknown' | 'missed';
-  summary: string; output?: { label: string; text: string }[];
+  requestId?: string; summary: string; output?: { label: string; text: string }[];
   steps?: string[]; audio?: string; work?: Work; elapsed_ms?: number;
 };
 const unique = (values: string[]) => Array.from(new Set(values));
@@ -113,33 +113,52 @@ export function ActionTests() {
   }
   async function run(f: Feature) {
     if (lock.current || f.blocked || (f.choices && !current)) return;
+    const requestId = Array.from(crypto.getRandomValues(new Uint8Array(16)), x => x.toString(16).padStart(2,'0')).join('');
     lock.current = true; setBusy(key); setConfirm(false);
     setResults(old => { const copy = {...old}; delete copy[key]; return copy; });
     try {
       const data = await request<Result>(endpoint, {
         method:'POST', headers:{'Content-Type':'application/json'},
         body:JSON.stringify({ feature:f.id, target:current?.id, confirmed:true,
-          request_id:Array.from(crypto.getRandomValues(new Uint8Array(16)), x => x.toString(16).padStart(2,'0')).join('') }),
+          request_id:requestId }),
       });
-      setResults(old => ({...old,[key]:data}));
+      setResults(old => ({...old,[key]:{...data,requestId}}));
     } catch (error) {
       const rejected = error instanceof ApiError && error.status >= 400 && error.status < 500;
       setResults(old => ({...old,[key]:rejected ? {status:'blocked',summary:error.message} :
-        {status:'unknown',summary:'未收到结果，请先核对调用记录，避免重复执行。'}}));
+        {status:'unknown',requestId,summary:'未收到结果，请先核对调用记录，避免重复执行。'}}));
     } finally {
       setBusy(''); lock.current = false; update(x => x + 1);
     }
   }
+  async function recheck(requestId: string) {
+    try {
+      const state = await request<Result>(endpoint + '/results/' + requestId, {cache:'no-store'});
+      setResults(old => old[key]?.requestId === requestId && old[key].status === 'unknown'
+        ? {...old,[key]:{...old[key],...state}} : old);
+      update(n => n + 1);
+    } catch {
+      setResults(old => old[key]?.requestId === requestId && old[key].status === 'unknown'
+        ? {...old,[key]:{...old[key],summary:'暂时无法核对，请稍后重试。'}} : old);
+    }
+  }
   async function loadBooks() {
     setBooksError(false);
-    try {
-      const data = await api.listCreativeDrafts();
-      setBooks(data.drafts.map(d => ({title:d.caption, text:d.image_prompt,
-        image:d.image_url && /^(https?:\/\/|data:image\/(png|jpeg|webp|gif);base64,)/i.test(d.image_url) ? d.image_url : undefined})));
-    } catch { setBooksError(true); }
+    const [written, drawings] = await Promise.allSettled([
+      request<Work[]>(endpoint + '/works', {cache:'no-store'}),
+      api.listCreativeDrafts(),
+    ]);
+    setBooksError(written.status === 'rejected' || drawings.status === 'rejected');
+    setBooks([
+      ...(written.status === 'fulfilled' ? written.value.map(w => ({...w,written:true})) : []),
+      ...(drawings.status === 'fulfilled' ? drawings.value.drafts.map(d => ({
+        title:d.caption, text:d.image_prompt,
+        image:d.image_url && /^(https?:\/\/|data:image\/(png|jpeg|webp|gif);base64,)/i.test(d.image_url) ? d.image_url : undefined,
+      })) : []),
+    ]);
   }
   const button = <button className="button button--small" disabled={!!busy} onClick={() => {
-    setFeatures([]); select(id); setResults({}); refresh(n => n + 1);
+    setFeatures([]); select(id); setResults({}); setBooks(undefined); setBooksError(false); refresh(n => n + 1);
   }}>刷新</button>;
   const header = <Header title="功能测试">{button}</Header>;
   if (!item) return <>{header}<p role="status">{failed ? '暂时无法读取测试项，请刷新。' : '正在读取…'}</p></>;
@@ -194,13 +213,16 @@ export function ActionTests() {
           {busy === key && <p role="status">处理中…</p>}
           {busy && busy !== key && <small>其他测试正在进行，请稍候。</small>}
           {result && <Output key={key} result={result} open={setWork}/>}
+          {result?.status === 'unknown' && result.requestId &&
+            <button className="button button--small" onClick={() => void recheck(result.requestId!)}>核对结果</button>}
         </section>
         <section className="panel sys-detail">
           <div className="sys-controls"><h2>查看作品</h2>
-            <button className="button button--small" onClick={loadBooks}>{books ? '刷新作品' : '浏览画稿与图片'}</button>
+            <button className="button button--small" onClick={loadBooks}>{books ? '刷新作品' : '浏览作品'}</button>
           </div>
-          {booksError ? <p>作品读取失败。</p> : books && (books.length ? <div className="at-books">{books.map((b,i)=>
-            <button key={i} className="sys-row" onClick={()=>setWork(b)}><small>{b.image?'图片':'画稿'}</small>{b.title}</button>)}</div> : <p>暂无作品。</p>)}
+          {booksError && <p>部分作品读取失败，请刷新。</p>}
+          {books && (books.length ? <div className="at-books">{books.map((b,i)=>
+            <button key={i} className="sys-row" onClick={()=>setWork(b)}><small>{b.written?'文字':b.image?'图片':'画稿'}</small>{b.written ? b.text.trim().slice(0,32) || b.title : b.title}</button>)}</div> : !booksError && <p>暂无作品。</p>)}
         </section>
       </div>
     </div>
