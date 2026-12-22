@@ -14,7 +14,7 @@ from ling.domains.agenda.observation_sources import (
 from ling.domains.intent.service import IntentService
 from ling.domains.persona.living_state import LIVING_STATE_FILENAME, LivingStateStore
 from ling.infra.db import session_scope
-from ling.infra.models import ActivityRow, Message, Window, utcnow
+from ling.infra.models import ActivityRow, Message, Subject, Window, utcnow
 from ling.kernel.context import ContextCompiler
 from ling.kernel.materials import ChatScope, MaterialReader
 from tests.integration.test_audience_snapshot import _window
@@ -40,11 +40,17 @@ async def test_background_and_draft_have_different_audiences(logged_in, monkeypa
 
     env = logged_in
     window = await _window(env)
+    group = await _window(env, visibility="group_scope")
+    other = await _window(env)
+    async with session_scope() as db:
+        db.add(Subject(id="other-recipient", display_name="访客"))
+        await db.flush()
+        (await db.get_one(Window, other)).subject_id = "other-recipient"
     drafts = _draft(env)
     state = LivingStateStore(env.settings.data_dir / LIVING_STATE_FILENAME)
     state.update(
         env.settings.actor_id,
-        mood_label="计划独享的静谧",
+        mood_label="所有者记录的静谧",
         mood_source="owner",
         social_battery=0.19,
         battery_source="estimated",
@@ -56,11 +62,11 @@ async def test_background_and_draft_have_different_audiences(logged_in, monkeypa
     async with session_scope() as db:
         observed = await read_observation(db, q, env.settings)
         text = str(observed.model_facts())
-        assert "计划独享的静谧" in text and "程序估算" in text
+        assert "所有者记录的静谧" in text and "程序估算" in text
         assert ("状态见证" in text) == substitute
         assert "另一人的秘密" not in text and "窗下的口头禅" not in text and THOUGHT not in text
         recipient = replace(q, mode="contact", audience="recipient", subject_id=env.subject_id)
-        assert "计划独享的静谧" not in str(
+        assert "所有者记录的静谧" not in str(
             (await read_observation(db, recipient, env.settings)).model_facts()
         )
         binding = observation_dependencies(observed, q)
@@ -75,13 +81,26 @@ async def test_background_and_draft_have_different_audiences(logged_in, monkeypa
             )
             assert compiled.draft_in_request(compiled.messages) is not None
             assert THOUGHT in str(compiled.messages)
-            assert "计划独享的静谧" not in str(compiled.messages)
+            assert "心情（所有者设置）为所有者记录的静谧" in str(compiled.messages)
+            assert "另一人的秘密" not in str(compiled.messages)
+        public = await ContextCompiler(db, data_dir=env.settings.data_dir).compile(
+            subject_id=env.subject_id, window_id=group, user_text="群内可见的问题",
+        )
+        assert "群内可见的问题" in str(public.messages)
+        visitor = await ContextCompiler(db, data_dir=env.settings.data_dir).compile(
+            subject_id="other-recipient", window_id=other, user_text="访客私聊的问题",
+        )
+        assert "访客私聊的问题" in str(visitor.messages)
+        for request in (public, visitor):
+            assert "所有者记录的静谧" not in str(request.messages)
+            assert "另一人的秘密" not in str(request.messages)
+            assert THOUGHT not in str(request.messages)
     await post(env, {"objective": "一张空白贺卡", "window_id": window})
     model = Model({"action": "write", "text": "愿你平安"})
     assert await advance(env.settings, model)
     (work,) = model.inputs
     assert work["目标"] == "一张空白贺卡"
-    for marker in ("计划独享的静谧", "另一人的秘密", "窗下的口头禅", "状态见证", THOUGHT):
+    for marker in ("所有者记录的静谧", "另一人的秘密", "窗下的口头禅", "状态见证", THOUGHT):
         assert marker not in str(work)
     assert before == (state.path.read_bytes(), drafts.path.read_bytes())
 
@@ -98,7 +117,7 @@ async def test_background_and_draft_have_different_audiences(logged_in, monkeypa
     actual = await chat_input(env, monkeypatch, window)
     assert "社交电量偏低（程序估算）" in actual and "窗下的口头禅" in actual and THOUGHT in actual
     assert ("状态见证" in actual) == substitute
-    assert "另一人的秘密" not in actual and "计划独享的静谧" not in actual
+    assert "另一人的秘密" not in actual and "心情（所有者设置）为所有者记录的静谧" in actual
 
 
 async def test_receipt_cannot_leave_its_window_or_outlive_its_message(logged_in, monkeypatch):

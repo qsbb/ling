@@ -2079,14 +2079,14 @@ def _prompt_text(call: dict) -> str:
     return "\n".join(m.content for m in call["messages"])
 
 
-async def test_private_choice_includes_relationship(logged_in: TestEnv) -> None:
-    """私聊的判断依据要带"我和这个人的关系"。
-
-    原来关系只影响"说什么"（上下文里有 external_hint），不影响"要不要说"。
-    对熟人更愿意搭理是真实的人类行为。
-    """
+@pytest.mark.parametrize("note", ["", "她喜欢先讨论草图，我还没想好要不要交给她上色。"])
+async def test_private_choice_includes_relationship(
+    logged_in: TestEnv, monkeypatch: pytest.MonkeyPatch, note: str,
+) -> None:
+    """判断只用可见的主观看法。相同熟悉度不能替角色补写关系。"""
     from ling.domains.relationship.service import RelationshipService
     from ling.infra.db import session_scope
+    from ling.kernel import relationship_review
 
     fake = FakeOneBot()
     _install(logged_in, fake)
@@ -2095,7 +2095,14 @@ async def test_private_choice_includes_relationship(logged_in: TestEnv) -> None:
     async with session_scope() as session:
         svc = RelationshipService(session, actor_id="actor_ling")
         state = await svc.state(logged_in.subject_id)
-        state.familiarity = 0.8  # 熟人
+        state.familiarity = 0.8
+
+    if note:
+        async def read_notes(db, **kwargs):
+            assert kwargs["subject_id"] == logged_in.subject_id and kwargs["group_policy"] is None
+            return note, ""
+
+        monkeypatch.setattr(relationship_review, "choice_notes", read_notes)
 
     stub = _ChoiceRouter(logged_in.app.state.router, respond=False, reason="先不回")
     logged_in.app.state.router = stub
@@ -2106,8 +2113,9 @@ async def test_private_choice_includes_relationship(logged_in: TestEnv) -> None:
 
     assert stub.choice_calls, "没问模型"
     prompt = _prompt_text(stub.choice_calls[0])
-    assert "我和这个人的关系" in prompt, f"私聊没带关系：{prompt[:300]}"
-    assert "熟悉" in prompt, prompt[:300]
+    assert ("我和这个人的关系" in prompt) == bool(note)
+    if note:
+        assert note in prompt
 
 
 @pytest.mark.parametrize("sender", [QQ_USER, "100200301"])

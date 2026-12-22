@@ -1,4 +1,4 @@
-"""A scheduled sleep anchor replaces awake rest and belongs to its own local day."""
+"""Only actual sleep delays a ticket across a scheduled sleep boundary."""
 from datetime import timedelta
 
 import pytest
@@ -17,14 +17,17 @@ from tests.integration import test_attention_tickets as tickets
 from tests.integration.test_life_schedule_worker import _insert_day_plan
 
 
-@pytest.mark.parametrize("continuation", ["same_day", "sleep", "awake", "missing"])
+@pytest.mark.parametrize(("continuation", "asleep"), [
+    ("same_day", True), ("same_day", False), ("sleep", True), ("sleep", False),
+    ("awake", False), ("missing", False),
+])
 async def test_sleep_after_awake_rest_keeps_an_ordinary_notification_unread(
-    logged_in, monkeypatch, continuation,
+    logged_in, monkeypatch, continuation, asleep,
 ):
     monkeypatch.setattr(worker, "get_settings", lambda: logged_in.settings)
     peer = await tickets._setup(logged_in)
     actor = logged_in.settings.actor_id
-    # The same 40-minute check crosses Shanghai midnight only in the last three cases.
+    # The same 40-minute check crosses Shanghai midnight except in the same-day cases.
     boundary = agenda._at((21 if continuation == "same_day" else 23) * 60 + 30)
     check = boundary + timedelta(minutes=40)
     wake = check + SLEEP_RECHECK
@@ -77,8 +80,16 @@ async def test_sleep_after_awake_rest_keeps_an_ordinary_notification_unread(
     async with session_scope() as session:
         scene = await PresenceService(session, actor_id=actor).scene(now=now)
         assert scene.state == "rest" and scene.activity_id is None
+        planned = await ticket_availability.current_ticket_availability(session, actor, now=now)
+        assert not planned.asleep
+        if asleep:
+            state = await session.get_one(models.PresenceState, actor)
+            state.body = {
+                **state.body, "mode": "sleep", "since": boundary.isoformat(), "until": wake.isoformat(),
+            }
     if continuation == "sleep":
-        assert await process_due_tickets(logged_in.app, now=now) == ["postponed"]
+        if asleep:
+            assert await process_due_tickets(logged_in.app, now=now) == ["postponed"]
     else:
         note = await tickets._say(logged_in, text, 97602)
         assert note["decision"] == "deferred_attention"
@@ -86,7 +97,7 @@ async def test_sleep_after_awake_rest_keeps_an_ordinary_notification_unread(
     assert original.attention_state == "unseen" and not tickets._sends(peer)
 
     now = check
-    if continuation in {"same_day", "sleep"}:
+    if asleep:
         assert await process_due_tickets(logged_in.app, now=now) == ["postponed"]
         assert not tickets._sends(peer)
         unread, = await tickets._rows([text])
