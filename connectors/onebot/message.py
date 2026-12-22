@@ -238,6 +238,10 @@ def _attachment(t: str, d: dict) -> InputAttachment | None:
 
 
 def _append_attachment_marker(result: ParsedMessage, marker: str, a: InputAttachment) -> None:
+    # Keep the synthetic marker out of an adjacent URL. Brackets typed in the URL
+    # itself belong to the author and must survive both storage and later reads.
+    if "://" in result.text and any(m.end() == len(result.text) for m in CHAT_HTTP_URL.finditer(result.text)):
+        result.text += " "
     result.text += marker
     label = {"file":"文件","onlinefile":"在线文件夹" if a.is_dir else "在线文件",
              "audio":"语音","image":"图片","video":"视频","emoji":"表情包"}.get(a.kind, "附件")

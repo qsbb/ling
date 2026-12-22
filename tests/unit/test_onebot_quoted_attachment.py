@@ -1,4 +1,17 @@
-from connectors.onebot.message import parse_message
+from connectors.onebot.message import parse_message, source_links
+
+
+def test_link_ends_before_a_real_attachment_but_keeps_authored_brackets():
+    url = "https://events.example.test/items[image]"
+    for raw in (
+        [{"type": "text", "data": {"text": url}}, {"type": "image", "data": {"file": "photo.png"}}],
+        url + "[CQ:image,file=photo.png]",
+    ):
+        parsed = parse_message(raw)
+        link, = parsed.link_items()
+        assert source_links(parsed.text)[link.file_id][0] == url
+        assert parsed.text.endswith(" [image]")
+        assert [a.kind for a in parsed.attachments] == ["image"]
 
 
 def test_file_and_folder_are_metadata_not_media_or_text():
