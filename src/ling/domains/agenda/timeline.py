@@ -105,8 +105,10 @@ from ling.domains.agenda.intents import (
 )
 from ling.domains.agenda.observation import FACT_INSTRUCTION, Observation
 from ling.domains.evidence import fact_eligible_experiences
+from ling.domains.memory_sources import active_source, effective_retention_days
 from ling.infra.agenda_source_refs import stale_schedule_observations
 from ling.infra.local_time import resolve_local_minute as _local_minute_instant
+from ling.infra.memory_privacy import has_open_purge
 from ling.infra.models import (
     INTENTION_KINDS,
     ActorRoutineRow,
@@ -278,18 +280,6 @@ MEMORY_MAX_RELATIONSHIP = 1
 MEMORY_MAX_OWNER_SUMMARY = 4
 MEMORY_CORE_ITEM_CHARS = 48
 MEMORY_OWNER_ITEM_CHARS = 40
-# 记忆区的受众过滤：只让**比窗口更宽**的范围进按 actor 归并的夜间计划。
-# - `window_private` / `group_scope`：属于某个窗口/群的受众，进了 actor 级计划
-#   就会跟着段标题被带到别的群里（旧段 `visibility=NULL` 对所有人可见）；
-# - `admin_only`：永不进普通可读集（与 `kernel.audience.readable_visibilities` 同口径）；
-# - **不在白名单里的一律不进**（含未知取值）：过滤用 `IN (...)`，fail closed。
-MEMORY_PROMPT_VISIBILITIES: frozenset[str] = frozenset(
-    {
-        Visibility.actor_private.value,
-        Visibility.subject_private.value,
-        Visibility.public.value,
-    }
-)
 # 意向区的受众过滤：意向进 prompt 的只是短字段（无正文、无来源引用），
 # 所以只排除"永不进普通可读集"的 `admin_only`。
 INTENT_PROMPT_VISIBILITIES: frozenset[str] = frozenset(
@@ -2430,48 +2420,38 @@ def fit_memory_zone(
     )
 
 
-async def _owner_core_memories(session: AsyncSession) -> list[str]:
-    """owner 的核心记忆（短条目）：只取属于 owner subject 的活跃行。
-
-    `core_memories` 由 owner 显式维护、没有 `visibility` 列（只有 `scope`），
-    所以本区的门槛是"属于 owner + active"；它的条数上限是 owner 自己定的。
-    """
-    from ling.settings.user_preferences import owner_subject_id
-
-    owner = await owner_subject_id(session)
-    if not owner:
-        return []
+async def _owner_core_memories(session: AsyncSession, owner: str) -> list[str]:
+    """只有允许跨窗口分享的手写条目进通用计划，私聊置顶保留在原受众。"""
     rows = (
         await session.execute(
             select(CoreMemoryRow)
             .where(
                 CoreMemoryRow.subject_id == owner,
                 CoreMemoryRow.active.is_(True),
+                CoreMemoryRow.scope.in_(("group", "global")),
+                CoreMemoryRow.origin_kind == "manual",
+                CoreMemoryRow.source_memory_id.is_(None),
             )
             .order_by(CoreMemoryRow.priority.asc(), CoreMemoryRow.label)
             .limit(MEMORY_MAX_CORE)
         )
     ).scalars()
     return [
-        _short(f"{row.label}：{row.text}", MEMORY_CORE_ITEM_CHARS)
-        for row in rows
-        if str(row.text or "").strip()
+        f"{row.label}：{row.text}" for row in rows
+        if str(row.text or "").strip() and len(f"{row.label}：{row.text}") <= MEMORY_CORE_ITEM_CHARS
     ]
 
 
 async def _owner_structured_summaries(
-    session: AsyncSession, *, now: datetime
+    session: AsyncSession, owner: str, *, actor_id: str, now: datetime,
 ) -> list[str]:
-    """owner 已授权、未过期的**结构化**摘要（`memories` 的 `slot：value` 对）。
+    """日程可能跨受众使用，只投影当前可共享的本人陈述，不展开原文。"""
+    from ling.infra.models import Window
+    from ling.settings.service import published_memory_policy
 
-    条件都是读侧可判定的：属于 owner、`kind=assertion`、未撤回、未归档、没被
-    取代、`valid_until` 未过、可见范围允许进夜间计划。只给 `slot：value`，
-    **不给整段 `text`**——结构化摘要的意义就是"短、可核对"。
-    """
-    from ling.settings.user_preferences import owner_subject_id
-
-    owner = await owner_subject_id(session)
-    if not owner:
+    policy = await published_memory_policy(session)
+    limit = min(MEMORY_MAX_OWNER_SUMMARY, policy.max_injected_memories)
+    if not limit:
         return []
     rows = (
         await session.execute(
@@ -2484,7 +2464,15 @@ async def _owner_structured_summaries(
                 MemoryRow.superseded_by.is_(None),
                 MemoryRow.slot.is_not(None),
                 MemoryRow.value.is_not(None),
-                MemoryRow.visibility.in_(sorted(MEMORY_PROMPT_VISIBILITIES)),
+                MemoryRow.origin == "user_statement",
+                MemoryRow.fact_phase == "current",
+                MemoryRow.visibility == Visibility.public.value,
+                MemoryRow.source_visibility == Visibility.public.value,
+                or_(MemoryRow.source_window_id.is_(None), select(Window.id).where(
+                    Window.id == MemoryRow.source_window_id, Window.actor_id == actor_id,
+                ).exists()),
+                active_source(MemoryRow, scoped_subject_id=owner),
+                or_(MemoryRow.valid_from.is_(None), MemoryRow.valid_from <= now),
                 or_(MemoryRow.valid_until.is_(None), MemoryRow.valid_until > now),
             )
             .order_by(MemoryRow.confidence.desc(), MemoryRow.updated_at.desc())
@@ -2493,11 +2481,13 @@ async def _owner_structured_summaries(
     ).scalars()
     summaries: list[str] = []
     for row in rows:
-        slot = _short(str(row.slot or ""), 24)
-        value = _short(str(row.value or ""), MEMORY_OWNER_ITEM_CHARS)
-        if slot and value:
+        days = effective_retention_days(row, max_retention_days=policy.max_retention_days)
+        if _aware(row.created_at) + timedelta(days=days) <= now:
+            continue
+        slot, value = str(row.slot or "").strip(), str(row.value or "").strip()
+        if 0 < len(slot) <= 24 and 0 < len(value) <= MEMORY_OWNER_ITEM_CHARS:
             summaries.append(f"{slot}：{value}")
-        if len(summaries) >= MEMORY_MAX_OWNER_SUMMARY:
+        if len(summaries) >= limit:
             break
     return summaries
 
@@ -2512,9 +2502,15 @@ async def build_memory_zone(
 
     所有者的私下边界与数值关系不进入日程。作者共享的相处习惯由人设提供。
     """
+    from ling.settings.user_preferences import owner_subject_id
+
     experiences = await _experience_summary(session, actor_id=actor_id, now=now)
-    core_memories = await _owner_core_memories(session)
-    owner_summaries = await _owner_structured_summaries(session, now=now)
+    owner = await owner_subject_id(session)
+    core_memories: list[str] = []
+    owner_summaries: list[str] = []
+    if owner and not await has_open_purge(session, subject_id=owner):
+        core_memories = await _owner_core_memories(session, owner)
+        owner_summaries = await _owner_structured_summaries(session, owner, actor_id=actor_id, now=now)
     return fit_memory_zone(
         experiences=experiences,
         relationship_notes=[],

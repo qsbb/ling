@@ -1655,7 +1655,7 @@ async def test_outline_work_expires_stale_intentions_before_prompt(
 async def test_memory_zone_is_audience_filtered(
     web_env: TestEnv,  # noqa: ARG001
 ) -> None:
-    """记忆区：owner 的核心记忆/结构化摘要进 prompt，窗口级内容不进。"""
+    """跨窗口计划只能取可共享的当前材料，不能把私聊置顶变成共享日程。"""
     await _seed()
     # 用**真实**的 owner subject（bootstrap 管理员那一条）：owner 记忆按它归属。
     async with session_scope() as session:
@@ -1668,6 +1668,7 @@ async def test_memory_zone_is_audience_filtered(
                 subject_id=subject,
                 label="称呼",
                 text="主人叫我灵",
+                scope="group",
                 priority=10,
                 active=True,
             )
@@ -1679,12 +1680,29 @@ async def test_memory_zone_is_audience_filtered(
                 kind="assertion",
                 text="她喜欢看书",
                 origin="user_statement",
-                visibility="subject_private",
+                visibility="public",
+                source_visibility="public",
                 slot="like",
                 value="看书",
                 confidence=0.9,
             )
         )
+        session.add(CoreMemoryRow(
+            id="private", subject_id=subject, label="私信", text="不进计划的置顶", scope="private",
+        ))
+        for index, changed in enumerate((
+            {"source_visibility": "group_scope"}, {"source_visibility": "subject_private"},
+            {"visibility": "subject_private"}, {"source_message_id": "missing"},
+            {"fact_phase": "past"}, {"origin": "simulated"}, {"valid_from": NOW + timedelta(days=1)},
+            {"created_at": NOW - timedelta(days=3), "retention_days": 1},
+            {"value": "不进计划" + "甲" * 43 + "除非明天"},
+        )):
+            fields = dict(
+                id=f"mem_hidden_{index}", subject_id=subject, kind="assertion", text=f"记录{index}",
+                origin="user_statement", visibility="public", source_visibility="public",
+                slot="like", value=f"不进计划{index}", confidence=0.99,
+            )
+            session.add(MemoryRow(**{**fields, **changed}))
         session.add(
             MemoryRow(
                 id="mem_window",
@@ -1706,6 +1724,7 @@ async def test_memory_zone_is_audience_filtered(
     assert '"memory"' in prompt
     assert "称呼：主人叫我灵" in prompt
     assert "like：看书" in prompt
+    assert "不进计划" not in prompt
     assert "某群的秘密" not in prompt, "窗口级记忆不得进按 actor 归并的夜间计划"
     assert "她喜欢看书" not in prompt, "结构化摘要只给 slot：value，不给整段正文"
 
