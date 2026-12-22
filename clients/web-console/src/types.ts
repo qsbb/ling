@@ -946,6 +946,7 @@ export interface DialoguePolicy {
    * 每档只转成一段提示词倾向，由她自己决定这一条说还是打。
    * 服务端默认 `natural`；非法值也退回 `natural`。
    */
+  voice_preference?: string;
   voice_willingness?: VoiceWillingness;
   /**
    * 她要用的**音色**。对应后端 `ports/config.py::VoiceSetting`。

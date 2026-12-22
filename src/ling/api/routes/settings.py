@@ -229,6 +229,7 @@ class DialoguePolicyIn(BaseModel):
     # `voice_willingness` docstring）。这里只负责收下来、交给
     # `_voice_willingness()` 校验归一。
     voice_willingness: VoiceWillingness | None = None
+    voice_preference: str | None = Field(default=None, max_length=500)
     # 音色。**必须有这一行**：pydantic 默认丢掉未声明的字段，于是前端把
     # `dialogue.voice` 传上来会静默消失，表现成"填了音色、保存成功、还是降级"。
     voice: VoiceIn | None = None
@@ -519,6 +520,7 @@ async def get_config(auth: CurrentAuth, config: ConfigDep, session: DbSession) -
             # 这两项原来漏了：数据库里存了、运行时也用了，但**读接口不给**，
             # 于是设置页"保存成功，刷新后回到默认"。`voice` 是同一个坑的
             # 第二批——加字段时必须同时补读接口，否则前端拿不到就显示"未配置"。
+            "voice_preference": effective.dialogue.voice_preference if auth.user.role == "owner" else "",
             "voice_willingness": effective.dialogue.voice_willingness,
             "voice": {
                 "kind": effective.dialogue.voice.kind,

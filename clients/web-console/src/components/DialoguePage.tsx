@@ -5,6 +5,7 @@ import { explainError, type ExplainedError } from '../errors';
 import {
   blockingSaveReason,
   normalizeWillingness,
+  VOICE_WILLINGNESS_OPTIONS,
   voiceDraftFrom,
   voiceIssuesFromDraft,
   voicePayloadFrom,
@@ -12,7 +13,7 @@ import {
   type VoiceDraft,
   type VoiceField,
 } from '../voiceSettings';
-import type { SettingsConfig, VoiceWillingness } from '../types';
+import type { SettingsConfig } from '../types';
 import { PolicyForm, fieldKeyWithinSection, type PolicyField, type PolicyGroup } from './PolicyForm';
 import { navigate, useLocationHref } from '../route';
 import { dialogueTabFromHref, dialogueTabHref, type DialogueTab } from '../tabs';
@@ -171,7 +172,7 @@ export function DialoguePage({ onBack }: DialoguePageProps) {
  */
 interface VoiceState {
   loaded: boolean;
-  willingness: VoiceWillingness;
+  preference: string;
   draft: VoiceDraft;
   error: ExplainedError | null;
 }
@@ -179,8 +180,7 @@ interface VoiceState {
 function VoicePolicy({ onBack }: DialoguePageProps) {
   const [voice, setVoice] = useState<VoiceState>({
     loaded: false,
-    // 默认 `natural`：与后端 `DialoguePolicy.voice_willingness` 的默认值一致。
-    willingness: 'natural',
+    preference: '',
     draft: voiceDraftFrom(null),
     error: null,
   });
@@ -193,9 +193,11 @@ function VoicePolicy({ onBack }: DialoguePageProps) {
   const handleConfigLoaded = useCallback((config: SettingsConfig) => {
     try {
       const dialogue = config.dialogue ?? {};
+      const legacy = normalizeWillingness(dialogue.voice_willingness);
       setVoice({
         loaded: true,
-        willingness: normalizeWillingness(dialogue.voice_willingness),
+        preference: dialogue.voice_preference || (legacy === 'natural' ? ''
+          : VOICE_WILLINGNESS_OPTIONS.find(option => option.value === legacy)?.detail ?? ''),
         draft: voiceDraftFrom(dialogue.voice),
         error: null,
       });
@@ -274,7 +276,7 @@ function VoicePolicy({ onBack }: DialoguePageProps) {
   }, []);
 
   /**
-   * 交给 `PolicyForm` 的附加请求体：`voice` 与 `voice_willingness`。
+   * 交给 `PolicyForm` 的附加请求体：`voice` 与 `voice_preference`。
    *
    * **这是"值真的送到后端"的那一处接线**：`PolicyForm` 每次保存前调它，
    * 结果并进同一次 `PUT /v1/settings/draft`。
@@ -284,7 +286,7 @@ function VoicePolicy({ onBack }: DialoguePageProps) {
     if (!current.loaded) return {};
     return {
       voice: voicePayloadFrom(current.draft),
-      voice_willingness: current.willingness,
+      voice_preference: current.preference,
     };
   }, []);
 
@@ -334,8 +336,8 @@ function VoicePolicy({ onBack }: DialoguePageProps) {
         return (
           <>
             <VoiceSettings
-              willingness={voice.willingness}
-              onWillingness={(next) => setVoice((current) => ({ ...current, willingness: next }))}
+              preference={voice.preference}
+              onPreference={(next) => setVoice((current) => ({ ...current, preference: next }))}
               draft={voice.draft}
               onDraft={setDraft}
               issues={merged}

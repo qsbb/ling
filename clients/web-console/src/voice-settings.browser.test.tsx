@@ -19,7 +19,6 @@
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 import { fileURLToPath } from 'node:url';
 
-import { WILLINGNESS_PERSISTS } from './voiceSettings';
 import { chromium, type Browser, type BrowserContext, type Page, type Route } from 'playwright';
 import { createServer, type ViteDevServer } from 'vite';
 import react from '@vitejs/plugin-react';
@@ -294,13 +293,6 @@ async function checkedKind(page: Page): Promise<string | null> {
   });
 }
 
-async function checkedWillingness(page: Page): Promise<string | null> {
-  return page.evaluate(() => {
-    const checked = document.querySelector<HTMLInputElement>('input[name="voice-willingness"]:checked');
-    return checked ? checked.value : null;
-  });
-}
-
 /* ------------------------------------------------------------ 用例 */
 
 describe('对话工具设置', () => {
@@ -449,61 +441,30 @@ describe('对话工具设置', () => {
   }, TIMEOUT);
 });
 
-describe('语音设置：意愿档位', () => {
-  it('三档都在，默认 natural，且每档下面有一句说明', async (ctx) => {
-    if (skip(ctx)) return;
-    const { page } = await openDialogue();
-    for (const value of ['reserved', 'natural', 'expressive']) {
-      await expect.poll(() => page.getByTestId(`voice-willingness-input-${value}`).count()).toBe(1);
-    }
-    expect(await checkedWillingness(page)).toBe('natural');
-    const text = await page.getByTestId('voice-willingness').textContent();
-    expect(text).toContain('你通常偏向文字');
-    expect(text).toContain('你根据当下交流自然选择');
-    expect(text).toContain('更愿意开口说话');
-    // 要档位，不要数字滑块。
-    expect(await page.locator('input[type="range"]').count()).toBe(0);
-  }, TIMEOUT);
+describe('语音设置：自然语言偏好', () => {
+  for (const [legacy, expected] of [
+    ['natural', ''], ['reserved', '偏向文字'], ['expressive', '更愿意开口'],
+  ] as const) {
+    it(`旧选项 ${legacy} 展示为可编辑的建议`, async (ctx) => {
+      if (skip(ctx)) return;
+      const { page } = await openDialogue({ voice_willingness: legacy });
+      const value = await page.getByLabel('语音偏好').inputValue();
+      if (expected) expect(value).toContain(expected);
+      else expect(value).toBe('');
+    }, TIMEOUT);
+  }
 
-  it('回读：库里是 expressive 时选中 expressive，不是回到 natural', async (ctx) => {
+  it('只提交音色与手写偏好，清空可恢复默认', async (ctx) => {
     if (skip(ctx)) return;
-    const { page } = await openDialogue({ voice_willingness: 'expressive' });
-    expect(await checkedWillingness(page)).toBe('expressive');
-  }, TIMEOUT);
-
-  it('换档 → 保存：请求体里 dialogue.voice_willingness 是选中的那一档', async (ctx) => {
-    if (skip(ctx)) return;
-    const { page, drafts } = await openDialogue({ voice_willingness: 'natural' });
-    await page.getByTestId('voice-willingness-reserved').click();
-    expect(await checkedWillingness(page)).toBe('reserved');
-
-    await save(page);
-    await expect.poll(() => drafts.length).toBe(1);
-    const dialogue = drafts[0]?.body.dialogue as Record<string, unknown>;
-    expect(Object.keys(dialogue).sort()).toEqual(['voice', 'voice_willingness']);
-    expect(dialogue.voice_willingness).toBe('reserved');
-  }, TIMEOUT);
-
-  it('档位能不能存，页面必须如实说（不许画一个能点却不生效的控件）', async (ctx) => {
-    if (skip(ctx)) return;
-    const { page } = await openDialogue();
-    const warn = page.getByTestId('voice-willingness-not-persisted');
-    /*
-     * 两条分支都要留：这个开关的作用是"能力边界变了，界面跟着改口"。
-     *
-     * - `WILLINGNESS_PERSISTS === false`（写入入口没这个字段时）→ 必须显示
-     *   警告，否则用户会以为选了就生效。
-     * - `WILLINGNESS_PERSISTS === true`（`d1564c8` 之后）→ **必须不显示**。
-     *   留着它反而是另一种假话：说"存不住"而其实存得住。
-     *
-     * 断言写成跟随常量，而不是钉死某一侧：把开关翻回去时这条会自动变成
-     * "必须显示警告"，不需要有人记得改测试。
-     */
-    if (WILLINGNESS_PERSISTS) {
-      await expect.poll(() => warn.count()).toBe(0);
-    } else {
-      await expect.poll(() => warn.count()).toBe(1);
-      expect(await warn.textContent()).toContain('刷新后会回到原来的值');
+    const { page, drafts } = await openDialogue({ voice_willingness: 'expressive' });
+    for (const [index, value] of ['念诗时再用语音', ''].entries()) {
+      await page.getByLabel('语音偏好').fill(value);
+      await save(page);
+      await expect.poll(() => drafts.length).toBe(index + 1);
+      const dialogue = drafts[index]!.body.dialogue!;
+      expect(Object.keys(dialogue).sort()).toEqual(['voice', 'voice_preference']);
+      expect(dialogue).toMatchObject({ voice_preference: value });
+      await page.getByText(/已发布/).first().waitFor();
     }
   }, TIMEOUT);
 });

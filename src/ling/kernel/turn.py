@@ -1386,7 +1386,10 @@ class TurnCoordinator:
                         logger.info("语音能力本轮不可用 type=%s", type(exc).__name__)
                 if prepared is not None:
                     voice_state = _VoiceTurn(cast(VoiceReplyService, voice_service), prepared, token)
-                voice_prompt = voice_help(config.dialogue.voice_willingness, unified=self._unified_actions) if prepared else ""
+                voice_prompt = voice_help(
+                    config.dialogue.voice_willingness, unified=self._unified_actions,
+                    advice=config.dialogue.voice_preference,
+                ) if prepared else ""
                 if prepared is not None and user_sent_voice:
                     voice_prompt += "对方本轮发来语音。"
                 if qq_browse is not None:

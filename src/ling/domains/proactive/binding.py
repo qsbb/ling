@@ -67,6 +67,8 @@ def snapshot_metadata(snapshot: RuntimeWindowSnapshot) -> dict[str, Any]:
         if persona is not None and persona.profile is not None else None,
         "persona_status": status,
         "voice_willingness": snapshot.config.dialogue.voice_willingness,
+        "voice_preference_digest": hashlib.sha256(snapshot.config.dialogue.voice_preference.encode()).hexdigest()
+        if snapshot.config.dialogue.voice_preference else None,
         "fields": fields,
     }
 
@@ -77,6 +79,7 @@ def equivalent_settings(recorded: dict[str, Any], current: dict[str, Any]) -> bo
         return False
     if any(recorded.get(key) != current.get(key) for key in (
         "persona_status", "persona_id", "persona_revision", "profile_digest", "voice_willingness",
+        "voice_preference_digest",
     )):
         return False
     old_fields, new_fields = recorded.get("fields"), current.get("fields")

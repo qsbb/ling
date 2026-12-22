@@ -1,5 +1,5 @@
 /**
- * 语音设置：「意愿档位」+「音色」。挂在 ⑤ 对话与主动性（`DialoguePage`）里，
+ * 语音设置：「语音偏好」+「音色」。挂在 ⑤ 对话与主动性（`DialoguePage`）里，
  * 由 `PolicyForm` 的 `sections` 槽位渲染。
  *
  * ## 三家的差异是这一页的核心，不是细节
@@ -33,13 +33,9 @@ import {
   switchVoiceKind,
   VOICE_CONTAINERS,
   VOICE_KIND_OPTIONS,
-  VOICE_WILLINGNESS_OPTIONS,
-  WILLINGNESS_COMMON_NOTE,
-  WILLINGNESS_NOT_PERSISTED,
-  WILLINGNESS_PERSISTS,
   voiceIdLabel,
 } from '../voiceSettings';
-import type { VoiceKind, VoiceReferenceUpload, VoiceWillingness } from '../types';
+import type { VoiceKind, VoiceReferenceUpload } from '../types';
 
 /* ------------------------------------------------------------ 上传小状态 */
 
@@ -81,8 +77,8 @@ function FieldError({ message, testid }: { message: string | null; testid: strin
 /* ------------------------------------------------------------------ 组件 */
 
 export interface VoiceSettingsProps {
-  willingness: VoiceWillingness;
-  onWillingness: (next: VoiceWillingness) => void;
+  preference: string;
+  onPreference: (next: string) => void;
   draft: VoiceDraft;
   onDraft: Dispatch<SetStateAction<VoiceDraft>>;
   /** 字段级错误（来自后端 `error.field` / `validation_errors`），键已收敛成短名。 */
@@ -98,8 +94,8 @@ export interface VoiceSettingsProps {
 }
 
 export function VoiceSettings({
-  willingness,
-  onWillingness,
+  preference,
+  onPreference,
   draft,
   onDraft,
   issues,
@@ -170,43 +166,13 @@ export function VoiceSettings({
 
   return (
     <div className="voice-form" data-testid="voice-settings">
-      {/* ------------------------------------------------------ 意愿档位 */}
+      {/* ------------------------------------------------------ 语音偏好 */}
       <section className="voice-form__block" data-testid="voice-willingness">
-        <h2 className="voice-form__title">语音偏好</h2>
-        <p className="voice-form__intro">{WILLINGNESS_COMMON_NOTE}</p>
-        <div className="voice-form__choices" role="radiogroup" aria-label="语音意愿档位">
-          {VOICE_WILLINGNESS_OPTIONS.map((option) => {
-            const checked = option.value === willingness;
-            return (
-              <label
-                key={option.value}
-                className={`voice-form__choice${checked ? ' voice-form__choice--on' : ''}`}
-                data-testid={`voice-willingness-${option.value}`}
-              >
-                <input
-                  type="radio"
-                  name="voice-willingness"
-                  value={option.value}
-                  checked={checked}
-                  disabled={saving}
-                  data-testid={`voice-willingness-input-${option.value}`}
-                  onChange={() => onWillingness(option.value)}
-                />
-                <span className="voice-form__choice-body">
-                  <span className="voice-form__choice-label">{option.label}</span>
-                  <span className="voice-form__choice-detail">{option.detail}</span>
-                </span>
-              </label>
-            );
-          })}
-        </div>
-        {/* 这一档现在存不进去时**必须说出来**：控件能点、值却到不了后端，
-            比没有这个控件更糟（用户会以为改好了）。 */}
-        {WILLINGNESS_PERSISTS ? null : (
-          <p className="voice-form__warn" role="status" data-testid="voice-willingness-not-persisted">
-            {WILLINGNESS_NOT_PERSISTED}
-          </p>
-        )}
+        <label className="voice-form__title" htmlFor="voice-preference">语音偏好</label>
+        <textarea className="policy-preference" rows={3} id="voice-preference" maxLength={500}
+          disabled={saving} value={preference} onChange={event => onPreference(event.target.value)}
+          placeholder="比如，念诗时喜欢用语音，发地址时习惯用文字。" />
+        <p className="voice-form__intro">留空沿用人设。此偏好适用于所有支持语音的会话。</p>
       </section>
 
       {/* ---------------------------------------------------------- 音色 */}

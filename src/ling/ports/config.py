@@ -392,6 +392,9 @@ class DialoguePolicy:
     bilibili_search_enabled: bool = True
     """默认提供本轮可用的工具，保留旧配置中的显式限制。"""
 
+    voice_preference: str = ""
+    """可选的跨会话语音表达偏好，不提供音色或发送授权。"""
+
     voice_willingness: VoiceWillingness = "natural"
     """她**愿不愿意开口说话**的倾向档位。设置页「⑤ 对话与主动性」。
     设计文档 §17.4。

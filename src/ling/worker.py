@@ -2913,7 +2913,9 @@ async def handle_proactive_draft(
                 )
             if prepared is None:
                 return "语音合成未配置可用音色。只生成文字草稿，不得输出 [speak]。", False
-            return voice_help(snapshot.config.dialogue.voice_willingness), True
+            return voice_help(
+                snapshot.config.dialogue.voice_willingness, advice=snapshot.config.dialogue.voice_preference,
+            ), True
 
         def interpret_proactive_draft(text: str) -> tuple[str, str, bool]:
             from ling.capabilities.expression_choice import parse_speak_choice

@@ -1706,7 +1706,7 @@ _DIALOGUE_BOUNDS: dict[str, tuple[float, float]] = {
 #
 # 单独列一张表而不是把它们混进 `_DIALOGUE_BOUNDS`：那个表的所有成员都会被
 # `float()` + `min/max` 处理，混进一个枚举值会在钳制时炸掉。
-_DIALOGUE_ENUM_KEYS: frozenset[str] = frozenset({"voice_willingness", "private_reply_preference"})
+_DIALOGUE_ENUM_KEYS: frozenset[str] = frozenset({"voice_willingness", "private_reply_preference", "voice_preference"})
 
 # 音色的承载位置：`dialogue.voice`。**不是** `dialogue.voice_kind` 那种平铺。
 #
@@ -1994,6 +1994,10 @@ def _merge_dialogue(current: object, patch: dict) -> dict:
     永远存不下去。音色要能**真的删掉**，所以它有自己的一份合并。
     """
     merged = _merge_fields(current, patch, _DIALOGUE_BOUNDS, _DIALOGUE_ENUM_KEYS)
+    if patch.get("voice_preference") is not None:
+        merged["voice_willingness"] = "natural"
+    elif patch.get("voice_willingness") is not None:
+        merged["voice_preference"] = ""
     if "private_reply_preference" in patch and patch["private_reply_preference"] is not None:
         # 清空手写文字后不恢复旧的必回建议。
         merged["private_may_stay_silent"] = True
@@ -2132,6 +2136,9 @@ def _dialogue_policy(raw: object) -> DialoguePolicy:
         browser_search_enabled=data.get("browser_search_enabled", d.browser_search_enabled) == 1,
         bilibili_search_enabled=data.get("bilibili_search_enabled", d.bilibili_search_enabled) == 1,
         tools_enabled=data.get("tools_enabled", d.tools_enabled) == 1,
+        voice_preference=(
+            data["voice_preference"].strip()[:500] if isinstance(data.get("voice_preference"), str) else ""
+        ),
         voice_willingness=_voice_willingness(data.get("voice_willingness"), d.voice_willingness),
         voice=_voice_setting(data.get("voice")),
     )
@@ -2286,6 +2293,7 @@ def _dialogue_to_dict(policy: DialoguePolicy) -> dict[str, object]:
         "tools_enabled": policy.tools_enabled,
         "browser_search_enabled": policy.browser_search_enabled,
         "bilibili_search_enabled": policy.bilibili_search_enabled,
+        "voice_preference": policy.voice_preference,
         "voice_willingness": policy.voice_willingness,
         "voice": _voice_to_dict(policy.voice),
     }

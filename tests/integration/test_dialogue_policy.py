@@ -50,6 +50,7 @@ DEFAULTS = {
     "bilibili_search_enabled": True,
     # 说话倾向默认 natural（§17.4）：不配置时行为与"她现在这样"最接近，
     # 也不会把她突然变成"每句都发语音"。
+    "voice_preference": "",
     "voice_willingness": "natural",
     # 音色默认**全空**：没有 kind 就没有音色，`_voice_for_tts` 据此降级发文字。
     # 这几个 None 不是"忘了填"，是"没配语音"的唯一表达方式。
@@ -135,6 +136,7 @@ async def test_dialogue_roundtrip(logged_in: TestEnv) -> None:
         "tools_enabled": True,
         "browser_search_enabled": True,
         "bilibili_search_enabled": True,
+        "voice_preference": "",
         "voice_willingness": "natural",
         "voice": {
             "kind": None,
@@ -585,6 +587,18 @@ async def test_voice_willingness_roundtrip(logged_in: TestEnv) -> None:
             f"存 {level} 读回来是 {body['dialogue']['voice_willingness']}——"
             f"说明写入链路把这个字段丢了"
         )
+
+
+async def test_optional_voice_preference_can_replace_and_clear_old_advice(logged_in: TestEnv) -> None:
+    from ling.capabilities.voice_reply import voice_help
+
+    await _publish(logged_in, {"dialogue": {"voice_willingness": "expressive"}})
+    for value in ("读到喜欢的诗时，想试试读给大家听", ""):
+        dialogue = (await _publish(logged_in, {"dialogue": {"voice_preference": value}}))["dialogue"]
+        assert dialogue["voice_preference"] == value and dialogue["voice_willingness"] == "natural"
+        help_text = voice_help(dialogue["voice_willingness"], advice=dialogue["voice_preference"])
+        assert ("喜欢的诗" in help_text) == bool(value)
+        assert "更愿意开口" not in help_text and "收听条件" in help_text
 
 
 async def test_unknown_voice_willingness_is_rejected(logged_in: TestEnv) -> None:

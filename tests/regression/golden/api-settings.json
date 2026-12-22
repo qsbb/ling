@@ -187,6 +187,7 @@
           "voice_id": "null",
           "vol": "number"
         },
+        "voice_preference": "string",
         "voice_willingness": "string"
       },
       "kind_capabilities": {
