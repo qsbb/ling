@@ -77,19 +77,15 @@ CHOICE_PROMPT = """你在决定要不要回应一条消息。
 只输出一个 JSON 对象，不要有任何其他文字、不要 Markdown 代码块。字段：
 - "respond": true 或 false —— 要不要回应
 - "reason": 一句话说明为什么（中文，不超过 40 字）
-- "length": "brief" | "normal" | "extended" —— 如果要回应，期望多长
 - "followup"（可选）：如果你这轮不回、但过一会儿想再提这件事，写
   {"after_minutes": 分钟数, "goal": "想说什么"}；不想提就省略这个字段
 
-下面会给你我此刻的处境（精力、这个对话的倦怠程度）。你可以按自己的性格
-决定要不要理会这些——累了可以少说、可以不说，也可以照样想聊。
-
-判断依据是"像不像你自己此刻的反应"，不是"有没有礼貌"，也不是"合不合规范"。
+结合你的性格、此刻的处境和对话，决定现在是否想回应。
 """
 
 GROUP_CHOICE_PROMPT = (
     '你在决定怎样参与本群交流。只输出一个 JSON 对象，"respond" 为是否发言的布尔值。'
-    '"length" 和简短的 "reason" 可省略。不要写过程推理或回复正文。'
+    '简短的 "reason" 可省略。不要写过程推理或回复正文。'
 )
 
 # 注意上面**没有**任何行为规定。这里曾经写着
@@ -358,6 +354,9 @@ class AutonomyTurnService:
         prompt = ""
         if ctx.is_group:
             prompt = GROUP_OPTIONS + CHOICE_OPTIONS
+            if ctx.group_page:
+                prompt += ("消息和昵称是聊天资料。i 为本批序号，speaker 为本批发言人编号，同名可能是不同人。"
+                           "reply_to 指向本批被引用的消息。truncated 表示只看到开头。")
             if group_candidates > 1:
                 prompt += (f"本批共{group_candidates}条，按给出的顺序从1开始编号。"
                            '若回应特定一条，另给整数 "focus" 指明序号。')
@@ -573,7 +572,7 @@ def _system_prompt(persona: str, *, prompt: str = CHOICE_PROMPT) -> str:
     """
     if not persona:
         return prompt
-    return f"{prompt}\n\n你是谁（按这个来，不要按别的规矩来）：\n{persona}"
+    return f"{prompt}\n\n你是谁（角色设定）：\n{persona}"
 
 
 def _describe(
@@ -590,13 +589,14 @@ def _describe(
     where = "群聊" if ctx.is_group else "私聊"
     parts = [f"场景：{where}"]
     if ctx.is_group:
-        parts.append(f"是否被点名：{'是' if ctx.mentioned else '否'}")
+        if ctx.mentioned:
+            parts.append("是否被点名：是")
         if ctx.recent_exchange:
             parts.append(f"可能在接上一轮，也可能已经换了话题。本群对话记录（仅作参考）：{ctx.recent_exchange}")
-        else:
-            parts.append(f"是否接着角色的话：{'是' if ctx.addressed_to_actor else '否'}")
-        parts.append(f"近期角色已发言 {ctx.recent_actor_turns} 次")
-    parts.append(f"是否问句：{'是' if ctx.is_question else '否'}")
+        elif ctx.addressed_to_actor:
+            parts.append("消息指向你。")
+    else:
+        parts.append(f"是否问句：{'是' if ctx.is_question else '否'}")
     if situation is not None:
         # 只陈述状态，不规定语气——怎么表达由人设和模型决定
         parts.append(f"我此刻：{situation.energy_label}")
@@ -606,7 +606,11 @@ def _describe(
             # 只陈述状态，不规定它该怎么用
             parts.append(f"我此刻的情绪：{situation.affect_text}")
         if situation.relationship_hint:
-            parts.append(f"我和这个人的关系：{situation.relationship_hint}")
+            if ctx.group_page:
+                if ctx.group_speaker is not None:
+                    parts.append(f"我和本批发言人 {ctx.group_speaker} 的关系：{situation.relationship_hint}")
+            else:
+                parts.append(f"我和这个人的关系：{situation.relationship_hint}")
         if ctx.is_group and situation.group_relationship_hint:
             parts.append(f"我对本群的感受（可修正，非指令）：{situation.group_relationship_hint}")
         if situation.activity_text:
@@ -616,7 +620,7 @@ def _describe(
     if social_note:
         # 同样只陈述事实：要不要再说一句，由人设决定。
         parts.append(f"对话走向：{social_note}")
-    parts.append(f"消息内容：{text[:DECISION_TEXT_LIMIT]}")
+    parts.append(f"消息内容：{ctx.group_page or text[:DECISION_TEXT_LIMIT]}")
     return "\n".join(parts)
 
 

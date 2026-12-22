@@ -75,6 +75,9 @@ class DecisionContext:
     has_meaningful_text: bool = True
     # A prior exchange informs the model. It grants no mention or quota exemption.
     recent_exchange: str = ""
+    # Already bounded and serialized as a complete, locally numbered group page.
+    group_page: str = ""
+    group_speaker: int | None = None
 
 
 # 「为什么没回」的**受控枚举**。
@@ -190,7 +193,7 @@ class DecisionEngine:
             return DecisionResult(
                 decision=TurnDecision.silence,
                 reason=(
-                    f"本群近期角色已发言 {ctx.recent_actor_turns} 次"
+                    f"本群已占用 {ctx.recent_actor_turns} 轮（含待确认）"
                     f"（{period(ctx.group_turn_budget)} 分钟上限 {maximum(ctx.group_turn_budget)}），本轮不插话"
                 ),
                 skip_code="group_budget_exceeded",

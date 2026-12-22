@@ -201,7 +201,8 @@ class ActionMenu:
         start = f"{_PREFIX}{self.code} "
         rules = [
             f"直接写回复。附加动作只在第一行写 {start}{example}>>，正文另起一行。"
-            + "可选写法：" + "、".join(entries) + "。"
+            + (f"延后时间为 1 到 {MAX_DELAY_SECONDS} 整秒。" if example == "延后 90" else "")
+            + ("其他写法：" + "、".join(entries[1:]) + "。" if len(entries) > 1 else "")
         ]
         if self.labels:
             rules.append("，".join(self.labels) + "。")
