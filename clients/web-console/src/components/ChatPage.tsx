@@ -3,6 +3,7 @@ import { api } from '../api';
 import { copyPlainText } from '../clipboard';
 import { bubbleText } from '../displayText';
 import { formatClock, formatDuration } from '../format';
+import { localRecognizer } from '../nativeCall';
 import { usePersonaName } from '../personaName';
 import { navigate, routePath, sessionMode, useLocationHref } from '../route';
 import type { SendTurnOptions, UserInfo } from '../types';
@@ -190,6 +191,23 @@ export function ChatPage({
       : heading.kind === 'channel'
         ? 'private'
         : heading.kind;
+  const voiceEligible = !platform && user.role === 'owner' && session?.channel === 'web' &&
+    !session.archived && !session.receive_only && !session.current_session_id;
+  const [localSpeech, setLocalSpeech] = useState(false);
+  useEffect(() => {
+    // Headless Chrome 暴露了 available，却没有本地识别服务，查询会终止渲染进程。
+    if (!voiceEligible || !window.isSecureContext || navigator.userAgent.includes('HeadlessChrome/')) {
+      setLocalSpeech(false);
+      return;
+    }
+    let active = true;
+    // 只检查本机中文识别能力。麦克风和设备会话由用户点击通话后启动。
+    void localRecognizer(window).then(rec => {
+      if (active) setLocalSpeech(rec !== null);
+    }).catch(() => { if (active) setLocalSpeech(false); });
+    return () => { active = false; };
+  }, [voiceEligible]);
+  const canCall = voiceEligible && localSpeech;
   const renamable = session ? canRenameSession(session, user.role) : false;
   const editingTitle = renamable && editingTitleId !== null && editingTitleId === chat.currentId;
   const titleRequired = heading?.kind === 'web';
@@ -216,6 +234,7 @@ export function ChatPage({
     setIsNearBottom(!urlTargetMessageId);
     setUnreadWhileScrolledUp(0);
     setInspectorTab(null);
+    setVoiceCallOpen(false);
     setPromptOpenKey(null);
     setPromptMessageId(null);
     promptOpenerRef.current = null;
@@ -691,7 +710,7 @@ export function ChatPage({
 
           {!editingTitle && (
             <div className="chat-titlebar__actions" role="group" aria-label="会话工具">
-              {!platform && session && !session.archived && !session.receive_only && (
+              {canCall && (
                 <button
                   type="button"
                   className="chat-titlebar__action"
@@ -934,8 +953,8 @@ export function ChatPage({
           )}
 
           <VoiceCallOverlay
-            nativeOwner={user.role === 'owner' && variant !== 'group'}
-            open={!platform && voiceCallOpen && !session?.receive_only}
+            nativeOwner={voiceEligible}
+            open={canCall && voiceCallOpen}
             busy={busy}
             lastReplyText={latestActorMessage?.text || ''}
             onSendText={(text) => handleSend(text, { voiceCall: true })}

@@ -148,11 +148,26 @@ async function openChat(
   originStatus: 'known' | 'unknown' | 'not_applicable' = 'not_applicable',
   channel: 'web' | 'onebot' | 'qqbot' = 'web',
   peerId?: string,
+  recognition?: 'available' | 'unavailable',
 ) {
   if (!browser) throw new Error(error ?? '浏览器未启动');
-  const context = await browser.newContext({ viewport: { width, height: 850 } });
+  const context = await browser.newContext({
+    viewport: { width, height: 850 },
+    userAgent: recognition ? 'Mozilla/5.0 Chrome/153.0.0.0' : undefined,
+  });
   contexts.push(context);
   const page = await context.newPage();
+  if (recognition) {
+    await page.addInitScript(status => {
+      class LocalSpeech {
+        static async available() { return status; }
+        get processLocally() { return true; }
+        set processLocally(_value: boolean) {}
+        start() { throw Error('不能在打开聊天时启动麦克风'); }
+      }
+      Object.defineProperty(window, 'SpeechRecognition', { value: LocalSpeech });
+    }, recognition);
+  }
   const requests: Array<{ method: string; body: unknown }> = [];
   let currentOriginStatus = originStatus;
   let manuallyBound = originStatus === 'known';
@@ -396,10 +411,13 @@ describe('Web 会话对话设置', () => {
   for (const [width, channel] of [[320, 'web'], [375, 'onebot'], [1440, 'onebot']] as const) {
     it(`会话工具单排显示，信息与设置共用一个侧栏，${channel} ${width}px`, async ctx => {
       if (error) { console.warn(error); ctx.skip(); return; }
-      const { page } = await openChat('owner', width, 'known', channel);
+      const { page } = await openChat('owner', width, 'known', channel, undefined, 'available');
       const bar = page.locator('.chat-titlebar__actions');
       const labels = ['搜索消息', '她的视角', '会话设置', '会话信息'];
-      if (channel === 'web') labels.unshift('语音通话');
+      if (channel === 'web') {
+        labels.unshift('语音通话');
+        await bar.getByRole('button', { name: '语音通话' }).waitFor();
+      }
       const buttons = bar.getByRole('button');
       await bar.getByRole('button', { name: '会话设置' }).waitFor();
       expect(await buttons.evaluateAll(nodes => nodes.map(n => n.getAttribute('aria-label')))).toEqual(labels);
@@ -441,13 +459,21 @@ describe('Web 会话对话设置', () => {
     }, 20000);
   }
 
+  it('本地识别不可用时不提供通话入口，仍可使用其他会话工具', async ctx => {
+    if (error) { console.warn(error); ctx.skip(); return; }
+    const { page } = await openChat('owner', 375, 'not_applicable', 'web', undefined, 'unavailable');
+    await page.getByRole('button', { name: '会话信息' }).click();
+    await page.getByTestId('session-details').waitFor();
+    expect(await page.getByTestId('voice-call-toggle').count()).toBe(0);
+  }, 20000);
+
   it('成员看不到修改入口', async (ctx) => {
     if (error) { console.warn(error); ctx.skip(); return; }
-    const { page } = await openChat('member', 1440);
+    const { page } = await openChat('member', 1440, 'not_applicable', 'web', undefined, 'available');
     const bar = page.locator('.chat-titlebar__actions');
     await bar.getByRole('button', { name: '会话信息' }).click();
     await page.getByTestId('session-details').waitFor();
-    expect(await bar.getByRole('button', { name: '语音通话' }).count()).toBe(1);
+    expect(await bar.getByRole('button', { name: '语音通话' }).count()).toBe(0);
     expect(await page.getByRole('button', { name: /会话设置|她的视角/ }).count()).toBe(0);
   }, 20000);
 });
