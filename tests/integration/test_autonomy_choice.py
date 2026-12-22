@@ -320,19 +320,19 @@ async def test_urgent_is_never_eaten_by_rest(logged_in: TestEnv) -> None:  # noq
 async def test_situation_reaches_the_prompt(logged_in: TestEnv) -> None:  # noqa: ARG001
     """处境要进 prompt——只陈述状态，**不规定语气**。
 
-    用户要求行为风格由人设决定，所以这里只给"我此刻：有点累"这类事实，
+    用户要求行为风格由人设决定，所以这里只给"我此刻：当前可用于交流的精力有限"这类事实，
     怎么写由模型和人设决定。
     """
     router = _Router(reply='{"respond": true, "reason": "ok"}')
     await AutonomyTurnService(
         router=router,
         config_reader=_Config(),
-        situation_reader=_situation("low", load_text="这个对话已经有点倦了", band="medium"),
+        situation_reader=_situation("low", load_text="这段对话目前有一定交流负担", band="medium"),
     ).choose(_private(), text="聊聊天")
     assert router.calls
     prompt = router.calls[0]["messages"][1].content
-    assert "有点累" in prompt
-    assert "有点倦了" in prompt
+    assert "当前可用于交流的精力有限" in prompt
+    assert "有一定交流负担" in prompt and "有点累" not in prompt
     for forbidden in ("冷淡", "生气", "你应该"):
         assert forbidden not in prompt, f"prompt 里出现了语气指令：{forbidden}"
 

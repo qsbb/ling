@@ -79,11 +79,8 @@ async def test_replay_does_not_double_charge(logged_in: TestEnv) -> None:
     assert len(set(values)) == 1, f"重放导致精力漂移: {values}"
 
 
-async def test_low_energy_shortens_but_does_not_refuse(logged_in: TestEnv) -> None:
-    """低精力只改变表达，**不能变成拒绝**。
-
-    `describe()` 只输出"说话更短"，不输出任何"不能回答"的意思。
-    """
+async def test_low_energy_describes_state_without_scripting_a_reply(logged_in: TestEnv) -> None:
+    """精力变化有对应提示，不替角色决定如何说话。"""
     from sqlalchemy import update
 
     from ling.infra.models import PresenceState
@@ -98,7 +95,7 @@ async def test_low_energy_shortens_but_does_not_refuse(logged_in: TestEnv) -> No
         view = await _svc(session).view()
     assert view.availability == "resting"
     text = view.describe()
-    assert "更短" in text
+    assert "精力较低" in text and "更短" not in text and "主动开口" not in text
     assert "不能" not in text and "拒绝" not in text
 
 

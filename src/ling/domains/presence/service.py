@@ -2,9 +2,7 @@
 
 **唯一写入方**。两条硬规则：
 
-1. **状态只影响表达，不影响权利。** 精力低时回复短一些、少主动，
-   但用户直接提问仍然回答；绝不能拿"我累了"当拒绝的借口，
-   也不能声称真实生理状况。
+1. 只描述模拟状态。具体语气和参与意愿由角色决定，已有休息策略单独生效。
 2. **过期状态不能当现状。** ``scene_commits`` 带 ``valid_until``，
    过期后读出来是 unknown，而不是继续沿用旧场景——
    否则会出现"我还在读书"说了三天。
@@ -119,6 +117,15 @@ def _clamp(value: float, low: int, high: int) -> int:
     return int(max(low, min(high, round(value))))
 
 
+def describe_availability(availability: str) -> str:
+    """Low availability can also be caused by social load. It is not a sleep record."""
+    return {
+        "resting": "当前模拟精力较低",
+        "low": "当前可用于交流的精力有限",
+        "available": "当前交流状态正常",
+    }.get(availability, "状态未知")
+
+
 @dataclass(frozen=True)
 class PresenceView:
     energy: int
@@ -131,11 +138,7 @@ class PresenceView:
 
     def describe(self) -> str:
         """给提示词的一句话。刻意简短且不断言生理。"""
-        if self.availability == "resting":
-            return "你现在有点累，说话会比平时更短、更少主动开口"
-        if self.availability == "low":
-            return "你精神一般，回复可以短一点"
-        return ""
+        return describe_availability(self.availability) if self.availability in {"resting", "low"} else ""
 
 
 @dataclass(frozen=True)

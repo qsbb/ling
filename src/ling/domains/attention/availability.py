@@ -60,7 +60,7 @@ _LABELS = {
     "errand": "在外面办事",
     "focus": "手头有事在做",
     "rest": "在歇着",
-    "resting": "有点累，在休息",
+    "resting": "模拟精力较低",
     "asleep": "在睡觉",
 }
 

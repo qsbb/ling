@@ -120,7 +120,7 @@ class Situation:
     """她此刻的处境。只作为**输入**给模型，不作为语气指令。
 
     用户明确要求行为风格由人设决定，所以这里给的只是状态事实
-    （"此刻在歇着""这个对话已经有点倦了"），怎么表达由模型/人设决定。
+    （当前的精力和本会话的交流负担），怎么表达由模型/人设决定。
     """
 
     availability: str = "available"  # available / low / resting
@@ -140,9 +140,9 @@ class Situation:
 
     @property
     def energy_label(self) -> str:
-        return {"resting": "在休息", "low": "有点累", "available": "状态还行"}.get(
-            self.availability, "状态未知"
-        )
+        from ling.domains.presence.service import describe_availability
+
+        return describe_availability(self.availability)
 
     @property
     def resting(self) -> bool:
@@ -317,7 +317,7 @@ class AutonomyTurnService:
         if not direct_inbound_debug and situation.resting and policy.rest_may_skip and not _looks_urgent(text):
             return TurnChoice(
                 respond=False,
-                reason="此刻在休息，这条先放着",
+                reason="精力较低，按休息设置先放着",
                 model_status=ModelStatus.not_asked,
                 baseline=baseline.decision.value,
                 baseline_hard=False,
@@ -601,7 +601,7 @@ def _describe(
         # 只陈述状态，不规定语气——怎么表达由人设和模型决定
         parts.append(f"我此刻：{situation.energy_label}")
         if situation.load_text:
-            parts.append(f"对这个对话的感觉：{situation.load_text}")
+            parts.append(situation.load_text)
         if situation.affect_text:
             # 只陈述状态，不规定它该怎么用
             parts.append(f"我此刻的情绪：{situation.affect_text}")

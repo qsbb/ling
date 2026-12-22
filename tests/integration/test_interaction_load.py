@@ -172,5 +172,6 @@ def test_describe_states_no_tone_instruction() -> None:
 
     for level in (0.0, 50.0, 95.0):
         text = LoadView(scope_key="w", level=level).describe()
-        for forbidden in ("冷淡", "生气", "攻击", "刻薄", "应该"):
+        assert ("交流负担" in text) == (level > 0)
+        for forbidden in ("冷淡", "生气", "攻击", "刻薄", "应该", "懒得接话", "更少主动"):
             assert forbidden not in text, f"描述里出现了语气指令：{text}"
