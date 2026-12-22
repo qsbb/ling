@@ -26,12 +26,14 @@ class Router:
     def __init__(self) -> None:
         self.answer = "整理后。" + ORIGINAL
         self.seen: list[str] = []
+        self.instructions: list[str] = []
         self.started = asyncio.Event()
         self.resume = asyncio.Event()
         self.resume.set()
 
     async def stream(self, config, *, profile, messages, allow_fallback, **kwargs):
         assert profile == "memory.extract" and not allow_fallback
+        self.instructions.append("\n".join(m.content for m in messages if m.role == "system"))
         self.seen.append(messages[-1].content)
         self.started.set()
         await asyncio.wait_for(self.resume.wait(), timeout=10)

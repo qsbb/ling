@@ -59,7 +59,8 @@ async def test_role_defines_reclassifies_and_explains_without_authority(logged_i
     first = await _packet(logged_in, wid, "我想听听你读书时喜欢哪些地方。")
     extractor.answer = json.dumps([{"relationship": start}], ensure_ascii=False)
     await worker.handle_memory_extract(first)
-    assert len(extractor.seen) == 1 and "不用打分" in extractor.seen[0]
+    assert len(extractor.seen) == 1 and "不用打分" in extractor.instructions[0]
+    assert "不用打分" not in extractor.seen[0]
     second = await _packet(logged_in, wid, "第三段引用出自我正在看的书，我只核对了引文。")
     extractor.answer = json.dumps([{"relationship": revision}], ensure_ascii=False)
     await worker.handle_memory_extract(second)

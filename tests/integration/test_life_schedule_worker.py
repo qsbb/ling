@@ -163,7 +163,7 @@ class _CountingRouter:
 
     async def stream(self, *_args, **_kwargs):  # noqa: ANN002, ANN003, ANN202
         self.calls += 1
-        self.prompts.append(_kwargs["messages"][0].content)
+        self.prompts.append("\n".join(m.content for m in _kwargs["messages"]))
         text = self._text
         yield ModelChunk(delta=text), StreamOutcome()
         yield ModelChunk(done=True), StreamOutcome(text=text)
@@ -501,7 +501,8 @@ async def test_boundary_recovery_retries_remaining_day_with_active_persona(
     class PersonaRouter(_CountingRouter):
         async def stream(self, *args, **kwargs):  # noqa: ANN002, ANN003, ANN202
             outline = json.loads(_valid_outline(LOCAL_DAY, start_hour=15))
-            prompt = kwargs["messages"][0].content
+            prompt = "\n".join(m.content for m in kwargs["messages"] if m.role == "user")
+            assert "烧制青瓷" not in kwargs["messages"][0].content
             outline["segments"][0]["title"] = "烧制青瓷" if "烧制青瓷" in prompt else "玩风筝"
             self._text = json.dumps(outline, ensure_ascii=False)
             async for chunk in super().stream(*args, **kwargs):
