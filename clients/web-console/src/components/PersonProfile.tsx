@@ -135,7 +135,7 @@ export function PersonProfile({ subjectId, own, owner }: {
             onChange={(e) => { setImpression(e.target.value); setViewDirty(true); }} /></label>
           <label>好感 <input className="field__input" value={affinity} type="number" min={-100} max={100} step={1} placeholder="留空表示未知"
             onChange={(e) => { setAffinity(e.target.value); setViewDirty(true); }} /></label>
-          {version.observed && <p>由互动产生的熟悉度、信任仍按互动变化，不受这里的好感影响。</p>}
+          {version.observed && <p>历史分数仅供回查。</p>}
         </fieldset>}
         {canOrganize && <fieldset className="person-profile-fields" disabled={saving}>
           <legend>Ling 自动整理</legend>

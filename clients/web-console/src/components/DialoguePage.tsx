@@ -29,15 +29,15 @@ interface DialoguePageProps {
 
 const PRIVATE_FIELDS: PolicyField[] = [
   {
-    key: 'private_may_stay_silent',
-    label: '私聊里可以不回',
-    hint: '开启后，她可以读完私聊消息后选择不回复。',
-    kind: 'bool',
+    key: 'private_reply_preference',
+    label: '私聊偏好',
+    hint: '留空沿用人设。她会结合你们的经历和当下情形决定是否回应。',
+    kind: 'text',
   },
   {
     key: 'rest_may_skip',
-    label: '在休息时可以先不回',
-    hint: '休息期间可以暂缓处理消息。紧急求助不受影响。',
+    label: '休息时稍后处理',
+    hint: '专注或休息时可以先等一等。',
     kind: 'bool',
   },
   {
@@ -108,7 +108,7 @@ const GROUP_POLICY: PolicyGroup = {
     summary: values => {
       const limit = values.group_turn_budget ?? 'unlimited';
       const timing = (values.group_attention_deferred ?? true) ? '稍后一起看' : '即时判断';
-      const budget = typeof limit !== 'boolean' && validLimit(limit) ? describeLimit(limit) : '上限未填完整';
+      const budget = typeof limit !== 'boolean' && (typeof limit !== 'string' || limit === 'unlimited') && validLimit(limit) ? describeLimit(limit) : '上限未填完整';
       return timing + ' · ' + budget;
     },
     fields: [

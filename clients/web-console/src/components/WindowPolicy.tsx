@@ -38,10 +38,10 @@ const FIELDS: PolicyFieldDefinition[] = [
   { key: 'persona_id', label: '人格', kind: 'persona' },
   {
     key: 'private_may_stay_silent',
-    label: '私聊可沉默',
+    label: '私聊回应偏好',
     kind: 'boolean',
-    trueLabel: '允许沉默',
-    falseLabel: '不允许选择沉默',
+    trueLabel: '按人设判断',
+    falseLabel: '希望尽量回应',
   },
   {
     key: 'group_attention_deferred',
@@ -55,7 +55,7 @@ const FIELDS: PolicyFieldDefinition[] = [
     key: 'rest_may_skip',
     label: '休息时',
     kind: 'boolean',
-    trueLabel: '允许跳过',
+    trueLabel: '可以稍后处理',
     falseLabel: '仍会判断',
   },
 ];

@@ -814,11 +814,8 @@ export function DashboardBody({
                 {(d) => (
                   <>
                     <p className="dash-now__line">
-                      <strong>熟悉度 {Number(d.familiarity).toFixed(2)}</strong>
-                      <span className="dash-now__kind">信任 {Number(d.trust).toFixed(2)}</span>
-                    </p>
-                    <p className="dash-card__muted">
-                      最近互动 · {d.last_interaction_at ? formatDayTimeInZone(String(d.last_interaction_at), data.timezone) : '还没有'}
+                      <strong>最近互动</strong>
+                      <span>{d.last_interaction_at ? formatDayTimeInZone(String(d.last_interaction_at), data.timezone) : '还没有'}</span>
                     </p>
                   </>
                 )}

@@ -53,7 +53,7 @@ describe('dialogue policy & tool status', () => {
     );
 
     render(<DialoguePage onBack={() => {}} />);
-    await screen.findByText('私聊里可以不回');
+    await screen.findByText('私聊偏好');
     expect(screen.queryByText('群聊发言预算')).toBeNull();
     expect(screen.queryByText('她用谁的声音')).toBeNull();
     expect(screen.queryByText('允许对话调用工具')).toBeNull();

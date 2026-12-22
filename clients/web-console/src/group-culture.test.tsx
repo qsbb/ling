@@ -292,14 +292,14 @@ describe('GroupPersonalityCard', () => {
     expect(save.disabled).toBe(true);
 
     fireEvent.click(screen.getByLabelText('允许跟读'));
-    fireEvent.click(screen.getByTestId('group-poke-poke_back'));
-    expect(screen.getByTestId('group-poke-poke_back').getAttribute('aria-checked')).toBe('true');
+    fireEvent.click(screen.getByLabelText('允许回应戳一戳'));
+    expect(screen.queryByTestId('group-poke-poke_back')).toBeNull();
     fireEvent.click(save);
 
     await screen.findByText('群互动偏好已保存。');
     const patch = calls.find((c) => c.method === 'PATCH');
     expect(patch?.url).toBe(`/v1/group-culture/${GROUP_A}/settings`);
-    expect(patch?.body).toEqual({ repeat_willingness: 0, poke_preference: 'poke_back' });
+    expect(patch?.body).toEqual({ repeat_willingness: 0, poke_preference: 'ignore' });
     expect((screen.getByTestId('group-personality-save') as HTMLButtonElement).disabled).toBe(true);
   });
 
@@ -309,7 +309,7 @@ describe('GroupPersonalityCard', () => {
     fireEvent.change(screen.getByTestId('group-culture-select'), { target: { value: GROUP_B } });
     await screen.findByTestId('group-jargon-item-jrg_ye');
     expect(screen.getByText(/旧版活跃度为 90/)).toBeTruthy();
-    expect(screen.getByTestId('group-poke-banter').getAttribute('aria-checked')).toBe('true');
+    expect(screen.getByText(/被戳时可以开个玩笑/)).toBeTruthy();
     expect((screen.getByTestId('group-personality-save') as HTMLButtonElement).disabled).toBe(true);
   });
 });

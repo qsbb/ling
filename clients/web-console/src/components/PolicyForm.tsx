@@ -22,7 +22,7 @@ export interface PolicyField {
    * number：普通数字。minutes：存的是"当天第几分钟"，但用时间选择器编辑。
    * 让用户手填 1380 表示 23:00 是不可用的。
    */
-  kind?: 'number' | 'minutes' | 'bool' | 'limit';
+  kind?: 'number' | 'minutes' | 'bool' | 'limit' | 'text';
   /**
    * 'any' 表示不限制步长。**整数用 1，小数一律用 'any'。**
    * HTML 的 step 以 min 为基准，写死步长很容易让默认值自己就非法。
@@ -139,7 +139,7 @@ export interface BeforeSaveBlock {
   message: string;
 }
 
-type Values = Record<string, GroupLimit | boolean>;
+type Values = Record<string, GroupLimit | boolean | string>;
 
 /**
  * `error.field` 收敛成表单里的短名。
@@ -206,7 +206,7 @@ export function PolicyForm({
   const [values, setValues] = useState<Values | null>(null);
   const invalidLimit = fields.some(field => {
     const value = values?.[field.key];
-    return field.kind === 'limit' && value !== undefined && (typeof value === 'boolean' || !validLimit(value));
+    return field.kind === 'limit' && value !== undefined && (typeof value === 'boolean' || (typeof value === 'string' && value !== 'unlimited') || !validLimit(value));
   });
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
@@ -223,7 +223,11 @@ export function PolicyForm({
     try {
       const config = await api.settingsConfig();
       onConfigLoadedRef.current?.(config);
-      const raw = config[section] as unknown as Values;
+      const raw = { ...config[section] } as unknown as Values;
+      if (section === 'dialogue' && !raw.private_reply_preference) {
+        raw.private_reply_preference = (raw.private_may_stay_silent === false || raw.private_may_stay_silent === 0)
+          ? '私聊时希望尽量得到回应。' : '';
+      }
       setValues(raw);
       setInitial(raw);
     } catch (err) {
@@ -322,7 +326,18 @@ export function PolicyForm({
     kind === 'bool' ? Boolean(values[key]) !== Boolean(initial[key]) : values[key] !== initial[key],
   ).length : 0;
 
-  const renderField = (field: PolicyField) => values && (field.kind === 'limit' ? (
+  const renderField = (field: PolicyField) => values && (field.kind === 'text' ? (
+    <div className="policy-limit" key={field.key}>
+      <label className="memory-form__label" htmlFor={field.key}>{field.label}</label>
+      <textarea id={field.key} rows={3} disabled={disabled} maxLength={500}
+        className="policy-preference" aria-describedby={field.key + '-hint'}
+        placeholder="比如，工作日白天不用急着回，晚上再慢慢聊。"
+        value={String(values[field.key] ?? '')}
+        onChange={e => setValues({ ...values, [field.key]: e.target.value })} />
+      <span className="memory-form__hint" id={field.key + '-hint'}>{field.hint}</span>
+      {issues.get(field.key) && <span role="alert" className="memory-form__error">{issues.get(field.key)}</span>}
+    </div>
+  ) : field.kind === 'limit' ? (
     <div key={field.key} className="policy-limit">
       <label htmlFor={field.key} className="memory-form__label">{field.label}</label>
       <GroupLimitInput id={field.key} disabled={disabled}

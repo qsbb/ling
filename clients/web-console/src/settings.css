@@ -1226,3 +1226,17 @@
 :root[data-theme='dark'] .consent-row[data-state='granted'] {
   border-left-color: var(--ok);
 }
+
+.policy-preference {
+  box-sizing: border-box;
+  width: 100%;
+  resize: vertical;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  color: var(--ink);
+  background: var(--surface);
+  font: inherit;
+  line-height: 1.6;
+}
+.policy-preference:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }

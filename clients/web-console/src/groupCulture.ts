@@ -29,8 +29,8 @@ export const DEFAULT_GROUP_CULTURE: Omit<GroupCultureSettings, 'group_id' | 'upd
 
 export const POKE_OPTIONS: ReadonlyArray<{ value: GroupPokePreference; label: string; hint: string }> = [
   { value: 'auto', label: '随心情', hint: '看当下心情决定回不回、怎么回' },
-  { value: 'poke_back', label: '戳回去', hint: '被戳就默默戳回去，不说话' },
-  { value: 'banter', label: '回嘴', hint: '用一句俏皮话接住' },
+  { value: 'poke_back', label: '戳回去', hint: '旧建议 · 被戳时可以戳回去。' },
+  { value: 'banter', label: '回嘴', hint: '旧建议 · 被戳时可以开个玩笑。' },
   { value: 'ignore', label: '不理会', hint: '当没看见' },
 ];
 

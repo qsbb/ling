@@ -220,29 +220,17 @@ export function GroupPersonalityCard({ group, onPatch }: { group: GroupCultureSe
           允许跟读
         </label>
 
-        <fieldset className="gc-poke">
-          <legend className="gc-slider__label">被戳一戳时</legend>
-          <div className="gc-segment" role="radiogroup" aria-label="被戳一戳偏好">
-            {POKE_OPTIONS.map((opt) => {
-              const active = draft.poke === opt.value;
-              return (
-                <button
-                  key={opt.value}
-                  type="button"
-                  role="radio"
-                  aria-checked={active}
-                  title={opt.hint}
-                  data-testid={`group-poke-${opt.value}`}
-                  className={`gc-segment__btn${active ? ' gc-segment__btn--active' : ''}`}
-                  onClick={() => update({ poke: opt.value })}
-                >
-                  {opt.label}
-                </button>
-              );
-            })}
+        <label className="gc-slider__label">
+          <input type="checkbox" checked={draft.poke !== 'ignore'}
+            onChange={e => update({ poke: e.target.checked ? 'auto' : 'ignore' })} />
+          允许回应戳一戳
+        </label>
+        {(draft.poke === 'poke_back' || draft.poke === 'banter') && (
+          <div className="gc-slider__hint">
+            {POKE_OPTIONS.find(o => o.value === draft.poke)?.hint}
+            <button type="button" className="btn" onClick={() => update({ poke: 'auto' })}>移除戳一戳建议</button>
           </div>
-          <p className="gc-slider__hint">{POKE_OPTIONS.find((o) => o.value === draft.poke)?.hint}</p>
-        </fieldset>
+        )}
 
         <div className="panel__actions">
           <button

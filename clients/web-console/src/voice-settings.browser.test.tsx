@@ -310,9 +310,8 @@ describe('对话工具设置', () => {
     await page.setViewportSize({ width: 375, height: 812 });
     await page.getByTestId('dialogue-tab-replies').click();
     const replies = page.getByRole('region', { name: '私聊回复' });
-    const silence = replies.getByRole('checkbox', { name: /私聊里可以不回/ });
-    await silence.focus();
-    await page.keyboard.press('Space');
+    const preference = replies.getByLabel('私聊偏好');
+    await preference.fill('晚上再聊');
     await page.getByText('1 项修改尚未发布').waitFor();
     await page.getByLabel(/允许主动联系我/).check();
     await page.getByText('2 项修改尚未发布').waitFor();
@@ -325,7 +324,7 @@ describe('对话工具设置', () => {
     expect(await form.locator('.memory-form__actions').evaluate(el =>
       el.getBoundingClientRect().bottom >= window.innerHeight - 1)).toBe(true);
     await page.getByRole('button', { name: '放弃修改' }).click();
-    await expect.poll(() => silence.isChecked()).toBe(true);
+    await expect.poll(() => preference.inputValue()).toBe('');
     expect(await page.getByText(/项修改尚未发布/).count()).toBe(0);
     expect(await page.getByLabel(/允许主动联系我/).isChecked()).toBe(false);
     expect(drafts).toEqual([]);
@@ -338,11 +337,11 @@ describe('对话工具设置', () => {
     await page.waitForURL('**/settings/dialogue');
     expect(await page.getByTestId('nav-daily').getAttribute('aria-pressed')).toBe('true');
     expect(await page.getByTestId('nav-dialogue').getAttribute('aria-current')).toBe('page');
-    await page.getByRole('checkbox', { name: /私聊里可以不回/ }).uncheck();
+    await page.getByLabel('私聊偏好').fill('吃饭时可以晚点回');
     await save(page);
     await expect.poll(() => drafts.length).toBe(1);
     const replies = drafts[0]?.body.dialogue;
-    expect(replies).toMatchObject({ private_may_stay_silent: 0 });
+    expect(replies).toMatchObject({ private_reply_preference: '吃饭时可以晚点回' });
     expect(replies).not.toHaveProperty('group_reply_delivery_enabled');
     expect(replies).not.toHaveProperty('voice');
     await page.getByTestId('dialogue-tab-groups').click();
@@ -367,7 +366,7 @@ describe('对话工具设置', () => {
       group_reply_delivery_enabled: 1, group_attention_deferred: true, group_turn_budget: { minutes: 17, turns: 4 },
     });
     await page.goBack();
-    await page.getByText('私聊里可以不回', { exact: true }).waitFor();
+    await page.getByText('私聊偏好', { exact: true }).waitFor();
     await page.goto(baseUrl + '/persona?tab=expressions');
     await page.waitForURL('**/settings/dialogue?tab=expressions');
     await page.getByTestId('sticker-expression-panel').waitFor();

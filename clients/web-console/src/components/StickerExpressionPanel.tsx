@@ -16,8 +16,8 @@ type StickerView = 'library' | 'review';
 
 const FREQUENCY_OPTIONS: Array<{ value: StickerFrequency; label: string }> = [
   { value: 'never', label: '从不发送' },
-  { value: 'occasional', label: '偶尔（推荐）' },
-  { value: 'active', label: '活跃' },
+  { value: 'occasional', label: '至少间隔 30 分钟' },
+  { value: 'active', label: '至少间隔 5 分钟' },
 ];
 
 export function StickerExpressionPanel(): React.ReactElement {

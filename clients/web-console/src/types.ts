@@ -927,6 +927,7 @@ export interface DialoguePolicy {
   proactive_daily_limit: number;
   quiet_start_minute: number;
   quiet_end_minute: number;
+  private_reply_preference?: string;
   private_may_stay_silent: number | boolean;
   rest_may_skip: number | boolean;
   /** QQ 等异步渠道私聊的连发合并（后端默认开）。 */

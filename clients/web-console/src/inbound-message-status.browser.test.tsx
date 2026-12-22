@@ -121,7 +121,7 @@ describe('入站消息状态 /logs Chromium', () => {
     expect(await first.locator(`time[datetime="${nextCheck}"]`).isVisible()).toBe(true);
     await secondRow.locator('summary').first().click();
     await secondRow.getByText('下次检查').count().then((count) => expect(count).toBe(0));
-    for (const name of ['QQ 私聊有空才回', '在休息时可以先不回', '允许晚点回']) {
+    for (const name of ['QQ 私聊有空才回', '休息时稍后处理', '允许晚点回']) {
       await secondRow.getByText(name, { exact: false }).waitFor();
     }
     expect(await secondRow.getByText('当前会话 · 关闭', { exact: false }).count()).toBe(2);

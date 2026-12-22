@@ -312,7 +312,7 @@ describe('Web 会话对话设置', () => {
       await page.getByRole('button', { name: '会话设置' }).click();
       const panel = page.getByRole('region', { name: '会话设置' });
       await panel.getByText('全局人格 · 全局').waitFor();
-      expect(await panel.getByText(/群里被点名|必须回应|私聊可沉默/).count()).toBe(0);
+      expect(await panel.getByText(/群里被点名|必须回应|私聊回应偏好/).count()).toBe(0);
       await panel.getByText('即时判断 · 账号 test-instance').waitFor();
       expect(await panel.getByLabel('群聊判断').locator('option').first().textContent()).toContain('跟随账号 test-instance');
       await panel.getByLabel('休息时').selectOption('inherit');
@@ -322,7 +322,7 @@ describe('Web 会话对话设置', () => {
       await panel.getByRole('spinbutton', { name: '分钟内' }).fill('17');
       await panel.getByRole('spinbutton', { name: '轮' }).fill('8');
       await panel.getByRole('button', { name: '预览更改' }).click();
-      await panel.getByText('仍会判断 · 本会话 → 允许跳过 · 全局').waitFor();
+      await panel.getByText('仍会判断 · 本会话 → 可以稍后处理 · 全局').waitFor();
       await panel.getByText('即时判断 · 平台实例 → 即时判断 · 本会话').waitFor();
       expect(requests[0]).toEqual({
         method: 'preview',
@@ -332,7 +332,7 @@ describe('Web 会话对话设置', () => {
         },
       });
       await panel.getByRole('button', { name: '确认保存' }).click();
-      await panel.getByText('允许跳过 · 全局').waitFor();
+      await panel.getByText('可以稍后处理 · 全局').waitFor();
       await panel.getByText('不注入人格 · 本会话').waitFor();
       expect(requests[1]).toEqual({
         method: 'save',
@@ -351,13 +351,13 @@ describe('Web 会话对话设置', () => {
     const { page, requests } = await openChat('owner', 375, 'known', 'onebot');
     await page.getByRole('button', { name: '会话设置' }).click();
     const panel = page.getByRole('region', { name: '会话设置' });
-    await panel.getByText('不允许选择沉默 · 本会话').waitFor();
+    await panel.getByText('希望尽量回应 · 本会话').waitFor();
     expect(await panel.getByText(/群里被点名|群聊判断|普通接话上限/).count()).toBe(0);
-    await panel.getByLabel('私聊可沉默').selectOption('inherit');
+    await panel.getByLabel('私聊回应偏好').selectOption('inherit');
     await panel.getByRole('button', { name: '预览更改' }).click();
-    await panel.getByText('不允许选择沉默 · 本会话 → 允许沉默 · 全局').waitFor();
+    await panel.getByText('希望尽量回应 · 本会话 → 按人设判断 · 全局').waitFor();
     await panel.getByRole('button', { name: '确认保存' }).click();
-    await panel.getByText('允许沉默 · 全局').waitFor();
+    await panel.getByText('按人设判断 · 全局').waitFor();
     expect(requests[1]).toEqual({
       method: 'save', body: { set: {}, clear: ['private_may_stay_silent'], preview_token: 'token-1' },
     });

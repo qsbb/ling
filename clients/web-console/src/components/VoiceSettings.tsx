@@ -172,7 +172,7 @@ export function VoiceSettings({
     <div className="voice-form" data-testid="voice-settings">
       {/* ------------------------------------------------------ 意愿档位 */}
       <section className="voice-form__block" data-testid="voice-willingness">
-        <h2 className="voice-form__title">她愿不愿意开口说话</h2>
+        <h2 className="voice-form__title">语音偏好</h2>
         <p className="voice-form__intro">{WILLINGNESS_COMMON_NOTE}</p>
         <div className="voice-form__choices" role="radiogroup" aria-label="语音意愿档位">
           {VOICE_WILLINGNESS_OPTIONS.map((option) => {

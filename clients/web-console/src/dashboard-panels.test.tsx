@@ -45,7 +45,7 @@ it('reads legacy full results once, keeps recorded zeroes and distinguishes an a
   const fetcher = vi.fn().mockResolvedValue(response(legacy));
   vi.stubGlobal('fetch', fetcher);
   render(<DashboardPage {...props} />);
-  expect(await screen.findByText('熟悉度 0.00')).toBeTruthy();
+  expect(await screen.findByText('最近互动')).toBeTruthy();
   expect(card('最近记住的事').getByText(/未返回/)).toBeTruthy();
   expect(card('最近记住的事').queryByText(/暂时读不到/)).toBeNull();
   expect(fetcher).toHaveBeenCalledTimes(1);
@@ -97,7 +97,7 @@ it('negotiates an older split server and ignores extra current facts in a detail
   ]);
   expect(screen.getByText('画水彩')).toBeTruthy();
   expect(screen.queryByText('过期的活动')).toBeNull();
-  expect(card('关系').getByText('熟悉度 0.00')).toBeTruthy();
+  expect(card('关系').getByText('最近互动')).toBeTruthy();
   expect(card('渠道与模型').getByText(/暂时无法读取渠道状态/)).toBeTruthy();
   expect(card('渠道与模型').queryByText(/未配置/)).toBeNull();
 });
@@ -144,7 +144,7 @@ it('keeps cached data and labels it stale on a network failure without a permiss
   vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new Error('offline')));
   render(<DashboardPage {...props} cache={cache} />);
   expect(await screen.findByTestId('dash-refresh-failed')).toBeTruthy();
-  expect(card('关系').getByText('熟悉度 0.00')).toBeTruthy();
+  expect(card('关系').getByText('最近互动')).toBeTruthy();
   expect(cache.current.data).toBe(legacy);
 });
 
