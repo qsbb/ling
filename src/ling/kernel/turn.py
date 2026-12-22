@@ -1405,6 +1405,10 @@ class TurnCoordinator:
                     current_turn_id=turn_id,
                     defer_draft_use=True,
                     choose_in_reply=choose_in_reply,
+                    choosing_group=bool(
+                        is_group_window and qq_browse is not None and not qq_browse.preselected
+                        and attempt == 1 and not focus_only
+                    ),
                     # **当前这句**用本次称呼（群里 = 群名片优先）署名，而不是
                     # 库里那一列：`compile` 会优先用它，改名下一句就生效，
                     # 不必等 `identity.observe_display_name` 的旁路落库。

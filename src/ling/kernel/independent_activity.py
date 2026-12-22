@@ -24,7 +24,12 @@ from ling.domains.desktop import local_workshop
 from ling.domains.desktop import service as desktop
 from ling.domains.intent.service import IntentService
 from ling.domains.knowledge.service import KnowledgeService
-from ling.domains.persona.profile import legacy_narrative, render_entries, visible_entries
+from ling.domains.persona.profile import (
+    fit_lines,
+    legacy_narrative,
+    render_entries,
+    visible_entries,
+)
 from ling.domains.persona.service import PersonaIdSnapshot, PersonaService, PersonaView
 from ling.domains.presence.service import PresenceService
 from ling.infra.db import session_scope
@@ -85,27 +90,17 @@ def _life_persona(persona: PersonaView | None) -> dict:
     """Use the same background audience as the day planner, without repeating the narrative."""
     if persona is None:
         return {}
-    entries = visible_entries(persona.profile, purpose="agenda", audience="background", decision=True)
-    # Keep authored conditions attached. Do not shorten a conditional preference into a rule.
-    lines = []
-    remaining = 1600
-    for entry in entries:
-        line = render_entries((entry,), limit=remaining + 1)
-        if len(line) <= remaining:
-            lines.append(line)
-            remaining -= len(line) + 1
-        if remaining <= 0:
-            break
-    # A newer entry falling outside the budget must not bring its superseded wording back.
+    entries = visible_entries(persona.profile, purpose="agenda", audience="background")
+    profile = render_entries((e for e in entries if not e.expression_only), limit=1600)
     narrative = legacy_narrative(persona.system_prompt, entries)
-    core = narrative[:1600]
+    core = fit_lines(narrative, 1600)
     extra = [s for s in motivation_excerpts(narrative) if s not in core]
     traits = dict(persona.traits)
     if persona.profile and not persona.profile.inherit_interests:
         traits.pop("interests", None)
     material = {
         "角色": core,
-        "适用设定": "\n".join(lines),
+        "适用设定": profile,
         "兴趣性格": traits,
         "动机和习惯": extra,
         "个人边界": persona.boundaries,

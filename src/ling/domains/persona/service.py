@@ -23,6 +23,7 @@ from ling.domains.persona.profile import (
     Purpose,
     TopicName,
     TopicPreference,
+    fit_lines,
     legacy_narrative,
     normalize_topic,
     render_entries,
@@ -119,8 +120,9 @@ class PersonaView:
             return ""
         if audience is None:
             audience = "private" if scenario == "private" else "group"
-        entries = visible_entries(self.profile, purpose=purpose, audience=audience, decision=decision)
-        parts = [legacy_narrative(self.system_prompt, entries), format_traits(self.traits)]
+        visible = visible_entries(self.profile, purpose=purpose, audience=audience)
+        parts = [legacy_narrative(self.system_prompt, visible), format_traits(self.traits)]
+        entries = tuple(e for e in visible if not decision or not e.expression_only)
         parts.extend(f"- {item}" for item in self.boundaries or [])
         if scenario and (hint := render(self.scenario_prompts, scenario)):
             parts.append(f"这一场的处理方式：{hint}")
@@ -128,9 +130,9 @@ class PersonaView:
         # 有长度上限时给新档案预留至多一半，避免长篇旧叙述挤掉整份档案。
         profile = render_entries(entries, limit=limit // 2 if limit is not None else 12_000)
         if not profile:
-            return text[:limit]
+            return text if limit is None else fit_lines(text, limit)
         if limit is not None:
-            text = text[:limit - len(profile) - 1].rstrip()
+            text = fit_lines(text, limit - len(profile) - 1)
         return "\n".join(part for part in (text, profile) if part)
 
 
@@ -964,7 +966,7 @@ def format_traits(traits: dict | None) -> str:
         body = body[:_MAX_TRAIT_CHARS] + "…（性格特征太长，后面几条没放进提示词）"
     if dropped_items > 0:
         body = f"{body}\n…（还有 {dropped_items} 条性格特征没放进提示词）"
-    return f"性格倾向（按这些来，不要按别的规矩来）：\n{body}"
+    return f"性格倾向：\n{body}"
 
 
 def traits_report(traits: dict | None) -> dict[str, object]:

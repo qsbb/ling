@@ -1,0 +1,79 @@
+from dataclasses import replace
+
+import pytest
+
+from ling.domains.media.feed import FeedCandidate, rank_candidates
+from ling.domains.persona.profile import (
+    PersonaProfile,
+    ProfileEntry,
+    TopicPreference,
+    render_entries,
+    topic_preferences,
+    visible_entries,
+)
+from ling.domains.persona.service import empty_persona_view
+
+
+@pytest.mark.parametrize(("audience", "group_old", "private_old"), [
+    ("shared", False, False), ("private", True, False), ("owner", True, True),
+])
+def test_replacement_precedes_phase_but_follows_visibility(audience, group_old, private_old):
+    voice = ProfileEntry(id="a", section="expression", text="新句", replaces="旧句", audience=audience)
+    view = replace(empty_persona_view(), system_prompt="旧句\n保留", profile=PersonaProfile(entries=(voice,)))
+    for audience_name, old in (("private", private_old), ("group", group_old)):
+        decision = view.decision_context(audience=audience_name)
+        reply = view.decision_context(audience=audience_name, decision=False)
+        assert "保留" in decision and "保留" in reply
+        assert ("旧句" in decision) == old and ("旧句" in reply) == old
+        assert "新句" not in decision and ("新句" in reply) != old
+
+
+def test_whole_entry_or_nothing_and_keep_looking():
+    entry = ProfileEntry(id="a", text="可以分享", condition="作者同意后", replaces="总是分享")
+    short = ProfileEntry(id="b", text="读书")
+    whole = render_entries([entry])
+    assert whole.endswith("作者同意后）")
+    assert render_entries([entry], limit=len(whole)) == whole
+    assert render_entries([entry, short], limit=len(whole) - 1) == render_entries([short])
+    role = replace(empty_persona_view(), system_prompt="总是分享\n保留", profile=PersonaProfile(entries=(entry, short)))
+    assert role.decision_context(limit=2 * (len(whole) - 1)) == "保留\n" + render_entries([short])
+
+
+def test_examples_are_visible_as_examples_but_never_add_votes():
+    photo = TopicPreference(name="胶片")
+    film = ProfileEntry(id="a", text="翻到旧照片", section="interests", kind="example", topic=photo)
+    duplicate = film.model_copy(update={"id": "b"})
+    taste = ProfileEntry(id="c", text="喜欢底片", section="interests", kind="preference", topic=photo)
+    other = taste.model_copy(update={"id": "d", "topic": TopicPreference(name="胶片", aliases=("底片",))})
+    conditional = taste.model_copy(update={"id": "e", "condition": "只在下雨时"})
+    examples = PersonaProfile(entries=(film, duplicate, conditional))
+    assert not topic_preferences(examples, [], audience="background")
+    profile = PersonaProfile(entries=(*examples.entries, taste, other))
+    decision = visible_entries(profile, purpose="dialogue", audience="group", decision=True)
+    assert taste in decision and film not in decision
+    assert "仅作示例" in render_entries([film]) and "翻到旧照片" in render_entries([film])
+    topics = topic_preferences(profile, ["胶片", "地图", "地图"], audience="background")
+    ranked = rank_candidates([FeedCandidate("film", "", ("胶片", "底片")),
+                              FeedCandidate("old", "", ("地图",))], topics, blocked_topics=("地图",))
+    assert [r.score for r in ranked] == [1, 1] and [r.blocked for r in ranked] == [False, True]
+    assert topics[0].terms == {"胶片", "底片"}
+
+
+def test_shared_private_choice_excludes_only_visible_examples():
+    from types import SimpleNamespace
+
+    from ling.kernel.private_interaction import can_share_dialogue
+    from ling.ports.config import ProfileBinding
+    from tests.unit.test_chain_model_routing import _config
+
+    config = _config(ProfileBinding("dialogue.fast", "p", "reply"))
+
+    def available(entry):
+        profile = PersonaProfile(entries=(entry,))
+        persona = SimpleNamespace(view=replace(empty_persona_view(), profile=profile))
+        return can_share_dialogue(SimpleNamespace(config=config, persona=persona), "你听说了吗")
+
+    line = ProfileEntry(id="a", text="有时这么说", section="relationships", kind="example")
+    assert not available(line)
+    assert available(line.model_copy(update={"kind": "preference"}))
+    assert available(line.model_copy(update={"audience": "owner"}))

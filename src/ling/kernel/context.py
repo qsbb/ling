@@ -1046,6 +1046,7 @@ class ContextCompiler:
         allow_self_recall: bool = False,
         recall_connector: ChannelConnector | None = None,
         choose_in_reply: bool = False,
+        choosing_group: bool = False,
     ) -> CompiledContext:
         # ``get_or_none`` 而不是 ``get``：新装（或删除后）**一行人格都没有**
         # 是正常状态，此时 `empty_persona_view()` 让下面 `view_is_empty()`
@@ -1124,7 +1125,9 @@ class ContextCompiler:
         dialogue_entries = visible_entries(
             persona.profile, purpose="dialogue", audience="group" if is_group else "private",
         )
-        profile_text = render_entries(dialogue_entries)
+        # A shared request may see only what is suitable for choosing and speaking.
+        behavior_entries = tuple(entry for entry in dialogue_entries if not entry.expression_only)
+        profile_text = render_entries(behavior_entries if choose_in_reply or choosing_group else dialogue_entries)
         persona_text = "\n\n".join(
             part for part in (
                 legacy_narrative(persona.system_prompt, dialogue_entries), format_traits(persona.traits), profile_text,
@@ -3326,10 +3329,6 @@ class ContextCompiler:
         # Use the same frozen profile as generation, without expression-only material.
         recall_persona = ""
         if recall_offer:
-            behavior_entries = visible_entries(
-                persona.profile, purpose="dialogue", audience="group" if is_group else "private",
-                decision=True,
-            )
             behavior_text = "\n\n".join(part for part in (
                 legacy_narrative(persona.system_prompt, dialogue_entries),
                 format_traits(persona.traits), render_entries(behavior_entries),

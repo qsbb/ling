@@ -524,3 +524,30 @@ async def test_ordinary_contact_can_wait_with_any_persona_format(logged_in, monk
     async with session_scope() as db:
         row = await db.get(ProactiveOpportunity, key)
         assert row.draft_text is None and row.state == "candidate" and row.not_before > utcnow()
+
+
+@pytest.mark.parametrize("choosing", [True, False])
+async def test_group_compilation_retires_old_text_before_filtering_examples(logged_in, monkeypatch, choosing):
+    from unittest.mock import AsyncMock
+
+    from ling.domains.persona.profile import PersonaProfile, ProfileEntry
+    from ling.domains.persona.service import PersonaService, empty_persona_view
+    from ling.infra.db import session_scope
+    from ling.kernel.context import ContextCompiler
+    from tests.integration.test_context_compile import _window
+
+    window, subject = await _window(logged_in, visibility="group_scope")
+    person = replace(empty_persona_view(), system_prompt="保留的经历。抢着插话。", profile=PersonaProfile(entries=(
+        ProfileEntry(id="new", section="interests", kind="example", text="偶尔接梗", replaces="抢着插话。"),
+        ProfileEntry(id="normal", section="values", text="喜欢直说"),
+        ProfileEntry(id="hidden", audience="private", text="不公开的兴趣"),
+    )))
+    monkeypatch.setattr(PersonaService, "get_or_none", AsyncMock(return_value=person))
+    async with session_scope() as db:
+        compiled = await ContextCompiler(db).compile(
+            subject_id=subject, window_id=window, user_text="有什么安排", is_group=True, choosing_group=choosing,
+        )
+    text = "".join(m.content for m in compiled.messages)
+    assert "保留的经历" in text and "喜欢直说" in text
+    assert "抢着插话" not in text and "不公开的兴趣" not in text
+    assert ("偶尔接梗" in text) is not choosing

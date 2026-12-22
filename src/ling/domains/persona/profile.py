@@ -58,6 +58,10 @@ class ProfileEntry(BaseModel):
     source_private: bool = False
     replaces: Annotated[str, StringConstraints(strip_whitespace=True, max_length=1500)] = ""
 
+    @property
+    def expression_only(self) -> bool:
+        return self.section == "expression" or self.kind == "example"
+
     @model_validator(mode="after")
     def topic_is_an_interest(self) -> ProfileEntry:
         if self.topic and self.section != "interests":
@@ -101,29 +105,48 @@ def visible_entries(
             )
         )
         and (not entry.purposes or purpose in entry.purposes)
-        and (not decision or entry.section != "expression")
+        and (not decision or not entry.expression_only)
     )
 
 
 def render_entries(entries: Iterable[ProfileEntry], *, limit: int = 12_000) -> str:
-    """Render relevant authored material under a per-caller prompt budget."""
+    return fit_entries(entries, limit=limit)[0]
+
+
+def fit_entries(
+    entries: Iterable[ProfileEntry], *, limit: int = 12_000,
+) -> tuple[str, tuple[ProfileEntry, ...]]:
+    """Keep a statement, its scope and exceptions together. Try later independent entries too."""
     parts: list[str] = []
+    included: list[ProfileEntry] = []
     remaining = limit
     for entry in entries:
         label = SECTION_LABELS[entry.section] if entry.section else "角色叙事"
+        if entry.kind == "example":
+            label += " · 行为或例句，仅作示例"
         line = f"【{label}】{entry.text}"
         if entry.condition:
             line += f"（适用情境：{entry.condition}）"
-        if entry.topic:
+        if entry.topic and entry.kind != "example":
             label = {"like": "喜欢", "neutral": "一般", "avoid": "倾向避开"}[entry.topic.preference]
             line += f"（{label}：{entry.topic.name}）"
-        if remaining < len(line) and parts:
-            break
-        parts.append(line[:remaining])
+        if len(line) > remaining:
+            continue
+        parts.append(line)
+        included.append(entry)
         remaining -= len(line) + 1
-        if remaining <= 0:
-            break
-    return "\n".join(parts)
+    return "\n".join(parts), tuple(included)
+
+
+def fit_lines(text: str, limit: int) -> str:
+    if len(text) <= limit:
+        return text
+    lines = []
+    for line in text.splitlines():
+        if len(line) <= limit:
+            lines.append(line)
+            limit -= len(line) + 1
+    return "\n".join(lines).strip()
 
 
 def legacy_narrative(text: str, entries: Iterable[ProfileEntry]) -> str:
@@ -137,14 +160,24 @@ def topic_preferences(
     profile: PersonaProfile | None, legacy: object, *, audience: Audience,
     purpose: Purpose = "media",
 ) -> tuple[TopicPreference, ...]:
-    entries = visible_entries(profile, purpose=purpose, audience=audience)
-    typed = tuple(entry.topic for entry in entries if entry.topic and not entry.condition)
-    if (profile is not None and not profile.inherit_interests) or not isinstance(legacy, list):
-        return typed
-    overridden = {term for item in typed for term in item.terms}
-    previous = (
-        TopicPreference(name=name) for name in legacy
-        if isinstance(name, str) and 0 < len(name.strip()) <= 80
-        and normalize_topic(name) not in overridden
-    )
-    return (*typed, *previous)
+    entries = visible_entries(profile, purpose=purpose, audience=audience, decision=True)
+    # Repetition is extra evidence, not an extra vote. Retain complementary aliases.
+    unique: dict[tuple[str, str], TopicPreference] = {}
+    for entry in entries:
+        if entry.topic is None or entry.condition:
+            continue
+        item = entry.topic
+        key = (normalize_topic(item.name), item.preference)
+        if prior := unique.get(key):
+            aliases = tuple(dict.fromkeys((*prior.aliases, *item.aliases)))
+            item = prior.model_copy(update={"aliases": aliases[:12]})
+        unique[key] = item
+    if (profile is None or profile.inherit_interests) and isinstance(legacy, list):
+        overridden = {term for item in unique.values() for term in item.terms}
+        for name in legacy:
+            if not isinstance(name, str) or not 0 < len(name.strip()) <= 80:
+                continue
+            term = normalize_topic(name)
+            if term not in overridden:
+                unique.setdefault((term, "like"), TopicPreference(name=name))
+    return tuple(unique.values())

@@ -79,7 +79,9 @@ async def motive_hint(db, settings, segment) -> str | None:
 
 async def _topics(db, config) -> list[str]:
     persona = await PersonaService(db).get_or_none(PersonaIdSnapshot(config.persona_id))
-    entries = visible_entries(persona.profile if persona else None, purpose="agenda", audience="background")
+    entries = visible_entries(
+        persona.profile if persona else None, purpose="agenda", audience="background", decision=True,
+    )
     # A public topic name is a candidate. Never export the narrative, notes, title or goal.
     return [
         entry.topic.name for entry in entries

@@ -48,7 +48,7 @@ def can_share_dialogue(
     persona = snapshot.persona.view
     if persona:
         entries = visible_entries(persona.profile, purpose="dialogue", audience="private")
-        if any(entry.section == "expression" for entry in entries):
+        if any(entry.expression_only for entry in entries):
             # Expression-only instructions are deliberately invisible during choice.
             return False
     return True
