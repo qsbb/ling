@@ -1095,7 +1095,7 @@ it('keeps natural-person forms, birthday precision and chat permissions distinct
     facts_source: null as string | null, facts_editable: true, observed: null,
     facts: { birthday: null as string | null, gender: null as string | null,
       aliases: [] as string[], use_in_private_chat: [] as string[] },
-    actor_view: null as { relationship: string; impression: string; affinity: number } | null,
+    actor_view: { relationship: '', impression: '', affinity: 0 } as { relationship: string; impression: string; affinity: number } | null,
   };
   const writes: unknown[] = [];
   await page.route('**/v1/accounts/subjects/subj_0000/profile', async (route) => {
@@ -1115,7 +1115,7 @@ it('keeps natural-person forms, birthday precision and chat permissions distinct
   await page.getByLabel('别名（每行一个）').fill('本人称呼\n小号昵称');
   await page.getByLabel('关系', { exact: true }).fill('旧朋友');
   await page.getByLabel('印象', { exact: true }).fill('遇事先慢慢想');
-  await page.getByLabel('好感', { exact: true }).fill('0');
+  expect(await page.getByLabel('好感', { exact: true }).count()).toBe(0);
   expect(await page.getByLabel('允许在我的私聊参考生日').isChecked()).toBe(false);
   await page.getByLabel('允许在我的私聊参考生日').check();
   await page.getByRole('button', { name: '保存个人档案' }).click();
@@ -1129,7 +1129,7 @@ it('keeps natural-person forms, birthday precision and chat permissions distinct
   await page.reload();
   await page.getByTestId('dossier-tab-profile').click();
   await expect.poll(() => page.getByLabel('生日', { exact: true }).inputValue()).toBe('02-29');
-  expect(await page.getByLabel('好感', { exact: true }).inputValue()).toBe('0');
+  await page.getByText('旧版手填好感 0').waitFor();
   expect(await page.getByLabel('允许在我的私聊参考生日').isChecked()).toBe(true);
   expect(await page.getByLabel('允许在我的私聊参考性别').isChecked()).toBe(false);
   await page.setViewportSize({ width: 390, height: 844 });

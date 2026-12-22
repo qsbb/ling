@@ -14,7 +14,7 @@ function organizedRows(fields: OrganizedPersonFields | undefined, canSeePerspect
   const rows: Array<[string, string | number | undefined]> = [
     ['姓名', fields.name], ['生日', fields.birthday], ['性别', fields.gender], ['别名', fields.aliases?.join('、')],
   ];
-  if (canSeePerspective) rows.push(['关系', fields.relationship], ['印象', fields.impression], ['好感', fields.affinity]);
+  if (canSeePerspective) rows.push(['关系', fields.relationship], ['印象', fields.impression], ['她曾亲口说的好感', fields.affinity]);
   return rows.filter(([, value]) => value != null && value !== '');
 }
 
@@ -27,7 +27,7 @@ export function PersonProfile({ subjectId, own, owner }: {
   const [aliases, setAliases] = useState('');
   const [relationship, setRelationship] = useState('');
   const [impression, setImpression] = useState('');
-  const [affinity, setAffinity] = useState('');
+  const [clearAffinity, setClearAffinity] = useState(false);
   const [share, setShare] = useState<SharedPersonField[]>([]);
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
@@ -48,7 +48,7 @@ export function PersonProfile({ subjectId, own, owner }: {
     setShare(profile.facts.use_in_private_chat);
     setRelationship(profile.actor_view?.relationship ?? '');
     setImpression(profile.actor_view?.impression ?? '');
-    setAffinity(profile.actor_view?.affinity?.toString() ?? '');
+    setClearAffinity(false);
     setAutoOrganize(profile.auto_organize === true);
     setFactsDirty(false);
     setViewDirty(false);
@@ -80,11 +80,10 @@ export function PersonProfile({ subjectId, own, owner }: {
         use_in_private_chat: own ? share : [] };
     }
     if (owner && viewDirty) {
-      const number = affinity.trim() ? Number(affinity) : null;
-      if (number !== null && (!Number.isInteger(number) || number < -100 || number > 100)) {
-        setError('好感填写 -100 到 100 的整数，不知道可以留空。'); return;
-      }
-      changes.actor_view = { relationship: optional(relationship), impression: optional(impression), affinity: number };
+      changes.actor_view = {
+        relationship: optional(relationship), impression: optional(impression),
+        affinity: clearAffinity ? null : version.actor_view?.affinity ?? null,
+      };
     }
     if (organizeDirty) changes.auto_organize = autoOrganize;
     setSaving(true); setError(''); setNotice('');
@@ -133,9 +132,14 @@ export function PersonProfile({ subjectId, own, owner }: {
             onChange={(e) => { setRelationship(e.target.value); setViewDirty(true); }} /></label>
           <label>印象 <textarea className="field__input field__textarea" value={impression} maxLength={280} rows={3}
             onChange={(e) => { setImpression(e.target.value); setViewDirty(true); }} /></label>
-          <label>好感 <input className="field__input" value={affinity} type="number" min={-100} max={100} step={1} placeholder="留空表示未知"
-            onChange={(e) => { setAffinity(e.target.value); setViewDirty(true); }} /></label>
-          {version.observed && <p>历史分数仅供回查。</p>}
+          {version.actor_view?.affinity != null && !clearAffinity && (
+            <div className="panel__actions">
+              <span>旧版手填好感 {version.actor_view.affinity}</span>
+              <button type="button" className="btn" onClick={() => { setClearAffinity(true); setViewDirty(true); }}>
+                移除旧设定
+              </button>
+            </div>
+          )}
         </fieldset>}
         {canOrganize && <fieldset className="person-profile-fields" disabled={saving}>
           <legend>Ling 自动整理</legend>
