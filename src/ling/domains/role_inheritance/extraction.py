@@ -11,6 +11,8 @@ from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, ValidationError
 
+from ling.contracts.model_output import parse_model_json
+
 SourceKind = Literal["wechat", "qq", "game", "novel", "mixed"]
 ClaimKind = Literal["style", "value", "boundary", "relationship", "experience", "world", "contact", "worldbook", "plot"]
 Awareness = Literal["witnessed", "told", "narrator_only", "unknown"]
@@ -254,8 +256,8 @@ async def extract(
         if len(raw) > 36_000:
             raise InheritanceError("invalid_model_response")
         try:
-            result = RawExtraction.model_validate_json(raw)
-        except ValidationError:
+            result = RawExtraction.model_validate(parse_model_json(raw))
+        except (ValueError, RecursionError):
             raise InheritanceError("invalid_model_response") from None
 
         part_people: list[Person] = []

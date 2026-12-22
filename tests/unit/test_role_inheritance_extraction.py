@@ -110,3 +110,32 @@ def test_unstructured_input_never_silently_shifts_jsonl_format():
         parse_source("wechat", "不是 JSON", jsonl=True)
     with pytest.raises(InheritanceError, match="invalid_source_format"):
         parse_source("game", '{"speaker":"test","text":"hello"}', jsonl=True)
+
+
+async def test_ambiguous_focus_or_claims_must_not_select_a_person():
+    from ling.domains.persona.profile_import import analyze_parts, document_focus, document_parts
+
+    async def ambiguous_focus(_, __):
+        return '{"focus":"小楠","focus":"小禾","candidates":[]}'
+
+    async def ambiguous_analysis(_, __):
+        return '{"claims":[{}],"claims":[]}'
+
+    async def empty_analysis(_, __):
+        return '{"claims":[]}'
+
+    parts = document_parts("小楠说完，小禾才来。")
+    focus, state = await document_focus(parts, ambiguous_focus, {})
+    assert focus == "" and state["focus_parts"]["0"]["status"] == "invalid"
+    invalid = await analyze_parts(parts=parts, focus="小楠", source_id="s", previous={}, complete=ambiguous_analysis)
+    assert invalid["parts"]["0"]["status"] == "invalid"
+    empty = await analyze_parts(parts=parts, focus="小楠", source_id="s", previous=invalid, complete=empty_analysis)
+    assert empty["parts"]["0"]["status"] == "ok" and not empty["candidates"]
+
+
+async def test_ambiguous_people_must_not_be_treated_as_empty_extraction():
+    async def model(_, __):
+        return '{"people":[{}],"people":[],"claims":[]}'
+
+    with pytest.raises(InheritanceError, match="invalid_model_response"):
+        await extract("novel", "小楠在门口等。", focus="小楠", jsonl=False, model=model)

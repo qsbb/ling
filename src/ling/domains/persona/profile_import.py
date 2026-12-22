@@ -12,8 +12,9 @@ from collections.abc import Awaitable, Callable
 from typing import Literal
 from xml.etree import ElementTree
 
-from pydantic import Field, ValidationError
+from pydantic import Field
 
+from ling.contracts.model_output import parse_model_json
 from ling.domains.persona.profile import ProfileEntry, Section, TopicPreference
 from ling.domains.role_inheritance.service import (
     MAX_MIXED_SOURCE,
@@ -86,17 +87,17 @@ async def document_focus(
                     "不把转述者或仅被提到的人当成主角。",
                     "\n".join(span.text for span in spans),
                 )
-            result = DocumentFocus.model_validate_json(raw)
+            result = DocumentFocus.model_validate(parse_model_json(raw))
             names = list(dict.fromkeys(([result.focus] if result.focus else []) + result.candidates))
             if any(len(name) > 96 or not any(name in span.text for span in spans) for name in names):
                 raise InheritanceError("invalid_focus")
             status.update(status="ok", names=names, ambiguous=bool(names and not result.focus))
-        except ValidationError:
-            status["status"] = "invalid"
         except TimeoutError:
             status["status"] = "model_timeout"
         except InheritanceError as exc:
             status["status"] = exc.code
+        except (ValueError, RecursionError):
+            status["status"] = "invalid"
     options = list(dict.fromkeys(name for row in scanned.values() for name in row.get("names", [])))
     ready = all(r["status"] == "ok" and not r.get("ambiguous") for r in scanned.values())
     return (options[0] if ready and len(options) == 1 else ""), {"focus_parts": scanned, "focus_options": options}
@@ -222,16 +223,16 @@ async def analyze_parts(
                     "focus": focus,
                     "spans": [{"id": span.id, "text": span.text} for span in spans],
                 }, ensure_ascii=False))
-            claims = DocumentAnalysis.model_validate_json(raw).claims
+            claims = DocumentAnalysis.model_validate(parse_model_json(raw)).claims
             verified = [(claim, verify_evidence(claim.evidence, by_id)) for claim in claims]
-        except ValidationError:
-            result["status"] = "invalid"
-            continue
         except TimeoutError:
             result["status"] = "model_timeout"
             continue
         except InheritanceError as exc:
             result["status"] = exc.code
+            continue
+        except (ValueError, RecursionError):
+            result["status"] = "invalid"
             continue
         for claim, evidence in verified:
             if claim.subject != focus:
