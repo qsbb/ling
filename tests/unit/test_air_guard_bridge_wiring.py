@@ -32,6 +32,8 @@ from ling.kernel.autonomy import (
     shared_air_guard,
 )
 from ling.kernel.decision import DecisionContext
+from ling.models.router import StreamOutcome
+from ling.ports.model import ModelChunk
 
 BRIDGE = Path(__file__).resolve().parents[2] / "src" / "ling" / "kernel" / "bridge.py"
 
@@ -57,7 +59,8 @@ class _DecisionModel:
     async def stream(self, effective, *, profile, messages, allow_fallback):  # noqa: ANN001, ANN201, ARG002
         self.prompts.append(messages[-1].content)
         verdict = '{"respond": %s, "reason": "按人设判断"}' % ("true" if self.respond else "false")
-        yield SimpleNamespace(delta=verdict), SimpleNamespace(error=None)
+        yield ModelChunk(delta=verdict), StreamOutcome()
+        yield ModelChunk(done=True, finish_reason="stop"), StreamOutcome(text=verdict)
 
 
 class _Config:
@@ -119,6 +122,7 @@ async def test_persona_may_still_answer_after_goodnight() -> None:
 
     assert CLOSURE_FACT in model.prompts[-1]
     assert tail.respond is True
+    assert tail.model_status is ModelStatus.ok
 
 
 @pytest.mark.asyncio

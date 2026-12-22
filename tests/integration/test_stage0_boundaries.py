@@ -168,8 +168,9 @@ async def test_pinned_draft_rechecks_actual_route_before_send(logged_in, monkeyp
     line = "你的铅笔资料找到了。"
 
     async def writer(*args, **kwargs):
-        yield ModelChunk(delta=line), StreamOutcome()
-        yield ModelChunk(done=True), StreamOutcome(text=line)
+        answer = "draft" if "输出 draft" in kwargs["messages"][0].content else line
+        yield ModelChunk(delta=answer), StreamOutcome()
+        yield ModelChunk(done=True, finish_reason="stop"), StreamOutcome(text=answer)
 
     monkeypatch.setattr(worker, "_MEMORY_ROUTER", SimpleNamespace(stream=writer))
     async with session_scope() as db:

@@ -17,6 +17,7 @@ from ling.infra.models import (
     Turn,
     Window,
 )
+from ling.models.router import StreamOutcome
 from ling.ports.model import ModelChunk
 from tests.integration.test_chat_disclosure import _set
 from tests.integration.test_memory_pipeline import _send
@@ -69,17 +70,20 @@ async def _model(env, monkeypatch):
                 claim("plot", PLOT, PLOT, aware=False),
                 claim("style", "从亲眼见过的事说起", "Kokona"),
             ]
-            yield ModelChunk(delta=json.dumps(dict(people=people, claims=claims), ensure_ascii=False)), None
+            answer = json.dumps(dict(people=people, claims=claims), ensure_ascii=False)
         elif len(messages) == 3 and "可用角色资料（JSON）" in messages[1].content:
             seen.append((profile, "\n".join(m.content for m in messages), ""))
-            yield ModelChunk(delta="（沉默）"), None
+            answer = "（沉默）"
         elif isinstance(args, dict) and "archive" in args:
             seen.append((profile, args, messages[0].content))
-            yield ModelChunk(delta="好。"), None
+            answer = "好。"
         else:
             seen.append((profile, "\n".join(m.content for m in messages), ""))
             async for item in orig(cfg, profile=profile, messages=messages, **kw):
                 yield item
+            return
+        yield ModelChunk(delta=answer), StreamOutcome()
+        yield ModelChunk(done=True, finish_reason="stop"), StreamOutcome(text=answer)
 
     monkeypatch.setattr(env.app.state.router, "stream", model)
     return seen

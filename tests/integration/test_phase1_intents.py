@@ -334,6 +334,7 @@ async def test_search_output_is_not_an_instruction(logged_in, monkeypatch):
 async def test_private_note_and_original_reply_are_separate_owners(logged_in, monkeypatch):
     from ling.domains.conversation.service import ConversationService
     from ling.infra.models import ActorIntentNote, DeferredReply, Message, Subject
+    from tests.integration.test_deferred_reply_flow import _CountingRouter
     from tests.integration.test_w0_web import _new_session, _send
 
     origin = await _new_session(logged_in.client, "同名")
@@ -388,7 +389,10 @@ async def test_private_note_and_original_reply_are_separate_owners(logged_in, mo
         assert (await session.get(ActorIntentNote, note.intent_id)).text == "留给自己的备忘"
         assert not await session.scalar(select(ProactiveOpportunity.id))
     monkeypatch.setattr(worker, "get_settings", lambda: logged_in.settings)
+    writer = _CountingRouter()
+    monkeypatch.setattr(worker, "_MEMORY_ROUTER", writer)
     await worker.handle_deferred_reply_sweep({})
+    assert writer.calls == 1
     async with session_scope() as session:
         receipt = await session.get(DeferredReply, receipt.id)
         assert receipt.state == "delivered", receipt.state

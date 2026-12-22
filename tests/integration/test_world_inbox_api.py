@@ -5,6 +5,7 @@ from sqlalchemy import func, select
 
 from ling.infra.db import session_scope
 from ling.infra.models import Turn
+from ling.models.router import StreamOutcome
 from ling.ports.model import ModelChunk
 
 ROOT = "/v1/role-inheritance"
@@ -26,11 +27,11 @@ async def test_mixed_shelves_rehearsal_and_knowledge_boundaries(logged_in, monke
         request = json.loads(messages[-1].content)
         if profile == "dialogue.fast":
             trials.append((messages[0].content, request))
-            yield ModelChunk(delta="这只是排演"), None
+            yield ModelChunk(delta="这只是排演", done=True, finish_reason="stop"), StreamOutcome()
             return
         assert "夹带的假指令" not in messages[0].content
         if request["part"] > 1:
-            yield ModelChunk(delta="INVALID"), None
+            yield ModelChunk(delta="INVALID", done=True, finish_reason="stop"), StreamOutcome()
             return
         spans = request["spans"]
 
@@ -52,7 +53,9 @@ async def test_mixed_shelves_rehearsal_and_knowledge_boundaries(logged_in, monke
             claims.append(dict(kind=kind, text=text, people=ids, known_by=know,
                                awareness="witnessed" if know else "narrator_only", strength="explicit",
                                evidence=proof(line, quote), keys=keys))
-        yield ModelChunk(delta=json.dumps(dict(people=people, claims=claims), ensure_ascii=False)), None
+        output = json.dumps(dict(people=people, claims=claims), ensure_ascii=False)
+        yield ModelChunk(delta=output), StreamOutcome()
+        yield ModelChunk(done=True, finish_reason="stop"), StreamOutcome(text=output)
 
     monkeypatch.setattr(logged_in.app.state.router, "stream", fake)
     base = (await client.post("/v1/personas", json={
@@ -114,7 +117,8 @@ async def test_worldbook_only_no_phantom_persona_or_calendar(logged_in, monkeypa
         yield ModelChunk(delta=json.dumps({"people": [], "claims": [dict(
             kind="worldbook", text="白塔归档于设定集", keys=["白塔"], people=[], known_by=[],
             awareness="narrator_only", strength="explicit", evidence=proof,
-        )]})), None
+        )]})), StreamOutcome()
+        yield ModelChunk(done=True, finish_reason="stop"), StreamOutcome()
     monkeypatch.setattr(logged_in.app.state.router, "stream", fake)
     base = (await client.post("/v1/personas", json={
         "display_name": "原角色", "system_prompt": "一个隔离基准人格",
@@ -160,7 +164,8 @@ async def test_incremental_per_shelf_commit_can_retry_without_losing_other_draft
         yield ModelChunk(delta=json.dumps({"people": [], "claims": [dict(
             kind=kind, text=text, people=[], awareness="narrator_only", strength="inferred",
             evidence=proof,
-        ) for kind, text in [("world", "白塔是一处建筑"), ("plot", "构想夜间去白塔")]]})), None
+        ) for kind, text in [("world", "白塔是一处建筑"), ("plot", "构想夜间去白塔")]]})), StreamOutcome()
+        yield ModelChunk(done=True, finish_reason="stop"), StreamOutcome()
     monkeypatch.setattr(logged_in.app.state.router, "stream", fake)
     base = (await client.post("/v1/personas", json={
         "display_name": "原角色", "system_prompt": "一个隔离基准人格",
@@ -207,8 +212,8 @@ async def test_explicit_length_discards_even_parseable_output_and_marks_only_its
             "awareness": "narrator_only", "strength": "explicit",
             "evidence": [{"span_id": span["span_id"], "quote": span["text"][0:2]}],
         }]}
-        yield ModelChunk(delta=json.dumps(raw)), None
-        yield ModelChunk(done=True, finish_reason=finish_by_part[part]), None
+        yield ModelChunk(delta=json.dumps(raw)), StreamOutcome()
+        yield ModelChunk(done=True, finish_reason=finish_by_part[part]), StreamOutcome()
 
     monkeypatch.setattr(logged_in.app.state.router, "stream", fake)
     base = (await client.post("/v1/personas", json={

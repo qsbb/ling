@@ -27,7 +27,9 @@ class Router:
 
     async def stream(self, *args, **kwargs):
         self.calls.append([m.content for m in kwargs["messages"]])
-        yield SimpleNamespace(delta="还想聊青桐街那件事吗？"), SimpleNamespace(error=None)
+        answer = "draft" if "输出 draft" in self.calls[-1][0] else "还想聊青桐街那件事吗？"
+        yield ModelChunk(delta=answer), StreamOutcome()
+        yield ModelChunk(done=True, finish_reason="stop"), StreamOutcome(text=answer)
 
 
 @pytest.mark.parametrize(

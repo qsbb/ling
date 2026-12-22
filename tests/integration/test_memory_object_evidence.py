@@ -39,6 +39,7 @@ class _ObjectRouter:
             ensure_ascii=False,
         )
         yield ModelChunk(delta=output), StreamOutcome()
+        yield ModelChunk(done=True, finish_reason="stop"), StreamOutcome(text=output)
 
 
 async def _window(env: TestEnv) -> str:

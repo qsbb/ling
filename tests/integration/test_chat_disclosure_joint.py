@@ -5,6 +5,7 @@ from uuid import uuid4
 
 import pytest
 
+from ling.models.router import StreamOutcome
 from ling.ports.model import ModelChunk
 from tests.integration.test_chat_disclosure import _setup
 
@@ -38,7 +39,8 @@ async def test_reviewed_past_and_real_calendar_go_through_one_audience_gate(logg
                                             json={"revision": batch["revision"]})
                 assert revoked.status_code == 200
                 answer = past
-        yield ModelChunk(delta=answer), None
+        yield ModelChunk(delta=answer), StreamOutcome()
+        yield ModelChunk(done=True, finish_reason="stop"), StreamOutcome(text=answer)
 
     monkeypatch.setattr(env.app.state.router, "stream", generate)
     base = await client.post("/v1/personas", json={"display_name": "基准", "system_prompt": "平常心"})

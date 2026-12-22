@@ -211,6 +211,7 @@ async def test_preempted_decision_never_reaches_the_model(logged_in, monkeypatch
         async def stream(self, *args, **kwargs):
             calls.append(kwargs["profile"])
             yield ModelChunk(delta='{"respond":false,"reason":"已读"}'), StreamOutcome()
+            yield ModelChunk(done=True, finish_reason="stop"), StreamOutcome()
 
     async def available(self):
         return Situation()
