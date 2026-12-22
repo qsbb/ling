@@ -164,6 +164,11 @@ async def _sent():
 
 async def test_day_plan_chooses_by_need_then_reconsiders_in_only_that_private_window(logged_in, monkeypatch):
     router = await _prepare(logged_in, monkeypatch)
+    from ling.domains.relationship.service import RelationshipService
+
+    async with session_scope() as db:
+        legacy = await RelationshipService(db, actor_id=ACTOR).state(logged_in.subject_id)
+        legacy.familiarity = 0.99
     await _plan()
     prompt, = router.plans
     assert estimate_tokens(prompt) <= timeline.OUTLINE_RESERVED_INPUT_TOKENS
@@ -177,6 +182,7 @@ async def test_day_plan_chooses_by_need_then_reconsiders_in_only_that_private_wi
         "精力": 57, "饱腹度": 47, "水分余量": 64, "社交负担": 35,
     }
     assert "current_energy_satiety" not in snapshot
+    assert all("熟悉" not in card for card in snapshot["life"]["people"].values())
     assert sorted(card["用户设定的好感"] for card in snapshot["life"]["people"].values()) == [12, 85]
     first, second = await _rows()
     assert (first.subject_id, first.target_window_id, first.not_before) == ("friend", "b", START)

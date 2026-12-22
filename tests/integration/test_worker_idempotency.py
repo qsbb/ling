@@ -17,7 +17,7 @@ import pytest
 from sqlalchemy import func, select
 
 from ling.infra.db import session_scope
-from ling.infra.models import MemoryEpisode, MemoryRow, RelationshipEvent
+from ling.infra.models import MemoryEpisode, MemoryRow, OutboxEvent, RelationshipEvent
 from ling.worker import handle_memory_extract, handle_relationship_update
 from tests.integration.conftest import TestEnv
 
@@ -90,12 +90,15 @@ async def test_memory_extract_twice_does_not_duplicate_assertions(
 
 
 async def test_relationship_update_twice_creates_one_event(logged_in: TestEnv) -> None:
-    payload = {
-        "subject_id": logged_in.subject_id,
-        "window_id": "win_rel",
-        "turn_id": f"turn_{uuid.uuid4().hex[:10]}",
-        "user_text": "谢谢你，有你真好",
-    }
+    from tests.integration.test_relationship_pipeline import _send
+
+    session_id = (
+        await logged_in.client.post("/v1/sessions", json={"title": "澄清"})
+    ).json()["session_id"]
+    await _send(logged_in.client, session_id, "其实我当时没有难过，我在帮同事。")
+    async with session_scope() as db:
+        job = (await db.scalars(select(OutboxEvent).where(OutboxEvent.topic == "relationship.update"))).one()
+        payload = dict(job.payload)
     await handle_relationship_update(payload)
     await handle_relationship_update(payload)
 

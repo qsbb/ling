@@ -62,7 +62,6 @@ from ling.infra.models import (
     Message,
     NaturalPersonProfile,
     ProactiveOpportunity,
-    RelationshipState,
     ScheduleIntentionRow,
     ScheduleSegmentRow,
     SessionPolicyRow,
@@ -139,13 +138,10 @@ async def _contacts(
     db: AsyncSession, actor: str, day: date, now: datetime, settings: Settings,
     *, subject_id: str | None = None,
 ) -> tuple[dict[str, dict[str, object]], dict[str, Recipient]]:
-    # Rotate the bounded prompt when there are many eligible people. Affinity
-    # is an input to the character's decision, never an admission threshold.
+    # Contact permission and the author's own description are independent of legacy scores.
     query = _eligible(actor, now).add_columns(
-        RelationshipState.familiarity, NaturalPersonProfile.actor_view,
-    ).outerjoin(RelationshipState, and_(
-        RelationshipState.actor_id == actor, RelationshipState.subject_id == Subject.id,
-    )).outerjoin(NaturalPersonProfile, and_(
+        NaturalPersonProfile.actor_view,
+    ).outerjoin(NaturalPersonProfile, and_(
         NaturalPersonProfile.actor_id == actor, NaturalPersonProfile.subject_id == Subject.id,
     )).order_by(
         func.md5(Subject.id + day.isoformat()), Window.last_message_at.desc().nulls_last(), Window.id,
@@ -156,7 +152,7 @@ async def _contacts(
     cards: dict[str, dict[str, object]] = {}
     routes: dict[str, Recipient] = {}
     seen: set[str] = set()
-    for window, person, grant, policy, familiarity, view in await db.execute(query):
+    for window, person, grant, policy, view in await db.execute(query):
         if person.id in seen or not await _owned(db, window):
             continue
         seen.add(person.id)
@@ -168,8 +164,6 @@ async def _contacts(
         if person.trust_level != "stranger":
             if name := normalize_display_name(person.display_name):
                 card["称呼"] = name[:24]
-            if familiarity is not None:
-                card["熟悉"] = round(familiarity, 2)
             if isinstance(view, dict):
                 if type(view.get("affinity")) is int:
                     card["用户设定的好感"] = view["affinity"]
@@ -1044,7 +1038,7 @@ async def _window_input(
         decision_context["releasable_topic"] = {"id": "s1", "text": topic, "kind": topic_kind}
         decision_context["authorized_route"] = {
             "recipient": recipient_context["recipient"],
-            "basis": "对方已允许主动联系的熟悉私聊" if is_public_result else "对方已允许主动联系的指定原私聊",
+            "basis": "对方已允许主动联系的私聊" if is_public_result else "对方已允许主动联系的指定原私聊",
         }
     # Bind the draft to the admitted material, excluding ephemeral display time.
     binding: list[object] = [recipient_context, actor.stamp if actor else None, recipient.stamp if recipient else None]

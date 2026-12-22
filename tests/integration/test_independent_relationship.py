@@ -211,9 +211,8 @@ async def test_relationship_clarification_updates_only_sourced_understanding(
         states = {row.kind: row for row in rows}
         assert states["impression"].origin == "model_inference"
         assert states["clarification"].origin == "user_statement"
-        for _, text, kind in conflicts:
-            event = states[kind]
-            reference = event.source_event_ids[0]
-            assert reference.startswith("message:")
-            source = await session.get(Message, reference.removeprefix("message:"))
-            assert source is not None and source.text == text
+        assert not {kind for _, _, kind in conflicts}.intersection(states)
+        original = states["clarification"].source_event_ids[0]
+        assert original.startswith("message:")
+        source = await session.get(Message, original.removeprefix("message:"))
+        assert source is not None and source.text == reply_text

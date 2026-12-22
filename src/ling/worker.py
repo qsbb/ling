@@ -1048,23 +1048,8 @@ async def handle_memory_extract(payload: dict) -> None:
 
 @handler("relationship.update")
 async def handle_relationship_update(payload: dict) -> None:
-    """根据一轮对话更新关系与情绪（设计文档 §6.3）。
-
-    设计要点：
-    - 关系由**有归因的互动事件**驱动；讽刺/转述/身份不明不直接改投影
-    - 情绪是短时衰减状态，只影响措辞，不放宽权限
-    - 这里用确定性规则判类型，不调用模型（避免每轮加延迟与费用）
-
-    判断依据（保守，宁愿少记也不误判）：
-    - 用户表达感谢/关心 → warmth
-    - 用户明确设边界（"别…"/"不要…"）→ boundary
-    - 用户分享了个人信息（我叫/我喜欢/我住）→ disclosure
-    - 用户表现出不满/指责 → conflict
-    """
-    import re
-
+    """保留有原件的澄清。共同经历与主观感受由回顾任务处理。"""
     from ling.contracts.v1 import Origin
-    from ling.domains.affect.service import AffectService
     from ling.domains.relationship.continuity import interaction_kind
     from ling.domains.relationship.service import RelationshipService
     from ling.kernel.relationship_review import poll_source
@@ -1075,38 +1060,12 @@ async def handle_relationship_update(payload: dict) -> None:
     if not (subject_id and turn_id) or not user_text.strip():
         return
 
-    def _classify(text: str) -> str | None:
-        """判定互动类型。
-
-        顺序很重要：**冲突信号优先于边界信号**。
-        "你错了，别这样" 同时含"别"和"你错了"，若先判 boundary，
-        就丢掉了"信任下降"这个更重要的信号（实测暴露）。
-        """
-        from ling.domains.personal_facts import reported_speech
-
-        if reported_speech(text):
-            return None
-        # 只从明确指向角色的陈述推断冲突。工作烦恼和礼貌用语不扣信任。
-        if re.search(
-            r"(?:^|[，,。！!\n])\s*(?:你错了|你让我(?:很|太)?(?:失望|生气|不高兴)"
-            r"|我(?:真的|很)?(?:讨厌你|受够你了|生你的气|对你(?:很|太)?失望))"
-            r"(?=$|[，,。！!\n])", text,
-        ):
-            return "conflict"
-        if re.search(r"(谢谢|辛苦|感谢|有你真好|抱抱)", text):
-            return "warmth"
-        if re.search(r"^(?:请|以后|麻烦)?(?:不要|别(?!人|的)|不准|我不喜欢这样)", text.strip()):
-            return "boundary"
-        if re.match(r"我(?:叫|喜欢|住在|在做)", text.strip()) and not re.search(r"[?？]", text):
-            return "disclosure"
-        return None
-
     async with session_scope() as session:
         from sqlalchemy import select
 
         from ling.domains.memory.purge import claim_still_valid
         from ling.infra.memory_privacy import active_message
-        from ling.infra.models import Message, Subject, Window
+        from ling.infra.models import Message, Subject
 
         await session.execute(select(Subject.id).where(Subject.id == subject_id).with_for_update())
         if not await claim_still_valid(session) or await session.scalar(
@@ -1137,62 +1096,15 @@ async def handle_relationship_update(payload: dict) -> None:
                 sources = sources.where(Message.window_id == window_id)
             source = await session.scalar(sources.order_by(Message.sequence.desc()).limit(1))
             if source is None:
-                # Old group jobs contain a synthetic multi-speaker prompt. Only
-                # legacy offline events without a stored turn can use their text.
-                if await session.get(Turn, turn_id) is not None:
-                    return
-                window = await session.get(Window, window_id) if window_id else None
-                if window is not None and is_group_visibility(window.visibility):
-                    return
-        if source is not None:
-            user_text = source.text
-        kind = (interaction_kind(user_text) if source is not None else None) or _classify(user_text)
+                return
+        kind = interaction_kind(source.text)
         if kind is not None:
-            actor_id = get_settings().actor_id
-            await RelationshipService(session, actor_id=actor_id).record_event(
-                subject_id=subject_id,
-                kind=kind,
-                origin=Origin.user_statement,
-                source_event_ids=[f"message:{source.id}", f"turn:{turn_id}"] if source is not None else [f"turn:{turn_id}"],
-                note=user_text[:200],
-                turn_id=turn_id,
-                occurred_at=source.created_at if source is not None else None,
+            await RelationshipService(session, actor_id=get_settings().actor_id).record_event(
+                subject_id=subject_id, kind=kind, origin=Origin.user_statement,
+                source_event_ids=[f"message:{source.id}", f"turn:{turn_id}"],
+                note=source.text[:200], turn_id=turn_id, occurred_at=source.created_at,
+                apply_to_projection=False,
             )
-            # 情绪跟随互动类型微调（幅度小、可衰减）
-            # 窗口局部情绪：带具体原因，绝不跨窗口（ADR-0004 修正）。
-            # 另给一条强度很低的全局趋势，让"一个人有连续心情"成立，
-            # 但不携带原因与对象。
-            affect = AffectService(session, actor_id=actor_id)
-
-            async def _bump(
-                emotion: str, strong: float, global_delta: float, cause: str
-            ) -> None:
-                # 有窗口上下文：窗口局部（带原因、不跨窗口）+ 极弱全局趋势
-                # 没有窗口上下文（例如离线补处理）：只动全局，避免伪造归属
-                if window_id:
-                    await affect.nudge(
-                        emotion,
-                        strong,
-                        cause=cause,
-                        scope="window",
-                        window_id=window_id,
-                        turn_id=turn_id,
-                    )
-                await affect.nudge(emotion, global_delta, scope="global", turn_id=turn_id)
-
-            # 情绪也传 turn_id：nudge 内部按 turn 幂等，
-            # 同一轮重复处理不会叠加强度（此前实现的缺陷）。
-            if kind == "warmth":
-                await _bump("warm", 0.25, 0.08, "用户表达了善意")
-            elif kind == "conflict":
-                await _bump("uneasy", 0.3, 0.06, "这轮对话有点冲突")
-            elif kind == "disclosure":
-                await _bump("content", 0.15, 0.05, "用户愿意分享")
-            # boundary：设边界不改熟悉度/信任，也不额外造情绪。
-            # 边界本身已由 RelationshipService.record_event 记录为关系事实。
-        else:
-            # 没有明确信号也要衰减：推进时间边界（设计文档 §6.3 不空转调用模型）
-            await AffectService(session).current()
     logger.info("relationship.update 完成 turn=%s kind=%s", turn_id, kind)
 
 

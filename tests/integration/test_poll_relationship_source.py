@@ -19,16 +19,16 @@ pytestmark = pytest.mark.w0_web
     ("first", "last", "who", "change", "expect"),
     [
         ("今天周日", "明天见", "b", "", False),
-        ("谢谢", "明天见", "b", "", False),
-        ("明天见", "谢谢", "b", "", True),
-        ("明天见", "谢谢", "a", "", True),
-        ("谢谢", "谢谢", "b", "recall", False),
-        ("谢谢", "谢谢", "b", "other", False),
-        ("谢谢", "谢谢", "b", "legacy", False),
-        ("谢谢", "谢谢", "b", "hide", False),
-        ("谢谢", "谢谢", "b", "other_window", False),
-        ("谢谢", "谢谢", "b", "recovery", False),
-        ("谢谢", "谢谢", "b", "other_message", False),
+        ("其实我不是难过，只是累了", "明天见", "b", "", False),
+        ("明天见", "其实我不是难过，只是累了", "b", "", True),
+        ("明天见", "其实我不是难过，只是累了", "a", "", True),
+        ("其实我不是难过，只是累了", "其实我不是难过，只是累了", "b", "recall", False),
+        ("其实我不是难过，只是累了", "其实我不是难过，只是累了", "b", "other", False),
+        ("其实我不是难过，只是累了", "其实我不是难过，只是累了", "b", "legacy", False),
+        ("其实我不是难过，只是累了", "其实我不是难过，只是累了", "b", "hide", False),
+        ("其实我不是难过，只是累了", "其实我不是难过，只是累了", "b", "other_window", False),
+        ("其实我不是难过，只是累了", "其实我不是难过，只是累了", "b", "recovery", False),
+        ("其实我不是难过，只是累了", "其实我不是难过，只是累了", "b", "other_message", False),
     ],
 )
 async def test_poll_only_attributes_live_target(
@@ -66,14 +66,14 @@ async def test_poll_only_attributes_live_target(
             payload["poll_target_message_id"] = ids[0]
         elif change == "legacy":
             payload.pop("poll_target_message_id", None)
-            payload["user_text"] = "甲：谢谢\n乙：谢谢"
+            payload["user_text"] = "甲：其实我不是难过，只是累了\n乙：其实我不是难过，只是累了"
         item.payload = payload
     await worker.drain_outbox(only_topic="relationship.update", limit=10)
     async with session_scope() as db:
         events = list(await db.scalars(select(RelationshipEvent).where(
             RelationshipEvent.turn_id == payload["turn_id"],
         )))
-    assert [(e.subject_id, e.kind, e.note) for e in events] == ([(who, "warmth", last)] if expect else [])
+    assert [(e.subject_id, e.kind, e.note) for e in events] == ([(who, "clarification", last)] if expect else [])
     if expect:
         assert f"message:{ids[1]}" in events[0].source_event_ids
         assert f"message:{ids[0]}" not in events[0].source_event_ids

@@ -14,9 +14,6 @@ from ling.infra.models import Message, RelationshipEvent, RelationshipState, Win
 
 _IMPRESSION = re.compile(r"我(?:刚才)?(?:以为|还以为|感觉|觉得)你(?:可能|有点|好像|是)?(?:难过|失落|不高兴|生气|很累|在忙)")
 _CLARIFICATION = re.compile(r"^(?:其实)?我(?:刚才|当时)?(?:不是|没有|没在?).{1,16}[，,。\s]*(?:只是|是因为|我在)")
-_APOLOGY = re.compile(r"^(?:刚才|上次|真的|是我.{0,8}[，, ])?对不起|^我(?:向你)?道歉")
-_FULFILLMENT = re.compile(r"^(?:我|你)(?:已经)?(?:按约定|照说好的).{1,55}(?:了|完成)")
-_BREACH = re.compile(r"^你(?:又|还是).{1,35}(?:答应|说好|越界|说过|不遵守)")
 _PRESSURE = re.compile(
     r"(?:^|[，,。！!？?；;\n])\s*(?:请|麻烦)?(?:你们?)?(?:给我)?"
     r"(?:(?:赶紧|快点)(?!好起来|康复|恢复健康)|怎么还不|现在就去|还没做完吗)"
@@ -24,14 +21,10 @@ _PRESSURE = re.compile(
 
 
 def interaction_kind(text: str) -> str | None:
-    plain = text.strip()
-    for pattern, kind in (
-        (_CLARIFICATION, "clarification"), (_APOLOGY, "apology"),
-        (_FULFILLMENT, "fulfillment"), (_BREACH, "breach"),
-    ):
-        if pattern.search(plain):
-            return kind
-    return None
+    # 只标记用户自己的说明，不由一句话判定履约、违约或信任变化。
+    from ling.domains.personal_facts import reported_speech
+
+    return "clarification" if _CLARIFICATION.search(text.strip()) and not reported_speech(text) else None
 
 
 async def note_impression(
