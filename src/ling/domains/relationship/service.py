@@ -18,20 +18,11 @@ from ling.contracts.v1 import Origin
 from ling.infra.models import RelationshipEvent, RelationshipState, utcnow
 from ling.infra.security import new_id
 
-# 事件类型 → (熟悉度增量, 信任增量)。权重只是初值，可被评估调整。
-EVENT_EFFECTS: dict[str, tuple[float, float]] = {
-    "warmth": (0.02, 0.01),
-    "shared_experience": (0.03, 0.02),
-    "conflict": (0.0, -0.04),
-    "repair": (0.01, 0.03),
-    "boundary": (0.0, 0.0),
-    "disclosure": (0.02, 0.03),
-    "impression": (0.0, 0.0),
-    "clarification": (0.0, 0.0),
-    "apology": (0.0, 0.01),
-    "fulfillment": (0.01, 0.03),
-    "breach": (0.0, -0.06),
-}
+# 历史事件名保留用于回查。事件仍能更新时间，不能再改变历史分数。
+EVENT_EFFECTS = frozenset({
+    "warmth", "shared_experience", "conflict", "repair", "boundary", "disclosure",
+    "impression", "clarification", "apology", "fulfillment", "breach",
+})
 
 AMBIGUOUS_ORIGINS = {Origin.model_inference}
 
@@ -122,7 +113,7 @@ class RelationshipService:
         ``origin=model_inference`` 或缺少证据的事件**不改变投影**：
         模型推测不能改写关系。这是确定性规则，不由模型决定。
         """
-        if kind in {"subjective_view", "group_view"}:
+        if kind in {"subjective_view", "group_view", "personal_habit", "group_habit"}:
             if origin != Origin.model_inference or apply_to_projection or not turn_id:
                 raise ValueError("主观关系回顾必须关联原轮次，不得改动关系分数")
         elif kind not in EVENT_EFFECTS:
@@ -157,14 +148,7 @@ class RelationshipService:
         )
         self._session.add(row)
         if apply_to_projection and trusted:
-            # 加行锁：并发 worker 处理同一人的不同轮次时，
-            # "读旧值 → 加增量 → 写回" 会丢失更新。
             state = await self.state(subject_id, for_update=True)
-            d_fam, d_trust = EVENT_EFFECTS[kind]
-            state.familiarity = round(
-                min(1.0, max(0.0, float(state.familiarity) + d_fam * weight)), 4
-            )
-            state.trust = round(min(1.0, max(-1.0, float(state.trust) + d_trust * weight)), 4)
             state.last_interaction_at = utcnow()
         await self._session.flush()
         return row
@@ -210,9 +194,5 @@ class RelationshipService:
         )
 
     def external_hint(self, view: RelationshipView) -> str:
-        """群聊里只允许外显的粗粒度姿态，不暴露数值。"""
-        if view.familiarity >= 0.6:
-            return "对这个人比较熟悉"
-        if view.familiarity >= 0.2:
-            return "认识这个人"
-        return "还不太熟"
+        """兼容旧客户端，不根据历史分数推断关系。"""
+        return "有互动记录" if view.last_interaction_at else "暂无互动记录"

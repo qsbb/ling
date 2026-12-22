@@ -39,22 +39,36 @@ async def _load(
     group = window.visibility == "group_scope"
     sources: frozenset[str] = frozenset()
     if group:
-        history = await verified_history(
+        access = await verified_history(
             session, window=window, window_ref=window.platform_reference,
             connector=_window_connector(request, window), policy=policy,
         )
-        sources = history.source_ids if history else frozenset()
+        sources = access.source_ids if access else frozenset()
     latest = await review.current(
         session, window=window, subject_id=subject, policy=policy, group=group,
         group_sources=sources, local=True, persona_id=selected.resolved.persona_id.value or "",
     )
-    if not latest or not latest.note:
+    if not latest:
+        return []
+    learned = await review.habits(
+        session, window=window, subject_id=subject, view=latest, policy=policy, group_sources=sources, local=True, limit=None,
+    )
+    if not latest.note and not learned:
+        return []
+    current_ids = {h.event_id for h in learned}
+    if latest.note:
+        current_ids.add(latest.event_id)
+    heads = list(await session.scalars(select(RelationshipEvent).where(
+        RelationshipEvent.id.in_(current_ids),
+    ).order_by(RelationshipEvent.occurred_at.desc(), RelationshipEvent.id.desc())))
+    if not heads:
         return []
     if not details:
-        return [{"revision": latest.event_id}]
-    entries = list(await session.scalars(review.events(window, subject, group=group).limit(20)))
-    if not entries or entries[0].id != latest.event_id:
+        return [{"revision": heads[0].id}]
+    history = list(await session.scalars(review.events(window, subject, group=group).limit(20))) if latest.note else []
+    if history and history[0].id != latest.event_id:
         return []
+    entries = [*heads, *history[1:]]
     versions = []
     for row in entries:
         refs = tuple(row.source_event_ids)
@@ -67,7 +81,7 @@ async def _load(
             policy=policy, group_sources=sources, local=True,
         )
         if not messages:
-            if row.id == latest.event_id:
+            if row.id in current_ids:
                 return []
             continue
         versions.append({
@@ -82,6 +96,15 @@ async def _load(
                                    and msg.sender_subject_id in (None, subject)),
             } for msg in messages],
         })
+    if len(heads) > 1:
+        # Present all active, separately sourced habits as current. A later
+        # habit cannot reclassify another live one as obsolete history.
+        active = versions[:len(heads)]
+        merged = dict(active[0])
+        merged["nodes"] = [node for v in active for node in v["nodes"]]
+        merged["evidence"] = list({e["message_id"]: e for v in active for e in v["evidence"]}.values())
+        merged["change"] = "；".join(v["change"] for v in active if v.get("change"))
+        return [merged, *versions[len(heads):]]
     return versions
 
 
@@ -97,8 +120,8 @@ async def scopes(
         or_(Turn.window_id == Window.id,
             RelationshipEvent.source_event_ids[3].as_string() == "window:" + Window.id),
         or_(
-            (RelationshipEvent.kind == "subjective_view") & (RelationshipEvent.subject_id == subject),
-            (RelationshipEvent.kind == "group_view") & (RelationshipEvent.subject_id == Window.id),
+            (RelationshipEvent.kind.in_(("subjective_view", "personal_habit"))) & (RelationshipEvent.subject_id == subject),
+            (RelationshipEvent.kind.in_(("group_view", "group_habit"))) & (RelationshipEvent.subject_id == Window.id),
         ),
     ).exists()
     results = []

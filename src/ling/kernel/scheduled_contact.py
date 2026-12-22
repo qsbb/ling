@@ -1042,6 +1042,8 @@ async def _window_input(
         }
     # Bind the draft to the admitted material, excluding ephemeral display time.
     binding: list[object] = [recipient_context, actor.stamp if actor else None, recipient.stamp if recipient else None]
+    if "relationship" in decision_context:
+        binding.append(decision_context["relationship"])
     if life:
         binding += [topic_ref, inbound_version, purpose_revision, row.not_before.isoformat(), row.expires_at.isoformat()]
     context_hash = hashlib.sha256(json.dumps(binding, sort_keys=True, ensure_ascii=False).encode()).hexdigest()

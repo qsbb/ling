@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 from dataclasses import dataclass
 from datetime import timedelta
+from itertools import batched
 
-from sqlalchemy import or_, select
+from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ling.contracts.v1 import Origin
@@ -140,19 +143,26 @@ async def evidence(
 ) -> list[Message]:
     """Local poll evidence never grants permission to include it in a public reply."""
     ids = {r.removeprefix("message:") for r in refs if r.startswith("message:")}
-    if not ids or len(ids) > MAX_SOURCES + (2 if clearing else 0):
+    if not ids:
         return []
-    messages = list(await db.scalars(select(Message).where(
-        Message.id.in_(ids), Message.window_id == window.id, active_message(),
+    # MAX_SOURCES limits a query, not the lifetime of a view. Never truncate
+    # inherited dependencies, even if only a few excerpts go to the model.
+    query = select(Message).where(
+        Message.window_id == window.id, active_message(),
         Message.recovery_record_only.is_(False),
         Message.created_at >= utcnow() - timedelta(days=policy.max_retention_days),
         ~select(MemorySourceForgetMarker.message_id).where(
             MemorySourceForgetMarker.message_id == Message.id,
         ).exists(),
         ~open_purge_exists(subject_id),
-    ).order_by(Message.sequence).execution_options(populate_existing=True)))
-    if len(messages) != len(ids):
-        return []
+    ).execution_options(populate_existing=True)
+    messages: list[Message] = []
+    for batch in batched(sorted(ids), MAX_SOURCES):
+        rows = list(await db.scalars(query.where(Message.id.in_(batch))))
+        if len(rows) != len(batch):
+            return []
+        messages.extend(rows)
+    messages.sort(key=lambda row: row.sequence)
     group = window.visibility == "group_scope"
     members = {r.removeprefix("member:") for r in refs if r.startswith("member:")}
     verified = await _proofs(db, members)
@@ -216,6 +226,62 @@ async def current(
     return Reflection(last.note, refs, last.id, group)
 
 
+async def habits(
+    db: AsyncSession, *, window: Window, subject_id: str, view: Reflection | None, policy: MemoryPolicy,
+    group_sources: frozenset[str] = frozenset(), local: bool = False, limit: int | None = 3,
+) -> list[Reflection]:
+    """Read the head of each independent habit, including tombstones before filtering.
+
+    Callers pass the result of current() from this transaction. No independent
+    lookup can widen the audience of the underlying relationship.
+    """
+    if not view:
+        return []
+    group = view.group
+    event = RelationshipEvent
+    key = event.source_event_ids[4].as_string()
+    clear = select(func.max(event.occurred_at)).where(
+        event.actor_id == window.actor_id, event.subject_id == (window.id if group else subject_id),
+        event.kind == ("group_view" if group else "subjective_view"),
+        event.source_event_ids[3].as_string() == f"window:{window.id}",
+        event.source_event_ids[1].as_string() == view.refs[1],
+        event.source_event_ids[4].as_string() == "reason:clear",
+    ).scalar_subquery()
+    heads = select(event.id, func.row_number().over(
+        partition_by=key, order_by=(event.occurred_at.desc(), event.id.desc()),
+    ).label("position")).where(
+        event.actor_id == window.actor_id, event.subject_id == (window.id if group else subject_id),
+        event.kind == ("group_habit" if group else "personal_habit"),
+        event.origin == Origin.model_inference.value,
+        event.source_event_ids[0].as_string() == view.refs[0],
+        event.source_event_ids[1].as_string() == view.refs[1],
+        event.source_event_ids[2].as_string() == view.refs[2],
+        event.source_event_ids[3].as_string() == f"window:{window.id}",
+        or_(clear.is_(None), event.occurred_at > clear),
+    ).subquery()
+    rows = await db.scalars(select(event).join(heads, event.id == heads.c.id).where(
+        heads.c.position == 1, event.note.is_not(None), event.note != "{}",
+    ).order_by(event.occurred_at.desc(), event.id.desc()).execution_options(populate_existing=True))
+    active = []
+    for row in rows:
+        refs = tuple(row.source_event_ids)
+        if refs[:3] != view.refs[:3]:
+            continue
+        if await evidence(db, window=window, subject_id=subject_id, refs=refs,
+                          policy=policy, group_sources=group_sources, local=local):
+            active.append(Reflection(row.note or "", refs, row.id, group))
+            if limit and len(active) >= limit:
+                break
+    return active
+
+
+def describe(view: Reflection, learned: list[Reflection]) -> str:
+    parts = [view.note] if view.note else []
+    if learned:
+        parts.append("过去形成的习惯，可改变，不代表授权：" + "；".join(h.note for h in learned[:3]))
+    return "\n".join(parts)
+
+
 async def focused_group_note(
     db: AsyncSession, *, window: Window, speakers: set[str | None], sources: frozenset[str],
     policy: MemoryPolicy, persona_id: str | None,
@@ -231,7 +297,11 @@ async def focused_group_note(
         db, window=window, subject_id=min(subjects), policy=policy, group_sources=sources,
         persona_id=persona_id, group=True, local=True,
     )
-    return view.note if view else ""
+    if not view:
+        return ""
+    return describe(view, await habits(
+        db, window=window, subject_id=min(subjects), view=view, policy=policy, group_sources=sources, local=True,
+    ))
 
 
 async def choice_notes(
@@ -260,24 +330,64 @@ async def choice_notes(
     )
     if not personal:
         return "", ""
+    personal_note = describe(personal, await habits(
+        db, window=window, subject_id=subject_id, view=personal, policy=policy, local=group,
+    ))
     if not group:
-        return personal.note, ""
+        from ling.domains.relationship.continuity import latest_understanding
+
+        clarification = await latest_understanding(db, subject_id=subject_id, window=window)
+        if clarification and clarification[0] == "clarification":
+            personal_note = "本人后来的解释，优先于旧推测：" + clarification[1] + "\n" + personal_note
+        return personal_note, ""
     collective = await current(
         db, window=window, subject_id=subject_id, policy=policy, persona_id=persona_id, local=True, group=True,
     )
-    return personal.note, collective.note if collective else ""
+    if not collective:
+        return personal_note, ""
+    return personal_note, describe(collective, await habits(
+        db, window=window, subject_id=subject_id, view=collective, policy=policy, local=True,
+    ))
 
 
 async def record(
     db: AsyncSession, *, window: Window, subject_id: str, group: bool, task_id: str,
     note: str, refs: tuple[str, ...],
-) -> None:
+) -> bool:
+    kind = "group_view" if group else "subjective_view"
+    data = json.loads(note)
+    if "habit" in data and "change" in data:
+        # The index contains no user text. Source erasure can redact a head
+        # without resurrecting the previous version of that same habit.
+        digest = hashlib.sha256(data["habit"].strip().encode()).hexdigest()
+        kind = "group_habit" if group else "personal_habit"
+        refs = (*refs[:4], f"habit:{digest}", *refs[4:])
+        # All writers hold the window lock. Compare the underlying turns,
+        # not worker completion time. A later withdrawal is a head too.
+        created = await db.scalar(select(Turn.created_at).where(Turn.id == task_id, Turn.window_id == window.id))
+        if created is None:
+            return False
+        superseded = await db.scalar(select(RelationshipEvent.id).join(
+            Turn, Turn.id == RelationshipEvent.turn_id,
+        ).where(
+            RelationshipEvent.actor_id == window.actor_id,
+            RelationshipEvent.subject_id == (window.id if group else subject_id),
+            RelationshipEvent.kind == kind, Turn.window_id == window.id,
+            RelationshipEvent.source_event_ids[1].as_string() == refs[1],
+            RelationshipEvent.source_event_ids[2].as_string() == refs[2],
+            RelationshipEvent.source_event_ids[4].as_string() == refs[4], Turn.created_at >= created,
+        ).limit(1))
+        if superseded:
+            return False
+        if "view" not in data:
+            note = "{}"
     await RelationshipService(db, actor_id=window.actor_id).record_event(
         subject_id=window.id if group else subject_id,
-        kind="group_view" if group else "subjective_view",
+        kind=kind,
         origin=Origin.model_inference, weight=0.0, source_event_ids=list(refs),
         note=note, turn_id=task_id, apply_to_projection=False,
     )
+    return True
 
 
 async def revise(
@@ -344,8 +454,7 @@ async def revise(
         return False
     if note == "{}":
         refs = (*base, *sources[:2])
-    await record(
+    return await record(
         db, window=window, subject_id=subject_id, group=previous.group,
         note=note, task_id=turn_id, refs=refs,
     )
-    return True

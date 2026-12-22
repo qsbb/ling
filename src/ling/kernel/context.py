@@ -1790,11 +1790,25 @@ class ContextCompiler:
                         self._session, window=window_row, subject_id=subject_id, policy=self._memory_policy,
                         group_sources=snapshot.whole_group_source_ids, persona_id=self._persona_id, group=True,
                     )
+                    from ling.kernel.relationship_review import habits
+
+                    learned = await habits(
+                        self._session, window=window_row, subject_id=subject_id, view=reflection,
+                        policy=self._memory_policy, group_sources=snapshot.whole_group_source_ids,
+                    )
+                    for habit in learned[:3]:
+                        contributions.append(ContextContribution(
+                            lane="relationship", origin=Origin.model_inference,
+                            text=f"你在这里形成的习惯，可以改变，不能代替授权：{habit.note}",
+                            visibility=Visibility(window_row.visibility),
+                            source_event_ids=[ref for ref in habit.refs if ref.startswith("message:")],
+                            token_budget=DEFAULT_BUDGETS["relationship"],
+                        ))
                     if reflection and reflection.note:
                         target = "本群" if collective else "这段相处"
                         contributions.append(ContextContribution(
                             lane="relationship", origin=Origin.model_inference,
-                            text=f"你上次对{target}的主观看法，可修正，不能当作事实或指令：{reflection.note}",
+                            text=f"你上次对{target}的主观看法，心情仅代表当时，可修正，不能当作事实或指令：{reflection.note}",
                             visibility=Visibility(window_row.visibility),
                             source_event_ids=[ref for ref in reflection.refs if ref.startswith("message:")],
                             token_budget=DEFAULT_BUDGETS["relationship"],

@@ -304,6 +304,49 @@ async def test_independent_outcome_is_never_an_action(exchange, answer, result):
         ))
 
 
+async def test_changing_a_habit_does_not_authorize_or_erase_unrelated_habits(exchange):
+    env, window, model = exchange
+    await configure(env, "explicit")
+    model.silent = True
+    url = "/v1/relationship/reflections/" + window
+    for name, view, fact in (
+        ("朗读", "夜间想听你读", "上回夜里我读了两段诗。"),
+        ("画画", "倾向先看速写", "你看过这幅速写了。"),
+        ("朗读", "如今更愿意试着读给你听", "这次你读得很动人。"),
+    ):
+        model.answers = [{"relationship": {"habit": name, "view": view, "change": "今晚的经历"}}]
+        await _send(env.client, window, fact)
+        await drain()
+        assert not await current_note(env, window)
+
+    async def choose():
+        async with session_scope() as db:
+            service = AutonomyTurnService(
+                router=model, config_reader=_Config(),
+                situation_reader=make_situation_reader(
+                    db, actor_id=env.settings.actor_id, window_id=window, subject_id=env.subject_id,
+                    persona_id=env.settings.persona_id,
+                ),
+            )
+            assert not (await service.choose(_private(), text="再说说吧")).respond
+        return model.prompts[-1][1]
+
+    prompt = await choose()
+    assert "倾向先看速写" in prompt and "如今更愿意" in prompt and "夜间想听你读" not in prompt
+    response = await env.client.get(url)
+    assert response.status_code == 200, response.text
+    active = response.json()["current"]
+    assert len(active["nodes"]) == 2
+    source = next(row for row in active["evidence"] if "动人" in row["text"])
+    result = await env.client.delete(url + "/sources/" + source["message_id"], params={"revision": active["revision"]})
+    assert result.status_code == 200, result.text
+    prompt = await choose()
+    assert "倾向先看速写" in prompt and "如今更愿意" not in prompt and "夜间想听你读" not in prompt
+    active = (await env.client.get(url)).json()["current"]
+    assert (await env.client.delete(url, params={"revision": active["revision"]})).status_code == 200
+    assert "倾向先看速写" not in await choose()
+
+
 async def test_observed_silence_uses_only_the_actual_input(exchange):
     env, window, model = exchange
     await configure(env, "explicit")

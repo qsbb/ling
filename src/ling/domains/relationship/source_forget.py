@@ -21,7 +21,7 @@ async def redact_notes(
         or_(
             and_(RelationshipEvent.subject_id == subject_id, RelationshipEvent.turn_id == turn_id),
             and_(
-                RelationshipEvent.kind.in_(("subjective_view", "group_view")),
+                RelationshipEvent.kind.in_(("subjective_view", "group_view", "personal_habit", "group_habit")),
                 cast(RelationshipEvent.source_event_ids, JSONB).has_any(array(refs)),
             ),
         ),

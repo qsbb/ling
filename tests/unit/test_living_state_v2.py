@@ -205,6 +205,20 @@ async def test_post_turn_metabolism_self_assessment_teasing_and_group_isolation(
     assert state3.mood_label == "被逗笑"
     assert float(state3.subject_moods["sub_priv"]["valence"]) > float(priv_before_group["valence"])
 
+    from dataclasses import replace
+
+    store = LivingStateStore(tmp_path / LIVING_STATE_FILENAME)
+    store.save(replace(state3, mood_source="owner", mood_label="今晚想听雨声"))
+    await run_post_turn_metabolism(
+        session=None, data_dir=tmp_path, actor_id="actor_ling", subject_id="sub_priv",
+        user_text="再讲一个", reply_text="好", is_group=False, purge_open=False,
+        now=t0 + timedelta(minutes=12), local_hour=14,
+        self_assessment=SelfMoodAssessment(valence_delta=0.1, arousal_delta=0.1,
+                                           mood_label="放松", affect_global=True),
+    )
+    saved = store.get("actor_ling")
+    assert (saved.mood_source, saved.mood_label) == ("owner", "今晚想听雨声")
+
     # relationship_repair 已写入 StrataStore，且 purge_open=True 时不会写入
     strata = StrataStore(tmp_path / STRATA_FILENAME)
     assert strata.get_temperature("sub_priv").repair_score == pytest.approx(1.5)

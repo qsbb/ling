@@ -335,10 +335,56 @@ async def test_review_bound_and_explicit_clear_do_not_resurrect_a_stale_edit(
         monkeypatch.setattr(reflection, "MAX_SOURCES", 2)
         first = await edit(1, original, '{"审稿":"愿意"}')
         assert first and "愿意" in first.note
-        assert await edit(2, first, '{"审稿":"不愿意"}') == first
-        cleared = await edit(3, first, "{}")
+        second = await edit(2, first, '{"审稿":"不愿意"}')
+        assert second and "不愿意" in second.note and second.event_id != first.event_id
+        assert "message:in-1" in second.refs and "message:out-2" in second.refs
+        cleared = await edit(3, second, "{}")
         assert cleared and not cleared.note and cleared.event_id != first.event_id
         assert await edit(4, original, '{"过期":"迟到"}') == cleared
+
+
+async def test_older_habit_cannot_overwrite_a_later_withdrawal(logged_in: TestEnv):
+    from ling.kernel import relationship_review as review
+
+    wid = (await logged_in.client.post("/v1/sessions", json={"title": "修订"})).json()["session_id"]
+    async with session_scope() as db:
+        opts = dict(window=await db.get_one(Window, wid), subject_id=logged_in.subject_id, policy=MemoryPolicy())
+        previous = await current(db, **opts)
+        early = await _seed_exchange(db, wid, logged_in.subject_id, 1)
+        later = await _seed_exchange(db, wid, logged_in.subject_id, 2)
+        assert await review.revise(
+            db, source=later[0], reply=later[1], previous=previous,
+            note='{"habit":"朗读","change":"想先放下"}', **opts,
+        )
+        assert not await review.revise(
+            db, source=early[0], reply=early[1], previous=previous,
+            note='{"habit":"朗读","view":"想尝试","change":"喜欢这本书"}', **opts,
+        )
+        assert not await review.habits(db, view=previous, **opts)
+
+
+async def test_long_view_checks_every_batch_without_expanding_the_prompt(logged_in: TestEnv):
+    from ling.kernel import relationship_review as review
+
+    wid = (await logged_in.client.post("/v1/sessions", json={"title": "长期"})).json()["session_id"]
+    async with session_scope() as db:
+        opts = dict(window=await db.get_one(Window, wid), subject_id=logged_in.subject_id, policy=MemoryPolicy())
+        previous = await current(db, **opts)
+        for index in range(1, review.MAX_SOURCES // 2 + 3):
+            source, reply = await _seed_exchange(db, wid, logged_in.subject_id, index)
+            assert await review.revise(
+                db, source=source, reply=reply, previous=previous, note=json.dumps({"view": str(index)}), **opts
+            )
+            previous = await current(db, **opts)
+        assert len([ref for ref in previous.refs if ref.startswith("message:")]) > review.MAX_SOURCES
+        for key in ("in-1", "out-16", reply.id):
+            msg = await db.get_one(Message, key)
+            msg.recalled_at = utcnow()
+            await db.flush()
+            assert not (await current(db, **opts)).note
+            msg.recalled_at = None
+            await db.flush()
+            assert (await current(db, **opts)).note == previous.note
 
 
 async def test_forget_removes_dependent_revisions_and_behavior_respects_active_persona(

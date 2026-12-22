@@ -136,6 +136,9 @@ class Material:
             "只返回一个 JSON 对象，不输出推理过程，不发消息，不使用工具。"
             '不变用 {"outcome":"keep"}，不想记用 {"outcome":"pass"}。'
             '留疑问用 {"outcome":"question","text":"..."}。'
+            '只改变一项长期习惯用 {"relationship":{"habit":"简短名称","view":"我的习惯和例外","change":"经历和缘由"}}。'
+            "同名替换，放下时省略 view。一次选择不等于习惯，习惯不能代表授权。"
+            '当时的心情可用 {"relationship":{"view":"我的看法","feeling":"我当时的心情"}}。'
             '修订对这位发言人的完整看法用 {"reflection":"一句自己的话"}，可保留矛盾和不确定。'
         )
         observation: dict = {
@@ -170,7 +173,7 @@ def conclusion(answer: dict, material: Material) -> tuple[str, review.Revision |
         before = json.loads(material.personal.note or "{}")
         if not isinstance(before, dict):
             raise ReflectionFailure("invalid")
-        if before and set(before) - {"view", "aspects", "uncertainty", "change"}:
+        if before and set(before) - {"view", "aspects", "uncertainty", "change", "feeling"}:
             before = {"aspects": [{"name": key, "view": value} for key, value in before.items()]}
         if not before:
             before = {"view": text}
@@ -450,10 +453,12 @@ async def run(
             if not applied:
                 task.result_ref = "stale"
         else:
-            await review.record(
+            applied = await review.record(
                 db, window=live.window, subject_id=subject, group=edit.group, task_id=payload["turn_id"],
                 note=edit.note, refs=(*live.references, "reason:observed_silence"),
             )
+            if not applied:
+                task.result_ref = "stale"
 
 
 async def _group_observation(

@@ -135,7 +135,8 @@ async def test_failed_section_does_not_poison_the_rest(logged_in, monkeypatch) -
     sections = response.json()["sections"]
     assert sections["memories"]["status"] == "unavailable"
     assert sections["relationship"]["status"] == "ok"
-    assert sections["relationship"]["data"]["familiarity"] > 0
+    assert sections["relationship"]["data"]["last_interaction_at"]
+    assert sections["relationship"]["data"]["familiarity"] == 0
     assert sections["connectivity"]["status"] == "ok"
 
 

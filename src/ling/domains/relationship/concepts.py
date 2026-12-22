@@ -11,6 +11,9 @@ REFLECTION_FORMAT = (
     '{"relationship":"一句自己的感受"}，也可以用 '
     '{"relationship":{"view":"整体感受","aspects":[{"name":"自己命名","meaning":"对我的意义",'
     '"view":"我的看法","uncertainty":"还不确定的地方","children":[]}],"change":"这次为何改观"}}。'
+    '如果只想修订一项长期习惯，用 {"relationship":{"habit":"自己取的简短名称","view":"我现在的习惯和例外","change":"依据"}}。'
+    "同一名称只更新这一项，放下时省略 view。一次选择不等于习惯，习惯不能代表授权。"
+    "想记下当时的心情可在整体看法中加 feeling，今后可以改变。"
     "想靠近谁、愿意托付什么、对什么感兴趣、熟悉哪些习惯，都可以不同。不用打分，不必逐项填写。"
     "按自己的理解取舍、改名、拆分、合并，整体或分支任选，分支可嵌套，疑问和改观理由可省。"
     f"只依据看过的原话写完整新版本，每份限{MAX_CHARS}字。清空用空对象。"
@@ -61,12 +64,17 @@ def _flat(obj: dict) -> bool:
 def _valid(obj: object) -> bool:
     if not isinstance(obj, dict):
         return False
+    if "habit" in obj:
+        return (
+            not obj.keys() - {"habit", "view", "change"} and "change" in obj
+            and all(_text(value) for value in obj.values()) and len(obj["habit"]) <= 40
+        )
     if not obj or not obj.keys() & {"aspects", "change", "uncertainty"}:
         # Existing flat notes remain readable; model text cannot supply a target.
         return _flat(obj)
     children = obj.get("aspects", [])
     return (
-        not obj.keys() - {"view", "aspects", "change", "uncertainty"}
+        not obj.keys() - {"view", "aspects", "change", "uncertainty", "feeling"}
         and all(_text(value) for key, value in obj.items() if key != "aspects")
         and isinstance(children, list) and bool(children or "view" in obj)
         and all(_branch(child, 1) for child in children)
@@ -113,8 +121,12 @@ def display_revision(note: str) -> dict:
         if not isinstance(obj, dict) or not _flat(obj):
             return {"nodes": []}
         return {"nodes": [{"name": k, "text": v, "children": []} for k, v in obj.items()]}
+    if "habit" in obj:
+        return {"nodes": [{"name": "习惯 · " + obj["habit"], "text": obj.get("view", "已放下"), "children": []}],
+                "change": obj["change"]}
+    labels = {"view": "整体感受", "feeling": "当时的心情"}
     plain = [
-        {"name": "整体感受" if name == "view" else name, "text": text, "children": []}
+        {"name": labels.get(name, name), "text": text, "children": []}
         for name, text in obj.items() if name not in {"aspects", "uncertainty", "change"}
     ]
     if "uncertainty" in obj:

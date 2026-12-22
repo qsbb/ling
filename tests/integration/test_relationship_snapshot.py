@@ -24,7 +24,8 @@ async def test_reading_relationship_before_dashboard_keeps_the_first_write_for_a
     before = await _rows()
     assert len(before[0]) == len(before[1]) == 1
     body = (await client.get("/v1/relationship")).json()
-    assert body["has_record"] is True and body["trust"] < 0
+    assert body["has_record"] is True and body["last_interaction_at"]
+    assert body["trust"] == body["familiarity"] == 0.0
     assert body["recent_events"][0]["kind"] == "conflict"
     sections = (await client.get("/v1/dashboard?scope=details")).json()["sections"]
     assert sections["relationship"]["data"]["trust"] == body["trust"]

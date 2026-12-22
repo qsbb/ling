@@ -393,7 +393,7 @@ async def run_post_turn_metabolism(
             local_hour=hour,
             current_activity=current_activity,
         )
-        update_mood = affect_global and (
+        update_mood = affect_global and base_state.mood_source != "owner" and (
             bool(mood_label_override) or base_state.mood_source not in {"owner", "self_assessment"}
         )
         global_label = (
