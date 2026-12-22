@@ -173,6 +173,7 @@ def test_parse_accepts_contract() -> None:
         "不是 JSON",
         json.dumps(["accept"]),
         _payload(decision="maybe"),
+        '{"decision":"decline",' + _payload()[1:],
         _payload(reason_code="Feels Wrong!"),
         _payload(proposed_segments="nope"),
         json.dumps({"decision": "accept", "extra": 1}),

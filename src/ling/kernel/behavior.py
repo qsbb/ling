@@ -9,70 +9,17 @@ import time
 from collections.abc import Awaitable, Callable
 from typing import TypedDict
 
-from ling.contracts.model_output import parse_model_json
+from ling.models.behavior import BehaviorResponse as BehaviorResponse
+from ling.models.behavior import parse_behavior_object as parse_behavior_object
 from ling.models.router import ModelRouter, StreamOutcome
 from ling.ports.config import EffectiveConfig
-from ling.ports.model import ChatMessageIn, ImagePart, ModelChunk, ModelChunkKind, ModelError
+from ling.ports.model import ChatMessageIn, ImagePart, ModelError
 
 logger = logging.getLogger(__name__)
 
 
 class _StreamChecks(TypedDict, total=False):
     recheck_authorization: Callable[[], Awaitable[None]]
-
-
-def parse_behavior_object(text: str) -> dict:
-    """行为文本和原生动作参数都只允许一个无歧义的 JSON 对象。"""
-    value = parse_model_json(text)
-    if not isinstance(value, dict):
-        raise ValueError("expected one JSON object")
-    return value
-
-
-class BehaviorResponse:
-    """一份决定只能来自同一次输出。是否允许备用与是否需要确认结束分别判断。"""
-
-    def __init__(
-        self, *, allow_fallback: bool, require_stop: bool = True, native_tools: bool = False, limit: int = 4096,
-    ) -> None:
-        self._allow_fallback = allow_fallback
-        self._require_stop = require_stop
-        self._native_tools = native_tools
-        self._limit = limit
-        self._fallback: bool | None = None
-        self._text = ""
-        self._proposed = False
-        self.finish: str | None = None
-
-    def feed(self, chunk: ModelChunk, outcome: StreamOutcome) -> bool:
-        """返回是否有需要调用方核验的工具片段。无效响应不得继续拼接。"""
-        if outcome.error is not None or (outcome.fallback_used and not self._allow_fallback):
-            raise ValueError("unusable model response")
-        tool = chunk.is_tool_event() or chunk.kind == ModelChunkKind.tool_call or chunk.provider_call_id is not None
-        self._proposed |= tool or outcome.tool_call_proposed
-        if self._fallback is not None and self._fallback != outcome.fallback_used:
-            raise ValueError("mixed model responses")
-        if chunk.delta or self._proposed or chunk.done:
-            self._fallback = outcome.fallback_used
-        if not isinstance(chunk.delta, str) or len(self._text) + len(chunk.delta) > self._limit:
-            raise ValueError("invalid behavior text")
-        self._text += chunk.delta
-        if self._proposed and (not self._native_tools or self._text.strip()):
-            raise ValueError("unexpected or ambiguous tool proposal")
-        if self._require_stop:
-            if self.finish is not None or (not chunk.done and chunk.finish_reason is not None):
-                raise ValueError("unexpected finish")
-            if chunk.done:
-                accepted = ("tool_calls",) if self._proposed else ("stop", "end_turn")
-                if chunk.finish_reason not in accepted:
-                    raise ValueError("incomplete decision")
-                self.finish = chunk.finish_reason
-        return tool
-
-    def decision(self) -> dict:
-        if self._proposed or (self._require_stop and self.finish is None):
-            raise ValueError("missing text decision")
-        return parse_behavior_object(self._text)
 
 
 async def request_behavior(

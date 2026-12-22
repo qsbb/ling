@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import json
 import logging
 from collections.abc import Awaitable, Callable
 from datetime import timedelta
@@ -11,6 +10,7 @@ from typing import TYPE_CHECKING
 
 from sqlalchemy import and_, or_, select, true
 
+from ling.contracts.model_output import parse_model_json
 from ling.contracts.v1 import Modality
 from ling.domains.proactive.binding import (
     CLAIM_STALE_SECONDS,
@@ -269,10 +269,11 @@ async def draft_bound_pending(
             decline_reason = "角色选择这次不联系" if chose_privacy else None
             if activity and text:
                 try:
-                    choice = json.loads(text)
-                except ValueError:
-                    choice = None
-                action = choice.get("action") if isinstance(choice, dict) else None
+                    result_data = parse_model_json(text)
+                except (ValueError, RecursionError):
+                    result_data = None
+                choice = result_data if isinstance(result_data, dict) else {}
+                action = choice.get("action")
                 if opportunity.reason_code == REASON_SCHEDULE_CONTACT:
                     allowed = {"share": {"action", "text"}, "keep": {"action"}, "later": {"action", "after_minutes"}}
                     if not isinstance(action, str) or set(choice) != allowed.get(action):

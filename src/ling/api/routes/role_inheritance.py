@@ -52,6 +52,7 @@ from ling.domains.role_inheritance.service import (
 )
 from ling.infra.models import Persona, Subject
 from ling.infra.role_inheritance import RoleInheritanceBatch
+from ling.models.behavior import BehaviorResponse
 from ling.models.router import ModelRouter, StreamOutcome
 from ling.ports.config import EffectiveConfig
 from ling.ports.model import ChatMessageIn, ModelChunk, ModelError
@@ -204,9 +205,7 @@ def _consent(info: ModelInfo, fingerprint: str, *, allow_transfer: bool) -> None
 async def _complete(
     route: ModelRouter, config: EffectiveConfig, profile: str, system: str, message: str,
 ) -> str:
-    parts: list[str] = []
-    size = 0
-    truncated = False
+    response = BehaviorResponse(allow_fallback=False, accept_bare_done=True, limit=36_000)
     stream = cast(AsyncGenerator[tuple[ModelChunk, StreamOutcome], None], route.stream(
         config, profile=profile, messages=[
             ChatMessageIn(role="system", content=system),
@@ -216,23 +215,19 @@ async def _complete(
     ))
     try:
         async with asyncio.timeout(45), aclosing(stream):
-            async for chunk, _ in stream:
+            async for chunk, outcome in stream:
                 if chunk.done and chunk.finish_reason == "length":
-                    truncated = True
-                if chunk.tool_call is not None or chunk.tool_call_complete:
-                    raise InheritanceError("invalid_model_response")
-                if chunk.delta:
-                    size += len(chunk.delta)
-                    if size > 36_000:
-                        raise InheritanceError("invalid_model_response")
-                    parts.append(chunk.delta)
+                    raise InheritanceError("model_output_truncated")
+                response.feed(chunk, outcome)
+            return response.text()
+    except InheritanceError:
+        raise
+    except ValueError:
+        raise InheritanceError("invalid_model_response") from None
     except ModelError:
         raise InheritanceError("model_unavailable") from None
     except TimeoutError:
         raise InheritanceError("model_timeout") from None
-    if truncated:
-        raise InheritanceError("model_output_truncated")
-    return "".join(parts)
 
 
 async def _scope(

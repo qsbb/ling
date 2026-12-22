@@ -8,6 +8,7 @@ from ling.domains.role_inheritance.service import load_committed_owner_material
 from ling.infra.db import session_scope
 from ling.infra.models import Persona, Subject, Turn
 from ling.infra.role_inheritance import RoleInheritanceBatch
+from ling.models.router import StreamOutcome
 from ling.ports.model import ModelChunk
 
 ROOT = "/v1/role-inheritance"
@@ -48,7 +49,8 @@ async def test_review_commit_is_private_idempotent_and_trial_never_writes_turn(l
                     },
                 ],
             }, ensure_ascii=False)
-        yield ModelChunk(delta=content), None
+        yield ModelChunk(delta=content), StreamOutcome()
+        yield ModelChunk(done=True, finish_reason="stop"), StreamOutcome(text=content)
 
     monkeypatch.setattr(logged_in.app.state.router, "stream", fake_model)
     original_model = role_inheritance._model

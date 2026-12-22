@@ -60,7 +60,8 @@ class _DecisionRouter:
 
     async def stream(self, *_args, **kwargs):
         self.calls += 1
-        material = json.loads(kwargs["messages"][0].content.rsplit("\n", 1)[1])
+        assert [m.role for m in kwargs["messages"]] == ["system", "user"]
+        material = json.loads(kwargs["messages"][-1].content.rsplit("\n", 1)[1])
         self.requests.append(material)
         fact = next((f for f in material["facts"] if f.get("label") == LABEL and f.get("value") == 0), None)
         result = {
@@ -75,6 +76,7 @@ class _DecisionRouter:
             await self.advance()
         raw = json.dumps(result, ensure_ascii=False)
         yield ModelChunk(delta=raw), StreamOutcome()
+        yield ModelChunk(done=True, finish_reason="stop"), StreamOutcome()
 
 
 async def _opp(plan, *, uncertain=False):

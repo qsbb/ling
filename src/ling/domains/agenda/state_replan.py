@@ -14,6 +14,7 @@ from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from ling.contracts.model_output import parse_model_json
 from ling.domains.agenda.replan import (
     REPLAN_DAILY_TOKEN_BUDGET,
     REPLAN_KIND,
@@ -97,7 +98,7 @@ class _Conflict(ValueError):
 
 
 def _parse(raw, targets, aliases, start, end):
-    payload = json.loads(raw)
+    payload = parse_model_json(raw)
     if (
         not isinstance(payload, dict)
         or set(payload) != {"decision", "items", "reason"}
@@ -443,7 +444,7 @@ async def replan_on_observation_change(
     except asyncio.CancelledError:
         # The durable claim expires; a restart won't pick it up while in flight.
         raise
-    except (ValueError, TypeError):
+    except (ValueError, TypeError, RecursionError):
         failure = "invalid"
     except Exception:
         failure = "model_error"

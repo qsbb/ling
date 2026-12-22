@@ -446,6 +446,19 @@ async def test_insufficient_material_is_no_dream_without_model_call(web_env: Tes
     assert same_router.prompts == []
 
 
+async def test_truncated_dream_is_not_accepted_even_if_json_is_complete(web_env: TestEnv) -> None:  # noqa: ARG001
+    class Interrupted(_StubRouter):
+        async def stream(self, *args, **kwargs):
+            async for chunk, outcome in super().stream(*args, **kwargs):
+                yield (ModelChunk(done=True, finish_reason="length") if chunk.done else chunk), outcome
+
+    await _seed_routine()
+    await _seed_experiences(2)
+    await _seed_affect()
+    outcome, _ = await _generate(router=Interrupted())
+    assert outcome.status == "failed" and outcome.calls == 1
+
+
 async def test_model_failure_marks_failed_but_settlement_still_runs(web_env: TestEnv) -> None:  # noqa: ARG001
     await _seed_routine()
     await _seed_experiences(2)

@@ -65,6 +65,7 @@ from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from ling.contracts.model_output import parse_model_json
 from ling.domains.agenda.timeline import (
     MODEL_KINDS,
     OUTLINE_PROFILE,
@@ -1063,9 +1064,11 @@ def parse_replan_output(raw: str) -> ReplanProposal:
     if not text:
         raise ReplanValidationError(["输出为空"])
     try:
-        payload = json.loads(text)
+        payload = parse_model_json(text)
     except json.JSONDecodeError as exc:
         raise ReplanValidationError([f"不是合法 JSON（{exc.msg} @ {exc.pos}）"]) from exc
+    except (ValueError, RecursionError):
+        raise ReplanValidationError(["JSON 字段重复、嵌套过深或数值无效"]) from None
     if not isinstance(payload, dict):
         raise ReplanValidationError(["顶层必须是 JSON 对象"])
     extra = set(payload) - _ALLOWED_KEYS

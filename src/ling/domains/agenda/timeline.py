@@ -126,6 +126,7 @@ from ling.infra.models import (
     utcnow,
 )
 from ling.infra.security import new_id
+from ling.models.behavior import BehaviorResponse
 from ling.ports.config import allows_model_fallback
 from ling.ports.model import ChatMessageIn, ModelError
 
@@ -2600,17 +2601,16 @@ async def _call_outline_model(
     messages = _planning_messages(prompt)
 
     async def _collect() -> str:
-        chunks: list[str] = []
-        async for chunk, _outcome in router.stream(  # type: ignore[attr-defined]
+        response = BehaviorResponse(allow_fallback=allows_model_fallback(effective, OUTLINE_PROFILE), accept_bare_done=True, limit=None)
+        async for chunk, outcome in router.stream(  # type: ignore[attr-defined]
             effective,
             profile=OUTLINE_PROFILE,
             messages=messages,
             # 仅在没有输出时尝试用户明确指定的备用，失败后仍走原规则。
             allow_fallback=allows_model_fallback(effective, OUTLINE_PROFILE),
         ):
-            if chunk.delta:
-                chunks.append(chunk.delta)
-        return "".join(chunks)
+            response.feed(chunk, outcome)
+        return response.text()
 
     return await asyncio.wait_for(_collect(), timeout=OUTLINE_TIMEOUT_SECONDS)
 

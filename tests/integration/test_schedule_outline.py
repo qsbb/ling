@@ -444,6 +444,7 @@ async def test_cancelled_outline_preserves_last_successful_model_time(
             started.set()
             await release.wait()
             yield ModelChunk(delta=_valid_outline()), StreamOutcome()
+            yield ModelChunk(done=True, finish_reason="stop"), StreamOutcome()
 
     async def generate() -> None:
         async with session_scope() as session:

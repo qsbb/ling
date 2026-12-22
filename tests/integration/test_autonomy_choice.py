@@ -163,6 +163,23 @@ async def test_unbound_role_falls_back_and_says_so(logged_in: TestEnv) -> None: 
     assert choice.model_participated is False
 
 
+@pytest.mark.parametrize("finish", [None, "length", "content_filter", "stop", "duplicate_key"])
+async def test_only_a_finished_unambiguous_choice_is_silence(logged_in: TestEnv, finish) -> None:  # noqa: ARG001
+    from ling.models.router import StreamOutcome
+
+    class Interrupted(_Router):
+        async def stream(self, *args, **kwargs):
+            answer = '{"respond":true,"respond":false}' if finish == "duplicate_key" else '{"respond":false}'
+            yield ModelChunk(delta=answer), StreamOutcome()
+            if finish:
+                reason = "stop" if finish == "duplicate_key" else finish
+                yield ModelChunk(done=True, finish_reason=reason), StreamOutcome(text=answer)
+
+    result = await AutonomyTurnService(router=Interrupted(), config_reader=_Config()).choose(_private(), text="你好")
+    assert result.model_status is (ModelStatus.ok if finish == "stop" else ModelStatus.error)
+    assert result.respond is (finish != "stop")
+
+
 async def test_garbage_output_falls_back(logged_in: TestEnv) -> None:  # noqa: ARG001
     router = _Router(reply="我觉得应该回一下吧")
     choice = await AutonomyTurnService(router=router, config_reader=_Config()).choose(

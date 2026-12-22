@@ -45,6 +45,7 @@ from enum import StrEnum
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from ling.contracts.model_output import parse_model_json
 from ling.domains.attention import DECISION_TEXT_LIMIT
 from ling.kernel.decision import (
     DecisionContext,
@@ -60,6 +61,7 @@ from ling.kernel.inbound_aggregator import (  # 零 LLM 社交微守卫：此处
     is_explicit_silence,
     strip_silence_marker,
 )
+from ling.models.behavior import BehaviorResponse
 from ling.ports.config import LifePolicy, MemoryPolicy, allows_model_fallback
 from ling.ports.model import ChatMessageIn, ModelError
 
@@ -517,7 +519,8 @@ class AutonomyTurnService:
         instructions = _system_prompt(persona, prompt=GROUP_CHOICE_PROMPT if ctx.is_group else CHOICE_PROMPT)
         if group_prompt:
             instructions += "\n" + group_prompt
-        chunks: list[str] = []
+        fallback = allows_model_fallback(effective, profile)
+        response = BehaviorResponse(allow_fallback=fallback, accept_bare_done=True, limit=None)
         # Ownership loss is not a model failure. Do not swallow it in the fallback below.
         if self._before_model_call is not None:
             await self._before_model_call()
@@ -529,12 +532,12 @@ class AutonomyTurnService:
                     ChatMessageIn(role="system", content=instructions),
                     ChatMessageIn(role="user", content=text_block),
                 ],
-                allow_fallback=allows_model_fallback(effective, profile),
+                allow_fallback=fallback,
             ):
-                if chunk.delta:
-                    chunks.append(chunk.delta)
                 if outcome.error is not None:
                     raise ModelError(outcome.error.kind, outcome.error.message)
+                response.feed(chunk, outcome)
+            raw = response.text()
         except ModelError as exc:
             # 没绑定职责走这里。**不要**因为拿不到就假装模型参与过。
             self._last_status = (
@@ -549,7 +552,6 @@ class AutonomyTurnService:
             logger.info("回不回：模型调用异常 %s", type(exc).__name__)
             return None
 
-        raw = "".join(chunks)
         if group_prompt and details is not None:
             from ling.kernel.group_participation import choice_fields
 
@@ -637,8 +639,8 @@ def _parse(raw: str) -> tuple[bool, str, str, Followup | None] | None:
     if start < 0 or end <= start:
         return None
     try:
-        data = json.loads(text[start : end + 1])
-    except (json.JSONDecodeError, ValueError):
+        data = parse_model_json(text[start : end + 1])
+    except (ValueError, RecursionError):
         return None
     return _verdict(data)
 

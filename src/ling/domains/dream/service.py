@@ -82,6 +82,7 @@ from ling.infra.models import (
     utcnow,
 )
 from ling.infra.security import new_id
+from ling.models.behavior import BehaviorResponse
 from ling.ports.model import ChatMessageIn
 
 logger = logging.getLogger("ling.domains.dream.service")
@@ -1109,17 +1110,16 @@ async def _call_dream_model(
     messages = [ChatMessageIn("system", rules.rstrip()), ChatMessageIn("user", sep + material)]
 
     async def _collect() -> str:
-        chunks: list[str] = []
-        async for chunk, _outcome in router.stream(  # type: ignore[attr-defined]
+        response = BehaviorResponse(allow_fallback=False, accept_bare_done=True, limit=None)
+        async for chunk, outcome in router.stream(  # type: ignore[attr-defined]
             effective,
             profile=DREAM_PROFILE,
             messages=messages,
             # 梦失败就记 failed，不换模型偷偷重试（预算与可解释性都要留痕）。
             allow_fallback=False,
         ):
-            if chunk.delta:
-                chunks.append(chunk.delta)
-        return "".join(chunks)
+            response.feed(chunk, outcome)
+        return response.text()
 
     return await asyncio.wait_for(_collect(), timeout=DREAM_TIMEOUT_SECONDS)
 

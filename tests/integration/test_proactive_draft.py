@@ -200,7 +200,8 @@ async def test_reason_is_in_the_prompt_but_not_the_output(logged_in: TestEnv) ->
         )
     prompt = "\n".join(m.content for m in router.calls[0])
     assert "想问对方第 0 件事" in prompt, "reason 没进 prompt"
-    assert "只输出这句话本身" in prompt, "没约束输出形态"
+    assert "只输出正文" in router.calls[0][0].content and router.calls[0][0].role == "system"
+    assert "想问对方第 0 件事" not in router.calls[0][0].content
 
 
 async def test_draft_is_exposed_by_api(logged_in: TestEnv) -> None:

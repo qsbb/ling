@@ -1054,6 +1054,7 @@ async def test_fresh_scene_can_reverse_an_answer_only_once(logged_in, still_chan
                     ids.extend(await _seed_unseen(window, ["现在换了新问题"], start_seq=4))
                 text = '{"respond":false,"action":"leave"}'
             yield ModelChunk(delta=text), StreamOutcome()
+            yield ModelChunk(done=True, finish_reason="stop"), StreamOutcome()
 
     async with session_scope() as db:
         chooser = make_group_chooser(

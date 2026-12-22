@@ -88,6 +88,7 @@ async def test_other_addressee_can_inform_but_not_force_a_decision(debug, partic
         async def stream(self, config, *, messages, **kwargs):
             seen.append(messages[-1].content)
             yield ModelChunk(delta='{"respond":' + ("true" if participate else "false") + "}"), StreamOutcome()
+            yield ModelChunk(done=True, finish_reason="stop"), StreamOutcome()
 
     choice = await AutonomyTurnService(
         router=Model(), config_reader=FixedConfigReader(EffectiveConfig(revision=1)),
@@ -125,6 +126,7 @@ async def test_group_choice_rejects_ambiguous_decision_but_isolates_an_invalid_n
     class Model:
         async def stream(self, *args, **kwargs):
             yield ModelChunk(delta=output), StreamOutcome()
+            yield ModelChunk(done=True, finish_reason="stop"), StreamOutcome()
 
     choice = await AutonomyTurnService(
         router=Model(), config_reader=FixedConfigReader(EffectiveConfig(revision=1)),

@@ -95,7 +95,7 @@ class Router:
         else:
             self.drafts.append([message.content for message in messages])
             result = self.actions.pop(0)
-        text = json.dumps(result, ensure_ascii=False)
+        text = result if isinstance(result, str) else json.dumps(result, ensure_ascii=False)
         yield ModelChunk(delta=text), StreamOutcome()
         yield ModelChunk(done=True, finish_reason=self.stop), StreamOutcome(text=text)
 
@@ -379,13 +379,13 @@ async def test_private_platform_receipt_does_not_trigger_retry(logged_in, monkey
     monkeypatch.setenv("LING_USER_TIMEZONE", "Asia/Shanghai")
     monkeypatch.setattr(worker, "_config_reader", lambda _session: _StubConfig(_usable_config()))
     router = Router()
-    if outcome == "partial":
-        router.stop = "length"
     router.schedule = lambda _, people: {"segments": [_slot(START, "想跟朋友打听网购", next(iter(people)))]}
     monkeypatch.setattr(worker, "_MEMORY_ROUTER", router)
     await _seed_routine()
     _clock(monkeypatch, EVENING)
     await _plan()
+    if outcome == "partial":
+        router.stop = "length"
     _clock(monkeypatch, START)
     await worker.handle_scheduled_contact({})
     await worker.handle_scheduled_contact({})
@@ -462,6 +462,24 @@ async def test_no_authorized_contacts_still_has_life_and_normal_activities(logge
         day = await timeline.boundary_view(db, actor_id=ACTOR, now=START)
         assert day.active_leaf.title == "自己看杯子"
     assert not await _rows()
+
+
+async def test_partial_plan_cannot_create_contact_even_with_complete_segments(logged_in, monkeypatch):
+    router = await _prepare(logged_in, monkeypatch)
+    router.stop = "length"
+    await _plan()
+    _clock(monkeypatch, START)
+    await worker.handle_scheduled_contact({})
+    assert router.plans and not router.drafts and not await _rows() and not await _sent()
+
+
+async def test_ambiguous_action_does_not_authorize_contact(logged_in, monkeypatch):
+    router = await _prepare(logged_in, monkeypatch)
+    await _plan()
+    router.actions = ['{"action":"keep","action":"share","text":"你觉得呢？"}']
+    _clock(monkeypatch, START)
+    await worker.handle_scheduled_contact({})
+    assert router.drafts and (await _rows())[0].state == "rejected" and not await _sent()
 
 
 async def test_forgotten_source_and_extra_delivery_target_are_not_usable(logged_in, monkeypatch):
