@@ -221,7 +221,7 @@ async def _flush(app, claim: ClaimedTicket, *, now: datetime | None = None) -> s
         and reply_when_available
         and availability.busy
         and moment - first_at < MAX_WAIT
-        and (availability.asleep or (availability.kind == "resting" and rest_may_skip))
+        and (availability.asleep or (availability.kind == "rest" and rest_may_skip))
     ):
         recheck = SLEEP_RECHECK if availability.asleep else REST_RECHECK
         async with session_scope() as session:
@@ -233,7 +233,7 @@ async def _flush(app, claim: ClaimedTicket, *, now: datetime | None = None) -> s
             flags = [{"key": "dialogue.reply_when_available", "source": delay_source, "value": True}]
             if not availability.asleep:
                 flags.append({"key": "dialogue.rest_may_skip", "source": rest_source, "value": True})
-            reason = {"asleep": "ticket_sleeping", "resting": "ticket_resting"}.get(
+            reason = {"asleep": "ticket_sleeping", "rest": "ticket_resting"}.get(
                 availability.ordinary.kind, "ticket_busy")
             await publish_inbound(
                 channel=row.channel, is_group=False, message_ids=tuple(visible),
