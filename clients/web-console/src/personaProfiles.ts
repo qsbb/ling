@@ -56,6 +56,7 @@ export interface RoleSuggestion {
   entry: RoleEntry;
   support: string;
   prefill: boolean;
+  rewritten?: boolean;
   evidence: { line: number; quote: string }[];
 }
 
@@ -63,6 +64,9 @@ export interface RoleDraft extends RoleDraftSummary {
   profile: RoleProfile;
   import_state: {
     focus?: string;
+    needs_focus?: boolean;
+    focus_options?: string[];
+    focus_parts?: Record<string, { first_line: number; last_line: number; status: string }>;
     parts?: Record<string, { first_line: number; last_line: number; status: string }>;
     candidates?: Record<string, RoleSuggestion>;
   };
@@ -78,6 +82,9 @@ export interface RoleVersion {
 export interface RolePreview {
   entries: RoleEntry[];
   profile_text: string;
+  decision_text?: Partial<Record<'private' | 'group_unaddressed' | 'group_mentioned', string>>;
+  counts?: { filtered: number; omitted: number; expression_only: number; unmatched: number };
+  waiting?: boolean;
   topics: RoleTopic[];
   reply: string;
   ranking: FeedSelection['candidates'];

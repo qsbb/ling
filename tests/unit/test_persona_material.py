@@ -33,6 +33,8 @@ def test_whole_entry_or_nothing_and_keep_looking():
     short = ProfileEntry(id="b", text="读书")
     whole = render_entries([entry])
     assert whole.endswith("作者同意后）")
+    original = entry.model_copy(update={"text": "作者同意后才可以分享"})
+    assert render_entries([original]).count("作者同意后") == 1
     assert render_entries([entry], limit=len(whole)) == whole
     assert render_entries([entry, short], limit=len(whole) - 1) == render_entries([short])
     role = replace(empty_persona_view(), system_prompt="总是分享\n保留", profile=PersonaProfile(entries=(entry, short)))

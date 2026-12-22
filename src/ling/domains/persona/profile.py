@@ -125,7 +125,7 @@ def fit_entries(
         if entry.kind == "example":
             label += " · 行为或例句，仅作示例"
         line = f"【{label}】{entry.text}"
-        if entry.condition:
+        if entry.condition and entry.condition not in entry.text:
             line += f"（适用情境：{entry.condition}）"
         if entry.topic and entry.kind != "example":
             label = {"like": "喜欢", "neutral": "一般", "avoid": "倾向避开"}[entry.topic.preference]

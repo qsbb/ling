@@ -144,7 +144,7 @@ export function PersonaProfileEditor({ personaId, label, revision, onBack, onCha
   const [versions, setVersions] = useState<RoleVersion[]>([]);
   const [draft, setDraft] = useState<RoleDraft | null>(null);
   const [name, setName] = useState(label);
-  const [profile, setProfile] = useState<RoleProfile>(EMPTY);
+  const [profile, updateProfile] = useState<RoleProfile>(EMPTY);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
@@ -173,6 +173,11 @@ export function PersonaProfileEditor({ personaId, label, revision, onBack, onCha
     }).catch((cause: unknown) => { if (alive) setError(explainError(cause).reason); });
     return () => { alive = false; };
   }, [personaId]);
+
+  function setProfile(value: RoleProfile) {
+    updateProfile(value);
+    setPreview(null);
+  }
 
   function load(item: RoleDraft) {
     setDraft(item);
@@ -240,7 +245,7 @@ export function PersonaProfileEditor({ personaId, label, revision, onBack, onCha
     else form.set('text', source);
     const filled = await personaProfilesApi.import(current.id, form);
     load(filled);
-    setNotice('已分析资料，可以逐项核对草稿和可见范围');
+    setNotice(filled.import_state.needs_focus ? '还没有写入条目，请核对目标人物' : '已分析资料，可以逐项核对草稿和可见范围');
   }
 
   async function previewDraft(trial: boolean) {
@@ -258,7 +263,9 @@ export function PersonaProfileEditor({ personaId, label, revision, onBack, onCha
   const suggestions = Object.values(draft?.import_state.candidates ?? {}).filter(
     (item) => !profile.entries.some((entry) => item.entry.id === entry.id),
   );
-  const incomplete = Object.values(draft?.import_state.parts ?? {}).filter((item) => item.status !== 'ok');
+  const state = draft?.import_state;
+  const incomplete = Object.values((state?.needs_focus ? state.focus_parts : state?.parts) ?? {})
+    .filter((item) => item.status !== 'ok');
   const needsConsent = !!model?.info.transfer_requires_confirmation && !consent;
   const selectedVersion = versions.find((version) => String(version.revision) === restoreChoice);
   const sourceDraftId = selectedVersion?.source_draft_id;
@@ -312,15 +319,25 @@ export function PersonaProfileEditor({ personaId, label, revision, onBack, onCha
             <input className="field__input" value={focus} maxLength={96} placeholder="留空时辨认唯一明确人物"
               onChange={(event) => setFocus(event.target.value)} />
           </label>
+          {state?.needs_focus && <div className="panel__actions">
+            {state.focus_options?.map((candidate) => (
+              <button type="button" key={candidate} className="button button--small"
+                aria-pressed={candidate === focus} onClick={() => setFocus(candidate)}>{candidate}</button>
+            ))}
+            {!incomplete.length && <span>选择或填写人物后，再填写草稿。</span>}
+          </div>}
           {model?.purpose === 'extract' && <ModelConfirmation model={model.info} consent={consent} onConsent={setConsent} />}
-          <button type="button" className="button" disabled={(!file && !source.trim()) || (model?.purpose === 'extract' && needsConsent)}
+          <button type="button" className="button" disabled={(!file && !source.trim())
+              || (state?.needs_focus && !incomplete.length && !focus.trim()) || (model?.purpose === 'extract' && needsConsent)}
             onClick={() => void run(importSource)}>
             {incomplete.length ? '用同一文档继续分析' : '填写草稿'}
           </button>
           {incomplete.map((part, index) => <p key={index}>第 {part.first_line}–{part.last_line} 行待处理</p>)}
+          {suggestions.length > 0 && <h3>待核对的建议</h3>}
           {suggestions.map((item) => (
             <div key={item.entry.id} className="persona-profile__suggestion">
-              <p>{SUPPORT[item.support] ?? '待核对'} · {item.entry.text}</p>
+              <p>{item.rewritten ? (item.support === 'conflict' ? '模型改写，有冲突' : '模型改写') : (SUPPORT[item.support] ?? '待核对')} · {item.entry.text}</p>
+              {item.entry.condition && <p>适用情境　{item.entry.condition}</p>}
               {item.evidence.map(({ line, quote }, index) => <blockquote key={index}>第 {line} 行「{quote}」</blockquote>)}
               <button type="button" className="button button--small" disabled={profile.entries.length >= 96}
                 onClick={() => setProfile({ ...profile, entries: [...profile.entries, item.entry] })}>采用此项</button>
@@ -346,13 +363,13 @@ export function PersonaProfileEditor({ personaId, label, revision, onBack, onCha
             <span className="field__label">候选主题，每行一条</span>
             <textarea className="field__input" rows={3} value={candidateTopics}
               placeholder="例如旧地图、城市建筑"
-              onChange={(event) => setCandidateTopics(event.target.value)} />
+              onChange={(event) => { setCandidateTopics(event.target.value); setPreview(null); }} />
           </label>}
           <button type="button" className="button button--small" onClick={() => void run(() => previewDraft(false))}>查看可用设定</button>
           {(purpose === 'dialogue' || purpose === 'proactive') && <>
             <label className="field"><span className="field__label">试用情境</span>
               <textarea className="field__input" rows={2} value={message} maxLength={2000}
-                onChange={(event) => setMessage(event.target.value)} />
+                onChange={(event) => { setMessage(event.target.value); setPreview(null); }} />
             </label>
             {model?.purpose === 'trial' && <ModelConfirmation model={model.info} consent={consent} onConsent={setConsent} />}
             <button type="button" className="button button--small"
@@ -362,7 +379,30 @@ export function PersonaProfileEditor({ personaId, label, revision, onBack, onCha
             </button>
           </>}
           {preview && <div aria-live="polite">
-            <p className="persona-profile__preview">{preview.profile_text || '此场景暂无适用的档案设定'}</p>
+            <div className="persona-profile__columns">
+              {preview.decision_text && Object.keys(preview.decision_text).length > 0 && <section>
+                <h3>决定是否接话</h3>
+                {preview.decision_text.private !== undefined
+                  ? <p className="persona-profile__preview">{preview.decision_text.private || '暂无适用的设定'}</p>
+                  : <>
+                    <p className="persona-profile__preview">{preview.decision_text.group_unaddressed || '暂无适用的设定'}</p>
+                    {preview.decision_text.group_mentioned !== preview.decision_text.group_unaddressed &&
+                      <details><summary>被点名时</summary>
+                        <p className="persona-profile__preview">{preview.decision_text.group_mentioned || '暂无适用的设定'}</p>
+                      </details>}
+                  </>}
+              </section>}
+              <section>
+                {purpose === 'dialogue' && <h3>{audience === 'author' ? '作者可见的设定' : '写回复'}</h3>}
+                <p className="persona-profile__preview">{preview.profile_text || '此场景暂无适用的档案设定'}</p>
+              </section>
+            </div>
+            {preview.counts && <div>
+              {preview.counts.filtered > 0 && <p>{preview.counts.filtered} 条因用途或受众不同未展示</p>}
+              {preview.counts.expression_only > 0 && <p>{preview.counts.expression_only} 条仅供表达参考</p>}
+              {preview.counts.omitted > 0 && <p>{preview.counts.omitted} 条超出篇幅，已整条略过</p>}
+              {preview.counts.unmatched > 0 && <p role="alert">{preview.counts.unmatched} 处替换无法唯一匹配，请核对旧提示词原文</p>}
+            </div>}
             {preview.entries.length > 0 && <div className="panel__actions">
               {preview.entries.map((entry) => <button type="button" className="button button--small" key={entry.id}
                 onClick={() => document.getElementById(`role-entry-${entry.id}`)?.focus()}>
@@ -375,6 +415,7 @@ export function PersonaProfileEditor({ personaId, label, revision, onBack, onCha
             {preview.ranking.length > 0 && <ol>{preview.ranking.map((item) => (
               <li key={item.candidate.video_id}>{item.candidate.title}</li>
             ))}</ol>}
+            {preview.waiting && <p role="status">这次选择暂不开口</p>}
             {preview.reply && <blockquote>{preview.reply}</blockquote>}
           </div>}
         </details>

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import hashlib
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from typing import Annotated
 
 from fastapi import APIRouter, File, Form, Response, UploadFile
@@ -21,8 +21,7 @@ from ling.domains.persona.profile import (
     ProfileEntry,
     Purpose,
     TopicName,
-    legacy_narrative,
-    render_entries,
+    fit_entries,
     topic_preferences,
     visible_entries,
 )
@@ -34,7 +33,12 @@ from ling.domains.persona.profile_import import (
     document_text,
 )
 from ling.domains.persona.profile_store import ProfileAuthor, ProfileError, ProfileStore
-from ling.domains.persona.service import PersonaConflictError, PersonaNotFoundError, PersonaService
+from ling.domains.persona.service import (
+    PersonaConflictError,
+    PersonaNotFoundError,
+    PersonaService,
+    empty_persona_view,
+)
 from ling.domains.role_inheritance.extraction import MAX_MIXED_SOURCE, InheritanceError
 from ling.infra.models import PersonaProfileDraft, utcnow
 from ling.infra.security import new_id
@@ -211,11 +215,25 @@ async def preview(
         raise _error(exc.code) from exc
     profile = await store.active_draft_profile(row)
     base = await PersonaService(session).get_or_none(row.persona_id) if row.persona_id else None
-    entries = visible_entries(profile, purpose=body.purpose, audience=body.audience)
-    profile_text = "\n".join(part for part in (
-        legacy_narrative(base.system_prompt, entries) if base and body.purpose in {"dialogue", "proactive"} else "",
-        render_entries(entries),
-    ) if part)
+    view = replace(base or empty_persona_view(""), profile=profile)
+    visible = visible_entries(profile, purpose=body.purpose, audience=body.audience)
+    expression = body.purpose in {"dialogue", "proactive"}
+    eligible = tuple(e for e in visible if expression or not e.expression_only)
+    text, entries = fit_entries(eligible, limit=4000 if body.purpose == "media" else 12_000)
+    scenario = body.audience if body.purpose == "dialogue" and body.audience in {"private", "group"} else None
+    profile_text = view.decision_context(
+        scenario, purpose=body.purpose, audience=body.audience, decision=False,
+    ) if expression else text
+    comparison = {}
+    if body.purpose == "dialogue" and scenario:
+        choices = ("group_unaddressed", "group_mentioned") if scenario == "group" else ("private",)
+        comparison = {key: view.decision_context(key, audience=body.audience) for key in choices}
+    counts = {
+        "filtered": len(profile.entries) - len(visible),
+        "expression_only": sum(e.expression_only for e in visible),
+        "omitted": len(eligible) - len(entries),
+        "unmatched": sum(bool(e.replaces) and view.system_prompt.count(e.replaces) != 1 for e in visible),
+    }
     topics = topic_preferences(
         profile, base.traits.get("interests") if base else None, audience=body.audience,
     ) if body.purpose == "media" else ()
@@ -226,6 +244,8 @@ async def preview(
         "revision": row.revision,
         "entries": entries,
         "profile_text": profile_text,
+        "decision_text": comparison,
+        "counts": counts,
         "topics": topics,
         "ranking": [asdict(item) for item in rank_candidates(candidates, topics)],
         "reply": "",
@@ -236,13 +256,17 @@ async def preview(
         _consent(info, body.model_ref, allow_transfer=body.allow_model_transfer)
         await session.commit()
         try:
-            response["reply"] = await _complete(
+            reply = await _complete(
                 models, effective, model,
                 "这是隔离的人设试用。结合角色设定和输入场景自然回应。"
-                "如果这次不想开口，可以说明想等待。实际动作以系统回执为准。\n\n"
+                "只写会说出口的话。若决定暂不开口，只返回 <<等待>>。试用不会执行动作或发消息。\n\n"
                 + profile_text,
                 body.message,
             )
+            if reply.strip() == "<<等待>>":
+                response["waiting"] = True
+            else:
+                response["reply"] = reply
         except InheritanceError as exc:
             raise _problem(exc.code) from exc
         try:
@@ -278,9 +302,7 @@ async def import_document(
         digest = hashlib.sha256(text.encode()).hexdigest()
         previous = row.import_state
         name = focus.strip() or previous.get("focus", "")
-        if not name and row.display_name and row.display_name in text:
-            name = row.display_name
-        if previous and (previous["digest"], previous["focus"]) != (digest, name):
+        if previous and (previous["digest"] != digest or (previous.get("focus") and previous["focus"] != name)):
             raise ProfileError("profile_source_changed")
         effective = await config.effective()
         info, model = _model(effective, "extract")
@@ -290,7 +312,15 @@ async def import_document(
         async def complete(system: str, message: str) -> str:
             return await _complete(models, effective, model, system, message)
 
-        name = name or await document_focus(parts, complete)
+        if not name:
+            name, discovery = await document_focus(parts, complete, previous)
+            if not name:
+                row = await store.get(draft_id, lock=True)
+                store.require_editable(row, expected_revision)
+                row.import_state = {**discovery, "digest": digest, "focus": "", "needs_focus": True}
+                row.revision += 1
+                row.updated_at = utcnow()
+                return _detail(row)
         result = await analyze_parts(
             parts=parts, focus=name, source_id=draft_id, previous=previous, complete=complete,
         )
@@ -298,17 +328,21 @@ async def import_document(
         store.require_editable(row, expected_revision)
         profile = PersonaProfile.model_validate(row.profile)
         filled = {entry.id for entry in profile.entries}
-        texts = {entry.text for entry in profile.entries}
+        def meaning(entry: ProfileEntry) -> tuple:
+            return (entry.text, entry.condition, entry.kind, entry.section, entry.topic,
+                    entry.purposes, entry.audience, entry.source_private, entry.replaces)
+
+        existing = {meaning(entry) for entry in profile.entries}
         entries = list(profile.entries)
         budget = sum(len(entry.text) + len(entry.condition) for entry in entries)
         for key, candidate in result["candidates"].items():
             if key in previous.get("candidates", {}) or not candidate["prefill"] or key in filled:
                 continue
             entry = ProfileEntry.model_validate(candidate["entry"])
-            if entry.text in texts or len(entries) == 96 or budget + len(entry.text) + len(entry.condition) > 64_000:
+            if meaning(entry) in existing or len(entries) == 96 or budget + len(entry.text) + len(entry.condition) > 64_000:
                 continue
             entries.append(entry)
-            texts.add(entry.text)
+            existing.add(meaning(entry))
             budget += len(entry.text) + len(entry.condition)
         row.profile = profile.model_copy(update={"entries": tuple(entries)}).model_dump(mode="json")
         row.import_state = {**result, "digest": digest, "focus": name}

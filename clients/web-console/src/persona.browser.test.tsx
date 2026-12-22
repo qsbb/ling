@@ -310,6 +310,76 @@ async function openPersona(
   return { page, backend, createBodies };
 }
 
+it('导入多个人物先选对象，改写需核对，场景预览区分判断与表达', async (ctx) => {
+  if (skip(ctx)) return;
+  const { page } = await openPersona([]);
+  await page.setViewportSize({ width: 375, height: 812 });
+  const entry: RoleEntry = {
+    id: 'quote', text: '小禾很爱接梗。', section: 'relationships', kind: 'example',
+    condition: '', purposes: [], audience: 'owner', topic: null,
+  };
+  let draft: RoleDraft = {
+    id: 'd-choice', display_name: '', persona_id: null, base_revision: null, revision: 1,
+    updated_at: CREATED, published_revision: null, import_state: {},
+    profile: { schema_version: 1, entries: [], inherit_interests: true },
+  };
+  page.setDefaultTimeout(3000);
+  let imports = 0;
+  await page.route('**/v1/role-inheritance/model?purpose=extract', route => route.fulfill(json({
+    model_id: 'local-test', model_ref: 'sample', destination: 'local', transfer_requires_confirmation: false,
+  })));
+  await page.route('**/v1/persona-profiles/**', route => {
+    const req = route.request();
+    const path = new URL(req.url()).pathname;
+    if (req.method() === 'GET') return route.fulfill(json([]));
+    if (path.endsWith('/drafts')) return route.fulfill(json(draft, 201));
+    if (path.endsWith('/import')) {
+      imports++;
+      if (imports === 1) {
+        draft = { ...draft, revision: 2, import_state: { needs_focus: true, focus_options: ['小禾', '小夏'] } };
+      } else {
+        expect(req.postData()).toMatch(/name="focus"\s+小禾/);
+        draft = { ...draft, revision: 3, display_name: '小禾', import_state: {
+          focus: '小禾', candidates: { quote: { entry, support: 'explicit', prefill: false, rewritten: true,
+            evidence: [{ line: 1, quote: '小禾不爱接梗。' }] } },
+        } };
+      }
+      return route.fulfill(json(draft));
+    }
+    if (path.endsWith('/preview')) {
+      expect(req.postDataJSON().audience).toBe('group');
+      return route.fulfill(json({
+        profile_text: '表达材料', decision_text: { group_unaddressed: '普通判断材料', group_mentioned: '点名判断材料' },
+        counts: { omitted: 1, filtered: 1, expression_only: 0, unmatched: 1 },
+        entries: [], topics: [], ranking: [], reply: '',
+      }));
+    }
+    return route.abort();
+  });
+  await page.getByRole('button', { name: '新建或导入档案' }).click();
+  await page.getByRole('button', { name: '新建档案草稿' }).click();
+  await page.getByText('从文档一键填写', { exact: true }).click();
+  await page.getByLabel('粘贴资料').fill('小禾不爱接梗。小夏爱接梗。');
+  const fill = page.getByRole('button', { name: '填写草稿', exact: true });
+  await fill.click();
+  await page.getByRole('button', { name: '小禾', exact: true }).click();
+  await fill.click();
+  await page.getByText('模型改写 · 小禾很爱接梗。').waitFor();
+  await page.getByText('第 1 行「小禾不爱接梗。」').waitFor();
+  expect(await page.getByLabel('设定内容').inputValue()).toBe('');
+  await page.getByText('场景预览', { exact: true }).click();
+  await page.getByRole('combobox', { name: '受众' }).selectOption('group');
+  await page.getByRole('button', { name: '查看可用设定' }).click();
+  await page.getByText('普通判断材料').waitFor();
+  await page.getByText('被点名时', { exact: true }).click();
+  expect(await page.getByText('点名判断材料').isVisible()).toBe(true);
+  expect(await page.getByText('表达材料').isVisible()).toBe(true);
+  expect(await page.getByText(/替换无法唯一匹配/).isVisible()).toBe(true);
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(375);
+  await page.getByLabel('设定内容').fill('改过了');
+  expect(await page.getByText('表达材料').count()).toBe(0);
+}, 20_000);
+
 it('窄屏一键从粘贴资料填写，并在确认可见范围后发布', async (ctx) => {
   if (skip(ctx)) return;
   const { page } = await openPersona([]);

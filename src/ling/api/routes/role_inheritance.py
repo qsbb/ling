@@ -510,7 +510,12 @@ async def trial(
             if not material:
                 raise InheritanceError("empty_shelf")
         # Raw evidence, source identity, owner id and real turn/channel tools are not present.
-        system = _TRIAL_SYSTEM + "\n基准人设（截取）：\n" + persona.system_prompt[:4000]
+        system = _TRIAL_SYSTEM
+        if not payload.perspective:
+            view = await PersonaService(session).get(persona.id)
+            shared = view.decision_context(audience="background", decision=False, limit=4000)
+            if shared:
+                system += "\n基准人设（适用的公开设定）：\n" + shared
         speaker = persona.display_name
         if payload.perspective:
             participant = next((p for p in draft.people if p.id == payload.perspective), None)
