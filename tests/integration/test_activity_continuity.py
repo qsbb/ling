@@ -252,6 +252,25 @@ async def test_derived_memory_only_in_originating_dm_and_revocation_wins(logged_
         assert "self_timeline" not in ctx.sources()
 
 
+async def test_empty_search_does_not_complete_the_parent_intent(logged_in, monkeypatch):
+    from ling.infra.models import SelfExperienceRow
+    from ling.kernel import independent_activity as lane
+
+    aid = await new_activity(logged_in)
+
+    async def choose(_s, _r, _p, ctx, *, profile):
+        return {"action": "finish"} if ctx["上一步真实结果"] else {"action": "search", "query": "不存在的资料"}
+
+    monkeypatch.setattr(lane, "_decision", choose)
+    for rev in (0, 1):
+        await lane.step(logged_in.settings, None, activity_id=aid, revision=rev, clock=lambda: datetime.now(UTC))
+    async with session_scope() as db:
+        row = await db.get(ActivityRow, aid)
+        assert row.state == "paused" and not row.completion_evidence
+        assert row.checkpoint["outcome"] == "search_empty"
+        assert not await db.scalar(select(SelfExperienceRow.id).where(SelfExperienceRow.dedupe_key == f"activity:{aid}"))
+
+
 async def test_changed_source_requires_explicit_fresh_observation(logged_in, monkeypatch):
     from ling.domains.knowledge.service import KnowledgeService
     from ling.infra.models import KnowledgeItem

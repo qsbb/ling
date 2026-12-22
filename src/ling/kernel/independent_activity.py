@@ -1215,6 +1215,13 @@ async def step(
                     return
                 evidence = activity_search.summary(obs)
             else:
+                if not obs.get("items"):
+                    # An empty search is a genuine observation but cannot establish
+                    # fulfillment of the enclosing intent or trigger a completion notice.
+                    await svc.transition(
+                        row.id, "paused", checkpoint={**cp, "outcome": "search_empty"}, now=now,
+                    )
+                    return
                 evidence = f"本地资料检索返回 {len(obs['items'])} 条"
             await svc.transition(
                 row.id,

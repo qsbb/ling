@@ -90,7 +90,10 @@ async def on_completion(db, row):
             subject_id=notice.subject_id,
             window_id=notice.window_id,
             visibility="window_private",
-            goal=f"当时你说：{message.text[:500]}。你答应通知的那件事刚刚做完了，告诉原来的人。",
+            goal=(
+                f"当时你说：{message.text[:500]}。实际记录：{(row.completion_evidence or '')[:320]}。"
+                "按约向原来的人说明实际进展。检索返回条目不能证明找到了所需内容。"
+            ),
         )
 
 
