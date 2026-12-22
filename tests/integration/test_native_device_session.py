@@ -1,14 +1,18 @@
 """Exercise the shipped API and local driver's physical-output boundary without hardware."""
 
 import asyncio
+from dataclasses import replace
 
 from connectors.sdk.embodiment import NativeCall
 from sqlalchemy import select
 
 from ling.api.routes import embodiment
 from ling.domains.activity.service import ActivityService
+from ling.domains.persona.profile import PersonaProfile, ProfileEntry
+from ling.domains.persona.service import PersonaService, empty_persona_view
 from ling.infra.db import session_scope
 from ling.infra.models import Operation, utcnow
+from ling.kernel import independent_activity
 
 
 async def test_native_rounds_are_local_interruptible_and_receipted(logged_in, monkeypatch):
@@ -16,9 +20,23 @@ async def test_native_rounds_are_local_interruptible_and_receipted(logged_in, mo
     slow_started, slow_return = asyncio.Event(), asyncio.Event()
     playing, never_end = asyncio.Event(), asyncio.Event()
 
-    async def decide(settings, model, prompt, data, *, profile, speech_endpoint):
+    original = embodiment._decision
+
+    async def decide(settings, model, prompt, data, *, profile, speech_endpoint, **kwargs):
         assert profile == "dialogue.fast"
         assert speech_endpoint == "realtime:embodiment"
+        return await original(settings, model, prompt, data, profile=profile, speech_endpoint=speech_endpoint, **kwargs)
+
+    async def persona(self, snapshot):
+        return replace(empty_persona_view(), profile=PersonaProfile(entries=(
+            ProfileEntry(id="a", text="分享山路见闻", purposes=("dialogue",)),
+            ProfileEntry(id="b", text="非公开便签", audience="private"),
+            ProfileEntry(id="c", text="日程专用", purposes=("agenda",)),
+            ProfileEntry(id="d", text="仅限写作时参考", kind="example"),
+        )))
+
+    async def request(router, cfg, *, observation, **kwargs):
+        data = observation
         transcript_seen.append(data)
         text = data["本轮最终转写"]
         if text == "old":
@@ -61,6 +79,8 @@ async def test_native_rounds_are_local_interruptible_and_receipted(logged_in, mo
 
     await focus("public", "公开场次观察哨兵")
     monkeypatch.setattr(embodiment, "_decision", decide)
+    monkeypatch.setattr(PersonaService, "get_or_none", persona)
+    monkeypatch.setattr(independent_activity, "request_behavior", request)
     client = logged_in.client
     call = NativeCall(client, Device())
     await call.connect("test-device", "phone_call", microphone_granted=True)
@@ -74,6 +94,9 @@ async def test_native_rounds_are_local_interruptible_and_receipted(logged_in, mo
     slow_return.set()
     assert await delayed == {"state": "ignored"}
     assert physical == []
+    assert "分享山路见闻" in str(transcript_seen[0])
+    assert "仅限写作时参考" not in str(transcript_seen[0])
+    assert "日程专用" not in str(transcript_seen[0]) and "非公开便签" not in str(transcript_seen[0])
     assert transcript_seen[0]["当前可公开的活动"]["焦点"] == "公开场次观察哨兵"
     await focus("actor_private", "不可进入当前设备输入的其他私事")
     active = asyncio.create_task(call.observe(current, 0, "barge", final=True))

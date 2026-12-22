@@ -69,6 +69,9 @@ async def test_two_completions_one_prior_promise_one_receiver(logged_in, monkeyp
             else:
                 assert upstream["items"] and upstream["items"][0]["excerpt"] == "本地索引实存样本。"
                 answer = '{"action":"finish"}'
+        elif "输出 draft" in messages[0].content:
+            assert after
+            answer = "draft"
         elif packet.startswith("场景：") and "是否问句：" in packet:
             answer = '{"respond":true,"length":"normal","reason":"我愿意答应。"}'
         else:

@@ -8,6 +8,7 @@ import logging
 from collections.abc import Awaitable, Callable
 from datetime import datetime, timedelta
 from time import monotonic
+from typing import Literal
 
 from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -144,6 +145,7 @@ def action_formats(actions: list[str]) -> str:
 async def _decision(
     settings: Settings, router: ModelRouter | None, prompt: str, data: dict, *,
     profile: str, action_tools=(), wire_rows=None, timeout: float = 20.0, speech_endpoint: str | None = None,
+    persona_purpose: Literal["agenda", "dialogue"] | None = "agenda",
     reflection_menu: solitude.Menu | None = None, audience_bound: bool = False,
     recheck_authorization: Callable[[], Awaitable[None]] | None = None,
 ) -> dict:
@@ -156,10 +158,18 @@ async def _decision(
             test_mode_default=settings.test_mode,
             persona_id=settings.persona_id,
         ).effective()
-        persona = await PersonaService(session).get_or_none(PersonaIdSnapshot(cfg.persona_id))
-        context = {**_life_persona(persona), **data}
-        # Only this private decision can read the note. Never send it to a fallback.
-        if reflection_menu and reflection_menu.prior and await solitude.same_menu(session, settings, cfg, reflection_menu):
+        # Model routing does not grant access to role or private planning material.
+        context = dict(data)
+        if persona_purpose is not None:
+            persona = await PersonaService(session).get_or_none(PersonaIdSnapshot(cfg.persona_id))
+            if persona_purpose == "agenda":
+                context = {**_life_persona(persona), **data}
+            elif persona and (material := persona.decision_context(
+                purpose="dialogue", audience="background", limit=4000,
+            )):
+                context["适用设定"] = material
+        if (persona_purpose == "agenda" and reflection_menu and reflection_menu.prior
+                and await solitude.same_menu(session, settings, cfg, reflection_menu)):
             context["以前留给自己的话（可重新考虑）"] = reflection_menu.prior.render()
     if speech_endpoint is not None:
         cfg = cfg.for_speech(speech_endpoint)

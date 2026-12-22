@@ -10,6 +10,7 @@ from sqlalchemy import select
 
 from ling import worker
 from ling.domains.intent.service import IntentService
+from ling.domains.persona.service import PersonaService
 from ling.infra.db import dispose_engine, init_engine, session_scope
 from ling.infra.models import ActivityRow, Message, Window
 from ling.models.router import StreamOutcome
@@ -94,6 +95,7 @@ async def test_completion_notifies_only_a_confirmed_promise(linked, logged_in, m
             inputs = {}
         if isinstance(inputs, dict) and "已送达的发言" in inputs:
             picks.append(inputs)
+            assert set(inputs) == {"已送达的发言", "活动"}
             assert inputs["已送达的发言"] == statement
             assert {r["id"] for r in inputs["活动"]} == set(aids[:2])
             assert "私人诊疗记录" not in str(inputs)
@@ -106,6 +108,9 @@ async def test_completion_notifies_only_a_confirmed_promise(linked, logged_in, m
             )
         elif isinstance(inputs, dict) and "上一步真实结果" in inputs:
             reply = '{"action":"write"}'
+        elif "输出 draft" in messages[0].content:
+            assert completed
+            reply = "draft"
         elif packet.startswith("场景：") and "是否问句：" in packet:
             reply = '{"respond":true,"length":"normal","reason":"想接话"}'
         else:
@@ -130,7 +135,11 @@ async def test_completion_notifies_only_a_confirmed_promise(linked, logged_in, m
             )
             assert m.text == statement and m.delivery_confirmed_at is not None
     if case != "late_recognition":
-        await worker.drain_outbox(only_topic="activity.notice.recognize")
+        with monkeypatch.context() as scoped:
+            read = AsyncMock(return_value=None)
+            scoped.setattr(PersonaService, "get_or_none", read)
+            await worker.drain_outbox(only_topic="activity.notice.recognize")
+            read.assert_not_awaited()
     before = len(transport.sent)
 
     async def speech():

@@ -197,9 +197,11 @@ async def recognize(settings, router, data, *, decide):
         "只判断这句原话是否明确答应在这项委托完成时告知委托人，包括约好交付成品。"
         '兴趣、询问、仅保存、取消和指代不清都不算。只返回 {"promised":true} 或 {"promised":false}。',
         observation,
-        profile="dialogue.fast",
+        profile="dialogue.fast", persona_purpose=None,
     )
-    if verdict.get("promised") is not True:
+    if not isinstance(verdict.get("promised"), bool):
+        raise RuntimeError("委托承诺识别未返回选择")
+    if not verdict["promised"]:
         return
     async with session_scope() as db:
         w = await db.get(WorkRow, data["work"], with_for_update=True)

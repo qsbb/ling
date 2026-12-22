@@ -105,6 +105,7 @@ async def test_trial_checks_again_after_model_before_only_response(logged_in: Te
     body = {"message": "以后有什么打算？", "approved_target": target.json()}
     response = await env.client.post(url, json=body)
     assert len(seen) == 1 and SECRET in str(seen[0])
+    assert "你是 Ling" not in str(seen[0]) and "也可以只回复" in str(seen[0])
     if interrupt == "none":
         assert response.json()["reply"] == SECRET
     else:
