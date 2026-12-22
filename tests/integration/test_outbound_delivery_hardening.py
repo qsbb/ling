@@ -665,7 +665,9 @@ async def test_pending_delivery_is_resumed_once(
 
 
 @pytest.mark.usefixtures("enabled_group_replies")
-@pytest.mark.parametrize("start", ["legacy", "current", "pending_only", "unconfirmed", "full", "addressed"])
+@pytest.mark.parametrize("start", [
+    "legacy", "current", "pending_only", "unconfirmed", "full", "addressed", "unlimited", "window_unlimited",
+])
 async def test_pending_group_delivery_retains_the_first_parts_plan(
     logged_in: TestEnv, start: str,
 ) -> None:
@@ -675,6 +677,11 @@ async def test_pending_group_delivery_retains_the_first_parts_plan(
     fake = _FakeOneBot()
     connector = _install(logged_in, fake)
     window_ref = "onebot-hardening:group:100200301"
+    # The default is unlimited. Fill a finite, explicitly published limit for the cap cases.
+    if start in {"full", "addressed", "window_unlimited"}:
+        from tests.integration.test_memory_policy import _publish
+
+        await _publish(logged_in, {"dialogue": {"group_reply_delivery_enabled": True, "group_turn_budget": 2}})
     turn_id = "turn_pending_group"
     plan_id = f"plan_{turn_id}"
     actor_id = logged_in.settings.actor_id
@@ -721,10 +728,20 @@ async def test_pending_group_delivery_retains_the_first_parts_plan(
         from ling.settings.service import published_dialogue_policy
 
         occupied = 0
-        if start in {"full", "addressed"}:
-            occupied = (await published_dialogue_policy(session)).group_turn_budget
+        if start in {"full", "addressed", "unlimited", "window_unlimited"}:
+            limit_policy = (await published_dialogue_policy(session)).group_turn_budget
+            assert limit_policy == ("unlimited" if start == "unlimited" else 2)
+            if start == "window_unlimited":
+                from ling.infra.models import WindowDialogueOverride
+
+                session.add(WindowDialogueOverride(
+                    window_id=window.id, overrides={"group_turn_budget": "unlimited"},
+                    updated_by=logged_in.subject_id,
+                ))
+            # Fill the old implicit three-turn limit as well as both explicit two-turn limits.
+            occupied = 3 if start == "unlimited" else 2
             for i in range(occupied):
-                assert await reserve_turn(session, window.id, f"prior{i}", limit=occupied)
+                assert await reserve_turn(session, window.id, f"prior{i}", limit=limit_policy)
                 await settle_turn(session, window.id, f"prior{i}", confirmed=1, uncertain=False)
         pending = await service.record_pending(
             connector_id="onebot", actor_id=actor_id, subject_id=logged_in.subject_id,
