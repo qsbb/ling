@@ -190,10 +190,13 @@ jobs:
           LING_TEST_MODE: "1"
       - name: 对话记忆与主动投递时序验收
         if: matrix.shard == 1
-        # 这些用例依赖生产召回期限和默认实例投递，分段发送期间需避开其他测试重配同一实例。
-        # 与全量并行任务错开，但不放宽生产期限、不跳过原断言。
+        # 部分送达后的召回、撤回和入站确认都使用真实截止时间。
+        # 串行运行也能避免分段投递期间其他用例重配同一实例。
         run: >-
           pytest --durations=10 -n 0
+          tests/integration/test_memory_gist_partial_delivery.py
+          tests/integration/test_qqbot_self_recall.py
+          tests/integration/test_onebot_fresh_fixture.py::test_authority_and_no_retry_after_model_or_send
           tests/integration/test_memory_policy.py::test_bad_published_payload_falls_back_to_defaults
           tests/integration/test_independent_activity.py::test_delivery_completion_keeps_actual_result_and_uses_default_bot_route
           tests/integration/test_independent_onebot.py::test_group_handoff_checks_bot_and_expiration_but_accepts_namespace
@@ -212,6 +215,8 @@ jobs:
           --ignore=tests/integration/test_inbound_diagnostic_status.py
           --ignore=tests/integration/test_turn_mention_feedback.py
           --ignore=tests/integration/test_memory_gist_retrieval.py
+          --ignore=tests/integration/test_memory_gist_partial_delivery.py
+          --ignore=tests/integration/test_qqbot_self_recall.py
           --ignore=tests/integration/test_diagnostics.py
           --ignore=tests/integration/test_shared_arrangements.py
           --ignore=tests/integration/test_desktop_tasks.py
@@ -221,6 +226,7 @@ jobs:
           --deselect=tests/integration/test_media_read_execution.py::test_registration_returns_fast_while_video_is_held
           --deselect=tests/integration/test_dashboard_first_paint.py::test_dashboard_core_returns_while_diagnostics_are_still_waiting
           --deselect=tests/integration/test_dashboard_first_paint.py::test_one_timed_out_day_read_does_not_hold_the_phone_or_other_cards
+          --deselect=tests/integration/test_onebot_fresh_fixture.py::test_authority_and_no_retry_after_model_or_send
           --deselect=tests/integration/test_memory_policy.py::test_bad_published_payload_falls_back_to_defaults
           --deselect=tests/integration/test_independent_activity.py::test_delivery_completion_keeps_actual_result_and_uses_default_bot_route
           --deselect=tests/integration/test_independent_onebot.py::test_group_handoff_checks_bot_and_expiration_but_accepts_namespace
