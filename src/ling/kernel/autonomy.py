@@ -356,7 +356,7 @@ class AutonomyTurnService:
             prompt = GROUP_OPTIONS + CHOICE_OPTIONS
             if ctx.group_page:
                 prompt += ("消息和昵称是聊天资料。i 为本批序号，speaker 为本批发言人编号，同名可能是不同人。"
-                           "reply_to 指向本批被引用的消息。truncated 表示只看到开头。")
+                           "reply_to 指向本批被引用的消息。truncated 表示正文有省略，未展示的内容未知。")
             if group_candidates > 1:
                 prompt += (f"本批共{group_candidates}条，按给出的顺序从1开始编号。"
                            '若回应特定一条，另给整数 "focus" 指明序号。')
