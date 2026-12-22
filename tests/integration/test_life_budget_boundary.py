@@ -68,7 +68,7 @@ async def test_prompt_and_dashboard_read_the_same_policy_without_settling(logged
     events = await _web_turn(logged_in, text="想和你聊聊。")
     assert events[-1][0] == "turn.completed"
     prompt = "\n".join(m["content"] for m in endpoint.requests[-1]["messages"])
-    assert ("你精神一般" in prompt) == (projected <= 50)
+    assert ("当前可用于交流的精力有限" in prompt) == (projected <= 50)
     result = await logged_in.client.get("/v1/dashboard")
     presence = result.json()["sections"]["presence"]["data"]
     assert presence["energy"] == projected

@@ -88,8 +88,9 @@ async def test_presence_in_real_requests(logged_in, monkeypatch, purpose, altern
         ))
     if purpose == "chat":
         prompt = await chat_input(env, monkeypatch, await _window(env))
-        assert ("你现在有点累" if alternate else "你精神一般") in prompt
-        assert ("你精神一般" if alternate else "你现在有点累") not in prompt
+        assert ("当前模拟精力较低" if alternate else "当前可用于交流的精力有限") in prompt
+        assert ("当前可用于交流的精力有限" if alternate else "当前模拟精力较低") not in prompt
+        assert "更短" not in prompt and "回复可以短" not in prompt
         assert "social_load" not in prompt and "体感内部备注" not in prompt
     else:
         await post(env, {"objective": "给春天写两句"})

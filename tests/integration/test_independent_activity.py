@@ -640,7 +640,7 @@ async def test_share_reconsideration_reads_current_state_only_for_its_audience(
     await worker.handle_proactive_draft({})
     await worker.handle_proactive_dispatch({})
     earlier, later = [json.loads(prompt) for prompt in model.prompts]
-    assert earlier["当前精力"] == "在休息" and later["当前精力"] == "状态还行"
+    assert earlier["当前精力"] == "当前模拟精力较低" and later["当前精力"] == "当前交流状态正常"
     assert "好奇" in earlier["当前心情"] and "心情不错" in later["当前心情"]
     assert "好奇" not in later["当前心情"]
     for prompt in model.prompts:
