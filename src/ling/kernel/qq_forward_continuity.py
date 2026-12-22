@@ -198,10 +198,21 @@ async def _visible_read(session: AsyncSession, window: Window, entry: ReadObserv
     parts = split_window_ref(window.platform_reference)
     if (
         window.channel != "onebot" or window.archived or window.contact_unavailable
-        or window.platform_account_ref != entry.receiver or not parts or parts[0] != entry.instance
+        or not parts or parts[0] != entry.instance
         or window.visibility != ("subject_private" if parts[1] == "private" else "group_scope")
     ):
         return False
+    if window.platform_account_ref != entry.receiver:
+        # Bound reverse-WS groups deliberately omit the account on the window.
+        # Never infer it from the attachment alone or ignore a conflicting account.
+        if (window.platform_account_ref is not None or parts[1] != "group"
+                or entry.kind not in {"image", "emoji"} or not entry.platform_id):
+            return False
+        from ling.kernel.qq_viewport import QQViewport
+
+        view = QQViewport(window.id, window.actor_id, entry.instance, entry.receiver)
+        if not await view.matches_bound_group_message(session, entry.message_id, entry.platform_id):
+            return False
     if lock:
         # request_purge locks this subject before publishing its tombstone. A
         # late Open/digest cannot recreate a note between that fence and cleanup.
@@ -235,9 +246,12 @@ async def _visible_read(session: AsyncSession, window: Window, entry: ReadObserv
     if entry.kind in {"video", "image", "emoji", "audio"}:
         from ling.domains.media.service import MediaEvidenceService
 
-        if not attachment.evidence_id or not await MediaEvidenceService(
+        if not attachment.evidence_id:
+            return False
+        evidence = await MediaEvidenceService(
             session, actor_id=window.actor_id,
-        ).get(attachment.evidence_id, window_id=window.id, require_authorization=True):
+        ).get(attachment.evidence_id, window_id=window.id, require_authorization=True)
+        if not evidence or evidence.kind != entry.kind or evidence.subject_id != source.sender_subject_id:
             return False
     if parts[1] == "group":
         from ling.kernel.onebot_group_pilot import current_worker_source

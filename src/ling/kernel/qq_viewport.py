@@ -141,7 +141,7 @@ class QQViewport:
         """返回当前页的末尾序号。群聊首屏可以停在本次轮询选中的原件。"""
         return self._at[1] if self._at else 0
 
-    async def _query(self, db: AsyncSession, *, group_only: bool = False):
+    async def _query(self, db: AsyncSession, *, group_only: bool = False, require_binding: bool = False):
         w = await db.get(Window, self.window_id, populate_existing=True)
         if (not w or w.actor_id != self.actor_id or w.channel != "onebot" or w.archived
                 or w.contact_unavailable or not _stable_id(self.receiver)):
@@ -164,6 +164,8 @@ class QQViewport:
                      func.split_part(origin.result_ref, ":", 2) == mp.result_ref)
         bound = (await db.get(OneBotRecoveryReceiver, (w.actor_id, w.origin_instance_id),
                              populate_existing=True)) if w.origin_instance_id else None
+        if require_binding and (bound is None or w.trusted_instance_key != ("onebot", w.origin_instance_id)):
+            return None
         if bound is not None and bound.account_digest != _account_digest(self.receiver):
             return None
         if parts[1] == "private":
@@ -191,6 +193,12 @@ class QQViewport:
             ).correlate(Message).exists()
             base = base.where(or_(proof, and_(origin.id.is_(None), item)))
         return base
+
+    async def matches_bound_group_message(self, db: AsyncSession, local_id: str, platform_id: str) -> bool:
+        """A receiver-less window needs the current binding and the exact ordinary receipt."""
+        query = await self._query(db, group_only=True, require_binding=True)
+        row = await self._one(db, query, platform_id) if query is not None else None
+        return row is not None and row[0].id == local_id
 
     async def newer_group_inputs(self, db: AsyncSession, through: int) -> set[str] | None:
         """Use the exact same account proofs and visibility rules as the displayed page."""
