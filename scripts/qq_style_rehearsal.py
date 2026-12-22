@@ -59,7 +59,7 @@ def main():
     parser.add_argument("--print-input", action="store_true", help="Preview synthetic inputs without sending.")
     parser.add_argument("--send", action="store_true", help="Explicitly authorize the displayed model target.")
     args = parser.parse_args()
-    persona = args.persona_file.read_text(encoding="utf-8") if args.persona_file else "你是 Ling，喜欢观察生活。"
+    persona = args.persona_file.read_text(encoding="utf-8") if args.persona_file else ""
     if len(persona) > 6000:
         parser.error("persona text exceeds 6000 characters")
     selected = args.case or list(CASES)
@@ -67,7 +67,7 @@ def main():
     for case_id in selected:
         case = CASES[case_id]
         payloads[case_id] = [
-            {"role": "system", "content": persona + "\n\n" + case["instruction"]},
+            {"role": "system", "content": "\n\n".join(filter(None, (persona, case["instruction"])))},
             *({"role": role, "content": text} for role, text in case["turns"]),
         ]
     if args.print_input or not args.send:
