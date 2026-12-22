@@ -7,6 +7,7 @@ from ling.domains.persona.profile import (
     PersonaProfile,
     ProfileEntry,
     TopicPreference,
+    legacy_narrative,
     render_entries,
     topic_preferences,
     visible_entries,
@@ -26,6 +27,17 @@ def test_replacement_precedes_phase_but_follows_visibility(audience, group_old, 
         assert "保留" in decision and "保留" in reply
         assert ("旧句" in decision) == old and ("旧句" in reply) == old
         assert "新句" not in decision and ("新句" in reply) != old
+
+
+def test_replacements_use_the_original_even_when_removals_create_a_unique_match():
+    author = "先喝水。晚饭后喝水。"
+    first = ProfileEntry(id="a", text="等一等", replaces="先喝水。")
+    ambiguous = ProfileEntry(id="b", text="散步", replaces="喝水。")
+    for entries in [(first, ambiguous), (ambiguous, first)]:
+        assert legacy_narrative(author, entries) == "晚饭后喝水。"
+    overlap = ProfileEntry(id="c", text="稍后", replaces="先喝水")
+    assert legacy_narrative(author, [overlap, first]) == "晚饭后喝水。"
+    assert legacy_narrative("哈哈哈", [first.model_copy(update={"replaces": "哈哈"})]) == "哈哈哈"
 
 
 def test_whole_entry_or_nothing_and_keep_looking():

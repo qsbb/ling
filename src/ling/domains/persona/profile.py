@@ -149,11 +149,31 @@ def fit_lines(text: str, limit: int) -> str:
     return "\n".join(lines).strip()
 
 
-def legacy_narrative(text: str, entries: Iterable[ProfileEntry]) -> str:
+def without_replacements(text: str, entries: Iterable[ProfileEntry]) -> tuple[str, int]:
+    """Locate every quote in the immutable original, including overlapping occurrences."""
+    ranges = []
+    unmatched = 0
     for entry in entries:
-        if entry.replaces and text.count(entry.replaces) == 1:
-            text = text.replace(entry.replaces, "", 1)
-    return text.strip()
+        quote = entry.replaces
+        if not quote:
+            continue
+        start = text.find(quote)
+        if start == -1 or text.find(quote, start + 1) != -1:
+            unmatched += 1
+        else:
+            ranges.append((start, start + len(quote)))
+    kept = []
+    cursor = 0
+    for start, end in sorted(ranges):
+        if start > cursor:
+            kept.append(text[cursor:start])
+        cursor = max(cursor, end)
+    kept.append(text[cursor:])
+    return "".join(kept).strip(), unmatched
+
+
+def legacy_narrative(text: str, entries: Iterable[ProfileEntry]) -> str:
+    return without_replacements(text, entries)[0]
 
 
 def topic_preferences(

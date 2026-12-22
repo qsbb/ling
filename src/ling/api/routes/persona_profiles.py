@@ -24,6 +24,7 @@ from ling.domains.persona.profile import (
     fit_entries,
     topic_preferences,
     visible_entries,
+    without_replacements,
 )
 from ling.domains.persona.profile_import import (
     MAX_DOCUMENT_BYTES,
@@ -232,7 +233,7 @@ async def preview(
         "filtered": len(profile.entries) - len(visible),
         "expression_only": sum(e.expression_only for e in visible),
         "omitted": len(eligible) - len(entries),
-        "unmatched": sum(bool(e.replaces) and view.system_prompt.count(e.replaces) != 1 for e in visible),
+        "unmatched": without_replacements(view.system_prompt, visible)[1],
     }
     topics = topic_preferences(
         profile, base.traits.get("interests") if base else None, audience=body.audience,
