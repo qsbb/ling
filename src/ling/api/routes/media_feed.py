@@ -16,9 +16,8 @@ from ling.domains.media import feed, slot
 from ling.domains.media.budget import finish_video_call, reserve_video_call
 from ling.domains.persona.profile import (
     TopicName,
-    render_entries,
+    media_material,
     topic_preferences,
-    visible_entries,
 )
 from ling.domains.persona.service import PersonaIdSnapshot, PersonaService
 from ling.domains.world import bili_watch
@@ -104,9 +103,9 @@ async def select_feed(
         selection_state = "failed"
         try:
             async with timeout(30):
-                narrative = render_entries(visible_entries(
-                    profile, purpose="media", audience="background", decision=True,
-                ), limit=4000)
+                narrative, _ = media_material(
+                    profile, persona.traits.get("interests") if persona else None, audience="background",
+                )
                 chosen = await feed.choose_video(
                     ranked=ranked, persona=narrative, router=models, config=effective,
                 )

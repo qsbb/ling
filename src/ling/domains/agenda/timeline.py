@@ -1984,7 +1984,7 @@ async def build_persona_projection(
         narrative = legacy_narrative(persona.system_prompt or "", entries)
         for motive in motivation_excerpts(narrative):
             include("personality", motive)
-        traits = persona.traits
+        traits = persona.traits_for(entries)
         preferences = topic_preferences(
             profile, traits.get("interests"), audience="background", purpose="agenda",
         )
@@ -1992,7 +1992,7 @@ async def build_persona_projection(
         for topic in preferences:
             include("interests", f"{labels[topic.preference]}：{topic.name}")
         for key in sorted(traits):
-            if key == "interests" and (preferences or (profile and not profile.inherit_interests)):
+            if key == "interests" and preferences:
                 continue
             value = traits[key]
             if value is not None and str(value).strip():

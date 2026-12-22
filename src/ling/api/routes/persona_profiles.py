@@ -22,6 +22,7 @@ from ling.domains.persona.profile import (
     Purpose,
     TopicName,
     fit_entries,
+    media_material,
     topic_preferences,
     visible_entries,
     without_replacements,
@@ -220,7 +221,10 @@ async def preview(
     visible = visible_entries(profile, purpose=body.purpose, audience=body.audience)
     expression = body.purpose in {"dialogue", "proactive"}
     eligible = tuple(e for e in visible if expression or not e.expression_only)
-    text, entries = fit_entries(eligible, limit=4000 if body.purpose == "media" else 12_000)
+    if body.purpose == "media":
+        text, entries = media_material(profile, view.traits.get("interests"), audience=body.audience)
+    else:
+        text, entries = fit_entries(eligible, limit=12_000)
     scenario = body.audience if body.purpose == "dialogue" and body.audience in {"private", "group"} else None
     profile_text = view.decision_context(
         scenario, purpose=body.purpose, audience=body.audience, decision=False,

@@ -96,9 +96,7 @@ def _life_persona(persona: PersonaView | None) -> dict:
     narrative = legacy_narrative(persona.system_prompt, entries)
     core = fit_lines(narrative, 1600)
     extra = [s for s in motivation_excerpts(narrative) if s not in core]
-    traits = dict(persona.traits)
-    if persona.profile and not persona.profile.inherit_interests:
-        traits.pop("interests", None)
+    traits = persona.traits_for(entries)
     material = {
         "角色": core,
         "适用设定": profile,

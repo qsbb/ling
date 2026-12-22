@@ -176,6 +176,37 @@ def legacy_narrative(text: str, entries: Iterable[ProfileEntry]) -> str:
     return without_replacements(text, entries)[0]
 
 
+def inherited_interests(
+    profile: PersonaProfile | None, legacy: object, entries: Iterable[ProfileEntry],
+) -> tuple[str, ...]:
+    """Resolve legacy interests against this audience's authored preferences, including conditions."""
+    if (profile and not profile.inherit_interests) or not isinstance(legacy, list):
+        return ()
+    covered = {term for entry in entries if entry.topic and not entry.expression_only for term in entry.topic.terms}
+    result: list[str] = []
+    for value in legacy:
+        if not isinstance(value, str) or not 0 < len(value.strip()) <= 80:
+            continue
+        term = normalize_topic(value)
+        if term not in covered:
+            covered.add(term)
+            result.append(value.strip())
+    return tuple(result)
+
+
+def media_material(
+    profile: PersonaProfile | None, legacy: object, *, audience: Audience,
+) -> tuple[str, tuple[ProfileEntry, ...]]:
+    """The preview and the real choice see the same complete entries and inherited interests."""
+    entries = visible_entries(profile, purpose="media", audience=audience, decision=True)
+    text, included = fit_entries(entries, limit=4000)
+    for name in inherited_interests(profile, legacy, entries):
+        line = f"【沿用的兴趣】{name}"
+        if len(text) + bool(text) + len(line) <= 4000:
+            text = f"{text}\n{line}" if text else line
+    return text, included
+
+
 def topic_preferences(
     profile: PersonaProfile | None, legacy: object, *, audience: Audience,
     purpose: Purpose = "media",
@@ -192,12 +223,6 @@ def topic_preferences(
             aliases = tuple(dict.fromkeys((*prior.aliases, *item.aliases)))
             item = prior.model_copy(update={"aliases": aliases[:12]})
         unique[key] = item
-    if (profile is None or profile.inherit_interests) and isinstance(legacy, list):
-        overridden = {term for item in unique.values() for term in item.terms}
-        for name in legacy:
-            if not isinstance(name, str) or not 0 < len(name.strip()) <= 80:
-                continue
-            term = normalize_topic(name)
-            if term not in overridden:
-                unique.setdefault((term, "like"), TopicPreference(name=name))
+    for name in inherited_interests(profile, legacy, entries):
+        unique[(normalize_topic(name), "like")] = TopicPreference(name=name)
     return tuple(unique.values())

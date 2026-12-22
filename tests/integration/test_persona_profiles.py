@@ -367,7 +367,9 @@ async def test_video_choice_and_content_receipt_use_the_same_id(logged_in, monke
         yield Provider()
 
     async def decide(config, *, profile, messages, **kwargs):
-        allowed[:] = [item["video_id"] for item in json.loads(messages[-1].content)]
+        candidates = json.loads(messages[-1].content)
+        allowed[:] = [item["video_id"] for item in candidates]
+        assert candidates and all(set(item) == {"video_id", "title", "topics"} for item in candidates)
         assert "她喜欢旧地图" in messages[0].content
         yield ModelChunk(delta=chosen), StreamOutcome()
         yield ModelChunk(done=True), StreamOutcome(text=chosen)

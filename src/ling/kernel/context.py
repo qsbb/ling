@@ -1128,9 +1128,10 @@ class ContextCompiler:
         # A shared request may see only what is suitable for choosing and speaking.
         behavior_entries = tuple(entry for entry in dialogue_entries if not entry.expression_only)
         profile_text = render_entries(behavior_entries if choose_in_reply or choosing_group else dialogue_entries)
+        trait_text = format_traits(persona.traits_for(dialogue_entries))
         persona_text = "\n\n".join(
             part for part in (
-                legacy_narrative(persona.system_prompt, dialogue_entries), format_traits(persona.traits), profile_text,
+                legacy_narrative(persona.system_prompt, dialogue_entries), trait_text, profile_text,
             ) if part
         )
         if dialogue_entries:
@@ -1159,7 +1160,7 @@ class ContextCompiler:
         # 空人设**不自动补默认值**：清空是用户的明确动作，替他塞回默认等于把
         # 他的删除操作悄悄撤销。改为记进 meta + 日志，让"人设为空"这件事可被
         # 看见、可被查（`persona_empty`）。
-        persona_empty = view_is_empty(persona, profile_text=profile_text)
+        persona_empty = view_is_empty(persona, profile_text=profile_text, entries=dialogue_entries)
         compiled_meta["persona_empty"] = persona_empty
         compiled_meta["persona_chars"] = len(persona_text)
         group_scenarios = None
@@ -3329,7 +3330,7 @@ class ContextCompiler:
         if recall_offer:
             behavior_text = "\n\n".join(part for part in (
                 legacy_narrative(persona.system_prompt, dialogue_entries),
-                format_traits(persona.traits), render_entries(behavior_entries),
+                trait_text, render_entries(behavior_entries),
             ) if part)
             recall_persona = "\n".join(
                 behavior_text if c.lane == "persona" else c.text

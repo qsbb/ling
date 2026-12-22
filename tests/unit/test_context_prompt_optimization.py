@@ -840,3 +840,17 @@ async def test_turn_measures_recall_inside_compile(tmp_path, run_turn, monkeypat
         if state == "timeout":
             # ContextCompiler defaults to 2.5 s. Event-loop timers can fire one clock tick early.
             assert measured_ms >= (2.5 - time.get_clock_info("monotonic").resolution) * 1000
+
+
+@pytest.mark.parametrize("inherit", [False, True])
+async def test_old_interests_match_in_choice_and_compiled_reply(inputs, inherit):
+    from ling.domains.persona.profile import PersonaProfile
+
+    inputs.persona = replace(
+        inputs.persona, traits={"interests": ["旧兴趣标记"], "tone": "保留其他特质"},
+        profile=PersonaProfile(inherit_interests=inherit),
+    )
+    compiled = await inputs.compile()
+    for text in (inputs.persona.decision_context("private"), "\n".join(_system_texts(compiled))):
+        assert "保留其他特质" in text
+        assert ("旧兴趣标记" in text) is inherit

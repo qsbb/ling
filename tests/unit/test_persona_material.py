@@ -91,3 +91,33 @@ def test_shared_private_choice_excludes_only_visible_examples():
     assert not available(line)
     assert available(line.model_copy(update={"kind": "preference"}))
     assert available(line.model_copy(update={"audience": "owner"}))
+
+
+def test_scoped_and_conditional_preferences_replace_old_aliases_only_where_visible():
+    topic = TopicPreference(name="胶片", aliases=("底片",), preference="avoid")
+    rule = ProfileEntry(id="private", text="这件事我会绕开", condition="只在雨天",
+                        topic=topic, section="interests", audience="private")
+    profile = PersonaProfile(entries=(rule,))
+    legacy = ["底片", "陶艺", "陶艺"]
+    view = replace(empty_persona_view(), traits={"interests": legacy}, profile=profile)
+    for decision in (True, False):
+        private = view.decision_context("private", decision=decision)
+        group = view.decision_context("group_unaddressed", decision=decision)
+        assert "只在雨天" in private and "底片" not in private and "陶艺" in private
+        assert "底片" in group and "只在雨天" not in group
+    assert [p.name for p in topic_preferences(profile, legacy, audience="private")] == ["陶艺"]
+    assert [p.name for p in topic_preferences(profile, legacy, audience="group")] == ["底片", "陶艺"]
+    assert view.traits["interests"] == ["底片", "陶艺", "陶艺"]
+
+
+def test_video_request_carries_only_applicable_interests():
+    from ling.domains.persona.profile import media_material
+
+    maps = ProfileEntry(id="maps", text="以前收藏过地图", section="interests",
+                        topic=TopicPreference(name="地图", preference="neutral"))
+    legacy = ["地图", "木工", "木工"]
+    for inherit in (False, True):
+        profile = PersonaProfile(entries=(maps,), inherit_interests=inherit)
+        text, entries = media_material(profile, legacy, audience="background")
+        assert entries == (maps,) and "一般：地图" in text and "沿用的兴趣】地图" not in text
+        assert text.count("木工") == int(inherit)

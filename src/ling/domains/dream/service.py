@@ -1035,9 +1035,7 @@ class DreamService:
         if persona is None:
             return "她", {}
         traits: dict[str, object] = {}
-        for key, value in persona.traits.items():
-            if key == "interests" and persona.profile and not persona.profile.inherit_interests:
-                continue
+        for key, value in persona.traits_for().items():
             traits[str(key)] = value
             if len(traits) >= MAX_PERSONA_TRAITS:
                 break

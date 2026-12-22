@@ -24,6 +24,7 @@ from ling.domains.persona.profile import (
     TopicName,
     TopicPreference,
     fit_lines,
+    inherited_interests,
     legacy_narrative,
     normalize_topic,
     render_entries,
@@ -104,6 +105,19 @@ class PersonaView:
             self.profile, purpose="proactive", audience="private", decision=False,
         ), limit=limit)
 
+    def traits_for(self, entries: tuple[ProfileEntry, ...] = ()) -> dict:
+        """Render old preferences only where they have not been replaced. Keep the author's data intact."""
+        if not self.profile or "interests" not in self.traits:
+            return self.traits
+        traits = dict(self.traits)
+        legacy = traits.pop("interests")
+        if isinstance(legacy, list):
+            if remaining := inherited_interests(self.profile, legacy, entries):
+                traits["interests"] = list(remaining)
+        elif self.profile.inherit_interests:
+            traits["interests"] = legacy
+        return traits
+
     def decision_context(
         self,
         scenario: str | None = None,
@@ -121,7 +135,7 @@ class PersonaView:
         if audience is None:
             audience = "private" if scenario == "private" else "group"
         visible = visible_entries(self.profile, purpose=purpose, audience=audience)
-        parts = [legacy_narrative(self.system_prompt, visible), format_traits(self.traits)]
+        parts = [legacy_narrative(self.system_prompt, visible), format_traits(self.traits_for(visible))]
         entries = tuple(e for e in visible if not decision or not e.expression_only)
         parts.extend(f"- {item}" for item in self.boundaries or [])
         if scenario and (hint := render(self.scenario_prompts, scenario)):
@@ -218,11 +232,13 @@ def empty_persona_view(persona_id: str = "") -> PersonaView:
     )
 
 
-def view_is_empty(view: PersonaView, *, profile_text: str = "") -> bool:
+def view_is_empty(
+    view: PersonaView, *, profile_text: str = "", entries: tuple[ProfileEntry, ...] = (),
+) -> bool:
     """`PersonaView` 版本：注入侧与 API 都用它，不各自拆字段。"""
     return not profile_text and persona_is_empty(
         system_prompt=view.system_prompt,
-        traits=view.traits,
+        traits=view.traits_for(entries),
         boundaries=view.boundaries,
     )
 
