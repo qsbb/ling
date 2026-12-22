@@ -115,7 +115,6 @@ from ling.infra.models import (
     CoreMemoryRow,
     DayPlanRow,
     MemoryRow,
-    RelationshipState,
     SceneCommitRow,
     ScheduleIntentionRow,
     ScheduleSegmentRow,
@@ -269,9 +268,9 @@ FUTURE_INTENT_TOKEN_LIMIT = 600
 
 # ---------------------------------------------------------------- 记忆区
 #
-# 四桶：已过事实闸的自我经历 / 核心记忆 / 关系定性摘要 / owner 已授权的结构化
+# 四桶：已过事实闸的自我经历 / 核心记忆 / 关系资料 / owner 已授权的结构化
 # 摘要。它们都**不是**聊天原文：经历是摘要、核心记忆是 owner 写的短条目、
-# 关系只给定性标签、结构化摘要只给 `slot：value`。
+# 关系只读可用材料、结构化摘要只给 `slot：value`。
 MEMORY_TOKEN_LIMIT = 400
 MEMORY_MAX_CORE = 6
 MEMORY_MAX_RELATIONSHIP = 1
@@ -315,9 +314,7 @@ PREPARATION_MIN_GAP_MINUTES = 30
 # 优先，超预算时先删可选场景与口癖细节。这些条数是**工程初值**，不是研究结论。
 PERSONA_TOKEN_LIMIT = 400
 PERSONA_MAX_ITEMS = 4  # 每类先限条数，再按优先级压 token
-PERSONA_MAX_ITEM_CHARS = 60  # 单条长度上限（先截断再加长裁剪）
-PERSONA_MAX_RELATIONSHIPS = 2
-PERSONA_MAX_SCENARIO_RULES = 2
+PERSONA_MAX_ITEM_CHARS = 60  # 超长设定整条略过，不能只保留主句
 # 缺字段的占位。**不能**从空白处编人格。
 PERSONA_UNKNOWN = "未知"
 # token 估算口径：复用项目里预算裁剪那把"尺子"，并**如实**说明它只是粗略估算。
@@ -397,30 +394,6 @@ _SCENE_LABELS: dict[str, str] = {
     "errand": "在外面办事",
     "unknown": "不知道在做什么",
 }
-
-# 场景键 → 展示标签（只影响 prompt 那行字怎么读，不是判定规则）。
-# 这里**不 import persona 域**：域边界闸门不允许跨域 import 实现。
-_SCENARIO_LABELS: dict[str, str] = {
-    "private": "私聊",
-    "group": "群聊",
-    "group_mentioned": "群里被点名",
-    "group_unaddressed": "群里没被点名",
-}
-# 稳定顺序：先取最贴近日程的场景覆盖，其余按键名排序（确定性优先）。
-_SCENARIO_ORDER: tuple[str, ...] = (
-    "private",
-    "group",
-    "group_mentioned",
-    "group_unaddressed",
-)
-
-# 关系数值只做**定性**投影：设计 §3 明确"不含信任数值"。
-_FAMILIARITY_LEVELS: tuple[tuple[float, str], ...] = (
-    (0.7, "很熟"),
-    (0.4, "比较熟"),
-    (0.15, "有点熟"),
-)
-_FAMILIARITY_DEFAULT = "还生疏"
 
 # ---------------------------------------------------------------- 声称与短 ID
 #
@@ -1921,75 +1894,6 @@ def _trait_bucket(key: str) -> str:
     return "personality"
 
 
-def _familiarity_level(value: float) -> str:
-    for threshold, label in _FAMILIARITY_LEVELS:
-        if value >= threshold:
-            return label
-    return _FAMILIARITY_DEFAULT
-
-
-def _scenario_rules(overrides: dict[str, str]) -> list[str]:
-    """``scenario_prompts`` 里**写过的**场景覆盖 → 短规则（只取前 N 条）。
-
-    这里**不 import persona 域**（域边界闸门不允许跨域 import 实现），所以只有
-    一份"键 → 展示标签"的映射：它只影响 prompt 里那行字怎么读，不影响任何判定。
-    未知键直接用键名，不丢信息。
-    """
-    if not overrides:
-        return []
-    ordered = [key for key in _SCENARIO_ORDER if key in overrides]
-    ordered.extend(
-        sorted(key for key in overrides if key not in _SCENARIO_ORDER)
-    )
-    rules: list[str] = []
-    for key in ordered:
-        text = overrides[key].strip()
-        if not text:
-            continue
-        rules.append(
-            f"{_SCENARIO_LABELS.get(key, key)}：{_short(text, PERSONA_MAX_ITEM_CHARS)}"
-        )
-        if len(rules) >= PERSONA_MAX_SCENARIO_RULES:
-            break
-    return rules
-
-
-async def _persona_relationships(session: AsyncSession, actor_id: str) -> list[str]:
-    """1–2 段重要关系的**定性**摘要（不含他人标识、私聊细节与信任数值）。"""
-    from ling.settings.user_preferences import owner_subject_id
-
-    owner = await owner_subject_id(session)
-    rows = list(
-        (
-            await session.execute(
-                select(RelationshipState)
-                .where(RelationshipState.actor_id == actor_id)
-                .order_by(
-                    RelationshipState.familiarity.desc(),
-                    RelationshipState.trust.desc(),
-                    RelationshipState.subject_id,
-                )
-                .limit(PERSONA_MAX_RELATIONSHIPS)
-            )
-        ).scalars()
-    )
-    summaries: list[str] = []
-    for row in rows:
-        label = (
-            "当前主要对话者"
-            if owner and str(row.subject_id) == owner
-            else "另一位亲近的人"
-        )
-        bits = [f"{label}：{_familiarity_level(float(row.familiarity or 0.0))}"]
-        boundaries = [
-            str(item).strip() for item in (row.boundaries or []) if str(item).strip()
-        ]
-        if boundaries:
-            bits.append(f"边界 {len(boundaries)} 条，例如 {_short(boundaries[0], 24)}")
-        summaries.append("；".join(bits))
-    return summaries
-
-
 async def _persona_situation(
     session: AsyncSession, actor_id: str, now: datetime
 ) -> list[str]:
@@ -2013,13 +1917,22 @@ async def _persona_situation(
 
 
 def motivation_excerpts(narrative: str) -> list[str]:
-    """从人设正文保留简短、自述的动机或习惯，包括同句中的例外。"""
+    """旧正文仅摘取可识别的短自述，连同紧接着的例外。新档案按作者所写整条取用。"""
     items: list[str] = []
-    for sentence in re.split(r"[。！？!?\n]", narrative):
-        text = sentence.strip()
+    sentences = [s.strip() for s in re.split(r"[。！？!?\n]", narrative) if s.strip()]
+    for i, text in enumerate(sentences):
         if not re.match(r"^(?:我|她|他)(?:平时|通常|一直|其实|总是|更|最|很|不太|不)?"
                         r"(?:喜欢|偏爱|重视|在意|习惯|希望|想要|宁愿|享受|热爱|讨厌|倾向)", text):
             continue
+        # Never retain a leading preference when its qualification would not fit.
+        for j in range(i + 1, len(sentences)):
+            following = sentences[j]
+            if not (re.match(r"^(?:但|不过|只是|除非|只有|只在|仅在|如果|可是|然而|唯独)", following)
+                    or following.endswith(("除外", "例外"))):
+                break
+            text += "。" + following
+            if len(text) > PERSONA_MAX_ITEM_CHARS:
+                break
         if len(text) <= PERSONA_MAX_ITEM_CHARS and text not in items:
             items.append(text)
             if len(items) == PERSONA_MAX_ITEMS:
@@ -2034,21 +1947,7 @@ async def build_persona_projection(
     actor_id: str | None = None,
     now: datetime | None = None,
 ) -> PersonaProjection:
-    """人设 → 有界、确定性的结构化投影（设计 §3「persona_summary 构造」）。
-
-    几点是**硬约束**，不是风格选择：
-
-    - **不塞完整 ``system_prompt``**：正文可能几千字，每晚全文截断喂进去既超预算、
-      又把安全边界和写作风格混在一起。保留作者的简短动机自述和
-      结构化短项（``traits`` / ``boundaries`` / ``scenario_prompts``）。
-    - **缺字段写"未知"**：空白处不编人格。
-    - **先限条数、单条长度，再压到 ≤400 输入 token**：超预算时按固定优先级
-      先删可选场景与口癖细节，**绝不先挤掉**边界、价值观与作息相关习惯。
-    - ``traits`` 是使用者自由填的 dict，所以只按稳定的键名关键词归类；
-      认不出的键归"性格/风格"（不丢信息）。
-    - 关系只做定性摘要：不带他人标识、私聊细节或信任数值（设计 §3 关系上限）。
-    - token 数是**粗略估算**并如实标注（:data:`PERSONA_ESTIMATE_METHOD`）。
-    """
+    """生成日程所需的简短设定。兼容旧字段，不带聊天指令、私人关系或完整人设。"""
     from ling.domains.persona.service import (
         PersonaIdSnapshot,
         PersonaService,
@@ -2062,80 +1961,56 @@ async def build_persona_projection(
     actor = actor_id or _settings_actor_id()
     persona = await PersonaService(session).get_or_none(PersonaIdSnapshot(persona_id))
 
-    name = ""
-    traits: dict[str, object] = {}
-    boundary_items: list[str] = []
-    scenario_overrides: dict[str, str] = {}
-    if persona is not None:
-        name = _short(str(persona.display_name or persona.name or "").strip(), 24)
-        if isinstance(persona.traits, dict):
-            traits = {str(key): value for key, value in persona.traits.items()}
-        boundary_items = [
-            _short(str(item).strip(), PERSONA_MAX_ITEM_CHARS)
-            for item in (persona.boundaries or [])
-            if str(item).strip()
-        ]
-        if isinstance(persona.scenario_prompts, dict):
-            scenario_overrides = {
-                str(key): str(value)
-                for key, value in persona.scenario_prompts.items()
-                if str(value).strip()
-            }
-
+    name = _short(str(persona.display_name or persona.name or "").strip(), 24) if persona else ""
     identity = f"称呼：{name}" if name else PERSONA_UNKNOWN
+    sections: dict[str, list[str]] = {key: [] for key in _PERSONA_SECTION_KEYS}
+    truncated = False
+    omitted = "另有设定未展开"
 
-    buckets: dict[str, list[str]] = {
-        "personality": [],
-        "values": [],
-        "habits": [],
-        "interests": [],
-    }
-    for key in sorted(traits):
-        value = traits[key]
-        if value is None or value == "":
-            continue
-        text = _short(str(value).strip(), PERSONA_MAX_ITEM_CHARS)
-        if not text:
-            continue
-        bucket = _trait_bucket(key)
-        if len(buckets[bucket]) >= PERSONA_MAX_ITEMS:
-            continue
-        buckets[bucket].append(f"{_short(key, 16)}：{text}")
+    def include(key: str, text: str) -> None:
+        nonlocal truncated
+        if not text or len(text) > PERSONA_MAX_ITEM_CHARS or len(sections[key]) >= PERSONA_MAX_ITEMS:
+            truncated = True
+            if not sections[key] and key in {"values", "habits", "boundaries"}:
+                sections[key].append(omitted)
+            return
+        if sections[key] == [omitted]:
+            sections[key].clear()
+        if text not in sections[key]:
+            sections[key].append(text)
 
-    entries = visible_entries(
-        persona.profile if persona else None, purpose="agenda", audience="background", decision=True,
-    )
-    motives = motivation_excerpts(legacy_narrative(persona.system_prompt or "", entries)) if persona else []
-    if persona is not None and persona.profile is not None:
+    if persona is not None:
         profile = persona.profile
+        entries = visible_entries(profile, purpose="agenda", audience="background")
+        for item in persona.boundaries or []:
+            if str(item).strip():
+                include("boundaries", str(item).strip())
+        for entry in entries:
+            if entry.expression_only or (entry.topic and not entry.condition):
+                continue
+            bucket = {
+                "values": "values", "interests": "interests", "relationships": "relationships", "action": "habits",
+            }.get(entry.section or "", "personality")
+            include(bucket, render_entries((entry,), limit=PERSONA_MAX_ITEM_CHARS))
+
+        narrative = legacy_narrative(persona.system_prompt or "", entries)
+        for motive in motivation_excerpts(narrative):
+            include("personality", motive)
+        traits = persona.traits
         preferences = topic_preferences(
             profile, traits.get("interests"), audience="background", purpose="agenda",
         )
-        if preferences or not profile.inherit_interests:
-            labels = {"like": "喜欢", "neutral": "一般", "avoid": "倾向避开"}
-            buckets["interests"] = [
-                _short(f"{labels[topic.preference]}：{topic.name}", PERSONA_MAX_ITEM_CHARS)
-                for topic in preferences[:PERSONA_MAX_ITEMS]
-            ]
-        for entry in entries:
-            if entry.topic and not entry.condition:
+        labels = {"like": "喜欢", "neutral": "一般", "avoid": "倾向避开"}
+        for topic in preferences:
+            include("interests", f"{labels[topic.preference]}：{topic.name}")
+        for key in sorted(traits):
+            if key == "interests" and (preferences or (profile and not profile.inherit_interests)):
                 continue
-            bucket = {"values": "values", "interests": "interests", "action": "habits"}.get(
-                entry.section or "", "personality",
-            )
-            if len(buckets[bucket]) < PERSONA_MAX_ITEMS:
-                buckets[bucket].append(render_entries((entry,), limit=PERSONA_MAX_ITEM_CHARS))
+            value = traits[key]
+            if value is not None and str(value).strip():
+                include(_trait_bucket(key), f"{key}：{str(value).strip()}")
 
-    sections: dict[str, list[str]] = {
-        "personality": (motives + buckets["personality"])[:PERSONA_MAX_ITEMS],
-        "values": buckets["values"],
-        "habits": buckets["habits"],
-        "interests": buckets["interests"],
-        "boundaries": boundary_items[:PERSONA_MAX_ITEMS],
-        "scenario_rules": _scenario_rules(scenario_overrides),
-        "relationships": await _persona_relationships(session, actor),
-        "situation": await _persona_situation(session, actor, moment),
-    }
+    sections["situation"] = await _persona_situation(session, actor, moment)
     for key in _PERSONA_SECTION_KEYS:
         if not sections[key]:
             sections[key] = [PERSONA_UNKNOWN]
@@ -2144,34 +2019,16 @@ async def build_persona_projection(
         return {"name": name, "identity": identity, **{k: list(v) for k, v in sections.items()}}
 
     estimate = _estimate_projection_tokens(payload())
-    truncated = False
 
-    # ① 先按固定优先级删**条数**（每类至少留一条，留的是优先级最高的那条）。
-    for key in _PERSONA_TRIM_ORDER:
-        while estimate > PERSONA_TOKEN_LIMIT and len(sections[key]) > 1:
-            sections[key] = sections[key][:-1]
+    # Preserve higher-priority constraints by dropping whole optional items first.
+    for key in (*_PERSONA_TRIM_ORDER, "habits", "values", "boundaries"):
+        while estimate > PERSONA_TOKEN_LIMIT and sections[key] not in ([PERSONA_UNKNOWN], [omitted]):
+            if len(sections[key]) > 1:
+                sections[key].pop()
+            else:
+                sections[key] = [omitted]
             truncated = True
             estimate = _estimate_projection_tokens(payload())
-
-    # ② 再压**单条长度**（可选段先压，边界/价值观/习惯最后压，但一样要压）：
-    #    极端的长文本只能截断，不能靠"删掉边界"来省预算。
-    for limit in (40, 24, 12):
-        if estimate <= PERSONA_TOKEN_LIMIT:
-            break
-        for key in (*_PERSONA_TRIM_ORDER, "values", "habits", "boundaries"):
-            sections[key] = [_short(item, limit) for item in sections[key]]
-        truncated = True
-        estimate = _estimate_projection_tokens(payload())
-
-    # ③ 极端兜底（例如边界本身就超长）：每类留一条压到 12 字，称呼也压短。
-    #    保证"≤400"是硬保证，而不是"大概能过"。
-    if estimate > PERSONA_TOKEN_LIMIT:
-        for key in _PERSONA_SECTION_KEYS:
-            sections[key] = [_short(sections[key][0], 12)]
-        name = _short(name, 8)
-        identity = _short(identity, 16)
-        truncated = True
-        estimate = _estimate_projection_tokens(payload())
 
     return PersonaProjection(
         identity=identity,
@@ -2485,7 +2342,7 @@ class MemoryZone:
     四桶的优先级（预算不够时先删后面的）：
 
     1. ``evidenced_experiences``——已过事实闸的自我经历，解释"今天从哪儿接着过"；
-    2. ``relationship_notes``——只给定性标签（熟悉度/边界例子），不带他人标识；
+    2. ``relationship_notes``——保留兼容字段，不根据数值推断人物关系；
     3. ``core_memories``——owner 写的短条目；与人设投影高度重叠，预算紧时让位；
     4. ``owner_summaries``——owner 明确授权且未过期的结构化事实（``slot：value``）。
 
@@ -2656,16 +2513,14 @@ async def build_memory_zone(
 ) -> MemoryZone:
     """夜间读：记忆区的**唯一**装配入口（零模型，四桶 + 受众过滤 + 上限）。
 
-    自我经历走 :func:`_experience_summary`（已过事实闸）；关系摘要复用
-    :func:`_persona_relationships`（只给定性标签，不带他人标识）。
+    所有者的私下边界与数值关系不进入日程。作者共享的相处习惯由人设提供。
     """
     experiences = await _experience_summary(session, actor_id=actor_id, now=now)
-    relationship_notes = await _persona_relationships(session, actor_id)
     core_memories = await _owner_core_memories(session)
     owner_summaries = await _owner_structured_summaries(session, now=now)
     return fit_memory_zone(
         experiences=experiences,
-        relationship_notes=relationship_notes,
+        relationship_notes=[],
         core_memories=core_memories,
         owner_summaries=owner_summaries,
     )

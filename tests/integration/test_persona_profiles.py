@@ -310,12 +310,15 @@ async def test_agenda_keeps_unreplaced_motives_and_only_background_material(logg
 
     client = logged_in.client
     base = await client.post("/v1/personas", json={
-        "display_name": "岚", "system_prompt": "她喜欢熬夜。她在意守约。",
+        "display_name": "岚", "system_prompt": "她喜欢熬夜。她在意守约。她喜欢游泳。",
     })
     assert base.status_code == 201, base.text
     path, draft = await _draft(client, persona_id=base.json()["persona_id"])
     draft = await _save(client, path, draft, [
         {"id": "plan", "text": "她喜欢晨练。", "purposes": ["agenda"], "replaces": "她喜欢熬夜。"},
+        {"id": "replaced", "text": "用拟声词", "section": "expression", "replaces": "她喜欢游泳。"},
+        {"id": "long", "text": "总会赴约" * 16, "condition": "除非生病"},
+        {"id": "friends", "text": "周末跟朋友散步", "section": "relationships", "condition": "有空时"},
         {"id": "private", "text": "她喜欢做陶艺。", "audience": "private"},
         {"id": "owner", "text": "她喜欢看日出。", "audience": "owner"},
         {"id": "chat", "text": "她喜欢听笑话。", "purposes": ["dialogue"]},
@@ -325,7 +328,9 @@ async def test_agenda_keeps_unreplaced_motives_and_only_background_material(logg
         projection = await build_persona_projection(session, publication["persona_id"])
     lines = "".join(projection.personality)
     assert "晨练" in lines and "守约" in lines
-    assert all(word not in lines for word in ("熬夜", "陶艺", "日出", "笑话"))
+    assert all(word not in lines for word in ("熬夜", "陶艺", "日出", "笑话", "游泳", "拟声词", "总会赴约"))
+    assert all(projection.personality) and projection.truncated
+    assert any("周末跟朋友散步" in item and "有空时" in item for item in projection.relationships)
 
 
 async def test_video_choice_and_content_receipt_use_the_same_id(logged_in, monkeypatch):

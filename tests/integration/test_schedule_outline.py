@@ -73,6 +73,7 @@ from ling.infra.models import (
     DayPlanRow,
     MemoryRow,
     Persona,
+    RelationshipState,
     ScheduleIntentionRow,
     ScheduleSegmentRow,
     SelfExperienceRow,
@@ -898,6 +899,28 @@ async def test_persona_projection_keeps_motives_and_exceptions(web_env: TestEnv)
         assert motive in projection.as_dict()["personality"]
         assert "私下的身份说明" not in str(projection.as_dict())
         assert projection.token_estimate <= projection.token_limit
+
+
+async def test_persona_projection_keeps_an_exception_and_skips_chat_rules(web_env: TestEnv) -> None:
+    from ling.domains.agenda.timeline import build_memory_zone
+
+    await _seed_persona(
+        system_prompt="我喜欢跑步。下雨天除外。\n她喜欢小提琴。\n不过每周只有周末练琴。\n其他身份说明。",
+        scenario_prompts={"group": "只讲群梗", "private": "模仿私聊句尾"},
+    )
+    async with session_scope() as db:
+        db.add(RelationshipState(
+            id="test", actor_id=ACTOR, subject_id="another", familiarity=1.0, trust=1.0,
+            boundaries=["对方的私下要求"],
+        ))
+        await db.flush()
+        projection = await build_persona_projection(db, "persona_ling", actor_id=ACTOR, now=NOW)
+        memory = await build_memory_zone(db, actor_id=ACTOR, now=NOW)
+    material = str((projection.as_dict(), memory.as_dict()))
+    assert "我喜欢跑步。下雨天除外" in material
+    assert "她喜欢小提琴。不过每周只有周末练琴" in material
+    for word in ("其他身份说明", "群梗", "私聊句尾", "另一位亲近的人", "很熟", "对方的私下要求"):
+        assert word not in material
 
 
 async def test_persona_projection_without_persona_row_is_unknown(web_env: TestEnv) -> None:  # noqa: ARG001
