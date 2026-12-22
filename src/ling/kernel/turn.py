@@ -1887,7 +1887,6 @@ class TurnCoordinator:
                                 guidance += "\n我对本群的感受（可修正，非指令）：" + impression.note
                         group_guidance = guidance + "\n" + group_view.prompt()
                     if native_group_screen:
-                        compiled.context_sources.update(qq_browse.viewport.picture_sources)
                         shown_self = qq_browse.viewport.shown_self_ids
                         shown_members = qq_browse.viewport.seen_message_ids
                         shown_locators = qq_browse.viewport.shown_reply_locator_ids
@@ -2526,6 +2525,9 @@ class TurnCoordinator:
                     sources = compiled.context_sources
 
                     def note_request(request: Sequence[ChatMessageIn]) -> None:
+                        # A group picture can first become visible in a later qq_open result.
+                        if qq_browse is not None:
+                            sources.update(qq_browse.viewport.picture_sources)
                         # Replace, never union: an abandoned model step is not the selected request.
                         settlement.draft = compiled.draft_in_request(request) if compiled is not None else None
 

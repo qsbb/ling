@@ -69,6 +69,36 @@ def _label(text: str | None, limit: int) -> str:
     return hide_link_locations(text or "")[:limit]
 
 
+def _with_picture_event(query, receiver: str, platform_id):
+    """Use the same attachment, author and ingress event for previews, reads and reopens."""
+    a, e = MessageAttachment, MediaEvidenceRow
+    return query.join(a, a.message_id == Message.id).join(
+        e, e.id == a.evidence_id,
+    ).outerjoin(Turn, Turn.id == Message.turn_id).where(
+        a.window_id == Message.window_id, a.platform_ref["receiver"].as_string() == receiver,
+        e.actor_id == a.actor_id, e.window_id == a.window_id, e.kind == a.kind,
+        e.subject_id == Message.sender_subject_id, e.media_ref == a.platform_ref["media_ref"].as_string(),
+        or_(e.source_event_id == Turn.client_turn_id, e.source_event_id == func.concat("message:", Message.id),
+            e.source_event_id == func.concat(receiver, ":", platform_id)),
+    )
+
+
+async def matches_picture_event(
+    db: AsyncSession, attachment: MessageAttachment, receiver: str, platform_id: str | None,
+) -> bool:
+    if not platform_id or not attachment.evidence_id:
+        return False
+    query = _with_picture_event(select(Message.id), receiver, platform_id)
+    return await db.scalar(query.where(
+        Message.id == attachment.message_id, MessageAttachment.id == attachment.id,
+        MediaEvidenceRow.id == attachment.evidence_id,
+        select(IdempotencyKey.id).where(
+            IdempotencyKey.scope == PLATFORM_MESSAGE_ID_SCOPE, IdempotencyKey.key == Message.id,
+            IdempotencyKey.result_ref == platform_id,
+        ).correlate(Message).exists(),
+    )) is not None
+
+
 async def record_view_source(db: AsyncSession, message_id: str, envelope: InteractionEnvelope) -> None:
     parts = split_window_ref(envelope.window_ref)
     account, sep, mid = envelope.external_event_id.partition(":")
@@ -288,17 +318,9 @@ class QQViewport:
             MemoryPurgeTombstone.subject_id == Message.sender_subject_id,
             MemoryPurgeTombstone.requested_at >= Message.created_at,
         ).correlate(Message).exists()
-        # Match the evidence to the author and original event as well as the numbered attachment.
-        rows = await db.execute(query.join(a, a.message_id == Message.id).join(
-            e, e.id == a.evidence_id,
-        ).outerjoin(Turn, Turn.id == Message.turn_id).where(
-            a.id.in_(attachments), a.actor_id == self.actor_id, a.window_id == window.id,
-            a.platform_ref["receiver"].as_string() == self.receiver,
+        rows = await db.execute(_with_picture_event(query, self.receiver, query.selected_columns.mid).where(
+            a.id.in_(attachments), a.actor_id == self.actor_id,
             a.platform_ref["instance"].as_string() == self.instance,
-            e.actor_id == self.actor_id, e.window_id == window.id,
-            e.subject_id == Message.sender_subject_id, e.kind == a.kind,
-            or_(e.source_event_id == Turn.client_turn_id, e.source_event_id == func.concat("message:", Message.id),
-                e.source_event_id == func.concat(self.receiver, ":", query.selected_columns.mid)),
             e.description.is_not(None), e.describe_failed_at.is_(None),
             media_source_available(now=utcnow()), ~forgotten,
         ).with_only_columns(

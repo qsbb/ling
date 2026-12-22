@@ -69,6 +69,11 @@ async def open_content(
     if (not row or row.platform_ref.get("instance") != instance
             or row.platform_ref.get("receiver") != receiver_account_ref):
         return blank
+    if parts[1] == "group" and row.kind in {"image", "emoji"} and row.evidence_id:
+        from ling.kernel.qq_viewport import matches_picture_event
+
+        if not await matches_picture_event(session, row, receiver_account_ref, platform_message_id):
+            return blank
     item = QuoteAttachment(row.id, row.kind, row.display_name, row.size_bytes)
     ref = ReplyReference(platform_message_id, message, attachments=(item,))
     if parts[1] == "private" and row.kind not in VISUAL_KINDS | {"forward", "link"}:

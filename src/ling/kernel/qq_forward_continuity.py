@@ -255,7 +255,12 @@ async def _visible_read(session: AsyncSession, window: Window, entry: ReadObserv
             return False
     if parts[1] == "group":
         from ling.kernel.onebot_group_pilot import current_worker_source
+        from ling.kernel.qq_viewport import matches_picture_event
 
+        if entry.kind in {"image", "emoji"} and not await matches_picture_event(
+            session, attachment, entry.receiver, entry.platform_id,
+        ):
+            return False
         return await current_worker_source(session, window, source.id)
     return True
 

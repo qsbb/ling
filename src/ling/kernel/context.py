@@ -2901,6 +2901,7 @@ class ContextCompiler:
         read_history: list[CompiledMessage] = []
         summarized_sources: set[str] = set()
         read_source_ids: set[str] = set()
+        read_media_ids: set[str] = set()
         short_used = sum(estimate_tokens(c.text) for c in contributions if c.lane == "short_memory")
         remaining = min(single_cap, DEFAULT_BUDGETS["short_memory"] - short_used, HISTORY_TOKEN_BUDGET - used_tokens) - 160
         if (
@@ -2923,8 +2924,9 @@ class ContextCompiler:
                 picture = qq_group_screen and prior.kind in {"image", "emoji"}
                 if picture:
                     attachment = await self._session.get(MessageAttachment, prior.attachment_id)
-                    if attachment is None:
+                    if attachment is None or not attachment.evidence_id:
                         continue
+                    read_media_ids.add(attachment.evidence_id)
                     label += f"，附件 {attachment.ordinal + 1}"
                 label += "；不是分享者自己的发言"
                 use_digest = bool(prior.digest) and (not explicit_originals or not prior.body)
@@ -3305,6 +3307,7 @@ class ContextCompiler:
             if (message.role == "user" and message.retracted_at is None) or message.message_id in group_own:
                 context_sources.add(f"message:{message.message_id}")
         context_sources.update(f"message:{mid}" for mid in read_source_ids)
+        context_sources.update(f"media:{eid}" for eid in read_media_ids)
         if quoted is not None:
             context_sources.update(quoted.context_sources)
             context_sources.add(f"message:{quoted.message_id}")

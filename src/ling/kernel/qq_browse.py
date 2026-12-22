@@ -411,6 +411,9 @@ class QQBrowse:
         data, excerpt = _open_page(
             result, offset, args.get("content_version"), item_number=None if self.private_chat else number,
         )
+        if (not self.private_chat and result.kind in {"image", "emoji"} and attachment.evidence_id
+                and (excerpt or result.original is not None)):
+            self.viewport.picture_sources.update((f"message:{result.message_id}", f"media:{attachment.evidence_id}"))
         if excerpt:
             # Observe exactly what crossed the tool boundary, not undisplayed pages.
             previous = self.opened.get(attachment.id)

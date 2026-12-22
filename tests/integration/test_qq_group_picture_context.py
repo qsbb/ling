@@ -150,6 +150,11 @@ async def test_bound_group_read_is_independent_of_speaking(group, choice):
             attachment.message_id, attachment.id, "21437",
         )
         assert BLUE not in str(note)
+        if choice == REPLY:
+            reply = (await db.scalars(select(Message).where(Message.role == "actor"))).one()
+            assert {f"message:{attachment.message_id}", f"media:{attachment.evidence_id}"} <= set(
+                reply.context_sources or ()
+            )
 
 
 async def test_read_requires_the_current_group_receipt_and_receiver(group):
@@ -159,6 +164,7 @@ async def test_read_requires_the_current_group_receipt_and_receiver(group):
         window = await db.get_one(Window, source.window_id)
         binding = (await db.scalars(select(OneBotRecoveryReceiver))).one()
         receipt = (await db.scalars(select(OneBotRecoveryInput))).one()
+        evidence = (await db.scalars(select(MediaEvidenceRow))).one()
         ctx = await db.scalar(select(WindowContext).where(WindowContext.window_id == window.id))
 
         async def reads():
@@ -174,6 +180,8 @@ async def test_read_requires_the_current_group_receipt_and_receiver(group):
             (binding, "account_digest", "f" * 64),
             (binding, "epoch", binding.epoch + 1),
             (receipt, "platform_id", "21438"),
+            (evidence, "source_event_id", f"{RECEIVER}:21438"),
+            (evidence, "media_ref", "other-photo.png"),
             (source, "memory_hidden_at", source.created_at),
             (source, "retracted_at", source.created_at),
             (window, "platform_account_ref", "100200300"),
@@ -184,6 +192,8 @@ async def test_read_requires_the_current_group_receipt_and_receiver(group):
             setattr(row, key, original)
             assert await reads(), key
         ctx.read_observations = [{**ctx.read_observations[0], "platform_id": "21439"}]
+        assert not await reads()
+        window.platform_account_ref = RECEIVER
         assert not await reads()
 
 
@@ -265,6 +275,40 @@ async def test_picture_cannot_reappear_through_another_context_lane(group, logge
     messages = group.calls[0]["messages"]
     assert "还记得" in str(messages) and BLUE not in str(messages)
     assert group.fetched == ["photo.png"] and not group.sent
+    if change == "wrong_event":
+        await group.post(21440, "重新打开那张图。", _open(21437, 1), _answer(LISTEN))
+        tool = group.calls[1]["messages"][-1]
+        assert tool["role"] == "tool" and "unavailable" in tool["content"] and BLUE not in tool["content"]
+
+
+@pytest.mark.parametrize("changed", [False, True])
+async def test_picture_after_scrolling_offscreen_still_requires_the_original_event(group, monkeypatch, changed):
+    from ling.kernel.qq_viewport import QQViewport
+
+    initialize = QQViewport.__init__
+
+    def two_bubbles(self, *args, **kwargs):
+        initialize(self, *args, **{**kwargs, "page_size": 2})
+
+    monkeypatch.setattr(QQViewport, "__init__", two_bubbles)
+    await group.post(21437, [pic()], _open(21437, 1), _answer(BLUE), _answer(LISTEN))
+    await group.post(21438, "说的是下雨那天拍的照片。", _answer(LISTEN))
+    if changed:
+        async with session_scope() as db:
+            evidence = (await db.scalars(select(MediaEvidenceRow))).one()
+            evidence.source_event_id = f"{RECEIVER}:21438"
+    await group.post(21439, "刚才照片里有什么？", _answer(LISTEN if changed else REPLY))
+    messages = group.calls[0]["messages"]
+    assert [m["message_id"] for m in _screen(messages)] == ["21438", "21439"]
+    if changed:
+        assert BLUE not in str(messages)
+    else:
+        [note] = [m["content"] for m in messages if BLUE in m["content"]]
+        assert "qq_read_observation" in note and "21437" in note and "附件 1" in note
+        async with session_scope() as db:
+            attachment = (await db.scalars(select(MessageAttachment))).one()
+            reply = (await db.scalars(select(Message).where(Message.role == "actor"))).one()
+            assert f"media:{attachment.evidence_id}" in (reply.context_sources or ())
 
 
 async def test_omitted_description_keeps_its_number_and_can_be_reopened(group, monkeypatch):
