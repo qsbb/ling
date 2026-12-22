@@ -37,7 +37,7 @@ const PRIVATE_FIELDS: PolicyField[] = [
   {
     key: 'rest_may_skip',
     label: '休息时稍后处理',
-    hint: '专注或休息时可以先等一等。',
+    hint: '正在休息时，等休息结束再看待处理的消息。',
     kind: 'bool',
   },
   {
@@ -49,7 +49,7 @@ const PRIVATE_FIELDS: PolicyField[] = [
   {
     key: 'reply_when_available',
     label: 'QQ 私聊有空才回',
-    hint: '忙碌或休息时稍后再看消息。需同时开启连发合并，紧急求助不受影响。',
+    hint: '忙碌时延后查看。需开启连发合并，紧急消息优先。',
     kind: 'bool',
   },
 ];

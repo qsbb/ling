@@ -1235,7 +1235,7 @@
   border: 1px solid var(--line);
   border-radius: 10px;
   color: var(--ink);
-  background: var(--surface);
+  background: var(--paper-elevated);
   font: inherit;
   line-height: 1.6;
 }
