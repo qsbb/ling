@@ -45,7 +45,7 @@ from enum import StrEnum
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from ling.contracts.model_output import parse_model_json
+from ling.contracts.model_output import parse_model_json, unwrap_json_fence
 from ling.domains.attention import DECISION_TEXT_LIMIT
 from ling.kernel.decision import (
     DecisionContext,
@@ -628,18 +628,8 @@ def _describe(
 
 def _parse(raw: str) -> tuple[bool, str, str, Followup | None] | None:
     """解析模型输出。任何不合规都返回 None（退回基线，不猜）。"""
-    text = raw.strip()
-    if not text:
-        return None
-    # 模型常把 JSON 包在 ```json 里。剥掉，但不要"猜"别的格式。
-    if text.startswith("```"):
-        text = text.split("\n", 1)[-1].rsplit("```", 1)[0].strip()
-    start = text.find("{")
-    end = text.rfind("}")
-    if start < 0 or end <= start:
-        return None
     try:
-        data = parse_model_json(text[start : end + 1])
+        data = parse_model_json(unwrap_json_fence(raw))
     except (ValueError, RecursionError):
         return None
     return _verdict(data)

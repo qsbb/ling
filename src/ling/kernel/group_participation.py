@@ -13,6 +13,7 @@ from sqlalchemy import func, select
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from ling.contracts.model_output import unwrap_json_fence
 from ling.domains.attention.participation import IntentionSnapshot, load_intention, save_intention
 from ling.domains.attention.service import (
     BASE_INTERVAL_SECONDS,
@@ -261,9 +262,8 @@ def _unique_fields(pairs: list[tuple[str, object]]) -> dict:
 
 
 def choice_fields(raw: str, *, strict: bool = False) -> dict:
-    raw = raw.strip()
-    if not strict and raw.startswith("```"):
-        raw = raw.split("\n", 1)[-1].rsplit("```", 1)[0].strip()
+    if not strict:
+        raw = unwrap_json_fence(raw)
     try:
         obj = json.loads(raw, object_pairs_hook=_unique_fields)
     except (ValueError, RecursionError):

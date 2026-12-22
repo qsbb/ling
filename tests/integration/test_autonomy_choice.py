@@ -197,6 +197,22 @@ async def test_missing_router_marks_unbound(logged_in: TestEnv) -> None:  # noqa
     assert choice.respond is True
 
 
+@pytest.mark.parametrize("raw", [
+    '{"respond":false}\n{"respond":tr',
+    '[{"respond":false},',
+    '```json\n{"respond":false}\n```\n{"respond":true}',
+    '```json\n{"respond":false}',
+    '说明 {"respond":false}',
+])
+@pytest.mark.parametrize("group", [True, False])
+async def test_choice_requires_one_complete_document(raw, group):
+    ctx = DecisionContext(is_group=True) if group else _private()
+    choice = await AutonomyTurnService(router=_Router(reply=raw), config_reader=_Config()).choose(
+        ctx, text="你好", group_candidates=1 if group else 0,
+    )
+    assert choice.model_status is ModelStatus.error
+
+
 async def test_json_wrapped_in_code_fence_is_accepted(logged_in: TestEnv) -> None:  # noqa: ARG001
     """模型常把 JSON 包在 ``` 里。剥掉即可，但不要"猜"别的格式。"""
     router = _Router(

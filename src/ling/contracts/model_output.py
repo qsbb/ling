@@ -19,3 +19,13 @@ def _reject_constant(value: str) -> Never:
 
 def parse_model_json(text: str) -> object:
     return json.loads(text, object_pairs_hook=_unique_fields, parse_constant=_reject_constant)
+
+
+def unwrap_json_fence(raw: str) -> str:
+    """Allow a fence around the entire response only. Never salvage an object from a fragment."""
+    text = raw.strip()
+    start, _, rest = text.partition("\n")
+    body, sep, end = rest.rpartition("\n")
+    if start.strip().lower() in {"```", "```json"} and sep and end.strip() == "```":
+        return body.strip()
+    return text
