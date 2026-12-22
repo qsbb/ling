@@ -1029,6 +1029,7 @@ class ContextCompiler:
         is_group: bool = False,
         extra_contributions: list[ContextContribution] | None = None,
         history_limit: int = 200,
+        poll_history_before: int | None = None,
         current_turn_id: str | None = None,
         defer_draft_use: bool = False,
         # 当前这条消息是谁说的（群聊才有意义）。
@@ -2209,7 +2210,8 @@ class ContextCompiler:
         fetched: list[MessageView] = []
         usable: list[MessageView] = []  # 从新到旧，最后翻转
         used_tokens = 0
-        cursor: int | None = None
+        # 轮询已经提供这一屏的正文。重读会把截短的原文和未读的下一屏也交给模型。
+        cursor = poll_history_before if is_group else None
         budget_full = False
         cap_hit = False
         focus_limited = False
@@ -2229,7 +2231,7 @@ class ContextCompiler:
 
             # The current bubble is a temporal boundary in both views, even if
             # the client receives another message while this request is compiling.
-            cursor = group_input.message.sequence
+            cursor = group_input.message.sequence if cursor is None else min(cursor, group_input.message.sequence)
             newer_at = group_input.message.created_at
             greeting_since = newer_at - _GREETING_CONTINUITY
             group_own = {

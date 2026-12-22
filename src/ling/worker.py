@@ -3588,6 +3588,7 @@ async def _reply_in_group_window(  # noqa: ANN001
         stage_reply_for_delivery=is_focused or not allow_delivery,
         stage_group_text=window.channel in {"onebot", "qqbot"},
         poll_target_message_id=result.target_message_id,
+        poll_history_before=getattr(result, "batch_first_sequence", None),
         deliver_gate=lambda: _verified_group_source(session, window, getattr(result, "target_message_id", None)),
         # 群聊自动回复同样走记忆检索：没有这个读取器就只能用环境变量那套。
         secret_reader=_SECRET_CACHE.get,
@@ -3743,7 +3744,8 @@ async def _reply_in_group_window(  # noqa: ANN001
         if not admitted and target:
             admitted = (target,)
         if not confirmed and not await inputs_current(
-            session, window.id, through=0, admitted=admitted, browse=qq_browse,
+            session, window.id, through=getattr(result, "batch_opened_through", 0),
+            admitted=admitted, browse=qq_browse,
         ):
             stale_input = True
             if evidence is not None:

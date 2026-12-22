@@ -900,6 +900,7 @@ class TurnCoordinator:
         # Group workers create one coordinator per batch. Only the selected
         # speaker's message can supply personal facts, never the batch prompt.
         poll_target_message_id: str | None = None,
+        poll_history_before: int | None = None,
         allow_self_recall: bool = True,
         private_ticket: TicketResume | None = None,
         # 默认读取本轮生效配置。显式传值的调用方仍需提供自己的注册表。
@@ -947,6 +948,7 @@ class TurnCoordinator:
         if (stage_reply_for_delivery or stage_group_text) and stream_log is not None:
             raise ValueError("staged replies require a private, non-replayable queue")
         self._poll_target_message_id = poll_target_message_id
+        self._poll_history_before = poll_history_before
         self._stage_reply_for_delivery = stage_reply_for_delivery
         self._stage_group_text = stage_group_text
         self._allow_self_recall = allow_self_recall
@@ -1401,6 +1403,7 @@ class TurnCoordinator:
                     window_id=window_id,
                     user_text=user_text,
                     is_group=is_group_window,
+                    poll_history_before=self._poll_history_before,
                     # 请求路径已把本轮用户消息落库，这里必须排除以免重复输入
                     current_turn_id=turn_id,
                     defer_draft_use=True,

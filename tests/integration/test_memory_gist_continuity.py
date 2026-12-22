@@ -354,6 +354,8 @@ async def test_each_poll_part_requires_all_inputs(
     monkeypatch.setattr(TurnCoordinator, "run_turn", stage)
     result = SimpleNamespace(
         decision="replied", batch_text="路灯还记得吗？", target_message_id=sources[0].id,
+        # Both messages were read in this batch, even though the reply targets only the first.
+        diagnostic_candidates=tuple(m.id for m in sources),
         speaker_subject_id=logged_in.subject_id,
     )
     evidence = worker._GroupReplyEvidence()

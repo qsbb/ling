@@ -194,6 +194,9 @@ class PollResult:
     single_reply_source: bool = False
     group_interest: dict | None = None
     jargon_audience: GroupJargonAudience | None = None
+    # 普通群轮询只读一屏。生成只补这一屏以前的历史，首发只检查打开后新到的消息。
+    batch_first_sequence: int | None = None
+    batch_opened_through: int = 0
 
     def observation(
         self, *, text_delivered: bool | None = None, light_delivered: bool | None = None,
@@ -448,6 +451,8 @@ class GroupAttentionScheduler:
             self._session, actor_id=self._actor_id
         )
         watch_pending = recheck_interest is not None and await self.has_interest_watch(window_id)
+        # 先取末尾再读候选，避免把取候选后才进来的消息当作打开时已有。
+        opened_through = await conversation.latest_sequence(window_id)
         focused = False
         unseen = []
         if focused_chooser is not None and not watch_pending:
@@ -639,8 +644,6 @@ class GroupAttentionScheduler:
             ] != [(m.message_id, m.sender_subject_id) for m in unseen]
             return not changed
 
-        # 选择器可能只收到截短的一屏。先固定会话末尾，以免等待期间新到的消息被清掉。
-        opened_through = await conversation.latest_sequence(window_id)
         if group_choice and claim is not None:
             # Persist the lease before inference, not the outcome. Never wait for a model
             # under a cursor lock. Re-check the exact lease before storing its decision.
@@ -830,7 +833,9 @@ class GroupAttentionScheduler:
             calls = 0 if getattr(choice, "model_status", None) in {"not_asked", "unbound"} else 1
             viewed = ids if getattr(choice, "model_participated", False) else []
         if viewed:
-            await conversation.record_platform_open(window_id, through_sequence=opened_through)
+            await conversation.record_platform_open(
+                window_id, through_sequence=max(opened_through, unseen[-1].sequence),
+            )
             await conversation.mark_seen(window_id, message_ids=viewed)
         if len(viewed) < len(ids):
             await conversation.mark_missed(window_id, message_ids=[mid for mid in ids if mid not in viewed])
@@ -857,10 +862,13 @@ class GroupAttentionScheduler:
         cursor.lease_until = None
         await self._session.flush()
 
+        ordinary_page = not (focused or interest_watch or browse_current)
         result = PollResult(
             window_id=window_id,
             unseen_count=len(unseen),
             read_count=len(viewed),
+            batch_first_sequence=unseen[0].sequence if ordinary_page else None,
+            batch_opened_through=opened_through if ordinary_page else 0,
             focused=focused,
             focused_action=focus_action,
             participation=participation,
