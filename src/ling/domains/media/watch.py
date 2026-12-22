@@ -23,14 +23,7 @@
 
     你没能看这个视频（<原因>）。你可以用自己的方式回应，但**不要说你看过了**。
 
-两个必须分开的措辞（用户原话把这条讲得很清楚）：
-
-- **额度不足** → 偏"今天不想看了/有点累/改天吧"。这不是故障，是她今天真的
-  没有余力去看——说成"打不开"就变成谎报技术故障了。
-- **其他失败**（取不到内容/短号不存在/读取报错）→ 偏"看不了/打不开"。
-  这是真的没读到，说成"不想看"会让用户以为她敷衍。
-
-``WatchOutcome.denied_kind`` 就是给调用方分这两条用的。
+WatchOutcome.denied_kind 区分额度、设备占用和读取失败。由角色决定如何表达。
 """
 
 from __future__ import annotations
@@ -71,15 +64,7 @@ logger = logging.getLogger("ling.domains.media.watch")
 MAX_READS_PER_REPLY = 2
 
 
-#: 没看成的三类原因。调用方据此决定**怎么说**这件事。
-#:
-#: - ``quota``：今天的 token 额度用完了 → 说"今天不想看了/有点累/改天吧"。
-#:   这不是故障，是她今天真的没有余力——说成"打不开"就是谎报技术故障。
-#: - ``missing``：短号不存在/已过期/撞车 → 说"看不了/找不到"。
-#: - ``error``：读取失败（下载失败、模型超时、抽帧失败…） → 说"打不开"。
-#: - ``busy``：**她自己正在看/刷别的媒体**（全局唯一槽位被同一次执行之外的
-#:   占用）。这不是故障，也不是没余力——是"我正忙着看点东西"。说成"打不开"
-#:   是谎报技术故障，说成"今天不想看"是冒充她的意愿。
+#: 保留没能读取的实际原因，不据此推断角色的意愿。
 DENIED_QUOTA = "quota"
 DENIED_MISSING = "missing"
 DENIED_ERROR = "error"
@@ -337,9 +322,6 @@ class VideoWatchService:
                 await self._quota_denial() if self._quota_denial is not None else None
             )
             if denied is not None:
-                # 额度不足是**最温和**的一种"没看成"：不是视频坏了、也不是她
-                # 敷衍，是今天真的没有余力。`denied_kind` 让调用方按这条去说
-                # "今天不想看了"，而不是"打不开"（后者是谎报技术故障）。
                 outcome.skipped = denied
                 outcome.denied_kind = DENIED_QUOTA
                 _log_skipped(ref, denied)
@@ -436,9 +418,6 @@ def _log_skipped(ref: str, reason: str) -> None:
 
 #: 回调返回的**结构化**结果（见 `WatchOutcome.as_dict`）。
 #:
-#: 为什么不是 ``str | None``：``None`` 把"她不想看（额度用完）"与"视频打不开"
-#: 压成同一个值，调用方就无从区分该说"今天有点累"还是"这个打不开"。用户原话
-#: 明确要前者，而它俩是两句话。
 WatchResult = dict[str, object]
 WatchCallback = Callable[[str, list[str]], Awaitable[WatchResult]]
 

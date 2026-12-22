@@ -667,3 +667,16 @@ def test_bounded_inline_transport_is_not_subject_to_url_length_limit() -> None:
         OutboundAttachment(kind=AttachmentKind.image, ref="https://a.example/" + "x" * 3000)
     with pytest.raises(ValidationError):
         OutboundAttachment(kind=AttachmentKind.image, ref="base64://" + "A" * 6_666_731)
+
+
+@pytest.mark.parametrize("tier", list(VOICE_WILLINGNESS_PROMPTS))
+def test_voice_protocol_cannot_override_willingness(tier: VoiceWillingness) -> None:
+    from ling.capabilities.voice_reply import voice_help
+
+    legacy = voice_help(tier)
+    unified = voice_help(tier, unified=True)
+    for prompt in (legacy, unified):
+        assert prompt.count(VOICE_WILLINGNESS_PROMPTS[tier]) == 1
+        assert "明确请求和收听条件" in prompt and "优先用语音" not in prompt
+        assert "<speech>" in prompt
+    assert "[speak]" in legacy and "[speak]" not in unified

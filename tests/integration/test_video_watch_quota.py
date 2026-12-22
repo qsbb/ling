@@ -14,9 +14,7 @@
    发请求，最后才发现额度没了。
 2. **额度不足 → 走同轮二次生成**，提示词里是「没能看」+「不要说你看过了」，
    而不是让她在"什么都没发生"的情况下沉默。
-3. **两类失败的措辞不同**：额度不足偏"今天不想看了/有点累"（这不是故障），
-   取不到内容偏"看不了/打不开"（这是真的没读到）。混成一句就等于让其中一种
-   在说谎。
+3. 提示保留额度、忙碌与读取失败的区别，不替角色编造感受。
 4. **`observed` 必须为空**：走了二次生成不等于"看到了"，不能塞假观察。
 
 ## 为什么断言的是 fake provider 收到的 messages
@@ -185,8 +183,9 @@ async def test_quota_exhausted_triggers_follow_up_with_honest_constraint(
     # (b) 边界：不许声称看过
     assert "不要说你看过了" in prompt
     assert "不要说视频里是什么" in prompt
-    # (c) 额度用尽偏"今天没余力"，不是技术故障
-    assert "余力" in prompt or "懒得" in prompt or "累" in prompt
+    # (c) 额度只描述可用性。模型仍可按角色表达自己的意愿。
+    assert "额度用完" in prompt
+    assert not any(word in prompt for word in ("余力", "懒得", "有点累", "改天再看"))
 
     # (d) 走的是同轮二次生成（对外仍只有一条回复）
     assert len(provider.requests) == 2, (
@@ -197,11 +196,7 @@ async def test_quota_exhausted_triggers_follow_up_with_honest_constraint(
 
 
 async def test_quota_reply_does_not_claim_having_watched(logged_in: TestEnv) -> None:
-    """生成的结果里**不能**有"我看过了/视频里是"这类声称。
-
-    用一个"照提示词写"的模型：它按 `_watch_follow_up_fact` 的引导回答。
-    断言的是**提示词 + 输出**两头都对——只断一头会漏掉"提示词对但模型编了"。
-    """
+    """模拟模型自主选择说累。外发应保留其表达，不推断真实模型的行为。"""
 
     async def _denied(window_id: str, refs: list[str]) -> dict[str, object]:
         return {
@@ -389,3 +384,14 @@ async def test_many_reads_in_one_window_are_not_rate_limited(
         assert outcome.denied_kind is None
 
     assert len(describer.calls) == 5, f"只读了 {len(describer.calls)} 条"
+
+
+async def test_busy_is_neither_a_failure_nor_a_promise_to_watch_later(logged_in: TestEnv) -> None:
+    async def busy(window_id: str, refs: list[str]) -> dict[str, object]:
+        return dict(observed="", skipped="已有媒体任务", denied_kind="busy", reads=0)
+
+    provider, _ = await _run_turn(logged_in, first_reply="<<看视频 m3f2a1>>", watch_video=busy)
+    prompt = _last_prompt(provider)
+    assert "已有媒体任务" in prompt and "不要说视频坏了或打不开" in prompt
+    assert "不要说你看过了" in prompt and "不要说视频里是什么" in prompt
+    assert "等会儿再看" not in prompt and "额度用完" not in prompt
