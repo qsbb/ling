@@ -3944,12 +3944,20 @@ class TurnCoordinator:
             without_context_tags = strip_context_bracket_tags(delivered)
             if without_context_tags != delivered:
                 delivered = without_context_tags.strip()
-        if delivered:
+        boundary_blocked = False
+        if delivered or speech_text:
             from ling.domains.relationship.continuity import reply_boundaries, respect_boundaries
 
             reply_window = await conversation.get_window_for_turn(window_id, subject_id=subject_id)
             boundaries = await reply_boundaries(conversation.session, window=reply_window, subject_id=subject_id)
+            original_text = delivered
             delivered = respect_boundaries(delivered, boundaries)
+            boundary_blocked = bool(original_text and not delivered)
+            if boundary_blocked:
+                chosen = None
+                actions.clear()
+                reply_target = None
+                speech_text = None
             if speech_text and respect_boundaries(speech_text, boundaries) != speech_text:
                 speech_text = None
 
@@ -4222,6 +4230,10 @@ class TurnCoordinator:
         if recall_result and state is TurnState.completed:
             await conversation.correct_handled_for_turn(
                 turn_id, outcome="recall", reason=recall_result["note"],
+            )
+        elif boundary_blocked:
+            await conversation.correct_handled_for_turn(
+                turn_id, outcome="failed", reason="回复涉及已设定的边界，未发送",
             )
         elif handled_as == "silence":
             await conversation.correct_handled_for_turn(
@@ -4620,7 +4632,7 @@ class TurnCoordinator:
                 "state": state.value,
                 "model_label": target_label,
                 # 每一轮都要能回答"为什么说/没说"（可审计）
-                "decision": "deferred_by_floor" if suppressed else (
+                "decision": "boundary_blocked" if boundary_blocked else "deferred_by_floor" if suppressed else (
                     "recall" if recall_result else "silence" if handled_as == "silence" else "reply"
                 ),
                 "chunks": planned_chunks,

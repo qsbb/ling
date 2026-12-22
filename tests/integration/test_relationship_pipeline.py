@@ -119,3 +119,12 @@ async def test_conflict_does_not_grant_anything(logged_in: TestEnv) -> None:
 async def test_handler_ignores_empty_payload() -> None:
     await handle_relationship_update({})
     await handle_relationship_update({"subject_id": "s"})
+
+
+
+def test_a_question_or_quotation_is_not_a_correction() -> None:
+    from ling.domains.relationship.continuity import interaction_kind
+
+    assert interaction_kind("我不是说过我在等你吗？") is None
+    assert interaction_kind("我不是在难过，只是累了。") == "clarification"
+    assert interaction_kind("他说“我不是在难过，只是累了”。") is None

@@ -53,7 +53,8 @@ def boundary_from_message(text: str) -> str | None:
     topic = match.group(1).strip(" 「」“”")
     if topic.endswith(("吗", "呢", "么")) or re.search(r"除非|如果|否则|不过|只要|但是|仅限|的话就|才怪|开玩笑", topic):
         return None
-    return topic.removesuffix("的话题").removesuffix("这个话题").removesuffix("了").strip() or None
+    topic = re.sub(r"(?:的话题|这个话题|这件事)?了?$", "", topic).strip(" 「」“”")
+    return topic or None
 
 
 def blocks_topic(topic: str, boundaries: list[str]) -> bool:

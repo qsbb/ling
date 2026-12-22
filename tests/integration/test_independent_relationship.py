@@ -81,18 +81,20 @@ async def test_web_boundary_applies_to_stream_and_stored_reply(
     assert applied.status_code == 200, applied.text
     after = await _send(logged_in.client, window_id, "今天又有什么新见闻？")
     assert after[-1][0] == "turn.completed"
-    assert after[-1][1]["message"]["text"] == "我们可以聊聊别的。"
+    assert after[-1][1]["message"] is None
+    assert after[-1][1]["decision"] == "boundary_blocked"
     assert topic not in "".join(str(data) for _kind, data in after)
     delivered_turn = after[-1][1]["turn_id"]
     assert any(
         record.name == "ling.api.chat" and getattr(record, "event_name", None) == "turn_completed"
         and getattr(record, "attributes", {}).get("turn_id") == delivered_turn
-        and getattr(record, "attributes", {}).get("outcome") == "delivered"
+        and getattr(record, "attributes", {}).get("outcome") == "no_text"
         for record in caplog.records
     )
     response = await logged_in.client.get(f"/v1/sessions/{window_id}/messages")
     assert response.status_code == 200, response.text
-    assert response.json()["messages"][-1]["text"] == "我们可以聊聊别的。"
+    assert response.json()["messages"][-1]["text"] == "今天又有什么新见闻？"
+    assert response.json()["messages"][-1]["handled_as"] == "failed"
 
     failed = await _send(logged_in.client, window_id, "我们这次模拟中断。")
     assert failed[-1][0] == "turn.failed"

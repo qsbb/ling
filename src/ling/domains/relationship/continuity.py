@@ -24,7 +24,10 @@ def interaction_kind(text: str) -> str | None:
     # 只标记用户自己的说明，不由一句话判定履约、违约或信任变化。
     from ling.domains.personal_facts import reported_speech
 
-    return "clarification" if _CLARIFICATION.search(text.strip()) and not reported_speech(text) else None
+    statement = text.strip()
+    if statement.endswith(("?", "？", "吗", "吗。")) or reported_speech(statement):
+        return None
+    return "clarification" if _CLARIFICATION.search(statement) else None
 
 
 async def note_impression(
@@ -32,8 +35,13 @@ async def note_impression(
 ) -> None:
     if window.visibility != "subject_private" or window.subject_id != subject_id:
         return
-    match = _IMPRESSION.search(reply)
-    if match is None:
+    # Only a first-person assertion can support an impression. Quoted,
+    # negated and interrogative fragments cannot be inverted into one.
+    match = _IMPRESSION.match(reply.strip())
+    if not match:
+        return
+    rest = reply.strip()[match.end():].lstrip()
+    if rest and (rest[0] not in "。！!.，," or re.match(r"[，,]\s*(?:吗|对吗|是吗|但|其实|不过|才怪)", rest)):
         return
     source = await session.scalar(select(Message).where(
         Message.window_id == window.id, Message.turn_id == turn_id, Message.role == "actor",
@@ -92,4 +100,4 @@ def respect_boundaries(text: str, boundaries: list[str]) -> str:
         return text
     sentences = re.split(r"(?<=[。！？!?\n])", text)
     kept = "".join(sentence for sentence in sentences if not blocked(sentence)).strip()
-    return kept if kept and not blocked(kept) else "我们可以聊聊别的。"
+    return kept if kept and not blocked(kept) else ""

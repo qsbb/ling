@@ -165,11 +165,14 @@ async def test_web_boundary(logged_in, monkeypatch, text, block):
     r = await client.post("/v1/relationship/preferences/boundary", json={"text": "催促"})
     assert r.status_code == 200
     after = await _send(client, wid, "还有什么想说的吗？")
-    answer = after[-1][1]["message"]["text"]
     saved = (await client.get(f"/v1/sessions/{wid}/messages")).json()["messages"][-1]["text"]
     assert order == ["language", "behavior", "language"]
-    assert not outputs and saved == answer
-    assert (answer != text) == block
+    assert not outputs
+    if block:
+        assert after[-1][1]["message"] is None and after[-1][1]["decision"] == "boundary_blocked"
+        assert saved == "还有什么想说的吗？"
+    else:
+        assert saved == after[-1][1]["message"]["text"] == text
 
 
 async def test_qq_style(logged_in, monkeypatch):
@@ -201,6 +204,9 @@ def test_pressure_leaves_independent_content_alone():
 
     assert boundary_from_message("别再提醒我。") is None
     assert boundary_from_message("别再提考试了。") == "考试"
+    assert boundary_from_message("别再提考试这个话题了。") == "考试"
+    assert boundary_from_message("别再提考试这件事了。") == "考试"
+    assert boundary_from_message("别再提考试这件事了，除非我先提。") is None
     assert respect_boundaries("快点好起来呀。", ["催促"]) == "快点好起来呀。"
     assert respect_boundaries("快点交作业！我把书带来了。", ["催促"]) == "我把书带来了。"
     assert respect_boundaries("我不会催促你。", ["催促"]) == "我不会催促你。"
