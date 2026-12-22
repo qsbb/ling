@@ -1,0 +1,34 @@
+.action-tests { display:grid; grid-template-columns:205px minmax(0,1fr); align-items:start; gap:20px }
+.action-tests :is(input, select) { min-width:0; width:100%; border-radius:8px; font-size:14px; padding:8px 10px; background:var(--paper-elevated); border:1px solid var(--line-strong) }
+.action-tests h3 { font:700 16px/1.4 var(--font-ui); color:var(--ink); margin:18px 10px 5px }
+.action-tests .sys-detail { min-width:0 }
+.at-row { position:relative }
+.at-row > [aria-pressed] { display:flex; justify-content:space-between; align-items:center; width:100%; background:none; border:0; border-radius:8px; color:var(--ink-soft); padding:7px 10px 7px 22px }
+.at-row > [aria-pressed]:hover { background:var(--paper-hover) }
+.at-row > [aria-pressed=true] { background:var(--accent-soft); color:var(--accent); font-weight:650 }
+.at-badge { background:var(--danger); color:var(--paper-elevated); min-width:21px; height:21px; padding:0 6px; border:0; border-radius:14px; font:650 12px/1 var(--font-ui) }
+.at-row .at-badge { position:absolute; right:9px; top:50%; transform:translateY(-50%) }
+.action-tests aside > select,.action-tests .sys-pair .at-badge { display:none }
+.at-fields { display:flex; flex-wrap:wrap; gap:10px }
+.at-fields label { flex:1 1 140px; min-width:0; color:var(--ink-soft); font-size:13px }
+.at-fields select { display:block; margin-top:5px; color:var(--ink) }
+.at-wish,.action-tests pre { background:var(--paper-sunken); padding:14px 18px; border-radius:12px; margin:0; white-space:pre-wrap; overflow-wrap:anywhere }
+.at-wish { font:18px/1.65 var(--font-serif) }
+.at-wish small { display:block; font:13px/1.65 var(--font-ui) }
+.action-tests pre { margin-top:7px; font:14px/1.65 var(--font-ui); max-height:20rem; overflow:auto }
+.action-tests audio,.action-popup img { width:100%; display:block }
+.action-tests summary { cursor:pointer; color:var(--accent) }
+.action-popup { width:min(92vw,550px); max-height:85dvh; border:1px solid var(--line); border-radius:16px; padding:22px; background:var(--paper-elevated); color:var(--ink) }
+.action-popup::backdrop { background:#17130d66 }
+.action-popup > * + * { display:block; margin-top:14px }
+.action-popup .sys-actions { display:flex; justify-content:flex-end }
+.action-popup h2 { max-width:75% }
+.action-popup p.at-body { white-space:pre-wrap; color:var(--ink); font:18px/1.9 var(--font-serif) }
+.at-books { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,180px),1fr)); gap:10px }
+.at-books button { background:var(--paper-sunken); overflow-wrap:anywhere }
+@container system (max-width:700px) {
+ .action-tests { display:flex; flex-direction:column; align-items:stretch; gap:12px }
+ .action-tests aside > select,.action-tests .sys-pair .at-badge { display:block }
+ .action-tests aside :is(input,nav) { display:none }
+ .action-tests .panel { padding:14px }
+}

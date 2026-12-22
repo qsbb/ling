@@ -134,6 +134,7 @@ export function Checks() {
   const source = useRead(system.overview, 0, view !== 'general');
   return <>
     <Header title="系统检查" source={view === 'general' ? source : undefined}>
+      <Link to="/settings/maintenance?view=tests">功能测试</Link>
       <Link to="/logs">待处理</Link><Link to={tasksPath}>维护任务</Link>
     </Header>
     <Filters label="检查范围" choices={checkViews} value={view} set={setView} />

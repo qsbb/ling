@@ -39,7 +39,7 @@ export type NavSectionId =
   | 'dashboard' | 'agentChat' | 'chat' | 'memory' | 'persona' | 'relationships'
   | 'world' | 'live' | 'desktop' | 'logs' | 'backup' | 'about' | 'model'
   | 'extensions' | 'plugins' | 'settings' | 'messages' | 'performance'
-  | 'events' | 'calls' | 'jobs' | 'maintenance' | 'tasks' | 'tools' | 'access' | 'dialogue';
+  | 'events' | 'calls' | 'jobs' | 'tests' | 'maintenance' | 'tasks' | 'tools' | 'access' | 'dialogue';
 
 type NavGroupId = 'inbox' | 'interaction' | 'character' | 'reach' | 'diagnostics' | 'maintenance' | 'settings';
 
@@ -70,6 +70,7 @@ export const NAV_REGISTRY: readonly NavItemSpec[] = [
   { id: 'calls', testid: 'nav-calls', label: '调用记录', path: '/logs?view=calls', group: 'diagnostics', access: 'operator' },
   { id: 'jobs', testid: 'nav-jobs', label: '后台任务', path: '/logs?view=jobs', group: 'diagnostics', access: 'operator' },
   { id: 'maintenance', testid: 'nav-checks', label: '系统检查', path: '/settings/maintenance', group: 'maintenance', access: 'owner' },
+  { id: 'tests', testid: 'nav-tests', label: '功能测试', path: '/settings/maintenance?view=tests', group: 'maintenance', access: 'owner' },
   { id: 'tasks', testid: 'nav-tasks', label: '维护任务', path: '/settings/maintenance?view=tasks', group: 'maintenance', access: 'owner' },
   { id: 'backup', testid: 'nav-backup', label: '备份与恢复', path: '/settings/backup-restore', group: 'maintenance', access: 'owner' },
   { id: 'about', testid: 'nav-about', label: '版本与更新', path: '/settings/about', group: 'maintenance' },
@@ -109,6 +110,9 @@ const ICONS: Record<NavSectionId, ReactElement> = {
   calls: <SendIcon size={17} />,
   jobs: <RefreshIcon size={17} />,
   maintenance: <CheckIcon />,
+  tests: <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinejoin="round" strokeLinecap="round">
+    <path d="M8 3h8m-6 0v6l-6 10a1.3 1.3 0 001 2h14a1.3 1.3 0 001-2L14 9V3M8 14h8"/>
+  </svg>,
   tasks: <LifeIcon />,
   tools: <ExtensionsIcon />,
   settings: <SettingsIcon />,
@@ -129,7 +133,7 @@ export function activeNavId(route: Route, admin = false, href = ''): NavSectionI
       if (view === 'legacy') return 'events';
       return params.has('entry') ? 'messages' : 'logs';
     case 'maintenance':
-      return view === 'tasks' ? 'tasks' : 'maintenance';
+      return view === 'tasks' || view === 'tests' ? view : 'maintenance';
     case 'extensions':
       if (params.get('tab') === 'access') return 'access';
       return isToolsTab(params.get('tab')) ? 'tools' : 'extensions';

@@ -16,7 +16,7 @@ describe('正式系统目录和搜索', () => {
     expect(pages.find(p => p.id === 'dialogue')).toMatchObject({ group: 'character', access: 'owner' });
     const owner = pages.filter(p => ['inbox', 'diagnostics', 'maintenance', 'settings'].includes(p.group));
     expect(owner.map(p => p.label)).toEqual([
-      '待处理', '消息排查', '回复性能', '事件日志', '调用记录', '后台任务', '系统检查', '维护任务',
+      '待处理', '消息排查', '回复性能', '事件日志', '调用记录', '后台任务', '系统检查', '功能测试', '维护任务',
       '备份与恢复', '版本与更新', '模型与生成', '渠道与设备', '访问权限', '工具与插件', '个人设置',
     ]);
     for (const {path, id} of owner) {

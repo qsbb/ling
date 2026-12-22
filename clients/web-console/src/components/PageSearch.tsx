@@ -19,6 +19,7 @@ const aliases: Partial<Record<NavSectionId, string>> = {
   jobs: 'Worker 周期任务 队列 媒体下载 向量补算 重试',
   events: '故障聚合 运行日志 处理日志 行为 审计 安全 日志与维护',
   maintenance: '运维 健康 补建 调度',
+  tests: '测试区 主动联系 网页搜索 创作 语音合成 TTS 语音识别 读取网页 图片理解 视频理解',
   tasks: '任务历史 预检 核验',
   backup: '恢复 还原 归档',
   about: '关于与维护 更新器 升级 回滚 镜像 版本',

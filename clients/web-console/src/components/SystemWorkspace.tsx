@@ -1,5 +1,6 @@
 import type { UserInfo } from '../types';
 import { useLocationHref } from '../route';
+import { ActionTests } from './system/ActionTests';
 import { Diagnostics } from './system/Diagnostics';
 import { Events } from './system/Events';
 import { Checks, Overview, Tasks } from './system/Maintenance';
@@ -9,7 +10,7 @@ import { Performance } from './system/Performance';
 import { eventsPath, Header, incidentsPath, jobsPath, Link, messagesPath, performancePath, requestsPath } from './system/common';
 import '../system-workspace.css';
 
-export type SystemView = 'overview' | 'messages' | 'performance' | 'events' | 'calls' | 'jobs' | 'checks' | 'tasks';
+export type SystemView = 'overview' | 'messages' | 'performance' | 'events' | 'calls' | 'jobs' | 'checks' | 'tests' | 'tasks';
 
 export function SystemWorkspace({ user, view }: { user: UserInfo; view: SystemView }) {
   const href = useLocationHref();
@@ -18,7 +19,7 @@ export function SystemWorkspace({ user, view }: { user: UserInfo; view: SystemVi
   const canRead = owner || user.role === 'admin';
   const key = JSON.stringify([user.id, user.subject_id, user.role, view, href]);
   function content() {
-    if (!canRead || (!owner && (view === 'checks' || view === 'tasks'))) {
+    if (!canRead || (!owner && (view === 'tests' || view === 'checks' || view === 'tasks'))) {
       return <p role="alert">{canRead ? '只有所有者可以查看系统维护。' : '只有所有者或管理员可以查看诊断记录。'}</p>;
     }
     switch (view) {
@@ -36,6 +37,7 @@ export function SystemWorkspace({ user, view }: { user: UserInfo; view: SystemVi
           <small>系统检查和待处理问题仅所有者可见。</small>
         </section>
       </>;
+      case 'tests': return <ActionTests />;
       case 'checks': return <Checks />;
       case 'tasks': return <Tasks id={params.get('task') ?? ''} update={params.get('update') ?? ''} />;
       case 'messages': return params.get('models') === '1' ? <ModelCalls params={params} /> : <Messages onebot={params.get('onebot') ?? ''} entry={params.get('entry') ?? ''} messageId={params.get('message_id') ?? ''} />;
