@@ -38,7 +38,6 @@ from ling.audit import behavior_event, hash_account_ref
 from ling.contracts.v1 import (
     InteractionEnvelope,
     LightInteractionAction,
-    PokeAction,
     ReplyTarget,
 )
 from ling.domains.attention import DECISION_TEXT_LIMIT
@@ -1170,8 +1169,6 @@ class InboundBridge:
         onebot = window.channel == "onebot"
         interest = None
         jargon_audience = None
-        poke_light = None
-        poke_banter = False
         focused_group = False
         resting_group = False
         if (
@@ -1219,16 +1216,8 @@ class InboundBridge:
                 from ling.kernel.cadence import GroupInterestPlan
 
                 culture = await self._session.get(GroupCultureSettings, group_id)
-                poke_banter = culture is not None and culture.poke_preference == "banter"
                 if culture is not None and culture.poke_preference == "ignore":
                     interest = GroupInterestPlan("ignore", 0, "poke_ignored")
-                elif culture is not None and culture.poke_preference == "poke_back":
-                    caps = self._current_capabilities()
-                    if caps and caps.supports_poke and envelope.account_ref:
-                        poke_light = PokeAction(target_user_ref=envelope.account_ref, group_id=group_id)
-                        interest = GroupInterestPlan("light_react", 1, "poke_back")
-                    else:
-                        interest = GroupInterestPlan("ignore", 0, "poke_unavailable")
             if group_id and interest is None:
                 interest = await plan_group_interest(
                     self._session, window, group_id=group_id, text=current_text, addressed=addressed,
@@ -1248,11 +1237,11 @@ class InboundBridge:
                         interest = GroupInterestPlan("defer_and_watch", interest.score, "join_watch", defer_seconds=5)
             if self.direct_inbound_debug and interest is not None and interest.action == "defer_and_watch":
                 interest = None
-            if interest is not None and interest.action in {"ignore", "light_react", "defer_and_watch"}:
+            if interest is not None and interest.action in {"ignore", "defer_and_watch"}:
                 return await self._handle_group_interest(
                     interest, window=window, envelope=envelope, subject_id=subject_id,
                     text=readable, display_text=display_text, resume_message_id=resume_message_id,
-                    media_ids=media_ids, media_note=media_note, quoted_id=quoted_id, poke=poke_light,
+                    media_ids=media_ids, media_note=media_note, quoted_id=quoted_id,
                 )
 
         # 3) 注意力：群里的**普通**消息先不即时决策。
@@ -1394,7 +1383,7 @@ class InboundBridge:
                     combine_private=(
                         not is_group and window.channel in {"qqbot", "onebot"}
                         and ticket is None and resume_message_id is None and command is None
-                        and not (has_new_audio or media_ids or media_note or share_hint or poke_banter)
+                        and not (has_new_audio or media_ids or media_note or share_hint)
                         and reply_reference is None and can_share_dialogue(
                             runtime_snapshot, text, runtime_snapshot.config.for_window(window, self._trusted_instance_key),
                         )
@@ -1431,7 +1420,7 @@ class InboundBridge:
             effects: list[str | None] = []
             if command is None and readable and not (
                 audio or media_ids or media_note or envelope.attachments or envelope.reply_to
-                or share_hint or bare_mention or poke_banter or text.startswith("[戳一戳：") or "[合并转发记录" in text
+                or share_hint or bare_mention or text.startswith("[戳一戳：") or "[合并转发记录" in text
             ):
                 for mid in (*self._merged_message_ids, view.message_id):
                     if decision_ids is None or mid in decision_ids:
@@ -1792,7 +1781,7 @@ class InboundBridge:
             user_sent_voice=user_sent_voice,
             attention_note=(
                 ticket.note if ticket is not None else
-                "对方刚戳了你一下，可以自然调侃一句。" if poke_banter else scene_note
+                scene_note
             ),
             shared_media_note=share_hint or (shared_watch.prompt if shared_watch is not None else ""),
             qq_browse=browse,
@@ -3517,7 +3506,7 @@ class InboundBridge:
     async def _handle_group_interest(
         self, interest: GroupInterestPlan, *, window: Window, envelope: InteractionEnvelope,
         subject_id: str, text: str, display_text: str, resume_message_id: str | None,
-        media_ids: list[str], media_note: str | None, quoted_id: str | None, poke: PokeAction | None,
+        media_ids: list[str], media_note: str | None, quoted_id: str | None,
     ) -> BridgeResult:
         from ling.domains.attention.service import INTEREST_WATCH_REASON, GroupAttentionScheduler
         from ling.kernel.inbound_intake import GROUP_INTEREST_SPEAKER_SCOPE, record_group_interest
@@ -3531,7 +3520,7 @@ class InboundBridge:
             handled_as=None if deferred else "ignored",
             handled_reason=INTEREST_WATCH_REASON if deferred else interest.reason,
             sender_subject_id=subject_id,
-            attention_state="unseen" if deferred else ("seen" if interest.action == "light_react" else "missed"),
+            attention_state="unseen" if deferred else "missed",
         )
         self.diagnostic_message_id = msg.message_id
         await self._remember_platform_message_id(msg.message_id, envelope)
@@ -3547,51 +3536,22 @@ class InboundBridge:
                 window.id, message_id=msg.message_id, delay=defer_seconds,
             )
         if self._audio_claim:
-            if interest.action == "light_react":
-                await self._audio_claim.before_effect()
-            else:
-                await self._audio_claim.finish()
+            await self._audio_claim.finish()
         await self._session.commit()
-
-        delivery = ReplyDelivery(0, 0)
-        if (
-            interest.action == "light_react" and self._runtime_snapshot is not None
-            and not self._runtime_snapshot.config.dialogue.group_reply_delivery_enabled
-        ):
-            delivery = ReplyDelivery(0, 0, group_muted=True)
-        elif interest.action == "light_react" and poke is not None:
-            # 只有用户明确配置的回戳可以直接执行。自动互动交给参与模型。
-            self.diagnostic_stage = "send"
-            delivery = await self._deliver(
-                envelope=envelope, text="", subject_id=subject_id, actions=[poke],
-            )
         record_group_interest(interest, window_id=window.id)
-        delivery_state = _delivery_diagnostic(delivery) if interest.action == "light_react" else None
         return BridgeResult(
-            accepted=True, reason="群聊回复投递已关闭" if delivery.group_muted else interest.reason,
-            decision=interest.action,
-            subject_id=subject_id, window_id=window.id, delivered=delivery.delivered,
-            parts_sent=delivery.parts_sent, parts_total=delivery.parts_total,
+            accepted=True, reason=interest.reason, decision=interest.action,
+            subject_id=subject_id, window_id=window.id, delivered=False,
             media_evidence_ids=media_ids, media_note=media_note,
             handled_as=None if deferred else "ignored",
-            delivery_uncertain=delivery.uncertain,
-            processing_status=(
-                delivery_state["processing_status"] if delivery_state
-                else "waiting" if deferred else "ignored"
-            ),
-            processing_reason=(
-                delivery_state["processing_reason"] if delivery_state
-                else interest.reason
-            ),
-            processing_stage="send" if interest.action == "light_react" else None,
+            processing_status="waiting" if deferred else "ignored",
+            processing_reason=interest.reason,
             processing_next_check_at=next_check_at,
-            processing_hard_rule=True if delivery.group_muted or interest.reason in {
+            processing_hard_rule=True if interest.reason in {
                 "quiet_hours", "group_budget_exceeded", "repeat_already_claimed", "poke_ignored",
-                "poke_unavailable",
             } else None,
             processing_setting=(
-                {"key": "dialogue.group_reply_delivery_enabled", "source": "global", "value": False}
-                if delivery.group_muted else self._resolved_processing_setting("group_turn_budget")
+                self._resolved_processing_setting("group_turn_budget")
                 if interest.reason == "group_budget_exceeded" else None
             ),
         )

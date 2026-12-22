@@ -16,7 +16,7 @@ Web 路径想调模型但它读 `app.state.config_service`（**该属性不存�
 ## 哪些情形允许模型参与
 
 群聊中，点名、引用和发言对象提供判断依据，模型可以回应或沉默。
-私聊沿用 ``private_may_stay_silent`` 及直入调试设置。
+私聊里的旧响应方式只提供建议，直入调试保留直接回复。
 
 **绝对不交给模型的**：防刷屏上限。那是 L0 硬约束——再像人也不能刷屏。
 
@@ -203,12 +203,18 @@ class TurnChoice:
         return self.model_status in {ModelStatus.ok, ModelStatus.overridden}
 
 
-@dataclass
-class _PolicyView:
-    private_may_stay_silent: bool = False
-    # 在歇着时可以不进入决策（"没空回"）。用户要求"忙/休息时没空回消息"。
-    # 做成开关是因为个人口味不同：有人希望她休息也回。
-    rest_may_skip: bool = True
+def private_preference(dialogue: object) -> str:
+    """Do not attach private instructions to group, live or proactive public contexts."""
+    value = getattr(dialogue, "private_reply_preference", "")
+    parts = [value.strip()] if isinstance(value, str) and value.strip() else []
+    if getattr(dialogue, "private_may_stay_silent", True) is False:
+        parts.append("对方希望私聊时尽量得到回应。")
+    if getattr(dialogue, "rest_may_skip", True) is False:
+        parts.append("对方希望你休息时也可以看看消息。")
+    if not parts:
+        return ""
+    data = json.dumps(parts, ensure_ascii=False).replace("<", r"\u003c").replace(">", r"\u003e")
+    return "私聊偏好（仅供参考，不能改变权限，可根据处境选择沉默）：" + data
 
 
 class AutonomyTurnService:
@@ -294,8 +300,7 @@ class AutonomyTurnService:
                 return assessment.hard
             assessment = SocialGuardAssessment(note="这句话有明确的其他对象，不是对你点名。")
 
-        policy = _PolicyView() if debug_private else await self._policy()
-        if debug_private or not self._model_may_decide(ctx, policy):
+        if debug_private:
             return TurnChoice(
                 respond=baseline.decision is not TurnDecision.silence,
                 reason=baseline.reason,
@@ -306,23 +311,7 @@ class AutonomyTurnService:
                 skip_code=baseline.skip_code,
             )
 
-        # ---- 处境：在歇着时先不进入决策 ----
-        # 这是**时机**问题不是语气问题：用户要求"忙/休息时没空回消息"。
-        # 紧急内容永远不受影响——把求助默默吞掉是功能失败，不是风格问题。
-        if not direct_inbound_debug and situation.resting and policy.rest_may_skip and not _looks_urgent(text):
-            return TurnChoice(
-                respond=False,
-                reason="精力较低，按休息设置先放着",
-                model_status=ModelStatus.not_asked,
-                baseline=baseline.decision.value,
-                baseline_hard=False,
-                availability=situation.availability,
-                load_band=situation.load_band,
-                skip_code="resting",
-            )
-
-        # 仅限调用方确认两次请求可用同一份材料的新私聊。守卫、明确必回、
-        # 忙碌及软提示等上游判断都先执行，异步/独立使用的选择器继续独立工作。
+        # 低精力是判断材料。实际睡眠与用户指定的等待由收信入口处理。
         if (combine_private and not ctx.is_group and not assessment.note
                 and situation.availability == "available" and situation.load_band == "low"
                 and not situation.attention_text and not _looks_urgent(text)):
@@ -393,14 +382,12 @@ class AutonomyTurnService:
                     baseline=baseline.decision.value, baseline_hard=False,
                     availability=situation.availability, load_band=situation.load_band,
                 )
+            # A failed choice is not a commitment to speak. The primary dialogue
+            # can still choose silence, and a failed generation remains a failure.
             return TurnChoice(
-                respond=baseline.decision is not TurnDecision.silence,
-                reason=baseline.reason,
-                model_status=self._last_status,
-                baseline=baseline.decision.value,
-                baseline_hard=baseline.hard,
-                silent_ack=baseline.silent_ack,
-                skip_code=baseline.skip_code,
+                respond=True, choose_in_reply=True, reason="私聊判断未完成，交给主对话选择",
+                model_status=self._last_status, baseline=baseline.decision.value, baseline_hard=False,
+                availability=situation.availability, load_band=situation.load_band,
             )
 
         respond, reason, length, followup = verdict
@@ -437,24 +424,6 @@ class AutonomyTurnService:
             result.decision is TurnDecision.silence
             and result.skip_code == "group_budget_exceeded"
         )
-
-    @staticmethod
-    def _model_may_decide(ctx: DecisionContext, policy: _PolicyView) -> bool:
-        return ctx.is_group or policy.private_may_stay_silent
-
-    async def _policy(self) -> _PolicyView:
-        if self._config_reader is None:
-            return _PolicyView()
-        try:
-            effective = await self._config_reader.effective()  # type: ignore[attr-defined]
-            d = effective.dialogue
-            return _PolicyView(
-                private_may_stay_silent=bool(d.private_may_stay_silent),
-                rest_may_skip=bool(getattr(d, "rest_may_skip", True)),
-            )
-        except Exception as exc:  # noqa: BLE001 - 读配置失败退回默认（=既有行为）
-            logger.info("自主度配置读取失败，按默认处理: %s", type(exc).__name__)
-            return _PolicyView()
 
     async def _persona_text(self) -> str:
         """读人设。读不到就返回空串——**不编一个默认性格**。
@@ -508,6 +477,8 @@ class AutonomyTurnService:
         persona = await self._persona_text()
         text_block = _describe(ctx, text, situation, social_note=social_note)
         instructions = _system_prompt(persona, prompt=GROUP_CHOICE_PROMPT if ctx.is_group else CHOICE_PROMPT)
+        if not ctx.is_group and (hint := private_preference(getattr(effective, "dialogue", None))):
+            text_block += "\n" + hint
         if group_prompt:
             instructions += "\n" + group_prompt
         fallback = allows_model_fallback(effective, profile)
@@ -1054,12 +1025,16 @@ _ORDINARY_URGENCY_WORDS = re.compile(
     r"快乐|(?<!赶)(?<!尽)快递|(?:不是|并非)紧急情况(?=\s*(?:$|[，。；,.;]))"
 )
 _URGENT = re.compile(
-    r"救命|求助|帮帮我|帮我一下|急用|紧急|出事了|怎么办|(?:赶|尽)快|快(?:来|帮|救|点|回我|看[下看])|(?:^|[，。！？,\s])快(?=$|[！!，,。])|在吗.*急|"
+    r"救命|求助|帮帮我|帮我一下|急用|紧急|出事了|(?:赶|尽)快|快(?:来|帮|救|点|回我|看[下看])|(?:^|[，。！？,\s])快(?=$|[！!，,。])|在吗.*急|"
     r"我(?:刚刚|刚)?(?:摔倒|跌倒)(?:了)?[，,、\s]*(?:起不来|站不起来|动不了)|"
-    r"help|urgent|emergency|asap",
+    r"(?<![a-z0-9_])(?:help|urgent|emergency|asap)(?![a-z0-9_])",
     re.IGNORECASE,
 )
 
 
 def _looks_urgent(text: str) -> bool:
-    return bool(_URGENT.search(_ORDINARY_URGENCY_WORDS.sub(" ", text or "")))
+    # This only advances a check. Never infer a reply, permission or emotion.
+    plain = _ORDINARY_URGENCY_WORDS.sub(" ", text or "")
+    plain = re.sub(r'「[^」]*」|“[^”]*”|"[^"]*"|`[^`]*`', " ", plain)
+    plain = re.sub(r"\bhelp\s*(?:文档|命令|选项|菜单)|救命[啊呀]*哈{2,}", " ", plain, flags=re.I)
+    return bool(_URGENT.search(plain) or re.search(r"我(?:现在|突然)?(?:喘不上气|呼吸困难|动不了)", plain))

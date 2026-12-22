@@ -204,7 +204,8 @@ class DialoguePolicyIn(BaseModel):
     quiet_start_minute: int | None = Field(default=None, ge=0, le=1439)
     quiet_end_minute: int | None = Field(default=None, ge=0, le=1439)
     direct_inbound_debug: bool | None = None
-    # 自主度开关：她能否自己决定不回
+    private_reply_preference: str | None = Field(default=None, max_length=500)
+    # 兼容旧版，作为自然语言建议读取。
     private_may_stay_silent: bool | None = None
     group_mention_requires_reply: Literal[False] | None = None  # 兼容旧客户端回传默认值。
     # 私聊连发合并 / 有空才回（QQ 等异步渠道，见 DialoguePolicy）
@@ -501,6 +502,7 @@ async def get_config(auth: CurrentAuth, config: ConfigDep, session: DbSession) -
             "proactive_daily_limit": effective.dialogue.proactive_daily_limit,
             "quiet_start_minute": effective.dialogue.quiet_start_minute,
             "quiet_end_minute": effective.dialogue.quiet_end_minute,
+            "private_reply_preference": effective.dialogue.private_reply_preference if auth.user.role == "owner" else "",
             "private_may_stay_silent": effective.dialogue.private_may_stay_silent,
             "group_mention_requires_reply": False,
             "inbound_merge_enabled": effective.dialogue.inbound_merge_enabled,

@@ -34,7 +34,7 @@ NOW = datetime(2026, 12, 1, 12, 0, tzinfo=UTC)
         ("available", "rest", "act_1", False, "rest"),
         # 睡眠锚点 / 作息外：worker 只提交 rest、不挂活动
         ("available", "rest", None, False, "asleep"),
-        ("resting", "chat", None, False, "resting"),
+        ("resting", "chat", None, False, "free"),
         # 场景过期 = 未知，不能拿旧场景当"她还在忙"
         ("available", "focus", "act_1", True, "free"),
         # 读不到精力也不猜她在忙

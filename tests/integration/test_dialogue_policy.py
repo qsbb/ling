@@ -34,6 +34,7 @@ DEFAULTS = {
     "quiet_start_minute": 0,
     "quiet_end_minute": 0,
     # 自主度：私聊可沉默（用户明确要求），群里被 @ 可沉默
+    "private_reply_preference": "",
     "private_may_stay_silent": True,
     "group_mention_requires_reply": False,
     # 休息时可以先不进入决策（"没空回"）
@@ -81,6 +82,14 @@ async def test_dialogue_defaults_when_unset(logged_in: TestEnv) -> None:
     assert body["dialogue"] == DEFAULTS
 
 
+async def test_private_preference_supersedes_old_always_reply(logged_in: TestEnv) -> None:
+    await _publish(logged_in, {"dialogue": {"private_may_stay_silent": False}})
+    for preference in ("我更喜欢晚饭后再聊", ""):
+        body = await _publish(logged_in, {"dialogue": {"private_reply_preference": preference}})
+        assert body["dialogue"]["private_reply_preference"] == preference
+        assert body["dialogue"]["private_may_stay_silent"] is True
+
+
 async def test_cannot_enable_retired_group_reply_rule(logged_in: TestEnv) -> None:
     result = await logged_in.client.put(
         "/v1/settings/draft", json={"dialogue": {"group_mention_requires_reply": True}}
@@ -114,6 +123,7 @@ async def test_dialogue_roundtrip(logged_in: TestEnv) -> None:
         "proactive_daily_limit": 1,
         "quiet_start_minute": 1320,
         "quiet_end_minute": 420,
+        "private_reply_preference": "",
         "private_may_stay_silent": True,
         "group_mention_requires_reply": False,
         "rest_may_skip": True,

@@ -22,7 +22,7 @@ def can_share_dialogue(
     config = snapshot.config
     if speech and (speech.model_routing.paused or speech.model_routing.choice(speech.speech_endpoint or "")[1]):
         return False
-    if (not config.dialogue.private_may_stay_silent or config.dialogue.direct_inbound_debug
+    if (config.dialogue.direct_inbound_debug
             or text.lstrip().startswith("/") or "://" in text):
         return False
     action = config.profiles.get("life.action")

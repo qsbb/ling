@@ -93,7 +93,11 @@ def make_focused_readiness(
         presence = PresenceService(session, actor_id=window.actor_id, policy=life_policy)
         live = await presence.snapshot(now=moment)
         scene = await presence.scene(now=moment)
-        if policy.rest_may_skip and (live.availability == "resting" or scene.state in {"focus", "rest"}):
+        from ling.domains.presence.body import rest
+
+        if (await rest(session, window.actor_id, moment)).occupied or (
+            policy.rest_may_skip and not scene.expired and scene.activity_id and scene.state in {"focus", "rest"}
+        ):
             return FocusedReadiness(False, "actor_unavailable", "unknown", "unknown")
         # The real scene can decide whether she is free to look; it must not
         # be exposed to the group model when it comes from her private calendar.

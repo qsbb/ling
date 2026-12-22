@@ -112,16 +112,17 @@ async def test_private_can_stay_silent(logged_in: TestEnv) -> None:  # noqa: ARG
     assert choice.baseline == "reply", "基线本来是必回，模型改变了结论"
 
 
-async def test_private_silence_switch_off_restores_old_behavior(logged_in: TestEnv) -> None:  # noqa: ARG001
-    """关掉开关就退回"私聊必回"，且不再调模型。"""
+@pytest.mark.parametrize("legacy", [False, True])
+async def test_private_preference_does_not_force_response(legacy: bool) -> None:
     router = _Router(reply='{"respond": false, "reason": "不想接"}')
-    cfg = _Config(private_may_stay_silent=False)
-    choice = await AutonomyTurnService(router=router, config_reader=cfg).choose(
-        _private(), text="你好"
-    )
-    assert choice.respond is True
-    assert choice.model_status is ModelStatus.not_asked
-    assert router.calls == [], "开关关着却仍然调了模型"
+    cfg = _Config(private_may_stay_silent=legacy, private_reply_preference="有空时再聊编织")
+    choice = await AutonomyTurnService(router=router, config_reader=cfg).choose(_private(), text="你好")
+    assert not choice.respond and choice.model_status is ModelStatus.ok
+    text = str(router.calls[0]["messages"])
+    assert ("尽量得到回应" in text) is (not legacy)
+    assert "有空时再聊编织" in text
+    await AutonomyTurnService(router=router, config_reader=cfg).choose(_group(mentioned=True), text="你好")
+    assert "有空时再聊编织" not in str(router.calls[1]["messages"])
 
 
 @pytest.mark.parametrize("legacy", [False, True])
@@ -162,7 +163,7 @@ async def test_unbound_role_falls_back_and_says_so(logged_in: TestEnv) -> None: 
     choice = await AutonomyTurnService(router=router, config_reader=_Config()).choose(
         _private(), text="你好"
     )
-    assert choice.respond is True, "应当退回基线（必回）"
+    assert choice.respond and choice.choose_in_reply and "必须回应" not in choice.reason
     assert choice.model_status is ModelStatus.unbound
     assert choice.model_participated is False
 
@@ -182,6 +183,7 @@ async def test_only_a_finished_unambiguous_choice_is_silence(logged_in: TestEnv,
     result = await AutonomyTurnService(router=Interrupted(), config_reader=_Config()).choose(_private(), text="你好")
     assert result.model_status is (ModelStatus.ok if finish == "stop" else ModelStatus.error)
     assert result.respond is (finish != "stop")
+    assert result.choose_in_reply is (finish != "stop")
 
 
 async def test_garbage_output_falls_back(logged_in: TestEnv) -> None:  # noqa: ARG001
@@ -189,7 +191,7 @@ async def test_garbage_output_falls_back(logged_in: TestEnv) -> None:  # noqa: A
     choice = await AutonomyTurnService(router=router, config_reader=_Config()).choose(
         _private(), text="你好"
     )
-    assert choice.respond is True
+    assert choice.respond and choice.choose_in_reply
     assert choice.model_status is ModelStatus.error
 
 
@@ -308,20 +310,14 @@ def _situation(availability: str = "available", load_text: str = "", band: str =
     return _read
 
 
-async def test_resting_skips_the_model(logged_in: TestEnv) -> None:  # noqa: ARG001
-    """在休息时先不进入决策——这就是"没空回消息"。
-
-    这是**时机**问题不是语气问题，所以做成确定性门是合理的：
-    模型在提示词里看到"你在休息"仍然很可能选择回，那就不像"没空"了。
-    """
-    router = _Router()
+@pytest.mark.parametrize("respond", [False, True])
+async def test_low_energy_leaves_both_choices_open(respond: bool) -> None:
+    router = _Router(reply='{"respond": ' + str(respond).lower() + ', "reason": "听到了"}')
     choice = await AutonomyTurnService(
         router=router, config_reader=_Config(), situation_reader=_situation("resting")
     ).choose(_private(), text="在吗")
-    assert choice.respond is False
-    assert choice.model_status is ModelStatus.not_asked
-    assert "休息" in choice.reason
-    assert router.calls == [], "在休息不该浪费一次模型调用"
+    assert choice.respond is respond and choice.model_status is ModelStatus.ok
+    assert "精力较低" in str(router.calls[0]["messages"])
     assert choice.availability == "resting"
 
 

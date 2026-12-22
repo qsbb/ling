@@ -1706,7 +1706,7 @@ _DIALOGUE_BOUNDS: dict[str, tuple[float, float]] = {
 #
 # 单独列一张表而不是把它们混进 `_DIALOGUE_BOUNDS`：那个表的所有成员都会被
 # `float()` + `min/max` 处理，混进一个枚举值会在钳制时炸掉。
-_DIALOGUE_ENUM_KEYS: frozenset[str] = frozenset({"voice_willingness"})
+_DIALOGUE_ENUM_KEYS: frozenset[str] = frozenset({"voice_willingness", "private_reply_preference"})
 
 # 音色的承载位置：`dialogue.voice`。**不是** `dialogue.voice_kind` 那种平铺。
 #
@@ -1994,6 +1994,9 @@ def _merge_dialogue(current: object, patch: dict) -> dict:
     永远存不下去。音色要能**真的删掉**，所以它有自己的一份合并。
     """
     merged = _merge_fields(current, patch, _DIALOGUE_BOUNDS, _DIALOGUE_ENUM_KEYS)
+    if "private_reply_preference" in patch and patch["private_reply_preference"] is not None:
+        # 清空手写文字后不恢复旧的必回建议。
+        merged["private_may_stay_silent"] = True
     if "voice" in patch:
         base = current if isinstance(current, dict) else {}
         merged["voice"] = _merge_voice(base.get("voice"), patch["voice"])
@@ -2041,6 +2044,10 @@ def _dialogue_policy(raw: object) -> DialoguePolicy:
                 data.get("quiet_end_minute"),
                 d.quiet_end_minute,
             )
+        ),
+        private_reply_preference=(
+            data["private_reply_preference"].strip()[:500]
+            if isinstance(data.get("private_reply_preference"), str) else ""
         ),
         private_may_stay_silent=bool(
             int(
@@ -2268,6 +2275,7 @@ def _dialogue_to_dict(policy: DialoguePolicy) -> dict[str, object]:
         "proactive_daily_limit": policy.proactive_daily_limit,
         "quiet_start_minute": policy.quiet_start_minute,
         "quiet_end_minute": policy.quiet_end_minute,
+        "private_reply_preference": policy.private_reply_preference,
         "private_may_stay_silent": policy.private_may_stay_silent,
         "inbound_merge_enabled": policy.inbound_merge_enabled,
         "reply_when_available": policy.reply_when_available,

@@ -170,6 +170,7 @@
         "group_turn_budget": "string",
         "inbound_merge_enabled": "boolean",
         "private_may_stay_silent": "boolean",
+        "private_reply_preference": "string",
         "proactive_daily_limit": "integer",
         "proactive_delivery_enabled": "boolean",
         "quiet_end_minute": "integer",

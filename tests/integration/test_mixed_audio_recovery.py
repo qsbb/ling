@@ -157,7 +157,6 @@ async def test_unknown_effect_is_never_repeated(logged_in, monkeypatch, phase):
 
     if phase == "decision":
         logged_in.app.state.router = Router()
-        monkeypatch.setattr(AutonomyTurnService, "_model_may_decide", staticmethod(lambda *args: True))
         monkeypatch.setattr(AutonomyTurnService, "_situation", available)
     if phase == "platform":
         monkeypatch.setattr(fake, "handler", send)
@@ -223,7 +222,6 @@ async def test_preempted_decision_never_reaches_the_model(logged_in, monkeypatch
         await before(self)
 
     logged_in.app.state.router = Router()
-    monkeypatch.setattr(AutonomyTurnService, "_model_may_decide", staticmethod(lambda *args: True))
     monkeypatch.setattr(AutonomyTurnService, "_situation", available)
     monkeypatch.setattr(MixedAudioClaim, "before_effect", checkpoint)
     first = asyncio.create_task(_post(logged_in, body))

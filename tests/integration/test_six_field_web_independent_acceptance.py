@@ -39,6 +39,9 @@ async def test_http_false_override_snapshot_survives_policy_change_before_real_g
             is_choice = bool(messages) and "只输出一个 JSON 对象" in (messages[0].content or "")
             if is_choice:
                 payload = '{"respond":false,"reason":"test","length":"normal"}'
+                if len(observed_decision) == 1:
+                    assert "希望私聊时尽量得到回应" in messages[-1].content
+                    payload = '{"respond":true,"reason":"test","length":"normal"}'
                 yield ModelChunk(delta=payload), StreamOutcome()
                 yield ModelChunk(done=True), StreamOutcome(text=payload)
                 return

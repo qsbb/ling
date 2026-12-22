@@ -1313,7 +1313,7 @@ class TurnCoordinator:
                 is_group_window = is_group_visibility(window.visibility)
                 choose_in_reply = (
                     choose_in_reply and not is_group_window and not direct_inbound_debug
-                    and config.dialogue.private_may_stay_silent and attempt == 1 and not focus_only
+                    and attempt == 1 and not focus_only
                 )
                 if choose_in_reply:
                     stream_state.followup = FollowupStream()
@@ -1391,6 +1391,12 @@ class TurnCoordinator:
                     voice_prompt += "对方本轮发来语音。"
                 if qq_browse is not None:
                     qq_browse.bind_profile(profile)
+                response_preference = ""
+                if (window.visibility in {"subject_private", "window_private"}
+                        and not direct_inbound_debug and not focus_only):
+                    from ling.kernel.autonomy import private_preference
+
+                    response_preference = private_preference(config.dialogue)
                 compile_started = time.monotonic()
                 compiled = await ContextCompiler(
                     session,
@@ -1409,6 +1415,7 @@ class TurnCoordinator:
                     focus_only=focus_only,
                     voice_help=voice_prompt if not (quoted_external_content or focus_only) else "",
                     unified_actions=self._unified_actions,
+                    reply_preference=response_preference,
                     attention_note=attention_note,
                     shared_media_note=shared_media_note,
                     direct_inbound_debug=direct_inbound_debug,

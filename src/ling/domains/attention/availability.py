@@ -15,7 +15,7 @@ resting），`scene` 只说此刻在做什么（chat / focus / rest / errand / u
 | 场景 errand（在外面办事） | 忙 | 3 分钟 |
 | 场景 focus（手头有事） | 忙 | 12 分钟 |
 | 场景 rest 且挂着活动（在歇着） | 忙 | 25 分钟 |
-| 精力 resting（累了在休息） | 忙 | 20 分钟 |
+| 单独的低精力 | 有空 | 作为判断材料 |
 | 场景 rest 且没有活动（睡眠锚点/作息外） | 睡着 | 不瞄；每 15 分钟复查一次是否醒了 |
 
 - **同一个人连着发会更早去看**：每多一条，剩余等待减半，最少 1 分钟——像手机
@@ -112,8 +112,6 @@ def read_availability(
         return Availability("rest" if scene_activity_id else "asleep")
     if state in {"errand", "focus"}:
         return Availability(state)
-    if str(presence_availability or "") == "resting":
-        return Availability("resting")
     return FREE
 
 

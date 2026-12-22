@@ -431,13 +431,16 @@ async def test_scope_and_write_guards(logged_in: TestEnv) -> None:
         assert (await member.post(f"/v1/sessions/{foreign_id}/dialogue-policy/preview", json=change(False), headers=ORIGIN)).status_code == 403
 
 
-class SilentRouter:
+class PreferenceRouter:
     def __init__(self) -> None:
         self.calls = []
 
     async def stream(self, config, **kwargs) -> AsyncIterator:  # noqa: ANN001, ANN003
         self.calls.append(config)
         text = '{"respond": false, "reason": "这次不接话", "length": "normal"}'
+        if not config.dialogue.private_may_stay_silent:
+            assert "希望私聊时尽量得到回应" in kwargs["messages"][-1].content
+            text = '{"respond":true,"reason":"愿意接话","length":"normal"}'
         yield ModelChunk(delta=text), StreamOutcome()
         yield ModelChunk(done=True), StreamOutcome(text=text)
 
@@ -448,7 +451,7 @@ async def test_http_decision_uses_override_and_restores_global(
     from ling.api.routes import chat
 
     window = await create_window(logged_in)
-    router = SilentRouter()
+    router = PreferenceRouter()
     logged_in.app.state.router = router
     generation_configs = []
 
@@ -468,14 +471,14 @@ async def test_http_decision_uses_override_and_restores_global(
         f"/v1/sessions/{window}/turns", json={"client_turn_id": "first", "text": "你好"}
     )
     assert first.status_code == 200 and '"decision": "reply"' in first.text
-    assert router.calls == []
+    assert [call.dialogue.private_may_stay_silent for call in router.calls] == [False]
     assert generation_configs[0].dialogue.private_may_stay_silent is False
     await set_policy(logged_in, window, None)
     second = await logged_in.client.post(
         f"/v1/sessions/{window}/turns", json={"client_turn_id": "second", "text": "你好"}
     )
     assert second.status_code == 200 and '"decision": "silence"' in second.text
-    assert len(router.calls) == 1 and router.calls[0].dialogue.private_may_stay_silent is True
+    assert [call.dialogue.private_may_stay_silent for call in router.calls] == [False, True]
     async with session_scope() as session:
         messages = (await session.scalars(select(Message).where(Message.window_id == window))).all()
         turns = (
@@ -558,7 +561,7 @@ async def test_asr_submission_uses_policy_at_submission_time(
     from tests.integration.test_asr_input import setup
 
     window, asset = await setup(logged_in, monkeypatch)
-    router = SilentRouter()
+    router = PreferenceRouter()
     logged_in.app.state.router = router
 
     async def available() -> Situation:
@@ -667,7 +670,7 @@ async def test_two_windows_use_independent_decisions(
     first, second = await create_window(logged_in), await create_window(logged_in)
     await set_policy(logged_in, first, False)
     await set_policy(logged_in, second, True)
-    router = SilentRouter()
+    router = PreferenceRouter()
     logged_in.app.state.router = router
     generated = []
 
@@ -688,7 +691,7 @@ async def test_two_windows_use_independent_decisions(
         )
         assert result.status_code == 200 and f'"decision": "{expected}"' in result.text
     assert generated == [(first, False)]
-    assert [call.dialogue.private_may_stay_silent for call in router.calls] == [True]
+    assert [call.dialogue.private_may_stay_silent for call in router.calls] == [False, True]
     await set_policy(logged_in, first, None)
     await publish(logged_in, False)
     first_policy = (await logged_in.client.get(f"/v1/sessions/{first}/dialogue-policy")).json()
@@ -699,7 +702,7 @@ async def test_two_windows_use_independent_decisions(
         f"/v1/sessions/{second}/turns", json={"client_turn_id": "c", "text": "你好"}
     )
     assert next_turn.status_code == 200 and '"decision": "silence"' in next_turn.text
-    assert [call.dialogue.private_may_stay_silent for call in router.calls] == [True, True]
+    assert [call.dialogue.private_may_stay_silent for call in router.calls] == [False, True, True]
 
 
 async def test_asr_explicit_false_overrides_true_global(
@@ -713,7 +716,7 @@ async def test_asr_explicit_false_overrides_true_global(
     await publish(logged_in, True)
     saved = await set_policy(logged_in, window, False)
     assert saved["global_value"] is True and saved["effective"] is False
-    router = SilentRouter()
+    router = PreferenceRouter()
     logged_in.app.state.router = router
     decision_values = []
     generation_values = []
@@ -754,7 +757,7 @@ async def test_asr_explicit_false_overrides_true_global(
     assert submitted["message_id"], submitted
     assert decision_values == [False]
     assert generation_values == [False]
-    assert router.calls == []
+    assert [call.dialogue.private_may_stay_silent for call in router.calls] == [False]
     async with session_scope() as session:
         messages = (await session.scalars(select(Message).where(Message.window_id == window))).all()
     assert any(msg.text == "蓝色风筝序号七十三" and msg.handled_as == "replied" for msg in messages)
