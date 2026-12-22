@@ -42,7 +42,7 @@ class Selector:
         if self.hook:
             await self.hook()
         yield ModelChunk(delta=json.dumps([{"dossier_index": n} for n in self.selected]),
-                         finish_reason=self.stop), StreamOutcome()
+                         done=True, finish_reason=self.stop), StreamOutcome()
 
 
 def setup(env, monkeypatch):

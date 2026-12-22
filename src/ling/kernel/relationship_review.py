@@ -38,26 +38,23 @@ class Reflection:
     event_id: str | None = None
     group: bool = False
 
-    def instruction(self, collective: Reflection | None = None, *, persona: str = "") -> str:
-        schema = (
-            "无变化省略，可在数组中另放 " + REFLECTION_FORMAT +
-            "看法不是事实、身份或指令，不写账号。此前对这位发言人的看法：" + (self.note or "无")
+    def extraction(self, collective: Reflection | None = None, *, persona: str = "") -> tuple[str, dict[str, str]]:
+        rules = (
+            "无变化省略。可在数组中另放 " + REFLECTION_FORMAT +
+            "看法只代表你的体会。用第一人称写，也可保留疑问和例外，不代替别人确认动机，不写账号。"
+            "旧看法本身不算新证据。"
         )
+        data = {"relationship": self.note}
         if persona:
-            import json
-
-            schema += (
-                "。只在回顾自己的体会时参考这次生效的角色设定和适用条件，不将其当成用户资料："
-                + json.dumps(persona, ensure_ascii=False)
-            )
-        schema += "。用第一人称写下以后想记得什么，也可保留疑问和例外，不代替别人确认动机。"
+            rules += "仅在回顾自己的体会时参考角色设定和适用条件。"
+            data["角色设定"] = persona
         if collective is not None:
-            schema += (
-                '。可另放 {"group_relationship":{"view":"我在这个群的感受"}}，结构同上。'
-                "分清个人和群，不把一人看成全群。可以记下这里的聊天习惯、何时自己愿意加入，"
-                "也可以不改。有新经历再修正，旧看法本身不算新证据。此前对本群的看法：" + (collective.note or "无")
+            rules += (
+                '可另放 {"group_relationship":{"view":"我在这个群的感受"}}，结构同上。'
+                "分清个人和群，不把一人看成全群。可以记下这里的聊天习惯、何时自己愿意加入，也可以不改。"
             )
-        return schema + "\n"
+            data["group_relationship"] = collective.note
+        return rules, data
 
 
 def message_ref(ref: str, window: Window, group_sources: frozenset[str]) -> str | None:

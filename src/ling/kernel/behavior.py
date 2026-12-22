@@ -7,8 +7,9 @@ import json
 import logging
 import time
 from collections.abc import Awaitable, Callable
-from typing import Never, TypedDict
+from typing import TypedDict
 
+from ling.contracts.model_output import parse_model_json
 from ling.models.router import ModelRouter, StreamOutcome
 from ling.ports.config import EffectiveConfig
 from ling.ports.model import ChatMessageIn, ImagePart, ModelChunk, ModelChunkKind, ModelError
@@ -20,22 +21,9 @@ class _StreamChecks(TypedDict, total=False):
     recheck_authorization: Callable[[], Awaitable[None]]
 
 
-def _unique_fields(pairs: list[tuple[str, object]]) -> dict:
-    result: dict[str, object] = {}
-    for key, value in pairs:
-        if key in result:
-            raise ValueError("duplicate field")
-        result[key] = value
-    return result
-
-
-def _reject_constant(value: str) -> Never:
-    raise ValueError("invalid JSON number")
-
-
 def parse_behavior_object(text: str) -> dict:
     """行为文本和原生动作参数都只允许一个无歧义的 JSON 对象。"""
-    value = json.loads(text, object_pairs_hook=_unique_fields, parse_constant=_reject_constant)
+    value = parse_model_json(text)
     if not isinstance(value, dict):
         raise ValueError("expected one JSON object")
     return value

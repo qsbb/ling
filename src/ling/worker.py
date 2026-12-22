@@ -287,7 +287,7 @@ async def _extract_candidates(
     不该让 outbox 事件反复重试。
     """
     from ling.domains.memory.extract import (
-        build_prompt,
+        extraction_messages,
         fallback_candidates,
         parse_candidates,
     )
@@ -297,7 +297,6 @@ async def _extract_candidates(
         return fallback_candidates(user_text)
     try:
         from ling.infra.security import SecretBox
-        from ling.ports.model import ChatMessageIn
         from ling.settings.service import ConfigService
 
         settings = get_settings()
@@ -311,16 +310,11 @@ async def _extract_candidates(
             if relationship and (effective.reflection_mode != "follow" or effective.revision != joint_revision):
                 relationship = collective = None
                 impression_choices = ()
-            messages = [
-                ChatMessageIn(
-                    role="user",
-                    content=build_prompt(
-                        user_text=user_text, actor_text=actor_text, is_group=is_group,
-                        dossier_labels=dossier_labels, impression_choices=impression_choices,
-                        relationship_instruction=relationship.instruction(collective, persona=role_material) if relationship else "",
-                    ),
-                )
-            ]
+            instruction, material = relationship.extraction(collective, persona=role_material) if relationship else ("", {})
+            messages = extraction_messages(
+                user_text=user_text, actor_text=actor_text, is_group=is_group, dossier_labels=dossier_labels,
+                impression_choices=impression_choices, relationship_instruction=instruction, relationship_data=material,
+            )
             # **只用 `memory.extract` 一个职责**，不借主对话模型。
             #
             # 从前这里是"没绑专用模型就退回 dialogue.fast"。上了默认槽位之后
@@ -332,7 +326,7 @@ async def _extract_candidates(
             # 它把「显式 → 创作槽位 → 不可用」判完，路由再据此抛错。
             chunks: list[str] = []
             terminal = None
-            valid_joint = True
+            valid_stream = True
             ended = False
             async for chunk, _outcome in router.stream(  # type: ignore[attr-defined]
                 effective,
@@ -340,26 +334,31 @@ async def _extract_candidates(
                 messages=messages,
                 allow_fallback=not relationship and allows_model_fallback(effective, "memory.extract"),
             ):
-                if relationship:
-                    if (ended or _outcome.error is not None or _outcome.tool_call_proposed
-                            or _outcome.fallback_used or chunk.is_tool_event()
-                            or chunk.provider_call_id is not None or chunk.kind == "tool_call"
-                            or (chunk.finish_reason and not chunk.done)):
-                        valid_joint = False
-                    ended = chunk.done
+                if (ended or getattr(_outcome, "error", None) is not None
+                        or getattr(_outcome, "tool_call_proposed", False)
+                        or (relationship and getattr(_outcome, "fallback_used", False))
+                        or chunk.is_tool_event() or chunk.provider_call_id is not None or chunk.kind == "tool_call"
+                        or (chunk.finish_reason and not chunk.done)):
+                    valid_stream = False
+                ended = chunk.done
                 if reason := getattr(chunk, "finish_reason", None):
                     terminal = reason
                 if chunk.delta:
                     chunks.append(chunk.delta)
         # 模型明确给出空结果，说明"确实没有可记的"，不用正则硬凑
         raw = "".join(chunks)
-        picks: list = parse_candidates(
-            raw,
-            dossier_count=len(dossier_labels or []) if terminal == "stop" else 0,
-            impression_count=len(impression_choices) if terminal == "stop" and not is_group else 0,
-        )
-        if not valid_joint or not ended:
-            return picks
+        if not valid_stream or not ended or terminal not in {None, "stop", "end_turn"}:
+            logger.warning("memory.extract 结果不完整，略过本次提炼")
+            return []
+        try:
+            picks: list = parse_candidates(
+                raw, strict=True,
+                dossier_count=len(dossier_labels or []) if terminal == "stop" and not is_group else 0,
+                impression_count=len(impression_choices) if terminal == "stop" and not is_group else 0,
+            )
+        except ValueError:
+            logger.warning("memory.extract 返回格式无效，略过本次提炼")
+            return []
         if relationship and terminal == "stop" and (revision := review.parse_reflection(raw)):
             picks.append(revision)
         if collective and terminal == "stop" and (revision := review.parse_reflection(raw, group=True)):
