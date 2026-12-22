@@ -308,7 +308,9 @@ async def test_http_ack_is_not_sent_on_failed_storage(logged_in: TestEnv,
 
 
 @pytest.mark.usefixtures("manual_onebot_projection")
-async def test_existing_socket_and_owner_guard_cannot_cross_receiver_epoch(logged_in: TestEnv) -> None:
+async def test_existing_socket_and_owner_guard_cannot_cross_receiver_epoch(
+    logged_in: TestEnv, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     from ling.domains.identity.service import IdentityService
 
     env = logged_in
@@ -318,6 +320,16 @@ async def test_existing_socket_and_owner_guard_cannot_cross_receiver_epoch(logge
         await _bind(env, 0)
         server = OneBotWsServer(host="127.0.0.1", port=0, app=env.app, connector=original,
                                 token="synthetic-ws-token", trusted_instance_key=("onebot", "default"))
+        # Exercise the interval before the next periodic check, then let the
+        # real observer close the peer. A fast reconnect must not mask admission.
+        check_generation = asyncio.Event()
+        observe = server._watch_recovery_generation
+
+        async def observe_after_frame() -> None:
+            await check_generation.wait()
+            await observe()
+
+        monkeypatch.setattr(server, "_watch_recovery_generation", observe_after_frame)
         await server.start()
         try:
             port = server._server.sockets[0].getsockname()[1]
@@ -343,6 +355,15 @@ async def test_existing_socket_and_owner_guard_cannot_cross_receiver_epoch(logge
                 _connector(env, adapter)
                 assert await _bind(env, 2) == 3
                 await websocket.send(json.dumps(_message(404, "old socket must not regain access")))
+                async with asyncio.timeout(5):
+                    while not (history := server.status()["listener_history"])["last_recovery_rejection_at"]:
+                        await asyncio.sleep(.02)
+                assert history["last_recovery_reason"] == "receiver_not_bound"
+                check_generation.set()
+                async with asyncio.timeout(10):
+                    await websocket.wait_closed()
+                assert websocket.close_code == 1012
+                assert websocket.close_reason == "onebot receiver generation changed"
             async with asyncio.timeout(5):
                 while server.clients:
                     await asyncio.sleep(.02)
