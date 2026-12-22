@@ -95,6 +95,7 @@ def test_each_python_has_all_shards_and_one_copy_of_serial_gates(jobs):
         "test_memory_gist_retrieval.py",
         "test_memory_gist_partial_delivery.py",
         "test_qqbot_self_recall.py",
+        "test_worker_receipt_scheduler.py",
         "test_authority_and_no_retry_after_model_or_send",
         "test_diagnostics.py",
         "test_desktop_tasks.py",

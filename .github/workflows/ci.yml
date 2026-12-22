@@ -196,6 +196,7 @@ jobs:
           pytest --durations=10 -n 0
           tests/integration/test_memory_gist_partial_delivery.py
           tests/integration/test_qqbot_self_recall.py
+          tests/integration/test_worker_receipt_scheduler.py
           tests/integration/test_onebot_fresh_fixture.py::test_authority_and_no_retry_after_model_or_send
           tests/integration/test_memory_policy.py::test_bad_published_payload_falls_back_to_defaults
           tests/integration/test_independent_activity.py::test_delivery_completion_keeps_actual_result_and_uses_default_bot_route
@@ -217,6 +218,7 @@ jobs:
           --ignore=tests/integration/test_memory_gist_retrieval.py
           --ignore=tests/integration/test_memory_gist_partial_delivery.py
           --ignore=tests/integration/test_qqbot_self_recall.py
+          --ignore=tests/integration/test_worker_receipt_scheduler.py
           --ignore=tests/integration/test_diagnostics.py
           --ignore=tests/integration/test_shared_arrangements.py
           --ignore=tests/integration/test_desktop_tasks.py
