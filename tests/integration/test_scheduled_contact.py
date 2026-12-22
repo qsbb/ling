@@ -78,7 +78,7 @@ class Router:
 
     async def stream(self, _config, *, profile, messages, **_kwargs):
         if profile == "life.plan":
-            prompt = messages[0].content
+            prompt = "\n".join(m.content for m in messages)
             self.plans.append(prompt)
             snapshot, _ = json.JSONDecoder().raw_decode(prompt.split("输入快照（JSON）：\n" if "输入快照" in prompt else "输入：\n")[-1])
             people = snapshot["life"].get("people", {})

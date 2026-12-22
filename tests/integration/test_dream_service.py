@@ -105,10 +105,13 @@ class _StubRouter:
         self.prompts: list[str] = []
 
     async def stream(self, config, *, profile, messages, **kwargs):  # noqa: ANN001, ANN003, ARG002
-        self.prompts.append(messages[0].content)
+        assert [m.role for m in messages] == ["system", "user"]
+        assert "虚构梦景" in messages[0].content and '"persona_traits"' not in messages[0].content
+        assert '"persona_traits"' in messages[1].content
+        self.prompts.append("\n".join(m.content for m in messages))
         if self._error is not None:
             raise self._error
-        text = self._payloads.pop(0) if self._payloads else self._auto(messages[0].content)
+        text = self._payloads.pop(0) if self._payloads else self._auto(messages[-1].content)
         if self._transform is not None:
             text = self._transform(text)
         yield ModelChunk(delta=text), StreamOutcome()
@@ -116,7 +119,7 @@ class _StubRouter:
 
     @staticmethod
     def _auto(prompt: str) -> str:
-        snapshot = json.loads(prompt.split("输入快照（JSON，只有四元组与分数）：", 1)[1])
+        snapshot = json.loads(prompt.split("梦境素材（JSON）：", 1)[1])
         cues = snapshot["cues"]
         # 按来源去重后任意两条 cue 必然来自两个不同来源。
         used = [item["cue_id"] for item in cues[:2]]
@@ -326,6 +329,28 @@ async def _affect_row() -> AffectState:
 
 
 # ------------------------------------------------------------------ 唯一键
+
+
+async def test_dream_uses_one_persona_and_respects_legacy_interest_switch(web_env: TestEnv) -> None:  # noqa: ARG001
+    from ling.infra.models import Persona
+
+    await _seed_routine()
+    await _seed_experiences(2)
+    await _seed_affect()
+    async with session_scope() as session:
+        session.add(Persona(
+            id="dream_test", display_name="旧书店的店主", traits={"interests": ["禁用旧兴趣"], "气质": "慢热"},
+            profile={"inherit_interests": False},
+        ))
+    router = _StubRouter()
+    async with session_scope() as session:
+        outcome = await DreamService(session, actor_id=ACTOR, persona_id="dream_test").generate(
+            SLEEP_DATE, now=_now(SLEEP_DATE), router=router, config_reader=_StubConfig(_config()),
+        )
+    assert outcome.status == "ready"
+    assert "慢热" in router.prompts[0] and "旧书店的店主" in router.prompts[0]
+    assert "禁用旧兴趣" not in router.prompts[0]
+    assert "cue:persona:" not in router.prompts[0]
 
 
 async def test_one_dream_and_one_settlement_per_sleep_date(web_env: TestEnv) -> None:  # noqa: ARG001

@@ -668,6 +668,8 @@ def test_outline_rejects_empty_and_extra_fields() -> None:
 
 def test_parse_payload_is_strict() -> None:
     assert parse_outline_payload('{"segments": []}') == []
+    with pytest.raises(OutlineValidationError, match="重复"):
+        parse_outline_payload('{"segments":[{}],"segments":[]}')
     with pytest.raises(OutlineValidationError):
         parse_outline_payload("```json\n{\"segments\": []}\n```")
     with pytest.raises(OutlineValidationError):

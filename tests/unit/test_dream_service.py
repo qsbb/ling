@@ -187,6 +187,14 @@ PLANNED = ["swap_place", "time_reverse"]
 NO_THREAT = ThreatPlan(present=False, escape_allowed=False, outcome="none")
 
 
+def test_duplicate_mood_is_not_a_valid_dream() -> None:
+    with pytest.raises(DreamValidationError, match="重复"):
+        parse_dream_payload(
+            '{"mood":"冲突",' + _payload()[1:],
+            cue_sources=CUE_SOURCES, planned_transforms=PLANNED, threat=NO_THREAT,
+        )
+
+
 def test_valid_payload_is_accepted() -> None:
     draft = parse_dream_payload(
         _payload(), cue_sources=CUE_SOURCES, planned_transforms=PLANNED, threat=NO_THREAT

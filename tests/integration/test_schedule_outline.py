@@ -137,7 +137,9 @@ class _StubRouter:
         self.prompts: list[str] = []
 
     async def stream(self, config, *, profile, messages, **kwargs):  # noqa: ANN001, ANN003, ARG002
-        self.prompts.append(messages[0].content)
+        assert [m.role for m in messages] == ["system", "user"]
+        assert '"persona_summary"' not in messages[0].content
+        self.prompts.append("\n".join(m.content for m in messages))
         text = self._responses.pop(0) if self._responses else ""
         yield ModelChunk(delta=text), StreamOutcome()
         yield ModelChunk(done=True), StreamOutcome(text=text)
