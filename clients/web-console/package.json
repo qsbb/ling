@@ -1,7 +1,7 @@
 {
   "name": "ling-web-console",
   "private": true,
-  "version": "0.5.0",
+  "version": "0.5.1",
   "type": "module",
   "description": "Ling 的 Web 控制台，用于对话、管理角色与记忆、配置模型和接入渠道",
   "scripts": {

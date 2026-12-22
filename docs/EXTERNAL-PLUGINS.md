@@ -50,7 +50,7 @@ Ling v1 允许第三方用一个独立 HTTP 服务提供工具、用户命令、
   "name": "示例笔记插件",
   "api_version": "ling-plugin/1",
   "min_host_version": "0.5.0",
-  "max_host_version": "0.5.0",
+  "max_host_version": "0.5.1",
   "capabilities": ["tools", "commands", "events", "host.state"],
   "events": ["turn.completed"],
   "tools": [{

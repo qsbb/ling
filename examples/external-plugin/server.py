@@ -39,7 +39,7 @@ def manifest() -> dict[str, Any]:
         "description": "演示工具、命令、事件和宿主状态能力",
         "api_version": API_VERSION,
         "min_host_version": "0.5.0",
-        "max_host_version": "0.5.0",
+        "max_host_version": "0.5.1",
         "capabilities": ["tools", "commands", "events", "host.state"],
         "events": ["turn.completed"],
         "tools": [
