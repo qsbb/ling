@@ -169,6 +169,7 @@ async function openChat(
     }, recognition);
   }
   const requests: Array<{ method: string; body: unknown }> = [];
+  const session = { schema_version: 'v1', session_id: 'w', window_id: 'w', actor_id: 'a', subject_id: 's', title: peerId ? `onebot-test:group:${peerId}` : '测试', channel, peer_id: peerId ?? null, created_at: '2026-11-14T00:00:00Z', updated_at: '2026-11-14T00:00:00Z', message_count: 0, archived: false };
   let currentOriginStatus = originStatus;
   let manuallyBound = originStatus === 'known';
   let savedFields = originStatus !== 'known'
@@ -179,7 +180,7 @@ async function openChat(
     const req = route.request();
     const path = new URL(req.url()).pathname;
     if (path === '/v1/auth/me') return route.fulfill(json({ user: { id: 'u', username: 'test', role, subject_id: 's', display_name: '用户' }, test_mode: false }));
-    if (path === '/v1/sessions') return route.fulfill(json({ sessions: [{ schema_version: 'v1', session_id: 'w', window_id: 'w', actor_id: 'a', subject_id: 's', title: peerId ? `onebot-test:group:${peerId}` : '测试', channel, peer_id: peerId ?? null, created_at: '2026-11-14T00:00:00Z', updated_at: '2026-11-14T00:00:00Z', message_count: 0, archived: false }] }));
+    if (path === '/v1/sessions') return route.fulfill(json({ sessions: [session] }));
     if (path === '/v1/sessions/w/messages') return route.fulfill(json({ messages: [], active_turn: null }));
     if (path === '/v1/personas') return route.fulfill(json({ items: [{ id: 'p-global', persona_id: 'p-global', name: 'default', display_name: '全局人格' }], active_persona_id: 'p-global', total: 1 }));
     if (path === '/v1/sessions/w/dialogue-policy' && req.method() === 'GET') {
@@ -240,7 +241,7 @@ async function openChat(
   });
   await page.goto(`${address}/s/w`, { waitUntil: 'domcontentloaded' });
   await page.locator('[data-testid="message-scroll"]').waitFor();
-  return { page, requests };
+  return { page, requests, session };
 }
 
 describe('Web 会话对话设置', () => {
@@ -459,6 +460,55 @@ describe('Web 会话对话设置', () => {
     }, 20000);
   }
 
+  it('更多里的置顶跟随服务端结果，失败时保留原状态并可重试', async ctx => {
+    if (error) { console.warn(error); ctx.skip(); return; }
+    const { page, session } = await openChat('owner', 375, 'known', 'onebot', '100200300');
+    const writes: unknown[] = [];
+    let pinned = false;
+    await page.route('**/v1/sessions', route => route.fulfill(json({ sessions: [{ ...session, pinned }] })));
+    await page.route('**/v1/sessions/w/pin', route => {
+      const body = route.request().postDataJSON();
+      writes.push([route.request().method(), body]);
+      if (writes.length === 1) return route.fulfill(json({ error: { code: 'forbidden' } }, 403));
+      pinned = body.pinned;
+      return route.fulfill(json({ ...session, pinned }));
+    });
+    await page.getByTestId('chat-overview-toggle').click();
+    const panel = page.getByTestId('chat-inspector-panel');
+    await panel.getByTestId('session-details').waitFor();
+    const toggle = panel.getByRole('switch', { name: '置顶会话' });
+    expect(await toggle.count()).toBe(1);
+    await toggle.click();
+    const failure = page.getByText(/置顶失败/);
+    await failure.waitFor();
+    expect(await failure.evaluate(node => {
+      const box = node.getBoundingClientRect();
+      return node.contains(document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2));
+    })).toBe(true);
+    expect(await toggle.isChecked()).toBe(false);
+    await toggle.click();
+    await expect.poll(() => toggle.isChecked()).toBe(true);
+    expect(await failure.count()).toBe(0);
+    await toggle.click();
+    await expect.poll(() => toggle.isChecked()).toBe(false);
+    expect(writes).toEqual([['POST', { pinned: true }], ['POST', { pinned: true }], ['POST', { pinned: false }]]);
+    await panel.getByTestId('density-compact').click();
+    await page.locator('.messages__list--compact').waitFor({ state: 'attached' });
+    await panel.getByText('会话详情', { exact: true }).click();
+    await panel.getByText(session.title, { exact: true }).waitFor();
+  }, 20000);
+
+  it('平台普通成员看不到改名和置顶，空群不显示发言人', async ctx => {
+    if (error) { console.warn(error); ctx.skip(); return; }
+    const { page } = await openChat('member', 375, 'known', 'onebot', '100200300');
+    await page.getByTestId('chat-overview-toggle').click();
+    const panel = page.getByTestId('chat-inspector-panel');
+    await panel.getByTestId('session-details').waitFor();
+    expect(await panel.getByRole('button', { name: '改名' }).count()).toBe(0);
+    expect(await panel.getByRole('switch').count()).toBe(0);
+    expect(await panel.getByText('最近发言').count()).toBe(0);
+  }, 20000);
+
   it('本地识别不可用时不提供通话入口，仍可使用其他会话工具', async ctx => {
     if (error) { console.warn(error); ctx.skip(); return; }
     const { page } = await openChat('owner', 375, 'not_applicable', 'web', undefined, 'unavailable');
@@ -473,6 +523,7 @@ describe('Web 会话对话设置', () => {
     const bar = page.locator('.chat-titlebar__actions');
     await bar.getByRole('button', { name: '会话信息' }).click();
     await page.getByTestId('session-details').waitFor();
+    expect(await page.getByRole('switch', { name: '置顶会话' }).count()).toBe(1);
     expect(await bar.getByRole('button', { name: '语音通话' }).count()).toBe(0);
     expect(await page.getByRole('button', { name: /会话设置|她的视角/ }).count()).toBe(0);
   }, 20000);

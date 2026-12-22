@@ -33,7 +33,9 @@ const groupMessages = [
   message(2, '第二个同名的人', { sender_name: '同名', sender_id: '20003', sender_avatar_url: personal('20003') }),
   message(3, '找不到头像的消息也在', { sender_name: '无头像', sender_id: '20004', sender_avatar_url: personal('20004') }),
   message(4, '匿名消息也在', { sender_name: '匿名群友' }),
-  message(5, '这是 Ling 发的', { role: 'actor' }),
+  message(5, '这是 Ling 发的', { role: 'actor', sender_id: '10001' }),
+  message(6, '同一人的新发言', { sender_name: '同名', sender_id: '20002', sender_avatar_url: personal('20002') }),
+  message(7, '已撤回', { sender_name: '已撤回', sender_id: '20005', retracted_at: DATE }),
 ];
 const privateMessages = [
   message(6, '私聊收到的消息', { sender_name: '私聊收件人', sender_id: '20002', sender_avatar_url: personal('20002') }),
@@ -110,6 +112,18 @@ it('shows group, private and per-message avatars with initials on 404 or unknown
         await expectPicture(bubble('这是 Ling 发的'), personal('10001'));
         await expectPicture(page.locator('.message--generating .message__avatar'), personal('10001'));
 
+        await page.getByTestId('chat-overview-toggle').click();
+        const panel = page.getByTestId('chat-inspector-panel');
+        await panel.getByTestId('session-details').waitFor();
+        const speakers = panel.getByRole('region', { name: '最近发言' }).getByRole('button');
+        expect(await speakers.count()).toBe(3);
+        await expectPicture(speakers.nth(0), personal('20002'));
+        await expectPicture(speakers.nth(2), personal('20003'));
+        await speakers.first().click();
+        await page.locator('[data-message-id="msg_6"][data-highlighted="true"]').waitFor();
+        if (viewport.width === 375) await panel.waitFor({ state: 'detached' });
+        else await page.getByTestId('chat-inspector-close').click();
+
         // At mobile widths the same sidebar is brought forward by the back button.
         if (viewport.width === 375) await page.getByRole('button', { name: '打开会话列表' }).click();
         const session = (name: string) => page.getByRole('button', { name: new RegExp(name) })
@@ -121,6 +135,10 @@ it('shows group, private and per-message avatars with initials on 404 or unknown
         await page.waitForURL('**/s/win_demo_private');
         await expectPicture(top, personal('20002'));
         await expectPicture(bubble('私聊收到的消息'), personal('20002'));
+        await page.getByTestId('chat-overview-toggle').click();
+        await panel.getByTestId('session-details').waitFor();
+        expect(await panel.getByText('最近发言').count()).toBe(0);
+        await page.getByTestId('chat-inspector-close').click();
         // This window has a different local account and its avatar fails to load.
         await expect.poll(() => bubble('Ling 私聊发出的消息').textContent()).toBe('心');
         await page.goto(`${origin}/s/win_demo_unknown`);

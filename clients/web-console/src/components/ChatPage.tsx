@@ -10,7 +10,7 @@ import type { SendTurnOptions, UserInfo } from '../types';
 import { useChat, type UiMessage } from '../useChat';
 import { SavedResults } from './SavedResults';
 import { Composer } from './Composer';
-import { AlertIcon, EyeIcon, MoreIcon, PencilIcon, PhoneIcon, SearchIcon, SettingsIcon } from './Icons';
+import { AlertIcon, EyeIcon, MoreIcon, PhoneIcon, SearchIcon, SettingsIcon } from './Icons';
 import { avatarInitial, avatarTone, MessageList, speakerLabel } from './MessageList';
 import { PlatformAvatar } from './PlatformAvatar';
 import { canOpenPromptSnapshot, promptEntryAction } from './PromptDrawer';
@@ -183,6 +183,9 @@ export function ChatPage({
   }, [chat.messages]);
 
   const session = chat.sessions.find((item) => item.session_id === chat.currentId) ?? null;
+  useEffect(() => {
+    if (!session && inspectorTab === 'overview') setInspectorTab(null);
+  }, [session, inspectorTab]);
   const canEditPolicy = user.role === 'owner' && session !== null && !session.archived;
   const heading = session ? describeSession(session) : null;
   const variant =
@@ -299,7 +302,8 @@ export function ChatPage({
       locatePagesRef.current = 0;
       stickToBottom.current = false;
       setJumpTargetId(messageId);
-      if (typeof window !== 'undefined' && window.innerWidth < 1180 && inspectorTab === 'search') {
+      if (typeof window !== 'undefined' && window.innerWidth < 1180 &&
+          (inspectorTab === 'search' || inspectorTab === 'overview')) {
         setInspectorTab(null);
       }
       // 如果目标已经在当前列表里，立即平滑滚动到位（即便重复点击同一条引用）。
@@ -1000,17 +1004,20 @@ export function ChatPage({
 
           <ChatInspectorDrawer
             tab={inspectorTab}
+            avatarText={titleAvatarText}
+            onRename={renamable ? () => {
+              closeInspector();
+              startTitleEdit();
+            } : undefined}
+            onPinSession={renamable && !session?.archived && !session?.current_session_id
+              ? (id, pinned) => {
+                  chat.dismissNotice();
+                  return chat.pinSession(id, pinned);
+                }
+              : undefined}
             overviewActions={session && (
               <>
-                {renamable && (
-                  <button type="button" className="ghost-button" onClick={() => {
-                    closeInspector();
-                    startTitleEdit();
-                  }}>
-                    <PencilIcon /> 改名
-                  </button>
-                )}
-                {!platform && !session.archived && !session.receive_only && (
+                {!platform && session.channel === 'web' && !session.archived && !session.receive_only && (
                   <SavedResults key={session.session_id} session={session.session_id} />
                 )}
                 {session.current_session_id ? (

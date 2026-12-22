@@ -1,7 +1,5 @@
 import { useCallback, useEffect, useState, type ReactElement } from 'react';
 import { api } from '../../api';
-import { copyPlainText } from '../../clipboard';
-import { formatSessionTime } from '../../format';
 import { draftStatus, sourceLabel } from '../../living-evidence';
 import type {
   LivingStateResponse,
@@ -14,9 +12,10 @@ import type { UiMessage } from '../../useChat';
 import type { DialogueVariant } from '../MessageList';
 import { CloseIcon } from '../Icons';
 import { PromptDrawer } from '../PromptDrawer';
-import { unavailableLabel, type SessionHeading } from '../SessionSidebar';
+import type { SessionHeading } from '../SessionSidebar';
 import { WindowPolicy } from '../WindowPolicy';
 import { InChatSearchPanel } from './InChatSearchPanel';
+import { SessionOverview } from './SessionOverview';
 import './chat-inspector.css';
 
 export const inspectorTitles = {
@@ -29,6 +28,9 @@ export type InspectorTab = keyof typeof inspectorTitles | 'prompt';
 
 export interface ChatInspectorDrawerProps {
   tab: InspectorTab | null;
+  avatarText?: string;
+  onRename?: () => void;
+  onPinSession?: (sessionId: string, pinned: boolean) => Promise<void>;
   overviewActions?: React.ReactNode;
   onClose: () => void;
   session: SessionRecord | null;
@@ -56,56 +58,33 @@ export interface ChatInspectorDrawerProps {
   onUnarchiveSession?: (sessionId: string) => Promise<void>;
 }
 
-function roleLabel(role: string): string {
-  if (role === 'owner') return '所有者';
-  if (role === 'admin') return '管理员';
-  return '成员';
-}
-
-function channelLabel(session: SessionRecord | null, heading: SessionHeading | null): string {
-  const badge = heading?.badge ?? '对话';
-  const channel = (session?.channel ?? '').trim();
-  if (!channel || channel === 'web') return badge;
-  return `${badge} · ${channel}`;
-}
-
-export function ChatInspectorDrawer({
-  tab,
-  overviewActions,
-  onClose,
-  session,
-  heading,
-  variant,
-  user,
-  messages,
-  latestActorMessage,
-  hasMoreHistory,
-  loadingOlder,
-  onLoadOlder,
-  onJumpToMessage,
-  canEditPolicy,
-  groupReplyLimit,
-  onebotDeferred,
-  allowWorldbook,
-  accessTarget,
-  onGroupReplyLimitSaved,
-  promptEnabled,
-  promptMessageId,
-  onOpenPromptForMessage,
-  density,
-  onDensityChange,
-  onArchiveSession,
-  onUnarchiveSession,
-}: ChatInspectorDrawerProps): ReactElement | null {
+export function ChatInspectorDrawer(props: ChatInspectorDrawerProps): ReactElement | null {
+  const {
+    tab,
+    onClose,
+    session,
+    heading,
+    variant,
+    messages,
+    latestActorMessage,
+    hasMoreHistory,
+    loadingOlder,
+    onLoadOlder,
+    onJumpToMessage,
+    canEditPolicy,
+    groupReplyLimit,
+    onebotDeferred,
+    allowWorldbook,
+    accessTarget,
+    onGroupReplyLimitSaved,
+    promptEnabled,
+    promptMessageId,
+    onOpenPromptForMessage,
+  } = props;
   const [povLoading, setPovLoading] = useState(false);
   const [povState, setPovState] = useState<LivingStateResponse | null>(null);
   const [povCanon, setPovCanon] = useState<SelfCanonRecord[]>([]);
   const [povDrafts, setPovDrafts] = useState<UnsentDraftRecord[]>([]);
-  const [copiedKey, setCopiedKey] = useState(false);
-  const [confirmArchive, setConfirmArchive] = useState(false);
-  const [archiveBusy, setArchiveBusy] = useState(false);
-  const [archiveError, setArchiveError] = useState<string | null>(null);
-
   const loadPov = useCallback(async () => {
     if (!promptEnabled) return;
     setPovLoading(true);
@@ -124,12 +103,6 @@ export function ChatInspectorDrawer({
     if (tab !== 'pov' || !promptEnabled) return;
     void loadPov();
   }, [tab, promptEnabled, loadPov, messages.length]);
-
-  useEffect(() => {
-    setConfirmArchive(false);
-    setArchiveError(null);
-    setCopiedKey(false);
-  }, [session?.session_id]);
 
   useEffect(() => {
     if (tab === null || tab === 'prompt') return;
@@ -165,39 +138,10 @@ export function ChatInspectorDrawer({
         ? 'overview'
         : tab;
 
-  const sessionKey = heading?.subtitle ?? session?.session_id ?? '';
-  const unavailable = session ? unavailableLabel(session) : null;
   const batteryPercent =
     povState && Number.isFinite(povState.social_battery)
       ? Math.max(0, Math.min(100, Math.round(povState.social_battery * 100)))
       : null;
-
-  const handleCopyKey = async () => {
-    if (!sessionKey) return;
-    const ok = await copyPlainText(sessionKey);
-    if (ok) {
-      setCopiedKey(true);
-      window.setTimeout(() => setCopiedKey(false), 1800);
-    }
-  };
-
-  const handleArchiveAction = async () => {
-    if (!session || archiveBusy) return;
-    setArchiveBusy(true);
-    setArchiveError(null);
-    try {
-      if (session.archived) {
-        if (onUnarchiveSession) await onUnarchiveSession(session.session_id);
-      } else {
-        if (onArchiveSession) await onArchiveSession(session.session_id);
-      }
-      setConfirmArchive(false);
-    } catch (error) {
-      setArchiveError(error instanceof Error ? error.message : '操作失败，请稍后重试');
-    } finally {
-      setArchiveBusy(false);
-    }
-  };
 
   return (
     <>
@@ -233,170 +177,9 @@ export function ChatInspectorDrawer({
         </header>
 
         <div key={effectiveTab} className="chat-inspector__body">
-          {effectiveTab === 'overview' ? (
-            <div className="chat-inspector__stack">
-              <section className="chat-inspector__card" aria-label="会话信息">
-                <div className="chat-inspector__card-head">
-                  <h3 className="chat-inspector__card-title">
-                    {heading?.title ?? '当前会话'}
-                  </h3>
-                  <span className="chat-inspector__badge">
-                    {unavailable ?? heading?.badge ?? '对话'}
-                  </span>
-                </div>
-                {session?.archived ? (
-                  <p className="chat-inspector__status chat-inspector__status--warn">
-                    已归档 · 仅可浏览历史记录
-                  </p>
-                ) : session?.receive_only ? (
-                  <p className="chat-inspector__status">
-                    只读观察窗口 · 不会回复外部消息
-                  </p>
-                ) : null}
-
-                <dl className="chat-inspector__dl" data-testid="session-details">
-                  <div className="chat-inspector__dl-row">
-                    <dt>类型</dt>
-                    <dd>{channelLabel(session, heading)}</dd>
-                  </div>
-                  <div className="chat-inspector__dl-row">
-                    <dt>消息数</dt>
-                    <dd>{session ? `${session.message_count} 条` : `${messages.length} 条`}</dd>
-                  </div>
-                  {session?.updated_at ? (
-                    <div className="chat-inspector__dl-row">
-                      <dt>最近活跃</dt>
-                      <dd>{formatSessionTime(session.updated_at)}</dd>
-                    </div>
-                  ) : null}
-                  {sessionKey ? (
-                    <div className="chat-inspector__dl-row chat-inspector__dl-row--key">
-                      <dt>会话键</dt>
-                      <dd>
-                        <code className="chat-inspector__code" title={sessionKey}>
-                          {sessionKey}
-                        </code>
-                        <button
-                          type="button"
-                          className="chat-inspector__inline-btn"
-                          onClick={() => void handleCopyKey()}
-                        >
-                          {copiedKey ? '已复制' : '复制'}
-                        </button>
-                      </dd>
-                    </div>
-                  ) : null}
-                  <div className="chat-inspector__dl-row">
-                    <dt>当前账号</dt>
-                    <dd>
-                      {user.display_name || user.username}（{roleLabel(user.role)}）
-                    </dd>
-                  </div>
-                </dl>
-                <div className="chat-inspector__actions">{overviewActions}</div>
-              </section>
-
-              <section className="chat-inspector__card" aria-label="阅读外观">
-                <div className="chat-inspector__card-head">
-                  <h3 className="chat-inspector__card-title">消息密度</h3>
-                </div>
-                <p className="chat-inspector__hint">
-                  切换对话气泡间距与留白，立即生效并保存在本地。
-                </p>
-                <div className="chat-inspector__segmented" role="group" aria-label="消息密度">
-                  <button
-                    type="button"
-                    className={`chat-inspector__seg-btn${density === 'comfortable' ? ' is-active' : ''}`}
-                    aria-pressed={density === 'comfortable'}
-                    data-testid="density-comfortable"
-                    onClick={() => onDensityChange('comfortable')}
-                  >
-                    舒适
-                  </button>
-                  <button
-                    type="button"
-                    className={`chat-inspector__seg-btn${density === 'compact' ? ' is-active' : ''}`}
-                    aria-pressed={density === 'compact'}
-                    data-testid="density-compact"
-                    onClick={() => onDensityChange('compact')}
-                  >
-                    紧凑
-                  </button>
-                </div>
-              </section>
-
-              {session &&
-              ((session.archived && onUnarchiveSession) ||
-                (!session.archived && onArchiveSession)) ? (
-                <section className="chat-inspector__card" aria-label="会话管理">
-                  <div className="chat-inspector__card-head">
-                    <h3 className="chat-inspector__card-title">会话管理</h3>
-                  </div>
-                  {session.archived ? (
-                    <>
-                      <p className="chat-inspector__hint">
-                        恢复后可重新在对话栏中继续发送消息。
-                      </p>
-                      <button
-                        type="button"
-                        className="button button--small"
-                        data-testid="inspector-unarchive-btn"
-                        disabled={archiveBusy}
-                        onClick={() => void handleArchiveAction()}
-                      >
-                        {archiveBusy ? '恢复中…' : '取消归档'}
-                      </button>
-                    </>
-                  ) : confirmArchive ? (
-                    <div className="chat-inspector__confirm">
-                      <p className="chat-inspector__hint">
-                        归档后将从常用列表收起，历史记录仍会保留。确认归档？
-                      </p>
-                      <div className="chat-inspector__confirm-actions">
-                        <button
-                          type="button"
-                          className="button button--small chat-inspector__danger-btn"
-                          data-testid="inspector-archive-confirm"
-                          disabled={archiveBusy}
-                          onClick={() => void handleArchiveAction()}
-                        >
-                          {archiveBusy ? '归档中…' : '确认归档'}
-                        </button>
-                        <button
-                          type="button"
-                          className="button button--small"
-                          disabled={archiveBusy}
-                          onClick={() => setConfirmArchive(false)}
-                        >
-                          取消
-                        </button>
-                      </div>
-                    </div>
-                  ) : (
-                    <>
-                      <p className="chat-inspector__hint">
-                        将不再活跃的对话归档收纳，不删除任何消息。
-                      </p>
-                      <button
-                        type="button"
-                        className="button button--small"
-                        data-testid="inspector-archive-btn"
-                        disabled={archiveBusy}
-                        onClick={() => setConfirmArchive(true)}
-                      >
-                        归档会话
-                      </button>
-                    </>
-                  )}
-                  {archiveError ? (
-                    <p className="chat-inspector__error" role="alert">
-                      {archiveError}
-                    </p>
-                  ) : null}
-                </section>
-              ) : null}
-            </div>
-          ) : null}
+          {effectiveTab === 'overview' && (
+            <SessionOverview key={session?.session_id} {...props} />
+          )}
 
           {effectiveTab === 'pov' && promptEnabled ? (
             <section
