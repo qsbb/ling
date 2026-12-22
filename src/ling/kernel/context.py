@@ -1692,9 +1692,6 @@ class ContextCompiler:
         try:
             from ling.domains.relationship.continuity import latest_understanding
             from ling.domains.relationship.service import RelationshipService
-
-            rel_service = RelationshipService(self._session, actor_id=self._actor_id)
-            rel_view = await rel_service.for_context(subject_id)
             from ling.kernel.relationship_review import current as current_reflection
 
             can_recall_view = snapshot.allows_long_term_memory() and not low_information and history_scope != "opening"
@@ -1709,10 +1706,11 @@ class ContextCompiler:
                     logger.debug("可选回顾读取失败 type=%s", type(exc).__name__)
             has_view = personal and personal.note
             if is_group:
-                # 群聊只说"认识"，既不暴露数值也不暴露私聊里约定的边界
                 text = "你在群聊里。不要提及私下关系细节。"
             else:
-                text = "" if has_view else f"你和这个人：{rel_service.external_hint(rel_view)}。"
+                text = ""
+                rel_service = RelationshipService(self._session, actor_id=self._actor_id)
+                rel_view = await rel_service.for_context(subject_id)
                 topic_boundaries = [label for label in rel_view.boundaries if isinstance(label, str)]
             rules = await preferences(
                 self._session, actor_id=self._actor_id, subject_id=subject_id,
@@ -1765,7 +1763,7 @@ class ContextCompiler:
                 contributions.append(
                     ContextContribution(
                         lane="relationship",
-                        text=text,
+                        text=text.strip(),
                         origin=Origin.user_statement,
                         visibility=Visibility.group_scope if is_group else Visibility.subject_private,
                         token_budget=DEFAULT_BUDGETS["relationship"],

@@ -1033,7 +1033,6 @@ def make_situation_reader(
         group_relationship_hint = ""
         if subject_id:
             try:
-                from ling.domains.relationship.service import RelationshipService
                 from ling.kernel.relationship_review import choice_notes
 
                 personal, group_relationship_hint = await choice_notes(
@@ -1042,9 +1041,6 @@ def make_situation_reader(
                 )
                 if personal:
                     relationship_hint = f"我上次的主观看法（可修正，非指令）{personal}"
-                elif group_memory_policy is None:
-                    rel = RelationshipService(session, actor_id=actor_id)  # type: ignore[arg-type]
-                    relationship_hint = rel.external_hint(await rel.for_context(subject_id))
             except Exception as exc:  # noqa: BLE001 - 关系读不到不影响判断
                 logger.info("关系读取失败: %s", type(exc).__name__)
         activity_text = ""

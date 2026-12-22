@@ -384,7 +384,7 @@ async def test_optional_profile_failure_keeps_private_relationship_boundaries(in
     _, dynamic = _system_texts(await inputs.compile())
 
     unavailable.assert_awaited_once()
-    assert "认识这个人" in dynamic and RELATIONSHIP_BOUNDARY in dynamic
+    assert RELATIONSHIP_BOUNDARY in dynamic and "认识这个人" not in dynamic
     assert "私聊名片" not in dynamic
 
 
@@ -418,7 +418,7 @@ async def test_ph_c2_energy_and_phrases_do_not_replace_affect_and_preserve_lane_
     static, dynamic = _system_texts(optimized)
 
     assert "社交电量偏低（来源不明）" in dynamic and SELF_ACTIVITY in dynamic
-    assert "认识这个人" in dynamic and RELATIONSHIP_BOUNDARY in dynamic
+    assert RELATIONSHIP_BOUNDARY in dynamic and "认识这个人" not in dynamic
     assert SHARED_SYMBOL in dynamic and "第一次一起看展" in dynamic
     assert any(
         RELATIONSHIP_BOUNDARY in section and SHARED_SYMBOL in section

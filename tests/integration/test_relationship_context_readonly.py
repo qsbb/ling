@@ -15,7 +15,7 @@ pytestmark = pytest.mark.w0_web
 
 
 @pytest.mark.parametrize("reader", ["prompt", "situation"])
-async def test_relationship_reads_preserve_absence_and_use_known_projection(logged_in, reader):
+async def test_relationship_reads_preserve_absence_and_do_not_infer_closeness(logged_in, reader):
     subject_id = logged_in.subject_id
     window_id = await new_window(logged_in)
     async with session_scope() as session:
@@ -38,7 +38,8 @@ async def test_relationship_reads_preserve_absence_and_use_known_projection(logg
             return await RelationshipService(session, actor_id=actor_id).current(subject_id)
 
     assert await saved() is None
-    assert "还不太熟" in await read()
+    initial = await read()
+    assert "还不太熟" not in initial and "你和这个人：" not in initial
     assert await saved() is None
     async with session_scope() as session:
         writable = await RelationshipService(session, actor_id=actor_id).state(subject_id)
@@ -47,7 +48,9 @@ async def test_relationship_reads_preserve_absence_and_use_known_projection(logg
     before = await saved()
     assert before is not None and before.familiarity == 0.8
     result = await read()
-    assert "对这个人比较熟悉" in result
+    assert "对这个人比较熟悉" not in result and "你和这个人：" not in result
+    if reader == "situation":
+        assert result == initial == ""
     if reader == "prompt":
         assert "请勿追问行程" in result
     else:
