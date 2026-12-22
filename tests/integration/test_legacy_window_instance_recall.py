@@ -106,7 +106,7 @@ async def test_identical_event_in_shared_group_has_two_independent_turns(
     chat = await _ready(logged_in, monkeypatch)
     await _publish_global_policy(logged_in, {
         "group_reply_delivery_enabled": True, "group_attention_deferred": False,
-        "group_mention_requires_reply": True, "rest_may_skip": False,
+        "rest_may_skip": False,
     })
     bodies = {name: _message(name, mention=True) for name in ("alpha", "bravo")}
     result = {name: await _send(logged_in, name, body) for name, body in bodies.items()}
@@ -136,7 +136,7 @@ async def test_native_group_view_requires_a_matching_instance(
     chat = await _ready(logged_in, monkeypatch, shared=shared)
     await _publish_global_policy(logged_in, {
         "group_reply_delivery_enabled": True, "group_attention_deferred": False,
-        "group_mention_requires_reply": True, "rest_may_skip": False,
+        "rest_may_skip": False,
     })
     results = [await _send(logged_in, name, _message(name, mention=True)) for name in ("alpha", "bravo")]
     turns = [data.get("turn_id") for data in results]

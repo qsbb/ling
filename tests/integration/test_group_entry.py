@@ -26,12 +26,12 @@ from tests.integration.test_outbound_delivery_hardening import (
 pytestmark = pytest.mark.w0_web
 
 
-async def _setup(env, *, required=False, debug=True, fake=None):
+async def _setup(env, *, debug=True, fake=None):
     fake = fake or _FakeOneBot()
     _install(env, fake)
     await _bind(env)
     draft = await env.client.put("/v1/settings/draft", json={"dialogue": {
-        "direct_inbound_debug": debug, "group_mention_requires_reply": required,
+        "direct_inbound_debug": debug,
         "group_attention_deferred": True, "group_reply_delivery_enabled": True, "rest_may_skip": False,
     }})
     assert draft.status_code == 200, draft.text
@@ -47,17 +47,17 @@ def _group(text, mid=701):
 
 
 @pytest.mark.parametrize("debug", [False, True])
-@pytest.mark.parametrize("required", [False, True])
-async def test_direct_mention_distinguishes_debug_from_mandatory_and_other_target(
-    logged_in, monkeypatch, debug, required,
+@pytest.mark.parametrize("respond", [False, True])
+async def test_direct_mention_and_quote_keep_choice_with_or_without_debug(
+    logged_in, monkeypatch, debug, respond,
 ):
-    fake = await _setup(logged_in, required=required, debug=debug)
+    fake = await _setup(logged_in, debug=debug)
     calls = []
 
     async def stream(config, *, profile, messages, **kwargs):
         calls.append(profile)
         if profile == "dialogue.group":
-            answer = json.dumps({"respond": False, "length": "normal", "reason": "决定旁听"})
+            answer = json.dumps({"respond": respond and calls.count("dialogue.group") <= 2, "length": "normal", "reason": "判断参与"})
         else:
             answer = "我在。"
         yield ModelChunk(delta=answer), StreamOutcome()
@@ -65,17 +65,17 @@ async def test_direct_mention_distinguishes_debug_from_mandatory_and_other_targe
 
     monkeypatch.setattr(logged_in.app.state.router, "stream", stream)
     first = await _post(logged_in, _group("[CQ:at,qq=10001]今天在吗"))
-    assert first["delivered"] is required and bool(fake.sent) is required
-    assert calls.count("dialogue.group") == int(not required)
-    if not required:
+    assert first["delivered"] is respond and bool(fake.sent) is respond
+    assert calls.count("dialogue.group") == 1
+    if not respond:
         assert first["decision"] == "silence"
         return
-    # 先证明原件可核实，单纯引用确实会适用必回设置。
+    # 模型同意回复本人引用，再拒绝同时点名其他人的消息。
     assert (await _post(logged_in, _group("[CQ:reply,id=9001]还有呢", 702)))["delivered"]
     other = await _post(logged_in, _group("[CQ:reply,id=9001][CQ:at,qq=10002]你也在吗", 703))
     assert not other["delivered"] and len(fake.sent) == 2
     assert other["decision"] == ("silence" if debug else "deferred_attention")
-    assert calls.count("dialogue.group") == int(debug)
+    assert calls.count("dialogue.group") == 2 + int(debug)
 
 
 async def test_failed_choice_keeps_one_unread_direct_source_for_retry(logged_in, monkeypatch):
@@ -109,7 +109,7 @@ async def test_failed_choice_keeps_one_unread_direct_source_for_retry(logged_in,
 
 @pytest.mark.parametrize("failure", [1, 2])
 async def test_group_retry_exposes_confirmed_text_only_and_counts_once(logged_in, monkeypatch, failure):
-    fake = await _setup(logged_in, required=True, fake=_FakeOneBot(fail_sends={failure}))
+    fake = await _setup(logged_in, fake=_FakeOneBot(fail_sends={failure}))
     reply = "第一句。\n\n第二句。"
     stub = _TextRouter(logged_in.app.state.router, reply)
     monkeypatch.setattr(logged_in.app.state, "router", stub)
@@ -138,7 +138,7 @@ async def test_group_retry_exposes_confirmed_text_only_and_counts_once(logged_in
 
 @pytest.mark.parametrize("failure", [1, 2])
 async def test_group_retry_after_a_correction_distinguishes_zero_and_partial_delivery(logged_in, monkeypatch, failure):
-    fake = await _setup(logged_in, required=True, debug=False, fake=_FakeOneBot(fail_sends={failure}))
+    fake = await _setup(logged_in, debug=False, fake=_FakeOneBot(fail_sends={failure}))
     stub = _TextRouter(logged_in.app.state.router, "周五见。\n\n我带伞。")
     monkeypatch.setattr(logged_in.app.state, "router", stub)
     monkeypatch.setattr(chunking, "PART_DELAY_SECONDS", 0.0)
@@ -212,7 +212,7 @@ async def test_group_restart_after_reservation_before_first_send(logged_in, monk
 
 @pytest.mark.parametrize("failure", [1, 2])
 async def test_unknown_group_part_retains_sealed_plan_only_until_reconciled(logged_in, monkeypatch, failure):
-    fake = await _setup(logged_in, required=True, fake=_FakeOneBot(fail_sends={failure}, retcode=1200))
+    fake = await _setup(logged_in, fake=_FakeOneBot(fail_sends={failure}, retcode=1200))
     reply = "第一句。\n\n第二句。"
     stub = _TextRouter(logged_in.app.state.router, reply)
     monkeypatch.setattr(logged_in.app.state, "router", stub)
@@ -239,7 +239,7 @@ async def test_unknown_group_part_retains_sealed_plan_only_until_reconciled(logg
 async def test_restart_with_unknown_group_part_stops_before_reserving_again(logged_in, monkeypatch):
     from ling.kernel.bridge import InboundBridge
 
-    fake = await _setup(logged_in, required=True, fake=_FakeOneBot(fail_sends={1}, retcode=1200))
+    fake = await _setup(logged_in, fake=_FakeOneBot(fail_sends={1}, retcode=1200))
     stub = _TextRouter(logged_in.app.state.router, "第一句。\n\n第二句。")
     monkeypatch.setattr(logged_in.app.state, "router", stub)
     payload = _group("[CQ:at,qq=10001]分两段说")
@@ -289,7 +289,7 @@ async def test_group_voice_reservation_matches_the_platform_outcome(logged_in, m
         fail_sends={1} if outcome in {"failed", "uncertain"} else set(),
         retcode=1200 if outcome == "uncertain" else 100,
     )
-    await _setup(logged_in, required=True, fake=platform)
+    await _setup(logged_in, fake=platform)
     if outcome == "missing":
         monkeypatch.setattr(VoiceReplyService, "deliver", AsyncMock(side_effect=AssetNotFound()))
     result = await _post(logged_in, _group("[CQ:at,qq=10001]语音说吧"))
@@ -312,7 +312,7 @@ async def test_group_voice_reservation_matches_the_platform_outcome(logged_in, m
 
 
 async def test_budget_is_rechecked_after_choice_and_discards_draft(logged_in, monkeypatch):
-    fake = await _setup(logged_in, required=True)
+    fake = await _setup(logged_in)
     reserve = AsyncMock(return_value=False)
     monkeypatch.setattr("ling.kernel.bridge.reserve_turn", reserve)
     stub = _TextRouter(logged_in.app.state.router, "不应被看到")
@@ -330,7 +330,7 @@ async def test_group_revalidates_policy_after_generation(logged_in, monkeypatch,
     from ling.kernel.bridge import InboundBridge
     from tests.integration.test_instance_policy_runtime import _create_persona, _save_session_policy
 
-    fake = await _setup(logged_in, required=True)
+    fake = await _setup(logged_in)
     first = await _post(logged_in, _group("[CQ:at,qq=10001]在吗"))
     initial_parts = fake.texts()
     assert first["delivered"] and len(initial_parts) == first["parts_sent"] > 0
@@ -371,7 +371,7 @@ async def test_reverse_wake_cannot_take_an_input_already_under_review(logged_in,
     from ling.domains.attention.service import LEASE_SECONDS, GroupAttentionScheduler
     from ling.infra.models import utcnow
 
-    fake = await _setup(logged_in, required=True, debug=False)
+    fake = await _setup(logged_in, debug=False)
     first = await _post(logged_in, _group("今天排练几点开始"))
     assert first["decision"] == "deferred_attention"
     async with session_scope() as db:

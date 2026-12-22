@@ -22,7 +22,7 @@ if TYPE_CHECKING:
 
 CLAIM_STALE_SECONDS = 600
 _DIALOGUE_FIELDS = (
-    "private_may_stay_silent", "group_mention_requires_reply",
+    "private_may_stay_silent",
     "group_attention_deferred", "group_turn_budget", "rest_may_skip",
 )
 

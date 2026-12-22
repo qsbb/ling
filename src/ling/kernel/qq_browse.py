@@ -88,7 +88,6 @@ class QQBrowse:
         self.private_chat = window.visibility == "subject_private"
         self.native_tools = True
         self.address = GroupAddress.ordinary
-        self.require_reply = False
         self.preselected = False
         self.participation: str | None = None
         self.poll_claim: datetime | None = None

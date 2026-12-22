@@ -83,10 +83,6 @@ def observe(prompt: str) -> dict:
     }
 
 
-def answer(prompt: str) -> str:
-    return f"<<<REPLY>>>{TEXT}<<<REPLY/>>>" if observe(prompt)["force"] else "<<<SILENCE/>>>"
-
-
 async def make_due(room):
     # Advance only the clocks. Never edit claims, seen state, focus, or the actor's choices.
     async with session_scope() as db:
@@ -100,30 +96,30 @@ async def make_due(room):
                 cursor.last_call_at = before
 
 
-@pytest.mark.parametrize(("debug", "defer", "mandatory"), [
+@pytest.mark.parametrize(("debug", "defer", "choose_reply"), [
     (True, True, False),
     (False, False, False),
     (False, True, False),
     (False, True, True),
 ])
-async def test_replay(room, debug, defer, mandatory):
+async def test_replay(room, debug, defer, choose_reply):
     settings = {
         "direct_inbound_debug": debug, "group_attention_deferred": defer,
-        "group_mention_requires_reply": mandatory, "group_reply_delivery_enabled": True,
+        "group_reply_delivery_enabled": True,
         "rest_may_skip": False,
     }
     await set_scenarios(room)
     await _publish(room.env, await _draft(room.env, {"dialogue": settings}))
     config = (await room.env.client.get("/v1/settings/config")).json()
     assert {k: config["dialogue"][k] for k in settings} == settings
-    room.answer = answer
     confirmed = 0
     for mid, text in enumerate(TURNS, 70901):
         before = len(room.choices)
+        addressed = text.startswith(MENTION)
+        speaks = addressed and choose_reply
+        room.answer = f"<<<REPLY>>>{TEXT}<<<REPLY/>>>" if speaks else "<<<SILENCE/>>>"
         initial = await room.offer(mid, text)
         assert initial["accepted"]
-        addressed = text.startswith(MENTION)
-        required = addressed and mandatory
         queued = defer and not debug and not addressed
         assert (initial["decision"] == "deferred_attention") is queued
         if queued:
@@ -135,20 +131,20 @@ async def test_replay(room, debug, defer, mandatory):
         assert text.removeprefix(MENTION) in prompt
         assert_participation_scenario(prompt, addressed=addressed)
         flags = observe(prompt)
-        assert flags["persona"] and flags["option"] is not required
-        assert len(flags["force"]) == int(required)
+        assert flags["persona"] and flags["option"]
+        assert not flags["force"]
         assert flags["totals"] == [(str(confirmed), str(confirmed))]
         if queued and confirmed:
             # 前几条虽在首屏历史里，本批只认领了刚入队的一条。
             assert "上次确认发言后，当前可见 1 条新群消息。" in prompt
         if not confirmed:
             assert "上次确认发言后" not in prompt
-        if required:
+        if speaks:
             confirmed += 1
         assert [body for _, body in room.peer.attempts] == [TEXT] * confirmed
         async with session_scope() as db:
             msg = await db.scalar(select(Message).where(Message.role == "user").order_by(Message.sequence.desc()))
-            assert msg.attention_state == "seen" and msg.handled_as == ("replied" if required else "ignored")
+            assert msg.attention_state == "seen" and msg.handled_as == ("replied" if speaks else "ignored")
             received = set(await db.scalars(select(DeliveryReceiptRow.operation_id).where(
                 DeliveryReceiptRow.state == "delivered",
             )))

@@ -1,6 +1,6 @@
 """私聊与群聊的基线选择。
 
-窗口发言预算等可核实的约束由程序执行。用户是否要求必回、是否可稍后处理和
+窗口发言预算等可核实的约束由程序执行。私聊是否要求回应、是否可稍后处理和
 模型是否愿意参与由 AutonomyTurnService 结合生效设置判断。
 """
 
@@ -22,7 +22,7 @@ from ling.infra.group_limits import (
 
 
 class GroupAddress(StrEnum):
-    """本条入站的指向依据，独立于用户的必回设置。"""
+    """本条入站的指向依据，不代表角色已经决定回应。"""
 
     at_self = "at_self"
     quote_self = "quote_self"
@@ -180,11 +180,11 @@ class DecisionEngine:
                 silent_ack="react",
             )
 
-        # 点名优先处理并豁免普通发言预算。是否必回仍取决于显式设置。
+        # 点名优先处理并豁免普通发言预算，是否回应交给模型。
         if ctx.mentioned or ctx.explicitly_asked:
             return DecisionResult(
                 decision=TurnDecision.reply,
-                reason="群里被点名，按本群回应设置处理",
+                reason="群里被点名，优先判断是否回应",
                 skip_code="group_mentioned",
             )
 

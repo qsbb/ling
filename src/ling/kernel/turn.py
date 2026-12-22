@@ -1867,8 +1867,8 @@ class TurnCoordinator:
                         compiled.context_sources.update(
                             f"message:{mid}" for mid in group_view.feedback.originals
                         )
-                        guidance = ("本次按用户设置回应点名。" if qq_browse.require_reply else GROUP_OPTIONS)
-                        if not qq_browse.require_reply and qq_browse.viewport.picture_attachments:
+                        guidance = GROUP_OPTIONS
+                        if qq_browse.viewport.picture_attachments:
                             guidance += "读图后结合发送人、引用和前后话题决定是否接话。仍可旁听或静默，无需复述画面。"
                         if scene := participation_scenario(compiled, qq_browse.address):
                             guidance = hide_link_locations(scene) + "\n" + guidance
@@ -2103,7 +2103,7 @@ class TurnCoordinator:
                         member_marks=member_marks,
                         can_react=bool(caps_ready and channel_capabilities and channel_capabilities.supports_emoji_like),
                         voice=voice_state is not None,
-                        silence=choose_in_reply or bool(group_view and qq_browse and not qq_browse.require_reply),
+                        silence=choose_in_reply or bool(group_view and qq_browse),
                         group=is_group_window, preselected=group_view is None,
                         can_note=bool(group_view and group_view.snapshot.available),
                         revisit=choose_in_reply,

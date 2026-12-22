@@ -184,7 +184,6 @@ async def test_onebot_http_uses_instance_then_session_dialogue_policy(
         {
             "group_reply_delivery_enabled": True,
             "private_may_stay_silent": False,
-            "group_mention_requires_reply": True,
             "group_attention_deferred": True,
             "group_turn_budget": 4,
             "rest_may_skip": False,
@@ -195,7 +194,6 @@ async def test_onebot_http_uses_instance_then_session_dialogue_policy(
         {
             "persona_id": instance_persona,
             "private_may_stay_silent": True,
-            "group_mention_requires_reply": False,
             "group_attention_deferred": False,
             "group_turn_budget": 9,
             "rest_may_skip": True,
@@ -262,7 +260,7 @@ async def test_onebot_http_uses_instance_then_session_dialogue_policy(
         assert instance_mention.json()["decision"] == "silence", instance_mention.text
         assert not instance_mention.json().get("delivered", False)
         assert len(router.choice_prompts) == 2, (
-            "实例 group_mention_requires_reply=false 应允许模型作出沉默决策"
+            "群聊点名允许模型作出沉默决策"
         )
 
         session_policy = await _save_session_policy(
@@ -270,13 +268,13 @@ async def test_onebot_http_uses_instance_then_session_dialogue_policy(
             first_window.id,
             {
                 "persona_id": session_persona,
-                "group_mention_requires_reply": True,
                 "group_attention_deferred": True,
                 "group_turn_budget": 15,
             },
         )
         assert session_policy["session_revision"] == 1
 
+        router.choice_response = True
         session_mention = await _post_event(
             logged_in,
             _event_body(1003, "[CQ:at,qq=10001] SESSION_MENTION_POLICY"),
@@ -285,9 +283,9 @@ async def test_onebot_http_uses_instance_then_session_dialogue_policy(
         assert session_mention.json()["accepted"] is True, session_mention.text
         assert session_mention.json()["decision"] == "reply", session_mention.text
         assert session_mention.json()["delivered"] is True, session_mention.text
-        assert len(router.choice_prompts) == 2, (
-            "会话 group_mention_requires_reply=true 应阻止模型推翻点名必回规则"
-        )
+        assert len(router.choice_prompts) == 3
+        assert "SESSION_PERSONA_MARKER" in router.choice_prompts[-1]
+        router.choice_response = False
         assert len(router.generation_prompts) == 2
         assert "SESSION_PERSONA_MARKER" in router.generation_prompts[1]
         assert "INSTANCE_PERSONA_MARKER" not in router.generation_prompts[1]
@@ -300,7 +298,7 @@ async def test_onebot_http_uses_instance_then_session_dialogue_policy(
         assert private.status_code == 200, private.text
         assert private.json()["accepted"] is True, private.text
         assert private.json()["decision"] == "silence", private.text
-        assert len(router.choice_prompts) == 3, (
+        assert len(router.choice_prompts) == 4, (
             "实例 private_may_stay_silent=true 应允许模型在私聊中选择沉默"
         )
         assert not any(
@@ -353,7 +351,7 @@ async def test_onebot_http_uses_instance_then_session_dialogue_policy(
     assert instance_snapshot.field_sources == {
         "persona_id": "instance",
         "private_may_stay_silent": "instance",
-        "group_mention_requires_reply": "instance",
+        "group_mention_requires_reply": "global",
         "group_attention_deferred": "instance",
         "group_turn_budget": "instance",
         "rest_may_skip": "instance",
@@ -361,11 +359,11 @@ async def test_onebot_http_uses_instance_then_session_dialogue_policy(
     assert session_snapshot.instance_revision == 1
     assert session_snapshot.session_revision == 1
     assert session_snapshot.effective_values["group_turn_budget"] == 15
-    assert session_snapshot.effective_values["group_mention_requires_reply"] is True
+    assert session_snapshot.effective_values["group_mention_requires_reply"] is False
     assert session_snapshot.effective_values["group_attention_deferred"] is True
     assert session_snapshot.field_sources["persona_id"] == "session"
     assert session_snapshot.field_sources["group_turn_budget"] == "session"
-    assert session_snapshot.field_sources["group_mention_requires_reply"] == "session"
+    assert session_snapshot.field_sources["group_mention_requires_reply"] == "global"
     assert session_snapshot.field_sources["group_attention_deferred"] == "session"
 
 
@@ -386,7 +384,7 @@ async def test_onebot_event_does_not_bind_legacy_unknown_window_to_current_insta
     global_values = {
         "group_reply_delivery_enabled": True,
         "private_may_stay_silent": False,
-        "group_mention_requires_reply": True,
+        "group_mention_requires_reply": False,
         "group_attention_deferred": False,
         "group_turn_budget": 4,
         "rest_may_skip": False,
@@ -397,7 +395,6 @@ async def test_onebot_event_does_not_bind_legacy_unknown_window_to_current_insta
         {
             "persona_id": instance_persona,
             "private_may_stay_silent": True,
-            "group_mention_requires_reply": False,
             "group_attention_deferred": True,
             "group_turn_budget": 9,
             "rest_may_skip": True,
@@ -441,7 +438,7 @@ async def test_onebot_event_does_not_bind_legacy_unknown_window_to_current_insta
     assert policy["instance_id"] is None
     assert policy["fields"]["persona_id"]["effective"] == global_persona
     assert policy["fields"]["persona_id"]["source"] == "global"
-    assert policy["fields"]["group_mention_requires_reply"]["effective"] is True
+    assert policy["fields"]["group_mention_requires_reply"]["effective"] is False
     assert policy["fields"]["group_mention_requires_reply"]["source"] == "global"
 
     fake_platform = FakeOneBot()
@@ -459,7 +456,7 @@ async def test_onebot_event_does_not_bind_legacy_unknown_window_to_current_insta
         http=platform_client,
     )
     logged_in.app.state.onebot_connector = connector
-    router = CapturingRouter(choice_response=False)
+    router = CapturingRouter(choice_response=True)
     logged_in.app.state.router = router
 
     try:
@@ -472,9 +469,9 @@ async def test_onebot_event_does_not_bind_legacy_unknown_window_to_current_insta
         assert result["accepted"] is True, result
         assert result["decision"] == "reply", result
         assert result["delivered"] is True, result
-        assert router.choice_prompts == [], (
-            "unknown 来源应使用全局 group_mention_requires_reply=true，直接回复"
-        )
+        assert len(router.choice_prompts) == 1
+        assert "UNKNOWN_GLOBAL_PERSONA_MARKER" in router.choice_prompts[0]
+        assert "UNKNOWN_INSTANCE_PERSONA_MARKER" not in router.choice_prompts[0]
         assert len(router.generation_prompts) == 1
         assert "UNKNOWN_GLOBAL_PERSONA_MARKER" in router.generation_prompts[0]
         assert "UNKNOWN_INSTANCE_PERSONA_MARKER" not in router.generation_prompts[0]
@@ -510,7 +507,7 @@ async def test_onebot_event_does_not_bind_legacy_unknown_window_to_current_insta
     assert snapshot.persona_id == global_persona
     assert snapshot.effective_values == {
         "private_may_stay_silent": False,
-        "group_mention_requires_reply": True,
+        "group_mention_requires_reply": False,
         "group_attention_deferred": False,
         "group_turn_budget": 4,
         "rest_may_skip": False,

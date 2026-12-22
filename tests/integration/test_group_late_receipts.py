@@ -31,7 +31,7 @@ _REPLY = "第一句。\n\n第二句。"
 
 
 async def _unknown(env, monkeypatch, failed):
-    fake = await _setup(env, required=True, fake=_FakeOneBot(fail_sends={failed}, retcode=1200))
+    fake = await _setup(env, fake=_FakeOneBot(fail_sends={failed}, retcode=1200))
     monkeypatch.setattr(env.app.state, "router", _TextRouter(env.app.state.router, _REPLY))
     monkeypatch.setattr(chunking, "PART_DELAY_SECONDS", 0.0)
     monkeypatch.setattr(group_receipts, "get_settings", lambda: env.settings)

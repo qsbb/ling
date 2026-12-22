@@ -11,18 +11,12 @@ Web 路径想调模型但它读 `app.state.config_service`（**该属性不存�
 
 - 确定性规则仍然先跑，给出**基线结论**
 - 只有"允许模型参与"的情形才去问模型
-- 模型说什么都**必须过校验**；模型不可用时退回基线，并**如实记录**状态
+- 模型说什么都**必须过校验**；模型不可用时私聊保留基线，群聊保留失败状态等待重试
 
 ## 哪些情形允许模型参与
 
-由配置里的自主度开关决定，**默认值等于现在的行为**，所以接入本模块
-不会改变任何既有表现：
-
-| 情形 | 默认 | 打开后 |
-| --- | --- | --- |
-| 私聊 | 必回（基线 `reply`） | `private_may_stay_silent=True` 时可选择不回 |
-| 群聊被 @ | 可选（基线 `reply`） | `group_mention_requires_reply=True` 时必回 |
-| 群聊其他 | 弹性区间（早已设计但从未生效） | 同左 |
+群聊中，点名、引用和发言对象提供判断依据，模型可以回应或沉默。
+私聊沿用 ``private_may_stay_silent`` 及直入调试设置。
 
 **绝对不交给模型的**：防刷屏上限。那是 L0 硬约束——再像人也不能刷屏。
 
@@ -212,7 +206,6 @@ class TurnChoice:
 @dataclass
 class _PolicyView:
     private_may_stay_silent: bool = False
-    group_mention_requires_reply: bool = False
     # 在歇着时可以不进入决策（"没空回"）。用户要求"忙/休息时没空回消息"。
     # 做成开关是因为个人口味不同：有人希望她休息也回。
     rest_may_skip: bool = True
@@ -302,7 +295,7 @@ class AutonomyTurnService:
             assessment = SocialGuardAssessment(note="这句话有明确的其他对象，不是对你点名。")
 
         policy = _PolicyView() if debug_private else await self._policy()
-        if debug_private or not self._model_may_decide(ctx, policy, baseline):
+        if debug_private or not self._model_may_decide(ctx, policy):
             return TurnChoice(
                 respond=baseline.decision is not TurnDecision.silence,
                 reason=baseline.reason,
@@ -393,7 +386,13 @@ class AutonomyTurnService:
             self._last_status = ModelStatus.error
             verdict = None
         if verdict is None:
-            # 退回基线。**不猜**——拿不到就按规则走，并如实标记状态。
+            if ctx.is_group:
+                # 点名只影响判断时机。没有有效选择时保留失败状态，不能按基线代答。
+                return TurnChoice(
+                    respond=False, reason="本次群聊判断失败", model_status=self._last_status,
+                    baseline=baseline.decision.value, baseline_hard=False,
+                    availability=situation.availability, load_band=situation.load_band,
+                )
             return TurnChoice(
                 respond=baseline.decision is not TurnDecision.silence,
                 reason=baseline.reason,
@@ -440,15 +439,8 @@ class AutonomyTurnService:
         )
 
     @staticmethod
-    def _model_may_decide(
-        ctx: DecisionContext, policy: _PolicyView, baseline: DecisionResult
-    ) -> bool:
-        if not ctx.is_group:
-            return policy.private_may_stay_silent
-        if ctx.mentioned or ctx.explicitly_asked:
-            return not policy.group_mention_requires_reply
-        # 群聊没点名：本来就在弹性区间，交给模型
-        return True
+    def _model_may_decide(ctx: DecisionContext, policy: _PolicyView) -> bool:
+        return ctx.is_group or policy.private_may_stay_silent
 
     async def _policy(self) -> _PolicyView:
         if self._config_reader is None:
@@ -458,7 +450,6 @@ class AutonomyTurnService:
             d = effective.dialogue
             return _PolicyView(
                 private_may_stay_silent=bool(d.private_may_stay_silent),
-                group_mention_requires_reply=bool(d.group_mention_requires_reply),
                 rest_may_skip=bool(getattr(d, "rest_may_skip", True)),
             )
         except Exception as exc:  # noqa: BLE001 - 读配置失败退回默认（=既有行为）

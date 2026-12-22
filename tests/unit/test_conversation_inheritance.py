@@ -9,7 +9,6 @@ from ling.settings.conversation_inheritance import resolve_conversation_settings
 
 BOOL_FIELDS = (
     "private_may_stay_silent",
-    "group_mention_requires_reply",
     "group_attention_deferred",
     "rest_may_skip",
 )
@@ -124,7 +123,6 @@ def test_fields_are_resolved_independently_without_mutating_inputs() -> None:
         persona_id="persona-global",
         dialogue=DialoguePolicy(
             private_may_stay_silent=True,
-            group_mention_requires_reply=True,
             group_attention_deferred=True,
             group_turn_budget=3,
             rest_may_skip=True,
@@ -150,10 +148,6 @@ def test_fields_are_resolved_independently_without_mutating_inputs() -> None:
         False,
         "session",
     )
-    assert (result.group_mention_requires_reply.value, result.group_mention_requires_reply.source) == (
-        False,
-        "instance",
-    )
     assert (result.group_attention_deferred.value, result.group_attention_deferred.source) == (
         True,
         "global",
@@ -166,7 +160,6 @@ def test_fields_are_resolved_independently_without_mutating_inputs() -> None:
     )
     applied = result.apply_dialogue(config)
     assert applied.dialogue.private_may_stay_silent is False
-    assert applied.dialogue.group_mention_requires_reply is False
     assert applied.dialogue.group_attention_deferred is True
     assert applied.dialogue.group_turn_budget == 8
     assert applied.dialogue.rest_may_skip is False
@@ -203,3 +196,40 @@ def test_alternating_contexts_do_not_share_state() -> None:
     assert resolve_conversation_settings(config) == resolve_conversation_settings(
         config, instance_overrides={}, session_overrides={}
     )
+
+
+@pytest.mark.parametrize("legacy", [True, False])
+@pytest.mark.parametrize("level", ["instance_overrides", "session_overrides"])
+def test_old_group_mention_flag_has_no_effect_on_other_overrides(level: str, legacy: bool) -> None:
+    from ling.settings.service import _dialogue_policy
+
+    config = EffectiveConfig(revision=4, dialogue=_dialogue_policy({"group_mention_requires_reply": legacy}))
+    assert config.dialogue == DialoguePolicy()
+    current = {"group_turn_budget": 7, "group_attention_deferred": False}
+    old = {**current, "group_mention_requires_reply": legacy}
+    assert resolve_conversation_settings(config, **{level: old}) == resolve_conversation_settings(
+        config, **{level: current}
+    )
+    assert old["group_mention_requires_reply"] is legacy
+
+
+@pytest.mark.parametrize("target", ["instance", "session"])
+async def test_override_writers_reject_retired_flag_but_allow_cleanup(target: str) -> None:
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from ling.api.routes.window_policy import _save_instance_override
+    from ling.settings.window_policy import save_window_policy
+
+    key = "group_mention_requires_reply"
+    row = SimpleNamespace(revision=3, overrides={key: False, "group_turn_budget": 7})
+    db = AsyncMock()
+    db.get.return_value = row
+    save = _save_instance_override if target == "instance" else save_window_policy
+    args = {"scope": "onebot", "instance_id": "example"} if target == "instance" else {"window_id": "window"}
+    with pytest.raises(ValueError, match=key):
+        await save(db, **args, expected_revision=3, set_values={key: True}, clear_fields=[], user_id="test")
+    db.flush.assert_not_awaited()
+    await save(db, **args, expected_revision=3, set_values={}, clear_fields=[key], user_id="test")
+    assert row.overrides == {"group_turn_budget": 7}
+    db.flush.assert_awaited_once()

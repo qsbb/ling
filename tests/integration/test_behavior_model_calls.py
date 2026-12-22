@@ -120,7 +120,6 @@ async def test_group_trial_never_replays_an_external_action(case):
             "dialogue.fast": ProfileBinding("dialogue.fast", "p", "talk", "p", "talk-backup"),
         },
     )
-    cfg = replace(cfg, dialogue=replace(cfg.dialogue, group_mention_requires_reply=False))
     if case == "routed":
         from ling.ports.model_routing import ModelRouting, SpeechGroup
 

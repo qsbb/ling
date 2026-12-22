@@ -206,7 +206,7 @@ class DialoguePolicyIn(BaseModel):
     direct_inbound_debug: bool | None = None
     # 自主度开关：她能否自己决定不回
     private_may_stay_silent: bool | None = None
-    group_mention_requires_reply: bool | None = None
+    group_mention_requires_reply: Literal[False] | None = None  # 兼容旧客户端回传默认值。
     # 私聊连发合并 / 有空才回（QQ 等异步渠道，见 DialoguePolicy）
     inbound_merge_enabled: bool | None = None
     reply_when_available: bool | None = None
@@ -502,7 +502,7 @@ async def get_config(auth: CurrentAuth, config: ConfigDep, session: DbSession) -
             "quiet_start_minute": effective.dialogue.quiet_start_minute,
             "quiet_end_minute": effective.dialogue.quiet_end_minute,
             "private_may_stay_silent": effective.dialogue.private_may_stay_silent,
-            "group_mention_requires_reply": effective.dialogue.group_mention_requires_reply,
+            "group_mention_requires_reply": False,
             "inbound_merge_enabled": effective.dialogue.inbound_merge_enabled,
             "reply_when_available": effective.dialogue.reply_when_available,
             "rest_may_skip": effective.dialogue.rest_may_skip,

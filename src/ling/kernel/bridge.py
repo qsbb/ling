@@ -853,9 +853,6 @@ class InboundBridge:
             browse.quoted_mid = envelope.reply_to
             browse.address = address
             browse.preselected = is_group and not browse.native_tools
-            browse.require_reply = bool(
-                is_group and addressed and runtime_snapshot.resolved.group_mention_requires_reply.value
-            )
         group_browse = browse is not None and is_group and browse.native_tools
         if browse is not None and (envelope.attachments if is_group else incoming_visual) and not readable:
             # Pure media is visible, not a mandate to generate or fetch.
@@ -1514,8 +1511,7 @@ class InboundBridge:
                     if decision.skip_code == "group_budget_exceeded"
                     else self._resolved_processing_setting("private_may_stay_silent")
                     if decision.skip_code == "model_chose_silence" and not is_group
-                    else self._resolved_processing_setting("group_mention_requires_reply")
-                    if decision.skip_code == "model_chose_silence" and addressed else None
+                    else None
                 ),
                 processing_message_id=msg.message_id,
             )

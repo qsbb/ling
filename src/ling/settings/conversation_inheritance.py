@@ -30,7 +30,6 @@ class ResolvedField[T]:
 class ResolvedConversationSettings:
     persona_id: ResolvedField[str | None]
     private_may_stay_silent: ResolvedField[bool]
-    group_mention_requires_reply: ResolvedField[bool]
     group_attention_deferred: ResolvedField[bool]
     group_turn_budget: ResolvedField[GroupLimit]
     rest_may_skip: ResolvedField[bool]
@@ -45,7 +44,6 @@ class ResolvedConversationSettings:
             dialogue=replace(
                 config.dialogue,
                 private_may_stay_silent=self.private_may_stay_silent.value,
-                group_mention_requires_reply=self.group_mention_requires_reply.value,
                 group_attention_deferred=self.group_attention_deferred.value,
                 group_turn_budget=self.group_turn_budget.value,
                 rest_may_skip=self.rest_may_skip.value,
@@ -56,7 +54,7 @@ class ResolvedConversationSettings:
 _BOOLEAN_FIELDS = frozenset(
     {
         "private_may_stay_silent",
-        "group_mention_requires_reply",
+        "group_mention_requires_reply",  # 兼容旧库中尚未清理的布尔值，解析时忽略。
         "group_attention_deferred",
         "rest_may_skip",
     }
@@ -77,6 +75,19 @@ def validate_conversation_overrides(overrides: Mapping[str, object]) -> None:
                 raise ValueError("group_turn_budget 需要不限或有效的时长和轮数")
         elif value is not None and (not isinstance(value, str) or not value.strip()):
             raise ValueError("persona_id 必须是非空人格 ID 或 null")
+
+
+def apply_conversation_change(
+    current: dict[str, object], set_values: dict[str, object], clear_fields: list[str],
+) -> dict[str, object]:
+    """预览和落库共用相同校验。已退役的字段只允许读取和清除。"""
+    if "group_mention_requires_reply" in set_values:
+        raise ValueError("不支持的对话设置字段: group_mention_requires_reply")
+    updated = {**current, **set_values}
+    for field in clear_fields:
+        updated.pop(field, None)
+    validate_conversation_overrides(updated)
+    return updated
 
 
 def resolve_conversation_settings(
@@ -103,9 +114,6 @@ def resolve_conversation_settings(
         persona_id=choose("persona_id", config.persona_id or None),
         private_may_stay_silent=choose(
             "private_may_stay_silent", dialogue.private_may_stay_silent
-        ),
-        group_mention_requires_reply=choose(
-            "group_mention_requires_reply", dialogue.group_mention_requires_reply
         ),
         group_attention_deferred=choose(
             "group_attention_deferred", dialogue.group_attention_deferred

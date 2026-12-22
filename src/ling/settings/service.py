@@ -1688,7 +1688,6 @@ _DIALOGUE_BOUNDS: dict[str, tuple[float, float]] = {
     # 自主度开关是布尔，但现有钳制机制是数值区间。用 0/1 表示，
     # 避免为两个布尔再写一套读写分支。
     "private_may_stay_silent": (0, 1),
-    "group_mention_requires_reply": (0, 1),
     "inbound_merge_enabled": (0, 1),
     "reply_when_available": (0, 1),
     "rest_may_skip": (0, 1),
@@ -2053,16 +2052,6 @@ def _dialogue_policy(raw: object) -> DialoguePolicy:
                 )
             )
         ),
-        group_mention_requires_reply=bool(
-            int(
-                _clamp_in(
-                    _DIALOGUE_BOUNDS,
-                    "group_mention_requires_reply",
-                    data.get("group_mention_requires_reply"),
-                    int(d.group_mention_requires_reply),
-                )
-            )
-        ),
         direct_inbound_debug=bool(
             int(
                 _clamp_in(
@@ -2280,7 +2269,6 @@ def _dialogue_to_dict(policy: DialoguePolicy) -> dict[str, object]:
         "quiet_start_minute": policy.quiet_start_minute,
         "quiet_end_minute": policy.quiet_end_minute,
         "private_may_stay_silent": policy.private_may_stay_silent,
-        "group_mention_requires_reply": policy.group_mention_requires_reply,
         "inbound_merge_enabled": policy.inbound_merge_enabled,
         "reply_when_available": policy.reply_when_available,
         "rest_may_skip": policy.rest_may_skip,

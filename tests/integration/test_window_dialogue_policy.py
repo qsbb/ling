@@ -106,7 +106,7 @@ async def test_override_false_and_clear_survive_reads_and_other_windows(logged_i
     assert (await logged_in.client.get(f"/v1/sessions/{first}/dialogue-policy")).json()["effective"] is True
 
 
-async def test_six_field_partial_updates_and_persona_tristate_persist(
+async def test_partial_updates_and_persona_tristate_persist(
     logged_in: TestEnv, caplog: pytest.LogCaptureFixture
 ) -> None:
     window = await create_window(logged_in)
@@ -124,7 +124,6 @@ async def test_six_field_partial_updates_and_persona_tristate_persist(
     updates = {
         "persona_id": persona_id,
         "private_may_stay_silent": not global_fields["private_may_stay_silent"]["global_value"],
-        "group_mention_requires_reply": not global_fields["group_mention_requires_reply"]["global_value"],
         "group_attention_deferred": not global_fields["group_attention_deferred"]["global_value"],
         "group_turn_budget": budget,
         "rest_may_skip": not global_fields["rest_may_skip"]["global_value"],
@@ -255,6 +254,7 @@ async def test_six_field_partial_updates_and_persona_tristate_persist(
         {"set": {"unexpected": True}, "clear": []},
         {"set": {"private_may_stay_silent": 1}, "clear": []},
         {"set": {"private_may_stay_silent": None}, "clear": []},
+        {"set": {"group_mention_requires_reply": True}, "clear": []},
         {"set": {"group_mention_requires_reply": "true"}, "clear": []},
         {"set": {"group_attention_deferred": 0}, "clear": []},
         {"set": {"rest_may_skip": None}, "clear": []},

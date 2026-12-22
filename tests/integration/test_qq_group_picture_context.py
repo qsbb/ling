@@ -59,8 +59,7 @@ async def group(logged_in, endpoint, monkeypatch, enabled_group_replies):
             {"profile": key, "provider_id": "fixture", "model_id": "fixture-chat"}
             for key in ("dialogue.fast", "dialogue.group", "memory.extract", "perception.vision")
         ],
-        "dialogue": {"inbound_merge_enabled": False, "group_attention_deferred": False,
-                     "group_mention_requires_reply": True},
+        "dialogue": {"inbound_merge_enabled": False, "group_attention_deferred": False},
     }))
     await _grant_inbound(env)
     sent, fetched = [], []
@@ -233,23 +232,32 @@ async def test_album_stays_with_original_sender_and_numbers_after_listening(grou
     assert not group.sent
 
 
-async def test_quoted_picture_keeps_explicit_mention_policy_and_records_sources(group):
+@pytest.mark.parametrize("choice", [LISTEN, REPLY])
+async def test_quoted_picture_allows_listening_when_mentioned_and_records_reply_sources(group, choice):
     await group.post(21437, [pic()], _open(21437, 1), _answer(BLUE), _answer(LISTEN))
     result = await group.post(21438, [
         {"type": "reply", "data": {"id": "21437"}},
         {"type": "at", "data": {"qq": RECEIVER}},
         {"type": "text", "data": {"text": "这把伞是什么颜色？"}},
-    ], _answer(REPLY), sender=SENDER + 1)
+    ], _answer(choice), sender=SENDER + 1)
     messages = group.calls[0]["messages"]
     photo, question = _screen(messages)
     assert question["quote_message_id"] == photo["message_id"] == "21437"
     assert photo["sender_account"] != question["sender_account"]
-    assert "按用户设置回应点名" in str(messages) and "仍可旁听或静默" not in str(messages)
+    guidance = "\n".join(m["content"] for m in messages if m["role"] == "system")
+    assert "按用户设置回应点名" not in guidance and "仍可旁听或静默" in guidance
+    assert "<<<LISTEN/>>>" in guidance and "<<<SILENCE/>>>" in guidance
     assert str(messages).count(BLUE) == 1
-    assert result["delivered"] and len(group.sent) == 1 and group.fetched == ["photo.png"]
+    assert result["delivered"] is (choice == REPLY)
+    assert result["decision"] == ("reply" if choice == REPLY else "silence")
+    assert len(group.sent) == int(choice == REPLY) and group.fetched == ["photo.png"]
     async with session_scope() as db:
         attachment = (await db.scalars(select(MessageAttachment))).one()
-        reply = (await db.scalars(select(Message).where(Message.role == "actor"))).one()
+        replies = (await db.scalars(select(Message).where(Message.role == "actor"))).all()
+        if choice == LISTEN:
+            assert not replies
+            return
+        [reply] = replies
         assert {f"message:{attachment.message_id}", f"media:{attachment.evidence_id}"} <= set(reply.context_sources)
 
 

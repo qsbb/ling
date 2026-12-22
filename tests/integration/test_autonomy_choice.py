@@ -8,7 +8,7 @@ Web 路径想调模型但它读 `app.state.config_service`（**该属性不存�
 本文件钉三件事：
 
 1. **模型真的被调用**（这是给那个死代码 bug 收尸的断言）
-2. 模型不可用 → 退回基线，且**如实标记状态**，不假装参与过
+2. 模型不可用时私聊保留基线，群聊不发言，均如实标记失败状态
 3. L0 硬约束（防刷屏上限）模型无权推翻
 """
 
@@ -124,26 +124,30 @@ async def test_private_silence_switch_off_restores_old_behavior(logged_in: TestE
     assert router.calls == [], "开关关着却仍然调了模型"
 
 
-async def test_group_mention_switch_is_honored(logged_in: TestEnv) -> None:  # noqa: ARG001
-    """被 @ 默认必回；关掉开关后可以选择不回。"""
-    router = _Router(reply='{"respond": false, "reason": "忙"}')
-
-    strict = await AutonomyTurnService(
-        router=router, config_reader=_Config(group_mention_requires_reply=True)
+@pytest.mark.parametrize("legacy", [False, True])
+@pytest.mark.parametrize("respond", [False, True])
+async def test_group_mention_allows_either_choice_even_with_legacy_settings(legacy: bool, respond: bool) -> None:
+    router = _Router(reply='{"respond": ' + str(respond).lower() + ', "reason": "看过了"}')
+    choice = await AutonomyTurnService(
+        router=router, config_reader=_Config(group_mention_requires_reply=legacy)
     ).choose(_group(mentioned=True), text="@ling 在吗")
-    assert strict.respond is True
-    assert strict.model_status is ModelStatus.not_asked
-    assert router.calls == []
-
-    loose = await AutonomyTurnService(
-        router=_Router(reply='{"respond": false, "reason": "忙"}'),
-        config_reader=_Config(group_mention_requires_reply=False),
-    ).choose(_group(mentioned=True), text="@ling 在吗")
-    assert loose.respond is False
-    assert loose.model_status is ModelStatus.ok
+    assert choice.respond is respond
+    assert choice.model_status is ModelStatus.ok
+    assert [call["profile"] for call in router.calls] == ["dialogue.group"]
 
 
 # ---------------------------------------------------------------- 退回与状态
+
+
+@pytest.mark.parametrize("status", [ModelStatus.unbound, ModelStatus.error])
+async def test_failed_group_mention_never_suggests_sending(status: ModelStatus) -> None:
+    router = None if status is ModelStatus.unbound else _Router(reply="无法判断")
+    choice = await AutonomyTurnService(router=router, config_reader=_Config()).choose(
+        _group(mentioned=True), text="@ling 在吗"
+    )
+    assert choice.model_status is status
+    assert not choice.respond and not choice.model_participated
+    assert not choice.skip_code and choice.silent_ack is None
 
 
 async def test_unbound_role_falls_back_and_says_so(logged_in: TestEnv) -> None:  # noqa: ARG001

@@ -21,6 +21,7 @@ from ling.infra.models import (
 )
 from ling.settings.conversation_inheritance import (
     ResolvedConversationSettings,
+    apply_conversation_change,
     resolve_conversation_settings,
     validate_conversation_overrides,
 )
@@ -215,10 +216,7 @@ async def save_window_policy(
         raise LingError(ErrorCode.conflict, "设置已变更，请重新预览", status_code=409)
 
     current = {} if row is None else dict(row.overrides or {})
-    updated = {**current, **set_values}
-    for field in clear_fields:
-        updated.pop(field, None)
-    validate_conversation_overrides(updated)
+    updated = apply_conversation_change(current, set_values, clear_fields)
     if updated == current:
         return row
 
@@ -346,7 +344,8 @@ async def record_conversation_attempt_snapshot(
         persona_revision=snapshot.persona_revision,
         effective_values={
             "private_may_stay_silent": resolved.private_may_stay_silent.value,
-            "group_mention_requires_reply": resolved.group_mention_requires_reply.value,
+            # 旧版快照的数据库约束要求保留此键，历史快照不回写。
+            "group_mention_requires_reply": False,
             "group_attention_deferred": resolved.group_attention_deferred.value,
             "group_turn_budget": resolved.group_turn_budget.value,
             "rest_may_skip": resolved.rest_may_skip.value,
@@ -354,7 +353,7 @@ async def record_conversation_attempt_snapshot(
         field_sources={
             "persona_id": resolved.persona_id.source,
             "private_may_stay_silent": resolved.private_may_stay_silent.source,
-            "group_mention_requires_reply": resolved.group_mention_requires_reply.source,
+            "group_mention_requires_reply": "global",
             "group_attention_deferred": resolved.group_attention_deferred.source,
             "group_turn_budget": resolved.group_turn_budget.source,
             "rest_may_skip": resolved.rest_may_skip.source,

@@ -81,6 +81,15 @@ async def test_dialogue_defaults_when_unset(logged_in: TestEnv) -> None:
     assert body["dialogue"] == DEFAULTS
 
 
+async def test_cannot_enable_retired_group_reply_rule(logged_in: TestEnv) -> None:
+    result = await logged_in.client.put(
+        "/v1/settings/draft", json={"dialogue": {"group_mention_requires_reply": True}}
+    )
+    assert result.status_code == 422
+    current = (await logged_in.client.get("/v1/settings/config")).json()["dialogue"]
+    assert current["group_mention_requires_reply"] is False
+
+
 async def test_dialogue_roundtrip(logged_in: TestEnv) -> None:
     body = await _publish(
         logged_in,

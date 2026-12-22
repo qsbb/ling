@@ -13,7 +13,6 @@ from ling.settings.conversation_inheritance import resolve_conversation_settings
 
 BOOL_FIELDS = (
     "private_may_stay_silent",
-    "group_mention_requires_reply",
     "group_attention_deferred",
     "rest_may_skip",
 )
@@ -103,7 +102,6 @@ def test_invalid_persona_values_are_rejected(level: str, invalid: object) -> Non
 def test_interleaved_layers_apply_without_touching_other_configuration() -> None:
     config = _base(
         private_may_stay_silent=True,
-        group_mention_requires_reply=True,
         group_attention_deferred=False,
         group_turn_budget=4,
         rest_may_skip=True,
@@ -120,7 +118,6 @@ def test_interleaved_layers_apply_without_touching_other_configuration() -> None
     result = resolve_conversation_settings(config, instance_overrides=instance, session_overrides=session)
     assert (result.persona_id.value, result.persona_id.source) == ("instance-persona", "instance")
     assert (result.private_may_stay_silent.value, result.private_may_stay_silent.source) == (False, "session")
-    assert (result.group_mention_requires_reply.value, result.group_mention_requires_reply.source) == (False, "instance")
     assert (result.group_attention_deferred.value, result.group_attention_deferred.source) == (True, "session")
     assert (result.group_turn_budget.value, result.group_turn_budget.source) == (6, "instance")
     assert (result.rest_may_skip.value, result.rest_may_skip.source) == (False, "session")
@@ -148,7 +145,6 @@ def test_unknown_field_is_rejected_even_when_other_layer_is_valid(level: str) ->
     [
         ("persona_id", "global-persona", "instance-persona", "session-persona"),
         ("private_may_stay_silent", True, False, True),
-        ("group_mention_requires_reply", True, False, True),
         ("group_attention_deferred", True, False, True),
         ("group_turn_budget", 4, 7, 12),
         ("rest_may_skip", True, False, True),

@@ -39,9 +39,11 @@ async def _setup(env, monkeypatch, *, debug, budget=3):
     async def stream(config, *, messages, **kwargs):
         if kwargs["profile"] == "dialogue.group":
             prompt = messages[-1].content
-            choices.append(prompt)
-            # A fixture verdict, not a claim about real model accuracy.
-            respond = "此人上次说" in prompt and REPLY in prompt and PROMPT in prompt
+            # 先由模型同意点名建立已送达的上文，单独记录后续普通消息的判断。
+            respond = "是否被点名：是" in prompt
+            if not respond:
+                choices.append(prompt)
+                respond = "此人上次说" in prompt and REPLY in prompt and PROMPT in prompt
             answer = json.dumps({"respond": respond, "reason": "角色判断", "length": "normal"})
         else:
             generations.append(messages)
@@ -51,7 +53,7 @@ async def _setup(env, monkeypatch, *, debug, budget=3):
 
     monkeypatch.setattr(env.app.state.router, "stream", stream)
     draft = await env.client.put("/v1/settings/draft", json={"dialogue": {
-        "direct_inbound_debug": debug, "group_mention_requires_reply": True,
+        "direct_inbound_debug": debug,
         "group_attention_deferred": True, "group_turn_budget": budget, "rest_may_skip": False, "quiet_start": [0, 0], "quiet_end": [0, 0],
     }})
     assert draft.status_code == 200, draft.text

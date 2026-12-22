@@ -48,6 +48,7 @@ from ling.infra.models import (
 from ling.infra.security import load_signing_root_key
 from ling.ports.config import EffectiveConfig
 from ling.settings.conversation_inheritance import (
+    apply_conversation_change,
     resolve_conversation_settings,
     validate_conversation_overrides,
 )
@@ -66,7 +67,6 @@ _FIELD: Literal["private_may_stay_silent"] = "private_may_stay_silent"
 _FIELDS = (
     "persona_id",
     "private_may_stay_silent",
-    "group_mention_requires_reply",
     "group_attention_deferred",
     "group_turn_budget",
     "rest_may_skip",
@@ -89,7 +89,8 @@ class PolicyChange(BaseModel):
             raise ValueError("clear 中不能重复同一个字段")
         if set(self.set).intersection(self.clear):
             raise ValueError("同一字段不能同时 set 和 clear")
-        unknown = (set(self.set) | set(self.clear)) - set(_FIELDS)
+        # 允许清理历史覆盖，但不再接受写入。
+        unknown = (set(self.set) | (set(self.clear) - {"group_mention_requires_reply"})) - set(_FIELDS)
         if unknown:
             raise ValueError(f"不支持的对话设置字段: {', '.join(sorted(unknown))}")
         validate_conversation_overrides(self.set)
@@ -100,10 +101,7 @@ class PolicyChange(BaseModel):
         return {"set": dict(sorted(self.set.items())), "clear": sorted(self.clear)}
 
     def apply(self, current: dict[str, object]) -> dict[str, object]:
-        updated = {**current, **self.set}
-        for field in self.clear:
-            updated.pop(field, None)
-        return updated
+        return apply_conversation_change(current, self.set, self.clear)
 
 
 class PolicyCommit(PolicyChange):
@@ -169,6 +167,17 @@ def _require_instance_scope(scope: str) -> InstanceScope:
     raise LingError(ErrorCode.not_found, "没有这个平台实例", status_code=404)
 
 
+def _v1_fields(fields: dict[str, dict[str, object]]) -> WindowDialoguePolicyFields:
+    """v1 响应协议要求这个字段存在。旧配置不再参与决策和继承。"""
+    fields["group_mention_requires_reply"] = {
+        "global_value": False,
+        "instance_override": None, "has_instance_override": False,
+        "session_override": None, "has_session_override": False,
+        "effective": False, "source": "global",
+    }
+    return WindowDialoguePolicyFields.model_validate(fields)
+
+
 def _instance_field_views(
     config: EffectiveConfig, overrides: dict[str, object]
 ) -> WindowDialoguePolicyFields:
@@ -187,7 +196,7 @@ def _instance_field_views(
             "effective": resolved_field.value,
             "source": resolved_field.source,
         }
-    return WindowDialoguePolicyFields.model_validate(fields)
+    return _v1_fields(fields)
 
 
 async def _require_live_connector_instance(
@@ -363,7 +372,7 @@ def _field_views(
             "effective": resolved_field.value,
             "source": resolved_field.source,
         }
-    return WindowDialoguePolicyFields.model_validate(result)
+    return _v1_fields(result)
 
 
 def _view(snapshot: WindowPolicySnapshot) -> WindowDialoguePolicyView:
@@ -540,10 +549,7 @@ async def _save_instance_override(
     revision = 0 if row is None else row.revision
     if revision != expected_revision:
         raise LingError(ErrorCode.conflict, "设置已变更，请重新预览", status_code=409)
-    updated = {**current, **set_values}
-    for field in clear_fields:
-        updated.pop(field, None)
-    validate_conversation_overrides(updated)
+    updated = apply_conversation_change(current, set_values, clear_fields)
     if updated == current:
         return row
     if row is None:

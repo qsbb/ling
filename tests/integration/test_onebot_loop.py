@@ -1072,9 +1072,7 @@ async def test_qq_group_mention_still_decides_immediately(logged_in: TestEnv) ->
     finally:
         logged_in.app.state.router = stub._inner
 
-    # 注意这里**不该**断言"问了模型"。默认 `group_mention_requires_reply=True`
-    # 时答案是确定的（必须回），问模型"要不要回"没有意义——省一次调用。
-    # 要验证的是"没被延后到注意力队列"。
+    assert len(stub.choice_calls) == 1
     assert body["decision"] == "reply", body
     assert body["delivered"] is True
     assert body["handled_as"] == "replied"
@@ -2133,7 +2131,6 @@ async def test_group_choice_omits_relationship(
         state = await RelationshipService(session, actor_id="actor_ling").state(logged_in.subject_id)
         state.familiarity = 0.9
 
-    await _set_group_mention_not_required(logged_in)
     notes = relationship_review.choice_notes
     checked = []
 
@@ -2157,22 +2154,6 @@ async def test_group_choice_omits_relationship(
         assert (source.sender_subject_id == logged_in.subject_id) is (sender == QQ_USER)
         assert len(checked) == 1 and checked[0][:2] == (source.sender_subject_id, source.window_id)
         assert checked[0][2] is not None
-
-
-async def _set_group_mention_not_required(env: TestEnv) -> None:
-    from ling.infra.db import session_scope as _ss
-    from ling.infra.security import SecretBox
-    from ling.settings.service import ConfigService
-
-    async with _ss() as session:
-        svc = ConfigService(
-            session,
-            SecretBox(env.settings),
-            test_mode_default=env.settings.test_mode,
-            persona_id=env.settings.persona_id,
-        )
-        draft = await svc.save_draft(dialogue={"group_mention_requires_reply": False})
-        await svc.publish(draft.revision)
 
 
 # ---------------------------------------------------------------- 出入许可
