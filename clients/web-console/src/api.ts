@@ -573,7 +573,6 @@ export interface WindowDialoguePolicy {
 export type WindowDialoguePolicyField =
   | 'persona_id'
   | 'private_may_stay_silent'
-  | 'group_mention_requires_reply'
   | 'group_attention_deferred'
   | 'group_turn_budget'
   | 'rest_may_skip';
@@ -615,7 +614,6 @@ export interface WindowDialoguePolicyIntegerField {
 export interface WindowDialoguePolicyFields {
   persona_id: WindowDialoguePolicyPersonaField;
   private_may_stay_silent: WindowDialoguePolicyBooleanField;
-  group_mention_requires_reply: WindowDialoguePolicyBooleanField;
   group_attention_deferred: WindowDialoguePolicyBooleanField;
   group_turn_budget: WindowDialoguePolicyIntegerField;
   rest_may_skip: WindowDialoguePolicyBooleanField;
@@ -626,7 +624,6 @@ export type WindowDialoguePolicyValue = boolean | GroupLimit | string | null;
 export interface WindowDialoguePolicySet {
   persona_id?: string | null;
   private_may_stay_silent?: boolean;
-  group_mention_requires_reply?: boolean;
   group_attention_deferred?: boolean;
   group_turn_budget?: GroupLimit;
   rest_may_skip?: boolean;

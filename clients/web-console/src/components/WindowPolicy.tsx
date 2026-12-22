@@ -44,17 +44,10 @@ const FIELDS: PolicyFieldDefinition[] = [
     falseLabel: '不允许选择沉默',
   },
   {
-    key: 'group_mention_requires_reply',
-    label: '群里被点名',
-    kind: 'boolean',
-    trueLabel: '必须回应',
-    falseLabel: '由模型决定',
-  },
-  {
     key: 'group_attention_deferred',
     label: '群聊判断',
     kind: 'boolean',
-    trueLabel: '先看一段',
+    trueLabel: '稍后一起看',
     falseLabel: '即时判断',
   },
   { key: 'group_turn_budget', label: '普通接话上限', kind: 'integer' },
@@ -577,8 +570,10 @@ export function WindowPolicy({ sessionId, accessTarget, groupReplyLimit, onGroup
       {onebotDeferred ? <OneBotDeferred key={sessionId} sessionId={sessionId} /> : null}
       {policy ? (
         <>
-          <div aria-label="对话规则">
+          <div className="window-policy__rules" aria-label="对话规则">
             {FIELDS.map((definition) => {
+              const isGroup = groupReplyLimit !== undefined;
+              if (isGroup ? definition.key === 'private_may_stay_silent' : definition.key.startsWith('group_')) return null;
               const field = fieldState(policy, definition.key);
               const id = 'window-policy-' + definition.key;
               const parent = field.has_instance_override ? '账号 ' + policy.instance_id : '全局';
@@ -587,15 +582,7 @@ export function WindowPolicy({ sessionId, accessTarget, groupReplyLimit, onGroup
               const link = dialogueTabHref('groups') + (field.has_instance_override
                 ? '&account=' + encodeURIComponent(policy.instance_scope + '/' + policy.instance_id) : '');
               return (
-                <div key={definition.key} style={{
-                  display: 'grid',
-                  gridTemplateColumns: 'minmax(0, 1fr) minmax(0, min(24rem, 45%))',
-                  width: '100%',
-                  alignItems: 'center',
-                  gap: '0.75rem',
-                  padding: '0.4rem 0',
-                  borderBottom: '1px solid var(--border, #ded6c8)',
-                }}>
+                <div key={definition.key} className="window-policy__field">
                   <div>
                     <label htmlFor={id}>{definition.label}</label>
                     <output style={{ display: 'block', color: 'var(--text-muted, #766e61)', fontSize: '0.85rem' }}>

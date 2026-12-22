@@ -346,11 +346,25 @@ describe('对话工具设置', () => {
     expect(replies).not.toHaveProperty('group_reply_delivery_enabled');
     expect(replies).not.toHaveProperty('voice');
     await page.getByTestId('dialogue-tab-groups').click();
+    const disclosure = page.locator('.policy-more');
+    await disclosure.locator('summary').waitFor();
+    expect(await disclosure.evaluate(node => node.hasAttribute('open'))).toBe(false);
+    await disclosure.locator('summary').click();
+    expect(await page.getByText(/群里被点名必须回/).count()).toBe(0);
+    const timing = page.getByRole('checkbox', { name: /稍后一起看/ });
+    await timing.check();
+    const minutes = disclosure.getByRole('spinbutton', { name: '分钟内' });
+    await minutes.fill('');
+    expect(await page.getByRole('button', { name: '保存并发布' }).isDisabled()).toBe(true);
+    await minutes.fill('17');
+    await disclosure.getByRole('spinbutton', { name: '轮' }).fill('4');
+    await disclosure.locator('summary').click();
+    expect(await disclosure.locator('summary').textContent()).toContain('17 分钟内 4 轮');
     await page.getByRole('checkbox', { name: /允许发送群聊回复/ }).check();
     await save(page);
     await expect.poll(() => drafts.length).toBe(2);
     expect(drafts[1]?.body.dialogue).toEqual({
-      group_reply_delivery_enabled: 1, group_mention_requires_reply: true, group_turn_budget: 3,
+      group_reply_delivery_enabled: 1, group_attention_deferred: true, group_turn_budget: { minutes: 17, turns: 4 },
     });
     await page.goBack();
     await page.getByText('私聊里可以不回', { exact: true }).waitFor();

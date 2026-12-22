@@ -1,3 +1,4 @@
+import { describeLimit, validLimit } from './GroupLimitInput';
 import { GroupAccounts } from './GroupAccounts';
 import { useCallback, useMemo, useRef, useState, type SetStateAction } from 'react';
 import { explainError, type ExplainedError } from '../errors';
@@ -93,32 +94,39 @@ const REPLY_FIELDS: (PolicyGroup | PolicyField)[] = [
   },
 ];
 
-const GROUP_FIELDS: PolicyField[] = [
-  {
+const GROUP_POLICY: PolicyGroup = {
+  title: '群聊默认设置',
+  icon: <RelationshipsIcon />,
+  fields: [{
     key: 'group_reply_delivery_enabled',
     label: '允许发送群聊回复',
-    hint: '关闭后，不自动向群里发消息、贴表情或回戳。各账号仍遵守接收范围和平台权限。',
+    hint: '关闭后，Ling 不会自动在群里发消息、贴表情或回戳。',
     kind: 'bool',
+  }],
+  more: {
+    title: '普通消息处理',
+    summary: values => {
+      const limit = values.group_turn_budget ?? 'unlimited';
+      const timing = (values.group_attention_deferred ?? true) ? '稍后一起看' : '即时判断';
+      const budget = typeof limit !== 'boolean' && validLimit(limit) ? describeLimit(limit) : '上限未填完整';
+      return timing + ' · ' + budget;
+    },
+    fields: [
+      {
+        key: 'group_attention_deferred',
+        label: '稍后一起看',
+        hint: '关闭后，每条普通消息到达时就判断是否接话。',
+        kind: 'bool',
+      },
+      {
+        key: 'group_turn_budget',
+        label: '普通接话上限',
+        hint: '每群单独计数，一轮可发多条。被点名时可超出上限，回复仍计入之后的轮数。',
+        kind: 'limit',
+      },
+    ],
   },
-  {
-    key: 'group_mention_requires_reply',
-    label: '群里被点名必须回',
-    hint: '被 @、叫到当前名字或收到对自己发言的引用时适用。只 @ 别人时仍由她判断。',
-    kind: 'bool',
-  },
-  {
-    key: 'group_attention_deferred',
-    label: '普通消息先看一段',
-    hint: '等几条消息一起看。关闭后即时判断，被点名仍单独处理。',
-    kind: 'bool',
-  },
-  {
-    key: 'group_turn_budget',
-    label: '普通接话上限',
-    hint: '每群单独计数，一轮可分多条发送。被点名时可超出上限，回了仍计入之后的轮数。',
-    kind: 'limit',
-  },
-];
+};
 
 const TABS: readonly PageTabSpec<DialogueTab>[] = [
   { key: 'replies', label: '回复规则', testid: 'dialogue-tab-replies' },
@@ -140,7 +148,7 @@ export function DialoguePage({ onBack }: DialoguePageProps) {
       </PageTabPanel>
       <PageTabPanel tab="groups" current={tab}>
         <PolicyForm embedded title="群聊" hint="" onPublished={() => refreshAccounts(n => n + 1)}
-          section="dialogue" fields={[{ title: '群聊回复', icon: <RelationshipsIcon />, fields: GROUP_FIELDS }]} onBack={onBack} />
+          section="dialogue" fields={[GROUP_POLICY]} onBack={onBack} />
         <GroupAccounts key={groupRevision} />
         <GroupCulturePanel />
       </PageTabPanel>

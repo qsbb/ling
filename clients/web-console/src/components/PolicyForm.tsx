@@ -9,7 +9,7 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react';
 import { api } from '../api';
 import { explainError, type ExplainedError } from '../errors';
-import { GroupLimitInput } from './GroupLimitInput';
+import { GroupLimitInput, validLimit } from './GroupLimitInput';
 import type { GroupLimit, SettingsConfig } from '../types';
 import { voiceIssueFromError } from '../voiceSettings';
 import { AlertIcon, ArrowLeftIcon, RefreshIcon } from './Icons';
@@ -36,6 +36,7 @@ export interface PolicyGroup {
   title: string;
   icon: ReactNode;
   fields: PolicyField[];
+  more?: { title: string; summary: (values: Values) => string; fields: PolicyField[] };
 }
 
 interface PolicyFormProps {
@@ -199,9 +200,14 @@ export function PolicyForm({
   onPublished,
 }: PolicyFormProps) {
   const grouped = items.some(item => 'fields' in item);
-  const fields = items.flatMap(item => 'fields' in item ? item.fields : [item]);
+  const fields = items.flatMap(item =>
+    'fields' in item ? [...item.fields, ...(item.more?.fields ?? [])] : [item]);
   const [initial, setInitial] = useState<Values | null>(null);
   const [values, setValues] = useState<Values | null>(null);
+  const invalidLimit = fields.some(field => {
+    const value = values?.[field.key];
+    return field.kind === 'limit' && value !== undefined && (typeof value === 'boolean' || !validLimit(value));
+  });
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<ExplainedError | null>(null);
@@ -239,7 +245,7 @@ export function PolicyForm({
     event.preventDefault();
     // `busy` = 外部占用（上传中）。**必须在这里挡**：按钮禁用只是外观，
     // 回车提交同样会走到这条路径。
-    if (!values || saving || busy || loading) return;
+    if (!values || saving || busy || loading || invalidLimit) return;
     // 面板的保存前拦截：缺 `voice_id` 这类"发出去也注定被拒"的不必绕一圈 422。
     const blocked = beforeSave?.() ?? null;
     if (blocked) {
@@ -317,15 +323,16 @@ export function PolicyForm({
   ).length : 0;
 
   const renderField = (field: PolicyField) => values && (field.kind === 'limit' ? (
-    <details key={field.key} className="memory-form__row" open={initial?.[field.key] !== 'unlimited'}>
-      <summary>更多设置 · {field.label}</summary>
-      <label htmlFor={field.key} className="memory-form__hint">{field.hint}</label>
+    <div key={field.key} className="policy-limit">
+      <label htmlFor={field.key} className="memory-form__label">{field.label}</label>
       <GroupLimitInput id={field.key} disabled={disabled}
         value={(values[field.key] ?? 'unlimited') as GroupLimit}
         onChange={limit => {
           if (limit !== 'inherit') setValues({ ...values, [field.key]: limit });
         }} />
-    </details>
+      <span className="memory-form__hint">{field.hint}</span>
+      {issues.get(field.key) && <span className="memory-form__error" role="alert">{issues.get(field.key)}</span>}
+    </div>
   ) :
     <label key={field.key} className="memory-form__row">
       <span className="memory-form__head">
@@ -417,6 +424,15 @@ export function PolicyForm({
             <section key={item.title} className="policy-group" aria-label={item.title}>
               <h2>{item.icon}{item.title}</h2>
               {item.fields.map(renderField)}
+              {item.more && (
+                <details className="policy-more">
+                  <summary>
+                    <span>{item.more.title}</span>
+                    <span>{item.more.summary(values)}</span>
+                  </summary>
+                  {item.more.fields.map(renderField)}
+                </details>
+              )}
             </section>
           ) : renderField(item))}
 
@@ -428,7 +444,7 @@ export function PolicyForm({
                 {changed ? changed + ' 项修改尚未发布' : message}
               </span>
             )}
-            <button type="submit" className="button button--primary" disabled={disabled}>
+            <button type="submit" className="button button--primary" disabled={disabled || invalidLimit}>
               {busy ? '上传中…' : saving ? '发布中…' : '保存并发布'}
             </button>
             <button type="button" className="button" onClick={() => { setMessage(null); void load(); }} disabled={disabled}>

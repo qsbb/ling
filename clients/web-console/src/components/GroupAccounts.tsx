@@ -4,10 +4,6 @@ import { api, ApiError, type ConversationPolicyScope, type InstanceDialoguePolic
 import type { GroupLimit } from '../types';
 import { GroupLimitInput, describeLimit, validLimit } from './GroupLimitInput';
 
-const switches = [
-  ['group_attention_deferred', '普通消息', '先看一段', '即时判断'],
-  ['group_mention_requires_reply', '群里被点名', '必须回应', '由模型决定'],
-] as const;
 const errorText = (e: unknown) => e instanceof ApiError ? e.message : '未能读取或保存账号设置，请重试。';
 
 function AccountForm({ scope, id }: { scope: ConversationPolicyScope; id: string }) {
@@ -24,7 +20,7 @@ function AccountForm({ scope, id }: { scope: ConversationPolicyScope; id: string
     return () => { live = false; };
   }, [scope, id]);
   if (!policy) return <p role="status">{error || '读取账号设置中…'}</p>;
-  type Key = typeof switches[number][0] | 'group_turn_budget';
+  type Key = 'group_attention_deferred' | 'group_turn_budget';
   const current = (key: Key) => {
     if (change.clear.includes(key)) return 'inherit';
     const field = policy.fields[key];
@@ -62,19 +58,20 @@ function AccountForm({ scope, id }: { scope: ConversationPolicyScope; id: string
   }
   const limit = current('group_turn_budget') as GroupLimit | 'inherit';
   return <div className="group-account-fields">
-    {switches.map(([key, title, yes, no]) => (
-      <label key={key}>{title}
-        <select value={String(current(key))} disabled={busy}
-          onChange={e => edit(key, e.target.value === 'inherit' ? 'inherit' : e.target.value === 'true')}>
-          <option value="inherit">跟随全局 · {policy.fields[key].global_value ? yes : no}</option>
-          <option value="true">{yes}</option><option value="false">{no}</option>
-        </select>
-      </label>
-    ))}
-    <label htmlFor="account-limit">普通接话上限</label>
-    <GroupLimitInput id="account-limit" disabled={busy} value={limit}
-      parent={'跟随全局 · ' + describeLimit(policy.fields.group_turn_budget.global_value)}
-      onChange={value => edit('group_turn_budget', value)} />
+    <label className="group-accounts__row">普通消息
+      <select value={String(current('group_attention_deferred'))} disabled={busy}
+        onChange={e => edit('group_attention_deferred', e.target.value === 'inherit' ? 'inherit' : e.target.value === 'true')}>
+        <option value="inherit">跟随全局 · {policy.fields.group_attention_deferred.global_value ? '稍后一起看' : '即时判断'}</option>
+        <option value="true">稍后一起看</option>
+        <option value="false">即时判断</option>
+      </select>
+    </label>
+    <div className="group-accounts__row">
+      <label htmlFor="account-limit">普通接话上限</label>
+      <GroupLimitInput id="account-limit" disabled={busy} value={limit}
+        parent={'跟随全局 · ' + describeLimit(policy.fields.group_turn_budget.global_value)}
+        onChange={value => edit('group_turn_budget', value)} />
+    </div>
     {preview && <p role="status">涉及 {preview.proposed.affected_active_windows} 个使用中的会话，
       {preview.proposed.affected_archived_windows} 个已归档。已有单独设置的字段继续按会话设置执行。</p>}
     {error && <p role="alert">{error}</p>}
@@ -109,7 +106,7 @@ export function GroupAccounts() {
   return <details className="panel group-accounts" open={open} onToggle={e => setOpen(e.currentTarget.open)}>
     <summary>按账号设置</summary>
     {issue && <p role="alert">{issue}</p>}
-    <label>接收账号 <select value={selected} onChange={e => setSelected(e.target.value)}>
+    <label className="group-accounts__row">接收账号 <select value={selected} onChange={e => setSelected(e.target.value)}>
       <option value="">选择账号</option>
       {accounts.map(a => <option value={a.key} key={a.key}>{a.name} · {a.scope} / {a.id}</option>)}
     </select></label>

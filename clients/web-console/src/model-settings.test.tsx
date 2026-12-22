@@ -212,7 +212,6 @@ const CONFIG: SettingsConfig = {
     quiet_start_minute: 0,
     quiet_end_minute: 0,
     private_may_stay_silent: true,
-    group_mention_requires_reply: true,
     rest_may_skip: true,
     group_reply_delivery_enabled: false,
   },

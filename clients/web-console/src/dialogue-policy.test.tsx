@@ -60,16 +60,22 @@ describe('dialogue policy & tool status', () => {
     expect(configCalls).toBe(1);
   });
 
-  it('distinguishes direct processing, mandatory group replies and the rolling turn limit', async () => {
+  it('keeps group delivery separate from timing and limits without forcing replies', async () => {
     vi.stubGlobal('fetch', vi.fn(async () => json({
       dialogue: { direct_inbound_debug: false, group_mention_requires_reply: false, group_turn_budget: 3 },
     })));
     render(<DialoguePage onBack={() => {}} />);
     await screen.findByText(/私聊直接回复，群聊立即判断是否开口/);
     fireEvent.click(screen.getByTestId('dialogue-tab-groups'));
-    await screen.findByText('群里被点名必须回');
+    await screen.findByText('允许发送群聊回复');
+    const summary = screen.getByText('普通消息处理');
+    const details = summary.closest('details')!;
+    expect(details.open).toBe(false);
+    fireEvent.click(summary);
+    expect(details.open).toBe(true);
+    expect(screen.queryByText(/群里被点名|必须回应/)).toBeNull();
+    expect(screen.getByText('稍后一起看')).toBeTruthy();
     expect(screen.getByText(/沿用旧版五分钟上限/)).toBeTruthy();
-    expect(screen.getByText(/只 @ 别人时仍由她判断/)).toBeTruthy();
     expect(screen.getByText(/每群单独计数/)).toBeTruthy();
   });
 
@@ -127,6 +133,7 @@ it('keeps the account limit independent from the global value and binds the prev
   await screen.findByText(/一号 · onebot/);
   fireEvent.change(screen.getByLabelText(/接收账号/), { target: { value: 'onebot/alpha' } });
   await screen.findByText('跟随全局 · 5 分钟内 6 轮');
+  expect(screen.queryByText(/群里被点名|必须回应/)).toBeNull();
   fireEvent.change(screen.getByLabelText('普通接话上限'), { target: { value: 'unlimited' } });
   fireEvent.click(screen.getByText('预览账号变更'));
   fireEvent.click(await screen.findByText('确认保存账号设置'));

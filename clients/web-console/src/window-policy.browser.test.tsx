@@ -53,7 +53,7 @@ const initialFields: TestFields = {
   },
   rest_may_skip: {
     global_value: true, instance_override: null, has_instance_override: false,
-    session_override: null, has_session_override: false, effective: true, source: 'global',
+    session_override: false, has_session_override: true, effective: false, source: 'session',
   },
 };
 
@@ -308,37 +308,37 @@ describe('Web 会话对话设置', () => {
   for (const width of [375, 1440]) {
     it(`逐字段显示来源并预览保存 set 与 clear，宽度 ${width}`, async (ctx) => {
       if (error) { console.warn(error); ctx.skip(); return; }
-      const { page, requests } = await openChat('owner', width, 'known', 'onebot');
+      const { page, requests } = await openChat('owner', width, 'known', 'onebot', '100200300');
       await page.getByRole('button', { name: '会话设置' }).click();
       const panel = page.getByRole('region', { name: '会话设置' });
       await panel.getByText('全局人格 · 全局').waitFor();
-      await panel.getByText('不允许选择沉默 · 本会话').waitFor();
+      expect(await panel.getByText(/群里被点名|必须回应|私聊可沉默/).count()).toBe(0);
       await panel.getByText('即时判断 · 账号 test-instance').waitFor();
       expect(await panel.getByLabel('群聊判断').locator('option').first().textContent()).toContain('跟随账号 test-instance');
-      await panel.getByLabel('私聊可沉默').selectOption('inherit');
+      await panel.getByLabel('休息时').selectOption('inherit');
       await panel.getByLabel('人格').selectOption('persona:none');
       await panel.getByLabel('群聊判断').selectOption('value:false');
       await panel.getByLabel('普通接话上限').selectOption('custom');
       await panel.getByRole('spinbutton', { name: '分钟内' }).fill('17');
       await panel.getByRole('spinbutton', { name: '轮' }).fill('8');
       await panel.getByRole('button', { name: '预览更改' }).click();
-      await panel.getByText('不允许选择沉默 · 本会话 → 允许沉默 · 全局').waitFor();
+      await panel.getByText('仍会判断 · 本会话 → 允许跳过 · 全局').waitFor();
       await panel.getByText('即时判断 · 平台实例 → 即时判断 · 本会话').waitFor();
       expect(requests[0]).toEqual({
         method: 'preview',
         body: {
           set: { persona_id: null, group_attention_deferred: false, group_turn_budget: { minutes: 17, turns: 8 } },
-          clear: ['private_may_stay_silent'],
+          clear: ['rest_may_skip'],
         },
       });
       await panel.getByRole('button', { name: '确认保存' }).click();
-      await panel.getByText('允许沉默 · 全局').waitFor();
+      await panel.getByText('允许跳过 · 全局').waitFor();
       await panel.getByText('不注入人格 · 本会话').waitFor();
       expect(requests[1]).toEqual({
         method: 'save',
         body: {
           set: { persona_id: null, group_attention_deferred: false, group_turn_budget: { minutes: 17, turns: 8 } },
-          clear: ['private_may_stay_silent'],
+          clear: ['rest_may_skip'],
           preview_token: 'token-1',
         },
       });
@@ -346,9 +346,26 @@ describe('Web 会话对话设置', () => {
     }, 20000);
   }
 
-  it('编辑预览内容后会重新获取预览令牌', async (ctx) => {
+  it('私聊可单独恢复沉默设置，不呈现群聊处理选项', async ctx => {
     if (error) { console.warn(error); ctx.skip(); return; }
     const { page, requests } = await openChat('owner', 375, 'known', 'onebot');
+    await page.getByRole('button', { name: '会话设置' }).click();
+    const panel = page.getByRole('region', { name: '会话设置' });
+    await panel.getByText('不允许选择沉默 · 本会话').waitFor();
+    expect(await panel.getByText(/群里被点名|群聊判断|普通接话上限/).count()).toBe(0);
+    await panel.getByLabel('私聊可沉默').selectOption('inherit');
+    await panel.getByRole('button', { name: '预览更改' }).click();
+    await panel.getByText('不允许选择沉默 · 本会话 → 允许沉默 · 全局').waitFor();
+    await panel.getByRole('button', { name: '确认保存' }).click();
+    await panel.getByText('允许沉默 · 全局').waitFor();
+    expect(requests[1]).toEqual({
+      method: 'save', body: { set: {}, clear: ['private_may_stay_silent'], preview_token: 'token-1' },
+    });
+  }, 20000);
+
+  it('编辑预览内容后会重新获取预览令牌', async (ctx) => {
+    if (error) { console.warn(error); ctx.skip(); return; }
+    const { page, requests } = await openChat('owner', 375, 'known', 'onebot', '100200300');
     await page.getByRole('button', { name: '会话设置' }).click();
     const panel = page.getByRole('region', { name: '会话设置' });
     await panel.getByLabel('普通接话上限').selectOption('custom');
@@ -367,11 +384,11 @@ describe('Web 会话对话设置', () => {
 
   it('历史平台窗口来源未知时不套用实例覆盖', async (ctx) => {
     if (error) { console.warn(error); ctx.skip(); return; }
-    const { page } = await openChat('owner', 375, 'unknown', 'onebot');
+    const { page } = await openChat('owner', 375, 'unknown', 'onebot', '100200300');
     await page.getByRole('button', { name: '会话设置' }).click();
     const panel = page.getByRole('region', { name: '会话设置' });
     await panel.getByText('平台实例来源未知', { exact: false }).waitFor();
-    await panel.getByText('先看一段 · 全局', { exact: true }).waitFor();
+    await panel.getByText('稍后一起看 · 全局', { exact: true }).waitFor();
     expect(await panel.getByText('即时判断 · 平台实例', { exact: true }).count()).toBe(0);
   }, 20000);
 

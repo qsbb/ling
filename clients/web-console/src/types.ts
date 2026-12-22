@@ -928,7 +928,6 @@ export interface DialoguePolicy {
   quiet_start_minute: number;
   quiet_end_minute: number;
   private_may_stay_silent: number | boolean;
-  group_mention_requires_reply: number | boolean;
   rest_may_skip: number | boolean;
   /** QQ 等异步渠道私聊的连发合并（后端默认开）。 */
   inbound_merge_enabled?: boolean;
