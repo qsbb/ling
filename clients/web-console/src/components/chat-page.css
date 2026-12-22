@@ -11,8 +11,7 @@
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 10px 14px;
-  flex-wrap: wrap;
+  gap: 12px;
   padding: 10px clamp(14px, 3vw, 32px);
   border-bottom: 1px solid var(--line);
   background: var(--paper);
@@ -20,11 +19,12 @@
 }
 
 .chat-titlebar__identity {
+  container-type: inline-size;
   display: flex;
   align-items: center;
   gap: 10px;
   min-width: 0;
-  flex: 1 1 220px;
+  flex: 1;
 }
 
 .chat-titlebar__avatar {
@@ -142,18 +142,34 @@
 .chat-titlebar__actions {
   display: flex;
   align-items: center;
-  flex-wrap: wrap;
-  gap: 6px;
-  flex: 0 1 auto;
-  max-width: 100%;
-  min-width: 0;
+  flex: none;
+  gap: 3px;
 }
 
-.chat-titlebar__action--active,
-.chat-pov-btn--active {
+.chat-titlebar__action {
+  display: inline-grid;
+  place-items: center;
+  width: 36px;
+  height: 36px;
+  padding: 0;
+  border: 0;
+  border-radius: 9px;
+  color: var(--ink);
+  background: transparent;
+}
+
+.chat-titlebar__action:enabled:hover {
+  background: color-mix(in srgb, var(--ink) 7%, transparent);
+}
+
+.chat-titlebar__actions .chat-titlebar__action[aria-expanded='true'] {
+  background: var(--accent-soft);
   color: var(--accent);
-  border-color: color-mix(in srgb, var(--accent) 44%, transparent);
-  background: color-mix(in srgb, var(--accent) 12%, transparent);
+}
+
+.chat-titlebar__action:disabled {
+  opacity: .4;
+  cursor: default;
 }
 
 .chat-main__body {
@@ -621,12 +637,13 @@
     font-size: 15.5px;
   }
 
-  .chat-titlebar__actions .ghost-button {
-    min-height: 44px;
-    min-width: 44px;
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
+  .chat-titlebar__actions {
+    gap: 0;
+  }
+
+  .chat-titlebar__action {
+    width: 44px;
+    height: 44px;
   }
 
   .message__pin,
@@ -653,8 +670,24 @@
 }
 
 @media (max-width: 560px) {
-  .chat-titlebar__actions {
-    flex: 1 1 100%;
+  .chat-titlebar {
+    padding-inline: 10px 6px;
+    gap: 4px;
+  }
+
+  .chat-titlebar__identity {
+    gap: 6px;
+  }
+
+  .chat-titlebar__sub {
+    flex-wrap: nowrap;
+  }
+
+  .chat-titlebar__stat {
+    flex: 0 1 auto;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
   }
 
   .composer__panel {
@@ -665,6 +698,28 @@
     width: 30px;
     height: 30px;
     font-size: 12.5px;
+  }
+}
+
+/* 按会话名称实际可用空间收拢次要信息，优先显示生成进度和归档状态。 */
+@container (max-width: 124px) {
+  .chat-titlebar__avatar {
+    display: none;
+  }
+}
+
+@container (max-width: 170px) {
+  .chat-titlebar__sub:has(.chat-titlebar__stat--busy, .chat-titlebar__stat--archived)
+    .chat-titlebar__stat:not(.chat-titlebar__stat--busy, .chat-titlebar__stat--archived),
+  .chat-titlebar__stat:is(.chat-titlebar__stat--busy, .chat-titlebar__stat--archived)::before {
+    display: none;
+  }
+}
+
+@container (max-width: 110px) {
+  .chat-titlebar__stat:first-child:not(:only-child),
+  .chat-titlebar__stat:nth-child(2)::before {
+    display: none;
   }
 }
 

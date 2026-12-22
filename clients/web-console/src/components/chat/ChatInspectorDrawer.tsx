@@ -12,17 +12,24 @@ import type {
 } from '../../types';
 import type { UiMessage } from '../../useChat';
 import type { DialogueVariant } from '../MessageList';
+import { CloseIcon } from '../Icons';
 import { PromptDrawer } from '../PromptDrawer';
 import { unavailableLabel, type SessionHeading } from '../SessionSidebar';
 import { WindowPolicy } from '../WindowPolicy';
 import { InChatSearchPanel } from './InChatSearchPanel';
 import './chat-inspector.css';
 
-export type InspectorTab = 'overview' | 'pov' | 'settings' | 'search' | 'prompt';
+export const inspectorTitles = {
+  overview: '会话信息',
+  pov: '她的视角',
+  settings: '会话设置',
+  search: '搜索消息',
+};
+export type InspectorTab = keyof typeof inspectorTitles | 'prompt';
 
 export interface ChatInspectorDrawerProps {
   tab: InspectorTab | null;
-  onTabChange: (tab: InspectorTab | null) => void;
+  overviewActions?: React.ReactNode;
   onClose: () => void;
   session: SessionRecord | null;
   heading: SessionHeading | null;
@@ -64,7 +71,7 @@ function channelLabel(session: SessionRecord | null, heading: SessionHeading | n
 
 export function ChatInspectorDrawer({
   tab,
-  onTabChange,
+  overviewActions,
   onClose,
   session,
   heading,
@@ -127,7 +134,8 @@ export function ChatInspectorDrawer({
   useEffect(() => {
     if (tab === null || tab === 'prompt') return;
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') {
+      // 取阅作品等原生对话框应先处理自己的 Escape。
+      if (event.key === 'Escape' && !document.querySelector('dialog[open]')) {
         event.stopPropagation();
         onClose();
       }
@@ -207,68 +215,24 @@ export function ChatInspectorDrawer({
       <aside
         className="chat-inspector__panel"
         role="complementary"
-        aria-label="会话检查器"
+        id="chat-inspector-panel"
+        aria-labelledby="chat-inspector-title"
         data-testid="chat-inspector-panel"
       >
         <header className="chat-inspector__head">
-          <div className="chat-inspector__tabs" role="tablist" aria-label="会话工具切换">
-            <button
-              type="button"
-              role="tab"
-              aria-selected={effectiveTab === 'overview'}
-              className={`chat-inspector__tab${effectiveTab === 'overview' ? ' is-active' : ''}`}
-              data-testid="inspector-tab-overview"
-              onClick={() => onTabChange('overview')}
-            >
-              概览
-            </button>
-            {promptEnabled ? (
-              <button
-                type="button"
-                role="tab"
-                aria-selected={effectiveTab === 'pov'}
-                className={`chat-inspector__tab${effectiveTab === 'pov' ? ' is-active' : ''}`}
-                data-testid="inspector-tab-pov"
-                onClick={() => onTabChange('pov')}
-              >
-                她的视角
-              </button>
-            ) : null}
-            {canEditPolicy ? (
-              <button
-                type="button"
-                role="tab"
-                aria-selected={effectiveTab === 'settings'}
-                className={`chat-inspector__tab${effectiveTab === 'settings' ? ' is-active' : ''}`}
-                data-testid="inspector-tab-settings"
-                onClick={() => onTabChange('settings')}
-              >
-                设置
-              </button>
-            ) : null}
-            <button
-              type="button"
-              role="tab"
-              aria-selected={effectiveTab === 'search'}
-              className={`chat-inspector__tab${effectiveTab === 'search' ? ' is-active' : ''}`}
-              data-testid="inspector-tab-search"
-              onClick={() => onTabChange('search')}
-            >
-              搜索
-            </button>
-          </div>
+          <h2 id="chat-inspector-title">{inspectorTitles[effectiveTab]}</h2>
           <button
             type="button"
             className="chat-inspector__close"
-            aria-label="收起面板"
+            aria-label="关闭面板"
             data-testid="chat-inspector-close"
             onClick={onClose}
           >
-            ×
+            <CloseIcon />
           </button>
         </header>
 
-        <div className="chat-inspector__body">
+        <div key={effectiveTab} className="chat-inspector__body">
           {effectiveTab === 'overview' ? (
             <div className="chat-inspector__stack">
               <section className="chat-inspector__card" aria-label="会话信息">
@@ -329,6 +293,7 @@ export function ChatInspectorDrawer({
                     </dd>
                   </div>
                 </dl>
+                <div className="chat-inspector__actions">{overviewActions}</div>
               </section>
 
               <section className="chat-inspector__card" aria-label="阅读外观">
@@ -591,7 +556,6 @@ export function ChatInspectorDrawer({
                 allowWorldbook={allowWorldbook}
                 accessTarget={accessTarget}
                 onGroupReplyLimitSaved={onGroupReplyLimitSaved}
-                onClose={onClose}
               />
             </div>
           ) : null}

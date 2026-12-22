@@ -480,9 +480,8 @@ function GroupReplyLimit({ sessionId, initial, onSaved }: {
   );
 }
 
-export function WindowPolicy({ sessionId, onClose, accessTarget, groupReplyLimit, onGroupReplyLimitSaved, onebotDeferred = false, allowWorldbook = false }: {
+export function WindowPolicy({ sessionId, accessTarget, groupReplyLimit, onGroupReplyLimitSaved, onebotDeferred = false, allowWorldbook = false }: {
   sessionId: string;
-  onClose: () => void;
   accessTarget?: AccessTarget;
   groupReplyLimit?: number | null;
   onGroupReplyLimitSaved?: () => void;
@@ -566,13 +565,7 @@ export function WindowPolicy({ sessionId, onClose, accessTarget, groupReplyLimit
 
   return (
     <section className="window-policy" aria-label="会话设置">
-      <div className="window-policy__heading">
-        <strong>
-          会话设置
-          {policy && originStatus(policy) === 'unknown' ? <span> · 平台实例来源未知</span> : null}
-        </strong>
-        <button type="button" className="ghost-button" onClick={onClose}>关闭</button>
-      </div>
+      {policy && originStatus(policy) === 'unknown' && <strong>平台实例来源未知</strong>}
       {accessTarget ? <WindowAllowlist key={`${accessTarget.kind}:${accessTarget.id}`} target={accessTarget} /> : null}
       {groupReplyLimit !== undefined && policy?.origin_status === 'known' &&
         <GroupAdvice key={sessionId + ':' + policy.instance_id} sessionId={sessionId} />}

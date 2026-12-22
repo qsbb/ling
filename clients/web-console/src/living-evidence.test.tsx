@@ -57,7 +57,7 @@ it('聊天视角保留草稿和状态的来源，不将缺失的心情补作平�
     current_obsessions: [], soft_catchphrases: [],
   });
   render(<ChatInspectorDrawer
-    tab="pov" onTabChange={vi.fn()} onClose={vi.fn()} session={null} heading={null} variant="web"
+    tab="pov" onClose={vi.fn()} session={null} heading={null} variant="web"
     user={{ id: 'user', username: 'sample', role: 'owner', subject_id: 'member', display_name: '甲' }}
     messages={[]} latestActorMessage={null} hasMoreHistory={false} loadingOlder={false}
     onLoadOlder={vi.fn()} onJumpToMessage={vi.fn()} canEditPolicy={false} onebotDeferred={false}

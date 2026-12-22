@@ -8,12 +8,6 @@
   background: var(--paper-raised);
 }
 
-.window-policy__heading {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-}
-
 .window-policy__access {
   display: grid;
   gap: 0.3rem;

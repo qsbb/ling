@@ -393,10 +393,62 @@ describe('Web 会话对话设置', () => {
     }, 20000);
   }
 
+  for (const [width, channel] of [[320, 'web'], [375, 'onebot'], [1440, 'onebot']] as const) {
+    it(`会话工具单排显示，信息与设置共用一个侧栏，${channel} ${width}px`, async ctx => {
+      if (error) { console.warn(error); ctx.skip(); return; }
+      const { page } = await openChat('owner', width, 'known', channel);
+      const bar = page.locator('.chat-titlebar__actions');
+      const labels = ['搜索消息', '她的视角', '会话设置', '会话信息'];
+      if (channel === 'web') labels.unshift('语音通话');
+      const buttons = bar.getByRole('button');
+      await bar.getByRole('button', { name: '会话设置' }).waitFor();
+      expect(await buttons.evaluateAll(nodes => nodes.map(n => n.getAttribute('aria-label')))).toEqual(labels);
+      expect(await buttons.evaluateAll(nodes => {
+        const rects = nodes.map(n => n.getBoundingClientRect());
+        return nodes.every((n, i) => {
+          const r = rects[i]!;
+          return n.querySelector('svg') && !n.textContent?.trim() && r.top === rects[0]!.top &&
+            r.left >= 0 && r.right <= innerWidth && n.contains(document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2));
+        });
+      })).toBe(true);
+      const panel = page.getByTestId('chat-inspector-panel');
+      await bar.getByRole('button', { name: '搜索消息' }).click();
+      await page.getByTestId('in-chat-search-input').waitFor();
+      await bar.getByRole('button', { name: '她的视角' }).click();
+      await page.getByTestId('chat-pov-panel').waitFor();
+      const settings = bar.getByRole('button', { name: '会话设置' });
+      await settings.click();
+      await panel.getByRole('region', { name: '会话设置' }).waitFor();
+      expect(await panel.getByRole('tab').count()).toBe(0);
+      expect(await panel.getByRole('button', { name: /关闭|收起面板/ }).count()).toBe(1);
+      await page.keyboard.press('Escape');
+      expect(await settings.evaluate(n => n === document.activeElement)).toBe(true);
+      const info = bar.getByRole('button', { name: '会话信息' });
+      await info.click();
+      await panel.getByTestId('session-details').waitFor();
+      expect(await panel.getByRole('button', { name: '取阅作品' }).count()).toBe(channel === 'web' ? 1 : 0);
+      if (channel === 'web') {
+        await panel.getByRole('button', { name: '取阅作品' }).click();
+        const dialog = page.getByRole('dialog', { name: '本会话的定稿' });
+        await dialog.waitFor();
+        await page.keyboard.press('Escape');
+        await dialog.waitFor({ state: 'detached' });
+        expect(await panel.isVisible()).toBe(true);
+      }
+      await panel.getByRole('button', { name: '改名' }).click();
+      await page.getByRole('textbox', { name: '会话名称' }).waitFor();
+      expect(await panel.count()).toBe(0);
+    }, 20000);
+  }
+
   it('成员看不到修改入口', async (ctx) => {
     if (error) { console.warn(error); ctx.skip(); return; }
     const { page } = await openChat('member', 1440);
-    expect(await page.getByRole('button', { name: '会话设置' }).count()).toBe(0);
+    const bar = page.locator('.chat-titlebar__actions');
+    await bar.getByRole('button', { name: '会话信息' }).click();
+    await page.getByTestId('session-details').waitFor();
+    expect(await bar.getByRole('button', { name: '语音通话' }).count()).toBe(1);
+    expect(await page.getByRole('button', { name: /会话设置|她的视角/ }).count()).toBe(0);
   }, 20000);
 });
 

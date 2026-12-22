@@ -38,64 +38,43 @@
   background: var(--paper-sunken);
 }
 
-.chat-inspector__tabs {
-  display: flex;
-  align-items: center;
-  gap: 3px;
-  min-width: 0;
-  overflow-x: auto;
-  scrollbar-width: none;
+.chat-inspector__head h2 {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 600;
 }
 
-.chat-inspector__tabs::-webkit-scrollbar {
+.chat-inspector__actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.chat-inspector__actions:empty {
   display: none;
 }
 
-.chat-inspector__tab {
-  flex: none;
-  padding: 5px 9px;
-  border: 1px solid transparent;
-  border-radius: 8px;
-  background: transparent;
-  color: var(--ink-soft);
-  font-size: 12.5px;
-  font-weight: 500;
-  line-height: 1.35;
-  white-space: nowrap;
-  transition: background 0.14s ease, color 0.14s ease, border-color 0.14s ease;
-}
-
-.chat-inspector__tab:hover {
-  background: var(--paper-hover);
-  color: var(--ink);
-}
-
-.chat-inspector__tab.is-active {
-  background: var(--paper-raised);
-  border-color: var(--line);
-  color: var(--ink);
+.chat-inspector__actions summary {
+  cursor: pointer;
+  font-size: 13px;
 }
 
 .chat-inspector__close {
-  flex: none;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
+  display: grid;
+  place-items: center;
   width: 30px;
   height: 30px;
   padding: 0;
-  border: 1px solid var(--line);
+  border: 0;
   border-radius: 8px;
-  background: var(--paper-raised);
+  background: transparent;
   color: var(--ink-soft);
-  font-size: 18px;
-  line-height: 1;
 }
 
 .chat-inspector__close:hover {
-  color: var(--ink);
-  border-color: var(--line-strong);
   background: var(--paper-hover);
+  color: var(--ink);
 }
 
 .chat-inspector__body {
@@ -382,10 +361,6 @@
   background: transparent;
 }
 
-.chat-inspector__settings .window-policy__heading {
-  margin-bottom: 8px;
-}
-
 /* 中/窄屏（<1180px）：滑出浮层 + 半透明遮罩 */
 
 @media (max-width: 1179px) {
@@ -433,7 +408,8 @@
     border-left: 0;
   }
 
-  .chat-inspector__tab,
+  .chat-inspector__actions > button,
+  .chat-inspector__actions summary,
   .chat-inspector__close,
   .chat-inspector__seg-btn {
     min-height: 44px;

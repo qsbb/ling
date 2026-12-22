@@ -20,6 +20,42 @@ function base(size: number, className?: string) {
   };
 }
 
+export function SearchIcon({ size = 20, className }: IconProps) {
+  return (
+    <svg {...base(size, className)}>
+      <circle cx="10.5" cy="10.5" r="7.25" />
+      <path d="m16 16 5 5" />
+    </svg>
+  );
+}
+
+export function EyeIcon({ size = 20, className }: IconProps) {
+  return (
+    <svg {...base(size, className)}>
+      <path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12Z" />
+      <circle cx="12" cy="12" r="3" />
+    </svg>
+  );
+}
+
+export function PhoneIcon({ size = 20, className }: IconProps) {
+  return (
+    <svg {...base(size, className)}>
+      <path d="M5 3h2a1.5 1.5 0 0 1 1.4 1l1 3a1.5 1.5 0 0 1-.4 1.6L7.6 10a15 15 0 0 0 6.4 6.4L15.4 15a1.5 1.5 0 0 1 1.6-.4l3 1a1.5 1.5 0 0 1 1 1.4v2a2 2 0 0 1-2.2 2A18 18 0 0 1 3 5.2 2 2 0 0 1 5 3Z" />
+    </svg>
+  );
+}
+
+export function MoreIcon({ size = 20, className }: IconProps) {
+  return (
+    <svg {...base(size, className)} fill="currentColor" stroke="none">
+      <circle cx="4" cy="12" r="1.65" />
+      <circle cx="12" cy="12" r="1.65" />
+      <circle cx="20" cy="12" r="1.65" />
+    </svg>
+  );
+}
+
 export function MenuIcon({ size = 20, className }: IconProps) {
   return (
     <svg {...base(size, className)}>

@@ -9,7 +9,7 @@ import type { SendTurnOptions, UserInfo } from '../types';
 import { useChat, type UiMessage } from '../useChat';
 import { SavedResults } from './SavedResults';
 import { Composer } from './Composer';
-import { AlertIcon, PencilIcon } from './Icons';
+import { AlertIcon, EyeIcon, MoreIcon, PencilIcon, PhoneIcon, SearchIcon, SettingsIcon } from './Icons';
 import { avatarInitial, avatarTone, MessageList, speakerLabel } from './MessageList';
 import { PlatformAvatar } from './PlatformAvatar';
 import { canOpenPromptSnapshot, promptEntryAction } from './PromptDrawer';
@@ -20,7 +20,7 @@ import {
   supportsOneBotDeferred,
 } from './SessionSidebar';
 import { VoiceCallOverlay } from './VoiceCallOverlay';
-import { ChatInspectorDrawer, type InspectorTab } from './chat/ChatInspectorDrawer';
+import { ChatInspectorDrawer, inspectorTitles, type InspectorTab } from './chat/ChatInspectorDrawer';
 import { ShareMessageDialog } from './chat/ShareMessageDialog';
 import { ImageLightbox, type LightboxImage } from './chat/ImageLightbox';
 import { parseQuotedMessageText, type QuoteReference } from './chat/QuoteBlock';
@@ -151,7 +151,7 @@ export function ChatPage({
    */
   const scrollAnchor = useRef<{ height: number; top: number; count: number } | null>(null);
   const titleInputRef = useRef<HTMLInputElement | null>(null);
-  const settingsButtonRef = useRef<HTMLButtonElement | null>(null);
+  const inspectorOpenerRef = useRef<HTMLButtonElement | null>(null);
 
   /**
    * 「她这次看到了什么」抽屉上下文：
@@ -377,7 +377,6 @@ export function ChatPage({
 
   const closeInspector = useCallback(() => {
     const wasPrompt = inspectorTab === 'prompt';
-    const wasSettings = inspectorTab === 'settings';
     const opener = promptOpenerRef.current;
     const scrolledTo = promptScrollRef.current;
     promptOpenerRef.current = null;
@@ -396,38 +395,39 @@ export function ChatPage({
         if (list && scrolledTo !== null) list.scrollTop = scrolledTo;
         if (opener?.isConnected) opener.focus();
       }, 0);
-    } else if (wasSettings) {
-      settingsButtonRef.current?.focus();
+    } else {
+      inspectorOpenerRef.current?.focus({ preventScroll: true });
     }
   }, [inspectorTab]);
 
-  const handleInspectorTabChange = useCallback(
-    (nextTab: InspectorTab | null) => {
-      if (nextTab === null) {
-        closeInspector();
-        return;
-      }
-      if (nextTab !== 'prompt') {
-        setPromptOpenKey(null);
-        setPromptMessageId(null);
-        promptOpenerRef.current = null;
-        promptScrollRef.current = null;
-      }
-      setVoiceCallOpen(false);
-      setInspectorTab(nextTab);
-    },
-    [closeInspector],
-  );
+  const toggleInspectorTab = (target: Exclude<InspectorTab, 'prompt'>, opener: HTMLButtonElement) => {
+    if (inspectorTab === target) {
+      closeInspector();
+      return;
+    }
+    inspectorOpenerRef.current = opener;
+    setPromptOpenKey(null);
+    setPromptMessageId(null);
+    promptOpenerRef.current = null;
+    promptScrollRef.current = null;
+    setVoiceCallOpen(false);
+    setInspectorTab(target);
+  };
 
-  const toggleInspectorTab = useCallback(
-    (target: Exclude<InspectorTab, 'prompt'>) => {
-      if (inspectorTab === target) {
-        closeInspector();
-      } else {
-        handleInspectorTabChange(target);
-      }
-    },
-    [inspectorTab, closeInspector, handleInspectorTabChange],
+  const inspectorButton = (target: Exclude<InspectorTab, 'prompt'>, testId: string, icon: React.ReactElement) => (
+    <button
+      type="button"
+      className="chat-titlebar__action"
+      data-testid={testId}
+      aria-label={inspectorTitles[target]}
+      title={target === 'overview' ? '更多 · 会话信息' : inspectorTitles[target]}
+      aria-expanded={inspectorTab === target}
+      aria-controls={inspectorTab === target ? 'chat-inspector-panel' : undefined}
+      disabled={target === 'pov' && (chat.bootstrapping || Boolean(mode && sessionId && chat.currentId !== sessionId))}
+      onClick={event => toggleInspectorTab(target, event.currentTarget)}
+    >
+      {icon}
+    </button>
   );
 
   const togglePrompt = useCallback(
@@ -689,91 +689,29 @@ export function ChatPage({
             </div>
           )}
 
-          <div className="chat-titlebar__actions">
-            {!platform && session && !session.archived && !session.receive_only && (
-              <SavedResults key={session.session_id} session={session.session_id} />
-            )}
-            {!platform && session && !session.archived && !session.receive_only ? (
-              <button
-                type="button"
-                className="ghost-button"
-                data-testid="voice-call-toggle"
-                onClick={() => {
-                  if (inspectorTab !== null) closeInspector();
-                  setVoiceCallOpen(true);
-                }}
-              >
-                语音通话
-              </button>
-            ) : null}
-            {session?.current_session_id ? (
-              <button type="button" className="ghost-button"
-                onClick={() => chat.selectSession(session.current_session_id!)}>
-                返回当前会话
-              </button>
-            ) : session?.historical_session_ids?.length ? (
-              <details className="chat-titlebar__history">
-                <summary>旧记录</summary>
-                {session.historical_session_ids.map((id, index) => (
-                  <button key={id} type="button" className="ghost-button" onClick={() => chat.selectSession(id)}>
-                    记录 {index + 1}
-                  </button>
-                ))}
-              </details>
-            ) : null}
-            {session ? (
-              <button
-                type="button"
-                className={`ghost-button${inspectorTab === 'search' ? ' chat-titlebar__action--active' : ''}`}
-                data-testid="chat-search-toggle"
-                aria-expanded={inspectorTab === 'search'}
-                onClick={() => toggleInspectorTab('search')}
-              >
-                搜索消息
-              </button>
-            ) : null}
-            {promptEnabled ? (
-              <button
-                type="button"
-                className={`ghost-button${inspectorTab === 'pov' ? ' chat-pov-btn--active chat-titlebar__action--active' : ''}`}
-                data-testid="chat-pov-toggle"
-                disabled={chat.bootstrapping || Boolean(mode && sessionId && chat.currentId !== sessionId)}
-                aria-expanded={inspectorTab === 'pov'}
-                onClick={() => toggleInspectorTab('pov')}
-              >
-                她的视角
-              </button>
-            ) : null}
-            {canEditPolicy ? (
-              <button
-                ref={settingsButtonRef}
-                type="button"
-                className={`ghost-button${inspectorTab === 'settings' ? ' chat-titlebar__action--active' : ''}`}
-                aria-expanded={inspectorTab === 'settings'}
-                aria-controls="active-window-policy"
-                data-testid="session-settings-toggle"
-                onClick={() => toggleInspectorTab('settings')}
-              >
-                会话设置
-              </button>
-            ) : null}
-            {heading ? (
-              <button
-                type="button"
-                className={`ghost-button${inspectorTab === 'overview' ? ' chat-titlebar__action--active' : ''}`}
-                data-testid="chat-overview-toggle"
-                aria-expanded={inspectorTab === 'overview'}
-                onClick={() => toggleInspectorTab('overview')}
-              >
-                会话信息
-              </button>
-            ) : null}
-            {!editingTitle && session && renamable ? (
-              <button type="button" className="ghost-button" onClick={startTitleEdit}>
-                <PencilIcon /> 改名
-              </button>
-            ) : null}
-          </div>
+          {!editingTitle && (
+            <div className="chat-titlebar__actions" role="group" aria-label="会话工具">
+              {!platform && session && !session.archived && !session.receive_only && (
+                <button
+                  type="button"
+                  className="chat-titlebar__action"
+                  data-testid="voice-call-toggle"
+                  aria-label="语音通话"
+                  title="语音通话"
+                  onClick={() => {
+                    if (inspectorTab !== null) closeInspector();
+                    setVoiceCallOpen(true);
+                  }}
+                >
+                  <PhoneIcon />
+                </button>
+              )}
+              {session && inspectorButton('search', 'chat-search-toggle', <SearchIcon />)}
+              {promptEnabled && inspectorButton('pov', 'chat-pov-toggle', <EyeIcon />)}
+              {canEditPolicy && inspectorButton('settings', 'session-settings-toggle', <SettingsIcon size={19} />)}
+              {heading && inspectorButton('overview', 'chat-overview-toggle', <MoreIcon />)}
+            </div>
+          )}
         </header>
 
         <div
@@ -1043,7 +981,36 @@ export function ChatPage({
 
           <ChatInspectorDrawer
             tab={inspectorTab}
-            onTabChange={handleInspectorTabChange}
+            overviewActions={session && (
+              <>
+                {renamable && (
+                  <button type="button" className="ghost-button" onClick={() => {
+                    closeInspector();
+                    startTitleEdit();
+                  }}>
+                    <PencilIcon /> 改名
+                  </button>
+                )}
+                {!platform && !session.archived && !session.receive_only && (
+                  <SavedResults key={session.session_id} session={session.session_id} />
+                )}
+                {session.current_session_id ? (
+                  <button type="button" className="ghost-button"
+                    onClick={() => chat.selectSession(session.current_session_id!)}>
+                    返回当前会话
+                  </button>
+                ) : session.historical_session_ids?.length ? (
+                  <details>
+                    <summary>旧记录</summary>
+                    {session.historical_session_ids.map((id, index) => (
+                      <button key={id} type="button" className="ghost-button" onClick={() => chat.selectSession(id)}>
+                        记录 {index + 1}
+                      </button>
+                    ))}
+                  </details>
+                ) : null}
+              </>
+            )}
             onClose={closeInspector}
             session={session}
             heading={heading}
