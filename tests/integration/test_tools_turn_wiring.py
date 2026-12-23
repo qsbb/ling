@@ -39,6 +39,7 @@ from ling.domains.memory.service import MemoryService
 from ling.infra.db import get_session_factory, session_scope
 from ling.infra.models import KnowledgeItem, PromptSnapshot, ProviderTokenUsage
 from ling.kernel import turn as turn_module
+from ling.kernel.autonomy import CHOICE_PROMPT
 from ling.kernel.turn import MAX_TOOL_CALLS_PER_BATCH, MAX_TOOL_CALLS_PER_TURN
 from ling.models import anthropic, chat_responses, openai_compatible
 from ling.models.quota import TokenQuotaStore
@@ -75,6 +76,7 @@ def _model_response(delta: dict | list[dict], finish_reason: str) -> httpx.Respo
 class _ToolEndpoint:
     def __init__(self) -> None:
         self.requests: list[dict] = []
+        self.command_choices: list[tuple[int, dict]] | None = None
         self.arguments = {"tz": "Asia/Shanghai"}
         self.reply = ""
         self.tool_name = "clock_now"
@@ -85,6 +87,11 @@ class _ToolEndpoint:
 
     def handle(self, request: httpx.Request) -> httpx.Response:
         body = json.loads(request.content)
+        if self.command_choices is not None:
+            first = body["messages"][0]
+            if first["role"] == "system" and first["content"].startswith(CHOICE_PROMPT.strip()):
+                self.command_choices.append((len(self.requests), body))
+                return _model_response({"content": '{"respond":true}'}, "stop")
         self.requests.append(body)
         if len(self.requests) == self.fail_request:
             return httpx.Response(503, text="fixture unavailable")
@@ -154,6 +161,24 @@ def endpoint(logged_in: TestEnv, monkeypatch: pytest.MonkeyPatch) -> _ToolEndpoi
     logged_in.app.state.router = router
     monkeypatch.setattr(worker, "_MEMORY_ROUTER", router)
     return model
+
+
+@pytest.fixture
+def accept_command(endpoint: _ToolEndpoint):
+    """Only command tests split the decision from the scripted tool rounds."""
+    endpoint.command_choices = []
+    expected = []
+
+    def expect(text: str) -> None:
+        if text.startswith("/"):
+            expected.append((len(endpoint.requests), text))
+
+    yield expect
+    assert len(endpoint.command_choices) == len(expected)
+    for (position, choice), (before, text) in zip(endpoint.command_choices, expected, strict=True):
+        assert position == before and "tools" not in choice
+        assert choice["messages"][-1]["role"] == "user"
+        assert text in choice["messages"][-1]["content"]
 
 
 async def _draft(env: TestEnv, body: dict) -> int:
@@ -509,7 +534,9 @@ async def test_explicit_public_search_in_the_web_tool_loop(
 
 
 @pytest.mark.parametrize("number, expected", [(2, True), (8, False)])
-async def test_open_a_second_authorized_result_from_the_web_turn(logged_in, endpoint, monkeypatch, number, expected):
+async def test_open_a_second_authorized_result_from_the_web_turn(
+    logged_in, endpoint, accept_command, monkeypatch, number, expected
+):
     logged_in.app.state.settings = replace(logged_in.app.state.settings, brave_search_api_key="synthetic")
     urls = ["https://source.example.test/first", "https://source.example.test/second"]
     calls, opened = [], []
@@ -529,7 +556,9 @@ async def test_open_a_second_authorized_result_from_the_web_turn(logged_in, endp
                   "function":{"name":"web_search","arguments":json.dumps(args)}}]},"tool_calls")
     endpoint.script=[call("call_search",{}),call("call_other",{"open_result":number})]
     await _bind_model(logged_in, enabled=True)
-    await _web_reply(logged_in,text="/search 公开资料")
+    text = "/search 公开资料"
+    accept_command(text)
+    await _web_reply(logged_in, text=text)
     assert len(calls)==1 and opened==(urls if expected else urls[:1])
     assert len(endpoint.requests)==3
     last=json.loads([m for m in endpoint.requests[-1]["messages"] if m["role"]=="tool"][-1]["content"])
@@ -539,7 +568,9 @@ async def test_open_a_second_authorized_result_from_the_web_turn(logged_in, endp
         assert not last.get("data")
 
 
-async def test_required_search_precedes_optional_behavior_with_recallable_history(logged_in, endpoint):
+async def test_required_search_precedes_optional_behavior_with_recallable_history(
+    logged_in, endpoint, accept_command
+):
     logged_in.app.state.settings = replace(
         logged_in.app.state.settings, brave_search_api_key="fixture-search-key",
     )
@@ -551,11 +582,15 @@ async def test_required_search_precedes_optional_behavior_with_recallable_histor
         ({"content": '{"action":"continue"}'}, "stop"), ({"content": "九点见。"}, "stop"),
     ]
     for key, text in (("seed", "什么时候见面？"), ("explicit", "/search 公开资料"), ("talk", "我记得是九点吧？")):
+        accept_command(text)
         response = await logged_in.client.post(
             f"/v1/sessions/{wid}/turns", json={"client_turn_id": key, "text": text},
         )
         events = await read_sse(response)
         assert events[-1][0] == "turn.completed"
+        if key == "explicit":
+            started, = [body for name, body in events if name == "turn.started"]
+            assert started["decision"] == "reply" and started["model_status"] == "ok"
     seed, required, behavior, reply = endpoint.requests
     assert [req["tool_choice"] for req in (seed, required, reply)] == ["auto", "required", "auto"]
     assert [tool["function"]["name"] for tool in required["tools"]] == ["web_search"]
@@ -566,13 +601,14 @@ async def test_required_search_precedes_optional_behavior_with_recallable_histor
 @pytest.mark.parametrize("text", ["/search 公开资料", "请帮我搜一下「公开资料」"])
 @pytest.mark.parametrize("enabled", [False, True], ids=["switch-off", "provider-ignored-tools"])
 async def test_explicit_search_never_claims_it_ran_without_a_call(
-    logged_in: TestEnv, endpoint: _ToolEndpoint, enabled: bool, text: str,
+    logged_in: TestEnv, endpoint: _ToolEndpoint, accept_command, enabled: bool, text: str,
 ) -> None:
     logged_in.app.state.settings = replace(
         logged_in.app.state.settings, brave_search_api_key="fixture-search-key",
     )
     await _bind_model(logged_in, enabled=enabled)
     endpoint.script = [({"content": "我已经查到了（其实没有调用）。"}, "stop")]
+    accept_command(text)
     reply = await _web_reply(logged_in, text=text)
     if enabled:
         request, = endpoint.requests
@@ -585,11 +621,29 @@ async def test_explicit_search_never_claims_it_ran_without_a_call(
     assert "我已经查到了" not in reply
 
 
+async def test_search_can_end_at_private_decision(logged_in, endpoint, monkeypatch):
+    await _bind_model(logged_in, enabled=True, search_sources=("browser",))
+    search = AsyncMock(return_value=[])
+    monkeypatch.setattr(web_search, "search_browser", search)
+    endpoint.script = [({"content": '{"respond":false}'}, "stop")]
+
+    events = await _web_turn(logged_in, text="/search 显示器评测")
+
+    choice, = endpoint.requests
+    assert choice["messages"][0]["content"].startswith(CHOICE_PROMPT.strip())
+    assert "tools" not in choice
+    completed, = [body for name, body in events if name == "turn.completed"]
+    assert completed["decision"] == "silence" and completed["model_status"] == "ok"
+    assert completed["message"] is None
+    search.assert_not_awaited()
+
+
 @pytest.mark.parametrize("text", ["/search：", "/search:" + "长" * 241])
 async def test_invalid_slash_search_gets_usage_not_model_guess(
-    logged_in: TestEnv, endpoint: _ToolEndpoint, text: str,
+    logged_in: TestEnv, endpoint: _ToolEndpoint, accept_command, text: str,
 ) -> None:
     await _bind_model(logged_in, enabled=True)
+    accept_command(text)
     assert "用法：/search" in await _web_reply(logged_in, text=text)
     assert endpoint.requests == []
 
@@ -669,7 +723,7 @@ async def test_native_web_tool_roundtrip_preserves_provider_private_replay(
     ],
 )
 async def test_operator_http_plugin_requires_explicit_private_command(
-    logged_in: TestEnv, endpoint: _ToolEndpoint, monkeypatch: pytest.MonkeyPatch, scenario: str,
+    logged_in: TestEnv, endpoint: _ToolEndpoint, accept_command, monkeypatch: pytest.MonkeyPatch, scenario: str,
 ) -> None:
     await _bind_model(logged_in, enabled=True)
     plugin_url = "https://plugin.example.test/v1/call"
@@ -700,6 +754,7 @@ async def test_operator_http_plugin_requires_explicit_private_command(
         changed = await logged_in.client.put("/v1/isolation", json={"mode": "sealed"})
         assert changed.status_code == 200
     text = "试试目录插件" if scenario == "ordinary" else "/plugin catalog 只发送这段"
+    accept_command(text)
     if scenario == "sealed-during-model":
         started, release = asyncio.Event(), asyncio.Event()
         endpoint.pause_proposal = started, release
@@ -1710,7 +1765,9 @@ async def test_closed_gate_is_recorded_without_tool_calls(logged_in, endpoint):
 
 @pytest.mark.parametrize("explicit", [True, False])
 @pytest.mark.parametrize("brave", [True, False])
-async def test_choose_authorized_alternative_after_failure(logged_in, endpoint, monkeypatch, explicit, brave):
+async def test_choose_authorized_alternative_after_failure(
+    logged_in, endpoint, accept_command, monkeypatch, explicit, brave
+):
     """必须看到一次真实失败之后对另一来源的调用，不能只检查工具名。"""
     logged_in.app.state.settings = replace(
         logged_in.app.state.settings, brave_search_api_key="fixture" if brave else "",
@@ -1738,7 +1795,9 @@ async def test_choose_authorized_alternative_after_failure(logged_in, endpoint, 
 
     first = "brave" if brave else "browser"
     endpoint.script = [call(first), call("bilibili"), ({"content": "找到了评测。"}, "stop")]
-    await _web_reply(logged_in, text="/search 显示器评测" if explicit else "帮我查一下显示器评测")
+    text = "/search 显示器评测" if explicit else "帮我查一下显示器评测"
+    accept_command(text)
+    await _web_reply(logged_in, text=text)
     assert calls == [(first, "显示器评测"), ("bilibili", "显示器评测")]
     async with session_scope() as session:
         snapshot = await session.scalar(select(PromptSnapshot))
