@@ -4662,3 +4662,62 @@ class AgendaOriginalExpressionRow(Base):
     starts_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class UniversalEndpoint(Base):
+    """One addressable device, independent of platform credential revisions."""
+
+    __tablename__ = "universal_endpoints"
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    actor_id: Mapped[str] = mapped_column(String(64))
+    name: Mapped[str] = mapped_column(String(80))
+    transport: Mapped[str] = mapped_column(String(24))
+    url: Mapped[str] = mapped_column(String(1024))
+    device: Mapped[str] = mapped_column(String(96))
+    token: Mapped[str] = mapped_column(Text)
+    ips: Mapped[str] = mapped_column(Text)
+    enabled: Mapped[bool] = mapped_column(Boolean)
+    deleted: Mapped[bool] = mapped_column(Boolean, default=False)
+    version: Mapped[int] = mapped_column(Integer, default=1)
+    generation: Mapped[int] = mapped_column(Integer, default=0)
+    lease: Mapped[str] = mapped_column(String(64), default="")
+    until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    ready: Mapped[bool] = mapped_column(Boolean, default=False)
+    catalog: Mapped[dict] = mapped_column(JSON, default=dict)
+
+
+class UniversalRule(Base):
+    __tablename__ = "universal_rules"
+    __table_args__ = (
+        UniqueConstraint("endpoint", "source", "capability", name="uq_universal_grant"),
+    )
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    endpoint: Mapped[str] = mapped_column(ForeignKey("universal_endpoints.id"))
+    source: Mapped[str] = mapped_column(String(96), index=True)
+    capability: Mapped[str] = mapped_column(String(96))
+    binding: Mapped[str] = mapped_column(String(64))
+    policy: Mapped[str] = mapped_column(String(20))
+    mode: Mapped[str] = mapped_column(String(16))
+    version: Mapped[int] = mapped_column(Integer, default=1)
+
+
+class UniversalCall(Base, TimestampMixin):
+    """Durable outbox shared by worker, API transport owners and polling devices."""
+
+    __tablename__ = "universal_calls"
+    __table_args__ = (Index("ix_universal_pending", "endpoint", "state", "created_at"),)
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    endpoint: Mapped[str] = mapped_column(ForeignKey("universal_endpoints.id"))
+    rule: Mapped[str] = mapped_column(ForeignKey("universal_rules.id"))
+    source: Mapped[str] = mapped_column(String(96), index=True)
+    turn_id: Mapped[str] = mapped_column(String(96))
+    state: Mapped[str] = mapped_column(String(24))
+    context: Mapped[dict] = mapped_column(JSON)
+    sealed: Mapped[str] = mapped_column(Text)
+    expires: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    generation: Mapped[int] = mapped_column(Integer)
+    sequence: Mapped[int] = mapped_column(Integer, default=0)
+    evidence: Mapped[dict] = mapped_column(JSON, default=dict)
