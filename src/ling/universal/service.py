@@ -198,6 +198,14 @@ async def grant(db, ep: Endpoint, g: Grant):
             g.mode in cap["modes"] or (g.mode == "mirror" and cap["kind"] in ("display", "speech")),
             "该能力不支持这种方式",
         )
+        if g.policy == "allow_activity":
+            w = await db.get(Window, g.source)
+            require(
+                w
+                and w.visibility == "subject_private"
+                and g.mode != "mirror"
+                and cap["kind"] in ("message", "speech", "action", "display")
+            )
         if cap["kind"] == "input":
             require(g.policy == "allow")
             existing = await db.scalar(
@@ -249,10 +257,32 @@ async def check_turn(db, source, tid, attempt):
         )
         return turn.state
     w = await db.get(Window, source)
+    if tid.startswith("activity:"):
+        from ling.domains.activity_sources import source_current
+        from ling.infra.models import ActivityRow, IntentRow
+
+        row = await db.get(ActivityRow, tid.rsplit(":", 1)[0][9:])
+        require(
+            row
+            and w
+            and row.actor_id == w.actor_id
+            and row.state == "running"
+            and row.visibility in ("window_private", "subject_private")
+            and await source_current(db, row)
+        )
+        intent = await db.get(IntentRow, row.intent_id)
+        require(
+            intent
+            and intent.window_id == source
+            and intent.subject_id == w.subject_id
+            and not (
+                intent.explicit_deadline and intent.expires_at and intent.expires_at <= utcnow()
+            )
+        )
     if w and w.channel == "livestream":
         run = await db.scalar(select(LiveSessionRow).where(LiveSessionRow.window_id == source))
         speech = (run.runtime.get("speech") or {}) if run else {}
-        require(speech.get("id") == tid and speech.get("phase") in ("ready", "playing"))
+        require(speech.get("id") == tid and speech.get("phase") in ("ready", "sent"))
     return "completed"
 
 
@@ -267,7 +297,9 @@ async def enqueue(
     cap = await bound(db, ep, rule)
     kind = cap["kind"]
     require(kind != "input")
-    if kind in ("tool", "message"):
+    if tid.startswith("activity:"):
+        require(rule.policy == "allow_activity")
+    if kind in ("tool", "message") or tid.startswith("activity:"):
         require((await published_dialogue_policy(db)).tools_enabled)
     await check_turn(db, rule.source, tid, attempt)
     schema = cap["intentSchema"] if rule.mode == "intent" else cap["inputSchema"]
@@ -319,7 +351,7 @@ async def current(db, settings, ep, op):
         and ep.catalog["revision"] == ctx["revision"]
     )
     require(permit(settings, op.source) == ctx["gate"] and op.expires > utcnow())
-    if cap["kind"] in ("tool", "message"):
+    if cap["kind"] in ("tool", "message") or op.turn_id.startswith("activity:"):
         require((await published_dialogue_policy(db)).tools_enabled)
     state = await check_turn(db, op.source, op.turn_id, ctx["attempt"])
     return state

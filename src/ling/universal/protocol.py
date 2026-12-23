@@ -129,7 +129,7 @@ class Grant(Strict):
     source: Key
     capability: Key
     mode: Literal["exact", "intent", "mirror"] = "exact"
-    policy: Literal["off", "confirm", "allow"]
+    policy: Literal["off", "confirm", "allow", "allow_activity"]
     version: int = 0
     revision: Key | None = None
     snapshot: Key | None = None

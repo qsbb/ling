@@ -211,6 +211,10 @@ async def reread(session, settings, row, search):
         return True
     if not isinstance(obs, dict):
         return False
+    if obs.get("tool") == "universal":
+        from ling.universal.activity import witnessed
+
+        return await witnessed(session, settings, row, obs)
     if "operation_id" in obs:
         from ling.kernel.channel_actions import activity_receipt
 

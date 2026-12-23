@@ -726,6 +726,10 @@ async def step(
             return
         if not await continuity.review(session, settings, row, search_observation, now):
             return
+        from ling.universal import activity as device_activity
+
+        if await device_activity.wait_for_result(session, settings, row, now):
+            return
         write = None if emergency_stopped(settings) else await _usable_write(session, settings.actor_id, now)
         grant_id = str(write[1].request_id) if write else None
         intent = await session.get(IntentRow, row.intent_id)
@@ -864,6 +868,10 @@ async def step(
         from ling.kernel.channel_actions import project_tools
         action_tools = await project_tools(settings=settings, source=window, subject=intent.subject_id,
             origin=f"activity:{activity_id}:{revision}", resolve=capability_resolver)
+    devices = {}
+    if can_speak and not restricted_actions and row.visibility in ("subject_private", "window_private"):
+        devices, offers = await device_activity.offers(settings, intent.window_id, activity_id, revision)
+        action_tools.extend(offers)
     if selected is not None:
         if (intent.subject_id or intent.window_id or row.visibility != "actor_private"
                 or selected.action not in context["工具"]):
@@ -935,6 +943,9 @@ async def step(
             if cp.get("outcome") == "decision_unavailable":
                 cp.pop("outcome")
                 cp.pop("resume_scheduled", None)
+            if decision["name"] in devices:
+                await device_activity.choose(session, settings, row, revision, now, devices[decision["name"]], decision["args"])
+                return
             result = json.loads(await chosen(decision["args"]))
             # Checkpoints carry provenance, not private platform data/arguments; speech is a separate intent.
             observation = {

@@ -51,7 +51,7 @@ class Option:
         )
 
 
-async def options(db, settings, source) -> list[Option]:
+async def options(db, settings, source, *, background=False) -> list[Option]:
     out = []
     rows = await db.execute(
         select(s.Endpoint, s.Rule)
@@ -74,7 +74,7 @@ async def options(db, settings, source) -> list[Option]:
             cap = await s.bound(db, ep, rule)
         except s.Rejected:
             continue
-        if cap["kind"] == "input":
+        if cap["kind"] == "input" or (background and rule.policy != "allow_activity"):
             continue
         last = await db.scalar(
             select(s.Call).where(s.Call.rule == rule.id).order_by(s.Call.created_at.desc()).limit(1)
@@ -127,8 +127,10 @@ def project(
         review = "需逐次确认。" if opt.review else ""
         recent = f"上次记录 {opt.last}。" if opt.last else ""
         schema = opt.schema
-        timing = kind == "action" and any(
-            o.cap["kind"] == "speech" and o.mode != "mirror" for o in opts
+        timing = (
+            attempt > 0
+            and kind == "action"
+            and any(o.cap["kind"] == "speech" and o.mode != "mirror" for o in opts)
         )
         if timing:
             schema = {
