@@ -619,8 +619,8 @@ def test_group_plain_chat_is_hard_silence() -> None:
     assert result.silent_ack == "react", "沉默时应有无声存在感"
 
 
-def test_group_mention_forces_reply_and_bypasses_budget() -> None:
-    """被点名必须答，且不受群内频率限制。"""
+def test_group_mention_baseline_bypasses_budget() -> None:
+    """点名豁免普通发言预算，接话意愿由后续模型判断。"""
     from ling.kernel.decision import DecisionEngine, TurnDecision
 
     engine = DecisionEngine()
@@ -629,6 +629,7 @@ def test_group_mention_forces_reply_and_bypasses_budget() -> None:
     )
     assert result.decision is TurnDecision.reply
     assert result.hard is True
+    assert result.skip_code == "group_mentioned"
 
 
 def test_group_flood_is_hard_silence() -> None:
@@ -2366,11 +2367,17 @@ def test_irreversible_tool_without_confirmation_is_rejected() -> None:
     ],
 )
 async def test_group_mention(text, expected):
-    from ling.kernel.autonomy import AutonomyTurnService
+    from ling.kernel.autonomy import AutonomyTurnService, ModelStatus
     from ling.kernel.decision import DecisionContext, classify_text
+    from tests.unit.test_air_guard_bridge_wiring import _Config, _DecisionModel
 
     question, matched, asked = classify_text(text, display_name="阿澄")
-    choice = await AutonomyTurnService().choose(
+    assert matched is expected
+    # 模型都愿意接话，只有真正被点名时才可越过已满的普通发言预算。
+    model = _DecisionModel(respond=True)
+    choice = await AutonomyTurnService(
+        router=model, config_reader=_Config(private_may_stay_silent=True),
+    ).choose(
         DecisionContext(
             is_group=True,
             mentioned=matched,
@@ -2382,4 +2389,14 @@ async def test_group_mention(text, expected):
         ),
         text=text,
     )
-    assert choice.respond == expected
+    assert choice.respond is expected
+    if expected:
+        prompt, = model.prompts
+        assert "是否被点名：是" in prompt
+        assert choice.model_status is ModelStatus.ok
+        assert choice.hard is False
+    else:
+        assert not model.prompts
+        assert choice.model_status is ModelStatus.not_asked
+        assert choice.skip_code == "group_budget_exceeded"
+        assert choice.hard is True

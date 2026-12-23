@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
@@ -242,34 +243,48 @@ class TestAutonomyRuntimeWiring:
     @pytest.mark.asyncio
     async def test_group_target_to_other_suppressed_unless_addressed(self) -> None:
         service = AutonomyTurnService()
-
-        # 未被点名且回复他人 -> to_other 抑制
+        signals = GroupTargetSignals(is_reply_to_other=True, mentions_other_name=True)
+        text = "小红你明天去吗"
         unaddressed_ctx = DecisionContext(is_group=True, mentioned=False, explicitly_asked=False)
         suppressed = await service.choose(
-            unaddressed_ctx,
-            text="小红你明天去吗",
-            group_target_signals=GroupTargetSignals(
-                is_reply_to_other=True,
-                mentions_other_name=True,
-            ),
+            unaddressed_ctx, text=text, group_target_signals=signals,
         )
         assert suppressed.respond is False
         assert suppressed.skip_code == "group_target_to_other"
         assert suppressed.model_status is ModelStatus.not_asked
 
-        # 同信号但显式 @Bot -> 不抑制（正向配对断言）
-        addressed_ctx = DecisionContext(is_group=True, mentioned=True, explicitly_asked=True)
-        allowed = await service.choose(
-            addressed_ctx,
-            text="@小灵 你怎么看",
+        # 只改变平台的 @ 信号。此时应放行到决策阶段，未绑定模型也不能代答。
+        unbound = await service.choose(
+            unaddressed_ctx, text=text, group_target_signals=replace(signals, is_at_bot=True),
+        )
+        assert unbound.skip_code != "group_target_to_other"
+        assert unbound.model_status is ModelStatus.unbound
+        assert unbound.respond is False and unbound.hard is False
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("addressed", [False, True])
+    @pytest.mark.parametrize("respond", [False, True])
+    async def test_group_target_informs_model_choice(self, addressed: bool, respond: bool) -> None:
+        from tests.unit.test_air_guard_bridge_wiring import _Config, _DecisionModel
+
+        model = _DecisionModel(respond=respond)
+        choice = await AutonomyTurnService(
+            router=model, config_reader=_Config(private_may_stay_silent=True),
+        ).choose(
+            DecisionContext(is_group=True, mentioned=addressed, explicitly_asked=addressed),
+            text="你怎么看",
             group_target_signals=GroupTargetSignals(
-                is_at_bot=True,
+                is_at_bot=addressed,
                 is_reply_to_other=True,
                 mentions_other_name=True,
             ),
         )
-        assert allowed.respond is True
-        assert allowed.skip_code != "group_target_to_other"
+        prompt, = model.prompts
+        assert ("是否被点名：是" in prompt) is addressed
+        assert ("明确的其他对象" in prompt) is not addressed
+        assert choice.model_status is ModelStatus.ok and choice.hard is False
+        assert choice.respond is respond
+        assert choice.skip_code == ("model_replied" if respond else "model_chose_silence")
 
     def test_explicit_silence_resolution(self) -> None:
         pure = resolve_reply_silence(f"  {SILENCE_MARKER}\n")
