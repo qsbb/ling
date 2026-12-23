@@ -412,6 +412,8 @@ async def test_initiative_cannot_claim_an_independent_send(logged_in, monkeypatc
         ),
         ("recall_after_send", "另发蓝灯", {"action": "send", "quote": "另发蓝灯"}, False),
         ("independent", "另发蓝灯", {"action": "send", "quote": "另发蓝灯"}, True),
+        ("independent", "另发蓝灯", '{"action":"none","action":"send","quote":"另发蓝灯"}', False),
+        ("independent", "另发蓝灯", {"action": "send", "quote": "另发蓝灯", "deny": True}, False),
     ],
 )
 async def test_operation_needs_current_request(
@@ -427,7 +429,7 @@ async def test_operation_needs_current_request(
     endpoint.script = [
         ({"content": '{"action":"continue"}'}, "stop"),
         ({"tool_calls": [call]}, "tool_calls"),
-        ({"content": json.dumps(answer)}, "stop"),
+        ({"content": answer if isinstance(answer, str) else json.dumps(answer)}, "stop"),
         ({"content": "下一站是哪？"}, "stop"),
     ]
     await _post(logged_in, _message_body(message_id=3102, text=incoming))

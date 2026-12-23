@@ -5278,6 +5278,7 @@ class TurnCoordinator:
         async def requested_operation(args: dict[str, Any]) -> bool:
             # Owner grants authorize the capability. They do not turn a model's
             # own boolean into a separate request from the other person.
+            from ling.contracts.model_output import parse_model_json
             from ling.kernel.channel_actions import current_operation_request
 
             if self._initiative or pinned_target is None or getattr(token, "stopped", False):
@@ -5310,12 +5311,13 @@ class TurnCoordinator:
                 if chunk.done:
                     complete = chunk.finish_reason == "stop"
             try:
-                answer = json.loads("".join(pieces))
+                answer = parse_model_json("".join(pieces))
             except ValueError:
                 return False
             expected = "send_recall" if args.get("recall_after_send") else "send"
             return bool(
-                complete and isinstance(answer, dict) and answer.get("action") == expected
+                complete and isinstance(answer, dict) and set(answer) == {"action", "quote"}
+                and answer.get("action") == expected
                 and isinstance(answer.get("quote"), str) and answer["quote"].strip()
                 and answer["quote"] in actual[1] and await current_operation_request(*source) == actual
             )
