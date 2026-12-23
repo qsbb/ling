@@ -170,6 +170,10 @@ async def remove(
     ep = await s.endpoint(db, settings.actor_id, key)
     s.require(ep.version == version)
     await s.invalidate(db, ep, disable=True)
+    for rule in await db.scalars(select(s.Rule).where(s.Rule.endpoint == key)):
+        rule.policy = "off"
+        rule.binding = ""
+        rule.version += 1
     ep.deleted = True
     ep.catalog = {}
     ep.token = ep.url = ep.ips = ""

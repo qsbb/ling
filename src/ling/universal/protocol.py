@@ -78,6 +78,8 @@ class Capability(Strict):
             self.intentSchema is not None
         ):
             raise ValueError("invalid modes")
+        if self.kind == "input" and self.supports:
+            raise ValueError("inputs cannot handle control frames")
         if self.kind != "action" and self.intentSchema is not None:
             raise ValueError("only actions accept intent")
         if self.kind in {"message", "speech", "display", "input"}:

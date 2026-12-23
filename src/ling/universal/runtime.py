@@ -34,7 +34,7 @@ class Direct(connect):
 
 
 def decode(raw):
-    s.require(len(raw) <= MAX_FRAME)
+    s.require(len(raw.encode() if isinstance(raw, str) else raw) <= MAX_FRAME)
     data = json.loads(raw)
     s.require(isinstance(data, dict))
     return data
@@ -102,7 +102,13 @@ async def input_event(app, key, lease, event: Input):
             raise s.Rejected("账号不可用")
         if event.type == "interrupt":
             targets = sorted(
-                set(await db.scalars(select(s.Rule.endpoint).where(s.Rule.source == win.id)))
+                set(
+                    await db.scalars(
+                        select(s.Rule.endpoint)
+                        .join(s.Endpoint, s.Rule.endpoint == s.Endpoint.id)
+                        .where(s.Rule.source == win.id, ~s.Endpoint.deleted)
+                    )
+                )
             )
             source = win.id
         else:

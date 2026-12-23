@@ -163,3 +163,78 @@ async def test_anchor_expiry_and_receipt_order(logged_in):
     async with session_scope() as db:
         (await db.get(s.Call, past)).expires = utcnow() - timedelta(seconds=1)
     assert await take(env, key) is None
+
+
+async def test_change_one_capability_preserves_other_queue_and_no_automatic_restore(logged_in):
+    env = logged_in
+    key, _ = await provision(env)
+    await issue(env, key, "t1")
+    spoken = await issue(env, key, "t1", name="speech")
+    async with session_scope() as db:
+        ep = await s.endpoint(db, env.settings.actor_id, key)
+        await s.publish(
+            db, ep, Catalog(**{**CAT, "revision": "r2", "capabilities": CAT["capabilities"][1:]})
+        )
+    assert (await take(env, key))["operation_id"] == spoken
+    async with session_scope() as db:
+        ep = await s.endpoint(db, env.settings.actor_id, key)
+        await s.publish(db, ep, Catalog(**{**CAT, "revision": "r3"}))
+    with pytest.raises(s.Rejected):
+        await issue(env, key, "t2")
+
+
+async def test_intent_and_cancel_are_distinct_from_completion(logged_in):
+    env = logged_in
+    key, source = await provision(env)
+    intent = {"properties": {"mood": {"enum": ["赞同", "欣喜"]}}, "required": ["mood"]}
+    async with session_scope() as db:
+        ep = await s.endpoint(db, env.settings.actor_id, key)
+        await s.publish(
+            db,
+            ep,
+            Catalog(
+                **{
+                    **CAT,
+                    "revision": "r2",
+                    "capabilities": [
+                        {**MOTION, "modes": ["exact", "intent"], "intentSchema": intent}
+                    ],
+                }
+            ),
+        )
+    async with session_scope() as db:
+        ep = await s.endpoint(db, env.settings.actor_id, key)
+        rule = await s.grant(
+            db,
+            ep,
+            Grant(
+                source=source,
+                capability="motion",
+                revision="r2",
+                mode="intent",
+                policy="allow",
+                version=2,
+            ),
+        )
+        await db.flush()
+        op = await s.enqueue(
+            db,
+            env.settings,
+            ep,
+            rule,
+            {"mood": "赞同"},
+            tid="t",
+            attempt=0,
+            choice=1,
+            snapshot=s.capture(ep, rule),
+            gate=s.permit(env.settings, source),
+        )
+    call = await take(env, key)
+    assert call["mode"] == "intent" and call["args"] == {"mood": "赞同"}
+    async with session_scope() as db:
+        ep = await s.endpoint(db, env.settings.actor_id, key)
+        s.stop(await db.get(s.Call, op.id), ep)
+    assert (await take(env, key))["type"] == "cancel"
+    assert (await report(env, key, op.id, "started"))["state"] == "cancelling"
+    assert await take(env, key) is None
+    assert (await report(env, key, op.id, "cancelled", 2))["state"] == "cancelled"

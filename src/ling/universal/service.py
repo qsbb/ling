@@ -10,13 +10,13 @@ import json
 import secrets
 from datetime import timedelta
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 
 from ling.config import Settings
 from ling.domains.awareness.service import AwarenessService, IsolationMode
 from ling.domains.identity.service import IdentityService
 from ling.infra.db import session_scope
-from ling.infra.models import LiveSessionRow, Message, Turn, User, Window, utcnow
+from ling.infra.models import ActorAccount, LiveSessionRow, Message, Turn, User, Window, utcnow
 from ling.infra.models import UniversalCall as Call
 from ling.infra.models import UniversalEndpoint as Endpoint
 from ling.infra.models import UniversalRule as Rule
@@ -113,10 +113,24 @@ async def publish(db, ep, body: Catalog):
             or snapshot["resource"] != ep.catalog["resource"],
             "能力变更必须更新目录版本",
         )
-        for op in await db.scalars(
-            select(Call).where(Call.endpoint == ep.id, Call.state.in_(PENDING))
+        changed = set()
+        for rule in await db.scalars(
+            select(Rule).where(Rule.endpoint == ep.id, Rule.policy != "off")
         ):
-            end_call(op, "cancelled")
+            if snapshot["resource"] != ep.catalog["resource"] or snapshot["items"].get(
+                rule.capability
+            ) != cap_for(ep, rule.capability):
+                changed.add(rule.id)
+                rule.version += 1
+                rule.policy = "off"
+                rule.binding = ""
+        for op in await db.scalars(
+            select(Call).where(Call.endpoint == ep.id, Call.state.in_((*PENDING, *SENT)))
+        ):
+            if op.rule in changed:
+                stop(op, ep)
+            elif op.state in PENDING:
+                op.context = {**op.context, "revision": snapshot["revision"]}
     ep.catalog = snapshot
     ep.ready = True
 
@@ -140,11 +154,27 @@ async def scope(db, actor, source, kind):
                 User.subject_id == w.subject_id, User.role == "owner", User.disabled.is_(False)
             )
         )
-        require(user, "只能绑定本人会话")
+        require(user and not user.must_change_password, "只能绑定本人会话")
         identity = user.id
     elif w.channel in ("onebot", "qqbot"):
         require(kind != "input" and await IdentityService(db).owns_private_window(w, w.subject_id))
-        identity = [w.platform_reference, w.platform_account_ref, w.connector_window_ref]
+        ns, _, account = w.platform_reference.rpartition(":private:")
+        proof = await db.scalar(
+            select(ActorAccount).where(
+                ActorAccount.connector_instance == ns,
+                ActorAccount.external_account_id == account,
+                ActorAccount.revoked_at.is_(None),
+            )
+        )
+        require(proof)
+        identity = [
+            w.platform_reference,
+            w.platform_account_ref,
+            w.connector_window_ref,
+            proof.id,
+            proof.consent_revision,
+            proof.updated_at.isoformat(),
+        ]
     else:
         require(w.channel == "livestream" and w.visibility == "public")
         run = await db.scalar(
@@ -198,6 +228,35 @@ async def grant(db, ep: Endpoint, g: Grant):
             g.mode in cap["modes"] or (g.mode == "mirror" and cap["kind"] in ("display", "speech")),
             "该能力不支持这种方式",
         )
+        # One executor per resource and operation. Serialize simultaneous grants from different links.
+        await db.execute(
+            select(func.pg_advisory_xact_lock(int(digest([ep.actor_id, g.source])[:15], 16)))
+        )
+        peers = await db.execute(
+            select(Endpoint, Rule)
+            .join(Rule, Rule.endpoint == Endpoint.id)
+            .where(
+                Endpoint.actor_id == ep.actor_id,
+                ~Endpoint.deleted,
+                Rule.source == g.source,
+                Rule.policy != "off",
+            )
+        )
+        for peer, other in peers:
+            if rule and other.id == rule.id:
+                continue
+            item = cap_for(peer, other.capability)
+            if cap["kind"] == "input":
+                require(item.get("kind") != "input", "请先撤销该会话的原定稿来源")
+            if (
+                peer.catalog.get("resource") == ep.catalog["resource"]
+                and item.get("kind") == cap["kind"]
+            ):
+                require(
+                    other.capability != g.capability
+                    and cap["kind"] not in ("speech", "message", "display"),
+                    "该目标已分配执行端，请先撤销原授权",
+                )
         if g.policy == "allow_activity":
             w = await db.get(Window, g.source)
             require(
@@ -311,6 +370,7 @@ async def enqueue(
         return existing
     ctx = dict(
         version=ep.version,
+        resource=ep.catalog["resource"],
         revision=ep.catalog["revision"],
         rule=rule.version,
         gate=gate,
@@ -378,6 +438,7 @@ async def claim(db, settings, ep):
             and "status" in ctx["supports"]
             and ctx.get("checked") != ep.generation
             and ctx["version"] == ep.version
+            and ctx.get("resource") == ep.catalog.get("resource")
             and ep.ready
         ):
             op.context = {**ctx, "checked": ep.generation}
@@ -440,15 +501,20 @@ async def receipt(db, settings, ep, body: Receipt):
     if body.sequence <= op.sequence or op.state not in (*SENT, "unknown"):
         return {"state": op.state, "applied": False}
     require(
-        body.state not in ("accepted", "started") or op.state in {"sent", "accepted", "started"}
+        body.state not in ("accepted", "started")
+        or op.state in {"sent", "accepted", "started", "cancelling"}
     )
     require(not (op.state == "started" and body.state == "accepted"))
+    if ctx["kind"] == "tool" and body.state == "completed":
+        require(body.result is not None, "工具完成必须附带结果")
     if body.result is not None:
         require(ctx["kind"] == "tool" and body.state == "completed")
         cap = cap_for(ep, ctx["name"])
         if cap.get("outputSchema"):
             validate(cap["outputSchema"], body.result)
     require(len(json.dumps(body.evidence, allow_nan=False)) <= 4096)
+    if op.state == "cancelling" and body.state in ("accepted", "started"):
+        return {"state": op.state, "applied": False}
     op.evidence = {
         "sealed": SecretBox(settings).encrypt(
             json.dumps({"result": body.result, "evidence": body.evidence}, allow_nan=False)
