@@ -54,16 +54,19 @@ def written_works(_owner: OwnerAuth, settings: SettingsDep, response: Response):
 
     response.headers["Cache-Control"] = "no-store"
     root, actor = settings.data_dir, settings.actor_id
-    if not desk.available(root, actor):
-        return []
+    status = desk.inspect_desk(root, actor)
+    if status.read_error:
+        raise invalid(status.read_error)
     items = []
-    for name in desk.inventory(root, actor):
+    for name in status.files:
         try:
             receipt = desk.read_work(root, actor, name)
             text = desk.saved_text(root, actor, name, receipt["sha256"])
         except (OSError, ValueError):
             continue
         items.append({"title": name, "text": text})
+    if status.files and not items:
+        raise invalid("作品区内的文字作品无法读取，请检查文件权限和版本")
     return items
 
 

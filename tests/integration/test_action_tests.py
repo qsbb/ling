@@ -317,6 +317,27 @@ async def test_life_search(logged_in, monkeypatch):
     search.assert_awaited_once_with(TOPIC)
 
 
+async def test_writing_conditions_and_browse_distinguish_unconfigured_empty_and_unreadable(logged_in):
+    env = logged_in
+    directory = env.settings.data_dir / "actor-workspaces" / env.settings.actor_id
+    async def blockers():
+        return {item["id"]: item.get("blocked", "") for item in (await env.client.get(URL)).json()["items"]}
+
+    blocked = await blockers()
+    assert "尚未配置专属作品区" in blocked["save_work"] and "独处时段" in blocked["save_work"]
+    assert "独处时段" in blocked["creative_draft"] and "作品区" not in blocked["creative_draft"]
+    assert (await run(env, "save_work"))["summary"] == blocked["save_work"]
+    assert "尚未配置专属作品区" in (await env.client.get(URL + "/works")).text
+    assert not directory.exists()
+    directory.mkdir(parents=True)
+    assert (await env.client.get(URL + "/works")).json() == []
+    assert "还没有旧作" in (await blockers())["open_work"]
+    directory.rmdir()
+    directory.write_text("not a directory")
+    assert "无法读取" in (await env.client.get(URL + "/works")).text
+    assert "无法读取" in (await blockers())["save_work"]
+
+
 async def test_web_image_without_caption_cached_and_revoked(logged_in, monkeypatch):
     from ling.domains.conversation.service import ConversationService
     from tests.integration.test_web_media_upload import _grant, _session, _tiny_png, _upload

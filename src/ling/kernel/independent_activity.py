@@ -633,7 +633,7 @@ class SelectedStep:
     offered: bool = False
     decision: dict | None = None
     observation: dict | None = None
-    save_failed: bool = False
+    work_error: str = ""
 
 
 async def step(
@@ -1118,12 +1118,15 @@ async def step(
                 return
             try:
                 obs = local_workshop.perform(settings.data_dir, row.actor_id, row.id, revision, decision)
-            except (OSError, UnicodeError, ValueError):
+            except (OSError, ValueError) as exc:
+                problem = local_workshop.failure_reason(exc, action)
                 if selected is not None:
-                    selected.save_failed = True
-                elif action in {"save_work","open_work"}:
-                    session.add(Operation(id=new_id("op"),kind="activity_failure",actor_id=row.actor_id,
-                                          state="failed",payload={"feature":action}))
+                    selected.work_error = problem
+                elif action in {"save_work", "open_work"}:
+                    session.add(Operation(
+                        id=new_id("op"), kind="activity_failure", actor_id=row.actor_id,
+                        state="failed", payload={"feature": action}, detail=problem,
+                    ))
                 # Never count an inaccessible/replaced file or mismatched readback as completion.
                 await svc.transition(row.id, "paused", checkpoint={**cp, "outcome": "work_unavailable"}, now=now)
                 return

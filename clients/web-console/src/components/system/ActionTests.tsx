@@ -76,7 +76,7 @@ export function ActionTests() {
   const [confirm, setConfirm] = useState(false);
   const [work, setWork] = useState<Work>();
   const [books, setBooks] = useState<Work[]>();
-  const [booksError, setBooksError] = useState(false);
+  const [booksError, setBooksError] = useState('');
   useEffect(() => {
     const ctl = new AbortController();
     setFailed(false);
@@ -143,12 +143,17 @@ export function ActionTests() {
     }
   }
   async function loadBooks() {
-    setBooksError(false);
+    setBooksError('');
     const [written, drawings] = await Promise.allSettled([
       request<Work[]>(endpoint + '/works', {cache:'no-store'}),
       api.listCreativeDrafts(),
     ]);
-    setBooksError(written.status === 'rejected' || drawings.status === 'rejected');
+    const errors = [];
+    if (written.status === 'rejected') errors.push(
+      written.reason instanceof ApiError ? written.reason.message : '文字作品读取失败，请刷新。'
+    );
+    if (drawings.status === 'rejected') errors.push('画稿读取失败，请刷新。');
+    setBooksError(errors.join('。'));
     setBooks([
       ...(written.status === 'fulfilled' ? written.value.map(w => ({...w,written:true})) : []),
       ...(drawings.status === 'fulfilled' ? drawings.value.drafts.map(d => ({
@@ -158,7 +163,8 @@ export function ActionTests() {
     ]);
   }
   const button = <button className="button button--small" disabled={!!busy} onClick={() => {
-    setFeatures([]); select(id); setResults({}); setBooks(undefined); setBooksError(false); refresh(n => n + 1);
+    if (result?.requestId && result.status === 'unknown') void recheck(result.requestId);
+    setBooks(undefined); setBooksError(''); refresh(n => n + 1);
   }}>刷新</button>;
   const header = <Header title="功能测试">{button}</Header>;
   if (!item) return <>{header}<p role="status">{failed ? '暂时无法读取测试项，请刷新。' : '正在读取…'}</p></>;
@@ -175,7 +181,7 @@ export function ActionTests() {
           <h3>{g}</h3>
           {shown.filter(f => f.group === g).map(f => <div key={f.id} className="at-row">
             <button aria-pressed={item.id === f.id} onClick={() => select(f.id)}>{f.name}
-              {f.blocked && !count(f) && <small>未接入</small>}
+              {f.blocked && !count(f) && <small>{f.id === 'image' ? '未接入' : '条件不足'}</small>}
             </button>{badge(f)}
           </div>)}
         </div>)}
@@ -183,7 +189,7 @@ export function ActionTests() {
         <select aria-label="选择功能" value={item.id} onChange={e => select(e.target.value)}>
           {unique(features.map(f => f.group)).map(g => <optgroup key={g} label={g}>
             {features.filter(f => f.group === g).map(f => <option key={f.id} value={f.id}>
-              {f.name}{count(f) ? ' · 24 小时内失败 ' + count(f) + ' 次' : f.blocked ? ' · 未接入' : ''}
+              {f.name}{count(f) ? ' · 24 小时内失败 ' + count(f) + ' 次' : f.blocked ? (f.id === 'image' ? ' · 未接入' : ' · 条件不足') : ''}
             </option>)}
           </optgroup>)}
         </select>
@@ -195,6 +201,7 @@ export function ActionTests() {
               onClick={() => item.warning ? setConfirm(true) : void run(item)}>测试</button>
           </div>
           <p>{item.description}</p>
+          {failed && <p className="sys-alert" role="status">刷新失败，请稍后重试。当前显示的是上次读取的条件。</p>}
           {item.blocked ? <p className="sys-alert">{item.blocked}</p> : noChoice ?
             <p className="sys-alert">当前没有可用的{item.input}，请检查授权与来源后刷新。</p> : item.choices &&
             <div className="at-fields">
@@ -220,7 +227,7 @@ export function ActionTests() {
           <div className="sys-controls"><h2>查看作品</h2>
             <button className="button button--small" onClick={loadBooks}>{books ? '刷新作品' : '浏览作品'}</button>
           </div>
-          {booksError && <p>部分作品读取失败，请刷新。</p>}
+          {booksError && <p role="status">{booksError}</p>}
           {books && (books.length ? <div className="at-books">{books.map((b,i)=>
             <button key={i} className="sys-row" onClick={()=>setWork(b)}><small>{b.written?'文字':b.image?'图片':'画稿'}</small>{b.written ? b.text.trim().slice(0,32) || b.title : b.title}</button>)}</div> : !booksError && <p>暂无作品。</p>)}
         </section>

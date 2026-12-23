@@ -8,11 +8,13 @@ for a successful retry (bytes are reread and compared).
 from __future__ import annotations
 
 import ast
+import errno
 import hashlib
 import os
 import re
 import stat
 from contextlib import contextmanager
+from dataclasses import dataclass
 from pathlib import Path
 
 MAX_BYTES = 8192
@@ -55,8 +57,66 @@ def writable(root: Path, actor: str) -> bool:
         return False
 
 
+@dataclass(frozen=True)
+class DeskStatus:
+    files: tuple[str, ...] = ()
+    read_error: str = ""
+    write_error: str = ""
+
+
+class WorkVersionConflict(ValueError):
+    """An immutable version changed or already contains different bytes."""
+
+
+def failure_reason(exc: Exception, action: str) -> str:
+    """Bounded owner-facing evidence, excluding paths, filenames and text."""
+    stage = "作品保存或回读" if action == "save_work" else "作品读取"
+    if isinstance(exc, WorkVersionConflict):
+        return "作品版本与预期不符，未确认本次内容"
+    if isinstance(exc, PermissionError):
+        return f"{stage}时权限不足，请检查作品区的访问权限"
+    if isinstance(exc, FileNotFoundError):
+        return f"{stage}未完成，目录或文件已不存在"
+    if isinstance(exc, OSError) and exc.errno == errno.EROFS:
+        return "作品区所在的文件系统是只读的，未完成保存"
+    if isinstance(exc, OSError) and exc.errno in (errno.ENOSPC, errno.EDQUOT):
+        return "作品区存储空间或配额不足，未完成保存"
+    if isinstance(exc, UnicodeError):
+        return "作品无法按 UTF-8 文本读取"
+    if isinstance(exc, ValueError):
+        return f"{stage}未通过格式、大小或范围检查"
+    return f"{stage}失败，请检查目录和存储状态"
+
+
+def inspect_desk(root: Path, actor: str) -> DeskStatus:
+    """Inspect without creating a directory, probe file, or a new version."""
+    try:
+        with _desk(root, actor) as folder:
+            if not os.access(".", os.X_OK, dir_fd=folder):
+                return DeskStatus(read_error="服务没有访问作品区的权限")
+            files = tuple(_inventory(folder))
+            if os.fstatvfs(folder).f_flag & os.ST_RDONLY:
+                problem = "作品区所在的文件系统是只读的"
+            elif not os.access(".", os.W_OK, dir_fd=folder):
+                problem = "服务没有写入作品区的权限"
+            else:
+                problem = ""
+            return DeskStatus(files, write_error=problem)
+    except FileNotFoundError:
+        return DeskStatus(read_error="当前角色尚未配置专属作品区")
+    except PermissionError:
+        return DeskStatus(read_error="服务没有读取作品区的权限")
+    except (OSError, ValueError, NotImplementedError):
+        return DeskStatus(read_error="作品区无法读取，请检查目录或挂载状态")
+
+
 def inventory(root: Path, actor: str) -> list[str]:
-    with _desk(root, actor) as directory, os.scandir(directory) as listing:
+    with _desk(root, actor) as directory:
+        return _inventory(directory)
+
+
+def _inventory(directory: int) -> list[str]:
+    with os.scandir(directory) as listing:
         versions = []
         for entry in listing:
             if not _NAME.fullmatch(entry.name):
@@ -103,7 +163,7 @@ def saved_text(root: Path, actor: str, file: str, digest: str) -> str:
     with _desk(root, actor) as folder:
         data = _read(folder, file)
     if hashlib.sha256(data).hexdigest() != digest:
-        raise ValueError("作品版本已变化")
+        raise WorkVersionConflict("作品版本已变化")
     return data.decode("utf-8")
 
 
@@ -140,7 +200,7 @@ def perform(root: Path, actor: str, activity: str, revision: int, choice: dict, 
                     os.fsync(handle.fileno())
             actual = _read(folder, file, derived=derived)
             if actual != data:
-                raise ValueError("已有版本与本次内容不一致，没有覆盖")
+                raise WorkVersionConflict("已有版本与本次内容不一致，没有覆盖")
             summary = "已保存作品新版本并逐字读回"
         else:
             requested = choice.get("file")

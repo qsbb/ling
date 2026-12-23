@@ -326,7 +326,10 @@ async def targets(settings, feature=None):
 
 
 async def catalog(settings):
+    from .life import creation_issues
+
     choices = await targets(settings)
+    blocked = await creation_issues(settings)
     items = []
     for feature, group, name, intent, description, warning in FEATURES:
         item = dict(
@@ -337,6 +340,8 @@ async def catalog(settings):
             description=description,
             warning=warning,
         )
+        if feature in blocked:
+            item["blocked"] = blocked[feature]
         if feature == "image":
             item["blocked"] = "当前自主创作只能保存画稿，尚未接入自主生图。"
         if feature in choices:
