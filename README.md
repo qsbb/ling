@@ -25,7 +25,7 @@ git clone --depth 1 https://github.com/qsbb/ling.git ling && cd ling && bash dep
 1. 打开安装结束时显示的控制台地址。全新源码安装默认使用宿主端口 `18080`。服务默认提供 HTTP，面向公网访问前请先配置 [HTTPS 反向代理](docs/DEPLOYMENT.md#91-启用-tls自己前置反代)。
 2. 在安装目录执行 `bash deploy/install.sh --logs api`，用默认账号 `ling` 和日志中的随机初始密码登录，按提示改密。请勿分享含口令的日志。
 3. 在「系统 → 模型与生成」添加[供应商和模型](docs/DEPLOYMENT.md#3-设置模型唯一入口)，单独保存密钥。点「分配职责」，给「日常对话」选模型，再点「核对改动 → 保存并生效」。
-4. 在 Web 新建会话，发一条消息确认模型可以回复。再按需配置[人设、记忆与工具](docs/FEATURES.md)，或接入 [QQ 官方机器人](docs/DEPLOYMENT.md#64-qq-官方机器人qq-开放平台--qq-bot) 和 [OneBot V11](docs/DEPLOYMENT.md#6-接入-qqonebot-v11)。OneBot 需要另行运行 NapCat 等兼容端。
+4. 在 Web 新建会话，发一条消息确认模型可以回复。再按需配置[人设、记忆与工具](docs/FEATURES.md)，或接入 [QQ 官方机器人](docs/DEPLOYMENT.md#64-qq-官方机器人qq-开放平台--qq-bot) 和 [OneBot V11](docs/DEPLOYMENT.md#6-接入-qqonebot-v11)。OneBot 需要另行运行 NapCat 等兼容端。自定义形象、音箱或消息客户端可使用[通用接入器与示例](docs/UNIVERSAL-CONNECTOR.md)。
 
 从一个对话模型开始就能体验日程、行动和记忆。要分开用模型，在「系统 → 模型与生成 → 职责与生成」为生活规划、自主行为、语言与互动、反思记忆、感知与语音选择首选模型和可选的回退模型。发布前可核对跟随变化。查看[选型、回退边界与今日用量](docs/DEPLOYMENT.md#3-设置模型唯一入口)。
 
