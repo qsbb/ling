@@ -24,12 +24,12 @@ async def test_platform_silence_retains_only_the_read_original_once(logged_in, m
     env = logged_in
     group = mode in {"group", "closed"}
     if group:
-        fake = await _setup(env, required=False, debug=True)
+        fake = await _setup(env, debug=True)
         payload = _group("[CQ:at,qq=10001]" + INPUT)
         if mode == "closed":
             cfg = await env.client.put("/v1/settings/draft", json={"dialogue": {
                 "group_reply_delivery_enabled": False, "direct_inbound_debug": True,
-                "group_mention_requires_reply": False, "rest_may_skip": False,
+                "rest_may_skip": False,
             }})
             assert cfg.status_code == 200
             publish = await env.client.post("/v1/settings/publish", json={"revision": cfg.json()["revision"]})
@@ -39,7 +39,10 @@ async def test_platform_silence_retains_only_the_read_original_once(logged_in, m
         im._install(env, fake)
         await im._bind(env)
         payload = im._event_body(message=INPUT)
-    choices = im._ChoiceRouter(env.app.state.router, respond=mode == "closed", reason="只是听着")
+    choices = im._ChoiceRouter(
+        env.app.state.router, respond=mode == "closed",
+        reason="想参与" if mode == "closed" else "只是听着",
+    )
     monkeypatch.setattr(env.app.state, "router", choices)
     if mode == "unread":
         async def skip(*args, **kwargs):
@@ -51,7 +54,8 @@ async def test_platform_silence_retains_only_the_read_original_once(logged_in, m
     content = draft.read_bytes()
     result = await _post(env, payload)
     assert result["decision"] == ("reply" if mode == "closed" else "silence") and not fake.sent
-    assert bool(choices.choice_calls) == (mode != "unread")
+    expected = [] if mode == "unread" else ["dialogue.group" if group else "life.action"]
+    assert [call["profile"] for call in choices.choice_calls] == expected
     async with independent_session_scope() as db:
         original, = (await db.scalars(select(Message))).all()
         assert original.turn_id is None and original.handled_as == "ignored"

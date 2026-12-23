@@ -14,6 +14,8 @@ from sqlalchemy import update
 from ling.infra.db import session_scope
 from ling.infra.models import Window
 from tests.integration.conftest import TestEnv, read_sse
+from tests.integration.test_onebot_loop import _ChoiceRouter
+from tests.integration.test_tools_turn_wiring import _draft, _publish
 
 pytestmark = pytest.mark.w0_web
 
@@ -56,40 +58,72 @@ async def test_group_plain_chat_gets_silence_not_empty_wait(logged_in: TestEnv) 
     assert not [m for m in listing.json()["messages"] if m["role"] == "actor"]
 
 
-async def test_group_mention_forces_reply(logged_in: TestEnv) -> None:
+async def test_group_mention_lets_the_model_choose_to_reply(logged_in: TestEnv) -> None:
     session_id = await _group_window(logged_in)
     events = await _send(logged_in.client, session_id, "ling 你觉得呢？")
+    assert events[0][1]["model_status"] == "ok"
+    assert events[0][1]["decision_hard"] is False
     completed = events[-1][1]
     assert completed["decision"] == "reply"
     assert completed["message"] is not None
     assert "测试模式" in completed["message"]["text"]
 
 
-async def test_private_chat_never_silent(logged_in: TestEnv) -> None:
-    """私聊对角色直接说话，不能沉默（会被当成坏了）。"""
+@pytest.mark.parametrize("group", [False, True], ids=["private", "mention"])
+async def test_direct_address_can_still_get_model_silence(
+    logged_in: TestEnv, monkeypatch: pytest.MonkeyPatch, group: bool,
+) -> None:
+    choices = _ChoiceRouter(logged_in.app.state.router, respond=False)
+    monkeypatch.setattr(logged_in.app.state, "router", choices)
+    if group:
+        session_id = await _group_window(logged_in)
+    else:
+        session_id = (
+            await logged_in.client.post("/v1/sessions", json={"title": "私聊"})
+        ).json()["session_id"]
+    events = await _send(logged_in.client, session_id, "ling 你觉得呢？" if group else "你好")
+    assert [c["profile"] for c in choices.choice_calls] == ["dialogue.group" if group else "life.action"]
+    completed = events[-1][1]
+    assert completed["model_status"] == "ok" and completed["decision_hard"] is False
+    assert completed["decision"] == "silence" and completed["message"] is None
+
+
+async def test_private_unresolved_choice_stays_pending_until_generation(logged_in: TestEnv) -> None:
+    """测试模型回显私聊文本，独立判断没有有效结论，正文生成后才知道是否回复。"""
     session_id = (
         await logged_in.client.post("/v1/sessions", json={"title": "私聊"})
     ).json()["session_id"]
     events = await _send(logged_in.client, session_id, "在吗")
+    assert events[0][1]["decision"] == "pending"
+    assert events[0][1]["decision_hard"] is False
     assert events[-1][1]["decision"] == "reply"
     assert events[-1][1]["message"] is not None
 
 
-async def test_group_flood_is_throttled_but_mention_still_answers(
-    logged_in: TestEnv,
+async def test_group_limit_blocks_plain_chat_but_still_allows_choice_on_mention(
+    logged_in: TestEnv, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """群内连发会触发静默，但被点名仍然必须答（硬规则）。"""
+    """模型愿意回复时，普通消息受限，点名仍可参与判断。"""
+    budget = 3
+    await _publish(logged_in, await _draft(logged_in, {"dialogue": {"group_turn_budget": budget}}))
+    choices = _ChoiceRouter(logged_in.app.state.router, respond=True)
+    monkeypatch.setattr(logged_in.app.state, "router", choices)
     session_id = await _group_window(logged_in)
-    # 连续三次点名，耗尽预算
-    for i in range(3):
-        await _send(logged_in.client, session_id, f"ling 第{i}次点名")
+    for i in range(budget):
+        reply = await _send(logged_in.client, session_id, f"ling 第{i}次点名")
+        assert reply[-1][1]["decision"] == "reply" and reply[-1][1]["message"] is not None
 
-    # 第四次普通发言：触发静默
     events = await _send(logged_in.client, session_id, "随便聊聊")
     assert events[-1][1]["decision"] == "silence"
+    assert events[-1][1]["decision_hard"] is True
+    assert events[-1][1]["model_status"] == "not_asked"
+    assert "上限" in events[-1][1]["decision_reason"]
+    assert [c["profile"] for c in choices.choice_calls] == ["dialogue.group"] * budget
 
-    # 再次点名：硬规则仍然回答（豁免频率限制）
     mentioned = await _send(logged_in.client, session_id, "ling 这个你必须回答")
+    assert len(choices.choice_calls) == budget + 1
+    assert mentioned[0][1]["model_status"] == "ok"
+    assert mentioned[0][1]["decision_hard"] is False
     assert mentioned[-1][1]["decision"] == "reply"
 
 
@@ -100,29 +134,23 @@ async def test_group_silence_has_silent_ack_hint(logged_in: TestEnv) -> None:
     assert events[-1][1]["silent_ack"] == "react"
 
 
-async def test_decision_reason_present_on_reply(logged_in: TestEnv) -> None:
-    """回答也要说明为什么回答（可审计"为什么说/没说"）。
-
-    注意 ``decision_hard`` 的语义变了：私聊的"回"现在是**选择**而非硬规则
-    （`private_may_stay_silent` 默认开启，用户可以要求她真的能沉默）。
-    所以这里断言的是"能解释为什么"，而不是"一定是硬规则"——
-    后者等于把"私聊必回"写死回测试里。
-    """
+async def test_decision_reason_present_on_reply(
+    logged_in: TestEnv, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """独立判断已选择回复时，首帧应给出模型判断及其理由。"""
+    choices = _ChoiceRouter(logged_in.app.state.router, respond=True, reason="想打个招呼")
+    monkeypatch.setattr(logged_in.app.state, "router", choices)
     session_id = (
         await logged_in.client.post("/v1/sessions", json={"title": "可解释"})
     ).json()["session_id"]
     events = await _send(logged_in.client, session_id, "你好")
+    assert [c["profile"] for c in choices.choice_calls] == ["life.action"]
     started = events[0][1]
     assert started["decision"] == "reply"
-    assert started["decision_reason"]
-    # 决策来源必须可见：模型参与了没有、还是走的硬规则
-    assert started["model_status"] in {
-        "ok",
-        "not_asked",
-        "unbound",
-        "error",
-        "overridden",
-    }, started["model_status"]
+    assert started["decision_reason"] == "想打个招呼"
+    assert started["model_status"] == "ok"
+    assert started["decision_hard"] is False
+    assert events[-1][1]["decision"] == "reply" and events[-1][1]["message"] is not None
 
 
 async def test_silence_records_how_the_message_was_handled(logged_in: TestEnv) -> None:
