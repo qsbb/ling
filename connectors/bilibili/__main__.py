@@ -14,6 +14,7 @@ from typing import Any
 import httpx
 
 from ling.domains.world.danmaku_digest import BiliPollBackoff
+from ling.ops.transport import transport_problem
 
 logger = logging.getLogger(__name__)
 PLATFORM_EVENTS = {"live_start", "live_end"}
@@ -80,16 +81,32 @@ class Forwarder:
         now = datetime.now(UTC)
         response = await self.room_http.get(ROOM_INFO, params={"room_id": room_id})
         if response.status_code == 429:
-            self.room_backoff.record_error(status_code=429)
+            delay = self.room_backoff.record_error(status_code=429)
+            logger.warning("B 站房间查询被限流（HTTP 429），%g 秒后重试", delay)
             return None
         response.raise_for_status()
         body = response.json()
+        if not isinstance(body, dict):
+            logger.warning("B 站房间状态响应不是 JSON 对象")
+            return None
         if self.room_backoff.is_rate_limit_error(body.get("code")):
-            self.room_backoff.record_error(body.get("code"))
+            delay = self.room_backoff.record_error(body.get("code"))
+            logger.warning("B 站房间查询被限流，%g 秒后重试", delay)
+            return None
+        if body.get("code") != 0:
+            code = body.get("code")
+            if type(code) is int and abs(code) < 10**7:
+                logger.warning("B 站房间查询失败（错误码 %d）", code)
+            else:
+                logger.warning("B 站房间查询未返回有效状态码")
             return None
         data = body.get("data") or {}
+        if not isinstance(data, dict) or str(data.get("room_id")) != room_id:
+            logger.warning("B 站返回的房间号缺失或与配置不符")
+            return None
         live = data.get("live_status")
-        if body.get("code") != 0 or str(data.get("room_id")) != room_id or live not in {0, 1, 2}:
+        if type(live) is not int or live not in {0, 1, 2}:
+            logger.warning("B 站没有返回有效的直播状态")
             return None
         self.room_backoff.record_success()
         return {
@@ -99,13 +116,16 @@ class Forwarder:
 
     async def run(self) -> None:
         sent_platform: tuple[str, str] | None = None
+        last_problem: str | None = None
         while True:
+            step = "读取直播会话"
             try:
                 response = await self.http.get(f"{self.path}/session", headers=self.headers(b""))
                 response.raise_for_status()
                 source = response.json()
                 self.session_id = source["session_id"]
                 self.room_id = source["room_id"]
+                step = "上报 B 站事件"
                 if self.platform:
                     event, session_id = self.platform
                     key = (session_id, event["event_id"])
@@ -115,8 +135,8 @@ class Forwarder:
                 if self.session_id is not None and self.room_id is not None and monotonic() >= self.next_probe:
                     try:
                         state = await self.room_status(self.room_id)
-                    except (httpx.HTTPError, ValueError):
-                        logger.info("暂时无法核对 B 站房间状态")
+                    except (httpx.HTTPError, ValueError) as exc:
+                        logger.warning("无法核对 B 站房间状态，%s", transport_problem(exc))
                     else:
                         if state:
                             await self._post(state, self.session_id)
@@ -129,9 +149,16 @@ class Forwarder:
                     item, queued_session_id = self.queue.get_nowait()
                     if queued_session_id and queued_session_id == self.session_id and item["room_id"] == self.room_id:
                         await self._post(item, queued_session_id)
-            except httpx.HTTPError:
+            except (httpx.HTTPError, ValueError, KeyError, TypeError) as exc:
                 self.session_id = None
-                logger.warning("暂时无法向 Ling 上报 B 站事件，请检查接入器状态和凭据")
+                problem = f"{step}失败，{transport_problem(exc)}"
+                if isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code == 409:
+                    problem = f"{step}失败，接入器已停用（HTTP 409）"
+                if problem != last_problem:
+                    logger.warning("%s", problem)
+                last_problem = problem
+            else:
+                last_problem = None
             await asyncio.sleep(0.5)
 
 

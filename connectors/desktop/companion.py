@@ -21,6 +21,7 @@ from ling.contracts.desktop import (
     DesktopReportResult,
     normalize_note,
 )
+from ling.ops.transport import transport_problem
 
 logger = logging.getLogger(__name__)
 
@@ -112,17 +113,21 @@ class DesktopCompanion:
 
     async def run(self) -> None:
         connected = False
+        last_problem: str | None = None
         while True:
             try:
                 await self.tick()
             except (httpx.HTTPError, TimeoutError) as exc:
                 if isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code < 500:
                     raise
-                if connected:
-                    logger.warning("Ling 暂不可达，已放弃当前尝试")
+                problem = transport_problem(exc)
+                if last_problem != problem:
+                    logger.warning("伴生端连接 Ling 失败，%s，已放弃当前尝试", problem)
+                last_problem = problem
                 connected = False
             else:
                 if not connected:
                     logger.info("已连接 Ling，等待记事本任务")
                 connected = True
+                last_problem = None
             await asyncio.sleep(2)

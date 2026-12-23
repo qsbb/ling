@@ -13,6 +13,11 @@ from pathlib import Path
 import httpx
 
 from connectors.desktop.companion import DesktopCompanion
+from ling.ops.transport import transport_problem
+
+
+class CopyMismatch(ValueError):
+    """The local copy did not match the requested checkpoint."""
 
 
 async def _run(url: httpx.URL, token: str, review: list[str] | None = None) -> None:
@@ -24,7 +29,7 @@ async def _run(url: httpx.URL, token: str, review: list[str] | None = None) -> N
         if review:
             from connectors.desktop.checkpoint import verify_copy
             if not await verify_copy(http, review[0], Path(review[1])):
-                raise ValueError("所选作品与断点不符")
+                raise CopyMismatch
             print("已在这台设备核对相同版本；没有改写文件。")
             return
         from connectors.desktop.windows import WindowsNotepad
@@ -57,13 +62,13 @@ def main() -> int:
         asyncio.run(_run(url, token, args.verify_copy))
     except KeyboardInterrupt:
         return 0
-    except httpx.HTTPStatusError as exc:
-        if exc.response.status_code == 401:
+    except CopyMismatch:
+        print("无法核对作品断点，请确认所选文件可读且名称和内容与该版本一致。", file=sys.stderr)
+    except (httpx.HTTPError, OSError, ValueError, KeyError, TypeError) as exc:
+        if isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code == 401:
             print("配对已失效。请核对 Ling 地址和令牌。", file=sys.stderr)
         else:
-            print(f"Ling 拒绝伴生端请求（HTTP {exc.response.status_code}）。", file=sys.stderr)
-    except (ValueError, OSError):
-        print("伴生端无法启动或收到不兼容的响应。", file=sys.stderr)
+            print(f"伴生端操作失败，{transport_problem(exc)}。", file=sys.stderr)
     else:
         return 0
     return 1

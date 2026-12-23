@@ -15,8 +15,14 @@ from tempfile import TemporaryDirectory
 import httpx
 
 from connectors.stage.obs import ObsStage, Playback, StageError
+from ling.ops.transport import transport_problem
 
 logger = logging.getLogger(__name__)
+
+
+def stage_problem(exc: Exception) -> str:
+    # StageError messages come from the local OBS/VTS checks, never remote bodies.
+    return str(exc) if isinstance(exc, StageError) else transport_problem(exc)
 
 
 class StageAgent:
@@ -58,9 +64,9 @@ class StageAgent:
             while True:
                 try:
                     await self.tick(stage)
-                except httpx.HTTPError:
+                except httpx.HTTPError as exc:
                     await self._cancel_speech()
-                    logger.warning("Ling 暂不可达，直播电脑仍按本场时限监控 OBS")
+                    logger.warning("舞台无法与 Ling 通信，%s。仍按本场时限监控 OBS", stage_problem(exc))
                     await asyncio.sleep(2)
                 await asyncio.sleep(0.4 if self.session_id else 2)
         finally:
@@ -155,9 +161,14 @@ class StageAgent:
             self.ready = True
 
     async def _start(self, stage: ObsStage) -> str:
-        if not self.stream_server or not self.deadline or self._seconds_left(self.deadline) <= 0:
+        if not self.stream_server:
+            logger.warning("未配置本场允许使用的 OBS 推流地址")
+            return "blocked"
+        if not self.deadline or self._seconds_left(self.deadline) <= 0:
+            logger.warning("缺少有效的开播时限，未启动推流")
             return "blocked"
         if await stage.stream_server() != self.stream_server:
+            logger.warning("OBS 推流地址与本场授权不一致，未启动推流")
             return "blocked"
         before = stage.output_serial
         try:
@@ -175,7 +186,7 @@ class StageAgent:
                             return "started"
                     await asyncio.sleep(0.25)
         except Exception as exc:
-            logger.warning("OBS 开播回执待核对，类型=%s", type(exc).__name__)
+            logger.warning("OBS 开播回执待核对，%s", stage_problem(exc))
             return "uncertain"
 
     def _owns(self, stage: ObsStage, status: dict) -> bool:
@@ -255,5 +266,5 @@ class StageAgent:
         except asyncio.CancelledError:
             result = Playback("interrupted", 0)
         except Exception as exc:
-            logger.warning("播放中断，类型=%s", type(exc).__name__)
+            logger.warning("播放中断，%s", stage_problem(exc))
         return {"speech_id": identity, "state": result.state, "played_ms": result.played_ms}

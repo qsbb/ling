@@ -9,7 +9,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from connectors.stage.client import connect_stage
-from connectors.stage.daemon import StageAgent
+from connectors.stage.daemon import StageAgent, stage_problem
 from connectors.stage.obs import Program, StageError
 
 
@@ -58,7 +58,7 @@ async def _daemon(args: argparse.Namespace) -> None:
                         async with _connect(args) as stage:
                             await agent.run(stage)
                     except Exception as exc:
-                        logging.warning("舞台连接中断，类型=%s，将重试", type(exc).__name__)
+                        logging.warning("舞台连接中断，%s，将重试", stage_problem(exc))
                         agent.ready = False
                         await asyncio.sleep(2)
     except Timeout as exc:
@@ -91,8 +91,8 @@ def main() -> None:
         asyncio.run(_daemon(args) if args.server else _preview(args))
     except KeyboardInterrupt:
         return
-    except (StageError, OSError, TimeoutError) as exc:
-        parser.exit(1, f"{exc}\n")
+    except (StageError, OSError, ValueError) as exc:
+        parser.exit(1, f"{stage_problem(exc)}\n")
 
 
 if __name__ == "__main__":
