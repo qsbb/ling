@@ -17,7 +17,7 @@ from ling.domains.conversation.recall import RECALL_WINDOW_SECONDS
 from ling.infra.db import session_scope
 from ling.infra.models import DeliveryReceiptRow, Message, Operation, Window
 from ling.kernel import self_recall
-from ling.kernel.autonomy import CHOICE_PROMPT
+from ling.kernel.autonomy import CHOICE_PROMPT, PRIVATE_PROFILE
 from ling.kernel.context import SELF_RECALLED_NOTE
 from ling.kernel.self_recall import execute_recall, offer_recall
 from ling.models.fake import FakeProvider
@@ -41,10 +41,13 @@ def _content(messages, role=None):
 @dataclass
 class Dialogue:
     replies: list[str] = field(default_factory=list)
+    choice: str | None = None
+    choice_inputs: list[str] = field(default_factory=list)
     decisions: list[tuple[str, str | None]] = field(default_factory=list)
     calls: list[str] = field(default_factory=list)
     language_inputs: list[str] = field(default_factory=list)
     behavior_inputs: list[dict] = field(default_factory=list)
+    behavior_prompts: list[str] = field(default_factory=list)
     routes: list[tuple] = field(default_factory=list)
     before_decision_end: Callable[[], Awaitable[None]] | None = None
 
@@ -80,11 +83,16 @@ def dialogue(monkeypatch):
         system = _content(request.messages, "system")
         if BEHAVIOR in system:
             d.calls.append("behavior")
+            d.behavior_prompts.append(_content(request.messages))
             data = json.loads(_content(request.messages, "user"))
             d.behavior_inputs.append(data)
             text, finish = d.decisions.pop(0)
             if finish == "timeout":
                 raise ModelError(ModelErrorKind.timeout, "行为调用模拟超时")
+        elif d.choice is not None and request.profile == PRIVATE_PROFILE and CHOICE_PROMPT in system:
+            d.calls.append("choice")
+            d.choice_inputs.append(_content(request.messages))
+            text, finish = d.choice, "stop"
         elif request.profile == "dialogue.fast" and CHOICE_PROMPT not in system:
             d.calls.append("language")
             d.language_inputs.append(_content(request.messages))
@@ -125,7 +133,10 @@ async def _web(env, window_id, key, *, text=QUESTION, expected="turn.completed",
     return events
 
 
-async def test_recall_uses_published_behavior_but_not_expression_or_author_notes(logged_in, dialogue):
+@pytest.mark.parametrize("valid_choice", [True, False], ids=["separate", "fallback"])
+async def test_recall_uses_published_behavior_but_not_expression_or_author_notes(
+    logged_in, dialogue, valid_choice,
+):
     from tests.integration.test_persona_profiles import _activate, _draft, _publish, _save
 
     client = logged_in.client
@@ -136,17 +147,26 @@ async def test_recall_uses_published_behavior_but_not_expression_or_author_notes
         {"id": "hidden", "audience": "owner", "text": "作者私藏的月相表。"},
     ])
     await _activate(client, await _publish(client, path, draft))
+    dialogue.choice = '{"respond":true}' if valid_choice else '{"respond":true'
     dialogue.replies.extend(["金黄色。", "浅绿色。"])
     dialogue.decisions.append((CONTINUE, "stop"))
     wid = await new_window(logged_in)
-    await _web(logged_in, wid, "first")
-    await _web(logged_in, wid, "second")
+    for key in ("first", "second"):
+        events = await _web(logged_in, wid, key)
+        assert events[0][1]["decision"] == ("reply" if valid_choice else "pending")
+        assert events[0][1]["model_status"] == ("ok" if valid_choice else "error")
+        assert events[-1][1]["decision"] == "reply"
+    assert dialogue.calls == ["choice", "language", "choice", "behavior", "language"]
     dialogue.check_behavior()
     decision = dialogue.behavior_inputs[-1]["persona"]
-    language = dialogue.language_inputs[-1]
-    assert "核对星历" in decision and "核对星历" in language
-    assert "海棠花" in language and "海棠花" not in decision
-    assert "私藏的月相表" not in decision + language
+    assert "核对星历" in decision
+    for prompt in [*dialogue.choice_inputs, *dialogue.behavior_prompts]:
+        assert "核对星历" in prompt
+        assert "海棠花" not in prompt and "私藏的月相表" not in prompt
+    for language in dialogue.language_inputs:
+        assert "核对星历" in language and "私藏的月相表" not in language
+        # 独立判断失败时，正文也要决定是否开口，仍须排除仅供表达的资料。
+        assert ("海棠花" in language) is valid_choice
 
 
 async def test_autonomous_web_recall_freezes_visible_target_and_replays_receipt(logged_in, dialogue):
