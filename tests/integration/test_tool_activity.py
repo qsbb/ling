@@ -10,6 +10,7 @@ from ling.infra.db import session_scope
 from ling.infra.models import ActivityRow, PromptSnapshot, Window, utcnow
 from tests.integration.conftest import read_sse
 from tests.integration.test_tools_turn_wiring import _bind_model, _reply_text
+from tests.integration.test_tools_turn_wiring import accept_command as accept_command
 from tests.integration.test_tools_turn_wiring import endpoint as endpoint
 
 pytestmark = pytest.mark.asyncio
@@ -32,8 +33,25 @@ async def _change(env, wid, revision, paused):
     return await env.client.put(f"{BASE}/windows/{wid}", json={"revision": revision, "paused": paused})
 
 
-async def test_paused_window_keeps_local_tools_and_never_replays(logged_in, endpoint):
+async def test_paused_window_keeps_local_tools_and_never_replays(
+    logged_in, endpoint, accept_command, monkeypatch
+):
+    import json
+    from unittest.mock import AsyncMock
+
+    from ling.capabilities import tool_plugins
+
     env = logged_in
+    browser = AsyncMock(return_value=[])
+    plugin = AsyncMock(return_value="已查阅目录")
+    monkeypatch.setattr(web_search, "search_browser", browser)
+    monkeypatch.setattr(tool_plugins, "_invoke", plugin)
+    manifest = env.settings.data_dir / tool_plugins.MANIFEST_NAME
+    manifest.write_text(json.dumps({
+        "schema_version": "v1",
+        "plugins": [{"id": "catalog", "name": "目录", "enabled": True, "model_callable": True,
+                     "endpoint": "https://plugin.example.test/call"}],
+    }))
     await _bind_model(env, search_sources=None)
     wid = await _window(env)
     await _turn(env, wid)
@@ -50,21 +68,43 @@ async def test_paused_window_keeps_local_tools_and_never_replays(logged_in, endp
     assert (await _change(env, wid, 0, False)).status_code == 409
     assert (await env.client.get(BASE)).json()["limits"][0]["window_id"] == wid
     endpoint.requests.clear()
-    assert "暂停联网" in await _turn(env, wid, "b", "/search 显示器")
-    assert endpoint.requests == []
+    commands = (
+        ("b", "/search 显示器", "web_search", {"source": "browser"}),
+        ("p", "/plugin catalog 书目", "plugin_catalog", {}),
+    )
+    for nonce, text, name, args in commands:
+        accept_command(text)
+        endpoint.tool_name, endpoint.arguments = name, args
+        assert "暂停联网" in await _turn(env, wid, nonce, text)
+        assert endpoint.requests == []
+    browser.assert_not_awaited()
+    plugin.assert_not_awaited()
+    endpoint.tool_name, endpoint.arguments = "clock_now", {"tz": "Asia/Shanghai"}
     for target, internet in ((wid, False), (await _window(env), True)):
         endpoint.requests.clear()
-        await _turn(env, target, "c")
+        assert "Asia/Shanghai 当前时间" in await _turn(env, target, "c")
         first = next(request for request in endpoint.requests if request.get("tools"))
         names = {tool["function"]["name"] for tool in first["tools"]}
         assert "clock_now" in names and ("web_search" in names) == internet
+        assert ("plugin_catalog" in names) == internet
     endpoint.requests.clear()
     assert (await _change(env, wid, 1, False)).json()["revision"] == 2
     assert not (await env.client.get(BASE)).json()["limits"]
     assert endpoint.requests == []
+    for nonce, text, _, _ in commands:
+        assert "暂停联网" in await _turn(env, wid, nonce, text)
+    assert endpoint.requests == []
+    browser.assert_not_awaited()
+    plugin.assert_not_awaited()
     await _turn(env, wid, "d")
     first = next(request for request in endpoint.requests if request.get("tools"))
     assert "web_search" in {t["function"]["name"] for t in first["tools"]}
+    for nonce, text, name, args in commands:
+        accept_command(text)
+        endpoint.tool_name, endpoint.arguments = name, args
+        await _turn(env, wid, "new-" + nonce, text)
+    browser.assert_awaited_once_with("显示器")
+    plugin.assert_awaited_once_with(tool_plugins.load_tool_plugins(env.settings.data_dir)[0], "书目")
 
 
 @pytest.mark.parametrize("case", ["pause", "resume", "emergency_resume"])
