@@ -130,15 +130,14 @@ async def execute(app, settings, config, feature: str, request_id: str, target_i
         )
         if current:
             return run.block("已有请求处理中或等待回执，请先核对调用记录")
-        db.add(
-            Operation(
-                id=run.id,
-                actor_id=actor,
-                kind=KIND,
-                state="running",
-                payload={"feature": feature, "scope": scope},
-            )
+        reservation = dict(
+            id=run.id,
+            actor_id=actor,
+            kind=KIND,
+            payload={"feature": feature, "scope": scope},
+            created_at=utcnow(),
         )
+        db.add(Operation(**reservation, state="running"))
     try:
         result = await perform(app, settings, config, run)
     except Exception as exc:
@@ -155,6 +154,19 @@ async def execute(app, settings, config, feature: str, request_id: str, target_i
             result = run.block("未能启动，请检查当前配置与授权")
     async with session_scope() as db:
         record = await db.get(Operation, run.id, with_for_update=True)
+        if record is None:
+            # Restore only the replay guard, without overwriting a concurrent reservation.
+            await lock_scope(db, "action-tests:" + actor)
+            if await db.get(Operation, run.id) is None:
+                db.add(Operation(**reservation, state="unknown"))
+            return run.result("unknown", "原测试记录已丢失，请核对会话或调用记录，勿重复执行")
+        if (
+            record.actor_id != actor
+            or record.kind != KIND
+            or record.created_at != reservation["created_at"]
+            or record.payload != reservation["payload"]
+        ):
+            return run.result("unknown", "原测试记录已变更，请核对会话或调用记录，勿重复执行")
         if record.state != "running":
             # A late platform receipt may have settled between dispatch and this transaction.
             return run.result(record.state, record.detail or "平台已确认接收")

@@ -92,6 +92,68 @@ async def test_voice_budget_replay_and_failed_count(logged_in, monkeypatch):
     assert len(failures["tts"]) == 1 and failures["tts"][0]["source"] == "功能测试"
 
 
+@pytest.mark.parametrize(
+    "change", ["missing", "replacement", "other_actor", "other_kind", "other_scope", "receipt"]
+)
+async def test_settlement_requires_original_reservation(logged_in, monkeypatch, change):
+    from tests.integration.test_voice_reply_acceptance import (
+        _install_voice_runtime,
+        _publish_voice_settings,
+        _VoiceModelEndpoint,
+        _VoiceTtsEndpoint,
+    )
+
+    env = logged_in
+    tts = _VoiceTtsEndpoint()
+    _install_voice_runtime(env, monkeypatch, _VoiceModelEndpoint(""), tts)
+    await _publish_voice_settings(env)
+
+    async def during_synthesis(_body):
+        async with session_scope() as db:
+            rows = await db.scalars(select(Operation).where(Operation.kind == "action_test"))
+            record = rows.one()
+            if change in {"missing", "replacement"}:
+                await db.delete(record)
+                if change == "replacement":
+                    await db.flush()
+                    db.add(
+                        Operation(
+                            id=record.id,
+                            actor_id=record.actor_id,
+                            kind=record.kind,
+                            payload=record.payload,
+                            state="running",
+                        )
+                    )
+            elif change == "other_scope":
+                record.payload = {**record.payload, "scope": "changed"}
+            elif change == "receipt":
+                record.state, record.detail = "failed", "已核对失败"
+            else:
+                if change == "other_actor":
+                    record.actor_id = "other"
+                else:
+                    record.kind = "other"
+                record.state, record.detail = "ok", "另一项操作的回执"
+
+    tts.on_request = during_synthesis
+    result = await run(env, "tts")
+    expected = "failed" if change == "receipt" else "unknown"
+    assert result["status"] == expected and "audio" not in result
+    readback = (await env.client.get(URL + f"/results/{1:032x}")).json()
+    assert readback["status"] == expected
+    assert "另一项操作的回执" not in str([result, readback])
+    if change == "receipt":
+        assert readback["summary"] == result["summary"] == "已核对失败"
+    async with session_scope() as db:
+        assert await db.scalar(select(SpeechSynthesisJob.state)) == "ready"
+        if change in {"missing", "replacement", "other_scope"}:
+            state = await db.scalar(select(Operation.state).where(Operation.kind == "action_test"))
+            assert state == ("unknown" if change == "missing" else "running")
+    assert (await run(env, "tts"))["status"] == "unknown"
+    assert len(tts.calls) == 1
+
+
 async def prepare_slot(env, patch):
     await _seed_day()
     patch.setattr(worker, "get_settings", lambda: env.settings)
