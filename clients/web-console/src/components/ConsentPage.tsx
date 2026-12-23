@@ -9,6 +9,7 @@ import '../settings.css';
 import { AlertIcon, ArrowLeftIcon, RefreshIcon } from './Icons';
 
 interface ConsentPageProps {
+  subjectId?: string;
   onBack: () => void;
 }
 
@@ -35,7 +36,39 @@ const SCOPE_LABELS: Record<string, { label: string; hint: string }> = {
   },
 };
 
-export function ConsentPage({ onBack }: ConsentPageProps) {
+function StopProfileOrganization({ subjectId }: { subjectId: string }) {
+  const [enabled, setEnabled] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+  useEffect(() => {
+    const controller = new AbortController();
+    void api.naturalPersonProfile(subjectId, controller.signal).then(profile => {
+      if (!controller.signal.aborted) setEnabled(profile.auto_organize === true);
+    }).catch(() => { if (!controller.signal.aborted) setError('未能读取档案整理权限。'); });
+    return () => controller.abort();
+  }, [subjectId]);
+  async function stop() {
+    if (!window.confirm('停止整理并清除已整理的资料？手填档案会保留。')) return;
+    setBusy(true);
+    try {
+      const current = await api.naturalPersonProfile(subjectId);
+      if (current.auto_organize) await api.updateNaturalPersonProfile(subjectId, {
+        revision: current.revision, generation: current.generation, auto_organize: false,
+      });
+      setEnabled(false);
+      setError('');
+    } catch (cause) {
+      setError(explainError(cause).reason);
+    } finally { setBusy(false); }
+  }
+  return <>
+    {enabled && <button className="btn" type="button" disabled={busy}
+      onClick={() => void stop()}>停止并清除我的私聊档案整理</button>}
+    {error && <p role="alert">{error}</p>}
+  </>;
+}
+
+export function ConsentPage({ onBack, subjectId }: ConsentPageProps) {
   const [records, setRecords] = useState<ConsentRecord[]>([]);
   const [scopes, setScopes] = useState<string[]>([]);
   const [loading, setLoading] = useState(true);
@@ -95,6 +128,7 @@ export function ConsentPage({ onBack }: ConsentPageProps) {
         </p>
       </header>
 
+      {subjectId && <StopProfileOrganization key={subjectId} subjectId={subjectId} />}
       {loading ? <p className="page__hint">加载中…</p> : null}
 
       {error ? (

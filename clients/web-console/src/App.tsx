@@ -128,7 +128,7 @@ export function mainPage(props: MainPageProps): ReactElement {
         <DesktopForbiddenPage />
       );
     case 'privacy':
-      return <ConsentPage onBack={goSettings} />;
+      return <ConsentPage onBack={goSettings} subjectId={user.subject_id} />;
     case 'account':
       return (
         <AccountPage

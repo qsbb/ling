@@ -761,6 +761,22 @@ function readGraph<T>(query: MemoryGraphQuery, signal?: AbortSignal, part?: 'eve
   });
 }
 
+export type RelationshipKind = 'person' | 'group';
+export interface RelationshipGroup {
+  id: string;
+  name: string;
+  channel: string;
+  number: string;
+  account: string;
+  instance: string;
+}
+export interface RelationshipSetting {
+  revision: string;
+  relationship: string;
+  impression: string;
+  legacy: import('./person-profile').ActorPerspective | null;
+}
+
 export const api = {
   backupStatus(signal?: AbortSignal): Promise<BackupStatus> {
     return request('/v1/backup-restore/status', { cache: 'no-store', ...(signal ? { signal } : {}) });
@@ -1679,6 +1695,25 @@ export const api = {
   },
   mergeSubjects(body: { source_id: string; target_id: string }): Promise<MergeResult> {
     return request<MergeResult>('/v1/accounts/subjects/merge', jsonInit('POST', body));
+  },
+  async relationshipGroups(signal: AbortSignal): Promise<RelationshipGroup[]> {
+    const groups: RelationshipGroup[] = [];
+    let cursor = '';
+    do {
+      const page: { items: RelationshipGroup[]; next: string | null } = await request(
+        '/v1/relationship/groups' + (cursor ? '?after=' + encodeURIComponent(cursor) : ''),
+        { signal, cache: 'no-store' },
+      );
+      groups.push(...page.items);
+      cursor = page.next ?? '';
+    } while (cursor);
+    return groups;
+  },
+  relationshipSetting(kind: RelationshipKind, id: string, signal: AbortSignal): Promise<RelationshipSetting> {
+    return request(`/v1/relationship/settings/${kind}/${encodeURIComponent(id)}`, { signal, cache: 'no-store' });
+  },
+  saveRelationshipSetting(kind: RelationshipKind, id: string, body: Omit<RelationshipSetting, 'legacy'>): Promise<RelationshipSetting> {
+    return request(`/v1/relationship/settings/${kind}/${encodeURIComponent(id)}`, jsonInit('PUT', body));
   },
   naturalPersonProfile(subjectId: string, signal?: AbortSignal): Promise<NaturalPersonProfile> {
     return request<NaturalPersonProfile>(`/v1/accounts/subjects/${encodeURIComponent(subjectId)}/profile`,

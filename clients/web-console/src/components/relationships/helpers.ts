@@ -2,7 +2,7 @@ import type { SubjectRow } from '../../types';
 import type { SubjectDetailTab } from '../SubjectDetail';
 
 export type RosterFilter = 'all' | 'trusted' | 'merged';
-export type DossierTab = Exclude<SubjectDetailTab, 'all'> | 'profile';
+export type DossierTab = Exclude<SubjectDetailTab, 'all'> | 'profile' | 'notes';
 
 export const SUBJECTS_PAGE_SIZE = 50;
 

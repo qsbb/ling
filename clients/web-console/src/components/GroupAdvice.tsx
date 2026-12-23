@@ -46,6 +46,7 @@ export function GroupAdvice({ sessionId }: { sessionId: string }) {
       {saved && <span role="status">{record.text ? '已保存' : '已清除'}</span>}
     </>}
     {error && <p role="alert">{error}</p>}
+    <a href={'/relationships?tab=groups&group=' + encodeURIComponent(sessionId)}>编辑本群关系设定</a>
     <a href={'/relationships?tab=views&group=' + encodeURIComponent(sessionId)}>查看 Ling 对本群的看法</a>
   </div>;
 }

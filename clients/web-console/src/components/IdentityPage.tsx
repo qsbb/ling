@@ -1,4 +1,7 @@
-import { useCallback, useEffect, useMemo, useState, type FormEvent } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
+import { useNarrowLayout } from '../shell';
+import { GroupsPanel } from './relationships/GroupsPanel';
+import { RelationshipDrafts } from './relationships/RelationshipSettings';
 import { api } from '../api';
 import { explainError, type ExplainedError } from '../errors';
 import { navigate, useLocationHref } from '../route';
@@ -27,11 +30,13 @@ import {
 } from './relationships/helpers';
 import '../settings.css';
 import '../identity.css';
+import '../relationship-settings.css';
 
 export { SUBJECTS_PAGE_SIZE, mergeCandidates };
 
 const SECTIONS = [
   { key: 'people', label: '人物名册', testid: 'relationships-people' },
+  { key: 'groups', label: '群聊', testid: 'relationships-groups' },
   { key: 'views', label: 'Ling 的看法', testid: 'relationships-views' },
 ] as const;
 
@@ -46,9 +51,26 @@ interface IdentityNotice {
   memorySubjectId?: string;
 }
 
-export function IdentityPage({ onBack, viewer }: IdentityPageProps) {
+export function IdentityPage(props: IdentityPageProps) {
+  return (
+    <RelationshipDrafts key={JSON.stringify([props.viewer?.subject_id, props.viewer?.role])}>
+      <RelationshipRoster {...props} />
+    </RelationshipDrafts>
+  );
+}
+
+function RelationshipRoster({ onBack, viewer }: IdentityPageProps) {
   const params = new URLSearchParams(useLocationHref().split('?')[1]);
-  const tab = viewer?.role === 'owner' && params.get('tab') === 'views' ? 'views' : 'people';
+  const section = params.get('tab');
+  const tab = viewer?.role === 'owner' && (section === 'views' || section === 'groups') ? section : 'people';
+  const narrow = useNarrowLayout();
+  const [groupOpen, openGroup] = useState(params.has('group'));
+  const [groupId, selectGroup] = useState(params.get('group'));
+  const [focus, setFocus] = useState<{ kind: 'group' | 'person'; id: string } | null>(() => {
+    const id = params.get('group') ?? params.get('subject');
+    return id ? { kind: params.has('group') ? 'group' : 'person', id } : null;
+  });
+  const [personOpen, openPerson] = useState(params.has('subject'));
   const [rosterVisited, setRosterVisited] = useState(tab === 'people');
   const initialDeepLink = useMemo(() => readInitialDeepLink(), []);
   const [subjects, setSubjects] = useState<SubjectRow[]>([]);
@@ -63,7 +85,7 @@ export function IdentityPage({ onBack, viewer }: IdentityPageProps) {
   const [appliedSearch, setAppliedSearch] = useState('');
   const [rosterFilter, setRosterFilter] = useState<RosterFilter>('all');
   const [selectedId, setSelectedId] = useState<string | null>(initialDeepLink.subjectId);
-  const [dossierTab, setDossierTab] = useState<DossierTab>('accounts');
+  const [dossierTab, setDossierTab] = useState<DossierTab>(viewer?.role === 'owner' ? 'notes' : 'accounts');
   const [rename, setRename] = useState<{ subjectId: string; name: string } | null>(null);
   const [renameBusy, setRenameBusy] = useState(false);
   const [renameError, setRenameError] = useState<ExplainedError | null>(null);
@@ -72,11 +94,14 @@ export function IdentityPage({ onBack, viewer }: IdentityPageProps) {
   const [mergeError, setMergeError] = useState<ExplainedError | null>(null);
   const [returnTo, setReturnTo] = useState<string | null>(null);
 
+  const rosterRequest = useRef(0);
   const load = useCallback(async (
     query: string,
     options: { preferredSubjectId?: string | null; fallbackSearchSubject?: boolean } = {},
   ) => {
+    const request = ++rosterRequest.current;
     setLoading(true);
+    setLoadingMore(false);
     setError(null);
     setMergeSource(null);
     setMergeTarget(null);
@@ -84,6 +109,7 @@ export function IdentityPage({ onBack, viewer }: IdentityPageProps) {
     setRename(null);
     try {
       let data = await api.subjects({ limit: SUBJECTS_PAGE_SIZE, offset: 0, q: query });
+      if (request !== rosterRequest.current) return;
       const preferred = options.preferredSubjectId ?? null;
       if (
         options.fallbackSearchSubject
@@ -92,6 +118,7 @@ export function IdentityPage({ onBack, viewer }: IdentityPageProps) {
         && !data.subjects.some((row) => row.subject_id === preferred)
       ) {
         const direct = await api.subjects({ limit: SUBJECTS_PAGE_SIZE, offset: 0, q: preferred });
+        if (request !== rosterRequest.current) return;
         if (direct.subjects.some((row) => row.subject_id === preferred)) {
           data = direct;
           setSearch(preferred);
@@ -101,11 +128,12 @@ export function IdentityPage({ onBack, viewer }: IdentityPageProps) {
       setTotal(data.total);
       setHasMore(data.has_more);
       setAppliedSearch(data.q ?? '');
-      setSelectedId((current) => pickInitialSelection(data.subjects, preferred, current));
+      setSelectedId(current => options.fallbackSearchSubject && preferred
+        ? preferred : pickInitialSelection(data.subjects, preferred, current));
     } catch (err) {
-      setError(explainError(err));
+      if (request === rosterRequest.current) setError(explainError(err));
     } finally {
-      setLoading(false);
+      if (request === rosterRequest.current) setLoading(false);
     }
   }, []);
 
@@ -134,6 +162,7 @@ export function IdentityPage({ onBack, viewer }: IdentityPageProps) {
   }, [returnTo, subjects]);
 
   const loadMore = async () => {
+    const request = rosterRequest.current;
     setLoadingMore(true);
     setError(null);
     try {
@@ -142,6 +171,7 @@ export function IdentityPage({ onBack, viewer }: IdentityPageProps) {
         offset: subjects.length,
         q: appliedSearch,
       });
+      if (request !== rosterRequest.current) return;
       setSubjects((prev) => {
         const seen = new Set(prev.map((row) => row.subject_id));
         return [...prev, ...data.subjects.filter((row) => !seen.has(row.subject_id))];
@@ -149,9 +179,9 @@ export function IdentityPage({ onBack, viewer }: IdentityPageProps) {
       setTotal(data.total);
       setHasMore(data.has_more);
     } catch (err) {
-      setError(explainError(err));
+      if (request === rosterRequest.current) setError(explainError(err));
     } finally {
-      setLoadingMore(false);
+      if (request === rosterRequest.current) setLoadingMore(false);
     }
   };
 
@@ -286,11 +316,13 @@ export function IdentityPage({ onBack, viewer }: IdentityPageProps) {
   };
 
   const selectedSubject = useMemo(() => {
-    if (selectedId && subjectsById.has(selectedId)) {
-      return subjectsById.get(selectedId) ?? null;
+    if (selectedId) {
+      const selected = subjectsById.get(selectedId);
+      if (!selected) return null;
+      if (matchesRosterFilter(selected, rosterFilter)) return selected;
     }
-    return standalone[0] ?? mergedHere[0]?.row ?? orphans[0] ?? subjects[0] ?? null;
-  }, [selectedId, subjectsById, standalone, mergedHere, orphans, subjects]);
+    return standalone[0] ?? mergedHere[0]?.row ?? orphans[0] ?? null;
+  }, [selectedId, subjectsById, standalone, mergedHere, orphans, rosterFilter]);
 
   const selectedMergedIntoName = useMemo(() => {
     if (!selectedSubject?.merged_into) return null;
@@ -305,6 +337,20 @@ export function IdentityPage({ onBack, viewer }: IdentityPageProps) {
   const noneAtAll = !loading && !error && subjects.length === 0;
   const nothingMatched = noneAtAll && appliedSearch !== '';
   const filteredOut = !loading && !error && subjects.length > 0 && visibleCount === 0;
+
+  function selectPerson(id: string) {
+    setSelectedId(id);
+    openPerson(true);
+    if (narrow && viewer?.role === 'owner') setDossierTab('notes');
+  }
+
+  const inDetail = narrow && ((tab === 'people' && personOpen && selectedSubject) ||
+    (tab === 'groups' && groupOpen && groupId));
+  function back() {
+    if (!inDetail) onBack();
+    else if (tab === 'groups') openGroup(false);
+    else openPerson(false);
+  }
 
   const roster = (
     <>
@@ -341,7 +387,7 @@ export function IdentityPage({ onBack, viewer }: IdentityPageProps) {
         </div>
       ) : null}
 
-      <div className="id-layout">
+      <div className={'id-layout relationship-roster' + (personOpen && selectedSubject ? ' show-detail' : '')}>
         <aside className="id-roster" aria-label="联系人名册">
           <form className="identity-search" onSubmit={submitSearch} role="search">
             <input
@@ -396,6 +442,8 @@ export function IdentityPage({ onBack, viewer }: IdentityPageProps) {
             })}
           </div>
 
+          {!loading && selectedId && !subjectsById.has(selectedId) &&
+            <p role="alert">指定人物已不可用，请重新选择。</p>}
           {loading ? <p className="page__hint id-roster__hint" data-testid="subjects-loading">加载中…</p> : null}
 
           {noneAtAll ? (
@@ -430,7 +478,7 @@ export function IdentityPage({ onBack, viewer }: IdentityPageProps) {
                   mergedIntoName={null}
                   sameNameRows={subjects}
                   selected={selectedSubject?.subject_id === subject.subject_id}
-                  onSelect={setSelectedId}
+                  onSelect={selectPerson}
                 />
               ))}
             </div>
@@ -449,7 +497,7 @@ export function IdentityPage({ onBack, viewer }: IdentityPageProps) {
                     mergedIntoName={targetName}
                     sameNameRows={subjects}
                     selected={selectedSubject?.subject_id === row.subject_id}
-                    onSelect={setSelectedId}
+                    onSelect={selectPerson}
                   />
                 ))}
               </div>
@@ -472,7 +520,7 @@ export function IdentityPage({ onBack, viewer }: IdentityPageProps) {
                     mergedIntoName={null}
                     sameNameRows={subjects}
                     selected={selectedSubject?.subject_id === row.subject_id}
-                    onSelect={setSelectedId}
+                    onSelect={selectPerson}
                   />
                 ))}
               </div>
@@ -566,8 +614,8 @@ export function IdentityPage({ onBack, viewer }: IdentityPageProps) {
 
   return (
     <section className="page identity-page">
-      <button type="button" className="back-link" onClick={onBack}>
-        <ArrowLeftIcon /> 返回聊天
+      <button type="button" className="back-link" onClick={back}>
+        <ArrowLeftIcon /> {inDetail ? '返回名册' : '返回聊天'}
       </button>
 
       <header className="identity-heading">
@@ -585,14 +633,26 @@ export function IdentityPage({ onBack, viewer }: IdentityPageProps) {
       {viewer?.role === 'owner' && (
         <PageTabs label="关系分区" tabs={SECTIONS} current={tab} onSelect={(next) => {
           if (next === tab) return;
-          if (next === 'views') params.set('tab', 'views');
+          if (next === 'views') {
+            const id = tab === 'groups' ? groupId ?? params.get('group') : selectedSubject?.subject_id ?? selectedId;
+            setFocus(id ? { kind: tab === 'groups' ? 'group' : 'person', id } : null);
+          }
+          params.delete('group');
+          params.delete('subject');
+          if (next !== 'people') params.set('tab', next);
           else params.delete('tab');
           navigate(`/relationships${params.size ? `?${params}` : ''}`);
         }} />
       )}
       {viewer?.role === 'owner' && (
+        <div hidden={tab !== 'groups'} id="domain-panel-groups" role="tabpanel" aria-labelledby="domain-tab-groups">
+          <GroupsPanel open={groupOpen} expand={openGroup} onSelect={selectGroup}
+            active={tab === 'groups'} initialId={params.get('group')} />
+        </div>
+      )}
+      {viewer?.role === 'owner' && (
         <PageTabPanel tab="views" current={tab}>
-          <RelationshipViews key={viewer.subject_id} />
+          <RelationshipViews key={viewer.subject_id} focus={focus} />
         </PageTabPanel>
       )}
 

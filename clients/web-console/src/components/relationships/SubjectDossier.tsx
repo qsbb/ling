@@ -1,6 +1,7 @@
 import { useEffect, useMemo } from 'react';
 import { summarizeSubject } from '../../relationshipSummary';
 import type { SubjectRow, UserInfo } from '../../types';
+import { NotesEditor } from './RelationshipSettings';
 import { PencilIcon } from '../Icons';
 import { PersonProfile } from '../PersonProfile';
 import { SubjectDetail } from '../SubjectDetail';
@@ -44,17 +45,21 @@ export function SubjectDossier({
       (viewer.role === 'owner' || viewer.subject_id === subject.subject_id),
   );
 
-  // Switching to a merged or non-permitted subject invalidates the 'profile' tab.
+  const unavailable = (dossierTab === 'notes' && viewer?.role !== 'owner') ||
+    ((dossierTab === 'notes' || dossierTab === 'profile') && !canViewProfile);
   useEffect(() => {
-    if (dossierTab === 'profile' && !canViewProfile) {
+    if (unavailable) {
       onDossierTabChange('accounts');
     }
-  }, [dossierTab, canViewProfile, onDossierTabChange]);
+  }, [unavailable, onDossierTabChange]);
 
   const effectiveTab: DossierTab =
-    dossierTab === 'profile' && !canViewProfile ? 'accounts' : dossierTab;
+    unavailable ? 'accounts' : dossierTab;
   const tabs = canViewProfile
-    ? [{ id: 'profile' as const, label: '个人档案' }, ...DOSSIER_TABS]
+    ? [
+        ...(viewer?.role === 'owner' ? [{ id: 'notes' as const, label: '关系设定' }] : []),
+        { id: 'profile' as const, label: '个人档案' }, ...DOSSIER_TABS,
+      ]
     : DOSSIER_TABS;
 
   return (
@@ -192,12 +197,13 @@ export function SubjectDossier({
       </div>
 
       <div className="id-dossier__body">
-        {effectiveTab === 'profile' && viewer && canViewProfile ? (
+        {effectiveTab === 'notes' ? (
+          <NotesEditor kind="person" key={subject.subject_id} id={subject.subject_id} name={summary.displayName} />
+        ) : effectiveTab === 'profile' && viewer && canViewProfile ? (
           <PersonProfile
             key={[viewer.subject_id, viewer.role, subject.subject_id].join(':')}
             subjectId={subject.subject_id}
             own={viewer.subject_id === subject.subject_id}
-            owner={viewer.role === 'owner'}
           />
         ) : (
           <SubjectDetail

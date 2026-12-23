@@ -132,7 +132,7 @@ function RevisionContent({ scope, version, earlier, canClear, onDelete }: {
           <p>{scope.subject_name} · {scopeTitle(scope)}</p>
           {action.kind === 'forget' ? (
             <blockquote>{evidence.find((entry) => entry.message_id === action.messageId)?.text}</blockquote>
-          ) : <p>Ling 将停止使用这个会话中的看法。聊天记录会保留。</p>}
+          ) : <p>保留聊天记录和单独填写的关系设定。</p>}
           <div className="rename-dialog__actions">
             <button type="button" className="btn" onClick={() => setAction(null)}>取消</button>
             <button type="button" className="btn btn--danger-soft" onClick={() => onDelete(action)}>
@@ -209,7 +209,9 @@ function ScopeDetail({ scope, reload }: { scope: ReflectionScope; reload: (notic
   );
 }
 
-export function RelationshipViews() {
+export function RelationshipViews({ focus = null }: {
+  focus?: { kind: 'group' | 'person'; id: string } | null;
+}) {
   const [attempt, setAttempt] = useState(0);
   const [scopes, setScopes] = useState<ReflectionScope[] | null>(null);
   const [error, setError] = useState('');
@@ -221,10 +223,16 @@ export function RelationshipViews() {
     const controller = new AbortController();
     const { signal } = controller;
     void api.reflectionScopes(signal).then((response) => {
-      if (!signal.aborted) setScopes(response.scopes);
+      if (signal.aborted) return;
+      setScopes(response.scopes);
+      if (focus && !attempt) {
+        const match = response.scopes.find(s => s.kind === focus.kind &&
+          (s.kind === 'group' ? s.window_id : s.subject_id) === focus.id);
+        setSelected(match?.scope_id ?? 'unavailable');
+      }
     }).catch((cause) => { if (!signal.aborted) setError(problem(cause)); });
     return () => controller.abort();
-  }, [attempt]);
+  }, [attempt, focus]);
 
   function reload(message = '') {
     setScopes(null);
@@ -293,7 +301,7 @@ export function RelationshipViews() {
             </div>
           </article>
         ) : groups.length > 0 && (
-          <p className="page__hint">请选择要查看的人物或群聊。</p>
+          <p className="page__hint">{selected === 'unavailable' ? '当前对象暂无可查看的内容。' : '请选择要查看的人物或群聊。'}</p>
         )}
       </div>
     </>

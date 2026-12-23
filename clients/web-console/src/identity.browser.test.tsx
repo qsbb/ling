@@ -212,12 +212,27 @@ async function openRelations(
   const page = await context.newPage();
   const calls: ApiCall[] = [];
   let failDetail = options.failDetail ?? false;
+  const settings = new Map<string, unknown>();
 
   await page.route('**/*', async (route) => {
     const url = new URL(route.request().url());
     const pathname = url.pathname;
     const method = route.request().method();
 
+    if (pathname === '/v1/relationship/groups') {
+      const items = ['北门', '南门'].map((account, i) => ({
+        id: 'room' + i, name: '山风画室', channel: 'onebot', account, number: '100200300', instance: 'bot' + i,
+      }));
+      return route.fulfill(json({ items, next: null }));
+    }
+    if (pathname.startsWith('/v1/relationship/settings/')) {
+      if (method === 'PUT') {
+        settings.set(pathname, { ...route.request().postDataJSON(), revision: 'v2', legacy: null });
+      }
+      return route.fulfill(json(settings.get(pathname) ?? {
+        revision: 'v1', relationship: '', impression: '', legacy: null,
+      }));
+    }
     if (pathname === '/v1/auth/me') {
       return route.fulfill(
         json({
@@ -378,6 +393,7 @@ describe('关系页：不再卡死（真浏览器）', () => {
     const detailSections = () => [...new Set(calls
       .filter((call) => call.path.endsWith('/details'))
       .map((call) => call.query.section))];
+    await page.getByTestId('dossier-tab-accounts').click();
     const detail = page.getByTestId('subject-detail');
     await expect.poll(() => detail.getByLabel('关联账号').locator('.identity-detail__row').count()).toBe(2);
     expect(detailSections()).toEqual(['accounts']);
@@ -425,6 +441,7 @@ describe('关系页：不再卡死（真浏览器）', () => {
     expect(await card.innerText()).not.toContain('account-pending');
 
     await card.getByTestId('detail-open').click();
+    await page.getByTestId('dossier-tab-accounts').click();
     const detail = page.getByTestId('subject-detail');
     await expect.poll(async () => detail.getByLabel('关联账号').locator('.identity-detail__row').count()).toBe(4);
 
@@ -462,6 +479,7 @@ describe('关系页：不再卡死（真浏览器）', () => {
     page.on('request', (request) => {
       if (new URL(request.url()).pathname === '/v1/memory') unfiltered.push(request.url());
     });
+    await page.getByTestId('detail-open').first().click();
     await page.getByTestId('dossier-tab-profile').click();
     await page.getByRole('button', { name: '查看相关记忆' }).click();
     const heading = page.getByRole('heading', { name: /自然人筛选：同名/ });
@@ -522,6 +540,7 @@ describe('关系页：不再卡死（真浏览器）', () => {
       if (skip(ctx)) return;
       resetStore();
       const { page } = await openRelations({ width, height: 900 });
+      if (width === 375) await page.getByTestId('detail-open').first().click();
       await page.getByTestId('dossier-tab-memories').click();
       await expect.poll(async () => page.getByTestId('subject-detail').innerText()).toContain('第一条记忆');
       await assertNoHorizontalOverflow(page, `${width} 详情`);
@@ -852,6 +871,7 @@ describe('关系页：不再卡死（真浏览器）', () => {
       expect(badge).toContain('2 个账号');
       // 详情里确实是两个账号——徽标的数字必须和它一致，而不是各说各的
       await keeper.getByTestId('detail-open').click();
+      await page.getByTestId('dossier-tab-accounts').click();
       const detail = page.getByTestId('subject-detail');
       await expect.poll(async () => detail.getByLabel('关联账号').locator('.identity-detail__row').count())
         .toBe(3);
@@ -1068,6 +1088,7 @@ describe('关系页：375 / 1440 不横向溢出', () => {
 
       // 打开第一张的合并面板：候选是 49 个按钮（含长昵称）+
       // 两块"源/目标 + 完整账号 ID"——最窄视口下最容易撑破的组合。
+      if (width === 375) await page.getByTestId('detail-open').first().click();
       await page.getByTestId('merge-open').first().click();
       const dialog = page.getByTestId('merge-confirm');
       await dialog.waitFor();
@@ -1091,7 +1112,7 @@ it('keeps natural-person forms, birthday precision and chat permissions distinct
   resetStore();
   const { page } = await openRelations({ width: 1440, height: 900 });
   const profile = {
-    subject_id: 'subj_0000', display_name: '主人', revision: 0, generation: 0,
+    subject_id: 'subj_0000', display_name: '主人', revision: 0, generation: 0, auto_organize: true,
     facts_source: null as string | null, facts_editable: true, observed: null,
     facts: { birthday: null as string | null, gender: null as string | null,
       aliases: [] as string[], use_in_private_chat: [] as string[] },
@@ -1101,10 +1122,10 @@ it('keeps natural-person forms, birthday precision and chat permissions distinct
   await page.route('**/v1/accounts/subjects/subj_0000/profile', async (route) => {
     if (route.request().method() === 'PATCH') {
       const body = route.request().postDataJSON() as {
-        facts: typeof profile.facts; actor_view: typeof profile.actor_view;
+        facts: typeof profile.facts;
       };
       writes.push(body);
-      Object.assign(profile, { facts: body.facts, actor_view: body.actor_view,
+      Object.assign(profile, { facts: body.facts,
         facts_source: 'self', revision: profile.revision + 1 });
     }
     return route.fulfill(json(profile));
@@ -1113,8 +1134,9 @@ it('keeps natural-person forms, birthday precision and chat permissions distinct
   await page.getByLabel('生日', { exact: true }).fill('02-29');
   await page.getByLabel('性别', { exact: true }).fill('本人自定');
   await page.getByLabel('别名（每行一个）').fill('本人称呼\n小号昵称');
-  await page.getByLabel('关系', { exact: true }).fill('旧朋友');
-  await page.getByLabel('印象', { exact: true }).fill('遇事先慢慢想');
+  expect(await page.getByLabel('关系', { exact: true }).count()).toBe(0);
+  expect(await page.getByText(/Ling 自动整理|仅用于QQ 私聊/).count()).toBe(0);
+  await page.getByText('私聊资料授权').click();
   expect(await page.getByLabel('好感', { exact: true }).count()).toBe(0);
   expect(await page.getByLabel('允许在我的私聊参考生日').isChecked()).toBe(false);
   await page.getByLabel('允许在我的私聊参考生日').check();
@@ -1124,69 +1146,15 @@ it('keeps natural-person forms, birthday precision and chat permissions distinct
     revision: 0, generation: 0,
     facts: { birthday: '02-29', gender: '本人自定', aliases: ['本人称呼', '小号昵称'],
       use_in_private_chat: ['birthday'] },
-    actor_view: { relationship: '旧朋友', impression: '遇事先慢慢想', affinity: 0 },
   }]);
   await page.reload();
   await page.getByTestId('dossier-tab-profile').click();
   await expect.poll(() => page.getByLabel('生日', { exact: true }).inputValue()).toBe('02-29');
-  await page.getByText('旧版手填好感 0').waitFor();
+  await page.getByText('私聊资料授权').click();
   expect(await page.getByLabel('允许在我的私聊参考生日').isChecked()).toBe(true);
   expect(await page.getByLabel('允许在我的私聊参考性别').isChecked()).toBe(false);
   await page.setViewportSize({ width: 390, height: 844 });
   await assertNoHorizontalOverflow(page, '390px 自然人档案');
-}, TEST_TIMEOUT);
-
-it('opts in separately, shows Ling’s organized fields, and clears them after revocation', async (ctx) => {
-  if (skip(ctx)) return;
-  resetStore();
-  const { page } = await openRelations({ width: 1440, height: 900 });
-  page.setDefaultTimeout(5000);
-  const profile = {
-    subject_id: 'subj_0000', display_name: '主人', revision: 1, generation: 0,
-    facts_source: 'self', facts_editable: true, observed: null,
-    facts: { birthday: '02-29', gender: null, aliases: [], use_in_private_chat: [] },
-    actor_view: { relationship: null, impression: '手填印象', affinity: null },
-    auto_organize: false, organized: {} as { impression?: string; affinity?: number },
-  };
-  const writes: unknown[] = [];
-  await page.route('**/v1/accounts/subjects/subj_0000/profile', async (route) => {
-    if (route.request().method() === 'PATCH') {
-      const body = route.request().postDataJSON() as { auto_organize: boolean };
-      writes.push(body);
-      profile.auto_organize = body.auto_organize;
-      profile.revision++;
-      if (!profile.auto_organize) profile.organized = {};
-    }
-    await route.fulfill(json(profile));
-  });
-  await page.getByTestId('dossier-tab-profile').click();
-  const autosave = page.getByRole('checkbox', { name: '允许 Ling 根据我的私聊整理档案' });
-  const area = page.getByRole('group', { name: 'Ling 自动整理' });
-  await autosave.waitFor();
-  expect(await autosave.isChecked()).toBe(false);
-  await autosave.check();
-  expect(writes).toHaveLength(0);
-  await page.getByRole('button', { name: '保存个人档案' }).click();
-  await area.getByText('还没有可整理的内容。', { exact: false }).waitFor();
-  expect(writes).toEqual([{ revision: 1, generation: 0, auto_organize: true }]);
-  profile.organized = { impression: 'Ling 写下的独立印象', affinity: 0 };
-  profile.revision++;
-  await page.reload();
-  await page.getByTestId('dossier-tab-profile').click();
-  await area.getByText('Ling 写下的独立印象').waitFor();
-  expect(await area.getByText('0', { exact: true }).count()).toBe(1);
-  expect(await page.getByRole('group', { name: 'Ling 对这个人的看法' }).locator('textarea').inputValue()).toBe('手填印象');
-  expect(await page.getByLabel('允许在我的私聊参考生日').isChecked()).toBe(false);
-  await page.setViewportSize({ width: 390, height: 844 });
-  await assertNoHorizontalOverflow(page, '390px 自动整理');
-  await autosave.uncheck();
-  await page.getByRole('button', { name: '保存个人档案' }).click();
-  await area.getByText('Ling 写下的独立印象').waitFor({ state: 'hidden' });
-  expect(writes).toEqual([
-    { revision: 1, generation: 0, auto_organize: true },
-    { revision: 3, generation: 0, auto_organize: false },
-  ]);
-  expect(await page.getByLabel('生日', { exact: true }).inputValue()).toBe('02-29');
 }, TEST_TIMEOUT);
 
 /* ------------------------------------------------------------ 主观看法 */
@@ -1353,7 +1321,7 @@ describe('关系页 · Ling 的看法', () => {
     expect(await page.getByLabel('切换修订版本').count()).toBe(0);
     expect(await page.getByText('我的摘录本快写完了。').count()).toBe(0);
     await page.getByText('清空当前看法').click();
-    expect(await dialog.innerText()).toContain('聊天记录会保留');
+    expect(await dialog.innerText()).toContain('保留聊天记录和单独填写的关系设定');
     await assertNoHorizontalOverflow(page, '375 清空确认');
     await dialog.getByText('确认清空').click();
     await page.getByText('已清空所选会话的看法。').waitFor();
@@ -1440,3 +1408,157 @@ describe('关系页 · Ling 的看法', () => {
     await page.getByText('初印象').waitFor();
   }, TEST_TIMEOUT);
 });
+
+describe('关系设定', () => {
+  beforeEach(() => resetStore(SUBJECTS.slice(0, 2)));
+
+  for (const width of [1440, 960, 768, 390, 320]) {
+    it(`${width}px 选人、同名群、切回草稿并清空`, async ctx => {
+      if (skip(ctx)) return;
+      const { page } = await openRelations({ width, height: 880 });
+      page.setDefaultTimeout(4000);
+      const mobile = width <= 900;
+      const back = page.getByRole('button', { name: '返回名册' });
+      const form = page.getByRole('form');
+      const relation = form.getByLabel('关系', { exact: true });
+      const impression = form.getByLabel('印象', { exact: true });
+      const save = form.getByRole('button', { name: '保存', exact: true });
+      const first = page.getByTestId('detail-open').first();
+      await first.click();
+      expect(await page.getByTestId('dossier-tab-notes').getAttribute('aria-selected')).toBe('true');
+      await relation.waitFor();
+      expect(await form.locator('textarea').count()).toBe(2);
+      await relation.fill('我们是从小一起画画的朋友。');
+      await impression.fill('他把没画完的稿子给我看，多半是想听我挑毛病。');
+      await assertNoHorizontalOverflow(page, '人物设定');
+      if (mobile) await back.click();
+      await page.getByTestId('detail-open').nth(1).click();
+      expect(await relation.inputValue()).toBe('');
+      await page.getByTestId('relationships-groups').click();
+      const search = page.getByLabel('搜群名、群号或接收账号');
+      await search.fill('山风');
+      await search.press('Enter');
+      await page.locator('[data-group="room0"]').click();
+      await relation.fill('常来的画室');
+      await save.click();
+      await form.getByText('已保存').waitFor();
+      await assertNoHorizontalOverflow(page, '群聊设定');
+      if (mobile) await back.click();
+      expect(await search.inputValue()).toBe('山风');
+      await page.locator('[data-group="room1"]').click();
+      expect(await relation.inputValue()).toBe('');
+      await mockViews(page);
+      await page.getByTestId('relationships-views').click();
+      await page.getByText('当前对象暂无可查看的内容。').waitFor();
+      expect(await page.getByText('这个会话目前没有可读的看法。').count()).toBe(0);
+      await page.getByTestId('relationships-people').click();
+      if (mobile) await back.click();
+      await first.click();
+      expect(await relation.inputValue()).toBe('我们是从小一起画画的朋友。');
+      await save.click();
+      await form.getByText('已保存').waitFor();
+      await relation.fill('');
+      await save.click();
+      await form.getByText('已保存').waitFor();
+      await impression.fill('');
+      await save.click();
+      await page.getByRole('dialog').getByText('清空设定').click();
+      await form.getByText('已保存').waitFor();
+      await page.goto(baseUrl + '/relationships?tab=groups&group=room0');
+      expect(await relation.inputValue()).toBe('常来的画室');
+    }, TEST_TIMEOUT);
+  }
+
+  it('旧备注先复制，遇到版本冲突可核对最新内容，失效的目标不代选', async ctx => {
+    if (skip(ctx)) return;
+    const { page } = await openRelations({ width: 1440, height: 900 });
+    page.setDefaultTimeout(4000);
+    const writes: unknown[] = [];
+    await page.route('**/v1/relationship/settings/person/subj_0000', async route => {
+      if (route.request().method() === 'PUT') {
+        writes.push(route.request().postDataJSON());
+        return route.fulfill(json({ error: { code: 'conflict' } }, 409));
+      }
+      return route.fulfill(json(writes.length ? {
+        revision: 'new', relationship: '新设定', impression: '', legacy: null,
+      } : {
+        revision: 'old', relationship: '', impression: '',
+        legacy: { relationship: '旧友', impression: '有耐心', affinity: 0 },
+      }));
+    });
+    await page.reload();
+    await page.getByText('旧版备注').click();
+    await page.getByText('复制到草稿').click();
+    const form = page.getByRole('form');
+    expect(await form.getByLabel('关系', { exact: true }).inputValue()).toBe('旧友');
+    await form.getByRole('button', { name: '保存', exact: true }).click();
+    expect(writes).toEqual([]);
+    await page.getByRole('dialog').getByRole('button', { name: '保存' }).click();
+    await form.getByText(/最新关系.*新设定/).waitFor();
+    expect(writes).toEqual([{ revision: 'old', relationship: '旧友', impression: '有耐心' }]);
+    expect(await form.getByLabel('印象', { exact: true }).inputValue()).toBe('有耐心');
+    await form.getByText('撤销修改').click();
+    expect(await form.getByLabel('关系', { exact: true }).inputValue()).toBe('新设定');
+    await page.goto(baseUrl + '/relationships?subject=removed');
+    await page.getByText(/指定人物已不可用/).waitFor();
+    expect(await page.getByTestId('subject-dossier').count()).toBe(0);
+    await page.goto(baseUrl + '/relationships?tab=groups&group=removed');
+    await page.getByText(/指定群聊已不可用/).waitFor();
+    expect(await form.count()).toBe(0);
+  }, TEST_TIMEOUT);
+
+  it('只允许已开启的本人在权限与隐私中停止并清除整理', async ctx => {
+    if (skip(ctx)) return;
+    const { page } = await openRelations({ width: 1440, height: 900 });
+    const writes: unknown[] = [];
+    let enabled = true;
+    await page.route('**/v1/accounts/subjects/subj_0000/profile', async route => {
+      if (route.request().method() === 'PATCH') {
+        writes.push(route.request().postDataJSON());
+        enabled = false;
+      }
+      return route.fulfill(json({ auto_organize: enabled, revision: 3, generation: 0 }));
+    });
+    page.once('dialog', dialog => void dialog.accept());
+    await page.goto(baseUrl + '/settings/privacy');
+    const stop = page.getByText('停止并清除我的私聊档案整理');
+    await stop.click();
+    await stop.waitFor({ state: 'hidden' });
+    expect(writes).toEqual([{ revision: 3, generation: 0, auto_organize: false }]);
+  }, TEST_TIMEOUT);
+});
+
+it('选择慢响应的人物后换人，返回时只在离开关系页前确认', async ctx => {
+  if (skip(ctx)) return;
+  resetStore(SUBJECTS.slice(0, 2));
+  const { page } = await openRelations({ width: 1440, height: 900 });
+  page.setDefaultTimeout(4500);
+  let finish: () => void = () => {};
+  const pending = new Promise<void>(resolve => { finish = resolve; });
+  await page.route('**/v1/relationship/settings/person/subj_0001', async route => {
+    await pending;
+    await route.fulfill(json({ revision: 'b', relationship: '另一个人的关系', impression: '', legacy: null }));
+  });
+  const field = page.getByRole('form').getByLabel('关系', { exact: true });
+  await field.fill('第一份草稿');
+  await page.getByTestId('detail-open').nth(1).click();
+  await page.getByText('正在读取设定…').waitFor();
+  await page.getByTestId('detail-open').first().click();
+  finish();
+  expect(await field.inputValue()).toBe('第一份草稿');
+  await page.getByTestId('relationships-groups').click();
+  await page.goBack();
+  expect(await field.inputValue()).toBe('第一份草稿');
+  const leave = page.getByRole('button', { name: '查看相关记忆' });
+  const dialogs: string[] = [];
+  page.on('dialog', dialog => {
+    dialogs.push(dialog.message());
+    if (dialogs.length === 1) void dialog.dismiss();
+    else void dialog.accept();
+  });
+  await leave.click();
+  expect(await field.inputValue()).toBe('第一份草稿');
+  await leave.click();
+  await page.waitForURL('**/memory?**');
+  expect(dialogs).toHaveLength(2);
+}, TEST_TIMEOUT);
