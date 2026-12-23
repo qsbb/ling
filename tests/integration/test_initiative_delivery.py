@@ -109,16 +109,17 @@ async def check_ipc(env, wid):
 
 
 @pytest.mark.parametrize(
-    "mode", ["tool", "normal", "refused", "timeout", "revoked", "interrupted", "repair"]
+    "mode",
+    ["tool", "normal", "refused", "timeout", "revoked", "interrupted", "repair", "partial_repair"],
 )
 async def test_contact_only_projects_accepted_parts(logged_in, monkeypatch, endpoint, mode):
     env = logged_in
     peer, wid, target = await prepare(env, monkeypatch, endpoint)
-    if mode == "repair":
+    if mode in {"repair", "partial_repair"}:
         append = dispatch._append_conversation_message
 
         async def broken(*args, **kwargs):
-            if kwargs["text"] == BODY:
+            if kwargs["text"] == (BODY if mode == "repair" else FIRST):
                 raise RuntimeError("storage offline")
             await append(*args, **kwargs)
 
@@ -141,7 +142,7 @@ async def test_contact_only_projects_accepted_parts(logged_in, monkeypatch, endp
             await check_ipc(env, wid)
         if mode == "timeout":
             peer.result = "timeout"
-        elif mode == "refused":
+        elif mode in {"refused", "partial_repair"}:
             peer.result = "failure"
         elif mode == "revoked":
             await _consent(env, "proactive_contact", granted=False)
@@ -177,16 +178,22 @@ async def test_contact_only_projects_accepted_parts(logged_in, monkeypatch, endp
     if len(writes) == 2:
         assert SECOND in str(writes[1])
     assert ("2/2" if ok else "1/2") in result["summary"]
+    if mode == "interrupted":
+        assert "新来信" in result["summary"]
+    if mode == "revoked":
+        assert "关闭主动联系" in result["summary"] or "授权失效" in result["summary"]
 
-    if mode == "repair":
+    if mode in {"repair", "partial_repair"}:
         async with session_scope() as db:
             assert (
                 await db.scalars(select(Message.text).where(Message.turn_id == calls[0]))
-            ).one() == FIRST
+            ).one_or_none() == (FIRST if mode == "repair" else None)
             monkeypatch.setattr(dispatch, "_append_conversation_message", append)
             await dispatch._repair_transcripts(db, env.settings.actor_id)
             await dispatch._repair_transcripts(db, env.settings.actor_id)
     replay = (await env.client.get(URL + f"/results/{1:032x}")).json()
+    if mode == "repair":
+        assert "待补记" in result["summary"] and "待补记" not in replay["summary"]
     if mode not in {"revoked", "interrupted"}:
         assert (await run(env, "contact", target=target))["status"] == expected
     assert replay["status"] == expected and len(calls) == 1

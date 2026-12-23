@@ -453,16 +453,21 @@ async def share_decision(
         # Ignore only this attempt's own output. A new inbound with no turn id
         # must still interrupt the next part.
         own_id = (binding.snapshot or {}).get("message_id") if binding else None
-        latest = await session.scalar(select(Message.sequence).where(
+        latest = (await session.execute(select(Message.sequence, Message.role).where(
             Message.window_id == row.target_window_id,
             or_(Message.role != "actor", Message.id.is_distinct_from(own_id)
                 & or_(Message.turn_id.is_distinct_from(f"proactive_{row.id}"),
                       Message.output_modality.is_distinct_from("voice"))),
-        ).order_by(Message.sequence.desc()).limit(1))
-        if (not recipient or recipient.revision != row.source_consent_revision
-                or recipient.fingerprint != row.source_target_fingerprint or not binding
-                or (binding.snapshot or {}).get("last_sequence") != latest):
-            return ShareDecision("会话或联系授权已经变化", True)
+        ).order_by(Message.sequence.desc()).limit(1))).one_or_none()
+        if not recipient or recipient.revision != row.source_consent_revision:
+            return ShareDecision("主动联系授权失效或分享已暂停，请核对权限", True)
+        if recipient.fingerprint != row.source_target_fingerprint or not binding:
+            return ShareDecision("原会话的账号或绑定已经变化，请重新选择会话", True)
+        watermark = (binding.snapshot or {}).get("last_sequence")
+        if watermark != (latest.sequence if latest else None):
+            if latest and latest.role == "user" and latest.sequence > (watermark or 0):
+                return ShareDecision("对方已有新来信，停止发送剩余内容", True)
+            return ShareDecision("会话内容已经变化，请查看最新消息", True)
     if blocked := await work_contact(session, row):
         return ShareDecision(blocked, True)
     if not await speech_source_available(session, row, now=now):

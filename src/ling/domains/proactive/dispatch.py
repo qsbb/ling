@@ -1626,7 +1626,7 @@ async def _deliver_conversation(
     blocked = ""
     total = confirmed = 0
 
-    async def check() -> bool:
+    async def check(*, before_claim: bool = False) -> bool:
         nonlocal blocked
         # Re-read the bound route, account, release permissions and source
         # material after pacing, including immediately before connector.send.
@@ -1635,24 +1635,24 @@ async def _deliver_conversation(
             getattr(connector, "configured_account_id", None) != window.platform_account_ref
         ):
             blocked = "当前登录账号与原会话不匹配"
-        if not blocked and not await bound_delivery_target_allowed(
-            session, opportunity_id=oid, window_id=wid, config_reader=config_reader,
-            channel=window.channel, expected_target=target,
-        ):
-            blocked = "会话、账号、授权或发言依据已变化，已停止发送"
         if not blocked:
             try:
                 await continuity_gate(row, window)
             except _ShareBlocked as exc:
+                # Only before the first part claim can a temporary pause
+                # return this opportunity for reconsideration.
+                if before_claim and not confirmed:
+                    raise
                 blocked = str(exc)
+        if not blocked and not await bound_delivery_target_allowed(
+            session, opportunity_id=oid, window_id=wid, config_reader=config_reader,
+            channel=window.channel, expected_target=target,
+        ):
+            blocked = "无法复核原会话或发言依据，已停止发送，请查看会话和权限设置"
         return not blocked
 
     async def allowed(_prefix: str) -> bool:
-        if not confirmed:
-            # Still before the first part claim. A withdrawn grant rejects
-            # the opportunity, while a temporary pause can be reconsidered.
-            await continuity_gate(row, window)
-        return await check()
+        return await check(before_claim=True)
 
     async def progress(
         outcome: DeliveryOutcome[DeliveryReceiptRow], ordinal: int, count: int, prefix: str,
@@ -1664,12 +1664,16 @@ async def _deliver_conversation(
             confirmed = ordinal
             row.sent_at = row.sent_at or utcnow()
             await _settle_daily_quota(session, opportunity_id=oid, delivery_state="sent")
-        binding.snapshot = {**meta, "parts_total": total, "parts_confirmed": confirmed}
+        binding.snapshot = {**(binding.snapshot or meta), "parts_total": total, "parts_confirmed": confirmed}
         if outcome.delivered:
             # The platform receipt must survive a local transcript failure.
             try:
                 async with session.begin_nested():
                     await _append_conversation_message(session, window_id=wid, text=prefix, opportunity_id=oid)
+                # Each confirmation writes the entire accepted prefix. Only a
+                # successful projection supersedes an earlier pending repair.
+                if binding.snapshot.get("projection_pending"):
+                    binding.snapshot = {**binding.snapshot, "projection_pending": False}
             except Exception as exc:
                 binding.snapshot = {**binding.snapshot, "projection_pending": True}
                 logger.warning("主动联系待补录 opportunity=%s type=%s", oid, type(exc).__name__)
@@ -1845,6 +1849,10 @@ async def _repair_transcripts(session: AsyncSession, actor_id: str) -> None:
                     session, window_id=window.id, text="\n".join(parts[0]), opportunity_id=row.id,
                 )
                 binding.snapshot = {**binding.snapshot, "projection_pending": False}
+                if row.reason_code == "action_test" and len(parts[0]) == parts[1]:
+                    record = await session.get(Operation, row.id, with_for_update=True)
+                    if record and record.actor_id == actor_id and record.kind == "action_test" and record.state == "ok":
+                        record.detail = f"平台已接受 {parts[1]}/{parts[1]} 段"
         except Exception as exc:
             logger.warning("暂时无法补录主动联系 type=%s", type(exc).__name__)
     if pending:
