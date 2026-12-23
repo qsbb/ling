@@ -134,59 +134,88 @@ async def test_nonholder_cannot_release_the_active_lease(web_env):
 
 
 async def test_concurrent_first_web_turns_finish_without_lease_conflict(logged_in, monkeypatch):
-    from collections.abc import AsyncIterator
-
-    from ling.models.router import StreamOutcome
+    from ling.infra.models import Message
     from ling.ports.model import ModelChunk
+    from tests.integration.conftest import read_sse
     from tests.integration.test_window_dialogue_policy import create_window, publish
+    from tests.regression.chat_fixture import ReplyProvider, install_provider
 
     await publish(logged_in, False)
     windows = [await create_window(logged_in), await create_window(logged_in)]
-    inner_router = logged_in.app.state.router
+    inputs = ["你好，早安", "你好，晚安"]
+    both_locked = asyncio.Event()
 
-    class Router:
-        def __init__(self):
-            self.calls = 0
+    def user_input(request):
+        text, = [m.content for m in request.messages if m.role == "user"]
+        matched, = [value for value in inputs if value in text]
+        return matched
 
-        def __getattr__(self, name):
-            return getattr(inner_router, name)
+    async def answer(request):
+        # Keep the first holder from finishing before its peer reaches the same row.
+        await asyncio.wait_for(both_locked.wait(), 10)
+        yield ModelChunk(delta=f"收到：{user_input(request)}")
+        yield ModelChunk(done=True, finish_reason="stop")
 
-        async def stream(self, config, **kwargs) -> AsyncIterator:
-            self.calls += 1
-            yield ModelChunk(delta="independent lease response"), StreamOutcome()
-            yield ModelChunk(done=True), StreamOutcome(text="independent lease response")
-
-    router = Router()
-    logged_in.app.state.router = router
+    provider = ReplyProvider(answer)
+    install_provider(logged_in, provider)
     original = coordination._lock_or_create_lease
     arrived = asyncio.Event()
     release = asyncio.Event()
     pids = []
+    locked = []
 
     async def synchronized(session, **kwargs):
         pids.append(await session.scalar(text("SELECT pg_backend_pid()")))
         if len(pids) == 2:
             arrived.set()
-        if len(pids) <= 2:
-            await release.wait()
-        return await original(session, **kwargs)
+        if len(pids) > 2:
+            return await original(session, **kwargs)
+        await release.wait()
+        row = await original(session, **kwargs)
+        locked.append(kwargs["window_id"])
+        if len(locked) == 2:
+            both_locked.set()
+        return row
 
     monkeypatch.setattr(coordination, "_lock_or_create_lease", synchronized)
-    tasks = [asyncio.create_task(logged_in.client.post(
-        f"/v1/sessions/{window}/turns",
-        json={"client_turn_id": f"lease-http-{index}", "text": "你好"},
-    )) for index, window in enumerate(windows)]
+
+    async def submit(index):
+        return await logged_in.client.post(
+            f"/v1/sessions/{windows[index]}/turns",
+            json={"client_turn_id": f"lease-http-{index}", "text": inputs[index]},
+        )
+
+    tasks = [asyncio.create_task(submit(index)) for index in range(len(windows))]
     try:
         await asyncio.wait_for(arrived.wait(), 10)
         assert len(set(pids)) == 2
         release.set()
         responses = await asyncio.wait_for(asyncio.gather(*tasks), 30)
         assert all(response.status_code == 200 for response in responses)
-        assert all("event: turn.completed" in response.text for response in responses), [
-            response.text for response in responses
-        ]
-        assert all("event: turn.failed" not in response.text for response in responses)
-        assert router.calls == 2
+        assert sorted(locked) == sorted(windows)
+        for index, response in enumerate(responses):
+            events = await read_sse(response)
+            assert not any(name == "turn.failed" for name, _ in events)
+            started, = [row for name, row in events if name == "turn.started"]
+            assert started["decision"] == "reply" and started["model_status"] == "ok"
+            queued = [row["holder_window_id"] for name, row in events if name == "turn.queued"]
+            assert queued == ([locked[0]] if windows[index] == locked[1] else [])
+            result, = [row for name, row in events if name == "turn.completed"]
+            assert result["message"]["text"] == f"收到：{inputs[index]}"
+            replay = await read_sse(await submit(index))
+            saved, = [row for name, row in replay if name == "turn.completed"]
+            assert saved["replayed"] and saved["turn_id"] == result["turn_id"]
+            assert saved["message"]["message_id"] == result["message"]["message_id"]
+
+        assert sorted(map(user_input, provider.choices)) == sorted(inputs)
+        assert sorted(map(user_input, provider.generations)) == sorted(inputs)
+        async with session_scope() as session:
+            replies = await session.execute(select(Message.window_id, Message.text).where(
+                Message.window_id.in_(windows), Message.role == "actor"
+            ))
+            assert sorted(replies) == sorted(
+                (window, f"收到：{inputs[index]}") for index, window in enumerate(windows)
+            )
     finally:
         release.set()
         for task in tasks:
