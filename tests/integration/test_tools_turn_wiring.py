@@ -1892,6 +1892,7 @@ async def test_private_onebot_grant_reaches_model_and_send_recall_receipts(logge
     # The previous ordinary QQ reply is still retractable. The behavior pass leaves it intact.
     endpoint.script = [({"content": '{"action":"continue"}'}, "stop"),
                        call("qq_send_msg", {"text": "合成测试", "recall_after_send": True}),
+                       ({"content": '{"action":"send_recall","quote":"试试发一条再撤回"}'}, "stop"),
                        ({"content": "试好了。"}, "stop")]
     received = await _post(env, _message_body(message_id=2202, text="试试发一条再撤回"))
     assert received.json().get("delivered"), received.text

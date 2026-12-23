@@ -554,6 +554,21 @@ async def inspect_operation(db: AsyncSession, settings: Settings, op_id: str) ->
     return out
 
 
+async def current_operation_request(turn_id: str, window_id: str, subject: str) -> tuple[str, str] | None:
+    """Only this private turn's actual user input can request a separate operation."""
+    async with independent_session_scope() as db:
+        row = (await db.execute(
+            select(Message.id, Message.text).join(Window, Window.id == Message.window_id).where(
+                Window.id == window_id, Window.subject_id == subject,
+                Window.visibility == "subject_private", Window.archived.is_(False),
+                Message.turn_id == turn_id, Message.role == "user",
+                Message.retracted_at.is_(None), Message.recalled_at.is_(None),
+                Message.memory_hidden_at.is_(None), Message.recovery_record_only.is_(False),
+            ).order_by(Message.sequence.desc()).limit(1)
+        )).one_or_none()
+        return (row.id, row.text) if row and row.text.strip() else None
+
+
 @dataclass(frozen=True)
 class ApprovedPrivateAction:
     """Proof of the owner selection at projection. The handler rechecks it on dispatch."""

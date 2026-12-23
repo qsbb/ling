@@ -249,11 +249,13 @@ async def test_unconfigured_official_chat_offers_local_actions_on_signed_inbound
                 "text": "试发", "recall_after_send": True,
             })},
         }]}, "tool_calls"),
+        ({"content": '{"action":"send_recall","quote":"试试发一条再撤回"}'}, "stop"),
         ({"content": "试好了。"}, "stop"),
     ]
     response = await _post(logged_in, _c2c_event("试试发一条再撤回"))
     assert response.json().get("delivered"), response.text
-    assert len(endpoint.requests) == 2
+    assert len(endpoint.requests) == 3
+    assert "tools" not in endpoint.requests[1]
     offered = {t["function"]["name"] for t in endpoint.requests[0]["tools"]}
     assert {name for name in offered if name.startswith("qq")} == OFFICIAL
     assert len(peer.sends) == 2
