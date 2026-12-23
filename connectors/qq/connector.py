@@ -128,12 +128,12 @@ class QQConnector:
             )
         except httpx.HTTPError as exc:
             raise ChannelError(
-                ChannelErrorKind.unreachable, f"QQ 鉴权端点不可达: {exc}", retriable=True
+                ChannelErrorKind.unreachable, "QQ 鉴权端点不可达", retriable=True
             ) from exc
         if response.status_code != 200:
             raise ChannelError(
                 ChannelErrorKind.unauthorized,
-                f"QQ 鉴权失败 HTTP {response.status_code}: {response.text[:200]}",
+                f"QQ 鉴权失败（HTTP {response.status_code}）",
             )
         data = response.json()
         token = data.get("access_token")
@@ -277,7 +277,7 @@ class QQConnector:
             response = await client.get(media_ref)
         except httpx.HTTPError as exc:
             raise ChannelError(
-                ChannelErrorKind.unreachable, f"拉取 QQ 媒体失败: {exc}", retriable=True
+                ChannelErrorKind.unreachable, "拉取 QQ 媒体时连接失败", retriable=True
             ) from exc
         if response.status_code != 200:
             raise ChannelError(
@@ -348,7 +348,7 @@ class QQConnector:
         except httpx.HTTPError as exc:
             # 网络层失败：结果未知，必须对账而不是重发
             raise ChannelError(
-                ChannelErrorKind.uncertain, f"QQ 发送网络异常，结果未知: {exc}", retriable=False
+                ChannelErrorKind.uncertain, "QQ 发送时连接中断，结果未知，请先核对回执", retriable=False
             ) from exc
 
         if response.status_code == 401:
@@ -365,10 +365,13 @@ class QQConnector:
         if response.status_code >= 400:
             raise ChannelError(
                 ChannelErrorKind.rejected,
-                f"QQ 拒绝发送 HTTP {response.status_code}: {response.text[:200]}",
+                f"QQ 拒绝发送（HTTP {response.status_code}）",
             )
-        data = response.json() if response.content else {}
-        platform_id = data.get("id")
+        try:
+            data = response.json() if response.content else {}
+        except ValueError as exc:
+            raise ChannelError(ChannelErrorKind.uncertain, "QQ 发送回执格式异常，结果待核对") from exc
+        platform_id = data.get("id") if isinstance(data, dict) else None
         if not platform_id:
             # 200 但没有 message id：不能算已送达
             return DeliveryReceipt(

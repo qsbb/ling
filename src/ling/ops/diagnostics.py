@@ -129,6 +129,37 @@ CALL_ACTIONS = frozenset(
     ]
 )
 _REASONS = {
+    "authentication": "服务拒绝认证，请核对凭据",
+    "invalid_request": "服务未接受请求参数",
+    "invalid_audio": "无法解码音频",
+    "too_large": "媒体大小或时长超出限制",
+    "no_speech": "音频中未检测到人声",
+    "unintelligible": "未取得有效转写文字",
+    "protocol": "服务返回格式异常",
+    "unsupported_capability": "不支持所需能力",
+    "unavailable": "服务暂不可用",
+    "timeout": "等待响应超时",
+    "forbidden": "没有执行权限",
+    "not_found": "未找到所需资源",
+    "config_invalid": "配置未通过校验",
+    "delivery_uncertain": "平台回执未确认",
+    "delivery_timeout": "发送超时，平台回执待核对",
+    "account_offline": "平台已报告账号离线",
+    "login_failed": "登录账号核验失败",
+    "role_unsupported": "当前连接不支持所需接口",
+    "account_pending": "登录账号等待确认",
+    "connection_pending": "连接尚未就绪",
+    "instance_disabled": "实例已停用",
+    "instance_missing": "实例不存在",
+    "push_disabled": "实例未开启主动推送",
+    "push_permission": "未取得主动推送许可",
+    "reply_expired": "回复时限已过",
+    "reply_exhausted": "回复次数已用尽",
+    "reply_missing": "缺少可用的原消息",
+    "model_timeout": "等待模型响应超时",
+    "video_unreadable": "视频文件不可读",
+    "authorization_revoked": "原授权已失效",
+    "frame_too_large": "平台返回的数据过大",
     "group_missing_label": "未给出参与标签，已请求重新选择",
     "group_format": "参与选择格式无效",
     "group_quoted_command": "参与选择重复了引用内容中的动作",
@@ -346,22 +377,46 @@ def _safe_fields(fields: dict[str, Any]) -> dict[str, Any]:
     return data
 
 
+def reason_text(code: object, *, platform: bool = False) -> str:
+    """只返回已登记的公开原因。错误码本身和上游消息可能含私密内容。"""
+    if not isinstance(code, str):
+        return ""
+    if platform:
+        if code == "provider_error":
+            return "平台拒绝请求"
+        if code == "provider_unavailable":
+            return "平台不可达"
+    return _REASONS.get(code, "")
+
+
+def turn_failure_text(code: object, diagnostic_code: object = None) -> str:
+    """Only accept registered reasons for chat. A model 401 is unrelated to the user's login."""
+    if diagnostic_code in ("tool_stream_invalid", "context_window_exceeded"):
+        return reason_text(diagnostic_code)
+    if code == "unauthorized":
+        return "模型服务拒绝认证，请核对供应商凭据"
+    if code == "rate_limited":
+        return "模型服务限流，请稍后再试"
+    if code == "quota_exhausted":
+        return "模型调用额度已用完"
+    if code == "secret_missing":
+        return "模型服务尚未配置凭据"
+    return reason_text(code) or "生成未完成，具体原因未确认"
+
+
 def description(data: dict[str, Any]) -> tuple[str, str]:
     action, outcome = data["action"], data["outcome"]
     code = data.get("code", "")
     label = ACTIONS[action]
-    reason = _REASONS.get(code, "")
-    if action == "inbound" and not reason:
+    reason = reason_text(code, platform=data["domain"] == "platform")
+    if action == "inbound":
         from ling.inbound_diagnostics import REASONS
 
-        reason = REASONS.get(code, "")
-    if data["domain"] == "platform":
-        reason = {"provider_error": "平台拒绝请求", "provider_unavailable": "平台不可达"}.get(
-            code, reason
-        )
+        reason = REASONS.get(code, reason)
     http = data.get("http_status")
     if outcome in FAILURES and http and http >= 400:
-        reason = f"对端返回 HTTP {http}" if action != "http" else f"HTTP {http}"
+        status = f"对端返回 HTTP {http}" if action != "http" else f"HTTP {http}"
+        reason = f"{reason}（{status}）" if reason else status
     elif "timeout" in code and not reason:
         reason = "等待超时"
     message = f"{label} · {reason or OUTCOMES[outcome]}"
@@ -369,7 +424,7 @@ def description(data: dict[str, Any]) -> tuple[str, str]:
         message += " · 未发起请求"
     if data.get("output_chars") == 0:
         message += " · 正文 0 字"
-    if data.get("executed") is False and action in {"inbound", "mcp", "invoke", "send"}:
+    if data.get("executed") is False and action in {"inbound", "mcp", "invoke", "send", "delivery", "manual_send"}:
         message += " · " + ("未进入发送" if action == "inbound" else "未执行")
     advice = ""
     if action == "connection" and outcome == "unknown":

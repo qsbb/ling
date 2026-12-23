@@ -236,7 +236,7 @@ class QQBotConnector(ChannelConnector):
                 raise ChannelError(ChannelErrorKind.unsupported, "频道回复仅支持有效纯文本")
             passive = self._take_passive(message.window_ref, message.reply_to)
             if not passive:
-                raise ChannelError(ChannelErrorKind.rejected, "缺少本频道或频道私信的有效原消息")
+                raise self._reply_problem(message, ChannelErrorKind.rejected)
             result = await self._post(authority.path + "/messages", {"content": message.text, "msg_id": passive[0]})
             mid = result.get("id") if isinstance(result, dict) else None
             if not isinstance(mid, str) or not NATIVE.fullmatch(mid):
@@ -280,14 +280,14 @@ class QQBotConnector(ChannelConnector):
         if passive is None and self._config.supports_proactive:
             from .evidence import push_allowed
 
-            if message.reply_to or not await push_allowed(self, message.window_ref):
-                raise ChannelError(ChannelErrorKind.unauthorized, "没有本受众有效的主动推送许可，或被动锚已过期")
+            if message.reply_to:
+                raise self._reply_problem(message, ChannelErrorKind.unauthorized)
+            if not await push_allowed(self, message.window_ref):
+                raise ChannelError(
+                    ChannelErrorKind.unauthorized, "当前收件人没有有效的主动推送许可", reason="push_permission"
+                )
         if passive is None and not self._config.supports_proactive:
-            raise ChannelError(
-                ChannelErrorKind.unsupported,
-                "没有可用的被动回复窗口（未回复过该消息、窗口已过期或次数已用尽），"
-                "主动推送需要 QQ 平台授权和收件人允许，当前未启用",
-            )
+            raise self._reply_problem(message, ChannelErrorKind.unsupported)
 
         msg_id, msg_seq = passive if passive else (None, None)
         path = send_path(is_group=is_group, target_id=target_id)
@@ -468,6 +468,19 @@ class QQBotConnector(ChannelConnector):
         if self._now() - window.opened_at > ttl:
             return None
         return max(0, maximum - window.used)
+
+    def _reply_problem(self, message: OutboundMessage, kind: ChannelErrorKind) -> ChannelError:
+        window = self._passive.get(message.window_ref)
+        if window and (not message.reply_to or window.msg_id == message.reply_to):
+            ttl, maximum = self._config.passive_quota(is_group=window.is_group)
+            if self._now() - window.opened_at > ttl:
+                return ChannelError(kind, "QQ 回复时限已过，请等待对方再次发来消息", reason="reply_expired")
+            if window.used >= maximum:
+                return ChannelError(kind, "QQ 回复次数已用尽，请等待对方再次发来消息", reason="reply_exhausted")
+        missing = "未找到本次回复对应的原消息" if message.reply_to else "没有可回复的原消息"
+        if kind is ChannelErrorKind.unsupported:
+            missing += "，当前实例未启用主动推送"
+        return ChannelError(kind, missing, reason="reply_missing")
 
     def _take_passive(
         self, window_ref: str, reply_to: str | None

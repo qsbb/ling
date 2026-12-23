@@ -17,6 +17,7 @@ from sqlalchemy import select, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from ling.capabilities.channel_status import Blocker, delivery_problem
 from ling.contracts.v1 import (
     DEFAULT_GROUP_REPLY_MAX_PARTS,
     DeliveryReceipt,
@@ -158,12 +159,16 @@ class DeliveryService:
         return row
 
     async def instance_available(self, connector: ChannelConnector) -> bool:
+        return await self._instance_blocker(connector) is None
+
+    async def _instance_blocker(self, connector: ChannelConnector) -> Blocker | None:
         """把实例停用提交与在途投递按同一个事务锁排序。"""
+        stopped = Blocker("connection_changed", "当前连接已停止服务，请刷新连接设置")
         if getattr(connector, "_ling_runtime_active", True) is False:
-            return False
+            return stopped
         key = getattr(connector, "_ling_instance_key", None)
         if key is None:
-            return True
+            return None
         from ling.infra.models import DEFAULT_INSTANCE_ID, ConnectorConfigHead, ConnectorInstance
 
         scope, instance_id = key
@@ -173,24 +178,25 @@ class DeliveryService:
                 {"k": f"connector:{scope}:{instance_id}"},
             )
             if not acquired:
-                return False
+                return Blocker("connection_changed", "连接配置正在切换，请稍后核对实例状态")
         row = await self._session.get(
             ConnectorInstance, (scope, instance_id), populate_existing=True,
         )
-        if row is None:
-            if instance_id != DEFAULT_INSTANCE_ID:
-                return False
-        elif not row.enabled or row.deleted_at is not None:
-            return False
+        if row is None and instance_id != DEFAULT_INSTANCE_ID:
+            return Blocker("instance_missing", "未找到原连接实例")
+        if row and row.deleted_at is not None:
+            return Blocker("instance_missing", "原连接实例已删除")
+        if row and not row.enabled:
+            return Blocker("instance_disabled", "原连接实例已停用")
         head = await self._session.get(
             ConnectorConfigHead, (scope, instance_id), populate_existing=True,
         )
         if head is not None and head.candidate_revision_id:
-            return False
+            return Blocker("connection_changed", "新连接配置尚未完成切换")
         expected = getattr(connector, "_ling_config_generation", None)
         if expected is not None and expected != (head.generation if head is not None else 0):
-            return False
-        return getattr(connector, "_ling_runtime_active", True) is not False
+            return Blocker("connection_changed", "原连接配置已变更，请核对当前实例")
+        return stopped if getattr(connector, "_ling_runtime_active", True) is False else None
 
     async def deliver(
         self,
@@ -208,20 +214,16 @@ class DeliveryService:
         plan_id: str | None = None,
         part_ordinal: int | None = None,
     ) -> DeliveryOutcome[DeliveryReceiptRow]:
-        if not await self.instance_available(connector):
-            return await self._unsupported(message, actor_id, subject_id, "这个连接器实例已停止或配置已更新")
-        caps = connector.capabilities()
-        if not caps.enabled:
-            return await self._unsupported(
-                message, actor_id, subject_id, "渠道未启用（能力自检未通过或管理员关闭）"
+        blocked = await self._instance_blocker(connector)
+        if blocked is None:
+            caps = connector.capabilities()
+            blocked = delivery_problem(
+                connector, caps=caps, is_group=message.is_group, proactive=require_proactive,
             )
-        if message.is_group and not caps.supports_group:
-            return await self._unsupported(message, actor_id, subject_id, "渠道不支持群聊发送")
-        if not message.is_group and not caps.supports_private:
-            return await self._unsupported(message, actor_id, subject_id, "渠道不支持私聊发送")
-        if require_proactive and not caps.supports_proactive:
+        if blocked:
             return await self._unsupported(
-                message, actor_id, subject_id, "该渠道当前不支持主动推送（需以账号权限探测为准）"
+                message, actor_id, subject_id, blocked.message, error_code=blocked.code,
+                channel=connector.connector_id, owner_only=manual_send,
             )
         # 拍一拍是**渠道动作**，不是"正文的一个属性"。渠道做不到时必须整条拒绝，
         # 不能"把正文发出去、拍一拍静默丢掉"——那会留下最糟的一种记录：
@@ -445,12 +447,13 @@ class DeliveryService:
                 operation_id=operation.id, state=OperationState.cancelled, receipt=None, detail=operation.detail,
             )
 
-        def record_delivery(code: str = "") -> None:
+        def record_delivery(code: str = "", retryable: bool | None = None) -> None:
             result = {OperationState.succeeded.value: "succeeded",
                       OperationState.uncertain.value: "unknown"}.get(operation.state, "failed")
             diag.record(
                 "platform", "manual_send" if manual_send else "delivery", result,
                 stage="receipt", code=code, call_id=operation.id, is_group=message.is_group,
+                retryable=retryable,
                 instance_id=getattr(connector, "instance_id", None), owner_only=manual_send,
             )
 
@@ -473,6 +476,10 @@ class DeliveryService:
             )
             operation.state = state.value
             operation.detail = exc.message
+            reason = exc.reason if diag.reason_text(exc.reason) else exc.kind.value
+            retryable = state is OperationState.failed and exc.retriable
+            operation.error_code = reason
+            operation.payload = {**operation.payload, "retryable": retryable}
             await self._session.flush()
             row = DeliveryReceiptRow(
                 id=new_id("rcpt"),
@@ -486,9 +493,10 @@ class DeliveryService:
             )
             self._session.add(row)
             await self._session.flush()
-            record_delivery(exc.kind.value)
+            record_delivery(reason, retryable)
             return DeliveryOutcome(
-                operation_id=operation.id, state=state, receipt=row, detail=exc.message
+                operation_id=operation.id, state=state, receipt=row, detail=exc.message,
+                reason_code=reason,
             )
 
         # 只有确认送达/已发送才算成功
@@ -499,6 +507,10 @@ class DeliveryService:
         else:
             operation.state = OperationState.failed.value
         operation.detail = receipt.detail
+        if operation.state == OperationState.uncertain.value:
+            operation.error_code = ChannelErrorKind.uncertain.value
+        elif operation.state == OperationState.failed.value:
+            operation.error_code = receipt.state.value
         if message.actions:
             operation.payload = {
                 **operation.payload,
@@ -521,6 +533,7 @@ class DeliveryService:
             state=OperationState(operation.state),
             receipt=row,
             detail=receipt.detail or "",
+            reason_code=operation.error_code,
         )
 
     # ------------------------------------------------------------ 段级幂等
@@ -621,6 +634,7 @@ class DeliveryService:
             receipt=last,
             detail="这一段上一次结果未知（运行中/不确定），不重发，交给对账",
             skipped=True,
+            reason_code=operation.error_code,
         )
 
     async def final_refusal(self, outcome: DeliveryOutcome[DeliveryReceiptRow]) -> bool:
@@ -818,6 +832,9 @@ class DeliveryService:
         else:
             operation.state = OperationState.failed.value
         _record_reconcile_attempt(operation, now=now)
+        if operation.state != OperationState.uncertain.value:
+            operation.error_code = None if operation.state == OperationState.succeeded.value else receipt.state.value
+            operation.detail = receipt.detail
         row = DeliveryReceiptRow(
             id=new_id("rcpt"),
             operation_id=operation_id,
@@ -841,6 +858,7 @@ class DeliveryService:
             state=OperationState(operation.state),
             receipt=row,
             detail=receipt.detail or "",
+            reason_code=operation.error_code,
         )
 
     async def record_pending(
@@ -885,32 +903,40 @@ class DeliveryService:
         subject_id: str | None,
         detail: str,
         *,
-        error_code: ErrorCode = ErrorCode.unsupported_capability,
+        error_code: str = ErrorCode.unsupported_capability,
+        channel: str = "unknown",
+        owner_only: bool = False,
     ) -> DeliveryOutcome[DeliveryReceiptRow]:
         operation = await self.create_operation(
             kind="delivery",
             actor_id=actor_id,
             subject_id=subject_id,
-            payload={"window_ref": message.window_ref, "unsupported": detail},
+            payload={"window_ref": message.window_ref, "channel": channel, "executed": False},
         )
         operation.state = OperationState.failed.value
-        operation.error_code = error_code.value
+        operation.error_code = error_code
         operation.detail = detail
+        unsupported = error_code == ErrorCode.unsupported_capability
         row = DeliveryReceiptRow(
             id=new_id("rcpt"),
             operation_id=operation.id,
-            channel="unknown",
-            state=DeliveryState.unsupported.value,
+            channel=channel,
+            state=DeliveryState.unsupported.value if unsupported else DeliveryState.failed.value,
             detail=detail,
             observed_at=utcnow(),
         )
         self._session.add(row)
         await self._session.flush()
+        diag.record(
+            "platform", "manual_send" if owner_only else "delivery", "failed", stage="preflight",
+            code=error_code, call_id=operation.id, executed=False, owner_only=owner_only,
+        )
         return DeliveryOutcome(
             operation_id=operation.id,
             state=OperationState.failed,
             receipt=row,
             detail=detail,
+            reason_code=error_code,
         )
 
 

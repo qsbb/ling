@@ -19,6 +19,8 @@ class DeliveryOutcome[ReceiptT]:
     detail: str
     # 已送达或仍待核对的段会跳过重发。
     skipped: bool = False
+    # 只用于匹配受控原因表。detail 可能包含上游细节，不直接投给收件人。
+    reason_code: str | None = None
 
     @property
     def delivered(self) -> bool:

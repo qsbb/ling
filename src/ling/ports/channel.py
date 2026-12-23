@@ -97,11 +97,14 @@ class QuotedFileReader(Protocol):
 class ChannelError(Exception):
     """渠道失败的确定性分类。``uncertain`` 表示结果未知，必须对账而非重发。"""
 
-    def __init__(self, kind: ChannelErrorKind, message: str, *, retriable: bool = False) -> None:
+    def __init__(
+        self, kind: ChannelErrorKind, message: str, *, retriable: bool = False, reason: str = "",
+    ) -> None:
         super().__init__(message)
         self.kind = kind
         self.message = message
         self.retriable = retriable
+        self.reason = reason
 
 
 class MediaFetchError(ChannelError):

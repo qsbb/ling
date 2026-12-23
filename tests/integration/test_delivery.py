@@ -131,6 +131,8 @@ async def test_disabled_channel_never_sends(logged_in: TestEnv) -> None:
     assert outcome.state is OperationState.failed
     assert connector.sent == [], "渠道未启用却发出了请求"
     assert "未启用" in outcome.detail
+    assert outcome.reason_code == "instance_disabled"
+    assert outcome.receipt.state == DeliveryState.failed.value
 
 
 async def test_group_message_to_nongroup_channel_rejected(logged_in: TestEnv) -> None:
@@ -428,7 +430,7 @@ async def test_unsupported_outcome_is_not_delivered(logged_in: TestEnv) -> None:
     """
     from ling.infra.db import session_scope
 
-    connector = FakeConnector(enabled=False)
+    connector = FakeConnector(supports_private=False)
     async with session_scope() as session:
         outcome = await DeliveryService(session).deliver(
             connector=connector,

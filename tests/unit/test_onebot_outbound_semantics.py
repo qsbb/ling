@@ -130,6 +130,18 @@ async def test_wording_is_kept_in_detail() -> None:
     with pytest.raises(ChannelError) as excinfo:
         await _connector(handler).send(_message())
     assert "发送超时" in excinfo.value.message
+    assert excinfo.value.reason == "delivery_timeout"
+
+
+@pytest.mark.asyncio
+async def test_untrusted_reply_is_not_an_error_description() -> None:
+    async def handler(request: httpx.Request) -> httpx.Response:
+        return _failed(1200, wording="private body")
+
+    with pytest.raises(ChannelError) as excinfo:
+        await _connector(handler).send(_message())
+    assert "private body" not in excinfo.value.message
+    assert "1200" in excinfo.value.message and excinfo.value.kind == ChannelErrorKind.uncertain
 
 
 # ---------------------------------------------------------------- 回执未确认

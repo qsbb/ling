@@ -18,6 +18,8 @@ from __future__ import annotations
 import os
 from typing import TYPE_CHECKING, Any
 
+from ling.capabilities.channel_status import delivery_blocker
+
 if TYPE_CHECKING:  # pragma: no cover
     from ling.ports.channel import ChannelConnector
 
@@ -138,11 +140,13 @@ def proactive_connector_status(app: Any | None = None) -> tuple[ChannelConnector
     """
     if app is not None:
         runtime = getattr(app.state, "connector_runtime", None)
+        problems = []
         for connector in runtime.connectors() if runtime is not None else ():
-            caps = connector.capabilities()
-            if caps.enabled and caps.supports_proactive:
+            problem = delivery_blocker(connector, proactive=True)
+            if not problem:
                 return connector, None
-        return None, "当前没有可主动推送的启用实例"
+            problems.append(problem)
+        return None, "；".join(dict.fromkeys(problems)) or "没有已加载的连接，请核对接入设置"
 
     # **两个渠道都要如实报**。
     #
@@ -343,17 +347,33 @@ async def channel_connectivity(session, *, settings: object, app: Any) -> list[d
         connectors = runtime.connectors(scope) if runtime is not None else ()
         from ling.capabilities.onebot_ipc_client import worker_status
 
-        proactive_ready = any(
-            c.capabilities().enabled and c.capabilities().supports_proactive
-            and (not getattr(c, "single_ws", False)
-                 or worker_status(app, c._ling_instance_key[1]) == "ready")
-            for c in connectors
-        )
+        problems = []
+        proactive_ready = False
+        for connector in connectors:
+            problem = delivery_blocker(connector, proactive=True)
+            if not problem and getattr(connector, "single_ws", False):
+                worker = worker_status(app, connector._ling_instance_key[1])
+                if worker != "ready":
+                    problem = {"disconnected": "后台发送连接已断开",
+                               "incompatible": "后台发送服务版本不兼容"}.get(worker, "后台发送连接待核验")
+            if not problem:
+                proactive_ready = True
+                break
+            problems.append(problem)
+        if not proactive_ready and not problems:
+            if not configured:
+                problems.append("尚未配置接入，无法主动推送")
+            elif ids and all(any(
+                row.scope == scope and row.instance_id == instance and not row.enabled for row in rows
+            ) or runtime and runtime.local_state(scope, instance) == "disabled" for instance in ids):
+                problems.append("连接已停用，无法主动推送")
+            else:
+                problems.append("连接尚未加载，无法主动推送")
         result.append({
             "channel": scope,
             "configured": configured,
             "reason": "" if configured else "尚未配置接入凭据",
             "proactive_ready": proactive_ready,
-            "proactive_reason": "" if proactive_ready else "当前没有可主动推送的启用实例",
+            "proactive_reason": "" if proactive_ready else "；".join(dict.fromkeys(problems)),
         })
     return result

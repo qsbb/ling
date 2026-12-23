@@ -1323,6 +1323,14 @@ class OneBotV11Connector(ChannelConnector):
             raise ChannelError(ChannelErrorKind.uncertain, "OneBot 响应缺少回执字段")
         status = str(body.get("status") or "")
         retcode = body.get("retcode")
+        if action in {"send_private_msg", "send_group_msg"}:
+            # 上游 wording 有时会回显整条私聊和签名 URL。发送只留协议字段。
+            if type(retcode) is not int:
+                raise ChannelError(ChannelErrorKind.uncertain, "OneBot 发送回执缺少有效状态码")
+            safe = {"发送超时", "消息体无法解析", "参数错误", "消息为空"}
+            wording = next((body.get(k) for k in ("wording", "message", "msg")
+                            if isinstance(body.get(k), str) and body.get(k) in safe), "")
+            body = {"status": status, "retcode": retcode, "data": body.get("data"), "wording": wording}
         if self.single_ws:
             if type(retcode) is not int or not (
                 (status == "ok" and retcode == 0)
@@ -1386,6 +1394,7 @@ class OneBotV11Connector(ChannelConnector):
             raise ChannelError(
                 ChannelErrorKind.uncertain,
                 detail_or(f"OneBot 动作内部异常 retcode={retcode}（可能已发送）", body),
+                reason="delivery_timeout" if body.get("wording") == "发送超时" else "",
             )
         if retcode == 1404:
             raise ChannelError(
@@ -1394,7 +1403,8 @@ class OneBotV11Connector(ChannelConnector):
                 retriable=False,
             )
         raise ChannelError(
-            ChannelErrorKind.rejected, detail_or(f"OneBot 调用失败 retcode={retcode}", body)
+            ChannelErrorKind.rejected, detail_or(f"OneBot 调用失败 retcode={retcode}", body),
+            reason="invalid_request" if retcode in {400, 1400} else "",
         )
 
     async def _call_http(self, action: str, params: dict) -> object:
@@ -1455,6 +1465,12 @@ class OneBotV11Connector(ChannelConnector):
                 ChannelErrorKind.unsupported,
                 f"OneBot 实现不支持该 API: {action}",
                 retriable=False,
+            )
+        if response.status_code == 429:
+            raise ChannelError(ChannelErrorKind.rate_limited, "OneBot 接口限流（HTTP 429）", retriable=True)
+        if action in {"send_private_msg", "send_group_msg"} and response.status_code >= 500:
+            raise ChannelError(
+                ChannelErrorKind.uncertain, f"OneBot 服务异常（HTTP {response.status_code}），投递结果待核对"
             )
         if bounded_business.get() and response.status_code >= 500:
             raise ChannelError(ChannelErrorKind.uncertain, "平台异常，不能确认动作是否生效")

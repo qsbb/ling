@@ -610,6 +610,7 @@ async def test_passive_reply_quota_is_enforced() -> None:
     with pytest.raises(ChannelError) as excinfo:
         await connector.send(message)
     assert excinfo.value.kind is ChannelErrorKind.unsupported
+    assert excinfo.value.reason == "reply_exhausted"
     assert len(fake.sends) == 2, "配额用尽后仍然发了请求"
 
 
@@ -624,6 +625,7 @@ async def test_expired_passive_window_is_not_reused() -> None:
     with pytest.raises(ChannelError) as excinfo:
         await connector.send(_passive_send())
     assert excinfo.value.kind is ChannelErrorKind.unsupported
+    assert excinfo.value.reason == "reply_expired"
     assert fake.sends == []
 
 
