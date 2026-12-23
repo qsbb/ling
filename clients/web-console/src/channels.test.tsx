@@ -311,3 +311,95 @@ it('离线时允许单独撤销，保留来源和授权版本', async()=>{
   await waitFor(()=>expect(get.mock.calls.some(([url,init])=>url===path+'/ep/grant'&&init.method==='PUT'&&
     JSON.stringify(JSON.parse(String(init.body)))===JSON.stringify({capability:'motion',mode:'intent',policy:'off',source:'w',version:2,revision:'r1',snapshot:'current'}))).toBeTruthy());
 });
+
+async function openDisplay(grantedSource?: string) {
+  const {get} = mount();
+  const path = '/v1/universal/instances';
+  const data = {
+    instances: [{id:'ep', name:'形象屏', enabled:true, online:true, ready:true, transport:'poll', device:'face',
+      version:1, snapshot:'current', catalog:{revision:'r1', resource:'desk',
+        items:{screen:{id:'screen', kind:'display', modes:['exact']}}}}],
+    sources: [{id:'a', name:'会话一', channel:'web'}, {id:'b', name:'会话二', channel:'web'}],
+    calls: [],
+    rules: grantedSource ? [{id:'r', source:grantedSource, endpoint:'ep', capability:'screen', mode:'exact',
+      policy:'allow_activity', version:2, available:true}] : [],
+  };
+  const grants: unknown[] = [];
+  const original = get.getMockImplementation()!;
+  get.mockImplementation(async (url, init) => {
+    if (url === path + '/ep/grant' && init.method === 'PUT') grants.push(JSON.parse(String(init.body)));
+    if (url === path || url.startsWith(path + '/')) return new Response(JSON.stringify(data));
+    return original(url, init);
+  });
+  fireEvent.click(await screen.findByText('形象屏'));
+  const source = screen.getByLabelText('来源会话或场次') as HTMLSelectElement;
+  const mode = () => screen.getByLabelText('screen 表达方式') as HTMLSelectElement;
+  const policy = () => screen.getByLabelText('screen 权限') as HTMLSelectElement;
+  return {data, grants, source, mode, policy};
+}
+
+it('从后台活动切到同步正文，按显示的关闭状态撤销已有授权', async () => {
+  const {mode, policy, grants} = await openDisplay('a');
+  expect(policy().value).toBe('allow_activity');
+  fireEvent.change(mode(), {target:{value:'mirror'}});
+  expect(policy().value).toBe('off');
+  expect(grants).toHaveLength(0);
+  fireEvent.click(screen.getByRole('button', {name:'撤销'}));
+  await waitFor(() => expect(grants).toEqual([
+    expect.objectContaining({mode:'mirror', policy:'off', source:'a', version:2}),
+  ]));
+});
+
+it('切回独立指定不会恢复不兼容的草稿，主动选择的每次确认可用于同步正文', async () => {
+  const {mode, policy, grants} = await openDisplay();
+  fireEvent.change(policy(), {target:{value:'allow_activity'}});
+  fireEvent.change(mode(), {target:{value:'mirror'}});
+  expect((screen.getByRole('button', {name:'撤销'}) as HTMLButtonElement).disabled).toBe(true);
+  fireEvent.change(mode(), {target:{value:'exact'}});
+  expect(policy().value).toBe('off');
+  fireEvent.change(policy(), {target:{value:'confirm'}});
+  fireEvent.change(mode(), {target:{value:'mirror'}});
+  expect(policy().value).toBe('confirm');
+  fireEvent.click(screen.getByRole('button', {name:'保存'}));
+  await waitFor(() => expect(grants).toEqual([
+    expect.objectContaining({mode:'mirror', policy:'confirm', source:'a', version:0}),
+  ]));
+});
+
+it('来源列表刷新重排后保留首次选中的会话和正在编辑的权限', async () => {
+  const {data, grants, source, policy} = await openDisplay('a');
+  expect(source.value).toBe('a');
+  fireEvent.change(policy(), {target:{value:'confirm'}});
+  data.sources.reverse();
+  fireEvent.click(screen.getByRole('button', {name:'重新发现'}));
+  await waitFor(() => expect(source.options[0]?.value).toBe('b'));
+  expect(source.value).toBe('a');
+  expect(policy().value).toBe('confirm');
+  fireEvent.click(screen.getByRole('button', {name:'保存'}));
+  await waitFor(() => expect(grants).toEqual([
+    expect.objectContaining({source:'a', policy:'confirm', version:2}),
+  ]));
+});
+
+it('当前来源消失时暂停授权，旧授权可单独撤销，重选后只提交给新来源', async () => {
+  const {data, grants, source, policy} = await openDisplay('b');
+  fireEvent.change(source, {target:{value:'b'}});
+  expect(policy().value).toBe('allow_activity');
+  data.sources.pop();
+  fireEvent.click(screen.getByRole('button', {name:'重新发现'}));
+  await waitFor(() => expect(source.querySelector('option[value="b"]')).toBeNull());
+  expect(source.value).toBe('');
+  fireEvent.change(policy(), {target:{value:'allow'}});
+  const save = screen.getByRole('button', {name:'保存'}) as HTMLButtonElement;
+  expect(save.disabled).toBe(true);
+  fireEvent.click(save);
+  expect(grants).toHaveLength(0);
+  fireEvent.click(screen.getByRole('button', {name:'撤销'}));
+  await waitFor(() => expect(source.matches(':disabled')).toBe(false));
+  expect(grants).toEqual([expect.objectContaining({source:'b', policy:'off', version:2})]);
+  fireEvent.change(source, {target:{value:'a'}});
+  expect(policy().value).toBe('off');
+  fireEvent.change(policy(), {target:{value:'allow'}});
+  fireEvent.click(screen.getByRole('button', {name:'保存'}));
+  await waitFor(() => expect(grants[1]).toMatchObject({source:'a', policy:'allow', version:0}));
+});

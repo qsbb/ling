@@ -62,6 +62,15 @@ function Permission({item,rule,ready,save}:{item:Capability;rule?:Rule;ready:boo
   if(['speech','display'].includes(item.kind))allowed.push('mirror');
   const [mode,setMode]=useState(rule && allowed.includes(rule.mode)?rule.mode:allowed[0] ?? 'exact');
   const [policy,setPolicy]=useState(rule?.policy ?? 'off');
+  function policyOptions(nextMode:string) {
+    return Object.keys(policies).filter(key =>
+      !(item.kind==='input' && key==='confirm') &&
+      (key!=='allow_activity' || (!['input','tool'].includes(item.kind) && nextMode!=='mirror')));
+  }
+  function changeMode(next:string) {
+    setMode(next);
+    if (!policyOptions(next).includes(policy)) setPolicy('off');
+  }
   return <div className="uc-row">
     <div><strong>{kindLabel[item.kind]} · {item.id}</strong>
       <small>{rule?.policy && rule.policy!=='off' ? policies[rule.policy]+(rule.available?' · 可用':' · 暂不可用'):'未授权'}</small>
@@ -73,10 +82,10 @@ function Permission({item,rule,ready,save}:{item:Capability;rule?:Rule;ready:boo
       <details><summary>查看设备声明</summary><pre>{JSON.stringify(item,null,2)}</pre></details>
     </div>
     <div className="uc-controls">
-      {allowed.length>1 && <select aria-label={item.id+' 表达方式'} value={mode} onChange={e=>setMode(e.target.value)}>
+      {allowed.length>1 && <select aria-label={item.id+' 表达方式'} value={mode} onChange={e=>changeMode(e.target.value)}>
         {allowed.map(k=><option key={k} value={k}>{modes[k]}</option>)}</select>}
       <select aria-label={item.id+' 权限'} value={policy} onChange={e=>setPolicy(e.target.value)}>
-        {Object.keys(policies).filter(k=>!(item.kind==='input'&&k==='confirm') && (k!=='allow_activity'||(!['input','tool'].includes(item.kind)&&mode!=='mirror'))).map(k=><option key={k} value={k}>{policies[k]}</option>)}</select>
+        {policyOptions(mode).map(k=><option key={k} value={k}>{policies[k]}</option>)}</select>
       <button className="ch-button" disabled={policy==='off'?!rule||rule.policy==='off':!ready}
         onClick={()=>save(mode,policy)}>{policy==='off'?'撤销':'保存'}</button>
     </div>
@@ -110,11 +119,17 @@ function Connection({ep,run,open}:{ep?:Endpoint;run:Run;open:(id:string)=>void})
 export function UniversalPanel({id,links,open,back}:{id:string;links:ReturnType<typeof useUniversal>;open:(id:string)=>void;back:()=>void}){
   const {data,run,busy}=links;
   const ep=data?.instances.find(e=>e.id===id);
-  const [selected,select]=useState('');
+  // 列表按最近活动排序。只在首次有来源时默认选择，之后由用户切换。
+  const first=data?.sources[0]?.id;
+  const [selected,select]=useState(first);
+  const source=data?.sources.find(row=>row.id===selected)?.id ?? '';
+  useEffect(()=>{
+    if (selected===undefined && first) select(first);
+    else if (selected && !source) select('');
+  },[first,selected,source]);
   const [remove,ask]=useState(false);
   if(id&&!ep)return <p>{data?'找不到此设备，请返回重新选择。':'读取中…'}</p>;
   const rules=data?.rules.filter(r=>r.endpoint===id)??[];
-  const source=selected || data?.sources[0]?.id || '';
   const lookup=(key:string)=>data?.sources.find(s=>s.id===key)?.name||key;
   const save=(capability:string,mode:string,policy:string,r?:Rule)=>void run('/'+id+'/grant','PUT',
     {capability,mode,policy,source:r?.source||source,version:r?.version??0,revision:ep?.catalog.revision,snapshot:ep?.snapshot});
@@ -134,7 +149,7 @@ export function UniversalPanel({id,links,open,back}:{id:string;links:ReturnType<
       <section className="ch-panel">
         <h3>分配能力{ep.catalog.resource?' · '+ep.catalog.resource:''}</h3>
         <label>来源会话或场次<select value={source} onChange={e=>select(e.target.value)}>
-          {!data?.sources.length && <option value="">先创建本人对话或开启直播场次</option>}
+          {!source && <option value="" disabled>{data?.sources.length?'请重新选择来源':'先创建本人对话或开启直播场次'}</option>}
           {data?.sources.map(w=><option key={w.id} value={w.id}>{w.name} · {w.channel} · {w.id.slice(-6)}</option>)}</select></label>
         {!ep.ready && <p>连接后可核对设备声明。已有授权可随时撤销。</p>}
         {ep.ready&&!Object.keys(ep.catalog.items??{}).length&&<p>对端尚未声明能力。</p>}
