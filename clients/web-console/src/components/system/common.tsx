@@ -1,5 +1,6 @@
 import { useEffect, useReducer, useState, type ReactNode } from 'react';
 import { ApiError } from '../../api';
+import { explainError } from '../../errors';
 import { navigate } from '../../route';
 
 export const tasksPath = '/settings/maintenance?view=tasks';
@@ -38,13 +39,7 @@ export function denied(error: unknown) {
 }
 
 export function failure(error: unknown) {
-  if (denied(error)) return '登录已失效或权限不足。';
-  if (error instanceof ApiError) {
-    if (error.status === 404) return '当前服务没有提供这项记录或接口。';
-    if (error.status === 409 || error.status === 410) return '状态已变化或预检已过期，请刷新后重新检查。';
-    if (error.status === 422 || error.status === 400) return '请求条件无效，请检查编号或筛选条件。';
-  }
-  return '未能连接到服务或获取有效结果，请稍后重试。';
+  return explainError(error).reason;
 }
 
 interface Snapshot<T> {

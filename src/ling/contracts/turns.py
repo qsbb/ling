@@ -6,7 +6,7 @@ from typing import Annotated, Any, ClassVar, Literal
 
 from pydantic import Field, StrictBool, StrictInt
 
-from ling.contracts.v1 import IdStr, OutboundRecallState, StrictModel, TurnState
+from ling.contracts.v1 import ErrorBody, IdStr, OutboundRecallState, StrictModel, TurnState
 
 Positive = Annotated[StrictInt, Field(gt=0)]
 Terminal = Literal[TurnState.completed, TurnState.failed, TurnState.stopped]
@@ -74,6 +74,7 @@ class TurnFinished(ResumeData):
     event = "turn.finished"
     state: Terminal
     retriable: StrictBool
+    error: ErrorBody | None = None
     decision: Literal["recall", "silence"] | None = None
     recall_result: ReplayRecall | None = None
 

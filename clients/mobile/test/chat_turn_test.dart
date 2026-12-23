@@ -182,6 +182,7 @@ void main() {
     expect(find.text('新稿'), findsOneWidget);
     expect(find.text('在吗'), findsOneWidget);
     expect(find.textContaining('拒绝'), findsOneWidget);
+    expect(find.textContaining('尝试已过期'), findsOneWidget);
     expect(find.text('重试'), findsNothing);
   });
 

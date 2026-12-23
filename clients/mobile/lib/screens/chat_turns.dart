@@ -207,7 +207,7 @@ class ChatTurns extends ChangeNotifier {
         }
         _turn = null;
         notice = denied
-            ? (turn.inputId == null ? '重试请求被拒绝。' : '发送请求被拒绝。')
+            ? '${turn.inputId == null ? "重试" : "发送"}请求被拒绝。${error.message}'
             : '尚未确认请求结果，请核对消息。';
         unawaited(load());
       } else if (!resuming) {
@@ -223,7 +223,7 @@ class ChatTurns extends ChangeNotifier {
           turn.paused = true;
           notice = switch (error) {
             LingApiException(statusCode: 409) => '无法核对这次尝试，正在读取最新消息。',
-            LingApiException(rejected: true) => '查询被拒绝，尚未确认本轮结果。',
+            LingApiException(rejected: true) => '${error.message}。尚未确认本轮结果。',
             _ => '本轮结果待核对。',
           };
           unawaited(load());
@@ -384,7 +384,7 @@ class ChatTurns extends ChangeNotifier {
       turn.stopRequested = false;
       notice = switch (error) {
         LingApiException(statusCode: 409) => '停止请求被拒绝，本次尝试已失效。',
-        LingApiException(rejected: true) => '停止请求被拒绝。',
+        LingApiException(rejected: true) => '停止请求被拒绝。${error.message}',
         _ => '未能确认停止结果。',
       };
     }
@@ -435,7 +435,9 @@ class ChatTurns extends ChangeNotifier {
           attempt: turn.attempt));
     }
     if (state != 'completed') {
-      notice = state == 'stopped' ? '已停止' : event?.errorMessage ?? '生成失败';
+      notice = state == 'stopped'
+          ? '已停止'
+          : event?.errorMessage ?? message?.failureReason ?? '生成失败';
       if (message?.recalled != true &&
           (retriable ?? (state == 'stopped' || turn.attempt == null))) {
         _retry = TurnView(

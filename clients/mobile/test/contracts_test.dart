@@ -6,6 +6,22 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:ling_mobile/models/contracts.dart';
 
 void main() {
+  test('聊天失败区分模型凭据和额度，历史保留没有生成正文的原因', () {
+    expect(turnFailureText('unauthorized'), contains('模型服务'));
+    expect(turnFailureText('quota_exhausted'), contains('额度'));
+    expect(turnFailureText('private upstream'), isNull);
+    final message = ChatMessage(
+        messageId: 'm',
+        turnId: 't',
+        role: 'user',
+        text: '测试',
+        state: 'completed',
+        sequence: 1,
+        createdAt: DateTime.now(),
+        handledAs: 'failed',
+        handledReason: '模型服务限流，请稍后再试');
+    expect(message.failureReason, contains('限流'));
+  });
   test('AuthState 解析登录响应', () {
     final auth = AuthState.fromJson({
       'schema_version': 'v1',
@@ -54,7 +70,11 @@ void main() {
     const failed = ChatEvent(
       name: 'turn.failed',
       data: {
-        'error': {'code': 'provider_timeout', 'message': '超时', 'retriable': true}
+        'error': {
+          'code': 'provider_timeout',
+          'message': '超时',
+          'retriable': true
+        }
       },
     );
     expect(delta.isTerminal, isFalse);

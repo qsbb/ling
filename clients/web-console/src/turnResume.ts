@@ -26,6 +26,7 @@ export type TurnReceipt = TurnFinalData & { attempt?: number; retriable?: boolea
 
 export interface ResumeProgress {
   turnId?: string;
+  error?: TurnReceipt['error'];
   deferred?: TurnDeferredData;
   decision?: string;
   retriable?: boolean;
@@ -71,10 +72,16 @@ export function applyResumeEvent(progress: ResumeProgress, event: SseEvent): Res
       return { ...current, text: progress.text + data.text, cursor: data.sequence ?? progress.cursor };
     case 'turn.finished': {
       if (progress.attempt !== null && data.attempt === undefined) return progress;
+      const failure = data.state === 'failed' && data.error && typeof data.error === 'object'
+        && 'code' in data.error && typeof data.error.code === 'string'
+        && 'message' in data.error && typeof data.error.message === 'string'
+        ? { code: data.error.code, message: data.error.message, retriable: data.retriable ?? false }
+        : undefined;
       const recall = data.state === 'completed' && data.decision === 'recall'
         ? { turnId: data.turn_id, result: readRecallResult(data.recall_result) } : undefined;
       return {
         ...current, state: data.state, finished: true, decision: data.decision, recall,
+        ...(failure ? { error: failure } : {}),
         retriable: data.retriable ?? progress.retriable,
       };
     }
@@ -347,7 +354,11 @@ export function buildRecoveredFinal(
     }
   }
   if (eventName === 'turn.failed') {
-    data.error = { code: actor?.error_code ?? 'internal', message: '生成失败', retriable: progress.retriable ?? true };
+    data.error = progress.error ?? {
+      code: actor?.error_code ?? 'internal',
+      message: actor === null && user?.handled_as === 'failed' ? user.handled_reason ?? '' : '',
+      retriable: progress.retriable ?? false,
+    };
   }
   return { eventName, data };
 }

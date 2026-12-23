@@ -1862,7 +1862,7 @@ export function ConnectorsPage({ onBack, embedded = false, area = 'connections' 
       setResetNotice({
         tone: 'error',
         text: '恢复默认失败，配置没有改动。',
-        detail: explained.detail ?? explained.hint ?? explained.reason,
+        detail: explained.reason,
       });
     } finally {
       setResetting(false);

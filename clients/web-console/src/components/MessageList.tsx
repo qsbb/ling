@@ -1817,6 +1817,8 @@ export function MessageList({
                       onResend={onResend}
                       onOpenSettings={onOpenSettings}
                     />
+                  ) : message.role === 'user' && message.errorMessage && !message.recalledAt ? (
+                    <p className="message-error__hint" role="status">{message.errorMessage}</p>
                   ) : null}
                   {/* 她想撤回这条：卡片紧贴在这条消息下面，不另找地方。 */}
                   {renderProposals(message.messageId)}

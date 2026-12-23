@@ -34,6 +34,31 @@ async def _resume(env: TestEnv, case: str) -> None:
     assert events == SAMPLES["resume"][case]
 
 
+async def test_model_auth_failure_is_safe_live_and_after_disconnect(logged_in: TestEnv) -> None:
+    from ling.api.routes.chat import _sse
+
+    raw = "sensitive upstream response"
+    wire = _sse("turn.failed", {
+        "turn_id": "t", "state": "failed",
+        "error": {"code": "unauthorized", "message": raw, "detail": raw, "retriable": False},
+    }).decode()
+    assert raw not in wire and "模型服务拒绝认证" in wire and "重新登录" not in wire
+    assert json.loads(wire.split("data: ", 1)[1])["error"]["retriable"] is False
+    await _seed(logged_in, "failed")
+    async with session_scope() as session:
+        turn = await session.get(Turn, "t")
+        turn.error_code, turn.error_detail = "unauthorized", raw
+    response = await logged_in.client.get(f"{URL}/resume?attempt=2")
+    assert raw not in response.text
+    event, body = (await read_sse(response))[-1]
+    assert event == "turn.finished"
+    assert body["error"]["code"] == "unauthorized" and "模型服务拒绝认证" in body["error"]["message"]
+    assert body["error"]["retriable"] == body["retriable"]
+    await _login_as_member(logged_in)
+    denied = await logged_in.client.get(f"{URL}/resume?attempt=2")
+    assert denied.status_code == 404 and "模型服务" not in denied.text
+
+
 async def test_stop_keeps_pending_and_terminal_receipts_separate(logged_in: TestEnv) -> None:
     await _seed(logged_in, "streaming")
     client = logged_in.client

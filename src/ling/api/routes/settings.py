@@ -2180,8 +2180,13 @@ async def _probe_specialized_model(
                     elif isinstance(event, TtsEnd):
                         ok = has_audio
     except Exception as exc:
+        from ling.ops.diagnostics import reason_text
+
+        reason = reason_text(getattr(exc, "kind", None)) or (
+            "等待模型响应超时" if isinstance(exc, TimeoutError) else "没有取得有效的模型回执"
+        )
         return ProbeResult(
-            ok=False, detail=f"模型请求失败（{type(exc).__name__}）",
+            ok=False, detail=f"模型测试未完成，{reason}",
             latency_ms=int((time.monotonic() - started) * 1000),
         )
     return ProbeResult(
@@ -2296,6 +2301,8 @@ async def _probe_asr_model(provider, model_id: str, config) -> ProbeResult:
         detail = "模型已完成识别请求" if result.text else "模型已响应，但没有识别出文字"
         return ProbeResult(ok=True, detail=detail, latency_ms=int((time.monotonic() - started) * 1000))
     except SpeechError as exc:
+        from ling.ops.diagnostics import reason_text
+
         if exc.kind is SpeechErrorKind.unintelligible:
             return ProbeResult(
                 ok=True,
@@ -2304,7 +2311,7 @@ async def _probe_asr_model(provider, model_id: str, config) -> ProbeResult:
             )
         return ProbeResult(
             ok=False,
-            detail=f"模型识别测试失败（{exc.kind.value}）",
+            detail=f"语音识别测试未完成，{reason_text(exc.kind) or '具体原因未确认'}",
             latency_ms=int((time.monotonic() - started) * 1000),
         )
 

@@ -300,7 +300,7 @@ export function CreateInstanceForm({ scope, busy, startDisabled, onCreated }: Cr
       onCreated(result.item);
     } catch (err) {
       const explained = explainError(err);
-      setError(explained.detail ?? explained.hint ?? explained.reason);
+      setError(explained.reason);
     } finally {
       setPending(false);
     }
@@ -617,7 +617,7 @@ export function ConnectorInstancePanel({
         setMutation({
           tone: 'error',
           text: '这次操作没有成功。',
-          detail: explained.detail ?? explained.hint ?? explained.reason,
+          detail: explained.reason,
         });
       }
     },
@@ -653,7 +653,7 @@ export function ConnectorInstancePanel({
         setMutation({
           tone: 'error',
           text: '删除没有成功。',
-          detail: explained.detail ?? explained.hint ?? explained.reason,
+          detail: explained.reason,
         });
       }
     })();

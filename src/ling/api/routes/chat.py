@@ -69,6 +69,7 @@ from ling.contracts.v1 import ErrorCode, ErrorResponse, IdStr, MediaReadJobOut, 
 from ling.domains.conversation.service import ReplyReference
 from ling.infra.models import Message, Window
 from ling.kernel.turn import TurnCoordinator
+from ling.ops.diagnostics import turn_failure_text
 
 logger = logging.getLogger("ling.api.chat")
 
@@ -100,7 +101,24 @@ class SendTurnBody(BaseModel):
         return self
 
 
+def _turn_failure(code: object, retriable: bool, diagnostic: object = None) -> dict:
+    # Provider messages, tool arguments and exception detail never belong on the chat wire.
+    try:
+        public_code = ErrorCode(code) if isinstance(code, str) else ErrorCode.internal
+    except ValueError:
+        public_code = ErrorCode.internal
+    return {
+        "code": public_code.value, "message": turn_failure_text(public_code, diagnostic),
+        "retriable": retriable,
+    }
+
+
 def _sse(event: str, data: dict) -> bytes:
+    if event == "turn.failed" and isinstance(data.get("error"), dict):
+        error = data["error"]
+        data = {**data, "error": _turn_failure(
+            error.get("code"), error.get("retriable") is True, error.get("diagnostic_code"),
+        )}
     return f"event: {event}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n".encode()
 
 
@@ -815,6 +833,13 @@ async def resume_turn(
     decision_info = await replay_decision(
         conversation, window_id=turn.window_id, turn_id=turn_id, attempt=effective_attempt,
     ) if actor_message is None and state == "completed" else {}
+    if state == "failed":
+        # Never apply the current attempt's failure to an earlier one.
+        code = actor_message.error_code if actor_message else None
+        if not historical:
+            code = code or turn.error_code
+        if code:
+            decision_info["error"] = _turn_failure(code, retriable)
     voice_reply = actor_message is not None and actor_message.output_modality == "voice"
 
     stream_log = getattr(request.app.state, "stream_log", None)

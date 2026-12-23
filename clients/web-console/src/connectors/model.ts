@@ -394,11 +394,12 @@ export function describeChangeResult(result: ConnectorChangeResult): SaveNotice 
 export function describeSaveError(error: unknown): SaveNotice {
   const status = (error as Partial<ApiError> | null)?.status;
   const explained = explainError(error);
-  const message = (error as Error | null)?.message ?? explained.reason;
+  const message = explained.reason;
+  const detail = (error as Partial<ApiError> | null)?.detail;
   const field = connectorErrorField(error);
 
-  if ((status === 404 && explained.detail === 'instance_not_found') ||
-      (status === 409 && explained.detail === 'instance_deleted')) {
+  if ((status === 404 && detail === 'instance_not_found') ||
+      (status === 409 && detail === 'instance_deleted')) {
     return {
       tone: 'error',
       text: '选择的接入器实例不存在或已删除，改动没有提交。',
@@ -407,12 +408,11 @@ export function describeSaveError(error: unknown): SaveNotice {
     };
   }
   if (status === 409) {
-    const detail = (error as ApiError).detail;
     if (detail === 'transport_check_required' || detail === 'account_conflict' || detail === 'account_history_conflict') {
       return { tone: 'error', text: message };
     }
     const inProgress =
-      explained.detail === 'activation_in_progress' || message.includes('正在生效');
+      detail === 'activation_in_progress' || message.includes('正在生效');
     return {
       tone: 'error',
       text: inProgress
@@ -441,7 +441,6 @@ export function describeSaveError(error: unknown): SaveNotice {
     };
   }
   if (status === 403) {
-    const detail = explained.detail;
     if (detail === 'bad_origin') {
       return {
         tone: 'error',
@@ -468,7 +467,7 @@ export function describeSaveError(error: unknown): SaveNotice {
   return {
     tone: 'error',
     text: `保存失败：${explained.reason}`,
-    detail: explained.detail ?? explained.hint ?? message,
+    detail: explained.hint,
   };
 }
 

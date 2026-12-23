@@ -80,6 +80,9 @@ class MessageBubble extends StatelessWidget {
               ],
             ),
           ),
+          if (message.failureReason case final String reason)
+            Text(reason,
+                style: TextStyle(fontSize: 12, color: Colors.red.shade600)),
         ],
       ),
     );

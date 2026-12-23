@@ -447,4 +447,12 @@ describe('按原尝试查询', () => {
     ]);
     expect(buildRecoveredFinal(TURN_ID, denied, []).data.error?.retriable).toBe(false);
   });
+
+  it('没有正文仍能按本次终帧显示具体原因，不把早先的失败套到新尝试', () => {
+    const error = { code: 'quota_exhausted', message: '模型额度用完', retriable: false };
+    const progress = fold(initialResumeProgress(''), [
+      resumed({}), { event: 'turn.finished', data: { ...finished('failed').data, retriable: false, error } },
+    ]);
+    expect(buildRecoveredFinal(TURN_ID, progress, []).data.error).toEqual(error);
+  });
 });

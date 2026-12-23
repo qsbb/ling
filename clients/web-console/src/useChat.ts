@@ -9,7 +9,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { api, ApiError, serverNowMsFromResponse } from './api';
 import { bubbleText } from './displayText';
-import { explainError, type ExplainedError } from './errors';
+import { explainError, explainTurnError, type ExplainedError } from './errors';
 import {
   fetchVoiceMessages,
   indexVoicesByMessage,
@@ -278,7 +278,7 @@ function rejected(error: unknown): error is ApiError {
 function buildServerMessage(message: ChatMessage): UiMessage {
   const failed = message.state === 'failed';
   const explained = failed
-    ? explainError({ code: message.error_code ?? 'internal', message: '', retriable: true })
+    ? explainTurnError({ code: message.error_code ?? 'internal' })
     : null;
   return {
     key: message.message_id,
@@ -295,7 +295,7 @@ function buildServerMessage(message: ChatMessage): UiMessage {
     createdAt: message.created_at,
     modelLabel: message.model_label,
     errorCode: message.error_code,
-    errorMessage: explained?.reason ?? null,
+    errorMessage: explained?.reason ?? (message.handled_as === 'failed' ? message.handled_reason ?? null : null),
     errorDetail: explained?.hint ?? null,
     errorTraceId: null,
     retriable: (message.state === 'failed' || message.state === 'stopped')
@@ -1356,8 +1356,8 @@ export function useChat(
         });
 
         if (eventName === 'turn.failed') {
-          const explained = explainError(
-            data.error ?? { code: 'internal', message: '生成失败', retriable: true },
+          const explained = explainTurnError(
+            data.error ?? { code: serverMessage?.error_code ?? 'internal', retriable: retryAllowed },
           );
           updateActor({
             messageId: serverMessage?.message_id ?? null,

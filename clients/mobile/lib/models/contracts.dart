@@ -70,6 +70,21 @@ bool _hasValidAttempt(Map<String, dynamic> data) =>
 bool isTerminalState(String? state) =>
     state == 'stopped' || state == 'completed' || state == 'failed';
 
+String? turnFailureText(String? code) => switch (code) {
+      'unauthorized' => '模型服务拒绝认证，请核对供应商凭据',
+      'forbidden' => '当前账号没有所需权限',
+      'quota_exhausted' => '模型调用额度已用完',
+      'rate_limited' => '模型服务限流，请稍后再试',
+      'provider_timeout' => '模型响应超时',
+      'provider_unavailable' => '模型服务不可用',
+      'provider_error' => '模型调用失败',
+      'unsupported_capability' => '当前模型不支持所需能力',
+      'secret_missing' => '模型服务尚未配置凭据',
+      'config_invalid' => '模型配置未通过校验',
+      'internal' => '生成未完成，具体原因未确认',
+      _ => null,
+    };
+
 class ChatMessage {
   const ChatMessage({
     required this.messageId,
@@ -103,6 +118,11 @@ class ChatMessage {
 
   bool get isActor => role == 'actor';
   bool get isFailed => state == 'failed';
+  String? get failureReason => isFailed
+      ? turnFailureText(errorCode)
+      : handledAs == 'failed'
+          ? handledReason
+          : null;
   bool get isStopped => state == 'stopped';
 
   ChatMessage withState(String next, {String? turnId, bool hide = false}) =>

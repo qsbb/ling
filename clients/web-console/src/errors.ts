@@ -19,10 +19,11 @@ const CODE_TEXT: Record<string, { reason: string; hint: string; retriable?: bool
     hint: '重新登录后会自动回到当前会话。',
     retriable: false,
   },
-  forbidden: { reason: '没有权限访问该会话', hint: '', retriable: false },
+  forbidden: { reason: '当前账号权限不足', hint: '', retriable: false },
   not_found: { reason: '目标不存在或已被删除', hint: '刷新会话列表后重试。', retriable: false },
   conflict: { reason: '状态冲突', hint: '刷新后按最新状态操作。', retriable: false },
   rate_limited: { reason: '请求过于频繁，被服务端限流', hint: '稍等片刻再试。', retriable: true },
+  quota_exhausted: { reason: '模型调用额度已用完', hint: '请核对供应商额度或等待额度恢复。' },
   provider_unavailable: {
     reason: '模型供应商不可用',
     hint: '检查设置页的供应商地址与密钥，或先切换到可用供应商。',
@@ -62,12 +63,13 @@ const CODE_TEXT: Record<string, { reason: string; hint: string; retriable?: bool
 export function explainError(error: unknown): ExplainedError {
   if (error instanceof ApiError) {
     const known = CODE_TEXT[error.code];
+    const message = error.message === `请求失败（HTTP ${error.status}）` ? '' : error.message.trim();
     return {
-      reason: known?.reason ?? (error.message || '请求失败'),
-      hint: known?.hint ?? '',
-      retriable: error.retriable || known?.retriable === true,
+      reason: message || known?.reason || error.message || '请求失败',
+      hint: message || !error.retriable ? '' : known?.hint ?? '',
+      retriable: error.retriable,
       code: error.code,
-      detail: error.detail,
+      detail: error.detail === 'must_change_password' ? error.detail : null,
       traceId: error.traceId,
     };
   }
@@ -75,23 +77,39 @@ export function explainError(error: unknown): ExplainedError {
     const payload = error as Partial<ErrorPayload>;
     const code = typeof payload.code === 'string' ? payload.code : 'internal';
     const known = CODE_TEXT[code];
+    const message = typeof payload.message === 'string' && payload.message !== '生成失败'
+      ? payload.message.trim() : '';
+    const retriable = payload.retriable ?? known?.retriable === true;
     return {
-      reason: known?.reason ?? (payload.message || '请求失败'),
-      hint: known?.hint ?? '',
-      retriable: payload.retriable ?? known?.retriable === true,
+      reason: message || known?.reason || '请求失败',
+      hint: message || !retriable ? '' : known?.hint ?? '',
+      retriable,
       code,
-      detail: typeof payload.detail === 'string' ? payload.detail : null,
+      detail: null,
       traceId: typeof payload.trace_id === 'string' ? payload.trace_id : null,
     };
   }
   return {
-    reason: error instanceof Error ? error.message : '未知错误',
+    reason: error instanceof TypeError ? '未能连接到服务，请核对网络和服务状态' : '未取得有效响应',
     hint: '',
     retriable: true,
     code: 'internal',
     detail: null,
     traceId: null,
   };
+}
+
+/** 模型拒绝凭据和用户登录失效会使用相同代码。聊天失败按模型阶段解释。 */
+export function explainTurnError(error: Partial<ErrorPayload>) {
+  const fallback: Record<string, string> = {
+    unauthorized: '模型服务拒绝认证，请核对供应商凭据',
+    quota_exhausted: '模型调用额度已用完',
+    rate_limited: '模型服务限流，请稍后再试',
+    internal: '生成未完成，具体原因未确认',
+  };
+  const message = (!error.message || error.message === '生成失败') && error.code
+    ? fallback[error.code] : error.message;
+  return explainError({ ...error, message });
 }
 
 /** 失败轮次的重试入口文案。 */
