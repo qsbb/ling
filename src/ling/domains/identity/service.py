@@ -18,7 +18,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from ling.api.errors import LingError, not_found, unauthorized
 from ling.contracts.v1 import ErrorCode
-from ling.infra.models import ActorAccount, AuthSession, Subject, User, Window, utcnow
+from ling.infra.models import ActorAccount, AuthSession, ConsentRule, Subject, User, Window, utcnow
 from ling.infra.security import (
     DUMMY_PASSWORD_HASH,
     hash_password,
@@ -652,7 +652,7 @@ class IdentityService:
                 select(ActorAccount).where(
                     ActorAccount.connector_instance == connector_instance,
                     ActorAccount.external_account_id == external_account_id,
-                )
+                ).with_for_update().execution_options(populate_existing=True)
             )
         ).scalar_one_or_none()
         if existing is not None:
@@ -662,6 +662,14 @@ class IdentityService:
                     "该渠道账号已绑定到其他自然人，需先解绑或走人工确认",
                     status_code=409,
                 )
+            if existing.revoked_at is not None or (
+                existing.proof in self.PROVEN_LEVELS and proof not in self.PROVEN_LEVELS
+            ):
+                # A withdrawn route needs a new grant. Other devices keep their existing grant.
+                canonical = await self.canonical_subject(subject_id)
+                existing.consent_revision = await self._session.scalar(select(ConsentRule.revision).where(
+                    ConsentRule.subject_id == canonical, ConsentRule.scope == "memory.cross_device",
+                )) or 0
             existing.proof = proof
             existing.revoked_at = None
             await self._session.flush()

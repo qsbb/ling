@@ -14,7 +14,8 @@ from ling.api.errors import LingError, not_found
 from ling.api.guards import OwnerAuth, OwnerWriteAction
 from ling.contracts.v1 import ErrorCode
 from ling.domains.group_audience import group_address as address
-from ling.domains.relationship.settings import current_setting, group_windows
+from ling.domains.group_audience import group_receiver_version
+from ling.domains.relationship.settings import current_setting, group_windows, matches_group
 from ling.infra.memory_privacy import has_open_purge
 from ling.infra.models import NaturalPersonProfile, RelationshipSetting, Subject, Window
 from ling.infra.security import new_id
@@ -65,6 +66,8 @@ async def _setting(session: DbSession, actor: str, kind: Kind, target: str, body
     person = None
     window = None
     profile = None
+    receiver = None
+    retired = None
     if kind == "person":
         query = select(Subject).where(Subject.id == target)
         person = await session.scalar(query.with_for_update() if body else query)
@@ -79,17 +82,20 @@ async def _setting(session: DbSession, actor: str, kind: Kind, target: str, body
         window = await session.scalar(group.with_for_update(of=Window) if body else group)
         if not window or not address(window):
             raise not_found("找不到能确认接收账号的群聊")
-        row = await current_setting(session, actor, window=window)
-        if not row and await session.scalar(select(RelationshipSetting.revision).where(
-            RelationshipSetting.window_id == target,
-        )):
-            raise _conflict()
+        receiver = await group_receiver_version(session, window, lock=body is not None)
+        if not receiver:
+            raise not_found("请先确认群聊的接收账号")
+        row = await session.scalar(select(RelationshipSetting).where(RelationshipSetting.window_id == target))
+        if row and not matches_group(row, window, receiver):
+            # A new receiver starts empty. An explicit save against its own revision
+            # retires the previous window contents without ever showing them.
+            retired, row = row, None
 
     def view() -> dict:
         previous = profile.actor_view if profile and not row else None
         legacy = previous if previous and any(v is not None for v in previous.values()) else None
         basis = [actor, kind, target, person.forget_generation if person else None,
-                 address(window) if window else None, window.platform_account_ref if window else None,
+                 address(window) if window else None, receiver,
                  row.revision if row else None, profile.revision if profile and legacy else None]
         return {
             "revision": hashlib.sha256(json.dumps(basis).encode()).hexdigest(),
@@ -104,11 +110,14 @@ async def _setting(session: DbSession, actor: str, kind: Kind, target: str, body
         if not row:
             if not (body.relationship or body.impression):
                 return before
+            if retired:
+                await session.delete(retired)
+                await session.flush()
             row = RelationshipSetting(
                 actor_id=actor, subject_id=target if person else None, window_id=target if window else None,
                 channel=window.channel if window else None, instance_id=window.origin_instance_id if window else None,
                 group_ref=window.connector_window_ref if window else None,
-                account_ref=window.platform_account_ref if window else None, legacy=before["legacy"],
+                account_ref=receiver, legacy=before["legacy"],
             )
             session.add(row)
             if profile and before["legacy"]:

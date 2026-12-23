@@ -6,6 +6,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ling.domains.group_audience import group_address as address
+from ling.domains.group_audience import group_receiver_version
 from ling.infra.models import ConnectorInstance, RelationshipSetting, Window
 
 
@@ -21,9 +22,9 @@ def group_windows(actor_id: str):
     )
 
 
-def matches_group(row: RelationshipSetting, window: Window) -> bool:
+def matches_group(row: RelationshipSetting, window: Window, receiver: str | None) -> bool:
     return (
-        row.window_id == window.id and row.account_ref == window.platform_account_ref
+        row.window_id == window.id and receiver is not None and row.account_ref == receiver
         and (row.actor_id, row.channel, row.instance_id, row.group_ref) == address(window)
     )
 
@@ -37,4 +38,6 @@ async def current_setting(
         RelationshipSetting.actor_id == actor_id,
         RelationshipSetting.window_id == window.id if window else RelationshipSetting.subject_id == subject_id,
     ).execution_options(populate_existing=True))
-    return row if row and (not window or matches_group(row, window)) else None
+    if row and window and not matches_group(row, window, await group_receiver_version(session, window)):
+        return None
+    return row

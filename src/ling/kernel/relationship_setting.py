@@ -74,7 +74,8 @@ async def _private_access(
     if linked:
         grant = await ConsentService(db).get(subject, "memory.cross_device")
         if (mode != "continuous" or (snapshot and not snapshot.cross_device_granted)
-                or not grant.granted or (grant.valid_until is not None and grant.valid_until <= utcnow())):
+                or not grant.granted or grant.revision <= binding.consent_revision
+                or (grant.valid_until is not None and grant.valid_until <= utcnow())):
             return None
         proof.append(grant.revision)
     return proof

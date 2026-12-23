@@ -23,6 +23,7 @@ from ling.infra.models import (
     Window,
     WindowDialogueOverride,
 )
+from ling.infra.onebot_identity import account_digest
 from ling.infra.platform_messages import ONEBOT_VIEW_SOURCE_SCOPE
 from ling.ports.config import EffectiveConfig
 from ling.settings.conversation_inheritance import resolve_conversation_settings
@@ -38,6 +39,38 @@ def group_address(window: Window) -> tuple[str, str, str, str] | None:
             or not window.origin_instance_id or not window.connector_window_ref):
         return None
     return window.actor_id, window.channel, window.origin_instance_id, window.connector_window_ref
+
+
+async def _view_account(session: AsyncSession, window: Window) -> str | None:
+    # Older view windows carry account provenance on each original, not the window.
+    return await session.scalar(select(func.split_part(IdempotencyKey.result_ref, ":", 1))
+        .join(Message, Message.id == IdempotencyKey.key).where(
+            Message.window_id == window.id, IdempotencyKey.scope == ONEBOT_VIEW_SOURCE_SCOPE,
+        ).order_by(Message.sequence.desc()).limit(1))
+
+
+async def group_receiver_version(session: AsyncSession, window: Window, *, lock: bool = False) -> str | None:
+    """Stable across edits to names, persona and intake options, never across receiver epochs."""
+    address = group_address(window)
+    if not address:
+        return None
+    account = window.platform_account_ref
+    epoch = None
+    if window.channel == "onebot":
+        query = select(OneBotRecoveryReceiver.account_digest, OneBotRecoveryReceiver.epoch).where(
+            OneBotRecoveryReceiver.actor_id == window.actor_id,
+            OneBotRecoveryReceiver.instance_id == window.origin_instance_id,
+        )
+        bound = (await session.execute(query.with_for_update(read=True) if lock else query)).one_or_none()
+        if bound:
+            if account and account_digest(account) != bound.account_digest:
+                return None
+            account, epoch = bound
+        elif not account:
+            account = await _view_account(session, window)
+    if not account:
+        return None
+    return hashlib.sha256(json.dumps([address, account, epoch]).encode()).hexdigest()
 
 
 class GroupBinding(NamedTuple):
@@ -103,11 +136,7 @@ async def group_binding(
         return None
     receiver = window.platform_account_ref or row[-1]
     if not receiver and window.channel == "onebot":
-        # Older view windows carry account provenance on each original, not the window.
-        receiver = await session.scalar(select(func.split_part(IdempotencyKey.result_ref, ":", 1))
-            .join(Message, Message.id == IdempotencyKey.key).where(
-                Message.window_id == window.id, IdempotencyKey.scope == ONEBOT_VIEW_SOURCE_SCOPE,
-            ).order_by(Message.sequence.desc()).limit(1))
+        receiver = await _view_account(session, window)
     if not receiver:
         return None
     # Earlier speech and intention records use this exact field order and JSON encoding.

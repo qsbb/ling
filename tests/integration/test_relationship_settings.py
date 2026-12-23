@@ -103,9 +103,11 @@ def capture_prompts(env, monkeypatch):
 
 
 async def test_short_greeting_reloads_each_field_and_invalidates_late_replies(logged_in, monkeypatch):
+    import json
+
     from sqlalchemy import select
 
-    from ling.infra.models import Message
+    from ling.infra.models import Message, PromptSnapshot
     from ling.kernel.pending_reply import pending_sources_current
     from tests.integration.test_memory_pipeline import _send
 
@@ -136,6 +138,11 @@ async def test_short_greeting_reloads_each_field_and_invalidates_late_replies(lo
                 Message.window_id == wid, Message.role == "actor",
             ).order_by(Message.sequence.desc()).limit(1))
             assert last and last.state == "completed"
+            payload = await db.scalar(select(PromptSnapshot.payload).where(PromptSnapshot.message_id == last.id))
+            assert payload and payload["messages"]
+            stored = json.dumps(payload, ensure_ascii=False)
+            assert RELATION not in stored and IMPRESSION not in stored
+            assert payload["context"]["relationship_setting"] == ("injected" if rel or impression else "unavailable")
         if rel or impression:
             assert await valid(last)
 
@@ -410,3 +417,93 @@ def test_under_budget_pressure_drop_whole_author_note_before_a_correction(monkey
     limit = len(clarification.text)
     monkeypatch.setattr(context, "_total_soft_hard", lambda: (limit, limit))
     assert context._apply_total_budget([clarification, note], {}) == [clarification]
+
+
+async def _legacy_route(env, *, group):
+    from ling.infra.models import ConnectorInstance, Window
+
+    async with session_scope() as db:
+        if not await db.get(ConnectorInstance, ("onebot", "default")):
+            db.add(ConnectorInstance(scope="onebot", instance_id="default", display_name="画室账号"))
+            await db.flush()
+        db.add(Window(
+            id="legacy-route", subject_id=env.subject_id, actor_id=env.settings.actor_id,
+            persona_id=env.settings.persona_id or "ling", channel="onebot",
+            visibility="group_scope" if group else "subject_private",
+            origin_status="known", origin_scope="onebot", origin_instance_id="default",
+            connector_window_ref="qq:group:100200300" if group else "qq:private:100200300",
+            platform_account_ref=None,
+        ))
+    return dict(actor_id=env.settings.actor_id, window_id="legacy-route", subject_id=env.subject_id, group=group)
+
+
+async def test_rebind_needs_a_fresh_cross_device_grant(logged_in):
+    from ling.domains.awareness.service import AwarenessService, IsolationMode
+    from ling.domains.consent.service import ConsentService
+    from ling.kernel.relationship_setting import background
+
+    env = logged_in
+    route = await _legacy_route(env, group=False)
+
+    async def bind():
+        response = await env.client.post("/v1/accounts/bind", json={
+            "connector_instance": "qq", "external_account_id": "100200300", "proof": "proven",
+        })
+        assert response.status_code == 200
+        return response.json()["account_id"]
+
+    account = await bind()
+    async with session_scope() as db:
+        await ConsentService(db).grant(subject_id=env.subject_id, scope="memory.cross_device")
+        await AwarenessService(db).set_mode(env.subject_id, IsolationMode.continuous)
+    assert (await save(env.client, BASE + "person/" + env.subject_id, RELATION)).status_code == 200
+    async with session_scope() as db:
+        before = await background(db, **route)
+        assert before and RELATION in before.text
+    assert (await env.client.delete("/v1/accounts/" + account)).status_code == 200
+    async with session_scope() as db:
+        assert not await background(db, **route)
+    assert await bind() == account
+    async with session_scope() as db:
+        assert not await background(db, **route)
+        consent = ConsentService(db)
+        assert (await consent.get(env.subject_id, "memory.cross_device")).granted
+        await consent.grant(subject_id=env.subject_id, scope="memory.cross_device")
+        after = await background(db, **route)
+        assert after and after.source != before.source and RELATION in after.text
+
+
+async def test_group_receiver_epoch_separates_existing_settings_and_unsaved_drafts(logged_in):
+    from ling.infra.models import OneBotRecoveryReceiver, utcnow
+    from ling.infra.onebot_identity import account_digest
+    from ling.kernel.relationship_setting import background
+
+    env = logged_in
+    route = await _legacy_route(env, group=True)
+    key = (env.settings.actor_id, "default")
+    async with session_scope() as db:
+        db.add(OneBotRecoveryReceiver(
+            actor_id=key[0], instance_id=key[1], owner_subject_id=env.subject_id,
+            account_digest=account_digest("10001"), epoch=1, updated_at=utcnow(),
+        ))
+    url = BASE + "group/legacy-route"
+    response = await save(env.client, url, COLLECTIVE)
+    assert response.status_code == 200
+    async with session_scope() as db:
+        assert await background(db, **route)
+        receiver = await db.get_one(OneBotRecoveryReceiver, key)
+        receiver.epoch += 1
+        receiver.account_digest = account_digest("10002")
+    async with session_scope() as db:
+        assert not await background(db, **route)
+    assert (await save(env.client, url, "旧草稿", revision=response.json()["revision"])).status_code == 409
+    fresh = (await env.client.get(url)).json()
+    assert fresh["relationship"] == "" and fresh["revision"] != response.json()["revision"]
+    assert (await save(env.client, url, "第二个画室", revision=fresh["revision"])).status_code == 200
+    async with session_scope() as db:
+        current = await background(db, **route)
+        assert current and "第二个画室" in current.text and COLLECTIVE not in current.text
+        receiver = await db.get_one(OneBotRecoveryReceiver, key)
+        receiver.epoch += 1
+    async with session_scope() as db:
+        assert not await background(db, **route)

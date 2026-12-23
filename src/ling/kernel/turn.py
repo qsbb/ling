@@ -282,15 +282,21 @@ _QUOTED_ATTACHMENT_BODY = re.compile(
 )
 
 
-def _snapshot_entry(item: CompiledMessage, index: int) -> _SnapshotEntry:
+def _snapshot_entry(
+    item: CompiledMessage, index: int, private_blocks: tuple[str, ...] = (),
+) -> _SnapshotEntry:
     """一条消息 → 快照里的一项（含语义块标签与 token 估算）。"""
+    content = item.content
+    if item.role == "system":
+        for block in private_blocks:
+            content = content.replace(block, "（本轮使用了关系设定，正文不保留在快照中）")
     return {
         "index": index,
         "role": item.role,
         "key": item.key,
         "lane": item.lane,
         "tokens": estimate_tokens(item.content),
-        "content": _QUOTED_ATTACHMENT_BODY.sub("（本轮读到的附件正文不保留在快照中）", item.content),
+        "content": _QUOTED_ATTACHMENT_BODY.sub("（本轮读到的附件正文不保留在快照中）", content),
         "sender": item.sender,
         "at": item.at.isoformat() if item.at is not None else None,
         "truncated": False,
@@ -304,6 +310,7 @@ def build_prompt_snapshot_payload(
     captured_at: datetime | None = None,
     attempt: int | None = None,
     context: dict[str, object] | None = None,
+    private_blocks: tuple[str, ...] = (),
 ) -> tuple[dict[str, object], bool]:
     """把**真正要发出去的那份 messages** 装成快照 payload。
 
@@ -319,7 +326,7 @@ def build_prompt_snapshot_payload(
        装得下，并给它打上 ``truncated``；
     3. 无论走哪条路，``truncated=True`` 且 ``dropped_items`` 如实记丢了几条。
     """
-    entries = [_snapshot_entry(item, index) for index, item in enumerate(annotated)]
+    entries = [_snapshot_entry(item, index, private_blocks) for index, item in enumerate(annotated)]
     token_total = sum(int(entry["tokens"]) for entry in entries)
     payload: dict[str, object] = {
         "schema_version": PROMPT_SNAPSHOT_SCHEMA_VERSION,
@@ -3291,14 +3298,20 @@ class TurnCoordinator:
             for key in (
                 "group_history_status", "experience_recall", "experience_source_ids", "static_prefix_hash",
                 "system_message_count", "light_turn", "group_address", "participation_scenario",
-                "participation_scenario_source", "persona_revision", *_GIST_COUNTS,
+                "participation_scenario_source", "persona_revision", "relationship_setting", *_GIST_COUNTS,
             ):
                 if key in compiled.meta:
                     context[key] = compiled.meta[key]
             if direct_recall is not None:
                 context = {**direct_recall, "experience_direct_reply": True}
             model = None if direct_recall is not None else _snapshot_model_info(config, profile)
-            payload, truncated = build_prompt_snapshot_payload(annotated, model=model, attempt=attempt, context=context)
+            private_blocks = tuple(
+                c.text for c in compiled.contributions
+                if c.text and any(ref.startswith("relationship_setting:") for ref in c.source_event_ids)
+            )
+            payload, truncated = build_prompt_snapshot_payload(
+                annotated, model=model, attempt=attempt, context=context, private_blocks=private_blocks,
+            )
             # A closed gate creates no provider tool rounds. Keep its reason in the same write.
             if tools_gate:
                 disabled = {"gate": tools_gate, "eligible": [], "executed": [], "rejected": [], "requests": []}
@@ -3307,7 +3320,7 @@ class TurnCoordinator:
             if model_system or extra_input_tokens:
                 payload["token_total"] = sum(estimate_tokens(m.content) for m in messages) + extra_input_tokens
             if model_system:
-                blocks = [_snapshot_entry(m, index) for index, m in enumerate(model_system)]
+                blocks = [_snapshot_entry(m, index, private_blocks) for index, m in enumerate(model_system)]
                 if _snapshot_size({**payload, "model_system_messages": blocks}) <= PROMPT_SNAPSHOT_MAX_BYTES:
                     payload["model_system_messages"] = blocks
             emit_event(
