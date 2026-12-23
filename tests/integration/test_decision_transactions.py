@@ -9,7 +9,7 @@ from sqlalchemy import select
 from ling.infra import db
 from ling.infra.models import Message, Turn, User, Window
 from tests.integration.conftest import read_sse
-from tests.integration.test_window_dialogue_policy import SilentRouter
+from tests.integration.test_window_dialogue_policy import PreferenceRouter
 from tests.integration.turn_transactions import observe_wait
 from tests.regression.chat_fixture import new_window
 
@@ -23,7 +23,7 @@ async def test_no_transaction_during_reply_decision(logged_in):
     body = {"client_turn_id": "choose", "text": "你好"}
     started, resume = asyncio.Event(), asyncio.Event()
 
-    class Decision(SilentRouter):
+    class Decision(PreferenceRouter):
         async def stream(self, config, **kwargs):
             await capture("decision-enter")
             started.set()
@@ -58,7 +58,7 @@ async def test_no_transaction_during_reply_decision(logged_in):
 async def test_decision_cannot_adopt_input_after_permissions_change(logged_in, change):
     window = await new_window(logged_in)
 
-    class Decision(SilentRouter):
+    class Decision(PreferenceRouter):
         async def stream(self, config, **kwargs):
             async with db.session_scope() as writer:
                 if change == "audience":
