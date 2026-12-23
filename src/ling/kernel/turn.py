@@ -1805,8 +1805,25 @@ class TurnCoordinator:
                             ))
                         except Exception:  # Unreadable third party registrations cannot block local conversation.
                             logger.info("本轮无法读取 MCP 工具目录")
+                device_tools: list[tuple[ToolSpec, ToolHandler]] = []
+                if (self._settings and external_scope and attempt == 1 and not focus_only
+                        and not quoted_external_content and self._tool_calls_enabled is not False):
+                    from ling.universal import dialogue as devices
+
+                    try:
+                        async with independent_session_scope() as device_db:
+                            choices = await devices.options(device_db, self._settings, window_id)
+                        settlement.device_options = tuple(choices)
+                        if (choices and config.dialogue.tools_enabled and self._tool_registry is None
+                                and not self._tool_protocol_error(
+                                    config, profile, self._resolved_tool_target(config, profile)[1],
+                                )):
+                            device_tools = devices.project(self._settings, choices, turn_id, attempt, user_text)
+                    except Exception:
+                        logger.info("本轮无法读取设备目录")
                 work_view = None
                 turn_tools = qq_browse.specs() if qq_browse is not None else ()
+                turn_tools = (*turn_tools, *device_tools)
                 if ((window.channel in {"onebot", "qqbot"} or (window.tool_grants or {}).get("tools"))
                         and self._settings and config.dialogue.tools_enabled
                         and self._tool_calls_enabled is not False and not self._emergency_stops.is_stopped(window_id)
@@ -2126,7 +2143,7 @@ class TurnCoordinator:
                         member_marks=member_marks,
                         can_react=bool(caps_ready and channel_capabilities and channel_capabilities.supports_emoji_like),
                         voice=voice_state is not None,
-                        silence=choose_in_reply or bool(group_view and qq_browse),
+                        silence=choose_in_reply or bool(group_view and qq_browse) or bool(device_tools),
                         group=is_group_window, preselected=group_view is None,
                         can_note=bool(group_view and group_view.snapshot.available),
                         revisit=choose_in_reply,
@@ -4593,6 +4610,15 @@ class TurnCoordinator:
 
         # 随轮次提交事件任务，由 worker 在请求事务之外发送。
         if state is TurnState.completed and not worldbook_private:
+            if settlement.device_options and self._settings and delivered and not suppressed and not literal_reply:
+                from ling.universal.dialogue import mirror
+
+                try:
+                    async with conversation.session.begin_nested():
+                        await mirror(conversation.session, self._settings, settlement.device_options,
+                                     turn_id, attempt, delivered)
+                except Exception:
+                    logger.warning("设备呈现未入队")
             try:
                 async with conversation.session.begin_nested():
                     await ExternalPluginService(conversation.session).enqueue_completed(

@@ -184,6 +184,7 @@ class TurnSettlement:
     result: TurnStreamEvent | None = None
     deferred: TurnStreamEvent | None = None
     event_id: str | None = None
+    device_options: tuple = field(default=(), init=False, repr=False)
     source_ids: tuple[str, ...] = field(default=(), init=False, repr=False)
     draft: DraftSelection | None = field(default=None, init=False, repr=False)
     after_commit: Callable[[], Awaitable[None]] | None = field(default=None, init=False, repr=False)

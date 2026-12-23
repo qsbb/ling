@@ -248,6 +248,11 @@ async def check_turn(db, source, tid, attempt):
             )
         )
         return turn.state
+    w = await db.get(Window, source)
+    if w and w.channel == "livestream":
+        run = await db.scalar(select(LiveSessionRow).where(LiveSessionRow.window_id == source))
+        speech = (run.runtime.get("speech") or {}) if run else {}
+        require(speech.get("id") == tid and speech.get("phase") in ("ready", "playing"))
     return "completed"
 
 
@@ -355,11 +360,21 @@ async def claim(db, settings, ep):
         if state != "completed" and ctx["kind"] in ("message", "display", "speech"):
             continue
         if ctx.get("anchor"):
-            peer = await db.get(Call, ctx["anchor"])
+            anchor = ctx["anchor"]
+            peer = await db.get(Call, anchor["id"] if isinstance(anchor, dict) else anchor)
+            desired = anchor["state"] if isinstance(anchor, dict) else "started"
+            require(
+                not peer
+                or (
+                    peer.source == op.source
+                    and peer.turn_id == op.turn_id
+                    and peer.context["kind"] == "speech"
+                )
+            )
             if not peer or peer.state in ("failed", "cancelled", "expired", "rejected"):
                 end_call(op, "cancelled")
                 continue
-            if peer.state != "started":
+            if peer.state != desired:
                 if peer.state == "completed":
                     end_call(op, "expired")
                 continue

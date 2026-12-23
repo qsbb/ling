@@ -124,7 +124,7 @@ async def get_qq_grant(window_id: str, auth: OwnerAuth, settings: SettingsDep, s
     window = await session.get(Window,window_id)
     if not window or window.actor_id != settings.actor_id:
         raise _scope_error(qa.ScopeError("window_not_found"))
-    value = {k:v for k,v in qa.grant_data(window).items() if k != "binding"}
+    value = {k:v for k,v in qa.grant_data(window).items() if k not in {"binding", "recipient"}}
     # Read only typed evidence of this one conversation. It is a historical observation,
     # not current permission and not an availability probe against a third-party account.
     snap = (await session.execute(select(

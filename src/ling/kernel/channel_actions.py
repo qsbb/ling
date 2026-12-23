@@ -158,6 +158,29 @@ def binding(target: Window) -> str:
     )
 
 
+async def _private_recipient(db, source, target):
+    """A standing Web-to-QQ send follows the owner's proven account, never a nickname."""
+    from ling.domains.identity.service import IdentityService
+    from ling.infra.models import ActorAccount, User
+
+    if not origin_allowed(source, target) or not await IdentityService(db).owns_private_window(
+        target, source.subject_id,
+    ):
+        raise ScopeError("target_not_bound")
+    owner = await db.scalar(select(User).where(
+        User.subject_id == source.subject_id, User.role == "owner", ~User.disabled,
+    ))
+    ns, _, account = target.platform_reference.rpartition(":private:")
+    proof = await db.scalar(select(ActorAccount).where(
+        ActorAccount.connector_instance == ns, ActorAccount.external_account_id == account,
+        ActorAccount.revoked_at.is_(None),
+    ))
+    if not owner or not proof or owner.must_change_password:
+        raise ScopeError("target_not_bound")
+    return digest([owner.id, binding(source), binding(target), proof.id, proof.consent_revision,
+                   proof.updated_at.isoformat(), source.external_tools_revision, target.external_tools_revision])
+
+
 async def set_grants(
     session: AsyncSession,
     *,
@@ -179,10 +202,12 @@ async def set_grants(
     target = await session.get(Window, target_window_id or source.id)
     normalized = sorted(set(tools))
     direct = set(automatic or ())
-    actions = PRIVATE_ACTIONS.get(source.channel)
+    cross = bool(target and source.channel == "web" and target.id != source.id)
+    actions = PRIVATE_ACTIONS.get(target.channel) if target else None
     if direct and (
         not actions or not direct.issubset(actions.writes.intersection(normalized))
-        or target is None or source.id != target.id
+        or target is None or (source.id != target.id and not cross)
+        or (cross and direct != {actions.send})
         or target.visibility != "subject_private"
         or (actions.recall in direct and actions.send not in direct)
     ):
@@ -197,14 +222,16 @@ async def set_grants(
         }
         if set(normalized) - valid:
             raise ScopeError("not_grantable")
+    recipient = await _private_recipient(session, source, target) if cross and direct else None
     source.tool_grants = {
+        **({"recipient": recipient} if recipient else {}),
         "revision": revision + 1,
         "tools": normalized,
         **({"automatic": sorted(direct)} if direct else {}),
         "target_window_id": target.id if target and normalized else None,
         "binding": binding(target) if target and normalized else None,
     }
-    return {k: v for k, v in source.tool_grants.items() if k != "binding"}
+    return {k: v for k, v in source.tool_grants.items() if k not in {"binding", "recipient"}}
 
 
 def app_resolver(app):
@@ -307,6 +334,11 @@ async def _bound(
         or (source.visibility != "group_scope" and scope.subject != source.subject_id)
     ):
         raise ScopeError("binding_changed")
+    if source.id != target.id and grant.get("automatic") and (
+        source.external_tools_paused or target.external_tools_paused
+        or grant.get("recipient") != await _private_recipient(db, source, target)
+    ):
+        raise ScopeError("binding_changed")
     audience = await AudienceSnapshot.freeze(
         db, subject_id=scope.subject, window_id=source.id, window_visibility=source.visibility
     )
@@ -325,7 +357,7 @@ async def _bound(
         or str(connector.configured_account_id) != str(target.platform_account_ref)
     ):
         raise ScopeError("account_unavailable")
-    if inherited:
+    if inherited or (grant.get("recipient") and scope.origin.startswith("turn:")):
         from ling.infra.models import Turn
         from ling.infra.platform_window import split_window_ref
 
@@ -379,7 +411,7 @@ async def _bound(
     )
     projected = {x.tool_id: x for x in specs}
     actions = PRIVATE_ACTIONS.get(target.channel)
-    if (actions and scope.origin.startswith("turn:") and target.id == source.id
+    if (actions and scope.origin.startswith("turn:") and (target.id == source.id or grant.get("recipient"))
             and target.visibility == "subject_private" and grant.get("automatic")):
         from ling.infra.models import Turn
 
@@ -399,7 +431,8 @@ async def _bound(
                     prop = {**prop, "pattern": "^qr_[a-f0-9]{40}$"}
                 projected[tool] = replace(
                     spec, requires_confirmation=False,
-                    description=("直接向当前私聊发送一条纯文本，返回本人消息引用。不要重复发送。"
+                    description=(("向本人已绑定的 QQ 私聊单独发送纯文本，不重复发送。" if source.id != target.id
+                                  else "直接向当前私聊发送一条纯文本，返回本人消息引用。不要重复发送。")
                                  if field == "text" else
                                  f"只可撤回本轮刚发送的私聊消息，{field} 取发送回执里的 evidence_ref。"),
                     input_schema={"type": "object", "additionalProperties": False,

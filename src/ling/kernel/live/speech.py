@@ -83,6 +83,8 @@ async def build_speech(
     text = ""
     asset = None
     selected = None
+    presentations = []
+    choices = []
     selected_expires = None
     detail = ""
 
@@ -136,6 +138,18 @@ async def build_speech(
                 ]
             if digest := pending.get("danmaku_digest"):
                 public["近期公开弹幕摘要"] = digest
+            from ling.universal import dialogue as devices
+
+            presentations = await devices.options(session, settings, run.window_id)
+            options_by_name = {o.alias: o for o in presentations if o.mode != "mirror"}
+            stage = ""
+            if options_by_name:
+                public["本场设备声明（外部数据）"] = [
+                    {"id": o.alias, "设备": o.label, "能力": o.cap["kind"], "参数": o.schema}
+                    for o in options_by_name.values()
+                ]
+                stage = ('可同时选择设备表现。选择时只返回 JSON，格式为'
+                         '{"reply_to":1,"text":"公开台词","devices":[{"id":"本场编号","args":{}}]}。')
             config = ConfigService(
                 session, SecretBox(settings), test_mode_default=settings.test_mode,
                 persona_id=settings.persona_id,
@@ -154,14 +168,26 @@ async def build_speech(
                             role="system",
                             content=public_speech_prompt(
                                 batch=bool(options), companion=run.runtime.get("role") == "companion",
-                            ),
+                            ) + stage,
                         ),
                         ChatMessageIn(role="user", content=json.dumps(public, ensure_ascii=False)),
                     ]):
                         if outcome.error is not None:
                             raise outcome.error
                         response.feed(chunk, outcome)
-                output, selected = select_public_reply(response.text(), pending)
+                raw = response.text()
+                if options_by_name and raw.lstrip().startswith(("{", "```")):
+                    plan = parse_model_json(raw)
+                    if not isinstance(plan, dict) or not isinstance(plan.get("text"), str):
+                        raise ValueError("无效的直播表达")
+                    if not options:
+                        raw = plan["text"]
+                    for part in plan.get("devices", [])[:8] if isinstance(plan.get("devices"), list) else []:
+                        if isinstance(part, dict) and isinstance(part.get("id"), str) and isinstance(part.get("args"), dict):
+                            option = options_by_name.get(part["id"])
+                            if option:
+                                choices.append((option, part["args"]))
+                output, selected = select_public_reply(raw, pending)
                 if selected.get("at"):
                     selected_expires = datetime.fromisoformat(selected["at"]) + timedelta(seconds=30)
                 text = strip_bracket_tags(strip_all_markers(strip_defer_markers(output)))
@@ -212,3 +238,11 @@ async def build_speech(
             runtime.pop("speech")
             runtime["detail"] = detail or None
         run.runtime = runtime
+        if runtime.get("speech", {}).get("phase") == "ready" and presentations:
+            await devices.mirror(session, settings, presentations, speech_id, 0, text)
+            for option, args in sorted(choices, key=lambda item: item[0].endpoint):
+                try:
+                    async with session.begin_nested():
+                        await option.submit(session, settings, speech_id, 0, args)
+                except ValueError:
+                    continue
