@@ -44,6 +44,7 @@ from typing import Any
 
 import httpx
 
+from connectors.qq_auth import request_token
 from ling.contracts.v1 import (
     CapabilityDescriptor,
     DeliveryReceipt,
@@ -164,50 +165,15 @@ class QQBotConnector(ChannelConnector):
         return await self._refresh_token()
 
     async def _refresh_token(self) -> str:
-        if not self._config.app_id or not self._config.client_secret:
-            raise ChannelError(
-                ChannelErrorKind.unauthorized,
-                "缺少 app_id / client_secret（LING_QQBOT_APP_ID、LING_QQBOT_CLIENT_SECRET）",
-            )
         client, owns = self._client()
         try:
-            response = await client.post(
-                self._config.token_url,
-                json={
-                    "appId": self._config.app_id,
-                    "clientSecret": self._config.client_secret,
-                },
-                headers={"Content-Type": "application/json"},
+            token, expires_in = await request_token(
+                client, self._config.token_url, self._config.app_id, self._config.client_secret,
             )
-        except httpx.HTTPError as exc:
-            raise ChannelError(
-                ChannelErrorKind.unreachable,
-                f"QQ 鉴权端点不可达: {type(exc).__name__}",
-                retriable=True,
-            ) from exc
         finally:
             if owns:
                 await client.aclose()
-
-        if response.status_code != 200:
-            raise ChannelError(
-                ChannelErrorKind.unauthorized,
-                f"QQ 鉴权失败 HTTP {response.status_code}: {_body_snippet(response)}",
-            )
-        try:
-            data = response.json()
-        except ValueError as exc:
-            raise ChannelError(
-                ChannelErrorKind.unauthorized, "QQ 鉴权响应不是 JSON"
-            ) from exc
-        token = data.get("access_token") if isinstance(data, dict) else None
-        if not token:
-            raise ChannelError(
-                ChannelErrorKind.unauthorized,
-                f"QQ 鉴权响应缺少 access_token: {_body_snippet(response)}",
-            )
-        expires_in = _as_int(data.get("expires_in"), default=7200)
-        self._token = str(token)
+        self._token = token
         # 至少给 60 秒有效期，避免平台返回极小值导致每次调用都重新换 token
         self._token_expires_at = self._now() + max(60, expires_in)
         self.token_refreshes += 1
@@ -392,7 +358,7 @@ class QQBotConnector(ChannelConnector):
         if response.status_code == 401 and allow_retry:
             # 提前刷新也会撞上平台侧作废（改密钥、切沙箱/正式）。
             # 401 = 未被受理，所以重试是安全的。
-            logger.warning("QQ API 返回 401，强制刷新 token 后重试一次: %s", path)
+            logger.warning("QQ API 返回 401，强制刷新 token 后重试一次")
             self._token = None
             self._token_expires_at = 0.0
             return await self._request_with_retry(method, path, body, allow_retry=False, with_status=with_status)
@@ -1006,13 +972,6 @@ def _guess_content_type(url: str) -> str:
         if lowered.endswith(ext):
             return kind
     return "file"
-
-
-def _as_int(value: object, *, default: int) -> int:
-    try:
-        return int(float(str(value)))
-    except (TypeError, ValueError):
-        return default
 
 
 def _body_snippet(response: httpx.Response, limit: int = 200) -> str:

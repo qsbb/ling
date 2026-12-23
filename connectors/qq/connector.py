@@ -22,6 +22,7 @@ from typing import Any
 
 import httpx
 
+from connectors.qq_auth import request_token
 from ling.contracts.v1 import (
     CapabilityDescriptor,
     DeliveryReceipt,
@@ -120,27 +121,12 @@ class QQConnector:
         cached = self._tokens.get()
         if cached:
             return cached
-        client = await self._client()
-        try:
-            response = await client.post(
-                f"{self._config.api_base}{QQ_TOKEN_PATH}",
-                json={"appId": self._config.app_id, "clientSecret": self._config.app_secret},
-            )
-        except httpx.HTTPError as exc:
-            raise ChannelError(
-                ChannelErrorKind.unreachable, "QQ 鉴权端点不可达", retriable=True
-            ) from exc
-        if response.status_code != 200:
-            raise ChannelError(
-                ChannelErrorKind.unauthorized,
-                f"QQ 鉴权失败（HTTP {response.status_code}）",
-            )
-        data = response.json()
-        token = data.get("access_token")
-        if not token:
-            raise ChannelError(ChannelErrorKind.unauthorized, "QQ 鉴权响应缺少 access_token")
-        self._tokens.set(str(token), int(data.get("expires_in", 7200)))
-        return str(token)
+        token, expires_in = await request_token(
+            await self._client(), f"{self._config.api_base}{QQ_TOKEN_PATH}",
+            self._config.app_id, self._config.app_secret,
+        )
+        self._tokens.set(token, expires_in)
+        return token
 
     def _auth_header(self, token: str) -> dict[str, str]:
         # 官方文档：Authorization: Bot {appid}.{token}

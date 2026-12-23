@@ -24,6 +24,7 @@ from ling.infra.diagnostic_context import (
     diagnostic_scope,
 )
 from ling.logging_setup import logging_context, new_trace_id
+from ling.ops.transport import http_problem
 
 logger = logging.getLogger("ling.diagnostics")
 # Persist the whole lifecycle even when the console only prints warnings.
@@ -257,6 +258,14 @@ _REASONS = {
     "output_suppressed": "生成结果已拦下",
     "unauthorized": "鉴权未通过",
     "quota_exhausted": "额度已用完",
+    "qq_auth_invalid_json": "QQ 鉴权响应不是有效 JSON",
+    "qq_auth_invalid_object": "QQ 鉴权响应不是 JSON 对象",
+    "qq_auth_invalid_token": "QQ 鉴权响应缺少有效的 access_token",
+    "qq_auth_invalid_expiry": "QQ 鉴权响应中的令牌有效期格式错误",
+    "qq_auth_refused": "QQ 鉴权接口返回业务错误，请检查应用配置",
+    "qq_auth_endpoint": "QQ 鉴权服务地址无效",
+    "qq_auth_timeout": "QQ 鉴权请求超时",
+    "qq_auth_network": "未能连通 QQ 鉴权服务，请检查网络和服务地址",
     "circuit_open": "服务暂时熔断，未请求",
     "secret_missing": "缺少凭据",
     "rate_limited": "对端限流",
@@ -381,6 +390,8 @@ def reason_text(code: object, *, platform: bool = False) -> str:
     """只返回已登记的公开原因。错误码本身和上游消息可能含私密内容。"""
     if not isinstance(code, str):
         return ""
+    if match := re.fullmatch(r"qq_auth_http_([1-5][0-9]{2})", code):
+        return "QQ 鉴权接口" + http_problem(int(match[1]))
     if platform:
         if code == "provider_error":
             return "平台拒绝请求"
