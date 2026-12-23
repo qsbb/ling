@@ -63,8 +63,12 @@ async def test_private_outing_from_event(
     assert RAW not in prompt and DETAIL not in prompt and "十盏" not in prompt
     row, = await _candidates()
     if mode in {"keep", "chat"}:
+        assert not model.expressions
         assert not row.draft_text and row.state == ("candidate" if mode == "chat" else "rejected")
     else:
+        expression, = model.expressions
+        assert GIST in expression
+        assert RAW not in expression and DETAIL not in expression and "十盏" not in expression
         assert row.draft_text and "青桐街" in row.draft_text
     path = f"/v1/memory/gists/{gist.id}"
     if mode in {"mute", "forget"}:

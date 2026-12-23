@@ -25,6 +25,7 @@ from ling.infra.models import (
     DayPlanRow,
     IdempotencyKey,
     Message,
+    ProactiveDraftBinding,
     ProactiveOpportunity,
     ScheduleSegmentRow,
     SpeakLeaseRow,
@@ -35,7 +36,14 @@ from ling.kernel.continuity_sharing import ContactContinuation, available_contac
 from ling.models.router import StreamOutcome
 from ling.ports.model import ModelChunk
 from tests.integration.test_life_schedule_worker import ACTOR, TOMORROW
-from tests.integration.test_scheduled_contact import EVENING, START, _clock, _prepare, _sent
+from tests.integration.test_scheduled_contact import (
+    EVENING,
+    START,
+    _clock,
+    _prepare,
+    _sent,
+    contact_material,
+)
 
 pytestmark = pytest.mark.w0_web
 MOTIVE = "我担心别人评价我，这份私密理由绝不能进草稿"
@@ -93,17 +101,21 @@ class ContactRouter:
         self.requests = []
         self.on_decision = on_decision
 
-    async def stream(self, _config, *, profile, messages, tools, allow_fallback, **_kwargs):
-        assert profile == "dialogue.fast" and tools == () and not allow_fallback
-        context = json.loads(messages[-1].content)
-        self.requests.append(context)
+    async def stream(self, _config, *, profile, messages, tools=(), allow_fallback=False, **_kwargs):
+        context = contact_material(messages)
+        if context is None:
+            assert profile == "dialogue.fast" and tools == () and not allow_fallback
+            context = json.loads(messages[-1].content)
+        else:
+            assert not tools and not any(m.role == "user" for m in messages)
+        self.requests.append(context if context.get("mode") == "contact" else [m.content for m in messages])
         if context.get("mode") == "contact":
             result = {"decision": "draft", "ref": "c1", "based_on": ["f1"], "reason": MOTIVE}
             if self.on_decision is not None:
                 await self.on_decision()
         else:
-            result = {"decision": "draft", "text": "想问问你用漆针时会注意什么。"}
-        text = json.dumps(result, ensure_ascii=False)
+            result = "想问问你用漆针时会注意什么。"
+        text = result if isinstance(result, str) else json.dumps(result, ensure_ascii=False)
         yield ModelChunk(delta=text), StreamOutcome()
         yield ModelChunk(done=True, finish_reason="stop"), StreamOutcome(text=text)
 
@@ -138,6 +150,49 @@ async def test_window_does_not_occupy_and_reuses_action_across_day(logged_in, mo
     for text in (HIDDEN, MOTIVE, "甲私聊原文", "甲的特别印象"):
         assert text not in str(recipient)
     assert await _sent() == [("b", "想问问你用漆针时会注意什么。")]
+
+
+@pytest.mark.parametrize("interrupted", [False, True])
+async def test_scheduled_expression_is_a_real_turn_without_an_inbound(logged_in, monkeypatch, interrupted):
+    action = await _window(logged_in, monkeypatch)
+    _clock(monkeypatch, START)
+
+    class Router(ContactRouter):
+        async def stream(self, *args, messages, **kwargs):
+            if interrupted and contact_material(messages) is not None:
+                async with session_scope() as db:
+                    await ConversationService(db, actor_id=ACTOR).add_message(
+                        "b", role="user", sender_subject_id="friend", text="这会儿在开会",
+                    )
+            async for item in super().stream(*args, messages=messages, **kwargs):
+                yield item
+
+    router = Router()
+    await worker.handle_proactive_draft({}, model_router=router)
+    assert len(router.requests) == 2
+    async with session_scope() as db:
+        turn, = (await db.scalars(select(Turn).where(Turn.window_id == "b"))).all()
+        history = (await db.execute(select(Message.role, Message.text).where(
+            Message.window_id == "b",
+        ).order_by(Message.sequence))).all()
+        assert history == [("user", "乙最近说杯子")] + ([("user", "这会儿在开会")] if interrupted else [])
+        row = await db.get_one(ProactiveOpportunity, action)
+        if interrupted:
+            assert row.state != "bound_candidate" and row.draft_text is None
+        else:
+            assert row.state == "bound_candidate" and row.draft_text
+            meta = (await db.get_one(ProactiveDraftBinding, action)).snapshot
+            assert meta["turn_id"] == turn.id and meta["turn_attempt"] == turn.attempt
+            assert meta["last_sequence"] == 1
+    await worker.handle_proactive_dispatch({})
+    async with session_scope() as db:
+        sent = (await db.scalars(select(Message).where(Message.window_id == "b", Message.role == "actor"))).all()
+        if interrupted:
+            assert not sent
+        else:
+            message, = sent
+            assert message.id == meta["message_id"] and message.turn_id == turn.id
+            assert message.text == row.draft_text
 
 
 async def test_revoke_after_decision_never_starts_recipient_draft(logged_in, monkeypatch):
@@ -283,7 +338,19 @@ async def test_natural_continuation_uses_timer_ledger_and_requires_exact_active_
     _clock(monkeypatch, START + timedelta(minutes=1))
     await worker.run_contact_continuation(ContactContinuation(action, "wrong-turn", "b", "friend"))
     assert not await _sent() and not router.requests
-    await worker.run_contact_continuation(ContactContinuation(action, "active-contact-turn", "b", "friend"))
+    async def express(initiative):
+        from ling.contracts.v1 import Origin
+        from ling.kernel.turn_settlement import StagedReply
+
+        assert initiative.scoped and SHARED in initiative.material
+        assert HIDDEN not in initiative.material and MOTIVE not in initiative.material
+        router.requests.append(initiative.material)
+        return StagedReply(
+            text="想问问你用漆针时会注意什么。", attempt=1, model_label=None,
+            origin=Origin.model_inference, context_sources=(), chose_voice=False,
+        )
+
+    await worker.run_contact_continuation(ContactContinuation(action, "active-contact-turn", "b", "friend", express))
     await worker.handle_scheduled_contact({})
     await worker.run_contact_continuation(ContactContinuation(action, "active-contact-turn", "b", "friend"))
     assert len(router.requests) == 2

@@ -34,6 +34,17 @@ class DraftClaim:
     subject_id: str
 
 
+def dialogue_sources(snapshot: dict[str, Any]) -> list[str]:
+    """Keep the same revocable references on a text reply and a voice reply."""
+    references = list(snapshot.get("turn_sources") or ())
+    context = snapshot.get("activity_context") or {}
+    for field, prefix in (("relationship_setting", "relationship_setting:"), ("experience", "gist:")):
+        ref = context.get(field)
+        if isinstance(ref, str) and ref.startswith(prefix):
+            references.append(ref)
+    return list(dict.fromkeys(references))
+
+
 def _aware(value: datetime) -> datetime:
     return value if value.tzinfo is not None else value.replace(tzinfo=UTC)
 
@@ -206,6 +217,7 @@ async def finish_generation(
     session: AsyncSession, *, claim: DraftClaim, text: str | None, modality: str = "text",
     rejected: bool = False, now: datetime | None = None,
     reconsider_at: datetime | None = None, decline_reason: str | None = None,
+    turn_metadata: dict[str, Any] | None = None,
 ) -> str:
     """Commit text and binding together, or retain an uncertain model result."""
     moment = now or utcnow()
@@ -218,6 +230,12 @@ async def finish_generation(
     if (opportunity is None or opportunity.state != "drafting" or opportunity.draft_text is not None
             or _aware(opportunity.expires_at) <= _aware(moment)):
         binding.state = "cancelled"
+    elif turn_metadata is not None and (
+        not binding.target_window_id or opportunity.target_window_id not in (None, binding.target_window_id)
+    ):
+        binding.state = "cancelled"
+        opportunity.state = "rejected"
+        opportunity.rejected_reason = "原私聊窗口已变化"
     elif reconsider_at is not None:
         opportunity.state = "candidate"
         if opportunity.reason_code != REASON_ACTIVITY_DONE:
@@ -240,8 +258,13 @@ async def finish_generation(
     elif text is None or not text.strip() or modality not in {"text", "voice"}:
         binding.state = "uncertain"
     else:
+        if turn_metadata is not None:
+            # A dialogue turn has seen this window's private context. Equivalence
+            # of persona settings cannot authorize its words in a different one.
+            opportunity.target_window_id = binding.target_window_id
+            binding.snapshot = {**(binding.snapshot or {}), **turn_metadata}
         opportunity.state = "bound_candidate"
-        opportunity.draft_text = text[:2000]
+        opportunity.draft_text = text
         opportunity.output_modality = modality
         # The database guard accepts this transition only while the matching
         # binding is still generating; commit the two writes together.

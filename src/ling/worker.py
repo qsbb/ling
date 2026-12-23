@@ -2736,7 +2736,7 @@ async def handle_proactive_dispatch(
             from ling.capabilities.voice_reply import VoiceReplyService, record_voice_reply
             from ling.contracts.v1 import Origin
             from ling.domains.conversation.service import ConversationService
-            from ling.domains.proactive.binding import target_fingerprint
+            from ling.domains.proactive.binding import dialogue_sources, target_fingerprint
             from ling.domains.proactive.dispatch import bound_delivery_target_allowed
             from ling.infra.models import Message, ProactiveDraftBinding
 
@@ -2754,11 +2754,16 @@ async def handle_proactive_dispatch(
             conversation = ConversationService(session, actor_id=settings.actor_id)
             script = str(opportunity.draft_text or "")
             source_bound = opportunity.target_window_id is not None
+            meta = (binding.snapshot or {}) if binding and binding.target_window_id == window.id else {}
             view = await conversation.add_message(
                 window.id,
                 role="actor",
                 text="" if source_bound else script,
-                turn_id=f"proactive_{opportunity.id}",
+                turn_id=meta.get("turn_id") or f"proactive_{opportunity.id}",
+                attempt=meta.get("turn_attempt", 1),
+                model_label=meta.get("model_label"),
+                context_sources=dialogue_sources(meta),
+                _reserved_id=meta.get("message_id"),
                 origin=Origin.simulated,
             )
             message = cast(Message, await session.get(Message, view.message_id))
@@ -2825,16 +2830,17 @@ async def handle_proactive_dispatch(
                     await record_voice_reply(session, message)
                     await session.commit()
                     return "delivered"
-                if getattr(connector, "_onebot_worker", False):
-                    # Expose the completed, window-bound asset to the API. The API
-                    # independently checks the current opportunity before dispatch.
-                    await session.commit()
+                # Finish persisting the audio before the delivery gate locks the
+                # same window in a separate session. IPC also reads this grant.
+                await session.commit()
                 delivered = await voice.deliver(
                     message,
                     connector=connector,
                     window_ref=window.platform_reference,
                     subject_id=opportunity.subject_id,
                     is_group=False,
+                    before_send=allowed,
+                    proactive_id=opportunity.id,
                 )
                 await session.commit()
                 return "delivered" if delivered else str(message.speech_delivery_state or "failed")
@@ -2899,6 +2905,37 @@ async def handle_proactive_dispatch(
         )
 
 
+async def _express_contact(
+    *, settings, router, continuation, resolve, window, snapshot, connector, current, wish, material, scoped,
+):
+    from ling.infra.coordination import SpeakLeaseStore, TurnControlStore
+    from ling.infra.security import new_id
+    from ling.kernel.initiative import run_initiative
+    from ling.kernel.turn import CancelRegistry, Initiative, TurnCoordinator
+
+    initiative = Initiative(wish, material=material, scoped=scoped)
+    if continuation is not None:
+        # The live conversation already holds the speaking lease. A nested
+        # turn would queue behind its caller and stale the original choice.
+        if not continuation.express or not await current():
+            return continuation.turn_id, "turn.stopped", None
+        reply = await continuation.express(initiative)
+        return continuation.turn_id, "turn.completed", reply
+
+    turn_id = new_id("turn")
+    coordinator = TurnCoordinator(
+        unified_actions=True, router=router, settings=settings, actor_id=settings.actor_id,
+        persona_id=snapshot.persona, cancels=CancelRegistry(), speak_lease=SpeakLeaseStore(),
+        turn_control=TurnControlStore(), secret_reader=_SECRET_CACHE.get, deliver_gate=current,
+        initiative=initiative, stage_reply_for_delivery=True, capability_resolver=resolve,
+    )
+    terminal, reply = await run_initiative(
+        coordinator, window=window, snapshot=snapshot, turn_id=turn_id, initiative=initiative,
+        channel_capabilities=connector.capabilities() if connector else None,
+    )
+    return turn_id, terminal, reply
+
+
 @handler("proactive.draft")
 async def handle_proactive_draft(
     payload: dict, *, continuation: ContactContinuation | None = None,
@@ -2906,12 +2943,7 @@ async def handle_proactive_draft(
     contact_connector: Callable[..., Awaitable[ChannelConnector | None]] | None = None,
     only_opportunity_id: str | None = None,
 ) -> None:
-    """给主动候选生成开场白。**只生成、不发送。**
-
-    主动联系的派发整段原本缺失。直接上线"发送"太冒险——用户没法判断
-    "她今天为什么突然找我"。所以先让草稿可观察：生成出来存进 draft_text，
-    让人看到"她会说什么"，确认之后再开真发送。
-    """
+    """私下决定联系后，让目标会话的对话轮次产生正文，按原机会等待投递。"""
     from ling.domains.proactive.bound_draft import draft_bound_pending
     from ling.infra.security import SecretBox
     from ling.settings.service import ConfigService
@@ -2987,6 +3019,10 @@ async def handle_proactive_draft(
             limit=int(payload.get("limit") or 5),
             voice_help_for=proactive_voice_help,
             interpret_draft=interpret_proactive_draft,
+            express=partial(
+                _express_contact, settings=settings, router=router,
+                continuation=continuation, resolve=continuation_target,
+            ),
         )
     if stats["drafted"] or stats["failed"]:
         logger.info(

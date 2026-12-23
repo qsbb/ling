@@ -439,6 +439,7 @@ class VoiceReplyService:
         actions: list[LightInteractionAction] | None = None,
         reply_target: ReplyTarget | None = None,
         before_send: Callable[[], Awaitable[bool]] | None = None,
+        proactive_id: str | None = None,
     ) -> bool:
         if message.output_modality != "voice" or message.speech_state != "ready":
             return False
@@ -483,6 +484,7 @@ class VoiceReplyService:
                 is_group=is_group,
                 actions=tuple(actions or ()),
                 reply_target=reply_target,
+                proactive_id=proactive_id,
             ),
             outcome=SynthesisOutcome(artifact=artifact, intent=intent),
             intent=intent,

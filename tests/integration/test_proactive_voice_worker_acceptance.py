@@ -11,7 +11,7 @@ from __future__ import annotations
 import asyncio
 import json
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 
 import pytest
@@ -61,6 +61,7 @@ class _Candidate:
     window_id: str
     canonical: str
     fallback_window_id: str | None
+    turn_id: str | None = None
 
 
 class _FixtureSilkCodec:
@@ -199,7 +200,7 @@ async def _snapshot(
             (
                 await session.scalars(
                     select(Message).where(
-                        Message.turn_id == f"proactive_{candidate.opportunity_id}",
+                        Message.turn_id == (candidate.turn_id or f"proactive_{candidate.opportunity_id}"),
                         Message.role == "actor",
                     )
                 )
@@ -235,12 +236,13 @@ async def _assert_no_web_fallback(candidate: _Candidate) -> None:
         assert messages == [], "OneBot 路由失效后把语音草稿投到了 Web 回退窗口"
 
 
-@pytest.mark.parametrize("channel", ["web", "onebot"])
+@pytest.mark.parametrize(("channel", "dialogue"), [("web", False), ("onebot", False), ("onebot", True)])
 async def test_worker_claimed_voice_reaches_tts_and_dispatches_once(
     logged_in: TestEnv,
     monkeypatch: pytest.MonkeyPatch,
     protocol_wire: ProtocolWire,
     channel: str,
+    dialogue: bool,
 ) -> None:
     env = logged_in
     model = _VoiceModelEndpoint("此路径不应调用草稿模型")
@@ -252,6 +254,36 @@ async def test_worker_claimed_voice_reaches_tts_and_dispatches_once(
         model=model,
         tts=tts,
     )
+    if dialogue:
+        from ling.domains.delivery_keys import digest, target_fingerprint
+        from ling.domains.proactive.binding import snapshot_metadata
+        from ling.infra.models import ProactiveDraftBinding, Turn
+        from tests.integration.test_connector_runtime_multi_acceptance import SELF_ID
+        from tests.integration.test_proactive_draft_binding import _snapshot as window_snapshot
+
+        candidate = replace(candidate, turn_id="turn_contact_voice")
+        async with session_scope() as session:
+            window = await session.get_one(Window, candidate.window_id)
+            window.origin_status, window.origin_scope, window.origin_instance_id = "known", "onebot", "alpha"
+            window.platform_account_ref = SELF_ID
+            window.connector_window_ref = window.title
+        snapshot = await window_snapshot(env, candidate.window_id)
+        async with session_scope() as session:
+            window = await session.get_one(Window, candidate.window_id)
+            row = await session.get_one(ProactiveOpportunity, candidate.opportunity_id)
+            row.target_window_id = window.id
+            row.state = "bound_candidate"
+            session.add(Turn(
+                id=candidate.turn_id, client_turn_id="contact_voice", window_id=window.id, state="completed",
+            ))
+            session.add(ProactiveDraftBinding(
+                opportunity_id=row.id, claim_token="voice-binding", state="ready", target_window_id=window.id,
+                snapshot={
+                    **snapshot_metadata(snapshot), "target_fingerprint": target_fingerprint(window),
+                    "account_digest": digest(window.platform_account_ref), "turn_id": candidate.turn_id,
+                    "turn_attempt": 1, "message_id": "msg_contact_voice", "turn_sources": [], "last_sequence": None,
+                },
+            ))
     protocol_wire.calls.clear()
     first = asyncio.create_task(worker.handle_proactive_dispatch({}))
     try:
@@ -305,6 +337,19 @@ async def test_worker_claimed_voice_reaches_tts_and_dispatches_once(
         assert segments[0]["type"] == "record"
         assert segments[0]["data"]["file"].startswith("base64://")
         assert candidate.canonical not in json.dumps(sends, ensure_ascii=False)
+        from ling.capabilities.onebot_ipc_effects import identify
+        from ling.infra.models import Operation
+
+        async with session_scope() as session:
+            op, = (await session.scalars(select(Operation).where(
+                Operation.kind == "delivery", Operation.payload["message_id"].as_string() == message.id,
+            ))).all()
+            source = identify(op.actor_id, op.subject_id, op.payload)
+            assert source and (source.kind, source.key, source.part) == ("proactive", candidate.opportunity_id, 0)
+            assert source.message_id == message.id
+            assert op.payload["reply_plan"] == "plan_" + message.turn_id
+            if dialogue:
+                assert message.id == "msg_contact_voice" and message.turn_id == candidate.turn_id
     else:
         assert sends == []
     await _assert_no_web_fallback(candidate)

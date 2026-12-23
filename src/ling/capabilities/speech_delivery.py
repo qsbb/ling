@@ -219,6 +219,9 @@ class SpeechDeliveryRequest:
     reply_target: ReplyTarget | None = None
     # Separate from the stable synthesis key, used only to reconcile the same group turn.
     group_turn_id: str | None = None
+    # A private initiative keeps its actual dialogue turn, including the part
+    # key. IPC authorizes it against the associated opportunity separately.
+    proactive_id: str | None = None
 
 
 class SpeechDelivery:
@@ -442,6 +445,8 @@ class SpeechDelivery:
             ordinal=0,
             payload_extra={
                 "message_id": request.message_id,
+                **({"source": "proactive", "opportunity_id": request.proactive_id}
+                   if request.proactive_id else {}),
                 **({"group_turn_id": request.group_turn_id} if request.is_group and request.group_turn_id else {}),
                 "speech": {
                     "digest": artifact.digest,
@@ -562,6 +567,7 @@ class SpeechDelivery:
             payload_extra=payload_extra,
             plan_id=plan_id,
             part_ordinal=ordinal,
+            **({"require_proactive": True} if payload_extra.get("source") == "proactive" else {}),
         )
 
 

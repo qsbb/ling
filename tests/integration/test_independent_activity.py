@@ -34,16 +34,23 @@ class _SharingModel:
     def __init__(self, action: str = "share") -> None:
         self.action = action
         self.prompts: list[str] = []
+        self.expressions: list[str] = []
 
     async def stream(self, *_args, messages, **_kwargs):
         from ling.models.router import StreamOutcome
         from ling.ports.model import ModelChunk
 
-        self.prompts.append(messages[-1].content)
-        result = {"action": self.action, "after_minutes": 15}
-        if self.action == "share":
-            result["text"] = ("青桐街让我想起了你。" if len(self.prompts) == 1 else "又想起了青桐街的梧桐。")
-        yield ModelChunk(delta=json.dumps(result, ensure_ascii=False)), StreamOutcome()
+        if any("此刻自己的意愿" in message.content for message in messages):
+            self.expressions.append("\n".join(message.content for message in messages))
+            text = "青桐街让我想起了你。" if len(self.prompts) == 1 else "又想起了青桐街的梧桐。"
+        else:
+            self.prompts.append(messages[-1].content)
+            result = {"action": self.action}
+            if self.action == "later":
+                result["after_minutes"] = 15
+            text = json.dumps(result, ensure_ascii=False)
+        yield ModelChunk(delta=text), StreamOutcome()
+        yield ModelChunk(done=True, finish_reason="stop"), StreamOutcome(text=text)
 
 
 class _Platform(FakeOneBot):
@@ -214,11 +221,17 @@ async def test_delivery_completion_keeps_actual_result_and_uses_default_bot_rout
     candidate, = await _candidates()
     initial_calls = len(transport.sent)
     if result == "late_confirmation":
+        from ling.infra.models import Operation
+
         transport.result = "timeout"
         await worker.handle_proactive_dispatch({})
+        assert transport.receipt_requested == 1
         async with session_scope() as session:
             row = await session.get(ProactiveOpportunity, candidate.id)
             assert row is not None and row.state == "uncertain" and row.sent_at is None
+            operation = await session.get_one(Operation, row.delivery_operation_id)
+            assert operation.payload.get("reconcile_next_at")
+            operation.payload = {**operation.payload, "reconcile_next_at": None}
         transport.confirmed = [{
             "message_id": 901282, "sender": {"user_id": int(CFG.self_id)},
             "message": transport.sent[-1]["body"]["message"], "time": int(datetime.now(UTC).timestamp()),
@@ -236,7 +249,7 @@ async def test_delivery_completion_keeps_actual_result_and_uses_default_bot_rout
         monkeypatch.setattr(worker, "_group_reply_connector", reconcile_connector)
         await worker.handle_delivery_reconcile({})
         await worker.handle_delivery_reconcile({})
-        assert transport.receipt_requested == 1
+        assert transport.receipt_requested == 2
     else:
         transport.sending, transport.resume = asyncio.Event(), asyncio.Event()
         async with asyncio.TaskGroup() as group:
@@ -321,6 +334,7 @@ async def test_same_activity_candidate_reaches_only_allowed_qq_delivery(
     monkeypatch.setattr(worker, "_MEMORY_ROUTER", model)
     await worker.handle_proactive_draft({})
     assert len(model.prompts) == 1
+    assert len(model.expressions) == 1 and "青桐街" in model.expressions[0]
     context = json.loads(model.prompts[0])
     assert context["地点"] == "青桐街" and context["模拟活动"] == "walking"
     assert context["最近的话题"] == FACT and "青桐街" in context["当时聊过"]
@@ -576,6 +590,7 @@ async def test_activity_can_remain_private_or_wait_for_conversation(logged_in, m
     row, = await _candidates()
     assert not row.draft_text and not row.sent_at and len(transport.sent) == before
     assert len(model.prompts) == (0 if action in {"no_model", "revoke"} else 1)
+    assert not model.expressions
     if action == "chat":
         assert row.state == "candidate" and row.not_before == row.expires_at
         prompt = await _completed_prompt(await _qq(logged_in, 687099, "聊聊青桐街吧。"))

@@ -68,10 +68,20 @@ def _slot(start, title, alias=None, cue="网购请教", minutes=25):
     return block
 
 
+def contact_material(messages):
+    """Read the actual recipient material in the shared dialogue prompt."""
+    for message in messages:
+        if message.role == "system" and "此刻自己的意愿" in message.content:
+            return json.loads(message.content.splitlines()[-1])
+    return None
+
+
 class Router:
     def __init__(self):
         self.plans = []
         self.drafts = []
+        self.expressions = []
+        self.wording = None
         self.actions = [{"action": "share", "text": ASK}]
         self.schedule = None
         self.stop = "stop"
@@ -92,9 +102,16 @@ class Router:
                     _slot(START + timedelta(hours=1), "看漫画"),
                     _slot(LATER, "想聊聊下周出行", friend, "未来打算"),
                 ]}
+        elif contact_material(messages) is not None:
+            self.expressions.append([message.content for message in messages])
+            assert self.wording and not any(message.role == "user" for message in messages)
+            result, self.wording = self.wording, None
         else:
             self.drafts.append([message.content for message in messages])
             result = self.actions.pop(0)
+            if isinstance(result, dict) and set(result) == {"action", "text"} and result["action"] == "share":
+                self.wording = result["text"]
+                result = {"action": "share"}
         text = result if isinstance(result, str) else json.dumps(result, ensure_ascii=False)
         yield ModelChunk(delta=text), StreamOutcome()
         yield ModelChunk(done=True, finish_reason=self.stop), StreamOutcome(text=text)
@@ -204,13 +221,15 @@ async def test_day_plan_chooses_by_need_then_reconsiders_in_only_that_private_wi
     await worker.handle_scheduled_contact({})
     assert await _sent() == [("b", ASK)]
     assert len(router.drafts) == 1
-    content = str(router.drafts[0])
+    assert len(router.expressions) == 1
+    content = str(router.expressions[0])
     assert "网购请教" in content and "乙最近说杯子" in content
     for word in ("甲私聊原文", "甲的特别印象", "个人行程不外传", first.reason):
         assert word not in content
     _clock(monkeypatch, LATER)
     router.actions.append({"action": "keep"})
     await worker.handle_scheduled_contact({})
+    assert len(router.expressions) == 1
     assert "去看候鸟" in str(router.drafts[1]) and "个人行程不外传" not in str(router.drafts[1])
     assert "乙最近说杯子" not in str(router.drafts[1])
     assert await _sent() == [("b", ASK)]
@@ -355,10 +374,12 @@ async def test_unknown_target_must_be_repaired_and_titles_alone_never_send(logge
         assert view.active_leaf.title == "私聊朋友问网购"
 
 
-@pytest.mark.parametrize("outcome", ["success", "failure", "timeout", "partial"])
+@pytest.mark.parametrize("outcome", ["success", "failure", "timeout", "partial", "split"])
 async def test_private_platform_receipt_does_not_trigger_retry(logged_in, monkeypatch, outcome):
     from dataclasses import replace
 
+    from ling.infra.models import Operation, ProactiveDraftBinding, Turn
+    from ling.kernel import bridge
     from tests.integration.test_independent_activity import _Platform
     from tests.integration.test_independent_onebot import _consent, _install
     from tests.integration.test_onebot_loop import CFG, QQ_USER, _bind
@@ -386,6 +407,17 @@ async def test_private_platform_receipt_does_not_trigger_retry(logged_in, monkey
     monkeypatch.setattr(worker, "_config_reader", lambda _session: _StubConfig(_usable_config()))
     router = Router()
     router.schedule = lambda _, people: {"segments": [_slot(START, "想跟朋友打听网购", next(iter(people)))]}
+    if outcome == "split":
+        second = "你上次带的那个好轻。"
+        body = ASK + "\n" + second
+        router.actions = [{"action": "share", "text": body}]
+        waits = []
+
+        async def observe_wait(delay):
+            waits.append((len(platform.sent), delay))
+
+        monkeypatch.setattr(bridge, "_sleep", observe_wait)
+        monkeypatch.setattr(bridge, "_part_interval_base", lambda: 0.1)
     monkeypatch.setattr(worker, "_MEMORY_ROUTER", router)
     await _seed_routine()
     _clock(monkeypatch, EVENING)
@@ -402,6 +434,25 @@ async def test_private_platform_receipt_does_not_trigger_retry(logged_in, monkey
     if outcome == "partial":
         assert not calls and not row.sent_at and not row.draft_text
         return
+    if outcome == "split":
+        assert len(router.expressions) == 1 and row.state == "sent"
+        assert [call["action"] for call in calls] == ["send_private_msg", "send_private_msg"]
+        assert ASK in str(calls[0]) and second not in str(calls[0])
+        assert second in str(calls[1]) and ASK not in str(calls[1])
+        assert any(count == 1 and delay > 0 for count, delay in waits)
+        async with session_scope() as db:
+            meta = (await db.get_one(ProactiveDraftBinding, row.id)).snapshot
+            turn = await db.get_one(Turn, meta["turn_id"])
+            history = (await db.scalars(select(Message).where(Message.window_id == window))).all()
+            message, = history
+            assert message.role == "actor" and message.text == body and message.id == meta["message_id"]
+            assert message.turn_id == turn.id and message.delivery_confirmed_at
+            operations = (await db.scalars(select(Operation).where(
+                Operation.payload["opportunity_id"].as_string() == row.id,
+            ).order_by(Operation.created_at))).all()
+            assert [op.payload["part_ordinal"] for op in operations] == [1, 2]
+            assert all(op.payload["reply_plan"] == "plan_" + turn.id for op in operations)
+        return
     assert len(calls) == 1 and calls[0]["action"] == "send_private_msg"
     assert str(calls[0]["body"]["user_id"]) == QQ_USER
     assert ASK in str(calls[0]) and row.delivery_operation_id
@@ -411,6 +462,13 @@ async def test_private_platform_receipt_does_not_trigger_retry(logged_in, monkey
     if outcome == "timeout":
         from ling.domains.goals import delivery_reconcile
 
+        # Normal dialogue already checked the missing receipt once. Simulate
+        # the next scheduled lookup becoming due without waiting in real time.
+        assert platform.receipt_requested == 1
+        async with session_scope() as db:
+            operation = await db.get_one(Operation, row.delivery_operation_id)
+            assert operation.payload.get("reconcile_next_at")
+            operation.payload = {**operation.payload, "reconcile_next_at": None}
         platform.confirmed = [{
             "message_id": 901282, "sender": {"user_id": int(CFG.self_id)},
             "message": calls[0]["body"]["message"], "time": int(datetime.now(UTC).timestamp()),
@@ -418,7 +476,7 @@ async def test_private_platform_receipt_does_not_trigger_retry(logged_in, monkey
         monkeypatch.setattr(delivery_reconcile, "RECONCILE_PAUSE_SECONDS", 0)
         await worker.handle_delivery_reconcile({})
         await worker.handle_delivery_reconcile({})
-        assert platform.receipt_requested == 1 and len(platform.sent) == 1
+        assert platform.receipt_requested == 2 and len(platform.sent) == 1
         assert (await _rows())[0].state == "sent" and await _sent() == [(window, ASK)]
 
 @pytest.mark.parametrize("withdraw", [False, True])
@@ -479,13 +537,18 @@ async def test_partial_plan_cannot_create_contact_even_with_complete_segments(lo
     assert router.plans and not router.drafts and not await _rows() and not await _sent()
 
 
-async def test_ambiguous_action_does_not_authorize_contact(logged_in, monkeypatch):
+@pytest.mark.parametrize("decision", [
+    '{"action":"keep","action":"share","text":"你觉得呢？"}',
+    '{"action":"keep","action":"share"}',
+])
+async def test_ambiguous_action_does_not_authorize_contact(logged_in, monkeypatch, decision):
     router = await _prepare(logged_in, monkeypatch)
     await _plan()
-    router.actions = ['{"action":"keep","action":"share","text":"你觉得呢？"}']
+    router.actions = [decision]
     _clock(monkeypatch, START)
     await worker.handle_scheduled_contact({})
-    assert router.drafts and (await _rows())[0].state == "rejected" and not await _sent()
+    assert router.drafts and not router.expressions
+    assert (await _rows())[0].state == "rejected" and not await _sent()
 
 
 async def test_forgotten_source_and_extra_delivery_target_are_not_usable(logged_in, monkeypatch):

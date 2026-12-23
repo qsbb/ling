@@ -6,9 +6,11 @@ import asyncio
 import json
 from copy import deepcopy
 from datetime import UTC, datetime, timedelta
+from functools import partial
 
 import pytest
 
+from ling import worker
 from ling.domains.proactive.binding import (
     begin_generation,
     claim_draft,
@@ -220,7 +222,8 @@ async def test_changed_platform_route_is_not_the_original_bound_target(logged_in
     assert await choose() is None
 
 
-async def test_generated_draft_stays_with_its_target_or_equivalent_fallback(logged_in, monkeypatch):
+@pytest.mark.parametrize("reminder", [True, False])
+async def test_only_unscoped_reminder_can_use_equivalent_fallback(logged_in, monkeypatch, reminder):
     import ling.worker as worker
     from ling.domains.proactive.dispatch import dispatch_pending
     from ling.infra.security import SecretBox
@@ -252,6 +255,9 @@ async def test_generated_draft_stays_with_its_target_or_equivalent_fallback(logg
         await save_window_overrides(session, window_id=second, expected_revision=0,
             set_values={'persona_id': two.json()['persona_id']}, clear_fields=[], user_id='tester')
     await _seed(logged_in, 'opp-target-test')
+    if reminder:
+        async with session_scope() as session:
+            (await session.get_one(ProactiveOpportunity, 'opp-target-test')).reason_code = "commitment_due"
 
     class Router:
         def __init__(self):
@@ -287,6 +293,8 @@ async def test_generated_draft_stays_with_its_target_or_equivalent_fallback(logg
         assert row.draft_text == 'synthetic bound greeting'
         assert binding.state == 'ready' and binding.target_window_id == first
         assert binding.snapshot['persona_id'] == one.json()['persona_id']
+        if not reminder:
+            assert row.target_window_id == first and binding.snapshot["turn_id"]
         target = await session.get(Window, first)
         target.archived = True
 
@@ -302,18 +310,19 @@ async def test_generated_draft_stays_with_its_target_or_equivalent_fallback(logg
     assert blocked['sent'] == 0
     async with session_scope() as session:
         row = await session.get(ProactiveOpportunity, 'opp-target-test')
-        assert row.state == 'bound_candidate' and row.last_gate_allowed is False
+        assert row.state == ('bound_candidate' if reminder else 'rejected')
+        assert row.last_gate_allowed is False
         await save_window_overrides(session, window_id=second, expected_revision=1,
             set_values={'persona_id': one.json()['persona_id']}, clear_fields=[], user_id='tester')
     delivered = await dispatch()
-    assert delivered['sent'] == 1
+    assert delivered['sent'] == int(reminder)
     async with session_scope() as session:
         from sqlalchemy import select
 
         from ling.infra.models import Message
 
         messages = (await session.scalars(select(Message).where(Message.text == 'synthetic bound greeting'))).all()
-        assert len(messages) == 1 and messages[0].window_id == second
+        assert [m.window_id for m in messages] == ([second] if reminder else [])
 
 
 async def test_concurrent_bound_drafting_invokes_model_once(logged_in):
@@ -355,7 +364,9 @@ async def test_concurrent_bound_drafting_invokes_model_once(logged_in):
                                    test_mode_default=True, persona_id=logged_in.settings.persona_id)
             return await draft_bound_pending(actor_id=logged_in.settings.actor_id, router=router,
                 config=config, connector_for_window=no_connector, voice_help_for=hint,
-                interpret_draft=lambda text: (text, 'text', False))
+                interpret_draft=lambda text: (text, 'text', False),
+                express=partial(worker._express_contact, settings=logged_in.settings, router=router,
+                                continuation=None, resolve=no_connector))
 
     first = asyncio.create_task(run())
     try:
@@ -439,8 +450,11 @@ async def test_old_draft_worker_cannot_overwrite_a_new_bound_draft(logged_in):
         await asyncio.wait_for(old_started.wait(), 10)
         async with session_scope() as session:
             config = ConfigService(session, SecretBox(logged_in.settings), test_mode_default=True)
+            router = Router('NEW_BOUND_DRAFT', False)
             outcome = await draft_bound_pending(
-                actor_id=logged_in.settings.actor_id, router=Router('NEW_BOUND_DRAFT', False),
+                actor_id=logged_in.settings.actor_id, router=router,
+                express=partial(worker._express_contact, settings=logged_in.settings, router=router,
+                                continuation=None, resolve=no_connector),
                 config=config, connector_for_window=no_connector, voice_help_for=hint,
                 interpret_draft=lambda text: (text, 'text', False),
             )
@@ -462,6 +476,56 @@ async def test_old_draft_worker_cannot_overwrite_a_new_bound_draft(logged_in):
         assert legacy_visible is None
     pending = (await logged_in.client.get('/v1/proactive')).json()['pending']
     assert any(item['opportunity_id'] == opportunity.id for item in pending)
+
+
+@pytest.mark.parametrize(("problem", "reason"), [
+    ("unbound", "无法确认原私聊所属的连接实例"),
+    ("offline", "QQ 账号已离线"),
+    ("mismatch", "当前登录账号与原私聊绑定的账号不匹配"),
+    ("disabled", "所选 QQ 实例未开启主动推送"),
+])
+async def test_pinned_channel_failure_does_not_start_a_turn_or_move_to_web(logged_in, monkeypatch, problem, reason):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from ling.contracts.v1 import CapabilityDescriptor
+    from ling.infra.models import ConnectorInstance
+
+    await create_window(logged_in)
+    await _seed(logged_in, "opp-offline")
+    async with session_scope() as db:
+        route = Window(
+            id="pinned", actor_id=logged_in.settings.actor_id, subject_id=logged_in.subject_id,
+            persona_id=logged_in.settings.persona_id, channel="onebot", visibility="subject_private",
+            connector_window_ref="qa:private:100200300", platform_account_ref="100200301",
+        )
+        if problem != "unbound":
+            db.add(ConnectorInstance(scope="onebot", instance_id="qa", display_name="synthetic"))
+            await db.flush()
+            route.origin_status, route.origin_scope, route.origin_instance_id = "known", "onebot", "qa"
+        db.add(route)
+        await db.flush()
+        (await db.get_one(ProactiveOpportunity, "opp-offline")).target_window_id = route.id
+
+    async def connector_for_window(_window):
+        return SimpleNamespace(
+            connector_id="onebot", single_ws=True,
+            configured_account_id="100200302" if problem == "mismatch" else "100200301",
+            capabilities=lambda: CapabilityDescriptor(
+                capability_id="onebot", version="1", enabled=problem != "offline",
+                supports_proactive=problem != "disabled",
+            ),
+            ws_transport=SimpleNamespace(status=lambda: {"reason": "account_offline"}),
+        )
+
+    monkeypatch.setattr(worker, "_connector_for_window", connector_for_window)
+    model = Mock()
+    await worker.handle_proactive_draft({}, model_router=model)
+    model.stream.assert_not_called()
+    async with session_scope() as db:
+        row = await db.get_one(ProactiveOpportunity, "opp-offline")
+        assert row.state == "candidate" and row.target_window_id == "pinned" and row.draft_text is None
+        assert row.last_gate_allowed is False and reason in row.last_gate_reasons[0]
 
 
 async def test_uncertain_draft_is_visible_and_not_generated_again(logged_in, monkeypatch):
@@ -717,7 +781,7 @@ async def test_bound_web_voice_rechecks_archive_after_tts(logged_in, monkeypatch
     assert messages[0].speech_state == 'cancelled' and messages[0].audio_asset_id is None
 
 
-@pytest.mark.parametrize("change", ["none", "revoke", "forget"])
+@pytest.mark.parametrize("change", ["none", "dialogue", "revoke", "forget"])
 async def test_source_bound_voice_requires_permission_through_synthesis(logged_in, monkeypatch, change):
     from ling import worker
     from ling.domains.consent.service import ConsentService
@@ -758,10 +822,25 @@ async def test_source_bound_voice_requires_permission_through_synthesis(logged_i
         row.target_window_id = candidate.window_id
         row.source_consent_revision = grant.revision
         row.source_target_fingerprint = target
+        meta = {**snapshot_metadata(snapshot), "target_fingerprint": target}
+        if change == "dialogue":
+            from ling.domains.delivery_keys import digest
+            from ling.infra.models import Turn
+
+            window = await session.get_one(Window, candidate.window_id)
+            session.add(Turn(
+                id="turn_voice", client_turn_id="voice", window_id=candidate.window_id,
+                attempt=2, state="completed",
+            ))
+            meta.update({
+                "turn_id": "turn_voice", "turn_attempt": 2, "message_id": "msg_voice",
+                "account_digest": digest(window.platform_account_ref), "last_sequence": 1,
+                "model_label": "voice-model", "turn_sources": [],
+            })
         session.add(ProactiveDraftBinding(
             opportunity_id=candidate.opportunity_id, claim_token="voice-test", state="ready",
             target_window_id=candidate.window_id,
-            snapshot={**snapshot_metadata(snapshot), "target_fingerprint": target},
+            snapshot=meta,
         ))
     task = asyncio.create_task(worker.handle_proactive_dispatch({}))
     try:
@@ -778,6 +857,14 @@ async def test_source_bound_voice_requires_permission_through_synthesis(logged_i
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
     opportunity, _claim, messages, jobs = await voice_snapshot(candidate)
+    if change == "dialogue":
+        assert not messages
+        async with session_scope() as session:
+            message = await session.get_one(Message, "msg_voice")
+            assert (message.turn_id, message.attempt, message.model_label) == ("turn_voice", 2, "voice-model")
+            assert message.speech_delivery_state == "delivered" and message.text == candidate.canonical
+        assert opportunity.state == "sent" and len(tts.calls) == 1
+        return
     assert len(tts.calls) == len(messages) == len(jobs) == 1
     if change == "none":
         assert opportunity.state == "sent" and messages[0].audio_asset_id

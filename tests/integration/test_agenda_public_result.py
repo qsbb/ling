@@ -46,7 +46,7 @@ from tests.integration.test_livestream import (
     stage_body,
 )
 from tests.integration.test_proactive_dispatch_policy import _publish_dialogue
-from tests.integration.test_scheduled_contact import _clock, _sent
+from tests.integration.test_scheduled_contact import _clock, _sent, contact_material
 
 pytestmark = pytest.mark.w0_web
 RECEIPT = "舞台和平台均已确认结束"
@@ -159,7 +159,7 @@ class _ResultRouter:
         self.choices = []
 
     async def stream(self, _config, *, messages, **_kwargs):
-        body = json.loads(messages[-1].content)
+        body = contact_material(messages) or json.loads(messages[-1].content)
         self.calls.append("\n".join(message.content for message in messages))
         if body.get("mode") == "public_contact_choose":
             self.choices.append(body)
@@ -184,8 +184,8 @@ class _ResultRouter:
             answer = {"decision": "draft", "ref": "c1", "based_on": [], "reason": "考虑分享", "topic": "s1"}
         else:
             assert body["topic_kind"] == "verified_public_result"
-            answer = {"decision": "draft", "text": OUT}
-        text = json.dumps(answer, ensure_ascii=False)
+            answer = OUT
+        text = answer if isinstance(answer, str) else json.dumps(answer, ensure_ascii=False)
         yield ModelChunk(delta=text), StreamOutcome()
         yield ModelChunk(done=True, finish_reason="stop"), StreamOutcome(text=text)
 
@@ -320,7 +320,7 @@ async def test_due_original_short_window_finishes_before_public_recipient_select
 
     class OrderingRouter:
         async def stream(self, _config, *, messages, **_kwargs):
-            context = json.loads(messages[-1].content)
+            context = contact_material(messages) or json.loads(messages[-1].content)
             if context.get("mode") == "public_contact_choose":
                 assert await _sent() == [("b", ORIGINAL_WORDING)]
                 decisions.append("public-choice")
@@ -332,8 +332,8 @@ async def test_due_original_short_window_finishes_before_public_recipient_select
             else:
                 assert context["topic_kind"] == "new_original_expression"
                 decisions.append("original-draft")
-                answer = {"decision": "draft", "text": ORIGINAL_WORDING}
-            text = json.dumps(answer, ensure_ascii=False)
+                answer = ORIGINAL_WORDING
+            text = answer if isinstance(answer, str) else json.dumps(answer, ensure_ascii=False)
             yield ModelChunk(delta=text), StreamOutcome()
             yield ModelChunk(done=True, finish_reason="stop"), StreamOutcome(text=text)
 

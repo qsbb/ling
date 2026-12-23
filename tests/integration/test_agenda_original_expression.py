@@ -40,6 +40,7 @@ from tests.integration.test_scheduled_contact import (
     _plan,
     _prepare,
     _sent,
+    contact_material,
 )
 
 pytestmark = pytest.mark.w0_web
@@ -149,9 +150,13 @@ class _OriginalRouter:
         self.original = original
         self.wording = wording
 
-    async def stream(self, _config, *, messages, profile, tools, allow_fallback, **_kwargs):
-        assert profile == "dialogue.fast" and tools == () and not allow_fallback
-        context = json.loads(messages[-1].content)
+    async def stream(self, _config, *, messages, profile, tools=(), allow_fallback=False, **_kwargs):
+        context = contact_material(messages)
+        if context is None:
+            assert profile == "dialogue.fast" and tools == () and not allow_fallback
+            context = json.loads(messages[-1].content)
+        else:
+            assert not tools and not any(m.role == "user" for m in messages)
         self.calls.append((context, "\n".join(message.content for message in messages)))
         if context.get("mode") == "contact":
             assert context["releasable_topic"]["text"] == self.original
@@ -162,8 +167,8 @@ class _OriginalRouter:
                 await self.before_words()
         else:
             assert context["topic_kind"] == "new_original_expression"
-            answer = {"decision": "draft", "text": self.wording}
-        text = json.dumps(answer, ensure_ascii=False)
+            answer = self.wording
+        text = answer if isinstance(answer, str) else json.dumps(answer, ensure_ascii=False)
         yield ModelChunk(delta=text), StreamOutcome()
         yield ModelChunk(done=True, finish_reason="stop"), StreamOutcome(text=text)
 
@@ -317,9 +322,20 @@ async def test_concurrent_real_dispatch_keeps_uncertain_operation_and_never_call
         configured_account_id = "2345"
 
         def capabilities(self):
-            caps = super().capabilities()
-            caps.media_supported = lambda _m: False
-            return caps
+            from ling.contracts.v1 import CapabilityDescriptor
+
+            return CapabilityDescriptor(
+                capability_id="onebot", version="1", enabled=True, supports_proactive=True,
+            )
+
+        async def query_receipt(self, request):
+            from ling.contracts.v1 import DeliveryReceipt, DeliveryState
+
+            assert request.operation_id == self.sent[0].operation_id
+            return DeliveryReceipt(
+                receipt_id="query", operation_id=request.operation_id, channel=self.connector_id,
+                state=DeliveryState.uncertain, observed_at=START,
+            )
 
     connector = UncertainConnector(state="uncertain")
 

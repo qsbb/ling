@@ -21,7 +21,14 @@ from ling.kernel import scheduled_contact
 from ling.models.router import StreamOutcome
 from ling.ports.model import ModelChunk
 from tests.integration.test_life_schedule_worker import ACTOR, TOMORROW
-from tests.integration.test_scheduled_contact import EVENING, START, _clock, _prepare, _sent
+from tests.integration.test_scheduled_contact import (
+    EVENING,
+    START,
+    _clock,
+    _prepare,
+    _sent,
+    contact_material,
+)
 
 pytestmark = pytest.mark.w0_web
 OFFER = "我有两件漆器的旧工具，欢迎在今晚的空档来问我"
@@ -34,18 +41,22 @@ class ContactRouter:
         self.requests = []
         self.on_decision = on_decision
 
-    async def stream(self, _config, *, messages, profile, tools, allow_fallback, **_kwargs):
-        assert profile == "dialogue.fast" and tools == () and not allow_fallback
-        context = json.loads(messages[-1].content)
-        self.requests.append(context)
+    async def stream(self, _config, *, messages, profile, tools=(), allow_fallback=False, **_kwargs):
+        context = contact_material(messages)
+        if context is None:
+            assert profile == "dialogue.fast" and tools == () and not allow_fallback
+            context = json.loads(messages[-1].content)
+        else:
+            assert not tools and not any(m.role == "user" for m in messages)
+        self.requests.append(context if context.get("mode") == "contact" else [m.content for m in messages])
         if context.get("mode") == "contact":
             assert context["releasable_topic"]["text"] == OFFER
             result = {"decision": "draft", "ref": "c1", "based_on": ["f1"], "reason": "测试", "topic": "s1"}
             if self.on_decision is not None:
                 await self.on_decision()
         else:
-            result = {"decision": "draft", "text": "想问问你用漆针时会注意什么。"}
-        text = json.dumps(result, ensure_ascii=False)
+            result = "想问问你用漆针时会注意什么。"
+        text = result if isinstance(result, str) else json.dumps(result, ensure_ascii=False)
         yield ModelChunk(delta=text), StreamOutcome()
         yield ModelChunk(done=True, finish_reason="stop"), StreamOutcome(text=text)
 
