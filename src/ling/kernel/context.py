@@ -1109,7 +1109,7 @@ class ContextCompiler:
         compiled_meta["light_turn"] = light_turn
         if reply_reference is not None:
             history_scope = "nearby"
-        elif opens_new_topic(user_text):
+        elif not initiative and opens_new_topic(user_text):
             history_scope = "greeting" if low_information else "opening"
         elif earlier_conversation and not records_on_request:
             history_scope = "earlier"
@@ -1677,7 +1677,8 @@ class ContextCompiler:
         # 聚合走 kernel/self_view，避免每个调用点自己发明过滤规则。
         # Ordinary streaming/retained turns have no disclosure delivery guard.
         # Do not derive reconciliation warnings from private calendar material.
-        if is_group or not self._direct_inbound_debug:
+        activity_cue = ""
+        if initiative or is_group or not self._direct_inbound_debug:
             try:
                 from ling.kernel.self_view import SelfViewBuilder
 
@@ -1692,6 +1693,10 @@ class ContextCompiler:
                     life_policy=self._model_config.life if self._model_config else None,
                 ).build()
                 self_view = self_view.for_ordinary_turn()
+                if initiative and not is_group:
+                    activity_cue = next((
+                        item.text[:180] for item in self_view.fragments if item.source == "simulated_activity"
+                    ), "")
                 rendered = self_view.render(budget_chars=DEFAULT_BUDGETS["self_state"])
                 if rendered:
                     contributions.append(
@@ -2439,7 +2444,17 @@ class ContextCompiler:
             compiled_meta["history_cap_hit"] = True
 
         allowed = visibility_set(snapshot)
-        query = user_text or initiative_material or initiative
+        query = user_text
+        if initiative and not query:
+            # Use the already audience-filtered conversation. Never reopen old
+            # history just to get a search term, or turn the cue into a new input.
+            recent = next((
+                message.text[:180] for message in reversed(usable)
+                if message.role == "user" and not message.retracted_at and not message.recalled_at
+                and not should_skip_automatic_recall(message.text)
+                and not blocks_topic(message.text, topic_boundaries)
+            ), "")
+            query = "\n".join(cue for cue in (initiative_material, activity_cue, recent) if cue) or initiative
         max_injected_memories = self._memory_policy.max_injected_memories
         recall_dates: dict[str, datetime] = {}
         if not snapshot.allows_long_term_memory():

@@ -117,7 +117,9 @@ async def record_native_contact_feedback(
         ProactiveOpportunity.state == "sent",
         ProactiveOpportunity.sent_at <= inbound.created_at,
         select(Operation.id).join(DeliveryReceiptRow, DeliveryReceiptRow.operation_id == Operation.id).where(
-            Operation.id == ProactiveOpportunity.delivery_operation_id,
+            (Operation.id == ProactiveOpportunity.delivery_operation_id) | (
+                Operation.payload["contact_turn"].as_string().is_not(None) & (Operation.state == "succeeded")
+            ),
             Operation.kind == "delivery", Operation.actor_id == window.actor_id, Operation.subject_id == subject_id,
             Operation.payload["source"].as_string() == "proactive",
             Operation.payload["opportunity_id"].as_string() == ProactiveOpportunity.id,

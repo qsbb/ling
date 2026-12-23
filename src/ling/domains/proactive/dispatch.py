@@ -85,6 +85,7 @@ from ling.infra.delivery_ledger import (
 from ling.infra.models import (
     DeliveryReceiptRow,
     IdempotencyKey,
+    Message,
     Operation,
     ProactiveDraftBinding,
     ProactiveOpportunity,
@@ -316,7 +317,7 @@ async def _settle_daily_quota(
         else "released"
     )
     row = await session.get(ProactiveQuotaReservation, opportunity_id, populate_existing=True)
-    if row is not None and row.state != "released":
+    if row is not None and row.state not in {"released", "sent"}:
         row.state = state
         row.updated_at = utcnow()
 
@@ -364,7 +365,7 @@ async def _recover_abandoned_claims(
             )
         )
     ).all()
-    recovered = 0
+    recovered = confirmed = 0
     for opportunity, claim in claimed:
         if not _claim_is_stale(claim.created_at, now):
             continue
@@ -378,10 +379,32 @@ async def _recover_abandoned_claims(
         if quota is not None and quota.state == "reserved":
             quota.state = "uncertain"
             quota.updated_at = now
+        # A worker can die between the final part commit and settling the
+        # opportunity. Inspect its original ledger only, never retry delivery.
+        if opportunity.delivery_operation_id:
+            op = await session.get(Operation, opportunity.delivery_operation_id)
+            if op and op.kind == "delivery" and op.state == "succeeded" and op.payload.get("contact_turn"):
+                proof = await session.scalar(select(DeliveryReceiptRow).where(
+                    DeliveryReceiptRow.operation_id == op.id,
+                    DeliveryReceiptRow.state.in_(("sent", "delivered")),
+                    DeliveryReceiptRow.channel == op.payload.get("channel"),
+                ))
+                if proof:
+                    await session.flush()
+                    await settle_reconciled_opportunity(session, op, proof)
+                    if opportunity.state != "uncertain":
+                        confirmed += 1
+                        continue
+        if opportunity.reason_code == "action_test":
+            record = await session.get(Operation, opportunity.id, with_for_update=True)
+            if (record and record.kind == "action_test" and record.actor_id == actor_id
+                    and record.state == "running"):
+                record.state = "unknown"
+                record.detail = "投递中断，未确认平台是否收到，请核对原操作，勿重复发送"
         recovered += 1
-    if recovered:
+    if recovered or confirmed:
         await session.commit()
-        logger.warning("主动投递回收 %d 条超时认领，均记为 uncertain", recovered)
+        logger.warning("回收主动投递超时认领，待核对 %d 条，已核对 %d 条", recovered, confirmed)
     return recovered
 
 
@@ -639,6 +662,11 @@ async def _bound_delivery_target_allowed_in_session(
             not original or window.id != opportunity.target_window_id
         ):
             return False
+        if binding.snapshot.get("turn_id"):
+            if not original or binding.snapshot.get("account_digest") != digest(window.platform_account_ref):
+                return False
+            if not await _turn_current(session, opportunity, window, binding.snapshot):
+                return False
         if original and target_fingerprint(window) != binding.snapshot["target_fingerprint"]:
             return False
         current = snapshot_metadata(await runtime_window_snapshot_in_session(session, config, window.id))
@@ -657,6 +685,26 @@ async def _bound_delivery_target_allowed_in_session(
     except Exception:  # noqa: BLE001 - an unverified target must not be used
         logger.info("无法再次核实主动草稿的目标，暂不投递")
         return False
+
+
+async def _turn_current(
+    db: AsyncSession, row: ProactiveOpportunity, window: Window, snapshot: dict,
+) -> bool:
+    from ling.kernel.pending_reply import projections_current, uses_projection
+
+    # Existing messages and the current actor's own reserved output are not
+    # interruptions. A fresh user message without a turn id still interrupts.
+    newer = await db.scalar(select(Message.id).where(
+        Message.window_id == window.id,
+        Message.sequence > (snapshot.get("last_sequence") or 0),
+        ~and_(Message.role == "actor", (
+            Message.id == snapshot.get("message_id")
+        ) | Message.turn_id.is_not_distinct_from(f"proactive_{row.id}")),
+    ).limit(1))
+    sources = snapshot.get("turn_sources", [])
+    return not newer and (not uses_projection(sources) or await projections_current(
+        db, sources=sources, subject_id=row.subject_id, window_id=window.id,
+    ))
 
 
 async def _reconsider_contact(session: AsyncSession, row: ProactiveOpportunity) -> None:
@@ -834,6 +882,7 @@ async def dispatch_pending(
     from ling.ports.channel import OutboundMessage
 
     moment = now or utcnow()
+    await _repair_transcripts(session, actor_id)
     recovered_uncertain = await _recover_abandoned_claims(
         session, actor_id=actor_id, now=moment
     )
@@ -1091,7 +1140,11 @@ async def dispatch_pending(
                     ))
                 ):
                     row.last_gate_allowed = False
-                    row.last_gate_reasons = ["原会话渠道暂不支持主动投递"]
+                    from ling.capabilities.channel_status import delivery_blocker
+
+                    reason = (delivery_blocker(selected, proactive=True, is_group=group_link)
+                              if selected is not None else "原会话绑定的连接未就绪，请检查连接状态")
+                    row.last_gate_reasons = [reason or "原会话的账号、连接实例或消息类型与当前目标不匹配"]
                     continue
         elif binding is not None:
             bound = await _bound_delivery_target(
@@ -1325,6 +1378,12 @@ async def dispatch_pending(
 
         if not await reserve(row):
             continue
+        if binding is not None and selected_window is not None and (binding.snapshot or {}).get("turn_id"):
+            try:
+                await continuity_gate(row, selected_window)
+            except _ShareBlocked as block:
+                await settle_blocked(row, block)
+                continue
         if binding is not None and selected_window is not None and not await bound_delivery_target_allowed(
             session, opportunity_id=row.id, window_id=selected_window.id, config_reader=config_reader,
             channel=str(selected_window.channel), expected_target=selected_target_fingerprint or "",
@@ -1365,6 +1424,29 @@ async def dispatch_pending(
                 reason=f"发送前校验未通过：{ext_guard.reason}",
             )
             continue
+        if binding is not None and selected_window is not None and (binding.snapshot or {}).get("turn_id"):
+            try:
+                state, note, op_id, platform_state = await _deliver_conversation(
+                    session, row=row, window=selected_window, binding=binding, connector=selected,
+                    config_reader=config_reader, continuity_gate=continuity_gate,
+                )
+            except _ShareBlocked as block:
+                settle_proactive_ledger_attempt(
+                    delivery_ledger, opportunity_id=row.id, state="failed", reason=str(block),
+                )
+                await settle_blocked(row, block)
+                continue
+            await settle(row, state=state, reason=note, operation_id=op_id, delivery_state=platform_state)
+            settle_proactive_ledger_attempt(
+                delivery_ledger, opportunity_id=row.id, state=state, reason=note or "",
+            )
+            sent += state == "sent"
+            failed += state != "sent"
+            uncertain += state == "uncertain"
+            continue
+
+        # Pre-existing drafts and approved artifacts (e.g. literal public links)
+        # have no conversation turn. Keep their original single-operation identity.
         delivery = DeliveryService(session)
 
         async def before_send(
@@ -1523,6 +1605,118 @@ async def dispatch_pending(
     }
 
 
+async def _deliver_conversation(
+    session: AsyncSession, *, row: ProactiveOpportunity, window: Window,
+    binding: ProactiveDraftBinding, connector: ChannelConnector, config_reader: object,
+    continuity_gate: Callable[[ProactiveOpportunity, Window | None], Awaitable[None]],
+) -> tuple[str, str | None, str | None, str | None]:
+    from typing import cast
+
+    from ling.capabilities.channel_status import delivery_blocker
+    from ling.kernel.bridge import deliver_text
+    from ling.ops.diagnostics import reason_text
+    from ling.ports.delivery import DeliveryOutcome
+    from ling.settings.service import ConfigService
+    from ling.settings.window_policy import runtime_window_snapshot
+
+    meta = dict(binding.snapshot or {})
+    oid, wid = row.id, window.id
+    body = str(row.draft_text)
+    target = target_fingerprint(window)
+    blocked = ""
+    total = confirmed = 0
+
+    async def check() -> bool:
+        nonlocal blocked
+        # Re-read the bound route, account, release permissions and source
+        # material after pacing, including immediately before connector.send.
+        blocked = delivery_blocker(connector, proactive=True) or ""
+        if not blocked and window.platform_account_ref and (
+            getattr(connector, "configured_account_id", None) != window.platform_account_ref
+        ):
+            blocked = "当前登录账号与原会话不匹配"
+        if not blocked and not await bound_delivery_target_allowed(
+            session, opportunity_id=oid, window_id=wid, config_reader=config_reader,
+            channel=window.channel, expected_target=target,
+        ):
+            blocked = "会话、账号、授权或发言依据已变化，已停止发送"
+        if not blocked:
+            try:
+                await continuity_gate(row, window)
+            except _ShareBlocked as exc:
+                blocked = str(exc)
+        return not blocked
+
+    async def allowed(_prefix: str) -> bool:
+        if not confirmed:
+            # Still before the first part claim. A withdrawn grant rejects
+            # the opportunity, while a temporary pause can be reconsidered.
+            await continuity_gate(row, window)
+        return await check()
+
+    async def progress(
+        outcome: DeliveryOutcome[DeliveryReceiptRow], ordinal: int, count: int, prefix: str,
+    ) -> None:
+        nonlocal total, confirmed
+        total = count
+        row.delivery_operation_id = outcome.operation_id
+        if outcome.delivered:
+            confirmed = ordinal
+            row.sent_at = row.sent_at or utcnow()
+            await _settle_daily_quota(session, opportunity_id=oid, delivery_state="sent")
+        binding.snapshot = {**meta, "parts_total": total, "parts_confirmed": confirmed}
+        if outcome.delivered:
+            # The platform receipt must survive a local transcript failure.
+            try:
+                async with session.begin_nested():
+                    await _append_conversation_message(session, window_id=wid, text=prefix, opportunity_id=oid)
+            except Exception as exc:
+                binding.snapshot = {**binding.snapshot, "projection_pending": True}
+                logger.warning("主动联系待补录 opportunity=%s type=%s", oid, type(exc).__name__)
+
+    snapshot = await runtime_window_snapshot(cast(ConfigService, config_reader), wid)
+    try:
+        result = await deliver_text(
+            session, connector=connector, actor_id=row.actor_id, subject_id=row.subject_id,
+            window_ref=window.platform_reference, text=body, turn_id=meta["turn_id"],
+            typing_speed=snapshot.persona.typing_chars_per_second, instance_key=window.trusted_instance_key,
+            before_send=check, delivery_allowed=allowed, on_part=progress,
+            proactive={
+                "source": "proactive", "opportunity_id": oid, "target_window_id": wid,
+                "target_instance_id": window.trusted_instance_key[1] if window.trusted_instance_key else None,
+                "contact_turn": meta["turn_id"], "contact_attempt": meta["turn_attempt"],
+                "contact_body": digest(body), "account_digest": meta["account_digest"],
+            },
+        )
+    except _ShareBlocked:
+        raise
+    except (Exception, asyncio.CancelledError) as exc:
+        # Do not roll back earlier, committed parts, or release the opportunity
+        # for another send after an indeterminate transport/transaction failure.
+        await session.rollback()
+        await session.refresh(row)
+        await session.refresh(binding)
+        if isinstance(exc, asyncio.CancelledError):
+            raise
+        logger.warning("对话投递中断 opportunity=%s type=%s", oid, type(exc).__name__)
+        committed = binding.snapshot or {}
+        count = committed.get("parts_confirmed", 0)
+        return ("uncertain", f"已确认 {count} 段，后续投递结果待核对，请勿重发",
+                row.delivery_operation_id, "uncertain")
+
+    if result.delivered:
+        return "sent", None, result.last_operation_id, result.receipt_state or "delivered"
+    if result.uncertain:
+        note = f"已确认 {result.parts_sent}/{result.parts_total} 段，第 {result.parts_sent + 1} 段回执待核对，请勿重发"
+        return "uncertain", note, result.last_operation_id, "uncertain"
+    reason = blocked or reason_text(result.reason_code, platform=True) or "平台未接受该段，未提供具体原因"
+    note = f"已确认 {result.parts_sent}/{result.parts_total} 段，第 {result.parts_sent + 1} 段未发送成功。{reason}"
+    if blocked and not result.parts_sent:
+        row.last_gate_allowed = False
+        row.last_gate_reasons = [note]
+    return "failed", note, result.last_operation_id, "partial" if result.parts_sent else "failed"
+
+
 def _records_message(row: ProactiveOpportunity) -> bool:
     return (
         row.related_memory_id is not None or row.kind == "public_link"
@@ -1567,7 +1761,40 @@ async def settle_reconciled_opportunity(
     if row is None:
         return
     state = "sent" if receipt.state in {"sent", "delivered"} else "failed"
-    if state == "sent":
+    summary = None
+    if data.get("contact_turn"):
+        from ling.domains.proactive.receipts import confirmed_parts, projection_target
+
+        if receipt.operation_id != operation.id or receipt.channel != data.get("channel"):
+            return
+        binding = await session.get(ProactiveDraftBinding, row.id, populate_existing=True)
+        if not binding or binding.state != "ready":
+            return
+        checked = await confirmed_parts(session, row, binding, operation)
+        if not checked:
+            return
+        prefix, total = checked
+        if state == "sent" and len(prefix) != data.get("part_ordinal"):
+            return
+        binding.snapshot = {**(binding.snapshot or {}), "parts_confirmed": len(prefix)}
+        if prefix:
+            row.sent_at = row.sent_at or utcnow()
+            await _settle_daily_quota(session, opportunity_id=row.id, delivery_state="sent")
+            window = await projection_target(session, row, binding, operation)
+            if window is not None:
+                try:
+                    async with session.begin_nested():
+                        await _append_conversation_message(
+                            session, window_id=window.id, text="\n".join(prefix), opportunity_id=row.id,
+                        )
+                except Exception as exc:
+                    binding.snapshot = {**binding.snapshot, "projection_pending": True}
+                    logger.warning("迟到回执待补记 type=%s", type(exc).__name__)
+        complete = len(prefix) == total
+        state = "sent" if complete else "failed"
+        summary = f"平台已确认 {len(prefix)}/{total} 段" + ("" if complete else "，其余未确认，已停止发送")
+        row.rejected_reason = None if complete else summary
+    elif state == "sent":
         row.rejected_reason = None
         if _records_message(row) and row.draft_text and row.target_window_id == data.get("target_window_id"):
             window = await session.get(
@@ -1582,15 +1809,46 @@ async def settle_reconciled_opportunity(
                     session, window_id=window.id, text=row.draft_text, opportunity_id=row.id,
                 )
     await ProactivityService(session, actor_id=row.actor_id).mark(
-        row.id, state=state, reason=receipt.detail if state == "failed" else None, delivery_state=receipt.state,
+        row.id, state=state, reason=(summary or "平台最终确认投递失败") if state == "failed" else None,
+        delivery_state="partial" if state == "failed" and row.sent_at else receipt.state,
     )
     if row.reason_code == "action_test":
-        record = await session.get(Operation,row.id,with_for_update=True)
+        record = await session.get(Operation, row.id, with_for_update=True)
         if record and record.kind == "action_test" and record.actor_id == row.actor_id:
             record.state = "ok" if state == "sent" else "failed"
-            record.detail = "平台最终确认投递失败" if state == "failed" else None
+            record.detail = summary or ("平台最终确认投递失败" if state == "failed" else "平台已确认接收")
     await _settle_daily_quota(session, opportunity_id=row.id, delivery_state=state)
     await _set_claim_result(session, opportunity_id=row.id, state=state)
+
+
+async def _repair_transcripts(session: AsyncSession, actor_id: str) -> None:
+    """Project local receipts only. No model, connector or delivery call on recovery."""
+    from ling.domains.proactive.receipts import confirmed_parts, projection_target
+
+    pending = (await session.execute(
+        select(ProactiveOpportunity, ProactiveDraftBinding, Operation)
+        .join(ProactiveDraftBinding, ProactiveDraftBinding.opportunity_id == ProactiveOpportunity.id)
+        .join(Operation, Operation.id == ProactiveOpportunity.delivery_operation_id)
+        .where(ProactiveOpportunity.actor_id == actor_id,
+               ProactiveDraftBinding.snapshot["projection_pending"].as_boolean().is_(True))
+        .order_by(ProactiveDraftBinding.updated_at).limit(MAX_PER_ROUND)
+        .with_for_update(skip_locked=True)
+    )).all()
+    for row, binding, op in pending:
+        try:
+            async with session.begin_nested():
+                parts = await confirmed_parts(session, row, binding, op)
+                window = await projection_target(session, row, binding, op)
+                if not window or not parts or not parts[0]:
+                    continue
+                await _append_conversation_message(
+                    session, window_id=window.id, text="\n".join(parts[0]), opportunity_id=row.id,
+                )
+                binding.snapshot = {**binding.snapshot, "projection_pending": False}
+        except Exception as exc:
+            logger.warning("暂时无法补录主动联系 type=%s", type(exc).__name__)
+    if pending:
+        await session.commit()
 
 
 async def _append_conversation_message(
@@ -1606,7 +1864,8 @@ async def _append_conversation_message(
 
     conversation = ConversationService(session)
     binding = await session.get(ProactiveDraftBinding, opportunity_id)
-    references = []
+    references: list[str] = []
+    window = None
     if binding and binding.target_window_id == window_id:
         context = (binding.snapshot or {}).get("activity_context") or {}
         if context.get("segment") or "turn_sources" in (binding.snapshot or {}):
@@ -1616,16 +1875,30 @@ async def _append_conversation_message(
             window = await session.get(Window, window_id, populate_existing=True, with_for_update=True)
             if not window or target_fingerprint(window) != (binding.snapshot or {}).get("target_fingerprint"):
                 return
-        references.extend((binding.snapshot or {}).get("turn_sources", []))
-        setting = context.get("relationship_setting")
-        if isinstance(setting, str) and setting.startswith("relationship_setting:"):
-            references.append(setting)
-        reference = context.get("experience")
-        if isinstance(reference, str) and reference.startswith("gist:"):
-            references.append(reference)
+        from ling.domains.proactive.binding import dialogue_sources
+
+        references = dialogue_sources(binding.snapshot or {})
+    meta = (binding.snapshot or {}) if binding and binding.target_window_id == window_id else {}
+    reserved = meta.get("message_id")
+    if reserved and meta.get("turn_id"):
+        if not window or meta.get("account_digest") != digest(window.platform_account_ref):
+            return
+        prior = await session.get(Message, reserved, with_for_update=True, populate_existing=True)
+        if prior is not None:
+            if (prior.window_id == window_id and prior.turn_id == meta["turn_id"]
+                    and prior.attempt == meta["turn_attempt"] and prior.role == "actor"
+                    and not (prior.retracted_at or prior.recalled_at or prior.memory_hidden_at)
+                    and text.startswith(prior.text + "\n")):
+                prior.text = text
+            return
     message = await conversation.add_message(
         window_id, role="actor", text=text, origin=Origin.simulated, context_sources=references,
+        turn_id=meta.get("turn_id"), attempt=meta.get("turn_attempt", 1),
+        model_label=meta.get("model_label"), _reserved_id=reserved,
     )
+    saved = await session.get(Message, message.message_id)
+    if saved is not None:
+        saved.delivery_confirmed_at = utcnow()
     logger.info(
         "主动消息已落库 window=%s message=%s opportunity=%s",
         window_id,

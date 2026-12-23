@@ -152,7 +152,8 @@ async def _deferred(
 
 
 async def _proactive(
-    db: AsyncSession, settings: Settings, origin: Source, window: Window, msg: OutboundMessage
+    db: AsyncSession, settings: Settings, origin: Source, window: Window, msg: OutboundMessage,
+    max_chars: int,
 ) -> None:
     from ling.domains.proactive.binding import target_fingerprint
     from ling.domains.proactive.dispatch import (
@@ -170,6 +171,19 @@ async def _proactive(
         raise Rejected
     _expires(row.expires_at)
     now = utcnow()
+    binding = await db.get(ProactiveDraftBinding, row.id)
+    meta = binding.snapshot or {} if binding else {}
+    if row.output_modality == "text" and meta.get("turn_id"):
+        from ling.capabilities.chunking import plan_parts
+
+        parts = plan_parts(row.draft_text or "", is_group=False, max_part_chars=max_chars or None)
+        require(
+            origin.part == meta.get("parts_confirmed", 0) + 1
+            and 1 <= origin.part <= len(parts) and msg.text == parts[origin.part - 1]
+            and not msg.attachments and meta.get("parts_total", len(parts)) == len(parts)
+        )
+    else:
+        require(origin.part == 0 and (row.output_modality == "voice" or row.draft_text == msg.text))
     require(
         row.actor_id == origin.actor
         and row.subject_id == origin.subject
@@ -178,7 +192,7 @@ async def _proactive(
         and (not row.target_window_id or row.target_window_id == window.id)
         and (
             (row.output_modality == "voice" and origin.message_id and msg.attachments)
-            or (row.output_modality == "text" and msg.text and row.draft_text == msg.text)
+            or (row.output_modality == "text" and msg.text and not msg.attachments)
         )
     )
     require(
@@ -195,7 +209,7 @@ async def _proactive(
         quota
         and quota.actor_id == origin.actor
         and quota.subject_id == origin.subject
-        and quota.state == "reserved"
+        and (quota.state == "reserved" or (quota.state == "sent" and origin.part > 1))
     )
     config = ConfigService(
         db,
@@ -345,8 +359,8 @@ async def _validate_send(
         require(not msg.is_group and not msg.attachments and origin.part == 1)
         await _deferred(db, settings, origin, window, msg)
     elif origin.kind == "proactive":
-        require(not msg.is_group and origin.part == 0)
-        await _proactive(db, settings, origin, window, msg)
+        require(not msg.is_group)
+        await _proactive(db, settings, origin, window, msg, caps.max_text_length)
     elif origin.kind == "commitment":
         row = await db.get(CommitmentRow, origin.key)
         if not row or row.state != "active" or row.actor_id != origin.actor:
@@ -438,7 +452,13 @@ async def _validate_send(
             and not saved.memory_hidden_at
         )
         if origin.kind == "proactive":
-            require(saved.turn_id == "proactive_" + origin.key)
+            binding = await db.get(ProactiveDraftBinding, origin.key)
+            meta = binding.snapshot or {} if binding else {}
+            if meta.get("turn_id"):
+                require(saved.turn_id == meta["turn_id"] and saved.id == meta.get("message_id")
+                        and saved.attempt == meta.get("turn_attempt"))
+            else:
+                require(saved.turn_id == "proactive_" + origin.key)
         # The worker has already acquired a lease and still holds the blob lock
         # while awaiting IPC. Re-check the persisted grant without taking its lock.
         media = VoiceReplyService(db, settings=settings).media
