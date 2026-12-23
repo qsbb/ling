@@ -1,5 +1,6 @@
 from collections.abc import AsyncIterator, Callable
 
+from ling.kernel.autonomy import CHOICE_PROMPT, PRIVATE_PROFILE
 from ling.models.registry import ProviderRegistry
 from ling.models.router import ModelRouter
 from ling.ports.model import ModelChunk, ModelRequest, ProviderKind
@@ -25,6 +26,28 @@ class ScriptedProvider:
         self.requests.append(request)
         async for chunk in self.script(request):
             yield chunk
+
+
+class ReplyProvider(ScriptedProvider):
+    """Accept a private turn, leaving the supplied script for response generation only."""
+
+    def __init__(self, script: Callable[[ModelRequest], AsyncIterator[ModelChunk]]) -> None:
+        self.choices: list[ModelRequest] = []
+        self.generations: list[ModelRequest] = []
+
+        async def route(request: ModelRequest) -> AsyncIterator[ModelChunk]:
+            if request.profile == PRIVATE_PROFILE and any(
+                m.role == "system" and CHOICE_PROMPT.strip() in m.content for m in request.messages
+            ):
+                self.choices.append(request)
+                yield ModelChunk(delta='{"respond":true}')
+                yield ModelChunk(done=True, finish_reason="stop")
+                return
+            self.generations.append(request)
+            async for chunk in script(request):
+                yield chunk
+
+        super().__init__(route)
 
 
 class ScriptedRegistry(ProviderRegistry):

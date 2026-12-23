@@ -46,7 +46,7 @@ async def test_no_transaction_across_slow_model_or_duplicate(logged_in):
         await proceed.wait()
         await capture("model-return")
 
-    path, provider = await _dialogue(env, pause)
+    path, generations = await _dialogue(env, pause)
     sibling = await new_window(env)
     async with observe_wait(env) as capture:
         sending = asyncio.create_task(env.client.post(path, json=INPUT))
@@ -75,7 +75,7 @@ async def test_no_transaction_across_slow_model_or_duplicate(logged_in):
         frames = await read_sse(result)
         assert frames[-1][0] == "turn.completed" and frames[-1][1]["turn_id"] == tid
         turn, _, replies, events = await _facts(tid)
-        assert len(provider.requests) == turn.attempt == len(replies) == len(events) == 1
+        assert len(generations) == turn.attempt == len(replies) == len(events) == 1
 
 
 @pytest.mark.parametrize("command", [False, True])
@@ -225,7 +225,7 @@ async def test_withdrawal_after_plugin_write_keeps_effect_and_discards_late_resu
 @pytest.mark.parametrize("prefix", ["", "此前已发出的部分。"])
 async def test_withdrawn_source_cannot_publish_a_late_delta(logged_in, prefix):
     from ling.ports.model import ModelChunk
-    from tests.regression.chat_fixture import ScriptedProvider, install_provider
+    from tests.regression.chat_fixture import ReplyProvider, install_provider
 
     env = logged_in
     path, _ = await _dialogue(env)
@@ -241,7 +241,7 @@ async def test_withdrawn_source_cannot_publish_a_late_delta(logged_in, prefix):
         yield ModelChunk(delta="已失效的旧输入")
         yield ModelChunk(done=True, finish_reason="stop")
 
-    provider = ScriptedProvider(slow)
+    provider = ReplyProvider(slow)
     install_provider(env, provider)
     wire = await read_sse(await env.client.post(path, json=INPUT))
     tid = wire[0][1]["turn_id"]
@@ -249,6 +249,6 @@ async def test_withdrawn_source_cannot_publish_a_late_delta(logged_in, prefix):
     assert updated == [source.id] and source.retracted_at
     assert "".join(data["text"] for name, data in wire if name == "delta") == prefix
     assert wire[-1][0] == "turn.stopped" and turn.state == "stopped"
-    assert not replies and len(provider.requests) == 1
+    assert not replies and len(provider.generations) == len(provider.choices) == 1
     resume = await read_sse(await env.client.get(f"/v1/turns/{tid}/resume?attempt=1"))
     assert "已失效的旧输入" not in str(resume) and resume[-1][1]["state"] == "stopped"

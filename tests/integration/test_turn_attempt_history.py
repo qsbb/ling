@@ -16,7 +16,7 @@ from ling.ports.model import ModelChunk
 from tests.integration.conftest import read_sse
 from tests.integration.test_turn_settlement import INPUT, TERMINAL, _facts
 from tests.integration.turn_commit_fault import interrupt_completion
-from tests.regression.chat_fixture import ScriptedProvider, install_provider, new_window, publish
+from tests.regression.chat_fixture import ReplyProvider, install_provider, new_window, publish
 
 pytestmark = pytest.mark.w0_web
 FIRST = "这一次说月光。"
@@ -44,14 +44,14 @@ async def test_failed_attempt_survives_retry_and_stream_eviction(logged_in, monk
     reads = []
 
     async def answer(request):
-        yield ModelChunk(delta=FIRST if len(provider.requests) == 1 else SECOND)
+        yield ModelChunk(delta=FIRST if len(provider.generations) == 1 else SECOND)
         yield ModelChunk(done=True, finish_reason="stop")
 
     async def unavailable(self, *args, **kwargs):
         reads.append(self.target.turn_id)
         raise ConnectionError("initial read unavailable")
 
-    provider = ScriptedProvider(answer)
+    provider = ReplyProvider(answer)
     install_provider(env, provider)
     client = env.client
     with interrupt_completion(env, monkeypatch, mode) as hits, monkeypatch.context() as patch:
@@ -91,7 +91,8 @@ async def test_failed_attempt_survives_retry_and_stream_eviction(logged_in, monk
     assert late.event == "turn.failed" and late.data["superseded"] and late.data["attempt"] == 1
     assert late.data["retriable"] is False and "message" not in late.data
     head, original, replies, events = await _facts(tid)
-    assert (head.attempt, head.state, original.id, len(provider.requests)) == (2, "completed", source.id, 2)
+    assert len(provider.choices) == 1
+    assert (head.attempt, head.state, original.id, len(provider.generations)) == (2, "completed", source.id, 2)
     assert [(m.attempt, m.text) for m in replies] == [(2, SECOND)]
     assert [(e.payload["attempt"], e.type) for e in events] == [(2, "turn.completed")]
 
@@ -155,7 +156,7 @@ async def test_existing_terminal_events_survive_and_missing_stop_is_saved(logged
             yield ModelChunk(delta=SECOND)
         yield ModelChunk(done=True, finish_reason="stop")
 
-    provider = ScriptedProvider(stream)
+    provider = ReplyProvider(stream)
     install_provider(logged_in, provider)
     monkeypatch.setattr(TurnCoordinator, "run_turn", gate)
     state = "failed" if phase == "model_failure" else "stopped"
@@ -175,8 +176,9 @@ async def test_existing_terminal_events_survive_and_missing_stop_is_saved(logged
     assert [name for name, _ in wire if name in TERMINAL] == ["turn." + state]
     first, _, messages, before = await _facts(tid)
     assert (first.attempt, first.state) == (1, state)
+    assert len(provider.choices) == 1
     if phase == "before_start":
-        assert not provider.requests and not messages
+        assert not provider.generations and not messages
     assert [e.type for e in before] == ([] if phase == "before_start" else ["turn." + state])
     retry = await read_sse(await client.post(f"/v1/turns/{tid}/retry?attempt=1"))
     assert retry[-1][0] == "turn.completed" and retry[-1][1]["attempt"] == 2
