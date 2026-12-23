@@ -69,9 +69,7 @@ class Capability(Strict):
     inputSchema: dict = Field(default_factory=dict)
     intentSchema: dict | None = None
     outputSchema: dict | None = None
-    modes: list[Literal["exact", "intent"]] = Field(
-        default=["exact"], min_length=1, max_length=2
-    )
+    modes: list[Literal["exact", "intent"]] = Field(default=["exact"], min_length=1, max_length=2)
     supports: list[Literal["cancel", "status"]] = Field(default_factory=list, max_length=2)
 
     @model_validator(mode="after")
@@ -134,6 +132,7 @@ class Grant(Strict):
     policy: Literal["off", "confirm", "allow"]
     version: int = 0
     revision: Key | None = None
+    snapshot: Key | None = None
 
 
 class Receipt(Strict):

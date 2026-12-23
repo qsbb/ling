@@ -127,7 +127,12 @@ def permit(settings, source):
 
 async def scope(db, actor, source, kind):
     w = await db.get(Window, source, populate_existing=True)
-    require(w and w.actor_id == actor and not w.archived and not w.recovery_owner_subject_id)
+    require(
+        w
+        and w.actor_id == actor
+        and (not w.archived or w.channel == "livestream")
+        and not w.recovery_owner_subject_id
+    )
     if w.channel == "web":
         require(w.visibility in {"subject_private", "window_private"})
         user = await db.scalar(
@@ -139,8 +144,9 @@ async def scope(db, actor, source, kind):
         identity = user.id
     elif w.channel in ("onebot", "qqbot"):
         require(kind != "input" and await IdentityService(db).owns_private_window(w, w.subject_id))
-        identity = w.platform_reference
+        identity = [w.platform_reference, w.platform_account_ref, w.connector_window_ref]
     else:
+        require(w.channel == "livestream" and w.visibility == "public")
         run = await db.scalar(
             select(LiveSessionRow).where(
                 LiveSessionRow.window_id == source,

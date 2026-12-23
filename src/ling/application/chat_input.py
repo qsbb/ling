@@ -58,6 +58,7 @@ class WebInput:
     reply_to_message_id: str | None = None
     attachment_evidence_ids: tuple[str, ...] = ()
     sticker_id: str | None = None
+    verify_device: Callable[[AsyncSession], Awaitable[None]] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -397,6 +398,8 @@ async def receive_input(
     if window.channel != "web":
         raise LingError(ErrorCode.conflict, "平台会话使用渠道发送，不能启动网页对话轮次", status_code=409)
 
+    if not body.verify_device and body.client_turn_id.startswith("device:"):
+        raise LingError(ErrorCode.invalid_request, "设备请求需要独立的输入许可", status_code=422)
     if not voice and body.client_turn_id.startswith("asr:"):
         raise LingError(ErrorCode.conflict, "语音任务标识不能用于网页发送", status_code=409)
 
@@ -597,6 +600,8 @@ async def receive_input(
 
     # --- 接话决策：确定性硬规则优先，模型只在弹性区间参与 ---
     forget = parse_forget_request(text) if window.visibility in {"subject_private", "window_private"} else None
+    if body.verify_device and (forget is not None or text.lstrip().startswith("/")):
+        raise LingError(ErrorCode.forbidden, "设备输入仅用于对话", status_code=403)
     if forget is None:
         from ling.kernel.private_interaction import can_share_dialogue
 
@@ -622,6 +627,8 @@ async def receive_input(
     else:
         decision = TurnChoice(respond=True, reason="处理定向遗忘请求")
 
+    if body.verify_device:
+        await body.verify_device(conversation.session)
     try:
         async with conversation.session.begin_nested():
             turn = await conversation.create_turn(
@@ -711,7 +718,7 @@ async def receive_input(
             "turn_id": turn.id,
             "window_id": window.id,
             "is_group": getattr(window, "visibility", "") == "group_scope",
-            "source": "web",
+            "source": "universal" if body.verify_device else "web",
             "config_revision": effective.revision,
         },
     )

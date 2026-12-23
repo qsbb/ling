@@ -16,7 +16,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import cast
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from sqlalchemy import select
@@ -564,9 +564,10 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     from ling.api.backup_health import publish_backup_health
     from ling.ops import diagnostics as diag
     from ling.ops.event_archive import archive_events
+    from ling.universal.runtime import links
 
     try:
-        async with archive_events("api"), publish_backup_health(settings):
+        async with archive_events("api"), publish_backup_health(settings), links(app):
             diag.record("service", "startup", "succeeded", stage="ready")
             try:
                 yield
@@ -693,6 +694,16 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     # 都不会被读进内存，拒绝路径不会因此变贵。
     app.add_middleware(BaseHTTPMiddleware, dispatch=observability_middleware)
 
+    from ling.api.routes import universal
+    from ling.universal.service import Rejected
+
+    @app.exception_handler(Rejected)
+    async def universal_rejection(request: Request, exc: Rejected):
+        from ling.api.errors import invalid, ling_error_handler
+
+        return await ling_error_handler(request, invalid(str(exc)))
+
+    app.include_router(universal.router, prefix="/v1")
     app.include_router(health.router)
     app.include_router(onebot.router)
     app.include_router(ops.router)

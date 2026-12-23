@@ -29,7 +29,7 @@ dependencies = [
   # OneBot 反向 WebSocket 入站（connectors/onebot/ws_client.py）。
   # 原本靠 uvicorn[standard] 传递进来，但那是间接依赖——
   # 哪天换个 server 实现就会静默消失。
-  "websockets>=12,<18",
+  "websockets>=15,<18",
   # 动图拆帧（domains/media/describe.py）。视觉接口对 GIF 通常只取第一帧，
   # 而第一帧经常是片头/黑场——不拆帧就会出现"她看了动图说这是黑色图片"。
   "pillow>=10,<14",
