@@ -82,6 +82,10 @@ def test_each_python_has_all_shards_and_one_copy_of_serial_gates(jobs):
             else:
                 assert step["if"] in guards
                 assert "-n" not in args or args[args.index("-n") + 1] == "0"
+                if "tests/integration/test_memory_gist_cues.py" in args:
+                    assert step["if"] == "matrix.shard == 2"
+                    assert args[args.index("-n") + 1] == "0"
+                    assert "tests/integration/test_memory_gist_retrieval.py" in args
                 serial.extend(arg for arg in args if arg.startswith("tests/"))
 
     assert len(parallel) == 1
@@ -96,6 +100,7 @@ def test_each_python_has_all_shards_and_one_copy_of_serial_gates(jobs):
         "test_memory_gist_authority.py",
         "test_memory_gist_choices.py",
         "test_memory_gist_conditions.py",
+        "test_memory_gist_cues.py",
         "test_memory_gist_delivery.py",
         "test_memory_gist_exposure.py",
         "test_memory_gist_focus.py",

@@ -159,6 +159,7 @@ jobs:
           tests/integration/test_turn_mention_feedback.py
           tests/integration/test_memory_gist_retrieval.py
           tests/integration/test_memory_gist_conditions.py
+          tests/integration/test_memory_gist_cues.py
           tests/integration/test_memory_gist_exposure.py
           tests/integration/test_diagnostics.py
         env:
@@ -226,6 +227,7 @@ jobs:
           --ignore=tests/integration/test_memory_gist_authority.py
           --ignore=tests/integration/test_memory_gist_choices.py
           --ignore=tests/integration/test_memory_gist_conditions.py
+          --ignore=tests/integration/test_memory_gist_cues.py
           --ignore=tests/integration/test_memory_gist_delivery.py
           --ignore=tests/integration/test_memory_gist_exposure.py
           --ignore=tests/integration/test_memory_gist_focus.py
