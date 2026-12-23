@@ -59,7 +59,23 @@ function Output({ result, open }: { result: Result; open: (work: Work) => void }
   </div>;
 }
 
-export function ActionTests() {
+// Only opaque request and selection IDs survive a reload. The server authorizes
+// each lookup and supplies the current outcome without returning a transcript.
+function savedRequest(key: string): string | undefined {
+  try {
+    const id = sessionStorage.getItem(key);
+    if (id && /^[0-9a-f]{32}$/.test(id)) return id;
+  } catch { /* Storage may be disabled. Keep the in-memory result. */ }
+}
+
+function remember(key: string, id?: string) {
+  try {
+    if (id) sessionStorage.setItem(key, id);
+    else sessionStorage.removeItem(key);
+  } catch { /* The server still enforces idempotency. */ }
+}
+
+export function ActionTests({owner}: {owner: string}) {
   const [features, setFeatures] = useState<Feature[]>([]);
   const [failed, setFailed] = useState(false);
   const [reload, refresh] = useState(0);
@@ -103,8 +119,21 @@ export function ActionTests() {
   const scoped = choices.some(x => x.platform);
   const available = scoped ? choices.filter(x => x.platform === platform && x.account === account) : choices;
   const current = available.find(x => x.id === target);
-  const key = JSON.stringify([item?.id,current?.id]);
+  const key = 'ling:action:' + JSON.stringify([owner,item?.id,current?.id]);
   const result = results[key];
+  const pending = !result && busy !== key ? savedRequest(key) : undefined;
+  useEffect(() => {
+    if (!pending) return;
+    const ctl = new AbortController();
+    const restore = (data: Result) => {
+      if (ctl.signal.aborted || savedRequest(key) !== pending) return;
+      setResults(old => old[key] ? old : {...old,[key]:{...data,requestId:pending}});
+    };
+    request<Result>(endpoint + '/results/' + pending, {signal:ctl.signal,cache:'no-store'})
+      .then(restore)
+      .catch(() => restore({status:'unknown',summary:'暂时无法核对上次结果，请稍后重试。'}));
+    return () => ctl.abort();
+  }, [key,pending]);
   const count = (f: Feature) => counts?.[f.id]?.length ?? 0;
   function badge(f: Feature) {
     return count(f) > 0 && <button className="at-badge" aria-haspopup="dialog"
@@ -113,9 +142,10 @@ export function ActionTests() {
       onClick={() => setHistory(f)}>{count(f)}</button>;
   }
   async function run(f: Feature) {
-    if (lock.current || f.blocked || (f.choices && !current)) return;
+    if (lock.current || pending || f.blocked || (f.choices && !current)) return;
     const requestId = Array.from(crypto.getRandomValues(new Uint8Array(16)), x => x.toString(16).padStart(2,'0')).join('');
     lock.current = true; setBusy(key); setConfirm(false);
+    remember(key, requestId);
     setResults(old => { const copy = {...old}; delete copy[key]; return copy; });
     try {
       const data = await request<Result>(endpoint, {
@@ -126,6 +156,7 @@ export function ActionTests() {
       setResults(old => ({...old,[key]:{...data,requestId}}));
     } catch (error) {
       const rejected = error instanceof ApiError && error.status >= 400 && error.status < 500;
+      if (rejected) remember(key);
       setResults(old => ({...old,[key]:rejected ? {status:'blocked',summary:error.message} :
         {status:'unknown',requestId,summary:'未收到结果，请先核对调用记录，避免重复执行。'}}));
     } finally {
@@ -173,7 +204,7 @@ export function ActionTests() {
   const term = filter.trim().toLowerCase();
   const shown = features.filter(f => [f.name,f.id,f.group,f.description].join(' ').toLowerCase().includes(term));
   const sample = media.has(item.id);
-  const disabled = !!busy || !!item.blocked || (!!item.choices && !current) || (!sample && result?.status === 'unknown');
+  const disabled = !!busy || !!pending || !!item.blocked || (!!item.choices && !current) || (!sample && result?.status === 'unknown');
   return <>{header}
     {!counts && <small role="status">近期失败统计暂不可用</small>}
     <div className="action-tests">
@@ -220,6 +251,7 @@ export function ActionTests() {
             </div>}
           {item.intent && <div className="at-wish"><small>{item.id === 'tts' ? '朗读原文' : '角色意愿'}</small>{item.intent}</div>}
           {busy === key && <p role="status">处理中…</p>}
+          {pending && <p role="status">正在核对上次结果…</p>}
           {busy && busy !== key && <small>其他测试正在进行，请稍候。</small>}
           {result && (sample ? <div className="sys-divider" role="status">
             <strong className="sys-tag" data-state={result.status === 'ok' ? 'ok' : 'failed'}>

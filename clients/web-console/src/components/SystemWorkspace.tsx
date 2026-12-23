@@ -37,7 +37,7 @@ export function SystemWorkspace({ user, view }: { user: UserInfo; view: SystemVi
           <small>系统检查和待处理问题仅所有者可见。</small>
         </section>
       </>;
-      case 'tests': return <ActionTests />;
+      case 'tests': return <ActionTests owner={user.id} />;
       case 'checks': return <Checks />;
       case 'tasks': return <Tasks id={params.get('task') ?? ''} update={params.get('update') ?? ''} />;
       case 'messages': return params.get('models') === '1' ? <ModelCalls params={params} /> : <Messages onebot={params.get('onebot') ?? ''} entry={params.get('entry') ?? ''} messageId={params.get('message_id') ?? ''} />;

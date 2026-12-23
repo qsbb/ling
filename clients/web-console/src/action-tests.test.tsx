@@ -19,7 +19,7 @@ beforeEach(() => {
       {items:[item,{id:'vision',name:'图片理解',description:'使用内置图片。',group:'媒体理解'},{id:'tts',name:'语音合成',group:item.group,intent:'雨停了，我们出去走走吧。'}]});
   }));
 });
-afterEach(()=>{cleanup();vi.unstubAllGlobals();post.mockReset();});
+afterEach(()=>{cleanup();sessionStorage.clear();vi.unstubAllGlobals();post.mockReset();});
 
 it('只允许所有者进入测试页和搜索入口',()=>{
   for(const role of ['admin','user']){
@@ -101,4 +101,39 @@ it('内置媒体无需选择私人材料，刷新不重发，再点测试提交�
   await screen.findByText('0 · 未通过');
   expect(screen.getByText('图片理解被限流')).toBeTruthy();
   expect(post.mock.calls[0]![0].request_id).not.toBe(post.mock.calls[1]![0].request_id);
+});
+
+it.each(['blocked','unknown'])('整页刷新按所有者和会话回查 %s，不恢复正文或重复发起',async status=>{
+  const summary=status==='unknown'?'还有一段待核对':'QQ 连接已断开';
+  const get=vi.mocked(fetch);
+  const initial=get.getMockImplementation()!;
+  get.mockImplementation(async(url,opts)=>String(url).includes('/results/') ?
+    Response.json({status,summary}) : initial(url,opts));
+  async function open(id:string,account='副账号'){
+    const view=render(<SystemWorkspace user={{...owner,id}} view="tests"/>);
+    const nav=within(await screen.findByRole('navigation',{name:'功能列表'}));
+    fireEvent.click(nav.getByText('主动联系'));
+    const pick=(label:string,value:string)=>fireEvent.change(screen.getByLabelText(label),{target:{value}});
+    pick('平台','QQ');pick('连接器账号',account);pick('目标会话',account==='副账号'?'1':'0');
+    return view;
+  }
+  const first=await open('a');
+  post.mockResolvedValue(Response.json({status,summary,output:[{label:'模型',text:'未公开的内容'}]}));
+  fireEvent.click(screen.getByRole('button',{name:'测试'}));
+  fireEvent.click(screen.getByText('确认测试并允许发送'));
+  await screen.findByText('未公开的内容');
+  const requestId=post.mock.calls[0]![0].request_id;
+  expect(Object.values(sessionStorage)).toEqual([requestId]);
+  first.unmount();
+  (await open('b')).unmount();
+  (await open('a','主账号')).unmount();
+  const lookups=()=>get.mock.calls.filter(([url])=>String(url).includes('/results/'));
+  expect(lookups()).toHaveLength(0);
+  await open('a');
+  await screen.findByText(summary);
+  expect(lookups().map(([url])=>url)).toEqual(['/v1/action-tests/results/'+requestId]);
+  expect(screen.queryByText('未公开的内容')).toBeNull();
+  expect((screen.getByRole('button',{name:'测试'}) as HTMLButtonElement).disabled).toBe(status==='unknown');
+  expect(!!screen.queryByText('核对结果')).toBe(status==='unknown');
+  expect(post).toHaveBeenCalledTimes(1);
 });
