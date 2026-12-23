@@ -74,6 +74,24 @@ class Client:
         await self.link(frame)
         return frame["event_id"]
 
+    async def audio(self, base_url, endpoint, frame):
+        """Use an operator-configured Ling origin only. No link secret in the URL."""
+        oid = frame["audio_ref"]
+        if (
+            not self.lease
+            or oid != frame["operation_id"]
+            or not oid.startswith("uc_")
+            or not oid[3:].isalnum()
+        ):
+            raise ValueError("invalid audio reference")
+        async with httpx.AsyncClient(trust_env=False, timeout=6) as client:
+            response = await client.get(
+                f"{base_url.rstrip('/')}/v1/universal/{endpoint}/audio/{oid}",
+                headers={**self.headers(), "X-Ling-Link": self.lease},
+            )
+            response.raise_for_status()
+            return response.headers["content-type"], response.content
+
     def save(self, frame):
         self.records[frame["operation_id"]] = frame
         if self.journal:

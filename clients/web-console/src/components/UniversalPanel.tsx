@@ -13,7 +13,7 @@ const modes:Record<string,string> = {exact:'独立指定',intent:'由前端编�
 const policies:Record<string,string> = {off:'关闭',confirm:'每次确认',allow:'长期允许',allow_activity:'允许对话及后台活动'};
 const states:Record<string,string> = {queued:'已排队',confirm:'等待确认',sent:'已发出',accepted:'已受理',started:'执行中',
   completed:'对端报告完成',unknown:'结果未知，未重发',rejected:'已拒绝',failed:'失败',cancelled:'已取消',cancelling:'请求取消中',expired:'已过期'};
-type Capability = { id:string; kind:string; modes:string[]; description:string };
+type Capability = { id:string; kind:string; modes:string[]; supports?:string[]; description:string };
 type Form = { name:string; device:string; transport:Transport; url:string; ips:string; enabled:boolean; version:number };
 type Endpoint = Form & { id:string; ready:boolean; online:boolean; token_set:boolean; snapshot:string;
   catalog:{items?:Record<string,Capability>; revision?:string; resource?:string} };
@@ -69,7 +69,7 @@ function Permission({item,rule,ready,save}:{item:Capability;rule?:Rule;ready:boo
       {item.kind==='action' && <small>只接收动作参数</small>}
       {item.kind==='message' && <small>可接收角色单独拟定的私信</small>}
       {item.kind==='tool' && <small>可接收这次输入中选取的参数</small>}
-      {item.kind==='speech' || item.kind==='display' ? <small>{mode==='mirror'?'接收完整回复正文':'只接收单独指定的台词'}</small>:null}
+      {item.kind==='speech' || item.kind==='display' ? <small>{mode==='mirror'?(item.supports?.includes('audio')?'接收完整回复及可用的合成语音':'接收完整回复正文'):'只接收单独指定的台词'}</small>:null}
       <details><summary>查看设备声明</summary><pre>{JSON.stringify(item,null,2)}</pre></details>
     </div>
     <div className="uc-controls">

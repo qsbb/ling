@@ -486,6 +486,12 @@ async def claim(db, settings, ep):
                 continue
         args = json.loads(SecretBox(settings).decrypt(op.sealed))
         require(digest(args) == ctx["args"])
+        media = {}
+        if ctx["mode"] == "mirror" and "audio" in ctx["supports"] and ctx["attempt"]:
+            message = await audio_message(db, op)
+            if message:
+                media = {"audio_ref": op.id}
+                op.context = {**ctx, "audio": digest([message.id, message.audio_asset_id])}
         op.state = "sent"
         op.sealed = ""
         return dict(
@@ -496,8 +502,30 @@ async def claim(db, settings, ep):
             revision=ctx["revision"],
             args=args,
             remaining_ms=max(1, int((op.expires - now).total_seconds() * 1000)),
+            **media,
             **base,
         )
+    return None
+
+
+async def audio_message(db, op):
+    """Only the generated voice for this exact committed actor message, never user audio."""
+    message = await db.scalar(
+        select(Message).where(
+            Message.window_id == op.source,
+            Message.turn_id == op.turn_id,
+            Message.attempt == op.context["attempt"],
+            Message.role == "actor",
+            Message.retracted_at.is_(None),
+            Message.recalled_at.is_(None),
+            Message.memory_hidden_at.is_(None),
+            Message.output_modality == "voice",
+            Message.speech_state == "ready",
+            Message.audio_asset_id.is_not(None),
+        )
+    )
+    if message and digest({"text": message.text}) == op.context["args"]:
+        return message
     return None
 
 

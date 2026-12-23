@@ -5,7 +5,7 @@ from __future__ import annotations
 import contextlib
 import json
 
-from fastapi import APIRouter, Request, WebSocket, WebSocketDisconnect
+from fastapi import APIRouter, Request, Response, WebSocket, WebSocketDisconnect
 from sqlalchemy import select
 
 from ling.api.deps import DbSession, SettingsDep
@@ -241,6 +241,45 @@ async def frames(request: Request, key: str):
         raise forbidden(str(exc)) from exc
     except (ValueError, RecursionError, TypeError) as exc:
         raise invalid("设备报文不符合协议") from exc
+
+
+@router.get("/{key}/audio/{oid}")
+async def audio(key: str, oid: str, request: Request, db: DbSession, settings: SettingsDep):
+    from ling.capabilities.voice_reply import VoiceReplyService
+    from ling.domains.media.assets import AssetError
+    from ling.domains.media.exports import ExportDenied
+
+    try:
+        ep = await s.endpoint(db, settings.actor_id, key)
+        runtime.check_access(ep, settings, request)
+        s.connected(ep, request.headers.get("x-ling-link", ""))
+        op = await db.get(s.Call, oid)
+        if not op:
+            raise s.Rejected("没有此操作")
+        s.require(
+            op.endpoint == key
+            and op.state in ("sent", "accepted", "started")
+            and op.context.get("audio")
+            and op.context["mode"] == "mirror"
+        )
+        await s.current(db, settings, ep, op)
+        msg = await s.audio_message(db, op)
+        s.require(msg and s.digest([msg.id, msg.audio_asset_id]) == op.context["audio"])
+        media = VoiceReplyService(db, settings=settings).media
+        view = await media.view_for_window(
+            msg.audio_asset_id, requester_actor=ep.actor_id, requester_window=op.source
+        )
+        s.require(
+            view.kind == "audio" and view.purpose == "tts_output" and view.message_id == msg.id
+        )
+        data = await media.read_for_window(
+            msg.audio_asset_id, requester_actor=ep.actor_id, requester_window=op.source
+        )
+        return Response(
+            data, media_type=view.mime_type, headers={"Cache-Control": "private, no-store"}
+        )
+    except (s.Rejected, AssetError, ExportDenied) as exc:
+        raise forbidden("此操作没有可用的语音") from exc
 
 
 @router.websocket("/{key}/ws")

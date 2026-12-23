@@ -100,6 +100,10 @@ UTF-8 JSON 对象，每帧最多 256 KiB。WS 每个文本消息一帧。HTTP �
 
 Schema 采用 JSON Schema 2020-12 的受限对象形式，顶层禁用额外属性，省略 properties 视为空。禁止外部引用、动态引用和正则匹配。每个 Schema 序列化后最多 12000 字符，深度不超过 10。声明 modes 默认只有 exact，supports 默认为空。只承诺真实实现的查询与取消能力。
 
+### 受限语音引用
+
+speech 可以在 supports 中声明 audio。只有授权为 mirror、该轮已提交且存在与正文一致的角色合成语音时，invoke 才附带 audio_ref。其值为本次 operation_id，不包含媒体库地址或文件名。设备向预配置的 Ling 服务 GET `/v1/universal/{id}/audio/{audio_ref}`，附带 X-Ling-Link 和配置的 Bearer 令牌。SDK 可调用 `mime, data = await client.audio(base_url, endpoint, frame)`。只有本执行端在 sent、accepted 或 started 状态和有效期内可读。撤权、取消、重连、过期、终态或源消息撤回后拒绝。没有引用时可以按获准的正文在本地合成，不能自行检索其他媒体。获取音频不作为已播放的证据。
+
 ### 输入和执行
 
 ```json

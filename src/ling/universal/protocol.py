@@ -70,7 +70,7 @@ class Capability(Strict):
     intentSchema: dict | None = None
     outputSchema: dict | None = None
     modes: list[Literal["exact", "intent"]] = Field(default=["exact"], min_length=1, max_length=2)
-    supports: list[Literal["cancel", "status"]] = Field(default_factory=list, max_length=2)
+    supports: list[Literal["cancel", "status", "audio"]] = Field(default_factory=list, max_length=3)
 
     @model_validator(mode="after")
     def normalize(self) -> Self:
@@ -78,6 +78,8 @@ class Capability(Strict):
             self.intentSchema is not None
         ):
             raise ValueError("invalid modes")
+        if "audio" in self.supports and self.kind != "speech":
+            raise ValueError("audio references require speech")
         if self.kind == "input" and self.supports:
             raise ValueError("inputs cannot handle control frames")
         if self.kind != "action" and self.intentSchema is not None:
