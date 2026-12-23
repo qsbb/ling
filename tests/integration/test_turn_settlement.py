@@ -10,6 +10,7 @@ from sqlalchemy import select, update
 
 from ling.infra import db
 from ling.infra.models import ActorEvent, IdempotencyKey, Message, Turn
+from ling.kernel.autonomy import CHOICE_PROMPT
 from ling.kernel.turn import ActorSequencer
 from ling.ports.model import ModelChunk
 from tests.integration.conftest import read_sse
@@ -86,7 +87,15 @@ async def _dialogue(env, gate=None):
     await publish(env, {"dialogue": {"private_may_stay_silent": False}})
     window = await new_window(env)
 
-    async def stream(_request):
+    generations = []
+
+    async def stream(request):
+        # Private response selection precedes the streamed reply. Only gate and count reply attempts.
+        if any(m.role == "system" and CHOICE_PROMPT.strip() in m.content for m in request.messages):
+            yield ModelChunk(delta='{"respond":true}')
+            yield ModelChunk(done=True, finish_reason="stop")
+            return
+        generations.append(request)
         yield ModelChunk(delta=FIRST)
         if gate:
             await gate()
@@ -95,12 +104,12 @@ async def _dialogue(env, gate=None):
 
     provider = ScriptedProvider(stream)
     install_provider(env, provider)
-    return f"/v1/sessions/{window}/turns", provider
+    return f"/v1/sessions/{window}/turns", generations
 
 
 @pytest.mark.parametrize("mode", ["normal", "event", "commit", "ack"])
 async def test_one_terminal_after_commit_or_independent_recovery(logged_in, monkeypatch, mode):
-    path, provider = await _dialogue(logged_in)
+    path, generations = await _dialogue(logged_in)
     hits = _fault(monkeypatch, mode)
     client = logged_in.client
     wire = await read_sse(await client.post(path, json=INPUT))
@@ -121,12 +130,12 @@ async def test_one_terminal_after_commit_or_independent_recovery(logged_in, monk
         assert user.handled_as == "failed"
         assert wire[-1][1]["error"]["retriable"] and not wire[-1][1].get("message")
     replay = await read_sse(await client.post(path, json=INPUT))
-    assert replay[-1][0] == wire[-1][0] and len(provider.requests) == 1
+    assert replay[-1][0] == wire[-1][0] and len(generations) == 1
     resume = await read_sse(await client.get(f"/v1/turns/{tid}/resume?attempt=1"))
     assert resume[-1][0] == "turn.finished" and resume[-1][1]["state"] == expected
     retry = await client.post(f"/v1/turns/{tid}/retry")
     if saved:
-        assert retry.status_code == 409 and len(provider.requests) == 1
+        assert retry.status_code == 409 and len(generations) == 1
         late = await client.post(f"/v1/turns/{tid}/stop?attempt=1")
         assert late.status_code == 200 and late.json()["state"] == "completed"
         assert late.json()["was_running"] is False
@@ -136,7 +145,7 @@ async def test_one_terminal_after_commit_or_independent_recovery(logged_in, monk
     assert retry.status_code == 200
     retry_events = await read_sse(retry)
     assert retry_events[0][1]["attempt"] == 2 and retry_events[-1][0] == "turn.completed"
-    assert len(provider.requests) == 2
+    assert len(generations) == 2
     turn, original, replies, events = await _facts(tid)
     assert (turn.attempt, turn.state, original.id) == (2, "completed", user.id)
     assert [r.attempt for r in replies] == [2]
@@ -144,7 +153,7 @@ async def test_one_terminal_after_commit_or_independent_recovery(logged_in, monk
 
 
 async def test_lost_ack_and_unavailable_lookup_never_announces_failure(logged_in, monkeypatch):
-    path, provider = await _dialogue(logged_in)
+    path, generations = await _dialogue(logged_in)
     with monkeypatch.context() as patch:
         hits = _fault(patch, "unknown")
         wire = await read_sse(await logged_in.client.post(path, json=INPUT))
@@ -157,7 +166,7 @@ async def test_lost_ack_and_unavailable_lookup_never_announces_failure(logged_in
     replay = await read_sse(await logged_in.client.post(path, json=INPUT))
     assert replay[-1][1]["message"]["message_id"] == replies[0].id
     assert (await logged_in.client.post(f"/v1/turns/{tid}/retry")).status_code == 409
-    assert len(provider.requests) == 1
+    assert len(generations) == 1
 
 
 async def test_late_completion_stop_and_resume_are_scoped_to_attempt(logged_in):
@@ -167,7 +176,7 @@ async def test_late_completion_stop_and_resume_are_scoped_to_attempt(logged_in):
         held.set()
         await release.wait()
 
-    path, provider = await _dialogue(logged_in, gate)
+    path, generations = await _dialogue(logged_in, gate)
     client = logged_in.client
     first = asyncio.create_task(client.post(path, json=INPUT))
     try:
@@ -181,7 +190,7 @@ async def test_late_completion_stop_and_resume_are_scoped_to_attempt(logged_in):
     finally:
         release.set()
         wire = await read_sse(await first)
-    assert len(provider.requests) == 1
+    assert len(generations) == 1
     assert not any(name in TERMINAL for name, _ in duplicate)
     assert late.status_code == resume.status_code == 409
     assert [name for name, _ in wire if name in TERMINAL] == ["turn.stopped"]
@@ -245,7 +254,7 @@ async def test_retry_does_not_repeat_external_command(
 async def test_concurrent_requests_claim_only_one_generation(logged_in, monkeypatch, boundary):
     from ling.domains.conversation.service import ConversationService
 
-    path, provider = await _dialogue(logged_in)
+    path, generations = await _dialogue(logged_in)
     client = logged_in.client
     if boundary == "bump_attempt":
         hits = _fault(monkeypatch, "event")
@@ -274,7 +283,7 @@ async def test_concurrent_requests_claim_only_one_generation(logged_in, monkeypa
     assert sum(not frames[0][1].get("replayed", False) for frames in streams) == 1
     assert all(frames[-1][0] in {"turn.completed", "turn.resumed"} for frames in streams)
     turn, _, replies, events = await _facts(tid)
-    assert len(provider.requests) == turn.attempt == (2 if retry else 1)
+    assert len(generations) == turn.attempt == (2 if retry else 1)
     assert len(replies) == len(events) == 1 and replies[0].attempt == turn.attempt
 
 
@@ -401,3 +410,36 @@ async def test_explicit_command_not_dispatched_can_retry_with_current_permission
     else:
         assert [call["method"] for call in plugin_server.calls] == ["commands.call"]
         assert "插件返回的真实结果" in result[1]["message"]["text"]
+
+
+@pytest.mark.parametrize("mode", ["normal", "commit", "ack"])
+async def test_screen_mirror_uses_only_the_committed_reply(logged_in, monkeypatch, mode):
+    from connectors.sdk.universal import Client
+
+    from tests.integration.test_universal_dispatch import take
+    from tests.integration.test_universal_links import grant, register
+
+    path, generations = await _dialogue(logged_in)
+    window = path.split("/")[-2]
+    peer = Client("desk", "display", "example")
+    peer.register({"id": "screen", "kind": "display"})
+    key = await register(logged_in, peer, "poll")
+    url = f"/v1/universal/{key}/frames"
+    client = logged_in.client
+    welcome = await client.post(url, json=peer.hello(), headers=peer.headers())
+    headers = {**peer.headers(), "x-ling-link": welcome.json()["lease"]}
+    catalog = await client.post(url, json=peer.catalog({"request_id": "1"}), headers=headers)
+    assert catalog.json()["type"] == "catalog.accepted"
+    await grant(logged_in, key, window, "screen", mode="mirror")
+    hits = _fault(monkeypatch, mode)
+    wire = await read_sse(await client.post(path, json=INPUT))
+    assert hits == ([] if mode == "normal" else [mode])
+    assert wire[-1][0] == ("turn.failed" if mode == "commit" else "turn.completed")
+    await read_sse(await client.post(path, json=INPUT))
+    assert len(generations) == 1
+    frame = await take(logged_in, key)
+    if mode == "commit":
+        assert frame is None
+    else:
+        assert frame["capability"] == "screen" and frame["args"] == {"text": FIRST + SECOND}
+        assert await take(logged_in, key) is None
