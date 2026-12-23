@@ -1507,6 +1507,33 @@ describe('关系设定', () => {
     expect(await form.count()).toBe(0);
   }, TEST_TIMEOUT);
 
+  it('仅重绑账号需要时可重新授权，沿用服务器上的有效期', async ctx => {
+    if (skip(ctx)) return;
+    const { page } = await openRelations({ width: 390, height: 844 });
+    const writes: unknown[] = [];
+    const scope = 'memory.cross_device';
+    await page.route('**/v1/consents', async route => {
+      if (route.request().method() === 'PUT') {
+        writes.push(route.request().postDataJSON());
+        return route.fulfill(json({ scope, granted: true, revision: 8 }));
+      }
+      return route.fulfill(json({
+        consents: [{ scope, granted: true, revision: 7 + writes.length,
+          valid_until: '2030-04-01T00:00:00Z', needs_reconfirmation: !writes.length }],
+        known_scopes: [scope], defaults: {},
+      }));
+    });
+    await page.goto(baseUrl + '/settings/privacy');
+    const renew = page.getByRole('button', { name: '重新授权' });
+    await renew.waitFor({ timeout: 4000 });
+    expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
+    await renew.click();
+    await page.getByText('已授予「跨设备记忆召回」').waitFor();
+    await page.getByRole('button', { name: '撤回', exact: true }).waitFor();
+    expect(await renew.count()).toBe(0);
+    expect(writes).toEqual([{ scope, granted: true, renew_revision: 7 }]);
+  }, TEST_TIMEOUT);
+
   it('只允许已开启的本人在权限与隐私中停止并清除整理', async ctx => {
     if (skip(ctx)) return;
     const { page } = await openRelations({ width: 1440, height: 900 });

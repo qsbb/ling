@@ -1434,11 +1434,24 @@ class ConsentBody(BaseModel):
     granted: bool
     valid_until: datetime | None = None
     note: str | None = None
+    renew_revision: int | None = None
+
+
+async def _needs_reconfirmation(session: DbSession, subject_id: str, revision: int) -> bool:
+    from ling.domains.identity.service import IdentityService
+    from ling.infra.models import ActorAccount
+
+    members = await IdentityService(session).subject_group(subject_id)
+    return bool(await session.scalar(select(ActorAccount.id).where(
+        ActorAccount.subject_id.in_(members), ActorAccount.proof.in_(IdentityService.PROVEN_LEVELS),
+        ActorAccount.revoked_at.is_(None), ActorAccount.consent_revision >= revision,
+    ).limit(1)))
 
 
 @router.get("/consents")
 async def list_consents(auth: CurrentAuth, session: DbSession) -> dict:
     views = await ConsentService(session).list_all(auth.user.subject_id)
+    now = datetime.now(UTC)
     return {
         "consents": [
             {
@@ -1447,6 +1460,10 @@ async def list_consents(auth: CurrentAuth, session: DbSession) -> dict:
                 "revision": v.revision,
                 "valid_until": v.valid_until.isoformat() if v.valid_until else None,
                 "note": v.note,
+                **({"needs_reconfirmation": True} if (
+                    v.scope == "memory.cross_device" and v.granted and (not v.valid_until or v.valid_until > now)
+                    and await _needs_reconfirmation(session, auth.user.subject_id, v.revision)
+                ) else {}),
             }
             for v in views
         ],
@@ -1463,6 +1480,19 @@ async def list_consents(auth: CurrentAuth, session: DbSession) -> dict:
 @router.put("/consents")
 async def set_consent(body: ConsentBody, auth: CurrentAuth, session: DbSession) -> dict:
     service = ConsentService(session)
+    if body.renew_revision is not None:
+        from ling.infra.models import ConsentRule
+
+        # Reconfirmation must not restore a revoked grant or extend its original expiry.
+        current = await session.scalar(select(ConsentRule).where(
+            ConsentRule.subject_id == auth.user.subject_id, ConsentRule.scope == "memory.cross_device",
+        ).with_for_update().execution_options(populate_existing=True))
+        if (body.scope != "memory.cross_device" or not body.granted or not current or not current.granted
+                or current.revision != body.renew_revision
+                or (current.valid_until is not None and current.valid_until <= datetime.now(UTC))
+                or not await _needs_reconfirmation(session, auth.user.subject_id, current.revision)):
+            raise LingError(ErrorCode.conflict, "授权已变化，请刷新后再试", status_code=409)
+        body = body.model_copy(update={"valid_until": current.valid_until, "note": current.note})
     try:
         if body.granted:
             view = await service.grant(

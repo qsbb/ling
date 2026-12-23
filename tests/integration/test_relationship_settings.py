@@ -89,12 +89,13 @@ IMPRESSION = "会把草稿给我看_832"
 COLLECTIVE = "我常回来的画室_833"
 
 
-def capture_prompts(env, monkeypatch):
+def capture_prompts(env, monkeypatch, *, only_profile=None):
     prompts = []
     original = env.app.state.router.stream
 
     async def capture(config, *, profile, messages, **kwargs):
-        prompts.append("\n".join(str(m.content) for m in messages))
+        if not only_profile or profile == only_profile:
+            prompts.append("\n".join(str(m.content) for m in messages))
         async for item in original(config, profile=profile, messages=messages, **kwargs):
             yield item
 
@@ -113,7 +114,7 @@ async def test_short_greeting_reloads_each_field_and_invalidates_late_replies(lo
 
     env = logged_in
     client = env.client
-    prompts = capture_prompts(env, monkeypatch)
+    prompts = capture_prompts(env, monkeypatch, only_profile="dialogue.fast")
     url = BASE + "person/" + env.subject_id
     wid = (await client.post("/v1/sessions", json={"title": "画画"})).json()["session_id"]
     last = None
@@ -131,8 +132,8 @@ async def test_short_greeting_reloads_each_field_and_invalidates_late_replies(lo
         prompts.clear()
         await _send(client, wid, "在吗")
         assert prompts
-        assert max(p.count(RELATION) for p in prompts) == int(bool(rel))
-        assert max(p.count(IMPRESSION) for p in prompts) == int(bool(impression))
+        assert all(p.count(RELATION) == int(bool(rel)) for p in prompts)
+        assert all(p.count(IMPRESSION) == int(bool(impression)) for p in prompts)
         async with session_scope() as db:
             last = await db.scalar(select(Message).where(
                 Message.window_id == wid, Message.role == "actor",
@@ -437,9 +438,15 @@ async def _legacy_route(env, *, group):
     return dict(actor_id=env.settings.actor_id, window_id="legacy-route", subject_id=env.subject_id, group=group)
 
 
-async def test_rebind_needs_a_fresh_cross_device_grant(logged_in):
+@pytest.mark.parametrize("withdrawal", ["revoked", "expired"])
+async def test_rebind_needs_a_fresh_cross_device_grant(logged_in, withdrawal):
+    from datetime import timedelta
+
+    from sqlalchemy import update as sql_update
+
     from ling.domains.awareness.service import AwarenessService, IsolationMode
     from ling.domains.consent.service import ConsentService
+    from ling.infra.models import ConsentRule, utcnow
     from ling.kernel.relationship_setting import background
 
     env = logged_in
@@ -452,25 +459,58 @@ async def test_rebind_needs_a_fresh_cross_device_grant(logged_in):
         assert response.status_code == 200
         return response.json()["account_id"]
 
+    scope = "memory.cross_device"
+    expiry = utcnow() + timedelta(days=1)
+
+    async def record():
+        result = (await env.client.get("/v1/consents")).json()
+        return next(c for c in result["consents"] if c["scope"] == scope)
+
     account = await bind()
     async with session_scope() as db:
-        await ConsentService(db).grant(subject_id=env.subject_id, scope="memory.cross_device")
+        await ConsentService(db).grant(subject_id=env.subject_id, scope=scope, valid_until=expiry, note="画室")
         await AwarenessService(db).set_mode(env.subject_id, IsolationMode.continuous)
     assert (await save(env.client, BASE + "person/" + env.subject_id, RELATION)).status_code == 200
     async with session_scope() as db:
         before = await background(db, **route)
         assert before and RELATION in before.text
+    prior = await record()
+    assert not prior.get("needs_reconfirmation")
     assert (await env.client.delete("/v1/accounts/" + account)).status_code == 200
     async with session_scope() as db:
         assert not await background(db, **route)
     assert await bind() == account
     async with session_scope() as db:
         assert not await background(db, **route)
-        consent = ConsentService(db)
-        assert (await consent.get(env.subject_id, "memory.cross_device")).granted
-        await consent.grant(subject_id=env.subject_id, scope="memory.cross_device")
+    pending = await record()
+    assert pending["granted"] and pending["needs_reconfirmation"]
+    body = dict(scope=scope, granted=True, renew_revision=pending["revision"])
+    assert (await env.client.put("/v1/consents", json=body)).status_code == 200
+    renewed = await record()
+    assert not renewed.get("needs_reconfirmation")
+    assert renewed["valid_until"] == prior["valid_until"] and renewed["note"] == "画室"
+    assert (await env.client.put("/v1/consents", json=body)).status_code == 409
+    async with session_scope() as db:
         after = await background(db, **route)
         assert after and after.source != before.source and RELATION in after.text
+    assert (await env.client.delete("/v1/accounts/" + account)).status_code == 200
+    assert await bind() == account
+    body["renew_revision"] = (await record())["revision"]
+    if withdrawal == "revoked":
+        assert (await env.client.put("/v1/consents", json=dict(scope=scope, granted=False))).status_code == 200
+    else:
+        # Expiry, unlike revocation, leaves the revision and grant flag untouched.
+        async with session_scope() as db:
+            await db.execute(sql_update(ConsentRule).where(
+                ConsentRule.subject_id == env.subject_id, ConsentRule.scope == scope,
+            ).values(valid_until=utcnow() - timedelta(seconds=1)))
+    ended = await record()
+    assert not ended.get("needs_reconfirmation")
+    assert ended["granted"] == (withdrawal == "expired")
+    if withdrawal == "expired":
+        assert ended["revision"] == body["renew_revision"]
+    assert (await env.client.put("/v1/consents", json=body)).status_code == 409
+    assert (await record()) == ended
 
 
 async def test_group_receiver_epoch_separates_existing_settings_and_unsaved_drafts(logged_in):

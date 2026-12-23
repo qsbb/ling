@@ -1800,6 +1800,7 @@ export type VideoMode = 'frames' | 'native';
 /* ---------------------------------------------------------------- 授权 */
 
 export interface ConsentRecord {
+  needs_reconfirmation?: boolean;
   scope: string;
   granted: boolean;
   revision: number;
@@ -1814,6 +1815,7 @@ export interface ConsentsResponse {
 }
 
 export interface ConsentUpdate {
+  renew_revision?: number;
   scope: string;
   granted: boolean;
   valid_until?: string | null;

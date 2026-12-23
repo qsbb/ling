@@ -94,13 +94,13 @@ export function ConsentPage({ onBack, subjectId }: ConsentPageProps) {
     void load();
   }, [load]);
 
-  const toggle = async (scope: string, granted: boolean) => {
+  const toggle = async (scope: string, granted: boolean, renewRevision?: number) => {
     if (busy) return;
     setBusy(scope);
     setError(null);
     setMessage(null);
     try {
-      await api.setConsent({ scope, granted });
+      await api.setConsent({ scope, granted, ...(renewRevision != null && { renew_revision: renewRevision }) });
       setMessage(
         granted
           ? `已授予「${SCOPE_LABELS[scope]?.label ?? scope}」`
@@ -152,6 +152,7 @@ export function ConsentPage({ onBack, subjectId }: ConsentPageProps) {
             const record = recordOf(scope);
             const granted = record?.granted ?? false;
             const meta = SCOPE_LABELS[scope];
+            const renew = scope === 'memory.cross_device' && granted && record?.needs_reconfirmation;
             return (
               <li
                 key={scope}
@@ -175,9 +176,13 @@ export function ConsentPage({ onBack, subjectId }: ConsentPageProps) {
                       {scope}
                     </span>
                   </div>
-                  <p className="consent-row__hint">{meta?.hint ?? '后端登记但界面未说明的授权范围'}</p>
+                  <p className="consent-row__hint">{renew
+                    ? '重新授权后，已重绑的账号才能继续使用关系设定。有效期不变。'
+                    : meta?.hint ?? '后端登记但界面未说明的授权范围'}</p>
                 </div>
                 <div className="consent-row__action">
+                  {renew && <button type="button" className="button button--small button--primary"
+                    disabled={!!busy} onClick={() => void toggle(scope, true, record.revision)}>重新授权</button>}
                   <button
                     type="button"
                     className={`button button--small ${granted ? '' : 'button--primary'}`}
