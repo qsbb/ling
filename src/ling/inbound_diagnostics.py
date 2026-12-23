@@ -29,6 +29,7 @@ from ling.infra.models import (
     utcnow,
 )
 from ling.logging_setup import log_buffer_stats
+from ling.ops.diagnostics import reason_text
 
 logger = logging.getLogger(__name__)
 HISTORY_LIMIT = 8
@@ -87,6 +88,7 @@ REASONS = {
     "group_focus_wait": "等待群注意力轮询",
     "group_attention_wait": "群消息暂未查看",
     "model_chose_silence": "模型明确选择不接话",
+    "operation_unconfirmed": reason_text("operation_unconfirmed"),
     "self_recall_recalled": "已撤回自己的发言，未发送新回复",
     "self_recall_uncertain": "尝试撤回，平台结果未知",
     "self_recall_unsupported": "当前渠道不能撤回这条发言",

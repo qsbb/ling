@@ -88,6 +88,7 @@ from ling.kernel.turn import describe_turn_failure
 from ling.kernel.visibility import group_id_from_window_ref, is_group_window_ref
 from ling.logging_setup import emit_event
 from ling.models.call_evidence import collect_calls, record_delivery
+from ling.ops.diagnostics import reason_text
 from ling.ops.turn_telemetry import TURN_TELEMETRY_FILENAME, TurnTelemetryStore
 from ling.ports.channel import GroupHistoryAccess
 
@@ -396,6 +397,7 @@ class TurnResult:
     deferred_due_at: datetime | None = None
     deferred_id: str | None = None
     silent: bool = False
+    operation_unconfirmed: bool = False
     recall_result: dict[str, str | None] | None = None
     actions: list[LightInteractionAction] = field(default_factory=list)
     reply_target: ReplyTarget | None = None
@@ -2056,14 +2058,16 @@ class InboundBridge:
             )
         if turn_result.silent and not turn_result.timed_out:
             return BridgeResult(
-                accepted=True, reason="她选择不回复", subject_id=subject_id,
+                accepted=True, subject_id=subject_id,
+                reason=reason_text("operation_unconfirmed") if turn_result.operation_unconfirmed else "她选择不回复",
                 window_id=window.id, turn_id=turn.id, decision="silence",
                 media_evidence_ids=media_ids, media_note=media_note, handled_as="ignored",
                 processing_status="ignored", processing_reason=(
-                    f"group_{browse.participation}" if is_group and browse and browse.participation
+                    "operation_unconfirmed" if turn_result.operation_unconfirmed
+                    else f"group_{browse.participation}" if is_group and browse and browse.participation
                     else "model_chose_silence"
                 ),
-                processing_hard_rule=False,
+                processing_hard_rule=turn_result.operation_unconfirmed,
             )
         if turn_result.deferred and not turn_result.timed_out:
             return BridgeResult(
@@ -4053,6 +4057,7 @@ class InboundBridge:
         deferred_due_at: datetime | None = None
         deferred_id: str | None = None
         silent = False
+        operation_unconfirmed = False
         recall_result = None
         target = ReplyReceiptTarget(window_id, turn_id, attempt, None)
         async for event in platform_events(
@@ -4102,6 +4107,7 @@ class InboundBridge:
                 continue
             if name in {"turn.completed", "turn.stopped", "turn.failed"}:
                 silent = data.get("decision") == "silence"
+                operation_unconfirmed = data.get("operation_unconfirmed") is True
                 if name == "turn.completed" and data.get("decision") == "recall":
                     recall_result = data.get("recall_result")
                 state = str(data.get("state") or name)
@@ -4158,6 +4164,7 @@ class InboundBridge:
             text=cleaned,
             reply_message_id=reply_message_id,
             silent=silent,
+            operation_unconfirmed=operation_unconfirmed,
             recall_result=recall_result,
             state="timeout" if timed_out else state,
             expression=expression,

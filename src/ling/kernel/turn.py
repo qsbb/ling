@@ -172,7 +172,7 @@ from ling.kernel.visibility import is_group_visibility
 from ling.logging_setup import emit_event
 from ling.models.call_evidence import track_calls
 from ling.models.router import ModelRouter, RequestWithdrawn, StreamOutcome
-from ling.ops.diagnostics import new_ref, record, scope
+from ling.ops.diagnostics import new_ref, reason_text, record, scope
 from ling.ops.turn_telemetry import TURN_TELEMETRY_FILENAME, TurnTelemetryStore
 from ling.ports.channel import ChannelConnector, GroupHistoryAccess
 from ling.ports.config import EffectiveConfig
@@ -2627,7 +2627,10 @@ class TurnCoordinator:
                                 refresh_group=refresh_group if group_view is not None else None,
                             )
                             candidate = stream_state.candidate
-                            if candidate and not (stream_state.error or stream_state.stopped or token.stopped):
+                            if candidate and not (
+                                stream_state.error or stream_state.stopped or token.stopped
+                                or stream_state.operation_unconfirmed
+                            ):
                                 selection = stream_state.selection = candidate.finish()
                                 if candidate.menu.group:
                                     live_state = await session.scalar(select(Turn.state).where(
@@ -3011,6 +3014,9 @@ class TurnCoordinator:
 
                 # An independent operation may end the conversation. An empty
                 # completion alone is not proof of a successful operation.
+                operation_unconfirmed = stream_state.operation_unconfirmed and not (
+                    stopped or token.stopped or error or delivered.strip()
+                )
                 action_only = (
                     not delivered.strip() and not raw_chars and not error and not stopped
                     and any(item["tool_id"] in tool_ledger.approved_private and item["outcome"] == "succeeded"
@@ -3062,7 +3068,8 @@ class TurnCoordinator:
                     derive_input_facts=not quoted_external_content and not focus_only and not worldbook_private
                     and (qq_browse is None or (qq_browse.private_chat and not qq_browse.opened)),
                     private_choice=stream_state.followup,
-                    handled_as="silence" if action_only else None,
+                    operation_unconfirmed=operation_unconfirmed,
+                    handled_as="silence" if action_only or operation_unconfirmed else None,
                     group_seen=(
                         frozenset(qq_browse.viewport.seen_message_ids)
                         if group_view and qq_browse and not qq_browse.opened else frozenset()
@@ -3909,6 +3916,7 @@ class TurnCoordinator:
         # 没交付 / 洗空了），而延后**既不是回复也不是失败**——她确实做了决定
         # （选择晚点回），只是这一轮没有话要说。塞进任何一条现有分支都会让
         # 库里写着 `failed`，而用户看到的是一条"她说等会儿"的正常轮次。
+        operation_unconfirmed: bool = False,
         handled_as: str | None = None,
         private_choice: FollowupStream | None = None,
         voice_state: _VoiceTurn | None = None,
@@ -4318,7 +4326,8 @@ class TurnCoordinator:
             )
         elif handled_as == "silence":
             await conversation.correct_handled_for_turn(
-                turn_id, outcome="ignored", reason={
+                turn_id, outcome="ignored",
+                reason=reason_text("operation_unconfirmed") if operation_unconfirmed else {
                     "listen": "看过，继续旁听", "wait": "看过，等待新进展", "leave": "看过，结束本次关注",
                 }.get((chosen.participation or "") if chosen else "", "她选择不回复"),
             )
@@ -4402,7 +4411,7 @@ class TurnCoordinator:
             except Exception as exc:
                 logger.warning("本群旁听回顾未登记 type=%s", type(exc).__name__)
         if (private_choice is not None and state is TurnState.completed
-                and (handled_as == "silence" or has_output)):
+                and not operation_unconfirmed and (handled_as == "silence" or has_output)):
             silent = handled_as == "silence"
             if silent and derive_input_facts and not worldbook_private and all(
                 ref.startswith("relationship_setting:") for ref in context_sources
@@ -4646,6 +4655,7 @@ class TurnCoordinator:
                 "attempt": attempt,
                 **({"recall_result": recall_result} if recall_result else {}),
                 **({"deferred": settlement.deferred.data} if settlement.deferred else {}),
+                **({"operation_unconfirmed": True} if operation_unconfirmed else {}),
                 **({"decision": "silence"} if handled_as == "silence" else {}),
                 **({"recalled_keys": list(recalled_keys)} if state is TurnState.completed and delivered and recalled_keys and (
                     forget_generation == source_generation or source_generation is None
@@ -4730,6 +4740,7 @@ class TurnCoordinator:
                 "decision": "boundary_blocked" if boundary_blocked else "deferred_by_floor" if suppressed else (
                     "recall" if recall_result else "silence" if handled_as == "silence" else "reply"
                 ),
+                **({"operation_unconfirmed": True} if operation_unconfirmed else {}),
                 "chunks": planned_chunks,
                 # 清洗前的原始字数：调用方据此区分「模型没说话」与
                 # 「说了但被洗空」。**不记正文**——它可能正是被禁止外发的
@@ -5484,9 +5495,9 @@ class TurnCoordinator:
                     state.target_label = target_label
                     return
                 if any(entry["code"] == "operation_unconfirmed" for entry in ledger.rejected):
-                    # Do not feed a rejected proposal into a recipient-facing report.
+                    # No recipient-facing report and no placeholder for a user stop.
                     state.delivered = ""
-                    state.stopped = True
+                    state.operation_unconfirmed = True
                     return
                 if self._initiative and not ledger.utterances:
                     from ling.kernel.channel_actions import PRIVATE_WRITES
@@ -6225,6 +6236,7 @@ class _StreamState:
     selection: Selection | None = None
     group_retry: bool = False
     group_recorded: bool = False
+    operation_unconfirmed: bool = False
 
     def action_error(self, code: str, message: str, *, denied: bool = False) -> ModelError:
         group = self.candidate and self.candidate.menu.group

@@ -426,7 +426,7 @@ async def test_initiative_cannot_claim_an_independent_send(logged_in, monkeypatc
 async def test_operation_needs_current_request(
     logged_in, monkeypatch, endpoint, flag, incoming, answer, accepted
 ):
-    peer, _, _ = await prepare(logged_in, monkeypatch, endpoint)
+    peer, wid, _ = await prepare(logged_in, monkeypatch, endpoint)
     call = {
         "index": 0,
         "id": "one",
@@ -450,3 +450,28 @@ async def test_operation_needs_current_request(
         assert len(writes) == 2 and "蓝灯" in str(writes[0]) and "下一站" in str(writes[1])
     else:
         assert writes == []
+        async with session_scope() as db:
+            inbound = (
+                await db.scalars(
+                    select(Message).where(
+                        Message.window_id == wid,
+                        Message.role == "user",
+                        Message.text == incoming,
+                    )
+                )
+            ).one()
+            assert not (
+                await db.scalars(
+                    select(Message.id).where(
+                        Message.turn_id == inbound.turn_id,
+                        Message.role == "actor",
+                    )
+                )
+            ).all()
+            assert inbound.handled_as == "ignored" and "独立消息" in inbound.handled_reason
+            message_id = inbound.id
+        response = await logged_in.client.get("/v1/logs/inbound", params={"message_id": message_id})
+        (entry,) = response.json()["items"]
+        current = entry["current"]
+        assert current["status"] == "rule_skip" and current["reason"] == "operation_unconfirmed"
+        assert "未能核实本轮独立消息请求" in current["reason_label"]
