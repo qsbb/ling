@@ -66,17 +66,41 @@ async def test_same_private_request_makes_choice_and_speaks(logged_in, monkeypat
         assert intent and "答辩" in intent.goal and intent.window_id == source.window_id
 
 
-@pytest.mark.parametrize("availability, count", [("available", 1), ("low", 2), ("resting", 0)])
-async def test_keep_rest_and_separate_choice_when_needed(logged_in, monkeypatch, endpoint, availability, count):
+@pytest.mark.parametrize("availability", ["available", "low", "resting"])
+@pytest.mark.parametrize("respond", [True, False])
+async def test_private_choice_uses_energy_without_forcing_silence(
+    logged_in, monkeypatch, endpoint, availability, respond,
+):
     await _configure(logged_in, monkeypatch, availability=availability)
-    if count == 2:
-        endpoint.script = [({"content": '{"respond":true}'}, "stop")]
-    events = await _web_turn(logged_in, text="今天的书真好看。")
-    assert len(endpoint.requests) == count
-    assert events[-1][1]["decision"] == ("reply" if count else "silence")
-    if count:
-        assert (CHOICE_PROMPT in _prompt(endpoint.requests[0])) is (count == 2)
-        assert (PRIVATE_CHOICE_PROMPT in _prompt(endpoint.requests[-1])) is (count == 1)
+    text = "今天的书真好看。"
+    reply = "我也喜欢这本书。"
+    # Both low and resting describe energy. Neither input simulates actual sleep.
+    combined = availability == "available"
+    if not combined:
+        verdict = '{"respond":true}' if respond else '{"respond":false}'
+        endpoint.script.append(({"content": verdict}, "stop"))
+    if combined or respond:
+        endpoint.script.append(({"content": reply if respond else SILENT}, "stop"))
+
+    events = await _web_turn(logged_in, text=text)
+    assert len(endpoint.requests) == (2 if respond and not combined else 1)
+    first = _prompt(endpoint.requests[0])
+    assert text in first
+    assert (CHOICE_PROMPT in first) is not combined
+    assert (PRIVATE_CHOICE_PROMPT in first) is combined
+    decision = "reply" if respond else "silence"
+    assert events[0][1]["decision"] == ("pending" if combined else decision)
+    if not combined:
+        assert events[0][1]["model_status"] == "ok"
+        assert Situation(availability=availability).energy_label in first
+        if respond:
+            second = _prompt(endpoint.requests[1])
+            assert text in second and CHOICE_PROMPT not in second and PRIVATE_CHOICE_PROMPT not in second
+    assert events[-1][0] == "turn.completed" and events[-1][1]["decision"] == decision
+    assert "".join(data["text"] for name, data in events if name == "delta") == (reply if respond else "")
+    async with session_scope() as session:
+        output = await session.scalars(select(Message.text).where(Message.role == "actor"))
+        assert output.all() == ([reply] if respond else [])
 
 
 async def test_qq_private_silence_is_not_delivered(logged_in, monkeypatch, endpoint):
