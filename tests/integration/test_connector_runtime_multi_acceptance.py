@@ -815,8 +815,21 @@ async def test_asr_download_failure_preserves_onebot_caption(
         assert job.submission == "committed", job.error_message
         assert job.text == caption
     assert [call["path"] for call in protocol_wire.calls].count("/expired.silk") == 1
-    assert sum(caption in item for item in chat.inputs()) == 1
-    assert protocol_wire.sends()
+    # The participation decision and the actual reply both see the caption.
+    # Verify one user message, one reply generation and one platform send.
+    from ling.kernel.autonomy import CHOICE_PROMPT
+
+    async with session_scope() as session:
+        rows = await session.scalars(select(Message).where(Message.role == "user", Message.text == caption))
+        assert len(rows.all()) == 1
+    replies = [
+        request for request in chat.requests
+        if not any(m["role"] == "system" and CHOICE_PROMPT.strip() in str(m.get("content"))
+                   for m in request["messages"])
+    ]
+    assert len(replies) == 1
+    assert sum(caption in str(m["content"]) for m in replies[0]["messages"] if m["role"] == "user") == 1
+    assert len(protocol_wire.sends()) == 1
 
 
 @pytest.mark.parametrize("mentioned", [False, True], ids=["quoted-someone", "mentioned-ling"])
