@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import re
 from contextvars import ContextVar
+from datetime import datetime
 from time import perf_counter
 
 from sqlalchemy import event, select
@@ -10,6 +11,8 @@ from sqlalchemy.engine import Engine
 
 from ling.infra.db import session_scope
 from ling.infra.models import RelationshipEvent, RelationshipState
+
+_WRITE = re.compile(r"\b(INSERT INTO|UPDATE |DELETE FROM|MERGE INTO)", re.IGNORECASE)
 
 
 async def _rows():
@@ -59,7 +62,7 @@ async def test_repeated_dashboard_reads_never_initialize_business_state(logged_i
             statements.extend(sql)
             if scope != "core":
                 sections.append(body["sections"]["relationship"])
-    writes = [s for s in statements if re.search(r"\b(INSERT INTO|UPDATE |DELETE FROM|MERGE INTO)", s)]
+    writes = [s for s in statements if _WRITE.search(s)]
     assert await _rows() == before, writes
     assert not writes
     assert all(s["status"] == "empty" and s["data"] is None for s in sections)
@@ -67,11 +70,8 @@ async def test_repeated_dashboard_reads_never_initialize_business_state(logged_i
 
 async def test_only_a_trusted_event_establishes_a_projection_and_zero_is_real(logged_in):
     client = logged_in.client
-    for kind, origin, status in (
-        ("warmth", "model_inference", "empty"),
-        ("boundary", "user_statement", "ok"),
-        ("warmth", "user_statement", "ok"),
-    ):
+
+    async def post_and_check(kind: str, origin: str, scores: tuple[float, float] | None):
         prior_states, prior_events = await _rows()
         posted = await client.post("/v1/relationship/events", json={
             "kind": kind, "origin": origin, "source_event_ids": ["input-1"],
@@ -80,19 +80,41 @@ async def test_only_a_trusted_event_establishes_a_projection_and_zero_is_real(lo
         rows = await _rows()
         states, events = rows
         assert len(events) == len(prior_events) + 1
-        assert len(states) == int(status == "ok")
+        assert {e.id for e in events} - {e.id for e in prior_events} == {posted.json()["event_id"]}
+        assert len(states) == int(scores is not None)
+        if origin == "model_inference":
+            assert states == prior_states
         if states:
-            assert states[0].subject_id == logged_in.subject_id
+            state = states[0]
+            assert state.subject_id == logged_in.subject_id
+            assert state.last_interaction_at is not None
+            assert (state.familiarity, state.trust) == scores
             if prior_states:
-                assert states[0].id == prior_states[0].id
+                assert state.id == prior_states[0].id
+                if origin == "user_statement":
+                    assert state.last_interaction_at > prior_states[0].last_interaction_at
         for params in ({"scope": "details"}, {}):
-            body, _ = await measured(client, **params)
+            body, statements = await measured(client, **params)
+            assert not [s for s in statements if _WRITE.search(s)]
             section = body["sections"]["relationship"]
-            assert section["status"] == status
-            if status == "ok":
+            if scores is None:
+                assert section["status"] == "empty" and section["data"] is None
+            else:
+                assert section["status"] == "ok"
                 data = section["data"]
-                assert data["last_interaction_at"]
-                assert (data["familiarity"], data["trust"]) == (
-                    (0.0, 0.0) if kind == "boundary" else (0.02, 0.01)
-                )
+                last = datetime.fromisoformat(data["last_interaction_at"])
+                assert last == states[0].last_interaction_at
+                assert (data["familiarity"], data["trust"]) == scores
             assert await _rows() == rows
+
+    await post_and_check("warmth", "model_inference", None)
+    await post_and_check("boundary", "user_statement", (0.0, 0.0))
+    await post_and_check("warmth", "user_statement", (0.0, 0.0))
+
+    # 已升级的账号可能有历史分数。保留该值能识别仪表盘写死零或事件清零。
+    legacy = (0.8, -0.25)
+    async with session_scope() as session:
+        existing = (await session.scalars(select(RelationshipState))).one()
+        existing.familiarity, existing.trust = legacy
+    await post_and_check("warmth", "user_statement", legacy)
+    await post_and_check("warmth", "model_inference", legacy)
