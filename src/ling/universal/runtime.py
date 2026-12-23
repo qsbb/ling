@@ -18,7 +18,7 @@ from ling.application.chat_input import WebInput, receive_input
 from ling.contracts.errors import LingError
 from ling.domains.conversation.service import ConversationService
 from ling.infra.db import session_scope
-from ling.infra.models import User, Window, utcnow
+from ling.infra.models import IdempotencyKey, Turn, User, Window, utcnow
 from ling.infra.security import SecretBox
 from ling.kernel.mcp_execution import digest
 from ling.settings.service import ConfigService
@@ -77,7 +77,8 @@ async def open_link(settings, key, hello, *, conn=None, transport=None, version=
 async def input_event(app, key, lease, event: Input):
     settings = app.state.settings
     async with session_scope() as db:
-        ep = await s.endpoint(db, settings.actor_id, key)
+        cutoff = utcnow()
+        ep = await s.endpoint(db, settings.actor_id, key, lock=event.type != "interrupt")
         s.connected(ep, lease)
         rule = await db.scalar(
             select(s.Rule).where(
@@ -101,16 +102,69 @@ async def input_event(app, key, lease, event: Input):
         if not owner or owner.must_change_password:
             raise s.Rejected("账号不可用")
         if event.type == "interrupt":
-            targets = sorted(
-                set(
-                    await db.scalars(
-                        select(s.Rule.endpoint)
-                        .join(s.Endpoint, s.Rule.endpoint == s.Endpoint.id)
-                        .where(s.Rule.source == win.id, ~s.Endpoint.deleted)
+            # Lock *all* affected endpoints in the same order as presentation settlement.
+            # The event marker and all cancellations commit together.
+            keys = select(s.Rule.endpoint).where(s.Rule.source == win.id)
+            peers = {
+                peer.id: peer
+                for peer in await db.scalars(
+                    select(s.Endpoint)
+                    .where(
+                        s.Endpoint.id.in_(keys),
+                        s.Endpoint.actor_id == settings.actor_id,
+                        ~s.Endpoint.deleted,
                     )
+                    .order_by(s.Endpoint.id)
+                    .with_for_update()
+                    .execution_options(populate_existing=True)
+                )
+            }
+            s.require(key in peers)
+            s.connected(peers[key], lease)
+            fresh = await db.get(s.Rule, rule.id, populate_existing=True)
+            if not fresh or fresh.source != win.id or fresh.policy != "allow":
+                raise s.Rejected("输入未授权")
+            await s.bound(db, peers[key], fresh)
+            ack = {"type": "interrupt.accepted", "event_id": event.event_id}
+            marker = digest(["universal.interrupt", key, event.capability, event.event_id])
+            if await db.get(IdempotencyKey, marker):
+                return ack
+            db.add(
+                IdempotencyKey(
+                    id=marker, scope="universal.interrupt", key=marker, result_ref=win.id
                 )
             )
-            source = win.id
+            turns = await db.scalars(
+                select(Turn.id).where(
+                    Turn.window_id == win.id,
+                    Turn.created_at <= cutoff,
+                    Turn.state.in_(("pending", "streaming")),
+                )
+            )
+            for tid in turns:
+                if not event.turn_id or event.turn_id == tid:
+                    stamp = s.stop_key(win.id, tid)
+                    if not await db.get(IdempotencyKey, stamp):
+                        db.add(
+                            IdempotencyKey(
+                                id=stamp, scope="universal.stopped", key=stamp, result_ref=tid
+                            )
+                        )
+            for op in await db.scalars(
+                select(s.Call).where(
+                    s.Call.source == win.id,
+                    s.Call.endpoint.in_(peers.keys()),
+                    s.Call.created_at <= cutoff,
+                    s.Call.state.in_((*s.PENDING, *s.SENT)),
+                )
+            ):
+                if (not event.turn_id or op.turn_id == event.turn_id) and op.context["kind"] in (
+                    "action",
+                    "speech",
+                    "display",
+                ):
+                    s.stop(op, peers[op.endpoint])
+            return ack
         else:
             s.require(event.text.strip())
             scope = (rule.id, rule.version, rule.binding, key, lease)
@@ -146,20 +200,6 @@ async def input_event(app, key, lease, event: Input):
                 "event_id": event.event_id,
                 "turn_id": accepted.turn_id,
             }
-    # One endpoint lock at a time. Interrupt only presentation, never recall a sent message.
-    for target in targets:
-        async with session_scope() as db:
-            ep = await s.endpoint(db, settings.actor_id, target)
-            for op in await db.scalars(
-                select(s.Call).where(
-                    s.Call.endpoint == target,
-                    s.Call.source == source,
-                    s.Call.state.in_((*s.PENDING, *s.SENT)),
-                )
-            ):
-                if op.context["kind"] in ("action", "speech", "display"):
-                    s.stop(op, ep)
-    return {"type": "interrupt.accepted"}
 
 
 async def dispatch(app, key, lease, body, *, conn=None):

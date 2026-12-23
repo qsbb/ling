@@ -151,6 +151,7 @@ class Receipt(Strict):
 class Input(Strict):
     type: Literal["input.final", "interrupt"]
     event_id: Key
+    turn_id: Key | None = None
     capability: Key
     text: str = Field(default="", max_length=8000)
 

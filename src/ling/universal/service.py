@@ -294,6 +294,17 @@ async def grant(db, ep: Endpoint, g: Grant):
     return rule
 
 
+def stop_key(source, tid):
+    return digest(["universal.stopped", source, tid])
+
+
+async def presenting(db, source, tid, kind):
+    from ling.infra.models import IdempotencyKey
+
+    if kind in ("action", "speech", "display"):
+        require(not await db.get(IdempotencyKey, stop_key(source, tid)), "此轮已打断")
+
+
 async def check_turn(db, source, tid, attempt):
     if attempt:
         turn = await db.get(Turn, tid, populate_existing=True)
@@ -356,6 +367,7 @@ async def enqueue(
     cap = await bound(db, ep, rule)
     kind = cap["kind"]
     require(kind != "input")
+    await presenting(db, rule.source, tid, kind)
     if tid.startswith("activity:"):
         require(rule.policy == "allow_activity")
     if kind in ("tool", "message") or tid.startswith("activity:"):
@@ -413,6 +425,7 @@ async def current(db, settings, ep, op):
     require(permit(settings, op.source) == ctx["gate"] and op.expires > utcnow())
     if cap["kind"] in ("tool", "message") or op.turn_id.startswith("activity:"):
         require((await published_dialogue_policy(db)).tools_enabled)
+    await presenting(db, op.source, op.turn_id, ctx["kind"])
     state = await check_turn(db, op.source, op.turn_id, ctx["attempt"])
     return state
 

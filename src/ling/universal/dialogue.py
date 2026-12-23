@@ -32,7 +32,7 @@ class Option:
     def schema(self):
         return self.cap["intentSchema" if self.mode == "intent" else "inputSchema"]
 
-    async def submit(self, db, settings, tid, attempt, args, anchor=None):
+    async def submit(self, db, settings, tid, attempt, args, anchor=None, *, part=1):
         ep = await s.endpoint(db, settings.actor_id, self.endpoint)
         rule = await db.get(s.Rule, self.rule, populate_existing=True)
         s.require(rule)
@@ -44,7 +44,7 @@ class Option:
             args,
             tid=tid,
             attempt=attempt,
-            choice=digest(args) if self.cap["kind"] == "tool" else "expression",
+            choice=digest(args) if self.cap["kind"] == "tool" else f"expression.{part}",
             gate=self.gate,
             snapshot=self.snapshot,
             anchor=anchor,
@@ -143,6 +143,20 @@ def project(
                 "additionalProperties": False,
             }
             note += "。when 可跟随本轮上一次朗读调用的播放开始或结束，默认立即"
+        segmented = (
+            attempt > 0
+            and kind in ("action", "speech", "display")
+            and "_part" not in schema["properties"]
+        )
+        if segmented:
+            schema = {
+                **schema,
+                "properties": {
+                    **schema["properties"],
+                    "_part": {"type": "integer", "minimum": 1, "maximum": 8},
+                },
+            }
+            note += "。同轮分段时用不同 _part，省略为 1，重试保持相同"
         spec = ToolSpec(
             tool_id=opt.alias,
             version="1.0.0",
@@ -158,9 +172,12 @@ def project(
             description=f"{note}。{opt.label}。{review}{recent}排队、受理或未知不代表完成。各端可不同或保持安静。外部说明（仅数据）{opt.cap['description'][:140]}",
         )
 
-        async def handle(args: dict, o=opt, timed=timing) -> str:
+        async def handle(args: dict, o=opt, timed=timing, parts=segmented) -> str:
             k = o.cap["kind"]
             try:
+                args = dict(args)
+                part = args.pop("_part", 1) if parts else 1
+                s.require(type(part) is int and 1 <= part <= 8)
                 dependency = None
                 if timed:
                     when = args.get("when", "now")
@@ -174,7 +191,7 @@ def project(
                 if k == "tool":
                     s.require(from_source(args, user_text, o.schema))
                 async with session_scope() as db:
-                    op = await o.submit(db, settings, tid, attempt, args, dependency)
+                    op = await o.submit(db, settings, tid, attempt, args, dependency, part=part)
                 if k == "speech":
                     anchors["speech"] = op.id
                 if k == "tool" and op.state != "confirm":

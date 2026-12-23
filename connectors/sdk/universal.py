@@ -59,7 +59,7 @@ class Client:
     def headers(self):
         return {"Authorization": "Bearer " + self.token} if self.token else {}
 
-    async def event(self, capability, text=None, event_id=None):
+    async def event(self, capability, text=None, event_id=None, *, turn_id=None):
         if not self.link or not self.ready.is_set():
             raise RuntimeError("device offline")
         frame = dict(
@@ -69,6 +69,8 @@ class Client:
         )
         if text is not None:
             frame["text"] = text
+        if turn_id and text is None:
+            frame["turn_id"] = turn_id
         await self.link(frame)
         return frame["event_id"]
 
