@@ -420,12 +420,22 @@ async def record(
     return True
 
 
+def authored_receipt():
+    """A delivered action can start a review, but its words cannot support it."""
+    from ling.domains.conversation.context_sources import delivered_reply
+
+    return delivered_reply() & Message.memory_hidden_at.is_(None) & (
+        func.array_to_string(Message.context_sources, ",").op("~")("(^|,)relationship_setting:")
+    )
+
+
 async def revise(
     db: AsyncSession, *, subject_id: str, window: Window, source: Message, reply: Message,
     previous: Reflection, note: str, policy: MemoryPolicy,
     group_sources: frozenset[str] = frozenset(), persona_id: str | None = None,
     poll: bool = False, other: Reflection | None = None,
     additional_sources: tuple[str, ...] = (), recalled: tuple[Reflection, ...] = (),
+    input_only: bool = False,
 ) -> bool:
     """Publish under the subject and window locks. Never rebind the poll original."""
     turn_id = reply.turn_id
@@ -450,8 +460,12 @@ async def revise(
         persona_id=persona_id, group=previous.group, local=poll,
     ):
         return False
+    if input_only and not await db.scalar(select(Message.id).where(
+        Message.id == reply.id, Message.window_id == window.id, Message.turn_id == turn_id, authored_receipt(),
+    )):
+        return False
     context = []
-    for ref in reply.context_sources or []:
+    for ref in (() if input_only else reply.context_sources or []):
         original = message_ref(ref, window, group_sources)
         if original is None:
             return False
@@ -461,7 +475,9 @@ async def revise(
         return False
     _, proof = access
     # Both optional outputs from one prompt inherit all of that prompt's evidence.
-    sources = [f"message:{source.id}", f"message:{reply.id}"]
+    sources = [f"message:{source.id}"]
+    if not input_only:
+        sources.append(f"message:{reply.id}")
     sources.extend(f"message:{key}" for key in additional_sources)
     if poll and source.id not in group_sources:
         sources.append(f"poll:{source.id}")
@@ -478,7 +494,9 @@ async def revise(
     # Inheriting a group's proofs can include many people. Require the specific
     # original, not merely any one of those members, to have spoken this time.
     original_source = next((msg for msg in material if msg.id == source.id and msg.role == "user"), None)
-    if not original_source or not any(msg.id == reply.id and msg.role == "actor" for msg in material):
+    if not original_source or (not input_only and not any(
+        msg.id == reply.id and msg.role == "actor" for msg in material
+    )):
         return False
     if window.visibility == "group_scope" and original_source.sender_subject_id != subject_id:
         return False

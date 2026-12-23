@@ -14,18 +14,30 @@ from ling.domains.memory.gist_store import uses_projection as uses_gist
 from ling.infra.models import Message, Window
 from ling.kernel.group_history import verified_history
 from ling.kernel.handoff import HandoffService
+from ling.kernel.relationship_setting import PREFIX, background
 from ling.ports.channel import ChannelConnector
 from ling.settings.service import published_memory_policy
 
 
 def uses_projection(sources: Collection[str]) -> bool:
-    return uses_gist(sources) or any(ref.startswith(("handoff:", CURRENT_FACT_PREFIX)) for ref in sources)
+    return uses_gist(sources) or any(ref.startswith(("handoff:", CURRENT_FACT_PREFIX, PREFIX)) for ref in sources)
 
 
 async def projections_current(
     session: AsyncSession, *, sources: Collection[str], subject_id: str, window_id: str,
     group_sources: frozenset[str] | None = None,
 ) -> bool:
+    authored = {ref for ref in sources if ref.startswith(PREFIX)}
+    if authored:
+        target = await session.get(Window, window_id, populate_existing=True)
+        if target is None:
+            return False
+        setting = await background(
+            session, actor_id=target.actor_id, window_id=window_id, subject_id=subject_id,
+            group=target.visibility == "group_scope",
+        )
+        if not setting or authored != {setting.source}:
+            return False
     handoffs = [ref for ref in sources if ref.startswith("handoff:")]
     if handoffs:
         target = await session.get(Window, window_id, populate_existing=True)
@@ -44,7 +56,7 @@ async def projections_current(
     ):
         return False
     if not uses_gist(sources):
-        return bool(handoffs) or facts
+        return bool(authored or handoffs) or facts
     return await gists_current(
         session, sources=sources, subject_id=subject_id, window_id=window_id, group_sources=group_sources,
     )

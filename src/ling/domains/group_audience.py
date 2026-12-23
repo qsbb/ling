@@ -32,6 +32,14 @@ GROUP_CHANNELS = frozenset({"onebot", "qqbot"})
 UNVERIFIED_GROUP_BINDING = "unverified"
 
 
+def group_address(window: Window) -> tuple[str, str, str, str] | None:
+    if (window.archived or window.visibility != "group_scope" or window.channel not in GROUP_CHANNELS
+            or window.origin_status != "known" or window.origin_scope != window.channel
+            or not window.origin_instance_id or not window.connector_window_ref):
+        return None
+    return window.actor_id, window.channel, window.origin_instance_id, window.connector_window_ref
+
+
 class GroupBinding(NamedTuple):
     proof: str
     persona_id: str

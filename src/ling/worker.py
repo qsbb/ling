@@ -631,6 +631,7 @@ async def handle_memory_extract(payload: dict) -> None:
         return
 
     statement_id: str | None = None
+    input_only_id = None
     async with session_scope() as session:
         # 策略**现读**已发布修订：每个 outbox 事件一次事务，没有轮次快照可继承。
         # 不传的话写入的留期一律落回列默认 365，设置页的 max_retention_days
@@ -711,7 +712,14 @@ async def handle_memory_extract(payload: dict) -> None:
                     Message.turn_id == turn_id, Message.window_id == window_id,
                     usable_reply(),
                 ).order_by(Message.sequence.desc()).limit(1)) or ""
-            if poll_id and not actor_text:
+            # Do not let a reply shaped by a setting corroborate that setting.
+            # The speaker's own message remains an independent observation.
+            input_only_id = await session.scalar(select(Message.id).where(
+                Message.turn_id == turn_id, Message.window_id == window_id, review.authored_receipt(),
+            ).order_by(Message.sequence.desc()).limit(1))
+            if input_only_id:
+                actor_text = ""
+            if poll_id and not actor_text and not input_only_id:
                 return
             from ling.domains.memory.experience import has_forward_preview
 
@@ -788,11 +796,16 @@ async def handle_memory_extract(payload: dict) -> None:
         review_persona = None
         review_reply_id = None
         if (
-            can_review and source is not None and window is not None and actor_text and not source.context_sources
+            can_review and source is not None and window is not None and (actor_text or input_only_id)
+            and not source.context_sources
             and is_group == is_group_visibility(window.visibility) and not source.recovery_record_only
         ):
             # Only an observed reply to this speaker is evidence.
-            if is_group:
+            if input_only_id:
+                review_reply_id = input_only_id
+                actor_text = ""
+                choices = ()
+            elif is_group:
                 exchange = list(await session.scalars(select(Message).where(
                     Message.turn_id == turn_id, Message.window_id == window_id,
                     Message.text == actor_text, usable_reply(),
@@ -823,7 +836,8 @@ async def handle_memory_extract(payload: dict) -> None:
                         options["relationship"] = previous_view
                         options["joint_revision"] = cfg.revision
                         recalled = await review.recalled_habits(
-                            session, window=window, subject_id=subject_id, reply=exchange[0] if is_group else reply,
+                            session, window=window, subject_id=subject_id,
+                            reply=None if input_only_id else exchange[0] if is_group else reply,
                             policy=service.policy, personal=previous_view, collective=group_view,
                             group_sources=group_sources, local=bool(poll_id),
                         )
@@ -896,7 +910,8 @@ async def handle_memory_extract(payload: dict) -> None:
             ):
                 revisions = []
                 choices = ()
-            elif needs_receipt and not is_group and window.channel != "web" and window.subject_id == subject_id:
+            elif (not input_only_id and needs_receipt and not is_group
+                  and window.channel != "web" and window.subject_id == subject_id):
                 # A group-only statement has no safe audience in the legacy
                 # self-canon store, which only supports private or public.
                 record_private_statement = True
@@ -907,7 +922,8 @@ async def handle_memory_extract(payload: dict) -> None:
         ):
             observed = await session.scalar(select(Message).where(
                 Message.id == review_reply_id, Message.turn_id == turn_id,
-                Message.window_id == window_id, Message.text == actor_text, usable_reply(),
+                Message.window_id == window_id,
+                review.authored_receipt() if input_only_id else and_(Message.text == actor_text, usable_reply()),
             ).execution_options(populate_existing=True).with_for_update())
             if observed is not None:
                 await session.refresh(window, with_for_update=True)
@@ -934,7 +950,7 @@ async def handle_memory_extract(payload: dict) -> None:
                             previous=before, note=revision.note, persona_id=review_persona,
                             policy=policy, group_sources=group_sources, poll=bool(poll_id),
                             other=previous_view if revision.group else group_view,
-                            recalled=options.get("recalled", ()),
+                            recalled=options.get("recalled", ()), input_only=bool(input_only_id),
                         )
                 if valid and record_private_statement and observed.delivery_confirmed_at is not None:
                     from ling.domains.memory.purge import has_open_purge

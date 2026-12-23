@@ -7,10 +7,12 @@ from httpx import ASGITransport, AsyncClient
 
 from ling.domains.identity.service import IdentityService
 from ling.infra.db import session_scope
+from tests.integration.test_exchange_reflection import exchange as exchange  # noqa: F401
 from tests.integration.test_group_participation_acceptance import MENTION, PASS
 from tests.integration.test_group_participation_acceptance import room as room  # noqa: F401
 from tests.integration.test_group_participation_reflection import _configure
 from tests.integration.test_natural_person_profile import path, update
+from tests.integration.test_relationship_reflection import extractor as extractor  # noqa: F401
 
 pytestmark = pytest.mark.w0_web
 BASE = "/v1/relationship/settings/"
@@ -80,3 +82,331 @@ async def test_group_roster_is_independent_of_reflection(room):
     assert (await client.get(BASE + "group/" + room.env.subject_id)).status_code == 404
     assert (await save(client, url, "过长" * 150)).status_code == 422
     assert (await client.get(url)).json()["relationship"] == "画室"
+
+
+RELATION = "从小一起画画的朋友_831"
+IMPRESSION = "会把草稿给我看_832"
+COLLECTIVE = "我常回来的画室_833"
+
+
+def capture_prompts(env, monkeypatch):
+    prompts = []
+    original = env.app.state.router.stream
+
+    async def capture(config, *, profile, messages, **kwargs):
+        prompts.append("\n".join(str(m.content) for m in messages))
+        async for item in original(config, profile=profile, messages=messages, **kwargs):
+            yield item
+
+    monkeypatch.setattr(env.app.state.router, "stream", capture)
+    return prompts
+
+
+async def test_short_greeting_reloads_each_field_and_invalidates_late_replies(logged_in, monkeypatch):
+    from sqlalchemy import select
+
+    from ling.infra.models import Message
+    from ling.kernel.pending_reply import pending_sources_current
+    from tests.integration.test_memory_pipeline import _send
+
+    env = logged_in
+    client = env.client
+    prompts = capture_prompts(env, monkeypatch)
+    url = BASE + "person/" + env.subject_id
+    wid = (await client.post("/v1/sessions", json={"title": "画画"})).json()["session_id"]
+    last = None
+
+    async def valid(message):
+        async with session_scope() as db:
+            return await pending_sources_current(
+                db, wid, message.id, env.subject_id, tuple(message.context_sources), None,
+            )
+
+    for rel, impression in ((RELATION, ""), ("", IMPRESSION), (RELATION, IMPRESSION), ("", "")):
+        assert (await save(client, url, rel, impression)).status_code == 200
+        if last:
+            assert not await valid(last)
+        prompts.clear()
+        await _send(client, wid, "在吗")
+        assert prompts
+        assert max(p.count(RELATION) for p in prompts) == int(bool(rel))
+        assert max(p.count(IMPRESSION) for p in prompts) == int(bool(impression))
+        async with session_scope() as db:
+            last = await db.scalar(select(Message).where(
+                Message.window_id == wid, Message.role == "actor",
+            ).order_by(Message.sequence.desc()).limit(1))
+            assert last and last.state == "completed"
+        if rel or impression:
+            assert await valid(last)
+
+
+@pytest.mark.usefixtures("enabled_group_replies")
+async def test_verified_cross_device_and_group_are_separate(logged_in, monkeypatch):
+    from ling.domains.awareness.service import AwarenessService, IsolationMode
+    from ling.domains.consent.service import ConsentService
+    from tests.integration.test_onebot_loop import (
+        GROUP,
+        FakeOneBot,
+        _bind,
+        _event_body,
+        _install,
+        _post,
+    )
+
+    env = logged_in
+    _install(env, FakeOneBot())
+    await _bind(env)
+    prompts = capture_prompts(env, monkeypatch)
+    assert (await save(env.client, BASE + "person/" + env.subject_id, RELATION)).status_code == 200
+
+    async def request(mid, **kwargs):
+        prompts.clear()
+        res = await _post(env, _event_body(message_id=mid, message="[CQ:at,qq=10001]看看这张画", **kwargs))
+        assert res.status_code == 200 and res.json()["delivered"], res.text
+        assert prompts
+        return "\n".join(prompts)
+
+    assert RELATION not in await request(83951)
+    async with session_scope() as db:
+        await ConsentService(db).grant(subject_id=env.subject_id, scope="memory.cross_device")
+        await AwarenessService(db).set_mode(env.subject_id, IsolationMode.continuous)
+    assert RELATION in await request(83952)
+    group = dict(message_type="group", sub_type="normal", group_id=int(GROUP))
+    assert RELATION not in await request(83953, **group)
+    wid = (await env.client.get(GROUPS)).json()["items"][0]["id"]
+    assert (await save(env.client, BASE + "group/" + wid, COLLECTIVE)).status_code == 200
+    actual = await request(83954, **group)
+    assert COLLECTIVE in actual and RELATION not in actual
+    assert all(p.count(COLLECTIVE) <= 1 for p in prompts)
+    async with session_scope() as db:
+        await AwarenessService(db).set_mode(env.subject_id, IsolationMode.sealed)
+    private = await request(83955)
+    assert RELATION not in private and COLLECTIVE not in private
+
+
+@pytest.mark.parametrize("poll", [False, True])
+async def test_no_cross_group_choice_or_account_reuse(room, poll):
+    from ling.infra.models import ConnectorInstance, Window
+    from ling.kernel.relationship_setting import background
+
+    await _configure(room)
+    if poll:
+        assert (await room.offer(83910, "看画？"))["decision"] == "deferred_attention"
+    else:
+        await room.choose(83910, MENTION + "看画？", PASS)
+    client = room.env.client
+    wid = (await client.get(GROUPS)).json()["items"][0]["id"]
+    url = BASE + "group/" + wid
+    assert (await save(client, url, COLLECTIVE)).status_code == 200
+    _, actual = await room.choose(83911, ("" if poll else MENTION) + "这是我的画", PASS, poll=poll)
+    assert actual.count(COLLECTIVE) == 1 and all(COLLECTIVE not in raw for raw in room.outside)
+    _, other = await room.choose(83912, MENTION + "另一张", PASS, group="100200399")
+    assert COLLECTIVE not in other
+    async with session_scope() as db:
+        w = await db.get_one(Window, wid)
+        args = dict(actor_id=w.actor_id, window_id=wid, subject_id=None, group=True)
+        assert await background(db, **args)
+        db.add(ConnectorInstance(scope="onebot", instance_id="another", display_name="同群另一账号"))
+        await db.flush()
+        w.origin_instance_id = "another"
+        assert not await background(db, **args)
+        await db.rollback()
+    assert (await save(client, url)).status_code == 200
+    _, cleared = await room.choose(83913, MENTION + "最后一张", PASS)
+    assert COLLECTIVE not in cleared
+
+
+async def test_setting_does_not_block_independent_revision(logged_in, extractor):
+    import json
+
+    from ling import worker
+    from tests.integration.test_relationship_reflection import _packet
+
+    client = logged_in.client
+    wid = (await client.post("/v1/sessions", json={"title": "看草稿"})).json()["session_id"]
+    url = BASE + "person/" + logged_in.subject_id
+    assert (await save(client, url, RELATION, IMPRESSION)).status_code == 200
+    packet = await _packet(logged_in, wid, "这次我只想和你分享，不想改图。")
+    extractor.answer = json.dumps([{"relationship": {"view": "这次只听她分享。"}}], ensure_ascii=False)
+    await worker.handle_memory_extract(packet)
+    assert (await save(client, url)).status_code == 200
+    api = "/v1/relationship/reflections"
+    [scope] = (await client.get(api)).json()["scopes"]
+    detail = (await client.get(api + "/" + scope["scope_id"])).json()
+    assert detail["current"]["nodes"][0]["text"] == "这次只听她分享。"
+    assert RELATION not in str(detail) and IMPRESSION not in str(detail)
+
+
+async def test_author_background_only_reaches_the_selected_contact(logged_in, monkeypatch):
+    from ling import worker
+    from tests.integration.test_scheduled_contact import (
+        START,
+        _clock,
+        _plan,
+        _prepare,
+        _sent,
+        _slot,
+    )
+
+    router = await _prepare(logged_in, monkeypatch)
+    assert (await save(logged_in.client, BASE + "person/friend", RELATION)).status_code == 200
+    # The original fixture chooses by the retired note. Select a contact
+    # using the remaining independent card, without relying on that hint.
+    def choose(snapshot, people):
+        friend = next(key for key, card in people.items() if "甲的特别印象" not in str(card))
+        return {"segments": [_slot(START, "想问问挑杯子的诀窍", friend)]}
+
+    router.schedule = choose
+    await _plan()
+    assert RELATION not in str(router.plans) and "会挑杯子" not in str(router.plans)
+    _clock(monkeypatch, START)
+    await worker.handle_proactive_draft({})
+    assert RELATION in str(router.drafts)
+    assert (await save(logged_in.client, BASE + "person/friend")).status_code == 200
+    await worker.handle_proactive_dispatch({})
+    assert not await _sent()
+
+
+async def test_private_choice_and_explicit_review_use_distinct_material(exchange):
+    from ling.kernel.autonomy import AutonomyTurnService, make_situation_reader
+    from tests.integration.test_autonomy_choice import _Config, _private
+    from tests.integration.test_exchange_reflection import (
+        SUBJECT,
+        VIEW,
+        configure,
+        current_note,
+        drain,
+        extract,
+    )
+
+    env, wid, model = exchange
+    await configure(env, "explicit")
+    url = BASE + "person/" + env.subject_id
+    assert (await save(env.client, url, RELATION, IMPRESSION)).status_code == 200
+    async with session_scope() as db:
+        service = AutonomyTurnService(
+            router=model, config_reader=_Config(),
+            situation_reader=make_situation_reader(
+                db, actor_id=env.settings.actor_id, window_id=wid, subject_id=env.subject_id,
+                persona_id=env.settings.persona_id,
+            ),
+        )
+        await service.choose(_private(), text="又写了几行")
+    assert model.prompts[-1][1].count(RELATION) == 1
+    await extract(env, wid)
+    assert (await save(env.client, url)).status_code == 200
+    await drain()
+    assert VIEW in await current_note(env, wid)
+    [prompt] = [p for role, p in model.prompts if role == "reflection"]
+    assert SUBJECT in prompt and RELATION not in prompt and model.reply not in prompt
+    assert "选择沉默" not in prompt
+
+
+async def test_late_web_response_cannot_escape_after_edit(exchange):
+    from sqlalchemy import select
+
+    from ling.infra.models import Message
+    from tests.integration.test_memory_pipeline import _send
+
+    env, wid, model = exchange
+    model.block = "dialogue.fast"
+    model.resume.clear()
+    url = BASE + "person/" + env.subject_id
+    assert (await save(env.client, url, RELATION)).status_code == 200
+    task = asyncio.create_task(_send(env.client, wid, "我的画怎么样"))
+    try:
+        await asyncio.wait_for(model.read.wait(), 10)
+        assert RELATION in model.prompts[-1][1]
+        assert (await asyncio.wait_for(save(env.client, url), 5)).status_code == 200
+    finally:
+        model.resume.set()
+        events = await task
+    assert model.reply not in str(events)
+    async with session_scope() as db:
+        assert not await db.scalar(select(Message.id).where(
+            Message.window_id == wid, Message.role == "actor", Message.state == "completed",
+            Message.text == model.reply,
+        ))
+
+
+async def test_focused_group_model_only_sees_its_own_background(room):
+    from types import SimpleNamespace
+
+    from ling.domains.conversation.service import ConversationService
+    from ling.kernel.group_focus import make_focused_chooser
+    from ling.models.router import StreamOutcome
+    from ling.ports.model import ModelChunk
+
+    await _configure(room)
+    await room.choose(83920, MENTION + "看画？", PASS)
+    env = room.env
+    wid = (await env.client.get(GROUPS)).json()["items"][0]["id"]
+    assert (await save(env.client, BASE + "group/" + wid, COLLECTIVE)).status_code == 200
+    assert (await save(env.client, BASE + "person/" + env.subject_id, RELATION)).status_code == 200
+    prompts = []
+
+    class Router:
+        async def stream(self, config, *, messages, **kwargs):
+            prompts.append(str([m.content for m in messages]))
+            text = '{"action":"pass"}'
+            yield ModelChunk(delta=text, done=True, finish_reason="stop"), StreamOutcome(text=text)
+
+    async with session_scope() as db:
+        conversation = ConversationService(db, actor_id=env.settings.actor_id)
+        candidate = await conversation.add_message(wid, role="user", text="看看这张", sender_subject_id=env.subject_id)
+        chooser = make_focused_chooser(
+            session=db, window_id=wid, router=Router(), persona_id=None,
+            config=SimpleNamespace(dialogue=SimpleNamespace(group_turn_budget=3)),
+        )
+        await chooser([candidate], {})
+    [prompt] = prompts
+    assert prompt.count(COLLECTIVE) == 1 and RELATION not in prompt
+
+
+@pytest.mark.parametrize("change", [False, True])
+async def test_author_background_rechecked_between_decision_and_draft(logged_in, monkeypatch, change):
+    from sqlalchemy import select
+
+    from ling import worker
+    from ling.infra.models import Message
+    from tests.integration.test_autonomous_agenda_contact import ContactRouter, _window
+    from tests.integration.test_scheduled_contact import START, _clock, _sent
+
+    await _window(logged_in, monkeypatch)
+    url = BASE + "person/friend"
+    assert (await save(logged_in.client, url, RELATION)).status_code == 200
+
+    async def edit():
+        assert (await save(logged_in.client, url)).status_code == 200
+
+    router = ContactRouter(on_decision=edit if change else None)
+    monkeypatch.setattr(worker, "_MEMORY_ROUTER", router)
+    _clock(monkeypatch, START)
+    await worker.handle_scheduled_contact({})
+    assert RELATION in str(router.requests[0])
+    if change:
+        assert len(router.requests) == 1 and not await _sent()
+    else:
+        assert RELATION in str(router.requests[1])
+        assert await _sent()
+        async with session_scope() as db:
+            refs = await db.scalar(select(Message.context_sources).where(
+                Message.window_id == "b", Message.role == "actor",
+            ))
+        assert any(r.startswith("relationship_setting:") for r in refs)
+
+
+def test_under_budget_pressure_drop_whole_author_note_before_a_correction(monkeypatch):
+    from ling.contracts.v1 import ContextContribution, Origin, Visibility
+    from ling.kernel import context
+
+    clarification = ContextContribution(
+        lane="relationship", text="这次只想分享", token_budget=1200,
+        visibility=Visibility.subject_private, origin=Origin.user_statement,
+    )
+    note = clarification.model_copy(update={
+        "source_event_ids": ["relationship_setting:old"], "text": "会打趣，谈家事时除外",
+    })
+    limit = len(clarification.text)
+    monkeypatch.setattr(context, "_total_soft_hard", lambda: (limit, limit))
+    assert context._apply_total_budget([clarification, note], {}) == [clarification]

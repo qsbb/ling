@@ -2,16 +2,9 @@
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from ling.domains.group_audience import group_address as address
 from ling.infra.group_jargon import GroupWindowAdvice
 from ling.infra.models import Window
-
-
-def address(window: Window) -> tuple[str, str, str, str] | None:
-    if (window.archived or window.visibility != "group_scope" or window.channel not in {"onebot", "qqbot"}
-            or window.origin_status != "known" or window.origin_scope != window.channel
-            or not window.origin_instance_id or not window.connector_window_ref):
-        return None
-    return window.actor_id, window.channel, window.origin_instance_id, window.connector_window_ref
 
 
 async def read_advice(db: AsyncSession, window: Window) -> GroupWindowAdvice | None:

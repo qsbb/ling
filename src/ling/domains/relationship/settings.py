@@ -5,7 +5,7 @@ from __future__ import annotations
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from ling.domains.memory.group_advice import address
+from ling.domains.group_audience import group_address as address
 from ling.infra.models import ConnectorInstance, RelationshipSetting, Window
 
 

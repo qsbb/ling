@@ -13,7 +13,7 @@ from ling.api.deps import DbSession, SettingsDep
 from ling.api.errors import LingError, not_found
 from ling.api.guards import OwnerAuth, OwnerWriteAction
 from ling.contracts.v1 import ErrorCode
-from ling.domains.memory.group_advice import address
+from ling.domains.group_audience import group_address as address
 from ling.domains.relationship.settings import current_setting, group_windows
 from ling.infra.memory_privacy import has_open_purge
 from ling.infra.models import NaturalPersonProfile, RelationshipSetting, Subject, Window

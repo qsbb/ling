@@ -1899,6 +1899,8 @@ class TurnCoordinator:
                             session, window, persona_id=persona_id,
                             allow_note=bool(audience and audience.mode is not IsolationMode.sealed
                                                and self._unified_actions),
+                            setting_source=next((ref for ref in compiled.context_sources
+                                                 if ref.startswith("relationship_setting:")), None),
                             visible_ids=shown, page_quotes=qq_browse.viewport.page_quotes,
                             limit=config.dialogue.group_turn_budget,
                             history=tuple(m.content for m in messages if m.role == "assistant"),
@@ -4316,7 +4318,8 @@ class TurnCoordinator:
             )
         if (group_seen and state is TurnState.completed and handled_as == "silence" and chosen
                 and chosen.participation and not worldbook_private and all(
-                    ref.startswith(("message:", "shared:")) and ref.partition(":")[2] in group_seen
+                    ref.startswith("relationship_setting:")
+                    or (ref.startswith(("message:", "shared:")) and ref.partition(":")[2] in group_seen)
                     for ref in context_sources
                 )):
             try:
@@ -4340,7 +4343,9 @@ class TurnCoordinator:
         if (private_choice is not None and state is TurnState.completed
                 and (handled_as == "silence" or has_output)):
             silent = handled_as == "silence"
-            if silent and derive_input_facts and not worldbook_private and not context_sources:
+            if silent and derive_input_facts and not worldbook_private and all(
+                ref.startswith("relationship_setting:") for ref in context_sources
+            ):
                 from ling.kernel.exchange_reflection import offer_silence
 
                 try:

@@ -285,9 +285,17 @@ async def _share_context_now(session: AsyncSession, row: ProactiveOpportunity, i
     refs = {"message_id": latest.id if latest else None, "activity_id": current.activity_id if current else None}
     if item.experience:
         refs["experience"] = item.experience
+    from ling.kernel.relationship_setting import background
+
+    setting = await background(
+        session, actor_id=row.actor_id, window_id=item.window.id, subject_id=row.subject_id, group=False,
+    )
+    if setting:
+        refs["relationship_setting"] = setting.source
     return ActivityDraftInput(
         refs,
         {
+            **({"作者设定": setting.text} if setting else {}),
             "模拟活动": item.activity.kind,
             "地点": item.place.name,
             "结束时间": str(item.activity.ended_at),

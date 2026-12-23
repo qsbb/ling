@@ -35,7 +35,7 @@ def media_source_available(*, now: datetime) -> ColumnElement[bool]:
 
 def context_sources_available(
     owner: type[Message] | type[WindowContext], *, group_sources: Collection[str] = (),
-    delivery_projections: Collection[str] = (),
+    delivery_projections: Collection[str] = (), setting_source: str | None = None,
 ) -> ColumnElement[bool]:
     from ling.domains.knowledge.service import current_knowledge, knowledge_visible_to
 
@@ -106,17 +106,21 @@ def context_sources_available(
     # Only a retry of the original delivery has rechecked these exact revisions.
     # Ordinary history, including a new conversation, gets no such exception.
     available: ColumnElement[bool] = func.coalesce(valid, False)
+    # Only the same identified audience can see a reply influenced by the
+    # current setting. Summaries, review and cross-window recall get no grant.
+    if setting_source:
+        available = or_(available, (kind == "relationship_setting") & (refs.c.ref == setting_source))
     if delivery_projections:
         available = or_(
             available,
-            kind.in_(("gist", "gist_recent", "gist_original", "gist_plan", "handoff", "current_fact"))
+            kind.in_(("gist", "gist_recent", "gist_original", "gist_plan", "handoff", "current_fact", "relationship_setting"))
             & refs.c.ref.in_(delivery_projections),
         )
     invalid = select(refs.c.ref).where(~available).correlate(owner).exists()
     return owner.context_sources.is_(None) | ~invalid
 
 
-def visible_to_model(*, group_sources: Collection[str] = ()) -> ColumnElement[bool]:
+def visible_to_model(*, group_sources: Collection[str] = (), setting_source: str | None = None) -> ColumnElement[bool]:
     """**能进模型上下文的消息**的 SQL 条件（唯一判据，三处共用）。
 
     两种撤回的落点全在这里：
@@ -131,7 +135,7 @@ def visible_to_model(*, group_sources: Collection[str] = ()) -> ColumnElement[bo
     而且**只在特定入口**出现，最难查。
     """
     return Message.recovery_record_only.is_(False) & Message.memory_hidden_at.is_(None) & context_sources_available(
-        Message, group_sources=group_sources,
+        Message, group_sources=group_sources, setting_source=setting_source,
     ) & or_(
         Message.retracted_at.is_(None),
         Message.retracted_after_seen.is_(True),

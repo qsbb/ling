@@ -133,6 +133,7 @@ class Situation:
     attention_text: str = ""
     activity_text: str = ""
     group_relationship_hint: str = ""
+    authored_background: str = ""
 
     @property
     def energy_label(self) -> str:
@@ -351,7 +352,7 @@ class AutonomyTurnService:
                 if window:
                     group_view = await open_group(
                         group_session, window, persona_id=group_persona_id, allow_note=bool(group_sources),
-                        visible_ids=group_sources, limit=ctx.group_turn_budget,
+                        visible_ids=group_sources, limit=ctx.group_turn_budget, include_setting=True,
                     )
                     if group_view.snapshot.available:
                         prompt += NOTE_OPTIONS
@@ -393,7 +394,9 @@ class AutonomyTurnService:
         respond, reason, length, followup = verdict
         # Free-form explanations can quote the role's short-lived note. The choice,
         # not a duplicate of the note, belongs in persistent diagnostics.
-        if group_view and (group_view.snapshot.note or group_view.feedback.originals or "intention" in details):
+        if situation.authored_background or (group_view and (
+            group_view.setting_source or group_view.snapshot.note or group_view.feedback.originals or "intention" in details
+        )):
             reason = "选择参与" if respond else "选择暂不发言"
         return TurnChoice(
             respond=respond,
@@ -569,6 +572,8 @@ def _describe(
         if situation.affect_text:
             # 只陈述状态，不规定它该怎么用
             parts.append(f"我此刻的情绪：{situation.affect_text}")
+        if not ctx.is_group and situation.authored_background:
+            parts.append(situation.authored_background)
         if situation.relationship_hint:
             if ctx.group_page:
                 if ctx.group_speaker is not None:
@@ -983,6 +988,11 @@ def make_situation_reader(
             affect_text = "；".join(tones)
         except Exception as exc:  # noqa: BLE001 - 情绪读不到不影响判断
             logger.info("情绪读取失败: %s", type(exc).__name__)
+        from ling.kernel.relationship_setting import background
+
+        setting = await background(
+            session, actor_id=actor_id, window_id=window_id, subject_id=subject_id, group=False,  # type: ignore[arg-type]
+        ) if subject_id else None
         relationship_hint = ""
         group_relationship_hint = ""
         if subject_id:
@@ -1009,6 +1019,7 @@ def make_situation_reader(
             load_band=band,
             load_text=load_text,
             affect_text=affect_text,
+            authored_background=setting.text if setting else "",
             relationship_hint=relationship_hint,
             group_relationship_hint=group_relationship_hint,
             activity_text=activity_text,

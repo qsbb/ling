@@ -149,7 +149,7 @@ class Material:
         }
         if self.reply_text is None:
             observation["实际选择"] = "我看过这条消息并选择沉默，没有发送回复。"
-        else:
+        elif self.reply_text:
             observation["自己实际说过的话"] = self.reply_text[:3000]
         if self.collective:
             observation["对本群的旧看法"] = self.collective.note
@@ -307,9 +307,14 @@ async def _load(
             Message.turn_id == turn.id, completed_actor_message(group_sources=shared),
         ))
         if reply is None:
-            return None
-        refs.append(f"message:{reply.id}")
-        for ref in reply.context_sources or []:
+            if not await db.scalar(select(Message.id).where(
+                Message.id == payload["reply_id"], Message.window_id == window.id,
+                Message.turn_id == turn.id, review.authored_receipt(),
+            )):
+                return None
+        else:
+            refs.append(f"message:{reply.id}")
+        for ref in (reply.context_sources or [] if reply else []):
             context = review.message_ref(ref, window, shared)
             if not context:
                 return None
@@ -332,9 +337,12 @@ async def _load(
     ):
         return None
     persona = await reflection_persona(db, persona_id, group=group)
+    # None denotes actual silence. Empty text means a reply was delivered,
+    # but only the user's independent statement can be used for this review.
+    reply_text = reply.text if reply else "" if payload["reply_id"] else None
     if expected and (
         expected.recalled != recalled or expected.persona != persona or expected.source_text != source.text
-        or expected.reply_text != (reply.text if reply else None)
+        or expected.reply_text != reply_text
     ):
         return None
     originals: tuple[tuple[str, str], ...] = ()
@@ -355,7 +363,7 @@ async def _load(
         if any(raw.get(k) != v for k, v in originals):
             return None
     return Material(
-        previous, collective, persona_id, persona, source.text, reply.text if reply else None,
+        previous, collective, persona_id, persona, source.text, reply_text,
         group, tuple(dict.fromkeys(refs)), originals, config, window, source, reply, shared, recalled,
     )
 
@@ -463,7 +471,8 @@ async def run(
         else:
             applied = await review.record(
                 db, window=live.window, subject_id=subject, group=edit.group, task_id=payload["turn_id"],
-                note=edit.note, refs=(*live.references, "reason:observed_silence"),
+                note=edit.note, refs=(*live.references,
+                                          "reason:observed_silence" if live.reply_text is None else "reason:observed_input"),
             )
             if not applied:
                 task.result_ref = "stale"

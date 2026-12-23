@@ -1701,6 +1701,24 @@ class ContextCompiler:
             preference_scope,
             preferences,
         )
+        from ling.kernel.relationship_setting import PREFIX, background
+
+        setting = await background(
+            self._session, actor_id=self._actor_id, window_id=window_id, subject_id=subject_id,
+            group=is_group, snapshot=snapshot,
+        )
+        compiled_meta["relationship_setting"] = "unavailable"
+        if setting:
+            # Keep the full qualification or omit the entire earlier assumption.
+            budget = DEFAULT_BUDGETS["relationship"]
+            if len(setting.text) <= budget * 2:
+                contributions.append(ContextContribution(
+                    lane="relationship", origin=Origin.user_statement, visibility=Visibility(window_row.visibility),
+                    text=setting.text, source_event_ids=[setting.source], token_budget=budget,
+                ))
+            else:
+                compiled_meta["relationship_setting"] = "budget"
+                setting = None
 
         topic_boundaries: list[str] = []
         # 关系使用当前对象和窗口的证据。
@@ -2276,6 +2294,7 @@ class ContextCompiler:
                 before_sequence=cursor,
                 group_sources=group_memory_sources,
                 confirmed_replies=records_on_request or is_group,
+                setting_source=setting.source if setting else None,
             )
             if not page:
                 break
@@ -2797,6 +2816,9 @@ class ContextCompiler:
         contributions = _apply_total_budget(
             contributions, compiled_meta, preserve_static=self._coalesce_system,
         )
+        if setting:
+            used = any(setting.source in c.source_event_ids for c in contributions)
+            compiled_meta["relationship_setting"] = "injected" if used else "budget"
         if draft_selection is not None:
             if not any(c is draft_contribution for c in contributions):
                 draft_selection = None
@@ -3313,6 +3335,8 @@ class ContextCompiler:
                 contribution.lane in {"goals", "self_state"} and contribution in living_contributions
             ):
                 for ref in contribution.source_event_ids:
+                    if ref.startswith(PREFIX):
+                        context_sources.add(ref)
                     if ref.startswith("message:"):
                         # Only incoming messages have a platform history grant. The role's
                         # confirmed replies remain local references, linked to those originals.
@@ -3796,6 +3820,16 @@ def _apply_total_budget(
                 c for c in kept if _contribution_cache_tier(c) == "dynamic"
             ]
             total = sum(len(c.text) for c in kept)
+    # A setting is optional and cannot displace a recent clarification or
+    # lose a condition through the generic hard-limit tail truncation.
+    for entry in list(kept):
+        if total <= soft:
+            break
+        if any(ref.startswith("relationship_setting:") for ref in entry.source_event_ids):
+            kept.remove(entry)
+            total -= len(entry.text)
+            dropped.append(f"{entry.lane}:{len(entry.text)}")
+            dropped_detail.append((entry.lane, len(entry.text)))
     for lane in SACRIFICE_ORDER:
         if total <= soft:
             break

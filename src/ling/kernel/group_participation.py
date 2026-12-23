@@ -76,6 +76,7 @@ class GroupView:
     snapshot: IntentionSnapshot
     facts: str
     feedback: Feedback = Feedback()
+    setting_source: str | None = None
 
     def prompt(self) -> str:
         note = self.snapshot
@@ -184,13 +185,22 @@ async def _visible_changes(
 async def open_group(
     session: AsyncSession, window: Window, *, persona_id: str | None = None, allow_note: bool = True,
     visible_ids: Iterable[str] = (), page_quotes: Mapping[str, str] | None = None,
-    history: tuple[str, ...] = (),
+    history: tuple[str, ...] = (), include_setting: bool = False, setting_source: str | None = None,
     displayed_speech_ids: Iterable[str] | None = None, limit: GroupLimit = "unlimited",
 ) -> GroupView:
     from ling.kernel.inbound_intake import group_style_note
 
     visible_ids = tuple(visible_ids)
     facts = [(await participation_counts(session, window.id, minutes=period(limit))).describe()]
+    if include_setting:
+        from ling.kernel.relationship_setting import background
+
+        setting = await background(
+            session, actor_id=window.actor_id, window_id=window.id, subject_id=None, group=True,
+        )
+        if setting:
+            facts.append(setting.text)
+            setting_source = setting.source
     if changes := await _visible_changes(session, window, visible_ids, page_quotes):
         facts.append(changes)
     if style := await group_style_note(session, window):
@@ -212,7 +222,7 @@ async def open_group(
         )
         if feedback.text:
             facts.append(feedback.text)
-    return GroupView(snapshot, "\n".join(facts), feedback)
+    return GroupView(snapshot, "\n".join(facts), feedback, setting_source)
 
 
 async def apply_choice(
@@ -220,6 +230,14 @@ async def apply_choice(
     intention: object, sources: Iterable[str], decision_id: str | None = None,
 ) -> bool:
     """Only explicit choices alter focus. A wait is for new evidence, never a timed post."""
+    if view.setting_source:
+        from ling.kernel.relationship_setting import background
+
+        current = await background(session, actor_id=window.actor_id, window_id=window.id, subject_id=None, group=True)
+        if not current or current.source != view.setting_source:
+            return False
+        # A free-text intention could repeat the author's note after it is cleared.
+        intention = None
     if not await still_visible(session, window, view.feedback, view.snapshot.binding):
         return False
     ids = tuple(dict.fromkeys((*sources, *view.feedback.originals)))

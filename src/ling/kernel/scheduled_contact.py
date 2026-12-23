@@ -850,11 +850,20 @@ async def scheduled_input(
     elif topics:
         context["还可参考"] = list(topics.values())
     # A changed or forgotten source invalidates the draft before any delivery.
-    digest = hashlib.sha256(json.dumps(context, sort_keys=True).encode()).hexdigest()
+    from ling.kernel.relationship_setting import background
+
+    setting = await background(db, actor_id=row.actor_id, window_id=window.id, subject_id=person.id, group=False)
+    if setting:
+        context["作者设定"] = setting.text
+    digest = hashlib.sha256(json.dumps(
+        [context, setting.source] if setting else context, sort_keys=True,
+    ).encode()).hexdigest()
     refs = {
         "segment": segment_id, "message_id": latest.id if latest else None, "context": digest,
         "agenda_control": await _control_revision(db, row.actor_id),
     }
+    if setting:
+        refs["relationship_setting"] = setting.source
     return ActivityDraftInput(refs, context)
 
 
@@ -1023,7 +1032,15 @@ async def _window_input(
         if latest and not latest.context_sources and not await has_forward_preview(db, window, latest):
             recipient_context["recent"] = latest.text[:240]
             decision_context["recent"] = latest.text[:240]
+    setting = None
     if not clean_basis:
+        from ling.kernel.relationship_setting import background
+
+        setting = await background(
+            db, actor_id=row.actor_id, window_id=window.id, subject_id=person.id, group=False,
+        )
+        if setting:
+            recipient_context["author_background"] = decision_context["author_background"] = setting.text
         notes, _ = await choice_notes(
             db, actor_id=row.actor_id, window_id=window.id, subject_id=person.id,
             persona_id=None, group_policy=None,
@@ -1042,12 +1059,15 @@ async def _window_input(
         }
     # Bind the draft to the admitted material, excluding ephemeral display time.
     binding: list[object] = [recipient_context, actor.stamp if actor else None, recipient.stamp if recipient else None]
+    if setting:
+        binding.append(setting.source)
     if "relationship" in decision_context:
         binding.append(decision_context["relationship"])
     if life:
         binding += [topic_ref, inbound_version, purpose_revision, row.not_before.isoformat(), row.expires_at.isoformat()]
     context_hash = hashlib.sha256(json.dumps(binding, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
     return ActivityDraftInput(
-        {"action": row.id, "context": context_hash, "agenda_control": await _control_revision(db, row.actor_id)},
+        {"action": row.id, "context": context_hash, "agenda_control": await _control_revision(db, row.actor_id),
+         **({"relationship_setting": setting.source} if setting else {})},
         recipient_context, decision_context=decision_context,
     )

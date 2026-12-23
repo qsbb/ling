@@ -1617,6 +1617,9 @@ async def _append_conversation_message(
             if not window or target_fingerprint(window) != (binding.snapshot or {}).get("target_fingerprint"):
                 return
         references.extend((binding.snapshot or {}).get("turn_sources", []))
+        setting = context.get("relationship_setting")
+        if isinstance(setting, str) and setting.startswith("relationship_setting:"):
+            references.append(setting)
         reference = context.get("experience")
         if isinstance(reference, str) and reference.startswith("gist:"):
             references.append(reference)
