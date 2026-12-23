@@ -10,6 +10,7 @@ from pydantic import BaseModel, ConfigDict
 from ling.api.deps import CurrentAuth, DbSession, SettingsDep
 from ling.api.errors import LingError, forbidden, invalid
 from ling.capabilities.external_plugin_contract import RegisterBody
+from ling.capabilities.external_plugins_client import PluginUnavailable
 from ling.capabilities.external_plugins_service import (
     ExternalPluginService,
     PluginIdentityMismatch,
@@ -52,7 +53,7 @@ async def register_plugin(
     service = _service(request, session)
     try:
         row = await service.register(body, force=force)
-    except PluginServiceError as exc:
+    except (PluginServiceError, PluginUnavailable) as exc:
         raise invalid(str(exc)) from exc
     except Exception as exc:  # noqa: BLE001 - do not disclose endpoint internals
         raise LingError(
@@ -130,7 +131,7 @@ async def sync_plugin(
     except PluginIdentityMismatch as exc:
         await session.commit()
         raise invalid(str(exc)) from exc
-    except PluginServiceError as exc:
+    except (PluginServiceError, PluginUnavailable) as exc:
         raise invalid(str(exc)) from exc
     except Exception as exc:  # noqa: BLE001 - same boundary as register
         raise LingError(

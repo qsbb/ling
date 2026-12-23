@@ -112,12 +112,11 @@ def _completed_event(
     )
 
 
-def _safe_error(exc: BaseException) -> str:
-    """Return a bounded internal status string; never echoed to chat users."""
-    return f"{type(exc).__name__}: {str(exc)[:200]}"
-
-
 def to_public(row: ExternalPluginRow) -> dict[str, Any]:
+    # Old versions stored the plugin's error message verbatim after this prefix.
+    last_error = row.last_error
+    if last_error and last_error.startswith("PluginRejected:"):
+        last_error = "插件曾拒绝调用，请检查插件端日志"
     return {
         "id": row.id,
         "name": row.name,
@@ -132,7 +131,7 @@ def to_public(row: ExternalPluginRow) -> dict[str, Any]:
         "granted_capabilities": _as_list(row.granted_capabilities),
         "enabled": bool(row.enabled),
         "status": row.status,
-        "last_error": row.last_error,
+        "last_error": last_error,
         "last_checked_at": row.last_checked_at.isoformat() if row.last_checked_at else None,
     }
 
@@ -223,11 +222,11 @@ class ExternalPluginService:
             health = await self._client.health(row.endpoint)
             if not health.ok:
                 row.status = "unavailable"
-                row.last_error = _safe_error(PluginUnavailable(health.error or "插件不可用"))
+                row.last_error = health.error or "插件未通过健康检查"
                 row.enabled = False
                 row.updated_at = datetime.now(UTC)
                 await self._session.flush()
-                raise PluginServiceError("插件不可用，未启用")
+                raise PluginServiceError(f"启用检查失败，{row.last_error}")
             assert health.manifest is not None
             await self._verify_identity(row, health.manifest)
             if not version_in_range(
@@ -278,6 +277,9 @@ class ExternalPluginService:
         health = await self._client.health(row.endpoint)
         result = to_public(row)
         result["reachable"] = health.ok and health.manifest is not None and health.manifest.id == plugin_id
+        result["health_error"] = health.error
+        if health.ok and not result["reachable"]:
+            result["health_error"] = "插件 ID 与端点声明不一致"
         result["health_checked_at"] = health.checked_at.isoformat() if health.checked_at else None
         return result
 
@@ -403,9 +405,9 @@ class ExternalPluginService:
             await self._mark_failure(plugin, exc)
             raise PluginServiceError("插件调用失败") from exc
 
-    async def _mark_failure(self, plugin: ExternalPluginRow, exc: BaseException) -> None:
+    async def _mark_failure(self, plugin: ExternalPluginRow, exc: PluginRejected | PluginUnavailable) -> None:
         plugin.status = "unavailable"
-        plugin.last_error = _safe_error(exc)
+        plugin.last_error = str(exc)
         plugin.updated_at = datetime.now(UTC)
         await self._session.flush()
 

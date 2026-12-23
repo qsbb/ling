@@ -373,6 +373,24 @@ describe('演练：登记 → 启用 → 停用 → 取消登记', () => {
 });
 
 describe('演练：失败时看得懂下一步', () => {
+  it('服务端提供明确原因时保留该原因和 trace', async (ctx) => {
+    if (skip(ctx)) return;
+    const state = fakeBackend();
+    state.registerError = {
+      code: 'invalid_request',
+      message: '插件接口请求被限流，请稍后重试（HTTP 429）',
+      trace: 'trace-busy',
+    };
+    const page = await openPage(state, { width: 1440, height: 900 });
+    await page.fill('#ep-endpoint', 'https://plugin.example.test');
+    await page.getByTestId('ep-grant-tools').check();
+    await page.getByTestId('ep-submit').click();
+    await pollText(page, 'ep-notice', has('HTTP 429'), '插件限流提示');
+    const text = await page.getByTestId('ep-notice').textContent();
+    expect(text).toContain('trace-busy');
+    expect(text).not.toContain('min/max_host_version');
+    await page.close();
+  }, TIMEOUT);
   it('manifest 有问题：横幅列出逐项排查顺序与 trace，不是一句「失败」', async (ctx) => {
     if (skip(ctx)) return;
     const state = fakeBackend();

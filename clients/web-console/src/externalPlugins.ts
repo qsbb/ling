@@ -13,9 +13,7 @@
  * 2. **`enabled` 与 `status` 是两个维度。** `enabled=true` 只表示"没被关掉"，
  *    真正能不能调用还要求 `status ∈ {ready, registered}`（见服务端 `allows()`）。
  *    所以"开着但不可用"必须单独成一态，不能合并成"已启用"。
- * 3. **`last_error` 是权威原因，错误文案不是。** 同步一个坏 manifest 时，接口
- *    只回"插件同步失败，请检查端点是否可达且符合 v1 契约"，真正的原因是记录里的
- *    `status='identity_mismatch'` + `last_error`。页面据此决定下一步。
+ * 3. 登记状态由 `status` 和 `last_error` 说明。只读探测的 `health_error` 只解释当次结果。
  * 4. **端点永远拿不到。** 任何响应都不含 `endpoint`，所以"这个插件指向哪里"
  *    只能由登记时的人自己记住；界面上不编一个占位。
  */
@@ -277,6 +275,7 @@ export function failureNote(error: { message: string; code: string }): string {
 /** 健康探测结果压成一行；`reachable=false` 时要指出"记录还在，只是连不上"。 */
 export function healthLine(status: ExternalPluginStatusResponse): string {
   if (status.reachable) return '端点可达，manifest 与登记的 id 一致。';
+  if (status.health_error) return status.health_error;
   return '端点不可达，或它现在声明的 id 与登记不一致。';
 }
 

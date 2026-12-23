@@ -268,6 +268,10 @@ describe('失败与健康文案', () => {
     const base = plugin();
     expect(healthLine({ ...base, reachable: true, health_checked_at: null })).toContain('可达');
     expect(healthLine({ ...base, reachable: false, health_checked_at: null })).toContain('不可达');
+    expect(healthLine({
+      ...base, reachable: false, health_checked_at: null,
+      last_error: '历史失败', health_error: '连接被拒绝',
+    })).toBe('连接被拒绝');
   });
 
   it('能力的中文名与说明都取得到；未知能力不显示空白', () => {

@@ -61,6 +61,7 @@ def _manifest(**overrides: Any) -> dict[str, Any]:
 
 class _PluginServer:
     def __init__(self) -> None:
+        self.manifest_response: httpx.Response | None = None
         self.calls: list[dict[str, Any]] = []
         self.events: list[dict[str, Any]] = []
         self.host_rounds = 0
@@ -68,6 +69,8 @@ class _PluginServer:
 
     def handler(self, request: httpx.Request) -> httpx.Response:
         if request.url.path == "/v1/manifest":
+            if self.manifest_response is not None:
+                return self.manifest_response
             return httpx.Response(200, json=_manifest())
         if request.url.path.endswith("/v1/events"):
             body = json.loads(request.content)
@@ -150,6 +153,39 @@ async def _register(env: TestEnv, *, enabled: bool = True) -> dict[str, Any]:
         )
         assert response.status_code == 200, response.text
     return response.json()
+
+
+async def test_plugin_health_reports_current_cause_without_quoting_provider(
+    logged_in: TestEnv, plugin_server: _PluginServer,
+) -> None:
+    await _register(logged_in, enabled=False)
+    for response, expected in [
+        (httpx.Response(429, text="private-example"), "限流"),
+        (httpx.Response(403, text="private-example"), "访问被拒绝"),
+        (httpx.Response(200, text="private-example"), "有效 JSON"),
+        (httpx.Response(200, json=[]), "JSON 对象"),
+    ]:
+        plugin_server.manifest_response = response
+        status = await logged_in.client.get(f"/v1/plugins/{PLUGIN_ID}/status")
+        assert status.json()["reachable"] is False
+        assert expected in status.json()["health_error"]
+        assert "private-example" not in status.text
+        for path, data in [
+            ("register", {"endpoint": ENDPOINT}),
+            (f"{PLUGIN_ID}/sync", {}),
+            (f"{PLUGIN_ID}/enable", {"enabled": True}),
+        ]:
+            failure = await logged_in.client.post(f"/v1/plugins/{path}", json=data)
+            assert failure.status_code == 422
+            assert expected in failure.json()["error"]["message"]
+            assert "private-example" not in failure.text and ENDPOINT not in failure.text
+    plugin_server.manifest_response = httpx.Response(200, json=_manifest(id="example.other"))
+    changed = await logged_in.client.get(f"/v1/plugins/{PLUGIN_ID}/status")
+    assert changed.json()["reachable"] is False
+    assert "ID" in changed.json()["health_error"]
+    plugin_server.manifest_response = None
+    healthy = await logged_in.client.get(f"/v1/plugins/{PLUGIN_ID}/status")
+    assert healthy.json()["reachable"] is True and healthy.json()["health_error"] is None
 
 
 async def test_register_list_status_and_admin_only(

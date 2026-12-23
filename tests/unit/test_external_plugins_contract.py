@@ -159,7 +159,7 @@ async def test_invoke_error_response_is_rejected(monkeypatch: pytest.MonkeyPatch
         return httpx.Response(200, json={
             "api_version": API_VERSION,
             "request_id": "plgreq_2",
-            "error": {"code": "invalid_arguments", "message": "参数错误"},
+            "error": {"code": "invalid_arguments", "message": "private-example"},
         })
 
     monkeypatch.setattr(
@@ -167,7 +167,7 @@ async def test_invoke_error_response_is_rejected(monkeypatch: pytest.MonkeyPatch
         "AsyncClient",
         partial(httpx.AsyncClient, transport=httpx.MockTransport(handler)),
     )
-    with pytest.raises(PluginRejected):
+    with pytest.raises(PluginRejected, match="调用参数") as failure:
         await PluginClient().invoke(
             endpoint="http://plugin.example.test",
             plugin_id="example.notes",
@@ -175,6 +175,7 @@ async def test_invoke_error_response_is_rejected(monkeypatch: pytest.MonkeyPatch
             params={},
             request_id="plgreq_2",
         )
+    assert "private-example" not in str(failure.value)
 
 
 @pytest.mark.parametrize("access", ["read", "write", "unlimited"])

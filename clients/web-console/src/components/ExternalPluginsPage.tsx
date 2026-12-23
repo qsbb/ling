@@ -822,14 +822,7 @@ function noticeFromError(error: unknown): Notice {
   return { tone: 'error', text: error instanceof Error ? error.message : '请求失败' };
 }
 
-/**
- * 登记失败时把"一句话错误"翻译成"下一步"。
- *
- * 服务端的登记失败只有三种文案（实测）：ID 不一致、已登记、通用兜底。
- * 通用兜底覆盖了 manifest 不可达 / 不是 JSON / 版本区间不匹配 / 能力不合法——
- * 页面无法区分它们，所以只能把可能的四种原因都列出来，并给出**怎么逐项排除**，
- * 而不是假装知道是哪一个。
- */
+/** 保留实际失败原因，只有服务端缺少具体信息时才列出排查顺序。 */
 function registerFailure(error: unknown): Notice {
   if (error instanceof ApiError) {
     if (error.status === 403) {
@@ -856,7 +849,8 @@ function registerFailure(error: unknown): Notice {
         traceId: error.traceId,
       };
     }
-    if (error.status === 422 || error.code === 'invalid_request') {
+    if ((error.status === 422 || error.code === 'invalid_request') &&
+        (!error.message || error.message === '插件登记失败，请检查端点是否可达且符合 v1 契约')) {
       return {
         tone: 'error',
         text: '登记没有通过，端点没能给出可用的 manifest。',

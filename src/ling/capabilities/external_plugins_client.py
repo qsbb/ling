@@ -28,6 +28,7 @@ from ling.capabilities.external_plugin_contract import (
     PluginManifest,
     version_in_range,
 )
+from ling.ops.transport import http_problem, transport_problem
 
 MANIFEST_PATH = "/v1/manifest"
 INVOKE_PATH = "/v1/invoke"
@@ -84,7 +85,7 @@ def _endpoint(base: str, path: str) -> str:
 
 async def _read_bounded(response: httpx.Response, *, limit: int = MAX_RESPONSE_BYTES) -> dict[str, Any]:
     if response.status_code != 200:
-        raise PluginUnavailable("插件没有返回成功结果")
+        raise PluginUnavailable(f"插件接口{http_problem(response.status_code)}")
     encoding = response.headers.get("content-encoding", "identity").strip().lower()
     if encoding != "identity":
         raise PluginUnavailable("插件返回了不支持的压缩响应")
@@ -118,8 +119,8 @@ class PluginClient:
                 headers={"Accept": "application/json", "Accept-Encoding": "identity"},
             ) as response:
                 payload = await _read_bounded(response)
-        except (httpx.HTTPError, httpx.InvalidURL, PluginUnavailable) as exc:
-            raise PluginUnavailable("无法读取插件 manifest") from exc
+        except (httpx.HTTPError, httpx.InvalidURL) as exc:
+            raise PluginUnavailable(f"读取插件 manifest 失败，{transport_problem(exc)}") from exc
         try:
             manifest = PluginManifest.model_validate(payload)
         except Exception as exc:  # noqa: BLE001 - contract boundary
@@ -182,7 +183,13 @@ class PluginClient:
                     failure = InvokeFailure.model_validate(payload)
                 except Exception as exc:  # noqa: BLE001 - contract boundary
                     raise PluginUnavailable("插件错误响应不符合 v1 契约") from exc
-                raise PluginRejected(str(failure.error.get("message") or "插件拒绝了本次调用"))
+                # Error text is plugin-controlled and may contain private call parameters.
+                reason = {
+                    "invalid_arguments": "插件拒绝了调用参数，请检查工具的参数声明",
+                    "permission_denied": "插件拒绝访问，请检查授权",
+                    "rate_limited": "插件调用被限流，请稍后重试",
+                }.get(failure.error["code"], "插件明确拒绝了本次调用，请检查插件端日志")
+                raise PluginRejected(reason)
             try:
                 success = InvokeSuccess.model_validate(payload)
             except Exception as exc:  # noqa: BLE001 - contract boundary
@@ -234,7 +241,7 @@ class PluginClient:
             ) as response:
                 return await _read_bounded(response)
         except (httpx.HTTPError, httpx.InvalidURL) as exc:
-            raise PluginUnavailable("无法连接插件服务") from exc
+            raise PluginUnavailable(f"请求插件失败，{transport_problem(exc)}") from exc
 
 
 __all__ = [

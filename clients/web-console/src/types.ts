@@ -3064,6 +3064,8 @@ export interface LegacyToolPlugin {
 export interface ExternalPluginStatusResponse extends ExternalPlugin {
   /** 端点能连上**且**声明的 id 与登记一致。 */
   reachable: boolean;
+  /** 本次探测的安全错误说明。旧服务可能没有这个字段。 */
+  health_error?: string | null;
   /** ISO；null = 这次探测没有拿到时间。 */
   health_checked_at: string | null;
 }
