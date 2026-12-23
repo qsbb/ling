@@ -4,6 +4,7 @@ import { Header } from './common';
 import './action-tests.css';
 
 const endpoint = '/v1/action-tests';
+const media = new Set(['vision', 'video', 'asr']);
 type Choice = { id: string; label: string; platform: string; account: string };
 type Feature = {
   id: string; name: string; group: string; description: string; intent: string;
@@ -171,7 +172,8 @@ export function ActionTests() {
   const noChoice = item.choices && !item.choices.length;
   const term = filter.trim().toLowerCase();
   const shown = features.filter(f => [f.name,f.id,f.group,f.description].join(' ').toLowerCase().includes(term));
-  const disabled = !!busy || !!item.blocked || (!!item.choices && !current) || result?.status === 'unknown';
+  const sample = media.has(item.id);
+  const disabled = !!busy || !!item.blocked || (!!item.choices && !current) || (!sample && result?.status === 'unknown');
   return <>{header}
     {!counts && <small role="status">近期失败统计暂不可用</small>}
     <div className="action-tests">
@@ -219,7 +221,12 @@ export function ActionTests() {
           {item.intent && <div className="at-wish"><small>{item.id === 'tts' ? '朗读原文' : '角色意愿'}</small>{item.intent}</div>}
           {busy === key && <p role="status">处理中…</p>}
           {busy && busy !== key && <small>其他测试正在进行，请稍候。</small>}
-          {result && <Output key={key} result={result} open={setWork}/>}
+          {result && (sample ? <div className="sys-divider" role="status">
+            <strong className="sys-tag" data-state={result.status === 'ok' ? 'ok' : 'failed'}>
+              {result.status === 'ok' ? '1 · 通过' : '0 · 未通过'}
+            </strong>
+            {result.status !== 'ok' && <p>{result.summary}</p>}
+          </div> : <Output key={key} result={result} open={setWork}/>)}
           {result?.status === 'unknown' && result.requestId &&
             <button className="button button--small" onClick={() => void recheck(result.requestId!)}>核对结果</button>}
         </section>

@@ -16,7 +16,7 @@ beforeEach(() => {
     if(opts.method==='POST')return post(JSON.parse(String(opts.body)));
     if(url.includes('/results/'))return Response.json({status:'ok',summary:'平台已确认'});
     return Response.json(url.endsWith('failures') ? {contact:[{at:'2026-01-02',reason:'平台拒绝',source:'日常'}]} :
-      {items:[item,{id:'tts',name:'语音合成',group:item.group,intent:'雨停了，我们出去走走吧。'}]});
+      {items:[item,{id:'vision',name:'图片理解',description:'使用内置图片。',group:'媒体理解'},{id:'tts',name:'语音合成',group:item.group,intent:'雨停了，我们出去走走吧。'}]});
   }));
 });
 afterEach(()=>{cleanup();vi.unstubAllGlobals();post.mockReset();});
@@ -81,4 +81,24 @@ it('浏览作品能读到已保存全文，查看不会开启新的创作', asyn
   fireEvent.click(await screen.findByRole('button',{name:/窗外下着雨/}));
   expect(within(screen.getByRole('dialog')).getByText(text)).toBeTruthy();
   expect(post).not.toHaveBeenCalled();
+});
+
+it('内置媒体无需选择私人材料，刷新不重发，再点测试提交新请求', async()=>{
+  render(<SystemWorkspace user={owner} view="tests"/>);
+  const nav=within(await screen.findByRole('navigation',{name:'功能列表'}));
+  fireEvent.click(nav.getByText('图片理解'));
+  expect(screen.queryByLabelText('媒体材料')).toBeNull();
+  post.mockResolvedValueOnce(Response.json({status:'ok',summary:'通过',output:[{label:'描述',text:'模型答案'}]}));
+  fireEvent.click(screen.getByRole('button',{name:'测试'}));
+  await screen.findByText('1 · 通过');
+  expect(screen.queryByText('模型答案')).toBeNull();
+  expect(post.mock.calls[0]![0]).not.toHaveProperty('target');
+  fireEvent.click(screen.getByRole('button',{name:'刷新'}));
+  await screen.findByText('1 · 通过');
+  expect(post).toHaveBeenCalledTimes(1);
+  post.mockResolvedValueOnce(Response.json({status:'failed',summary:'图片理解被限流'}));
+  fireEvent.click(screen.getByRole('button',{name:'测试'}));
+  await screen.findByText('0 · 未通过');
+  expect(screen.getByText('图片理解被限流')).toBeTruthy();
+  expect(post.mock.calls[0]![0].request_id).not.toBe(post.mock.calls[1]![0].request_id);
 });

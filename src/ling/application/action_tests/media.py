@@ -1,31 +1,36 @@
-"""Exercise the configured voice and the original, authorized media reader."""
-
+"""Exercise the configured voice and bundled media without reading private messages."""
 from __future__ import annotations
 
 import asyncio
 import base64
-from functools import partial
+import shutil
+from importlib.resources import files
 
-from ling.capabilities.channels import connector_for_instance
 from ling.capabilities.voice_reply import VoiceReplyService
+from ling.domains.media import slot
 from ling.domains.media.describe import (
-    SOURCE_BUSINESS,
     VIDEO_PROFILE,
+    VISION_PROFILE,
     MediaDescribeError,
-    MediaDescriber,
+    VisualReader,
 )
-from ling.domains.media.service import MediaEvidenceService
-from ling.domains.media.video import short_ref_for
-from ling.domains.media.watch import VideoWatchService, video_quota_denial
-from ling.domains.speech.audio_input import MAX_INPUT_BYTES, prepare_audio
+from ling.domains.media.routing import use_dialogue_original
+from ling.domains.media.video import VideoReadError
+from ling.domains.media.watch import video_quota_denial
+from ling.domains.speech.asr_providers import build_asr_provider
+from ling.domains.speech.audio_input import prepare_audio
 from ling.domains.speech.orchestration import SpeechOrchestrator
 from ling.infra.db import session_scope
-from ling.infra.models import Window
-from ling.kernel.qq_voice_open import listen_to_voice
-from ling.ports.speech import TtsRequest
-from ling.settings.window_policy import runtime_window_snapshot
+from ling.kernel.qq_voice_open import transcribe_once
+from ling.ports.model import ModelError, ModelErrorKind
+from ling.ports.speech import SpeechError, SpeechErrorKind, TtsRequest
+from ling.settings.user_preferences import load_video_mode
+from ling.settings.window_policy import FixedConfigReader
 
-from .catalog import PHRASE, targets
+from .catalog import PHRASE
+from .run import failure_reason
+
+SAMPLES = {"vision": "box.png", "video": "box.mp4", "asr": "hello.wav"}
 
 
 async def synthesize(settings, config, run):
@@ -50,9 +55,9 @@ async def synthesize(settings, config, run):
         except TimeoutError:
             job.state = "uncertain"
             return run.result("unknown", "合成超时，计费结果未知")
-        except Exception:
+        except Exception as exc:
             job.state = "failed"
-            return run.result("failed", "未取得完整可解码的语音")
+            return run.result("failed", failure_reason(exc, stage="语音合成或解码"))
         if decoded.silent:
             job.state = "failed"
             return run.result("failed", "返回的音频全程静音")
@@ -65,101 +70,114 @@ async def synthesize(settings, config, run):
         )
 
 
-async def describe(app, settings, config, run):
+async def _transcribe(settings, config, effective, run, data):
+    binding = await build_asr_provider(effective, secret_reader=config.read_secret)
+    if not binding.ok:
+        return run.block(binding.reason)
+    if not binding.capabilities.file_transcription or "realtime" in binding.model_id.lower():
+        return run.block("当前语音识别使用文件接口，请选择支持文件转写的型号")
+    try:
+        prepared = await prepare_audio(data)
+    except SpeechError as exc:
+        if exc.kind == SpeechErrorKind.not_configured:
+            return run.block("运行环境缺少 ffmpeg，无法解码内置语音")
+        return run.block("内置语音解码失败，尚未调用模型")
+    if prepared.silent:
+        return run.block("内置语音为静音，尚未调用模型")
+    state, text = await transcribe_once(
+        binding, prepared, config=effective, timezone=settings.user_timezone,
+        actor=settings.actor_id, author=run.subject_id, scope=run.id,
+        fingerprint=SAMPLES["asr"], message_id=None, request_key=run.id, still_visible=None,
+    )
+    if state == "quota":
+        return run.block("今日转写额度不足，尚未调用模型")
+    if state == "busy":
+        return run.block("语音转写任务已满，请稍后重试")
+    if state != "readable" or not text:
+        return run.result("failed", "语音识别未返回可用文本")
+    return run.result("ok", "通过")
 
-    t = run.target
 
-    async def visible():
-        return t in (await targets(settings, run.feature))[run.feature]
-
+async def _video(reader, settings, snapshot, router, run, data):
+    denial = await video_quota_denial(config_reader=snapshot, quota=router.quota, profile=VIDEO_PROFILE)
+    if denial:
+        return run.block(denial)
     async with session_scope() as db:
-        window = await db.get(Window, t.window)
-        if (
-            not window
-            or window.archived
-            or window.subject_id != t.subject
-            or window.actor_id != settings.actor_id
-        ):
-            return run.block("原窗口已不可用")
-        media = MediaEvidenceService(db, actor_id=settings.actor_id)
-        evidence = await media.get(t.attachment, window_id=t.window, require_authorization=True)
-        if evidence is None:
-            return run.block("材料过期或授权已改变")
-        instance = window.trusted_instance_key
-        connector = connector_for_instance(app, *instance) if instance else None
-        fetch = app.state.make_media_fetcher(
-            connector,
-            media_root=settings.data_dir / "media",
-            max_bytes=MAX_INPUT_BYTES if run.feature == "asr" else settings.max_body_bytes,
+        mode = await load_video_mode(db, subject_id=run.subject_id)
+        result = await slot.acquire(
+            db, kind=slot.KIND_VIDEO_WATCH, actor_id=settings.actor_id, window_id=run.id,
         )
-        run.steps.append("已核对原始媒体及所属会话")
-        if run.feature == "asr":
-            effective = (await runtime_window_snapshot(config, window.id)).config
-            run.called = True
-            state, text = await listen_to_voice(
-                db,
-                window=window,
-                evidence=evidence,
-                author=t.subject,
-                message_id=t.source,
-                fetch=fetch,
-                visible=visible,
-                config=effective,
-                secret_box=app.state.secret_box,
-                timezone=settings.user_timezone,
-                request_key=run.id,
-            )
-            if state != "readable":
-                return run.block(
-                    {
-                        "busy": "该窗口正在转写",
-                        "quota": "今日转写额度已用完",
-                        "no_speech": "没有可识别的语音",
-                        "unavailable": "材料已不可用",
-                    }.get(state, "请检查文件转写服务与授权")
-                )
-            label = "转写结果"
-        else:
-            reader = MediaDescriber(
-                service=media,
-                fetch_media=fetch,
-                router=app.state.router,
-                config_reader=config,
-                before_io=db.commit,
-            )
-            if evidence.description is not None:
-                run.show("已有描述", evidence.description)
-                return run.result("missed", "命中已有描述，本次没有调用模型。请选择未读材料")
-            run.called = True
-            try:
-                if run.feature == "video":
-                    watch = VideoWatchService(
-                        db,
-                        actor_id=settings.actor_id,
-                        describer=reader,
-                        enforce_slot=True,
-                        quota_denial=partial(
-                            video_quota_denial,
-                            config_reader=config,
-                            quota=app.state.router.quota,
-                            profile=VIDEO_PROFILE,
-                        ),
-                    )
-                    seen = await watch.watch(window_id=t.window, refs=[short_ref_for(t.attachment)])
-                    if seen.denied_kind in {"missing", "busy", "quota"}:
-                        return run.block(seen.skipped or "当前视频无法读取")
-                    if not seen.ok or seen.evidence_ids != [t.attachment]:
-                        return run.result("failed", "未取得选定视频的画面描述")
-                    if not seen.reads:
-                        return run.result("missed", "本次使用已有描述，没有重新读取视频")
-                    label, text = "视频理解结果", seen.observed
-                else:
-                    label, text = "图片理解结果", await reader.describe_one(evidence)
-            except MediaDescribeError as exc:
-                if exc.source == SOURCE_BUSINESS or exc.is_config_failure:
-                    return run.block("材料已不可读或未配置可用的模型")
-                return run.result("failed", "媒体读取或模型描述失败")
-        if not await visible():
-            return run.block("材料可见范围已变化")
-        run.show(label, text)
-        return run.result("ok" if text else "failed", label if text else "未取得有效内容")
+        handle = result.handle
+        if not handle:
+            return run.block("视频处理正忙，请稍后重试" if result.busy else "当前无法取得视频处理权限")
+    try:
+        async with session_scope() as db:
+            if not await slot.mark_active(db, handle):
+                return run.block("视频处理权限已过期，请重试")
+        await reader.read_video(data, "video/mp4", mode=mode)
+    finally:
+        async with session_scope() as db:
+            await slot.release(db, handle)
+    return run.result("ok", "通过")
+
+
+async def _visual(router, settings, effective, run, data):
+    video = run.feature == "video"
+    original = use_dialogue_original(effective, "video" if video else "image")
+    if original:
+        effective = effective.for_speech("message:web")
+        profile = "dialogue.fast"
+    else:
+        profile = VIDEO_PROFILE if video else VISION_PROFILE
+    resolved = effective.resolve_profile(profile)
+    if not resolved.usable:
+        label = "Web 普通对话模型" if original else "视频理解" if video else "图片理解"
+        return run.block(f"{label}不可用，{resolved.reason}")
+    if effective.providers[resolved.provider_id].kind == "fake":
+        return run.block("当前绑定的是模拟供应商，请选择真实模型")
+    target, _ = router.resolve(effective, profile)
+    snapshot = FixedConfigReader(effective)
+    reader = VisualReader(router=router, config_reader=snapshot, profile=profile, target=target)
+    if original:
+        text = await reader.read_original(data, "video/mp4" if video else "image/png")
+        if not text:
+            return run.result("failed", "Web 对话模型未返回有效内容")
+    elif video:
+        return await _video(reader, settings, snapshot, router, run, data)
+    else:
+        await reader.read_image(data)
+    return run.result("ok", "通过")
+
+
+async def describe(app, settings, config, run):
+    label = {"asr": "语音识别", "vision": "图片理解", "video": "视频理解"}[run.feature]
+    try:
+        data = files(__package__).joinpath("samples", SAMPLES[run.feature]).read_bytes()
+    except OSError:
+        return run.block(f"{label}的内置样本无法读取，请检查程序安装是否完整")
+    if not data:
+        return run.block(f"{label}的内置样本为空，尚未调用模型")
+    effective = await config.effective()
+    try:
+        async with asyncio.timeout(180):
+            if run.feature == "asr":
+                return await _transcribe(settings, config, effective, run, data)
+            return await _visual(app.state.router, settings, effective, run, data)
+    except TimeoutError:
+        return run.result("unknown", f"{label}超时，未确认完成")
+    except VideoReadError:
+        if not shutil.which("ffmpeg"):
+            return run.block("运行环境缺少 ffmpeg，无法抽取视频画面")
+        return run.result("failed", "内置视频抽帧失败，未取得可提交的画面")
+    except MediaDescribeError as exc:
+        if exc.model_kind is None:
+            return run.result("failed", f"{label}未取得完整有效的结果")
+        if exc.model_kind == ModelErrorKind.timeout:
+            return run.result("unknown", f"{label}请求超时，未确认完成")
+        return run.result("failed", failure_reason(exc.__cause__ or exc.model_kind, stage=label))
+    except (SpeechError, ModelError) as exc:
+        if exc.kind in {SpeechErrorKind.timeout, ModelErrorKind.timeout}:
+            return run.result("unknown", f"{label}请求超时，未确认完成")
+        if exc.kind in {SpeechErrorKind.unintelligible, SpeechErrorKind.no_speech}:
+            return run.result("failed", "语音识别未返回可用文本")
+        return run.result("failed", failure_reason(exc, stage=label))

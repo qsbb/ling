@@ -338,38 +338,91 @@ async def test_writing_conditions_and_browse_distinguish_unconfigured_empty_and_
     assert "无法读取" in (await blockers())["save_work"]
 
 
-async def test_web_image_without_caption_cached_and_revoked(logged_in, monkeypatch):
-    from ling.domains.conversation.service import ConversationService
-    from tests.integration.test_web_media_upload import _grant, _session, _tiny_png, _upload
+async def test_media_use_only_bundled_inputs_no_history_or_fallback(logged_in, endpoint):
+    from importlib.resources import files
+
+    from ling.infra.models import MediaEvidenceRow
+    from ling.settings.user_preferences import save_video_mode
+    from tests.integration.test_tools_turn_wiring import _draft, _publish
 
     env = logged_in
-    await _grant(env)
-    wid = await _session(env)
-    response = await _upload(env, wid, _tiny_png(), "image/png")
-    media = response.json()["evidence_id"]
+    models = ["primary", "spare"]
+    revision = await _draft(env, {
+        "providers": [{"provider_id": "fixture", "kind": "openai_compatible", "enabled": True,
+                       "base_url": "https://model.example.test/v1", "models": [{"model_id": m} for m in models]}],
+        "profiles": [{"profile": name, "provider_id": "fixture", "model_id": "primary",
+                      "fallback_provider_id": "fixture", "fallback_model_id": "spare"}
+                     for name in ("perception.vision", "perception.video")],
+    })
+    await _publish(env, revision)
+    items = (await env.client.get(URL)).json()["items"]
+    assert {i["id"] for i in items if i["id"] in {"vision", "video", "asr"} and "choices" not in i} == {
+        "vision", "video", "asr"
+    }
+    assert (await run(env, "vision", target="private-upload"))["status"] == "blocked"
+    assert not endpoint.requests
+    samples = files("ling.application.action_tests").joinpath("samples")
+    for index in (1, 2):
+        result = await run(env, "vision", index)
+        assert result["status"] == "ok" and not result["output"], result
+        assert (await run(env, "vision", index))["status"] == "ok"
+        assert (await env.client.get(URL + f"/results/{index:032x}")).json()["status"] == "ok"
+        assert len(endpoint.requests) == index
+        payload = endpoint.requests[-1]["messages"][-1]["content"]
+        assert base64.b64decode(payload[-1]["image_url"]["url"].split(",")[1]) == samples.joinpath("box.png").read_bytes()
+    frames = await run(env, "video", 3)
+    assert frames["status"] == "ok", frames
+    assert any(p["type"] == "image_url" and p["image_url"]["url"].startswith("data:image/jpeg;")
+               for p in endpoint.requests[-1]["messages"][-1]["content"])
     async with session_scope() as db:
-        await ConversationService(db).add_message(
-            wid,
-            role="user",
-            text="",
-            sender_subject_id=env.subject_id,
-            attachments_json=[{"kind": "image", "evidence_id": media}],
-        )
-    calls = []
+        await save_video_mode(db, subject_id=env.subject_id, raw="native")
+    native = await run(env, "video", 4)
+    assert native["status"] == "ok", native
+    payload = endpoint.requests[-1]["messages"][-1]["content"]
+    assert base64.b64decode(payload[-1]["video_url"]["url"].split(",")[1]) == samples.joinpath("box.mp4").read_bytes()
+    endpoint.fail_request = 5
+    failed = await run(env, "vision", 5)
+    assert failed["status"] == "failed", failed
+    assert [body["model"] for body in endpoint.requests] == ["primary"] * 5
+    async with session_scope() as db:
+        assert not await db.scalar(select(Message.id))
+        assert not await db.scalar(select(MediaEvidenceRow.id))
 
-    async def stream(config, *, messages, **kwargs):
-        calls.extend(messages[0].images)
-        yield ModelChunk(delta="一个色块", done=True, finish_reason="stop"), StreamOutcome()
 
-    monkeypatch.setattr(env.app.state.router, "stream", stream)
-    item = next(i for i in (await env.client.get(URL)).json()["items"] if i["id"] == "vision")
-    target = item["choices"][0]["id"]
-    result = await run(env, "vision", target=target)
-    assert result["status"] == "ok" and "一个色块" in str(result["output"]), result
-    assert (await run(env, "vision", 2, target=target))["status"] == "missed"
-    await env.client.put("/v1/consents", json={"scope": "media.inbound", "granted": False})
-    assert (await run(env, "vision", 3, target=target))["status"] == "blocked"
-    assert len(calls) == 1
+async def test_unbound_vision_uses_web_speech_endpoint_only_when_empty(logged_in, endpoint, monkeypatch):
+    from dataclasses import replace
+
+    from ling.ports.config import ProfileBinding
+    from ling.ports.model_routing import ModelRouting, SpeechChoice, SpeechGroup
+    from ling.settings.service import ConfigService
+    from tests.integration.test_tools_turn_wiring import _bind_model
+
+    env = logged_in
+    await _bind_model(env)
+    original = ConfigService.effective
+    overrides = {}
+    routing = ModelRouting(
+        scenes={"message": SpeechChoice(provider_id="fixture", model_id="scene")},
+        groups=(SpeechGroup(endpoints=("message:web",), provider_id="fixture", model_id="web-only"),
+                SpeechGroup(endpoints=("message:onebot:default",), provider_id="fixture", model_id="qq-only")),
+    )
+
+    async def configured(service):
+        base = await original(service)
+        return replace(base, test_mode=False, model_routing=routing, profiles={**base.profiles, **overrides})
+
+    monkeypatch.setattr(ConfigService, "effective", configured)
+    for index, feature in enumerate(("vision", "video"), 1):
+        result = await run(env, feature, index)
+        assert result["status"] == "ok", result
+        assert endpoint.requests[-1]["model"] == "web-only"
+        parts = endpoint.requests[-1]["messages"][-1]["content"]
+        assert parts[-1]["type"] == ("video_url" if feature == "video" else "image_url")
+    overrides["perception.vision"] = ProfileBinding("perception.vision", "", "", enabled=False)
+    assert "停用" in (await run(env, "vision", 3))["summary"]
+    overrides["perception.vision"] = ProfileBinding("perception.vision", "missing", "gone")
+    assert (await run(env, "vision", 4))["status"] == "blocked"
+    assert len(endpoint.requests) == 2
 
 
 async def test_final_failures_window_and_source(logged_in):
@@ -534,82 +587,37 @@ async def test_knowledge_tool_audience_and_missed(logged_in, monkeypatch, endpoi
         assert len(rows) == 1 and "K-197" in rows[0].text
 
 
-async def test_media_audio_and_video(logged_in, monkeypatch):
-    from ling.domains.conversation.service import ConversationService
-    from ling.domains.media.service import MediaEvidenceService
-    from ling.domains.media.video import FrameSample
-    from ling.infra.models import MessageAttachment
+async def test_bundled_speech_real_file_protocol_and_billing(logged_in, monkeypatch):
+    import httpx
+
+    from ling.application.action_tests import media
+    from ling.domains.speech.asr_providers import AsrBindingView
+    from ling.infra.asr_jobs import AsrCallReservation, AsrJob
+    from ling.models.siliconflow_asr import SiliconFlowAsr
     from tests.integration.test_tools_turn_wiring import _bind_model
-    from tests.integration.test_web_media_upload import _grant, _session
 
     env = logged_in
-    await _bind_model(env, video_profile=True)
-    await _grant(env)
-    wid = await _session(env)
-    actor = env.settings.actor_id
+    await _bind_model(env)
+    calls = []
+    def handle(request):
+        calls.append(request)
+        return httpx.Response(200, json={"text": "完全识别错了" if len(calls) == 1 else ""})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
+        provider = SiliconFlowAsr(provider_id="fixture", api_key="fixture", http=client)
+        binding = AsrBindingView(provider=provider, ok=True, model_id="file-asr", provider_id="fixture",
+                                 capabilities=provider.capabilities("file-asr"))
+        monkeypatch.setattr(media, "build_asr_provider", AsyncMock(return_value=binding))
+        result = await run(env, "asr")
+        assert result["status"] == "ok" and "完全识别错了" not in str(result), result
+        assert (await run(env, "asr", 2))["status"] == "failed"
+    assert len(calls) == 2
+    assert all(b"RIFF" in req.content and b"file-asr" in req.content for req in calls)
     async with session_scope() as db:
-        msg = await ConversationService(db).add_message(
-            wid, role="user", text="", sender_subject_id=env.subject_id
-        )
-        for i, kind in enumerate(["audio", "video"]):
-            material = await MediaEvidenceService(db, actor_id=actor).record(
-                subject_id=env.subject_id, window_id=wid, kind=kind, media_ref="test/" + kind
-            )
-            db.add(
-                MessageAttachment(
-                    id=kind,
-                    message_id=msg.message_id,
-                    actor_id=actor,
-                    window_id=wid,
-                    ordinal=i,
-                    kind=kind,
-                    platform_ref={},
-                    evidence_id=material.evidence_id,
-                )
-            )
-    fetched = []
-
-    async def fetch(ref):
-        fetched.append(ref)
-        return (_wav_bytes(), "audio/wav") if ref == "test/audio" else (b"video", "video/mp4")
-
-    async def transcribe(req, *, call):
-        assert req.audio.content.startswith(b"RIFF")
-        return SimpleNamespace(text="雨停了")
-
-    async def extract(data, *, suffix):
-        assert data == b"video"
-        return FrameSample([b"1", b"2"], 0.5, False, (0, 2000))
-
-    async def stream(config, *, messages, **kwargs):
-        assert len(messages[0].images) == 2
-        yield ModelChunk(delta="两帧画面", done=True, finish_reason="stop"), StreamOutcome()
-
-    monkeypatch.setattr(env.app.state, "make_media_fetcher", lambda *args, **kwargs: fetch)
-    monkeypatch.setattr(env.app.state.router, "stream", stream)
-    monkeypatch.setattr("ling.domains.media.describe.extract_frames", extract)
-    monkeypatch.setattr(
-        "ling.kernel.qq_voice_open.build_asr_provider",
-        AsyncMock(
-            return_value=SimpleNamespace(
-                ok=True,
-                provider_id="fixture",
-                model_id="fixture",
-                provider=SimpleNamespace(transcribe=transcribe),
-                capabilities=SimpleNamespace(file_transcription=True),
-            )
-        ),
-    )
-    items = (await env.client.get(URL)).json()["items"]
-    for n, (feature, expected) in enumerate([("asr", "雨停了"), ("video", "两帧画面")]):
-        target = next(i for i in items if i["id"] == feature)["choices"][0]["id"]
-        result = await run(env, feature, n + 1, target=target)
-        assert result["status"] == "ok" and expected in str(result["output"]), (
-            feature,
-            result["summary"],
-            fetched,
-        )
-    assert fetched == ["test/audio", "test/video"]
+        jobs = list(await db.scalars(select(AsrJob)))
+        assert len(jobs) == 2 and all(not job.text and job.submission == "suppressed" for job in jobs)
+        assert len(list(await db.scalars(select(AsrCallReservation)))) == 2
+        assert not await db.scalar(select(Message.id))
 
 
 async def test_memory_visible_source(logged_in, monkeypatch, endpoint):

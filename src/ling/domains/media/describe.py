@@ -52,10 +52,18 @@ from ling.domains.media.video import (
     extract_frames,
     guess_video_suffix,
 )
+from ling.models.behavior import BehaviorResponse
 from ling.ops.diagnostics import digest_ref, new_ref, record, scope
 from ling.ports.channel import MediaFetchError
 from ling.ports.config import allows_model_fallback
-from ling.ports.model import ChatMessageIn, ImagePart, ModelError, ModelErrorKind, VideoPart
+from ling.ports.model import (
+    ChatMessageIn,
+    ImagePart,
+    ModelError,
+    ModelErrorKind,
+    ModelTarget,
+    VideoPart,
+)
 
 if TYPE_CHECKING:
     from ling.domains.media.stickers import StickerTags
@@ -221,7 +229,215 @@ class DescribeOutcome:
     abort_reason: str | None = None
 
 
-class MediaDescriber:
+class VisualReader:
+    """Read bytes already authorized by the caller, without a cache or evidence writes."""
+
+    def __init__(
+        self, *, router: object, config_reader: object, profile: str = VISION_PROFILE,
+        before_io: AuthorizationCheck | None = None, target: ModelTarget | None = None,
+    ) -> None:
+        self._router = router
+        self._config_reader = config_reader
+        self._profile = profile
+        self._before_io = before_io
+        self._target = target
+
+    async def read_image(self, data: bytes, *, recheck: AuthorizationCheck | None = None) -> str:
+        mime = sniff_image_mime(data)
+        if mime is None:
+            record("media", "describe", "failed", stage="decode", code="media_ref_unavailable", retryable=False)
+            raise MediaRefPermanentError("内容不是可识别的图片")
+
+        try:
+            if recheck:
+                await recheck()
+        except MediaEvidenceError as exc:
+            raise MediaDescribeError(str(exc), retriable=False, terminal=True, source=SOURCE_BUSINESS) from exc
+        text = await self._ask_vision(data, mime, before_fallback=recheck)
+        if not text.strip():
+            raise MediaDescribeError("模型没有返回任何描述", source=SOURCE_MODEL)
+
+        return text
+
+    async def read_video(
+        self, data: bytes, mime: str, *, mode: str, recheck: AuthorizationCheck | None = None,
+        before_call: AuthorizationCheck | None = None,
+    ) -> VideoRead:
+        if len(data) > MAX_VIDEO_BYTES:
+            raise MediaReadError(f"视频太大（{len(data) // (1024 * 1024)}MB）")
+
+        fallback_reason: str | None = None
+        # 媒体类型不是视频（例如本地落盘的后缀不认识、或引用缺 mime）时
+        # **不要**硬塞给原生模式：那会发出 `data:application/octet-stream`，
+        # 供应商要么报错要么"看到坏字节"。退回抽帧——ffmpeg 自己会看容器头，
+        # 比我们猜后缀准。
+        mime = (mime or "").strip().lower()
+        if mode == "native" and not mime.startswith("video/"):
+            fallback_reason = f"媒体类型不是视频（{mime or '未知'}），改走抽帧"
+        if mode == "native" and fallback_reason is None:
+            try:
+                if recheck:
+                    await recheck()
+                text = await self._ask(
+                    prompt=VIDEO_DESCRIBE_PROMPT,
+                    videos=(VideoPart.from_bytes(data, mime),),
+                    profile=VIDEO_PROFILE,
+                    before_fallback=recheck,
+                )
+                read = VideoRead(text=text, mode="native")
+            except MediaDescribeError as exc:
+                # ``_ask`` 会把 ModelError 统一转成 MediaDescribeError，
+                # 所以这里按 ``model_kind`` 判断"是不是不支持"。
+                if exc.model_kind not in (
+                    ModelErrorKind.unsupported,
+                    ModelErrorKind.unsupported.value,
+                ):
+                    raise
+                # 供应商明确说不支持原生视频：退回抽帧，并记下原因。
+                fallback_reason = f"供应商不支持原生视频输入（{exc}）"
+        if mode != "native" or fallback_reason is not None:
+            if fallback_reason:
+                record("media", "describe", "degraded", stage="frames", code="video_fallback", fallback=True)
+            sample = await extract_frames(data, suffix=guess_video_suffix(mime))
+            prompt = (
+                f"{VIDEO_DESCRIBE_PROMPT}你只看到了按时间排列的 {sample.count} 帧。"
+                "只描述可见片段，不推断帧间动作、声音或结局。"
+            )
+            if sample.long_video:
+                prompt += "这是长视频的等间隔取样，描述中请说明只看到部分画面。"
+            if recheck:
+                await recheck()
+            text = await self._ask(
+                prompt=prompt,
+                images=tuple(
+                    ImagePart.from_bytes(frame, "image/jpeg") for frame in sample.frames
+                ),
+                profile=VIDEO_PROFILE,
+                before_fallback=recheck,
+                before_request=before_call,
+            )
+            read = VideoRead(
+                text=text,
+                mode="frames",
+                frames=sample.count,
+                fps=sample.fps,
+                long_video=sample.long_video,
+                fallback_reason=fallback_reason,
+            )
+
+        if not read.text.strip():
+            record("media", "describe", "failed", stage="vision", code="empty", retryable=True)
+            raise MediaDescribeError("模型没有返回任何描述", source=SOURCE_OTHER)
+        return read
+
+    async def read_original(self, data: bytes, mime: str) -> str:
+        """The dialogue endpoint gets the original, including native video."""
+        if mime.startswith("image/"):
+            return await self._ask(prompt=DESCRIBE_PROMPT, images=(ImagePart.from_bytes(data, mime),))
+        return await self._ask(prompt=VIDEO_DESCRIBE_PROMPT, videos=(VideoPart.from_bytes(data, mime),))
+
+    async def _ask_vision(
+        self, data: bytes, mime: str, *, prompt: str | None = None,
+        before_fallback: AuthorizationCheck | None = None,
+    ) -> str:
+        if data.startswith(GIF_MAGIC_HEADERS):
+            collage = await asyncio.to_thread(build_gif_3x3_collage, data)
+            if collage.reason == "frame_too_large":
+                raise MediaRefPermanentError("GIF 帧尺寸超过读取上限")
+            if collage.ok and collage.png_bytes is not None and len(collage.sampled_indices) > 1:
+                return await self._ask(
+                    prompt=(
+                        f"这是一段动图的 {len(collage.sampled_indices)} 个连续采样帧，"
+                        "按从左到右、从上到下排列，末尾空格忽略。"
+                        + (prompt or "请用一两句中文描述可见动作，看不清就说不确定。")
+                    ),
+                    images=(ImagePart.from_bytes(collage.png_bytes, "image/png"),),
+                    before_fallback=before_fallback,
+                )
+        frames = expand_animation(data, mime)
+        # 多帧时明确告诉模型这是同一段动图的先后帧。不说的话它会把四张图
+        # 当成四件不同的事，描述成"图一…图二…"，读起来像在逐张报菜名。
+        if prompt is None and len(frames) > 1:
+            prompt = (
+                f"这是一段动图的 {len(frames)} 个关键帧，按时间先后排列。"
+                "请把它们当成**同一段动画**来描述：在动什么、大致是什么内容。"
+                "只说直接看得见的，看不清就说不确定，不要编。用一两句中文回答。"
+            )
+        return await self._ask(
+            prompt=prompt or DESCRIBE_PROMPT,
+            before_fallback=before_fallback,
+            images=tuple(
+                ImagePart.from_bytes(payload, m or "image/jpeg") for payload, m in frames
+            ),
+        )
+
+    async def _ask(
+        self,
+        *,
+        prompt: str,
+        images: tuple[ImagePart, ...] = (),
+        videos: tuple[VideoPart, ...] = (),
+        profile: str | None = None,
+        before_fallback: AuthorizationCheck | None = None,
+        before_request: AuthorizationCheck | None = None,
+    ) -> str:
+        """一次视觉/视频调用。``profile`` 不给就用构造时绑定的职责。"""
+        config = await self._config_reader.effective()  # type: ignore[attr-defined]
+        messages = [
+            ChatMessageIn(role="user", content=prompt, images=images, videos=videos)
+        ]
+        if before_request:
+            await before_request()
+        allow_fallback = self._target is None and allows_model_fallback(config, profile or self._profile)
+        checks: dict[str, object] = {}
+        response = BehaviorResponse(allow_fallback=False, limit=None) if self._target else None
+        if self._target:
+            checks["pinned_target"] = self._target
+        if before_fallback is not None and allow_fallback:
+            checks["before_fallback"] = before_fallback
+        chunks: list[str] = []
+        try:
+            # Decoding and config lookup may take time. Recheck the same input
+            # just before sending it, including any model fallback.
+            if self._before_io:
+                if before_fallback:
+                    await before_fallback()
+                else:
+                    await self._before_io()
+            async for chunk, outcome in self._router.stream(  # type: ignore[attr-defined]
+                config,
+                profile=profile or self._profile,
+                messages=messages,
+                allow_fallback=allow_fallback,
+                **checks,
+            ):
+                if outcome.error is not None:
+                    raise _model_failure(outcome.error) from outcome.error
+                if response is not None:
+                    if outcome.target != self._target:
+                        raise MediaDescribeError("返回模型与目标不符", source=SOURCE_MODEL)
+                    try:
+                        response.feed(chunk, outcome)
+                    except ValueError as exc:
+                        raise MediaDescribeError("目标模型的响应格式异常", source=SOURCE_MODEL) from exc
+                elif chunk.delta:
+                    chunks.append(chunk.delta)
+        except MediaEvidenceError as exc:
+            raise MediaDescribeError(
+                str(exc), retriable=False, terminal=True, source=SOURCE_BUSINESS
+            ) from exc
+        except ModelError as exc:
+            # 没绑定 perception.vision 时走这里。**不要**退回 fake 去编一段。
+            raise _model_failure(exc) from exc
+        if response is not None:
+            try:
+                return response.text().strip()
+            except ValueError as exc:
+                raise MediaDescribeError("未收到目标模型的完整结果", source=SOURCE_MODEL) from exc
+        return "".join(chunks).strip()
+
+
+class MediaDescriber(VisualReader):
     """把待描述的媒体证据跑一遍视觉模型。"""
 
     def __init__(
@@ -236,12 +452,9 @@ class MediaDescriber:
     ) -> None:
         # Only the owner of a queue session can end its transaction here.
         # Inline callers keep their existing unit of work.
-        self._before_io = before_io
+        super().__init__(router=router, config_reader=config_reader, profile=profile, before_io=before_io)
         self._service = service
         self._fetch = fetch_media
-        self._router = router
-        self._config_reader = config_reader
-        self._profile = profile
 
     async def _authorize(self, evidence: EvidenceView) -> AuthorizationCheck:
         # 旧证据可能尚未绑定授权。一次读取中，换授权人或重新授权都不能沿用已取出的内容。
@@ -336,18 +549,7 @@ class MediaDescriber:
             raise MediaDescribeError("请使用对应的语音或视频读取入口", retriable=False)
 
         data, _ = await self._download(evidence, queued=queued)
-        mime = sniff_image_mime(data)
-        if mime is None:
-            record("media", "describe", "failed", stage="decode", code="media_ref_unavailable", retryable=False)
-            raise MediaRefPermanentError("内容不是可识别的图片")
-
-        try:
-            await recheck()
-        except MediaEvidenceError as exc:
-            raise MediaDescribeError(str(exc), retriable=False, terminal=True, source=SOURCE_BUSINESS) from exc
-        text = await self._ask_vision(data, mime, before_fallback=recheck)
-        if not text.strip():
-            raise MediaDescribeError("模型没有返回任何描述", source=SOURCE_MODEL)
+        text = await self.read_image(data, recheck=recheck)
 
         try:
             view = await self._service.describe(
@@ -409,69 +611,7 @@ class MediaDescriber:
             )
 
         data, mime = await self._download(evidence, video=True)
-        if len(data) > MAX_VIDEO_BYTES:
-            raise MediaReadError(f"视频太大（{len(data) // (1024 * 1024)}MB）")
-
-        fallback_reason: str | None = None
-        # 媒体类型不是视频（例如本地落盘的后缀不认识、或引用缺 mime）时
-        # **不要**硬塞给原生模式：那会发出 `data:application/octet-stream`，
-        # 供应商要么报错要么"看到坏字节"。退回抽帧——ffmpeg 自己会看容器头，
-        # 比我们猜后缀准。
-        mime = (mime or "").strip().lower()
-        if mode == "native" and not mime.startswith("video/"):
-            fallback_reason = f"媒体类型不是视频（{mime or '未知'}），改走抽帧"
-        if mode == "native" and fallback_reason is None:
-            try:
-                await recheck()
-                text = await self._ask(
-                    prompt=VIDEO_DESCRIBE_PROMPT,
-                    videos=(VideoPart.from_bytes(data, mime),),
-                    profile=VIDEO_PROFILE,
-                    before_fallback=recheck,
-                )
-                read = VideoRead(text=text, mode="native")
-            except MediaDescribeError as exc:
-                # ``_ask`` 会把 ModelError 统一转成 MediaDescribeError，
-                # 所以这里按 ``model_kind`` 判断"是不是不支持"。
-                if exc.model_kind not in (
-                    ModelErrorKind.unsupported,
-                    ModelErrorKind.unsupported.value,
-                ):
-                    raise
-                # 供应商明确说不支持原生视频：退回抽帧，并记下原因。
-                fallback_reason = f"供应商不支持原生视频输入（{exc}）"
-        if mode != "native" or fallback_reason is not None:
-            if fallback_reason:
-                record("media", "describe", "degraded", stage="frames", code="video_fallback", fallback=True)
-            sample = await extract_frames(data, suffix=guess_video_suffix(mime))
-            prompt = (
-                f"{VIDEO_DESCRIBE_PROMPT}你只看到了按时间排列的 {sample.count} 帧。"
-                "只描述可见片段，不推断帧间动作、声音或结局。"
-            )
-            if sample.long_video:
-                prompt += "这是长视频的等间隔取样，描述中请说明只看到部分画面。"
-            await recheck()
-            text = await self._ask(
-                prompt=prompt,
-                images=tuple(
-                    ImagePart.from_bytes(frame, "image/jpeg") for frame in sample.frames
-                ),
-                profile=VIDEO_PROFILE,
-                before_fallback=recheck,
-                before_request=before_call,
-            )
-            read = VideoRead(
-                text=text,
-                mode="frames",
-                frames=sample.count,
-                fps=sample.fps,
-                long_video=sample.long_video,
-                fallback_reason=fallback_reason,
-            )
-
-        if not read.text.strip():
-            record("media", "describe", "failed", stage="vision", code="empty", retryable=True)
-            raise MediaDescribeError("模型没有返回任何描述", source=SOURCE_OTHER)
+        read = await self.read_video(data, mime, mode=mode, recheck=recheck, before_call=before_call)
         if before_call:
             return read
         try:
@@ -595,92 +735,6 @@ class MediaDescriber:
         except (ValueError, RecursionError):
             raise ValueError("视觉模型返回的表情包标签格式无效") from None
 
-    async def _ask_vision(
-        self, data: bytes, mime: str, *, prompt: str | None = None,
-        before_fallback: AuthorizationCheck | None = None,
-    ) -> str:
-        if data.startswith(GIF_MAGIC_HEADERS):
-            collage = await asyncio.to_thread(build_gif_3x3_collage, data)
-            if collage.reason == "frame_too_large":
-                raise MediaRefPermanentError("GIF 帧尺寸超过读取上限")
-            if collage.ok and collage.png_bytes is not None and len(collage.sampled_indices) > 1:
-                return await self._ask(
-                    prompt=(
-                        f"这是一段动图的 {len(collage.sampled_indices)} 个连续采样帧，"
-                        "按从左到右、从上到下排列，末尾空格忽略。"
-                        + (prompt or "请用一两句中文描述可见动作，看不清就说不确定。")
-                    ),
-                    images=(ImagePart.from_bytes(collage.png_bytes, "image/png"),),
-                    before_fallback=before_fallback,
-                )
-        frames = expand_animation(data, mime)
-        # 多帧时明确告诉模型这是同一段动图的先后帧。不说的话它会把四张图
-        # 当成四件不同的事，描述成"图一…图二…"，读起来像在逐张报菜名。
-        if prompt is None and len(frames) > 1:
-            prompt = (
-                f"这是一段动图的 {len(frames)} 个关键帧，按时间先后排列。"
-                "请把它们当成**同一段动画**来描述：在动什么、大致是什么内容。"
-                "只说直接看得见的，看不清就说不确定，不要编。用一两句中文回答。"
-            )
-        return await self._ask(
-            prompt=prompt or DESCRIBE_PROMPT,
-            before_fallback=before_fallback,
-            images=tuple(
-                ImagePart.from_bytes(payload, m or "image/jpeg") for payload, m in frames
-            ),
-        )
-
-    async def _ask(
-        self,
-        *,
-        prompt: str,
-        images: tuple[ImagePart, ...] = (),
-        videos: tuple[VideoPart, ...] = (),
-        profile: str | None = None,
-        before_fallback: AuthorizationCheck | None = None,
-        before_request: AuthorizationCheck | None = None,
-    ) -> str:
-        """一次视觉/视频调用。``profile`` 不给就用构造时绑定的职责。"""
-        config = await self._config_reader.effective()  # type: ignore[attr-defined]
-        messages = [
-            ChatMessageIn(role="user", content=prompt, images=images, videos=videos)
-        ]
-        if before_request:
-            await before_request()
-        allow_fallback = allows_model_fallback(config, profile or self._profile)
-        checks = {}
-        if before_fallback is not None and allow_fallback:
-            checks["before_fallback"] = before_fallback
-        chunks: list[str] = []
-        try:
-            # Decoding and config lookup may take time. Recheck the same input
-            # just before sending it, including any model fallback.
-            if self._before_io:
-                if before_fallback:
-                    await before_fallback()
-                else:
-                    await self._before_io()
-            async for chunk, outcome in self._router.stream(  # type: ignore[attr-defined]
-                config,
-                profile=profile or self._profile,
-                messages=messages,
-                allow_fallback=allow_fallback,
-                **checks,
-            ):
-                if chunk.delta:
-                    chunks.append(chunk.delta)
-                if outcome.error is not None:
-                    raise _model_failure(outcome.error)
-        except MediaEvidenceError as exc:
-            raise MediaDescribeError(
-                str(exc), retriable=False, terminal=True, source=SOURCE_BUSINESS
-            ) from exc
-        except ModelError as exc:
-            # 没绑定 perception.vision 时走这里。**不要**退回 fake 去编一段。
-            raise _model_failure(exc) from exc
-        return "".join(chunks).strip()
-
-
 def _model_failure(error: ModelError) -> MediaDescribeError:
     """把模型错误转成**不标终态**的描述失败。
 
@@ -713,4 +767,5 @@ __all__ = [
     "VideoRead",
     "MediaDescribeError",
     "MediaDescriber",
+    "VisualReader",
 ]

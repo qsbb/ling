@@ -8,8 +8,8 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ling.domains.media.service import EvidenceView, MediaEvidenceService
-from ling.domains.speech.asr_providers import build_asr_provider
-from ling.domains.speech.audio_input import prepare_audio
+from ling.domains.speech.asr_providers import AsrBindingView, build_asr_provider
+from ling.domains.speech.audio_input import PreparedAudio, prepare_audio
 from ling.domains.speech.transcription import lock_scope
 from ling.infra.asr_jobs import AsrCallReservation, AsrJob
 from ling.infra.db import session_scope
@@ -50,6 +50,19 @@ async def listen_to_voice(
     if not await still_visible():
         return "unavailable", ""
 
+    return await transcribe_once(
+        binding, prepared, config=config, timezone=timezone, actor=window.actor_id, author=author,
+        scope=window.id, fingerprint=evidence.evidence_id, message_id=message_id,
+        request_key=request_key, still_visible=still_visible,
+    )
+
+
+async def transcribe_once(
+    binding: AsrBindingView, prepared: PreparedAudio, *, config: EffectiveConfig,
+    timezone: str | None, actor: str, author: str, scope: str, fingerprint: str,
+    message_id: str | None, request_key: str | None, still_visible: Callable[[], Awaitable[bool]] | None,
+) -> tuple[str, str]:
+    """Non-delivering ASR. An isolated operation can use its own scope without a chat window."""
     # Keep only the actual usage reservation. Reuse the same provider/day/accounting
     # lock as normal ASR so a read-only listen cannot exceed the published limit.
     job_id = new_id("asr")
@@ -60,7 +73,7 @@ async def listen_to_voice(
         active = list((await billing.scalars(select(AsrJob.window_id).where(
             AsrJob.state == "running", AsrJob.lease_until > utcnow(),
         ))).all())
-        if len(active) >= 2 or window.id in active:
+        if len(active) >= 2 or scope in active:
             return "busy", ""
         await lock_scope(billing, f"asr:budget:{binding.provider_id}")
         limit = float(config.providers[binding.provider_id].extra.get("asr_daily_seconds") or 0)
@@ -71,7 +84,7 @@ async def listen_to_voice(
             return "quota", ""
         billing.add(AsrJob(
             id=job_id, mode="observe", state="running", submission="suppressed", request_key=request_key or job_id,
-            fingerprint=evidence.evidence_id, actor_id=window.actor_id, window_id=window.id,
+            fingerprint=fingerprint, actor_id=actor, window_id=scope,
             subject_id=author, source_message_id=message_id, attempt=1,
             provider_id=binding.provider_id, config_revision=config.revision,
             lease_until=utcnow() + timedelta(seconds=90), charged_seconds=prepared.duration_seconds,
@@ -83,13 +96,13 @@ async def listen_to_voice(
         ))
     state = "failed"
     try:
-        if not await still_visible():
+        if still_visible and not await still_visible():
             return "unavailable", ""
         result = await binding.provider.transcribe(
             AsrRequest(binding.model_id, prepared.audio),
-            call=SpeechCall(job_id, f"{job_id}:1", window.id, None, config.revision),
+            call=SpeechCall(job_id, f"{job_id}:1", scope, None, config.revision),
         )
-        if not await still_visible():
+        if still_visible and not await still_visible():
             return "unavailable", ""
         text = result.text.strip()
         state = "succeeded" if text else "no_speech"

@@ -21,9 +21,9 @@ class TestAction(BaseModel):
 
 
 @router.get("")
-async def actions(_owner: OwnerAuth, settings: SettingsDep, response: Response):
+async def actions(_owner: OwnerAuth, settings: SettingsDep, response: Response, config: ConfigDep):
     response.headers["Cache-Control"] = "no-store"
-    return await catalog(settings)
+    return await catalog(settings, config)
 
 
 @router.get("/failures")
@@ -44,7 +44,10 @@ async def run_action(
     if not body.confirmed:
         raise invalid("请先确认本次测试的影响")
     response.headers["Cache-Control"] = "no-store"
-    return await execute(request.app, settings, config, body.feature, body.request_id, body.target)
+    return await execute(
+        request.app, settings, config, body.feature, body.request_id, body.target,
+        subject_id=_owner.user.subject_id,
+    )
 
 
 @router.get("/works")

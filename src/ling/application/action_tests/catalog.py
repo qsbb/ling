@@ -7,13 +7,10 @@ from dataclasses import asdict, dataclass
 
 from sqlalchemy import exists, select
 
-from ling.domains.media.service import MediaEvidenceService
 from ling.infra.db import session_scope
 from ling.infra.memory_privacy import active_message, open_purge_exists
 from ling.infra.models import (
-    MediaEvidenceRow,
     Message,
-    MessageAttachment,
     SessionPolicyRow,
     Window,
     utcnow,
@@ -24,7 +21,7 @@ PHRASE = "雨停了，我们出去走走吧。"
 CONTACT = "自己想现在立刻联系一下 ta"
 SEND = "将进入真实对话，可能调用工具并向选定会话发消息，产生费用和会话记录。"
 LIFE = "会推进当前独处活动，可能联网、产生费用或保存作品。"
-MEDIA = "将读取这份已授权的材料并调用当前模型，可能产生费用。"
+MEDIA = "测试会调用当前模型，可能产生费用。"
 CHAT = {"contact", "web", "knowledge", "memory"}
 MATERIALS = {"audio": "asr", "image": "vision", "video": "video"}
 FEATURES = [
@@ -106,25 +103,25 @@ FEATURES = [
         "asr",
         "媒体理解",
         "语音识别",
-        "自己想现在听听这条语音",
-        "读取授权会话中的语音并查看转写。",
-        MEDIA,
+        "",
+        "使用内置语音「你好」。" + MEDIA,
+        "",
     ),
     (
         "vision",
         "媒体理解",
         "图片理解",
-        "自己想现在看看这张图",
-        "读取已授权的图片并查看视觉模型描述。",
-        MEDIA,
+        "",
+        "使用内置图片。" + MEDIA,
+        "",
     ),
     (
         "video",
         "媒体理解",
         "视频理解",
-        "自己想现在看看这段视频",
-        "读取已授权的视频并查看取样结果。",
-        MEDIA,
+        "",
+        "使用内置短视频。" + MEDIA,
+        "",
     ),
 ]
 INTENTS = {row[0]: row[3] for row in FEATURES}
@@ -139,7 +136,6 @@ class Target:
     window: str
     subject: str
     source: str = ""
-    attachment: str = ""
 
     def public(self):
         return {
@@ -163,20 +159,6 @@ def visible_windows(actor):
     )
 
 
-def media_message(actor):
-    # A voice or a photo can have no caption.
-    return (
-        *visible_windows(actor),
-        Window.visibility == "subject_private",
-        Message.role == "user",
-        Message.sender_subject_id == Window.subject_id,
-        Message.state == "completed",
-        Message.retracted_at.is_(None),
-        Message.memory_hidden_at.is_(None),
-        Message.recalled_at.is_(None),
-    )
-
-
 async def latest(db, window):
     return await db.scalar(
         select(Message)
@@ -194,7 +176,7 @@ async def latest(db, window):
 
 async def targets(settings, feature=None):
     actor = settings.actor_id
-    choices: dict[str, list[Target]] = {k: [] for k in CHAT | set(MATERIALS.values())}
+    choices: dict[str, list[Target]] = {k: [] for k in CHAT}
     async with session_scope() as db:
         if not feature or feature in CHAT:
             matches = await db.execute(
@@ -229,107 +211,17 @@ async def targets(settings, feature=None):
                     )
                     for item in CHAT - {"contact"}:
                         choices[item].append(question)
-        if not feature or feature in MATERIALS.values():
-            service = MediaEvidenceService(db, actor_id=actor)
-            rows = await db.execute(
-                select(Window, Message, MessageAttachment, MediaEvidenceRow)
-                .join_from(Window, Message, Message.window_id == Window.id)
-                .join(MessageAttachment, MessageAttachment.message_id == Message.id)
-                .join(MediaEvidenceRow, MessageAttachment.evidence_id == MediaEvidenceRow.id)
-                .where(
-                    *media_message(actor),
-                    MessageAttachment.actor_id == actor,
-                    MessageAttachment.window_id == Window.id,
-                    MediaEvidenceRow.window_id == Window.id,
-                    MediaEvidenceRow.actor_id == actor,
-                    MediaEvidenceRow.kind.in_(MATERIALS),
-                    (
-                        MessageAttachment.expires_at.is_(None)
-                        | (MessageAttachment.expires_at > utcnow())
-                    ),
-                )
-                .order_by(Message.created_at.desc())
-                .limit(80)
-            )
-            for window, msg, att, media in rows:
-                if not await _owned(db, window) or not await service.get(
-                    media.id,
-                    window_id=window.id,
-                    require_authorization=True,
-                ):
-                    continue
-                label = f"{window.title} · {msg.created_at:%m-%d %H:%M} UTC · {att.ordinal + 1}"
-                choices[MATERIALS[media.kind]].append(
-                    Target(
-                        key(
-                            actor,
-                            window.id,
-                            window.subject_id,
-                            att.id,
-                            media.id,
-                            media.media_ref,
-                            media.consent_revision,
-                        ),
-                        label,
-                        "",
-                        "",
-                        window.id,
-                        window.subject_id,
-                        msg.id,
-                        media.id,
-                    )
-                )
-            # Web uploads are carried on the message itself, without channel attachment rows.
-            uploads = await db.execute(
-                select(Window, Message)
-                .join(Message, Message.window_id == Window.id)
-                .where(
-                    *media_message(actor),
-                    Window.channel == "web",
-                    Message.attachments_json.is_not(None),
-                )
-                .order_by(Message.created_at.desc())
-                .limit(80)
-            )
-            for window, msg in uploads:
-                for index, part in enumerate(msg.attachments_json or []):
-                    if not isinstance(part, dict) or part.get("kind") not in ("image", "video"):
-                        continue
-                    material = await service.get(
-                        part.get("evidence_id"), window_id=window.id, require_authorization=True
-                    )
-                    if not material or material.kind != part["kind"]:
-                        continue
-                    row = await db.get(MediaEvidenceRow, material.evidence_id)
-                    choices[MATERIALS[material.kind]].append(
-                        Target(
-                            key(
-                                actor,
-                                window.id,
-                                window.subject_id,
-                                msg.id,
-                                index,
-                                row.id,
-                                row.media_ref,
-                                row.consent_revision,
-                            ),
-                            f"Web · {window.title} · {msg.created_at:%m-%d %H:%M} UTC · {index + 1}",
-                            "",
-                            "",
-                            window.id,
-                            window.subject_id,
-                            msg.id,
-                            row.id,
-                        )
-                    )
     return choices
 
 
-async def catalog(settings):
+async def catalog(settings, config):
+    from ling.domains.media.routing import use_dialogue_original
+
     from .life import creation_issues
 
     choices = await targets(settings)
     blocked = await creation_issues(settings)
+    effective = await config.effective()
     items = []
     for feature, group, name, intent, description, warning in FEATURES:
         item = dict(
@@ -340,16 +232,16 @@ async def catalog(settings):
             description=description,
             warning=warning,
         )
+        if feature in {"vision", "video"} and use_dialogue_original(
+            effective, "image" if feature == "vision" else "video"
+        ):
+            item["description"] = description.replace("当前模型", "Web 普通对话模型直接读取原件")
         if feature in blocked:
             item["blocked"] = blocked[feature]
         if feature == "image":
             item["blocked"] = "当前自主创作只能保存画稿，尚未接入自主生图。"
         if feature in choices:
             item["choices"] = [x.public() for x in choices[feature]]
-            item["input"] = (
-                ("目标会话" if feature == "contact" else "会话与最近来信")
-                if feature in CHAT
-                else "媒体材料"
-            )
+            item["input"] = "目标会话" if feature == "contact" else "会话与最近来信"
         items.append(item)
     return {"items": items}
