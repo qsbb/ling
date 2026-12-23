@@ -109,6 +109,7 @@ class Material:
     source: Message = field(compare=False)
     reply: Message | None = field(compare=False)
     shared: frozenset[str] = field(compare=False)
+    recalled: tuple[review.Reflection, ...] = ()
 
     @property
     def group_silence(self) -> bool:
@@ -144,6 +145,7 @@ class Material:
         observation: dict = {
             "这次的你": self.persona, "对这位发言人的旧看法": self.personal.note,
             "这位发言人的原话": self.source_text[:3000],
+            **review.habit_material(self.recalled),
         }
         if self.reply_text is None:
             observation["实际选择"] = "我看过这条消息并选择沉默，没有发送回复。"
@@ -317,6 +319,12 @@ async def _load(
     ).limit(1)):
         return None
 
+    recalled = await review.recalled_habits(
+        db, window=window, subject_id=subject, reply=reply, policy=config.memory, personal=previous,
+        collective=collective, group_sources=shared, local=poll,
+    )
+    for habit in recalled:
+        refs.extend(r for r in habit.refs if r.startswith(("member:", "epoch:", "poll:")))
     # Verify the first input *before* using a question derived from it.
     if not await review.evidence(
         db, window=window, subject_id=subject, refs=tuple(refs), policy=config.memory,
@@ -325,7 +333,7 @@ async def _load(
         return None
     persona = await reflection_persona(db, persona_id, group=group)
     if expected and (
-        expected.persona != persona or expected.source_text != source.text
+        expected.recalled != recalled or expected.persona != persona or expected.source_text != source.text
         or expected.reply_text != (reply.text if reply else None)
     ):
         return None
@@ -348,7 +356,7 @@ async def _load(
             return None
     return Material(
         previous, collective, persona_id, persona, source.text, reply.text if reply else None,
-        group, tuple(dict.fromkeys(refs)), originals, config, window, source, reply, shared,
+        group, tuple(dict.fromkeys(refs)), originals, config, window, source, reply, shared, recalled,
     )
 
 
@@ -422,7 +430,7 @@ async def run(
     subject = payload["subject_id"]
     async with session_scope() as db:
         await db.execute(select(Subject.id).where(
-            Subject.id.in_(review.contributors(subject, material.personal, material.collective)),
+            Subject.id.in_(review.contributors(subject, material.personal, material.collective, *material.recalled)),
         ).order_by(Subject.id).with_for_update())
         if not (task := await ticket(db)):
             return
@@ -448,7 +456,7 @@ async def run(
                 previous=before, note=edit.note, policy=live.config.memory, group_sources=live.shared,
                 persona_id=live.persona_id, poll=payload["poll"],
                 other=live.personal if edit.group else live.collective,
-                additional_sources=tuple(k for k, _ in live.originals),
+                additional_sources=tuple(k for k, _ in live.originals), recalled=live.recalled,
             )
             if not applied:
                 task.result_ref = "stale"

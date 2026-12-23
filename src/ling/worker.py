@@ -280,6 +280,7 @@ async def _extract_candidates(
     collective: review.Reflection | None = None,
     role_material: str = "",
     joint_revision: int | None = None,
+    recalled: tuple[review.Reflection, ...] = (),
 ) -> list:
     """用模型提炼候选断言；模型不可用时退回正则。
 
@@ -311,6 +312,8 @@ async def _extract_candidates(
                 relationship = collective = None
                 impression_choices = ()
             instruction, material = relationship.extraction(collective, persona=role_material) if relationship else ("", {})
+            if relationship and recalled:
+                material.update(review.habit_material(recalled))
             messages = extraction_messages(
                 user_text=user_text, actor_text=actor_text, is_group=is_group, dossier_labels=dossier_labels,
                 impression_choices=impression_choices, relationship_instruction=instruction, relationship_data=material,
@@ -819,6 +822,13 @@ async def handle_memory_extract(payload: dict) -> None:
                     if cfg.reflection_mode == "follow":
                         options["relationship"] = previous_view
                         options["joint_revision"] = cfg.revision
+                        recalled = await review.recalled_habits(
+                            session, window=window, subject_id=subject_id, reply=exchange[0] if is_group else reply,
+                            policy=service.policy, personal=previous_view, collective=group_view,
+                            group_sources=group_sources, local=bool(poll_id),
+                        )
+                        if recalled:
+                            options["recalled"] = recalled
                         options["role_material"] = await reflection.reflection_persona(
                             session, review_persona if review_persona is not None else window.persona_id,
                             group=is_group,
@@ -843,7 +853,9 @@ async def handle_memory_extract(payload: dict) -> None:
         # **第二次栅栏**：模型提炼是慢操作（可能几十秒）。前面那次检查之后
         # 用户完全可能已经点了删除——不在这里再确认一次，提炼结果就会在
         # 删除之后写回去，等于删除失败。这是"边删边写"最真实的窗口。
-        subjects = review.contributors(subject_id, previous_view, group_view) if revisions else [subject_id]
+        subjects = review.contributors(
+            subject_id, previous_view, group_view, *options.get("recalled", ()),
+        ) if revisions else [subject_id]
         await session.execute(
             select(Subject.id).where(Subject.id.in_(subjects)).order_by(Subject.id).with_for_update()
         )
@@ -909,6 +921,11 @@ async def handle_memory_extract(payload: dict) -> None:
                         group=parent.group, local=bool(poll_id),
                     ):
                         valid = False
+                if options.get("recalled") and options["recalled"] != await review.recalled_habits(
+                    session, window=window, subject_id=subject_id, reply=observed, policy=policy,
+                    personal=previous_view, collective=group_view, group_sources=group_sources, local=bool(poll_id),
+                ):
+                    valid = False
                 for revision in revisions:
                     before = group_view if revision.group else previous_view
                     if valid and before:
@@ -917,6 +934,7 @@ async def handle_memory_extract(payload: dict) -> None:
                             previous=before, note=revision.note, persona_id=review_persona,
                             policy=policy, group_sources=group_sources, poll=bool(poll_id),
                             other=previous_view if revision.group else group_view,
+                            recalled=options.get("recalled", ()),
                         )
                 if valid and record_private_statement and observed.delivery_confirmed_at is not None:
                     from ling.domains.memory.purge import has_open_purge

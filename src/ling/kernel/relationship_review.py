@@ -275,6 +275,36 @@ async def habits(
     return active
 
 
+async def recalled_habits(
+    db: AsyncSession, *, window: Window, subject_id: str, reply: Message | None, policy: MemoryPolicy,
+    personal: Reflection, collective: Reflection | None, group_sources: frozenset[str], local: bool,
+) -> tuple[Reflection, ...]:
+    """Only redisplay habits whose sources the reply already depends on."""
+    if not reply or not reply.context_sources:
+        return ()
+    sources = {message_ref(ref, window, group_sources) for ref in reply.context_sources}
+    result = []
+    for view in (personal, collective):
+        if not view:
+            continue
+        for habit in await habits(
+            db, window=window, subject_id=subject_id, view=view, policy=policy,
+            group_sources=group_sources, local=local,
+        ):
+            required = {ref for ref in habit.refs if ref.startswith("message:")}
+            if required and required <= sources:
+                result.append(habit)
+    return tuple(result)
+
+
+def habit_material(recalled: tuple[Reflection, ...]) -> dict[str, str]:
+    return {
+        label: "；".join(item.note for item in recalled if item.group == group)
+        for group, label in ((False, "与这位发言人的习惯"), (True, "本群习惯"))
+        if any(item.group == group for item in recalled)
+    }
+
+
 def describe(view: Reflection, learned: list[Reflection]) -> str:
     parts = [view.note] if view.note else []
     if learned:
@@ -395,7 +425,7 @@ async def revise(
     previous: Reflection, note: str, policy: MemoryPolicy,
     group_sources: frozenset[str] = frozenset(), persona_id: str | None = None,
     poll: bool = False, other: Reflection | None = None,
-    additional_sources: tuple[str, ...] = (),
+    additional_sources: tuple[str, ...] = (), recalled: tuple[Reflection, ...] = (),
 ) -> bool:
     """Publish under the subject and window locks. Never rebind the poll original."""
     turn_id = reply.turn_id
@@ -436,7 +466,7 @@ async def revise(
     if poll and source.id not in group_sources:
         sources.append(f"poll:{source.id}")
     inherited = [
-        r for view in (previous, other) if view and view.note for r in view.refs[3:]
+        r for view in (previous, other, *recalled) if view and view.note for r in view.refs[3:]
         if r.startswith(("message:", "member:", "epoch:", "poll:"))
     ]
     base = (*previous.refs[:3], f"window:{window.id}", *proof)

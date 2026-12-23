@@ -347,6 +347,30 @@ async def test_changing_a_habit_does_not_authorize_or_erase_unrelated_habits(exc
     assert "倾向先看速写" not in await choose()
 
 
+@pytest.mark.parametrize("mode", ["explicit", "follow"])
+async def test_review_can_recognize_the_habit_used_in_this_reply(exchange, mode):
+    env, window, model = exchange
+    await configure(env, "explicit")
+    model.silent = True
+    name = "灯下读诗"
+    model.answers = [{"relationship": {"habit": name, "view": "愿意尝试朗读", "change": "喜欢这里的节奏"}}]
+    await _send(env.client, window, "今天读了几句诗。")
+    await drain()
+    model.silent = False
+    await configure(env, mode)
+    model.answers = [{"relationship": {"habit": name, "change": "最近想安静看书"}}]
+    await extract(env, window, "想听听新写的这一首吗？")
+    if mode == "explicit":
+        await drain()
+    assert name in [p for role, p in model.prompts if role == "dialogue.fast"][-1]
+    profile = "reflection" if mode == "explicit" else "memory.extract"
+    prompt = [p for role, p in model.prompts if role == profile][-1]
+    assert name in prompt and "愿意尝试朗读" in prompt
+    if mode == "explicit":
+        response = await env.client.get("/v1/relationship/reflections/" + window)
+        assert response.status_code == 404
+
+
 async def test_observed_silence_uses_only_the_actual_input(exchange):
     env, window, model = exchange
     await configure(env, "explicit")
