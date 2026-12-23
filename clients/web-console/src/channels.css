@@ -163,3 +163,18 @@
   .ob-evidence { margin-top: 6px; gap: 5px; }
   .ob-evidence > div { font-size: 12.5px; }
 }
+
+.uc { display:grid; gap:16px; min-width:0; border:0; padding:0; margin:0; }
+.uc .ch-panel, .uc-row > div { min-width:0; overflow-wrap:anywhere; }
+.uc h3 { margin:0 0 8px; font-size:16px; }
+.uc small { display:block; color:var(--ink-soft); line-height:1.6; }
+.uc label { display:block; font-size:13px; margin:12px 0; }
+.uc :is(input:not([type=checkbox]),select) { display:block; max-width:100%; min-width:0; padding:9px; font:inherit; color:inherit; background:var(--paper-elevated); border:1px solid var(--line); border-radius:9px; }
+.uc label :is(input:not([type=checkbox]),select) { width:100%; margin-top:6px; box-sizing:border-box; }
+.uc-form { display:grid; gap:6px 20px; grid-template-columns:repeat(auto-fit,minmax(min(100%,270px),1fr)); align-items:center; }
+.uc-form small,.uc-form > div { grid-column:1/-1; }
+.uc-row, .uc-controls { display:flex; align-items:center; gap:10px; flex-wrap:wrap; }
+.uc-row { justify-content:space-between; border-top:1px solid var(--line); padding:16px 0; }
+.uc-row > div:first-child { flex:1 1 210px; }
+.uc summary { cursor:pointer; padding:8px 0; color:var(--ink-soft); font-size:13px; }
+.uc pre { font-size:12px; white-space:pre-wrap; max-height:15rem; overflow:auto; }

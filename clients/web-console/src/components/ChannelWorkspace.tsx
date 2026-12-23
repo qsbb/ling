@@ -1,4 +1,6 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
+import { ExtensionsIcon } from './Icons';
+import { linkState, transports, UniversalPanel, useUniversal } from './UniversalPanel';
 import { api } from '../api';
 import { describeConnectorStatus } from '../connectors/model';
 import { savedOneBot } from '../connectors/onebot';
@@ -27,7 +29,7 @@ interface Props {
   reload: () => Promise<void>;
 }
 type Account = Pick<ConnectorInstance, 'scope' | 'instance_id' | 'enabled' | 'display_name' | 'deletable'> & { implicit?: boolean };
-type Screen = {task:'list'} | {task:'add'; scope?: string} | {task:'room'; id: string} |
+type Screen = {task:'list'} | {task:'add'; scope?: string} | {task:'room' | 'universal'; id: string} |
   {task:'edit' | 'intake'; key: string};
 const label = { onebot: 'QQ · OneBot', qqbot: 'QQ 官方机器人' } as Record<string, string>;
 const heading = { access: '群聊权限', stickers: '表情包自动采集', tools: '消息工具' };
@@ -121,6 +123,8 @@ export function ChannelWorkspace({ body, rooms, area, embedded, onBack, onView, 
   const [deviceFailed, setDeviceFailed] = useState(false);
   const [selection, select] = useState('');
   const [revision, tick] = useState(0);
+  const links = useUniversal(home && body.can_edit, revision, screen.task==='universal');
+  const devices = links.data?.instances ?? [];
   const root = useRef<HTMLDivElement>(null);
   const position = useRef(0);
   const move = (next: Screen) => {
@@ -216,13 +220,13 @@ export function ChannelWorkspace({ body, rooms, area, embedded, onBack, onView, 
   const supportsTransport = body.connectors.some(view => savedOneBot(view));
   const listing = screen.task === 'list';
   const roomList = rooms.connectors ?? [];
-  const empty = !accounts?.length && !roomList.length && !device;
+  const empty = !accounts?.length && !roomList.length && !device && !devices.length;
   const connect = <button className="ch-button" onClick={() => move({task:'add'})}><PlusIcon size={16}/>接入</button>;
   const inner = <div className="channels" ref={root} tabIndex={-1}>
     <header className="ch-title">
       {!listing && <button className="ch-plain" aria-label="返回连接列表" disabled={saving} onClick={back}><ArrowLeftIcon size={17}/></button>}
       {listing && <button className="ch-plain" aria-label="返回设置" onClick={onBack}><ArrowLeftIcon size={17}/></button>}
-      <h2 className="page__title">{listing ? '渠道与设备' : adding ? '接入新账号或设备' : screen.task === 'room' ?
+      <h2 className="page__title">{listing ? '渠道与设备' : adding ? '接入新账号或设备' : screen.task==='universal' ? '通用接入器' : screen.task === 'room' ?
         '直播间连接' : (selected?.display_name ?? '账号') + (screen.task === 'intake' ? ' · 群消息' : ' · 连接设置')}</h2>
       {listing && <>
         <button className="ch-icon-button" title="刷新连接状态" aria-label="刷新连接状态" onClick={() => {refresh(); rooms.reload();}}><RefreshIcon size={16}/></button>
@@ -230,6 +234,9 @@ export function ChannelWorkspace({ body, rooms, area, embedded, onBack, onView, 
       </>}
     </header>
     {notice}
+    {links.error && <div className="ch-note" role="alert">{links.error}<button className="ch-text" onClick={refresh}>刷新</button></div>}
+    {screen.task==='universal' && <UniversalPanel key={screen.id} id={screen.id} links={links}
+      open={id=>move({task:'universal',id})} back={back}/>}
     {listing && <>
       {!accounts ? <p>正在读取连接…</p> : empty ? <div className="ch-panel ch-empty"><p>还没有接入账号或设备</p>{body.can_edit && connect}</div> :
         <div className="ch-panel ch-list">
@@ -249,6 +256,9 @@ export function ChannelWorkspace({ body, rooms, area, embedded, onBack, onView, 
           {roomList.map(room => <Item key={'live:'+room.id} name={room.display_name} detail={room.feature === 'bilibili' ? '哔哩哔哩 · 直播间' : '自定义 HTTP'}
             icon={<LiveIcon size={18}/>} status={room.enabled ? '已启用' : '已停用'} ok={false}
             open={() => move({task:'room', id:room.id})}/>)}
+          {devices.map(row=><Item key={'uc:'+row.id} name={row.name} detail={'通用 · '+transports[row.transport]}
+            icon={<ExtensionsIcon size={18}/>} ok={row.ready} status={linkState(row)}
+            open={()=>move({task:'universal',id:row.id})}/>)}
           {device && <Item name={device.name} detail="电脑配对" icon={<DesktopIcon size={18}/>} ok={device.state === 'ready'}
             status={device.state === 'ready' ? '在线' : device.state === 'offline' ? '离线' : '不可用'}
             open={() => navigate('/extensions?tab=devices')}/>}
@@ -263,6 +273,7 @@ export function ChannelWorkspace({ body, rooms, area, embedded, onBack, onView, 
           <ChatIcon size={17}/>{platform(item.id)}<ChevronIcon size={15}/></button>)}
         <button className="ch-link" onClick={() => move({task:'room',id:''})}><LiveIcon size={17}/>直播间<ChevronIcon size={15}/></button>
         <button className="ch-link" onClick={() => navigate('/extensions?tab=devices')}><DesktopIcon size={17}/>电脑配对<ChevronIcon size={15}/></button>
+        <button className="ch-link" onClick={()=>move({task:'universal',id:''})}><ExtensionsIcon size={17}/>通用接入器<ChevronIcon size={15}/></button>
       </> : <>
         <h3>{platform(screen.scope)}</h3>
         {screen.scope === 'onebot' && supportsTransport && <p>为这个 QQ 号创建一条连接。下一步选择接法，保存后再启用。</p>}

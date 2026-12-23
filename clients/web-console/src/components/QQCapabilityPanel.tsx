@@ -39,7 +39,8 @@ export function QQCapabilityPanel() {
   const targets=overview?.windows.filter(w=>w.bound && (w.id===source || (origin?.channel==='web' &&
     origin.visibility==='subject_private' && w.visibility===origin.visibility && origin.subject_id===w.subject_id))) || [];
   const destination=targets.find(w=>w.id===target);
-  const daily = destination?.id === source && (destination.channel === 'onebot' || destination.channel === 'qqbot')
+  const cross = origin?.channel==='web' && !!destination && destination.id!==source;
+  const daily = !!destination && (destination.id === source || cross) && (destination.channel === 'onebot' || destination.channel === 'qqbot')
     && destination.visibility === 'subject_private';
   const dailyTools = destination?.channel === 'qqbot' ? officialTools : oneBotTools;
   const [send,recall] = dailyTools;
@@ -50,7 +51,7 @@ export function QQCapabilityPanel() {
       ...(mode === 'auto' ? [id] : []),
     ]);
   };
-  const rows=(overview?.catalog||[]).filter(c=>!(daily && dailyTools.some(t=>t.id===c.grant_key)) && (!destination || c.channel===destination.channel) &&
+  const rows=(overview?.catalog||[]).filter(c=>!(daily && dailyTools.some(t=>t.id===c.grant_key && (!cross || t.id===send.id))) && (!destination || c.channel===destination.channel) &&
     [c.action,c.tool_id,c.label,c.category,c.channel,c.route].join(' ').toLowerCase().includes(search.toLowerCase()));
   const view=async(id:string)=>{const n=++opSeq.current;setDetail(null);try{const d=await api.qqOperation(id);if(n===opSeq.current)setDetail(d);}
     catch{if(n===opSeq.current)setNote('操作详情不可用。');}};
@@ -83,10 +84,10 @@ export function QQCapabilityPanel() {
       <p>网页私聊只能绑定同一人的 QQ 私聊，更换目标后需重新勾选。</p>}
     {source && !grant && !note && <p role="status">正在读取窗口权限…</p>}
     {daily && grant && <details key={source} open={grant.revision > 0}>
-      <summary>当前私聊的操作限制</summary>
+      <summary>{cross?'向本人已绑定的 QQ 发消息':'当前私聊的操作限制'}</summary>
       <fieldset className="qq-daily-grants">
-      <legend>仅限本轮、本窗口</legend>
-      {dailyTools.map(({id,label}) => <label key={id}>{label}
+      <legend>{cross?'仅限本人已验证的目标私聊':'仅限本轮、本窗口'}</legend>
+      {dailyTools.filter(t=>!cross||t.id===send.id).map(({id,label}) => <label key={id}>{label}
         <select disabled={busy} value={automatic.includes(id) ? 'auto' : chosen.includes(id) ? 'ask' : 'off'}
           onChange={event => changeMode(id,event.target.value)}>
           <option value="off">禁止使用</option>

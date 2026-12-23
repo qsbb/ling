@@ -277,3 +277,37 @@ it.each([true, false])('恢复前按账号显示核验后的参与意愿 %s', as
   expect(screen.queryByText(/核验通过后按群访问和发言规则自主参与/)!==null).toBe(wantsLive);
   expect(screen.queryByText(/仅归档，不启用模型读取和发言/)!==null).toBe(!wantsLive);
 });
+
+it('保留四个预设并列出通用接入器，新增连接默认停用且无需附加凭据', async()=>{
+  mount();
+  fireEvent.click(await screen.findByRole('button',{name:'接入'}));
+  for (const name of ['QQ · OneBot','QQ 官方机器人','直播间','电脑配对','通用接入器']) {
+    expect(screen.getByRole('button',{name})).toBeTruthy();
+  }
+  fireEvent.click(screen.getByRole('button',{name:'通用接入器'}));
+  expect((screen.getByLabelText('启用连接') as HTMLInputElement).checked).toBe(false);
+  expect((screen.getByLabelText('令牌（可选）') as HTMLInputElement).value).toBe('');
+  expect((screen.getByLabelText(/来源 IP/) as HTMLInputElement).value).toBe('');
+  fireEvent.change(screen.getByLabelText('连接方式'),{target:{value:'forward_ws'}});
+  expect(screen.getByLabelText('服务地址')).toBeTruthy();
+  expect(screen.queryByLabelText(/来源 IP/)).toBeNull();
+});
+
+it('离线时允许单独撤销，保留来源和授权版本', async()=>{
+  const {get}=mount();
+  const path='/v1/universal/instances';
+  const mockData={
+    instances:[{id:'ep',name:'形象屏',enabled:true,online:false,ready:false,transport:'poll',device:'face',version:1,
+      snapshot:'current',catalog:{revision:'r1',resource:'desk',items:{motion:{id:'motion',kind:'action',modes:['exact','intent']}}}}],
+    sources:[{id:'w',name:'桌面',channel:'web'}],calls:[],
+    rules:[{id:'r',source:'w',endpoint:'ep',capability:'motion',mode:'intent',policy:'allow',version:2,available:false}],
+  };
+  const original=get.getMockImplementation()!;
+  get.mockImplementation((url,init)=>url===path||url.startsWith(path+'/')?
+    Promise.resolve(new Response(JSON.stringify(mockData))):original(url,init));
+  fireEvent.click(await screen.findByText('形象屏'));
+  fireEvent.change(screen.getByLabelText('motion 权限'),{target:{value:'off'}});
+  fireEvent.click(screen.getByRole('button',{name:'撤销'}));
+  await waitFor(()=>expect(get.mock.calls.some(([url,init])=>url===path+'/ep/grant'&&init.method==='PUT'&&
+    JSON.stringify(JSON.parse(String(init.body)))===JSON.stringify({capability:'motion',mode:'intent',policy:'off',source:'w',version:2,revision:'r1',snapshot:'current'}))).toBeTruthy());
+});
