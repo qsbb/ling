@@ -81,7 +81,8 @@ async def test_voice_budget_replay_and_failed_count(logged_in, monkeypatch):
     result = await run(logged_in, "tts")
     assert result["status"] == "ok", result
     assert base64.b64decode(result["audio"].split(",")[1]).startswith(b"RIFF")
-    assert (await run(logged_in, "tts"))["status"] == "unknown"
+    replay = await run(logged_in, "tts")
+    assert replay["status"] == "ok" and "audio" not in replay
     assert (await run(logged_in, "tts", 2))["status"] == "failed"
     assert (await run(logged_in, "tts", 3))["status"] == "blocked"
     assert calls == ["雨停了，我们出去走走吧。"] * 2
@@ -150,7 +151,7 @@ async def test_settlement_requires_original_reservation(logged_in, monkeypatch, 
         if change in {"missing", "replacement", "other_scope"}:
             state = await db.scalar(select(Operation.state).where(Operation.kind == "action_test"))
             assert state == ("unknown" if change == "missing" else "running")
-    assert (await run(env, "tts"))["status"] == "unknown"
+    assert (await run(env, "tts"))["status"] == expected
     assert len(tts.calls) == 1
 
 
@@ -231,7 +232,9 @@ async def test_contact_turn_delivery(logged_in, monkeypatch):
     assert response["status"] == "ok", response
     assert len(transport.sent) == before + 1
     assert [m.role for m in messages_seen if "自己想现在立刻联系一下 ta" in m.content] == ["system"]
-    assert (await run(env, "contact", target=target["id"]))["status"] == "unknown"
+    replay = await run(env, "contact", target=target["id"])
+    assert replay["status"] == "ok" and replay["summary"] == response["summary"]
+    assert len(transport.sent) == before + 1
     assert (await env.client.get(URL + f"/results/{1:032x}")).json()["status"] == "ok"
     await _consent(env, "proactive_contact", granted=False)
     assert (await run(env, "contact", 2, target=target["id"]))["status"] == "blocked"
