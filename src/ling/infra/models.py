@@ -149,6 +149,29 @@ class NaturalPersonProfile(Base):
     organized_refs: Mapped[list | None] = mapped_column(JSON(none_as_null=True))
 
 
+class RelationshipSetting(Base):
+    """Owner context. An empty row retires both the previous revision and legacy use."""
+
+    __tablename__ = "relationship_settings"
+    __table_args__ = (
+        CheckConstraint("(subject_id IS NULL) <> (window_id IS NULL)", name="ck_relationship_target"),
+        UniqueConstraint("actor_id", "subject_id", name="uq_relationship_person"),
+        UniqueConstraint("window_id", name="uq_relationship_group"),
+    )
+
+    revision: Mapped[str] = mapped_column(String(64), primary_key=True)
+    actor_id: Mapped[str] = mapped_column(String(64))
+    subject_id: Mapped[str | None] = mapped_column(ForeignKey("subjects.id", ondelete="CASCADE"))
+    window_id: Mapped[str | None] = mapped_column(ForeignKey("windows.id", ondelete="CASCADE"))
+    channel: Mapped[str | None] = mapped_column(String(32))
+    instance_id: Mapped[str | None] = mapped_column(String(16))
+    group_ref: Mapped[str | None] = mapped_column(String(256))
+    account_ref: Mapped[str | None] = mapped_column(String(128))
+    relationship: Mapped[str] = mapped_column(Text)
+    impression: Mapped[str] = mapped_column(Text)
+    legacy: Mapped[dict | None] = mapped_column(JSON(none_as_null=True))
+
+
 class ActorAccount(Base, TimestampMixin):
     """渠道外部账号 → subject 的绑定（QQ/微信/设备）。绑定需证明，可撤销。"""
 

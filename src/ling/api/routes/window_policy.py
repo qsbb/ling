@@ -724,14 +724,18 @@ async def _binding_plan(
         lock=False,
     )
     from ling.infra.group_jargon import GroupWindowAdvice
+    from ling.infra.models import RelationshipSetting
 
+    setting_revision = await session.scalar(select(RelationshipSetting.revision).where(
+        RelationshipSetting.window_id == window.id,
+    ))
     # Both binding and advice updates lock this window first. An old tab cannot
     # discard text another tab saved after the destructive change was previewed.
     advice_revision = await session.scalar(select(GroupWindowAdvice.revision).where(
         GroupWindowAdvice.window_id == window.id,
     )) if window.visibility == "group_scope" else None
     state = {
-        "advice_revision": advice_revision,
+        "advice_revision": advice_revision, "setting_revision": setting_revision,
         "current": _state(current, window, persona_revisions),
         "manually_bound": window.origin_manually_bound,
         "reference": reference,
@@ -864,7 +868,9 @@ async def put_origin_binding(
     from sqlalchemy import delete
 
     from ling.infra.group_jargon import GroupWindowAdvice
+    from ling.infra.models import RelationshipSetting
 
+    await session.execute(delete(RelationshipSetting).where(RelationshipSetting.window_id == window.id))
     await session.execute(delete(GroupWindowAdvice).where(GroupWindowAdvice.window_id == window.id))
     if candidate and window.visibility == "group_scope" and window.connector_window_ref is None:
         # Persist exactly the platform reference validated in the signed preview.

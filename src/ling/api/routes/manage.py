@@ -35,6 +35,7 @@ from ling.api.routes import (
     activity_continuity,
     body,
     memory_gists,
+    relationship_settings,
     relationship_views,
     saved_results,
     work,
@@ -102,6 +103,7 @@ router.include_router(activity_continuity.router)
 router.include_router(work.router)
 router.include_router(body.router)
 router.include_router(saved_results.router)
+router.include_router(relationship_settings.router)
 router.include_router(relationship_views.router)
 
 

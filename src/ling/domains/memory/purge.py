@@ -257,7 +257,9 @@ async def request_purge(
     generation = int(generation)
     # Authored dossier data is stored independently of messages, but must not
     # survive a full memory purge. Subject row locking serializes profile edits.
-    from ling.infra.models import NaturalPersonProfile
+    from ling.infra.models import NaturalPersonProfile, RelationshipSetting
+
+    await session.execute(delete(RelationshipSetting).where(RelationshipSetting.subject_id == subject_id))
     await session.execute(delete(NaturalPersonProfile).where(NaturalPersonProfile.subject_id == subject_id))
 
 

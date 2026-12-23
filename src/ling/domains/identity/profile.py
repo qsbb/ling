@@ -22,7 +22,13 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from ling.contracts.errors import LingError
 from ling.contracts.v1 import ErrorCode
 from ling.domains.identity.service import IdentityService
-from ling.infra.models import NaturalPersonProfile, RelationshipState, Subject, Window
+from ling.infra.models import (
+    NaturalPersonProfile,
+    RelationshipSetting,
+    RelationshipState,
+    Subject,
+    Window,
+)
 from ling.ports.audience import AudienceView
 
 Short = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=48)]
@@ -163,6 +169,10 @@ class ProfileService:
             raise _conflict()
         if body.actor_view is not None and not self.owner:
             raise _denied()
+        if body.actor_view is not None and await self.session.scalar(select(RelationshipSetting.revision).where(
+            RelationshipSetting.actor_id == self.actor, RelationshipSetting.subject_id == subject_id,
+        )):
+            raise _conflict()
         if body.facts is not None and self.viewer != subject_id and (
             body.facts.use_in_private_chat or (row and row.facts_source == "self")
         ):
