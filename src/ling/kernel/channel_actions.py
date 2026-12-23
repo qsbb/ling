@@ -561,6 +561,7 @@ class ApprovedPrivateAction:
     scope: Scope
     name: str
     handler: ToolHandler
+    same_window_send: bool = False
 
     def matches(self, name: str, window_id: str | None, turn_id: str | None, subject: str) -> bool:
         return bool(name == self.name and name in PRIVATE_WRITES and turn_id
@@ -572,7 +573,8 @@ class ApprovedPrivateAction:
 
 
 async def project_tools(
-    *, settings: Settings, source: Window, subject: str, origin: str, resolve
+    *, settings: Settings, source: Window, subject: str, origin: str, resolve,
+    initiative: bool = False,
 ) -> list[tuple[ToolSpec, ToolHandler]]:
     grant = grant_data(source)
     if not grant.get("tools") or (source.tool_grants is None and not origin.startswith("turn:")):
@@ -588,15 +590,31 @@ async def project_tools(
     actions = PRIVATE_ACTIONS.get(source.channel)
     paired = actions and all(k in specs and not specs[k].requires_confirmation for k in actions.writes)
     for name, spec in specs.items():
-        can_pair = paired and actions and name == actions.send
+        same_window = bool(actions and name == actions.send and not spec.requires_confirmation
+                           and source.id == grant.get("target_window_id")
+                           and source.visibility == "subject_private" and origin.startswith("turn:"))
+        if initiative and name in PRIVATE_WRITES and not same_window:
+            continue
+        if same_window:
+            spec = replace(
+                spec, description="给当前对方说的话直接写在对话正文中。"
+                + ("" if initiative else "只有对方要求另行操作时，才用 independent=true 单独发送。"),
+                input_schema={**spec.input_schema, "properties": {
+                    **spec.input_schema["properties"],
+                    **({} if initiative else {"independent": {"type": "boolean"}}),
+                }},
+            )
+        can_pair = not initiative and paired and actions and name == actions.send
         if can_pair:
             spec = replace(spec, description=spec.description + "若决定发送后立即撤回，设置 recall_after_send=true。",
                            input_schema={**spec.input_schema, "properties": {
                                **spec.input_schema["properties"], "recall_after_send": {"type": "boolean"},
                            }})
 
-        async def handle(args, name=name, can_pair=can_pair):
+        async def handle(args, name=name, can_pair=can_pair, same_window=same_window):
             payload = dict(args)
+            if same_window:
+                payload.pop("independent", None)
             follow = payload.pop("recall_after_send", False) if can_pair else False
             try:
                 result = await propose(settings, scope, resolve, name, payload)
@@ -618,7 +636,7 @@ async def project_tools(
             # Keep the original publishing/deletion risk and the registry confirmation gate.
             # Only a matching live turn may consume the owner's standing approval.
             result.append((replace(spec, action_receipt=True, requires_confirmation=True),
-                           ApprovedPrivateAction(scope, name, handle)))
+                           ApprovedPrivateAction(scope, name, handle, same_window)))
             continue
         # Other protected actions only propose a review.
         advertised = (

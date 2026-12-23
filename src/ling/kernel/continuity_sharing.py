@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import datetime, timedelta
+from typing import TYPE_CHECKING
 
 from sqlalchemy import String, case, cast, func, literal, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -58,6 +60,10 @@ from ling.kernel.scheduled_contact import (
 from ling.ports.config import DialoguePolicy
 from ling.settings.service import published_life_policy, published_memory_policy
 from ling.settings.user_preferences import load_user_timezone
+
+if TYPE_CHECKING:
+    from ling.kernel.turn import Initiative
+    from ling.kernel.turn_settlement import StagedReply
 
 SHARE_LIFETIME = timedelta(hours=16)
 ACTIVE_CONVERSATION = timedelta(minutes=8)
@@ -314,6 +320,7 @@ class ContactContinuation:
     turn_id: str
     window_id: str
     subject_id: str
+    express: Callable[[Initiative], Awaitable[StagedReply | None]] | None = None
 
 
 async def continuation_current(
@@ -443,12 +450,14 @@ async def share_decision(
             session, actor=row.actor_id, subject_id=row.subject_id, window_id=row.target_window_id, now=now,
         )
         binding = await session.get(ProactiveDraftBinding, row.id)
-        # Voice delivery reserves its own actor message before synthesis. A new
-        # inbound message (including a NULL turn_id) must still invalidate it.
+        # Ignore only this attempt's own output. A new inbound with no turn id
+        # must still interrupt the next part.
+        own_id = (binding.snapshot or {}).get("message_id") if binding else None
         latest = await session.scalar(select(Message.sequence).where(
             Message.window_id == row.target_window_id,
-            or_(Message.turn_id.is_distinct_from(f"proactive_{row.id}"),
-                Message.role != "actor", Message.output_modality.is_distinct_from("voice")),
+            or_(Message.role != "actor", Message.id.is_distinct_from(own_id)
+                & or_(Message.turn_id.is_distinct_from(f"proactive_{row.id}"),
+                      Message.output_modality.is_distinct_from("voice"))),
         ).order_by(Message.sequence.desc()).limit(1))
         if (not recipient or recipient.revision != row.source_consent_revision
                 or recipient.fingerprint != row.source_target_fingerprint or not binding
@@ -538,14 +547,17 @@ async def share_decision(
 
 
 async def _receipt(
-    session: AsyncSession, row: ProactiveOpportunity, *, window: Window,
+    session: AsyncSession, row: ProactiveOpportunity, *, window: Window, platform_id: str | None = None,
 ) -> DeliveryReceiptRow | None:
     if row.state != "sent" or not row.delivery_operation_id:
         return None
     return await session.scalar(select(DeliveryReceiptRow).join(
         Operation, Operation.id == DeliveryReceiptRow.operation_id,
     ).where(
-        Operation.id == row.delivery_operation_id, Operation.kind == "delivery",
+        or_(Operation.id == row.delivery_operation_id,
+            Operation.payload["contact_turn"].as_string().is_not(None) & (Operation.state == "succeeded")),
+        *([DeliveryReceiptRow.platform_message_id == platform_id] if platform_id is not None else []),
+        Operation.kind == "delivery",
         Operation.actor_id == row.actor_id, Operation.subject_id == row.subject_id,
         Operation.payload["source"].as_string() == "proactive",
         Operation.payload["opportunity_id"].as_string() == row.id,
@@ -647,7 +659,7 @@ async def acknowledge_share(
     for row, item in matches:
         if row.state != "sent" or not row.sent_at or source.created_at < row.sent_at:
             continue
-        receipt = await _receipt(session, row, window=window)
+        receipt = await _receipt(session, row, window=window, platform_id=quoted_platform_id)
         if quoted_platform_id is not None:
             if receipt is None or receipt.platform_message_id != quoted_platform_id:
                 continue

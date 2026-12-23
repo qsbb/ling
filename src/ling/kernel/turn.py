@@ -857,6 +857,8 @@ def _visible_prose(pending: str) -> tuple[str, str]:
 class Initiative:
     """A private, self-initiated turn has no new inbound message."""
     wish: str
+    material: str = field(default="", repr=False)
+    scoped: bool = False
     queries: list[str] = field(default_factory=list)
     executed: list[dict[str, str]] = field(default_factory=list)
     offered: set[str] = field(default_factory=set)
@@ -1431,6 +1433,8 @@ class TurnCoordinator:
                     direct_inbound_debug=direct_inbound_debug,
                 ).compile(
                     initiative=self._initiative.wish if self._initiative else "",
+                    initiative_material=self._initiative.material if self._initiative else "",
+                    initiative_scoped=bool(self._initiative and self._initiative.scoped),
                     subject_id=subject_id,
                     window_id=window_id,
                     user_text=user_text,
@@ -1840,7 +1844,8 @@ class TurnCoordinator:
                     from ling.kernel.channel_actions import project_tools
 
                     turn_tools = (*turn_tools, *await project_tools(settings=self._settings, source=window,
-                        subject=subject_id, origin="turn:" + turn_id, resolve=self._capability_resolver))
+                        subject=subject_id, origin="turn:" + turn_id, resolve=self._capability_resolver,
+                        initiative=self._initiative is not None))
                 if (self._settings and self._tool_registry is None and self._tool_calls_enabled is not False
                         and config.dialogue.tools_enabled and not self._emergency_stops.is_stopped(window_id)
                         and audience is not None and not audience.is_group and audience.mode is not IsolationMode.sealed
@@ -1993,7 +1998,8 @@ class TurnCoordinator:
                 if dialogue_media is not None:
                     originals.extend(await dialogue_media())
                 messages.extend(originals)
-                tool_ledger = self._tool_ledger_for_turn(
+                scoped_contact = self._initiative is not None and self._initiative.scoped
+                tool_ledger = _ToolLedger() if scoped_contact else self._tool_ledger_for_turn(
                     config=config,
                     profile=profile,
                     window_id=window_id,
@@ -2035,7 +2041,7 @@ class TurnCoordinator:
 
                 lore = ()
                 if (
-                    window.channel == "web" and not is_group_window and not focus_only
+                    not scoped_contact and window.channel == "web" and not is_group_window and not focus_only
                     and voice_state is None and not tool_ledger.explicit_tool_id and not tool_ledger.explicit_guidance
                 ):
                     lore = await worldbook_lore()
@@ -3003,6 +3009,13 @@ class TurnCoordinator:
 
                     delivered = strip_silence_marker(strip_defer_markers(delivered))
 
+                # An independent operation may end the conversation. An empty
+                # completion alone is not proof of a successful operation.
+                action_only = (
+                    not delivered.strip() and not raw_chars and not error and not stopped
+                    and any(item["tool_id"] in tool_ledger.approved_private and item["outcome"] == "succeeded"
+                            for item in tool_ledger.executed)
+                )
                 continuation_action = selected.first("续接事项") if selected is not None else None
                 if (
                     self._contact_continuation is not None and continuation_action is not None
@@ -3012,9 +3025,36 @@ class TurnCoordinator:
                     from ling.kernel.continuity_sharing import ContactContinuation
 
                     try:
+                        async def express(initiative: Initiative) -> StagedReply | None:
+                            from ling.kernel.context import initiative_prompt
+
+                            private = initiative.scoped
+                            voice = getattr(persona_id, "view", None)
+                            context = messages if not private else [
+                                ChatMessageIn(role="system", content=voice.public_profile_voice())
+                            ] if voice else []
+                            text = await self._stream_follow_up(
+                                messages=context, candidate=stream_state.candidate,
+                                instruction=initiative_prompt(initiative.wish, initiative.material),
+                                self_initiated=True, request_guard=protect_recall, note_request=note_request,
+                                config=config, profile=profile, turn_id=turn_id, token=token, queue=queue,
+                                attempt=attempt, held_by_me=False,
+                            )
+                            if not text.strip() or token.stopped:
+                                return None
+                            return StagedReply(
+                                text=text, attempt=attempt, model_label=target_label,
+                                origin=Origin.model_inference, chose_voice=False,
+                                context_sources=() if private else tuple(sorted(compiled.context_sources)),
+                            )
+
                         await self._contact_continuation(
-                            ContactContinuation(continuation_action.target, turn_id, window_id, subject_id),
+                            ContactContinuation(continuation_action.target, turn_id, window_id, subject_id, express),
                         )
+                        action_only = bool(await session.scalar(select(Message.id).where(
+                            Message.turn_id == turn_id, Message.window_id == window_id, Message.role == "actor",
+                            Message.delivery_confirmed_at.is_not(None),
+                        ).limit(1)))
                     except Exception as exc:  # deliveries are reconciled by the common ledger
                         logger.warning("同一私聊事项未能完成处理 type=%s", type(exc).__name__)
                 await self._finalize(
@@ -3022,6 +3062,7 @@ class TurnCoordinator:
                     derive_input_facts=not quoted_external_content and not focus_only and not worldbook_private
                     and (qq_browse is None or (qq_browse.private_chat and not qq_browse.opened)),
                     private_choice=stream_state.followup,
+                    handled_as="silence" if action_only else None,
                     group_seen=(
                         frozenset(qq_browse.viewport.seen_message_ids)
                         if group_view and qq_browse and not qq_browse.opened else frozenset()
@@ -3698,6 +3739,7 @@ class TurnCoordinator:
         held_by_me: bool,
         attempt: int = 1,
         choose_in_reply: bool = False,
+        self_initiated: bool = False,
         candidate: Candidate | None = None,
         request_guard: Callable[[_StreamPrivacyOptions], Awaitable[None]] | None = None,
         note_request: Callable[[Sequence[ChatMessageIn]], None] | None = None,
@@ -3721,7 +3763,7 @@ class TurnCoordinator:
                 "本次仅用 <<<REPLY>>>正文<<<REPLY/>>> 回复，分条用 <<<SPLIT/>>>，不使用其他动作。"
                 if group else "本次只写回复正文，不使用动作声明。"
             )
-        follow_up = ChatMessageIn(role="user", content=instruction)
+        follow_up = ChatMessageIn(role="system" if self_initiated else "user", content=instruction)
         control = FollowupStream() if choose_in_reply else None
         text = ""
         hold = ""
@@ -3884,7 +3926,11 @@ class TurnCoordinator:
         derive_input_facts = derive_input_facts and self._initiative is None
         if error is not None:
             state = TurnState.failed
-            code: ErrorCode | None = ErrorCode(error.kind.value)
+            code: ErrorCode | None = (
+                ErrorCode.rate_limited
+                if error.kind == ModelErrorKind.error and error.http_status == 429
+                else ErrorCode(error.kind.value)
+            )
         elif stopped:
             state = TurnState.stopped
             code = None
@@ -4326,8 +4372,10 @@ class TurnCoordinator:
                 turn_id, outcome="stopped", reason="被中断，没有生成内容"
             )
         elif state is TurnState.failed and not delivered:
+            from ling.ops.diagnostics import turn_failure_text
+
             await conversation.correct_handled_for_turn(
-                turn_id, outcome="failed", reason="生成失败，没有内容"
+                turn_id, outcome="failed", reason=turn_failure_text(code, error.diagnostic_code if error else None)
             )
         if (group_seen and state is TurnState.completed and handled_as == "silence" and chosen
                 and chosen.participation and not worldbook_private and all(
@@ -4928,6 +4976,7 @@ class TurnCoordinator:
                 registry.register(spec, handler)
                 external_tool_ids.add(spec.tool_id)
         approved_private: set[str] = set()
+        same_window_send: str | None = None
         if not explicit_request and audience is not None and turn_tool_defs:
             from ling.kernel.channel_actions import ApprovedPrivateAction
 
@@ -4941,6 +4990,8 @@ class TurnCoordinator:
                         continue
                     registry.register(spec, handler, allow_irreversible=True)
                     approved_private.add(spec.tool_id)
+                    if handler.same_window_send:
+                        same_window_send = spec.tool_id
                 else:
                     registry.register(spec, handler)
                 turn_tool_ids.add(spec.tool_id)
@@ -4980,6 +5031,7 @@ class TurnCoordinator:
             external_tool_ids=frozenset(external_tool_ids),
             turn_tool_ids=frozenset(turn_tool_ids),
             approved_private=frozenset(approved_private),
+            same_window_send=same_window_send,
             availability=ToolAvailability(
                 enabled=True,
                 tools=definitions,
@@ -5382,6 +5434,14 @@ class TurnCoordinator:
                     state.delivered = delivered
                     state.target_label = target_label
                     return
+                if ledger.utterances:
+                    delivered = filter_piece("\n".join(ledger.utterances))
+                    if state.followup:
+                        delivered += state.followup.finish()
+                    state.delivered = delivered
+                    state.target_label = target_label
+                    await on_visible(delivered)
+                    return
                 if not tail:
                     raise ModelError(
                         ModelErrorKind.error, "模型未提供可配对的工具调用 ID", retriable=False
@@ -5553,6 +5613,16 @@ class TurnCoordinator:
             current_permit = self._emergency_stops.permit(window_id or "global")
             if current_permit is None or current_permit != ledger.permit:
                 _reject("emergency_stop", "工具调用已暂停，未执行")
+                continue
+            if (call.name == ledger.same_window_send and not args.get("recall_after_send")
+                    and not args.get("independent")):
+                # This is dialogue, not an operation. No connector call, success
+                # receipt, or second model request to report an invented result.
+                text = args.get("text")
+                if isinstance(text, str) and text.strip():
+                    ledger.utterances.append(text.strip())
+                else:
+                    _reject("invalid_arguments", "消息正文为空")
                 continue
             assert registry is not None
             rounds.executed += 1
@@ -6163,6 +6233,8 @@ class _ToolLedger:
     external_tool_ids: frozenset[str] = frozenset()
     turn_tool_ids: frozenset[str] = frozenset()
     approved_private: frozenset[str] = frozenset()
+    same_window_send: str | None = None
+    utterances: list[str] = field(default_factory=list)
     order: list[str] = field(default_factory=list)
     executed: list[dict[str, str]] = field(default_factory=list)
     rejected: list[dict[str, str]] = field(default_factory=list)

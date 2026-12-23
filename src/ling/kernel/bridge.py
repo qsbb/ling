@@ -326,6 +326,9 @@ class ReplyDelivery:
     has_operation: bool = False
     group_muted: bool = False
     confirmed_text: str = ""
+    last_operation_id: str | None = None
+    receipt_state: str | None = None
+    reason_code: str | None = None
 
     @property
     def delivered(self) -> bool:
@@ -511,6 +514,227 @@ class _ContactQuote:
                 db, window=window, subject_id=subject_id, source=source,
                 quoted_platform_id=self.quoted_id, now=utcnow(),
             )
+
+
+async def deliver_text(
+    session: AsyncSession, *, connector: ChannelConnector, window_ref: str, actor_id: str,
+    subject_id: str, text: str, turn_id: str | None, typing_speed: float,
+    before_send: Callable[[], Awaitable[bool]], delivery_allowed: Callable[[str], Awaitable[bool]],
+    proactive: dict | None = None, on_part: Callable[[Any, int, int, str], Awaitable[None]] | None = None,
+    instance_key: tuple[str, str] | None = None, is_group: bool = False, debug: bool = False,
+    expression: dict | None = None, actions: list[LightInteractionAction] | None = None,
+    reply_target: ReplyTarget | None = None, receipt: ReplyReceiptTarget | None = None,
+    receipts: _ReceiptTimes | None = None, group_max_parts: int | None = None,
+    legacy_group_plan: bool = False,
+) -> ReplyDelivery:
+    """One plan, pacing gate, authorization and receipt loop for all conversation text."""
+    from ling.capabilities.chunking import part_typing_seconds, plan_parts
+    from ling.capabilities.delivery import DeliveryService, group_reply_budget
+    from ling.contracts.v1 import OperationState
+    from ling.ports.channel import OutboundMessage
+
+    # 渠道硬上限：能拿到就用，拿不到让 `plan_parts` 用保守兜底。
+    # 不传这个值就等于"假设渠道没有上限"——正是尾段被整条拒收的成因。
+    caps = getattr(connector, "capabilities", None)
+    limit = None
+    if callable(caps):
+        with contextlib.suppress(Exception):
+            limit = int(caps().max_text_length) or None
+
+    # 同一轮重投复用段号和开始投递时的条数上限。
+    plan_id = f"plan_{turn_id}" if turn_id else f"plan_{uuid.uuid4().hex[:16]}"
+    use_plan = turn_id is not None
+    service = DeliveryService(session, before_send=before_send)
+    saved_budget = None
+    if is_group and use_plan and not legacy_group_plan:
+        legacy_group_plan, saved_budget = await service.original_group_plan(plan_id)
+    budget = saved_budget or group_reply_budget(
+        connector, window_ref, group_max_parts,
+    )
+    parts = plan_parts(
+        text,
+        is_group=is_group,
+        max_part_chars=limit,
+        max_group_parts=budget,
+        legacy_group_plan=legacy_group_plan,
+    )
+    if not parts and actions:
+        parts = [""]
+    if not parts:
+        return ReplyDelivery(parts_sent=0, parts_total=0)
+
+    # 引用段已经是**核对过的真 id**：`turn._finalize` 用上下文里真的渲染
+    # 出来的 `[msg_id:…]` 白名单核过一遍，连接器发之前还会再核一遍
+    # "这个 id 我到底见过没有"（NapCat 对无效 reply 只会静默丢该段）。
+    # 这里只负责把它塞进出站消息。
+    gate = _gate_for(window_ref)
+    sent = skipped = 0
+    outcome = None
+    attempted = 0
+    uncertain = False
+    sendable = parts[:budget] if is_group and not legacy_group_plan else parts
+    for index, part in enumerate(sendable, 1):
+        part_expression = {} if is_group and index > 1 else (expression or {})
+        payload_extra = {
+            **(proactive or {}),
+            "reply_plan": plan_id,
+            "part_ordinal": index,
+            "parts_total": len(parts),
+            "group_paragraphs": is_group and not legacy_group_plan,
+            "group_max_parts": budget if is_group and not legacy_group_plan else None,
+            ("group_part_max_chars" if is_group else "private_part_max_chars"): limit,
+            **({"reply_message_id": receipt.message_id, "reply_attempt": receipt.attempt,
+                **default_onebot_origin(connector, instance_key, window_ref)}
+               if receipt and receipt.message_id else {}),
+        }
+        async with gate.lock:
+            # 节奏与令牌桶都在锁内：同一窗口的两个轮次不会交错发送。
+            await gate.pace(
+                first=debug or attempted == 0,
+                typing_seconds=part_typing_seconds(part, typing_speed),
+            )
+            if not await delivery_allowed("\n".join(parts[:sent])):
+                break
+            outcome = await service.deliver(
+                connector=connector,  # type: ignore[arg-type]
+                message=OutboundMessage(
+                    operation_id=f"op_{uuid.uuid4().hex[:16]}",
+                    window_ref=window_ref,
+                    text=part,
+                    is_group=is_group,
+                    # **她自己选的**表达方式。代码不再替她决定"群里就该 @"——
+                    # 那是把人设的判断写死在代码里。这里只负责"选了就做到"。
+                    mentions=list(part_expression.get("at") or []),
+                    reply_to=part_expression.get("quote"),
+                    poke_targets=list(part_expression.get("poke") or []),
+                    actions=list(actions or []) if index == 1 else [],
+                    reply_target=reply_target if index == 1 else None,
+                ),
+                actor_id=actor_id,
+                subject_id=subject_id,
+                payload_extra=payload_extra,
+                require_proactive=proactive is not None,
+                plan_id=plan_id if use_plan else None,
+                part_ordinal=index if use_plan else None,
+            )
+            if on_part is not None:
+                await on_part(outcome, index, len(parts), "\n".join(parts[:index]))
+            if not outcome.skipped and outcome.delivered:
+                if receipts is not None:
+                    receipts.confirm()
+                if is_group and receipt and turn_id:
+                    await settle_turn(session, receipt.window_id, turn_id, confirmed=index, uncertain=False)
+            # 每段结束就提交：已发的段与段键必须**先落库**，否则重投时
+            # 看不到它们，等于幂等键不存在。
+            await session.commit()
+
+        if outcome.state is OperationState.cancelled:
+            return ReplyDelivery(sent, len(parts), group_muted=True, confirmed_text="\n".join(parts[:sent]),
+                                 last_operation_id=outcome.operation_id, reason_code=getattr(outcome, "reason_code", None))
+        if outcome.skipped:
+            if outcome.state is OperationState.succeeded:
+                # 这一段上一次真的发出去过 → 跳过，但算进"已送达段数"：
+                # 平台上确实有这一段，报 0/N 会误导运维。
+                sent += 1
+                skipped += 1
+                continue
+            # uncertain / 运行中：**绝不重发**（重发就是重复消息）。
+            # 后面的段也不能抢跑：顺序错乱比少一段更难解释。
+            uncertain = True
+            emit_event(
+                logger,
+                logging.WARNING,
+                event_name="delivery_uncertain_skipped",
+                message="这一段上一次结果未知，不重发；本轮停在这里等对账",
+                attributes={
+                    "channel": getattr(connector, "connector_id", ""),
+                    "operation_id": outcome.operation_id,
+                    "part_ordinal": index,
+                    "parts_total": len(parts),
+                    "reason": outcome.detail[:200],
+                },
+            )
+            break
+        attempted += 1
+        # `delivered` 是**唯一**判据，不再在这里另写一种拼法
+        if not outcome.delivered:
+            if outcome.state is OperationState.uncertain and outcome.operation_id:
+                # 不确定 → **立刻对一次账**（有 id 走 get_msg，没 id 走历史比对）。
+                # 查到就继续；查不到就保持 uncertain 交给周期对账，**不重发**。
+                outcome = await service.reconcile(
+                    connector, outcome.operation_id  # type: ignore[arg-type]
+                )
+                if on_part is not None:
+                    await on_part(outcome, index, len(parts), "\n".join(parts[:index]))
+                if outcome.state is OperationState.succeeded:
+                    if receipts is not None:
+                        receipts.confirm()
+                    if is_group and receipt and turn_id:
+                        await settle_turn(session, receipt.window_id, turn_id, confirmed=index, uncertain=False)
+                await session.commit()
+                if outcome.state is OperationState.succeeded:
+                    if sent == 0 and debug:
+                        InboundBridge._log_first_debug_delivery(turn_id)
+                    sent += 1
+                    continue
+            uncertain = outcome.state is OperationState.uncertain
+            # 「为什么没送达」的唯一权威记录：状态、错误码、第几段。
+            # 不记正文——投递失败不代表可以把内容抄进日志。
+            emit_event(
+                logger,
+                logging.WARNING,
+                event_name="delivery_failed",
+                message=(
+                    "这一段未确认送达，停止后续段" if uncertain else "这一段没送达，停止后续段"
+                ),
+                attributes={
+                    "channel": getattr(connector, "connector_id", ""),
+                    "delivery_state": str(getattr(outcome, "state", "")),
+                    "error_code": str(
+                        getattr(getattr(outcome, "receipt", None), "state", "") or ""
+                    ),
+                    "detail": (outcome.detail or "")[:200],
+                    "part_ordinal": index,
+                    "parts_total": len(parts),
+                    "retriable": bool(getattr(outcome, "retriable", False)),
+                    "is_group": is_group,
+                },
+            )
+            break
+        if sent == 0 and debug:
+            InboundBridge._log_first_debug_delivery(turn_id)
+        sent += 1
+
+    if sent < len(parts):
+        # 分段投递的**汇总**：前面几段已经真的发出去了，后面的段既不重试
+        # 也不补发（渠道明确拒收时盲目重发只会刷屏）。所以必须把
+        # 「发了几段、还剩几段没尝试」说清楚——否则事后只能从
+        # `operations` 里数行，而**没尝试发的那几段根本没有行**
+        # （没有 operation / 没有回执），DB 里看不出它们存在。
+        emit_event(
+            logger,
+            logging.WARNING,
+            event_name="delivery_aborted",
+            message=(
+                f"投递中止：{sent}/{len(parts)} 段已发出，"
+                f"剩余 {len(parts) - sent} 段没有尝试发送"
+            ),
+            attributes={
+                "channel": getattr(connector, "connector_id", ""),
+                "parts_sent": sent,
+                "parts_total": len(parts),
+                "parts_not_attempted": len(parts) - sent,
+                "parts_skipped_already_sent": skipped,
+                "is_group": is_group,
+            },
+        )
+
+    return ReplyDelivery(
+        parts_sent=sent, parts_total=len(parts), uncertain=uncertain, confirmed_text="\n".join(parts[:sent]),
+        last_operation_id=outcome.operation_id if outcome else None,
+        receipt_state=str(outcome.receipt.state) if outcome and outcome.receipt else None,
+        reason_code=getattr(outcome, "reason_code", None),
+    )
 
 
 class InboundBridge:
@@ -3993,13 +4217,10 @@ class InboundBridge:
         正常情况下不可达。原先的 `break` 也因此只对**真发不出去**的失败生效
         （渠道不可达/平台拒收），而不是"这一段太长"。
         """
-        from ling.capabilities.chunking import part_typing_seconds, plan_parts
-        from ling.capabilities.delivery import DeliveryService, group_reply_budget
-        from ling.contracts.v1 import OperationState
+        from ling.capabilities.delivery import DeliveryService
         from ling.domains.persona.service import DEFAULT_TYPING_CHARS_PER_SECOND
         from ling.infra.delivery_ledger import PreSendAuthSnapshot
         from ling.kernel.outbox import prepare_reliable_outbound_plan
-        from ling.ports.channel import OutboundMessage
 
         is_group = is_group_window_ref(envelope.window_ref)
         projection: tuple[str, tuple[str, ...]] | None = None
@@ -4029,7 +4250,8 @@ class InboundBridge:
             return sent > 0 or first_group_check is None or await first_group_check()
 
         async def delivery_allowed(confirmed: str = "") -> bool:
-            nonlocal projection
+            nonlocal projection, sent
+            sent = int(bool(confirmed))
             pilot = pilot_dispatch.get()
             if pilot is not None and not await pilot.valid():
                 return False
@@ -4152,226 +4374,29 @@ class InboundBridge:
                     parts_total=1,
                     uncertain=voice_message.speech_delivery_state == "uncertain",
                 )
-        # 渠道硬上限：能拿到就用，拿不到让 `plan_parts` 用保守兜底。
-        # 不传这个值就等于"假设渠道没有上限"——正是尾段被整条拒收的成因。
-        caps = getattr(self._connector, "capabilities", None)
-        limit = None
-        if callable(caps):
-            with contextlib.suppress(Exception):
-                limit = int(caps().max_text_length) or None
-
-        # 同一轮重投复用段号和开始投递时的条数上限。
-        plan_id = f"plan_{turn_id}" if turn_id else f"plan_{uuid.uuid4().hex[:16]}"
-        use_plan = turn_id is not None
-        service = DeliveryService(self._session, before_send=before_send)
-        saved_budget = None
-        if is_group and use_plan and not legacy_group_plan:
-            legacy_group_plan, saved_budget = await service.original_group_plan(plan_id)
-        budget = saved_budget or group_reply_budget(
-            self._connector, envelope.window_ref, group_max_parts,
+        result = await deliver_text(
+            self._session, connector=self._connector, window_ref=envelope.window_ref,
+            actor_id=self._actor_id, subject_id=subject_id, text=text, turn_id=turn_id,
+            typing_speed=(self._runtime_snapshot.persona.typing_chars_per_second
+                          if self._runtime_snapshot is not None else DEFAULT_TYPING_CHARS_PER_SECOND),
+            before_send=before_send, delivery_allowed=delivery_allowed, expression=expression,
+            is_group=is_group, debug=self.direct_inbound_debug, instance_key=self._trusted_instance_key,
+            actions=actions, reply_target=reply_target, receipt=receipt, receipts=receipts,
+            group_max_parts=group_max_parts, legacy_group_plan=legacy_group_plan,
         )
-        parts = plan_parts(
-            text,
-            is_group=is_group,
-            max_part_chars=limit,
-            max_group_parts=budget,
-            legacy_group_plan=legacy_group_plan,
-        )
-        if not parts and actions:
-            parts = [""]
         sticker = (expression or {}).get("sticker")
-        if not parts and not (sticker and turn_id):
-            return ReplyDelivery(parts_sent=0, parts_total=0)
-
-        # 引用段已经是**核对过的真 id**：`turn._finalize` 用上下文里真的渲染
-        # 出来的 `[msg_id:…]` 白名单核过一遍，连接器发之前还会再核一遍
-        # "这个 id 我到底见过没有"（NapCat 对无效 reply 只会静默丢该段）。
-        # 这里只负责把它塞进出站消息。
-        gate = _gate_for(envelope.window_ref)
-        skipped = 0
-        attempted = 0
-        uncertain = False
-        typing_speed = (
-            self._runtime_snapshot.persona.typing_chars_per_second
-            if self._runtime_snapshot is not None
-            else DEFAULT_TYPING_CHARS_PER_SECOND
-        )
-        sendable = parts[:budget] if is_group and not legacy_group_plan else parts
-        for index, part in enumerate(sendable, 1):
-            part_expression = {} if is_group and index > 1 else (expression or {})
-            payload_extra = {
-                "reply_plan": plan_id,
-                "part_ordinal": index,
-                "parts_total": len(parts),
-                "group_paragraphs": is_group and not legacy_group_plan,
-                "group_max_parts": budget if is_group and not legacy_group_plan else None,
-                ("group_part_max_chars" if is_group else "private_part_max_chars"): limit,
-                **({"reply_message_id": receipt.message_id, "reply_attempt": receipt.attempt,
-                    **default_onebot_origin(self._connector, self._trusted_instance_key, envelope.window_ref)}
-                   if receipt and receipt.message_id else {}),
-            }
-            async with gate.lock:
-                # 节奏与令牌桶都在锁内：同一窗口的两个轮次不会交错发送。
-                await gate.pace(
-                    first=self.direct_inbound_debug or attempted == 0,
-                    typing_seconds=part_typing_seconds(part, typing_speed),
-                )
-                if not await delivery_allowed("\n".join(parts[:sent]) if self._ticket else ""):
-                    break
-                outcome = await service.deliver(
-                    connector=self._connector,  # type: ignore[arg-type]
-                    message=OutboundMessage(
-                        operation_id=f"op_{uuid.uuid4().hex[:16]}",
-                        window_ref=envelope.window_ref,
-                        text=part,
-                        is_group=is_group,
-                        # **她自己选的**表达方式。代码不再替她决定"群里就该 @"——
-                        # 那是把人设的判断写死在代码里。这里只负责"选了就做到"。
-                        mentions=list(part_expression.get("at") or []),
-                        reply_to=part_expression.get("quote"),
-                        poke_targets=list(part_expression.get("poke") or []),
-                        actions=list(actions or []) if index == 1 else [],
-                        reply_target=reply_target if index == 1 else None,
-                    ),
-                    actor_id=self._actor_id,
-                    subject_id=subject_id,
-                    payload_extra=payload_extra,
-                    plan_id=plan_id if use_plan else None,
-                    part_ordinal=index if use_plan else None,
-                )
-                if not outcome.skipped and outcome.delivered:
-                    if receipts is not None:
-                        receipts.confirm()
-                    if is_group and receipt and turn_id:
-                        await settle_turn(self._session, receipt.window_id, turn_id, confirmed=index, uncertain=False)
-                # 每段结束就提交：已发的段与段键必须**先落库**，否则重投时
-                # 看不到它们，等于幂等键不存在。
-                await self._session.commit()
-
-            if outcome.state is OperationState.cancelled:
-                return ReplyDelivery(sent, len(parts), group_muted=True, confirmed_text="\n".join(parts[:sent]))
-            if outcome.skipped:
-                if outcome.state is OperationState.succeeded:
-                    # 这一段上一次真的发出去过 → 跳过，但算进"已送达段数"：
-                    # 平台上确实有这一段，报 0/N 会误导运维。
-                    sent += 1
-                    skipped += 1
-                    continue
-                # uncertain / 运行中：**绝不重发**（重发就是重复消息）。
-                # 后面的段也不能抢跑：顺序错乱比少一段更难解释。
-                uncertain = True
-                emit_event(
-                    logger,
-                    logging.WARNING,
-                    event_name="delivery_uncertain_skipped",
-                    message="这一段上一次结果未知，不重发；本轮停在这里等对账",
-                    attributes={
-                        "channel": getattr(self._connector, "connector_id", ""),
-                        "operation_id": outcome.operation_id,
-                        "part_ordinal": index,
-                        "parts_total": len(parts),
-                        "reason": outcome.detail[:200],
-                    },
-                )
-                break
-            attempted += 1
-            # `delivered` 是**唯一**判据，不再在这里另写一种拼法
-            if not outcome.delivered:
-                if outcome.state is OperationState.uncertain and outcome.operation_id:
-                    # 不确定 → **立刻对一次账**（有 id 走 get_msg，没 id 走历史比对）。
-                    # 查到就继续；查不到就保持 uncertain 交给周期对账，**不重发**。
-                    outcome = await service.reconcile(
-                        self._connector, outcome.operation_id  # type: ignore[arg-type]
-                    )
-                    if outcome.state is OperationState.succeeded:
-                        if receipts is not None:
-                            receipts.confirm()
-                        if is_group and receipt and turn_id:
-                            await settle_turn(self._session, receipt.window_id, turn_id, confirmed=index, uncertain=False)
-                    await self._session.commit()
-                    if outcome.state is OperationState.succeeded:
-                        if sent == 0 and self.direct_inbound_debug:
-                            self._log_first_debug_delivery(turn_id)
-                        sent += 1
-                        continue
-                uncertain = outcome.state is OperationState.uncertain
-                # 「为什么没送达」的唯一权威记录：状态、错误码、第几段。
-                # 不记正文——投递失败不代表可以把内容抄进日志。
-                emit_event(
-                    logger,
-                    logging.WARNING,
-                    event_name="delivery_failed",
-                    message=(
-                        "这一段未确认送达，停止后续段" if uncertain else "这一段没送达，停止后续段"
-                    ),
-                    attributes={
-                        "channel": getattr(self._connector, "connector_id", ""),
-                        "delivery_state": str(getattr(outcome, "state", "")),
-                        "error_code": str(
-                            getattr(getattr(outcome, "receipt", None), "state", "") or ""
-                        ),
-                        "detail": (outcome.detail or "")[:200],
-                        "part_ordinal": index,
-                        "parts_total": len(parts),
-                        "retriable": bool(getattr(outcome, "retriable", False)),
-                        "is_group": is_group,
-                    },
-                )
-                break
-            if sent == 0 and self.direct_inbound_debug:
-                self._log_first_debug_delivery(turn_id)
-            sent += 1
-
-        if sent < len(parts):
-            # 分段投递的**汇总**：前面几段已经真的发出去了，后面的段既不重试
-            # 也不补发（渠道明确拒收时盲目重发只会刷屏）。所以必须把
-            # 「发了几段、还剩几段没尝试」说清楚——否则事后只能从
-            # `operations` 里数行，而**没尝试发的那几段根本没有行**
-            # （没有 operation / 没有回执），DB 里看不出它们存在。
-            emit_event(
-                logger,
-                logging.WARNING,
-                event_name="delivery_aborted",
-                message=(
-                    f"投递中止：{sent}/{len(parts)} 段已发出，"
-                    f"剩余 {len(parts) - sent} 段没有尝试发送"
-                ),
-                attributes={
-                    "channel": getattr(self._connector, "connector_id", ""),
-                    "parts_sent": sent,
-                    "parts_total": len(parts),
-                    "parts_not_attempted": len(parts) - sent,
-                    "parts_skipped_already_sent": skipped,
-                    "is_group": is_group,
-                },
-            )
-
-        if sticker and turn_id and sent == len(parts) and not uncertain:
-            # 她在回复里选了表情包：正文**全部**送达之后再补一张图。正文没发完
-            # 或结果未知时不补——先到一张图、后面的话却没了，比少一张图更难解释。
-            # 比的是全部正文段 `parts`：群聊按段数预算截断时 `sendable` 只是前几段，
-            # 拿它比会在后面的话被预算砍掉时照样补图。
+        if sticker and turn_id and result.parts_sent == result.parts_total and not result.uncertain:
             sticker_delivery = await self._deliver_sticker(
-                envelope=envelope,
-                emotion=str(sticker),
-                turn_id=turn_id,
-                subject_id=subject_id,
-                is_group=is_group,
-                service=service,
-                gate=gate,
-                plan_id=plan_id if use_plan else None,
-                part_ordinal=len(sendable) + 1 if use_plan else None,
-                delivery_allowed=lambda: delivery_allowed(text if sent else ""),
-                first=not parts,
-                context=text,
-                receipts=receipts if not parts else None,
+                envelope=envelope, emotion=str(sticker), turn_id=turn_id, subject_id=subject_id,
+                is_group=is_group, service=DeliveryService(self._session, before_send=before_send),
+                gate=_gate_for(envelope.window_ref), plan_id=f"plan_{turn_id}",
+                part_ordinal=result.parts_sent + 1,
+                delivery_allowed=lambda: delivery_allowed(text if result.parts_sent else ""),
+                first=not result.parts_total, context=text, receipts=receipts if not result.parts_total else None,
             )
-            if not parts:
+            if not result.parts_total:
                 return sticker_delivery
-
-        return ReplyDelivery(
-            parts_sent=sent, parts_total=len(parts), uncertain=uncertain, confirmed_text="\n".join(parts[:sent]),
-        )
+        return result
 
     @staticmethod
     def _log_first_debug_delivery(turn_id: str | None) -> None:
