@@ -84,6 +84,15 @@ export function Notice({ error, time, loading }: { error?: unknown; time?: numbe
   return !time && loading ? <p role="status">正在读取…</p> : null;
 }
 
+/** 装配和窗口诊断只显示状态，不带出服务端返回的窗口或组件信息。 */
+export function DiagnosticNotice({ error, loading }: { error?: unknown; loading?: boolean }) {
+  if (!error) return <Notice loading={loading} />;
+  const reason = denied(error) ? '登录已失效或权限不足。'
+    : error instanceof ApiError && error.status === 404 ? '当前服务没有提供这项诊断。'
+    : '未能取得有效的诊断结果，请稍后重试。';
+  return <p role="alert" className="sys-alert">{reason}</p>;
+}
+
 export function Header({ title, source, children }: {
   title: string; source?: { loading: boolean; refresh: () => void }; children?: ReactNode;
 }) {

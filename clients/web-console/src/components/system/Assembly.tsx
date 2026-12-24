@@ -1,5 +1,5 @@
 import { system, type AssemblyCatalog } from './client';
-import { dateText, Notice, useRead } from './common';
+import { dateText, DiagnosticNotice, useRead } from './common';
 import { label, modelName, platformName, toolName, topicName } from './assemblyLabels';
 import './assembly.css';
 
@@ -122,7 +122,7 @@ export function Assembly() {
       <small>{data && '检查于 ' + dateText(data.checked_at ?? '')}</small>
       <button className="button button--small" type="button" onClick={refresh} disabled={loading}>刷新清单</button>
     </div>
-    <Notice loading={loading} error={error} />
+    <DiagnosticNotice loading={loading} error={error} />
     {data && <><Runtime data={data} /><Registrations data={data} /></>}
   </>;
 }

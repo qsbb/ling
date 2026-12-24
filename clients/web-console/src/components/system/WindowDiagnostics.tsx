@@ -4,7 +4,7 @@ import { work } from '../../work';
 import { parseChannelRef } from '../SessionSidebar';
 import { label, platformName, toolName } from './assemblyLabels';
 import { system, type WindowAssembly } from './client';
-import { dateText, denied, Notice, useRead } from './common';
+import { dateText, denied, DiagnosticNotice, useRead } from './common';
 import './assembly.css';
 
 const states = { candidate: '候选', conditional: '有条件', blocked: '不可用', unknown: '未知' };
@@ -110,7 +110,7 @@ function WindowReport({ id, onDenied }: { id: string } & DenialHandler) {
       </div>
       {error instanceof ApiError && error.status === 404
         ? <p className="sys-alert" role="alert">当前窗口不可访问，请刷新列表或选择其他会话。</p>
-        : <Notice loading={loading} error={error} />}
+        : <DiagnosticNotice loading={loading} error={error} />}
       {data && <Pending pending={data.pending} />}
     </section>
     {data && <Capabilities capabilities={data.capabilities} />}
@@ -136,7 +136,7 @@ function WindowPicker({ onDenied }: DenialHandler) {
         refresh();
       }}>刷新列表</button>
     </div>
-    <Notice loading={loading} error={error} />
+    <DiagnosticNotice loading={loading} error={error} />
     {selected && <WindowReport key={selected.id} id={selected.id} onDenied={onDenied} />}
   </>;
 }
@@ -145,7 +145,7 @@ export function WindowDiagnostics() {
   const [revoked, setRevoked] = useState<unknown>();
   // Drop the picker snapshot on permission loss, including before a retry's first render.
   if (revoked) return <div className="sys-controls">
-    <Notice error={revoked} />
+    <DiagnosticNotice error={revoked} />
     <button type="button" className="button button--small" onClick={() => setRevoked(undefined)}>刷新列表</button>
   </div>;
   return <WindowPicker onDenied={setRevoked} />;
