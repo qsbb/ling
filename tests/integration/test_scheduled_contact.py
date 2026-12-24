@@ -596,3 +596,28 @@ async def test_planner_cannot_publish_a_private_card_through_an_ordinary_title(l
         active = await timeline.boundary_view(db, actor_id=ACTOR, now=START)
         assert active.active_leaf.title == "想想甲的特别印象"
         assert active.active_leaf.visibility == "actor_private"
+
+
+async def test_observed_contact_repairs_missing_op_without_logging_content(logged_in, monkeypatch, caplog):
+    router = await _prepare(logged_in, monkeypatch)
+
+    def plan(_snapshot, people):
+        shopper = next(key for key, card in people.items() if "挑杯子" in card.get("用户补充的印象", ""))
+        item = {
+            "to": shopper, "based_on": [], "because": "问挑杯子的诀窍", "reconsider_if": "已经选好了就算了",
+            "window": [START.isoformat(), (START + timedelta(minutes=20)).isoformat()],
+        }
+        if len(router.plans) > 1:
+            item["op"] = "consider_contact"
+        return {"decision": "revise", "items": [item]}
+
+    router.schedule = plan
+    await _plan()
+    assert len(router.plans) == 2
+    assert '"op":"reserve_time"' in router.plans[0] and '"op":"consider_contact"' in router.plans[0]
+    assert "每项必须用 op" in router.plans[-1].split("输入快照（JSON）：")[-1]
+    warnings = [r.getMessage() for r in caplog.records if r.name == "ling.domains.agenda.timeline"]
+    assert any("stage=response attempt=1 problems=1 issue=op" in text for text in warnings)
+    assert all("挑杯子" not in text and "已经选好了" not in text for text in warnings)
+    opportunity, = await _rows()
+    assert opportunity.target_window_id == "b" and not await _sent()

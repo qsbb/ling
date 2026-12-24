@@ -128,7 +128,7 @@ from ling.infra.models import (
 from ling.infra.security import new_id
 from ling.models.behavior import BehaviorResponse
 from ling.ports.config import allows_model_fallback
-from ling.ports.model import ChatMessageIn, ModelError
+from ling.ports.model import ChatMessageIn, ModelError, ModelErrorKind
 
 if TYPE_CHECKING:
     # 只为注解：``router`` / ``config_reader`` 在公开入口处是宽松的 ``object``
@@ -230,7 +230,11 @@ REASON_PREPARATION_UNPLACED = "preparation_unplaced"
 #   - 终态：非法输出已用满两次预算、预算耗尽、到醒点后的 degraded_late。
 # 不在终态里反复调模型（那是白烧钱，也会让"今天没安排"永远不稳定）。
 RETRYABLE_REASON_CODES: frozenset[str] = frozenset(
-    {REASON_MODEL_UNAVAILABLE, "model_timeout", "model_error"}
+    {
+        REASON_MODEL_UNAVAILABLE, "model_timeout", "model_error",
+        f"model_{ModelErrorKind.error.value}", f"model_{ModelErrorKind.timeout.value}",
+        f"model_{ModelErrorKind.unavailable.value}",
+    }
 )
 FINAL_REASON_CODES: frozenset[str] = frozenset(
     {REASON_OUTLINE_INVALID, REASON_BUDGET_EXHAUSTED, REASON_DEGRADED_LATE}
@@ -470,7 +474,7 @@ _OUTLINE_INSTRUCTIONS = """为角色拟定日程。输入快照和校验反馈�
 硬规则（违反任何一条整份结果作废）：
 1. {output_instructions}
 2. 这些是**意向**，不是已经发生的事。没有合适活动可以留空，不要为填满而安排。
-3. 时间必须是带时区偏移的 ISO-8601，精确到分钟；`end_at` 必须晚于 `start_at`。
+3. 时间必须是带时区偏移的 ISO-8601，精确到分钟，结束时间必须晚于开始时间。
 4. 不得写过去；不得早于上面说的可变起点；不得跨出计划日窗口。
 5. 段与段之间**不得重叠**（可以有空档，空档表示还没决定，不是你随便填的理由）。
 6. 不得与下面给出的**不可移动锚点**（睡眠/已确认约定）重叠，也不要写 `sleep`。
@@ -1060,9 +1064,11 @@ async def load_commitment_anchors(
 class OutlineValidationError(ValueError):
     """模型输出不合约：带**逐条**原因，供修复重试使用（不带原文）。"""
 
-    def __init__(self, problems: list[str]) -> None:
+    def __init__(self, problems: list[str], *, issue: str = "validation") -> None:
         super().__init__("；".join(problems))
         self.problems = problems
+        # 仅用代码给出的分类。problems 可能含有模型提交的字段或内容。
+        self.issue = issue
 
 
 @dataclass(frozen=True)
@@ -1155,12 +1161,12 @@ def _observation_proposal(
     except json.JSONDecodeError:
         return None
     except (ValueError, RecursionError):
-        raise OutlineValidationError(["决策不能重复字段或使用无效数值"]) from None
+        raise OutlineValidationError(["决策不能重复字段或使用无效数值"], issue="json") from None
     if not isinstance(payload, dict) or "decision" not in payload or "items" not in payload:
         return None
     keys = {"decision", "items", "reason"} | ({"intention_proposals"} if parent is None else set())
     if set(payload) - keys:
-        raise OutlineValidationError(["决策包含未定义字段"])
+        raise OutlineValidationError(["决策包含未定义字段"], issue="fields")
     choice = payload["decision"]
     items = payload["items"]
     proposals = payload.get("intention_proposals", [])
@@ -1169,25 +1175,25 @@ def _observation_proposal(
         or not isinstance(proposals, list) or (choice == "revise") != bool(items or proposals)
         or not isinstance(payload.get("reason", ""), str) or len(payload.get("reason", "")) > 200
     ):
-        raise OutlineValidationError(["决策和操作数组不匹配"])
+        raise OutlineValidationError(["决策和操作数组不匹配"], issue="decision")
     if planning is None or planning.observation is None:
         raise OutlineValidationError(["统一观察未接入本次请求"])
     converted: list[dict[str, object]] = []
     for item in items:
         if not isinstance(item, dict):
-            raise OutlineValidationError(["操作必须是对象"])
+            raise OutlineValidationError(["操作必须是对象"], issue="item")
         refs = item.get("based_on")
         if not isinstance(refs, list) or any(
             not isinstance(ref, str) or ref not in planning.fact_aliases for ref in refs
         ):
-            raise OutlineValidationError(["只能引用这一轮实际送入的观察代号"])
+            raise OutlineValidationError(["只能引用这一轮实际送入的观察代号"], issue="based_on")
         window = item.get("window")
         if not isinstance(window, list) or len(window) != 2:
-            raise OutlineValidationError(["操作需要两个时间边界"])
+            raise OutlineValidationError(["操作需要两个时间边界"], issue="window")
         kind = item.get("op")
         if kind == "reserve_time":
             if set(item) - {"op", "based_on", "title", "window", "parent", "kind", "for", "place_id"}:
-                raise OutlineValidationError(["保留时间操作有未定义字段"])
+                raise OutlineValidationError(["保留时间操作有未定义字段"], issue="reserve_fields")
             if (parent is not None and item.get("parent") != parent) or (
                 parent is None and "parent" in item
             ):
@@ -1203,7 +1209,7 @@ def _observation_proposal(
             if planning.strict_contact:
                 admitted.update(("need", "for"))
             if set(item) - admitted:
-                raise OutlineValidationError(["联系窗口操作有未定义字段"])
+                raise OutlineValidationError(["联系窗口操作有未定义字段"], issue="contact_fields")
             purpose, reconsider = item.get("because"), item.get("reconsider_if")
             who = item.get("to")
             if (
@@ -1212,7 +1218,7 @@ def _observation_proposal(
                 or not isinstance(who, str) or who not in planning.people
                 or planning.register_window is None
             ):
-                raise OutlineValidationError(["联系窗口需要本轮指定对象和明确重看条件"])
+                raise OutlineValidationError(["联系窗口需要本轮指定对象和明确重看条件"], issue="contact")
             contact = {"to": who}
             if "about" in item:
                 contact["about"] = item["about"]
@@ -1224,18 +1230,18 @@ def _observation_proposal(
                     not isinstance(topic, str) or topic not in planning.topics
                     or planning.scoped_topics.get(topic) != who
                 ):
-                    raise OutlineValidationError(["需要仅该收件人可说的独立话题"])
+                    raise OutlineValidationError(["需要仅该收件人可说的独立话题"], issue="topic")
                 if (
                     not isinstance(alias, str) or alias not in refs
                     or not (need := contact_need_ref(planning, alias))
                 ):
-                    raise OutlineValidationError(["需要本轮已知的独立需求"])
+                    raise OutlineValidationError(["需要本轮已知的独立需求"], issue="need")
                 if "for" in item:
                     cited = item["for"]
                     intention = next((candidate for candidate in (future_intents or FutureIntentZone()).items
                                       if candidate.short_id == cited), None)
                     if not isinstance(cited, str) or intention is None:
-                        raise OutlineValidationError(["for 只能使用本轮显示的远期意向代号"])
+                        raise OutlineValidationError(["for 只能使用本轮显示的远期意向代号"], issue="intention")
                     purpose_ref = intention.intention_id
             row = {
                 "kind": "social", "title": f"{purpose.strip()}。重看条件：{reconsider.strip()}",
@@ -1245,7 +1251,7 @@ def _observation_proposal(
             if planning.strict_contact:
                 row.update(_need_ref=need, _purpose_ref=purpose_ref)
         else:
-            raise OutlineValidationError(["这个决策入口不接受该操作"])
+            raise OutlineValidationError(["每项必须用 op 指定本轮允许的操作"], issue="op")
         converted.append(row)
     return OutlineOutput(converted, proposals, choice=choice, observed_protocol=True)
 
@@ -1263,18 +1269,18 @@ def parse_outline_output(
         return observed
     text = raw.strip()
     if not text:
-        raise OutlineValidationError(["输出为空"])
+        raise OutlineValidationError(["输出为空"], issue="empty")
     try:
         payload = parse_model_json(text)
     except json.JSONDecodeError as exc:
-        raise OutlineValidationError([f"不是合法 JSON（{exc.msg} @ {exc.pos}）"]) from exc
+        raise OutlineValidationError([f"不是合法 JSON（{exc.msg} @ {exc.pos}）"], issue="json") from exc
     except (ValueError, RecursionError):
         raise OutlineValidationError(["JSON 字段重复、嵌套过深或数值无效"]) from None
     if not isinstance(payload, dict):
         raise OutlineValidationError(["顶层必须是 JSON 对象"])
     extra = set(payload) - {"segments", "intention_proposals"}
     if extra:
-        raise OutlineValidationError([f"顶层有未定义字段：{sorted(extra)}"])
+        raise OutlineValidationError([f"顶层有未定义字段：{sorted(extra)}"], issue="fields")
     segments = payload.get("segments")
     if not isinstance(segments, list):
         raise OutlineValidationError(["segments 必须是数组"])
@@ -2727,14 +2733,14 @@ def _observation_contact_help(planning: PlanningContext) -> str:
         return ""
     if planning.strict_contact:
         return (
-            "consider_contact 带 to、window、because、reconsider_if、based_on、need 和 about。"
+            '联系操作用 "op":"consider_contact"，带 to、window、because、reconsider_if、based_on、need 和 about。'
             "about 必须是 topics 中明确归给 to 的独立话题。"
             "普通话题还需 need（真正相关的已知 facts 代号，写入 based_on），可 for 引用已列远期意向。"
             "可分享的新原表达、公开成果由独立路径另行判断，不要在大纲猜测或转交它们。"
             "窗口不占时间，不要写消息正文。"
         )
     return (
-        "consider_contact 带 to、window、because、reconsider_if 及 based_on；"
+        '联系操作用 "op":"consider_contact"，带 to、window、because、reconsider_if 及 based_on。'
         "to 取 people，有可说的 topics 时可附 about。联系窗口不占时间，不能写消息正文。"
     )
 
@@ -2812,10 +2818,12 @@ def build_outline_prompt(
             snapshot["scope"] = [not_before.isoformat(), window_end.isoformat()]
             snapshot.pop("current_energy_satiety", None)
             output_help = (
-                '只返回 {"decision":"revise|keep|leave_open|need_info","items":[],"reason":"…"}，无解释或 Markdown。'
-                "keep 保持原状，leave_open 不加安排，need_info 表示缺了必要事实。"
-                "只有 revise 带操作。reserve_time 带 title、kind、window 及 based_on；"
-                "kind 用已有类别；需要时 for 取 future_intents 的代号。"
+                "只返回一个 JSON 对象，含 decision 字符串、items 数组和可选的 reason 字符串。"
+                "decision 四选一。keep 保持原状，leave_open 不加安排，need_info 表示缺必要事实，三者 items 都为空。"
+                "revise 至少给一个操作或意向提案。items 每项都用 op 指定操作，不能加未定义字段。"
+                '时间安排格式为 {"op":"reserve_time","title":"打算","kind":"leisure",'
+                '"window":["开始","结束"],"based_on":[]}。所有操作的 window 都用第 3 条的两个时间，'
+                "based_on 是本轮事实代号数组。可选 place_id，关联远期意向时用 for 指定其代号。"
                 '可只在 revise 时加 intention_proposals：[{"theme":"主题","target_start_day":"YYYY-MM-DD",'
                 '"target_end_day":"YYYY-MM-DD","source_ref":"来源短 ID"}]，遵守第 12 条。'
             )
@@ -3990,6 +3998,7 @@ async def ensure_day_plan(
             reason_code = reason_code or "budget_exhausted"
             break
         calls += 1
+        validation_stage = "response"
         try:
             raw = await _call_outline_model(
                 router=router, config_reader=config_reader, prompt=prompt
@@ -4007,6 +4016,7 @@ async def ensure_day_plan(
                     reason_code="intentional_leave_open" if output.choice == "leave_open" else "intentional_keep",
                     timezone=timezone, timezone_source=timezone_source, routine=routine, calls=calls,
                 )
+            validation_stage = "segments"
             blocks = [] if output.choice in {"keep", "leave_open"} or (
                 output.observed_protocol and not output.segments and output.proposals
             ) else validate_outline(
@@ -4020,6 +4030,7 @@ async def ensure_day_plan(
                 planning=planning,
                 observed_protocol=output.observed_protocol,
             )
+            validation_stage = "proposals"
             proposals = validate_intention_proposals(
                 output.proposals,
                 future_intents=sent_intents,
@@ -4028,6 +4039,11 @@ async def ensure_day_plan(
                 today=plan_day_for(now, timezone),
             )
         except OutlineValidationError as exc:
+            # 校验明细可能包含模型原文或私人材料，仅在本轮修复提示中使用。
+            logger.warning(
+                "日程大纲校验未通过 stage=%s attempt=%d problems=%d issue=%s",
+                validation_stage, calls, len(exc.problems), exc.issue,
+            )
             reason_code = "outline_invalid"
             await finish_behavior_call(
                 session, call_id=reservation.call_id, state="failed", error_code=reason_code

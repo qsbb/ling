@@ -1780,3 +1780,30 @@ async def test_seam_check_needs_no_model_and_writes_no_facts(
     assert await _model_calls() == calls_before
     _, activities, experiences, _segments_count = await _counts()
     assert activities == 0 and experiences == 0
+
+
+@pytest.mark.parametrize("failure", ["error", "timeout", "unavailable", "auth", "missing_secret", "quota_exhausted"])
+async def test_provider_failure_recovers_only_when_transient(web_env: TestEnv, failure: str) -> None:
+    from ling.domains.agenda.timeline import outline_needs_recovery
+    from ling.ports.model import ModelError, ModelErrorKind
+
+    class Failing(_StubRouter):
+        async def stream(self, *args, **kwargs):
+            raise ModelError(kind, "fixture unavailable")
+            yield  # pragma: no cover
+
+    kind = ModelErrorKind[failure]
+    await _seed()
+    async with session_scope() as session:
+        first = await ensure_day_plan(
+            session, actor_id=ACTOR, router=Failing([]), config_reader=_StubConfig(_config()),
+            plan_day=PLAN_DAY, now=outline_due_at(PLAN_DAY, TZ), timezone=TZ,
+        )
+    assert first.state == "degraded" and first.reason_code == f"model_{kind.value}"
+    retry = failure in {"error", "timeout", "unavailable"}
+    assert outline_needs_recovery(await _day_row()) is retry
+    outcome, router = await _work(
+        PHASE_CATCHUP, responses=[_valid_outline()], now=local_minute_instant(PLAN_DAY, 3 * 60, TZ),
+    )
+    assert len(router.prompts) == int(retry)
+    assert outcome.state == ("ready" if retry else "unchanged")
