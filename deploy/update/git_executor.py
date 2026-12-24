@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Any
 
 from ling.updates import git_channel as channel
-from ling.updates import protocol
+from ling.updates import git_repository, protocol
 
 from .git_runtime import ComposeRuntime
 from .git_source import GitSource, Refused, manifest
@@ -29,6 +29,9 @@ class Executor:
         self.lock = Path(config["install_lock"])
         self.instance = protocol.new_request_id()
         self.record = source.root / "deployment.json"
+        self.settings_file = source.root / "git-settings.json"
+        # Never project a host-configured SSH URL, path or private clone credential.
+        self.url = git_repository.DEFAULT if source.remote == git_repository.DEFAULT else None
         self.view: dict[str, Any] = {}
         self.failure = "runtime"
 
@@ -38,6 +41,7 @@ class Executor:
             instance=self.instance,
             state=state,
             branch=self.source.branch,
+            source_url=self.url,
             generation=protocol.new_request_id(),
         )
         protocol.atomic_write_json(self.status / channel.STATE, self.view)
@@ -53,6 +57,12 @@ class Executor:
             raise Refused("runtime")
         old = protocol.read_json_file(self.status / channel.STATE) or {}
         interrupted = old.get("state") in channel.ACTIVE or os.path.lexists(self.request)
+        if os.path.lexists(self.settings_file):
+            saved = protocol.read_json_file(self.settings_file)
+            if not saved or not (url := git_repository.normalize(saved.get("url"))):
+                raise Refused("request")
+            self.source.select(url)
+            self.url = url
         self.view = record
         try:
             self.runtime.verify(record["current"])
@@ -136,9 +146,26 @@ class Executor:
             raise Refused("request")
         old = self.view["current"]
         action = body["action"]
-        target = body["target"]
+        target = body.get("target")
         self.failure = "runtime"
         with protocol.FileLock(self.lock, blocking=False):
+            if action == "source":
+                url = git_repository.normalize(body["url"]) or git_repository.DEFAULT
+                self.runtime.verify(old)
+                protocol.atomic_write_json(self.settings_file, {"url": url}, mode=0o600)
+                self.source.select(url)
+                self.url = url
+                self.emit(
+                    "idle",
+                    action=action,
+                    reason=None,
+                    checked_at=None,
+                    target=None,
+                    subjects=[],
+                    count=0,
+                    web_changed=False,
+                )
+                return
             self.emit(
                 "checking" if action == "check" else "preparing",
                 target=target,
@@ -229,7 +256,12 @@ def main() -> None:
     if not protocol.is_full_commit(config["initial_commit"]):
         parser.error("initial_commit requires a full commit ID")
     with protocol.FileLock(root / "executor.lock", blocking=False):
-        source = GitSource(root, config["repository"], config["branch"], config["builder"])
+        source = GitSource(
+            root,
+            config.get("repository", git_repository.DEFAULT),
+            config["branch"],
+            config["builder"],
+        )
         executor = Executor(config, source, ComposeRuntime(config, source))
         if args.bootstrap:
             executor.bootstrap(args.bootstrap)

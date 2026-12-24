@@ -3,16 +3,20 @@
 from __future__ import annotations
 
 import hashlib
+import ipaddress
 import json
 import os
 import shutil
+import socket
 import subprocess
 import sys
 import tarfile
 import tempfile
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
+from ling.updates import git_repository
 from ling.updates.protocol import is_full_commit
 
 WEB = "clients/web-console"
@@ -64,6 +68,53 @@ def run(*args: str, timeout: int = 120) -> str:
     )
 
 
+def _resolve(url: str) -> list[str]:
+    """Pin the addresses approved for this fetch, including private LAN hosts."""
+    parts = urlsplit(url)
+    host = parts.hostname
+    if not host or git_repository.normalize(url) != url:
+        raise Refused("fetch")
+    port = parts.port or (443 if parts.scheme == "https" else 80)
+    try:
+        ipaddress.ip_address(host)
+    except ValueError:
+        pass
+    else:
+        return []  # Literal already checked by normalize().
+    records = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    addresses = list(dict.fromkeys(str(record[4][0]) for record in records))
+    if not addresses or not all(git_repository.allowed_address(ip) for ip in addresses):
+        raise Refused("fetch")
+    if "http.curloptresolve" not in run("git", "help", "--config").lower().splitlines():
+        raise Refused("git_version")
+    targets = ",".join(f"[{ip}]" if ":" in ip else ip for ip in addresses)
+    return ["-c", f"http.curloptResolve={host}:{port}:{targets}"]
+
+
+def _web_git(mirror: Path, *args: str) -> str:
+    # Never inherit credential helpers, URL rewrites, .netrc, proxy or extra headers.
+    return (
+        subprocess.run(
+            ["git", *args],
+            stdin=subprocess.DEVNULL,
+            check=True,
+            capture_output=True,
+            timeout=120,
+            cwd=mirror.parent,
+            env={
+                "PATH": os.environ["PATH"],
+                "HOME": "/dev/null",
+                "GIT_CONFIG_NOSYSTEM": "1",
+                "GIT_CONFIG_GLOBAL": os.devnull,
+                "GIT_TERMINAL_PROMPT": "0",
+                "GIT_ALLOW_PROTOCOL": "https:http",
+            },
+        )
+        .stdout.decode("utf-8", "replace")
+        .strip()
+    )
+
+
 def manifest(root: Path) -> str:
     return hashlib.sha256((root / "web" / MANIFEST).read_bytes()).hexdigest()
 
@@ -95,8 +146,19 @@ class GitSource:
         self.releases = root / "releases"
         self.releases.mkdir(parents=True, exist_ok=True)
         run("git", "check-ref-format", "--branch", branch)
-        if not self.mirror.exists():
+        self.web_remote = False
+        if remote == git_repository.DEFAULT:
+            self.select(remote)
+        elif not self.mirror.exists():
             run("git", "init", "--bare", str(self.mirror))
+
+    def select(self, url: str) -> None:
+        if not url or git_repository.normalize(url) != url:
+            raise Refused("request")
+        self.remote = url
+        self.web_remote = True
+        key = hashlib.sha256(url.encode()).hexdigest()
+        self.mirror = self.root / f"remote-{key}.git"
 
     def path(self, rev: str) -> Path:
         if not is_full_commit(rev):
@@ -104,14 +166,34 @@ class GitSource:
         return self.releases / rev
 
     def git(self, *args: str) -> str:
+        if self.web_remote:
+            return _web_git(self.mirror, "-C", str(self.mirror), *args)
         return run("git", "-C", str(self.mirror), *args)
 
     def fetch(self) -> str:
         ref = "refs/heads/" + self.branch
         # Only this branch, never a refspec from the request. Record a moved head
         # locally even after a force push so it can be rejected against the live base.
+        options: list[str] = []
+        if self.web_remote:
+            options = [
+                "-c",
+                "http.followRedirects=false",
+                "-c",
+                "credential.helper=",
+                *_resolve(self.remote),
+            ]
+            if not self.mirror.exists():
+                _web_git(self.mirror, "init", "--bare", str(self.mirror))
         self.git(
-            "fetch", "--no-tags", "--quiet", "--", self.remote, "+" + ref + ":refs/ling/candidate"
+            *options,
+            "fetch",
+            "--no-tags",
+            "--quiet",
+            "--no-recurse-submodules",
+            "--",
+            self.remote,
+            "+" + ref + ":refs/ling/candidate",
         )
         return self.git("rev-parse", "--verify", "refs/ling/candidate^{commit}")
 

@@ -9,12 +9,13 @@ from contextlib import suppress
 from pathlib import Path
 from typing import Any
 
-from . import protocol
+from . import git_repository, protocol
 
 STATE = "git-update.json"
 HEARTBEAT = "git-heartbeat.json"
 REQUEST = "git-request.json"
 REQUEST_FIELDS = {"action", "current", "target", "generation"}
+SOURCE_FIELDS = {"action", "current", "generation", "url", "trusted"}
 ACTIVE = frozenset({"checking", "preparing", "building", "switching", "verifying", "reverting"})
 STATES = ACTIVE | {
     "idle",
@@ -27,6 +28,7 @@ STATES = ACTIVE | {
     "interrupted",
 }
 REASONS = {
+    "git_version": "请在宿主升级 Git 以支持固定仓库解析地址",
     "fetch": "无法读取仓库，请检查网络和只读权限",
     "diverged": "分支历史已分叉，需要人工核对",
     "changed": "分支已变化，请重新检查更新",
@@ -50,6 +52,22 @@ def _text(value: Any, limit: int) -> str:
     if not isinstance(value, str):
         return ""
     return "".join(c for c in value if c.isprintable())[:limit]
+
+
+def supports_settings(state: dict[str, Any]) -> bool:
+    # An absent field means an older worker. Null denotes a private host configuration.
+    return "source_url" in state and (
+        state["source_url"] is None or git_repository.normalize(state["source_url"]) is not None
+    )
+
+
+def valid_settings(body: dict[str, Any]) -> bool:
+    if set(body) != SOURCE_FIELDS or body["action"] != "source":
+        return False
+    if body["url"] is None:
+        return body["trusted"] is False
+    url = git_repository.normalize(body["url"])
+    return bool(url and url != git_repository.DEFAULT and body["trusted"] is True)
 
 
 def status_view(
@@ -104,6 +122,10 @@ def status_view(
         "subjects": summary,
         "count": state.get("count") if type(state.get("count")) is int else 0,
         "web_changed": state.get("web_changed") is True,
+        "source_url": git_repository.normalize(state.get("source_url")),
+        "source_supported": valid and supports_settings(state),
+        "source_changed": state.get("action") == "source" and active == "idle",
+        "can_configure": ready and supports_settings(state),
         "can_check": online and match and not busy,
         "can_apply": bool(ready and active == "available" and target and target != running),
         "can_rollback": bool(ready and previous and previous != running),
@@ -112,7 +134,8 @@ def status_view(
 
 def matches(body: dict[str, Any], state: dict[str, Any]) -> bool:
     """检查、安装、回退都绑定界面取到的那一代状态。"""
-    if set(body) != REQUEST_FIELDS:
+    settings = valid_settings(body)
+    if not settings and set(body) != REQUEST_FIELDS:
         return False
     if not protocol.is_request_id(body["generation"]) or body["generation"] != state.get(
         "generation"
@@ -120,6 +143,14 @@ def matches(body: dict[str, Any], state: dict[str, Any]) -> bool:
         return False
     if not _sha(body["current"]) or body["current"] != state.get("current"):
         return False
+    if settings:
+        url = git_repository.normalize(body["url"]) or git_repository.DEFAULT
+        return bool(
+            supports_settings(state)
+            and state.get("source_supported", True) is True
+            and state.get("state") not in ACTIVE | {"interrupted"}
+            and url != state.get("source_url")
+        )
     if body["action"] == "check":
         return body["target"] is None
     if (

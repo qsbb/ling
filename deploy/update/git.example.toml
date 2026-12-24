@@ -1,5 +1,5 @@
 # 由宿主部署账号读取。配置和宿主工具都放在候选源码目录外。
-repository = "ssh://git@git.example.org/deploy/ling.git"
+repository = "https://github.com/qsbb/ling.git"
 branch = "main"
 builder = "ling-git-web:1"
 

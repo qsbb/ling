@@ -466,3 +466,126 @@ def test_bootstrap_accepts_only_the_optional_git_mode_contract(inst):
     another = inst.commit("contracts/v1/Other.schema.json", "{}")
     assert inst.source.fetch() == another
     assert not inst.source.compatible(old, another, bootstrap=True)
+
+
+def configure(inst, **fields):
+    body = dict(current=inst.view()["current"], generation=inst.view()["generation"], **fields)
+    channel.submit(inst.requests, body)
+    assert inst.worker.once()
+    return inst.view()
+
+
+def test_switch_manual_repository_and_restore(inst, monkeypatch, tmp_path):
+    import socket
+    import threading
+    from functools import partial
+    from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+
+    from ling.updates import git_repository
+
+    target = inst.commit("src/app.py", "manual repository")
+    inst.step("check", "available")
+    stale = inst.body("apply")
+    assert inst.view()["source_url"] is None and inst.view()["can_configure"]
+    assert str(inst.repo) not in (inst.status / channel.STATE).read_text()
+    server_root = tmp_path / "http"
+    server_root.mkdir()
+    mirror = server_root / "ling.git"
+    run("git", "clone", "--bare", str(inst.repo), str(mirror))
+    run("git", "-C", str(mirror), "update-server-info")
+    requests = []
+
+    class Handler(SimpleHTTPRequestHandler):
+        def do_GET(self):
+            requests.append((self.path, self.headers.get("Authorization")))
+            super().do_GET()
+
+    with ThreadingHTTPServer(
+        ("127.0.0.1", 0), partial(Handler, directory=str(server_root))
+    ) as http:
+        thread = threading.Thread(target=http.serve_forever, daemon=True)
+        thread.start()
+        try:
+            url = f"http://git.example.org:{http.server_port}/ling.git"
+            view = configure(inst, action="source", url=url + "/", trusted=True)
+            assert view["source_url"] == url and view["source_changed"]
+            assert view["checked_at"] is None and view["subjects"] == []
+            assert view["target"] is None and not view["can_apply"]
+            assert not requests and inst.runtime.live == inst.base
+            assert not channel.matches(stale, inst.worker.view)
+            # Restart with the original host configuration. The Web setting wins.
+            source = GitSource(inst.root, str(inst.repo), "main", "web-builder")
+            inst.worker = Executor(inst.config, source, inst.runtime)
+            inst.worker.start()
+            assert inst.view()["source_url"] == url and source.remote == url
+            assert not requests
+            addr = socket.getaddrinfo("127.0.0.1", http.server_port, type=socket.SOCK_STREAM)
+            monkeypatch.setattr(socket, "getaddrinfo", lambda *a, **kw: addr)
+            assert inst.step("check", "failed")["message"] == channel.REASONS["fetch"]
+            assert not requests
+            # The test server substitutes for a LAN Gitea, never contact an external host.
+            monkeypatch.setattr(git_repository, "allowed_address", lambda ip: ip == "127.0.0.1")
+            monkeypatch.setenv("GIT_CONFIG_COUNT", "1")
+            monkeypatch.setenv("GIT_CONFIG_KEY_0", "http.extraHeader")
+            monkeypatch.setenv("GIT_CONFIG_VALUE_0", "Authorization: test-only")
+            assert inst.step("check", "available")["target"] == target
+            assert requests and all(header is None for _, header in requests)
+            assert inst.step("apply", "succeeded")["current"] == target
+        finally:
+            http.shutdown()
+            thread.join(timeout=3)
+    view = configure(inst, action="source", url=None, trusted=False)
+    assert source.remote == view["source_url"] == "https://github.com/qsbb/ling.git"
+    assert view["can_rollback"] and view["previous"] == inst.base
+    assert inst.step("rollback", "rolled_back")["current"] == inst.base
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "",
+        "https://example.org",
+        "git@example.org:team/ling.git",
+        "file:///tmp/ling",
+        "https://user:pass@example.org/ling",
+        "https://example.org/ling?key=private",
+        "https://example.org/a#main",
+        "http://[::1]/repo",
+        "http://127.0.0.1/repo",
+        "http://localhost:3000/demo/ling",
+        "http://169.254.0.1/a",
+        "https://example.org/a/../repo",
+        "https://example.org/a/%2f",
+        "https://example.org/a b",
+        "https://example.org/a\nb",
+        "https://example.org:99999/repo",
+        "https://example.org/" + "a" * 400,
+        True,
+    ],
+)
+def test_invalid_source_rejected(url):
+    from ling.updates.git_repository import normalize
+
+    assert normalize(url) is None
+
+
+def test_host_revalidates_source_and_does_not_fallback(inst):
+    from ling.updates.git_repository import normalize
+
+    url = "http://192.0.2.18:3000/team/ling.git"
+    assert normalize(url) == url
+    assert (
+        normalize("HTTPS://GIT.EXAMPLE.ORG:443/group/ling/") == "https://git.example.org/group/ling"
+    )
+    for fields in (
+        dict(url=url, trusted=False),
+        dict(url=url, trusted=1),
+        dict(url=url, trusted=True, target=inst.old),
+        dict(url="http://localhost:3000/ling", trusted=True),
+    ):
+        assert configure(inst, action="source", **fields)["state"] == "failed"
+        assert inst.source.remote == str(inst.repo)
+    assert configure(inst, action="source", url=url, trusted=True)["source_url"] == url
+    inst.worker.settings_file.write_text("{}")
+    with pytest.raises(Refused):
+        Executor(inst.config, inst.source, inst.runtime).start()

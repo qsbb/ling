@@ -157,6 +157,7 @@ async def test_member_cannot_read_branch_or_write(git_env: TestEnv):
     ).status_code == 200
     assert (await client.get(GET)).status_code == 403
     assert (await client.post(POST, headers=HEADERS, json={})).status_code == 403
+    assert (await client.post(GET + "-settings", headers=HEADERS, json={})).status_code == 403
 
 
 async def test_web_request_to_git_and_back(
@@ -201,3 +202,46 @@ async def test_web_request_to_git_and_back(
         after = (await client.get(GET)).json()
         assert after["matches"] and after["state"] == expected
         assert after["current"] == inst.runtime.live and after["version"] == before["version"]
+
+
+async def test_change_source_uses_separate_owner_operation(git_env: TestEnv, tmp_path: Path):
+    endpoint = GET + "-settings"
+    client = git_env.client
+    status = tmp_path / "status" / channel.STATE
+    view = (await client.get(GET)).json()
+    assert not view["can_configure"]  # Old executor.
+    body = dict(
+        action="source",
+        generation=view["generation"],
+        current=CURRENT,
+        url="https://git.example.org/team/ling.git",
+        trusted=True,
+    )
+    assert (await client.post(endpoint, json=body, headers=HEADERS)).status_code == 409
+    state = json.loads(status.read_text())
+    state["source_url"] = "https://github.com/qsbb/ling.git"
+    protocol.atomic_write_json(status, state)
+    assert (await client.get(GET)).json()["can_configure"]
+    for extra, code in [
+        ({"target": TARGET}, 422),
+        ({"url": "https://demo:pass@git.example.org/ling"}, 422),
+        ({"trusted": False}, 422),
+        ({"trusted": 1}, 422),
+        ({"current": PREVIOUS}, 409),
+        ({"generation": protocol.new_request_id()}, 409),
+    ]:
+        res = await client.post(endpoint, json={**body, **extra}, headers=HEADERS)
+        assert res.status_code == code
+        assert "demo:pass" not in res.text
+    assert (await client.post(POST, json=body, headers=HEADERS)).status_code == 422
+    assert (
+        await client.post(endpoint, json=body, headers={"Origin": HEADERS["Origin"]})
+    ).status_code == 422
+    bad = {**HEADERS, "Origin": "http://other.example.org"}
+    assert (await client.post(endpoint, json=body, headers=bad)).status_code == 403
+    assert not list((tmp_path / "requests").iterdir())
+    assert (await client.post(endpoint, json=body, headers=HEADERS)).status_code == 202
+    saved = json.loads((tmp_path / "requests" / channel.REQUEST).read_text())
+    assert saved.pop("created_at") and saved == body
+    assert not (await client.get(GET)).json()["can_configure"]
+    assert (await client.post(endpoint, json=body, headers=HEADERS)).status_code == 409

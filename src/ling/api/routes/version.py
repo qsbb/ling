@@ -3025,6 +3025,21 @@ def _unique_fields(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
 async def request_git_update(
     auth: OwnerWriteUpdate, settings: SettingsDep, request: Request, response: Response
 ) -> dict[str, bool]:
+    return await _submit_git_action(auth, settings, request, response, configure=False)
+
+
+@router.post("/version/git-update-settings", status_code=202)
+async def configure_git_update(
+    auth: OwnerWriteUpdate, settings: SettingsDep, request: Request, response: Response
+) -> dict[str, bool]:
+    """仅排队更改宿主更新设置。此入口不能安装或切换版本。"""
+    return await _submit_git_action(auth, settings, request, response, configure=True)
+
+
+async def _submit_git_action(
+    auth: OwnerWriteUpdate, settings: SettingsDep, request: Request, response: Response,
+    *, configure: bool,
+) -> dict[str, bool]:
     response.headers["Cache-Control"] = "no-store"
     _require_update_confirmation(request)
     raw = await _read_update_body(request)
@@ -3032,10 +3047,12 @@ async def request_git_update(
         body = json.loads(raw.decode("utf-8"), object_pairs_hook=_unique_fields)
     except (ValueError, RecursionError):
         body = None
-    if not isinstance(body, dict) or set(body) != git_channel.REQUEST_FIELDS:
+    if not isinstance(body, dict) or (
+        not git_channel.valid_settings(body) if configure else set(body) != git_channel.REQUEST_FIELDS
+    ):
         raise LingError(ErrorCode.invalid_request, "Git 更新请求格式无效", status_code=422)
     view = _git_status(settings)
-    if not git_channel.matches(body, view) or not view["can_" + body["action"]]:
+    if not git_channel.matches(body, view) or not view["can_configure" if configure else "can_" + body["action"]]:
         raise LingError(ErrorCode.conflict, "更新状态已变化，请重新检查", status_code=409)
     if not _image_limiter(request).allow(auth.user.id):
         raise _image_error("rate_limited")
