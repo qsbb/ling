@@ -792,4 +792,67 @@ describe('Git 源码更新', () => {
       }
     }, 25000);
   }
+
+  for (const width of [320, 1280]) {
+    it('其他发布按需查询，准备后另行确认回退，宽度 ' + width, async () => {
+      if (!browser) throw new Error(launchError ?? '浏览器不可用');
+      const page = await browser.newPage({ viewport: { width, height: 850 } });
+      page.setDefaultTimeout(5500);
+      const requests: GitUpdateRequest[] = [];
+      let view: GitUpdateView = {
+        state: 'current', current, deployed: current, previous: null, target: null,
+        version: '0.5.2', generation: '0', checked_at: null, branch: 'main',
+        message: null, subjects: [], count: 0, web_changed: false, online: true, busy: false,
+        queued: false, matches: true, can_check: true, can_apply: false, can_rollback: false,
+        history: [], jobs: [], catalog_supported: true, can_catalog: true, releases: null,
+        source_url: 'https://git.example.org/team/ling.git',
+      };
+      const button = (name: string) => page.getByRole('button', { name, exact: true });
+      try {
+        await page.route('**/v1/version/git-update*', async route => {
+          if (route.request().method() !== 'POST') return route.fulfill({ json: view });
+          const body = route.request().postDataJSON() as GitUpdateRequest;
+          requests.push(body);
+          view = { ...view, generation: String(requests.length), action: body.action };
+          if (body.action === 'catalog') {
+            view = { ...view, can_stage: true, releases: [
+              { tag: 'v0.5.1', commit: target, eligible: true },
+              { tag: 'v0.4.0', commit: 'd'.repeat(40), eligible: false },
+            ] };
+          } else if (body.action === 'stage') {
+            view = { ...view, state: 'staged', target, can_restore: true };
+          } else {
+            view = { ...view, state: 'rolled_back', current: target, deployed: target,
+              can_restore: false, releases: null };
+          }
+          return route.fulfill({ status: 202, json: { queued: true } });
+        });
+        await openUpdatePage(page, '', '', { updateView: probe });
+        await button('其他发布').waitFor();
+        expect(requests).toHaveLength(0);
+        await button('其他发布').click();
+        await page.getByText('需要完整部署', { exact: true }).waitFor();
+        expect(await button('准备 v0.4.0').count()).toBe(0);
+        expect(await page.locator('.up-build,.up-library-head').evaluateAll(
+          rows => rows.every(el => el.scrollWidth <= el.clientWidth + 1))).toBe(true);
+        await button('准备 v0.5.1').click();
+        await button('回退至 v0.5.1').click();
+        const text = await page.getByRole('dialog').innerText();
+        expect(text).toContain('v0.5.1');
+        expect(text).toContain(view.source_url);
+        await button('取消').click();
+        expect(requests).toHaveLength(2);
+        await button('回退至 v0.5.1').click();
+        await button('确认回退并重启').click();
+        await page.getByText('已切换到所选版本').waitFor();
+        expect(requests).toEqual([
+          { action: 'catalog', current, generation: '0', target: null },
+          { action: 'stage', current, generation: '1', target },
+          { action: 'restore', current, generation: '2', target },
+        ]);
+      } finally {
+        await page.close();
+      }
+    }, 20000);
+  }
 });

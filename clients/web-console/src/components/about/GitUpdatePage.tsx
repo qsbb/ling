@@ -12,7 +12,7 @@ import '../../git-update.css';
 import { InstallPlan, ReleaseHeader } from './ReleaseSurface';
 
 const stages: Record<GitUpdateState, string> = {
-  offline: '更新服务离线', idle: '尚未检查更新', checking: '正在检查分支…',
+  staged: '回退文件已准备', offline: '更新服务离线', idle: '尚未检查更新', checking: '正在检查分支…',
   current: '已是最新版本', available: '发现新提交', blocked: '需要完整部署',
   preparing: '正在准备源码…', building: '正在构建网页…', switching: '正在切换服务…',
   verifying: '正在验证服务和网页…', reverting: '正在恢复原版本…',
@@ -22,6 +22,7 @@ const stages: Record<GitUpdateState, string> = {
 function conclusion(view: GitUpdateView) {
   if (!view.online) return stages.offline;
   if (view.queued) return '等待更新服务接收…';
+  if (view.busy && view.action === 'catalog') return '正在查询其他发布…';
   if (view.busy) return stages[view.state];
   if (!view.matches || (['succeeded', 'rolled_back'].includes(view.state) && view.target !== view.current)) {
     return '运行版本尚未核实';
@@ -66,6 +67,7 @@ export function GitUpdatePage({ onBack, initial, owner }: Props) {
         setPlan(old => old && next.online && !next.busy && next.matches &&
           next.generation === old.generation && next.current === old.current &&
           (old.action === 'apply' ? next.can_apply && next.target === old.target :
+            old.action === 'restore' ? next.can_restore && next.target === old.target :
             next.can_rollback && deployments(next).some(row => row.commit === old.target)) ? old : null);
         delay = next.busy ? 1000 : 6000;
       } catch (err) {
@@ -115,8 +117,11 @@ export function GitUpdatePage({ onBack, initial, owner }: Props) {
     if (!view?.current || !view.generation || sending || connection) return;
     const target = action === 'check' ? null : action === 'apply' ? view.target : selected ?? null;
     if (action === 'rollback' && (!view.can_rollback || !deployments(view).some(row => row.commit === target))) return;
+    if (action === 'catalog' && !view.can_catalog) return;
+    if (action === 'stage' && (!view.can_stage || !view.releases?.some(r => r.eligible && r.commit === target))) return;
+    if (action === 'restore' && (!view.can_restore || view.target !== target)) return;
     const body = { action, current: view.current, generation: view.generation, target };
-    if (action === 'check') void submit(body);
+    if (action === 'check' || action === 'catalog' || action === 'stage') void submit(body);
     else if (target) setPlan(body);
   }
 
@@ -130,8 +135,9 @@ export function GitUpdatePage({ onBack, initial, owner }: Props) {
       <ReleaseHeader source onBack={onBack} version={initial.version} commit={initial.commit} />
     </section>
   );
-  const rollback = plan?.action === 'rollback';
-  const local = view && rollback ? deployments(view).find(row => row.commit === plan?.target) : null;
+  const rollback = plan?.action === 'rollback' || plan?.action === 'restore';
+  const release = view?.releases?.find(row => row.commit === view.target);
+  const local = view && plan?.action === 'rollback' ? deployments(view).find(row => row.commit === plan?.target) : null;
   const disabled = sending || Boolean(connection);
   const confirmed = view?.online && view.matches && !view.busy && view.current === view.target &&
     (view.state === 'succeeded' || view.state === 'rolled_back');
@@ -144,7 +150,7 @@ export function GitUpdatePage({ onBack, initial, owner }: Props) {
   const heading = connection || (sending ? '正在提交…' : view ? conclusion(view) : '正在读取更新状态…');
   const notes = live && !busy && (view.state === 'available' || view.state === 'blocked');
   const moving = view?.state === 'switching' || view?.state === 'verifying' || view?.state === 'reverting';
-  const source = rollback ? local?.source_url : view?.source_url;
+  const source = local ? local?.source_url : view?.source_url;
   return (
     <section className="page release-page up-page" aria-label="Git 更新">
       <header className="release-head up-head">
@@ -193,12 +199,13 @@ export function GitUpdatePage({ onBack, initial, owner }: Props) {
                 {!view.online ? '请检查宿主更新服务。' : view.queued ? '等待宿主确认请求。' :
                   view.message || (!view.matches && !busy ? '请核对运行提交和网页文件。' :
                     view.can_apply ? (view.prepared ? '服务将短暂重连' : '确认后准备文件并重启') :
+                    view.can_restore && release ? release.tag + ' 已就绪，确认回退后才会重启。' :
                     view.source_changed ? '当前版本未变，请检查更新。' :
                     view.state === 'idle' ? '检查当前分支有无新提交。' :
                     view.state === 'current' ? '当前分支没有新提交。' :
                     confirmed ? '服务和网页已核验。' :
                     moving ? '请等待核验，页面将自动重连。' :
-                    view.action === 'check' ? '当前服务继续运行。' : '')}
+                    ['check', 'stage', 'catalog'].includes(view.action ?? '') ? '当前服务继续运行。' : '')}
               </span>}
             </div>
           </div>
@@ -218,16 +225,17 @@ export function GitUpdatePage({ onBack, initial, owner }: Props) {
           </li>)}</ul>
         </section>}
       </section>
-      {view && <GitUpdateHistory view={view} disabled={disabled} select={target => begin('rollback', target)} />}
+      {view && <GitUpdateHistory view={view} disabled={disabled} begin={begin} />}
       {settings && view?.can_configure && settings === view.generation &&
         <GitUpdateSettings view={view} close={() => setSettings(null)} save={configure} />}
       {plan && view && <InstallPlan current={shortSha(plan.current)} target={shortSha(plan.target)}
         title={rollback ? '确认回退' : '确认更新'} onClose={() => setPlan(null)} submitting={sending}>
         <div className="update-confirm">
           <div className="release-plan__body"><div className="release-plan__impact">
-            {source && <SourceNotice url={source} local={rollback} />}
+            {source && <SourceNotice url={source} local={Boolean(local)} />}
             {local?.subject && <p>{local.subject}</p>}
-            <p>{rollback ? '恢复所选的本机源码和网页，无需从仓库下载。' : '仅安装本次确认的提交。'}
+            <p>{local ? '恢复所选的本机源码和网页，无需从仓库下载。' :
+              rollback ? '将重新核对 ' + release?.tag + ' 的提交，再切换到已准备的文件。' : '仅安装本次确认的提交。'}
               切换时服务将短暂停用，页面会自动重连。</p>
             <p><strong>保留现有配置和数据。</strong>此次操作不备份、迁移或回滚数据库。</p>
           </div></div>
@@ -244,6 +252,7 @@ export function GitUpdatePage({ onBack, initial, owner }: Props) {
 
 function Progress({ view }: { view: GitUpdateView }) {
   if (view.state === 'reverting') return <p className="update-card__notice">正在核对恢复结果。</p>;
+  if (view.action === 'stage' || view.action === 'catalog') return null;
   const steps = view.action === 'check'
     ? ['检查分支', '准备文件']
     : ['准备文件', '切换服务', '核验运行版本'];

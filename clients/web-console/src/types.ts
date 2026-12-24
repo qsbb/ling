@@ -2901,7 +2901,7 @@ export interface ImageUpdateV2 {
 export type GitUpdateState =
   | 'offline' | 'idle' | 'checking' | 'current' | 'available' | 'blocked'
   | 'preparing' | 'building' | 'switching' | 'verifying' | 'reverting'
-  | 'succeeded' | 'rolled_back' | 'failed' | 'interrupted';
+  | 'succeeded' | 'rolled_back' | 'failed' | 'interrupted' | 'staged';
 
 export interface GitDeployment {
   commit: string;
@@ -2913,8 +2913,8 @@ export interface GitDeployment {
 export interface GitUpdateJob {
   current: string;
   target: string | null;
-  action: 'check' | 'apply' | 'rollback';
-  state: 'available' | 'failed' | 'interrupted' | 'succeeded' | 'rolled_back';
+  action: 'check' | 'apply' | 'rollback' | 'stage' | 'restore';
+  state: 'available' | 'staged' | 'failed' | 'interrupted' | 'succeeded' | 'rolled_back';
   message: string | null;
   at: string;
   duration_ms: number;
@@ -2937,6 +2937,11 @@ export interface GitUpdateView {
   prepared?: boolean;
   action?: GitUpdateRequest['action'] | GitSetting['action'] | null;
   history?: GitDeployment[];
+  catalog_supported?: boolean;
+  releases?: { tag: string; commit: string; eligible: boolean }[] | null;
+  can_catalog?: boolean;
+  can_stage?: boolean;
+  can_restore?: boolean;
   jobs?: GitUpdateJob[];
   state: GitUpdateState;
   version: string;
@@ -2961,7 +2966,7 @@ export interface GitUpdateView {
 }
 
 export interface GitUpdateRequest {
-  action: 'check' | 'apply' | 'rollback';
+  action: GitUpdateJob['action'] | 'catalog';
   current: string;
   target: string | null;
   generation: string;
