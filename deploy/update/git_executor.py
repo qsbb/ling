@@ -40,6 +40,7 @@ class Executor:
         self.failure = "runtime"
 
     def emit(self, state: str, **fields: Any) -> None:
+        self.view.setdefault("releases", None)
         self.view.update(
             fields,
             instance=self.instance,
@@ -120,6 +121,31 @@ class Executor:
         if self.source.fetch() != target:
             raise Refused("changed")
 
+    def _catalog(self, current: str) -> list[dict[str, Any]]:
+        seen = {current, *(row["commit"] for row in channel.history(self.view))}
+        rows = []
+        for tag, target in self.source.stable_tags().items():
+            if target in seen:
+                continue
+            seen.add(target)
+            allowed = target != self.runtime.original and self.source.can_restore(current, target)
+            rows.append({"tag": tag, "commit": target, "eligible": allowed})
+            if len(rows) == channel.RELEASE_LIMIT:
+                break
+        return rows
+
+    def _pin_release(self, current: str, target: str) -> str:
+        self.failure = "fetch"
+        row = next(
+            r for r in channel.releases(self.view) if r["commit"] == target and r["eligible"]
+        )
+        tag = row["tag"]
+        if self.source.stable_tags().get(tag) != target:
+            raise Refused("tag_changed")
+        if target == self.runtime.original or not self.source.can_restore(current, target):
+            raise Refused("incompatible")
+        return str(tag)
+
     def _replace(self, old: str, target: str, *, first: bool = False) -> None:
         # Keep the old snapshot intact until both services and the actual Web
         # assets pass verification. No git operation changes live files.
@@ -127,7 +153,9 @@ class Executor:
         self.runtime.preflight(old)
         self.runtime.preflight(target)
         self.runtime.verify(old)
-        if self.view.get("action") != "rollback":
+        if self.view.get("action") == "restore":
+            self._pin_release(old, target)
+        elif self.view.get("action") != "rollback":
             self._pin(target)
         self.failure = "runtime"
         self.emit("switching")
@@ -148,7 +176,8 @@ class Executor:
             except Exception as recovery:
                 raise Refused("recovery") from recovery
             raise Refused("recovered") from exc
-        self.emit("rolled_back" if self.view.get("action") == "rollback" else "succeeded")
+        back = self.view.get("action") in ("rollback", "restore")
+        self.emit("rolled_back" if back else "succeeded", releases=None)
 
     def bootstrap(self, target: str) -> None:
         """One-time operator action to load the Git-aware API and frontend."""
@@ -200,6 +229,7 @@ class Executor:
                 self.emit(
                     "idle",
                     action=action,
+                    releases=None,
                     reason=None,
                     prepared=False,
                     checked_at=None,
@@ -210,7 +240,8 @@ class Executor:
                 )
                 return
             self.emit(
-                "checking" if action == "check" else "preparing",
+                "checking" if action in ("check", "catalog") else "preparing",
+                releases=self.view.get("releases") if action in ("stage", "restore") else None,
                 target=target,
                 prepared=False,
                 action=action,
@@ -220,18 +251,32 @@ class Executor:
                 web_changed=False,
             )
             self.runtime.verify(old)
-            if action == "check":
+            if action in ("stage", "restore"):
+                tag = self._pin_release(old, target)
+                self.view["subjects"] = [tag]
+                if action == "stage":
+                    diff = self.source.changes(target, old)
+                    self._prepare(old, target, {"web_changed": diff["web_changed"]})
+                    self._pin_release(old, target)
+                    self.emit("staged")
+                else:
+                    self.source.verify(target)
+                    self._replace(old, target)
+                return
+            if action in ("check", "catalog"):
                 self.failure = "fetch"
                 candidate = self.source.fetch()
                 info = self.source.changes(old, candidate)
                 self.view.update(info, checked_at=protocol.iso_now(), target=candidate)
+                if action == "catalog":
+                    self.view["releases"] = self._catalog(old)
                 if candidate == old:
                     self.emit("current")
                 elif self.source.compatible(old, candidate):
-                    if self.auto_prepare:
+                    if self.auto_prepare and action == "check":
                         self._prepare(old, candidate, info)
                         self._pin(candidate)
-                    self.emit("available", prepared=self.auto_prepare)
+                    self.emit("available", prepared=self.auto_prepare and action == "check")
                 else:
                     self.emit("blocked", reason="incompatible")
                 return
@@ -247,7 +292,7 @@ class Executor:
 
     def _log_result(self, before: dict[str, Any], started: float) -> None:
         action = self.view.get("action")
-        if action not in ("check", "apply", "rollback"):
+        if action not in ("check", "apply", "rollback", "stage", "restore"):
             return
         if (
             action == "check"
@@ -278,7 +323,7 @@ class Executor:
     def _queue_due_check(self) -> bool:
         if not self.auto_prepare or time.monotonic() < self.next_check:
             return False
-        if self.view["state"] in channel.ACTIVE | {"interrupted", "failed", "blocked"}:
+        if self.view["state"] in channel.ACTIVE | {"interrupted", "failed", "blocked", "staged"}:
             return False
         try:
             channel.submit(

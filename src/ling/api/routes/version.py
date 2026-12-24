@@ -3052,7 +3052,9 @@ async def _submit_git_action(
     ):
         raise LingError(ErrorCode.invalid_request, "Git 更新请求格式无效", status_code=422)
     view = _git_status(settings)
-    if not git_channel.matches(body, view) or not view["can_configure" if configure else "can_" + body["action"]]:
+    if not git_channel.matches(body, view) or not view[
+        "can_configure" if configure else "can_" + body["action"]
+    ]:
         raise LingError(ErrorCode.conflict, "更新状态已变化，请重新检查", status_code=409)
     if not _image_limiter(request).allow(auth.user.id):
         raise _image_error("rate_limited")

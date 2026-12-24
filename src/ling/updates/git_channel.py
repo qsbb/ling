@@ -16,6 +16,7 @@ JOBS = "git-jobs.json"
 # Bound both status files below the protocol's 16 KiB limit.
 HISTORY_LIMIT = 8
 JOB_LIMIT = 10
+RELEASE_LIMIT = 6
 HEARTBEAT = "git-heartbeat.json"
 REQUEST = "git-request.json"
 REQUEST_FIELDS = {"action", "current", "target", "generation"}
@@ -25,6 +26,7 @@ ACTIVE = frozenset({"checking", "preparing", "building", "switching", "verifying
 STATES = ACTIVE | {
     "idle",
     "available",
+    "staged",
     "current",
     "blocked",
     "failed",
@@ -36,6 +38,7 @@ REASONS = {
     "git_version": "请在宿主升级 Git 以支持固定仓库解析地址",
     "fetch": "无法读取仓库，请检查网络和只读权限",
     "diverged": "分支历史已分叉，需要人工核对",
+    "tag_changed": "发布标签已变化，请重新查询其他发布",
     "changed": "分支已变化，请重新检查更新",
     "incompatible": "依赖、部署或迁移有变化，需要完整部署",
     "build": "前端构建或产物校验失败，保留了当前版本",
@@ -105,6 +108,24 @@ def history(state: dict[str, Any]) -> list[dict[str, Any]]:
     return result
 
 
+def releases(state: dict[str, Any]) -> list[dict[str, Any]]:
+    items = state.get("releases")
+    if not isinstance(items, list):
+        return []
+    seen = {r["commit"] for r in history(state)}
+    seen.add(_sha(state.get("current")))
+    result = []
+    for row in items[:RELEASE_LIMIT]:
+        if not isinstance(row, dict) or not (rev := _sha(row.get("commit"))) or rev in seen:
+            continue
+        tag = _text(row.get("tag"), 40)
+        if tag != row.get("tag") or protocol.parse_stable_tag(tag) is None:
+            continue
+        seen.add(rev)
+        result.append({"commit": rev, "tag": tag, "eligible": row.get("eligible") is True})
+    return result
+
+
 def jobs(status: Path) -> list[dict[str, Any]]:
     items = (protocol.read_json_file(status / JOBS) or {}).get("items")
     if not isinstance(items, list):
@@ -115,9 +136,9 @@ def jobs(status: Path) -> list[dict[str, Any]]:
             continue
         duration = job.get("duration_ms")
         if (
-            job.get("action") not in ("check", "apply", "rollback")
+            job.get("action") not in ("check", "apply", "rollback", "stage", "restore")
             or job.get("state")
-            not in ("failed", "interrupted", "succeeded", "rolled_back", "available")
+            not in ("failed", "interrupted", "succeeded", "rolled_back", "available", "staged")
             or not _sha(job.get("current"))
             or not _when(job.get("at"))
             or type(duration) is not int
@@ -172,6 +193,8 @@ def status_view(
     subjects = state.get("subjects")
     summary = [_text(s, 100) for s in subjects[:8]] if isinstance(subjects, list) else []
     target = _sha(state.get("target"))
+    catalog = releases(state) if isinstance(state.get("releases"), list) else None
+    eligible = {row["commit"] for row in catalog or [] if row["eligible"]}
     local = history(state)
     previous = local[0]["commit"] if local else None
     return {
@@ -186,6 +209,11 @@ def status_view(
         "target": target,
         "previous": previous,
         "history": local,
+        "catalog_supported": valid and "releases" in state,
+        "releases": catalog,
+        "can_catalog": ready and "releases" in state,
+        "can_stage": ready and bool(eligible),
+        "can_restore": ready and active == "staged" and target in eligible,
         "jobs": [{**job, "message": REASONS.get(job["reason"])} for job in jobs(status)],
         "branch": _text(state.get("branch"), 100),
         "checked_at": state.get("checked_at")
@@ -198,7 +226,8 @@ def status_view(
         "auto_prepare": state.get("auto_prepare") is True,
         "prepared": active == "available" and state.get("prepared") is True,
         "action": state.get("action")
-        if state.get("action") in ("apply", "rollback", "check", "source", "preparation")
+        if state.get("action")
+        in ("apply", "rollback", "check", "source", "preparation", "catalog", "stage", "restore")
         else None,
         "source_url": git_repository.normalize(state.get("source_url")),
         "source_supported": valid and supports_settings(state),
@@ -234,6 +263,13 @@ def matches(body: dict[str, Any], state: dict[str, Any]) -> bool:
             )
         url = git_repository.normalize(body["url"]) or git_repository.DEFAULT
         return bool(url != state.get("source_url"))
+    if body["action"] == "catalog":
+        return (
+            "releases" in state
+            and state.get("catalog_supported", True) is True
+            and body["target"] is None
+            and state.get("state") not in ACTIVE | {"interrupted"}
+        )
     if body["action"] == "check":
         return body["target"] is None
     if (
@@ -242,6 +278,14 @@ def matches(body: dict[str, Any], state: dict[str, Any]) -> bool:
         or body["target"] == body["current"]
     ):
         return False
+    if body["action"] in ("stage", "restore"):
+        if state.get("state") in ACTIVE or not any(
+            row["commit"] == body["target"] and row["eligible"] for row in releases(state)
+        ):
+            return False
+        return body["action"] == "stage" or (
+            state.get("state") == "staged" and body["target"] == state.get("target")
+        )
     if body["action"] == "apply":
         return state.get("state") == "available" and body["target"] == state.get("target")
     return body["action"] == "rollback" and any(

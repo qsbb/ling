@@ -697,3 +697,76 @@ def test_prepare_failed_after_branch_moved(inst, monkeypatch):
     assert not view["can_apply"] and not view["prepared"]
     assert view["message"] == channel.REASONS["changed"]
     assert inst.runtime.live == inst.base
+
+
+def tagged_installation(inst):
+    older = inst.commit("src/app.py", "first")
+    inst.git("tag", "v0.1.9", older)
+    release = inst.commit(WEB + "/src/app.ts", "previous web")
+    inst.git("tag", "-a", "v0.1.10", release, "-m", "stable")
+    inst.git("tag", "v0.1.8", release)
+    inst.git("tag", "v0.2.0-rc.1", release)
+    inst.git("tag", "v0.1.7", inst.old)
+    inst.git("tag", "v0.1.6", inst.base)
+    latest = inst.commit(WEB + "/src/app.ts", "latest web")
+    inst.git("tag", "v0.2.0", latest)
+    inst.step("check", "available")
+    inst.step("apply", "succeeded")
+    mismatch = inst.commit("migrations/002.py", "change schema")
+    inst.git("tag", "v0.3.0", mismatch)
+    return latest, release, older, mismatch
+
+
+def test_release_catalog_requires_preparation_and_confirmation(inst):
+    latest, release, older, mismatch = tagged_installation(inst)
+    assert inst.view()["can_catalog"] and inst.view()["releases"] is None
+    result = configure(inst, action="catalog", target=None)
+    assert result["state"] == "blocked" and result["can_stage"] and not result["can_restore"]
+    assert result["releases"] == [
+        {"tag": "v0.3.0", "commit": mismatch, "eligible": False},
+        {"tag": "v0.1.10", "commit": release, "eligible": True},
+        {"tag": "v0.1.9", "commit": older, "eligible": True},
+        {"tag": "v0.1.7", "commit": inst.old, "eligible": False},
+    ]
+    body = inst.body("check")
+    for action, target in (("stage", mismatch), ("stage", inst.old), ("restore", release)):
+        assert not channel.matches({**body, "action": action, "target": target}, inst.worker.view)
+    ready = configure(inst, action="stage", target=release)
+    assert ready["state"] == "staged" and ready["can_restore"] and not ready["can_apply"]
+    assert inst.runtime.switches == [inst.base, latest]
+    assert (inst.source.path(release) / "web/app.js").read_text() == "previous web"
+    assert not channel.matches({**inst.body("check"), "action": "restore", "target": older}, ready)
+    done = configure(inst, action="restore", target=release)
+    assert done["state"] == "rolled_back" and inst.runtime.live == release
+    assert done["previous"] == latest and done["releases"] is None
+    assert [row["action"] for row in done["jobs"][:2]] == ["restore", "stage"]
+    inst.repo.rename(inst.repo.with_name("offline"))
+    assert inst.step("rollback", "rolled_back")["current"] == latest
+
+
+@pytest.mark.parametrize("when", ["before", "during", "after"])
+def test_moved_tag_never_switches(inst, monkeypatch, when):
+    latest, release, older, _ = tagged_installation(inst)
+    configure(inst, action="catalog", target=None)
+
+    def move():
+        inst.git("tag", "-f", "v0.1.10", older)
+
+    if when == "before":
+        move()
+    if when == "during":
+        prepare = inst.source.prepare
+
+        def prepare_then_move(*args):
+            prepare(*args)
+            move()
+
+        monkeypatch.setattr(inst.source, "prepare", prepare_then_move)
+    view = configure(inst, action="stage", target=release)
+    if when == "after":
+        assert view["can_restore"]
+        move()
+        view = configure(inst, action="restore", target=release)
+    assert view["state"] == "failed" and not view["can_restore"]
+    assert inst.worker.view["reason"] == "tag_changed"
+    assert inst.runtime.switches == [inst.base, latest]

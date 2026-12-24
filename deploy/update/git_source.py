@@ -17,7 +17,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from ling.updates import git_repository
-from ling.updates.protocol import is_full_commit
+from ling.updates.protocol import is_full_commit, parse_stable_tag
 
 WEB = "clients/web-console"
 MANIFEST = ".ling-web-manifest.json"
@@ -170,10 +170,7 @@ class GitSource:
             return _web_git(self.mirror, "-C", str(self.mirror), *args)
         return run("git", "-C", str(self.mirror), *args)
 
-    def fetch(self) -> str:
-        ref = "refs/heads/" + self.branch
-        # Only this branch, never a refspec from the request. Record a moved head
-        # locally even after a force push so it can be rejected against the live base.
+    def _remote_options(self) -> list[str]:
         options: list[str] = []
         if self.web_remote:
             options = [
@@ -185,8 +182,39 @@ class GitSource:
             ]
             if not self.mirror.exists():
                 _web_git(self.mirror, "init", "--bare", str(self.mirror))
+        return options
+
+    def stable_tags(self) -> dict[str, str]:
+        listing = self.git(
+            *self._remote_options(), "ls-remote", "--tags", "--", self.remote, "refs/tags/v*"
+        )
+        refs = {}
+        for line in listing.splitlines():
+            sha, _, ref = line.partition("\t")
+            if ref.startswith("refs/tags/") and is_full_commit(sha):
+                refs[ref.removeprefix("refs/tags/")] = sha
+        # An annotated tag has a separate peeled ref pointing to its commit.
+        tags = {
+            tag: version for tag in refs if len(tag) <= 40 and (version := parse_stable_tag(tag))
+        }
+        return {
+            tag: refs.get(tag + "^{}", refs[tag])
+            for tag in sorted(tags, key=tags.__getitem__, reverse=True)
+        }
+
+    def can_restore(self, current: str, target: str) -> bool:
+        try:
+            self.git("merge-base", "--is-ancestor", target, current)
+        except subprocess.CalledProcessError:
+            return False
+        return self.compatible(current, target)
+
+    def fetch(self) -> str:
+        ref = "refs/heads/" + self.branch
+        # Only this branch, never a refspec from the request. Record a moved head
+        # locally even after a force push so it can be rejected against the live base.
         self.git(
-            *options,
+            *self._remote_options(),
             "fetch",
             "--no-tags",
             "--quiet",

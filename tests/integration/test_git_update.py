@@ -286,3 +286,37 @@ async def test_prepare_setting_never_becomes_install(git_env: TestEnv, tmp_path:
     assert (await client.post(endpoint, json=body, headers=HEADERS)).status_code == 202
     queued = json.loads((tmp_path / "requests" / channel.REQUEST).read_text())
     assert queued["action"] == "preparation" and "target" not in queued
+
+
+@pytest.mark.parametrize("action", ["catalog", "stage", "restore"])
+async def test_only_catalogued_release_can_be_prepared_and_confirmed(
+    git_env: TestEnv,
+    tmp_path: Path,
+    action: str,
+):
+    client = git_env.client
+    status = tmp_path / "status" / channel.STATE
+    state = json.loads(status.read_text())
+    body = dict(
+        action=action,
+        current=CURRENT,
+        generation=state["generation"],
+        target=None if action == "catalog" else TARGET,
+    )
+    assert (await client.post(POST, json=body, headers=HEADERS)).status_code == 409
+    state["releases"] = [
+        {"tag": "v0.1.0", "commit": TARGET, "eligible": True},
+        {"tag": "v0.0.9", "commit": "d" * 40, "eligible": False},
+        {"tag": "unreleased", "commit": "e" * 40, "eligible": True},
+    ]
+    if action == "restore":
+        state["state"] = "staged"
+    protocol.atomic_write_json(status, state)
+    view = (await client.get(GET)).json()
+    assert view["can_" + action] and len(view["releases"]) == 2
+    for other in ("d" * 40, "e" * 40):
+        rejected = await client.post(POST, json={**body, "target": other}, headers=HEADERS)
+        assert rejected.status_code == 409
+    assert (await client.post(POST, json=body, headers=HEADERS)).status_code == 202
+    saved = json.loads((tmp_path / "requests" / channel.REQUEST).read_text())
+    assert saved["action"] == action and saved["target"] == body["target"]
