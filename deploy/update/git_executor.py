@@ -1,0 +1,241 @@
+"""Host-only Git update worker. Run as a separate service, never in the API process."""
+
+from __future__ import annotations
+
+import argparse
+import logging
+import os
+import threading
+import time
+import tomllib
+from pathlib import Path
+from typing import Any
+
+from ling.updates import git_channel as channel
+from ling.updates import protocol
+
+from .git_runtime import ComposeRuntime
+from .git_source import GitSource, Refused, manifest
+
+LOG = logging.getLogger(__name__)
+
+
+class Executor:
+    def __init__(self, config: dict[str, Any], source: GitSource, runtime: ComposeRuntime):
+        self.source = source
+        self.runtime = runtime
+        self.status = Path(config["status"])
+        self.request = Path(config["requests"]) / channel.REQUEST
+        self.lock = Path(config["install_lock"])
+        self.instance = protocol.new_request_id()
+        self.record = source.root / "deployment.json"
+        self.view: dict[str, Any] = {}
+        self.failure = "runtime"
+
+    def emit(self, state: str, **fields: Any) -> None:
+        self.view.update(
+            fields,
+            instance=self.instance,
+            state=state,
+            branch=self.source.branch,
+            generation=protocol.new_request_id(),
+        )
+        protocol.atomic_write_json(self.status / channel.STATE, self.view)
+
+    def heartbeat(self) -> None:
+        protocol.atomic_write_json(
+            self.status / channel.HEARTBEAT, {"at": protocol.iso_now(), "instance": self.instance}
+        )
+
+    def start(self) -> None:
+        record = protocol.read_json_file(self.record)
+        if not record or not protocol.is_full_commit(record.get("current")):
+            raise Refused("runtime")
+        old = protocol.read_json_file(self.status / channel.STATE) or {}
+        interrupted = old.get("state") in channel.ACTIVE or os.path.lexists(self.request)
+        self.view = record
+        try:
+            self.runtime.verify(record["current"])
+        except Exception:
+            self.emit("interrupted", reason="runtime")
+        else:
+            self.emit(
+                "interrupted" if interrupted else "idle",
+                reason="interrupted" if interrupted else None,
+            )
+        # Never replay work that was pending when the host process stopped.
+        protocol.remove_file(self.request)
+        self.heartbeat()
+
+    def _record(self, current: str, previous: str | None) -> None:
+        data = {
+            "current": current,
+            "previous": previous,
+            "manifest": manifest(self.runtime.path(current)),
+        }
+        protocol.atomic_write_json(self.record, data, mode=0o600)
+        self.view.update(data)
+
+    def _pin(self, target: str) -> None:
+        self.failure = "fetch"
+        if self.source.fetch() != target:
+            raise Refused("changed")
+
+    def _replace(self, old: str, target: str, *, first: bool = False) -> None:
+        # Keep the old snapshot intact until both services and the actual Web
+        # assets pass verification. No git operation changes live files.
+        self.failure = "runtime"
+        self.runtime.preflight(old)
+        self.runtime.preflight(target)
+        self.runtime.verify(old)
+        if self.view.get("action") != "rollback":
+            self._pin(target)
+        self.failure = "runtime"
+        self.emit("switching")
+        try:
+            self.runtime.switch(target)
+            self.emit("verifying")
+            self.runtime.wait_ready(target)
+            self._record(target, None if first else old)
+        except Exception as exc:
+            LOG.warning("activation failed (%s), restoring previous deployment", type(exc).__name__)
+            try:
+                self.emit("reverting")
+            except (OSError, protocol.ProtocolError):
+                LOG.error("status write failed during recovery")
+            try:
+                self.runtime.switch(old)
+                self.runtime.wait_ready(old)
+            except Exception as recovery:
+                raise Refused("recovery") from recovery
+            raise Refused("recovered") from exc
+        self.emit("rolled_back" if self.view.get("action") == "rollback" else "succeeded")
+
+    def bootstrap(self, target: str) -> None:
+        """One-time operator action to load the Git-aware API and frontend."""
+        with protocol.FileLock(self.lock, blocking=False):
+            if self.record.exists() or not protocol.is_full_commit(target):
+                raise Refused("incompatible")
+            old = self.runtime.original
+            if old == target:
+                raise Refused("incompatible")
+            self.runtime.verify(old)
+            self._pin(target)
+            self.source.changes(old, target)
+            # The initial installation may introduce this host tool, but must
+            # not change the runtime image, dependencies, schema or entrypoint.
+            if not self.source.compatible(old, target, bootstrap=True):
+                raise Refused("incompatible")
+            self.source.prepare(target, None)
+            self.view = {"current": old, "target": target, "action": "apply"}
+            self._replace(old, target, first=True)
+
+    def process(self, body: dict[str, Any]) -> None:
+        created = protocol.seconds_since(body.pop("created_at", None))
+        if created is None or not -5 <= created <= 60 or not channel.matches(body, self.view):
+            raise Refused("request")
+        old = self.view["current"]
+        action = body["action"]
+        target = body["target"]
+        self.failure = "runtime"
+        with protocol.FileLock(self.lock, blocking=False):
+            self.emit(
+                "checking" if action == "check" else "preparing",
+                target=target,
+                action=action,
+                reason=None,
+                subjects=[],
+                count=0,
+                web_changed=False,
+            )
+            self.runtime.verify(old)
+            if action == "check":
+                self.failure = "fetch"
+                candidate = self.source.fetch()
+                info = self.source.changes(old, candidate)
+                self.view.update(info, checked_at=protocol.iso_now(), target=candidate)
+                if candidate == old:
+                    self.emit("current")
+                elif self.source.compatible(old, candidate):
+                    self.emit("available")
+                else:
+                    self.emit("blocked", reason="incompatible")
+                return
+            if action == "apply":
+                self._pin(target)
+                info = self.source.changes(old, target)
+                if not self.source.compatible(old, target):
+                    raise Refused("incompatible")
+                self.emit("building" if info["web_changed"] else "preparing", **info)
+                self.failure = "build" if info["web_changed"] else "prepare"
+                self.source.prepare(target, None if info["web_changed"] else old)
+            else:
+                self.source.verify(target)
+            self._replace(old, target)
+
+    def once(self) -> bool:
+        if not os.path.lexists(self.request):
+            return False
+        try:
+            self.process(protocol.read_json_file(self.request) or {})
+        except Exception as exc:
+            reason = self.failure
+            if isinstance(exc, Refused):
+                reason = exc.code
+            if isinstance(exc, protocol.ProtocolError):
+                reason = "busy"
+            LOG.warning("request stopped: %s (%s)", reason, type(exc).__name__)
+            self.emit("interrupted" if reason == "recovery" else "failed", reason=reason)
+        if not protocol.remove_file(self.request):
+            raise Refused("request")
+        return True
+
+    def serve(self) -> None:
+        self.start()
+
+        def pulse() -> None:
+            while True:
+                time.sleep(4)
+                self.heartbeat()
+
+        thread = threading.Thread(target=pulse, daemon=True)
+        thread.start()
+        while thread.is_alive():
+            if not self.once():
+                time.sleep(0.5)
+        raise Refused("runtime")
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("config", type=Path)
+    parser.add_argument("--bootstrap", metavar="COMMIT")
+    args = parser.parse_args()
+    with args.config.open("rb") as stream:
+        config = tomllib.load(stream)
+    root = Path(config["root"])
+    for name in ("root", "status", "requests", "install_lock", "initial_snapshot", "env_file"):
+        if not Path(config[name]).is_absolute():
+            parser.error(f"{name} requires an absolute path")
+    if not all(protocol.directory_ready(Path(config[k])) for k in ("requests", "status", "root")):
+        parser.error("create separate state, requests and status directories before starting")
+    dirs = [Path(config[k]).resolve() for k in ("requests", "status", "root")]
+    if any(a.is_relative_to(b) for i, a in enumerate(dirs) for j, b in enumerate(dirs) if i != j):
+        parser.error("state, request and status paths must be separate")
+    if not config["compose_files"] or not all(
+        Path(f).is_absolute() for f in config["compose_files"]
+    ):
+        parser.error("provide the full ordered list of absolute Compose file paths")
+    if not protocol.is_full_commit(config["initial_commit"]):
+        parser.error("initial_commit requires a full commit ID")
+    with protocol.FileLock(root / "executor.lock", blocking=False):
+        source = GitSource(root, config["repository"], config["branch"], config["builder"])
+        executor = Executor(config, source, ComposeRuntime(config, source))
+        if args.bootstrap:
+            executor.bootstrap(args.bootstrap)
+        else:
+            executor.serve()
+
+
+if __name__ == "__main__":
+    main()

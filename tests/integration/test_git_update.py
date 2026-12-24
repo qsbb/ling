@@ -157,3 +157,47 @@ async def test_member_cannot_read_branch_or_write(git_env: TestEnv):
     ).status_code == 200
     assert (await client.get(GET)).status_code == 403
     assert (await client.post(POST, headers=HEADERS, json={})).status_code == 403
+
+
+async def test_web_request_to_git_and_back(
+    git_env: TestEnv, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    from tests.test_git_executor import Installation
+
+    inst = Installation(tmp_path / "deployment", monkeypatch)
+    target = inst.commit("src/app.py", "same version, new commit")
+    client = git_env.client
+
+    def serve(rev):
+        monkeypatch.setenv("LING_COMMIT", rev)
+        git_env.app.state.settings = dataclasses.replace(
+            git_env.app.state.settings,
+            update_status_dir=inst.status,
+            update_requests_dir=inst.requests,
+            web_dist=inst.runtime.path(rev) / "web",
+        )
+
+    serve(inst.base)
+    for action, expected, destination in [
+        ("check", "available", None),
+        ("apply", "succeeded", target),
+        ("rollback", "rolled_back", inst.base),
+    ]:
+        before = (await client.get(GET)).json()
+        assert before["can_" + action]
+        body = dict(
+            action=action,
+            target=destination,
+            current=before["current"],
+            generation=before["generation"],
+        )
+        assert (await client.post(POST, json=body, headers=HEADERS)).status_code == 202
+        assert inst.worker.once()
+        if destination:
+            stale = (await client.get(GET)).json()
+            assert not stale["matches"] and not stale["can_rollback"]
+            assert inst.runtime.live == destination
+            serve(inst.runtime.live)
+        after = (await client.get(GET)).json()
+        assert after["matches"] and after["state"] == expected
+        assert after["current"] == inst.runtime.live and after["version"] == before["version"]

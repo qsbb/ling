@@ -1,0 +1,232 @@
+"""Docker Compose adapter for a single source-mounted API and worker."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import subprocess
+import time
+import urllib.request
+from pathlib import Path
+from typing import Any
+
+from ling.updates import protocol
+
+from .git_source import MANIFEST, GitSource, Refused, manifest, run
+
+# Probe the same working directory and module resolution used at boot.
+PROBE = """import hashlib, importlib.util, json, os, pathlib, ling
+root=pathlib.Path("/app")
+print(json.dumps([os.getenv("LING_COMMIT"),str(pathlib.Path(ling.__file__).resolve()),
+    importlib.util.find_spec("ling.worker").origin, (root/".revision").read_text().strip(),
+    hashlib.sha256((root/"web/.ling-web-manifest.json").read_bytes()).hexdigest()]))"""
+
+
+# Run as the API user. Check that the shared group, mount flags and settings
+# really let this container use the channel after Compose has merged overlays.
+CHANNEL_PROBE = """import os, pathlib, sys
+req=pathlib.Path(os.environ['LING_UPDATE_REQUESTS_DIR'])
+status=pathlib.Path(os.environ['LING_UPDATE_STATUS_DIR'])
+sys.exit(0 if (req.is_dir() and os.access(req, os.W_OK | os.X_OK)
+    and os.access(status/"git-update.json", os.R_OK) and not os.access(status, os.W_OK)
+    and not (status/"status.json").exists()
+    and not os.environ.get("LING_APP_IMAGE") and os.environ.get("LING_RUN_MIGRATIONS")!="0"
+    and os.environ.get("LING_UPDATE_ENABLED")=="0"
+    and os.environ.get("LING_GIT_UPDATE_ENABLED")=="1"
+    and os.environ.get("LING_WEB_DIST")=="/app/web") else 1)"""
+
+
+class ComposeRuntime:
+    def __init__(self, config: dict[str, Any], source: GitSource):
+        self.source = source
+        self.config = config
+        self.base = ["docker", "compose", "-p", config["project"], "--env-file", config["env_file"]]
+        for path in config["compose_files"]:
+            self.base.extend(["-f", path])
+        self.original = config["initial_commit"]
+        self.initial = Path(config["initial_snapshot"])
+        self.api_url = f"http://127.0.0.1:{int(config['port'])}"
+
+    def path(self, rev: str) -> Path:
+        return self.initial if rev == self.original else self.source.path(rev)
+
+    def plan(self, rev: str) -> list[str]:
+        if rev == self.original:
+            return self.base
+        snap = self.source.path(rev)
+        overrides = {}
+        for role in ("api", "worker"):
+            service: dict[str, Any] = {
+                "working_dir": "/app",
+                "labels": {"local.ling.source.commit": rev},
+                "environment": {
+                    "LING_COMMIT": rev,
+                    "PYTHONPATH": "/app/src:/app",
+                    "LING_APP_IMAGE": "",
+                },
+                "volumes": [f"{snap}:/app:ro"],
+            }
+            if role == "api":
+                service["environment"].update(
+                    LING_GIT_UPDATE_ENABLED="1",
+                    LING_WEB_DIST="/app/web",
+                    LING_UPDATE_ENABLED="0",
+                    LING_RUN_MIGRATIONS="",
+                    LING_UPDATE_REQUESTS_DIR="/run/ling-update/requests",
+                    LING_UPDATE_STATUS_DIR="/run/ling-update/status",
+                )
+                service["volumes"].extend(
+                    [
+                        self.config["requests"] + ":/run/ling-update/requests:rw",
+                        self.config["status"] + ":/run/ling-update/status:ro",
+                    ]
+                )
+            overrides[role] = service
+        overlay = self.source.root / (rev + ".compose.json")
+        protocol.atomic_write_json(overlay, {"services": overrides}, mode=0o600)
+        return [*self.base, "-f", str(overlay)]
+
+    def _container(self, role: str) -> dict[str, Any]:
+        ids = run(*self.base, "ps", "-q", role).splitlines()
+        if len(ids) != 1:
+            raise Refused("runtime")
+        return json.loads(run("docker", "inspect", ids[0]))[0]
+
+    def preflight(self, rev: str) -> None:
+        # Compose resolution can depend on the environment and file locations.
+        # A changed image/volume or service configuration must be reviewed separately.
+        plan = json.loads(run(*self.plan(rev), "config", "--format", "json"))
+        for role in ("api", "worker"):
+            live = self._container(role)
+            spec = plan["services"][role]
+            data = next(m for m in spec["volumes"] if m["target"] == "/data")
+            volume = plan["volumes"][data["source"]]["name"]
+            if not any(
+                m.get("Name") == volume and m["Destination"] == "/data" for m in live["Mounts"]
+            ):
+                raise Refused("runtime")
+            if (
+                spec["image"] != live["Config"]["Image"]
+                or run("docker", "image", "inspect", "--format", "{{.Id}}", spec["image"])
+                != live["Image"]
+                or spec["entrypoint"] != live["Config"]["Entrypoint"]
+                or spec["command"] != live["Config"]["Cmd"]
+            ):
+                raise Refused("incompatible")
+            if role == "api":
+                planned = {(int(p["published"]), int(p["target"])) for p in spec["ports"]}
+                bound = {
+                    (int(binding["HostPort"]), int(key.split("/")[0]))
+                    for key, bindings in live["HostConfig"]["PortBindings"].items()
+                    for binding in bindings or []
+                }
+                if planned != bound:
+                    raise Refused("incompatible")
+            live_env = dict(item.split("=", 1) for item in live["Config"]["Env"])
+            mutable = {
+                "LING_COMMIT",
+                "LING_WEB_DIST",
+                "LING_UPDATE_ENABLED",
+                "LING_GIT_UPDATE_ENABLED",
+                "LING_UPDATE_STATUS_DIR",
+                "LING_UPDATE_REQUESTS_DIR",
+                "LING_RUN_MIGRATIONS",
+                "LING_APP_IMAGE",
+                "PYTHONPATH",
+            }
+            keys = set(spec["environment"]) | {k for k in live_env if k.startswith("LING_")}
+            if any(live_env.get(k) != spec["environment"].get(k) for k in keys - mutable):
+                raise Refused("incompatible")
+            if not any(
+                v["target"] == "/app" and v.get("read_only") and v["source"] == str(self.path(rev))
+                for v in spec["volumes"]
+            ):
+                raise Refused("runtime")
+
+    def switch(self, rev: str) -> None:
+        plan = self.plan(rev)
+        run(*plan, "stop", "--timeout", "60", "api", "worker", timeout=150)
+        run(
+            *plan,
+            "up",
+            "-d",
+            "--no-deps",
+            "--no-build",
+            "--pull",
+            "never",
+            "--force-recreate",
+            "api",
+            "worker",
+            timeout=150,
+        )
+
+    def verify(self, rev: str) -> None:
+        snap = self.path(rev)
+        if rev != self.original:
+            self.source.verify(rev)
+        expected = [
+            rev,
+            "/app/src/ling/__init__.py",
+            "/app/src/ling/worker.py",
+            rev,
+            manifest(snap),
+        ]
+        for role in ("api", "worker"):
+            c = self._container(role)
+            if not c["State"]["Running"] or c["State"].get("Health", {}).get("Status") != "healthy":
+                raise Refused("runtime")
+            if not any(
+                m["Destination"] == "/app" and m["Source"] == str(snap) and not m["RW"]
+                for m in c["Mounts"]
+            ):
+                raise Refused("runtime")
+            if json.loads(run("docker", "exec", c["Id"], "python", "-c", PROBE)) != expected:
+                raise Refused("runtime")
+            if rev != self.original:
+                if c["Config"]["Labels"].get("local.ling.source.commit") != rev:
+                    raise Refused("runtime")
+                if role == "api":
+                    for key, rw in (("status", False), ("requests", True)):
+                        if not any(
+                            m["Destination"] == "/run/ling-update/" + key
+                            and m["Source"] == self.config[key]
+                            and m["RW"] is rw
+                            for m in c["Mounts"]
+                        ):
+                            raise Refused("runtime")
+                    run("docker", "exec", c["Id"], "python", "-c", CHANNEL_PROBE)
+        client = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with client.open(self.api_url + "/readyz", timeout=4) as response:
+            if response.status != 200:
+                raise Refused("runtime")
+        files = json.loads((snap / "web" / MANIFEST).read_bytes())["dist_files"]
+        for name, digest in files.items():
+            with client.open(
+                self.api_url + ("/" if name == "index.html" else "/" + name), timeout=6
+            ) as response:
+                if hashlib.sha256(response.read()).hexdigest() != digest:
+                    raise Refused("runtime")
+
+    def wait_ready(self, rev: str) -> None:
+        deadline = time.monotonic() + 90
+        while True:
+            try:
+                self.verify(rev)
+                self.preflight(rev)
+                if self.config.get("require_boot_marker"):
+                    expected = hashlib.sha256(
+                        (self.path(rev) / "src/ling/kernel/turn.py").read_bytes()
+                    ).hexdigest()
+                    for role in ("api", "worker"):
+                        container = self._container(role)
+                        marker = (
+                            f"LING_SOURCE_READY {role} {rev} /app/src/ling/__init__.py {expected}"
+                        )
+                        logs = run("docker", "logs", "--since", "180s", container["Id"])
+                        if marker not in logs.splitlines():
+                            raise Refused("runtime")
+                return
+            except (Refused, OSError, subprocess.SubprocessError):
+                if time.monotonic() >= deadline:
+                    raise
+                time.sleep(2)

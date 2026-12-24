@@ -1,0 +1,441 @@
+"""Exercise real Git history, archives and Web manifests with a stand-in for Compose."""
+
+from __future__ import annotations
+
+import json
+import sys
+from pathlib import Path
+
+import pytest
+from deploy.update import git_runtime
+from deploy.update.git_executor import Executor
+from deploy.update.git_source import MANIFEST, VERIFY, WEB, GitSource, Refused, manifest, run
+
+from ling.updates import git_channel as channel
+from ling.updates import protocol
+
+
+class Runtime:
+    def __init__(self, source, initial):
+        self.original = initial
+        self.source = source
+        self.live = initial
+        self.switches = []
+        self.unhealthy = set()
+
+    def path(self, rev):
+        return self.source.path(rev)
+
+    def preflight(self, rev):
+        if rev != self.original:
+            self.source.verify(rev)
+
+    def verify(self, rev):
+        if rev != self.live or rev in self.unhealthy:
+            raise Refused("runtime")
+        if rev != self.original:
+            self.source.verify(rev)
+
+    def switch(self, rev):
+        self.live = rev
+        self.switches.append(rev)
+
+    wait_ready = verify
+
+
+class Installation:
+    def __init__(self, base: Path, monkeypatch):
+        self.repo = base / "repo"
+        self.root = base / "private"
+        self.status = base / "status"
+        self.requests = base / "requests"
+        for directory in (self.repo, self.root, self.status, self.requests):
+            directory.mkdir(parents=True)
+        self.git("init", "--initial-branch=main")
+        self.git("config", "user.name", "deploy")
+        self.git("config", "user.email", "deploy@example.org")
+        for name in (
+            "src/app.py",
+            "connectors/base.txt",
+            "deploy/install.sh",
+            "alembic.ini",
+            "README.md",
+            "pyproject.toml",
+            "migrations/001.py",
+            *(
+                WEB + "/" + f
+                for f in (
+                    "src/app.ts",
+                    "index.html",
+                    "vite.config.ts",
+                    "tsconfig.json",
+                    "package.json",
+                    "pnpm-lock.yaml",
+                )
+            ),
+        ):
+            f = self.repo / name
+            f.parent.mkdir(parents=True, exist_ok=True)
+            f.write_text("base")
+            self.git("add", name)
+        self.old = self.commit("README.md", "initial")
+        self.base = self.commit("deploy/update/git_executor.py", "enable")
+        self.source = GitSource(self.root, str(self.repo), "main", "web-builder")
+        self.built = []
+
+        def build(root):
+            self.built.append(root)
+            web = root / "web"
+            web.mkdir()
+            (web / "index.html").write_text("content")
+            (web / "app.js").write_bytes((root / WEB / "src/app.ts").read_bytes())
+            run(sys.executable, str(VERIFY), "create", str(root), WEB, str(web), MANIFEST)
+
+        monkeypatch.setattr(self.source, "_build", build)
+        self.runtime = Runtime(self.source, self.old)
+        self.config = dict(
+            requests=str(self.requests),
+            status=str(self.status),
+            install_lock=str(base / "install.lock"),
+        )
+        self.worker = Executor(self.config, self.source, self.runtime)
+        self.worker.bootstrap(self.base)
+        self.worker.start()
+
+    def git(self, *args):
+        return run("git", "-C", str(self.repo), *args)
+
+    def commit(self, name, text):
+        path = self.repo / name
+        path.parent.mkdir(exist_ok=True, parents=True)
+        path.write_text(text)
+        self.git("add", name)
+        self.git("commit", "--no-gpg-sign", "-m", text)
+        return self.git("rev-parse", "HEAD")
+
+    def view(self):
+        rev = self.runtime.live
+        return channel.status_view(self.status, self.requests, rev, manifest(self.source.path(rev)))
+
+    def body(self, action):
+        view = self.view()
+        target = None if action == "check" else view["target" if action == "apply" else "previous"]
+        return dict(
+            action=action, current=view["current"], target=target, generation=view["generation"]
+        )
+
+    def step(self, action, expected):
+        assert self.view()["can_" + action], self.view()
+        channel.submit(self.requests, self.body(action))
+        assert self.worker.once() and not self.worker.once()
+        assert self.view()["state"] == expected, self.view()
+        return self.view()
+
+
+@pytest.fixture
+def inst(tmp_path, monkeypatch):
+    return Installation(tmp_path, monkeypatch)
+
+
+def test_backend_then_web_then_rollback(inst):
+    assert not inst.view()["can_rollback"]
+    inst.step("check", "current")
+    backend = inst.commit("src/app.py", "后端修复")
+    available = inst.step("check", "available")
+    assert available["subjects"] == ["后端修复"] and available["count"] == 1
+    assert not available["web_changed"] and inst.runtime.switches == [inst.base]
+    success = inst.step("apply", "succeeded")
+    assert success["current"] == backend and success["previous"] == inst.base and success["matches"]
+    assert len(inst.built) == 1
+    new = inst.commit(WEB + "/src/app.ts", "新版页面")
+    assert inst.step("check", "available")["web_changed"]
+    assert inst.step("apply", "succeeded")["current"] == new and len(inst.built) == 2
+    assert (inst.source.path(new) / "web/app.js").read_text() == "新版页面"
+    inst.repo.rename(inst.repo.with_name("offline"))
+    assert inst.step("rollback", "rolled_back")["current"] == backend
+    assert inst.runtime.switches == [inst.base, backend, new, backend]
+    assert (inst.source.path(backend) / "web/app.js").read_text() == "base"
+    assert inst.step("check", "failed")["message"] == channel.REASONS["fetch"]
+
+
+def test_changed_before_or_during_prepare(inst, monkeypatch):
+    inst.commit("src/app.py", "step1")
+    inst.step("check", "available")
+    inst.commit("src/app.py", "step2")
+    assert inst.step("apply", "failed")["message"] == channel.REASONS["changed"]
+    inst.step("check", "available")
+    prepare = inst.source.prepare
+
+    def move(*args):
+        prepare(*args)
+        inst.commit("src/app.py", "step3")
+
+    monkeypatch.setattr(inst.source, "prepare", move)
+    assert inst.step("apply", "failed")["message"] == channel.REASONS["changed"]
+    assert inst.runtime.switches == [inst.base]
+
+
+def test_incompatible_and_diverged(inst):
+    for name in (
+        "migrations/002.py",
+        "pyproject.toml",
+        "deploy/compose.yaml",
+        WEB + "/pnpm-lock.yaml",
+        "deploy/update/git_executor.py",
+        "src/ling/__init__.py",
+    ):
+        inst.git("checkout", "-B", "main", inst.base)
+        inst.commit(name, "change")
+        assert not inst.step("check", "blocked")["can_apply"]
+    inst.git("checkout", "-B", "main", inst.old)
+    inst.commit("src/app.py", "unrelated")
+    assert inst.step("check", "failed")["message"] == channel.REASONS["diverged"]
+    assert inst.runtime.switches == [inst.base]
+
+
+def test_failed_build_and_tampered_rollback(inst, monkeypatch):
+    new = inst.commit("src/app.py", "change")
+    inst.step("check", "available")
+    inst.step("apply", "succeeded")
+    (inst.source.path(inst.base) / "src/app.py").write_text("corrupted")
+    inst.step("rollback", "failed")
+    inst.commit(WEB + "/src/app.ts", "changed")
+    inst.step("check", "available")
+
+    def fail(root):
+        raise RuntimeError("private-detail")
+
+    monkeypatch.setattr(inst.source, "_build", fail)
+    assert inst.step("apply", "failed")["message"] == channel.REASONS["build"]
+    assert "private-detail" not in (inst.status / channel.STATE).read_text()
+    assert inst.runtime.live == new and inst.runtime.switches == [inst.base, new]
+
+
+@pytest.mark.parametrize("recovery", [True, False])
+def test_unhealthy_or_unverifiable_switch(inst, monkeypatch, recovery):
+    target = inst.commit("src/app.py", "broken")
+    inst.step("check", "available")
+    inst.runtime.unhealthy.add(target)
+    if not recovery:
+
+        def fail(rev):
+            raise Refused("runtime")
+
+        monkeypatch.setattr(inst.runtime, "wait_ready", fail)
+    view = inst.step("apply", "failed" if recovery else "interrupted")
+    assert view["message"] == channel.REASONS["recovered" if recovery else "recovery"]
+    assert inst.runtime.switches == [inst.base, target, inst.base]
+    assert protocol.read_json_file(inst.worker.record)["current"] == inst.base
+
+
+def test_queue_lock_generation_and_restart(inst):
+    inst.commit("src/app.py", "new")
+    inst.step("check", "available")
+    body = inst.body("apply")
+    channel.submit(inst.requests, body)
+    with pytest.raises(FileExistsError):
+        channel.submit(inst.requests, body)
+    restarted = Executor(inst.config, inst.source, inst.runtime)
+    restarted.start()
+    assert inst.view()["state"] == "interrupted" and not restarted.once()
+    channel.submit(inst.requests, body)
+    restarted.once()
+    assert inst.view()["message"] == channel.REASONS["request"]
+    with protocol.FileLock(inst.worker.lock):
+        channel.submit(inst.requests, inst.body("check"))
+        restarted.once()
+        assert inst.view()["message"] == channel.REASONS["busy"]
+    assert inst.runtime.switches == [inst.base]
+
+
+def test_no_switch_without_verified_live_commit(inst, monkeypatch):
+    inst.commit("src/app.py", "candidate")
+    inst.step("check", "available")
+    monkeypatch.setattr(inst.runtime, "switch", lambda rev: None)
+    assert inst.step("apply", "failed")["message"] == channel.REASONS["recovered"]
+    assert inst.view()["current"] == inst.base
+    pulse = inst.status / channel.HEARTBEAT
+    protocol.atomic_write_json(
+        pulse, {"at": "2000-01-01T00:00:00Z", "instance": inst.worker.instance}
+    )
+    assert not inst.view()["online"] and not inst.view()["can_check"]
+
+
+def test_compose_overlay_and_switch_scope(inst, monkeypatch):
+    config = dict(
+        inst.config,
+        project="test",
+        env_file="/etc/ling/test.env",
+        compose_files=["/srv/compose.yaml"],
+        port=6520,
+        initial_commit=inst.old,
+        initial_snapshot="/srv/initial",
+    )
+    runtime = git_runtime.ComposeRuntime(config, inst.source)
+    overlay = Path(runtime.plan(inst.base)[-1])
+    services = json.loads(overlay.read_text())["services"]
+    assert set(services) == {"api", "worker"}
+    assert services["api"]["environment"]["LING_GIT_UPDATE_ENABLED"] == "1"
+    assert services["worker"]["volumes"] == [f"{inst.source.path(inst.base)}:/app:ro"]
+    assert services["api"]["volumes"][-1].endswith(":/run/ling-update/status:ro")
+    calls = []
+    monkeypatch.setattr(git_runtime, "run", lambda *args, **kwargs: calls.append(args))
+    runtime.switch(inst.base)
+    assert all(call[-2:] == ("api", "worker") for call in calls)
+    assert "--no-deps" in calls[-1] and "--no-build" in calls[-1] and "never" in calls[-1]
+    assert runtime.plan(inst.old) == runtime.base
+
+
+def test_preflight_refuses_config_volume_port_or_runtime_drift(inst, monkeypatch):
+    config = dict(
+        inst.config,
+        project="test",
+        env_file="/etc/ling/test.env",
+        compose_files=["/srv/compose.yaml"],
+        port=6520,
+        initial_commit=inst.old,
+        initial_snapshot="/srv/initial",
+    )
+    runtime = git_runtime.ComposeRuntime(config, inst.source)
+    spec = {
+        "environment": {"LING_DATA_DIR": "/data", "LING_COMMIT": inst.base},
+        "entrypoint": ["python", "/source-boot.py"],
+        "command": ["api"],
+        "volumes": [
+            {"target": "/data", "source": "data"},
+            {"target": "/app", "source": str(inst.source.path(inst.base)), "read_only": True},
+        ],
+        "image": "fixed",
+        "ports": [{"published": "6520", "target": 6520}, {"published": "6799", "target": 6799}],
+    }
+    plan = {"volumes": {"data": {"name": "live-data"}}, "services": {"api": spec, "worker": spec}}
+    live = {
+        "Config": {
+            "Image": "fixed",
+            "Env": ["LING_DATA_DIR=/data", "LING_COMMIT=" + inst.old],
+            "Entrypoint": spec["entrypoint"],
+            "Cmd": spec["command"],
+        },
+        "Image": "fixed-image-id",
+        "Mounts": [{"Name": "live-data", "Destination": "/data"}],
+        "HostConfig": {
+            "PortBindings": {"6520/tcp": [{"HostPort": "6520"}], "6799/tcp": [{"HostPort": "6799"}]}
+        },
+    }
+
+    def command(*args):
+        return "fixed-image-id" if args[1] == "image" else json.dumps(plan)
+
+    monkeypatch.setattr(git_runtime, "run", command)
+    monkeypatch.setattr(runtime, "_container", lambda role: live)
+    runtime.preflight(inst.base)
+    for item, key, value in [
+        (spec, "ports", spec["ports"][:1]),
+        (spec, "entrypoint", ["other"]),
+        (spec, "image", "different"),
+        (live, "Image", "different"),
+        (spec, "environment", {}),
+        (live, "Mounts", []),
+        (spec["volumes"][1], "read_only", False),
+    ]:
+        with monkeypatch.context() as patch:
+            patch.setitem(item, key, value)
+            with pytest.raises(Refused):
+                runtime.preflight(inst.base)
+
+
+def test_runtime_requires_worker_and_web_to_match_live_commit(inst, monkeypatch):
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from threading import Thread
+
+    root = inst.source.path(inst.base)
+    files = {
+        "/": (root / "web/index.html").read_bytes(),
+        "/app.js": (root / "web/app.js").read_bytes(),
+        "/readyz": b"ok",
+    }
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(files[self.path])
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+        thread = Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            config = dict(
+                inst.config,
+                project="test",
+                env_file="/etc/ling/test.env",
+                compose_files=["/srv/compose.yaml"],
+                port=server.server_port,
+                initial_commit=inst.old,
+                initial_snapshot="/srv/initial",
+            )
+            runtime = git_runtime.ComposeRuntime(config, inst.source)
+
+            def container(role):
+                return {
+                    "State": {"Running": True, "Health": {"Status": "healthy"}},
+                    "Id": role,
+                    "Config": {"Labels": {"local.ling.source.commit": inst.base}},
+                    "Mounts": [
+                        {"Destination": "/app", "Source": str(root), "RW": False},
+                        {
+                            "Destination": "/run/ling-update/status",
+                            "Source": config["status"],
+                            "RW": False,
+                        },
+                        {
+                            "Destination": "/run/ling-update/requests",
+                            "Source": config["requests"],
+                            "RW": True,
+                        },
+                    ],
+                }
+
+            commits = {"worker": inst.base, "api": inst.base}
+            probes = []
+
+            def command(*args):
+                probes.append((args[2], args[-1]))
+                return json.dumps(
+                    [
+                        commits[args[2]],
+                        "/app/src/ling/__init__.py",
+                        "/app/src/ling/worker.py",
+                        inst.base,
+                        manifest(root),
+                    ]
+                )
+
+            monkeypatch.setattr(runtime, "_container", container)
+            monkeypatch.setattr(git_runtime, "run", command)
+            runtime.verify(inst.base)
+            assert ("api", git_runtime.CHANNEL_PROBE) in probes
+            for role in ("worker", "api"):
+                commits[role] = inst.old
+                with pytest.raises(Refused):
+                    runtime.verify(inst.base)
+                commits[role] = inst.base
+            files["/app.js"] = b"old asset"
+            with pytest.raises(Refused):
+                runtime.verify(inst.base)
+        finally:
+            server.shutdown()
+            thread.join()
+
+
+def test_request_expiry_and_archive_reject_links(inst):
+    req = inst.requests / channel.REQUEST
+    protocol.atomic_write_json(req, {**inst.body("check"), "created_at": "2000-01-01T00:00:00Z"})
+    inst.worker.once()
+    assert inst.view()["message"] == channel.REASONS["request"]
+    (inst.repo / "src/link").symlink_to("app.py")
+    inst.git("add", "src/link")
+    inst.commit("src/app.py", "add link")
+    inst.step("check", "available")
+    assert inst.step("apply", "failed")["message"] == channel.REASONS["prepare"]
+    assert inst.runtime.switches == [inst.base]
