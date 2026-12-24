@@ -40,6 +40,7 @@ import {
   type VersionResult,
 } from '../about/source';
 import { AlertIcon, ArrowLeftIcon, CheckIcon, RefreshIcon } from './Icons';
+import { GitUpdatePage } from './about/GitUpdatePage';
 import { ImageUpdatePage } from './about/ImageUpdatePage';
 import { SourceJobCard } from './about/SourceJobCard';
 import { SourceResubmitPanel } from './about/SourceResubmitPanel';
@@ -1237,7 +1238,7 @@ export function AboutPage({ onBack, user }: AboutPageProps) {
       let imageView: ImageUpdateV2 | null = null;
       try {
         const view = await api.imageUpdate(controller.signal);
-        imageView = view.image_mode === false ? null : view;
+        imageView = view.image_mode === false && !view.git_mode ? null : view;
       } catch (error) {
         if (isAbortError(error) || !alive) return;
         if (!(error instanceof ApiError && error.status === 404)) {
@@ -1271,6 +1272,9 @@ export function AboutPage({ onBack, user }: AboutPageProps) {
     );
   }
   if (probe.status === 'probing') return <AboutProbe onBack={onBack} />;
+  if (probe.imageView?.git_mode && probe.imageView.image_mode === false) {
+    return <GitUpdatePage onBack={onBack} owner={user?.role === 'owner'} initial={probe.imageView.current} />;
+  }
   if (probe.imageView !== null) {
     return <ImageUpdatePage onBack={onBack} initialView={probe.imageView} user={user} />;
   }

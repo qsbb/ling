@@ -72,6 +72,8 @@ import type {
   DashboardPayload,
   VersionInfo,
   ReleaseCheck,
+  GitUpdateRequest,
+  GitUpdateView,
   ImageUpdateV2,
   ImageUpdateCheckAck,
   ImageUpdateSubmission,
@@ -1771,6 +1773,17 @@ export const api = {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'X-Ling-Update': '1' },
       body: JSON.stringify(body),
+    });
+  },
+  gitUpdate(signal?: AbortSignal): Promise<GitUpdateView> {
+    return request<GitUpdateView>('/v1/version/git-update', { cache: 'no-store', signal });
+  },
+  requestGitUpdate(body: GitUpdateRequest, signal?: AbortSignal): Promise<{ queued: true }> {
+    return request<{ queued: true }>('/v1/version/git-update-requests', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Ling-Update': '1' },
+      body: JSON.stringify(body),
+      signal,
     });
   },
   /** 手动触发的只读检查；不下载、不应用更新。 */

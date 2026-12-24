@@ -53,7 +53,8 @@ export function ReleaseRecord({ id, children, owner }: {
 }
 
 /** Native modal retains the browser's focus boundary and restores focus on cancel. */
-export function InstallPlan({ children, current, target, submitting, onClose }: {
+export function InstallPlan({ children, current, target, submitting, onClose, title = '安装计划' }: {
+  title?: string;
   current: string | null; target: string | null;
   children: ReactNode; submitting: boolean; onClose: () => void;
 }) {
@@ -75,10 +76,10 @@ export function InstallPlan({ children, current, target, submitting, onClose }: 
           <path d="M12 3v12m-5-5 5 5 5-5M4 15v3a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-3" />
         </svg>
         <div>
-          <h2 id="plan-title">安装计划</h2>
+          <h2 id="plan-title">{title}</h2>
           <span>{current ?? '当前版本'} → <strong>{target ?? '目标版本'}</strong></span>
         </div>
-        <button type="button" onClick={onClose} disabled={submitting} aria-label="关闭安装计划">
+        <button type="button" onClick={onClose} disabled={submitting} aria-label={'关闭' + title}>
           <CloseIcon />
         </button>
       </header>

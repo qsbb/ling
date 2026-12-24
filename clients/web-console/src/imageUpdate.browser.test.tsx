@@ -3,7 +3,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { chromium, type Browser, type Page } from 'playwright';
 import { createServer, type ViteDevServer } from 'vite';
 import react from '@vitejs/plugin-react';
-import type { ImageUpdateV2 } from './types';
+import type { GitUpdateRequest, GitUpdateView, ImageUpdateV2 } from './types';
 
 const ROOT = fileURLToPath(new URL('..', import.meta.url));
 let browser: Browser | null = null;
@@ -40,6 +40,7 @@ async function openUpdatePage(
   state: string,
   stage: string,
   options: {
+    member?: boolean;
     queued?: boolean;
     noTask?: boolean;
     downloadSource?: string;
@@ -51,11 +52,12 @@ async function openUpdatePage(
   await page.route('**/*', async (route) => {
     const path = new URL(route.request().url()).pathname;
     let body: unknown;
+    if (path.startsWith('/v1/version/git-update')) return route.fallback();
     if (path === '/v1/auth/me') {
       body = {
         schema_version: 'v1',
         user: {
-          id: 'user-demo', username: 'demo', role: 'owner', subject_id: 'subject-demo',
+          id: 'user-demo', username: 'demo', role: options.member ? 'member' : 'owner', subject_id: 'subject-demo',
           display_name: '用户', must_change_password: false,
         },
         config_revision: 1,
@@ -96,7 +98,7 @@ async function openUpdatePage(
     return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(body) });
   });
   await page.goto(`${baseUrl}/settings/about`, { waitUntil: 'domcontentloaded' });
-  await page.getByTestId('image-update-panel').waitFor();
+  if (!options.updateView?.().git_mode) await page.getByTestId('image-update-panel').waitFor();
 }
 
 it('没有历史备份时，确认一次即可更新；执行进度在刷新后仍可见', async () => {
@@ -570,4 +572,102 @@ describe('镜像下载方式', () => {
       }
     }, 30_000);
   }
+});
+
+describe('Git 源码更新', () => {
+  const current = 'a'.repeat(40);
+  const target = 'b'.repeat(40);
+  const probe = () => ({
+    git_mode: true, image_mode: false,
+    current: { version: '0.5.2', commit: current, digest: null },
+  });
+
+  for (const width of [375, 1280]) {
+    it('检查、确认、服务中断后重连并回退，宽度 ' + width, async () => {
+      if (!browser) throw new Error(launchError ?? '浏览器不可用');
+      const page = await browser.newPage({ viewport: { width, height: 850 } });
+      page.setDefaultTimeout(8500);
+      const requests: GitUpdateRequest[] = [];
+      const paths: string[] = [];
+      let disconnect = false;
+      let state: GitUpdateView = {
+        state: 'idle', current, deployed: current, previous: null, target: null,
+        version: '0.5.2', generation: 'first', checked_at: null, branch: 'main',
+        message: null, subjects: [], count: 0, web_changed: false, online: true, busy: false,
+        queued: false, matches: true, can_check: true, can_apply: false, can_rollback: false,
+      };
+      page.on('request', req => paths.push(new URL(req.url()).pathname));
+      try {
+        await page.route('**/v1/version/git-update*', async route => {
+          if (route.request().method() === 'POST') {
+            const body: GitUpdateRequest = route.request().postDataJSON();
+            requests.push(body);
+            expect(route.request().headers()['x-ling-update']).toBe('1');
+            if (body.action === 'check') {
+              state = { ...state, state: 'available', target, count: 1, subjects: ['更新页面'],
+                can_apply: true, generation: 'second', web_changed: true };
+            } else if (body.action === 'apply') {
+              disconnect = true;
+              state = { ...state, state: 'succeeded', can_apply: false, generation: 'third',
+                deployed: target, matches: false, can_check: false };
+            } else {
+              state = { ...state, state: 'rolled_back', current, deployed: current, target: current,
+                previous: target, generation: 'fourth' };
+            }
+            return route.fulfill({ status: 202, json: { queued: true } });
+          }
+          if (disconnect) {
+            disconnect = false;
+            return route.abort();
+          }
+          return route.fulfill({ json: state });
+        });
+        await openUpdatePage(page, '', '', { updateView: probe });
+        const button = (name: string) => page.getByRole('button', { name, exact: true });
+        await button('检查更新').click();
+        await page.getByText('更新页面', { exact: true }).waitFor();
+        expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
+        await button('更新至 bbbbbbb').click();
+        await page.getByRole('dialog').getByText('取消').click();
+        expect(requests).toHaveLength(1);
+        await button('更新至 bbbbbbb').click();
+        await button('确认更新并重启').click();
+        await page.getByText(/正在重新连接/).waitFor();
+        await page.getByText('运行版本尚未核实').waitFor();
+        expect(await page.getByText('更新完成').count()).toBe(0);
+        expect(requests).toHaveLength(2);
+        state = { ...state, matches: true, current: target, previous: current,
+          can_rollback: true, can_check: true };
+        await page.getByText('更新完成').waitFor();
+        await button('刷新页面').waitFor();
+        await button('回退至 aaaaaaa').click();
+        await button('确认回退并重启').click();
+        await page.getByText('已回退到上一版').waitFor();
+        expect(requests).toEqual([
+          { action: 'check', current, target: null, generation: 'first' },
+          { action: 'apply', current, target, generation: 'second' },
+          { action: 'rollback', current: target, target: current, generation: 'third' },
+        ]);
+        expect(paths).not.toContain('/v1/version/check-release');
+        expect(paths).not.toContain('/v1/version/image-update-requests');
+      } finally {
+        await page.close();
+      }
+    }, 35000);
+  }
+
+  it('成员只看当前版本，不请求分支或提交信息', async () => {
+    if (!browser) throw new Error(launchError ?? '浏览器不可用');
+    const page = await browser.newPage();
+    try {
+      const paths: string[] = [];
+      page.on('request', req => paths.push(new URL(req.url()).pathname));
+      await openUpdatePage(page, '', '', { updateView: probe, member: true });
+      await page.getByText('源码部署').waitFor({ timeout: 5000 });
+      expect(await page.getByText('检查更新').count()).toBe(0);
+      expect(paths).not.toContain('/v1/version/git-update');
+    } finally {
+      await page.close();
+    }
+  }, 12000);
 });

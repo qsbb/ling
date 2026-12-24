@@ -2875,6 +2875,7 @@ export interface ImageUpdateDetailsV2 {
 
 /** `GET /v1/version/image-update` 的响应体（四态卡片）。 */
 export interface ImageUpdateV2 {
+  git_mode?: boolean;
   schema_version: 'v1';
   state: ImageUpdateStateV2;
   /** 服务端算好的一句话结论，前端**直接显示**，不自己拼。 */
@@ -2895,6 +2896,41 @@ export interface ImageUpdateV2 {
    * 模式处理；只有显式 `false` 才走源码模式。
    */
   image_mode?: boolean;
+}
+
+export type GitUpdateState =
+  | 'offline' | 'idle' | 'checking' | 'current' | 'available' | 'blocked'
+  | 'preparing' | 'building' | 'switching' | 'verifying' | 'reverting'
+  | 'succeeded' | 'rolled_back' | 'failed' | 'interrupted';
+
+export interface GitUpdateView {
+  state: GitUpdateState;
+  version: string;
+  generation: string | null;
+  current: string | null;
+  deployed: string | null;
+  target: string | null;
+  previous: string | null;
+  checked_at: string | null;
+  branch: string;
+  message: string | null;
+  subjects: string[];
+  count: number;
+  web_changed: boolean;
+  online: boolean;
+  busy: boolean;
+  queued: boolean;
+  matches: boolean;
+  can_check: boolean;
+  can_apply: boolean;
+  can_rollback: boolean;
+}
+
+export interface GitUpdateRequest {
+  action: 'check' | 'apply' | 'rollback';
+  current: string;
+  target: string | null;
+  generation: string;
 }
 
 /** `POST /v1/version/image-update-checks` 的固定请求体（多余字段会被拒绝）。 */
