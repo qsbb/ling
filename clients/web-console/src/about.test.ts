@@ -904,7 +904,7 @@ describe('explainUpdateError', () => {
 
   // 后端 422 的 detail 是 `invalid_request_body`（`version.py:68`、`:747`），不是
   // `invalid_request`：`UPDATE_DETAIL_TEXT` 两个键都保留（后者为旧键别名），否则
-  // 非法 body 在提交横幅会落到 `errors.ts` 的通用“请求参数不合法”。
+  // 非法 body 在提交横幅会回退到普通错误说明。
   it('422 / invalid_request_body：显示专门的确认失效文案，而不是通用请求参数文案', () => {
     const info = explainUpdateError(
       new ApiError(422, 'invalid_request', '更新请求格式无效', false, 'invalid_request_body'),
@@ -922,7 +922,7 @@ describe('explainUpdateError', () => {
     expect(info.reason).toBe('确认信息不完整或已失效');
   });
 
-  it('其余 422 detail 不受影响：仍走通用“请求参数不合法”', () => {
+  it('其余 422 保留服务端说明，缺少说明时才用通用提示', () => {
     const details = [
       'request_body_too_large',
       'content_type_required',
@@ -934,7 +934,11 @@ describe('explainUpdateError', () => {
       const info = explainUpdateError(
         new ApiError(422, 'invalid_request', '更新请求格式无效', false, detail),
       );
-      expect(info.reason).toBe('请求参数不合法');
+      expect(info.reason).toBe('更新请求格式无效');
+      const fallback = explainUpdateError(
+        new ApiError(422, 'invalid_request', '请求失败（HTTP 422）', false, detail),
+      );
+      expect(fallback.reason).toBe('请求参数不合法');
       expect(info.needsRecheck).toBe(false);
     }
   });
