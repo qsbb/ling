@@ -44,14 +44,19 @@ class ComposeRuntime:
         for path in config["compose_files"]:
             self.base.extend(["-f", path])
         self.original = config["initial_commit"]
+        self.managed = False
         self.initial = Path(config["initial_snapshot"])
         self.api_url = f"http://127.0.0.1:{int(config['port'])}"
 
+    def _initial_mount(self, rev: str) -> bool:
+        # A bootstrap may replace only the Compose overlay, keeping the same commit.
+        return not self.managed and rev == self.original
+
     def path(self, rev: str) -> Path:
-        return self.initial if rev == self.original else self.source.path(rev)
+        return self.initial if self._initial_mount(rev) else self.source.path(rev)
 
     def plan(self, rev: str) -> list[str]:
-        if rev == self.original:
+        if self._initial_mount(rev):
             return self.base
         snap = self.source.path(rev)
         overrides = {}
@@ -162,7 +167,7 @@ class ComposeRuntime:
 
     def verify(self, rev: str) -> None:
         snap = self.path(rev)
-        if rev != self.original:
+        if not self._initial_mount(rev):
             self.source.verify(rev)
         expected = [
             rev,
@@ -182,7 +187,7 @@ class ComposeRuntime:
                 raise Refused("runtime")
             if json.loads(run("docker", "exec", c["Id"], "python", "-c", PROBE)) != expected:
                 raise Refused("runtime")
-            if rev != self.original:
+            if not self._initial_mount(rev):
                 if c["Config"]["Labels"].get("local.ling.source.commit") != rev:
                     raise Refused("runtime")
                 if role == "api":

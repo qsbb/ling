@@ -770,3 +770,52 @@ def test_moved_tag_never_switches(inst, monkeypatch, when):
     assert view["state"] == "failed" and not view["can_restore"]
     assert inst.worker.view["reason"] == "tag_changed"
     assert inst.runtime.switches == [inst.base, latest]
+
+
+@pytest.mark.parametrize("healthy", [True, False])
+def test_enable_channel_on_same_commit_distinguishes_initial_mount(inst, monkeypatch, healthy):
+    # Same commit, different mounts. Never treat the original Compose plan as managed.
+    config = dict(
+        inst.config,
+        project="test",
+        env_file="/etc/ling/test.env",
+        compose_files=["/srv/compose.yaml"],
+        port=6520,
+        initial_commit=inst.base,
+        initial_snapshot="/srv/initial",
+    )
+    runtime = git_runtime.ComposeRuntime(config, inst.source)
+    worker = Executor(config, inst.source, runtime)
+    worker.record.unlink()
+    initial = Path(config["initial_snapshot"])
+    managed = inst.source.path(inst.base)
+    switches = []
+    checked = []
+    monkeypatch.setattr(runtime, "verify", lambda rev: checked.append(runtime.path(rev)))
+    monkeypatch.setattr(runtime, "preflight", lambda rev: checked.append(runtime.path(rev)))
+
+    def switch(rev):
+        switches.append((runtime.path(rev), runtime.plan(rev) == runtime.base))
+
+    def ready(rev):
+        if runtime.path(rev) == managed and not healthy:
+            raise Refused("runtime")
+
+    monkeypatch.setattr(runtime, "switch", switch)
+    monkeypatch.setattr(runtime, "wait_ready", ready)
+    if not healthy:
+        with pytest.raises(Refused, match="recovered"):
+            worker.bootstrap(inst.base)
+        assert switches == [(managed, False), (initial, True)]
+        assert runtime.path(inst.base) == initial and not worker.record.exists()
+        return
+    worker.bootstrap(inst.base)
+    assert checked[0] == initial and checked[-1] == managed
+    assert switches == [(managed, False)]
+    assert not channel.history(worker.view)
+    restarted = git_runtime.ComposeRuntime(config, inst.source)
+    monkeypatch.setattr(restarted, "verify", lambda rev: checked.append(restarted.path(rev)))
+    worker = Executor(config, inst.source, restarted)
+    worker.start()
+    assert checked[-1] == managed and restarted.plan(inst.base) != restarted.base
+    assert worker.view["state"] == "idle"

@@ -81,6 +81,7 @@ class Executor:
         old = protocol.read_json_file(self.status / channel.STATE) or {}
         interrupted = old.get("state") in channel.ACTIVE or os.path.lexists(self.request)
         self._settings()
+        self.runtime.managed = True
         self.view = record
         try:
             self.runtime.verify(record["current"])
@@ -151,8 +152,10 @@ class Executor:
         # assets pass verification. No git operation changes live files.
         self.failure = "runtime"
         self.runtime.preflight(old)
-        self.runtime.preflight(target)
         self.runtime.verify(old)
+        if first:
+            self.runtime.managed = True
+        self.runtime.preflight(target)
         if self.view.get("action") == "restore":
             self._pin_release(old, target)
         elif self.view.get("action") != "rollback":
@@ -171,6 +174,8 @@ class Executor:
             except (OSError, protocol.ProtocolError):
                 LOG.error("status write failed during recovery")
             try:
+                if first:
+                    self.runtime.managed = False
                 self.runtime.switch(old)
                 self.runtime.wait_ready(old)
             except Exception as recovery:
@@ -185,8 +190,6 @@ class Executor:
             if self.record.exists() or not protocol.is_full_commit(target):
                 raise Refused("incompatible")
             old = self.runtime.original
-            if old == target:
-                raise Refused("incompatible")
             self.runtime.verify(old)
             self._pin(target)
             self.source.changes(old, target)
@@ -196,7 +199,10 @@ class Executor:
                 raise Refused("incompatible")
             self.source.prepare(target, None)
             self.view = {"current": old, "target": target, "action": "apply"}
-            self._replace(old, target, first=True)
+            try:
+                self._replace(old, target, first=True)
+            finally:
+                self.runtime.managed = self.record.exists()
 
     def _prepare(self, old: str, target: str, info: dict[str, Any]) -> None:
         self.emit("building" if info["web_changed"] else "preparing", **info)
