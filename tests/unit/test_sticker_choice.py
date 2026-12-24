@@ -5,11 +5,11 @@
 1. 宣告：只在**投递层真的接了**的渠道（OneBot）宣告；Web/qqbot 即使矩阵或库存
    允许也不宣告。只列有可发送图片的情绪；「从不」不宣告；冷却内不宣告，过了冷却恢复；
 2. 解析：所有标记一律剥掉；只认**最后一个**本轮宣告过的情绪；中文名可用；
-   只有标记没有正文 → 不发表情包；
+   只含已宣告情绪的标记时也保留选择；
 3. 选图：data URL 转成 OneBot 认的 ``base64://``；冷却内二次核对拒绝；
 4. 投递（`InboundBridge._deliver_sticker`，用假会话/假投递服务直接调）：
    发出的是**无正文、只带图片**的一条，送达后记冷却；没宣告的情绪不调用投递；
-5. 接线（AST，跳过注释）：编译期把宣告写进 ``compiled_meta["sticker_offer"]``；
+5. 接线（AST 和投递行为）：编译期把宣告写进 ``compiled_meta["sticker_offer"]``；
    收尾按 ``expression_env.sticker_emotions`` 解析并把 ``sticker`` 写进 expression；
    bridge 只在正文全部送达且无未知结果时补发表情包。
 """
@@ -21,6 +21,7 @@ import json
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -300,26 +301,51 @@ def test_turn_reads_only_a_list_snapshot_of_offered_emotions() -> None:
     assert _offered_sticker_emotions(SimpleNamespace()) == frozenset()
 
 
-def test_bridge_sends_sticker_only_after_all_text_parts_landed() -> None:
-    """必须失败于：拿截断后的 ``sendable`` 判断"正文发完了"。
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("budget", "expected"), [(1, ["甲乙丙"]), (2, ["甲乙丙", "丁戊己"])])
+async def test_bridge_sends_sticker_only_after_all_text_parts_landed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, budget: int, expected: list[str],
+) -> None:
+    """同一条群消息受渠道硬上限拆成两段。第一段成功不能证明整条正文送达。"""
+    from ling.capabilities.delivery import DeliveryService
+    from ling.contracts.v1 import OperationState
+    from ling.kernel import bridge as module
 
-    群聊按段数预算只发前几段时 ``sendable = parts[:budget]``，``sent == len(sendable)``
-    在后面的话被砍掉时照样成立，于是图片补在半截回复后面。要比的是全部正文段。
-    """
-    tree = ast.parse((ROOT / "kernel" / "bridge.py").read_text(encoding="utf-8"))
-    found = False
-    for node in ast.walk(tree):
-        if not isinstance(node, ast.If):
-            continue
-        calls = [c for stmt in node.body for c in _calls(stmt, "_deliver_sticker")]
-        if not calls:
-            continue
-        condition = ast.unparse(node.test)
-        assert "sent == len(parts)" in condition
-        assert "len(sendable)" not in condition
-        assert "not uncertain" in condition
-        found = True
-    assert found, "_deliver 没有在正文送达后补发表情包"
+    bridge = _bridge(tmp_path)
+    bridge._connector.capabilities = lambda: SimpleNamespace(max_text_length=3)
+    bridge._runtime_snapshot = bridge._trusted_instance_key = None
+    bridge._session.scalar = AsyncMock(return_value=None)
+    bridge._session.get = AsyncMock(return_value=None)
+    bridge._group_sender_allowed = AsyncMock(return_value=True)
+    bridge._deliver_sticker = AsyncMock()
+    gate = _Gate()
+    gate.pace = AsyncMock()
+    monkeypatch.setattr(module, "_gate_for", lambda _: gate)
+    monkeypatch.setattr(DeliveryService, "original_group_plan", AsyncMock(return_value=(False, None)))
+    send = AsyncMock(return_value=SimpleNamespace(
+        delivered=True, skipped=False, state=OperationState.succeeded, detail="",
+        operation_id="op_test", receipt=None,
+    ))
+    monkeypatch.setattr(DeliveryService, "deliver", send)
+    request = dict(
+        envelope=SimpleNamespace(window_ref="inst:group:100200300"), text="甲乙丙丁戊己",
+        turn_id="turn-1", subject_id="subject-1", expression={"sticker": "happy"},
+        group_max_parts=budget,
+    )
+    result = await bridge._deliver(**request)
+    assert [call.kwargs["message"].text for call in send.await_args_list] == expected
+    assert (result.parts_sent, result.parts_total) == (len(expected), 2)
+    if budget == 1:
+        bridge._deliver_sticker.assert_not_awaited()
+        return
+    bridge._deliver_sticker.assert_awaited_once()
+    assert bridge._deliver_sticker.await_args.kwargs["part_ordinal"] == 3
+
+    # Even with matching counts, an uncertain outcome must suppress the sticker.
+    bridge._deliver_sticker.reset_mock()
+    monkeypatch.setattr(module, "deliver_text", AsyncMock(return_value=module.ReplyDelivery(2, 2, uncertain=True)))
+    await bridge._deliver(**request)
+    bridge._deliver_sticker.assert_not_awaited()
 
 
 class _LockedGate:
