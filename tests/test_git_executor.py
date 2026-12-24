@@ -589,3 +589,52 @@ def test_host_revalidates_source_and_does_not_fallback(inst):
     inst.worker.settings_file.write_text("{}")
     with pytest.raises(Refused):
         Executor(inst.config, inst.source, inst.runtime).start()
+
+
+def test_select_verified_history_after_restart_without_git(inst):
+    second = inst.commit("src/app.py", "second")
+    inst.step("check", "available")
+    inst.step("apply", "succeeded")
+    third = inst.commit("src/app.py", "third")
+    inst.step("check", "available")
+    inst.step("apply", "succeeded")
+    cached = inst.commit("src/app.py", "cached only")
+    inst.step("check", "available")
+    inst.source.prepare(cached, third)
+    inst.worker = Executor(inst.config, inst.source, inst.runtime)
+    inst.worker.start()
+    inst.repo.rename(inst.repo.with_name("offline"))
+    view = inst.view()
+    assert [r["commit"] for r in view["history"]] == [second, inst.base]
+    assert view["history"][0]["subject"] == "second"
+    assert view["jobs"][0]["target"] == third
+    for target in [inst.old, third, cached]:
+        assert not channel.matches({**inst.body("rollback"), "target": target}, inst.worker.view)
+    channel.submit(inst.requests, {**inst.body("rollback"), "target": inst.base})
+    assert inst.worker.once()
+    view = inst.view()
+    assert inst.runtime.live == view["current"] == inst.base
+    assert view["previous"] == third
+    assert [r["commit"] for r in view["history"]] == [third, second]
+    job = view["jobs"][0]
+    assert job["current"] == third and job["target"] == inst.base
+    assert job["duration_ms"] > 0 and job["state"] == "rolled_back"
+    inst.step("rollback", "rolled_back")
+    assert inst.runtime.live == third
+    assert inst.view()["history"][0]["commit"] == inst.base
+
+
+def test_rollback_recovery_preserves_history(inst):
+    for name in ("second", "third"):
+        latest = inst.commit("src/app.py", name)
+        inst.step("check", "available")
+        inst.step("apply", "succeeded")
+    before = inst.view()
+    inst.runtime.unhealthy.add(inst.base)
+    channel.submit(inst.requests, {**inst.body("rollback"), "target": inst.base})
+    assert inst.worker.once()
+    failed = inst.view()
+    assert failed["state"] == "failed" and inst.runtime.live == latest
+    assert failed["history"] == before["history"]
+    assert failed["jobs"][0]["message"] == channel.REASONS["recovered"]
+    assert inst.runtime.switches[-2:] == [inst.base, latest]

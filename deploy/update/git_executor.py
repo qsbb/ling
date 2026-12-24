@@ -78,7 +78,19 @@ class Executor:
         self.heartbeat()
 
     def _record(self, current: str, previous: str | None) -> None:
+        history = channel.history(self.view)
+        if self.view.get("action") == "rollback":
+            entry = next(row for row in history if row["commit"] == current)
+        else:
+            subjects = self.view.get("subjects") or [""]
+            entry = {"commit": current, "subject": subjects[0][:80], "source_url": self.url}
+        older = []
+        if previous:
+            older = [self.view.get("active_entry", {"commit": previous})]
+            older.extend(row for row in history if row["commit"] not in (current, previous))
         data = {
+            "active_entry": {**entry, "activated_at": protocol.iso_now()},
+            "history": older[: channel.HISTORY_LIMIT],
             "current": current,
             "previous": previous,
             "manifest": manifest(self.runtime.path(current)),
@@ -200,11 +212,44 @@ class Executor:
                 self.source.verify(target)
             self._replace(old, target)
 
+    def _log_result(self, before: dict[str, Any], started: float) -> None:
+        action = self.view.get("action")
+        if action not in ("check", "apply", "rollback"):
+            return
+        if (
+            action == "check"
+            and self.view["state"] not in ("failed", "interrupted")
+            and not self.view.get("prepared")
+        ):
+            return
+        target = self.view.get("target")
+        url = self.url
+        if action == "rollback":
+            url = next(
+                (row["source_url"] for row in channel.history(before) if row["commit"] == target),
+                None,
+            )
+        entry = {
+            "current": before["current"],
+            "target": target,
+            "action": action,
+            "state": self.view["state"],
+            "at": protocol.iso_now(),
+            "source_url": url,
+            "reason": self.view.get("reason"),
+            "duration_ms": round((time.monotonic() - started) * 1000),
+        }
+        items = [entry, *channel.jobs(self.status)][: channel.JOB_LIMIT]
+        protocol.atomic_write_json(self.status / channel.JOBS, {"items": items})
+
     def once(self) -> bool:
         if not os.path.lexists(self.request):
             return False
+        started = time.monotonic()
+        before = self.view.copy()
+        body = protocol.read_json_file(self.request) or {}
         try:
-            self.process(protocol.read_json_file(self.request) or {})
+            self.process(body)
         except Exception as exc:
             reason = self.failure
             if isinstance(exc, Refused):
@@ -213,6 +258,14 @@ class Executor:
                 reason = "busy"
             LOG.warning("request stopped: %s (%s)", reason, type(exc).__name__)
             self.emit("interrupted" if reason == "recovery" else "failed", reason=reason)
+        if body.get("action") == self.view.get("action") and self.view.get("reason") not in (
+            "busy",
+            "request",
+        ):
+            try:
+                self._log_result(before, started)
+            except (OSError, protocol.ProtocolError):
+                LOG.warning("could not write Git update activity")
         if not protocol.remove_file(self.request):
             raise Refused("request")
         return True

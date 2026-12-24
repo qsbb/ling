@@ -245,3 +245,26 @@ async def test_change_source_uses_separate_owner_operation(git_env: TestEnv, tmp
     assert saved.pop("created_at") and saved == body
     assert not (await client.get(GET)).json()["can_configure"]
     assert (await client.post(endpoint, json=body, headers=HEADERS)).status_code == 409
+
+
+async def test_rollback_only_allows_registered_history(git_env: TestEnv, tmp_path: Path):
+    client = git_env.client
+    status = tmp_path / "status" / channel.STATE
+    state = json.loads(status.read_text())
+    older = "d" * 40
+    state["history"] = [
+        {"commit": PREVIOUS},
+        {"commit": older, "source_url": "https://demo:secret@git.example.org/ling"},
+        {"commit": CURRENT},
+        {"commit": older},
+        {"commit": "invalid"},
+    ]
+    protocol.atomic_write_json(status, state)
+    view = (await client.get(GET)).json()
+    assert [row["commit"] for row in view["history"]] == [PREVIOUS, older]
+    assert view["history"][1]["source_url"] is None
+    body = dict(action="rollback", generation=view["generation"], current=CURRENT, target=TARGET)
+    assert (await client.post(POST, json=body, headers=HEADERS)).status_code == 409
+    body["target"] = older
+    assert (await client.post(POST, json=body, headers=HEADERS)).status_code == 202
+    assert json.loads((tmp_path / "requests" / channel.REQUEST).read_text())["target"] == older

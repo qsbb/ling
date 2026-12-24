@@ -12,6 +12,10 @@ from typing import Any
 from . import git_repository, protocol
 
 STATE = "git-update.json"
+JOBS = "git-jobs.json"
+# Bound both status files below the protocol's 16 KiB limit.
+HISTORY_LIMIT = 8
+JOB_LIMIT = 10
 HEARTBEAT = "git-heartbeat.json"
 REQUEST = "git-request.json"
 REQUEST_FIELDS = {"action", "current", "target", "generation"}
@@ -70,6 +74,69 @@ def valid_settings(body: dict[str, Any]) -> bool:
     return bool(url and url != git_repository.DEFAULT and body["trusted"] is True)
 
 
+def _when(value: Any) -> str | None:
+    return value if isinstance(value, str) and protocol.parse_iso_timestamp(value) else None
+
+
+def history(state: dict[str, Any]) -> list[dict[str, Any]]:
+    """Only include previously active deployments. Never enumerate the cache."""
+    result: list[dict[str, Any]] = []
+    entries = state.get("history")
+    if entries is None:
+        entries = [{"commit": state.get("previous")}]
+    if not isinstance(entries, list):
+        return []
+    seen = {state.get("current")} if _sha(state.get("current")) else set()
+    for row in entries[:HISTORY_LIMIT]:
+        if not isinstance(row, dict) or not (rev := _sha(row.get("commit"))) or rev in seen:
+            continue
+        seen.add(rev)
+        result.append(
+            {
+                "commit": rev,
+                "subject": _text(row.get("subject"), 80),
+                "activated_at": _when(row.get("activated_at")),
+                "source_url": git_repository.normalize(row.get("source_url")),
+            }
+        )
+    return result
+
+
+def jobs(status: Path) -> list[dict[str, Any]]:
+    items = (protocol.read_json_file(status / JOBS) or {}).get("items")
+    if not isinstance(items, list):
+        return []
+    result = []
+    for job in items[:JOB_LIMIT]:
+        if not isinstance(job, dict):
+            continue
+        duration = job.get("duration_ms")
+        if (
+            job.get("action") not in ("check", "apply", "rollback")
+            or job.get("state")
+            not in ("failed", "interrupted", "succeeded", "rolled_back", "available")
+            or not _sha(job.get("current"))
+            or not _when(job.get("at"))
+            or type(duration) is not int
+            or duration < 0
+        ):
+            continue
+        reason = job.get("reason")
+        result.append(
+            {
+                "current": job["current"],
+                "target": _sha(job.get("target")),
+                "action": job["action"],
+                "state": job["state"],
+                "at": job["at"],
+                "duration_ms": duration,
+                "reason": reason if isinstance(reason, str) and reason in REASONS else None,
+                "source_url": git_repository.normalize(job.get("source_url")),
+            }
+        )
+    return result
+
+
 def status_view(
     status: Path, requests: Path, running: str | None, manifest: str | None
 ) -> dict[str, Any]:
@@ -102,7 +169,8 @@ def status_view(
     subjects = state.get("subjects")
     summary = [_text(s, 100) for s in subjects[:8]] if isinstance(subjects, list) else []
     target = _sha(state.get("target"))
-    previous = _sha(state.get("previous"))
+    local = history(state)
+    previous = local[0]["commit"] if local else None
     return {
         "online": online,
         "state": active,
@@ -114,6 +182,8 @@ def status_view(
         "deployed": deployed,
         "target": target,
         "previous": previous,
+        "history": local,
+        "jobs": [{**job, "message": REASONS.get(job["reason"])} for job in jobs(status)],
         "branch": _text(state.get("branch"), 100),
         "checked_at": state.get("checked_at")
         if protocol.parse_iso_timestamp(state.get("checked_at"))
@@ -161,7 +231,9 @@ def matches(body: dict[str, Any], state: dict[str, Any]) -> bool:
         return False
     if body["action"] == "apply":
         return state.get("state") == "available" and body["target"] == state.get("target")
-    return body["action"] == "rollback" and body["target"] == state.get("previous")
+    return body["action"] == "rollback" and any(
+        row["commit"] == body["target"] for row in history(state)
+    )
 
 
 def submit(directory: Path, body: dict[str, Any]) -> None:
