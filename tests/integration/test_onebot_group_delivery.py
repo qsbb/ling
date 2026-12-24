@@ -236,3 +236,55 @@ async def test_uncertain_group_receipt_rechecks_source_without_resending(group_p
         with pytest.raises(Rejected):
             await _query(logged_in.settings, route, operation.id)
         assert len([frame for frame in frames if frame["action"] == "send_group_msg"]) == 1
+
+
+@pytest.mark.parametrize("fail_backup", [False, True])
+async def test_reconnect_with_action_model_outage(group_peer, logged_in, endpoint, monkeypatch, fail_backup):
+    """完整复现新连接、旧积压、空账号窗口和上游 500 同时发生。"""
+    from functools import partial
+    from types import SimpleNamespace
+
+    import httpx
+
+    from ling.models import openai_compatible
+    from tests.integration.test_speech_routes import read, save
+
+    client = logged_in.client
+    await save(client, await read(client), model_routing={
+        "default_model": {
+            "provider_id": "fixture", "model_id": "main",
+            "fallback_provider_id": "fixture", "fallback_model_id": "backup",
+        },
+        "scenes": {"message": {"provider_id": "fixture", "model_id": "fixture-chat"}},
+    }, profiles=[{"profile": "life.action", "mode": "default"}])
+    calls = []
+
+    def response(request):
+        body = json.loads(request.content)
+        if "手机上有一些 QQ 群通知" in body["messages"][0]["content"]:
+            calls.append(body["model"])
+            if fail_backup or body["model"] == "main":
+                return httpx.Response(500, text="fixture unavailable")
+        return endpoint.handle(request)
+
+    mock = partial(httpx.AsyncClient, transport=httpx.MockTransport(response))
+    monkeypatch.setattr(openai_compatible, "httpx", SimpleNamespace(**(vars(httpx) | {"AsyncClient": mock})))
+    async with group_peer() as (receive, _):
+        previous = [await receive(3000 + n) for n in range(20)]
+    async with group_peer() as (receive, frames):
+        new = await receive(3100)
+        await worker.handle_attention_tick({})
+        assert calls == ["main", "backup"]
+        async with session_scope() as db:
+            message = await db.get(Message, new)
+            assert (await db.get(Window, message.window_id)).platform_account_ref is None
+            states = list(await db.scalars(select(Message.handled_as).where(Message.id.in_(previous))))
+            assert states == ["missed"] * len(previous)
+            sent = [f for f in frames if f["action"] == "send_group_msg"]
+            receipts = list(await db.scalars(select(DeliveryReceiptRow.state)))
+            if fail_backup:
+                assert not sent and not receipts
+                assert message.attention_state == "unseen" and message.seen_at is None
+            else:
+                assert message.handled_as == "replied" and receipts == ["delivered"]
+                assert len(sent) == 1 and str(sent[0]["params"]["group_id"]) == str(GROUP)
