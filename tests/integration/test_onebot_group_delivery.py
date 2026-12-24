@@ -205,3 +205,34 @@ async def test_reconnect_does_not_consume_unproven_or_reserved_messages(group_pe
         await retire_previous_connection(db, window, logged_in.settings)
         await db.refresh(message)
         assert message.attention_state == "unseen" and message.seen_at is None and message.handled_as is None
+
+
+async def test_uncertain_group_receipt_rechecks_source_without_resending(group_peer, logged_in):
+    from ling.capabilities.onebot_ipc_wire import Rejected
+    from ling.kernel.onebot_ipc_actions import _query
+
+    async with group_peer() as (receive, frames):
+        mid = await receive(2701)
+        await worker.handle_attention_tick({})
+        async with session_scope() as db:
+            receipt = (await db.scalars(select(DeliveryReceiptRow))).one()
+            assert receipt.state == "delivered"
+            operation = await db.get(Operation, receipt.operation_id)
+            assert operation.payload["attention_source_id"] == mid
+            # 仅在隔离库模拟投递结果待确认。查询必须使用原群和原平台消息编号。
+            operation.state = receipt.state = "uncertain"
+            route = {
+                "actor": logged_in.settings.actor_id, "instance": INSTANCE,
+                "namespace": operation.payload["instance"], "account": ACCOUNT,
+            }
+        check = await _query(logged_in.settings, route, operation.id)
+        assert check.is_group and check.window_ref == operation.payload["window_ref"]
+        assert check.platform_message_id == "42"
+        async with session_scope() as db:
+            proof = await db.scalar(select(IdempotencyKey).where(
+                IdempotencyKey.key == mid, IdempotencyKey.scope == ONEBOT_VIEW_SOURCE_SCOPE,
+            ))
+            await db.delete(proof)
+        with pytest.raises(Rejected):
+            await _query(logged_in.settings, route, operation.id)
+        assert len([frame for frame in frames if frame["action"] == "send_group_msg"]) == 1
