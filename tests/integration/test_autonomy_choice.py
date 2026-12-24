@@ -578,3 +578,19 @@ async def test_context_line_does_not_forbid_affect_from_affecting_judgement(
     assert "不影响判断" not in text, (
         "写死的「情绪不影响判断」又出现了——那是在替人设做决定"
     )
+
+
+@pytest.mark.parametrize(("field", "status"), [
+    ("", "absent"),
+    (',"followup":{"after_minutes":0,"goal":"下次说的私事"}', "invalid"),
+    (',"followup":{"after_minutes":5,"goal":"下次说的私事"}', "parsed"),
+])
+async def test_followup_choice_reports_only_status(logged_in, field, status, caplog):
+    router = _Router(reply='{"respond":false' + field + '}')
+    result = await AutonomyTurnService(router=router, config_reader=_Config()).choose(
+        _private(), text="下次说的私事",
+    )
+    assert not result.respond and (result.followup is not None) == (status == "parsed")
+    assert [r.getMessage() for r in caplog.records if "私聊跟进判断" in r.getMessage()] == [
+        f"私聊跟进判断 route=choice status={status}"
+    ]

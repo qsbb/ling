@@ -297,3 +297,18 @@ async def test_record_followup_ignores_empty(logged_in: TestEnv) -> None:  # noq
             )
             is None
         )
+
+
+async def test_followup_logging_distinguishes_duplicate_without_source_content(logged_in, caplog):
+    from ling.kernel.autonomy import Followup
+
+    async with session_scope() as session:
+        for expected in (True, False):
+            intent = await record_followup(
+                session, actor_id=ACTOR, followup=Followup(after_minutes=5, goal="只在这个对话里说"),
+                subject_id=logged_in.subject_id, window_id="win_sample", source_ref="msg:sample",
+            )
+            assert (intent is not None) == expected
+    assert [r.getMessage() for r in caplog.records if "对话跟进登记" in r.getMessage()] == [
+        "对话跟进登记 status=flushed", "对话跟进登记 status=duplicate",
+    ]

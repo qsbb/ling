@@ -42,13 +42,15 @@ def _prompt(body):
 
 @pytest.mark.parametrize("reply", ["那我听着。", SILENT])
 @pytest.mark.parametrize("tools", [False, True])
-async def test_same_private_request_makes_choice_and_speaks(logged_in, monkeypatch, endpoint, tools, reply):
+async def test_same_private_request_makes_choice_and_speaks(logged_in, monkeypatch, endpoint, tools, reply, caplog):
     await _configure(logged_in, monkeypatch, tools=tools)
     text = "我想聊聊答辩的事。"
     raw = _revisit("答辩", reply)
     endpoint.script = [({"content": raw}, "stop")]
     events = await _web_turn(logged_in, text=text)
     assert len(endpoint.requests) == 1
+    assert "私聊跟进判断 route=dialogue status=parsed" in caplog.text
+    assert "对话跟进登记 status=flushed" in caplog.text
     prompt = _prompt(endpoint.requests[0])
     assert PRIVATE_CHOICE_PROMPT in prompt and text in prompt and CHOICE_PROMPT not in prompt
     assert ("tools" in endpoint.requests[0]) is tools

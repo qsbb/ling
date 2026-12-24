@@ -4437,7 +4437,12 @@ class TurnCoordinator:
                     "reason": "主对话选择沉默" if silent else "主对话选择回应",
                 },
             )
-            if derive_input_facts and not worldbook_private and (intent := private_choice.followup(user_text)):
+            intent = private_choice.followup(user_text) if derive_input_facts and not worldbook_private else None
+            logger.info(
+                "私聊跟进判断 route=dialogue status=%s",
+                "restricted" if not derive_input_facts or worldbook_private else ("parsed" if intent else "not_selected"),
+            )
+            if intent:
                 from ling.domains.intent.service import record_followup
 
                 # A failed optional intent (including a concurrent duplicate) must not
@@ -4453,6 +4458,8 @@ class TurnCoordinator:
                                 conversation.session, actor_id=self._actor_id, followup=intent, subject_id=subject_id,
                                 window_id=window_id, source_ref=f"msg:{message_id}",
                             )
+                        else:
+                            logger.info("对话跟进登记 status=source_unavailable")
                 except Exception as exc:
                     logger.warning("本轮跟进意图未保存 type=%s", type(exc).__name__)
         if derive_input_facts and self._poll_target_message_id is not None:

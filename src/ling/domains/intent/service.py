@@ -12,6 +12,7 @@
 
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 
@@ -20,6 +21,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from ling.infra.models import IntentRow, utcnow
 from ling.infra.security import new_id
+
+logger = logging.getLogger(__name__)
 
 KINDS = ("reply", "note", "act", "reach_out")
 SOURCE_KINDS = ("message", "activity", "event", "self")
@@ -193,7 +196,7 @@ async def record_followup(
     if after <= 0 or not goal.strip():
         return None
     now = utcnow()
-    return await IntentService(session, actor_id=actor_id).propose(
+    result = await IntentService(session, actor_id=actor_id).propose(
         goal=goal,
         source_kind="message",
         source_ref=source_ref,
@@ -204,6 +207,9 @@ async def record_followup(
         not_before=now + timedelta(minutes=after),
         expires_at=now + timedelta(minutes=max(after * 4, 120)),
     )
+    # 当前事务只做过 flush，外层提交和后续实际投递各有自己的结果。
+    logger.info("对话跟进登记 status=%s", "flushed" if result is not None else "duplicate")
+    return result
 
 
 def _view(row: IntentRow) -> IntentView:

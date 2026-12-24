@@ -599,7 +599,11 @@ def _parse(raw: str) -> tuple[bool, str, str, Followup | None] | None:
         data = parse_model_json(unwrap_json_fence(raw))
     except (ValueError, RecursionError):
         return None
-    return _verdict(data)
+    verdict = _verdict(data)
+    if verdict is not None and isinstance(data, dict):
+        status = "parsed" if verdict[3] else ("invalid" if data.get("followup") is not None else "absent")
+        logger.info("私聊跟进判断 route=choice status=%s", status)
+    return verdict
 
 
 def _verdict(data: object) -> tuple[bool, str, str, Followup | None] | None:

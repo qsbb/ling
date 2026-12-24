@@ -5182,16 +5182,15 @@ async def handle_proactive_collect(payload: dict) -> None:
     now = utcnow()
     async with session_scope() as session:
         service = ProactivityService(session, actor_id=actor_id)
-        result = await service.collect_candidates(
-            now=now, additional=await activity_candidates(session, actor_id=actor_id, now=now),
-        )
-        await service.expire_stale(now)
-    if result["created"] or result["skipped_duplicate"]:
-        logger.info(
-            "主动候选：新增 %d 条、去重跳过 %d 条",
-            result["created"],
-            result["skipped_duplicate"],
-        )
+        activities = await activity_candidates(session, actor_id=actor_id, now=now)
+        result = await service.collect_candidates(now=now, additional=activities)
+        expired = await service.expire_stale(now)
+    # 这里只覆盖轮询来源，日程和对话意图有独立的登记入口。
+    logger.info(
+        "主动候选轮询 causal=%d activity=%d created=%d duplicate=%d not_due=%d expired=%d",
+        result["collected"] - len(activities), len(activities), result["created"],
+        result["skipped_duplicate"], result["skipped_not_due"], expired,
+    )
 
 
 

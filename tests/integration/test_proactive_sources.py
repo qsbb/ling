@@ -341,3 +341,22 @@ async def test_expired_intent_does_not_become_opportunity(logged_in: TestEnv) ->
     async with session_scope() as session:
         result = await ProactivityService(session, actor_id="actor_ling").collect_candidates()
     assert result["created"] == 0, f"过期念头被补发了：{result}"
+
+
+async def test_periodic_collection_reports_empty_then_due_then_duplicate(logged_in, monkeypatch, caplog):
+    from ling import worker
+
+    monkeypatch.setattr(worker, "get_settings", lambda: logged_in.settings)
+    await worker.handle_proactive_collect({})
+    async with session_scope() as session:
+        await GoalsService(session, actor_id=ACTOR).create_commitment(
+            subject_id=logged_in.subject_id, text="到了时间单独联系",
+            due_at=datetime.now(UTC) - timedelta(minutes=2), timezone="Asia/Shanghai",
+        )
+    await worker.handle_proactive_collect({})
+    await worker.handle_proactive_collect({})
+    assert [r.getMessage() for r in caplog.records if "主动候选轮询" in r.getMessage()] == [
+        "主动候选轮询 causal=0 activity=0 created=0 duplicate=0 not_due=0 expired=0",
+        "主动候选轮询 causal=1 activity=0 created=1 duplicate=0 not_due=0 expired=0",
+        "主动候选轮询 causal=1 activity=0 created=0 duplicate=1 not_due=0 expired=0",
+    ]
