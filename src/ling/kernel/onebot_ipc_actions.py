@@ -46,6 +46,44 @@ def _expires(at: datetime) -> None:
         dispatch_guard.set((guard[0], min(guard[1], monotonic() + (at - utcnow()).total_seconds())))
 
 
+async def _verify_group_receiver(
+    db: AsyncSession, window: Window, account: str, group_id: str, source_id: str,
+) -> None:
+    """Prove the receiving account for this one admitted event, never bind the whole window."""
+    from ling.infra.models import OneBotRecoveryInput, OneBotRecoveryReceiver, OneBotRecoveryRoute
+    from ling.infra.onebot_identity import account_digest
+    from ling.infra.platform_messages import ONEBOT_VIEW_SOURCE_SCOPE, PLATFORM_MESSAGE_ID_SCOPE
+
+    receiver = await db.get(OneBotRecoveryReceiver, (window.actor_id, window.origin_instance_id))
+    if receiver is None or receiver.account_digest != account_digest(account):
+        raise Rejected
+    event = await db.scalar(
+        select(OneBotRecoveryInput.platform_id)
+        .join(OneBotRecoveryRoute)
+        .join(Message, Message.id == OneBotRecoveryInput.message_id)
+        .where(
+            OneBotRecoveryRoute.actor_id == window.actor_id,
+            OneBotRecoveryRoute.instance_id == window.origin_instance_id,
+            OneBotRecoveryRoute.epoch == receiver.epoch,
+            OneBotRecoveryRoute.group_id == group_id,
+            OneBotRecoveryInput.status == "ordinary_claimed",
+            Message.id == source_id,
+            Message.window_id == window.id,
+            Message.role == "user",
+        )
+    )
+    if not event:
+        raise Rejected
+    evidence = dict((await db.execute(
+        select(IdempotencyKey.scope, IdempotencyKey.result_ref).where(
+            IdempotencyKey.key == source_id,
+            IdempotencyKey.scope.in_((ONEBOT_VIEW_SOURCE_SCOPE, PLATFORM_MESSAGE_ID_SCOPE)),
+        )
+    )).tuples().all())
+    require(evidence.get(PLATFORM_MESSAGE_ID_SCOPE) == event)
+    require((evidence.get(ONEBOT_VIEW_SOURCE_SCOPE) or "").startswith(f"{account}:{event}:"))
+
+
 async def _window(
     db: AsyncSession,
     settings: Settings,
@@ -53,6 +91,7 @@ async def _window(
     ref: str,
     group: bool | None,
     subject: str | None,
+    *, group_source: str | None = None,
 ) -> Window:
     from ling.kernel.access import check_access
     from ling.settings.connector_overrides import current_access_snapshot
@@ -63,6 +102,11 @@ async def _window(
     namespace, kind, account = parts
     require(namespace == route["namespace"] and account.isascii() and account.isdecimal())
     require(group is None or group is (kind == "group"))
+    # Only a group send or receipt anchored to a specific incoming event
+    # may use the reverse-WS pilot's deliberately unbound window.
+    receiver = Window.platform_account_ref == route["account"]
+    if kind == "group" and group is True and group_source:
+        receiver = receiver | Window.platform_account_ref.is_(None)
     windows = list(
         await db.scalars(
             select(Window)
@@ -75,7 +119,7 @@ async def _window(
                 Window.origin_scope == "onebot",
                 Window.origin_instance_id == route["instance"],
                 Window.connector_window_ref == ref,
-                Window.platform_account_ref == route["account"],
+                receiver,
                 Window.visibility == ("group_scope" if kind == "group" else "subject_private"),
             )
             .limit(2)
@@ -83,6 +127,10 @@ async def _window(
     )
     require(len(windows) == 1)
     window = windows[0]
+    if window.platform_account_ref is None:
+        if not group_source:
+            raise Rejected
+        await _verify_group_receiver(db, window, route["account"], account, group_source)
     if kind == "private":
         require(subject and await IdentityService(db).owns_private_window(window, subject))
         access = await current_access_snapshot(db, settings=settings)
@@ -343,7 +391,10 @@ async def _validate_send(
     from ling.domains.goals.service import commitment_source_available, commitment_source_ref
 
     require(origin.actor == settings.actor_id and origin.key and 0 <= origin.part <= 100)
-    window = await _window(db, settings, route, msg.window_ref, msg.is_group, origin.subject)
+    window = await _window(
+        db, settings, route, msg.window_ref, msg.is_group, origin.subject,
+        group_source=origin.key if origin.kind in {"attention.tick", "focus", "interest"} else None,
+    )
     caps = connector.capabilities()
     require(caps.enabled and len(msg.text) <= caps.max_text_length and not msg.media_refs)
     require(caps.supports_group if msg.is_group else caps.supports_private)
@@ -499,7 +550,10 @@ async def _query(settings: Settings, route: dict, operation_id: str) -> ReceiptQ
             and p.get("onebot_account") == _account_digest(route["account"])
             and p.get("target_instance_id") == route["instance"]
         )
-        await _window(db, settings, route, p["window_ref"], p.get("is_group"), op.subject_id)
+        await _window(
+            db, settings, route, p["window_ref"], p.get("is_group"), op.subject_id,
+            group_source=p.get("attention_source_id") if p.get("source") == "attention.tick" else None,
+        )
         receipt = await db.scalar(
             select(DeliveryReceiptRow)
             .where(DeliveryReceiptRow.operation_id == op.id, DeliveryReceiptRow.channel == "onebot")

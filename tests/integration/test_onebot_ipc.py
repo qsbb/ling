@@ -33,7 +33,7 @@ SETTINGS = "/v1/settings/connectors/onebot"
 
 
 @contextlib.asynccontextmanager
-async def _live(env, port):
+async def _live(env, port, *, token=None):
     api = env.client
     resp = await api.post(
         SETTINGS + "/instances",
@@ -54,17 +54,27 @@ async def _live(env, port):
                 "LING_ONEBOT_SELF_ID": ACCOUNT,
                 "LING_ONEBOT_WS_HOST": "127.0.0.1",
                 "LING_ONEBOT_WS_PORT": str(port),
+                **({"LING_ONEBOT_WS_TOKEN": token} if token else {}),
                 "LING_ONEBOT_PROACTIVE": True,
             }
         },
     )
     assert saved.status_code == 202 and saved.json()["state"] == "active", saved.text
     connector = env.app.state.connector_runtime.connector("onebot", INSTANCE)
+    async with _peer(connector, port, token=token) as (_, frames):
+        yield connector, frames
+
+
+@contextlib.asynccontextmanager
+async def _peer(connector, port, *, token=None):
     frames = []
+    headers = {"X-Client-Role": "Universal", "X-Self-ID": ACCOUNT}
+    if token:
+        headers["Authorization"] = "Bearer " + token
     async with websockets.connect(
         f"ws://127.0.0.1:{port}",
         proxy=None,
-        additional_headers={"X-Client-Role": "Universal", "X-Self-ID": ACCOUNT},
+        additional_headers=headers,
     ) as peer:
 
         async def respond():
@@ -78,7 +88,7 @@ async def _live(env, port):
                             "retcode": 0,
                             "status": "ok",
                             "data": {"message_id": 42}
-                            if frame["action"] == "send_private_msg"
+                            if frame["action"] in ("send_private_msg", "send_group_msg")
                             else {"user_id": int(ACCOUNT)},
                         }
                     )
@@ -89,7 +99,7 @@ async def _live(env, port):
             async with asyncio.timeout(3):
                 while not connector.ws_transport.ready:
                     await asyncio.sleep(0.01)
-            yield connector, frames
+            yield peer, frames
         finally:
             task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
