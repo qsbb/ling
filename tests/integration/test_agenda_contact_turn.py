@@ -15,6 +15,7 @@ from ling.infra.security import SecretBox
 from ling.kernel import scheduled_contact
 from ling.kernel.continuity_sharing import ContactContinuation, continuation_current
 from ling.kernel.private_interaction import can_share_dialogue
+from ling.kernel.turn import Initiative
 from ling.models import openai_compatible
 from ling.models.registry import ProviderRegistry
 from ling.models.router import ModelRouter
@@ -76,14 +77,18 @@ async def test_web_turn_selects_the_live_menu_action_without_text_guessing(
 
     received = []
     callback_live = []
+    replies = []
 
-    async def capture(value):
+    async def capture(value: ContactContinuation):
         received.append(value)
         async with session_scope() as db:
             row = await db.get(ProactiveOpportunity, value.action_id)
             callback_live.append(row is not None and await continuation_current(
                 db, row, now=datetime.now(UTC), turn=value,
             ))
+
+        if value.express is not None:
+            replies.append(await value.express(Initiative(wish="再确认一次时间")))
 
     logged_in.app.state.contact_continuation = None if scenario == "no_callback" else capture
     ordinary = "这是正常私聊正文。"
@@ -119,7 +124,15 @@ async def test_web_turn_selects_the_live_menu_action_without_text_guessing(
         turn = await db.scalar(select(Turn).where(Turn.window_id == "a", Turn.client_turn_id == "real-contact-turn"))
         assert turn is not None
     if scenario == "select":
-        assert received == [ContactContinuation(action, turn.id, "a", logged_in.subject_id)]
+        (choice,) = received
+        assert isinstance(choice, ContactContinuation)
+        assert (choice.action_id, choice.turn_id, choice.window_id, choice.subject_id) == (
+            action, turn.id, "a", logged_in.subject_id,
+        )
+        assert callable(choice.express)
+        (reply,) = replies
+        assert reply is not None and reply.text == ordinary
+        assert [offered for offered, _ in observed] == [True, False]
         assert callback_live == [True]
         assert "续接事项" not in request.text
     else:
