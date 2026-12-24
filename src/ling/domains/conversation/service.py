@@ -1360,6 +1360,12 @@ class ConversationService:
             if target_exists is None:
                 raise not_found("被引用的消息不存在")
         attachments_payload = [dict(item) for item in attachments_json] if attachments_json else None
+        # Serialize writers before computing the next sequence. A writer that
+        # waited must refresh any cached counter from the previous commit.
+        # PostgreSQL NO KEY UPDATE lets other turns reference the same window.
+        window = await self._session.get(
+            Window, window_id, with_for_update={"key_share": True}, populate_existing=True,
+        )
         seq = sequence if sequence is not None else await self.next_sequence(window_id)
         row = Message(
             id=_reserved_id or new_id("msg"),
@@ -1383,7 +1389,6 @@ class ConversationService:
             seen_at=utcnow() if attention_state == "seen" else None,
         )
         self._session.add(row)
-        window = await self._session.get(Window, window_id)
         if window is not None:
             group_reply = role == "actor" and window.visibility == "group_scope"
             if role == "actor" and _manual_group_binding is not None:

@@ -217,7 +217,12 @@ class TurnSettlement:
         ).where(
             Turn.id == target.turn_id, Turn.window_id == target.window_id, Turn.attempt == target.attempt,
         ).execution_options(populate_existing=True)
-        row = (await session.execute(query.with_for_update() if lock else query)).one_or_none()
+        if lock:
+            # FOR NO KEY UPDATE still excludes changes to the audience and
+            # attempt. FOR UPDATE would also wait for foreign keys of a new
+            # incoming turn, which may itself be waiting to append to this window.
+            query = query.with_for_update(key_share=True)
+        row = (await session.execute(query)).one_or_none()
         if row is None or row[0] != TurnState.streaming.value:
             raise TurnAttemptChanged(target.turn_id)
         _, window, current_generation, visible = row
