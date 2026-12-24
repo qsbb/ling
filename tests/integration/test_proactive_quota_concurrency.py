@@ -9,14 +9,14 @@ import pytest
 from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from ling.domains.proactive.dispatch import (
+from ling.infra.db import get_session_factory, session_scope
+from ling.infra.models import ProactiveOpportunity
+from ling.infra.proactive_quota import ProactiveQuotaReservation
+from ling.kernel.proactive.dispatch import (
     _release_daily_quota,
     _reserve_daily_quota,
     _settle_daily_quota,
 )
-from ling.infra.db import get_session_factory, session_scope
-from ling.infra.models import ProactiveOpportunity
-from ling.infra.proactive_quota import ProactiveQuotaReservation
 
 pytestmark = pytest.mark.w0_web
 
@@ -167,7 +167,7 @@ async def test_quota_day_uses_the_subject_timezone(logged_in):
 
 
 async def test_bound_policy_guard_is_released_before_send(logged_in, monkeypatch):
-    from ling.domains.proactive import dispatch
+    from ling.kernel.proactive import dispatch
     from ling.settings.window_policy import lock_dialogue_config
 
     async def guarded_check(session, **_kwargs):

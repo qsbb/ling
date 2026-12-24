@@ -279,7 +279,7 @@ class ProactivityService:
         （``operation=``）对上；**不能**用它向平台去重/对账，也**不代表现在有
         可用的对账**。
         所以这两列是**审计线索**，不是外键——读的一方必须容忍查不到 operation
-        （见 `ling.domains.proactive.dispatch` 的「已知限制」）。
+        （见 `ling.kernel.proactive.dispatch` 的「已知限制」）。
         """
         allowed = {"candidate", "sent", "rejected", "expired", "failed", "uncertain", "continued"}
         if state not in allowed:

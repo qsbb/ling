@@ -22,11 +22,6 @@ from uuid import uuid4
 import pytest
 from sqlalchemy import select
 
-from ling.domains.proactive.dispatch import (
-    PROACTIVE_DISPATCH_SCOPE,
-    STALE_CLAIM_SECONDS,
-    dispatch_pending,
-)
 from ling.infra.db import session_scope
 from ling.infra.models import (
     DeliveryReceiptRow,
@@ -34,6 +29,11 @@ from ling.infra.models import (
     Operation,
     ProactiveOpportunity,
     Window,
+)
+from ling.kernel.proactive.dispatch import (
+    PROACTIVE_DISPATCH_SCOPE,
+    STALE_CLAIM_SECONDS,
+    dispatch_pending,
 )
 from tests.integration.conftest import TestEnv
 

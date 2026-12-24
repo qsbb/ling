@@ -13,7 +13,6 @@ from sqlalchemy import select
 from ling import worker
 from ling.capabilities.onebot_ipc_effects import Source
 from ling.domains.conversation.service import ConversationService
-from ling.domains.proactive import dispatch
 from ling.infra.db import session_scope
 from ling.infra.models import (
     DeliveryReceiptRow,
@@ -27,6 +26,7 @@ from ling.infra.models import (
 from ling.infra.proactive_quota import ProactiveQuotaReservation
 from ling.kernel import bridge
 from ling.kernel import onebot_ipc_actions as ipc
+from ling.kernel.proactive import dispatch
 from ling.ports.channel import OutboundMessage
 from tests.integration.test_action_tests import URL, run
 from tests.integration.test_independent_activity import _Platform

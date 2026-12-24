@@ -9,10 +9,6 @@ from types import SimpleNamespace
 
 import pytest
 
-from ling.domains.proactive.dispatch import (
-    guard_proactive_pre_send,
-    settle_proactive_ledger_attempt,
-)
 from ling.kernel.autonomy import (
     SILENCE_MARKER,
     AirGuard,
@@ -39,6 +35,10 @@ from ling.kernel.outbox import (
     DELIVERY_LEDGER_FILENAME,
     prepare_reliable_outbound_plan,
     settle_reliable_outbound_attempt,
+)
+from ling.kernel.proactive.dispatch import (
+    guard_proactive_pre_send,
+    settle_proactive_ledger_attempt,
 )
 
 # ---------------------------------------------------------------------------

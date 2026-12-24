@@ -15,7 +15,6 @@ from ling.domains.agenda import observation_sources as agenda_observation
 from ling.domains.agenda.contacts import CONTACT_PLAN_REF, Contact
 from ling.domains.consent.service import ConsentService
 from ling.domains.conversation.service import ConversationService
-from ling.domains.proactive.dispatch import PROACTIVE_DISPATCH_SCOPE
 from ling.infra.agenda_source_refs import current_authored_references
 from ling.infra.db import session_scope
 from ling.infra.models import (
@@ -33,6 +32,7 @@ from ling.infra.models import (
 )
 from ling.kernel import scheduled_contact
 from ling.kernel.continuity_sharing import ContactContinuation, available_contact_continuation
+from ling.kernel.proactive.dispatch import PROACTIVE_DISPATCH_SCOPE
 from ling.models.router import StreamOutcome
 from ling.ports.model import ModelChunk
 from tests.integration.test_life_schedule_worker import ACTOR, TOMORROW

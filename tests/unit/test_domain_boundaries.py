@@ -252,12 +252,6 @@ ALLOWED: dict[tuple[str, str], str] = {
     ("memory/shared_events.py", "ling.domains.identity.service"): (
         "群约定通过身份服务核对来源账号当前仍属于原贡献者。只读公开服务。"
     ),
-    ("proactive/dispatch.py", "ling.domains.conversation.service"): (
-        "deliver_to_web=True 时把主动消息落成会话里的一条她的消息，走 "
-        "ConversationService.add_message（带 origin=simulated）。这是主动域"
-        "唯一能向 Web 面板交付的路径，仍然是 conversation 域自己写自己的表。"
-        "函数内 import：绝大多数 dispatch 调用不需要这条路径。"
-    ),
     ("agenda/timeline.py", "ling.domains.persona.service"): (
         "日程投影要带「她是谁」（人格名 / 性格 / 场景偏好的结构化短项）。"
         "多套人格之后这个答案不再是环境变量，而是已发布配置里的当前人格"

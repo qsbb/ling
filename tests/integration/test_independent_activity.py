@@ -14,11 +14,11 @@ from sqlalchemy import select
 
 from ling import worker
 from ling.domains.activity.service import ActivityService
-from ling.domains.proactive.dispatch import dispatch_pending
 from ling.infra.db import session_scope
 from ling.infra.models import DeliveryReceiptRow, Message, ProactiveOpportunity, Window, WorldPlace
 from ling.infra.security import SecretBox
 from ling.kernel.continuity_sharing import share_decision
+from ling.kernel.proactive.dispatch import dispatch_pending
 from ling.settings.service import ConfigService
 from tests.integration.conftest import TestEnv
 from tests.integration.test_onebot_loop import CFG, FakeOneBot, _bind

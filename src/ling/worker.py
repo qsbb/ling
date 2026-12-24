@@ -1182,7 +1182,7 @@ async def _commitment_window_ref(
 
     if not subject_id or getattr(commitment, "conversation_source", False):
         return ""
-    # 与 `domains/proactive/dispatch.py::_target_window_ref` 同一条选窗规则：
+    # 与 `kernel/proactive/dispatch.py::_target_window_ref` 同一条选窗规则：
     # 最近活跃的同渠道私聊窗口。这里复制查询而不是 import 那个私有函数——
     # 它是 proactive 域的投递细节，worker 不该依赖它的内部形状。
     stmt = (
@@ -2704,9 +2704,9 @@ async def handle_proactive_dispatch(
     only_opportunity_id: str | None = None,
 ) -> None:
     """按已发布配置和投递限制处理有草稿的主动候选。"""
-    from ling.domains.proactive.dispatch import dispatch_pending
     from ling.infra.security import SecretBox
     from ling.kernel.continuity_sharing import share_decision
+    from ling.kernel.proactive.dispatch import dispatch_pending
     from ling.settings.service import ConfigService
 
     settings = get_settings()
@@ -2737,8 +2737,8 @@ async def handle_proactive_dispatch(
             from ling.contracts.v1 import Origin
             from ling.domains.conversation.service import ConversationService
             from ling.domains.proactive.binding import dialogue_sources, target_fingerprint
-            from ling.domains.proactive.dispatch import bound_delivery_target_allowed
             from ling.infra.models import Message, ProactiveDraftBinding
+            from ling.kernel.proactive.dispatch import bound_delivery_target_allowed
 
             binding = await session.get(ProactiveDraftBinding, opportunity.id)
             selected_target = target_fingerprint(window)
@@ -2944,8 +2944,8 @@ async def handle_proactive_draft(
     only_opportunity_id: str | None = None,
 ) -> None:
     """私下决定联系后，让目标会话的对话轮次产生正文，按原机会等待投递。"""
-    from ling.domains.proactive.bound_draft import draft_bound_pending
     from ling.infra.security import SecretBox
+    from ling.kernel.proactive.bound_draft import draft_bound_pending
     from ling.settings.service import ConfigService
 
     router = model_router if model_router is not None else _MEMORY_ROUTER
@@ -4565,8 +4565,8 @@ async def handle_delivery_reconcile(payload: dict) -> None:
 async def _reconcile_phase(phase: Literal["all", "receipts", "pending"]) -> None:
     from ling.domains.goals.delivery_reconcile import reconcile_deliveries
     from ling.domains.goals.service import GoalsService
-    from ling.domains.proactive.dispatch import settle_reconciled_opportunity
     from ling.infra.models import CommitmentRow, DeliveryReceiptRow, Message, Operation
+    from ling.kernel.proactive.dispatch import settle_reconciled_opportunity
 
     if phase != "receipts":
         await recover_dangling_turns()

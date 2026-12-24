@@ -204,13 +204,13 @@ async def _proactive(
     max_chars: int,
 ) -> None:
     from ling.domains.proactive.binding import target_fingerprint
-    from ling.domains.proactive.dispatch import (
-        PROACTIVE_DISPATCH_SCOPE,
-        _bound_delivery_target_allowed_in_session,
-    )
     from ling.domains.proactive.service import ProactivityService
     from ling.infra.proactive_quota import ProactiveQuotaReservation
     from ling.kernel.continuity_sharing import share_decision
+    from ling.kernel.proactive.dispatch import (
+        PROACTIVE_DISPATCH_SCOPE,
+        _bound_delivery_target_allowed_in_session,
+    )
     from ling.settings.service import ConfigService
     from ling.settings.user_preferences import effective_user_timezone
 

@@ -127,8 +127,8 @@ async def test_process_restarted_after_send_and_normal_delivery(logged_in, tmp_p
 async def _dispatch_in_child(schema, mode, ledger):
 
     from ling.config import Settings
-    from ling.domains.proactive.dispatch import STALE_CLAIM_SECONDS, dispatch_pending
     from ling.infra.db import dispose_engine, init_engine
+    from ling.kernel.proactive.dispatch import STALE_CLAIM_SECONDS, dispatch_pending
     from tests.integration.test_proactive_dispatch import ACTOR, SAFE_NOW, TZ, _Config, _Connector
 
     init_engine(Settings(db_search_path=schema))

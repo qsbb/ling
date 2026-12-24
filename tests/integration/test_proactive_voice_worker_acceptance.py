@@ -22,7 +22,6 @@ from sqlalchemy import select
 
 from ling import worker
 from ling.domains.conversation.service import ConversationService
-from ling.domains.proactive.dispatch import PROACTIVE_DISPATCH_SCOPE
 from ling.infra.db import session_scope
 from ling.infra.media_assets import MediaAssetGrantRow
 from ling.infra.models import (
@@ -32,6 +31,7 @@ from ling.infra.models import (
     SpeechSynthesisJob,
     Window,
 )
+from ling.kernel.proactive.dispatch import PROACTIVE_DISPATCH_SCOPE
 from tests.integration.conftest import TestEnv
 from tests.integration.test_connector_runtime_multi_acceptance import (
     USER_ID,

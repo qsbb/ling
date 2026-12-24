@@ -9,7 +9,6 @@ import pytest
 from sqlalchemy import select
 
 from ling.domains.identity.service import IdentityService
-from ling.domains.proactive.dispatch import dispatch_pending
 from ling.infra.db import session_scope
 from ling.infra.models import (
     DeliveryReceiptRow,
@@ -18,6 +17,7 @@ from ling.infra.models import (
     ProactiveOpportunity,
     Window,
 )
+from ling.kernel.proactive.dispatch import dispatch_pending
 from tests.integration.conftest import TestEnv
 from tests.integration.test_proactive_dispatch import _Connector
 

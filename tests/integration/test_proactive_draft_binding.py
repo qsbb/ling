@@ -168,9 +168,9 @@ async def test_fallback_requires_equivalent_persona_and_policy(logged_in):
 async def test_changed_platform_route_is_not_the_original_bound_target(logged_in):
     from types import SimpleNamespace
 
-    from ling.domains.proactive.dispatch import _bound_delivery_target
     from ling.infra.models import ConnectorInstance
     from ling.infra.security import SecretBox
+    from ling.kernel.proactive.dispatch import _bound_delivery_target
     from ling.settings.service import ConfigService
 
     async with session_scope() as session:
@@ -225,8 +225,8 @@ async def test_changed_platform_route_is_not_the_original_bound_target(logged_in
 @pytest.mark.parametrize("reminder", [True, False])
 async def test_only_unscoped_reminder_can_use_equivalent_fallback(logged_in, monkeypatch, reminder):
     import ling.worker as worker
-    from ling.domains.proactive.dispatch import dispatch_pending
     from ling.infra.security import SecretBox
+    from ling.kernel.proactive.dispatch import dispatch_pending
     from ling.models.router import StreamOutcome
     from ling.ports.model import ModelChunk
     from ling.settings.service import ConfigService
@@ -326,8 +326,8 @@ async def test_only_unscoped_reminder_can_use_equivalent_fallback(logged_in, mon
 
 
 async def test_concurrent_bound_drafting_invokes_model_once(logged_in):
-    from ling.domains.proactive.bound_draft import draft_bound_pending
     from ling.infra.security import SecretBox
+    from ling.kernel.proactive.bound_draft import draft_bound_pending
     from ling.models.router import StreamOutcome
     from ling.ports.model import ModelChunk
     from ling.settings.service import ConfigService
@@ -390,9 +390,9 @@ async def test_old_draft_worker_cannot_overwrite_a_new_bound_draft(logged_in):
     from sqlalchemy import select
     from sqlalchemy.exc import IntegrityError
 
-    from ling.domains.proactive.bound_draft import draft_bound_pending
     from ling.domains.proactive.draft import draft_pending
     from ling.infra.security import SecretBox
+    from ling.kernel.proactive.bound_draft import draft_bound_pending
     from ling.models.router import StreamOutcome
     from ling.ports.model import ModelChunk
     from ling.settings.service import ConfigService
@@ -595,9 +595,9 @@ async def test_unavailable_voice_cannot_be_saved_as_a_voice_draft(logged_in, mon
 async def test_target_archived_after_claim_is_not_sent(logged_in, monkeypatch):
     from sqlalchemy import select
 
-    from ling.domains.proactive import dispatch
     from ling.infra.models import Message
     from ling.infra.security import SecretBox
+    from ling.kernel.proactive import dispatch
     from ling.settings.service import ConfigService
     from tests.integration.test_proactive_dispatch_policy import _publish_dialogue
 
@@ -640,9 +640,9 @@ async def test_target_archived_after_claim_is_not_sent(logged_in, monkeypatch):
 async def test_fallback_settings_change_after_claim_is_not_sent(logged_in, monkeypatch):
     from sqlalchemy import select
 
-    from ling.domains.proactive import dispatch
     from ling.infra.models import Message
     from ling.infra.security import SecretBox
+    from ling.kernel.proactive import dispatch
     from ling.settings.service import ConfigService
     from ling.settings.window_policy import save_window_policy as save_window_overrides
     from tests.integration.test_proactive_dispatch_policy import _publish_dialogue
@@ -685,9 +685,9 @@ async def test_fallback_settings_change_after_claim_is_not_sent(logged_in, monke
 
 
 async def test_platform_route_change_after_claim_does_not_send_old_address(logged_in, monkeypatch):
-    from ling.domains.proactive import dispatch
     from ling.infra.models import ConnectorInstance
     from ling.infra.security import SecretBox
+    from ling.kernel.proactive import dispatch
     from ling.settings.service import ConfigService
     from tests.integration.test_proactive_dispatch import _Connector
     from tests.integration.test_proactive_dispatch_policy import _publish_dialogue

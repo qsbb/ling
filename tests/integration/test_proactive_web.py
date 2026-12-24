@@ -57,8 +57,8 @@ async def _seed(web_env, *, draft: str = "在忙吗？刚试了个新摊子") ->
 
 async def test_proactive_message_lands_in_web_session(web_env, logged_in, monkeypatch) -> None:
     """草稿要真的变成她的一条消息。"""
-    from ling.domains.proactive import dispatch as dispatch_mod
     from ling.domains.proactive.service import ProactivityService
+    from ling.kernel.proactive import dispatch as dispatch_mod
 
     async def _allow(self, **_kwargs):  # noqa: ANN001, ANN202
         return _Gate()
@@ -109,9 +109,9 @@ async def test_proactive_message_lands_in_web_session(web_env, logged_in, monkey
 
 async def test_web_delivery_is_off_unless_asked(web_env, logged_in, monkeypatch) -> None:
     """不给 deliver_to_web 时保持原样：没有渠道就什么都不做。"""
-    from ling.domains.proactive import dispatch as dispatch_mod
     from ling.domains.proactive.service import ProactivityService
     from ling.infra.db import session_scope
+    from ling.kernel.proactive import dispatch as dispatch_mod
 
     async def _allow(self, **_kwargs):  # noqa: ANN001, ANN202
         return _Gate()

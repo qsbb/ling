@@ -83,9 +83,9 @@ async def _seed_opportunity(
 
 async def _dispatch(env: TestEnv, *, now: datetime) -> dict:
     """走真实投递路径：配置来自已发布修订，不是测试桩。"""
-    from ling.domains.proactive.dispatch import dispatch_pending
     from ling.infra.db import session_scope
     from ling.infra.security import SecretBox
+    from ling.kernel.proactive.dispatch import dispatch_pending
     from ling.settings.service import ConfigService
 
     async with session_scope() as session:

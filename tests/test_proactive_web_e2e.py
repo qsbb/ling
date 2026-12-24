@@ -161,9 +161,9 @@ async def test_due_commitment_collects_drafts_and_dispatches_to_web(
     """Exercise worker collect -> draft -> dispatch on a schema-isolated fixture."""
     env = logged_in
     import ling.domains.goals.service as goals_module
-    import ling.domains.proactive.dispatch as dispatch_module
     import ling.domains.proactive.draft as draft_module
     import ling.domains.proactive.service as proactive_module
+    import ling.kernel.proactive.dispatch as dispatch_module
     import ling.settings.service as settings_module
     from ling import worker
 

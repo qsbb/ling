@@ -97,7 +97,7 @@ from ling.infra.security import new_id
 from ling.logging_setup import emit_event
 from ling.ports.channel import ChannelConnector, PreSendBlocked
 
-logger = logging.getLogger("ling.domains.proactive.dispatch")
+logger = logging.getLogger("ling.kernel.proactive.dispatch")
 
 MAX_PER_ROUND = 3
 STALE_CLAIM_SECONDS = 300
@@ -1767,7 +1767,7 @@ async def settle_reconciled_opportunity(
     state = "sent" if receipt.state in {"sent", "delivered"} else "failed"
     summary = None
     if data.get("contact_turn"):
-        from ling.domains.proactive.receipts import confirmed_parts, projection_target
+        from ling.kernel.proactive.receipts import confirmed_parts, projection_target
 
         if receipt.operation_id != operation.id or receipt.channel != data.get("channel"):
             return
@@ -1827,7 +1827,7 @@ async def settle_reconciled_opportunity(
 
 async def _repair_transcripts(session: AsyncSession, actor_id: str) -> None:
     """Project local receipts only. No model, connector or delivery call on recovery."""
-    from ling.domains.proactive.receipts import confirmed_parts, projection_target
+    from ling.kernel.proactive.receipts import confirmed_parts, projection_target
 
     pending = (await session.execute(
         select(ProactiveOpportunity, ProactiveDraftBinding, Operation)

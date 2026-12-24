@@ -16,7 +16,7 @@ from ling.domains.consent.service import ConsentService
 from ling.domains.conversation.service import ConversationService
 from ling.domains.goals.service import GoalsService
 from ling.domains.persona.living_state import LIVING_STATE_FILENAME, LivingStateStore
-from ling.domains.proactive import binding, bound_draft, dispatch, draft, service
+from ling.domains.proactive import binding, draft, service
 from ling.infra.db import session_scope
 from ling.infra.models import (
     AgendaPlanRow,
@@ -31,6 +31,7 @@ from ling.infra.models import (
     Window,
 )
 from ling.kernel.context import estimate_tokens
+from ling.kernel.proactive import bound_draft, dispatch
 from ling.models.router import StreamOutcome
 from ling.ports.model import ModelChunk
 from tests.integration.test_life_schedule_worker import (

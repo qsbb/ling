@@ -25,7 +25,6 @@
   ["domains/media/watch.py", "default_watch_callback.watch", "ling.capabilities.channels.load_window_connector"],
   ["domains/media/watch.py", "default_watch_callback.watch", "ling.worker.make_media_fetcher"],
   ["domains/persona/service.py", "PersonaService.delete", "ling.capabilities.naming.invalidate_names"],
-  ["domains/proactive/dispatch.py", "dispatch_pending", "ling.capabilities.delivery.DeliveryService"],
   ["models/quota.py", "estimate_tokens_for", "ling.kernel.context.estimate_tokens"],
   ["settings/service.py", "<module>", "ling.api.errors.LingError"],
   ["settings/window_policy.py", "<module>", "ling.api.errors.LingError"],

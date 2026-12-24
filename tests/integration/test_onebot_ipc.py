@@ -424,7 +424,7 @@ async def test_reconcile_rejects_ambiguous_consumed_or_rebound_evidence(logged_i
 
 
 async def test_blocked_before_send_releases_only_its_own_claim(logged_in):
-    from ling.domains.proactive.dispatch import _SendProbe, _ShareBlocked
+    from ling.kernel.proactive.dispatch import _SendProbe, _ShareBlocked
 
     env = logged_in
     sent = []
