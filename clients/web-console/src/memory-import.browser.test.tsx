@@ -327,6 +327,7 @@ describe('导入旧记忆', () => {
     });
     await previewFile(page, largeFile.path);
     const error = await page.getByTestId('import-error').innerText();
+    expect(await page.getByTestId('import-error').getAttribute('data-error-detail')).toBe('invalid_request');
     expect(error).toContain('上传上限');
     expect(error).toContain('client_max_body_size');
     // 不再教人用 --limit 强制拆分：后端已解除总量限制，问题在入口反代。

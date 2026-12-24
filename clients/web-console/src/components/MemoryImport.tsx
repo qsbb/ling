@@ -125,8 +125,18 @@ export function zeroAcceptedHint(
 const IMPORT_GUIDE_URL = 'https://github.com/qsbb/ling/blob/main/docs/ASTRBOT-MEMORY-IMPORT.md';
 type ImportError = ExplainedError & { status?: number };
 
+// Only import protocol codes may control recovery actions or reach the DOM.
+const IMPORT_DETAILS = new Set([
+  'preview_invalid', 'qq_binding_required', 'memory_purge_in_progress',
+  'destination_unavailable', 'invalid_encoding', 'unsupported_archive',
+  'astrbot_source_unmatched', 'invalid_source_pair', 'content_type_required',
+]);
+
 function explainImportError(cause: unknown): ImportError {
-  return { ...explainError(cause), status: cause instanceof ApiError ? cause.status : undefined };
+  const explained = explainError(cause);
+  if (!(cause instanceof ApiError)) return explained;
+  const detail = cause.detail && IMPORT_DETAILS.has(cause.detail) ? cause.detail : explained.detail;
+  return { ...explained, detail, status: cause.status };
 }
 
 export interface ImportErrorCopy {
