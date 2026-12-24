@@ -72,6 +72,7 @@ import type {
   DashboardPayload,
   VersionInfo,
   ReleaseCheck,
+  GitSettingsRequest,
   GitUpdateRequest,
   GitUpdateView,
   ImageUpdateV2,
@@ -1777,6 +1778,14 @@ export const api = {
   },
   gitUpdate(signal?: AbortSignal): Promise<GitUpdateView> {
     return request<GitUpdateView>('/v1/version/git-update', { cache: 'no-store', signal });
+  },
+  configureGitUpdate(body: GitSettingsRequest, signal?: AbortSignal): Promise<{ queued: true }> {
+    return request<{ queued: true }>('/v1/version/git-update-settings', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Ling-Update': '1' },
+      body: JSON.stringify(body),
+      signal,
+    });
   },
   requestGitUpdate(body: GitUpdateRequest, signal?: AbortSignal): Promise<{ queued: true }> {
     return request<{ queued: true }>('/v1/version/git-update-requests', {

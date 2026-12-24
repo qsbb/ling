@@ -666,8 +666,130 @@ describe('Git 源码更新', () => {
       await page.getByText('源码部署').waitFor({ timeout: 5000 });
       expect(await page.getByText('检查更新').count()).toBe(0);
       expect(paths).not.toContain('/v1/version/git-update');
+      expect(await page.getByRole('button', { name: '更新设置' }).count()).toBe(0);
     } finally {
       await page.close();
     }
   }, 12000);
+
+  for (const width of [320, 390, 1280]) {
+    it('所有者手动换源、核对仓库、跨版本回退与恢复默认，宽度 ' + width, async () => {
+      if (!browser) throw new Error(launchError ?? '浏览器不可用');
+      const page = await browser.newPage({ viewport: { width, height: 850 }, hasTouch: width < 500 });
+      page.setDefaultTimeout(5000);
+      const official = 'https://github.com/qsbb/ling.git';
+      const custom = 'http://git.example.org:3000/team/ling.git';
+      const previous = 'c'.repeat(40);
+      const older = 'd'.repeat(40);
+      const submissions: { path: string; body: Record<string, unknown> }[] = [];
+      let state: GitUpdateView = {
+        version: '0.5.2', current, deployed: current, target, previous, generation: '0',
+        branch: 'main', checked_at: '2026-01-12T06:01:01Z', state: 'available', action: 'check',
+        count: 2, subjects: ['修复网页资源加载', '改进消息处理'], web_changed: true, message: null,
+        online: true, matches: true, busy: false, queued: false, can_apply: true, can_rollback: true,
+        can_check: true, can_configure: true, source_supported: true, source_url: official,
+        auto_prepare: true, prepared: true,
+        history: [
+          { commit: previous, source_url: official, subject: '上次提交', activated_at: '2026-01-11T05:40:10Z' },
+          { commit: older, source_url: official, subject: '更早提交', activated_at: null },
+        ],
+        jobs: [{ action: 'apply', at: '2026-01-12T06:02:00Z', current: previous, target: current,
+          state: 'succeeded', source_url: official, duration_ms: 3280, message: null }],
+      };
+      const button = (name: string) => page.getByRole('button', { name, exact: true });
+      const click = (name: string) => button(name).click();
+      const dialog = page.getByRole('dialog');
+      const checkWidth = async () => {
+        const wide = await page.evaluate(() => [...document.querySelectorAll(
+          '.up-head,.up-hero,.up-page,.up-build,.up-log,.release-plan[open],.up-sheet-body,.up-field,.up-origin,.up-choice',
+        )].filter(el => el.scrollWidth > el.clientWidth + 1).map(el => el.className));
+        expect(wide).toEqual([]);
+      };
+      try {
+        await page.route('**/v1/version/git-update*', async route => {
+          const request = route.request();
+          if (request.method() !== 'POST') return route.fulfill({ json: state });
+          const body = request.postDataJSON();
+          expect(request.headers()['x-ling-update']).toBe('1');
+          submissions.push({ path: new URL(request.url()).pathname, body });
+          state = { ...state, generation: String(submissions.length), action: body.action };
+          if (body.action === 'source') {
+            state = { ...state, source_url: body.url ?? official, auto_prepare: false, source_changed: true,
+              can_apply: false, prepared: false, state: 'idle', target: null, subjects: [], count: 0 };
+          } else if (body.action === 'preparation') {
+            state = { ...state, auto_prepare: body.enabled };
+          } else if (body.action === 'check') {
+            state = { ...state, target, count: 1, can_apply: true, source_changed: false, state: 'available' };
+          }
+          return route.fulfill({ status: 202, json: { queued: true } });
+        });
+        await openUpdatePage(page, '', '', { updateView: probe });
+        await page.getByText('2 个新提交已就绪').waitFor();
+        await checkWidth();
+        await click('更新设置');
+        expect(await button('默认仓库 · GitHub').getAttribute('aria-pressed')).toBe('true');
+        expect(await dialog.innerText()).toContain(official);
+        await click('自定义 URL');
+        const field = dialog.getByRole('textbox', { name: 'Git 仓库 URL' });
+        expect(await field.inputValue()).toBe('');
+        const trust = dialog.getByRole('checkbox');
+        for (const url of ['file:///tmp/ling.git', 'https://demo:pass@git.example.org/ling', 'https://git.example.org/ling?key=demo']) {
+          await field.fill(url);
+          expect(await button('确认切换').isDisabled()).toBe(true);
+          expect(await trust.isDisabled()).toBe(true);
+        }
+        await field.fill(custom);
+        expect(await dialog.innerText()).toContain('HTTP 传输未加密');
+        expect(await button('确认切换').isEnabled()).toBe(false);
+        await trust.check();
+        await field.fill(custom.replace('/team/', '/other/'));
+        expect(await trust.isChecked()).toBe(false);
+        await field.fill(custom);
+        await trust.check();
+        await checkWidth();
+        await click('取消');
+        expect(submissions).toHaveLength(0);
+        await click('更新设置');
+        await click('自定义 URL');
+        await field.fill(custom);
+        await trust.check();
+        await click('确认切换');
+        await page.getByText('更新来源已切换').waitFor();
+        expect(submissions[0]).toEqual({ path: '/v1/version/git-update-settings',
+          body: { action: 'source', current, generation: '0', trusted: true, url: custom } });
+        expect(await button('更新至 bbbbbbb').count()).toBe(0);
+        expect(await page.locator('.up-top .up-origin').innerText()).toContain(custom);
+        await click('更新设置');
+        expect(await dialog.getByRole('switch').getAttribute('aria-checked')).toBe('false');
+        await dialog.getByRole('switch').click();
+        await click('检查更新');
+        await click('更新至 bbbbbbb');
+        expect(await dialog.innerText()).toContain(custom);
+        await checkWidth();
+        await click('取消');
+        await click('更新记录');
+        await page.locator('.up-log summary').click();
+        expect(await page.locator('.up-log').innerText()).toContain('3.28 秒');
+        await checkWidth();
+        await click('历史版本');
+        await click('回退至 ddddddd');
+        expect(await dialog.innerText()).toContain(official);
+        expect(await dialog.innerText()).not.toContain(custom);
+        await click('确认回退并重启');
+        await click('更新设置');
+        await click('默认仓库 · GitHub');
+        await click('恢复默认来源');
+        await page.getByText('已恢复 GitHub 来源').waitFor();
+        expect(submissions.slice(1).map(x => x.body)).toEqual([
+          { action: 'preparation', enabled: true, current, generation: '1' },
+          { action: 'check', current, generation: '2', target: null },
+          { action: 'rollback', current, generation: '3', target: older },
+          { action: 'source', current, generation: '4', url: null, trusted: false },
+        ]);
+        expect(submissions.map(x => x.path.split('-').pop())).toEqual(['settings', 'settings', 'requests', 'requests', 'settings']);
+      } finally {
+        await page.close();
+      }
+    }, 25000);
+  }
 });

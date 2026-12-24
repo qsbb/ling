@@ -2903,7 +2903,41 @@ export type GitUpdateState =
   | 'preparing' | 'building' | 'switching' | 'verifying' | 'reverting'
   | 'succeeded' | 'rolled_back' | 'failed' | 'interrupted';
 
+export interface GitDeployment {
+  commit: string;
+  activated_at: string | null;
+  subject: string;
+  source_url: string | null;
+}
+
+export interface GitUpdateJob {
+  current: string;
+  target: string | null;
+  action: 'check' | 'apply' | 'rollback';
+  state: 'available' | 'failed' | 'interrupted' | 'succeeded' | 'rolled_back';
+  message: string | null;
+  at: string;
+  duration_ms: number;
+  source_url: string | null;
+}
+
+export type GitSetting =
+  | { action: 'source'; url: string | null; trusted: boolean }
+  | { action: 'preparation'; enabled: boolean };
+
+export type GitSettingsRequest = GitSetting & { generation: string; current: string };
+
 export interface GitUpdateView {
+  // Older executors do not advertise settings or verified deployment history.
+  source_supported?: boolean;
+  source_url?: string | null;
+  source_changed?: boolean;
+  can_configure?: boolean;
+  auto_prepare?: boolean;
+  prepared?: boolean;
+  action?: GitUpdateRequest['action'] | GitSetting['action'] | null;
+  history?: GitDeployment[];
+  jobs?: GitUpdateJob[];
   state: GitUpdateState;
   version: string;
   generation: string | null;

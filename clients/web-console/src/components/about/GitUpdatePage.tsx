@@ -2,13 +2,18 @@ import { useEffect, useRef, useState } from 'react';
 import { api, ApiError } from '../../api';
 import { formatPublished, shortSha } from '../../about/source';
 import { explainError } from '../../errors';
-import type { GitUpdateRequest, GitUpdateState, GitUpdateView, ImageUpdateV2 } from '../../types';
-import { RefreshIcon } from '../Icons';
+import type { GitSetting, GitSettingsRequest, GitUpdateRequest, GitUpdateState, GitUpdateView, ImageUpdateV2 } from '../../types';
+import { ArrowLeftIcon, CheckIcon, RefreshIcon, SlidersIcon } from '../Icons';
+import { Landscape } from './GitLandscape';
+import { Mark } from './GitMark';
+import { DEFAULT_REPOSITORY, GitUpdateSettings, SourceNotice } from './GitUpdateSettings';
+import { deployments, GitUpdateHistory } from './GitUpdateHistory';
+import '../../git-update.css';
 import { InstallPlan, ReleaseHeader } from './ReleaseSurface';
 
 const stages: Record<GitUpdateState, string> = {
-  offline: '更新服务离线', idle: '检查 Git 分支上的新提交', checking: '正在检查分支…',
-  current: '当前已是最新提交', available: '发现新提交', blocked: '需要完整部署',
+  offline: '更新服务离线', idle: '尚未检查更新', checking: '正在检查分支…',
+  current: '已是最新版本', available: '发现新提交', blocked: '需要完整部署',
   preparing: '正在准备源码…', building: '正在构建网页…', switching: '正在切换服务…',
   verifying: '正在验证服务和网页…', reverting: '正在恢复原版本…',
   succeeded: '更新完成', rolled_back: '已回退到上一版', failed: '任务未完成', interrupted: '更新中断',
@@ -21,7 +26,9 @@ function conclusion(view: GitUpdateView) {
   if (!view.matches || (['succeeded', 'rolled_back'].includes(view.state) && view.target !== view.current)) {
     return '运行版本尚未核实';
   }
-  if (view.state === 'available') return '发现 ' + view.count + ' 个新提交';
+  if (view.source_changed) return view.source_url === DEFAULT_REPOSITORY ? '已恢复 GitHub 来源' : '更新来源已切换';
+  if (view.state === 'rolled_back' && view.history) return '已切换到所选版本';
+  if (view.state === 'available') return view.prepared ? view.count + ' 个新提交已就绪' : '发现 ' + view.count + ' 个新提交';
   return stages[view.state];
 }
 
@@ -34,6 +41,7 @@ interface Props {
 export function GitUpdatePage({ onBack, initial, owner }: Props) {
   const [view, setView] = useState<GitUpdateView | null>(null);
   const [plan, setPlan] = useState<GitUpdateRequest | null>(null);
+  const [settings, setSettings] = useState<string | null>(null);
   const [error, setError] = useState('');
   const [connection, setConnection] = useState('');
   const [sending, setSending] = useState(false);
@@ -54,14 +62,17 @@ export function GitUpdatePage({ onBack, initial, owner }: Props) {
         if (!alive) return;
         setConnection('');
         setView(next);
+        setSettings(old => next.can_configure && old === next.generation ? old : null);
         setPlan(old => old && next.online && !next.busy && next.matches &&
           next.generation === old.generation && next.current === old.current &&
           (old.action === 'apply' ? next.can_apply && next.target === old.target :
-            next.can_rollback && next.previous === old.target) ? old : null);
+            next.can_rollback && deployments(next).some(row => row.commit === old.target)) ? old : null);
         delay = next.busy ? 1000 : 6000;
       } catch (err) {
         if (!alive) return;
         setPlan(null);
+        setSettings(null);
+        if (err instanceof ApiError && [401, 403, 409].includes(err.status)) setView(null);
         setConnection(err instanceof ApiError && [401, 403, 409].includes(err.status)
           ? explainError(err).reason : '正在重新连接，等待服务确认…');
       } finally {
@@ -77,20 +88,22 @@ export function GitUpdatePage({ onBack, initial, owner }: Props) {
     };
   }, [owner, sending, refresh]);
 
-  async function submit(body: GitUpdateRequest) {
-    if (submitting.current || connection || view?.generation !== body.generation) return;
+  async function submit(body: GitUpdateRequest | GitSettingsRequest) {
+    if (!owner || submitting.current || connection || view?.generation !== body.generation || view.current !== body.current) return;
     submitting.current = true;
     setSending(true);
     setError('');
     const controller = new AbortController();
     const timeout = window.setTimeout(() => controller.abort(), 10000);
     try {
-      await api.requestGitUpdate(body, controller.signal);
+      if ('target' in body) await api.requestGitUpdate(body, controller.signal);
+      else await api.configureGitUpdate(body, controller.signal);
     } catch (err) {
       setError(err instanceof ApiError ? explainError(err).reason : '未收到提交回执，请先核对任务状态。');
     } finally {
       window.clearTimeout(timeout);
       setPlan(null);
+      setSettings(null);
       setView(null);
       setSending(false);
       setRefresh(n => n + 1);
@@ -98,72 +111,153 @@ export function GitUpdatePage({ onBack, initial, owner }: Props) {
     }
   }
 
-  function begin(action: GitUpdateRequest['action']) {
+  function begin(action: GitUpdateRequest['action'], selected?: string) {
     if (!view?.current || !view.generation || sending || connection) return;
-    const target = action === 'check' ? null : action === 'apply' ? view.target : view.previous;
+    const target = action === 'check' ? null : action === 'apply' ? view.target : selected ?? null;
+    if (action === 'rollback' && (!view.can_rollback || !deployments(view).some(row => row.commit === target))) return;
     const body = { action, current: view.current, generation: view.generation, target };
     if (action === 'check') void submit(body);
     else if (target) setPlan(body);
   }
 
+  function configure(setting: GitSetting) {
+    if (!view?.current || !view.generation || !view.can_configure || settings !== view.generation) return;
+    void submit({ ...setting, current: view.current, generation: view.generation });
+  }
+
+  if (!owner) return (
+    <section className="page release-page">
+      <ReleaseHeader source onBack={onBack} version={initial.version} commit={initial.commit} />
+    </section>
+  );
   const rollback = plan?.action === 'rollback';
+  const local = view && rollback ? deployments(view).find(row => row.commit === plan?.target) : null;
   const disabled = sending || Boolean(connection);
-  const confirmed = view?.matches && view.current === view.target &&
+  const confirmed = view?.online && view.matches && !view.busy && view.current === view.target &&
     (view.state === 'succeeded' || view.state === 'rolled_back');
   const changed = confirmed && view.current !== initial.commit;
+  const official = view?.source_url === DEFAULT_REPOSITORY;
+  const current = view?.current ?? initial.commit;
+  const busy = view?.busy;
+  const checking = view?.state === 'checking';
+  const live = view?.online && view.matches && !connection;
+  const heading = connection || (sending ? '正在提交…' : view ? conclusion(view) : '正在读取更新状态…');
+  const notes = live && !busy && (view.state === 'available' || view.state === 'blocked');
+  const moving = view?.state === 'switching' || view?.state === 'verifying' || view?.state === 'reverting';
+  const source = rollback ? local?.source_url : view?.source_url;
   return (
-    <section className="page release-page">
-      <ReleaseHeader source onBack={onBack} version={view?.version ?? initial.version}
-        commit={view?.current ?? initial.commit} />
-      {owner && <section className="panel update-card release-main" aria-label="Git 更新">
-        <div className="release-hero" data-warning={Boolean(connection || view?.message || (view && !view.online))}>
-          <span className="release-icon"><RefreshIcon size={28} /></span>
-          <div className="release-message">
-            <h2 className="update-card__conclusion" role="status">
-              {connection || (sending ? '正在提交…' : view ? conclusion(view) : '正在读取更新状态…')}
-            </h2>
-            {view?.branch && <p className="update-card__checked" style={{ overflowWrap: 'anywhere' }}>
-              Git · {view.branch}{view.checked_at && ' · 检查于 ' + formatPublished(view.checked_at)}
-            </p>}
-          </div>
-          <div className="update-card__actions">
-            {changed && <button className="button button--primary" type="button"
-              onClick={() => window.location.reload()}>刷新页面</button>}
-            {view?.can_apply && <button type="button" className="button button--primary"
-              disabled={disabled} onClick={() => begin('apply')}>更新至 {shortSha(view.target)}</button>}
-            {view?.can_check && <button type="button" disabled={disabled}
-              className={view.can_apply || changed ? 'ghost-button' : 'button button--primary'}
-              onClick={() => begin('check')}>{view.can_apply ? '重新检查' : '检查更新'}</button>}
-          </div>
+    <section className="page release-page up-page" aria-label="Git 更新">
+      <header className="release-head up-head">
+        <div className="up-heading">
+          <button type="button" className="back-link" aria-label="返回设置" onClick={onBack}>
+            <ArrowLeftIcon size={18} />
+          </button>
+          <h1 className="page__title">版本与更新</h1>
         </div>
-        {view?.message && !connection && <p className="update-card__notice update-card__notice--warn">{view.message}</p>}
-        {error && <p role="alert" className="update-card__notice update-card__notice--warn">{error}</p>}
-        {view && (view.state === 'available' || view.state === 'blocked') && view.subjects.length > 0 &&
-          <div className="update-notes" style={{ overflowWrap: 'anywhere' }}>
-            <strong>{view.can_apply && (view.web_changed ? '重新构建网页' : '沿用当前网页')}
-              {view.count > view.subjects.length && ' · 最近 ' + view.subjects.length + ' 个提交'}</strong>
-            <ul className="update-notes__list">{view.subjects.map((subject, i) => <li key={i}>{subject}</li>)}</ul>
-          </div>}
-        {view?.can_rollback && <div className="release-more">
-          <button type="button" className="ghost-button" disabled={disabled}
-            onClick={() => begin('rollback')}>回退至 {shortSha(view.previous)}</button>
+        {view && <div className="up-tools">
+          {view.checked_at && <span className="up-checked">上次检查 {formatPublished(view.checked_at)}</span>}
+          <button type="button" className="up-utility" disabled={disabled || !view.can_check}
+            onClick={() => begin('check')}>
+            <RefreshIcon size={16} className={checking ? 'up-spin' : ''} />{checking ? '检查中' : '检查更新'}
+          </button>
+          {view.source_supported && <button type="button" className="up-utility up-square" aria-label="更新设置"
+            title="更新设置" onClick={() => setSettings(view.generation)} disabled={disabled || !view.can_configure}>
+            <SlidersIcon size={18} />
+          </button>}
         </div>}
-        {plan && <InstallPlan current={shortSha(plan.current)} target={shortSha(plan.target)}
-          title={rollback ? '回退计划' : '安装计划'} onClose={() => setPlan(null)} submitting={sending}>
-          <div className="update-confirm">
-            <div className="release-plan__body"><div className="release-plan__impact">
-              <p>{rollback ? '恢复上一份源码和网页。' : '仅安装本次确认的提交。'}切换时服务将短暂停用，页面会自动重连。</p>
-              <p>保留现有配置和数据。此次操作不备份、迁移或回滚数据库。</p>
-            </div></div>
-            <div className="panel__actions">
-              <button type="button" className="button button--small" disabled={disabled}
-                onClick={() => setPlan(null)}>取消</button>
-              <button type="button" className="button button--primary button--small" disabled={disabled}
-                onClick={() => void submit(plan)}>{rollback ? '确认回退并重启' : '确认更新并重启'}</button>
+      </header>
+      <section className="panel up-top">
+        <div className="up-hero">
+          <Landscape />
+          <div className="up-summary">
+            <div className="up-kicker">
+              <span className="up-status" data-pending={moving || !live}>
+                {moving || connection ? '上次运行' : '当前运行'} <b>v{view?.version ?? initial.version}</b>
+              </span>
+              <code title={current ?? undefined}>{shortSha(current)}</code>
+              {busy && view.target && !view.queued ? <span className="up-target">
+                <Mark name="arrow" size={15} /><code title={view.target}>{shortSha(view.target)}</code>
+              </span> : view?.branch && <span className="up-source">
+                {official && <span className="up-provider">GitHub</span>}<Mark name="branch" size={14} />{view.branch}
+              </span>}
+            </div>
+            <h2 role="status" aria-live="polite">{heading}</h2>
+            <div className="up-line">
+              {changed && <button className="up-main" type="button"
+                onClick={() => window.location.reload()}>刷新页面</button>}
+              {live && view.can_apply && <button type="button" className="up-main"
+                disabled={disabled} onClick={() => begin('apply')}>
+                <Mark name="up" size={17} />更新至 {shortSha(view.target)}
+              </button>}
+              {view && !connection && <span className={view.message ? 'up-error' : undefined}>
+                {!view.online ? '请检查宿主更新服务。' : view.queued ? '等待宿主确认请求。' :
+                  view.message || (!view.matches && !busy ? '请核对运行提交和网页文件。' :
+                    view.can_apply ? (view.prepared ? '服务将短暂重连' : '确认后准备文件并重启') :
+                    view.source_changed ? '当前版本未变，请检查更新。' :
+                    view.state === 'idle' ? '检查当前分支有无新提交。' :
+                    view.state === 'current' ? '当前分支没有新提交。' :
+                    confirmed ? '服务和网页已核验。' :
+                    moving ? '请等待核验，页面将自动重连。' :
+                    view.action === 'check' ? '当前服务继续运行。' : '')}
+              </span>}
             </div>
           </div>
-        </InstallPlan>}
-      </section>}
+        </div>
+        {view?.source_url && !official && <SourceNotice url={view.source_url} />}
+        {error && <p role="alert" className="update-card__notice update-card__notice--warn">{error}</p>}
+        {!connection && view?.online && view.busy && !view.queued && <Progress view={view} />}
+        {notes && view.subjects.length > 0 && <section className="up-notes" aria-label="本次变化">
+          <header>
+            <h3>{view.count > view.subjects.length ? '最近 ' + view.subjects.length + ' 个提交' : '本次变化'}</h3>
+            {view.can_apply && <span className="up-note-meta">
+              {view.prepared ? '文件已核验' : view.web_changed ? '重新构建网页' : '沿用当前网页'}
+            </span>}
+          </header>
+          <ul>{view.subjects.map((subject, i) => <li key={i}>
+            <Mark name="commit" size={16} /><span>{subject}</span>
+          </li>)}</ul>
+        </section>}
+      </section>
+      {view && <GitUpdateHistory view={view} disabled={disabled} select={target => begin('rollback', target)} />}
+      {settings && view?.can_configure && settings === view.generation &&
+        <GitUpdateSettings view={view} close={() => setSettings(null)} save={configure} />}
+      {plan && view && <InstallPlan current={shortSha(plan.current)} target={shortSha(plan.target)}
+        title={rollback ? '确认回退' : '确认更新'} onClose={() => setPlan(null)} submitting={sending}>
+        <div className="update-confirm">
+          <div className="release-plan__body"><div className="release-plan__impact">
+            {source && <SourceNotice url={source} local={rollback} />}
+            {local?.subject && <p>{local.subject}</p>}
+            <p>{rollback ? '恢复所选的本机源码和网页，无需从仓库下载。' : '仅安装本次确认的提交。'}
+              切换时服务将短暂停用，页面会自动重连。</p>
+            <p><strong>保留现有配置和数据。</strong>此次操作不备份、迁移或回滚数据库。</p>
+          </div></div>
+          <div className="panel__actions">
+            <button type="button" className="button" disabled={disabled} onClick={() => setPlan(null)}>取消</button>
+            <button type="button" className="button button--primary" disabled={disabled}
+              onClick={() => void submit(plan)}>{rollback ? '确认回退并重启' : '确认更新并重启'}</button>
+          </div>
+        </div>
+      </InstallPlan>}
     </section>
+  );
+}
+
+function Progress({ view }: { view: GitUpdateView }) {
+  if (view.state === 'reverting') return <p className="update-card__notice">正在核对恢复结果。</p>;
+  const steps = view.action === 'check'
+    ? ['检查分支', '准备文件']
+    : ['准备文件', '切换服务', '核验运行版本'];
+  const current = view.action === 'check' ? (view.state === 'checking' ? 0 : 1)
+    : view.state === 'switching' ? 1 : view.state === 'verifying' ? 2 : 0;
+  if (view.action === 'check' && !view.auto_prepare) return null;
+  return (
+    <ol aria-label="任务进度" className="up-track">
+      {steps.map((label, i) => (
+        <li key={label} data-step={i === current ? 'here' : i < current ? 'done' : 'after'}
+          aria-current={i === current ? 'step' : undefined}>
+          <i>{i < current && <CheckIcon size={13} />}</i><span>{label}</span>
+        </li>
+      ))}
+    </ol>
   );
 }
