@@ -630,7 +630,8 @@ async def test_api_updates(
 
     monkeypatch.setattr(version_routes, "_fetch_update_release", upstream_release)
     await capture.raw("version")
-    await capture.raw("imageUpdate", variant="source-mode")
+    source_view = await capture.json("imageUpdate", variant="source-mode")
+    assert source_view["git_mode"] is False and source_view["image_mode"] is False
     await capture.raw("updateStatus", variant="disabled")
 
     source = tmp_path / "source"
@@ -647,7 +648,10 @@ async def test_api_updates(
     monkeypatch.setenv("LING_APP_IMAGE", CURRENT_DIGEST)
     image = configure_image_channel(capture.env, tmp_path)
     write_image_status(image)
-    await capture.raw("imageUpdate", variant="available", maps=frozenset({".release_notes.notes"}))
+    image_view = await capture.json(
+        "imageUpdate", variant="available", maps=frozenset({".release_notes.notes"})
+    )
+    assert image_view["git_mode"] is False and image_view["image_mode"] is True
     request = "a" * 32
     await capture.raw("imageUpdateCheck", status=202, json={"request_id": request})
     await capture.raw("imageUpdateCheck", variant="deduped", json={"request_id": request})
