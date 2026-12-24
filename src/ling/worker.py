@@ -5152,13 +5152,15 @@ async def handle_attention_tick(payload: dict) -> None:
 @handler("intent.tick")
 async def handle_intent_tick(payload: dict) -> None:
     """Atomically hand each due intent to exactly one owner."""
+    from ling.kernel.activity_continuity import pause_stranded_activities
     from ling.kernel.independent_activity import reconcile_desktop
     from ling.kernel.intent_handoff import handoff_due
 
     async with session_scope() as session:
-        await reconcile_desktop(session, actor=get_settings().actor_id, now=utcnow())
-        await handoff_due(session, actor_id=get_settings().actor_id, now=utcnow(),
-                          limit=int(payload.get("limit") or 20))
+        actor, now = get_settings().actor_id, utcnow()
+        await reconcile_desktop(session, actor=actor, now=now)
+        await pause_stranded_activities(session, actor=actor, now=now)
+        await handoff_due(session, actor_id=actor, now=now, limit=int(payload.get("limit") or 20))
 
 
 @handler("proactive.collect")

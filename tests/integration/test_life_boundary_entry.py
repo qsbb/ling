@@ -112,3 +112,60 @@ async def test_swap_novel_source_without_changing_worker_and_keep_recipient_data
     assert "测试屋檐读数" not in route.entries[-1]
     assert len(await _offers()) == 2 and route.calls == ["reflection", "reflection"]
     assert set(touched) == {("roof", "solitude"), ("ankle", "solitude")}
+
+
+@pytest.mark.parametrize("case", [
+    "done", "search", "prior", "queued", "active", "device", "future", "unrelated", "other_owner", "malformed",
+])
+async def test_gap_reopens_only_after_an_unfinished_activity_loses_its_current_step(
+    logged_in, route, monkeypatch, case,
+):
+    from ling.infra.models import IntentRow, ProactiveOpportunity
+
+    settings = replace(logged_in.settings, autonomous_life_enabled=True)
+    monkeypatch.setattr(worker, "get_settings", lambda: settings)
+    route.now = DAY
+    before = DAY - timedelta(days=9)
+    cp = {"goal": "读几页旧书", "step": 2, "not_before": before.isoformat()}
+    if case == "search":
+        cp["observation"] = {"tool": "search", "query": "旧书", "items": []}
+    if case == "future":
+        cp["not_before"] = (DAY + timedelta(hours=2)).isoformat()
+    if case == "malformed":
+        cp["not_before"] = "not a time"
+    if case == "device":
+        cp["desktop_task_id"] = "work"
+    step = 1 if case == "prior" else 2
+    phase = {"queued": "pending", "active": "in_flight"}.get(case, "done")
+    async with session_scope() as db:
+        db.add(IntentRow(
+            id="read", actor_id=settings.actor_id, kind="act", goal="读几页旧书",
+            source_kind="event" if case == "unrelated" else "self",
+            state="handed_off", visibility="actor_private", dedupe_key="read-book",
+            handoff_ref="activity:other" if case == "other_owner" else "activity:reading",
+            explicit_deadline=False, expires_at=before + timedelta(days=1),
+        ))
+        db.add(ActivityRow(
+            id="reading", actor_id=settings.actor_id, kind="independent", state="running",
+            origin="model_inference", visibility="actor_private", intent_id="read",
+            started_at=before, updated_at=before, checkpoint=cp,
+        ))
+        db.add(OutboxEvent(
+            id=f"step_reading_{step}", topic="activity.intent.step", state=phase,
+            available_at=before, processed_at=before if phase == "done" else None,
+            payload={"activity_id": "reading", "step": step},
+        ))
+    await worker.handle_intent_tick({})
+    await worker.handle_intent_tick({})
+    await worker.handle_life_tick({})
+    paused = case in {"done", "search"}
+    async with session_scope() as db:
+        row = await db.get(ActivityRow, "reading")
+        assert row.state == ("paused" if paused else "running")
+        assert all(row.checkpoint[k] == v for k, v in cp.items())
+        assert not row.ended_at and not row.completion_evidence
+        assert not await db.scalar(select(ProactiveOpportunity.id))
+        assert await db.scalar(select(func.count()).select_from(OutboxEvent).where(
+            OutboxEvent.topic == "activity.intent.step",
+        )) == 1
+    assert len(await _offers()) == int(paused)

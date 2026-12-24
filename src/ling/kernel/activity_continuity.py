@@ -37,6 +37,52 @@ def enqueue(db, row, due):
     )
 
 
+async def pause_stranded_activities(db, *, actor: str, now: datetime) -> None:
+    """A completed decision with no successor is not ongoing work.
+
+    Only plain, self-directed checkpoints are eligible. Device jobs, external
+    callbacks and work waiting for confirmation keep their own lifecycle.
+    Never replay an action or infer a completion from elapsed time.
+    """
+    service = ActivityService(db, actor_id=actor)
+    finished = await db.execute(
+        select(ActivityRow, OutboxEvent.payload)
+        .join(IntentRow, IntentRow.id == ActivityRow.intent_id)
+        .join(OutboxEvent, OutboxEvent.id == "step_" + ActivityRow.id + "_" + ActivityRow.checkpoint["step"].as_string())
+        .where(
+            ActivityRow.actor_id == actor, ActivityRow.state == "running",
+            ActivityRow.kind == "independent", ActivityRow.origin == "model_inference",
+            ActivityRow.visibility == "actor_private",
+            IntentRow.actor_id == actor, IntentRow.source_kind == "self", IntentRow.kind == "act",
+            IntentRow.state == "handed_off", IntentRow.handoff_ref == "activity:" + ActivityRow.id,
+            IntentRow.visibility == "actor_private",
+            IntentRow.window_id.is_(None), IntentRow.subject_id.is_(None),
+            OutboxEvent.topic == "activity.intent.step", OutboxEvent.state == "done",
+            OutboxEvent.processed_at.is_not(None), OutboxEvent.available_at <= now,
+        )
+        .with_for_update(of=ActivityRow, skip_locked=True)
+        .execution_options(populate_existing=True)
+    )
+    for row, payload in finished:
+        cp = row.checkpoint
+        if (
+            not isinstance(cp, dict) or not isinstance(payload, dict)
+            or set(cp) - {"goal", "step", "not_before", "observation"}
+            or type(cp.get("step")) is not int or cp["step"] < 1 or type(payload.get("step")) is not int
+            or payload.get("activity_id") != row.id or payload.get("step") != cp["step"]
+        ):
+            continue
+        try:
+            if not ready(row, now):
+                continue
+        except (ValueError, TypeError):
+            continue
+        observation = cp.get("observation")
+        if observation is not None and not (isinstance(observation, dict) and observation.get("tool") == "search"):
+            continue
+        await service.transition(row.id, "paused", checkpoint={**cp, "outcome": "decision_unavailable"}, now=now)
+
+
 async def move_work(db, row, *, now, due=None, cancel=False):
     cp = dict(row.checkpoint)
     if cancel and row.state == "cancelled":
