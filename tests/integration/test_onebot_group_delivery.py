@@ -7,6 +7,7 @@ import json
 import time
 from contextlib import asynccontextmanager
 from dataclasses import replace
+from datetime import timedelta
 
 import pytest
 from sqlalchemy import select
@@ -20,7 +21,9 @@ from ling.infra.models import (
     OneBotEffectAttempt,
     OneBotRecoveryInput,
     OneBotRecoveryReceiver,
+    Operation,
     Window,
+    utcnow,
 )
 from ling.infra.platform_messages import ONEBOT_VIEW_SOURCE_SCOPE
 from ling.kernel.onebot_group_pilot import current_worker_source
@@ -135,3 +138,70 @@ async def test_pilot_delivery_requires_exact_receiving_account_and_event(group_p
                 assert (await db.get(Message, mid)).handled_as == "replied"
             else:
                 assert not sent and not attempts and "delivered" not in receipts
+
+
+@pytest.mark.parametrize(("backlog", "look"), [(1, True), (20, True), (2, False)])
+async def test_new_notification_can_pass_pre_connection_unread(group_peer, endpoint, backlog, look):
+    async with group_peer() as (receive, _):
+        previous = [await receive(2100 + offset) for offset in range(backlog)]
+    async with group_peer() as (receive, frames):
+        new = await receive(2400)
+        async with session_scope() as db:
+            window = await db.get(Window, (await db.get(Message, new)).window_id)
+            assert not await current_worker_source(db, window, previous[0])
+            assert await current_worker_source(db, window, new)
+            for mid in previous[:max(0, backlog - 16)]:
+                (await db.get(Message, mid)).created_at = utcnow() - timedelta(hours=7)
+            if not look:
+                seen = utcnow() - timedelta(minutes=1)
+                (await db.get(Message, previous[0])).seen_at = seen
+                endpoint.script[0] = ({"content": '{"action":"leave"}'}, "stop")
+        await worker.handle_attention_tick({})
+        assert len([f for f in frames if f["action"] == "send_group_msg"]) == int(look)
+        notifications = json.loads(endpoint.requests[0]["messages"][1]["content"])["群通知"]
+        assert [item["未读条数"] for item in notifications] == [1]
+        async with session_scope() as db:
+            current = await db.get(Message, new)
+            assert current.handled_as == ("replied" if look else None)
+            assert current.attention_state == ("seen" if look else "unseen")
+            # 打开新消息后可以看见历史。旧消息只能做上下文，不能成为本次回复目标。
+            from tests.integration.test_qq_group_picture_context import _screen
+
+            shown = {item["message_id"] for item in _screen(endpoint.requests[1]["messages"])} if look else set()
+            if look:
+                assert "2400" in shown
+                assert await db.scalar(select(Operation.payload["attention_source_id"].as_string()).where(
+                    Operation.payload["source"].as_string() == "attention.tick",
+                )) == new
+            for offset, mid in enumerate(previous):
+                old = await db.get(Message, mid)
+                assert old.handled_as == "missed" and old.turn_id is None
+                if not look and offset == 0:
+                    assert old.attention_state == "seen" and old.seen_at == seen
+                else:
+                    assert old.attention_state == "missed"
+                    assert (old.seen_at is not None) == (str(2100 + offset) in shown)
+
+
+@pytest.mark.parametrize("condition", ["offline", "missing_receipt", "direct", "followup"])
+async def test_reconnect_does_not_consume_unproven_or_reserved_messages(group_peer, logged_in, condition):
+    from ling.kernel.onebot_group_pilot import retire_previous_connection
+
+    async with group_peer() as (receive, _):
+        mid = await receive(2510)
+    async with group_peer(), session_scope() as db:
+        message = await db.get(Message, mid)
+        window = await db.get(Window, message.window_id)
+        assert not await current_worker_source(db, window, mid)
+        if condition == "offline":
+            receiver = await db.get(OneBotRecoveryReceiver, (window.actor_id, INSTANCE))
+            receiver.intake_live = False
+        elif condition == "missing_receipt":
+            receipt = await db.scalar(select(OneBotRecoveryInput).where(OneBotRecoveryInput.message_id == mid))
+            receipt.message_id = None
+        else:
+            message.handled_reason = "group_direct:fixture" if condition == "direct" else "after_group_reply:fixture"
+        await db.flush()
+        await retire_previous_connection(db, window, logged_in.settings)
+        await db.refresh(message)
+        assert message.attention_state == "unseen" and message.seen_at is None and message.handled_as is None

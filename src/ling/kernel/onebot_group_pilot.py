@@ -7,9 +7,11 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Any
 
-from sqlalchemy import and_, or_, select
+from sqlalchemy import and_, case, or_, select, update
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from ling.capabilities.channels import connector_for_instance
+from ling.config import Settings
 from ling.infra.db import session_scope
 from ling.infra.models import (
     Message,
@@ -78,6 +80,55 @@ class Pilot:
 
 # Only the immediate inbound task holds this authority. Inherited tasks see open=False after return.
 dispatch: ContextVar[Pilot | None] = ContextVar("onebot_group_pilot_dispatch", default=None)
+
+
+async def retire_previous_connection(
+    db: AsyncSession, window: Window, settings: Settings,
+) -> None:
+    """Only a verified replacement connection can retire pending ordinary inputs.
+
+    A temporary loss of quorum, an offline connector or missing evidence must not
+    consume unread messages. Never change direct turns or focused follow-ups.
+    """
+    from ling.infra.group_claims import eligible_for_group_poll
+    from ling.kernel.visibility import GROUP_VISIBILITY, group_id_from_window_ref
+
+    instance = window.origin_instance_id
+    if window.channel != "onebot" or window.visibility != GROUP_VISIBILITY or not instance:
+        return
+    if window.trusted_instance_key != ("onebot", instance):
+        return
+    group = group_id_from_window_ref(window.platform_reference)
+    if not group or instance in settings.onebot_intake_locked:
+        return
+    receiver = await db.get(OneBotRecoveryReceiver, (window.actor_id, instance), populate_existing=True)
+    if receiver is None or (receiver.intake_enabled is not None and not (
+        receiver.intake_enabled and receiver.intake_live and receiver.intake_since
+    )):
+        return
+    since = await worker_cutover(db, receiver, settings)
+    if since is None:
+        return
+    previous = select(OneBotRecoveryInput.id).join(OneBotRecoveryRoute).where(
+        OneBotRecoveryRoute.actor_id == window.actor_id,
+        OneBotRecoveryRoute.instance_id == instance,
+        OneBotRecoveryRoute.group_id == group,
+        OneBotRecoveryRoute.epoch <= receiver.epoch,
+        OneBotRecoveryInput.message_id == Message.id,
+        OneBotRecoveryInput.status == "ordinary_claimed",
+        OneBotRecoveryInput.received_at < since,
+    ).exists()
+    await db.execute(update(Message).where(
+        Message.window_id == window.id, Message.role == "user",
+        Message.attention_state == "unseen", Message.handled_as.is_(None),
+        Message.handled_reason.is_(None), eligible_for_group_poll(),
+        Message.retracted_at.is_(None), Message.recalled_at.is_(None), Message.memory_hidden_at.is_(None),
+        previous,
+    ).values(
+        # A prior viewport can already have shown a pending item as history.
+        attention_state=case((Message.seen_at.is_(None), "missed"), else_="seen"),
+        handled_as="missed", handled_reason="接收连接已更换，停止等待回复",
+    ))
 
 
 async def current_worker_source(db: Any, window: Window, message_id: str | None) -> bool:

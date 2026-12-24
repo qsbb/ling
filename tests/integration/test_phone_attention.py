@@ -74,13 +74,15 @@ async def _phone(env):
     ('{"action":"look","index":2}', "stop"), ('{"action":"look","index":1}', "length"),
     ('{"action":"look","index":1,"send":true}', "stop"), ('invalid', "stop"),
 ])
-async def test_no_valid_selection_never_reads_or_sends(logged_in, monkeypatch, endpoint, selection, finish):
+async def test_no_valid_selection_never_reads_or_sends(logged_in, monkeypatch, endpoint, selection, finish, caplog):
     fake = await _prepare(logged_in, monkeypatch)
     await worker.handle_attention_tick({})
     assert not endpoint.requests
     mid, wid = await _enqueue(logged_in)
     endpoint.script.append(({"content": selection}, finish))
     await worker.handle_attention_tick({})
+    status = "leave" if selection == '{"action":"leave"}' else "invalid"
+    assert f"群通知暂未打开 status={status}" in caplog.text
     view = await _phone(logged_in)
     assert view.next_look_at and view.last_looked_at is None and view.last_result is None
     async with session_scope() as db:
@@ -304,7 +306,7 @@ async def test_phone_opens_only_under_its_window_policy(
 
 
 @pytest.mark.parametrize("route", ["default", "explicit", "primary_only"])
-async def test_group_notification_uses_only_configured_action_backup(logged_in, monkeypatch, endpoint, route):
+async def test_group_notification_uses_only_configured_action_backup(logged_in, monkeypatch, endpoint, route, caplog):
     from tests.integration.test_speech_routes import read, save
 
     fake = await _prepare(logged_in, monkeypatch)
@@ -322,6 +324,7 @@ async def test_group_notification_uses_only_configured_action_backup(logged_in, 
     endpoint.script.extend([PASS, LOOK, PASS])
     await worker.handle_attention_tick({})
     expected = route != "primary_only"
+    assert ("群通知暂未打开 status=error" in caplog.text) == (not expected)
     attempts = [req for req in endpoint.requests if "群通知" in req["messages"][1]["content"]]
     assert [req["model"] for req in attempts] == (["action-main", "action-backup"] if expected else ["action-main"])
     if expected:
