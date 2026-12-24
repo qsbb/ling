@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import logging
 import os
 import threading
@@ -18,6 +19,7 @@ from .git_runtime import ComposeRuntime
 from .git_source import GitSource, Refused, manifest
 
 LOG = logging.getLogger(__name__)
+CHECK_INTERVAL = 300
 
 
 class Executor:
@@ -32,6 +34,8 @@ class Executor:
         self.settings_file = source.root / "git-settings.json"
         # Never project a host-configured SSH URL, path or private clone credential.
         self.url = git_repository.DEFAULT if source.remote == git_repository.DEFAULT else None
+        self.auto_prepare = False
+        self.next_check = time.monotonic() + CHECK_INTERVAL
         self.view: dict[str, Any] = {}
         self.failure = "runtime"
 
@@ -42,6 +46,7 @@ class Executor:
             state=state,
             branch=self.source.branch,
             source_url=self.url,
+            auto_prepare=self.auto_prepare,
             generation=protocol.new_request_id(),
         )
         protocol.atomic_write_json(self.status / channel.STATE, self.view)
@@ -51,18 +56,30 @@ class Executor:
             self.status / channel.HEARTBEAT, {"at": protocol.iso_now(), "instance": self.instance}
         )
 
+    def _scope(self) -> str:
+        return hashlib.sha256((self.source.remote + "\0" + self.source.branch).encode()).hexdigest()
+
+    def _settings(self) -> None:
+        if not os.path.lexists(self.settings_file):
+            return
+        saved = protocol.read_json_file(self.settings_file)
+        if not saved or "url" not in saved:
+            raise Refused("request")
+        if saved["url"] is not None:
+            url = git_repository.normalize(saved["url"])
+            if url is None:
+                raise Refused("request")
+            self.source.select(url)
+            self.url = url
+        self.auto_prepare = saved.get("enabled") is True and saved.get("scope") == self._scope()
+
     def start(self) -> None:
         record = protocol.read_json_file(self.record)
         if not record or not protocol.is_full_commit(record.get("current")):
             raise Refused("runtime")
         old = protocol.read_json_file(self.status / channel.STATE) or {}
         interrupted = old.get("state") in channel.ACTIVE or os.path.lexists(self.request)
-        if os.path.lexists(self.settings_file):
-            saved = protocol.read_json_file(self.settings_file)
-            if not saved or not (url := git_repository.normalize(saved.get("url"))):
-                raise Refused("request")
-            self.source.select(url)
-            self.url = url
+        self._settings()
         self.view = record
         try:
             self.runtime.verify(record["current"])
@@ -152,6 +169,11 @@ class Executor:
             self.view = {"current": old, "target": target, "action": "apply"}
             self._replace(old, target, first=True)
 
+    def _prepare(self, old: str, target: str, info: dict[str, Any]) -> None:
+        self.emit("building" if info["web_changed"] else "preparing", **info)
+        self.failure = "build" if info["web_changed"] else "prepare"
+        self.source.prepare(target, None if info["web_changed"] else old)
+
     def process(self, body: dict[str, Any]) -> None:
         created = protocol.seconds_since(body.pop("created_at", None))
         if created is None or not -5 <= created <= 60 or not channel.matches(body, self.view):
@@ -161,16 +183,25 @@ class Executor:
         target = body.get("target")
         self.failure = "runtime"
         with protocol.FileLock(self.lock, blocking=False):
+            if action == "preparation":
+                self.runtime.verify(old)
+                settings = {"url": self.url, "enabled": body["enabled"], "scope": self._scope()}
+                protocol.atomic_write_json(self.settings_file, settings, mode=0o600)
+                self.auto_prepare = body["enabled"]
+                self.emit(self.view["state"])
+                return
             if action == "source":
                 url = git_repository.normalize(body["url"]) or git_repository.DEFAULT
                 self.runtime.verify(old)
                 protocol.atomic_write_json(self.settings_file, {"url": url}, mode=0o600)
                 self.source.select(url)
                 self.url = url
+                self.auto_prepare = False
                 self.emit(
                     "idle",
                     action=action,
                     reason=None,
+                    prepared=False,
                     checked_at=None,
                     target=None,
                     subjects=[],
@@ -181,6 +212,7 @@ class Executor:
             self.emit(
                 "checking" if action == "check" else "preparing",
                 target=target,
+                prepared=False,
                 action=action,
                 reason=None,
                 subjects=[],
@@ -196,7 +228,10 @@ class Executor:
                 if candidate == old:
                     self.emit("current")
                 elif self.source.compatible(old, candidate):
-                    self.emit("available")
+                    if self.auto_prepare:
+                        self._prepare(old, candidate, info)
+                        self._pin(candidate)
+                    self.emit("available", prepared=self.auto_prepare)
                 else:
                     self.emit("blocked", reason="incompatible")
                 return
@@ -205,9 +240,7 @@ class Executor:
                 info = self.source.changes(old, target)
                 if not self.source.compatible(old, target):
                     raise Refused("incompatible")
-                self.emit("building" if info["web_changed"] else "preparing", **info)
-                self.failure = "build" if info["web_changed"] else "prepare"
-                self.source.prepare(target, None if info["web_changed"] else old)
+                self._prepare(old, target, info)
             else:
                 self.source.verify(target)
             self._replace(old, target)
@@ -242,8 +275,27 @@ class Executor:
         items = [entry, *channel.jobs(self.status)][: channel.JOB_LIMIT]
         protocol.atomic_write_json(self.status / channel.JOBS, {"items": items})
 
+    def _queue_due_check(self) -> bool:
+        if not self.auto_prepare or time.monotonic() < self.next_check:
+            return False
+        if self.view["state"] in channel.ACTIVE | {"interrupted", "failed", "blocked"}:
+            return False
+        try:
+            channel.submit(
+                self.request.parent,
+                {
+                    "action": "check",
+                    "target": None,
+                    "current": self.view["current"],
+                    "generation": self.view["generation"],
+                },
+            )
+        except FileExistsError:
+            return False
+        return True
+
     def once(self) -> bool:
-        if not os.path.lexists(self.request):
+        if not os.path.lexists(self.request) and not self._queue_due_check():
             return False
         started = time.monotonic()
         before = self.view.copy()
@@ -266,6 +318,7 @@ class Executor:
                 self._log_result(before, started)
             except (OSError, protocol.ProtocolError):
                 LOG.warning("could not write Git update activity")
+        self.next_check = time.monotonic() + CHECK_INTERVAL
         if not protocol.remove_file(self.request):
             raise Refused("request")
         return True

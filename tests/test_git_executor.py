@@ -638,3 +638,62 @@ def test_rollback_recovery_preserves_history(inst):
     assert failed["history"] == before["history"]
     assert failed["jobs"][0]["message"] == channel.REASONS["recovered"]
     assert inst.runtime.switches[-2:] == [inst.base, latest]
+
+
+def test_preparation_is_opt_in_and_never_switches(inst):
+    target = inst.commit(WEB + "/src/app.ts", "new web")
+    inst.worker.next_check = 0
+    assert not inst.worker.once()
+    assert not inst.step("check", "available")["prepared"]
+    assert len(inst.built) == 1
+    assert configure(inst, action="preparation", enabled=True)["auto_prepare"]
+    inst.worker = Executor(inst.config, inst.source, inst.runtime)
+    inst.worker.start()
+    assert inst.view()["auto_prepare"]
+    inst.worker.next_check = 0
+    assert inst.worker.once()
+    view = inst.view()
+    assert view["prepared"] and view["can_apply"] and view["target"] == target
+    assert view["jobs"][0]["action"] == "check"
+    assert len(inst.built) == 2 and inst.runtime.switches == [inst.base]
+    assert not inst.worker.once()
+    inst.step("apply", "succeeded")
+    assert len(inst.built) == 2 and inst.runtime.switches == [inst.base, target]
+    assert not configure(inst, action="preparation", enabled=False)["auto_prepare"]
+    inst.worker.next_check = 0
+    assert not inst.worker.once()
+
+
+def test_source_switch_cancels_preparation_consent(inst):
+    inst.commit("src/app.py", "prepared")
+    assert configure(inst, action="preparation", enabled=True)["auto_prepare"]
+    inst.step("check", "available")
+    assert inst.view()["prepared"]
+    stale = inst.body("apply")
+    view = configure(inst, action="source", url="https://git.example.org/ling.git", trusted=True)
+    assert not view["auto_prepare"] and not view["prepared"] and not view["can_apply"]
+    inst.worker.next_check = 0
+    assert not inst.worker.once()
+    channel.submit(inst.requests, stale)
+    inst.worker.once()
+    assert inst.view()["message"] == channel.REASONS["request"]
+    assert inst.runtime.switches == [inst.base]
+    inst.worker = Executor(inst.config, inst.source, inst.runtime)
+    inst.worker.start()
+    assert not inst.view()["auto_prepare"]
+
+
+def test_prepare_failed_after_branch_moved(inst, monkeypatch):
+    inst.commit("src/app.py", "one")
+    configure(inst, action="preparation", enabled=True)
+    prepare = inst.source.prepare
+
+    def move(*args):
+        prepare(*args)
+        inst.commit("src/app.py", "two")
+
+    monkeypatch.setattr(inst.source, "prepare", move)
+    view = inst.step("check", "failed")
+    assert not view["can_apply"] and not view["prepared"]
+    assert view["message"] == channel.REASONS["changed"]
+    assert inst.runtime.live == inst.base

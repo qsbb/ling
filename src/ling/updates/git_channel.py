@@ -19,6 +19,7 @@ JOB_LIMIT = 10
 HEARTBEAT = "git-heartbeat.json"
 REQUEST = "git-request.json"
 REQUEST_FIELDS = {"action", "current", "target", "generation"}
+PREPARATION_FIELDS = {"action", "current", "generation", "enabled"}
 SOURCE_FIELDS = {"action", "current", "generation", "url", "trusted"}
 ACTIVE = frozenset({"checking", "preparing", "building", "switching", "verifying", "reverting"})
 STATES = ACTIVE | {
@@ -66,6 +67,8 @@ def supports_settings(state: dict[str, Any]) -> bool:
 
 
 def valid_settings(body: dict[str, Any]) -> bool:
+    if set(body) == PREPARATION_FIELDS:
+        return body["action"] == "preparation" and type(body["enabled"]) is bool
     if set(body) != SOURCE_FIELDS or body["action"] != "source":
         return False
     if body["url"] is None:
@@ -192,6 +195,11 @@ def status_view(
         "subjects": summary,
         "count": state.get("count") if type(state.get("count")) is int else 0,
         "web_changed": state.get("web_changed") is True,
+        "auto_prepare": state.get("auto_prepare") is True,
+        "prepared": active == "available" and state.get("prepared") is True,
+        "action": state.get("action")
+        if state.get("action") in ("apply", "rollback", "check", "source", "preparation")
+        else None,
         "source_url": git_repository.normalize(state.get("source_url")),
         "source_supported": valid and supports_settings(state),
         "source_changed": state.get("action") == "source" and active == "idle",
@@ -214,13 +222,18 @@ def matches(body: dict[str, Any], state: dict[str, Any]) -> bool:
     if not _sha(body["current"]) or body["current"] != state.get("current"):
         return False
     if settings:
+        if (
+            not supports_settings(state)
+            or state.get("source_supported", True) is not True
+            or state.get("state") in ACTIVE | {"interrupted"}
+        ):
+            return False
+        if body["action"] == "preparation":
+            return (
+                type(state.get("auto_prepare")) is bool and body["enabled"] != state["auto_prepare"]
+            )
         url = git_repository.normalize(body["url"]) or git_repository.DEFAULT
-        return bool(
-            supports_settings(state)
-            and state.get("source_supported", True) is True
-            and state.get("state") not in ACTIVE | {"interrupted"}
-            and url != state.get("source_url")
-        )
+        return bool(url != state.get("source_url"))
     if body["action"] == "check":
         return body["target"] is None
     if (

@@ -268,3 +268,21 @@ async def test_rollback_only_allows_registered_history(git_env: TestEnv, tmp_pat
     body["target"] = older
     assert (await client.post(POST, json=body, headers=HEADERS)).status_code == 202
     assert json.loads((tmp_path / "requests" / channel.REQUEST).read_text())["target"] == older
+
+
+async def test_prepare_setting_never_becomes_install(git_env: TestEnv, tmp_path: Path):
+    client = git_env.client
+    status = tmp_path / "status" / channel.STATE
+    state = json.loads(status.read_text())
+    state.update(source_url="https://github.com/qsbb/ling.git", auto_prepare=False)
+    protocol.atomic_write_json(status, state)
+    body = dict(action="preparation", generation=state["generation"], current=CURRENT, enabled=True)
+    endpoint = GET + "-settings"
+    for extra in ({"enabled": 1}, {"target": TARGET}, {"action": "apply"}):
+        assert (
+            await client.post(endpoint, json={**body, **extra}, headers=HEADERS)
+        ).status_code == 422
+    assert (await client.post(POST, json=body, headers=HEADERS)).status_code == 422
+    assert (await client.post(endpoint, json=body, headers=HEADERS)).status_code == 202
+    queued = json.loads((tmp_path / "requests" / channel.REQUEST).read_text())
+    assert queued["action"] == "preparation" and "target" not in queued
