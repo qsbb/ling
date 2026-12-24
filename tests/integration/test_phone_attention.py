@@ -301,3 +301,34 @@ async def test_phone_opens_only_under_its_window_policy(
         row = await session.get(Message, mid)
         assert row.attention_state == ("unseen" if local_defer else "seen")
     assert not any("send_" in i["action"] for i in fake.sent)
+
+
+@pytest.mark.parametrize("route", ["default", "explicit", "primary_only"])
+async def test_group_notification_uses_only_configured_action_backup(logged_in, monkeypatch, endpoint, route):
+    from tests.integration.test_speech_routes import read, save
+
+    fake = await _prepare(logged_in, monkeypatch)
+    main = {"provider_id": "fixture", "model_id": "action-main"}
+    pair = {**main, "fallback_provider_id": "fixture", "fallback_model_id": "action-backup"}
+    selected = {"default": {"mode": "default"}, "explicit": pair, "primary_only": main}[route]
+    client = logged_in.client
+    await save(
+        client, await read(client),
+        model_routing={"default_model": pair},
+        profiles=[{"profile": "life.action", **selected}],
+    )
+    mid, _ = await _enqueue(logged_in)
+    endpoint.fail_request = 1
+    endpoint.script.extend([PASS, LOOK, PASS])
+    await worker.handle_attention_tick({})
+    expected = route != "primary_only"
+    attempts = [req for req in endpoint.requests if "群通知" in req["messages"][1]["content"]]
+    assert [req["model"] for req in attempts] == (["action-main", "action-backup"] if expected else ["action-main"])
+    if expected:
+        assert attempts[0]["messages"] == attempts[1]["messages"]
+    assert all("仅供本群" not in str(req) for req in attempts)
+    async with session_scope() as db:
+        message = await db.get(Message, mid)
+        assert message.attention_state == ("seen" if expected else "unseen")
+    assert bool((await _phone(logged_in)).last_looked_at) == expected
+    assert not any(item["action"].startswith("send_") for item in fake.sent)
