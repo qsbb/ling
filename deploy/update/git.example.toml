@@ -1,0 +1,23 @@
+# 由宿主部署账号读取。配置和宿主工具都放在候选源码目录外。
+repository = "ssh://git@git.example.org/deploy/ling.git"
+branch = "main"
+builder = "ling-git-web:1"
+
+# 这三个目录互相独立。只有 requests 和 status 会挂给 API。
+root = "/srv/ling-git/private"
+requests = "/srv/ling-git/requests"
+status = "/srv/ling-git/status"
+install_lock = "/srv/ling/deploy/.ling-install.lock"
+
+# 现有只读源码快照部署，含所有叠加文件，顺序与当前部署一致。
+project = "ling"
+env_file = "/srv/ling/.env"
+compose_files = [
+  "/srv/ling/deploy/compose.image.yaml",
+  "/srv/ling/source.compose.json",
+]
+port = 6520
+initial_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+initial_snapshot = "/srv/ling/releases/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+# 现有启动器若会打印 GIT.md 中的就绪标记，可在切换后额外核对两个进程。
+require_boot_marker = false
