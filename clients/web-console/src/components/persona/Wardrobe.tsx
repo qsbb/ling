@@ -192,7 +192,7 @@ export function Wardrobe({ persona }: { persona?: string }) {
     event.preventDefault();
     const payload = outfitPayload(outfitDraft);
     if ('error' in payload) {
-      setError(explainError(new Error(payload.error)));
+      setError(explainError({ code: 'invalid_request', message: payload.error, retriable: false }));
       return;
     }
     setError(null);

@@ -525,7 +525,7 @@ export function WorldExtrasPanel({ practiceOwner = false }: { practiceOwner?: bo
     const { primary, backup } = selectedTargets(draft.draft_id);
     const problem = describeTargetProblem(primary, backup);
     if (problem || !primary) {
-      setError(explainError(new Error(problem ?? '先选主模型')));
+      setError(explainError({ code: 'invalid_request', message: problem ?? '先选主模型', retriable: false }));
       return;
     }
     setError(null);

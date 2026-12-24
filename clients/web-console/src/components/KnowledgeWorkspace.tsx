@@ -116,7 +116,7 @@ export function KnowledgeWorkspace({
     const title = String(form.get('topic')).trim();
     const body = String(form.get('claim')).trim();
     if (!title || !body) {
-      setError(explainError(new Error('主题和内容不能为空')));
+      setError(explainError({ code: 'invalid_request', message: '主题和内容不能为空', retriable: false }));
       return;
     }
     setSubmitting(true);

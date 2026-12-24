@@ -258,7 +258,7 @@ async function openRelations(
       const subjectId = decodeURIComponent(pathname.split('/')[4] ?? '');
       const section = url.searchParams.get('section');
       if (failDetail && section === 'memories') {
-        return route.fulfill(json({ error: { code: 'internal', message: '暂时无法读取记忆' } }, 503));
+        return route.fulfill(json({ error: { code: 'internal', message: '暂时无法读取记忆', detail: 'private-upstream-detail' } }, 503));
       }
       if (!store.some((row) => row.subject_id === subjectId)) return route.fulfill(json({
         error: { code: 'not_found', message: '身份不存在' },
@@ -525,11 +525,12 @@ describe('关系页：不再卡死（真浏览器）', () => {
     const { page, allowDetails } = await openRelations({ width: 1440, height: 900 }, { failDetail: true });
     const detail = page.getByTestId('subject-detail');
     await page.getByTestId('dossier-tab-memories').click();
-    await expect.poll(() => detail.innerText()).toContain('服务端内部错误');
+    await expect.poll(() => detail.innerText()).toContain('暂时无法读取记忆');
+    expect(await detail.innerText()).not.toContain('private-upstream-detail');
     await page.getByTestId('dossier-tab-events').click();
     await expect.poll(() => detail.innerText()).toContain('温暖的互动');
     await page.getByTestId('dossier-tab-memories').click();
-    expect(await detail.innerText()).toContain('服务端内部错误');
+    expect(await detail.innerText()).toContain('暂时无法读取记忆');
     allowDetails();
     await detail.getByRole('button', { name: '重试' }).click();
     await expect.poll(async () => detail.innerText()).toContain('第一条记忆');
