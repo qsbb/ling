@@ -158,6 +158,7 @@ jobs:
           tests/integration/test_inbound_diagnostic_status.py
           tests/integration/test_turn_mention_feedback.py
           tests/integration/test_memory_gist_retrieval.py
+          tests/integration/test_memory_object_evidence.py
           tests/integration/test_memory_gist_conditions.py
           tests/integration/test_memory_gist_cues.py
           tests/integration/test_memory_gist_exposure.py
@@ -171,9 +172,10 @@ jobs:
         run: pytest --durations=10 tests/integration/test_connector_runtime_multi_acceptance.py
         env:
           LING_TEST_MODE: "1"
-      - name: 群约定召回与桌面交付时序验收
+      - name: 群约定、桌面交付、消息接收与工具续写时序验收
         if: matrix.shard == 3
-        # 原样执行召回和桌面伴侣的真实截止，避免与同机并行测试争用资源。
+        # 保留召回、桌面交付和工具续写首帧的原有时限，避免与同机并行测试争用资源。
+        # 此处和第一组的 OneBot 用例共享实例锁键，分开在各自的数据库中串行执行。
         run: >-
           pytest --durations=10 -n 0
           tests/integration/test_shared_arrangements.py
@@ -182,6 +184,8 @@ jobs:
           tests/integration/test_memory_gist_source_cues.py
           tests/integration/test_desktop_tasks.py
           tests/integration/test_work_job_terms.py
+          tests/integration/test_onebot_intake.py
+          tests/integration/test_tools_turn_wiring.py::test_cancel_after_first_continuation_frame_keeps_tool_snapshot
         env:
           LING_TEST_MODE: "1"
       - name: 仪表盘首屏延迟验收
@@ -205,7 +209,7 @@ jobs:
           tests/integration/test_memory_gist_partial_delivery.py
           tests/integration/test_qqbot_self_recall.py
           tests/integration/test_worker_receipt_scheduler.py
-          tests/integration/test_onebot_fresh_fixture.py::test_authority_and_no_retry_after_model_or_send
+          tests/integration/test_onebot_fresh_fixture.py
           tests/integration/test_memory_policy.py::test_bad_published_payload_falls_back_to_defaults
           tests/integration/test_independent_activity.py::test_delivery_completion_keeps_actual_result_and_uses_default_bot_route
           tests/integration/test_independent_onebot.py::test_group_handoff_checks_bot_and_expiration_but_accepts_namespace
@@ -224,6 +228,7 @@ jobs:
           --ignore=tests/integration/test_inbound_diagnostic_status.py
           --ignore=tests/integration/test_turn_mention_feedback.py
           --ignore=tests/integration/test_memory_gist_retrieval.py
+          --ignore=tests/integration/test_memory_object_evidence.py
           --ignore=tests/integration/test_memory_gist_authority.py
           --ignore=tests/integration/test_memory_gist_choices.py
           --ignore=tests/integration/test_memory_gist_conditions.py
@@ -239,12 +244,14 @@ jobs:
           --ignore=tests/integration/test_shared_arrangements.py
           --ignore=tests/integration/test_desktop_tasks.py
           --ignore=tests/integration/test_work_job_terms.py
+          --ignore=tests/integration/test_onebot_intake.py
+          --deselect=tests/integration/test_tools_turn_wiring.py::test_cancel_after_first_continuation_frame_keeps_tool_snapshot
           --ignore=tests/integration/test_connector_runtime_multi_acceptance.py
           --deselect=tests/integration/test_media_read_execution.py::test_conversation_is_not_slowed_by_a_queued_job
           --deselect=tests/integration/test_media_read_execution.py::test_registration_returns_fast_while_video_is_held
           --deselect=tests/integration/test_dashboard_first_paint.py::test_dashboard_core_returns_while_diagnostics_are_still_waiting
           --deselect=tests/integration/test_dashboard_first_paint.py::test_one_timed_out_day_read_does_not_hold_the_phone_or_other_cards
-          --deselect=tests/integration/test_onebot_fresh_fixture.py::test_authority_and_no_retry_after_model_or_send
+          --ignore=tests/integration/test_onebot_fresh_fixture.py
           --deselect=tests/integration/test_memory_policy.py::test_bad_published_payload_falls_back_to_defaults
           --deselect=tests/integration/test_independent_activity.py::test_delivery_completion_keeps_actual_result_and_uses_default_bot_route
           --deselect=tests/integration/test_independent_onebot.py::test_group_handoff_checks_bot_and_expiration_but_accepts_namespace
