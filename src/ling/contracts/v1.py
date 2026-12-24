@@ -1998,6 +1998,7 @@ class ImageUpdateView(CompatModel):
     """
 
     schema_version: Literal["v1"] = SCHEMA_VERSION
+    git_mode: bool = False
     state: ImageUpdateState
     message: str
     checked_at: str | None = None

@@ -59,6 +59,7 @@ from ling.contracts.v1 import (
     ImageUpdateView,
 )
 from ling.ops import diagnostics as diag
+from ling.updates import git_channel
 from ling.updates import protocol as update_protocol
 from ling.updates.service import (
     REASON_IN_PROGRESS,
@@ -2989,6 +2990,66 @@ def _observe_update_job(job: dict[str, Any]) -> None:
                         "rollback_verified" if verified else "rollback_unconfirmed")
 
 
+def _git_mode(settings: Settings) -> bool:
+    return settings.git_update_enabled and not settings.update_enabled and not image_mode_active(settings)
+
+
+def _git_status(settings: Settings) -> dict[str, Any]:
+    if not _git_mode(settings):
+        raise LingError(ErrorCode.conflict, "Git 更新通道未启用", status_code=409)
+    return git_channel.status_view(
+        settings.update_status_dir,
+        settings.update_requests_dir,
+        build_commit(),
+        web_manifest_digest(settings.web_dist),
+    )
+
+
+@router.get("/version/git-update")
+async def git_update_status(
+    auth: guards.OwnerAuth, settings: SettingsDep, response: Response
+) -> dict[str, Any]:
+    """分支、提交摘要与更新操作仅对所有者开放。"""
+    response.headers["Cache-Control"] = "no-store"
+    return {**_git_status(settings), "version": current_version()}
+
+
+def _unique_fields(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError("duplicate field")
+    return result
+
+
+@router.post("/version/git-update-requests", status_code=202)
+async def request_git_update(
+    auth: OwnerWriteUpdate, settings: SettingsDep, request: Request, response: Response
+) -> dict[str, bool]:
+    response.headers["Cache-Control"] = "no-store"
+    _require_update_confirmation(request)
+    raw = await _read_update_body(request)
+    try:
+        body = json.loads(raw.decode("utf-8"), object_pairs_hook=_unique_fields)
+    except (ValueError, RecursionError):
+        body = None
+    if not isinstance(body, dict) or set(body) != git_channel.REQUEST_FIELDS:
+        raise LingError(ErrorCode.invalid_request, "Git 更新请求格式无效", status_code=422)
+    view = _git_status(settings)
+    if not git_channel.matches(body, view) or not view["can_" + body["action"]]:
+        raise LingError(ErrorCode.conflict, "更新状态已变化，请重新检查", status_code=409)
+    if not _image_limiter(request).allow(auth.user.id):
+        raise _image_error("rate_limited")
+    try:
+        git_channel.submit(settings.update_requests_dir, body)
+    except FileExistsError as exc:
+        raise LingError(ErrorCode.conflict, "已有更新任务，请稍候", status_code=409) from exc
+    except OSError as exc:
+        raise LingError(
+            ErrorCode.provider_unavailable, "暂时无法提交更新任务", status_code=503
+        ) from exc
+    return {"queued": True}
+
+
 @router.get("/version/image-update")
 async def image_update_status(
     auth: CurrentAuth,
@@ -3018,7 +3079,7 @@ async def image_update_status(
     if check and check.check_id and check.state in ("ok", "failed"):
         _observe_update(diag.digest_ref("update_check:" + check.check_id), "update_check",
                         "succeeded" if check.state == "ok" else "failed", "registry", check.reason or "")
-    return view
+    return view.model_copy(update={"git_mode": True}) if _git_mode(settings) else view
 
 
 @router.post("/version/image-update-requests", status_code=201)

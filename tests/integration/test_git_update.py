@@ -1,0 +1,159 @@
+"""PostgreSQL + ASGI owner controls for the Git update channel."""
+
+from __future__ import annotations
+
+import dataclasses
+import hashlib
+import json
+from pathlib import Path
+
+import pytest
+
+from ling.domains.identity.service import IdentityService
+from ling.infra.db import session_scope
+from ling.updates import git_channel as channel
+from ling.updates import protocol
+from tests.integration.conftest import TestEnv
+
+pytestmark = pytest.mark.w0_web
+GET = "/v1/version/git-update"
+POST = GET + "-requests"
+HEADERS = {"Origin": "http://testserver", "X-Ling-Update": "1"}
+CURRENT = "a" * 40
+TARGET = "b" * 40
+PREVIOUS = "c" * 40
+
+
+@pytest.fixture
+def git_env(logged_in: TestEnv, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> TestEnv:
+    monkeypatch.setenv("LING_COMMIT", CURRENT)
+    monkeypatch.delenv("LING_RUN_MIGRATIONS", raising=False)
+    monkeypatch.delenv("LING_APP_IMAGE", raising=False)
+    status = tmp_path / "status"
+    status.mkdir()
+    (tmp_path / "requests").mkdir()
+    web = tmp_path / "web"
+    web.mkdir()
+    manifest = web / ".ling-web-manifest.json"
+    manifest.write_text('{"schema":1}')
+    logged_in.app.state.settings = dataclasses.replace(
+        logged_in.settings,
+        git_update_enabled=True,
+        update_enabled=False,
+        update_requests_dir=tmp_path / "requests",
+        update_status_dir=status,
+        web_dist=web,
+    )
+    instance = protocol.new_request_id()
+    protocol.atomic_write_json(
+        status / channel.HEARTBEAT, {"instance": instance, "at": protocol.iso_now()}
+    )
+    protocol.atomic_write_json(
+        status / channel.STATE,
+        {
+            "instance": instance,
+            "generation": protocol.new_request_id(),
+            "current": CURRENT,
+            "previous": PREVIOUS,
+            "target": TARGET,
+            "state": "available",
+            "manifest": hashlib.sha256(manifest.read_bytes()).hexdigest(),
+            "count": 1,
+            "subjects": ["修复显示"],
+            "branch": "main",
+            "repository": "not-public",
+        },
+    )
+    return logged_in
+
+
+@pytest.mark.parametrize(
+    ("action", "target"), [("check", None), ("apply", TARGET), ("rollback", PREVIOUS)]
+)
+async def test_queue(git_env: TestEnv, tmp_path: Path, action: str, target: str | None):
+    client = git_env.client
+    probe = (await client.get("/v1/version/image-update")).json()
+    assert probe["git_mode"] is True and probe["image_mode"] is False
+    res = await client.get(GET)
+    assert res.headers["cache-control"] == "no-store" and "not-public" not in res.text
+    view = res.json()
+    assert view["can_apply"] and view["can_rollback"] and view["subjects"] == ["修复显示"]
+    body = dict(action=action, current=CURRENT, target=target, generation=view["generation"])
+    assert (await client.post(POST, json=body, headers=HEADERS)).status_code == 202
+    assert (await client.post(POST, json=body, headers=HEADERS)).status_code == 409
+    saved = json.loads((tmp_path / "requests" / channel.REQUEST).read_text())
+    assert protocol.parse_iso_timestamp(saved.pop("created_at")) and saved == body
+    queued = (await client.get(GET)).json()
+    assert queued["queued"] and not any(
+        queued["can_" + key] for key in ("check", "apply", "rollback")
+    )
+
+
+async def test_refuse_unconfirmed_or_stale(
+    git_env: TestEnv, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    client = git_env.client
+    view = (await client.get(GET)).json()
+    body = dict(action="apply", current=CURRENT, target=TARGET, generation=view["generation"])
+    for key, code in (("Origin", 403), ("X-Ling-Update", 422)):
+        request = client.build_request("POST", POST, json=body, headers=HEADERS)
+        del request.headers[key]
+        assert (await client.send(request)).status_code == code
+    assert (
+        await client.post(POST, json=body, headers={**HEADERS, "Origin": "http://foreign.example"})
+    ).status_code == 403
+    for extra in (
+        {"target": PREVIOUS},
+        {"current": PREVIOUS},
+        {"generation": protocol.new_request_id()},
+        {"action": "rollback"},
+        {"action": []},
+        {"action": "check"},
+        {"branch": "other"},
+    ):
+        assert (await client.post(POST, json={**body, **extra}, headers=HEADERS)).status_code in (
+            409,
+            422,
+        )
+    raw = json.dumps(body).replace("{", '{"target":null,', 1)
+    assert (
+        await client.post(
+            POST, content=raw, headers={**HEADERS, "Content-Type": "application/json"}
+        )
+    ).status_code == 422
+    monkeypatch.setenv("LING_COMMIT", PREVIOUS)
+    assert not (await client.get(GET)).json()["matches"]
+    monkeypatch.setenv("LING_COMMIT", CURRENT)
+    (tmp_path / "web" / ".ling-web-manifest.json").write_text('{"schema":1,"extra":1}')
+    assert not (await client.get(GET)).json()["can_apply"]
+    assert (await client.post(POST, json=body, headers=HEADERS)).status_code == 409
+    (tmp_path / "status" / channel.HEARTBEAT).unlink()
+    assert (await client.get(GET)).json()["online"] is False
+    assert not list((tmp_path / "requests").iterdir())
+
+
+async def test_modes_mutually_exclusive(git_env: TestEnv, monkeypatch: pytest.MonkeyPatch):
+    client = git_env.client
+    settings = git_env.app.state.settings
+    for replacement in ({"git_update_enabled": False}, {"update_enabled": True}):
+        git_env.app.state.settings = dataclasses.replace(settings, **replacement)
+        assert (await client.get(GET)).status_code == 409
+    git_env.app.state.settings = settings
+    monkeypatch.setenv("LING_RUN_MIGRATIONS", "0")
+    assert (await client.get(GET)).status_code == 409
+    assert not (await client.get("/v1/version/image-update")).json()["git_mode"]
+
+
+async def test_member_cannot_read_branch_or_write(git_env: TestEnv):
+    async with session_scope() as session:
+        await IdentityService(session).create_user(
+            username="member-git", password="test-password", role="member"
+        )
+    client = git_env.client
+    assert (
+        await client.post(
+            "/v1/auth/login", json={"username": "member-git", "password": "test-password"}
+        )
+    ).status_code == 200
+    assert (await client.get(GET)).status_code == 403
+    assert (await client.post(POST, headers=HEADERS, json={})).status_code == 403

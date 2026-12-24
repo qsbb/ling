@@ -350,6 +350,7 @@ class Settings:
     # 目录，并读取宿主执行器写的 status 目录。真正的部署由宿主上的
     # deploy/update/executor.py 独立完成（见 deploy/update/README.md）。
     update_enabled: bool = field(default_factory=lambda: _bool("LING_UPDATE_ENABLED", False))
+    git_update_enabled: bool = field(default_factory=lambda: _bool("LING_GIT_UPDATE_ENABLED", False))
     update_requests_dir: Path = field(
         default_factory=lambda: Path(
             os.environ.get("LING_UPDATE_REQUESTS_DIR", "/run/ling-update/requests")
