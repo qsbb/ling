@@ -40,7 +40,7 @@
    python3 -m deploy.update.git_executor /etc/ling-git.toml --bootstrap "$TARGET"
    ```
 
-   首次切换允许引入 `deploy/update/` 下的工具。执行器追加独立 Compose 文件，设置 `LING_GIT_UPDATE_ENABLED=1`、`LING_UPDATE_ENABLED=0`，清空镜像通道信号，并只给 API 挂载可写 requests、只读 status。切换仅重建 API 和 worker，不拉取新运行镜像。首次切换失败会尝试恢复初始快照。
+   首次切换允许引入 `deploy/update/` 下的工具，并允许更新视图契约仅新增默认关闭的可选字段 `git_mode`。执行器追加独立 Compose 文件，设置 `LING_GIT_UPDATE_ENABLED=1`、`LING_UPDATE_ENABLED=0`，清空镜像通道信号，并只给 API 挂载可写 requests、只读 status。切换仅重建 API 和 worker，不拉取新运行镜像。首次切换失败会尝试恢复初始快照。
 
 5. 初始化成功后按实际路径核对 [服务单元](ling-git-update.service)。使用 systemd 时按下列方式启动，其他服务管理器使用相同的账号、工作目录、环境和启动命令。
 

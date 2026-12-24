@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import shutil
 import subprocess
@@ -16,6 +17,7 @@ from ling.updates.protocol import is_full_commit
 
 WEB = "clients/web-console"
 MANIFEST = ".ling-web-manifest.json"
+UPDATE_SCHEMA = "contracts/v1/ImageUpdateView.schema.json"
 VERIFY = Path(__file__).resolve().parents[1] / "web_manifest.py"
 INPUTS = (
     "src",
@@ -131,7 +133,23 @@ class GitSource:
 
     def compatible(self, current: str, target: str, *, bootstrap: bool = False) -> bool:
         paths = (*PROTECTED, ":(exclude)deploy/update/**") if bootstrap else PROTECTED
-        return not self.git("diff", "--name-only", current, target, "--", *paths)
+        changes = self.git("diff", "--no-renames", "--name-only", current, target, "--", *paths)
+        if not changes:
+            return True
+        if not bootstrap or changes != UPDATE_SCHEMA:
+            return False
+        # Installing this channel adds exactly one optional probe field. Keep the
+        # normal contract gate, including for any other change in the same file.
+        try:
+            before = json.loads(self.git("show", f"{current}:{UPDATE_SCHEMA}"))
+            after = json.loads(self.git("show", f"{target}:{UPDATE_SCHEMA}"))
+        except (ValueError, subprocess.CalledProcessError):
+            return False
+        props = before.get("properties") if isinstance(before, dict) else None
+        if not isinstance(props, dict) or "git_mode" in props:
+            return False
+        props["git_mode"] = {"default": False, "title": "Git Mode", "type": "boolean"}
+        return json.dumps(before, sort_keys=True) == json.dumps(after, sort_keys=True)
 
     def _build(self, root: Path) -> None:
         # The builder already contains the frozen node_modules. No repository

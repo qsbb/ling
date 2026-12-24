@@ -958,6 +958,11 @@
       "title": "Enabled",
       "type": "boolean"
     },
+    "git_mode": {
+      "default": false,
+      "title": "Git Mode",
+      "type": "boolean"
+    },
     "image_mode": {
       "deprecated": true,
       "title": "Image Mode",

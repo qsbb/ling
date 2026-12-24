@@ -439,3 +439,30 @@ def test_request_expiry_and_archive_reject_links(inst):
     inst.step("check", "available")
     assert inst.step("apply", "failed")["message"] == channel.REASONS["prepare"]
     assert inst.runtime.switches == [inst.base]
+
+
+def test_bootstrap_accepts_only_the_optional_git_mode_contract(inst):
+    path = "contracts/v1/ImageUpdateView.schema.json"
+    original = {"properties": {"image_mode": {"type": "boolean"}}, "required": ["image_mode"]}
+    old = inst.commit(path, json.dumps(original))
+    props = {
+        **original["properties"],
+        "git_mode": {"title": "Git Mode", "type": "boolean", "default": False},
+    }
+    updated = {**original, "properties": props}
+    candidate = inst.commit(path, json.dumps(updated))
+    assert inst.source.fetch() == candidate
+    assert not inst.source.compatible(old, candidate)
+    assert inst.source.compatible(old, candidate, bootstrap=True)
+    for invalid in (
+        {**updated, "required": ["image_mode", "git_mode"]},
+        {**updated, "properties": {**props, "image_mode": {"type": "string"}}},
+        {**updated, "properties": {**props, "git_mode": {**props["git_mode"], "default": True}}},
+    ):
+        candidate = inst.commit(path, json.dumps(invalid))
+        assert inst.source.fetch() == candidate
+        assert not inst.source.compatible(old, candidate, bootstrap=True)
+    inst.commit(path, json.dumps(updated))
+    another = inst.commit("contracts/v1/Other.schema.json", "{}")
+    assert inst.source.fetch() == another
+    assert not inst.source.compatible(old, another, bootstrap=True)
