@@ -187,6 +187,41 @@ async def test_continue_same_assignment_after_four_calls_and_stop_at_parent_limi
     assert not await children.advance(e.settings, Model())
 
 
+async def test_another_child_spends_the_last_call_during_follow_up_decision(logged_in):
+    e = logged_in
+    wid, ref, aid = await start(e, budget=7)
+    await child(e, "return", "先完成的报告")
+    await decide(e, "delegate", runner="internal", text="另做标点核对", ref=ref)
+
+    async def after_snapshot():
+        last = await child(e, "return", "标点已经核对")
+        assert last["remaining"] == 0
+        return dict(action="follow_up", target=aid, text="请补上原句")
+
+    parent = Model(after_snapshot)
+    assert await advance(e.settings, parent)
+    assert "follow_up" in parent.inputs[0]["动作"]
+    async with session_scope() as db:
+        original = await db.get_one(WorkAttempt, aid)
+        assert original.state == "returned" and original.receipt["report"] == "先完成的报告"
+    assert (await get(e, wid))["spent"] == 7
+    assert not await children.advance(e.settings, Model())
+
+
+async def test_pending_child_cannot_call_after_spending_parent_budget(logged_in):
+    e = logged_in
+    wid, _, aid = await start(e, budget=5)
+    for remaining, term in ((1, "全文"), (0, "原文")):
+        assert (await child(e, "check", term))["remaining"] == remaining
+    model = Model(dict(action="return", text="不应调用"))
+    assert not await children.advance(e.settings, model)
+    assert not model.inputs
+    async with session_scope() as db:
+        job = await db.get_one(WorkAttempt, aid)
+        assert job.state == "budget" and job.package["calls"] == 2
+    assert (await get(e, wid))["spent"] == 5
+
+
 async def test_read_back_the_first_adopted_report_after_the_visible_page_fills(logged_in):
     e = logged_in
     await configure(e, internal=True, budget=80)
