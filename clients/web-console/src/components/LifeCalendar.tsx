@@ -89,6 +89,7 @@ function LifeCalendarPanel({today, onTodayChange}: CalendarSync) {
   const [dayTimeline, setDayTimeline] = useState<LifeTimelineOut | null>(null);
   const [dayError, setDayError] = useState('');
   const [showDayTimeline, setShowDayTimeline] = useState(false);
+  const [scheduleChange, setScheduleChange] = useState(0);
   const [busy, setBusy] = useState(false);
   const [editing, setEditing] = useState<CalendarEntry>();
   const [kind, setKind] = useState<CalendarKind>('intent');
@@ -117,7 +118,7 @@ function LifeCalendarPanel({today, onTodayChange}: CalendarSync) {
       if (live) { setData(null); setError(explainError(cause).reason); }
     });
     return () => { live = false; };
-  }, [month, change, today?.revision]);
+  }, [month, change, today?.revision, scheduleChange]);
 
   useEffect(() => {
     if (!showDayTimeline || !selected) return;
@@ -257,6 +258,7 @@ function LifeCalendarPanel({today, onTodayChange}: CalendarSync) {
           <LifeTimelinePanel key={dayTimeline.display_date} title="当天时间轴" timeline={dayTimeline}
             onTimelineChange={next => {
               if (next.display_date !== selected) return;
+              if (next.revision !== dayTimeline.revision) setScheduleChange(v => v + 1);
               setDayTimeline(next);
               if (next.display_date === today?.display_date) onTodayChange?.(next);
             }} />

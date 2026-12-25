@@ -640,6 +640,7 @@ export interface OutlineJobView {
   note: string;
   jobId: string | null;
   retryable?: boolean;
+  needsRead?: boolean;
   revision?: number;
 }
 
@@ -664,6 +665,7 @@ export function outlineViewFromError(error: unknown): OutlineJobView {
     phase: 'error',
     note: submitFailureCopy(error),
     jobId: null,
+    ...(error instanceof ApiError && [409, 422].includes(error.status) ? {needsRead: true} : {}),
     retryable: error instanceof ApiError ? error.status === 0 || error.status >= 500 : true,
   };
 }

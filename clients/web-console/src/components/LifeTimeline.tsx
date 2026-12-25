@@ -631,7 +631,9 @@ export function LifeTimeline({ timeline, now, defaultCollapsed, onRetry }: LifeT
             <div className="tl-plans">
               {timeline.segments.length > 0 ? (
                 <>
-                  <h3 className="tl-plans__title">{timeline.action?.position === 'tomorrow' ? '明日计划' : '当天计划'}</h3>
+                  <h3 className="tl-plans__title">
+                    {timeline.action?.position === 'tomorrow' ? '明日计划' : timeline.action ? '今日计划' : '当天计划'}
+                  </h3>
                   <TimelineTrack
                     segments={timeline.segments}
                     bySegment={merged.bySegment}
@@ -686,11 +688,12 @@ export interface GenerateScheduleButtonProps {
   heading?: React.ReactNode;
   label?: string;
   check?: boolean;
+  currentResult?: boolean;
   onDismiss?: () => void;
 }
 
 export function GenerateScheduleButton({
-  planDay, action, busy, status, statusTone, onGenerate, forcePrompt, heading, label, check, onDismiss,
+  planDay, action, busy, status, statusTone, onGenerate, forcePrompt, heading, label, check, currentResult, onDismiss,
 }: GenerateScheduleButtonProps) {
   const [confirming, setConfirming] = useState(false);
   const primary = useRef<HTMLButtonElement>(null);
@@ -732,7 +735,7 @@ export function GenerateScheduleButton({
         </div>
       ) : status ? (
         <div className={`tl-gen__status tl-gen__status--${statusTone}`}
-          data-testid="tl-generate-status" data-tone={statusTone} role="status" aria-live="polite">
+          data-testid="tl-generate-status" data-tone={statusTone} data-current={currentResult} role="status" aria-live="polite">
           <span>{status}</span>
           {onDismiss && <button type="button" className="ghost-button" onClick={onDismiss} aria-label="收起结果">×</button>}
         </div>
@@ -794,22 +797,28 @@ export function ScheduleHeader({timeline, heading, client = api, onChange, aslee
   const target = later ? '明天的安排' : asleep ? '醒来后的安排和今晚的作息' : '今天余下的安排';
   const zone = timeline.actor_timezone !== timeline.display_timezone || timeline.display_date !== scope.plan_day
     ? `按她当地时间 ${scope.plan_day}（${timeline.actor_timezone}）。` : '';
-  const label = readFailed ? '重新读取' : busy ? (view.phase === 'submitting' ? '正在提交…' : '正在规划…')
+  const reread = readFailed || !!view.needsRead;
+  const label = reread ? '重新读取' : busy ? (view.phase === 'submitting' ? '正在提交…' : '正在规划…')
     : unknown ? '查看进度' : retry ? '重试提交' : verb + (later ? '明天的' : '') + '日程';
-  const refreshed = view.phase === 'ready' && view.revision === scope.revision && timeline.plan_day === scope.plan_day;
+  const refreshed = !readFailed && view.phase === 'ready' && view.revision === scope.revision
+    && timeline.plan_day === scope.plan_day && timeline.revision === view.revision;
   const added = refreshed ? timeline.segments.filter(s => s.plan_day === scope.plan_day && s.revision === scope.revision && !s.anchor_kind && s.is_leaf) : [];
-  const note = readFailed ? '任务已结束，未能读取最新安排。当前仍显示旧内容。' :
+  const note = readFailed ? '未能读取最新安排，当前仍显示旧内容。' :
     added.length ? `${view.note} 本次更新包括${added.slice(0, 2).map(s => s.title).join('、')}。` : view.note;
   const error = readFailed || unknown || view.phase === 'failed' || view.phase === 'error';
   return <GenerateScheduleButton
     key={scope.plan_day + '/' + scope.revision}
     planDay={scope.plan_day} action={review ? 'regenerate' : 'generate'} heading={heading} label={label}
-    busy={busy} check={readFailed || unknown || retry} status={busy ? null : note}
+    busy={busy} check={reread || unknown || retry} status={busy ? null : note} currentResult={refreshed}
     statusTone={error ? 'error' : 'info'}
     forcePrompt={`${zone}${review ? '重新考虑' : '规划'}${target}？会保留已开始的时段和确认的约定。她可以留白${review ? '，也可以不改' : ''}。${asleep ? '这次不会叫醒她。' : ''}`}
-    {...(!unknown && !readFailed && !retry ? {onDismiss: () => setView(OUTLINE_IDLE_VIEW)} : {})}
+    {...(!unknown && !reread && !retry ? {onDismiss: () => setView(OUTLINE_IDLE_VIEW)} : {})}
     onGenerate={() => {
-      if (readFailed) { void reload(); return; }
+      if (reread) {
+        if (view.needsRead) setView(OUTLINE_IDLE_VIEW);
+        void reload();
+        return;
+      }
       if (unknown && view.jobId) { void scheduler.resume(view.jobId); return; }
       setView({phase: 'submitting', note: OUTLINE_SUBMITTING_NOTE, jobId: null});
       if (retry) void scheduler.retry();

@@ -662,3 +662,13 @@
 
 .life-plan-copy { min-width: 0; overflow-wrap: anywhere; }
 .life-plan-detail { margin: 3px 0; font-size: 13px; color: var(--ink-soft); line-height: 1.65; overflow-wrap: anywhere; }
+
+
+.life-today:has(.tl-gen__status[data-current="true"]) li[data-latest="true"] .life-day-list__line i {
+  background: var(--ok);
+  border-color: var(--ok);
+  box-shadow: 0 0 0 4px var(--ok-soft);
+}
+.life-today:has(.tl-gen__status[data-current="true"]) li[data-latest="true"] strong {
+  color: var(--ok);
+}

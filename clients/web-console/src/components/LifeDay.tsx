@@ -234,7 +234,9 @@ export function LifeDay({ timeline, timelineFailed = false, fallbackCurrent, res
                 const night = segment.anchor_kind === 'sleep';
                 const zone = timeline.display_timezone;
                 return (
-                  <li key={segment.segment_id} data-phase={phase} data-testid={`life-plan-${segment.segment_id}`}>
+                  <li key={segment.segment_id} data-phase={phase} data-testid={`life-plan-${segment.segment_id}`}
+                    data-latest={segment.plan_day === timeline.action?.plan_day && segment.source === 'model'
+                      && segment.revision === timeline.revision}>
                     <time>{night && segment.continues_from_previous_day
                       ? <>前一天<br />{formatInZone(segment.start_at, zone)}</>
                       : formatInZone(segment.display_start_at, zone)}</time>

@@ -813,22 +813,22 @@ describe('真实浏览器：生活时间轴与总览两块', () => {
  * 1. 空计划下按钮就是「生成今天的日程」，目标是时间轴给的 `plan_day`
  *    （**不是**浏览器今天：夹具里 display_date=11-08、plan_day=11-07）；
  * 2. 双重点击只 POST 一次；
- * 3. ready 之后按钮变「重新生成」，点了要先确认（force 只在确认后发）；
+ * 3. ready 之后按钮变「刷新日程」，点了要先确认（force 只在确认后发）；
  * 4. 生成条在 375 / 1440 下都不横向溢出。
  */
 describe('真实浏览器：手动生成日程', () => {
   it(
-    '1440：空计划 → 点一次 → 正在生成 → ready → 按钮变重新生成（含确认与只发一次）',
+    '1440：空计划 → 点一次 → 正在生成 → ready → 按钮变刷新日程（含确认与只发一次）',
     async (ctx) => {
       if (skip(ctx)) return;
       // 提交之前一律是空计划（按钮 = 生成）；提交之后（终态重读）是 ready 的计划。
       // 不用"第 n 次读取"计数：React 严格模式下开发环境会读两次。
       const posted = { value: false };
       const generated = {
-        ...TIMELINE,
+        ...TIMELINE, revision: 1,
         segments: [...TIMELINE.segments, {
           ...TIMELINE.segments[3]!,
-          segment_id: 'generated-reading', detail: '接着读上次标记的章节。',
+          segment_id: 'generated-reading', revision: 1, detail: '接着读上次标记的章节。',
           title: '读一会儿书',
           display_end_at: new Date(Date.now() + 60 * 60 * 1000).toISOString(),
         }],
@@ -875,7 +875,7 @@ describe('真实浏览器：手动生成日程', () => {
         request_id: expect.any(String),
       });
 
-      // 轮询到 ready → 按钮变「重新生成」，状态是人话。
+      // 轮询到 ready → 按钮变「刷新日程」，状态是人话。
       await expect
         .poll(() => button.getAttribute('data-action'), { timeout: 15_000 })
         .toBe('regenerate');
@@ -887,6 +887,12 @@ describe('真实浏览器：手动生成日程', () => {
       expect(mock.calls.timelineReads).toBeGreaterThanOrEqual(2); // 终态后重读了时间轴
       await expect.poll(() => page.locator('.life-today').innerText()).toContain('读一会儿书');
       await expect.poll(() => page.locator('.life-today').innerText()).toContain('接着读上次标记的章节。');
+
+      const changes = page.locator('.life-today:has([data-current="true"]) li[data-latest="true"]');
+      expect(await changes.count()).toBe(1);
+      expect(await changes.innerText()).toContain('读一会儿书');
+      await page.getByRole('button', {name: '收起结果'}).click();
+      expect(await changes.count()).toBe(0);
 
       // 重排：点一下先出确认条，**没确认之前不发请求**。
       const before = mock.calls.posts.length;
@@ -932,6 +938,11 @@ describe('真实浏览器：手动生成日程', () => {
       // 不显示原因码，也不说成功。
       expect(await page.content()).not.toContain('budget_exhausted');
       await assertNoHorizontalOverflow(page, 'life 375 409 状态', ['page', 'timeline', 'generate']);
+      expect(await button.innerText()).toContain('重新读取');
+      const beforeRead = mock.calls.timelineReads;
+      await button.click();
+      await expect.poll(() => mock.calls.timelineReads).toBeGreaterThan(beforeRead);
+      expect(mock.calls.posts).toHaveLength(1);
     },
     TIMEOUT,
   );
