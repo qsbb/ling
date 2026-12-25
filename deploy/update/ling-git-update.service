@@ -11,7 +11,7 @@ WorkingDirectory=/opt/ling-git
 Environment=PYTHONPATH=/opt/ling-git/src
 Environment=PYTHONDONTWRITEBYTECODE=1
 Environment="GIT_SSH_COMMAND=ssh -o BatchMode=yes -o StrictHostKeyChecking=yes"
-ExecStart=/usr/bin/python3 -m deploy.update.git_executor /etc/ling-git.toml
+ExecStart=/usr/bin/python3 -B -m deploy.update.git_supervisor /etc/ling-git.toml
 Restart=on-failure
 RestartSec=5
 TimeoutStopSec=60

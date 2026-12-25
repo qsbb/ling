@@ -52,6 +52,7 @@ REASONS = {
     "web_dependencies": "网页构建依赖有变化，请先更新宿主构建镜像",
     "contract": "接口契约有变化，尚未确认现有客户端兼容",
     "deployment": "部署配置有变化，请先核对宿主部署",
+    "tool_restored": "新更新服务未通过启动核对，已恢复原更新服务。应用未切换。",
     "host_tool": "目标包含宿主工具变更，请先接入匹配的更新服务",
     "schema": "数据库迁移不在当前更新器已验证的范围内，服务未切换",
     "bridge": "这次要升级日程数据，请管理员先接入支持备份和迁移的启动器",
@@ -270,6 +271,15 @@ def status_view(
         "history": local,
         "catalog_supported": valid and not bridge and "releases" in state,
         "releases": catalog,
+        "can_tools": bool(
+            ready
+            and active == "blocked"
+            and not bridge
+            and reason == "host_tool"
+            and state.get("tools_ready") is True
+            and target
+            and target != running
+        ),
         "can_catalog": ready and not bridge and "releases" in state,
         "can_stage": ready and not bridge and bool(eligible),
         "can_restore": ready and not bridge and active == "staged" and target in eligible,
@@ -302,6 +312,7 @@ def status_view(
             "check",
             "source",
             "preparation",
+            "tools",
             "catalog",
             "stage",
             "restore",
@@ -371,6 +382,12 @@ def matches(body: dict[str, Any], state: dict[str, Any]) -> bool:
         or body["target"] == body["current"]
     ):
         return False
+    if body["action"] == "tools":
+        return (
+            state.get("state") == "blocked"
+            and body["target"] == state.get("target")
+            and (state.get("can_tools") is True or state.get("tools_ready") is True)
+        )
     if body["action"] in ("stage", "restore"):
         if state.get("state") in ACTIVE or not any(
             row["commit"] == body["target"] and row["eligible"] for row in releases(state)

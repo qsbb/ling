@@ -15,7 +15,7 @@ from typing import Any
 from ling.updates import git_channel as channel
 from ling.updates import git_repository, protocol
 
-from . import git_backup, git_chain, git_environment, git_plan, git_schema
+from . import git_backup, git_chain, git_environment, git_plan, git_schema, git_supervisor
 from .git_progress import progress
 from .git_runtime import ComposeRuntime
 from .git_source import INPUTS, GitSource, Refused, manifest
@@ -46,6 +46,8 @@ class Executor:
         self.view: dict[str, Any] = {}
         self.guard: dict[str, Any] = {}
         self.transition = Transition(self)
+        self.tool_tree = ""
+        self.handoff = False
         self.failure = "runtime"
 
     def emit(self, state: str, **fields: Any) -> None:
@@ -419,6 +421,23 @@ class Executor:
         self.failure = "runtime"
         self.runtime.chain = []
         with protocol.FileLock(self.lock, blocking=False):
+            if action == "tools":
+                self.runtime.verify(old)
+                self._pin(target)
+                if (
+                    self.source.remote != git_repository.DEFAULT
+                    or not self.tool_tree
+                    or git_supervisor.available(self.source.root, target) != self.tool_tree
+                ):
+                    raise Refused("host_tool")
+                self.emit("preparing", action=action, reason=None, tools_ready=False)
+                protocol.atomic_write_json(
+                    self.source.root / "tool-request.json",
+                    {"target": target, "tree": self.tool_tree, "current": old},
+                    mode=0o600,
+                )
+                self.handoff = True
+                return
             if action == "preparation":
                 self.runtime.verify(old)
                 settings = {"url": self.url, "enabled": body["enabled"], "scope": self._scope()}
@@ -435,6 +454,7 @@ class Executor:
                 self.auto_prepare = False
                 self.emit(
                     "idle",
+                    tools_ready=False,
                     action=action,
                     releases=None,
                     reason=None,
@@ -455,6 +475,7 @@ class Executor:
                 return
             self.emit(
                 "checking" if action in ("check", "catalog") else "preparing",
+                tools_ready=False,
                 releases=self.view.get("releases") if action in ("stage", "restore") else None,
                 target=target,
                 prepared=False,
@@ -504,7 +525,14 @@ class Executor:
                         prepared=self.auto_prepare and action == "check",
                     )
                 else:
-                    self.emit("blocked", reason=kind)
+                    self.tool_tree = (
+                        git_supervisor.available(self.source.root, candidate)
+                        if kind == "host_tool"
+                        and self.source.remote == git_repository.DEFAULT
+                        and not self.guard.get("bridge")
+                        else ""
+                    )
+                    self.emit("blocked", reason=kind, tools_ready=bool(self.tool_tree))
                 return
             if action in ("apply", "upgrade"):
                 self._pin(target)
@@ -611,7 +639,24 @@ class Executor:
         return True
 
     def serve(self) -> None:
+        trial = "LING_TRIAL_FD" in os.environ
+        if trial and (os.path.lexists(self.transition.path) or os.path.lexists(self.request)):
+            raise Refused("busy")
         self.start()
+        if trial:
+            if self.view.get("reason") == "runtime" or self.view.get("state") == "maintenance":
+                raise Refused("runtime")
+            self.runtime.preflight(self.view["current"])
+            if (
+                self.guard
+                and git_backup.database(self.runtime, self.guard["cluster"])[1]
+                != self.guard["schema"]
+            ):
+                raise Refused("database")
+            git_supervisor.notify_ready(True)
+            self.emit("idle", action="tools", reason=None)
+        elif os.environ.pop("LING_TOOL_RESTORED", None):
+            self.emit("failed", reason="tool_restored")
 
         def pulse() -> None:
             while True:
@@ -635,6 +680,8 @@ class Executor:
                 break
             if not self.once():
                 time.sleep(0.5)
+            if self.handoff:
+                raise SystemExit(git_supervisor.SWITCH)
         raise Refused("runtime")
 
 
