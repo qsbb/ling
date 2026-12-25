@@ -779,3 +779,100 @@ async def test_plan_step_survives_outline_and_review(logged_in, monkeypatch):  #
     response = await logged_in.client.get("/v1/life/timeline", params={"date": day.isoformat()})
     details = {s["detail"] for s in response.json()["segments"] if s.get("detail")}
     assert details == {"接着写上次没写完的函数", "先挑两张旧照片"}
+
+
+@pytest.mark.parametrize("next_first", [False, True])
+async def test_one_night_across_both_daily_plans(logged_in, monkeypatch, next_first):  # noqa: F811
+    from ling.domains.agenda import timeline
+    from ling.domains.dream.service import night_window
+
+    router, reader = _install_interfaces(logged_in, monkeypatch=monkeypatch)
+    day = TARGET_DAY
+    later = day + timedelta(days=1)
+    night = [_iso(day, 22 * 60 + 15, TZ), _iso(later, 8 * 60 + 30, TZ)]
+
+    async def plan_next():
+        router._payload = _valid_outline(later, TZ)
+        async with session_scope() as session:
+            result = await timeline.ensure_day_plan(
+                session, actor_id=ACTOR, plan_day=later, now=FIXED_NOW, timezone=TZ,
+                router=router, config_reader=reader,
+            )
+            assert result.state == "ready"
+
+    if next_first:
+        await plan_next()
+    router._payload = json.dumps({**json.loads(_valid_outline(day, TZ)), "night": night})
+    first = (await _post(logged_in, plan_day=day)).json()
+    await _run_job(first["job_id"])
+    planned = await _plan(day)
+    assert planned.night, planned.last_error_code
+    if not next_first:
+        assert await _plan(later) is None
+        await plan_next()
+
+    async def read(d):
+        response = await logged_in.client.get("/v1/life/timeline", params={"date": d.isoformat()})
+        assert response.json()["state"] == "ready"
+        return [s for s in response.json()["segments"] if s["anchor_kind"] == "sleep"]
+
+    a, b = await read(day), await read(later)
+    assert len(a) == len(b) == 2
+    assert a[1]["continues_next_day"] and b[0]["continues_from_previous_day"]
+    assert a[1]["segment_id"] == b[0]["segment_id"]
+    assert datetime.fromisoformat(b[0]["end_at"]) == datetime.fromisoformat(night[1])
+    async with session_scope() as session:
+        view = await timeline.boundary_view(session, actor_id=ACTOR, now=datetime.fromisoformat(_iso(later, 60, TZ)))
+        assert view.sleep and view.sleep.segment_id == b[0]["segment_id"]
+        window = await night_window(session, actor_id=ACTOR, sleep_date=later)
+        assert window.bed_at == datetime.fromisoformat(night[0]) and window.wake_at == datetime.fromisoformat(night[1])
+    router._payload = json.dumps({"decision": "revise", "items": [], "reason": "",
+                                  "night": [_iso(later, 70, TZ), _iso(later, 480, TZ)]})
+    job = (await _post(logged_in, plan_day=day, force=True)).json()
+    await _run_job(job["job_id"])
+    receipt = (await logged_in.client.get("/v1/life/outline-jobs/" + job["job_id"])).json()
+    assert receipt["reason_code"] == "revised", receipt
+    a, b = await read(day), await read(later)
+    assert len(a) == 1 and len(b) == 2
+    assert datetime.fromisoformat(b[0]["start_at"]) == datetime.fromisoformat(_iso(later, 70, TZ))
+
+
+@pytest.mark.parametrize("mode", ["open", "configured", "conflict"])
+async def test_night_review_respects_settings_and_next_day(logged_in, monkeypatch, mode):  # noqa: F811
+    from ling.domains.agenda import nights, timeline
+    from ling.domains.dream.service import night_window
+
+    if mode == "configured":
+        await _seed_routine()  # Interpreting the same clock times as "no setting" would be wrong.
+    router, reader = _install_interfaces(logged_in, monkeypatch=monkeypatch)
+    day, later = TARGET_DAY, TARGET_DAY + timedelta(days=1)
+    await _run_job((await _post(logged_in, plan_day=day)).json()["job_id"])
+    router._payload = _valid_outline(later, TZ)
+    async with session_scope() as db:
+        initial = await timeline.ensure_day_plan(
+            db, actor_id=ACTOR, plan_day=later, now=FIXED_NOW, timezone=TZ,
+            router=router, config_reader=reader,
+        )
+        assert initial.state == "ready"
+    # An overlapping wake time must reject even the otherwise legal new activity.
+    router._payload = json.dumps({
+        "decision": "revise", "reason": "",
+        "items": [{"op": "reserve_time", "based_on": [], "kind": "leisure", "title": "看展览",
+                   "window": [_iso(day, 960, TZ), _iso(day, 990, TZ)]}],
+        "night": [_iso(day, 22 * 60, TZ), _iso(later, 570, TZ)] if mode == "conflict" else "open",
+    })
+    job = (await _post(logged_in, plan_day=day, force=True)).json()["job_id"]
+    await _run_job(job)
+    receipt = (await logged_in.client.get("/v1/life/outline-jobs/" + job)).json()
+    changed = mode == "open"
+    assert receipt["reason_code"] == ("revised" if changed else "invalid"), receipt
+    assert (await _plan(day)).revision == 1 + int(changed)
+    assert (await _plan(later)).revision == initial.revision + int(changed)
+    assert any(s.title == "看展览" and s.status == "current" for s in await _leaves(day)) == changed
+    async with session_scope() as db:
+        wake = (await nights.windows(db, ACTOR, later, TZ)).wake_minute
+        assert wake == (None if changed else 480)
+        assert (await night_window(db, actor_id=ACTOR, sleep_date=later) is None) == changed
+        for instant in [_iso(day, 23 * 60, TZ), _iso(later, 180, TZ)]:
+            view = await timeline.boundary_view(db, actor_id=ACTOR, now=datetime.fromisoformat(instant))
+            assert (view.sleep is None) == changed

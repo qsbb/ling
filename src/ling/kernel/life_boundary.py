@@ -1,6 +1,6 @@
 """A bounded chance to reflect in a verified gap, not a task or an activity."""
 
-from datetime import datetime, timedelta
+from datetime import datetime
 from hashlib import sha256
 
 from sqlalchemy import or_, select
@@ -8,12 +8,11 @@ from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ling.config import Settings
+from ling.domains.agenda.nights import windows
 from ling.domains.agenda.observation_sources import autonomous_life_epoch
-from ling.domains.agenda.service import AgendaService
 from ling.domains.agenda.timeline import (
     boundary_view,
     load_commitment_anchors,
-    local_minute_instant,
     plan_day_for,
     plan_day_window,
     resolve_plan_timezone,
@@ -50,8 +49,7 @@ async def _window(
     epoch = await autonomous_life_epoch(db, actor, lock=lock)
     if epoch is None:
         return None
-    routine = await AgendaService(db, actor_id=actor).routine()
-    if not routine.is_awake(now) or (await rest(db, actor, now)).occupied:
+    if (await rest(db, actor, now)).occupied:
         return None
     # In-flight dialogue and actual work are not free-time gaps.
     from ling.kernel.work.boundaries import attention
@@ -79,14 +77,10 @@ async def _window(
         return None
     if view.window_end is not None:
         end = min(end, view.window_end)
-    if routine.wake_minute != routine.rest_minute:
-        routine_day = plan_day_for(now, routine.timezone)
-        rest_start = local_minute_instant(routine_day, routine.rest_minute, routine.timezone)
-        if rest_start <= now:
-            rest_start = local_minute_instant(
-                routine_day + timedelta(days=1), routine.rest_minute, routine.timezone,
-            )
-        end = _listen_until(now, end, rest_start)
+    for anchor in (await windows(db, actor, day, timezone)).anchors():
+        if anchor.start_at <= now < anchor.end_at:
+            return None
+        end = _listen_until(now, end, anchor.start_at)
     if not view.has_plan:
         legacy = (await db.execute(select(AgendaPlanRow.start_at).where(
             AgendaPlanRow.actor_id == actor, AgendaPlanRow.state.in_(("planned", "active")),

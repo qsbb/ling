@@ -6384,17 +6384,6 @@ def _aware_moment(value: datetime | None) -> datetime | None:
     return value if value.tzinfo is not None else value.replace(tzinfo=UTC)
 
 
-def _wake_minute_or_none(routine) -> int | None:  # noqa: ANN001
-    """`outline_due_decision` 要的 wake_minute；没有有效睡眠窗时是 ``None``。
-
-    ``wake == rest`` 在作息里的语义是"没有有效睡眠窗"，不是"睡了 24 小时"。
-    把它当 08:00 传下去，会让"午夜之后就算晚到"变成"等到 08:00 才算晚到"。
-    """
-    wake = int(routine.wake_minute) % (24 * 60)
-    rest = int(routine.rest_minute) % (24 * 60)
-    return None if wake == rest else wake
-
-
 async def _enqueue_once(
     session,  # noqa: ANN001
     *,
@@ -6843,7 +6832,7 @@ async def handle_life_schedule(payload: dict) -> None:
     幂等：事件 id 就是幂等键，先查后插 + 主键唯一约束；重复扫描只会看到
     已经存在的事件，不会重复投递。
     """
-    from ling.domains.agenda.service import AgendaService
+    from ling.domains.agenda.nights import windows
     from ling.domains.agenda.timeline import (
         outline_due_decision,
         outline_recovery_boundary,
@@ -6851,7 +6840,6 @@ async def handle_life_schedule(payload: dict) -> None:
         resolve_plan_timezone,
     )
     from ling.domains.dream.service import night_window
-    from ling.infra.models import ActorRoutineRow
     from ling.settings.user_preferences import owner_subject_id
 
     actor_id = str(payload.get("actor_id") or get_settings().actor_id)
@@ -6862,11 +6850,10 @@ async def handle_life_schedule(payload: dict) -> None:
         timezone, timezone_source = await resolve_plan_timezone(session)
         # 作息走 agenda 的公开读取入口；**不**用它表里的 timezone 算日界，
         # 那个字段只用于冲突检测（设计 §2）。
-        routine = await AgendaService(session, actor_id=actor_id).routine()
-        routine_row = await session.get(ActorRoutineRow, actor_id)
-        routine_revision = int(getattr(routine_row, "revision", 0) or 0)
-        wake_minute = _wake_minute_or_none(routine)
         local_day = plan_day_for(now, timezone)
+        schedule = await windows(session, actor_id, local_day, timezone)
+        routine_revision = schedule.routine.revision
+        wake_minute = schedule.wake_minute
 
         # ① 过期租约：崩溃/重启后没确认的事件重新排队。
         reclaimed = await _reclaim_expired_outbox_leases(session, now=now)
@@ -6893,7 +6880,7 @@ async def handle_life_schedule(payload: dict) -> None:
             candidates.setdefault(stale_day, stale_phase)
         boundary = outline_recovery_boundary(
             now, plan_day=local_day, timezone=timezone,
-            wake_minute=routine.wake_minute, rest_minute=routine.rest_minute,
+            wake_minute=wake_minute or 0, rest_minute=schedule.rest_minute,
         )
         if boundary is not None:
             if await _schedule_outline_recovery(

@@ -79,7 +79,6 @@ from ling.domains.agenda.timeline import (
     StaleRevisionError,
     _aware,
     _parse_iso_minute,
-    _routine_snapshot,
     agenda_persona_summary,
     behavior_model_ready,
     call_behavior_model,
@@ -95,7 +94,6 @@ from ling.domains.agenda.timeline import (
     reserve_behavior_call,
     resolve_plan_timezone,
     scope_movable,
-    sleep_anchors_for_day,
 )
 from ling.infra.agenda_source_refs import stale_schedule_observations
 from ling.infra.models import (
@@ -727,11 +725,12 @@ async def evaluate_gates(
             days=(plan_day,),
         )
 
-    routine = await _routine_snapshot(session, actor_id)
-    sleep_anchors = tuple(sleep_anchors_for_day(plan_day, plan_timezone, routine))
+    from ling.domains.agenda.nights import windows
+
+    sleep_anchors = tuple((await windows(session, actor_id, plan_day, plan_timezone)).anchors())
     next_day = plan_day + timedelta(days=1)
     next_row = await load_day_plan(session, actor_id=actor_id, plan_day=next_day)
-    next_sleep = tuple(sleep_anchors_for_day(next_day, plan_timezone, routine))
+    next_sleep = tuple((await windows(session, actor_id, next_day, plan_timezone)).anchors())
 
     # A later suggestion doesn't ask her to stop what she's doing now.
     requested = (signal.requested_start, signal.requested_end)

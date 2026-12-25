@@ -26,6 +26,7 @@ from ling.domains.agenda.replan import (
 )
 from ling.domains.agenda.timeline import (
     MODEL_KINDS,
+    StaleRevisionError,
     _aware,
     _estimate_text_tokens,
     _parse_iso_minute,
@@ -100,7 +101,10 @@ class _Conflict(ValueError):
 
 
 def _parse(raw, targets, aliases, start, end):
-    payload = parse_model_json(raw)
+    return _parse_items(parse_model_json(raw), targets, aliases, start, end)
+
+
+def _parse_items(payload, targets, aliases, start, end):
     if (
         not isinstance(payload, dict)
         or set(payload) != {"decision", "items", "reason"}
@@ -511,6 +515,7 @@ async def review_day(
 ) -> str:
     """An explicit review shares the edit protocol and budget, never the observation checkpoint."""
     from ling.config import get_settings
+    from ling.domains.agenda import nights
     from ling.domains.agenda.observation import Observation
     from ling.domains.agenda.observation_sources import autonomous_life_epoch, observe_agenda
     from ling.settings.window_policy import FixedConfigReader
@@ -546,7 +551,12 @@ async def review_day(
     cfg = FixedConfigReader(await config_reader.effective())
     persona = await agenda_persona_summary(session, actor_id=actor_id, now=now)
     sent = facts
+    night_view = await nights.snapshot(session, actor_id, day, timezone, now)
     context = {"day": day.isoformat(), "from": start.isoformat()}
+    if night_view.editable:
+        context["night"] = night_view.help()
+    if night_view.previous:
+        context["previous_night"] = night_view.previous
     while True:
         prompt = _render(sent, targets, now, end, timezone, persona, review=context)
         if _estimate_text_tokens(prompt) <= REPLAN_RESERVED_INPUT_TOKENS:
@@ -574,7 +584,20 @@ async def review_day(
 
     try:
         raw = await call_behavior_model(router=router, config_reader=cfg, prompt=prompt)
-        decision, edits = _parse(raw, targets, set(sent.aliases), start, end)
+        data = parse_model_json(raw)
+        change = None
+        if not isinstance(data, dict):
+            raise _Conflict("format")
+        if data.get("decision") == "revise" and "night" in data:
+            change = night_view.propose(data.pop("night"), now)
+        if change and data.get("items") == [] and set(data) == {"decision", "items", "reason"} and (
+            isinstance(data["reason"], str) and len(data["reason"]) <= 240
+        ):
+            decision, edits = "revise", []
+        else:
+            decision, edits = _parse_items(data, targets, set(sent.aliases), start, end)
+        if change == night_view.tonight:
+            change = None
     except (ValueError, TypeError, RecursionError):
         return await finish("invalid", failed=True)
     except Exception:
@@ -590,12 +613,18 @@ async def review_day(
             or (await observe(moment)).stamp != facts.stamp
             or await _targets(session, actor_id, plan.id, start, end, review=True) != targets):
         return await finish("stale", failed=True)
-    if edits:
+    if edits or change:
         try:
             async with session.begin_nested():
+                await nights.check_current(session, actor_id, night_view, moment, changing=bool(change))
+                if change:
+                    await nights.replace_night(
+                        session, plan, night_view, change, moment, revision + 1,
+                        moving=[edit.target.id for edit in edits if edit.target],
+                    )
                 await _apply(session, actor_id=actor_id, plan=plan, revision=revision, edits=edits,
                              now=moment, authored_refs=sent.authored_references())
-        except (_Conflict, IntegrityError):
+        except (_Conflict, IntegrityError, StaleRevisionError):
             return await finish("stale", failed=True)
         return await finish("revised")
     return await finish("same" if decision == "revise" else decision)

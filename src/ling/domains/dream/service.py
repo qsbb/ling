@@ -53,6 +53,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from ling.contracts.model_output import parse_model_json
 from ling.domains.affect.service import AffectService
+from ling.domains.agenda.service import AgendaService
 from ling.domains.dream.fragments import (
     DEFAULT_MAX_CUES,
     MIN_SOURCES,
@@ -221,7 +222,6 @@ async def _routine_snapshot(session: AsyncSession, actor_id: str) -> tuple[int, 
     ``revision`` 是 ``sleep_settlements.source_routine_revision`` 的快照来源，
     ``RoutineView`` 没有这个字段，所以只读 ``actor_routines.revision`` 一列。
     """
-    from ling.domains.agenda.service import AgendaService
     from ling.infra.models import ActorRoutineRow
 
     routine = await AgendaService(session, actor_id=actor_id).routine()
@@ -255,9 +255,15 @@ async def night_window(
     if wake_minute == rest_minute:
         return None
     zone_name = timezone or await _canonical_timezone(session)
-    wake_at = local_minute_instant(sleep_date, wake_minute, zone_name)
-    rest_day = sleep_date if rest_minute < wake_minute else sleep_date - timedelta(days=1)
-    bed_at = local_minute_instant(rest_day, rest_minute, zone_name)
+    night = await AgendaService(session, actor_id=actor_id).planned_night(sleep_date, zone_name, revision)
+    if night == ():
+        return None
+    if night:
+        bed_at, wake_at = night
+    else:
+        wake_at = local_minute_instant(sleep_date, wake_minute, zone_name)
+        rest_day = sleep_date if rest_minute < wake_minute else sleep_date - timedelta(days=1)
+        bed_at = local_minute_instant(rest_day, rest_minute, zone_name)
     if bed_at >= wake_at:
         return None
     return NightWindow(

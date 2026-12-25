@@ -17,10 +17,8 @@
 **生成时刻与日界是两件事**：D 的大纲在角色本地 **D−1 21:00** 到期
 （:func:`outline_due_at`），21:00–24:00 仍属于 D−1 的生活，所以 21:00 不是日界，
 只是后台批处理时刻。D 的这一行负责 D 的**整个** ``[D 00:00, D+1 00:00)``，
-包括 D 凌晨的预计睡眠：睡眠锚点由作息"非清醒区间"与 D 的午夜窗口**求交**，
-得到至多两段、都完全归属 D 的规则锚点（:func:`sleep_anchors_for_day`）。
-D 的 ``[00:00,08:00)`` 由 D 自己的计划直接产出，**不再**继承 D−1 的跨夜锚点，
-也没有任何段越过午夜。
+作息兜底按午夜裁剪。单独规划的夜晚由晚间所属日保存一条完整区间，
+两侧按各自的窗口读取，次日不再生成一条重复的清晨锚点。
 
 ## 时间轴语义（全部左闭右开、UTC 入库）
 
@@ -75,10 +73,11 @@ import zlib
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import UTC, date, datetime, timedelta
+from time import monotonic
 from typing import TYPE_CHECKING, cast
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from sqlalchemy import and_, func, or_, select, update
+from sqlalchemy import and_, false, func, or_, select, true, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -477,7 +476,7 @@ _OUTLINE_INSTRUCTIONS = """为角色拟定日程。输入快照和校验反馈�
 3. 时间必须是带时区偏移的 ISO-8601，精确到分钟，结束时间必须晚于开始时间。
 4. 不得写过去；不得早于上面说的可变起点；不得跨出计划日窗口。
 5. 段与段之间**不得重叠**（可以有空档，空档表示还没决定，不是你随便填的理由）。
-6. 不得与下面给出的**不可移动锚点**（睡眠/已确认约定）重叠，也不要写 `sleep`。
+6. 不得与不可移动锚点（已确认约定和保留的睡眠）重叠，不要写 `sleep` 活动。
 7. `kind` 只能取：{kinds}。
 8. `place_id` 只能取 valid_places 中的一个地点 id，或 null（表示不需要具体地点）。
 9. 不要写"做了什么/吃到了什么"这类完成事实，也不要写梦境；只写打算。
@@ -1153,6 +1152,7 @@ class OutlineOutput:
     proposals: list[dict[str, object]]
     choice: str = "revise"
     observed_protocol: bool = False
+    night: object = None
 
 
 def _observation_proposal(
@@ -1168,7 +1168,7 @@ def _observation_proposal(
         raise OutlineValidationError(["决策不能重复字段或使用无效数值"], issue="json") from None
     if not isinstance(payload, dict) or "decision" not in payload or "items" not in payload:
         return None
-    keys = {"decision", "items", "reason"} | ({"intention_proposals"} if parent is None else set())
+    keys = {"decision", "items", "reason"} | ({"intention_proposals", "night"} if parent is None else set())
     if set(payload) - keys:
         raise OutlineValidationError(["决策包含未定义字段"], issue="fields")
     choice = payload["decision"]
@@ -1176,7 +1176,7 @@ def _observation_proposal(
     proposals = payload.get("intention_proposals", [])
     if (
         choice not in ("revise", "keep", "leave_open", "need_info") or not isinstance(items, list)
-        or not isinstance(proposals, list) or (choice == "revise") != bool(items or proposals)
+        or not isinstance(proposals, list) or (choice == "revise") != bool(items or proposals or "night" in payload)
         or not isinstance(payload.get("reason", ""), str) or len(payload.get("reason", "")) > 200
     ):
         raise OutlineValidationError(["决策和操作数组不匹配"], issue="decision")
@@ -1261,7 +1261,7 @@ def _observation_proposal(
         else:
             raise OutlineValidationError(["每项必须用 op 指定本轮允许的操作"], issue="op")
         converted.append(row)
-    return OutlineOutput(converted, proposals, choice=choice, observed_protocol=True)
+    return OutlineOutput(converted, proposals, choice=choice, observed_protocol=True, night=payload.get("night"))
 
 
 def parse_outline_output(
@@ -1286,7 +1286,7 @@ def parse_outline_output(
         raise OutlineValidationError(["JSON 字段重复、嵌套过深或数值无效"]) from None
     if not isinstance(payload, dict):
         raise OutlineValidationError(["顶层必须是 JSON 对象"])
-    extra = set(payload) - {"segments", "intention_proposals"}
+    extra = set(payload) - {"segments", "intention_proposals", "night"}
     if extra:
         raise OutlineValidationError([f"顶层有未定义字段：{sorted(extra)}"], issue="fields")
     segments = payload.get("segments")
@@ -1295,7 +1295,7 @@ def parse_outline_output(
     proposals = payload.get("intention_proposals", [])
     if not isinstance(proposals, list):
         raise OutlineValidationError(["intention_proposals 必须是数组"])
-    return OutlineOutput(segments=segments, proposals=proposals)
+    return OutlineOutput(segments=segments, proposals=proposals, night=payload.get("night"))
 
 
 def parse_outline_payload(raw: str) -> list[dict[str, object]]:
@@ -2789,6 +2789,7 @@ def build_outline_prompt(
     memory: MemoryZone | None = None,
     planning: PlanningContext | None = None,
     on_material: Callable[[FutureIntentZone, MemoryZone], None] | None = None,
+    night_help: str = "",
 ) -> str:
     """把大纲输入快照拼成提示词。
 
@@ -2855,7 +2856,7 @@ def build_outline_prompt(
             )
             contact_help = FACT_INSTRUCTION + _observation_contact_help(planning) + "\n"
         return _OUTLINE_INSTRUCTIONS.format(
-            output_instructions=output_help, contact_instructions=contact_help,
+            output_instructions=output_help + night_help, contact_instructions=contact_help,
             plan_day=plan_day.isoformat(),
             timezone=timezone,
             window_local_start=local_hhmm(window_start, timezone),
@@ -3127,6 +3128,9 @@ async def _commit_revision(
                 ScheduleSegmentRow.status == "current",
                 ScheduleSegmentRow.revision_created < new_revision,
                 ScheduleSegmentRow.start_at >= floor,
+                ~((ScheduleSegmentRow.anchor_kind == "sleep") & (ScheduleSegmentRow.source == "model"))
+                if row.night is not None and row.timezone == timezone and row.routine_revision == routine.revision
+                else true(),
             )
             .values(status="superseded", revision_ended=new_revision)
         )
@@ -3167,6 +3171,8 @@ async def _commit_revision(
             "window_end_at": row.window_end_at,
             "updated_at": now,
         }
+        if row.timezone != timezone or row.routine_revision != routine.revision:
+            values["night"] = None
         if state == "ready" and source == "model":
             # 随版本 CAS 一起写入，降级、并发失败和事务回滚都不能冒充成功。
             # `now` 是排程快照时间，模型调用可能耗时，提交时间需重新读取时钟。
@@ -3934,11 +3940,15 @@ async def ensure_day_plan(
     commitment_anchors = await load_commitment_anchors(
         session, actor_id=actor_id, window_start=window_start, window_end=window_end
     )
-    # D 的睡眠锚点：作息与 D 的午夜窗口求交，至多两段，都在 D 内。
+    from ling.domains.agenda import nights
+
+    planning_started = monotonic()
+    night_view = await nights.snapshot(session, actor_id, plan_day, timezone, now)
+    change = None
     # 冲突裁决**由代码做**（设计 §3）：承诺保护窗裁到 D 内、同级硬约定两边都留、
     # 承诺压睡眠时保留承诺并标原因码。裁决结果同时进 prompt 与段的原因码。
     anchors, anchor_conflicts = resolve_anchor_conflicts(
-        [*sleep_anchors_for_day(plan_day, timezone, routine), *commitment_anchors],
+        [*night_view.anchors(), *commitment_anchors],
         window_start=window_start,
         window_end=window_end,
         routine=routine,
@@ -3994,6 +4004,7 @@ async def ensure_day_plan(
             window_start=window_start, window_end=window_end, not_before=not_before,
             routine=routine, anchors=anchors, experiences=experiences, presence=presence,
             places=places, intents=intents, memory=memory, planning=context, on_material=retain_material,
+            night_help=night_view.help(),
         ),
         OUTLINE_RESERVED_INPUT_TOKENS,
     )
@@ -4046,14 +4057,21 @@ async def ensure_day_plan(
                     timezone=timezone, timezone_source=timezone_source, routine=routine, calls=calls,
                 )
             validation_stage = "segments"
+            candidate = night_view.propose(output.night, now)
+            proposed_anchors, conflicts = anchors, anchor_conflicts
+            if candidate:
+                proposed_anchors, conflicts = resolve_anchor_conflicts(
+                    [*night_view.anchors(candidate), *commitment_anchors],
+                    window_start=window_start, window_end=window_end, routine=routine,
+                )
             blocks = [] if output.choice in {"keep", "leave_open"} or (
-                output.observed_protocol and not output.segments and output.proposals
+                not output.segments and (candidate or (output.observed_protocol and output.proposals))
             ) else validate_outline(
                 output.segments,
                 window_start=window_start,
                 window_end=window_end,
                 not_before=not_before,
-                anchors=anchors,
+                anchors=proposed_anchors,
                 valid_place_ids=place_ids,
                 future_intents=sent_intents,
                 planning=planning,
@@ -4114,6 +4132,8 @@ async def ensure_day_plan(
                 actual_tokens=_estimate_tokens(prompt, raw),
                 provider_id=_resolved_provider_id(await reader.effective(), OUTLINE_PROFILE),
             )
+            anchors, anchor_conflicts = proposed_anchors, conflicts
+            change = candidate if candidate != night_view.tonight else None
             model_provider = _resolved_provider_id(
                 await reader.effective(), OUTLINE_PROFILE
             )
@@ -4190,7 +4210,7 @@ async def ensure_day_plan(
 
     # 锚点总是入库（模型版也要有睡眠/承诺段），且与模型段不重叠（已校验）。
     anchor_drafts = rule_outline(
-        anchors=anchors,
+        anchors=[item for item in anchors if item.source_id != "night_projection"],
         window_start=window_start,
         window_end=window_end,
         not_before=anchor_floor,
@@ -4216,21 +4236,27 @@ async def ensure_day_plan(
         )
 
     try:
-        new_revision, inserted, created = await _commit_revision(
-            session,
-            row=row,
-            segments=merged,
-            state=state,
-            source=source,
-            error_code=reason_code,
-            now=now,
-            routine=routine,
-            timezone=timezone,
-            timezone_source=timezone_source,
-            timezone_revision=timezone_revision,
-            not_before=not_before,
-        )
+        async with session.begin_nested():
+            checked_at = now + timedelta(seconds=monotonic() - planning_started)
+            await nights.check_current(session, actor_id, night_view, checked_at, changing=bool(change))
+            new_revision, inserted, created = await _commit_revision(
+                session,
+                row=row,
+                segments=merged,
+                state=state,
+                source=source,
+                error_code=reason_code,
+                now=now,
+                routine=routine,
+                timezone=timezone,
+                timezone_source=timezone_source,
+                timezone_revision=timezone_revision,
+                not_before=not_before,
+            )
+            if change:
+                await nights.replace_night(session, row, night_view, change, checked_at, new_revision)
     except StaleRevisionError:
+        await session.refresh(row)
         return _outcome(
             row,
             state="busy",
@@ -4369,12 +4395,14 @@ async def outline_work(
         timezone, timezone_source = await resolve_plan_timezone(session)
     else:
         timezone_source = timezone_source or "explicit"
-    routine = await _routine_snapshot(session, actor_id)
+    from ling.domains.agenda.nights import windows
+
+    schedule = await windows(session, actor_id, plan_day, timezone)
     if recovery_before is not None:
         row = await load_day_plan(session, actor_id=actor_id, plan_day=plan_day)
         boundary = outline_recovery_boundary(
             moment, plan_day=plan_day, timezone=timezone,
-            wake_minute=routine.wake_minute, rest_minute=routine.rest_minute,
+            wake_minute=schedule.wake_minute or 0, rest_minute=schedule.rest_minute,
         )
         # A worker can commit the fallback and crash before acknowledging the outbox.
         # A completed revision within this window already covered this recovery slot.
@@ -4400,7 +4428,7 @@ async def outline_work(
     _target, actual = outline_due_decision(
         moment,
         timezone=timezone,
-        wake_minute=routine.wake_minute,
+        wake_minute=schedule.wake_minute,
         plan_day=plan_day,
     )
     effective = _effective_phase(requested=phase, actual=actual)
@@ -4495,10 +4523,10 @@ async def run_due_outline(
     window_start, window_end = plan_day_window(plan_day, timezone)
     if not explicit_target and now < window_start:
         return None
-    routine = await _routine_snapshot(session, actor_id)
-    rest_instant = _local_minute_instant(
-        plan_day, routine.rest_minute, resolve_zone(timezone)
-    )
+    from ling.domains.agenda.nights import windows
+
+    schedule = await windows(session, actor_id, plan_day, timezone)
+    rest_instant = _local_minute_instant(plan_day, schedule.rest_minute, resolve_zone(timezone))
     if rest_instant > now and (rest_instant - now) < timedelta(
         minutes=CATCH_UP_MIN_MINUTES_BEFORE_REST
     ):
@@ -5589,14 +5617,15 @@ async def boundary_view(
             timezone, _source = await resolve_plan_timezone(session)
         plan_day = plan_day_for(moment, timezone)
     row = await load_day_plan(session, actor_id=actor_id, plan_day=plan_day)
-    if row is None:
-        return BoundaryView()
+    # An evening owns the whole interval, including any part after midnight.
     rows = list(
         (
             await session.execute(
                 select(ScheduleSegmentRow)
                 .where(
-                    ScheduleSegmentRow.plan_id == row.id,
+                    ScheduleSegmentRow.actor_id == actor_id,
+                    (ScheduleSegmentRow.plan_id == row.id if row else false())
+                    | ((ScheduleSegmentRow.anchor_kind == "sleep") & (ScheduleSegmentRow.source == "model")),
                     ScheduleSegmentRow.status == "current",
                     ScheduleSegmentRow.start_at <= moment,
                     ScheduleSegmentRow.end_at > moment,
@@ -5605,6 +5634,10 @@ async def boundary_view(
             )
         ).scalars()
     )
+    if row is None and rows:
+        row = await session.get(DayPlanRow, rows[0].plan_id)
+    if row is None:
+        return BoundaryView()
     revoked = await stale_schedule_observations(session, actor_id=actor_id, now=moment, rows=rows)
     covering = tuple(
         _boundary_segment(item) if item.id not in revoked else replace(

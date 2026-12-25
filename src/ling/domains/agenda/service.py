@@ -150,6 +150,19 @@ class AgendaService:
         self._actor_id = actor_id
         self._policy = policy or LifePolicy()
 
+    async def planned_night(
+        self, wake_day: date, timezone: str, revision: int,
+    ) -> tuple[datetime, datetime] | tuple[()] | None:
+        """A pair is a chosen window, an empty tuple leaves it open, None inherits the routine."""
+        from ling.domains.agenda.nights import interval, valid
+        from ling.domains.agenda.timeline import load_day_plan
+
+        plan = await load_day_plan(
+            self._session, actor_id=self._actor_id, plan_day=wake_day - timedelta(days=1),
+        )
+        choice = valid(plan, timezone, revision)
+        return (interval(choice) or ()) if choice else None
+
     # ------------------------------------------------------ 行为模型预算账本
 
     async def reserve_model_call(
