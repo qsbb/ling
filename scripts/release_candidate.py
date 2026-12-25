@@ -51,6 +51,108 @@ def receipt(sha: str, version: str, run: int, attempt: int, api: str, updater: s
     )
 
 
+# Reusable jobs and push jobs run the same checked-in workflow at the same SHA.
+# A changed lock, workflow, matrix or checkout cannot carry over evidence.
+MAIN = {
+    "ci": {name.removeprefix("ci / ") for name in REQUIRED if name.startswith("ci / ")},
+    "mobile": {"analyze"},
+}
+
+
+SHARD_STEPS = {
+    "1": [
+        "安装",
+        "核对 PostgreSQL 备份与恢复客户端",
+        "静态检查",
+        "补建 `ling` 数据库（安装器/更新器的就绪探针固定连它）",
+        "校验可信发布目录（catalog.py validate）",
+        "仪表盘首屏延迟验收",
+        "对话记忆与主动投递时序验收",
+        "测试",
+    ],
+    "2": [
+        "安装",
+        "核对 PostgreSQL 备份与恢复客户端",
+        "补建 `ling` 数据库（安装器/更新器的就绪探针固定连它）",
+        "迁移链 + alembic check",
+        "登录与事件循环测试",
+        "媒体排队延迟测试",
+        "入站诊断与记忆召回时序验收",
+        "测试",
+    ],
+    "3": [
+        "安装",
+        "核对 PostgreSQL 备份与恢复客户端",
+        "补建 `ling` 数据库（安装器/更新器的就绪探针固定连它）",
+        "多实例真实投递与来源验收",
+        "群约定、桌面交付、消息接收与工具续写时序验收",
+        "测试",
+    ],
+}
+
+
+def main_gate(kind: str, sha: str, before: int) -> str:
+    path = f".github/workflows/{kind}.yml"
+    page = json.loads(github(f"actions/runs?head_sha={sha}&per_page=100"))
+    runs = page["workflow_runs"]
+    require(page["total_count"] == len(runs), "主线运行记录不完整")
+    found = [
+        r for r in runs if r["path"] == path and r["event"] == "push" and r["head_branch"] == "main"
+    ]
+    require(len(found) == 1, "缺少唯一的同提交主线检查")
+    job_run = found[0]
+    run = job_run["id"]
+    require(
+        type(run) is int
+        and 0 < run < before
+        and job_run["head_sha"] == sha
+        and job_run["repository"]["full_name"] == job_run["head_repository"]["full_name"] == REPO
+        and job_run["status"] == "completed"
+        and job_run["conclusion"] == "success"
+        and job_run["run_attempt"] == 1
+        and timedelta(0)
+        <= datetime.now(UTC) - datetime.fromisoformat(job_run["created_at"])
+        < timedelta(days=1),
+        "主线检查来源、结果或时间不符",
+    )
+    page = json.loads(github(f"actions/runs/{run}/attempts/1/jobs?per_page=100"))
+    jobs = page["jobs"]
+    require(
+        page["total_count"] == len(jobs) == len(MAIN[kind])
+        and {j["name"] for j in jobs} == MAIN[kind],
+        "主线任务不完整",
+    )
+    for j in jobs:
+        tests = j["name"].startswith("test (")
+        needed = (
+            set(SHARD_STEPS[j["name"][-2]])
+            if tests
+            else ({"Run pnpm test", "Run pnpm build"} if kind == "ci" else {"静态分析", "单元测试"})
+        )
+        passed = {
+            step["name"]
+            for step in j["steps"]
+            if step["conclusion"] == "success" and step["status"] == "completed"
+        }
+        require(
+            j["run_id"] == run
+            and j["run_attempt"] == 1
+            and j["head_sha"] == sha
+            and j["status"] == "completed"
+            and j["conclusion"] == "success"
+            and j["labels"] == ["ubuntu-24.04" if tests else "ubuntu-latest"]
+            and needed <= passed,
+            "主线任务环境或步骤不符",
+        )
+    return str(run)
+
+
+def recheck(gates: dict, sha: str, before: int) -> None:
+    require(isinstance(gates, dict) and gates.keys() <= MAIN.keys(), "未知的复用项目")
+    for kind, value in gates.items():
+        require(value == main_gate(kind, sha, before), "主线检查已变化")
+
+
 def read_receipt(run: int, sha: str, version: str) -> dict:
     entries = json.loads(github(f"actions/runs/{run}/artifacts?per_page=100"))["artifacts"]
     matches = [a for a in entries if a["name"] == f"ling-candidate-{run}-1"]
@@ -78,6 +180,9 @@ def read_receipt(run: int, sha: str, version: str) -> dict:
         )
         record = json.loads(archive.read("candidate.json"))
     expected = receipt(sha, version, run, 1, record["api"], record["updater"])
+    if record.get("gates"):
+        recheck(record["gates"], sha, run)
+        expected.update(schema=2, gates=record["gates"])
     require(record == expected, "预演凭据与本次提交或版本不符")
     return expected
 
@@ -127,6 +232,9 @@ def find_candidate(sha: str, version: str, current: int) -> dict:
     page = json.loads(github(f"actions/runs/{run}/attempts/1/jobs?per_page=100"))
     jobs = page["jobs"]
     require(len(jobs) == page["total_count"], "预演任务记录不完整")
+    proof = read_receipt(run, sha, version)
+    gates = proof.get("gates", {})
+    expected = {name for name in REQUIRED if name.split(" / ")[0] not in gates}
     passed = [
         j["name"]
         for j in jobs
@@ -137,12 +245,13 @@ def find_candidate(sha: str, version: str, current: int) -> dict:
         and j["head_sha"] == sha
     ]
     require(
-        sorted(passed) == sorted(REQUIRED)
-        and len(jobs) == len(REQUIRED) + 2
-        and {j["name"] for j in jobs if j["conclusion"] == "skipped"} == {"promote", "release"},
+        sorted(passed) == sorted(expected)
+        and len(jobs) == len(expected) + 2 + len(gates)
+        and {j["name"] for j in jobs if j["conclusion"] == "skipped"}
+        == {"promote", "release", *gates},
         "预演任务有遗漏、跳过或重复",
     )
-    return read_receipt(run, sha, version)
+    return proof
 
 
 def output(**values: str) -> None:
@@ -190,7 +299,28 @@ def plan() -> None:
                 mode="reuse", api=proof["api"], updater=proof["updater"], source=str(proof["run"])
             )
             return
-    output(mode="build")
+    gates = {}
+    if (
+        env["GITHUB_REPOSITORY"] == REPO
+        and env["GITHUB_RUN_ATTEMPT"] == "1"
+        and env["GITHUB_WORKFLOW_SHA"] == env["GITHUB_SHA"]
+        and env["GITHUB_EVENT_NAME"] in ("push", "workflow_dispatch")
+    ):
+        for name in MAIN:
+            try:
+                gates[name] = main_gate(name, env["GITHUB_SHA"], int(env["GITHUB_RUN_ID"]))
+            except (
+                OSError,
+                subprocess.SubprocessError,
+                ValueError,
+                KeyError,
+                TypeError,
+                AttributeError,
+            ) as exc:
+                print(f"{name} 需重新运行 ({type(exc).__name__})")
+            else:
+                print(f"复用同一提交的 {name} 检查 {gates[name]}")
+    output(mode="build", **gates)
 
 
 def collect() -> None:
@@ -211,7 +341,20 @@ def collect() -> None:
         check_pair(api, updater)
         print(f"已验证的候选来自运行 {info['source']}")
     else:
-        require(info["mode"] == "build" and results == ["success"] * 4, "构建或测试未全部通过")
+        gates = {k: info[k] for k in MAIN if info.get(k)}
+        expected = ["skipped" if k in gates else "success" for k in MAIN]
+        require(
+            info["mode"] == "build" and results == [*expected, "success", "success"],
+            "构建或测试未全部通过",
+        )
+        if gates:
+            require(
+                env["GITHUB_REPOSITORY"] == REPO
+                and env["GITHUB_RUN_ATTEMPT"] == "1"
+                and env["GITHUB_WORKFLOW_SHA"] == env["GITHUB_SHA"],
+                "无法确认主线检查来源",
+            )
+            recheck(gates, env["GITHUB_SHA"], int(env["GITHUB_RUN_ID"]))
         api = needs["image"]["outputs"]["digest"]
         updater = needs["updater-image"]["outputs"]["digest"]
         record = receipt(
@@ -228,6 +371,8 @@ def collect() -> None:
                 and env["GITHUB_REF_TYPE"] == "branch",
                 "预演工作流来源与分支不符",
             )
+            if gates:
+                record.update(schema=2, gates=gates)
             Path("candidate.json").write_text(json.dumps(record), encoding="utf-8")
     output(api=api, updater=updater)
 

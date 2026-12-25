@@ -289,3 +289,96 @@ def test_invalid_manual_source_never_reaches_build(workspace, monkeypatch, key, 
     with pytest.raises(ValueError):
         candidate.plan()
     assert not workspace.exists()
+
+
+@pytest.fixture
+def main_workflow(preview, monkeypatch):
+    github = candidate.github
+    proof = dict(
+        preview["run"], path=".github/workflows/ci.yml", event="push", id=40, workflow_id=8
+    )
+    preview["runs"].append(proof)
+    jobs = [
+        dict(
+            name=name,
+            status="completed",
+            run_id=40,
+            run_attempt=1,
+            head_sha=SHA,
+            conclusion="success",
+            labels=["ubuntu-latest" if name == "web" else "ubuntu-24.04"],
+            steps=[
+                dict(name=n, status="completed", conclusion="success")
+                for n in (
+                    ["Run pnpm test", "Run pnpm build"]
+                    if name == "web"
+                    else candidate.SHARD_STEPS[name[-2]]
+                )
+            ],
+        )
+        for name in sorted(candidate.MAIN["ci"])
+    ]
+
+    def api(path):
+        if path == "actions/runs/40/attempts/1/jobs?per_page=100":
+            return json.dumps(dict(total_count=len(jobs), jobs=jobs)).encode()
+        return github(path)
+
+    monkeypatch.setattr(candidate, "github", api)
+    return proof, jobs
+
+
+def test_main_gate_rechecked_in_preview_and_tag(preview, main_workflow, workspace, monkeypatch):
+    monkeypatch.setenv("GITHUB_EVENT_NAME", "workflow_dispatch")
+    monkeypatch.setenv("GITHUB_REF_TYPE", "branch")
+    monkeypatch.setenv("GITHUB_RUN_ID", "41")
+    candidate.plan()
+    assert _outputs(workspace) == {"mode": "build", "ci": "40"}
+    needs = _needs("build")
+    needs["verify"]["outputs"]["ci"] = "40"
+    needs["ci"]["result"] = "skipped"
+    monkeypatch.setenv("NEEDS", json.dumps(needs))
+    candidate.collect()
+    record = json.loads(Path("candidate.json").read_text())
+    assert record["schema"] == 2 and record["gates"] == {"ci": "40"}
+    preview["record"].update(record)
+    jobs = preview["jobs"]
+    jobs[:] = [j for j in jobs if not j["name"].startswith("ci / ")]
+    jobs.append(dict(preview["job"], name="ci", conclusion="skipped"))
+    assert candidate.find_candidate(SHA, "1.2.3", 43) == record
+    main_workflow[1][0]["conclusion"] = "failure"
+    with pytest.raises(ValueError):
+        candidate.collect()
+    with pytest.raises(ValueError):
+        candidate.find_candidate(SHA, "1.2.3", 43)
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["run", "branch", "sha", "labels", "skip", "missing", "fork", "failed", "age", "duplicate"],
+)
+def test_main_gate_requires_exact_evidence(main_workflow, case):
+    proof, jobs = main_workflow
+    assert candidate.main_gate("ci", SHA, 43) == "40"
+    if case == "run":
+        proof["run_attempt"] = 2
+    if case == "branch":
+        proof["head_branch"] = "dev"
+    if case == "sha":
+        jobs[0]["head_sha"] = "b" * 40
+    if case == "labels":
+        jobs[0]["labels"] = ["self-hosted"]
+    if case == "skip":
+        jobs[1]["steps"][-2]["conclusion"] = "skipped"
+    if case == "missing":
+        jobs.pop()
+    if case == "fork":
+        proof["head_repository"] = {"full_name": "other/ling"}
+    if case == "failed":
+        proof["conclusion"] = "failure"
+    if case == "age":
+        proof["created_at"] = "2020-01-01T00:00:00Z"
+    if case == "duplicate":
+        jobs[-1] = jobs[0]
+    with pytest.raises(ValueError):
+        candidate.main_gate("ci", SHA, 43)

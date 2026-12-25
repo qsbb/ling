@@ -22,6 +22,8 @@ jobs:
       actions: read
     outputs:
       mode: ${{ steps.plan.outputs.mode }}
+      ci: ${{ steps.plan.outputs.ci }}
+      mobile: ${{ steps.plan.outputs.mobile }}
       source: ${{ steps.plan.outputs.source }}
       api: ${{ steps.plan.outputs.api }}
       updater: ${{ steps.plan.outputs.updater }}
@@ -71,13 +73,13 @@ jobs:
 
   ci:
     needs: verify
-    if: needs.verify.outputs.mode == 'build'
+    if: needs.verify.outputs.mode == 'build' && needs.verify.outputs.ci == ''
     # 直接复用日常 CI（push/pull_request 也还照旧触发）。
     uses: ./.github/workflows/ci.yml
 
   mobile:
     needs: verify
-    if: needs.verify.outputs.mode == 'build'
+    if: needs.verify.outputs.mode == 'build' && needs.verify.outputs.mobile == ''
     # 移动端有自己的一套工具链（Flutter），日常按 paths 触发；发版时显式跑一次，
     # 免得"release 只保证 Python/Web 能跑，App 编译不过也照样发"。
     uses: ./.github/workflows/mobile.yml
@@ -451,7 +453,10 @@ jobs:
         run: docker logout ghcr.io || true
 
   candidate:
-    # 命中预演时上游四项应全部跳过，普通路径则必须全部成功。collect 分别验证。
+    permissions:
+      contents: read
+      actions: read
+    # 命中预演时上游四项应全部跳过，其余情况逐项核对主线成绩及当前构建。collect 分别验证。
     needs: [verify, ci, mobile, image, updater-image]
     if: >-
       !cancelled() && needs.verify.result == 'success' && github.repository == 'qsbb/ling'
@@ -466,6 +471,7 @@ jobs:
       - name: 核对门禁与成对的镜像摘要
         id: collect
         env:
+          GH_TOKEN: ${{ github.token }}
           NEEDS: ${{ toJSON(needs) }}
         run: python3 scripts/release_candidate.py collect
       - name: 保存预演凭据

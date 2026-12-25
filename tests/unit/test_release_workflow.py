@@ -327,8 +327,11 @@ def test_release_workflow_verifies_then_reuses_ci_then_publishes() -> None:
         job = jobs[name]
         assert _needs(job) == ["verify"]
         assert "needs.verify.outputs.mode == 'build'" in job["if"]
-    for name in ("ci", "mobile", "candidate"):
+    for name in ("ci", "mobile"):
         assert "permissions" not in jobs[name]
+        assert f"needs.verify.outputs.{name} == ''" in jobs[name]["if"]
+        assert jobs["verify"]["outputs"][name] == "${{ steps.plan.outputs."+name+" }}"
+    assert jobs["candidate"]["permissions"] == {"contents": "read", "actions": "read"}
     for name in ("image", "updater-image", "promote"):
         job = jobs[name]
         assert job["permissions"] == {"contents": "read", "packages": "write"}
