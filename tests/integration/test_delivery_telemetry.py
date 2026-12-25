@@ -2,6 +2,7 @@
 
 import asyncio
 import time
+from datetime import datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -70,6 +71,12 @@ async def test_delivery_observes_actual_acknowledgements(
     assert timing["parts_sent"] == count and timing["parts_total"] == body["parts_total"]
     assert timing["delivery_ms"] == len(channel.sent) * 25
     assert timing["first_delivery_ms"] == (25 if count else None)
+    if count:
+        assert timing["reply_wait_ms"] >= timing["first_delivery_ms"]
+    else:
+        assert timing["reply_wait_ms"] is None
+    response = await logged_in.client.get("/v1/logs/performance", params={"turn_id": body["turn_id"]})
+    assert response.json()["items"][0]["reply_wait_ms"] == timing["reply_wait_ms"]
     assert timing["last_delivery_ms"] == (count * 25 if count else None)
     assert timing["total_ms"] == timing["delivery_ms"]
     assert _LONG_REPLY not in str(timing)
@@ -138,11 +145,12 @@ async def test_platform_receipt_before_generation_metrics(
     assert completed["channel"] == "onebot" and completed["compile_ms"] is not None
     assert completed["delivery_ms"] is not None and completed["total_ms"] is not None
     assert completed["parts_sent"] == int(has_id) and completed["parts_total"] == 1
+    assert (completed["reply_wait_ms"] is not None) is has_id
     assert (completed["first_delivery_ms"] is not None) is has_id
     assert (completed["last_delivery_ms"] is not None) is has_id
     for key in (
         "turn_id", "attempt", "channel", "delivery_status", "parts_sent", "parts_total",
-        "first_delivery_ms", "last_delivery_ms", "delivery_ms", "total_ms",
+        "reply_wait_ms", "first_delivery_ms", "last_delivery_ms", "delivery_ms", "total_ms",
     ):
         assert completed[key] == early[key], key
     response = await logged_in.client.get("/v1/telemetry/turns")
@@ -167,7 +175,7 @@ def test_receipt_and_generation_share_only_the_same_attempt(tmp_path: Path, deli
         record_generation()
     assert store.record_delivery(
         turn_id="a", attempt=2, channel="onebot", delivery_status="partial",
-        first_delivery_ms=20, last_delivery_ms=20, delivery_ms=9, total_ms=24,
+        reply_wait_ms=220, first_delivery_ms=20, last_delivery_ms=20, delivery_ms=9, total_ms=24,
         parts_sent=1, parts_total=2,
     )
     store.record(turn_id="b", attempt=2, channel="onebot")
@@ -181,6 +189,7 @@ def test_receipt_and_generation_share_only_the_same_attempt(tmp_path: Path, deli
     assert row is not None
     assert (row["model_id"], row["llm_ms"], row["cache_hit_ratio"]) == ("demo", 12, 0.25)
     assert (row["delivery_status"], row["parts_sent"], row["parts_total"]) == ("partial", 1, 2)
+    assert row["reply_wait_ms"] == 220 and first["reply_wait_ms"] is None
     assert (row["first_delivery_ms"], row["last_delivery_ms"]) == (20, 20)
     assert (row["delivery_ms"], row["total_ms"], row["total_latency_ms"]) == (9, 24, 24)
     assert store.summarize()["total_turns"] == 3
@@ -293,7 +302,7 @@ async def test_resume_updates_original_delivery_evidence(
         assert dict(observed) == {"current": "confirmed", "newer": "unknown", "other": "unknown"}
         assert completed is not None and completed["delivery_status"] == "confirmed"
         assert completed["parts_sent"] == completed["parts_total"] == total
-        for key in ("channel", "delivery_ms", "total_ms", "first_delivery_ms", "last_delivery_ms"):
+        for key in ("channel", "delivery_ms", "total_ms", "reply_wait_ms", "first_delivery_ms", "last_delivery_ms"):
             assert completed[key] == before[key], key
         assert store.list_recent() == [completed]
     finally:
@@ -416,3 +425,20 @@ async def test_closed_stream_observes_only_contiguous_committed_parts(
     assert row["turn_id"] == response["turn_id"]
     assert (row["delivery_status"], row["parts_sent"], row["parts_total"]) == (status, count, 2)
     assert row["first_delivery_ms"] is row["last_delivery_ms"] is row["delivery_ms"] is None
+
+def test_reply_wait_needs_an_inbound_time_and_a_fresh_receipt(monkeypatch: pytest.MonkeyPatch) -> None:
+    now = 42.0
+    monkeypatch.setattr(bridge, "time", SimpleNamespace(monotonic=lambda: now))
+    for received in (None, datetime(2026, 1, 1), utcnow() + timedelta(days=1)):
+        missing = bridge._ReceiptTimes.start(received)
+        missing.confirm()
+        assert missing.reply_wait_ms is None
+    timing = bridge._ReceiptTimes.start(utcnow() - timedelta(seconds=3))
+    assert timing.reply_wait_ms is None
+    now += 0.25
+    timing.confirm()
+    first = timing.reply_wait_ms
+    assert first is not None and first >= 3250
+    now += 1
+    timing.confirm()
+    assert timing.first_ms == 250 and timing.reply_wait_ms == first

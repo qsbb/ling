@@ -266,7 +266,11 @@ async def _flush(app, claim: ClaimedTicket, *, now: datetime | None = None) -> s
     envelope = InteractionEnvelope.model_validate(envelope_data)
     if latest_message_id and visible[-1] != latest_message_id:
         envelope = envelope.model_copy(update={"reply_to": None})
-    resume = TicketResume(message_ids=tuple(visible), note=note, claim=claim)
+    # 合并票据只保存最后一封信。撤回后仅剩一条可见也不一定对应那封信。
+    resume = TicketResume(
+        message_ids=tuple(visible), note=note, claim=claim,
+        single_received_at=envelope.received_at if ids == visible == [latest_message_id] else None,
+    )
     started = time.monotonic()
     outcome = await process_inbound_payload(
         app,

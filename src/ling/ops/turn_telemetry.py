@@ -67,6 +67,7 @@ class TurnTelemetryRecord:
     attempt: int = 1
     floor_wait_ms: float | None = None
     first_delivery_ms: float | None = None
+    reply_wait_ms: float | None = None
     last_delivery_ms: float | None = None
     first_delta_ms: float | None = None
     consumer_ms: float | None = None
@@ -118,6 +119,7 @@ class TurnTelemetryRecord:
             attempt=int(data.get("attempt", 1)),
             floor_wait_ms=timing("floor_wait_ms"),
             first_delivery_ms=timing("first_delivery_ms"),
+            reply_wait_ms=timing("reply_wait_ms"),
             last_delivery_ms=timing("last_delivery_ms"),
             first_delta_ms=timing("first_delta_ms"),
             consumer_ms=timing("consumer_ms"),
@@ -273,6 +275,7 @@ class TurnTelemetryStore:
                     entry = replace(
                         entry, created_at=created_at or previous.created_at,
                         delivery_status=previous.delivery_status, delivery_ms=previous.delivery_ms,
+                        reply_wait_ms=previous.reply_wait_ms,
                         first_delivery_ms=previous.first_delivery_ms, last_delivery_ms=previous.last_delivery_ms,
                         total_ms=previous.total_ms if previous.total_ms is not None else entry.total_ms,
                         parts_sent=previous.parts_sent, parts_total=previous.parts_total,
@@ -291,6 +294,7 @@ class TurnTelemetryStore:
         self, *, turn_id: str, attempt: int, delivery_status: str, delivery_ms: float | None,
         first_delivery_ms: float | None, last_delivery_ms: float | None, total_ms: float | None,
         parts_sent: int, parts_total: int, channel: str | None = None,
+        reply_wait_ms: float | None = None,
     ) -> bool:
         """平台桥可先登记当前渠道的投递。未提供渠道时只补已有尝试。"""
         with lock_json(self.path):
@@ -320,6 +324,10 @@ class TurnTelemetryStore:
             if delivery_ms is not None:
                 updated = replace(
                     updated, delivery_ms=_ms(delivery_ms), first_delivery_ms=_ms(first_delivery_ms),
+                    reply_wait_ms=(
+                        _ms(reply_wait_ms) if parts_sent and first_delivery_ms is not None
+                        and reply_wait_ms is not None and reply_wait_ms >= first_delivery_ms >= 0 else None
+                    ),
                     last_delivery_ms=_ms(last_delivery_ms), total_ms=_ms(total_ms),
                 )
             if updated != current:

@@ -3,10 +3,10 @@
 import asyncio
 import logging
 
-from sqlalchemy import delete, select
+from sqlalchemy import delete, literal, select
 
 from ling.domains.identity.service import IdentityService
-from ling.infra.db import session_scope
+from ling.infra.db import independent_session_scope, session_scope
 from ling.infra.models import (
     AttentionCursorRow,
     ConnectorInstance,
@@ -18,6 +18,7 @@ from ling.infra.models import (
 )
 from ling.kernel.visibility import GROUP_VISIBILITY
 from ling.ops.event_archive import ArchiveHandler, archive_events
+from ling.ops.turn_telemetry import TURN_TELEMETRY_FILENAME, TurnTelemetryStore
 from tests.integration.conftest import TestEnv
 from tests.integration.test_logs_api import _login_as_member
 
@@ -133,11 +134,21 @@ async def test_exact_archive_cursor_redaction_and_roles(logged_in: TestEnv) -> N
     await client.post("/v1/auth/login", json={"username": "admin_ops", "password": "ops-password"})
     for url in (EVENTS, "/v1/logs/performance"):
         assert (await client.get(url)).status_code == 200
+    assert "database_timing" not in (await client.get("/v1/logs/performance")).json()
     assert (await client.get(OPS + "/overview")).status_code == 403
     assert (
         await client.post(OPS + "/preview", json={"action": "ensure_cursor", "target": "w"})
     ).status_code == 403
+    store = TurnTelemetryStore(logged_in.settings.data_dir / TURN_TELEMETRY_FILENAME)
+    store.record(turn_id="sample", attempt=1, channel="onebot", llm_ms=40)
+    store.record_delivery(
+        turn_id="sample", attempt=1, delivery_status="confirmed", parts_sent=1, parts_total=1,
+        delivery_ms=10, first_delivery_ms=50, last_delivery_ms=50, total_ms=50, reply_wait_ms=123,
+    )
+    assert (await client.get("/v1/logs/performance")).json()["items"][0]["reply_wait_ms"] == 123
     await _login_as_member(logged_in)
+    member_rows = (await client.get("/v1/telemetry/turns")).json()["recent"]
+    assert member_rows[0]["llm_ms"] == 40 and "reply_wait_ms" not in member_rows[0]
     for url in (EVENTS, "/v1/logs/performance", OPS + "/overview", OPS + "/tasks"):
         assert (await client.get(url)).status_code == 403
 
@@ -296,3 +307,18 @@ async def test_filtered_cursor_reports_gap_once(logged_in: TestEnv) -> None:
     page = (await client.get(query + str(cursor))).json()
     assert page["gap"] and not page["items"]
     assert not (await client.get(query + str(page["cursor"]))).json()["gap"]
+
+async def test_overview_reports_only_database_aggregates(logged_in: TestEnv) -> None:
+    async with independent_session_scope() as session:
+        await session.execute(select(literal("private-query-value")))
+    response = await logged_in.client.get(OPS + "/overview")
+    assert response.status_code == 200
+    timing = response.json()["database_timing"]
+    assert set(timing) == {"query", "acquire"}
+    for operation in timing.values():
+        assert set(operation) == {"count", "median_ms", "p95_ms", "trend_ms"}
+        assert 0 < operation["count"] <= 200
+        assert 0 <= operation["median_ms"] <= operation["p95_ms"]
+        assert len(operation["trend_ms"]) <= 20
+        assert all(value >= 0 for value in operation["trend_ms"])
+    assert "private-query-value" not in response.text

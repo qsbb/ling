@@ -14,6 +14,7 @@ from sqlalchemy.ext.asyncio import (
 from sqlalchemy.orm import DeclarativeBase
 
 from ling.config import Settings, require_database_url
+from ling.infra.db_timing import DatabaseTiming, TimedPool
 from ling.infra.orm_registry import import_all_models
 
 
@@ -26,6 +27,11 @@ _session_factory: async_sessionmaker[AsyncSession] | None = None
 _independent_engine: AsyncEngine | None = None
 _independent_session_factory: async_sessionmaker[AsyncSession] | None = None
 _engine_settings: Settings | None = None
+_database_timing = DatabaseTiming()
+
+
+def database_timing() -> DatabaseTiming:
+    return _database_timing
 
 
 def build_engine(
@@ -39,6 +45,7 @@ def build_engine(
         url,
         future=True,
         pool_pre_ping=True,
+        poolclass=TimedPool,
         pool_size=pool_size,
         max_overflow=max_overflow,
         connect_args=connect_args,
@@ -49,6 +56,7 @@ def init_engine(settings: Settings) -> AsyncEngine:
     global _engine, _session_factory, _engine_settings
     if _engine is None:
         _engine = build_engine(settings)
+        _database_timing.observe(_engine)
         _session_factory = async_sessionmaker(_engine, expire_on_commit=False)
         _engine_settings = settings
     return _engine
@@ -62,7 +70,7 @@ def get_session_factory() -> async_sessionmaker[AsyncSession]:
 
 async def dispose_engine() -> None:
     global _engine, _session_factory, _independent_engine, _independent_session_factory
-    global _engine_settings
+    global _engine_settings, _database_timing
     if _independent_engine is not None:
         await _independent_engine.dispose()
     if _engine is not None:
@@ -72,6 +80,7 @@ async def dispose_engine() -> None:
     _independent_engine = None
     _independent_session_factory = None
     _engine_settings = None
+    _database_timing = DatabaseTiming()
 
 
 @asynccontextmanager
@@ -95,6 +104,7 @@ async def independent_session_scope() -> AsyncIterator[AsyncSession]:
         raise RuntimeError("数据库尚未初始化：先调用 init_engine()")
     if _independent_session_factory is None:
         _independent_engine = build_engine(_engine_settings, pool_size=1, max_overflow=0)
+        _database_timing.observe(_independent_engine)
         _independent_session_factory = async_sessionmaker(
             _independent_engine, expire_on_commit=False
         )

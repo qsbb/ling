@@ -26,6 +26,7 @@ class TicketResume:
     followup_id: str | None = None
     followup_due_at: datetime | None = None
     confirmed: str = ""
+    single_received_at: datetime | None = None
 
     async def interrupted(
         self, session: AsyncSession, *, subject_id: str, target: ReplyReceiptTarget,

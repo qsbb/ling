@@ -11,6 +11,7 @@ from typing import Any
 from fastapi import APIRouter, Query
 
 from ling.api.deps import CurrentAuth, SettingsDep
+from ling.api.routes.logs import LOG_VIEWER_ROLES
 from ling.ops.turn_telemetry import TURN_TELEMETRY_FILENAME, TurnTelemetryStore
 
 router = APIRouter(tags=["telemetry"])
@@ -22,12 +23,14 @@ def _store(settings: SettingsDep) -> TurnTelemetryStore:
 
 @router.get("/telemetry/turns")
 async def get_turn_telemetry_route(
-    _auth: CurrentAuth,
+    auth: CurrentAuth,
     settings: SettingsDep,
     limit: int = Query(default=30, ge=1, le=200),
 ) -> dict[str, Any]:
     store = _store(settings)
-    return {
-        "summary": store.summarize(),
-        "recent": store.list_recent(limit=limit),
-    }
+    recent = store.list_recent(limit=limit)
+    # 来信至回执的间隔可能暴露其他会话的延后处理情况，只供诊断角色查看。
+    if auth.user.role not in LOG_VIEWER_ROLES:
+        for row in recent:
+            row.pop("reply_wait_ms", None)
+    return {"summary": store.summarize(), "recent": recent}

@@ -26,7 +26,7 @@ import uuid
 import zlib
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field, replace
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, TypedDict, cast
 
 from sqlalchemy import and_, func, or_, select, text
@@ -307,6 +307,22 @@ class _ReceiptTimes:
     last_ms: float | None = None
     delivery_ms: float | None = None
     total_ms: float | None = None
+    before_generation_ms: float | None = None
+
+    @classmethod
+    def start(cls, received_at: datetime | None) -> _ReceiptTimes:
+        # 入站是渠道记录的本机时间。只在生成开始时跨一次时钟，后续取单调时钟。
+        now = datetime.now(UTC)
+        timing = cls(time.monotonic())
+        if received_at is not None and received_at.utcoffset() is not None and received_at <= now:
+            timing.before_generation_ms = (now - received_at).total_seconds() * 1000
+        return timing
+
+    @property
+    def reply_wait_ms(self) -> float | None:
+        if self.first_ms is None or self.before_generation_ms is None:
+            return None
+        return self.before_generation_ms + self.first_ms
 
     def finish(self, delivery_started: float) -> None:
         ended = time.monotonic()
@@ -818,7 +834,9 @@ class InboundBridge:
         ticket: TicketResume | None = None,
     ) -> BridgeResult:
         self._ticket = ticket
+        received_at = envelope.received_at if resume_message_id is None else None
         if ticket is not None:
+            received_at = ticket.single_received_at
             self._merged_message_ids = tuple(
                 mid for mid in ticket.message_ids if mid != resume_message_id
             )
@@ -1980,7 +1998,10 @@ class InboundBridge:
                 logger, logging.INFO, event_name="direct_inbound_generation_started",
                 message="调试模式开始生成", attributes={"turn_id": turn.id},
             )
-        receipts = _ReceiptTimes(time.monotonic())
+        # 票据合并、重放、反向唤醒及自主浏览可能对应另一条来信，不能沿用当前信封时间。
+        if group_browse or wake_source is not None or retry_source or (audio and audio.restored) or reply_attempt != 1:
+            received_at = None
+        receipts = _ReceiptTimes.start(received_at)
         turn_result = TurnResult(text=control_reply, state="completed") if control_reply else await self._run_turn(
             window_id=window.id,
             subject_id=subject_id,
@@ -2859,6 +2880,7 @@ class InboundBridge:
                 delivery_status=delivery_status,
                 delivery_ms=timing.delivery_ms if timing else None,
                 first_delivery_ms=timing.first_ms if timing else None,
+                reply_wait_ms=timing.reply_wait_ms if timing else None,
                 last_delivery_ms=timing.last_ms if timing else None,
                 total_ms=timing.total_ms if timing else None,
                 parts_sent=delivery.parts_sent, parts_total=delivery.parts_total,

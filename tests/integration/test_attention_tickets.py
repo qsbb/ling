@@ -16,6 +16,7 @@ from ling.domains.presence.service import PresenceService
 from ling.infra.db import session_scope
 from ling.infra.models import AttentionTicketRow, Message, PromptSnapshot, Turn, utcnow
 from ling.kernel.attention_tickets_runtime import process_due_tickets
+from ling.ops.turn_telemetry import TURN_TELEMETRY_FILENAME, TurnTelemetryStore
 from tests.integration.conftest import TestEnv
 from tests.integration.test_onebot_loop import FakeOneBot, _bind, _event_body, _install, _post
 
@@ -104,6 +105,9 @@ async def test_back_to_back_private_messages_get_one_reply(logged_in: TestEnv) -
         )
         ticket = await session.scalar(select(AttentionTicketRow))
     assert turns == 1
+    store = TurnTelemetryStore(logged_in.settings.data_dir / TURN_TELEMETRY_FILENAME)
+    timing = store.get(str(rows[-1].turn_id))
+    assert timing and timing["first_delivery_ms"] is not None and timing["reply_wait_ms"] is None
     assert ticket is not None and ticket.state == "done" and len(ticket.message_ids) == 3
     prompt = await _prompt_text(str(rows[-1].turn_id))
     assert "对方连着发了 3 条" in prompt
@@ -137,6 +141,9 @@ async def test_asleep_postpones_until_awake_without_dropping_the_message(logged_
 
     body = await _say(logged_in, "明天几点出发", 821)
     assert "在睡觉" in body["reason"]
+    async with session_scope() as session:
+        original = (await session.scalars(select(AttentionTicketRow))).one()
+        original.envelope = {**original.envelope, "received_at": (utcnow() - timedelta(minutes=50)).isoformat()}
 
     assert await process_due_tickets(logged_in.app, now=utcnow() + timedelta(minutes=20)) == ["postponed"]
     assert not _sends(fake)
@@ -153,6 +160,9 @@ async def test_asleep_postpones_until_awake_without_dropping_the_message(logged_
     assert rows[0].attention_state == "seen"
     prompt = await _prompt_text(str(rows[0].turn_id))
     assert "你刚有空看手机" in prompt and "在睡觉" in prompt
+    store = TurnTelemetryStore(logged_in.settings.data_dir / TURN_TELEMETRY_FILENAME)
+    timing = store.get(str(rows[0].turn_id))
+    assert timing and timing["reply_wait_ms"] >= 50 * 60_000 + timing["first_delivery_ms"]
 
 
 async def test_urgent_message_is_handled_right_away_even_when_busy(logged_in: TestEnv) -> None:

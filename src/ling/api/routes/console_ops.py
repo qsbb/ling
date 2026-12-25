@@ -21,6 +21,7 @@ from ling.api.routes.logs import LOG_VIEWER_ROLES, LogKind, LogLevel
 from ling.api.routes.ops import collect_status
 from ling.contracts.v1 import ErrorCode, StrictModel
 from ling.domains.conversation.service import visible_to_model
+from ling.infra.db import database_timing
 from ling.infra.models import (
     AttentionCursorRow,
     ConnectorInstance,
@@ -136,6 +137,7 @@ _PHASES = (
     "total_ms",
     "ttft_ms",
     "first_delivery_ms",
+    "reply_wait_ms",
     "floor_wait_ms",
     "first_delta_ms",
     "last_delivery_ms",
@@ -301,7 +303,10 @@ async def overview(request: Request, session: DbSession, auth: OwnerAuth, settin
                 href=None,
             )
         )
-    return dict(checks=checks, checked_at=status["checked_at"], diagnostics=True)
+    return dict(
+        checks=checks, checked_at=status["checked_at"], diagnostics=True,
+        database_timing=database_timing().summary(),
+    )
 
 
 class Plan(StrictModel):
