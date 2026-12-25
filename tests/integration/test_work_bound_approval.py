@@ -167,7 +167,7 @@ async def test_worker_rechecks_captured_input_immediately_before_dispatch(
     e = logged_in
     wid, job, earlier, spec, calls = await offer(e, monkeypatch)
     await decide_grant(e, wid, job, True)
-    claimed, attempt, _ = await children.reserve(e.settings, utcnow())
+    claimed, attempt, _, _ = await children.reserve(e.settings, utcnow())
     assert claimed == wid and attempt.id == job and attempt.state == "active"
     if issue == "captured":
         attempt.package = {**attempt.package, "ref": earlier, "input": OTHER, "base": digest(OTHER)}

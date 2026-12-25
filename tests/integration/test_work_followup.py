@@ -32,10 +32,11 @@ async def child(e, action, text=None):
     return view
 
 
-async def test_follow_up_and_answer_keep_one_limited_assignment(logged_in):
+async def test_follow_up_and_answer_share_the_parent_budget(logged_in):
     e = logged_in
     wid, ref, aid = await start(e)
-    assert (await child(e, "read"))["remaining"] == 3
+    read = await child(e, "read")
+    assert read["remaining"] == 32 - (await get(e, wid))["spent"] > 4
     first = await child(e, "return", "像是柳树")
     assert first["observation"] == "摘录中只有槐树。"
     before = await decide(e, "follow_up", target=aid, text="依据是哪句？")
@@ -44,12 +45,12 @@ async def test_follow_up_and_answer_keep_one_limited_assignment(logged_in):
     assert item["state"] == "prepared" and item["receipt"] == {}
     await decide(e, "wait", condition="children")
     ask = await child(e, "ask", "要逐字引用吗")
-    assert ask["remaining"] == 1 and ask["task"] == "核对树种"
+    assert ask["remaining"] == 32 - (await get(e, wid))["spent"] and ask["task"] == "核对树种"
     assert "像是柳树" in str(ask) and "依据是哪句" in str(ask)
     question = await decide(e, "reply", target=aid, text="请逐字引用")
     assert "要逐字引用吗" in str(question["委派"])
     result = await child(e, "return", "原文为「摘录中只有槐树。」")
-    assert result["remaining"] == 0 and result["answer"] == "请逐字引用"
+    assert result["remaining"] == 32 - (await get(e, wid))["spent"] and result["answer"] == "请逐字引用"
     assert "依据是哪句" in str(result)
     before = await decide(e, "review", target=aid, accept=True, note="已核实原文与修订答复相符")
     assert "原文为" in str(before["委派"]) and "像是柳树" not in str(before["委派"])
@@ -157,23 +158,33 @@ async def test_queued_question_rechecks_the_delegate_before_any_next_read(logged
     assert (await attempt(e, wid))["state"] == "cancelled"
 
 
-@pytest.mark.parametrize("restriction", ["shared", "assignment"])
-async def test_extra_question_does_not_take_away_the_last_report(logged_in, restriction):
+async def test_extra_question_does_not_take_away_the_last_report(logged_in):
     e = logged_in
-    wid, ref, aid = await start(e, budget=5 if restriction == "shared" else 32)
-    if restriction == "assignment":
-        for text in ["槐树", "柳树", "树"]:
-            await child(e, "check", text)
+    wid, _, aid = await start(e, budget=5)
     await child(e, "return", "最后的答复")
     before = await decide(e, "follow_up", target=aid, text="想继续核对")
     assert "最后的答复" in str(before["委派"])
     row = await attempt(e, wid)
     assert row["state"] == "returned" and row["receipt"]["report"] == "最后的答复"
     assert not await children.advance(e.settings, Model())
-    if restriction == "assignment":
-        assert "follow_up" not in before["动作"]
-        await decide(e, "review", target=aid, accept=True, note="仍可自行核对")
-        assert (await attempt(e, wid))["state"] == "accepted"
+
+
+async def test_continue_same_assignment_after_four_calls_and_stop_at_parent_limit(logged_in):
+    e = logged_in
+    # Three parent decisions prepare the assignment. Four child calls, one
+    # follow-up and one final child call spend the six remaining shares.
+    wid, _, aid = await start(e, budget=9)
+    for text in ["槐树", "柳树", "树"]:
+        await child(e, "check", text)
+    await child(e, "return", "第一次答复")
+    before = await decide(e, "follow_up", target=aid, text="想继续核对")
+    assert "follow_up" in before["动作"]
+    last = await child(e, "return", "核对后确认是槐树")
+    assert last["remaining"] == 0 and "第一次答复" in str(last["exchanges"])
+    row = await attempt(e, wid)
+    assert row["id"] == aid and row["receipt"]["report"] == "核对后确认是槐树"
+    assert (await get(e, wid))["spent"] == 9
+    assert not await children.advance(e.settings, Model())
 
 
 async def test_read_back_the_first_adopted_report_after_the_visible_page_fills(logged_in):
@@ -277,7 +288,7 @@ async def run():
         assert '请只补充出处' in str(model.inputs)
         assert '私人日记' not in str(model.inputs)
         assert '完整故事' not in str(model.inputs)
-        assert model.inputs[0]['remaining']==2
+        assert model.inputs[0]['remaining']==32-6
     finally:
         await dispose_engine()
 asyncio.run(run())"""

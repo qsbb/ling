@@ -41,7 +41,7 @@ async def test_fresh_worker_only_recovers_the_local_attempt(
     local(monkeypatch, tmp_path)
     engine = Engine(tmp_path, "running")
     wid = await propose(e, monkeypatch)
-    _, attempt, _ = await children.reserve(e.settings, utcnow())
+    _, attempt, _, _ = await children.reserve(e.settings, utcnow())
     work = await crash(tmp_path, attempt.id)
     assert work.exists()
     if change == "expired":
@@ -127,7 +127,7 @@ async def test_late_exit_releases_only_its_own_wait(logged_in, monkeypatch, tmp_
     local(monkeypatch, tmp_path)
     engine = Engine(tmp_path, "running")
     wid = await propose(e, monkeypatch)
-    _, attempt, _ = await children.reserve(e.settings, utcnow())
+    _, attempt, _, _ = await children.reserve(e.settings, utcnow())
     work = await crash(tmp_path, attempt.id)
     if action == "revise":
         await command(e, wid, "revise", text="第二版只写题记")
