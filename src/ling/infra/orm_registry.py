@@ -5,6 +5,7 @@ def import_all_models() -> None:
     from ling.infra import (  # noqa: F401
         asr_jobs,
         chat_disclosure,
+        computer_use,
         conversation_policy_audit,
         group_jargon,
         media_assets,

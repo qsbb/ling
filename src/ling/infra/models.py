@@ -1026,6 +1026,13 @@ class DesktopDeviceRow(Base):
 
     __tablename__ = "desktop_devices"
 
+    # A desktop connection is independent of a Notepad or QQ heartbeat. Only a
+    # re-pair changes the pairing revision. A reconnect changes just the epoch.
+    pairing_rev: Mapped[int] = mapped_column(Integer, server_default="0")
+    computer_epoch: Mapped[int] = mapped_column(Integer, server_default="0")
+    computer_link: Mapped[dict | None] = mapped_column(JSON(none_as_null=True))
+    computer_input: Mapped[dict | None] = mapped_column(JSON(none_as_null=True))
+
     # Explicit QQ device/account/operation grant; never inherited from a desktop workshop grant.
     qq_grant: Mapped[dict | None] = mapped_column(JSON(none_as_null=True), nullable=True)
 

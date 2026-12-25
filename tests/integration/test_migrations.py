@@ -1696,3 +1696,34 @@ def test_visual_retry_upgrade_keeps_download_state_and_downgrades() -> None:
         assert asyncio.run(_fetch(url, "SELECT media_ref, download_failures FROM media_evidence")) == [
             ("example.jpg", 2),
         ]
+
+def test_computer_upgrade_keeps_pair_and_never_converts_old_grants() -> None:
+    previous = "0173_intention_window"
+    current = "0174_computer_use"
+    with _temporary_database() as url:
+        _run_alembic("upgrade", url, previous)
+        asyncio.run(_execute(url, """
+            INSERT INTO desktop_devices(actor_id, name, token_hash, paused, activity_grant, qq_grant)
+            VALUES ('a','画室','old',false,'{"decision":"available"}','{"receiver":"sample"}')
+        """))
+        asyncio.run(_execute(url, """
+            INSERT INTO desktop_tasks(actor_id, id, text, state, created_at, expires_at)
+            VALUES ('a','t','笔记','running',now(),now() + interval '10 seconds')
+        """))
+        query = """SELECT d.token_hash, d.paused, d.activity_grant->>'decision',
+            d.qq_grant->>'receiver', t.state, t.text FROM desktop_devices d
+            JOIN desktop_tasks t ON t.actor_id = d.actor_id"""
+        original = asyncio.run(_fetch(url, query))
+        _run_alembic("upgrade", url, current)
+        assert asyncio.run(_fetch(url, query)) == original
+        assert asyncio.run(_fetch(url, "SELECT * FROM computer_grants")) == []
+        _run_alembic("downgrade", url, previous)
+        assert asyncio.run(_fetch(url, query)) == original
+        _run_alembic("upgrade", url, current)
+        asyncio.run(_execute(url, """
+            INSERT INTO computer_grants(id, actor_id, owner, pairing_rev, revision, scope_ref, policy)
+            VALUES ('g','a','o',1,1,'w','{}')
+        """))
+        with pytest.raises(RuntimeError, match="仍有电脑授权"):
+            _run_alembic("downgrade", url, previous)
+        assert asyncio.run(_fetch(url, "SELECT id FROM computer_grants")) == [("g",)]
