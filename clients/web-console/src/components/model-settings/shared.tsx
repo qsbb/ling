@@ -550,6 +550,13 @@ export function providerShapeIssues(input: {
   return issues;
 }
 
+export function newProviderDraft(kind: string, enabled: boolean): ProviderDraftInput {
+  return {
+    provider_id: '', kind, enabled, base_url: null, models: [],
+    timeout_seconds: 60, max_output_tokens: -1, daily_token_limit: -1,
+  };
+}
+
 export function toProviderDraft(view: ProviderView | ProviderDraftInput): ProviderDraftInput {
   return {
     provider_id: view.provider_id,

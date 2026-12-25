@@ -8,7 +8,7 @@ import { ProviderMark, ProviderOverview, type Pane } from './ProviderOverview';
 import { ProbeStatus, supportsProbe, useProviderProbes } from './ProviderProbes';
 import { providerUses, type Config } from './distribution';
 import { limitErrors, providerChanges, type InputValues } from './modelLimits';
-import { catalogCapabilities, kindLabel, MsSwitch, providerEquals, providerShapeIssues, targetChanged, toProviderDraft } from './shared';
+import { catalogCapabilities, kindLabel, MsSwitch, providerEquals, providerShapeIssues, targetChanged, newProviderDraft, toProviderDraft } from './shared';
 import { useModelGuard } from './useModelGuard';
 
 interface Props {
@@ -21,11 +21,6 @@ interface Props {
   onConfig: (next: Config) => void;
   onJump: (target: string) => void;
 }
-
-const blank = (config: Config): ProviderDraftInput => ({
-  provider_id: '', kind: protocolOptions(config.known_kinds)[0]?.value ?? '', enabled: true, base_url: null,
-  models: [], timeout_seconds: 60, max_output_tokens: 200000, daily_token_limit: 200000,
-});
 
 export function ProviderManager({ config, owner, initial, startOverview, remember, refresh, onConfig, onJump }: Props) {
   const first = config.providers.find(p => p.provider_id === initial?.provider_id) ?? config.providers[0];
@@ -51,7 +46,7 @@ export function ProviderManager({ config, owner, initial, startOverview, remembe
   const probes = useProviderProbes(config.providers);
   const saved = newProvider ? undefined : config.providers.find(p => p.provider_id === id);
   const overview = !newProvider && (!saved || all || (narrow && !detail));
-  const draft = edits ?? (saved ? toProviderDraft(saved) : blank(config));
+  const draft = edits ?? (saved ? toProviderDraft(saved) : newProviderDraft(protocolOptions(config.known_kinds)[0]?.value ?? '', true));
   const dirty = !!edits && (!saved || !providerEquals(draft, toProviderDraft(saved)));
   const { guard, pending, setPending } = useModelGuard(dirty, busy);
   const uses = saved ? providerUses(config, id) : [];

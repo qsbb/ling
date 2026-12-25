@@ -14,6 +14,7 @@ import {
   kindLabel,
   modelProbeBlocker,
   modelProbeLabel,
+  newProviderDraft,
   providerEquals,
   providerShapeIssues,
   roleShort,
@@ -171,16 +172,7 @@ function CreateProviderForm({
   onCreate,
   onClose,
 }: Pick<Props, 'providers' | 'onCreate' | 'onClose'> & { kindOptions: KindOption[] }) {
-  const [provider, setProvider] = useState<ProviderDraftInput>({
-    provider_id: '',
-    kind: kindOptions[0]?.value ?? '',
-    base_url: null,
-    enabled: false,
-    models: [],
-    timeout_seconds: 60,
-    max_output_tokens: 200000,
-    daily_token_limit: 200000,
-  });
+  const [provider, setProvider] = useState(() => newProviderDraft(kindOptions[0]?.value ?? '', false));
   const [error, setError] = useState('');
 
   return (

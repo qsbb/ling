@@ -565,6 +565,8 @@ describe('模型设置 · 职责分工', () => {
       await drawer.getByLabel('接口协议').selectOption('openai_compatible');
       await drawer.getByLabel('API Base URL').fill('https://orchard.invalid/v1');
       await drawer.getByRole('button', { name: '新增供应商', exact: true }).click();
+      expect(await drawer.getByLabel('日限额（tokens）').inputValue()).toBe('');
+      expect(await drawer.getByLabel('单次输出上限（tokens）').inputValue()).toBe('');
       const enabled = drawer.getByRole('switch', { name: 'orchard 启用' });
       if (await enabled.getAttribute('aria-checked') === 'false') await enabled.click();
       await drawer.getByLabel('手动输入模型 ID').fill('swift');
@@ -2069,6 +2071,40 @@ describe('模型分工与场景选择 · 保护未保存的更改', () => {
 });
 
 describe('供应商管理', () => {
+  it('新增连接不预填额度，原连接保留显式限额，保存时允许单独设置日限额', async ctx => {
+    if (skip(ctx)) return;
+    const config = distributionConfig();
+    Object.assign(config.providers[0]!, { daily_token_limit: 60000, max_output_tokens: 4096 });
+    const { page } = await openDistribution(1360, true, config);
+    const ui = page.locator('.ms-routing');
+    const writes: import('./types').ModelPatch[] = [];
+    await page.route('**/v1/settings/resolve', route => route.fulfill(json({ ...config, ...route.request().postDataJSON() })));
+    await page.route('**/v1/settings/models', route => {
+      writes.push(route.request().postDataJSON());
+      return route.fulfill(json({ published_revision: ++config.revision }));
+    });
+    await ui.getByText('供应商管理').click();
+    await ui.getByText('连接设置', { exact: true }).click();
+    const daily = ui.getByLabel('日限额（tokens）');
+    const output = ui.getByLabel('单次输出上限（tokens）');
+    expect(await daily.inputValue()).toBe('60000');
+    expect(await output.inputValue()).toBe('4096');
+    await ui.getByRole('button', { name: '新增供应商' }).click();
+    await ui.getByText('高级参数（超时与额度）').click();
+    expect(await daily.inputValue()).toBe('');
+    expect(await output.inputValue()).toBe('');
+    await ui.getByLabel('显示名称 / ID').fill('new-connection');
+    await ui.getByLabel('接口协议').selectOption('openai_compatible');
+    await ui.getByLabel('API Base URL').fill('https://new.invalid/v1');
+    await daily.fill('75000');
+    await ui.getByText('预览改动').click();
+    await ui.getByRole('button', { name: '保存', exact: true }).click();
+    await expect.poll(() => writes.length).toBe(1);
+    expect(writes[0]?.providers).toMatchObject([
+      { provider_id: 'new-connection', daily_token_limit: 75000, max_output_tokens: -1 },
+    ]);
+  }, TIMEOUT);
+
   it('两个型号同时开启，参数只影响当前连接，清空一项时仍保留另一项', async ctx => {
     if (skip(ctx)) return;
     const { page, config } = await openDistribution(1360);
