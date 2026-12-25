@@ -117,6 +117,26 @@ describe('生活首屏', () => {
     expect(nextBlock.slice(0, nextBlock.indexOf('</section>'))).not.toContain('读一会儿书');
   });
 
+  it('一晚跨过午夜时，两侧显示同一段的起止，计划不能充当入睡记录', () => {
+    const night = segment({
+      segment_id: 'night', anchor_kind: 'sleep', is_leaf: false, title: '预计休息',
+      start_at: '2026-11-08T14:15:00Z', end_at: '2026-11-09T00:30:00Z',
+      display_start_at: '2026-11-08T14:15:00Z', display_end_at: TIMELINE.display_window_end_at,
+      continues_next_day: true,
+    });
+    const timeline = { ...TIMELINE, segments: [night] };
+    const html = renderToStaticMarkup(h(LifeDay, {timeline}));
+    expect(html).toContain('至次日 08:30');
+    expect(html).not.toContain('正在睡觉');
+    const track = renderToStaticMarkup(h(LifeTimeline, {timeline}));
+    expect(track.match(/>预计休息</g)).toHaveLength(1);
+    const morning = {...night, continues_next_day: false, continues_from_previous_day: true,
+      display_start_at: TIMELINE.display_window_end_at, display_end_at: night.end_at};
+    const next = renderToStaticMarkup(h(LifeDay, {timeline: {...timeline, segments: [morning]}}));
+    expect(next).toMatch(/前一天.*22:15/);
+    expect(next).toContain('至 08:30');
+  });
+
   it('非叶的休息和约定也显示，但普通大段不能代替子项', () => {
     const sleep = segment({ segment_id: 'sleep', anchor_kind: 'sleep', is_leaf: false, title: '预计休息' });
     const meeting = segment({ segment_id: 'meeting', anchor_kind: 'commitment', is_leaf: false, title: '约好散步' });

@@ -144,6 +144,9 @@ function LifeCalendarPanel({today, onTodayChange}: CalendarSync) {
       await action();
       setNote(done);
       setChange(value => value + 1);
+      if (onTodayChange) {
+        void api.lifeTimeline().then(onTodayChange).catch(() => setNote(`${done}。今天的安排未能重新读取。`));
+      }
     } catch (cause) {
       setNote(explainError(cause).reason);
     } finally {

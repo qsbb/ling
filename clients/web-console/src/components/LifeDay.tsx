@@ -209,7 +209,7 @@ export function LifeDay({ timeline, timelineFailed = false, fallbackCurrent, res
       {timeline && next ? (
         <section className="life-next" data-testid="life-next">
           <span className="life-next__label">接下来</span>
-          <strong className="life-next__title">{next.title}</strong>
+          <strong className="life-next__title">{next.anchor_kind === 'sleep' ? '预计休息' : next.title}</strong>
           <time className="life-next__time">
             {formatInZone(next.display_start_at, timeline.display_timezone)} 起
           </time>
@@ -231,16 +231,24 @@ export function LifeDay({ timeline, timelineFailed = false, fallbackCurrent, res
             <ol className="life-day-list" data-testid="life-plan-list">
               {planned.map((segment) => {
                 const phase = dayPhase(segment, at);
+                const night = segment.anchor_kind === 'sleep';
+                const zone = timeline.display_timezone;
                 return (
                   <li key={segment.segment_id} data-phase={phase} data-testid={`life-plan-${segment.segment_id}`}>
-                    <time>{formatInZone(segment.display_start_at, timeline.display_timezone)}</time>
+                    <time>{night && segment.continues_from_previous_day
+                      ? <>前一天<br />{formatInZone(segment.start_at, zone)}</>
+                      : formatInZone(segment.display_start_at, zone)}</time>
                     <span className="life-day-list__line"><i /></span>
                     <div>
                       <div className="life-plan-copy">
-                        <strong>{segment.title}</strong>
+                        <strong>{night ? '预计休息' : segment.title}</strong>
                         {segment.detail && <p className="life-plan-detail">{segment.detail}</p>}
                       </div>
-                      <span>{formatInZone(segment.display_end_at, timeline.display_timezone)} 前</span>
+                      <span>{night && segment.continues_next_day
+                        ? `至次日 ${formatInZone(segment.end_at, zone)}`
+                        : segment.display_end_at === timeline.display_window_end_at
+                          ? '至 24:00'
+                          : `至 ${formatInZone(segment.display_end_at, zone)}`}</span>
                     </div>
                   </li>
                 );

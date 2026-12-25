@@ -275,15 +275,17 @@ function SegmentRow({ node, depth, bySegment, now, timeZone, timeline, collapsed
             </button>
           ) : null}
           <span className="tl-seg__title">{segment.title}</span>
-          {tag ? <span className="tl-seg__tag">{tag}</span> : null}
-          {phase === 'now' ? <span className="tl-seg__now">此刻</span> : null}
+          {tag && tag !== segment.title ? <span className="tl-seg__tag">{tag}</span> : null}
+          {phase === 'now' ? <span className="tl-seg__now">{segment.anchor_kind === 'sleep' ? '当前时段' : '此刻'}</span> : null}
         </div>
         {segment.detail && <p className="life-plan-detail">{segment.detail}</p>}
         <div className="tl-seg__meta">
           <span>{layer}</span>
           <span>{sourceLabel(segment.source)}</span>
           <span className="tl-seg__range">
-            {formatRangeInZone(segment.display_start_at, segment.display_end_at, timeZone)}
+            {segment.anchor_kind === 'sleep' && (segment.continues_next_day || segment.continues_from_previous_day)
+              ? `${formatDayTimeInZone(segment.start_at, timeZone)}–${formatDayTimeInZone(segment.end_at, timeZone)}`
+              : formatRangeInZone(segment.display_start_at, segment.display_end_at, timeZone)}
           </span>
         </div>
         <SegmentFacts records={ownFacts} now={now} timeZone={timeZone} timeline={timeline} />
@@ -629,7 +631,7 @@ export function LifeTimeline({ timeline, now, defaultCollapsed, onRetry }: LifeT
             <div className="tl-plans">
               {timeline.segments.length > 0 ? (
                 <>
-                  <h3 className="tl-plans__title">今日计划</h3>
+                  <h3 className="tl-plans__title">{timeline.action?.position === 'tomorrow' ? '明日计划' : '当天计划'}</h3>
                   <TimelineTrack
                     segments={timeline.segments}
                     bySegment={merged.bySegment}
