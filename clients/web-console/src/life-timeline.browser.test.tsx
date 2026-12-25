@@ -897,7 +897,10 @@ describe('真实浏览器：手动生成日程', () => {
       // 重排：点一下先出确认条，**没确认之前不发请求**。
       const before = mock.calls.posts.length;
       await button.click();
-      await page.locator('[data-testid="tl-generate-confirm"]').waitFor();
+      const confirmation = page.locator('[data-testid="tl-generate-confirm"]');
+      await confirmation.waitFor();
+      expect(await confirmation.innerText()).toContain('可能调用生活规划模型');
+      expect(await confirmation.innerText()).not.toContain('额度');
       expect(mock.calls.posts.length).toBe(before);
       await page.locator('[data-testid="tl-generate-confirm-ok"]').click();
       await expect.poll(() => mock.calls.posts.length, { timeout: 5000 }).toBe(before + 1);
@@ -918,7 +921,7 @@ describe('真实浏览器：手动生成日程', () => {
           body: {
             error: {
               code: 'conflict',
-              message: '今天用来生成日程的调用次数用完了，可以在设置里调整预算上限',
+              message: '自主生活已暂停，日程未更改',
               detail: '计划日 2026-11-07 的手动生成没有开始。',
             },
           },
@@ -934,7 +937,7 @@ describe('真实浏览器：手动生成日程', () => {
       const status = page.locator('[data-testid="tl-generate-status"]');
       await expect
         .poll(() => status.innerText(), { timeout: 10_000 })
-        .toContain('今天用来生成日程的调用次数用完了');
+        .toContain('自主生活已暂停，日程未更改');
       // 不显示原因码，也不说成功。
       expect(await page.content()).not.toContain('budget_exhausted');
       await assertNoHorizontalOverflow(page, 'life 375 409 状态', ['page', 'timeline', 'generate']);

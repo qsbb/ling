@@ -724,7 +724,7 @@ export function GenerateScheduleButton({
         <div className="tl-gen__confirm" data-testid="tl-generate-confirm" role="group" aria-label="确认日程范围">
           <p className="tl-gen__confirm-text">{forcePrompt}</p>
           <div className="tl-gen__confirm-actions">
-            <span>可能使用生活规划额度</span>
+            <span>可能调用生活规划模型</span>
             <button ref={cancel} type="button" className="button button--small button--ghost"
               data-testid="tl-generate-cancel" onClick={close}>取消</button>
             <button type="button" className="button button--small button--primary"

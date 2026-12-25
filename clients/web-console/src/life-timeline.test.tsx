@@ -809,7 +809,7 @@ describe('生成日程：按钮该出现什么、点下去会怎样', () => {
     expect(scheduleActionFor('failed', 'failed')).toBe('generate');
     expect(scheduleActionFor('ready', 'ready')).toBe('regenerate');
     expect(scheduleActionFor('degraded', 'degraded')).toBe('regenerate');
-    // 读不到 ≠ 没生成：不给按钮，免得白花一次生成额度。
+    // 读不到 ≠ 没生成：不给按钮，免得重复请求模型。
     expect(scheduleActionFor('ready', 'unavailable')).toBe('none');
     expect(scheduleActionFor('whatever', 'ready')).toBe('none');
   });
@@ -835,7 +835,7 @@ describe('生成日程：按钮该出现什么、点下去会怎样', () => {
       'unchanged',
     );
     expect(outlineViewFromJob(job({ state: 'failed', note: '没排出来' })).phase).toBe('failed');
-    expect(outlineViewFromJob(job({ state: 'blocked', note: '预算用完了' })).phase).toBe('failed');
+    expect(outlineViewFromJob(job({ state: 'blocked', note: '上次规划未完成，可以重新尝试。' })).phase).toBe('failed');
     expect(outlineViewFromJob(job({ state: '猜不到的状态', note: '' })).phase).toBe('failed');
   });
 
@@ -849,10 +849,10 @@ describe('生成日程：按钮该出现什么、点下去会怎样', () => {
 
   it('409 用后端的人话；429 固定文案；网络/5xx 可重试，409 不可', () => {
     expect(
-      submitFailureCopy(new ApiError(409, 'conflict', '今天用来生成日程的调用次数用完了，可以在设置里调整预算上限')),
-    ).toBe('今天用来生成日程的调用次数用完了，可以在设置里调整预算上限');
+      submitFailureCopy(new ApiError(409, 'conflict', '自主生活已暂停，日程未更改')),
+    ).toBe('自主生活已暂停，日程未更改');
     expect(submitFailureCopy(new ApiError(429, 'rate_limited', '点得太快了，稍等一下再试'))).toBe(
-      '点太快了，等几秒再试',
+      '请求暂时受限，请稍后再试',
     );
     expect(submitFailureCopy(new ApiError(422, 'invalid_request', '只能生成 2026-11-08 或 2026-11-09 的日程'))).toBe(
       '只能生成今天或明天的日程，刷新页面后再试',
@@ -861,7 +861,7 @@ describe('生成日程：按钮该出现什么、点下去会怎样', () => {
 
     expect(outlineViewFromError(new ApiError(0, 'network_error', '无法连接服务端')).retryable).toBe(true);
     expect(outlineViewFromError(new ApiError(500, 'internal', '服务端内部错误')).retryable).toBe(true);
-    expect(outlineViewFromError(new ApiError(409, 'conflict', '预算用完了')).retryable).toBe(false);
+    expect(outlineViewFromError(new ApiError(409, 'conflict', '上次规划未完成，可以重新尝试。')).retryable).toBe(false);
   });
 
   it('提交 202 → 轮询 running → ready：只发一次、按钮/状态跟着变、终态后刷新时间轴', async () => {
@@ -1044,7 +1044,7 @@ describe('生成日程：按钮该出现什么、点下去会怎样', () => {
         throw new ApiError(
           409,
           'conflict',
-          '今天用来生成日程的调用次数用完了，可以在设置里调整预算上限',
+          '自主生活已暂停，日程未更改',
           false,
           '计划日 2026-11-07 的手动生成没有开始。',
         );
@@ -1066,7 +1066,7 @@ describe('生成日程：按钮该出现什么、点下去会怎样', () => {
     const view = await scheduler.submit('2026-11-07', false);
 
     expect(view.phase).toBe('error');
-    expect(view.note).toBe('今天用来生成日程的调用次数用完了，可以在设置里调整预算上限');
+    expect(view.note).toBe('自主生活已暂停，日程未更改');
     expect(view.retryable).toBe(false);
     expect(polls).toBe(0);
     expect(JSON.stringify(changes)).not.toContain('budget_exhausted');
@@ -1114,7 +1114,7 @@ describe('生成日程：无障碍与禁用态（SSR）', () => {
 
   it('409 的 note 显示在状态区，且整段 HTML 不含 reason_code', () => {
     const view = outlineViewFromError(
-      new ApiError(409, 'conflict', '今天用来生成日程的调用次数用完了，可以在设置里调整预算上限'),
+      new ApiError(409, 'conflict', '自主生活已暂停，日程未更改'),
     );
     const html = renderToStaticMarkup(
       h(GenerateScheduleButton, {
@@ -1127,7 +1127,7 @@ describe('生成日程：无障碍与禁用态（SSR）', () => {
         forcePrompt: OUTLINE_FORCE_PROMPT,
       }),
     );
-    expect(html).toContain('今天用来生成日程的调用次数用完了');
+    expect(html).toContain('自主生活已暂停，日程未更改');
     expect(html).not.toContain('budget_exhausted');
     expect(html).toContain('data-tone="error"');
   });

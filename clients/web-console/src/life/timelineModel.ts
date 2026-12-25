@@ -585,7 +585,7 @@ export function newRequestId(): string {
 
 export function submitFailureCopy(error: unknown): string {
   if (error instanceof ApiError) {
-    if (error.status === 429) return '点太快了，等几秒再试';
+    if (error.status === 429) return '请求暂时受限，请稍后再试';
     if (error.status === 409) return error.message || '现在还不能生成这一天的日程';
     if (error.status === 422) return '只能生成今天或明天的日程，刷新页面后再试';
     if (error.status === 404 || error.status === 403) {

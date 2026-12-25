@@ -2176,7 +2176,7 @@ export interface LifeTimelineOut {
  * `POST /v1/life/outline-jobs` 与 `GET /v1/life/outline-jobs/{job_id}` 的响应。
  *
  * `state` 是**作业**状态：`queued` / `running` / `ready` / `degraded` /
- * `failed` / `unchanged`（这次点击什么都没做）/ `blocked`（入队被预算拦下）。
+ * `failed` / `unchanged`（这次点击什么都没做）/ `blocked`（兼容旧任务）。
  * 202 只表示**已提交**，不表示生成成功——还要按 `job_id` 轮询到终态。
  *
  * `note` 是**人话**，直接进界面；`reason_code` 只给日志与测试，
