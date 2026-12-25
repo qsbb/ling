@@ -1,0 +1,83 @@
+"""Real transition on a disposable, migrated PostgreSQL database."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from pathlib import Path
+
+import pytest
+from deploy.update import git_schema as schema
+from sqlalchemy.engine import make_url
+
+from ling.migrate import MIGRATE_ADVISORY_LOCK_KEY
+from ling.updates import git_channel
+from tests.integration.test_migrations import PROJECT_ROOT, _execute, _fetch, _fresh_db_at
+
+
+def test_git_daily_upgrade_is_atomic_and_matches_existing_rows(tmp_path, monkeypatch):
+    assert schema.LOCK == MIGRATE_ADVISORY_LOCK_KEY and schema.AFTER == git_channel.DAILY
+    step = PROJECT_ROOT / schema.STEP
+    with _fresh_db_at(schema.BEFORE) as url:
+        database = make_url(url).database
+
+        def facts():
+            return json.loads(asyncio.run(_fetch(url, schema.FACTS))[0][0])
+
+        def migrate(path: Path = step, cluster: str = ""):
+            asyncio.run(schema.migrate(url, cluster or facts()["cluster"], database, path))
+
+        assert schema.revision(facts()) == schema.BEFORE
+        asyncio.run(
+            _execute(
+                url,
+                """
+            INSERT INTO day_plans
+            (id,actor_id,plan_day,timezone,window_start_at,window_end_at,created_at,updated_at)
+            VALUES ('day','actor','2026-01-01','UTC','2026-01-01','2026-01-02',now(),now())
+        """,
+            )
+        )
+        asyncio.run(
+            _execute(
+                url,
+                """
+            INSERT INTO schedule_segments
+            (id,plan_id,actor_id,layer,kind,title,start_at,end_at,source_event_ids,created_at,updated_at)
+            VALUES ('seg','day','actor','block','rest','今晚','2026-01-01 23:30','2026-01-02 07:00',
+                    '[]',now(),now())
+        """,
+            )
+        )
+        with pytest.raises(ValueError, match="database mismatch"):
+            migrate(cluster="different")
+        changed = tmp_path / step.name
+        changed.write_bytes(step.read_bytes() + b"\n# changed\n")
+        with pytest.raises(ValueError, match="unexpected migration"):
+            migrate(changed)
+        original = schema._upgrade
+
+        def interrupt(conn, file):
+            original(conn, file)
+            raise RuntimeError("before commit")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(schema, "_upgrade", interrupt)
+            with pytest.raises(RuntimeError, match="before commit"):
+                migrate()
+        assert schema.revision(facts()) == schema.BEFORE
+        migrate()
+        assert schema.revision(facts()) == schema.AFTER
+        query = """SELECT s.title, s.detail, p.night->>'choice',
+                          s.end_at - s.start_at = interval '7 hours 30 minutes'
+                   FROM day_plans p JOIN schedule_segments s ON s.plan_id = p.id
+                   WHERE s.id = 'seg'"""
+        assert asyncio.run(_fetch(url, query)) == [("今晚", None, None, True)]
+        asyncio.run(_execute(url, """UPDATE day_plans SET night='{"choice":"rest"}'"""))
+        asyncio.run(_execute(url, "UPDATE schedule_segments SET detail='关灯'"))
+        with pytest.raises(ValueError, match="database mismatch"):
+            migrate()
+        assert asyncio.run(_fetch(url, query)) == [("今晚", "关灯", "rest", True)]
+        asyncio.run(_execute(url, "ALTER TABLE schedule_segments ALTER COLUMN detail TYPE text"))
+        with pytest.raises(ValueError):
+            schema.revision(facts())
