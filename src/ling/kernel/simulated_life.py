@@ -7,12 +7,20 @@ from datetime import timedelta
 from pydantic import ValidationError
 from sqlalchemy.dialects.postgresql import insert
 
-from ling.domains.agenda.timeline import boundary_view
-from ling.domains.presence.body import Body, rest
+from ling.domains.agenda.nights import windows
+from ling.domains.agenda.timeline import boundary_view, load_commitment_anchors, load_day_plan
+from ling.domains.presence.body import Body, rest, sleep_span
 from ling.domains.presence.outcomes import OPTIONS, SIMULATE, Proposal, Result
 from ling.domains.work import service as work
 from ling.infra.db import session_scope
-from ling.infra.models import ActivityRow, IdempotencyKey, OutboxEvent, ScheduleSegmentRow, utcnow
+from ling.infra.models import (
+    ActivityRow,
+    DayPlanRow,
+    IdempotencyKey,
+    OutboxEvent,
+    ScheduleSegmentRow,
+    utcnow,
+)
 from ling.infra.security import new_id
 from ling.kernel import solitude
 from ling.kernel.calendar_lineage import CalendarLineage
@@ -21,11 +29,30 @@ from ling.kernel.private_practice import emergency_stopped
 TOPIC = "life.bedtime"
 
 
+async def _sleep_limit(db, actor, segment, now):
+    _, end = await sleep_span(db, actor, segment)
+    # The morning plan may not have arrived yet. Only extend the evening slice
+    # of the current routine, never a shortened anchor, a nap or an open night.
+    plan = await db.get(DayPlanRow, segment.plan_id)
+    if plan and end == plan.window_end_at and plan.night is None:
+        tomorrow = plan.plan_day + timedelta(days=1)
+        following = await load_day_plan(db, actor_id=actor, plan_day=tomorrow)
+        if not following or not following.revision:
+            view = await windows(db, actor, tomorrow, plan.timezone)
+            if view.routine.revision == plan.routine_revision:
+                end = next((a.end_at for a in view.anchors() if a.start_at == end), end)
+    protected = await load_commitment_anchors(db, actor_id=actor, window_start=now, window_end=end)
+    return min([end, *(a.start_at for a in protected if a.end_at > now)])
+
+
 async def offer_bedtime(db, actor, segment, now, *, attempt=0, after=0, busy=0):
-    if now >= segment.end_at or attempt > 3:
+    if attempt > 3 or (await rest(db, actor, now)).occupied:
         return
-    # Only an explicit interruption or requested postponement opens a new opportunity.
-    origin = [actor, segment.segment_id, attempt]
+    identity, end = await sleep_span(db, actor, segment)
+    if now >= end and now >= await _sleep_limit(db, actor, segment, segment.start_at):
+        return
+    # One initial opportunity across both calendar slices, including after a restart.
+    origin = [actor, identity, attempt]
     payload = {"segment": segment.segment_id, "attempt": attempt}
     if after:
         origin.append(after)
@@ -150,7 +177,12 @@ async def perform(
             or not await _source(db, actor, when, segment, activity)
         ):
             return
+        sleep_until = None
+        if not activity:
+            anchor = await db.get_one(ScheduleSegmentRow, segment)
+            sleep_until = await _sleep_limit(db, actor, anchor, when)
         await Body(db, actor, cfg.persona_id, cfg.life).record(
+            sleep_until=sleep_until,
             key=key,
             now=when,
             generation=inputs["generation"],
@@ -166,18 +198,23 @@ async def bedtime(settings, router, *, segment, attempt=0, after=0, busy=0, cloc
     from ling.kernel.work import boundaries
 
     actor = settings.actor_id
-    origin = [actor, segment, attempt]
-    if after:
-        origin.append(after)
-    source = "bed:" + work.digest(origin)[:48]
     now = clock()
     if router is None or emergency_stopped(settings):
         return
     async with session_scope() as db:
-        if await _initiative_taken(db, actor, source):
-            return
         sleep = (await boundary_view(db, actor_id=actor, now=now)).sleep
-        if not sleep or sleep.segment_id != segment:
+        if not sleep or (await rest(db, actor, now)).occupied:
+            return
+        identity, _ = await sleep_span(db, actor, sleep)
+        if segment not in (sleep.segment_id, identity):
+            return
+        segment = sleep.segment_id
+        origin = [actor, identity, attempt]
+        if after:
+            origin.append(after)
+        source = "bed:" + work.digest(origin)[:48]
+        limit = await _sleep_limit(db, actor, sleep, now)
+        if now >= limit or await _initiative_taken(db, actor, source):
             return
         cfg = await solitude.config(db, settings)
         focus = await boundaries.attention(db, actor, now)
@@ -206,7 +243,7 @@ async def bedtime(settings, router, *, segment, attempt=0, after=0, busy=0, cloc
         {
             "自己的模拟身体": baseline,
             "刚才的休息已中断": bool(after),
-            "时段剩余分钟": int((sleep.end_at - now).total_seconds() / 60),
+            "时段剩余分钟": int((limit - now).total_seconds() / 60),
         },
         profile="life.action",
     )

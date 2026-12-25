@@ -5514,8 +5514,7 @@ async def _advance_timeline_boundaries(
     各时段沿用同一个时钟：
 
     1. 来源段结束时结算已有的段内模拟动作，取消的段单独收尾，剩下的段交给复核；
-    2. 覆盖 ``now`` 的睡眠锚点 → 暂停仍在跑的模拟活动、场景 ``rest``；
-       **不创建睡眠活动**（睡眠锚点只是预计休息，不是"她睡着了"）；
+    2. 预计睡眠只投递考虑休息的机会，实际休息才暂停活动、更新场景；
     3. 覆盖 ``now`` 的叶段 → 按 ``schedule_segment_id`` **唯一去重**起活动，
        场景跟随它；TTL 只在"真实边界事件"或"活动仍 running"时续（设计 §3）；
     4. 没有覆盖段 → 场景回 ``unknown``（不硬编"我在看书"）。
@@ -5555,8 +5554,9 @@ async def _advance_timeline_boundaries(
             await activity.transition(item.activity_id, "paused", now=now)
             actions.append(f"end_legacy:{item.activity_id}")
 
-    if view.sleep is not None:
+    if view.sleep is not None and not resting.occupied:
         await offer_bedtime(session, actor_id, view.sleep, now)
+    if resting.occupied:
         for item in await activity.scheduled():
             if item.state == "running":
                 await activity.transition(item.activity_id, "paused", now=now)
@@ -5573,11 +5573,8 @@ async def _advance_timeline_boundaries(
             actions.append("scene:rest_ttl")
         return actions
 
-    if resting.occupied:
-        return actions
-
     # ③ 覆盖此刻的叶段：按段唯一去重起活动（重启/重复 tick 不会各开一个）。
-    if view.active_leaf is not None:
+    if view.active_leaf is not None and view.sleep is None:
         segment = view.active_leaf
         # 活动可见范围**只许收窄**：段哪怕是 public，"她此刻在做什么"也只是
         # subject_private；段更严时跟着段走（未知取值按最严处理）。

@@ -443,3 +443,64 @@ async def test_conversation_only_postpones_bedtime(logged_in, monkeypatch):
         pending.available_at = utcnow() - timedelta(seconds=1)
     assert await worker.drain_outbox(only_topic="life.bedtime") == 1
     assert (await state(env))["mode"] == "sleep" and len(sim.inputs) == 2
+
+
+@pytest.mark.parametrize("mode", ["joining", "missing", "wait", "interrupt"])
+async def test_one_sleep_choice_across_midnight(logged_in, monkeypatch, mode):
+    from datetime import date
+
+    from ling.domains.agenda import timeline
+    from ling.domains.presence.body import rest
+    from ling.kernel.simulated_life import bedtime as choose
+
+    env, day = logged_in, date(2027, 1, 12)
+    actor = env.settings.actor_id
+    tomorrow = day + timedelta(days=1)
+    now, midnight = _at(day, 23, 5), _at(tomorrow, 0)
+    monkeypatch.setattr(worker, "get_settings", lambda: env.settings)
+    monkeypatch.setattr(worker, "utcnow", lambda: now)
+    async with session_scope() as db:
+        await save_user_timezone(db, subject_id=env.subject_id, raw="Asia/Shanghai")
+        for d in ([day] if mode == "missing" else [day, tomorrow]):
+            await timeline.ensure_day_plan(
+                db, actor_id=actor, plan_day=d, now=_at(day, 20), timezone="Asia/Shanghai",
+            )
+
+    async def offer(attempt):
+        async with session_scope() as db:
+            events = await db.scalars(select(OutboxEvent).where(
+                OutboxEvent.topic == "life.bedtime", OutboxEvent.payload["attempt"].as_integer() == attempt,
+            ))
+            return events.one()
+
+    await worker.handle_life_tick({})
+    event = await offer(0)
+    sleep = dict(action="body", kind="sleep", movement="闭眼", minutes=480)
+    sim = Model(*([dict(action="wait", minutes=65)] if mode == "wait" else []), sleep, DONE)
+    await choose(env.settings, sim, **event.payload, clock=lambda: now)
+    assert sim.inputs[0]["时段剩余分钟"] == 535  # 23:05 to 08:00
+    now = midnight
+    await worker.handle_life_tick({})
+    assert (await offer(0)).id == event.id
+    if mode == "wait":
+        async with session_scope() as db:
+            assert not (await rest(db, actor, now)).occupied
+        retry = await offer(1)
+        now = retry.available_at
+        assert now == _at(tomorrow, 0, 10)
+        await choose(env.settings, sim, **retry.payload, clock=lambda: now)
+        await worker.handle_life_tick({})
+
+    async with session_scope() as db:
+        active = await rest(db, actor, now)
+        assert active.mode == "sleep"
+        assert active.until == (_at(tomorrow, 8) if mode == "wait" else _at(tomorrow, 7, 5))
+        scene = await presence.PresenceService(db, actor_id=actor).scene(now=now)
+        assert scene.state == "rest" and scene.activity_id is None
+        assert (await current_ticket_availability(db, actor, now=now)).asleep
+        if mode == "interrupt":
+            assert await body(db, env).interrupt(now, active.generation)
+            assert (await rest(db, actor, now)).mode == "awake"
+        else:
+            assert (await rest(db, actor, active.until - timedelta(seconds=1))).occupied
+            assert (await rest(db, actor, active.until)).mode == "awake"

@@ -6,7 +6,7 @@
    ``self_experiences`` 计数不变；
 2. 到段边界由 ``schedule_segment_id`` **唯一去重**起活动：重启/重复 tick
    不会为同一段再开一个；
-3. 睡眠锚点只暂停 + 场景 ``rest``，**不创建睡眠活动**；
+3. 睡眠锚点只给出休息机会，**不创建睡眠活动**；
 4. 场景 ``valid_until`` 到期 → 读侧 ``unknown``；TTL 只允许因真实边界事件或
    "活动仍在运行"续期；
 5. 餐食只有在有 observed / user_confirmed 证据时才加饱腹；
@@ -263,10 +263,10 @@ async def test_full_day_only_completes_activities_with_simulated_progress(
         )
     assert per_segment == {segment_id: 1 for segment_id in leaf_ids}, per_segment
 
-    # 最后停在 23:30（睡眠窗）：场景 rest，活动全部暂停
+    # 最后停在 23:30（睡眠窗），活动均已到期，未有实际入睡结果
     assert await _scene(_at(23 * 60 + 30)) is not None
     scene = await _scene(_at(23 * 60 + 30))
-    assert scene.state == "rest"
+    assert scene.state == "unknown"
     assert all(item.state != "running" for item in activities), "睡眠窗里还在跑活动"
 
 
@@ -296,15 +296,20 @@ async def test_segment_start_is_deduped_across_restarts(
 async def test_sleep_anchor_creates_no_activity(
     web_env: TestEnv, monkeypatch: pytest.MonkeyPatch  # noqa: ARG001
 ) -> None:
-    """睡眠窗：只暂停 + 场景 rest，不创建睡眠活动。"""
+    """睡眠窗只发一次邀请，不能提前宣称休息。"""
     await _seed_routine()
     await _seed_day()
     await _tick(monkeypatch, 2 * 60 + 30)
 
     assert await _activities() == [], "睡眠锚点凭空造了一个活动"
     scene = await _scene(_at(2 * 60 + 30))
-    assert scene.state == "rest"
-    assert scene.origin == "simulated"
+    assert scene.state == "unknown"
+    await _tick(monkeypatch, 2 * 60 + 31)
+    from ling.infra.models import OutboxEvent
+
+    async with session_scope() as db:
+        offers = list(await db.scalars(select(OutboxEvent).where(OutboxEvent.topic == "life.bedtime")))
+        assert len(offers) == 1 and offers[0].payload["attempt"] == 0
 
 
 async def test_segment_end_pauses_with_needs_review(

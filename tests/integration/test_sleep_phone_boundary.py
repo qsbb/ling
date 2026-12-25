@@ -79,7 +79,7 @@ async def test_sleep_after_awake_rest_keeps_an_ordinary_notification_unread(
     await worker.handle_life_tick({})
     async with session_scope() as session:
         scene = await PresenceService(session, actor_id=actor).scene(now=now)
-        assert scene.state == "rest" and scene.activity_id is None
+        assert scene.state == "unknown" and scene.activity_id is None
         planned = await ticket_availability.current_ticket_availability(session, actor, now=now)
         assert not planned.asleep
         if asleep:

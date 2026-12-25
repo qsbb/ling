@@ -12,7 +12,13 @@ from ling.domains.activity.service import ActivityService
 from ling.domains.presence.clock import adjust, interval, project
 from ling.domains.presence.outcomes import BodyProfile, Proposal, Result
 from ling.domains.presence.service import MEAL_SATIETY_GAIN, PresenceService
-from ling.infra.models import ActivityRow, BodyEpisode, PresenceState, ScheduleSegmentRow
+from ling.infra.models import (
+    ActivityRow,
+    BodyEpisode,
+    DayPlanRow,
+    PresenceState,
+    ScheduleSegmentRow,
+)
 from ling.ports.config import LifePolicy
 
 
@@ -35,6 +41,29 @@ async def rest(db: AsyncSession, actor: str, now: datetime) -> Rest:
         datetime.fromisoformat(body["until"]) if mode != "awake" else None,
         body.get("generation", 0),
     )
+
+
+async def sleep_span(db: AsyncSession, actor: str, segment) -> tuple[str, datetime]:
+    """Join only touching sleep anchors clipped at a plan's local midnight."""
+    key = getattr(segment, "segment_id", None) or segment.id
+    plan = await db.get(DayPlanRow, segment.plan_id)
+    if not plan or plan.actor_id != actor or segment.anchor_kind != "sleep":
+        return key, segment.end_at
+    query = select(ScheduleSegmentRow).where(
+        ScheduleSegmentRow.actor_id == actor, ScheduleSegmentRow.plan_id != plan.id,
+        ScheduleSegmentRow.status == "current", ScheduleSegmentRow.anchor_kind == "sleep",
+    )
+    if segment.start_at == plan.window_start_at:
+        earlier = await db.scalar(query.where(ScheduleSegmentRow.end_at == segment.start_at)
+                                  .order_by(ScheduleSegmentRow.start_at.desc(), ScheduleSegmentRow.id).limit(1))
+        if earlier:
+            key = earlier.id
+    if segment.end_at == plan.window_end_at:
+        later = await db.scalar(query.where(ScheduleSegmentRow.start_at == segment.end_at)
+                                .order_by(ScheduleSegmentRow.end_at, ScheduleSegmentRow.id).limit(1))
+        if later:
+            return key, later.end_at
+    return key, segment.end_at
 
 
 def _advance(row: PresenceState, **values) -> None:
@@ -273,6 +302,7 @@ class Body:
         activity_id: str | None,
         proposal: Proposal,
         result: Result,
+        sleep_until: datetime | None = None,
     ) -> BodyEpisode | None:
         """Apply a witnessed world result at most once, under the actor's settlement lock."""
         row = await self.presence.settle(now=now)
@@ -340,7 +370,12 @@ class Body:
             elif result.portion:
                 return None
             if kind in {"sleep", "rest"}:
-                until = min(segment.end_at, now + timedelta(minutes=proposal.minutes))
+                limit = segment.end_at
+                if not activity_id:
+                    limit = sleep_until or (await sleep_span(self.db, self.actor, segment))[1]
+                if limit <= now:
+                    return None
+                until = min(limit, now + timedelta(minutes=proposal.minutes))
                 _advance(
                     row, mode=kind, since=now.isoformat(), until=until.isoformat(), episode=key
                 )
