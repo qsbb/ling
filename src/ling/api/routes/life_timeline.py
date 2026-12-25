@@ -122,9 +122,6 @@ router = APIRouter(tags=["life"])
 
 #: 展望窗口：角色计划日 D+1 … D+7（设计 §3A）。窗口与日程的生成状态无关。
 INTENT_HORIZON_DAYS = 7
-#: 展望读侧一次最多返回多少条（与"每天 2 条、总 10 条"的 prompt 截断不是一回事：
-#: 那是装配模型输入的预算，这里是给人看的列表上限）。
-INTENT_HORIZON_LIMIT = 20
 
 #: 仪表盘摘要最多几条（设计 §7「2–3 条最有信息量的」：当前段 + 下一条 + 锚点）。
 OUTLINE_MAX_ITEMS = 3
@@ -790,8 +787,6 @@ async def _load_intents(
             hidden += 1
             continue
         visible.append(_intent_summary(item))
-        if len(visible) >= INTENT_HORIZON_LIMIT:
-            break
     return tuple(visible), hidden
 
 
@@ -1590,7 +1585,6 @@ __all__ = [
     "OutlineJobBody",
     "FACTS_LIMIT",
     "INTENT_HORIZON_DAYS",
-    "INTENT_HORIZON_LIMIT",
     "OUTLINE_MAX_ITEMS",
     "TEASER_MAX_ITEMS",
     "ActorDayView",

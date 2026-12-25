@@ -1609,6 +1609,17 @@ async def test_model_proposal_cannot_escalate_to_confirmed(
     assert rows[0].state == "proposed"
 
 
+async def test_same_day_candidates_share_prompt_space_without_a_count_limit(web_env: TestEnv) -> None:  # noqa: ARG001
+    from ling.domains.agenda.timeline import load_future_intents
+
+    for n in range(21):
+        await _create_intent(source_ref=f"turn:goal-{n}", title=f"写生{n}")
+    async with session_scope() as db:
+        zone = await load_future_intents(db, actor_id=ACTOR, plan_day=PLAN_DAY, now=NOW)
+    assert len(zone.items) > 2 and len(zone.items) + zone.omitted == 21
+    assert zone.token_estimate <= zone.token_limit and zone.truncated
+
+
 async def test_model_proposal_lands_as_proposed_only(
     web_env: TestEnv,  # noqa: ARG001
 ) -> None:
@@ -1616,24 +1627,24 @@ async def test_model_proposal_lands_as_proposed_only(
     await _seed()
     intent = await _create_intent(state="planned", title="想去看展")
     short = intention_short_id(intent.intention_id)
-    target = PLAN_DAY + timedelta(days=6)
+    targets = [PLAN_DAY + timedelta(days=d) for d in (6, 120, 365)]
     payload = _outline_with_citation(
-        short,
-        title="可能去看展",
+        short, title="可能去看展",
         proposals=[
             {
-                "theme": "周末去杭州看展",
+                "theme": "去杭州看展",
                 "target_start_day": target.isoformat(),
-                "target_end_day": target.isoformat(),
+                "target_end_day": (target + timedelta(days=100)).isoformat(),
                 "source_ref": short,
             }
+            for target in targets
         ],
     )
 
     outcome, _router = await _work(PHASE_DUE, responses=[payload], now=NOW)
 
     assert outcome.state == "ready", outcome
-    assert outcome.proposed_intentions == 1
+    assert outcome.proposed_intentions == len(targets)
     async with session_scope() as session:
         rows = list(
             (
@@ -1644,12 +1655,10 @@ async def test_model_proposal_lands_as_proposed_only(
                 )
             ).scalars()
         )
-    created = [row for row in rows if row.title == "周末去杭州看展"]
-    assert len(created) == 1
-    assert created[0].state == "proposed"
-    assert created[0].source_kind == "model"
-    # 上游是内部 id：撤回上游时 `_downstream` 才找得到这条派生提议。
-    assert created[0].source_ref == intent.intention_id
+    created = [row for row in rows if row.title == "去杭州看展"]
+    assert sorted(row.target_start_day for row in created) == targets
+    assert all(row.state == "proposed" and row.source_kind == "model" for row in created)
+    assert all(row.source_ref == intent.intention_id for row in created)
 
 
 async def test_outline_work_expires_stale_intentions_before_prompt(

@@ -51,7 +51,6 @@ from sqlalchemy import select
 
 from ling.api.deps import ConfigDep, CurrentAuth, DbSession, SettingsDep
 from ling.api.routes.life_timeline import (
-    INTENT_HORIZON_LIMIT,
     OUTLINE_MAX_ITEMS,
     TEASER_MAX_ITEMS,
     ActorDayView,
@@ -599,7 +598,7 @@ async def get_dashboard(
         start_day, end_day = intent_horizon(plan_day)
         is_owner = await can_view_calendar()
         views = await IntentService(session, actor_id=actor_id).list_active(
-            start_day=start_day, end_day=end_day, limit=INTENT_HORIZON_LIMIT if is_owner else None,
+            start_day=start_day, end_day=end_day,
         )
         visible = [
             view for view in views

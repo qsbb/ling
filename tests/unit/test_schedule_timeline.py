@@ -885,7 +885,7 @@ def test_proposals_reject_state_escalation_and_unknown_fields() -> None:
         assert any("未定义字段" in item for item in excinfo.value.problems)
 
 
-def test_proposals_reject_free_text_source_and_overflow() -> None:
+def test_proposals_reject_free_text_source_but_accept_multiple_valid_targets() -> None:
     zone = _zone(_intent(state="proposed"))
     with pytest.raises(OutlineValidationError) as excinfo:
         validate_intention_proposals(
@@ -897,15 +897,14 @@ def test_proposals_reject_free_text_source_and_overflow() -> None:
         )
     assert any("自由文本来源不通过" in item for item in excinfo.value.problems)
 
-    with pytest.raises(OutlineValidationError) as excinfo:
-        validate_intention_proposals(
-            [_proposal(), _proposal(), _proposal()],
-            future_intents=zone,
-            memory=None,
-            plan_day=PLAN_DAY,
-            today=PLAN_DAY,
-        )
-    assert any("超过上限" in item for item in excinfo.value.problems)
+    proposals = [
+        _proposal(target_start_day=f"2027-0{month}-01", target_end_day="2027-12-31")
+        for month in (1, 2, 3)
+    ]
+    accepted = validate_intention_proposals(
+        proposals, future_intents=zone, memory=None, plan_day=PLAN_DAY, today=PLAN_DAY,
+    )
+    assert [item.target_start_day.month for item in accepted] == [1, 2, 3]
 
 
 def test_proposals_map_short_id_to_upstream_intention() -> None:

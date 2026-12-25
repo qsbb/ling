@@ -856,6 +856,30 @@ def _constraint_defs(url: str, table: str, contype: str) -> list[str]:
     return [str(row[0]) for row in rows]
 
 
+def test_intention_window_upgrade_downgrade_preserves_ranges() -> None:
+    previous = "0172_daily_planning"
+    current = "0173_intention_window"
+    with _temporary_database() as url:
+        _run_alembic("upgrade", url, previous)
+        insert = """
+            INSERT INTO schedule_intentions
+                (id, actor_id, title, source_kind, source_ref, target_start_day, target_end_day, created_at, updated_at)
+            VALUES ('goal', 'actor', '想去写生', 'user', 'turn-1', '2030-01-01', '2030-02-01', now(), now())
+        """
+        asyncio.run(_execute(url, insert))
+        query = "SELECT title, target_end_day - target_start_day FROM schedule_intentions"
+        _run_alembic("upgrade", url, current)
+        assert asyncio.run(_fetch(url, query)) == [("想去写生", 31)]
+        _run_alembic("downgrade", url, previous)
+        assert any("<= 90" in c for c in _constraint_defs(url, "schedule_intentions", "c"))
+        _run_alembic("upgrade", url, current)
+        asyncio.run(_execute(url, "UPDATE schedule_intentions SET target_end_day = target_start_day + 180"))
+        with pytest.raises(RuntimeError, match="无法无损恢复旧约束"):
+            _run_alembic("downgrade", url, previous)
+        assert _current_version(url) == current
+        assert asyncio.run(_fetch(url, query)) == [("想去写生", 180)]
+
+
 def test_schedule_intentions_schema(migrated_db: MigratedDatabase) -> None:
     """0052：意向表、段的三个可空列、周期规则表都按设计 §6 落库。"""
     columns = _columns(migrated_db.url, "schedule_intentions")

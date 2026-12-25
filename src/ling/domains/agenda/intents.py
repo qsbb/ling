@@ -18,8 +18,7 @@
    升级证据——本模块根本没有"被看到/被重放就升级"的路径。
 4. **撤回要递归**。撤回一条意向会连带取消引用它的**未来**准备段子树，并沿
    ``source_ref = <上游 intention_id>`` 递归撤回下游意向。
-5. **容量**。``proposed`` ≤ 4、活跃（未终态）≤ 12；满额时拒收新提议并记
-   ``intention_capacity``，**不淘汰**任何已确认来源，也没有自动淘汰。
+5. **保存与展望分开**。可以保存长期目标；每次只把当前需要的部分交给模型。
 
 ## 写入边界（ADR-0001）
 
@@ -58,7 +57,7 @@ from datetime import UTC, date, datetime, timedelta
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import sqlalchemy as sa
-from sqlalchemy import func, select, update
+from sqlalchemy import select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -89,17 +88,6 @@ CONFIRM_ENTRIES: tuple[str, ...] = (CONFIRM_ENTRY_USER, CONFIRM_ENTRY_COMMITMENT
 # `confirmed` 永远不能由 create 直接给出（见 `IntentService.create`）。
 CREATABLE_STATES: tuple[str, ...] = ("proposed", "planned")
 
-# ---------------------------------------------------------------- 容量（工程初值）
-#
-# 设计 §3A：「每 actor 同时最多 12 条未终态意向，其中 proposed 最多 4 条」。
-# 满额时**拒收新的模型提议**，不淘汰用户已确认的来源，也不自动淘汰。
-MAX_ACTIVE_INTENTIONS = 12
-MAX_PROPOSED_INTENTIONS = 4
-
-# 目标日最多看 90 天、单条跨度最多 90 天（设计 §3A/§6）。
-MAX_TARGET_HORIZON_DAYS = 90
-MAX_TARGET_SPAN_DAYS = 90
-
 # 模型提议 72 小时无进一步证据 → expired_unknown（设计 §3A「滚动、清理和中断」）。
 PROPOSAL_TTL = timedelta(hours=72)
 
@@ -107,15 +95,9 @@ MAX_TITLE_CHARS = 120
 MAX_REF_CHARS = 160
 MAX_CODE_CHARS = 48
 
-# 撤回递归的深度/数量上限：异常数据（A→B→A）不能把一次撤回变成无限循环。
-MAX_REVOKE_NODES = 64
-# 一次撤回最多遍历多少个段（block→hour→minute 三层，正常远小于这个数）。
-MAX_SEGMENT_TREE_NODES = 512
-
 # ---------------------------------------------------------------- 原因码
 #
 # 只记 ID/原因码，不记标题（设计 §7：私密主题不进日志）。
-REASON_INTENTION_CAPACITY = "intention_capacity"
 REASON_EVIDENCE_REQUIRED = "intention_resolution_evidence_required"
 REASON_EVIDENCE_INVALID = "intention_resolution_evidence_invalid"
 REASON_TERMINAL = "intention_terminal"
@@ -195,16 +177,6 @@ class IntentEvidenceError(IntentError):
     reason_code = REASON_EVIDENCE_REQUIRED
 
 
-class IntentCapacityError(IntentError):
-    """容量满：拒收新意向（不淘汰任何已有行）。"""
-
-    reason_code = REASON_INTENTION_CAPACITY
-
-    def __init__(self, message: str, *, verdict: CapacityVerdict) -> None:
-        super().__init__(message, reason_code=REASON_INTENTION_CAPACITY)
-        self.verdict = verdict
-
-
 # ---------------------------------------------------------------- 纯规则
 
 
@@ -274,69 +246,14 @@ def ensure_resolution_evidence(*, state: str, evidence_ref: str | None) -> None:
         )
 
 
-def evaluate_capacity(
-    *, active_count: int, proposed_count: int, state: str
-) -> CapacityVerdict:
-    """容量判定（纯函数，方便单测；`IntentService.capacity_check` 只负责取数）。
-
-    两条独立的闸：
-    - 活跃（未终态）总数 ≥ 12：**任何**新行都拒（人工/用户入口应先提示清理，
-      或按明确来源更新同一条意向）；
-    - ``proposed`` ≥ 4：拒收新的候选提议。
-
-    判定只说"能不能再建一条"，**从不**选择淘汰谁。
-    """
-    if state not in CREATABLE_STATES:
-        raise IntentValidationError(
-            f"只有 {CREATABLE_STATES} 可以直接创建，收到 {state!r}"
-        )
-    if active_count >= MAX_ACTIVE_INTENTIONS:
-        return CapacityVerdict(
-            allowed=False,
-            reason_code=REASON_INTENTION_CAPACITY,
-            axis="active",
-            active_count=active_count,
-            proposed_count=proposed_count,
-        )
-    if state == "proposed" and proposed_count >= MAX_PROPOSED_INTENTIONS:
-        return CapacityVerdict(
-            allowed=False,
-            reason_code=REASON_INTENTION_CAPACITY,
-            axis="proposed",
-            active_count=active_count,
-            proposed_count=proposed_count,
-        )
-    return CapacityVerdict(
-        allowed=True,
-        reason_code=None,
-        axis="",
-        active_count=active_count,
-        proposed_count=proposed_count,
-    )
-
-
 def ensure_target_window(
     *, start_day: date, end_day: date, today: date | None = None
 ) -> None:
-    """目标区间校验：不反向、跨度 ≤ 90 天、不落在过去、起点 ≤ 今天 + 90 天。"""
+    """目标结束日不能早于开始日，也不能已过期。"""
     if end_day < start_day:
-        raise IntentValidationError(
-            f"目标结束日 {end_day} 早于开始日 {start_day}"
-        )
-    if (end_day - start_day).days > MAX_TARGET_SPAN_DAYS:
-        raise IntentValidationError(
-            f"目标跨度超过 {MAX_TARGET_SPAN_DAYS} 天: {start_day}→{end_day}"
-        )
-    if today is not None:
-        if end_day < today:
-            raise IntentValidationError(
-                f"目标日 {start_day}→{end_day} 已经过去（今天 {today}）"
-            )
-        if (start_day - today).days > MAX_TARGET_HORIZON_DAYS:
-            raise IntentValidationError(
-                f"目标日 {start_day} 超出 {MAX_TARGET_HORIZON_DAYS} 天展望范围"
-                f"（今天 {today}）"
-            )
+        raise IntentValidationError(f"目标结束日 {end_day} 早于开始日 {start_day}")
+    if today is not None and end_day < today:
+        raise IntentValidationError(f"目标日 {start_day}→{end_day} 已经过去（今天 {today}）")
 
 
 def strictest_visibility(*values: str | None) -> str:
@@ -363,19 +280,6 @@ def strictest_visibility(*values: str | None) -> str:
 
 
 # ---------------------------------------------------------------- 视图/报告
-
-
-@dataclass(frozen=True)
-class CapacityVerdict:
-    """一次容量判定的结果（`axis` 说明是哪条闸拦下的）。"""
-
-    allowed: bool
-    reason_code: str | None
-    axis: str
-    active_count: int
-    proposed_count: int
-    max_active: int = MAX_ACTIVE_INTENTIONS
-    max_proposed: int = MAX_PROPOSED_INTENTIONS
 
 
 @dataclass(frozen=True)
@@ -608,15 +512,6 @@ class IntentService:
             rows = rows[:limit]
         return [self._view(row) for row in rows]
 
-    # ------------------------------------------------------------ 容量
-
-    async def capacity_check(self, *, state: str = "proposed") -> CapacityVerdict:
-        """判定"还能不能再建一条状态为 state 的意向"。只读，不改任何行。"""
-        active_count, proposed_count = await self._capacity_counts()
-        return evaluate_capacity(
-            active_count=active_count, proposed_count=proposed_count, state=state
-        )
-
     # ------------------------------------------------------------ 创建
 
     async def create(
@@ -642,8 +537,6 @@ class IntentService:
         - 模型只能 ``proposed``（夜间大纲顺带提议）；``planned`` 需要明确来源
           （用户说"想/可能"、角色自己表达的愿望、周期规则）；
         - 同来源 + 同区间重放返回**原 ID**（幂等），即使那条已经是终态；
-        - 容量满时抛 :class:`IntentCapacityError`（reason_code 恒为
-          ``intention_capacity``），**不淘汰**任何已有行。
 
         日期一律按 ``target_timezone`` 的本地日解释；建好后不再随角色规范时区
         变化而悄悄挪动（时区变更只影响投影/提示歧义）。
@@ -716,23 +609,6 @@ class IntentService:
                 end_day=target_end_day,
                 today=local_date(moment, tz_name),
             )
-
-            verdict = await self.capacity_check(state=state)
-            if not verdict.allowed:
-                logger.info(
-                    "schedule.intentions.capacity_rejected actor=%s reason=%s axis=%s "
-                    "active=%s proposed=%s",
-                    self._actor_id,
-                    REASON_INTENTION_CAPACITY,
-                    verdict.axis,
-                    verdict.active_count,
-                    verdict.proposed_count,
-                )
-                raise IntentCapacityError(
-                    f"意向容量已满（{verdict.axis}）：拒收新{'提议' if state == 'proposed' else '意向'}，"
-                    "不淘汰任何已有行",
-                    verdict=verdict,
-                )
 
             row = ScheduleIntentionRow(
                 id=new_id("intent"),
@@ -988,7 +864,7 @@ class IntentService:
         - 引用它的**未来**可选段（含子段）→ ``superseded``，并抬所在
           ``day_plans.revision`` 把这次撤回记成一次局部改版；
         - 已开始/已过去/confirmed/锚点段**不动**（历史与别人的状态机）；
-        - ``source_ref == 本意向 ID`` 的下游意向递归撤回（深度/数量有上限）。
+        - ``source_ref == 本意向 ID`` 的下游意向递归撤回（按 ID 去重防环）。
 
         终态意向不能再撤回：新来源要新 ID/审计链（终态不可复活）。
         """
@@ -1099,18 +975,6 @@ class IntentService:
             )
         ).scalar_one_or_none()
 
-    async def _capacity_counts(self) -> tuple[int, int]:
-        rows = await self._session.execute(
-            select(ScheduleIntentionRow.state, func.count())
-            .where(
-                ScheduleIntentionRow.actor_id == self._actor_id,
-                ScheduleIntentionRow.state.notin_(INTENTION_TERMINAL_STATES),
-            )
-            .group_by(ScheduleIntentionRow.state)
-        )
-        counts = {str(state): int(count) for state, count in rows}
-        return sum(counts.values()), counts.get("proposed", 0)
-
     async def _default_timezone(self) -> str:
         """没有显式给目标时区时，用角色规范时区的**唯一解析入口**。"""
         from ling.domains.agenda.timeline import resolve_plan_timezone
@@ -1197,7 +1061,7 @@ class IntentService:
         skipped: list[str] = []
         plan_ids: list[str] = []
         stale: list[str] = []
-        while stack and len(visited) < MAX_REVOKE_NODES:
+        while stack:
             row, code = stack.pop()
             if str(row.id) in visited:
                 continue
@@ -1221,13 +1085,6 @@ class IntentService:
             skipped.extend(untouched)
             plan_ids.extend(plans)
             stale.extend(stale_plans)
-        if stack:
-            logger.warning(
-                "schedule.intentions.revoke_truncated actor=%s root=%s remaining=%s",
-                self._actor_id,
-                root.id,
-                len(stack),
-            )
         return RevokeReport(
             root_id=str(root.id),
             reason_code=reason_code,
@@ -1271,9 +1128,8 @@ class IntentService:
             str(item.id): item for item in roots
         }
         frontier = list(candidates)
-        guard = 0
-        while frontier and guard < MAX_SEGMENT_TREE_NODES:
-            guard += len(frontier)
+        # Each ID enters candidates only once, including in malformed cycles.
+        while frontier:
             children = list(
                 (
                     await self._session.execute(
@@ -1292,13 +1148,6 @@ class IntentService:
                     continue
                 candidates[key] = child
                 frontier.append(key)
-        if frontier:
-            logger.warning(
-                "schedule.intentions.segment_tree_truncated actor=%s nodes=%s",
-                self._actor_id,
-                len(candidates),
-            )
-
         cancelled = [item for item in candidates.values() if _movable_segment(item)]
         untouched = [item for item in candidates.values() if not _movable_segment(item)]
 
@@ -1345,12 +1194,7 @@ class IntentService:
 
 
 class _ActorLock:
-    """actor 级 PostgreSQL 事务级 advisory lock。
-
-    多 worker 下容量判定必须串行：两个请求同时看到 3 条 proposed，各自插入
-    就会变成 5 条。锁的 key 只由 actor 决定，不包含目标日——容量是 actor 级
-    事实。数据库不支持该锁时拒绝继续，避免静默突破容量上限。
-    """
+    """按角色串行处理同来源重放、确认与级联撤回。"""
 
     def __init__(self, session: AsyncSession, actor_id: str) -> None:
         self._session = session
@@ -1359,7 +1203,7 @@ class _ActorLock:
     async def __aenter__(self) -> None:
         bind = self._session.get_bind()
         if bind.dialect.name != "postgresql":
-            raise RuntimeError("日程意向容量锁需要 PostgreSQL")
+            raise RuntimeError("日程意向事务锁需要 PostgreSQL")
         key = zlib.crc32(f"schedule_intentions:{self._actor_id}".encode()) % 2_147_483_648
         await self._session.execute(
             sa.text("SELECT pg_advisory_xact_lock(:key)"), {"key": key}
@@ -1541,21 +1385,14 @@ __all__ = [
     "CONFIRM_ENTRY_COMMITMENT",
     "CONFIRM_ENTRY_USER",
     "CREATABLE_STATES",
-    "MAX_ACTIVE_INTENTIONS",
-    "MAX_PROPOSED_INTENTIONS",
-    "MAX_TARGET_HORIZON_DAYS",
-    "MAX_TARGET_SPAN_DAYS",
     "PROPOSAL_TTL",
     "REASON_EVIDENCE_REQUIRED",
     "REASON_EXPIRED_TARGET_DAY",
     "REASON_EXPIRED_TTL",
-    "REASON_INTENTION_CAPACITY",
     "REASON_SOURCE_CANCELLED",
     "REASON_UPSTREAM_WITHDRAWN",
     "REASON_USER_WITHDREW",
-    "CapacityVerdict",
     "ExpiryReport",
-    "IntentCapacityError",
     "IntentError",
     "IntentEvidenceError",
     "IntentNotFound",
@@ -1570,7 +1407,6 @@ __all__ = [
     "ensure_resolution_evidence",
     "ensure_target_window",
     "ensure_transition",
-    "evaluate_capacity",
     "intention_for_segment",
     "is_terminal",
     "local_date",

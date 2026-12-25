@@ -3526,11 +3526,6 @@ class ScheduleIntentionRow(Base, TimestampMixin):
             "target_end_day >= target_start_day",
             name="ck_schedule_intentions_window",
         ),
-        # 目标跨度 ≤ 90 天（设计 §6）。
-        CheckConstraint(
-            "target_end_day - target_start_day <= 90",
-            name="ck_schedule_intentions_span",
-        ),
         CheckConstraint(
             "(prep_due_day IS NULL) = (prep_source_ref IS NULL)",
             name="ck_schedule_intentions_prep_pair",

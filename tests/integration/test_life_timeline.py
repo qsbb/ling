@@ -330,6 +330,20 @@ async def _login(client: AsyncClient) -> None:
 # ---------------------------------------------------------------- ① owner
 
 
+async def test_timeline_lists_all_visible_goals_in_the_week(logged_in: TestEnv) -> None:
+    async with session_scope() as db:
+        service = IntentService(db, actor_id=ACTOR)
+        for n in range(21):
+            await service.create(
+                kind="leisure", title=f"写生 {n}", target_start_day=NEXT_DAY, target_end_day=NEXT_DAY,
+                source_kind="user", source_ref=f"turn:goal-{n}", state="planned",
+                target_timezone=TZ, now=_at(DAY, 12),
+            )
+    response = await logged_in.client.get("/v1/life/timeline", params={"date": DAY.isoformat()})
+    assert response.status_code == 200
+    assert len({item["intention_id"] for item in response.json()["intents"]}) == 21
+
+
 async def test_owner_gets_segments_intents_and_dream_narrative(logged_in: TestEnv) -> None:
     ids = await _seed_day()
     response = await logged_in.client.get(

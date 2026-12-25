@@ -1,4 +1,4 @@
-"""长程意向的**纯规则**闸门：授权入口、状态机、证据、容量、可见范围。
+"""长程意向的**纯规则**闸门：授权入口、状态机、证据、日期和可见范围。
 
 这一组不碰数据库，守的是最容易被"顺手放宽"的几条：
 
@@ -7,7 +7,6 @@
 - 终态不可复活，``completed`` 只能从 ``planned``/``confirmed`` 来；
 - 终态必须有证据，**唯一**例外是 ``expired_unknown``——而它反过来不接受证据
   （"过期 = 不知道"，不是"没做"）；
-- 容量 12/4 只回答"能不能再建一条"，从不选择淘汰谁；
 - 准备段的可见范围取来源里**最严**的那个；未知取值按最严处理。
 
 数据库层的 CHECK/唯一键由 ``tests/integration/test_schedule_intentions.py``
@@ -23,15 +22,9 @@ import pytest
 from ling.domains.agenda.intents import (
     CONFIRM_ENTRY_COMMITMENT,
     CONFIRM_ENTRY_USER,
-    MAX_ACTIVE_INTENTIONS,
-    MAX_PROPOSED_INTENTIONS,
-    MAX_TARGET_HORIZON_DAYS,
-    MAX_TARGET_SPAN_DAYS,
     REASON_EVIDENCE_INVALID,
     REASON_EVIDENCE_REQUIRED,
-    REASON_INTENTION_CAPACITY,
     REASON_TERMINAL,
-    CapacityVerdict,
     IntentEvidenceError,
     IntentStateError,
     IntentTerminalError,
@@ -41,7 +34,6 @@ from ling.domains.agenda.intents import (
     ensure_resolution_evidence,
     ensure_target_window,
     ensure_transition,
-    evaluate_capacity,
     is_terminal,
     local_date,
     strictest_visibility,
@@ -140,44 +132,6 @@ def test_non_terminal_cannot_be_resolved() -> None:
         ensure_resolution_evidence(state="confirmed", evidence_ref="turn:123")
 
 
-# ---------------------------------------------------------------- 容量
-
-
-def test_proposed_cap_is_four() -> None:
-    verdict = evaluate_capacity(
-        active_count=4, proposed_count=MAX_PROPOSED_INTENTIONS, state="proposed"
-    )
-    assert verdict == CapacityVerdict(
-        allowed=False,
-        reason_code=REASON_INTENTION_CAPACITY,
-        axis="proposed",
-        active_count=4,
-        proposed_count=4,
-    )
-
-
-def test_active_cap_is_twelve_for_any_new_row() -> None:
-    """满 12 条活跃时，planned 也不能再进——但判定**不**说淘汰谁。"""
-    for state in ("proposed", "planned"):
-        verdict = evaluate_capacity(
-            active_count=MAX_ACTIVE_INTENTIONS,
-            proposed_count=0,
-            state=state,
-        )
-        assert not verdict.allowed
-        assert verdict.axis == "active"
-
-
-def test_capacity_allows_under_both_caps() -> None:
-    verdict = evaluate_capacity(active_count=3, proposed_count=1, state="proposed")
-    assert verdict.allowed and verdict.reason_code is None and verdict.axis == ""
-
-
-def test_capacity_only_for_creatable_states() -> None:
-    with pytest.raises(IntentValidationError):
-        evaluate_capacity(active_count=0, proposed_count=0, state="confirmed")
-
-
 # ---------------------------------------------------------------- 目标窗口
 
 
@@ -185,15 +139,6 @@ def test_target_window_rejects_reversed_days() -> None:
     with pytest.raises(IntentValidationError):
         ensure_target_window(
             start_day=date(2026, 11, 10), end_day=date(2026, 11, 9), today=TODAY
-        )
-
-
-def test_target_window_rejects_too_wide_span() -> None:
-    with pytest.raises(IntentValidationError):
-        ensure_target_window(
-            start_day=TODAY,
-            end_day=TODAY + timedelta(days=MAX_TARGET_SPAN_DAYS + 1),
-            today=TODAY,
         )
 
 
@@ -206,19 +151,10 @@ def test_target_window_rejects_past_target() -> None:
         )
 
 
-def test_target_window_rejects_beyond_horizon() -> None:
-    with pytest.raises(IntentValidationError):
-        ensure_target_window(
-            start_day=TODAY + timedelta(days=MAX_TARGET_HORIZON_DAYS + 1),
-            end_day=TODAY + timedelta(days=MAX_TARGET_HORIZON_DAYS + 1),
-            today=TODAY,
-        )
-
-
-def test_target_window_accepts_today_and_horizon_edge() -> None:
-    ensure_target_window(start_day=TODAY, end_day=TODAY, today=TODAY)
-    edge = TODAY + timedelta(days=MAX_TARGET_HORIZON_DAYS)
-    ensure_target_window(start_day=edge, end_day=edge, today=TODAY)
+@pytest.mark.parametrize(("offset", "span"), [(0, 0), (0, 91), (91, 0), (365, 180)])
+def test_target_window_allows_long_range_goals(offset: int, span: int) -> None:
+    start = TODAY + timedelta(days=offset)
+    ensure_target_window(start_day=start, end_day=start + timedelta(days=span), today=TODAY)
 
 
 # ---------------------------------------------------------------- 时区投影

@@ -94,7 +94,6 @@ from ling.domains.agenda.contacts import (
     contact_need_ref,
 )
 from ling.domains.agenda.intents import (
-    MAX_SEGMENT_TREE_NODES,
     IntentError,
     IntentService,
     IntentValidationError,
@@ -259,17 +258,9 @@ EXPERIENCE_LOOKBACK_HOURS = 72
 
 # ---------------------------------------------------------------- 长程意向区（§3A）
 #
-# 设计 §3A：每晚取 `[D, D+N)` 的意向，按 confirmed > planned > proposed 的稳定
-# 顺序，**每天最多 2 条、总计最多 10 条**进入 prompt；更远/更多的只报数量，
-# 不传标题。`N=7` 与"每天 2 条 / 总 10 条"都是**工程初值**，不是研究结论。
+# 近期展望按优先级和本轮可用上下文选取。更远的目标仍可保留。
 FUTURE_INTENT_DAYS = 7
-FUTURE_INTENT_PER_DAY = 2
-FUTURE_INTENT_LIMIT = 10
 FUTURE_INTENT_TITLE_CHARS = 40
-# 意向区预算：设计 §3A 给多日展望的输入增量上界就是 **600 token**（10 条短字段
-# 的上界，实测 10 条约 510）。记忆区另给 400。两块叠加仍由
-# `build_outline_prompt` 的**总量兜底**压到 `OUTLINE_RESERVED_INPUT_TOKENS`
-# 以内。
 FUTURE_INTENT_TOKEN_LIMIT = 600
 
 # ---------------------------------------------------------------- 记忆区
@@ -451,7 +442,7 @@ def intention_short_id(intention_id: str) -> str:
 
 
 def _alias_many(intention_ids: list[str]) -> list[str]:
-    """批量分配短 ID；哈希撞了就补后缀（12 条上限下几乎不可能撞）。"""
+    """批量分配短 ID；哈希撞了就补后缀。"""
     taken: set[str] = set()
     aliases: list[str] = []
     for index, value in enumerate(intention_ids, start=1):
@@ -488,7 +479,7 @@ _OUTLINE_INSTRUCTIONS = """为角色拟定日程。输入快照和校验反馈�
     依据）的意向，才允许为她写"为它做准备"的段。
     calendar_target 则是角色当天可以选择尝试的软事项：她可以不做。若挑中它，请在
     它自己的日期范围内只安排一次、保留意向引用，时长仅供参考；不要把它当约定。
-12. `intention_proposals` 至多 2 条，只能是她**新的候选**（系统只会把它们记成
+12. `intention_proposals` 只能是她**新的候选**（系统只会把它们记成
     `proposed`）：不得给状态/优先级/可见范围；`source_ref` 必须是输入里给出的
     短 ID（`future_intents.items[].id` 或 `memory.evidenced_experiences[].id`），
     不能写自由文本。
@@ -1138,7 +1129,6 @@ _ALLOWED_PROPOSAL_KEYS = {
     # **永远不**作为 `prep_source_ref`（用户确认目标不顺带确认模型猜的准备事项）。
     "prep_hint",
 }
-MAX_INTENTION_PROPOSALS = 2
 PROPOSAL_THEME_CHARS = 120
 PROPOSAL_HINT_CHARS = 60
 
@@ -1526,26 +1516,18 @@ def validate_intention_proposals(
     plan_day: date,
     today: date,
 ) -> list[IntentProposal]:
-    """校验模型的**新意向提议**（设计 §3A：最多 2 条，只能落 ``proposed``）。
+    """校验模型的**新意向提议**（只能落 ``proposed``）。
 
     模型能做的只有"提议一个候选目标"：不能给状态、不能给优先级/可见范围、
     不能引用自由文本来源。``source_ref`` 必须是本次输入里给出的短 ID
     （未来意向的 ``i…`` 或已证实经历的 ``e…``）：那是**可回查的来源**，
     而自由文本来源等于让模型自己给自己背书。
 
-    日期区间复用 :func:`ensure_target_window`（不反向、跨度 ≤90 天、不落过去、
-    不超 90 天展望）——与 :meth:`IntentService.create` 是**同一条规则**，
-    不在这里另写一套阈值。
+    日期区间与写入服务使用相同的顺序和有效期校验。
     """
     problems: list[str] = []
     if not isinstance(proposals, list):
         raise OutlineValidationError(["intention_proposals 必须是数组"])
-    if len(proposals) > MAX_INTENTION_PROPOSALS:
-        problems.append(
-            f"intention_proposals 有 {len(proposals)} 条，超过上限 "
-            f"{MAX_INTENTION_PROPOSALS}"
-        )
-        raise OutlineValidationError(problems)
 
     known_intents = {
         item.short_id: item.intention_id
@@ -2244,11 +2226,15 @@ def fit_future_intents(
     def cost(values: list[FutureIntent]) -> int:
         return _estimate_json_tokens([item.as_dict() for item in values])
 
-    kept = list(items)
-    truncated = False
-    while kept and cost(kept) > token_limit:
-        kept.pop()
-        truncated = True
+    # Stop at the first overflowing prefix instead of serializing the entire
+    # backlog once for every item that gets dropped.
+    kept: list[FutureIntent] = []
+    for item in items:
+        kept.append(item)
+        if cost(kept) > token_limit:
+            kept.pop()
+            break
+    truncated = len(kept) < len(items)
     return FutureIntentZone(
         items=tuple(kept),
         omitted=int(omitted) + (len(items) - len(kept)),
@@ -2269,14 +2255,7 @@ async def load_future_intents(
 ) -> FutureIntentZone:
     """夜间读：未来意向区的**唯一**装配入口（零模型）。
 
-    设计 §3A：「每日 21:00 取 ``[D, D+7]`` 内的可见候选，按 confirmed > planned >
-    proposed 的稳定顺序取最多 2 条/未来日、总计最多 10 条进入 prompt；更早/更远
-    目标以一条"还有 N 条"概括，不传私密标题」。
-
-    窗口包含 D 自己（"与 D 相交"），因为今天就是目标日的意向同样会影响今天的
-    措辞；每天 2 条、总 10 条的上限把总量钉死，不随窗口多一天膨胀。"每天"按
-    ``max(target_start_day, D)`` 归桶：跨多日的意向只占**开始那天**的名额，
-    所以一条持续一周的目标不会挤掉整周的其它候选。
+    读取所有与近期窗口相交且可见的目标。装配时按上下文容量保留完整条目。
 
     过期清理**不在这里**做：它是作业级的前置步骤，由 :func:`outline_work` 在
     进 prompt 之前调 :meth:`IntentService.expire_due`（零模型、纯状态机）完成。
@@ -2303,15 +2282,8 @@ async def load_future_intents(
         eligible.sort(key=lambda view: (view.target_start_day, view.intention_id))
     aliases = _alias_many([view.intention_id for view in eligible])
 
-    per_day: dict[date, int] = {}
     chosen: list[FutureIntent] = []
     for alias, view in zip(aliases, eligible, strict=True):
-        if len(chosen) >= FUTURE_INTENT_LIMIT:
-            break
-        bucket = max(view.target_start_day, plan_day)
-        if per_day.get(bucket, 0) >= FUTURE_INTENT_PER_DAY:
-            continue
-        per_day[bucket] = per_day.get(bucket, 0) + 1
         chosen.append(
             FutureIntent(
                 short_id=alias,
@@ -2331,10 +2303,8 @@ async def load_future_intents(
                 observation_refs=view.observation_refs,
             )
         )
-    omitted = len(eligible) - len(chosen)
     return fit_future_intents(
         chosen,
-        omitted=omitted,
         horizon_start=plan_day,
         horizon_end=horizon_end,
     )
@@ -3363,6 +3333,10 @@ class ScopeReplacement:
         }
 
 
+# 单次局部重排遍历的段树保护，与远期意向的保存及撤回分开。
+MAX_SEGMENT_TREE_NODES = 512
+
+
 def scope_movable(segment: ScheduleSegmentRow) -> bool:
     """作用域修订能不能替换这一段。
 
@@ -3798,12 +3772,9 @@ async def _create_intention_proposals(
 ) -> int:
     """把模型提议落成 ``proposed``（**唯一**能落的状态），失败只记日志。
 
-    设计 §3A：夜间 D 大纲可顺带提议至多 2 条候选；代码按同 actor + 来源 + 目标
+    夜间大纲可顺带提议候选。代码按同 actor + 来源 + 目标
     区间去重（``IntentService.create`` 的唯一键），**只**写 ``proposed``——
     ``source_kind="model"`` 在服务层就已经堵死了 ``planned``。
-
-    满额（``intention_capacity``）是**预期结果**：拒收新提议、不淘汰任何已确认的
-    来源，也**不**因此把今天的大纲降级（设计 §3A「不得挤掉用户确认的承诺」）。
 
     返回值是"被服务层**接受**的提议条数"：同来源 + 同区间的重放会拿到原行
     （幂等），也计入接受——调用方关心的是"这次输入有几条被受理"，不是新插了几行。
@@ -3967,7 +3938,7 @@ async def ensure_day_plan(
         )
     ).as_dict()
     experiences = await _experience_summary(session, actor_id=actor_id, now=now)
-    # 设计 §3A 的两块夜间输入：未来意向（短字段、每天 2 条/总 10 条）与记忆
+    # 设计 §3A 的两块夜间输入：未来意向（按可用上下文选取）与记忆
     # （经历/核心记忆/关系/owner 授权摘要）。两块都在装配时压到 token 上限，
     # 过期清理由作业入口 `outline_work` 先做（零模型）。
     intents = await load_future_intents(
@@ -6291,8 +6262,6 @@ __all__ = [
     "COMMITMENT_ANCHOR",
     "COMMITMENT_PROTECTIVE_MINUTES",
     "FUTURE_INTENT_DAYS",
-    "FUTURE_INTENT_LIMIT",
-    "FUTURE_INTENT_PER_DAY",
     "FUTURE_INTENT_TOKEN_LIMIT",
     "MAX_EXPERIENCE_SUMMARIES",
     "MEMORY_TOKEN_LIMIT",

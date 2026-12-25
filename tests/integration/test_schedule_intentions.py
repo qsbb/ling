@@ -4,8 +4,7 @@
 
 1. 同名不同来源/不同区间**可以并存**；同来源重放返回原 ID（幂等）；
 2. 确认"周五想旅行"**不产生任何段**——确认目标是目标，不是时段；
-3. 容量满（proposed ≤4、活跃 ≤12）时拒收新提议，`intention_capacity` 原因码，
-   **不淘汰**用户已确认的来源，也不自动淘汰；
+3. 多个来源和远期目标可并存，保留已确认目标；
 4. 目标日已过、无证据 → `expired_unknown`（**不是** missed）；有证据才 `missed`；
 5. 撤回递归取消未来准备段子树与下游意向，过去/已开始段不动；
 6. 终态不能被复活（再 confirm/再撤回都报错）；
@@ -29,8 +28,6 @@ from ling.domains.agenda.intents import (
     PROPOSAL_TTL,
     REASON_EXPIRED_TARGET_DAY,
     REASON_EXPIRED_TTL,
-    REASON_INTENTION_CAPACITY,
-    IntentCapacityError,
     IntentEvidenceError,
     IntentService,
     IntentStateError,
@@ -277,82 +274,47 @@ async def test_confirmed_target_without_prep_source_cannot_get_preparation(web_e
     assert await _count(ScheduleSegmentRow) == 1
 
 
-# ---------------------------------------------------------------- 容量
-
-
-async def test_capacity_rejects_new_proposals_without_evicting_confirmed(web_env: TestEnv) -> None:  # noqa: ARG001
+async def test_more_proposals_preserve_confirmation_and_replay(web_env: TestEnv) -> None:  # noqa: ARG001
     proposals = [
-        await _create(
-            source_kind="model",
-            source_ref=f"outline:{index}",
-            state="proposed",
-            title=f"候选想法 {index}",
-        )
-        for index in range(4)
+        await _create(source_kind="model", source_ref=f"outline:{i}", state="proposed")
+        for i in range(5)
     ]
-    # 确认其中一条：它仍是活跃意向，但不再是 proposed。
-    confirmed = await _confirm(
-        proposals[0].intention_id, entry=CONFIRM_ENTRY_COMMITMENT, evidence="cmt:1"
-    )
-    assert confirmed.state == "confirmed"
-
-    # 空出一个 proposed 名额后还能再进一条。
-    last = await _create(source_kind="model", source_ref="outline:4", state="proposed")
-    assert await _count(ScheduleIntentionRow) == 5
-
-    async with session_scope() as session:
-        service = IntentService(session, actor_id=ACTOR)
-        verdict = await service.capacity_check(state="proposed")
-    assert not verdict.allowed
-    assert verdict.reason_code == REASON_INTENTION_CAPACITY
-    assert verdict.axis == "proposed"
-    assert verdict.proposed_count == 4
-
-    async with session_scope() as session:
-        with pytest.raises(IntentCapacityError) as excinfo:
-            await IntentService(session, actor_id=ACTOR).create(
-                **_kwargs(source_kind="model", source_ref="outline:rejected", state="proposed")
-            )
-    assert excinfo.value.reason_code == REASON_INTENTION_CAPACITY
-    assert excinfo.value.verdict.axis == "proposed"
-
+    confirmed = await _confirm(proposals[0].intention_id, entry=CONFIRM_ENTRY_COMMITMENT, evidence="cmt:1")
+    last = await _create(source_kind="model", source_ref="outline:5", state="proposed")
+    replay = await _create(source_kind="model", source_ref="outline:0", state="proposed")
+    assert replay.intention_id == confirmed.intention_id and replay.state == "confirmed"
     rows = await _rows()
-    assert len(rows) == 5, "满额只拒收新提议，不淘汰任何已有行"
-    assert {row.id for row in rows} == {
-        *(item.intention_id for item in proposals),
-        last.intention_id,
-    }
-    assert next(row for row in rows if row.id == confirmed.intention_id).state == "confirmed"
-
-    # 满额时**重放**已有来源仍返回原 ID（幂等优先于容量）。
-    async with session_scope() as session:
-        replay = await IntentService(session, actor_id=ACTOR).create(
-            **_kwargs(source_kind="model", source_ref="outline:0", state="proposed")
-        )
-    assert replay.intention_id == proposals[0].intention_id
+    assert {row.id for row in rows} == {item.intention_id for item in [*proposals, last]}
+    assert sum(row.state == "proposed" for row in rows) == 5
+    assert await _count(ScheduleSegmentRow) == 0
 
 
-async def test_active_capacity_blocks_planned_rows_too(web_env: TestEnv) -> None:  # noqa: ARG001
-    for index in range(11):
-        await _create(
-            source_kind="user",
-            source_ref=f"turn:active-{index}",
-            state="planned",
-            title=f"计划 {index}",
-        )
-    await _create(source_kind="user", source_ref="turn:twelfth", state="planned")
+async def test_long_range_goals_persist_without_displacing_existing_targets(web_env: TestEnv) -> None:  # noqa: ARG001
+    for i in range(12):
+        await _create(source_ref=f"turn:active-{i}")
+    far = await _create(
+        source_ref="turn:later", target_start_day=TODAY + timedelta(days=365),
+        target_end_day=TODAY + timedelta(days=545),
+    )
+    async with session_scope() as db:
+        service = IntentService(db, actor_id=ACTOR)
+        rows = await service.list_active(now=NOW)
+        assert len(rows) == 13
+        assert far.intention_id in {r.intention_id for r in rows}
+        assert len(await service.list_active(start_day=TODAY, end_day=FRIDAY, now=NOW)) == 12
 
-    async with session_scope() as session:
-        verdict = await IntentService(session, actor_id=ACTOR).capacity_check(state="planned")
-    assert not verdict.allowed
-    assert verdict.axis == "active"
 
-    async with session_scope() as session:
-        with pytest.raises(IntentCapacityError):
-            await IntentService(session, actor_id=ACTOR).create(
-                **_kwargs(source_kind="user", source_ref="turn:thirteenth", state="planned")
-            )
-    assert await _count(ScheduleIntentionRow) == 12
+async def test_withdraw_all_downstream_goals_even_for_long_chains(web_env: TestEnv) -> None:  # noqa: ARG001
+    root = await _create()
+    ids = [root.intention_id]
+    async with session_scope() as db:
+        service = IntentService(db, actor_id=ACTOR)
+        for _ in range(65):
+            child = await service.create(**_kwargs(source_kind="model", source_ref=ids[-1], state="proposed"))
+            ids.append(child.intention_id)
+    report = await _revoke(root.intention_id)
+    assert set(report.withdrawn_ids) == set(ids)
+    assert {row.state for row in await _rows()} == {"abandoned"}
 
 
 async def test_concurrent_same_source_creates_one_row(web_env: TestEnv) -> None:  # noqa: ARG001
@@ -369,8 +331,7 @@ async def test_concurrent_same_source_creates_one_row(web_env: TestEnv) -> None:
     assert await _count(ScheduleIntentionRow) == 1
 
 
-async def test_capacity_is_enforced_under_concurrency(web_env: TestEnv) -> None:  # noqa: ARG001
-    """3 条已有提议时并发提两条：只准一条进（否则 4 条上限会被锁外竞态击穿）。"""
+async def test_different_concurrent_proposals_both_persist(web_env: TestEnv) -> None:  # noqa: ARG001
     for index in range(3):
         await _create(
             source_kind="model",
@@ -385,11 +346,9 @@ async def test_capacity_is_enforced_under_concurrency(web_env: TestEnv) -> None:
                 **_kwargs(source_kind="model", source_ref=f"outline:race-new-{index}", state="proposed")
             )
 
-    results = await asyncio.gather(make(1), make(2), return_exceptions=True)
-    errors = [item for item in results if isinstance(item, Exception)]
-    assert len(errors) == 1, results
-    assert isinstance(errors[0], IntentCapacityError)
-    assert await _count(ScheduleIntentionRow) == 4
+    first, second = await asyncio.gather(make(1), make(2))
+    assert first.intention_id != second.intention_id
+    assert await _count(ScheduleIntentionRow) == 5
 
 
 # ---------------------------------------------------------------- 过期
@@ -797,12 +756,8 @@ async def test_create_validates_fields_and_window(web_env: TestEnv) -> None:  # 
         with pytest.raises(IntentValidationError):
             await service.create(**_kwargs(target_start_day=FRIDAY, target_end_day=TODAY))
         with pytest.raises(IntentValidationError):
-            await service.create(
-                **_kwargs(
-                    target_start_day=FRIDAY,
-                    target_end_day=FRIDAY + timedelta(days=91),
-                )
-            )
+            yesterday = TODAY - timedelta(days=1)
+            await service.create(**_kwargs(target_start_day=yesterday, target_end_day=yesterday))
         with pytest.raises(IntentValidationError):
             await service.create(**_kwargs(target_timezone="Mars/Olympus"))
         with pytest.raises(IntentValidationError):
