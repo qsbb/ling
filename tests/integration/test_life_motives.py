@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 
@@ -69,8 +70,10 @@ async def test_can_keep_a_new_motive_after_24_and_only_project_a_selection(logge
                 sources=original.sources,
             )
     assert len(await _visible(logged_in)) == 24
-    packet = await motive_gap({"decision": "remember_motive", "note": SECOND, "basis": []})
-    assert "remember_motive" in packet and 0 < packet.count("想再试试第") < 23
+    await motive_gap({"decision": "remember_motive", "note": SECOND, "basis": []})
+    packet = json.loads(route.last_observation)
+    assert "remember_motive" in packet["allowed"]
+    assert 0 < len(packet["motives"]) < 24
     saved = await _visible(logged_in)
     assert len(saved) == 25 and {FIRST, SECOND} <= saved.keys()
     assert route.calls == ["reflection", "reflection"]

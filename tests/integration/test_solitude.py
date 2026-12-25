@@ -84,6 +84,7 @@ class Route:
     def __init__(self):
         self.calls = []
         self.entries = []
+        self.last_observation = ""
         self.decision = {"action": "reflect", "question": "最近写作为什么不想坐下？"}
         self.answers = []
         self.before_reply = None
@@ -91,6 +92,7 @@ class Route:
     async def stream(self, config, *, profile, messages, **kwargs):
         self.calls.append(profile)
         self.entries.append("".join(m.content for m in messages))
+        self.last_observation = messages[-1].content
         if profile == "life.action":
             answer = self.decision
         else:
@@ -286,9 +288,18 @@ async def test_own_choice_can_use_the_note_or_ignore_it_without_any_desk(logged_
 
 
 async def test_legacy_reread_can_revisit_a_revised_view_on_another_day(logged_in, route, monkeypatch):
+    from ling.domains.agenda.timeline import resolve_plan_timezone
+    from ling.models.quota import local_day
     from tests.integration.test_economical_reflection import Router
     from tests.integration.test_relationship_reflection import _packet
 
+    # An upgrade in the middle of the day must not let the old claim suppress new activities.
+    async with session_scope() as db:
+        timezone, _ = await resolve_plan_timezone(db)
+        db.add(IdempotencyKey(
+            id="idem_legacy_reread", scope="relationship.reread.day",
+            key=f"{logged_in.settings.actor_id}:{local_day(route.now, timezone)}", result_ref="started",
+        ))
     session = await logged_in.client.post("/v1/sessions", json={"title": "讨论稿件"})
     packet = await _packet(logged_in, session.json()["session_id"], "这个结尾我想自己写完")
     extractor = Router()
@@ -311,6 +322,10 @@ async def test_legacy_reread_can_revisit_a_revised_view_on_another_day(logged_in
         assert ("想自己写完" in prompt) == (index in {1, 5})
     assert "忍住了没抢话" in route.entries[-1]
     assert "reread" in route.entries[2] and "reflect" in route.entries[2]
+    async with session_scope() as db:
+        assert (await db.get_one(IdempotencyKey, "idem_legacy_reread")).result_ref == "started"
+        keys = list(await db.scalars(select(IdempotencyKey.key).where(IdempotencyKey.scope == solitude.TRIGGER)))
+        assert len(set(keys)) == 3
     assert not await _history()
 
 
