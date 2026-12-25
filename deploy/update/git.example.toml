@@ -9,7 +9,7 @@ requests = "/srv/ling-git/requests"
 status = "/srv/ling-git/status"
 install_lock = "/srv/ling/deploy/.ling-install.lock"
 
-# 从已启用 Git 更新的 v0.5.3 接入日程升级时必填。另建 0700 目录，
+# 接入受控启动及数据库升级时必填。另建 0700 目录，
 # 不放进 private、requests 或 status。数据库备份与私有恢复材料分开存放。
 # backup_dir = "/srv/ling-backups/git"
 # 可选。只在 API 已停止时临时显示维护进度，须匹配既有 API 的 IPv4 绑定。
@@ -27,3 +27,16 @@ initial_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 initial_snapshot = "/srv/ling/releases/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 # 现有启动器若会打印 GIT.md 中的就绪标记，可在切换后额外核对两个进程。
 require_boot_marker = false
+
+# 以下条目均可省略。只在完成对应审核后配置，使用完整提交号和真实摘要。
+# [validated_updates]
+# "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" = "https://git.example.org/deploy/ling.git"
+
+# [runtime_images]
+# "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" = "registry.example.org/deploy/ling@sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+
+# [approved_migrations]
+# "0173_example.py" = "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+
+# [approved_shapes]
+# "0173_example" = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
