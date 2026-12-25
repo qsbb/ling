@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -170,6 +171,30 @@ class RecoveryPoint:
         ):
             raise Refused("backup_dir")
 
+    def _previous(self) -> dict[str, str]:
+        candidates = [
+            f
+            for f in self.root.iterdir()
+            if protocol.is_request_id(f.name)
+            and f.is_dir()
+            and not f.is_symlink()
+            and (f / "verified.json").is_file()
+        ]
+        if not candidates:
+            return {}
+        folder = max(candidates, key=lambda d: (d / "verified.json").stat().st_mtime_ns)
+        receipt = protocol.read_json_file(folder / "verified.json") or {}
+        files = receipt.get("files")
+        if receipt.get("task") != folder.name or not isinstance(files, dict):
+            return {}
+        previous = {}
+        for name in files:
+            if re.fullmatch(r"ling-[0-9]{8}-[0-9]{6}\.dump", name):
+                previous["LING_PREVIOUS_DUMP"] = str(folder / name)
+            if re.fullmatch(r"media-[0-9]{8}-[0-9]{6}\.tar", name):
+                previous["LING_PREVIOUS_MEDIA"] = str(folder / name)
+        return previous
+
     def stopped(self) -> None:
         self.runtime.check_stopped()
         if self.runtime._container("db")["Id"] != self.db["Id"]:
@@ -186,6 +211,7 @@ class RecoveryPoint:
             LING_BACKUP_APP_IMAGE=self.image,
         )
         if name == "backup.sh":
+            env.update(self._previous())
             env["LING_BACKUP_FAST"] = "1"
             env["LING_ROOT_KEY"] = self.key
         else:

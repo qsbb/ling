@@ -1107,10 +1107,24 @@ if [ "$VIA_COMPOSE" = "1" ]; then
   # "退出码 0 的坏备份"（密钥自校验 exit 4、媒体 tar -tf exit 5 能抓住，但那时已经
   # 绕了一圈）。`--network none` + `--read-only` + `-v …:ro` 是"受信任的只读取数
   # 工具"的硬要求：不联网、不在容器里写任何东西、卷只读挂载。
+  # 提供上一份已验证归档时，在支持写时复制的文件系统上仅写变化块。
+  # 所有字节仍来自本次停写后的导出，不复用旧的密钥、撤回记录或时间戳。
+  save_stream() {
+    local output="$1" previous="$2"
+    if [[ -n "$previous" && -f "$previous" ]]; then
+      python3 -I -B "$(dirname "${BASH_SOURCE[0]}")/../update/git_delta.py" "$previous" "$output"
+    else
+      cat >"$output"
+    fi
+  }
   read_app_data() {
     local script="$1" out="$2" err="$3"
     if [ "$API_RUNNING" = "1" ]; then
       docker compose "${COMPOSE_ARGS[@]}" exec -T api sh -c "$script" >"$out" 2>"$err"
+    elif [[ -n "${LING_PREVIOUS_MEDIA:-}" && "$out" == "${MEDIA_TMP:-}" ]]; then
+      docker run --rm --network none --read-only --pull=never --entrypoint sh \
+        -v "${APP_DATA_VOLUME}:/data:ro" "$APP_DATA_IMAGE" -c "$script" 2>"$err" |
+        save_stream "$out" "$LING_PREVIOUS_MEDIA"
     else
       docker run --rm --network none --read-only --pull=never --entrypoint sh \
         -v "${APP_DATA_VOLUME}:/data:ro" "$APP_DATA_IMAGE" -c "$script" >"$out" 2>"$err"
@@ -1126,7 +1140,7 @@ if [ "$VIA_COMPOSE" = "1" ]; then
   if [[ "${LING_BACKUP_FAST:-0}" == 1 ]]; then DUMP_COMPRESSION=(-Z1); fi
   if ! docker compose "${COMPOSE_ARGS[@]}" exec -T db \
       pg_dump --no-owner --no-privileges --format=custom ${DUMP_COMPRESSION[@]+"${DUMP_COMPRESSION[@]}"} \
-      -U "$PG_USER" -d "$PG_DB" > "$DUMP_FILE"; then
+      -U "$PG_USER" -d "$PG_DB" | save_stream "$DUMP_FILE" "${LING_PREVIOUS_DUMP:-}"; then
     # 这一条**同时**覆盖两种失败，而 docker 给它们的文案是同一句：
     #   - db 容器真没起来；
     #   - **项目名错**（`-p` 与真实项目名不一致 / 没给 `-p` 而按目录名推导），

@@ -288,3 +288,28 @@ def test_chain_rehearses_before_real_migration_and_rejects_replaced_step(
     with pytest.raises(git_source.Refused, match="schema"):
         point.migrate(host.runtime.next_commit, "db-container")
     assert len(migrated) == 2
+
+
+@pytest.mark.parametrize("clone_ok", [True, False])
+@pytest.mark.parametrize("last", [b"last", b"", b"x" * 84000])
+def test_incremental_outputs_are_independent_full_snapshots(tmp_path, monkeypatch, clone_ok, last):
+    import shutil
+    from io import BytesIO
+
+    from deploy.update import git_delta
+
+    base = tmp_path / "base"
+    output = tmp_path / "new"
+    same = b"a" * git_delta.BLOCK
+    base.write_bytes(same + b"b" * 123)
+
+    def clone(src, dst):
+        if clone_ok:
+            shutil.copyfile(src, dst)
+        return clone_ok
+
+    monkeypatch.setattr(git_delta, "clone", clone)
+    assert git_delta.store(BytesIO(same + last), base, output) == (len(same) if clone_ok else 0)
+    assert base.read_bytes() == same + b"b" * 123
+    base.unlink()
+    assert output.read_bytes() == same + last and not output.stat().st_mode & 0o077
