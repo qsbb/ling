@@ -45,6 +45,8 @@ class ComposeRuntime:
             self.base.extend(["-f", path])
         self.original = config["initial_commit"]
         self.managed = False
+        self.guarded = False
+        self.boot = source.root / "startup"
         self.initial = Path(config["initial_snapshot"])
         self.api_url = f"http://127.0.0.1:{int(config['port'])}"
 
@@ -71,6 +73,10 @@ class ComposeRuntime:
                 },
                 "volumes": [f"{snap}:/app:ro"],
             }
+            if self.guarded:
+                service["entrypoint"] = ["python", "-I", "-B", "/run/ling-boot/git_boot.py"]
+                service["command"] = [role]
+                service["volumes"].append(f"{self.boot}:/run/ling-boot:ro")
             if role == "api":
                 service["environment"].update(
                     LING_GIT_UPDATE_ENABLED="1",
@@ -97,7 +103,20 @@ class ComposeRuntime:
             raise Refused("runtime")
         return json.loads(run("docker", "inspect", ids[0]))[0]
 
-    def preflight(self, rev: str) -> None:
+    def progress_address(self) -> tuple[str, int] | None:
+        address = self.config.get("maintenance_bind")
+        if not address:
+            return None
+        bind = (address, int(self.config["port"]))
+        ports = self._container("api")["HostConfig"]["PortBindings"]
+        if not any(
+            (binding["HostIp"] or "0.0.0.0", int(binding["HostPort"])) == bind
+            for binding in ports.get("6520/tcp") or []
+        ):
+            raise Refused("deployment")
+        return bind
+
+    def preflight(self, rev: str, *, attaching: bool = False) -> None:
         # Compose resolution can depend on the environment and file locations.
         # A changed image/volume or service configuration must be reviewed separately.
         plan = json.loads(run(*self.plan(rev), "config", "--format", "json"))
@@ -114,10 +133,21 @@ class ComposeRuntime:
                 spec["image"] != live["Config"]["Image"]
                 or run("docker", "image", "inspect", "--format", "{{.Id}}", spec["image"])
                 != live["Image"]
-                or spec["entrypoint"] != live["Config"]["Entrypoint"]
-                or spec["command"] != live["Config"]["Cmd"]
+                or (not attaching and spec["entrypoint"] != live["Config"]["Entrypoint"])
+                or (not attaching and spec["command"] != live["Config"]["Cmd"])
             ):
                 raise Refused("incompatible")
+            if self.guarded and (
+                spec["entrypoint"] != ["python", "-I", "-B", "/run/ling-boot/git_boot.py"]
+                or spec["command"] != [role]
+                or not any(
+                    v["target"] == "/run/ling-boot"
+                    and v.get("read_only")
+                    and v["source"] == str(self.boot)
+                    for v in spec["volumes"]
+                )
+            ):
+                raise Refused("bridge")
             if role == "api":
                 planned = {(int(p["published"]), int(p["target"])) for p in spec["ports"]}
                 bound = {
@@ -165,6 +195,40 @@ class ComposeRuntime:
             timeout=150,
         )
 
+    def stop_writers(self) -> None:
+        run(*self.base, "stop", "--timeout", "60", "api", "worker", timeout=150)
+        self.check_stopped()
+
+    def check_stopped(self, *, require_clean_exit: bool = True) -> None:
+        for role in ("api", "worker"):
+            ids = run(*self.base, "ps", "-a", "-q", role).splitlines()
+            if len(ids) != 1:
+                raise Refused("stopped")
+            state = json.loads(run("docker", "inspect", ids[0]))[0]["State"]
+            if state["Status"] != "exited" or (
+                require_clean_exit and state["ExitCode"] not in (0, 143)
+            ):
+                raise Refused("stopped")
+
+    def wait_checked(self, rev: str, task: str) -> None:
+        for role in ("api", "worker"):
+            deadline = time.monotonic() + 45
+            marker = f"LING_SOURCE_CHECKED {role} {rev} {task}"
+            while True:
+                container = self._container(role)
+                if not any(
+                    m["Destination"] == "/run/ling-boot"
+                    and not m["RW"]
+                    and m["Source"] == str(self.boot)
+                    for m in container["Mounts"]
+                ):
+                    raise Refused("bridge")
+                if marker in run("docker", "logs", "--tail", "20", container["Id"]).splitlines():
+                    break
+                if time.monotonic() >= deadline:
+                    raise Refused("runtime")
+                time.sleep(0.5)
+
     def verify(self, rev: str) -> None:
         snap = self.path(rev)
         if not self._initial_mount(rev):
@@ -188,6 +252,13 @@ class ComposeRuntime:
             if json.loads(run("docker", "exec", c["Id"], "python", "-c", PROBE)) != expected:
                 raise Refused("runtime")
             if not self._initial_mount(rev):
+                if self.guarded and not any(
+                    m["Destination"] == "/run/ling-boot"
+                    and m["Source"] == str(self.boot)
+                    and not m["RW"]
+                    for m in c["Mounts"]
+                ):
+                    raise Refused("bridge")
                 if c["Config"]["Labels"].get("local.ling.source.commit") != rev:
                     raise Refused("runtime")
                 if role == "api":
@@ -212,12 +283,44 @@ class ComposeRuntime:
                 if hashlib.sha256(response.read()).hexdigest() != digest:
                     raise Refused("runtime")
 
+    def worker_started(self) -> bool:
+        """Require this worker's startup event, not just its database health check."""
+        worker = self._container("worker")
+        started = protocol.parse_iso_timestamp(worker["State"].get("StartedAt"))
+        if not started or not worker["State"]["Running"]:
+            return False
+        query = f"""SELECT EXISTS (SELECT FROM public.console_events
+            WHERE diag_time >= '{started.isoformat()}'::timestamptz
+            AND payload->>'process' = 'worker' AND payload->>'domain' = 'service'
+            AND payload->>'action' = 'worker'
+            AND ((payload->>'stage' = 'startup' AND payload->>'outcome' = 'started') OR
+                 (payload->>'stage' = 'main_poll' AND payload->>'outcome' = 'running')))"""
+        return (
+            run(
+                "docker",
+                "exec",
+                self._container("db")["Id"],
+                "psql",
+                "-X",
+                "-U",
+                "ling",
+                "-d",
+                "ling",
+                "-tAc",
+                query,
+                timeout=10,
+            )
+            == "t"
+        )
+
     def wait_ready(self, rev: str) -> None:
         deadline = time.monotonic() + 90
         while True:
             try:
                 self.verify(rev)
                 self.preflight(rev)
+                if self.guarded and not self.worker_started():
+                    raise Refused("runtime")
                 if self.config.get("require_boot_marker"):
                     expected = hashlib.sha256(
                         (self.path(rev) / "src/ling/kernel/turn.py").read_bytes()

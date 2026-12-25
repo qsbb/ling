@@ -15,8 +15,11 @@ from typing import Any
 from ling.updates import git_channel as channel
 from ling.updates import git_repository, protocol
 
+from . import git_backup, git_plan, git_schema
+from .git_progress import progress
 from .git_runtime import ComposeRuntime
 from .git_source import GitSource, Refused, manifest
+from .git_transition import Transition
 
 LOG = logging.getLogger(__name__)
 CHECK_INTERVAL = 300
@@ -37,6 +40,8 @@ class Executor:
         self.auto_prepare = False
         self.next_check = time.monotonic() + CHECK_INTERVAL
         self.view: dict[str, Any] = {}
+        self.guard: dict[str, Any] = {}
+        self.transition = Transition(self)
         self.failure = "runtime"
 
     def emit(self, state: str, **fields: Any) -> None:
@@ -48,6 +53,8 @@ class Executor:
             branch=self.source.branch,
             source_url=self.url,
             auto_prepare=self.auto_prepare,
+            bridge=bool(self.guard.get("bridge")),
+            schema=self.guard.get("schema"),
             generation=protocol.new_request_id(),
         )
         protocol.atomic_write_json(self.status / channel.STATE, self.view)
@@ -82,7 +89,15 @@ class Executor:
         interrupted = old.get("state") in channel.ACTIVE or os.path.lexists(self.request)
         self._settings()
         self.runtime.managed = True
+        self.guard = record.pop("guard", {})
+        self.runtime.guarded = bool(self.guard)
         self.view = record
+        if os.path.lexists(self.transition.path):
+            with protocol.FileLock(self.lock, blocking=False):
+                self._recover()
+            protocol.remove_file(self.request)
+            self.heartbeat()
+            return
         try:
             self.runtime.verify(record["current"])
         except Exception:
@@ -96,6 +111,93 @@ class Executor:
         protocol.remove_file(self.request)
         self.heartbeat()
 
+    def _recover(self) -> None:
+        before = self.view.copy()
+        started = time.monotonic()
+        try:
+            reason = self.transition.reconcile()
+        except Exception as exc:
+            LOG.warning("transition needs operator review (%s)", type(exc).__name__)
+            self.emit("maintenance", reason="maintenance")
+        else:
+            back = self.view.get("action") in ("restore", "rollback")
+            self.emit("failed" if reason else "rolled_back" if back else "succeeded", reason=reason)
+        self._log_result(before, started)
+
+    def bridge(self, target: str) -> None:
+        """Attach a pinned, 0171-compatible bridge to an existing Git deployment."""
+        with protocol.FileLock(self.lock, blocking=False):
+            record = protocol.read_json_file(self.record)
+            if (
+                not record
+                or record.get("current") != git_plan.BASE
+                or record.get("guard")
+                or not protocol.is_full_commit(target)
+                or os.path.lexists(self.transition.path)
+                or os.path.lexists(self.request)
+            ):
+                raise Refused("bridge")
+            self._settings()
+            self.view = record
+            self.runtime.managed = True
+            old = record["current"]
+            self.runtime.verify(old)
+            self.runtime.preflight(old)
+            if git_backup.database(self.runtime)[1] != git_schema.BEFORE:
+                raise Refused("database")
+            git_backup.RecoveryPoint(self.runtime, old)
+            self._pin(target)
+            rev = git_plan.make_bridge(self.source, target)
+            self.source.prepare(rev, None)
+            self.runtime.verify(old)
+            self._pin(target)
+            self.runtime.guarded = True
+            self.runtime.preflight(rev, attaching=True)
+            self.view.update(action="bridge", target=rev, subjects=["日程升级过渡版"])
+            self.transition.execute(old, rev, protocol.new_request_id(), successor=target)
+            self.emit("idle", target=None, subjects=[], reason=None)
+
+    def maintain(self, target: str, *, resume: bool) -> None:
+        """Operator-only recovery. Neither operation accepts a target from a Web request."""
+        with protocol.FileLock(self.lock, blocking=False):
+            record = protocol.read_json_file(self.record) or {}
+            self.guard = record.pop("guard", {})
+            self._settings()
+            if (
+                not protocol.is_full_commit(target)
+                or not self.guard.get("bridge")
+                or record.get("current") != self.guard["bridge"]
+                or self.guard["scope"] != self._scope()
+                or os.path.lexists(self.request)
+            ):
+                raise Refused("bridge_target")
+            self.view = record
+            self.runtime.managed = self.runtime.guarded = True
+            if resume:
+                self.transition.resume(target)
+                self.emit("succeeded", reason=None)
+                return
+            if os.path.lexists(self.transition.path):
+                raise Refused("maintenance")
+            current = record["current"]
+            self.runtime.verify(current)
+            self._pin(target)
+            git_plan.validate_bridge_target(self.source, target)
+            if (
+                any(
+                    (self.source.path(current) / path).read_bytes()
+                    != (git_plan.ROOT / path).read_bytes()
+                    for path in git_plan.PATCH
+                )
+                or git_backup.database(self.runtime, self.guard["cluster"])[1]
+                != self.guard["schema"]
+            ):
+                raise Refused("bridge_target")
+            self._pin(target)
+            self.guard["successor"] = target
+            protocol.atomic_write_json(self.record, {**record, "guard": self.guard}, mode=0o600)
+            self.emit("idle", target=None, subjects=[], reason=None)
+
     def _record(self, current: str, previous: str | None) -> None:
         history = channel.history(self.view)
         if self.view.get("action") == "rollback":
@@ -107,6 +209,8 @@ class Executor:
         if previous:
             older = [self.view.get("active_entry", {"commit": previous})]
             older.extend(row for row in history if row["commit"] not in (current, previous))
+        if self.view.get("action") == "upgrade":
+            older = [{**row, "rollback_blocked": True} for row in older]
         data = {
             "active_entry": {**entry, "activated_at": protocol.iso_now()},
             "history": older[: channel.HISTORY_LIMIT],
@@ -114,8 +218,30 @@ class Executor:
             "previous": previous,
             "manifest": manifest(self.runtime.path(current)),
         }
-        protocol.atomic_write_json(self.record, data, mode=0o600)
+        private = {**data, "guard": self.guard} if self.guard else data
+        protocol.atomic_write_json(self.record, private, mode=0o600)
         self.view.update(data)
+
+    def _plan(self, current: str, target: str) -> tuple[dict[str, Any], str]:
+        base = git_plan.BASE if self.guard.get("bridge") else current
+        info = self.source.changes(base, target)
+        if self.guard.get("bridge"):
+            if (
+                self.guard["bridge"] != current
+                or self.guard["scope"] != self._scope()
+                or self.guard["successor"] != target
+            ):
+                return info, "bridge_target"
+            if git_plan.classify(self.source, base, target, bridge=True) != "daily":
+                return info, "bridge_target"
+            actual = git_backup.database(self.runtime, self.guard["cluster"])[1]
+            if actual != self.guard["schema"]:
+                return info, "database"
+            if actual == git_schema.BEFORE:
+                git_backup.RecoveryPoint(self.runtime, current)
+            info.update(migration=git_schema.AFTER, web_changed=True)
+            return info, "daily"
+        return info, git_plan.classify(self.source, current, target)
 
     def _pin(self, target: str) -> None:
         self.failure = "fetch"
@@ -147,7 +273,7 @@ class Executor:
             raise Refused("incompatible")
         return str(tag)
 
-    def _replace(self, old: str, target: str, *, first: bool = False) -> None:
+    def _replace(self, old: str, target: str, *, first: bool = False, task: str = "") -> None:
         # Keep the old snapshot intact until both services and the actual Web
         # assets pass verification. No git operation changes live files.
         self.failure = "runtime"
@@ -161,6 +287,11 @@ class Executor:
         elif self.view.get("action") != "rollback":
             self._pin(target)
         self.failure = "runtime"
+        if self.guard:
+            self.transition.execute(old, target, task)
+            back = self.view.get("action") in ("rollback", "restore")
+            self.emit("rolled_back" if back else "succeeded", releases=None)
+            return
         self.emit("switching")
         try:
             self.runtime.switch(target)
@@ -210,6 +341,8 @@ class Executor:
         self.source.prepare(target, None if info["web_changed"] else old)
 
     def process(self, body: dict[str, Any]) -> None:
+        if os.path.lexists(self.transition.path):
+            raise Refused("maintenance")
         created = protocol.seconds_since(body.pop("created_at", None))
         if created is None or not -5 <= created <= 60 or not channel.matches(body, self.view):
             raise Refused("request")
@@ -243,6 +376,7 @@ class Executor:
                     subjects=[],
                     count=0,
                     web_changed=False,
+                    migration=None,
                 )
                 return
             self.emit(
@@ -255,6 +389,7 @@ class Executor:
                 subjects=[],
                 count=0,
                 web_changed=False,
+                migration=None,
             )
             self.runtime.verify(old)
             if action in ("stage", "restore"):
@@ -267,38 +402,43 @@ class Executor:
                     self.emit("staged")
                 else:
                     self.source.verify(target)
-                    self._replace(old, target)
+                    self._replace(old, target, task=body["generation"])
                 return
             if action in ("check", "catalog"):
                 self.failure = "fetch"
                 candidate = self.source.fetch()
-                info = self.source.changes(old, candidate)
+                self.failure = "runtime"
+                info, kind = self._plan(old, candidate)
                 self.view.update(info, checked_at=protocol.iso_now(), target=candidate)
-                if action == "catalog":
+                if action == "catalog" and not self.guard.get("bridge"):
                     self.view["releases"] = self._catalog(old)
-                if candidate == old:
+                if candidate == old and kind == "fast":
                     self.emit("current")
-                elif self.source.compatible(old, candidate):
+                elif kind in ("fast", "daily"):
                     if self.auto_prepare and action == "check":
                         self._prepare(old, candidate, info)
                         self._pin(candidate)
-                    self.emit("available", prepared=self.auto_prepare and action == "check")
+                    self.emit(
+                        "upgrade_ready" if kind == "daily" else "available",
+                        prepared=self.auto_prepare and action == "check",
+                    )
                 else:
-                    self.emit("blocked", reason="incompatible")
+                    self.emit("blocked", reason=kind)
                 return
-            if action == "apply":
+            if action in ("apply", "upgrade"):
                 self._pin(target)
-                info = self.source.changes(old, target)
-                if not self.source.compatible(old, target):
-                    raise Refused("incompatible")
+                self.failure = "runtime"
+                info, kind = self._plan(old, target)
+                if (action, kind) not in (("apply", "fast"), ("upgrade", "daily")):
+                    raise Refused(kind if kind in channel.REASONS else "request")
                 self._prepare(old, target, info)
             else:
                 self.source.verify(target)
-            self._replace(old, target)
+            self._replace(old, target, task=body["generation"])
 
     def _log_result(self, before: dict[str, Any], started: float) -> None:
         action = self.view.get("action")
-        if action not in ("check", "apply", "rollback", "stage", "restore"):
+        if action not in ("check", "apply", "upgrade", "rollback", "stage", "restore"):
             return
         if (
             action == "check"
@@ -329,7 +469,13 @@ class Executor:
     def _queue_due_check(self) -> bool:
         if not self.auto_prepare or time.monotonic() < self.next_check:
             return False
-        if self.view["state"] in channel.ACTIVE | {"interrupted", "failed", "blocked", "staged"}:
+        if self.view["state"] in channel.ACTIVE | {
+            "interrupted",
+            "failed",
+            "blocked",
+            "staged",
+            "maintenance",
+        }:
             return False
         try:
             channel.submit(
@@ -360,7 +506,10 @@ class Executor:
             if isinstance(exc, protocol.ProtocolError):
                 reason = "busy"
             LOG.warning("request stopped: %s (%s)", reason, type(exc).__name__)
-            self.emit("interrupted" if reason == "recovery" else "failed", reason=reason)
+            if os.path.lexists(self.transition.path) or reason == "maintenance":
+                self.emit("maintenance", reason="maintenance")
+            else:
+                self.emit("interrupted" if reason == "recovery" else "failed", reason=reason)
         if body.get("action") == self.view.get("action") and self.view.get("reason") not in (
             "busy",
             "request",
@@ -385,6 +534,18 @@ class Executor:
         thread = threading.Thread(target=pulse, daemon=True)
         thread.start()
         while thread.is_alive():
+            if self.view["state"] == "maintenance":
+                # Keep the read-only status available until the operator stops
+                # the service to resume. No pending request can reopen writers.
+                try:
+                    bind = self.transition.held_address()
+                    task = self.transition.job.get("task", "")
+                    with progress(bind, task, lambda: "maintenance"):
+                        thread.join()
+                except Exception as exc:
+                    LOG.warning("maintenance status unavailable (%s)", type(exc).__name__)
+                    thread.join()
+                break
             if not self.once():
                 time.sleep(0.5)
         raise Refused("runtime")
@@ -393,7 +554,11 @@ class Executor:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("config", type=Path)
-    parser.add_argument("--bootstrap", metavar="COMMIT")
+    actions = parser.add_mutually_exclusive_group()
+    actions.add_argument("--bootstrap", metavar="COMMIT")
+    actions.add_argument("--bridge", metavar="COMMIT")
+    actions.add_argument("--retarget", metavar="COMMIT")
+    actions.add_argument("--resume", metavar="COMMIT")
     args = parser.parse_args()
     with args.config.open("rb") as stream:
         config = tomllib.load(stream)
@@ -422,6 +587,10 @@ def main() -> None:
         executor = Executor(config, source, ComposeRuntime(config, source))
         if args.bootstrap:
             executor.bootstrap(args.bootstrap)
+        elif args.bridge:
+            executor.bridge(args.bridge)
+        elif args.retarget or args.resume:
+            executor.maintain(args.retarget or args.resume, resume=bool(args.resume))
         else:
             executor.serve()
 

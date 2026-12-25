@@ -1,0 +1,280 @@
+"""A durable handoff. Only the host ever writes the journal and startup permit."""
+
+from __future__ import annotations
+
+import os
+from typing import TYPE_CHECKING, Any
+
+from ling.updates import protocol
+
+from . import git_backup as backup
+from . import git_schema as schema
+from .git_plan import BASE
+from .git_progress import progress
+from .git_source import Refused
+
+if TYPE_CHECKING:
+    from .git_executor import Executor
+
+
+class Transition:
+    def __init__(self, executor: Executor):
+        self.host = executor
+        self.runtime = executor.runtime
+        self.path = executor.source.root / "transition.json"
+        self.permit = executor.source.root / "startup" / "permit.json"
+        self.job: dict[str, Any] = {}
+
+    def _save(self, phase: str) -> None:
+        self.job["phase"] = phase
+        protocol.atomic_write_json(self.path, self.job, mode=0o600)
+        self.host.emit(phase)
+
+    def _grant(self, commit: str, revision: str, mode: str) -> None:
+        protocol.atomic_write_json(
+            self.permit,
+            {
+                "commit": commit,
+                "schema": revision,
+                "cluster": self.job["cluster"],
+                "task": self.job["task"],
+                "mode": mode,
+            },
+            mode=0o644,
+        )
+
+    def _finish(self) -> None:
+        if not protocol.remove_file(self.path):
+            raise Refused("maintenance")
+
+    def held_address(self) -> tuple[str, int] | None:
+        """Only rebind the API port previously verified for this exact job."""
+        job = protocol.read_json_file(self.path) or {}
+        if job.get("phase") != "held" or not protocol.is_request_id(job.get("task")):
+            return None
+        cfg = self.runtime.config
+        address = cfg.get("maintenance_bind")
+        if not address or job.get("progress") != [address, int(cfg["port"])]:
+            return None
+        self.runtime.check_stopped(require_clean_exit=False)
+        self.job = job
+        return address, int(cfg["port"])
+
+    def _hold(self) -> None:
+        """A possibly used database may only be reopened with the same target."""
+        self.job.update(phase="held", may_have_opened=True)
+        try:
+            protocol.atomic_write_json(self.path, self.job, mode=0o600)
+        finally:
+            try:
+                self._grant(self.job["target"], schema.AFTER, "closed")
+            finally:
+                self.runtime.stop_writers()
+
+    def resume(self, target: str) -> None:
+        h = self.host
+        job = self.job = protocol.read_json_file(self.path) or {}
+        if (
+            job.get("phase") != "held"
+            or job.get("action") != "upgrade"
+            or job.get("target") != target
+            or not protocol.is_full_commit(target)
+            or not protocol.is_request_id(job.get("task"))
+            or h._scope() != job["scope"]
+            or h.view["current"] != job["old"]
+            or h.guard.get("bridge") != job["old"]
+            or h.guard.get("successor") != target
+            or h.guard.get("cluster") != job["cluster"]
+            or backup.database(self.runtime, job["cluster"])[1] != schema.AFTER
+        ):
+            raise Refused("maintenance")
+        h.view.update(target=target, action="upgrade", subjects=[job["subject"]])
+        backup.install_boot(self.runtime)
+        # A second interruption, even while waiting for the new check permit,
+        # cannot undo writes from the first attempt.
+        job["may_have_opened"] = True
+        try:
+            self._activate(target, schema.AFTER)
+            self._commit(schema.AFTER)
+        except Exception as exc:
+            self._hold()
+            raise Refused("maintenance") from exc
+        self._finish()
+
+    def _activate(self, commit: str, revision: str) -> None:
+        self.host.source.verify(commit)
+        self._grant(commit, revision, "check")
+        self.runtime.switch(commit)
+        self.runtime.wait_checked(commit, self.job["task"])
+        self.runtime.preflight(commit)
+        # Durable intent first. After this boundary assume business writes are possible.
+        self._save("verifying")
+        self._grant(commit, revision, "open")
+        self.runtime.wait_ready(commit)
+
+    def _commit(self, revision: str) -> None:
+        h, job = self.host, self.job
+        guard = {"cluster": job["cluster"], "schema": revision}
+        if job["action"] == "bridge":
+            guard.update(bridge=job["target"], successor=job["successor"], scope=job["scope"])
+        h.guard = guard
+        h._record(job["target"], None if job["action"] == "bridge" else job["old"])
+
+    def execute(self, old: str, target: str, task: str, *, successor: str | None = None) -> None:
+        h = self.host
+        if os.path.lexists(self.path):
+            raise Refused("maintenance")
+        action = "bridge" if successor else h.view["action"]
+        cluster, previous = backup.database(self.runtime, h.guard.get("cluster"))
+        if previous != h.guard.get("schema", schema.BEFORE):
+            raise Refused("database")
+        point = None
+        if action == "upgrade" and previous == schema.BEFORE:
+            point = backup.RecoveryPoint(self.runtime, old)
+        bind = self.runtime.progress_address() if action == "upgrade" else None
+        backup.install_boot(self.runtime)
+        self.job = dict(
+            task=task,
+            progress=bind,
+            old=old,
+            target=target,
+            action=action,
+            cluster=cluster,
+            previous=previous,
+            successor=successor,
+            scope=h._scope(),
+            subject=(h.view.get("subjects") or [""])[0],
+        )
+        self._save("stopping")
+        try:
+            self._grant(old, previous, "closed")
+            self.runtime.stop_writers()
+            revision = previous
+            if point:
+                with progress(bind, task, lambda: self.job["phase"]):
+                    self._save("backing_up")
+                    point.save(task)
+                    self._save("drilling")
+                    point.drill(task)
+                    self._save("migrating")
+                    point.migrate(target, cluster)
+                    revision = backup.database(self.runtime, cluster)[1]
+                    if revision != schema.AFTER:
+                        raise Refused("database")
+            self._save("starting")
+            self._activate(target, revision)
+            self._commit(revision)
+        except Exception as exc:
+            if action == "upgrade" and self.job["phase"] == "verifying":
+                self._hold()
+                raise Refused("maintenance") from exc
+            reason = self.reconcile()
+            if reason:
+                raise Refused(reason) from exc
+        else:
+            # After recording success, a failed unlink only needs cleanup on
+            # restart. Keep the verified service and its open permit intact.
+            self._finish()
+
+    def reconcile(self) -> str | None:
+        """Never replay a migration. The database and startup gate decide what can run."""
+        try:
+            return self._reconcile()
+        except Exception as exc:
+            if (
+                self.job.get("phase") in ("verifying", "held")
+                and self.job.get("action") == "upgrade"
+                and self.job.get("old") == self.host.guard.get("bridge")
+                and self.job.get("target") == self.host.guard.get("successor")
+            ):
+                self._hold()
+            raise Refused("maintenance") from exc
+
+    def _reconcile(self) -> str | None:
+        h = self.host
+        job = self.job = protocol.read_json_file(self.path) or {}
+        old, target, phase = job["old"], job["target"], job["phase"]
+        if (
+            not protocol.is_request_id(job["task"])
+            or not protocol.is_full_commit(target)
+            or not protocol.is_full_commit(old)
+            or job["action"] not in {"bridge", "upgrade", "apply", "restore", "rollback"}
+            or phase
+            not in {
+                "stopping",
+                "backing_up",
+                "drilling",
+                "migrating",
+                "starting",
+                "verifying",
+                "reverting",
+            }
+            or h.view["current"] not in (old, target)
+            or job["scope"] != h._scope()
+        ):
+            raise Refused("maintenance")
+        cluster, actual = backup.database(self.runtime, job["cluster"])
+        permit = protocol.read_json_file(self.permit) or {}
+        h.view.update(target=target, action=job["action"], subjects=[job["subject"]])
+        if job.get("may_have_opened") and (phase != "verifying" or permit.get("mode") != "open"):
+            raise Refused("maintenance")
+        if phase == "verifying" and (
+            permit.get("task") != job["task"]
+            or permit.get("schema") != actual
+            or permit.get("cluster") != cluster
+            or permit.get("commit") != target
+            or permit.get("mode") not in ("open", "check")
+            or (job["action"] == "upgrade" and actual != schema.AFTER)
+        ):
+            raise Refused("maintenance")
+        if phase == "verifying" and permit["mode"] == "open":
+            self.runtime.guarded = True
+            try:
+                self.runtime.wait_ready(target)
+            except Exception:
+                if job["action"] == "upgrade" or h.view["current"] == target:
+                    # No implicit rollback once the new schedule may have been written.
+                    raise
+            else:
+                if h.view["current"] != target:
+                    self._commit(actual)
+                self._finish()
+                return None
+        if h.view["current"] != old:
+            raise Refused("maintenance")
+        if actual != job["previous"] and not (
+            job["action"] == "upgrade"
+            and h.guard.get("bridge") == old
+            and job["previous"] == schema.BEFORE
+            and actual == schema.AFTER
+            and phase in {"migrating", "starting", "verifying", "reverting"}
+        ):
+            raise Refused("maintenance")
+        if job["action"] == "upgrade" and (
+            h.guard.get("bridge") != old or h.guard.get("successor") != target
+        ):
+            raise Refused("maintenance")
+        if job["action"] == "bridge" and old != BASE:
+            raise Refused("maintenance")
+        # Only the verified 0171 bridge may reopen with 0172 before first use.
+        self._save("reverting")
+        h.source.verify(old)
+        self.runtime.guarded = job["action"] != "bridge"
+        if self.runtime.guarded:
+            self._grant(old, actual, "open")
+        self.runtime.switch(old)
+        self.runtime.wait_ready(old)
+        if actual != job["previous"]:
+            data = protocol.read_json_file(h.record)
+            if not data or data["current"] != old:
+                raise Refused("maintenance")
+            h.guard = {**data["guard"], "schema": actual}
+            protocol.atomic_write_json(h.record, {**data, "guard": h.guard}, mode=0o600)
+        self._finish()
+        if job["action"] == "upgrade" and actual == schema.AFTER:
+            return "schema_recovered"
+        if phase in ("backing_up", "drilling"):
+            return "backup"
+        if phase == "migrating":
+            return "migration_failed"
+        return "stopped" if phase == "stopping" else "recovered"

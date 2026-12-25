@@ -227,6 +227,7 @@ def status_view(
     catalog = releases(state) if isinstance(state.get("releases"), list) else None
     eligible = {row["commit"] for row in catalog or [] if row["eligible"]}
     local = history(state)
+    bridge = bool(state.get("bridge"))
     previous = local[0]["commit"] if local else None
     return {
         "online": online,
@@ -240,11 +241,11 @@ def status_view(
         "target": target,
         "previous": previous,
         "history": local,
-        "catalog_supported": valid and "releases" in state,
+        "catalog_supported": valid and not bridge and "releases" in state,
         "releases": catalog,
-        "can_catalog": ready and "releases" in state,
-        "can_stage": ready and bool(eligible),
-        "can_restore": ready and active == "staged" and target in eligible,
+        "can_catalog": ready and not bridge and "releases" in state,
+        "can_stage": ready and not bridge and bool(eligible),
+        "can_restore": ready and not bridge and active == "staged" and target in eligible,
         "jobs": [{**job, "message": REASONS.get(job["reason"])} for job in jobs(status)],
         "branch": _text(state.get("branch"), 100),
         "checked_at": state.get("checked_at")
@@ -258,7 +259,7 @@ def status_view(
         "prepared": active in ("available", "upgrade_ready") and state.get("prepared") is True,
         "migration": DAILY if state.get("migration") == DAILY else None,
         "schema": DAILY if state.get("schema") == DAILY else None,
-        "bridge": bool(state.get("bridge")),
+        "bridge": bridge,
         "action": state.get("action")
         if state.get("action")
         in (
@@ -274,9 +275,9 @@ def status_view(
         )
         else None,
         "source_url": git_repository.normalize(state.get("source_url")),
-        "source_supported": valid and supports_settings(state),
+        "source_supported": valid and not bridge and supports_settings(state),
         "source_changed": state.get("action") == "source" and active == "idle",
-        "can_configure": ready and supports_settings(state),
+        "can_configure": ready and not bridge and supports_settings(state),
         "can_check": online and match and not busy and active != "maintenance",
         "can_apply": bool(
             ready
@@ -292,13 +293,17 @@ def status_view(
             and target
             and target != running
         ),
-        "can_rollback": ready and any(not row.get("rollback_blocked") for row in local),
+        "can_rollback": ready
+        and not bridge
+        and any(not row.get("rollback_blocked") for row in local),
     }
 
 
 def matches(body: dict[str, Any], state: dict[str, Any]) -> bool:
     """检查、安装、回退都绑定界面取到的那一代状态。"""
     if state.get("state") in ACTIVE | {"maintenance"}:
+        return False
+    if state.get("bridge") and body.get("action") not in ("check", "upgrade"):
         return False
     settings = valid_settings(body)
     if not settings and set(body) != REQUEST_FIELDS:
