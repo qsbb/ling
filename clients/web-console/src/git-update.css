@@ -327,3 +327,14 @@
   .up-page .up-heading h1{font-size:18px;letter-spacing:0}
   .up-checked{display:none}
 }
+.up-page .up-impact{font-size:14px;line-height:1.7;max-width:32em;color:var(--ink-soft);margin:-8px 0 15px;text-wrap:pretty}
+.up-hero:has(.up-impact) .up-landscape{opacity:.4}
+.up-daily h3{margin-bottom:9px}
+.up-daily details{margin-top:14px;font-size:13px;line-height:1.7;color:var(--ink-soft)}
+.up-daily summary{color:var(--olive);cursor:pointer;min-height:30px;padding-block:4px}
+.up-daily details p{margin-block:6px 15px}
+@container release (max-width:560px){
+  .up-page .up-impact{font-size:13px}
+  .up-hero:has(.up-impact) .up-line{flex-direction:row;align-items:center;gap:12px}
+  .up-hero:has(.up-impact) .up-landscape{opacity:.2}
+}

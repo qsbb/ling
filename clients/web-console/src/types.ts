@@ -2909,10 +2909,12 @@ export interface ImageUpdateV2 {
 
 export type GitUpdateState =
   | 'offline' | 'idle' | 'checking' | 'current' | 'available' | 'blocked'
+  | 'upgrade_ready' | 'stopping' | 'backing_up' | 'drilling' | 'migrating' | 'starting' | 'maintenance'
   | 'preparing' | 'building' | 'switching' | 'verifying' | 'reverting'
   | 'succeeded' | 'rolled_back' | 'failed' | 'interrupted' | 'staged';
 
 export interface GitDeployment {
+  rollback_blocked?: boolean;
   commit: string;
   activated_at: string | null;
   subject: string;
@@ -2922,8 +2924,8 @@ export interface GitDeployment {
 export interface GitUpdateJob {
   current: string;
   target: string | null;
-  action: 'check' | 'apply' | 'rollback' | 'stage' | 'restore';
-  state: 'available' | 'staged' | 'failed' | 'interrupted' | 'succeeded' | 'rolled_back';
+  action: 'check' | 'apply' | 'upgrade' | 'rollback' | 'stage' | 'restore';
+  state: 'available' | 'upgrade_ready' | 'staged' | 'failed' | 'interrupted' | 'maintenance' | 'succeeded' | 'rolled_back';
   message: string | null;
   at: string;
   duration_ms: number;
@@ -2937,6 +2939,10 @@ export type GitSetting =
 export type GitSettingsRequest = GitSetting & { generation: string; current: string };
 
 export interface GitUpdateView {
+  can_upgrade?: boolean;
+  bridge?: boolean;
+  schema?: string | null;
+  migration?: string | null;
   // Older executors do not advertise settings or verified deployment history.
   source_supported?: boolean;
   source_url?: string | null;

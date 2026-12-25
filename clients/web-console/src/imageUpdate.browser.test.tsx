@@ -582,6 +582,60 @@ describe('Git 源码更新', () => {
     current: { version: '0.5.2', commit: current, digest: null },
   });
 
+  for (const width of [320, 1280]) {
+    it('日程升级单独确认，维护期间只读进度，禁止有损回退，宽度 ' + width, async () => {
+      if (!browser) throw new Error(launchError ?? '浏览器不可用');
+      const page = await browser.newPage({ viewport: { width, height: 850 } });
+      page.setDefaultTimeout(8500);
+      const requests: GitUpdateRequest[] = [];
+      const generation = 'upd_' + '1'.repeat(32);
+      const state: GitUpdateView = {
+        state: 'upgrade_ready', current, deployed: current, target, previous: null,
+        version: '0.5.3', generation, checked_at: null, branch: 'main', migration: '0172_daily_planning',
+        message: null, subjects: ['日程升级'], count: 1, web_changed: true, online: true, busy: false,
+        queued: false, matches: true, can_check: true, can_apply: false, can_rollback: false,
+        can_upgrade: true, bridge: true,
+      };
+      let reconnect = false;
+      try {
+        await page.route('**/v1/version/git-update*', async route => {
+          if (route.request().method() === 'POST') {
+            requests.push(route.request().postDataJSON());
+            return route.fulfill({ status: 202, json: { queued: true } });
+          }
+          if (route.request().url().endsWith('-progress')) {
+            expect(route.request().headers()['x-ling-task']).toBe(generation);
+            return route.fulfill({ json: { stage: 'drilling' } });
+          }
+          if (requests.length && !reconnect) return route.abort();
+          return route.fulfill({ json: !reconnect ? state : {
+            ...state, state: 'succeeded', action: 'upgrade', can_upgrade: false,
+            current: target, deployed: target, schema: state.migration, bridge: false, previous: current,
+            history: [{ commit: current, rollback_blocked: true }], can_rollback: true,
+          } });
+        });
+        await openUpdatePage(page, '', '', { updateView: probe });
+        const button = (name: string) => page.getByRole('button', { name, exact: true });
+        await page.getByText(/查看更新详情/).click();
+        await page.getByText(/0171 → 0172/).waitFor();
+        expect(requests).toHaveLength(0);
+        expect(await button('更新至 bbbbbbb').count()).toBe(0);
+        expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
+        await button('备份并更新').click();
+        await page.getByText('正在验证备份能否恢复…').waitFor();
+        expect(await button('检查更新').isDisabled()).toBe(true);
+        expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
+        reconnect = true;
+        await button('刷新页面').waitFor();
+        await page.getByText('不可回退').waitFor();
+        expect(await button('回退至 aaaaaaa').count()).toBe(0);
+        expect(requests).toEqual([{ action: 'upgrade', current, target, generation }]);
+      } finally {
+        await page.close();
+      }
+    }, 30_000);
+  }
+
   for (const width of [375, 1280]) {
     it('检查、确认、服务中断后重连并回退，宽度 ' + width, async () => {
       if (!browser) throw new Error(launchError ?? '浏览器不可用');

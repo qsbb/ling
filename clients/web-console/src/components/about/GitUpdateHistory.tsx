@@ -54,12 +54,14 @@ export function GitUpdateHistory({ view, disabled, begin }: {
                 <code title={row.commit}>{shortSha(row.commit)}</code>
                 {previous && <small>{again ? '回退前' : '上一版'}</small>}
               </div>
-              <span className="up-build-summary">{row.subject || '本机保留的源码和网页'}</span>
+              <span className="up-build-summary">{row.rollback_blocked
+                ? '旧程序可能覆盖新的夜间选择，已保留快照' : row.subject || '本机保留的源码和网页'}</span>
               <span className="up-date">{displayTime(row.activated_at)}</span>
+              {row.rollback_blocked ? <span className="up-blocked">不可回退</span> :
               <button type="button" className="up-action" aria-label={verb + '至 ' + shortSha(row.commit)}
                 disabled={disabled || !view.can_rollback} onClick={() => begin('rollback', row.commit)}>
                 <Mark name={again ? 'arrow' : 'undo'} size={15} />{verb}
-              </button>
+              </button>}
             </li>
           );
         })}
@@ -87,9 +89,9 @@ export function GitUpdateHistory({ view, disabled, begin }: {
           !rows.length && !view.releases && <li className="up-empty">还没有其他已核验的本机版本</li>}
       </ul> : <section className="panel up-log" aria-label="更新记录">
         {jobs.map((job, i) => {
-          const failed = job.state === 'failed' || job.state === 'interrupted';
-          const action = { rollback: '回退', restore: '回退', stage: '准备', check: '检查与准备', apply: '更新' }[job.action];
-          const result = job.state === 'interrupted' ? '中断' : failed ? '失败' : '完成';
+          const failed = job.state === 'failed' || job.state === 'interrupted' || job.state === 'maintenance';
+          const action = { rollback: '回退', restore: '回退', stage: '准备', check: '检查与准备', apply: '更新', upgrade: '日程升级' }[job.action];
+          const result = job.state === 'maintenance' ? '待核对' : job.state === 'interrupted' ? '中断' : failed ? '失败' : '完成';
           return (
             <details key={job.at + job.current + job.target + (jobs.length - i)}>
               <summary>
@@ -104,7 +106,7 @@ export function GitUpdateHistory({ view, disabled, begin }: {
                 <span className="up-date">{displayTime(job.at)}</span><ChevronIcon size={16} />
               </summary>
               {job.source_url && <SourceNotice url={job.source_url} local={job.action === 'rollback'} />}
-              <p>{job.message || (job.state === 'available' || job.state === 'staged' ? '已准备文件，未切换运行版本。' :
+              <p>{job.message || (['available', 'upgrade_ready', 'staged'].includes(job.state) ? '已准备文件，未切换运行版本。' :
                 failed ? '请核对当前运行版本。' : '服务和网页已通过核验。')}</p>
             </details>
           );
