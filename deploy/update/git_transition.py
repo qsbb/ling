@@ -137,6 +137,12 @@ class Transition:
         if job["action"] == "bridge":
             guard.update(bridge=job["target"], successor=job["successor"], scope=job["scope"])
         h.guard = guard
+        if job["action"] == "attach":
+            record = protocol.read_json_file(h.record)
+            if not record or record["current"] != job["target"]:
+                raise Refused("maintenance")
+            protocol.atomic_write_json(h.record, {**record, "guard": guard}, mode=0o600)
+            return
         h._record(job["target"], None if job["action"] == "bridge" else job["old"])
 
     def execute(self, old: str, target: str, task: str, *, successor: str | None = None) -> None:
@@ -233,7 +239,7 @@ class Transition:
             not protocol.is_request_id(job["task"])
             or not protocol.is_full_commit(target)
             or not protocol.is_full_commit(old)
-            or job["action"] not in {"bridge", "upgrade", "apply", "restore", "rollback"}
+            or job["action"] not in {"attach", "bridge", "upgrade", "apply", "restore", "rollback"}
             or phase
             not in {
                 "stopping",
@@ -280,11 +286,13 @@ class Transition:
             try:
                 self.runtime.wait_ready(target)
             except Exception:
-                if job["action"] == "upgrade" or h.view["current"] == target:
+                if job["action"] == "upgrade" or (
+                    h.view["current"] == target and (job["action"] != "attach" or h.guard)
+                ):
                     # No implicit rollback once the new schedule may have been written.
                     raise
             else:
-                if h.view["current"] != target:
+                if h.view["current"] != target or job["action"] == "attach":
                     self._commit(actual)
                 self._finish()
                 return None
@@ -307,12 +315,14 @@ class Transition:
             and (h.guard.get("bridge") != old or h.guard.get("successor") != target)
         ):
             raise Refused("maintenance")
+        if job["action"] == "attach" and (old != target or not schema.valid_head(actual)):
+            raise Refused("maintenance")
         if job["action"] == "bridge" and old != BASE:
             raise Refused("maintenance")
         # Only the verified 0171 bridge may reopen with 0172 before first use.
         self._save("reverting")
         h.source.verify(old)
-        self.runtime.guarded = job["action"] != "bridge"
+        self.runtime.guarded = job["action"] not in ("bridge", "attach")
         if self.runtime.guarded:
             self._grant(old, actual, "open")
         self.runtime.switch(old)

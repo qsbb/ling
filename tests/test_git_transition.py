@@ -427,7 +427,9 @@ def test_new_chain_never_reopens_the_old_writer_or_repeats_ddl(site, monkeypatch
     assert site.worker.guard["shape"] == "expected-shape"
 
 
-@pytest.mark.parametrize("bad", ["history", "fork", "missing", "rewrite", "two"])
+@pytest.mark.parametrize(
+    "bad", ["history", "fork", "missing", "rewrite", "two", "missing_op", "missing_sa"]
+)
 def test_chain_rejects_changed_history_or_untrusted_upgrade(site, monkeypatch, bad):
     chain_site(site, monkeypatch)
     existing = (site.repo / "migrations/versions/0173_note.py").read_text()
@@ -440,6 +442,10 @@ def test_chain_rejects_changed_history_or_untrusted_upgrade(site, monkeypatch, b
     if bad == "rewrite":
         code = code.replace("0172_daily_planning", "0173_note").replace(
             "op.add_column", "op.execute"
+        )
+    if bad in ("missing_op", "missing_sa"):
+        code = code.replace("0172_daily_planning", "0173_note").replace(
+            "from alembic import op" if bad == "missing_op" else "import sqlalchemy as sa", ""
         )
     if bad == "two":
         code = code.replace("0174_other", "0173_note")
@@ -464,3 +470,19 @@ def test_bridge_accepts_only_identical_installed_backup_scripts(site):
     script.write_text("changed")
     with pytest.raises(Refused):
         git_plan.validate_bridge_target(site.source, target)
+
+
+def test_attach_already_migrated_site_without_duplicate_history(site):
+    site.db.revision = git_schema.AFTER
+    # The fixture advances the branch during setup. Attach the live, older
+    # snapshot without pulling that branch or inventing an installed revision.
+    site.worker.attach(site.base)
+    record = protocol.read_json_file(site.worker.record)
+    assert record["current"] == site.base and record["history"] == []
+    assert record["guard"] == dict(cluster="cluster", schema=git_schema.AFTER)
+    assert site.db.events == ["stop", "guarded"]
+    restart(site)
+    assert site.runtime.guarded
+    with pytest.raises(Refused):
+        site.worker.attach(site.base)
+    assert site.db.events == ["stop", "guarded"]

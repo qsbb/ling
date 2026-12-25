@@ -101,6 +101,8 @@ class Executor:
         self.runtime.guarded = bool(self.guard)
         self.view = record
         if os.path.lexists(self.transition.path):
+            if not self.guard:
+                self.runtime.shapes = dict(self.config.get("approved_shapes", {}))
             with protocol.FileLock(self.lock, blocking=False):
                 self._recover()
             protocol.remove_file(self.request)
@@ -131,6 +133,34 @@ class Executor:
             back = self.view.get("action") in ("restore", "rollback")
             self.emit("failed" if reason else "rolled_back" if back else "succeeded", reason=reason)
         self._log_result(before, started)
+
+    def attach(self, current: str) -> None:
+        """Add the startup gate to an existing Git snapshot without migrating or changing code."""
+        with protocol.FileLock(self.lock, blocking=False):
+            record = protocol.read_json_file(self.record) or {}
+            if (
+                not protocol.is_full_commit(current)
+                or record.get("current") != current
+                or record.get("guard")
+                or os.path.lexists(self.request)
+                or os.path.lexists(self.transition.path)
+            ):
+                raise Refused("bridge")
+            self._settings()
+            self.runtime.managed = True
+            self.runtime.verify(current)
+            self.runtime.preflight(current)
+            self.runtime.shapes = dict(self.config.get("approved_shapes", {}))
+            cluster, revision = git_backup.database(self.runtime)
+            if not git_schema.valid_head(revision):
+                raise Refused("database")
+            git_backup.RecoveryPoint(self.runtime, current)
+            self.view = {**record, "action": "attach", "target": current}
+            self.guard = {"cluster": cluster, "schema": revision}
+            self.runtime.guarded = True
+            self.runtime.preflight(current, attaching=True)
+            self.transition.execute(current, current, protocol.new_request_id())
+            self.emit("idle", target=None, reason=None)
 
     def bridge(self, target: str) -> None:
         """Attach a pinned, 0171-compatible bridge to an existing Git deployment."""
@@ -690,6 +720,7 @@ def main() -> None:
     parser.add_argument("config", type=Path)
     actions = parser.add_mutually_exclusive_group()
     actions.add_argument("--bootstrap", metavar="COMMIT")
+    actions.add_argument("--attach", metavar="CURRENT")
     actions.add_argument("--bridge", metavar="COMMIT")
     actions.add_argument("--retarget", metavar="COMMIT")
     actions.add_argument("--resume", metavar="COMMIT")
@@ -721,6 +752,8 @@ def main() -> None:
         executor = Executor(config, source, ComposeRuntime(config, source))
         if args.bootstrap:
             executor.bootstrap(args.bootstrap)
+        elif args.attach:
+            executor.attach(args.attach)
         elif args.bridge:
             executor.bridge(args.bridge)
         elif args.retarget or args.resume:

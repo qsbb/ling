@@ -105,6 +105,7 @@ def parse(data: bytes, filename: str, trusted: dict[str, str]) -> dict[str, Any]
         raise Refused("schema") from exc
     meta = {}
     functions = {}
+    imports: set[str] = set()
     digest = hashlib.sha256(data).hexdigest()
     approved = trusted.get(filename) == digest
     for node in module.body:
@@ -155,6 +156,7 @@ def parse(data: bytes, filename: str, trusted: dict[str, str]) -> dict[str, Any]
             "from alembic import op",
             "from __future__ import annotations",
         ):
+            imports.add(ast.unparse(node))
             continue
         if not approved or not isinstance(node, (ast.ImportFrom, ast.Import, ast.FunctionDef)):
             raise Refused("schema")
@@ -168,6 +170,12 @@ def parse(data: bytes, filename: str, trusted: dict[str, str]) -> dict[str, Any]
         or "upgrade" not in functions
     ):
         raise Refused("schema")
+    if not approved:
+        needed = {n.id for n in ast.walk(functions["upgrade"]) if isinstance(n, ast.Name)}
+        if ("op" in needed and "from alembic import op" not in imports) or (
+            "sa" in needed and "import sqlalchemy as sa" not in imports
+        ):
+            raise Refused("schema")
     return {
         "revision": rev,
         "previous": meta["down_revision"],
