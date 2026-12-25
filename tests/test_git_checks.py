@@ -1,0 +1,177 @@
+"""Exercise policy through a real branch and the update queue with synthetic public results."""
+
+from __future__ import annotations
+
+import pytest
+from deploy.update import git_checks as checks
+
+from ling.updates import git_channel as channel
+from ling.updates import git_repository
+from tests.test_git_executor import Installation
+
+SHA = "a" * 40
+
+
+@pytest.fixture
+def ci(monkeypatch):
+    run = dict(
+        id=10,
+        run_attempt=2,
+        head_sha=SHA,
+        event="push",
+        head_branch="main",
+        path=".github/workflows/ci.yml",
+        status="completed",
+        conclusion="success",
+        repository={"full_name": "qsbb/ling"},
+        head_repository={"full_name": "qsbb/ling"},
+    )
+
+    def job(name, steps):
+        return dict(
+            name=name,
+            run_id=10,
+            run_attempt=2,
+            head_sha=SHA,
+            status="completed",
+            conclusion="success",
+            labels=["ubuntu-latest" if name == "web" else "ubuntu-24.04"],
+            steps=[dict(name=s, status="completed", conclusion="success") for s in steps],
+        )
+
+    jobs = [
+        job(f"test (py{version}, {n})", {"测试"} | steps)
+        for version in ("3.12", "3.13")
+        for n, steps in checks.SHARDS.items()
+    ]
+    jobs.append(job("web", ["Run pnpm test", "Run pnpm build"]))
+
+    def fetch(path):
+        if path.startswith("workflows/ci.yml/runs?"):
+            assert "head_sha=" + SHA in path
+            return dict(total_count=1, workflow_runs=[run])
+        assert path == "runs/10/attempts/2/jobs?per_page=100"
+        return dict(total_count=len(jobs), jobs=jobs)
+
+    monkeypatch.setattr(checks, "_get", fetch)
+    return run, jobs
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("head_sha", "b" * 40),
+        ("event", "pull_request"),
+        ("head_branch", "other"),
+        ("path", ".github/workflows/other.yml"),
+        ("head_repository", dict(full_name="fork/ling")),
+        ("repository", dict(full_name="fork/ling")),
+        ("id", True),
+    ],
+)
+def test_source_and_commit_must_match(ci, field, value):
+    assert checks.github(SHA, True) == "passed"
+    ci[0][field] = value
+    assert checks.github(SHA, True) == "unknown"
+
+
+@pytest.mark.parametrize("bad", ["missing", "duplicate", "attempt", "step", "runner", "sha"])
+def test_no_success_with_incomplete_or_mixed_runs(ci, bad):
+    _, jobs = ci
+    assert checks.github(SHA, False) == "passed"
+    if bad == "missing":
+        jobs.pop(2)
+    if bad == "duplicate":
+        jobs[0] = jobs[1]
+    if bad == "attempt":
+        jobs[3]["run_attempt"] = 1
+    if bad == "step":
+        jobs[1]["steps"][0]["conclusion"] = "skipped"
+    if bad == "runner":
+        jobs[0]["labels"] = ["self-hosted"]
+    if bad == "sha":
+        jobs[1]["head_sha"] = "b" * 40
+    assert checks.github(SHA, False) == "unknown"
+
+
+def test_only_relevant_failures_block(ci, monkeypatch):
+    run, jobs = ci
+    run.update(status="in_progress", conclusion=None)
+    assert checks.github(SHA, True) == "pending"
+    jobs[-1]["conclusion"] = "failure"
+    assert checks.github(SHA, True) == "failed"
+    run.update(status="completed", conclusion="failure")
+    assert checks.github(SHA, False) == "passed"
+    jobs[0]["conclusion"] = "failure"
+    assert checks.github(SHA, False) == "failed"
+
+    def offline(path):
+        raise TimeoutError
+
+    monkeypatch.setattr(checks, "_get", offline)
+    assert checks.github(SHA, True) == "unknown"
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "src/ling/api/guards.py",
+        "connectors/new.py",
+        "src/ling/kernel/work/delivery.py",
+        "migrations/versions/0173_foo.py",
+    ],
+)
+def test_manual_source_needs_its_own_exact_proof(tmp_path, monkeypatch, name):
+    inst = Installation(tmp_path, monkeypatch)
+    target = inst.commit(name, "test")
+    inst.source.fetch()
+
+    def forbidden(*args):
+        pytest.fail("private source queried GitHub")
+
+    monkeypatch.setattr(checks, "github", forbidden)
+    for evidence in ({}, {target: git_repository.DEFAULT}, {inst.base: inst.source.remote}):
+        assert checks.assess(inst.source, inst.base, target, False, evidence) == (
+            "unknown",
+            "checks_required",
+        )
+    assert checks.assess(inst.source, inst.base, target, False, {target: inst.source.remote}) == (
+        "local",
+        "",
+    )
+
+
+def test_queue_rechecks_after_preparation_and_clears_status(tmp_path, monkeypatch):
+    inst = Installation(tmp_path, monkeypatch)
+    target = inst.commit("src/app.py", "new")
+    inst.worker.guard = {"schema": "0172_daily_planning"}
+    states = iter(["pending", "passed", "failed", "unknown"])
+    monkeypatch.setattr(checks, "github", lambda sha, web: next(states))
+    monkeypatch.setattr(git_repository, "DEFAULT", inst.source.remote)
+    view = inst.step("check", "available")
+    assert view["checks"] == "pending" and view["can_apply"]
+    inst.config["validated_updates"] = {target: inst.source.remote}
+    failed = inst.step("apply", "failed")
+    assert failed["message"] == channel.REASONS["checks_failed"]
+    assert failed["checks"] == "failed" and inst.runtime.live == inst.base
+    inst.config.clear()
+    assert inst.step("check", "available")["checks"] == "unknown"
+
+
+def test_protected_changes_block_without_proof_and_accept_after_verification(tmp_path, monkeypatch):
+    inst = Installation(tmp_path, monkeypatch)
+    target = inst.commit("src/ling/api/routes/auth.py", "change")
+    inst.worker.guard = {"schema": "0172_daily_planning"}
+    monkeypatch.setattr(git_repository, "DEFAULT", inst.source.remote)
+    for state, reason in (
+        ("pending", "checks_pending"),
+        ("unknown", "checks_required"),
+        ("failed", "checks_failed"),
+    ):
+        monkeypatch.setattr(checks, "github", lambda *_, status=state: status)
+        view = inst.step("check", "blocked")
+        assert view["checks"] == state and view["message"] == channel.REASONS[reason]
+        assert not view["can_apply"]
+    monkeypatch.setattr(checks, "github", lambda *_: "passed")
+    view = inst.step("check", "available")
+    assert view["checks"] == "passed" and view["target"] == target and view["can_apply"]

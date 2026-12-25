@@ -370,6 +370,8 @@ def upgrade():
 """
     rev = site.commit("migrations/versions/0173_note.py", step)
 
+    site.config["validated_updates"] = {rev: site.source.remote}
+
     class Rehearsal:
         expected = "expected-shape"
 

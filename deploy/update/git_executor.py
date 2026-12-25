@@ -15,7 +15,15 @@ from typing import Any
 from ling.updates import git_channel as channel
 from ling.updates import git_repository, protocol
 
-from . import git_backup, git_chain, git_environment, git_plan, git_schema, git_supervisor
+from . import (
+    git_backup,
+    git_chain,
+    git_checks,
+    git_environment,
+    git_plan,
+    git_schema,
+    git_supervisor,
+)
 from .git_progress import progress
 from .git_runtime import ComposeRuntime
 from .git_source import INPUTS, GitSource, Refused, manifest
@@ -269,6 +277,22 @@ class Executor:
         self.view.update(data)
 
     def _plan(self, current: str, target: str) -> tuple[dict[str, Any], str]:
+        info, kind = self._impact(current, target)
+        if self._needs_checks(current, target) and kind in ("fast", "chain"):
+            status, refusal = self._check_result(current, target, info["web_changed"])
+            info["checks"] = status
+            return info, refusal or kind
+        return info, kind
+
+    def _needs_checks(self, current: str, target: str) -> bool:
+        return bool(current != target and self.guard and not self.guard.get("bridge"))
+
+    def _check_result(self, old: str, target: str, web: bool) -> tuple[str, str]:
+        return git_checks.assess(
+            self.source, old, target, web, self.config.get("validated_updates", {})
+        )
+
+    def _impact(self, current: str, target: str) -> tuple[dict[str, Any], str]:
         self.runtime.chain = []
         self.runtime.next_commit = target
         base = git_plan.BASE if self.guard.get("bridge") else current
@@ -328,7 +352,9 @@ class Executor:
             "kind": kind,
             "scope": self._scope(),
             "chain": self.runtime.chain,
-            "info": info,
+            # Observations can improve between check and apply. A blocking
+            # result changes the decision kind and is rejected separately.
+            "info": {k: v for k, v in info.items() if k != "checks"},
             "image": self.config.get("runtime_images", {}).get(self.runtime.next_commit),
         }
 
@@ -375,6 +401,11 @@ class Executor:
         if self.view.get("action") == "restore":
             self._pin_release(old, target)
         elif self.view.get("action") != "rollback":
+            if self.view.get("action") in ("apply", "upgrade") and self._needs_checks(old, target):
+                status, refusal = self._check_result(old, target, self.view["web_changed"])
+                self.view["checks"] = status
+                if refusal:
+                    raise Refused(refusal)
             self._pin(target)
         self.failure = "runtime"
         if self.guard:
@@ -501,6 +532,7 @@ class Executor:
                     migration=None,
                     unchanged=False,
                     cache_hit=False,
+                    checks=None,
                 )
                 return
             self.emit(
@@ -521,6 +553,7 @@ class Executor:
                 migration=None,
                 unchanged=False,
                 cache_hit=False,
+                checks=None,
             )
             self.runtime.verify(old)
             if action in ("stage", "restore"):
@@ -568,6 +601,9 @@ class Executor:
                 self._pin(target)
                 self.failure = "runtime"
                 info, kind = self._plan(old, target)
+                if kind in ("checks_required", "checks_failed", "checks_pending"):
+                    self.view.update(info)
+                    raise Refused(kind)
                 if self.accepted != self._decision(kind, info):
                     raise Refused("changed")
                 if (action, kind) not in (
