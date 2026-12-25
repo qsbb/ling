@@ -36,7 +36,11 @@ async def check_database(permit: dict[str, Any]) -> None:
     conn = await asyncpg.connect(url, timeout=5)
     try:
         facts = json.loads(await conn.fetchval(FACTS, timeout=5))
-        if (facts["cluster"], facts["database"], revision(facts)) != (
+        if (
+            facts["cluster"],
+            facts["database"],
+            revision(facts, {permit["schema"]: permit.get("shape")}),
+        ) != (
             permit["cluster"],
             "ling",
             permit["schema"],

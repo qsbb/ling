@@ -173,6 +173,16 @@ class GitSource:
             return _web_git(self.mirror, "-C", str(self.mirror), *args)
         return run("git", "-C", str(self.mirror), *args)
 
+    def blob(self, rev: str, path: str) -> bytes:
+        obj = self.git("rev-parse", "--verify", f"{rev}:{path}")
+        if not is_full_commit(obj) or int(self.git("cat-file", "-s", obj)) > 2_000_000:
+            raise Refused("prepare")
+        return subprocess.check_output(
+            ["git", "-C", str(self.mirror), "cat-file", "blob", obj],
+            stderr=subprocess.PIPE,
+            timeout=15,
+        )
+
     def _remote_options(self) -> list[str]:
         options: list[str] = []
         if self.web_remote:
