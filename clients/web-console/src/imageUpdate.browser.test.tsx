@@ -791,11 +791,11 @@ describe('Git 源码更新', () => {
         can_check: true, can_configure: true, source_supported: true, source_url: official,
         auto_prepare: true, prepared: true,
         history: [
-          { commit: previous, source_url: official, subject: '上次提交', activated_at: '2026-01-11T05:40:10Z' },
+          { commit: previous, version: '0.5.1', source_url: official, subject: '上次提交', activated_at: '2026-01-11T05:40:10Z' },
           { commit: older, source_url: official, subject: '更早提交', activated_at: null },
         ],
         jobs: [{ action: 'apply', at: '2026-01-12T06:02:00Z', current: previous, target: current,
-          state: 'succeeded', source_url: official, duration_ms: 3280, message: null }],
+          state: 'succeeded', source_url: official, duration_ms: 3280, timings_ms: { preparing: 2110, verifying: 1170 }, message: null }],
       };
       const button = (name: string) => page.getByRole('button', { name, exact: true });
       const click = (name: string) => button(name).click();
@@ -868,9 +868,11 @@ describe('Git 源码更新', () => {
         expect(await dialog.innerText()).toContain(custom);
         await checkWidth();
         await click('取消');
+        await page.getByText('v0.5.1', { exact: true }).waitFor();
         await click('更新记录');
         await page.locator('.up-log summary').click();
         expect(await page.locator('.up-log').innerText()).toContain('3.28 秒');
+        expect(await page.locator('.up-log').innerText()).toContain('准备 2.11 秒 · 核验 1.17 秒');
         await checkWidth();
         await click('历史版本');
         await click('回退至 ddddddd');

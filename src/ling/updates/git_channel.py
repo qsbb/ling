@@ -136,6 +136,16 @@ def _when(value: Any) -> str | None:
     return value if isinstance(value, str) and protocol.parse_iso_timestamp(value) else None
 
 
+def version_field(value: Any) -> dict[str, str]:
+    if (
+        isinstance(value, str)
+        and len(value) <= 32
+        and re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", value)
+    ):
+        return {"version": value}
+    return {}
+
+
 def history(state: dict[str, Any]) -> list[dict[str, Any]]:
     """Only include previously active deployments. Never enumerate the cache."""
     result: list[dict[str, Any]] = []
@@ -152,6 +162,7 @@ def history(state: dict[str, Any]) -> list[dict[str, Any]]:
         result.append(
             {
                 "commit": rev,
+                **version_field(row.get("version")),
                 "subject": _text(row.get("subject"), 80),
                 "activated_at": _when(row.get("activated_at")),
                 "source_url": git_repository.normalize(row.get("source_url")),
@@ -208,6 +219,9 @@ def jobs(status: Path) -> list[dict[str, Any]]:
         ):
             continue
         reason = job.get("reason")
+        times = job.get("timings_ms")
+        if not isinstance(times, dict):
+            times = {}
         result.append(
             {
                 "current": job["current"],
@@ -216,6 +230,11 @@ def jobs(status: Path) -> list[dict[str, Any]]:
                 "state": job["state"],
                 "at": job["at"],
                 "duration_ms": duration,
+                "timings_ms": {
+                    key: value
+                    for key, value in times.items()
+                    if key in ACTIVE and type(value) is int and 0 <= value <= duration
+                },
                 "reason": reason if isinstance(reason, str) and reason in REASONS else None,
                 "source_url": git_repository.normalize(job.get("source_url")),
             }

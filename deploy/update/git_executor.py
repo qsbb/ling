@@ -57,8 +57,16 @@ class Executor:
         self.tool_tree = ""
         self.handoff = False
         self.failure = "runtime"
+        self.phase_start: float | None = None
+        self.timings: dict[str, float] = {}
 
     def emit(self, state: str, **fields: Any) -> None:
+        if self.phase_start is not None:
+            now = time.monotonic()
+            previous = self.view.get("state")
+            if previous in channel.ACTIVE:
+                self.timings[previous] = self.timings.get(previous, 0) + now - self.phase_start
+            self.phase_start = now if state in channel.ACTIVE else None
         self.view.setdefault("releases", None)
         self.view.update(
             fields,
@@ -252,6 +260,14 @@ class Executor:
             protocol.atomic_write_json(self.record, {**record, "guard": self.guard}, mode=0o600)
             self.emit("idle", target=None, subjects=[], reason=None)
 
+    def _version(self, rev: str) -> dict[str, str]:
+        try:
+            file = self.runtime.path(rev) / "pyproject.toml"
+            value = tomllib.loads(file.read_text(encoding="utf-8"))["project"]["version"]
+        except (KeyError, OSError, TypeError, ValueError):
+            return {}
+        return channel.version_field(value)
+
     def _record(self, current: str, previous: str | None) -> None:
         history = channel.history(self.view)
         if self.view.get("action") == "rollback":
@@ -261,12 +277,14 @@ class Executor:
             entry = {"commit": current, "subject": subjects[0][:80], "source_url": self.url}
         older = []
         if previous:
-            older = [self.view.get("active_entry", {"commit": previous})]
+            older = [
+                {**self.view.get("active_entry", {"commit": previous}), **self._version(previous)}
+            ]
             older.extend(row for row in history if row["commit"] not in (current, previous))
         if self.view.get("action") == "upgrade":
             older = [{**row, "rollback_blocked": True} for row in older]
         data = {
-            "active_entry": {**entry, "activated_at": protocol.iso_now()},
+            "active_entry": {**entry, **self._version(current), "activated_at": protocol.iso_now()},
             "history": older[: channel.HISTORY_LIMIT],
             "current": current,
             "previous": previous,
@@ -643,6 +661,7 @@ class Executor:
             "source_url": url,
             "reason": self.view.get("reason"),
             "duration_ms": round((time.monotonic() - started) * 1000),
+            "timings_ms": {key: round(seconds * 1000) for key, seconds in self.timings.items()},
         }
         items = [entry, *channel.jobs(self.status)][: channel.JOB_LIMIT]
         protocol.atomic_write_json(self.status / channel.JOBS, {"items": items})
@@ -676,6 +695,8 @@ class Executor:
         if not os.path.lexists(self.request) and not self._queue_due_check():
             return False
         started = time.monotonic()
+        self.timings = {}
+        self.phase_start = started
         before = self.view.copy()
         body = protocol.read_json_file(self.request) or {}
         try:
@@ -691,6 +712,7 @@ class Executor:
                 self.emit("maintenance", reason="maintenance")
             else:
                 self.emit("interrupted" if reason == "recovery" else "failed", reason=reason)
+        self.phase_start = None
         if body.get("action") == self.view.get("action") and self.view.get("reason") not in (
             "busy",
             "request",

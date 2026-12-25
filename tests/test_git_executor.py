@@ -877,3 +877,60 @@ def test_corrupt_remote_web_cache_never_activates(inst):
     inst.step("check", "available")
     assert not inst.step("apply", "succeeded")["cache_hit"] and len(inst.built) == 3
     assert (inst.source.path(target) / "web/app.js").read_text() == "other"
+
+
+def test_phase_measurements_use_host_clock_and_record_only_known_fields(inst, monkeypatch):
+    from itertools import count
+    from types import SimpleNamespace
+
+    from deploy.update import git_executor
+
+    inst.commit("src/app.py", "timed")
+    inst.step("check", "available")
+    clock = count(10, 1)
+    monkeypatch.setattr(git_executor, "time", SimpleNamespace(monotonic=lambda: next(clock)))
+    updated = inst.step("apply", "succeeded")
+    job = updated["jobs"][0]
+    assert job["timings_ms"] == {"preparing": 2000, "switching": 1000, "verifying": 1000}
+    assert job["duration_ms"] >= sum(job["timings_ms"].values())
+    protocol.atomic_write_json(
+        inst.status / channel.JOBS,
+        {
+            "items": [
+                {
+                    **job,
+                    "timings_ms": {
+                        "switching": 1,
+                        "other": 2,
+                        "backing_up": -1,
+                        "checking": True,
+                        "starting": job["duration_ms"] + 1,
+                    },
+                }
+            ]
+        },
+    )
+    assert inst.view()["jobs"][0]["timings_ms"] == {"switching": 1}
+    assert inst.step("rollback", "rolled_back")["jobs"][0]["timings_ms"]["preparing"] == 1000
+
+
+def test_history_uses_snapshot_version_and_omits_unknown_versions(inst, monkeypatch):
+    old = inst.worker._version(inst.base)
+    assert old == {}
+    original = inst.runtime.path
+
+    def version_path(rev):
+        if rev != inst.base:
+            return original(rev)
+        snapshot = inst.repo / "local-old"
+        snapshot.mkdir(exist_ok=True)
+        (snapshot / "pyproject.toml").write_text('[project]\nversion="0.5.2"')
+        return snapshot
+
+    monkeypatch.setattr(inst.runtime, "path", version_path)
+    inst.commit("src/app.py", "history")
+    inst.step("check", "available")
+    view = inst.step("apply", "succeeded")
+    assert view["history"][0]["version"] == "0.5.2"
+    row = {**view["history"][0], "version": "0.5.3 custom"}
+    assert "version" not in channel.history({"history": [row]})[0]

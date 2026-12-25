@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import { shortSha } from '../../about/source';
-import type { GitDeployment, GitUpdateRequest, GitUpdateView } from '../../types';
+import type { GitDeployment, GitUpdateJob, GitUpdateRequest, GitUpdateView } from '../../types';
 import { CheckIcon, ChevronIcon } from '../Icons';
 import { Mark } from './GitMark';
 import { SourceNotice } from './GitUpdateSettings';
@@ -11,6 +11,23 @@ const date = new Intl.DateTimeFormat('zh-CN', {
 
 function displayTime(time: string | null) {
   return time && Number.isFinite(Date.parse(time)) ? date.format(new Date(time)) : '';
+}
+
+const phaseLabels = {
+  checking: '检查', preparing: '准备', building: '构建', stopping: '暂停收发',
+  backing_up: '备份', drilling: '恢复演练', migrating: '迁移', switching: '切换',
+  starting: '启动', verifying: '核验', reverting: '恢复原版',
+};
+
+function breakdown(job: GitUpdateJob) {
+  const parts: string[] = [];
+  for (const phase of Object.keys(phaseLabels) as (keyof typeof phaseLabels)[]) {
+    const ms = job.timings_ms?.[phase];
+    if (ms !== undefined && ms > 0) {
+      parts.push(phaseLabels[phase] + ' ' + (ms < 10 ? '<0.01' : Number((ms / 1000).toFixed(2))) + ' 秒');
+    }
+  }
+  return parts.length ? <p>{parts.join(' · ')}</p> : null;
 }
 
 export function deployments(view: GitUpdateView): GitDeployment[] {
@@ -50,12 +67,12 @@ export function GitUpdateHistory({ view, disabled, begin }: {
             <li key={row.commit} className="up-build">
               <div className="up-build-no">
                 <span className="up-node"><Mark name="commit" size={18} /></span>
-                <strong>v{view.version}</strong>
+                {row.version && <strong>v{row.version}</strong>}
                 <code title={row.commit}>{shortSha(row.commit)}</code>
                 {previous && <small>{again ? '回退前' : '上一版'}</small>}
               </div>
               <span className="up-build-summary">{row.rollback_blocked
-                ? '旧程序可能覆盖新的夜间选择，已保留快照' : row.subject || '本机保留的源码和网页'}</span>
+                ? '与当前数据库的兼容性未确认，已保留快照' : row.subject || '本机保留的源码和网页'}</span>
               <span className="up-date">{displayTime(row.activated_at)}</span>
               {row.rollback_blocked ? <span className="up-blocked">不可回退</span> :
               <button type="button" className="up-action" aria-label={verb + '至 ' + shortSha(row.commit)}
@@ -105,6 +122,7 @@ export function GitUpdateHistory({ view, disabled, begin }: {
                 <span className="up-time"><Mark name="time" size={14} />{Number((job.duration_ms / 1000).toFixed(2))} 秒</span>
                 <span className="up-date">{displayTime(job.at)}</span><ChevronIcon size={16} />
               </summary>
+              {breakdown(job)}
               {job.source_url && <SourceNotice url={job.source_url} local={job.action === 'rollback'} />}
               <p>{job.message || (['available', 'upgrade_ready', 'staged'].includes(job.state) ? '已准备文件，未切换运行版本。' :
                 failed ? '请核对当前运行版本。' : '服务和网页已通过核验。')}</p>

@@ -2914,6 +2914,7 @@ export type GitUpdateState =
   | 'succeeded' | 'rolled_back' | 'failed' | 'interrupted' | 'staged';
 
 export interface GitDeployment {
+  version?: string;
   rollback_blocked?: boolean;
   commit: string;
   activated_at: string | null;
@@ -2929,6 +2930,7 @@ export interface GitUpdateJob {
   message: string | null;
   at: string;
   duration_ms: number;
+  timings_ms?: Partial<Record<GitUpdateState, number>>;
   source_url: string | null;
 }
 
