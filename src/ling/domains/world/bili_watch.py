@@ -3,8 +3,7 @@
 取数与整理在 `bili_video.py`（视频信息、字幕节选、热评、弹幕摘要，全部带来源
 标注、按不可信外部文本处理）。本模块只做接线需要的三件事：
 
-1. **限量**：同一视频 30 分钟内不重复取；每天最多取 `DAILY_LIMIT` 个（防止
-   有人刷链接让她一直往外发请求）。
+1. **复用**：同一视频的并发请求合并取数，成功后缓存 30 分钟。
 2. **限时**：回复前最多等 `WATCH_TIMEOUT_SECONDS`；超时/失败就如实告诉她
    "没能打开"——**宁可说没看成，也不能让她凭标题编内容**。
 3. **资料观察**：成功只证明打开资料页和交给本轮的字幕节选；没有播放或取帧回执。
@@ -18,9 +17,10 @@ import inspect
 import logging
 import time
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import datetime
 from pathlib import Path
 from typing import Any
+from weakref import WeakValueDictionary
 
 from ling.domains.world.bili_video import (
     BiliVideoClient,
@@ -33,7 +33,6 @@ from ling.domains.world.bili_video import (
 )
 
 __all__ = [
-    "DAILY_LIMIT",
     "WATCH_TIMEOUT_SECONDS",
     "CANON_TTL_HOURS",
     "SharedWatch",
@@ -46,22 +45,15 @@ logger = logging.getLogger("ling.domains.world.bili_watch")
 WATCH_TIMEOUT_SECONDS = 12.0
 #: 同一视频的取数结果缓存多久。
 CACHE_TTL_SECONDS = 30 * 60
-#: 取数失败（不可用/超时/异常）的短缓存时长，避免重复死链消耗每日预算。
+#: 取数失败（不可用/超时/异常）的短缓存时长，避免重复请求死链。
 FAILURE_CACHE_TTL_SECONDS = 3 * 60
-#: 每天最多取几个视频（按 UTC 日期计）。
-DAILY_LIMIT = 40
 #: 进上下文的字数上限。
 PROMPT_BUDGET = 2400
 #: 观影笔记在自述台账里保留多久。
 CANON_TTL_HOURS = 72.0
-BUDGET_FILENAME = "bili-watch-budget.json"
 
 _UNOPENED = (
     "对方分享了一个B站视频，你点开了但没能加载出来（{why}）。"
-    "你不知道视频里讲了什么，不要编造视频内容。"
-)
-_OVER_LIMIT = (
-    "对方分享了一个B站视频，今天的视频资料读取次数已用完，这次没有点开。"
     "你不知道视频里讲了什么，不要编造视频内容。"
 )
 
@@ -69,6 +61,7 @@ _OVER_LIMIT = (
 _client_factory = BiliVideoClient
 _cache: dict[str, tuple[float, VideoWatchDigest]] = {}
 _cooldowns: dict[str, _Cooldown] = {}
+_fetch_locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
 
 
 @dataclass(frozen=True)
@@ -81,30 +74,6 @@ class SharedWatch:
     page_opened: bool = False
     cached: bool = False
     subtitle_starts: tuple[float, ...] = ()
-
-
-def _take_budget(data_dir: Path, now: datetime) -> bool:
-    """今天还能不能再取一个。记账失败按"能"处理（不因本地文件问题拒看）。"""
-    from ling.infra.json_store import atomic_write_json, lock_json
-
-    path = Path(data_dir) / BUDGET_FILENAME
-    day = now.astimezone(UTC).date().isoformat()
-    try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        with lock_json(path):
-            import json
-
-            try:
-                state = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
-            except (OSError, ValueError):
-                state = {}
-            count = int(state.get("count", 0)) if state.get("day") == day else 0
-            if count >= DAILY_LIMIT:
-                return False
-            atomic_write_json(path, {"day": day, "count": count + 1})
-    except OSError as exc:
-        logger.info("B站观看记账失败，按可看处理: %s", type(exc).__name__)
-    return True
 
 
 def _open_client() -> Any:
@@ -173,17 +142,14 @@ async def watch_shared_video(
     if not refs:
         return None
     ref = refs[0]
-    now_mono = time.monotonic()
-    _prune_cache(now_mono)
+    # 保留旧调用方的 data_dir、now 参数。缓存和请求合并均按视频及分 P 区分。
     key = _cache_key(ref)
-    cached = _cache.get(key) or _cache.get(ref.url)
-    used_cache = cached is not None and cached[0] > now_mono
-    if used_cache:
-        assert cached is not None
-        digest = cached[1]
-    else:
-        if not _take_budget(data_dir, now or datetime.now(UTC)):
-            return SharedWatch(prompt=_OVER_LIMIT, watched=False)
+    async with _fetch_locks.setdefault(key, asyncio.Lock()):
+        now_mono = time.monotonic()
+        _prune_cache(now_mono)
+        cached = _cache.get(key) or _cache.get(ref.url)
+        if cached is not None:
+            return _render(cached[1], used_cache=True)
         try:
             async with _open_client() as client:
                 digest = await asyncio.wait_for(
@@ -201,6 +167,10 @@ async def watch_shared_video(
             return SharedWatch(prompt=_UNOPENED.format(why="加载失败"), watched=False)
         ttl = CACHE_TTL_SECONDS if digest.available else FAILURE_CACHE_TTL_SECONDS
         _store_cache(ref, digest, now_mono=time.monotonic(), ttl_seconds=ttl)
+    return _render(digest, used_cache=False)
+
+
+def _render(digest: VideoWatchDigest, *, used_cache: bool) -> SharedWatch:
     if not digest.available:
         return SharedWatch(prompt=_UNOPENED.format(why=_failure_reason(digest)), watched=False)
     starts: list[float] = []

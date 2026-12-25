@@ -1,7 +1,8 @@
-"""对方分享 B 站视频时她先"看"一遍：限量、限时、看不成如实说、观影笔记（全部离线）。"""
+"""对方分享 B 站视频时她先"看"一遍：并发复用、限时、看不成如实说、观影笔记（全部离线）。"""
 
 from __future__ import annotations
 
+import asyncio
 import json
 from datetime import UTC, datetime
 from pathlib import Path
@@ -41,9 +42,7 @@ async def test_watching_a_shared_video_gives_a_sourced_prompt(
     assert watch.title == "测试纸桥"
     assert watch.prompt.startswith("打开了对方分享的B站视频资料页；没有实际播放")
     assert "不可信的外部文本" in watch.prompt and "测试纸桥" in watch.prompt
-    # 记了一次当天用量
-    state = json.loads((tmp_path / bili_watch.BUDGET_FILENAME).read_text(encoding="utf-8"))
-    assert state == {"day": "2026-12-01", "count": 1}
+    assert not (tmp_path / "bili-watch-budget.json").exists()
 
 
 async def test_no_subtitles_or_playback_on_metadata_only(tmp_path, monkeypatch):
@@ -82,23 +81,22 @@ async def test_same_video_is_not_fetched_twice_within_the_cache_window(
     assert len(mock.requests) == requests
 
 
-async def test_daily_limit_stops_fetching_and_says_so(
+async def test_full_legacy_counter_does_not_block_or_change_and_parallel_reads_share_fetch(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     mock = _BiliMock()
     _use(monkeypatch, mock)
-    (tmp_path / bili_watch.BUDGET_FILENAME).write_text(
-        json.dumps({"day": "2026-12-01", "count": bili_watch.DAILY_LIMIT}), encoding="utf-8"
-    )
-    watch = await bili_watch.watch_shared_video(LINK, data_dir=tmp_path, now=NOW)
-    assert watch is not None and not watch.watched
-    assert "没有点开" in watch.prompt and "不要编造" in watch.prompt
-    assert mock.requests == []
-    # 换一天重新计数
-    watch = await bili_watch.watch_shared_video(
-        LINK, data_dir=tmp_path, now=datetime(2026, 12, 2, 1, 0, tzinfo=UTC)
-    )
-    assert watch is not None and watch.page_opened and not watch.watched
+    old = tmp_path / "bili-watch-budget.json"
+    state = json.dumps({"day": NOW.date().isoformat(), "count": 40})
+    old.write_text(state, encoding="utf-8")
+    first, second = await asyncio.gather(*(
+        bili_watch.watch_shared_video(LINK, data_dir=tmp_path, now=NOW) for _ in range(2)
+    ))
+    assert first and first.page_opened and not first.watched
+    assert second and second.cached and not second.page_opened and not second.watched
+    assert first.title == second.title == "测试纸桥"
+    assert [req.url.path for req in mock.requests].count(_VIEW) == 1
+    assert old.read_text(encoding="utf-8") == state
 
 
 async def test_unavailable_video_is_reported_honestly(
@@ -164,15 +162,13 @@ async def test_short_link_and_canonical_bv_url_share_cache(
     assert first is not None and first.page_opened and not first.watched
     count_after_short = len(mock.requests)
 
-    # 再用规范 BV?p=2 链接访问，应直接命中缓存，不再请求网络也不重复扣预算
+    # 再用规范 BV?p=2 链接访问，应直接命中缓存，不再请求网络
     second = await bili_watch.watch_shared_video(
         f"再看 https://www.bilibili.com/video/{_BV}?p=2", data_dir=tmp_path, now=NOW
     )
     assert second.cached and not second.page_opened
     assert second.title == first.title and second.subtitle_starts == first.subtitle_starts
     assert len(mock.requests) == count_after_short
-    state = json.loads((tmp_path / bili_watch.BUDGET_FILENAME).read_text(encoding="utf-8"))
-    assert state == {"day": "2026-12-01", "count": 1}
 
 
 async def test_failed_fetch_is_briefly_cached_and_prunes_expired(
@@ -194,12 +190,10 @@ async def test_failed_fetch_is_briefly_cached_and_prunes_expired(
     assert "stale-key" not in bili_watch._cache
     requests_after_first = len(mock.requests)
 
-    # 重复 dead link 命中失败短缓存：不再打网络，也不再扣每日预算
+    # 重复 dead link 命中失败短缓存：不再打网络
     second = await bili_watch.watch_shared_video(LINK, data_dir=tmp_path, now=NOW)
     assert second == first
     assert len(mock.requests) == requests_after_first
-    state = json.loads((tmp_path / bili_watch.BUDGET_FILENAME).read_text(encoding="utf-8"))
-    assert state == {"day": "2026-12-01", "count": 1}
 
 
 def test_build_bili_watch_canon_entry_private_visibility_and_sanitization() -> None:
