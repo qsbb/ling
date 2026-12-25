@@ -22,10 +22,15 @@ REQUEST = "git-request.json"
 REQUEST_FIELDS = {"action", "current", "target", "generation"}
 PREPARATION_FIELDS = {"action", "current", "generation", "enabled"}
 SOURCE_FIELDS = {"action", "current", "generation", "url", "trusted"}
-ACTIVE = frozenset({"checking", "preparing", "building", "switching", "verifying", "reverting"})
+MAINTENANCE = frozenset({"stopping", "backing_up", "drilling", "migrating", "starting"})
+ACTIVE = MAINTENANCE | {"checking", "preparing", "building", "switching", "verifying", "reverting"}
+DAILY = "0172_daily_planning"
 STATES = ACTIVE | {
     "idle",
     "available",
+    # Old clients must never offer a code-only install for a schema change.
+    "upgrade_ready",
+    "maintenance",
     "staged",
     "current",
     "blocked",
@@ -41,6 +46,22 @@ REASONS = {
     "tag_changed": "发布标签已变化，请重新查询其他发布",
     "changed": "分支已变化，请重新检查更新",
     "incompatible": "依赖、部署或迁移有变化，需要完整部署",
+    "dependencies": "运行依赖或版本信息有变化，请先准备匹配的运行镜像",
+    "web_dependencies": "网页构建依赖有变化，请先更新宿主构建镜像",
+    "contract": "接口契约有变化，尚未确认现有客户端兼容",
+    "deployment": "部署配置有变化，请先核对宿主部署",
+    "host_tool": "目标包含宿主工具变更，请先接入匹配的更新服务",
+    "schema": "数据库迁移不在当前更新器已验证的范围内，服务未切换",
+    "bridge": "这次要升级日程数据，请管理员先接入支持备份和迁移的启动器",
+    "bridge_target": "分支或来源已变化，请管理员重新核对过渡版本的升级目标",
+    "database": "数据库版本或表结构与升级条件不符，请核对部署",
+    "backup_dir": "未配置可用的私有备份目录，请管理员检查目录和剩余空间",
+    "backup": "备份或恢复验证未完成，数据库未升级，已核验原服务",
+    "stopped": "未能安全暂停收发，已核验原服务",
+    "migration_failed": "数据库未升级，已核验原服务",
+    "schema_recovered": "已恢复旧程序并保留日程新字段，可重新检查并继续升级",
+    "maintenance": "暂时无法核实升级结果。已保留现场，请管理员核对后继续",
+    "unsafe_rollback": "旧程序可能覆盖新的日程安排，不能直接回退",
     "build": "前端构建或产物校验失败，保留了当前版本",
     "prepare": "准备源码失败，保留了当前版本",
     "runtime": "未能核对 API、后台服务和网页，请检查部署",
@@ -103,6 +124,7 @@ def history(state: dict[str, Any]) -> list[dict[str, Any]]:
                 "subject": _text(row.get("subject"), 80),
                 "activated_at": _when(row.get("activated_at")),
                 "source_url": git_repository.normalize(row.get("source_url")),
+                **({"rollback_blocked": True} if row.get("rollback_blocked") is True else {}),
             }
         )
     return result
@@ -136,9 +158,18 @@ def jobs(status: Path) -> list[dict[str, Any]]:
             continue
         duration = job.get("duration_ms")
         if (
-            job.get("action") not in ("check", "apply", "rollback", "stage", "restore")
+            job.get("action") not in ("check", "apply", "upgrade", "rollback", "stage", "restore")
             or job.get("state")
-            not in ("failed", "interrupted", "succeeded", "rolled_back", "available", "staged")
+            not in (
+                "failed",
+                "interrupted",
+                "succeeded",
+                "rolled_back",
+                "available",
+                "upgrade_ready",
+                "maintenance",
+                "staged",
+            )
             or not _sha(job.get("current"))
             or not _when(job.get("at"))
             or type(duration) is not int
@@ -188,7 +219,7 @@ def status_view(
     )
     queued = os.path.lexists(requests / REQUEST)
     busy = active in ACTIVE or queued
-    ready = online and match and not busy and active != "interrupted"
+    ready = online and match and not busy and active not in ("interrupted", "maintenance")
     reason = state.get("reason")
     subjects = state.get("subjects")
     summary = [_text(s, 100) for s in subjects[:8]] if isinstance(subjects, list) else []
@@ -224,23 +255,51 @@ def status_view(
         "count": state.get("count") if type(state.get("count")) is int else 0,
         "web_changed": state.get("web_changed") is True,
         "auto_prepare": state.get("auto_prepare") is True,
-        "prepared": active == "available" and state.get("prepared") is True,
+        "prepared": active in ("available", "upgrade_ready") and state.get("prepared") is True,
+        "migration": DAILY if state.get("migration") == DAILY else None,
+        "schema": DAILY if state.get("schema") == DAILY else None,
+        "bridge": bool(state.get("bridge")),
         "action": state.get("action")
         if state.get("action")
-        in ("apply", "rollback", "check", "source", "preparation", "catalog", "stage", "restore")
+        in (
+            "apply",
+            "upgrade",
+            "rollback",
+            "check",
+            "source",
+            "preparation",
+            "catalog",
+            "stage",
+            "restore",
+        )
         else None,
         "source_url": git_repository.normalize(state.get("source_url")),
         "source_supported": valid and supports_settings(state),
         "source_changed": state.get("action") == "source" and active == "idle",
         "can_configure": ready and supports_settings(state),
-        "can_check": online and match and not busy,
-        "can_apply": bool(ready and active == "available" and target and target != running),
-        "can_rollback": bool(ready and previous and previous != running),
+        "can_check": online and match and not busy and active != "maintenance",
+        "can_apply": bool(
+            ready
+            and active == "available"
+            and state.get("migration") is None
+            and target
+            and target != running
+        ),
+        "can_upgrade": bool(
+            ready
+            and active == "upgrade_ready"
+            and state.get("migration") == DAILY
+            and target
+            and target != running
+        ),
+        "can_rollback": ready and any(not row.get("rollback_blocked") for row in local),
     }
 
 
 def matches(body: dict[str, Any], state: dict[str, Any]) -> bool:
     """检查、安装、回退都绑定界面取到的那一代状态。"""
+    if state.get("state") in ACTIVE | {"maintenance"}:
+        return False
     settings = valid_settings(body)
     if not settings and set(body) != REQUEST_FIELDS:
         return False
@@ -287,9 +346,20 @@ def matches(body: dict[str, Any], state: dict[str, Any]) -> bool:
             state.get("state") == "staged" and body["target"] == state.get("target")
         )
     if body["action"] == "apply":
-        return state.get("state") == "available" and body["target"] == state.get("target")
+        return (
+            state.get("state") == "available"
+            and state.get("migration") is None
+            and body["target"] == state.get("target")
+        )
+    if body["action"] == "upgrade":
+        return (
+            state.get("state") == "upgrade_ready"
+            and state.get("migration") == DAILY
+            and body["target"] == state.get("target")
+        )
     return body["action"] == "rollback" and any(
-        row["commit"] == body["target"] for row in history(state)
+        row["commit"] == body["target"] and not row.get("rollback_blocked")
+        for row in history(state)
     )
 
 

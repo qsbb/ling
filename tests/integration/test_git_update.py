@@ -320,3 +320,65 @@ async def test_only_catalogued_release_can_be_prepared_and_confirmed(
     assert (await client.post(POST, json=body, headers=HEADERS)).status_code == 202
     saved = json.loads((tmp_path / "requests" / channel.REQUEST).read_text())
     assert saved["action"] == action and saved["target"] == body["target"]
+
+
+async def test_migration_requires_distinct_owner_confirmation(git_env: TestEnv, tmp_path: Path):
+    client = git_env.client
+    status = tmp_path / "status" / channel.STATE
+    state = protocol.read_json_file(status)
+    assert state
+    body = dict(action="upgrade", current=CURRENT, target=TARGET, generation=state["generation"])
+    assert (await client.post(POST, json=body, headers=HEADERS)).status_code == 409
+    for name, migration in [
+        ("available", channel.DAILY),
+        ("upgrade_ready", "unknown"),
+        ("upgrade_ready", None),
+        ("maintenance", channel.DAILY),
+    ]:
+        protocol.atomic_write_json(status, {**state, "state": name, "migration": migration})
+        view = (await client.get(GET)).json()
+        assert not view["can_apply"] and not view["can_upgrade"]
+        assert (await client.post(POST, json=body, headers=HEADERS)).status_code == 409
+    protocol.atomic_write_json(
+        status,
+        {
+            **state,
+            "state": "upgrade_ready",
+            "migration": channel.DAILY,
+            "bridge": {"target": TARGET, "private": "not-shared"},
+        },
+    )
+    view = (await client.get(GET)).json()
+    assert view["can_upgrade"] and not view["can_apply"] and view["bridge"] is True
+    for change in (
+        {"action": "apply"},
+        {"target": PREVIOUS},
+        {"generation": protocol.new_request_id()},
+    ):
+        assert (
+            await client.post(POST, json={**body, **change}, headers=HEADERS)
+        ).status_code == 409
+    assert not (tmp_path / "requests" / channel.REQUEST).exists()
+    assert (await client.post(POST, json=body, headers=HEADERS)).status_code == 202
+    assert (await client.post(POST, json=body, headers=HEADERS)).status_code == 409
+
+
+async def test_mixed_history_blocks_only_unproven_database_pair(git_env: TestEnv, tmp_path: Path):
+    status = tmp_path / "status" / channel.STATE
+    state = protocol.read_json_file(status)
+    assert state
+    state.update(
+        state="current",
+        target=CURRENT,
+        schema=channel.DAILY,
+        history=[{"commit": PREVIOUS, "rollback_blocked": True}, {"commit": TARGET}],
+    )
+    protocol.atomic_write_json(status, state)
+    client = git_env.client
+    view = (await client.get(GET)).json()
+    assert view["can_rollback"] and view["history"][0]["rollback_blocked"]
+    body = dict(action="rollback", current=CURRENT, target=PREVIOUS, generation=view["generation"])
+    assert (await client.post(POST, json=body, headers=HEADERS)).status_code == 409
+    assert (
+        await client.post(POST, json={**body, "target": TARGET}, headers=HEADERS)
+    ).status_code == 202
