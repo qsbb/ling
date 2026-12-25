@@ -135,6 +135,9 @@ async def available_client_actions(*, connector, window, receiver, subject_id, d
 
 
 async def other_input_busy(db, actor_id) -> bool:
+    device = await db.get(DesktopDeviceRow, actor_id)
+    if device and device.computer_input:
+        return True
     return bool(
         await db.scalar(
             select(DesktopTaskRow.id)

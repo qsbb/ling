@@ -243,6 +243,9 @@ async def poll(
         return {"task": None}
     if task.capability_id not in offered:
         return {"task": None}
+    from ling.domains.desktop.execution import mark_legacy
+
+    mark_legacy(device, request.headers.get("x-ling-input") == "desktop.v1", job["until"])
     # The answer is delivered once; later authorization/receipt checks need no copy.
     redacted = task.model_copy(
         update={"args": {k: v for k, v in task.args.items() if k != "verification_answer"}}

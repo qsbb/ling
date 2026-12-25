@@ -1,0 +1,315 @@
+"""Owner control plane and outbound paired computer.v1 link."""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import hmac
+from ipaddress import ip_address
+
+from fastapi import APIRouter, Request, Response, WebSocket, WebSocketDisconnect
+from sqlalchemy import select
+
+from ling.api.deps import DbSession, SettingsDep
+from ling.api.errors import not_found
+from ling.api.guards import OwnerAuth, OwnerWrite, OwnerWriteAction
+from ling.contracts import computer_use as c
+from ling.contracts.model_output import parse_model_json
+from ling.domains.desktop import computer_use as cu
+from ling.domains.desktop import execution as ex
+from ling.domains.desktop.service import HEARTBEAT_TTL, lock_device
+from ling.infra.db import session_scope
+from ling.infra.models import utcnow
+from ling.infra.security import hash_token
+from ling.kernel import computer_link, computer_use, solitude
+from ling.ports.computer_use import ComputerRequest
+
+router = APIRouter(prefix="/desktop", tags=["desktop"])
+
+
+async def paired(db, settings):
+    device = await lock_device(db, settings.actor_id)
+    if not device or not device.token_hash:
+        cu.reject("not_paired", "请先配对电脑")
+    return device
+
+
+@router.get("/computer")
+async def status(
+    request: Request, response: Response, db: DbSession, auth: OwnerAuth, settings: SettingsDep
+) -> c.Status:
+    response.headers["Cache-Control"] = "no-store"
+    device = await lock_device(db, settings.actor_id)
+    now = utcnow()
+    cfg = await solitude.config(db, settings)
+    owned = (
+        {g.id: g for g in await cu.grants(db, device) if g.owner == auth.user.id} if device else {}
+    )
+    runs = await db.scalars(
+        select(cu.Run)
+        .join(cu.Grant)
+        .where(
+            cu.Run.actor_id == settings.actor_id,
+            cu.Grant.owner == auth.user.id,
+        )
+        .order_by((cu.Run.state == "ended"), cu.Run.created_at.desc())
+        .limit(20)
+    )
+    link = (device.computer_link or {}) if device else {}
+    online = bool(device and cu.online(device, now))
+    views = []
+    for run in runs:
+        grant = owned.get(run.grant_id)
+        visible = True
+        if run.decision and grant:
+            visible = not await computer_use.problem(
+                db, settings, device, run, grant, cfg, allow_paused=True
+            )
+        views.append(cu.view(request.app.state.secret_box, run, grant, visible=visible))
+    return c.Status(
+        connected=online,
+        ready=online and link.get("ready", False),
+        taken=online and link.get("taken", False),
+        paused=not device or device.paused,
+        scope=link.get("scope") if online else None,
+        action_model=cu.destination(cfg, cu.ACTION),
+        vision_model=cu.destination(cfg, cu.VISION),
+        grants=[cu.grant_view(device, g, now, cfg) for g in owned.values()] if device else [],
+        runs=views,
+    )
+
+
+@router.put("/computer/grants/{key}")
+async def grant(
+    key: c.Ref, body: c.GrantRequest, db: DbSession, auth: OwnerWrite, settings: SettingsDep
+) -> c.GrantView:
+    device = await paired(db, settings)
+    cfg = await solitude.config(db, settings)
+    item = await cu.put_grant(db, device, auth.user.id, key, body, cfg)
+    return cu.grant_view(device, item, utcnow(), cfg)
+
+
+@router.delete("/computer/grants/{key}", status_code=204)
+async def revoke(
+    key: c.Ref, db: DbSession, auth: OwnerWriteAction, settings: SettingsDep
+) -> Response:
+    device = await lock_device(db, settings.actor_id)
+    if device:
+        await cu.revoke(db, device, auth.user.id, key)
+    return Response(status_code=204)
+
+
+@router.post("/computer/runs", status_code=202)
+async def start(
+    body: c.NewRun,
+    request: Request,
+    response: Response,
+    db: DbSession,
+    auth: OwnerWrite,
+    settings: SettingsDep,
+) -> c.RunView:
+    response.headers["Cache-Control"] = "no-store"
+    device = await paired(db, settings)
+    cfg = await solitude.config(db, settings)
+    box = request.app.state.secret_box
+    binding = {"owner": auth.user.id}
+    run = await cu.start(
+        db,
+        device,
+        box,
+        cfg,
+        ComputerRequest(
+            source="manual",
+            request_id=str(body.request_id),
+            grant_id=body.grant_id,
+            grant_revision=body.grant_revision,
+            goal=body.goal,
+            check=body.check,
+            binding=binding,
+            value=body.value,
+        ),
+        computer_use.gate(settings, binding),
+    )
+    return cu.view(box, run, await db.get(cu.Grant, run.grant_id))
+
+
+async def owned_run(db, actor, owner, key):
+    device = await lock_device(db, actor)
+    run = await db.get(cu.Run, key)
+    item = await db.get(cu.Grant, run.grant_id) if run else None
+    if not device or not run or run.actor_id != actor or not item or item.owner != owner:
+        raise not_found("没有这项电脑任务")
+    return device, run, item
+
+
+@router.get("/computer/runs/{key}")
+async def detail(
+    key: c.Ref,
+    request: Request,
+    response: Response,
+    db: DbSession,
+    auth: OwnerAuth,
+    settings: SettingsDep,
+) -> c.RunView:
+    response.headers["Cache-Control"] = "no-store"
+    device, run, item = await owned_run(db, settings.actor_id, auth.user.id, key)
+    visible = not run.decision or not await computer_use.problem(
+        db, settings, device, run, item, await solitude.config(db, settings), allow_paused=True
+    )
+    return cu.view(request.app.state.secret_box, run, item, visible=visible)
+
+
+@router.post("/computer/runs/{key}/commands")
+async def command(
+    key: c.Ref,
+    body: c.Command,
+    request: Request,
+    response: Response,
+    db: DbSession,
+    auth: OwnerWrite,
+    settings: SettingsDep,
+) -> c.RunView:
+    response.headers["Cache-Control"] = "no-store"
+    device, run, item = await owned_run(db, settings.actor_id, auth.user.id, key)
+    problem = ""
+    if body.kind in {"resume", "approve"}:
+        problem = await computer_use.problem(
+            db, settings, device, run, item, await solitude.config(db, settings)
+        )
+    await cu.command(db, device, run, body, problem=problem)
+    return cu.view(request.app.state.secret_box, run, item, visible=not problem)
+
+
+def credential(ws: WebSocket) -> str:
+    ex.require(not ws.query_params and len(ws.headers.getlist("authorization")) == 1)
+    if ws.url.scheme != "wss":
+        ex.require(ws.client and ip_address(ws.client.host).is_loopback)
+    method, _, token = ws.headers["authorization"].partition(" ")
+    ex.require(method.lower() == "bearer" and len(token) == 43 and token.isascii())
+    return hash_token(token)
+
+
+async def read_json(ws: WebSocket) -> dict:
+    text = await ws.receive_text()
+    ex.require(len(text.encode()) <= c.MAX_TEXT_FRAME)
+    raw = parse_model_json(text)
+    if not isinstance(raw, dict):
+        raise ex.Stale
+    return raw
+
+
+async def receive(ws: WebSocket, link: computer_link.Link):
+    async with asyncio.timeout(HEARTBEAT_TTL.total_seconds()):
+        raw = await read_json(ws)
+        kind = raw.get("type")
+        if kind == "observation":
+            obs = c.Observation.model_validate(raw)
+            pixels = None
+            if obs.frame:
+                ex.require(
+                    link.watch
+                    and link.watch.pixels
+                    and link.watch.watch_id == obs.watch_id
+                    and obs.frame.byte_length <= link.max_bytes
+                )
+                data = await ws.receive_bytes()
+                pixels = await asyncio.to_thread(computer_link.image, obs.frame, data)
+            return obs, pixels
+        specs: dict[str, type[c.Connected]] = {
+            "pulse": c.Pulse,
+            "ready": c.Ready,
+            "receipt": c.Receipt,
+            "status": c.Report,
+        }
+        spec = specs.get(kind) if isinstance(kind, str) else None
+        if spec is None:
+            raise ex.Stale
+        return spec.model_validate(raw), None
+
+
+async def serve(ws: WebSocket, link: computer_link.Link) -> None:
+    # The receive loop stays live during inference, including takeover and stop.
+    reader = asyncio.create_task(receive(ws, link))
+    choice: asyncio.Task | None = None
+    observation = None
+    try:
+        while True:
+            tasks = [reader] if choice is None else [reader, choice]
+            done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+            outgoing = None
+            if reader in done:
+                msg, pixels = reader.result()
+                if isinstance(msg, c.Pulse):
+                    outgoing = await link.pulse(msg)
+                elif isinstance(msg, c.Observation):
+                    if link.watch and msg.watch_id == link.watch.watch_id and choice is None:
+                        observation = msg
+                        choice = asyncio.create_task(link.on_observation(msg, pixels))
+                elif isinstance(msg, c.Ready):
+                    outgoing = await link.ready(msg)
+                elif isinstance(msg, c.Receipt):
+                    outgoing = await link.receipt(msg)
+                elif isinstance(msg, c.Report):
+                    await link.report(msg)
+                reader = asyncio.create_task(receive(ws, link))
+            if choice and not link.watch:
+                choice.cancel()
+                await asyncio.gather(choice, return_exceptions=True)
+                choice = observation = None
+            if choice and choice in done and observation is not None:
+                outgoing = await link.chosen(observation, choice.result())
+                choice = observation = None
+            if outgoing:
+                await ws.send_json(outgoing.model_dump(mode="json", exclude_none=True))
+    finally:
+        active = [reader, choice] if choice else [reader]
+        for task in active:
+            task.cancel()
+        await asyncio.gather(*active, return_exceptions=True)
+
+
+@router.websocket("/companion/computer")
+async def computer_socket(ws: WebSocket) -> None:
+    settings = ws.app.state.settings
+    link = None
+    try:
+        supplied = credential(ws)
+        async with session_scope() as db:
+            device = await db.get(cu.Device, settings.actor_id)
+            ex.require(
+                device and device.token_hash and hmac.compare_digest(device.token_hash, supplied)
+            )
+        await ws.accept()
+        async with asyncio.timeout(HEARTBEAT_TTL.total_seconds()):
+            hello = c.Hello.model_validate(await read_json(ws))
+        async with session_scope() as db:
+            device = await lock_device(db, settings.actor_id)
+            ex.require(
+                device and device.token_hash and hmac.compare_digest(device.token_hash, supplied)
+            )
+            welcome = await ex.open_link(db, device, hello)
+        link = computer_link.Link(
+            settings,
+            ws.app.state.router,
+            ws.app.state.secret_box,
+            settings.actor_id,
+            welcome.epoch,
+            hello.max_image_bytes,
+        )
+        await ws.send_json(welcome.model_dump())
+        await serve(ws, link)
+    except (
+        WebSocketDisconnect,
+        ValueError,
+        TimeoutError,
+        OSError,
+        TypeError,
+        KeyError,
+        RecursionError,
+    ):
+        # Never include an untrusted frame, validation error, or URL in logs.
+        with contextlib.suppress(WebSocketDisconnect, RuntimeError, OSError):
+            await ws.close(1008)
+    finally:
+        if link:
+            await link.close()

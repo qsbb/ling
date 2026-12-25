@@ -1,0 +1,265 @@
+"""Single connection driver. Durable writes finish before the caller sends any frame."""
+
+from __future__ import annotations
+
+import io
+import json
+from dataclasses import dataclass
+
+from PIL import Image
+from sqlalchemy import case, select
+
+from ling.contracts import computer_use as c
+from ling.domains.desktop import computer_use as cu
+from ling.domains.desktop import execution as ex
+from ling.domains.desktop.service import lock_device
+from ling.infra.db import session_scope
+from ling.infra.models import utcnow
+from ling.infra.security import new_id
+from ling.kernel import computer_use as controller
+
+
+def image(frame: c.Frame, wire: bytes) -> bytes:
+    """Frame IDs fence late images. Re-encode just pixels, dropping ancillary data."""
+    ref, sep, data = wire.partition(b"\n")
+    ex.require(sep and ref == frame.frame_id.encode() and len(data) == frame.byte_length)
+    try:
+        with Image.open(io.BytesIO(data), formats=("PNG",)) as source:
+            ex.require(
+                source.size == (frame.width, frame.height)
+                and not getattr(source, "is_animated", False)
+            )
+            out = io.BytesIO()
+            clean = source.convert("RGB")
+            clean.info.clear()
+            clean.save(out, format="PNG")
+            ex.require(out.tell() <= c.MAX_BYTES)
+            return out.getvalue()
+    except (Image.DecompressionBombError, OSError, SyntaxError) as exc:
+        raise ex.Stale from exc
+
+
+@dataclass
+class Link:
+    settings: object
+    router: object
+    box: cu.SecretBox
+    actor: str
+    epoch: int
+    max_bytes: int
+    watch: c.Watch | None = None
+    stage: str = ""
+    last_seq: int = 0
+    crop: c.Crop | None = None
+    wait_scene: str = ""
+    wait_run: tuple[str, int] | None = None
+
+    async def device(self, db):
+        device = await lock_device(db, self.actor)
+        ex.require(device and device.computer_epoch == self.epoch and cu.online(device, utcnow()))
+        return device
+
+    async def active(self, db, device, watch: c.Watch):
+        run = await db.get(cu.Run, watch.run_id)
+        if (
+            not run
+            or run.actor_id != self.actor
+            or run.state != "running"
+            or run.epoch != self.epoch
+            or run.revision != watch.run_revision
+        ):
+            return None
+        checked = await controller.valid(db, self.settings, device, run)
+        if checked:
+            return run, *checked
+        return None
+
+    def release(self) -> c.Unwatch | None:
+        watch, self.watch = self.watch, None
+        self.stage = ""
+        if watch:
+            return c.Unwatch(
+                type="unwatch",
+                epoch=self.epoch,
+                run_id=watch.run_id,
+                run_revision=watch.run_revision,
+            )
+        return None
+
+    async def pulse(self, msg: c.Pulse):
+        ex.require(msg.epoch == self.epoch)
+        async with session_scope() as db:
+            device = await self.device(db)
+            query = await ex.pulse(db, device, msg)
+            if query:
+                return query
+            if self.watch:
+                if not await self.active(db, device, self.watch):
+                    return self.release()
+                return None
+            if not msg.ready or msg.taken or not msg.idle or device.paused or device.computer_input:
+                return None
+            run = await db.scalar(
+                select(cu.Run)
+                .where(
+                    cu.Run.actor_id == device.actor_id,
+                    (cu.Run.state == "queued")
+                    | ((cu.Run.state == "waiting") & (cu.Run.reason == "input_busy"))
+                    | ((cu.Run.state == "running") & (cu.Run.epoch == self.epoch)),
+                )
+                .order_by(case((cu.Run.state == "running", 0), else_=1), cu.Run.created_at)
+                .limit(1)
+            )
+            if run is None:
+                return None
+            if run.state == "waiting" and await ex.input_busy(db, device, utcnow()):
+                return None
+            checked = await controller.valid(db, self.settings, device, run)
+            if not checked:
+                return None
+            grant, _ = checked
+            now = utcnow()
+            if ex.remaining(run, now) < 1:
+                await cu.interrupt(db, device, run, "expired")
+                return None
+            if run.state != "running":
+                cu.transition(run, "running")
+                run.epoch = self.epoch
+            if self.wait_run != (run.id, run.revision):
+                self.wait_scene, self.crop = "", None
+                self.wait_run = (run.id, run.revision)
+            pixels = bool(grant.policy["vision_model"])
+            watch = c.Watch.model_validate(
+                dict(
+                    type="watch",
+                    epoch=self.epoch,
+                    request_ref=msg.request_ref,
+                    watch_id=new_id("watch"),
+                    scope_ref=grant.scope_ref,
+                    run_id=run.id,
+                    run_revision=run.revision,
+                    grant_revision=grant.revision,
+                    mode=grant.policy["mode"],
+                    pixels=pixels,
+                    crop=self.crop if pixels else None,
+                    remaining_ms=ex.remaining(run, now),
+                    check=run.check,
+                    value=cu.unseal(self.box, run).get("value") if run.check == "value" else None,
+                )
+            )
+            self.watch, self.stage = watch, "watch"
+            return watch
+
+    async def on_observation(self, obs: c.Observation, pixels: bytes | None):
+        watch = self.watch
+        if not watch or self.stage != "watch" or obs.watch_id != watch.watch_id:
+            return None
+        ex.require(obs.capture_seq > self.last_seq and bool(obs.frame) == bool(pixels))
+        self.last_seq, self.stage = obs.capture_seq, "thinking"
+        async with session_scope() as db:
+            device = await self.device(db)
+            context = await self.active(db, device, watch)
+            if not context:
+                return None
+            run, grant, cfg = context
+            ex.validate_observation(watch, obs, grant)
+            if not await ex.observe(db, device, run, grant, self.box, obs):
+                return None
+            if run.decision and run.decision.get("approved"):
+                pending = json.loads(self.box.decrypt(run.decision["pending"]))
+                return controller.Proposal.model_validate(pending["action"]).root
+            if self.wait_scene == obs.scene_ref:
+                return c.Read(kind="wait")
+            goal = cu.unseal(self.box, run)["goal"]
+
+        async def before_io() -> None:
+            async with session_scope() as db:
+                device = await self.device(db)
+                current = await self.active(db, device, watch)
+                ex.require(current and current[2].revision == cfg.revision and self.watch == watch)
+
+        return await controller.decide(self.router, cfg, grant, run, goal, obs, pixels, before_io)
+
+    async def chosen(self, obs: c.Observation, choice: c.Choice | None):
+        if not self.watch or obs.watch_id != self.watch.watch_id or self.stage != "thinking":
+            return None
+        async with session_scope() as db:
+            device = await self.device(db)
+            context = await self.active(db, device, self.watch)
+            if not context:
+                return self.release()
+            run, grant, _ = context
+            if choice is None:
+                cu.transition(run, "paused", "model_failed")
+                return self.release()
+            if isinstance(choice, c.Read):
+                if choice.kind == "wait":
+                    self.wait_scene = obs.scene_ref
+                elif choice.kind == "observe":
+                    crop = choice.crop
+                    if crop and (
+                        not obs.frame
+                        or crop.x + crop.width > obs.frame.width
+                        or crop.y + crop.height > obs.frame.height
+                    ):
+                        cu.transition(run, "paused", "invalid_target")
+                    else:
+                        self.crop = crop
+                        self.wait_scene = obs.scene_ref if not crop and not self.watch.crop else ""
+                else:
+                    ex.finish_choice(db, self.box, run, grant, choice)
+                return self.release()
+            self.wait_scene, self.crop = "", None
+            try:
+                message = await ex.prepare(db, device, run, grant, obs, choice, self.box)
+            except ex.Stale:
+                run.decision = None
+                cu.transition(run, "paused", "invalid_target")
+                return self.release()
+            if message is None:
+                return self.release()
+            self.stage = "prepared"
+            return message
+
+    async def ready(self, msg: c.Ready):
+        if not self.watch or self.stage != "prepared" or msg.run_id != self.watch.run_id:
+            return None
+        async with session_scope() as db:
+            device = await self.device(db)
+            context = await self.active(db, device, self.watch)
+            if not context:
+                return self.release()
+            permit = await ex.issue(db, device, context[0], msg)
+            if not permit:
+                return self.release()
+            self.stage = "issued"
+            return permit
+
+    async def receipt(self, msg: c.Receipt):
+        ex.require(msg.epoch == self.epoch)
+        async with session_scope() as db:
+            device = await self.device(db)
+            step = await db.get(cu.Step, msg.op_id)
+            if not step or not ex.identity(step, msg):
+                raise ex.Stale
+            if step.phase == "settled":
+                return None
+            run = await db.get(cu.Run, step.run_id)
+            if not run or run.actor_id != self.actor:
+                raise ex.Stale
+            if run.state == "running":
+                await controller.valid(db, self.settings, device, run)
+            ex.record(db, device, run, step, msg)
+            return self.release()
+
+    async def report(self, msg: c.Report):
+        ex.require(msg.epoch == self.epoch)
+        async with session_scope() as db:
+            device = await self.device(db)
+            await ex.report(db, device, msg)
+
+    async def close(self):
+        async with session_scope() as db:
+            device = await lock_device(db, self.actor)
+            if device and device.computer_epoch == self.epoch:
+                await ex.disconnected(db, device)

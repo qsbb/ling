@@ -717,7 +717,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(chat.router, prefix="/v1")
     from connectors.desktop.qq_bridge import router as qq_device_router
 
+    from ling.api.routes import computer_use
+
     app.include_router(desktop.router, prefix="/v1")
+    app.include_router(computer_use.router, prefix="/v1")
     app.include_router(qq_device_router, prefix="/v1")
     from ling.api.routes import live, private_practice, transcriptions
     app.include_router(private_practice.router, prefix="/v1")

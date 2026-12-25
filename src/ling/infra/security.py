@@ -128,6 +128,11 @@ class SecretBox:
         self._key = _load_root_key(settings)
         self._aead = AESGCM(self._key)
 
+    def computer_label(self, material: bytes) -> str:
+        """Non-reversible request identity for goals and action arguments."""
+        key = hmac.digest(self._key, b"ling:computer:request:v1", "sha256")
+        return hmac.digest(key, material, "sha256").hex()
+
     def onebot_source_label(self, material: bytes) -> str:
         """Opaque local label, with a purpose-specific key separate from encryption."""
         key = hmac.digest(self._key, b"ling:onebot:recovery-source:v1", "sha256")

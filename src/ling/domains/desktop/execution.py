@@ -1,0 +1,449 @@
+"""Validate an observation, issue at most one live input and reconcile its evidence."""
+
+from __future__ import annotations
+
+import json
+from datetime import datetime
+
+from sqlalchemy import select
+
+from ling.contracts import computer_use as c
+from ling.domains.desktop import computer_use as cu
+from ling.domains.desktop.service import HEARTBEAT_TTL
+from ling.infra.models import DesktopTaskRow, utcnow
+from ling.infra.security import new_id
+
+PIXEL = {"click", "drag", "scroll"}
+
+
+class Stale(ValueError):
+    """A message no longer names the active operation."""
+
+
+def require(condition: object) -> None:
+    if not condition:
+        raise Stale
+
+
+def remaining(run: cu.Run, now: datetime) -> int:
+    # No permit may outlive the current connection heartbeat or source.
+    duration = min(HEARTBEAT_TTL, run.expires_at - now) if run.expires_at else HEARTBEAT_TTL
+    return int(duration.total_seconds() * 1000)
+
+
+def scope_actions(grant: cu.Grant) -> set[str]:
+    policy = grant.policy
+    if policy["mode"] == "read":
+        return set()
+    actions = set(policy["scope"]["actions"])
+    if not policy["vision_model"]:
+        actions -= PIXEL
+    return actions
+
+
+def target_of(obs: c.Observation, action: c.Action) -> c.Target | None:
+    if isinstance(action, c.Click | c.Drag | c.Scroll):
+        return None
+    return next((t for t in obs.targets if t.target_ref == action.target_ref), None)
+
+
+def validate_observation(watch: c.Watch, obs: c.Observation, grant: cu.Grant) -> None:
+    require(
+        (obs.epoch, obs.run_id, obs.run_revision, obs.watch_id, obs.scope_ref)
+        == (watch.epoch, watch.run_id, watch.run_revision, watch.watch_id, watch.scope_ref)
+    )
+    require(not obs.frame or watch.pixels)
+    require(not obs.issue or not (obs.targets or obs.frame or obs.check_result))
+    require(
+        not obs.check_result
+        or (watch.check == "value" and obs.check_result == "value_matches")
+        or (watch.check == "copy" and obs.check_result in {"copy_created", "copy_exists"})
+    )
+    allowed = scope_actions(grant)
+    require(all(set(t.actions) <= allowed for t in obs.targets))
+    if watch.mode == "field":
+        require(len(obs.targets) <= 1 and not obs.frame)
+
+
+def validate_action(obs: c.Observation, action: c.Action, allowed: set[str], check: str) -> None:
+    require(action.kind in allowed and not obs.issue)
+    if isinstance(action, c.Click | c.Scroll | c.Drag):
+        points = action.points if isinstance(action, c.Drag) else [action.point]
+        require(obs.frame and all(p.x < obs.frame.width and p.y < obs.frame.height for p in points))
+    else:
+        target = target_of(obs, action)
+        require(target and action.kind in target.actions)
+        if isinstance(action, c.Edit):
+            require((check == "value") == (action.material == "selected"))
+            require(check != "value" or action.kind == "set_value")
+
+
+def confirmation(obs: c.Observation, action: c.Action) -> dict:
+    target = target_of(obs, action)
+    # Stable identifiers belong to the selected local object. Never re-use an
+    # observation ID or silently substitute another identically named field.
+    return {
+        "scene": obs.scene_ref,
+        "state": target.state_ref if target else None,
+        "action": action.model_dump(exclude_none=True),
+    }
+
+
+async def input_busy(db, device, now) -> bool:
+    link = device.computer_link or {}
+    job = (device.qq_grant or {}).get("job") or {}
+    if (
+        device.computer_input
+        or link.get("legacy_until", 0) > now.timestamp()
+        or (job.get("state") in {"picked", "crossed"} and job["until"] > now.timestamp())
+    ):
+        return True
+    return bool(
+        await db.scalar(
+            select(DesktopTaskRow.id)
+            .where(
+                DesktopTaskRow.actor_id == device.actor_id,
+                DesktopTaskRow.state == "running",
+            )
+            .limit(1)
+        )
+    )
+
+
+async def prepare(
+    db, device, run, grant, obs: c.Observation, action: c.Action, box
+) -> c.Prepare | None:
+    require(run.state == "running" and run.epoch == device.computer_epoch == obs.epoch)
+    require(run.revision == obs.run_revision and run.id == obs.run_id)
+    validate_action(obs, action, scope_actions(grant), run.check)
+    target = target_of(obs, action)
+    target_key = cu.digest(
+        [device.pairing_rev, grant.scope_ref, target.target_ref if target else "canvas"]
+    )
+    # A new request ID cannot bypass an unresolved effect on the same target.
+    conflict = await db.scalar(
+        select(cu.Step.id)
+        .join(cu.Run)
+        .where(
+            cu.Run.actor_id == device.actor_id,
+            cu.Run.id != run.id,
+            cu.Step.target_key == target_key,
+            cu.Step.effect.in_(("unknown", "partial")),
+        )
+        .limit(1)
+    )
+    if conflict and run.evidence.get("acknowledged") != conflict:
+        cu.decision(
+            box,
+            run,
+            "uncertain",
+            target=grant.policy["scope"]["label"],
+            action=action.kind,
+            pending={"conflict": conflict},
+        )
+        return None
+    binding = confirmation(obs, action)
+    pending = run.decision
+    if pending:
+        approved = json.loads(box.decrypt(pending["pending"]))
+        run.decision = None
+        if not pending.get("approved") or binding != approved:
+            cu.transition(run, "paused", "target_changed")
+            return None
+    elif grant.policy["confirm_input"]:
+        # Work and life contents do not go into a generic desktop history.
+        label = grant.policy["scope"]["label"]
+        if target and run.source == "manual":
+            label += " · " + (target.name or target.role)
+        text = action.text if isinstance(action, c.Edit) and run.source == "manual" else None
+        if isinstance(action, c.Edit) and action.material and run.source == "manual":
+            text = cu.unseal(box, run)["value"]
+        cu.decision(box, run, "input", target=label, action=action.kind, text=text, pending=binding)
+        return None
+    if run.evidence.get("uncertain"):
+        cu.decision(
+            box, run, "uncertain", target=grant.policy["scope"]["label"], action=action.kind
+        )
+        return None
+    now = utcnow()
+    if await input_busy(db, device, now):
+        cu.transition(run, "waiting", "input_busy")
+        return None
+    run.seq += 1
+    run.updated_at = now
+    step = cu.Step(
+        id=new_id("op"),
+        run_id=run.id,
+        seq=run.seq,
+        revision=run.revision,
+        epoch=run.epoch,
+        obs_id=obs.obs_id,
+        action=action.kind,
+        target_key=target_key,
+        phase="prepared",
+        created_at=now,
+        updated_at=now,
+    )
+    db.add(step)
+    return c.Prepare(
+        type="prepare",
+        epoch=step.epoch,
+        run_id=run.id,
+        run_revision=step.revision,
+        op_id=step.id,
+        seq=step.seq,
+        watch_id=obs.watch_id,
+        obs_id=obs.obs_id,
+        action=action,
+    )
+
+
+def identity(step: cu.Step, msg: c.Operation) -> bool:
+    return (msg.op_id, msg.run_id, msg.run_revision, msg.seq, msg.epoch) == (
+        step.id,
+        step.run_id,
+        step.revision,
+        step.seq,
+        step.epoch,
+    )
+
+
+async def issue(db, device, run, ready: c.Ready) -> c.Permit | None:
+    step = await db.get(cu.Step, ready.op_id)
+    require(step and identity(step, ready) and step.phase == "prepared")
+    require(
+        run.id == ready.run_id and run.state == "running" and run.revision == ready.run_revision
+    )
+    require(run.epoch == device.computer_epoch == ready.epoch and run.seq == step.seq)
+    now = utcnow()
+    problem = ready.problem
+    busy = await input_busy(db, device, now)
+    if problem or busy:
+        cu.settle_step(step, "not_called", "not_called", now)
+        if problem == "stale":
+            cu.transition(run, "queued", "target_changed")
+        elif busy or problem == "busy":
+            cu.transition(run, "waiting", "input_busy")
+        else:
+            cu.transition(run, "paused", problem)
+        return None
+    now = utcnow()
+    ms = remaining(run, now)
+    require(ms > 0)
+    step.phase, step.updated_at = "issued", now
+    device.computer_input = {
+        "run_id": run.id,
+        "op_id": step.id,
+        "epoch": step.epoch,
+        "pair": device.pairing_rev,
+        "until": now.timestamp() + ms / 1000,
+    }
+    run.updated_at = now
+    return c.Permit(
+        type="permit",
+        run_id=run.id,
+        run_revision=run.revision,
+        epoch=run.epoch,
+        seq=step.seq,
+        op_id=step.id,
+        ready_id=ready.ready_id,
+        remaining_ms=ms,
+    )
+
+
+def record(db, device, run, step, msg: c.Receipt | None) -> None:
+    """Incorporate facts about exactly one issued operation, even after pause/stop."""
+    require(step and step.phase == "issued" and step.run_id == run.id)
+    require((device.computer_input or {}).get("op_id") == step.id)
+    if msg:
+        require(identity(step, msg))
+        require(msg.proof != "copy_created" or run.check == "copy")
+        require(msg.proof != "value_matches" or step.action == "set_value")
+    now = utcnow()
+    dispatch = msg.dispatch if msg else "unknown"
+    effect = msg.effect if msg else "unknown"
+    cu.settle_step(step, dispatch, effect, now)
+    device.computer_input = None
+    run.updated_at = now
+    proof = msg.proof if msg else ""
+    run.evidence = {
+        **run.evidence,
+        "op_id": step.id,
+        "uncertain": effect in {"unknown", "partial"},
+        "proof": proof or effect,
+        "action": step.action,
+    }
+    if run.state == "stopping":
+        cu.end(db, run, run.reason)
+    elif run.state == "running" and run.revision == step.revision and run.epoch == step.epoch:
+        if effect == "verified" and (run.check, proof) in {
+            ("copy", "copy_created"),
+            ("value", "value_matches"),
+        }:
+            cu.end(db, run, "verified", "achieved")
+        elif dispatch == "not_called":
+            cu.transition(run, "paused", "not_called")
+        else:
+            cu.emit(db, run)
+    # Paused and obsolete sources receive no new commands or automatic completion.
+
+
+async def observe(db, device, run, grant, box, obs: c.Observation) -> bool:
+    """Returns True only if a model choice is still necessary."""
+    if obs.issue:
+        cu.transition(run, "paused", obs.issue)
+        return False
+    newly_observed = not run.evidence.get("seen")
+    run.evidence = {"proof": "observed", **run.evidence, "seen": True}
+    if obs.check_result in {"value_matches", "copy_created"}:
+        if run.evidence.get("uncertain"):
+            previous = await db.get(cu.Step, run.evidence.get("op_id"))
+            if previous and previous.run_id == run.id:
+                previous.effect = "verified"
+        run.evidence = {**run.evidence, "proof": obs.check_result, "uncertain": False}
+        cu.end(db, run, "verified", "already_satisfied")
+        return False
+    if obs.check_result == "copy_exists":
+        cu.transition(run, "paused", "copy_exists")
+        return False
+    if run.evidence.get("uncertain"):
+        cu.decision(
+            box,
+            run,
+            "uncertain",
+            target=grant.policy["scope"]["label"],
+            action=run.evidence.get("action", ""),
+        )
+        return False
+    if newly_observed:
+        cu.emit(db, run)
+    return True
+
+
+def finish_choice(db, box, run, grant, choice: c.Read) -> None:
+    if choice.kind == "yield":
+        cu.end(db, run, "yielded")
+    elif choice.kind == "ask":
+        cu.transition(run, "paused", "needs_help")
+    elif choice.kind == "finish":
+        if run.check == "explore" and run.evidence.get("seen"):
+            cu.end(db, run, "finished", "explored")
+        elif run.check == "review":
+            cu.decision(box, run, "review", target=grant.policy["scope"]["label"])
+        else:
+            cu.transition(run, "paused", "missing_evidence")
+
+
+async def disconnected(db, device, reason: str = "connection_lost") -> None:
+    if not device.computer_link:
+        return
+    device.computer_link = {**device.computer_link, "connected": False, "ready": False}
+    for run in await db.scalars(
+        select(cu.Run).where(
+            cu.Run.actor_id == device.actor_id,
+            cu.Run.state.in_(("running", "waiting", "queued")),
+        )
+    ):
+        if cu.owns_input(device, run):
+            run.evidence = {**run.evidence, "uncertain": True}
+        await cu.interrupt(db, device, run, reason, pause=True)
+
+
+async def open_link(db, device, hello: c.Hello) -> c.Welcome:
+    old = device.computer_link or {}
+    if old.get("connected"):
+        await disconnected(db, device)
+    device.computer_epoch += 1
+    device.computer_link = {
+        "scope": hello.scope.model_dump(mode="json"),
+        "max_bytes": hello.max_image_bytes,
+        "ready": False,
+        "taken": False,
+        "connected": True,
+        "seen": utcnow().timestamp(),
+        "legacy_until": old.get("legacy_until", 0),
+    }
+    return c.Welcome(
+        type="welcome",
+        version="computer.v1",
+        epoch=device.computer_epoch,
+        pairing_rev=device.pairing_rev,
+    )
+
+
+def mark_legacy(device, supports_arbiter: bool, until: float) -> None:
+    """An older writer may still be inside an uninterruptible native call."""
+    if not supports_arbiter:
+        link = device.computer_link or {}
+        device.computer_link = {**link, "legacy_until": max(until, link.get("legacy_until", 0))}
+
+
+async def pulse(db, device, msg: c.Pulse) -> c.Query | None:
+    now = utcnow()
+    link = device.computer_link or {}
+    device.computer_link = {**link, "ready": msg.ready, "taken": msg.taken, "seen": now.timestamp()}
+    if msg.ready:
+        device.ready, device.last_seen_at = True, now
+    if msg.taken or not msg.ready:
+        for active in await db.scalars(
+            select(cu.Run).where(
+                cu.Run.actor_id == device.actor_id,
+                cu.Run.state.in_(("running", "queued", "waiting")),
+            )
+        ):
+            await cu.interrupt(
+                db, device, active, "taken" if msg.taken else "unavailable", pause=True
+            )
+    lock = device.computer_input
+    if not lock or not msg.idle or msg.epoch == lock["epoch"]:
+        return None
+    # A new process must see the local input mutex released. Wait out any
+    # outstanding permit as well, even when a reconnect was immediate.
+    if now.timestamp() < lock["until"]:
+        return None
+    step = await db.get(cu.Step, lock["op_id"])
+    require(step and step.phase == "issued" and step.run_id == lock["run_id"])
+    if lock["pair"] != device.pairing_rev:
+        run = await db.get(cu.Run, step.run_id)
+        record(db, device, run, step, None)
+        return None
+    return c.Query(
+        type="status",
+        epoch=msg.epoch,
+        original_epoch=step.epoch,
+        run_id=step.run_id,
+        run_revision=step.revision,
+        seq=step.seq,
+        op_id=step.id,
+    )
+
+
+async def report(db, device, msg: c.Report) -> None:
+    lock = device.computer_input
+    require(
+        lock
+        and lock["op_id"] == msg.op_id
+        and lock["pair"] == device.pairing_rev
+        and lock["epoch"] == msg.original_epoch != msg.epoch
+        and utcnow().timestamp() >= lock["until"]
+    )
+    step = await db.get(cu.Step, msg.op_id)
+    require(step and identity(step, msg.model_copy(update={"epoch": msg.original_epoch})))
+    run = await db.get(cu.Run, msg.run_id)
+    record(db, device, run, step, msg.receipt)
+
+
+async def reconcile(db, device, now) -> None:
+    if not device:
+        return
+    if (device.computer_link or {}).get("connected") and not cu.online(device, now):
+        await disconnected(db, device)
+    for run in await db.scalars(
+        select(cu.Run).where(
+            cu.Run.actor_id == device.actor_id,
+            cu.Run.state.not_in(("ended", "stopping")),
+            cu.Run.expires_at <= now,
+        )
+    ):
+        await cu.interrupt(db, device, run, "expired")
+        run.sealed = ""

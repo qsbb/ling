@@ -36,6 +36,7 @@ from ling.contracts.desktop import (
 from ling.contracts.v1 import ErrorCode
 from ling.domains.activity.service import ActivityService
 from ling.domains.activity_promises import on_completion
+from ling.domains.desktop import computer_use, execution
 from ling.domains.desktop import service as tasks
 from ling.domains.desktop.service import QUEUE_TTL
 from ling.domains.memory.self_timeline import SelfTimelineService
@@ -101,13 +102,16 @@ async def _record_activity_step(session: DbSession, task: DesktopTaskRow, now) -
 
 
 async def _status(
-    session: DbSession, actor_id: str, device: DesktopDeviceRow | None, now: datetime,
+    session: DbSession, actor_id: str, device: DesktopDeviceRow | None, now: datetime, *, device_only: bool = False,
 ) -> DesktopStatus:
     paired = None
     if device is not None and device.name and device.token_hash:
         paired = DesktopDevice(name=device.name, state="offline", last_seen_at=device.last_seen_at)
         if device.last_seen_at and now - device.last_seen_at < tasks.HEARTBEAT_TTL:
             paired.state = "ready" if device.ready else "unavailable"
+    if device_only:
+        await session.commit()
+        return DesktopStatus(device=paired, paused=device.paused if device and paired else True, tasks=[])
     rows = await session.scalars(select(DesktopTaskRow).where(
         DesktopTaskRow.actor_id == actor_id,
     ).order_by(DesktopTaskRow.created_at.desc(), DesktopTaskRow.id).limit(20))
@@ -142,12 +146,12 @@ async def _companion(request: Request, session: DbSession, actor_id: str) -> Des
 
 
 @router.get("")
-async def desktop_status(_auth: OwnerAuth, session: DbSession, settings: SettingsDep) -> DesktopStatus:
+async def desktop_status(_auth: OwnerAuth, session: DbSession, settings: SettingsDep, device_only: bool = False) -> DesktopStatus:
     device = await tasks.lock_device(session, settings.actor_id)
     now = utcnow()
     if device is not None:
         await tasks.active_task(session, device, now, on_terminal=_record_activity_step)
-    return await _status(session, settings.actor_id, device, now)
+    return await _status(session, settings.actor_id, device, now, device_only=device_only)
 
 
 @router.put("/pair")
@@ -165,6 +169,7 @@ async def pair_desktop(
     if task is not None:
         tasks.finish(task, "interrupted", "pairing_changed", now)
         await _record_activity_step(session, task, now)
+    await computer_use.invalidate(session, device, "pairing_changed")
     token = new_token()
     device.qq_grant = None
     device.name, device.token_hash = body.name, hash_token(token)
@@ -186,6 +191,7 @@ async def unpair_desktop(
         if task is not None:
             tasks.finish(task, "interrupted", "pairing_changed", now)
             await _record_activity_step(session, task, now)
+        await computer_use.invalidate(session, device, "pairing_changed")
         device.qq_grant = None
         device.name, device.token_hash = None, None
         device.paused, device.ready, device.last_seen_at = True, False, None
@@ -196,7 +202,7 @@ async def unpair_desktop(
 
 @router.put("/control")
 async def desktop_control(
-    body: DesktopControl, _auth: OwnerWrite, session: DbSession, settings: SettingsDep,
+    body: DesktopControl, _auth: OwnerWrite, session: DbSession, settings: SettingsDep, device_only: bool = False,
 ) -> DesktopStatus:
     device = _require_pairing(await tasks.lock_device(session, settings.actor_id))
     now = utcnow()
@@ -204,11 +210,13 @@ async def desktop_control(
     if not body.paused and not tasks.ready(device, now):
         raise _conflict("请先连接伴生端并解锁 Windows 桌面", "desktop_not_ready")
     device.paused = body.paused
+    if body.paused:
+        await computer_use.invalidate(session, device, "owner_paused")
     if body.paused and task is not None:
         state: TaskState = "interrupted" if task.state == "running" else "cancelled"
         tasks.finish(task, state, "owner_paused", now)
         await _record_activity_step(session, task, now)
-    return await _status(session, settings.actor_id, device, now)
+    return await _status(session, settings.actor_id, device, now, device_only=device_only)
 
 
 @router.get("/autonomy")
@@ -318,7 +326,8 @@ async def poll_desktop(
         await _record_activity_step(session, task, now)
         device.paused = True
     elif (task is not None and task.state == "queued" and not device.paused
-          and not qq_input_busy(device) and await may_claim_desktop(session, task, now)):
+          and not device.computer_input and not qq_input_busy(device)
+          and await may_claim_desktop(session, task, now)):
         token = new_token()
         task.state = "running"
         task.started_at = now
@@ -326,6 +335,8 @@ async def poll_desktop(
         if task.authorized_until is not None:
             task.expires_at = min(task.expires_at, task.authorized_until)
         task.lease_hash = hash_token(token)
+        execution.mark_legacy(device, request.headers.get("x-ling-input") == "desktop.v1",
+                              task.expires_at.timestamp())
         assignment = DesktopAssignment(
             id=UUID(task.id), text=task.text, lease_token=token,
             lease_seconds=max(1, int((task.expires_at - now).total_seconds())),
@@ -344,7 +355,7 @@ async def report_desktop(
     now = utcnow()
     task = await tasks.active_task(session, device, now, on_terminal=_record_activity_step)
     if (
-        device.paused or task is None or task.id != str(task_id)
+        device.paused or device.computer_input or task is None or task.id != str(task_id)
         or task.state != "running" or task.lease_hash is None
         or not hmac.compare_digest(task.lease_hash, hash_token(body.lease_token))
         or (body.step != "aborted" and body.step != NEXT_STEP.get(task.step))

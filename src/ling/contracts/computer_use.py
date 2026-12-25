@@ -1,0 +1,413 @@
+"""computer.v1. IDs are opaque. Only the companion knows window handles and screen offsets."""
+
+from __future__ import annotations
+
+from typing import Annotated, Literal, Self
+
+from pydantic import (
+    UUID4,
+    AwareDatetime,
+    BaseModel,
+    ConfigDict,
+    Field,
+    StrictBool,
+    StrictInt,
+    StringConstraints,
+    model_validator,
+)
+
+# Bound both the wire allocation and decoded image (one 4K display). Larger
+# desktops are sampled locally and retain the inverse coordinate transform.
+MAX_BYTES = 8 * 1024 * 1024
+MAX_PIXELS = 4096 * 2304
+MAX_TEXT_FRAME = 512 * 1024
+Ref = Annotated[str, StringConstraints(pattern=r"^[a-zA-Z0-9_-]{1,64}$")]
+Label = Annotated[
+    str,
+    StringConstraints(strip_whitespace=True, min_length=1, max_length=80, pattern=r"^[^\p{Cc}]+$"),
+]
+Count = Annotated[StrictInt, Field(ge=1)]
+Index = Annotated[StrictInt, Field(ge=0)]
+Text = Annotated[str, StringConstraints(min_length=1, max_length=12000, pattern=r"^[^\x00]+$")]
+Goal = Annotated[
+    str,
+    StringConstraints(strip_whitespace=True, min_length=1, max_length=1024, pattern=r"^[^\x00]+$"),
+]
+Source = Literal["manual", "life", "work"]
+Mode = Literal["read", "field", "operate"]
+Effect = Literal["not_called", "observed", "unchanged", "verified", "partial", "unknown"]
+Check = Literal["explore", "value", "copy", "review"]
+InputKind = Literal[
+    "invoke", "set_value", "click", "drag", "scroll", "key", "type_text", "switch", "launch"
+]
+
+
+class Strict(BaseModel):
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+
+
+class Scope(Strict):
+    scope_ref: Ref
+    label: Label
+    kind: Literal["window", "field", "desktop"]
+    actions: list[InputKind]
+    pixels: StrictBool = False
+    verify_copy: StrictBool = False
+
+    @model_validator(mode="after")
+    def supported(self) -> Self:
+        actions = set(self.actions)
+        if self.kind == "field" and (actions - {"set_value"} or self.pixels or self.verify_copy):
+            raise ValueError("固定编辑区只支持本地控件读写")
+        if self.kind != "desktop" and actions.intersection({"launch", "switch"}):
+            raise ValueError("跨应用操作需要专用桌面")
+        if not self.pixels and actions.intersection({"click", "drag", "scroll"}):
+            raise ValueError("像素操作需要画面")
+        return self
+
+
+class Destination(Strict):
+    key: Ref
+    label: str
+
+
+class GrantRequest(Strict):
+    expected_revision: Index
+    scope_ref: Ref
+    purposes: Annotated[list[Source], Field(min_length=1, max_length=3)]
+    mode: Mode
+    action_model: Ref
+    vision_model: Ref | None = None
+    confirm_input: StrictBool = False
+    expires_at: AwareDatetime | None = None
+
+    @model_validator(mode="after")
+    def distinct_purposes(self) -> Self:
+        if len(set(self.purposes)) != len(self.purposes):
+            raise ValueError("用途不应重复")
+        return self
+
+
+class NewRun(Strict):
+    request_id: UUID4
+    grant_id: Ref
+    grant_revision: Count
+    goal: Goal
+    check: Check
+    value: Text | None = None
+
+    @model_validator(mode="after")
+    def has_value(self) -> Self:
+        if (self.check == "value") != (self.value is not None):
+            raise ValueError("只有核对编辑区时需提供目标正文")
+        return self
+
+
+class Command(Strict):
+    command_id: UUID4
+    kind: Literal["pause", "resume", "stop", "approve", "reject"]
+    expected_revision: Count
+    decision_id: Ref | None = None
+
+    @model_validator(mode="after")
+    def confirmation(self) -> Self:
+        if (self.kind in {"approve", "reject"}) != (self.decision_id is not None):
+            raise ValueError("确认操作必须对应当前决定")
+        return self
+
+
+class GrantView(Strict):
+    id: str
+    revision: int
+    scope: Scope
+    purposes: list[Source]
+    mode: Mode
+    confirm_input: bool
+    pixels: bool
+    expires_at: AwareDatetime | None
+    available: bool
+    reason: str
+
+
+class DecisionView(Strict):
+    id: str
+    kind: Literal["input", "review", "uncertain"]
+    action: str
+    target: str
+    text: str | None = None
+
+
+class RunView(Strict):
+    id: str
+    grant_id: str
+    source: Source
+    goal: str
+    scope: str
+    check: Check
+    state: Literal["queued", "running", "waiting", "paused", "stopping", "ended"]
+    reason: str
+    outcome: str
+    revision: int
+    seq: int
+    summary: str
+    decision: DecisionView | None
+    created_at: AwareDatetime
+    updated_at: AwareDatetime
+
+
+class Status(Strict):
+    connected: bool
+    ready: bool
+    paused: bool
+    taken: bool
+    scope: Scope | None
+    action_model: Destination | None
+    vision_model: Destination | None
+    grants: list[GrantView]
+    runs: list[RunView]
+
+
+class Point(Strict):
+    x: Index
+    y: Index
+
+
+class Crop(Point):
+    width: Count
+    height: Count
+
+
+class Read(Strict):
+    kind: Literal["observe", "wait", "finish", "yield", "ask"]
+    crop: Crop | None = None
+
+    @model_validator(mode="after")
+    def region(self) -> Self:
+        if self.crop and self.kind != "observe":
+            raise ValueError("只有观察可选择局部")
+        return self
+
+
+class Invoke(Strict):
+    kind: Literal["invoke", "launch", "switch"]
+    target_ref: Ref
+
+
+class Edit(Strict):
+    kind: Literal["set_value", "type_text"]
+    target_ref: Ref
+    text: Text | None = None
+    material: Literal["selected"] | None = None
+
+    @model_validator(mode="after")
+    def one_content(self) -> Self:
+        if (self.text is None) == (self.material is None):
+            raise ValueError("指定正文或使用已选稿件")
+        return self
+
+
+class Key(Strict):
+    kind: Literal["key"]
+    target_ref: Ref
+    key: Literal[
+        "Enter",
+        "Escape",
+        "Tab",
+        "Space",
+        "Backspace",
+        "Delete",
+        "Home",
+        "End",
+        "Left",
+        "Right",
+        "Up",
+        "Down",
+        "PageUp",
+        "PageDown",
+        "Ctrl+A",
+        "Ctrl+Z",
+        "Ctrl+Y",
+        "Ctrl+S",
+        "Ctrl+Shift+S",
+        "Shift+Tab",
+    ]
+
+
+class Click(Strict):
+    kind: Literal["click"]
+    point: Point
+    button: Literal["left", "right"] = "left"
+
+
+class Drag(Strict):
+    kind: Literal["drag"]
+    points: Annotated[list[Point], Field(min_length=2, max_length=256)]
+
+
+class Scroll(Strict):
+    kind: Literal["scroll"]
+    point: Point
+    # Signed Windows wheel detents, not raw WHEEL_DELTA units.
+    ticks: Annotated[StrictInt, Field(ge=-120, le=120)]
+
+    @model_validator(mode="after")
+    def moving(self) -> Self:
+        if not self.ticks:
+            raise ValueError("滚动量不能为零")
+        return self
+
+
+Action = Annotated[Invoke | Edit | Key | Click | Drag | Scroll, Field(discriminator="kind")]
+Choice = Annotated[Read | Invoke | Edit | Key | Click | Drag | Scroll, Field(discriminator="kind")]
+
+
+class Target(Strict):
+    target_ref: Ref
+    state_ref: Ref
+    role: Annotated[str, Field(max_length=48)]
+    name: Annotated[str, Field(max_length=160)]
+    value: Annotated[str, Field(max_length=1024)] = ""
+    actions: list[InputKind]
+    focused: StrictBool = False
+
+
+class Hello(Strict):
+    type: Literal["hello"]
+    version: Literal["computer.v1"]
+    scope: Scope
+    arbitration: Literal["desktop.v1"]
+    max_image_bytes: Annotated[Count, Field(le=MAX_BYTES)] = MAX_BYTES
+
+
+class Connected(Strict):
+    epoch: Count
+
+
+class Welcome(Connected):
+    type: Literal["welcome"]
+    version: Literal["computer.v1"]
+    pairing_rev: Index
+
+
+class Pulse(Connected):
+    type: Literal["pulse"]
+    request_ref: Ref
+    ready: StrictBool
+    taken: StrictBool
+    idle: StrictBool
+
+
+class Bound(Connected):
+    run_id: Ref
+    run_revision: Count
+
+
+class Watch(Bound):
+    type: Literal["watch"]
+    request_ref: Ref
+    watch_id: Ref
+    grant_revision: Count
+    scope_ref: Ref
+    mode: Mode
+    pixels: StrictBool
+    crop: Crop | None = None
+    remaining_ms: Count
+    check: Check
+    # Only the confirmed version. Never sent on read-only requests.
+    value: Text | None = None
+
+
+class Unwatch(Bound):
+    type: Literal["unwatch"]
+
+
+class Frame(Strict):
+    frame_id: Ref
+    width: Count
+    height: Count
+    byte_length: Annotated[Count, Field(le=MAX_BYTES)]
+    format: Literal["png"]
+
+    @model_validator(mode="after")
+    def allocation(self) -> Self:
+        if self.width * self.height > MAX_PIXELS:
+            raise ValueError("画面超出约定尺寸")
+        return self
+
+
+class Observation(Bound):
+    type: Literal["observation"]
+    watch_id: Ref
+    obs_id: Ref
+    scope_ref: Ref
+    capture_seq: Count
+    scene_ref: Ref
+    targets: Annotated[list[Target], Field(max_length=256)]
+    frame: Frame | None = None
+    truncated: StrictBool = False
+    issue: Literal["", "unavailable", "private", "capture_failed", "target_changed", "timeout"] = ""
+    # Local comparisons only. No original file, path or private sibling fields.
+    check_result: Literal["", "value_matches", "copy_created", "copy_exists"] = ""
+
+    @model_validator(mode="after")
+    def unique_targets(self) -> Self:
+        if len({t.target_ref for t in self.targets}) != len(self.targets):
+            raise ValueError("控件引用不能重复")
+        return self
+
+
+class Operation(Bound):
+    op_id: Ref
+    seq: Count
+
+
+class Prepare(Operation):
+    type: Literal["prepare"]
+    watch_id: Ref
+    obs_id: Ref
+    action: Action
+
+
+class Ready(Operation):
+    type: Literal["ready"]
+    ready_id: Ref
+    problem: Literal["", "taken", "busy", "stale", "unsupported", "unavailable"] = ""
+
+
+class Permit(Operation):
+    type: Literal["permit"]
+    ready_id: Ref
+    remaining_ms: Count
+
+
+class Receipt(Operation):
+    type: Literal["receipt"]
+    dispatch: Literal["not_called", "returned", "partial", "unknown"]
+    effect: Effect
+    proof: Literal["", "value_matches", "copy_created", "control_changed", "scene_changed"] = ""
+
+    @model_validator(mode="after")
+    def consistent(self) -> Self:
+        if self.dispatch != "returned" and (self.effect != self.dispatch or self.proof):
+            raise ValueError("执行状态与结果不一致")
+        if self.dispatch == "returned" and self.effect == "not_called":
+            raise ValueError("已调用不能报告未调用")
+        if (self.effect in {"verified", "observed"}) != bool(self.proof):
+            raise ValueError("已观察的变化要有对应依据")
+        if self.effect == "verified" and self.proof not in {"value_matches", "copy_created"}:
+            raise ValueError("界面变化不能证明写入")
+        return self
+
+
+class Query(Operation):
+    type: Literal["status"]
+    original_epoch: Count
+
+
+class Report(Query):
+    type: Literal["status"] = "status"
+    receipt: Receipt | None
+
+
+class Released(Bound):
+    type: Literal["released"]
