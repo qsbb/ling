@@ -36,6 +36,11 @@ class Transition:
             {
                 "commit": commit,
                 "schema": revision,
+                **(
+                    {"shape": self.runtime.shapes[revision]}
+                    if revision in self.runtime.shapes
+                    else {}
+                ),
                 "cluster": self.job["cluster"],
                 "task": self.job["task"],
                 "mode": mode,
@@ -67,13 +72,22 @@ class Transition:
             protocol.atomic_write_json(self.path, self.job, mode=0o600)
         finally:
             try:
-                self._grant(self.job["target"], schema.AFTER, "closed")
+                self._grant(self.job["target"], self.job.get("destination", schema.AFTER), "closed")
             finally:
                 self.runtime.stop_writers()
+
+    def _load_shape(self) -> str:
+        head = self.job.get("destination", schema.AFTER)
+        if head != schema.AFTER:
+            if not schema.valid_head(head) or not self.job.get("shape"):
+                raise Refused("maintenance")
+            self.runtime.shapes[head] = self.job["shape"]
+        return head
 
     def resume(self, target: str) -> None:
         h = self.host
         job = self.job = protocol.read_json_file(self.path) or {}
+        destination = self._load_shape()
         if (
             job.get("phase") != "held"
             or job.get("action") != "upgrade"
@@ -82,10 +96,13 @@ class Transition:
             or not protocol.is_request_id(job.get("task"))
             or h._scope() != job["scope"]
             or h.view["current"] != job["old"]
-            or h.guard.get("bridge") != job["old"]
-            or h.guard.get("successor") != target
+            or (
+                destination == schema.AFTER
+                and (h.guard.get("bridge") != job["old"] or h.guard.get("successor") != target)
+            )
+            or (destination != schema.AFTER and h.guard.get("schema") != job["previous"])
             or h.guard.get("cluster") != job["cluster"]
-            or backup.database(self.runtime, job["cluster"])[1] != schema.AFTER
+            or backup.database(self.runtime, job["cluster"])[1] != destination
         ):
             raise Refused("maintenance")
         h.view.update(target=target, action="upgrade", subjects=[job["subject"]])
@@ -94,8 +111,8 @@ class Transition:
         # cannot undo writes from the first attempt.
         job["may_have_opened"] = True
         try:
-            self._activate(target, schema.AFTER)
-            self._commit(schema.AFTER)
+            self._activate(target, destination)
+            self._commit(destination)
         except Exception as exc:
             self._hold()
             raise Refused("maintenance") from exc
@@ -115,6 +132,8 @@ class Transition:
     def _commit(self, revision: str) -> None:
         h, job = self.host, self.job
         guard = {"cluster": job["cluster"], "schema": revision}
+        if revision in self.runtime.shapes:
+            guard["shape"] = self.runtime.shapes[revision]
         if job["action"] == "bridge":
             guard.update(bridge=job["target"], successor=job["successor"], scope=job["scope"])
         h.guard = guard
@@ -129,7 +148,10 @@ class Transition:
         if previous != h.guard.get("schema", schema.BEFORE):
             raise Refused("database")
         point = None
-        if action == "upgrade" and previous == schema.BEFORE:
+        chain = self.runtime.chain if action == "upgrade" else []
+        if chain and previous != chain[0]["previous"]:
+            raise Refused("database")
+        if action == "upgrade" and (previous == schema.BEFORE or chain):
             point = backup.RecoveryPoint(self.runtime, old)
         bind = self.runtime.progress_address() if action == "upgrade" else None
         backup.install_boot(self.runtime)
@@ -145,6 +167,8 @@ class Transition:
             scope=h._scope(),
             subject=(h.view.get("subjects") or [""])[0],
         )
+        if chain:
+            self.job["destination"] = chain[-1]["revision"]
         self._save("stopping")
         try:
             self._grant(old, previous, "closed")
@@ -156,10 +180,13 @@ class Transition:
                     point.save(task)
                     self._save("drilling")
                     point.drill(task)
+                    if chain:
+                        self.job["shape"] = point.expected
+                        self._load_shape()
                     self._save("migrating")
                     point.migrate(target, cluster)
                     revision = backup.database(self.runtime, cluster)[1]
-                    if revision != schema.AFTER:
+                    if revision != self.job.get("destination", schema.AFTER):
                         raise Refused("database")
             self._save("starting")
             self._activate(target, revision)
@@ -184,8 +211,16 @@ class Transition:
             if (
                 self.job.get("phase") in ("verifying", "held")
                 and self.job.get("action") == "upgrade"
-                and self.job.get("old") == self.host.guard.get("bridge")
-                and self.job.get("target") == self.host.guard.get("successor")
+                and (
+                    (
+                        self.job.get("old") == self.host.guard.get("bridge")
+                        and self.job.get("target") == self.host.guard.get("successor")
+                    )
+                    or (
+                        self.job.get("destination")
+                        and self.host.view["current"] == self.job.get("old")
+                    )
+                )
             ):
                 self._hold()
             raise Refused("maintenance") from exc
@@ -213,7 +248,20 @@ class Transition:
             or job["scope"] != h._scope()
         ):
             raise Refused("maintenance")
+        destination = job.get("destination", schema.AFTER)
+        if job.get("shape"):
+            self._load_shape()
         cluster, actual = backup.database(self.runtime, job["cluster"])
+        if (
+            job.get("destination")
+            and job["action"] == "upgrade"
+            and actual != job["previous"]
+            and (actual != destination or phase != "verifying")
+        ):
+            # No generic proof that the previous writer can handle a new schema.
+            # Only the exact checked target may be reopened after COMMIT.
+            self._hold()
+            raise Refused("maintenance")
         permit = protocol.read_json_file(self.permit) or {}
         h.view.update(target=target, action=job["action"], subjects=[job["subject"]])
         if job.get("may_have_opened") and (phase != "verifying" or permit.get("mode") != "open"):
@@ -224,7 +272,7 @@ class Transition:
             or permit.get("cluster") != cluster
             or permit.get("commit") != target
             or permit.get("mode") not in ("open", "check")
-            or (job["action"] == "upgrade" and actual != schema.AFTER)
+            or (job["action"] == "upgrade" and actual != destination)
         ):
             raise Refused("maintenance")
         if phase == "verifying" and permit["mode"] == "open":
@@ -242,6 +290,9 @@ class Transition:
                 return None
         if h.view["current"] != old:
             raise Refused("maintenance")
+        if job.get("destination") and actual != job["previous"]:
+            self._hold()
+            raise Refused("maintenance")
         if actual != job["previous"] and not (
             job["action"] == "upgrade"
             and h.guard.get("bridge") == old
@@ -250,8 +301,10 @@ class Transition:
             and phase in {"migrating", "starting", "verifying", "reverting"}
         ):
             raise Refused("maintenance")
-        if job["action"] == "upgrade" and (
-            h.guard.get("bridge") != old or h.guard.get("successor") != target
+        if (
+            job["action"] == "upgrade"
+            and "destination" not in job
+            and (h.guard.get("bridge") != old or h.guard.get("successor") != target)
         ):
             raise Refused("maintenance")
         if job["action"] == "bridge" and old != BASE:
@@ -271,7 +324,7 @@ class Transition:
             h.guard = {**data["guard"], "schema": actual}
             protocol.atomic_write_json(h.record, {**data, "guard": h.guard}, mode=0o600)
         self._finish()
-        if job["action"] == "upgrade" and actual == schema.AFTER:
+        if job["action"] == "upgrade" and actual == schema.AFTER and not job.get("destination"):
             return "schema_recovered"
         if phase in ("backing_up", "drilling"):
             return "backup"

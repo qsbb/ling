@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import tempfile
 from contextlib import suppress
 from pathlib import Path
@@ -71,6 +72,31 @@ REASONS = {
     "recovery": "未能确认原版本已恢复，请在宿主检查服务",
     "interrupted": "任务中断，请先核对当前运行版本",
 }
+
+
+def _head(value: Any) -> str | None:
+    if (
+        isinstance(value, str)
+        and re.fullmatch(r"[0-9]{4}_[a-z0-9_]{1,27}", value)
+        and (value == DAILY or int(value[:4]) > 172)
+    ):
+        return value
+    return None
+
+
+def _upgrade(state: dict[str, Any]) -> bool:
+    dest = _head(state.get("migration"))
+    if dest == DAILY:
+        return True
+    start = _head(state.get("schema"))
+    count = state.get("migration_count")
+    return bool(
+        start
+        and dest
+        and dest > start
+        and type(count) is int
+        and 0 < count <= int(dest[:4]) - int(start[:4])
+    )
 
 
 def _sha(value: Any) -> str | None:
@@ -259,8 +285,9 @@ def status_view(
         "cache_hit": state.get("cache_hit") is True,
         "auto_prepare": state.get("auto_prepare") is True,
         "prepared": active in ("available", "upgrade_ready") and state.get("prepared") is True,
-        "migration": DAILY if state.get("migration") == DAILY else None,
-        "schema": DAILY if state.get("schema") == DAILY else None,
+        "migration": _head(state.get("migration")) if _upgrade(state) else None,
+        "migration_count": state.get("migration_count", 0) if _upgrade(state) else 0,
+        "schema": _head(state.get("schema")),
         "bridge": bridge,
         "action": state.get("action")
         if state.get("action")
@@ -289,11 +316,7 @@ def status_view(
             and target != running
         ),
         "can_upgrade": bool(
-            ready
-            and active == "upgrade_ready"
-            and state.get("migration") == DAILY
-            and target
-            and target != running
+            ready and active == "upgrade_ready" and _upgrade(state) and target and target != running
         ),
         "can_rollback": ready
         and not bridge
@@ -361,7 +384,7 @@ def matches(body: dict[str, Any], state: dict[str, Any]) -> bool:
     if body["action"] == "upgrade":
         return (
             state.get("state") == "upgrade_ready"
-            and state.get("migration") == DAILY
+            and _upgrade(state)
             and body["target"] == state.get("target")
         )
     return body["action"] == "rollback" and any(

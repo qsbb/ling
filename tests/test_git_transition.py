@@ -355,3 +355,94 @@ def test_status_during_maintenance_does_not_expose_the_private_record(phase):
             urllib.request.Request(url, headers={"X-Ling-Task": task}), timeout=3
         ) as r:
             assert json.load(r) == {"stage": phase}
+
+
+def chain_site(site, monkeypatch):
+    request(attach(site))
+    assert site.worker.once() and site.view()["current"] == site.target
+    site.db.events.clear()
+    step = """from alembic import op
+import sqlalchemy as sa
+revision='0173_note'
+down_revision='0172_daily_planning'
+def upgrade():
+    op.add_column('day_plans',sa.Column('note',sa.Text(),nullable=True))
+"""
+    rev = site.commit("migrations/versions/0173_note.py", step)
+
+    class Rehearsal:
+        expected = "expected-shape"
+
+        def __init__(self, runtime, old):
+            assert runtime.chain[0]["revision"] == "0173_note" and old == site.target
+
+        def save(self, task):
+            site.db.events.append("save")
+
+        def drill(self, task):
+            site.db.events.append("drill")
+
+        def migrate(self, target, cluster):
+            assert target == rev and site.db.events[-2:] == ["save", "drill"]
+            site.db.events.append("once")
+            site.db.revision = "0173_note"
+            if site.db.fail == "commit":
+                raise PowerLoss
+
+    def check(rev, task):
+        grant = protocol.read_json_file(site.runtime.boot / "permit.json")
+        assert grant["shape"] == "expected-shape" and grant["mode"] == "check"
+        if site.db.fail == "checked":
+            raise RuntimeError()
+
+    monkeypatch.setattr(git_backup, "RecoveryPoint", Rehearsal)
+    site.runtime.wait_checked = check
+    return rev
+
+
+@pytest.mark.parametrize("failure", ["", "commit", "checked"])
+def test_new_chain_never_reopens_the_old_writer_or_repeats_ddl(site, monkeypatch, failure):
+    rev = chain_site(site, monkeypatch)
+    view = site.step("check", "upgrade_ready")
+    assert view["can_upgrade"] and not view["can_apply"] and view["migration"] == "0173_note"
+    assert not channel.matches(site.body("apply"), view)
+    site.db.fail = failure
+    channel.submit(site.requests, {**site.body("apply"), "action": "upgrade"})
+    if failure == "commit":
+        with pytest.raises(PowerLoss):
+            site.worker.once()
+        restart(site)
+    else:
+        assert site.worker.once()
+    if failure:
+        assert site.view()["state"] == "maintenance"
+        assert protocol.read_json_file(site.runtime.boot / "permit.json")["mode"] == "closed"
+        with pytest.raises(Refused):
+            site.worker.maintain(site.target, resume=True)
+        site.db.fail = ""
+        site.worker.maintain(rev, resume=True)
+    assert site.view()["current"] == rev and site.db.events.count("once") == 1
+    restart(site)
+    assert site.view()["schema"] == "0173_note" and not site.view()["can_rollback"]
+    assert site.worker.guard["shape"] == "expected-shape"
+
+
+@pytest.mark.parametrize("bad", ["history", "fork", "missing", "rewrite", "two"])
+def test_chain_rejects_changed_history_or_untrusted_upgrade(site, monkeypatch, bad):
+    chain_site(site, monkeypatch)
+    existing = (site.repo / "migrations/versions/0173_note.py").read_text()
+    name = "migrations/versions/0174_other.py"
+    code = existing.replace("0173_note", "0174_other")
+    if bad == "history":
+        name = "migrations/versions/0173_note.py"
+    if bad == "missing":
+        code = code.replace("0172_daily_planning", "0173_missing")
+    if bad == "rewrite":
+        code = code.replace("0172_daily_planning", "0173_note").replace(
+            "op.add_column", "op.execute"
+        )
+    if bad == "two":
+        code = code.replace("0174_other", "0173_note")
+    site.commit(name, code)
+    assert site.step("check", "blocked")["message"] == channel.REASONS["schema"]
+    assert not site.db.events

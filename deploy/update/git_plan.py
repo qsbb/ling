@@ -33,10 +33,14 @@ def _installed(source: GitSource, target: str, name: str) -> bool:
     return source.git("ls-tree", target, "--", name) == f"100644 blob {digest}\t{name}"
 
 
-def classify(source: GitSource, old: str, target: str, *, bridge: bool = False) -> str:
+def classify(
+    source: GitSource, old: str, target: str, *, bridge: bool = False, without_chain: bool = False
+) -> str:
     """Return fast, daily, or a precise refusal code. Never infer DDL safety from a filename."""
     diff = source.git("diff", "-z", "--no-renames", "--name-only", old, target, "--", *PROTECTED)
     paths = set(filter(None, diff.split("\0")))
+    if without_chain:
+        paths = {path for path in paths if not path.startswith("migrations/versions/")}
     if not paths:
         return "fast"
     daily = (
