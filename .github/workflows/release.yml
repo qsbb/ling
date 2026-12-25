@@ -211,6 +211,8 @@ jobs:
             /app/deploy/web_manifest.py verify /app clients/web-console /app/web .ling-web-manifest.json
           manifest_sha="$(docker run --rm --entrypoint python "$ref" -c 'import hashlib, pathlib; print(hashlib.sha256(pathlib.Path("/app/web/.ling-web-manifest.json").read_bytes()).hexdigest())')"
           amd64_id="$(docker image inspect --format '{{.Id}}' "$ref")"
+          # 用同一镜像试载只读 Git 快照。探测容器不联网、不连接业务数据库。
+          PYTHONPATH=src python3 -B -m scripts.check_git_runtime --image "$amd64_id"
 
           problems=""
           note() { problems="${problems}${problems:+；}$1"; }

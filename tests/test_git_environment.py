@@ -181,3 +181,52 @@ def test_actual_worker_image_required_before_opening_gate(tmp_path, monkeypatch)
     images["worker"] = NEW
     with pytest.raises(Refused, match="dependencies"):
         runtime.wait_checked(sha, "task")
+
+
+@pytest.mark.parametrize("corrupt", [False, True])
+def test_release_probe_archives_committed_inputs_and_verifies_real_manifest(
+    tmp_path, monkeypatch, corrupt
+):
+    import shutil
+    import subprocess
+
+    from scripts import check_git_runtime
+
+    inst = Installation(tmp_path, monkeypatch)
+    target = versions(inst)
+    inst.source.prepare(target, None)
+    (inst.repo / "src/app.py").write_text("uncommitted")
+    calls = []
+    real = check_git_runtime.run
+
+    def docker(*args):
+        if args[0] != "docker":
+            return real(*args)
+        calls.append(args[1])
+        if args[1] == "create":
+            assert "none" in args and args[-1] == IMAGE
+            return "existing"
+        if args[1] == "cp":
+            assert args[2] == "existing:/app/web"
+            web = Path(args[-1])
+            shutil.copytree(inst.source.path(target) / "web", web)
+            if corrupt:
+                (web / "index.html").write_text("modified")
+        else:
+            assert args[1:] == ("rm", "-v", "existing")
+        return ""
+
+    def probe(rt, rev, details, base):
+        calls.append("probe")
+        assert base == IMAGE and details == dict(image=IMAGE, origin=target, version="0.5.4")
+        assert rev == target and (rt.source.path(rev) / "src/app.py").read_text() == "base"
+
+    monkeypatch.setattr(check_git_runtime, "run", docker)
+    monkeypatch.setattr(environment, "probe", probe)
+    if corrupt:
+        with pytest.raises(subprocess.CalledProcessError):
+            check_git_runtime.check(inst.repo, IMAGE)
+        assert calls == ["create", "cp", "rm"]
+    else:
+        check_git_runtime.check(inst.repo, IMAGE)
+        assert calls == ["create", "cp", "rm", "probe"]

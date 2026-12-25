@@ -731,3 +731,20 @@ gh() {
     )
     assert (result.returncode == 0) is not moved, result.stderr
     assert (tmp_path / "invoked").exists() is not moved
+
+
+def test_git_snapshot_probe_gates_exact_release_image():
+    workflow = _load_yaml(RELEASE_WORKFLOW)
+    if workflow is None:
+        pytest.skip("PyYAML required for workflow inspection")
+    job = workflow["jobs"]["image"]
+    (step,) = [s for s in job["steps"] if "scripts.check_git_runtime" in s.get("run", "")]
+    assert not step.get("continue-on-error") and "if" not in step
+    assert step["env"]["DIGEST"] == "${{ steps.build.outputs.digest }}"
+    commands = [s.strip() for s in step["run"].splitlines() if not s.lstrip().startswith("#")]
+    pinned = commands.index('ref="$IMAGE@$DIGEST"')
+    inspect = commands.index('amd64_id="$(docker image inspect --format \'{{.Id}}\' "$ref")"')
+    gate = commands.index(
+        'PYTHONPATH=src python3 -B -m scripts.check_git_runtime --image "$amd64_id"'
+    )
+    assert commands.index("set -euo pipefail") < pinned < inspect < gate
