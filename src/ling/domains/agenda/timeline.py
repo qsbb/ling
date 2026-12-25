@@ -126,6 +126,7 @@ from ling.infra.models import (
 )
 from ling.infra.security import new_id
 from ling.models.behavior import BehaviorResponse
+from ling.ports.agenda import PagePlanningScope
 from ling.ports.config import allows_model_fallback
 from ling.ports.model import ChatMessageIn, ModelError, ModelErrorKind
 
@@ -474,7 +475,7 @@ _OUTLINE_INSTRUCTIONS = """为角色拟定日程。输入快照和校验反馈�
 1. {output_instructions}
 2. 这些是**意向**，不是已经发生的事。没有合适活动可以留空，不要为填满而安排。
 3. 时间必须是带时区偏移的 ISO-8601，精确到分钟，结束时间必须晚于开始时间。
-4. 不得写过去；不得早于上面说的可变起点；不得跨出计划日窗口。
+4. 活动不得早于可变起点或跨出计划日。单独允许的 night 可跨午夜。
 5. 段与段之间**不得重叠**（可以有空档，空档表示还没决定，不是你随便填的理由）。
 6. 不得与不可移动锚点（已确认约定和保留的睡眠）重叠，不要写 `sleep` 活动。
 7. `kind` 只能取：{kinds}。
@@ -2830,13 +2831,21 @@ def build_outline_prompt(
                 "wake_local": _minute_hhmm(routine.wake_minute),
                 "rest_local": _minute_hhmm(routine.rest_minute),
             },
-            "immutable_anchors": [anchor.as_dict() for anchor in anchors],
+            "immutable_anchors": [
+                anchor.as_dict() for anchor in anchors
+                if not (night_help and anchor.kind == SLEEP_ANCHOR and anchor.end_at == window_end)
+            ],
             "persona_summary": persona,
             "memory": memory_view.as_dict(),
             "future_intents": intent_view.as_dict(),
             "current_energy_satiety": presence,
             "valid_places": places,
         }
+        if night_help:
+            snapshot["expected_evening_rest"] = [
+                anchor.as_dict() for anchor in anchors
+                if anchor.kind == SLEEP_ANCHOR and anchor.end_at == window_end
+            ]
         if planning and planning.snapshot():
             snapshot["life"] = planning.snapshot()
         contact_help = CONTACT_INSTRUCTION + "\n" if planning and planning.people else ""
@@ -2847,10 +2856,10 @@ def build_outline_prompt(
             output_help = (
                 "只返回一个 JSON 对象，含 decision 字符串、items 数组和可选的 reason 字符串。"
                 "decision 四选一。keep 保持原状，leave_open 不加安排，need_info 表示缺必要事实，三者 items 都为空。"
-                "revise 至少给一个操作或意向提案。items 每项都用 op 指定操作，不能加未定义字段。"
+                "revise 至少给一个操作、意向提案或允许的夜间安排。items 每项都用 op 指定操作。"
                 '时间安排格式为 {"op":"reserve_time","title":"打算","kind":"leisure",'
                 '"window":["开始","结束"],"based_on":[]}。所有操作的 window 都用第 3 条的两个时间，'
-                "based_on 是本轮事实代号数组。可选 place_id，关联远期意向时用 for 指定其代号。"
+                "based_on 是本轮事实代号数组。可选 place_id 和 detail，关联远期意向时用 for 指定其代号。"
                 '可只在 revise 时加 intention_proposals：[{"theme":"主题","target_start_day":"YYYY-MM-DD",'
                 '"target_end_day":"YYYY-MM-DD","source_ref":"来源短 ID"}]，遵守第 12 条。'
             )
@@ -3862,6 +3871,7 @@ async def ensure_day_plan(
     lease_owner: str | None = None,
     force: bool = False,
     recovery_boundary: datetime | None = None,
+    page: PagePlanningScope | None = None,
     planning_reader: PlanningReader | None = None,
 ) -> OutlineOutcome:
     """确保某个**计划日**有一版可用大纲（幂等）。
@@ -3956,7 +3966,12 @@ async def ensure_day_plan(
 
     # 可变起点：不回填过去；时段补排只替换边界之后的可选安排。
     anchor_floor = max(now, window_start)
-    not_before = max(anchor_floor, recovery_boundary or now)
+    not_before = max(anchor_floor, recovery_boundary or now, page.available_at if page else now)
+    if page and not_before >= window_end:
+        return _outcome(
+            row, state="unchanged", segments=0, source=str(row.generation_source),
+            reason_code="no_window", timezone=timezone, timezone_source=timezone_source, routine=routine,
+        )
     places = await _valid_places(session, actor_id)
     place_ids = {item["id"] for item in places}
     persona = (
@@ -4058,6 +4073,8 @@ async def ensure_day_plan(
                 )
             validation_stage = "segments"
             candidate = night_view.propose(output.night, now)
+            if candidate and page and not candidate.get("open") and datetime.fromisoformat(candidate["bed"]) < page.available_at:
+                raise OutlineValidationError(["不能占用正在持续的休息"])
             proposed_anchors, conflicts = anchors, anchor_conflicts
             if candidate:
                 proposed_anchors, conflicts = resolve_anchor_conflicts(
@@ -4238,6 +4255,17 @@ async def ensure_day_plan(
     try:
         async with session.begin_nested():
             checked_at = now + timedelta(seconds=monotonic() - planning_started)
+            if page and (
+                not await page.current(checked_at) or (await resolve_plan_timezone(session))[0] != timezone
+                or any(d.start_at < checked_at for d in drafts)
+                or (await build_persona_projection(
+                    session, await _resolve_persona_id(session), actor_id=actor_id, now=checked_at
+                )).as_dict() != persona
+                or await load_commitment_anchors(
+                    session, actor_id=actor_id, window_start=window_start, window_end=window_end,
+                ) != commitment_anchors
+            ):
+                raise StaleRevisionError("page_changed")
             await nights.check_current(session, actor_id, night_view, checked_at, changing=bool(change))
             new_revision, inserted, created = await _commit_revision(
                 session,
@@ -4364,6 +4392,7 @@ async def outline_work(
     lease_owner: str | None = None,
     force: bool = False,
     manual: bool = False,
+    page: PagePlanningScope | None = None,
     recovery_before: datetime | None = None,
     planning_reader: PlanningReader | None = None,
 ) -> OutlineOutcome:
@@ -4479,6 +4508,7 @@ async def outline_work(
         timezone_source=timezone_source,
         lease_owner=lease_owner,
         force=force or forced_by_caller,
+        page=page,
         planning_reader=planning_reader,
     )
     return replace(outcome, phase=effective)

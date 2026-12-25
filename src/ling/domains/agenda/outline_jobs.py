@@ -48,6 +48,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from ling.infra.models import OutboxEvent
 from ling.kernel.outbox import like_prefix as _like_prefix
+from ling.ports.agenda import PagePlanningScope
 
 logger = logging.getLogger("ling.domains.agenda.outline_jobs")
 
@@ -532,6 +533,7 @@ async def enqueue_manual_outline(
     request_id: str | None = None,
     now: datetime | None = None,
     intent: str = "calendar",
+    requester: str | None = None,
     expected_revision: int | None = None,
     timezone: str | None = None,
 ) -> EnqueueResult:
@@ -581,6 +583,7 @@ async def enqueue_manual_outline(
                         "manual": True,
                         "job_id": job_id,
                         "intent": intent,
+                        "requester": requester,
                         "expected_revision": expected_revision,
                         "timezone": timezone,
                         "request_id": (request_id or ""),
@@ -721,6 +724,9 @@ REVIEW_NOTES = {
     "leave_open": "空档先留着，原安排不变。",
     "need_info": "还缺些信息，暂时保留原安排。",
     "stale": "日程或相关情况有变化，这次调整没有生效。",
+    "stale_revision": "日程或相关情况有变化，这次调整没有生效。",
+    "stale_observation": "规划依据已变化，原安排已保留。",
+    "no_window": "这一天没有可调整的时间了。",
     "invalid": "这次没能排好，原安排已保留。",
     "model_error": "规划暂时失败，原安排已保留。",
     "input_budget": "本次无法完整核对已有安排，原安排已保留。",
@@ -746,7 +752,7 @@ async def record_result(
 
 
 async def handle_page_job(session: AsyncSession, payload: dict, *, day: date, actor_id: str,
-                          now: datetime, router, config_reader) -> bool:
+                          now: datetime, router, config_reader, page: PagePlanningScope | None) -> bool:
     """True when the command has already been handled or requires no full outline."""
     from ling.domains.agenda.observation_sources import autonomous_life_epoch
     from ling.domains.agenda.state_replan import review_day
@@ -767,9 +773,11 @@ async def handle_page_job(session: AsyncSession, payload: dict, *, day: date, ac
         reason = "stale"
     elif await autonomous_life_epoch(session, actor_id) is None:
         reason = "autonomous_paused"
+    elif page is None:
+        reason = "stale"
     elif payload["intent"] == "review":
         reason = await review_day(session, actor_id=actor_id, day=day, now=now, router=router,
-                                  config_reader=config_reader, revision=revision, timezone=zone, job_id=job_id)
+                                  config_reader=config_reader, revision=revision, timezone=zone, job_id=job_id, page=page)
     else:
         return False
     result = JOB_READY if reason == "revised" else (

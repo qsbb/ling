@@ -21,7 +21,7 @@ from ling.infra.models import (
 )
 from ling.kernel.agenda_contact_feedback import verified_contact_feedback
 from ling.kernel.materials import MaterialReader
-from ling.ports.agenda import REASON_SCHEDULE_CONTACT
+from ling.ports.agenda import REASON_SCHEDULE_CONTACT, PagePlanningScope
 
 if TYPE_CHECKING:
     from sqlalchemy.ext.asyncio import AsyncSession
@@ -220,3 +220,36 @@ def install_default_agenda_sources() -> None:
         # plan dependencies can read the very plan being validated.
         register_agenda_source(identity, factory, track_plan_inputs=False)
     _installed = True
+
+
+async def page_planning_scope(
+    db: AsyncSession, actor: str, requester: str, now: datetime,
+) -> PagePlanningScope | None:
+    """Check the initiating account and the same body episode on both sides of the model call."""
+    from ling.domains.agenda.observation_sources import autonomous_life_epoch
+    from ling.infra.models import User
+    from ling.settings.user_preferences import owner_subject_id
+
+    async def owner(*, lock: bool) -> str | None:
+        query = select(User.subject_id, User.role).where(
+            User.id == requester, User.disabled.is_(False), User.must_change_password.is_(False),
+        )
+        account = (await db.execute(query.with_for_update(read=True) if lock else query)).one_or_none()
+        if account and (account.role == "owner" or account.subject_id == await owner_subject_id(db)):
+            return str(account.subject_id)
+        return None
+
+    subject = await owner(lock=False)
+    epoch = await autonomous_life_epoch(db, actor)
+    if not subject or epoch is None:
+        return None
+    initial = await rest(db, actor, now)
+
+    async def current(moment: datetime) -> bool:
+        return (
+            await autonomous_life_epoch(db, actor, lock=True) == epoch
+            and await owner(lock=True) == subject
+            and await rest(db, actor, moment) == initial
+        )
+
+    return PagePlanningScope(initial.until or now, current)

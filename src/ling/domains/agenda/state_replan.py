@@ -56,7 +56,7 @@ from ling.infra.models import (
     ScheduleSegmentRow,
 )
 from ling.infra.security import new_id
-from ling.ports.agenda import REASON_SCHEDULE_CONTACT
+from ling.ports.agenda import REASON_SCHEDULE_CONTACT, PagePlanningScope
 
 _STATE_REF = "agenda-plan:"
 _SEGMENT_ACTION = "agenda_action:"
@@ -75,6 +75,7 @@ class _Visible:
     editable: bool
     plan_id: str
     source_current: bool = True
+    detail: str | None = None
 
     def model_value(self, alias: str) -> dict:
         return {
@@ -82,6 +83,7 @@ class _Visible:
             "window": [self.start.isoformat(), self.end.isoformat()],
             "editable": self.editable,
             "source_available": self.source_current,
+            **({"detail": self.detail} if self.detail else {}),
         }
 
 
@@ -218,6 +220,7 @@ async def _targets(
             row.id, row.kind, row.title[:75] if row.id not in revoked else "原安排的依据已撤回", lo, hi,
             bool(lo > now and row.is_leaf and row.source != "user" and scope_movable(row)
                  and (not review or row.id not in revoked)), plan_id, row.id not in revoked,
+            row.detail if review and row.id not in revoked else None,
         )
     for i, contact in enumerate(contacts, 1):
         if contact.not_before is None:
@@ -511,7 +514,7 @@ async def replan_on_observation_change(
 
 async def review_day(
     session: AsyncSession, *, actor_id: str, day, now: datetime, router, config_reader,
-    revision: int, timezone: str, job_id: str,
+    revision: int, timezone: str, job_id: str, page: PagePlanningScope,
 ) -> str:
     """An explicit review shares the edit protocol and budget, never the observation checkpoint."""
     from ling.config import get_settings
@@ -529,9 +532,9 @@ async def review_day(
     plan = await load_day_plan(session, actor_id=actor_id, plan_day=day)
     if not plan or plan.revision != revision or plan.timezone != timezone or plan.calendar_refresh_required:
         return "stale"
-    start, end = max(_aware(plan.window_start_at), now), _aware(plan.window_end_at)
+    start, end = max(_aware(plan.window_start_at), page.available_at), _aware(plan.window_end_at)
     if start >= end:
-        return "stale"
+        return "no_window"
     targets = await _targets(session, actor_id, plan.id, start, end, review=True)
     hint = " ".join(t.title for t in targets.values())[:300]
 
@@ -554,7 +557,7 @@ async def review_day(
     night_view = await nights.snapshot(session, actor_id, day, timezone, now)
     context = {"day": day.isoformat(), "from": start.isoformat()}
     if night_view.editable:
-        context["night"] = night_view.help()
+        context["night"] = night_view.help() + "仅在 revise 时指定 night，可单独调整并给空 items。"
     if night_view.previous:
         context["previous_night"] = night_view.previous
     while True:
@@ -588,8 +591,11 @@ async def review_day(
         change = None
         if not isinstance(data, dict):
             raise _Conflict("format")
+        data.setdefault("reason", "")
         if data.get("decision") == "revise" and "night" in data:
             change = night_view.propose(data.pop("night"), now)
+            if change and not change.get("open") and datetime.fromisoformat(change["bed"]) < page.available_at:
+                raise _Conflict("ongoing_rest")
         if change and data.get("items") == [] and set(data) == {"decision", "items", "reason"} and (
             isinstance(data["reason"], str) and len(data["reason"]) <= 240
         ):
@@ -604,7 +610,7 @@ async def review_day(
         return await finish("model_error", failed=True)
 
     moment = now + timedelta(seconds=monotonic() - clock)
-    if await autonomous_life_epoch(session, actor_id, lock=True) != epoch:
+    if not await page.current(moment):
         return await finish("stale", failed=True)
     plan = await session.get(DayPlanRow, plan.id, with_for_update=True, populate_existing=True)
     if (not plan or plan.actor_id != actor_id or plan.revision != revision or moment >= end

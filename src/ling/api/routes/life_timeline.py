@@ -1352,7 +1352,7 @@ class OutlineJobBody(BaseModel):
 
     - ``plan_day``：**角色计划日**（不是用户看到的展示日）。前端从
       `GET /v1/life/timeline` 的 ``plan_day`` 拿，不要自己按浏览器时区算。
-    - ``force``：已经生成过也按当前快照重排一版。它**不绕过**预算与幂等。
+    - ``force``：兼容旧入口，有有效安排时走局部复看。预算和幂等仍生效。
     - ``request_id``：同一次点击的幂等键（可选）。前端超时重发时带上它，
       后端就知道"这还是那一次点击"，不会再排一版。
     """
@@ -1387,7 +1387,7 @@ async def _remember_request(session: AsyncSession, job_id: str, body: OutlineJob
 
 
 def note_for_unchanged() -> str:
-    return "这一天的日程已经生成过了，这次没有重新生成；要按现在的情况重排，选「重新生成」"
+    return "这一天的日程已经生成过，原安排保持不变。"
 
 
 def _outline_owner_only(auth: object, owner_subject: str | None) -> bool:
@@ -1554,7 +1554,7 @@ async def create_outline_job(
         actor_id=actor_id,
         plan_day=body.plan_day,
         force=bool(plan.plan_revision) and not review,
-        intent=intent, expected_revision=plan.plan_revision, timezone=timezone,
+        intent=intent, expected_revision=plan.plan_revision, timezone=timezone, requester=auth.user.id,
         request_id=body.request_id,
     )
     await _remember_request(session, result.job_id, body)

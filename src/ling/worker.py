@@ -6568,9 +6568,10 @@ async def _schedule_outline_recovery(
     session,  # noqa: ANN001
     *, actor_id: str, plan_day: date, boundary: datetime, now: datetime,
 ) -> bool:
-    from ling.domains.agenda.outline_jobs import job_like_prefix
+    from ling.domains.agenda.outline_jobs import job_like_prefix, lock_day_admission
     from ling.domains.agenda.timeline import load_day_plan, outline_needs_recovery
 
+    await lock_day_admission(session, actor_id, plan_day)
     row = await load_day_plan(session, actor_id=actor_id, plan_day=plan_day)
     if not outline_needs_recovery(row):
         return False
@@ -6591,6 +6592,7 @@ async def _schedule_outline_recovery(
         payload={
             "actor_id": actor_id, "plan_day": plan_day.isoformat(),
             "recovery_before": boundary.isoformat(),
+            "job_id": f"{prefix}recover:{int(boundary.timestamp())}",
         },
         now=now,
     )
@@ -7004,8 +7006,13 @@ async def handle_schedule_outline(payload: dict) -> None:
         if recovery_before.tzinfo is None:
             return
     async with session_scope() as session:
+        from ling.kernel.agenda_observation import page_planning_scope
+
+        page = None
+        if payload.get("intent") in ("generate", "review"):
+            page = await page_planning_scope(session, actor_id, str(payload.get("requester") or ""), now)
         if await handle_page_job(
-            session, payload, day=plan_day, actor_id=actor_id, now=now, router=_MEMORY_ROUTER,
+            session, payload, day=plan_day, actor_id=actor_id, now=now, router=_MEMORY_ROUTER, page=page,
             config_reader=_config_reader(session),
         ):
             return
@@ -7024,6 +7031,7 @@ async def handle_schedule_outline(payload: dict) -> None:
             # 预算 / lease / 段的替代规则一并照旧。
             force=bool(payload.get(FORCE_KEY)),
             manual=payload.get("manual") is True,
+            page=page,
             recovery_before=recovery_before,
             planning_reader=planning_reader(session, actor_id, settings),
         )

@@ -876,3 +876,95 @@ async def test_night_review_respects_settings_and_next_day(logged_in, monkeypatc
         for instant in [_iso(day, 23 * 60, TZ), _iso(later, 180, TZ)]:
             view = await timeline.boundary_view(db, actor_id=ACTOR, now=datetime.fromisoformat(instant))
             assert (view.sleep is None) == changed
+
+
+@pytest.mark.parametrize("review", [False, True])
+@pytest.mark.parametrize("interruption", ["permission", "rest", "pause"])
+async def test_page_plan_rechecks_access_and_rest_during_call(
+    logged_in, monkeypatch, review, interruption,  # noqa: F811
+):
+    from ling.infra.models import AgendaObservationControlRow, PresenceState, User
+
+    router, _ = _install_interfaces(logged_in, monkeypatch=monkeypatch)
+    day = TARGET_DAY
+    if review:
+        await _run_job((await _post(logged_in, plan_day=day)).json()["job_id"])
+        router._payload = json.dumps({"decision": "revise", "items": [{
+            "op": "reserve_time", "based_on": [], "kind": "leisure", "title": "看画",
+            "window": [_iso(day, 960, TZ), _iso(day, 990, TZ)],
+        }]})
+    job = (await _post(logged_in, plan_day=day, force=review)).json()["job_id"]
+    original = router.stream
+
+    async def changed(*args, **kwargs):
+        async with session_scope() as concurrent:
+            if interruption == "permission":
+                owner = await concurrent.scalar(select(User).where(User.role == "owner"))
+                owner.disabled = True
+            elif interruption == "rest":
+                state = await concurrent.get(PresenceState, ACTOR)
+                if not state:
+                    state = PresenceState(actor_id=ACTOR, settled_at=FIXED_NOW)
+                    concurrent.add(state)
+                state.body = {"mode": "sleep", "generation": 1, "since": FIXED_NOW.isoformat(),
+                              "until": (FIXED_NOW + timedelta(hours=8)).isoformat()}
+            else:
+                concurrent.add(AgendaObservationControlRow(actor_id=ACTOR, autonomous_paused=True, autonomous_epoch=1))
+        async for chunk in original(*args, **kwargs):
+            yield chunk
+
+    monkeypatch.setattr(router, "stream", changed)
+    await _run_job(job)
+    assert router.calls == 1 + int(review)
+    async with session_scope() as db:
+        receipt = (await db.get_one(OutboxEvent, job)).payload["result"]
+        assert receipt["state"] == "failed", receipt
+        assert receipt["reason_code"] in {"stale", "stale_revision", "stale_observation"}
+    assert (await _plan(day)).revision == int(review)
+
+
+async def test_review_adds_a_next_step_between_meals_via_page_action(logged_in, monkeypatch):  # noqa: F811
+    """Exercise the default observation protocol and inspect what actually reached life.plan."""
+    router, _ = _install_interfaces(logged_in, monkeypatch=monkeypatch)
+    day = TARGET_DAY
+    original = router.stream
+    inputs = []
+
+    async def capture(*args, **kwargs):
+        inputs.append("\n".join(m.content for m in kwargs["messages"]))
+        async for chunk in original(*args, **kwargs):
+            yield chunk
+
+    monkeypatch.setattr(router, "stream", capture)
+
+    def slot(kind, title, at):
+        return {"op": "reserve_time", "kind": kind, "title": title, "based_on": [],
+                "window": [_iso(day, at, TZ), _iso(day, at + 45, TZ)]}
+
+    meals = [slot("meal", name, at) for at, name in [(480, "早餐"), (720, "午饭"), (1080, "晚饭")]]
+    router._payload = json.dumps({"decision": "revise", "items": meals})
+    await _run_job((await _post(logged_in, plan_day=day)).json()["job_id"])
+    assert len(inputs) == 1 and "night=" in inputs[0] and "detail" in inputs[0]
+    meals_before = {s.id for s in await _leaves(day) if s.kind == "meal"}
+    assert len(meals_before) == 3
+    response = (await logged_in.client.get("/v1/life/timeline")).json()
+    display_tomorrow = date.fromisoformat(response["display_date"]) + timedelta(days=1)
+    panel = (await logged_in.client.get("/v1/life/timeline", params={"date": display_tomorrow.isoformat()})).json()
+    action = panel["action"]
+    assert action["intent"] == "review" and action["plan_day"] == day.isoformat()
+    router._payload = json.dumps({"decision": "revise", "items": [
+        {**slot("leisure", "去桥边试着拍逆光", 960), "detail": "如果下雨就先挑一挑旧照片"},
+    ]})
+    request = dict(plan_day=action["plan_day"], intent=action["intent"], expected_revision=action["revision"],
+                   expected_timezone=panel["actor_timezone"], request_id="one-more")
+    url = "/v1/life/outline-jobs"
+    job = (await logged_in.client.post(url, json=request)).json()
+    assert job["state"] == "queued" and len(inputs) == 1
+    await _run_job(job["job_id"])
+    receipt = (await logged_in.client.get(url + "/" + job["job_id"])).json()
+    assert receipt["reason_code"] == "revised", receipt
+    assert len(inputs) == 2 and all(name in inputs[1] for name in ("早餐", "午饭", "晚饭"))
+    refreshed = (await logged_in.client.get("/v1/life/timeline", params={"date": day.isoformat()})).json()
+    assert meals_before <= {s["segment_id"] for s in refreshed["segments"]}
+    assert [s["detail"] for s in refreshed["segments"] if s.get("detail")] == ["如果下雨就先挑一挑旧照片"]
+    assert refreshed["unplanned"]["periods"]
