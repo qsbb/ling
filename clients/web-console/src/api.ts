@@ -1608,6 +1608,9 @@ export const api = {
    */
   createOutlineJob(body: {
     plan_day: string;
+    intent?: 'generate' | 'review';
+    expected_revision?: number;
+    expected_timezone?: string;
     force: boolean;
     request_id: string;
   }): Promise<OutlineJobOut> {

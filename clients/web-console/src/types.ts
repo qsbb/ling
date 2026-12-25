@@ -2116,6 +2116,14 @@ export interface DreamCard {
 
 /** `GET /v1/life/timeline` 的完整响应（字段名严格对齐后端契约）。 */
 export interface LifeTimelineOut {
+  /** Server-authorized actor day. Display windows can span multiple plan days. */
+  action?: {
+    position: 'today' | 'tomorrow';
+    intent: 'generate' | 'review';
+    plan_day: string;
+    revision: number;
+    job_id?: string | null;
+  } | null;
   schema_version: string;
   state: TimelineState;
   /** 库里 `day_plans.state` 原值：pending / ready / degraded；无行为 null。 */

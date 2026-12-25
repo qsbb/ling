@@ -680,92 +680,139 @@ export interface GenerateScheduleButtonProps {
   statusTone: 'info' | 'error';
   onGenerate: () => void;
   forcePrompt: string;
+  heading?: React.ReactNode;
+  label?: string;
+  check?: boolean;
+  onDismiss?: () => void;
 }
 
 export function GenerateScheduleButton({
-  planDay,
-  action,
-  busy,
-  status,
-  statusTone,
-  onGenerate,
-  forcePrompt,
+  planDay, action, busy, status, statusTone, onGenerate, forcePrompt, heading, label, check, onDismiss,
 }: GenerateScheduleButtonProps) {
   const [confirming, setConfirming] = useState(false);
-
+  const primary = useRef<HTMLButtonElement>(null);
+  const cancel = useRef<HTMLButtonElement>(null);
+  const close = () => {
+    setConfirming(false);
+    primary.current?.focus({ preventScroll: true });
+  };
   useEffect(() => {
     if (busy) setConfirming(false);
-  }, [busy]);
-
-  const needsConfirm = action === 'regenerate' && !busy;
+    else if (confirming) cancel.current?.focus({preventScroll: true});
+  }, [busy, confirming]);
 
   return (
-    <div className="tl-gen" data-testid="tl-generate">
-      <div className="tl-gen__row">
-        <button
-          type="button"
-          className="button button--small tl-gen__button"
-          data-testid="tl-generate-button"
-          data-action={action}
-          data-target-day={planDay}
-          disabled={busy}
-          aria-busy={busy}
-          onClick={() => {
-            if (needsConfirm) {
-              setConfirming(true);
-              return;
-            }
-            onGenerate();
-          }}
-        >
+    <div className="tl-gen" data-testid="tl-generate"
+      onKeyDown={event => { if (confirming && event.key === 'Escape') close(); }}>
+      <div className="tl-gen__row life-section-heading">
+        {heading}
+        <button ref={primary} type="button" className="button button--small tl-gen__button"
+          data-testid="tl-generate-button" data-action={action} data-target-day={planDay}
+          disabled={busy} aria-busy={busy} aria-expanded={confirming}
+          onClick={() => check ? onGenerate() : setConfirming(!confirming)}>
           {busy ? <span className="spinner" aria-hidden="true" /> : <RefreshIcon />}
-          {outlineButtonLabel(action, busy)}
+          {label ?? outlineButtonLabel(action, busy)}
         </button>
-        <span className="tl-gen__day" data-testid="tl-generate-day">
-          计划日 <strong>{planDay}</strong>
-        </span>
       </div>
-
       {confirming && !busy ? (
-        <div className="tl-gen__confirm" data-testid="tl-generate-confirm" role="group" aria-label="确认重新生成">
+        <div className="tl-gen__confirm" data-testid="tl-generate-confirm" role="group" aria-label="确认日程范围">
           <p className="tl-gen__confirm-text">{forcePrompt}</p>
           <div className="tl-gen__confirm-actions">
-            <button
-              type="button"
-              className="button button--small"
-              data-testid="tl-generate-cancel"
-              onClick={() => setConfirming(false)}
-            >
-              取消
-            </button>
-            <button
-              type="button"
-              className="button button--small button--primary"
-              data-testid="tl-generate-confirm-ok"
-              onClick={() => {
-                setConfirming(false);
-                onGenerate();
-              }}
-            >
-              确认重新生成
+            <span>可能使用生活规划额度</span>
+            <button ref={cancel} type="button" className="button button--small button--ghost"
+              data-testid="tl-generate-cancel" onClick={close}>取消</button>
+            <button type="button" className="button button--small button--primary"
+              data-testid="tl-generate-confirm-ok" onClick={() => { close(); onGenerate(); }}>
+              确认{action === 'regenerate' ? '刷新' : '生成'}
             </button>
           </div>
         </div>
-      ) : null}
-
-      {status ? (
-        <p
-          className={`tl-gen__status tl-gen__status--${statusTone}`}
-          data-testid="tl-generate-status"
-          data-tone={statusTone}
-          role="status"
-          aria-live="polite"
-        >
-          {status}
-        </p>
+      ) : status ? (
+        <div className={`tl-gen__status tl-gen__status--${statusTone}`}
+          data-testid="tl-generate-status" data-tone={statusTone} role="status" aria-live="polite">
+          <span>{status}</span>
+          {onDismiss && <button type="button" className="ghost-button" onClick={onDismiss} aria-label="收起结果">×</button>}
+        </div>
       ) : null}
     </div>
   );
+}
+
+interface ScheduleHeaderProps {
+  timeline: LifeTimelineOut;
+  onChange: (value: LifeTimelineOut) => void;
+  heading: React.ReactNode;
+  asleep?: boolean;
+  client?: TimelinePanelApi;
+  options?: Pick<OutlineSchedulerOptions, 'pollMs' | 'maxMs' | 'sleep' | 'makeRequestId'>;
+}
+
+export function ScheduleHeader({timeline, heading, client = api, onChange, asleep, options}: ScheduleHeaderProps) {
+  const scope = timeline.action;
+  const [view, setView] = useState<OutlineJobView>(OUTLINE_IDLE_VIEW);
+  const [readFailed, setReadFailed] = useState(false);
+  const current = useRef({timeline, onChange});
+  current.current = {timeline, onChange};
+  const mounted = useRef(false);
+  const reload = async () => {
+    const before = current.current.timeline;
+    try {
+      const next = await client.lifeTimeline(before.action?.position === 'today' ? undefined : before.display_date);
+      if (!mounted.current || before !== current.current.timeline) return;
+      if (next.state === 'unavailable') { setReadFailed(true); return; }
+      setReadFailed(false);
+      current.current.onChange(next);
+    } catch {
+      if (mounted.current) setReadFailed(true);
+    }
+  };
+  const { pollMs, maxMs, sleep, makeRequestId } = options ?? {};
+  const scheduler = useMemo(() => createOutlineScheduler({
+    api: client, onChange: next => { if (mounted.current) setView(next); },
+    onSettled: result => { if (mounted.current && outlineViewTerminal(result)) void reload(); },
+    ...(scope ? {scope: {intent: scope.intent, expected_revision: scope.revision, expected_timezone: timeline.actor_timezone}} : {}),
+    ...(pollMs === undefined ? {} : {pollMs}), ...(maxMs === undefined ? {} : {maxMs}),
+    ...(sleep ? {sleep} : {}), ...(makeRequestId ? {makeRequestId} : {}),
+  }), [client, scope?.plan_day, scope?.intent, scope?.revision, timeline.actor_timezone, pollMs, maxMs, sleep, makeRequestId]);
+
+  useEffect(() => {
+    mounted.current = true;
+    if (scope?.job_id) void scheduler.resume(scope.job_id);
+    return () => { mounted.current = false; };
+  }, [scheduler, scope?.job_id]);
+
+  if (!scope || timeline.state === 'unavailable') return <div className="life-section-heading">{heading}</div>;
+  const busy = view.phase === 'submitting' || view.phase === 'polling';
+  const unknown = view.phase === 'timeout' || (view.phase === 'error' && !!view.jobId);
+  const retry = !!scheduler.pendingRequestId;
+  const later = scope.position === 'tomorrow';
+  const review = scope.intent === 'review';
+  const verb = review ? '刷新' : scope.revision > 0 ? '补排' : '生成';
+  const target = later ? '明天的安排' : asleep ? '醒来后的安排和今晚的作息' : '今天余下的安排';
+  const zone = timeline.actor_timezone !== timeline.display_timezone || timeline.display_date !== scope.plan_day
+    ? `按她当地时间 ${scope.plan_day}（${timeline.actor_timezone}）。` : '';
+  const label = readFailed ? '重新读取' : busy ? (view.phase === 'submitting' ? '正在提交…' : '正在规划…')
+    : unknown ? '查看进度' : retry ? '重试提交' : verb + (later ? '明天的' : '') + '日程';
+  const refreshed = view.phase === 'ready' && view.revision === scope.revision && timeline.plan_day === scope.plan_day;
+  const added = refreshed ? timeline.segments.filter(s => s.plan_day === scope.plan_day && s.revision === scope.revision && !s.anchor_kind && s.is_leaf) : [];
+  const note = readFailed ? '任务已结束，未能读取最新安排。当前仍显示旧内容。' :
+    added.length ? `${view.note} 本次更新包括${added.slice(0, 2).map(s => s.title).join('、')}。` : view.note;
+  const error = readFailed || unknown || view.phase === 'failed' || view.phase === 'error';
+  return <GenerateScheduleButton
+    key={scope.plan_day + '/' + scope.revision}
+    planDay={scope.plan_day} action={review ? 'regenerate' : 'generate'} heading={heading} label={label}
+    busy={busy} check={readFailed || unknown || retry} status={busy ? null : note}
+    statusTone={error ? 'error' : 'info'}
+    forcePrompt={`${zone}${review ? '重新考虑' : '规划'}${target}？会保留已开始的时段和确认的约定。她可以留白${review ? '，也可以不改' : ''}。${asleep ? '这次不会叫醒她。' : ''}`}
+    {...(!unknown && !readFailed && !retry ? {onDismiss: () => setView(OUTLINE_IDLE_VIEW)} : {})}
+    onGenerate={() => {
+      if (readFailed) { void reload(); return; }
+      if (unknown && view.jobId) { void scheduler.resume(view.jobId); return; }
+      setView({phase: 'submitting', note: OUTLINE_SUBMITTING_NOTE, jobId: null});
+      if (retry) void scheduler.retry();
+      else void scheduler.submit(scope.plan_day, review);
+    }}
+  />;
 }
 
 export interface TimelinePanelApi extends OutlineJobApi {
@@ -774,6 +821,7 @@ export interface TimelinePanelApi extends OutlineJobApi {
 
 export interface LifeTimelinePanelProps {
   title?: string;
+  embedded?: boolean;
   client?: TimelinePanelApi;
   timeline?: LifeTimelineOut | null;
   onTimelineChange?: (timeline: LifeTimelineOut) => void;
@@ -785,6 +833,7 @@ export interface LifeTimelinePanelProps {
 
 export function LifeTimelinePanel({
   title = '今天的时间轴',
+  embedded = false,
   client = api,
   timeline: initialTimeline = null,
   onTimelineChange,
@@ -796,8 +845,6 @@ export function LifeTimelinePanel({
   const [timeline, setTimeline] = useState<LifeTimelineOut | null>(initialTimeline);
   const [loading, setLoading] = useState(initialTimeline === null);
   const [error, setError] = useState<ExplainedError | null>(null);
-  const [view, setView] = useState<OutlineJobView>(OUTLINE_IDLE_VIEW);
-
   const load = useCallback(async () => {
     setLoading(true);
     setError(null);
@@ -823,53 +870,15 @@ export function LifeTimelinePanel({
     }
   }, [initialTimeline]);
 
-  const mounted = useRef(true);
-  useEffect(() => {
-    mounted.current = true;
-    return () => {
-      mounted.current = false;
-    };
-  }, []);
-
-  const loadRef = useRef(load);
-  loadRef.current = load;
-
-  const scheduler = useMemo(
-    () =>
-      createOutlineScheduler({
-        api: client,
-        onChange: (next) => {
-          if (mounted.current) setView(next);
-        },
-        onSettled: () => {
-          if (mounted.current) void loadRef.current();
-        },
-        ...(pollMs === undefined ? {} : { pollMs }),
-        ...(maxMs === undefined ? {} : { maxMs }),
-        ...(sleep === undefined ? {} : { sleep }),
-        ...(makeRequestId === undefined ? {} : { makeRequestId }),
-      }),
-    [client, pollMs, maxMs, sleep, makeRequestId],
-  );
-
-  const action = scheduleActionFor(timeline?.plan_state, timeline?.state);
-  const busy = timeline !== null && (view.phase === 'submitting' || view.phase === 'polling');
-
-  const start = (force: boolean) => {
-    if (!timeline) return;
-    setView({ phase: 'submitting', note: OUTLINE_SUBMITTING_NOTE, jobId: null });
-    void scheduler.submit(timeline.plan_day, force);
-  };
-
-  const status = view.phase === 'idle' ? null : view.note;
-  const statusTone: 'info' | 'error' =
-    view.phase === 'error' || view.phase === 'failed' || view.phase === 'timeout'
-      ? 'error'
-      : 'info';
-
   return (
     <div className="tl-panel" data-testid="life-timeline-panel">
-      <h2 className="life-section tl-panel__title">{title}</h2>
+      {timeline?.action?.position === 'tomorrow' && !embedded ? (
+        <ScheduleHeader key={timeline.action.plan_day} timeline={timeline} client={client}
+          heading={<h2 className="life-section tl-panel__title">{title}</h2>}
+          onChange={next => { setTimeline(next); onTimelineChange?.(next); }}
+          options={{...(pollMs === undefined ? {} : {pollMs}), ...(maxMs === undefined ? {} : {maxMs}),
+                    ...(sleep ? {sleep} : {}), ...(makeRequestId ? {makeRequestId} : {})}} />
+      ) : <h2 className="life-section tl-panel__title">{title}</h2>}
       {loading && !timeline ? <p className="page__hint">正在读取时间轴…</p> : null}
       {error ? (
         <div className="banner banner--error" role="alert">
@@ -884,23 +893,11 @@ export function LifeTimelinePanel({
         </div>
       ) : null}
 
-      {timeline && action !== 'none' ? (
-        <GenerateScheduleButton
-          planDay={timeline.plan_day}
-          action={action}
-          busy={busy}
-          status={status}
-          statusTone={statusTone}
-          forcePrompt={OUTLINE_FORCE_PROMPT}
-          onGenerate={() => start(action === 'regenerate')}
-        />
-      ) : null}
-
       {timeline ? (
         <>
           <LifeTimeline timeline={timeline} onRetry={() => void load()} />
           {client === api ? (
-            <AgendaControls key={timeline.display_date} day={timeline.display_date}
+            <AgendaControls key={timeline.display_date + '/' + timeline.revision} day={timeline.display_date}
               timezone={timeline.display_timezone} onChange={() => void load()} />
           ) : null}
         </>

@@ -815,8 +815,8 @@ describe('生成日程：按钮该出现什么、点下去会怎样', () => {
   });
 
   it('按钮文案：生成中说「已提交，正在生成…」，空闲时按状态给「生成/重新生成」', () => {
-    expect(outlineButtonLabel('generate', false)).toBe('生成今天的日程');
-    expect(outlineButtonLabel('regenerate', false)).toBe('重新生成');
+    expect(outlineButtonLabel('generate', false)).toBe('生成日程');
+    expect(outlineButtonLabel('regenerate', false)).toBe('刷新日程');
     expect(outlineButtonLabel('generate', true)).toBe('已提交，正在生成…');
   });
 
@@ -1094,7 +1094,7 @@ describe('生成日程：无障碍与禁用态（SSR）', () => {
     expect(html).toContain('2026-11-07');
   });
 
-  it('ready 后按钮变「重新生成」且不再禁用；确认文案说明会推倒未开始的段', () => {
+  it('ready 后可以刷新日程，确认文案说明只考虑未开始的段', () => {
     const html = renderToStaticMarkup(
       h(GenerateScheduleButton, {
         planDay: '2026-11-07',
@@ -1106,7 +1106,7 @@ describe('生成日程：无障碍与禁用态（SSR）', () => {
         forcePrompt: OUTLINE_FORCE_PROMPT,
       }),
     );
-    expect(html).toContain('重新生成');
+    expect(html).toContain('刷新日程');
     expect(html).not.toContain('disabled');
     expect(OUTLINE_FORCE_PROMPT).toContain('尚未开始的计划');
     expect(OUTLINE_FORCE_PROMPT).toContain('确认的约定将保留');

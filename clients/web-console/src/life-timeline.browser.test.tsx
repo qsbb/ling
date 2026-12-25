@@ -489,7 +489,11 @@ async function openRoute(
     if (pathname === '/v1/life/timeline') {
       if (schedule) {
         schedule.calls.timelineReads += 1;
-        return route.fulfill(json(schedule.timeline(schedule.calls.timelineReads)));
+        const result = schedule.timeline(schedule.calls.timelineReads) as typeof TIMELINE | typeof EMPTY_TIMELINE;
+        return route.fulfill(json({...result, action: {
+          plan_day: '2026-11-07', position: 'today', revision: result.revision,
+          intent: result.plan_state === 'ready' ? 'review' : 'generate',
+        }}));
       }
       return route.fulfill(json(TIMELINE));
     }
@@ -841,25 +845,33 @@ describe('真实浏览器：手动生成日程', () => {
       const button = page.locator('[data-testid="tl-generate-button"]');
       await button.waitFor();
       expect(await button.getAttribute('data-action')).toBe('generate');
-      expect((await button.innerText()).trim()).toContain('生成今天的日程');
+      expect((await button.innerText()).trim()).toContain('生成日程');
       // 目标日是**她的计划日**（夹具的 display_date 是 11-08，故意不同）。
       expect(await button.getAttribute('data-target-day')).toBe('2026-11-07');
       await assertNoHorizontalOverflow(page, 'life 1440 生成条', ['page', 'timeline', 'generate']);
 
       // 双重点击：第二次点在禁用态上，不能变成第二次 POST。
+      expect(await page.locator('.life-today [data-testid="tl-generate-button"]').count()).toBe(1);
+      expect(await button.count()).toBe(1);
       await button.click();
+      await page.keyboard.press('Escape');
+      expect(await page.locator('[data-testid="tl-generate-confirm"]').count()).toBe(0);
+      expect(mock.calls.posts.length).toBe(0);
+      await button.click();
+      await page.locator('[data-testid="tl-generate-confirm-ok"]').click();
       await button.click({ force: true });
       // 202 之后按钮立刻进"已提交，正在生成…"并禁用（不是等轮询完才变）。
       await expect
         .poll(() => button.innerText(), { timeout: 5000 })
-        .toContain('已提交，正在生成');
+        .toContain('正在规划');
       expect(await button.isDisabled()).toBe(true);
       await expect
         .poll(() => mock.calls.posts.length, { timeout: 5000 })
         .toBe(1);
       expect(mock.calls.posts[0]).toEqual({
         plan_day: '2026-11-07',
-        force: false,
+        force: false, intent: 'generate', expected_revision: EMPTY_TIMELINE.revision,
+        expected_timezone: EMPTY_TIMELINE.actor_timezone,
         request_id: expect.any(String),
       });
 
@@ -867,7 +879,7 @@ describe('真实浏览器：手动生成日程', () => {
       await expect
         .poll(() => button.getAttribute('data-action'), { timeout: 15_000 })
         .toBe('regenerate');
-      expect((await button.innerText()).trim()).toContain('重新生成');
+      expect((await button.innerText()).trim()).toContain('刷新日程');
       expect(await page.locator('[data-testid="tl-generate-status"]').innerText()).toContain(
         '这一天的日程已经排好了',
       );
@@ -911,6 +923,7 @@ describe('真实浏览器：手动生成日程', () => {
       await assertNoHorizontalOverflow(page, 'life 375 生成条', ['page', 'timeline', 'generate']);
 
       await button.click();
+      await page.locator('[data-testid="tl-generate-confirm-ok"]').click();
       const status = page.locator('[data-testid="tl-generate-status"]');
       await expect
         .poll(() => status.innerText(), { timeout: 10_000 })

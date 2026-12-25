@@ -401,6 +401,7 @@ export function LifeNowPage({ onBack, liveActivity, practiceOwner = false }: {
         <LifeDay
           timeline={timeline}
           timelineFailed={timelineFailed}
+          onScheduleChange={setTimeline}
           rest={body.view}
           fallbackCurrent={activity?.current ?? null}
         />
@@ -429,12 +430,12 @@ export function LifeNowPage({ onBack, liveActivity, practiceOwner = false }: {
           <details className="life-full-schedule" data-testid="life-full-schedule">
             <summary>看看完整安排</summary>
             <div className="life-full-schedule__body">
-              <LifeTimelinePanel title="今天的安排" timeline={timeline} onTimelineChange={setTimeline} />
+              <LifeTimelinePanel embedded title="今天的安排" timeline={timeline} onTimelineChange={setTimeline} />
             </div>
           </details>
         ) : null}
         {practiceOwner && <BodyPanel {...body} />}
-        <LifeCalendarDisclosure />
+        <LifeCalendarDisclosure today={timeline} onTodayChange={setTimeline} />
         {practiceOwner && <WorkDisclosure syncVersion={syncVersion} />}
         <details
           className="life-full-schedule life-records-disclosure"

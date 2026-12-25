@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import { factOriginLabel, isSummarySegment, segmentEmptyText } from '../life/timelineModel';
 import type { ActivityResponse, LifeTimelineOut, LifeTimelineSegment } from '../types';
 import {
+  ScheduleHeader,
   activityName,
   currentScene,
   formatInZone,
@@ -108,6 +109,7 @@ function useSceneClock(now: Date | undefined, expiries: readonly (string | null 
 interface LifeDayProps {
   timeline: LifeTimelineOut | null;
   timelineFailed?: boolean;
+  onScheduleChange?: (value: LifeTimelineOut) => void;
   /**
    * 时间轴拿不到时的兜底来源：`/v1/activity` 的 current。
    *
@@ -128,7 +130,7 @@ interface LifeDayProps {
  * 以前这一块自己按 `state === 'completed'` 另筛了一遍「今天留下的片段」，
  * 与时间线里那两处的口径都不一样——同一件事在页面上有三种说法。
  */
-export function LifeDay({ timeline, timelineFailed = false, fallbackCurrent, rest, now }: LifeDayProps) {
+export function LifeDay({ timeline, timelineFailed = false, fallbackCurrent, rest, now, onScheduleChange }: LifeDayProps) {
   // 到期时刻跟着数据走：时间线里所有情景的有效期 + 兜底来源的那个。
   const at = useSceneClock(
     now,
@@ -216,10 +218,13 @@ export function LifeDay({ timeline, timelineFailed = false, fallbackCurrent, res
 
       {!timelineFailed && timeline ? (
         <section className="life-today" aria-labelledby="life-today-title">
-          <div className="life-section-heading">
-            <h2 id="life-today-title">今天</h2>
-            <time>{dayLabel(timeline.display_date)}</time>
-          </div>
+          {onScheduleChange && timeline.action?.position === 'today' ? (
+            <ScheduleHeader key={timeline.action.plan_day} timeline={timeline} onChange={onScheduleChange}
+              asleep={actualRest?.mode === 'sleep'}
+              heading={<><h2 id="life-today-title">今天</h2><time>{dayLabel(timeline.display_date)}</time></>} />
+          ) : <div className="life-section-heading">
+            <h2 id="life-today-title">今天</h2><time>{dayLabel(timeline.display_date)}</time>
+          </div>}
           {planned.length === 0 ? (
             <p className="life-day-empty" data-testid="life-day-empty">{segmentEmptyText(timeline)}</p>
           ) : (

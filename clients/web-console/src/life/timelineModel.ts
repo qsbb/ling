@@ -616,7 +616,7 @@ export function jobStateCopy(job: Pick<OutlineJobOut, 'state' | 'note'>): string
 
 export function outlineButtonLabel(action: 'generate' | 'regenerate', busy: boolean): string {
   if (busy) return '已提交，正在生成…';
-  return action === 'regenerate' ? '重新生成' : '生成今天的日程';
+  return action === 'regenerate' ? '刷新日程' : '生成日程';
 }
 
 export const OUTLINE_SUBMITTING_NOTE = '已提交，正在生成…';
@@ -640,6 +640,7 @@ export interface OutlineJobView {
   note: string;
   jobId: string | null;
   retryable?: boolean;
+  revision?: number;
 }
 
 export const OUTLINE_IDLE_VIEW: OutlineJobView = { phase: 'idle', note: '', jobId: null };
@@ -655,7 +656,7 @@ export function outlineViewFromJob(job: OutlineJobOut): OutlineJobView {
           : job.state === 'unchanged'
             ? 'unchanged'
             : 'failed';
-  return { phase, note: jobStateCopy(job), jobId: job.job_id };
+  return { phase, note: jobStateCopy(job), jobId: job.job_id, revision: job.revision };
 }
 
 export function outlineViewFromError(error: unknown): OutlineJobView {
@@ -679,6 +680,9 @@ export function outlineViewTerminal(view: OutlineJobView): boolean {
 export interface OutlineJobApi {
   createOutlineJob(body: {
     plan_day: string;
+    intent?: 'generate' | 'review';
+    expected_revision?: number;
+    expected_timezone?: string;
     force: boolean;
     request_id: string;
   }): Promise<OutlineJobOut>;
@@ -688,7 +692,8 @@ export interface OutlineJobApi {
 export interface OutlineSchedulerOptions {
   api: OutlineJobApi;
   onChange: (view: OutlineJobView) => void;
-  onSettled?: () => void;
+  scope?: { intent: 'generate' | 'review'; expected_revision: number; expected_timezone: string };
+  onSettled?: (result: OutlineJobView) => void;
   pollMs?: number;
   maxMs?: number;
   sleep?: (ms: number) => Promise<void>;
@@ -701,6 +706,7 @@ export interface OutlineScheduler {
   readonly pendingRequestId: string | null;
   submit(planDay: string, force: boolean): Promise<OutlineJobView>;
   retry(): Promise<OutlineJobView | null>;
+  resume(jobId: string): Promise<OutlineJobView>;
 }
 
 const defaultSleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
@@ -723,36 +729,39 @@ export function createOutlineScheduler(options: OutlineSchedulerOptions): Outlin
   const run = async (planDay: string, force: boolean, requestId: string): Promise<OutlineJobView> => {
     let job: OutlineJobOut;
     try {
-      job = await options.api.createOutlineJob({ plan_day: planDay, force, request_id: requestId });
+      job = await options.api.createOutlineJob({ plan_day: planDay, force, request_id: requestId, ...options.scope });
     } catch (error) {
       const view = emit(outlineViewFromError(error));
       pending = view.retryable ? { requestId, planDay, force } : null;
       return view;
     }
     pending = null;
-    let view = emit(outlineViewFromJob(job));
+    return watch(job.job_id, emit(outlineViewFromJob(job)));
+  };
 
-    if (!isOutlineTerminal(job.state) && job.job_id) {
+  const watch = async (jobId: string | null, initial: OutlineJobView): Promise<OutlineJobView> => {
+    let view = initial;
+    if (!outlineViewTerminal(view) && jobId) {
       const deadline = now() + maxMs;
       let pollFailed = false;
       while (now() < deadline) {
         await sleep(pollMs);
         try {
-          const next = await options.api.outlineJob(job.job_id);
+          const next = await options.api.outlineJob(jobId);
           view = emit(outlineViewFromJob(next));
           if (isOutlineTerminal(next.state)) break;
         } catch (error) {
-          view = emit(outlineViewFromError(error));
+          view = emit({ ...outlineViewFromError(error), jobId, note: '暂时查不到进度，请继续查询原任务。' });
           pollFailed = true;
           break;
         }
       }
       if (!pollFailed && !outlineViewTerminal(view)) {
-        view = emit({ phase: 'timeout', note: '还在生成，可以稍后刷新看看', jobId: job.job_id });
+        view = emit({ phase: 'timeout', note: '还在生成，可以稍后刷新看看', jobId });
       }
     }
 
-    options.onSettled?.();
+    if (outlineViewTerminal(view) || view.phase === 'timeout') options.onSettled?.(view);
     return view;
   };
 
@@ -775,6 +784,12 @@ export function createOutlineScheduler(options: OutlineSchedulerOptions): Outlin
       if (inFlight) return inFlight;
       const requestId = pending?.requestId ?? makeRequestId();
       return start(planDay, force, requestId);
+    },
+    resume(jobId) {
+      if (inFlight) return inFlight;
+      inFlight = watch(jobId, emit({ phase: 'polling', note: '正在查询进度…', jobId }))
+        .finally(() => { inFlight = null; });
+      return inFlight;
     },
     retry() {
       if (!pending) return Promise.resolve(null);

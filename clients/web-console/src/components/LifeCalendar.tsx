@@ -65,17 +65,22 @@ function EntryLabel({ entry }: { entry: CalendarEntry }) {
   return <><strong>{entry.title}</strong> <small>{state}</small></>;
 }
 
-export function LifeCalendarDisclosure() {
+interface CalendarSync {
+  today?: LifeTimelineOut | null;
+  onTodayChange?: (value: LifeTimelineOut) => void;
+}
+
+export function LifeCalendarDisclosure(props: CalendarSync) {
   const [open, setOpen] = useState(false);
   return (
     <details className="life-full-schedule" onToggle={event => setOpen(event.currentTarget.open)}>
       <summary>月历与固定日程</summary>
-      {open && <LifeCalendarPanel />}
+      {open && <LifeCalendarPanel {...props} />}
     </details>
   );
 }
 
-function LifeCalendarPanel() {
+function LifeCalendarPanel({today, onTodayChange}: CalendarSync) {
   const [month, setMonth] = useState<string>();
   const [data, setData] = useState<LifeCalendar | null>(null);
   const [error, setError] = useState('');
@@ -112,7 +117,7 @@ function LifeCalendarPanel() {
       if (live) { setData(null); setError(explainError(cause).reason); }
     });
     return () => { live = false; };
-  }, [month, change]);
+  }, [month, change, today?.revision]);
 
   useEffect(() => {
     if (!showDayTimeline || !selected) return;
@@ -122,7 +127,7 @@ function LifeCalendarPanel() {
     void api.lifeTimeline(selected).then(result => live && setDayTimeline(result))
       .catch(cause => { if (live) setDayError(explainError(cause).reason); });
     return () => { live = false; };
-  }, [showDayTimeline, selected, change]);
+  }, [showDayTimeline, selected, change, today?.revision]);
 
   function clear() {
     setEditing(undefined);
@@ -238,7 +243,21 @@ function LifeCalendarPanel() {
         {showDayTimeline ? '收起当天时间轴' : '查看当天时间轴'}
       </button>
       {showDayTimeline && (dayTimeline ?
-        <LifeTimelinePanel title="当天时间轴" timeline={dayTimeline} onTimelineChange={setDayTimeline} /> :
+        <>
+          {dayTimeline.action?.position === 'today' && (
+            <button type="button" className="ghost-button" onClick={() => {
+              const element = document.querySelector<HTMLElement>('.life-today [data-testid="tl-generate-button"]');
+              element?.scrollIntoView({block: 'center'});
+              element?.focus({preventScroll:true});
+            }}>回到今天</button>
+          )}
+          <LifeTimelinePanel key={dayTimeline.display_date} title="当天时间轴" timeline={dayTimeline}
+            onTimelineChange={next => {
+              if (next.display_date !== selected) return;
+              setDayTimeline(next);
+              if (next.display_date === today?.display_date) onTodayChange?.(next);
+            }} />
+        </> :
         <p role={dayError ? 'alert' : 'status'}>{dayError || '正在读取时间轴…'}</p>)}
     </section>
 
