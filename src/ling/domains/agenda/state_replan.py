@@ -38,6 +38,7 @@ from ling.domains.agenda.timeline import (
     load_day_plan,
     overlaps,
     plan_day_for,
+    plan_detail,
     reserve_behavior_call,
     resolve_plan_timezone,
     scope_movable,
@@ -91,6 +92,7 @@ class _Edit:
     end: datetime | None = None
     title: str | None = None
     kind: str | None = None
+    detail: str | None = None
 
 
 class _Conflict(ValueError):
@@ -126,6 +128,8 @@ def _parse(raw, targets, aliases, start, end):
             {"op", "based_on", "ref", "window"} if op == "move" else
             {"op", "based_on", "title", "kind", "window"} if op == "reserve_time" else None
         )
+        if op == "reserve_time" and required is not None and "detail" in item:
+            required.add("detail")
         if required is None or set(item) != required:
             raise _Conflict("op")
         refs = item["based_on"]
@@ -156,7 +160,7 @@ def _parse(raw, targets, aliases, start, end):
         title = " ".join(item["title"].split()) if isinstance(item["title"], str) else ""
         if not isinstance(kind, str) or kind not in MODEL_KINDS or not 1 <= len(title) <= 120 or find_claim_marker(title):
             raise _Conflict("reserve")
-        edits.append(_Edit(op, None, lo, hi, title, kind))
+        edits.append(_Edit(op, None, lo, hi, title, kind, plan_detail(item.get("detail"))))
     return payload["decision"], edits
 
 
@@ -249,7 +253,7 @@ def _render(observed, targets, now, end, timezone, persona, *, review=None):
         "只返回 JSON，decision=revise|keep|leave_open|need_info、items 数组和一句内部 reason；"
         "非 revise 的 items 必须为空。每项 based_on 是本次 facts 内代号数组。"
         "可用 release(ref,based_on)、move(ref,window,based_on)、"
-        "reserve_time(kind,title,window,based_on)，最多四项；不得猜代号，"
+        "reserve_time(kind,title,window,based_on，可选 detail 写一句具体下一步)，最多四项；不得猜代号，"
         "window 是同一时区带偏移的 ISO 时间对，左闭右开。可用 kind："
         + ", ".join(sorted(MODEL_KINDS)) + "\n"
         + json.dumps(material, ensure_ascii=False, separators=(",", ":"))
@@ -342,7 +346,8 @@ async def _apply(session, *, actor_id, plan, revision, edits, now, authored_refs
             id=seg_id, actor_id=actor_id, plan_id=plan.id,
             parent_id=prior.parent_id if prior else None, parent_key=prior.parent_key if prior else "",
             layer=prior.layer if prior else "block", kind=prior.kind if prior else e.kind,
-            title=prior.title if prior else e.title, place_id=prior.place_id if prior else None,
+            title=prior.title if prior else e.title, detail=prior.detail if prior else e.detail,
+            place_id=prior.place_id if prior else None,
             start_at=e.start, end_at=e.end, commitment_level="tentative", status="current",
             is_leaf=True, anchor_kind="", source="model", revision_created=revision + 1,
             source_event_ids=list(dict.fromkeys(refs)), visibility="actor_private",

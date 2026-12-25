@@ -828,7 +828,7 @@ describe('真实浏览器：手动生成日程', () => {
         ...TIMELINE,
         segments: [...TIMELINE.segments, {
           ...TIMELINE.segments[3]!,
-          segment_id: 'generated-reading',
+          segment_id: 'generated-reading', detail: '接着读上次标记的章节。',
           title: '读一会儿书',
           display_end_at: new Date(Date.now() + 60 * 60 * 1000).toISOString(),
         }],
@@ -886,6 +886,7 @@ describe('真实浏览器：手动生成日程', () => {
       expect(mock.calls.polls.length).toBeGreaterThanOrEqual(2);
       expect(mock.calls.timelineReads).toBeGreaterThanOrEqual(2); // 终态后重读了时间轴
       await expect.poll(() => page.locator('.life-today').innerText()).toContain('读一会儿书');
+      await expect.poll(() => page.locator('.life-today').innerText()).toContain('接着读上次标记的章节。');
 
       // 重排：点一下先出确认条，**没确认之前不发请求**。
       const before = mock.calls.posts.length;

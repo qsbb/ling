@@ -1321,6 +1321,7 @@ class LifeTimelineSegment(StrictModel):
     anchor_kind: str = Field(description="'' 可变段；sleep/commitment 是不可移动锚点")
     commitment_level: str = Field(description="tentative / confirmed")
     place_id: IdStr | None = None
+    detail: str | None = None
     title: str
     start_at: datetime
     end_at: datetime

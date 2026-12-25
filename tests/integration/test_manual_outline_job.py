@@ -762,3 +762,20 @@ async def test_page_review_preserves_existing_segments_and_receipt(logged_in, mo
     assert ((await logged_in.client.post(url, json=request)).json()["job_id"]) == job
     assert (await logged_in.client.post(url, json={**request, "expected_revision": 2})).status_code == 409
     assert router.calls == 2
+
+
+async def test_plan_step_survives_outline_and_review(logged_in, monkeypatch):  # noqa: F811
+    router, _ = _install_interfaces(logged_in, monkeypatch=monkeypatch)
+    day = TARGET_DAY
+    payload = json.loads(router._payload)
+    payload["segments"][1]["detail"] = "接着写上次没写完的函数"
+    router._payload = json.dumps(payload)
+    await _run_job((await _post(logged_in, plan_day=day)).json()["job_id"])
+    router._payload = json.dumps({"decision": "revise", "reason": "", "items": [{
+        "op": "reserve_time", "based_on": [], "kind": "leisure", "title": "整理相册",
+        "detail": "先挑两张旧照片", "window": [_iso(day, 960, TZ), _iso(day, 990, TZ)],
+    }]})
+    await _run_job((await _post(logged_in, plan_day=day, force=True)).json()["job_id"])
+    response = await logged_in.client.get("/v1/life/timeline", params={"date": day.isoformat()})
+    details = {s["detail"] for s in response.json()["segments"] if s.get("detail")}
+    assert details == {"接着写上次没写完的函数", "先挑两张旧照片"}

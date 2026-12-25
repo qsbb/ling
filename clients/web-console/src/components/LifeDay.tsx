@@ -236,7 +236,10 @@ export function LifeDay({ timeline, timelineFailed = false, fallbackCurrent, res
                     <time>{formatInZone(segment.display_start_at, timeline.display_timezone)}</time>
                     <span className="life-day-list__line"><i /></span>
                     <div>
-                      <strong>{segment.title}</strong>
+                      <div className="life-plan-copy">
+                        <strong>{segment.title}</strong>
+                        {segment.detail && <p className="life-plan-detail">{segment.detail}</p>}
+                      </div>
                       <span>{formatInZone(segment.display_end_at, timeline.display_timezone)} 前</span>
                     </div>
                   </li>

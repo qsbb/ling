@@ -278,6 +278,7 @@ function SegmentRow({ node, depth, bySegment, now, timeZone, timeline, collapsed
           {tag ? <span className="tl-seg__tag">{tag}</span> : null}
           {phase === 'now' ? <span className="tl-seg__now">此刻</span> : null}
         </div>
+        {segment.detail && <p className="life-plan-detail">{segment.detail}</p>}
         <div className="tl-seg__meta">
           <span>{layer}</span>
           <span>{sourceLabel(segment.source)}</span>

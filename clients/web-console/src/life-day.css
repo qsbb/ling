@@ -659,3 +659,6 @@
 .body-event summary { cursor: pointer; }
 .body-event p { margin: 6px 0; }
 .body-event time, .body-event small { color: var(--ink-soft); margin-right: 10px; font-variant-numeric: tabular-nums; }
+
+.life-plan-copy { min-width: 0; overflow-wrap: anywhere; }
+.life-plan-detail { margin: 3px 0; font-size: 13px; color: var(--ink-soft); line-height: 1.65; overflow-wrap: anywhere; }

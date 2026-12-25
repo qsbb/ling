@@ -2028,6 +2028,7 @@ export type TimelineLayer = 'block' | 'hour' | 'minute';
  * 裁剪后的值当成段的真实起止，也不要用 `start_at` 反推归属日（用 `plan_day`）。
  */
 export interface LifeTimelineSegment {
+  detail?: string | null;
   schema_version: string;
   segment_id: string;
   plan_id: string;

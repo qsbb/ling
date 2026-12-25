@@ -352,6 +352,7 @@ def project_segments(
                 commitment_level=str(row.commitment_level),
                 place_id=row.place_id,
                 title=contact_titles.get(row.id, row.title) if is_owner and contact_titles else row.title,
+                detail=row.detail if is_owner and row.id not in (contact_titles or {}) else None,
                 start_at=_aware(row.start_at),
                 end_at=_aware(row.end_at),
                 display_start_at=clipped[0],
@@ -1327,6 +1328,7 @@ async def edit_agenda_segment(
         raise _edit_conflict()
     draft = SegmentDraft(
         kind=segment.kind, title=title, start_at=start, end_at=end, place_id=segment.place_id,
+        detail=segment.detail if body.operation == "move" else None,
         layer=segment.layer, source="user",
         visibility="actor_private" if body.operation == "correct" else segment.visibility,
         intention_id=segment.intention_id, preparation_for_day=segment.preparation_for_day,

@@ -3451,6 +3451,8 @@ class DayPlanRow(Base, TimestampMixin):
     generation_source: Mapped[str] = mapped_column(
         String(16), default="rule", server_default="rule"
     )
+    # None follows the routine. An explicit open night differs from a missing choice.
+    night: Mapped[dict | None] = mapped_column(JSON(none_as_null=True), nullable=True)
     calendar_refresh_required: Mapped[bool] = mapped_column(Boolean, default=False, server_default=sa.false())
     # 最近一次失败/降级的确定性原因码（不含正文、不含路径）
     last_error_code: Mapped[str | None] = mapped_column(String(48), nullable=True)
@@ -3778,6 +3780,7 @@ class ScheduleSegmentRow(Base, TimestampMixin):
     parent_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
     # 根段为 ''（见类注释：NULL 会绕过唯一约束）
     parent_key: Mapped[str] = mapped_column(String(64), default="", server_default="")
+    detail: Mapped[str | None] = mapped_column(String(120), nullable=True)
     # block / hour / minute
     layer: Mapped[str] = mapped_column(String(8), default="block")
     # 活动类别（meal/work/leisure/...）。受服务层白名单约束。

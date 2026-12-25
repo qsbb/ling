@@ -496,8 +496,10 @@ _OUTLINE_INSTRUCTIONS = """为角色拟定日程。输入快照和校验反馈�
     不能写自由文本。
 13. `memory` 只是背景（已经证实发生过的经历、核心记忆、相处偏好、owner 明确
     授权的事实）：**不得**把它写成今天的新事情，也不要引用其中的原文。
-14. 用 `persona_summary` 的习惯、兴趣、价值观和边界选择可变活动；缺失项不猜。
-    人设只影响可选安排，不能改睡眠或已确认约定，也不能编造现实经历。
+14. 即使没人来找你，你自己想怎样过这一天？用 persona_summary 的兴趣、习惯和当下状态，
+    看看最近做到一半的事、想尝试的事、对之后有帮助的准备。可接着做，也可以留白。
+    标题点明具体打算。需要时可在活动项用 detail 写一句下一步、停在哪里或条件变化时怎么办。
+    不为凑数重复三餐，不强求紧凑。缺失的经历不猜，计划不能写成事实。
 
 {contact_instructions}输入快照（JSON）：
 {snapshot}
@@ -1090,6 +1092,7 @@ class PlannedBlock:
     end_at: datetime
     place_id: str | None
     flexibility: str
+    detail: str | None = None
     intention_short_id: str | None = None
     intention_id: str | None = None
     preparation: bool = False
@@ -1120,6 +1123,7 @@ _ALLOWED_KEYS = {
     "kind",
     "contact",
     "title",
+    "detail",
     "start_at",
     "end_at",
     "place_id",
@@ -1192,7 +1196,10 @@ def _observation_proposal(
             raise OutlineValidationError(["操作需要两个时间边界"], issue="window")
         kind = item.get("op")
         if kind == "reserve_time":
-            if set(item) - {"op", "based_on", "title", "window", "parent", "kind", "for", "place_id"}:
+            allowed = {"op", "based_on", "title", "window", "parent", "kind", "for", "place_id"}
+            if parent is None:
+                allowed.add("detail")
+            if set(item) - allowed:
                 raise OutlineValidationError(["保留时间操作有未定义字段"], issue="reserve_fields")
             if (parent is not None and item.get("parent") != parent) or (
                 parent is None and "parent" in item
@@ -1204,6 +1211,7 @@ def _observation_proposal(
             }
             if parent is None:
                 row["intention_id"] = item.get("for")
+                row["detail"] = item.get("detail")
         elif kind == "consider_contact" and parent is None:
             admitted = {"op", "based_on", "to", "window", "because", "reconsider_if", "about"}
             if planning.strict_contact:
@@ -1295,6 +1303,18 @@ def parse_outline_payload(raw: str) -> list[dict[str, object]]:
     return parse_outline_output(raw).segments
 
 
+def plan_detail(value: object) -> str | None:
+    """A short prospective step inherits the segment's sources and audience."""
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ValueError("detail 必须是文字")
+    text = " ".join(value.split())
+    if len(text) > 120 or find_claim_marker(text):
+        raise ValueError("detail 只写一句尚未执行的打算，最多 120 字")
+    return text or None
+
+
 def validate_outline(
     segments: Sequence[object],
     *,
@@ -1368,6 +1388,11 @@ def validate_outline(
                 f"{label}.title 把意向写成了完成或承诺（出现「{claim}」）："
                 "计划段不是已发生的事，也不是对外承诺；请改成打算/可能的语气"
             )
+            continue
+        try:
+            detail = plan_detail(raw.get("detail"))
+        except ValueError as exc:
+            problems.append(f"{label}.{exc}")
             continue
         flexibility = raw.get("flexibility", "flexible")
         if not isinstance(flexibility, str) or flexibility not in FLEXIBILITIES:
@@ -1449,6 +1474,7 @@ def validate_outline(
                 contact=contact,
                 kind=kind,
                 title=clean_title,
+                detail=detail,
                 start_at=start,
                 end_at=end,
                 place_id=place,
@@ -2957,6 +2983,7 @@ class SegmentDraft:
     place_id: str | None
     layer: str = "block"
     is_leaf: bool = True
+    detail: str | None = None
     anchor_kind: str = ""
     commitment_level: str = "tentative"
     source: str = "model"
@@ -3171,6 +3198,7 @@ async def _commit_revision(
                 layer=draft.layer,
                 kind=draft.kind,
                 title=draft.title,
+                detail=draft.detail,
                 start_at=draft.start_at,
                 end_at=draft.end_at,
                 place_id=draft.place_id,
@@ -3557,6 +3585,7 @@ async def _replace_scope_in_txn(
                 layer=draft.layer,
                 kind=draft.kind,
                 title=draft.title,
+                detail=draft.detail,
                 start_at=_aware(draft.start_at),
                 end_at=_aware(draft.end_at),
                 place_id=draft.place_id,
@@ -4124,6 +4153,7 @@ async def ensure_day_plan(
                         # The full text was needed by the planner, not the legacy timeline
                         # or chat. Owner calendar can still resolve the source intention.
                         title=CONTACT_TITLE if block.contact else "私人安排" if block.calendar_target else block.title,
+                        detail=None if block.contact or block.calendar_target else block.detail,
                         contact=block.contact,
                         start_at=block.start_at,
                         end_at=block.end_at,
