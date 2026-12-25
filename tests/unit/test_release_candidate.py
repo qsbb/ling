@@ -220,7 +220,7 @@ def _needs(mode):
         ("reuse", "push"),
     ],
 )
-def test_collect_only_records_a_manual_build(workspace, monkeypatch, mode, event):
+def test_collect_only_records_a_manual_build(preview, workspace, monkeypatch, mode, event):
     monkeypatch.setenv("GITHUB_EVENT_NAME", event)
     monkeypatch.setenv("GITHUB_REF_TYPE", "branch" if event == "workflow_dispatch" else "tag")
     monkeypatch.setenv("NEEDS", json.dumps(_needs(mode)))
@@ -382,3 +382,21 @@ def test_main_gate_requires_exact_evidence(main_workflow, case):
         jobs[-1] = jobs[0]
     with pytest.raises(ValueError):
         candidate.main_gate("ci", SHA, 43)
+
+
+@pytest.mark.parametrize("case", ["later_failure", "digest", "run"])
+def test_preview_is_rechecked_at_collection(preview, workspace, monkeypatch, case):
+    candidate.plan()
+    needs = _needs("reuse")
+    needs["verify"]["outputs"].update(_outputs(workspace))
+    if case == "later_failure":
+        preview["run"]["conclusion"] = "failure"
+    elif case == "digest":
+        needs["verify"]["outputs"]["api"] = "sha256:" + "3" * 64
+    else:
+        needs["verify"]["outputs"]["source"] = "42"
+    workspace.unlink()
+    monkeypatch.setenv("NEEDS", json.dumps(needs))
+    with pytest.raises(ValueError):
+        candidate.collect()
+    assert not workspace.exists()

@@ -339,6 +339,18 @@ def collect() -> None:
         )
         api, updater = info["api"], info["updater"]
         check_pair(api, updater)
+        require(
+            env["GITHUB_REPOSITORY"] == REPO
+            and env["GITHUB_RUN_ATTEMPT"] == "1"
+            and env["GITHUB_WORKFLOW_SHA"] == env["GITHUB_SHA"],
+            "预演来源变化",
+        )
+        refreshed = find_candidate(env["GITHUB_SHA"], info["version"], int(env["GITHUB_RUN_ID"]))
+        require(
+            (str(refreshed["run"]), refreshed["api"], refreshed["updater"])
+            == (info["source"], api, updater),
+            "预演凭据已变化",
+        )
         print(f"已验证的候选来自运行 {info['source']}")
     else:
         gates = {k: info[k] for k in MAIN if info.get(k)}
