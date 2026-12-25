@@ -12,6 +12,7 @@ from typing import Any
 
 from ling.updates import protocol
 
+from . import git_environment
 from .git_source import MANIFEST, GitSource, Refused, manifest, run
 
 # Probe the same working directory and module resolution used at boot.
@@ -46,6 +47,9 @@ class ComposeRuntime:
         self.original = config["initial_commit"]
         self.managed = False
         self.guarded = False
+        self.chain: list[dict[str, Any]] = []
+        self.shapes: dict[str, str] = {}
+        self.next_commit = ""
         self.boot = source.root / "startup"
         self.initial = Path(config["initial_snapshot"])
         self.api_url = f"http://127.0.0.1:{int(config['port'])}"
@@ -61,6 +65,7 @@ class ComposeRuntime:
         if self._initial_mount(rev):
             return self.base
         snap = self.source.path(rev)
+        environment = git_environment.record(self.source, rev)
         overrides = {}
         for role in ("api", "worker"):
             service: dict[str, Any] = {
@@ -73,6 +78,8 @@ class ComposeRuntime:
                 },
                 "volumes": [f"{snap}:/app:ro"],
             }
+            if environment:
+                service["image"] = environment["image"]
             if self.guarded:
                 service["entrypoint"] = ["python", "-I", "-B", "/run/ling-boot/git_boot.py"]
                 service["command"] = [role]
@@ -129,10 +136,11 @@ class ComposeRuntime:
                 m.get("Name") == volume and m["Destination"] == "/data" for m in live["Mounts"]
             ):
                 raise Refused("runtime")
+            env = git_environment.record(self.source, rev)
             if (
-                spec["image"] != live["Config"]["Image"]
+                spec["image"] != (env["image"] if env else live["Config"]["Image"])
                 or run("docker", "image", "inspect", "--format", "{{.Id}}", spec["image"])
-                != live["Image"]
+                != (env["image"] if env else live["Image"])
                 or (not attaching and spec["entrypoint"] != live["Config"]["Entrypoint"])
                 or (not attaching and spec["command"] != live["Config"]["Cmd"])
             ):
@@ -233,6 +241,7 @@ class ComposeRuntime:
         snap = self.path(rev)
         if not self._initial_mount(rev):
             self.source.verify(rev)
+        env = git_environment.record(self.source, rev)
         expected = [
             rev,
             "/app/src/ling/__init__.py",
@@ -242,6 +251,21 @@ class ComposeRuntime:
         ]
         for role in ("api", "worker"):
             c = self._container(role)
+            if env and c["Image"] != env["image"]:
+                raise Refused("dependencies")
+            if (
+                env.get("version")
+                and run(
+                    "docker",
+                    "exec",
+                    c["Id"],
+                    "python",
+                    "-c",
+                    "import importlib.metadata as m,ling; print(m.version('ling'),ling.__version__)",
+                )
+                != env["version"] + " " + env["version"]
+            ):
+                raise Refused("version")
             if not c["State"]["Running"] or c["State"].get("Health", {}).get("Status") != "healthy":
                 raise Refused("runtime")
             if not any(

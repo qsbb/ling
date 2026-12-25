@@ -15,7 +15,7 @@ from typing import Any
 from ling.updates import git_channel as channel
 from ling.updates import git_repository, protocol
 
-from . import git_backup, git_chain, git_plan, git_schema
+from . import git_backup, git_chain, git_environment, git_plan, git_schema
 from .git_progress import progress
 from .git_runtime import ComposeRuntime
 from .git_source import INPUTS, GitSource, Refused, manifest
@@ -257,12 +257,17 @@ class Executor:
                 git_backup.RecoveryPoint(self.runtime, current)
             info.update(migration=git_schema.AFTER, web_changed=True)
             return info, "daily"
-        kind = git_plan.classify(self.source, current, target)
-        if (
-            kind == "schema"
-            and git_schema.valid_head(self.guard.get("schema"))
-            and git_plan.classify(self.source, current, target, without_chain=True) == "fast"
-        ):
+        if not git_schema.valid_head(self.guard.get("schema")):
+            kind = git_plan.classify(self.source, current, target)
+        else:
+            try:
+                impact, kind = git_plan.managed(self.source, current, target)
+            except Refused as exc:
+                return info, exc.code
+            info.update(impact)
+            if kind == "schema_unknown":
+                return info, "schema"
+        if kind == "schema" and git_schema.valid_head(self.guard.get("schema")):
             try:
                 chain = git_chain.plan(
                     self.source,
@@ -285,6 +290,15 @@ class Executor:
                 info["unchanged"] = True
                 return info, "unchanged"
         return info, kind
+
+    def _decision(self, kind: str, info: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "kind": kind,
+            "scope": self._scope(),
+            "chain": self.runtime.chain,
+            "info": info,
+            "image": self.config.get("runtime_images", {}).get(self.runtime.next_commit),
+        }
 
     def _pin(self, target: str, *, fetch: bool = False) -> None:
         self.failure = "fetch"
@@ -382,7 +396,15 @@ class Executor:
     def _prepare(self, old: str, target: str, info: dict[str, Any]) -> None:
         self.emit("building" if info["web_changed"] else "preparing", **info)
         self.failure = "build" if info["web_changed"] else "prepare"
-        self.source.prepare(target, None if info["web_changed"] else old)
+        if (
+            info.get("runtime_changed")
+            or info.get("builder_changed")
+            or git_environment.record(self.source, old)
+        ):
+            self.failure = "dependencies"
+            git_environment.prepare(self.runtime, old, target, info)
+        else:
+            self.source.prepare(target, None if info["web_changed"] else old)
         self.view["cache_hit"] = self.source.cache_hit
 
     def process(self, body: dict[str, Any]) -> None:
@@ -422,6 +444,9 @@ class Executor:
                     subjects=[],
                     count=0,
                     web_changed=False,
+                    runtime_changed=False,
+                    builder_changed=False,
+                    target_version=None,
                     migration_count=0,
                     migration=None,
                     unchanged=False,
@@ -438,6 +463,9 @@ class Executor:
                 subjects=[],
                 count=0,
                 web_changed=False,
+                runtime_changed=False,
+                builder_changed=False,
+                target_version=None,
                 migration_count=0,
                 migration=None,
                 unchanged=False,
@@ -461,7 +489,7 @@ class Executor:
                 candidate = self.source.check_tip()
                 self.failure = "runtime"
                 info, kind = self._plan(old, candidate)
-                self.accepted = {"kind": kind, "scope": self._scope(), "chain": self.runtime.chain}
+                self.accepted = self._decision(kind, info)
                 self.view.update(info, checked_at=protocol.iso_now(), target=candidate)
                 if action == "catalog" and not self.guard.get("bridge"):
                     self.view["releases"] = self._catalog(old)
@@ -482,11 +510,7 @@ class Executor:
                 self._pin(target)
                 self.failure = "runtime"
                 info, kind = self._plan(old, target)
-                if self.accepted != {
-                    "kind": kind,
-                    "scope": self._scope(),
-                    "chain": self.runtime.chain,
-                }:
+                if self.accepted != self._decision(kind, info):
                     raise Refused("changed")
                 if (action, kind) not in (
                     ("apply", "fast"),

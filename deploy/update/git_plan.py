@@ -33,14 +33,10 @@ def _installed(source: GitSource, target: str, name: str) -> bool:
     return source.git("ls-tree", target, "--", name) == f"100644 blob {digest}\t{name}"
 
 
-def classify(
-    source: GitSource, old: str, target: str, *, bridge: bool = False, without_chain: bool = False
-) -> str:
+def classify(source: GitSource, old: str, target: str, *, bridge: bool = False) -> str:
     """Return fast, daily, or a precise refusal code. Never infer DDL safety from a filename."""
     diff = source.git("diff", "-z", "--no-renames", "--name-only", old, target, "--", *PROTECTED)
     paths = set(filter(None, diff.split("\0")))
-    if without_chain:
-        paths = {path for path in paths if not path.startswith("migrations/versions/")}
     if not paths:
         return "fast"
     daily = (
@@ -114,3 +110,40 @@ def make_bridge(source: GitSource, target: str) -> str:
         )
         git("update-ref", "refs/ling/bridges/" + bridge, bridge)
         return bridge
+
+
+def managed(source: GitSource, old: str, target: str) -> tuple[dict, str]:
+    """Inspect all affected inputs together, including changes spanning multiple layers."""
+    from . import git_environment as env
+
+    paths = set(
+        filter(
+            None,
+            source.git(
+                "diff", "-z", "--no-renames", "--name-only", old, target, "--", *PROTECTED
+            ).split("\0"),
+        )
+    )
+    kind = "fast"
+    for name in sorted(paths):
+        if name.startswith("deploy/") and name.endswith(".md"):
+            continue
+        if name.startswith(("deploy/update/", "deploy/backup/")) or name in {
+            "deploy/web_manifest.py",
+            "deploy/Dockerfile.api",
+            "deploy/configure_apt_mirror.py",
+            "deploy/entrypoint.sh",
+        }:
+            if not _installed(source, target, name):
+                return {}, "host_tool"
+        elif name.startswith("migrations/versions/"):
+            kind = "schema"
+        elif name.startswith("migrations/") or name == "alembic.ini":
+            return {}, "schema_unknown"
+        elif name.startswith("contracts/"):
+            return {}, "contract"
+        elif name not in env.RUNTIME | env.WEB_FILES:
+            return {}, "deployment"
+    if not paths:
+        return {}, kind
+    return env.changes(source, target, paths), kind
