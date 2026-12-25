@@ -145,7 +145,7 @@ def test_queue_rechecks_after_preparation_and_clears_status(tmp_path, monkeypatc
     inst = Installation(tmp_path, monkeypatch)
     target = inst.commit("src/app.py", "new")
     inst.worker.guard = {"schema": "0172_daily_planning"}
-    states = iter(["pending", "passed", "failed", "unknown"])
+    states = iter(["pending", "passed", "failed", "unknown", "unknown"])
     monkeypatch.setattr(checks, "github", lambda sha, web: next(states))
     monkeypatch.setattr(git_repository, "DEFAULT", inst.source.remote)
     view = inst.step("check", "available")
@@ -155,6 +155,8 @@ def test_queue_rechecks_after_preparation_and_clears_status(tmp_path, monkeypatc
     assert failed["message"] == channel.REASONS["checks_failed"]
     assert failed["checks"] == "failed" and inst.runtime.live == inst.base
     inst.config.clear()
+    assert inst.step("check", "blocked")["checks"] == "failed"
+    inst.commit("src/app.py", "different")
     assert inst.step("check", "available")["checks"] == "unknown"
 
 
@@ -175,3 +177,52 @@ def test_protected_changes_block_without_proof_and_accept_after_verification(tmp
     monkeypatch.setattr(checks, "github", lambda *_: "passed")
     view = inst.step("check", "available")
     assert view["checks"] == "passed" and view["target"] == target and view["can_apply"]
+
+
+@pytest.mark.parametrize("web", [False, True])
+def test_known_failure_survives_unavailable_job_details_and_retries(ci, web, tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    run, _ = ci
+    run["conclusion"] = "failure"
+
+    class Offline:
+        def __call__(self, *args):
+            raise TimeoutError()
+
+    source = SimpleNamespace(
+        root=tmp_path, remote=git_repository.DEFAULT, branch="main", git=lambda *_: ""
+    )
+    with monkeypatch.context() as context:
+        context.setattr(checks, "_jobs", Offline())
+        assert checks.github(SHA, web) == "failed"
+        assert checks.assess(source, "b" * 40, SHA, web, {}) == ("failed", "checks_failed")
+        context.setattr(checks, "_get", Offline())
+        for after_rollback in (web, not web):
+            assert checks.assess(source, "c" * 40, SHA, after_rollback, {SHA: source.remote}) == (
+                "failed",
+                "checks_failed",
+            )
+    run["conclusion"] = "success"
+    assert checks.assess(source, "b" * 40, SHA, web, {}) == ("passed", "")
+    monkeypatch.setattr(checks, "_get", Offline())
+    assert checks.assess(source, "b" * 40, SHA, web, {}) == ("unknown", "")
+
+
+def test_backend_pass_does_not_erase_outstanding_web_failure(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    source = SimpleNamespace(
+        root=tmp_path, remote=git_repository.DEFAULT, branch="main", git=lambda *_: ""
+    )
+    states = iter(["failed", "passed", "unknown", "passed", "unknown"])
+    monkeypatch.setattr(checks, "github", lambda *_: next(states))
+
+    def check(web):
+        return checks.assess(source, "b" * 40, SHA, web, {})
+
+    assert check(True) == ("failed", "checks_failed")
+    assert check(False) == ("passed", "")
+    assert check(True) == ("failed", "checks_failed")
+    assert check(True) == ("passed", "")
+    assert check(False) == ("unknown", "")

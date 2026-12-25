@@ -88,6 +88,7 @@ def _jobs(sha: str, run: int, attempt: int, web: bool) -> str:
 def github(sha: str, web: bool) -> str:
     if not protocol.is_full_commit(sha):
         return "unknown"
+    fallback = "unknown"
     try:
         page = _get(f"workflows/ci.yml/runs?head_sha={sha}&event=push&branch=main&per_page=2")
         if page["total_count"] != 1:
@@ -107,6 +108,16 @@ def github(sha: str, web: bool) -> str:
             or attempt <= 0
         ):
             return "unknown"
+        if row["status"] == "completed" and row["conclusion"] in (
+            "failure",
+            "timed_out",
+            "action_required",
+        ):
+            # Only a complete successful backend matrix can isolate a failure
+            # to an irrelevant web job. A second request may itself time out.
+            if web or row["conclusion"] != "failure":
+                return "failed"
+            fallback = "failed"
         result = _jobs(sha, run, attempt, web)
         if result == "failed":
             return result
@@ -114,16 +125,31 @@ def github(sha: str, web: bool) -> str:
             return "pending"
         if row["conclusion"] not in ("success", "failure"):
             return "unknown"
-        if row["conclusion"] == "failure" and (web or result != "passed"):
+        if row["conclusion"] == "failure" and result != "passed":
             return "failed"
         return result
     except (OSError, http.client.HTTPException, KeyError, TypeError, ValueError, RecursionError):
-        return "unknown"
+        return fallback
 
 
 def assess(source: GitSource, old: str, target: str, web: bool, validated: dict) -> tuple[str, str]:
     official = source.remote == git_repository.DEFAULT and source.branch == "main"
     result = github(target, web) if official else "unknown"
+    if official and protocol.is_full_commit(target):
+        # Remember a rejection across retries, network outages and restarts.
+        # A pass is always fetched live. Never authorize a switch from cache.
+        backend = source.root / f"{target}.backend.rejected.json"
+        combined = source.root / f"{target}.web.rejected.json"
+        if result == "failed":
+            protocol.atomic_write_json(combined if web else backend, {"target": target}, mode=0o600)
+        elif result == "passed":
+            protocol.remove_file(backend)
+            if web:
+                protocol.remove_file(combined)
+        elif backend.exists() or combined.exists():
+            # A rollback can change the requested groups for the very same SHA.
+            # Only a fresh result can establish that a failure is unrelated.
+            result = "failed"
     if result == "failed":
         return result, "checks_failed"
     if result == "passed":
