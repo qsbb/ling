@@ -14,7 +14,7 @@ import { InstallPlan, ReleaseHeader } from './ReleaseSurface';
 const stages: Record<GitUpdateState, string> = {
   staged: '回退文件已准备', offline: '更新服务离线', idle: '尚未检查更新', checking: '正在检查分支…',
   current: '已是最新版本', available: '发现新提交', blocked: '暂时无法更新',
-  upgrade_ready: '日程可以按项刷新了', stopping: '正在暂停收发…', backing_up: '正在创建备份…',
+  upgrade_ready: '这次更新将升级日程', stopping: '正在暂停收发…', backing_up: '正在创建备份…',
   drilling: '正在验证备份能否恢复…', migrating: '正在升级日程数据…', starting: '正在检查启动条件…',
   maintenance: '升级结果待核对',
   preparing: '正在准备源码…', building: '正在构建网页…', switching: '正在切换服务…',
@@ -30,7 +30,7 @@ async function progress(task: string, signal: AbortSignal): Promise<GitUpdateSta
   });
   if (!response.ok) return null;
   const { stage } = await response.json();
-  return ['stopping', 'backing_up', 'drilling', 'migrating', 'starting'].includes(stage) ? stage : null;
+  return ['stopping', 'backing_up', 'drilling', 'migrating', 'starting', 'maintenance'].includes(stage) ? stage : null;
 }
 
 function conclusion(view: GitUpdateView) {
@@ -101,7 +101,8 @@ export function GitUpdatePage({ onBack, initial, owner }: Props) {
           const stage = await progress(task.current, controller.signal).catch(() => null);
           if (!alive) return;
           if (stage) {
-            setView(old => old && ({ ...old, state: stage, busy: true, queued: false, online: true,
+            setView(old => old && ({ ...old, state: stage, busy: stage !== 'maintenance', queued: false, online: true,
+              message: stage === 'maintenance' ? '服务已暂停，请管理员核对原任务后继续。' : null,
               action: 'upgrade', can_upgrade: false, can_configure: false, can_check: false,
               can_rollback: false, can_catalog: false, can_apply: false }));
             setConnection('');
@@ -235,7 +236,8 @@ export function GitUpdatePage({ onBack, initial, owner }: Props) {
             <h2 role="status" aria-live="polite">{heading}</h2>
             {upgrade && <p className="up-impact">
               {view.schema === daily ? '已保留两个新字段。将直接切换程序，不重复迁移。' :
-                '切换时会暂停收发，备份并验证后新增两个日程字段。原有日程保留。'}
+                '备份并验证后新增两个日程字段，保留原有日程。'}
+              切换时会暂停收发，部分平台可能漏收消息。
               启用后不能直接回退到旧版。
             </p>}
             <div className="up-line">
@@ -276,7 +278,7 @@ export function GitUpdatePage({ onBack, initial, owner }: Props) {
           <details>
             <summary>查看更新详情 · {view.count} 次提交</summary>
             <p>{view.schema === daily ? '当前数据库已是 0172。' :
-              '数据库 0171 → 0172。验证恢复点后再迁移，期间部分平台可能无法补收消息。'}
+              '数据库 0171 → 0172。验证恢复点后再迁移。'}
               若新程序已开始收发，系统不会用旧备份覆盖新消息。</p>
             <ul>{view.subjects.map((subject, i) => <li key={i}><Mark name="commit" size={16} /><span>{subject}</span></li>)}</ul>
           </details>

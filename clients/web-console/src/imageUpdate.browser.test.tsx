@@ -597,6 +597,7 @@ describe('Git 源码更新', () => {
         can_upgrade: true, bridge: true,
       };
       let reconnect = false;
+      let progressStage = 'drilling';
       try {
         await page.route('**/v1/version/git-update*', async route => {
           if (route.request().method() === 'POST') {
@@ -605,7 +606,7 @@ describe('Git 源码更新', () => {
           }
           if (route.request().url().endsWith('-progress')) {
             expect(route.request().headers()['x-ling-task']).toBe(generation);
-            return route.fulfill({ json: { stage: 'drilling' } });
+            return route.fulfill({ json: { stage: progressStage } });
           }
           if (requests.length && !reconnect) return route.abort();
           return route.fulfill({ json: !reconnect ? state : {
@@ -625,6 +626,11 @@ describe('Git 源码更新', () => {
         await page.getByText('正在验证备份能否恢复…').waitFor();
         expect(await button('检查更新').isDisabled()).toBe(true);
         expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
+        progressStage = 'maintenance';
+        await page.getByText('升级结果待核对').waitFor();
+        await page.getByText(/请管理员核对原任务/).waitFor();
+        expect(await button('备份并更新').count()).toBe(0);
+        expect(await button('检查更新').isDisabled()).toBe(true);
         reconnect = true;
         await button('刷新页面').waitFor();
         await page.getByText('不可回退').waitFor();
