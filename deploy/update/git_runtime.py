@@ -219,11 +219,21 @@ class ComposeRuntime:
                 raise Refused("stopped")
 
     def wait_checked(self, rev: str, task: str) -> None:
+        environment = git_environment.record(self.source, rev)
         for role in ("api", "worker"):
             deadline = time.monotonic() + 45
             marker = f"LING_SOURCE_CHECKED {role} {rev} {task}"
             while True:
                 container = self._container(role)
+                if environment and container["Image"] != environment["image"]:
+                    raise Refused("dependencies")
+                if container["Config"]["Labels"].get("local.ling.source.commit") != rev or not any(
+                    m["Destination"] == "/app"
+                    and m["Source"] == str(self.path(rev))
+                    and not m["RW"]
+                    for m in container["Mounts"]
+                ):
+                    raise Refused("runtime")
                 if not any(
                     m["Destination"] == "/run/ling-boot"
                     and not m["RW"]

@@ -28,7 +28,7 @@ RUNTIME = {
 WEB_FILES = {WEB + "/package.json", WEB + "/pnpm-lock.yaml"}
 
 
-def changes(source: GitSource, target: str, paths: set[str]) -> dict[str, Any]:
+def changes(source: GitSource, old: str, target: str, paths: set[str]) -> dict[str, Any]:
     flags: dict[str, Any] = {}
     if not paths.intersection(RUNTIME | WEB_FILES):
         return flags
@@ -56,6 +56,10 @@ def changes(source: GitSource, target: str, paths: set[str]) -> dict[str, Any]:
     flags["target_version"] = version
     flags["runtime_changed"] = bool(paths & RUNTIME)
     flags["builder_changed"] = bool(paths & WEB_FILES)
+    if paths & WEB_FILES == {WEB + "/package.json"}:
+        before = json.loads(source.blob(old, WEB + "/package.json"))
+        if isinstance(before, dict) and {**before, "version": version} == package:
+            flags["builder_changed"] = False
     return flags
 
 
@@ -119,15 +123,34 @@ def _runtime(rt: ComposeRuntime, target: str, version: str) -> str:
             raise Refused("dependencies")
         run("docker", "pull", pinned, timeout=1800)
         return run("docker", "image", "inspect", "--format", "{{.Id}}", pinned)
-    # Use the installed recipe. The build context contains the checked-out
-    # snapshot only, never the live .env, checkout metadata, or Docker socket.
-    return _build(
-        DEPLOY / "Dockerfile.api",
-        source.path(target),
-        "--build-arg",
-        "LING_COMMIT=" + target,
-        "--build-arg",
-        "LING_VERSION=" + version,
+    with tempfile.TemporaryDirectory(dir=source.root) as tmp:
+        recipe = Path(tmp) / "Dockerfile.api"
+        recipe.write_text(runtime_recipe())
+        return _build(
+            recipe,
+            source.path(target),
+            "--build-arg",
+            "LING_COMMIT=" + target,
+            "--build-arg",
+            "LING_VERSION=" + version,
+        )
+
+
+def runtime_recipe() -> str:
+    # Supply the verified output in a scratch stage. The same downstream
+    # Dockerfile verifies the manifest, installs the wheel and checks pip.
+    recipe = (DEPLOY / "Dockerfile.api").read_text()
+    start = "FROM --platform=$BUILDPLATFORM node:22-slim AS web"
+    end = "FROM ${LING_PYTHON_BASE} AS runtime-dependencies"
+    if (
+        recipe.count(start) != 1
+        or recipe.count(end) != 1
+        or recipe.index(start) >= recipe.index(end)
+    ):
+        raise Refused("host_tool")
+    return (
+        recipe.partition(start)[0] + "FROM scratch AS web\n"
+        "COPY web/ /web/dist/\n" + end + recipe.partition(end)[2]
     )
 
 
@@ -204,9 +227,19 @@ def prepare(rt: ComposeRuntime, old: str, target: str, info: dict[str, Any]) -> 
     source.prepare(target, None if info["web_changed"] else old)
     if info.get("runtime_changed"):
         version = info["target_version"]
+        requested = rt.config.get("runtime_images", {}).get(target, "")
         if not saved:
-            env.update(image=_runtime(rt, target, version), version=version, origin=target)
-        if env.get("origin") != target or env.get("version") != version:
+            env.update(
+                image=_runtime(rt, target, version),
+                version=version,
+                origin=target,
+                reference=requested,
+            )
+        if (
+            env.get("origin") != target
+            or env.get("version") != version
+            or env.get("reference") != requested
+        ):
             raise Refused("dependencies")
     if env.get("origin"):
         probe(rt, target, env, active["image"])

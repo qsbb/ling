@@ -150,4 +150,4 @@ def managed(source: GitSource, old: str, target: str) -> tuple[dict, str]:
             return {}, "deployment"
     if not paths:
         return {}, kind
-    return env.changes(source, target, paths), kind
+    return env.changes(source, old, target, paths), kind
