@@ -25,7 +25,7 @@ export function CoreMemorySection({
   onReload,
 }: CoreMemorySectionProps): React.ReactElement {
   const items = state.data?.items ?? [];
-  const limit = state.data?.limit ?? 20;
+  const limit = state.data?.limit;
   const [form, setForm] = useState<{
     label: string;
     text: string;
@@ -48,7 +48,7 @@ export function CoreMemorySection({
     () => items.find((item) => item.label === trimmedLabel) ?? null,
     [items, trimmedLabel],
   );
-  const atLimit = items.length >= limit;
+  const atLimit = limit != null && limit > 0 && items.length >= limit;
   const blockedByLimit = atLimit && !conflict;
   const canSubmit =
     trimmedLabel.length > 0 &&
@@ -119,7 +119,7 @@ export function CoreMemorySection({
           {state.status === 'ok' ? (
             <>
               <span className="mem-muted" data-testid="mem-core-count">
-                {items.length} / {limit} 条
+                {items.length}{limit != null && limit > 0 ? ' / ' + limit : ''} 条
               </span>
               <button type="button" className="ghost-button" onClick={onReload} aria-label="刷新核心记忆">
                 <RefreshIcon size={15} />

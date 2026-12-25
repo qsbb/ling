@@ -898,8 +898,8 @@ export interface CoreMemoryItem {
 
 export interface CoreMemoryListResponse {
   items: CoreMemoryItem[];
-  /** 每 subject 上限（后端回显 20）。 */
-  limit: number;
+  /** 旧服务端可返回条数上限，新建条目默认不限。 */
+  limit: number | null;
   note?: string;
 }
 

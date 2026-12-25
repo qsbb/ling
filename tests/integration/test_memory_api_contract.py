@@ -17,7 +17,7 @@ from sqlalchemy import select, update
 
 from ling.contracts.v1 import MemoryProposal, Origin, Visibility
 from ling.domains.identity.service import IdentityService
-from ling.domains.memory.core import MAX_PER_SUBJECT, CoreMemoryService
+from ling.domains.memory.core import CoreMemoryService
 from ling.domains.memory.service import MemoryService
 from ling.infra.db import session_scope
 from ling.infra.models import (
@@ -1079,10 +1079,9 @@ async def test_core_memory_timestamps_match_database(logged_in: TestEnv) -> None
     assert item["updated_at"] == row.updated_at.isoformat()
 
 
-async def test_core_memory_list_hard_limits_to_max(logged_in: TestEnv) -> None:
-    """`limit` 回显 20 就必须真的只返回 20；历史/并发数据超限时不能多给。"""
+async def test_core_memory_list_includes_every_active_entry(logged_in: TestEnv) -> None:
     async with session_scope() as session:
-        for index in range(MAX_PER_SUBJECT + 1):
+        for index in range(21):
             session.add(
                 CoreMemoryRow(
                     id=f"core_seed_{index:02d}",
@@ -1096,11 +1095,9 @@ async def test_core_memory_list_hard_limits_to_max(logged_in: TestEnv) -> None:
             )
 
     body = (await logged_in.client.get("/v1/core-memory")).json()
-    assert body["limit"] == MAX_PER_SUBJECT
+    assert body["limit"] is None
     returned = [item["core_id"] for item in body["items"]]
-    assert len(returned) == MAX_PER_SUBJECT
-    # priority ASC 的前 20 条；第 21 条（priority 最大）必须被硬上限截掉。
-    assert returned == [f"core_seed_{index:02d}" for index in range(MAX_PER_SUBJECT)]
+    assert returned == [f"core_seed_{index:02d}" for index in range(21)]
 
 
 @pytest.mark.parametrize("scope", ["nonsense", "", "PUBLIC"])
@@ -1170,19 +1167,16 @@ async def test_core_memory_put_overwrites_same_label(logged_in: TestEnv) -> None
     assert matching[0]["core_id"] == first.json()["core_id"]
 
 
-async def test_core_memory_put_capacity_is_422(logged_in: TestEnv) -> None:
-    for index in range(MAX_PER_SUBJECT):
+async def test_core_memory_put_beyond_old_limit(logged_in: TestEnv) -> None:
+    for index in range(21):
         response = await logged_in.client.put(
             "/v1/core-memory",
             json={"label": f"l{index}", "text": f"内容{index}"},
         )
         assert response.status_code == 200, response.text
 
-    overflow = await logged_in.client.put(
-        "/v1/core-memory", json={"label": "overflow", "text": "超了"}
-    )
-    _assert_error_shape(overflow)
-    assert "上限" in overflow.json()["error"]["message"]
+    body = (await logged_in.client.get("/v1/core-memory")).json()
+    assert {row["label"] for row in body["items"]} == {f"l{n}" for n in range(21)}
 
 
 async def test_core_memory_delete_is_soft_and_hides_from_list(logged_in: TestEnv) -> None:

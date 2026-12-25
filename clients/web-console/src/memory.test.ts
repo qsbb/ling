@@ -496,7 +496,18 @@ describe('核心记忆分段', () => {
     expect(html).toContain('1 / 20 条');
   });
 
-  it('满 20 条时新增被禁用并说明原因（覆盖已有 label 仍可用）', () => {
+  it('未设容量时显示实际条数，超过原上限仍可添加', () => {
+    const items = Array.from({ length: 21 }, (_, i) => ({ ...CORE_ITEM, core_id: String(i), label: 'label' + i }));
+    const html = renderToStaticMarkup(h(CoreMemorySection, {
+      state: ok({ items, limit: null }), handlers: HANDLERS, onReload: () => undefined,
+    }));
+    expect(html).toContain('21 条');
+    expect(html).toContain('添加条目');
+    expect(html).not.toMatch(/<button[^>]*disabled[^>]*>添加条目<\/button>/);
+    expect(html).not.toContain('已达 20 条上限');
+  });
+
+  it('旧服务端明确给出上限时仍提示并允许编辑', () => {
     const items = Array.from({ length: 20 }, (_, index) => ({
       ...CORE_ITEM,
       core_id: `core_${index}`,

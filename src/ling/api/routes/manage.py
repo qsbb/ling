@@ -1926,9 +1926,7 @@ class CoreMemoryBody(BaseModel):
     scope: str = Field(default="private", pattern="^(private|group|global)$")
 
 
-def _core_memory_dict(
-    view: CoreMemoryView, created_at: datetime | None, updated_at: datetime | None
-) -> dict:
+def _core_memory_dict(view: CoreMemoryView) -> dict:
     """核心记忆的公开字段（列表与 PUT 共用，避免两处形状漂移）。"""
     return {
         "core_id": view.core_id,
@@ -1938,52 +1936,23 @@ def _core_memory_dict(
         "scope": view.scope,
         "origin_kind": view.origin_kind,
         **({"source_memory_id": view.source_memory_id} if view.source_memory_id else {}),
-        "created_at": created_at.isoformat() if created_at else None,
-        "updated_at": updated_at.isoformat() if updated_at else None,
+        "created_at": view.created_at.isoformat() if view.created_at else None,
+        "updated_at": view.updated_at.isoformat() if view.updated_at else None,
     }
 
 
 @router.get("/core-memory")
 async def list_core_memory(auth: CurrentAuth, session: DbSession, config: ConfigDep) -> dict:
-    """核心记忆：每轮常驻，不依赖检索命中。
+    """列出当前主体的全部有效核心记忆，按优先级和标签排序。"""
+    from ling.domains.memory.core import CoreMemoryService
 
-    用于放边界、禁忌、称呼、重要约定这类"忘了就出事"的内容。
-    容量有限（每 subject 20 条），因为它进的是每一轮上下文。
-    """
-    from ling.domains.memory.core import MAX_PER_SUBJECT, CoreMemoryService
-
-    # 响应回显 limit=20，查询就必须真的带上硬 LIMIT：正常写入受 20 条上限
-    # 保护，但历史/并发数据可能超限，不然会出现"回显 20 却返回 21 条"。
     items = await CoreMemoryService(session, policy=(await config.effective()).memory).list_active(
-        auth.user.subject_id, limit=MAX_PER_SUBJECT
+        auth.user.subject_id
     )
-    # 时间戳只在表里（CoreMemoryRow.created_at/updated_at），CoreMemoryView
-    # 不带它们；这里按 id 补查一次，避免改动 core.py 的视图契约。
-    timestamps: dict[str, tuple[datetime | None, datetime | None]] = {}
-    if items:
-        from sqlalchemy import select
-
-        from ling.infra.models import CoreMemoryRow
-
-        stamp_rows = (
-            await session.execute(
-                select(
-                    CoreMemoryRow.id,
-                    CoreMemoryRow.created_at,
-                    CoreMemoryRow.updated_at,
-                ).where(CoreMemoryRow.id.in_([v.core_id for v in items]))
-            )
-        ).all()
-        timestamps = {row.id: (row.created_at, row.updated_at) for row in stamp_rows}
-
-    payload = []
-    for v in items:
-        created_at, updated_at = timestamps.get(v.core_id, (None, None))
-        payload.append(_core_memory_dict(v, created_at, updated_at))
     return {
-        "items": payload,
-        "limit": MAX_PER_SUBJECT,
-        "note": "核心记忆每轮注入，过多会挤占上下文；长尾事实用普通记忆即可",
+        "items": [_core_memory_dict(item) for item in items],
+        "limit": None,
+        "note": "每轮按作用域和优先级选取，超出上下文容量的条目仍会保留。",
     }
 
 
@@ -1993,11 +1962,7 @@ async def upsert_core_memory(
 ) -> dict:
     """写入或更新核心记忆（同 label 覆盖，避免互相矛盾的重复条目）。"""
     from ling.domains.memory.core import CoreMemoryService
-    from ling.infra.models import CoreMemoryRow
 
-    # 响应直接带完整记录（含 priority/scope/时间戳）：页面写完不必再 GET
-    # 一次才能刷新优先级/作用域/时间戳。放在注释里而不是 docstring，是为了
-    # 不让 OpenAPI description 出现与本轮无关的变化。
     try:
         view = await CoreMemoryService(session, policy=(await config.effective()).memory).upsert(
             subject_id=auth.user.subject_id,
@@ -2008,12 +1973,7 @@ async def upsert_core_memory(
         )
     except ValueError as exc:
         raise LingError(ErrorCode.invalid_request, str(exc), status_code=422) from exc
-    # upsert 内部已 flush，时间戳在同一个 identity map 里可直接读；
-    # 与 GET 列表走同一个字段构造，避免两处形状漂移。
-    row = await session.get(CoreMemoryRow, view.core_id)
-    created_at = row.created_at if row is not None else None
-    updated_at = row.updated_at if row is not None else None
-    return _core_memory_dict(view, created_at, updated_at)
+    return _core_memory_dict(view)
 
 
 @router.delete("/core-memory/{core_id}")

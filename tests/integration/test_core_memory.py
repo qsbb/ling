@@ -12,7 +12,7 @@ from __future__ import annotations
 import pytest
 from sqlalchemy import select
 
-from ling.domains.memory.core import MAX_PER_SUBJECT, CoreMemoryService
+from ling.domains.memory.core import CoreMemoryService
 from ling.infra.db import session_scope
 from ling.infra.models import CoreMemoryRow, MemoryRow
 from ling.kernel.context import ContextCompiler
@@ -93,6 +93,11 @@ async def test_pin_keeps_original_scope_and_lifetime(logged_in: TestEnv) -> None
         ])
         await CoreMemoryService(session).upsert(subject_id=env.subject_id, label="对照", text="保留独立边界")
 
+    async with session_scope() as db:
+        for i in range(20):
+            await CoreMemoryService(db).upsert(
+                subject_id=env.subject_id, label=f"p{i}", text=f"另一条{i}", priority=150,
+            )
     path = "/v1/memory/mem_pin_anchor/pin"
     assert (await env.client.put("/v1/memory/mem_group_pin_denied/pin", json={"pinned": True})).status_code == 404
     assert phrase not in await _compile(env, test_window, "早上好")
@@ -183,19 +188,15 @@ async def test_same_label_overwrites(logged_in: TestEnv) -> None:
     assert "加班" in items[0].text
 
 
-async def test_capacity_limit(logged_in: TestEnv) -> None:
-    """核心记忆有上限：它进每一轮上下文，条数一多就吃掉预算。"""
+async def test_stored_count_does_not_limit_additions_or_expand_group_context(logged_in: TestEnv) -> None:
     async with session_scope() as session:
         service = CoreMemoryService(session)
-        for i in range(MAX_PER_SUBJECT):
-            await service.upsert(
-                subject_id=logged_in.subject_id, label=f"l{i}", text=f"内容{i}"
-            )
-    with pytest.raises(ValueError, match="上限"):
-        async with session_scope() as session:
-            await CoreMemoryService(session).upsert(
-                subject_id=logged_in.subject_id, label="overflow", text="超了"
-            )
+        for i in range(21):
+            await service.upsert(subject_id=logged_in.subject_id, label=f"l{i}", text=f"私聊{i}")
+        await service.upsert(subject_id=logged_in.subject_id, label="后加", text="群内可见", scope="group")
+        assert len(await service.list_active(logged_in.subject_id)) == 22
+        group = await service.render(subject_id=logged_in.subject_id, is_group=True, budget=20)
+        assert "群内可见" in group and "私聊" not in group
 
 
 async def test_empty_label_or_text_rejected(logged_in: TestEnv) -> None:
