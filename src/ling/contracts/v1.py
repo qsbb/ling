@@ -1400,6 +1400,15 @@ class LifeTimelineUnplanned(StrictModel):
     periods: list[LifeTimelineUnplannedPeriod] = Field(default_factory=list)
 
 
+class ScheduleAction(StrictModel):
+    """Owner-only command scope, independent of the display window."""
+    plan_day: date
+    position: Literal["today", "tomorrow"]
+    intent: Literal["generate", "review"]
+    revision: int = Field(ge=0)
+    job_id: str | None = None
+
+
 class LifeTimelineOut(StrictModel):
     """`GET /v1/life/timeline` 的响应：一天的只读时间轴投影。
 
@@ -1410,6 +1419,7 @@ class LifeTimelineOut(StrictModel):
 
     schema_version: Literal["v1"] = SCHEMA_VERSION
     state: TimelineState
+    action: ScheduleAction | None = None
     plan_state: str | None = Field(
         default=None, description="库里 day_plans.state 原值：pending/ready/degraded；无行为 null"
     )

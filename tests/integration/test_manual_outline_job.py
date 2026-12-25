@@ -533,6 +533,15 @@ async def test_force_regenerates_and_supersedes_only_future_segments(
         await session.commit()
         started_id = str(started.id)
 
+    # Replacing the entire future is no longer allowed. The model explicitly
+    # moves one still-editable block and must keep the other IDs.
+    current = sorted((s for s in await _leaves(today) if s.status == "current" and s.end_at > window_start),
+                     key=lambda s: s.start_at)
+    moved = next(s for s in current if s.title == "写代码")
+    router._payload = json.dumps({"decision": "revise", "reason": "", "items": [{
+        "op": "move", "ref": f"b{current.index(moved) + 1}", "based_on": [],
+        "window": [_iso(today, 16 * 60, timezone), _iso(today, 17 * 60, timezone)],
+    }]})
     forced = await _post(web_env, plan_day=today, force=True)
     assert forced.status_code == 202, forced.text
     forced_body = forced.json()
@@ -553,7 +562,10 @@ async def test_force_regenerates_and_supersedes_only_future_segments(
         for row in superseded
         if row.start_at >= window_start and str(row.id) not in current_ids
     ]
-    assert superseded_now, "旧的未开始段必须被 superseded"
+    assert {s.id for s in superseded_now} == {moved.id}
+    assert {s.id for s in before if s.id != moved.id} <= current_ids
+    original = await web_env.client.get(f"/v1/life/outline-jobs/{job_id}")
+    assert original.json()["revision"] == revision_before
     # 已开始时段的原行仍在（同一 plan 里 superseded/current 都可查到）
     async with session_scope() as session:
         still = await session.get(ScheduleSegmentRow, started_id)
@@ -717,3 +729,36 @@ def test_failure_notes_are_human_readable() -> None:
     assert "budget_exhausted" not in jobs.failure_note("budget_exhausted")
     assert jobs.failure_note(None)
     assert "重新" in jobs.note_for("unchanged", already_planned=True)
+
+
+@pytest.mark.parametrize("choice", ["keep", "leave_open", "need_info", "same", "invalid", "revised", "stale"])
+async def test_page_review_preserves_existing_segments_and_receipt(logged_in, monkeypatch, choice):  # noqa: F811
+    await _seed_routine()
+    router, _ = _install_interfaces(logged_in, monkeypatch=monkeypatch)
+    day = TARGET_DAY
+    first = (await _post(logged_in, plan_day=day)).json()
+    await _run_job(first["job_id"])
+    before = {s.id for s in await _leaves(day) if s.status == "current"}
+    item = {"op": "reserve_time", "based_on": [], "kind": "leisure", "title": "挑照片",
+            "window": [_iso(day, 960, TZ), _iso(day, 990, TZ)]}
+    if choice == "same":
+        item = {"op": "move", "based_on": [], "ref": "b2", "window": [_iso(day, 540, TZ), _iso(day, 600, TZ)]}
+    if choice == "stale":
+        item["window"] = [_iso(day, 60, TZ), _iso(day, 120, TZ)]  # overlaps a non-leaf sleep anchor
+    change = choice in {"same", "revised", "stale"}
+    router._payload = "bad" if choice == "invalid" else json.dumps({
+        "decision": "revise" if change else choice, "items": [item] if change else [], "reason": "",
+    })
+    request = dict(plan_day=day.isoformat(), intent="review", expected_revision=1, request_id="review-1")
+    url = "/v1/life/outline-jobs"
+    response = await logged_in.client.post(url, json=request)
+    assert response.status_code == 202, response.text
+    job = response.json()["job_id"]
+    await _run_job(job)
+    receipt = (await logged_in.client.get(f"{url}/{job}")).json()
+    assert receipt["reason_code"] == choice, receipt
+    assert before <= {s.id for s in await _leaves(day) if s.status == "current"}
+    assert receipt["revision"] == (await _plan(day)).revision == 1 + int(choice == "revised")
+    assert ((await logged_in.client.post(url, json=request)).json()["job_id"]) == job
+    assert (await logged_in.client.post(url, json={**request, "expected_revision": 2})).status_code == 409
+    assert router.calls == 2

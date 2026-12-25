@@ -293,16 +293,38 @@ async def day_job_snapshot(
     )
 
 
-async def load_job(session: AsyncSession, *, job_id: str) -> OutlineJob | None:
+async def has_editable_plan(session: AsyncSession, actor_id: str, day: date) -> bool:
+    """Intentional empty days are plans. Never replace personal edits with a full outline."""
+    from ling.domains.agenda.timeline import load_day_plan
+    from ling.infra.models import ScheduleSegmentRow
+
+    plan = await load_day_plan(session, actor_id=actor_id, plan_day=day)
+    if not plan:
+        return False
+    if plan.state == "ready":
+        return True
+    return bool(await session.scalar(select(ScheduleSegmentRow.id).where(
+        ScheduleSegmentRow.plan_id == plan.id, ScheduleSegmentRow.status == "current",
+        ScheduleSegmentRow.source.in_(("user", "model")), ScheduleSegmentRow.anchor_kind == "",
+    ).limit(1)))
+
+
+async def load_job(session: AsyncSession, *, job_id: str, actor_id: str | None = None) -> OutlineJob | None:
     """按作业 id 读状态。不存在返回 ``None``（路由据此 404）。"""
     from ling.domains.agenda.timeline import load_day_plan
 
     row = await session.get(OutboxEvent, job_id)
-    if row is None:
+    if row is None or row.topic != OUTLINE_TOPIC or (actor_id and row.payload.get("actor_id") != actor_id):
         return None
     plan_day = _payload_date(dict(row.payload or {}))
     if plan_day is None:
         return None
+    receipt = (row.payload or {}).get("result")
+    if isinstance(receipt, dict):
+        return OutlineJob(job_id=job_id, plan_day=plan_day, created_at=row.created_at, **receipt)
+    if row.state == "done":
+        return OutlineJob(job_id=job_id, plan_day=plan_day, created_at=row.created_at, state=JOB_UNCHANGED,
+                          note="该任务已结束，无法核对当时的结果，请查看最新日程。")
     plan = await load_day_plan(session, actor_id=str(dict(row.payload or {}).get("actor_id")
                                                    or ""), plan_day=plan_day)
     state = job_state(
@@ -346,7 +368,7 @@ class BudgetDecision:
 
 async def outline_budget_decision(
     session: AsyncSession, *, actor_id: str, plan_day: date, router: object | None,
-    config_reader: object | None,
+    config_reader: object | None, review: bool = False,
 ) -> BudgetDecision:
     """**事前**判"能不能调模型"：模型可用性 + 当日调用数与 token 预算。
 
@@ -373,6 +395,20 @@ async def outline_budget_decision(
 
     from ling.domains.agenda.timeline import _day_call_totals  # noqa: PLC2701
 
+    if review:
+        from ling.domains.agenda.replan import (
+            REPLAN_DAILY_TOKEN_BUDGET,
+            REPLAN_KIND,
+            REPLAN_MAX_CALLS_PER_DAY,
+            REPLAN_RESERVED_INPUT_TOKENS,
+            REPLAN_RESERVED_OUTPUT_TOKENS,
+        )
+
+        calls, used = await _day_call_totals(session, actor_id=actor_id, plan_day=plan_day, kind=REPLAN_KIND)
+        reserved = REPLAN_RESERVED_INPUT_TOKENS + REPLAN_RESERVED_OUTPUT_TOKENS
+        if calls >= REPLAN_MAX_CALLS_PER_DAY or used + reserved > REPLAN_DAILY_TOKEN_BUDGET:
+            return BudgetDecision(allowed=False, reason_code="budget_exhausted")
+        return BudgetDecision(allowed=True)
     calls, used = await _day_call_totals(session, actor_id=actor_id, plan_day=plan_day)
     reserved = OUTLINE_RESERVED_INPUT_TOKENS + OUTLINE_RESERVED_OUTPUT_TOKENS
     if calls >= OUTLINE_MAX_CALLS or used + reserved > OUTLINE_DAILY_TOKEN_BUDGET:
@@ -416,6 +452,14 @@ ACTION_UNCHANGED = "unchanged"
 ACTION_ENQUEUE = "enqueue"
 
 
+async def lock_day_admission(session: AsyncSession, actor_id: str, plan_day: date) -> None:
+    from sqlalchemy import func
+
+    await session.execute(select(func.pg_advisory_xact_lock(
+        func.hashtextextended(f"ling:agenda:submit:{actor_id}:{plan_day}", 0)
+    )))
+
+
 async def plan_manual_outline(
     session: AsyncSession,
     *,
@@ -437,7 +481,7 @@ async def plan_manual_outline(
         # 都返回同一条作业。光靠在途检查不够——作业可能已经跑完，此时再投
         # 一次 force 就是"用户只点了一下，日程被重排两版"。
         for event_id, _state, payload in snapshot.events:
-            if str(payload.get("request_id") or "") == request_id:
+            if str(payload.get("request_id") or "") == request_id or request_id in payload.get("requests", {}):
                 return ManualOutlinePlan(
                     action=ACTION_REUSE,
                     job_id=event_id,
@@ -487,6 +531,9 @@ async def enqueue_manual_outline(
     force: bool,
     request_id: str | None = None,
     now: datetime | None = None,
+    intent: str = "calendar",
+    expected_revision: int | None = None,
+    timezone: str | None = None,
 ) -> EnqueueResult:
     """把"手动生成这一天"投递成一次作业；并发重复点返回已有作业。
 
@@ -532,6 +579,10 @@ async def enqueue_manual_outline(
                         "plan_day": plan_day.isoformat(),
                         "phase": PHASE_DUE,
                         "manual": True,
+                        "job_id": job_id,
+                        "intent": intent,
+                        "expected_revision": expected_revision,
+                        "timezone": timezone,
                         "request_id": (request_id or ""),
                         FORCE_KEY: bool(force),
                         "scanned_at": moment.isoformat(),
@@ -661,3 +712,69 @@ class OutlineRateLimiter:
 
 #: 进程级单例（API 进程内共享；测试可 `reset()`）。
 MANUAL_OUTLINE_LIMITER = OutlineRateLimiter()
+
+
+REVIEW_NOTES = {
+    "revised": "已更新还没开始的安排。",
+    "same": "安排没有变化。",
+    "keep": "保留原计划。",
+    "leave_open": "空档先留着，原安排不变。",
+    "need_info": "还缺些信息，暂时保留原安排。",
+    "stale": "日程或相关情况有变化，这次调整没有生效。",
+    "invalid": "这次没能排好，原安排已保留。",
+    "model_error": "规划暂时失败，原安排已保留。",
+    "input_budget": "本次无法完整核对已有安排，原安排已保留。",
+    "autonomous_paused": "自主生活已暂停，原安排已保留。",
+    "budget_exhausted": "当天的规划额度已用完，原安排不变。",
+    "busy": "有其他规划正在处理，请稍后再看。",
+    "model_unavailable": "生活规划模型暂时不可用，原安排已保留。",
+}
+
+
+async def record_result(
+    session: AsyncSession, job_id: str, *, revision: int, state: str, reason: str | None,
+    plan_state: str | None,
+) -> None:
+    """Commit a content-free receipt in the same transaction as the plan."""
+    row = await session.get(OutboxEvent, job_id, with_for_update=True, populate_existing=True)
+    if row is None or row.topic != OUTLINE_TOPIC or "result" in row.payload:
+        return
+    note = REVIEW_NOTES.get(reason or "") or note_for(state, reason_code=reason)
+    row.payload = {**row.payload, "result": {
+        "state": state, "revision": revision, "reason_code": reason, "note": note, "plan_state": plan_state,
+    }}
+
+
+async def handle_page_job(session: AsyncSession, payload: dict, *, day: date, actor_id: str,
+                          now: datetime, router, config_reader) -> bool:
+    """True when the command has already been handled or requires no full outline."""
+    from ling.domains.agenda.observation_sources import autonomous_life_epoch
+    from ling.domains.agenda.state_replan import review_day
+    from ling.domains.agenda.timeline import load_day_plan, plan_day_for, resolve_plan_timezone
+
+    job_id = payload.get("job_id")
+    if not job_id or payload.get("intent") not in ("review", "generate"):
+        return False
+    job = await session.get(OutboxEvent, job_id)
+    if job is None or "result" in job.payload:
+        return True
+    zone, _ = await resolve_plan_timezone(session)
+    plan = await load_day_plan(session, actor_id=actor_id, plan_day=day)
+    revision = int(plan.revision) if plan else 0
+    state = str(plan.state) if plan else None
+    first, last = allowed_plan_days(today=plan_day_for(now, zone))
+    if (zone != payload["timezone"] or not first <= day <= last or revision != payload["expected_revision"]):
+        reason = "stale"
+    elif await autonomous_life_epoch(session, actor_id) is None:
+        reason = "autonomous_paused"
+    elif payload["intent"] == "review":
+        reason = await review_day(session, actor_id=actor_id, day=day, now=now, router=router,
+                                  config_reader=config_reader, revision=revision, timezone=zone, job_id=job_id)
+    else:
+        return False
+    result = JOB_READY if reason == "revised" else (
+        JOB_UNCHANGED if reason in {"keep", "leave_open", "need_info", "same"} else JOB_FAILED
+    )
+    await record_result(session, job_id, revision=revision + int(reason == "revised"),
+                        state=result, reason=reason, plan_state=state)
+    return True

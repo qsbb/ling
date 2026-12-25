@@ -6491,7 +6491,7 @@ async def _schedule_outline(
     - 可恢复失败（模型暂不可用/超时/报错）→ 醒前最多再补两次，带 15 分钟
       退避；醒后时段补排走独立的幂等键。
     """
-    from ling.domains.agenda.outline_jobs import job_like_prefix
+    from ling.domains.agenda.outline_jobs import job_like_prefix, lock_day_admission
     from ling.domains.agenda.timeline import (
         FINAL_REASON_CODES,
         PHASE_LATE,
@@ -6499,6 +6499,7 @@ async def _schedule_outline(
         load_day_plan,
     )
 
+    await lock_day_admission(session, actor_id, plan_day)
     row = await load_day_plan(session, actor_id=actor_id, plan_day=plan_day)
     tz_rev = int(row.timezone_revision) if row is not None else 0
     routine_rev = int(row.routine_revision) if row is not None else routine_revision
@@ -6564,6 +6565,7 @@ async def _schedule_outline(
         event_id=f"{base}:a{attempt}",
         topic="schedule.outline",
         payload={
+            "job_id": f"{base}:a{attempt}",
             "actor_id": actor_id,
             "plan_day": plan_day.isoformat(),
             "phase": phase,
@@ -6992,7 +6994,7 @@ async def handle_schedule_outline(payload: dict) -> None:
     过期的 `due` 去调模型——到了醒点就自动降成零模型的 `late`。
     """
     from ling.audit import behavior_event
-    from ling.domains.agenda.outline_jobs import FORCE_KEY
+    from ling.domains.agenda.outline_jobs import FORCE_KEY, handle_page_job, record_result
     from ling.domains.agenda.timeline import PHASE_CATCHUP, PHASE_DUE, PHASE_LATE, outline_work
     from ling.kernel.scheduled_contact import planning_reader
 
@@ -7018,6 +7020,11 @@ async def handle_schedule_outline(payload: dict) -> None:
         if recovery_before.tzinfo is None:
             return
     async with session_scope() as session:
+        if await handle_page_job(
+            session, payload, day=plan_day, actor_id=actor_id, now=now, router=_MEMORY_ROUTER,
+            config_reader=_config_reader(session),
+        ):
+            return
         outcome = await outline_work(
             session,
             plan_day,
@@ -7036,6 +7043,12 @@ async def handle_schedule_outline(payload: dict) -> None:
             recovery_before=recovery_before,
             planning_reader=planning_reader(session, actor_id, settings),
         )
+        if payload.get("job_id"):
+            state = outcome.state if outcome.state in {"ready", "degraded", "unchanged"} else "failed"
+            await record_result(
+                session, payload["job_id"], revision=outcome.revision, state=state,
+                reason=outcome.reason_code, plan_state=state if state in {"ready", "degraded"} else None,
+            )
     if outcome.phase == "recovery" and outcome.state == "unchanged":
         diag.record("activity", "schedule_outline", "skipped", stage="reconcile",
                     code="unchanged", owner_only=True)

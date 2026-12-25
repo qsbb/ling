@@ -72,6 +72,7 @@ from ling.contracts.v1 import (
     LifeTimelineUnplanned,
     LifeTimelineUnplannedPeriod,
     OutlineRelation,
+    ScheduleAction,
     TimelineState,
     TodayOutlineItem,
 )
@@ -101,6 +102,7 @@ from ling.infra.models import (
     ActivityRow,
     DayPlanRow,
     DreamReportRow,
+    OutboxEvent,
     ProactiveOpportunity,
     SceneCommitRow,
     ScheduleSegmentRow,
@@ -1065,6 +1067,23 @@ async def get_life_timeline(
 
     try:
         plan = await _load_plan(session, actor_id=actor_id, plan_day=window.plan_day) if is_owner else None
+        action = None
+        if is_owner:
+            from ling.domains.agenda.outline_jobs import (
+                current_plan_day,
+                day_job_snapshot,
+                has_editable_plan,
+            )
+
+            offset = (display_day - display_day_for(now, pair.display_timezone)).days
+            if offset in (0, 1):
+                target = current_plan_day(pair.actor_timezone) + timedelta(days=offset)
+                task = await day_job_snapshot(session, actor_id=actor_id, plan_day=target)
+                action = ScheduleAction(
+                    plan_day=target, position="today" if offset == 0 else "tomorrow",
+                    intent="review" if await has_editable_plan(session, actor_id, target) else "generate",
+                    revision=task.plan_revision, job_id=task.inflight_job_id,
+                )
         last_model_outline_at = await _load_last_model_outline_at(session, actor_id=actor_id) if is_owner else None
         segment_rows = await _load_segment_rows(
             session,
@@ -1141,7 +1160,7 @@ async def get_life_timeline(
             dream=dream_card(report, is_owner=is_owner),
         ),
         state=None if is_owner else (TimelineState.ready if segment_rows else TimelineState.empty),
-    )
+    ).model_copy(update={"action": action})
 
 
 class AgendaEdit(BaseModel):
@@ -1338,12 +1357,31 @@ class OutlineJobBody(BaseModel):
 
     plan_day: date
     force: bool = False
+    intent: Literal["generate", "review"] | None = None
+    expected_revision: int | None = Field(default=None, ge=0)
+    expected_timezone: str | None = Field(default=None, max_length=64)
     request_id: str | None = Field(default=None, max_length=64)
 
 
 #: "已生成过、这次没有重新生成"。与作业状态分开命名，因为它不是作业状态：
 #: 它表示**这次点击**什么都没做。
 JOB_UNCHANGED_LOCAL = "unchanged"
+
+
+async def _remember_request(session: AsyncSession, job_id: str, body: OutlineJobBody) -> None:
+    if not body.intent or not body.request_id:
+        return
+    event = await session.get(OutboxEvent, job_id, with_for_update=True, populate_existing=True)
+    if not event:
+        raise _edit_conflict()
+    aliases = dict(event.payload.get("requests", {}))
+    signature = [body.intent, body.expected_revision, body.expected_timezone]
+    if body.request_id in aliases:
+        if aliases[body.request_id] != signature:
+            raise _edit_conflict()
+        return
+    aliases[body.request_id] = signature
+    event.payload = {**event.payload, "requests": aliases}
 
 
 def note_for_unchanged() -> str:
@@ -1390,8 +1428,10 @@ async def create_outline_job(
         current_plan_day,
         enqueue_manual_outline,
         failure_note,
+        has_editable_plan,
         job_state,
         load_job,
+        lock_day_admission,
         outline_budget_decision,
         plan_manual_outline,
     )
@@ -1417,6 +1457,10 @@ async def create_outline_job(
             status_code=422,
         )
 
+    if body.intent and (not body.request_id or body.expected_revision is None):
+        raise LingError(ErrorCode.invalid_request, "请重新读取日程后再操作", status_code=422)
+    # Serialize the short admission step only, never the model call.
+    await lock_day_admission(session, actor_id, body.plan_day)
     if not MANUAL_OUTLINE_LIMITER.allow(str(auth.user.subject_id)):
         response.headers["Retry-After"] = str(
             MANUAL_OUTLINE_LIMITER.retry_after(str(auth.user.subject_id))
@@ -1427,7 +1471,7 @@ async def create_outline_job(
         session,
         actor_id=actor_id,
         plan_day=body.plan_day,
-        force=body.force,
+        force=body.force or body.intent in {"generate", "review"},
         request_id=body.request_id,
     )
     logger.debug(
@@ -1437,6 +1481,9 @@ async def create_outline_job(
         plan.plan_revision,
     )
     if plan.action in (ACTION_REUSE, ACTION_UNCHANGED) and plan.job_id:
+        if plan.action == ACTION_REUSE:
+            await _remember_request(session, plan.job_id, body)
+            await session.commit()
         job = await load_job(session, job_id=plan.job_id)
         if job is not None:
             payload = job.to_payload()
@@ -1469,8 +1516,18 @@ async def create_outline_job(
     #
     # 顺序反过来的话，预算不足时事件已经排进队列，用户看到"排队中"，
     # 跑完却只是一份规则兜底的 degraded 日程——那是把失败说成了成功。
+    from ling.domains.agenda.observation_sources import autonomous_life_paused
+
+    if await autonomous_life_paused(session, actor_id):
+        raise LingError(ErrorCode.conflict, "自主生活已暂停，日程未更改", status_code=409)
+    review = await has_editable_plan(session, actor_id, body.plan_day)
+    intent = "review" if review else "generate"
+    if ((body.expected_revision is not None and body.expected_revision != plan.plan_revision)
+            or (body.expected_timezone and body.expected_timezone != timezone)
+            or (body.intent and body.intent != intent)):
+        raise _edit_conflict()
     decision = await outline_budget_decision(
-        session,
+        session, review=review,
         actor_id=actor_id,
         plan_day=body.plan_day,
         router=model_router,
@@ -1494,9 +1551,11 @@ async def create_outline_job(
         session,
         actor_id=actor_id,
         plan_day=body.plan_day,
-        force=body.force,
+        force=bool(plan.plan_revision) and not review,
+        intent=intent, expected_revision=plan.plan_revision, timezone=timezone,
         request_id=body.request_id,
     )
+    await _remember_request(session, result.job_id, body)
     await session.commit()
     response.status_code = 202
     job = await load_job(session, job_id=result.job_id)
@@ -1528,6 +1587,7 @@ async def get_outline_job(
     job_id: str,
     auth: CurrentAuth,
     session: DbSession,
+    settings: SettingsDep,
 ) -> dict:
     """按作业 id 查生成进度（owner only）。
 
@@ -1543,7 +1603,7 @@ async def get_outline_job(
         raise LingError(
             ErrorCode.forbidden, "只有主人可以查看日程生成进度", status_code=403
         )
-    job = await load_job(session, job_id=job_id)
+    job = await load_job(session, job_id=job_id, actor_id=settings.actor_id)
     if job is None:
         raise LingError(ErrorCode.not_found, "没有这个生成作业", status_code=404)
     return job.to_payload()
