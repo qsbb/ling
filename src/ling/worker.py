@@ -6338,8 +6338,7 @@ async def refresh_memory_router_if_stale() -> None:
 # 扫描周期：设计 §3 的工程初值（健康运行时在 21:00–21:01 投递）。
 LIFE_SCHEDULE_SECONDS = 60.0
 
-# 醒前 catch-up 的退避（秒）：只有**可恢复**原因才补试，且同一目标日最多
-# 投递 `OUTLINE_SCHEDULE_MAX_ATTEMPTS` 次（大纲预算本身最多 2 次调用）。
+# 同一时区、作息快照的自动补试，避免每分钟都重跑同一份失败的计划。
 OUTLINE_SCHEDULE_RETRY_BACKOFF_SECONDS = 900.0
 OUTLINE_SCHEDULE_MAX_ATTEMPTS = 3
 
@@ -6419,10 +6418,9 @@ async def _enqueue_once(
 async def _stale_outline_call_days(
     session, *, actor_id: str, now: datetime  # noqa: ANN001
 ) -> list[date]:
-    """有"过期模型租约"的目标日：那一版大纲预留了预算但没提交。
+    """有过期模型租约的目标日，可能还停在 pending，等待补跑。
 
-    预算不退款（设计 §3），但**目标日本身需要补跑**——不补的话这一天永远
-    停在 `pending`，直到醒点后由 late 相位兜底。这里只读，不改那行：
+    这里只读，不改调用记录。
     过期 attempt 的最终状态归调用它的服务，worker 不替别人写状态。
     """
     from ling.domains.agenda.timeline import OUTLINE_KIND
@@ -6480,6 +6478,7 @@ async def _schedule_outline(
     from ling.domains.agenda.outline_jobs import job_like_prefix, lock_day_admission
     from ling.domains.agenda.timeline import (
         FINAL_REASON_CODES,
+        LEGACY_BUDGET_EXHAUSTED,
         PHASE_LATE,
         RETRYABLE_REASON_CODES,
         load_day_plan,
@@ -6487,10 +6486,7 @@ async def _schedule_outline(
 
     await lock_day_admission(session, actor_id, plan_day)
     row = await load_day_plan(session, actor_id=actor_id, plan_day=plan_day)
-    tz_rev = int(row.timezone_revision) if row is not None else 0
-    routine_rev = int(row.routine_revision) if row is not None else routine_revision
     prefix = job_like_prefix(actor_id=actor_id, plan_day=plan_day)
-    base = f"{prefix}t{tz_rev}:r{routine_rev}"
     jobs = list(
         (
             await session.execute(
@@ -6502,8 +6498,6 @@ async def _schedule_outline(
     )
     if any(str(event.state) in ("pending", "in_flight") for event in jobs):
         return False  # 已有在途作业：等它跑完再说
-    prior = [event for event in jobs if event.id.startswith(f"{base}:")]
-
     snapshot_same = (
         row is not None
         and str(row.timezone) == timezone
@@ -6521,10 +6515,10 @@ async def _schedule_outline(
         needs = not snapshot_same
     elif str(row.state) == "degraded":
         reason = str(row.last_error_code or "")
-        if reason in FINAL_REASON_CODES:
-            needs = False
-        elif not snapshot_same:
+        if not snapshot_same:
             needs = True
+        elif reason in FINAL_REASON_CODES:
+            needs = False
         else:
             needs = reason in RETRYABLE_REASON_CODES
     else:  # pending：占了行但一版都没提交（崩溃/中断）
@@ -6532,6 +6526,18 @@ async def _schedule_outline(
     if not needs:
         return False
 
+    # Match the revision ensure_day_plan will commit. A changed routine or
+    # timezone must not inherit the previous snapshot's retries or backoff.
+    tz_rev = int(row.timezone_revision) if row is not None else 0
+    if row is not None and not snapshot_same:
+        tz_rev += 1
+    base = f"{prefix}t{tz_rev}:r{routine_revision}"
+    # Give old quota failures one fresh retry sequence on upgrade. Keep that
+    # sequence if a real provider error replaces the historical reason.
+    if (snapshot_same and row is not None and row.last_error_code == LEGACY_BUDGET_EXHAUSTED
+            or any(event.id.startswith(f"{base}:u:") for event in jobs)):
+        base += ":u"
+    prior = [event for event in jobs if event.id.startswith(f"{base}:a")]
     attempt = len(prior) + 1
     if attempt > OUTLINE_SCHEDULE_MAX_ATTEMPTS:
         return False
@@ -6628,19 +6634,13 @@ async def _schedule_seam(
 async def _schedule_refine(
     session, *, actor_id: str, now: datetime, timezone: str | None = None
 ) -> str | None:
-    """投递一次近窗细化（幂等键 = ``refine:{plan_id}:{revision}:{window_start}``）。
-
-    父段开始后窗口起点会随分钟变化。入队前只读检查额度，避免生成已知
-    无法执行的新任务。执行时仍由 refine_work 核对目标、预算和租约。
-    """
-    from ling.domains.agenda.timeline import can_enqueue_refinement, load_refine_target
+    """同一版计划的同一父段只入队一次，执行时再按当前时间核对可变范围。"""
+    from ling.domains.agenda.timeline import load_refine_target
 
     target = await load_refine_target(
         session, actor_id=actor_id, now=now, timezone=timezone
     )
-    if target is None or not await can_enqueue_refinement(
-        session, actor_id=actor_id, plan_day=target.plan_day, now=now
-    ):
+    if target is None:
         return None
     key = target.idempotency_key
     enqueued = await _enqueue_once(
@@ -6821,7 +6821,7 @@ async def handle_life_schedule(payload: dict) -> None:
        `dream.generate`；`now >= wake_at` 且无 `sleep_settlements` 行 →
        投 `sleep.settle`（结算自身幂等）；
     5. **近窗细化**：距"最早未细化段"开始 ≤ 60 分钟、且未来 3 小时里确有粗段
-       → 按 `refine:{plan_id}:{revision}:{window_start}` 投一次
+       → 按 `refine:{plan_id}:{revision}:{parent_start}` 投一次
        `schedule.refine`（零模型；规则见 `timeline.load_refine_target`）。
 
     **`late` 相位不凭空造行**：目标日从来没有跑过作业（库里没有 `day_plans`
@@ -7028,7 +7028,7 @@ async def handle_schedule_outline(payload: dict) -> None:
             now=now,
             lease_owner=f"{WORKER_ID}/{plan_day.isoformat()}",
             # 手动"重新生成"带着 force：它只放宽"已生成就短路"这一条，
-            # 预算 / lease / 段的替代规则一并照旧。
+            # lease / 段的替代规则一并照旧。
             force=bool(payload.get(FORCE_KEY)),
             manual=payload.get("manual") is True,
             page=page,
@@ -7134,8 +7134,8 @@ async def handle_schedule_seam(payload: dict) -> None:
 async def handle_schedule_refine(payload: dict) -> None:
     """跑一次近窗细化：**模型调用在这里**，不在 outbox 的认领事务里。
 
-    `refine_work` 自己按"没有合格目标 → 这个窗口已经试过 → 滚动额度用完 →
-    模型不可用 → 预算耗尽 → 模型超时/非法 → CAS 失败"的顺序判分支，
+    `refine_work` 自己按"没有合格目标 → 这个窗口已经试过 →
+    模型不可用 → 模型超时/非法 → CAS 失败"的顺序判分支，
     绝大多数分支都是 0 次调用。失败一律**保留粗段**，不重试、不回填过去。
     """
     from ling.audit import behavior_event
@@ -7234,7 +7234,7 @@ async def handle_schedule_replan(payload: dict) -> None:
     泄漏面。缺 payload 就跳过并记日志——绝不猜。
 
     分支（全部由 `replan_work` 决定，这里只负责取参数与记账）：
-    没有候选提议 → 什么都不做；已决定过 → 返回原决定；硬门不过/预算满/
+    没有候选提议 → 什么都不做；已决定过 → 返回原决定；硬门不过/并发占用/
     模型不可用/输出非法/越界/CAS 失败 → ``defer``/``decline`` 并**已经落库**；
     接受 → 局部修订提交 ``revision+1``（旧段 superseded，不物理删）。
 
@@ -7538,7 +7538,7 @@ async def handle_sleep_settle(payload: dict) -> None:
 #   - state=in_flight → "租约什么时候到期"（认领者必须在到期前确认）
 
 # 认领租约（秒）。必须**显著长于**单个 handler 的最坏执行时间：
-# 大纲最多 2 次 60 秒模型调用（timeline.OUTLINE_MAX_CALLS × 超时），梦是 1 次
+# 大纲最多 2 次 60 秒模型调用（timeline.OUTLINE_ATTEMPTS_PER_JOB × 超时），梦是 1 次
 # 60 秒。租约不表达"慢"，只表达"进程可能已经死了"——超时由各服务自己的
 # wait_for 负责，这里等太久只会让重启后的补投晚一点。
 OUTBOX_LEASE_SECONDS = 600.0

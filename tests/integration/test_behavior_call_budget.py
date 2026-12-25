@@ -49,8 +49,9 @@ async def test_legacy_reservations_and_independent_plan_days(web_env):
             ))
     async with session_scope() as db:
         plan = await _outline(db, "same")
-        assert plan and plan.attempt == 2
-        assert await _outline(db, "next") is None
+        assert plan and plan.attempt == 1
+        next_call = await _outline(db, "next")
+        assert next_call and next_call.attempt == 1
         video = await _video(db, "same", plan_day=DAY)
         assert video.ok and video.call_id
         today = await _video(db, "today")
@@ -63,13 +64,14 @@ async def test_legacy_reservations_and_independent_plan_days(web_env):
         async def totals(kind, day=DAY):
             return await timeline.day_behavior_call_totals(db, actor_id="actor", plan_day=day, kind=kind)
 
-        assert await totals("outline") == (2, 3000 + timeline.OUTLINE_RESERVED_INPUT_TOKENS
-                                           + timeline.OUTLINE_RESERVED_OUTPUT_TOKENS)
+        assert await totals("outline") == (
+            3, 3000 + 2 * (timeline.OUTLINE_RESERVED_INPUT_TOKENS + timeline.OUTLINE_RESERVED_OUTPUT_TOKENS)
+        )
         assert await totals("video_watch") == (3, 9000 + VIDEO_COST)
         assert await totals("video_watch", NOW.date()) == (1, VIDEO_COST)
         assert await totals("refine") == (0, 0)
     rows = {row.id: row for row in await _rows()}
-    assert set(rows) == {"old0", "old1", "old2", "old3", plan.call_id, video.call_id, today.call_id}
+    assert set(rows) == {"old0", "old1", "old2", "old3", plan.call_id, next_call.call_id, video.call_id, today.call_id}
     assert [(rows[f"old{i}"].state, rows[f"old{i}"].actual_tokens) for i in range(4)] == [
         ("failed", 1), ("expired", 99000), ("committed", 6000), ("reserved", None),
     ]
@@ -101,13 +103,32 @@ async def test_duplicate_attempt_and_rollback_leave_the_outer_transaction_usable
             db, call_id=retried.call_id, state="committed", actual_tokens=4100, provider_id="plan",
         )
     async with session_scope() as db:
-        # A late retry may not erase a confirmed usage and make quota available again.
+        # Late settlement must not erase actual usage, even without a daily ceiling.
         await timeline.finish_behavior_call(db, call_id=retried.call_id, state="failed", error_code="late")
-        assert await _outline(db, "over") is None
-    row, = await _rows()
+        following = await _outline(db, "over")
+        assert following and following.attempt == 1
+    row = next(item for item in await _rows() if item.id == retried.call_id)
     assert (row.id, row.state, row.actual_tokens, row.provider_id, row.error_code) == (
         retried.call_id, "committed", 4100, "plan", None,
     )
+
+
+async def test_unlimited_planning_keeps_request_lock_and_skips_expired_attempts(web_env):
+    async with session_scope() as db:
+        db.add(BehaviorModelCallRow(
+            id="legacy", actor_id="actor", plan_day=DAY, kind="outline", idempotency_key="repair",
+            attempt=8, state="expired", reserved_input_tokens=2500, reserved_output_tokens=1000,
+        ))
+    async with asyncio.timeout(10), session_scope() as db:
+        current = await _outline(db, "repair")
+        assert current and current.attempt == 9
+        async with session_scope() as other:
+            assert await _outline(other, "repair") is None
+            assert await _outline(other, "different")
+    async with session_scope() as db:
+        assert await _outline(db, "repair", attempt=9) is None
+        retry = await _outline(db, "repair")
+        assert retry and retry.attempt == 10
 
 
 @pytest.mark.parametrize("case", ["same_attempt", "last", "room", "rollback"])

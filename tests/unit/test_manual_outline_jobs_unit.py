@@ -1,9 +1,4 @@
-"""手动生成日程的纯逻辑：状态合成、人话、限流、可查询性。
-
-这些不碰数据库，所以能钉住"界面看到什么"：
-状态必须能区分在途/成功/降级/失败；原因码不许出现在人话里；限流是请求级的
-（与模型的预算闸是两件事）。
-"""
+"""手动生成日程的状态合成、可查询性和失败说明。"""
 
 from __future__ import annotations
 
@@ -63,7 +58,8 @@ def test_notes_are_human_and_never_leak_reason_codes() -> None:
         note = jobs.failure_note(code)
         assert note
         assert code is None or code not in note
-    assert "用完了" in jobs.failure_note("budget_exhausted")
+    assert "重新" in jobs.failure_note("budget_exhausted")
+    assert "设置" not in jobs.failure_note("budget_exhausted")
 
 
 def test_unchanged_note_explains_the_next_step() -> None:
@@ -76,26 +72,3 @@ def test_allowed_plan_days_is_today_and_tomorrow() -> None:
     today = date(2026, 11, 7)
     first, last = jobs.allowed_plan_days(today=today)
     assert (first, last) == (today, today.replace(day=8))
-
-
-def test_rate_limiter_is_per_key_and_expires() -> None:
-    limiter = jobs.OutlineRateLimiter(window_seconds=60.0, limit=2)
-    clock = [1000.0]
-    limiter._clock = lambda: clock[0]  # noqa: SLF001
-
-    assert limiter.allow("owner") is True
-    assert limiter.allow("owner") is True
-    assert limiter.allow("owner") is False, "超过 limit 就该拦"
-    assert limiter.allow("other") is True, "限流按人算，别人不受影响"
-
-    clock[0] += 61
-    assert limiter.allow("owner") is True, "窗口滑过之后应当放行"
-
-
-def test_rate_limiter_retry_after_is_positive() -> None:
-    limiter = jobs.OutlineRateLimiter(window_seconds=60.0, limit=1)
-    clock = [500.0]
-    limiter._clock = lambda: clock[0]  # noqa: SLF001
-    limiter.allow("k")
-    assert limiter.retry_after("k") > 0
-    assert limiter.retry_after("never") == 0

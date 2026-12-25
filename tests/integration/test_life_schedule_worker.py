@@ -322,6 +322,53 @@ async def test_catchup_is_delivered_after_midnight(
     assert len(await _outbox("schedule.outline")) == 1
 
 
+@pytest.mark.parametrize("change", ["routine", "legacy"])
+async def test_automatic_retries_do_not_cap_a_new_snapshot_or_legacy_upgrade(
+    web_env: TestEnv, monkeypatch: pytest.MonkeyPatch, change: str,
+) -> None:
+    from ling import worker
+
+    await _seed_routine()
+    monkeypatch.setattr(worker, "_MEMORY_ROUTER", None)
+    monkeypatch.setattr(worker, "_config_reader", lambda _session: _StubConfig(_usable_config()))
+    clock = _at(LOCAL_DAY, 21 * 60 + 5)
+    for _ in range(worker.OUTLINE_SCHEDULE_MAX_ATTEMPTS):
+        _freeze(monkeypatch, clock)
+        await worker.handle_life_schedule({})
+        claim = await worker.claim_next_outbox_event(only_topic="schedule.outline")
+        assert claim is not None
+        await worker.handle_schedule_outline(claim.payload)
+        await worker.settle_outbox_event(claim, ok=True)
+        clock += timedelta(seconds=worker.OUTLINE_SCHEDULE_RETRY_BACKOFF_SECONDS + 1)
+
+    _freeze(monkeypatch, clock)
+    await worker.handle_life_schedule({})
+    assert await worker.claim_next_outbox_event(only_topic="schedule.outline") is None
+
+    async with session_scope() as db:
+        if change == "routine":
+            routine = await db.get_one(ActorRoutineRow, ACTOR)
+            routine.wake_minute += 15
+            routine.revision += 1
+        else:
+            day = await db.scalar(select(DayPlanRow).where(DayPlanRow.plan_day == TOMORROW))
+            assert day is not None and day.state == "degraded"
+            day.last_error_code = "budget_exhausted"
+
+    router = _CountingRouter(text=_valid_outline(TOMORROW))
+    monkeypatch.setattr(worker, "_MEMORY_ROUTER", router)
+    await worker.handle_life_schedule({})
+    claim = await worker.claim_next_outbox_event(only_topic="schedule.outline")
+    assert claim is not None
+    await worker.handle_schedule_outline(claim.payload)
+    await worker.settle_outbox_event(claim, ok=True)
+    row = await _day_plan(TOMORROW)
+    assert row is not None and row.state == "ready" and router.calls == 1
+    assert row.routine_revision == (2 if change == "routine" else 1)
+    await worker.handle_life_schedule({})
+    assert await worker.claim_next_outbox_event(only_topic="schedule.outline") is None
+
+
 async def test_seam_is_delivered_once_for_current_day(
     web_env: TestEnv, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -544,7 +591,7 @@ async def test_recovery_rejects_earlier_segments_or_stale_jobs(
     web_env: TestEnv, monkeypatch: pytest.MonkeyPatch, missed: bool,
 ) -> None:
     from ling import worker
-    from ling.domains.agenda.timeline import OUTLINE_MAX_CALLS, OUTLINE_RECOVERY_STEP_MINUTES
+    from ling.domains.agenda.timeline import OUTLINE_ATTEMPTS_PER_JOB, OUTLINE_RECOVERY_STEP_MINUTES
 
     await _seed_routine()
     boundary = WAKE_MINUTE + OUTLINE_RECOVERY_STEP_MINUTES
@@ -569,7 +616,7 @@ async def test_recovery_rejects_earlier_segments_or_stale_jobs(
         assert router.calls == 0
         assert row is None
     else:
-        assert router.calls == OUTLINE_MAX_CALLS
+        assert router.calls == OUTLINE_ATTEMPTS_PER_JOB
         assert row is not None and row.state == "degraded"
         assert row.last_error_code == "outline_invalid"
         assert await _count(ScheduleSegmentRow, plan_id=row.id, source="model") == 0

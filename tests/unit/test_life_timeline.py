@@ -125,7 +125,7 @@ def test_reason_explanations_use_actual_state_and_known_codes() -> None:
     assert reason_explanation(TimelineState.ready, "needs_review") == "部分安排存在冲突，需要检查。"
     assert reason_explanation(TimelineState.ready, "model_timeout") is None
     assert state_note(TimelineState.degraded) == "这一天的安排来自规则兜底"
-    assert reason_explanation(TimelineState.degraded, "budget_exhausted") == "该计划日的日程生成预算已用完。"
+    assert reason_explanation(TimelineState.degraded, "budget_exhausted") == "上次规划未完成，可以重新尝试。"
 
 
 def test_unplanned_periods_merge_parent_child_and_hide_private_times() -> None:

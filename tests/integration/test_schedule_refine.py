@@ -6,7 +6,7 @@
    且只在距开始 ≤ 60 分钟时跑；
 2. 子段**全落父块内**、兄弟不重叠、父段**保留**（不删不改时间，只翻
    ``is_leaf``）——父段 ``is_leaf`` 翻转与子段插入在同一事务；
-3. 每个父段的子段数、最小时长、递归层级、每 3 小时滚动次数都有硬上限；
+3. 每个父段的子段数、最小时长、递归层级受约束，独立时段不会相互挤占；
 4. 失败（非法/超时/CAS 失败/空结果）**保留粗段**，同一窗口不重试，
    也**不追补**已经过去的窗口；
 5. 细化不写 activity / self_experience：计划不是事实。
@@ -487,8 +487,8 @@ async def test_same_window_is_not_retried(web_env: TestEnv) -> None:  # noqa: AR
     assert calls[0].idempotency_key == refine_key(str((await _plan_row()).id), 1, _at(9 * 60))
 
 
-async def test_rolling_three_hour_limit(web_env: TestEnv) -> None:  # noqa: ARG001
-    """每 3 小时最多 1 次：9 点想细化 10 点那段会被滚动额度挡住，11 点才放行。"""
+async def test_independent_blocks_can_refine_in_same_three_hours(web_env: TestEnv) -> None:  # noqa: ARG001
+    """第一段细化后，第二段不必再等三小时。"""
     await _seed_routine()
     ids = await _seed_day(work_leaf=True)
     # 先把 9–11 拆成两个粗块，使 9 点时"下一段"（10 点）成为最早未细化段
@@ -509,21 +509,11 @@ async def test_rolling_three_hour_limit(web_env: TestEnv) -> None:  # noqa: ARG0
     )
     assert first.state == "refined", first
 
-    blocked, router_blocked = await _refine(
-        _at(9 * 60 + 30),
+    allowed, router = await _refine(
+        _at(10 * 60),
         responses=[_children(second_block, spans=[(10 * 60, 11 * 60)])],
     )
-    assert blocked.state == "blocked", blocked
-    assert blocked.reason_code == "rolling_limit"
-    assert router_blocked.calls == 0
-    assert await _children_of(second_block) == []
-
-    # 距上一次细化满 3 小时才放行
-    allowed, _router2 = await _refine(
-        _at(11 * 60 + 5),
-        responses=[_children(second_block, spans=[(11 * 60 + 5, 12 * 60)])],
-    )
-    assert allowed.state == "refined", allowed
+    assert allowed.state == "refined" and router.calls == 1, allowed
     assert len(await _children_of(second_block)) == 1
 
 
@@ -599,7 +589,7 @@ async def test_minor_layer_and_min_duration_are_enforced(web_env: TestEnv) -> No
     )
     assert wrong_layer.state == "failed"
 
-    # 换一个窗口重试（同一窗口不重试，所以用 9:30 的新窗口 + 滚动额度）：
+    # 换一个窗口重试（同一窗口不重试，所以用 另一个独立窗口）：
     # 直接把刚才那条预算行删掉，模拟"另一个窗口"。
     async with session_scope() as session:
         rows = list((await session.execute(select(BehaviorModelCallRow))).scalars())
@@ -789,12 +779,12 @@ async def _refine_events() -> list[OutboxEvent]:
 
 
 @pytest.mark.parametrize("constraint", ["rolling", "calls", "tokens"])
-async def test_scan_skips_blocked_windows_and_resumes_after_budget_returns(web_env, constraint):
+async def test_scan_deduplicates_same_block_but_allows_next_despite_history(web_env, constraint):
     from ling import worker
     from ling.domains.agenda import timeline
 
     await _seed_routine()
-    await _seed_day()
+    ids = await _seed_day()
 
     async def scan(minute):
         async with session_scope() as db:
@@ -810,9 +800,9 @@ async def test_scan_skips_blocked_windows_and_resumes_after_budget_returns(web_e
             call = await db.scalar(select(BehaviorModelCallRow))
             call.created_at = _at(5 * 60)
             if constraint == "tokens":
-                call.actual_tokens = timeline.REFINE_DAILY_TOKEN_BUDGET
+                call.actual_tokens = 72_000
             else:
-                for index in range(1, timeline.REFINE_MAX_CALLS_PER_DAY):
+                for index in range(1, 5):
                     db.add(BehaviorModelCallRow(
                         id=f"prior{index}", actor_id=ACTOR, plan_day=DAY, kind=timeline.REFINE_KIND,
                         idempotency_key=f"prior{index}", attempt=1, state="failed",
@@ -822,10 +812,15 @@ async def test_scan_skips_blocked_windows_and_resumes_after_budget_returns(web_e
         assert await scan(minute) is None
     assert len(await _refine_events()) == 1
 
-    # The next segment is outside the rolling window, but still on the same plan day.
-    next_event = await scan(13 * 60)
-    assert bool(next_event) == (constraint == "rolling")
-    assert len(await _calls()) == (timeline.REFINE_MAX_CALLS_PER_DAY if constraint == "calls" else 1)
+    # The same segment must not be sent each minute even after a failed response.
+    repeat, duplicate = await _refine(_at(9 * 60 + 4))
+    assert repeat.reason_code == "window_attempted" and duplicate.calls == 0
+    assert await scan(13 * 60)
+    result, fresh = await _refine(
+        _at(13 * 60), responses=[_children(ids["reading"], spans=[(14 * 60, 15 * 60)])],
+    )
+    assert result.state == "refined" and fresh.calls == 1, result
+    assert len(await _calls()) == (6 if constraint == "calls" else 2)
 
 
 async def test_scan_enqueues_refine_once_per_window(

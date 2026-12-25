@@ -16,13 +16,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from ling.contracts.model_output import parse_model_json
 from ling.domains.agenda.replan import (
-    REPLAN_DAILY_TOKEN_BUDGET,
     REPLAN_KIND,
     REPLAN_LEASE_SECONDS,
-    REPLAN_MAX_CALLS_PER_DAY,
     REPLAN_RESERVED_INPUT_TOKENS,
     REPLAN_RESERVED_OUTPUT_TOKENS,
-    claim_replan_budget_lane,
+    claim_replan_lane,
 )
 from ling.domains.agenda.timeline import (
     MODEL_KINDS,
@@ -371,7 +369,7 @@ async def replan_on_observation_change(
     session: AsyncSession, *, actor_id: str, now: datetime, router, config_reader,
     lease_owner: str | None = None,
 ) -> str:
-    """Run in its own session. Checkpoint and quota commit *before* the remote model."""
+    """Run in its own session. Checkpoint and call reservation commit *before* the remote model."""
     from ling.config import get_settings
     from ling.domains.agenda.observation_sources import autonomous_life_epoch, observe_agenda
     from ling.infra.models import AgendaObservationCheckpointRow
@@ -403,11 +401,21 @@ async def replan_on_observation_change(
     if facts.required_omitted:
         return "input_budget"
     key = {"actor_id": actor_id, "plan_day": day}
+
+    def skip_reason(cursor: AgendaObservationCheckpointRow) -> str | None:
+        if cursor.stamp == facts.stamp:
+            return "unchanged"
+        if cursor.lease_until and _aware(cursor.lease_until) > now:
+            return "busy"
+        # A failed automatic retry waits for new evidence. Keep the successful
+        # cursor distinct so a failed model call never counts as a decision.
+        if cursor.pending_stamp == facts.stamp and cursor.lease_until is None:
+            return "retry_deferred"
+        return None
+
     checkpoint = await session.get(AgendaObservationCheckpointRow, key)
-    if checkpoint and (
-        checkpoint.stamp == facts.stamp or (checkpoint.lease_until and _aware(checkpoint.lease_until) > now)
-    ):
-        return "unchanged" if checkpoint.stamp == facts.stamp else "busy"
+    if checkpoint and (skip := skip_reason(checkpoint)):
+        return skip
     if not checkpoint or checkpoint.stamp is None:
         if facts.source_failure and not any(f.get("status") == "known" for f in facts.model_facts()):
             return "source_unavailable"
@@ -437,20 +445,21 @@ async def replan_on_observation_change(
     )
     if checkpoint is None:
         return "stale"
-    if checkpoint.stamp == facts.stamp or (checkpoint.lease_until and _aware(checkpoint.lease_until) > now):
-        return "unchanged" if checkpoint.stamp == facts.stamp else "busy"
-    if not await claim_replan_budget_lane(session, actor_id=actor_id, plan_day=day):
+    if skip := skip_reason(checkpoint):
+        return skip
+    retrying = checkpoint.pending_stamp == facts.stamp
+    if not await claim_replan_lane(session, actor_id=actor_id, plan_day=day):
         return "busy"
     generation = int(checkpoint.generation) + 1
     call = await reserve_behavior_call(
         session, actor_id=actor_id, plan_day=day, now=now, kind=REPLAN_KIND,
-        idempotency_key=f"observation:{day}:{generation}",
-        lease_owner=lease_owner or new_id("lease"), max_calls=REPLAN_MAX_CALLS_PER_DAY,
-        daily_token_budget=REPLAN_DAILY_TOKEN_BUDGET, reserved_input_tokens=REPLAN_RESERVED_INPUT_TOKENS,
+        idempotency_key=f"observation:{day}:{generation}", attempt=1,
+        lease_owner=lease_owner or new_id("lease"),
+        reserved_input_tokens=REPLAN_RESERVED_INPUT_TOKENS,
         reserved_output_tokens=REPLAN_RESERVED_OUTPUT_TOKENS, lease_seconds=REPLAN_LEASE_SECONDS,
     )
     if call is None:
-        return "budget_exhausted"
+        return "busy"
     checkpoint.generation = generation
     checkpoint.pending_stamp = facts.stamp
     checkpoint.lease_until = now + timedelta(seconds=REPLAN_LEASE_SECONDS)
@@ -475,14 +484,19 @@ async def replan_on_observation_change(
     if not checkpoint or checkpoint.generation != generation or checkpoint.pending_stamp != facts.stamp:
         await finish_behavior_call(session, call_id=call.call_id, state="failed", error_code="stale")
         return "stale"
-    checkpoint.pending_stamp = None
-    checkpoint.lease_until = None
+
+    async def defer_failed_attempt(code: str) -> str:
+        # A valid proposal can still conflict with an existing commitment. Treat
+        # that like an invalid response, not as permission to poll indefinitely.
+        checkpoint.pending_stamp = facts.stamp
+        checkpoint.lease_until = None if retrying else moment + timedelta(minutes=5)
+        await finish_behavior_call(session, call_id=call.call_id, state="failed", error_code=code)
+        return code
+
     if failure:
-        # A bad response isn't the actor choosing to leave the day unchanged.
-        # Avoid another call on the next idle poll; a bounded retry can still occur.
-        checkpoint.lease_until = moment + timedelta(minutes=5)
-        await finish_behavior_call(session, call_id=call.call_id, state="failed", error_code=failure)
-        return failure
+        return await defer_failed_attempt(failure)
+    checkpoint.lease_until = None
+    checkpoint.pending_stamp = None
     if settings.autonomous_life_enabled and await autonomous_life_epoch(session, actor_id, lock=True) != epoch:
         await finish_behavior_call(session, call_id=call.call_id, state="failed", error_code="stale")
         return "stale"
@@ -505,8 +519,7 @@ async def replan_on_observation_change(
                     edits=edits, now=moment, authored_refs=sent.authored_references(),
                 )
         except (_Conflict, IntegrityError):
-            await finish_behavior_call(session, call_id=call.call_id, state="failed", error_code="stale")
-            return "stale"
+            return await defer_failed_attempt("stale")
     checkpoint.stamp = facts.stamp
     await finish_behavior_call(session, call_id=call.call_id, state="committed")
     return "revised" if edits else "kept"
@@ -516,7 +529,7 @@ async def review_day(
     session: AsyncSession, *, actor_id: str, day, now: datetime, router, config_reader,
     revision: int, timezone: str, job_id: str, page: PagePlanningScope,
 ) -> str:
-    """An explicit review shares the edit protocol and budget, never the observation checkpoint."""
+    """An explicit review shares the edit protocol, never the observation checkpoint."""
     from ling.config import get_settings
     from ling.domains.agenda import nights
     from ling.domains.agenda.observation import Observation
@@ -568,16 +581,16 @@ async def review_day(
         if trimmed is sent:
             return "input_budget"
         sent = trimmed
-    if not await claim_replan_budget_lane(session, actor_id=actor_id, plan_day=day):
+    if not await claim_replan_lane(session, actor_id=actor_id, plan_day=day):
         return "busy"
     call = await reserve_behavior_call(
         session, actor_id=actor_id, plan_day=day, now=now, kind=REPLAN_KIND, attempt=1,
-        idempotency_key=f"review:{job_id}", lease_owner=new_id("lease"), max_calls=REPLAN_MAX_CALLS_PER_DAY,
-        daily_token_budget=REPLAN_DAILY_TOKEN_BUDGET, reserved_input_tokens=REPLAN_RESERVED_INPUT_TOKENS,
+        idempotency_key=f"review:{job_id}", lease_owner=new_id("lease"),
+        reserved_input_tokens=REPLAN_RESERVED_INPUT_TOKENS,
         reserved_output_tokens=REPLAN_RESERVED_OUTPUT_TOKENS, lease_seconds=REPLAN_LEASE_SECONDS,
     )
     if call is None:
-        return "budget_exhausted"
+        return "busy"
     await session.commit()
 
     async def finish(code, *, failed=False):

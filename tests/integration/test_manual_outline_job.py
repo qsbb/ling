@@ -1,4 +1,4 @@
-"""手动生成日程（真 PostgreSQL）：入队、幂等、force、预算闸、并发。
+"""手动生成日程（真 PostgreSQL）：入队、幂等、force、用量与并发。
 
 需求原话是「在日程界面，添加一个按钮可以手动生成日程」。这一组用例守的是
 **按钮背后那件事必须诚实**：
@@ -9,7 +9,7 @@
 3. 已生成过且非 `force` → 200 + 「已经生成过」，vault 不动；
 4. `force` → 新作业、revision+1，**旧的未开始段被 superseded**，已开始/已过去
    的段保留（计划不许改写历史）；
-5. 预算不足 / 无可用模型 → **409** 且零模型调用、零 outbox 事件
+5. 无可用模型 → **409** 且零模型调用、零 outbox 事件
    （不许静默降级成一份"看起来生成成功的"规则日程）；
 6. 生成中再点 → 202 且复用同一个作业 id，不对同一天产生第二条在途事件；
 7. 作业状态可查，`note` 是人话，原因码不进 note。
@@ -183,7 +183,7 @@ class _StubConfigReader:
 def _install_interfaces(
     env: TestEnv, *, with_outline_model: bool = True, monkeypatch: pytest.MonkeyPatch
 ) -> tuple[_StubStream, _StubConfigReader]:
-    """把 app.state 上的 router / 配置换成桩，让预算预检与 worker 都走它。
+    """把 app.state 上的 router / 配置换成桩，让模型预检与 worker 都走它。
 
     真实装配下 `ConfigDep` 读的是 secret_box 解密出的已发布修订；测试里没有
     已发布修订，所以这里把同一个 reader 同时给路由（依赖覆盖）与 worker。
@@ -292,14 +292,6 @@ async def _leaves(plan_day: date) -> list[ScheduleSegmentRow]:
 
 
 # ---------------------------------------------------------------- 夹具
-
-
-@pytest.fixture(autouse=True)
-def _reset_job_state() -> None:
-    """限流器与"现在"都是进程级全局：用例之间必须互不影响。"""
-    jobs.MANUAL_OUTLINE_LIMITER.reset()
-    jobs.MANUAL_OUTLINE_LIMITER.window_seconds = 60.0
-    jobs.MANUAL_OUTLINE_LIMITER.limit = 6
 
 
 def _fixed_now() -> datetime:
@@ -573,51 +565,60 @@ async def test_force_regenerates_and_supersedes_only_future_segments(
         assert still.status == "current", "已开始的段不能被新版推倒"
 
 
-# ---------------------------------------------------------------- ④ 预算闸
+# ---------------------------------------------------------------- ④ 调用历史与模型预检
 
 
-async def test_budget_exhausted_returns_409_and_makes_no_model_call(
-    web_env: TestEnv,
-    logged_in: TestEnv,  # noqa: F811
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+@pytest.mark.parametrize(("count", "tokens"), [(2, 0), (1, 7000), (3, 9500)])
+@pytest.mark.parametrize("review", [False, True])
+async def test_page_jobs_ignore_prior_usage_and_still_commit(
+    logged_in, monkeypatch, count, tokens, review,  # noqa: F811
+):
+    """次数与用量各自超标时都应真正调用模型，并能从时间轴读到新安排。"""
     await _seed_routine()
-    router, _reader = _install_interfaces(web_env, monkeypatch=monkeypatch)
-    today, _tz = await _today()
+    day = TARGET_DAY
+    router, _ = _install_interfaces(logged_in, monkeypatch=monkeypatch)
+    if review:
+        await _run_job((await _post(logged_in, plan_day=day)).json()["job_id"])
+        router._payload = json.dumps({"decision": "revise", "reason": "", "items": [{
+            "op": "reserve_time", "based_on": [], "kind": "leisure", "title": "挑照片",
+            "window": [_iso(day, 960, TZ), _iso(day, 990, TZ)],
+        }]})
+    async with session_scope() as db:
+        for i in range(count):
+            db.add(BehaviorModelCallRow(
+                id=f"prior-{i}", actor_id=ACTOR, plan_day=day, kind="replan" if review else "outline",
+                idempotency_key=f"previous-{i}", attempt=1, state="failed" if i else "committed",
+                reserved_input_tokens=0, reserved_output_tokens=0, actual_tokens=tokens,
+            ))
+    url = "/v1/life/outline-jobs"
+    request = dict(plan_day=day.isoformat(), request_id="fresh-click", expected_revision=int(review),
+                   intent="review" if review else "generate")
+    response = await logged_in.client.post(url, json=request)
+    assert response.status_code == 202, response.text
+    job_id = response.json()["job_id"]
+    await _run_job(job_id)
+    receipt = (await logged_in.client.get(f"{url}/{job_id}")).json()
+    assert receipt["state"] == "ready" and receipt["revision"] == 1 + int(review), receipt
+    timeline = await logged_in.client.get("/v1/life/timeline", params={"date": day.isoformat()})
+    assert ("挑照片" if review else "写代码") in {s["title"] for s in timeline.json()["segments"]}
+    assert (await logged_in.client.post(url, json=request)).json()["job_id"] == job_id
+    assert router.calls == 1 + int(review)
+    assert await _model_calls(day) == count + router.calls
 
-    # 先把当日大纲额度用满（真实写行为模型调用行）。
-    from ling.infra.security import new_id
 
-    async with session_scope() as session:
-        for _ in range(2):  # OUTLINE_MAX_CALLS = 2
-            session.add(
-                BehaviorModelCallRow(
-                    id=new_id("bcall"),
-                    actor_id=ACTOR,
-                    plan_day=today,
-                    kind="outline",
-                    idempotency_key=new_id("key"),
-                    attempt=1,
-                    state="committed",
-                    reserved_input_tokens=2500,
-                    reserved_output_tokens=1000,
-                    actual_tokens=1000,
-                    lease_until=datetime.now(UTC),
-                )
-            )
-        await session.commit()
-
-    response = await _post(web_env, plan_day=today)
-
-    assert response.status_code == 409, response.text
-    body = response.json()
-    # 人话：说清"用完了"和"去哪里改"，不出现原因码
-    message = json.dumps(body, ensure_ascii=False)
-    assert "用完了" in message
-    assert "budget_exhausted" not in message
-    assert router.calls == 0, "预算不足时一次模型都不许调"
-    assert await _outline_events(today) == [], "预算不足时不许投递作业"
-    assert await _plan(today) is None, "不许静默降级成一份规则日程"
+async def test_legacy_receipt_preserves_outcome_without_obsolete_instructions(logged_in, monkeypatch):  # noqa: F811
+    _install_interfaces(logged_in, monkeypatch=monkeypatch)
+    job_id = (await _post(logged_in, plan_day=TARGET_DAY)).json()["job_id"]
+    async with session_scope() as db:
+        event = await db.get(OutboxEvent, job_id)
+        event.state = "done"
+        event.payload = {**event.payload, "result": {
+            "state": "failed", "revision": 0, "reason_code": "budget_exhausted",
+            "note": "去设置里改上限", "plan_state": None,
+        }}
+    receipt = (await logged_in.client.get(f"/v1/life/outline-jobs/{job_id}")).json()
+    assert receipt["state"] == "failed" and receipt["revision"] == 0
+    assert "重新" in receipt["note"] and "设置" not in receipt["note"]
 
 
 async def test_no_outline_model_returns_409(
@@ -693,17 +694,24 @@ async def test_member_cannot_trigger_generation(
     assert await _outline_events(today) == []
 
 
-async def test_rate_limit_returns_429(
-    web_env: TestEnv,
-    logged_in: TestEnv,  # noqa: F811
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    _install_interfaces(web_env, monkeypatch=monkeypatch)
-    today, _tz = await _today()
-    jobs.MANUAL_OUTLINE_LIMITER.limit = 2
-
-    codes = [(await _post(web_env, plan_day=today)).status_code for _ in range(3)]
-    assert codes[-1] == 429, codes
+async def test_owner_requests_reuse_inflight_then_allow_more_reviews(logged_in, monkeypatch):  # noqa: F811
+    router, _ = _install_interfaces(logged_in, monkeypatch=monkeypatch)
+    pending = [await _post(logged_in, plan_day=TARGET_DAY) for _ in range(8)]
+    assert all(r.status_code == 202 for r in pending)
+    jobs_seen = {r.json()["job_id"] for r in pending}
+    assert len(jobs_seen) == 1
+    await _run_job(pending[0].json()["job_id"])
+    router._payload = json.dumps({"decision": "keep", "reason": "", "items": []})
+    for _ in range(7):
+        res = await _post(logged_in, plan_day=TARGET_DAY, force=True)
+        assert res.status_code == 202, res.text
+        job = res.json()["job_id"]
+        assert job not in jobs_seen
+        jobs_seen.add(job)
+        await _run_job(job)
+        receipt = (await logged_in.client.get(f"/v1/life/outline-jobs/{job}")).json()
+        assert receipt["reason_code"] == "keep" and receipt["revision"] == 1
+    assert router.calls == len(jobs_seen) == len(await _outline_events(TARGET_DAY)) == 8
 
 
 # ---------------------------------------------------------------- ⑥ 状态映射

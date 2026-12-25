@@ -152,7 +152,7 @@ REASON_EXPLANATIONS = {
     "model_timeout": "生成日程时模型请求超时。",
     "model_error": "生成日程时模型调用发生错误。",
     "outline_invalid": "模型生成的日程未通过校验。",
-    "budget_exhausted": "该计划日的日程生成预算已用完。",
+    "budget_exhausted": "上次规划未完成，可以重新尝试。",
     "degraded_late": "计划日已经开始，系统只补排了确定的安排。",
     "needs_review": "部分安排存在冲突，需要检查。",
     "sleep_boundary_conflict": "跨日睡眠时段存在冲突，需要检查。",
@@ -1352,7 +1352,7 @@ class OutlineJobBody(BaseModel):
 
     - ``plan_day``：**角色计划日**（不是用户看到的展示日）。前端从
       `GET /v1/life/timeline` 的 ``plan_day`` 拿，不要自己按浏览器时区算。
-    - ``force``：兼容旧入口，有有效安排时走局部复看。预算和幂等仍生效。
+    - ``force``：兼容旧入口，有有效安排时走局部复看。保留幂等检查。
     - ``request_id``：同一次点击的幂等键（可选）。前端超时重发时带上它，
       后端就知道"这还是那一次点击"，不会再排一版。
     """
@@ -1415,9 +1415,8 @@ async def create_outline_job(
 
     - ``202`` 已入队：``state=queued``（或 ``running``——那一天已经有作业在跑）；
     - ``200`` 已经生成过、这次没有重新生成：``state=unchanged``；
-    - ``409`` 预算/模型不可用：**不会**静默降级成"生成成功"；
+    - ``409`` 版本冲突、自主生活已暂停或模型不可用：**不会**静默降级成"生成成功"；
     - ``422`` 日期不在允许范围（角色本地今天、明天）；
-    - ``429`` 点得太快（``Retry-After``）。
 
     与 21:00 自动生成**共用**同一条 ``schedule.outline`` 链路：
     同一天的自动事件正在跑时，这里直接返回那条作业（不重复投）。
@@ -1425,7 +1424,6 @@ async def create_outline_job(
     from ling.domains.agenda.outline_jobs import (
         ACTION_REUSE,
         ACTION_UNCHANGED,
-        MANUAL_OUTLINE_LIMITER,
         allowed_plan_days,
         current_plan_day,
         enqueue_manual_outline,
@@ -1434,10 +1432,9 @@ async def create_outline_job(
         job_state,
         load_job,
         lock_day_admission,
-        outline_budget_decision,
         plan_manual_outline,
     )
-    from ling.domains.agenda.timeline import resolve_plan_timezone
+    from ling.domains.agenda.timeline import behavior_model_ready, resolve_plan_timezone
 
     owner_subject = await owner_subject_id(session)
     if not _outline_owner_only(auth, owner_subject):
@@ -1463,11 +1460,6 @@ async def create_outline_job(
         raise LingError(ErrorCode.invalid_request, "请重新读取日程后再操作", status_code=422)
     # Serialize the short admission step only, never the model call.
     await lock_day_admission(session, actor_id, body.plan_day)
-    if not MANUAL_OUTLINE_LIMITER.allow(str(auth.user.subject_id)):
-        response.headers["Retry-After"] = str(
-            MANUAL_OUTLINE_LIMITER.retry_after(str(auth.user.subject_id))
-        )
-        raise LingError(ErrorCode.rate_limited, "点得太快了，稍等一下再试", status_code=429)
 
     plan = await plan_manual_outline(
         session,
@@ -1514,10 +1506,6 @@ async def create_outline_job(
             "enqueued": False,
         }
 
-    # 真的需要投递：**先预检预算，再入队**。
-    #
-    # 顺序反过来的话，预算不足时事件已经排进队列，用户看到"排队中"，
-    # 跑完却只是一份规则兜底的 degraded 日程——那是把失败说成了成功。
     from ling.domains.agenda.observation_sources import autonomous_life_paused
 
     if await autonomous_life_paused(session, actor_id):
@@ -1528,23 +1516,10 @@ async def create_outline_job(
             or (body.expected_timezone and body.expected_timezone != timezone)
             or (body.intent and body.intent != intent)):
         raise _edit_conflict()
-    decision = await outline_budget_decision(
-        session, review=review,
-        actor_id=actor_id,
-        plan_day=body.plan_day,
-        router=model_router,
-        config_reader=config,
-    )
-    if not decision.allowed:
-        logger.info(
-            "手动生成被预算/模型闸拦下：day=%s reason=%s",
-            body.plan_day,
-            decision.reason_code,
-        )
+    if not await behavior_model_ready(model_router, config):
         raise LingError(
             ErrorCode.conflict,
-            failure_note(decision.reason_code),
-            # 原因码只进日志（上面 logger 已经记）；响应里只给人话。
+            failure_note("model_unavailable"),
             detail=f"计划日 {body.plan_day.isoformat()} 的手动生成没有开始。",
             status_code=409,
         )
@@ -1594,7 +1569,7 @@ async def get_outline_job(
     """按作业 id 查生成进度（owner only）。
 
     ``state``：``queued`` / ``running`` / ``ready`` / ``degraded`` / ``failed``，
-    外加 ``unchanged``（已生成过、这次没重排）与 ``blocked``（被预算拦下）。
+    外加 ``unchanged``（已生成过、这次没重排）与旧回执的 ``blocked``。
     前端轮询到终态后重新读一次时间轴即可。`note` 是人话，**不要把
     `reason_code` 显示给用户**。
     """

@@ -23,7 +23,7 @@
 | 层 | 谁决定 | 例子 |
 | --- | --- | --- |
 | 识别 | 关键词 / 结构化信号**只当候选** | "去看电影吧"命中候选，**不代表**用户确认 |
-| 硬门 | **代码** | 睡眠窗内、撞 confirmed 承诺、``rest_minute``、预算/频率 |
+| 硬门 | **代码** | 睡眠窗内、撞 confirmed 承诺、``rest_minute``、并发占用 |
 | 意愿 + 怎么改 | 模型（严格 JSON） | "愿不愿意去"、"去的话 19–21 点改成什么" |
 | 落库 | **代码**（裁剪/拒收 + CAS） | 越界段整份拒收；区间外的段逐字段不动 |
 
@@ -37,13 +37,11 @@
 连接器。用户说"去看电影，你买两张票"时，日程可以接受"去"，购票仍要走各自的
 工具权限与人工确认。所以这里没有、也不该有任何 ticket/message 写入口。
 
-## 频率与预算（设计 §0 的"临时重排"那一行）
+## 重复投递与并发
 
 - 同一 ``turn_id`` **只一次决定**：``schedule_change_requests`` 的
   ``UNIQUE(actor_id, source_turn_id)``；第二次直接返回原决定；
-- 同一聊天窗口**每小时 ≤1 次**、全 actor **每天 ≤2 次**重排模型调用；
-- 额度用满/预算耗尽时**仍然记录这次提议与 defer 决定**，并明确告诉用户
-  "暂未改动"——不许假称同意（设计 §4）。
+- 同一计划日正在领取时延后处理，独立提议按当下情况重新判断。
 
 ## 跨午夜
 
@@ -82,7 +80,6 @@ from ling.domains.agenda.timeline import (
     agenda_persona_summary,
     behavior_model_ready,
     call_behavior_model,
-    day_behavior_call_totals,
     find_claim_marker,
     finish_behavior_call,
     load_commitment_anchors,
@@ -98,7 +95,6 @@ from ling.domains.agenda.timeline import (
 from ling.infra.agenda_source_refs import stale_schedule_observations
 from ling.infra.models import (
     ActivityRow,
-    BehaviorModelCallRow,
     DayPlanRow,
     OutboxEvent,
     ScheduleChangeRequestRow,
@@ -110,25 +106,12 @@ from ling.infra.security import new_id
 
 logger = logging.getLogger("ling.domains.agenda.replan")
 
-# ---------------------------------------------------------------- 预算与频率
-#
-# 设计 §0 的"临时重排"一行：1,500 输入 / 800 输出、**2 次**、4,600 token
-# per actor per 计划日。与大纲（2 次 / 7,000）、细化（4 次 / 7,200）各算各的账，
-# 共用 `behavior_model_calls` 但按 `kind` 分开计。
+# 单次请求的输入和输出估算保留在调用记录中。
 REPLAN_KIND = "replan"
 REPLAN_PROFILE = OUTLINE_PROFILE
-REPLAN_MAX_CALLS_PER_DAY = 2
 REPLAN_RESERVED_INPUT_TOKENS = 1500
 REPLAN_RESERVED_OUTPUT_TOKENS = 800
-REPLAN_DAILY_TOKEN_BUDGET = 4600
 REPLAN_LEASE_SECONDS = 120.0
-
-# 频率（设计 §4）：同一聊天窗口每小时最多一次**重排模型调用**；全 actor 每天
-# 最多 2 次。它限制的是"改计划"，不是"回话"——她照样可以回应、拒绝、把提议
-# 记下来（被记账的那一行就是"记下来了"）。
-REPLAN_WINDOW_HOURLY_MAX = 1
-REPLAN_WINDOW_HOURS = 1
-REPLAN_DAILY_MAX = 2
 
 # 作用域太小就不改：为塞一段 5 分钟的空档去重排一次时间轴，是拿成本换噪声。
 REPLAN_MIN_SCOPE_MINUTES = 20
@@ -164,9 +147,6 @@ REASON_COMMITMENT_CONFLICT = "commitment_conflict"
 REASON_LOW_ENERGY = "low_energy"
 REASON_SCOPE_TOO_SMALL = "scope_too_small"
 REASON_CROSS_MIDNIGHT_MISSING = "cross_midnight_plan_missing"
-REASON_WINDOW_HOURLY_LIMIT = "window_hourly_limit"
-REASON_DAILY_LIMIT = "daily_limit"
-REASON_BUDGET_EXHAUSTED = "budget_exhausted"
 REASON_MODEL_UNAVAILABLE = "model_unavailable"
 REASON_MODEL_INVALID = "model_invalid"
 REASON_MODEL_ERROR = "model_error"
@@ -680,8 +660,6 @@ async def evaluate_gates(
     5. 有**进行中**（``activities.state=running``）的活动 → defer：那是正在
        发生的事实，重排不能把它抹掉；
     6. 作用域太小（< ``REPLAN_MIN_SCOPE_MINUTES``）→ defer；
-    7. 频率与预算 → 见 :func:`check_limits`（这里不查：预算要按 ``plan_day``
-       和窗口 id 才查得到）。
     """
     moment = _aware(now)
     ambiguity = signal.ambiguity
@@ -945,8 +923,8 @@ async def evaluate_gates(
     )
 
 
-async def claim_replan_budget_lane(session: AsyncSession, *, actor_id: str, plan_day: date) -> bool:
-    """Serialize the quota check/reservation for invitation and state workers.
+async def claim_replan_lane(session: AsyncSession, *, actor_id: str, plan_day: date) -> bool:
+    """Coordinate the short reservation step for workers editing the same plan.
 
     The state worker commits its reservation before calling the model. The
     existing invitation handler owns its transaction; a conflicting worker
@@ -955,72 +933,6 @@ async def claim_replan_budget_lane(session: AsyncSession, *, actor_id: str, plan
     return bool(await session.scalar(select(func.pg_try_advisory_xact_lock(
         func.hashtextextended(f"ling:agenda:replan:{actor_id}:{plan_day}", 0)
     ))))
-
-
-async def check_limits(
-    session: AsyncSession,
-    *,
-    actor_id: str,
-    plan_day: date,
-    window_id: str | None,
-    now: datetime,
-) -> GateVerdict | None:
-    """频率与预算（设计 §0/§4）。超限返回一条 ``ok=False`` 的裁决。
-
-    三个闸分开报，因为它们对用户说的话不一样：
-
-    - 同一聊天窗口每小时 ≤1 次（**只**限制重排模型调用，不限制她回话）；
-    - 全 actor 每天 ≤2 次；
-    - 当日 token 预算（2 × 2300 = 4,600）。
-
-    注意这些闸**不阻止**"记录这次提议"：调用方仍会写一行 ``defer``，用户看到
-    "暂未改动"而不是"她没听见"。
-    """
-    moment = _aware(now)
-    since = moment - timedelta(hours=REPLAN_WINDOW_HOURS)
-    window_stmt = (
-        select(func.count())
-        .select_from(BehaviorModelCallRow)
-        .where(
-            BehaviorModelCallRow.actor_id == actor_id,
-            BehaviorModelCallRow.kind == REPLAN_KIND,
-            BehaviorModelCallRow.created_at >= since,
-        )
-    )
-    # 没有窗口 id 的提议归到同一个桶里（它同样属于"同一个来源"）。
-    window_stmt = window_stmt.where(
-        BehaviorModelCallRow.window_id == (window_id or "")
-    )
-    used_in_window = int((await session.execute(window_stmt)).scalar_one() or 0)
-    if used_in_window >= REPLAN_WINDOW_HOURLY_MAX:
-        return GateVerdict(
-            ok=False,
-            reason_code=REASON_WINDOW_HOURLY_LIMIT,
-            decision="defer",
-            detail="这个聊天窗口一小时内已经重排过一次",
-            plan_day=plan_day,
-        )
-    calls, spent = await day_behavior_call_totals(
-        session, actor_id=actor_id, plan_day=plan_day, kind=REPLAN_KIND
-    )
-    if calls >= min(REPLAN_MAX_CALLS_PER_DAY, REPLAN_DAILY_MAX):
-        return GateVerdict(
-            ok=False,
-            reason_code=REASON_DAILY_LIMIT,
-            decision="defer",
-            detail="今天已经重排过两次",
-            plan_day=plan_day,
-        )
-    reserved = REPLAN_RESERVED_INPUT_TOKENS + REPLAN_RESERVED_OUTPUT_TOKENS
-    if spent + reserved > REPLAN_DAILY_TOKEN_BUDGET:
-        return GateVerdict(
-            ok=False,
-            reason_code=REASON_BUDGET_EXHAUSTED,
-            decision="defer",
-            detail="今天重排的 token 预算用完了",
-            plan_day=plan_day,
-        )
-    return None
 
 
 # ---------------------------------------------------------------- 模型输出
@@ -1589,8 +1501,8 @@ async def replan_work(
     1. 没有候选提议 → ``no_proposal``，**什么都不写**（正常聊天）；
     2. 这一轮已经决定过 → ``duplicate``，**返回原决定**（不重复调模型）；
     3. 硬门不过 → 记录 ``decline``/``defer``，明确告诉用户"没有改动"；
-    4. 频率/预算满 → 记录 ``defer``（**仍然记录**，用户看到"暂未改动"）；
-    5. 模型不可用 → ``defer/model_unavailable``，0 次调用、不占预算行；
+    4. 并发占用 → 记录 ``defer``（**仍然记录**，用户看到"暂未改动"）；
+    5. 模型不可用 → ``defer/model_unavailable``，0 次调用；
     6. 模型输出非法 / 越界 → ``defer``，**整份拒收**，旧计划原样保留；
     7. 接受 → 重新取锁、重新校验、CAS 提交 ``revision+1``；CAS 失败 →
        ``defer/stale_revision``（旧响应不覆盖新计划）。
@@ -1693,49 +1605,6 @@ async def replan_work(
             signal=signal,
         )
 
-    if await claim_replan_budget_lane(session, actor_id=actor_id, plan_day=verdict.plan_day or plan_day):
-        limited = await check_limits(
-            session,
-            actor_id=actor_id,
-            plan_day=verdict.plan_day or plan_day,
-            window_id=window_id,
-            now=moment,
-        )
-    else:
-        limited = GateVerdict(
-            ok=False, reason_code=REASON_IN_PROGRESS, decision="defer",
-            detail="同一计划日已有重排领取",
-        )
-    if limited is not None:
-        _record(
-            row,
-            decision="defer",
-            reason_code=limited.reason_code,
-            now=moment,
-            plan_id=verdict.plan_id,
-            range_start=verdict.scope_start,
-            range_end=verdict.scope_end,
-        )
-        logger.info(
-            "schedule.replan.limited actor=%s turn=%s reason=%s",
-            actor_id,
-            turn_id,
-            limited.reason_code,
-        )
-        return ReplanOutcome(
-            state="deferred",
-            turn_id=turn_id,
-            decision="defer",
-            reason_code=limited.reason_code,
-            plan_day=verdict.plan_day or plan_day,
-            plan_id=verdict.plan_id,
-            scope_start=verdict.scope_start,
-            scope_end=verdict.scope_end,
-            calls=0,
-            notice=_notice("defer", limited.reason_code),
-            signal=signal,
-        )
-
     if not await behavior_model_ready(router, config_reader):
         _record(
             row,
@@ -1760,26 +1629,27 @@ async def replan_work(
             signal=signal,
         )
 
-    reservation = await reserve_behavior_call(
-        session,
-        actor_id=actor_id,
-        plan_day=verdict.plan_day or plan_day,
-        idempotency_key=f"replan:{turn_id}",
-        now=moment,
-        lease_owner=lease_owner or "replan",
-        kind=REPLAN_KIND,
-        max_calls=REPLAN_MAX_CALLS_PER_DAY,
-        daily_token_budget=REPLAN_DAILY_TOKEN_BUDGET,
-        reserved_input_tokens=REPLAN_RESERVED_INPUT_TOKENS,
-        reserved_output_tokens=REPLAN_RESERVED_OUTPUT_TOKENS,
-        lease_seconds=REPLAN_LEASE_SECONDS,
-        window_id=window_id or "",
-    )
+    reservation = None
+    if await claim_replan_lane(session, actor_id=actor_id, plan_day=verdict.plan_day or plan_day):
+        reservation = await reserve_behavior_call(
+            session,
+            actor_id=actor_id,
+            plan_day=verdict.plan_day or plan_day,
+            idempotency_key=f"replan:{turn_id}",
+            now=moment,
+            lease_owner=lease_owner or "replan",
+            kind=REPLAN_KIND,
+            attempt=1,
+            reserved_input_tokens=REPLAN_RESERVED_INPUT_TOKENS,
+            reserved_output_tokens=REPLAN_RESERVED_OUTPUT_TOKENS,
+            lease_seconds=REPLAN_LEASE_SECONDS,
+            window_id=window_id or "",
+        )
     if reservation is None:
         _record(
             row,
             decision="defer",
-            reason_code=REASON_BUDGET_EXHAUSTED,
+            reason_code=REASON_IN_PROGRESS,
             now=moment,
             plan_id=verdict.plan_id,
             range_start=verdict.scope_start,
@@ -1789,13 +1659,13 @@ async def replan_work(
             state="deferred",
             turn_id=turn_id,
             decision="defer",
-            reason_code=REASON_BUDGET_EXHAUSTED,
+            reason_code=REASON_IN_PROGRESS,
             plan_day=verdict.plan_day or plan_day,
             plan_id=verdict.plan_id,
             scope_start=verdict.scope_start,
             scope_end=verdict.scope_end,
             calls=0,
-            notice=_notice("defer", REASON_BUDGET_EXHAUSTED),
+            notice=_notice("defer", REASON_IN_PROGRESS),
             signal=signal,
         )
     call_id = str(getattr(reservation, "call_id", ""))
@@ -2047,10 +1917,8 @@ __all__ = [
     "REASON_AMBIGUOUS_HYPOTHETICAL",
     "REASON_AMBIGUOUS_NEGATION",
     "REASON_AMBIGUOUS_QUESTION",
-    "REASON_BUDGET_EXHAUSTED",
     "REASON_COMMITMENT_CONFLICT",
     "REASON_CROSS_MIDNIGHT_MISSING",
-    "REASON_DAILY_LIMIT",
     "REASON_DUPLICATE_TURN",
     "REASON_LOW_ENERGY",
     "REASON_MODEL_ERROR",
@@ -2062,24 +1930,18 @@ __all__ = [
     "REASON_SCOPE_TOO_SMALL",
     "REASON_SLEEP_WINDOW",
     "REASON_STALE_REVISION",
-    "REASON_WINDOW_HOURLY_LIMIT",
-    "REPLAN_DAILY_MAX",
-    "REPLAN_DAILY_TOKEN_BUDGET",
     "REPLAN_KIND",
-    "REPLAN_MAX_CALLS_PER_DAY",
     "REPLAN_MAX_SEGMENTS",
     "REPLAN_MIN_SCOPE_MINUTES",
     "REPLAN_PROFILE",
     "REPLAN_RESERVED_INPUT_TOKENS",
     "REPLAN_RESERVED_OUTPUT_TOKENS",
-    "REPLAN_WINDOW_HOURLY_MAX",
     "GateVerdict",
     "ProposalSignal",
     "ReplanOutcome",
     "ReplanProposal",
     "ReplanValidationError",
     "build_replan_prompt",
-    "check_limits",
     "detect_proposal",
     "evaluate_gates",
     "note_schedule_proposal",

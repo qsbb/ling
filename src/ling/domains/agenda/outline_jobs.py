@@ -23,8 +23,7 @@
 
 ``force`` 只表示"就算已经生成过，也按当前快照重排一版"。它**仍然**要过：
 
-- 预算闸（``OUTLINE_MAX_CALLS`` / 当日 token 预算）——超了就是 409，
-  **不许**静默降级成"生成成功"；
+- 生活规划模型可用，且自主生活没有暂停；
 - lease（同一 attempt 只有一个赢家）；
 - 已有段的替代规则（只动"还没开始"的当前段，已开始/已过去的保留）。
 
@@ -38,8 +37,6 @@ id 只有 ``actor:day``，后一次的状态会覆盖前一次的记录，用户
 
 from __future__ import annotations
 
-import logging
-import time
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
 
@@ -49,8 +46,6 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from ling.infra.models import OutboxEvent
 from ling.kernel.outbox import like_prefix as _like_prefix
 from ling.ports.agenda import PagePlanningScope
-
-logger = logging.getLogger("ling.domains.agenda.outline_jobs")
 
 OUTLINE_TOPIC = "schedule.outline"
 
@@ -79,7 +74,7 @@ JOB_DEGRADED = "degraded"
 JOB_FAILED = "failed"
 #: 已经生成过、这次没有重新生成。
 JOB_UNCHANGED = "unchanged"
-#: 入队被预算闸拦下（不会真的跑）。
+#: 兼容旧的被拦截任务。
 JOB_BLOCKED = "blocked"
 
 #: 人话状态说明（前端直接进 JSX；原因码只留在 `reason_code` 给日志与测试）。
@@ -90,12 +85,12 @@ JOB_NOTES: dict[str, str] = {
     JOB_DEGRADED: "模型这次没用上，已经按规则铺了睡眠和已确认的安排",
     JOB_FAILED: "这一天的日程没排出来，可以再试一次",
     JOB_UNCHANGED: "这一天已经排过了，这次没有重新生成",
-    JOB_BLOCKED: "今天用来生成日程的调用次数用完了",
+    JOB_BLOCKED: "这次没有生成日程，可以重试",
 }
 
 #: 失败原因码 → 人话。**前端不许显示原因码**（设计 §0 的底线）。
 FAILURE_NOTES: dict[str, str] = {
-    "budget_exhausted": "今天用来生成日程的调用次数或额度用完了，可以在设置里调整预算上限",
+    "budget_exhausted": "上次规划未完成，可以重新尝试。",
     "model_unavailable": "请到模型设置检查「生活规划」跟随的模型，或为它单独指定可用的模型。",
     "outline_invalid": "模型给出的安排不合规，已经改按规则安排",
     "degraded_late": "这一天已经开始一段时间了，只能补接下来的确定安排",
@@ -322,6 +317,9 @@ async def load_job(session: AsyncSession, *, job_id: str, actor_id: str | None =
         return None
     receipt = (row.payload or {}).get("result")
     if isinstance(receipt, dict):
+        if receipt.get("reason_code") == "budget_exhausted":
+            # Keep the old outcome without directing the owner to a nonexistent setting.
+            receipt = {**receipt, "note": failure_note("budget_exhausted")}
         return OutlineJob(job_id=job_id, plan_day=plan_day, created_at=row.created_at, **receipt)
     if row.state == "done":
         return OutlineJob(job_id=job_id, plan_day=plan_day, created_at=row.created_at, state=JOB_UNCHANGED,
@@ -356,75 +354,6 @@ def _payload_date(payload: dict) -> date | None:
         return None
 
 
-# ---------------------------------------------------------------- 预算预检
-
-
-@dataclass(frozen=True)
-class BudgetDecision:
-    """这次生成还能不能调模型。"""
-
-    allowed: bool
-    reason_code: str | None = None
-
-
-async def outline_budget_decision(
-    session: AsyncSession, *, actor_id: str, plan_day: date, router: object | None,
-    config_reader: object | None, review: bool = False,
-) -> BudgetDecision:
-    """**事前**判"能不能调模型"：模型可用性 + 当日调用数与 token 预算。
-
-    为什么不等到 worker 里再判：worker 里预算耗尽也只会落成 ``degraded``
-    （规则大纲），用户会以为"生成成功"了。手动入口要的是**明确失败**：
-    "今天的生成次数用完了" —— 409，而不是一份看起来排好的规则日程。
-
-    判据与 ``timeline._reserve_call`` 完全一致（这里读的是同一张
-    ``behavior_model_calls`` 的同一组常量），只是提前看一眼，**不占额度**。
-    """
-    from ling.domains.agenda.timeline import (
-        OUTLINE_DAILY_TOKEN_BUDGET,
-        OUTLINE_MAX_CALLS,
-        OUTLINE_PROFILE,
-        OUTLINE_RESERVED_INPUT_TOKENS,
-        OUTLINE_RESERVED_OUTPUT_TOKENS,
-        behavior_model_ready,
-    )
-
-    if not await behavior_model_ready(router, config_reader):
-        # 没有可用模型：**零调用**也**零额度**，但手动生成的意义就是"要模型
-        # 排一版"，所以这里明确拒绝，而不是悄悄给一份规则日程。
-        return BudgetDecision(allowed=False, reason_code="model_unavailable")
-
-    from ling.domains.agenda.timeline import _day_call_totals  # noqa: PLC2701
-
-    if review:
-        from ling.domains.agenda.replan import (
-            REPLAN_DAILY_TOKEN_BUDGET,
-            REPLAN_KIND,
-            REPLAN_MAX_CALLS_PER_DAY,
-            REPLAN_RESERVED_INPUT_TOKENS,
-            REPLAN_RESERVED_OUTPUT_TOKENS,
-        )
-
-        calls, used = await _day_call_totals(session, actor_id=actor_id, plan_day=plan_day, kind=REPLAN_KIND)
-        reserved = REPLAN_RESERVED_INPUT_TOKENS + REPLAN_RESERVED_OUTPUT_TOKENS
-        if calls >= REPLAN_MAX_CALLS_PER_DAY or used + reserved > REPLAN_DAILY_TOKEN_BUDGET:
-            return BudgetDecision(allowed=False, reason_code="budget_exhausted")
-        return BudgetDecision(allowed=True)
-    calls, used = await _day_call_totals(session, actor_id=actor_id, plan_day=plan_day)
-    reserved = OUTLINE_RESERVED_INPUT_TOKENS + OUTLINE_RESERVED_OUTPUT_TOKENS
-    if calls >= OUTLINE_MAX_CALLS or used + reserved > OUTLINE_DAILY_TOKEN_BUDGET:
-        return BudgetDecision(allowed=False, reason_code="budget_exhausted")
-    logger.debug(
-        "大纲预算预检通过（profile=%s calls=%d/%d tokens=%d/%d）",
-        OUTLINE_PROFILE,
-        calls,
-        OUTLINE_MAX_CALLS,
-        used,
-        OUTLINE_DAILY_TOKEN_BUDGET,
-    )
-    return BudgetDecision(allowed=True)
-
-
 # ---------------------------------------------------------------- 入队
 
 
@@ -434,7 +363,7 @@ class ManualOutlinePlan:
 
     - ``reuse``：已经有在途作业（自动或手动）→ 返回那条，202；
     - ``unchanged``：已生成过且没要求重排 → 200，不增 revision、不调模型；
-    - ``enqueue``：需要投递一条新作业（预算预检与写入由调用方接着做）。
+    - ``enqueue``：需要投递一条新作业（模型预检与写入由调用方接着做）。
     """
 
     action: str
@@ -471,9 +400,7 @@ async def plan_manual_outline(
 ) -> ManualOutlinePlan:
     """决定"这次点击是复用、已生成、还是真的投递"——不写任何东西。
 
-    顺序是刻意的：**先看在途，再看已生成，最后才看预算**。
-    已经有作业在跑时不该因为"预算刚好用完"把用户挡回去——那一条已经在
-    预算里了，用户看到的应该是它。
+    同一请求先复用回执，其次检查在途任务。仅对新任务核对模型。
     """
     snapshot = await day_job_snapshot(session, actor_id=actor_id, plan_day=plan_day)
     already_planned = snapshot.plan_revision > 0
@@ -539,7 +466,7 @@ async def enqueue_manual_outline(
 ) -> EnqueueResult:
     """把"手动生成这一天"投递成一次作业；并发重复点返回已有作业。
 
-    调用方负责预算预检（:func:`outline_budget_decision`）与 commit。
+    调用方负责模型可用性检查与 commit。
 
     并发安全靠**事件 id 主键**：两个请求同时算出同一个 ``run`` 时，只有一条
     能提交，另一条在 flush 时撞主键——那一条直接读回已存在的事件，返回同一
@@ -634,7 +561,6 @@ __all__ = [
     "JOB_UNCHANGED",
     "MANUAL_MAX_AHEAD_DAYS",
     "OUTLINE_TOPIC",
-    "BudgetDecision",
     "DayJobSnapshot",
     "ACTION_ENQUEUE",
     "ACTION_REUSE",
@@ -643,9 +569,7 @@ __all__ = [
     "ManualOutlinePlan",
     "plan_manual_outline",
     "FORCE_KEY",
-    "MANUAL_OUTLINE_LIMITER",
     "OutlineJob",
-    "OutlineRateLimiter",
     "allowed_plan_days",
     "current_plan_day",
     "day_job_snapshot",
@@ -656,65 +580,7 @@ __all__ = [
     "job_state",
     "load_job",
     "note_for",
-    "outline_budget_decision",
 ]
-
-
-# ---------------------------------------------------------------- 路由限流
-
-
-class OutlineRateLimiter:
-    """手动生成的**进程内**限流（per subject，滑动窗口）。
-
-    ## 为什么另有一层限流，而不只靠预算闸
-
-    预算闸管的是"模型调用"，判据是**计划日**的额度——但它挡不住一种情况：
-    用户狂点按钮但每次都因"已生成过（unchanged）"或"已在途"而**不调模型**，
-    于是预算闸永远不触发，而每次点击都在打库、拼 prompt 输入。限流挡的是
-    **请求**，与预算是两件事。
-
-    ## 为什么是进程内
-
-    与 `identity` 的显示名缓存同一个理由：这是节流，不是审计账；多副本各算
-    一份最多多放行几次，代价是幂等投递（同一天的事件 id 只有一条）。
-    重启清零可以接受。
-    """
-
-    def __init__(self, *, window_seconds: float = 60.0, limit: int = 6) -> None:
-        self.window_seconds = window_seconds
-        self.limit = limit
-        self._hits: dict[str, list[float]] = {}
-        self._clock = time.monotonic
-        self._max_keys = 4096
-
-    def allow(self, key: str) -> bool:
-        """记一次并回答"这次放不放行"。超限返回 False（调用方回 429）。"""
-        now = self._clock()
-        floor = now - self.window_seconds
-        hits = [stamp for stamp in self._hits.get(key, []) if stamp > floor]
-        allowed = len(hits) < self.limit
-        if allowed:
-            hits.append(now)
-        self._hits[key] = hits
-        if len(self._hits) > self._max_keys:
-            ordered = sorted(self._hits.items(), key=lambda kv: kv[1][-1] if kv[1] else 0.0)
-            for stale, _ in ordered[: len(self._hits) - self._max_keys]:
-                self._hits.pop(stale, None)
-        return allowed
-
-    def retry_after(self, key: str) -> int:
-        """还要等几秒才能再点（给 429 的 `Retry-After`）。"""
-        hits = self._hits.get(key) or []
-        if not hits:
-            return 0
-        return max(1, int(self.window_seconds - (self._clock() - hits[-1])) + 1)
-
-    def reset(self) -> None:
-        self._hits.clear()
-
-
-#: 进程级单例（API 进程内共享；测试可 `reset()`）。
-MANUAL_OUTLINE_LIMITER = OutlineRateLimiter()
 
 
 REVIEW_NOTES = {
@@ -731,7 +597,6 @@ REVIEW_NOTES = {
     "model_error": "规划暂时失败，原安排已保留。",
     "input_budget": "本次无法完整核对已有安排，原安排已保留。",
     "autonomous_paused": "自主生活已暂停，原安排已保留。",
-    "budget_exhausted": "当天的规划额度已用完，原安排不变。",
     "busy": "有其他规划正在处理，请稍后再看。",
     "model_unavailable": "生活规划模型暂时不可用，原安排已保留。",
 }

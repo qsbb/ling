@@ -6,7 +6,7 @@
    不变**（拿 dict + sha256 比较，不是"看起来一样"）；
 2. `plan_id` 不变、`revision+1`、旧段 `superseded` 且**仍可查**（不物理删）；
 3. 同一 `turn_id` 只一次决定（第二次返回原决定、不再调模型）；
-   窗口每小时 ≤1 次、全 actor 每日 ≤2 次；预算满 → `defer` **且记录**；
+   同一窗口和不同窗口提出的新请求均可重排，保留每次决定；
 4. 睡眠窗内提议 → 硬门拒绝且**不调模型**；与 confirmed 承诺冲突 → 拒绝；
 5. 接受提议后：区间外段不动、区间内换段、**不新增 activity / self_experience**；
 6. 跨午夜提议：两份 `day_plans` 的原子性、按 `plan_day` 升序加锁；
@@ -848,115 +848,22 @@ async def test_same_turn_is_decided_once(web_env: TestEnv) -> None:  # noqa: ARG
     assert len(await _change_requests()) == 1
 
 
-# ---------------------------------------------------------------- 频率与预算
-
-
-async def test_window_hourly_limit_defers_and_records(web_env: TestEnv) -> None:  # noqa: ARG001
-    """同一聊天窗口一小时内第二次提议 → defer，**仍然记录**，且明确说"没有改动"。"""
+@pytest.mark.parametrize("same_window", [True, False])
+async def test_new_turns_can_replan_in_same_hour_and_day(web_env: TestEnv, same_window: bool) -> None:
     await _seed_routine()
     ids = await _seed_day()
-    first, router = await _replan(
-        _at(18 * 60 + 30),
-        "我们七点去看电影吧",
-        turn_id="turn-hour-1",
-        window_id="win-hour",
-        responses=[_reply(spans=[(19 * 60, 20 * 60)])],
-    )
-    assert first.state == "accepted" and router.calls == 1
-
-    second, _stub = await _replan(
-        _at(18 * 60 + 50),
-        "我们七点半去看电影吧",
-        turn_id="turn-hour-2",
-        window_id="win-hour",
-        responses=[_reply(spans=[(19 * 60, 20 * 60)])],
-        router=router,
-    )
-    assert second.state == "deferred"
-    assert second.reason_code == "window_hourly_limit", second
-    assert second.calls == 0 and router.calls == 1, "超限时不能调模型"
-    assert "没有改动" in second.notice
-
-    # 记录仍然写下来了（不是"她没听见"）
-    requests = await _change_requests()
-    assert [row.source_turn_id for row in requests] == ["turn-hour-1", "turn-hour-2"]
-    assert requests[1].decision == "defer"
-    assert requests[1].reason_code == "window_hourly_limit"
-    # 计划没被第二次改动
-    plan = await _plan_row(ids["plan"])
-    assert plan.revision == 2
-
-
-async def test_daily_limit_after_two_replans(web_env: TestEnv) -> None:  # noqa: ARG001
-    """全 actor 每天 ≤2 次：第三次（另一个窗口）→ defer daily_limit。"""
-    await _seed_routine()
-    await _seed_day()
-    for index, window in enumerate(("win-a", "win-b")):
-        outcome, _stub = await _replan(
+    for index in range(4):
+        outcome, router = await _replan(
             _at(18 * 60 + 30 + index),
             "我们去看电影吧",
             turn_id=f"turn-day-{index}",
-            window_id=window,
-            responses=[_reply(spans=[(19 * 60, 20 * 60)])],
+            window_id="win-a" if same_window else f"win-{index}",
+            responses=[_reply(spans=[(19 * 60, 20 * 60)], title=f"看电影第{index}场")],
         )
-        assert outcome.state == "accepted", outcome
-
-    third, router = await _replan(
-        _at(18 * 60 + 40),
-        "我们去看电影吧",
-        turn_id="turn-day-2",
-        window_id="win-c",
-        responses=[_reply(spans=[(19 * 60, 20 * 60)])],
-    )
-    assert third.state == "deferred"
-    assert third.reason_code == "daily_limit", third
-    assert router.calls == 0
-    assert len(await _replan_calls()) == 2
-
-
-async def test_budget_exhausted_defers_and_records(web_env: TestEnv) -> None:  # noqa: ARG001
-    """预算满 → defer budget_exhausted，**且记录**这次提议与 defer 结果。"""
-    await _seed_routine()
-    ids = await _seed_day()
-    async with session_scope() as session:
-        session.add(
-            BehaviorModelCallRow(
-                id=new_id("bcal"),
-                actor_id=ACTOR,
-                plan_day=DAY,
-                kind="replan",
-                window_id="win-old",
-                idempotency_key="seed-replan-budget",
-                attempt=1,
-                state="reserved",
-                reserved_input_tokens=2400,
-                reserved_output_tokens=0,
-                lease_owner="seed",
-                lease_until=None,
-                created_at=_at(17 * 60),
-                updated_at=_at(17 * 60),
-            )
-        )
-
-    outcome, router = await _replan(
-        _at(18 * 60 + 30),
-        "我们七点去看电影吧",
-        turn_id="turn-budget-1",
-        window_id="win-budget",
-        responses=[_reply(spans=[(19 * 60, 21 * 60)])],
-    )
-    assert outcome.state == "deferred"
-    assert outcome.reason_code == "budget_exhausted", outcome
-    assert router.calls == 0
-    assert "没有改动" in outcome.notice
-
-    requests = await _change_requests()
-    assert len(requests) == 1
-    assert requests[0].decision == "defer"
-    assert requests[0].reason_code == "budget_exhausted"
-    assert requests[0].source_turn_id == "turn-budget-1"
-    plan = await _plan_row(ids["plan"])
-    assert plan.revision == 1
+        assert outcome.state == "accepted" and router.calls == 1, outcome
+    assert len(await _replan_calls()) == 4
+    assert (await _plan_row(ids["plan"])).revision == 5
+    assert [row.source_turn_id for row in await _change_requests()] == [f"turn-day-{i}" for i in range(4)]
 
 
 async def test_model_unavailable_defers_without_budget_row(web_env: TestEnv) -> None:  # noqa: ARG001
@@ -1675,7 +1582,7 @@ async def _seed_user_turn(*, turn_id: str, window_id: str, text: str) -> str:
 async def _seed_replan_call(
     *, window_id: str, at: datetime, reserved_input: int = 0
 ) -> None:
-    """伪造"这个窗口/这一计划日已经重排过"——频率与预算两道闸的输入。"""
+    """写入同一计划日较早的重排调用。"""
     async with session_scope() as session:
         session.add(
             BehaviorModelCallRow(
@@ -1707,7 +1614,7 @@ async def _handle_replan(
 ):  # noqa: ANN202
     """走生产 handler：冻结"现在"，可选装模型。
 
-    不传 `responses` 就不装模型路由——"拒绝/超限分支一次模型都不该调"因此
+    不传 `responses` 就不装模型路由——"拒绝分支一次模型都不该调"因此
     可以靠"没有可调的东西"来验证，而不是只靠调用计数。
     """
     from ling import worker
@@ -1767,82 +1674,24 @@ async def test_sleep_is_deferred_without_fabricating_web_chat(
     ]
 
 
-async def _deferred_reply_case(
-    monkeypatch: pytest.MonkeyPatch,
-    caplog: pytest.LogCaptureFixture,
-    *,
-    window_id: str,
-    turn_id: str,
-    now: datetime,
-    seeded_window_id: str,
-    reserved_input: int,
-) -> list[Message]:
-    """跑一次"被频率/预算闸推迟"的提议，返回落库的消息（断言由调用方做）。"""
+@pytest.mark.parametrize("same_window", [True, False])
+async def test_worker_accepts_new_invitation_despite_previous_usage(web_env, monkeypatch, same_window):
     await _seed_routine()
     await _seed_day()
-    await _seed_user_turn(
-        turn_id=turn_id, window_id=window_id, text="我们七点去看电影吧"
-    )
-    # 频率闸看"同一个窗口"，预算闸看"同一计划日"——一条"已经重排过"的记录
-    # 分别命中它们。
-    await _seed_replan_call(
-        window_id=seeded_window_id, at=now - timedelta(minutes=20),
-        reserved_input=reserved_input,
-    )
+    window_id = await _window(window_id="win-notice")
+    now = _at(18 * 60 + 30)
+    await _seed_user_turn(turn_id="new-invite", window_id=window_id, text="我们七点去看电影吧")
+    await _seed_replan_call(window_id=window_id if same_window else "win-elsewhere",
+                            at=now - timedelta(minutes=20), reserved_input=0 if same_window else 8000)
     _install_channel(monkeypatch, None)
-    with caplog.at_level(logging.INFO):
-        await _handle_replan(
-            monkeypatch, now=now, turn_id=turn_id, window_id=window_id
-        )
-    return await _actor_messages(window_id)
-
-
-async def test_deferred_reply_for_window_hourly_limit(
-    web_env: TestEnv,  # noqa: ARG001
-    monkeypatch: pytest.MonkeyPatch,
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    """被"这个窗口一小时只一次"推迟：她照样回一句，只说"今天安排就不动了"。"""
-    window_id = await _window(window_id="win-notice-hourly")
-    messages = await _deferred_reply_case(
-        monkeypatch,
-        caplog,
-        window_id=window_id,
-        turn_id="turn-notice-hourly",
-        now=_at(18 * 60 + 30),
-        # 同一个窗口一小时内的重排记录 = 撞上频率闸
-        seeded_window_id=window_id,
-        reserved_input=0,
+    router = await _handle_replan(
+        monkeypatch, now=now, turn_id="new-invite", window_id=window_id,
+        responses=[_reply(spans=[(19 * 60, 20 * 60)])],
     )
-    assert not messages
-    requests = await _change_requests()
-    assert [(row.decision, row.reason_code) for row in requests] == [
-        ("defer", "window_hourly_limit")
-    ]
-
-
-async def test_deferred_reply_for_budget_exhausted(
-    web_env: TestEnv,  # noqa: ARG001
-    monkeypatch: pytest.MonkeyPatch,
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    """被"今天重排的额度用完了"推迟：说的还是**同一句**（账本不进聊天）。"""
-    window_id = await _window(window_id="win-notice-budget")
-    messages = await _deferred_reply_case(
-        monkeypatch,
-        caplog,
-        window_id=window_id,
-        turn_id="turn-notice-budget",
-        now=_at(18 * 60 + 30),
-        # 别的窗口 + 两小时前：避开频率闸与"每小时"口径，只撞预算
-        seeded_window_id="win-elsewhere",
-        reserved_input=2400,
-    )
-    assert not messages
-    requests = await _change_requests()
-    assert [(row.decision, row.reason_code) for row in requests] == [
-        ("defer", "budget_exhausted")
-    ]
+    assert router.calls == 1
+    assert not await _actor_messages(window_id)
+    request, = await _change_requests()
+    assert request.source_turn_id == "new-invite" and request.decision == "accept"
 
 
 async def test_plain_chat_and_accepted_turns_get_no_reply(

@@ -152,11 +152,10 @@ OUTLINE_DUE_MINUTE = OUTLINE_DUE_HOUR * 60
 OUTLINE_PROFILE = "life.plan"
 OUTLINE_KIND = "outline"
 
-# 预算：设计 §0 的表。上界 2 次调用 / 7,000 token per actor per 计划日。
-OUTLINE_MAX_CALLS = 2
+# 一份无效输出可纠正一次，独立的规划请求不共用次数或累计用量。
+OUTLINE_ATTEMPTS_PER_JOB = 2
 OUTLINE_RESERVED_INPUT_TOKENS = 2500
 OUTLINE_RESERVED_OUTPUT_TOKENS = 1000
-OUTLINE_DAILY_TOKEN_BUDGET = 7000
 
 # 模型超时 60 秒、lease 90 秒（设计 §3）。这里 lease 取 120 秒留余量：
 # lease 只管"别让两个 worker 同时烧钱"，不需要卡在超时边界上。
@@ -220,24 +219,24 @@ REASON_SLEEP_BOUNDARY = "sleep_boundary_conflict"
 REASON_DEGRADED_LATE = "degraded_late"
 REASON_MODEL_UNAVAILABLE = "model_unavailable"
 REASON_OUTLINE_INVALID = "outline_invalid"
-REASON_BUDGET_EXHAUSTED = "budget_exhausted"
+LEGACY_BUDGET_EXHAUSTED = "budget_exhausted"
 # 准备段"落不下去"：意向够条件但 D 没有够用的空档（设计 §3A 规定的原因码）。
 # 只记原因、不挪任何约定；由对话/控制台提示，不在这里取消承诺。
 REASON_PREPARATION_UNPLACED = "preparation_unplaced"
 
 # catch-up 何时还值得再试一次（设计 §3「catch-up」）：
 #   - 可恢复：模型暂不可用/超时/报错 —— 醒前可退避补试；
-#   - 终态：非法输出已用满两次预算、预算耗尽、到醒点后的 degraded_late。
+#   - 终态：非法输出修复后仍无效、到醒点后的 degraded_late。
 # 不在终态里反复调模型（那是白烧钱，也会让"今天没安排"永远不稳定）。
 RETRYABLE_REASON_CODES: frozenset[str] = frozenset(
     {
-        REASON_MODEL_UNAVAILABLE, "model_timeout", "model_error",
+        REASON_MODEL_UNAVAILABLE, LEGACY_BUDGET_EXHAUSTED, "model_timeout", "model_error",
         f"model_{ModelErrorKind.error.value}", f"model_{ModelErrorKind.timeout.value}",
         f"model_{ModelErrorKind.unavailable.value}",
     }
 )
 FINAL_REASON_CODES: frozenset[str] = frozenset(
-    {REASON_OUTLINE_INVALID, REASON_BUDGET_EXHAUSTED, REASON_DEGRADED_LATE}
+    {REASON_OUTLINE_INVALID, REASON_DEGRADED_LATE}
 )
 
 REASON_TAG_PREFIX = "reason:"
@@ -270,8 +269,7 @@ FUTURE_INTENT_TITLE_CHARS = 40
 # 意向区预算：设计 §3A 给多日展望的输入增量上界就是 **600 token**（10 条短字段
 # 的上界，实测 10 条约 510）。记忆区另给 400。两块叠加仍由
 # `build_outline_prompt` 的**总量兜底**压到 `OUTLINE_RESERVED_INPUT_TOKENS`
-# 以内——预算表不用改，也就不会把"同预算内修复一次"挤掉
-# （2 次 × 3500 = 7000 = 当日上限）。
+# 以内。
 FUTURE_INTENT_TOKEN_LIMIT = 600
 
 # ---------------------------------------------------------------- 记忆区
@@ -2561,13 +2559,6 @@ def _estimate_json_tokens(payload: object) -> int:
 # ---------------------------------------------------------------- 预算与租约
 
 
-async def _day_call_totals(
-    session: AsyncSession, *, actor_id: str, plan_day: date, kind: str = OUTLINE_KIND
-) -> tuple[int, int]:
-    """手动大纲预检仍默认使用大纲的计划日额度。"""
-    return await behavior_calls.day_totals(session, actor_id=actor_id, plan_day=plan_day, kind=kind)
-
-
 async def _reserve_call(
     session: AsyncSession,
     *,
@@ -2577,17 +2568,15 @@ async def _reserve_call(
     now: datetime,
     lease_owner: str,
     kind: str = OUTLINE_KIND,
-    max_calls: int | None = OUTLINE_MAX_CALLS,
-    daily_token_budget: int = OUTLINE_DAILY_TOKEN_BUDGET,
+    max_calls: int | None = None,
+    daily_token_budget: int | None = None,
     reserved_input_tokens: int = OUTLINE_RESERVED_INPUT_TOKENS,
     reserved_output_tokens: int = OUTLINE_RESERVED_OUTPUT_TOKENS,
     lease_seconds: float = OUTLINE_LEASE_SECONDS,
     attempt: int | None = None,
-    # 重排要按"同一聊天窗口每小时 ≤1 次"计额（设计 §4），所以得把窗口记下来。
-    # 大纲/细化不传（空串），行为与以前完全一致。
     window_id: str = "",
 ) -> behavior_calls.Reservation | None:
-    """默认使用大纲额度。细化与重排传入各自的计划日、次数、额度和租期。"""
+    """记录调用和租约。日程只按请求去重，沿用其他调用方显式传入的额度。"""
     return await behavior_calls.reserve(
         session, actor_id=actor_id, plan_day=plan_day, kind=kind,
         idempotency_key=idempotency_key, now=now, lease_owner=lease_owner,
@@ -2653,9 +2642,7 @@ async def _outline_model_ready(
 ) -> bool:
     """这个职责现在能不能调模型（未绑定 / 被停用 / 槽位没配都算不能）。
 
-    预检放在**预留预算之前**：设计 §0 明确"无可用模型"是一次 0 调用，
-    不该为注定失败的请求先占掉当日 quota；也更不能偷偷换 `dialogue.fast`
-    （那是另一个职责的额度与口径）。
+    配置不可用时不记调用，也不能自动改用其他职责。
     """
     if router is None or config_reader is None:
         return False
@@ -2882,7 +2869,7 @@ def build_outline_prompt(
         # adding extra contacts and optional conversation topics.
         return prompt
     # 总输入预算是**硬**上限：两块各自没超，也可能和锚点/人设/地点叠加后超过
-    # `OUTLINE_RESERVED_INPUT_TOKENS`（预算行按它预留，超了就等于拿"应该够"当
+    # `OUTLINE_RESERVED_INPUT_TOKENS`（调用记录按它预留，超了就等于拿"应该够"当
     # 事实）。超了就对半压这两块——先砍低优先级内容，绝不砍锚点与人设。
     for _round in range(4):
         if _estimate_text_tokens(prompt) <= OUTLINE_RESERVED_INPUT_TOKENS:
@@ -3885,10 +3872,10 @@ async def ensure_day_plan(
     不传才按 ``now`` 推当前计划日。
 
     ``force=True`` 跳过"快照没变就返回 unchanged"的短路，用于醒前 catch-up
-    补试（设计 §3：仅当原因是**可恢复**且预算仍有余量时才补试）。默认 ``False``
+    补试（设计 §3：仅当原因是**可恢复**时补试）。默认 ``False``
     时行为与阶段 1 完全一致：同一计划日同一快照只生成一次。
 
-    流程：解析规范时区 → 取/建计划行 → 快照没变就直接返回原结论 → 预算+lease
+    流程：解析规范时区 → 取/建计划行 → 快照没变就直接返回原结论 → 领取调用租约
     → 调模型 → 严格校验（非法修一次）→ 失败写规则大纲 + ``degraded`` →
     CAS 提交一版。
 
@@ -4026,12 +4013,10 @@ async def ensure_day_plan(
     traced = tuple(dict.fromkeys((
         *_planning_authored_refs(planning), *(ref for intent in sent_intents.items for ref in intent.observation_refs),
     )))
-    for _attempt in range(OUTLINE_MAX_CALLS):
+    for _attempt in range(OUTLINE_ATTEMPTS_PER_JOB):
         if recovery_boundary is not None and utcnow() >= recovery_boundary:
             break
         if not model_ready:
-            # 没有可用模型：**一次都不调**（设计 §0：无可用模型 = 0 次），
-            # 也不占预算行——否则"没绑职责"会白吃掉当日 quota。
             reason_code = "model_unavailable"
             break
         if planning.observation is not None and (
@@ -4049,9 +4034,12 @@ async def ensure_day_plan(
             lease_owner=owner,
         )
         if reservation is None:
-            # 预算耗尽或另一个 worker 正持有同一 attempt 的 lease。
-            reason_code = reason_code or "budget_exhausted"
-            break
+            # A concurrent owner may be writing the same outline. Never replace it with a fallback.
+            return _outcome(
+                row, state="busy", segments=await _count_current_segments(session, row.id),
+                source=str(row.generation_source), reason_code="lease_busy", timezone=timezone,
+                timezone_source=timezone_source, routine=routine, calls=calls,
+            )
         calls += 1
         validation_stage = "response"
         try:
@@ -4112,7 +4100,7 @@ async def ensure_day_plan(
             await finish_behavior_call(
                 session, call_id=reservation.call_id, state="failed", error_code=reason_code
             )
-            # 同预算内修复一次：把逐条原因带回去，再要一份完整 JSON。
+            # 同一作业内修复一次：把逐条原因带回去，再要一份完整 JSON。
             prompt = build_repair_prompt(prompt, exc.problems)
             continue
         except OutlineModelUnavailable:
@@ -4404,8 +4392,8 @@ async def outline_work(
     - ``due``（D−1 21:00 正常到期）：正常调模型，可变起点 = ``max(now, D 00:00)``；
     - ``catchup``（错过 21:00、但还没到 D 的醒点）：可以补跑，但**只排 ``now``
       之后**（过午夜不回填）。若前一次失败的原因是**可恢复**的
-      （:data:`RETRYABLE_REASON_CODES`）且预算仍有剩余，会真正补试一次；
-      非法输出/预算耗尽等终态不重试（设计 §3「catch-up」）。
+      （:data:`RETRYABLE_REASON_CODES`），会补试一次；
+      非法输出等终态不重试（设计 §3「catch-up」）。
     - ``late``（已到/过了 D 的醒点）：**零模型**，只补未过去的确定性锚点与空档，
       原因码钉成 ``degraded_late``；醒后新约定走事件局部重排，不在这里补造早晨。
 
@@ -4482,19 +4470,16 @@ async def outline_work(
         )
         return replace(tagged, phase=effective)
 
-    # ``force`` 只来自**调用方显式要求**（手动"重新生成"）：表示"就算已经
-    # 生成过，也按当前快照重排一版"。它仍然要过预算、lease 与段的替代规则。
-    # 自动链路与醒前 catch-up 走下面那条路径，语义不变。
-    forced_by_caller = bool(force)
-    force = False
-    if effective == PHASE_CATCHUP:
+    # 自动补试既可能在午夜前到期，也可能到午夜后才被认领。
+    # 只为可恢复的降级结果跳过快照短路，已就绪的日程继续复用。
+    if not force and effective in (PHASE_DUE, PHASE_CATCHUP):
         row = await load_day_plan(session, actor_id=actor_id, plan_day=plan_day)
         if (
             row is not None
-            and str(row.state) != "ready"
+            and row.state == "degraded"
             and str(row.last_error_code or "") in RETRYABLE_REASON_CODES
         ):
-            # 醒前补试：只在"原因可恢复"时重跑；同一作业、同一预算闸。
+            # 醒前补试：只在"原因可恢复"时重跑。
             force = True
 
     outcome = await ensure_day_plan(
@@ -4507,7 +4492,7 @@ async def outline_work(
         timezone=timezone,
         timezone_source=timezone_source,
         lease_owner=lease_owner,
-        force=force or forced_by_caller,
+        force=force,
         page=page,
         planning_reader=planning_reader,
     )
@@ -4599,9 +4584,7 @@ async def run_due_outline(
 # 既烧钱又会被现实频繁推翻，所以只在**近窗**细化：距最早未细化段开始不足
 # `REFINE_TRIGGER_MINUTES`、且未来 `REFINE_LOOKAHEAD_HOURS` 小时里确有粗段时才跑。
 #
-# 下面每个数字都是**工程初值**（设计 §0 的预算表），不是研究结论。
-# 每个父段的子段数、子段最短时长、递归层级、每 3 小时滚动次数都有**硬上限**；
-# 上限在代码里判，不交给模型自律。
+# 子段数、时长和递归层级约束单次细化结果。不同父段不共用调用次数。
 
 REFINE_KIND = "refine"
 # 与大纲共用 `life.plan` 职责：不新开 `planning` 槽位（设计 §0）。
@@ -4610,14 +4593,8 @@ REFINE_PROFILE = OUTLINE_PROFILE
 # 触发与窗口：距最早未细化段开始 ≤ 60 分钟才值得跑；只看未来 3 小时。
 REFINE_TRIGGER_MINUTES = 60
 REFINE_LOOKAHEAD_HOURS = 3
-# 滚动额度：每 3 小时最多 1 次细化调用（独立于"每计划日 4 次"的总量上限）。
-REFINE_ROLLING_HOURS = 3
-REFINE_ROLLING_MAX_CALLS = 1
-# 每计划日上限：设计 §0 的 4 次 / 7,200 token。
-REFINE_MAX_CALLS_PER_DAY = 4
 REFINE_RESERVED_INPUT_TOKENS = 1000
 REFINE_RESERVED_OUTPUT_TOKENS = 800
-REFINE_DAILY_TOKEN_BUDGET = 7200
 # 超时沿用 `OUTLINE_TIMEOUT_SECONDS`（60 秒）：同一个职责、同一个上限，
 # 不另设一个"细化超时"制造第二套口径；租约比它长，留出提交与回滚的时间。
 REFINE_LEASE_SECONDS = 120.0
@@ -4632,8 +4609,7 @@ REFINE_CHILD_TITLE_CHARS = 40
 REFINE_LAYER_STEPS: dict[str, str] = {"block": "hour", "hour": "minute"}
 REFINE_COARSE_LAYERS: tuple[str, ...] = ("block", "hour")
 
-# 同一窗口只尝试**一次**：失败/空结果当次不重试（设计 §3："CAS 失败丢弃旧响应，
-# 未来窗口再试"）。所以同一幂等键最多一行预算记录，下一轮扫描看到它就跳过。
+# 同一版计划的同一父段只尝试一次。时钟前进不会把失败或空结果变成新请求。
 REFINE_MAX_ATTEMPTS_PER_WINDOW = 1
 # 剩余窗口太碎（< 30 分钟）就不细化：为塞碎片而调模型是把成本换成噪声。
 REFINE_MIN_WINDOW_MINUTES = 30
@@ -4642,7 +4618,6 @@ REASON_REFINE_INVALID = "refine_invalid"
 REASON_REFINE_EMPTY = "refine_empty"
 REASON_REFINE_STALE = "stale_revision"
 REASON_REFINE_ATTEMPTED = "window_attempted"
-REASON_REFINE_ROLLING = "rolling_limit"
 REASON_REFINE_STALE_TARGET = "stale_target"
 
 
@@ -4689,16 +4664,14 @@ class RefineTarget:
 
     @property
     def idempotency_key(self) -> str:
-        return refine_key(self.plan_id, self.revision, self.window_start)
+        # Only the editable range moves with the clock. Advancing a minute
+        # must not enqueue the same failed or intentionally unchanged block.
+        return refine_key(self.plan_id, self.revision, self.parent.start_at)
 
 
-def refine_key(plan_id: str, revision: int, window_start: datetime) -> str:
-    """幂等键：``refine:{plan_id}:{revision}:{window_start_utc}``（设计 §3）。
-
-    窗口起点用**分钟精度的 UTC**：扫描每 60 秒一次，同一分钟的多次扫描必须
-    落到同一个键上，否则 outbox 与预算表会各记一份，等于每 5 分钟重烧一次。
-    """
-    stamp = _aware(window_start).astimezone(UTC).strftime("%Y%m%dT%H%MZ")
+def refine_key(plan_id: str, revision: int, parent_start: datetime) -> str:
+    """同一版计划里，父段起点固定。执行时仍重算可变时段，不回填过去。"""
+    stamp = _aware(parent_start).astimezone(UTC).strftime("%Y%m%dT%H%MZ")
     return f"{REFINE_KIND}:{plan_id}:{int(revision)}:{stamp}"
 
 
@@ -4738,7 +4711,7 @@ class RefineValidationError(ValueError):
     """细化输出不合约：带**逐条**原因，供日志/行为事件使用（不带原文）。
 
     与大纲不同，细化**不做修复重试**（设计 §0：每窗口只尝试一次）：
-    非法就保留粗段，把原因记在预算行上。
+    非法就保留粗段，把原因记在调用记录上。
     """
 
     def __init__(self, problems: list[str]) -> None:
@@ -5231,39 +5204,6 @@ async def _refine_attempts_for_key(
     )
 
 
-async def _recent_refine_calls(
-    session: AsyncSession, *, actor_id: str, now: datetime
-) -> int:
-    """滚动窗口（3 小时）内已经花掉的细化调用次数（含失败的那次）。"""
-    since = _aware(now) - timedelta(hours=REFINE_ROLLING_HOURS)
-    return int(
-        (
-            await session.execute(
-                select(func.count())
-                .select_from(BehaviorModelCallRow)
-                .where(
-                    BehaviorModelCallRow.actor_id == actor_id,
-                    BehaviorModelCallRow.kind == REFINE_KIND,
-                    BehaviorModelCallRow.created_at >= since,
-                )
-            )
-        ).scalar_one()
-    )
-
-
-async def can_enqueue_refinement(
-    session: AsyncSession, *, actor_id: str, plan_day: date, now: datetime
-) -> bool:
-    """Read the current ledger without reserving anything. The worker rechecks before spending."""
-    if await _recent_refine_calls(session, actor_id=actor_id, now=now) >= REFINE_ROLLING_MAX_CALLS:
-        return False
-    calls, tokens = await _day_call_totals(session, actor_id=actor_id, plan_day=plan_day, kind=REFINE_KIND)
-    return behavior_calls.has_budget(
-        calls, tokens, reserved=REFINE_RESERVED_INPUT_TOKENS + REFINE_RESERVED_OUTPUT_TOKENS,
-        max_calls=REFINE_MAX_CALLS_PER_DAY, daily_token_budget=REFINE_DAILY_TOKEN_BUDGET,
-    )
-
-
 async def _commit_refinement(
     session: AsyncSession,
     *,
@@ -5369,8 +5309,8 @@ async def refine_work(
 
     一次只细化一个父段、只覆盖未来窗口；**失败一律保留粗段**：
 
-    - 模型不可用 → 0 次调用、不占预算行；
-    - 超时/报错/非法输出/空结果 → 记在预算行上，**当次不重试**；
+    - 模型不可用 → 0 次调用、不占调用记录；
+    - 超时/报错/非法输出/空结果 → 记在调用记录上，**当次不重试**；
     - CAS 失败（别人先提交了新版本）→ 丢弃这次响应，未来窗口再试；
     - 过去的时间永不回填：窗口起点取"现在向上取整到分钟"与父段起点的较大者。
 
@@ -5400,10 +5340,6 @@ async def refine_work(
     attempts = await _refine_attempts_for_key(session, actor_id=actor_id, key=key)
     if attempts >= REFINE_MAX_ATTEMPTS_PER_WINDOW:
         return replace(base, reason_code=REASON_REFINE_ATTEMPTED)
-    if await _recent_refine_calls(session, actor_id=actor_id, now=moment) >= (
-        REFINE_ROLLING_MAX_CALLS
-    ):
-        return replace(base, state="blocked", reason_code=REASON_REFINE_ROLLING)
     if not await _outline_model_ready(router, config_reader):
         return replace(base, state="blocked", reason_code=REASON_MODEL_UNAVAILABLE)
 
@@ -5416,15 +5352,13 @@ async def refine_work(
         now=moment,
         lease_owner=owner,
         kind=REFINE_KIND,
-        max_calls=REFINE_MAX_CALLS_PER_DAY,
-        daily_token_budget=REFINE_DAILY_TOKEN_BUDGET,
         reserved_input_tokens=REFINE_RESERVED_INPUT_TOKENS,
         reserved_output_tokens=REFINE_RESERVED_OUTPUT_TOKENS,
         lease_seconds=REFINE_LEASE_SECONDS,
         attempt=attempts + 1,
     )
     if reservation is None:
-        return replace(base, state="blocked", reason_code=REASON_BUDGET_EXHAUSTED)
+        return replace(base, state="blocked", reason_code="lease_busy")
 
     planning = (
         await planning_reader(
@@ -5441,8 +5375,8 @@ async def refine_work(
         _estimate_text_tokens(prompt) > REFINE_RESERVED_INPUT_TOKENS
         or isinstance(planning.observation, Observation) and planning.observation.required_omitted
     ):
-        await finish_behavior_call(session, call_id=reservation.call_id, state="failed", error_code=REASON_BUDGET_EXHAUSTED)
-        return replace(base, state="blocked", reason_code=REASON_BUDGET_EXHAUSTED)
+        await finish_behavior_call(session, call_id=reservation.call_id, state="failed", error_code="input_budget")
+        return replace(base, state="blocked", reason_code="input_budget")
     raw = ""
     try:
         raw = await _call_outline_model(
@@ -6364,11 +6298,10 @@ __all__ = [
     "MEMORY_TOKEN_LIMIT",
     "MIN_SLEEP_MINUTES",
     "MODEL_KINDS",
-    "OUTLINE_DAILY_TOKEN_BUDGET",
     "OUTLINE_DUE_MINUTE",
     "OUTLINE_KIND",
     "OUTLINE_MAX_BLOCKS",
-    "OUTLINE_MAX_CALLS",
+    "OUTLINE_ATTEMPTS_PER_JOB",
     "OUTLINE_PROFILE",
     "OUTLINE_TIMEOUT_SECONDS",
     "PERSONA_ESTIMATE_METHOD",
@@ -6388,26 +6321,21 @@ __all__ = [
     "REASON_REPLAN_SCOPE_EMPTY",
     "REASON_REPLAN_SEGMENT_CONFLICT",
     "REASON_REFINE_INVALID",
-    "REASON_REFINE_ROLLING",
     "REASON_REFINE_STALE",
     "REASON_REFINE_STALE_TARGET",
     "REASON_ROUTINE_CONFLICT",
     "REASON_SLEEP_BOUNDARY",
     "REFINE_CHILD_TITLE_CHARS",
     "REFINE_COARSE_LAYERS",
-    "REFINE_DAILY_TOKEN_BUDGET",
     "REFINE_KIND",
     "REFINE_LAYER_STEPS",
     "REFINE_LOOKAHEAD_HOURS",
     "REFINE_MAX_ATTEMPTS_PER_WINDOW",
-    "REFINE_MAX_CALLS_PER_DAY",
     "REFINE_MAX_CHILDREN",
     "REFINE_MAX_CHILD_MINUTES",
     "REFINE_MIN_CHILD_MINUTES",
     "REFINE_MIN_WINDOW_MINUTES",
     "REFINE_PROFILE",
-    "REFINE_ROLLING_HOURS",
-    "REFINE_ROLLING_MAX_CALLS",
     "REFINE_TRIGGER_MINUTES",
     "REPLAN_TODO_TAG",
     "SLEEP_ANCHOR",
@@ -6461,7 +6389,6 @@ __all__ = [
     "load_coarse_segments",
     "load_day_plan",
     "load_future_intents",
-    "can_enqueue_refinement",
     "load_refine_target",
     "load_segments",
     "load_segments_at",

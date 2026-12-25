@@ -765,8 +765,27 @@ async def test_outline_work_catchup_places_only_future_segments(web_env: TestEnv
     assert all(item.start_at >= catch_now for item in model_segments)
 
 
-async def test_outline_work_catchup_retries_retryable_failure(web_env: TestEnv) -> None:  # noqa: ARG001
-    """21:00 模型暂不可用（可恢复）→ 醒前 catch-up 用同一作业与预算补试一次。"""
+async def test_auto_outline_can_repair_after_prior_plan_usage(web_env):
+    await _seed()
+    async with session_scope() as db:
+        for i in range(3):
+            db.add(BehaviorModelCallRow(
+                id=f"prior-{i}", actor_id=ACTOR, plan_day=PLAN_DAY, kind="outline",
+                idempotency_key=f"previous-{i}", state="committed", attempt=1,
+                reserved_input_tokens=2500, reserved_output_tokens=1000, actual_tokens=8000,
+            ))
+    due = outline_due_at(PLAN_DAY, TZ)
+    outcome, router = await _work(PHASE_DUE, responses=["bad", _valid_outline()], now=due)
+    assert outcome.state == "ready" and outcome.calls == len(router.prompts) == 2
+    assert await _model_calls() == 5
+    assert any(item.source == "model" for item in await _segments())
+    duplicate, again = await _work(PHASE_DUE, responses=[], now=due)
+    assert duplicate.state == "unchanged" and not again.prompts
+
+
+@pytest.mark.parametrize("reason", ["model_unavailable", "budget_exhausted"])
+async def test_outline_work_catchup_retries_retryable_failure(web_env: TestEnv, reason: str) -> None:  # noqa: ARG001
+    """模型临时不可用或旧版额度拦截的计划可在醒前补试。"""
     await _seed()
     due = outline_due_at(PLAN_DAY, TZ)
     async with session_scope() as session:
@@ -781,6 +800,10 @@ async def test_outline_work_catchup_retries_retryable_failure(web_env: TestEnv) 
         )
     assert first.state == "degraded", first
     assert first.reason_code == "model_unavailable"
+    if reason == "budget_exhausted":
+        async with session_scope() as db:
+            plan = await db.get(DayPlanRow, first.plan_id)
+            plan.last_error_code = reason
 
     catch_now = local_minute_instant(PLAN_DAY, 3 * 60, TZ)
     outcome, router = await _work(

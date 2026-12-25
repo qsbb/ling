@@ -26,6 +26,7 @@ from tests.integration.test_schedule_replan import (
     _replan,
     _reply,
     _seed_day,
+    _seed_replan_call,
     _seed_routine,
     _StubConfig,
 )
@@ -52,7 +53,8 @@ async def _publish():
 class _DecisionRouter:
     """A controlled provider, consuming only the real model messages it receives."""
 
-    def __init__(self, advance=None, move=False):
+    def __init__(self, advance=None, move=False, conflict=False):
+        self.conflict = conflict
         self.calls = 0
         self.advance = advance
         self.move = move
@@ -72,6 +74,11 @@ class _DecisionRouter:
         if fact and self.move:
             result["items"][0].update(op="move", window=[_at(20 * 60 + 30).isoformat(),
                                                           _at(21 * 60 + 30).isoformat()])
+        if fact and self.conflict:
+            result["items"] = [{
+                "op": "reserve_time", "title": "打算散步", "kind": "leisure", "based_on": [fact["id"]],
+                "window": [_at(19 * 60 + 30).isoformat(), _at(20 * 60).isoformat()],
+            }]
         if self.advance:
             await self.advance()
         raw = json.dumps(result, ensure_ascii=False)
@@ -94,10 +101,10 @@ async def _opp(plan, *, uncertain=False):
         ))
 
 
-async def _state(router):
+async def _state(router, *, minute=18 * 60 + 30):
     async with session_scope() as db:
         return await replan_on_observation_change(
-            db, actor_id=ACTOR, now=_at(18 * 60 + 30), router=router,
+            db, actor_id=ACTOR, now=_at(minute), router=router,
             config_reader=_StubConfig(_config()), lease_owner="test",
         )
 
@@ -141,6 +148,44 @@ async def test_replan_reads_the_local_self_assessment_once_per_change(web_env):
     assert router.calls == 1
 
 
+async def test_failed_observation_does_not_poll_forever_or_consume_other_changes(web_env):
+    await _seed_routine()
+    await _seed_day()
+    state = LivingStateStore(web_env.settings.data_dir / LIVING_STATE_FILENAME)
+    state.update(ACTOR, mood_label="期待周末去看芦苇")
+
+    async def fail():
+        raise TimeoutError
+
+    router = _DecisionRouter(advance=fail)
+    assert await _state(router) == "model_error"
+    assert await _state(router, minute=18 * 60 + 31) == "busy"
+    assert await _state(router, minute=18 * 60 + 36) == "model_error"
+    assert await _state(router, minute=18 * 60 + 42) == "retry_deferred"
+    assert router.calls == 2
+    router.advance = None
+    for offset in range(3):
+        state.update(ACTOR, mood_label=f"准备雨天的午餐，想到第{offset + 1}种做法")
+        assert await _state(router, minute=18 * 60 + 43 + offset) == "kept"
+    assert router.calls == 5
+
+
+async def test_conflicting_observation_cannot_retry_each_poll(web_env):
+    await _seed_routine()
+    ids = await _seed_day()
+    await _publish()
+    router = _DecisionRouter(conflict=True)
+    # The response is valid but overlaps the existing 19:00–21:00 work segment.
+    assert await _state(router) == "stale"
+    assert await _state(router, minute=18 * 60 + 31) == "busy"
+    assert await _state(router, minute=18 * 60 + 36) == "stale"
+    assert await _state(router, minute=18 * 60 + 42) == "retry_deferred"
+    assert router.calls == 2
+    async with session_scope() as db:
+        assert (await db.get(DayPlanRow, ids["plan"])).revision == 1
+        assert (await db.get(ScheduleSegmentRow, ids["work"])).status == "current"
+
+
 async def test_new_observation_releases_only_identified_action(web_env):
     await _seed_routine()
     ids = await _seed_day()
@@ -148,6 +193,8 @@ async def test_new_observation_releases_only_identified_action(web_env):
     router = _DecisionRouter()
     assert await _state(router) == "no_observation_change"
     assert router.calls == 0
+    for _ in range(3):
+        await _seed_replan_call(window_id="other", at=_at(18 * 60), reserved_input=6000)
     await _publish()  # Add to one source only; no previous reference, config, or parser edit.
     assert await _state(router) == "revised"
     assert await _state(router) == "unchanged"
