@@ -2939,6 +2939,14 @@ export type GitSetting =
 export type GitSettingsRequest = GitSetting & { generation: string; current: string };
 
 export interface GitUpdateView {
+  unchanged?: boolean;
+  cache_hit?: boolean;
+  runtime_changed?: boolean;
+  builder_changed?: boolean;
+  target_version?: string | null;
+  migration_count?: number;
+  can_tools?: boolean;
+  checks?: 'passed' | 'pending' | 'failed' | 'unknown' | 'local' | null;
   can_upgrade?: boolean;
   bridge?: boolean;
   schema?: string | null;
@@ -2981,7 +2989,7 @@ export interface GitUpdateView {
 }
 
 export interface GitUpdateRequest {
-  action: GitUpdateJob['action'] | 'catalog';
+  action: GitUpdateJob['action'] | 'catalog' | 'tools';
   current: string;
   target: string | null;
   generation: string;

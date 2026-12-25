@@ -583,6 +583,47 @@ describe('Git 源码更新', () => {
   });
 
   for (const width of [320, 1280]) {
+    for (const action of ['upgrade', 'tools'] as const) {
+      it('按已核对的计划确认' + action + '，宽度 ' + width, async () => {
+        if (!browser) throw new Error(launchError ?? '浏览器不可用');
+        const page = await browser.newPage({ viewport: { width, height: 850 } });
+        page.setDefaultTimeout(6000);
+        const requests: GitUpdateRequest[] = [];
+        const generation = 'upd_' + '4'.repeat(32);
+        const upgrade = action === 'upgrade';
+        const state: GitUpdateView = {
+          state: upgrade ? 'upgrade_ready' : 'blocked', current, deployed: current, target, previous: null,
+          version: '0.5.3', generation, checked_at: null, branch: 'main', schema: '0172_daily_planning',
+          migration: upgrade ? '0174_search' : null, migration_count: upgrade ? 2 : 0,
+          message: null, subjects: ['变更说明'], count: 1, web_changed: true, online: true, busy: false,
+          queued: false, matches: true, can_check: true, can_apply: false, can_rollback: false,
+          runtime_changed: upgrade, builder_changed: upgrade, target_version: '0.5.4',
+          can_upgrade: upgrade, can_tools: !upgrade, checks: 'passed',
+        };
+        try {
+          await page.route('**/v1/version/git-update*', async route => {
+            if (route.request().method() === 'POST') {
+              requests.push(route.request().postDataJSON());
+              return route.fulfill({ status: 202, json: { queued: true } });
+            }
+            return route.fulfill({ json: state });
+          });
+          await openUpdatePage(page, '', '', { updateView: probe });
+          const button = page.getByRole('button', { name: upgrade ? '备份并更新' : '升级更新服务', exact: true });
+          await button.waitFor();
+          if (upgrade) {
+            await page.getByText(/0172 → 0174，.*2 步/).waitFor();
+            await page.getByText(/更换运行镜像.*更新网页构建环境/).waitFor();
+          } else await page.getByText(/宿主已核准此工具包/).waitFor();
+          expect(await page.getByText(/日程数据已就绪|单独刷新今天/).count()).toBe(0);
+          expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
+          expect(requests).toHaveLength(0);
+          await button.click();
+          await expect.poll(() => requests).toEqual([{ action, current, target, generation }]);
+        } finally { await page.close(); }
+      });
+    }
+
     it('日程升级单独确认，维护期间只读进度，禁止有损回退，宽度 ' + width, async () => {
       if (!browser) throw new Error(launchError ?? '浏览器不可用');
       const page = await browser.newPage({ viewport: { width, height: 850 } });

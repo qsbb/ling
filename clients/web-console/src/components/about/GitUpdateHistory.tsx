@@ -90,7 +90,7 @@ export function GitUpdateHistory({ view, disabled, begin }: {
       </ul> : <section className="panel up-log" aria-label="更新记录">
         {jobs.map((job, i) => {
           const failed = job.state === 'failed' || job.state === 'interrupted' || job.state === 'maintenance';
-          const action = { rollback: '回退', restore: '回退', stage: '准备', check: '检查与准备', apply: '更新', upgrade: '日程升级' }[job.action];
+          const action = { rollback: '回退', restore: '回退', stage: '准备', check: '检查与准备', apply: '更新', upgrade: '数据升级' }[job.action];
           const result = job.state === 'maintenance' ? '待核对' : job.state === 'interrupted' ? '中断' : failed ? '失败' : '完成';
           return (
             <details key={job.at + job.current + job.target + (jobs.length - i)}>
