@@ -225,6 +225,17 @@ class GitSource:
         )
         return self.git("rev-parse", "--verify", "refs/ling/candidate^{commit}")
 
+    def branch_tip(self) -> str:
+        """Recheck the exact remote ref without fetching an unapproved new tree."""
+        ref = "refs/heads/" + self.branch
+        listing = self.git(
+            *self._remote_options(), "ls-remote", "--refs", "--exit-code", "--", self.remote, ref
+        )
+        sha, _, name = listing.partition("\t")
+        if name != ref or not is_full_commit(sha):
+            raise Refused("fetch")
+        return sha
+
     def changes(self, current: str, target: str) -> dict[str, Any]:
         if current == target:
             return {"count": 0, "subjects": [], "web_changed": False}

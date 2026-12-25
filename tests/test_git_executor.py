@@ -159,10 +159,11 @@ def test_backend_then_web_then_rollback(inst):
 
 
 def test_changed_before_or_during_prepare(inst, monkeypatch):
-    inst.commit("src/app.py", "step1")
+    checked = inst.commit("src/app.py", "step1")
     inst.step("check", "available")
-    inst.commit("src/app.py", "step2")
+    second = inst.commit("src/app.py", "step2")
     assert inst.step("apply", "failed")["message"] == channel.REASONS["changed"]
+    assert inst.source.git("rev-parse", "refs/ling/candidate") == checked
     inst.step("check", "available")
     prepare = inst.source.prepare
 
@@ -172,7 +173,24 @@ def test_changed_before_or_during_prepare(inst, monkeypatch):
 
     monkeypatch.setattr(inst.source, "prepare", move)
     assert inst.step("apply", "failed")["message"] == channel.REASONS["changed"]
+    assert inst.source.git("rev-parse", "refs/ling/candidate") == second
     assert inst.runtime.switches == [inst.base]
+
+
+def test_only_download_once_but_still_check_both_branch_boundaries(inst, monkeypatch):
+    target = inst.commit("src/app.py", "backend")
+    commands = []
+    git = inst.source.git
+
+    def observe(*args):
+        if args[0] in ("fetch", "ls-remote"):
+            commands.append(args[0])
+        return git(*args)
+
+    monkeypatch.setattr(inst.source, "git", observe)
+    assert inst.step("check", "available")["target"] == target
+    assert inst.step("apply", "succeeded")["current"] == target
+    assert commands == ["fetch", "ls-remote", "ls-remote"]
 
 
 def test_incompatible_and_diverged(inst):

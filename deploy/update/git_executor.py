@@ -146,7 +146,7 @@ class Executor:
             if git_backup.database(self.runtime)[1] != git_schema.BEFORE:
                 raise Refused("database")
             git_backup.RecoveryPoint(self.runtime, old)
-            self._pin(target)
+            self._pin(target, fetch=True)
             rev = git_plan.make_bridge(self.source, target)
             self.source.prepare(rev, None)
             self.runtime.verify(old)
@@ -181,7 +181,7 @@ class Executor:
                 raise Refused("maintenance")
             current = record["current"]
             self.runtime.verify(current)
-            self._pin(target)
+            self._pin(target, fetch=True)
             git_plan.validate_bridge_target(self.source, target)
             if (
                 any(
@@ -243,9 +243,10 @@ class Executor:
             return info, "daily"
         return info, git_plan.classify(self.source, current, target)
 
-    def _pin(self, target: str) -> None:
+    def _pin(self, target: str, *, fetch: bool = False) -> None:
         self.failure = "fetch"
-        if self.source.fetch() != target:
+        tip = self.source.fetch() if fetch else self.source.branch_tip()
+        if tip != target:
             raise Refused("changed")
 
     def _catalog(self, current: str) -> list[dict[str, Any]]:
@@ -322,7 +323,7 @@ class Executor:
                 raise Refused("incompatible")
             old = self.runtime.original
             self.runtime.verify(old)
-            self._pin(target)
+            self._pin(target, fetch=True)
             self.source.changes(old, target)
             # The initial installation may introduce this host tool, but must
             # not change the runtime image, dependencies, schema or entrypoint.
