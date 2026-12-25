@@ -4,7 +4,7 @@ import asyncio
 from datetime import UTC, date, datetime, timedelta
 
 import pytest
-from sqlalchemy import func, select
+from sqlalchemy import select
 
 from ling.domains.agenda import timeline
 from ling.domains.media import budget
@@ -131,30 +131,19 @@ async def test_unlimited_planning_keeps_request_lock_and_skips_expired_attempts(
         assert retry and retry.attempt == 10
 
 
-@pytest.mark.parametrize("case", ["same_attempt", "last", "room", "rollback"])
-async def test_concurrent_reservations_share_only_the_daily_limit(web_env, monkeypatch, case):
-    """Start the second transaction before the first commits, even on a slow runner."""
-    monkeypatch.setattr(budget, "VIDEO_DAILY_TOKEN_BUDGET", VIDEO_COST * (2 if case in {"room", "same_attempt"} else 1))
-    pid = asyncio.get_running_loop().create_future()
-
-    async def competitor():
+@pytest.mark.parametrize("case", ["same_attempt", "independent", "rollback"])
+async def test_concurrent_video_reservations_only_conflict_for_the_same_request(web_env, case):
+    async with asyncio.timeout(10), session_scope() as db:
+        assert (await _video(db, "first")).ok
+        # A different key can complete before the original transaction exits.
         async with session_scope() as other:
-            pid.set_result(await other.scalar(select(func.pg_backend_pid())))
-            return await _video(other, "first" if case == "same_attempt" else "second")
-
-    async with asyncio.timeout(10), asyncio.TaskGroup() as tasks, session_scope() as db:
-        first = await _video(db, "first")
-        assert first.ok
-        second = tasks.create_task(competitor())
-        backend = await pid
-        while not second.done() and not await db.scalar(select(func.pg_blocking_pids(backend))):
-            await asyncio.sleep(0.01)
+            second = await _video(other, "first" if case == "same_attempt" else "second")
+            assert second.ok is (case != "same_attempt")
         if case == "rollback":
             await db.rollback()
-    assert second.result().ok is (case in {"room", "rollback"})
     rows = await _rows()
     expected = {"first"} if case != "rollback" else set()
-    if case in {"room", "rollback"}:
+    if case != "same_attempt":
         expected.add("second")
     assert sorted(row.idempotency_key for row in rows) == sorted(expected)
     assert all(row.kind == "video_watch" and row.state == "reserved" for row in rows)

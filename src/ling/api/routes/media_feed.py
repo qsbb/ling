@@ -99,7 +99,7 @@ async def select_feed(
                 short, actor_id=settings.actor_id, idempotency_key=new_id("feed"),
             )
         if not reservation.call_id:
-            return {**response, "state": "budget"}
+            return {**response, "state": "busy"}
         selection_state = "failed"
         try:
             async with timeout(30):

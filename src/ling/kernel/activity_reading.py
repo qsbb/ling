@@ -53,7 +53,7 @@ async def acquire_video(row, revision, now):
             )
             call_id = reservation.call_id
             if not call_id:
-                state.reason = "后台视频预算未放行"
+                state.reason = reservation.reason
             elif not await slot.mark_active(db, handle):
                 state.reason = "媒体占用已失效"
         yield state

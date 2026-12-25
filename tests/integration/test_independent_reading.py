@@ -245,15 +245,18 @@ async def test_no_new_url_or_authority_can_be_injected(logged_in, monkeypatch, c
     assert row.state == ("cancelled" if case == "changed_authority" else "paused") and not row.completion_evidence
 
 
-@pytest.mark.parametrize("condition", ["deployment", "busy", "budget", "lost", "allowed"])
+@pytest.mark.parametrize("condition", ["deployment", "busy", "conflict", "lost", "allowed"])
 async def test_public_video_respects_deployment_media_slot_and_persistent_budget(logged_in, monkeypatch, condition):
     loop = Loop(logged_in, await activity(logged_in), monkeypatch)
     await loop.run(0, {**PUBLIC, "source": "bilibili"})
     competing = None
     if condition == "deployment":
         loop.settings = replace(loop.settings, bili_watch_enabled=False)
-    if condition == "budget":
-        monkeypatch.setattr(budget, "VIDEO_DAILY_TOKEN_BUDGET", 0)
+    if condition == "conflict":
+        async def occupied(*args, **kwargs):
+            return budget.ReservationResult(reason="重复请求")
+
+        monkeypatch.setattr(activity_reading, "reserve_video_call", occupied)
     if condition == "busy":
         async with session_scope() as db:
             competing = (await slot.acquire(db, kind=slot.KIND_LIVESTREAM, window_id="fixture")).handle

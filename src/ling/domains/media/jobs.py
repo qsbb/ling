@@ -733,13 +733,8 @@ async def run_read_job(
 
         reservation = await _reserve_budget(session, call_id=call_id, lease_owner=lease_owner)
         if not reservation.ok:
-            # 额度不足只允许 pending → budget_denied。
-            denied = ReadOutcome(state=JobState.budget_denied, error_code="budget_denied")
-            if not await _deny_before_claim(session, call_id=call_id, outcome=denied):
-                return await _already_settled_outcome(session, call_id)
-            diag.record("media", "video_read", "denied", stage="budget",
-                        code="quota_exhausted", executed=False, owner_only=True)
-            return denied
+            # No model was started. Leave the pending job available for outbox retry.
+            raise ReadJobError(reservation.reason)
 
         budget_call_id = reservation.call_id
         if not await claim_read_job(session, call_id=call_id, lease_owner=lease_owner, now=moment):
@@ -775,8 +770,7 @@ async def run_read_job(
     if not await mark_model_started(
         call_id, lease_owner=lease_owner, lease_generation=generation
     ):
-        # 租约已被抢走，这次不执行了。预留**必须**结清——否则那条 `reserved`
-        # 会留在当天账上永久占额（`_reserve_call` 不看租约是否过期）。
+        # 租约已被抢走，结清本次预留并停止。
         await _settle_budget(call_id=call_id, budget_call_id=budget_call_id, ran=False)
         async with session_scope() as session:
             return await _already_settled_outcome(session, call_id)
@@ -821,7 +815,7 @@ async def run_read_job(
 async def _reserve_budget(
     session: AsyncSession, *, call_id: str, lease_owner: str,
 ) -> ReservationResult:
-    """按后台视频的实际预留日计额，跟随本次认领事务。"""
+    """按后台视频的实际预留日记账，跟随本次认领事务。"""
     from ling.config import get_settings
     from ling.domains.media.budget import reserve_video_call
 
@@ -831,34 +825,8 @@ async def _reserve_budget(
     )
 
 
-async def _deny_before_claim(
-    session: AsyncSession, *, call_id: str, outcome: ReadOutcome,
-) -> bool:
-    """额度不足时终结待认领的作业，不留下启动或执行记录。"""
-    from ling.infra.models import utcnow as _utcnow
-
-    transition(JobState.pending, outcome.state)
-    result = await session.execute(
-        update(MediaReadJob)
-        .where(MediaReadJob.call_id == call_id, MediaReadJob.state == JobState.pending.value)
-        .values(
-            state=outcome.state.value, error_code=outcome.error_code, result_ref=None,
-            completed_at=_utcnow(), lease_owner=None, lease_until=None,
-        )
-        .execution_options(synchronize_session=False)
-    )
-    denied = int(getattr(result, "rowcount", 0) or 0) == 1
-    if denied:
-        emit_job_log(
-            "media_read_budget_denied",
-            "额度不足，这次没有读（作业未开工即终结）",
-            call_id=call_id,
-        )
-    return denied
-
-
 async def _settle_budget(*, call_id: str, budget_call_id: str | None, ran: bool) -> None:
-    """结清这次预留。**失败与 unknown 都占额**。
+    """结清这次预留。失败与 unknown 也保留记录。
 
     `ran` 只表示"模型真的产出过内容"，不表示成功：被取消、结果被丢弃
     都属于"模型已经调用过"，一样花钱。缺 usage 时 `actual_tokens=None`

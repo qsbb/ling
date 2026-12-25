@@ -1337,78 +1337,32 @@ async def test_graceful_shutdown_mid_model_records_unknown_and_reraises(logged_i
 # ================================================================ 预算闸位置（P0 回归钉）
 
 
-async def test_budget_denied_settles_without_raising(logged_in: TestEnv) -> None:  # noqa: F811
-    """额度用尽时必须**落 `budget_denied` 并正常返回**，不能抛、不能白烧模型。
-
-    ## 这条用例为什么必须存在
-
-    这条路径原来整条都是坏的，而且没有任何测试覆盖到它——全仓搜
-    `budget_denied` 当时只有状态机单测。真实的失败是：
-
-    预算闸写在 `claim_read_job`（`pending -> running`）**之后**，而
-    `commit_read_outcome` 第一行就是 `transition(running, outcome.state)`；
-    `ALLOWED_TRANSITIONS[running]` 里**故意没有** `budget_denied`（裁决：没额度
-    就永远不该进 running）。于是只要额度真的用尽：
-
-    1. `InvalidJobTransition` 被抛出——它不是 `ReadJobError`，worker 抓不到；
-    2. 一路抛给 outbox → 退避重试 5 次（每次同一结果）→ `dead`；
-    3. 对账把它落成 `failed/outbox_dead`。
-
-    用户看到的是「失败」，而 `chat.py` 里那句「这次额度不够，没有读」永远
-    不会出现，还白烧 5 次重试。
-
-    现在闸前移到认领之前，走 `pending -> budget_denied`（合法边）。
-    """
+async def test_busy_reservation_can_retry_even_after_high_video_usage(logged_in: TestEnv) -> None:  # noqa: F811
     from ling.config import get_settings
-    from ling.domains.media.budget import (
-        VIDEO_DAILY_TOKEN_BUDGET,
-        VIDEO_RESERVED_INPUT_TOKENS,
-        VIDEO_RESERVED_OUTPUT_TOKENS,
-        reserve_video_call,
-    )
+    from ling.domains.media.budget import finish_video_call, reserve_video_call
 
     window_id, evidence_id, store = await _session_and_evidence(logged_in)
     call_id = await _make_job(window_id, evidence_id)
-
-    # 把今天的额度先占满（用别的 key 预留，不结清）。
     actor_id = str(get_settings().actor_id)
-    per_call = VIDEO_RESERVED_INPUT_TOKENS + VIDEO_RESERVED_OUTPUT_TOKENS
-    for i in range(VIDEO_DAILY_TOKEN_BUDGET // per_call + 1):
-        async with session_scope() as session:
-            await reserve_video_call(
-                session,
-                actor_id=actor_id,
-                idempotency_key=f"video:filler_{call_id}_{i}",
-            )
+    async with session_scope() as session:
+        prior = await reserve_video_call(session, actor_id=actor_id, idempotency_key="video:other")
+        assert prior.call_id
+        await finish_video_call(session, call_id=prior.call_id, state="committed", actual_tokens=120001)
 
     describer = _CountingDescriber()
+    async with session_scope() as other:
+        assert (await reserve_video_call(other, actor_id=actor_id, idempotency_key=f"video:{call_id}")).ok
+        with pytest.raises(ReadJobError, match="正在处理"):
+            await _run(call_id, describer=describer, store=store)
+        row = await _job(call_id)
+        assert row.state == JobState.pending.value and row.started_at is None
+        assert describer.calls == 0
+        await other.rollback()
+
     outcome = await _run(call_id, describer=describer, store=store)
-
-    # 1) 不抛（能返回本身就是断言：抛了这行就到不了）
-    # 2) 终态是 budget_denied，不是 failed
-    assert outcome.state is JobState.budget_denied, (
-        f"额度用尽应当落 budget_denied，实际 {outcome.state}"
-    )
-    # 3) 一行都没花
-    assert describer.calls == 0, "额度不足仍然调了模型"
-
-    # 4) 库里确实是 budget_denied，且作业**从未进入 running**
-    row = await _job(call_id)
-    assert row is not None
-    assert row.state == JobState.budget_denied.value
-    assert row.started_at is None, "预算闸在认领之前，不该有开始时间"
-
-    # 5) 这次被拒的作业**没有**留下第二份预留（那份额度被 filler 占满了，
-    #    闸没放行就不该有 call_id）
-    async with session_scope() as session:
-        ours = (
-            await session.execute(
-                select(BehaviorModelCallRow).where(
-                    BehaviorModelCallRow.idempotency_key == f"video:{call_id}"
-                )
-            )
-        ).all()
-    assert ours == [], "闸没放行却留下了预留行"
+    assert outcome.state is JobState.succeeded
+    assert (await _job(call_id)).state == JobState.succeeded.value
+    assert describer.calls == 1
 
 
 async def test_missing_describer_leaks_no_reservation(logged_in: TestEnv) -> None:  # noqa: F811

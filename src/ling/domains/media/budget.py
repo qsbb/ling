@@ -1,39 +1,6 @@
-"""后台视频读取的**持久**预算预留（设计 §0 第 4 步）。
+"""后台视频按请求记录调用和用量，供应商额度由模型路由统一处理。
 
-## 为什么必须有这一步
-
-后台视频作业在 worker 里跑，而 worker 可以多副本。没有持久预算时，同一份
-"今天还能看几个"的判断在每个副本里各算一份——**N 个副本就能烧 N 倍的钱**，
-而且完全看不出来。
-
-用户原话「次数限制去掉」，所以这里**不设次数上限**，只守 **token 额度**，
-与同步观看路径是同一个判据（`TokenQuotaStore` / `router._quota_block`）。
-
-## 为什么复用 `behavior_model_calls` 而不是新表
-
-那张表已经解决了本问题需要的全部并发语义：
-
-- `UNIQUE(actor_id, kind, idempotency_key, attempt)` 让同一 attempt 只有一个
-  赢家；
-- 租约过期只能开新 attempt（旧 attempt 的预算**不退款**——与设计稿一致：
-  模型可能已经调用过，退回去就等于允许重复烧钱）；
-- 预留提交后重启仍计入当日上限。作业另在调用模型之前提交 `model_started_at`。
-
-新增一张表只会多一套要与它保持一致的状态。
-
-## 与同步观看路径的关系
-
-同步路径（`VideoWatchService`）读的是实时 token 余额，**不**走这张表——
-它是用户当场等着的，不该被后台作业的预留挡住（那样"我现在想看"会被一个
-一小时前的后台任务拒绝，用户完全无法理解）。
-
-两条路径共用同一个余额来源，所以总量仍然受控；区别只是后台这条额外记一份
-可审计的预留明细，让"这个月视频烧了多少"有据可查。
-
-## 失败占额不退款
-
-取件失败、模型超时、worker 关停（`unknown`）都占额。理由与设计稿一致：
-这些情况下我们**无法证明**模型没被调用过，退回额度就是允许重复花钱。
+预留、认领和结清保留独立回执。预估用量只供统计，失败不会阻止后续新任务。
 """
 
 from __future__ import annotations
@@ -58,24 +25,6 @@ VIDEO_WATCH_KIND = "video_watch"
 #: 这两个数是**预留**不是限额——实际用量由 `actual_tokens` 记录。
 VIDEO_RESERVED_INPUT_TOKENS = 4000
 VIDEO_RESERVED_OUTPUT_TOKENS = 800
-
-#: 每日 token 预算上界（只用于"这天后台视频最多烧多少"）。
-#:
-#: 与 `OUTLINE_DAILY_TOKEN_BUDGET` 分开：日程是她的生活节律，视频是娱乐，
-#: 两者共用一份预算会让"今天日程花多了就不许看视频"这种荒唐结论出现。
-VIDEO_DAILY_TOKEN_BUDGET = 120_000
-
-#: 每日后台作业**次数**上界：不设。
-#:
-#: 用户原话「次数限制去掉」。这里曾经写过一个 50 次的"硬护栏"，理由是
-#: "防死循环"，那是**自欺**——它对正常使用不可见，对失控也不够快（50 次
-#: 视频就足以烧掉一天预算，真正的护栏是 token 额度本身）。保留一个和
-#: 用户明确要求相反的数字，只会在某天有人调大 token 预算时悄悄变成产品限额。
-#:
-#: 真正的防失控手段已经有两层且都在起作用：每日 token 额度（120k 烧完就
-#: 停）、以及 `behavior_model_calls` 的唯一约束让同一 attempt 只有一个赢家。
-#: 传 `None` 表示不按次数限制。
-VIDEO_MAX_CALLS_PER_DAY: int | None = None
 
 #: 预留租约。后台视频作业的执行硬截止是 180 秒，留足收尾余量。
 VIDEO_LEASE_SECONDS = 240.0
@@ -102,7 +51,7 @@ async def reserve_video_call(
     lease_owner: str = "media-worker",
     plan_day: date | None = None,
 ) -> ReservationResult:
-    """为一次后台视频模型调用预留预算。拿不到返回 `reason`（人话）。
+    """为一次后台视频模型调用登记预留。拿不到返回 `reason`（人话）。
 
     调用方负责提交事务。
     """
@@ -115,21 +64,15 @@ async def reserve_video_call(
         idempotency_key=idempotency_key,
         now=moment,
         lease_owner=lease_owner,
-        max_calls=VIDEO_MAX_CALLS_PER_DAY,
-        daily_token_budget=VIDEO_DAILY_TOKEN_BUDGET,
+        max_calls=None,
+        daily_token_budget=None,
         reserved_input_tokens=VIDEO_RESERVED_INPUT_TOKENS,
         reserved_output_tokens=VIDEO_RESERVED_OUTPUT_TOKENS,
         lease_seconds=VIDEO_LEASE_SECONDS,
     )
     if reservation is None:
-        # 并发占用和额度不足都可能发生，此处只记录未获预留。
-        logger.info(
-            "后台视频预算闸未放行 actor=%s key=%s day=%s",
-            actor_id,
-            idempotency_key,
-            day.isoformat(),
-        )
-        return ReservationResult(reason="后台视频预算闸本次没有放行")
+        logger.info("后台视频预留冲突 actor=%s key=%s", actor_id, idempotency_key)
+        return ReservationResult(reason="视频读取任务正在处理，请稍后重试")
 
     return ReservationResult(call_id=reservation.call_id)
 
@@ -142,12 +85,7 @@ async def finish_video_call(
     actual_tokens: int | None = None,
     error_code: str | None = None,
 ) -> None:
-    """结清一次预留。
-
-    `state` 用 `committed`（模型真的跑完）或 `failed`（含 unknown——模型可能
-    已被调用但我们拿不到结果）。**两者都占额**：无法证明没调用过就退款，
-    等于允许重复花钱。
-    """
+    """记录实际状态和可核实的用量，未知用量保持为空。"""
     await behavior_calls.finish(
         session,
         call_id=call_id,
@@ -158,9 +96,7 @@ async def finish_video_call(
 
 
 __all__ = [
-    "VIDEO_DAILY_TOKEN_BUDGET",
     "VIDEO_LEASE_SECONDS",
-    "VIDEO_MAX_CALLS_PER_DAY",
     "VIDEO_RESERVED_INPUT_TOKENS",
     "VIDEO_RESERVED_OUTPUT_TOKENS",
     "VIDEO_WATCH_KIND",
