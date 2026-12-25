@@ -270,7 +270,7 @@ async def test_late_live_read_is_not_counted_as_shadow_read(logged_in):
     assert len(peer.calls) == 2
 
 
-async def test_bounded_only_recent_and_known_window(logged_in, monkeypatch):
+async def test_only_fresh_explicit_notifications_once_each_without_hourly_cap(logged_in):
     env = logged_in
     await inbox._setup(env)
     await inbox._say(env, "过时了", 6700)
@@ -287,9 +287,11 @@ async def test_bounded_only_recent_and_known_window(logged_in, monkeypatch):
         unseen.memory_hidden_at = moment
     peer = Router(*(['{"pickup":"leave"}'] * 10))
     assert await shadow.tick(settings, peer, now=moment) is None
-    monkeypatch.setattr(shadow, "MAX_HOUR", 2)
-    for n in range(3):
+    # This allowed window sorts after the first sixteen configured IDs.
+    settings = replace(settings, phone_shadow_windows=frozenset({window, *(f"0{i}" for i in range(16))}))
+    for n in range(10):
         await inbox._say(env, f"另一个可见候选 {n}", 6702+n)
-        now = utcnow() + timedelta(seconds=31*n)
-        assert await shadow.tick(settings, peer, now=now) == ("leave" if n < 2 else None)
-    assert len(peer.calls) == 2
+        now = utcnow()
+        assert await shadow.tick(settings, peer, now=now) == "leave"
+        assert await shadow.tick(settings, peer, now=now) is None
+    assert len(peer.calls) == 10

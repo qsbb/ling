@@ -39,10 +39,7 @@ logger = logging.getLogger(__name__)
 POLL = 12.0
 PICKUP_FRESHNESS = timedelta(minutes=3)
 CANDIDATE_FRESHNESS = timedelta(minutes=2)
-MIN_GAP = timedelta(seconds=30)
 RETAIN = timedelta(days=7)
-MAX_HOUR = 8
-MAX_WINDOWS = 16
 MAX_ITEMS = 4
 CALL_TIMEOUT = 5
 MAX_RESPONSE = 400
@@ -145,7 +142,7 @@ def _scope(actor_id: str) -> str:
 def _known_windows(settings: Settings):
     ids = settings.phone_shadow_windows
     return (
-        Window.id.in_(sorted(ids)[:MAX_WINDOWS]),
+        Window.id.in_(ids),
         Window.actor_id == settings.actor_id,
         Window.archived.is_(False),
         Window.contact_unavailable_reason.is_(None),
@@ -231,15 +228,6 @@ async def _claim(session: AsyncSession, scope: str, event: Opportunity, moment: 
     # Same actor across processes and no transaction held during model streaming.
     await session.execute(text("SELECT pg_advisory_xact_lock(hashtextextended(:scope, 0))"), {"scope": scope})
     if await _claimed(session, scope, event):
-        return False
-    recent = (
-        await session.scalars(
-            select(IdempotencyKey.created_at)
-            .where(IdempotencyKey.scope == scope, IdempotencyKey.created_at >= moment - timedelta(hours=1))
-            .order_by(IdempotencyKey.created_at.desc()).limit(MAX_HOUR)
-        )
-    ).all()
-    if len(recent) >= MAX_HOUR or (recent and max(recent) > moment - MIN_GAP):
         return False
     await session.execute(delete(IdempotencyKey).where(
         IdempotencyKey.scope == scope, IdempotencyKey.created_at < moment - RETAIN,
