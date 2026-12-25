@@ -162,3 +162,77 @@ def downgrade() -> None:
         base = facts()
         mid = run(chain[:1], before=base["shape"])
         assert run(chain[1:], shape, mid) == shape
+
+
+def test_parallel_backup_has_identical_shape_for_rehearsal(tmp_path):
+    import os
+    import shutil
+    import subprocess
+
+    from tests.integration.test_migrations import _temporary_database
+
+    if not all(shutil.which(tool) for tool in ("pg_dump", "pg_restore")):
+        pytest.skip("PostgreSQL client tools required for the backup round trip")
+    archive = tmp_path / "backup.dump"
+
+    def client(url, *args):
+        target = make_url(url)
+        assert target.host in {"127.0.0.1", "localhost", "::1"}
+        assert target.database.startswith("ling_mig_")
+        subprocess.run(
+            [*args, "--file", str(archive)] if args[0] == "pg_dump" else [*args, str(archive)],
+            check=True,
+            timeout=120,
+            env={
+                **os.environ,
+                "PGHOST": target.host,
+                "PGPORT": str(target.port),
+                "PGUSER": target.username,
+                "PGPASSWORD": target.password or "",
+                "PGDATABASE": target.database,
+            },
+        )
+
+    def facts(url):
+        return json.loads(asyncio.run(_fetch(url, schema.FACTS))[0][0])
+
+    with _fresh_db_at(schema.AFTER) as live, _temporary_database() as drill:
+        # Physical identities differ after restore. The logical objects must agree.
+        sql = "SELECT marker FROM update_probe"
+        asyncio.run(
+            _execute(
+                live,
+                "CREATE TABLE update_probe(marker varchar(40) NOT NULL UNIQUE, CONSTRAINT ck_probe CHECK(marker IN ('preserved','other')))",
+            )
+        )
+        asyncio.run(_execute(live, "INSERT INTO update_probe VALUES ('preserved')"))
+        before = facts(live)
+        client(live, "pg_dump", "--no-owner", "--no-privileges", "--format=custom", "-Z1")
+        client(
+            drill,
+            "pg_restore",
+            "--exit-on-error",
+            "--jobs=2",
+            "--no-owner",
+            "--no-privileges",
+            "--dbname",
+            make_url(drill).database,
+        )
+        restored = facts(drill)
+        assert before["database"] != restored["database"]
+        assert schema.revision(restored) == schema.AFTER
+        assert before["shape"] == restored["shape"]
+        assert asyncio.run(_fetch(drill, sql)) == [("preserved",)]
+        asyncio.run(_execute(drill, "ALTER TABLE update_probe ALTER COLUMN marker DROP NOT NULL"))
+        assert facts(drill)["shape"] != before["shape"]
+        asyncio.run(_execute(drill, "ALTER TABLE update_probe ALTER COLUMN marker SET NOT NULL"))
+        assert facts(drill)["shape"] == before["shape"]
+        asyncio.run(
+            _execute(
+                drill,
+                """ALTER TABLE update_probe DROP CONSTRAINT ck_probe,
+            ADD CONSTRAINT ck_probe CHECK(marker IN ('preserved','different'))""",
+            )
+        )
+        assert facts(drill)["shape"] != before["shape"]
+        assert facts(live) == before

@@ -32,9 +32,28 @@ def valid_head(value: object) -> bool:
     )
 
 
+def _definition(sql: str) -> str:
+    # pg_dump reparses varchar IN lists. Only move text casts across complete
+    # arrays of simple varchar literals. Preserve all values, order and operators.
+    # The pretty deparser also flattens associative ANDs consistently.
+    return rf"""(
+        WITH RECURSIVE forms(def, depth) AS (
+            SELECT {sql}, 0
+            UNION ALL
+            SELECT replace(def, hit[2], replace(hit[2], '::character varying::text',
+                                                '::character varying') || '::text[]'), depth + 1
+            FROM forms
+            CROSS JOIN LATERAL regexp_match(def,
+                $rx$(ANY|ALL) \((ARRAY\['[a-zA-Z0-9_]*'::character varying::text(?:, '[a-zA-Z0-9_]*'::character varying::text)*\])\)$rx$) AS hit
+            WHERE hit[2] IS NOT NULL
+        )
+        SELECT def FROM forms ORDER BY depth DESC LIMIT 1
+    )"""
+
+
 # Independent of relation OIDs and physical order after pg_restore. Check all
 # user columns, defaults, keys and index definitions in the application schema.
-FACTS = """
+FACTS = f"""
 SELECT json_build_object(
     'cluster', (SELECT system_identifier::text FROM pg_control_system()),
     'database', current_database(),
@@ -47,11 +66,14 @@ SELECT json_build_object(
         WHERE c.relnamespace='public'::regnamespace AND c.relkind IN ('r','p')
             AND a.attnum>0 AND NOT a.attisdropped
         UNION ALL
-        SELECT json_build_array('constraint',c.relname,k.conname,pg_get_constraintdef(k.oid))::text
+        SELECT json_build_array('constraint',c.relname,k.conname,
+            {_definition("pg_get_constraintdef(k.oid, true)")})::text
         FROM pg_constraint k JOIN pg_class c ON c.oid=k.conrelid WHERE c.relnamespace='public'::regnamespace
         UNION ALL
-        SELECT json_build_array('index',tablename,indexname,indexdef)::text
-        FROM pg_indexes WHERE schemaname='public'
+        SELECT json_build_array('index', t.relname, i.relname,
+            {_definition("pg_get_indexdef(i.oid, 0, true)")})::text
+        FROM pg_index x JOIN pg_class t ON t.oid=x.indrelid JOIN pg_class i ON i.oid=x.indexrelid
+        WHERE t.relnamespace='public'::regnamespace
     ) AS objects),
     'heads', (SELECT json_agg(version_num) FROM public.alembic_version),
     'tables', to_regclass('public.day_plans') IS NOT NULL
