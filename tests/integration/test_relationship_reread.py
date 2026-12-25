@@ -81,7 +81,7 @@ async def test_role_chooses_whether_to_reconsider_and_cannot_revive_a_source(
     assert calls.count("reflection") == (0 if action == "rest" else 1)
     async with session_scope() as db:
         assert set(await db.scalars(select(Message.id))) == ids
-        result = await db.scalar(select(IdempotencyKey.result_ref).where(IdempotencyKey.scope == solitude.DAY))
+        result = await db.scalar(select(IdempotencyKey.result_ref).where(IdempotencyKey.scope == solitude.TRIGGER))
         assert result == {"rest": None, "revoked": "source_changed", "reread": "revision",
                           "empty": "invalid_response"}.get(action, action)
         revisions = list(await db.scalars(select(RelationshipEvent).where(

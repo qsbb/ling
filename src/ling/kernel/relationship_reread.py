@@ -137,7 +137,7 @@ async def reconsider(
                 continue
             break
         cfg, reading = item
-        ticket = await solitude.claim(db, settings, now, selected.activity_id)
+        ticket = await solitude.claim(db, selected.activity_id)
         if not ticket:
             return
         await db.execute(insert(IdempotencyKey).values(

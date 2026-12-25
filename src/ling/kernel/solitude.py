@@ -30,7 +30,6 @@ from ling.settings.service import ConfigService
 from ling.settings.window_policy import lock_dialogue_config
 
 # Keep the pre-upgrade key. The two ways to reflect share one daily opportunity.
-DAY = "relationship.reread.day"
 TRIGGER = "reflection.activity"
 PROMPT = (
     "你自己决定独处想一件事。可以另选问题、找反例、维持原想法或就此放下。"
@@ -69,21 +68,16 @@ async def config(db: AsyncSession, settings: Settings) -> EffectiveConfig:
     ).effective()
 
 
-async def _day(db: AsyncSession, settings: Settings, now: datetime) -> str:
-    timezone, _ = await resolve_plan_timezone(db)
-    return f"{settings.actor_id}:{local_day(now, timezone)}"
-
-
 async def _on_later_day(db: AsyncSession, since: datetime, now: datetime) -> bool:
     timezone, _ = await resolve_plan_timezone(db)
     return local_day(since, timezone) < local_day(now, timezone)
 
 
-async def may_offer(db: AsyncSession, settings: Settings, cfg: EffectiveConfig, now: datetime) -> bool:
+async def may_offer(db: AsyncSession, cfg: EffectiveConfig, activity_id: str) -> bool:
     if cfg.reflection_mode not in {"follow", "explicit"} or cfg.memory.max_injected_memories <= 0:
         return False
     return not await db.scalar(select(IdempotencyKey.id).where(
-        IdempotencyKey.scope == DAY, IdempotencyKey.key == await _day(db, settings, now),
+        IdempotencyKey.scope == TRIGGER, IdempotencyKey.key == activity_id,
     ))
 
 
@@ -132,22 +126,11 @@ async def same_menu(
     )
 
 
-async def claim(
-    db: AsyncSession, settings: Settings, now: datetime, activity_id: str,
-) -> str | None:
-    """The same activity cannot be retried on a different day to get a new budget."""
-    ticket = new_id("idem")
-    for entry, scope, key, result in (
-        (new_id("idem"), TRIGGER, activity_id, ticket),
-        (ticket, DAY, await _day(db, settings, now), "started"),
-    ):
-        claimed = await db.scalar(insert(IdempotencyKey).values(
-            id=entry, scope=scope, key=key, result_ref=result,
-        ).on_conflict_do_nothing().returning(IdempotencyKey.id))
-        if not claimed:
-            await db.rollback()
-            return None
-    return ticket
+async def claim(db: AsyncSession, activity_id: str) -> str | None:
+    """Keep pre-upgrade activity keys effective and record the result on the same row."""
+    return await db.scalar(insert(IdempotencyKey).values(
+        id=new_id("idem"), scope=TRIGGER, key=activity_id, result_ref="started",
+    ).on_conflict_do_nothing(index_elements=["scope", "key"]).returning(IdempotencyKey.id))
 
 
 def report(code: str, outcome: str = "skipped") -> None:
@@ -227,7 +210,7 @@ async def reflect(
         material = originals.works(settings)
         sources.update({m.key: m.digest for m in material})
         data["可回看的原件"] = [cite(m) for m in material]
-        ticket = await claim(db, settings, now, selected.activity_id)
+        ticket = await claim(db, selected.activity_id)
         if not ticket:
             return
     try:
@@ -355,7 +338,7 @@ async def reflect_gap(
         if not entry:
             return
         cfg = await config(db, settings)
-        if not await may_offer(db, settings, cfg, now):
+        if not await may_offer(db, cfg, boundary_id):
             return
         persona = await PersonaService(db).get_or_none(PersonaIdSnapshot(cfg.persona_id))
         prior = await notes.current(
@@ -428,7 +411,7 @@ async def reflect_gap(
         if not (await _gap_eligible(db, settings, selected, refs, now=now)
                 and await life_motives.current(db, settings, projection, now=now, cfg=cfg)):
             return
-        ticket = await claim(db, settings, now, boundary_id)
+        ticket = await claim(db, boundary_id)
         if not ticket:
             return
 

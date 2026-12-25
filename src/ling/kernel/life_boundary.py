@@ -1,6 +1,6 @@
 """A bounded chance to reflect in a verified gap, not a task or an activity."""
 
-from datetime import datetime
+from datetime import UTC, datetime
 from hashlib import sha256
 
 from sqlalchemy import or_, select
@@ -32,8 +32,12 @@ TOPIC = "activity.intent.consider"
 _ID_PREFIX = "gap_"
 
 
-def _boundary_id(actor: str, timezone: str, plan_day: str, epoch: int) -> str:
-    return _ID_PREFIX + sha256(f"{actor}\0{timezone}\0{plan_day}\0{epoch}".encode()).hexdigest()[:40]
+def _boundary_id(actor: str, timezone: str, plan_day: str, epoch: int, end: str = "") -> str:
+    # Poll time is not a new opportunity. A later free interval ends at a different boundary.
+    key = f"{actor}\0{timezone}\0{plan_day}\0{epoch}"
+    if end:
+        key += f"\0{end}"
+    return _ID_PREFIX + sha256(key.encode()).hexdigest()[:40]
 
 
 def _listen_until(now: datetime, endpoint: datetime, start: datetime) -> datetime:
@@ -114,15 +118,24 @@ async def offer_if_free(db: AsyncSession, settings: Settings, *, now: datetime) 
         return False
     from ling.kernel.solitude import config, generation, may_offer
 
-    if not await may_offer(db, settings, await config(db, settings), now):
-        return False
     timezone, plan_day, end, epoch = window
-    ref = _boundary_id(settings.actor_id, timezone, plan_day, epoch)
+    end_at = end.astimezone(UTC).isoformat()
+    ref = _boundary_id(settings.actor_id, timezone, plan_day, epoch, end_at)
+    if not await may_offer(db, await config(db, settings), ref):
+        return False
+    # The earlier day-wide key may already cover this exact interval after upgrade.
+    legacy = await origin(db, settings, _boundary_id(settings.actor_id, timezone, plan_day, epoch))
+    if legacy:
+        try:
+            if datetime.fromisoformat(legacy["end_at"]) == end:
+                return False
+        except ValueError:
+            pass
     result = await db.scalar(insert(OutboxEvent).values(
         id=f"offer_{ref}", topic=TOPIC, available_at=now, created_at=now,
         payload={
             "life_boundary_id": ref, "actor_id": settings.actor_id, "plan_day": plan_day,
-            "timezone": timezone, "start_at": now.isoformat(), "end_at": end.isoformat(),
+            "timezone": timezone, "start_at": now.isoformat(), "end_at": end_at,
             "autonomous_epoch": epoch, "reflection_generation": await generation(db),
             # An older worker sees no ActivityRow for this namespaced opaque id
             # and acknowledges it without action; no fake activity is created.
@@ -147,7 +160,8 @@ async def _event(
         isinstance(payload.get(key), str) for key in ("timezone", "plan_day", "start_at", "end_at")
     ):
         return None
-    if _boundary_id(settings.actor_id, payload["timezone"], payload["plan_day"], payload["autonomous_epoch"]) != boundary_id:
+    identity = (settings.actor_id, payload["timezone"], payload["plan_day"], payload["autonomous_epoch"])
+    if boundary_id not in {_boundary_id(*identity, payload["end_at"]), _boundary_id(*identity)}:
         return None
     return event
 
@@ -164,9 +178,7 @@ async def live(
     window = await _window(db, settings, now, lock=lock)
     if window is None:
         return None
-    timezone, day, _, epoch = window
-    if boundary_id != _boundary_id(settings.actor_id, timezone, day, epoch):
-        return None
+    timezone, day, end, epoch = window
     event = await _event(db, settings, boundary_id, lock=lock)
     if not event:
         return None
@@ -177,8 +189,10 @@ async def live(
     elif event.state != "pending":
         return None
     data = event.payload
+    if (data["timezone"], data["plan_day"], data["autonomous_epoch"]) != (timezone, day, epoch):
+        return None
     try:
-        if not datetime.fromisoformat(data["start_at"]) <= now < datetime.fromisoformat(data["end_at"]):
+        if datetime.fromisoformat(data["end_at"]) != end or not datetime.fromisoformat(data["start_at"]) <= now < end:
             return None
     except (TypeError, ValueError):
         return None

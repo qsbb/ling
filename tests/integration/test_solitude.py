@@ -150,7 +150,7 @@ async def test_unprompted_choice_old_work_lookup_and_next_day_without_any_relati
     async with session_scope() as db:
         for table in (Message, RelationshipEvent, IntentRow):
             assert not await db.scalar(select(table).limit(1))
-        assert await db.scalar(select(IdempotencyKey.result_ref).where(IdempotencyKey.scope == solitude.DAY)) == "reflection"
+        assert await db.scalar(select(IdempotencyKey.result_ref).where(IdempotencyKey.scope == solitude.TRIGGER)) == "reflection"
     route.now += timedelta(days=1)
     route.answers.append({"outcome": "question", "text": "我为什么喜欢边走边想？"})
     await worker.handle_activity_intent_consider(await _start(logged_in, route.now))
@@ -195,16 +195,22 @@ async def test_stale_work_or_binding_rejects_lookup_or_publication(logged_in, ro
     {"outcome": "keep"},
     {"outcome": "lookup", "query": "以后再查"},
 ])
-async def test_self_review_cannot_send_or_take_another_daily_opportunity(logged_in, route, answer):
+async def test_self_review_cannot_send_or_block_a_later_activity(logged_in, route, answer):
     plan = await _insert_plan(plan_day_for(route.now, TZ))
-    route.answers.extend([answer, answer])
-    await worker.handle_activity_intent_consider(await _start(logged_in, route.now, plan=plan))
+    route.answers.extend([answer, answer] if answer.get("outcome") == "lookup" else [answer])
+    payload = await _start(logged_in, route.now, plan=plan)
+    await worker.handle_activity_intent_consider(payload)
     assert "reflect" in route.entries[0] and "reread" in route.entries[0]
+    initial = route.calls.count("reflection")
+    assert initial == (2 if answer.get("outcome") == "lookup" else 1)
+    await worker.handle_activity_intent_consider(payload)
+    assert route.calls.count("reflection") == initial
     route.now += timedelta(hours=1)
-    route.decision = {"action": "reread"}
+    route.answers.append({"outcome": "pass"})
     await worker.handle_activity_intent_consider(await _start(logged_in, route.now, plan=plan))
-    assert route.calls == ["life.action", "reflection"] + (["reflection"] if answer.get("outcome") == "lookup" else []) + ["life.action"]
-    assert "reread" not in route.entries[-1] and "reflect" not in route.entries[-1]
+    assert route.calls[-2:] == ["life.action", "reflection"]
+    assert "reread" in route.entries[-2] and "reflect" in route.entries[-2]
+    assert route.calls.count("reflection") == initial + 1
     assert not await _history()
     async with session_scope() as db:
         assert not await db.scalar(select(Message.id))
@@ -265,7 +271,7 @@ async def test_own_choice_can_use_the_note_or_ignore_it_without_any_desk(logged_
     async def choose(config, *, profile, messages, **kwargs):
         assert profile == "life.action"
         prompt = "".join(item.content for item in messages)
-        assert "reflect" not in prompt and THOUGHT in prompt
+        assert "reflect" in prompt and THOUGHT in prompt
         assert not kwargs.get("allow_fallback")
         output = {"action": "rest"} if "下雨" in prompt else {"action": "act", "goal": "去散散步"}
         yield ModelChunk(delta=json.dumps(output), done=True, finish_reason="stop"), StreamOutcome()
@@ -291,7 +297,7 @@ async def test_legacy_reread_can_revisit_a_revised_view_on_another_day(logged_in
     await worker.handle_memory_extract(packet)
     monkeypatch.setattr(worker, "_MEMORY_ROUTER", route)
     route.decision = {"action": "reread"}
-    route.answers.extend([{"reflection": "上次我忍住了没抢话"}, {"outcome": "keep"}])
+    route.answers.extend([{"reflection": "上次我忍住了没抢话"}, {"outcome": "pass"}, {"outcome": "keep"}])
     plan = await _insert_plan(plan_day_for(route.now, TZ))
     await worker.handle_activity_intent_consider(await _start(logged_in, route.now, plan=plan))
     route.now += timedelta(hours=1)
@@ -300,11 +306,11 @@ async def test_legacy_reread_can_revisit_a_revised_view_on_another_day(logged_in
     route.now += timedelta(days=1)
     route.decision = {"action": "reread"}
     await worker.handle_activity_intent_consider(await _start(logged_in, route.now))
-    assert route.calls == ["life.action", "reflection", "life.action", "life.action", "reflection"]
-    for role, prompt in zip(route.calls, route.entries, strict=True):
-        assert ("想自己写完" in prompt) == (role == "reflection")
+    assert route.calls == ["life.action", "reflection"] * 3
+    for index, prompt in enumerate(route.entries):
+        assert ("想自己写完" in prompt) == (index in {1, 5})
     assert "忍住了没抢话" in route.entries[-1]
-    assert "reread" not in route.entries[2] and "reflect" not in route.entries[2]
+    assert "reread" in route.entries[2] and "reflect" in route.entries[2]
     assert not await _history()
 
 

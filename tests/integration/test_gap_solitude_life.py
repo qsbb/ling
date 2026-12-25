@@ -51,7 +51,12 @@ async def gap(logged_in, route, monkeypatch):
 
 
 async def test_two_days_keep_and_choose_real_private_work(logged_in, gap, route):
+    from tests.integration.test_life_timeline import _insert_plan, _insert_segment
+
     paths = _desk(logged_in)
+    plan = await _insert_plan(route.now.date())
+    await _insert_segment(plan, start_at=route.now + timedelta(minutes=15),
+                          end_at=route.now + timedelta(minutes=45), title="散步")
     first = await gap({"decision": "keep", "basis": [], "note": NOTE})
     assert route.calls == ["reflection"]
     assert "又删掉了结尾" in route.entries[-1]
@@ -62,8 +67,14 @@ async def test_two_days_keep_and_choose_real_private_work(logged_in, gap, route)
         assert not await db.scalar(select(func.count(ActivityRow.id)))
         assert not await db.scalar(select(func.count(SelfExperienceRow.id)))
         message_count = await db.scalar(select(func.count(Message.id)))
-    route.now += timedelta(days=1)
-    await gap({"decision": "choose", "ref": "o1", "basis": ["n1"]})
+    async with session_scope() as db:
+        for minutes in (5, 30):
+            assert not await life_boundary.offer_if_free(
+                db, worker.get_settings(), now=route.now + timedelta(minutes=minutes),
+            )
+    route.now += timedelta(hours=1)
+    second = await gap({"decision": "choose", "ref": "o1", "basis": ["n1"]})
+    assert first != second
     assert route.calls == ["reflection", "reflection"]
     assert NOTE in route.entries[-1]
     assert len(await _history()) == 1

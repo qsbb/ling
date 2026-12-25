@@ -422,7 +422,7 @@ async def consider(
         menu = await solitude.menu(session, settings, cfg, activity_id=activity.id, now=now)
         context = await _initiative_context(session, settings, cfg, work_revision, now) if enabled else None
         can_read = (not restricted and router is not None and reflection_generation == menu.generation
-                    and await solitude.may_offer(session, settings, cfg, now)
+                    and await solitude.may_offer(session, cfg, activity.id)
                     and await solitude.valid_lease(session, menu))
     motive = MOTIVE + (FACT_INSTRUCTION + life_association.PROMPT if autonomous else "")
     if can_read:
