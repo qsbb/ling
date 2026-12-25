@@ -446,3 +446,21 @@ def test_chain_rejects_changed_history_or_untrusted_upgrade(site, monkeypatch, b
     site.commit(name, code)
     assert site.step("check", "blocked")["message"] == channel.REASONS["schema"]
     assert not site.db.events
+
+
+def test_bridge_accepts_only_identical_installed_backup_scripts(site):
+    name = "deploy/backup/backup.sh"
+    script = site.repo / name
+    script.parent.mkdir(parents=True)
+    script.write_text("old")
+    script.chmod(0o755)
+    target = site.commit(name, "reviewed")
+    site.source.fetch()
+    git_plan.validate_bridge_target(site.source, target)
+    script.chmod(0o644)
+    with pytest.raises(Refused):
+        git_plan.validate_bridge_target(site.source, target)
+    script.chmod(0o755)
+    script.write_text("changed")
+    with pytest.raises(Refused):
+        git_plan.validate_bridge_target(site.source, target)

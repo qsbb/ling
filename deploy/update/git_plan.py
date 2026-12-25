@@ -30,7 +30,8 @@ def _installed(source: GitSource, target: str, name: str) -> bool:
     if not here.is_file() or here.is_symlink():
         return False
     digest = source.git("hash-object", "--no-filters", "--", str(here))
-    return source.git("ls-tree", target, "--", name) == f"100644 blob {digest}\t{name}"
+    mode = "100755" if here.stat().st_mode & 0o100 else "100644"
+    return source.git("ls-tree", target, "--", name) == f"{mode} blob {digest}\t{name}"
 
 
 def classify(source: GitSource, old: str, target: str, *, bridge: bool = False) -> str:
@@ -50,7 +51,10 @@ def classify(source: GitSource, old: str, target: str, *, bridge: bool = False) 
     if daily:
         paths.remove(STEP)
     for path in sorted(paths):
-        if path.startswith("deploy/update/"):
+        if path.startswith("deploy/update/") or path in {
+            "deploy/backup/backup.sh",
+            "deploy/backup/restore_drill.sh",
+        }:
             if bridge and daily and _installed(source, target, path):
                 continue
             return "host_tool"
