@@ -50,7 +50,7 @@ class MotiveView:
 @dataclass(frozen=True)
 class MotiveProjection:
     items: tuple[MotiveView, ...] = ()
-    room: bool = False
+    can_remember: bool = False
     persona_id: str = ""
     config_revision: int = 0
 
@@ -103,7 +103,7 @@ async def read_motive_projection(
     )
     entries: list[MotiveView] = []
     bound: dict[str, str] = {}
-    limit = min(cfg.memory.max_injected_memories, motives.MAX_LIVE)
+    limit = cfg.memory.max_injected_memories
     for row in ordered:
         if row.updated_at > now or (row.state == "shelved" and local_day(row.updated_at, timezone) >= day):
             continue
@@ -120,7 +120,7 @@ async def read_motive_projection(
         bound.update(candidate_refs)
         if len(entries) >= limit:
             break
-    return MotiveProjection(tuple(entries), len(rows) < motives.MAX_LIVE, cfg.persona_id, cfg.revision)
+    return MotiveProjection(tuple(entries), True, cfg.persona_id, cfg.revision)
 
 
 async def current(
@@ -187,9 +187,6 @@ async def commit(
     if proposal.decision == "remember_motive":
         if not sources or len(sources) >= originals.MAX_SOURCES:
             return "motive_unavailable"
-        since = now - timedelta(days=cfg.memory.max_retention_days)
-        if len(await motives.live_rows(db, actor=settings.actor_id, persona=cfg.persona_id, since=since)) >= motives.MAX_LIVE:
-            return "motive_capacity"
         motives.remember(
             db, actor=settings.actor_id, persona=cfg.persona_id,
             opportunity=opportunity, now=now, change=proposal, sources=sources,

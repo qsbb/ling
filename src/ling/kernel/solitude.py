@@ -446,7 +446,7 @@ async def reflect_gap(
         writable_aliases = {
             f"{prefix}mw{n}": motive for n, motive in enumerate(motive_drafts, 1)
         }
-        if projection.room:
+        if projection.can_remember:
             allowed.append("remember_motive")
         if motive_aliases:
             allowed.extend(["revise_motive", "shelve_motive", "drop_motive", "satisfy_motive"])
@@ -487,7 +487,7 @@ async def reflect_gap(
     def interpret(answer, rules, motive_aliases, writable_aliases):
         action = answer.get("decision")
         if isinstance(action, str) and action in motives.ACTIONS:
-            allowed = motives.ACTIONS if projection.room else motives.ACTIONS - {"remember_motive"}
+            allowed = motives.ACTIONS if projection.can_remember else motives.ACTIONS - {"remember_motive"}
             parsed = motives.parse(answer, allowed=set(allowed), candidates=set(motive_aliases), facts=rules["basis"])
             return (parsed.decision, parsed) if parsed and phase_two else None
         if action == "write_motive":

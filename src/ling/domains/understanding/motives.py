@@ -14,8 +14,6 @@ from ling.infra.motives import LifeMotive
 VISIBLE = ("active", "shelved")
 NOTE_CHARS = 320
 TENSION_CHARS = 180
-# Storage/packet limits, not a threshold for what the character cares about.
-MAX_LIVE = 24
 ACTIONS = frozenset({"remember_motive", "revise_motive", "shelve_motive", "drop_motive", "satisfy_motive"})
 
 
@@ -74,7 +72,7 @@ async def live_rows(db: AsyncSession, *, actor: str, persona: str, since: dateti
         select(LifeMotive).where(
             LifeMotive.actor_id == actor, LifeMotive.persona_id == persona,
             LifeMotive.state.in_(VISIBLE), LifeMotive.created_at >= since,
-        ).order_by(LifeMotive.updated_at.desc(), LifeMotive.id).limit(MAX_LIVE)
+        ).order_by(LifeMotive.updated_at.desc(), LifeMotive.id)
         .execution_options(populate_existing=True)
     ))
 

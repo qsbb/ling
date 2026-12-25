@@ -54,6 +54,28 @@ async def _visible(env):
     return {row["text"]: row for row in response.json()["items"]}
 
 
+async def test_can_keep_a_new_motive_after_24_and_only_project_a_selection(logged_in, motive_gap, route):
+    from ling.domains.understanding import motives
+
+    _desk(logged_in)
+    await motive_gap({"decision": "remember_motive", "note": FIRST, "basis": []})
+    async with session_scope() as db:
+        original = (await db.scalars(select(LifeMotive))).one()
+        for n in range(23):
+            motives.remember(
+                db, actor=original.actor_id, persona=original.persona_id,
+                opportunity=f"example-{n}", now=original.created_at + timedelta(seconds=n + 1),
+                change=motives.MotiveChange("remember_motive", None, f"想再试试第{n}幅画"),
+                sources=original.sources,
+            )
+    assert len(await _visible(logged_in)) == 24
+    packet = await motive_gap({"decision": "remember_motive", "note": SECOND, "basis": []})
+    assert "remember_motive" in packet and 0 < packet.count("想再试试第") < 23
+    saved = await _visible(logged_in)
+    assert len(saved) == 25 and {FIRST, SECOND} <= saved.keys()
+    assert route.calls == ["reflection", "reflection"]
+
+
 async def test_separate_motives_real_choice_and_private_writing(logged_in, motive_gap, route):
     _desk(logged_in)
     async with session_scope() as db:
