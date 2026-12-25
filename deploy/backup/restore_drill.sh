@@ -201,8 +201,19 @@ if [ "$VIA_COMPOSE" = "1" ]; then
   docker compose "${COMPOSE_ARGS[@]}" exec -T db \
     psql -U "$PG_USER" -d postgres -c "CREATE DATABASE $DRILL_DB" >/dev/null
   echo "[drill] 恢复 dump"
-  docker compose "${COMPOSE_ARGS[@]}" exec -T db \
-    pg_restore --no-owner --no-privileges -U "$PG_USER" -d "$DRILL_DB" < "$DUMP"
+  if [[ "${LING_DRILL_PARALLEL:-}" == 2 ]]; then
+    # pg_restore 并行模式需要可寻址的文件。副本只留在断网的临时演练容器。
+    docker compose "${COMPOSE_ARGS[@]}" exec -T db sh -ec '
+      umask 077
+      archive=$(mktemp)
+      trap '\''rm -f "$archive"'\'' EXIT
+      cat > "$archive"
+      pg_restore --exit-on-error --jobs=2 --no-owner --no-privileges -U "$1" -d "$2" "$archive"
+    ' drill "$PG_USER" "$DRILL_DB" < "$DUMP"
+  else
+    docker compose "${COMPOSE_ARGS[@]}" exec -T db \
+      pg_restore --exit-on-error --no-owner --no-privileges -U "$PG_USER" -d "$DRILL_DB" < "$DUMP"
+  fi
 else
   PG_URL="${TARGET/postgresql+asyncpg:\/\//postgresql://}"
   PG_URL="${PG_URL/postgresql+psycopg:\/\//postgresql://}"

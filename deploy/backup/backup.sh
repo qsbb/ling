@@ -1121,8 +1121,11 @@ if [ "$VIA_COMPOSE" = "1" ]; then
   PG_USER="${LING_DB_USER:-ling}"
   DUMP_FILE="$OUT_DIR/ling-$STAMP.dump"
   echo "[backup] compose 模式下导出（容器 db）"
+  # 维护窗口内用轻量压缩。归档格式与独立恢复工具保持兼容。
+  DUMP_COMPRESSION=()
+  if [[ "${LING_BACKUP_FAST:-0}" == 1 ]]; then DUMP_COMPRESSION=(-Z1); fi
   if ! docker compose "${COMPOSE_ARGS[@]}" exec -T db \
-      pg_dump --no-owner --no-privileges --format=custom \
+      pg_dump --no-owner --no-privileges --format=custom ${DUMP_COMPRESSION[@]+"${DUMP_COMPRESSION[@]}"} \
       -U "$PG_USER" -d "$PG_DB" > "$DUMP_FILE"; then
     # 这一条**同时**覆盖两种失败，而 docker 给它们的文案是同一句：
     #   - db 容器真没起来；

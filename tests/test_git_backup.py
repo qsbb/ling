@@ -226,3 +226,65 @@ def test_worker_needs_post_startup_evidence(host, monkeypatch, answer):
     assert "main_poll" in calls[-1][-1] and "startup" in calls[-1][-1]
     host.app["State"]["Running"] = False
     assert not host.runtime.worker_started()
+
+
+def test_chain_rehearses_before_real_migration_and_rejects_replaced_step(
+    host, monkeypatch, tmp_path
+):
+    import hashlib
+
+    step = tmp_path / "migrations/versions/0173_note.py"
+    step.parent.mkdir(parents=True)
+    step.write_bytes(b"verified")
+    host.runtime.path = lambda rev: tmp_path
+    host.runtime.source.verify = lambda rev: None
+    host.runtime.next_commit = "c" * 40
+    host.runtime.chain = [
+        dict(
+            previous=git_schema.AFTER,
+            revision="0173_note",
+            digest=hashlib.sha256(step.read_bytes()).hexdigest(),
+            sql=["ALTER TABLE sample ADD note text"],
+        )
+    ]
+    migrated = []
+
+    def sql(container, query, db="ling"):
+        if query != git_schema.FACTS:
+            return "1"
+        new = container == "drill" and migrated
+        return json.dumps(
+            dict(
+                tables=True,
+                database=db,
+                cluster=container,
+                columns={
+                    "detail": ["character varying", 120, "YES", None],
+                    "night": ["json", None, "YES", None],
+                },
+                heads=["0173_note" if new else git_schema.AFTER],
+                shape="after" if new else "before",
+            )
+        )
+
+    monkeypatch.setattr(backup, "_sql", sql)
+    point = backup.RecoveryPoint(host.runtime, host.commit)
+    monkeypatch.setattr(point, "_migrate", lambda *args: migrated.append(args))
+    point.save(host.task)
+    point.drill(host.task)
+    assert (
+        len(migrated) == 1
+        and migrated[0][0] == "drill"
+        and migrated[0][-1]["database"] == "ling_drill"
+    )
+    assert migrated[0][-1]["expected"] is None and "test@" not in migrated[0][-1]["url"]
+    point.migrate(host.runtime.next_commit, "db-container")
+    assert (
+        len(migrated) == 2
+        and migrated[1][0] == "db-container"
+        and migrated[1][-1]["expected"] == "after"
+    )
+    step.write_bytes(b"changed")
+    with pytest.raises(git_source.Refused, match="schema"):
+        point.migrate(host.runtime.next_commit, "db-container")
+    assert len(migrated) == 2

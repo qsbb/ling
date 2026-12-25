@@ -7,7 +7,9 @@ import json
 import os
 import shutil
 import subprocess
+import tempfile
 from pathlib import Path
+from typing import Any
 from urllib.parse import urlsplit
 
 from ling.updates import protocol
@@ -53,7 +55,7 @@ def database(runtime: ComposeRuntime, cluster: str | None = None) -> tuple[str, 
     if facts["database"] != "ling" or (cluster and facts["cluster"] != cluster):
         raise Refused("database")
     try:
-        return facts["cluster"], schema.revision(facts)
+        return facts["cluster"], schema.revision(facts, getattr(runtime, "shapes", {}))
     except ValueError as exc:
         raise Refused("database") from exc
 
@@ -62,17 +64,34 @@ def install_boot(runtime: ComposeRuntime) -> None:
     runtime.boot.mkdir(mode=0o755, exist_ok=True)
     if runtime.boot.is_symlink():
         raise Refused("bridge")
-    for name in ("git_boot.py", "git_schema.py"):
+    # The first generation did not store launcher provenance. Accept only its
+    # exact files or files previously installed by this trusted executor.
+    receipt = runtime.boot / "installed.json"
+    previous = protocol.read_json_file(receipt) or {
+        "git_schema.py": "a74b0ea0df0018ac253723978fc484637426f0160d671a33f8edb10ab7189222",
+        "git_boot.py": "1b5ecd339ca04143e29d389ce402a2a0f2b887bed3fe65d0f582da97bc7a4495",
+    }
+    installed = {}
+    for name in ("git_schema.py", "git_boot.py"):
         target = runtime.boot / name
         source = Path(__file__).with_name(name)
-        if not target.exists():
-            with target.open("xb") as stream:
-                stream.write(source.read_bytes())
-                stream.flush()
-                os.fsync(stream.fileno())
-            target.chmod(0o644)
-        if target.is_symlink() or _digest(target) != _digest(source):
+        installed[name] = _digest(source)
+        if target.is_symlink():
             raise Refused("host_tool")
+        if target.exists():
+            if _digest(target) == installed[name]:
+                continue
+            if previous.get(name) != _digest(target):
+                raise Refused("host_tool")
+        with tempfile.NamedTemporaryFile(dir=runtime.boot, delete=False) as stream:
+            stream.write(source.read_bytes())
+            stream.flush()
+            os.fchmod(stream.fileno(), 0o644)
+            os.fsync(stream.fileno())
+        os.replace(stream.name, target)
+        if _digest(target) != installed[name]:
+            raise Refused("host_tool")
+    protocol.atomic_write_json(receipt, installed, mode=0o600)
     runtime.boot.chmod(0o755)
 
 
@@ -86,6 +105,10 @@ class RecoveryPoint:
         self.private = runtime.source.root / "recovery"
         self.captured: dict[Path, str] = {}
         self.verified = False
+        self.chain = getattr(runtime, "chain", [])
+        self.before = ""
+        self.expected = ""
+        self.target = getattr(runtime, "next_commit", "")
         if (
             not self.root.is_absolute()
             or not protocol.directory_ready(self.root)
@@ -163,8 +186,10 @@ class RecoveryPoint:
             LING_BACKUP_APP_IMAGE=self.image,
         )
         if name == "backup.sh":
+            env["LING_BACKUP_FAST"] = "1"
             env["LING_ROOT_KEY"] = self.key
         else:
+            env["LING_DRILL_PARALLEL"] = "2"
             env["LING_DRILL_ROOT_KEY_FILE"] = str(self.private / compose.parent.name / "root.key")
         subprocess.run(
             ["bash", str(TOOLS / name), *args],
@@ -274,11 +299,18 @@ class RecoveryPoint:
             if not other or other == self.db["Id"]:
                 raise Refused("backup")
             self._script("restore_drill.sh", file, project, str(dump), "ling_drill")
-            if (
-                schema.revision(json.loads(_sql(other, schema.FACTS, "ling_drill")))
-                != schema.BEFORE
-            ):
+            restored = json.loads(_sql(other, schema.FACTS, "ling_drill"))
+            origin = self.chain[0]["previous"] if self.chain else schema.BEFORE
+            if schema.revision(restored, getattr(self.runtime, "shapes", {})) != origin:
                 raise Refused("backup")
+            if self.chain:
+                self.before = restored["shape"]
+                self._chain_run(self.target, other, restored["cluster"], "ling_drill")
+                result = json.loads(_sql(other, schema.FACTS, "ling_drill"))
+                self.expected = result["shape"]
+                head = self.chain[-1]["revision"]
+                if not self.expected or schema.revision(result, {head: self.expected}) != head:
+                    raise Refused("backup")
         finally:
             run(*plan, "down", "--volumes")
         self.stopped()
@@ -297,17 +329,54 @@ class RecoveryPoint:
             self.captured[receipt] = _digest(receipt)
         self.verified = True
 
+    def _chain_run(self, target: str, container: str, cluster: str, db: str) -> None:
+        self.runtime.source.verify(target)
+        steps = self.runtime.path(target) / "migrations/versions"
+        for step in self.chain:
+            if _digest(steps / (step["revision"] + ".py")) != step["digest"] or (
+                step["sql"] is None
+                and self.runtime.config.get("approved_migrations", {}).get(step["revision"] + ".py")
+                != step["digest"]
+            ):
+                raise Refused("schema")
+        if db == "ling" and (not self.expected or not self.before):
+            raise Refused("backup")
+        self._migrate(
+            container,
+            steps,
+            "/steps",
+            dict(
+                url=self.url if db == "ling" else "postgresql+asyncpg://ling@db:5432/ling",
+                cluster=cluster,
+                database=db,
+                chain=self.chain,
+                before=self.before,
+                expected=self.expected or None,
+            ),
+        )
+
     def migrate(self, target: str, cluster: str) -> None:
         self.stopped()
         if not self.verified:
             raise Refused("backup")
         self._check_files()
+        if self.chain:
+            if (
+                target != self.target
+                or database(self.runtime, cluster)[1] != self.chain[0]["previous"]
+            ):
+                raise Refused("database")
+            self._chain_run(target, self.db["Id"], cluster, "ling")
+            return
         step = self.runtime.path(target) / schema.STEP
         if (
             _digest(step) != schema.STEP_SHA256
             or database(self.runtime, cluster)[1] != schema.BEFORE
         ):
             raise Refused("database")
+        self._migrate(self.db["Id"], step, "/step.py", dict(url=self.url, cluster=cluster))
+
+    def _migrate(self, container: str, step: Path, location: str, settings: dict[str, Any]) -> None:
         subprocess.run(
             [
                 "docker",
@@ -319,7 +388,7 @@ class RecoveryPoint:
                 "--pull",
                 "never",
                 "--network",
-                "container:" + self.db["Id"],
+                "container:" + container,
                 "--read-only",
                 "--security-opt",
                 "no-new-privileges",
@@ -330,15 +399,15 @@ class RecoveryPoint:
                 "-v",
                 f"{Path(schema.__file__).resolve()}:/migrate.py:ro",
                 "-v",
-                f"{step}:/step.py:ro",
+                f"{step}:{location}:ro",
                 self.image,
                 "-I",
                 "-B",
                 "/migrate.py",
             ],
             check=True,
-            timeout=150,
+            timeout=600,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
-            input=json.dumps({"url": self.url, "cluster": cluster}).encode(),
+            input=json.dumps(settings).encode(),
         )
