@@ -9,6 +9,12 @@ requests = "/srv/ling-git/requests"
 status = "/srv/ling-git/status"
 install_lock = "/srv/ling/deploy/.ling-install.lock"
 
+# 从已启用 Git 更新的 v0.5.3 接入日程升级时必填。另建 0700 目录，
+# 不放进 private、requests 或 status。数据库备份与私有恢复材料分开存放。
+# backup_dir = "/srv/ling-backups/git"
+# 可选。只在 API 已停止时临时显示维护进度，须匹配既有 API 的 IPv4 绑定。
+# maintenance_bind = "127.0.0.1"
+
 # 现有只读源码快照部署，含所有叠加文件，顺序与当前部署一致。
 project = "ling"
 env_file = "/srv/ling/.env"
