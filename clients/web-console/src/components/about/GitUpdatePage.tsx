@@ -234,7 +234,7 @@ export function GitUpdatePage({ onBack, initial, owner }: Props) {
     <section className="page release-page up-page" aria-label="Git 更新">
       <header className="release-head up-head">
         <div className="up-heading">
-          <button type="button" className="back-link" aria-label="返回设置" onClick={onBack}>
+          <button type="button" className="back-link" aria-label="返回系统" onClick={onBack}>
             <ArrowLeftIcon size={18} />
           </button>
           <h1 className="page__title">版本与更新</h1>

@@ -358,13 +358,14 @@ async function pathOf(page) {
   return page.evaluate(() => `${window.location.pathname}${window.location.search}`);
 }
 
-// 列出真实目的地，独立于前端注册表。版本徽标在两个分区都可见。
+// 列出真实目的地，独立于前端注册表。日常用版本号，系统只留一个版本入口。
 const dailyRoutes = [
   ['nav-dashboard', '/dashboard'],
   ['nav-agent-chat', '/chat'],
   ['nav-chat', '/'],
   ['nav-memory', '/memory'],
   ['nav-persona', '/persona'],
+  ['nav-dialogue', '/settings/dialogue'],
   ['nav-relationships', '/relationships'],
   ['nav-world', '/world'],
   ['nav-live', '/live'],
@@ -372,12 +373,29 @@ const dailyRoutes = [
 ];
 const systemRoutes = [
   ['nav-logs', '/logs'],
+  ['nav-messages', '/logs?view=messages'],
+  ['nav-performance', '/logs?view=performance'],
+  ['nav-events', '/logs?view=events'],
+  ['nav-calls', '/logs?view=calls'],
+  ['nav-jobs', '/logs?view=jobs'],
+  ['nav-checks', '/settings/maintenance'],
+  ['nav-tests', '/settings/maintenance?view=tests'],
+  ['nav-tasks', '/settings/maintenance?view=tasks'],
   ['nav-backup', '/settings/backup-restore'],
-  ['nav-about', '/settings/about'],
   ['nav-model', '/settings/model'],
   ['nav-extensions', '/extensions'],
+  ['nav-access', '/extensions?tab=access'],
+  ['nav-tools', '/extensions?tab=capabilities'],
   ['nav-settings', '/settings'],
+  ['nav-about', '/settings/about'],
 ];
+
+async function openFolders(root) {
+  for (const name of ['排查与日志', '系统维护']) {
+    const button = root.getByRole('button', { name, exact: true });
+    if (await button.getAttribute('aria-expanded') === 'false') await button.click();
+  }
+}
 
 async function checkSection(root, section) {
   const routes = section === 'daily' ? dailyRoutes : systemRoutes;
@@ -386,7 +404,9 @@ async function checkSection(root, section) {
     assert(await toggle.isVisible(), `缺少分区按钮 ${id}`);
     assert(await toggle.getAttribute('aria-pressed') === String(section === id), `分区 ${id} 选中态不对`);
   }
-  const expected = [...routes.map(([id]) => id), 'nav-version'];
+  const expected = routes.map(([id]) => id);
+  if (section === 'daily') expected.push('nav-version');
+  else await openFolders(root);
   const actual = await root.locator('nav[aria-label="主导航"] [data-testid^="nav-"]')
     .evaluateAll((items) => items.map((item) => item.dataset.testid));
   assert(JSON.stringify(actual) === JSON.stringify(expected), `${section} 导航顺序不对 ${actual.join(' → ')}`);
@@ -394,9 +414,17 @@ async function checkSection(root, section) {
 
 async function switchSection(page, root, section) {
   const before = await pathOf(page);
-  await root.getByTestId(`nav-${section}`).click();
+  const toggle = root.getByTestId(`nav-${section}`);
+  const switching = await toggle.getAttribute('aria-pressed') === 'false';
+  const mobile = await root.getAttribute('data-testid') === 'nav-drawer';
+  await toggle.click();
+  if (mobile && switching) {
+    await root.waitFor({ state: 'hidden' });
+    await page.getByTestId('nav-open').click();
+    await root.waitFor();
+  }
   await checkSection(root, section);
-  assert(await pathOf(page) === before, `切换到 ${section} 时离开了 ${before}`);
+  assert((await pathOf(page) !== before) === switching, `分区切换与实际地址不符 ${before} → ${await pathOf(page)}`);
 }
 
 async function waitPath(page, expected, timeout = 10_000) {
@@ -537,7 +565,11 @@ async function runDesktop(browser) {
   await checkSection(rail, 'daily');
   await shot(page, 'desktop-01-dashboard');
   for (const [testid, href] of [...dailyRoutes, ...systemRoutes]) {
-    if (testid === systemRoutes[0][0]) await switchSection(page, rail, 'system');
+    if (testid === systemRoutes[0][0]) {
+      await switchSection(page, rail, 'system');
+      assert(await waitPath(page, '/logs'), '首次进入系统应打开概览');
+    }
+    if (systemRoutes.some(([id]) => testid === id)) await openFolders(rail);
     await railItem(page, testid).click();
     const arrived = await waitPath(page, href);
     assert(arrived, `点 ${testid} 后应到 ${href}，实际 ${await pathOf(page)}`);
@@ -546,6 +578,18 @@ async function runDesktop(browser) {
     assert(current.testid === testid, `${testid}：当前项标成了 ${current.testid}`);
     const dims = await overflow(page);
     assert(dims.scrollWidth <= dims.innerWidth, `${href} 出现横向滚动：${dims.scrollWidth}/${dims.innerWidth}`);
+    if (testid === 'nav-logs') {
+      const performance = page.getByRole('region', { name: '近期性能' });
+      await performance.getByText('可访问', { exact: true }).waitFor({ timeout: 10000 });
+      await performance.getByRole('button', { name: '查看明细' }).click();
+      const table = performance.getByRole('table', { name: '数据库耗时' });
+      for (const name of ['查询耗时', '获取连接']) {
+        const count = await table.getByRole('row', { name: new RegExp(name) }).locator('td').last().innerText();
+        assert(Number(count) > 0, `${name} 未取得实测样本`);
+      }
+      await shot(page, 'desktop-database');
+      await performance.getByRole('button', { name: '收起明细' }).click();
+    }
     await shot(page, `desktop-page-${testid.replace('nav-', '')}`);
   }
   ok('桌面：日常和系统导航都可达、URL 正确、当前项唯一');
@@ -560,25 +604,21 @@ async function runDesktop(browser) {
   ok('桌面：模型与生成、账号页分别高亮模型与设置');
   await shot(page, 'desktop-02-settings-highlight');
 
-  // 未配置供应商的安装也走同一个编辑抽屉。在草稿里加一项以实际测量清单尾部。
+  // 从统一的供应商总览进入，新增时先配置连接，保存后才能管理型号。
   await gotoPage(page, '/settings/model?tab=providers');
-  await page.getByRole('button', { name: '新增', exact: true }).click();
-  const drawer = page.getByRole('dialog');
-  await drawer.getByLabel('显示名称 / ID').fill('nav-fixture');
-  await drawer.getByLabel('接口协议').selectOption('openai_compatible');
-  await drawer.getByLabel('API Base URL').fill('https://example.invalid/v1');
-  await drawer.getByRole('button', { name: '新增供应商', exact: true }).click();
-  await drawer.getByLabel('手动输入模型 ID').fill('nav-model');
-  await drawer.getByRole('button', { name: '添加模型', exact: true }).click();
-  const models = drawer.getByRole('region', { name: '模型清单' });
-  await models.getByText('nav-model', { exact: true }).waitFor();
-  const advanced = drawer.locator('details').filter({ hasText: '高级参数' });
+  await page.getByRole('button', { name: '新增供应商', exact: true }).click({ timeout: 10000 });
+  const panel = page.getByRole('region', { name: '供应商详情' });
+  await panel.getByLabel('显示名称 / ID').fill('nav-fixture');
+  await panel.getByLabel('接口协议').selectOption('openai_compatible');
+  const address = panel.getByLabel('API Base URL');
+  await address.fill('https://example.invalid/v1');
+  const advanced = panel.locator('details').filter({ hasText: '高级参数' });
   await advanced.locator('summary').click();
-  const listBox = await models.boundingBox();
+  const addressBox = await address.boundingBox();
   const advancedBox = await advanced.boundingBox();
-  assert(listBox && advancedBox && advancedBox.y >= listBox.y + listBox.height - 1,
-    `高级参数应在整个模型清单下方，实测 ${JSON.stringify({ listBox, advancedBox })}`);
-  ok('桌面：高级参数排在模型清单下方');
+  assert(addressBox && advancedBox && advancedBox.y >= addressBox.y + addressBox.height - 1,
+    `高级参数应在连接地址下方，实测 ${JSON.stringify({ addressBox, advancedBox })}`);
+  ok('桌面：高级参数排在连接地址下方');
 
   assert(await advanced.getByRole('spinbutton').count() === 3, '高级参数应有超时、单次输出上限和日限额三个数字框');
   const timeout = advanced.getByLabel('超时（秒）');
@@ -593,8 +633,9 @@ async function runDesktop(browser) {
   }
   assert(await timeout.inputValue() === originalTimeout, '清空额度不能改动超时');
   ok('桌面：两项额度清空后均提示 -1，超时不变');
-  await drawer.getByRole('button', { name: '关闭供应商配置' }).click();
-  await page.getByRole('button', { name: '撤销改动' }).click();
+  await panel.getByRole('button', { name: '取消', exact: true }).click();
+  await page.getByRole('button', { name: '放弃改动', exact: true }).click({ timeout: 5000 });
+  await page.getByRole('heading', { name: '供应商总览' }).waitFor({ timeout: 5000 });
 
   // 旧路径 /settings/memory 的例外：URL 前缀是 /settings，显示的是记忆页内容，
   // 所以高亮「记忆」——按内容归类，而不是按地址栏前缀归类。
@@ -903,6 +944,8 @@ async function runMobile(browser) {
     if (section !== targetSection) {
       section = targetSection;
       await switchSection(page, drawerRoot, section);
+      const restored = section === 'system' ? '/logs' : '/desktop';
+      assert(await waitPath(page, restored), `抽屉切换分区应到 ${restored}`);
       await auditShellTouchTargets(page, `窄屏 375（${section}）`);
     }
     await drawerItem(page, testid).click();

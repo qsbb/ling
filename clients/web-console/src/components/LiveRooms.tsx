@@ -103,6 +103,7 @@ export function LiveRoomForm({
 
   return (
     <form className="live-room__form" onSubmit={save} data-testid="live-room-form">
+      <h3 className="live-room__sub">房间信息</h3>
       <label>类型<select className="field__input" name="feature" defaultValue={connector?.feature ?? 'custom'}
         disabled={!!connector}>
         <option value="custom">自定义 HTTP</option><option value="bilibili">B 站直播</option>
@@ -114,6 +115,7 @@ export function LiveRoomForm({
         defaultValue={connector?.display_name} /></label>
       <label>房间 ID<input className="field__input" name="room_id" required maxLength={128}
         defaultValue={connector?.room_id} readOnly={!!connector} /></label>
+      <h3 className="live-room__sub">连接与验证</h3>
       <label>来源 IP（可选）<input className="field__input" name="source_ips" maxLength={4096}
         defaultValue={connector?.source_ips} /></label>
       {SECRETS.map(([key, label]) => {
@@ -126,6 +128,7 @@ export function LiveRoomForm({
           </div>
         );
       })}
+      <h3 className="live-room__sub">启用与控制权限</h3>
       <div className="live-room__checks">
         <label className="live-room__check"><input type="checkbox" name="enabled"
           defaultChecked={connector?.enabled ?? true} />启用直播间</label>

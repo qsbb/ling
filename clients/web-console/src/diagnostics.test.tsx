@@ -80,6 +80,10 @@ it('自定义时间转 UTC，翻页保留服务、结果与精确条件，重新
     任务名称: 'media_describe', 关键词: '视频', 'HTTP 状态码': '500',
   };
   for (const [label, value] of Object.entries(changes)) {
+    if (!screen.queryByLabelText(label)) {
+      const option = screen.getByRole('option', { name: label }) as HTMLOptionElement;
+      fireEvent.change(screen.getByLabelText('添加精确条件'), { target: { value: option.value } });
+    }
     fireEvent.change(screen.getByLabelText(label), { target: { value } });
   }
   fireEvent.click(screen.getByText('查询'));
@@ -122,7 +126,7 @@ it('待处理按接口能力读取近期异常，分组链接带时间且不执�
   const { last, requests } = mount('overview', '/logs', url => url.pathname.endsWith('/overview')
     ? { checks: [], diagnostics: true } : { ...page, items: [incident] });
   const link = await screen.findByRole('link', { name: /对端返回/ });
-  expect(requests.map(row => row.pathname)).toEqual(['/v1/maintenance/overview', '/v1/logs/diagnostics']);
+  expect(requests.map(row => row.pathname)).toEqual(['/v1/maintenance/overview', '/v1/logs/performance', '/readyz', '/v1/logs/diagnostics']);
   expect(last().view).toBe('incidents');
   const params = new URL((link as HTMLAnchorElement).href).searchParams;
   expect(params.get('group')).toBe('group_one');

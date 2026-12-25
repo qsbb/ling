@@ -15,7 +15,20 @@ export interface RecordedCall {
   })[];
   policy: string | null; result: string; delivery: string | null;
 }
+interface DatabaseOperation {
+  count: number;
+  median_ms: number | null;
+  p95_ms: number | null;
+  trend_ms: number[];
+}
+
+export interface DatabaseTiming {
+  query: DatabaseOperation;
+  acquire: DatabaseOperation;
+}
+
 export interface Timing {
+  reply_wait_ms?: number | null;
   turn_id: string;
   created_at: string;
   channel: string;
@@ -128,6 +141,10 @@ function write<T>(path: string, payload: object) {
 }
 
 export const system = {
+  readiness: async (signal: AbortSignal) => {
+    const state = await request<{ status?: string; database?: string; backend?: string }>('/readyz', { cache: 'no-store', signal });
+    return { db: state.status === 'ready' && state.database === 'ok', pgsql: state.backend === 'postgresql' };
+  },
   assembly: async (signal: AbortSignal) => {
     const result = await read<AssemblyCatalog>('health/assembly', signal);
     for (const rows of [result.processes, result.topics, result.tools, result.platforms, result.models, result.issues]) {
@@ -158,7 +175,7 @@ export const system = {
     read<DiagnosticPage>('logs/diagnostics', signal, params),
   exportDiagnostics: (signal: AbortSignal, params: Record<string, string>) =>
     read<DiagnosticPage>('logs/diagnostics/export', signal, params),
-  overview: (signal: AbortSignal) => read<{ checks: Check[]; diagnostics?: boolean }>('maintenance/overview', signal),
+  overview: (signal: AbortSignal) => read<{ checks: Check[]; database_timing?: DatabaseTiming; checked_at?: string; diagnostics?: boolean }>('maintenance/overview', signal),
   tasks: (signal: AbortSignal) => read<{ items: Task[] }>('maintenance/tasks', signal),
   preview: (action: string, target: string) => write<Preview>('preview', { action, target }),
   run: (token: string) => write<Task>('tasks', { token }),

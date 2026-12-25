@@ -14,20 +14,20 @@ const aliases: Partial<Record<NavSectionId, string>> = {
   chat: '平台对话 会话管理',
   logs: '管理 系统 维护 待处理 异常 问题',
   messages: '入站 没回复 回复慢 第二条才回 发送不确定 回执',
-  performance: '耗时 延迟 阶段 首字 趋势',
+  performance: '回复性能 耗时 延迟 阶段 首字 趋势',
   calls: '模型调用 LLM 超时 HTTP 外部调用 请求失败 备用接管',
-  jobs: 'Worker 周期任务 队列 媒体下载 向量补算 重试',
+  jobs: '后台任务 Worker 周期任务 队列 媒体下载 向量补算 重试',
   events: '故障聚合 运行日志 处理日志 行为 审计 安全 日志与维护',
-  maintenance: '运维 健康 补建 调度',
+  maintenance: '装配清单 常规检查 组件与服务 窗口诊断 运维 健康 补建 调度',
   tests: '测试区 主动联系 网页搜索 创作 语音合成 TTS 语音识别 读取网页 图片理解 视频理解',
-  tasks: '任务历史 预检 核验',
+  tasks: '维护任务 已解决 已核验 任务历史 预检 核验',
   backup: '恢复 还原 归档',
   about: '关于与维护 更新器 升级 回滚 镜像 版本',
   settings: '时区 偏好 账号',
   extensions: '扩展与接入 消息渠道 连接器 QQ OneBot 群消息恢复 群消息接收',
   access: '出入许可 谁能使用 Ling 黑名单 白名单 群范围 群友互戳 围观互戳',
   model: '模型分配 生成 主备 角色职责 视频',
-  tools: '扩展 通用能力 工具调用 搜索 联网 浏览器 浏览网页 必应 Brave B站 B 站 bilibili 选视频 读取字幕',
+  tools: '工具活动 扩展 通用能力 工具调用 搜索 联网 浏览器 浏览网页 必应 Brave B站 B 站 bilibili 选视频 读取字幕',
   dialogue: '对话与主动性 回复规则 免打扰 连发合并 直入处理 休息 私聊',
   world: '生活节奏 作息',
   persona: '角色设定 人格 身份 性格 说话风格',
@@ -48,16 +48,26 @@ export function searchPages(owner: boolean, admin: boolean, term: string): Page[
     {label: '记忆与学习', path: '/memory?tab=settings', aliases: '记忆设置'},
     {label: '生活节奏', path: '/world?tab=rhythm', aliases: '生活设置'},
   );
+  if (owner || admin) pages.push(
+    {label: '历史查询', path: '/logs?view=events&mode=history', aliases:'历史日志 操作编号'},
+    {label: '异常汇总', path: '/logs?view=events&mode=incidents', aliases:'24 小时异常'},
+    {label: '模型选择记录', path: '/logs?view=messages&models=1', aliases:'模型调用 备用接管'},
+  );
+  if (owner || admin) {
+    const symptoms: Record<string, string> = { 没回复:'missed', 回复慢:'slow', 第二条才回:'next', 工具异常:'tools', 发送不确定:'uncertain', 回执:'uncertain' };
+    if (Object.hasOwn(symptoms,query)) return [{label: '排查 · ' + query, path:'/logs?view=messages&symptom=' + symptoms[query],aliases:query}];
+  }
+  if (owner) pages.push({label:'近期性能',path:'/logs?metrics=full',aliases:'性能表 回复速度 发送耗时 数据库 PostgreSQL 连通性 系统性能'});
   if (owner) pages.push(
     {label: '语音设置', path: '/settings/dialogue?tab=voice', aliases: '音色 语音意愿 参考音频'},
     {label: '群聊设置', path: '/settings/dialogue?tab=groups', aliases: '群聊回复 群聊发言 群聊性格 黑话'},
     {label: '表情包', path: '/settings/dialogue?tab=expressions', aliases: '表情与形象 贴图 审核 表情包自动采集 采集模式'},
     {label: '消息工具', path: '/extensions?tab=message-tools', aliases: '合并转发 主动贴表情 解析 发送权限'},
-    {label: 'QQ 授权', path: '/extensions?tab=qq', aliases: 'QQ 能力 窗口授权 撤回 消息回执'},
-    {label: '标准 MCP', path: '/extensions?tab=mcp', aliases: 'MCP 服务器'},
+    {label: 'QQ 授权与回执', path: '/extensions?tab=qq', aliases: 'QQ 能力 窗口授权 撤回 消息回执'},
+    {label: 'MCP 服务', path: '/extensions?tab=mcp', aliases: '标准 MCP 服务器'},
     {label: '直播间设置', path: '/extensions?tab=rooms', aliases: '房间 接入 舞台'},
     {label: '电脑配对', path: '/extensions?tab=devices', aliases: '设备 桌面 伴生'},
-    {label: '外部插件', path: '/extensions?tab=plugins', aliases: '扩展 HTTP'},
+    {label: 'HTTP 插件', path: '/extensions?tab=plugins', aliases: '扩展 外部插件'},
   );
   if ((owner || admin) && /^in_[a-f0-9]{40}$/.test(query)) {
     return [{label: '排查这条消息', path: '/logs?view=messages&entry=' + query, aliases: query}];

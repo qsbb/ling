@@ -41,14 +41,14 @@ it('失败详情不启动测试，同名目标不能继承之前的账号授权'
   fireEvent.click(nav.getByText('主动联系'));
   const pick=(label:string,value:string)=>fireEvent.change(screen.getByLabelText(label),{target:{value}});
   pick('平台','QQ');pick('连接器账号','主账号');pick('目标会话','0');
-  const launch=screen.getByRole('button',{name:'测试'}) as HTMLButtonElement;
+  const launch=screen.getByRole('button',{name:'核对后测试'}) as HTMLButtonElement;
   fireEvent.click(launch); fireEvent.click(screen.getByText('取消'));
   expect(post).not.toHaveBeenCalled();
   pick('连接器账号','副账号');expect(launch.disabled).toBe(true);pick('目标会话','1');
   post.mockResolvedValue(Response.json({status:'unknown',summary:'回执未知'}));
   fireEvent.click(launch);fireEvent.click(screen.getByText('确认测试并允许发送'));
   expect(post.mock.calls[0]?.[0]).toMatchObject({feature:'contact',target:'1',confirmed:true});
-  await screen.findByText('回执未知');expect(launch.textContent).toBe('测试');expect(launch.disabled).toBe(true);
+  await screen.findByText('回执未知');expect(launch.textContent).toBe('核对后测试');expect(launch.disabled).toBe(true);
   pick('连接器账号','主账号');pick('目标会话','0');
   expect(screen.queryByText('回执未知')).toBeNull();
   pick('连接器账号','副账号');pick('目标会话','1');
@@ -60,7 +60,7 @@ it('失败详情不启动测试，同名目标不能继承之前的账号授权'
 
 it('合成可反复试听，新测试失败时撤下旧音频',async()=>{
   render(<SystemWorkspace user={owner} view="tests"/>);
-  const launch=await screen.findByRole('button',{name:'测试'});
+  const launch=await screen.findByRole('button',{name:'开始测试'});
   post.mockResolvedValueOnce(Response.json({status:'ok',audio:'data:audio/wav;base64,AAAA'}));
   fireEvent.click(launch);
   expect((await screen.findByLabelText('播放合成语音') as HTMLAudioElement).controls).toBe(true);
@@ -72,7 +72,7 @@ it('合成可反复试听，新测试失败时撤下旧音频',async()=>{
 
 it('浏览作品能读到已保存全文，查看不会开启新的创作', async()=>{
   render(<SystemWorkspace user={owner} view="tests"/>);
-  const open = await screen.findByRole('button',{name:'浏览作品'});
+  const open = await screen.findByText('浏览已有作品');
   const text = '窗外下着雨。'.repeat(20)+'全文结尾';
   vi.stubGlobal('fetch',vi.fn(async (url:string)=>Response.json(
     url.endsWith('/works') ? [{title:'夜雨',text}] : {drafts:[]}
@@ -89,7 +89,7 @@ it('内置媒体无需选择私人材料，刷新不重发，再点测试提交�
   fireEvent.click(nav.getByText('图片理解'));
   expect(screen.queryByLabelText('媒体材料')).toBeNull();
   post.mockResolvedValueOnce(Response.json({status:'ok',summary:'通过',output:[{label:'描述',text:'模型答案'}]}));
-  fireEvent.click(screen.getByRole('button',{name:'测试'}));
+  fireEvent.click(screen.getByRole('button',{name:'开始测试'}));
   await screen.findByText('1 · 通过');
   expect(screen.queryByText('模型答案')).toBeNull();
   expect(post.mock.calls[0]![0]).not.toHaveProperty('target');
@@ -97,7 +97,7 @@ it('内置媒体无需选择私人材料，刷新不重发，再点测试提交�
   await screen.findByText('1 · 通过');
   expect(post).toHaveBeenCalledTimes(1);
   post.mockResolvedValueOnce(Response.json({status:'failed',summary:'图片理解被限流'}));
-  fireEvent.click(screen.getByRole('button',{name:'测试'}));
+  fireEvent.click(screen.getByRole('button',{name:'开始测试'}));
   await screen.findByText('0 · 未通过');
   expect(screen.getByText('图片理解被限流')).toBeTruthy();
   expect(post.mock.calls[0]![0].request_id).not.toBe(post.mock.calls[1]![0].request_id);
@@ -119,7 +119,7 @@ it.each(['blocked','unknown'])('整页刷新按所有者和会话回查 %s，不
   }
   const first=await open('a');
   post.mockResolvedValue(Response.json({status,summary,output:[{label:'模型',text:'未公开的内容'}]}));
-  fireEvent.click(screen.getByRole('button',{name:'测试'}));
+  fireEvent.click(screen.getByRole('button',{name:'核对后测试'}));
   fireEvent.click(screen.getByText('确认测试并允许发送'));
   await screen.findByText('未公开的内容');
   const requestId=post.mock.calls[0]![0].request_id;
@@ -133,7 +133,7 @@ it.each(['blocked','unknown'])('整页刷新按所有者和会话回查 %s，不
   await screen.findByText(summary);
   expect(lookups().map(([url])=>url)).toEqual(['/v1/action-tests/results/'+requestId]);
   expect(screen.queryByText('未公开的内容')).toBeNull();
-  expect((screen.getByRole('button',{name:'测试'}) as HTMLButtonElement).disabled).toBe(status==='unknown');
+  expect((screen.getByRole('button',{name:'核对后测试'}) as HTMLButtonElement).disabled).toBe(status==='unknown');
   expect(!!screen.queryByText('核对结果')).toBe(status==='unknown');
   expect(post).toHaveBeenCalledTimes(1);
 });

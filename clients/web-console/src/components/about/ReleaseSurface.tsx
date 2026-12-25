@@ -11,7 +11,7 @@ export function ReleaseHeader({ source, version, commit, onBack }: {
     <>
       <header className="release-head">
         <h1 className="page__title">版本与更新</h1>
-        <button type="button" className="back-link" onClick={onBack}><ArrowLeftIcon /> 返回设置</button>
+        <button type="button" className="back-link" onClick={onBack}><ArrowLeftIcon /> 返回系统</button>
       </header>
       <section className="panel release-id" aria-label="当前版本">
         <div><b>ling</b><strong>{imageVersionLabel(version ?? null) ?? '版本未知'}</strong>
@@ -44,7 +44,7 @@ export function ReleaseRecord({ id, children, owner }: {
           if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
           event.preventDefault();
           navigate(path);
-        }}>维护任务 →</a>}
+        }}>维护记录 →</a>}
       </header>
       {id && <code>{id}</code>}
       {children ?? <p>当前没有可显示的更新记录。</p>}

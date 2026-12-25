@@ -2,14 +2,16 @@
  * 左导航（桌面 56px rail ↔ 200px 展开）与窄屏抽屉（portal 到 body）。
  * 抽屉必须 portal 到 body，避免 `.app-header` 的 `backdrop-filter` 限制 fixed 包含块。
  */
-import { useRef, useState, type ReactElement } from 'react';
+import { useEffect, useRef, useState, type ReactElement } from 'react';
 import { createPortal } from 'react-dom';
-import { legacyRedirectTarget, type Route } from '../route';
+import { legacyRedirectTarget, parseRoute, routePath, useLocationHref, type Route } from '../route';
+import type { UserInfo } from '../types';
 import { isToolsTab } from '../tabs';
 import { useFocusTrap } from '../shell';
 import { applyTheme, getStoredTheme, type ThemeMode } from '../theme';
 import {
   NavIcon as NavListIcon,
+  SearchIcon,
   ChatIcon,
   ChevronIcon,
   CloseIcon,
@@ -29,7 +31,6 @@ import {
   SendIcon,
   AttachIcon,
   CheckIcon,
-  AlertIcon,
   ThemeIcon,
 } from './Icons';
 
@@ -63,15 +64,15 @@ export const NAV_REGISTRY: readonly NavItemSpec[] = [
   { id: 'world', testid: 'nav-world', label: '世界', path: '/world', group: 'character' },
   { id: 'live', testid: 'nav-live', label: '直播', path: '/live', group: 'reach', access: 'owner' },
   { id: 'desktop', testid: 'nav-desktop', label: '桌面', path: '/desktop', group: 'reach', access: 'owner' },
-  { id: 'logs', testid: 'nav-logs', label: '待处理', path: '/logs', group: 'inbox', access: 'operator' },
+  { id: 'logs', testid: 'nav-logs', label: '系统概览', path: '/logs', group: 'inbox', access: 'operator' },
   { id: 'messages', testid: 'nav-messages', label: '消息排查', path: '/logs?view=messages', group: 'diagnostics', access: 'operator' },
-  { id: 'performance', testid: 'nav-performance', label: '回复性能', path: '/logs?view=performance', group: 'diagnostics', access: 'operator' },
+  { id: 'performance', testid: 'nav-performance', label: '回复耗时', path: '/logs?view=performance', group: 'diagnostics', access: 'operator' },
   { id: 'events', testid: 'nav-events', label: '事件日志', path: '/logs?view=events', group: 'diagnostics', access: 'operator' },
   { id: 'calls', testid: 'nav-calls', label: '调用记录', path: '/logs?view=calls', group: 'diagnostics', access: 'operator' },
-  { id: 'jobs', testid: 'nav-jobs', label: '后台任务', path: '/logs?view=jobs', group: 'diagnostics', access: 'operator' },
+  { id: 'jobs', testid: 'nav-jobs', label: '后台运行记录', path: '/logs?view=jobs', group: 'diagnostics', access: 'operator' },
   { id: 'maintenance', testid: 'nav-checks', label: '系统检查', path: '/settings/maintenance', group: 'maintenance', access: 'owner' },
   { id: 'tests', testid: 'nav-tests', label: '功能测试', path: '/settings/maintenance?view=tests', group: 'maintenance', access: 'owner' },
-  { id: 'tasks', testid: 'nav-tasks', label: '维护任务', path: '/settings/maintenance?view=tasks', group: 'maintenance', access: 'owner' },
+  { id: 'tasks', testid: 'nav-tasks', label: '维护记录', path: '/settings/maintenance?view=tasks', group: 'maintenance', access: 'owner' },
   { id: 'backup', testid: 'nav-backup', label: '备份与恢复', path: '/settings/backup-restore', group: 'maintenance', access: 'owner' },
   { id: 'about', testid: 'nav-about', label: '版本与更新', path: '/settings/about', group: 'maintenance' },
   { id: 'model', testid: 'nav-model', label: '模型与生成', path: '/settings/model', group: 'settings' },
@@ -103,7 +104,10 @@ const ICONS: Record<NavSectionId, ReactElement> = {
   access: <RelationshipsIcon />,
   desktop: <DesktopIcon />,
   live: <LiveIcon />,
-  logs: <AlertIcon />,
+  logs: <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+    strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round">
+    <path d="M2 12h5l3-8 4 16 3-8h5" />
+  </svg>,
   messages: <ChatIcon />,
   performance: <LogsIcon />,
   events: <NavListIcon />,
@@ -129,6 +133,7 @@ export function activeNavId(route: Route, admin = false, href = ''): NavSectionI
   const view = params.get('view');
   switch (route.name) {
     case 'logs':
+      if (view === 'messages' && params.get('models') === '1') return 'calls';
       if (view === 'messages' || view === 'performance' || view === 'events' || view === 'calls' || view === 'jobs') return view;
       if (view === 'legacy') return 'events';
       return params.has('entry') ? 'messages' : 'logs';
@@ -196,37 +201,112 @@ export function allowedPages(owner: boolean, admin = false): readonly NavItemSpe
   return pages.map(item => item.id === 'logs' ? { ...item, label: '诊断总览' } : item);
 }
 
-const GROUP_LABELS: Partial<Record<NavGroupId, string>> = {
-  diagnostics: '诊断', maintenance: '维护', settings: '设置',
-};
-function NavigationMenu({ owner, admin, active, expanded, liveTone, version, onGo }: MenuProps): ReactElement {
-  const current = NAV_REGISTRY.find((item) => item.id === active);
-  const [area, setArea] = useState<Area>(current && AREAS.system.includes(current.group) ? 'system' : 'daily');
+function areaOf(item: NavItemSpec): Area {
+  return AREAS.system.includes(item.group) ? 'system' : 'daily';
+}
+
+// 分区只记可导航的页面及其子页。不把搜索词、日志编号或表单内容存到浏览器。
+function areaPage(href: string, user: UserInfo) {
+  const route = parseRoute(href);
+  if (route.name === 'notFound' || route.name === 'legacyRedirect') return;
+  const admin = user.role === 'admin';
+  const active = activeNavId(route, admin, href);
+  const item = allowedPages(user.role === 'owner', admin).find(page => page.id === active);
+  if (!item) return;
+  const params = new URLSearchParams(href.split('?')[1]);
+  const page = new URLSearchParams();
+  for (const key of ['view', 'tab', 'mode', 'metrics', 'models', 'symptom', 'channel', 'measure']) {
+    const value = params.get(key);
+    if (value && /^[a-zA-Z0-9_-]+$/.test(value)) page.set(key, value);
+  }
+  if (active === 'messages' && !page.has('view')) page.set('view', 'messages');
+  return { area: areaOf(item), path: routePath(route) + (page.size ? '?' + page : '') };
+}
+
+export function useAreaNavigation(user: UserInfo, onGo: (path: string) => void) {
+  const href = useLocationHref();
+  const prefix = 'ling.nav.' + user.id + '.' + user.role + '.';
+  const last = useRef(new Map<string, string>());
+  // 只记录已经进入的页面。取消未保存提醒时，菜单和目标页都留在原处。
+  useEffect(() => {
+    const page = areaPage(href, user);
+    if (!page) return;
+    const key = prefix + page.area;
+    last.current.set(key, page.path);
+    try { window.sessionStorage.setItem(key, page.path); } catch { /* 浏览器禁止存储时只在内存中记住。 */ }
+  }, [href, prefix, user]);
+
+  return (area: Area, fallback: string) => {
+    const key = prefix + area;
+    let saved = last.current.get(key);
+    if (!saved) {
+      try { saved = window.sessionStorage.getItem(key) ?? undefined; } catch { /* 同上。 */ }
+    }
+    const page = saved ? areaPage(saved, user) : undefined;
+    onGo(page?.area === area ? page.path : fallback);
+  };
+}
+
+function SystemFolder({ group, items, active, expanded, onGo }: {
+  group: 'diagnostics' | 'maintenance'; items: NavItemSpec[];
+} & Pick<MenuProps, 'active' | 'expanded' | 'onGo'>) {
+  const selected = items.some(item => item.id === active);
+  const [open, toggle] = useState(selected);
+  const label = group === 'diagnostics' ? '排查与日志' : '系统维护';
+  return <li className="sidenav__folder">
+    <button type="button" aria-expanded={open} title={expanded ? undefined : label}
+      className={`sidenav__item${selected && !open ? ' sidenav__item--active' : ''}`}
+      onClick={() => toggle(!open)}>
+      <span className="sidenav__icon" aria-hidden="true">
+        {group === 'diagnostics' ? <SearchIcon size={17}/> :
+          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+            strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round">
+            <path d="M21 6a6 6 0 0 1-7.5 7.5l-7 7a2.1 2.1 0 0 1-3-3l7-7A6 6 0 0 1 18 3l-4 4 3 3z"/>
+          </svg>}
+      </span>
+      <span className="sidenav__label">{label}</span>
+      {expanded && <ChevronIcon size={14} className="sidenav__disclosure" />}
+    </button>
+    {open && <ul className="sidenav__list">
+      {items.map(item => <li key={item.id} className="sidenav__list-item">
+        <NavItem item={item} active={active === item.id} expanded={expanded} onGo={onGo} />
+      </li>)}
+    </ul>}
+  </li>;
+}
+
+function NavigationMenu({ owner, admin, active, expanded, liveTone, version, onGo, onArea }: MenuProps): ReactElement {
   const available = allowedPages(Boolean(owner), admin);
-  const groups = AREAS[area].map((key) =>
-    available.filter((item) => item.group === key),
-  ).filter((group) => group.length > 0);
+  const current = available.find(item => item.id === active);
+  const area = current ? areaOf(current) : 'daily';
+  function switchArea(target: Area) {
+    if (current && area === target) return;
+    const fallback = target === 'daily' ? '/dashboard' : owner || admin ? '/logs' : '/settings';
+    if (onArea) onArea(target, fallback);
+    else onGo(fallback);
+  }
+  const groups = AREAS[area].map(key => ({
+    key, items: !owner && !admin && key === 'settings'
+      ? [SETTINGS_NAV, ...available.filter(item => item.group === key && item.id !== 'settings')]
+      : available.filter(item => item.group === key && item.id !== 'about'),
+  })).filter(group => group.items.length > 0);
 
   return (
     <>
       <div className="sidenav__areas" role="group" aria-label="导航分区">
         <button type="button" data-testid="nav-daily" aria-pressed={area === 'daily'}
-          onClick={() => setArea('daily')}>日常</button>
+          onClick={() => switchArea('daily')}>日常</button>
         <button type="button" data-testid="nav-system" aria-pressed={area === 'system'}
-          onClick={() => {
-            setArea('system');
-            // Returning from a catalogue preview must preserve the active editor and draft.
-            if (!current || !AREAS.system.includes(current.group)) onGo(owner || admin ? '/logs' : '/settings');
-          }}>系统</button>
+          onClick={() => switchArea('system')}>系统</button>
       </div>
       <nav className="sidenav__nav" aria-label="主导航">
-        {groups.map((group, index) => (
-          <ul key={group[0]!.group} className="sidenav__list" data-nav-group={group[0]!.group}
-            data-group-first={index > 0 ? 'true' : undefined}>
-            {expanded && GROUP_LABELS[group[0]!.group] && (
-              <li className="sidenav__heading">{GROUP_LABELS[group[0]!.group]}</li>
-            )}
-            {group.map((item) => (
+        {groups.map(({ key, items }, index) => (
+          <ul key={key} className="sidenav__list" data-nav-group={key}
+            data-group-first={index > 0 && (area === 'daily' || key === 'settings') ? 'true' : undefined}>
+            {expanded && key === 'settings' && <li className="sidenav__heading">设置</li>}
+            {key === 'diagnostics' || key === 'maintenance' ?
+              <SystemFolder group={key} items={items} active={active} expanded={expanded} onGo={onGo} /> :
+              items.map((item) => (
               <li key={item.testid} className="sidenav__list-item">
                 <NavItem item={item} active={active === item.id} expanded={expanded} liveTone={liveTone} onGo={onGo} />
               </li>
@@ -234,7 +314,15 @@ function NavigationMenu({ owner, admin, active, expanded, liveTone, version, onG
           </ul>
         ))}
         <div className="sidenav__foot">
-          <VersionBadge version={version} onGo={onGo} />
+          {area === 'system' ?
+            <button type="button" data-testid={VERSION_NAV.testid} onClick={() => onGo(VERSION_NAV.path)}
+              className={`sidenav__item${active === 'about' ? ' sidenav__item--active' : ''}`}
+              aria-current={active === 'about' ? 'page' : undefined}
+              title={`${VERSION_NAV.label} · v${version ?? '—'}`}>
+              <span className="sidenav__icon" aria-hidden="true">{ICONS.about}</span>
+              <span className="sidenav__label">{VERSION_NAV.label}</span>
+              {expanded && <small className="sidenav__release">v{version ?? '—'}</small>}
+            </button> : <VersionBadge version={version} onGo={onGo} />}
         </div>
       </nav>
     </>
@@ -308,6 +396,7 @@ function ThemeToggleButton({ expanded }: { expanded: boolean }): ReactElement {
 
 export interface SidenavProps {
   active: NavSectionId | null;
+  onArea?: ReturnType<typeof useAreaNavigation>;
   expanded: boolean;
   version: string | null;
   /** 是否展示所有者可用的直播与桌面入口。 */
@@ -319,7 +408,7 @@ export interface SidenavProps {
 }
 
 /** 桌面左导航：56px 图标 rail ↔ 200px 展开。 */
-export function Sidenav({ active, expanded, version, owner = false, admin, liveTone, onToggle, onGo }: SidenavProps): ReactElement {
+export function Sidenav({ active, expanded, version, owner = false, admin, liveTone, onToggle, onGo, onArea }: SidenavProps): ReactElement {
   return (
     <aside
       className="sidenav"
@@ -338,7 +427,7 @@ export function Sidenav({ active, expanded, version, owner = false, admin, liveT
       >
         <ChevronIcon className={expanded ? 'sidenav__chevron' : 'sidenav__chevron sidenav__chevron--rail'} />
       </button>
-      <NavigationMenu key={active} active={active} owner={owner} admin={admin}
+      <NavigationMenu key={active} active={active} onArea={onArea} owner={owner} admin={admin}
         expanded={expanded} version={version} liveTone={liveTone} onGo={onGo} />
       <div className="sidenav__theme">
         <ThemeToggleButton expanded={expanded} />
@@ -350,6 +439,7 @@ export function Sidenav({ active, expanded, version, owner = false, admin, liveT
 export interface NavDrawerProps {
   open: boolean;
   active: NavSectionId | null;
+  onArea?: ReturnType<typeof useAreaNavigation>;
   version: string | null;
   /** 同 `SidenavProps.owner`：所有者可访问性，不是场次状态。 */
   owner?: boolean;
@@ -376,6 +466,7 @@ export function NavDrawerPanel({
   admin,
   liveTone,
   accountName,
+  onArea,
   onClose,
   onGo,
   onLogout,
@@ -398,7 +489,7 @@ export function NavDrawerPanel({
         </button>
       </div>
 
-      <NavigationMenu key={active} active={active} owner={owner} admin={admin}
+      <NavigationMenu key={active} active={active} onArea={onArea} owner={owner} admin={admin}
         expanded version={version} liveTone={liveTone} onGo={onGo} />
 
       <div className="sidenav__theme">
@@ -446,6 +537,7 @@ export function NavDrawer({
   admin,
   liveTone,
   accountName,
+  onArea,
   onClose,
   onGo,
   onLogout,
@@ -473,6 +565,7 @@ export function NavDrawer({
         admin={admin}
         liveTone={liveTone}
         accountName={accountName}
+        onArea={onArea}
         onClose={onClose}
         onGo={onGo}
         onLogout={onLogout}

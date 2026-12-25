@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { navigate, useLocationHref } from '../route';
+import { navigate, onNavigationAttempt, useLocationHref } from '../route';
 import { PageTabs, PageTabPanel } from './PageTabs';
 import { modelChanges, ModelReview } from './model-settings/ModelReview';
 import { api } from '../api';
@@ -341,6 +341,14 @@ export function SettingsPage({ owner, onBack, onTestMode }: SettingsPageProps) {
   };
 
   const dirtyCount = changes?.count ?? 0;
+  // 旧服务的职责表单在页内切换标签时共享草稿，离开整页前才需确认。
+  const guardLegacy = dirtyCount > 0 && config != null && !isDistribution(config);
+  useLayoutEffect(() => {
+    if (!guardLegacy) return;
+    return onNavigationAttempt(proceed => {
+      if (window.confirm('离开将放弃尚未保存的模型设置。继续？')) proceed();
+    }, true);
+  }, [guardLegacy]);
   const canPublish = owner && dirtyCount > 0 && (!routeDirty || Boolean(result));
   const controlsBusy = saving || refreshing || revisionBusy !== null;
 
@@ -449,7 +457,7 @@ export function SettingsPage({ owner, onBack, onTestMode }: SettingsPageProps) {
     return (
       <div className="page">
         <button type="button" className="back-link" onClick={onBack}>
-          <ArrowLeftIcon /> 返回设置
+          <ArrowLeftIcon /> 返回系统
         </button>
         <div className="load-error" role="alert">
           <div className="load-error__head">
@@ -518,7 +526,7 @@ export function SettingsPage({ owner, onBack, onTestMode }: SettingsPageProps) {
       <header className="ms-head">
         <div className="ms-head__main">
           <button type="button" className="back-link" onClick={onBack}>
-            <ArrowLeftIcon /> 返回设置
+            <ArrowLeftIcon /> 返回系统
           </button>
           <h1 className="ms-head__title">模型与生成</h1>
         </div>

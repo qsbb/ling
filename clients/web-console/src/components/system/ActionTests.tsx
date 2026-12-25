@@ -231,9 +231,10 @@ export function ActionTests({owner}: {owner: string}) {
         <section className="panel sys-detail">
           <div className="sys-controls"><div className="sys-pair"><h2>{item.name}</h2>{badge(item)}</div>
             <button className="button button--primary" aria-busy={busy === key} disabled={disabled}
-              onClick={() => item.warning ? setConfirm(true) : void run(item)}>测试</button>
+              onClick={() => item.warning ? setConfirm(true) : void run(item)}>{item.warning ? '核对后测试' : '开始测试'}</button>
           </div>
           <p>{item.description}</p>
+          {item.warning && <p className="sys-alert">{item.warning}</p>}
           {failed && <p className="sys-alert" role="status">刷新失败，请稍后重试。当前显示的是上次读取的条件。</p>}
           {item.blocked ? <p className="sys-alert">{item.blocked}</p> : noChoice ?
             <p className="sys-alert">当前没有可用的{item.input}，请检查授权与来源后刷新。</p> : item.choices &&
@@ -262,14 +263,13 @@ export function ActionTests({owner}: {owner: string}) {
           {result?.status === 'unknown' && result.requestId &&
             <button className="button button--small" onClick={() => void recheck(result.requestId!)}>核对结果</button>}
         </section>
-        <section className="panel sys-detail">
-          <div className="sys-controls"><h2>查看作品</h2>
-            <button className="button button--small" onClick={loadBooks}>{books ? '刷新作品' : '浏览作品'}</button>
-          </div>
+        <details key={reload} className="sys-trace" onToggle={e=>{if(e.currentTarget.open && !books) void loadBooks();}}>
+          <summary>浏览已有作品</summary>
+          {books && <button className="button button--small" onClick={loadBooks}>刷新作品</button>}
           {booksError && <p role="status">{booksError}</p>}
           {books && (books.length ? <div className="at-books">{books.map((b,i)=>
             <button key={i} className="sys-row" onClick={()=>setWork(b)}><small>{b.written?'文字':b.image?'图片':'画稿'}</small>{b.written ? b.text.trim().slice(0,32) || b.title : b.title}</button>)}</div> : !booksError && <p>暂无作品。</p>)}
-        </section>
+        </details>
       </div>
     </div>
     {confirm && <Popup title={'测试'+item.name} close={()=>setConfirm(false)}>

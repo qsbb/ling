@@ -60,10 +60,10 @@ describe('设置页：分组与顺序', () => {
     expect(cards).toEqual(['timezone', 'privacy', 'account']);
   });
 
-  it('个人设置显示两组标题和说明', () => {
+  it('个人设置保留两个可区分的分组', () => {
     const html = renderHub();
     for (const title of ['时间偏好', '账号与隐私']) {
-      expect(html, `缺少分组标题 ${title}`).toContain(title);
+      expect(html).toContain(`aria-label="${title}"`);
     }
     expect(html).toContain('data-settings-group="about-her"');
     expect(html).not.toContain('data-settings-group="model"');
@@ -135,7 +135,7 @@ describe('设置页：卡片是等宽网格里的一格', () => {
      */
     const visibleLabels = (text: string) =>
       (html.match(new RegExp(`settings-card__label">${text}<`, 'g')) ?? []).length;
-    expect(visibleLabels('你在哪个时区')).toBe(1);
+    expect(visibleLabels('时区')).toBe(1);
     // 块内不再有第二份标题
     expect(html).not.toContain('settings-tile__title');
   });

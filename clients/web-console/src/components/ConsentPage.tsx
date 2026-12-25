@@ -120,7 +120,7 @@ export function ConsentPage({ onBack, subjectId }: ConsentPageProps) {
     <section className="page page--narrow">
       <header className="page__head">
         <button type="button" className="back-link" onClick={onBack}>
-          <ArrowLeftIcon /> 返回设置
+          <ArrowLeftIcon /> 返回个人设置
         </button>
         <h1 className="page__title">权限与隐私</h1>
         <p className="page__subtitle">
@@ -173,7 +173,7 @@ export function ConsentPage({ onBack, subjectId }: ConsentPageProps) {
                         record?.valid_until ? ` · 有效至 ${record.valid_until}` : ''
                       }`}
                     >
-                      {scope}
+                      {record?.valid_until ? '有效至 ' + new Date(record.valid_until).toLocaleString('zh-CN') : ''}
                     </span>
                   </div>
                   <p className="consent-row__hint">{renew
@@ -185,7 +185,7 @@ export function ConsentPage({ onBack, subjectId }: ConsentPageProps) {
                     disabled={!!busy} onClick={() => void toggle(scope, true, record.revision)}>重新授权</button>}
                   <button
                     type="button"
-                    className={`button button--small ${granted ? '' : 'button--primary'}`}
+                    className="button button--small"
                     disabled={busy === scope}
                     onClick={() => void toggle(scope, !granted)}
                   >

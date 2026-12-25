@@ -1,7 +1,7 @@
 import { useCallback, useState } from 'react';
 import { formatLogTime } from '../../logs/model';
 import { system, type RecordedCall } from './client';
-import { dateText, Filters, Header, historyPath, Link, messagesPath, Notice, shortId, Split, useRead } from './common';
+import { dateText, Filters, Header, historyPath, Link, messagesPath, Notice, RecordTabs, shortId, Split, useRead } from './common';
 
 export const callsPath = messagesPath + '&models=1';
 const purposes: Record<string, string> = {
@@ -105,17 +105,19 @@ export function ModelCalls({ params }: { params: URLSearchParams }) {
       .some(value => value?.toLowerCase().includes(query.trim().toLowerCase())));
   const active = matches.find(call => call.id === picked) ?? matches[0];
   return <>
-    <Header title="模型调用" source={source}>
+    <Header title="调用记录" source={source}>
       {focused && <Link to={callsPath}>全部调用</Link>}
-      <Link to={messagesPath + (entry ? '&entry=' + encodeURIComponent(entry) : '')}>返回消息排查</Link>
+      {entry && <Link to={messagesPath + '&entry=' + encodeURIComponent(entry)}>返回这条消息</Link>}
     </Header>
-    <div className="sys-controls">
+    <RecordTabs current="models" />
+    {!(focused && source.value?.items.length === 1) && <div className="sys-controls">
       <Filters label="调用结果" choices={modes} value={mode} set={choice => { setMode(choice); pick(''); }} />
       <input type="search" aria-label="搜索模型调用" placeholder="用途、入口、型号或编号"
         value={query} onChange={e => { setQuery(e.target.value); pick(''); }} />
-    </div>
+    </div>}
     <Notice {...source} />
-    {source.value && <Split focused={!!picked} back={() => pick('')} list={<>
+    {focused && source.value?.items.length === 1 ? <section className="panel sys-detail"><CallDetail call={source.value.items[0]!} /></section> :
+     source.value && <Split focused={!!picked} back={() => pick('')} list={<>
       <small>{focused ? '关联调用' : '最近调用'} · {matches.length} 条</small>
       {matches.map(call => <button key={call.id} className="sys-row" aria-pressed={active === call}
         onClick={() => pick(call.id)}>

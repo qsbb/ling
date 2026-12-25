@@ -3,11 +3,11 @@ import { ApiError } from '../../api';
 import { navigate } from '../../route';
 import {
   DEFAULT_LOG_SETTINGS, isNearBottom, LOG_POLL_MS, LOG_SEARCH_DEBOUNCE_MS,
-  LogsList, LogsSettings, LogsToolbar, toggleLogSetting,
+  LogsList, LogsSettings, toggleLogSetting,
   type LogKindFilter, type LogLevelFilter, type LogSettings,
 } from '../LogsPage';
 import { system, type Event } from './client';
-import { dateText, denied, Header, historyPath, incidentsPath, Link, messagesPath, Notice } from './common';
+import { dateText, denied, Header, historyPath, Link, messagesPath, Notice, RecordTabs } from './common';
 
 const MAX_ROWS = 500;
 const fields = { trace_id: '追踪编号', turn_id: '轮次编号', session_id: '会话编号' };
@@ -126,6 +126,7 @@ export function Events({ params }: { params: URLSearchParams }) {
   const initial = (Object.keys(fields) as (keyof typeof fields)[]).find((key) => params.has(key)) ?? 'trace_id';
   const [field, setField] = useState<keyof typeof fields>(initial);
   const [id, setId] = useState(params.get(initial) ?? '');
+  const [more, setMore] = useState(!!params.get(initial));
   const [kind, setKind] = useState<LogKindFilter>('all');
   const [level, setLevel] = useState<LogLevelFilter>('all');
   const [logger, setLogger] = useState('');
@@ -149,32 +150,42 @@ export function Events({ params }: { params: URLSearchParams }) {
 
   return <>
     <Header title="事件日志">
-      <Link to={historyPath + (id.trim() && field !== 'session_id' ? '&' + field + '=' + encodeURIComponent(id.trim()) : '')}>历史查询</Link>
-      <Link to={incidentsPath}>异常汇总</Link>
-      <Link to="/logs?view=legacy">本进程日志</Link>
       <LogsSettings open={settingsOpen} settings={settings} onOpenChange={open}
         onToggle={(key) => configure(toggleLogSetting(settings, key))}
         onReset={() => configure(DEFAULT_LOG_SETTINGS)} />
     </Header>
-    <div className="sys-controls">
-      <div className="sys-filters">
-        <button aria-pressed={level === 'warning'} onClick={() => { setLevel('warning'); setKind('all'); }}>异常</button>
-        <button aria-pressed={kind === 'audit'} onClick={() => { setKind('audit'); setLevel('all'); }}>审计</button>
-        <button onClick={() => { setKind('all'); setLevel('all'); setLogger(''); setId(''); setSearch(''); }}>全部</button>
-      </div>
-      <input type="search" aria-label="日志来源" value={logger} placeholder="来源，例如 ling.api"
-        onChange={(e) => setLogger(e.target.value)} />
-      <div className="sys-pair">
-        <select value={field} aria-label="关联字段" onChange={(e) => setField(e.target.value as keyof typeof fields)}>
-          {Object.entries(fields).map(([key, label]) => <option key={key} value={key}>{label}</option>)}
-        </select>
-        <input type="search" value={id} aria-label="精确关联编号" placeholder="精确匹配"
-          onChange={(e) => setId(e.target.value)} />
-      </div>
+    <RecordTabs current="stream" turn={id.trim() && field !== 'session_id' ? '&' + field + '=' + encodeURIComponent(id.trim()) : ''}/>
+    <div className="sys-controls sys-stream">
+      <input type="search" aria-label="搜索日志" placeholder="搜索日志内容" value={search} onChange={e=>setSearch(e.target.value)}/>
+      <select aria-label="级别" value={level} onChange={e=>setLevel(e.target.value as LogLevelFilter)}>
+        <option value="all">全部级别</option><option value="debug">调试</option><option value="info">信息</option>
+        <option value="warning">警告及以上</option><option value="error">错误</option>
+      </select>
+      <button type="button" className="btn" aria-expanded={more} onClick={()=>setMore(!more)}>
+        {more ? '收起筛选' : '更多筛选'}{!more && (kind!=='all'||logger||id) ? ' · 已筛选' : ''}
+      </button>
+      <button className="btn" aria-pressed={paused} onClick={()=>pause(!paused)}>{paused?'继续显示':'暂停显示'}</button>
+      <button className="ghost-button" onClick={()=>refresh(n=>n+1)}>刷新</button>
     </div>
-    <LogsToolbar kind={kind} level={level} search={search} paused={paused} onKind={setKind}
-      onLevel={setLevel} onSearch={setSearch} onTogglePause={() => pause(!paused)}
-      onRefresh={() => refresh((v) => v + 1)} />
+    {more && <div className="sys-controls diag-more">
+      <select aria-label="分类" value={kind} onChange={e=>setKind(e.target.value as LogKindFilter)}>
+        <option value="all">全部分类</option><option value="runtime">运行</option><option value="behavior">处理</option>
+        <option value="audit">审计</option><option value="security">安全</option>
+      </select>
+      <input type="search" aria-label="日志来源" value={logger} placeholder="来源，例如 ling.api"
+        onChange={e=>setLogger(e.target.value)}/>
+      <div className="sys-pair">
+        <select aria-label="关联字段" value={field} onChange={e=>setField(e.target.value as keyof typeof fields)}>
+          {Object.entries(fields).map(([key,label])=><option key={key} value={key}>{label}</option>)}
+        </select>
+        <input type="search" aria-label="精确关联编号" placeholder="精确匹配" value={id} onChange={e=>setId(e.target.value)}/>
+      </div>
+      <Link to="/logs?view=legacy">本进程日志 →</Link>
+    </div>}
+    {(id || logger || search || level!=='all' || kind!=='all') && <div className="sys-actions">
+      {!more && <small>{[kind !== 'all' && ({runtime:'运行',behavior:'处理',audit:'审计',security:'安全'}[kind]), logger, id && fields[field] + ' · ' + id].filter(Boolean).join(' · ')}</small>}
+      <button className="ghost-button" onClick={()=>{setLevel('all'); setKind('all');setSearch('');setLogger('');setId('');}}>清除筛选</button>
+    </div>}
     {filters !== proposed ? <small>正在应用筛选…</small> :
       <EventStream key={filters} filters={filters} paused={paused} revision={revision} settings={settings}
         trace={(next) => { setField('trace_id'); setId(next); }} />}

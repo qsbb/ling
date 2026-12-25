@@ -4,15 +4,16 @@ import { ArrowLeftIcon } from './Icons';
 
 interface SectionHeaderProps {
   title: string;
+  backLabel?: string;
   onBack: () => void;
   children?: ReactNode;
 }
 
-export function SectionHeader({ title, onBack, children }: SectionHeaderProps) {
+export function SectionHeader({ title, onBack, children, backLabel = '返回对话' }: SectionHeaderProps) {
   return (
     <header className="section-header">
       <div className="section-header__title">
-        <button type="button" className="section-header__back" title="返回对话" aria-label="返回对话" onClick={onBack}>
+        <button type="button" className="section-header__back" title={backLabel} aria-label={backLabel} onClick={onBack}>
           <ArrowLeftIcon size={18} />
         </button>
         <h1 className="page__title">{title}</h1>

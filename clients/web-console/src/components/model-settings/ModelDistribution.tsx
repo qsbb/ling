@@ -72,7 +72,6 @@ export function ModelDistribution({ config, owner, onBack, onConfig, usage, prof
   const [warning, setWarning] = useState('');
   const { pending, setPending, guard } = useModelGuard(dirty, saving);
   const providers = new URLSearchParams(useLocationHref().split('?')[1]).get('tab') === 'providers';
-  const openedFromTab = useRef(false);
   const lastProvider = useRef<ModelRef | undefined>(undefined);
   const focusTarget = useRef('');
   const sheet = useRef<HTMLElement>(null);
@@ -102,7 +101,6 @@ export function ModelDistribution({ config, owner, onBack, onConfig, usage, prof
   }, [pending]);
   useEffect(() => {
     if (providers) return;
-    openedFromTab.current = false;
     const target = focusTarget.current;
     if (target) {
       const node = document.querySelector<HTMLElement>('[data-allocation="' + CSS.escape(target) + '"]');
@@ -275,12 +273,11 @@ export function ModelDistribution({ config, owner, onBack, onConfig, usage, prof
   return <div className="page model-page">
     <div className="ms-routing" data-step={view === 'home' ? 'home' : 'detail'}>
       <header className="lx-between lx-top">
-        <div className="lx-flex"><button type="button" title="返回设置" aria-label="返回设置" onClick={onBack}><ArrowLeftIcon /></button>
+        <div className="lx-flex"><button type="button" title="返回系统" aria-label="返回系统" onClick={onBack}><ArrowLeftIcon /></button>
           <h1>模型与生成</h1></div>
         {!providers && <div className="lx-flex">
           {config.test_mode && <small>测试模式</small>}
-          <button type="button" onClick={() => open('usage')}><Glyph name="stats" />
-            <UsageSummary rows={Object.values(usage)} /></button>
+          <button type="button" onClick={() => open('usage')}><Glyph name="stats" /> 今日用量</button>
           <button title="重新读取" aria-label="重新读取" disabled={saving} onClick={() => guard(async () => {
             show(view === 'usage' ? 'usage' : 'home');
             try { await Promise.all([refresh(), onRefreshUsage()]); } catch { setWarning('读取失败，当前仍显示上次的设置。'); }
@@ -292,13 +289,12 @@ export function ModelDistribution({ config, owner, onBack, onConfig, usage, prof
           <SlidersIcon />模型分配</button>
         <button aria-pressed={providers} onClick={() => {
           if (providers) return;
-          openedFromTab.current = true;
           navigate('/settings/model?tab=providers');
         }}>
           <Glyph name="local" />供应商管理<span>{config.providers.length}</span></button>
       </nav>
       {providers ? <ProviderManager config={config} owner={owner} refresh={refresh} onConfig={onConfig}
-        startOverview={!openedFromTab.current && !lastProvider.current?.model_id}
+        startOverview={!lastProvider.current?.model_id}
         initial={lastProvider.current} remember={provider_id => { lastProvider.current = { provider_id, model_id: '' }; }}
         onJump={jump} /> : <>
       {!owner && <p className="lx-note">模型由所有者设置。你可以单独调整视频读取方式。</p>}
@@ -314,7 +310,7 @@ export function ModelDistribution({ config, owner, onBack, onConfig, usage, prof
         </div>
         <div className="lx-follow">
           <small>{followers.length ? `${followers.length} 项跟随` : '暂无跟随项'}</small>
-          {followers.length ? followers.map(roleName).join('、') : '现有职责保持原分配'}
+          {followers.length ? <details><summary>查看跟随项</summary>{followers.map(roleName).join('、')}</details> : '现有职责保持原分配'}
         </div>
         {route.default_model && <div className="lx-flex lx-shared-tools">
           {settingsButton(route.default_model, 'default')}
@@ -325,23 +321,23 @@ export function ModelDistribution({ config, owner, onBack, onConfig, usage, prof
           onClick={() => open({ kind: 'default' })}><RefreshIcon />{route.default_model ? '更换模型' : '设置默认模型'}</button>}
       </section>
       <div className="lx-split">
-        <aside className="lx-side" aria-label="五条链路">
-          <div className="lx-between lx-sidehead"><h2>五条链路</h2>
+        <aside className="lx-side" aria-label="按用途分配">
+          <div className="lx-between lx-sidehead"><h2>按用途分配</h2>
             <button type="button" aria-expanded={search} onClick={() => { setQuery(''); setSearch(!search); }}>
               {search ? <><CloseIcon />收起</> : <><Glyph name="search" />查找</>}</button>
           </div>
           {search && <input className="lx-input" autoFocus type="search" value={query} placeholder="职责、渠道或模型"
-            aria-label="搜索链路" onChange={e => setQuery(e.target.value)} />}
+            aria-label="搜索用途" onChange={e => setQuery(e.target.value)} />}
           {results.some(Boolean) ? results : <p className="lx-empty">没有匹配的职责或模型</p>}
           {owner && <div className="lx-flex lx-more">
             <button onClick={() => open({ kind: hasModel ? 'connections' : 'default' })}>
-              {saved === 'connections' ? savedMessage : <><PlusIcon />接入模型</>}</button>
+              {saved === 'connections' ? savedMessage : <><PlusIcon />快速接入</>}</button>
             <button onClick={() => open({ kind: 'advanced' })}>
-              {saved === 'advanced' ? savedMessage : <><SlidersIcon />其他设置</>}</button>
+              {saved === 'advanced' ? savedMessage : <><SlidersIcon />测试与日志</>}</button>
           </div>}
         </aside>
         <section className="lx-sheet" ref={sheet} tabIndex={-1} aria-label="分配详情">
-          <button className="lx-mobile" onClick={() => open('home')}><ArrowLeftIcon />全部链路</button>
+          <button className="lx-mobile" onClick={() => open('home')}><ArrowLeftIcon />全部用途</button>
           {pending && <div className="lx-alert" role="alert">有未保存的选择
             <button onClick={() => setPending(null)}>继续编辑</button>
             <button onClick={() => { show('detail'); pending(); }}>放弃并切换</button>
@@ -353,13 +349,14 @@ export function ModelDistribution({ config, owner, onBack, onConfig, usage, prof
             <div className="lx-between lx-head lx-wrap">
               <h2>{view === 'routes' ? '查看分配' : view === 'usage' ? '今日用量' : chain.title}</h2>
               {details ? <button aria-label="返回分工" onClick={() => show('detail')}><CloseIcon /></button> :
-                !!laneUsage?.length && <button onClick={() => open('usage')}><UsageSummary rows={laneUsage} /> ↗</button>}
+                !!laneUsage?.length && <span><UsageSummary rows={laneUsage} /></span>}
             </div>
             {view === 'routes' ? <Allocations config={config} /> :
               view === 'usage' ? <>
+                {Object.keys(usage).length > 0 && <UsageSummary rows={Object.values(usage)} />}
                 <UsageDetails usage={usage} profiles={profileUsage} />
                 {owner && <button className="lx-link" onClick={() => navigate('/logs?view=calls')}>查看调用记录 ↗</button>}
-                {owner && <button className="lx-link" onClick={() => navigate('/logs?view=performance')}>查看回复性能 ↗</button>}
+                {owner && <button className="lx-link" onClick={() => navigate('/logs?view=performance')}>查看回复耗时 ↗</button>}
               </> : <>
                 {chain.roles.filter(known).map(roleBlock)}
                 {chain.roles.includes(speech) && known(speech) && groups()}

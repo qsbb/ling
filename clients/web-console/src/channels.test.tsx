@@ -108,7 +108,7 @@ it('显式关闭的账号只能在访问权限里主动恢复，不替其他账�
   fireEvent.click(restore);
   expect(screen.getByText(/保存后恢复群聊支持/)).toBeTruthy();
   expect(env.records).toHaveLength(0);
-  fireEvent.click(screen.getByText('保存设置'));
+  fireEvent.click(screen.getByText('保存账号权限'));
   await waitFor(() => expect(env.records).toHaveLength(1));
   expect(env.records[0]).toEqual({url:base+'/onebot?instance_id=other',payload:{set:{LING_ONEBOT_SUPPORTS_GROUP:true},clear:[]}});
 });
@@ -120,7 +120,7 @@ it('仅在曾限制主动联系的账号上提供恢复入口，保存不改变�
   fireEvent.change(chooser, {target:{value:chooser.options[1]!.value}});
   fireEvent.click(await screen.findByText('恢复主动联系能力'));
   expect(screen.queryByText('恢复群聊支持')).toBeNull();
-  fireEvent.click(screen.getByText('保存设置'));
+  fireEvent.click(screen.getByText('保存账号权限'));
   await waitFor(() => expect(env.records).toHaveLength(1));
   expect(env.records[0]).toEqual({url:base+'/onebot?instance_id=other',payload:{set:{LING_ONEBOT_PROACTIVE:true},clear:[]}});
 });
@@ -134,7 +134,7 @@ it('恢复 QQ 官方账号群聊时不修改全量群消息订阅', async () => 
   fireEvent.click(screen.getByText('恢复群聊支持'));
   expect(subscription.checked).toBe(false);
   expect(env.records).toHaveLength(0);
-  fireEvent.click(screen.getByText('保存设置'));
+  fireEvent.click(screen.getByText('保存账号权限'));
   await waitFor(() => expect(env.records).toHaveLength(1));
   expect(env.records).toEqual([{
     url: base + '/qqbot?instance_id=default', payload: {set: {LING_QQBOT_SUPPORTS_GROUP: true}, clear: []},

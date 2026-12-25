@@ -210,9 +210,9 @@ describe('日常和系统各自的导航顺序与权限', () => {
   });
 
   it.each([
-    ['owner', ['nav-logs', 'nav-messages', 'nav-performance', 'nav-events', 'nav-calls', 'nav-jobs', 'nav-checks', 'nav-tests', 'nav-tasks', 'nav-backup', 'nav-about', 'nav-model', 'nav-extensions', 'nav-access', 'nav-tools', 'nav-settings', 'nav-version']],
-    ['admin', ['nav-logs', 'nav-messages', 'nav-performance', 'nav-events', 'nav-calls', 'nav-jobs', 'nav-about', 'nav-model', 'nav-plugins', 'nav-settings', 'nav-version']],
-    ['member', ['nav-about', 'nav-model', 'nav-settings', 'nav-version']],
+    ['owner', ['nav-logs', 'nav-model', 'nav-extensions', 'nav-access', 'nav-tools', 'nav-settings', 'nav-about']],
+    ['admin', ['nav-logs', 'nav-model', 'nav-plugins', 'nav-settings', 'nav-about']],
+    ['member', ['nav-settings', 'nav-model', 'nav-about']],
   ] as const)('%s 的系统分区按权限直达现有页面', (role, expected) => {
     const shell = renderToStaticMarkup(h(AppShell, {
       route: { name: 'model' }, user: { ...USER, role }, testMode: false,
@@ -223,6 +223,8 @@ describe('日常和系统各自的导航顺序与权限', () => {
     }));
     for (const html of [shell, drawer]) {
       expect(testidsIn(navigationRegion(html))).toEqual(expected);
+      expect(html.includes('排查与日志')).toBe(role !== 'member');
+      expect(html.includes('系统维护')).toBe(role === 'owner');
       expect(activeTestId(html)).toBe('nav-model');
       expect(html).toContain('data-testid="nav-system" aria-pressed="true"');
     }
@@ -288,7 +290,9 @@ describe('日常和系统各自的导航顺序与权限', () => {
       const region = navigationRegion(renderShell({ name }));
       const footer = region.indexOf('sidenav__foot');
       expect(footer).toBeGreaterThanOrEqual(0);
-      expect(region.indexOf('data-testid="nav-version"')).toBeGreaterThan(footer);
+      const version = name === 'dashboard' ? 'nav-version' : 'nav-about';
+      expect(region.indexOf(`data-testid="${version}"`)).toBeGreaterThan(footer);
+      expect(region.match(/data-testid="nav-(version|about)"/g)).toHaveLength(1);
       for (const item of name === 'dashboard' ? PRIMARY_NAV : [SETTINGS_NAV]) {
         const position = region.indexOf(`data-testid="${item.testid}"`);
         expect(position).toBeGreaterThanOrEqual(0);

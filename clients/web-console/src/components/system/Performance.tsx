@@ -4,23 +4,28 @@ import { callsPath } from './ModelCalls';
 import { system, type Timing } from './client';
 import { channelText, dateText, eventsPath, Filters, Header, Link, requestsPath, Notice, performancePath, shortId, Split, useRead } from './common';
 
-const channels = { all: '全部渠道', qq: 'QQ', web: 'Web 对话' };
-const measures = { first_delivery_ms: '首次投递', total_ms: '整轮耗时', ttft_ms: '模型首正文' };
+export const channels = { all: '全部渠道', qq: 'QQ', web: 'Web 对话' };
+const measures = { reply_wait_ms: '等到回复', first_delivery_ms: '首次投递', total_ms: '整轮耗时', ttft_ms: '模型首正文' };
 const components = {
   recall_ms: '记忆召回', compile_ms: '上下文（含召回）', llm_ms: '模型取流',
   floor_wait_ms: '等待发言权', delivery_ms: '平台投递',
 };
 
-function valid(ms: number | null): ms is number {
-  return ms !== null && Number.isFinite(ms) && ms >= 0;
+export function inChannel(sample: Timing, channel: keyof typeof channels) {
+  return channel === 'all' || (channel === 'qq'
+    ? ['onebot', 'qqbot', 'qq'].includes(sample.channel) : sample.channel === 'web');
 }
 
-function duration(ms: number | null) {
+export function valid(ms: number | null | undefined): ms is number {
+  return ms != null && Number.isFinite(ms) && ms >= 0;
+}
+
+export function duration(ms: number | null | undefined) {
   if (!valid(ms)) return '未记录';
   return ms < 1000 ? ms.toLocaleString() + ' ms' : (ms / 1000).toLocaleString(undefined, { maximumFractionDigits: 2 }) + ' 秒';
 }
 
-function quantile(sorted: number[], portion: number) {
+export function quantile(sorted: number[], portion: number) {
   return duration(sorted[Math.ceil(sorted.length * portion) - 1] ?? null);
 }
 
@@ -35,7 +40,7 @@ function Breakdown({ sample }: { sample: Timing }) {
   const max = Math.max(0, ...phases.map(({ amount }) => valid(amount) ? amount : 0));
   return <>
     <h2>{channelText(sample.channel)} · {dateText(sample.created_at)}</h2>
-    <code>{sample.turn_id}</code>
+
     <div className="sys-measures">
       {(Object.keys(measures) as (keyof typeof measures)[]).map((key) =>
         <div key={key}>{measures[key]}<strong>{duration(sample[key])}</strong></div>)}
@@ -46,8 +51,9 @@ function Breakdown({ sample }: { sample: Timing }) {
         <dd>{valid(amount) && <i style={{ width: (max > 0 ? amount * 100 / max : 0) + '%' }} />}</dd>
         <dd>{duration(amount)}</dd></div>)}
     </dl>
-    <small>阶段可能重叠，不能直接相加。首次投递、最近成功回执均从生成开始计时。</small>
-    <dl className="sys-facts">
+    <small>等到回复从收到来信算到首段确认。首次投递和最近成功回执从生成开始计时。阶段可能重叠。</small>
+    <details className="sys-trace"><summary>轮次编号与阶段明细</summary>
+    <dl className="sys-facts"><dt>轮次编号</dt><dd><code>{sample.turn_id}</code></dd>
       <dt>尝试序号</dt><dd>{sample.attempt ?? '未记录'}</dd>
       <dt>首正文入队</dt><dd>{duration(sample.first_delta_ms)}</dd>
       <dt>最近成功回执</dt><dd>{duration(sample.last_delivery_ms)}</dd>
@@ -55,33 +61,35 @@ function Breakdown({ sample }: { sample: Timing }) {
       <dt>模型</dt><dd>{sample.model_id || '未记录'}</dd>
       <dt>召回状态</dt><dd>{sample.recall_status || '未记录'}</dd>
       <dt>投递状态</dt><dd>{sample.delivery_status || '未记录'}</dd>
-    </dl>
+    </dl></details>
     <Link to={callsPath + '&reference=' + encodeURIComponent(sample.turn_id) +
-      (sample.attempt == null ? '' : '&attempt=' + sample.attempt)}>查看本次模型调用 →</Link>
-    <Link to={requestsPath + '&turn_id=' + encodeURIComponent(sample.turn_id)}>本轮调用记录 →</Link>
+      (sample.attempt == null ? '' : '&attempt=' + sample.attempt)}>查看模型选择 →</Link>
+    <Link to={requestsPath + '&turn_id=' + encodeURIComponent(sample.turn_id)}>本轮请求明细 →</Link>
     <Link to={eventsPath + '&turn_id=' + encodeURIComponent(sample.turn_id)}>关联日志 →</Link>
   </>;
 }
 
-export function Performance({ turn }: { turn: string }) {
+export function Performance({ turn, preset }: { turn: string; preset?: URLSearchParams }) {
   const read = useCallback((signal: AbortSignal) => system.performance(signal, turn), [turn]);
   const source = useRead(read);
-  const [channel, setChannel] = useState<keyof typeof channels>('all');
-  const [measure, setMeasure] = useState<keyof typeof measures>('total_ms');
+  const given = preset?.get('channel') ?? '';
+  const metric = preset?.get('measure') ?? '';
+  const [channel, setChannel] = useState<keyof typeof channels>(Object.hasOwn(channels,given) ? given as keyof typeof channels : 'all');
+  const [measure, setMeasure] = useState<keyof typeof measures>(Object.hasOwn(measures,metric) ? metric as keyof typeof measures : 'total_ms');
   const [picked, pick] = useState('');
   const samples = (source.value?.items ?? []).filter((sample) => (!turn || sample.turn_id === turn) &&
-    (channel === 'all' || (channel === 'qq' ? ['onebot', 'qqbot', 'qq'].includes(sample.channel) : sample.channel === 'web')))
+    inChannel(sample, channel))
     .sort((a, b) => Date.parse(b.created_at) - Date.parse(a.created_at));
   const amounts = samples.map((item) => item[measure]).filter(valid).sort((a, b) => a - b);
   const max = Math.max(1, ...amounts);
   const active = samples.find((item) => sampleId(item) === picked) ?? samples[0];
   return <>
-    <Header title="回复性能" source={source}>{turn && <Link to={performancePath}>全部轮次</Link>}</Header>
+    <Header title="回复耗时" source={source}>{turn && <Link to={performancePath}>全部轮次</Link>}</Header>
     <Notice {...source} />
     {!turn && source.value && <>
       <div className="sys-controls">
-        <Filters label="渠道" choices={channels} value={channel} set={(key) => { setChannel(key); pick(''); }} />
-        <Filters label="趋势指标" choices={measures} value={measure} set={setMeasure} />
+        <span className="sys-pair"><small>渠道</small><Filters label="渠道" choices={channels} value={channel} set={(key) => { setChannel(key); pick(''); }} /></span>
+        <span className="sys-pair"><small>指标</small><Filters label="趋势指标" choices={measures} value={measure} set={setMeasure} /></span>
       </div>
       <section className="panel sys-trend">
         <div className="sys-header">
@@ -97,7 +105,7 @@ export function Performance({ turn }: { turn: string }) {
             const label = formatLogTime(item.created_at) + ' · ' + duration(ms);
             return <button key={sampleId(item)} aria-label={label} title={label} aria-pressed={item === active}
               onClick={() => pick(sampleId(item))}>
-              <i style={{ height: (valid(ms) ? Math.max(1, ms * 100 / max) : 0) + '%' }} />
+              <i style={{ height: (valid(ms) ? Math.max(1, ms * 100 / max) : 0) + '%', visibility: valid(ms) ? 'visible' : 'hidden' }} />
             </button>;
           })}
         </div>}

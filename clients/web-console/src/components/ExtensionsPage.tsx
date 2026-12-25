@@ -21,11 +21,11 @@ const EXT_TABS: readonly PageTabSpec<ExtensionsTab>[] = [
   { key: 'connectors', label: '消息渠道', testid: 'ext-tab-connectors' },
   { key: 'rooms', label: '直播间', testid: 'ext-tab-rooms' },
   { key: 'devices', label: '电脑配对', testid: 'ext-tab-devices' },
-  { key: 'capabilities', label: '通用能力', testid: 'ext-tab-capabilities' },
+  { key: 'capabilities', label: '工具活动', testid: 'ext-tab-capabilities' },
   { key: 'message-tools', label: '消息工具', testid: 'ext-tab-message-tools' },
   { key: 'qq', label: 'QQ 授权', testid: 'ext-tab-qq' },
-  { key: 'mcp', label: '标准 MCP', testid: 'ext-tab-mcp' },
-  { key: 'plugins', label: '外部插件', testid: 'ext-tab-plugins' },
+  { key: 'mcp', label: 'MCP 服务', testid: 'ext-tab-mcp' },
+  { key: 'plugins', label: 'HTTP 插件', testid: 'ext-tab-plugins' },
 ];
 
 /** 一级页「扩展与接入」（/extensions）：统一收纳消息渠道、标准 MCP 与外部 HTTP 插件。 */
@@ -47,7 +47,7 @@ export function ExtensionsPage({ onBack, siteUrl = '' }: ExtensionsPageProps): R
 
   return (
     <section className="page settings-view extensions-page" data-testid="extensions-page">
-      <SectionHeader title={access ? '访问权限' : tools ? '工具与插件' : '渠道与设备'} onBack={onBack}>
+      <SectionHeader backLabel="返回系统" title={access ? '访问权限' : tools ? '工具与插件' : '渠道与设备'} onBack={onBack}>
         {!access && <PageTabs label="扩展分区" tabs={EXT_TABS.filter(({ key }) => isToolsTab(key) === tools)}
           current={tab} onSelect={openTab} />}
       </SectionHeader>

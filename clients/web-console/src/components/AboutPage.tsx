@@ -1217,7 +1217,7 @@ function AboutProbe({ onBack }: AboutPageProps) {
   return (
     <section className="page">
       <button type="button" className="back-link" onClick={onBack}>
-        <ArrowLeftIcon /> 返回设置
+        <ArrowLeftIcon /> 返回系统
       </button>
       <h1 className="page__title">版本与更新</h1>
       <p className="panel__note" data-testid="about-probe">

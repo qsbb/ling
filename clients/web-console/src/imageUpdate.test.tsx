@@ -1715,7 +1715,7 @@ describe('页面装配', () => {
     );
     expect(markup).toContain('data-testid="image-update-panel"');
     expect(markup).toContain('版本与更新');
-    expect(markup).toContain('返回设置');
+    expect(markup).toContain('返回系统');
     expect(markup).toContain('查看安装计划');
     expectNoFakeProgress(markup);
     expectNoRollbackButton(markup);

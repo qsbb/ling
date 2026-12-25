@@ -169,7 +169,7 @@ export function DistributionEditor({ edit, config, onDirty, onSecret, ...props }
     }
   }
   const title = edit.kind === 'role' ? roleName(role) : edit.kind === 'default' ? '默认模型'
-    : edit.kind === 'connections' ? '管理连接' : edit.kind === 'advanced' ? '其他设置'
+    : edit.kind === 'connections' ? '管理连接' : edit.kind === 'advanced' ? '测试与日志'
       : existingScene ? scenes[existingScene] : group ? '编辑分组' : '添加分组';
   const connect = (target: 'primary' | 'backup') => setConnection(target);
   const back = () => {

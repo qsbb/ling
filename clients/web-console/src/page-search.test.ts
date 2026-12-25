@@ -16,7 +16,7 @@ describe('正式系统目录和搜索', () => {
     expect(pages.find(p => p.id === 'dialogue')).toMatchObject({ group: 'character', access: 'owner' });
     const owner = pages.filter(p => ['inbox', 'diagnostics', 'maintenance', 'settings'].includes(p.group));
     expect(owner.map(p => p.label)).toEqual([
-      '待处理', '消息排查', '回复性能', '事件日志', '调用记录', '后台任务', '系统检查', '功能测试', '维护任务',
+      '系统概览', '消息排查', '回复耗时', '事件日志', '调用记录', '后台运行记录', '系统检查', '功能测试', '维护记录',
       '备份与恢复', '版本与更新', '模型与生成', '渠道与设备', '访问权限', '工具与插件', '个人设置',
     ]);
     for (const {path, id} of owner) {
@@ -53,7 +53,12 @@ describe('正式系统目录和搜索', () => {
     expect(searchPages(false, false, '日志')).toEqual([]);
     expect(searchPages(false, true, '系统检查')).toEqual([]);
     expect(searchPages(false, true, '诊断总览')[0]?.path).toBe('/logs');
-    expect(searchPages(true, false, '待处理')[0]?.label).toBe('待处理');
+    expect(searchPages(true, false, '待处理')[0]?.label).toBe('系统概览');
+    expect(searchPages(true, false, '回复性能')[0]?.path).toBe('/logs?view=performance');
+    expect(searchPages(true, false, '第二条才回')[0]?.path).toBe('/logs?view=messages&symptom=next');
+    expect(searchPages(true, false, '数据库')[0]?.path).toBe('/logs?metrics=full');
+    expect(searchPages(false, true, '数据库')).toEqual([]);
+    expect(searchPages(false, false, '数据库')).toEqual([]);
     expect(searchPages(false, true, entry)[0]?.path).toBe('/logs?view=messages&entry=' + entry);
     expect(searchPages(true, false, '关于与维护')[0]?.path).toBe('/settings/about');
     expect(searchPages(true, false, '电脑配对')[0]?.path).toBe('/extensions?tab=devices');

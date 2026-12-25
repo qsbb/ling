@@ -125,12 +125,7 @@ export function ExternalPluginsPage({ onBack, embedded = false, showToolStatus =
     return () => controller.abort();
   }, [refresh]);
 
-  // 空列表时自动展开登记表：这是这一页唯一的"下一步"。
   const plugins = data?.plugins ?? [];
-  useEffect(() => {
-    if (data && data.plugins.length === 0) setFormOpen(true);
-  }, [data]);
-
   /**
    * 跑一个动作，失败后**无论成败都重读列表**。
    *
@@ -224,7 +219,7 @@ export function ExternalPluginsPage({ onBack, embedded = false, showToolStatus =
       {!embedded ? (
         <header className="ep-head">
           <button type="button" className="back-link" onClick={onBack}>
-            <ArrowLeftIcon size={15} /> 设置
+            <ArrowLeftIcon size={15} /> 返回系统
           </button>
           <h1 className="page__title">外部插件</h1>
           <p className="page__hint">
@@ -398,8 +393,8 @@ export function RegisterSection({ open, onToggle, onRegistered, hasPlugins }: Re
         <span className="ep-register__plus" aria-hidden="true">
           {open ? '−' : '+'}
         </span>
-        登记一个插件
-        {open ? null : <span className="ep-register__hint">{hasPlugins ? '' : '从这里开始'}</span>}
+        登记 HTTP 插件
+        {open ? null : <span className="ep-register__hint">{hasPlugins ? '' : '填写地址并核对授权范围'}</span>}
       </button>
 
       {open ? (
@@ -429,6 +424,7 @@ export function RegisterSection({ open, onToggle, onRegistered, hasPlugins }: Re
             ) : null}
           </div>
 
+          <details className="sys-trace"><summary>校验插件标识（可选）</summary>
           <div className="ep-field ep-field--short">
             <label htmlFor="ep-expected">
               期望 id <span className="ep-optional">可选</span>
@@ -446,7 +442,7 @@ export function RegisterSection({ open, onToggle, onRegistered, hasPlugins }: Re
             <p className="ep-field__help" id="ep-expected-help">
               填了就要求端点声明的 id 与它一致，防止登记到别的服务上。留空以端点为准。
             </p>
-          </div>
+          </div></details>
 
           <fieldset className="ep-grants">
             <legend>授权</legend>

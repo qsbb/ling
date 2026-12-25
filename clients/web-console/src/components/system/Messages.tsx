@@ -1,4 +1,5 @@
-import { useCallback, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
+import type { UserInfo } from '../../types';
 import { formatLogTime } from '../../logs/model';
 import { statuses, TraceRow } from '../InboundMessageStatus';
 import { connectionReason, groupStage } from '../GroupIntakePanel';
@@ -101,11 +102,16 @@ function MessageDetail({ entry, limit, siblings, path }: { entry: Trace; limit: 
     <h2>{current.reason_label || statuses[current.status]}</h2>
     <p>{current.reason === 'group_observe_only' ? '本条群消息仅允许观察，不进入待回复队列。' : advice[current.status]}</p>
     {ms !== null && <p>已记录阶段跨度 <strong>{ms.toLocaleString()} ms</strong></p>}
-    <ol className="logs__trace-list"><TraceRow key={entry.id} entry={entry} expanded /></ol>
+    {current.parts_total != null && current.parts_sent != null && <p>渠道已确认 {current.parts_sent} / {current.parts_total} 段</p>}
     <div className="sys-actions">
-      <Link to={callsPath + '&entry=' + encodeURIComponent(entry.id)}>查看本条模型调用 →</Link>
+      {turn && <Link to={performancePath + '&turn_id=' + encodeURIComponent(turn)}>本轮耗时 →</Link>}
+      <Link to={callsPath + '&entry=' + encodeURIComponent(entry.id)}>模型选择 →</Link>
       <Link to={historyPath + '&entry_id=' + encodeURIComponent(entry.id)}>本条事件 →</Link>
     </div>
+    <details key={entry.id} className="sys-trace"><summary>处理步骤与技术编号</summary>
+      <ol className="logs__trace-list"><TraceRow key={entry.id} entry={entry} expanded /></ol>
+      {turn && <Link to={eventsPath + '&turn_id=' + encodeURIComponent(turn)}>本轮实时日志 →</Link>}
+    </details>
     {entry.tools && <ToolDetail tools={entry.tools} />}
     {history.length >= limit && <small>仅保留最近 {limit} 个先前阶段。</small>}
     {!current.settings?.length && !history.some((phase) => phase.settings?.length) && <small>生效设置 · 当时未记录</small>}
@@ -118,19 +124,15 @@ function MessageDetail({ entry, limit, siblings, path }: { entry: Trace; limit: 
         {shortId(sibling.id)}
       </Link>)}
     </div>}
-    {turn && <div className="sys-actions sys-divider">
-      <Link to={performancePath + '&turn_id=' + encodeURIComponent(turn)}>查看本轮耗时 →</Link>
-      <Link to={eventsPath + '&turn_id=' + encodeURIComponent(turn)}>关联日志 →</Link>
-    </div>}
   </>;
 }
 
-function ConnectionEvidence({ value, id }: { value: Awaited<ReturnType<typeof system.traces>>; id: string }) {
+function ConnectionEvidence({ value, id, owner }: { owner: boolean; value: Awaited<ReturnType<typeof system.traces>>; id: string }) {
   if (value.onebot !== id) return <p role="status">服务未确认这条连接，无法显示账号记录。</p>;
   const { intake, last_private_frame_at, last_group_frame_at, last_reason, last_rejection_at } = value;
   return <section className="panel sys-detail">
     <div className="sys-actions"><strong>QQ · {id}</strong>{intake && <span>{groupStage[intake.state]}</span>}
-      <Link to={'/settings/connectors?intake=' + encodeURIComponent(id)}>检查连接 →</Link></div>
+      {owner && <Link to={'/settings/connectors?intake=' + encodeURIComponent(id)}>检查连接 →</Link>}</div>
     <small>最近私聊上报　{last_private_frame_at ? formatLogTime(last_private_frame_at) : '暂无记录'}　·　最近群聊上报　{
       last_group_frame_at ? formatLogTime(last_group_frame_at) : '暂无记录'}</small>
     {!!intake?.paused_count && intake.paused_at && <p>暂停期间拦下 {intake.paused_count} 次群上报，最近一次在 {formatLogTime(intake.paused_at)}。没有保存正文。</p>}
@@ -139,12 +141,20 @@ function ConnectionEvidence({ value, id }: { value: Awaited<ReturnType<typeof sy
   </section>;
 }
 
-export function Messages({ entry, messageId = '', onebot = '' }: { entry: string; messageId?: string; onebot?: string }) {
+export function Messages({ viewer, entry, messageId = '', onebot = '', symptom = '' }: { viewer: UserInfo; entry: string; messageId?: string; onebot?: string; symptom?: string }) {
   const focused = !!(entry || messageId);
   const path = onebot ? messagesPath + '&onebot=' + encodeURIComponent(onebot) : messagesPath;
-  const [mode, setMode] = useState<keyof typeof modes>('all');
+  const previous = typeof window === 'undefined' ? undefined : window.history.state?.messageSelection;
+  const saved = previous?.viewer === viewer.id && previous?.role === viewer.role ? previous : undefined;
+  const initial = saved?.mode ?? symptom;
+  const [mode, setMode] = useState<keyof typeof modes>(
+    !focused && Object.hasOwn(modes, initial) ? initial as keyof typeof modes : 'all',
+  );
   const [query, setQuery] = useState('');
-  const [picked, pick] = useState('');
+  const [picked, pick] = useState<string>(saved?.picked ?? '');
+  useEffect(() => {
+    window.history.replaceState({ ...window.history.state, messageSelection: { viewer: viewer.id, role: viewer.role, mode, picked } }, '');
+  }, [viewer.id, viewer.role, mode, picked]);
   const [paused, pause] = useState(false);
   const read = useCallback((signal: AbortSignal) => system.traces(signal, entry, messageId, onebot), [entry, messageId, onebot]);
   const source = useRead(read, 10000, paused);
@@ -157,12 +167,12 @@ export function Messages({ entry, messageId = '', onebot = '' }: { entry: string
   const selected = visible.find((item) => item.id === picked) ?? visible[0];
   return <>
     <Header title="消息排查" source={paused ? undefined : source}>
-      {!onebot && <Link to={callsPath + (messageId ? '&message_id=' + encodeURIComponent(messageId) : '')}>模型调用 →</Link>}
+      {messageId && <Link to={callsPath + '&message_id=' + encodeURIComponent(messageId)}>关联模型调用 →</Link>}
       {focused ? <Link to={path}>{onebot ? '返回该账号的消息' : '返回近期消息'}</Link>
         : onebot && <Link to={messagesPath}>查看全部账号</Link>}
       <button className="ghost-button" onClick={() => pause(!paused)}>{paused ? '继续更新' : '暂停更新'}</button>
     </Header>
-    {onebot && source.value && <ConnectionEvidence value={source.value} id={onebot}/>}
+    {onebot && source.value && <ConnectionEvidence owner={viewer.role === 'owner'} value={source.value} id={onebot}/>}
     {!focused && <div className="sys-controls">
       <Filters label="按现象" choices={modes} value={mode} set={(choice) => { setMode(choice); pick(''); }} />
       <input type="search" aria-label="搜索消息记录" placeholder="渠道、时间、原因或编号"
@@ -173,15 +183,17 @@ export function Messages({ entry, messageId = '', onebot = '' }: { entry: string
       <section className="panel sys-detail"><MessageDetail path={path} entry={selected} siblings={items} limit={source.value.history_limit} /></section> :
       source.value && <Split focused={!!picked} back={() => pick('')} list={<>
       <small>{focused ? (items.length > 1 ? '这条回复对应 ' + items.length + ' 条来信' : '按消息编号查询') : '最近 ' + items.length + ' 条中匹配 ' + visible.length + ' 条'}</small>
+      {mode === 'missed' && <p>等待处理、选择沉默和处理失败都可能出现在这里。</p>}
+      {mode === 'uncertain' && <p>这里只查近期来信，主动发送和更早的记录可能不在这里。<Link to={eventsPath}>查看事件日志 →</Link></p>}
       {mode === 'next' && <p>同一窗口、同一发送者的相邻记录。下一条已投递，唤醒原因仍需查看证据。</p>}
-      {mode === 'slow' && <p>从最早保留阶段到投递确认至少 5 秒。记录不全时可能漏计。</p>}
+      {mode === 'slow' && <p>从最早保留阶段到投递确认至少 5 秒。未确认送达的来信不会列入。<Link to={performancePath}>查看耗时趋势 →</Link></p>}
       {visible.map((item) => <button key={item.id} className="sys-row" aria-pressed={selected === item}
         onClick={() => pick(item.id)}>
         <span><strong>{sourceName(item)}</strong><time>{formatLogTime(item.current.at)}</time></span>
-        <span><span>{item.current.reason === 'group_observe_only' ? '仅观察' : statuses[item.current.status]}</span><code>{shortId(item.id)}</code></span>
+        <span><span>{item.current.reason === 'group_observe_only' ? '仅观察' : statuses[item.current.status]}</span>{mode==='slow' && elapsed(item) != null ? <strong>{(elapsed(item)!/1000).toFixed(1)} 秒</strong> : <code title={item.id}>{shortId(item.id)}</code>}</span>
       </button>)}
       {!visible.length && <p>{items.length ? '没有匹配的记录。' : focused ? '在当前范围内没有找到这条记录。' : onebot ? '这条连接还没有可核实的普通对话记录。' : '没有找到入站记录，请核对接入状态与采集范围。'}
-        {!items.length && !focused && !onebot && <Link to="/settings/connectors">查看渠道与设备 →</Link>}</p>}
+        {viewer.role === 'owner' && !items.length && !focused && !onebot && <Link to="/settings/connectors">查看渠道与设备 →</Link>}</p>}
       {!entry && /^in_[a-f0-9]{40}$/.test(search) && !lookup.has(search) &&
         <Link to={path + '&entry=' + search}>按完整编号查找 →</Link>}
     </>} detail={selected && <MessageDetail path={path} entry={selected} siblings={items} limit={source.value.history_limit} />} />}

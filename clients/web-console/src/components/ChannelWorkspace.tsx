@@ -32,7 +32,7 @@ type Account = Pick<ConnectorInstance, 'scope' | 'instance_id' | 'enabled' | 'di
 type Screen = {task:'list'} | {task:'add'; scope?: string} | {task:'room' | 'universal'; id: string} |
   {task:'edit' | 'intake'; key: string};
 const label = { onebot: 'QQ · OneBot', qqbot: 'QQ 官方机器人' } as Record<string, string>;
-const heading = { access: '群聊权限', stickers: '表情包自动采集', tools: '消息工具' };
+const heading = { access: '单个账号的权限', stickers: '表情包自动采集', tools: '按账号设置' };
 const keyOf = (a: Account) => instanceFormKey(a.scope, a.instance_id);
 const platform = (scope: string) => label[scope] ?? scope;
 
@@ -212,7 +212,7 @@ export function ChannelWorkspace({ body, rooms, area, embedded, onBack, onView, 
     </div>}
     {area === 'tools' && <>
       {!selected && accounts && <p>暂无支持这些消息工具的账号。<button className="ch-text" onClick={() => navigate('/extensions')}>接入账号 →</button></p>}
-      <button className="ch-link" onClick={() => navigate('/extensions?tab=qq')}>分享与发送授权 <ChevronIcon size={15}/></button>
+
     </>}
   </section>;
 
@@ -225,7 +225,7 @@ export function ChannelWorkspace({ body, rooms, area, embedded, onBack, onView, 
   const inner = <div className="channels" ref={root} tabIndex={-1}>
     <header className="ch-title">
       {!listing && <button className="ch-plain" aria-label="返回连接列表" disabled={saving} onClick={back}><ArrowLeftIcon size={17}/></button>}
-      {listing && <button className="ch-plain" aria-label="返回设置" onClick={onBack}><ArrowLeftIcon size={17}/></button>}
+      {listing && <button className="ch-plain" aria-label="返回系统" onClick={onBack}><ArrowLeftIcon size={17}/></button>}
       <h2 className="page__title">{listing ? '渠道与设备' : adding ? '接入新账号或设备' : screen.task==='universal' ? '通用接入器' : screen.task === 'room' ?
         '直播间连接' : (selected?.display_name ?? '账号') + (screen.task === 'intake' ? ' · 群消息' : ' · 连接设置')}</h2>
       {listing && <>
@@ -265,7 +265,7 @@ export function ChannelWorkspace({ body, rooms, area, embedded, onBack, onView, 
         </div>}
       {deviceFailed && <div className="ch-note">无法读取电脑配对状态<button className="ch-text" onClick={refresh}>重试</button></div>}
       {rooms.error && <div className="ch-note">无法读取直播间连接<button className="ch-text" onClick={rooms.reload}>重试</button></div>}
-      <button className="ch-text" onClick={() => navigate(messagesPath)}>排查一条消息 →</button>
+      <button className="ch-text" onClick={() => navigate(messagesPath)}>查看所有渠道的消息 →</button>
     </>}
     {adding && <div className="ch-panel">
       {!screen.scope ? <>

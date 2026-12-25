@@ -20,6 +20,18 @@ export function Link({ to, children }: { to: string; children: ReactNode }) {
   }}>{children}</a>;
 }
 
+type RecordView = 'calls' | 'models' | 'stream' | 'events' | 'incidents';
+
+export function RecordTabs({ current, turn = '' }: { current: RecordView; turn?: string }) {
+  const tabs: [RecordView, string, string][] = current === 'calls' || current === 'models'
+    ? [['calls', '请求明细', requestsPath], ['models', '模型选择', messagesPath + '&models=1']]
+    : [['stream', '实时事件', eventsPath], ['events', '历史查询', historyPath + turn], ['incidents', '异常汇总', incidentsPath]];
+  return <div className="sys-filters sys-tabs" role="group" aria-label="查看记录">
+    {tabs.map(([id, label, path]) => <button key={id} aria-pressed={id === current}
+      onClick={() => { if (id !== current) navigate(path); }}>{label}</button>)}
+  </div>;
+}
+
 export function shortId(id: string) {
   return id.length > 14 ? id.slice(0, 7) + '…' + id.slice(-5) : id;
 }

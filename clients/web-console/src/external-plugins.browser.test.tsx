@@ -295,14 +295,17 @@ async function openPage(
 /* ------------------------------------------------------------------ 演练 */
 
 describe('演练：登记 → 启用 → 停用 → 取消登记', () => {
-  it('空列表自动展开登记表；登记后出现一行，请求体只有契约的四个键', async (ctx) => {
+  it('空列表按需展开登记表；登记后出现一行，请求体只有契约的四个键', async (ctx) => {
     if (skip(ctx)) return;
     const state = fakeBackend();
     const page = await openPage(state, { width: 1440, height: 900 });
 
     await page.getByTestId('ep-empty').waitFor({ timeout: 10_000 });
 
+    expect(await page.locator('#ep-endpoint').count()).toBe(0);
+    await page.getByRole('button', { name: /登记 HTTP 插件/ }).click();
     await page.fill('#ep-endpoint', 'http://127.0.0.1:8197');
+    await page.locator('summary').filter({ hasText: '校验插件标识' }).click();
     await page.fill('#ep-expected', 'example.notes');
     await page.getByTestId('ep-grant-tools').check();
     await page.getByTestId('ep-grant-commands').check();
@@ -382,6 +385,8 @@ describe('演练：失败时看得懂下一步', () => {
       trace: 'trace-busy',
     };
     const page = await openPage(state, { width: 1440, height: 900 });
+    expect(await page.locator('#ep-endpoint').count()).toBe(0);
+    await page.getByRole('button', { name: /登记 HTTP 插件/ }).click();
     await page.fill('#ep-endpoint', 'https://plugin.example.test');
     await page.getByTestId('ep-grant-tools').check();
     await page.getByTestId('ep-submit').click();
@@ -401,6 +406,8 @@ describe('演练：失败时看得懂下一步', () => {
     };
     const page = await openPage(state, { width: 1440, height: 900 });
 
+    expect(await page.locator('#ep-endpoint').count()).toBe(0);
+    await page.getByRole('button', { name: /登记 HTTP 插件/ }).click();
     await page.fill('#ep-endpoint', 'http://127.0.0.1:1/dead');
     await page.getByTestId('ep-grant-tools').check();
     await page.getByTestId('ep-submit').click();
@@ -465,7 +472,7 @@ describe('演练：失败时看得懂下一步', () => {
 });
 
 describe('权限与存储：不把令牌写进浏览器', () => {
-  it('整轮操作后 localStorage / sessionStorage 都是空的，cookie 里没有令牌', async (ctx) => {
+  it('整轮操作后仅保留分区路径，浏览器存储和 cookie 里没有令牌', async (ctx) => {
     if (skip(ctx)) return;
     const state = fakeBackend();
     state.rows = [row({ enabled: false })];
@@ -481,7 +488,7 @@ describe('权限与存储：不把令牌写进浏览器', () => {
       cookieHasToken: /token|bearer|authorization/i.test(document.cookie),
     }));
     expect(storage.local).toEqual({});
-    expect(storage.session).toEqual({});
+    expect(storage.session).toEqual({ 'ling.nav.u1.owner.system': '/settings/plugins' });
     expect(storage.cookieHasToken).toBe(false);
     await page.close();
   }, TIMEOUT);
@@ -591,6 +598,8 @@ describe('布局：桌面一行，窄屏折成竖排且不横向溢出', () => {
     const state = fakeBackend();
     const page = await openPage(state, { width: 375, height: 667 });
 
+    expect(await page.locator('#ep-endpoint').count()).toBe(0);
+    await page.getByRole('button', { name: /登记 HTTP 插件/ }).click();
     await page.fill('#ep-endpoint', 'http://127.0.0.1:8197');
     await page.locator('.ep-grant').filter({ has: page.getByTestId('ep-grant-tools') }).click();
     expect(await page.getByTestId('ep-grant-tools').isChecked()).toBe(true);

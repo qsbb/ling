@@ -60,7 +60,7 @@ function open(name: string) {
 it.each(['admin', 'member'])('系统检查对 %s 无入口，也不发起读取', role => {
   const { requests } = mount(() => json(catalog), role);
   expect(screen.getByRole('alert').textContent).toContain('只有所有者');
-  expect(screen.queryByText('装配清单')).toBeNull();
+  expect(screen.queryByText('组件与服务')).toBeNull();
   expect(screen.queryByText('窗口诊断')).toBeNull();
   expect(requests()).toEqual([]);
 });
@@ -70,7 +70,7 @@ it('只在打开时读取一次，区分近期轮询、队列停滞、未观测�
   await screen.findByText(/没有提供检查结果/);
   expect(requests()).toEqual([['GET', overview]]);
   vi.useFakeTimers();
-  await act(async () => open('装配清单'));
+  await act(async () => open('组件与服务'));
   const evidence = screen.getByRole('region', { name: '运行证据' });
   expect(evidence.textContent).toContain('近 7 分钟');
   expect(evidence.textContent).toContain('本次请求已响应');
@@ -87,7 +87,7 @@ it('只在打开时读取一次，区分近期轮询、队列停滞、未观测�
 
 it('展开登记，分清双来源、预期进程、按需装配、停用与仅提供设置', async () => {
   mount(() => json(catalog));
-  open('装配清单');
+  open('组件与服务');
   for (const title of ['任务主题', '工具', '平台', '模型职责']) {
     const section = (await screen.findByText(title)).closest('details')!;
     expect(section.open).toBe(false);
@@ -118,7 +118,7 @@ it('装配失败不能当成空清单，未知状态和原因不回显原始字�
     { ...catalog.tools[0], binding: 'conflict', state: 'unavailable' },
     { ...catalog.tools[1], binding: 'private-binding', state: 'private-state' },
   ] }));
-  open('装配清单');
+  open('组件与服务');
   expect((await screen.findByText('任务主题')).closest('details')!.textContent).toContain('装配失败');
   expect(screen.getByText('模型职责').closest('details')!.textContent).toContain('暂无登记');
   expect(screen.getByText(/任务派发校验失败/)).toBeTruthy();
@@ -133,7 +133,7 @@ it('装配失败不能当成空清单，未知状态和原因不回显原始字�
 it.each([403, 404, 503, 200])('刷新后拒绝、服务故障或响应缺项均清除上次装配结果 %s', async status => {
   let first = true;
   mount(() => first ? json(catalog) : json({ error: { message: 'private-error' } }, status));
-  open('装配清单');
+  open('组件与服务');
   await screen.findByText('近期有轮询');
   first = false;
   open('刷新清单');

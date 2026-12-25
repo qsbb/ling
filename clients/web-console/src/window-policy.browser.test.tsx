@@ -561,7 +561,8 @@ it('日志详情支持键盘展开，缓冲淘汰旧行后仍展开原消息', a
     items: [], cursor: 0, has_more: false, gap: false,
   })));
   await page.goto(address + '/logs?view=events');
-  await page.getByRole('link', { name: '本进程日志', exact: true }).click();
+  await page.getByRole('button', { name: '更多筛选' }).click();
+  await page.getByRole('link', { name: '本进程日志 →', exact: true }).click();
   expect(new URL(page.url()).search).toBe('?view=legacy');
   const row = page.getByTestId('logs-row').filter({ hasText: current.message });
   const summary = row.locator('summary');

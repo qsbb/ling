@@ -114,7 +114,7 @@ async function openSettings(
   await page.route('**/*', async (route) => {
     const url = new URL(route.request().url());
     const p = url.pathname;
-    if (!p.startsWith('/v1/')) return route.continue();
+    if (!p.startsWith('/v1/') && p !== '/readyz') return route.continue();
     const extra = extraApi?.(p);
     if (extra !== undefined) return route.fulfill(json(extra));
     if (p === '/v1/auth/me') {
@@ -167,7 +167,7 @@ async function overflowX(page: Page): Promise<number> {
 }
 
 describe('设置页布局', () => {
-  it('1440：2 列等宽，每格至少 500px 宽、箭头都在', async (ctx) => {
+  it('1440：账号卡片等宽，时区独占一行，跳转卡片有箭头', async (ctx) => {
     if (skip(ctx)) return;
     const page = await openSettings('/settings', { width: 1440, height: 900 }, '[data-testid="settings-card-timezone"]');
     const report = await page.evaluate(() => {
@@ -188,14 +188,10 @@ describe('设置页布局', () => {
       };
     });
 
-    // 每个网格都是两列（等宽，来自 repeat(2, minmax(0,1fr))）
-    expect(report.grids.length).toBe(2);
-    for (const template of report.grids) {
-      const widths = template.trim().split(/\s+/).map((v) => Number.parseFloat(v));
-      expect(widths.length, `网格不是两列：${template}`).toBe(2);
-      const [left = 0, right = 0] = widths;
-      expect(Math.abs(left - right)).toBeLessThan(2);
-    }
+    const widths = report.grids.map(template => template.trim().split(/\s+/).map(Number.parseFloat));
+    expect(widths.map(grid => grid.length).sort()).toEqual([1, 2]);
+    const [left = 0, right = 0] = widths.find(grid => grid.length === 2)!;
+    expect(Math.abs(left - right)).toBeLessThan(2);
 
     // 「基础运行」只留时区一格（视频模式已迁入 /settings/model），独占整行宽度
     const tiles = report.cards.filter((c) => c.key === 'timezone');
@@ -217,6 +213,7 @@ describe('设置页布局', () => {
   it('375：一列、不横向溢出、按钮不重叠', async (ctx) => {
     if (skip(ctx)) return;
     const page = await openSettings('/settings', { width: 375, height: 667 }, '[data-testid="settings-card-timezone"]');
+    await page.locator('.sys-tz summary').click();
     const report = await page.evaluate(() => {
       const grids = [...document.querySelectorAll<HTMLElement>('.settings-grid')].map(
         (grid) => getComputedStyle(grid).gridTemplateColumns,
@@ -1157,6 +1154,54 @@ describe('模型设置 · 职责分工', () => {
   }, TIMEOUT);
 });
 
+it('系统概览在窄屏和桌面展示性能表，查看趋势后返回原筛选', async ctx => {
+  if (skip(ctx)) return;
+  const items = Array.from({ length: 24 }, (_, i) => ({
+    turn_id: 'sample-' + i, created_at: new Date(1800000000000 + i * 30000).toISOString(),
+    attempt: 1, channel: i % 4 ? 'onebot' : 'web',
+    reply_wait_ms: i % 4 ? 1650 + i * 150 : null, first_delivery_ms: i % 4 ? 800 + i * 70 : null,
+    ttft_ms: 200 + i * 20, recall_ms: i * 2, llm_ms: 624 + i * 60, delivery_ms: i % 4 ? 57 : null,
+    total_ms: 1900 + i * 195,
+  }));
+  const query = { count: 200, median_ms: 1.782, p95_ms: 32.861, trend_ms: [2.1, 1.3, 2.6, 1.7] };
+  const acquire = { count: 41, median_ms: 0.296, p95_ms: 1.237, trend_ms: [0.1, 0.4, 0.2] };
+  const page = await openSettings('/logs', { width: 1440, height: 900 }, '.perf-db', path => {
+    if (path === '/readyz') return { status: 'ready', database: 'ok', backend: 'postgresql' };
+    if (path === '/v1/maintenance/overview') return {
+      database_timing: { query, acquire },
+      checks: [{ id: 'delivery_uncertain', title: '发送回执', status: 'warning', detail: '20 条' }],
+    };
+    if (path === '/v1/logs/performance') return { items };
+  });
+  page.setDefaultTimeout(5000);
+  const region = page.getByRole('region', { name: '近期性能' });
+  await region.getByText('查询中位数 1.782 ms').waitFor();
+  expect(await page.getByText('20 次发送结果待确认').isVisible()).toBe(true);
+  expect(await page.getByRole('link', { name: '查近期消息' }).getAttribute('href'))
+    .toBe('/logs?view=messages&symptom=uncertain');
+  for (const width of [1440, 390, 320]) {
+    await page.setViewportSize({ width, height: 880 });
+    expect(await overflowX(page)).toBeLessThanOrEqual(1);
+    await region.getByRole('button', { name: '查看明细' }).click();
+    for (const name of ['数据库耗时', '回复阶段耗时']) {
+      const table = region.getByRole('table', { name });
+      expect(await table.evaluate(el => el.getBoundingClientRect().right <= innerWidth)).toBe(true);
+      expect(await table.locator('td').evaluateAll(cells => cells.filter(cell => cell.scrollWidth > cell.clientWidth + 1)
+        .map(cell => cell.textContent))).toEqual([]);
+    }
+    expect(await overflowX(page)).toBeLessThanOrEqual(1);
+    await region.getByRole('button', { name: '收起明细' }).click();
+  }
+  await region.getByRole('button', { name: '查看明细' }).click();
+  await region.getByRole('button', { name: 'QQ' }).click();
+  await region.getByText('查看轮次趋势 →').click();
+  await page.getByRole('heading', { name: '等到回复趋势' }).waitFor();
+  expect(await page.getByRole('button', { name: 'QQ', pressed: true, exact: true }).isVisible()).toBe(true);
+  await page.goBack();
+  await region.getByRole('button', { name: 'QQ', pressed: true, exact: true }).waitFor();
+  await region.getByRole('table', { name: '回复阶段耗时' }).waitFor();
+}, TIMEOUT);
+
 describe('日常与系统导航', () => {
   for (const width of [1440, 375]) {
     it(`${width}：按旧名搜索、键盘直达和权限内排查`, async (ctx) => {
@@ -1170,14 +1215,15 @@ describe('日常与系统导航', () => {
       await page.keyboard.press('Control+k');
       await query.fill('第二条才回');
       await query.press('Enter');
-      await page.waitForURL('**/logs?view=messages');
+      await page.waitForURL('**/logs?view=messages&symptom=next');
+      await page.getByRole('button', { name: '第二条才回', pressed: true }).waitFor();
       await page.getByRole('heading', {name: '消息排查'}).first().waitFor();
       expect(await page.evaluate(() => document.documentElement.scrollWidth - innerWidth)).toBeLessThanOrEqual(1);
     }, TIMEOUT);
   }
 
   for (const width of [1440, 375]) {
-    it(`${width}：直达五条链路，切换菜单不重置或提交职责草稿`, async (ctx) => {
+    it(`${width}：分区记住上次页面，取消离开时不重置或提交职责草稿`, async (ctx) => {
       if (skip(ctx)) return;
       const config = modelSettings();
       const page = await openModelSettings(config, width, 'profiles');
@@ -1200,29 +1246,35 @@ describe('日常与系统导航', () => {
       expect(await model.getAttribute('aria-current')).toBe('page');
       expect(await dashboard.count()).toBe(0);
       expect(await menu.getByTestId('nav-extensions').isVisible()).toBe(true);
+      expect(await menu.getByTestId('nav-backup').count()).toBe(0);
+      await menu.getByRole('button', { name: '系统维护' }).click();
       expect(await menu.getByTestId('nav-backup').isVisible()).toBe(true);
       expect(await menu.getByTestId('nav-live').count()).toBe(0);
       expect(await menu.getByTestId('nav-dialogue').count()).toBe(0);
       expect(await menu.evaluate((el) => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(1);
       await page.screenshot({ path: `/tmp/ling-dev-nav-system-${width}.png` });
 
+      const modelUrl = page.url();
       await daily.click();
+      await page.waitForURL('**/dashboard');
+      await openMenu();
+      expect(await dashboard.getAttribute('aria-current')).toBe('page');
       expect(await daily.getAttribute('aria-pressed')).toBe('true');
       expect(await model.count()).toBe(0);
       expect(await menu.getByTestId('nav-live').isVisible()).toBe(true);
       expect(await menu.getByTestId('nav-desktop').isVisible()).toBe(true);
       expect(await menu.getByTestId('nav-extensions').count()).toBe(0);
       expect(await menu.getByTestId('nav-dialogue').isVisible()).toBe(true);
-      await dashboard.click();
-      await page.waitForURL('**/dashboard');
+      await menu.getByTestId('nav-persona').click();
+      await page.waitForURL('**/persona');
+      await page.reload();
       await openMenu();
-      expect(await dashboard.getAttribute('aria-current')).toBe('page');
-      expect(await daily.getAttribute('aria-pressed')).toBe('true');
       await system.click();
-      await page.waitForURL('**/logs');
-      if (mobile) await openMenu();
-      await model.click();
-      await page.waitForURL('**/settings/model');
+      await page.waitForURL(modelUrl);
+      await page.goBack();
+      await page.waitForURL('**/persona');
+      await page.goForward();
+      await page.waitForURL(modelUrl);
       await page.locator('[data-profile="life.action"]').waitFor();
       expect(await page.locator('.ms-role-group h3').allTextContents()).toEqual([
         '生活规划', '自主行为', '语言与互动', '反思记忆', '感知与语音',
@@ -1240,13 +1292,17 @@ describe('日常与系统导航', () => {
       await row.getByText('草稿预览').waitFor({ timeout: 5000 });
       const url = page.url();
       await openMenu();
+      const confirmation = page.waitForEvent('dialog').then(async dialog => {
+        const text = dialog.message();
+        await dialog.dismiss();
+        return text;
+      });
       await daily.click();
+      expect(await confirmation).toContain('放弃');
       expect(page.url()).toBe(url);
-      expect(await dashboard.isVisible()).toBe(true);
-      expect(await model.count()).toBe(0);
-      await page.screenshot({ path: `/tmp/ling-dev-nav-daily-${width}.png` });
-      await system.click();
+      await openMenu();
       expect(await model.getAttribute('aria-current')).toBe('page');
+      await system.click();
       if (mobile) await page.getByTestId('nav-close').click();
       expect(page.url()).toBe(url);
       expect(await select.inputValue()).toBe('studio::composer');
@@ -1254,10 +1310,15 @@ describe('日常与系统导航', () => {
       expect(await row.getByText('草稿预览').isVisible()).toBe(true);
       expect(writes).toEqual([]);
       expect(await overflowX(page)).toBeLessThanOrEqual(1);
+      await openMenu();
+      page.once('dialog', dialog => dialog.accept());
+      await daily.click();
+      await page.waitForURL('**/persona');
+      expect(writes).toEqual([]);
     }, TIMEOUT);
   }
 
-  it('普通成员仍有日志和设置入口，两个分区均不展示所有者专用功能', async (ctx) => {
+  it('普通成员仅有模型和设置入口，两个分区均不展示所有者专用功能', async (ctx) => {
     if (skip(ctx)) return;
     const page = await openSettings('/settings', { width: 1280, height: 900 }, '[data-testid="sidenav"]',
       (path) => path === '/v1/auth/me' ? {
@@ -1713,14 +1774,15 @@ describe('模型分工与场景选择', () => {
     page.setDefaultTimeout(4500);
     const ui = page.locator('.ms-routing');
     const button = ui.locator('.lx-top').getByRole('button', { name: /今日/ });
-    // 580 / 1500. Neither the mean of provider rates nor a share of total tokens.
-    expect(await button.innerText()).toContain('4 次');
-    expect(await button.innerText()).toContain('约 1,880 tokens');
-    expect(await button.innerText()).toContain('38.67%');
-    const lane = ui.locator('.lx-head').getByRole('button', { name: /今日/ });
+    const lane = ui.locator('.lx-head .lx-usage-summary');
     expect(await lane.innerText()).toContain('2 次');
     expect(await lane.innerText()).toContain('8%');
     await button.click();
+    const summary = ui.locator('.lx-usage-summary');
+    // 580 / 1500. Neither the mean of provider rates nor a share of total tokens.
+    expect(await summary.innerText()).toContain('4 次');
+    expect(await summary.innerText()).toContain('约 1,880 tokens');
+    expect(await summary.innerText()).toContain('38.67%');
     const providers = ui.getByRole('table', { name: '供应商' });
     const roles = ui.getByRole('table', { name: '职责' });
     const row = async (table: typeof providers, name: string) =>
@@ -1742,7 +1804,7 @@ describe('模型分工与场景选择', () => {
     await ui.getByRole('button', { name: '重新读取' }).click();
     await providers.getByText('0%', { exact: true }).waitFor();
     expect(await row(roles, '说话模型')).toEqual(['1', '120', '0%']);
-    expect(await button.innerText()).toContain('1 次');
+    expect(await summary.innerText()).toContain('1 次');
     const boundary = { calls: 1, cache_input_tokens: 32, cached_tokens: 1, cache_hit_ratio: 0.03125 };
     daily = {
       usage: { studio: { ...boundary, used_tokens: 37 } },
@@ -1750,7 +1812,7 @@ describe('模型分工与场景选择', () => {
     };
     await ui.getByRole('button', { name: '重新读取' }).click();
     await providers.getByText('3.13%', { exact: true }).waitFor();
-    expect(await button.innerText()).toContain('3.13%');
+    expect(await summary.innerText()).toContain('3.13%');
     expect(await row(roles, '说话模型')).toEqual(['1', '37', '3.13%']);
     daily = { usage: {}, profile_usage: [] };
     await ui.getByRole('button', { name: '重新读取' }).click();
@@ -1990,7 +2052,7 @@ describe('模型分工与场景选择', () => {
     await ui.locator('.lx-head h2').click();
     expect(await search.count()).toBe(0);
     await ui.getByRole('button', { name: '取消', exact: true }).click();
-    await ui.getByText('全部链路').click();
+    await ui.getByText('全部用途').click();
     expect(await ui.locator('.lx-chain:visible').count()).toBe(5);
     expect(writes).toHaveLength(0);
   }, TIMEOUT);
@@ -2036,7 +2098,7 @@ describe('模型分工与场景选择 · 保护未保存的更改', () => {
       provider_id: 'studio', model_id: 'custom-primary', fallback_provider_id: 'green', fallback_model_id: 'custom-backup',
     });
     await page.getByTestId('nav-daily').click();
-    await page.getByTestId('nav-dialogue').click();
+    expect(await page.getByTestId('nav-system').getAttribute('aria-pressed')).toBe('true');
     await ui.getByText('继续编辑').click();
     expect(await ui.getByRole('button', { name: /^首选模型，/ }).innerText()).toContain('custom-primary');
     await ui.getByRole('button', { name: '取消', exact: true }).click();
@@ -2057,7 +2119,7 @@ describe('模型分工与场景选择 · 保护未保存的更改', () => {
       return route.abort();
     });
     await page.route('**/v1/settings/config', route => ++reads === 1 ? route.abort() : route.fulfill(json(config)));
-    await ui.getByText('其他设置').click();
+    await ui.getByText('测试与日志').click();
     await ui.getByLabel('记录被拒绝的接入请求').uncheck();
     await ui.getByText('保存', { exact: true }).click();
     await ui.getByText('核对保存结果').waitFor();
@@ -2084,6 +2146,7 @@ describe('供应商管理', () => {
       return route.fulfill(json({ published_revision: ++config.revision }));
     });
     await ui.getByText('供应商管理').click();
+    await ui.locator('.pm-overview-row[data-provider="studio"] .pm-name').first().click();
     await ui.getByText('连接设置', { exact: true }).click();
     const daily = ui.getByLabel('日限额（tokens）');
     const output = ui.getByLabel('单次输出上限（tokens）');
@@ -2118,6 +2181,7 @@ describe('供应商管理', () => {
       return route.fulfill(json({ published_revision: ++config.revision }));
     });
     await ui.getByText('供应商管理').click();
+    await ui.locator('.pm-overview-row[data-provider="studio"] .pm-name').first().click();
     const on = ui.getByRole('switch', { name: '启用模型 swift' });
     const sibling = ui.getByRole('switch', { name: '启用模型 composer' });
     await on.click();
@@ -2227,6 +2291,7 @@ describe('供应商管理', () => {
     const { page } = await openDistribution(1260, false);
     const ui = page.locator('.ms-routing');
     await ui.getByText('供应商管理').click();
+    await ui.locator('.pm-overview-row[data-provider="studio"] .pm-name').first().click();
     await ui.getByLabel('设置模型 swift').click();
     expect(await ui.getByLabel('上下文窗口').isEditable()).toBe(false);
     expect(await ui.getByRole('switch').count()).toBe(0);

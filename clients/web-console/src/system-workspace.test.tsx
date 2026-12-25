@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, expect, it, vi } from 'vitest';
 import { SystemWorkspace, type SystemView } from './components/SystemWorkspace';
 import { formatLogTime } from './logs/model';
@@ -40,19 +40,20 @@ it('选择问题后只预检目标，确认只发送原令牌，重复查看不�
     });
     return json(task);
   });
-  fireEvent.click(await screen.findByText('预检影响'));
+  fireEvent.click(await screen.findByText('预览影响'));
   expect(await screen.findByText('仅修改一个窗口')).toBeTruthy();
-  expect(fetch.mock.calls.map(([url]) => url)).toEqual(['/v1/maintenance/overview', '/v1/maintenance/preview']);
-  expect(JSON.parse(String(fetch.mock.calls[1]?.[1].body))).toEqual({ action: issue.action, target: issue.target });
+  const posts = () => fetch.mock.calls.filter(([, init]) => init.method === 'POST');
+  expect(posts().map(([url]) => url)).toEqual(['/v1/maintenance/preview']);
+  expect(JSON.parse(String(posts()[0]?.[1].body))).toEqual({ action: issue.action, target: issue.target });
   fireEvent.click(screen.getByText('取消'));
-  expect(fetch).toHaveBeenCalledTimes(2);
-  fireEvent.click(screen.getByText('预检影响'));
+  expect(posts()).toHaveLength(1);
+  fireEvent.click(screen.getByText('预览影响'));
   const button = await screen.findByText('确认执行');
   fireEvent.click(button);
   fireEvent.click(button);
   expect((await screen.findByText('查看任务与核验 →')).getAttribute('href')).toBe('/settings/maintenance?view=tasks&task=task-1');
-  expect(fetch).toHaveBeenCalledTimes(4);
-  expect(JSON.parse(String(fetch.mock.calls[3]?.[1].body))).toEqual({ token: 'plan' });
+  expect(posts().map(([url]) => url)).toEqual(['/v1/maintenance/preview', '/v1/maintenance/preview', '/v1/maintenance/tasks']);
+  expect(JSON.parse(String(posts()[2]?.[1].body))).toEqual({ token: 'plan' });
   expect(screen.getByText('待核验')).toBeTruthy();
 });
 
@@ -75,7 +76,7 @@ it('任务只读加载，明确核验后才显示已核验', async () => {
 it('检查按分区显示，失联保留过期数据，权限撤销清空快照', async () => {
   let status = 200;
   mount('checks', '/settings/maintenance', () => json({ checks: [issue] }, status));
-  expect(await screen.findByText('消息与记忆')).toBeTruthy();
+  expect(await screen.findByText('消息与对话')).toBeTruthy();
   status = 503;
   fireEvent.click(screen.getByText('刷新'));
   expect(await screen.findByText(/数据已过期/)).toBeTruthy();
@@ -88,7 +89,7 @@ it('检查按分区显示，失联保留过期数据，权限撤销清空快照'
 
 it('管理员与普通账号都不能发起仅所有者可见的请求', async () => {
   const { fetch, rerender } = mount('overview', '/logs', () => json({}), 'admin');
-  expect(screen.getByText('消息排查 →')).toBeTruthy();
+  expect(screen.getByText('全部消息 →')).toBeTruthy();
   rerender(<SystemWorkspace user={{ ...owner, role: 'admin' }} view="tasks" />);
   expect(screen.getByText(/只有所有者可以/)).toBeTruthy();
   rerender(<SystemWorkspace user={{ ...owner, role: 'member' }} view="events" />);
@@ -113,7 +114,7 @@ it('第二条才回只查服务端已关联的邻居，投递未知单独筛选'
   expect(screen.getByText('同人下一条 →').getAttribute('href')).toBe('/logs?view=messages&entry=after');
   fireEvent.click(screen.getByText('发送不确定'));
   expect(screen.getByTestId('inbound-trace-row').dataset.messageId).toBe('uncertain');
-  expect(screen.getByText('关联日志 →').getAttribute('href')).toBe('/logs?view=events&turn_id=t');
+  expect(screen.getByText('本轮实时日志 →').getAttribute('href')).toBe('/logs?view=events&turn_id=t');
   expect(screen.getAllByText(formatLogTime(at))).toHaveLength(1);
 });
 
@@ -140,15 +141,15 @@ it('暂停冻结已读行，断线后按原游标补读并显示缺口', async (
     ] });
   });
   expect(await screen.findByText('消息1')).toBeTruthy();
-  fireEvent.click(screen.getByTestId('logs-pause'));
-  fireEvent.click(screen.getByTestId('logs-refresh'));
+  fireEvent.click(screen.getByText('暂停显示'));
+  fireEvent.click(screen.getByText('刷新'));
   expect(await screen.findByText(/数据已过期/)).toBeTruthy();
   expect(screen.getByText('消息1')).toBeTruthy();
-  fireEvent.click(screen.getByTestId('logs-refresh'));
+  fireEvent.click(screen.getByText('刷新'));
   expect(await screen.findByText(/部分记录缺失/)).toBeTruthy();
   expect(screen.getByText('1 条新事件')).toBeTruthy();
   expect(screen.queryByText('消息3')).toBeNull();
-  fireEvent.click(screen.getByTestId('logs-pause'));
+  fireEvent.click(screen.getByText('继续显示'));
   expect(await screen.findByText('消息3')).toBeTruthy();
   expect(fetch.mock.calls.slice(0, 3).map(([url]) => url)).toEqual([
     '/v1/logs/events?trace_id=test-id&limit=100',
@@ -205,9 +206,9 @@ it('群接收暂停时只引导到渠道核对，不显示补建或执行按钮'
     detail: '实例 default 未启用群消息接收', advice: '检查部署配置',
     action: null, target: null, href: '/extensions',
   }] }));
-  const link = await screen.findByRole('link', { name: /渠道与设备/ });
+  const link = await screen.findByRole('link', { name: /检查渠道/ });
   expect(link.getAttribute('href')).toBe('/extensions');
-  expect(screen.queryByText('预检影响')).toBeNull();
+  expect(screen.queryByText('预览影响')).toBeNull();
   expect(screen.queryByText('确认执行')).toBeNull();
 });
 
@@ -309,4 +310,90 @@ it('历史缺少调用证据时不读取当前设置补推断', async () => {
   const { fetch } = mount('messages', '/logs?view=messages&models=1&reference=old&attempt=2', () => json({ items: [] }));
   expect(await screen.findByText(/历史型号和结果未知/)).toBeTruthy();
   expect(fetch.mock.calls.map(([url]) => url)).toEqual(['/v1/logs/model-calls?reference=old&attempt=2']);
+});
+
+const database = {
+  query: { count: 122, median_ms: 0.457, p95_ms: 4, trend_ms: [0.2, 0.6] },
+  acquire: { count: 27, median_ms: 2, p95_ms: 7, trend_ms: [2, 3] },
+};
+
+it('系统概览按有效回执统计等待，切换渠道只影响回复样本', async () => {
+  const qq = { channel: 'onebot', created_at: at, first_delivery_ms: 1200, total_ms: 1800 };
+  mount('overview', '/logs', url => {
+    if (url.endsWith('overview')) return json({ checks: [], database_timing: database });
+    if (url === '/readyz') return json({ status: 'ready', database: 'ok', backend: 'postgresql' });
+    return json({ items: [
+      { ...qq, reply_wait_ms: 2900 }, { ...qq, reply_wait_ms: 8000 },
+      { ...qq, first_delivery_ms: null, reply_wait_ms: null }, qq,
+      { channel: 'web', ttft_ms: 0, total_ms: 2200, created_at: at },
+    ] });
+  });
+  await screen.findByText('查询中位数 0.457 ms');
+  expect(screen.getByText('等到回复').parentElement?.textContent).toContain('2.9 秒');
+  expect(screen.queryByRole('table')).toBeNull();
+  fireEvent.click(screen.getByRole('button', { name: '查看明细' }));
+  const table = within(screen.getByRole('table', { name: '回复阶段耗时' }));
+  const cells = (row: string) => within(screen.getByRole('row', { name: new RegExp(row) }))
+    .getAllByRole('cell').map(cell => cell.textContent).slice(-3);
+  expect(cells('等到回复')).toEqual(['2.9 秒', '8 秒', '2 / 5']);
+  expect(cells('首次投递')).toEqual(['1.2 秒', '1.2 秒', '3 / 5']);
+  fireEvent.click(screen.getByRole('button', { name: 'QQ' }));
+  expect(cells('等到回复')).toEqual(['2.9 秒', '8 秒', '2 / 4']);
+  expect(screen.getByText('查看轮次趋势 →').getAttribute('href')).toBe('/logs?view=performance&channel=qq&measure=reply_wait_ms');
+  fireEvent.click(screen.getByRole('button', { name: 'Web 对话' }));
+  expect(table.queryByText('等到回复')).toBeNull();
+  expect(cells('模型首正文')).toEqual(['0 ms', '0 ms', '1 / 1']);
+  expect(screen.getByText('查看轮次趋势 →').getAttribute('href')).toBe('/logs?view=performance&channel=web&measure=ttft_ms');
+  expect(cells('查询耗时')).toEqual(['0.457 ms', '4 ms', '122']);
+  expect(cells('获取连接')).toEqual(['2 ms', '7 ms', '27']);
+  fireEvent.click(screen.getByRole('button', { name: '收起明细' }));
+  expect(screen.getByText('模型首正文').parentElement?.textContent).toContain('0 ms');
+});
+
+it('没有明确就绪证据时状态未确认，刷新后单独显示数据库统计，撤权后清除', async () => {
+  let step = 0;
+  mount('overview', '/logs?metrics=full', url => {
+    if (url.endsWith('overview')) return json({ checks: [], database_timing: database }, step === 2 ? 403 : 200);
+    if (url === '/readyz') return json(step ? { status: 'ready', database: 'ok' } : { status: 'ready' });
+    return json({}, 503);
+  });
+  await screen.findByText('未确认');
+  expect(screen.queryByRole('table', { name: '数据库耗时' })).toBeNull();
+  expect(screen.getByText('耗时读取失败')).toBeTruthy();
+  step++;
+  fireEvent.click(screen.getByText('刷新'));
+  await screen.findByRole('table', { name: '数据库耗时' });
+  step++;
+  fireEvent.click(screen.getByText('刷新'));
+  await screen.findByText(/权限不足/);
+  expect(screen.queryByRole('table', { name: '数据库耗时' })).toBeNull();
+});
+
+it('选择群聊后才允许预览，切换目标丢弃原令牌', async () => {
+  const { fetch } = mount('overview', '/logs', url => {
+    if (url.endsWith('overview')) return json({ checks: ['a', 'b'].map(id => ({
+      ...issue, id: 'cursor_' + id, target: 'window-' + id, action: 'ensure_cursor',
+    })) });
+    if (url.endsWith('/preview')) return json({
+      token: 'first', title: '补建计划', impact: '只影响 a', expires_at: new Date(Date.now() + 60000).toISOString(),
+    });
+    return json({ items: [] });
+  });
+  fireEvent.click(await screen.findByText(/2 个群聊还没安排查看/));
+  expect(screen.queryByText('预览影响')).toBeNull();
+  fireEvent.click(screen.getByText('window-a'));
+  fireEvent.click(screen.getByText('预览影响'));
+  await screen.findByText('只影响 a');
+  fireEvent.click(screen.getByText('window-b'));
+  expect(screen.queryByText('确认执行')).toBeNull();
+  expect(screen.queryByText('只影响 a')).toBeNull();
+  const posts = fetch.mock.calls.filter(([, init]) => init.method === 'POST');
+  expect(posts).toHaveLength(1);
+  expect(JSON.parse(String(posts[0]?.[1].body))).toEqual({ action: 'ensure_cursor', target: 'window-a' });
+});
+
+it('管理员可以排查消息，空列表不引导到所有者的接入设置', async () => {
+  mount('messages', '/logs?view=messages', () => json({ items: [] }), 'admin');
+  await screen.findByText(/没有找到入站记录/);
+  expect(screen.queryByText('查看渠道与设备 →')).toBeNull();
 });

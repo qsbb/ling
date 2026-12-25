@@ -13,7 +13,7 @@ import { AlertIcon, ArrowLeftIcon, RefreshIcon } from './Icons';
 import '../settings.css';
 
 interface SettingsHubProps {
-  onBack: () => void;
+  onBack?: () => void;
   onOpen: (path: string) => void;
 }
 
@@ -55,7 +55,7 @@ export interface SettingsSection {
 
 const CARD_BADGES: Partial<Record<string, string>> = {
   privacy: '权限清单',
-  account: '登录凭据',
+
 };
 
 export const SETTINGS_GROUPS: readonly SettingsGroup[] = [
@@ -68,14 +68,14 @@ export const SETTINGS_GROUPS: readonly SettingsGroup[] = [
         key: 'privacy',
         taxonomyKey: 'privacy',
         label: '权限与隐私',
-        verb: '谁能看到什么：同意、撤回、有效期。撤回后新数据不再采集。',
+        verb: '查看和撤回你授予的权限。',
         path: '/settings/privacy',
         testid: 'open-privacy',
       },
       {
         key: 'account',
         label: '登录名与密码',
-        verb: '改你自己的登录凭据；改完其它设备上的登录会失效。不改她的人设。',
+        verb: '修改密码会让其他设备退出登录。',
         path: '/settings/account',
         testid: 'open-account',
       },
@@ -104,12 +104,12 @@ function buildSettingsSections(): readonly SettingsSection[] {
       cards: [
         {
           key: 'timezone',
-          label: '你在哪个时区',
-          verb: '「今天」的边界、免打扰时段、每日限额都按它算。',
+          label: '时区',
+          verb: '你的本地时区影响日期和免打扰时段。',
           path: '',
           testid: 'settings-card-timezone',
           tile: 'timezone',
-          badge: '即时生效',
+
         },
       ],
     },
@@ -128,10 +128,6 @@ export function settingsSections(): readonly SettingsSection[] {
   return SETTINGS_SECTIONS;
 }
 
-const MOVED_HINT = [
-  { label: '记忆与学习', path: '/memory?tab=settings' },
-  { label: '生活节奏', path: '/world?tab=rhythm' },
-];
 
 export interface TimezoneFormProps {
   draft: string;
@@ -160,15 +156,15 @@ export function TimezoneForm({
   onSave,
   onReset,
 }: TimezoneFormProps) {
-  const sourceText =
-    source === 'preference'
-      ? `你自己设的：${effective}。存数据库里，重启和回滚都不变。`
-      : source === 'env'
-        ? `来自环境变量 LING_USER_TIMEZONE=${env ?? ''}。填一个就以你为准。`
-        : `没有设置过，用默认值 ${effective}。填一次就以你为准。`;
-
+  const sourceDetail = source === 'preference'
+    ? `你自己设的：${effective}。重启和回滚都不变。`
+    : source === 'env' ? `来自环境变量 LING_USER_TIMEZONE=${env ?? ''}。填一个就以你为准。`
+    : `没有设置过，使用默认值 ${effective}。`;
+  const sourceText = source === 'preference' ? '个人设置' : source === 'env' ? '服务设置' : '默认时区';
   return (
     <section className="settings-tile settings-tile--timezone" data-settings-group="local-time">
+      <details className="sys-tz">
+        <summary><strong>{effective}</strong> · {sourceText}　<span>修改</span></summary>
       <form
         onSubmit={(event) => {
           event.preventDefault();
@@ -193,7 +189,7 @@ export function TimezoneForm({
                 <option key={tz} value={tz} />
               ))}
             </datalist>
-            <span className="field__label">{sourceText}</span>
+            <span className="field__label">{sourceDetail}</span>
           </label>
         </div>
 
@@ -201,7 +197,7 @@ export function TimezoneForm({
           <button
             type="submit"
             className="button button--primary button--small"
-            disabled={saving}
+            disabled={saving || !dirty}
             data-testid="settings-timezone-save"
           >
             {saving ? '保存中…' : '保存时区'}
@@ -209,11 +205,11 @@ export function TimezoneForm({
           <button
             type="button"
             className="button button--small"
-            disabled={saving}
+            disabled={saving || source!=='preference'}
             data-testid="settings-timezone-reset"
             onClick={onReset}
           >
-            清空（回退默认）
+            恢复默认
           </button>
           <span className="settings-tile__note">
             {dirty ? '有未保存的改动' : '保存即生效，不走草稿/发布'}
@@ -229,6 +225,7 @@ export function TimezoneForm({
           </div>
         </div>
       ) : null}
+    </details>
     </section>
   );
 }
@@ -460,14 +457,11 @@ export function SettingsHub({ onBack, onOpen }: SettingsHubProps) {
         <div className="settings-page__head-top">
           <div className="settings-page__title-row">
             <h1 className="page__title">个人设置</h1>
-            <button type="button" className="back-link settings-hub__back" onClick={onBack}>
-              <ArrowLeftIcon /> 返回聊天
-            </button>
+            {onBack && <button type="button" className="back-link settings-hub__back" onClick={onBack}>
+              <ArrowLeftIcon /> 返回系统
+            </button>}
           </div>
         </div>
-        <p className="page__hint settings-page__subtitle">
-          管理你的本地时区、权限与登录方式。
-        </p>
       </header>
 
 
@@ -495,13 +489,10 @@ export function SettingsHub({ onBack, onOpen }: SettingsHubProps) {
             className={`settings-group ${
               section.key === 'about-her' ? 'settings-group--runtime' : 'settings-group--ops'
             }`}
+            aria-label={section.title}
             data-settings-group={section.key}
             data-settings-layer={section.key === 'about-her' ? 'runtime' : 'operations'}
           >
-            <div className="settings-group__head">
-              <h2 className="settings-group__title">{section.title}</h2>
-              <p className="settings-group__note">{section.note}</p>
-            </div>
             <div className="settings-grid">
               {section.cards.map((spec) => (
                 <SettingsCard
@@ -523,18 +514,6 @@ export function SettingsHub({ onBack, onOpen }: SettingsHubProps) {
         ))}
       </div>
 
-      <p className="page__hint settings-page__footnote">
-        也可前往
-        {MOVED_HINT.map((item, index) => (
-          <span key={item.path}>
-            {index > 0 ? '、' : ''}
-            <button type="button" className="link-button" onClick={() => onOpen(item.path)}>
-              {item.label}
-            </button>
-          </span>
-        ))}
-        。
-      </p>
     </section>
   );
 }

@@ -27,7 +27,7 @@ import { SettingsHub } from './components/SettingsHub';
 import { SettingsPage } from './components/SettingsPage';
 import { TestModeBanner } from './components/TestModeBanner';
 import { AlertIcon, LogoutIcon, MenuIcon, NavIcon } from './components/Icons';
-import { NavDrawer, Sidenav, activeNavId } from './components/Navigation';
+import { NavDrawer, Sidenav, activeNavId, useAreaNavigation } from './components/Navigation';
 import { useNarrowLayout, useNavExpanded, useOverlay } from './shell';
 // 总览页的布局补丁单独成文件：styles.css 由并行任务在改，不去挤那份文件。
 import './dashboard.css';
@@ -55,6 +55,7 @@ type AuthState =
  */
 export function mainPage(props: MainPageProps): ReactElement {
   const { route, user, sidebarOpen, onCloseSidebar, onTestMode, onUserChange, onLogout, onGo } = props;
+  const goSystem = () => onGo(user.role === 'owner' || user.role === 'admin' ? '/logs' : '/settings');
   const goSettings = () => onGo(routePath({ name: 'settings' }));
   const goChat = () => onGo(routePath({ name: 'chat', sessionId: null }));
 
@@ -90,7 +91,7 @@ export function mainPage(props: MainPageProps): ReactElement {
       return <LifeNowPage onBack={goChat} liveActivity={props.liveActivity} practiceOwner={user.role === 'owner'} />;
     case 'extensions':
       return user.role === 'owner'
-        ? <ExtensionsPage onBack={goChat} siteUrl={props.siteUrl} />
+        ? <ExtensionsPage onBack={goSystem} siteUrl={props.siteUrl} />
         : <ForbiddenPage title="扩展与渠道" detail="扩展与渠道由所有者管理。" onGo={onGo} />;
     case 'live':
       return user.role === 'owner' && props.live ? (
@@ -98,12 +99,12 @@ export function mainPage(props: MainPageProps): ReactElement {
           onGo={onGo} onStop={props.onStopLive ?? (() => undefined)} />
       ) : <ForbiddenPage title="直播控制台" detail="直播控制台由所有者管理。" onGo={onGo} />;
     case 'settings':
-      return <SettingsHub onBack={goChat} onOpen={onGo} />;
+      return <SettingsHub onBack={user.role === 'member' ? undefined : goSystem} onOpen={onGo} />;
     case 'dialogue':
       return user.role === 'owner' ? <DialoguePage onBack={goChat} />
         : <ForbiddenPage title="对话设置" detail="对话设置由所有者管理。" onGo={onGo} />;
     case 'model':
-      return <SettingsPage owner={user.role === 'owner'} onBack={goSettings} onTestMode={onTestMode} />;
+      return <SettingsPage owner={user.role === 'owner'} onBack={goSystem} onTestMode={onTestMode} />;
     case 'memory':
       return <MemoryPage user={user} />;
     case 'memoryGraph':
@@ -141,16 +142,16 @@ export function mainPage(props: MainPageProps): ReactElement {
     case 'relationships':
       return <IdentityPage onBack={goChat} viewer={user} />;
     case 'about':
-      return <AboutPage onBack={goSettings} user={user} />;
+      return <AboutPage onBack={goSystem} user={user} />;
     case 'backup':
       return user.role === 'owner'
-        ? <BackupRestorePage onBack={goSettings} />
+        ? <BackupRestorePage onBack={goSystem} />
         : <ForbiddenPage title="备份与恢复" detail="备份与恢复由所有者管理。" onGo={onGo} />;
     case 'connectors':
-      return user.role === 'owner' ? <ConnectorsPage onBack={goSettings} />
+      return user.role === 'owner' ? <ConnectorsPage onBack={goSystem} />
         : <ForbiddenPage title="渠道与设备" detail="渠道与设备由所有者管理。" onGo={onGo} />;
     case 'plugins':
-      return user.role === 'owner' || user.role === 'admin' ? <ExternalPluginsPage onBack={goSettings} showToolStatus={user.role === 'admin'} />
+      return user.role === 'owner' || user.role === 'admin' ? <ExternalPluginsPage onBack={goSystem} showToolStatus={user.role === 'admin'} />
         : <ForbiddenPage title="外部插件" detail="外部插件由管理员或所有者管理。" onGo={onGo} />;
     case 'persona':
       return <PersonaPage owner={user.role === 'owner'} onBack={goChat} />;
@@ -405,6 +406,8 @@ export function AppShell({
     [overlay],
   );
 
+  const onArea = useAreaNavigation(user, onGo);
+
   // 路由变化自动关闭浮层。带上 sessionId：`/s/a → /s/b` 也算换页。
   const isConversationPage = route.name === 'chat' || route.name === 'agentChat';
   const routeKey = isConversationPage ? `${route.name}:${route.sessionId ?? ''}` : route.name;
@@ -518,6 +521,7 @@ export function AppShell({
         {narrow ? null : (
           <Sidenav
             active={active}
+            onArea={onArea}
             expanded={nav.expanded}
             version={version}
             owner={showLiveEntry}
@@ -553,6 +557,7 @@ export function AppShell({
         <NavDrawer
           open={overlay.active === 'nav'}
           active={active}
+          onArea={onArea}
           version={version}
           owner={showLiveEntry}
           admin={user.role === 'admin'}

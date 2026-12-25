@@ -368,7 +368,7 @@ export function FieldControl({
           value={draft.items.join('\n')}
           rows={Math.min(6, Math.max(3, draft.items.length + 1))}
           placeholder={
-            preset?.control === 'list' ? preset.placeholder : '每行一项（例如 QQ 号）。留空 = 回退到默认'
+            key === 'LING_ACCESS_GROUPS' ? '每行一个群标识。清空后回退到默认值。' : preset?.control === 'list' ? preset.placeholder : '每行一项（例如 QQ 号）。留空 = 回退到默认'
           }
           spellCheck={false}
           onChange={(event) =>
@@ -497,7 +497,7 @@ export function FieldRow({
         htmlFor={cleared ? undefined : id}
         title={preset && preset.label !== field.label ? `${field.label}（${key}）` : key}
       >
-        {preset?.label ?? field.label}
+        {key === 'LING_ACCESS_MODE' ? '访问方式' : key === 'LING_ACCESS_GROUPS' ? '群聊名单' : key === 'LING_ACCESS_LIST' ? '发送者名单' : preset?.label ?? field.label}
       </label>
       {hint ? (
         <p
@@ -1137,7 +1137,7 @@ export function ConnectorCard({
                   );
               }} />
 
-              <div className="connector-form__actions" role="group" aria-label="保存">
+        <div className="connector-form__actions" role="group" aria-label="保存">
                 <button
                   type="submit"
                   className="button button--primary button--small"
@@ -1234,6 +1234,12 @@ export function AccessCard({
   const groupsField = group.fields.find((field) => field.key === 'LING_ACCESS_GROUPS');
   const groups = groupsField ? listValueOf(groupsField) : [];
   const activeMode = mode ? textValueOf(mode) || 'off' : null;
+  const draftMode = form.draft.LING_ACCESS_MODE;
+  const listMode = draftMode?.kind === 'select' || draftMode?.kind === 'text' ? draftMode.value : activeMode;
+  const [inspect, showLists] = useState(false);
+  const listsPending = ['LING_ACCESS_LIST','LING_ACCESS_GROUPS'].some(key => Object.hasOwn(change.change.set,key) || change.change.clear.includes(key));
+  const foldable = compact && listMode === 'off' && !form.fieldError && !listsPending;
+  const folded = foldable && !inspect;
   return (
     <section
       className="connector-card connector-card--neutral"
@@ -1252,7 +1258,7 @@ export function AccessCard({
         </span>
       </div>
       <p className="connector-card__hint">
-        以下名单在支持访问限制的消息渠道间共享。
+        名单供支持访问限制的渠道共用。
       </p>
       <p className="connector-card__reason" data-testid="connector-access-reason">
         <strong>当前生效：</strong>
@@ -1278,6 +1284,7 @@ export function AccessCard({
         <ul className="connector-fields">
           {group.fields.map((field) => {
             const key = field.key || field.name;
+            if (folded && (key==='LING_ACCESS_LIST' || key==='LING_ACCESS_GROUPS')) return null;
             return (
               <FieldRow
                 key={key}
@@ -1292,19 +1299,20 @@ export function AccessCard({
             );
           })}
         </ul>
+        {foldable && <button className="ghost-button" type="button" aria-expanded={!folded} onClick={()=>showLists(!inspect)}>{folded?'查看未启用的名单':'收起名单'}</button>}
         <div className="connector-form__actions" role="group" aria-label="保存">
           <button
             type="submit"
             className="button button--primary button--small"
-            disabled={!editable || form.saving}
+            disabled={!editable || form.saving || !change.dirty}
             data-testid="connector-access-save"
           >
-            {form.saving ? '保存中…' : '保存并生效'}
+            {form.saving ? '保存中…' : '保存访问范围'}
           </button>
           <button
             type="button"
             className="button button--small"
-            disabled={!editable || form.saving}
+            style={{display:change.dirty?'':'none'}} disabled={!editable || form.saving}
             data-testid="connector-access-revert"
             onClick={form.onResetDraft}
           >
@@ -1381,7 +1389,7 @@ function ConnectionFields({ connector, instanceId, form, area, enabled }: {
     {connector.editable && <div className="ch-actions">
       {dirty && <button type="button" className="ch-text" disabled={form.saving} onClick={form.onResetDraft}>撤销修改</button>}
       <button className="ch-button" data-testid={`connector-${connector.id}-save`}
-        disabled={!dirty || !editable || form.saveDisabled}>{form.saving ? '保存中…' : '保存设置'}</button>
+        disabled={!dirty || !editable || form.saveDisabled}>{form.saving ? '保存中…' : area === 'access' ? '保存账号权限' : '保存设置'}</button>
     </div>}
   </form>;
 }
@@ -1978,7 +1986,7 @@ export function ConnectorsPage({ onBack, embedded = false, area = 'connections' 
       ) : (
         <>
           <button type="button" className="back-link" onClick={onBack}>
-            <ArrowLeftIcon /> 返回设置
+            <ArrowLeftIcon /> 返回系统
           </button>
 
           <div className="connectors-page__head">

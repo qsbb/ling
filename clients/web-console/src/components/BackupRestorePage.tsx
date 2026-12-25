@@ -8,6 +8,7 @@ import {
 } from '../backupSchedule';
 import { explainError } from '../errors';
 import { ArrowLeftIcon } from './Icons';
+import { Link } from './system/common';
 import '../settings.css';
 import './backup-restore.css';
 
@@ -128,15 +129,22 @@ export function BackupRestorePage({ onBack }: { onBack: () => void }) {
     <section className="page page--narrow backup-page" data-testid="backup-restore-page">
       <header className="page__head">
         <button type="button" className="back-link" onClick={onBack}>
-          <ArrowLeftIcon /> 返回设置
+          <ArrowLeftIcon /> 返回系统
         </button>
         <h1 className="page__title">备份与恢复</h1>
-        <p className="page__subtitle">创建完整归档、设置每日自动备份或导入已有备份。</p>
       </header>
 
       <div className="backup-page__body">
         <section className="card">
-          <div className="backup-page__actions">
+          <h2 className="card__title">备份状态</h2>
+          {status && !status.available && !working ? (
+            <p className="backup-page__status" role="status">
+              备份服务暂时不可用。现在无法创建、导入或调整备份计划。
+              <Link to="/settings/about">检查更新服务 →</Link>
+            </p>
+          ) : null}
+          {status?.available && !working && <p>{status.archives.length ? '最近备份于 ' + archiveTime([...status.archives].sort((a,b) => Date.parse(b.created_at)-Date.parse(a.created_at))[0]!) : '备份服务可用。'}</p>}
+          {status?.available && <div className="backup-page__actions">
             <button
               type="button"
               className="button button--primary"
@@ -171,12 +179,7 @@ export function BackupRestorePage({ onBack }: { onBack: () => void }) {
                 }
               }}
             />
-          </div>
-          {status && !status.available && !working ? (
-            <p className="backup-page__status" role="status">
-              宿主备份程序未运行
-            </p>
-          ) : null}
+          </div>}
           {last ? (
             <p className="backup-page__status" role="status">
               {last.action === 'create' ? '备份' : '恢复'} · {jobLabels[last.status]}
@@ -197,7 +200,7 @@ export function BackupRestorePage({ onBack }: { onBack: () => void }) {
 
         <section className="card backup-page__schedule" aria-label="每日备份">
           <h2 className="card__title">每日备份</h2>
-          <div className="backup-page__schedule-controls">
+          {status?.available && <div className="backup-page__schedule-controls">
             <label className="backup-page__schedule-toggle">
               <input
                 type="checkbox"
@@ -227,9 +230,10 @@ export function BackupRestorePage({ onBack }: { onBack: () => void }) {
                 ))}
               </select>
             </label>
-          </div>
+          </div>}
           <p className="card__hint" role="status">
-            {describeSchedule(schedule)}
+            {!status?.schedule ? '暂时无法确认备份计划。' : !status.available ? (schedule.enabled ? '原计划为' + describeSchedule(schedule) + '，请核对运行结果。' : '未启用自动备份。') :
+             schedule.enabled ? '按 UTC 时间运行。更改后立即保存。' : '自动备份已关闭。更改后立即保存。'}
           </p>
           {scheduleError ? (
             <p className="field__error" role="alert">
@@ -270,7 +274,7 @@ export function BackupRestorePage({ onBack }: { onBack: () => void }) {
           </section>
         ) : null}
 
-        <section className="card" aria-label="备份归档">
+        {(!!status?.archives.length || status?.available) && <section className="card" aria-label="备份归档">
           <h2 className="card__title">备份文件</h2>
           <ul className="backup-page__archives" aria-label="备份文件">
             {status?.archives.map((archive) => (
@@ -297,8 +301,8 @@ export function BackupRestorePage({ onBack }: { onBack: () => void }) {
               </li>
             ))}
           </ul>
-          {status?.archives.length === 0 ? <p className="card__hint">暂无备份文件</p> : null}
-        </section>
+          {status?.available && status.archives.length === 0 ? <p className="card__hint">暂无备份文件</p> : null}
+        </section>}
       </div>
     </section>
   );

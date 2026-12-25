@@ -76,7 +76,7 @@ export function AccountPage({ username, onBack, onRenamed, onLogout }: AccountPa
     <section className="page page--narrow">
       <header className="page__head">
         <button type="button" className="back-link" onClick={onBack}>
-          <ArrowLeftIcon /> 返回设置
+          <ArrowLeftIcon /> 返回个人设置
         </button>
         <h1 className="page__title">账号</h1>
         <p className="page__subtitle">这里的改动只影响你的登录，不改她的人设。</p>

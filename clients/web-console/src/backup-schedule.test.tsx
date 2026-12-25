@@ -83,7 +83,7 @@ describe('每日备份日程', () => {
     const select = box.getByLabelText('时间') as HTMLSelectElement;
     expect(select.value).toBe('3');
     expect(select.disabled).toBe(true);
-    expect(box.getByText('未启用（03:00 UTC 不会自动备份）')).toBeTruthy();
+    expect(box.getByText('自动备份已关闭。更改后立即保存。')).toBeTruthy();
   });
 
   it('停用状态下打开开关：只发 {enabled:true, hour_utc:<当前值>}', async () => {
@@ -97,7 +97,7 @@ describe('每日备份日程', () => {
     });
     expect(scheduleSaves(calls)[0]?.body).toEqual({ enabled: true, hour_utc: 3 });
     await waitFor(() => {
-      expect(box.getByText('每天 03:00 UTC 自动备份一次')).toBeTruthy();
+      expect(box.getByText('按 UTC 时间运行。更改后立即保存。')).toBeTruthy();
     });
   });
 
@@ -123,7 +123,7 @@ describe('每日备份日程', () => {
       });
       expect(scheduleSaves(calls).at(-1)?.body).toEqual({ enabled: true, hour_utc: hour });
       await waitFor(() => {
-        expect(box.getByText(`每天 ${String(hour).padStart(2, '0')}:00 UTC 自动备份一次`)).toBeTruthy();
+        expect((box.getByLabelText('时间') as HTMLSelectElement).value).toBe(String(hour));
       });
     }
   });
@@ -135,15 +135,14 @@ describe('每日备份日程', () => {
     expect(((await box.findByLabelText('时间')) as HTMLSelectElement).disabled).toBe(true);
   });
 
-  it('宿主不可用：开关禁用，并说明原因（后端保存会 503）', async () => {
+  it('宿主不可用时隐藏写入控件并说明原因', async () => {
     installFetch({ status: () => status({ available: false }) });
     render(<BackupRestorePage onBack={() => {}} />);
     const box = await scheduleSection();
-    const toggle = (await box.findByLabelText('每天自动备份')) as HTMLInputElement;
-    await waitFor(() => {
-      expect(toggle.disabled).toBe(true);
-    });
-    expect(screen.getAllByText('宿主备份程序未运行').length).toBeGreaterThan(0);
+    await screen.findByText(/备份服务暂时不可用/);
+    expect(box.queryByLabelText('每天自动备份')).toBeNull();
+    expect(box.queryByLabelText('时间')).toBeNull();
+    expect(screen.queryByText('创建完整备份')).toBeNull();
   });
 
   it('保存失败（503）：显示原因，不改显示值', async () => {
@@ -168,7 +167,7 @@ describe('每日备份日程', () => {
     });
     const alerts = await box.findAllByRole('alert');
     expect(alerts.some((node) => (node.textContent ?? '').includes('宿主'))).toBe(true);
-    expect(box.getByText('未启用（03:00 UTC 不会自动备份）')).toBeTruthy();
+    expect(box.getByText('自动备份已关闭。更改后立即保存。')).toBeTruthy();
   });
 
   it('已经有 scheduled-* 任务时，页面照常展示最近一条，且不会因为渲染去写日程', async () => {

@@ -142,7 +142,7 @@ export function McpServersPanel(): React.ReactElement {
             <span className="ep-list__count">{servers.length}</span>
           </h2>
           <p className="page__hint">
-            只启用你信任的工具。勾选「需确认」后，所有者可在「通用能力 → 最近活动」核对参数再执行。
+            只启用你信任的工具。勾选「需确认」后，所有者可在「工具活动 → 最近活动」核对参数再执行。
           </p>
         </div>
         <button

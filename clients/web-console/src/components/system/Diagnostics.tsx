@@ -1,15 +1,16 @@
 import { Fragment, useCallback, useEffect, useRef, useState } from 'react';
+import { ChevronIcon } from '../Icons';
 import { copyPlainText } from '../../clipboard';
 import { navigate } from '../../route';
 import { system, type Diagnostic, type DiagnosticPage, type DiagnosticView } from './client';
 import {
-  dateText, eventsPath, failure, Header, historyPath, incidentsPath, jobsPath, Link,
-  messagesPath, Notice, performancePath, requestsPath, shortId, Split, useRead,
+  dateText, failure, Header, historyPath, incidentsPath, jobsPath, Link,
+  messagesPath, Notice, performancePath, requestsPath, shortId, RecordTabs, Split, useRead,
 } from './common';
 import { callsPath } from './ModelCalls';
 
 const paths = { calls: requestsPath, tasks: jobsPath, incidents: incidentsPath, events: historyPath };
-const titles = { calls: '调用记录', tasks: '后台任务', incidents: '异常汇总', events: '历史查询' };
+const titles = { calls: '调用记录', tasks: '后台运行记录', incidents: '事件日志', events: '事件日志' };
 const domains: Record<string, string> = {
   model: '模型', tool: '工具', speech: '语音', media: '多媒体', memory: '记忆与检索', platform: '平台',
   task: '任务', service: '服务运行', maintenance: '维护更新', activity: '自主活动', dialogue: '对话', api: '接口',
@@ -31,7 +32,7 @@ const advanced = {
   model_id: '模型编号', provider_id: '供应商编号', ...ids,
 };
 const filterKeys = ['since', 'until', 'service', 'domain', 'outcome', 'level', 'q', ...Object.keys(advanced), 'group'];
-const filterNames: Record<string, string> = { level: '最低级别', ...advanced };
+const filterNames: Record<string, string> = { group:'异常组', level: '最低级别', service:'服务', domain:'能力', since:'从', until:'至', ...advanced };
 const service = (row: Diagnostic) => row.process === 'api' ? 'API' : row.process === 'worker' ? 'Worker' : row.process;
 const domain = (row: Diagnostic) => domains[row.domain] ?? row.domain;
 const outcome = (row: Diagnostic) => outcomes[row.outcome] ?? row.outcome;
@@ -76,7 +77,12 @@ function Search({ path, filters }: { path: string; filters: Record<string, strin
   const [invalid, setInvalid] = useState(false);
   const [more, show] = useState(false);
   const active = Object.entries(filters).filter(([key]) => key in filterNames);
-  return <form className="sys-controls diag-query" autoComplete="off" onSubmit={e => {
+  const [used, changeKeys] = useState(() => Object.keys(filters).filter(key => key in advanced));
+  const [draft, setDraft] = useState(false);
+  const field = (key: string) => advanced[key as keyof typeof advanced];
+  const label = (key: string, value: string) => key === 'domain' ? domains[value] : key === 'level' ? levels[value] :
+    key === 'since' || key === 'until' ? dateText(value) : shortId(value);
+  return <form className="sys-controls diag-query" autoComplete="off" onChange={()=>setDraft(true)} onSubmit={e => {
     e.preventDefault();
     const query: Record<string, string> = {};
     for (const [key, input] of new FormData(e.currentTarget)) {
@@ -89,44 +95,61 @@ function Search({ path, filters }: { path: string; filters: Record<string, strin
       delete query.until;
     }
     if (query.since && query.until && query.since >= query.until) {
-      setInvalid(true);
+      show(true); setInvalid(true);
       return;
     }
     setInvalid(false);
     navigate(destination(path, query));
   }}>
-    <div className="diag-filters">
-      <Select name="service" label="服务" values={{ api: 'API', worker: 'Worker' }} selected={filters.service} />
-      <Select name="domain" label="能力" values={domains} selected={filters.domain} />
-      <Select name="outcome" label="结果" values={outcomes} selected={filters.outcome} />
+    {filters.group && <input type="hidden" name="group" value={filters.group}/>}
+    <div className="diag-quick">
       <input type="search" aria-label="关键词" name="q" maxLength={128} defaultValue={filters.q} placeholder="搜索事件、任务或编号" />
-      <button type="button" className="ghost-button" aria-expanded={more} onClick={() => show(!more)}>更多筛选 {more ? '−' : '+'}</button>
-      <button type="submit" className="button button--small">查询</button>
-      <button className="ghost-button" type="reset" onClick={() => {
+      <Select name="outcome" label="结果" values={outcomes} selected={filters.outcome} />
+      <button type="button" className="btn" aria-expanded={more} onClick={()=>show(!more)}>{more?'收起筛选':'更多筛选'}</button>
+      <button type="submit" className="btn sys-submit">查询</button>
+      {(draft || !!Object.keys(filters).length || !!used.length) && <button className="ghost-button" type="reset" onClick={()=>{
         if (Object.keys(filters).length) navigate(path);
-        show(false);
-        setInvalid(false);
-      }}>重置</button>
+        show(false);changeKeys([]);setDraft(false);setInvalid(false);
+      }}>重置</button>}
     </div>
-    <div className="sys-actions diag-time">
-      {(['since', 'until'] as const).map(name => <label key={name}>{name === 'since' ? '从' : '至'}
-        <input type="datetime-local" name={name} step="1" defaultValue={localTime(filters[name])} />
-      </label>)}
-      {[[1, '近 1 小时'], [24, '近 24 小时'], [168, '近 7 天']].map(([hours, text]) =>
-        <button key={text} type="submit" data-hours={hours} className="sys-link">{text}</button>)}
-    </div>
-    {!more && !!active.length && <div className="sys-actions">
-      {active.map(([key, value]) => <Link key={key} to={destination(path, { ...filters, [key]: '' })}>
-        {filterNames[key]} · {key === 'level' ? levels[value] : shortId(value)} ×
+    {!more && !!active.length && <div className="sys-actions diag-active">
+      {active.map(([key,value])=><Link key={key} to={destination(path,{...filters,[key]:''})}>
+        {filterNames[key]} · {label(key,value)} ×
       </Link>)}
     </div>}
-    <div className="diag-advanced" hidden={!more}>
-      <Select name="level" label="级别" values={{ info: '信息及以上', warning: '警告及以上', error: '错误' }} selected={filters.level} />
-      {Object.entries(advanced).map(([key, label]) => <input type="search" name={key} key={key}
-        defaultValue={filters[key]} maxLength={128} aria-label={label} placeholder={label} />)}
+    <div className="diag-more" hidden={!more}>
+      <div className="sys-actions">
+        <Select name="service" label="服务" values={{api:'API',worker:'Worker'}} selected={filters.service}/>
+        <Select name="domain" label="能力" values={domains} selected={filters.domain}/>
+        <Select name="level" label="级别" values={{info:'信息及以上',warning:'警告及以上',error:'错误'}} selected={filters.level}/>
+      </div>
+      <div className="sys-actions diag-time">
+        {(['since','until'] as const).map(name=><label key={name}>{name==='since'?'从':'至'}
+          <input type="datetime-local" name={name} step="1" defaultValue={localTime(filters[name])}/>
+        </label>)}
+        {[[1,'近 1 小时'],[24,'近 24 小时'],[168,'近 7 天']].map(([hours,text])=>
+          <button key={hours} type="submit" data-hours={hours} className="sys-link">{text}</button>)}
+      </div>
+      <div className="sys-actions">
+        {used.map(key=><label className="sys-pair" key={key}>
+          <input type="search" name={key} defaultValue={filters[key]} aria-label={field(key)} maxLength={128} placeholder={field(key)}/>
+          <button type="button" className="ghost-button" aria-label={'去掉'+field(key)}
+            onClick={()=>{setDraft(true);changeKeys(used.filter(item=>item!==key));}}>×</button>
+        </label>)}
+        {used.length<Object.keys(advanced).length && <select value="" aria-label="添加精确条件"
+          onChange={e=>changeKeys([...used,e.target.value])}>
+          <option value="" disabled>＋ 编号或其他条件</option>
+          {Object.entries({
+            '关联编号': Object.keys(ids), '请求与进程': ['event_id','request_id','attempt_id','connection_id','service_instance_id','instance_id'],
+            '状态与阶段': ['http_status','stage','action','task','code'], '模型与供应商': ['provider_id','model_id','profile'],
+          }).map(([group,fields]) => fields.every(key=>used.includes(key)) ? null :
+            <optgroup key={group} label={group}>{fields.filter(key=>!used.includes(key)).map(key=>
+              <option key={key} value={key}>{field(key)}</option>)}</optgroup>)}
+        </select>}
+      </div>
     </div>
-    {filters.group && <><input type="hidden" name="group" value={filters.group} />
-      <small>仅看同类异常 · {shortId(filters.group)}</small></>}
+    {draft && !more && <small>筛选已修改，点击查询后生效。</small>}
+    {more && filters.group && <Link to={destination(path,{...filters,group:''})}>仅看同类异常 · {shortId(filters.group)} ×</Link>}
     {invalid && <p className="sys-alert" role="alert">结束时间应晚于开始时间。</p>}
   </form>;
 }
@@ -207,8 +230,8 @@ function Detail({ row, filters }: { row: Diagnostic; filters: Record<string, str
       {row.call_id && !filters.call_id && <Link to={destination(historyPath, { call_id: row.call_id })}>同次调用 →</Link>}
       {row.media_id && !filters.media_id && <Link to={destination(historyPath, { media_id: row.media_id })}>同一媒体 →</Link>}
       {row.entry_id && <Link to={destination(messagesPath, { entry: row.entry_id })}>消息排查 →</Link>}
-      {row.turn_id && <Link to={destination(performancePath, { turn_id: row.turn_id })}>回复性能 →</Link>}
-      {row.turn_id && row.domain === 'model' && <Link to={destination(callsPath, { reference: row.turn_id })}>模型选择 →</Link>}
+      {row.turn_id && <Link to={destination(performancePath, { turn_id: row.turn_id })}>回复耗时 →</Link>}
+      {row.turn_id && row.domain === 'model' && <Link to={destination(callsPath, { reference: row.turn_id })}>查看模型选择 →</Link>}
     </div>
     <details className="diag-technical">
       <summary>技术编号</summary>
@@ -290,8 +313,13 @@ function recentRows(items: Diagnostic[]) {
 export function RecentIncidents() {
   const [since] = useState(() => new Date(Date.now() - 86400000).toISOString());
   const source = useRecords({ view: 'incidents', since, limit: '4' });
-  return <section className="panel sys-group" aria-label="近期异常">
-    <div className="sys-header"><h2>近 24 小时异常</h2><Link to={destination(incidentsPath, { since })}>查看全部 →</Link></div>
+  return <details className="sys-incidents">
+    <summary><span>近 24 小时异常记录</span>
+      <small>{source.error ? '读取失败' : source.value?.gap ? '记录有缺口' : !source.value ? '读取中…' :
+        !source.value.items.length ? '暂无匹配' : [...new Set(source.value.items.map(domain))].join('、') + (source.value.before != null ? '等' : '')}</small>
+      <ChevronIcon size={16}/></summary>
+    <div className="sys-group">
+    <div className="sys-header"><small>历史记录可能包含已经恢复的异常。</small><Link to={destination(incidentsPath, { since })}>查看全部 →</Link></div>
     <Notice {...source} />
     {source.value && <>
       <Gap page={source.value} />
@@ -305,7 +333,8 @@ export function RecentIncidents() {
         </span>}
       </div>)}
     </>}
-  </section>;
+    </div>
+  </details>;
 }
 
 export function Diagnostics({ view, params, owner }: { view: DiagnosticView; params: URLSearchParams; owner: boolean }) {
@@ -321,12 +350,8 @@ export function Diagnostics({ view, params, owner }: { view: DiagnosticView; par
   const operation = filters.operation_id;
   const linked = !!(filters.operation_id || filters.call_id || filters.run_id || filters.media_id);
   return <>
-    <Header title={titles[view]} source={source}>
-      <Link to={eventsPath}>实时事件</Link>
-      {view !== 'events' && <Link to={historyPath}>历史查询</Link>}
-      {view !== 'incidents' && <Link to={incidentsPath}>异常汇总</Link>}
-      {view === 'calls' && <Link to={callsPath}>模型选择</Link>}
-    </Header>
+    <Header title={titles[view]} source={source} />
+    {view !== 'tasks' && <RecordTabs current={view} />}
     <Search path={path} filters={filters} />
     {linked && rows[0] && ['started', 'running', 'queued', 'retrying', 'waiting'].includes(rows[0].outcome) &&
       <small>本页最近一条记录仍是中间状态。请刷新核对后续结果。</small>}
