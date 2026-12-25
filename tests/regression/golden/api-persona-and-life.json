@@ -204,6 +204,13 @@
   },
   "lifeTimeline/empty": {
     "body": {
+      "action": {
+        "intent": "string",
+        "job_id": "null",
+        "plan_day": "string",
+        "position": "string",
+        "revision": "integer"
+      },
       "actor_timezone": "string",
       "actor_timezone_source": "string",
       "display_date": "string",
@@ -243,6 +250,7 @@
   },
   "lifeTimeline/planned": {
     "body": {
+      "action": "null",
       "actor_timezone": "string",
       "actor_timezone_source": "string",
       "display_date": "string",
@@ -308,6 +316,7 @@
           "commitment_level": "string",
           "continues_from_previous_day": "boolean",
           "continues_next_day": "boolean",
+          "detail": "null",
           "display_end_at": "string",
           "display_start_at": "string",
           "end_at": "string",
@@ -330,6 +339,7 @@
           "commitment_level": "string",
           "continues_from_previous_day": "boolean",
           "continues_next_day": "boolean",
+          "detail": "null",
           "display_end_at": "string",
           "display_start_at": "string",
           "end_at": "string",

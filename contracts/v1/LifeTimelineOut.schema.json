@@ -245,6 +245,18 @@
           "title": "Continues Next Day",
           "type": "boolean"
         },
+        "detail": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Detail"
+        },
         "display_end_at": {
           "format": "date-time",
           "title": "Display End At",
@@ -416,6 +428,58 @@
       "title": "LifeTimelineUnplannedPeriod",
       "type": "object"
     },
+    "ScheduleAction": {
+      "additionalProperties": false,
+      "description": "Owner-only command scope, independent of the display window.",
+      "properties": {
+        "intent": {
+          "enum": [
+            "generate",
+            "review"
+          ],
+          "title": "Intent",
+          "type": "string"
+        },
+        "job_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Job Id"
+        },
+        "plan_day": {
+          "format": "date",
+          "title": "Plan Day",
+          "type": "string"
+        },
+        "position": {
+          "enum": [
+            "today",
+            "tomorrow"
+          ],
+          "title": "Position",
+          "type": "string"
+        },
+        "revision": {
+          "minimum": 0,
+          "title": "Revision",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "plan_day",
+        "position",
+        "intent",
+        "revision"
+      ],
+      "title": "ScheduleAction",
+      "type": "object"
+    },
     "TimelineState": {
       "description": "只读生活时间轴的对外状态（设计 §7/§8）。\n\n这几种状态**必须互相区分**，否则\"今天没安排\"和\"读不到今天\"在界面上\n长得一模一样：\n\n- ``empty``：这一天没有计划行——真的没有，不是故障；\n- ``pending``：行已建、大纲还没生成（例如 21:00 到期前）；\n- ``ready``：模型或规则大纲已提交，内容可当计划读；\n- ``degraded``：有行，但内容是规则兜底（模型不可用/输出被拒收）；\n- ``failed``：最近一次生成失败，原因在 ``last_error_code``；\n- ``unavailable``：这一次读取出错，投影拿不到。",
       "enum": [
@@ -434,6 +498,17 @@
   "additionalProperties": false,
   "description": "`GET /v1/life/timeline` 的响应：一天的只读时间轴投影。\n\n``generated_at`` 沿用旧字段，实际是计划行最后修改时间；失败标记等操作也会\n修改它。``last_model_outline_at`` 是真实提交过的最近模型大纲时间，旧记录\n无从确认时为 null。``outline_due_at`` 是生成到期时刻。",
   "properties": {
+    "action": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/ScheduleAction"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null
+    },
     "actor_timezone": {
       "title": "Actor Timezone",
       "type": "string"

@@ -23,6 +23,18 @@
       "title": "Continues Next Day",
       "type": "boolean"
     },
+    "detail": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Detail"
+    },
     "display_end_at": {
       "format": "date-time",
       "title": "Display End At",
