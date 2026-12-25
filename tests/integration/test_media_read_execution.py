@@ -794,13 +794,9 @@ async def test_job_completion_creates_no_conversation_side_effects(logged_in: Te
     assert after["turns"] == before["turns"], "后台作业新增了轮次"
     assert after["operations"] == before["operations"], "后台作业新增了投递 operation"
     assert after["deliveries"] == before["deliveries"]
-    # 预算账本（设计第 4 步，2026-11-10 已接）：模型调用前**必须**预留一次，
-    # 所以这里从"不新增"改成"恰好新增 1 条、且是 video_watch 的预留"。
-    #
-    # 这比原来的断言更强：它同时钉住"确实预留了"（否则多副本会重复烧钱）
-    # 与"只预留一次"（多预留同样是错）。
+    # 每次后台读取恰好登记一笔预留，并在执行完成后结清。
     assert after["model_calls"] == before["model_calls"] + 1, (
-        "后台作业应当恰好预留一次视频预算"
+        "后台作业应当恰好登记一次视频调用"
     )
     async with session_scope() as session:
         row = (
@@ -811,8 +807,7 @@ async def test_job_completion_creates_no_conversation_side_effects(logged_in: Te
                 .limit(1)
             )
         ).scalar_one_or_none()
-    assert row is not None, "预算预留没有落库"
-    # 成功的作业必须结清成 committed：留着 reserved 会让额度永远被占着
+    assert row is not None, "视频调用预留没有落库"
     assert row.state == "committed", f"预留没有结清：{row.state}"
 
 
@@ -1334,7 +1329,7 @@ async def test_graceful_shutdown_mid_model_records_unknown_and_reraises(logged_i
     assert row.result_ref is None
 
 
-# ================================================================ 预算闸位置（P0 回归钉）
+# ================================================================ 预留冲突与重试
 
 
 async def test_busy_reservation_can_retry_even_after_high_video_usage(logged_in: TestEnv) -> None:  # noqa: F811
@@ -1368,11 +1363,7 @@ async def test_busy_reservation_can_retry_even_after_high_video_usage(logged_in:
 async def test_missing_describer_leaks_no_reservation(logged_in: TestEnv) -> None:  # noqa: F811
     """`describer is None`（模型路由未就绪）**每次都不许留下 reserved 行**。
 
-    这条检查原来在预算预留之后，于是「路由还没就绪」这段**正常**时间里，
-    每次重排都漏一条 `reserved`：`_day_call_totals` 把 reserved 计入当日额度，
-    而 `_reserve_call` 不看租约是否过期，所以这些行**当天永久占额**。
-    路由没就绪几个小时就足以把 120k 额度吃光，之后所有视频读取一起被拒。
-
+    路由未就绪时作业应保持可重试，不应为尚未开始的调用留下预留记录。
     连跑 3 次（模拟 outbox 重排），断言预留行数为 0。
     """
     from ling.config import get_settings
@@ -1402,7 +1393,7 @@ async def test_missing_describer_leaks_no_reservation(logged_in: TestEnv) -> Non
                 )
             )
         ).all()
-    assert leaked == [], f"没有描述器却留下 {len(leaked)} 条预留（当天永久占额）"
+    assert leaked == [], f"没有描述器却留下 {len(leaked)} 条预留"
 
     # 作业仍是 pending（取件类错误允许重排），没有被改成终态
     row = await _job(call_id)

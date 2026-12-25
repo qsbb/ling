@@ -13,7 +13,7 @@
        │           └──────> expired
        ├──────────> cancelled
        ├──────────> expired
-       └──────────> budget_denied
+       └──────────> budget_denied（兼容历史作业）
 
 终态共七种（`succeeded/failed/timeout/unknown/cancelled/expired/
 budget_denied`），`pending` 与 `running` 是非终态。终态**不可再变**——这一条是
@@ -235,9 +235,7 @@ def is_terminal(state: JobState) -> bool:
 #: `cancel_requested_at` 并尽力停；真的停下之后才落 `cancelled`。这条边是"停下
 #: 来了"，不是"从没开始过"。
 #:
-#: 为什么 `pending` 能到 `budget_denied`：预算检查在**开工前**做（裁决 §3 第 4
-#: 步），没额度就永远不该进 `running`。`running` 之后才发现没额度是 bug，所以
-#: 没有 `running -> budget_denied` 这条边。
+#: 保留旧版作业开工前被拒绝的历史状态。新作业遇到预留冲突会保持 pending。
 ALLOWED_TRANSITIONS: dict[JobState, frozenset[JobState]] = {
     JobState.pending: frozenset(
         {
@@ -381,29 +379,11 @@ async def enqueue_read_job(
 
 # ================================================================== 执行侧
 #
-# 下面是裁决 §3.3（执行与恢复）。**不做预算**——那是第 4 步，本轮一次模型调用
-# 也不预留额度，也**不**补 `behavior_model_calls`。这个顺序是有意的：先把
-# "作业怎么死、怎么活过来"做对，再谈"能花多少钱"。
+# 开工前在同一事务里预留调用并认领作业，再取件、记录模型开始时间、调用模型和
+# 写入证据。提交终态时核对租约代次。
 #
-# ## 一次执行的生命周期
-#
-#     claim（pending→running，拿租约）
-#       → 取件（下载 + 抽帧）        ← 只有这一段的失败**抛异常**让 outbox 重排
-#       → 模型开始（写 model_started_at，提交）
-#       → 调模型
-#       → 写证据（MediaEvidenceService.describe）
-#       → 提交终态（条件更新，带租约代次栅栏）
-#
-# ## 为什么"只有取件类故障抛异常"
-#
-# `outbox` 只对**异常**退避重排（`worker.settle_outbox_event`）。裁决说得很
-# 清楚：ToolRegistry 的 `failed`/`timeout` 返回值不会触发重试，所以：
-#
-# - **取件类故障**（网络抖动、文件临时读不到）：此刻还没花钱，重排是安全的，
-#   而且重排是**唯一**能让它自动再试的机制 → 抛异常；
-# - **模型已经开跑之后**的一切结局：必须**就地落终态**（`failed`/`timeout`/
-#   `unknown`），**返回**而不是抛。抛出去会让 outbox 重排，然后模型第二次被
-#   调用——那是第二次收费，而第一次可能已经成功过。
+# 模型开始前遇到临时故障或预留冲突，抛出 ReadJobError 交给 outbox 退避重排。
+# 模型已经开始后必须保留失败、超时或结果未知的事实，避免自动重复调用。
 #
 # ## 四类崩溃各自怎么收敛
 #
@@ -802,7 +782,7 @@ async def run_read_job(
             generation=generation,
             outcome=ReadOutcome(state=JobState.unknown, error_code="worker_shutdown"),
         )
-        # 关停时模型可能已经调用过 → 占额，不退款。
+        # 关停时模型可能已被调用，结清预留并保留未知结果。
         await _settle_budget(call_id=call_id, budget_call_id=budget_call_id, ran=False)
         raise
     except Exception as exc:
@@ -832,9 +812,7 @@ async def _settle_budget(*, call_id: str, budget_call_id: str | None, ran: bool)
     都属于"模型已经调用过"，一样花钱。缺 usage 时 `actual_tokens=None`
     而不虚填 0（设计：缺 usage 保留预留）。
 
-    模块级而不是 `run_read_job` 内嵌：所有早退路径（认领失败、
-    `mark_model_started` 失败、取消、异常、成功）都必须走到这里，内嵌时
-    定义在预算闸之后，前面两条早退就够不着它——那正是 `reserved` 泄漏的成因。
+    与认领一起提交的预留需要结清，包括启动标记失败、取消和异常等路径。
     """
     if not budget_call_id:
         return

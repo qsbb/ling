@@ -1743,15 +1743,10 @@ class MemoryEmbeddingRow(Base):
 
 
 class CoreMemoryRow(Base, TimestampMixin):
-    """核心记忆：每轮常驻，**不依赖检索命中**。
+    """核心记忆按标签保存，每轮按受众、优先级和上下文容量选取。
 
-    参照 Letta 的 core memory blocks 与「我会牢牢记住你」的"核心记忆按 Label
-    管理、每轮常驻"：有些内容不能靠 RAG——检索没命中就等于角色忘了自己是谁、
-    忘了对方设过的边界。这类内容必须是"永远在上下文里"的少量条目。
-
-    与 ``memories``（长尾、走检索、会衰减）分工不同：
-    - 核心记忆：数量少（建议 ≤20 条）、人工/规则写入、不衰减、每轮注入
-    - 长期记忆：自动提炼、走检索、有保留期与衰减
+    边界、称呼、重要约定等内容可直接参与当轮选择，无需先命中长期记忆检索。
+    保存条数不设固定上限。未入选的条目仍可用于后续轮次。
 
     ``label`` 是稳定标识（称呼/边界/禁忌/约定/重要日期…），同一 subject 下同名
     label 只一条，避免"关于边界记了十条互相矛盾"。
@@ -3853,15 +3848,10 @@ class ScheduleChangeRequestRow(Base, TimestampMixin):
 
 
 class BehaviorModelCallRow(Base):
-    """行为模型调用（大纲/细化/重排/梦）的预算预留与租约。
+    """行为模型调用的预留、租约与用量记录。
 
-    ## 为什么预算必须落库
-
-    多 worker 下进程内计数器各算各的，同一计划日会被各副本各烧一份预算。
-    所以"调用前预留"与"job lease"同事务写入这一行：
-    `UNIQUE(actor_id, kind, idempotency_key, attempt)` 让同一 attempt 只有一个
-    赢家；`lease_until` 过期后只能开**新 attempt**（旧 attempt 的预算不退款，
-    与设计稿一致）。明细保留 90 天，provider 的 token 账单不能替代这张表。
+    多个工作进程通过 (actor_id, kind, idempotency_key, attempt) 协调同一次调用。
+    租约到期后重试使用新的 attempt，旧记录保留。是否检查日配额由调用方指定。
     """
 
     __tablename__ = "behavior_model_calls"

@@ -33,10 +33,9 @@
 
 ## 与"24 小时外的目标"的衔接
 
-D+1…D+7 的展望是**确定性投影**：P4 用 :meth:`IntentService.list_active` 取
-目标日与 D 窗口相交的意向，再做"每天 2 条、总 10 条"的截断；本模块不装配
-prompt、不调模型、不做按日分组。目标日到了也**不会**自动变成 ``day_plans``
-硬锚点——那一步永远要按当时来源重新裁决。
+D+1…D+7 的展望通过 :meth:`IntentService.list_active` 读取目标日期与窗口相交的意向。
+规划时由调用方根据上下文大小选取完整条目，保存的意向不受这次选取影响。
+目标日到了也不会自动变成硬锚点，仍需核对来源。
 
 ## 撤回为什么要动 ``day_plans.revision``
 
@@ -469,9 +468,7 @@ class IntentService:
     ) -> list[IntentView]:
         """取未终态（或指定状态）的意向，按展望优先级排序。
 
-        ``start_day`` / ``end_day`` 是**闭区间**的日窗口，取"目标区间与它相交"
-        的行——D+1…D+7 的展望就是这么读的。**截断留给调用方**（设计 §3A：
-        每天 2 条、总 10 条），本模块不装配 prompt。
+        返回目标区间与指定闭区间相交的记录。未指定 limit 时保留所有匹配项。
         """
         if states is None:
             stmt = select(ScheduleIntentionRow).where(

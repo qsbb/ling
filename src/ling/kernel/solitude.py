@@ -29,7 +29,7 @@ from ling.ports.config import EffectiveConfig
 from ling.settings.service import ConfigService
 from ling.settings.window_policy import lock_dialogue_config
 
-# Keep the pre-upgrade key. The two ways to reflect share one daily opportunity.
+# Preserve existing keys so replaying the same activity cannot trigger another reflection.
 TRIGGER = "reflection.activity"
 PROMPT = (
     "你自己决定独处想一件事。可以另选问题、找反例、维持原想法或就此放下。"
