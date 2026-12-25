@@ -495,7 +495,7 @@ async def test_reconsider_start_only_in_current_authorization(logged_in, monkeyp
 
         async def stream(*args, **kwargs):
             calls.append(1)
-            if first == "持续失败" or (first == "故障" and len(calls) == 1):
+            if (first == "持续失败" and len(calls) <= 3) or (first == "故障" and len(calls) == 1):
                 raise TimeoutError
             if first == "急停":
                 stops.activate()
@@ -542,11 +542,17 @@ async def test_reconsider_start_only_in_current_authorization(logged_in, monkeyp
         await decide(original)
         assert len(calls) == 1
         if first == "持续失败":
-            for _ in range(autonomy.MAX_EVALUATIONS):
+            for count in (2, 3):
                 await decide((await offers())[-1])
+                await observe()
+                assert len(calls) == len(await offers()) == count
                 clock += autonomy.OFFER_TTL
                 await observe()
-            assert len(calls) == len(await offers()) == autonomy.MAX_EVALUATIONS
+            fourth = (await offers())[-1]
+            await decide(fourth)
+            await decide(fourth)
+            assert len(calls) == len(await offers()) == 4
+            assert (await env.client.get(f"{RUNS}/current")).json()["session"]["state"] == "starting"
             return
         if first in ("换场", "急停"):
             return

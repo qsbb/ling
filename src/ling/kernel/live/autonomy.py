@@ -21,10 +21,8 @@ from ling.settings.service import ConfigService
 
 logger = logging.getLogger(__name__)
 
-# The heartbeat is frequent. Bound the cost of reconsidering a single authorized plan,
-# and never reuse a decision older than the interval between two offers.
+# Ignore repeated heartbeats for a live offer. Expired decisions cannot start a broadcast.
 OFFER_TTL = timedelta(seconds=30)
-MAX_EVALUATIONS = 3
 
 
 def authorization(connector: ConnectorInstance) -> dict | None:
@@ -59,7 +57,7 @@ def prepare_autonomy(
             return "hold"
         attempts = config.get("autonomous_attempts", 1)
         previous = config.get("autonomous_offer")
-        if attempts >= MAX_EVALUATIONS or not previous or now - datetime.fromisoformat(previous) < OFFER_TTL:
+        if not previous or now - datetime.fromisoformat(previous) < OFFER_TTL:
             return "hold"
     if not broadcast_ready:
         return "prepare"
