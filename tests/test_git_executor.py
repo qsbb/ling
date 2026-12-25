@@ -92,6 +92,7 @@ class Installation:
             run(sys.executable, str(VERIFY), "create", str(root), WEB, str(web), MANIFEST)
 
         monkeypatch.setattr(self.source, "_build", build)
+        monkeypatch.setattr(self.source, "builder_identity", lambda: "sha256:" + "1" * 64)
         self.runtime = Runtime(self.source, self.old)
         self.config = dict(
             requests=str(self.requests),
@@ -533,6 +534,7 @@ def test_switch_manual_repository_and_restore(inst, monkeypatch, tmp_path):
             assert not channel.matches(stale, inst.worker.view)
             # Restart with the original host configuration. The Web setting wins.
             source = GitSource(inst.root, str(inst.repo), "main", "web-builder")
+            monkeypatch.setattr(source, "builder_identity", inst.source.builder_identity)
             inst.worker = Executor(inst.config, source, inst.runtime)
             inst.worker.start()
             assert inst.view()["source_url"] == url and source.remote == url
@@ -837,3 +839,41 @@ def test_enable_channel_on_same_commit_distinguishes_initial_mount(inst, monkeyp
     worker.start()
     assert checked[-1] == managed and restarted.plan(inst.base) != restarted.base
     assert worker.view["state"] == "idle"
+
+
+def test_docs_only_keeps_actual_runtime_and_has_no_install_action(inst):
+    target = inst.commit("docs/usage.md", "docs")
+    result = inst.step("check", "current")
+    assert result["unchanged"] and result["current"] == inst.base and result["target"] == target
+    assert not result["can_apply"] and not channel.matches(inst.body("apply"), inst.worker.view)
+    inst.commit("src/app.py", "work")
+    assert not inst.step("check", "available")["unchanged"]
+    assert inst.runtime.switches == [inst.base]
+
+
+def test_web_cache_across_commits_and_builder_identity(inst, monkeypatch):
+    first = inst.commit(WEB + "/src/app.ts", "web1")
+    inst.step("check", "available")
+    assert not inst.step("apply", "succeeded")["cache_hit"]
+    inst.commit(WEB + "/src/app.ts", "web2")
+    inst.step("check", "available")
+    inst.step("apply", "succeeded")
+    same = inst.commit(WEB + "/src/app.ts", "web1")
+    inst.step("check", "available")
+    assert inst.step("apply", "succeeded")["cache_hit"] and len(inst.built) == 3
+    assert manifest(inst.source.path(same)) == manifest(inst.source.path(first))
+    monkeypatch.setattr(inst.source, "builder_identity", lambda: "sha256:" + "2" * 64)
+    inst.commit("src/app.py", "backend")
+    inst.step("check", "available")
+    assert not inst.step("apply", "succeeded")["cache_hit"] and len(inst.built) == 4
+
+
+def test_corrupt_remote_web_cache_never_activates(inst):
+    newer = inst.commit(WEB + "/src/app.ts", "other")
+    inst.source.fetch()
+    inst.source.prepare(newer, None)
+    (inst.source.path(newer) / "web/app.js").write_text("corrupted")
+    target = inst.commit("src/app.py", "new")
+    inst.step("check", "available")
+    assert not inst.step("apply", "succeeded")["cache_hit"] and len(inst.built) == 3
+    assert (inst.source.path(target) / "web/app.js").read_text() == "other"

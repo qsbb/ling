@@ -18,7 +18,7 @@ from ling.updates import git_repository, protocol
 from . import git_backup, git_plan, git_schema
 from .git_progress import progress
 from .git_runtime import ComposeRuntime
-from .git_source import GitSource, Refused, manifest
+from .git_source import INPUTS, GitSource, Refused, manifest
 from .git_transition import Transition
 
 LOG = logging.getLogger(__name__)
@@ -241,7 +241,13 @@ class Executor:
                 git_backup.RecoveryPoint(self.runtime, current)
             info.update(migration=git_schema.AFTER, web_changed=True)
             return info, "daily"
-        return info, git_plan.classify(self.source, current, target)
+        kind = git_plan.classify(self.source, current, target)
+        if kind == "fast" and current != target:
+            paths = [path for path in INPUTS if path != "README.md"]
+            if not self.source.git("diff", "--name-only", current, target, "--", *paths):
+                info["unchanged"] = True
+                return info, "unchanged"
+        return info, kind
 
     def _pin(self, target: str, *, fetch: bool = False) -> None:
         self.failure = "fetch"
@@ -340,6 +346,7 @@ class Executor:
         self.emit("building" if info["web_changed"] else "preparing", **info)
         self.failure = "build" if info["web_changed"] else "prepare"
         self.source.prepare(target, None if info["web_changed"] else old)
+        self.view["cache_hit"] = self.source.cache_hit
 
     def process(self, body: dict[str, Any]) -> None:
         if os.path.lexists(self.transition.path):
@@ -378,6 +385,8 @@ class Executor:
                     count=0,
                     web_changed=False,
                     migration=None,
+                    unchanged=False,
+                    cache_hit=False,
                 )
                 return
             self.emit(
@@ -391,6 +400,8 @@ class Executor:
                 count=0,
                 web_changed=False,
                 migration=None,
+                unchanged=False,
+                cache_hit=False,
             )
             self.runtime.verify(old)
             if action in ("stage", "restore"):
@@ -407,13 +418,13 @@ class Executor:
                 return
             if action in ("check", "catalog"):
                 self.failure = "fetch"
-                candidate = self.source.fetch()
+                candidate = self.source.check_tip()
                 self.failure = "runtime"
                 info, kind = self._plan(old, candidate)
                 self.view.update(info, checked_at=protocol.iso_now(), target=candidate)
                 if action == "catalog" and not self.guard.get("bridge"):
                     self.view["releases"] = self._catalog(old)
-                if candidate == old and kind == "fast":
+                if kind == "unchanged" or (candidate == old and kind == "fast"):
                     self.emit("current")
                 elif kind in ("fast", "daily"):
                     if self.auto_prepare and action == "check":

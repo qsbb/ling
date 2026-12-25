@@ -255,6 +255,8 @@ def status_view(
         "subjects": summary,
         "count": state.get("count") if type(state.get("count")) is int else 0,
         "web_changed": state.get("web_changed") is True,
+        "unchanged": active == "current" and state.get("unchanged") is True,
+        "cache_hit": state.get("cache_hit") is True,
         "auto_prepare": state.get("auto_prepare") is True,
         "prepared": active in ("available", "upgrade_ready") and state.get("prepared") is True,
         "migration": DAILY if state.get("migration") == DAILY else None,
