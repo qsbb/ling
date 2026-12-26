@@ -776,6 +776,12 @@ class ActivityService:
                 return None
             end = occurrence_end or segment.end_at
             if active and segment.start_at <= now < end:
+                from ling.domains.schedule_sources import body_rest_ended
+
+                if await body_rest_ended(self._session, row, now=now):
+                    # 与休息期间收到 tick 时一致，原安排不因醒来自动恢复。
+                    await self.transition(view.activity_id, "paused", now=now)
+                    return "paused"
                 if (
                     choice == "simulate" and row.simulation_action and view.started_at is not None and view.started_at < now
                     and row.simulation_observed_at is None

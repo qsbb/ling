@@ -539,7 +539,11 @@ class PresenceService:
         expired = row.state != "unknown" and valid_until is not None and valid_until <= now
         if not expired and row.origin == "simulated" and row.activity_id:
             from ling.domains.evidence_kinds import schedule_outcome
-            from ling.domains.schedule_sources import legacy_window_end, schedule_current
+            from ling.domains.schedule_sources import (
+                body_rest_ended,
+                legacy_window_end,
+                schedule_current,
+            )
             from ling.infra.models import ActivityRow
 
             activity = await self._session.get(ActivityRow, row.activity_id, populate_existing=True)
@@ -547,6 +551,7 @@ class PresenceService:
                 expired = (
                     not activity or activity.actor_id != self._actor_id or schedule_outcome(activity) != "simulating"
                     or not await schedule_current(self._session, activity, now=now)
+                    or await body_rest_ended(self._session, activity, now=now)
                 )
             elif activity and activity.origin == "simulated" and activity.plan_id and not activity.schedule_segment_id:
                 # 旧场景未存来源标记，且通用 TTL 可能长于计划。暂停、撤回和改期立即生效。

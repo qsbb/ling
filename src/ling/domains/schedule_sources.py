@@ -9,7 +9,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from ling.domains.evidence_kinds import schedule_choice, schedule_outcome, schedule_sources
 from ling.infra.agenda_source_refs import stale_schedule_observations
-from ling.infra.models import ActivityRow, AgendaPlanRow, ScheduleSegmentRow, utcnow
+from ling.infra.models import ActivityRow, AgendaPlanRow, BodyEpisode, ScheduleSegmentRow, utcnow
 
 CALENDAR_SOURCE = "life_calendar"
 
@@ -55,6 +55,20 @@ async def schedule_current(db: AsyncSession, activity: ActivityRow, *, now: date
     return not await stale_schedule_observations(
         db, actor_id=activity.actor_id, now=now, segment_ids=ids, active_occurrence=source,
     )
+
+
+async def body_rest_ended(db: AsyncSession, activity: ActivityRow, *, now: datetime) -> bool:
+    """A witnessed nap can end between ticks, well before the surrounding schedule block."""
+    if schedule_choice(activity) != "body" or activity.simulation_observed_at is None:
+        return False
+    # Match the observation selected by ActivityService.refresh_simulation, not an earlier break.
+    end = await db.scalar(select(BodyEpisode.until).where(
+        BodyEpisode.actor_id == activity.actor_id, BodyEpisode.activity_id == activity.id,
+        BodyEpisode.segment_id == activity.schedule_segment_id,
+        BodyEpisode.occurred_at == activity.simulation_observed_at,
+        BodyEpisode.invalidated_at.is_(None), BodyEpisode.result["outcome"].astext.in_(("done", "partial")),
+    ).order_by(BodyEpisode.id.desc()).limit(1))
+    return end is not None and end <= now
 
 
 async def segment_visibility(session: AsyncSession, *, actor: str, key: str, kind: str) -> str | None:

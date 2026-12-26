@@ -374,6 +374,41 @@ async def test_rest_scene_ends_without_another_tick(logged_in, monkeypatch, end)
         assert not await service.refresh_scene_ttl(reason=presence.SCENE_REFRESH_REASON_SLEEP)
 
 
+@pytest.mark.parametrize("end", ["interrupt", "withdraw", "elapsed", "previous_worker"])
+async def test_first_tick_after_short_rest_does_not_restart_the_planned_scene(logged_in, monkeypatch, end):
+    env = logged_in
+    aid = await start(env, monkeypatch)
+    kind = "sleep" if end == "previous_worker" else "rest"
+    choice = dict(action="body", kind=kind, movement="闭眼小憩", minutes=5)
+    await consider(env.settings, Model(choice, DONE), source_activity_id=aid, now=utcnow())
+    view = await state(env)
+    assert view["mode"] == kind
+    if end in {"elapsed", "previous_worker"}:
+        now = datetime.fromisoformat(view["until"])
+        if end == "previous_worker":
+            async with session_scope() as db:
+                service = body(db, env).presence
+                await service.commit_scene(
+                    state="rest", activity_id=aid, source_event_ids=["schedule_segment:seg_qa_now"], now=now,
+                )
+                assert (await service.scene(now=now)).expired
+    else:
+        awake = await change(env, end, generation=view["generation"], event=view["events"][0]["id"])
+        assert awake["mode"] == "awake"
+        now = utcnow()
+    monkeypatch.setattr(worker, "utcnow", lambda: now)
+    monkeypatch.setattr(presence, "utcnow", lambda: now)
+    await worker.handle_life_tick({})
+    assert (await _core(env.client))["presence"]["data"]["scene"]["state"] == "unknown"
+    async with session_scope() as db:
+        scene = await body(db, env).presence.scene(now=now)
+        assert not scene.describe()
+        activity = await db.get_one(ActivityRow, aid)
+        assert activity.state != "completed"
+        if end != "withdraw":
+            assert activity.state == "paused" and activity.simulation_observed_at
+
+
 async def test_sleep_end_and_partial_settle(logged_in, monkeypatch):
     env = logged_in
     aid = await start(env, monkeypatch)
