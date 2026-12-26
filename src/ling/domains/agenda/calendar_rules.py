@@ -249,6 +249,13 @@ class ScheduleState:
     def linked_days(self, change: Adjustment) -> set[date]:
         """Also visit the current destination when undoing an instance edit."""
         days = {change.target_day} if change.target_day else set()
+        if change.pause_cycle:
+            # A class borrowed in advance can depend on the future term's
+            # new parity even though its delivery date precedes the break.
+            days.update(
+                target for edit in self.adjustments
+                for source, target in edit.transfers if target < change.date_start <= source
+            )
         if change.occurrence_id:
             # check_change accepted this key from a concrete occurrence.
             # Moves keep the original date in the key even after an undo.
@@ -323,22 +330,36 @@ class ScheduleState:
             explanation=explanation, key=key,
         )
 
-    def _candidates(self, day: date) -> Iterator[tuple[Occurrence, Adjustment | None]]:
-        changes = self.adjustments
-        if not any(c.target_day == day and c.replace_target for c in changes):
-            for slot in self.template(day):
-                if not any(
-                    c.action == "move" and (c.applies(day, slot.id) or (c.exchange and c.target_day == day))
-                    for c in changes
-                ):
-                    yield self._instance(day, day, slot), None
-        for change in changes:
-            for source, target in change.transfers:
-                if target != day:
-                    continue
-                for slot in self.template(source):
-                    if not change.slot_id or change.slot_id == slot.id:
-                        yield self._instance(day, source, slot, change), change
+    def transferred_slots(self, change: Adjustment) -> Iterator[tuple[date, date, Slot]]:
+        # The owner may have shortened the schedule, removed a slot or
+        # paused a term after accepting the original transfer.
+        for source, target in change.transfers:
+            if not self.schedule.date_start <= target <= self.schedule.date_end:
+                continue
+            for slot in self.template(source):
+                if not change.slot_id or change.slot_id == slot.id:
+                    yield source, target, slot
+
+    def _candidates(self, day: date) -> Iterator[tuple[Occurrence, Adjustment | None, int]]:
+        moving: set[str] = set()
+        arrivals: list[tuple[Occurrence, Adjustment]] = []
+        replaced = -2
+        for change in self.adjustments:
+            if day != change.date_start and day != change.target_day:
+                continue
+            for source, target, slot in self.transferred_slots(change):
+                if source == day and change.action == "move":
+                    moving.add(slot.id)
+                if target == day:
+                    arrivals.append((self._instance(day, source, slot, change), change))
+                    if change.replace_target:
+                        replaced = max(replaced, PRIORITY[change.scope])
+        for slot in self.template(day):
+            if slot.id not in moving:
+                yield self._instance(day, day, slot), None, replaced
+        for arrival, change in arrivals:
+            yield arrival, change, -2
+        for change in self.adjustments:
             if change.action == "add" and change.date_start == day:
                 assert change.title and change.start_minute is not None and change.end_minute is not None
                 extra = Slot(
@@ -346,12 +367,12 @@ class ScheduleState:
                     end_minute=change.end_minute, location=change.location,
                     preparation_minutes=change.preparation_minutes or 0,
                 )
-                yield self._instance(day, day, extra, change), change
+                yield self._instance(day, day, extra, change), change, -2
 
     def day(self, day: date) -> Iterator[Occurrence]:
         if not self.schedule.date_start <= day <= self.schedule.date_end:
             return
-        for occurrence, creation in self._candidates(day):
+        for occurrence, creation, replaced in self._candidates(day):
             if occurrence.source_id in self.elapsed_transfers:
                 continue
             priority = PRIORITY[creation.scope] if creation else -1
@@ -376,7 +397,7 @@ class ScheduleState:
                 ):
                     occurrence = _override(occurrence, edit)
                     priority = PRIORITY[edit.scope]
-            if cancelled < priority and occurrence.start_at < occurrence.end_at:
+            if max(replaced, cancelled) < priority and occurrence.start_at < occurrence.end_at:
                 yield from self._subtract_leave(occurrence)
 
     def _subtract_leave(self, item: Occurrence) -> Iterator[Occurrence]:

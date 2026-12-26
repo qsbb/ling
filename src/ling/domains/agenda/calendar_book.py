@@ -156,6 +156,10 @@ class CalendarBook:
 
 
 def _explanation(change: Adjustment, state: ScheduleState, day: date) -> str | None:
+    if change.target_day and (
+        day not in (change.date_start, change.target_day) or not any(state.transferred_slots(change))
+    ):
+        return None
     if change.exchange and day in (change.date_start, change.target_day):
         other = change.date_start if day == change.target_day else change.target_day
         return f"与 {other} 互换安排，{change.source}"
@@ -213,9 +217,9 @@ def check_change(state: ScheduleState, change: Adjustment, now: datetime) -> Non
             raise ValueError("所选日期没有对应班次或课程，请检查教学周和轮换日期")
         if change.action == "move":
             if any(
-                c.action == "move" and any(origin == source_day for origin, _ in c.transfers)
-                and any(not c.slot_id or c.slot_id == s.id for s in slots)
-                for c in state.adjustments
+                origin == source_day and moving in slots
+                for c in state.adjustments if c.action == "move"
+                for origin, _, moving in state.transferred_slots(c)
             ):
                 raise ValueError("这次安排已调往别日，请先恢复原调动")
             active = {
@@ -247,7 +251,7 @@ def check_change(state: ScheduleState, change: Adjustment, now: datetime) -> Non
                 # A date-specific cancellation can arrive before a transfer.
                 return
             raise ValueError("当天没有对应的有效时段，请核对日历变动")
-        if change.action == "override" and len(matched) != 1:
+        if change.action == "override" and len({item.source_id.partition(":p")[0] for item in matched}) != 1:
             raise ValueError("当天有多次同类安排，请选中具体的一次")
         if all(item.end_at <= now for item in matched) or (
             change.action == "override" and matched[0].start_at <= now

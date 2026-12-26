@@ -208,3 +208,24 @@ def test_single_instance_edits_follow_the_move_but_a_borrow_uses_the_template():
     assert times(state, MON + 2 * DAY) == [("main", 9, 17)]
     precise = edit("move", slot_id="main", target_day=target, start_minute=960, end_minute=1200)
     assert times(ScheduleState(rule, (changed, precise)), target) == [("main", 16, 20)]
+
+
+def test_a_replacement_without_a_remaining_source_or_target_cannot_erase_a_regular_slot():
+    target = MON + 6 * DAY
+    rule = schedule(slot(), slot("sunday", days=(6,)))
+    moved = edit("move", target_day=target, replace_target=True)
+    shortened = rule.model_copy(update={"date_end": MON + 5 * DAY})
+    assert times(ScheduleState(shortened, (moved,))) == [("main", 9, 17)]
+    missing = rule.model_copy(update={"slots": (rule.slots[1],)})
+    assert times(ScheduleState(missing, (moved,)), target) == [("sunday", 9, 17)]
+
+
+def test_an_explicit_personal_change_survives_a_less_specific_replacement():
+    target = MON + 6 * DAY
+    rule = schedule(slot(), slot("sunday", days=(6,)))
+    changed = edit("override", target, scope="personal", slot_id="sunday", title="专项值班")
+    region = edit("borrow", target_day=target, replace_target=True, scope="region")
+    for changes in [(changed, region), (region, changed)]:
+        assert sorted(times(ScheduleState(rule, changes), target)) == sorted([
+            ("main", 9, 17), ("专项值班", 9, 17),
+        ])

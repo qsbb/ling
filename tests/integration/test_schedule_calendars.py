@@ -642,3 +642,30 @@ async def test_confirm_waits_for_first_plan_but_planning_never_waits_for_an_edit
         # Previews are reads, with a fresh comparison upon confirmation.
         pending_preview = adjust(result, "holiday")
         assert (await asyncio.wait_for(preview(client, pending_preview), timeout=5))["days"]
+
+
+async def test_pausing_a_term_updates_an_earlier_day_borrowing_the_affected_week(logged_in):
+    client = logged_in.client
+    target = MON + 20 * DAY
+    origin = MON + 29 * DAY
+    await plans(target)
+    school = await apply(client, save(
+        slot("lab", 540, 720, weekdays=[1], parity="odd", week_from=5),
+        slot("practice", 840, 900, weekdays=[6]), week_start=MON.isoformat(), category="school",
+    ))
+    changed = await apply(client, adjust(
+        school, "borrow", origin, slot_id="lab", target_day=target.isoformat(), replace_target=True,
+    ))
+    lab, = (await anchors(target))[1]
+    pause = adjust(changed, "holiday", MON + 21 * DAY, MON + 27 * DAY, pause_cycle=True)
+    view = await preview(client, pause)
+    earlier, = [day for day in view["days"] if day["day"] == target.isoformat()]
+    assert earlier["before"][0]["title"] == "lab" and earlier["after"][0]["title"] == "practice"
+    vacation = await apply(client, pause, view)
+    month_view = await month(client)
+    assert target.isoformat() not in month_view["day_notes"]
+    regular, = (await anchors(target))[1]
+    assert regular.anchor_source_key != lab.anchor_source_key
+    await apply(client, command(vacation, "restore", adjustment_id=vacation["adjustment_id"]))
+    restored, = (await anchors(target))[1]
+    assert restored.anchor_source_key == lab.anchor_source_key
