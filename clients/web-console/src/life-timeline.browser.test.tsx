@@ -3053,6 +3053,7 @@ it('邀请只授权正在预览的定稿，换宽度和刷新后仍只有一份�
   await open.click();
   await panel.getByText('允许她邀请我读这一稿').click();
   const form = panel.locator('.work-invitation form');
+  await form.getByText(/这个私聊里的近况和你对以往邀请的回复/).waitFor();
   const submit = form.getByRole('button', {name: '允许她自行决定'});
   expect(await submit.isDisabled()).toBe(true);
   await form.getByLabel('本人 Web 私聊').selectOption('home');

@@ -40,7 +40,7 @@ export function WorkInvitation({ detail, preview, manuscript, change }: Props) {
       {name && <span>{name}</span>}
       {current.state === 'candidate' && later && <small>下次可考虑的时间 · {formatDateTime(current.not_before)}</small>}
       {current.expires_at && <small>邀请与取阅截止 · {formatDateTime(current.expires_at)}</small>}
-      {confirm && <p>撤回后停止邀请和取阅。已发出的消息会留在原私聊。</p>}
+      {confirm && <p>撤回后停止邀请和取阅。她在考虑其他邀请时也不会再回看这次邀请的回复。已发消息会留在原私聊。</p>}
       <div className="work-actions">
         {current.state === 'available' && current.window_id &&
           <button type="button" className="button button--small"
@@ -98,7 +98,7 @@ function ApprovalForm({ detail, preview, manuscript, change }: Props & { preview
   return <details className="work-invitation">
     <summary>允许她邀请我读这一稿</summary>
     <form onSubmit={submit}>
-      <p>由她决定是否开口。收到邀请后，只有你能在指定私聊里点「读这一稿」打开定稿。</p>
+      <p>她可以参考这个私聊里的近况和你对以往邀请的回复，自己决定是否开口。收到邀请后，只有你能在这里点「读这一稿」打开定稿。</p>
       <div className="work-pair">
         <label>本人 Web 私聊
           <select required value={validTarget ? windowId : ''} onChange={e => choose(e.target.value)}>

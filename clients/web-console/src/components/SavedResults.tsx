@@ -177,7 +177,9 @@ export function SavedResults({ session, direct, onReply }: {
           <footer>
             {!direct && <button className="ghost-button" onClick={() => void load()}>返回列表</button>}
             {confirm ? <>
-              <span>关闭后将无法再从这里取阅。</span>
+              <span>{reading.item.invitation
+                ? '关闭后无法再从这里取阅。她在考虑其他邀请时也不会再回看这次邀请的回复。'
+                : '关闭后将无法再从这里取阅。'}</span>
               <button className="button button--small" onClick={() => void load(reading.item, true)}>确认关闭取阅</button>
               <button className="ghost-button" onClick={() => ask(false)}>取消</button>
             </> : <>

@@ -103,6 +103,8 @@ it('loads no manuscript until the correct original invitation is opened, then re
   fireEvent.click(open);
   expect(await screen.findByText('只有主动点开才能读到的结尾')).toBeTruthy();
   expect(fetch.mock.calls[1]?.[0]).toBe('/v1/sessions/this/saved-results/story/1/3?grant=5');
+  fireEvent.click(screen.getByText('关闭本项取阅'));
+  expect(screen.getByText(/不会再回看这次邀请的回复/)).toBeTruthy();
   act(() => privateSourcesChanged());
   await waitFor(() => expect(screen.queryByText('读这一稿')).toBeNull());
   expect(screen.queryByText('只有主动点开才能读到的结尾')).toBeNull();
