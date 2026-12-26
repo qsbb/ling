@@ -162,8 +162,13 @@ def value_of(node) -> str | None:
     return None
 
 
-def display(text: str | None, limit=160) -> str:
-    return (text or "").replace("\x00", "")[:limit]
+def display(text: str | None, limit=160, *, scene: Scene | None = None) -> str:
+    # A bounded prefix is still verbatim. Never splice text across a NUL.
+    raw = text or ""
+    prefix = raw[:limit].partition("\x00")[0]
+    if scene is not None and len(prefix) < len(raw):
+        scene.clipped = True
+    return prefix
 
 
 def choose_index(label: str, length: int) -> int:
@@ -410,7 +415,7 @@ class WindowsSurface:
                 focused = node.has_keyboard_focus()
                 if watch.mode != "read" and focused and composing(info):
                     raise Unavailable("composing")
-                name = display(info.name)
+                name = self.scope.label if self.fixed else display(info.name, scene=scene)
                 text = value_of(node)
                 actions: list[str] = []
                 if enabled and watch.mode != "read":
@@ -450,8 +455,8 @@ class WindowsSurface:
                             target_ref=key,
                             state_ref=state,
                             role=info.control_type,
-                            name=self.scope.label if self.fixed else name,
-                            value="" if self.fixed else display(text, 1024),
+                            name=name,
+                            value="" if self.fixed else display(text, 1024, scene=scene),
                             focused=focused,
                             actions=actions,
                         )
@@ -480,7 +485,7 @@ class WindowsSurface:
             with contextlib.suppress(Exception):
                 root = self.resolve(window)
                 if public(root.element_info) and self.native.visible(window.hwnd):
-                    name = display(root.element_info.name)
+                    name = display(root.element_info.name, scene=scene)
                     scene.targets.append(
                         c.Target(
                             target_ref=key,
@@ -495,7 +500,7 @@ class WindowsSurface:
                 c.Target(
                     target_ref=key,
                     state_ref=stamp,
-                    name=display(app.stem),
+                    name=display(app.stem, scene=scene),
                     role="Application",
                     actions=["launch"] if watch.mode == "operate" else [],
                 )

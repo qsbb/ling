@@ -129,6 +129,8 @@ class Scene:
     surface_ref: str | None = None
     output_ref: str | None = None
     artifact: c.ArtifactRead | None = None
+    # Keep input checks about a missing control tree separate from clipped text.
+    clipped: bool = False
 
     def accepts_input(self, watch: c.Watch) -> bool:
         if watch.check == "artifact":
@@ -249,6 +251,7 @@ class Scene:
             self.check_result,
             self.artifact,
             self.truncated,
+            self.clipped,
             [
                 (t.target_ref, t.state_ref, t.role, t.name, t.value, t.actions, t.focused)
                 for t in self.targets
@@ -307,7 +310,7 @@ class Scene:
                 targets=[] if watch.local_frame or repeated else self.targets,
                 unchanged=True if repeated else None,
                 frame=frame,
-                truncated=self.truncated,
+                truncated=self.truncated or self.clipped,
                 check_result=self.check_result,
             )
         )

@@ -92,7 +92,7 @@ class Reading:
         times: dict = {"选留时间": self.when}
         if self.received_at:
             times["收到界面文字的时间"] = self.received_at
-            times["当时只取得部分控件"] = self.truncated
+            times["当时未读全控件或文字"] = self.truncated
         return {
             **times,
             "当时控件显示的片段，内容未经查证": self.observed,

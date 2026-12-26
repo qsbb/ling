@@ -421,7 +421,7 @@ async def test_record_keeps_time_of_arrival_distinct_from_time_of_selection(wire
         note = await computer_readings.recall(db, wire.env.settings, row, utcnow())
         assert note
         data = note.render()
-        assert data["当时只取得部分控件"] is True
+        assert data["当时未读全控件或文字"] is True
         assert (
             datetime.fromisoformat(data["收到界面文字的时间"])
             <= called[0]
@@ -439,4 +439,4 @@ async def test_record_keeps_time_of_arrival_distinct_from_time_of_selection(wire
         await db.flush()
         old = await computer_readings.recall(db, wire.env.settings, row, utcnow())
         assert old and old.render()["选留时间"] == data["选留时间"]
-        assert "收到界面文字的时间" not in old.render() and "当时只取得部分控件" not in old.render()
+        assert "收到界面文字的时间" not in old.render() and "当时未读全控件或文字" not in old.render()

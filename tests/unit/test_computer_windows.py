@@ -265,3 +265,43 @@ def test_unicode_pair_is_one_submission_and_only_a_missing_release_is_repaired(a
         native.keys(4, action, lambda: not calls)
     expected = [(0xD83C, 4), (0xD83C, 6), (0xDF19, 4), (0xDF19, 6)]
     assert calls == [expected] + ([[expected[accepted]]] if accepted in (1, 3) else [])
+
+
+@pytest.mark.parametrize(
+    "name, value, partial",
+    [
+        ("图" * 160, "文" * 1024, False),
+        ("图" * 160 + "另有一页", "内容", True),
+        ("公告", "文" * 1024 + "已撤回", True),
+        ("公告", "第一行\0不可拼在一起", True),
+    ],
+    ids=["exact_limit", "name", "value", "nul"],
+)
+def test_text_limits_do_not_claim_the_entire_control_or_block_other_inputs(
+    editor, name, value, partial
+):
+    surface, node, watch, action = editor
+    node.element_info.name = name
+    node.iface_value.CurrentValue = value
+    surface.fixed = None
+    watch = watch.model_copy(update={"mode": "operate", "check": "review", "value": None})
+    captured = surface.capture(watch)
+    message, _ = captured.message(watch, 1)
+    assert message.truncated is partial
+    assert message.targets[0].name == name[:160]
+    assert message.targets[0].value == value.partition("\0")[0][:1024]
+    assert not captured.truncated  # An omitted string suffix is not a missing control.
+    assert captured.unchanged(surface.capture(watch), action)
+    node.iface_value.CurrentValue = value + "新"
+    assert not captured.unchanged(surface.capture(watch), action)
+
+
+def test_local_field_comparison_never_discloses_long_source_or_its_length(editor):
+    surface, node, watch, _ = editor
+    body = "原件" * 650
+    node.iface_value.CurrentValue = body
+    watch = watch.model_copy(update={"value": body})
+    message, _ = surface.capture(watch).message(watch, 1)
+    assert not message.truncated and message.targets[0].value == ""
+    assert message.check_result == "value_matches"
+    assert "原件" not in message.model_dump_json()

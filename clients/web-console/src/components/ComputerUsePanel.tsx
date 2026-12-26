@@ -321,7 +321,7 @@ function RunCard({ run, selected, available, editable, busy, onCommand, onChange
           <dd dir="auto">{source.text}</dd>
         </div>)}</dl>
         {waiting.report.sources.some(s => s.truncated) &&
-          <p className="cu-error">至少一次只读取了部分控件，未读到的内容仍需核实。</p>}
+          <p className="cu-error">至少一次未读全控件或文字，请在原窗口核实完整内容。</p>}
         <p className="desktop-card__note">时间以服务收到界面文字为准。请在本机核对原文和判断，验收后这里不再保留。</p>
       </section>}
       {waiting.text != null && <pre>{waiting.text}</pre>}

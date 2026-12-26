@@ -401,6 +401,7 @@ async def test_review_records_receipt_before_the_answer_and_marks_partial_data(l
         row = await done(wire, await start(wire))
         (source,) = row["decision"]["report"]["sources"]
         assert source["text"] == EAST and source["truncated"] is True
+        assert "部分控件或文字" in model.requests[0]["messages"][-1].content
         assert (
             datetime.fromisoformat(source["received_at"])
             <= called[0]

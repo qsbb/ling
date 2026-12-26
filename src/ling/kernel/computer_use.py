@@ -278,6 +278,8 @@ async def decide(
         "控件": controls,
         "动作": list(labels.values()),
     }
+    if obs.truncated:
+        payload["读取范围"] = "部分控件或文字未能读全，不能据此认定其余内容不存在。"
     if framed and cu.wants_sources(run):
         payload["验收依据"] = "看图后先用 controls 回到控件。看图时不提交报告。"
     if run.check == "artifact":

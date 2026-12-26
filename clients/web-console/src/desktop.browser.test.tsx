@@ -542,7 +542,7 @@ describe('电脑操作与配对页', () => {
       expect(await report.locator('dd').allTextContents()).toEqual(['东岸首班 08:40',quote]);
       expect(await report.locator('time').first().getAttribute('datetime')).toBe('2026-11-24T00:59:45Z');
       expect(await report.locator('time').last().getAttribute('datetime')).toBe(NOW);
-      expect(await report.getByText(/只读取了部分控件/).isVisible()).toBe(true);
+      expect(await report.getByText(/未读全控件或文字/).isVisible()).toBe(true);
       expect((await overflowOf(page)).doc).toBeLessThanOrEqual(1);
       await press('我已验收');
       await area.getByText('本人已核对').waitFor();
