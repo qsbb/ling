@@ -911,15 +911,15 @@ async def handle_memory_extract(payload: dict) -> None:
             ):
                 revisions = []
                 choices = ()
-            elif input_only_id:
+            else:
                 # The joint prompt can write facts, so it never receives the
                 # owner's words. Compare them only in a budgeted private call.
-                compare_setting = live.model_routing.reflection_daily_limit > 0
-            elif (needs_receipt and not is_group
-                  and window.channel != "web" and window.subject_id == subject_id):
-                # A group-only statement has no safe audience in the legacy
-                # self-canon store, which only supports private or public.
-                record_private_statement = True
+                compare_setting = bool(input_only_id) and live.model_routing.reflection_daily_limit > 0
+                # A confirmed private reply can still be indexed in its own
+                # window. The outbox carries only a reference to that receipt.
+                record_private_statement = (
+                    needs_receipt and not is_group and window.channel != "web" and window.subject_id == subject_id
+                )
 
         if (
             (revisions or record_private_statement or compare_setting) and previous_view
