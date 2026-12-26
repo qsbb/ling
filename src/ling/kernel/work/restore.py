@@ -4,11 +4,13 @@ import asyncio
 import json
 import sys
 
+from ling.domains.desktop import recovery as desktop_recovery
 from ling.domains.memory.service import remember_completed_activity
 from ling.domains.work import restore
 
 
 async def quarantine(db, markers):
+    await desktop_recovery.quarantine(db)
     await restore.quarantine(db, markers, on_completed=remember_completed_activity)
 
 

@@ -117,6 +117,7 @@ const reasons: Record<string, string> = {
   scope_changed: '本机已选择其他范围。', revoked: '授权已收回。', grant_changed: '授权已更新，请重新选择。',
   model_changed: '模型去向已变化，请核对后重新授权。', tools_disabled: '工具已关闭，请检查对话设置。',
   model_failed: '未得到有效的下一步操作。', emergency_stop: '工具已急停，旧许可已失效。',
+  backup_restored: '从备份恢复后，原授权已失效。请先在本机核实上次结果。',
   pairing_changed: '电脑已重新配对。', owner_changed: '原所有者权限已失效。', wrong_source: '授权未开放给此用途。',
   source_changed: '原活动或事项版本已失效。', source_paused: '原活动或事项已暂停。', needs_help: '需要你在本机处理。',
   copy_exists: '指定位置已有文件，无法确认是本次新建的副本。', timeout: '操作已超时，请检查应用。',
