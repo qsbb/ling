@@ -252,7 +252,15 @@ class Scene:
             self.document,
             self.projection,
             data,
-            [(t.target_ref, t.state_ref) for t in self.targets],
+            self.surface_ref,
+            self.output_ref,
+            self.check_result,
+            self.artifact,
+            self.truncated,
+            [
+                (t.target_ref, t.state_ref, t.role, t.name, t.value, t.actions, t.focused)
+                for t in self.targets
+            ],
         )
         obs = c.Observation.model_validate(
             dict(

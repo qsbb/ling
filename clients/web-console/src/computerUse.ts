@@ -183,6 +183,7 @@ export function computerError(error: unknown) {
   return '未能读取最新结果，请刷新后核对。';
 }
 export function resultOf(run: UseRun): string {
+  if (run.state === 'running' && run.reason === 'scene_wait') return '等界面变化';
   if (run.artifact?.review === 'rechecking') return '正在复核验收版本';
   if (run.state === 'waiting' && run.decision?.kind === 'question') return '等你回答';
   if (run.state === 'waiting' && run.reason === 'prior_effect') return '正在查证旧操作';

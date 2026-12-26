@@ -604,3 +604,50 @@ def test_point_confirmation_binds_document_state_and_every_path_pixel_but_ignore
     fresh.image.putpixel((192, 80), (255, 0, 0))
     assert fresh.dependency(action) != expected
     assert not scene.unchanged(fresh, action)
+
+
+def test_identical_visual_observations_drop_the_frame_and_tree_only_for_the_same_running_task(
+    tmp_path,
+):
+    class Visual(Field):
+        scope = c.Scope(
+            scope_ref="local", kind="window", label="地图", actions=["click"], pixels=True
+        )
+        picture = Image.new("RGB", (800, 600), "navy")
+
+        def capture(self, watch):
+            return Scene(
+                "map",
+                [c.Target(target_ref="place", state_ref="s", name="渡口", role="Text", actions=[])],
+                image=self.picture.copy(),
+            )
+
+    surface = Visual()
+    computer = Computer(
+        surface,
+        Journal(tmp_path / "wait.db"),
+        c.Welcome(type="welcome", version="computer.v2", epoch=5, pairing_rev=2),
+    )
+
+    def grab(**kw):
+        if computer.watch:
+            computer.unwatch()
+            computer.stop.clear()
+        return computer.capture(
+            request(
+                computer, goal_rev=1, mode="operate", pixels=True, check="explore", value=None, **kw
+            )
+        )
+
+    first, png = grab()
+    same, empty = grab(compare_previous=True, viewport=first.frame.frame_id)
+    assert png and same.unchanged and not empty and not same.frame and not same.targets
+    assert computer.scene is None
+    assert same.scene_ref == first.scene_ref and same.capture_seq > first.capture_seq
+    surface.picture.putpixel((10, 10), (255, 0, 0))
+    changed, png = grab(compare_previous=True, viewport=first.frame.frame_id)
+    assert not changed.unchanged and png and changed.targets
+    other, data = grab(run_id="other", compare_previous=True)
+    assert not other.unchanged and data == png.replace(
+        changed.frame.frame_id.encode(), other.frame.frame_id.encode()
+    )

@@ -113,6 +113,7 @@ class Computer:
         self.seq = 0
         self.stop = Event()
         self.region: tuple | None = None
+        self.last_seen: tuple | None = None
 
     def pulse(self, *, busy: bool = False) -> c.Pulse:
         # The peer must echo a live request to begin a capture. Each is consumed once.
@@ -158,6 +159,7 @@ class Computer:
             or (watch.check != "value" and watch.value is not None)
             or (watch.check == "copy" and (not scope.verify_copy or watch.mode != "operate"))
             or (watch.goal_rev is not None) != self.v2
+            or (watch.compare_previous and (not self.v2 or watch.local_frame))
             or (watch.local_frame and not (self.v2 and watch.pixels and watch.viewport))
             or (
                 watch.check == "artifact"
@@ -198,6 +200,20 @@ class Computer:
             self.obs, binary = scene.message(watch, self.seq, region)
             if not self.valid(deadline):
                 raise Unavailable("timeout")
+            seen = (
+                watch.run_id,
+                watch.run_revision,
+                watch.goal_rev,
+                watch.grant_revision,
+                self.obs.scene_ref,
+            )
+            if watch.compare_previous and self.last_seen == seen:
+                self.obs = self.obs.model_copy(
+                    update={"unchanged": True, "targets": [], "frame": None}
+                )
+                self.scene = None
+                return self.obs, None
+            self.last_seen = seen
             self.scene = scene
             self.region = (
                 (

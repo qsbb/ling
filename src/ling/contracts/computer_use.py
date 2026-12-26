@@ -422,6 +422,7 @@ class Watch(Bound):
     # Re-observe the previous crop after confirmation without caching the image.
     viewport: Ref | None = None
     local_frame: Literal[True] | None = None
+    compare_previous: Literal[True] | None = None
     remaining_ms: Count
     check: Check
     # Only the confirmed version. Never sent on read-only requests.
@@ -481,6 +482,7 @@ class Observation(Bound):
     scope_ref: Ref
     capture_seq: Count
     scene_ref: Ref
+    unchanged: Literal[True] | None = None
     # Opaque local identities for an unresolved input, independent of a new sharing session.
     surface_ref: Ref | None = None
     output_ref: Ref | None = None

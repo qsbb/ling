@@ -57,6 +57,7 @@ class Link:
     visual: bool = False
     viewport: str | None = None
     wait_scene: str = ""
+    last_waited: str = ""
     wait_run: tuple[str, int] | None = None
 
     async def device(self, db):
@@ -136,7 +137,18 @@ class Link:
                     | ((cu.Run.state == "waiting") & (cu.Run.reason == "input_busy"))
                     | ((cu.Run.state == "running") & (cu.Run.epoch == self.epoch)),
                 )
-                .order_by(case((cu.Run.state == "running", 0), else_=1), cu.Run.created_at)
+                .order_by(
+                    # Let a multi-step gesture finish. Passive observations make room for new
+                    # work, then rotate by run ID without rewriting progress on every poll.
+                    case(
+                        ((cu.Run.reason == "scene_wait") & (cu.Run.id > self.last_waited), 2),
+                        (cu.Run.reason == "scene_wait", 3),
+                        (cu.Run.state == "running", 0),
+                        else_=1,
+                    ),
+                    case((cu.Run.reason == "scene_wait", cu.Run.id), else_=""),
+                    cu.Run.created_at,
+                )
                 .limit(1)
             )
             if run is None:
@@ -154,10 +166,13 @@ class Link:
             if run.state != "running":
                 cu.transition(run, "running")
                 run.epoch = self.epoch
+            if run.reason == "scene_wait":
+                self.last_waited = run.id
             if self.wait_run != (run.id, run.revision):
-                self.wait_scene, self.crop = "", None
+                wait = run.evidence.get("scene_wait", {}) if run.reason == "scene_wait" else {}
+                self.wait_scene, self.crop = wait.get("stamp", ""), None
                 self.viewport = (run.decision or {}).get("viewport")
-                self.visual = bool(self.viewport)
+                self.visual = bool(self.viewport or wait.get("pixels"))
                 self.wait_run = (run.id, run.revision)
             # Start with controls. Images cross the wire only after a request to look.
             pixels = self.visual and bool(grant.policy["vision_model"])
@@ -178,6 +193,13 @@ class Link:
                     pixels=pixels,
                     crop=self.crop if pixels else None,
                     viewport=self.viewport if pixels else None,
+                    compare_previous=True
+                    if (
+                        run.reason == "scene_wait"
+                        and self.wait_scene
+                        and (device.computer_link or {}).get("version") == "computer.v2"
+                    )
+                    else None,
                     local_frame=True
                     if (
                         pixels
@@ -217,6 +239,16 @@ class Link:
                 return None
             run, grant, cfg = context
             ex.validate_observation(watch, obs, grant)
+            if obs.unchanged:
+                ex.require(
+                    watch.compare_previous
+                    and not obs.issue
+                    and not obs.frame
+                    and not obs.targets
+                    and run.reason == "scene_wait"
+                    and self.wait_scene == self.scene_stamp(obs)
+                )
+                return c.Read(kind="wait")
             if not await ex.observe(db, device, run, grant, self.box, obs):
                 return None
             if run.decision and run.decision.get("approved"):
@@ -232,8 +264,11 @@ class Link:
                 return c.Edit(
                     kind="set_value", target_ref=obs.targets[0].target_ref, material="selected"
                 )
-            if self.wait_scene == obs.scene_ref:
+            if self.wait_scene and self.wait_scene == self.scene_stamp(obs):
                 return c.Read(kind="wait")
+            if run.reason == "scene_wait":
+                run.reason = ""
+                run.evidence = {k: v for k, v in run.evidence.items() if k != "scene_wait"}
             material = cu.unseal(self.box, run)
 
         async def before_io() -> None:
@@ -245,6 +280,9 @@ class Link:
         return await controller.decide(
             self.router, cfg, grant, run, material, obs, pixels, before_io
         )
+
+    def scene_stamp(self, obs: c.Observation) -> str:
+        return self.box.computer_label(f"{obs.run_id}:{obs.scene_ref}".encode())
 
     async def inspected(self, msg: c.Inspected):
         if not self.watch or self.stage != "inspecting" or not self.inspecting:
@@ -274,7 +312,9 @@ class Link:
                 return self.release()
             if isinstance(choice, c.Read):
                 if choice.kind == "wait":
-                    self.wait_scene = obs.scene_ref
+                    if obs.unchanged:
+                        return self.release()
+                    self.wait_scene = self.scene_stamp(obs)
                     self.crop = None
                     self.viewport = obs.frame.frame_id if obs.frame else None
                 elif choice.kind == "observe":
@@ -288,10 +328,20 @@ class Link:
                     else:
                         self.crop, self.visual, self.viewport = crop, True, None
                         self.wait_scene = (
-                            obs.scene_ref if obs.frame and not crop and not self.watch.crop else ""
+                            self.scene_stamp(obs)
+                            if obs.frame and not crop and not self.watch.crop
+                            else ""
                         )
                 else:
+                    self.wait_scene = ""
                     ex.finish_choice(db, self.box, run, grant, choice)
+                if self.wait_scene and run.state == "running":
+                    self.last_waited = run.id
+                    run.reason = "scene_wait"
+                    run.evidence = {
+                        **run.evidence,
+                        "scene_wait": {"stamp": self.wait_scene, "pixels": bool(obs.frame)},
+                    }
                 return self.release()
             self.wait_scene, self.crop, self.viewport = "", None, None
             self.visual = isinstance(choice, c.Click | c.Drag | c.Scroll)
