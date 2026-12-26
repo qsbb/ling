@@ -112,6 +112,7 @@ class DesktopDevice(DesktopModel):
     name: str
     state: Literal["offline", "unavailable", "ready"]
     last_seen_at: datetime | None
+    notepad_ready: bool = False
 
 
 class DesktopStatus(DesktopModel):

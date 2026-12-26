@@ -106,9 +106,19 @@ async def _status(
 ) -> DesktopStatus:
     paired = None
     if device is not None and device.name and device.token_hash:
-        paired = DesktopDevice(name=device.name, state="offline", last_seen_at=device.last_seen_at)
+        paired = DesktopDevice(name=device.name, state="offline", last_seen_at=device.last_seen_at,
+                               notepad_ready=tasks.ready(device, now))
         if device.last_seen_at and now - device.last_seen_at < tasks.HEARTBEAT_TTL:
             paired.state = "ready" if device.ready else "unavailable"
+        if computer_use.online(device, now):
+            link = device.computer_link or {}
+            seen = datetime.fromtimestamp(link["seen"], tz=now.tzinfo)
+            if not paired.last_seen_at or seen > paired.last_seen_at:
+                paired.last_seen_at = seen
+            if link.get("ready"):
+                paired.state = "ready"
+            elif paired.state == "offline":
+                paired.state = "unavailable"
     if device_only:
         await session.commit()
         return DesktopStatus(device=paired, paused=device.paused if device and paired else True, tasks=[])
@@ -207,7 +217,8 @@ async def desktop_control(
     device = _require_pairing(await tasks.lock_device(session, settings.actor_id))
     now = utcnow()
     task = await tasks.active_task(session, device, now, on_terminal=_record_activity_step)
-    if not body.paused and not tasks.ready(device, now):
+    computer_ready = computer_use.online(device, now) and (device.computer_link or {}).get("ready")
+    if not body.paused and not tasks.ready(device, now) and not computer_ready:
         raise _conflict("请先连接伴生端并解锁 Windows 桌面", "desktop_not_ready")
     device.paused = body.paused
     if body.paused:

@@ -311,6 +311,8 @@ class Watch(Bound):
     mode: Mode
     pixels: StrictBool
     crop: Crop | None = None
+    # Re-observe the previous crop after confirmation without caching the image.
+    viewport: Ref | None = None
     remaining_ms: Count
     check: Check
     # Only the confirmed version. Never sent on read-only requests.
@@ -319,6 +321,8 @@ class Watch(Bound):
 
 class Unwatch(Bound):
     type: Literal["unwatch"]
+    wait_change: StrictBool = False
+    settled_op: Ref | None = None
 
 
 class Frame(Strict):
@@ -409,5 +413,6 @@ class Report(Query):
     receipt: Receipt | None
 
 
-class Released(Bound):
-    type: Literal["released"]
+class Ack(Connected):
+    type: Literal["ack"]
+    settled_op: Ref

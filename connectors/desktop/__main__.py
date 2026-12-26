@@ -5,6 +5,8 @@ from __future__ import annotations
 import argparse
 import asyncio
 import getpass
+import hashlib
+import ipaddress
 import logging
 import os
 import sys
@@ -14,6 +16,10 @@ import httpx
 
 from connectors.desktop.companion import DesktopCompanion
 from ling.ops.transport import transport_problem
+
+
+class ManualSelectionError(ValueError):
+    """A local error message with no observation payload."""
 
 
 class CopyMismatch(ValueError):
@@ -36,11 +42,48 @@ async def _run(url: httpx.URL, token: str, review: list[str] | None = None) -> N
         await DesktopCompanion(http, WindowsNotepad()).run()
 
 
+def computer_url(url: httpx.URL) -> str:
+    if url.scheme == "http" and url.host != "localhost":
+        try:
+            local = ipaddress.ip_address(url.host).is_loopback
+        except ValueError:
+            local = False
+        if not local:
+            raise ValueError("远程共享窗口请使用 HTTPS")
+    scheme = "wss" if url.scheme == "https" else "ws"
+    return str(url.copy_with(scheme=scheme, path="/v1/desktop/companion/computer"))
+
+
+def _computer(endpoint: str, token: str, args: argparse.Namespace) -> None:
+    from connectors.desktop.computer import Journal, run
+    from connectors.desktop.computer_surface import Unavailable
+    from connectors.desktop.computer_windows import WindowsSurface
+    try:
+        surface = WindowsSurface.select(args.computer, args.pixels, args.copy_target, args.application)
+    except ImportError:
+        raise ManualSelectionError('需要安装电脑控制依赖，请运行 py -m pip install ".[computer-use]"') from None
+    except (Unavailable, ValueError, EOFError, OSError):
+        raise ManualSelectionError("未开始共享，请检查交互桌面、窗口选择和输出位置") from None
+    root = Path(os.environ.get("LOCALAPPDATA") or Path.home()) / "Ling" / "computer"
+    namespace = hashlib.sha256((endpoint + "\n" + token).encode()).hexdigest()
+    asyncio.run(run(endpoint, token, surface, Journal(root / namespace / "receipts.sqlite3")))
+
+
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Ling 的 Windows 记事本伴生端")
+    parser = argparse.ArgumentParser(description="Ling 的 Windows 桌面伴生端")
     parser.add_argument("--url", required=True, help="Ling API 地址，如 https://ling.example")
     parser.add_argument("--verify-copy", nargs=2, metavar=("ACTIVITY", "LOCAL_FILE"), help="只读核对另一台设备的作品断点")
+    parser.add_argument("--computer", choices=["field", "window", "desktop"], help="在本机选定编辑区、窗口或专用桌面")
+    parser.add_argument("--pixels", action="store_true", help="允许为所选窗口申请画面读取与坐标操作")
+    parser.add_argument("--copy-target", type=Path, help="用于核实副本的新文件绝对路径")
+    parser.add_argument("--application", action="append", type=Path, default=[], help="专用桌面中允许启动的应用绝对路径，可重复")
     args = parser.parse_args()
+    if args.computer and args.verify_copy:
+        parser.error("核对作品断点与共享电脑需分别启动")
+    if (args.pixels or args.copy_target) and args.computer not in {"window", "desktop"}:
+        parser.error("画面和副本核实仅适用于窗口或专用桌面")
+    if args.application and args.computer != "desktop":
+        parser.error("指定应用只适用于专用桌面")
     if sys.platform != "win32" and not args.verify_copy:
         parser.error("请在已登录的 Windows 桌面中启动伴生端")
     try:
@@ -52,6 +95,10 @@ def main() -> int:
         or url.path not in {"", "/"} or url.query or url.fragment
     ):
         parser.error("请输入 Ling 实例的 HTTP 或 HTTPS 根地址")
+    try:
+        endpoint = computer_url(url) if args.computer else ""
+    except ValueError as exc:
+        parser.error(str(exc))
     token = os.environ.get("LING_DESKTOP_TOKEN") or getpass.getpass("配对令牌：")
     if len(token) != 43 or not token.isascii() or any(char.isspace() for char in token):
         parser.error("请提供 Ling 生成的 Windows 配对令牌")
@@ -59,7 +106,17 @@ def main() -> int:
     logging.getLogger("httpx").setLevel(logging.WARNING)
     logging.getLogger(__name__).info("正在连接 Ling，按 Ctrl+C 可退出")
     try:
-        asyncio.run(_run(url, token, args.verify_copy))
+        if endpoint:
+            try:
+                _computer(endpoint, token, args)
+            except ManualSelectionError as exc:
+                print(str(exc), file=sys.stderr)
+                return 1
+            except (ValueError, ConnectionRefusedError):
+                print("本次共享中断，请检查配对、伴生端和服务版本", file=sys.stderr)
+                return 1
+        else:
+            asyncio.run(_run(url, token, args.verify_copy))
     except KeyboardInterrupt:
         return 0
     except CopyMismatch:

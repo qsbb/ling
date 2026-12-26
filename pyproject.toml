@@ -39,6 +39,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+computer-use = ["pywinauto>=0.6.8,<0.7; sys_platform == 'win32'", "psutil>=5.9,<8; sys_platform == 'win32'"]
 qq-desktop = ["pywinauto>=0.6.8,<0.7; sys_platform == 'win32'", "psutil>=5.9,<8; sys_platform == 'win32'"]
 dev = [
   "pytest>=8.3,<9",

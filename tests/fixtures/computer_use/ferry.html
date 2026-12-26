@@ -1,0 +1,92 @@
+<!doctype html>
+<html lang="zh-CN"><meta charset="utf-8"><title>渡口路线图 · 本地演练</title>
+<style>
+  :root { color: #163844; background: #f4f7f3; font: 17px/1.55 system-ui,sans-serif }
+  body { max-width: 680px; margin: 3rem auto; padding: 0 2rem }
+  header,footer { display: flex; align-items: center; gap: 1em; justify-content: space-between }
+  button,a { font: inherit; color: inherit; padding: .6em 1em; border: 1px solid #9cbfb6; border-radius: .5em; background: white; cursor: pointer }
+  #locations button { display: block; width: 100%; margin: .7em 0; text-align: left }
+  section { margin: 1.5em 0 }
+  canvas { background: #e1eddd; width: 100%; border-radius: 1rem }
+  dialog { border: 1px solid #9cbfb6; border-radius: 1rem; padding: 2rem }
+  dialog::backdrop { background: #16384480 }
+  #save,#confirm { color: white; background: #17645c; border-color: #17645c }
+</style>
+<header><h1>渡口路线图</h1><span>东岸与西岸</span></header>
+<section id="locations"></section>
+<canvas hidden width="680" height="304" aria-label="点选渡口添加标记"></canvas>
+<footer><output>尚未标记</output><button id="save">另存副本</button></footer>
+<dialog>
+  <h2>另存副本</h2>
+  <p>生成一份新的 ferry-copy.json</p>
+  <button id="cancel">返回</button>
+  <button id="confirm">保存副本</button>
+</dialog>
+<script>
+  const original = [
+    {bank:"西岸",place:"渡口",marks:0},
+    {bank:"东岸",place:"渡口",marks:0},
+    {bank:"东岸",place:"旧桥",marks:1}
+  ]
+  const places = structuredClone(original)
+  const params = new URLSearchParams(location.search)
+  const reverse = params.has("reverse") || (!params.has("seed") && Math.random() < 0.5)
+  const $ = selector => document.querySelector(selector)
+  const canvas = $("canvas")
+  const graphics = canvas.getContext("2d")
+  const dialog = $("dialog")
+  const locations = $("#locations")
+  const points = [[138,reverse ? 95 : 190],[reverse ? 514 : 464, reverse ? 180 : 78],[550,264]]
+  function mark(index) {
+    places[index].marks++
+    $("output").textContent = places[index].bank + places[index].place + " · 已标记 " + places[index].marks + " 次"
+    draw()
+  }
+  function draw() {
+    if (params.has("canvas")) {
+      canvas.hidden = false
+      graphics.fillStyle = "#e1eddd"
+      graphics.fillRect(0,0,680,304)
+      graphics.fillStyle = "#aaced5"
+      graphics.fillRect(278,0,110,304)
+      points.forEach(([x,y],i) => {
+        const {bank,place,marks} = places[i]
+        graphics.fillStyle = marks ? "#d36a21" : "#0064a0"
+        graphics.beginPath()
+        graphics.arc(x,y,15,0,2*Math.PI)
+        graphics.fill()
+        graphics.fillStyle = "#163844"
+        graphics.font = "bold 20px sans-serif"
+        graphics.fillText(bank + place,x-34,y-28)
+      })
+    } else {
+      locations.replaceChildren()
+      for (const i of (reverse ? [2,1,0] : [0,2,1])) {
+        const {bank,place,marks} = places[i]
+        const button = document.createElement("button")
+        button.textContent = bank + " · " + place + "　添加标记（已有 " + marks + "）"
+        button.onclick = () => mark(i)
+        locations.append(button)
+      }
+    }
+  }
+  canvas.onclick = event => {
+    const x = event.offsetX * canvas.width / canvas.clientWidth
+    const y = event.offsetY * canvas.height / canvas.clientHeight
+    const index = points.findIndex(([a,b]) => Math.hypot(x-a,y-b) <= 15)
+    if (index >= 0) mark(index)
+  }
+  $("#save").onclick = () => dialog.showModal()
+  $("#cancel").onclick = () => dialog.close()
+  $("#confirm").onclick = () => {
+    const link = document.createElement("a")
+    link.download = "ferry-copy.json"
+    link.href = URL.createObjectURL(new Blob([JSON.stringify(places)], {type:"application/json"}))
+    link.click()
+    URL.revokeObjectURL(link.href)
+    dialog.close()
+    $("output").textContent = "已请求另存副本"
+  }
+  draw()
+</script>
+</html>

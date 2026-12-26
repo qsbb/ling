@@ -13,6 +13,7 @@ from typing import Protocol
 
 import httpx
 
+from connectors.sdk.desktop_input import HEADERS, input_slot
 from ling.contracts.desktop import (
     CompanionIssue,
     DesktopAssignment,
@@ -55,7 +56,7 @@ class DesktopCompanion:
 
     async def _post(self, path: str, payload: dict) -> httpx.Response:
         async with asyncio.timeout(3):
-            response = await self.http.post(f"/v1/desktop/companion{path}", json=payload)
+            response = await self.http.post(f"/v1/desktop/companion{path}", json=payload, headers=HEADERS)
             response.raise_for_status()
             return response
 
@@ -81,7 +82,10 @@ class DesktopCompanion:
         # Measure from before the request so network delay cannot extend the lease.
         deadline = sent_at + assignment.lease_seconds
         try:
-            await self._notepad(assignment, deadline)
+            with input_slot() as acquired:
+                if not acquired:
+                    raise DesktopExecutionError("window_changed")
+                await self._notepad(assignment, deadline)
         except DesktopExecutionError as exc:
             await self._abort(assignment, exc.reason)
         except (httpx.HTTPError, TimeoutError):

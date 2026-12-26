@@ -1,6 +1,6 @@
 # Windows 桌面任务
 
-所有者可以配对一台 Windows 电脑，允许 Ling 打开一份临时记事本、写入文本并回读。Windows 伴生端主动访问 Ling API，界面可从 API 看到连接状态、处理到哪一步和最终结果。
+所有者可以配对一台 Windows 电脑，选择让 Ling 在临时记事本里写字，或在本机选定的范围内使用电脑。两种模式共用配对和暂停控制，分别启动、分别授权。Windows 伴生端主动连接 Ling。
 
 ## 配对与试运行
 
@@ -17,7 +17,55 @@
 
 终端按 **Ctrl+C** 可退出。Windows 可以在后台打开记事本。操作期间可切到本次记事本查看，切到其他窗口、切换记事本标签、锁屏或断线会停止推进。重新连接且状态为就绪后，所有者可恢复接收并提交新任务。
 
-## Web 接口
+## 让 Ling 使用已选的窗口
+
+电脑使用需要新版 API、已迁移的数据库、启用工具的动作模型和运行在同一 Windows 会话中的新版伴生端。远程连接用 HTTPS，反向代理需支持 WebSocket。仅在同一台机器的回环地址可用 HTTP。
+
+```powershell
+py -m pip install ".[computer-use]"
+py -m connectors.desktop --url https://ling.example --computer field
+```
+
+在终端选择窗口，按提示选定范围并为它起一个可在 Ling 中显示的名称。确认后将共享窗口切到前台。配对令牌仅用于连接，控制台里的授权决定用途、操作能力、接收观察的模型、是否逐步确认和截止时间。未启动记事本模式时，单独共享电脑不能领取记事本任务。
+
+| 启动选项 | Ling 能做什么 |
+| --- | --- |
+| `--computer field` | 选定一个支持 UI Automation 读写的编辑区。模型只能得到共享名称、可用动作和比对结果。已有正文留在本机。核对稿件时由设备原样填入并逐字回读 |
+| `--computer window` | 读取前台所选窗口的控件文字与状态。操作授权可激活控件、替换或输入文字、使用限定的按键，并进入该应用同进程的所属对话框 |
+| `--computer desktop` | 在隔离的专用会话里切换本机逐一选定的窗口。可重复用 `--application` 指定允许启动的本机应用绝对路径。服务端无法指定程序路径或启动参数 |
+| `--pixels` | 为窗口或专用桌面开启申请图像的能力。还需在授权中选择视觉模型。先看控件，按需读取当前窗口或局部画面，再进行点按、拖动、滚动。获取窗口图失败时停下 |
+| `--copy-target "C:\Demo\ferry-copy.json"` | 在本机指定一个尚不存在的输出文件。只核对该位置是否新出现非空常规文件。不能据此确认内容、作者、送达或已读。副本路径留在设备上 |
+
+窗口内可能有其他文档、账号、链接和可产生外部影响的控件。使用虚构材料或专用会话，移走无关窗口和账号。只需填一稿时优先选固定编辑区。密码控件、部分系统界面、即时通讯和终端应用会阻止共享。自绘界面可能没有可识别的保密标记，窗口授权也无法限制应用自身访问文件或联网。逐步确认时先在本机看清目标和可能的结果。
+
+- **接管**时按 F8。正在操作期间检测到本机其他输入也会让出控制。已经进入应用的调用可能完成。处理完按 F9 交还，再在控制台恢复该任务。F8、F9 需要在本机会话内使用，应用本身也可能响应这些键。
+- **暂停**保留任务并放弃旧操作许可。**停止**结束这一项。**收回授权**阻止原授权下的后续操作。更换配对、重新启动并选定共享范围后要重新授权。终端按 Ctrl+C 退出共享。
+- **断线**后先查询原操作号。设备在当前 Windows 用户的应用数据目录保存配对隔离的操作编号和待确认的最小回执，服务确认后删除。未取得回执时可能需要本机查证。先检查文件或编辑区，再决定是否允许继续，避免重复提交。
+
+### 本地演练
+
+用临时浏览器配置打开仓库的 [渡口路线图](../tests/fixtures/computer_use/ferry.html)。默认是控件版，文件地址末尾加 `?canvas` 切换为自绘版，加 `&reverse` 可以改变布局。将浏览器设为下载到空的测试目录，关闭同窗口的其他标签，选择该窗口并设置副本路径。自绘版额外加 `--pixels`。
+
+```powershell
+py -m connectors.desktop --url https://ling.example --computer window --pixels --copy-target "C:\Demo\ferry-copy.json"
+```
+
+授权后用「只给东岸渡口加一个标记，再另存副本」试运行。单独打开下载目录，确认只有一份 `ferry-copy.json`，西岸渡口、东岸渡口、东岸旧桥的标记数依次为 0、1、1。控件树或窗口采集是否可用取决于 Windows、浏览器和页面的实际支持。
+
+### 电脑使用接口
+
+以下端点均需所有者身份。配对令牌连接 `/v1/desktop/companion/computer` 时使用 `Authorization: Bearer`，不放在 URL 中。观察不进入聊天消息，图片和控件列表不存入任务历史。
+
+| 方法与路径 | 用途 |
+| --- | --- |
+| `GET /v1/desktop/computer` | 查看当前共享、可用模型、授权、最近的任务和等待决定。设备配对页仅查询 `GET /v1/desktop?device_only=true` |
+| `PUT /v1/desktop/computer/grants/{id}` | 以 `expected_revision` 新建或修改授权。新建传 0，更新传当前版本。`purposes` 区分手动、自用和事项 |
+| `DELETE /v1/desktop/computer/grants/{id}` | 收回一份授权 |
+| `POST /v1/desktop/computer/runs` | 同一 `request_id` 和内容可安全重试。核对条件 `value` 用指定稿件，`copy` 核对副本出现，`review` 由所有者验收，`explore` 仅记录探索 |
+| `GET /v1/desktop/computer/runs/{id}` | 查看该任务的进度、证据和未完成原因 |
+| `POST /v1/desktop/computer/runs/{id}/commands` | 用 `command_id`、`expected_revision` 和 `kind` 暂停、恢复、停止、同意或拒绝。确认操作须带本次 `decision_id` |
+
+## 记事本与配对接口
 
 沿用 Web 登录会话和所有者校验。写请求使用同源 Cookie，带 JSON 的请求使用 `Content-Type: application/json`。开发环境的 OpenAPI 位于 `/api/openapi.json`。
 

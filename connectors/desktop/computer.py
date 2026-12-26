@@ -1,0 +1,462 @@
+"""Opt-in, paired desktop session. Hold no input while the model thinks."""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import logging
+import sqlite3
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from threading import Event
+from time import monotonic
+from typing import Any
+
+from websockets.asyncio.client import connect
+from websockets.exceptions import ConnectionClosed, InvalidStatus
+
+from connectors.desktop.computer_surface import (
+    NotCalled,
+    Partial,
+    Scene,
+    Surface,
+    Unavailable,
+    ref,
+)
+from connectors.sdk.desktop_input import idle, input_slot
+from ling.contracts import computer_use as c
+from ling.contracts.model_output import parse_model_json
+
+log = logging.getLogger(__name__)
+
+
+class Direct(connect):
+    def process_redirect(self, exc: Exception) -> Exception:
+        return exc
+
+
+def operation(msg: c.Operation) -> dict:
+    return msg.model_dump(include={"op_id", "run_id", "run_revision", "epoch", "seq"})
+
+
+def receipt(msg: c.Operation, dispatch: str, effect: str = "", proof: str = "") -> c.Receipt:
+    return c.Receipt.model_validate(
+        {
+            **operation(msg),
+            "type": "receipt",
+            "dispatch": dispatch,
+            "effect": effect or dispatch,
+            "proof": proof,
+        }
+    )
+
+
+class Journal:
+    """A crash after reservation is an unknown effect. Never persist window data."""
+
+    def __init__(self, path: Path):
+        self.path = path
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with contextlib.closing(sqlite3.connect(path)) as conn, conn:
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS operations "
+                "(op TEXT PRIMARY KEY, pairing INTEGER NOT NULL, receipt TEXT NOT NULL)"
+            )
+
+    def read(self, pair: int, op: str) -> c.Receipt | None:
+        with contextlib.closing(sqlite3.connect(self.path)) as conn:
+            row = conn.execute(
+                "SELECT receipt FROM operations WHERE op=? AND pairing=?", (op, pair)
+            ).fetchone()
+            return c.Receipt.model_validate_json(row[0]) if row else None
+
+    def reserve(self, pair: int, msg: c.Permit) -> bool:
+        with contextlib.closing(sqlite3.connect(self.path)) as conn, conn:
+            return (
+                conn.execute(
+                    "INSERT OR IGNORE INTO operations VALUES (?,?,?)",
+                    (msg.op_id, pair, receipt(msg, "unknown").model_dump_json()),
+                ).rowcount
+                == 1
+            )
+
+    def settle(self, pair: int, result: c.Receipt) -> None:
+        with contextlib.closing(sqlite3.connect(self.path)) as conn, conn:
+            conn.execute(
+                "UPDATE operations SET receipt=? WHERE op=? AND pairing=?",
+                (result.model_dump_json(), result.op_id, pair),
+            )
+
+    def forget(self, pair: int, op: str) -> None:
+        with contextlib.closing(sqlite3.connect(self.path)) as conn, conn:
+            conn.execute("DELETE FROM operations WHERE op=? AND pairing=?", (op, pair))
+
+
+class Computer:
+    """Synchronous surface operations run on one COM thread, never in the socket loop."""
+
+    def __init__(self, surface: Surface, journal: Journal, welcome: c.Welcome):
+        self.surface = surface
+        self.journal = journal
+        self.epoch = welcome.epoch
+        self.pair = welcome.pairing_rev
+        self.requests: dict[str, float] = {}
+        self.watch: c.Watch | None = None
+        self.obs: c.Observation | None = None
+        self.scene: Scene | None = None
+        self.prepared: c.Prepare | None = None
+        self.ready_id = ""
+        self.ready_at = 0.0
+        self.seq = 0
+        self.stop = Event()
+        self.region: tuple | None = None
+
+    def pulse(self) -> c.Pulse:
+        # The peer must echo a live request to begin a capture. Each is consumed once.
+        now = monotonic()
+        self.requests = {k: v for k, v in self.requests.items() if now - v < 10}
+        key = ref()
+        self.requests[key] = now
+        return c.Pulse(
+            type="pulse",
+            epoch=self.epoch,
+            request_ref=key,
+            ready=self.surface.available(),
+            taken=self.surface.taken(),
+            idle=idle(),
+        )
+
+    def unwatch(self) -> None:
+        self.stop.set()
+        self.surface.monitor(False)
+        self.watch = self.scene = self.obs = self.prepared = None
+        self.ready_id = ""
+
+    def valid(self, deadline: float) -> bool:
+        return (
+            not self.stop.is_set()
+            and self.surface.available()
+            and not self.surface.taken()
+            and monotonic() < deadline
+        )
+
+    def capture(self, watch: c.Watch) -> tuple[c.Observation, bytes | None]:
+        scope = self.surface.scope
+        start = self.requests.pop(watch.request_ref, None)
+        if (
+            self.watch
+            or watch.epoch != self.epoch
+            or start is None
+            or watch.scope_ref != scope.scope_ref
+            or (watch.pixels and not scope.pixels)
+            or (watch.mode == "field" and scope.kind != "field")
+            or (watch.mode == "operate" and scope.kind == "field")
+            or (watch.check == "value" and (watch.mode != "field" or watch.value is None))
+            or (watch.check != "value" and watch.value is not None)
+            or (watch.check == "copy" and (not scope.verify_copy or watch.mode != "operate"))
+        ):
+            raise ValueError("scope mismatch")
+        deadline = start + watch.remaining_ms / 1000
+        self.seq += 1
+        self.watch = watch
+        self.surface.monitor(True)
+        try:
+            if not self.valid(deadline):
+                raise Unavailable("timeout")
+            scene = self.surface.capture(watch)
+            if scene.image and not watch.pixels:
+                raise Unavailable("private")
+            if watch.mode == "read":
+                scene.targets = [t.model_copy(update={"actions": []}) for t in scene.targets]
+            region = None
+            if watch.crop or watch.viewport:
+                if not self.region or self.region[:2] != (watch.run_id, scene.document):
+                    raise Unavailable("target_changed")
+                _, _, revision, frame_id, projection = self.region
+                if not scene.image or scene.image.size != (projection.width, projection.height):
+                    raise Unavailable("target_changed")
+                if watch.crop and not watch.viewport and revision == watch.run_revision:
+                    region = projection.crop(watch.crop)
+                elif watch.viewport == frame_id and not watch.crop:
+                    region = projection.region
+                else:
+                    raise Unavailable("target_changed")
+            self.obs, binary = scene.message(watch, self.seq, region)
+            if not self.valid(deadline):
+                raise Unavailable("timeout")
+            self.scene = scene
+            self.region = (
+                (
+                    watch.run_id,
+                    scene.document,
+                    watch.run_revision,
+                    self.obs.frame.frame_id,
+                    scene.projection,
+                )
+                if scene.projection and self.obs.frame
+                else None
+            )
+            return self.obs, binary
+        except (Unavailable, OSError, ValueError) as exc:
+            self.scene = self.obs = None
+            return c.Observation.model_validate(
+                dict(
+                    type="observation",
+                    epoch=self.epoch,
+                    run_id=watch.run_id,
+                    run_revision=watch.run_revision,
+                    watch_id=watch.watch_id,
+                    scope_ref=scope.scope_ref,
+                    capture_seq=self.seq,
+                    obs_id=ref(),
+                    scene_ref=ref(),
+                    targets=[],
+                    issue=exc.reason if isinstance(exc, Unavailable) else "unavailable",
+                )
+            ), None
+
+    def check(self, msg: c.Prepare) -> None:
+        watch, obs, scene = self.watch, self.obs, self.scene
+        if (
+            not watch
+            or not obs
+            or not scene
+            or watch.mode == "read"
+            or (msg.epoch, msg.run_id, msg.run_revision, msg.watch_id, msg.obs_id)
+            != (self.epoch, watch.run_id, watch.run_revision, watch.watch_id, obs.obs_id)
+        ):
+            raise NotCalled
+        action = msg.action
+        if action.kind not in self.surface.scope.actions:
+            raise NotCalled
+        if isinstance(action, c.Click | c.Drag | c.Scroll):
+            if not watch.pixels or not scene.projection:
+                raise NotCalled
+            scene.points(action)
+        elif action.kind not in scene.target(action.target_ref).actions:
+            raise NotCalled
+        if isinstance(action, c.Edit) and (
+            (watch.check == "value") != bool(action.material)
+            or (action.material and action.kind != "set_value")
+        ):
+            raise NotCalled
+
+    def prepare(self, msg: c.Prepare) -> c.Ready:
+        ready = c.Ready(type="ready", **operation(msg), ready_id=ref())
+        if self.prepared:
+            raise ValueError("duplicate preparation")
+        try:
+            self.check(msg)
+            if not self.valid(float("inf")):
+                ready.problem = "taken"
+            elif not idle():
+                ready.problem = "busy"
+            elif (
+                not self.scene
+                or not self.watch
+                or not self.scene.unchanged(self.surface.capture(self.watch), msg.action)
+            ):
+                ready.problem = "stale"
+        except NotCalled:
+            ready.problem = "stale"
+        except (Unavailable, OSError, ValueError):
+            ready.problem = "unavailable"
+        if not ready.problem:
+            self.ready_id = ready.ready_id
+            self.prepared = msg
+            self.ready_at = monotonic()
+        return ready
+
+    def perform(self, msg: c.Permit) -> c.Receipt:
+        prepared, watch, scene = self.prepared, self.watch, self.scene
+        if msg.epoch != self.epoch:
+            raise ValueError("wrong connection")
+        prior = self.journal.read(self.pair, msg.op_id)
+        if prior:
+            if operation(prior) != operation(msg):
+                raise ValueError("wrong operation")
+            return prior
+        if (
+            not prepared
+            or not watch
+            or not scene
+            or msg.ready_id != self.ready_id
+            or operation(prepared) != operation(msg)
+        ):
+            return receipt(msg, "not_called")
+        deadline = self.ready_at + msg.remaining_ms / 1000
+        self.prepared = None
+
+        def allowed() -> bool:
+            return self.valid(deadline)
+
+        with input_slot() as free:
+            if not free or not allowed():
+                return receipt(msg, "not_called")
+            self.check(prepared)
+            if not self.journal.reserve(self.pair, msg):
+                return self.journal.read(self.pair, msg.op_id) or receipt(msg, "unknown")
+            try:
+                fresh = self.surface.capture(watch)
+                if (
+                    not allowed()
+                    or fresh.check_result
+                    or not scene.unchanged(fresh, prepared.action)
+                ):
+                    raise NotCalled
+                fresh.projection = scene.projection
+                effect, proof = self.surface.execute(fresh, prepared.action, watch, allowed)
+                result = receipt(msg, "returned", effect, proof)
+            except NotCalled:
+                result = receipt(msg, "not_called")
+            except Partial:
+                result = receipt(msg, "partial")
+            except Exception:
+                # A native timeout or broken readback can occur after the app changed.
+                result = receipt(msg, "unknown")
+            self.journal.settle(self.pair, result)
+            return result
+
+    def status(self, msg: c.Query) -> c.Report:
+        old = self.journal.read(self.pair, msg.op_id)
+        if old and operation(old) != {**operation(msg), "epoch": msg.original_epoch}:
+            old = None
+        return c.Report(**msg.model_dump(), receipt=old)
+
+
+def decode(raw):
+    if not isinstance(raw, str) or len(raw.encode()) > c.MAX_TEXT_FRAME:
+        raise ValueError("invalid frame")
+    data = parse_model_json(raw)
+    if not isinstance(data, dict):
+        raise ValueError("invalid object")
+    return data
+
+
+async def session(ws, surface: Surface, journal: Journal, executor: ThreadPoolExecutor) -> None:
+    async def send(msg):
+        await ws.send(msg.model_dump_json(exclude_none=True))
+
+    await send(
+        c.Hello(type="hello", version="computer.v1", scope=surface.scope, arbitration="desktop.v1")
+    )
+    welcome = c.Welcome.model_validate(decode(await asyncio.wait_for(ws.recv(), 10)))
+    computer = Computer(surface, journal, welcome)
+    loop = asyncio.get_running_loop()
+    reader = asyncio.create_task(ws.recv())
+    job: asyncio.Future[Any] | None = None
+    release = False
+    next_heartbeat = 0.0
+    watching: c.Watch | None = None
+    last_taken = False
+    log.info("本机共享「%s」已连接。按 F8 接管，F9 交还，Ctrl+C 退出", surface.scope.label)
+    try:
+        while True:
+            # Sample the two handover keys locally even while a UIA call blocks.
+            # Send state transitions immediately without polling the server at this rate.
+            taken = surface.taken()
+            if taken:
+                computer.stop.set()
+            if taken != last_taken or loop.time() >= next_heartbeat:
+                pulse = computer.pulse()
+                last_taken = pulse.taken
+                if pulse.taken or not pulse.ready:
+                    computer.stop.set()
+                await send(pulse)
+                next_heartbeat = loop.time() + (0.5 if watching else 2)
+            done, _ = await asyncio.wait(
+                [reader, job] if job else [reader],
+                timeout=min(0.05, max(0, next_heartbeat - loop.time())),
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            if reader in done:
+                data = decode(reader.result())
+                if data.get("epoch") != computer.epoch:
+                    raise ValueError("obsolete connection")
+                reader = asyncio.create_task(ws.recv())
+                kind = data.get("type")
+                if kind == "unwatch":
+                    stop = c.Unwatch.model_validate(data)
+                    if watching and (watching.run_id, watching.run_revision) == (
+                        stop.run_id,
+                        stop.run_revision,
+                    ):
+                        computer.stop.set()
+                        watching = None
+                        if stop.settled_op:
+                            journal.forget(computer.pair, stop.settled_op)
+                        release = True
+                        if not job:
+                            computer.unwatch()
+                            release = False
+                            next_heartbeat = loop.time() + 0.5 if stop.wait_change else 0
+                elif kind == "ack":
+                    journal.forget(computer.pair, c.Ack.model_validate(data).settled_op)
+                elif kind == "status":
+                    await send(computer.status(c.Query.model_validate(data)))
+                elif job:
+                    raise ValueError("concurrent commands")
+                elif kind == "watch":
+                    if watching:
+                        raise ValueError("concurrent watch")
+                    watching = c.Watch.model_validate(data)
+                    computer.stop.clear()
+                    next_heartbeat = min(next_heartbeat, loop.time() + 0.5)
+                    log.info("正在使用「%s」", surface.scope.label)
+                    job = loop.run_in_executor(executor, computer.capture, watching)
+                elif kind == "prepare":
+                    job = loop.run_in_executor(
+                        executor, computer.prepare, c.Prepare.model_validate(data)
+                    )
+                elif kind == "permit":
+                    job = loop.run_in_executor(
+                        executor, computer.perform, c.Permit.model_validate(data)
+                    )
+                else:
+                    raise ValueError("unknown command")
+            if job and job in done:
+                result = job.result()
+                job = None
+                if isinstance(result, c.Receipt):
+                    await send(result)
+                elif not release and isinstance(result, tuple):
+                    obs, image = result
+                    if computer.stop.is_set() or surface.taken():
+                        next_heartbeat = 0
+                    else:
+                        await send(obs)
+                        if image:
+                            await ws.send(image)
+                elif not release:
+                    await send(result)
+                if release:
+                    computer.unwatch()
+                    release = False
+                    next_heartbeat = 0
+    finally:
+        computer.stop.set()
+        reader.cancel()
+        await asyncio.gather(reader, return_exceptions=True)
+        if job:
+            await asyncio.gather(job, return_exceptions=True)
+        computer.unwatch()
+
+
+async def run(url: str, token: str, surface: Surface, journal: Journal) -> None:
+    with ThreadPoolExecutor(max_workers=1, thread_name_prefix="desktop-uia") as executor:
+        while True:
+            try:
+                async with Direct(
+                    url,
+                    additional_headers={"Authorization": "Bearer " + token},
+                    proxy=None,
+                    max_size=c.MAX_TEXT_FRAME,
+                    compression=None,
+                ) as ws:
+                    await session(ws, surface, journal, executor)
+            except InvalidStatus as exc:
+                if exc.response.status_code < 500:
+                    raise ConnectionRefusedError("请核对配对和服务版本") from None
+            except (ConnectionClosed, OSError, TimeoutError):
+                log.warning("与 Ling 失联，已放弃本次输入。正在重新连接")
+            await asyncio.sleep(2)

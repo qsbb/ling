@@ -381,6 +381,7 @@ async def test_lost_receipt_reconnect_looks_up_original_never_reissues(wire):
     query = await wire.recv("status")
     assert query["op_id"] == permit["op_id"] and query["original_epoch"] == permit["epoch"]
     await wire.send({**query, "receipt": None})
+    await wire.recv("ack")
     await wire.pulse()
     await wire.until(lambda s: "尚待核实" in s["runs"][0]["summary"])
     assert (await wire.command(old, "resume")).status_code == 200
@@ -418,12 +419,34 @@ async def test_old_grant_and_stale_model_decision_cannot_change_target(wire, mon
     assert (await wire.detail(run))["reason"] == "emergency_stop"
 
 
+async def note_online(wire):
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=wire.env.app),
+        base_url="https://testserver",
+        headers={"Authorization": "Bearer " + wire.token, "X-Ling-Input": "desktop.v1"},
+    ) as companion:
+        assert (await companion.post(DESK + "/companion/poll", json={"ready": True})).json() == {
+            "task": None
+        }
+
+
+async def test_computer_only_does_not_advertise_notepad(wire):
+    payload = dict(request_id=str(uuid4()), text="记事本需要自己的伴生端")
+    device = (await wire.http.get(DESK)).json()["device"]
+    assert device["state"] == "ready" and not device["notepad_ready"]
+    assert (await wire.http.post(DESK + "/tasks", json=payload)).status_code == 409
+    await note_online(wire)
+    assert (await wire.http.get(DESK)).json()["device"]["notepad_ready"]
+    assert (await wire.http.post(DESK + "/tasks", json=payload)).status_code == 201
+
+
 async def test_notepad_and_qq_must_not_pick_up_during_computer_input(wire):
     from connectors.desktop.qq_actions import other_input_busy
 
     await wire.grant()
     await wire.start()
     permit = await wire.issue(await wire.prepare())
+    await note_online(wire)
     note = dict(request_id=str(uuid4()), text="记事本回归")
     assert (await wire.http.post(DESK + "/tasks", json=note)).status_code == 201
     async with session_scope() as db:
@@ -450,6 +473,7 @@ async def test_other_client_claims_during_preflight_invalidate_candidate(wire, o
     run = await wire.start()
     prepare = await wire.prepare()
     if origin == "notepad":
+        await note_online(wire)
         payload = dict(request_id=str(uuid4()), text="另一任务")
         assert (await wire.http.post(DESK + "/tasks", json=payload)).status_code == 201
         async with httpx.AsyncClient(

@@ -1,0 +1,391 @@
+"""Driver boundaries without a live desktop or real user input."""
+
+from __future__ import annotations
+
+import ctypes
+import io
+from dataclasses import replace
+from types import SimpleNamespace
+
+import httpx
+import pytest
+from connectors.desktop.__main__ import computer_url
+from connectors.desktop.computer import Computer, Journal, operation
+from connectors.desktop.computer_surface import (
+    CopyWitness,
+    NotCalled,
+    Partial,
+    Scene,
+    Unavailable,
+    encode,
+    signature,
+)
+from connectors.desktop.computer_win32 import Native, _Input, absolute
+from connectors.desktop.computer_windows import WindowsSurface, public
+from connectors.sdk.desktop_input import idle, input_slot
+from PIL import Image
+
+from ling.contracts import computer_use as c
+
+
+def test_transport_requires_encryption_outside_loopback():
+    assert (
+        computer_url(httpx.URL("https://ling.example:8443"))
+        == "wss://ling.example:8443/v1/desktop/companion/computer"
+    )
+    for host in ("127.0.0.1", "[::1]", "localhost"):
+        assert computer_url(httpx.URL(f"http://{host}:8080")).startswith("ws://")
+    for host in ("localhost.other.example", "192.0.2.1", "ling.example"):
+        with pytest.raises(ValueError):
+            computer_url(httpx.URL(f"http://{host}"))
+
+
+def test_downsample_crop_and_negative_second_monitor(monkeypatch):
+    monkeypatch.setattr(c, "MAX_PIXELS", 100 * 50)
+    canvas = Image.new("RGB", (200, 100), "blue")
+    canvas.info["comment"] = "local"
+    projection, png = encode(canvas, (-1680, -240))
+    assert Image.open(io.BytesIO(png)).size == (100, 50)
+    assert projection.physical(c.Point(x=0, y=0)) == (-1679, -239)
+    assert projection.physical(c.Point(x=99, y=49)) == (-1481, -141)
+    with pytest.raises(NotCalled):
+        projection.physical(c.Point(x=100, y=0))
+    with pytest.raises(Unavailable):
+        projection.crop(c.Crop(x=99, y=0, width=2, height=1))
+    area = projection.crop(c.Crop(x=30, y=15, width=40, height=20))
+    detail, _ = encode(canvas, (-1680, -240), area)
+    assert detail.sent == (80, 40)
+    assert detail.physical(c.Point(x=0, y=0)) == (-1620, -210)
+    assert detail.physical(c.Point(x=79, y=39)) == (-1541, -171)
+    assert detail.crop(c.Crop(x=5, y=1, width=10, height=30)) == (65, 31, 10, 30)
+    for x in [-1920, -1, 0, 1919]:
+        assert absolute(x, -1920, 3840) * 3840 // 65536 == x + 1920
+    with pytest.raises(NotCalled):
+        absolute(1920, -1920, 3840)
+
+
+def test_visual_target_rechecks_origin_roi_and_document_but_not_clock():
+    canvas = Image.new("RGB", (200, 100), "blue")
+    old = Scene("map", [], image=canvas, projection=encode(canvas, (0, 0))[0])
+    action = c.Click(kind="click", point=c.Point(x=2, y=30))
+    assert not old.unchanged(replace(old, document="map2"), action)
+    assert not old.unchanged(replace(old, origin=(-200, 0)), action)
+    assert not old.unchanged(replace(old, image=canvas.resize((100, 50))), action)
+    new = replace(old, image=canvas.copy())
+    new.image.putpixel((199, 99), (200, 0, 0))
+    assert old.unchanged(new, action)
+    new.image.putpixel((2, 31), (200, 0, 0))
+    assert not old.unchanged(new, action)
+
+
+def fake_native():
+    native = object.__new__(Native)
+    native.foreground = lambda: 4
+    native.pressed = lambda _: 0
+    native.top = lambda handle, mode: handle
+    native.hit = lambda point: 4
+    native.metric = {76: -1920, 77: -1080, 78: 3840, 79: 2160}.get
+    return native
+
+
+def test_drag_takeover_releases_only_our_button_and_never_moves_again():
+    native = fake_native()
+    assert ctypes.sizeof(_Input) == (40 if ctypes.sizeof(ctypes.c_size_t) == 8 else 28)
+    sent = []
+
+    def record(events):
+        sent.extend(event.body.mouse.flags for event in events)
+        return len(events)
+
+    native._send = record
+    points = [(0, 0), (1, 1), (2, 2)]
+    action = c.Drag(kind="drag", points=[c.Point(x=x, y=y) for x, y in points])
+    native.hit = lambda point: 7 if point.x == 2 else 4
+    with pytest.raises(NotCalled):
+        native.pointer(4, action, points, lambda: True)
+    assert sent == []
+    native.hit = lambda point: 4
+    with pytest.raises(Partial):
+        native.pointer(4, action, points, lambda: len(sent) < 3)
+    assert sent == [0xC001, 2, 0xC001, 4]
+
+
+def test_keys_release_own_modifiers_on_partial_and_never_append_enter():
+    native = fake_native()
+    sent = []
+
+    def send(events):
+        sent.extend((e.body.key.vk, e.body.key.scan, e.body.key.flags) for e in events)
+        return len(events)
+
+    native._send = send
+    native.keys(4, c.Edit(kind="type_text", target_ref="t", text="东🌱"), lambda: True)
+    assert len(sent) == 6 and all(vk == 0 for vk, _, _ in sent)
+    assert [flags for _, _, flags in sent] == [4, 6] * 3
+    with pytest.raises(NotCalled):
+        native.keys(4, c.Edit(kind="type_text", target_ref="t", text="x\n"), lambda: True)
+    sent.clear()
+    native._send = lambda events: send(events[:1])
+    with pytest.raises(Partial):
+        native.keys(4, c.Key(kind="key", key="Ctrl+S", target_ref="t"), lambda: True)
+    assert sent == [(17, 0, 0), (17, 0, 2)]
+
+
+def test_copy_witness_never_follows_links_or_credits_preexisting_files(tmp_path):
+    target = tmp_path / "副本.json"
+    existing = tmp_path / "原件.json"
+    existing.write_text("old")
+    with pytest.raises(ValueError):
+        CopyWitness(existing)
+    check = CopyWitness(target)
+    assert not check.read("run_a")
+    target.symlink_to(existing)
+    assert check.read("run_a") == "copy_exists"
+    target.unlink()
+    target.touch()
+    assert check.read("run_a") == "copy_exists"
+    target.write_text("new")
+    assert check.read("run_a") == "copy_created"
+    assert check.read("run_b") == "copy_exists"
+
+
+class Field:
+    scope = c.Scope(scope_ref="local", kind="field", label="示例", actions=["set_value"])
+
+    def __init__(self):
+        self.value = "original"
+        self.calls = 0
+        self.human = False
+        self.document = "map"
+        self.failure = False
+        self.captures = 0
+
+    def taken(self):
+        return self.human
+
+    def monitor(self, active):
+        self.active = active
+
+    def available(self):
+        return True
+
+    def capture(self, watch):
+        self.captures += 1
+        target = c.Target(
+            target_ref="edit",
+            state_ref=signature(self.value),
+            role="Edit",
+            name="示例",
+            actions=["set_value"],
+        )
+        return Scene(
+            self.document,
+            [target],
+            check_result="value_matches" if self.value == watch.value else "",
+        )
+
+    def execute(self, scene, action, watch, allowed):
+        assert allowed() and not idle()
+        self.calls += 1
+        self.value = watch.value
+        if self.failure:
+            raise TimeoutError
+        return "verified", "value_matches"
+
+
+def driver(tmp_path):
+    return Computer(
+        Field(),
+        Journal(tmp_path / "local.db"),
+        c.Welcome(type="welcome", version="computer.v1", epoch=5, pairing_rev=2),
+    )
+
+
+def request(computer, **kw):
+    values = dict(
+        type="watch",
+        run_id="map",
+        run_revision=2,
+        epoch=5,
+        watch_id="watch",
+        scope_ref="local",
+        grant_revision=1,
+        request_ref=computer.pulse().request_ref,
+        remaining_ms=10000,
+        pixels=False,
+        check="value",
+        value="东岸·新内容",
+        mode="field",
+    )
+    return c.Watch.model_validate({**values, **kw})
+
+
+def prepare(computer):
+    obs, frame = computer.capture(request(computer))
+    assert not frame and not obs.issue
+    assert computer.surface.value not in obs.model_dump_json()
+    return c.Prepare(
+        type="prepare",
+        op_id="write",
+        run_id="map",
+        run_revision=2,
+        epoch=5,
+        seq=1,
+        obs_id=obs.obs_id,
+        watch_id=obs.watch_id,
+        action=c.Edit(kind="set_value", target_ref="edit", material="selected"),
+    )
+
+
+def permit(computer):
+    ready = computer.prepare(prepare(computer))
+    assert not ready.problem
+    return c.Permit(type="permit", **operation(ready), ready_id=ready.ready_id, remaining_ms=10000)
+
+
+@pytest.mark.parametrize(
+    "invalid",
+    [
+        dict(scope_ref="other"),
+        dict(epoch=6),
+        dict(pixels=True),
+        dict(mode="operate"),
+        dict(mode="read"),
+        dict(request_ref="unknown"),
+        dict(check="review"),
+    ],
+)
+def test_bad_watch_cannot_acquire_a_frame(tmp_path, invalid):
+    computer = driver(tmp_path)
+    with pytest.raises(ValueError):
+        computer.capture(request(computer, **invalid))
+    assert not computer.surface.captures
+
+
+def test_private_controls_and_unequal_target(tmp_path):
+    assert not public(SimpleNamespace())
+    assert not public(SimpleNamespace(element=SimpleNamespace(CurrentIsPassword=True)))
+    computer = driver(tmp_path)
+    p = prepare(computer)
+    assert (
+        computer.prepare(
+            p.model_copy(
+                update={"action": c.Edit(kind="set_value", target_ref="edit", text="other")}
+            )
+        ).problem
+        == "stale"
+    )
+    computer.surface.value = "接管时改过"
+    assert computer.prepare(p).problem == "stale"
+    assert not computer.surface.calls
+
+
+@pytest.mark.parametrize(
+    "change", ["taken", "stop", "busy", "same_title", "edit", "expired", "ready"]
+)
+def test_last_moment_change_prevents_input(tmp_path, change):
+    computer = driver(tmp_path)
+    msg = permit(computer)
+    if change == "taken":
+        computer.surface.human = True
+    if change == "stop":
+        computer.stop.set()
+    if change == "same_title":
+        computer.surface.document = "different_id"
+    if change == "edit":
+        computer.surface.value = "已更新"
+    if change == "expired":
+        computer.ready_at -= 20
+    if change == "ready":
+        msg.ready_id = "other"
+    if change == "busy":
+        with input_slot() as first, input_slot() as second:
+            assert first and not second
+            result = computer.perform(msg)
+    else:
+        result = computer.perform(msg)
+    assert result.dispatch == "not_called" and not computer.surface.calls
+    assert idle()
+
+
+@pytest.mark.parametrize("failure", [False, True])
+def test_input_receipts_survive_restart_without_any_material_or_replay(tmp_path, failure):
+    computer = driver(tmp_path)
+    computer.surface.failure = failure
+    msg = permit(computer)
+    result = computer.perform(msg)
+    assert result.effect == ("unknown" if failure else "verified")
+    assert computer.perform(msg) == result
+    assert computer.surface.calls == 1
+    restarted = driver(tmp_path)
+    query = c.Query(type="status", **{**operation(msg), "epoch": 6}, original_epoch=5)
+    assert restarted.status(query).receipt == result
+    assert restarted.journal.read(3, msg.op_id) is None
+    assert computer.surface.value.encode() not in (tmp_path / "local.db").read_bytes()
+    restarted.journal.forget(2, msg.op_id)
+    assert restarted.status(query).receipt is None
+    assert restarted.perform(msg).dispatch == "not_called"
+
+
+def test_crash_after_reservation_is_unknown(tmp_path):
+    first = driver(tmp_path)
+    msg = permit(first)
+    assert first.journal.reserve(2, msg)
+    assert not first.journal.reserve(2, msg)
+    after = driver(tmp_path)
+    assert after.perform(msg).effect == "unknown"
+    assert after.surface.calls == 0
+
+
+def test_value_readback_stops_at_partial_or_other_document():
+    class Node:
+        element_info = SimpleNamespace(control_type="Edit")
+        iface_value = SimpleNamespace(CurrentIsReadOnly=False, CurrentValue="东岸")
+
+    watch = SimpleNamespace(value="东岸渡口")
+    action = c.Edit(kind="set_value", material="selected", target_ref="field")
+    driver = object.__new__(WindowsSurface)
+    old = Scene("a", [], nodes={"field": Node()})
+    driver.capture = lambda _: old
+    with pytest.raises(Partial):
+        driver._verify(old, watch, action, lambda: True)
+    Node.iface_value.CurrentValue = watch.value
+    assert driver._verify(old, watch, action, lambda: True) == ("verified", "value_matches")
+    driver.capture = lambda _: replace(old, document="b")
+    assert driver._verify(old, watch, action, lambda: True) == ("unknown", "")
+
+
+def test_insertion_verifies_the_whole_edit_not_a_repeated_truncated_preview():
+    from connectors.desktop.computer_windows import inserted
+
+    sample = "a" * 4096 + "渡口" * 128
+    assert inserted(sample, sample + "渡口", "渡口")
+    assert inserted("abc", "aabcbc", "abc")
+    assert not inserted(sample, sample, "渡口")
+    assert not inserted("abc", "aaac", "b")
+    assert not inserted("abc", "axzc", "z")
+    assert not inserted("abc", "abca", "b")
+
+
+def test_local_handback_requires_inactive_session_and_explicit_key():
+    import threading
+
+    native = fake_native()
+    native._lock = threading.RLock()
+    native._active = native._taken = False
+    native._ours = 0
+    now = 7
+    native._input_time = lambda: now
+    native.monitor(True)
+    assert not native.taken()
+    now = 8
+    native._ours = now
+    assert not native.taken()
+    now = 9
+    assert native.taken()
+    native.pressed = lambda code: 0x8000 if code == 0x78 else 0
+    assert native.taken()
+    native.monitor(False)
+    assert not native.taken()
+    native.pressed = lambda code: 0x8000 if code == 0x77 else 0
+    assert native.taken()

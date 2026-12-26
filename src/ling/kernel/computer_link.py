@@ -51,6 +51,8 @@ class Link:
     stage: str = ""
     last_seq: int = 0
     crop: c.Crop | None = None
+    visual: bool = False
+    viewport: str | None = None
     wait_scene: str = ""
     wait_run: tuple[str, int] | None = None
 
@@ -74,12 +76,14 @@ class Link:
             return run, *checked
         return None
 
-    def release(self) -> c.Unwatch | None:
+    def release(self, settled_op: str | None = None) -> c.Unwatch | None:
         watch, self.watch = self.watch, None
         self.stage = ""
         if watch:
             return c.Unwatch(
                 type="unwatch",
+                wait_change=bool(self.wait_scene),
+                settled_op=settled_op,
                 epoch=self.epoch,
                 run_id=watch.run_id,
                 run_revision=watch.run_revision,
@@ -127,8 +131,11 @@ class Link:
                 run.epoch = self.epoch
             if self.wait_run != (run.id, run.revision):
                 self.wait_scene, self.crop = "", None
+                self.viewport = (run.decision or {}).get("viewport")
+                self.visual = bool(self.viewport)
                 self.wait_run = (run.id, run.revision)
-            pixels = bool(grant.policy["vision_model"])
+            # Start with controls. Images cross the wire only after a request to look.
+            pixels = self.visual and bool(grant.policy["vision_model"])
             watch = c.Watch.model_validate(
                 dict(
                     type="watch",
@@ -142,6 +149,7 @@ class Link:
                     mode=grant.policy["mode"],
                     pixels=pixels,
                     crop=self.crop if pixels else None,
+                    viewport=self.viewport if pixels else None,
                     remaining_ms=ex.remaining(run, now),
                     check=run.check,
                     value=cu.unseal(self.box, run).get("value") if run.check == "value" else None,
@@ -195,6 +203,8 @@ class Link:
             if isinstance(choice, c.Read):
                 if choice.kind == "wait":
                     self.wait_scene = obs.scene_ref
+                    self.crop = None
+                    self.viewport = obs.frame.frame_id if obs.frame else None
                 elif choice.kind == "observe":
                     crop = choice.crop
                     if crop and (
@@ -204,12 +214,15 @@ class Link:
                     ):
                         cu.transition(run, "paused", "invalid_target")
                     else:
-                        self.crop = crop
-                        self.wait_scene = obs.scene_ref if not crop and not self.watch.crop else ""
+                        self.crop, self.visual, self.viewport = crop, True, None
+                        self.wait_scene = (
+                            obs.scene_ref if obs.frame and not crop and not self.watch.crop else ""
+                        )
                 else:
                     ex.finish_choice(db, self.box, run, grant, choice)
                 return self.release()
-            self.wait_scene, self.crop = "", None
+            self.wait_scene, self.crop, self.viewport = "", None, None
+            self.visual = isinstance(choice, c.Click | c.Drag | c.Scroll)
             try:
                 message = await ex.prepare(db, device, run, grant, obs, choice, self.box)
             except ex.Stale:
@@ -250,13 +263,16 @@ class Link:
             if run.state == "running":
                 await controller.valid(db, self.settings, device, run)
             ex.record(db, device, run, step, msg)
-            return self.release()
+            return self.release(msg.op_id) or c.Ack(
+                type="ack", epoch=self.epoch, settled_op=msg.op_id
+            )
 
     async def report(self, msg: c.Report):
         ex.require(msg.epoch == self.epoch)
         async with session_scope() as db:
             device = await self.device(db)
             await ex.report(db, device, msg)
+            return c.Ack(type="ack", epoch=self.epoch, settled_op=msg.op_id)
 
     async def close(self):
         async with session_scope() as db:

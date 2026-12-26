@@ -16,6 +16,7 @@ from typing import Protocol
 
 import httpx
 
+from connectors.sdk.desktop_input import HEADERS, input_slot
 from connectors.sdk.qq_contract import (
     ADD,
     APPLY,
@@ -228,7 +229,7 @@ class QQCompanion:
         self.client, self.surface = client, surface
 
     async def _post(self, endpoint: str, body: dict) -> dict:
-        r = await self.client.post("/v1/desktop/qq/companion/" + endpoint, json=body, timeout=3)
+        r = await self.client.post("/v1/desktop/qq/companion/" + endpoint, json=body, timeout=3, headers=HEADERS)
         r.raise_for_status()
         return r.json()
 
@@ -253,7 +254,10 @@ class QQCompanion:
 
         token = input_deadline.set(deadline)
         try:
-            proof = await perform(task, self.surface, permit)
+            with input_slot() as acquired:
+                if not acquired:
+                    return False
+                proof = await perform(task, self.surface, permit)
         finally:
             input_deadline.reset(token)
         return (await self._post("report", proof.model_dump())).get("accepted") is True

@@ -250,7 +250,7 @@ async def serve(ws: WebSocket, link: computer_link.Link) -> None:
                 elif isinstance(msg, c.Receipt):
                     outgoing = await link.receipt(msg)
                 elif isinstance(msg, c.Report):
-                    await link.report(msg)
+                    outgoing = await link.report(msg)
                 reader = asyncio.create_task(receive(ws, link))
             if choice and not link.watch:
                 choice.cancel()

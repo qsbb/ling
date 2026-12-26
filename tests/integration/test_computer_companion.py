@@ -1,0 +1,296 @@
+"""Full desktop WS exchange against an isolated application and a deterministic model."""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import io
+import json
+import shutil
+import subprocess
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import asynccontextmanager
+from dataclasses import replace
+from pathlib import Path
+
+import pytest
+from connectors.desktop.computer import Journal, session
+from connectors.desktop.computer_surface import CopyWitness, Scene, signature
+from PIL import Image
+
+from ling.contracts import computer_use as c
+from ling.kernel import solitude
+from ling.ports.config import ProfileBinding
+from tests.integration.test_computer_use import DESK, MATERIAL, Scripted, Wire
+from tests.unit.test_computer_surface import Field
+
+pytestmark = pytest.mark.w0_web
+FIXTURES = Path(__file__).resolve().parents[1] / "fixtures" / "computer_use"
+CONSOLE = FIXTURES.parents[2] / "clients" / "web-console"
+
+
+class Socket:
+    def __init__(self, wire):
+        self.wire = wire
+        self.images = 0
+
+    async def send(self, raw):
+        if isinstance(raw, str):
+            await self.wire.sent.put(dict(type="websocket.receive", text=raw))
+        else:
+            self.images += 1
+            await self.wire.sent.put(dict(type="websocket.receive", bytes=raw))
+
+    async def recv(self):
+        msg = await self.wire.received.get()
+        assert msg["type"] == "websocket.send", msg
+        return msg["text"]
+
+
+@asynccontextmanager
+async def linked(env, surface, tmp_path, router):
+    env.app.state.router = router
+    pair = await env.client.put(DESK + "/pair", json={"name": "本机演练"})
+    wire = Wire(env, pair.json()["token"], surface.scope.model_dump())
+    assert (await wire.open())["type"] == "websocket.accept"
+    sock = Socket(wire)
+    journal = Journal(tmp_path / "actions.sqlite3")
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        companion = asyncio.create_task(session(sock, surface, journal, executor))
+        try:
+            await wire.until(lambda s: s["ready"])
+            response = await env.client.put(DESK + "/control", json={"paused": False})
+            assert response.status_code == 200
+            yield wire, sock
+        finally:
+            companion.cancel()
+            try:
+                await companion
+            except asyncio.CancelledError:
+                pass
+            finally:
+                await wire.close()
+
+
+async def done(wire, run):
+    async with asyncio.timeout(12):
+        while True:
+            status = await wire.detail(run)
+            if status["state"] not in {"running", "queued"}:
+                return status
+            await asyncio.sleep(0.04)
+
+
+@pytest.mark.parametrize("lost", [False, True])
+async def test_companion_field_once_even_on_application_timeout(logged_in, tmp_path, lost):
+    field = Field()
+    field.failure = lost
+    router = Scripted()
+    router.choices = [dict(kind="set_value", target_ref="edit", material="selected")]
+    async with linked(logged_in, field, tmp_path, router) as (wire, socket):
+        await wire.grant()
+        run = await wire.start()
+        result = await done(wire, run)
+        assert result["state"] == "ended", result
+        assert result["outcome"] == ("already_satisfied" if lost else "achieved")
+        assert field.value == MATERIAL and field.calls == 1
+        assert not socket.images and len(router.requests) == 1
+
+
+class Browser(Field):
+    """Only the test harness may start Chromium. The action model sees no DOM or file path."""
+
+    def __init__(self, directory, flags):
+        super().__init__()
+        self.scope = c.Scope(
+            scope_ref="ferry",
+            kind="window",
+            label="渡口路线图",
+            actions=["invoke", "click"],
+            pixels=True,
+            verify_copy=True,
+        )
+        self.process = subprocess.Popen(
+            ["node", str(FIXTURES / "browser.cjs"), flags, str(directory)],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+        )
+        self.witness = CopyWitness(directory / "ferry-copy.json")
+        self.actions = []
+
+    def close(self):
+        self.process.stdin.close()
+        try:
+            assert self.process.wait(timeout=5) == 0
+        finally:
+            if self.process.poll() is None:
+                self.process.kill()
+                self.process.wait()
+            self.process.stdout.close()
+
+    def exchange(self, request):
+        print(json.dumps(request), file=self.process.stdin, flush=True)
+        return json.loads(self.process.stdout.readline())
+
+    def capture(self, watch):
+        result = self.exchange(dict(kind="read", pixels=watch.pixels))
+        image = (
+            Image.open(io.BytesIO(base64.b64decode(result["image"]))).convert("RGB")
+            if result["image"]
+            else None
+        )
+        controls = [
+            c.Target(
+                target_ref=signature(name),
+                state_ref=signature(name),
+                role="Button",
+                name=name,
+                actions=["invoke"],
+            )
+            for name in result["names"]
+        ]
+        controls.append(
+            c.Target(
+                target_ref="notice",
+                state_ref=signature(result["text"]),
+                name=result["text"],
+                role="Text",
+                actions=[],
+            )
+        )
+        return Scene(
+            "fixture",
+            controls,
+            image=image,
+            origin=(-1170, 41),
+            check_result=self.witness.read(watch.run_id),
+        )
+
+    def execute(self, scene, action, watch, allowed):
+        assert allowed()
+        if action.kind == "click":
+            x, y = scene.points(action)[0]
+            command = dict(kind="click", x=x - scene.origin[0], y=y - scene.origin[1])
+        else:
+            command = dict(kind="invoke", name=scene.target(action.target_ref).name)
+        self.actions.append(command)
+        result = self.exchange(command)
+        if self.witness.read(watch.run_id) == "copy_created":
+            return "verified", "copy_created"
+        before = {t.name for t in scene.targets}
+        if (set(result["names"]) | {result["text"]}) != before:
+            return "observed", "control_changed"
+        return "unknown", ""
+
+
+class FerryModel(Scripted):
+    async def stream(self, cfg, **kwargs):
+        current = kwargs["messages"][-1]
+        payload = json.loads(current.content)
+        controls = {t["name"]: t["target_ref"] for t in payload["控件"]}
+        if "保存副本" in controls:
+            choice = dict(kind="invoke", target_ref=controls["保存副本"])
+        elif any("东岸渡口 · 已标记" in label for label in controls):
+            choice = dict(kind="invoke", target_ref=controls["另存副本"])
+        elif any(label.startswith("东岸 · 渡口") for label in controls):
+            ref = next(ref for name, ref in controls.items() if name.startswith("东岸 · 渡口"))
+            choice = dict(kind="invoke", target_ref=ref)
+        elif not current.images:
+            choice = dict(kind="observe")
+        else:
+            # Locate the blue ferry symbol east of the river from the PNG, never the DOM.
+            data = base64.b64decode(current.images[0].url.split(",", 1)[1])
+            picture = Image.open(io.BytesIO(data)).convert("RGB")
+            assert list(picture.size) == payload["图像宽高"]
+            if picture.width > 500:
+                choice = dict(
+                    kind="observe",
+                    crop=dict(
+                        x=picture.width // 2, y=0, width=picture.width // 2, height=picture.height
+                    ),
+                )
+            else:
+                points = [
+                    (i % picture.width, i // picture.width)
+                    for i, rgb in enumerate(
+                        picture.get_flattened_data()
+                        if hasattr(picture, "get_flattened_data")
+                        else picture.getdata()
+                    )
+                    if rgb == (0, 100, 160)
+                ]
+                assert points
+                x, y = (sum(axis) // len(points) for axis in zip(*points, strict=True))
+                choice = dict(kind="click", point={"x": x, "y": y})
+        self.choices = [choice]
+        async for item in super().stream(cfg, **kwargs):
+            yield item
+
+
+@pytest.mark.skipif(
+    not shutil.which("node") or not (CONSOLE / "node_modules/playwright").exists(),
+    reason="requires the console Playwright and its headless Chromium",
+)
+@pytest.mark.parametrize("flags", ["seed=1", "reverse", "canvas&seed=1", "canvas&reverse"])
+async def test_ferry_real_copy_from_controls_or_cropped_canvas(
+    logged_in, tmp_path, monkeypatch, flags
+):
+    original_config = solitude.config
+
+    async def visual(db, settings):
+        cfg = await original_config(db, settings)
+        action = cfg.resolve_profile("life.action")
+        binding = ProfileBinding("perception.vision", action.provider_id, action.model_id)
+        return replace(cfg, profiles={**cfg.profiles, "perception.vision": binding})
+
+    monkeypatch.setattr(solitude, "config", visual)
+    router = FerryModel()
+    before = (FIXTURES / "ferry.html").read_bytes()
+    surface = Browser(tmp_path, flags)
+    try:
+        async with linked(logged_in, surface, tmp_path, router) as (wire, socket):
+            status = await wire.status()
+            assert status["vision_model"], status
+            confirm = flags == "canvas&reverse"
+            await wire.grant(
+                mode="operate", vision_model=status["vision_model"]["key"], confirm_input=confirm
+            )
+            run = await wire.start(
+                goal="只给东岸渡口加一个标记，再另存副本", check="copy", value=None
+            )
+            result = await done(wire, run)
+            if confirm:
+                for index, kind in enumerate(["click", "invoke", "invoke"]):
+                    assert result["state"] == "waiting" and result["decision"]["action"] == kind, (
+                        result
+                    )
+                    assert len(surface.actions) == index
+                    granted = await wire.command(
+                        result, "approve", decision_id=result["decision"]["id"]
+                    )
+                    assert granted.status_code == 200, granted.text
+                    result = await done(wire, run)
+            assert result["state"] == "ended" and result["outcome"] == "achieved", (
+                result,
+                surface.actions,
+            )
+            assert "未核对内容" in result["summary"]
+            assert len(surface.actions) == 3
+            assert socket.images == (3 + int(confirm) if "canvas" in flags else 0)
+            assert all("data:image" not in r["messages"][-1].content for r in router.requests)
+            assert all(
+                (r["profile"] == "perception.vision") == bool(r["messages"][-1].images)
+                for r in router.requests
+            )
+    finally:
+        await asyncio.to_thread(surface.close)
+    assert (FIXTURES / "ferry.html").read_bytes() == before
+    copies = list(tmp_path.glob("*.json"))
+    assert [p.name for p in copies] == ["ferry-copy.json"]
+    assert json.loads(copies[0].read_text()) == [
+        dict(bank="西岸", place="渡口", marks=0),
+        dict(bank="东岸", place="渡口", marks=1),
+        dict(bank="东岸", place="旧桥", marks=1),
+    ]

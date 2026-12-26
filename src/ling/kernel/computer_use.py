@@ -30,7 +30,7 @@ PROMPT = """你正在操作已获准的电脑，每次只选下一步。当前�
 控件明确时优先使用控件。打开菜单或对话框后重新观察。目标不清时可用 observe 查看局部。
 已选稿件必须原样使用 material=selected，不要猜写文本。只提交一个完整动作，不输出推理或说明。"""
 FORMATS = {
-    "observe": "observe 可带 crop={x,y,width,height} 获取图像局部，省略时查看全窗口",
+    "observe": "observe 请求查看窗口图像。已有图像可带 crop={x,y,width,height} 放大局部",
     "wait": "wait 等待目标变化",
     "ask": "ask 请人接手",
     "yield": "yield 放下本次使用",

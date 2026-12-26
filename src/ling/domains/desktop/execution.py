@@ -83,7 +83,7 @@ def confirmation(obs: c.Observation, action: c.Action) -> dict:
     # Stable identifiers belong to the selected local object. Never re-use an
     # observation ID or silently substitute another identically named field.
     return {
-        "scene": obs.scene_ref,
+        "scene": None if target else obs.scene_ref,
         "state": target.state_ref if target else None,
         "action": action.model_dump(exclude_none=True),
     }
@@ -159,6 +159,8 @@ async def prepare(
         if isinstance(action, c.Edit) and action.material and run.source == "manual":
             text = cu.unseal(box, run)["value"]
         cu.decision(box, run, "input", target=label, action=action.kind, text=text, pending=binding)
+        if not target and obs.frame:
+            run.decision = {**run.decision, "viewport": obs.frame.frame_id}
         return None
     if run.evidence.get("uncertain"):
         cu.decision(
@@ -293,6 +295,9 @@ async def observe(db, device, run, grant, box, obs: c.Observation) -> bool:
     if obs.issue:
         cu.transition(run, "paused", obs.issue)
         return False
+    if not obs.targets and not obs.frame and not obs.check_result and not grant.policy["vision_model"]:
+        cu.transition(run, "paused", "no_controls")
+        return False
     newly_observed = not run.evidence.get("seen")
     run.evidence = {"proof": "observed", **run.evidence, "seen": True}
     if obs.check_result in {"value_matches", "copy_created"}:
@@ -382,8 +387,6 @@ async def pulse(db, device, msg: c.Pulse) -> c.Query | None:
     now = utcnow()
     link = device.computer_link or {}
     device.computer_link = {**link, "ready": msg.ready, "taken": msg.taken, "seen": now.timestamp()}
-    if msg.ready:
-        device.ready, device.last_seen_at = True, now
     if msg.taken or not msg.ready:
         for active in await db.scalars(
             select(cu.Run).where(

@@ -1,0 +1,512 @@
+"""Local UIA selection. The service cannot enumerate applications or supply a command line."""
+
+from __future__ import annotations
+
+import contextlib
+import subprocess
+import sys
+import threading
+from collections.abc import Callable
+from dataclasses import dataclass
+from pathlib import Path
+
+from connectors.desktop.computer_surface import (
+    CopyWitness,
+    NotCalled,
+    Partial,
+    Scene,
+    Unavailable,
+    ref,
+    signature,
+)
+from connectors.desktop.computer_win32 import Native
+from ling.contracts import computer_use as c
+
+# Known account and secure surfaces require their dedicated channel or local user.
+PRIVATE = {
+    "qq.exe",
+    "tim.exe",
+    "wechat.exe",
+    "weixin.exe",
+    "credentialuibroker.exe",
+    "consent.exe",
+    "logonui.exe",
+    "lockapp.exe",
+    "lsass.exe",
+    "windowssecurity.exe",
+    "windowsterminal.exe",
+    "powershell.exe",
+    "pwsh.exe",
+    "cmd.exe",
+    "conhost.exe",
+    "python.exe",
+    "pythonw.exe",
+    "wscript.exe",
+    "cscript.exe",
+    "mshta.exe",
+}
+
+
+@dataclass(frozen=True)
+class Window:
+    hwnd: int
+    pid: int
+    started: float
+    runtime: tuple
+    executable: Path
+
+    @classmethod
+    def of(cls, wrapper) -> Window:
+        import psutil
+
+        info = wrapper.element_info
+        process = psutil.Process(info.process_id)
+        path = Path(process.exe()).resolve(strict=True)
+        rid = info.runtime_id
+        if not rid or not info.handle or path.name.casefold() in PRIVATE:
+            raise Unavailable("private")
+        return cls(int(info.handle), process.pid, process.create_time(), tuple(rid), path)
+
+
+def public(info) -> bool:
+    # Check before reading the name or value. Unknown protection is not consent.
+    try:
+        return not info.element.CurrentIsPassword
+    except Exception:
+        return False
+
+
+def stable_id(win: Window, node) -> str:
+    info = node.element_info
+    rid = info.runtime_id
+    if not rid or not public(info):
+        raise Unavailable("private")
+    return signature(win, tuple(rid), info.automation_id, info.control_type)
+
+
+def controls(root):
+    nodes = [root, *root.descendants()]
+    # Inspect password flags on the full window, including controls beyond
+    # the returned UI tree limit. Never send a screenshot if this check fails.
+    if not all(public(node.element_info) for node in nodes):
+        raise Unavailable("private")
+    return [node for node in nodes if node.is_visible()]
+
+
+def document(win, root, nodes) -> str:
+    tabs = []
+    for node in nodes:
+        if (
+            node.element_info.control_type == "TabItem"
+            and node.iface_selection_item.CurrentIsSelected
+        ):
+            tabs.append((stable_id(win, node), node.element_info.name))
+    return signature(win, root.element_info.name, tabs)
+
+
+def value_of(node) -> str | None:
+    if node.element_info.control_type not in {"Edit", "Document"}:
+        return None
+    try:
+        interface = node.iface_value
+        if not interface.CurrentIsReadOnly:
+            return str(interface.CurrentValue)
+    except Exception:
+        pass
+    return None
+
+
+def display(text: str | None, limit=160) -> str:
+    return (text or "").replace("\x00", "")[:limit]
+
+
+def choose_index(label: str, length: int) -> int:
+    if not length:
+        raise ValueError("没有可用对象")
+    selected = int(input(label)) - 1
+    if not 0 <= selected < length:
+        raise ValueError("选择无效")
+    return selected
+
+
+class WindowsSurface:
+    def __init__(
+        self,
+        native: Native,
+        windows: dict[str, Window],
+        scope: c.Scope,
+        fixed: tuple[str, str] | None,
+        output: CopyWitness | None,
+        apps: dict[str, tuple[Path, str]],
+    ):
+        self.native = native
+        self.windows = windows
+        self.scope = scope
+        self.fixed = fixed
+        self.output = output
+        self.apps = apps
+        self.started: dict[int, float] = {}
+        self._thread = threading.local()
+
+    @classmethod
+    def select(cls, kind: str, pixels: bool, output: Path | None, apps: list[Path]):
+        if sys.platform != "win32":
+            raise OSError("需要 Windows 交互桌面")
+        from pywinauto import Desktop
+
+        if (kind == "field" and (pixels or output)) or (apps and kind != "desktop"):
+            raise ValueError("选定的选项超出共享范围")
+        native = Native()
+        native.physical_thread()
+        desk = Desktop(backend="uia")
+        if not native.available():
+            raise Unavailable
+        candidates = []
+        for root in desk.windows(visible_only=True, enabled_only=True):
+            with contextlib.suppress(Exception):
+                win = Window.of(root)
+                if native.minimized(win.hwnd) or not public(root.element_info):
+                    continue
+                print(
+                    f"{len(candidates) + 1}. {win.executable.name} · {display(root.element_info.name)}"
+                )
+                candidates.append((win, root))
+        if not candidates:
+            raise Unavailable
+        if kind == "desktop":
+            print("仅在隔离会话中使用。请移开不允许操作的账号、资料和联网服务。")
+            ids = [
+                int(v) - 1 for v in input("本机允许切换使用的窗口编号，多个用空格分开：").split()
+            ]
+            if not ids or any(i < 0 or i >= len(candidates) for i in ids):
+                raise ValueError("没有选定窗口")
+        else:
+            ids = [choose_index("共享哪个窗口？输入编号：", len(candidates))]
+        windows = {ref(): candidates[i][0] for i in ids}
+        fixed = None
+        if kind == "field":
+            win, root = candidates[ids[0]]
+            nodes = controls(root)
+            fields = [node for node in nodes if value_of(node) is not None and node.is_enabled()]
+            for i, field in enumerate(fields):
+                info = field.element_info
+                print(f"{i + 1}. {display(info.name) or info.control_type} {field.rectangle()}")
+            chosen = fields[choose_index("允许回读和替换哪个编辑区？输入编号：", len(fields))]
+            fixed = (document(win, root, nodes), stable_id(win, chosen))
+        approved: dict[str, tuple[Path, str]] = {}
+        for source in apps:
+            path = source.resolve(strict=True)
+            if (
+                not source.is_absolute()
+                or not path.is_file()
+                or path.suffix.lower() != ".exe"
+                or path.name.casefold() in PRIVATE
+            ):
+                raise ValueError("请指定本机普通桌面应用")
+            approved[ref()] = (path, file_id(path))
+        actions = ["set_value"] if fixed else ["invoke", "set_value", "key", "type_text"]
+        if pixels:
+            actions.extend(["click", "scroll", "drag"])
+        if kind == "desktop":
+            actions.append("switch")
+        if approved:
+            actions.append("launch")
+        witness = CopyWitness(output) if output else None
+        print("取一个可显示在 Ling 中的名称。不要填写原始文件路径、账号或私密信息。")
+        label = input("共享名称：").strip()
+        scope = c.Scope.model_validate(
+            dict(
+                scope_ref=ref(),
+                label=label,
+                kind=kind,
+                pixels=pixels,
+                actions=actions,
+                verify_copy=witness is not None,
+            )
+        )
+        if kind != "field":
+            print("窗口操作包括同进程的所属对话框，可以改变文件、资料和应用状态。")
+        print("确认后仍需在 Ling 中授权。请将共享窗口置于前台。按 F8 接管，F9 交还，Ctrl+C 退出。")
+        if input("输入 YES 开始本次共享：").strip() != "YES":
+            raise ValueError("未确认")
+        return cls(native, windows, scope, fixed, witness, approved)
+
+    def available(self) -> bool:
+        return self.native.available()
+
+    def taken(self) -> bool:
+        return self.native.taken()
+
+    def monitor(self, active: bool) -> None:
+        self.native.monitor(active)
+
+    def desktop(self):
+        if not hasattr(self._thread, "desk"):
+            import comtypes
+            from pywinauto import Desktop
+
+            comtypes.CoInitializeEx(0)
+            self.native.physical_thread()
+            self._thread.desk = Desktop(backend="uia")
+        return self._thread.desk
+
+    def root(self, hwnd: int):
+        return self.desktop().window(handle=hwnd).wrapper_object()
+
+    def resolve(self, win: Window):
+        root = self.root(win.hwnd)
+        if Window.of(root) != win:
+            raise Unavailable("target_changed")
+        return root
+
+    def foreground(self):
+        hwnd = self.native.foreground()
+        if not hwnd:
+            raise Unavailable
+        for approved in self.windows.values():
+            if approved.hwnd == hwnd:
+                return approved, self.resolve(approved)
+            if self.native.top(hwnd, 3) == approved.hwnd:
+                self.resolve(approved)
+                dialog = self.root(hwnd)
+                actual = Window.of(dialog)
+                if (actual.pid, actual.started) == (approved.pid, approved.started):
+                    return actual, dialog
+        # A newly launched app is bound to the exact process, never its title.
+        if self.started:
+            root = self.root(hwnd)
+            win = Window.of(root)
+            if self.started.get(win.pid) == win.started:
+                self.windows[ref()] = win
+                return win, root
+        raise Unavailable("target_changed")
+
+    def capture(self, watch: c.Watch) -> Scene:
+        try:
+            if not self.available() or self.taken():
+                raise Unavailable
+            win, root = self.foreground()
+            nodes = controls(root)
+            doc = document(win, root, nodes)
+            if self.fixed and doc != self.fixed[0]:
+                raise Unavailable("target_changed")
+            scene = Scene(doc, [], {"window": win})
+            if watch.check == "copy" and self.output:
+                scene.check_result = self.output.read(watch.run_id)
+            if self.scope.kind == "desktop":
+                self._navigation(scene, win, watch)
+            seen: set[str] = set()
+            for node in nodes:
+                if len(scene.targets) >= 256:
+                    scene.truncated = True
+                    break
+                info = node.element_info
+                if not info.runtime_id or not info.control_type:
+                    continue
+                key = stable_id(win, node)
+                if self.fixed and self.fixed[1] != key:
+                    continue
+                if key in seen:
+                    raise Unavailable("target_changed")
+                seen.add(key)
+                enabled = node.is_enabled()
+                focused = node.has_keyboard_focus()
+                name = display(info.name)
+                text = value_of(node)
+                actions: list[str] = []
+                if enabled and watch.mode != "read":
+                    if text is not None:
+                        actions.append("set_value")
+                    if not self.fixed:
+                        if focused:
+                            actions.append("key")
+                            if info.control_type in {"Edit", "Document"}:
+                                actions.append("type_text")
+                        if info.control_type in {
+                            "Button",
+                            "MenuItem",
+                            "Hyperlink",
+                            "ListItem",
+                            "SplitButton",
+                        }:
+                            with contextlib.suppress(Exception):
+                                if node.iface_invoke:
+                                    actions.append("invoke")
+                if self.fixed and text is None:
+                    raise Unavailable("target_changed")
+                if watch.check == "value" and text == watch.value:
+                    scene.check_result = "value_matches"
+                if not name and not actions and not text and not self.fixed and not focused:
+                    continue
+                state = signature(doc, key, info.name, text, enabled, focused)
+                # Fixed-field readback is local. Do not send the original manuscript to a model.
+                scene.targets.append(
+                    c.Target.model_validate(
+                        dict(
+                            target_ref=key,
+                            state_ref=state,
+                            role=info.control_type,
+                            name=self.scope.label if self.fixed else name,
+                            value="" if self.fixed else display(text, 1024),
+                            focused=focused,
+                            actions=actions,
+                        )
+                    )
+                )
+                scene.nodes[key] = node
+                if text is not None and "type_text" in actions:
+                    # Keep an exact local copy for insertion checks, never a truncated preview.
+                    scene.nodes["before:" + key] = text
+            if self.fixed and len(scene.targets) != 1:
+                raise Unavailable("target_changed")
+            if watch.pixels:
+                scene.image, scene.origin = self.native.capture(win.hwnd)
+            if self.native.foreground() != win.hwnd or self.taken() or self.resolve(win) is None:
+                raise Unavailable("target_changed")
+            return scene
+        except Unavailable:
+            raise
+        except Exception as exc:
+            raise Unavailable("target_changed") from exc
+
+    def _navigation(self, scene, win, watch):
+        for key, window in self.windows.items():
+            if win.hwnd == window.hwnd:
+                continue
+            with contextlib.suppress(Exception):
+                root = self.resolve(window)
+                if public(root.element_info) and self.native.visible(window.hwnd):
+                    name = display(root.element_info.name)
+                    scene.targets.append(
+                        c.Target(
+                            target_ref=key,
+                            state_ref=signature(window, name),
+                            name=name,
+                            role="Window",
+                            actions=["switch"] if watch.mode == "operate" else [],
+                        )
+                    )
+        for key, (app, stamp) in self.apps.items():
+            scene.targets.append(
+                c.Target(
+                    target_ref=key,
+                    state_ref=stamp,
+                    name=display(app.stem),
+                    role="Application",
+                    actions=["launch"] if watch.mode == "operate" else [],
+                )
+            )
+
+    def execute(self, scene: Scene, action: c.Action, watch: c.Watch, allowed: Callable[[], bool]):
+        win: Window = scene.nodes["window"]
+
+        def current() -> bool:
+            return self.native.foreground() == win.hwnd and allowed()
+
+        if not current() or not self.native.ready_for_input(win.hwnd):
+            raise NotCalled
+        if isinstance(action, c.Click | c.Drag | c.Scroll):
+            self.native.pointer(win.hwnd, action, scene.points(action), current)
+        elif isinstance(action, c.Invoke) and action.kind == "switch":
+            target = self.windows[action.target_ref]
+            self.resolve(target)
+            if not current():
+                raise NotCalled
+            self.native.activate(target.hwnd)
+        elif isinstance(action, c.Invoke) and action.kind == "launch":
+            import psutil
+
+            path, stamp = self.apps[action.target_ref]
+            if file_id(path) != stamp or not current():
+                raise NotCalled
+            proc = subprocess.Popen([str(path)], cwd=path.parent, shell=False)
+            self.started[proc.pid] = psutil.Process(proc.pid).create_time()
+        else:
+            node = scene.nodes[action.target_ref]
+            if not public(node.element_info) or stable_id(win, node) != action.target_ref:
+                raise NotCalled
+            if isinstance(action, c.Invoke):
+                invoke = node.iface_invoke
+                if not current():
+                    raise NotCalled
+                invoke.Invoke()
+            elif isinstance(action, c.Edit) and action.kind == "set_value":
+                value = watch.value if action.material else action.text
+                iface = node.iface_value
+                if value is None or iface.CurrentIsReadOnly or not current():
+                    raise NotCalled
+                iface.SetValue(value)
+            else:
+                if not node.has_keyboard_focus() or not current():
+                    raise NotCalled
+                self.native.keys(win.hwnd, action, current)
+        return self._verify(scene, watch, action, allowed)
+
+    def _verify(self, old, watch, action, allowed):
+        if not allowed():
+            return "unknown", ""
+        try:
+            after = self.capture(watch)
+        except Unavailable:
+            return "unknown", ""
+        if after.check_result == "copy_created":
+            return "verified", "copy_created"
+        if isinstance(action, c.Edit):
+            if after.document != old.document or action.target_ref not in after.nodes:
+                return "unknown", ""
+            actual = value_of(after.nodes[action.target_ref])
+            value = watch.value if action.material else action.text
+            if action.kind == "set_value":
+                if actual == value:
+                    return "verified", "value_matches"
+                if actual and value and value.startswith(actual):
+                    raise Partial
+                return "unknown", ""
+            before = old.nodes.get("before:" + action.target_ref)
+            if actual is None or not value or before is None or not inserted(before, actual, value):
+                return "unknown", ""
+        if after.document != old.document:
+            return "observed", "scene_changed"
+        if (
+            isinstance(action, c.Invoke | c.Edit | c.Key)
+            and action.target_ref in after.nodes
+            and old.target(action.target_ref).state_ref != after.target(action.target_ref).state_ref
+        ):
+            return "observed", "control_changed"
+        # An invoked button may have been replaced, or a modal dialog added a new
+        # set of controls. This only proves the interface changed, never a save.
+        if (
+            isinstance(action, c.Invoke | c.Key)
+            and not old.truncated
+            and not after.truncated
+            and {t.target_ref for t in old.targets if t.actions}
+            != {t.target_ref for t in after.targets if t.actions}
+        ):
+            return "observed", "control_changed"
+        if old.image and after.image and old.image.tobytes() != after.image.tobytes():
+            return "observed", "scene_changed"
+        # Even an apparently unchanged application can finish a slow write after this call.
+        return "unknown", ""
+
+
+def inserted(before: str, after: str, value: str) -> bool:
+    """A complete insertion in one position, even when the prefix repeats the value."""
+    if len(after) != len(before) + len(value):
+        return False
+    latest = next(
+        (i for i, (a, b) in enumerate(zip(before, after, strict=False)) if a != b), len(before)
+    )
+    suffix = next(
+        (
+            i
+            for i, (a, b) in enumerate(zip(reversed(before), reversed(after), strict=False))
+            if a != b
+        ),
+        len(before),
+    )
+    return after.find(value, len(before) - suffix, latest + len(value)) >= 0
+
+
+def file_id(path: Path) -> str:
+    st = path.stat()
+    return signature(path, st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
