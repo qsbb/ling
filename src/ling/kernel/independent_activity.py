@@ -33,6 +33,7 @@ from ling.domains.persona.profile import (
     visible_entries,
 )
 from ling.domains.persona.service import PersonaIdSnapshot, PersonaService, PersonaView
+from ling.domains.presence.outcomes import OPTIONS as BODY_OPTIONS
 from ling.domains.presence.service import PresenceService
 from ling.infra.db import session_scope
 from ling.infra.models import (
@@ -500,7 +501,7 @@ async def consider(
         )
         if context and any(item["可继续"] for item in initiatives["自己在做或做过的事"]):
             motive += "也可选 resume_work，用 target 指定一件可继续的事的 id 优先做下一步，不必重复立项。"
-    independent_prompt = motive + simulated_life.OPTIONS
+    independent_prompt = motive + BODY_OPTIONS
     motive = independent_prompt
     decision_input = {**slot, **ongoing, **clues}
     if creative_options:

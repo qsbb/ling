@@ -397,6 +397,42 @@ async def test_actual_action_supersedes_title_even_after_retraction(
         assert "用嗓" not in (act.completion_evidence or "")
 
 
+@pytest.mark.parametrize(
+    ("choice", "outcome", "mode"),
+    [
+        (dict(action="body", kind="sleep", movement="放下书闭眼", minutes=50), "done", "sleep"),
+        (dict(action="body", kind="rest", movement="靠一会儿", minutes=20), "done", "rest"),
+        (dict(action="body", kind="sleep", movement="闭上眼"), "blocked", "awake"),
+        (dict(action="body", kind="sleep", movement="拉上被子"), "partial", "awake"),
+        (dict(action="body", kind="rest", movement="靠着窗台"), "unknown", "awake"),
+        (dict(action="body", kind="sleep", method="放下书闭眼"), None, "awake"),
+        (dict(action="body", kind="eat", movement="吃点心"), None, "awake"),
+    ],
+)
+async def test_bedtime_offers_only_its_own_choices(logged_in, monkeypatch, choice, outcome, mode):
+    await start(logged_in, monkeypatch)
+    payload = await bedtime(logged_in)
+    model = Model(choice, {**DONE, "outcome": outcome})
+    monkeypatch.setattr(worker, "_MEMORY_ROUTER", model)
+    await worker.handle_bedtime(payload)
+    view = await state(logged_in)
+    assert view["mode"] == mode
+    if outcome is None:
+        assert len(model.inputs) == 1 and not view["events"]
+    else:
+        assert len(model.inputs) == 2
+        assert model.inputs[1]["尝试的动作"]["movement"] == choice["movement"]
+        assert view["events"][0]["outcome"] == ("unknown" if outcome == "partial" else outcome)
+        if mode == "awake":
+            assert not view["events"][0].get("until")
+        assert all(key in model.rules[1] for key in ("done", "blocked", "unknown"))
+        assert "partial" not in model.rules[1] and "portion" not in model.rules[1]
+    # The night menu used to offer meals, practice and a second action field.
+    prompt = model.rules[0]
+    assert all(key in prompt for key in ("body", "movement", "sleep", "rest", "wait", "minutes"))
+    assert not any(key in prompt for key in ("method", "meal", "practice", "voice", "prepare"))
+
+
 async def test_wait_interrupt_and_decide_again(logged_in, monkeypatch):
     env = logged_in
     await start(env, monkeypatch)

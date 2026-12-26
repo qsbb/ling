@@ -50,6 +50,13 @@ class Result(Strict):
     interpretation: str = Field(default="", max_length=100)
 
 
+BEDTIME = (
+    "到了计划就寝时段。按自己的状态决定稍后再想、尝试入睡或小休。只返回一个 JSON 对象，不预填结果。\n"
+    "稍后再想时，action 填 wait，minutes 写再等多少分钟（1 到 480 的整数，省略为 15）。\n"
+    "尝试休息时，action 填 body，必须同时给出 kind 和 movement。"
+    "kind 填 sleep（入睡）或 rest（小休），movement 用 1 到 72 字写自己打算做的具体动作。"
+    "minutes 写想休息多少分钟（1 到 960 的整数，省略为 15），不会超过时段剩余时间。"
+)
 OPTIONS = (
     "rest 只表示略过机会。想在模拟生活中亲自做一个动作，可选 action=body，"
     "kind 选 prepare（仅准备）、eat、drink、rest（实际小休）、sleep（尝试入睡）、"
@@ -58,16 +65,32 @@ OPTIONS = (
     "休息可填 minutes，进食可填 meal（breakfast/lunch/dinner/snack/meal），"
     "继续吃喝同一份可填 resume 为列出的原编号。不要预填结果。"
 )
-SIMULATE = (
+_OBSERVE = (
     "仅模拟虚构世界里这一次动作实际发生的第一段，按身体设定、可用条件和动作核对。"
     "不能把意愿当作完成，不能添加他人经历、诊断、现实操作、权限、聊天或台词。"
-    "返回单个 JSON，subject 为实际行动者 self/other，recipient 为实际承受者 self/other，"
-    "outcome 选 done、partial、blocked 或 unknown。只有实际吃喝才填 portion，"
-    "表示这次新消耗的整份百分比整数，不能超过剩余。准备、给别人、没有入口均为零。"
-    "仅实际睡着或开始小休才给相应 done。可以无异常。"
+    "返回单个 JSON，subject 为实际行动者 self/other，recipient 为实际承受者 self/other。"
+)
+_SENSATION = (
+    "可以无异常。"
     "可选 sensation 写局部感受，condition 写下次何种动作才会显露（填动作原名），"
     "delay_minutes 写延迟，lasts_minutes 写观察有效期。"
     "仅当下已察觉才可用 interpretation 写暂时的理解，不把推测当病因。"
+)
+REST_ONSET = (
+    "仅模拟虚构世界中这次休息尝试的经过和结果。输入写的是想做的动作。"
+    "从这个动作往后，结合她自己的身体状态、作息习惯和当下条件，模拟她这次有没有进入休息。"
+    "不跳到醒来，不添加他人经历、诊断、现实操作、权限、聊天或台词。"
+    "返回单个 JSON，subject 为实际行动者 self/other，recipient 为实际承受者 self/other。"
+    "outcome 只选 done、blocked 或 unknown。"
+    "这次模拟中确实睡着（sleep）或已开始小休（rest）用 done，仅代表开始。"
+    "明确未能开始用 blocked，模拟后结果仍不明用 unknown。"
+    + _SENSATION
+)
+SIMULATE = (
+    _OBSERVE
+    + "outcome 选 done、partial、blocked 或 unknown。只有实际吃喝才填 portion，"
+    "表示这次新消耗的整份百分比整数，不能超过剩余。准备、给别人、没有入口均为零。"
+    + _SENSATION
 )
 
 

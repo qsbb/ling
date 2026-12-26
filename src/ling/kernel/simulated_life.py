@@ -10,7 +10,14 @@ from sqlalchemy.dialects.postgresql import insert
 from ling.domains.agenda.nights import windows
 from ling.domains.agenda.timeline import boundary_view, load_commitment_anchors, load_day_plan
 from ling.domains.presence.body import Body, rest, sleep_span
-from ling.domains.presence.outcomes import OPTIONS, SIMULATE, Proposal, Result, intake_prompt
+from ling.domains.presence.outcomes import (
+    BEDTIME,
+    REST_ONSET,
+    SIMULATE,
+    Proposal,
+    Result,
+    intake_prompt,
+)
 from ling.domains.work import service as work
 from ling.infra.db import session_scope
 from ling.infra.models import (
@@ -150,7 +157,7 @@ async def perform(
         inputs = await body.view(now, movement=proposal.movement + proposal.region)
         if inputs["generation"] != baseline["generation"]:
             return
-        prompt = SIMULATE
+        prompt = REST_ONSET if proposal.kind in {"sleep", "rest"} else SIMULATE
         context: dict = {"自己的模拟身体": inputs, "尝试的动作": proposal.model_dump()}
         if proposal.kind in {"eat", "drink"} and (
             not proposal.resume or any(event["id"] == proposal.resume for event in baseline["events"])
@@ -251,8 +258,7 @@ async def bedtime(settings, router, *, segment, attempt=0, after=0, busy=0, cloc
     choice = await _decision(
         settings,
         router,
-        "到了计划就寝时段。可以选 body 尝试入睡或小休，也可选 action=wait，minutes 为稍后再考虑的分钟数。"
-        "这里只能考虑 sleep、rest 或等待。" + OPTIONS,
+        BEDTIME,
         {
             "自己的模拟身体": baseline,
             "刚才的休息已中断": bool(after),
