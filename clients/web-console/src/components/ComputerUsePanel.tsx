@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { ApiError } from '../api';
+import { navigate } from '../route';
 import {
-  actionNames, checks, computer, computerError, formats, grantName, modes, purposes,
+  actionNames, checks, computer, computerError, computerTaskPath, formats, grantName, modes, purposes,
   reasonFor, resultOf, scopeKinds,
   type ChangeRun, type ComputerStatus, type PointerPreview, type SaveGrant, type StartRun, type UseCheck, type UseCommand,
   type UseGrant, type UseMode, type UsePurpose, type UseRun,
@@ -68,7 +69,8 @@ function GrantEditor({ status, initial, busy, onSave, close }: {
   const badReading = !!(showReading && status.reading_days && remember && (!reading ||
     Date.parse(reading) <= Date.now() || Date.parse(reading) > Date.now() + status.reading_days * 86400000 ||
     (until && Date.parse(reading) > Date.parse(until))));
-  const allowed = sources.filter(s => s !== 'work' || mode === 'field');
+  const canCommission = !fixed || mode === 'field';
+  const allowed = sources.filter(s => s !== 'work' || canCommission);
   const update = (kind: UsePurpose) =>
     setSources(old => old.includes(kind) ? old.filter(s => s !== kind) : [...old, kind]);
   return <form className="desktop-form cu-editor" onSubmit={e => {
@@ -95,7 +97,7 @@ function GrantEditor({ status, initial, busy, onSave, close }: {
       </label>
     </div>
     <fieldset className="cu-options"><legend>谁可以发起</legend>
-      {(['manual','life','work'] as const).filter(s => s !== 'work' || mode === 'field').map(s =>
+      {(['manual','life','work'] as const).filter(s => s !== 'work' || canCommission).map(s =>
         <label key={s}><input type="checkbox" checked={allowed.includes(s)} onChange={() => update(s)} />{purposes[s]}</label>)}
     </fieldset>
     <div className="cu-options">
@@ -118,7 +120,9 @@ function GrantEditor({ status, initial, busy, onSave, close }: {
       {scope.artifact && mode === 'operate' && <span>成果任务在电脑上读取原件和指定的 {formats[scope.artifact]} 输出，回传核对结果与版本标识。请只打开独立工作副本。</span>}
       {mode === 'field' && <span>仅替换本机选中的编辑区。原文留在电脑上，稿件由设备逐字核对。</span>}
       {allowed.includes('life') && <span>即使没有新消息，角色也能在自己的活动中选择这个范围。</span>}
-      {allowed.includes('work') && <span>每件事项仍需单独选定这个范围并核准稿件。</span>}
+      {allowed.includes('work') && <span>{fixed
+        ? '每件事项仍需单独选定这个范围并核准稿件。'
+        : '每件事项需先选定此范围，由你批准交给电脑模型的目标。完成后请在本机验收。'}</span>}
       {initial && <span>更新将使旧授权下的进行中任务停止，需为新版本重新发起。</span>}
     </div>
     {badDate && <p className="cu-error">请选择未来的截止时间。</p>}
@@ -283,10 +287,14 @@ function RunCard({ run, selected, available, busy, onCommand, onChange }: {
       {waiting.detail && <span>{waiting.detail}</span>}
       {waiting.pointer && <WindowPosition preview={waiting.pointer} />}
       {waiting.text != null && <pre>{waiting.text}</pre>}
-      {run.source === 'work' ? <span>待交付的稿件请在原事项中核对。</span>
+      {run.source === 'work' && run.check === 'value' ? <span>待交付的稿件请在原事项中核对。</span>
         : waiting.kind === 'input' && <span className="desktop-card__note">{decision.input[0]}</span>}
     </div>}
     {live && <div className="desktop-form__actions">
+      {!selected && run.state === 'waiting' && !waiting && run.source === 'work' && run.check !== 'value' &&
+        <button type="button" className="button button--small" onClick={() => navigate(computerTaskPath(run.id))}>
+          查看本次委托
+        </button>}
       {waiting && waiting.kind !== 'question' && <>
         <button type="button" className="button button--small button--primary" disabled={busy || !available}
           onClick={() => onCommand('approve')}>{decision[waiting.kind][1]}</button>

@@ -3096,3 +3096,62 @@ it('邀请只授权正在预览的定稿，换宽度和刷新后仍只有一份�
   expect(await panel.getByRole('button', {name: '打开原私聊'}).count()).toBe(0);
   await page.close();
 }, TIMEOUT);
+for (const width of [1440, 390]) {
+  it('直接交办电脑任务，在原事项核对目标、模型和导出版本，宽度 ' + width, async ctx => {
+    if (skip(ctx)) return;
+    const page = await openRoute('/world', { width, height: 900 }, 'life-presence');
+    page.setDefaultTimeout(6500);
+    const field = { name: '路线图', ref: 'computer:map', state: 'available', revision: 4,
+      mode: 'operate', check: 'artifact', format: 'png', at: NOW };
+    const goal = '只改工作副本，给西岸渡口补上标记。';
+    const edits: Record<string, unknown>[] = [];
+    await page.route('**/v1/work**', async route => {
+      const req = route.request();
+      const path = new URL(req.url()).pathname;
+      if (path === '/v1/work-sources') return route.fulfill(json([field]));
+      if (path === '/v1/work-windows' || path.endsWith('/events')) return route.fulfill(json([]));
+      if (req.method() === 'POST') edits.push(req.postDataJSON());
+      const done = edits.length === 2;
+      const item = {
+        id: 'west', version: done ? 9 : 2, revision: 1, source: 'owner', objective: '补画西岸',
+        state: done ? 'completed' : 'tool', delivery: { mode: 'none', state: 'none' }, spent: 2, budget: 16,
+      };
+      if (req.method() === 'POST') return route.fulfill(json(item, path === '/v1/work' ? 202 : 200));
+      if (path === '/v1/work') return route.fulfill(json(edits.length ? [item] : []));
+      return route.fulfill(json({ ...item, plan: [], requirements: '',
+        computer_field: { ...field, ready: true }, job_check: { kind: 'computer', required: true, passed: done },
+        attempts: [{
+          id: 'call_map', runner: 'tool', tool: 'computer.perform', expires_at: NOW,
+          receipt: done ? { verified:true, version:2, check:'artifact' } : {},
+          state: done ? 'succeeded' : 'approval',
+          tool_proposal: done ? null : { name: '操作选定范围', kind: 'computer', destination: field.name,
+            args: { ...field, goal, action_model: '行动模型', vision_model: '识图模型', confirm_input: true } },
+        }],
+      }));
+    });
+    await page.getByText('持续事项', { exact: true }).click();
+    const panel = page.locator('.work-panel');
+    const press = (name: string) => panel.getByRole('button', { name, exact: true }).click();
+    await press('新建事项');
+    await panel.getByLabel('想交给她的事').fill('补画西岸');
+    await panel.getByLabel('关联作业').selectOption(field.ref);
+    expect(await panel.getByLabel('本机结果经我验收后才能完成').isChecked()).toBe(true);
+    await panel.getByText(/本机核对原件与 PNG 导出版本/).waitFor();
+    await press('登记事项');
+    await expect.poll(() => edits[0]).toMatchObject({ job: field.ref, job_revision: 4, require_job: true });
+    await panel.getByRole('button', { name: /补画西岸/ }).click();
+    await panel.getByText('本机范围 · 路线图').waitFor();
+    await panel.getByText(/每次输入前需你确认/).waitFor();
+    expect(await panel.locator('pre').textContent()).toBe(goal);
+    const text = await panel.innerText();
+    expect(text).toContain('行动模型');
+    expect(text).toContain('识图模型');
+    expect(text).not.toContain('替换编辑区');
+    expect(await panel.evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
+    await press('批准本次委托');
+    await panel.getByText('本机第 2 个导出版本已验收').waitFor();
+    expect(edits[1]).toMatchObject({ expected: 2, action: 'approve_tool', target: 'call_map' });
+    expect(await panel.getByText(/已核验写入|已发送文件/).count()).toBe(0);
+    expect(await panel.evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
+  }, TIMEOUT);
+}

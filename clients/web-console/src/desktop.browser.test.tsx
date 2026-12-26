@@ -434,6 +434,49 @@ describe('电脑操作与配对页', () => {
   }, TIMEOUT);
 
   for (const width of [1440, 390]) {
+    it('窗口可选持续事项，总览隐藏委托原文，单项才可核对，宽度 ' + width, async ctx => {
+      if (skip(ctx)) return;
+      const scope = { scope_ref:'map', kind:'window', label:'地图编辑', actions:['set_value'], pixels:false };
+      const changes: Record<string, unknown>[] = [];
+      const { page } = await openDesktop({width,height:900}, {
+        path:'/desktop?tab=computer',
+        status:{device:{name:'演练电脑',state:'ready',last_seen_at:NOW,notepad_ready:false}},
+        computer:req => {
+          if (req.method() !== 'GET') {
+            changes.push(req.postDataJSON());
+            return json({id:'permit',revision:1});
+          }
+          const focus = new URL(req.url()).searchParams.get('focus') === 'one';
+          return json({connected:true,ready:true,taken:false,paused:false,scope,
+            grants:changes.length ? [{id:'permit',scope,revision:1,purposes:['work'],mode:'operate',available:true}] : [],
+            runs:changes.length === 1 ? [{id:'one',goal:focus?'标出西岸':'事项委托',source:'work',
+              state:'waiting',check:'review',scope:scope.label,grant_id:'permit',revision:3,seq:1,reason:'input',
+              summary:'等待确认',created_at:NOW,updated_at:NOW,
+              decision:focus?{id:'q',kind:'input',action:'set_value',target:'标注名称',text:'月光渡口'}:null}] : [],
+            action_model:{key:'m',label:'动作'},vision_model:null});
+        },
+      });
+      const area = page.getByTestId('computer-use');
+      const press = (name:string) => area.getByRole('button',{name,exact:true}).click();
+      await press('设置授权');
+      await area.getByLabel('允许的操作').selectOption('operate');
+      await area.getByLabel('手动任务').uncheck();
+      await area.getByLabel('持续事项').check();
+      await area.getByText(/由你批准交给电脑模型的目标/).waitFor();
+      await press('确认授权');
+      await area.getByText('事项委托').waitFor();
+      expect(changes[0]).toMatchObject({mode:'operate',purposes:['work'],confirm_input:true});
+      expect(await area.getByText('月光渡口').count()).toBe(0);
+      expect(await area.getByText('允许这一步').count()).toBe(0);
+      await press('查看本次委托');
+      await area.getByText('标出西岸').waitFor();
+      await area.getByText('月光渡口').waitFor();
+      expect((await overflowOf(page)).doc).toBeLessThanOrEqual(1);
+      await press('允许这一步');
+      await expect.poll(() => changes[1]).toMatchObject({kind:'approve',expected_revision:3,decision_id:'q'});
+      await area.getByText('月光渡口').waitFor({state:'hidden'});
+    }, TIMEOUT);
+
     it('只为角色自用保留观察，日期受授权限制，宽度 ' + width, async ctx => {
       if (skip(ctx)) return;
       const scope = { scope_ref:'selected', kind:'window', label:'演练公告', actions:['invoke'], pixels:false };

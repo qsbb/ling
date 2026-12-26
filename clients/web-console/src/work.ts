@@ -49,6 +49,7 @@ export interface Assignment {
   state: string;
   expires_at: string;
   receipt: { verified?: boolean; data?: string; truncated?: boolean; observed_at?: string;
+    check?: ComputerTarget['check']; version?: number;
     report?: string; review?: string; output_kind?: 'file' | 'message'; assistant_reply?: string;
     native?: string; usage?: string; tokens?: number };
   proposal?: { task: string; input: string; ticket: {
@@ -76,7 +77,7 @@ export interface Invitation {
 export interface Detail extends Item {
   invitation?: Invitation;
   direction?: { title: string; state: string; note: string } | null;
-  computer_field?: { name: string; revision: number; ready: boolean } | null;
+  computer_field?: (ComputerTarget & { name: string; revision: number; ready: boolean }) | null;
   job_check?: { kind: 'desktop' | 'media' | 'notepad' | 'video' | 'computer'; required: boolean; passed: boolean };
   job_result?: { kind: 'media' | 'desktop'; state: string; description?: string; origin?: string; verified?: boolean };
   checks?: TextCheck[];
@@ -105,7 +106,12 @@ export interface Options {
   budget: number;
   runners: string[];
 }
-export interface LinkedJob {
+export interface ComputerTarget {
+  mode?: 'operate' | 'read';
+  check?: 'artifact' | 'review';
+  format?: 'text' | 'json' | 'png' | null;
+}
+export interface LinkedJob extends ComputerTarget {
   name?: string;
   revision?: number;
   ref: string;

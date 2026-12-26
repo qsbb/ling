@@ -3,7 +3,7 @@ import { explainError } from '../errors';
 import { work, type Probe, type Runners } from '../work';
 import '../work.css';
 
-const toolLabels = { http: 'HTTP 插件', mcp: 'MCP 工具', desktop: '记事本写入', computer: '固定编辑区写入', video: '视频读取' };
+const toolLabels = { http: 'HTTP 插件', mcp: 'MCP 工具', desktop: '记事本写入', computer: '固定编辑区写入与电脑委托', video: '视频读取' };
 const runners = ['codex', 'dsh', 'pi'] as const;
 const titles = { codex: 'Codex', dsh: 'DeepSeek Harness', pi: 'Pi Coding Agent' };
 
@@ -98,7 +98,7 @@ function Settings() {
           })} />{toolLabels[kind]}
         </label>)}
       </div>
-      <small>插件、MCP 和视频仅限本人私聊。固定编辑区还需在桌面页授权。每次写入都要在事项中核对稿件。</small>
+      <small>插件、MCP 和视频仅限本人私聊。电脑范围需在桌面页授权。每次委托在原事项中确认稿件或操作目标。</small>
     </details>
     <label><input type="checkbox" checked={options.internal} onChange={e => update({ internal: e.target.checked })} />允许内部助手</label>
     {runners.map(name => {

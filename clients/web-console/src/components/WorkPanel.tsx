@@ -3,6 +3,7 @@ import { directionState, useDirections } from './GoalDirections';
 import { WorkInvitation } from './WorkInvitation';
 import { explainError } from '../errors';
 import { computerTaskPath } from '../computerUse';
+import { CommissionNote, CommissionPreview, fieldTitle } from './WorkComputer';
 import { navigate } from '../route';
 import { formatSessionTime } from '../format';
 import { privateSourcesChanged, watchPrivateSources } from '../privateWorks';
@@ -17,7 +18,7 @@ const labels: Record<string, string> = {
   plan_recovered: '找回保留稿', timeout: '调用超时',
   waiting_job: '等待作业回执', job_queued: '作业已排队',
   wait_job: '等待原作业', job_receipt: '取得作业结果', restore_review: '备份恢复后待核对', succeeded: '已成功', running: '进行中',
-  already_satisfied: '编辑区已有相同内容',
+  already_satisfied: '已有符合条件的内容', computer_reviewed: '已验收本机结果',
   ready: '待继续', thinking: '正在考虑', completed: '已完成', paused: '已暂停', cancelled: '已停止',
   receipt: '等待交付核实', negotiation: '需要协商', review: '需要复核', expired: '已过期', children: '等待助手',
   knowledge_changed: '等待资料更新', knowledge_updated: '资料有变化', wait_elapsed: '等候时间已到',
@@ -48,16 +49,13 @@ function readChecks(form: FormData): TextCheck[] {
     .map(line => line.trim()).filter(Boolean).map(text => ({ text, present: key === 'include' })));
 }
 
-function JobRequirement({ kind, required = false }: { kind: string; required?: boolean }) {
+function JobRequirement({ kind, required = false, review = false }: { kind: string; required?: boolean; review?: boolean }) {
   return <label>
     <input name="require_job" type="checkbox" defaultChecked={required} />
-    {kind === 'notepad' || kind === 'computer' ? '最新稿写入并核验后才能完成'
+    {review ? '本机结果经我验收后才能完成'
+      : kind === 'notepad' || kind === 'computer' ? '最新稿写入并核验后才能完成'
       : kind === 'desktop' ? '原作业写入并核验后才能完成' : '取得有效视频描述后才能完成'}
   </label>;
-}
-
-function fieldTitle(job: LinkedJob) {
-  return `编辑区 · ${job.name} · 授权第 ${job.revision} 版`;
 }
 
 function RevisionJob({ item }: { item: Detail }) {
@@ -77,7 +75,7 @@ function RevisionJob({ item }: { item: Detail }) {
   }, [choose]);
   const field = choose && fields.find(j => j.ref === selected);
   return <>
-    {choose && fields.length > 0 && <label>关联电脑编辑区
+    {choose && fields.length > 0 && <label>{fields.some(f => f.check) ? '关联电脑范围' : '关联电脑编辑区'}
       <select value={selected} onChange={event => select(event.target.value)}>
         <option value="">{job ? '保留原授权版本' : '不关联'}</option>
         {fields.map(j => <option key={j.ref} value={j.ref}>{fieldTitle(j)}</option>)}
@@ -87,10 +85,10 @@ function RevisionJob({ item }: { item: Detail }) {
     {field && <>
       <input type="hidden" name="computer_id" value={field.ref.slice('computer:'.length)} />
       <input type="hidden" name="computer_revision" value={field.revision} />
-      <small>更新后将重新起稿。替换编辑区前还要核对原文并确认。</small>
+      {field.check ? <CommissionNote target={field} /> : <small>更新后将重新起稿。替换编辑区前还要核对原文并确认。</small>}
     </>}
-    {field ? <JobRequirement key={field.ref} kind="computer" required={job?.required ?? true} />
-      : job && <JobRequirement key="original" {...job} />}
+    {field ? <JobRequirement key={field.ref} kind="computer" review={!!field.check} required={job?.required ?? true} />
+      : job && <JobRequirement key="original" {...job} review={!!item.computer_field?.check} />}
   </>;
 }
 
@@ -168,13 +166,14 @@ function NewWork({ done, syncVersion }: { done: () => void; syncVersion: number 
           : <option key={j.ref} value={j.ref}>{j.window_id ? '视频读取' : '桌面写入'} · {formatSessionTime(j.at)} · {label(j.state)} · {j.ref.slice(-6)}</option>)}
     </select></label>}
     {linked?.ref.startsWith('computer:')
-      ? <small>确认稿件后才会替换本机编辑区的原文，最多 12000 字符。发送给联系人仍按交付约定执行。</small>
+      ? linked.check ? <CommissionNote target={linked} />
+        : <small>确认稿件后才会替换本机编辑区的原文，最多 12000 字符。发送给联系人仍按交付约定执行。</small>
       : linked?.ref === 'notepad:paired'
       ? <small>每次写入前都要核对电脑和最新稿件。记事本最多写入 2000 字符。</small>
       : linked?.ref.startsWith('video:')
         ? <small>{original ? windowTitle(original) : '原私聊'} · 读取前需核对本次视频和模型。</small>
         : linked && <small>等原作业结束后继续。{linked.window_id ? '视频描述仅用于原私聊。' : '仅读取桌面执行状态。'}</small>}
-    {linked && <JobRequirement key={linked.ref} kind={linked.ref.slice(0, linked.ref.indexOf(':'))} required={linked.ref.startsWith('computer:')} />}
+    {linked && <JobRequirement key={linked.ref} review={!!linked.check} kind={linked.ref.slice(0, linked.ref.indexOf(':'))} required={linked.ref.startsWith('computer:')} />}
     {(available.length > 0 || goal) && <label>关联方向<select name="goal"
       value={staleGoal ? 'stale' : goal?.goal_id ?? ''}
       onChange={e => selectGoal(available.find(g => g.goal_id === e.target.value))}>
@@ -213,24 +212,26 @@ function NewWork({ done, syncVersion }: { done: () => void; syncVersion: number 
 
 type Command = (action: string, data?: object) => void;
 
-const toolNames: Record<string, string> = { 'media.watch_video': '读取视频', 'desktop.write': '写入记事本', 'computer.write': '替换选定编辑区', 'work.inspect': '核对稿件', 'clock.now': '查阅时间' };
+const toolNames: Record<string, string> = { 'media.watch_video': '读取视频', 'desktop.write': '写入记事本', 'computer.write': '替换选定编辑区', 'computer.perform': '电脑委托', 'work.inspect': '核对稿件', 'clock.now': '查阅时间' };
 
 function ToolCall({ a, act }: { a: Assignment; act: Command }) {
   const proposal = a.tool_proposal;
   const desktop = a.tool === 'desktop.write';
   const field = a.tool === 'computer.write';
-  const rewrite = (desktop || field) && proposal?.rewrite === true;
+  const perform = a.tool === 'computer.perform';
+  const rewrite = (desktop || field || perform) && proposal?.rewrite === true;
   const video = a.tool === 'media.watch_video';
   const name = proposal?.name ?? (a.tool ? toolNames[a.tool] ?? a.tool : '工具调用');
   return <div className="work-branch">
     <strong>{name} · {label(a.state)}</strong>
     {a.state === 'approval' && <>
       {proposal ? <>
-        <p>{field ? '本机编辑区' : desktop ? '配对电脑' : video ? '视频模型' : proposal.kind.toUpperCase()} · {proposal.destination}</p>
+        <p>{perform ? '本机范围' : field ? '本机编辑区' : desktop ? '配对电脑' : video ? '视频模型' : proposal.kind.toUpperCase()} · {proposal.destination}</p>
         {field && <p>稿件 #{String(proposal.args.ref)} · 授权第 {String(proposal.args.revision)} 版</p>}
-        {video ? <p>原私聊视频 · {String(proposal.args.evidence_id)}</p>
+        {perform ? <CommissionPreview args={proposal.args} repeat={rewrite} />
+          : video ? <p>原私聊视频 · {String(proposal.args.evidence_id)}</p>
           : <pre>{desktop || field ? String(proposal.args.text) : JSON.stringify(proposal.args, null, 2)}</pre>}
-        <small>{field ? (rewrite ? '相同文字已经写入过。确认后会再次替换当前内容。' : '将用上方原文替换编辑区全部内容并回读。')
+        <small>{perform ? '此次批准不包含发送文件。' : field ? (rewrite ? '相同文字已经写入过。确认后会再次替换当前内容。' : '将用上方原文替换编辑区全部内容并回读。')
           : rewrite ? '相同文字此前已写入。确认后会再次打开记事本并写入上方原文。'
           : desktop ? '将在电脑上打开记事本并写入上方原文。'
           : video ? '优先使用已有描述。否则将视频抽帧发送给上方模型，可能计费。'
@@ -239,7 +240,7 @@ function ToolCall({ a, act }: { a: Assignment; act: Command }) {
       <div className="work-actions">
         {proposal && <button className={button}
           onClick={() => act(rewrite ? 'approve_rewrite' : 'approve_tool', { target: a.id })}>
-          {rewrite ? '确认再次写入' : field ? '确认替换并回读' : desktop ? '允许本次写入' : video ? '允许本次读取' : '允许本次调用'}
+          {perform ? (rewrite ? '确认再次委托' : '批准本次委托') : rewrite ? '确认再次写入' : field ? '确认替换并回读' : desktop ? '允许本次写入' : video ? '允许本次读取' : '允许本次调用'}
         </button>}
         <button className={button} onClick={() => act('stop_tool', { target: a.id })}>拒绝调用</button>
       </div>
@@ -248,7 +249,10 @@ function ToolCall({ a, act }: { a: Assignment; act: Command }) {
     {field && a.state === 'already_satisfied' && <p>未重复写入。请核对现状，必要时修订验收要求。</p>}
     {(desktop || field) && a.receipt.verified && <small>已核验写入</small>}
     {field && a.state === 'succeeded' && !a.receipt.verified && <small>当前无法复核原稿或授权。</small>}
-    {field && a.computer_run && <button type="button" className={button}
+    {perform && a.receipt.verified && <small>{a.receipt.version
+      ? `本机第 ${a.receipt.version} 个导出版本已验收` : '本机结果已验收'}</small>}
+    {perform && a.state === 'succeeded' && !a.receipt.verified && <small>当前无法复核原委托或授权。</small>}
+    {(field || perform) && a.computer_run && <button type="button" className={button}
       onClick={() => navigate(computerTaskPath(a.computer_run!))}>查看电脑任务</button>}
     {a.receipt.data && <details>
       <summary>查看工具结果</summary>
@@ -538,8 +542,8 @@ function Progress({ item, reload }: { item: Item; reload: () => void }) {
       {detail.job_check && <p className="work-branch">
         {detail.job_check.kind === 'computer'
           ? detail.computer_field
-            ? `编辑区 · ${detail.computer_field.name} · 授权第 ${detail.computer_field.revision} 版${detail.computer_field.ready ? '' : ' · 暂不可用'}`
-            : '原编辑区授权已失效'
+            ? fieldTitle(detail.computer_field) + (detail.computer_field.ready ? '' : ' · 暂不可用')
+            : '原电脑授权已失效'
           : detail.job_check.kind === 'notepad' ? '最新稿写入' : detail.job_check.kind === 'desktop' ? '原作业写入' : '视频描述'}
         {' · '}{detail.job_check.required ? '必须核验' : '可选'}{' · '}{detail.job_check.passed ? '已通过' : '待核验'}
       </p>}
