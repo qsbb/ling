@@ -64,6 +64,21 @@ LING_LIFE_MOTIVES_ENABLED=1
 
 角色后来改变主意，已保存且来源仍有效的作品可以保留。所有者更正、撤回或遗忘来源后，依赖旧版本的作品会停止展示和续写。一次选择参考了多份私人材料时，会一起核对这些来源。停止展示不会自动删除磁盘文件。
 
+### 让她决定是否邀请你读一稿
+
+她写完一篇私人作品后，你可以允许她邀请你阅读。她会按自己的人设决定是否开口，也可以等一等，或把作品留给自己。未开启主动联系时，私人创作照常进行。
+
+1. 在 **世界 → 此刻与日程 → 持续事项** 中，打开一份她自己发起、已经定稿的私人创作，点「查看作品」。单次试写、未核对的稿件和他人委托没有这个入口。
+2. 核对原文，展开「允许她邀请我读这一稿」。选择同一角色与你的一个 Web 私聊，设置截止时间。只有这份定稿、这个私聊和这次许可有效。
+3. 可以留空摘录，也可以在稿件中选中连续原文并点「填入选中原文」，最多 220 字。摘录会交给负责邀请的模型，可能出现在私聊里。确认后点「允许她自行决定」。
+4. 收到邀请后，在消息下点「读这一稿」。也可以从原私聊的「取阅作品」打开。点「回复这次邀请」只会引用原邀请，输入框里已有的话会保留。要回复什么、是否发送由你决定。
+
+如果没有合适的私聊，请检查 **个人设置 → 权限与隐私 → 主动联系**，以及 **对话设置 → 主动联系与免打扰** 中的「允许主动联系我」和每日额度。日程观察需启用（`LING_AGENDA_OBSERVATION_ENABLED`），主动分享与日程主动联系均需处于恢复状态。只会列出能确认本人账号、可主动联系且未隔离封存的私聊。
+
+考虑时机时，她可以参考这个窗口最新一条允许使用的已读文字。起草邀请时，作品方面只提供已完成的事实和你选的摘录。标题、旧稿、全文、创作便笺和对方的来信不会自动附在邀请里。发出前还会核对来源、收件人、勿扰、额度和新来信。邀请送达只表示消息已保存，无法据此判断你是否读过或赞同作品。
+
+在持续事项中点「撤回邀请许可」，或在取阅时点「关闭本项取阅」，确认后便会停止本次授权。到期、来源失效或撤回后，原入口不能再打开正文，已经发出的消息仍在私聊里。重新许可需要重新核对定稿。发送结果待核实时不会重复发起邀请。
+
 ## 她怎样继续
 
 一份事项可以跨越多次实际活动。角色根据人设、目前的约定、可用资料和上次行动结果，选择下一步。她可以休息、改变想法、放下私人创作或不分享。已接受的委托无法按约定继续时会进入协商，可以改约或明确终止。
@@ -193,13 +208,13 @@ LING_WORK_RUNNER_DIR=/var/lib/ling/runner-work
 
 ## 取阅与模拟身体接口
 
-取阅使用原委托人的登录会话。下列写入都需要同源校验。
+委托作品由原委托人登录取阅。受邀作品由被邀请的所有者在对应的 Web 私聊中取阅。下列写入都需要同源校验。
 
 | 请求 | 用途 |
 | --- | --- |
-| `GET /v1/sessions/{sid}/saved-results` | 列出原会话可取阅的定稿。只返回标题和版本信息。 |
-| `GET /v1/sessions/{sid}/saved-results/{id}/{revision}/{ref}` | 使用刚读到的版本取正文。 |
-| `POST /v1/sessions/{sid}/saved-results/{id}/{revision}/{ref}/withdraw` | 关闭本项取阅。 |
+| `GET /v1/sessions/{sid}/saved-results` | 列出本会话可取阅的定稿，不含正文。用 `?invitations_only=true` 只查邀请，`invitation` 是本次许可编号。 |
+| `GET /v1/sessions/{sid}/saved-results/{id}/{revision}/{ref}` | 使用刚读到的版本取正文。受邀作品需加 `?grant={invitation}`。 |
+| `POST /v1/sessions/{sid}/saved-results/{id}/{revision}/{ref}/withdraw` | 关闭本项取阅。受邀作品同样需要 `?grant={invitation}`。 |
 | `GET /v1/life/body` | 所有者查看模拟状态、设定和近期经历。 |
 | `POST /v1/life/body` | 所有者提交当前 `generation` 和 `action`。中断休息用 `interrupt`，保存设定用 `profile` 并附同名对象。清除理解用 `clear_interpretation`，撤回记录用 `withdraw`，两者都附记录编号 `event`。 |
 
@@ -218,6 +233,8 @@ LING_WORK_RUNNER_DIR=/var/lib/ling/runner-work
 | `GET /v1/work`、`GET /v1/work/{id}` | 查询列表，或读取计划、用量、提议、回执、核对意见与成品验收结果。 |
 | `GET /v1/work/{id}/events?after=0` | 顺序读取至多 200 条记录。用最后的 `seq` 继续。 |
 | `GET /v1/work/{id}/artifacts/{ref}` | 读取当前有效作品或可用的上期成品。 |
+| `POST /v1/work/{id}/invitation` | 所有者许可一次考虑邀请的机会。带 `Idempotency-Key`，提交私聊 `window_id`、事项的 `revision` 和 `version`、定稿的 `ref` 和 `digest`、可选原文 `excerpt`、带时区的 `expires_at` 及 `confirm: "invite_to_this_private_edition"`。返回许可编号 `event`。 |
+| `DELETE /v1/work/{id}/invitation/{event}` | 撤回指定许可。旧编号不能撤回之后的新许可。 |
 | `POST /v1/work/{id}/commands` | 提交控制命令，例如 `{"action":"pause","expected":4}`。 |
 | `GET /v1/agent-runners`、`PUT /v1/agent-runners?expected=0` | 读取设置、绑定、探测状态和修订。保存时使用当前修订及完整的 `options` 对象。 |
 | `POST /v1/agent-runners/{name}/probe` | 用 `{"via":"worker","expected":0}` 请求工作进程探测，将 0 换成当前设置修订。通过上面的 GET 查看结果。发送 `{}` 只探测 API 所在环境，不会改变工作进程状态。 |
