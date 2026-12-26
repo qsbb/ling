@@ -33,7 +33,7 @@
           "updated_at": "string"
         }
       ],
-      "limit": "integer",
+      "limit": "null",
       "note": "string"
     },
     "media_type": "application/json",
