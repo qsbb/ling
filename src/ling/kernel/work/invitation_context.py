@@ -89,14 +89,18 @@ def quote_position(text: str, body: str) -> tuple[int, int] | None:
     return None
 
 
-async def last_quote(db: AsyncSession, parent: Message, subject_id: str, body: str, now: datetime):
+async def last_quote(
+    db: AsyncSession, parent: Message, subject_id: str, body: str, now: datetime,
+) -> tuple[tuple[int, int], str] | None:
     """A place to return to when the reader opens the work. No claim that anyone read it."""
     reply = await _words(db, select(Message).where(
         *_visible_inbound(parent.window_id, subject_id, now), Message.origin == "user_statement",
         Message.reply_to_message_id == parent.id, Message.sequence > parent.sequence,
         Message.created_at >= parent.created_at, Message.text.startswith("「"),
     ).order_by(Message.sequence.desc()).limit(1))
-    return quote_position(reply.text, body) if reply else None
+    if reply and (position := quote_position(reply.text, body)):
+        return position, reply.id
+    return None
 
 
 def _remark(message: Message) -> str:

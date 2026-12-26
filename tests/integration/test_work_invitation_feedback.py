@@ -344,7 +344,7 @@ async def test_reopening_locates_only_the_readers_live_quote_of_this_edition(log
     [entry] = await listings(logged_in)
     url = link(edition, grant)
     original = await listings(logged_in, url)
-    assert "last_quote" not in original
+    assert "last_quote" not in original and "last_quote_message_id" not in original
     route.now += timedelta(hours=2)
     _clock(monkeypatch, route.now)
     passage = "缺口转向窗外"
@@ -354,7 +354,15 @@ async def test_reopening_locates_only_the_readers_live_quote_of_this_edition(log
     opened = await listings(logged_in, url)
     start, end = opened["last_quote"]
     assert opened["body"][start:end] == passage
-    assert opened == {**original, "last_quote": [start, end]} and [entry] == await listings(logged_in)
+    assert opened == {**original, "last_quote": [start, end], "last_quote_message_id": mid}
+    newer = await _web(logged_in, route, f"「{passage}」\n我又想到了另一个字。", quote=entry["message_id"], key="another")
+    assert newer != mid
+    assert await listings(logged_in, url) == {**opened, "last_quote_message_id": newer}
+    assert [entry] == await listings(logged_in)
+    async with session_scope() as db:
+        latest = await db.get_one(Message, newer)
+        db.add(MemorySourceForgetMarker(message_id=newer, window_id="here", subject_id=logged_in.subject_id,
+                                        turn_id=latest.turn_id, forgotten_at=route.now))
     await _web(logged_in, route, "去散步啦。", key="later")
     assert await listings(logged_in, url) == opened
     async with session_scope() as db:

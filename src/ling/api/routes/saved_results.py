@@ -96,7 +96,7 @@ async def read(
             body = edition.draft.data["body"]
             result = {"body": body, "ref": edition.draft.seq}
             if quote := await invitation_context.last_quote(db, message, user.subject_id, body, now):
-                result["last_quote"] = quote
+                result["last_quote"], result["last_quote_message_id"] = quote
             if edition.bookmark:
                 result["bookmark"] = edition.bookmark
             return result
