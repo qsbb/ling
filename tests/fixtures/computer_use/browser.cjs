@@ -32,6 +32,9 @@ async function main() {
         } else {
           await button.click();
         }
+      } else if (request.kind === "user") {
+        await page.getByLabel("补充地名").fill(request.name);
+        await page.getByRole("button", {name: "加到西岸"}).click();
       } else if (request.kind === "click") {
         await page.mouse.click(request.x, request.y);
       } else if (request.kind !== "read") {

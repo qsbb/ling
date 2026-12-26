@@ -62,7 +62,7 @@ py -m connectors.desktop --url https://ling.example --computer field
 py -m connectors.desktop --url https://ling.example --computer window --pixels --copy-target "C:\Demo\ferry-copy.json"
 ```
 
-授权后用「只给东岸渡口加一个标记，再另存副本」试运行。单独打开下载目录，确认只有一份 `ferry-copy.json`，西岸渡口、东岸渡口、东岸旧桥的标记数依次为 0、1、1。控件树或窗口采集是否可用取决于 Windows、浏览器和页面的实际支持。
+授权后用「只给东岸渡口加一个标记，再另存副本」试运行。单独打开下载目录，确认只有一份 `ferry-copy.json`，西岸渡口、东岸渡口、东岸旧桥的标记数依次为 0、1、1。也可以在保存前接管，在「补充地名」填入柳树湾，点「加到西岸」后交还。副本应多出西岸的柳树湾，标记数为 0。控件树或窗口采集是否可用取决于 Windows、浏览器和页面的实际支持。
 
 ### 电脑使用接口
 

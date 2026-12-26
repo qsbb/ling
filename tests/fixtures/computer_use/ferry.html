@@ -16,6 +16,10 @@
 <section id="locations"></section>
 <canvas hidden width="680" height="304" aria-label="点选渡口添加标记"></canvas>
 <footer><output>尚未标记</output><button id="save">另存副本</button></footer>
+<section>
+  <label>补充地名 <input id="place" maxlength="16" autocomplete="off"></label>
+  <button id="add">加到西岸</button>
+</section>
 <dialog>
   <h2>另存副本</h2>
   <p>生成一份新的 ferry-copy.json</p>
@@ -61,7 +65,9 @@
       })
     } else {
       locations.replaceChildren()
-      for (const i of (reverse ? [2,1,0] : [0,2,1])) {
+      const order = reverse ? [2,1,0] : [0,2,1]
+      if (places.length > 3) order.unshift(3)
+      for (const i of order) {
         const {bank,place,marks} = places[i]
         const button = document.createElement("button")
         button.textContent = bank + " · " + place + "　添加标记（已有 " + marks + "）"
@@ -75,6 +81,15 @@
     const y = event.offsetY * canvas.height / canvas.clientHeight
     const index = points.findIndex(([a,b]) => Math.hypot(x-a,y-b) <= 15)
     if (index >= 0) mark(index)
+  }
+  $("#add").onclick = () => {
+    const place = $("#place").value.trim()
+    if (!place || places.length !== 3) return
+    places.push({bank:"西岸",place,marks:0})
+    points.push([142,reverse ? 222 : 75])
+    $("#place").value = ""
+    $("#add").disabled = true
+    draw()
   }
   $("#save").onclick = () => dialog.showModal()
   $("#cancel").onclick = () => dialog.close()
