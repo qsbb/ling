@@ -42,7 +42,7 @@
 
 角色可以从独处时留下的想法、自己的旧稿或获准回看的经历中选材。比如，昨天记下想给缺口瓷杯写一篇小传，今天可以试写、留作持续事项，也可以去做别的事。暂停主动联系后仍能创作。作品只保存在本地，不会自动交给聊天对象或外部助手。
 
-部署者可在部署所用的 `.env` 中启用以下两项，并按原部署方式重建 API 和 worker 容器。两项默认关闭。启用后，独处回想和创作可能增加模型调用，获准的私人材料会交给配置的相应模型处理。
+部署者可在部署所用的 `.env` 中启用以下两项，并按原部署方式重建 API 和 worker 容器。旧镜像安装先[核对 Compose 配置](DEPLOYMENT.md#旧安装启用私人创作)。两项默认关闭。启用后，独处回想和创作可能增加模型调用，获准的私人材料会交给配置的相应模型处理。
 
 ```dotenv
 LING_AUTONOMOUS_LIFE_ENABLED=1
@@ -260,9 +260,10 @@ LING_WORK_RUNNER_DIR=/var/lib/ling/runner-work
 
 | 请求 | 用途 |
 | --- | --- |
-| `GET /v1/sessions/{sid}/saved-results` | 列出本会话可取阅的定稿，不含正文。用 `?invitations_only=true` 只查邀请，`invitation` 是本次许可编号。 |
-| `GET /v1/sessions/{sid}/saved-results/{id}/{revision}/{ref}` | 使用刚读到的版本取正文。受邀作品需加 `?grant={invitation}`。能唯一定位时，`last_quote` 给出上次引文在正文中的起止位置，按 Unicode 码点从 0 计数，含起点、不含终点。`last_quote_message_id` 指向本人在原私聊发出这段引文的消息。 |
-| `POST /v1/sessions/{sid}/saved-results/{id}/{revision}/{ref}/withdraw` | 关闭本项取阅。受邀作品同样需要 `?grant={invitation}`。 |
+| `GET /v1/sessions/{sid}/saved-results` | 列出本会话可取阅的定稿，不含正文。用 `?invitations_only=true` 只查邀请。`invitation` 是作品历史中的事件序号，操作时使用同一项返回的许可标识 `grant`。 |
+| `GET /v1/sessions/{sid}/saved-results/{id}/{revision}/{ref}` | 使用刚读到的版本取正文。受邀作品需加 `?grant={grant}`。能唯一定位时，`last_quote` 给出上次引文在正文中的起止位置，按 Unicode 码点从 0 计数，含起点、不含终点。`last_quote_message_id` 指向本人在原私聊发出这段引文的消息。书签位置 `bookmark` 使用相同的计数方式。 |
+| `PUT /v1/sessions/{sid}/saved-results/{id}/{revision}/{ref}/bookmark?grant={grant}` | 仅限受邀作品。提交 `{"expected":null,"bookmark":[2,5]}` 存首枚书签。移动或移除时，`expected` 填上次读到的位置，移除时 `bookmark` 填 `null`。收到 409 时重新取阅，核对另一端保存的位置。 |
+| `POST /v1/sessions/{sid}/saved-results/{id}/{revision}/{ref}/withdraw` | 关闭本项取阅。受邀作品同样需要 `?grant={grant}`。 |
 | `GET /v1/life/body` | 所有者查看模拟状态、设定和近期经历。 |
 | `POST /v1/life/body` | 所有者提交当前 `generation` 和 `action`。中断休息用 `interrupt`，保存设定用 `profile` 并附同名对象。清除理解用 `clear_interpretation`，撤回记录用 `withdraw`，两者都附记录编号 `event`。 |
 
@@ -281,8 +282,8 @@ LING_WORK_RUNNER_DIR=/var/lib/ling/runner-work
 | `GET /v1/work`、`GET /v1/work/{id}` | 查询列表，或读取计划、用量、提议、回执、核对意见与成品验收结果。 |
 | `GET /v1/work/{id}/events?after=0` | 顺序读取至多 200 条记录。用最后的 `seq` 继续。 |
 | `GET /v1/work/{id}/artifacts/{ref}` | 读取当前有效作品或可用的上期成品。 |
-| `POST /v1/work/{id}/invitation` | 所有者许可一次考虑邀请的机会。带 `Idempotency-Key`，提交私聊 `window_id`、事项的 `revision` 和 `version`、定稿的 `ref` 和 `digest`、可选原文 `excerpt`、带时区的 `expires_at` 及 `confirm: "invite_to_this_private_edition"`。返回许可编号 `event`。 |
-| `DELETE /v1/work/{id}/invitation/{event}` | 撤回指定许可。旧编号不能撤回之后的新许可。 |
+| `POST /v1/work/{id}/invitation` | 所有者许可一次考虑邀请的机会。带 `Idempotency-Key`，提交私聊 `window_id`、事项的 `revision` 和 `version`、定稿的 `ref` 和 `digest`、可选原文 `excerpt`、带时区的 `expires_at` 及 `confirm: "invite_to_this_private_edition"`。返回事件序号 `event` 和本次许可标识 `grant`。 |
+| `DELETE /v1/work/{id}/invitation/{grant}` | 从事项详情的 `invitation.current.grant` 取值，撤回对应许可。恢复备份后，事件序号可能与早先相同，请始终使用本次许可标识。 |
 | `POST /v1/work/{id}/commands` | 提交控制命令，例如 `{"action":"pause","expected":4}`。 |
 | `GET /v1/agent-runners`、`PUT /v1/agent-runners?expected=0` | 读取设置、绑定、探测状态和修订。保存时使用当前修订及完整的 `options` 对象。 |
 | `POST /v1/agent-runners/{name}/probe` | 用 `{"via":"worker","expected":0}` 请求工作进程探测，将 0 换成当前设置修订。通过上面的 GET 查看结果。发送 `{}` 只探测 API 所在环境，不会改变工作进程状态。 |
@@ -325,4 +326,8 @@ LING_WORK_RUNNER_DIR=/var/lib/ling/runner-work
 | `0157_body_episodes` | 回退将删除模拟动作和感受记录，先备份。 |
 | `0158_group_feedback` | 回退会移除平台事件时间和发言受众依据。重新升级不会补造这些依据。 |
 
-完整备份恢复流程会关闭助手、清除旧探测结果、撤回资料的事项使用许可、隔离旧委派并暂停未完事项。可能已发的交付留待对账。能读取原数据库时会核对较新的遗忘、修订和取消记录。对已经更正或遗忘的方向，恢复流程用不含正文的记录剔除旧版本。它不会把备份之后的新版内容复制进来。只有旧备份时无法得知之后发生的撤回。重新启用前先核实权限和结果。单独执行数据库恢复命令会绕过此流程。请保留业务数据，遇到降级保护时选用兼容备份。
+完整备份恢复流程会关闭助手、清除旧探测结果、撤回资料的事项使用许可、隔离旧委派并暂停未完事项。可能已发的交付留待对账。能读取原数据库时会核对较新的遗忘、修订和取消记录。对已经更正或遗忘的方向，恢复流程用不含正文的记录剔除旧版本。它不会把备份之后的新版内容复制进来。只有旧备份时无法得知之后发生的撤回。
+
+私人作品恢复后，原邀请许可和对应书签会一并撤回，尚未发出的邀请不会继续发送。保留下来的定稿仍能从持续事项中查看。原私聊里已经送达的邀请仍是聊天记录。想再次邀请时请重新核对定稿并许可。若上一次发送结果仍待核实，需先核实结果。
+
+恢复时执行的是备份所带版本的恢复程序。重新启用前先核实权限和结果。单独执行数据库恢复命令会绕过此流程。请保留业务数据，遇到降级保护时选用兼容备份。

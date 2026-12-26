@@ -341,6 +341,8 @@ volumes:
 
 空实例也可直接执行 restore，使用当前的 Compose 文件及一个新的环境文件路径。源码模式生成的备份带有独立 Web 产物，恢复时使用源码模式的 Compose 文件。镜像模式离线恢复可直接使用包内镜像。如果恢复时原发布摘要还没有对应的本地镜像，联网后拉取清单记录的发布摘要，将 `LING_APP_IMAGE` 设回该摘要即可恢复网页更新。
 
+恢复步骤由备份中的版本执行。支持[私人作品邀请](WORK.md#让她决定是否邀请你读一稿)的当前版本会在启动前撤回备份中的邀请许可和书签。保留下来的定稿仍可在「世界 → 此刻与日程 → 持续事项」查看。想再次邀请时，重新核对原文、私聊与截止时间。直接导入数据库不执行这一步。
+
 ### 日常备份与隔离演练
 
 ```bash
@@ -2180,6 +2182,8 @@ python3 deploy/release/publish.py \
 | `LING_UPDATE_REQUESTS_HOST` / `LING_UPDATE_STATUS_HOST` | 镜像模式必填 | 宿主绝对路径；API 分别 `rw` / `ro` 挂载。源码模式有相对默认值（只适合本机试验） |
 | `LING_UPDATE_SHARED_GID` | **镜像模式必填**、源码模式不需要 | 共享组 gid：requests 目录要被 api（uid 10001）与更新器（另一个 uid）同时用；`ling install` 会写它并设目录权限。不要写 0 |
 | `LING_UPDATER_IMAGE` | 可选 | 更新器镜像摘要；只影响网页更新，缺失即"网页更新不可用" |
+| `LING_AUTONOMOUS_LIFE_ENABLED` / `LING_LIFE_MOTIVES_ENABLED` | 两种模式 | 默认均为 `0`。两项都设为 `1` 后，角色可以从独处时的想法发起[私人创作](WORK.md#她自己发起的私人创作)。 |
+| `LING_AGENDA_OBSERVATION_ENABLED` | 两种模式 | 默认 `1`。设为 `0` 使用旧版日程规划，暂停作品邀请。其他主动联系仍由各自的设置控制。 |
 
 字段级注释（含会被拒绝的写法）都在 [`deploy/env.example`](../deploy/env.example)，
 本节不复制。
@@ -2215,6 +2219,18 @@ python3 deploy/release/publish.py \
 > 仍未完成。本次没有连接生产或部署主机；其当前版本、GHCR 可达性、架构、部署路径与端口、
 > 更新器 Docker socket/GID 仍需现场确认。
 > 不要照抄 `/opt/ling`、`/vol1/ling-backups` 这类示例。
+
+#### 旧安装启用私人创作
+
+镜像升级会沿用安装目录里的 `compose/compose.image.yaml`。先检查正在使用的主文件。如果缺少以下某一行，在现有的 `x-app-env: &app-env` 下补上，保留其余配置。自定义模板要确认 `api` 与 `worker` 的 `environment` 都引用这组设置。
+
+```yaml
+  LING_AGENDA_OBSERVATION_ENABLED: ${LING_AGENDA_OBSERVATION_ENABLED:-1}
+  LING_AUTONOMOUS_LIFE_ENABLED: ${LING_AUTONOMOUS_LIFE_ENABLED:-0}
+  LING_LIFE_MOTIVES_ENABLED: ${LING_LIFE_MOTIVES_ENABLED:-0}
+```
+
+然后在部署使用的 `.env` 中填写所需的值，按原项目名和文件组重建 `api` 和 `worker` 容器。在「世界 → 此刻与日程 → 看看完整安排」核对自主生活与动机是否已经启用。
 
 ### 11.6 语音条依赖（ffmpeg + pysilk-mod）
 
