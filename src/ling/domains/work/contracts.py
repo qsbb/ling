@@ -174,3 +174,11 @@ class Decision(Strict):
     args: dict[str, JsonValue] = Field(default_factory=dict, max_length=48)
     check_for: Literal["present", "absent", "inspect"] = "present"
     explanation: Short | None = None
+
+
+class PrivateWrite(Decision):
+    """Here the target is a literal excerpt of a draft, not an identifier."""
+
+    action: Literal["write"]
+    target: str | None = Field(default=None, max_length=16000)
+    occurrence: int | None = Field(default=None, ge=1, strict=True)

@@ -11,7 +11,7 @@ from sqlalchemy import select
 from ling.domains.agenda.observation_sources import autonomous_life_epoch
 from ling.domains.memory.service import remember_completed_activity
 from ling.domains.work import grants, jobs, plan
-from ling.domains.work.contracts import Decision
+from ling.domains.work.contracts import Decision, PrivateWrite
 from ling.domains.work.observations import complete_activity, observe, observed_drafts
 from ling.domains.work.service import (
     Conflict,
@@ -458,21 +458,28 @@ async def apply(db, w, a, d, now, view):
         record(db, w, d.action, {"note": d.note})
     elif d.action == "write":
         plan.resolve(p, d.step)
-        if view.get("私人创作") and (not d.text or "target" in d.model_fields_set):
+        if isinstance(d, PrivateWrite) and (not d.text or d.model_fields_set & {"target", "occurrence"}):
             # The next claim has its own budget, lease and source checks. A
             # request to write is neither a draft nor a successful observation.
             request = {
                 "step": d.step, "note": d.note, "base": p.get("latest"), "revision": w.revision,
             }
-            ensure(d.model_fields_set <= {"action", "step", "note", "target", "ref"}, "动笔时只选写法，正文下一步另写")
-            if d.model_fields_set & {"target", "ref"}:
+            ensure(
+                d.model_fields_set <= {"action", "step", "note", "target", "ref", "occurrence"},
+                "动笔时只选写法，正文下一步另写",
+            )
+            if d.model_fields_set & {"target", "ref", "occurrence"}:
                 latest = view.get("已读回的最新稿")
                 ensure(latest and d.ref == latest["ref"] == request["base"], "改写结尾须指定已读回的最新稿号")
                 ensure(d.target and d.target.strip(), "请用 target 指定从哪里开始改写")
-                body = latest["body"]
-                start = body.find(d.target)
-                ensure(start >= 0 and start == body.rfind(d.target), "请从最新稿选一处只出现一次的原文")
-                request.update(replace_from=start, base_digest=latest["digest"])
+                starts = life_creation.ending_offsets(latest["body"], d.target)
+                ensure(starts, "最新稿中找不到这段原文，请逐字摘录替换起点附近的几个字")
+                if len(starts) > 1 or d.occurrence is not None:
+                    ensure(
+                        d.occurrence is not None and d.occurrence <= len(starts),
+                        f"最新稿中有 {len(starts)} 处匹配，请用 occurrence 指定从第几处开始，或改用能唯一定位的原文",
+                    )
+                request.update(replace_from=starts[(d.occurrence or 1) - 1], base_digest=latest["digest"])
             update_progress(w, draft_request=request)
             record(db, w, "draft_requested", {"step": d.step})
             if d.note:
@@ -747,18 +754,20 @@ async def advance(settings, router, *, clock=utcnow):
             if scope.inspiration and view.get("动笔决定"):
                 update_progress(w, draft_request=None)
             try:
-                decision = Decision.model_validate(choice)
+                schema = PrivateWrite if scope.inspiration and choice.get("action") == "write" else Decision
+                decision = schema.model_validate(choice)
                 ensure(decision.action in view["动作"])
                 await apply(db, w, a, decision, now, view)
                 a.state = "accepted"
             except (ValidationError, Conflict) as exc:
                 a.state = "rejected"
                 note = str(exc) if isinstance(exc, Conflict) else "动作格式无效"
-                if scope.inspiration and isinstance(exc, ValidationError) and any(
-                    err["loc"][:1] == ("steps",) and err["loc"][-1] == "name"
-                    for err in exc.errors(include_input=False, include_url=False)
-                ):
-                    note = "计划的 name 只接受 1 到 32 个英文字母、数字、下划线或短横线。中文描述请填入 task。"
+                if scope.inspiration and isinstance(exc, ValidationError):
+                    errors = exc.errors(include_input=False, include_url=False)
+                    if any(e["loc"][:1] == ("steps",) and e["loc"][-1] == "name" for e in errors):
+                        note = "计划的 name 只接受 1 到 32 个英文字母、数字、下划线或短横线。中文描述请填入 task。"
+                    elif choice.get("action") == "write" and any(e["loc"] == ("occurrence",) for e in errors):
+                        note = "occurrence 表示原文第几次出现，请给出从 1 开始的整数。"
                 observe(w, {"error": note}, progress=False)
                 record(db, w, "invalid", {"reason": note})
             return True
