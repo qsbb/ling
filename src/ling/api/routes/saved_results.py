@@ -5,11 +5,11 @@ from sqlalchemy import select
 
 from ling.api.deps import CurrentAuth, DbSession, SettingsDep
 from ling.api.errors import LingError, invalid, not_found
-from ling.api.guards import OwnerWrite, SameOriginWrite
+from ling.api.guards import OwnerWrite, OwnerWriteAction, SameOriginWrite
 from ling.contracts.v1 import ErrorCode
 from ling.domains.work import grants, service
 from ling.infra.models import WorkRow, utcnow
-from ling.kernel.work import invitation, invitation_context
+from ling.kernel.work import invitation, invitation_context, trial
 
 
 def private(response: Response):
@@ -128,6 +128,52 @@ async def bookmark(
             raise invalid(str(exc)) from exc
         return {"bookmark": change.bookmark}
     raise not_found("作品不可用或版本已变化")
+
+
+async def _trial(db, settings, user, sid, target, *, command=None, cancel=None):
+    now = utcnow()
+    async for edition, message, expires in invitation.readings(
+        db, settings, user, sid, now, target=target, write=bool(command or cancel),
+    ):
+        now = utcnow()
+        if expires <= now:
+            break
+        try:
+            if cancel:
+                return await trial.withdraw(db, user, edition, cancel)
+            if command:
+                return await trial.allow(db, settings, user, edition, message, expires, now, command)
+            return await trial.inspect(db, settings, user, edition, message, now)
+        except service.Conflict as exc:
+            raise LingError(ErrorCode.conflict, str(exc), status_code=409) from exc
+    raise not_found("本次取阅不可用或稿件已变化")
+
+
+_TRIAL = "/sessions/{sid}/saved-results/{wid}/{revision}/{ref}/trial"
+
+
+@router.get(_TRIAL)
+async def read_trial(
+    sid: str, wid: str, revision: int, ref: int, grant: str,
+    auth: CurrentAuth, db: DbSession, settings: SettingsDep,
+):
+    return await _trial(db, settings, auth.user, sid, (wid, revision, ref, grant))
+
+
+@router.post(_TRIAL, status_code=202)
+async def allow_trial(
+    sid: str, wid: str, revision: int, ref: int, grant: str,
+    command: trial.Approval, auth: OwnerWrite, db: DbSession, settings: SettingsDep,
+):
+    return await _trial(db, settings, auth.user, sid, (wid, revision, ref, grant), command=command)
+
+
+@router.delete(_TRIAL + "/{trial_id}")
+async def cancel_trial(
+    sid: str, wid: str, revision: int, ref: int, grant: str, trial_id: str,
+    auth: OwnerWriteAction, db: DbSession, settings: SettingsDep,
+):
+    return await _trial(db, settings, auth.user, sid, (wid, revision, ref, grant), cancel=trial_id)
 
 
 @router.post("/sessions/{sid}/saved-results/{wid}/{revision}/{ref}/withdraw")

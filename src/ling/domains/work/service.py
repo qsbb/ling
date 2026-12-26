@@ -19,6 +19,7 @@ from ling.infra.models import (
     utcnow,
 )
 from ling.infra.security import new_id
+from ling.infra.work_trial import WorkTrial
 
 from . import grants
 from .contracts import Command, Options, Request
@@ -711,6 +712,17 @@ async def erase(db, w):
 
 
 async def forget_subject(db, subject_id, *, window_id=None, turn_id=None):
+    # The original private manuscript belongs to the author. Remove just the
+    # trial tied to the reader's words, including its pending authorization.
+    trials = delete(WorkTrial).where(WorkTrial.subject_id == subject_id)
+    if window_id or turn_id:
+        messages = select(Message.id)
+        if window_id:
+            messages = messages.where(Message.window_id == window_id)
+        if turn_id:
+            messages = messages.where(Message.turn_id == turn_id)
+        trials = trials.where(WorkTrial.reply_id.in_(messages) | WorkTrial.invitation_id.in_(messages))
+    await db.execute(trials)
     q = select(WorkRow).where(WorkRow.subject_id == subject_id, WorkRow.state != "forgotten")
     if window_id:
         q = q.where(WorkRow.window_id == window_id)

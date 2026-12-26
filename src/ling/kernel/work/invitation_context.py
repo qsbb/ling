@@ -15,6 +15,7 @@ from ling.domains.proactive.sources import REASON_INTENT_DUE
 from ling.infra.models import (
     IntentRow,
     Message,
+    MessageAttachment,
     ProactiveDraftBinding,
     ProactiveOpportunity,
     Subject,
@@ -75,6 +76,34 @@ async def last_quote(
     if reply and (position := quote_position(reply.text, body)):
         return position, reply.id
     return None
+
+
+def reply_parts(text: str, body: str) -> dict[str, str]:
+    """Present the reader's own words separately, preserving any literal opening quotation."""
+    quote = _opening_quote(text, body)
+    return {"quote": quote, "comment": text[len(quote) + 3:]} if quote else {"comment": text}
+
+
+async def trial_replies(db, window, person, persona, parent, now, policy, *, chosen=None):
+    """Only direct, seen words in this exchange. A newer reply can interrupt a pending trial."""
+    scope, heard = _readable(window, person, persona, now, policy)
+    direct = (
+        Message.reply_to_message_id == parent.id, Message.sequence > parent.sequence,
+        Message.created_at >= parent.created_at,
+    )
+    # New mail need not be opened to know the conversation moved on.
+    latest = await db.scalar(select(Message.id).where(*scope, *direct).order_by(Message.sequence.desc()).limit(1))
+    candidates = heard.where(
+        *direct, Message.output_modality == "text",
+        ~select(MessageAttachment.id).where(MessageAttachment.message_id == Message.id).correlate(Message).exists(),
+    )
+    if chosen is not None:
+        candidates = candidates.where(Message.id == chosen)
+    rows = await db.scalars(candidates.order_by(Message.sequence.desc()).with_for_update(read=True)
+                           .execution_options(populate_existing=True))
+    return latest, [msg for msg in rows if msg.text.strip() and not (
+        msg.context_sources or msg.attachments_json or msg.attachment_display or msg.audio_asset_id
+    )]
 
 
 def _remark(message: Message) -> str:

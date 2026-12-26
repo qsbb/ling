@@ -3,6 +3,7 @@ import { ApiError, request } from '../api';
 import { formatDateTime } from '../format';
 import { privateSourcesChanged, watchManuscriptSelection, watchPrivateSources } from '../privateWorks';
 import type { UiMessage } from '../useChat';
+import { WorkTrial } from './WorkTrial';
 import './saved-results.css';
 
 type Entry = {
@@ -109,6 +110,7 @@ export function SavedResults({ session, direct, onReply, onJumpToMessage }: {
     item: Entry; body: string; quote?: Highlight; quoteMessageId?: string; bookmark?: Highlight;
   } | null>(null);
   const [confirm, ask] = useState(false);
+  const [trial, openTrial] = useState(false);
   const [busy, pending] = useState<'reading' | 'closing' | 'quoting' | 'saving' | 'locating' | null>(null);
   const [passage, select] = useState<{ text: string; position: Span }>();
   const [draftError, warn] = useState('');
@@ -129,7 +131,7 @@ export function SavedResults({ session, direct, onReply, onJumpToMessage }: {
   useLayoutEffect(() => {
     const pane = manuscript.current?.parentElement;
     if (!checking && pane) pane.scrollTop = scrollTop.current;
-  }, [checking]);
+  }, [checking, trial]);
 
   // The first visible frame must already accept a selection.
   useLayoutEffect(() => {
@@ -140,7 +142,7 @@ export function SavedResults({ session, direct, onReply, onJumpToMessage }: {
         ? {text, position:[start, end]} : undefined);
       warn('');
     });
-  }, [reading, busy, confirm, checking]);
+  }, [reading, busy, confirm, checking, trial]);
 
   function clearSelection() {
     // A live browser Range can shift to other text as the highlight moves.
@@ -159,6 +161,7 @@ export function SavedResults({ session, direct, onReply, onJumpToMessage }: {
 
   function invalidate() {
     ++version.current;
+    openTrial(false);
     checkList(false);
     jump(undefined);
     clearSelection();
@@ -171,6 +174,7 @@ export function SavedResults({ session, direct, onReply, onJumpToMessage }: {
 
   const load = async (entry?: Entry, revoke = false) => {
     const current = ++version.current;
+    openTrial(false);
     scrollTop.current = 0;
     jump(undefined);
     clearSelection();
@@ -277,6 +281,7 @@ export function SavedResults({ session, direct, onReply, onJumpToMessage }: {
 
   const close = () => {
     ++version.current;
+    openTrial(false);
     checkList(false);
     jump(undefined);
     ref.current?.close();
@@ -368,12 +373,18 @@ export function SavedResults({ session, direct, onReply, onJumpToMessage }: {
     <button type="button" className={direct ? 'button button--small saved-results__read' : 'ghost-button'}
       disabled={direct?.checking}
       onClick={() => { toggle(true); void load(direct); }}>{direct ? '读这一稿' : '取阅作品'}</button>
-    {open && <dialog className="saved-results" ref={ref} aria-label="本会话的定稿" onCancel={close}>
-      <header><h2>本会话的定稿</h2><button type="button" className="ghost-button" onClick={close}>关闭</button></header>
+    {open && <dialog className="saved-results" ref={ref} aria-label={trial ? '试改这一稿' : '本会话的定稿'} onCancel={close}>
+      <header><h2>{trial ? '试改这一稿' : '本会话的定稿'}</h2>
+        <button type="button" className="ghost-button" onClick={close}>关闭</button></header>
       {checking ? <p role="status">正在核对许可…</p>
         : busy === 'reading' || busy === 'closing' ? <p role="status">{busy === 'closing' ? '正在关闭取阅…' : '读取中…'}</p>
         : error ? <p role="alert">作品或权限已变化，请重新打开。</p>
-        : reading ? <>
+        : trial && reading?.item.invitation ? <WorkTrial
+          url={editionPath(root, reading.item, '/trial')}
+          cancelUrl={id => editionPath(root, reading.item, '/trial/' + encodeURIComponent(id))}
+          body={reading.body} edition={reading.item}
+          back={() => openTrial(false)} unavailable={invalidate}
+        /> : reading ? <>
           {reading.item.invitation && <small className="saved-results__meta">
             受邀阅读 · 截止 {formatDateTime(reading.item.expires_at)}
             {(reading.bookmark || reading.quote) && <span>
@@ -408,13 +419,15 @@ export function SavedResults({ session, direct, onReply, onJumpToMessage }: {
               <span><button type="button" className="ghost-button" disabled={!!busy}
                 onClick={() => void bookmark(null)}>移除书签</button></span>
             </> : <small>选中正文，可以存书签{canReply ? '或带上选段回复' : ''}。</small>}
+            {!passage && <button type="button" className="ghost-button" disabled={!!busy}
+              onClick={() => { clearSelection(); openTrial(true); }}>试改这一稿</button>}
           </div>}
           {draftError && <p role="alert">{draftError}</p>}
           <footer>
             {!direct && <button className="ghost-button" disabled={!!busy} onClick={() => void load()}>返回列表</button>}
             {confirm ? <>
               <span>{reading.item.invitation
-                ? '关闭后无法再从这里取阅。她在考虑其他邀请时也不会再回看这次邀请的回复。'
+                ? '关闭后无法再从这里取阅，本次试改和书签也会移除。她在考虑其他邀请时不会再回看这次邀请的回复。'
                 : '关闭后将无法再从这里取阅。'}</span>
               <button className="button button--small" onClick={() => void load(reading.item, true)}>确认关闭取阅</button>
               <button className="ghost-button" onClick={() => ask(false)}>取消</button>

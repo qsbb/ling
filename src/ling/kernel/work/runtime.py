@@ -41,7 +41,7 @@ from ling.kernel.materials import Commission, MaterialReader, WorkScope
 from ling.kernel.private_practice import emergency_stopped
 from ling.kernel.simulated_life import work_context
 from ling.kernel.solitude import config
-from ling.kernel.work import boundaries, calls, children, delivery, external, probes
+from ling.kernel.work import boundaries, calls, children, delivery, external, probes, trial_runtime
 
 logger = logging.getLogger(__name__)
 
@@ -249,7 +249,8 @@ async def claim(settings, now):
     async with session_scope() as db:
         await serialize(db, actor)
         rev, opt = await policy(db, actor)
-        if not opt.enabled or emergency_stopped(settings) or await calls.busy(db, actor, now):
+        if (not opt.enabled or emergency_stopped(settings) or await calls.busy(db, actor, now)
+                or await trial_runtime.busy(db, actor, now)):
             return
         q = select(WorkRow).where(WorkRow.actor_id == actor)
         await plan.wake_conditions(db, actor, now, on_completed=remember_completed_activity)
@@ -848,7 +849,8 @@ async def run(stop, settings, current_router):
 async def _parent(stop, settings, current_router):
     while not stop.is_set():
         try:
-            if await delivery.dispatch(settings) or await advance(settings, current_router()):
+            if (await delivery.dispatch(settings) or await advance(settings, current_router())
+                    or await trial_runtime.advance(settings, current_router())):
                 await asyncio.sleep(0)
                 continue
         except Exception as exc:

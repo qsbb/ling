@@ -45,7 +45,7 @@ export function WorkInvitation({ detail, preview, manuscript, change }: Props) {
       {name && <span>{name}</span>}
       {current.state === 'candidate' && later && <small>下次可考虑的时间 · {formatDateTime(current.not_before)}</small>}
       {current.expires_at && <small>邀请与取阅截止 · {formatDateTime(current.expires_at)}</small>}
-      {confirm && <p>撤回后停止邀请和取阅。她在考虑其他邀请时也不会再回看这次邀请的回复。已发消息会留在原私聊。</p>}
+      {confirm && <p>撤回后停止邀请和取阅，移除本次试改和书签。她在考虑其他邀请时不会再回看这次邀请的回复。已发消息会留在原私聊。</p>}
       <div className="work-actions">
         {current.state === 'available' && current.window_id &&
           <button type="button" className="button button--small"

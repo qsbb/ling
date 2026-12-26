@@ -12,7 +12,7 @@ from datetime import UTC, datetime
 from typing import Literal
 
 from pydantic import AwareDatetime, Field, StrictInt
-from sqlalchemy import or_, select, update
+from sqlalchemy import delete, or_, select, update
 
 from ling.domains.agenda.observation_sources import agenda_contact_paused
 from ling.domains.agenda.original_expression import (
@@ -35,6 +35,7 @@ from ling.infra.models import (
     WorkRow,
 )
 from ling.infra.security import SecretBox, new_id
+from ling.infra.work_trial import WorkTrial
 from ling.kernel import life_creation, solitude
 from ling.kernel.scheduled_contact import (
     invitation_windows,
@@ -251,6 +252,9 @@ async def withdraw(db, work, grant: str):
             return False
     work.source = {**work.source, "invitation": None}
     work.source.pop("bookmark", None)
+    if work.source.pop("trial_nonce", None):
+        # Older backup images predate the independent trial table.
+        await db.execute(delete(WorkTrial).where(WorkTrial.work_id == work.id))
     service.record(db, work, "invitation_withdrawn", dict(item))
     # An in-flight claim belongs to the dispatcher. It must settle its own quota
     # after checking the event pointer in the transaction that writes to Web.
