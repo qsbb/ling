@@ -1,0 +1,77 @@
+"""Keep output observations independent of input receipts and human judgement."""
+
+from __future__ import annotations
+
+import json
+
+from ling.contracts import computer_use as c
+from ling.domains.desktop import computer_use as cu
+
+
+def observe(db, box, run: cu.Run, grant: cu.Grant, obs: c.Observation, pairing: int) -> bool:
+    """True only if input may still be considered. Never retry into a populated slot."""
+    current = obs.artifact
+    if not current or not obs.output_ref:
+        raise ValueError("缺少成果证据")
+    output_key = cu.digest([pairing, "copy", obs.output_ref])
+    if run.evidence.get("output_key", output_key) != output_key:
+        run.decision = None
+        cu.transition(run, "paused", "target_changed")
+        return False
+    history = run.evidence.get("artifact", {})
+    previous = history.get("stamp")
+    stamp = (
+        box.computer_label(f"{run.id}:{output_key}:{current.version_ref}".encode())
+        if current.version_ref
+        else None
+    )
+    number = history.get("version", 0) + int(bool(stamp and previous != stamp))
+    output = current.output
+    if output == "missing" and history.get("occupied"):
+        output = "removed"
+    if output == "ready" and not history.get("baseline"):
+        output = "occupied"
+    facts = {
+        "original": current.original,
+        "output": output,
+        "version": number,
+        "stamp": stamp,
+        "baseline": bool(
+            history.get("baseline") or (output == "missing" and current.original == "same")
+        ),
+        "occupied": bool(history.get("occupied") or output not in {"missing", "unavailable"}),
+    }
+    run.evidence = {**run.evidence, "artifact": facts, "output_key": output_key}
+    if current.original != "same" or output not in {"missing", "ready"}:
+        run.decision = None
+        reason = (
+            "original_" + current.original if current.original != "same" else "output_" + output
+        )
+        cu.transition(run, "paused", reason)
+        return False
+    if output == "missing":
+        return True
+    binding = {"version": stamp, "goal_rev": run.evidence.get("goal_rev", 1)}
+    review = run.decision
+    if review and review["kind"] == "review" and review.get("approved"):
+        accepted = json.loads(box.decrypt(review["pending"]))
+        if accepted == binding:
+            run.evidence = {**run.evidence, "accepted_version": stamp, "proof": "accepted"}
+            outcome = (
+                "already_satisfied"
+                if run.seq == run.evidence.get("goal_start_seq", 0)
+                else "achieved"
+            )
+            cu.end(db, run, "reviewed", outcome)
+            return False
+    changed = bool(previous and previous != stamp)
+    cu.decision(
+        box,
+        run,
+        "review",
+        target=grant.policy["scope"]["label"],
+        detail=("文件已变化，请重新查看。" if changed else "")
+        + f"请在本机打开导出文件，确认第 {number} 个可读版本符合当前目标。",
+        pending=binding,
+    )
+    return False

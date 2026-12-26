@@ -29,16 +29,20 @@ class CopyMismatch(ValueError):
 async def _run(url: httpx.URL, token: str, review: list[str] | None = None) -> None:
 
     async with httpx.AsyncClient(
-        base_url=url, headers={"Authorization": f"Bearer {token}"},
-        follow_redirects=False, trust_env=False,
+        base_url=url,
+        headers={"Authorization": f"Bearer {token}"},
+        follow_redirects=False,
+        trust_env=False,
     ) as http:
         if review:
             from connectors.desktop.checkpoint import verify_copy
+
             if not await verify_copy(http, review[0], Path(review[1])):
                 raise CopyMismatch
             print("已在这台设备核对相同版本；没有改写文件。")
             return
         from connectors.desktop.windows import WindowsNotepad
+
         await DesktopCompanion(http, WindowsNotepad()).run()
 
 
@@ -58,10 +62,20 @@ def _computer(endpoint: str, token: str, args: argparse.Namespace) -> None:
     from connectors.desktop.computer import Journal, run
     from connectors.desktop.computer_surface import Unavailable
     from connectors.desktop.computer_windows import WindowsSurface
+
     try:
-        surface = WindowsSurface.select(args.computer, args.pixels, args.copy_target, args.application)
+        surface = WindowsSurface.select(
+            args.computer,
+            args.pixels,
+            args.copy_target,
+            args.application,
+            original=args.original,
+            verify_format=args.verify_format,
+        )
     except ImportError:
-        raise ManualSelectionError('需要安装电脑控制依赖，请运行 py -m pip install ".[computer-use]"') from None
+        raise ManualSelectionError(
+            '需要安装电脑控制依赖，请运行 py -m pip install ".[computer-use]"'
+        ) from None
     except (Unavailable, ValueError, EOFError, OSError):
         raise ManualSelectionError("未开始共享，请检查交互桌面、窗口选择和输出位置") from None
     root = Path(os.environ.get("LOCALAPPDATA") or Path.home()) / "Ling" / "computer"
@@ -71,13 +85,65 @@ def _computer(endpoint: str, token: str, args: argparse.Namespace) -> None:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Ling 的 Windows 桌面伴生端")
-    parser.add_argument("--url", required=True, help="Ling API 地址，如 https://ling.example")
-    parser.add_argument("--verify-copy", nargs=2, metavar=("ACTIVITY", "LOCAL_FILE"), help="只读核对另一台设备的作品断点")
-    parser.add_argument("--computer", choices=["field", "window", "desktop"], help="在本机选定编辑区、窗口或专用桌面")
-    parser.add_argument("--pixels", action="store_true", help="允许为所选窗口申请画面读取与坐标操作")
+    parser.add_argument("--url", help="Ling API 地址，如 https://ling.example")
+    parser.add_argument(
+        "--verify-copy",
+        nargs=2,
+        metavar=("ACTIVITY", "LOCAL_FILE"),
+        help="只读核对另一台设备的作品断点",
+    )
+    parser.add_argument(
+        "--computer",
+        choices=["field", "window", "desktop"],
+        help="在本机选定编辑区、窗口或专用桌面",
+    )
+    parser.add_argument(
+        "--pixels", action="store_true", help="允许为所选窗口申请画面读取与坐标操作"
+    )
     parser.add_argument("--copy-target", type=Path, help="用于核实副本的新文件绝对路径")
-    parser.add_argument("--application", action="append", type=Path, default=[], help="专用桌面中允许启动的应用绝对路径，可重复")
+    parser.add_argument("--original", type=Path, help="只读核对的本机原件路径")
+    parser.add_argument(
+        "--verify-format", choices=["png", "json", "text"], help="同时核对新文件格式和原件版本"
+    )
+    parser.add_argument(
+        "--prepare-copy", type=Path, help="仅从 --original 新建本机工作副本，不连接服务"
+    )
+    parser.add_argument(
+        "--application",
+        action="append",
+        type=Path,
+        default=[],
+        help="专用桌面中允许启动的应用绝对路径，可重复",
+    )
     args = parser.parse_args()
+    if args.prepare_copy:
+        if not args.original or any(
+            (
+                args.verify_copy,
+                args.computer,
+                args.application,
+                args.pixels,
+                args.verify_format,
+                args.copy_target,
+                args.url,
+            )
+        ):
+            parser.error("准备工作副本只需 --original 和 --prepare-copy")
+        from connectors.desktop.computer_files import Selection
+
+        try:
+            source = Selection(args.original)
+            source.create_copy(Selection(args.prepare_copy), source.snapshot())
+        except (ValueError, OSError):
+            parser.error("未能确认独立副本。请检查本机原件和输出位置，不要使用未核实的文件。")
+        print("已新建并核对独立工作副本。请在应用中只打开副本进行编辑。")
+        return 0
+    if not args.url:
+        parser.error("请提供 --url")
+    if (args.original or args.verify_format) and not (
+        args.original and args.verify_format and args.copy_target
+    ):
+        parser.error("成果核对需要同时指定 --original、--copy-target 和 --verify-format")
     if args.computer and args.verify_copy:
         parser.error("核对作品断点与共享电脑需分别启动")
     if (args.pixels or args.copy_target) and args.computer not in {"window", "desktop"}:
@@ -91,8 +157,12 @@ def main() -> int:
     except httpx.InvalidURL:
         parser.error("Ling 地址无效")
     if (
-        url.scheme not in {"http", "https"} or not url.host or url.userinfo
-        or url.path not in {"", "/"} or url.query or url.fragment
+        url.scheme not in {"http", "https"}
+        or not url.host
+        or url.userinfo
+        or url.path not in {"", "/"}
+        or url.query
+        or url.fragment
     ):
         parser.error("请输入 Ling 实例的 HTTP 或 HTTPS 根地址")
     try:

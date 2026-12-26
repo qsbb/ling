@@ -8,7 +8,7 @@ from datetime import datetime
 from sqlalchemy import or_, select
 
 from ling.contracts import computer_use as c
-from ling.domains.desktop import computer_changes
+from ling.domains.desktop import computer_artifacts, computer_changes
 from ling.domains.desktop import computer_use as cu
 from ling.domains.desktop.service import HEARTBEAT_TTL
 from ling.infra.models import DesktopTaskRow, utcnow
@@ -54,8 +54,20 @@ def validate_observation(watch: c.Watch, obs: c.Observation, grant: cu.Grant) ->
         == (watch.epoch, watch.run_id, watch.run_revision, watch.watch_id, watch.scope_ref)
     )
     require(not obs.frame or watch.pixels)
-    require(not obs.output_ref or watch.check == "copy")
-    require(not obs.issue or not (obs.targets or obs.frame or obs.check_result))
+    require(not obs.output_ref or watch.check in {"copy", "artifact"})
+    require(
+        not obs.issue
+        or not (obs.targets or obs.frame or obs.check_result or obs.artifact or obs.output_ref)
+    )
+    if watch.check == "artifact" and not obs.issue:
+        require(
+            watch.goal_rev
+            and grant.policy["scope"].get("artifact")
+            and obs.output_ref
+            and obs.artifact
+        )
+    else:
+        require(not obs.artifact)
     require(
         not obs.check_result
         or (watch.check == "value" and obs.check_result == "value_matches")
@@ -381,6 +393,10 @@ async def observe(db, device, run, grant, box, obs: c.Observation) -> bool:
     if obs.issue:
         cu.transition(run, "paused", obs.issue)
         return False
+    if run.check == "artifact" and not computer_artifacts.observe(
+        db, box, run, grant, obs, device.pairing_rev
+    ):
+        return False
     if (
         not obs.targets
         and not obs.frame
@@ -466,7 +482,8 @@ async def open_link(db, device, hello: c.Hello) -> c.Welcome:
         await disconnected(db, device)
     device.computer_epoch += 1
     device.computer_link = {
-        "scope": hello.scope.model_dump(mode="json"),
+        "scope": hello.scope.model_dump(mode="json", exclude_none=True),
+        "version": hello.version,
         "max_bytes": hello.max_image_bytes,
         "ready": False,
         "taken": False,
@@ -476,7 +493,7 @@ async def open_link(db, device, hello: c.Hello) -> c.Welcome:
     }
     return c.Welcome(
         type="welcome",
-        version="computer.v1",
+        version=hello.version,
         epoch=device.computer_epoch,
         pairing_rev=device.pairing_rev,
     )

@@ -56,7 +56,7 @@ class Wire:
         self.seq = 0
         self.epoch = 0
 
-    async def open(self, query=b""):
+    async def open(self, query=b"", *, protocols=()):
         self.sent, self.received = asyncio.Queue(), asyncio.Queue()
         path = DESK + "/companion/computer"
         self.task = asyncio.create_task(
@@ -65,6 +65,7 @@ class Wire:
                     "type": "websocket",
                     "asgi": {"version": "3.0"},
                     "scheme": "wss",
+                    "subprotocols": list(protocols),
                     "path": path,
                     "raw_path": path.encode(),
                     "query_string": query,

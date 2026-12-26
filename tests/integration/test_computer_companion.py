@@ -17,6 +17,7 @@ from types import SimpleNamespace
 
 import pytest
 from connectors.desktop.computer import Journal, session
+from connectors.desktop.computer_artifacts import ArtifactWitness
 from connectors.desktop.computer_surface import CopyWitness
 from connectors.desktop.computer_windows import Window, WindowsSurface
 from PIL import Image
@@ -56,8 +57,13 @@ async def linked(env, surface, tmp_path, router):
     env.app.state.router = router
     pair = await env.client.put(DESK + "/pair", json={"name": "本机演练"})
     wire = Wire(env, pair.json()["token"], surface.scope.model_dump())
-    assert (await wire.open())["type"] == "websocket.accept"
+    protocols = [c.V2_PROTOCOL] if surface.scope.artifact else []
+    opening = await wire.open(protocols=protocols)
+    assert opening["type"] == "websocket.accept"
     sock = Socket(wire)
+    sock.subprotocol = opening.get("subprotocol")
+    if protocols:
+        wire.http.headers["Accept"] = c.V2_MEDIA
     journal = Journal(tmp_path / "actions.sqlite3")
     with ThreadPoolExecutor(max_workers=1) as executor:
         companion = asyncio.create_task(session(sock, surface, journal, executor))
@@ -106,14 +112,15 @@ class Browser(WindowsSurface):
 
     origin = (-1170, 41)
 
-    def __init__(self, directory, flags):
+    def __init__(self, directory, flags, *, original=None):
         scope = c.Scope(
             scope_ref="ferry",
             kind="window",
             label="渡口路线图",
             actions=["invoke", "click"],
             pixels=True,
-            verify_copy=True,
+            verify_copy=original is None,
+            artifact="json" if original else None,
         )
         self.process = subprocess.Popen(
             ["node", str(FIXTURES / "browser.cjs"), flags, str(directory)],
@@ -134,7 +141,8 @@ class Browser(WindowsSurface):
             capture=self._image,
             pointer=self._pointer,
         )
-        witness = CopyWitness(directory / "ferry-copy.json")
+        output = (directory / "ferry-copy.json").resolve()
+        witness = ArtifactWitness(original, output, "json") if original else CopyWitness(output)
         super().__init__(native, {"local": self.win}, scope, None, witness, {})
 
     def close(self):
@@ -368,3 +376,38 @@ async def test_wake_while_releasing_slow_capture_keeps_the_next_task_queued(
             finish.set()
         assert (await done(wire, second))["outcome"] == "achieved"
         assert field.value == MATERIAL and field.calls == 1 and len(model.requests) == 1
+
+
+@pytest.mark.parametrize("flags", ["reverse", "canvas&reverse"])
+async def test_real_download_and_version_bound_acceptance(logged_in, tmp_path, monkeypatch, flags):
+    allow_test_vision(monkeypatch)
+    router = FerryModel()
+    original = (FIXTURES / "ferry.html").resolve()
+    surface = Browser(tmp_path, flags, original=original)
+    try:
+        async with linked(logged_in, surface, tmp_path, router) as (wire, socket):
+            assert socket.subprotocol == c.V2_PROTOCOL
+            status = await wire.status()
+            await wire.grant(mode="operate", vision_model=status["vision_model"]["key"])
+            run = await wire.start(
+                goal="只给东岸渡口加一个标记，导出并核对", check="artifact", value=None
+            )
+            pending = await done(wire, run)
+            assert pending["state"] == "waiting", (pending, surface.actions)
+            assert pending["artifact"] == dict(
+                format="json", original="same", output="ready", version=1, review="waiting"
+            )
+            assert len(surface.actions) == 3
+            verify(tmp_path)
+            response = await wire.command(pending, "approve", decision_id=pending["decision"]["id"])
+            assert response.status_code == 200
+            finished = await done(wire, run)
+            assert (
+                finished["outcome"] == "achieved" and finished["artifact"]["review"] == "accepted"
+            )
+            assert len(surface.actions) == 3
+            assert len(router.requests) == (5 if "canvas" in flags else 3)
+            assert all(str(original) not in str(m["messages"]) for m in router.requests)
+    finally:
+        await asyncio.to_thread(surface.close)
+    verify(tmp_path)

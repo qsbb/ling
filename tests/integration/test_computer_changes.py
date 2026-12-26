@@ -5,6 +5,7 @@ from uuid import uuid4
 
 import pytest
 
+from ling.contracts.computer_use import V2_MEDIA
 from ling.domains.desktop import computer_use as cu
 from ling.infra.db import session_scope
 from tests.integration.test_computer_use import EDIT, GOAL, ROOT, operation
@@ -134,6 +135,8 @@ async def test_question_is_not_a_permit_answers_are_scoped_and_removed_on_revisi
     run = await wire.start()
     await wire.send(wire.observation(await wire.watch()))
     await wire.recv("unwatch")
+    assert (await wire.detail(run))["decision"] is None
+    wire.http.headers["Accept"] = V2_MEDIA
     pending = await wire.detail(run)
     preview = pending["decision"]
     assert preview["kind"] == "question" and "图例" in preview["detail"]

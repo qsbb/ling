@@ -272,7 +272,7 @@ async def put_grant(
     grant.expires_at = req.expires_at
     grant.policy = {
         **req.model_dump(mode="json", exclude={"expected_revision", "expires_at"}),
-        "scope": scope.model_dump(mode="json"),
+        "scope": scope.model_dump(mode="json", exclude_none=True),
     }
     await db.flush()
     return grant
@@ -341,6 +341,14 @@ async def start(
         (req.check == "value") != (req.value is not None)
         or (req.check == "value" and mode != "field")
         or (req.check == "copy" and (mode != "operate" or not grant.policy["scope"]["verify_copy"]))
+        or (
+            req.check == "artifact"
+            and (
+                mode != "operate"
+                or not grant.policy["scope"].get("artifact")
+                or (device.computer_link or {}).get("version") != "computer.v2"
+            )
+        )
         or (req.source == "work" and req.check != "value")
     ):
         reject("wrong_check", "已选范围无法核对此结果")
@@ -369,7 +377,30 @@ async def start(
     return run
 
 
+def artifact_view(run: Run, grant: Grant) -> c.ArtifactView:
+    facts = run.evidence.get("artifact", {})
+    pending = run.decision or {}
+    state = "pending"
+    if run.evidence.get("accepted_version"):
+        state = "accepted"
+    elif pending.get("kind") == "review":
+        state = "rechecking" if pending.get("approved") else "waiting"
+    return c.ArtifactView.model_validate(
+        {
+            "format": grant.policy["scope"]["artifact"],
+            "original": facts.get("original", "pending"),
+            "output": facts.get("output", "pending"),
+            "version": facts.get("version", 0),
+            "review": state,
+        }
+    )
+
+
 def describe(run: Run) -> str:
+    if run.evidence.get("accepted_version"):
+        return "已复核验收时的文件版本与原件" + (
+            "，上一步输入的实际影响仍未知" if run.evidence.get("uncertain") else ""
+        )
     if run.outcome == "already_satisfied":
         return "核对时目标已经满足，未重复操作"
     if run.evidence.get("uncertain"):
@@ -416,6 +447,9 @@ def view(box: SecretBox, run: Run, grant: Grant | None, *, visible: bool = True)
             outcome=run.outcome,
             revision=run.revision,
             goal_rev=run.evidence.get("goal_rev", 1),
+            artifact=artifact_view(run, grant)
+            if available and grant and run.check == "artifact"
+            else None,
             previous_action=run.evidence.get("previous_action")
             if available and run.source == "manual"
             else None,
@@ -491,7 +525,7 @@ async def command(
             end(db, run, "rejected")
         elif item["kind"] == "question":
             reject("answer_required", "请回复这个问题，或修改任务目标")
-        elif item["kind"] == "review":
+        elif item["kind"] == "review" and run.check != "artifact":
             run.evidence = {**run.evidence, "proof": "accepted"}
             end(db, run, "reviewed", "achieved")
         elif item["kind"] == "uncertain":

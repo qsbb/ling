@@ -143,6 +143,9 @@ class Link:
                     request_ref=msg.request_ref,
                     watch_id=new_id("watch"),
                     scope_ref=grant.scope_ref,
+                    goal_rev=run.evidence.get("goal_rev", 1)
+                    if (device.computer_link or {}).get("version") == "computer.v2"
+                    else None,
                     run_id=run.id,
                     run_revision=run.revision,
                     grant_revision=grant.revision,

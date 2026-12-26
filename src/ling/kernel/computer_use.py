@@ -200,6 +200,11 @@ async def decide(
         "控件": [t.model_dump(exclude={"state_ref"}) for t in obs.targets],
         "动作": [FORMATS[k] for k in offered],
     }
+    if run.check == "artifact":
+        payload["导出核对"] = {
+            "格式": grant.policy["scope"]["artifact"],
+            "方式": "仅在工作副本中操作。导出到本机已选位置，原件须保持不变。无法确定目标位置时请询问。文件可读后由人验收内容。",
+        }
     if previous := run.evidence.get("previous_action"):
         payload["旧目标的最后一步，先核对现状，保留人的改动"] = previous
     if run.source == "manual" and material.get("answers"):

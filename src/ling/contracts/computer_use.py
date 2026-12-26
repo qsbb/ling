@@ -1,4 +1,4 @@
-"""computer.v1. IDs are opaque. Only the companion knows window handles and screen offsets."""
+"""Computer control. IDs are opaque. Only the companion knows window handles and screen offsets."""
 
 from __future__ import annotations
 
@@ -36,7 +36,10 @@ Goal = Annotated[
 Source = Literal["manual", "life", "work"]
 Mode = Literal["read", "field", "operate"]
 Effect = Literal["not_called", "observed", "unchanged", "verified", "partial", "unknown"]
-Check = Literal["explore", "value", "copy", "review"]
+Check = Literal["explore", "value", "copy", "review", "artifact"]
+OutputFormat = Literal["png", "json", "text"]
+V2_PROTOCOL = "ling.computer.v2"
+V2_MEDIA = "application/vnd.ling.computer.v2+json"
 InputKind = Literal[
     "invoke", "set_value", "click", "drag", "scroll", "key", "type_text", "switch", "launch"
 ]
@@ -46,6 +49,30 @@ class Strict(BaseModel):
     model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
 
 
+class ArtifactRead(Strict):
+    """Only the facts known on the selected device, never the name or a content hash."""
+
+    original: Literal["same", "changed", "unavailable"]
+    output: Literal["missing", "occupied", "unavailable", "incomplete", "limit", "removed", "ready"]
+    version_ref: Ref | None = None
+
+    @model_validator(mode="after")
+    def bound(self) -> Self:
+        if (self.output == "ready") != bool(self.version_ref):
+            raise ValueError("可读成果必须绑定具体版本")
+        return self
+
+
+class ArtifactView(Strict):
+    format: OutputFormat
+    original: Literal["pending", "same", "changed", "unavailable"]
+    output: Literal[
+        "pending", "missing", "occupied", "unavailable", "incomplete", "limit", "removed", "ready"
+    ]
+    version: Index
+    review: Literal["pending", "waiting", "rechecking", "accepted"]
+
+
 class Scope(Strict):
     scope_ref: Ref
     label: Label
@@ -53,10 +80,13 @@ class Scope(Strict):
     actions: list[InputKind]
     pixels: StrictBool = False
     verify_copy: StrictBool = False
+    artifact: OutputFormat | None = None
 
     @model_validator(mode="after")
     def supported(self) -> Self:
         actions = set(self.actions)
+        if self.artifact and (self.kind == "field" or self.verify_copy):
+            raise ValueError("成果核对需为窗口或桌面单独指定原件与输出")
         if self.kind == "field" and (actions - {"set_value"} or self.pixels or self.verify_copy):
             raise ValueError("固定编辑区只支持本地控件读写")
         if self.kind != "desktop" and actions.intersection({"launch", "switch"}):
@@ -219,6 +249,7 @@ class RunView(Strict):
     revision: int
     goal_rev: Count = 1
     previous_action: PriorAction | None = None
+    artifact: ArtifactView | None = None
     seq: int
     summary: str
     decision: DecisionView | None
@@ -337,11 +368,17 @@ class Target(Strict):
 
 class Hello(Strict):
     type: Literal["hello"]
-    version: Literal["computer.v1"]
+    version: Literal["computer.v1", "computer.v2"]
     scope: Scope
     arbitration: Literal["desktop.v1"]
     wake: StrictBool = False
     max_image_bytes: Annotated[Count, Field(le=MAX_BYTES)] = MAX_BYTES
+
+    @model_validator(mode="after")
+    def versioned(self) -> Self:
+        if self.version == "computer.v1" and self.scope.artifact:
+            raise ValueError("成果核对需要新版连接")
+        return self
 
 
 class Connected(Strict):
@@ -350,7 +387,7 @@ class Connected(Strict):
 
 class Welcome(Connected):
     type: Literal["welcome"]
-    version: Literal["computer.v1"]
+    version: Literal["computer.v1", "computer.v2"]
     pairing_rev: Index
 
 
@@ -376,6 +413,7 @@ class Watch(Bound):
     type: Literal["watch"]
     request_ref: Ref
     watch_id: Ref
+    goal_rev: Count | None = None
     grant_revision: Count
     scope_ref: Ref
     mode: Mode
@@ -420,6 +458,7 @@ class Observation(Bound):
     # Opaque local identities for an unresolved input, independent of a new sharing session.
     surface_ref: Ref | None = None
     output_ref: Ref | None = None
+    artifact: ArtifactRead | None = None
     targets: Annotated[list[Target], Field(max_length=256)]
     frame: Frame | None = None
     truncated: StrictBool = False

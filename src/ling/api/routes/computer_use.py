@@ -1,4 +1,4 @@
-"""Owner control plane and outbound paired computer.v1 link."""
+"""Owner control plane and outbound paired computer link."""
 
 from __future__ import annotations
 
@@ -8,6 +8,7 @@ import hmac
 from ipaddress import ip_address
 
 from fastapi import APIRouter, Request, Response, WebSocket, WebSocketDisconnect
+from fastapi.routing import APIRoute
 from sqlalchemy import select
 
 from ling.api.deps import DbSession, SettingsDep
@@ -25,7 +26,48 @@ from ling.infra.security import hash_token
 from ling.kernel import computer_link, computer_use, solitude
 from ling.ports.computer_use import ComputerRequest
 
-router = APIRouter(prefix="/desktop", tags=["desktop"])
+
+class ComputerRoute(APIRoute):
+    def get_route_handler(self):
+        handler = super().get_route_handler()
+
+        async def respond(request: Request) -> Response:
+            result = await handler(request)
+            if (
+                request.headers.get("accept", "").strip().lower() == c.V2_MEDIA
+                and result.status_code != 204
+            ):
+                result.headers["Content-Type"] = c.V2_MEDIA
+            return result
+
+        return respond
+
+
+router = APIRouter(prefix="/desktop", tags=["desktop"], route_class=ComputerRoute)
+
+
+def negotiate(request: Request, response: Response, *, required: bool = False) -> bool:
+    # Keep the same JSON write guard. Explicit Accept opts into the richer projection.
+    response.headers["Cache-Control"] = "no-store"
+    response.headers["Vary"] = "Accept"
+    v2 = request.headers.get("accept", "").strip().lower() == c.V2_MEDIA
+    if required and not v2:
+        cu.reject("needs_v2", "请使用支持版本核对的电脑任务页面")
+    return v2
+
+
+def project(view: c.RunView, v2: bool) -> c.RunView:
+    if not v2 and (
+        view.check == "artifact" or (view.decision and view.decision.kind == "question")
+    ):
+        return view.model_copy(
+            update={
+                "decision": None,
+                "artifact": None,
+                "summary": "请在新版电脑任务页核对，可在此暂停或停止。",
+            }
+        )
+    return view
 
 
 async def paired(db, settings):
@@ -53,7 +95,7 @@ async def status(
     settings: SettingsDep,
     focus: c.Ref | None = None,
 ) -> c.Status:
-    response.headers["Cache-Control"] = "no-store"
+    v2 = negotiate(request, response)
     device = await lock_device(db, settings.actor_id)
     now = utcnow()
     cfg = await solitude.config(db, settings)
@@ -80,8 +122,10 @@ async def status(
             visible = not await computer_use.problem(
                 db, settings, device, run, grant, cfg, allow_paused=True
             )
-        views.append(cu.view(request.app.state.secret_box, run, grant, visible=visible))
-    return c.Status(
+        views.append(
+            project(cu.view(request.app.state.secret_box, run, grant, visible=visible), v2)
+        )
+    result = c.Status(
         connected=online,
         ready=online and link.get("ready", False),
         taken=online and link.get("taken", False),
@@ -92,6 +136,14 @@ async def status(
         grants=[cu.grant_view(device, g, now, cfg) for g in owned.values()] if device else [],
         runs=views,
     )
+    if not v2:
+        if result.scope:
+            result.scope.artifact = None
+        for item in result.grants:
+            if item.scope.artifact:
+                item.scope.artifact = None
+                item.available, item.reason = False, "needs_v2"
+    return result
 
 
 @router.put("/computer/grants/{key}")
@@ -99,12 +151,18 @@ async def grant(
     key: c.Ref,
     body: c.GrantRequest,
     request: Request,
+    response: Response,
     db: DbSession,
     auth: OwnerWrite,
     settings: SettingsDep,
 ) -> c.GrantView:
     device = await paired(db, settings)
     cfg = await solitude.config(db, settings)
+    negotiate(
+        request,
+        response,
+        required=bool((device.computer_link or {}).get("scope", {}).get("artifact")),
+    )
     item = await cu.put_grant(db, device, auth.user.id, key, body, cfg)
     result = cu.grant_view(device, item, utcnow(), cfg)
     if body.expected_revision:
@@ -132,7 +190,7 @@ async def start(
     auth: OwnerWrite,
     settings: SettingsDep,
 ) -> c.RunView:
-    response.headers["Cache-Control"] = "no-store"
+    v2 = negotiate(request, response, required=body.check == "artifact")
     device = await paired(db, settings)
     cfg = await solitude.config(db, settings)
     box = request.app.state.secret_box
@@ -154,7 +212,7 @@ async def start(
         ),
         computer_use.gate(settings, binding),
     )
-    result = cu.view(box, run, await db.get(cu.Grant, run.grant_id))
+    result = project(cu.view(box, run, await db.get(cu.Grant, run.grant_id)), v2)
     await notify(request, db)
     return result
 
@@ -177,12 +235,12 @@ async def detail(
     auth: OwnerAuth,
     settings: SettingsDep,
 ) -> c.RunView:
-    response.headers["Cache-Control"] = "no-store"
+    v2 = negotiate(request, response)
     device, run, item = await owned_run(db, settings.actor_id, auth.user.id, key)
     visible = not run.decision or not await computer_use.problem(
         db, settings, device, run, item, await solitude.config(db, settings), allow_paused=True
     )
-    return cu.view(request.app.state.secret_box, run, item, visible=visible)
+    return project(cu.view(request.app.state.secret_box, run, item, visible=visible), v2)
 
 
 @router.post("/computer/runs/{key}/commands")
@@ -195,15 +253,17 @@ async def command(
     auth: OwnerWrite,
     settings: SettingsDep,
 ) -> c.RunView:
-    response.headers["Cache-Control"] = "no-store"
     device, run, item = await owned_run(db, settings.actor_id, auth.user.id, key)
+    v2 = negotiate(
+        request, response, required=run.check == "artifact" and body.kind not in {"pause", "stop"}
+    )
     problem = ""
     if body.kind in {"resume", "approve"}:
         problem = await computer_use.problem(
             db, settings, device, run, item, await solitude.config(db, settings)
         )
     await cu.command(db, device, run, body, problem=problem)
-    result = cu.view(request.app.state.secret_box, run, item, visible=not problem)
+    result = project(cu.view(request.app.state.secret_box, run, item, visible=not problem), v2)
     await notify(request, db)
     return result
 
@@ -217,8 +277,8 @@ async def change_goal(
     auth: OwnerWrite,
     settings: SettingsDep,
 ) -> c.RunView:
-    response.headers["Cache-Control"] = "no-store"
     device, run, grant = await owned_run(db, settings.actor_id, auth.user.id, key)
+    negotiate(request, response, required=run.check == "artifact")
     box = request.app.state.secret_box
     problem = await computer_use.problem(
         db, settings, device, run, grant, await solitude.config(db, settings)
@@ -365,9 +425,11 @@ async def computer_socket(ws: WebSocket) -> None:
             ex.require(
                 device and device.token_hash and hmac.compare_digest(device.token_hash, supplied)
             )
-        await ws.accept()
+        v2 = c.V2_PROTOCOL in ws.scope.get("subprotocols", ())
+        await ws.accept(subprotocol=c.V2_PROTOCOL if v2 else None)
         async with asyncio.timeout(HEARTBEAT_TTL.total_seconds()):
             hello = c.Hello.model_validate(await read_json(ws))
+            ex.require((hello.version == "computer.v2") == v2)
         async with session_scope() as db:
             device = await lock_device(db, settings.actor_id)
             ex.require(

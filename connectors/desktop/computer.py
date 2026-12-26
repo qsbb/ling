@@ -14,6 +14,7 @@ from typing import Any
 
 from websockets.asyncio.client import connect
 from websockets.exceptions import ConnectionClosed, InvalidStatus
+from websockets.typing import Subprotocol
 
 from connectors.desktop.computer_surface import (
     NotCalled,
@@ -100,6 +101,7 @@ class Computer:
         self.journal = journal
         self.epoch = welcome.epoch
         self.pair = welcome.pairing_rev
+        self.v2 = welcome.version == "computer.v2"
         self.requests: dict[str, float] = {}
         self.watch: c.Watch | None = None
         self.obs: c.Observation | None = None
@@ -154,6 +156,11 @@ class Computer:
             or (watch.check == "value" and (watch.mode != "field" or watch.value is None))
             or (watch.check != "value" and watch.value is not None)
             or (watch.check == "copy" and (not scope.verify_copy or watch.mode != "operate"))
+            or (watch.goal_rev is not None) != self.v2
+            or (
+                watch.check == "artifact"
+                and (not self.v2 or not scope.artifact or watch.mode != "operate")
+            )
         ):
             raise ValueError("scope mismatch")
         deadline = start + watch.remaining_ms / 1000
@@ -254,6 +261,7 @@ class Computer:
             elif (
                 not self.scene
                 or not self.watch
+                or not self.scene.accepts_input(self.watch)
                 or not self.scene.unchanged(self.surface.capture(self.watch), msg.action)
             ):
                 ready.problem = "stale"
@@ -303,7 +311,7 @@ class Computer:
                 fresh = self.surface.capture(watch)
                 if (
                     not allowed()
-                    or fresh.check_result
+                    or not fresh.accepts_input(watch)
                     or not scene.unchanged(fresh, prepared.action)
                 ):
                     raise NotCalled
@@ -341,16 +349,21 @@ async def session(ws, surface: Surface, journal: Journal, executor: ThreadPoolEx
     async def send(msg):
         await ws.send(msg.model_dump_json(exclude_none=True))
 
+    v2 = getattr(ws, "subprotocol", None) == c.V2_PROTOCOL
+    if not v2 and surface.scope.artifact:
+        raise ValueError("服务尚未提供成果核对，无法共享该范围")
     await send(
         c.Hello(
             type="hello",
-            version="computer.v1",
+            version="computer.v2" if v2 else "computer.v1",
             scope=surface.scope,
             arbitration="desktop.v1",
             wake=True,
         )
     )
     welcome = c.Welcome.model_validate(decode(await asyncio.wait_for(ws.recv(), 10)))
+    if (welcome.version == "computer.v2") != v2:
+        raise ValueError("电脑操作协议不匹配")
     computer = Computer(surface, journal, welcome)
     loop = asyncio.get_running_loop()
     reader = asyncio.create_task(ws.recv())
@@ -464,6 +477,7 @@ async def run(url: str, token: str, surface: Surface, journal: Journal) -> None:
                 async with Direct(
                     url,
                     additional_headers={"Authorization": "Bearer " + token},
+                    subprotocols=[Subprotocol(c.V2_PROTOCOL)],
                     proxy=None,
                     max_size=c.MAX_TEXT_FRAME,
                     compression=None,

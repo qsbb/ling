@@ -127,6 +127,17 @@ class Scene:
     check_result: str = ""
     surface_ref: str | None = None
     output_ref: str | None = None
+    artifact: c.ArtifactRead | None = None
+
+    def accepts_input(self, watch: c.Watch) -> bool:
+        if watch.check == "artifact":
+            return bool(
+                self.artifact
+                and self.artifact.original == "same"
+                and self.artifact.output == "missing"
+                and self.output_ref
+            )
+        return not self.check_result and self.artifact is None
 
     def target(self, key: str) -> c.Target:
         match = next((t for t in self.targets if t.target_ref == key), None)
@@ -166,7 +177,11 @@ class Scene:
 
     def unchanged(self, fresh: Scene, action: c.Action) -> bool:
         """Recheck the dependency of this input, not an unrelated status bar clock."""
-        if self.document != fresh.document:
+        if (
+            self.document != fresh.document
+            or self.output_ref != fresh.output_ref
+            or self.artifact != fresh.artifact
+        ):
             return False
         if isinstance(action, c.Click | c.Drag | c.Scroll):
             if (
@@ -218,7 +233,8 @@ class Scene:
                 obs_id=ref(),
                 scene_ref=fingerprint,
                 surface_ref=self.surface_ref,
-                output_ref=self.output_ref if watch.check == "copy" else None,
+                output_ref=self.output_ref if watch.check in {"copy", "artifact"} else None,
+                artifact=self.artifact,
                 targets=self.targets,
                 frame=frame,
                 truncated=self.truncated,

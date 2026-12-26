@@ -10,6 +10,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
+from connectors.desktop.computer_artifacts import ArtifactWitness
 from connectors.desktop.computer_surface import (
     CopyWitness,
     NotCalled,
@@ -151,7 +152,7 @@ class WindowsSurface:
         windows: dict[str, Window],
         scope: c.Scope,
         fixed: tuple[str, str] | None,
-        output: CopyWitness | None,
+        output: CopyWitness | ArtifactWitness | None,
         apps: dict[str, tuple[Path, str]],
     ):
         self.native = native
@@ -164,7 +165,16 @@ class WindowsSurface:
         self._thread = threading.local()
 
     @classmethod
-    def select(cls, kind: str, pixels: bool, output: Path | None, apps: list[Path]):
+    def select(
+        cls,
+        kind: str,
+        pixels: bool,
+        output: Path | None,
+        apps: list[Path],
+        *,
+        original: Path | None = None,
+        verify_format: c.OutputFormat | None = None,
+    ):
         if sys.platform != "win32":
             raise OSError("需要 Windows 交互桌面")
         from pywinauto import Desktop
@@ -226,7 +236,16 @@ class WindowsSurface:
             actions.append("switch")
         if approved:
             actions.append("launch")
-        witness = CopyWitness(output) if output else None
+        witness: CopyWitness | ArtifactWitness | None
+        if original and output and verify_format:
+            witness = ArtifactWitness(original, output, verify_format)
+            print(
+                "将读取本机已选原件与新输出，检查原件是否变化和导出格式。请只在独立工作副本中编辑。"
+            )
+        elif original or verify_format:
+            raise ValueError("请同时指定原件、输出文件和格式")
+        else:
+            witness = CopyWitness(output) if output else None
         print("取一个可显示在 Ling 中的名称。不要填写原始文件路径、账号或私密信息。")
         label = input("共享名称：").strip()
         scope = c.Scope.model_validate(
@@ -236,7 +255,8 @@ class WindowsSurface:
                 kind=kind,
                 pixels=pixels,
                 actions=actions,
-                verify_copy=witness is not None,
+                verify_copy=isinstance(witness, CopyWitness),
+                artifact=verify_format,
             )
         )
         if kind != "field":
@@ -306,9 +326,14 @@ class WindowsSurface:
             if self.fixed and doc != self.fixed[0]:
                 raise Unavailable("target_changed")
             scene = Scene(doc, [], {"window": win}, surface_ref=signature(win))
-            if watch.check == "copy" and self.output:
+            if watch.check == "copy" and isinstance(self.output, CopyWitness):
                 scene.output_ref = self.output.output_ref
                 scene.check_result = self.output.read(watch.run_id)
+            if watch.check == "artifact":
+                if not isinstance(self.output, ArtifactWitness):
+                    raise Unavailable("target_changed")
+                scene.output_ref = self.output.output_ref
+                scene.artifact = self.output.read(watch.run_id)
             if self.scope.kind == "desktop":
                 self._navigation(scene, win, watch)
             seen: set[str] = set()

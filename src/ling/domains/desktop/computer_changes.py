@@ -85,6 +85,7 @@ async def change(
             "field_stamp",
             "surface_key",
             "output_key",
+            "artifact",
             "uncertain",
             "action",
         )
