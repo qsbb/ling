@@ -3,6 +3,9 @@
  * 每块标注采集时刻 as_of，区分 empty 与 unavailable，候选不等于已发送。
  */
 import { lazy, Suspense, createContext, useContext, useCallback, useEffect, useRef, useState } from 'react';
+import { eventTime, isResting, restByItem, restSummary } from '../life/restModel';
+import { useTimelineClock } from '../life/useTimelineClock';
+import { RestLines } from './RestLines';
 import { panelNames } from '../dashboardPanels';
 import { commitmentKind, commitmentStatus } from '../life/commitments';
 import { DashboardRoom } from './DashboardRoom';
@@ -23,6 +26,7 @@ import type {
   IntentTeaserOut,
   OutlineRelation,
   TimelineState,
+  TodayOutlineItem,
   TodayOutlineOut,
 } from '../types';
 import { AlertIcon, RefreshIcon } from './Icons';
@@ -463,7 +467,8 @@ export function intentTeaserSourceLabel(value: unknown): string {
 }
 
 // 摘要未选中时段，不等同于全天没有日程。
-export function TodayOutlineBody({ data, hasAppointments = false, onCalendar }: {
+export function TodayOutlineBody({ data, owner = false, hasAppointments = false, onCalendar }: {
+  owner?: boolean;
   data: Record<string, unknown>;
   hasAppointments?: boolean;
   onCalendar?: () => void;
@@ -476,8 +481,14 @@ export function TodayOutlineBody({ data, hasAppointments = false, onCalendar }: 
   const planDay = String(outline.plan_day ?? '');
   // 展示日和计划日可能不同（契约 §11.2）。
   const zonesDiffer = Boolean(displayDate && planDay && displayDate !== planDay);
-  const fmt = (iso: string) => formatInZone(iso, timeZone);
-  const noCurrent = state === 'ready' && !items.some((item) => item.relation === 'now');
+  const now = useTimelineClock(undefined, null, ...items.flatMap(item => [item.start_at, item.end_at,
+    ...(item.rest_periods ?? []).flatMap(p => [p.started_at, p.ended_at, p.valid_until])]));
+  const rests = restByItem(items, now, owner);
+  const fmt = (iso: string) => displayDate ? eventTime(iso, timeZone, displayDate) : formatInZone(iso, timeZone);
+  const current = (item: TodayOutlineItem) =>
+    Date.parse(item.start_at) <= now.getTime() && Date.parse(item.end_at) > now.getTime();
+  const noCurrent = state === 'ready' && !items.some(item =>
+    current(item) || rests.get(item)?.some(p => isResting(p, now)));
   return (
     <>
       {/* 「今天是哪天」压在页头（`dash__subtitle`）里，卡片里不再重复一遍。 */}
@@ -498,27 +509,33 @@ export function TodayOutlineBody({ data, hasAppointments = false, onCalendar }: 
       ) : null}
       {items.length > 0 ? (
         <ul className="dash-list" data-testid="dash-outline-list">
-          {items.map((item, index) => (
-            <li
+          {items.map((item, index) => {
+            const {title, episode, times, others, unrecorded} =
+              restSummary(item, rests.get(item) ?? [], rests.has(item), now, timeZone, displayDate);
+            const relation = current(item) && item.relation === 'next' ? 'now' : item.relation;
+            const elapsed = Date.parse(item.end_at) <= now.getTime();
+            const label = times ? '实际记录'
+              : elapsed ? relation === 'anchor' ? '原约定' : '原计划' : relationLabel(relation);
+            return <li
               key={`${item.segment_id ?? item.title}-${index}`}
               className="dash-list__row dash-list__row--life"
-              data-relation={item.relation}
+              data-relation={relation}
             >
-              <span className={`dash-list__kind dash-relation dash-relation--${item.relation}`}>
-                {relationLabel(item.relation)}
-              </span>
-              <span className="dash-list__text">
+              <span className={`dash-list__kind dash-relation dash-relation--${relation}`}>{label}</span>
+              <div className="dash-list__text">
                 {item.relation === 'anchor' && onCalendar ? (
                   <button className="day-appointment" onClick={onCalendar} title="在小屋日历中查看">
-                    {item.title} <span aria-hidden="true">›</span>
+                    {title} <span aria-hidden="true">›</span>
                   </button>
-                ) : item.title}
-              </span>
+                ) : title}
+                {owner && unrecorded && <span className="dash-card__muted"> · 暂无休息记录</span>}
+                <RestLines periods={others} earlier={!!episode} now={now} zone={timeZone} day={displayDate} />
+              </div>
               <span className="dash-list__meta">
-                {fmt(item.start_at)}–{fmt(item.end_at)}
+                {times ? times.range : fmt(item.start_at) + '–' + fmt(item.end_at)}
               </span>
-            </li>
-          ))}
+            </li>;
+          })}
         </ul>
       ) : null}
     </>
@@ -677,7 +694,7 @@ export function DashboardBody({
               </div>
 
               <Card title="今天的安排" section={s.today_outline} loading={loadingSchedule} renderWhenEmpty onRetry={onRetry}>
-                {(d) => <TodayOutlineBody data={d} onCalendar={calendar} hasAppointments={Array.isArray(appointments) && appointments.length > 0} />}
+                {(d) => <TodayOutlineBody data={d} owner={owner} onCalendar={calendar} hasAppointments={Array.isArray(appointments) && appointments.length > 0} />}
               </Card>
 
               {hasAgenda(s.agenda) ? (

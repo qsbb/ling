@@ -14,9 +14,9 @@
  */
 import { createElement as h } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
-import { describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
-  DashboardBody,
+  DashboardBody, TodayOutlineBody,
   intentTeaserSourceLabel,
   intentTeaserStateLabel,
   outlineStateLabel,
@@ -26,6 +26,12 @@ import {
 import type { DashboardResponse, DashboardSection, IntentTeaserOut, TodayOutlineOut } from './types';
 
 /* ------------------------------------------------------------------ 夹具 */
+
+beforeEach(() => {
+  vi.useFakeTimers();
+  vi.setSystemTime(new Date('2026-11-08T00:30:00Z'));
+});
+afterEach(() => { vi.useRealTimers(); });
 
 const TODAY: TodayOutlineOut = {
   schema_version: 'v1',
@@ -334,4 +340,43 @@ describe('查看世界入口', () => {
     expect(outlineStateLabel('empty')).toBe('暂无日程');
     expect(outlineStateLabel('unavailable')).toBe('暂时无法读取日程');
   });
+});
+
+it('今日摘要按授权展示实际起止，过期后不再把休息计划说成正在进行', () => {
+  const item = {...TODAY.items[0]!, title:'预计休息', anchor_kind:'sleep', rest_periods:[
+    {kind:'sleep', started_at:'2026-11-07T15:43:00Z', ended_at:null, valid_until:'2026-11-08T00:40:00Z', interrupted:false},
+  ]};
+  const read = (owner:boolean) => renderToStaticMarkup(h(TodayOutlineBody,{owner,data:{...TODAY,items:[item]}}));
+  vi.setSystemTime(new Date('2026-11-08T00:01:00Z'));
+  expect(read(true)).toContain('正在睡觉');
+  expect(read(true)).toContain('前一天 23:43 起 · 计划至 08:40');
+  expect(read(true)).not.toMatch(/当前计划|08:00–09:00|预计/);
+  expect(read(false)).toContain('休息时段');
+  expect(read(false)).not.toMatch(/23:43|08:40|正在睡觉|预计/);
+  vi.setSystemTime(new Date('2026-11-08T00:40:00Z'));
+  expect(read(true)).toContain('结束时间未记录');
+  expect(read(true)).not.toMatch(/正在睡觉|08:40|预计/);
+});
+
+it('停留在日常时，已经过去的计划、刚开始的下一项与未到的约定分别展示', () => {
+  const read = () => renderToStaticMarkup(h(TodayOutlineBody,{data:{...TODAY}}));
+  vi.setSystemTime(new Date('2026-11-08T02:15:00Z'));
+  const during = read();
+  expect(during).toContain('原计划');
+  expect(during).toContain('当前计划');
+  expect(during).toContain('已约定');
+  expect(during).not.toMatch(/当前时段暂无安排|接下来/);
+  vi.setSystemTime(new Date('2026-11-08T05:00:00Z'));
+  expect(read()).toContain('原约定');
+  expect(read()).not.toMatch(/当前计划|已完成|已约定|预计/);
+});
+
+it('日常摘要只替换系统默认睡眠标题，保留自填标题和失效提示', () => {
+  const read = (title: string, source?: string) => renderToStaticMarkup(h(TodayOutlineBody, {data:{
+    ...TODAY, items:[{...TODAY.items[0]!, title, anchor_kind:'sleep', source}],
+  }}));
+  expect(read('预计睡眠','rule')).toContain('休息时段');
+  expect(read('预计睡眠','user')).toContain('预计睡眠');
+  expect(read('来源已失效的安排','rule')).toContain('来源已失效的安排');
+  expect(read('睡觉')).toContain('休息时段');
 });

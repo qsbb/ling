@@ -1,4 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { activeBodyRest } from '../life/restModel';
+import { useTimelineClock } from '../life/useTimelineClock';
 import { request } from '../api';
 import { explainError } from '../errors';
 
@@ -47,6 +49,16 @@ const types: Record<string, string> = { sleep: '入睡', rest: '小休', prepare
 const needs = [['food', '需要进食'], ['water', '需要饮水'], ['voice', '用嗓发声']] as const;
 const time = (iso: string) => new Date(iso).toLocaleString('zh-CN', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit', hour12: false });
 
+function episodeEnd(item: Episode, view: BodyView, now: Date) {
+  if (!item.until) return '';
+  if (Date.parse(item.until) > now.getTime()) return '计划至 ' + time(item.until);
+  // 这份快照仍是进行中时，不能把计划截止直接换成真实结束。
+  if (!item.interrupted && view.mode === item.kind && view.until && Date.parse(view.until) === Date.parse(item.until)) {
+    return '结束时间未记录';
+  }
+  return '至 ' + time(item.until);
+}
+
 export function useBody(enabled: boolean) {
   const [view, set] = useState<BodyView | null>(null);
   const [error, report] = useState('');
@@ -89,6 +101,8 @@ export function BodyPanel({ view, error, update }: ReturnType<typeof useBody>) {
   const [draft, edit] = useState<Profile | null>(null);
   const [busy, pending] = useState(false);
   const [withdraw, confirm] = useState('');
+  const now = useTimelineClock(undefined, null, view?.since, view?.until);
+  const resting = activeBodyRest(view, now);
   if (!view && !error) return null;
   const send = async (action: string, params: object = {}) => {
     pending(true);
@@ -101,7 +115,7 @@ export function BodyPanel({ view, error, update }: ReturnType<typeof useBody>) {
   return (
     <details className="life-full-schedule body-panel">
       <summary>模拟身体与感受
-        {view && <span>{view.mode === 'sleep' ? '睡眠中' : view.mode === 'rest' ? '小休中' : view.bedtime ? '计划就寝' : '查看近况'}</span>}
+        {view && <span>{resting ? resting.mode === 'sleep' ? '睡眠中' : '小休中' : view.bedtime ? '休息时段' : '查看近况'}</span>}
       </summary>
       {error && <p role="alert">{error} <button className="ghost-button" onClick={() => void update()}>重新读取</button></p>}
       {view && (
@@ -111,7 +125,7 @@ export function BodyPanel({ view, error, update }: ReturnType<typeof useBody>) {
             {view.satiety !== null && <span>饱腹 {view.satiety}</span>}
             {view.water !== null && <span>水分 {view.water}</span>}
             <button className="ghost-button" disabled={busy} onClick={() => edit(draft ? null : view.profile)}>{draft ? '取消编辑' : '身体设定'}</button>
-            {view.mode !== 'awake' && (
+            {resting && (
               <button className="button button--small" disabled={busy} onClick={() => void send('interrupt')}>
                 {view.mode === 'sleep' ? '唤醒' : '结束小休'}
               </button>
@@ -134,7 +148,7 @@ export function BodyPanel({ view, error, update }: ReturnType<typeof useBody>) {
               <summary><time dateTime={item.at}>{time(item.at)}</time> {item.movement} · {item.interrupted ? '已中断' : results[item.outcome]}
                 {item.portion > 0 && <span> · 本次 {item.portion}%</span>}
               </summary>
-              <p>{[types[item.kind], item.region, item.method, item.until && '至 ' + time(item.until)].filter(Boolean).join(' · ')}</p>
+              <p>{[types[item.kind], item.region, item.method, episodeEnd(item, view, now)].filter(Boolean).join(' · ')}</p>
               {!!item.remaining && <p>该份剩余 {item.remaining}%</p>}
               {item.sensation && <p>{item.sensation} {item.valid_until && <small>观察有效至 {time(item.valid_until)}</small>}</p>}
               {item.interpretation && <p>当时的理解 · {item.interpretation}</p>}

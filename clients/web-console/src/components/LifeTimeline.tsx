@@ -1,5 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { api } from '../api';
+import { eventTime, isResting, planTitle, restByItem, restSummary } from '../life/restModel';
+import { RestLines } from './RestLines';
 import { explainError, type ExplainedError } from '../errors';
 import {
   LAYER_LABEL,
@@ -14,9 +16,13 @@ import {
   TIMELINE_STATE_COPY,
   INTENT_SOURCE_LABEL,
   activityName,
+  activityProgress,
+  activitySegments,
+  recordsForDisplay,
   buildSegmentTree,
   dayActivities,
   isActivityRecord,
+  showSimulationOrigin,
   commitmentTag,
   createOutlineScheduler,
   currentScene,
@@ -74,6 +80,7 @@ import type {
   LifeTimelineFact,
   LifeTimelineOut,
   LifeTimelineSegment,
+  RestPeriod,
 } from '../types';
 import { AgendaControls, type SegmentAction } from './AgendaControls';
 import { useTimelineClock } from '../life/useTimelineClock';
@@ -152,18 +159,22 @@ interface RecordRowProps {
   timeline: DisplayWindow;
   loose?: boolean;
   testIdPrefix: string;
+  planEnd?: string;
 }
 
-export function RecordRow({ record, now, timeZone, timeline, loose = false, testIdPrefix }: RecordRowProps) {
+export function RecordRow({ record, now, timeZone, timeline, loose = false, testIdPrefix, planEnd }: RecordRowProps) {
   const fact = record.fact;
   if (!isActivityRecord(fact)) {
     return <li className="tl-check" data-testid={`tl-check-${fact.activity_id}`}>
-      {factStateLabel(fact, now)}
+      {factStateLabel(fact, now, planEnd)}
     </li>;
   }
   const live = isLiveNow(fact, now);
   const visible = visibleRange(fact, timeline);
-  const shown = formatRecordRange(visible, timeZone) || '时间未知';
+  const day = formatFullDayTimeInZone(timeline.display_window_start_at, timeZone).slice(0, 10);
+  const shown = fact.started_at && !fact.ended_at
+    ? eventTime(fact.started_at, timeZone, day) + ' 起'
+    : formatRecordRange(visible, timeZone) || '时间未知';
   const realRange =
     fact.started_at && fact.ended_at
       ? `${formatDayTimeInZone(fact.started_at, timeZone)}–${formatDayTimeInZone(fact.ended_at, timeZone)}`
@@ -183,24 +194,26 @@ export function RecordRow({ record, now, timeZone, timeline, loose = false, test
         {visible.crossesForward ? ' · 跨到次日' : ''}
         {visible.crossesBackward ? ' · 从前一天延续' : ''}
       </span>
-      <span className="tl-fact__kind">{factOriginLabel(fact.origin)}</span>
+      {(fact.origin !== 'simulated' || showSimulationOrigin(fact)) &&
+        <span className="tl-fact__kind">{factOriginLabel(fact.origin)}</span>}
       {realRange && (visible.crossesForward || visible.crossesBackward) ? (
         <span className="tl-fact__real">真实起止 {realRange}</span>
       ) : null}
       {live && fact.scene_valid_until ? (
-        <span className="tl-fact__scene">情景有效至 {formatInZone(fact.scene_valid_until, timeZone)}</span>
+        <span className="tl-fact__scene">情景有效至 {eventTime(fact.scene_valid_until, timeZone, day)}</span>
       ) : null}
     </li>
   );
 }
 
 function SegmentFacts({
-  records,
+  records, planEnd,
   now,
   timeZone,
   timeline,
 }: {
   records: readonly DayRecord[];
+  planEnd: string;
   now: Date;
   timeZone: string;
   timeline: DisplayWindow;
@@ -216,6 +229,7 @@ function SegmentFacts({
           timeZone={timeZone}
           timeline={timeline}
           testIdPrefix="tl-fact"
+          planEnd={planEnd}
         />
       ))}
     </ul>
@@ -230,6 +244,8 @@ interface TimelineLinks {
 
 interface SegmentRowProps extends TimelineLinks {
   node: SegmentNode;
+  owner: boolean;
+  rests: ReadonlyMap<LifeTimelineSegment, RestPeriod[]>;
   depth: number;
   bySegment: ReadonlyMap<string, DayRecord[]>;
   now: Date;
@@ -239,17 +255,33 @@ interface SegmentRowProps extends TimelineLinks {
   onToggle: (segmentId: string) => void;
 }
 
-function SegmentRow({ node, depth, bySegment, now, timeZone, timeline, collapsed, onToggle, inspected,
+function SegmentRow({ node, owner, rests, depth, bySegment, now, timeZone, timeline, collapsed, onToggle, inspected,
   segmentAction, onCalendar }: SegmentRowProps) {
   const segment = node.segment;
   const phase = segmentPhase(segment, now);
-  const ownFacts = bySegment.get(segment.segment_id) ?? [];
   const hasChildren = node.children.length > 0;
+  const isCollapsed = collapsed.has(segment.segment_id);
+  const shownSegments = isCollapsed ? activitySegments(node) : [segment];
+  const periods = shownSegments.flatMap(s => rests.get(s) ?? []);
+  const day = formatFullDayTimeInZone(timeline.display_window_start_at, timeZone).slice(0, 10);
+  const {night, title, episode, times, others, unrecorded} =
+    restSummary(segment, periods, rests.has(segment), now, timeZone, day);
+  const progress = hasChildren ? activityProgress(node, bySegment, now) : null;
+  const child = isCollapsed && progress?.step ? progress : null;
+  const ownFacts = recordsForDisplay(bySegment.get(segment.segment_id) ?? [])
+    .filter(r => isActivityRecord(r.fact) || (!periods.length && !progress?.step && !night));
   const nextStep = phase !== 'past' && !ownFacts.some(record =>
     ['skipped', 'elapsed', 'delegated', 'simulated'].includes(record.fact.schedule_outcome ?? ''),
-  ) && node.children.find(child => Date.parse(child.segment.display_start_at) > now.getTime())?.segment;
-  const isCollapsed = collapsed.has(segment.segment_id);
-  const tag = commitmentTag(segment);
+  ) && node.children.find(({segment:s}) => Date.parse(s.display_start_at) > now.getTime()
+    && (s.anchor_kind !== 'sleep' || Date.parse(s.start_at) > now.getTime()) && !rests.has(s)
+    && !bySegment.get(s.segment_id)?.some(r => r.fact.schedule_outcome !== 'pending'))?.segment;
+  const tag = night ? null : commitmentTag(segment);
+  const status = times ? times.range
+    : periods.length || ownFacts.length ? null
+    : child ? (showSimulationOrigin(child.fact) ? '步骤 · 模拟 · ' : '步骤 · ') + factStateLabel(child.fact, now, child.segment.end_at)
+    : night ? owner && unrecorded && '暂无休息记录'
+    : phase === 'now' && !progress ? '当前计划' : null;
+  const highlighted = episode ? isResting(episode, now) : !child && !night;
   const layer = LAYER_LABEL[segment.layer] ?? segment.layer;
   const target = useRef<HTMLLIElement>(null);
   useEffect(() => {
@@ -276,7 +308,7 @@ function SegmentRow({ node, depth, bySegment, now, timeZone, timeline, collapsed
       <div
         className={`tl-seg tl-seg--plan tl-seg--layer-${segment.layer} tl-seg--${phase}`}
         style={{ minHeight: `${segmentHeightPx(segment)}px` }}
-        title={`${segment.title}｜计划起止 ${formatDayTimeInZone(segment.start_at, timeZone)}–${formatDayTimeInZone(segment.end_at, timeZone)}（${timeZone}）｜计划日 ${segment.plan_day}`}
+        title={`${night ? '休息时段' : title}｜计划起止 ${formatDayTimeInZone(segment.start_at, timeZone)}–${formatDayTimeInZone(segment.end_at, timeZone)}（${timeZone}）｜计划日 ${segment.plan_day}`}
       >
         {segment.continues_from_previous_day ? (
           <span className="tl-seg__edge tl-seg__edge--from" data-testid="tl-continues-from">
@@ -289,7 +321,7 @@ function SegmentRow({ node, depth, bySegment, now, timeZone, timeline, collapsed
               type="button"
               className="tl-seg__toggle"
               aria-expanded={!isCollapsed}
-              aria-label={`${isCollapsed ? '展开' : '收起'}${segment.title}的步骤`}
+              aria-label={`${isCollapsed ? '展开' : '收起'}${title}的步骤`}
               data-testid={`tl-toggle-${segment.segment_id}`}
               onClick={() => onToggle(segment.segment_id)}
             >
@@ -297,27 +329,29 @@ function SegmentRow({ node, depth, bySegment, now, timeZone, timeline, collapsed
               <span>{isCollapsed ? '展开步骤' : '收起步骤'}</span>
             </button>
           ) : null}
-          <span className="tl-seg__title">{segment.title}</span>
-          {tag && tag !== segment.title ? <span className="tl-seg__tag">{tag}</span> : null}
-          {phase === 'now' ? <span className="tl-seg__now">当前计划</span> : null}
+          <span className="tl-seg__title">{title}</span>
+          {tag && tag !== title ? <span className="tl-seg__tag">{tag}</span> : null}
+          {status && <span className={highlighted ? 'tl-seg__now' : 'tl-seg__history'}>{status}</span>}
         </div>
-        {segment.detail && <p className="life-plan-detail">{segment.detail}</p>}
+        {!night && segment.detail && <p className="life-plan-detail">{segment.detail}</p>}
+        <RestLines periods={others} earlier={!!episode} now={now} zone={timeZone} day={day} />
         <div className="tl-seg__meta">
           {depth > 0 && <span>{layer}</span>}
           <span>{sourceLabel(segment.source)}</span>
           <span className="tl-seg__range">
+            {phase !== 'upcoming' || periods.length ? '原定 ' : ''}
             {segment.continues_next_day || segment.continues_from_previous_day
               ? `${formatDayTimeInZone(segment.start_at, timeZone)}–${formatDayTimeInZone(segment.end_at, timeZone)}`
               : `${formatInZone(segment.display_start_at, timeZone)}–${end}`}
           </span>
         </div>
         {nextStep && isCollapsed && <p className="life-plan-detail">
-          计划下一步 · {formatInZone(nextStep.display_start_at, timeZone)} {nextStep.title}
+          计划下一步 · {formatInZone(nextStep.display_start_at, timeZone)} {planTitle(nextStep, now)}
         </p>}
         {segment.managed_by === 'calendar' ? onCalendar &&
           <button type="button" className="link-button tl-manage" onClick={onCalendar}>在月历中查看</button>
           : segmentAction?.(segment)}
-        <SegmentFacts records={ownFacts} now={now} timeZone={timeZone} timeline={timeline} />
+        <SegmentFacts records={ownFacts} planEnd={segment.end_at} now={now} timeZone={timeZone} timeline={timeline} />
         {segment.continues_next_day ? (
           <span className="tl-seg__edge tl-seg__edge--next" data-testid="tl-continues-next">
             → 次日
@@ -330,7 +364,7 @@ function SegmentRow({ node, depth, bySegment, now, timeZone, timeline, collapsed
           {node.children.map((child) => (
             <SegmentRow
               key={child.segment.segment_id}
-              node={child}
+              node={child} owner={owner} rests={rests}
               depth={depth + 1}
               bySegment={bySegment}
               now={now}
@@ -350,6 +384,7 @@ function SegmentRow({ node, depth, bySegment, now, timeZone, timeline, collapsed
 }
 
 export interface TimelineTrackProps extends TimelineLinks {
+  owner?: boolean;
   segments: readonly LifeTimelineSegment[];
   bySegment: ReadonlyMap<string, DayRecord[]>;
   timeZone: string;
@@ -359,7 +394,7 @@ export interface TimelineTrackProps extends TimelineLinks {
 }
 
 export function TimelineTrack({
-  segments,
+  segments, owner = false,
   bySegment,
   timeZone,
   timeline,
@@ -367,6 +402,7 @@ export function TimelineTrack({
   defaultCollapsed, inspected, segmentAction, onCalendar,
 }: TimelineTrackProps) {
   const tree = useMemo(() => buildSegmentTree(segments), [segments]);
+  const rests = restByItem(tree.flatMap(activitySegments), now, owner);
   const [collapsed, setCollapsed] = useState<ReadonlySet<string>>(
     () => new Set(defaultCollapsed ?? tree.map(node => node.segment.segment_id)),
   );
@@ -392,7 +428,7 @@ export function TimelineTrack({
       {tree.map((node) => (
         <SegmentRow
           key={node.segment.segment_id}
-          node={node}
+          node={node} owner={owner} rests={rests}
           depth={0}
           bySegment={bySegment}
           now={now}
@@ -652,6 +688,7 @@ export function DreamCardView({ dream }: { dream: DreamCard | null | undefined }
 }
 
 export interface LifeTimelineProps extends TimelineLinks {
+  owner?: boolean;
   timeline: LifeTimelineOut;
   now?: Date;
   defaultCollapsed?: readonly string[];
@@ -950,7 +987,7 @@ export function LifeTimelinePanel({
       {timeline && (ownerControls && client === api ?
         <AgendaControls key={timeline.display_date + '/' + timeline.revision} day={timeline.display_date}
           timezone={timeline.display_timezone} dayOnly={ownerControls === 'day'} onChange={() => void load()}>
-          {segmentAction => <LifeTimeline timeline={timeline} onRetry={() => void load()}
+          {segmentAction => <LifeTimeline owner timeline={timeline} onRetry={() => void load()}
             inspected={inspected} segmentAction={segmentAction} onCalendar={onCalendar} />}
         </AgendaControls>
         : <LifeTimeline timeline={timeline} onRetry={() => void load()} inspected={inspected} />)}

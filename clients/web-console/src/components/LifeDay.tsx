@@ -1,7 +1,9 @@
+import { activeBodyRest, eventTime, isResting, planTitle, restByItem, restSummary } from '../life/restModel';
+import { RestLines } from './RestLines';
 import type { CalendarDay } from '../life/calendarModel';
 import {
-  activitySegments, dayActivities, factOriginLabel, factStateLabel, formatFullDayTimeInZone,
-  isActivityRecord, segmentEmptyText,
+  activityProgress, activitySegments, dayActivities, factOriginLabel, factStateLabel, formatFullDayTimeInZone,
+  isActivityRecord, segmentEmptyText, showSimulationOrigin,
 } from '../life/timelineModel';
 import { useTimelineClock } from '../life/useTimelineClock';
 import type { ActivityResponse, LifeTimelineOut, LifeTimelineSegment } from '../types';
@@ -103,8 +105,15 @@ export function LifeDay({
 }: LifeDayProps) {
   const focus = owner ? timeline?.day_focus?.trim() : '';
   const preparations = calendar?.preparations ?? [];
-  const at = useTimelineClock(now, timeline, rest?.until, ...preparations.map(item => item.start));
-  const actualRest = rest?.until && rest.mode !== 'awake' && Date.parse(rest.until) > at.valueOf() ? rest : null;
+  const at = useTimelineClock(now, timeline, rest?.since, rest?.until, ...preparations.map(item => item.start));
+  const zone = timeline?.display_timezone ?? browserTimeZone();
+  const day = timeline?.display_date ?? formatFullDayTimeInZone(at.toISOString(), zone).slice(0, 10);
+  const planned = dayActivities(timeline?.segments ?? []);
+  const periods = restByItem(planned.flatMap(activitySegments), at, owner);
+  const restsToday = Array.from(periods.values()).flat();
+  const active = restsToday.find(p => isResting(p, at));
+  const bodyRest = owner ? activeBodyRest(rest, at) : null;
+  const actualRest = bodyRest ?? (active ? {mode:active.kind, since:active.started_at, until:active.valid_until} : null);
   const merged = timeline ? mergeDayTimeline(timeline) : null;
   const scene = timeline ? currentScene(timeline.facts, at) : null;
   /*
@@ -117,14 +126,14 @@ export function LifeDay({
   const headlineStart = scene ? scene.started_at : fallbackScene ? fallbackScene.started_at : null;
   const headlineUntil = scene ? scene.scene_valid_until : null;
   const origin = scene?.origin ?? fallbackScene?.origin;
-  const planned = dayActivities(timeline?.segments ?? []);
   const linked = scene?.schedule_segment_id && planned.find(node =>
     activitySegments(node).some(s => s.segment_id === scene.schedule_segment_id));
-  const next = timeline ? nextPlannedSegment(timeline.segments, at) : null;
+  const next = timeline ? nextPlannedSegment(timeline.segments, at, merged?.bySegment, periods) : null;
   const prepare = preparations.find(item => Date.parse(item.start) > at.getTime() &&
     (!next || Date.parse(item.prepare) < Date.parse(next.display_start_at)));
   // 只数不列：内容由完整安排里那一处承担（见下面的渲染注释）。
-  const recentCount = merged ? merged.records.filter((record) => !isLiveNow(record.fact, at)).length : 0;
+  const recentCount = (merged?.records.filter(record => !isLiveNow(record.fact, at)).length ?? 0)
+    + restsToday.filter(p => !isResting(p, at)).length;
   const intents = timeline?.intents ?? [];
 
   return (
@@ -141,8 +150,8 @@ export function LifeDay({
               <h2 data-testid="life-now-headline">{actualRest.mode === 'sleep' ? '正在睡觉' : '正在小休'}</h2>
               <div className="life-hero__meta" data-testid="life-now-basis">
                 <span>模拟生活</span>
-                {actualRest.since && <span>{formatInZone(actualRest.since, timeline?.display_timezone ?? browserTimeZone())} 起</span>}
-                {actualRest.until && <span>预计到 {formatInZone(actualRest.until, timeline?.display_timezone ?? browserTimeZone())}</span>}
+                {actualRest.since && <span>{eventTime(actualRest.since, zone, day)} 起</span>}
+                {actualRest.until && <span>计划至 {eventTime(actualRest.until, zone, day)}</span>}
               </div>
             </>
           ) : headlineKind ? (
@@ -154,15 +163,15 @@ export function LifeDay({
                 {origin ? <span>{factOriginLabel(origin)}</span> : null}
                 {headlineStart ? (
                   <span>
-                    {formatInZone(headlineStart, timeline?.display_timezone ?? browserTimeZone())} 起
+                    {eventTime(headlineStart, zone, day)} 起
                   </span>
                 ) : null}
                 {headlineUntil ? (
-                  <span>情景有效至 {formatInZone(headlineUntil, timeline!.display_timezone)}</span>
+                  <span>情景有效至 {eventTime(headlineUntil, zone, day)}</span>
                 ) : null}
               </div>
               {linked && onInspect && <button type="button" className="life-plan-link"
-                onClick={() => onInspect(linked.segment.segment_id)}>查看关联安排 · {linked.segment.title}</button>}
+                onClick={() => onInspect(linked.segment.segment_id)}>查看关联安排 · {planTitle(linked.segment, at)}</button>}
               {fallbackScene?.note ? (
                 <p className="life-hero__note" data-testid="life-now-note">{fallbackScene.note}</p>
               ) : null}
@@ -191,7 +200,7 @@ export function LifeDay({
       ) : timeline && next ? (
         <section className="life-next" data-testid="life-next">
           <span className="life-next__label">接下来</span>
-          <strong className="life-next__title">{next.anchor_kind === 'sleep' ? '预计休息' : next.title}</strong>
+          <strong className="life-next__title">{planTitle(next, at)}</strong>
           <time className="life-next__time">
             {formatInZone(next.display_start_at, timeline.display_timezone)} 起
           </time>
@@ -217,43 +226,53 @@ export function LifeDay({
             <ol className="life-day-list" data-testid="life-plan-list">
               {planned.map((node) => {
                 const {segment} = node;
-                const records = activitySegments(node).flatMap(s => merged?.bySegment.get(s.segment_id) ?? []);
-                // 摘要先给正在进行的行动和已有结果，未到的步骤留在展开项里。
-                const latest = records.find(r => isLiveNow(r.fact, at)) ?? records.sort(({fact:a}, {fact:b}) =>
-                  Number(isActivityRecord(b)) - Number(isActivityRecord(a))
-                  || Number(a.schedule_outcome === 'pending') - Number(b.schedule_outcome === 'pending')
-                  || (Date.parse(b.started_at ?? '') || 0) - (Date.parse(a.started_at ?? '') || 0))[0];
-                const phase = dayPhase(segment, at);
-                const night = segment.anchor_kind === 'sleep';
-                const zone = timeline.display_timezone;
+                const rests = activitySegments(node).flatMap(s => periods.get(s) ?? []);
+                const {night, episode, times, title, others, unrecorded} =
+                  restSummary(segment, rests, periods.has(segment), at, zone, day);
+                const latest = merged && activityProgress(node, merged.bySegment, at);
+                const progress = latest && !night && (!rests.length || isActivityRecord(latest.fact)) ? latest : null;
+                // 步骤只说明该步骤的进展，不能拿它的起止替代整件事。
+                const record = progress && !progress.step && isActivityRecord(progress.fact) ? progress.fact : null;
+                const started = record?.started_at && Date.parse(record.started_at) <= at.getTime()
+                  ? eventTime(record.started_at, zone, day) : '';
+                const ended = started && record?.ended_at && Date.parse(record.ended_at) <= at.getTime()
+                  ? eventTime(record.ended_at, zone, day) : '';
+                const phase = episode ? isResting(episode, at) ? 'now' : 'past'
+                  : record && started ? isLiveNow(record, at) ? 'now' : 'past' : dayPhase(segment, at);
+                const status = night ? owner && unrecorded && '暂无休息记录'
+                  : !progress && !rests.length && (phase === 'now' ? '当前计划' : phase === 'past' ? '原计划' : '');
                 return (
                   <li key={segment.segment_id} data-phase={phase} data-testid={`life-plan-${segment.segment_id}`}
                     data-latest={segment.plan_day === timeline.action?.plan_day && segment.source === 'model'
                       && segment.revision === timeline.revision}>
-                    <time>{segment.continues_from_previous_day
+                    <time>{times ? times.start : started || (segment.continues_from_previous_day
                       ? <>前一天<br />{formatInZone(segment.start_at, zone)}</>
-                      : formatInZone(segment.display_start_at, zone)}</time>
+                      : formatInZone(segment.display_start_at, zone))}</time>
                     <span className="life-day-list__line"><i /></span>
                     <div>
                       <div className="life-plan-copy">
                         {onInspect ? <button type="button" className="life-plan-link"
                           onClick={() => onInspect(segment.segment_id)}>
-                          <strong>{night ? '预计休息' : segment.title}</strong>
+                          <strong>{title}</strong>
                           <span aria-hidden="true">›</span>
-                        </button> : <strong>{night ? '预计休息' : segment.title}</strong>}
-                        {latest && <span className="life-plan-status">
-                          {latest.segmentId !== segment.segment_id && '步骤 · '}
-                          {latest.fact.origin === 'simulated' && (!latest.fact.schedule_outcome || latest.fact.schedule_outcome === 'simulating') && '模拟 · '}
-                          {factStateLabel(latest.fact, at)}
+                        </button> : <strong>{title}</strong>}
+                        {progress && <span className="life-plan-status">
+                          {progress.step && '步骤 · '}
+                          {showSimulationOrigin(progress.fact) && '模拟 · '}
+                          {factStateLabel(progress.fact, at, progress.segment.end_at)}
                         </span>}
-                        {!latest && phase === 'now' && <span className="life-plan-status">当前计划</span>}
-                        {segment.detail && <p className="life-plan-detail">{segment.detail}</p>}
+                        {status && <span className="life-plan-status">{status}</span>}
+                        {times && <span className="life-plan-status">{times.finish}</span>}
+                        {!night && segment.detail && <p className="life-plan-detail">{segment.detail}</p>}
+                        <RestLines periods={others} earlier={!!episode} now={at} zone={zone} day={day} />
                       </div>
-                      <span>{segment.continues_next_day
-                        ? `至次日 ${formatInZone(segment.end_at, zone)}`
-                        : segment.display_end_at === timeline.display_window_end_at
-                          ? '至 24:00'
-                          : `至 ${formatInZone(segment.display_end_at, zone)}`}</span>
+                      {ended ? <span>至 {ended}</span> : !started && !times && (
+                        <span>{progress && '原定'}{segment.continues_next_day
+                          ? `至次日 ${formatInZone(segment.end_at, zone)}`
+                          : segment.display_end_at === timeline.display_window_end_at
+                            ? '至 24:00'
+                            : `至 ${formatInZone(segment.display_end_at, zone)}`}</span>
+                      )}
                     </div>
                   </li>
                 );

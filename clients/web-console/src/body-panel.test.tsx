@@ -13,16 +13,16 @@ const view: BodyView = {
 };
 it('distinguishes the planned interval, actual sleep and expiry', () => {
   const now = new Date('2026-01-09T23:00:00Z');
-  const { rerender } = render(<LifeDay timeline={null} rest={{ ...view, mode: 'awake' }} now={now} />);
+  const { rerender } = render(<LifeDay owner timeline={null} rest={{ ...view, mode: 'awake' }} now={now} />);
   expect(screen.queryByText('正在睡觉')).toBeNull();
-  rerender(<LifeDay timeline={null} rest={view} now={now} />);
+  rerender(<LifeDay owner timeline={null} rest={view} now={now} />);
   expect(screen.getByText('正在睡觉')).toBeTruthy();
-  rerender(<LifeDay timeline={null} rest={view} now={new Date(view.until!)} />);
+  rerender(<LifeDay owner timeline={null} rest={view} now={new Date(view.until!)} />);
   expect(screen.queryByText('正在睡觉')).toBeNull();
 });
 it('keeps observations distinct from interpretations and submits guarded actions', async () => {
   const update = vi.fn().mockResolvedValue(true);
-  render(<BodyPanel error="" update={update} view={view} />);
+  render(<BodyPanel error="" update={update} view={{...view, since: new Date().toISOString(), until: new Date(Date.now() + 60000).toISOString()}} />);
   fireEvent.click(screen.getByText('模拟身体与感受'));
   expect(screen.queryByText(/饱腹/)).toBeNull();
   fireEvent.click(screen.getByText(/钩针编织/));
@@ -32,4 +32,15 @@ it('keeps observations distinct from interpretations and submits guarded actions
   expect(update).toHaveBeenCalledWith({ action: 'clear_interpretation', event: 'e1', generation: 3 });
   fireEvent.click(screen.getByText('唤醒'));
   expect(update).toHaveBeenLastCalledWith({ action: 'interrupt', generation: 3 });
+});
+
+it('hides the wake action and live state on an expired snapshot', () => {
+  const until = new Date(Date.now() - 1000).toISOString();
+  const events = [{...view.events[0]!, at:view.since!, kind:'sleep', movement:'闭眼', until}];
+  render(<BodyPanel error="" update={vi.fn()} view={{...view, events, until}} />);
+  fireEvent.click(screen.getByText('模拟身体与感受'));
+  expect(screen.queryByText('睡眠中')).toBeNull();
+  expect(screen.queryByText('唤醒')).toBeNull();
+  expect(screen.getByText('休息时段')).toBeTruthy();
+  expect(screen.getByText(/结束时间未记录/)).toBeTruthy();
 });

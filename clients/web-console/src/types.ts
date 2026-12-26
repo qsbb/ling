@@ -2044,6 +2044,15 @@ export type OutlineRelation = 'now' | 'next' | 'anchor';
 /** 时间轴上的一个计划段（`layer` 的闭集；未知值原样显示，不猜）。 */
 export type TimelineLayer = 'block' | 'hour' | 'minute';
 
+/** 经授权的实际休息。有效期限只用于判断当前状态，不是实际结束时刻。 */
+export interface RestPeriod {
+  kind: 'sleep' | 'rest';
+  started_at: string;
+  ended_at: string | null;
+  valid_until: string | null;
+  interrupted: boolean;
+}
+
 /**
  * `GET /v1/life/timeline` 的 `segments[]`：**计划层**。
  *
@@ -2052,6 +2061,7 @@ export type TimelineLayer = 'block' | 'hour' | 'minute';
  * 裁剪后的值当成段的真实起止，也不要用 `start_at` 反推归属日（用 `plan_day`）。
  */
 export interface LifeTimelineSegment {
+  rest_periods?: RestPeriod[];
   managed_by?: 'calendar' | 'contact' | null;
   detail?: string | null;
   schema_version: string;
@@ -2229,6 +2239,9 @@ export interface OutlineJobOut {
 
 /** `GET /v1/dashboard` 的 `sections.today_outline.data` 里的一条。 */
 export interface TodayOutlineItem {
+  source?: string | null;
+  anchor_kind?: string;
+  rest_periods?: RestPeriod[];
   schema_version: string;
   segment_id: string | null;
   relation: OutlineRelation;

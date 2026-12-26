@@ -301,6 +301,26 @@ export function mergeDayTimeline(
   return { records, checks, bySegment, loose };
 }
 
+/** 已有实际进展时，不再同时显示同一段早先的等待或时钟结果。 */
+export function recordsForDisplay(records: readonly DayRecord[]) {
+  const activities = records.filter(record => isActivityRecord(record.fact));
+  if (activities.length) return activities;
+  const outcome = records.find(r => r.fact.schedule_outcome !== 'pending') ?? records[0];
+  return outcome ? [outcome] : [];
+}
+
+/** 按明确的段与步骤归属挑一条进展，优先有效情景和最新活动。 */
+export function activityProgress(node: SegmentNode, bySegment: ReadonlyMap<string, DayRecord[]>, now: Date) {
+  const segments = activitySegments(node);
+  const records = segments.flatMap(s => bySegment.get(s.segment_id) ?? []);
+  const current = recordsForDisplay(records).sort(({fact:a}, {fact:b}) =>
+    Number(isLiveNow(b, now)) - Number(isLiveNow(a, now))
+    || (Date.parse(b.ended_at ?? b.started_at ?? '') || 0) - (Date.parse(a.ended_at ?? a.started_at ?? '') || 0))[0];
+  if (!current) return null;
+  const segment = segments.find(s => s.segment_id === current.segmentId)!;
+  return {fact: current.fact, segment, step: segment !== node.segment};
+}
+
 export function currentScene(
   facts: readonly LifeTimelineFact[],
   now: Date,
@@ -311,9 +331,14 @@ export function currentScene(
 export function nextPlannedSegment(
   segments: readonly LifeTimelineSegment[],
   now: Date,
+  bySegment?: ReadonlyMap<string, DayRecord[]>,
+  recordedRest?: ReadonlyMap<LifeTimelineSegment, unknown>,
 ): LifeTimelineSegment | null {
   return dayActivities(segments).find(({segment}) =>
-    Date.parse(segment.display_start_at) > now.getTime(),
+    Date.parse(segment.display_start_at) > now.getTime() &&
+    (segment.anchor_kind !== 'sleep' || Date.parse(segment.start_at) > now.getTime()) &&
+    !recordedRest?.has(segment) &&
+    !bySegment?.get(segment.segment_id)?.some(r => r.fact.schedule_outcome !== 'pending'),
   )?.segment ?? null;
 }
 
@@ -327,6 +352,8 @@ export function formatRecordRange(visible: VisibleRange, timeZone: string): stri
 export function isLiveNow(fact: LifeTimelineFact, now: Date): boolean {
   if (fact.state !== 'running' || !isActivityRecord(fact) || fact.schedule_outcome === 'simulated') return false;
   const until = toDate(fact.scene_valid_until);
+  if (fact.started_at && Date.parse(fact.started_at) > now.getTime()) return false;
+  if (fact.ended_at && Date.parse(fact.ended_at) <= now.getTime()) return false;
   return Boolean(until && until.getTime() > now.getTime());
 }
 
@@ -345,9 +372,10 @@ export function evidenceLabel(evidenceKind: string): string {
   }
 }
 
-export function factStateLabel(fact: LifeTimelineFact, now: Date): string {
+export function factStateLabel(fact: LifeTimelineFact, now: Date, planEnd?: string): string {
   switch (fact.schedule_outcome) {
-    case 'pending': return '等待选择';
+    case 'pending': return Date.parse(planEnd ?? fact.ended_at ?? '') <= now.getTime()
+      ? '时段已过，执行未确认' : '等待选择';
     case 'skipped': return '本次已略过';
     case 'elapsed': return '时段已过，执行未确认';
     case 'delegated': return '另选了行动，结果另记';
@@ -361,13 +389,19 @@ export function factStateLabel(fact: LifeTimelineFact, now: Date): string {
   return evidenceLabel(fact.evidence_kind);
 }
 
+/** 已明确写出模拟结果时，无需在同一行重复来源。 */
+export function showSimulationOrigin(fact: LifeTimelineFact) {
+  return fact.origin === 'simulated' && isActivityRecord(fact) && fact.schedule_outcome !== 'simulated'
+    && !(fact.evidence_kind === 'simulated_outcome' && fact.state === 'completed');
+}
+
 export function commitmentTag(segment: LifeTimelineSegment): string | null {
   if (segment.managed_by === 'calendar') return '固定日程';
   if (segment.managed_by === 'contact') return '联系机会';
   if (segment.anchor_kind === 'commitment') {
     return segment.commitment_level === 'confirmed' ? '已约好' : '固定时段（未确认）';
   }
-  if (segment.anchor_kind === 'sleep') return '预计休息';
+  if (segment.anchor_kind === 'sleep') return null;
   if (segment.commitment_level === 'confirmed') return '你确认过的计划';
   return null;
 }

@@ -2,6 +2,7 @@ import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { api } from '../api';
 import type { DormApp } from '../dorm/Dorm';
 import { formatDayTimeInZone } from '../life/timelineModel';
+import { isRoutineSleep } from '../life/restModel';
 import { navigate } from '../route';
 import { ORIGIN_LABELS } from '../shared/labels';
 import type { CreativeDraftRecord, DashboardPayload, TodayOutlineOut } from '../types';
@@ -107,7 +108,7 @@ export function DraftSpotlight({ data, select }: {
           <p>{meta}</p>
           <div className="day-actions">
             <button className="button" onClick={() => go(photo ? 'cam' : 'art')}>{photo ? '查看相机' : '查看画架'}</button>
-            {slot && <button className="button" onClick={() => go('calendar')}>关联日程 · {slot.title}</button>}
+            {slot && <button className="button" onClick={() => go('calendar')}>关联日程 · {isRoutineSleep(slot) ? '休息时段' : slot.title}</button>}
             <button className="button" onClick={() => navigate('/world?tab=diary&draft=' + encodeURIComponent(draft.draft_id))}>打开草稿</button>
           </div>
         </StoryDialog>

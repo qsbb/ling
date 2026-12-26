@@ -6,8 +6,9 @@ export function useTimelineClock(now: Date | undefined, timeline: LifeTimelineOu
   const [tick, setTick] = useState(0);
   const current = now ?? new Date();
   const boundaries = [
-    ...(timeline?.facts.map(fact => fact.scene_valid_until) ?? []),
-    ...(timeline?.segments.flatMap(s => [s.display_start_at, s.display_end_at]) ?? []),
+    ...(timeline?.facts.flatMap(fact => [fact.started_at, fact.ended_at, fact.scene_valid_until]) ?? []),
+    ...(timeline?.segments.flatMap(s => [s.start_at, s.end_at, s.display_start_at, s.display_end_at,
+      ...(s.rest_periods ?? []).flatMap(p => [p.started_at, p.ended_at, p.valid_until])]) ?? []),
     ...extra,
   ].map(value => value ? Date.parse(value) : NaN).filter(time => time > current.getTime());
   const next = Math.min(...boundaries);

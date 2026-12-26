@@ -548,3 +548,122 @@ it('今天只在主人看到有效大纲时保留原句，不重复标签或空�
     expect(render(empty, true)).not.toContain('life-day-focus');
   }
 });
+
+describe('休息事实和原计划', () => {
+  const now = new Date('2026-11-08T00:10:00Z');
+  const slept = {kind:'sleep' as const, started_at:'2026-11-07T15:33:00Z', ended_at:'2026-11-07T22:46:00Z',
+    valid_until:null, interrupted:false};
+  const nap = {kind:'rest' as const, started_at:'2026-11-08T00:03:00Z', ended_at:null,
+    valid_until:'2026-11-08T00:17:00Z', interrupted:false};
+  const night = segment({segment_id:'night', anchor_kind:'sleep', title:'预计休息', detail:'预计休息到早上',
+    start_at:'2026-11-07T14:15:00Z', end_at:'2026-11-08T01:00:00Z',
+    display_start_at:TIMELINE.display_window_start_at, display_end_at:'2026-11-08T01:00:00Z',
+    continues_from_previous_day:true});
+  function render(segments: LifeTimelineSegment[], at=now, owner=true, facts: LifeTimelineFact[] = []) {
+    const props = {owner, timeline:{...TIMELINE, segments, facts}, now:at};
+    return [renderToStaticMarkup(h(LifeDay,props)), renderToStaticMarkup(h(LifeTimeline,props))] as const;
+  }
+
+  it('只有未来睡眠锚点才写预计，历史记录的详情、标签和悬停不重复原文', () => {
+    for (const at of [now, new Date(night.end_at)]) {
+      for (const html of render([night],at)) {
+        expect(html).toContain('休息时段');
+        expect(html).toContain('暂无休息记录');
+        expect(html).not.toMatch(/预计|未睡|已睡|正在睡|当前计划/);
+      }
+    }
+    const upcoming = segment({segment_id:'later', anchor_kind:'sleep', title:'睡觉'});
+    for (const html of render([upcoming])) expect(html).toContain('预计休息');
+    const user = {...night, segment_id:'personal', anchor_kind:'', source:'user', title:'预计休息前整理便签'};
+    for (const html of render([user])) expect(html).toContain(user.title);
+  });
+
+  it('保留自定的睡眠标题和失效提示，实际睡眠单列', () => {
+    const custom = {...night, source:'user', title:'预计休息', detail:'合上手账', rest_periods:[slept]};
+    for (const html of render([custom])) {
+      expect(html).toContain('预计休息');
+      expect(html).toContain('合上手账');
+      expect(html).toContain('睡眠已结束');
+    }
+    for (const title of ['来源已失效的安排', '今晚把手账留在桌上']) {
+      for (const html of render([{...night,title,detail:null}])) {
+        expect(html).toContain(title);
+        expect(html).not.toMatch(/预计休息|暂无休息记录/);
+      }
+    }
+  });
+
+  it('跨夜两段引用同一次入睡只记一次，主视图使用实际起止，时间轴另标原定区间', () => {
+    const first = {...night, title:'睡觉', rest_periods:[slept]};
+    const [today,track] = render([first,{...first, segment_id:'another'}]);
+    for (const html of [today,track]) {
+      expect(html.match(/睡眠已结束/g)).toHaveLength(1);
+      expect(html).toContain('前一天 23:33');
+      expect(html).toContain('06:46');
+      expect(html).not.toMatch(/预计|暂无休息记录|正在睡觉/);
+    }
+    expect(today.split('life-plan-another')[0]).not.toContain('22:15');
+    expect(track).toContain('原定 11-07 22:15–11-08 09:00');
+  });
+
+  it('多次入睡与中途小休按记录展示，失效不会把有效期直接写成实际结束', () => {
+    const item = {...night, rest_periods:[nap, {...slept, interrupted:true}]};
+    for (const html of render([item])) {
+      expect(html).toContain('正在小休');
+      expect(html).toContain('睡眠已中断');
+      expect(html).toContain('前一天 23:33–06:46');
+      expect(html).toContain('08:03');
+      expect(html).toContain('计划至 08:17');
+      expect(html).not.toMatch(/预计|正在睡觉|当前计划/);
+    }
+    for (const html of render([item],new Date(nap.valid_until))) {
+      expect(html).toContain('结束时间未记录');
+      expect(html).not.toMatch(/正在小休|小休已结束|08:17|预计/);
+    }
+  });
+
+  it('中途小休保留活动标题，不从小休推断完成原计划，成员看不到私人记录', () => {
+    const plan = segment({segment_id:'studio', title:'装订手账', rest_periods:[nap]});
+    for (const html of render([plan])) {
+      expect(html).toContain('装订手账');
+      expect(html).toContain('正在小休');
+      expect(html).not.toMatch(/已完成|做过|当前计划/);
+    }
+    for (const html of render([plan, {...night,rest_periods:[slept]}],now,false)) {
+      expect(html).toContain('装订手账');
+      expect(html).not.toMatch(/23:33|正在小休|睡眠已结束|08:03|08:17|暂无休息记录/);
+    }
+  });
+
+  it('新旧模拟结果只标一次来源，保留真实起止', () => {
+    const item = {...night, title:'校对短篇', anchor_kind:'', detail:null};
+    for (const schedule_outcome of [null, 'simulated'] as const) {
+      const finished = fact({activity_id:'sim', schedule_segment_id:item.segment_id, schedule_outcome,
+        kind:'writing', state:'completed', origin:'simulated', evidence_kind:'simulated_outcome',
+        started_at:'2026-11-08T00:02:00Z', ended_at:'2026-11-08T00:09:00Z'});
+      for (const html of render([item],now,true,[finished])) {
+        expect(html).toContain('模拟活动已完成');
+        expect(html).not.toMatch(/模拟 · |模拟日常|当前计划/);
+        expect(html).toContain('08:02');
+        expect(html).toContain('08:09');
+      }
+    }
+  });
+
+  it('时段已过不再催选择，真实暂停记录优先于过期的等待状态', () => {
+    const past = new Date(night.end_at);
+    const item = {...night, title:'试写合唱段落', anchor_kind:'', detail:null};
+    const status = fact({activity_id:'waiting', schedule_segment_id:item.segment_id,
+      evidence_kind:'clock_only', schedule_outcome:'pending'});
+    for (const html of render([item],past,true,[status])) {
+      expect(html).toContain('时段已过，执行未确认');
+      expect(html).not.toMatch(/等待选择|做过|已完成/);
+    }
+    const written = fact({activity_id:'written', schedule_segment_id:item.segment_id, kind:'writing',
+      state:'paused', started_at:'2026-11-07T20:00:00Z'});
+    for (const html of render([item],past,true,[status,written])) {
+      expect(html).toContain('已暂停');
+      expect(html).not.toMatch(/等待选择|当前计划|执行未确认|已完成/);
+    }
+  });
+});

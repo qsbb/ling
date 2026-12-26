@@ -355,6 +355,30 @@ export function LifeNowPage({ onBack, liveActivity, practiceOwner = false }: {
   const [showRecords, setShowRecords] = useState(false);
   const body = useBody(practiceOwner && tab === 'now');
 
+  // 唤醒、结束小休及跨日后重新读取来源关联，不用原定的截止时刻补写实际结束。
+  const restVersion = body.view && [body.view.mode, ...body.view.events
+    .filter(e => e.kind === 'sleep' || e.kind === 'rest')
+    .map(e => e.id + '/' + e.until + '/' + e.interrupted)].join('|');
+  const lastRest = useRef<string | null>(null);
+  useEffect(() => {
+    if (tab !== 'now' || !timeline) return;
+    let live = true;
+    const read = () => {
+      void api.lifeTimeline().then(next => {
+        if (live) setTimeline(current => current === timeline ? next : current);
+      }).catch(() => { /* 保留原有记录，进行中状态仍按各自有效期退出。 */ });
+    };
+    if (restVersion && lastRest.current && restVersion !== lastRest.current) read();
+    if (restVersion) lastRest.current = restVersion;
+    const now = Date.now();
+    const boundary = Math.min(...[timeline.display_window_end_at, ...timeline.segments.flatMap(s =>
+      (s.rest_periods ?? []).map(p => p.valid_until))]
+      .map(value => value ? Date.parse(value) : NaN).filter(t => t > now));
+    const timer = Number.isFinite(boundary) && boundary - now < 2_147_483_647
+      ? window.setTimeout(read, boundary - now + 1) : undefined;
+    return () => { live = false; window.clearTimeout(timer); };
+  }, [tab, timeline, restVersion]);
+
   const openTab = (next: WorldTab) => {
     navigate(worldTabHref(next, href));
   };

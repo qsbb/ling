@@ -366,8 +366,17 @@
   white-space: nowrap;
 }
 
+.tl-seg__history {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  color: var(--ink-soft);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
 .tl-seg__now {
-  flex: none;
+  min-width: 0;
+  overflow-wrap: anywhere;
   padding: 0 5px;
   border-radius: 4px;
   background: var(--accent-soft);

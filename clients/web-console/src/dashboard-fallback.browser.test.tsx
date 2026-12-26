@@ -138,6 +138,7 @@ async function openDashboard(
   const context = await browser.newContext({ viewport, reducedMotion: 'reduce' });
   contexts.push(context);
   const page = await context.newPage();
+  await page.clock.setFixedTime(new Date(NOW));
 
   await page.route('**/*', async (route) => {
     const url = new URL(route.request().url());

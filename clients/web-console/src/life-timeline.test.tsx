@@ -10,7 +10,7 @@
  * - 计划（虚线）与事实（实心）在类名与证据措辞上分开；
  * - `state` 六值各有文案，`unavailable` 有重试且不能说成"没安排"；
  * - 梦的三态不能合并；`hidden_*` 计数与空数组不是一回事；
- * - 睡眠锚点只说"预计休息"；只有 confirmed+commitment 才能说"已约好"。
+ * - 尚未开始的睡眠锚点说"预计休息"；只有 confirmed+commitment 才能说"已约好"。
  */
 import { readFileSync } from 'node:fs';
 import { createElement as h } from 'react';
@@ -583,20 +583,22 @@ describe('已过去 / 此刻 / 未到', () => {
     expect(html).toContain('data-phase="past"');
     expect(html).toContain('data-phase="now"');
     expect(html).toContain('data-phase="upcoming"');
-    expect(html).toContain('当前计划');
+    expect(renderTimeline({facts:[]})).toContain('当前计划');
+    expect(html).not.toContain('当前计划');
   });
 });
 
 /* ------------------------------------------------------------ 锚点与承诺 */
 
 describe('锚点措辞', () => {
-  it('睡眠锚点只写「预计休息」，不写"她睡着了"', () => {
+  it('已过的睡眠计划未附记录时，只展示休息时段，不推断已经入睡', () => {
     const html = renderTimeline();
     const sleep = sliceByTestId(html, 'tl-seg-seg-night', 'li');
-    expect(sleep).toContain('预计休息');
+    expect(sleep).toContain('休息时段');
+    expect(sleep).not.toContain('预计休息');
     expect(html).not.toContain('睡着了');
     const sleepSegment = SEGMENTS.find((s) => s.segment_id === 'seg-night')!;
-    expect(commitmentTag(sleepSegment)).toBe('预计休息');
+    expect(commitmentTag(sleepSegment)).toBeNull();
   });
 
   it('只有 commitment+confirmed 才是「已约好」', () => {

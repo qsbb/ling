@@ -120,7 +120,7 @@ const TIMELINE = {
       anchor_kind: 'sleep',
       commitment_level: 'tentative',
       place_id: null,
-      title: '睡觉（预计休息，不是"她睡着了"）',
+      title: '睡觉',
       start_at: '2026-11-07T13:00:00Z',
       end_at: '2026-11-07T22:00:00Z',
       display_start_at: '2026-11-07T16:00:00Z',
@@ -956,6 +956,9 @@ describe('真实浏览器：生活时间轴与总览两块', () => {
       expect((widths.timeline?.client ?? 0)).toBeLessThanOrEqual(375);
 
       const dash = await openRoute('/dashboard', { width: 375, height: 667 }, 'dash-今天的安排');
+      await dash.clock.setFixedTime(new Date('2026-11-08T00:30:00Z'));
+      await dash.reload();
+      await dash.getByRole('button', {name:'查看今天'}).click();
       await dash.locator('[data-testid="dash-outline-list"]').waitFor();
       const dashWidths = await assertNoHorizontalOverflow(dash, 'dashboard 375', ['page', 'overview']);
       expect(dashWidths.overview?.client ?? 0).toBeLessThanOrEqual(375);
@@ -3402,3 +3405,136 @@ for (const width of [375, 1440]) {
     expect(patches[0]).toEqual({ operation: 'move', revision: 7, start: '2026-11-08T08:30:00+08:00', end });
   }, TIMEOUT);
 }
+
+for (const width of [375,1440]) {
+  it(`休息记录在 ${width}px 显示实际起止和中断，过期退出当前状态`, async ctx => {
+    if (skip(ctx)) return;
+    const page = await openRoute('/world', {width, height:1100}, 'life-presence');
+    const stamp = (hour:string) => '2026-11-08T' + hour + ':00+08:00';
+    await page.clock.install({time:new Date(stamp('13:30'))});
+    const sleep = {...TIMELINE.segments[0]!, title:'睡觉', detail:'预计休息', rest_periods:[
+      {kind:'sleep', started_at:'2026-11-07T23:16:00+08:00', ended_at:stamp('01:17'), valid_until:null, interrupted:true},
+      {kind:'sleep', started_at:stamp('01:39'), ended_at:stamp('05:54'), valid_until:null, interrupted:false},
+    ]};
+    const rest = (id:string,start:string,end:string) => ({...TIMELINE.segments[0]!, title:'预计休息',
+      segment_id:id, continues_from_previous_day:false, start_at:stamp(start), display_start_at:stamp(start),
+      end_at:stamp(end), display_end_at:stamp(end)});
+    const planned = {...rest('draft','08:00','10:15'), title:'校对画册', anchor_kind:'', source:'model'};
+    const open = {...rest('walk','11:00','11:30'), title:'去湖边散步', anchor_kind:'', source:'model'};
+    const nap = {...rest('nap','13:00','14:00'), rest_periods:[
+      {kind:'rest', started_at:stamp('13:17'), ended_at:null, valid_until:stamp('13:40'), interrupted:false},
+    ]};
+    const evening = rest('evening','22:30','23:59');
+    const facts = [
+      {...TIMELINE.facts[1]!, activity_id:'paper', schedule_segment_id:'draft', kind:'writing', state:'paused',
+        origin:'tool_receipt', started_at:stamp('08:18'), ended_at:stamp('09:02')},
+      {...TIMELINE.facts[0]!, activity_id:'pending', schedule_segment_id:'walk', schedule_outcome:'pending',
+        started_at:null, ended_at:null},
+    ];
+    const segments = [sleep,rest('morning','06:15','07:15'),planned,open,nap,evening];
+    await page.route('**/v1/life/timeline', route=>route.fulfill(json({...TIMELINE, segments, facts, unplanned:null,
+      day_focus:'整理完画册，傍晚留给自己。', intents:[], dream:null})));
+    await page.reload();
+    if (width===375) await page.evaluate(()=>{document.documentElement.dataset.theme='dark';});
+    const headline = page.getByTestId('life-now-headline');
+    const today = page.locator('.life-today');
+    await today.getByText('睡眠已结束').waitFor();
+    expect(await headline.innerText()).toBe('正在小休');
+    expect(await page.getByTestId('life-now-basis').innerText()).toContain('计划至 13:40');
+    const body = await today.innerText();
+    expect(body).toMatch(/睡眠已中断 · 前一天 23:16–01:17/);
+    expect(body).toContain('暂无休息记录');
+    const paused = await today.getByTestId('life-plan-draft').innerText();
+    expect(paused).toMatch(/08:18[\s\S]*已暂停[\s\S]*09:02/);
+    expect(paused).not.toMatch(/08:00|10:15/);
+    expect(body).toContain('时段已过，执行未确认');
+    expect(body.match(/预计/g)).toHaveLength(1);
+    expect(body).not.toMatch(/等待选择|已完成|预计到/);
+    await assertNoHorizontalOverflow(page,'今日休息 ' + width,['page']);
+    if (process.env.SHOTS_DIR) {
+      await today.screenshot({path:`${process.env.SHOTS_DIR}/rest-day-${width}.png`});
+      await page.getByTestId('life-presence').screenshot({path:`${process.env.SHOTS_DIR}/presence-${width}.png`});
+    }
+    await today.getByRole('button',{name:'睡眠已结束'}).click();
+    const track = page.getByTestId('life-timeline');
+    await track.waitFor();
+    expect(await track.getByTestId('tl-seg-seg-night').innerText()).not.toMatch(/预计|睡觉/);
+    expect((await track.innerText()).match(/预计/g)).toHaveLength(1);
+    expect(await track.getByTestId('tl-seg-draft').innerText()).toMatch(/08:18–09:02/);
+    await assertNoHorizontalOverflow(page,'休息详情 ' + width,['page','timeline']);
+    if (process.env.SHOTS_DIR) await track.locator('.tl-track').screenshot({path:`${process.env.SHOTS_DIR}/timeline-${width}.png`});
+    await page.clock.fastForward(11*60*1000);
+    await today.getByText('结束时间未记录').waitFor();
+    expect(await headline.innerText()).not.toMatch(/正在小休/);
+    expect(await track.getByTestId('tl-seg-nap').innerText()).not.toMatch(/正在小休|小休已结束|13:40/);
+    expect(await track.getByTestId('tl-seg-nap').innerText()).toContain('结束时间未记录');
+    if (process.env.SHOTS_DIR) await today.screenshot({path:`${process.env.SHOTS_DIR}/expired-${width}.png`});
+  }, TIMEOUT);
+}
+
+for (const width of [375, 1440]) {
+  it(`日常摘要在 ${width}px 只给将来的休息加预计，已开始的显示记录`, async ctx => {
+    if (skip(ctx)) return;
+    const page = await openRoute('/dashboard', {width, height: 1000}, 'dash-今天的安排');
+    const stamp = (hour: string) => '2026-11-08T' + hour + ':00+08:00';
+    await page.clock.install({time:new Date(stamp('13:30'))});
+    const next = {relation:'next', title:'睡觉', anchor_kind:'sleep', segment_id:'later',
+      start_at:stamp('13:45'), end_at:stamp('14:35')};
+    const nap = {...next, relation:'now', segment_id:'nap', title:'预计休息',
+      start_at:stamp('13:00'), end_at:stamp('13:45'), rest_periods:[
+        {kind:'rest', started_at:stamp('13:17'), ended_at:null, valid_until:stamp('13:40'), interrupted:false},
+      ]};
+    await page.route('**/v1/dashboard**', route => route.fulfill(json({...DASHBOARD, sections:{
+      ...DASHBOARD.sections, today_outline:{status:'ok',as_of:stamp('13:30'),data:{
+        ...TODAY_OUTLINE, plan_day:'2026-11-08', items:[nap,next],
+      }},
+    }})));
+    await page.reload();
+    await page.getByRole('button', {name:'查看今天'}).click();
+    const outline = page.getByTestId('dash-今天的安排');
+    await outline.getByText('正在小休').waitFor();
+    expect(await outline.innerText()).toContain('13:17 起 · 计划至 13:40');
+    expect((await outline.innerText()).match(/预计/g)).toHaveLength(1);
+    await assertNoHorizontalOverflow(page, '日常小休摘要 ' + width, ['page','overview']);
+    if (process.env.SHOTS_DIR) await outline.screenshot({path:`${process.env.SHOTS_DIR}/outline-${width}.png`});
+    await page.clock.fastForward(16*60*1000);
+    await outline.getByText(/暂无休息记录/).waitFor();
+    expect(await outline.innerText()).not.toMatch(/预计|正在小休|13:40|当前时段暂无安排/);
+    expect(await outline.innerText()).toContain('结束时间未记录');
+  }, TIMEOUT);
+}
+
+it('跨午夜换日后沿用实际入睡时间，保留有效的计划截止', async ctx => {
+  if (skip(ctx)) return;
+  const page = await openRoute('/world', {width:375, height:900}, 'life-presence');
+  await page.clock.install({time:new Date('2026-11-08T15:59:00Z')});
+  const start = '2026-11-08T14:15:00Z';
+  const end = '2026-11-09T00:30:00Z';
+  let afterMidnight = false;
+  await page.route('**/v1/life/timeline', route => route.fulfill(json({
+    ...TIMELINE, facts:[], unplanned:null, intents:[], dream:null, ...afterMidnight ? {
+      display_date:'2026-11-09', display_window_start_at:TIMELINE.display_window_end_at,
+      display_window_end_at:'2026-11-09T16:00:00Z',
+    } : {},
+    segments:[{...TIMELINE.segments[0]!, title:'睡觉', start_at:start, end_at:end,
+      display_start_at:afterMidnight ? TIMELINE.display_window_end_at : start,
+      display_end_at:afterMidnight ? end : TIMELINE.display_window_end_at,
+      continues_from_previous_day:afterMidnight, continues_next_day:!afterMidnight,
+      rest_periods:[{kind:'sleep', started_at:'2026-11-08T14:37:00Z',
+        ended_at:null, valid_until:'2026-11-09T00:05:00Z', interrupted:false}],
+    }],
+  })));
+  await page.reload();
+  const today = page.locator('.life-today');
+  await today.getByText('正在睡觉').waitFor();
+  expect(await today.innerText()).toContain('计划至 次日 08:05');
+  afterMidnight = true;
+  await page.clock.fastForward(61_000);
+  await today.getByText('11月9日').waitFor();
+  expect(await today.innerText()).toContain('前一天 22:37');
+  expect(await today.innerText()).toContain('计划至 08:05');
+  expect(await today.innerText()).not.toMatch(/预计|次日|22:15|08:30/);
+  expect(await page.getByTestId('life-next').count()).toBe(0);
+  await assertNoHorizontalOverflow(page,'跨午夜睡眠记录',['page']);
+  if (process.env.SHOTS_DIR) await today.screenshot({path:`${process.env.SHOTS_DIR}/midnight-375.png`});
+}, TIMEOUT);
