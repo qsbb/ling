@@ -36,11 +36,16 @@ export class BrowserDevice implements CallDevice {
     if (!window.isSecureContext || !window.AudioContext || !window.AudioWorkletNode) {
       throw new Error('请使用支持实时音频的浏览器，通过 HTTPS 或本机地址打开。');
     }
+    // A permission sheet or loading the worklet can take longer than the page stays visible.
+    document.addEventListener('visibilitychange', this.visibility);
+    window.addEventListener('pagehide', this.hidden);
+    if (document.hidden) return this.hidden();
     const context = this.context = new AudioContext({ latencyHint: 'interactive' });
     // Resume inside the click handler. The microphone is opt-in and stays disconnected until connected.
     await Promise.all([context.resume(), context.audioWorklet.addModule(workletUrl),
       capture ? this.acquire() : Promise.resolve()]);
     if (this.closed) return;
+    if (document.hidden) return this.hidden();
     if (context.state !== 'running' || context.sampleRate < 24000) throw new Error('当前设备无法启动通话音频。');
     const node = this.node = new AudioWorkletNode(context, 'ling-duplex', {
       numberOfInputs: 1, numberOfOutputs: 1, outputChannelCount: [1],
@@ -58,8 +63,6 @@ export class BrowserDevice implements CallDevice {
       if (!this.closed && context.state !== 'running') this.events.failed('音频已被系统中断。');
     };
     context.addEventListener('sinkchange', this.routeChanged);
-    document.addEventListener('visibilitychange', this.visibility);
-    window.addEventListener('pagehide', this.hidden);
     this.route = await this.outputs();
     if (!this.closed) navigator.mediaDevices?.addEventListener?.('devicechange', this.routeChanged);
   }
@@ -93,8 +96,9 @@ export class BrowserDevice implements CallDevice {
     } catch {
       throw new Error('没有取得麦克风权限。可选择只听和打字。');
     }
-    if (this.closed || epoch !== this.epoch) {
+    if (this.closed || epoch !== this.epoch || document.hidden) {
       stream.getTracks().forEach(t => t.stop());
+      if (!this.closed && document.hidden) this.hidden();
       return;
     }
     this.stream = stream;

@@ -301,6 +301,8 @@ export class CallLink {
     const out = this.output;
     if (!out || out.stopped || out.done) return;
     const pcm = out.data.decode(bytes);
+    // The server's credit is 20 packets. One packet may straddle the last acknowledged sample.
+    if (out.data.received - out.reported > 21 * speakerHz / 50) throw new Error('audio backlog');
     if (pcm) this.device.pcm(out.id, pcm);
   }
 
@@ -311,9 +313,12 @@ export class CallLink {
       this.mute('网络积压，已关麦。恢复后可重新打开。');
       return;
     }
-    if (this.socket.readyState === WebSocket.OPEN) {
+    if (this.socket.readyState !== WebSocket.OPEN) return this.close('disconnected');
+    try {
       this.socket.send(data);
       this.sent += micHz / 50;
+    } catch {
+      this.close('disconnected');
     }
   }
 

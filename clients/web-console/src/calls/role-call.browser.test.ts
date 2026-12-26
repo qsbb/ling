@@ -236,3 +236,36 @@ it('链路停滞先关闭输入，通话授权到期后结束收听',async()=>{
   await page.getByText(/未收到通话授权续期/).waitFor();
   expect(errors).toEqual([]);
 },30000);
+it('等待麦克风权限时离开页面，迟到的授权不会呼叫或留下轨道', async () => {
+  const { page, tracks, writes, received, errors, button } = await open(390);
+  await page.evaluate(() => {
+    const original = navigator.mediaDevices.getUserMedia.bind(navigator.mediaDevices);
+    navigator.mediaDevices.getUserMedia = async constraints => {
+      const stream = await original(constraints);
+      await new Promise<void>(resolve => { Reflect.set(window, 'grantMic', resolve); });
+      return stream;
+    };
+  });
+  await button('开麦拨号').click();
+  await page.waitForFunction(() => typeof Reflect.get(window, 'grantMic') === 'function');
+  await page.evaluate(() => {
+    window.dispatchEvent(new PageTransitionEvent('pagehide'));
+    Reflect.get(window, 'grantMic')();
+  });
+  await expect.poll(tracks).toEqual(['ended']);
+  await page.getByText(/离开通话页面/).waitFor();
+  expect(received).toEqual([]);
+  expect(writes.filter(w => w.path === callPath)).toHaveLength(0);
+  expect(errors).toEqual([]);
+}, 30000);
+
+it('收到超出播放窗口的音频立即停止，关麦后不再消费积压', async () => {
+  const { page, tracks, received, errors, button, speak } = await open(390);
+  await button('开麦拨号').click();
+  await expect.poll(() => received.some(m => m.type === 'ready'), { timeout: 6000 }).toBe(true);
+  speak(1, 80);
+  await page.getByText(/通话数据不连续/).waitFor();
+  await expect.poll(tracks).toEqual(['ended']);
+  expect(received.some(m => m.state === 'done')).toBe(false);
+  expect(errors).toEqual([]);
+}, 30000);
