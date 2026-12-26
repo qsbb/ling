@@ -329,7 +329,9 @@ async def _load(
             Message.turn_id == turn.id, completed_actor_message(group_sources=shared),
         ))
         if reply is None:
-            receipt = await reappraisal.receipt_for_turn(db, window=window, turn_id=turn.id, reply_id=payload["reply_id"])
+            receipt = await reappraisal.receipt_for_turn(
+                db, window=window, turn_id=turn.id, reply_id=payload["reply_id"], include_speech=True,
+            )
             if not receipt:
                 return None
             target = collective if group else previous

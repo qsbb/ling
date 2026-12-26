@@ -71,7 +71,7 @@ async def projection_target(
     session: AsyncSession, row: ProactiveOpportunity, binding: ProactiveDraftBinding, operation: Operation,
 ) -> Window | None:
     """A platform receipt survives a reassignment. The words cannot cross that boundary."""
-    from ling.kernel.pending_reply import projections_current, uses_projection
+    from ling.kernel.pending_reply import needs_recheck, projections_current
 
     meta = binding.snapshot or {}
     if not row.target_window_id or row.target_window_id != binding.target_window_id:
@@ -83,7 +83,7 @@ async def projection_target(
             or window.channel != operation.payload.get("channel")
             or target_fingerprint(window) != meta.get("target_fingerprint")
             or digest(window.platform_account_ref) != meta.get("account_digest")
-            or uses_projection(meta.get("turn_sources", [])) and not await projections_current(
+            or needs_recheck(meta.get("turn_sources", [])) and not await projections_current(
                 session, sources=meta.get("turn_sources", []), subject_id=row.subject_id, window_id=window.id,
             )):
         return None

@@ -319,6 +319,7 @@ async def get_self_canon(
     policy = None
     persona_id = None
     group = False
+    snapshot = None
     extra: dict = {}
     if window_id is not None:
         window = await ConversationService(session, actor_id=settings.actor_id).get_window(
@@ -354,5 +355,6 @@ async def get_self_canon(
     entries = await sayings(
         session, data_dir=settings.data_dir, actor_id=settings.actor_id, subject_id=subject_id,
         now=now, is_group=group, policy=policy, limit=50, window_id=window_id, persona_id=persona_id,
+        audience=snapshot,
     )
     return {"entries": [entry.as_record() for entry in entries], **extra}

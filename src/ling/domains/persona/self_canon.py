@@ -176,7 +176,7 @@ class SelfCanonEntry:
             object.__setattr__(self, "expires_at", as_utc(self.expires_at))
 
     def as_reference(self, setting_source: str) -> SelfCanonEntry:
-        """Keep only a lookup key when this reply depends on an editable, window-bound setting."""
+        """Only index the original when a reply depends on a setting or cross-device grant."""
         if not self.source_message_id or not self.statement or not setting_source:
             raise ValueError("missing scoped statement")
         fields = [self.source_message_id, setting_source, self.category, self.statement]

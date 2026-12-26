@@ -712,10 +712,10 @@ async def handle_memory_extract(payload: dict) -> None:
                     Message.turn_id == turn_id, Message.window_id == window_id,
                     usable_reply(),
                 ).order_by(Message.sequence.desc()).limit(1)) or ""
-            # Do not let a reply shaped by a setting corroborate that setting.
-            # The speaker's own message remains an independent observation.
+            # A reply drawn from an authored setting or previous quotation
+            # cannot corroborate it. Keep the speaker's own independent input.
             input_only_id = await session.scalar(select(Message.id).where(
-                Message.turn_id == turn_id, Message.window_id == window_id, review.authored_receipt(),
+                Message.turn_id == turn_id, Message.window_id == window_id, review.authored_receipt(include_speech=True),
             ).order_by(Message.sequence.desc()).limit(1))
             if input_only_id:
                 actor_text = ""
@@ -928,7 +928,8 @@ async def handle_memory_extract(payload: dict) -> None:
             observed = await session.scalar(select(Message).where(
                 Message.id == review_reply_id, Message.turn_id == turn_id,
                 Message.window_id == window_id,
-                review.authored_receipt() if input_only_id else and_(Message.text == actor_text, usable_reply()),
+                review.authored_receipt(include_speech=True) if input_only_id
+                else and_(Message.text == actor_text, usable_reply()),
             ).execution_options(populate_existing=True).with_for_update())
             if observed is not None:
                 await session.refresh(window, with_for_update=True)
@@ -957,7 +958,9 @@ async def handle_memory_extract(payload: dict) -> None:
                             other=previous_view if revision.group else group_view,
                             recalled=options.get("recalled", ()), input_only=bool(input_only_id),
                         )
-                if valid and compare_setting and source_turn:
+                if valid and compare_setting and source_turn and any(
+                    ref.startswith(review.PREFIX) for ref in observed.context_sources or ()
+                ):
                     # Pin the independent observations just published above.
                     personal = await review.current(
                         session, window=window, subject_id=subject_id, policy=policy,
@@ -3753,9 +3756,9 @@ async def _reply_in_group_window(  # noqa: ANN001
     def memory_gate(
         sources: list[str] | tuple[str, ...] | None, sender: object,
     ) -> Callable[[], Awaitable[bool]] | None:
-        from ling.kernel.pending_reply import projections_current, uses_projection
+        from ling.kernel.pending_reply import needs_recheck, projections_current
 
-        if not sources or not uses_projection(sources):
+        if not sources or not needs_recheck(sources):
             return first_group_check
         refs, target_ref = tuple(sources), window.platform_reference
 

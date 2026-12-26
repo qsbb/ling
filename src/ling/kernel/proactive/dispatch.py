@@ -729,7 +729,7 @@ async def web_followup_current(
 async def _turn_current(
     db: AsyncSession, row: ProactiveOpportunity, window: Window, snapshot: dict,
 ) -> bool:
-    from ling.kernel.pending_reply import projections_current, uses_projection
+    from ling.kernel.pending_reply import needs_recheck, projections_current
 
     # Existing messages and the current actor's own reserved output are not
     # interruptions. A fresh user message without a turn id still interrupts.
@@ -755,7 +755,7 @@ async def _turn_current(
         if (followup.revision if followup else None) != snapshot["followup_revision"]:
             return False
     sources = snapshot.get("turn_sources", [])
-    return not uses_projection(sources) or await projections_current(
+    return not needs_recheck(sources) or await projections_current(
         db, sources=sources, subject_id=row.subject_id, window_id=window.id,
     )
 

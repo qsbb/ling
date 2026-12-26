@@ -14,10 +14,10 @@ from ling.domains.memory.gist_store import uses_projection as uses_gist
 from ling.infra.models import Message, Window
 from ling.kernel.group_history import verified_history
 from ling.kernel.handoff import HandoffService
+from ling.kernel.living_effects import ORIGIN_PREFIX, SHARE_PREFIX
 from ling.kernel.relationship_setting import PREFIX, background
 from ling.kernel.self_account import (
     ACTION_PREFIX,
-    SHARE_PREFIX,
     SPEECH_PREFIX,
     actions_current,
     speech_current,
@@ -33,6 +33,11 @@ def uses_projection(sources: Collection[str]) -> bool:
     )
 
 
+def needs_recheck(sources: Collection[str]) -> bool:
+    """History can retain dependencies without replaying a one-delivery projection."""
+    return uses_projection(sources) or any(ref.startswith(ORIGIN_PREFIX) for ref in sources)
+
+
 async def projections_current(
     session: AsyncSession, *, sources: Collection[str], subject_id: str, window_id: str,
     group_sources: frozenset[str] | None = None,
@@ -42,7 +47,7 @@ async def projections_current(
         session, sources=sources, subject_id=subject_id, window_id=window_id,
     )):
         return False
-    speech = any(ref.startswith((SPEECH_PREFIX, SHARE_PREFIX)) for ref in sources)
+    speech = any(ref.startswith((SPEECH_PREFIX, SHARE_PREFIX, ORIGIN_PREFIX)) for ref in sources)
     if speech and (group_sources is not None or not await speech_current(
         session, sources=sources, subject_id=subject_id, window_id=window_id,
     )):
@@ -101,7 +106,7 @@ async def pending_sources_current(
             connector=connector, policy=await published_memory_policy(session),
         )
         shared = access.source_ids if access else frozenset()
-    checked = tuple(ref for ref in sources if uses_projection((ref,)))
+    checked = tuple(ref for ref in sources if needs_recheck((ref,)))
     if checked and not await projections_current(
         session, sources=sources, subject_id=subject_id, window_id=window.id, group_sources=shared,
     ):
@@ -110,5 +115,8 @@ async def pending_sources_current(
     # response. Everything else must also remain available on its own terms.
     return bool(await session.scalar(select(Message.id).where(
         Message.id == message_id, Message.window_id == window_id,
-        context_sources_available(Message, group_sources=shared or (), delivery_projections=checked),
+        context_sources_available(
+            Message, group_sources=shared or (), delivery_projections=checked,
+            speech_origins={ref for ref in checked if ref.startswith((ORIGIN_PREFIX, SHARE_PREFIX))},
+        ),
     )))

@@ -5,7 +5,20 @@ from __future__ import annotations
 from collections.abc import Collection
 from datetime import datetime
 
-from sqlalchemy import ColumnElement, Integer, String, and_, case, cast, func, or_, select
+from sqlalchemy import (
+    ColumnElement,
+    Integer,
+    String,
+    and_,
+    any_,
+    case,
+    cast,
+    func,
+    literal,
+    or_,
+    select,
+)
+from sqlalchemy.dialects.postgresql import ARRAY
 from sqlalchemy.orm import aliased
 
 from ling.contracts.v1 import TurnState
@@ -37,6 +50,7 @@ def media_source_available(*, now: datetime) -> ColumnElement[bool]:
 def context_sources_available(
     owner: type[Message] | type[WindowContext], *, group_sources: Collection[str] = (),
     delivery_projections: Collection[str] = (), setting_source: str | None = None,
+    speech_origins: Collection[str] = (),
 ) -> ColumnElement[bool]:
     from ling.domains.knowledge.service import current_knowledge, knowledge_visible_to
 
@@ -117,18 +131,26 @@ def context_sources_available(
     # current setting. Summaries, review and cross-window recall get no grant.
     if setting_source:
         available = or_(available, (kind == "relationship_setting") & (refs.c.ref == setting_source))
+    if speech_origins:
+        available = or_(
+            available,
+            kind.in_(("speech_origin", "speech_share"))
+            & (refs.c.ref == any_(literal(list(speech_origins), type_=ARRAY(String)))),
+        )
     if delivery_projections:
         available = or_(
             available,
             kind.in_(("gist", "gist_recent", "gist_original", "gist_plan", "handoff", "current_fact",
-                      "relationship_setting", "speech_share"))
+                      "relationship_setting"))
             & refs.c.ref.in_(delivery_projections),
         )
     invalid = select(refs.c.ref).where(~available).correlate(owner).exists()
     return owner.context_sources.is_(None) | ~invalid
 
 
-def visible_to_model(*, group_sources: Collection[str] = (), setting_source: str | None = None) -> ColumnElement[bool]:
+def visible_to_model(
+    *, group_sources: Collection[str] = (), setting_source: str | None = None, speech_origins: Collection[str] = (),
+) -> ColumnElement[bool]:
     """**能进模型上下文的消息**的 SQL 条件（唯一判据，三处共用）。
 
     两种撤回的落点全在这里：
@@ -143,7 +165,7 @@ def visible_to_model(*, group_sources: Collection[str] = (), setting_source: str
     而且**只在特定入口**出现，最难查。
     """
     return Message.recovery_record_only.is_(False) & Message.memory_hidden_at.is_(None) & context_sources_available(
-        Message, group_sources=group_sources, setting_source=setting_source,
+        Message, group_sources=group_sources, setting_source=setting_source, speech_origins=speech_origins,
     ) & or_(
         Message.retracted_at.is_(None),
         Message.retracted_after_seen.is_(True),
@@ -188,6 +210,7 @@ def delivered_reply() -> ColumnElement[bool]:
 
 def completed_actor_message(
     *, group_sources: Collection[str] = (), setting_source: str | None = None,
+    speech_origins: Collection[str] = (),
 ) -> ColumnElement[bool]:
     # Use the retained final reply from the completed attempt.
     return and_(
@@ -196,6 +219,8 @@ def completed_actor_message(
         Message.memory_hidden_at.is_(None),
         Message.retracted_at.is_(None),
         Message.recalled_at.is_(None),
-        context_sources_available(Message, group_sources=group_sources, setting_source=setting_source),
+        context_sources_available(
+            Message, group_sources=group_sources, setting_source=setting_source, speech_origins=speech_origins,
+        ),
         _current_attempt(),
     )

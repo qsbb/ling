@@ -89,6 +89,13 @@ from ling.domains.proactive.unsent_drafts import (
 from ling.infra.json_store import as_utc
 from ling.infra.models import MemoryEpisode, MemoryRow, MessageAttachment
 from ling.infra.platform_window import split_window_ref
+from ling.kernel.living_effects import (
+    ORIGIN_PREFIX,
+    SHARE_PREFIX,
+    origin_ids,
+    speech_dependencies,
+    verified_origins,
+)
 from ling.kernel.living_hooks import MENTION_POLICIES_FILENAME, read_mention_policies
 from ling.kernel.materials import ChatScope, MaterialReader
 
@@ -113,7 +120,7 @@ from ling.kernel.prompt_zones import (
 from ling.kernel.prompt_zones import (
     SACRIFICE_ORDER as _SACRIFICE_ORDER,
 )
-from ling.kernel.self_account import ACTION_PREFIX, SHARE_PREFIX, SPEECH_PREFIX, sayings
+from ling.kernel.self_account import ACTION_PREFIX, SPEECH_PREFIX, sayings
 from ling.kernel.self_recall import RecallOffer, offer_recall
 from ling.ports.channel import ChannelConnector, GroupHistoryAccess
 from ling.ports.config import EffectiveConfig, MemoryPolicy
@@ -2367,6 +2374,14 @@ class ContextCompiler:
                     group_sources=group_memory_sources, period=_HISTORY_CONTINUITY, limit=4,
                 )
             }
+        origins: set[str] = set()
+        if (not self._focus_only and history_scope != "opening" and snapshot.allows_long_term_memory()
+                and snapshot.window_visibility == "subject_private"):
+            origins = await verified_origins(
+                self._session, actor_id=self._actor_id, audience=snapshot,
+                refs=await speech_dependencies(self._session, window_id=window_id, after=through),
+                persona_id=self._persona_id, setting=setting,
+            )
         while not self._focus_only and history_scope != "opening":
             page = await self._conversation.messages_for_prompt(
                 window_id,
@@ -2375,7 +2390,7 @@ class ContextCompiler:
                 before_sequence=cursor,
                 group_sources=group_memory_sources,
                 confirmed_replies=records_on_request or is_group,
-                setting_source=setting.source if setting else None,
+                setting_source=setting.source if setting else None, speech_origins=origins,
             )
             if not page:
                 break
@@ -2458,7 +2473,7 @@ class ContextCompiler:
             original = await self._conversation.messages_for_prompt(
                 window_id, limit=1, after_sequence=resumed_reply.sequence - 1,
                 before_sequence=resumed_reply.sequence + 1, confirmed_replies=records_on_request,
-                setting_source=setting.source if setting else None,
+                setting_source=setting.source if setting else None, speech_origins=origins,
             )
             anchor = next((m for m in original if m.message_id == resumed_reply.message_id and m.role == "user"), None)
         if anchor is not None and not any(row.message_id == anchor.message_id for row in usable):
@@ -3454,7 +3469,7 @@ class ContextCompiler:
                 contribution.lane in {"goals", "self_state"} and contribution in living_contributions
             ):
                 for ref in contribution.source_event_ids:
-                    if ref.startswith((PREFIX, SPEECH_PREFIX, SHARE_PREFIX)):
+                    if ref.startswith((PREFIX, SPEECH_PREFIX, SHARE_PREFIX, ORIGIN_PREFIX)):
                         context_sources.add(ref)
                     if ref.startswith("message:"):
                         # Only incoming messages have a platform history grant. The role's
@@ -3479,10 +3494,24 @@ class ContextCompiler:
         context_sources.update(f"message:{mid}" for mid in read_source_ids)
         context_sources.update(f"media:{eid}" for eid in read_media_ids)
         if quoted is not None:
-            context_sources.update(quoted.context_sources)
+            # Quoting an already delivered answer does not grant another
+            # automatic history lookup. Its original receipts still apply.
+            context_sources.update(
+                ref for ref in quoted.context_sources if not ref.startswith(SPEECH_PREFIX)
+            )
             context_sources.add(f"message:{quoted.message_id}")
         if wants_earlier and window_ctx is not None and window_ctx.summary:
             context_sources.update(window_ctx.context_sources or ())
+        # A statement can already carry the evidence of several older ones.
+        # Keep explicit selections and only the nearest edges from history.
+        speech_ids = origin_ids(context_sources)
+        if len(speech_ids) > 1:
+            covered = await speech_dependencies(self._session, message_ids=speech_ids)
+            chosen = {ref.removeprefix(SPEECH_PREFIX).partition(":")[0]
+                      for ref in context_sources if ref.startswith(SPEECH_PREFIX)}
+            context_sources.difference_update(
+                ref for ref in covered if ref.startswith(ORIGIN_PREFIX) and ref.split(":")[1] not in chosen
+            )
         if persona_empty and external_data_present:
             contributions.insert(0, ContextContribution(
                 lane="constraints", text=_EXTERNAL_DATA_RULE,

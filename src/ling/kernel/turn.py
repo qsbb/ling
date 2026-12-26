@@ -156,7 +156,7 @@ from ling.kernel.memory_tools import (
     recall_shared_arrangement,
 )
 from ling.kernel.outbound_hygiene import repair_orphan_tool_calls
-from ling.kernel.pending_reply import projections_current, uses_projection
+from ling.kernel.pending_reply import needs_recheck, projections_current
 from ling.kernel.private_interaction import FollowupStream
 from ling.kernel.reply_pressure import PressureReview, review_pressure
 from ling.kernel.self_recall import choose_recall, execute_recall, rejected
@@ -2229,7 +2229,7 @@ class TurnCoordinator:
                     index = next((i for i, m in enumerate(messages) if m.role != "system"), len(messages))
                     messages.insert(index, ChatMessageIn(role="system", content=group_guidance))
 
-                guarded_stream = guarded_stream or uses_projection(compiled.context_sources)
+                guarded_stream = guarded_stream or needs_recheck(compiled.context_sources)
                 if lore:
                     worldbook_private = guarded_stream = True
                     # Added *after* the ordinary debugging snapshot. Do not retain the
@@ -2415,7 +2415,7 @@ class TurnCoordinator:
                     nonlocal held_by_me, withheld, floor_settled, guarded_stream
                     nonlocal voice_probe_text, voice_probe_done, voice_probe_selected
                     # Tools may have added a revision after the original context was compiled.
-                    guarded_stream = guarded_stream or uses_projection(compiled.context_sources)
+                    guarded_stream = guarded_stream or needs_recheck(compiled.context_sources)
                     if not delta and not reserve_only:
                         return ""
                     if voice_probe_selected:
@@ -2619,7 +2619,7 @@ class TurnCoordinator:
                     async def ensure_current(initiative: Initiative | None = self._initiative) -> None:
                         async with session_scope() as current:
                             await settlement.check_attempt(current)
-                            if uses_projection(sources) and not await _projection_allowed(
+                            if needs_recheck(sources) and not await _projection_allowed(
                                 current, sources=sources, subject_id=subject_id, window_id=window_id,
                                 group_history=group_history, config=config,
                             ):
@@ -2633,7 +2633,7 @@ class TurnCoordinator:
                         scope: _StreamPrivacyOptions, *, initiative: Initiative | None = self._initiative,
                     ) -> None:
                         await ensure_current(initiative)
-                        if self._resumed_reply or uses_projection(sources) or (initiative and initiative.recheck_authorization):
+                        if self._resumed_reply or needs_recheck(sources) or (initiative and initiative.recheck_authorization):
                             scope["recheck_authorization"] = partial(ensure_current, initiative)
 
                     tool_ledger.before_call = ensure_current
@@ -4041,7 +4041,7 @@ class TurnCoordinator:
                 )
                 delivered = ""
 
-        if may_deliver and uses_projection(context_sources):
+        if may_deliver and needs_recheck(context_sources):
             may_deliver = await _projection_allowed(
                 conversation.session, sources=context_sources, subject_id=subject_id, window_id=window_id,
                 group_history=group_history, config=config,
@@ -4324,7 +4324,7 @@ class TurnCoordinator:
                             actor_id=self._actor_id, window_id=window_id, turn_id=turn_id,
                         ):
                             return False
-                        return not uses_projection(context_sources) or await _projection_allowed(
+                        return not needs_recheck(context_sources) or await _projection_allowed(
                             conversation.session, sources=context_sources, subject_id=subject_id,
                             window_id=window_id, group_history=group_history, config=config,
                         )

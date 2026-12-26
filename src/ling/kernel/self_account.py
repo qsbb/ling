@@ -10,7 +10,7 @@ from hashlib import blake2s
 from itertools import batched
 from pathlib import Path
 
-from sqlalchemy import String, any_, literal, select
+from sqlalchemy import String, any_, false, func, literal, or_, select
 from sqlalchemy.dialects.postgresql import ARRAY
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -28,13 +28,19 @@ from ling.domains.persona.self_canon import (
 )
 from ling.infra.models import ActivityCompletionNotice, Message, Window, utcnow
 from ling.kernel.calendar_lineage import CalendarLineage
-from ling.kernel.living_effects import SpokenText, visible_statements
+from ling.kernel.living_effects import (
+    ORIGIN_PREFIX,
+    SHARE_PREFIX,
+    SpokenText,
+    origin_ids,
+    shared_scope,
+    visible_statements,
+)
 from ling.kernel.materials import ChatScope, ExperienceReading, MaterialReader
 from ling.kernel.relationship_setting import PREFIX, background
 from ling.ports.config import MemoryPolicy
 
 SPEECH_PREFIX = "past_speech:"
-SHARE_PREFIX = "speech_share:"
 ACTION_PREFIX = "past_action:"
 
 
@@ -72,14 +78,15 @@ async def actions_current(
 
 # Preserve modifiers around a matched fragment. A comma or semicolon alone is
 # not a safe stopping point ("我喜欢下雨，但只在不用出门的时候").
-_END = re.compile(r"(?<=[。！？!?\n])")
+# A single line break can be mid-sentence. At a blank line only keep
+# joining if the speaker explicitly left their previous clause open.
+_END = re.compile(r"(?<=[。！？!?])|(?<=\n)(?=[^\S\n]*\n)")
 
 
 def _excerpt(original: str, fragment: str) -> str:
     sentences: list[str] = []
     for part in _END.split(original):
-        # A line break after a comma still belongs to the same sentence.
-        if sentences and sentences[-1].rstrip().endswith(("，", ",", "、", "；", ";", "：", ":")):
+        if sentences and sentences[-1].rstrip().endswith(("，", ",", "、", "；", ";", "：", ":", "—")):
             sentences[-1] += part
         else:
             sentences.append(part)
@@ -191,15 +198,16 @@ class Saying:
 
 
 def _resolve(entry: SelfCanonEntry, original: SpokenText) -> SelfCanonEntry | None:
+    scope = original.setting_source or shared_scope(original.parents)
     if not entry.reference_digest:
-        return entry if original.setting_source is None else None
-    if not original.setting_source:
+        return entry if not scope else None
+    if not scope:
         return None
     for part in extract_self_statements(
         original.text, actor_id=entry.actor_id, subject_id=entry.subject_id, is_group=False,
     ):
         restored = replace(part, source_message_id=entry.source_message_id)
-        if restored.as_reference(original.setting_source).reference_digest == entry.reference_digest:
+        if restored.as_reference(scope).reference_digest == entry.reference_digest:
             return replace(entry, statement=part.statement, reference_digest=None)
     return None
 
@@ -228,6 +236,10 @@ async def sayings(
     candidates = SelfCanonStore(data_dir / SELF_CANON_FILENAME).list_active(
         actor_id, subject_id=subject_id, is_group=is_group, now=now, limit=None,
     )
+    if window_id and not is_group and not audience and any(row.source_message_id for row in candidates):
+        audience = await AudienceSnapshot.freeze(
+            session, subject_id=subject_id, window_id=window_id, window_visibility="subject_private",
+        )
     # An edit can retire a large part of the history at once. Resolve access
     # once per read, then skip unrelated pages without ever reading their text.
     scoped = {entry.source_message_id for entry in candidates if entry.reference_digest and entry.source_message_id}
@@ -235,44 +247,47 @@ async def sayings(
     if scoped:
         if window_id and not is_group:
             setting = await background(
-                session, actor_id=actor_id, window_id=window_id, subject_id=subject_id, group=False,
+                session, actor_id=actor_id, window_id=window_id, subject_id=subject_id, group=False, snapshot=audience,
             )
-        if not setting:
+        can_share = audience is not None and audience.cross_device_granted and audience.allows_awareness()
+        if not setting and not can_share:
             candidates = [entry for entry in candidates if not entry.reference_digest]
         elif len(candidates) > SELF_CANON_CONTEXT_LIMIT:
             # A matching ID alone never authorizes a quote. Recheck original
             # inputs, attempt, delivery and scope in visible_statements below.
             matching = set(await session.scalars(select(Message.id).where(
-                Message.window_id == setting.window_id, Message.context_sources.overlap([setting.source]),
+                or_(
+                    (Message.window_id == setting.window_id) & Message.context_sources.overlap([setting.source])
+                    if setting else false(),
+                    func.array_to_string(Message.context_sources, ",").op("~")("(^|,)speech_share:")
+                    if can_share else false(),
+                ),
                 Message.id == any_(literal(list(scoped), type_=ARRAY(String))),
             )))
             candidates = [entry for entry in candidates
                           if not entry.reference_digest or entry.source_message_id in matching]
     result: list[Saying] = []
     shown: set[tuple[bool, str]] = set()
+    texts: dict[str, SpokenText | None] = {}
     for page in batched(candidates, SELF_CANON_CONTEXT_LIMIT):
         refs = {entry.source_message_id for entry in page if entry.source_message_id}
-        texts = {}
+        unseen = refs - texts.keys()
         progress = {}
-        if refs and not is_group:
+        if unseen and not is_group:
             async with session.begin_nested():
-                if window_id and not audience:
-                    audience = await AudienceSnapshot.freeze(
-                        session, subject_id=subject_id, window_id=window_id, window_visibility="subject_private",
-                    )
                 if persona_id is None:
                     if window_id:
                         persona_id, _ = await dialogue_persona(session, window_id)
                     else:
                         persona_id = await effective_persona_id(session)
-                texts = await visible_statements(
-                    session, actor_id=actor_id, subject_id=subject_id, message_ids=refs, persona_id=persona_id,
-                    setting=setting, audience=audience,
+                await visible_statements(
+                    session, actor_id=actor_id, subject_id=subject_id, message_ids=unseen, persona_id=persona_id,
+                    setting=setting, audience=audience, examined=texts,
                 )
-                if window_id:
-                    plans = {ref for item in page if item.category == "plan"
-                             and (ref := item.source_message_id) and ref in texts}
-                    progress = await _progress(session, window_id, subject_id, actor_id, plans)
+        if window_id and not is_group:
+            plans = {ref for item in page if item.category == "plan"
+                     and (ref := item.source_message_id) and texts.get(ref)}
+            progress = await _progress(session, window_id, subject_id, actor_id, plans)
         for entry in page:
             if key := entry.source_message_id:
                 original = texts.get(key)
@@ -313,9 +328,9 @@ def _evidence(
     stamp = blake2s(current.encode(), digest_size=16).hexdigest()
     return (
         f"{SPEECH_PREFIX}{key}:{'p' if progress else ''}{stamp}",
+        *original.origins(key),
         f"message:{key}", *(f"message:{ref}" for ref in original.source_ids),
         *((original.setting_source,) if original.setting_source else ()),
-        *((f"{SHARE_PREFIX}{original.share}",) if original.share else ()),
     )
 
 
@@ -323,6 +338,7 @@ async def speech_current(
     db: AsyncSession, *, sources: Collection[str], subject_id: str, window_id: str,
 ) -> bool:
     selected = {ref for ref in sources if ref.startswith(SPEECH_PREFIX)}
+    origins = {ref for ref in sources if ref.startswith((ORIGIN_PREFIX, SHARE_PREFIX))}
     window = await db.get(Window, window_id, populate_existing=True)
     if (not window or window.archived or window.contact_unavailable or window.subject_id != subject_id
             or window.visibility != "subject_private"):
@@ -331,7 +347,9 @@ async def speech_current(
         db, window_id=window.id, subject_id=subject_id, window_visibility=window.visibility,
     )
     persona_id, policy = await dialogue_persona(db, window_id)
-    if not snapshot.allows_long_term_memory() or policy.records_on_request or not policy.max_injected_memories:
+    if not snapshot.allows_long_term_memory() or (
+        selected and (policy.records_on_request or not policy.max_injected_memories)
+    ):
         return False
     ids = {ref.removeprefix(SPEECH_PREFIX).partition(":")[0] for ref in selected}
     setting = None
@@ -339,16 +357,15 @@ async def speech_current(
         setting = await background(
             db, actor_id=window.actor_id, window_id=window_id, subject_id=subject_id, group=False,
         )
-    originals = await visible_statements(
-        db, actor_id=window.actor_id, subject_id=subject_id, message_ids=ids, persona_id=persona_id,
+    all_ids = ids | origin_ids(origins)
+    verified = await visible_statements(
+        db, actor_id=window.actor_id, subject_id=subject_id, message_ids=all_ids, persona_id=persona_id,
         setting=setting, audience=snapshot,
     )
-    if not ids or len(originals) != len(selected):
+    if (not all_ids or len(ids) != len(selected) or set(verified) != all_ids
+            or origins != {ref for key, word in verified.items() for ref in word.origins(key)}):
         return False
-    if {ref for ref in sources if ref.startswith(SHARE_PREFIX)} != {
-        f"{SHARE_PREFIX}{word.share}" for word in originals.values() if word.share
-    }:
-        return False
+    originals = {key: verified[key] for key in ids}
     linked = {ref.removeprefix(SPEECH_PREFIX).partition(":")[0] for ref in selected
               if ref.rpartition(":")[2].startswith("p")}
     progress = await _progress(db, window_id, subject_id, window.actor_id, linked)

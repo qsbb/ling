@@ -591,12 +591,17 @@ async def record(
     return True
 
 
-def authored_receipt():
-    """A delivered action can start a review, but its words cannot support it."""
+def authored_receipt(*, include_speech: bool = False):
+    """A delivered action can start a review, but its words cannot support it.
+
+    A past quote also calls for an input-only reading. Only replies based
+    on an actual authored setting can trigger a comparison with that setting.
+    """
     from ling.domains.conversation.context_sources import delivered_reply
 
+    pattern = "(^|,)(relationship_setting|speech_origin):" if include_speech else "(^|,)relationship_setting:"
     return delivered_reply() & Message.memory_hidden_at.is_(None) & (
-        func.array_to_string(Message.context_sources, ",").op("~")("(^|,)relationship_setting:")
+        func.array_to_string(Message.context_sources, ",").op("~")(pattern)
     )
 
 
@@ -632,7 +637,8 @@ async def revise(
     ):
         return False
     if input_only and not await db.scalar(select(Message.id).where(
-        Message.id == reply.id, Message.window_id == window.id, Message.turn_id == turn_id, authored_receipt(),
+        Message.id == reply.id, Message.window_id == window.id, Message.turn_id == turn_id,
+        authored_receipt(include_speech=True),
     )):
         return False
     context = []

@@ -74,9 +74,13 @@ async def test_conditions_belong_to_the_speaker_and_the_time_of_the_original(log
     assert (env.settings.data_dir / SELF_CANON_FILENAME).read_bytes() == before
 
 
-@pytest.mark.parametrize("text", ["我喜欢赏月，\n但只在月圆时去。", "仅限月圆时，\n我喜欢赏月。"])
-async def test_a_line_break_after_a_comma_keeps_the_condition(logged_in, monkeypatch, text):
-    await _say(logged_in, monkeypatch, text + "\n今天还有一件别的事。")
+@pytest.mark.parametrize("text", [
+    "我喜欢赏月，\n但只在月圆时去。", "仅限月圆时，\n我喜欢赏月。",
+    "仅限夏天\n我喜欢赏月\n但只在月圆时去。", "我喜欢赏月——\n但只在月圆时去。",
+    "仅限夏天，\n\n我喜欢赏月，\n\n但只在月圆时去。",
+])
+async def test_line_breaks_preserve_qualifications(logged_in, monkeypatch, text):
+    await _say(logged_in, monkeypatch, "说起别的事\n\n" + text + "\n今天还有一件别的事。")
     window = await _window(logged_in)
     assert [row["quote"] for row in (await _read(logged_in, window))["entries"]] == [text]
     prompt, _ = await _prompt(logged_in, window)

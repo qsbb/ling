@@ -4,13 +4,16 @@ from __future__ import annotations
 
 import json
 import logging
+from collections.abc import Collection
+from contextlib import suppress
 from dataclasses import dataclass, field
 from datetime import datetime
+from graphlib import CycleError, TopologicalSorter
 from hashlib import sha256
 from pathlib import Path
 
-from sqlalchemy import and_, select, true
-from sqlalchemy.dialects.postgresql import insert
+from sqlalchemy import String, Text, and_, any_, func, literal, select, true
+from sqlalchemy.dialects.postgresql import ARRAY, insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ling.domains.audience import AudienceSnapshot
@@ -20,6 +23,7 @@ from ling.domains.conversation.service import (
     context_sources_available,
     delivered_reply,
 )
+from ling.domains.persona.current import dialogue_persona
 from ling.domains.persona.living_state import LIVING_STATE_FILENAME
 from ling.domains.proactive.unsent_drafts import (
     UNSENT_DRAFTS_FILENAME,
@@ -55,6 +59,8 @@ from ling.kernel.visibility import is_group_visibility
 
 logger = logging.getLogger(__name__)
 TOPIC = "living.project"
+ORIGIN_PREFIX = "speech_origin:"
+SHARE_PREFIX = "speech_share:"
 
 
 def _digest(*parts: object) -> str:
@@ -122,13 +128,84 @@ class SpokenText:
     revision: str
     setting_source: str | None = field(default=None, repr=False)
     share: str | None = field(default=None, repr=False)
+    parents: tuple[str, ...] = field(default=(), repr=False)
+
+    def origins(self, message_id: str) -> tuple[str, ...]:
+        receipt = f"{ORIGIN_PREFIX}{message_id}:{self.revision}"
+        return (receipt, *((f"{SHARE_PREFIX}{self.share}",) if self.share else ()),
+                *(ref for ref in self.parents if ref.startswith(SHARE_PREFIX)))
+
+
+def origin_ids(refs: set[str]) -> set[str]:
+    return {ref.removeprefix(ORIGIN_PREFIX).partition(":")[0] for ref in refs if ref.startswith(ORIGIN_PREFIX)}
+
+
+def shared_scope(refs: Collection[str]) -> str | None:
+    """A private index stores only a lookup key for replies dependent on shared routes."""
+    return ",".join(sorted(ref for ref in refs if ref.startswith(SHARE_PREFIX))) or None
+
+
+async def speech_dependencies(
+    session: AsyncSession, *, message_ids: set[str] | None = None, window_id: str | None = None,
+    after: int = 0, recursive: bool = False,
+) -> set[str]:
+    """Find only the retained receipt references, without reading the dialogue text."""
+    rows = select(func.unnest(Message.context_sources).label("ref")).where(
+        Message.role == "actor", Message.context_sources.is_not(None),
+    )
+    if message_ids is not None and recursive:
+        # Follow only direct quotation edges. UNION visits each message once
+        # even if several replies quote it, or stale data contains a cycle.
+        roots = select(
+            func.unnest(literal(list(message_ids), type_=ARRAY(Text))).label("id"),
+        ).cte(recursive=True)
+        links = func.unnest(Message.context_sources).table_valued("ref").render_derived()
+        chain = roots.union(
+            select(func.split_part(links.c.ref, ":", 2)).select_from(roots).join(
+                Message, Message.id == roots.c.id,
+            ).join(links, true()).where(Message.role == "actor", links.c.ref.startswith(ORIGIN_PREFIX, autoescape=True)),
+        )
+        rows = rows.where(Message.id.in_(select(chain.c.id)))
+    elif message_ids is not None:
+        rows = rows.where(Message.id == any_(literal(list(message_ids), type_=ARRAY(String))))
+    elif window_id:
+        rows = rows.where(Message.window_id == window_id, Message.sequence > after)
+    else:
+        return set()
+    refs = rows.subquery().c.ref
+    return set(await session.scalars(select(refs).where(
+        refs.startswith(ORIGIN_PREFIX, autoescape=True) | refs.startswith(SHARE_PREFIX, autoescape=True),
+    ).distinct()))
+
+
+async def verified_origins(
+    session: AsyncSession, *, refs: set[str], actor_id: str, audience: AudienceSnapshot,
+    setting: Background | None, persona_id: str | None = None,
+) -> set[str]:
+    if not refs or audience.window_visibility != "subject_private" or not audience.allows_long_term_memory():
+        return set()
+    if persona_id is None:
+        persona_id, _ = await dialogue_persona(session, audience.window_id)
+    originals = await visible_statements(
+        session, actor_id=actor_id, subject_id=audience.subject_id, message_ids=origin_ids(refs),
+        persona_id=persona_id, setting=setting, audience=audience,
+    )
+    return refs & {ref for key, word in originals.items() for ref in word.origins(key)}
 
 
 async def visible_statements(
     session: AsyncSession, *, actor_id: str, subject_id: str, message_ids: set[str], persona_id: str,
     setting: Background | None = None, audience: AudienceSnapshot | None = None,
+    examined: dict[str, SpokenText | None] | None = None,
 ) -> dict[str, SpokenText]:
     """Check the exact originals recorded for each private reply, including merged inputs."""
+    # The references are candidates only. Check the entire chain in one batch.
+    parents = await speech_dependencies(session, message_ids=message_ids, recursive=True)
+    candidates = message_ids | origin_ids(parents)
+    if examined is not None:
+        # Within a single history read, later pages can reuse negative results
+        # too. Never retain these decisions for another request or delivery.
+        examined.update(dict.fromkeys(candidates))
     forgotten = select(MemoryPurgeTombstone.id).where(
         MemoryPurgeTombstone.subject_id == subject_id, MemoryPurgeTombstone.requested_at >= Message.created_at,
     ).correlate(Message).exists()
@@ -139,9 +216,9 @@ async def visible_statements(
         Message, attempt, and_(attempt.turn_id == Message.turn_id, attempt.attempt == Message.attempt),
     ).where(
         Message.output_modality == "text", (attempt.persona_id.is_(None) | (attempt.persona_id == persona_id)),
-        Message.id.in_(message_ids), Message.recovery_record_only.is_(False),
+        Message.id == any_(literal(list(candidates), type_=ARRAY(String))), Message.recovery_record_only.is_(False),
         Message.recall_attempted_at.is_(None), active_message(), delivered_reply(),
-        completed_actor_message(setting_source=setting.source if setting else None),
+        completed_actor_message(setting_source=setting.source if setting else None, speech_origins=parents),
         Window.visibility == "subject_private", Window.actor_id == actor_id, Window.subject_id == subject_id,
         Window.archived.is_(False), Window.contact_unavailable_reason.is_(None),
         ~forgotten, ~open_purge_exists(subject_id),
@@ -175,7 +252,8 @@ async def visible_statements(
         Subject, Subject.id == OutboxEvent.subject_id,
     ).where(
         ActorEvent.actor_id == actor_id, ActorEvent.persona_id == persona_id, ActorEvent.subject_id == subject_id,
-        OutboxEvent.id.in_(list(by_key)), OutboxEvent.topic == TOPIC, OutboxEvent.subject_id == subject_id,
+        OutboxEvent.id == any_(literal(list(by_key), type_=ARRAY(String))),
+        OutboxEvent.topic == TOPIC, OutboxEvent.subject_id == subject_id,
         OutboxEvent.forget_generation == Subject.forget_generation, OutboxEvent.state != "cancelled",
     )):
         reply, window, _ = by_key[key]
@@ -189,7 +267,8 @@ async def visible_statements(
         return {}
     source_ids = {ref for pairs in required.values() for _, ref in pairs}
     available = set((await session.execute(select(Message.window_id, Message.id).where(
-        Message.id.in_(source_ids), Message.role == "user", Message.sender_subject_id == subject_id,
+        Message.id == any_(literal(list(source_ids), type_=ARRAY(String))),
+        Message.role == "user", Message.sender_subject_id == subject_id,
         Message.recovery_record_only.is_(False), active_message(), ~forgotten,
     ))).tuples().all())
     result: dict[str, SpokenText] = {}
@@ -204,13 +283,33 @@ async def visible_statements(
         if text:
             at = reply.delivery_confirmed_at or reply.created_at
             inputs = tuple(sorted(ref for _, ref in ids))
+            inherited = tuple(sorted(
+                ref for ref in reply.context_sources or () if ref.startswith((ORIGIN_PREFIX, SHARE_PREFIX))
+            ))
             result[reply.id] = SpokenText(
                 text, at, version, inputs,
-                _digest(key, actor_id, persona_id, subject_id, _binding(window), inputs, version, at.isoformat(), text),
+                _digest(key, actor_id, persona_id, subject_id, _binding(window), inputs, version,
+                        at.isoformat(), text, inherited),
                 setting.source if setting and setting.source in (reply.context_sources or []) else None,
-                shares.get(window.id),
+                shares.get(window.id), inherited,
             )
-    return result
+    graph = TopologicalSorter({key: origin_ids(set(word.parents)) for key, word in result.items()})
+    # A cycle invalidates its dependants but not independent statements.
+    with suppress(CycleError):
+        graph.prepare()
+    actual: set[str] = set()
+    visible = {}
+    while batch := graph.get_ready():
+        for key in batch:
+            word = result.get(key)
+            if word and actual.issuperset(word.parents):
+                actual.update(word.origins(key))
+                if examined is not None:
+                    examined[key] = word
+                if key in message_ids:
+                    visible[key] = word
+        graph.done(*batch)
+    return visible
 
 
 async def _feedback(
@@ -452,19 +551,37 @@ async def _reply(
         active_message(include_confirmed_stops=stopped),
         delivered_reply() if window.channel == "web" else true(),
     ).with_for_update()
+    origins: set[str] = set()
+    permission = None
+    if window.visibility == "subject_private":
+        refs = await speech_dependencies(session, message_ids={message_id})
+        if refs:
+            audience = await AudienceSnapshot.freeze(
+                session, window_id=window.id, subject_id=subject_id, window_visibility=window.visibility,
+            )
+            permission = await background(
+                session, actor_id=window.actor_id, window_id=window.id, subject_id=subject_id,
+                group=False, snapshot=audience,
+            )
+            origins = await verified_origins(
+                session, refs=refs, actor_id=window.actor_id, audience=audience, setting=permission,
+            )
     reply = await session.scalar(original.where(
-        (context_sources_available(Message) & delivered_reply()) if stopped else completed_actor_message(),
+        (context_sources_available(Message, speech_origins=origins) & delivered_reply()) if stopped
+        else completed_actor_message(speech_origins=origins),
     ))
     scoped = None
     if (not reply and not stopped and window.visibility == "subject_private"
             and (statement_only or (window.channel == "web" and packet.get("allow_self") is True))):
         # A setting-bound answer can be revisited in this chat, but its text
         # must never enter the general post-turn effects or an unscoped note.
-        scoped = await background(
+        scoped = permission or await background(
             session, actor_id=window.actor_id, window_id=window.id, subject_id=subject_id, group=False,
         )
         if scoped:
-            bound = await session.scalar(original.where(completed_actor_message(setting_source=scoped.source)))
+            bound = await session.scalar(original.where(completed_actor_message(
+                setting_source=scoped.source, speech_origins=origins,
+            )))
             if bound and scoped.source in (bound.context_sources or []):
                 reply = bound
     if not reply:
@@ -484,7 +601,7 @@ async def _reply(
             remember_self_statements(
                 data_dir=data_dir, reply_text=text, actor_id=window.actor_id, subject_id=subject_id,
                 is_group=False, now=reply.delivery_confirmed_at or reply.created_at, source_message_id=reply.id,
-                setting_source=scoped.source if scoped else None,
+                setting_source=scoped.source if scoped else shared_scope(origins),
             )
         return
     _record_draft(data_dir, subject_id, packet, text)
@@ -497,6 +614,7 @@ async def _reply(
             job.id, await _acknowledged(session, data_dir), message_id, incoming=False,
             prior_chars=prior_chars, group_sources=await _group_sources(session, window, subject_id, data_dir),
             spoken_at=reply.delivery_confirmed_at or reply.created_at,
+            statement_scope=shared_scope(origins),
         ),
     )
     if result.errors:

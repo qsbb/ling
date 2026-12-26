@@ -4301,7 +4301,7 @@ class InboundBridge:
                         and current.platform_reference == (pilot.target if pilot else envelope.window_ref)
                     )
                     if window_matches and current:
-                        from ling.kernel.pending_reply import uses_projection
+                        from ling.kernel.pending_reply import needs_recheck
 
                         refs = await self._session.scalar(select(Message.context_sources).where(
                             Message.turn_id == turn_id, Message.window_id == current.id,
@@ -4310,7 +4310,7 @@ class InboundBridge:
                         ).order_by(Message.sequence.desc()).limit(1))
                         if projection is not None and projection != (current.id, tuple(refs or ())):
                             return False
-                        if refs and uses_projection(refs):
+                        if refs and needs_recheck(refs):
                             projection = current.id, tuple(refs)
                             if not await projection_allowed():
                                 return False

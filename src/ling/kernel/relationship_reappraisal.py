@@ -95,10 +95,10 @@ async def starting_point(
 
 
 async def receipt_for_turn(
-    db: AsyncSession, *, window: Window, turn_id: str, reply_id: str | None = None,
+    db: AsyncSession, *, window: Window, turn_id: str, reply_id: str | None = None, include_speech: bool = False,
 ) -> Message | None:
     query = select(Message).where(
-        Message.window_id == window.id, Message.turn_id == turn_id, review.authored_receipt(),
+        Message.window_id == window.id, Message.turn_id == turn_id, review.authored_receipt(include_speech=include_speech),
     )
     if reply_id:
         query = query.where(Message.id == reply_id)
