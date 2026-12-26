@@ -429,6 +429,8 @@ async def session(ws, surface: Surface, journal: Journal, executor: ThreadPoolEx
     protocol = getattr(ws, "subprotocol", None)
     frames = protocol == c.V2_FRAMES
     v2 = frames or protocol == c.V2_PROTOCOL
+    if not frames and surface.scope.guarded_copy:
+        raise ValueError("服务尚未支持带原件保护的副本引导")
     if not v2 and surface.scope.artifact:
         raise ValueError("服务尚未提供成果核对，无法共享该范围")
     await send(

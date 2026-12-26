@@ -168,6 +168,7 @@ async def status(
         if result.scope:
             result.scope.artifact = None
             result.scope.project = None
+            result.scope.guarded_copy = None
         for item in result.grants:
             if (
                 item.scope.artifact
@@ -176,6 +177,7 @@ async def status(
             ):
                 item.scope.artifact = None
                 item.scope.project = None
+                item.scope.guarded_copy = None
                 item.remember_until = None
                 item.available, item.reason = False, "needs_v2"
     return result
@@ -528,6 +530,7 @@ async def computer_socket(ws: WebSocket) -> None:
         async with asyncio.timeout(HEARTBEAT_TTL.total_seconds()):
             hello = c.Hello.model_validate(await read_json(ws))
             ex.require((hello.version == "computer.v2") == v2)
+            ex.require(not hello.scope.guarded_copy or frames)
         async with session_scope() as db:
             device = await lock_device(db, settings.actor_id)
             ex.require(

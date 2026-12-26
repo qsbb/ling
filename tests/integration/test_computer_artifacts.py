@@ -301,3 +301,33 @@ async def test_reject_invented_or_unrequested_local_version_confirmation(export,
     )
     assert (await wire.read())["type"] == "websocket.close"
     assert not (await wire.detail(run)).get("outcome")
+
+
+@pytest.mark.parametrize("negotiated", [False, True])
+async def test_guided_copy_only_reports_protection_to_the_negotiated_owner_view(
+    logged_in, negotiated
+):
+    pair = await logged_in.client.put(DESK + "/pair", json={"name": "演练电脑"})
+    wire = Wire(logged_in, pair.json()["token"], {**SCOPE, "guarded_copy": True})
+    try:
+        protocol = c.V2_FRAMES if negotiated else c.V2_PROTOCOL
+        assert (await wire.open(protocols=[protocol]))["subprotocol"] == protocol
+        await wire.send(
+            dict(type="hello", version="computer.v2", arbitration="desktop.v1", scope=wire.scope)
+        )
+        if not negotiated:
+            assert (await wire.read())["type"] == "websocket.close"
+            return
+        wire.epoch = (await wire.recv("welcome"))["epoch"]
+        await wire.pulse()
+        await wire.until(lambda data: data["ready"])
+        assert not (await wire.status())["scope"].get("guarded_copy")
+        assert (await logged_in.client.put(DESK + "/control", json={"paused": False})).is_success
+        wire.http.headers["Accept"] = c.V2_MEDIA
+        assert (await wire.grant(mode="operate"))["scope"]["guarded_copy"]
+        assert (await wire.status())["scope"]["guarded_copy"]
+        wire.http.headers["Accept"] = "application/json"
+        old = (await wire.status())["grants"][0]
+        assert not old["scope"].get("guarded_copy") and not old["available"]
+    finally:
+        await wire.close()

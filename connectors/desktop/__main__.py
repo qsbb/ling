@@ -10,6 +10,7 @@ import ipaddress
 import logging
 import os
 import sys
+from contextlib import ExitStack
 from pathlib import Path
 
 import httpx
@@ -63,26 +64,44 @@ def _computer(endpoint: str, token: str, args: argparse.Namespace) -> None:
     from connectors.desktop.computer_surface import Unavailable
     from connectors.desktop.computer_windows import WindowsSurface
 
-    try:
-        surface = WindowsSurface.select(
-            args.computer,
-            args.pixels,
-            args.copy_target,
-            args.application,
-            original=args.original,
-            verify_format=args.verify_format,
-            project=args.project,
-            base=args.base_version,
-        )
-    except ImportError:
-        raise ManualSelectionError(
-            '需要安装电脑控制依赖，请运行 py -m pip install ".[computer-use]"'
-        ) from None
-    except (Unavailable, ValueError, EOFError, OSError):
-        raise ManualSelectionError("未开始共享，请检查交互桌面、窗口选择和输出位置") from None
-    root = Path(os.environ.get("LOCALAPPDATA") or Path.home()) / "Ling" / "computer"
-    namespace = hashlib.sha256((endpoint + "\n" + token).encode()).hexdigest()
-    asyncio.run(run(endpoint, token, surface, Journal(root / namespace / "receipts.sqlite3")))
+    with ExitStack() as lifetime:
+        prepared = None
+        if args.guided_export:
+            from connectors.desktop.computer_export import Export
+            from connectors.desktop.computer_win32 import Native
+
+            try:
+                if not Native().available():
+                    raise ValueError("请先进入未锁屏的 Windows 交互桌面")
+                task = Export.ask(args.guided_export, args.project, args.base_version)
+                prepared = lifetime.enter_context(task.prepare())
+            except ValueError as exc:
+                raise ManualSelectionError(str(exc)) from None
+            except (EOFError, OSError):
+                raise ManualSelectionError(
+                    "未开始共享。请检查原件是否被占用、目录是否可用，副本与导出需使用新位置。"
+                ) from None
+        try:
+            surface = WindowsSurface.select(
+                args.computer,
+                args.pixels,
+                args.copy_target,
+                args.application,
+                original=args.original,
+                verify_format=args.verify_format,
+                project=None if prepared else args.project,
+                base=None if prepared else args.base_version,
+                prepared=prepared,
+            )
+        except ImportError:
+            raise ManualSelectionError(
+                '需要安装电脑控制依赖，请运行 py -m pip install ".[computer-use]"'
+            ) from None
+        except (Unavailable, ValueError, EOFError, OSError):
+            raise ManualSelectionError("未开始共享，请检查交互桌面、窗口选择和输出位置") from None
+        root = Path(os.environ.get("LOCALAPPDATA") or Path.home()) / "Ling" / "computer"
+        namespace = hashlib.sha256((endpoint + "\n" + token).encode()).hexdigest()
+        asyncio.run(run(endpoint, token, surface, Journal(root / namespace / "receipts.sqlite3")))
 
 
 def _local_version(args: argparse.Namespace) -> None:
@@ -176,6 +195,11 @@ def main() -> int:
     parser.add_argument("--copy-target", type=Path, help="用于核实副本的新文件绝对路径")
     parser.add_argument("--original", type=Path, help="只读核对的本机原件路径")
     parser.add_argument(
+        "--guided-export",
+        choices=["png", "json", "text"],
+        help="在 Windows 本机准备独立工作副本，保护原件并核对导出",
+    )
+    parser.add_argument(
         "--verify-format", choices=["png", "json", "text"], help="同时核对新文件格式和原件版本"
     )
     parser.add_argument(
@@ -200,6 +224,19 @@ def main() -> int:
         "--record-change", action="store_true", help="以 --base-version 为核对起点登记本机另选原件"
     )
     args = parser.parse_args()
+    if args.guided_export and (
+        args.computer not in {"window", "desktop"}
+        or args.original
+        or args.prepare_copy
+        or args.copy_target
+        or args.verify_format
+        or args.list_versions
+        or args.record_change
+        or args.restore_version is not None
+        or args.compare_version is not None
+        or args.verify_copy
+    ):
+        parser.error("副本引导仅适用于窗口或专用桌面。请在引导中指定文件，不要混用本机版本命令")
     if (
         args.prepare_copy
         or args.list_versions
@@ -218,8 +255,10 @@ def main() -> int:
         return 0
     if args.base_version is not None and not args.project:
         parser.error("选择起始版本时需要 --project")
-    if args.project and not (
-        args.computer and args.original and args.copy_target and args.verify_format
+    if (
+        args.project
+        and not args.guided_export
+        and not (args.computer and args.original and args.copy_target and args.verify_format)
     ):
         parser.error("使用版本库时请同时启用原件和导出格式核对")
     if not args.url:

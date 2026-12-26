@@ -22,6 +22,7 @@ export interface UseScope {
   pixels: boolean;
   verify_copy: boolean;
   artifact?: FileFormat | null;
+  guarded_copy?: true | null;
   project?: { project_ref: string; base: number } | null;
 }
 export interface UseGrant {

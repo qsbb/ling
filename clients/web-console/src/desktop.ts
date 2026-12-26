@@ -605,9 +605,12 @@ export function launchCommand(
   url: string,
   kind: 'notepad' | import('./computerUse').UseScope['kind'] = 'notepad',
   pixels = false,
+  guidedExport: import('./computerUse').FileFormat | '' = '',
 ): string {
   const target = kind === 'notepad' ? '.' : '".[computer-use]"';
   const scope = kind === 'notepad' ? '' : ' --computer ' + kind;
-  const image = pixels && (kind === 'window' || kind === 'desktop') ? ' --pixels' : '';
-  return `py -m pip install ${target}\npy -m connectors.desktop --url ${url || 'https://你的-ling-地址'}${scope}${image}`;
+  const selectable = kind === 'window' || kind === 'desktop';
+  const image = pixels && selectable ? ' --pixels' : '';
+  const guided = guidedExport && selectable ? ' --guided-export ' + guidedExport : '';
+  return `py -m pip install ${target}\npy -m connectors.desktop --url ${url || 'https://你的-ling-地址'}${scope}${image}${guided}`;
 }

@@ -246,13 +246,21 @@ describe('Windows 桌面任务（真实浏览器）', () => {
       expect(await command.innerText()).not.toContain('--computer');
       await mode.selectOption('window');
       await page.getByLabel('支持画面操作').check();
+      const guide = page.getByLabel('副本引导');
+      expect(await guide.inputValue()).toBe('');
+      await guide.selectOption('png');
+      expect(await command.innerText()).toContain('--guided-export png');
+      await page.getByText(/请只在应用中打开副本/).waitFor();
       expect(await command.innerText()).toContain('".[computer-use]"');
       expect(await command.innerText()).toContain('--computer window --pixels');
       expect(await command.innerText()).not.toContain(await token.innerText());
       await mode.selectOption('field');
+      expect(await guide.count()).toBe(0);
       expect(await command.innerText()).toMatch(/--computer field$/);
       await mode.selectOption('desktop');
       expect(await command.innerText()).toContain('--computer desktop --pixels');
+      await guide.selectOption('json');
+      expect(await command.innerText()).toMatch(/--guided-export json$/);
       const overflow = await overflowOf(page);
       expect(overflow.doc, `${viewport.width}px 横向溢出：${overflow.offenders.join(', ')}`).toBeLessThanOrEqual(1);
     }
@@ -563,7 +571,7 @@ describe('电脑操作与配对页', () => {
     it('原件、格式和内容分别核对，验收后等待文件复核，宽度 ' + width, async ctx => {
       if (skip(ctx)) return;
       const scope = { scope_ref: 'selected', kind: 'window', label: '示例图纸',
-        actions: ['invoke'], pixels: false, verify_copy: false, artifact: 'png', project:{project_ref:'studio',base:7} };
+        actions: ['invoke'], pixels: false, verify_copy: false, artifact: 'png', guarded_copy:true, project:{project_ref:'studio',base:7} };
       const grant = { id: 'g', revision: 1, scope, purposes: ['manual'], mode: 'operate',
         pixels: false, confirm_input: false, expires_at: null, available: true, reason: '' };
       let runs: Record<string, unknown>[] = [];
@@ -589,6 +597,7 @@ describe('电脑操作与配对页', () => {
         },
       });
       const area = page.getByTestId('computer-use');
+      await area.getByText(/原件受到写入保护/).waitFor();
       await area.getByLabel('目标',{exact:true}).fill('给东岸渡口加标记');
       expect(await area.getByLabel('如何核实').inputValue()).toBe('artifact');
       await area.getByRole('button',{name:'开始任务'}).click();

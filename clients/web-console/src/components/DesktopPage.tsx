@@ -30,7 +30,7 @@ import { ApiError, api } from '../api';
 import { navigate, useLocationHref } from '../route';
 import { PageTabs } from './PageTabs';
 import { ComputerUsePanel, useComputerStatus } from './ComputerUsePanel';
-import { scopeKinds, type UseScope } from '../computerUse';
+import { formats, scopeKinds, type FileFormat, type UseScope } from '../computerUse';
 import { copyPlainText } from '../clipboard';
 import {
   DESKTOP_POLL_MS,
@@ -217,9 +217,10 @@ function CompanionLaunch({ url, pairing = false, computer = false }: {
   type Kind = UseScope['kind'] | 'notepad';
   const [kind, setKind] = useState<Kind>(pairing && !computer ? 'notepad' : 'field');
   const [pixels, setPixels] = useState(false);
+  const [guidedExport, setGuidedExport] = useState<FileFormat | ''>('');
   const { copied, copy } = useCopy();
   const canUseImages = kind === 'window' || kind === 'desktop';
-  const command = launchCommand(url, kind, pixels);
+  const command = launchCommand(url, kind, pixels, guidedExport);
   return <div className="desktop-form">
     <div className="cu-options">
       <label>{pairing ? '启动方式' : '共享范围'}
@@ -228,6 +229,13 @@ function CompanionLaunch({ url, pairing = false, computer = false }: {
           {Object.entries(scopeKinds).map(([key, label]) => <option key={key} value={key}>{label}</option>)}
         </select>
       </label>
+      {canUseImages && <label>副本引导
+        <select className="desktop-field__input" value={guidedExport}
+          onChange={e => setGuidedExport(e.target.value as FileFormat | '')}>
+          <option value="">不启用</option>
+          {Object.entries(formats).map(([key, label]) => <option key={key} value={key}>导出 {label}</option>)}
+        </select>
+      </label>}
       {canUseImages && <label><input type="checkbox" checked={pixels}
         onChange={e => setPixels(e.target.checked)} />支持画面操作</label>}
     </div>
@@ -238,7 +246,9 @@ function CompanionLaunch({ url, pairing = false, computer = false }: {
     </div>
     {copied?.startsWith('failed:') && <p className="desktop-inline-error">请手动选中上面的命令复制。</p>}
     {kind !== 'notepad' && <p className="desktop-card__note">在本机选定范围并切到目标窗口，再到「桌面 → 电脑操作」授权。远程连接请使用 HTTPS。</p>}
-    {canUseImages && <p className="desktop-card__note">要核对副本，请在命令末尾加上 --copy-target 和尚不存在的本机文件绝对路径。</p>}
+    {canUseImages && <p className="desktop-card__note">{guidedExport
+      ? '到 Windows 终端选择原件、工作副本和导出位置。引导会新建副本，退出伴生端前限制原件写入。请只在应用中打开副本。'
+      : '只核对是否生成副本时，可在命令末尾加上 --copy-target 和新文件绝对路径。要保护原件并验收内容，请选择副本引导。'}</p>}
     {kind === 'desktop' && <p className="desktop-card__note">专用桌面请使用隔离会话。</p>}
   </div>;
 }

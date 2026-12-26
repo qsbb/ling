@@ -206,6 +206,7 @@ class WindowsSurface:
         verify_format: c.OutputFormat | None = None,
         project: Path | None = None,
         base: int | None = None,
+        prepared: ArtifactWitness | None = None,
     ):
         if sys.platform != "win32":
             raise OSError("需要 Windows 交互桌面")
@@ -269,7 +270,20 @@ class WindowsSurface:
         if approved:
             actions.append("launch")
         witness: CopyWitness | ArtifactWitness | None
-        if original and output and verify_format:
+        if prepared:
+            if (
+                kind == "field"
+                or original
+                or output
+                or verify_format
+                or project
+                or base is not None
+            ):
+                raise ValueError("请单独使用副本引导")
+            witness = prepared
+            verify_format = prepared.format
+            print("原件保护中。请确认选中的是工作副本所在的窗口。")
+        elif original and output and verify_format:
             witness = ArtifactWitness(original, output, verify_format)
             print(
                 "将读取本机已选原件与新输出，检查原件是否变化和导出格式。请只在独立工作副本中编辑。"
@@ -293,6 +307,8 @@ class WindowsSurface:
                 actions=actions,
                 verify_copy=isinstance(witness, CopyWitness),
                 artifact=verify_format,
+                guarded_copy=True if prepared else None,
+                project=prepared.base if prepared else None,
             )
         )
         if kind != "field":

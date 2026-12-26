@@ -105,10 +105,13 @@ class Scope(Strict):
     verify_copy: StrictBool = False
     artifact: OutputFormat | None = None
     project: ProjectBase | None = None
+    guarded_copy: StrictBool | None = None
 
     @model_validator(mode="after")
     def supported(self) -> Self:
         actions = set(self.actions)
+        if self.guarded_copy is not None and (not self.guarded_copy or not self.artifact):
+            raise ValueError("原件保护需要指定导出文件格式")
         if self.project and not self.artifact:
             raise ValueError("本机版本库需要原件与导出核对")
         if self.artifact and (self.kind == "field" or self.verify_copy):

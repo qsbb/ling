@@ -342,6 +342,14 @@ describe('杂项', () => {
     expect(command).not.toMatch(/[A-Za-z0-9_-]{43}/);
   });
 
+  it('只有窗口和专用桌面提供本机副本引导，命令不带文件路径', () => {
+    const url = 'https://ling.example';
+    expect(launchCommand(url, 'field', true, 'png')).toMatch(/--computer field$/);
+    expect(launchCommand(url, 'notepad', false, 'json')).not.toContain('guided-export');
+    expect(launchCommand(url, 'desktop', false, 'text')).toMatch(/--computer desktop --guided-export text$/);
+    expect(launchCommand(url, 'window', true, 'png')).toMatch(/--computer window --pixels --guided-export png$/);
+  });
+
   it('地址缺失时给占位符，不编一个域名', () => {
     expect(launchCommand('')).toContain('你的-ling-地址');
   });
