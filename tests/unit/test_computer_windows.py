@@ -538,7 +538,7 @@ def test_screenshot_rechecks_window_after_capture_including_new_children(editor,
     assert raised.value.reason == ("private" if change == "private" else "target_changed")
 
 
-@pytest.mark.parametrize("change", ["private", "read_only"])
+@pytest.mark.parametrize("change", ["private", "read_only", "disabled", "replaced"])
 def test_field_protection_changes_during_the_last_local_readback(editor, change):
     surface, node, watch, action = editor
     before = surface.capture(watch)
@@ -550,6 +550,10 @@ def test_field_protection_changes_during_the_last_local_readback(editor, change)
         def CurrentValue(self):
             if change == "private":
                 node.element_info.element.CurrentIsPassword = True
+            elif change == "disabled":
+                node.is_enabled = lambda: False
+            elif change == "replaced":
+                node.element_info.runtime_id = (17, 7)
             else:
                 self.CurrentIsReadOnly = True
             return "原稿"
@@ -668,3 +672,88 @@ def test_partial_edit_uses_only_the_snapshot_that_passed_its_protection_checks(e
     with pytest.raises(Partial):
         surface.execute(before, action, watch, lambda: True)
     assert reads == ["原稿", watch.value[:1]]
+
+
+@pytest.mark.parametrize("kind", ["type_text", "key"])
+def test_focus_moves_during_ime_query_before_first_key(editor, kind):
+    surface, node, watch, original = editor
+    watch = share_window(surface, watch, "operate")
+    before = surface.capture(watch)
+
+    def composition():
+        node.focused = False
+        return None
+
+    node.GetActiveComposition = composition
+    surface.native._send = lambda events: pytest.fail("input went to a different control")
+    surface.native._keys = Native._keys.__get__(surface.native)
+    surface.native.keys = Native.keys.__get__(surface.native)
+    action = (
+        c.Edit(kind="type_text", target_ref=original.target_ref, text="东")
+        if kind == "type_text"
+        else c.Key(kind="key", key="Enter", target_ref=original.target_ref)
+    )
+    with pytest.raises(NotCalled):
+        surface.execute(before, action, watch, lambda: True)
+
+
+@pytest.mark.parametrize("change", ["disabled", "replaced", "private", "renamed", None])
+def test_invoke_rechecks_button_after_provider_lookup(editor, monkeypatch, change):
+    surface, node, watch, _ = editor
+    watch = share_window(surface, watch, "operate")
+    surface.scope = surface.scope.model_copy(update={"actions": ["invoke"]})
+    node.element_info.control_type = "Button"
+    node.element_info.name = "选" * 161 + "预览"
+    calls = []
+    button = SimpleNamespace(Invoke=lambda: calls.append(1))
+    node.iface_invoke = button
+    before = surface.capture(watch)
+    target = before.targets[0]
+    assert "invoke" in target.actions
+    action = c.Invoke(kind="invoke", target_ref=target.target_ref)
+
+    def lookup(self):
+        if change == "disabled":
+            node.is_enabled = lambda: False
+        if change == "replaced":
+            node.element_info.runtime_id = (14, 9)
+        if change == "private":
+            node.element_info.element.CurrentIsPassword = True
+        if change == "renamed":
+            node.element_info.name = "选" * 161 + "保存"
+        return button
+
+    monkeypatch.setattr(type(node), "iface_invoke", property(lookup), raising=False)
+    if change:
+        with pytest.raises(NotCalled):
+            surface.execute(before, action, watch, lambda: True)
+        assert not calls
+    else:
+        surface.execute(before, action, watch, lambda: True)
+        assert calls == [1]
+
+
+@pytest.mark.parametrize("changed", [True, False])
+def test_enter_requires_same_text_after_ime_lookup(editor, changed):
+    surface, node, watch, original = editor
+    watch = share_window(surface, watch, "operate")
+    node.iface_value.CurrentValue = "岸" * 1024 + "东"
+    before = surface.capture(watch)
+    sent = []
+
+    def composition():
+        if changed:
+            node.iface_value.CurrentValue = "岸" * 1024 + "西"
+        return None
+
+    node.GetActiveComposition = composition
+    surface.native.keys = Native.keys.__get__(surface.native)
+    surface.native._keys = lambda pairs: sent.append(1)
+    key = c.Key(kind="key", key="Enter", target_ref=original.target_ref)
+    if changed:
+        with pytest.raises(NotCalled):
+            surface.execute(before, key, watch, lambda: True)
+        assert not sent
+    else:
+        surface.execute(before, key, watch, lambda: True)
+        assert sent == [1]

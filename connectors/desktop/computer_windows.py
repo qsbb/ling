@@ -623,11 +623,35 @@ class WindowsSurface:
             self.started[proc.pid] = psutil.Process(proc.pid).create_time()
         else:
             node = scene.nodes[action.target_ref]
-            if not public(node.element_info) or stable_id(win, node) != action.target_ref:
+
+            def selected(*, check_state: bool = False) -> bool:
+                # Provider lookups can block while the application replaces a control.
+                try:
+                    if check_state:
+                        if not public(node.element_info):
+                            return False
+                        # Compare the full label and value, including suffixes
+                        # omitted from the model view. Typed text changes as we go.
+                        text, _ = value_of(node, allow_read_only=True)
+                        state = signature(
+                            scene.document,
+                            action.target_ref,
+                            node.element_info.name,
+                            text,
+                            node.is_enabled(),
+                            node.has_keyboard_focus(),
+                        )
+                        if state != scene.target(action.target_ref).state_ref:
+                            return False
+                    return node.is_enabled() and stable_id(win, node) == action.target_ref
+                except Exception:
+                    return False
+
+            if not selected():
                 raise NotCalled
             if isinstance(action, c.Invoke):
                 invoke = node.iface_invoke
-                if not current():
+                if not selected(check_state=True) or not current():
                     raise NotCalled
                 invoke.Invoke()
             elif isinstance(action, c.Edit) and action.kind == "set_value":
@@ -637,11 +661,10 @@ class WindowsSurface:
                     value is None
                     or not writable
                     or iface is None
-                    or not node.is_enabled()
                     or (node.has_keyboard_focus() and composing(node.element_info))
                     or scene.nodes.get("before:" + action.target_ref) != iface.CurrentValue
-                    or not public(node.element_info)
                     or _writable(iface) is not True
+                    or not selected()
                     or not current()
                 ):
                     raise NotCalled
@@ -654,8 +677,7 @@ class WindowsSurface:
                     try:
                         if (
                             not node.has_keyboard_focus()
-                            or not node.is_enabled()
-                            or stable_id(win, node) != action.target_ref
+                            or not public(node.element_info)
                             or composing(node.element_info)
                         ):
                             return False
@@ -664,7 +686,11 @@ class WindowsSurface:
                             had_value = "before:" + action.target_ref in scene.nodes
                             if not writable or (had_value and interface is None):
                                 return False
-                        return current()
+                        return (
+                            selected(check_state=isinstance(action, c.Key))
+                            and node.has_keyboard_focus()
+                            and current()
+                        )
                     except Exception:
                         # Provider errors between two events must stop a partial input.
                         return False
