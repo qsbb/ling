@@ -186,7 +186,9 @@ class ActivityService:
         await self._session.flush()
         return self._view(row)
 
-    async def accept_intent(self, item, *, now: datetime, reason: str | None = None, enqueue: bool = True) -> str:
+    async def accept_intent(
+        self, item, *, now: datetime, reason: str | None = None, enqueue: bool = True, inspiration: dict | None = None,
+    ) -> str:
         """Register the activity and its first decision alongside the intent handoff."""
         row = ActivityRow(
             id=new_id("act"), intent_id=item.intent_id, actor_id=self._actor_id, kind="independent",
@@ -195,6 +197,10 @@ class ActivityService:
             source_event_ids=[f"intent:{item.intent_id}", item.source_ref],
             checkpoint={"outcome": reason} if reason else {"goal": item.goal, "step": 0},
         )
+        if inspiration is not None:
+            if reason or item.visibility != "actor_private" or item.window_id or item.subject_id:
+                raise InvalidTransition("私人创作只能由角色自行发起")
+            row.checkpoint = {**row.checkpoint, "inspiration": inspiration}
         self._session.add(row)
         if not reason and enqueue:
             self._session.add(OutboxEvent(id=f"step_{row.id}_0", topic="activity.intent.step",

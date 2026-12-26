@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -182,6 +182,8 @@ async def available(
     observation_refs: dict[str, str] = {}
     association_refs: dict[str, str] = {}
     motive_refs: dict[str, str] = {}
+    at = now or utcnow()
+    thought_policy = None
     for key, digest in sorted(sources.items()):
         kind, _, ident = key.partition(":")
         if kind == "observation":
@@ -195,9 +197,14 @@ async def available(
             continue
         if kind == "private_thought":
             from ling.infra.solitude import SolitudeReflection
+            from ling.kernel.solitude import config
 
+            if thought_policy is None:
+                thought_policy = await config(db, settings)
             row = await db.get(SolitudeReflection, ident, populate_existing=True, with_for_update=lock)
             if (not row or row.actor_id != settings.actor_id or not row.text
+                    or row.persona_id != thought_policy.persona_id
+                    or not at - timedelta(days=thought_policy.memory.max_retention_days) <= row.created_at <= at
                     or thought_digest(row.activity_id, row.kind, row.text) != digest):
                 return False
             continue
@@ -224,7 +231,6 @@ async def available(
             return False
         if not material or material.digest != digest:
             return False
-    at = now or utcnow()
     if motive_refs:
         from ling.kernel.life_motives import provenance_current
 

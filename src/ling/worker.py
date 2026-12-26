@@ -5156,12 +5156,15 @@ async def handle_intent_tick(payload: dict) -> None:
     from ling.kernel.activity_continuity import pause_stranded_activities
     from ling.kernel.independent_activity import reconcile_desktop
     from ling.kernel.intent_handoff import handoff_due
+    from ling.kernel.life_creation import resume_paused
 
     async with session_scope() as session:
-        actor, now = get_settings().actor_id, utcnow()
+        settings = get_settings()
+        actor, now = settings.actor_id, utcnow()
         await reconcile_desktop(session, actor=actor, now=now)
         await reconcile_computer(session, get_settings(), now)
         await pause_stranded_activities(session, actor=actor, now=now)
+        await resume_paused(session, settings, now)
         await handoff_due(session, actor_id=actor, now=now, limit=int(payload.get("limit") or 20))
 
 

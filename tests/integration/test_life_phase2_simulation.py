@@ -41,15 +41,17 @@ def local(day, zone, hour, minute=0):
 
 async def ready_day(settings, logged_in, day, zone):
     before, until = plan_day_window(day, zone)
+    plan_id = f"life-phase2-{day}"
     async with session_scope() as db:
         await save_user_timezone(db, subject_id=logged_in.subject_id, raw=zone)
         await AgendaService(db, actor_id=settings.actor_id).set_routine(
             timezone=zone, wake_minute=8*60, rest_minute=22*60,
         )
         db.add(DayPlanRow(
-            id=f"life-phase2-{day}", actor_id=settings.actor_id, plan_day=day, timezone=zone,
+            id=plan_id, actor_id=settings.actor_id, plan_day=day, timezone=zone,
             window_start_at=before, window_end_at=until, state="ready", revision=1,
         ))
+    return plan_id
 
 
 async def persona(client, wording):

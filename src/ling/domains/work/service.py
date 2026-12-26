@@ -287,6 +287,7 @@ async def create(
     *,
     message=None,
     segment=None,
+    inspiration=None,
     timezone="UTC",
     now=None,
 ):
@@ -300,6 +301,9 @@ async def create(
         fields.pop("require_job")
     if not req.checks:
         fields.pop("checks")
+    if inspiration is not None:
+        ensure(segment and not subject and not req.window_id and not message and req.delivery == "none")
+        fields["inspiration"] = inspiration
     fp = digest(fields)
     old = await db.scalar(
         select(WorkRow).where(WorkRow.actor_id == actor, WorkRow.request_key == scope)
@@ -339,6 +343,8 @@ async def create(
         "missed": req.missed,
         "start": req.due.isoformat() if req.due else None,
     }
+    if inspiration is not None:
+        source["inspiration"] = inspiration
     if req.window_id:
         win = await private(db, actor, subject, req.window_id)
         ensure(win, "需要有效的本人私聊")

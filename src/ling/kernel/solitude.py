@@ -86,7 +86,7 @@ async def menu(
 ) -> Menu:
     persona = await PersonaService(db).get_or_none(PersonaIdSnapshot(cfg.persona_id))
     prior = await notes.current(
-        db, settings, cfg, now, validate=lambda refs: originals.available(db, settings, refs),
+        db, settings, cfg, now, validate=lambda refs: originals.available(db, settings, refs, now=now),
         shelved_due=lambda since: _on_later_day(db, since, now),
     )
     # Never truncate dependencies to make room for a new interpretation.
@@ -175,7 +175,7 @@ async def _eligible(
     cfg = await config(db, settings)
     if (cfg.reflection_mode not in {"explicit", "follow"} or cfg.memory.max_injected_memories <= 0
             or not await same_menu(db, settings, cfg, selected, writing=writing)
-            or not await originals.available(db, settings, sources, lock=writing)):
+            or not await originals.available(db, settings, sources, lock=writing, now=selected.observed)):
         return None
     return cfg
 
@@ -267,6 +267,7 @@ GAP_PROMPT = (
 MOTIVES_PROMPT = (
     "\nmotives 里面每一件是你本人当前的牵挂或顾虑，不是要做的事、权限或往事。可以同时在意几件，"
     "也可以在两个想法之间停一会儿；没选中的事情不因此结束。"
+    '想略过只回 {"decision":"pass","basis":[]}，不附 note。'
     '确实值得跨日留住一句才用 {"decision":"remember_motive","note":"…","basis":[]}；'
     "用 revise_motive 以及 motives 本轮 id ref、note 和 basis 改口；两种都可写 tension 一句取舍或顾虑。"
     "shelve_motive 是暂放到另一自然时刻，satisfy_motive 是对自己觉得够了，drop_motive 是不再想继续："

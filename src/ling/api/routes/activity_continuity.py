@@ -12,14 +12,16 @@ from ling.api.errors import LingError, not_found
 from ling.api.guards import OwnerAuth, OwnerWrite, OwnerWriteAction
 from ling.contracts.v1 import ErrorCode
 from ling.domains.activity.service import InvalidTransition
+from ling.domains.desktop import local_workshop
 from ling.domains.desktop import service as desktop
 from ling.domains.understanding import motives
 from ling.domains.understanding import solitude as thoughts
+from ling.domains.work import service as work
 from ling.infra.models import ActivityCompletionNotice as Notice
 from ling.infra.models import utcnow
 from ling.kernel import activity_continuity as continuity
 from ling.kernel import activity_device_review as device_review
-from ling.kernel import life_motives, solitude, solitude_sources
+from ling.kernel import life_creation, life_motives, solitude, solitude_sources
 from ling.settings.window_policy import lock_dialogue_config
 
 router = APIRouter(tags=["activity"])
@@ -111,8 +113,57 @@ class LifeMotiveView(BaseModel):
     source_types: list[str]
 
 
+class PrivateDraft(BaseModel):
+    activity_id: str
+    version: int
+    title: str
+    started_at: AwareDatetime | None
+    state: str
+
+
+@router.get("/life/drafts")
+async def list_private_drafts(
+    auth: OwnerAuth, session: DbSession, settings: SettingsDep, response: Response,
+) -> list[PrivateDraft]:
+    response.headers["Cache-Control"] = "no-store"
+    result = []
+    for row, text in await life_creation.owner_drafts(session, settings, utcnow()):
+        heading = text.lstrip().splitlines()[0]
+        title = heading.lstrip("# ").strip()[:48] if heading.startswith("#") else ""
+        result.append(PrivateDraft(
+            activity_id=row.id, version=row.checkpoint["step"], title=title or "未题名的私稿",
+            started_at=row.started_at, state=row.state,
+        ))
+    return result
+
+
+@router.get("/life/drafts/{activity_id}")
+async def read_private_draft(
+    activity_id: str, version: Annotated[int, Query(ge=0)], auth: OwnerAuth,
+    session: DbSession, settings: SettingsDep, response: Response,
+) -> dict[str, str]:
+    response.headers["Cache-Control"] = "no-store"
+    rows = await life_creation.owner_drafts(session, settings, utcnow(), activity_id=activity_id)
+    if not rows or rows[0][0].checkpoint["step"] != version:
+        raise not_found("私稿已变化或不可用")
+    return {"text": rows[0][1]}
+
+
+class PrivateCreationOptions(BaseModel):
+    """Local configuration only. A worker decision and a saved work require their own evidence."""
+
+    autonomous_life: bool
+    motives: bool
+    automatic_memory: bool
+    reflection: bool
+    action: bool
+    ongoing: bool
+    workshop: bool
+
+
 class LifeMotivesView(BaseModel):
     enabled: bool
+    creation: PrivateCreationOptions
     items: list[LifeMotiveView]
 
 
@@ -136,14 +187,24 @@ async def list_motives(
 ) -> LifeMotivesView:
     response.headers["Cache-Control"] = "no-store"
     cfg = await solitude.config(session, settings)
+    _, policy = await work.policy(session, settings.actor_id)
+    options = PrivateCreationOptions(
+        autonomous_life=settings.autonomous_life_enabled,
+        motives=settings.life_motives_enabled,
+        automatic_memory=life_motives.can_retain(cfg),
+        reflection=cfg.reflection_mode in {"follow", "explicit"},
+        action=cfg.resolve_profile("life.action").usable,
+        ongoing=policy.enabled,
+        workshop=local_workshop.writable(settings.data_dir, settings.actor_id),
+    )
     if not life_motives.enabled(settings) or not life_motives.can_retain(cfg):
-        return LifeMotivesView(enabled=False, items=[])
+        return LifeMotivesView(enabled=False, creation=options, items=[])
     now = utcnow()
     rows = await motives.live_rows(
         session, actor=settings.actor_id, persona=cfg.persona_id,
         since=now - timedelta(days=cfg.memory.max_retention_days),
     )
-    return LifeMotivesView(enabled=True, items=[
+    return LifeMotivesView(enabled=True, creation=options, items=[
         _motive_view(row) for row in rows if row.sources and row.updated_at <= now
         and await solitude_sources.available(session, settings, row.sources, now=now) is True
     ])

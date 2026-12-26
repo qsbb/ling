@@ -18,6 +18,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 MAX_BYTES = 8192
+INVENTORY_LIMIT = 48
 _ACTIONS = {"open_work", "save_work", "check_python"}
 _NAME = re.compile(r"work-[a-f0-9]{24}\.(?:md|py)")
 _DERIVED_NAME = re.compile(r"derived-[a-f0-9]{24}\.md")
@@ -124,7 +125,7 @@ def _inventory(directory: int) -> list[str]:
             info = entry.stat(follow_symlinks=False)
             if stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and info.st_size <= MAX_BYTES:
                 versions.append((info.st_mtime_ns, entry.name))
-        return [name for _, name in sorted(versions, reverse=True)[:48]]
+        return [name for _, name in sorted(versions, reverse=True)[:INVENTORY_LIMIT]]
 
 
 def _read(directory: int, file: str, *, derived: bool = False) -> bytes:
@@ -158,10 +159,10 @@ def read_work(root: Path, actor: str, file: str) -> dict:
         return _receipt(file, _read(folder, file))
 
 
-def saved_text(root: Path, actor: str, file: str, digest: str) -> str:
+def saved_text(root: Path, actor: str, file: str, digest: str, *, derived: bool = False) -> str:
     """Owner readback of the exact committed version, without expanding model context."""
     with _desk(root, actor) as folder:
-        data = _read(folder, file)
+        data = _read(folder, file, derived=derived)
     if hashlib.sha256(data).hexdigest() != digest:
         raise WorkVersionConflict("作品版本已变化")
     return data.decode("utf-8")

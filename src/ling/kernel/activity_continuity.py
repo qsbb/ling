@@ -291,6 +291,8 @@ async def reread(session, settings, row, search):
         from ling.domains.desktop import local_workshop
 
         try:
+            if "inspiration" in row.checkpoint and obs.get("derived"):
+                return local_workshop.derived_digest(settings.data_dir, row.actor_id, obs["file"]) == obs.get("sha256")
             actual = local_workshop.read_work(settings.data_dir, row.actor_id, obs["file"])
             return bool(actual.get("sha256")) and actual["sha256"] == obs.get("sha256")
         except (OSError, ValueError, KeyError):

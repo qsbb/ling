@@ -343,6 +343,13 @@ class KnowledgeService:
         out.sort(key=lambda v: (-v.confidence, v.observed_at))
         return out[:limit]
 
+    async def work_search_available(self, *, subject_id: str | None) -> bool:
+        """Do not suggest a lookup when this audience has no searchable material."""
+        visible = select(KnowledgeItem.id).where(
+            current_knowledge(datetime.now(UTC)), work_knowledge_visible_to(subject_id),
+        )
+        return bool(await self._session.scalar(select(visible.exists())))
+
     async def work_sources(
         self, ids: set[str], *, subject_id: str | None,
     ) -> list[KnowledgeView]:

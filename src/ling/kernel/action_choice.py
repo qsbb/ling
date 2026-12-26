@@ -41,6 +41,7 @@ _ACTION_FIELDS = {
     "rest": {},
     "act": {"goal": field(minLength=1, maxLength=512)},
     "reach_out": {"goal": field(minLength=1, maxLength=512)},
+    "edit_private": {},
     "open_work": {"file": field(minLength=1, maxLength=100)},
     "check_python": {"file": field(minLength=1, maxLength=100)},
     "save_work": {"text": field(minLength=1, maxLength=12000), "format": field(enum=["md", "py"])},
@@ -61,6 +62,7 @@ _LABELS = {
     "rest": "维持原状",
     "act": "提出自己的新活动意向",
     "reach_out": "提交联系原受众的意向，不等于已发送",
+    "edit_private": "在私稿中接着编辑刚读到的作品，下一步再决定如何写",
     "open_work": "读自己的作品",
     "check_python": "静态检查自己的作品，不执行",
     "save_work": "保存自己的作品",
@@ -70,15 +72,20 @@ _LABELS = {
 }
 
 
-def definitions(offered: Sequence[str]) -> tuple[ToolDefinition, ...]:
+def definitions(offered: Sequence[str], *, private_draft: bool = False) -> tuple[ToolDefinition, ...]:
+    def fields(name: str) -> dict:
+        if private_draft and name == "save_work":
+            return {"text": _ACTION_FIELDS[name]["text"]}
+        return _ACTION_FIELDS[name]
+
     return tuple(
         ToolDefinition(
             name="activity_" + name,
             description=_LABELS[name],
             parameters={
                 "type": "object",
-                "properties": _ACTION_FIELDS[name],
-                "required": list(_ACTION_FIELDS[name]),
+                "properties": fields(name),
+                "required": list(fields(name)),
                 "additionalProperties": False,
             },
         )

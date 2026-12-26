@@ -318,7 +318,10 @@ async def eligible(db, w, now):
 async def choices(db, w, now, *, lock=False):
     from ling.domains.work.service import current
 
+    if "inspiration" in w.source:
+        return []
     q = select(WorkRow).where(
+        WorkRow.source["inspiration"].is_(None),
         WorkRow.actor_id == w.actor_id,
         WorkRow.subject_id == w.subject_id,
         WorkRow.window_id == w.window_id,
@@ -526,7 +529,7 @@ async def wake_conditions(db, actor, now, *, on_completed):
             release_wait(db, w, now, "knowledge_updated", {"knowledge_changed": True, **query})
 
 
-async def life_view(db, actor, now, *, lock=False):
+async def life_view(db, actor, now, *, lock=False, private_current=None):
     from ling.domains.work.service import (
         TERMINAL,
         current,
@@ -556,6 +559,8 @@ async def life_view(db, actor, now, *, lock=False):
     rows = await db.scalars(work_query)
     own = []
     for w in rows:
+        if "inspiration" in w.source and (not private_current or not await private_current(w)):
+            continue
         intact = await current(db, w)
         # A lost draft does not erase the fact of stopping. Never use this
         # fallback for a withdrawn source, a forgotten work or a live choice.
@@ -567,9 +572,14 @@ async def life_view(db, actor, now, *, lock=False):
             and await reviews_current(db, w)
         ):
             continue
+        summary = await life_summary(db, w, show_results=intact)
+        if "inspiration" in w.source:
+            # Only the work itself may receive its prose. A later, unrelated
+            # initiative can continue this ID without inheriting that material.
+            summary.update(objective="私人创作", 便笺=None, 上次观察={})
         own.append(
             {
-                **await life_summary(db, w, show_results=intact),
+                **summary,
                 "version": w.cursor,
                 "可继续": intact and w.source["kind"] == "life" and await eligible(db, w, now),
             }

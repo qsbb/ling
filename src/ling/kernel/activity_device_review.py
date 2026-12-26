@@ -22,6 +22,7 @@ def challenge(row, device, now):
     if (
         row.state not in {"running", "paused"}
         or row.visibility != "actor_private"
+        or "inspiration" in cp
         or cp.get("desktop_task_id")
         or cp.get("computer_pending")
         or obs.get("tool") != "workshop"

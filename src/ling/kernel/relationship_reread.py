@@ -69,6 +69,11 @@ def _candidates(actor_id: str):
     )
 
 
+async def has_candidates(db: AsyncSession, actor_id: str) -> bool:
+    """Check for a conversation to reconsider without bringing any conversation into a life decision."""
+    return bool(await db.scalar(select(_candidates(actor_id).order_by(None).exists())))
+
+
 @dataclass(frozen=True)
 class Reading:
     view: review.Reflection

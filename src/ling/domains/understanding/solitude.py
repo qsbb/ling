@@ -173,11 +173,10 @@ async def correct(
     stamp = max(now, prior.updated_at + timedelta(microseconds=1))
     remember(db, settings=settings, cfg=cfg, now=stamp, source_activity_id=ident,
              prior=prior, sources=prior.sources, kind="reflection", text=text.strip())
-    if settings.life_motives_enabled:
-        # An explicit owner correction revokes derivative reads of the old words.
-        await db.execute(update(SolitudeReflection).where(
-            SolitudeReflection.activity_id == prior.activity_id,
-            SolitudeReflection.actor_id == settings.actor_id,
-            SolitudeReflection.persona_id == cfg.persona_id,
-        ).values(text=None, sources={}))
+    # A correction also revokes existing derivatives when the feature is temporarily off.
+    await db.execute(update(SolitudeReflection).where(
+        SolitudeReflection.activity_id == prior.activity_id,
+        SolitudeReflection.actor_id == settings.actor_id,
+        SolitudeReflection.persona_id == cfg.persona_id,
+    ).values(text=None, sources={}))
     return Thought(ident, "reflection", text.strip(), prior.sources, stamp)

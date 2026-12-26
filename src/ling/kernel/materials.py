@@ -22,7 +22,7 @@ from ling.domains.persona.living_state import (
 from ling.domains.presence.service import PresenceService, PresenceView
 from ling.domains.proactive.unsent_drafts import DraftSelection, UnsentDraftStore
 from ling.domains.work import plan
-from ling.domains.work.service import current
+from ling.domains.work.service import current, digest
 from ling.infra.agenda_source_refs import source_timestamp
 from ling.infra.models import ActivityRow, GoalRow, PresenceState, SelfExperienceRow, User, WorkRow
 from ling.kernel.calendar_lineage import CalendarLineage
@@ -52,6 +52,7 @@ class WorkScope:
     window_id: str | None
     revision: int
     goal_id: str | None
+    inspiration: str | None = None
 
     @classmethod
     def capture(cls, work: WorkRow, now: datetime) -> WorkScope:
@@ -63,6 +64,7 @@ class WorkScope:
             work.window_id,
             work.revision,
             work.source.get("goal"),
+            digest(work.source["inspiration"]) if "inspiration" in work.source else None,
         )
 
 
@@ -277,11 +279,18 @@ class MaterialReader:
             return ()
         return await self._goal_rows(keys)
 
-    async def commission(self, work: WorkRow) -> Commission | None:
+    async def commission(
+        self, work: WorkRow, *, settings=None, now: datetime | None = None, lock: bool = False,
+    ) -> Commission | None:
         """Read the locked work row's own material after checking its sources and recipient."""
         q = self.request
         if not isinstance(q, WorkScope) or q != WorkScope.capture(work, q.now):
             return None
+        if q.inspiration:
+            from ling.kernel.life_creation import work_current
+
+            if not settings or not await work_current(self.db, settings, work, now or q.now, lock=lock):
+                return None
         if not await current(self.db, work):
             return None
         # Keep the refreshed row in this session for the domain's projection.

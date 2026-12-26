@@ -74,6 +74,8 @@ def registry(drafts=None):
 
 
 async def menu(db, w, settings):
+    if "inspiration" in w.source:
+        return []
     if not (await published_dialogue_policy(db)).tools_enabled:
         return []
     selected = {CLOCK_NOW_TOOL_ID}

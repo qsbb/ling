@@ -37,6 +37,8 @@ exchanges 是同一委派里的往来。prior 是你上一轮的答复或问题�
 
 
 async def capabilities(db, w):
+    if "inspiration" in w.source:
+        return {}
     _, opt = await policy(db, w.actor_id)
     if not opt.enabled:
         return {}

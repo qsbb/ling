@@ -53,6 +53,7 @@ from ling.kernel import (
     activity_reading,
     activity_search,
     life_association,
+    life_creation,
     life_motives,
     solitude,
 )
@@ -120,7 +121,7 @@ def _step_observation(observation: dict | None) -> dict | None:
     return view
 
 
-def action_formats(actions: list[str]) -> str:
+def action_formats(actions: list[str], *, private_draft: bool = False) -> str:
     prompt = f"从{'、'.join(actions)}中只选一个动作。回复必须是一个 JSON 对象，写完该对象即结束。action 写选中的动作名。"
     if activity_computer.ACTION in actions:
         prompt += (
@@ -129,7 +130,9 @@ def action_formats(actions: list[str]) -> str:
         )
     if "search" in actions:
         prompt += '检索时填 query，格式示例：{"action":"search","query":"要查的关键词"}。'
-    if "save_work" in actions:
+    if private_draft and "save_work" in actions:
+        prompt += '保存私稿用 {"action":"save_work","text":"完整的 Markdown 正文"}。'
+    elif "save_work" in actions:
         prompt += "save_work 把 text 正文存为自己作品的新版本（format 为 md 或 py）。"
     if activity_creative.ACTION in actions:
         prompt += (
@@ -176,11 +179,15 @@ async def _decision(
                 context["适用设定"] = material
         if (persona_purpose == "agenda" and reflection_menu and reflection_menu.prior
                 and await solitude.same_menu(session, settings, cfg, reflection_menu)):
-            context["以前留给自己的话（可重新考虑）"] = reflection_menu.prior.render()
+            previous = reflection_menu.prior.render()
+            if life_motives.enabled(settings) and life_motives.can_retain(cfg):
+                previous["id"] = "n1"
+            context["以前留给自己的话（可重新考虑）"] = previous
     if speech_endpoint is not None:
         cfg = cfg.for_speech(speech_endpoint)
     native = action_choice.use_native(router, cfg, profile, external=bool(action_tools))
-    local_choices = action_choice.definitions(data.get("工具", [])) if native else ()
+    private_draft = data.get("私人创作") is True
+    local_choices = action_choice.definitions(data.get("工具", []), private_draft=private_draft) if native else ()
     external = (
         tuple(
             ToolDefinition(name=x.tool_id, description=x.description, parameters=x.input_schema)
@@ -213,9 +220,14 @@ async def _decision(
         except life_association.Withdrawn:
             return {}
     if not definitions:
-        if "工具" in data:
+        if private_draft and data.get("私稿已保存"):
+            # Reviewing an existing draft is a decision, including when the desk is read-only.
+            available = context.pop("工具")
+            context["可选动作"] = ["finish", *available, "postpone", "stop"]
+            prompt = life_creation.review_prompt(writable="save_work" in available)
+        elif "工具" in data:
             end_actions = ["postpone", "finish", "stop"] if "上一步真实结果" in data else []
-            prompt += action_formats([*data["工具"], *end_actions])
+            prompt += action_formats([*data["工具"], *end_actions], private_draft=private_draft)
         try:
             return await request_behavior(
                 router, cfg, profile=profile, prompt=prompt, observation=context,
@@ -327,6 +339,15 @@ async def consider(
     inputs: dict[str, str] = {}
     restricted = False
     motives = None
+    creative_options = None
+
+    async def own_work(db: AsyncSession, *, lock: bool = False) -> dict:
+        from ling.domains.work.plan import life_view
+
+        return await life_view(
+            db, settings.actor_id, now, lock=lock,
+            private_current=lambda w: life_creation.work_current(db, settings, w, now, lock=lock),
+        )
 
     async def still_open(db: AsyncSession, *, lock: bool = False) -> bool:
         if not autonomous:
@@ -382,9 +403,7 @@ async def consider(
         work_revision, work_policy = await work.policy(session, settings.actor_id)
         enabled = work_policy.enabled
         if enabled:
-            from ling.domains.work.plan import life_view
-
-            initiatives = await life_view(session, settings.actor_id, now)
+            initiatives = await own_work(session)
             clues.update(initiatives)
         policy = await published_life_policy(session)
         presence = await PresenceService(session, actor_id=settings.actor_id, policy=policy).snapshot(now=now)
@@ -429,16 +448,19 @@ async def consider(
                 clues.pop("当前状态")
         menu = await solitude.menu(session, settings, cfg, activity_id=activity.id, now=now)
         context = await _initiative_context(session, settings, cfg, work_revision, now) if enabled else None
-        can_read = (not restricted and router is not None and reflection_generation == menu.generation
+        if restricted or (autonomous and menu.prior):
+            creative_options = life_creation.options(settings, association, motives, menu, can_start=context is not None)
+        can_read = (router is not None and reflection_generation == menu.generation
                     and await solitude.may_offer(session, cfg, activity.id)
                     and await solitude.valid_lease(session, menu))
+        from ling.kernel import relationship_reread
+        can_reread = can_read and (not autonomous or await relationship_reread.has_candidates(session, settings.actor_id))
     motive = MOTIVE + (FACT_INSTRUCTION + life_association.PROMPT if autonomous else "")
     if can_read:
-        motive += (
-            "想独处时回顾自己的生活、作品或一个问题，选 reflect，可用 question 写下想弄清的事。"
-            "想重读一段相处、重新考虑自己的看法，选 reread。两种回想都不联系任何人。"
-        )
-    actions = "act、rest、body、reflect 或 reread" if can_read else "act、rest 或 body"
+        motive += '想独处时回顾生活和作品用 {"action":"reflect"}，有具体问题时可加 question。'
+    if can_reread:
+        motive += '仅当想重新考虑与他人的相处时用 {"action":"reread"}，不会主动联系。'
+    actions = "act、rest、body" + ("、reflect" if can_read else "") + ("、reread" if can_reread else "")
     if enabled and context is not None:
         actions += "，也可选 work 或 direction"
     motive += f"只返回 JSON，action 取 {actions}，选 act 时用 goal 写下一个具体目的。"
@@ -454,16 +476,19 @@ async def consider(
         )
         if context and any(item["可继续"] for item in initiatives["自己在做或做过的事"]):
             motive += "也可选 resume_work，用 target 指定一件可继续的事的 id 优先做下一步，不必重复立项。"
-    if restricted:
-        motive = life_association.PROMPT + FACT_INSTRUCTION + (
-            '只返回 {"action":"rest"} 略过这次机会，不改变原安排。'
+    independent_prompt = motive + simulated_life.OPTIONS
+    motive = independent_prompt
+    if creative_options:
+        motive = life_association.PROMPT + FACT_INSTRUCTION + creative_options.prompt() + (
+            '只返回一个 JSON 对象。用 {"action":"rest"} 略过这次机会，不改变原安排。'
         )
+        if can_read:
+            motive += '想单独回想自己的生活用 {"action":"reflect"}。'
+        if can_reread:
+            motive += '仅当想重新考虑与他人的相处时用 {"action":"reread"}，不传材料编号。'
         if enabled and context and any(item["可继续"] for item in initiatives["自己在做或做过的事"]):
             motive += '也可返回 {"action":"resume_work","target":"已给出的可继续事项ID"}，不传新文字。'
-        motive += '想亲自试一次已有模拟动作，可用 {"action":"body","kind":"drink|eat|rest|sleep"}；休息可填 minutes。不要写其他文字。'
-        clues.pop("可用能力", None)
-    else:
-        motive += simulated_life.OPTIONS
+        motive += '想亲自试一次已有模拟动作，可用 {"action":"body","kind":"drink|eat|rest|sleep"}，休息可填 minutes。'
     checks: _StreamChecks = {"recheck_authorization": recheck} if autonomous else {}
     choice = await _decision(
         settings, router, motive, {"刚开始的时段": title, **clues},
@@ -474,16 +499,36 @@ async def consider(
         async with session_scope() as session:
             if not await still_open(session):
                 return
-    if restricted and (
-        choice.get("action") == "body" and isinstance(kind := choice.get("kind"), str)
-        and kind in _LOCAL_BODY and set(choice) <= {"action", "kind", "minutes"}
-    ):
-        choice = {**choice, "movement": _LOCAL_BODY[kind]}
-    elif restricted and not (
-        choice == {"action": "rest"}
-        or (choice.get("action") == "resume_work" and set(choice) == {"action", "target"})
-    ):
-        return
+    inspiration = None
+    if creative_options and choice == {"action": "independent"}:
+        # A separate, stateless request. Do not copy the mixed packet, its
+        # reflection menu, titles, notes or any words returned by that decision.
+        clean = {"刚开始的时段": title, "可用能力": clues["可用能力"], "自己的模拟身体": baseline}
+        if enabled:
+            clean.update(initiatives)
+        choice = await _decision(
+            settings, router, independent_prompt, clean,
+            profile="life.action", timeout=MOTIVE_TIMEOUT_SECONDS, **checks,
+        )
+        async with session_scope() as session:
+            if not await still_open(session):
+                return
+    elif creative_options:
+        if choice.get("action") in ("act", "work"):
+            inspiration = creative_options.select(choice, menu.persona_id)
+            if not inspiration:
+                return
+            choice = {"action": choice["action"], "goal": "试写一份私稿"}
+        elif (choice.get("action") == "body" and isinstance(kind := choice.get("kind"), str)
+                and kind in _LOCAL_BODY and set(choice) <= {"action", "kind", "minutes"}):
+            choice = {**choice, "movement": _LOCAL_BODY[kind]}
+        elif not (
+            choice == {"action": "rest"}
+            or (can_read and choice == {"action": "reflect"})
+            or (can_reread and choice == {"action": "reread"})
+            or (choice.get("action") == "resume_work" and set(choice) == {"action", "target"})
+        ):
+            return
     if choice.get("action") == "body":
         await simulated_life.perform(settings, router, segment=segment.id, activity=source_activity_id,
                                      source=source_activity_id, now=now, choice=choice, cfg=cfg,
@@ -495,16 +540,14 @@ async def consider(
     if enabled and choice.get("action") in ("reflect", "reread"):
         async with session_scope() as session:
             if ((await work.policy(session, settings.actor_id))[0] != work_revision
-                    or await life_view(session, settings.actor_id, now) != initiatives):
+                    or await own_work(session) != initiatives):
                 return
     if can_read and router is not None and choice.get("action") in ("reflect", "reread"):
         if choice["action"] == "reflect":
             if set(choice) <= {"action", "question"}:
                 await solitude.reflect(settings, router, selected=menu, now=now, question=choice.get("question"))
-        elif set(choice) == {"action"}:
-            from ling.kernel.relationship_reread import reconsider
-
-            await reconsider(settings, router, now=now, selected=menu)
+        elif can_reread and set(choice) == {"action"}:
+            await relationship_reread.reconsider(settings, router, now=now, selected=menu)
         return
     goal = choice.get("goal")
     if not isinstance(goal, str):
@@ -532,7 +575,7 @@ async def consider(
         cfg = await solitude.config(session, settings)
         if await boundaries.attention(session, settings.actor_id, now) != focus:
             return
-        if (menu.prior or action in {"work", "resume_work", "direction"}) and not await solitude.same_menu(
+        if (menu.prior or inspiration or action in {"work", "resume_work", "direction"}) and not await solitude.same_menu(
             session, settings, cfg, menu, writing=True,
         ):
             return
@@ -547,7 +590,7 @@ async def consider(
         # Keep only the short handoff transaction locked, never the model call.
         if enabled and (
             (await work.policy(session, settings.actor_id))[0] != work_revision
-            or await life_view(session, settings.actor_id, now, lock=True) != initiatives
+            or await own_work(session, lock=True) != initiatives
         ):
             return
         if action == "rest" or choosing or remembering:
@@ -568,6 +611,8 @@ async def consider(
             session.add(IdempotencyKey(id=new_id("idem"), scope="life.initiative",
                                        key=work.digest([settings.actor_id, source_activity_id])))
             return
+        if inspiration and not await life_creation.current(session, settings, inspiration, now=now, lock=True):
+            return
         if choice["action"] == "work":
             from pydantic import ValidationError
 
@@ -587,12 +632,24 @@ async def consider(
                     title=proposal.direction, horizon="long"
                 )
                 goal_id = item.goal_id
+            material = ""
+            title = proposal.goal
+            if inspiration:
+                seed = await life_creation.material(session, settings, cfg, inspiration, now)
+                if not seed:
+                    return
+                title = "私人创作 · " + (seed.get("原文") or seed.get("摘录") or seed["依据"])[:120]
+                material = json.dumps(seed, ensure_ascii=False)
             await work.create(
                 session, settings.actor_id, None, ["life", source_activity_id],
-                Request(objective=proposal.goal, goal_id=goal_id), segment=ref, now=now,
+                Request(objective=title, goal_id=goal_id, material=material), segment=ref, now=now,
+                inspiration=inspiration,
             )
             return
-        await IntentService(session, actor_id=settings.actor_id).propose(
+        if inspiration and not local_workshop.writable(settings.data_dir, settings.actor_id):
+            return
+        intents = IntentService(session, actor_id=settings.actor_id)
+        intent = await intents.propose(
             source_kind="self",
             source_ref=ref,
             goal=goal,
@@ -601,6 +658,11 @@ async def consider(
             dedupe_key=f"initiative:{source_activity_id}",
             not_before=now,
         )
+        if inspiration and intent:
+            # Bind the private activity and its first outbox step atomically.
+            activity_service = ActivityService(session, actor_id=settings.actor_id)
+            owner = await activity_service.accept_intent(intent, now=now, inspiration=inspiration)
+            await intents.handed_off(intent.intent_id, owner)
     diag.record("activity", "activity_decision", "succeeded", stage="consider", owner_only=True)
 
 
@@ -662,8 +724,17 @@ async def step(
     previous_observation = None
     restricted_actions = False
     computer_options: dict[str, activity_computer.Option] = {}
+    inspiration = None
+    private_edit = None
+    seed = None
 
     async def still_associated(session: AsyncSession, when: datetime, *, lock: bool = False) -> bool:
+        if inspiration is not None:
+            if (await autonomous_life_epoch(session, settings.actor_id, lock=lock) != association_epoch
+                    or not await life_creation.current(session, settings, inspiration, now=when, lock=lock)):
+                return False
+            cfg = await solitude.config(session, settings)
+            return seed is None or seed == await life_creation.material(session, settings, cfg, inspiration, when)
         if association is None and motive_view is None:
             return True
         return (
@@ -674,11 +745,25 @@ async def step(
             and (motive_view is None or await life_motives.current(session, settings, motive_view, now=when, lock=lock))
         )
 
+    async def check_result(session, row, when, *, lock=False):
+        if await still_associated(session, when, lock=lock):
+            return True
+        if inspiration:
+            if await autonomous_life_epoch(session, settings.actor_id) != association_epoch:
+                await life_creation.suspend(session, row, when)
+                return False
+            await ActivityService(session, actor_id=row.actor_id).transition(
+                row.id, "cancelled", checkpoint={**row.checkpoint, "outcome": "source_unavailable"}, now=when,
+            )
+        return False
+
     async def before_association_model() -> None:
         async with session_scope() as session:
             row = await load(session)
             if (
                 row is None or row.checkpoint.get("observation") != previous_observation
+                or row.checkpoint.get("inspiration") != inspiration
+                or await usable_source(session, row, clock())
                 or not await continuity.reread(session, settings, row, search_observation)
                 or not await still_associated(session, clock())
                 or (computer_options and computer_options != await activity_computer.options(
@@ -736,6 +821,17 @@ async def step(
         generation = await pause_for_rest(session, row, now)
         if generation is None:
             return
+        if "inspiration" in row.checkpoint:
+            inspiration = row.checkpoint["inspiration"]
+            association_epoch = await autonomous_life_epoch(session, settings.actor_id)
+            if association_epoch is None or not settings.autonomous_life_enabled:
+                await life_creation.suspend(session, row, now)
+                return
+            if not inspiration or not await still_associated(session, now):
+                await ActivityService(session, actor_id=row.actor_id).transition(
+                    row.id, "cancelled", checkpoint={**row.checkpoint, "outcome": "source_unavailable"}, now=now,
+                )
+                return
         if not await continuity.review(session, settings, row, search_observation, now):
             return
         from ling.universal import activity as device_activity
@@ -792,7 +888,7 @@ async def step(
         if slot and slot.segment.start_at <= now < slot.segment.end_at and activity_creative.ACTION not in row.checkpoint:
             context["工具"].append(activity_creative.ACTION)
             context["最初的计划"] = slot.segment.title
-        public = await activity_search.offer(session, settings, row, intent)
+        public = {} if inspiration else await activity_search.offer(session, settings, row, intent)
         if (row.checkpoint.get("observation") or {}).get("tool") == "web.search":
             # Never couple a prompt containing untrusted third-party text to a
             # device, writing capability or messaging tool.
@@ -822,7 +918,39 @@ async def step(
                 context["可分享的公开来源"] = shares
         # Reconsider only at an actual observed stopping point in an unbound
         # private activity. Do not expose it to another audience or external tool.
-        if (settings.autonomous_life_enabled and row.visibility == "actor_private"
+        if inspiration:
+            if (intent.window_id or intent.subject_id or row.visibility != "actor_private" or selected is not None):
+                return
+            cfg = await solitude.config(session, settings)
+            previous_observation = row.checkpoint.get("observation")
+            last = None
+            if previous_observation:
+                try:
+                    if previous_observation.get("derived"):
+                        text = life_creation.read_draft(settings, row)
+                    else:
+                        text = local_workshop.saved_text(
+                            settings.data_dir, row.actor_id, previous_observation["file"], previous_observation["sha256"],
+                        )
+                except (KeyError, OSError, ValueError):
+                    return
+                last = {"summary": previous_observation["summary"], "text": text}
+            if not previous_observation or not previous_observation.get("derived"):
+                seed = await life_creation.material(session, settings, cfg, inspiration, now)
+                if not seed:
+                    await ActivityService(session, actor_id=row.actor_id).transition(
+                        row.id, "cancelled", checkpoint={**row.checkpoint, "outcome": "source_unavailable"}, now=now,
+                    )
+                    return
+            restricted_actions = True
+            desk_actions = ["save_work"] if local_workshop.writable(settings.data_dir, row.actor_id) else []
+            context = {
+                "目的": row.checkpoint["goal"], "工具": desk_actions, "上一步真实结果": last,
+                "私人创作": True, **({"选中的灵感": seed} if seed else {}),
+            }
+            if previous_observation and previous_observation.get("derived"):
+                context.update(目的="审阅这份已保存的私稿，决定是否收尾", 私稿已保存=True, 当前时间=now.isoformat())
+        elif (settings.autonomous_life_enabled and row.visibility == "actor_private"
                 and not intent.subject_id and not intent.window_id and not write and not public
                 and (row.checkpoint.get("observation") or {}).get("tool") != "web.search"
                 and revision and context["上一步真实结果"] is not None):
@@ -863,6 +991,9 @@ async def step(
                 # Opening/checking an already listed private original can't
                 # import free model prose into another artifact or audience.
                 context["工具"] = [name for name in context["工具"] if name in {"open_work", "check_python"}]
+                private_edit = life_creation.editing(settings, cfg, previous_observation, association, motive_view)
+                if private_edit:
+                    context["工具"].append("edit_private")
         if not restricted_actions and activity_computer.eligible(row, intent):
             computer_options = await activity_computer.options(
                 session, settings, await solitude.config(session, settings), now,
@@ -871,16 +1002,25 @@ async def step(
                 previous_observation = row.checkpoint.get("observation")
                 context["工具"].append(activity_computer.ACTION)
                 context["电脑自用范围"] = [item.menu() for item in computer_options.values()]
-    private_association = association is not None or motive_view is not None
+    private_association = association is not None or motive_view is not None or inspiration is not None
     prompt = (
         CHOOSE + f" 现在是 {now.isoformat()}。"
         '得到所需结果后可返回 {"action":"finish"}，放弃用 {"action":"stop"}。'
         "延期用 action=postpone，not_before 填带时区的未来 ISO 时间。"
     )
-    if private_association:
+    if inspiration:
+        prompt += "这是私人创作，灵感仅作素材。只保存 Markdown 私稿，不会发送。"
+        if previous_observation and previous_observation.get("derived"):
+            prompt += (
+                '上一步真实结果就是已保存并逐字读回的当前全文。要保留这版，用 {"action":"finish"} 收尾。'
+                '有具体改动才需要再次保存；原样抄录不会产生新稿。'
+            )
+    elif private_association:
         prompt += LIFE_ASSOCIATION_STOP if restricted_actions else life_association.PROMPT
         if restricted_actions and context["工具"]:
-            prompt += "也可用本次已列的只读本地动作，file 要完全等于一个已列作品标识。"
+            prompt += "也可用 open_work 或 check_python 读取已列作品，file 要完全等于一个已列作品标识。"
+        if private_edit:
+            prompt += '想从刚读到的版本另起私稿，选 edit_private，不传其他参数，下一步再构思正文。'
     if public or (row.checkpoint.get("observation") or {}).get("tool") == "web.search":
         prompt += activity_search.INSTRUCTIONS
     action_tools = []
@@ -911,8 +1051,14 @@ async def step(
         selected.decision = decision
         if decision.get("action") != selected.action:
             return
+    if inspiration and decision.get("action") == "save_work":
+        # Private drafts have exactly one format, including on the native wire.
+        decision.setdefault("format", "md")
     if restricted_actions and decision and not (
         decision in ({"action": "finish"}, {"action": "stop"})
+        or (private_edit and decision == {"action": "edit_private"})
+        or (inspiration and decision.get("action") == "save_work" and "save_work" in context["工具"]
+            and set(decision) == {"action", "format", "text"} and decision["format"] == "md")
         or (decision.get("action") == "postpone" and set(decision) == {"action", "not_before"})
         or (
             decision.get("action") in ("open_work", "check_python")
@@ -920,13 +1066,13 @@ async def step(
             and isinstance(decision["file"], str) and decision["file"] in context.get("自己的作品", ())
         )
     ):
-        return
+        decision = {}
     async with session_scope() as session:
         now = clock()
         row = await load(session, lock=True)
         if row is None or await pause_for_rest(session, row, now, generation) is None:
             return
-        if not await still_associated(session, now):
+        if not await check_result(session, row, now):
             return
     execution = activity_search.execute(settings, router, row, revision, public, decision, clock)
     async with execution as public_result, session_scope() as session:
@@ -939,7 +1085,7 @@ async def step(
             return
         if public_result is None and await pause_for_rest(session, row, now, generation) is None:
             return
-        if not await still_associated(session, now, lock=True):
+        if not await check_result(session, row, now, lock=True):
             return
         svc = ActivityService(session, actor_id=settings.actor_id)
         if not await continuity.review(session, settings, row, search_observation, now):
@@ -1049,7 +1195,9 @@ async def step(
             diag.record("activity", "activity_decision", "recovered", stage="step", owner_only=True)
             cp.pop("outcome")
             cp.pop("resume_scheduled", None)
-            row.checkpoint = cp
+            # A query can flush this reset before the tool returns. Keep the
+            # mutable next step separate so its receipt is still a JSON change.
+            row.checkpoint = dict(cp)
         if action == activity_computer.ACTION:
             try:
                 await activity_computer.begin(session, settings, row, decision, computer_options, now, generation)
@@ -1136,14 +1284,30 @@ async def step(
             if selected is not None:
                 selected.observation = draft.to_dict()
             continuity.enqueue(session, row, now)
+        elif action == "edit_private" and private_edit:
+            if not await life_creation.current(session, settings, private_edit, now=now, lock=True):
+                return
+            # Reopen the original by digest instead of retaining a copy of its prose.
+            cp["observation"] = {k: v for k, v in cp["observation"].items() if k not in {"text", "truncated"}}
+            cp.update(inspiration=private_edit, step=revision + 1)
+            await svc.save_checkpoint(row.id, cp)
+            continuity.enqueue(session, row, now)
         elif isinstance(action, str) and action in desk_actions:
             intent = await session.get(IntentRow, row.intent_id)
             if (row.visibility != "actor_private" or not intent or intent.window_id or intent.subject_id
                     or (action != "save_work" and decision.get("file") not in files)):
                 await svc.transition(row.id, "paused", checkpoint={**cp, "outcome": "work_unavailable"}, now=now)
                 return
+            if (inspiration and previous_observation and previous_observation.get("derived")
+                    and decision.get("text") == context["上一步真实结果"]["text"]):
+                await svc.transition(row.id, "paused", checkpoint={**cp, "outcome": "no_new_observation"}, now=now)
+                return
             try:
-                obs = local_workshop.perform(settings.data_dir, row.actor_id, row.id, revision, decision)
+                obs = local_workshop.perform(
+                    settings.data_dir, row.actor_id, row.id, revision, decision, derived=inspiration is not None,
+                )
+                if inspiration:
+                    obs["derived"] = True
             except (OSError, ValueError) as exc:
                 problem = local_workshop.failure_reason(exc, action)
                 if selected is not None:
@@ -1234,7 +1398,7 @@ async def step(
             await svc.transition(
                 row.id, "paused", checkpoint={**cp, "outcome": "chose_contact"}, now=now
             )
-        elif action == "finish" and cp.get("observation"):
+        elif action == "finish" and cp.get("observation") and (not inspiration or cp["observation"].get("derived")):
             obs = cp["observation"]
             if obs.get("tool") == "workshop" and obs.get("syntax_ok") is False:
                 await svc.transition(row.id, "failed", checkpoint={**cp, "outcome": "syntax_check_failed"}, now=now)

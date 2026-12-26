@@ -17,6 +17,7 @@ from ling.domains.work import grants, jobs, plan, service
 from ling.domains.work.contracts import Command, Options, Request, Strict
 from ling.domains.work.observations import observed_drafts
 from ling.infra.models import Window, WorkEvent, WorkPolicy, WorkRow, WorkRunnerProbe, utcnow
+from ling.kernel.life_creation import work_current
 from ling.kernel.work import boundaries, calls, children, domain_tools, external, probes
 
 
@@ -35,12 +36,13 @@ def conflict(exc):
     return LingError(ErrorCode.conflict, str(exc), status_code=409)
 
 
-async def access(db, auth, settings, wid, *, lock=False):
+async def access(db, auth, settings, wid, *, lock=False, forgetting=False):
     w = await db.get(WorkRow, wid, with_for_update=lock)
     if (
         not w
         or w.actor_id != settings.actor_id
         or not await service.manageable(db, w, auth.user.subject_id)
+        or (not forgetting and not await work_current(db, settings, w, utcnow()))
     ):
         raise not_found("事项不可用")
     return w
@@ -71,6 +73,7 @@ async def summary(db, w, *, stale=False):
         version=w.cursor,
         state=w.state,
         source=w.source.get("kind"),
+        private_creation="inspiration" in w.source,
         wake_at=w.wake_at,
         deadline=w.deadline,
         interval_days=w.source.get("interval"),
@@ -103,7 +106,7 @@ async def listing(db: DbSession, auth: OwnerAuth, settings: SettingsDep):
     return [
         await summary(db, w, stale=not await service.sources_current(db, w))
         for w in await db.scalars(q)
-        if await service.origin_current(db, w)
+        if await service.origin_current(db, w) and await work_current(db, settings, w, utcnow())
     ]
 
 
@@ -285,7 +288,7 @@ async def change(
     settings: SettingsDep,
     request_key: str = Depends(key),
 ):
-    w = await access(db, auth, settings, wid, lock=True)
+    w = await access(db, auth, settings, wid, lock=True, forgetting=data.action == "forget")
     try:
         await service.control(
             db,

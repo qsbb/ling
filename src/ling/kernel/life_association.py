@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
@@ -53,6 +53,8 @@ class Packet:
     material: tuple[dict[str, str], ...]
     refs: dict[str, str]
     readable: tuple[str, ...]
+    # Internal locators, in the same order as the ephemeral aliases. Never on the wire.
+    origins: tuple[str, ...] = ()
 
 
 def _digest(*parts) -> str:
@@ -144,6 +146,14 @@ async def read(
     exclude_work: str | None = None, cfg=None,
 ) -> Packet:
     observation = await read_observation(db, request, settings)
+    if request.mode == "activity" and exclude_activity:
+        # The caller supplies this activity's actual checkpoint separately.
+        # Displaying its running status twice would also make a private edit
+        # invalidate its own source as soon as it saves the next checkpoint.
+        observation = replace(observation, facts=tuple(
+            item for item in observation.facts
+            if not (item.source == "actual" and item.fact.key == exclude_activity)
+        ))
     refs = observation_dependencies(observation, request) if request.audience == "actor" and not request.subject_id else {}
     if request.audience != "actor" or request.subject_id or observation.required_omitted:
         return Packet(observation, (), refs, ())
@@ -205,7 +215,34 @@ async def read(
     materials = tuple({"id": f"a{i}", **card.value} for i, card in enumerate(candidates, 1))
     refs.update({_dest(card): card.version for card in candidates})
     more = originals.readable(settings, skip={_dest(card) for card in candidates if card.source == "work"})
-    return Packet(observation, materials, refs, tuple(more))
+    return Packet(observation, materials, refs, tuple(more), tuple(map(_dest, candidates)))
+
+
+async def original_card(db, settings, key: str, *, now: datetime, floor: datetime, lock: bool = False) -> Card | None:
+    """Read exactly the chosen original, without relying on today's rotation."""
+    if key.startswith("work:"):
+        item = originals.one_work(settings, key.removeprefix("work:"))
+        return _work_card(item) if item else None
+    if not key.startswith("association:"):
+        return None
+    _, _, locator = key.partition(":")
+    origin, _, ident = locator.partition(":")
+    card = None
+    if origin == "receipt":
+        service = SelfTimelineService(db, actor_id=settings.actor_id)
+        rows = await service.library_records(experience_id=ident, since=floor, allow_actor_private=True)
+        if rows and rows[0][1].ended_at and rows[0][1].ended_at <= now:
+            card = _receipt(*rows[0])
+    elif origin == "stop":
+        row = await db.get(ActivityRow, ident, populate_existing=True, with_for_update=lock)
+        if row and row.actor_id == settings.actor_id and row.ended_at and row.ended_at >= floor:
+            card = await _stopped(db, row, now=now)
+    elif origin == "seen":
+        query = _public_seen(db, settings.actor_id, now).where(Message.id == ident, Message.created_at >= floor)
+        row = (await db.execute(query.with_for_update(of=Message) if lock else query)).one_or_none()
+        if row:
+            card = _seen(*row)
+    return card
 
 
 async def current_extra(
@@ -218,24 +255,8 @@ async def current_extra(
     if not retained_days:
         return False
     floor = now - timedelta(days=retained_days)
-    service = SelfTimelineService(db, actor_id=settings.actor_id)
     for key, version in sorted(extra.items()):
-        _, _, locator = key.partition(":")
-        origin, _, ident = locator.partition(":")
-        card = None
-        if origin == "receipt":
-            rows = await service.library_records(experience_id=ident, since=floor, allow_actor_private=True)
-            if rows and rows[0][1].ended_at and rows[0][1].ended_at <= now:
-                card = _receipt(*rows[0])
-        elif origin == "stop":
-            row = await db.get(ActivityRow, ident, populate_existing=True, with_for_update=lock)
-            if row and row.actor_id == settings.actor_id and row.ended_at and row.ended_at >= floor:
-                card = await _stopped(db, row, now=now)
-        elif origin == "seen":
-            query = _public_seen(db, settings.actor_id, now).where(Message.id == ident, Message.created_at >= floor)
-            row = (await db.execute(query.with_for_update(of=Message) if lock else query)).one_or_none()
-            if row:
-                card = _seen(*row)
+        card = await original_card(db, settings, key, now=now, floor=floor, lock=lock)
         if not card or card.version != version:
             return False
     return True

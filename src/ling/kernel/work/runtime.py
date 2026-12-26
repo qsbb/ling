@@ -8,10 +8,11 @@ from datetime import timedelta
 from pydantic import ValidationError
 from sqlalchemy import select
 
+from ling.domains.agenda.observation_sources import autonomous_life_epoch
 from ling.domains.memory.service import remember_completed_activity
 from ling.domains.work import grants, jobs, plan
 from ling.domains.work.contracts import Decision
-from ling.domains.work.observations import complete_activity, observe
+from ling.domains.work.observations import complete_activity, observe, observed_drafts
 from ling.domains.work.service import (
     Conflict,
     artifact,
@@ -20,6 +21,7 @@ from ling.domains.work.service import (
     digest,
     draft_data,
     ensure,
+    live_artifact,
     policy,
     progress_view,
     queue_delivery,
@@ -32,7 +34,9 @@ from ling.domains.work.service import (
 from ling.infra.db import session_scope
 from ling.infra.models import WorkAttempt, WorkEvent, WorkRow, utcnow
 from ling.infra.security import new_id
-from ling.kernel.behavior import request_behavior
+from ling.kernel import life_creation
+from ling.kernel.behavior import _StreamChecks, request_behavior
+from ling.kernel.life_association import Withdrawn
 from ling.kernel.materials import Commission, MaterialReader, WorkScope
 from ling.kernel.private_practice import emergency_stopped
 from ling.kernel.simulated_life import work_context
@@ -66,6 +70,8 @@ _OPTIONAL_ACTIONS = {
 
 def work_prompt(view: dict) -> str:
     """Render optional instructions from the same action list checked before execution."""
+    if view.get("私人创作"):
+        return life_creation.writing_prompt(view)
     rules = [_WORK_RULES]
     rules.extend(_OPTIONAL_ACTIONS[action] for action in view["动作"] if action in _OPTIONAL_ACTIONS)
     if view.get("上期成品"):
@@ -113,8 +119,9 @@ async def snapshot(db, w, now, settings, offers, commission: Commission):
     agents = list(offers)
     external = children.describe(offers)
     assignments = await children.context(db, w)
-    return {
+    view = {
         **({"上期成品": previous} if previous else {}),
+        **({"私人创作": True} if "inspiration" in w.source else {}),
         "调用记录": history,
         "可用工具": tools,
         "可用助手": agents,
@@ -157,6 +164,44 @@ async def snapshot(db, w, now, settings, offers, commission: Commission):
         + (["switch"] if candidates else [])
         + ["search", "plan", "read", "write", "check", "submit", "ask", "wait", "stop"],
     }
+    if view.get("私人创作"):
+        from ling.domains.knowledge.service import KnowledgeService
+
+        if p.get("plan"):
+            view["可写步骤"] = [s["name"] for s in plan.step_results(p) if s["state"] == "ready"]
+            if not view["可写步骤"]:
+                view["动作"].remove("write")
+        if not last:
+            view["动作"].remove("check")
+        if not last or not plan.sufficient(p):
+            view["动作"].remove("submit")
+        if request := p.get("draft_request"):
+            if request["base"] != p.get("latest") or request["revision"] != w.revision:
+                raise Conflict("动笔前的稿件或要求已变化")
+            plan.resolve(p, request["step"])
+            view["动笔决定"] = request
+            if p.get("failures"):
+                view["上次未收齐正文"] = True
+        # The latest text and any just-opened comparison are already present
+        # in full. Only offer other verified drafts for an additional read.
+        previous = view["上一步观察"] or {}
+        earlier = await db.scalars(select(WorkEvent).where(
+            WorkEvent.work_id == w.id, WorkEvent.kind == "artifact",
+        ))
+        drafts = {ev.seq: ev for ev in earlier if live_artifact(w, ev)}
+        verified = await observed_drafts(db, w, drafts.values())
+        if last:
+            view["已保存的稿号"] = sorted(verified)
+            if (base := last.data.get("base")) in verified:
+                view["与前一版的差异摘录"] = life_creation.revision_excerpt(drafts[base].data["body"], last.data["body"])
+        shown = {p.get("latest"), previous.get("ref") if "body" in previous else None}
+        if refs := sorted(verified - shown):
+            view["可对照的旧稿号"] = refs
+        else:
+            view["动作"].remove("read")
+        if not await KnowledgeService(db).work_search_available(subject_id=w.subject_id):
+            view["动作"].remove("search")
+    return view
 
 
 async def claim(settings, now):
@@ -179,6 +224,9 @@ async def claim(settings, now):
             record(db, active, "lost_decision")
             await db.flush()
         ready = q.where(WorkRow.state == "ready", WorkRow.wake_at <= now)
+        life_epoch = await autonomous_life_epoch(db, actor) if settings.autonomous_life_enabled else None
+        if life_epoch is None:
+            ready = ready.where(WorkRow.source["inspiration"].is_(None))
         # Only the current event may name a preferred item. Rescheduling, control or
         # taking the next step retires the choice without moving its actual due time.
         selected = await db.execute(
@@ -226,7 +274,7 @@ async def claim(settings, now):
         permit = boundaries.permit(settings, w)
         scope = WorkScope.capture(w, now)
         materials = MaterialReader(db, scope)
-        commission = await materials.commission(w) if permit is not None else None
+        commission = await materials.commission(w, settings=settings) if permit is not None else None
         if commission is None:
             w.state = "blocked"
         elif w.deadline and w.deadline <= now:
@@ -289,6 +337,7 @@ async def claim(settings, now):
             created_at=now,
             expires_at=w.wake_at,
             package={
+                **({"life_epoch": life_epoch} if scope.inspiration else {}),
                 "config": cfg.revision,
                 "policy": rev,
                 "assistants": digest(offers),
@@ -396,8 +445,18 @@ async def apply(db, w, a, d, now, view):
             w.wake_at = None
         record(db, w, d.action, {"note": d.note})
     elif d.action == "write":
-        ensure(d.text)
         plan.resolve(p, d.step)
+        if view.get("私人创作") and d.model_fields_set <= {"action", "step", "note"}:
+            # The next claim has its own budget, lease and source checks. A
+            # request to write is neither a draft nor a successful observation.
+            update_progress(w, draft_request={
+                "step": d.step, "note": d.note, "base": p.get("latest"), "revision": w.revision,
+            })
+            record(db, w, "draft_requested", {"step": d.step})
+            if d.note:
+                update_progress(w, note=d.note)
+            return
+        ensure(d.text)
         fp = digest(d.text)
         last = await artifact(db, w, p.get("latest"))
         if last and last.data["digest"] == fp:
@@ -430,6 +489,8 @@ async def apply(db, w, a, d, now, view):
         observe(w, {"saved": ev.seq, "digest": fp})
         await experience(db, w, a, now, "已保存并逐字读回一版文字", ev)
     elif d.action in {"read", "check", "submit"}:
+        if d.action == "read" and view.get("私人创作"):
+            ensure(d.ref in view.get("可对照的旧稿号", []), "请从可对照的旧稿号中选择，最新稿已读回")
         prior = (
             d.action == "read"
             and d.ref is not None
@@ -536,17 +597,49 @@ async def advance(settings, router, *, clock=utcnow):
         return False
     scope, aid, cfg, view = claimed
     wid = scope.work_id
-    choice = await request_behavior(
-        router,
-        cfg,
-        prompt=work_prompt(view),
-        observation=view,
-        profile="life.action",
-        require_stop=True,
-        timeout=60,
-        limit=20000,
-    )
+    async def recheck() -> None:
+        # A private request may have queued behind another generation.
+        async with session_scope() as db:
+            now = clock()
+            w = await db.get(WorkRow, wid)
+            a = await db.get(WorkAttempt, aid)
+            if (
+                not w or not a or w.state != "thinking" or a.state != "active"
+                or w.progress.get("attempt") != aid or w.epoch != a.epoch or a.expires_at <= now
+                or w.progress.get("draft_request") != view.get("动笔决定")
+                or await autonomous_life_epoch(db, settings.actor_id) != a.package["life_epoch"]
+                or (await config(db, settings)).revision != cfg.revision
+                or boundaries.permit(settings, w) != a.package["permit"]
+                or (await policy(db, w.actor_id))[0] != a.package["policy"]
+                or await MaterialReader(db, scope).commission(w, settings=settings, now=now)
+                != Commission(view["授权材料"], view["方向"])
+            ):
+                raise Withdrawn
+
+    checks: _StreamChecks = {"recheck_authorization": recheck} if scope.inspiration else {}
+    withdrawn = False
+    try:
+        observation = view
+        if scope.inspiration:
+            # Retain proof and empty integration menus for the commit checks only.
+            observation = {
+                key: value for key, value in view.items()
+                if value not in (None, "", [], {}) and key not in {"交付", "最近活动", "来自"}
+            }
+            if (previous := view["上一步观察"]) and previous.get("duplicate"):
+                observation["上一步观察"] = {"未新增版本": "与已保存的全文相同", "稿号": previous["duplicate"]}
+        if scope.inspiration and view.get("动笔决定"):
+            choice = await life_creation.compose(router, cfg, observation, recheck)
+        else:
+            choice = await request_behavior(
+                router, cfg, prompt=work_prompt(view), observation=observation, profile="life.action",
+                require_stop=True, timeout=60, limit=20000, **checks,
+            )
+    except Withdrawn:
+        withdrawn = True
+        choice = {}
     async with session_scope() as db:
+        life_epoch = await autonomous_life_epoch(db, settings.actor_id, lock=True) if scope.inspiration else None
         await serialize(db, settings.actor_id)
         w = await db.get(WorkRow, wid, with_for_update=True)
         a = await db.get(WorkAttempt, aid)
@@ -572,13 +665,15 @@ async def advance(settings, router, *, clock=utcnow):
         # Keep the original authority outside the prompt. Even identical text
         # under a different subject, window, direction or revision is a new input.
         checked = WorkScope.capture(w, scope.now)
-        commission = await MaterialReader(db, checked).commission(w)
+        commission = await MaterialReader(db, checked).commission(w, settings=settings, now=now, lock=True)
         if commission is None or boundaries.permit(settings, w) is None or not opt.enabled:
             w.state = "blocked"
         elif w.deadline and w.deadline <= now:
             w.state = "expired"
         elif (
-            rev != a.package["policy"]
+            withdrawn
+            or life_epoch != a.package.get("life_epoch")
+            or rev != a.package["policy"]
             or a.expires_at <= now
             or (await config(db, settings)).revision != cfg.revision
             or boundaries.permit(settings, w) != a.package["permit"]
@@ -586,6 +681,7 @@ async def advance(settings, router, *, clock=utcnow):
             or await boundaries.attention(db, w.actor_id, now) != a.package["focus"]
             or await grants.view(db, w) != view["发送许可"]
             or checked != scope
+            or w.progress.get("draft_request") != view.get("动笔决定")
             or commission != Commission(view["授权材料"], view["方向"])
             or await plan.choices(db, w, a.created_at, lock=True) != view["其他可做的事"]
             or digest(await children.capabilities(db, w)) != a.package.get("assistants")
@@ -613,6 +709,8 @@ async def advance(settings, router, *, clock=utcnow):
             w.state = "ready"
             w.wake_at = now
             update_progress(w, failures=0)
+            if scope.inspiration and view.get("动笔决定"):
+                update_progress(w, draft_request=None)
             try:
                 decision = Decision.model_validate(choice)
                 ensure(decision.action in view["动作"])
@@ -621,6 +719,11 @@ async def advance(settings, router, *, clock=utcnow):
             except (ValidationError, Conflict) as exc:
                 a.state = "rejected"
                 note = str(exc) if isinstance(exc, Conflict) else "动作格式无效"
+                if scope.inspiration and isinstance(exc, ValidationError) and any(
+                    err["loc"][:1] == ("steps",) and err["loc"][-1] == "name"
+                    for err in exc.errors(include_input=False, include_url=False)
+                ):
+                    note = "计划的 name 只接受 1 到 32 个英文字母、数字、下划线或短横线。中文描述请填入 task。"
                 observe(w, {"error": note}, progress=False)
                 record(db, w, "invalid", {"reason": note})
             return True

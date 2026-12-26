@@ -1014,12 +1014,16 @@ async def transition_activity(
 
 
 def _activity_dict(view) -> dict:
+    checkpoint = view.checkpoint
+    if checkpoint and "inspiration" in checkpoint:
+        # Only the dedicated owner read may reopen a private draft.
+        checkpoint = {k: v for k, v in checkpoint.items() if k in {"step", "goal", "outcome", "not_before"}}
     return {
         "activity_id": view.activity_id,
         "kind": view.kind,
         "state": view.state,
         "place_id": view.place_id,
-        "checkpoint": view.checkpoint,
+        "checkpoint": checkpoint,
         "started_at": view.started_at.isoformat() if view.started_at else None,
         "ended_at": view.ended_at.isoformat() if view.ended_at else None,
         "completion_evidence": view.completion_evidence,
