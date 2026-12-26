@@ -16,7 +16,8 @@ from tests.integration import test_onebot_loop as ob
 
 @pytest.mark.parametrize(("source", "cleared"), [
     ("private", False), ("private", True), ("ordinary", False), ("ordinary", True),
-    ("missing_activity", False), ("legacy_ticket", True), ("absent", False),
+    ("missing_activity", False), ("ended", False), ("cancelled", False),
+    ("legacy_ticket", True), ("absent", False),
 ])
 async def test_ticket_keeps_internal_cadence_but_only_describes_witnessed_scene(
     logged_in, source, cleared,
@@ -41,7 +42,9 @@ async def test_ticket_keeps_internal_cadence_but_only_describes_witnessed_scene(
                     commitment_level="confirmed",
                 )
                 session.add(ActivityRow(
-                    id="source_activity", actor_id=actor, kind="errand", state="running", plan_id=plan.plan_id,
+                    id="source_activity", actor_id=actor, kind="errand", plan_id=plan.plan_id,
+                    state="cancelled" if source == "cancelled" else "running",
+                    ended_at=now if source == "ended" else None,
                 ))
             await PresenceService(session, actor_id=actor).commit_scene(state="errand", activity_id="source_activity")
 
@@ -55,7 +58,12 @@ async def test_ticket_keeps_internal_cadence_but_only_describes_witnessed_scene(
         assert ticket is not None and ticket.subject_id == "other_person"
         if source == "legacy_ticket":
             ticket.busy_kind = "errand"  # checkpoint from before source-aware ticket projection
-        assert ticket.wait_reason == ("burst" if source == "absent" else "busy")
+        # A stale scene cannot keep the ticket busy. A private live activity still
+        # sets its cadence but must leave no reason visible to another person.
+        occupied = source in {"private", "ordinary", "legacy_ticket"}
+        assert ticket.wait_reason == ("busy" if occupied else "burst")
+        if source != "ordinary" and source != "legacy_ticket":
+            assert ticket.busy_kind is None
     if cleared:
         await tickets._set_scene(env, None)
     assert await process_due_tickets(env.app, now=ticket.due_at + timedelta(minutes=3)) == ["done"]
