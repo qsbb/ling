@@ -3,6 +3,8 @@
 from datetime import timedelta
 
 import pytest
+from connectors.desktop.computer_files import Selection
+from connectors.desktop.computer_versions import Project
 from sqlalchemy import select
 
 from ling.capabilities.delivery import PART_SCOPE
@@ -28,7 +30,7 @@ from tests.integration.test_onebot_loop import QQ_USER
 from tests.integration.test_tools_turn_wiring import endpoint as endpoint
 from tests.integration.test_work import Model, advance, command, get
 
-TEXT = "渡口标注完成，原图保留在本机。"
+TEXT = "本机版本库 v2 已标好渡口，原图保留在本机。"
 
 
 async def channel(e, monkeypatch):
@@ -83,12 +85,24 @@ async def queue(export, win):
 
 
 @pytest.mark.parametrize("export", ["project"], indirect=True)
-async def test_queued_text_requires_the_exact_reviewed_local_version(export, endpoint, monkeypatch):
-    e = export[0].env
+@pytest.mark.parametrize("edited", [False, True])
+async def test_queued_text_requires_the_exact_reviewed_local_version(
+    export, endpoint, monkeypatch, edited
+):
+    wire, witness, original, output = export
+    e = wire.env
+    initial = original.read_bytes()
     win, sent = await channel(e, monkeypatch)
     before = len(sent)
     wid, rid, attempt, due = await queue(export, win)
     assert len(sent) == before
+    approved = output.read_bytes()
+    if edited:
+        # An independent local edit moves the head, not the approved receipt.
+        project = Project(witness.project.root)
+        output.write_text('{"本机补充":"灯塔"}', encoding="utf-8")
+        assert project.record_change(2, Selection(output)) == (3, False)
+        assert project.compare(2, Selection(output)) == "changed"
     assert await delivery.dispatch(e.settings, clock=lambda: due)
     assert not await delivery.dispatch(e.settings, clock=lambda: due)
     assert len(sent) == before + 1
@@ -97,7 +111,20 @@ async def test_queued_text_requires_the_exact_reviewed_local_version(export, end
     assert sent[-1]["body"]["message"] == [{"type": "text", "data": {"text": TEXT}}]
     for private in (GOAL, PRIVATE, TASK, "本机地图", "岸别", attempt, rid):
         assert private not in str(sent[-1])
-    assert (await get(e, wid))["delivery"]["state"] == "delivered"
+    item = await get(e, wid)
+    assert item["delivery"]["state"] == "delivered"
+    assert "灯塔" not in str(item) and original.read_bytes() == initial
+    if edited:
+        head, versions = project.list_versions()
+        assert head == 3 and versions[-1].kind == "change"
+        assert project.compare(3, Selection(output)) == "same"
+        async with session_scope() as db:
+            dispatched = await db.get_one(WorkAttempt, attempt)
+            assert dispatched.package["job"]["local_version"] == 2
+        recovered = Selection(output.with_name("验收时的副本.json"))
+        project.restore(2, recovered)
+        assert recovered.path.read_bytes() == approved
+        assert "灯塔" in output.read_text(encoding="utf-8")
 
 
 @pytest.mark.parametrize("export", ["project"], indirect=True)
