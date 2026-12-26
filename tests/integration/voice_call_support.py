@@ -35,7 +35,7 @@ async def publish(env: TestEnv, **patch):
     return data["revision"]
 
 
-async def configure(env: TestEnv):
+async def create_call_persona(env: TestEnv):
     async with session_scope() as db:
         if not await db.get(Persona, env.settings.persona_id):
             db.add(
@@ -45,6 +45,10 @@ async def configure(env: TestEnv):
                     system_prompt="说话自在，记得听对方说完。",
                 )
             )
+
+
+async def configure(env: TestEnv):
+    await create_call_persona(env)
     await publish(env, providers=[PROVIDER])
     result = await env.client.put(
         "/v1/settings/providers/live/secret", json={"secret": "sample-credentials"}

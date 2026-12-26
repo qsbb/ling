@@ -20,7 +20,7 @@ from ling.ports.model import ModelChunk
 from ling.voice_calls import timing
 from tests.integration.test_universal_links import serving
 from tests.integration.test_voice_call_live import history
-from tests.integration.voice_call_support import BASE, configure
+from tests.integration.voice_call_support import BASE, create_call_persona
 from tests.regression.chat_fixture import ReplyProvider, install_provider, new_window
 
 pytestmark = pytest.mark.w0_web
@@ -47,7 +47,7 @@ def built_console(tmp_path, monkeypatch):
 
 async def test_private_phone_conversation_with_real_console(logged_in, monkeypatch):
     env = logged_in
-    await configure(env)
+    await create_call_persona(env)
     wid = await new_window(env, title="周末安排")
     answers = ["去河边吧。", "下午两点。"]
     requests = []

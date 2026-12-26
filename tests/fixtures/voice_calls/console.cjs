@@ -38,6 +38,28 @@ async function main() {
     await page.getByLabel('密码', {exact: true}).fill('tester-password');
     await button('登录').click();
     await page.waitForURL('**/dashboard');
+    await page.goto(new URL('/settings/model?tab=providers', origin).href);
+    const settings = page.locator('.pm-root');
+    await button('新增供应商', settings).click();
+    await settings.getByLabel('显示名称 / ID').fill('live');
+    await settings.getByLabel('接口协议').selectOption('dashscope_call');
+    const workspace = settings.getByLabel('API Base URL');
+    await workspace.fill('https://example.invalid');
+    assert(await button('预览改动', settings).isDisabled());
+    await workspace.fill('https://ws-test.cn-beijing.maas.aliyuncs.com');
+    await button('预览改动', settings).click();
+    const saved = page.waitForResponse(res => res.url().endsWith('/v1/settings/models') && res.request().method() === 'PUT');
+    await button('保存', settings).click();
+    assert((await saved).ok());
+    await settings.getByLabel('新 API Key').fill('sample-credentials');
+    const prompt = page.waitForEvent('dialog');
+    const saveKey = button('保存密钥', settings).click();
+    const confirmation = await prompt;
+    assert.match(confirmation.message(), /密钥会立即生效/);
+    await confirmation.accept();
+    await saveKey;
+    await settings.getByText('密钥已单独更新', {exact:true}).waitFor();
+
     await page.goto(new URL('/settings/dialogue?tab=voice', origin).href);
     await page.getByLabel('声线来源').selectOption('clone');
     await page.getByLabel('百炼音色 ID').fill('sample-voice');
