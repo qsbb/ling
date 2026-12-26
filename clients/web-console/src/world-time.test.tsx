@@ -34,6 +34,8 @@ function setup(time = woke) {
     today:day, rest:'sleeping', activity:'', hasVoice:false, generation:1, fail:false, calls:0,
     defer:null as ((value: Response) => Promise<Response>) | null,
     blockWrite:null as Promise<void> | null,
+    beforeBody:null as Promise<void> | null, beforeTimeline:null as Promise<void> | null,
+    bodyReads:0, versions:true, noScene:false,
     controls:false, loseWriteReply:false, unavailable:false, forbidden:false, fallback:'', writes:0,
   };
   function timeline(date: string) {
@@ -56,11 +58,12 @@ function setup(time = woke) {
     const facts = song ? [{
       activity_id:'vocal', kind:'music', schedule_segment_id:'song', origin:'simulated',
       state:working ? 'running' : 'completed', schedule_outcome:state.activity,
-      started_at:first, ended_at:working ? null : last, scene_valid_until:working ? iso(day, '06:21') : null,
+      started_at:first, ended_at:working ? null : last, scene_valid_until:working && !state.noScene ? iso(day, '06:21') : null,
       evidence_kind:state.activity === 'simulated' ? 'simulated_outcome' : 'clock_only',
     }] : [];
     return {display_date:date, display_timezone:'Asia/Shanghai', actor_timezone:'Asia/Shanghai',
       display_window_start_at:start, display_window_end_at:end, plan_day:date, revision:1,
+      body_generation:state.versions ? state.generation : undefined,
       state:'ready', plan_state:'ready', segments, facts, intents:[], hidden_segment_count:0,
       hidden_fact_count:0, hidden_intent_count:0, superseded_segment_count:0, has_private_content:false};
   }
@@ -80,6 +83,9 @@ function setup(time = woke) {
         }
         state.generation++;
         if (state.loseWriteReply) throw new TypeError('Connection closed');
+      } else {
+        state.bodyReads++;
+        if (state.beforeBody) await state.beforeBody;
       }
       const sleep = state.rest === 'sleeping';
       return reply({profile:{}, generation:state.generation, mode:sleep ? 'sleep':'awake', energy:30,
@@ -90,6 +96,7 @@ function setup(time = woke) {
     if (pathname === '/v1/life/timeline') {
       const date = searchParams.get('date') || state.today;
       reads.push(date);
+      if (state.beforeTimeline) await state.beforeTimeline;
       if (state.forbidden) return new Response('{}',{status:403});
       if (state.fail) return new Response('{}',{status:503});
       if (state.unavailable) return reply({...timeline(date), state:'unavailable', revision:0, segments:[], facts:[]});
@@ -417,6 +424,70 @@ it.each(['vocal','another'])('时间轴到期且重读失败，核对备用活�
   state.fail = true;
   await advance(60_010);
   expect(headline()).toBe(id === 'vocal' ? '暂时无法确认当前活动' : '正在读书');
+});
+
+it.each(['vocal','another'])('已经读到失效情景，下一次读取失败时核对活动 %s', async id => {
+  const {state} = setup();
+  state.rest = '';
+  state.activity = 'simulating';
+  state.fallback = id;
+  await open();
+  expect(todayText()).toContain('进行中');
+  state.noScene = true;
+  await advance(60_010);
+  expect(todayText()).not.toContain('进行中');
+  state.fail = true;
+  fireEvent(document, new Event('visibilitychange'));
+  await advance();
+  expect(headline()).toBe(id === 'vocal' ? '暂时无法确认当前活动' : '正在读书');
+});
+
+it.each(['interrupted',''])('另一个页面在首次读取身体前唤醒或撤回（%s），重读较早的日程', async rest => {
+  const {state, reads} = setup();
+  let release!: () => void;
+  state.beforeBody = new Promise(resolve => { release = resolve; });
+  await open();
+  expect(todayText()).toContain('正在睡觉');
+  state.rest = rest;
+  state.generation++;
+  release();
+  await advance();
+  expect(headline()).not.toContain('正在睡觉');
+  expect(todayText()).toContain(rest ? '睡眠已中断' : '暂无休息记录');
+  expect(track()).not.toContain('正在睡觉');
+  expect(reads).toHaveLength(2);
+  await advance(60_001);
+  expect(reads).toHaveLength(2);
+  expect(state.writes).toBe(0);
+});
+
+it('另一个页面在首次读取时间轴前唤醒，重新核对先到的身体记录', async () => {
+  const {state, reads} = setup();
+  let release!: () => void;
+  state.beforeTimeline = new Promise(resolve => { release = resolve; });
+  await open();
+  state.rest = 'interrupted';
+  state.generation++;
+  release();
+  await advance();
+  expect(todayText()).toContain('睡眠已中断');
+  expect(headline()).not.toContain('正在睡觉');
+  await click('模拟身体与感受');
+  expect(screen.queryByText('唤醒')).toBeNull();
+  expect(state.bodyReads).toBe(2);
+  expect(reads).toHaveLength(1);
+  expect(state.writes).toBe(0);
+});
+
+it('缺少新版本号的页面仍能通过身体回执核实中断', async () => {
+  const {state, reads} = setup();
+  state.versions = false;
+  await open();
+  await click('模拟身体与感受');
+  await click('唤醒');
+  expect(todayText()).toContain('睡眠已中断');
+  expect(reads).toHaveLength(2);
+  expect(state.writes).toBe(1);
 });
 
 it.each(['fail','unavailable'] as const)('跨夜记录复核遇到 %s 时收起旧结论，保留选定日期和输入', async cause => {

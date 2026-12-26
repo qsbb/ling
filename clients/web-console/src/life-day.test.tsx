@@ -50,8 +50,8 @@ describe('生活首屏', () => {
       activity_id:'a', kind:'reading', state:'running', origin:'simulated',
       started_at:'2026-11-08T00:08:00Z', ended_at:null, completion_evidence:null,
     };
-    const show = (change: Partial<ActivityRecord>) => renderToStaticMarkup(h(LifeDay, {
-      timeline:null, timelineFailed:true, fallbackCurrent:{...current, ...change},
+    const show = (change: Partial<ActivityRecord>, fallbackValidUntil?: string | null) => renderToStaticMarkup(h(LifeDay, {
+      timeline:null, timelineFailed:true, fallbackCurrent:{...current, ...change}, fallbackValidUntil,
       now:new Date('2026-11-08T00:10:00Z'),
     }));
     for (const schedule_outcome of ['unverified','pending','elapsed','skipped','simulated','delegated'] as const) {
@@ -61,6 +61,9 @@ describe('生活首屏', () => {
     expect(show({started_at:'2026-11-08T00:11:00Z'})).not.toContain('正在读书');
     expect(show({schedule_outcome:'simulating'})).toContain('正在读书');
     expect(show({origin:'tool_receipt'})).toContain('正在读书');
+    expect(show({origin:'tool_receipt'}, null)).toContain('正在读书');
+    expect(show({schedule_outcome:'simulating'}, null)).toContain('暂时无法确认当前活动');
+    expect(show({schedule_outcome:'simulating'}, '2026-11-08T00:07:00Z')).toContain('正在读书');
   });
 
   /**

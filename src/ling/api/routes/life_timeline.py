@@ -109,6 +109,7 @@ from ling.infra.models import (
     DreamReportRow,
     IntentRow,
     OutboxEvent,
+    PresenceState,
     ProactiveOpportunity,
     SceneCommitRow,
     ScheduleSegmentRow,
@@ -1161,7 +1162,6 @@ async def get_life_timeline(
 ) -> LifeTimelineOut:
     """一天的只读时间轴：双时区、段、事实、未来意向、梦卡片。"""
     actor_id = settings.actor_id
-    now = datetime.now(UTC)
 
     pair = await resolve_timezones(
         session, subject_id=auth.user.subject_id, env=settings.user_timezone
@@ -1172,12 +1172,16 @@ async def get_life_timeline(
         subject_id=auth.user.subject_id,
         owner_subject=owner_subject,
     )
-    display_day = day or display_day_for(now, pair.display_timezone)
-    window = resolve_dual_window(
-        display_day, pair.display_timezone, pair.actor_timezone
-    )
-
     try:
+        # 先取版本再取时钟，避免唤醒后把早于中断的时间配给新版本。
+        body_generation = None
+        if auth.user.role == "owner":
+            body_generation = await session.scalar(
+                select(PresenceState.body["generation"].as_integer()).where(PresenceState.actor_id == actor_id)
+            ) or 0
+        now = datetime.now(UTC)
+        display_day = day or display_day_for(now, pair.display_timezone)
+        window = resolve_dual_window(display_day, pair.display_timezone, pair.actor_timezone)
         plan = await _load_plan(session, actor_id=actor_id, plan_day=window.plan_day) if is_owner else None
         focus = await read_day_focus(session, plan, actor_id=actor_id, now=now, is_owner=is_owner)
         outline_note = None
@@ -1245,6 +1249,7 @@ async def get_life_timeline(
             session, actor_id=actor_id, plan_day=window.plan_day, is_owner=is_owner
         )
     except Exception as exc:  # noqa: BLE001 - 读失败要能被界面区分，不是 500
+        display_day = day or display_day_for(datetime.now(UTC), pair.display_timezone)
         logger.warning(
             "生活时间轴读取失败（actor=%s day=%s）：%s",
             actor_id,
@@ -1288,7 +1293,7 @@ async def get_life_timeline(
             dream=dream_card(report, is_owner=is_owner),
         ),
         state=None if is_owner else (TimelineState.ready if segment_rows else TimelineState.empty),
-    ).model_copy(update={"action": action})
+    ).model_copy(update={"action": action, "body_generation": body_generation})
 
 
 class AgendaEdit(BaseModel):

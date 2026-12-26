@@ -357,9 +357,14 @@ export function LifeNowPage({ onBack, liveActivity, practiceOwner = false }: {
   const [error, setError] = useState<ExplainedError | null>(null);
   const [timelineFailed, setTimelineFailed] = useState(false);
   const [checkingBody, setCheckingBody] = useState(false);
-  const recordsHidden = checkingBody || timelineFailed;
   const [showRecords, setShowRecords] = useState(false);
   const body = useBody(practiceOwner && tab === 'now');
+  const bodyGeneration = body.view?.generation;
+  const timelineGeneration = timeline?.body_generation;
+  const comparable = bodyGeneration != null && timelineGeneration != null;
+  const olderBody = comparable && bodyGeneration < timelineGeneration;
+  const olderTimeline = comparable && bodyGeneration > timelineGeneration;
+  const recordsHidden = checkingBody || timelineFailed || olderTimeline;
 
   const latestLifeRead = useRef(0);
   const retryLife = useRef(false);
@@ -413,17 +418,26 @@ export function LifeNowPage({ onBack, liveActivity, practiceOwner = false }: {
   const bodyVersion = body.view
     ? [body.view.generation, body.view.mode, ...body.view.events.map(e => e.id)].join('|')
     : body.error ? 'unavailable' : null;
-  const lastBody = useRef<string | null>(null);
+  // 两个请求可能跨过另一端的唤醒或撤回。按版本核对较早的一份，不按响应顺序猜。
+  const refreshBody = body.update;
+  useEffect(() => {
+    if (olderBody) void refreshBody();
+  }, [olderBody, refreshBody, timelineGeneration, bodyGeneration]);
+  const lastBody = useRef<{version: string; generation?: number} | null>(null);
   useEffect(() => {
     if (tab !== 'now' || !practiceOwner || !bodyVersion) return;
-    const changed = lastBody.current !== null && lastBody.current !== bodyVersion;
-    lastBody.current = bodyVersion;
-    if (changed) {
+    const previous = lastBody.current;
+    lastBody.current = {version:bodyVersion, generation:bodyGeneration};
+    if (olderBody) return;
+    const caughtUp = comparable && timelineGeneration === bodyGeneration && previous?.generation !== bodyGeneration;
+    const changed = previous !== null && previous.version !== bodyVersion && !caughtUp;
+    if (changed || olderTimeline) {
       setActivity(null);
       setCheckingBody(true);
     }
-    if (changed || retryLife.current) void readLife();
-  }, [body.view, bodyVersion, practiceOwner, readLife, tab]);
+    if (changed || olderTimeline || retryLife.current) void readLife();
+  }, [body.view, bodyVersion, bodyGeneration, timelineGeneration, comparable, olderBody, olderTimeline,
+    practiceOwner, readLife, tab]);
 
   const openTab = (next: WorldTab) => {
     navigate(worldTabHref(next, href));
@@ -553,7 +567,7 @@ export function LifeNowPage({ onBack, liveActivity, practiceOwner = false }: {
             if (fullSchedule.current) fullSchedule.current.open = true;
             setInspected({segmentId});
           }}
-          rest={body.view}
+          rest={olderBody ? null : body.view}
           fallbackCurrent={activity?.current ?? null}
           fallbackValidUntil={timeline?.facts.find(f => f.activity_id === activity?.current?.activity_id)?.scene_valid_until}
         />
@@ -588,7 +602,7 @@ export function LifeNowPage({ onBack, liveActivity, practiceOwner = false }: {
             </div>
           </details>
         ) : null}
-        {practiceOwner && <BodyPanel {...body} />}
+        {practiceOwner && <BodyPanel {...body} view={olderBody ? null : body.view} />}
         {practiceOwner && <LifeCalendarDisclosure today={timeline} target={calendarTarget} onNotes={setDayNotes}
           bodyVersion={bodyVersion}
           onRefreshToday={readLife}

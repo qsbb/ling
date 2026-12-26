@@ -1441,6 +1441,9 @@ class LifeTimelineOut(StrictModel):
         default=None, description="库里 day_plans.state 原值：pending/ready/degraded；无行为 null"
     )
     revision: int = Field(default=0, ge=0, description="计划版本号；0 = 没有计划行")
+    body_generation: int | None = Field(
+        default=None, ge=0, description="仅主人可见，读取时间轴时的模拟身体版本，用于核对跨端更正",
+    )
     day_focus: str | None = Field(default=None, max_length=120, description="角色当天打算，限主人查看")
     last_error_code: str | None = Field(
         default=None, description="最近一次失败/降级/待复核的原因码（不含正文）"

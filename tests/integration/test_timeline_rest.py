@@ -44,6 +44,12 @@ async def outline(client):
     return {item["segment_id"]: item for item in (await _core(client))["today_outline"]["data"]["items"]}
 
 
+async def body_version(client):
+    response = await client.get("/v1/life/timeline", params={"date": DAY.isoformat()})
+    assert response.status_code == 200 and response.json()["state"] != "unavailable"
+    return response.json()["body_generation"]
+
+
 async def night(plan, start, end, **extra):
     return await _insert_segment(
         plan, start_at=start, end_at=end, title="预计休息", anchor_kind="sleep",
@@ -78,6 +84,7 @@ async def test_sleep_changes_from_plan_to_record_and_early_waking(logged_in, mon
     bed = await night(plan, _at(DAY, 21), _at(DAY, 23))
     future = await night(plan, _at(DAY, 23), _at(TOMORROW, 0))
     freeze(monkeypatch, _at(DAY, 20))
+    assert await body_version(client) == 0
     for read in (timeline, outline):
         item = (await read(client))[bed]
         assert item["title"] == "预计休息" and item["anchor_kind"] == "sleep"
@@ -87,6 +94,7 @@ async def test_sleep_changes_from_plan_to_record_and_early_waking(logged_in, mon
     start = _at(DAY, 21, 18)
     await record(logged_in, bed, start)
     freeze(monkeypatch, start)
+    assert await body_version(client) == 1
     for read in (timeline, outline):
         items = await read(client)
         assert items[bed]["title"] == "休息时段" and items[future]["title"] == "预计休息"
@@ -97,6 +105,7 @@ async def test_sleep_changes_from_plan_to_record_and_early_waking(logged_in, mon
     async with session_scope() as db:
         assert await body(db, logged_in).interrupt(end, 1)
     freeze(monkeypatch, end)
+    assert await body_version(client) == 2
     for read in (timeline, outline):
         assert times((await read(client))[bed]) == [("sleep", start, end, None, True)]
     await record(logged_in, bed, _at(DAY, 21, 50), key="rested", kind="rest", minutes=20, generation=2)
@@ -104,6 +113,29 @@ async def test_sleep_changes_from_plan_to_record_and_early_waking(logged_in, mon
     assert times((await timeline(client))[bed]) == [
         ("sleep", start, end, None, True), ("rest", _at(DAY, 21, 50), _at(DAY, 22, 10), None, False),
     ]
+
+
+async def test_wake_during_read_does_not_pair_an_old_clock_with_a_new_body(logged_in, monkeypatch):
+    start, end = _at(DAY, 21, 20), _at(DAY, 21, 42)
+    bed = await night(await _insert_plan(DAY), _at(DAY, 21), _at(DAY, 23))
+    await record(logged_in, bed, start)
+    freeze(monkeypatch, start)
+    original = life_timeline.owner_subject_id
+
+    async def wake_while_reading(session):
+        monkeypatch.setattr(life_timeline, "owner_subject_id", original)
+        owner = await original(session)
+        async with session_scope() as db:
+            assert await body(db, logged_in).interrupt(end, 1)
+        freeze(monkeypatch, end)
+        return owner
+
+    monkeypatch.setattr(life_timeline, "owner_subject_id", wake_while_reading)
+    response = await logged_in.client.get("/v1/life/timeline", params={"date": DAY.isoformat()})
+    data = response.json()
+    assert data["body_generation"] == 2
+    item, = data["segments"]
+    assert times(item) == [("sleep", start, end, None, True)]
 
 
 async def test_elapsed_anchors_do_not_certify_sleep_or_rewrite_free_text(logged_in, monkeypatch):
@@ -180,6 +212,7 @@ async def test_unverified_or_private_body_is_never_projected(logged_in, monkeypa
     await _create_member()
     async with _member_client(logged_in) as member:
         await _login(member)
+        assert await body_version(member) is None
         for read in (timeline, outline):
             assert not times((await read(member))[bed])
     async with session_scope() as db:

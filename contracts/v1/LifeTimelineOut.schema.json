@@ -632,6 +632,20 @@
       "title": "Actor Timezone Source",
       "type": "string"
     },
+    "body_generation": {
+      "anyOf": [
+        {
+          "minimum": 0,
+          "type": "integer"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "仅主人可见，读取时间轴时的模拟身体版本，用于核对跨端更正",
+      "title": "Body Generation"
+    },
     "day_focus": {
       "anyOf": [
         {

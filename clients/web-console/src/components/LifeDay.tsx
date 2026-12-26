@@ -123,9 +123,12 @@ export function LifeDay({
    * 时间线读不到时，仍要回答"此刻她是不是在做着什么"——但只能给出活动接口
    * 明确说的 `running`。计划时段**永远**不能顶替它（那是打算，不是事实）。
    */
-  const fallbackScene = !timeline && fallbackCurrent?.state === 'running'
-    && (!fallbackValidUntil || Date.parse(fallbackValidUntil) > at.getTime()
-      || (fallbackCurrent.started_at && Date.parse(fallbackCurrent.started_at) >= Date.parse(fallbackValidUntil)))
+  // 同一条模拟活动的情景已失效时，不能只靠 running 恢复。独立操作另有前台回执。
+  // undefined 表示上次没有该活动，null 表示读到了活动但没有有效情景。
+  const sceneEnd = fallbackValidUntil ? Date.parse(fallbackValidUntil) : NaN;
+  const validFallback = fallbackValidUntil === undefined || fallbackCurrent?.origin !== 'simulated'
+    || sceneEnd > at.getTime() || (fallbackCurrent.started_at && Date.parse(fallbackCurrent.started_at) >= sceneEnd);
+  const fallbackScene = !timeline && fallbackCurrent?.state === 'running' && validFallback
     && (!fallbackCurrent.schedule_outcome || fallbackCurrent.schedule_outcome === 'simulating')
     && (!fallbackCurrent.started_at || Date.parse(fallbackCurrent.started_at) <= at.getTime())
     && (!fallbackCurrent.ended_at || Date.parse(fallbackCurrent.ended_at) > at.getTime()) ? fallbackCurrent : null;

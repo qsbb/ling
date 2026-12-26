@@ -2156,6 +2156,8 @@ export interface DreamCard {
 
 /** `GET /v1/life/timeline` 的完整响应（字段名严格对齐后端契约）。 */
 export interface LifeTimelineOut {
+  /** 读取时间轴时的模拟身体版本，仅主人可见。 */
+  body_generation?: number | null;
   /** 该日大纲中仍有效、可向主人展示的一句话。 */
   day_focus?: string | null;
   /** Server-authorized actor day. Display windows can span multiple plan days. */
