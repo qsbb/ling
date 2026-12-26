@@ -72,6 +72,7 @@ class Output:
         self.text = ""
         self.eof = False
         self.hold_id: str | None = None
+        self.waiting_for_input = False
         self.stopping = False
         self.state: EndState | None = None
         self._parts: list[tuple[int, str]] = []
@@ -146,6 +147,13 @@ class Output:
             self.seal("failed")
         return True
 
+    def defer_start(self, pending: bool) -> None:
+        # A user may continue speaking while the reply is still being prepared.
+        # There is no audio at the terminal yet, so a local hold cannot help.
+        if self.active and not self.sent and self.kind == "reply":
+            self.waiting_for_input = pending
+            self._wake.set()
+
     def resume(self, hold_id: str) -> bool:
         if self.active and self.hold_id == hold_id:
             self.hold_id = None
@@ -185,10 +193,17 @@ class Output:
 
     async def _wait(self) -> None:
         self._wake.clear()
-        await asyncio.wait_for(self._wake.wait(), HOLD_TIMEOUT if self.hold_id else ACK_TIMEOUT)
+        await asyncio.wait_for(
+            self._wake.wait(),
+            HOLD_TIMEOUT if self.hold_id or self.waiting_for_input else ACK_TIMEOUT,
+        )
 
     async def _room(self, samples: int = 1) -> bool:
-        while self.active and (self.hold_id or self.sent + samples - self.played > LEAD_SAMPLES):
+        while self.active and (
+            self.hold_id
+            or self.waiting_for_input
+            or self.sent + samples - self.played > LEAD_SAMPLES
+        ):
             await self._wait()
         return self.active
 
@@ -215,7 +230,7 @@ class Output:
                         return
                     if not opened:
                         await sink.check(self)
-                        if not self.active:
+                        if not await self._room(len(pcm) // 2):
                             return
                         await sink.send(
                             "output.part",

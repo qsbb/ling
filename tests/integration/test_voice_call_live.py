@@ -734,3 +734,60 @@ async def test_role_may_revisit_silence_once_after_a_spoken_reply(logged_in, spe
     assert history_items == [("user", "我找找那本书，你等一下。")] + (
         [] if mode == "interrupted" else [("actor", first)]
     ) + ([("actor", again)] if mode == "quiet" else [])
+
+
+@pytest.mark.parametrize("followup", ["correction", "noise", "muted"])
+async def test_continued_speech_before_first_audio_keeps_the_floor(
+    logged_in, speech, asr, followup
+):
+    env = logged_in
+    entered = asyncio.Event()
+    ready = asyncio.Event()
+
+    async def render(request):
+        entered.set()
+        await ready.wait()
+        yield ModelChunk(
+            delta=SECOND if any("改成上午" in m.content for m in request.messages) else FIRST
+        )
+        yield ModelChunk(done=True, finish_reason="stop")
+
+    wid, ticket, _ = await setup(env, mic=True, captions=False, render=render)
+    async with serving(env.app) as host, media_socket(env, host, ticket) as ws:
+        cursor = AudioCursor((await handshake(ws, ticket, mic=True))["mic_id"])
+        out = await text_turn(ws, "周日见吗？")
+        await asyncio.wait_for(entered.wait(), 3)
+        await say(ws, asr, cursor, "改", final=False)
+        await receive(ws, "listen.start")
+        ready.set()
+        # A partial transcription cannot cancel a turn or let its opening audio talk over us.
+        with pytest.raises(TimeoutError):
+            await asyncio.wait_for(ws.recv(), 0.65)
+        if followup == "muted":
+            await send(ws, "mute", muted=True, event_id="m1")
+        else:
+            await say(ws, asr, cursor, "改成上午。" if followup == "correction" else "", revision=2)
+        await receive(ws, "listen.end")
+        if followup == "muted":
+            await receive(ws, "mic.state")
+        if followup == "correction":
+            assert (await receive(ws, "cancel"))["output_id"] == out
+            await send(
+                ws, "interrupt", event_id="next", output_id=out, played_until=0, reason="new_input"
+            )
+            assert (await receive(ws, "settled"))["confirmed_until"] == 0
+            out = (await receive(ws, "output.open"))["output_id"]
+            assert (await receive(ws, "input.accepted"))["source"] == "asr"
+        await part(ws, out)
+        await receive(ws, "output.end")
+        await send(ws, "playback", state="done", output_id=out, played_until=480)
+        await receive(ws, "settled")
+        await hangup(ws)
+    history_items = await history(wid)
+    assert [r for r, _ in history_items].count("actor") == 1
+    assert [m for r, m in history_items if r == "user"] == ["周日见吗？"] + (
+        ["改成上午。"] if followup == "correction" else []
+    )
+    expected = SECOND if followup == "correction" else FIRST
+    assert [phrase.text for _, phrase, _ in speech] == [expected]
+    assert history_items[-1] == ("actor", expected)

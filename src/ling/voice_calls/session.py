@@ -230,6 +230,8 @@ class LiveCall(Media):
     async def _resume(
         self, out: Output | None, reason: str, *, expected: str | None = None
     ) -> None:
+        if out and self.current is out and not self._listening and not expected:
+            out.defer_start(False)
         if (
             out
             and self.current is out
@@ -309,6 +311,7 @@ class LiveCall(Media):
         out = self.current
         if out and out.active:
             entry.overlap = out.id
+            out.defer_start(True)
             if out.kind == "listener":
                 self.fork(out.stop(self, "new_speech"))
         entry.partial = None if event.is_final else event.utterance_id
@@ -356,7 +359,7 @@ class LiveCall(Media):
             await self._resume(out, "backchannel")
             return
         if decision and decision.choice.act == "wait":
-            if speaking and out:
+            if out and (speaking or out.waiting_for_input):
                 await out.stop(self, "listening")
             if self._stale(epoch):
                 return
@@ -399,6 +402,8 @@ class LiveCall(Media):
             self._speaker = asyncio.current_task()
             out = await self.open_output("reply", input_id=item.input_id, listen_id=item.listen_id)
             out.timing = item.timing
+            if self._listening:
+                out.defer_start(True)
             try:
                 if number < self._accepted:
                     out.seal("interrupted")
