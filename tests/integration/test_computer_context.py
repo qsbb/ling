@@ -132,25 +132,28 @@ async def test_only_uninterrupted_run_gets_previous_controls(export, event):
     assert (await wire.detail(run))["outcome"] == "explored"
 
 
-async def test_preflight_does_not_add_unseen_labels_to_future_requests(export):
+@pytest.mark.parametrize("changed", [False, True])
+async def test_preflight_does_not_add_unseen_labels_to_future_requests(export, changed):
     wire, _, _, _ = export
     router = wire.env.app.state.router
-    router.choices = [activate("t1"), {"kind": "finish"}]
+    router.choices = [activate("t2"), {"kind": "finish"}]
     await wire.grant(mode="operate", expected_revision=1, confirm_input=True)
     run = await wire.start(check="explore", value=None, grant_revision=2)
-    await read(wire, ORIGINAL)
+    label = "在批准前也看得到"
+    await read(wire, dict(TARGET, name=label), ORIGINAL)
     await wire.recv("unwatch")
     pending = await wire.detail(run)
     assert (
         await wire.command(pending, "approve", decision_id=pending["decision"]["id"])
     ).is_success
-    await read(wire, dict(TARGET, name="仅在批准后闪现的内容"), ORIGINAL)
+    await read(wire, dict(TARGET, name="仅在批准后闪现的内容" if changed else label), ORIGINAL)
     await receipt(wire, FIRST)
     await read(wire, NOW)
     await wire.recv("unwatch")
     current = router.requests[-1]["messages"]
     assert OLD in str(current) and "仅在批准后闪现的内容" not in str(current)
     assert PRIVATE not in str(current)
+    assert (label in str(current)) is (not changed)
 
 
 @pytest.mark.parametrize("bad", [FIRST, "t2", "p1", "T1"])

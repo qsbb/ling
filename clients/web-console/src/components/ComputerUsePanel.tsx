@@ -234,10 +234,11 @@ function WindowPosition({ preview }: { preview: PointerPreview }) {
   </figure>;
 }
 
-function RunCard({ run, selected, available, busy, onCommand, onChange }: {
+function RunCard({ run, selected, available, editable, busy, onCommand, onChange }: {
   run: UseRun;
   selected: boolean;
   available: boolean;
+  editable: boolean;
   busy: boolean;
   onCommand: (kind: UseCommand) => Promise<boolean>;
   onChange: (data: ChangeRun) => Promise<boolean>;
@@ -251,7 +252,6 @@ function RunCard({ run, selected, available, busy, onCommand, onChange }: {
   }, [selected, run.id]);
   const [editGoal, setEditGoal] = useState<number | null>(null);
   const waiting = run.decision?.kind === 'question' ? null : run.decision;
-  const editable = run.source === 'manual' && !!run.goal_rev && available;
   const changing = editable && editGoal === run.goal_rev && run.state === 'paused';
   useEffect(() => {
     if (!editable || run.state !== 'paused') setEditGoal(null);
@@ -353,10 +353,16 @@ export function ComputerUsePanel({ status, error, refresh, setup, devicePaused, 
     && g.scope.scope_ref === scope.scope_ref));
   const state = !scope ? '等待共享' : !status.ready ? '桌面不可用' : status.taken ? '本机接管中'
     : devicePaused || status.paused ? '已暂停接收' : '已连接';
-  const row = (run: UseRun) => <RunCard key={run.id} run={run} selected={focus === run.id}
-    available={!devicePaused && grants.some(g => g.id === run.grant_id && g.available)}
-    busy={busy === run.id} onCommand={kind => send(run.id, () => computer.command(run, kind))}
-    onChange={data => send(run.id, () => computer.change(run.id, data))} />;
+  const row = (run: UseRun) => {
+    const grant = grants.find(g => g.id === run.grant_id);
+    const available = !!grant?.available && !devicePaused && !status.paused && !status.taken && status.ready;
+    const paused = run.state === 'paused' && grant && status.connected
+      && (grant.available || ['taken', 'paused', 'unavailable'].includes(grant.reason));
+    return <RunCard key={run.id} run={run} selected={focus === run.id} available={available}
+      editable={run.source === 'manual' && !!run.goal_rev && (available || !!paused)}
+      busy={busy === run.id} onCommand={kind => send(run.id, () => computer.command(run, kind))}
+      onChange={data => send(run.id, () => computer.change(run.id, data))} />;
+  };
   return <div className="cu-stack" data-testid="computer-use">
     {error && <div className="banner banner--error" role="alert">{error}</div>}
     {issue && <div className="banner banner--error" role="alert">{issue}</div>}

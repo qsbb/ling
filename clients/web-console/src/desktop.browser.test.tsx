@@ -571,6 +571,46 @@ describe('电脑操作与配对页', () => {
         {kind:'approve', decision_id:'verify_2', expected_revision:4});
     }, TIMEOUT);
 
+    it('接管时可更正暂停的手动任务，保存不交还控制，宽度 ' + width, async ctx => {
+      if (skip(ctx)) return;
+      const scope = { scope_ref: 'map', kind: 'window', label: '路线图',
+        actions: ['invoke'], pixels: false, verify_copy: false };
+      const grant = { id: 'map_grant', revision: 1, scope, purposes: ['manual'], mode: 'operate',
+        pixels: false, confirm_input: true, expires_at: null, available: false, reason:'taken' };
+      let run = {
+        id: 'a', goal: '标记西岸', goal_rev: 1, grant_id: grant.id, revision: 4, seq: 0,
+        state: 'paused', source: 'manual', scope: scope.label, check: 'review',
+        reason: 'taken', outcome: '', summary: '已暂停', created_at: NOW, updated_at: NOW, decision: null,
+      };
+      const calls: [string, Record<string,unknown>][] = [];
+      const { page } = await openDesktop({ width, height: 900 }, {
+        path: '/desktop?tab=computer',
+        status: { device:{name:'演练电脑',state:'ready',last_seen_at:NOW,notepad_ready:false} },
+        computer: req => {
+          if (req.method() === 'GET') return json({connected:true, ready:true, taken:true, paused:false, scope,
+            action_model:{key:'a',label:'动作'},vision_model:null, grants:[grant], runs:[run]});
+          const data = req.postDataJSON();
+          calls.push([req.url().split('/').pop()!, data]);
+          run = {...run, goal:data.goal, goal_rev:2, revision:5};
+          return json(run);
+        },
+      });
+      const area = page.getByTestId('computer-use');
+      const button = (name: string) => area.getByRole('button',{name,exact:true});
+      await button('更正目标').waitFor();
+      expect(await button('继续任务').isDisabled()).toBe(true);
+      await button('更正目标').click();
+      await area.getByLabel('新目标').fill('只标记东岸，保留手工新增的地点');
+      await button('保存更正').click();
+      await area.getByText('只标记东岸，保留手工新增的地点',{exact:true}).waitFor();
+      expect(await button('继续任务').isDisabled()).toBe(true);
+      expect(calls).toHaveLength(1);
+      expect(calls[0]).toMatchObject(['revisions',{expected_revision:4,expected_goal_rev:1,goal:run.goal}]);
+      grant.reason = 'model_changed';
+      await button('更正目标').waitFor({state:'detached'});
+      expect((await overflowOf(page)).doc).toBeLessThanOrEqual(1);
+    }, TIMEOUT);
+
     it('追问只提交回答，更正先暂停并保留旧操作，宽度 ' + width, async ctx => {
       if (skip(ctx)) return;
       const scope = { scope_ref: 'draft', kind: 'field', label: '绘图备注',

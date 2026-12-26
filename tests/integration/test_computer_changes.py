@@ -159,3 +159,31 @@ async def test_question_is_not_a_permit_answers_are_scoped_and_removed_on_revisi
     await wire.http.delete(ROOT + "/grants/grant_a")
     body = json.dumps(await wire.detail(run), ensure_ascii=False)
     assert NEW_GOAL not in body and reply["answer"] not in body and NEW_TEXT not in body
+
+
+@pytest.mark.parametrize("situation", ["taken", "offline", "revoked"])
+async def test_revise_during_takeover_does_not_resume_or_bypass_current_authority(wire, situation):
+    await wire.grant()
+    run = await wire.start()
+    await wire.pulse(taken=True)
+    await wire.until(lambda status: status["taken"])
+    if situation == "offline":
+        await wire.close()
+    elif situation == "revoked":
+        assert (await wire.http.delete(ROOT + "/grants/grant_a")).is_success
+    paused = await wire.detail(run)
+    update = change(paused, goal=NEW_GOAL, value=NEW_TEXT)
+    response = await post(wire, run, update)
+    if situation != "taken":
+        assert response.status_code == 409
+        assert (await wire.detail(run))["goal_rev"] == 1
+        return
+    assert response.is_success
+    current = response.json()
+    assert current["goal"] == NEW_GOAL and current["state"] == "paused"
+    assert (await wire.command(current, "resume")).status_code == 409
+    await wire.pulse()
+    await wire.until(lambda status: not status["taken"])
+    assert (await wire.detail(run))["state"] == "paused"
+    assert (await wire.command(current, "resume")).is_success
+    assert (await wire.watch())["value"] == NEW_TEXT

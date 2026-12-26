@@ -383,7 +383,7 @@ class Link:
                         run.decision = None
                         cu.transition(run, "paused", "timeout")
                         return self.release()
-                confirmed = bool((run.decision or {}).get("approved"))
+                approval = run.decision if (run.decision or {}).get("approved") else None
                 message = await ex.prepare(
                     db, device, run, grant, obs, choice, self.box, dependency=dependency
                 )
@@ -392,13 +392,28 @@ class Link:
                 cu.transition(run, "paused", "invalid_target")
                 return self.release()
             if message is None:
+                if (
+                    isinstance(choice, c.Invoke)
+                    and run.decision
+                    and run.decision["kind"] == "input"
+                    and not obs.frame
+                ):
+                    run.decision = {
+                        **run.decision,
+                        "labels": computer_context.label_stamp(self.box, run.decision["id"], obs),
+                    }
                 return self.release()
+            only_target = bool(approval)
+            if approval and approval.get("labels"):
+                only_target = approval["labels"] != computer_context.label_stamp(
+                    self.box, approval["id"], obs
+                )
             self.previous = computer_context.Previous.prepare(
                 message,
                 obs,
                 grant.policy["action_model"],
                 [controller.description(k) for k in controller.options(grant, obs, run.check)],
-                confirmed=confirmed,
+                only_target=only_target,
             )
             self.stage = "prepared"
             return message

@@ -32,6 +32,14 @@ def controls(obs: c.Observation) -> tuple[list[dict[str, Any]], dict[str, str]]:
     return result, refs
 
 
+def label_stamp(box, decision_id: str, obs: c.Observation) -> str | None:
+    """Check only whether the same labels were offered. This never authorizes an input."""
+    if obs.frame:
+        return None
+    fields = [t.model_dump(exclude={"state_ref", "value"}) for t in obs.targets]
+    return box.computer_label(json.dumps(["controls", decision_id, fields]).encode())
+
+
 @dataclass(frozen=True, slots=True, repr=False)
 class Previous:
     """Consumed by the next observation on this connection, only after a real receipt."""
@@ -46,7 +54,13 @@ class Previous:
 
     @classmethod
     def prepare(
-        cls, step: c.Prepare, obs: c.Observation, model: str, options: list[str], *, confirmed: bool
+        cls,
+        step: c.Prepare,
+        obs: c.Observation,
+        model: str,
+        options: list[str],
+        *,
+        only_target: bool,
     ) -> Previous | None:
         # Never collect a screenshot, device identifier, editor content, selected
         # manuscript, key sequence or typed text. A title and a button click suffice.
@@ -58,7 +72,7 @@ class Previous:
         for i, item in enumerate(obs.targets, 1):
             # A confirmation can arrive after the surrounding window changed.
             # The model saw the bound target but never saw those other labels.
-            if confirmed and item.target_ref != action.target_ref:
+            if only_target and item.target_ref != action.target_ref:
                 continue
             label = item.model_dump(exclude={"state_ref", "value"})
             label["target_ref"] = f"p{i}"

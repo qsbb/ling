@@ -329,6 +329,14 @@ async def change_goal(
     problem = await computer_use.problem(
         db, settings, device, run, grant, await solitude.config(db, settings)
     )
+    # Editing a paused manual request neither dispatches work nor returns control.
+    # Offline, changed model, withdrawn grant and stale revision still fail closed.
+    if (
+        isinstance(body, c.Revise)
+        and run.state == "paused"
+        and problem in {"taken", "unavailable", "paused"}
+    ):
+        problem = ""
     await computer_changes.change(db, device, run, box, body, problem=problem)
     result = cu.view(box, run, grant, visible=not problem)
     await notify(request, db)

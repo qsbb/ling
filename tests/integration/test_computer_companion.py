@@ -472,3 +472,65 @@ async def test_pixel_approval_survives_unrelated_clock_only(
             assert socket.images == (2 if dependency_changed else 3)
     finally:
         await asyncio.to_thread(surface.close)
+
+
+async def test_handover_revise_then_review_preserves_new_place(logged_in, tmp_path):
+    from tests.integration.test_computer_changes import change, post
+
+    class Corrected(FerryModel):
+        async def stream(self, cfg, **kwargs):
+            payload = json.loads(kwargs["messages"][-1].content)
+            if payload["目标版本"] == 1:
+                assert payload["目标"] == "标记西岸渡口再另存"
+                west = next(t for t in payload["控件"] if t["name"].startswith("西岸 · 渡口"))
+                self.choices = [{"kind": "invoke", "target_ref": west["target_ref"]}]
+                async for item in Scripted.stream(self, cfg, **kwargs):
+                    yield item
+                return
+            assert payload["目标"] == "标记东岸渡口再另存"
+            assert "标记西岸渡口再另存" not in str(kwargs["messages"])
+            async for item in super().stream(cfg, **kwargs):
+                yield item
+
+    model = Corrected()
+    surface = Browser(tmp_path, "reverse", original=(FIXTURES / "ferry.html").resolve())
+    try:
+        async with linked(logged_in, surface, tmp_path, model) as (wire, socket):
+            await wire.grant(mode="operate", confirm_input=True)
+            run = await wire.start(goal="标记西岸渡口再另存", check="artifact", value=None)
+            first = await done(wire, run)
+            assert "西岸 · 渡口" in first["decision"]["target"] and not surface.actions
+            surface.human = True
+            await wire.until(lambda s: s["taken"])
+            await asyncio.to_thread(surface.exchange, dict(kind="user", name="柳树湾"))
+            paused = await wire.detail(run)
+            assert paused["state"] == "paused" and not paused["decision"]
+            response = await post(wire, paused, change(paused, goal="标记东岸渡口再另存"))
+            assert response.is_success, response.text
+            changed = response.json()
+            assert changed["state"] == "paused" and changed["goal_rev"] == 2
+            assert (await wire.command(changed, "resume")).status_code == 409
+            assert (
+                await wire.command(first, "approve", decision_id=first["decision"]["id"])
+            ).status_code == 409
+            surface.human = False
+            await wire.until(lambda s: not s["taken"] and s["ready"])
+            assert not surface.actions and len(model.requests) == 1
+            assert (await wire.command(changed, "resume")).is_success
+            for index, expected in enumerate(("东岸 · 渡口", "另存副本", "保存副本", "review")):
+                row = await done(wire, run)
+                assert row["state"] == "waiting" and row["goal_rev"] == 2
+                assert len(surface.actions) == index
+                decision = row["decision"]
+                if expected == "review":
+                    assert decision["kind"] == "review"
+                    verify(tmp_path, handover=True)
+                else:
+                    assert decision["kind"] == "input" and expected in decision["target"]
+                assert (await wire.command(row, "approve", decision_id=decision["id"])).is_success
+            final = await done(wire, run)
+            assert final["outcome"] == "achieved" and final["seq"] == 3 and len(model.requests) == 4
+            assert not socket.images
+    finally:
+        await asyncio.to_thread(surface.close)
+    verify(tmp_path, handover=True)
