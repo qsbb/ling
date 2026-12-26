@@ -103,6 +103,7 @@ from ling.domains.agenda.intents import (
     ensure_target_window,
 )
 from ling.domains.agenda.observation import FACT_INSTRUCTION, Observation
+from ling.domains.agenda.planning_projection import private_booking_ids
 from ling.domains.evidence import fact_eligible_experiences
 from ling.domains.memory_sources import active_source, effective_retention_days
 from ling.domains.presence.service import PresenceService
@@ -689,11 +690,19 @@ class Anchor:
     reason_codes: tuple[str, ...] = ()
     prepare_at: datetime | None = None
     private_calendar: bool = False
+    sleep_cut_sources: tuple[str, ...] = ()
+
+    @property
+    def planning_title(self) -> str:
+        """The authorized timeline keeps the real title. Model calls only need the constraint."""
+        if self.kind == COMMITMENT_ANCHOR:
+            return "约定（保护窗，时长未知）" if self.protective else "约定"
+        return self.title
 
     def as_dict(self) -> dict[str, object]:
         payload: dict[str, object] = {
             "kind": self.kind,
-            "title": self.title,
+            "title": self.planning_title,
             "start_at": self.start_at.isoformat(),
             "end_at": self.end_at.isoformat(),
         }
@@ -899,7 +908,7 @@ def resolve_anchor_conflicts(
                 AnchorConflict(
                     reason_code=REASON_NEEDS_REVIEW,
                     anchor_ids=(_anchor_key(left), _anchor_key(right)),
-                    detail=f"同级硬约定重叠，两边都保留：{left.title}｜{right.title}",
+                    detail="同级硬约定重叠，两边都保留",
                 )
             )
 
@@ -927,7 +936,7 @@ def resolve_anchor_conflicts(
                 AnchorConflict(
                     reason_code=REASON_ROUTINE_CONFLICT,
                     anchor_ids=(_anchor_key(sleep), _anchor_key(cut)),
-                    detail=f"承诺压在预计睡眠上，保留承诺：{cut.title}；睡眠剩余 {remaining} 分钟",
+                    detail=f"承诺压在预计睡眠上，保留承诺，睡眠剩余 {remaining} 分钟",
                 )
             )
 
@@ -963,12 +972,14 @@ def resolve_anchor_conflicts(
             if (start, end) == (sleep.start_at, sleep.end_at) and not extra:
                 resolved.append(sleep)
                 continue
+            # Either edge can disclose a different person's booking. Retain
+            # only sources that determine this fragment's own boundaries.
+            edges = [cut.source_id for cut in cuts if cut.start_at == end or cut.end_at == start]
             resolved.append(
                 replace(
                     _with_reason_codes(sleep, *extra), start_at=start, end_at=end,
-                    private_calendar=sleep.private_calendar or any(
-                        calendar_source_refs([cut.source_id]) for cut in cuts
-                    ),
+                    private_calendar=sleep.private_calendar or calendar_source_refs(edges),
+                    sleep_cut_sources=tuple(ref for ref in edges if ref.startswith("commitment:")),
                 )
             )
     resolved.extend(hard)
@@ -1564,8 +1575,8 @@ def validate_outline(
         for anchor in anchors:
             if overlaps(block.start_at, block.end_at, anchor.start_at, anchor.end_at):
                 problems.append(
-                    f"段 {block.title!r}（{block.start_at.isoformat()}）压到了不可移动锚点"
-                    f"「{anchor.title}」"
+                    f"段（{block.start_at.isoformat()}）压到了不可移动锚点"
+                    f"「{anchor.planning_title}」{anchor.start_at.isoformat()}–{anchor.end_at.isoformat()}"
                 )
 
     if problems:
@@ -2992,6 +3003,7 @@ def rule_outline(
         source_event_ids: list[str] = []
         if anchor.source_id:
             source_event_ids.append(anchor.source_id)
+        source_event_ids.extend(anchor.sleep_cut_sources)
         source_event_ids.extend(f"{REASON_TAG_PREFIX}{code}" for code in anchor.reason_codes)
         if anchor.private_calendar:
             # A bedtime shortened by a private shift exposes the same boundary.
@@ -4739,6 +4751,15 @@ class CoarseSegment:
     visibility: str | None = None
     detail: str | None = None
     outline_detail: str | None = None
+    # Rendering metadata. The revision check compares the underlying plan,
+    # including its actual title, details and visibility, not the model label.
+    private_booking: bool = field(default=False, compare=False)
+
+    @property
+    def planning_title(self) -> str:
+        from ling.domains.agenda.calendar import PRIVATE_APPOINTMENT
+
+        return PRIVATE_APPOINTMENT if self.private_booking else self.title
 
 
 @dataclass(frozen=True)
@@ -4896,6 +4917,7 @@ async def load_coarse_segments(
         if parent_id
     }
     by_id = {row.id: row for row in rows}
+    private = private_booking_ids(rows)
     return [
         CoarseSegment(
             segment_id=str(item.id),
@@ -4908,6 +4930,7 @@ async def load_coarse_segments(
             visibility=item.visibility,
             detail=item.detail,
             outline_detail=by_id[item.parent_id].detail if item.parent_id and item.parent_id in by_id else None,
+            private_booking=item.id in private,
         )
         for item in rows
         if str(item.id) not in refined_parent_ids and contact_cue(item) is None and item.id not in revoked
@@ -4984,7 +5007,7 @@ async def load_refine_target(
             start_at=_aware(item.start_at),
             end_at=_aware(item.end_at),
             title=str(item.title),
-            protective=str(item.anchor_kind) != SLEEP_ANCHOR,
+            source_id=item.anchor_source_key,
         )
         for item in anchor_rows
     )
@@ -5215,16 +5238,17 @@ def build_refine_prompt(
                 "id": target.parent.segment_id,
                 "layer": target.parent.layer,
                 "kind": target.parent.kind,
-                "title": _short(target.parent.title, REFINE_CHILD_TITLE_CHARS),
-                **({"detail": target.parent.detail} if target.parent.detail else {}),
-                **({"outline_detail": target.parent.outline_detail} if target.parent.outline_detail else {}),
+                "title": _short(target.parent.planning_title, REFINE_CHILD_TITLE_CHARS),
+                **({"detail": target.parent.detail} if target.parent.detail and not target.parent.private_booking else {}),
+                **({"outline_detail": target.parent.outline_detail}
+                   if target.parent.outline_detail and not target.parent.private_booking else {}),
                 "start_at": target.parent.start_at.isoformat(),
                 "end_at": target.parent.end_at.isoformat(),
                 "local": [
                     local_hhmm(target.parent.start_at, target.timezone),
                     local_hhmm(target.parent.end_at, target.timezone),
                 ],
-                "place_id": target.parent.place_id,
+                "place_id": None if target.parent.private_booking else target.parent.place_id,
             },
             "future_window": {
                 "start_at": target.window_start.isoformat(),
@@ -5237,7 +5261,7 @@ def build_refine_prompt(
             "immutable_anchors": [
                 {
                     "kind": anchor.kind,
-                    "title": _short(anchor.title, anchor_title_chars),
+                    "title": _short(anchor.planning_title, anchor_title_chars),
                     "start_at": anchor.start_at.isoformat(),
                     "end_at": anchor.end_at.isoformat(),
                 }
@@ -5482,7 +5506,7 @@ async def refine_work(
     planning = (
         await planning_reader(
             target.plan_day, moment, True, scope_start=target.window_start,
-            scope_end=target.window_end, target=target.parent.title,
+            scope_end=target.window_end, target=target.parent.planning_title,
         )
         if planning_reader else PlanningContext()
     )
@@ -5569,7 +5593,7 @@ async def refine_work(
 
     if not await _observation_current(
         planning, planning_reader, target.plan_day, moment, refining=True,
-        scope_start=target.window_start, scope_end=target.window_end, target=target.parent.title,
+        scope_start=target.window_start, scope_end=target.window_end, target=target.parent.planning_title,
     ):
         await finish_behavior_call(session, call_id=reservation.call_id, state="failed", error_code="stale_observation")
         return replace(base, state="busy", calls=1, reason_code="stale_observation")

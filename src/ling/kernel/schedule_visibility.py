@@ -3,13 +3,17 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from datetime import timedelta
+from datetime import datetime, timedelta
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ling.domains.agenda.calendar import calendar_source_refs
-from ling.domains.agenda.timeline import COMMITMENT_PROTECTIVE_MINUTES
+from ling.domains.agenda.timeline import (
+    COMMITMENT_PROTECTIVE_MINUTES,
+    REASON_ROUTINE_CONFLICT,
+    REASON_TAG_PREFIX,
+)
 from ling.domains.goals.service import readable_commitment, reserved_commitment
 from ling.infra.models import CommitmentRow, ScheduleSegmentRow
 
@@ -41,11 +45,44 @@ async def excluded_commitments(
         }
         for row in rows
     }
+    # Old baseline rows only recorded the conflict, not the sources of the
+    # two edges. Recover those edges from the matching plan when possible.
+    excluded: set[str] = set()
+    wake_times: dict[datetime, list[str]] = {}
+    for row in rows:
+        if (
+            row.anchor_kind != "sleep" or sources[row.id]
+            or f"{REASON_TAG_PREFIX}{REASON_ROUTINE_CONFLICT}" not in (row.source_event_ids or ())
+        ):
+            continue
+        if row.source == "model" and calendar_source_refs(row.source_event_ids):
+            # A single model night belongs to yesterday. A reservation can
+            # shorten it before tomorrow even has a plan or booking segment.
+            if subject_id:
+                wake_times.setdefault(row.end_at, []).append(row.id)
+            else:
+                excluded.add(row.id)
+            continue
+        adjacent = [
+            other for other in rows if other.plan_id == row.plan_id and other.status == row.status
+            and other.anchor_kind == "commitment"
+            and (row.start_at == other.end_at or row.end_at == other.start_at)
+        ]
+        if not adjacent and not calendar_source_refs(row.source_event_ids):
+            excluded.add(row.id)
+        for other in adjacent:
+            sources[row.id].update(sources[other.id])
+    if wake_times:
+        for key, due in await session.execute(select(CommitmentRow.id, CommitmentRow.due_at).where(
+            CommitmentRow.actor_id == actor_id, CommitmentRow.due_at.in_(wake_times.keys()), reserved_commitment(),
+        )):
+            for segment_id in wake_times[due]:
+                sources[segment_id].add(key)
     ids = {ref for refs in sources.values() for ref in refs}
     if not ids:
-        return set()
+        return _descendants(rows, excluded) if excluded else set()
     if not subject_id:
-        return _descendants(rows, {key for key, refs in sources.items() if refs})
+        return _descendants(rows, excluded | {key for key, refs in sources.items() if refs})
     readable = list(await session.scalars(select(CommitmentRow).where(
         CommitmentRow.actor_id == actor_id,
         CommitmentRow.subject_id == subject_id,
@@ -54,13 +91,20 @@ async def excluded_commitments(
         readable_commitment(),
     ).execution_options(populate_existing=True)))
     visible = {c.id: c for c in readable}
-    excluded = set()
     for row in rows:
         for ref in sources[row.id]:
             current = visible.get(ref)
-            if current is None or current.due_at > row.start_at or (
-                current.reserved_until or current.due_at + timedelta(minutes=COMMITMENT_PROTECTIVE_MINUTES)
-            ) < row.end_at:
+            if current is None:
+                excluded.add(row.id)
+                break
+            end = current.reserved_until or current.due_at + timedelta(minutes=COMMITMENT_PROTECTIVE_MINUTES)
+            # Sleep sits next to the booking. It must not inherit visibility
+            # after an edit moves that booking away from the original edge.
+            if row.anchor_kind == "sleep":
+                matches = current.due_at == row.end_at or end == row.start_at
+            else:
+                matches = current.due_at <= row.start_at and row.end_at <= end
+            if not matches:
                 excluded.add(row.id)
                 break
     return _descendants(rows, excluded)

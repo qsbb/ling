@@ -17,6 +17,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from ling.contracts.model_output import parse_model_json
 from ling.domains.agenda.calendar import calendar_source_refs
 from ling.domains.agenda.contacts import contact_cue
+from ling.domains.agenda.planning_projection import planning_title, private_booking_ids
 from ling.domains.agenda.replan import (
     REPLAN_KIND,
     REPLAN_LEASE_SECONDS,
@@ -242,6 +243,7 @@ async def _targets(
     current = await current_authored_references(session, actor_id, now, required)
     out = {}
     editable = editable_branches(segments, now, hidden=revoked if review else ())
+    private = private_booking_ids(segments)
     by_id = {row.id: row for row in segments}
     visible = [s for s in segments if s.parent_id is None or s.id in editable]
     for i, row in enumerate(visible[:_MAX_VISIBLE], 1):
@@ -254,9 +256,10 @@ async def _targets(
             sources |= authored_inputs(parent.source_event_ids)
             parent = by_id.get(parent.parent_id) if parent.parent_id else None
         out[f"b{i}"] = _Visible(
-            row.id, row.kind, row.title[:75] if row.id not in revoked else "原安排的依据已撤回", lo, hi,
+            row.id, row.kind, planning_title(row, private, revoked)[:75], lo, hi,
             row.id in editable, plan_id, row.id not in revoked,
-            row.detail if row.id not in revoked else None, sources if row.id not in revoked else frozenset(),
+            row.detail if row.id not in revoked and row.id not in private else None,
+            sources if row.id not in revoked else frozenset(),
         )
     for i, contact in enumerate(contacts, 1):
         if contact.not_before is None:

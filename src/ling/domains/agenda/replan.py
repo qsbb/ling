@@ -64,6 +64,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ling.contracts.model_output import parse_model_json
+from ling.domains.agenda.planning_projection import planning_title, private_booking_ids
 from ling.domains.agenda.timeline import (
     MODEL_KINDS,
     OUTLINE_PROFILE,
@@ -1147,28 +1148,34 @@ def build_replan_prompt(
         lines.append("结合自己的需要、具体活动、是否需要出门及可用时间权衡。接受、调整或婉拒都可以。")
     lines.append("")
     lines.append("## 可改范围内现在的安排（可以换掉）")
+    private = private_booking_ids((*verdict.targets, *verdict.blocked))
     targets = list(verdict.targets)[:REPLAN_MAX_INPUT_SEGMENTS]
     if targets:
         for item in targets:
             lines.append(
                 f"- {_aware(item.start_at).isoformat()} → {_aware(item.end_at).isoformat()}"
-                f" {item.title if item.id not in verdict.withdrawn_sources else '原安排的依据已撤回'}（{item.kind}）"
+                f" {planning_title(item, private, verdict.withdrawn_sources)}（{item.kind}）"
             )
     else:
         lines.append("- （空档，没有已安排的事）")
     lines.append("")
     lines.append("## 不可移动（绝对不能压上去，也不能改）")
-    anchors = list(verdict.anchors)[:REPLAN_MAX_INPUT_ANCHORS]
+    # The gate needs both days to determine the scope. Only constraints
+    # inside that scope belong in the invitation's model input.
+    anchors = [
+        anchor for anchor in verdict.anchors
+        if overlaps(anchor.start_at, anchor.end_at, scope_start, scope_end)
+    ][:REPLAN_MAX_INPUT_ANCHORS]
     if anchors:
         for anchor in anchors:
             lines.append(
                 f"- {_aware(anchor.start_at).isoformat()} → "
-                f"{_aware(anchor.end_at).isoformat()} {anchor.title}"
+                f"{_aware(anchor.end_at).isoformat()} {anchor.planning_title}"
             )
     for item in list(verdict.blocked)[:REPLAN_MAX_INPUT_SEGMENTS]:
         lines.append(
             f"- {_aware(item.start_at).isoformat()} → {_aware(item.end_at).isoformat()}"
-            f" {item.title if item.id not in verdict.withdrawn_sources else '原安排的依据已撤回'}（{item.kind}，不能碰）"
+            f" {planning_title(item, private, verdict.withdrawn_sources)}（{item.kind}，不能碰）"
         )
     if not anchors and not verdict.blocked:
         lines.append("- （这一带没有已确认的约定）")
