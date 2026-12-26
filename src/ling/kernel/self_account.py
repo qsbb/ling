@@ -10,7 +10,8 @@ from hashlib import blake2s
 from itertools import batched
 from pathlib import Path
 
-from sqlalchemy import select
+from sqlalchemy import String, any_, literal, select
+from sqlalchemy.dialects.postgresql import ARRAY
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ling.domains import activity_promises
@@ -25,11 +26,11 @@ from ling.domains.persona.self_canon import (
     SelfCanonStore,
     extract_self_statements,
 )
-from ling.infra.models import ActivityCompletionNotice, Window, utcnow
+from ling.infra.models import ActivityCompletionNotice, Message, Window, utcnow
 from ling.kernel.calendar_lineage import CalendarLineage
 from ling.kernel.living_effects import SpokenText, visible_statements
 from ling.kernel.materials import ChatScope, ExperienceReading, MaterialReader
-from ling.kernel.relationship_setting import PREFIX
+from ling.kernel.relationship_setting import PREFIX, background
 from ling.ports.config import MemoryPolicy
 
 SPEECH_PREFIX = "past_speech:"
@@ -219,6 +220,26 @@ async def sayings(
     candidates = SelfCanonStore(data_dir / SELF_CANON_FILENAME).list_active(
         actor_id, subject_id=subject_id, is_group=is_group, now=now, limit=None,
     )
+    # An edit can retire a large part of the history at once. Resolve access
+    # once per read, then skip unrelated pages without ever reading their text.
+    scoped = {entry.source_message_id for entry in candidates if entry.reference_digest and entry.source_message_id}
+    setting = None
+    if scoped:
+        if window_id and not is_group:
+            setting = await background(
+                session, actor_id=actor_id, window_id=window_id, subject_id=subject_id, group=False,
+            )
+        if not setting:
+            candidates = [entry for entry in candidates if not entry.reference_digest]
+        elif len(candidates) > SELF_CANON_CONTEXT_LIMIT:
+            # A matching ID alone never authorizes a quote. Recheck original
+            # inputs, attempt, delivery and scope in visible_statements below.
+            matching = set(await session.scalars(select(Message.id).where(
+                Message.window_id == setting.window_id, Message.context_sources.overlap([setting.source]),
+                Message.id == any_(literal(list(scoped), type_=ARRAY(String))),
+            )))
+            candidates = [entry for entry in candidates
+                          if not entry.reference_digest or entry.source_message_id in matching]
     result: list[Saying] = []
     shown: set[tuple[bool, str]] = set()
     for page in batched(candidates, SELF_CANON_CONTEXT_LIMIT):
@@ -234,7 +255,7 @@ async def sayings(
                         persona_id = await effective_persona_id(session)
                 texts = await visible_statements(
                     session, actor_id=actor_id, subject_id=subject_id, message_ids=refs, persona_id=persona_id,
-                    setting_window=window_id if any(item.reference_digest for item in page) else None,
+                    setting=setting,
                 )
                 if window_id:
                     plans = {ref for item in page if item.category == "plan"
@@ -298,9 +319,14 @@ async def speech_current(
     if not snapshot.allows_long_term_memory() or policy.records_on_request or not policy.max_injected_memories:
         return False
     ids = {ref.removeprefix(SPEECH_PREFIX).partition(":")[0] for ref in selected}
+    setting = None
+    if any(ref.startswith(PREFIX) for ref in sources):
+        setting = await background(
+            db, actor_id=window.actor_id, window_id=window_id, subject_id=subject_id, group=False,
+        )
     originals = await visible_statements(
         db, actor_id=window.actor_id, subject_id=subject_id, message_ids=ids, persona_id=persona_id,
-        setting_window=window_id if any(ref.startswith(PREFIX) for ref in sources) else None,
+        setting=setting,
     )
     if not ids or len(originals) != len(selected):
         return False

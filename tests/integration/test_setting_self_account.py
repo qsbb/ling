@@ -1,13 +1,20 @@
 """Reopening a private quote must not outlive the setting used to say it."""
 
 import json
+from dataclasses import replace
 
 import pytest
 
 from ling.domains.awareness.service import AwarenessService, IsolationMode
-from ling.domains.persona.self_canon import SELF_CANON_FILENAME, SelfCanonEntry
+from ling.domains.persona.self_canon import (
+    SELF_CANON_CONTEXT_LIMIT,
+    SELF_CANON_FILENAME,
+    SelfCanonEntry,
+    SelfCanonStore,
+)
 from ling.infra.db import independent_session_scope, session_scope
 from ling.infra.models import Message, utcnow
+from ling.kernel import self_account
 from ling.kernel.living_hooks import remember_self_statements
 from ling.kernel.pending_reply import projections_current
 from ling.kernel.relationship_setting import PREFIX
@@ -70,6 +77,34 @@ async def test_scoped_private_speech_stays_readable_without_a_permanent_copy(log
                    {"reference_digest": "invalid"}, {"reference_digest": None}):
         with pytest.raises(ValueError):
             SelfCanonEntry.from_dict({**records[0], **fields})
+
+
+async def test_old_reference_pages_do_not_hide_earlier_visible_words(logged_in, monkeypatch):
+    env = logged_in
+    await _say(env, monkeypatch, WORK)
+    await _change(env)
+    wid, _, _ = await _say(env, monkeypatch, FIRST)
+    store = SelfCanonStore(env.settings.data_dir)
+    bound = next(row for row in store.list_active(env.settings.actor_id, subject_id=env.subject_id)
+                 if row.reference_digest)
+    for i in range(SELF_CANON_CONTEXT_LIMIT * 2):
+        store.add_entry(replace(bound, entry_id=f"missing_{i}", source_message_id=f"gone_{i}"))
+    reads = []
+    original = self_account.background
+
+    async def current(*args, **kwargs):
+        reads.append(kwargs["window_id"])
+        return await original(*args, **kwargs)
+
+    monkeypatch.setattr(self_account, "background", current)
+    assert [row["quote"] for row in (await _read(env))["entries"]] == [WORK]
+    assert not reads
+    for expected in ([FIRST, WORK], [WORK]):
+        reads.clear()
+        assert [row["quote"] for row in (await _read(env, wid))["entries"]] == expected
+        assert reads == [wid]
+        if FIRST in expected:
+            await _change(env, "现在只在网上聊稿子")
 
 
 @pytest.mark.parametrize("reason", ["change", "clear", "restore", "policy", "withdraw", "binding"])

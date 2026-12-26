@@ -49,7 +49,7 @@ from ling.kernel.living_hooks import (
     run_post_turn_metabolism,
 )
 from ling.kernel.living_receipts import confirmed_segments
-from ling.kernel.relationship_setting import background
+from ling.kernel.relationship_setting import Background, background
 from ling.kernel.visibility import is_group_visibility
 
 logger = logging.getLogger(__name__)
@@ -124,18 +124,13 @@ class SpokenText:
 
 async def visible_statements(
     session: AsyncSession, *, actor_id: str, subject_id: str, message_ids: set[str], persona_id: str,
-    setting_window: str | None = None,
+    setting: Background | None = None,
 ) -> dict[str, SpokenText]:
     """Check the exact originals recorded for each private reply, including merged inputs."""
     forgotten = select(MemoryPurgeTombstone.id).where(
         MemoryPurgeTombstone.subject_id == subject_id, MemoryPurgeTombstone.requested_at >= Message.created_at,
     ).correlate(Message).exists()
     attempt = ConversationAttemptSnapshot
-    setting = None
-    if setting_window:
-        setting = await background(
-            session, actor_id=actor_id, window_id=setting_window, subject_id=subject_id, group=False,
-        )
     replies = (await session.execute(select(
         Message, Window, attempt.persona_revision,
     ).join_from(Message, Window, Window.id == Message.window_id).outerjoin_from(
@@ -152,7 +147,7 @@ async def visible_statements(
     by_key = {
         _digest("reply", reply.turn_id, reply.attempt): (reply, window, version)
         for reply, window, version in replies if reply.turn_id and (
-            not setting or window.id == setting_window or setting.source not in (reply.context_sources or [])
+            not setting or window.id == setting.window_id or setting.source not in (reply.context_sources or [])
         )
     }
     if not by_key:
