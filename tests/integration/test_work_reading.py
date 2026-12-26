@@ -11,6 +11,8 @@ from ling.domains.conversation.service import ConversationService
 from ling.infra.db import session_scope
 from ling.infra.models import Message, ProactiveDraftBinding
 from ling.kernel.autonomy import CHOICE_PROMPT
+from ling.models.router import StreamOutcome
+from ling.ports.model import ModelChunk
 from tests.integration.test_life_creation import _one_work
 from tests.integration.test_scheduled_contact import _rows, _sent
 from tests.integration.test_work import get
@@ -62,12 +64,20 @@ async def test_a_short_reply_to_an_invitation_has_context_before_deciding_to_spe
         (await db.get_one(Message, copy.message_id)).delivery_confirmed_at = route.now
 
     prompts = []
+    dialogue = []
+    defer_choice = False
     router = logged_in.app.state.router
     original = router.stream
 
     async def capture(config, *, profile, messages, **kwargs):
         if profile == "life.action" and CHOICE_PROMPT in messages[0].content:
             prompts.append(messages[-1].content)
+            answer = "?" if defer_choice else '{"respond":true,"reason":"想接着聊。"}'
+            yield ModelChunk(delta=answer), StreamOutcome()
+            yield ModelChunk(done=True, finish_reason="stop"), StreamOutcome()
+            return
+        if profile.startswith("dialogue."):
+            dialogue.extend(m.content for m in messages if isinstance(m.content, str))
         async for part in original(config, profile=profile, messages=messages, **kwargs):
             yield part
 
@@ -75,15 +85,27 @@ async def test_a_short_reply_to_an_invitation_has_context_before_deciding_to_spe
 
     async def respond(key, quote, *, known):
         prompts.clear()
+        dialogue.clear()
         await _web(logged_in, route, "好呀，谢谢。", key=key, quote=quote)
         [question] = prompts
         assert "好呀，谢谢。" in question
         assert ("作品邀请" in question) is known
+        assert ("作者" in question) is known
         assert all(secret not in question for secret in (INVITE, LAST, EXCERPT, invitation, edition[0]))
+        spoken_to = "\n".join(dialogue)
+        assert "好呀，谢谢。" in spoken_to
+        assert ("作品邀请" in spoken_to) is known
+        if known:
+            assert INVITE in spoken_to and "作者" in spoken_to
+            assert all(secret not in spoken_to for secret in (LAST, EXCERPT, invitation, edition[0]))
 
     await respond("same-words", copy.message_id, known=False)
     await respond("unrelated", None, known=False)
     await respond("direct-quote", invitation, known=True)
+    # When the separate chooser fails, dialogue can still decide and speak.
+    defer_choice = True
+    await respond("combined", invitation, known=True)
+    defer_choice = False
     assert (await _revoke(logged_in, edition, approval)).status_code == 200
     # Closing the manuscript does not retract the already delivered invitation.
     await respond("history", invitation, known=True)

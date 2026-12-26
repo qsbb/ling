@@ -3253,16 +3253,26 @@ class ContextCompiler:
                 at=quoted.created_at if quoted else None,
             ))
         elif quoted is not None:
+            quote_text = _fit_message_text(quoted.text, QUOTE_TOKEN_BUDGET)
             if quoted.role == "actor":
                 quote_sender = "你"
                 quote_prefix = "当前消息引用了你之前的一条回复。那一轮的正文："
+                if not is_group and window_row.channel == "web":
+                    from ling.kernel.work.invitation import quoted_invitation
+
+                    if await quoted_invitation(self._session, window_row, subject_id, self._persona_id, quoted):
+                        quote_prefix = "你之前发出的作品邀请："
+                        quote_text += (
+                            "\n\n资料提示：对方是在回复你的作品邀请。原稿文件没有附在这条消息上。"
+                            "你是作者，但手边没有全文，无法检查或复述未提供的原文。"
+                            "可以请对方把想聊的原句发过来，或聊眼前有依据的部分。不能虚构原文，也不代替读者发言。"
+                        )
             elif is_group:
                 quote_sender = speaker_names.get(quoted.sender_subject_id or "", "群友")
                 quote_prefix = f"当前消息引用了{quote_sender}的发言："
             else:
                 quote_sender = "对方"
                 quote_prefix = "当前消息引用了对方之前的发言："
-            quote_text = _fit_message_text(quoted.text, QUOTE_TOKEN_BUDGET)
             if quoted.retracted_at is not None:
                 quote_text += RETRACTED_NOTE
             if quoted.origin in {Origin.external_observation, Origin.verified_source}:
