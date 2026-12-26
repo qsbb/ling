@@ -1,0 +1,152 @@
+import { ApiError, request } from './api';
+import { newRequestId } from './desktop-polling';
+
+export type UsePurpose = 'manual' | 'life' | 'work';
+export type UseMode = 'read' | 'field' | 'operate';
+export type UseCheck = 'value' | 'explore' | 'copy' | 'review';
+export type UseCommand = 'pause' | 'resume' | 'stop' | 'approve' | 'reject';
+export interface UseScope {
+  scope_ref: string;
+  kind: 'field' | 'window' | 'desktop';
+  label: string;
+  actions: string[];
+  pixels: boolean;
+  verify_copy: boolean;
+}
+export interface UseGrant {
+  id: string;
+  revision: number;
+  scope: UseScope;
+  purposes: UsePurpose[];
+  mode: UseMode;
+  pixels: boolean;
+  confirm_input: boolean;
+  expires_at: string | null;
+  available: boolean;
+  reason: string;
+}
+export interface UseRun {
+  id: string;
+  grant_id: string;
+  revision: number;
+  goal: string;
+  summary: string;
+  seq: number;
+  state: 'queued' | 'running' | 'waiting' | 'paused' | 'stopping' | 'ended';
+  reason: string;
+  outcome: string;
+  source: UsePurpose;
+  scope: string;
+  check: UseCheck;
+  created_at: string;
+  updated_at: string;
+  decision: {
+    id: string;
+    kind: 'input' | 'review' | 'uncertain';
+    target: string;
+    action: string;
+    text: string | null;
+    detail?: string;
+  } | null;
+}
+interface Destination { key: string; label: string }
+export interface ComputerStatus {
+  connected: boolean;
+  ready: boolean;
+  paused: boolean;
+  taken: boolean;
+  scope: UseScope | null;
+  action_model: Destination | null;
+  vision_model: Destination | null;
+  grants: UseGrant[];
+  runs: UseRun[];
+}
+export interface SaveGrant {
+  expected_revision: number;
+  scope_ref: string;
+  purposes: UsePurpose[];
+  mode: UseMode;
+  action_model: string;
+  vision_model: string | null;
+  confirm_input: boolean;
+  expires_at: string | null;
+}
+export interface StartRun {
+  request_id: string;
+  grant_id: string;
+  grant_revision: number;
+  check: UseCheck;
+  goal: string;
+  value: string | null;
+}
+
+const root = '/v1/desktop/computer';
+function body(method: string, data: object) {
+  return { method, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(data) };
+}
+export const computer = {
+  status: (signal?: AbortSignal) => request<ComputerStatus>(root, { signal, cache: 'no-store' }),
+  save: (id: string, data: SaveGrant) =>
+    request<UseGrant>(`${root}/grants/${encodeURIComponent(id)}`, body('PUT', data)),
+  revoke: (id: string) =>
+    request<void>(`${root}/grants/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  start: (data: StartRun) => request<UseRun>(root + '/runs', body('POST', data)),
+  command: (run: UseRun, kind: UseCommand) =>
+    request<UseRun>(`${root}/runs/${encodeURIComponent(run.id)}/commands`, body('POST', {
+      kind, command_id: newRequestId(), expected_revision: run.revision,
+      decision_id: kind === 'approve' || kind === 'reject' ? run.decision?.id : undefined,
+    })),
+};
+
+export const purposes = { manual: '手动任务', life: '角色自主使用', work: '持续事项' };
+export const modes = { field: '替换选定编辑区', operate: '读取并操作', read: '只读观察' };
+export const scopeKinds = { field: '固定编辑区', window: '窗口', desktop: '专用桌面' };
+export const checks = { value: '逐字回读稿件', copy: '核对新副本出现', review: '由我验收', explore: '自由探索' };
+export const actionNames: Record<string, string> = {
+  invoke: '激活控件', set_value: '替换文字', type_text: '输入文字', key: '按键',
+  click: '点击', scroll: '滚动', drag: '拖动', switch: '切换窗口', launch: '打开应用',
+};
+const reasons: Record<string, string> = {
+  offline: '伴生端离线，请在电脑上重新连接。', paused: '设备已暂停接收。', owner_paused: '设备已暂停，恢复接收后可单独继续。',
+  unavailable: '请解锁电脑并将共享窗口切到前台。', taken: '控制权已交给本机。按 F9 交还后可继续。',
+  expired: '已过截止时间。', private: '检测到受保护内容，请在本机处理。', capture_failed: '未能取得有效的窗口图像。',
+  target_changed: '原目标已变化，请检查当前文档和窗口。', invalid_target: '所选控件或位置已不可用。',
+  no_controls: '没有可读控件。自绘窗口需要在本机启用画面，并授权视觉模型。',
+  scope_changed: '本机已选择其他范围。', revoked: '授权已收回。', grant_changed: '授权已更新，请重新选择。',
+  model_changed: '模型去向已变化，请核对后重新授权。', tools_disabled: '工具已关闭，请检查对话设置。',
+  model_failed: '未得到有效的下一步操作。', emergency_stop: '工具已急停，旧许可已失效。',
+  pairing_changed: '电脑已重新配对。', owner_changed: '原所有者权限已失效。', wrong_source: '授权未开放给此用途。',
+  source_changed: '原活动或事项版本已失效。', source_paused: '原活动或事项已暂停。', needs_help: '需要你在本机处理。',
+  copy_exists: '指定位置已有文件，无法确认是本次新建的副本。', timeout: '操作已超时，请检查应用。',
+  missing_evidence: '还未取得目标要求的回读证据。', connection_lost: '连接中断，待查原操作结果。',
+  not_called: '本次输入没有发出。', input_busy: '等待其他桌面操作交还输入。', stopped: '已停止。',
+  rejected: '已拒绝本次操作。', yielded: '角色已放下这次任务。', run_changed: '任务状态已变化，请核对后重试。',
+  decision_changed: '这次确认已失效。', not_released: '请先在本机交还控制，等待上一步结果。',
+  request_id_conflict: '本次编号已用于其他内容，请刷新核对任务。', cannot_constrain_effect: '共享范围不支持这个用途。',
+};
+export function reasonFor(code: string) {
+  return reasons[code] || '';
+}
+export function computerError(error: unknown) {
+  if (error instanceof ApiError) {
+    if (error.status === 404) return '服务未提供电脑操作接口，请核对版本。';
+    return reasonFor(error.detail || '') || error.message;
+  }
+  return '未能读取最新结果，请刷新后核对。';
+}
+export function resultOf(run: UseRun): string {
+  if (run.state === 'waiting' && run.decision) return run.decision.kind === 'input' ? '等你确认' : '等你核实';
+  if (run.state !== 'ended') {
+    return { queued: '待开始', running: '进行中', waiting: '等待中', paused: '已暂停', stopping: '停止中，正在查证' }[run.state];
+  }
+  if (run.outcome === 'already_satisfied') return '已满足，无需重做';
+  if (run.outcome === 'achieved') return run.check === 'copy' ? '已发现副本' : '已核实';
+  if (run.outcome === 'explored') return '探索结束';
+  if (run.outcome === 'unresolved') return '结果待核实';
+  return '未完成';
+}
+export function grantName(grant: UseGrant) {
+  return [grant.scope.label, modes[grant.mode], grant.pixels ? '可看图' : '仅控件',
+    grant.confirm_input ? '逐步确认' : '', grant.expires_at ? new Date(grant.expires_at).toLocaleString('zh-CN') : '',
+  ].filter(Boolean).join(' · ');
+}

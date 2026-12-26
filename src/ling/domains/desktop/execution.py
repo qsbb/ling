@@ -158,7 +158,28 @@ async def prepare(
         text = action.text if isinstance(action, c.Edit) and run.source == "manual" else None
         if isinstance(action, c.Edit) and action.material and run.source == "manual":
             text = cu.unseal(box, run)["value"]
-        cu.decision(box, run, "input", target=label, action=action.kind, text=text, pending=binding)
+        detail = ""
+        if isinstance(action, c.Key):
+            detail = action.key
+        elif isinstance(action, c.Click):
+            detail = f"{'右键' if action.button == 'right' else '左键'} ({action.point.x}, {action.point.y})"
+        elif isinstance(action, c.Drag):
+            first, last = action.points[0], action.points[-1]
+            detail = f"({first.x}, {first.y}) → ({last.x}, {last.y})"
+        elif isinstance(action, c.Scroll):
+            detail = f"({action.point.x}, {action.point.y}) {action.ticks:+d} 格"
+        if not target and obs.frame:
+            detail += f" · 图像 {obs.frame.width} × {obs.frame.height}"
+        cu.decision(
+            box,
+            run,
+            "input",
+            target=label,
+            action=action.kind,
+            text=text,
+            detail=detail,
+            pending=binding,
+        )
         if not target and obs.frame:
             run.decision = {**run.decision, "viewport": obs.frame.frame_id}
         return None
@@ -295,7 +316,12 @@ async def observe(db, device, run, grant, box, obs: c.Observation) -> bool:
     if obs.issue:
         cu.transition(run, "paused", obs.issue)
         return False
-    if not obs.targets and not obs.frame and not obs.check_result and not grant.policy["vision_model"]:
+    if (
+        not obs.targets
+        and not obs.frame
+        and not obs.check_result
+        and not grant.policy["vision_model"]
+    ):
         cu.transition(run, "paused", "no_controls")
         return False
     newly_observed = not run.evidence.get("seen")

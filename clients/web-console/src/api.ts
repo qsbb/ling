@@ -2327,8 +2327,8 @@ export const api = {
    */
 
   /** `GET /v1/desktop`：设备、暂停开关、最近 20 条任务（新的在前）。 */
-  desktopStatus(signal?: AbortSignal): Promise<DesktopStatus> {
-    return request<DesktopStatus>('/v1/desktop', {
+  desktopStatus(signal?: AbortSignal, deviceOnly = false): Promise<DesktopStatus> {
+    return request<DesktopStatus>(deviceOnly ? '/v1/desktop?device_only=true' : '/v1/desktop', {
       cache: 'no-store',
       ...(signal ? { signal } : {}),
     });
@@ -2348,8 +2348,9 @@ export const api = {
   },
 
   /** 暂停/恢复接收。恢复要求伴生端就绪，否则 409 `desktop_not_ready`。 */
-  controlDesktop(paused: boolean): Promise<DesktopStatus> {
-    return request<DesktopStatus>('/v1/desktop/control', jsonInit('PUT', { paused }));
+  controlDesktop(paused: boolean, deviceOnly = false): Promise<DesktopStatus> {
+    const path = '/v1/desktop/control' + (deviceOnly ? '?device_only=true' : '');
+    return request<DesktopStatus>(path, jsonInit('PUT', { paused }));
   },
 
   /**

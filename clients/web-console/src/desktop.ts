@@ -30,6 +30,7 @@ export interface DesktopDevice {
   name: string;
   state: DesktopDeviceState;
   last_seen_at: string | null;
+  notepad_ready?: boolean;
 }
 
 export interface DesktopTask {
@@ -200,6 +201,10 @@ export function capabilityOf(status: DesktopStatus | null): DesktopCapability {
           : '伴生端离线。确认那台电脑上的 ling 伴生端仍在运行。',
       connection,
     };
+  }
+  if (device.notepad_ready === false) {
+    return { canSubmit: false, canResume: false, connection,
+      blocker: '电脑已连接。要写入临时记事本，请在 Windows 单独启动记事本伴生端。' };
   }
   return { canSubmit: true, canResume: false, blocker: null, connection };
 }

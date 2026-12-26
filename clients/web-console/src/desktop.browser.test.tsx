@@ -93,6 +93,9 @@ function task(overrides: Record<string, unknown> = {}) {
 }
 
 interface Scenario {
+  path?: string;
+  firstFetchFails?: boolean;
+  computer?: (req: Request) => { status: number; body?: string; contentType?: string };
   status?: Record<string, unknown>;
   grant?: Record<string, unknown> | null;
   /** 第一次 POST /tasks 返回什么（用来造"送到一半断了"）。 */
@@ -129,6 +132,7 @@ async function openDesktop(
   const page = await context.newPage();
   const requests: Request[] = [];
   let polls = 0;
+  let failSummary = !!scenario.firstFetchFails;
   let submitIndex = 0;
   let tasks = (scenario.status?.tasks as unknown[] | undefined) ?? [];
 
@@ -146,8 +150,10 @@ async function openDesktop(
     if (path === '/v1/version') return route.fulfill(json({ current: '0.0.15' }));
     if (path === '/v1/sessions') return route.fulfill(json({ sessions: [] }));
 
+    if (scenario.computer && path.startsWith('/v1/desktop/computer')) return route.fulfill(scenario.computer(route.request()));
     if (path === '/v1/desktop' && method === 'GET') {
       polls += 1;
+      if (failSummary) return route.fulfill(json({}, 503));
       return route.fulfill(json(statusBody({ ...scenario.status, tasks })));
     }
     if (path === '/v1/desktop/autonomy' && method === 'GET') {
@@ -190,7 +196,13 @@ async function openDesktop(
     return route.fulfill(json({ error: { code: 'not_found', message: path, retriable: false, detail: null } }, 404));
   });
 
-  await page.goto(`${baseUrl}/desktop`, { waitUntil: 'domcontentloaded' });
+  await page.goto(baseUrl + (scenario.path || '/desktop'), { waitUntil: 'domcontentloaded' });
+  if (scenario.firstFetchFails) {
+    const retry = page.getByTestId('desktop-load-error').getByRole('button');
+    await retry.waitFor({ timeout: 10_000 });
+    failSummary = false;
+    await retry.click();
+  }
   await page.locator('[data-testid="desktop-page"], [data-testid="desktop-forbidden"]').first().waitFor({ timeout: 20_000 });
   // 等样式真的注入：否则量到的是裸 DOM 的宽度，"没溢出"是假结论。
   await page.waitForFunction(() => document.styleSheets.length > 3, undefined, { timeout: 20_000 });
@@ -351,4 +363,110 @@ describe('Windows 桌面任务（真实浏览器）', () => {
     const overflow = await overflowOf(page);
     expect(overflow.doc).toBeLessThanOrEqual(1);
   }, TIMEOUT);
+});
+
+describe('电脑操作与配对页', () => {
+  it('配对页只读取设备摘要，暂停也不会取得任务或授权', async ctx => {
+    if (skip(ctx)) return;
+    const { page, requests } = await openDesktop({ width: 390, height: 844 }, {
+      path: '/extensions?tab=devices', firstFetchFails: true,
+    });
+    await page.getByTestId('desktop-pause').click();
+    await page.getByTestId('desktop-resume').waitFor();
+    await page.getByTestId('desktop-refresh').click();
+    expect(requests.length).toBeGreaterThanOrEqual(2);
+    for (const req of requests) {
+      const url = new URL(req.url());
+      expect(['/v1/desktop', '/v1/desktop/control']).toContain(url.pathname);
+      expect(url.searchParams.get('device_only')).toBe('true');
+    }
+    expect(await page.getByTestId('desktop-computer').count()).toBe(0);
+    expect((await overflowOf(page)).doc).toBeLessThanOrEqual(1);
+  }, TIMEOUT);
+
+  for (const width of [1440, 390]) {
+    it('逐步授权、断网重试、暂停与查证，宽度 ' + width, async ctx => {
+      if (skip(ctx)) return;
+      const scope = { scope_ref: 'selected', kind: 'field', label: '示例编辑区',
+        actions: ['set_value'], pixels: false, verify_copy: false };
+      const base = { connected: true, ready: true, taken: false, paused: false, scope,
+        action_model: { key: 'action_model', label: '本地模型 / 动作' }, vision_model: null };
+      const material = '东岸渡口 · 只出现一次';
+      let grants: Record<string, unknown>[] = [];
+      let runs: Record<string, unknown>[] = [];
+      let attempt = 0;
+      let lost = false;
+      const runRequests: Record<string,string>[] = [];
+      const commands: Record<string,unknown>[] = [];
+      const status = () => json({ ...base, grants, runs });
+      const { page } = await openDesktop({ width, height: 940 }, {
+        path: '/desktop?tab=computer',
+        status: { device: { name: '演练电脑', state: 'ready', last_seen_at: NOW, notepad_ready: false } },
+        computer: req => {
+          if (req.method() === 'GET') {
+            if (lost) { lost = false; return json({},503); }
+            return status();
+          }
+          if (req.method() === 'DELETE') { grants = []; return {status:204}; }
+          const data = req.postDataJSON();
+          if (req.method() === 'PUT') {
+            grants = [{ ...data, scope, id: 'grant_a', revision: 3, available: true, reason: '', pixels: false }];
+            return json(grants[0]);
+          }
+          if (req.url().endsWith('/runs')) {
+            runRequests.push(data);
+            if (++attempt === 1) { lost = true; return json({},503); }
+            runs = [{ id: 'run_a', goal: data.goal, state: 'waiting', source: 'manual', scope: scope.label,
+              check: data.check, grant_id: 'grant_a', revision: 4, seq: 0, reason: 'input', outcome: '',
+              summary: '已读取获准范围内的界面', created_at: NOW, updated_at: NOW,
+              decision: { kind: 'input', id: 'approval_a', target: '示例编辑区', action: 'set_value', text: data.value } }];
+            return json(runs[0], 202);
+          }
+          commands.push(data);
+          const state = data.kind === 'pause' ? 'paused' : data.kind === 'stop' ? 'ended' : 'running';
+          runs = [{ ...runs[0], revision: data.expected_revision + 1, decision: null, state,
+            reason: '', outcome: state === 'ended' ? 'unresolved' : '' }];
+          return json(runs[0]);
+        },
+      });
+      const area = page.getByTestId('computer-use');
+      const button = (name: string) => area.getByRole('button', { name, exact: true });
+      await button('设置授权').click();
+      await area.getByLabel('每次输入前由我确认').check();
+      await area.getByLabel('角色自主使用').check();
+      await area.getByLabel('持续事项').check();
+      expect((await overflowOf(page)).doc).toBeLessThanOrEqual(1);
+      await button('确认授权').click();
+      await area.getByLabel('目标', {exact:true}).fill('只替换共享稿件');
+      await area.getByLabel('指定稿件').fill(material);
+      expect(grants[0]).toMatchObject({expected_revision:0,mode:'field',scope_ref:'selected',confirm_input:true,
+        purposes:['manual','life','work'],action_model:'action_model',vision_model:null});
+      await button('开始任务').click();
+      await area.getByRole('alert').first().waitFor();
+      await button('开始任务').click();
+      await button('允许这一步').waitFor();
+      expect(runRequests[0]?.request_id).toMatch(UUID4);
+      expect(runRequests[0]).toEqual(runRequests[1]);
+      expect(runRequests[0]).toMatchObject({value:material,check:'value',grant_revision:3,grant_id:'grant_a'});
+      expect(await area.getByText(material,{exact:true}).count()).toBe(1);
+      expect((await overflowOf(page)).doc).toBeLessThanOrEqual(1);
+      await button('允许这一步').click();
+      await button('停止任务').waitFor();
+      expect(commands[0]).toMatchObject({ kind: 'approve', decision_id: 'approval_a',expected_revision:4 });
+      expect(await area.getByText(material,{exact:true}).count()).toBe(0);
+      await button('暂停任务').click();
+      await button('继续任务').click();
+      await button('暂停任务').waitFor();
+      await button('停止任务').click();
+      await area.getByText('结果待核实').waitFor();
+      expect(await button('继续任务').count()).toBe(0);
+      expect(commands.map(c => c.kind)).toEqual(['approve','pause','resume','stop']);
+      expect(new Set(commands.map(c => c.command_id)).size).toBe(4);
+      await button('收回授权').click();
+      await button('设置授权').waitFor();
+      expect(await button('开始任务').count()).toBe(0);
+      await page.getByTestId('desktop-notepad').click();
+      expect(await page.getByTestId('desktop-submit-button').isDisabled()).toBe(true);
+    }, TIMEOUT);
+  }
 });

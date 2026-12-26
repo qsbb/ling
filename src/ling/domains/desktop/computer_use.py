@@ -422,11 +422,14 @@ def decision(
     *,
     target: str,
     action: str = "",
+    detail: str = "",
     text: str | None = None,
     pending: dict | None = None,
 ) -> None:
     key = new_id("decision")
-    preview = c.DecisionView(id=key, kind=kind, target=target, action=action, text=text)  # type: ignore[arg-type]
+    preview = c.DecisionView(
+        id=key, kind=kind, target=target, action=action, detail=detail, text=text
+    )  # type: ignore[arg-type]
     run.decision = {
         "id": key,
         "kind": kind,

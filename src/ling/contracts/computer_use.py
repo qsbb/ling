@@ -133,6 +133,7 @@ class DecisionView(Strict):
     id: str
     kind: Literal["input", "review", "uncertain"]
     action: str
+    detail: str = ""
     target: str
     text: str | None = None
 

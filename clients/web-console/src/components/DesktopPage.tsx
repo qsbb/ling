@@ -27,6 +27,9 @@
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ApiError, api } from '../api';
+import { navigate, useLocationHref } from '../route';
+import { PageTabs } from './PageTabs';
+import { ComputerUsePanel, useComputerStatus } from './ComputerUsePanel';
 import { copyPlainText } from '../clipboard';
 import {
   DESKTOP_POLL_MS,
@@ -908,7 +911,18 @@ export interface DesktopPageProps {
 }
 
 export function DesktopPage({ siteUrl, pairingOnly }: DesktopPageProps): React.ReactElement {
+  const location = useLocationHref();
+  const tab = new URLSearchParams(location.split('?')[1]).get('tab');
+  const { data: computer, error: computerError, refresh: refreshComputer, clear: clearComputer } = useComputerStatus();
   const [status, setStatus] = useState<DesktopStatus | null>(null);
+  const [initialTab, setInitialTab] = useState<'notepad' | 'computer'>();
+  const section = tab === 'computer' || (!tab && initialTab === 'computer') ? 'computer' : 'notepad';
+  useEffect(() => {
+    if (status && computer && !initialTab) {
+      setInitialTab((status.device?.notepad_ready === false && computer.connected)
+        || computer.runs.some(r => r.state !== 'ended') ? 'computer' : 'notepad');
+    }
+  }, [status, computer, initialTab]);
   const [grant, setGrant] = useState<DesktopActivityGrant | null>(null);
   const [forbidden, setForbidden] = useState(false);
   const [loadError, setLoadError] = useState<ExplainedError | null>(null);
@@ -929,7 +943,8 @@ export function DesktopPage({ siteUrl, pairingOnly }: DesktopPageProps): React.R
    * 正是这一页最不该出现的假象；错误走上方的错误条。
    */
   const refresh = useCallback(async (signal: AbortSignal) => {
-    const next = await api.desktopStatus(signal);
+    const next = await api.desktopStatus(signal, pairingOnly);
+    if (signal.aborted) return;
     // 一次性提示（"已提交…"）是**对上一个动作**的回执，下一拍真实状态到了就该退场：
     // 任务变成 succeeded 之后还挂着"等待伴生端领取"，会把已经完成的事说成在等。
     // 这里按"任务集合变了"判断，而不是按时间自动消失——时间到了但状态没变时，
@@ -941,15 +956,10 @@ export function DesktopPage({ siteUrl, pairingOnly }: DesktopPageProps): React.R
     setLoaded(true);
     setForbidden(false);
     setLoadError(null);
-    try {
-      const autonomy = await api.desktopAutonomy(signal);
-      setGrant(autonomy.grant);
-    } catch (error) {
-      // 403 会由下面统一抛；其余错误保留旧 grant，只显示错误。
-      if (error instanceof ApiError && error.status === 403) throw error;
-      setLoadError(explainError(error));
-    }
-  }, []);
+    if (pairingOnly) return;
+    const [autonomy] = await Promise.all([api.desktopAutonomy(signal), refreshComputer(signal)]);
+    if (!signal.aborted) setGrant(autonomy.grant);
+  }, [pairingOnly, refreshComputer]);
 
   // 轮询：进页面立刻一拍，离开/卸载时清定时器并 abort 在途请求。
   useEffect(() => {
@@ -994,11 +1004,14 @@ export function DesktopPage({ siteUrl, pairingOnly }: DesktopPageProps): React.R
           setLoaded(true);
         } else {
           // 204（解除配对）：重新拉一次，拿到真实状态而不是自己猜。
-          const fresh = await api.desktopStatus();
+          const fresh = await api.desktopStatus(undefined, pairingOnly);
           setStatus(fresh);
-          const autonomy = await api.desktopAutonomy().catch(() => null);
-          if (autonomy) setGrant(autonomy.grant);
+          if (!pairingOnly) {
+            const autonomy = await api.desktopAutonomy().catch(() => null);
+            if (autonomy) setGrant(autonomy.grant);
+          }
         }
+        if (!pairingOnly) await refreshComputer();
         if (success) setNotice(success);
       } catch (error) {
         if (error instanceof ApiError && error.status === 403) {
@@ -1010,7 +1023,7 @@ export function DesktopPage({ siteUrl, pairingOnly }: DesktopPageProps): React.R
         setBusy(null);
       }
     },
-    [],
+    [pairingOnly, refreshComputer],
   );
 
   const pair = async (name: string) => {
@@ -1019,7 +1032,8 @@ export function DesktopPage({ siteUrl, pairingOnly }: DesktopPageProps): React.R
       async () => {
         const result = await api.pairDesktop(name);
         setToken(result.token);
-        const fresh = await api.desktopStatus();
+        clearComputer();
+        const fresh = await api.desktopStatus(undefined, pairingOnly);
         setGrant(null);
         return fresh;
       },
@@ -1032,6 +1046,7 @@ export function DesktopPage({ siteUrl, pairingOnly }: DesktopPageProps): React.R
       'unpair',
       async () => {
         await api.unpairDesktop();
+        clearComputer();
         setToken(null);
         setGrant(null);
       },
@@ -1040,13 +1055,13 @@ export function DesktopPage({ siteUrl, pairingOnly }: DesktopPageProps): React.R
   };
 
   const resume = async () => {
-    await runAction('resume', () => api.controlDesktop(false), '已恢复接收。');
+    await runAction('resume', () => api.controlDesktop(false, pairingOnly), '已恢复接收。');
   };
 
   const pause = async () => {
     await runAction(
       'pause',
-      () => api.controlDesktop(true),
+      () => api.controlDesktop(true, pairingOnly),
       '已暂停接收。已经开始的单次动作可能仍会完成，页面会保留最后收到的步骤。',
     );
   };
@@ -1177,10 +1192,7 @@ export function DesktopPage({ siteUrl, pairingOnly }: DesktopPageProps): React.R
           error={loadError ?? { reason: '读不到桌面状态', hint: '稍后重试。', retriable: true, code: 'internal', detail: null, traceId: null }}
           onRetry={() => {
             setLoadError(null);
-            void api.desktopStatus().then((next) => {
-              setStatus(next);
-              setLoaded(true);
-            }).catch((error) => setLoadError(explainError(error)));
+            void refresh(new AbortController().signal).catch((error) => setLoadError(explainError(error)));
           }}
         />
       </section>
@@ -1193,10 +1205,10 @@ export function DesktopPage({ siteUrl, pairingOnly }: DesktopPageProps): React.R
     <section className="page desktop-page" data-testid="desktop-page">
       <header className="page__head">
         <div>
-          <h1 className="page__title">Windows 桌面任务</h1>
+          <h1 className="page__title">{pairingOnly ? '配对 Windows 电脑' : 'Windows 桌面任务'}</h1>
           <p className="page__subtitle">
-            让 Ling 在一台 Windows 电脑上打开记事本、写入一段文字，从编辑区逐字回读。
-            只有所有者能配对、暂停与授权。
+            {pairingOnly ? '在这里配对和控制设备接收。任务与授权在桌面页管理。'
+              : '在本机选定共享范围，或让 Ling 打开临时记事本写入一段文字。'}
           </p>
         </div>
         <button
@@ -1220,7 +1232,7 @@ export function DesktopPage({ siteUrl, pairingOnly }: DesktopPageProps): React.R
         </div>
       ) : null}
 
-      {grantLive ? (
+      {!pairingOnly && section === 'notepad' && grantLive ? (
         <p className="desktop-live-note" data-testid="desktop-polling-note">
           授权还在推进，本页每 {DESKTOP_POLL_MS / 1000} 秒刷新一次，决定变化会自己出现。
         </p>
@@ -1252,7 +1264,16 @@ export function DesktopPage({ siteUrl, pairingOnly }: DesktopPageProps): React.R
         之前在途任务藏在输入框下面，进页面先看到一个大输入框，得往下滚才知道
         上一条是成功了还是卡住了——那正是这一页最该先回答的问题。
       */}
-      {!pairingOnly && <>
+      {pairingOnly ? <button type="button" className="ghost-button" onClick={() => navigate('/desktop')}>前往桌面任务</button> : <>
+      <PageTabs label="桌面任务类型" current={section} onSelect={next => navigate('/desktop?tab=' + next)}
+        tabs={[
+          { key: 'computer', label: '电脑操作' + (computer?.runs.some(r => r.decision) ? ' · 待确认' : ''), testid: 'desktop-computer' },
+          { key: 'notepad', label: '记事本' + (activeTaskOf(status.tasks) ? ' · 进行中' : ''), testid: 'desktop-notepad' },
+        ]} />
+      <div className="cu-tab" id="domain-panel-computer" role="tabpanel" aria-labelledby="domain-tab-computer" hidden={section !== 'computer'}>
+        <ComputerUsePanel status={computer} error={computerError} refresh={refreshComputer} siteUrl={siteUrl} devicePaused={status.paused} />
+      </div>
+      <div className="cu-tab" id="domain-panel-notepad" role="tabpanel" aria-labelledby="domain-tab-notepad" hidden={section !== 'notepad'}>
       <CurrentPanel status={status} onCancel={(task) => void cancel(task)} cancelBusy={cancelBusy} />
 
       <HistoryPanel tasks={status.tasks} onCancel={(task) => void cancel(task)} cancelBusy={cancelBusy} />
@@ -1272,6 +1293,7 @@ export function DesktopPage({ siteUrl, pairingOnly }: DesktopPageProps): React.R
         onSave={saveGrant}
         onRevoke={revokeGrant}
       />
+      </div>
       </>}
     </section>
   );

@@ -1,0 +1,70 @@
+.cu-stack, .cu-tab {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  gap: 16px;
+  overflow-wrap: anywhere;
+}
+.cu-tab[hidden] { display: none }
+.cu-fields {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  gap: 12px;
+}
+.cu-fields input, .cu-fields select, .cu-options select {
+  box-sizing: border-box;
+  color: inherit;
+  min-width: 0;
+  text-overflow: ellipsis;
+}
+.cu-options {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 20px;
+  border: 0;
+  margin: 0;
+  padding: 0;
+  min-width: 0;
+  font-size: 13px;
+}
+.cu-options legend { color: var(--ink-faint); padding: 0; font-size: 12px }
+.cu-options label {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-height: 32px;
+}
+.cu-options select { width: auto; }
+.cu-options input { margin: 0; accent-color: var(--accent) }
+.cu-grant, .cu-run, .cu-editor {
+  border-top: 1px solid var(--line);
+  padding: 12px 0 2px;
+  font-size: 13px;
+  line-height: 1.65;
+}
+.cu-grant {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.cu-run, .cu-disclosure { display: grid; gap: 6px; min-width: 0 }
+.cu-stack pre { white-space: pre-wrap; overflow-wrap: anywhere; margin: 0; font-size: 12px; max-height: 16rem; overflow: auto; }
+.cu-disclosure, .cu-terminal {
+  background: var(--paper);
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  padding: 10px 12px;
+  font-size: 12.5px;
+  line-height: 1.65;
+}
+.cu-status { font-size: 12px; color: var(--accent); font-weight: 600 }
+.cu-status[data-alert=true], .cu-error, .cu-stack .cu-stop { color: var(--danger); }
+.cu-error { font-size: 13px; margin: 0 }
+@media (max-width: 660px) {
+  .cu-fields { grid-template-columns: minmax(0, 1fr) }
+  .cu-options label, .cu-stack button { min-height: 40px }
+  .cu-grant .desktop-form__actions { width: 100% }
+}
