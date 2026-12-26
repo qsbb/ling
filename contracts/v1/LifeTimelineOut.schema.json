@@ -584,6 +584,21 @@
       "additionalProperties": false,
       "description": "已发生的入睡或小休。进行中只给状态有效期，实际结束后才填结束时刻。",
       "properties": {
+        "activity_id": {
+          "anyOf": [
+            {
+              "maxLength": 128,
+              "minLength": 1,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "同一响应内可见的对应模拟活动，供合并重复记录",
+          "title": "Activity Id"
+        },
         "ended_at": {
           "anyOf": [
             {

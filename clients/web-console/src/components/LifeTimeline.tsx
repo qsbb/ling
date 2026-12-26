@@ -339,7 +339,7 @@ function SegmentRow({ node, owner, rests, depth, bySegment, now, timeZone, timel
               <span>{isCollapsed ? '展开步骤' : '收起步骤'}</span>
             </button>
           ) : null}
-          {ownFacts.some(({fact}) => simulatedName(fact) || fact.body_actions?.length) &&
+          {((!night && periods.length > 0) || ownFacts.some(({fact}) => simulatedName(fact) || fact.body_actions?.length)) &&
             <span className="tl-seg__tag">原计划</span>}
           <span className="tl-seg__title">{title}</span>
           {tag && tag !== title ? <span className="tl-seg__tag">{tag}</span> : null}

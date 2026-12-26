@@ -69,6 +69,7 @@ async def load_body_actions(
 async def load_rest_periods(
     session: AsyncSession, segments: Sequence[ScheduleSegmentRow], *,
     actor_id: str, subject_id: str, now: datetime,
+    linked_activities: dict[str, str | None] | None = None,
 ) -> RestPeriods:
     """Owner only. Never associate a rest using the planned time or a similar title."""
     visible = {
@@ -135,6 +136,9 @@ async def load_rest_periods(
                 continue
         period = TimelineRestPeriod(
             kind=kind, started_at=episode.occurred_at,
+            activity_id=episode.activity_id if (
+                linked_activities and episode.activity_id and linked_activities.get(episode.activity_id) == source.id
+            ) else None,
             ended_at=episode.until if ended else None,
             valid_until=None if ended else episode.until,
             interrupted=ended and episode.result.get("interrupted") is True,

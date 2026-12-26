@@ -727,6 +727,36 @@ describe('休息事实和原计划', () => {
     }
   });
 
+  it('休息按实际发生的次数统计，同一段内其他独立回执仍要保留', () => {
+    const finished = {...nap, activity_id:'nap', ended_at:'2026-11-08T00:07:00Z', valid_until:null};
+    const plan = {...night, title:'打算看完一本书', anchor_kind:'', detail:null, rest_periods:[finished]};
+    const napRecord = fact({activity_id:'nap', schedule_segment_id:plan.segment_id, kind:'reading',
+      state:'completed', origin:'simulated', schedule_outcome:'simulated', simulation_name:'日常活动',
+      started_at:'2026-11-08T00:02:00Z', ended_at:'2026-11-08T00:09:00Z', evidence_kind:'simulated_outcome'});
+    const [today, track] = render([plan],now,true,[napRecord]);
+    expect(today).toContain('今日活动记录 1 条');
+    for (const html of [today,track]) {
+      expect(html).toContain('小休已结束');
+      expect(html).toContain('原计划');
+      expect(html).not.toMatch(/模拟活动已结束|已经读完|正在读书/);
+    }
+    const tool = fact({activity_id:'tool', schedule_segment_id:plan.segment_id, kind:'writing',
+      state:'completed',origin:'tool_receipt',evidence_kind:'observed',
+      started_at:'2026-11-08T00:01:00Z',ended_at:'2026-11-08T00:02:00Z'});
+    const [both, full] = render([plan],now,true,[napRecord, tool]);
+    expect(both).toContain('今日活动记录 2 条');
+    expect(full).toContain('写作');
+    expect(full).toContain('小休已结束');
+    const water = {occurred_at:'2026-11-08T00:02:00Z',description:'喝了水'};
+    const [mixed, details] = render([plan],now,true,[{...napRecord,body_actions:[water]}]);
+    expect(mixed).toContain('今日活动记录 2 条');
+    for (const html of [mixed,details]) {
+      expect(html).toContain('小休已结束');
+      expect(html).toContain('喝了水');
+    }
+    for (const html of render([plan],now,false,[napRecord])) expect(html).not.toContain('小休已结束');
+  });
+
   it('新旧模拟结果只标一次来源，保留真实起止', () => {
     const item = {...night, title:'校对短篇', anchor_kind:'', detail:null};
     for (const schedule_outcome of [null, 'simulated'] as const) {

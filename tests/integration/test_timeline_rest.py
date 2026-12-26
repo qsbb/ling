@@ -198,6 +198,8 @@ async def test_short_break_uses_the_linked_activity_only(logged_in, monkeypatch)
         item = (await read(logged_in.client))[seg]
         assert item["title"] == "整理书架"
         assert times(item) == [("rest", start, _at(DAY, 10, 25), None, False)]
+        # Only the full timeline also contains the corresponding activity.
+        assert item["rest_periods"][0].get("activity_id") == (aid if read is timeline else None)
     async with session_scope() as db:
         (await db.get_one(ActivityRow, aid)).schedule_segment_id = None
     assert not times((await timeline(logged_in.client))[seg])

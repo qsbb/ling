@@ -7,6 +7,7 @@ import type {
   LifeTimelineOut,
   LifeTimelineSegment,
   OutlineJobOut,
+  RestPeriod,
   TimelineState,
 } from '../types';
 
@@ -290,13 +291,19 @@ function sortByStart(a: DayRecord, b: DayRecord): number {
   return left.localeCompare(right) || a.fact.activity_id.localeCompare(b.fact.activity_id);
 }
 
+export function isRecordedRest(period: RestPeriod, now: Date): boolean {
+  const start = Date.parse(period.started_at);
+  return (period.kind === 'sleep' || period.kind === 'rest') && start <= now.getTime()
+    && (!period.ended_at || Date.parse(period.ended_at) >= start && Date.parse(period.ended_at) <= now.getTime());
+}
+
 export function mergeDayTimeline(
   timeline: Pick<LifeTimelineOut, 'segments' | 'facts'>,
   owner = false,
   now = new Date(),
 ): DayTimeline {
   const checks: LifeTimelineFact[] = [];
-  const visible = new Set(timeline.segments.filter(s => s.status === 'current').map(s => s.segment_id));
+  const visible = new Map(timeline.segments.filter(s => s.status === 'current').map(s => [s.segment_id, s]));
   const seen = new Set<string>();
   const records: DayRecord[] = [];
   const bySegment = new Map<string, DayRecord[]>();
@@ -309,6 +316,11 @@ export function mergeDayTimeline(
     seen.add(fact.activity_id);
     const id = fact.schedule_segment_id;
     const segmentId = id && visible.has(id) ? id : null;
+    // 小休已经以真实起止单独展示。只合并同一活动，同段的其他回执和吃喝动作仍保留。
+    if (owner && segmentId && fact.origin === 'simulated' && !fact.body_actions?.length &&
+        visible.get(segmentId)?.rest_periods?.some(p => p.activity_id === fact.activity_id && isRecordedRest(p, now))) {
+      continue;
+    }
     const record = { fact, segmentId };
     if (isActivityRecord(fact)) records.push(record);
     else if (!segmentId || !fact.schedule_outcome) {

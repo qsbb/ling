@@ -1,5 +1,5 @@
 import type { RestPeriod } from '../types';
-import { formatFullDayTimeInZone } from './timelineModel';
+import { formatFullDayTimeInZone, isRecordedRest } from './timelineModel';
 
 interface ScheduleItem {
   anchor_kind?: string;
@@ -25,11 +25,7 @@ export function restByItem<T extends ScheduleItem>(items: readonly T[], now: Dat
   if (!owner) return result;
   const seen = new Set<string>();
   for (const item of items) {
-    const periods = (item.rest_periods ?? []).filter(p => {
-      const start = Date.parse(p.started_at);
-      return (p.kind === 'sleep' || p.kind === 'rest') && start <= now.getTime()
-        && (!p.ended_at || Date.parse(p.ended_at) >= start && Date.parse(p.ended_at) <= now.getTime());
-    });
+    const periods = (item.rest_periods ?? []).filter(p => isRecordedRest(p, now));
     if (!periods.length) continue;
     result.set(item, periods.filter(p => {
       const id = p.kind + '/' + Date.parse(p.started_at);

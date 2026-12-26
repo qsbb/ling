@@ -1229,9 +1229,6 @@ async def get_life_timeline(
             segment_rows = [(row, day) for row, day in segment_rows if row.id not in hidden]
         contact_titles = {key: "来源已失效的安排" for key in hidden} if is_owner else {}
         available = [item for item, _ in segment_rows if item.id not in hidden]
-        periods = await load_rest_periods(
-            session, available, actor_id=actor_id, subject_id=auth.user.subject_id, now=now,
-        ) if auth.user.role == "owner" else {}
         facts, hidden_facts = await _load_facts(
             session,
             actor_id=actor_id,
@@ -1242,6 +1239,10 @@ async def get_life_timeline(
             segments=available,
             include_body=auth.user.role == "owner",
         )
+        periods = await load_rest_periods(
+            session, available, actor_id=actor_id, subject_id=auth.user.subject_id, now=now,
+            linked_activities={fact.activity_id: fact.schedule_segment_id for fact in facts},
+        ) if auth.user.role == "owner" else {}
         report = await _load_dream_report(
             session, actor_id=actor_id, sleep_date=window.plan_day
         ) if is_owner else None

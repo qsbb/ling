@@ -2049,6 +2049,7 @@ export type TimelineLayer = 'block' | 'hour' | 'minute';
 /** 经授权的实际休息。有效期限只用于判断当前状态，不是实际结束时刻。 */
 export interface RestPeriod {
   kind: 'sleep' | 'rest';
+  activity_id?: string | null;
   started_at: string;
   ended_at: string | null;
   valid_until: string | null;

@@ -1302,6 +1302,7 @@ class TimelineRestPeriod(StrictModel):
     """已发生的入睡或小休。进行中只给状态有效期，实际结束后才填结束时刻。"""
 
     kind: Literal["sleep", "rest"]
+    activity_id: IdStr | None = Field(default=None, description="同一响应内可见的对应模拟活动，供合并重复记录")
     started_at: datetime
     ended_at: datetime | None = None
     valid_until: datetime | None = None

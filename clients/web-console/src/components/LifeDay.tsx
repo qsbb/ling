@@ -262,7 +262,7 @@ export function LifeDay({
                 const phase = firstAction ? 'past' : episode ? isResting(episode, at) ? 'now' : 'past'
                   : record && started ? isLiveNow(record, at) ? 'now' : 'past' : dayPhase(segment, at);
                 const status = night ? owner && unrecorded && '暂无休息记录'
-                  : !progress && !rests.length && (phase === 'now' ? '当前计划' : phase === 'past' ? '原计划' : '');
+                  : !progress && (rests.length || phase === 'past' ? '原计划' : phase === 'now' ? '当前计划' : '');
                 return (
                   <li key={segment.segment_id} data-phase={phase} data-testid={`life-plan-${segment.segment_id}`}
                     data-latest={segment.plan_day === timeline.action?.plan_day && segment.source === 'model'
