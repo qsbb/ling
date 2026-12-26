@@ -15,6 +15,8 @@ from tests.integration.test_audience_snapshot import _window
 from tests.integration.test_memory_policy import _publish
 from tests.integration.test_self_account import FIRST, PLAN, WORK, _prompt, _read, _say
 from tests.integration.test_speech_persona import _role, _select
+from tests.integration.test_turn_draft_effects import _answer, _send
+from tests.integration.test_turn_settlement import _facts
 
 pytestmark = pytest.mark.w0_web
 
@@ -25,6 +27,39 @@ async def _history(env, window):
             db, data_dir=env.settings.data_dir, memory_policy=MemoryPolicy(max_injected_memories=0),
         ).compile(subject_id=env.subject_id, window_id=window, user_text="你刚才说了什么？")
     return [m.content for m in context.messages if m.role == "assistant"], context.context_sources
+
+
+@pytest.mark.parametrize("change", ["input", "sources", "cycle"])
+async def test_recent_history_keeps_direct_inputs_and_follows_older_ones(logged_in, monkeypatch, change):
+    env = logged_in
+    await _publish(env, {"memory": {"max_injected_memories": 1}})
+    room = await _window(env)
+    turns = []
+    for i, text in enumerate((FIRST, PLAN, WORK)):
+        _answer(monkeypatch, text)
+        events = await _send(env, room, f"story-{i}")
+        _, incoming, (reply,), _ = await _facts(events[0][1]["turn_id"])
+        assert reply.text == text
+        turns.append((incoming.id, reply.id, reply.context_sources or []))
+    (start, first, _), (middle, second, _), (_, last, refs) = turns
+    assert {f"message:{middle}", f"message:{second}"} <= set(refs)
+    assert f"message:{first}" not in refs
+    assert [ref.split(":")[1] for ref in refs if ref.startswith("speech_origin:")] == [second]
+    elsewhere = await _window(env)
+    system, proof = await _prompt(env, elsewhere, memory_policy=MemoryPolicy(max_injected_memories=1))
+    assert WORK in system
+    async with session_scope() as db:
+        if change == "input":
+            (await db.get_one(Message, start)).memory_hidden_at = utcnow()
+        elif change == "sources":
+            row = await db.get_one(Message, second)
+            row.context_sources = [ref for ref in row.context_sources if ref != f"message:{first}"]
+        else:
+            row = await db.get_one(Message, first)
+            row.context_sources = [f"speech_origin:{last}:obsolete"]
+    async with session_scope() as db:
+        assert not await projections_current(db, sources=proof, subject_id=env.subject_id, window_id=elsewhere)
+    assert WORK not in (await _prompt(env, elsewhere))[0] and WORK not in (await _history(env, room))[0]
 
 
 @pytest.mark.parametrize("lost", ["input", "reply", "attempt", "receipt", "archive", "correction", "persona"])

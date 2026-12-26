@@ -3504,10 +3504,10 @@ class ContextCompiler:
                     context_sources.add(f"shared:{ref.removeprefix('message:')}")
                 elif ref.startswith(("message:", "knowledge:", "media:", "gist:", "gist_recent:", "gist_plan:")):
                     context_sources.add(ref)
+        inherited: set[str] = set()
         for message in usable:
-            # The previous delivery has already happened. Retain all its
-            # original message references, never replay its one-delivery grant.
-            context_sources.update(
+            # Keep prior evidence, never replay a one-delivery grant.
+            inherited.update(
                 ref for ref in message.context_sources if not ref.startswith((SPEECH_PREFIX, ACTION_PREFIX))
             )
             if (message.role == "user" and message.retracted_at is None) or message.message_id in group_own:
@@ -3523,16 +3523,16 @@ class ContextCompiler:
             context_sources.add(f"message:{quoted.message_id}")
         if wants_earlier and window_ctx is not None and window_ctx.summary:
             context_sources.update(window_ctx.context_sources or ())
-        # A statement can already carry the evidence of several older ones.
-        # Keep explicit selections and only the nearest edges from history.
-        speech_ids = origin_ids(context_sources)
-        if len(speech_ids) > 1:
-            covered = await speech_dependencies(self._session, message_ids=speech_ids)
-            chosen = {ref.removeprefix(SPEECH_PREFIX).partition(":")[0]
-                      for ref in context_sources if ref.startswith(SPEECH_PREFIX)}
-            context_sources.difference_update(
-                ref for ref in covered if ref.startswith(ORIGIN_PREFIX) and ref.split(":")[1] not in chosen
-            )
+        # A verified statement binds its own exact context and all earlier
+        # receipts. Keep the nearest edges and every directly used input.
+        speech_ids = origin_ids(context_sources | inherited)
+        if speech_ids:
+            for message in usable:
+                if message.role == "actor" and message.message_id in speech_ids:
+                    inherited.difference_update(
+                        ref for ref in message.context_sources if ref.startswith((ORIGIN_PREFIX, "message:"))
+                    )
+        context_sources.update(inherited)
         if persona_empty and external_data_present:
             contributions.insert(0, ContextContribution(
                 lane="constraints", text=_EXTERNAL_DATA_RULE,

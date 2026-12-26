@@ -289,7 +289,7 @@ async def visible_statements(
             result[reply.id] = SpokenText(
                 text, at, version, inputs,
                 _digest(key, actor_id, persona_id, subject_id, _binding(window), inputs, version,
-                        at.isoformat(), text, inherited),
+                        at.isoformat(), text, sorted(reply.context_sources or ())),
                 setting.source if setting and setting.source in (reply.context_sources or []) else None,
                 shares.get(window.id), inherited,
             )
