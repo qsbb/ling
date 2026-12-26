@@ -13,10 +13,12 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from connectors.desktop.computer import Journal, session
-from connectors.desktop.computer_surface import CopyWitness, Scene, signature
+from connectors.desktop.computer_surface import CopyWitness
+from connectors.desktop.computer_windows import Window, WindowsSurface
 from PIL import Image
 
 from ling.contracts import computer_use as c
@@ -99,12 +101,13 @@ async def test_companion_field_once_even_on_application_timeout(logged_in, tmp_p
         assert not socket.images and len(router.requests) == 1
 
 
-class Browser(Field):
-    """Only the test harness may start Chromium. The action model sees no DOM or file path."""
+class Browser(WindowsSurface):
+    """Drive the real Windows surface using offline stand-ins for UIA and Win32."""
+
+    origin = (-1170, 41)
 
     def __init__(self, directory, flags):
-        super().__init__()
-        self.scope = c.Scope(
+        scope = c.Scope(
             scope_ref="ferry",
             kind="window",
             label="渡口路线图",
@@ -119,8 +122,20 @@ class Browser(Field):
             text=True,
             encoding="utf-8",
         )
-        self.witness = CopyWitness(directory / "ferry-copy.json")
         self.actions = []
+        self.human = False
+        self.win = Window(42, 79, 1.25, (1, 3), Path("offline.exe"))
+        native = SimpleNamespace(
+            available=lambda: True,
+            taken=lambda: self.human,
+            monitor=lambda active: None,
+            foreground=lambda: self.win.hwnd,
+            ready_for_input=lambda handle: handle == self.win.hwnd,
+            capture=self._image,
+            pointer=self._pointer,
+        )
+        witness = CopyWitness(directory / "ferry-copy.json")
+        super().__init__(native, {"local": self.win}, scope, None, witness, {})
 
     def close(self):
         self.process.stdin.close()
@@ -136,57 +151,53 @@ class Browser(Field):
         print(json.dumps(request), file=self.process.stdin, flush=True)
         return json.loads(self.process.stdout.readline())
 
-    def capture(self, watch):
-        result = self.exchange(dict(kind="read", pixels=watch.pixels))
-        image = (
-            Image.open(io.BytesIO(base64.b64decode(result["image"]))).convert("RGB")
-            if result["image"]
-            else None
-        )
-        controls = [
-            c.Target(
-                target_ref=signature(name),
-                state_ref=signature(name),
-                role="Button",
-                name=name,
-                actions=["invoke"],
-            )
-            for name in result["names"]
-        ]
-        controls.append(
-            c.Target(
-                target_ref="notice",
-                state_ref=signature(result["text"]),
-                name=result["text"],
-                role="Text",
-                actions=[],
-            )
-        )
-        return Scene(
-            "fixture",
-            controls,
-            image=image,
-            origin=(-1170, 41),
-            surface_ref="offline_ferry",
-            output_ref=self.witness.output_ref,
-            check_result=self.witness.read(watch.run_id),
-        )
-
-    def execute(self, scene, action, watch, allowed):
-        assert allowed()
-        if action.kind == "click":
-            x, y = scene.points(action)[0]
-            command = dict(kind="click", x=x - scene.origin[0], y=y - scene.origin[1])
-        else:
-            command = dict(kind="invoke", name=scene.target(action.target_ref).name)
+    def _issue(self, command):
         self.actions.append(command)
-        result = self.exchange(command)
-        if self.witness.read(watch.run_id) == "copy_created":
-            return "verified", "copy_created"
-        before = {t.name for t in scene.targets}
-        if (set(result["names"]) | {result["text"]}) != before:
-            return "observed", "control_changed"
-        return "unknown", ""
+        self.exchange(command)
+
+    def _pointer(self, handle, action, points, allowed):
+        assert handle == self.win.hwnd and action.kind == "click" and allowed()
+        ((x, y),) = points
+        self._issue(dict(kind="click", x=x - self.origin[0], y=y - self.origin[1]))
+
+    def _image(self, handle):
+        assert handle == self.win.hwnd
+        result = self.exchange(dict(kind="read", pixels=True))
+        return Image.open(io.BytesIO(base64.b64decode(result["image"]))).convert("RGB"), self.origin
+
+    def _node(self, role, name):
+        # Only wrap the same labels a user can read. The production driver handles
+        # target identity, allowed operations, freshness, invocation and readback.
+        info = SimpleNamespace(
+            name=name,
+            control_type=role,
+            automation_id="",
+            runtime_id=(role, name),
+            element=SimpleNamespace(CurrentIsPassword=False),
+        )
+        node = SimpleNamespace(
+            element_info=info,
+            is_enabled=lambda: True,
+            is_visible=lambda: True,
+            has_keyboard_focus=lambda: False,
+        )
+        if role == "Button":
+            node.iface_invoke = SimpleNamespace(
+                Invoke=lambda: self._issue(dict(kind="invoke", name=name))
+            )
+        return node
+
+    def resolve(self, win):
+        assert win == self.win
+        return self.root_node
+
+    def foreground(self):
+        result = self.exchange(dict(kind="read"))
+        children = [self._node("Button", name) for name in result["names"]]
+        children.append(self._node("Text", result["text"]))
+        self.root_node = self._node("Window", self.scope.label)
+        self.root_node.descendants = lambda: children
+        return self.win, self.root_node
 
 
 class FerryModel(Scripted):
@@ -282,6 +293,8 @@ async def test_ferry_real_copy_from_controls_or_cropped_canvas(
             )
             assert "未核对内容" in result["summary"]
             assert len(surface.actions) == 3
+            # Approval rechecks the surface without asking the model for a different action.
+            assert len(router.requests) == (5 if "canvas" in flags else 3)
             assert socket.images == (3 + int(confirm) if "canvas" in flags else 0)
             assert all("data:image" not in r["messages"][-1].content for r in router.requests)
             assert all(
