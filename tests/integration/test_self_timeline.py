@@ -316,81 +316,44 @@ async def test_nothing_injected_when_no_experience(logged_in: TestEnv) -> None:
         ).build()
     assert "self_timeline" not in view.sources()
 
-async def test_plan_window_end_completes_activity(logged_in: TestEnv) -> None:
-    """计划窗口结束后，模拟活动必须能收尾；但收尾证据是 **clock_only**。
-
-    真实缺口：`life.tick` 原来只会"暂停"，活动永远不会 completed。
-    P0.5：这条路径写下的证据只说明"计划时段到了"——它**不是**事实，
-    所以收尾之后不许派生自我经历（旧断言 `created >= 1` 正是被堵掉的假事实）。
-    """
-    from datetime import UTC, datetime, timedelta
-
+async def test_plan_window_end_closes_activity_without_a_memory(logged_in: TestEnv, monkeypatch) -> None:
+    """仅走完计划时段会收起活动，不代表已经读完书。旧版时钟收尾也不能补成经历。"""
+    from ling import worker
     from ling.domains.agenda.service import AgendaService
-    from ling.worker import handle_life_tick
+    from ling.domains.evidence import activity_evidence_kind, is_fact_eligible
+    from ling.infra.models import AgendaPlanRow
 
     now = datetime.now(UTC)
+    monkeypatch.setattr(worker, "utcnow", lambda: now)
     async with session_scope() as session:
         agenda = AgendaService(session, actor_id=ACTOR)
-        # **窗口要真的全程醒着**：`is_awake` 按 `[wake, rest)` 判，而 `rest` 与
-        # `wake` 相等时"默认醒着"——那是唯一能保证测试不受运行时刻影响的口径。
-        #
-        # 这里原来写的是 `wake_minute=0, rest_minute=1439`（即 23:59 睡），
-        # 于是**每天 23:59 那一分钟**跑 CI 会假失败：`handle_life_tick` 的
-        # "该歇了"分支先 `return`，根本走不到下面的收尾逻辑，断言 `completed`
-        # 拿到空列表。2026-11-10 的 CI（UTC 15:50 = 上海 23:50 起跑，跑到
-        # 23:59 边界）就是这样红的——产品逻辑没错，是测试假设"永远醒着"
-        # 不成立。改成 wake == rest 之后，按 `is_awake` 的既定语义永远是醒着，
-        # 这个用例就与运行时刻无关了。
         await agenda.set_routine(timezone="Asia/Shanghai", wake_minute=0, rest_minute=0)
-        await agenda.propose_plan(
-            kind="reading",
-            title="读会儿书",
-            start_at=now - timedelta(minutes=30),
-            end_at=now - timedelta(minutes=1),  # 窗口已过
+        plan = await agenda.propose_plan(
+            kind="reading", title="读会儿书",
+            start_at=now - timedelta(minutes=1), end_at=now + timedelta(minutes=30),
         )
-    # 先开活动（用未过期的窗口）
+    await worker.handle_life_tick({})
     async with session_scope() as session:
-        agenda = AgendaService(session, actor_id=ACTOR)
-        plans = await agenda.upcoming()
-        await session.execute(
-            __import__("sqlalchemy").text(
-                "UPDATE agenda_plans SET start_at = :s, end_at = :e WHERE id = :i"
-            ),
-            {"s": now - timedelta(minutes=1), "e": now + timedelta(minutes=30), "i": plans[0].plan_id},
-        )
-    await handle_life_tick({})
-    # 把窗口推到过去，再推进一次 → 应该收尾
+        running, = await ActivityService(session, actor_id=ACTOR).scheduled()
+        assert running.plan_id == plan.plan_id and running.state == "running"
+
+    now += timedelta(minutes=30)
+    await worker.handle_life_tick({})
     async with session_scope() as session:
-        await session.execute(
-            __import__("sqlalchemy").text(
-                "UPDATE agenda_plans SET start_at = :s, end_at = :e"
-            ),
-            {"s": now - timedelta(minutes=40), "e": now - timedelta(minutes=1)},
-        )
-    await handle_life_tick({})
+        assert not await ActivityService(session, actor_id=ACTOR).scheduled()
+        assert (await session.get_one(AgendaPlanRow, plan.plan_id)).state == "skipped"
+        row = await session.get_one(ActivityRow, running.activity_id)
+        assert row.state == "cancelled" and row.checkpoint.get("closed_by") == "schedule_window"
+        assert not row.completion_evidence
+        assert activity_evidence_kind(row).value == "clock_only" and not is_fact_eligible(row)
+        assert await SelfTimelineService(session, actor_id=ACTOR).backfill() == 0
 
-    from ling.domains.activity.service import ActivityService
-
+    old_id = await _completed_activity(
+        logged_in, origin="simulated", evidence_kind="clock_only", evidence="计划时段结束", record=False,
+    )
     async with session_scope() as session:
-        rows = await ActivityService(session, actor_id=ACTOR).scheduled()
-    assert all(row.state != "running" for row in rows), "窗口结束后活动仍在运行"
-
-    # 证据种类必须是 clock_only：从计划时段结束推导出的完成不是真实经历。
-    from ling.domains.evidence import activity_evidence_kind, is_fact_eligible
-
-    async with session_scope() as session:
-        completed = list(
-            (
-                await session.execute(
-                    select(ActivityRow).where(ActivityRow.state == "completed")
-                )
-            ).scalars()
-        )
-        assert completed, "窗口结束后活动没有收尾"
-        kinds = {activity_evidence_kind(row).value for row in completed}
-        assert kinds == {"clock_only"}, kinds
-        assert not any(is_fact_eligible(row) for row in completed)
-
-    async with session_scope() as session:
-        created = await SelfTimelineService(session, actor_id=ACTOR).backfill()
-    assert created == 0, "clock_only 的收尾证据被 backfill 补成了自我经历"
+        old = await session.get_one(ActivityRow, old_id)
+        assert old.state == "completed" and activity_evidence_kind(old).value == "clock_only"
+        assert not is_fact_eligible(old)
+        assert await SelfTimelineService(session, actor_id=ACTOR).backfill() == 0
+        assert not await session.scalar(select(SelfExperienceRow).where(SelfExperienceRow.actor_id == ACTOR))
