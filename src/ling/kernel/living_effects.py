@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import json
 import logging
+from dataclasses import dataclass, field
+from datetime import datetime
 from hashlib import sha256
 from pathlib import Path
 
-from sqlalchemy import select, true
+from sqlalchemy import and_, select, true
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -29,6 +31,7 @@ from ling.infra import db
 from ling.infra.memory_privacy import active_message, open_purge_exists
 from ling.infra.models import (
     ActorEvent,
+    ConversationAttemptSnapshot,
     MemoryPurgeTombstone,
     Message,
     OutboxEvent,
@@ -108,40 +111,58 @@ async def _source(
     ).with_for_update())
 
 
+@dataclass(frozen=True, slots=True)
+class SpokenText:
+    text: str = field(repr=False)
+    at: datetime
+    persona_revision: int | None
+    source_ids: tuple[str, ...]
+    revision: str
+
+
 async def visible_statements(
-    session: AsyncSession, *, actor_id: str, subject_id: str, message_ids: set[str],
-) -> dict[str, str]:
+    session: AsyncSession, *, actor_id: str, subject_id: str, message_ids: set[str], persona_id: str,
+) -> dict[str, SpokenText]:
     """Check the exact originals recorded for each private reply, including merged inputs."""
     forgotten = select(MemoryPurgeTombstone.id).where(
         MemoryPurgeTombstone.subject_id == subject_id, MemoryPurgeTombstone.requested_at >= Message.created_at,
     ).correlate(Message).exists()
+    attempt = ConversationAttemptSnapshot
     replies = (await session.execute(select(
-        Message.id, Message.text, Message.turn_id, Message.attempt, Window,
-    ).join_from(Message, Window, Window.id == Message.window_id).where(
+        Message, Window, attempt.persona_revision,
+    ).join_from(Message, Window, Window.id == Message.window_id).outerjoin_from(
+        Message, attempt, and_(attempt.turn_id == Message.turn_id, attempt.attempt == Message.attempt),
+    ).where(
+        Message.output_modality == "text", (attempt.persona_id.is_(None) | (attempt.persona_id == persona_id)),
         Message.id.in_(message_ids), Message.recovery_record_only.is_(False),
         Message.recall_attempted_at.is_(None), active_message(), completed_actor_message(), delivered_reply(),
         Window.visibility == "subject_private", Window.actor_id == actor_id, Window.subject_id == subject_id,
         Window.archived.is_(False), Window.contact_unavailable_reason.is_(None),
         ~forgotten, ~open_purge_exists(subject_id),
-    ))).all()
+    ).execution_options(populate_existing=True))).all()
     by_key = {
-        _digest("reply", turn_id, attempt): (message_id, text, window)
-        for message_id, text, turn_id, attempt, window in replies if turn_id
+        _digest("reply", reply.turn_id, reply.attempt): (reply, window, version)
+        for reply, window, version in replies if reply.turn_id
     }
     if not by_key:
         return {}
     # A deleted input leaves no row to reject. Require every original stable ID
     # from the same transaction, never a substitute from the same turn or window.
     required: dict[str, set[tuple[str, str]]] = {}
-    for key, packet in await session.execute(select(OutboxEvent.id, OutboxEvent.payload).join(
+    for key, packet, event in await session.execute(select(OutboxEvent.id, OutboxEvent.payload, ActorEvent).join_from(
+        OutboxEvent, ActorEvent, ActorEvent.id == OutboxEvent.payload["event_id"].as_string(),
+    ).join_from(
+        OutboxEvent,
         Subject, Subject.id == OutboxEvent.subject_id,
     ).where(
+        ActorEvent.actor_id == actor_id, ActorEvent.persona_id == persona_id, ActorEvent.subject_id == subject_id,
         OutboxEvent.id.in_(list(by_key)), OutboxEvent.topic == TOPIC, OutboxEvent.subject_id == subject_id,
         OutboxEvent.forget_generation == Subject.forget_generation, OutboxEvent.state != "cancelled",
     )):
-        message_id, _, window = by_key[key]
+        reply, window, _ = by_key[key]
         sources = packet.get("source_ids")
-        if (packet.get("message_id") == message_id and packet.get("window_id") == window.id
+        if (event.causation_id == reply.turn_id and event.window_id == window.id
+                and packet.get("message_id") == reply.id and packet.get("window_id") == window.id
                 and packet.get("binding") == _binding(window) and isinstance(sources, list) and sources
                 and all(isinstance(ref, str) and ref for ref in sources)):
             required[key] = {(window.id, ref) for ref in sources}
@@ -152,7 +173,23 @@ async def visible_statements(
         Message.id.in_(source_ids), Message.role == "user", Message.sender_subject_id == subject_id,
         Message.recovery_record_only.is_(False), active_message(), ~forgotten,
     ))).tuples().all())
-    return {by_key[key][0]: by_key[key][1] for key, ids in required.items() if ids <= available}
+    result: dict[str, SpokenText] = {}
+    for key, ids in required.items():
+        if not ids <= available:
+            continue
+        reply, window, version = by_key[key]
+        text = reply.text
+        if window.channel != "web":
+            parts = await confirmed_segments(session, reply, window, subject_id, [ref for _, ref in ids])
+            text = "\n".join(parts)
+        if text:
+            at = reply.delivery_confirmed_at or reply.created_at
+            inputs = tuple(sorted(ref for _, ref in ids))
+            result[reply.id] = SpokenText(
+                text, at, version, inputs,
+                _digest(key, actor_id, persona_id, subject_id, _binding(window), inputs, version, at.isoformat(), text),
+            )
+    return result
 
 
 async def _feedback(

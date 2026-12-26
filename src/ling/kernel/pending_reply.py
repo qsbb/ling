@@ -15,18 +15,26 @@ from ling.infra.models import Message, Window
 from ling.kernel.group_history import verified_history
 from ling.kernel.handoff import HandoffService
 from ling.kernel.relationship_setting import PREFIX, background
+from ling.kernel.self_account import SPEECH_PREFIX, speech_current
 from ling.ports.channel import ChannelConnector
 from ling.settings.service import published_memory_policy
 
 
 def uses_projection(sources: Collection[str]) -> bool:
-    return uses_gist(sources) or any(ref.startswith(("handoff:", CURRENT_FACT_PREFIX, PREFIX)) for ref in sources)
+    return uses_gist(sources) or any(
+        ref.startswith(("handoff:", CURRENT_FACT_PREFIX, PREFIX, SPEECH_PREFIX)) for ref in sources
+    )
 
 
 async def projections_current(
     session: AsyncSession, *, sources: Collection[str], subject_id: str, window_id: str,
     group_sources: frozenset[str] | None = None,
 ) -> bool:
+    speech = any(ref.startswith(SPEECH_PREFIX) for ref in sources)
+    if speech and (group_sources is not None or not await speech_current(
+        session, sources=sources, subject_id=subject_id, window_id=window_id,
+    )):
+        return False
     authored = {ref for ref in sources if ref.startswith(PREFIX)}
     if authored:
         target = await session.get(Window, window_id, populate_existing=True)
@@ -56,7 +64,7 @@ async def projections_current(
     ):
         return False
     if not uses_gist(sources):
-        return bool(authored or handoffs) or facts
+        return bool(authored or handoffs) or facts or speech
     return await gists_current(
         session, sources=sources, subject_id=subject_id, window_id=window_id, group_sources=group_sources,
     )

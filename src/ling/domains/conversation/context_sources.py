@@ -97,7 +97,9 @@ def context_sources_available(
         # or an obsolete appointment through a later ordinary prompt or summary.
         (kind.in_(("gist_original", "gist_plan", "current_fact")), False),
         (kind.in_(("gist", "gist_recent")), gist_available),
-        (kind == "message", message_available),
+        # A past utterance has explicit references to both the speaker's
+        # message and its inputs. Exact wording is rechecked at delivery.
+        (kind.in_(("message", "past_speech")), message_available),
         (kind == "shared", message_available & source_id.in_(group_sources)),
         (kind == "media", media_available),
         (kind == "knowledge", knowledge_available),

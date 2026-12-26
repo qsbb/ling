@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import UTC, datetime
+from typing import Literal
 
 from fastapi import APIRouter
 from pydantic import BaseModel, ConfigDict, Field, model_validator
@@ -17,7 +18,6 @@ from ling.domains.persona.living_state import (
     LivingPersonaState,
     LivingStateStore,
 )
-from ling.domains.persona.self_canon import SELF_CANON_FILENAME, SelfCanonStore
 from ling.domains.proactive.unsent_drafts import UNSENT_DRAFTS_FILENAME, UnsentDraftStore
 from ling.domains.relationship.strata import (
     STRATA_FILENAME,
@@ -276,6 +276,9 @@ class SelfCanonRecord(BaseModel):
     visibility: str
     created_at: datetime
     expires_at: datetime | None
+    basis: Literal["said", "note"]
+    quote: str | None
+    persona_revision: int | None
 
 
 class SelfCanonResponse(BaseModel):
@@ -283,15 +286,35 @@ class SelfCanonResponse(BaseModel):
 
 
 @router.get("/living/self-canon", response_model=SelfCanonResponse)
-async def get_self_canon(auth: CurrentAuth, session: DbSession, settings: SettingsDep) -> dict:
-    """她说过的关于自己的话（只读运维视图）。
+async def get_self_canon(
+    auth: CurrentAuth, session: DbSession, settings: SettingsDep, window_id: str | None = None,
+) -> dict:
+    """本人可查阅的历史，或在当前会话可回看的材料。"""
+    from ling.domains.audience import AudienceSnapshot
+    from ling.domains.conversation.service import ConversationService
+    from ling.domains.persona.current import effective_config
+    from ling.kernel.self_account import sayings
 
-    与提示词里"你之前说过的自己"是同一份台账、同一套可见性：只给当前主体看得到的
-    条目（公开 + 与他私聊里说的），主体有未完成的清除时一律为空。
-    """
     subject_id = auth.user.subject_id
     if await has_open_purge(session, subject_id=subject_id):
         return {"entries": []}
-    store = SelfCanonStore(settings.data_dir / SELF_CANON_FILENAME)
-    entries = store.list_active(settings.actor_id, subject_id=subject_id, is_group=False, limit=50)
-    return {"entries": [entry.to_dict() for entry in entries]}
+    policy = None
+    group = False
+    if window_id is not None:
+        window = await ConversationService(session, actor_id=settings.actor_id).get_window(
+            window_id, subject_id=subject_id,
+        )
+        if window.actor_id != settings.actor_id or window.archived or window.contact_unavailable:
+            raise not_found("会话不可用")
+        snapshot = await AudienceSnapshot.freeze(
+            session, subject_id=subject_id, window_id=window_id, window_visibility=window.visibility,
+        )
+        if not snapshot.allows_long_term_memory():
+            return {"entries": []}
+        group = snapshot.is_group
+        policy = (await effective_config(session)).memory
+    entries = await sayings(
+        session, data_dir=settings.data_dir, actor_id=settings.actor_id, subject_id=subject_id,
+        now=datetime.now(UTC), is_group=group, policy=policy, limit=50,
+    )
+    return {"entries": [entry.as_record() for entry in entries]}

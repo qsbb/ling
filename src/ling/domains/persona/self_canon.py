@@ -247,7 +247,7 @@ class SelfCanonStore:
         atomic_write_json(self.path, payload)
 
     def add_entry(self, entry: SelfCanonEntry) -> SelfCanonEntry:
-        """写入一条自述记录；若同一主体/可见性下已存在相同的活跃陈述，则直接复用。"""
+        """同一发言重放时复用。同一短句出自不同回复时保留各自的依据。"""
         with lock_json(self.path):
             entries = self._read_entries_unlocked()
             target_norm = _normalize_statement(entry.statement)
@@ -259,6 +259,7 @@ class SelfCanonStore:
                     and not existing.is_expired(now)
                     and existing.visibility == entry.visibility
                     and existing.subject_id == entry.subject_id
+                    and existing.source_message_id == entry.source_message_id
                     and _normalize_statement(existing.statement) == target_norm
                 ):
                     return existing
