@@ -1,9 +1,11 @@
 import { useEffect, useRef, type RefObject } from 'react';
 import { mountScene, type Camera, type ObjectKey, type Scene } from './scene';
+import { wallTime, type Desk } from './manuscripts';
 
-export function Studio({ embedded = false, selected, camera, select, open, owner }: {
+export function Studio({ embedded = false, selected, camera, select, open, owner, desk }: {
   embedded?: boolean;
   owner: boolean;
+  desk: Desk;
   selected: string;
   camera: RefObject<Camera | null>;
   select: (key: ObjectKey) => void;
@@ -11,19 +13,30 @@ export function Studio({ embedded = false, selected, camera, select, open, owner
 }) {
   const root = useRef<HTMLDivElement>(null);
   const scene = useRef<Scene | null>(null);
+  const papers = owner && desk.snapshot.status === 'ready' ? desk.snapshot.shelf : null;
   useEffect(() => {
     if (typeof ResizeObserver === 'undefined') return;
     const mounted = mountScene(root.current!, { camera, select, open, owner, embedded });
     scene.current = mounted;
     return () => { mounted.dispose(); scene.current = null; };
   }, [camera, select, open, owner, embedded]);
-  useEffect(() => scene.current?.selection(selected), [selected, owner]);
+  useEffect(() => scene.current?.selection(selected), [selected, owner, camera, select, open, embedded]);
+  useEffect(() => {
+    scene.current?.update(papers && {
+      day: Number(papers.clock.slice(8, 10)),
+      minute: Number(papers.clock.slice(11, 13)) * 60 + Number(papers.clock.slice(14, 16)),
+      sheets: papers.pages.length,
+      sealed: papers.pages.some(item => item.sealed),
+    });
+  }, [papers, camera, select, open, owner, embedded]);
   return (
     <div ref={root} className="studio" aria-label="宿舍视角">
-      <div className="room-info">
-        <span>单人宿舍</span>
+      {!embedded && <div className="room-info">
+        {papers
+          ? <time dateTime={papers.clock}>她的时间 · {wallTime(papers.clock)}</time>
+          : <span>单人宿舍</span>}
         <span className="mouse-tips"><span>左键旋转 · 右键平移 · 滚轮缩放 ·</span>双击打开</span>
-      </div>
+      </div>}
       <div className="room" role="group" aria-label="可旋转宿舍">
         <div className="ground"></div>
         <canvas width="1" height="1" role="img" aria-label={embedded

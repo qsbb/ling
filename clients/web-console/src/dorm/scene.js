@@ -33,7 +33,7 @@ export function mountScene(root, options) {
   const listen = (el, name, handler, config = {}) =>
     el.addEventListener(name, handler, { ...config, signal: events.signal });
   const isDark = () => document.documentElement.dataset.theme === 'dark';
-  let c,night=false;
+  let c,night=false,dim=false,trace=null;
   const save=()=>c.save(),restore=()=>c.restore();
   function grad(x,y,u,v,...colors){
     const g=c.createLinearGradient(x,y,u,v);
@@ -120,7 +120,7 @@ export function mountScene(root, options) {
     return {w,h,buf:new Uint32Array(c.getImageData(0,0,w,h).data.buffer)};
   }
   function tone(hex,f){
-    const v=parseInt(hex.slice(1),16),stateLight=night?[.90,.91,.96]:[1,1,1];
+    const v=parseInt(hex.slice(1),16),stateLight=dim?[.90,.91,.96]:[1,1,1];
     let r=Math.min(255,Math.round((v>>16)*f*stateLight[0])),g=Math.min(255,Math.round(((v>>8)&255)*f*stateLight[1])),b=Math.min(255,Math.round((v&255)*f*stateLight[2]));
     return (255<<24)|(b<<16)|(g<<8)|r;
   }
@@ -234,11 +234,20 @@ export function mountScene(root, options) {
     labels(fast);
   }
   const wood='#c28251',honey='#eaba7f',pine='#f5d29a',ink='#344441',iron='#516664',cream='#f7e9c3';
+  function hands() {
+    if (!trace) return [];
+    return [trace.minute / 60, trace.minute / 720].map(turn => {
+      const a = turn * 2 * Math.PI;
+      return [Math.sin(a), Math.cos(a)];
+    });
+  }
   let mats={},style;
   function campus(w,h){
     save();c.scale(w/400,h/260);
     rect(0,0,400,260,grad(0,0,0,210,...(night?['#405580','#bc95b0','#ffcc99']:['#79c9ec','#c5effa','#fff2be'])));
-    oval(283,66,28,28,night?'#fff4cc':'#fff6c6');glow(283,66,65,65,'#ffe99866');
+    const phase = trace ? (trace.minute + 360) % 720 / 720 : .79;
+    const sx = 60 + 280 * phase, sy = 90 - 47 * Math.sin(Math.PI * phase);
+    oval(sx,sy,27,27,night?'#fff4cc':'#fff6c6');glow(sx,sy,65,65,'#ffe99866');
     for(let i=0;i<5;i++){
       const x=27+i*81,y=31+i*47%74;
       oval(x,y,44,4,'#fffaf4aa');oval(x+5,y-4,20,7,'#fffaf4aa');
@@ -254,7 +263,8 @@ export function mountScene(root, options) {
     rect(102,87,47,118,brick);rect(105,88,5,114,cream);rect(141,88,5,114,cream);
     shape([[97,87],[125,41],[154,87]],roof);rect(98,85,55,6,cream);rect(101,123,50,6,cream);
     oval(125,106,14,14,roof);oval(125,106,12,12,'#fff7d5');
-    line([125,97],[125,106],ink,2);line([125,106],[133,110],ink,2);
+    hands().forEach(([x,y],i) => line([125,106],[125+x*(9-3*i),106-y*(9-3*i)],ink,2));
+    oval(125,106,1.8,1.8,wood);
     for(let i=0;i<37;i++){
       const x=i*45%440-20,y=182+(i*63)%58;
       oval(x,y,39,31,(night?['#365661','#4a6970','#627475']:['#799966','#57866e','#90b666'])[i%3]);
@@ -314,15 +324,37 @@ export function mountScene(root, options) {
       day:tex(116,108,()=>{
         rect(0,0,116,108,'#fff6dd');rect(0,0,116,24,'#c45f47');
         for(let i=0;i<6;i++)rect(12+i*18,0,5,13,'#454c43',2);
-        c.textAlign='center';c.fillStyle='#35372b';c.font='bold 64px Georgia,serif';c.fillText('16',58,82);
+        if (trace) {
+          c.textAlign='center';c.fillStyle='#35372b';c.font='bold 64px Georgia,serif';c.fillText(String(trace.day),58,82);
+        } else {
+          line([43,79],[64,42],ink,3);
+          oval(66,49,10,18,'#7c9567',.6);oval(47,57,8,12,'#498170',-.46);
+        }
         for(let i=0;i<7;i++)rect(12+i*14,94,8,4,i>4?'#c45f47':'#bcba98');
+      }),
+      case:tex(184,112,(w,h)=>{
+        rect(0,0,w,h,grad(0,0,w,h,'#397769','#1e504b'));
+        c.strokeStyle='#e4bd79';c.lineWidth=3;c.strokeRect(7,7,w-14,h-14);
+        for (const x of [14,w-14]) for (const y of [14,h-14]) oval(x,y,3,3,'#edc578');
+        oval(92,56,28,28,'#f5cd86');oval(99,48,26,26,'#285e53');
+        for (const [x,y,s] of [[105,55,11],[129,34,6],[57,66,6]]) {
+          shape([[x-s,y],[x-2,y-2],[x,y-s],[x+2,y-2],[x+s,y],[x+2,y+2],[x,y+s],[x-2,y+2]],'#fff0b0');
+        }
+      }),
+      sheet:tex(152,96,(w,h)=>{
+        rect(0,0,w,h,'#fff6dc');rect(12,10,4,76,'#cf7a52');
+        for (let i=0;i<7;i++) {
+          const y=14+11*i;
+          line([25,y],[133,y],'#dac7a4',1);
+          for (let j=0;j<4-(i%3===0);j++) line([26+j*27,y-4],[39+j*27+(i*7+j*3)%11,y-4],'#77796a',2);
+        }
       }),
       window:tex(400,260,campus),bulletin:tex(262,128,bulletin),
       check:weave(style.bed,'#36587654'),
       wallA:tex(256,164,(w,h)=>rect(0,0,w,h,grad(0,0,w,h,...style.left))),
       wallB:tex(256,164,(w,h)=>rect(0,0,w,h,grad(w,0,0,h,...style.right)))
     };
-    if(night)for(const item of Object.values(mats)){
+    if(dim)for(const item of Object.values(mats)){
       if(item!==mats.wallA&&item!==mats.wallB)continue;
       const ch=new Uint8ClampedArray(item.buf.buffer);
       for(let i=0;i<ch.length;i+=4){ch[i]*=.8;ch[i+1]*=.84;ch[i+2]*=.91}
@@ -382,6 +414,7 @@ export function mountScene(root, options) {
       }
       floorShadow();
       if(night)rect(0,0,W,D,'#3434592a');
+      if(night || selectedKey==='desk')glow(W*.56,D*.28,165,119,selectedKey==='desk'?'#ffdf8d92':'#ffc75d5f');
     });
   }
   function campusWindow(m,w){
@@ -435,7 +468,11 @@ export function mountScene(root, options) {
         for(let j=0;j<12;j++){
           let v=Math.PI*j/6;beam([a+19*Math.cos(v),11,204+19*Math.sin(v)],[a+22*Math.cos(v),11,204+22*Math.sin(v)],1.2,wood);
         }
-        beam([a,12,204],[a-10,12,190],1.5,ink);beam([a,12,204],[a+11,12,207],2.1,ink);
+        hands().forEach(([x,y],i) => {
+          const length = i ? 12 : 18;
+          beam([a,12,204],[a+x*length,12,204+y*length],i?2.2:1.5,ink);
+        });
+        rings([a,12,204],[a,14,204],2.5,2.5,wood,10,honey);
       }
       if(i===2){
         box(.754*L-65.5,1,172,131,4,66,'#9d6b47',pine,mats.bulletin);
@@ -580,6 +617,51 @@ export function mountScene(root, options) {
       beam([x,91,48],[x,91,69],2,iron);beam([x,75,69],[x,105,69],3.5,wood);
     }
   }
+  // A low writing case next to the desk. Its geometry shares the room's
+  // depth and picking buffers. The textures contain no manuscript content.
+  function writingCase(){
+    const brass='#d99a47',cedar='#914e32',jade='#275f56';
+    const open=selectedKey==='desk', count=Math.min(4,trace?.sheets || 0);
+    for (const x of [-35,35]) for (const y of [-21,21]) {
+      cyl(x,y,1,4,20,cedar,6);cyl(x,y,2,4.6,5,brass);
+    }
+    box(-44,-27,14,88,54,6,cedar,pine);
+    box(-42,-26,20,84,52,19,jade,honey,'#367469');
+    box(-36,26,23,72,1,13,'#29554d');
+    box(-8,27,25,16,2,8,brass,pine);box(-5,29,28,10,1,2,cedar);
+    box(-46,-30,39,92,60,6,wood,pine);
+    const tray=open?12:0;
+    box(-39,-24+tray,45,78,48,4,cedar,'#b37753');
+    for (const x of [-40,36]) box(x,-25+tray,45,4,50,12,cedar,honey);
+    box(-40,22+tray,45,80,4,10,wood,honey);
+    const topZ=50+count*3;
+    if(count) {
+      for (let i=0;i<count;i++) {
+        box(-32+i%2,-19+tray,49+i*3,64,40,3,i%2?'#d9bc89':'#f0d9ad',cream);
+      }
+      top(-32,-19+tray,topZ,64,40,mats.sheet);
+      if(trace.sealed){
+        box(-14,-20+tray,topZ,7,42,1.5,'#b13a26');
+        box(-33,1+tray,topZ,66,6,1.5,'#ab3826');
+        cyl(-10,4+tray,topZ+1,8,4,'#a43225',7,'#c8462b',14);
+        cyl(-10,4+tray,topZ+5,3,1,brass);
+        box(-14,21+tray,39,7,6,topZ-38,'#b83a2c');
+      } else {
+        beam([-23,15+tray,topZ+2],[24,6+tray,topZ+2],2.3,jade);
+        beam([21,6+tray,topZ+2],[25,5+tray,topZ+2],2.6,brass);
+        box(17,22+tray,44,9,6,11,'#d8a23f');
+      }
+    }
+    // The hinged lid and sliding tray move only with selection and real paper.
+    const angle=open?Math.PI*.55:count?Math.PI/3:0;
+    const lift=52*Math.sin(angle),reach=-26+52*Math.cos(angle);
+    const a=[-41,-26,56],b=[41,-26,56],d=[-41,reach,56+lift],e=[41,reach,56+lift];
+    face(a,b,d,mats.case,false,true);
+    for(const [p,q] of [[a,b],[a,d],[d,e],[b,e]])beam(p,q,2.4,cedar);
+    for(const x of [-27,27])beam([x-5,-26,56],[x+5,-26,56],3.2,brass);
+    box(-6,reach-1,52+lift,12,4,8,brass,pine);
+    anchor(0,9+tray,Math.max(56,topZ));
+  }
   function bookcase(){
     legs(55,20,19,'#976039');
     box(-64,-28,13,128,6,140,'#805131',wood);
@@ -676,7 +758,9 @@ export function mountScene(root, options) {
     box(-13,8,120,14,1,8,'#1f3134');anchor(1,15,95);
   }
   function build(){
-    night=isDark();
+    // The theme can dim the room, but should not replace a midday sky with stars.
+    night=trace ? trace.minute<6*60 || trace.minute>=18*60 : isDark();
+    dim=night || isDark();
     objects=[];anchors={};
     style={
       left:['#e3e4d1','#f4dfc6','#cebfa8'],right:['#f6d9bd','#e9b79c','#d39085'],
@@ -689,6 +773,7 @@ export function mountScene(root, options) {
     function place(key,model,w,d,x,y,a=0,s=1){list.push([key,x,y,a,model,w*s,d*s,s])}
     place('',dormBed,220,113,128,68);
     place('computer',workspace,220,100,W*.769,54,0,.91);
+    place(options.owner?'desk':'',writingCase,92,60,W*.54,D*.33,-40);
     place(options.owner?'wardrobe':'',locker,72,63,W*.503,42);
     place('books',bookcase,132,62,37,D*.452,-90,.84);
     place('art',painting,103,89,77,D*.798,-48,.95);
@@ -709,7 +794,7 @@ export function mountScene(root, options) {
     walls(1,0,D,-90,D);walls(2,0,0,0,W);walls(3,W,0,90,D);walls(4,W,D,180,W);
   }
   const locations=[['phone','手机'],['computer','电脑'],['cam','相机'],['art','画架'],['calendar','日历'],['books','书柜']];
-  if (options.owner) locations.push(['wardrobe','衣柜']);
+  if (options.owner) locations.push(['wardrobe','衣柜'],['desk','手稿匣']);
   const defaults={angle:88,pitch:30,zoom:94,dx:0,dy:0};
 
   const state = { ...defaults, pins: false, ...options.camera.current };
@@ -792,12 +877,23 @@ export function mountScene(root, options) {
     paintContours();
   });
   function selection(key) {
+    const changed=(key==='desk')!==(selectedKey==='desk');
     selectedKey = key;
-    paintContours();
+    if(changed){worldKey='';render(false)}else paintContours();
     for (const p of pins) {
       p.button.setAttribute('aria-pressed', String(p.key === key));
       p.pin.classList.toggle('on', p.key === key);
     }
+  }
+  function update(value) {
+    if (!options.owner || (trace?.day===value?.day && trace?.minute===value?.minute
+        && trace?.sheets===value?.sheets && trace?.sealed===value?.sealed)) return;
+    trace=value;
+    const target=pins.find(p=>p.key==='desk').button;
+    if (trace?.sheets) target.setAttribute('aria-description', trace.sealed?'有已核对的成稿':'有已保存的手稿');
+    else target.removeAttribute('aria-description');
+    worldKey='';
+    render(false);
   }
   function labelsVisible() {
     q('.label-control').setAttribute('aria-pressed',String(state.pins));
@@ -989,7 +1085,7 @@ export function mountScene(root, options) {
   resize.observe(room);
   labelsVisible();
   finish(false);
-  return {selection,dispose(){
+  return {selection,update,dispose(){
     events.abort();
     resize.disconnect();
     clearTimeout(resizeTimer);

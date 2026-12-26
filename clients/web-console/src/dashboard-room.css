@@ -112,7 +112,6 @@
   align-self: stretch;
   container: studio / size;
 }
-.dw-scene .room-info { display: none; }
 .dw-scene .room {
   position: absolute;
   margin: 0;
@@ -135,6 +134,17 @@
   pointer-events: none;
 }
 .dw-head h2 { font: 600 calc(17px + 3px * var(--above))/1.4 var(--font-serif); margin: 0; }
+.dw-head time {
+  color: var(--ink-soft);
+  font-size: 12px;
+  margin: 0 auto 0 13px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+@media (max-width: 1190px) {
+  .room-overview:not([data-mode="large"]) .dw-head time span { display: none; }
+}
+@media (max-width: 380px) { .dw-head time { font-size: 11px; margin-left: 7px; } }
 .dw-scene .dw-open, .dw-close {
   display: inline-flex;
   align-items: center;

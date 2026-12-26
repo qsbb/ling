@@ -2,6 +2,7 @@ import {
   lazy, Suspense, useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode,
 } from 'react';
 import type { DormApp, DormMemory } from '../dorm/Dorm';
+import { useDesk, wallDate, wallTime } from '../dorm/manuscripts';
 import { usePanelPress } from '../dorm/usePanelPress';
 import { navigate } from '../route';
 import { useNarrowLayout } from '../shell';
@@ -54,7 +55,10 @@ export function DashboardRoom({ owner, memory, data, now, schedule, recent, chil
   const local = useRef<DormMemory>({ camera: { current: null } });
   const state = memory ?? local.current;
   const pair = useRef<HTMLDivElement>(null);
-  const [selected, setSelected] = useState<DormApp | null>(null);
+  const [choice, setSelected] = useState<DormApp | null>(null);
+  const selected = !owner && choice === 'desk' ? null : choice;
+  const desk = useDesk(owner, selected === 'desk', data.generated_at);
+  const clock = desk.snapshot.status === 'ready' && desk.snapshot.shelf.clock;
   const [opened, setOpened] = useState(!!state.compact);
   const narrow = useNarrowLayout();
   const dismiss = useCallback(() => setSelected(null), []);
@@ -80,7 +84,7 @@ export function DashboardRoom({ owner, memory, data, now, schedule, recent, chil
 
   const detail = selected && (
     <Suspense fallback={<p role="status">正在打开…</p>}>
-      <Preview key={selected} id={selected} owner={owner} select={select} open={open} dismiss={dismiss} />
+      <Preview key={selected} id={selected} owner={owner} desk={desk} select={select} open={open} dismiss={dismiss} />
     </Suspense>
   );
   return (
@@ -90,6 +94,11 @@ export function DashboardRoom({ owner, memory, data, now, schedule, recent, chil
           <section className="dorm dw-scene" aria-label="我的小屋">
             <div className="dw-head">
               <h2>我的小屋</h2>
+              {clock && (
+                <time dateTime={clock} title={wallTime(clock)}>
+                  她的时间 · <span>{wallDate(clock)} </span>{clock.slice(11, 16)}
+                </time>
+              )}
               <button type="button" className="dw-open" title="进入完整宿舍" aria-label="进入完整宿舍"
                 onClick={() => navigate('/dashboard?view=room')}>
                 <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" aria-hidden="true">
@@ -98,7 +107,7 @@ export function DashboardRoom({ owner, memory, data, now, schedule, recent, chil
               </button>
             </div>
             <Suspense fallback={<p role="status">正在打开小屋…</p>}>
-              <Studio embedded owner={owner} camera={state.camera} selected={selected ?? ''} select={select} open={open} />
+              <Studio embedded owner={owner} desk={desk} camera={state.camera} selected={selected ?? ''} select={select} open={open} />
             </Suspense>
             <button className="dw-reveal" type="button" onClick={e => move.current(true, !e.detail)}>
               查看今天<Arrow />

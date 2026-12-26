@@ -6,6 +6,8 @@ import { formatRangeInZone } from '../life/timelineModel';
 import { describeGeneration } from '../creativeGeneration';
 import { usePanelPress } from './usePanelPress';
 import { Studio } from './Studio';
+import { useDesk, type Desk } from './manuscripts';
+import { DeskReader } from './DeskReader';
 import { ShareTrial } from './ShareTrial';
 import type { Camera } from './scene';
 import './dorm.css';
@@ -13,7 +15,7 @@ import './dorm.css';
 const names = {
   phone: '手机', computer: '电脑', qq: 'QQ', wx: '微信', sessions: '全部会话',
   art: '画画', cam: '相机', album: '相册', live: '直播', desktop: '桌面',
-  wardrobe: '衣柜', web: '浏览', calendar: '日历', books: '知识库',
+  wardrobe: '衣柜', web: '浏览', calendar: '日历', books: '知识库', desk: '手稿匣',
 };
 type App = keyof typeof names;
 export type DormApp = App;
@@ -30,6 +32,7 @@ const links: Partial<Record<App, [string, string]>> = {
   calendar: ['查看完整日程', '/world?tab=now'],
 };
 const symbols: Record<App, [string, string]> = {
+  desk: ['#a66840','M4 5h16l2 7v8H2v-8l2-7Z M2 12h20 M10 12v3h4v-3 M8 8h8'],
   wardrobe: ['#946477','M8 4l-6 4 3 5 2-1v9h10v-9l2 1 3-5-6-4a4 4 0 0 1-8 0z'],
   phone: ['#418476','M7 2h10v20H7z M10 18h4'], computer: ['#526a8c','M2 4h20v13H2z M12 17v4 M7 21h10'],
   qq: ['#438bc4','M4 11a8 8 0 1 1 4 7l-5 2 2-5z M9 11h.5 M14 11h.5'],
@@ -54,13 +57,13 @@ function Glyph({ id }: { id: App }) {
 }
 
 function available(id: string | null, owner: boolean): id is App {
-  return !!id && Object.hasOwn(names, id) && (owner || (id !== 'live' && id !== 'desktop' && id !== 'wardrobe'));
+  return !!id && Object.hasOwn(names, id) && (owner || !['live', 'desktop', 'wardrobe', 'desk'].includes(id));
 }
 
 type Entry = { id: string; title: string; meta: string; path?: string; app?: App; ref?: string };
 type Content = { rows: Entry[]; empty: string; notice?: string };
 
-async function read(id: App, owner: boolean, signal: AbortSignal): Promise<Content> {
+async function read(id: Exclude<App, 'desk'>, owner: boolean, signal: AbortSignal): Promise<Content> {
   if (id === 'phone' || id === 'computer') {
     const apps: App[] = id === 'phone' ? ['qq', 'wx', 'sessions'] : ['desktop', 'live', 'web', 'art'];
     return { rows: apps.filter(a => available(a, owner)).map(app => ({ id: app, app, title: names[app], meta: '' })), empty: '' };
@@ -140,7 +143,7 @@ function draftPath(id: string) {
 }
 
 function ContentList({ id, owner, open, expanded }: {
-  id: App; owner: boolean; open: (app: App) => void; expanded: boolean;
+  id: Exclude<App, 'desk'>; owner: boolean; open: (app: App) => void; expanded: boolean;
 }) {
   const [content, setContent] = useState<Content | null>(null);
   const [retry, setRetry] = useState(0);
@@ -174,9 +177,10 @@ function ContentList({ id, owner, open, expanded }: {
   </>;
 }
 
-export function DormPreview({ id, owner, select, open, dismiss }: {
+export function DormPreview({ id, owner, desk, select, open, dismiss }: {
   id: App;
   owner: boolean;
+  desk: Desk;
   select: (key: App) => void;
   open: (key: App) => void;
   dismiss: () => void;
@@ -186,11 +190,11 @@ export function DormPreview({ id, owner, select, open, dismiss }: {
     <section className="dorm dw-detail" aria-label={names[id]}>
       <header>
         <h2><Glyph id={id} />{names[id]}</h2>
-        <button className="dw-more" onClick={() => open(id)}>打开 ↗</button>
+        {id !== 'desk' && <button className="dw-more" onClick={() => open(id)}>打开 ↗</button>}
         <button className="dw-close" aria-label="关闭物件详情" onClick={dismiss}>×</button>
       </header>
       <div className="dorm-content" key={id + String(owner)}>
-        <ContentList id={id} owner={owner} open={select} expanded={false} />
+        {id === 'desk' ? <DeskReader desk={desk} /> : <ContentList id={id} owner={owner} open={select} expanded={false} />}
       </div>
     </section>
   );
@@ -210,8 +214,9 @@ export default function Dorm({ mode, app, owner, memory }: {
     state[mode] = key;
     setSelection(previous => ({ ...previous, [mode]: key }));
   }, [mode, state]);
-  const active = available(app, owner) ? app : null;
+  const active = available(app, owner) && (mode === 'room' || app !== 'desk') ? app : null;
   const id = active ?? (available(selected, owner) ? selected : 'phone');
+  const desk = useDesk(owner && mode === 'room', id === 'desk');
   const panelPress = usePanelPress();
   const surface = useRef<HTMLDivElement>(null);
   const detail = useRef<HTMLElement>(null);
@@ -239,7 +244,9 @@ export default function Dorm({ mode, app, owner, memory }: {
   }, [active]);
   useEffect(() => {
     if (!active) return;
-    const escape = (e: KeyboardEvent) => { if (e.key === 'Escape') close(); };
+    const escape = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !document.querySelector('dialog[open]')) close();
+    };
     window.addEventListener('keydown', escape);
     return () => window.removeEventListener('keydown', escape);
   }, [active, close]);
@@ -255,7 +262,7 @@ export default function Dorm({ mode, app, owner, memory }: {
     <div className="dorm" ref={surface}>
       <div className="dorm-layout" data-expanded={!!active}>
         <div className="surface" inert={!!active}>
-          {mode === 'room' ? <Studio owner={owner} selected={id} camera={camera} select={select} open={open} /> :
+          {mode === 'room' ? <Studio owner={owner} desk={desk} selected={id} camera={camera} select={select} open={open} /> :
             <div className="dorm-drawer">
               {groups.map(([label, ids]) => <section key={label}>
                 <h2>{label}</h2>
@@ -274,10 +281,10 @@ export default function Dorm({ mode, app, owner, memory }: {
           <header>
             <h1><Glyph id={id} />{names[id]}</h1>
             {active ? <button onClick={close}>返回{mode === 'room' ? '宿舍' : '应用'}</button>
-              : <button onClick={() => open(id)}>打开 ↗</button>}
+              : id !== 'desk' && <button onClick={() => open(id)}>打开 ↗</button>}
           </header>
           <div className="dorm-content" key={id + String(owner)}>
-            <ContentList id={id} owner={owner} open={open} expanded={!!active} />
+            {id === 'desk' ? <DeskReader desk={desk} /> : <ContentList id={id} owner={owner} open={open} expanded={!!active} />}
           </div>
         </section>
       </div>

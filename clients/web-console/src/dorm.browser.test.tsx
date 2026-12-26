@@ -22,7 +22,7 @@ beforeAll(async () => {
 
 afterAll(async () => { await browser?.close(); await server?.close(); });
 
-async function fixture(page: Page, role = 'owner', disconnected = false) {
+async function fixture(page: Page, role = 'owner', disconnected = false, clock = () => '2026-12-16T08:00:00Z') {
   const errors: string[] = [];
   page.on('pageerror', e => errors.push(e.message));
   await page.route('**/*', route => {
@@ -38,7 +38,7 @@ async function fixture(page: Page, role = 'owner', disconnected = false) {
       '/v1/auth/me': { user, schema_version: 'v1', config_revision: 1, test_mode: false, csrf_token: 'csrf' },
       '/v1/version': { current: '0.0.1' },
       '/v1/dashboard': {
-        schema_version: 'v1', generated_at: '2026-12-16T08:00:00Z', timezone: 'Asia/Shanghai',
+        schema_version: 'v1', generated_at: clock(), timezone: 'Asia/Shanghai',
         sections: {
           activity: { status: 'ok', data: { activity_id: 'a', state: 'running', kind: '画画', origin: 'simulated' } },
           today_outline: { status: 'ok', data: {
@@ -77,6 +77,279 @@ async function picture(page: Page, name: string) {
     await page.screenshot({ path: process.env.LING_ROOM_SCREENSHOTS + '/' + name + '.png' });
   }
 }
+
+const draft = { id: 'local', kind: 'draft', version: 3, sealed: false, at: '2026-12-15T08:21:00+08:00' };
+const saved = { id: 'own', kind: 'work', version: 19, sealed: true, at: '2026-12-15T09:16:00+08:00' };
+const story = '# 缺了一角的月亮\n杯子把缺口转向窗外，接了一小片月亮。\n\n' +
+  '月光在杯沿歇了一阵，挨着最后一滴茶。\n'.repeat(36);
+
+async function manuscripts(page: Page) {
+  const state = { pages: [saved, draft], clock: '2026-12-16T17:33:00+08:00',
+    status: 200, body: 200, reads: [] as string[] };
+  page.setDefaultTimeout(4500);
+  await page.route('**/v1/life/manuscripts', route => route.fulfill({ status: state.status,
+    json: state.status === 200 ? { clock: state.clock, pages: state.pages } : { error: { code: 'unavailable' } } }));
+  await page.route(/\/v1\/(life\/drafts|work\/own)\//, route => {
+    const url = new URL(route.request().url());
+    state.reads.push(url.pathname + url.search);
+    return route.fulfill({ status: state.body, json: state.body !== 200 ? { error: { code: 'not_found' } }
+      : url.pathname.includes('drafts') ? { text: '试写一行字。<img src="/never-load">' } : { body: story } });
+  });
+  return state;
+}
+
+async function notifySource(page: Page, accessOnly = false) {
+  await page.evaluate(access => {
+    const channel = new BroadcastChannel('ling:private-works-changed');
+    channel.postMessage(access ? 'access' : null);
+    channel.close();
+  }, accessOnly);
+}
+
+it('手稿匣按纸页和成稿回执变化，在同一画布点开、翻阅、放大和收起', async () => {
+  const page = await browser.newPage({ viewport: { width: 1440, height: 998 } });
+  try {
+    let clock = '2026-12-16T17:33:00+08:00';
+    const errors = await fixture(page, 'owner', false, () => clock);
+    const state = await manuscripts(page);
+    state.pages = [];
+    await page.goto(origin + '/dashboard');
+    const room = page.locator('.dw-scene');
+    await room.getByText(/她的时间.*12 月 16 日 17:33/).waitFor();
+    await page.waitForFunction(() => (document.querySelector('.room canvas') as HTMLCanvasElement)?.width > 1);
+    const canvas = room.locator('canvas');
+    const node = await canvas.elementHandle();
+    const snapshot = () => canvas.evaluate(el => (el as HTMLCanvasElement).toDataURL());
+    const empty = await snapshot();
+    await picture(page, 'desk-empty');
+    state.pages = [{ ...saved, sealed: false }, draft];
+    await notifySource(page);
+    const desk = page.locator('[data-to=desk]');
+    await page.locator('[data-to=desk][aria-description="有已保存的手稿"]').waitFor({ state: 'attached' });
+    const first = await snapshot();
+    expect(first === empty).toBe(false);
+    await picture(page, 'desk-stored');
+    state.pages = [saved, draft];
+    await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+    await page.locator('[data-to=desk][aria-description="有已核对的成稿"]').waitFor({ state: 'attached' });
+    expect(await snapshot() === first).toBe(false);
+    await picture(page, 'desk-sealed');
+    const sealed = await snapshot();
+    state.clock = clock = '2026-12-16T22:09:00+08:00';
+    await page.getByRole('button', { name: '刷新', exact: true }).click();
+    await room.getByText(/她的时间.*12 月 16 日 22:09/).waitFor();
+    await expect.poll(async () => (await snapshot()) !== sealed).toBe(true);
+    await picture(page, 'desk-evening');
+    expect(state.reads).toEqual([]);
+    await page.mouse.click(...await roomPoint(page, 'desk'));
+    await page.locator('[data-mode="compact"]').waitFor();
+    const paper = page.getByRole('article', { name: '手稿正文' });
+    await paper.getByText('缺了一角的月亮').waitFor();
+    expect(state.reads).toEqual(['/v1/work/own/artifacts/19?current_creation=true']);
+    await paper.getByText('已核对的成稿').waitFor();
+    await picture(page, 'desk-open');
+    await paper.evaluate(el => { el.scrollTop = 135; });
+    const zoom = page.getByRole('button', { name: '放大阅读' });
+    await zoom.focus();
+    await page.keyboard.press('Enter');
+    await page.getByRole('dialog', { name: '放大阅读手稿' }).waitFor();
+    expect(page.url()).toBe(origin + '/dashboard');
+    expect(await paper.evaluate(el => el.scrollTop)).toBeGreaterThan(0);
+    await picture(page, 'desk-full');
+    await page.keyboard.press('Escape');
+    await zoom.waitFor();
+    expect(await zoom.evaluate(el => el === document.activeElement)).toBe(true);
+    expect(await paper.evaluate(el => el.scrollTop)).toBeGreaterThan(120);
+    await page.getByRole('button', { name: '下一份手稿' }).click();
+    await paper.getByText(/试写一行字/).waitFor();
+    expect(state.reads.at(-1)).toBe('/v1/life/drafts/local?version=3');
+    expect(await paper.locator('img').count()).toBe(0);
+    expect(await desk.getAttribute('aria-pressed')).toBe('true');
+    expect(await node!.evaluate(el => el === document.querySelector('.room canvas'))).toBe(true);
+    await page.keyboard.press('Escape');
+    await page.getByRole('button', { name: '放大小屋' }).click();
+    await page.locator('[data-mode="large"]').waitFor();
+    await desk.focus();
+    await page.keyboard.press('Enter');
+    await paper.getByText('已核对的成稿').waitFor();
+    expect(errors).toEqual([]);
+  } finally { await page.close(); }
+}, 40_000);
+
+it.each([320, 390])('手稿匣在 %spx 触屏原位翻页，退出阅读保留物件与视角', async width => {
+  const page = await browser.newPage({
+    viewport: { width, height: 844 }, hasTouch: true, isMobile: true, reducedMotion: 'reduce',
+  });
+  try {
+    if (width === 390) await page.addInitScript(() => localStorage.setItem('ling.theme', 'dark'));
+    const midnight = '2026-12-16T00:08:00+08:00';
+    const errors = await fixture(page, 'owner', false, () => midnight);
+    const state = await manuscripts(page);
+    state.clock = midnight;
+    await page.goto(origin + '/dashboard');
+    expect(await page.locator('html').getAttribute('data-theme')).toBe(width === 390 ? 'dark' : 'light');
+    await page.locator('.dw-head time').getByText(/16 日 00:08/).waitFor();
+    await page.locator('[data-to=desk][aria-description]').waitFor({ state: 'attached' });
+    await picture(page, 'desk-night-' + width);
+    await page.touchscreen.tap(...await roomPoint(page, 'desk'));
+    const preview = page.getByRole('dialog', { name: '物件详情' });
+    await preview.getByText('缺了一角的月亮').waitFor();
+    expect(await page.locator('dialog[open]').count()).toBe(1);
+    await picture(page, 'desk-preview-' + width);
+    await preview.getByRole('button', { name: '放大阅读' }).tap();
+    const full = page.getByRole('dialog', { name: '放大阅读手稿' });
+    await full.getByRole('button', { name: '下一份手稿' }).tap();
+    await full.getByText(/试写一行字/).waitFor();
+    await picture(page, 'desk-full-' + width);
+    expect(await full.evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
+    await page.keyboard.press('Escape');
+    await preview.getByText(/试写一行字/).waitFor();
+    await preview.getByRole('button', { name: '关闭物件详情' }).tap();
+    expect(await page.locator('dialog[open]').count()).toBe(0);
+    await page.getByRole('button', { name: '查看今天' }).tap();
+    await page.locator('[data-mode="compact"]').waitFor();
+    expect(await page.locator('.dw-head time').evaluate(el => el.getBoundingClientRect().right <
+      document.querySelector('.dw-expand')!.getBoundingClientRect().left)).toBe(true);
+    await picture(page, 'desk-compact-' + width);
+    expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(width);
+    expect(errors).toEqual([]);
+  } finally { await page.close(); }
+}, 30_000);
+
+it('手稿匣只认当前获准的一稿，撤回邀请、改稿、过期和取阅失败彼此独立', async () => {
+  const page = await browser.newPage({ viewport: { width: 1440, height: 980 } });
+  try {
+    const errors = await fixture(page);
+    const state = await manuscripts(page);
+    state.status = 503;
+    await page.goto(origin + '/dashboard?view=room&app=desk');
+    await page.getByText('暂时无法读取手稿匣。').waitFor();
+    expect(await page.getByText(/没有可读/).count()).toBe(0);
+    state.status = 200;
+    state.body = 503;
+    await page.getByRole('button', { name: '重新读取' }).click();
+    await page.getByText('这份手稿暂时无法打开。').waitFor();
+    state.body = 200;
+    await page.getByRole('button', { name: '重试', exact: true }).click();
+    const title = page.getByText('缺了一角的月亮');
+    await title.waitFor();
+    await page.getByRole('button', { name: '放大阅读' }).click();
+    await notifySource(page, true);
+    await page.waitForTimeout(100);
+    await page.getByRole('dialog').getByText('缺了一角的月亮').waitFor();
+    expect(state.reads).toHaveLength(2);
+    state.pages = [{ ...saved, version: 23, sealed: false }];
+    await notifySource(page);
+    await page.getByText(/刚才那一稿已经变化/).waitFor();
+    expect(await title.count()).toBe(0);
+    expect(await page.locator('dialog[open]').count()).toBe(0);
+    state.body = 404;
+    await page.getByRole('button', { name: '看看现在的手稿' }).click();
+    await page.getByText(/刚才那一稿已经变化/).waitFor();
+    expect(state.reads.at(-1)).toBe('/v1/work/own/artifacts/23?current_creation=true');
+    state.pages = [];
+    await notifySource(page);
+    await page.getByText('暂时没有可读的手稿。').waitFor();
+    expect(await title.count()).toBe(0);
+    state.status = 403;
+    await notifySource(page);
+    await page.getByText('当前账号无法查看手稿。').waitFor();
+    expect(errors).toEqual([]);
+  } finally { await page.close(); }
+}, 30_000);
+
+it('手稿匣在重新核对时失去权限，晚到的旧索引不能重新打开原稿', async () => {
+  const page = await browser.newPage({ viewport: { width: 390, height: 844 } });
+  let release!: () => void;
+  const hold = new Promise<void>(resolve => { release = resolve; });
+  try {
+    const errors = await fixture(page);
+    const state = await manuscripts(page);
+    await page.goto(origin + '/dashboard?view=room&app=desk');
+    const title = page.getByText('缺了一角的月亮');
+    await title.waitFor();
+    await page.getByRole('button', { name: '放大阅读' }).click();
+    await page.getByRole('dialog').getByText('缺了一角的月亮').waitFor();
+
+    const path = '**/v1/life/manuscripts';
+    const pending = page.waitForRequest(path);
+    await page.route(path, async route => {
+      await hold;
+      await route.fulfill({ json: { clock: state.clock, pages: [saved] } });
+    }, { times: 1 });
+    await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+    const old = await pending;
+    const aborted = page.waitForEvent('requestfailed', request => request === old);
+    state.status = 403;
+    await notifySource(page);
+    const denied = page.getByText('当前账号无法查看手稿。');
+    await denied.waitFor();
+    await aborted;
+    release();
+    expect(await title.count()).toBe(0);
+    expect(await page.locator('dialog[open], [data-to=desk][aria-description]').count()).toBe(0);
+    expect(state.reads).toHaveLength(1);
+    expect(errors).toEqual([]);
+  } finally { release(); await page.close(); }
+}, 20_000);
+
+it('手稿匣不会给访客拉取索引或正文，已知物件地址也一样', async () => {
+  const page = await browser.newPage();
+  try {
+    const errors = await fixture(page, 'member');
+    const forbidden: string[] = [];
+    page.on('request', req => { if (/\/v1\/(life\/(manuscripts|drafts)|work)/.test(req.url())) forbidden.push(req.url()); });
+    for (const route of ['/dashboard', '/dashboard?view=room&app=desk']) {
+      await page.goto(origin + route);
+      await page.waitForFunction(() => (document.querySelector('.room canvas') as HTMLCanvasElement)?.width > 1);
+      expect(await page.locator('[data-to=desk], [data-pin=desk], .desk-reading').count()).toBe(0);
+      expect(await page.getByText('手稿匣').count()).toBe(0);
+    }
+    expect(forbidden).toEqual([]);
+    expect(errors).toEqual([]);
+  } finally { await page.close(); }
+}, 20_000);
+
+it('手稿匣切换后丢弃迟到的正文，离开完整阅读时仍在相同视角', async () => {
+  const page = await browser.newPage({ viewport: { width: 1440, height: 960 } });
+  let resume!: () => void;
+  const hold = new Promise<void>(resolve => { resume = resolve; });
+  try {
+    const errors = await fixture(page);
+    const state = await manuscripts(page);
+    await page.route('**/v1/work/own/artifacts/19?current_creation=true', async route => {
+      await hold;
+      await route.fulfill({ json: { body: '过期的一稿' } });
+    });
+    await page.goto(origin + '/dashboard?view=room');
+    const pin = page.locator('[data-to=desk][aria-description]');
+    await pin.waitFor({ state: 'attached' });
+    await page.locator('[data-action=right]').click();
+    await page.locator('[data-action=in]').click();
+    const request = page.waitForRequest(r => r.url().includes('/v1/work/own/artifacts/19'));
+    await pin.focus();
+    await page.keyboard.press('Enter');
+    await request;
+    await page.getByRole('button', { name: '下一份手稿' }).click();
+    await page.getByText(/试写一行字/).waitFor();
+    resume();
+    await page.getByRole('button', { name: '放大阅读' }).click();
+    await page.getByRole('dialog').getByText(/试写一行字/).waitFor();
+    expect(await page.getByText('过期的一稿').count()).toBe(0);
+    await page.keyboard.press('Escape');
+    await page.getByRole('button', { name: '返回宿舍' }).waitFor();
+    expect(page.url()).toContain('&app=desk');
+    await page.keyboard.press('Escape');
+    await page.waitForURL('**?view=room');
+    expect(await page.locator('.rotation').innerText()).toBe('133°');
+    expect(await page.locator('.measure').innerText()).toBe('104%');
+    state.status = 503;
+    await notifySource(page);
+    await page.getByText('暂时无法读取手稿匣。').waitFor();
+    expect(await page.getByRole('article', { name: '手稿正文' }).count()).toBe(0);
+    expect(errors).toEqual([]);
+  } finally { resume(); await page.close(); }
+}, 30_000);
 
 it('宿舍物件从实际投影位置响应双击，单击、拖动、缩放与返回保持独立', async () => {
   const page = await browser.newPage({ viewport: { width: 1440, height: 950 } });
