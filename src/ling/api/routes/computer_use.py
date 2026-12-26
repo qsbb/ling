@@ -346,13 +346,16 @@ async def receive(ws: WebSocket, link: computer_link.Link):
                     and link.watch.pixels
                     and link.watch.watch_id == obs.watch_id
                     and obs.frame.byte_length <= link.max_bytes
+                    and obs.frame.local == link.watch.local_frame
                 )
-                data = await ws.receive_bytes()
-                pixels = await asyncio.to_thread(computer_link.image, obs.frame, data)
+                if not obs.frame.local:
+                    data = await ws.receive_bytes()
+                    pixels = await asyncio.to_thread(computer_link.image, obs.frame, data)
             return obs, pixels
         specs: dict[str, type[c.Connected]] = {
             "pulse": c.Pulse,
             "ready": c.Ready,
+            "inspected": c.Inspected,
             "receipt": c.Receipt,
             "status": c.Report,
         }
@@ -385,6 +388,8 @@ async def serve(ws: WebSocket, link: computer_link.Link, *, wake: bool) -> None:
                     if link.watch and msg.watch_id == link.watch.watch_id and choice is None:
                         observation = msg
                         choice = asyncio.create_task(link.on_observation(msg, pixels))
+                elif isinstance(msg, c.Inspected):
+                    outgoing = await link.inspected(msg)
                 elif isinstance(msg, c.Ready):
                     outgoing = await link.ready(msg)
                 elif isinstance(msg, c.Receipt):

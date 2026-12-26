@@ -421,10 +421,33 @@ class Watch(Bound):
     crop: Crop | None = None
     # Re-observe the previous crop after confirmation without caching the image.
     viewport: Ref | None = None
+    local_frame: Literal[True] | None = None
     remaining_ms: Count
     check: Check
     # Only the confirmed version. Never sent on read-only requests.
     value: Text | None = None
+
+
+class Renew(Bound):
+    type: Literal["renew"]
+    watch_id: Ref
+    goal_rev: Count
+    request_ref: Ref
+    remaining_ms: Count
+
+
+class Inspect(Bound):
+    type: Literal["inspect"]
+    watch_id: Ref
+    obs_id: Ref
+    action: Annotated[Click | Drag | Scroll, Field(discriminator="kind")]
+
+
+class Inspected(Bound):
+    type: Literal["inspected"]
+    watch_id: Ref
+    obs_id: Ref
+    dependency_ref: Ref | None
 
 
 class Unwatch(Bound):
@@ -437,12 +460,15 @@ class Frame(Strict):
     frame_id: Ref
     width: Count
     height: Count
-    byte_length: Annotated[Count, Field(le=MAX_BYTES)]
+    byte_length: Annotated[Index, Field(le=MAX_BYTES)]
+    local: Literal[True] | None = None
     format: Literal["png"]
     window: WindowRegion | None = None
 
     @model_validator(mode="after")
     def allocation(self) -> Self:
+        if (self.byte_length == 0) != bool(self.local) or (self.local and not self.window):
+            raise ValueError("纯本机复核必须有几何信息且不传图像")
         if self.width * self.height > MAX_PIXELS:
             raise ValueError("画面超出约定尺寸")
         return self

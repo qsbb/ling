@@ -175,6 +175,31 @@ class Scene:
                 )
                 prev = x, y
 
+    def active_controls(self) -> tuple:
+        return tuple(
+            (t.target_ref, t.state_ref, tuple(t.actions)) for t in self.targets if t.actions
+        )
+
+    def dependency(self, action: c.Click | c.Drag | c.Scroll) -> str:
+        """Version of one proposed gesture, measured at native resolution."""
+        if self.image is None or not self.projection:
+            raise NotCalled
+        pixels = hashlib.sha256()
+        for box in self.footprint(action):
+            pixels.update(self.image.crop(box).tobytes())
+        # A truncated control tree cannot rule out changes to an interactive target.
+        if self.truncated:
+            pixels.update(self.image.tobytes())
+        return signature(
+            self.document,
+            self.surface_ref,
+            self.output_ref,
+            self.projection,
+            self.truncated,
+            self.active_controls(),
+            pixels.digest(),
+        )
+
     def unchanged(self, fresh: Scene, action: c.Action) -> bool:
         """Recheck the dependency of this input, not an unrelated status bar clock."""
         if (
@@ -189,6 +214,9 @@ class Scene:
                 or not fresh.image
                 or self.origin != fresh.origin
                 or self.image.size != fresh.image.size
+                or self.truncated != fresh.truncated
+                or self.active_controls() != fresh.active_controls()
+                or (self.truncated and self.image.tobytes() != fresh.image.tobytes())
                 or not self.projection
             ):
                 return False
@@ -203,12 +231,17 @@ class Scene:
         frame = None
         data = b""
         if self.image is not None and watch.pixels:
-            self.projection, data = encode(self.image, self.origin, crop)
+            if watch.local_frame:
+                if not self.projection or self.projection.region != crop:
+                    raise Unavailable("target_changed")
+            else:
+                self.projection, data = encode(self.image, self.origin, crop)
             frame = c.Frame(
                 frame_id=ref(),
                 width=self.projection.sent[0],
                 height=self.projection.sent[1],
                 byte_length=len(data),
+                local=watch.local_frame,
                 format="png",
                 # Approval can show window geometry without disclosing monitor positions.
                 window=c.WindowRegion(
@@ -235,7 +268,7 @@ class Scene:
                 surface_ref=self.surface_ref,
                 output_ref=self.output_ref if watch.check in {"copy", "artifact"} else None,
                 artifact=self.artifact,
-                targets=self.targets,
+                targets=[] if watch.local_frame else self.targets,
                 frame=frame,
                 truncated=self.truncated,
                 check_result=self.check_result,
@@ -243,7 +276,7 @@ class Scene:
         )
         if len(obs.model_dump_json().encode()) > c.MAX_TEXT_FRAME:
             raise Unavailable("capture_failed")
-        return obs, (frame.frame_id.encode() + b"\n" + data if frame else None)
+        return obs, (frame.frame_id.encode() + b"\n" + data if frame and not frame.local else None)
 
 
 class Surface(Protocol):

@@ -97,12 +97,13 @@ def field_stamp(box, run, target: c.Target) -> str:
     return box.computer_label(f"field:{run.id}:{target.target_ref}:{target.state_ref}".encode())
 
 
-def confirmation(obs: c.Observation, action: c.Action) -> dict:
+def confirmation(obs: c.Observation, action: c.Action, dependency: str | None = None) -> dict:
     target = target_of(obs, action)
     # Stable identifiers belong to the selected local object. Never re-use an
     # observation ID or silently substitute another identically named field.
     result: dict = {
-        "scene": None if target else obs.scene_ref,
+        "scene": None if target or dependency else obs.scene_ref,
+        **({"dependency": dependency} if dependency else {}),
         "state": target.state_ref if target else None,
         "action": action.model_dump(exclude_none=True),
     }
@@ -153,7 +154,15 @@ async def input_busy(db, device, now) -> bool:
 
 
 async def prepare(
-    db, device, run, grant, obs: c.Observation, action: c.Action, box
+    db,
+    device,
+    run,
+    grant,
+    obs: c.Observation,
+    action: c.Action,
+    box,
+    *,
+    dependency: str | None = None,
 ) -> c.Prepare | None:
     require(run.state == "running" and run.epoch == device.computer_epoch == obs.epoch)
     require(run.revision == obs.run_revision and run.id == obs.run_id)
@@ -199,7 +208,7 @@ async def prepare(
             pending={"conflict": conflict},
         )
         return None
-    binding = confirmation(obs, action)
+    binding = confirmation(obs, action, dependency)
     changed = (
         grant.policy["mode"] == "field"
         and target is not None

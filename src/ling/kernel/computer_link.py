@@ -5,6 +5,7 @@ from __future__ import annotations
 import io
 import json
 from dataclasses import dataclass
+from time import monotonic
 
 from PIL import Image
 from sqlalchemy import case, select
@@ -48,6 +49,8 @@ class Link:
     epoch: int
     max_bytes: int
     watch: c.Watch | None = None
+    renew_after: float = 0
+    inspecting: tuple[c.Observation, c.Click | c.Drag | c.Scroll] | None = None
     stage: str = ""
     last_seq: int = 0
     crop: c.Crop | None = None
@@ -78,6 +81,7 @@ class Link:
 
     def release(self, settled_op: str | None = None) -> c.Unwatch | None:
         watch, self.watch = self.watch, None
+        self.inspecting = None
         self.stage = ""
         if watch:
             return c.Unwatch(
@@ -98,8 +102,29 @@ class Link:
             if query:
                 return query
             if self.watch:
-                if not await self.active(db, device, self.watch):
+                context = await self.active(db, device, self.watch)
+                if not context:
                     return self.release()
+                if (
+                    self.watch.goal_rev
+                    and self.stage not in {"watch", "issued"}
+                    and monotonic() >= self.renew_after
+                ):
+                    duration = ex.remaining(context[0], utcnow())
+                    if duration < 1:
+                        await cu.interrupt(db, device, context[0], "expired")
+                        return self.release()
+                    self.renew_after = monotonic() + duration / 2000
+                    return c.Renew(
+                        type="renew",
+                        epoch=self.epoch,
+                        run_id=self.watch.run_id,
+                        run_revision=self.watch.run_revision,
+                        watch_id=self.watch.watch_id,
+                        goal_rev=self.watch.goal_rev,
+                        request_ref=msg.request_ref,
+                        remaining_ms=duration,
+                    )
                 return None
             if not msg.ready or msg.taken or not msg.idle or device.paused or device.computer_input:
                 return None
@@ -153,19 +178,37 @@ class Link:
                     pixels=pixels,
                     crop=self.crop if pixels else None,
                     viewport=self.viewport if pixels else None,
+                    local_frame=True
+                    if (
+                        pixels
+                        and self.viewport
+                        and (run.decision or {}).get("approved")
+                        and (device.computer_link or {}).get("version") == "computer.v2"
+                    )
+                    else None,
                     remaining_ms=ex.remaining(run, now),
                     check=run.check,
                     value=cu.unseal(self.box, run).get("value") if run.check == "value" else None,
                 )
             )
             self.watch, self.stage = watch, "watch"
+            # A fresh device pulse is required half-way through each lease.
+            self.renew_after = monotonic() + watch.remaining_ms / 2000
             return watch
 
     async def on_observation(self, obs: c.Observation, pixels: bytes | None):
         watch = self.watch
         if not watch or self.stage != "watch" or obs.watch_id != watch.watch_id:
             return None
-        ex.require(obs.capture_seq > self.last_seq and bool(obs.frame) == bool(pixels))
+        ex.require(
+            obs.capture_seq > self.last_seq
+            and bool(obs.frame and obs.frame.byte_length) == bool(pixels)
+        )
+        ex.require(
+            not watch.local_frame
+            or obs.issue
+            or (obs.frame and obs.frame.local and not obs.targets)
+        )
         self.last_seq, self.stage = obs.capture_seq, "thinking"
         async with session_scope() as db:
             device = await self.device(db)
@@ -179,6 +222,7 @@ class Link:
             if run.decision and run.decision.get("approved"):
                 pending = json.loads(self.box.decrypt(run.decision["pending"]))
                 return controller.Proposal.model_validate(pending["action"]).root
+            ex.require(not watch.local_frame)
             if run.source == "work":
                 # The model already chose the draft and a human approved this exact replacement.
                 # A field has a single target. It cannot invite a second, free-form operation.
@@ -202,7 +246,21 @@ class Link:
             self.router, cfg, grant, run, material, obs, pixels, before_io
         )
 
-    async def chosen(self, obs: c.Observation, choice: c.Choice | None):
+    async def inspected(self, msg: c.Inspected):
+        if not self.watch or self.stage != "inspecting" or not self.inspecting:
+            return None
+        obs, action = self.inspecting
+        ex.require(
+            (self.epoch, obs.run_id, obs.run_revision, obs.watch_id, obs.obs_id)
+            == (msg.epoch, msg.run_id, msg.run_revision, msg.watch_id, msg.obs_id)
+        )
+        self.inspecting = None
+        self.stage = "thinking"
+        return await self.chosen(obs, action, dependency=msg.dependency_ref or "")
+
+    async def chosen(
+        self, obs: c.Observation, choice: c.Choice | None, *, dependency: str | None = None
+    ):
         if not self.watch or obs.watch_id != self.watch.watch_id or self.stage != "thinking":
             return None
         async with session_scope() as db:
@@ -238,7 +296,31 @@ class Link:
             self.wait_scene, self.crop, self.viewport = "", None, None
             self.visual = isinstance(choice, c.Click | c.Drag | c.Scroll)
             try:
-                message = await ex.prepare(db, device, run, grant, obs, choice, self.box)
+                if (
+                    self.watch.goal_rev
+                    and isinstance(choice, c.Click | c.Drag | c.Scroll)
+                    and grant.policy["confirm_input"]
+                ):
+                    ex.validate_action(obs, choice, ex.scope_actions(grant), run.check)
+                    if dependency is None:
+                        self.stage = "inspecting"
+                        self.inspecting = (obs, choice)
+                        return c.Inspect(
+                            type="inspect",
+                            epoch=self.epoch,
+                            run_id=obs.run_id,
+                            run_revision=obs.run_revision,
+                            watch_id=obs.watch_id,
+                            obs_id=obs.obs_id,
+                            action=choice,
+                        )
+                    if not dependency:
+                        run.decision = None
+                        cu.transition(run, "paused", "timeout")
+                        return self.release()
+                message = await ex.prepare(
+                    db, device, run, grant, obs, choice, self.box, dependency=dependency
+                )
             except ex.Stale:
                 run.decision = None
                 cu.transition(run, "paused", "invalid_target")
@@ -269,11 +351,14 @@ class Link:
             step = await db.get(cu.Step, msg.op_id)
             if not step or not ex.identity(step, msg):
                 raise ex.Stale
-            if step.phase == "settled":
-                return None
             run = await db.get(cu.Run, step.run_id)
             if not run or run.actor_id != self.actor:
                 raise ex.Stale
+            if step.phase == "settled":
+                if (device.computer_link or {}).get("version") == "computer.v2":
+                    ex.require((step.dispatch, step.effect) == (msg.dispatch, msg.effect))
+                    return c.Ack(type="ack", epoch=self.epoch, settled_op=msg.op_id)
+                return None
             if run.state == "running":
                 await controller.valid(db, self.settings, device, run)
             ex.record(db, device, run, step, msg)

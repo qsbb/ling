@@ -109,6 +109,7 @@ class Computer:
         self.prepared: c.Prepare | None = None
         self.ready_id = ""
         self.ready_at = 0.0
+        self.deadline = 0.0
         self.seq = 0
         self.stop = Event()
         self.region: tuple | None = None
@@ -139,7 +140,7 @@ class Computer:
             not self.stop.is_set()
             and self.surface.available()
             and not self.surface.taken()
-            and monotonic() < deadline
+            and monotonic() < min(deadline, self.deadline)
         )
 
     def capture(self, watch: c.Watch) -> tuple[c.Observation, bytes | None]:
@@ -157,6 +158,7 @@ class Computer:
             or (watch.check != "value" and watch.value is not None)
             or (watch.check == "copy" and (not scope.verify_copy or watch.mode != "operate"))
             or (watch.goal_rev is not None) != self.v2
+            or (watch.local_frame and not (self.v2 and watch.pixels and watch.viewport))
             or (
                 watch.check == "artifact"
                 and (not self.v2 or not scope.artifact or watch.mode != "operate")
@@ -164,6 +166,7 @@ class Computer:
         ):
             raise ValueError("scope mismatch")
         deadline = start + watch.remaining_ms / 1000
+        self.deadline = deadline
         self.seq += 1
         self.watch = watch
         self.surface.monitor(True)
@@ -186,6 +189,10 @@ class Computer:
                     region = projection.crop(watch.crop)
                 elif watch.viewport == frame_id and not watch.crop:
                     region = projection.region
+                    if watch.local_frame:
+                        if (projection.left, projection.top) != scene.origin:
+                            raise Unavailable("target_changed")
+                        scene.projection = projection
                 else:
                     raise Unavailable("target_changed")
             self.obs, binary = scene.message(watch, self.seq, region)
@@ -222,6 +229,47 @@ class Computer:
                 )
             ), None
 
+    def renew(self, msg: c.Renew) -> bool:
+        watch = self.watch
+        if (
+            not self.v2
+            or not watch
+            or (self.epoch, watch.run_id, watch.run_revision, watch.watch_id, watch.goal_rev)
+            != (msg.epoch, msg.run_id, msg.run_revision, msg.watch_id, msg.goal_rev)
+            or not self.valid(float("inf"))
+        ):
+            return False
+        start = self.requests.pop(msg.request_ref, None)
+        if start is None or start + msg.remaining_ms / 1000 <= monotonic():
+            return False
+        self.deadline = start + msg.remaining_ms / 1000
+        return True
+
+    def inspect(self, msg: c.Inspect) -> c.Inspected:
+        watch, obs, scene = self.watch, self.obs, self.scene
+        if (
+            not self.v2
+            or not watch
+            or not watch.pixels
+            or not obs
+            or not scene
+            or self.prepared
+            or msg.action.kind not in self.surface.scope.actions
+            or (self.epoch, watch.run_id, watch.run_revision, watch.watch_id, obs.obs_id)
+            != (msg.epoch, msg.run_id, msg.run_revision, msg.watch_id, msg.obs_id)
+        ):
+            raise ValueError("unexpected inspection")
+        result = scene.dependency(msg.action) if self.valid(float("inf")) else None
+        return c.Inspected(
+            type="inspected",
+            epoch=self.epoch,
+            run_id=watch.run_id,
+            run_revision=watch.run_revision,
+            watch_id=watch.watch_id,
+            obs_id=obs.obs_id,
+            dependency_ref=result,
+        )
+
     def check(self, msg: c.Prepare) -> None:
         watch, obs, scene = self.watch, self.obs, self.scene
         if (
@@ -254,7 +302,9 @@ class Computer:
             raise ValueError("duplicate preparation")
         try:
             self.check(msg)
-            if not self.valid(float("inf")):
+            if monotonic() >= self.deadline:
+                ready.problem = "unavailable"
+            elif not self.valid(float("inf")):
                 ready.problem = "taken"
             elif not idle():
                 ready.problem = "busy"
@@ -270,6 +320,8 @@ class Computer:
         except Unavailable as exc:
             ready.problem = "composing" if exc.reason == "composing" else "unavailable"
         except (OSError, ValueError):
+            ready.problem = "unavailable"
+        if not ready.problem and not self.valid(float("inf")):
             ready.problem = "unavailable"
         if not ready.problem:
             self.ready_id = ready.ready_id
@@ -418,6 +470,10 @@ async def session(ws, surface: Surface, journal: Journal, executor: ThreadPoolEx
                             computer.unwatch()
                             release = False
                             next_heartbeat = loop.time() + 0.5 if stop.wait_change else 0
+                elif kind == "renew":
+                    if not v2:
+                        raise ValueError("unexpected renewal")
+                    computer.renew(c.Renew.model_validate(data))
                 elif kind == "ack":
                     journal.forget(computer.pair, c.Ack.model_validate(data).settled_op)
                 elif kind == "status":
@@ -432,6 +488,10 @@ async def session(ws, surface: Surface, journal: Journal, executor: ThreadPoolEx
                     next_heartbeat = min(next_heartbeat, loop.time() + 0.5)
                     log.info("正在使用「%s」", surface.scope.label)
                     job = loop.run_in_executor(executor, computer.capture, watching)
+                elif kind == "inspect":
+                    job = loop.run_in_executor(
+                        executor, computer.inspect, c.Inspect.model_validate(data)
+                    )
                 elif kind == "prepare":
                     job = loop.run_in_executor(
                         executor, computer.prepare, c.Prepare.model_validate(data)

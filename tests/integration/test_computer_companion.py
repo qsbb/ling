@@ -411,3 +411,49 @@ async def test_real_download_and_version_bound_acceptance(logged_in, tmp_path, m
     finally:
         await asyncio.to_thread(surface.close)
     verify(tmp_path)
+
+
+@pytest.mark.parametrize("dependency_changed", [False, True])
+async def test_pixel_approval_survives_unrelated_clock_only(
+    logged_in, tmp_path, monkeypatch, dependency_changed
+):
+    allow_test_vision(monkeypatch)
+    router = FerryModel()
+    surface = Browser(tmp_path, "canvas&reverse", original=(FIXTURES / "ferry.html").resolve())
+    try:
+        async with linked(logged_in, surface, tmp_path, router) as (wire, socket):
+            status = await wire.status()
+            await wire.grant(
+                mode="operate", vision_model=status["vision_model"]["key"], confirm_input=True
+            )
+            run = await wire.start(goal="标记东岸", check="artifact", value=None)
+            first = await done(wire, run)
+            assert first["decision"]["action"] == "click"
+            point = first["decision"]["pointer"]["points"][0]
+            location = (point["x"], point["y"]) if dependency_changed else (683, 35)
+            capture = surface.native.capture
+
+            def changed(handle):
+                picture, origin = capture(handle)
+                pixel = picture.getpixel(location)
+                picture.putpixel(location, tuple(255 - v for v in pixel))
+                return picture, origin
+
+            surface.native.capture = changed
+            assert (
+                await wire.command(first, "approve", decision_id=first["decision"]["id"])
+            ).status_code == 200
+            second = await done(wire, run)
+            if dependency_changed:
+                assert second["state"] == "paused" and second["reason"] == "target_changed"
+                assert not surface.actions
+            else:
+                assert second["state"] == "waiting" and second["decision"]["action"] == "invoke", (
+                    second
+                )
+                assert surface.actions == [{"kind": "click", **point}]
+            # Approval checks only the physical footprint on the device. A fresh full
+            # frame is requested only after the click actually changed the UI.
+            assert socket.images == (2 if dependency_changed else 3)
+    finally:
+        await asyncio.to_thread(surface.close)

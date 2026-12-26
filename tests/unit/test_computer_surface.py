@@ -524,3 +524,83 @@ def test_popup_during_drag_aborts_before_next_leg_and_releases():
     with pytest.raises(Partial):
         native.pointer(4, action, points, lambda: True)
     assert sent == [0xC001, 2, 0xC001, 4]
+
+
+@pytest.mark.parametrize("stage", ["prepare", "perform"])
+def test_expired_observation_is_never_authority_for_input(tmp_path, monkeypatch, stage):
+    from connectors.desktop import computer as driver_module
+
+    now = [1.0]
+    monkeypatch.setattr(driver_module, "monotonic", lambda: now[0])
+    computer = driver(tmp_path)
+    message = prepare(computer)
+    now[0] = 10.5
+    if stage == "perform":
+        ready = computer.prepare(message)
+        assert not ready.problem
+        msg = c.Permit(
+            type="permit", **operation(ready), ready_id=ready.ready_id, remaining_ms=10000
+        )
+    before = computer.surface.captures
+    now[0] = 11.1
+    if stage == "prepare":
+        assert computer.prepare(message).problem
+    else:
+        assert computer.perform(msg).dispatch == "not_called"
+    assert computer.surface.captures == before
+    assert computer.surface.calls == 0
+
+
+def test_lease_renewal_is_single_use_bound_and_cannot_revive_a_stopped_watch(tmp_path, monkeypatch):
+    from connectors.desktop import computer as driver_module
+
+    now = [1.0]
+    monkeypatch.setattr(driver_module, "monotonic", lambda: now[0])
+    computer = Computer(
+        Field(),
+        Journal(tmp_path / "renew.db"),
+        c.Welcome(type="welcome", version="computer.v2", epoch=5, pairing_rev=2),
+    )
+    watch = request(computer, goal_rev=2)
+    computer.capture(watch)
+    now[0] = 8.0
+    msg = c.Renew(
+        type="renew",
+        epoch=5,
+        run_id=watch.run_id,
+        run_revision=watch.run_revision,
+        watch_id=watch.watch_id,
+        goal_rev=2,
+        request_ref=computer.pulse().request_ref,
+        remaining_ms=10000,
+    )
+    assert not computer.renew(msg.model_copy(update={"goal_rev": 1}))
+    assert computer.renew(msg)
+    assert not computer.renew(msg)
+    now[0] = 11.5
+    assert computer.valid(float("inf"))
+    later = msg.model_copy(update={"request_ref": computer.pulse().request_ref})
+    computer.stop.set()
+    assert not computer.renew(later)
+    computer.stop.clear()
+    now[0] = 18.0
+    assert not computer.renew(later)
+    assert not computer.valid(float("inf"))
+
+
+def test_point_confirmation_binds_document_state_and_every_path_pixel_but_ignores_clock():
+    from connectors.desktop.computer_surface import Projection
+
+    projection = Projection(-1920, 1, 400, 300, (20, 20, 360, 260), (360, 260))
+    scene = Scene("document", [], image=Image.new("RGB", (400, 300), "blue"), projection=projection)
+    action = c.Drag(kind="drag", points=[c.Point(x=10, y=60), c.Point(x=340, y=60)])
+    expected = scene.dependency(action)
+    fresh = replace(scene, image=scene.image.copy())
+    fresh.image.putpixel((398, 299), (255, 255, 255))
+    assert fresh.dependency(action) == expected
+    assert scene.unchanged(fresh, action)
+    assert replace(fresh, document="another").dependency(action) != expected
+    assert replace(fresh, projection=replace(projection, left=0)).dependency(action) != expected
+    fresh.image.putpixel((192, 80), (255, 0, 0))
+    assert fresh.dependency(action) != expected
+    assert not scene.unchanged(fresh, action)
