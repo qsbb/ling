@@ -100,6 +100,11 @@ def _int(value: Any) -> int | None:
     return value if type(value) is int and value >= 0 else None
 
 
+class Direct(connect):
+    def process_redirect(self, exc: Exception) -> Exception:
+        return exc
+
+
 class BailianAudio:
     def __init__(
         self,
@@ -156,7 +161,7 @@ class BailianAudio:
             return revision
 
     async def _open(self) -> ClientConnection:
-        return await connect(
+        return await Direct(
             f"wss://{self.host}/api-ws/v1/inference",
             additional_headers={"Authorization": f"Bearer {self._key}"},
             open_timeout=self._timeout,
@@ -329,7 +334,14 @@ class BailianAudio:
                     revision += 1
                     if end:
                         final = number
-                    yield AsrEvent(f"{task}:{number}", revision, sentence["text"], end)
+                    yield AsrEvent(
+                        f"{task}:{number}",
+                        revision,
+                        sentence["text"],
+                        end,
+                        begin_ms=_int(sentence.get("begin_time")),
+                        end_ms=_int(sentence.get("end_time")),
+                    )
             finally:
                 if sender:
                     sender.cancel()

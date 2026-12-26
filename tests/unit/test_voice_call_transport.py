@@ -198,7 +198,7 @@ def loopback(monkeypatch, server):
         assert kwargs["additional_headers"] == {"Authorization": "Bearer demo"}
         return await connect(f"ws://127.0.0.1:{server.sockets[0].getsockname()[1]}", proxy=None)
 
-    monkeypatch.setattr(ba, "connect", opened)
+    monkeypatch.setattr(ba, "Direct", opened)
 
 
 async def test_synthesize_reuses_socket_only_after_eof_and_cancels_mid_sample(monkeypatch):
@@ -281,7 +281,7 @@ async def test_asr_is_duplex_revisable_and_deduplicates_finals(monkeypatch):
         await send(sentence_id=1, sentence_end=False, text="明天")
         assert await ws.recv() == bytes(640)
         assert await read(ws, "finish-task") == (task, {"input": {}})
-        await send(sentence_id=1, sentence_end=True, text="明天下午")
+        await send(sentence_id=1, sentence_end=True, text="明天下午", begin_time=0, end_time=800)
         await send(sentence_id=1, sentence_end=True, text="重复")
         await send(sentence_id=2, sentence_end=True, text="还是后天")
         await emit(ws, task, "task-finished", usage={"duration": 2})
@@ -302,6 +302,7 @@ async def test_asr_is_duplex_revisable_and_deduplicates_finals(monkeypatch):
         ]
         assert events[0].utterance_id == events[1].utterance_id != events[2].utterance_id
         assert events[0].revision < events[1].revision
+        assert events[1].begin_ms == 0 and events[1].end_ms == 800
         assert usages == [("asr", 2, True)]
 
 
