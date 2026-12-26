@@ -1,0 +1,309 @@
+"""One private observation must not turn into content for another activity or audience."""
+
+from datetime import timedelta
+
+import pytest
+from sqlalchemy import func, select
+
+from ling.contracts import computer_use as c
+from ling.domains.desktop import computer_use as cu
+from ling.infra.db import session_scope
+from ling.infra.models import ActivityRow, Message, OutboxEvent, SelfExperienceRow, utcnow
+from ling.kernel import activity_computer, computer_readings, independent_activity
+from tests.integration.test_activity_continuity import new_activity
+from tests.integration.test_computer_activity import CHOOSE, Planner, choose, deliver, get
+from tests.integration.test_computer_activity import same_worker_instance as same_worker_instance
+from tests.integration.test_computer_use import ROOT
+from tests.integration.test_computer_use import wire as wire
+
+DISPLAY = "东岸渡口公告：渡船暂停至周三"
+IDEA = "西岸是否也停航还需要查"
+OTHER = "不属于选中条目的临时清单"
+REFLECT = {"kind": "reflect", "target_ref": "announcement", "field": "value", "thought": IDEA}
+CHOICE = {**CHOOSE, "goal": "看看两岸的公告"}
+
+
+class Resume(Planner):
+    async def stream(self, cfg, **kwargs):
+        assert not kwargs["allow_fallback"]
+        target = kwargs["pinned_target"]
+        assert target.profile == "life.action"
+        async for chunk, outcome in super().stream(cfg, **kwargs):
+            outcome.target = target
+            yield chunk, outcome
+
+
+async def private_step(wire, aid, decision, *, rev=1, **kwargs):
+    planner = Resume(decision, **kwargs)
+    await independent_activity.step(
+        wire.env.settings, planner, activity_id=aid, revision=rev, clock=utcnow
+    )
+    return planner.menus
+
+
+async def reading(wire, *, choice=REFLECT, remember=True):
+    wire.http.headers["Accept"] = c.V2_MEDIA
+    await wire.close()
+    wire.scope = dict(scope_ref="map", kind="window", label="图纸", actions=["invoke"])
+    await wire.connect()
+    end = (utcnow() + timedelta(days=2)).isoformat() if remember else None
+    await wire.grant(mode="read", purposes=["life"], remember_until=end)
+    aid = await new_activity(wire.env)
+    await choose(wire, aid, decision=CHOICE)
+    run = (await get(aid)).checkpoint["computer_pending"]["run_id"]
+    wire.env.app.state.router.choices = [choice]
+    watch = await wire.watch()
+    assert watch["mode"] == "read"
+    await wire.send(
+        wire.observation(
+            watch,
+            targets=[
+                dict(
+                    target_ref="announcement",
+                    state_ref="seen",
+                    role="Text",
+                    name="岸边公告",
+                    value=DISPLAY,
+                    actions=[],
+                ),
+                dict(target_ref="other", state_ref="else", role="Text", name=OTHER, actions=[]),
+            ],
+        )
+    )
+    await wire.recv("unwatch")
+    return aid, run
+
+
+@pytest.mark.parametrize("native", [False, True])
+async def test_selected_fact_only_for_same_step_and_same_authorized_recipient(wire, native):
+    aid, rid = await reading(wire)
+    await deliver(rid)
+    async with session_scope() as db:
+        run = await db.get_one(cu.Run, rid)
+        assert run.outcome == "explored" and run.sealed and run.reason == "reflected", run.reason
+        plain = cu.unseal(wire.env.app.state.secret_box, run)
+        assert plain["observed"] == DISPLAY and plain["thought"] == IDEA
+        assert OTHER not in str(plain)
+        row = await db.get_one(ActivityRow, aid)
+        for text in (DISPLAY, IDEA, OTHER):
+            assert text not in str(run.__dict__) + str(row.__dict__) + str(await wire.status())
+    await wire.grant("grant_b", mode="read", purposes=["life"])
+    await wire.grant("grant_c", mode="read", purposes=["manual"])
+    decision = {**CHOICE, "goal": "再去看看西岸的公告"} if native else {"action": "finish"}
+    menus = await private_step(wire, aid, decision, native=native)
+    assert len(menus) == 1
+    assert menus[0]["工具"] == ["computer_use"]
+    assert [s["scope_ref"] for s in menus[0]["电脑自用范围"]] == ["grant_a"]
+    assert DISPLAY in str(menus) and IDEA in str(menus) and OTHER not in str(menus)
+    row = await get(aid)
+    if native:
+        async with session_scope() as db:
+            new = await db.get_one(cu.Run, row.checkpoint["computer_pending"]["run_id"])
+            assert new.binding["reading_id"] == rid
+            assert new.expires_at and new.grant_id == "grant_a"
+        wire.env.app.state.router.choices = [dict(kind="finish")]
+        watch = await wire.watch()
+        await wire.send(
+            wire.observation(
+                watch,
+                targets=[
+                    dict(target_ref="again", state_ref="now", role="Text", name="现场", actions=[])
+                ],
+            )
+        )
+        await wire.recv("unwatch")
+        await deliver(new.id)
+        assert DISPLAY in str(await private_step(wire, aid, {"action": "finish"}, rev=2))
+    assert (await get(aid)).state == "completed"
+    async with session_scope() as db:
+        event = await db.scalar(
+            select(SelfExperienceRow).where(SelfExperienceRow.dedupe_key == f"activity:{aid}")
+        )
+        assert event
+        out = str(event.__dict__) + str(list(await db.scalars(select(OutboxEvent.payload))))
+        for text in (DISPLAY, IDEA, OTHER):
+            assert text not in out
+        assert not await db.scalar(select(Message.id).limit(1))
+
+
+@pytest.mark.parametrize("reason", ["none", "unknown_target", "extra", "invalid_field"])
+async def test_model_cannot_invent_a_saved_quote_or_self_authorize_retention(wire, reason):
+    choice = dict(REFLECT)
+    if reason == "unknown_target":
+        choice["target_ref"] = "missing"
+    if reason == "extra":
+        choice["quote"] = "不存在的原话"
+    if reason == "invalid_field":
+        choice["field"] = "runtime_id"
+    _, rid = await reading(wire, choice=choice, remember=reason != "none")
+    async with session_scope() as db:
+        run = await db.get_one(cu.Run, rid)
+        assert run.state == "paused" and not run.evidence.get("reading_until")
+        assert not cu.unseal(wire.env.app.state.secret_box, run).get("observed")
+
+
+@pytest.mark.parametrize("during", ["withdraw", "other_grant", "search", "decline"])
+async def test_late_reply_or_cross_audience_action_cannot_use_reading(wire, during):
+    aid, rid = await reading(wire)
+    await deliver(rid)
+    await wire.grant("grant_b", mode="read", purposes=["life"])
+
+    async def remove():
+        assert (await wire.http.delete(ROOT + "/grants/grant_a")).status_code == 204
+
+    proposed = {
+        "withdraw": CHOICE,
+        "other_grant": {**CHOICE, "scope_ref": "grant_b", "goal": DISPLAY},
+        "search": {"action": "search", "query": DISPLAY},
+        "decline": {"action": "stop"},
+    }
+    await private_step(wire, aid, proposed[during], during=remove if during == "withdraw" else None)
+    async with session_scope() as db:
+        assert await db.scalar(select(func.count()).select_from(cu.Run)) == 1
+        row = await db.get_one(ActivityRow, aid)
+        assert DISPLAY not in str(row.__dict__)
+        if during == "withdraw":
+            assert not (await db.get_one(cu.Run, rid)).sealed
+            assert not await computer_readings.recall(db, wire.env.settings, row, utcnow())
+            assert row.state == "paused"
+
+
+async def test_revisit_next_day_only_until_authorized_expiry(wire):
+    aid, rid = await reading(wire)
+    await deliver(rid)
+    async with session_scope() as db:
+        row = await db.get_one(ActivityRow, aid)
+        note = await computer_readings.recall(
+            db, wire.env.settings, row, utcnow() + timedelta(days=1)
+        )
+        assert note and note.observed == DISPLAY
+        assert not await computer_readings.recall(db, wire.env.settings, row, note.expires)
+        await activity_computer.reconcile(db, wire.env.settings, note.expires)
+        assert not (await db.get_one(cu.Run, rid)).sealed
+
+
+@pytest.mark.parametrize("invalid", ["grant", "pair", "restore", "swap"])
+async def test_prior_record_never_reappears_after_its_source_changes(wire, invalid):
+    aid, rid = await reading(wire)
+    await deliver(rid)
+    if invalid == "grant":
+        await wire.grant(mode="read", purposes=["life"], expected_revision=1)
+    elif invalid == "pair":
+        assert (
+            await wire.http.put("/v1/desktop/pair", json={"name": "另一设备"})
+        ).status_code == 200
+    elif invalid == "restore":
+        from ling.domains.desktop.recovery import quarantine
+
+        async with session_scope() as db:
+            await quarantine(db)
+    else:
+        async with session_scope() as db:
+            run = await db.get_one(cu.Run, rid)
+            box = wire.env.app.state.secret_box
+            material = cu.unseal(box, run)
+            material["source"][0] = "another"
+            import json
+
+            run.sealed = box.encrypt(json.dumps(material))
+    async with session_scope() as db:
+        row = await db.get_one(ActivityRow, aid)
+        assert not await computer_readings.recall(db, wire.env.settings, row, utcnow())
+        if invalid != "swap":
+            assert not (await db.get_one(cu.Run, rid)).sealed
+
+
+async def test_reschedule_and_choose_after_midnight(wire):
+    aid, rid = await reading(wire)
+    await deliver(rid)
+    due = utcnow() + timedelta(days=1)
+    response = await wire.http.patch(
+        f"/v1/activity/{aid}/schedule", json={"not_before": due.isoformat()}
+    )
+    assert response.is_success, response.text
+    row = await get(aid)
+    assert row.state == "running" and row.checkpoint["observation"]["run_id"] == rid
+    plan = Resume({"action": "finish"})
+    await independent_activity.step(
+        wire.env.settings,
+        plan,
+        activity_id=aid,
+        revision=row.checkpoint["step"],
+        clock=lambda: due - timedelta(minutes=2),
+    )
+    assert not plan.menus
+    await independent_activity.step(
+        wire.env.settings,
+        plan,
+        activity_id=aid,
+        revision=row.checkpoint["step"],
+        clock=lambda: due + timedelta(minutes=2),
+    )
+    assert len(plan.menus) == 1 and DISPLAY in str(plan.menus[0])
+    assert (await get(aid)).state == "completed"
+
+
+@pytest.mark.parametrize("case", ["disabled", "request_only", "other_activity", "window"])
+async def test_observation_is_bound_to_current_private_source_and_memory_policy(wire, case):
+    from tests.integration.test_life_model_routing import publish
+
+    aid, rid = await reading(wire)
+    await deliver(rid)
+    if case == "disabled":
+        await publish(wire.http, {"memory": {"max_injected_memories": 0}})
+    if case == "request_only":
+        await publish(wire.http, {"memory": {"gist_mode": "active"}})
+    if case == "other_activity":
+        from ling import worker
+        from ling.domains.intent.service import IntentService
+
+        async with session_scope() as db:
+            item = await IntentService(db, actor_id=wire.env.settings.actor_id).propose(
+                kind="act",
+                goal="对照另外一条航线",
+                source_kind="event",
+                source_ref="second-activity",
+                visibility="actor_private",
+            )
+        assert item
+        await worker.handle_intent_tick({})
+    async with session_scope() as db:
+        row = await db.get_one(ActivityRow, aid)
+        if case == "other_activity":
+            second = await db.scalar(
+                select(ActivityRow).where(ActivityRow.intent_id == item.intent_id)
+            )
+            assert second and second.id != aid
+            second.state, second.checkpoint = row.state, dict(row.checkpoint)
+            row = second
+        elif case == "window":
+            row.visibility = "window_private"
+        assert not await computer_readings.recall(db, wire.env.settings, row, utcnow())
+
+
+async def test_no_retention_from_legacy_api_or_manual_scope(wire):
+    await wire.close()
+    wire.scope = dict(scope_ref="lake", kind="window", label="行程", actions=["invoke"])
+    await wire.connect()
+    end = utcnow() + timedelta(days=1)
+    body = dict(
+        expected_revision=0,
+        scope_ref="lake",
+        mode="read",
+        action_model=(await wire.status())["action_model"]["key"],
+        remember_until=end.isoformat(),
+        purposes=["life"],
+    )
+
+    async def put(**kwargs):
+        return await wire.http.put(ROOT + "/grants/grant_a", json={**body, **kwargs})
+
+    assert not (await put()).is_success
+    wire.http.headers["Accept"] = c.V2_MEDIA
+    assert not (await put(purposes=["manual"])).is_success
+    assert not (await put(expires_at=(end - timedelta(minutes=5)).isoformat())).is_success
+    assert not (await put(remember_until=utcnow().isoformat())).is_success
+    assert (await put()).is_success
+    wire.http.headers["Accept"] = "application/json"
+    assert (await wire.status())["grants"][0]["reason"] == "needs_v2"
+    assert not (await put(remember_until=None, expected_revision=1)).is_success

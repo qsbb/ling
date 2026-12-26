@@ -16,6 +16,7 @@ async def quarantine(db) -> None:
         if device.computer_link:
             device.computer_epoch += 1
             device.computer_link = None
+        await cu.forget_readings(db, device.actor_id)
         for grant in await cu.grants(db, device):
             grant.revoked_at = now
             grant.revision += 1

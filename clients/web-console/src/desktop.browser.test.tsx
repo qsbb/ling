@@ -434,6 +434,49 @@ describe('电脑操作与配对页', () => {
   }, TIMEOUT);
 
   for (const width of [1440, 390]) {
+    it('只为角色自用保留观察，日期受授权限制，宽度 ' + width, async ctx => {
+      if (skip(ctx)) return;
+      const scope = { scope_ref:'selected', kind:'window', label:'演练公告', actions:['invoke'], pixels:false };
+      const submitted: Record<string, unknown>[] = [];
+      const { page } = await openDesktop({ width, height: 900 }, {
+        path:'/desktop?tab=computer',
+        status:{device:{name:'演练电脑', state:'ready', last_seen_at:NOW, notepad_ready:false}},
+        computer:req => {
+          if (req.method() === 'GET') return json({ connected:true, ready:true, taken:false, paused:false,
+            grants:[], runs:[], scope, reading_days:10, action_model:{key:'m',label:'动作'}, vision_model:null });
+          submitted.push(req.postDataJSON());
+          return json({id:'grant', revision:1});
+        },
+      });
+      const area = page.getByTestId('computer-use');
+      await area.getByRole('button', {name:'设置授权'}).click();
+      const life = area.getByLabel('角色自主使用');
+      const date = area.getByLabel(/自用观察保留至/);
+      const save = area.getByRole('button', {name:'确认授权'});
+      expect(await date.count()).toBe(0);
+      await life.check();
+      expect(await date.inputValue()).toBe('');
+      const future = (days: number) => {
+        const d = new Date(Date.now() + days * 86400000);
+        return new Date(+d - d.getTimezoneOffset() * 60000).toISOString().slice(0,16);
+      };
+      await area.getByLabel(/截止时间 · 留空/).fill(future(3));
+      await date.fill(future(4));
+      expect(await save.isDisabled()).toBe(true);
+      await date.fill(future(1));
+      expect((await overflowOf(page)).doc).toBeLessThanOrEqual(1);
+      await life.uncheck();
+      expect(await date.count()).toBe(0);
+      await save.click();
+      await area.getByRole('button', {name:'设置授权'}).click();
+      await life.check();
+      await date.fill(future(1));
+      await save.click();
+      await area.getByRole('button', {name:'设置授权'}).waitFor();
+      expect(submitted[0]).not.toHaveProperty('remember_until');
+      expect(submitted[1]?.remember_until).toMatch(/Z$/);
+    }, TIMEOUT);
+
     it('原件、格式和内容分别核对，验收后等待文件复核，宽度 ' + width, async ctx => {
       if (skip(ctx)) return;
       const scope = { scope_ref: 'selected', kind: 'window', label: '示例图纸',

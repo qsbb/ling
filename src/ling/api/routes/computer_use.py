@@ -126,6 +126,13 @@ async def status(
             project(cu.view(request.app.state.secret_box, run, grant, visible=visible), v2)
         )
     result = c.Status(
+        reading_days=(
+            cfg.memory.max_retention_days
+            if cfg.memory.max_injected_memories and not cfg.memory.records_on_request
+            else 0
+        )
+        if v2
+        else None,
         connected=online,
         ready=online and link.get("ready", False),
         taken=online and link.get("taken", False),
@@ -140,8 +147,9 @@ async def status(
         if result.scope:
             result.scope.artifact = None
         for item in result.grants:
-            if item.scope.artifact:
+            if item.scope.artifact or item.remember_until:
                 item.scope.artifact = None
+                item.remember_until = None
                 item.available, item.reason = False, "needs_v2"
     return result
 
@@ -158,10 +166,20 @@ async def grant(
 ) -> c.GrantView:
     device = await paired(db, settings)
     cfg = await solitude.config(db, settings)
+    original = await db.get(cu.Grant, key) if body.expected_revision else None
     negotiate(
         request,
         response,
-        required=bool((device.computer_link or {}).get("scope", {}).get("artifact")),
+        required=bool(
+            (device.computer_link or {}).get("scope", {}).get("artifact")
+            or body.remember_until
+            or (
+                original
+                and original.actor_id == device.actor_id
+                and original.owner == auth.user.id
+                and original.policy.get("remember_until")
+            )
+        ),
     )
     item = await cu.put_grant(db, device, auth.user.id, key, body, cfg)
     result = cu.grant_view(device, item, utcnow(), cfg)

@@ -17,6 +17,7 @@ from ling.domains.desktop.service import lock_device
 from ling.infra.db import session_scope
 from ling.infra.models import utcnow
 from ling.infra.security import new_id
+from ling.kernel import computer_readings
 from ling.kernel import computer_use as controller
 
 
@@ -306,7 +307,10 @@ class Link:
             context = await self.active(db, device, self.watch)
             if not context:
                 return self.release()
-            run, grant, _ = context
+            run, grant, cfg = context
+            if isinstance(choice, c.Reflect):
+                computer_readings.reflect(db, self.box, run, grant, cfg, obs, choice)
+                return self.release()
             if choice is None:
                 cu.transition(run, "paused", "model_failed")
                 return self.release()

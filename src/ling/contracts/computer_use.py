@@ -110,9 +110,16 @@ class GrantRequest(Strict):
     vision_model: Ref | None = None
     confirm_input: StrictBool = False
     expires_at: AwareDatetime | None = None
+    remember_until: AwareDatetime | None = None
 
     @model_validator(mode="after")
     def distinct_purposes(self) -> Self:
+        if self.remember_until and (
+            "life" not in self.purposes
+            or self.mode == "field"
+            or (self.expires_at and self.remember_until > self.expires_at)
+        ):
+            raise ValueError("仅自用窗口可保留所选观察，且不超过本次授权")
         if len(set(self.purposes)) != len(self.purposes):
             raise ValueError("用途不应重复")
         return self
@@ -172,6 +179,7 @@ class GrantView(Strict):
     confirm_input: bool
     pixels: bool
     expires_at: AwareDatetime | None
+    remember_until: AwareDatetime | None = None
     available: bool
     reason: str
 
@@ -258,6 +266,7 @@ class RunView(Strict):
 
 
 class Status(Strict):
+    reading_days: Index | None = None
     connected: bool
     ready: bool
     paused: bool
@@ -281,6 +290,15 @@ class Read(Strict):
         if self.question and self.kind != "ask":
             raise ValueError("只能在询问时提出问题")
         return self
+
+
+class Reflect(Strict):
+    """Select one observed string. A model interpretation is never a witnessed fact."""
+
+    kind: Literal["reflect"]
+    target_ref: Ref
+    field: Literal["name", "value"]
+    thought: Goal | None = None
 
 
 class Invoke(Strict):
@@ -353,7 +371,9 @@ class Scroll(Strict):
 
 
 Action = Annotated[Invoke | Edit | Key | Click | Drag | Scroll, Field(discriminator="kind")]
-Choice = Annotated[Read | Invoke | Edit | Key | Click | Drag | Scroll, Field(discriminator="kind")]
+Choice = Annotated[
+    Read | Reflect | Invoke | Edit | Key | Click | Drag | Scroll, Field(discriminator="kind")
+]
 
 
 class Target(Strict):

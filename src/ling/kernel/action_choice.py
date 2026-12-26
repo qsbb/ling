@@ -36,7 +36,7 @@ _ACTION_FIELDS = {
     "computer_use": {
         "scope_ref": field(minLength=1, maxLength=64),
         "goal": field(minLength=1, maxLength=1024),
-        "check": field(enum=["explore", "review", "copy"]),
+        "check": field(enum=["explore", "review", "copy", "artifact"]),
     },
     "rest": {},
     "act": {"goal": field(minLength=1, maxLength=512)},
@@ -58,7 +58,7 @@ _LABELS = {
     "public_search": "从本次可用来源中选择一项，按公开兴趣编号检索。0 表示独立选题或沿用上次的公开词。",
     "public_open": "按已返回的结果编号打开或继续，读下一段正文或查看下一组视频采样帧。",
     "write": "提交当前已授权的桌面写作任务",
-    "computer_use": "用已授权的电脑做这一步。scope_ref 从自用范围中选择，goal 写目的。explore 是探索，review 请本人验收，copy 仅核对副本出现",
+    "computer_use": "用已授权的电脑做这一步。scope_ref 从自用范围中选择，goal 写目的。explore 是探索，review 请本人验收，copy 仅核对副本出现，artifact 核对原件、导出并请本人验收",
     "rest": "维持原状",
     "act": "提出自己的新活动意向",
     "reach_out": "提交联系原受众的意向，不等于已发送",

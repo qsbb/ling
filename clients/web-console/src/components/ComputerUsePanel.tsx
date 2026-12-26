@@ -57,22 +57,28 @@ function GrantEditor({ status, initial, busy, onSave, close }: {
   const [ask, setAsk] = useState(initial?.confirm_input ?? !fixed);
   const [images, setImages] = useState(initial?.pixels ?? false);
   const [expires, setExpires] = useState(initial?.expires_at ? isoToLocalInput(initial.expires_at) : '');
+  const [remember, setRemember] = useState(initial?.remember_until ? isoToLocalInput(initial.remember_until) : '');
   const key = useRef(initial?.id);
   if (!scope || !action) return null;
   const until = localInputToIso(expires);
   const badDate = !!expires && (!until || Date.parse(until) <= Date.now());
   const showImages = scope.pixels && images;
+  const showReading = !fixed && sources.includes('life') && status.reading_days != null;
+  const reading = showReading && status.reading_days ? localInputToIso(remember) : null;
+  const badReading = !!(showReading && status.reading_days && remember && (!reading ||
+    Date.parse(reading) <= Date.now() || Date.parse(reading) > Date.now() + status.reading_days * 86400000 ||
+    (until && Date.parse(reading) > Date.parse(until))));
   const allowed = sources.filter(s => s !== 'work' || mode === 'field');
   const update = (kind: UsePurpose) =>
     setSources(old => old.includes(kind) ? old.filter(s => s !== kind) : [...old, kind]);
   return <form className="desktop-form cu-editor" onSubmit={e => {
     e.preventDefault();
-    if (badDate || !allowed.length || (showImages && !vision)) return;
+    if (badDate || badReading || !allowed.length || (showImages && !vision)) return;
     key.current ??= newRequestId();
     onSave(key.current, {
       expected_revision: initial?.revision ?? 0, scope_ref: scope.scope_ref, mode, purposes: allowed,
       action_model: action.key, vision_model: showImages && vision ? vision.key : null,
-      confirm_input: mode !== 'read' && ask, expires_at: until,
+      confirm_input: mode !== 'read' && ask, expires_at: until, remember_until: reading || undefined,
     });
   }}>
     <div className="cu-fields">
@@ -96,6 +102,13 @@ function GrantEditor({ status, initial, busy, onSave, close }: {
       {mode !== 'read' && <label><input type="checkbox" checked={ask} onChange={e => setAsk(e.target.checked)} />每次输入前由我确认</label>}
       {scope.pixels && <label><input type="checkbox" checked={images} onChange={e => setImages(e.target.checked)} />允许按需查看窗口图像</label>}
     </div>
+    {showReading && (status.reading_days ? <label className="desktop-field">
+      <span className="desktop-field__label">自用观察保留至 · 留空不留存</span>
+      <input className="desktop-field__input" type="datetime-local" value={remember}
+        max={expires || undefined} aria-invalid={badReading} onChange={e => setRemember(e.target.value)} />
+      <span className="desktop-card__note">只在原活动中保留角色选中的一段控件文字和她的想法。由 {action.label} 读取，续做仍限原授权范围。上限 {status.reading_days} 天。</span>
+      {badReading && <span className="cu-error">请选不晚于授权截止和记忆期限的未来时间。</span>}
+    </label> : <span className="desktop-card__note">记忆设置已关闭自动召回或原文使用，电脑观察不留存。</span>)}
     <div className="cu-disclosure">
       <span>{fixed ? '目标、共享名称和回读结果发给' : '目标与可见控件文字发给'} <strong>{action.label}</strong></span>
       {showImages && <span>{vision ? <>窗口图像、目标和控件也会发给 <strong>{vision.label}</strong></>
@@ -110,7 +123,7 @@ function GrantEditor({ status, initial, busy, onSave, close }: {
     </div>
     {badDate && <p className="cu-error">请选择未来的截止时间。</p>}
     <div className="desktop-form__actions">
-      <button className="button button--small button--primary" disabled={busy || badDate || !allowed.length || (showImages && !vision)}>
+      <button className="button button--small button--primary" disabled={busy || badDate || badReading || !allowed.length || (showImages && !vision)}>
         {initial ? '更新授权' : '确认授权'}
       </button>
       <button className="ghost-button" type="button" disabled={busy} onClick={close}>取消</button>
@@ -358,7 +371,9 @@ export function ComputerUsePanel({ status, error, refresh, setup, devicePaused, 
         <div>
           <strong>{grantName(g)}</strong>
           <p className="desktop-card__note">{g.purposes.map(p => purposes[p]).join(' · ')} · 第 {g.revision} 版
-            {!g.expires_at && ' · 未设截止时间'}{!g.available && ' · ' + (reasonFor(g.reason) || '不可用')}</p>
+            {!g.expires_at && ' · 未设截止时间'}
+            {g.remember_until && ` · 自用观察保留至 ${new Date(g.remember_until).toLocaleString('zh-CN')}`}
+            {!g.available && ' · ' + (reasonFor(g.reason) || '不可用')}</p>
         </div>
         <div className="desktop-form__actions">
           {canEdit && g.scope.scope_ref === scope.scope_ref &&

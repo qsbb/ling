@@ -13,19 +13,20 @@ from ling.models.behavior import BehaviorResponse as BehaviorResponse
 from ling.models.behavior import parse_behavior_object as parse_behavior_object
 from ling.models.router import ModelRouter, StreamOutcome
 from ling.ports.config import EffectiveConfig
-from ling.ports.model import ChatMessageIn, ImagePart, ModelError
+from ling.ports.model import ChatMessageIn, ImagePart, ModelError, ModelTarget
 
 logger = logging.getLogger(__name__)
 
 
 class _StreamChecks(TypedDict, total=False):
+    pinned_target: ModelTarget
     recheck_authorization: Callable[[], Awaitable[None]]
 
 
 async def request_behavior(
     router: ModelRouter, config: EffectiveConfig, *, prompt: str, observation: dict,
     profile: str = "life.action", timeout: float = 20, limit: int = 4096, require_stop: bool = False,
-    allow_fallback: bool = False,
+    allow_fallback: bool = False, pinned_target: ModelTarget | None = None,
     recheck_authorization: Callable[[], Awaitable[None]] | None = None,
     images: tuple[ImagePart, ...] = (),
     on_failure: Callable[[str], None] | None = None,
@@ -35,6 +36,8 @@ async def request_behavior(
     started = time.monotonic()
     status = "invalid"
     checks: _StreamChecks = {}
+    if pinned_target:
+        checks["pinned_target"] = pinned_target
     if recheck_authorization:
         checks["recheck_authorization"] = recheck_authorization
     try:
@@ -49,6 +52,8 @@ async def request_behavior(
                     ChatMessageIn(role="user", content=json.dumps(observation, ensure_ascii=False), images=images),
                 ],
             ):
+                if pinned_target and outcome.target != pinned_target:
+                    return {}
                 if observe:
                     observe(outcome)
                 if cancelled and cancelled():

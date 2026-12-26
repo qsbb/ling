@@ -13,7 +13,7 @@ from ling.contracts import computer_use as c
 from ling.domains.desktop import computer_use as cu
 from ling.domains.desktop import execution as ex
 from ling.infra.models import User, utcnow
-from ling.kernel import action_choice, solitude
+from ling.kernel import action_choice, computer_readings, solitude
 from ling.kernel.behavior import BehaviorResponse
 from ling.kernel.tool_view import EMERGENCY_STOP_FILENAME, EmergencyStopRegistry
 from ling.models.router import RequestWithdrawn
@@ -33,6 +33,7 @@ PROMPT = """你正在操作已获准的电脑，每次只选下一步。当前�
 FORMATS = {
     "observe": "observe 请求查看窗口图像。已有图像可带 crop={x,y,width,height} 放大局部",
     "wait": "wait 等待目标变化",
+    "reflect": "reflect 用 target_ref 和 field（name 或 value）选一段当前显示的文字，结束本轮探索并回到本次活动。thought 可选，只写待核实的想法，不复述其他材料。",
     "ask": "ask 请人接手。手动任务需要澄清时可带 question 写清要问的一个问题，不索取密码或权限",
     "yield": "yield 放下本次使用",
     "finish": "finish 任务目标已满足或探索结束",
@@ -149,6 +150,10 @@ def tool_spec(kind: str, *, material: bool) -> ToolDefinition:
         )
     elif kind == "observe":
         fields["crop"] = c.Crop.model_json_schema()
+    elif kind == "reflect":
+        fields["target_ref"] = {"type": "string"}
+        fields["field"] = {"type": "string", "enum": ["name", "value"]}
+        fields["thought"] = {"type": "string", "maxLength": 1024}
     elif kind == "ask":
         fields["question"] = {"type": "string", "maxLength": 1024}
     elif kind == "key":
@@ -168,7 +173,7 @@ def tool_spec(kind: str, *, material: bool) -> ToolDefinition:
             "type": "object",
             "properties": fields,
             "additionalProperties": False,
-            "required": [k for k in fields if k not in {"button", "crop", "question"}],
+            "required": [k for k in fields if k not in {"button", "crop", "question", "thought"}],
         },
     )
 
@@ -189,6 +194,10 @@ async def decide(
         return None
     target = ModelTarget(resolved.provider_id, resolved.model_id, profile, cfg.revision)
     offered = options(grant, obs, run.check)
+    if any(t.name.strip() or t.value.strip() for t in obs.targets) and computer_readings.until(
+        grant, run, cfg, utcnow()
+    ):
+        offered.append("reflect")
     payload: dict[str, Any] = {
         "目标": material["goal"],
         "目标版本": run.evidence.get("goal_rev", 1),

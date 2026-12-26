@@ -20,7 +20,7 @@ from ling.domains.desktop.service import lock_device
 from ling.domains.presence.body import rest
 from ling.infra.models import ActivityRow, IntentRow
 from ling.infra.security import SecretBox
-from ling.kernel import activity_continuity, computer_use, solitude
+from ling.kernel import activity_continuity, computer_readings, computer_use, solitude
 from ling.ports.computer_use import ComputerRequest
 
 ACTION = "computer_use"
@@ -48,7 +48,7 @@ class Option:
         }
 
 
-async def options(db, settings, cfg, now) -> dict[str, Option]:
+async def options(db, settings, cfg, now, *, only: str | None = None) -> dict[str, Option]:
     device = await db.get(cu.Device, settings.actor_id)
     if not device or not cu.online(device, now) or device.paused:
         return {}
@@ -58,6 +58,8 @@ async def options(db, settings, cfg, now) -> dict[str, Option]:
         return {}
     result = {}
     for grant in await cu.grants(db, device):
+        if only and grant.id != only:
+            continue
         if "life" not in grant.policy["purposes"] or cu.grant_problem(device, grant, now, cfg):
             continue
         if not await computer_use.current_owner(db, grant):
@@ -67,6 +69,8 @@ async def options(db, settings, cfg, now) -> dict[str, Option]:
         checks = ["explore", "review"]
         if mode == "operate" and policy["scope"]["verify_copy"]:
             checks.append("copy")
+        if mode == "operate" and policy["scope"].get("artifact"):
+            checks.append("artifact")
         label = {"read": "只读", "operate": "操作窗口", "field": "替换选定编辑区"}[mode]
         if policy["vision_model"]:
             label += "，按需看图"
@@ -157,6 +161,10 @@ async def current(db, settings, row, run, cfg, now) -> bool:
         or cfg.persona_id != run.binding["persona"]
         or (run.expires_at and run.expires_at <= now)
         or await autonomous_life_epoch(db, row.actor_id) != run.binding["life_epoch"]
+        or (
+            run.binding.get("reading_id")
+            and not await computer_readings.source(db, settings, run, cfg, now)
+        )
     ):
         return False
     intent = await db.get(IntentRow, row.intent_id, populate_existing=True)
@@ -183,7 +191,7 @@ async def problem(db, settings, run, cfg, now) -> str:
     return ""
 
 
-async def begin(db, settings, row, decision, offered, now, generation):
+async def begin(db, settings, row, decision, offered, now, generation, *, reading=None):
     """Called with the device and activity locked. Never acquire another step on redelivery."""
     service = ActivityService(db, actor_id=row.actor_id)
     cp = dict(row.checkpoint)
@@ -220,6 +228,14 @@ async def begin(db, settings, row, decision, offered, now, generation):
         "rest_generation": generation,
         "source_key": source_key(box, row, intent),
     }
+    deadline = intent.expires_at if intent.explicit_deadline else None
+    if reading:
+        if reading.grant_id != option.grant or reading != await computer_readings.recall(
+            db, settings, row, now
+        ):
+            raise ValueError("reading has changed")
+        binding["reading_id"] = reading.run_id
+        deadline = min(reading.expires, deadline) if deadline else reading.expires
     request = ComputerRequest(
         source="life",
         request_id=f"{row.id}:{source_step}",
@@ -228,7 +244,7 @@ async def begin(db, settings, row, decision, offered, now, generation):
         goal=goal,
         check=check,
         binding=binding,
-        until=intent.expires_at if intent.explicit_deadline else None,
+        until=deadline,
     )
     try:
         run = await cu.start(db, device, box, cfg, request, option.gate)
@@ -444,6 +460,7 @@ async def reconcile(db, settings, now):
     if not device:
         return
     await ex.reconcile(db, device, now)
+    await cu.forget_readings(db, device.actor_id, expired=now)
     await db.flush()
     pending = select(ActivityRow.checkpoint["computer_pending"]["run_id"].as_string()).where(
         ActivityRow.actor_id == device.actor_id, ActivityRow.state.in_(("running", "paused"))

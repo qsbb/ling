@@ -31,6 +31,7 @@ export interface UseGrant {
   pixels: boolean;
   confirm_input: boolean;
   expires_at: string | null;
+  remember_until?: string | null;
   available: boolean;
   reason: string;
 }
@@ -76,6 +77,7 @@ export interface UseRun {
 }
 interface Destination { key: string; label: string }
 export interface ComputerStatus {
+  reading_days?: number | null;
   connected: boolean;
   ready: boolean;
   paused: boolean;
@@ -95,6 +97,7 @@ export interface SaveGrant {
   vision_model: string | null;
   confirm_input: boolean;
   expires_at: string | null;
+  remember_until?: string;
 }
 export interface StartRun {
   request_id: string;
@@ -144,6 +147,8 @@ export const actionNames: Record<string, string> = {
   click: '点击', scroll: '滚动', drag: '拖动', switch: '切换窗口', launch: '打开应用',
 };
 const reasons: Record<string, string> = {
+  reading_disabled: '当前记忆设置不支持留存，请留空观察期限。', reading_deadline: '观察期限需在记忆保留期内。',
+  reading_unavailable: '选中的观察已不可用，请重新查看。',
   needs_v2: '请更新电脑任务页面后重试。',
   original_changed: '原件版本已变化。请保留现场，重新选择原件与工作副本。',
   original_unavailable: '无法确认原件，请核对文件位置和占用情况。',

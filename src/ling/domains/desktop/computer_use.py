@@ -4,11 +4,11 @@ from __future__ import annotations
 
 import hashlib
 import json
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Literal, NoReturn
 from urllib.parse import urlsplit
 
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ling.contracts import computer_use as c
@@ -110,6 +110,7 @@ def grant_view(device: Device, grant: Grant, now: datetime, cfg: EffectiveConfig
         confirm_input=policy["confirm_input"],
         pixels=bool(policy["vision_model"]),
         expires_at=grant.expires_at,
+        remember_until=policy.get("remember_until"),
         available=not reason,
         reason=reason,
     )
@@ -189,6 +190,26 @@ async def interrupt(
         end(db, run, reason)
 
 
+async def forget_readings(
+    db: AsyncSession,
+    actor: str,
+    *,
+    grant_id: str | None = None,
+    expired: datetime | None = None,
+    activity_id: str | None = None,
+) -> None:
+    query = update(Run).where(
+        Run.actor_id == actor, Run.source == "life", Run.state == "ended", Run.sealed != ""
+    )
+    if grant_id:
+        query = query.where(Run.grant_id == grant_id)
+    if activity_id:
+        query = query.where(Run.binding["activity_id"].as_string() == activity_id)
+    if expired:
+        query = query.where(Run.evidence["reading_until"].as_float() <= expired.timestamp())
+    await db.execute(query.values(sealed="").execution_options(synchronize_session="fetch"))
+
+
 async def invalidate(
     db: AsyncSession, device: Device, reason: str, *, grant_id: str | None = None
 ) -> None:
@@ -199,6 +220,8 @@ async def invalidate(
         await interrupt(db, device, run, reason, pause=reason == "owner_paused")
         if reason in {"revoked", "pairing_changed", "grant_changed"}:
             run.sealed = ""
+    if reason in {"revoked", "pairing_changed", "grant_changed"}:
+        await forget_readings(db, device.actor_id, grant_id=grant_id)
     if reason == "pairing_changed":
         for grant in await grants(db, device):
             grant.revoked_at = utcnow()
@@ -238,6 +261,15 @@ async def put_grant(
         reject("scope_changed", "请重新选择本机共享对象")
     if req.expires_at and req.expires_at <= now:
         reject("expired", "授权时间已过")
+    if req.remember_until:
+        if (
+            scope.kind == "field"
+            or not cfg.memory.max_injected_memories
+            or cfg.memory.records_on_request
+        ):
+            reject("reading_disabled", "当前范围或记忆设置不支持保留电脑观察")
+        if not now < req.remember_until <= now + timedelta(days=cfg.memory.max_retention_days):
+            reject("reading_deadline", "请选择记忆保留期内的未来时间")
     if (
         (req.mode == "field" and (scope.kind != "field" or "set_value" not in scope.actions))
         or (req.mode == "operate" and (scope.kind == "field" or not scope.actions))
