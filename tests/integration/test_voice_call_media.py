@@ -39,6 +39,10 @@ def speech(monkeypatch):
             complete=True,
         )
 
+    async def prepare(self):
+        pass
+
+    monkeypatch.setattr(BailianAudio, "prepare_synthesis", prepare)
     monkeypatch.setattr(BailianAudio, "synthesize", synth)
     return events
 

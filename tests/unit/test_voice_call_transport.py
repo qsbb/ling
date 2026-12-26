@@ -328,3 +328,35 @@ async def test_upstream_diagnostics_are_not_reflected(monkeypatch):
             await anext(audio().synthesize(Phrase("你好"), call=CALL))
         assert exc.value.kind == SpeechErrorKind.authentication
         assert "secret" not in str(exc.value)
+
+
+async def test_warm_socket_sends_no_task_or_charge_until_a_checked_phrase(monkeypatch):
+    connections, submitted, charges, tasks = [], [], [], []
+
+    async def charge(kind, usage, *, complete):
+        charges.append((kind, complete))
+
+    async def provider(ws):
+        connections.append(ws)
+        task, _ = await start(ws, "tts")
+        tasks.append(task)
+        submitted.append((await read(ws, "continue-task"))[1])
+        await read(ws, "finish-task")
+        await ws.send(bytes(80))
+        await emit(ws, task, "task-finished")
+
+    async with asyncio.timeout(5), serve(provider, "127.0.0.1", 0) as server:
+        loopback(monkeypatch, server)
+        service = audio(usage=charge)
+        await asyncio.gather(service.prepare_synthesis(), service.prepare_synthesis())
+        assert len(connections) == 1 and not submitted and not charges
+        # A ping barrier proves the server has received all earlier frames.
+        pong = await service._tts.ping()
+        await pong
+        assert not tasks and not submitted
+        assert [c.audio async for c in service.synthesize(Phrase("去河边。"), call=CALL)] == [
+            bytes(80)
+        ]
+        await service.close()
+    assert len(connections) == 1
+    assert submitted == [{"input": {"text": "去河边。"}}] and charges == [("tts", True)]

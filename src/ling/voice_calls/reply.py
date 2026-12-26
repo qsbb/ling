@@ -87,6 +87,7 @@ class CallReply:
             stop()
         else:
             self.output.abort_inference = stop
+            self.media.prepare_synthesis()
 
     async def play(
         self,

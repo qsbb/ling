@@ -120,9 +120,11 @@ class LiveCall(Media):
         if not answer or answer.choice.act == "decline":
             self.terminate("declined" if answer else "decision_unavailable")
             return
+        if self.call.mic or answer.phrase.text:
+            self.prepare_synthesis()
         mic = await self._start_mic() if self.call.mic else None
-        await self.connect(mic.id if mic else None)
-        if not mic and self.call.mic:
+        ready_to_listen = await self.connect(mic)
+        if not ready_to_listen and self.call.mic:
             await self._input_error("asr_unavailable")
         if self._stale(epoch):
             return
@@ -189,8 +191,10 @@ class LiveCall(Media):
         if error:
             await self._input_error(error)
 
-    async def _unmute(self, epoch: int) -> None:
-        if not self._stale(epoch) and not self.mic:
+    async def _unmute(self, generation: int) -> None:
+        # New speech or a typed message supersedes the listening decision,
+        # but only a later mic control or hangup can cancel an unmute request.
+        if generation == self._streams and not self.closing.is_set() and not self.mic:
             mic = await self._start_mic()
             if mic and self.mic is mic:
                 await self.send("mic.state", muted=False, mic_id=mic.id)
@@ -272,7 +276,7 @@ class LiveCall(Media):
             if event.muted:
                 await self._mute()
             elif not self.mic:
-                self.fork(self._unmute(self._epoch))
+                self.fork(self._unmute(self._streams))
             elif self.mic.started.is_set():
                 await self.send("mic.state", muted=False, mic_id=self.mic.id)
         else:

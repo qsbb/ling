@@ -180,6 +180,22 @@ class BailianAudio:
         if ws is not None:
             await ws.close()
 
+    async def _synthesis_socket(self) -> ClientConnection:
+        if self._tts and (
+            self._tts.close_code is not None or time.monotonic() - self._idle_since >= 55
+        ):
+            await self.close()
+        if self._tts is None:
+            self._tts = await self._open()
+            self._idle_since = time.monotonic()
+        return self._tts
+
+    async def prepare_synthesis(self) -> None:
+        # A warm connection shares the same lock as a real task. A concurrent
+        # first phrase can reuse it. Nothing on this path submits a voice or text.
+        async with self._output_lock, _provider_errors():
+            await self._synthesis_socket()
+
     async def synthesize(self, phrase: Phrase, *, call: SpeechCall) -> AsyncIterator[TtsChunk]:
         """One short phrase per duplex task, reusing the connection only after a clean EOF.
 
@@ -202,11 +218,7 @@ class BailianAudio:
             settings["instruction"] = phrase.instruction
         async with self._output_lock, _provider_errors():
             task = str(uuid.uuid4())
-            if self._tts and (
-                self._tts.close_code is not None or time.monotonic() - self._idle_since >= 55
-            ):
-                await self.close()
-            ws = self._tts = self._tts or await self._open()
+            ws = await self._synthesis_socket()
             clean = False
             usage = SpeechUsage()
             size = seq = 0

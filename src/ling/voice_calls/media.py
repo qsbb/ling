@@ -6,7 +6,7 @@ import asyncio
 import contextlib
 import logging
 from collections.abc import Coroutine
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from fastapi import WebSocket, WebSocketDisconnect
 from pydantic import ValidationError
@@ -41,6 +41,9 @@ from ling.voice_calls.access import Target
 from ling.voice_calls.playback import Output, Played
 from ling.voice_calls.recovery import expire_call
 from ling.voice_calls.tickets import LIVE_TTL, bind, renew
+
+if TYPE_CHECKING:
+    from ling.voice_calls.listening import Microphone
 
 log = logging.getLogger(__name__)
 PREVIEWS = {
@@ -101,6 +104,19 @@ class Media:
         self.reason = ""
         self._tasks: set[asyncio.Task[None]] = set()
         self._disconnected = False
+        self._warming: asyncio.Task[None] | None = None
+
+    def prepare_synthesis(self) -> None:
+        """Overlap the transport handshake with ASR setup or role inference."""
+        if self.closing.is_set() or (self._warming and not self._warming.done()):
+            return
+
+        async def prepare() -> None:
+            # A speculative handshake has no chargeable task and no user-facing result.
+            with contextlib.suppress(SpeechError):
+                await self.audio.prepare_synthesis()
+
+        self._warming = self.fork(prepare())
 
     async def usage(self, operation: str, usage: SpeechUsage, *, complete: bool) -> None:
         await evidence.record_usage(
@@ -347,11 +363,17 @@ class Media:
                         if out.active:
                             self.fork(out.stop(self, "source_changed"))
 
-    async def connect(self, mic_id: int | None) -> None:
+    async def connect(self, mic: Microphone | None) -> bool:
+        if self.closing.is_set():
+            return False
         await renew(self.ws, self.call.id, connecting=True)
-        if not self.closing.is_set():
-            self.connected = True
-            await self.send("connected", mic_id=mic_id)
+        if self.closing.is_set():
+            return False
+        # Recognition may have failed while the final admission check was in flight.
+        mic_id = mic.id if mic and not mic.stopped else None
+        self.connected = True
+        await self.send("connected", mic_id=mic_id)
+        return mic_id is not None
 
     async def _prepare(self, ready: Ready) -> None:
         if await self.audio.verify() != self.target.access.version.verified_revision:

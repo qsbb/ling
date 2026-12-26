@@ -457,6 +457,7 @@ async def test_wait_timer_is_invalidated_by_new_partial_and_mute(logged_in, spee
         await hangup(ws)
     assert not speech and await history(wid) == []
 
+
 async def test_mic_acknowledges_distinct_packets_not_words(logged_in, speech, asr):
     wid, ticket, _ = await setup(logged_in, mic=True, captions=False)
     async with serving(logged_in.app) as host, media_socket(logged_in, host, ticket) as ws:
@@ -483,3 +484,82 @@ async def test_media_grant_only_renews_on_a_valid_connection(logged_in, speech, 
         await handshake(ws, ticket)
         assert (await receive(ws, "grant"))["ttl_ms"] == 3000
         await hangup(ws)
+
+
+async def test_early_asr_loss_during_connect_keeps_text_and_no_dead_microphone(
+    logged_in, speech, monkeypatch
+):
+    from ling.ports.speech import SpeechError, SpeechErrorKind
+    from ling.voice_calls import media
+
+    env = logged_in
+    wid, ticket, _ = await setup(env, mic=True)
+    admitting, failed = asyncio.Event(), asyncio.Event()
+    original_renew = media.renew
+
+    async def gate(*args, **kwargs):
+        if kwargs.get("connecting"):
+            admitting.set()
+            await asyncio.wait_for(failed.wait(), 3)
+        return await original_renew(*args, **kwargs)
+
+    async def recognize(self, frames, options, *, call):
+        reader = asyncio.create_task(anext(frames))
+        try:
+            await admitting.wait()
+            if reader.done():
+                yield AsrEvent("ignored", 1, "", True)
+            raise SpeechError(SpeechErrorKind.unavailable, "不可用")
+        finally:
+            reader.cancel()
+            await asyncio.gather(reader, return_exceptions=True)
+            asyncio.get_running_loop().call_soon(failed.set)
+
+    monkeypatch.setattr(media, "renew", gate)
+    monkeypatch.setattr(BailianAudio, "recognize_stream", recognize)
+    async with serving(env.app) as host, media_socket(env, host, ticket) as ws:
+        assert (await handshake(ws, ticket, mic=True))["mic_id"] is None
+        assert (await receive(ws, "error"))["code"] == "asr_unavailable"
+        out = await text_turn(ws, "改用文字")
+        await part(ws, out, text=FIRST)
+        await part(ws, out, 480, SECOND)
+        await receive(ws, "output.end")
+        await send(ws, "playback", state="done", output_id=out, played_until=960)
+        await receive(ws, "settled")
+        await hangup(ws)
+    assert await history(wid) == [("user", "改用文字"), ("actor", FIRST + SECOND)]
+
+
+async def test_role_can_think_while_transport_opens_no_unapproved_tts(
+    logged_in, speech, monkeypatch
+):
+    from ling.ports.speech import SpeechError, SpeechErrorKind
+
+    env = logged_in
+    dialing, thinking, allow_reply = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    async def prepare(self):
+        dialing.set()
+        await thinking.wait()
+        raise SpeechError(SpeechErrorKind.timeout, "preconnect failed")
+
+    async def generate(request):
+        thinking.set()
+        await allow_reply.wait()
+        yield ModelChunk(delta="好了。")
+        yield ModelChunk(done=True, finish_reason="stop")
+
+    monkeypatch.setattr(BailianAudio, "prepare_synthesis", prepare)
+    wid, ticket, _ = await setup(env, render=generate)
+    async with serving(env.app) as host, media_socket(env, host, ticket) as ws:
+        await handshake(ws, ticket)
+        out = await text_turn(ws, "在听吗")
+        await asyncio.wait_for(asyncio.gather(dialing.wait(), thinking.wait()), 3)
+        assert not speech
+        allow_reply.set()
+        await part(ws, out, text="好了。")
+        await receive(ws, "output.end")
+        await send(ws, "playback", state="done", output_id=out, played_until=480)
+        await receive(ws, "settled")
+        await hangup(ws)
+    assert len(speech) == 1 and await history(wid) == [("user", "在听吗"), ("actor", "好了。")]
