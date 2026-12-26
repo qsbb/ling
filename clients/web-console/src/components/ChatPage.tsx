@@ -883,7 +883,7 @@ export function ChatPage({
                 onShareMessage={user.role === 'owner' && session && !session.archived && !session.receive_only ? setShareMessage : undefined}
                 renderInvitation={message => {
                   const entry = invitationFor(message);
-                  return readerSession && entry ? <SavedResults key={readerSession + ':' + entry.invitation}
+                  return readerSession && entry ? <SavedResults key={readerSession + ':' + (entry.grant ?? entry.invitation)}
                     session={readerSession} direct={entry} onReply={replyToInvitation} onJumpToMessage={jumpToMessage} /> : null;
                 }}
                 onReplyMessage={

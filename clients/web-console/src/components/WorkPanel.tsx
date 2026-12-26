@@ -6,7 +6,7 @@ import { computerTaskPath } from '../computerUse';
 import { CommissionNote, CommissionPreview, fieldTitle } from './WorkComputer';
 import { navigate } from '../route';
 import { formatSessionTime } from '../format';
-import { privateSourcesChanged, watchPrivateSources } from '../privateWorks';
+import { privateSourcesChanged, watchPrivateSources, type PrivateWorkChange } from '../privateWorks';
 import type { GoalRecord } from '../types';
 import { requestKey, work, type Assignment, type Detail, type TextCheck, type Item, type WorkEvent, type LinkedJob, type WorkWindow } from '../work';
 import '../work.css';
@@ -491,19 +491,19 @@ function Progress({ item, reload }: { item: Item; reload: () => void }) {
     }).catch(e => { if (live) { setDetail(undefined); setPreview(undefined); setError(explainError(e).reason); } });
     return () => { live = false; };
   }, [item]);
-  async function change(action: () => Promise<unknown>, invalidate = false) {
+  async function change(action: () => Promise<unknown>, notify?: PrivateWorkChange) {
     setBusy(true); setError(''); setConfirm('');
     try {
       await action();
       reading.current++;
       setText(''); revise(''); setPreview(undefined);
-      if (invalidate) privateSourcesChanged();
+      if (notify) privateSourcesChanged(notify);
     }
     catch (e) { setError(explainError(e).reason); }
     finally { setBusy(false); reload(); }
   }
   const act: Command = (action, data = {}) =>
-    change(() => work.command(detail ?? item, action, data), !!item.private_creation && action === 'forget');
+    change(() => work.command(detail ?? item, action, data), item.private_creation && action === 'forget' ? 'source' : undefined);
   const read: ReadDraft = async (ref, origin) => {
     const ticket = ++reading.current;
     try {
@@ -584,7 +584,7 @@ function Progress({ item, reload }: { item: Item; reload: () => void }) {
         </section>}
       {detail.invitation && <WorkInvitation key={'invitation-' + item.version} detail={detail}
         preview={showingLatest ? preview : undefined} manuscript={manuscript}
-        change={action => void change(action, !!detail.invitation?.current)} />}
+        change={action => void change(action, detail.invitation?.current ? 'access' : undefined)} />}
       {item.state === 'input' && item.question_id && <label>{item.question || '需要补充资料'}<textarea value={text} onChange={e => setText(e.target.value)} /></label>}
       {item.state === 'input' && item.question_id && <button className={button} disabled={!text.trim()}
         onClick={() => act('answer', { text, target: item.question_id })}>提交回答</button>}
@@ -641,8 +641,8 @@ export function WorkPanel({ syncVersion = 0 }: { syncVersion?: number }) {
   }, []);
   useEffect(() => {
     void load();
-    const unsubscribe = watchPrivateSources(() => {
-      setItems(current => current.filter(item => !item.private_creation));
+    const unsubscribe = watchPrivateSources(change => {
+      if (change === 'source') setItems(current => current.filter(item => !item.private_creation));
       void load();
     });
     const timer = setInterval(() => { if (!document.hidden) void load(); }, 5000);

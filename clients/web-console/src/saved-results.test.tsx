@@ -2,6 +2,8 @@
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, expect, it, vi } from 'vitest';
 import { SavedResults, useInvitations } from './components/SavedResults';
+import { PrivateDrafts } from './components/PrivateDrafts';
+import { WorkPanel } from './components/WorkPanel';
 import { privateSourcesChanged } from './privateWorks';
 import type { UiMessage } from './useChat';
 
@@ -318,10 +320,61 @@ it('closes only the exact invited edition and removes the old index entry', asyn
   expect(screen.queryByText('一页小诗')).toBeNull();
 });
 
+it('closing a reading leaves an unfinished permission form and unrelated private trial intact until sources change', async () => {
+  const draft = {activity_id:'old', version:1, state:'completed', title:'单次试写'};
+  const work = {id:'different', revision:1, version:7, state:'completed', private_creation:true,
+    objective:'另一篇定稿', latest:3, delivery:{state:'none'}, plan:[], attempts:[],
+    invitation:{choices:[{window_id:'here',title:'同一个私聊'}]}};
+  let reload!: (response: Response) => void;
+  let requests = 0;
+  const fetch = vi.fn(async (url: string) => {
+    switch (url) {
+      case '/v1/life/drafts': return Response.json([draft]);
+      case '/v1/life/drafts/old?version=1': return Response.json({text:'早晨的月亮'});
+      case '/v1/work':
+        if (++requests === 2) return new Promise<Response>(resolve => { reload = resolve; });
+        return Response.json([work]);
+      case '/v1/work/different': return Response.json(work);
+      case '/v1/work/different/artifacts/3': return Response.json({body:'蒲公英飞起来。', digest:'a'.repeat(64)});
+      case '/v1/sessions/this/saved-results/story/1/3?grant=opp_current': return Response.json({body});
+      case '/v1/sessions/this/saved-results/story/1/3/withdraw?grant=opp_current': return Response.json({withdrawn:true});
+      default: throw new Error(url);
+    }
+  });
+  prepare(fetch);
+  const scroll = HTMLElement.prototype.scrollIntoView;
+  HTMLElement.prototype.scrollIntoView = vi.fn();
+  try {
+    render(<><WorkPanel/><PrivateDrafts/><SavedResults session="this" direct={invitation}/></>);
+    fireEvent.click(screen.getByText('试写的私稿'));
+    fireEvent.click(await screen.findByText('阅读私稿'));
+    await screen.findByText('早晨的月亮');
+    fireEvent.click(await screen.findByText('另一篇定稿'));
+    fireEvent.click(await screen.findByText('查看作品'));
+    fireEvent.click(await screen.findByText('允许她邀请我读这一稿'));
+    const excerpt = screen.getByLabelText(/邀请里可提的原文/);
+    fireEvent.change(excerpt, {target:{value:'蒲公英'}});
+    fireEvent.click(screen.getByText('读这一稿'));
+    fireEvent.click(await screen.findByText('关闭本项取阅'));
+    fireEvent.click(screen.getByText('确认关闭取阅'));
+    await screen.findByText('还没有可取阅的定稿。');
+    expect(requests).toBe(2);
+    expect(screen.getByDisplayValue('蒲公英')).toBe(excerpt);
+    await act(async () => reload(Response.json([work])));
+    expect(screen.getByDisplayValue('蒲公英')).toBe(excerpt);
+    expect(screen.getByText('早晨的月亮')).toBeTruthy();
+    await act(async () => privateSourcesChanged());
+    expect(screen.queryByDisplayValue('蒲公英')).toBeNull();
+    expect(screen.queryByText('早晨的月亮')).toBeNull();
+  } finally {
+    HTMLElement.prototype.scrollIntoView = scroll;
+  }
+});
+
 function Bubble({ session, message }: { session?: string; message: Partial<UiMessage> }) {
   const actor = { role:'actor', text:invitation.title, ...message } as UiMessage;
   const entry = useInvitations(session, [actor])(actor);
-  return session && entry ? <SavedResults key={session + ':' + entry.invitation} session={session} direct={entry}/> : null;
+  return session && entry ? <SavedResults key={session + ':' + (entry.grant ?? entry.invitation)} session={session} direct={entry}/> : null;
 }
 
 it('loads no manuscript until the correct original invitation is opened, then removes a withdrawn shortcut', async () => {
@@ -374,4 +427,141 @@ it('hides the open invitation at the exact deadline without pulling the body aga
   expect(screen.queryByText('仅可读到截止前')).toBeNull();
   expect(screen.getByRole('alert')).toBeTruthy();
   expect(fetch).toHaveBeenCalledTimes(1);
+});
+
+const second = {
+  ...invitation, id: 'other', grant: 'opp_second', message_id: 'message-9', title: '还有另一篇。',
+};
+
+it.each(['other', 'this', 'new-grant', 'unknown'])(
+  'rechecks an open edition on a source change without discarding an unrelated reading (%s)', async change => {
+    let finish!: (reply: Response) => void;
+    const fetch = vi.fn().mockResolvedValueOnce(Response.json([invitation, second]))
+      .mockResolvedValueOnce(Response.json({ body }))
+      .mockReturnValueOnce(new Promise<Response>(resolve => { finish = resolve; }));
+    await openInvitation(fetch);
+    await selectPassage();
+    const pane = screen.getByRole('region', {name:'阅读区'});
+    pane.scrollTop = 427;
+    fireEvent.scroll(pane);
+    act(privateSourcesChanged);
+    expect(screen.queryByRole('region', {name:'阅读区'})).toBeNull();
+    expect(screen.queryByRole('button', {name:'带上选段回复'})).toBeNull();
+    expect(fetch.mock.calls.map(([url]) => url)).toEqual([
+      '/v1/sessions/this/saved-results', '/v1/sessions/this/saved-results/story/1/3?grant=opp_current',
+      '/v1/sessions/this/saved-results?invitations_only=true',
+    ]);
+    await act(async () => finish(change === 'unknown' ? new Response('', {status:503})
+      : Response.json(change === 'other' ? [invitation]
+        : change === 'this' ? [second] : [{...invitation, grant:'opp_new'}])));
+    if (change === 'other') {
+      expect(screen.getByRole('region', {name:'阅读区'}).scrollTop).toBe(427);
+      expect(screen.getByText('带上选段回复')).toBeTruthy();
+      expect(document.querySelector('q')?.textContent).toBe('一颗星\n在屋顶。');
+      expect(screen.queryByRole('alert')).toBeNull();
+    } else {
+      expect(screen.getByRole('alert')).toBeTruthy();
+      expect(document.querySelector('pre')).toBeNull();
+      expect(document.querySelector('q')).toBeNull();
+    }
+  },
+);
+
+it('keeps the other invitation and commissioned work in a list after one expires', async () => {
+  vi.useFakeTimers();
+  const commissioned = {id:'task', revision:1, ref:3, title:'请她写的稿子', at:invitation.at};
+  const current = {...invitation, expires_at:new Date(Date.now() + 1000).toISOString()};
+  const fetch = vi.fn().mockResolvedValueOnce(Response.json([current, second, commissioned]));
+  prepare(fetch);
+  render(<SavedResults session="this" />);
+  await act(async () => { fireEvent.click(screen.getByText('取阅作品')); });
+  expect(screen.getByText(invitation.title)).toBeTruthy();
+  act(() => vi.advanceTimersByTime(1000));
+  expect(screen.queryByText(invitation.title)).toBeNull();
+  expect(screen.getByText(second.title)).toBeTruthy();
+  expect(screen.getByText(commissioned.title)).toBeTruthy();
+  expect(fetch).toHaveBeenCalledTimes(1);
+});
+
+it('does not restore another withdrawn item when the reader closes the remaining one', async () => {
+  const fetch = vi.fn().mockResolvedValueOnce(Response.json([invitation, second]))
+    .mockResolvedValueOnce(Response.json({body}))
+    .mockResolvedValueOnce(Response.json([invitation]))
+    .mockResolvedValueOnce(Response.json({withdrawn:true}));
+  await openInvitation(fetch);
+  await screen.findByRole('region', {name:'阅读区'});
+  await act(async () => privateSourcesChanged('access'));
+  fireEvent.click(screen.getByText('关闭本项取阅'));
+  fireEvent.click(screen.getByText('确认关闭取阅'));
+  await waitFor(() => expect(screen.queryByText('正在关闭取阅…')).toBeNull());
+  expect(screen.queryByText(second.title)).toBeNull();
+  expect(screen.getByText('还没有可取阅的定稿。')).toBeTruthy();
+});
+
+it('finishes checking the list even when another entry expires partway through', async () => {
+  vi.useFakeTimers();
+  const current = {...invitation, expires_at:new Date(Date.now()+1000).toISOString()};
+  let finish!: (response: Response) => void;
+  const fetch = vi.fn().mockResolvedValueOnce(Response.json([current, second]))
+    .mockReturnValueOnce(new Promise<Response>(resolve => { finish = resolve; }));
+  prepare(fetch);
+  render(<SavedResults session="this" />);
+  await act(async () => { fireEvent.click(screen.getByText('取阅作品')); });
+  act(privateSourcesChanged);
+  act(() => vi.advanceTimersByTime(1000));
+  expect(screen.queryByText(second.title)).toBeNull();
+  await act(async () => finish(Response.json([current, second])));
+  expect(screen.queryByText(invitation.title)).toBeNull();
+  expect(screen.getByText(second.title)).toBeTruthy();
+});
+
+it('does not reopen an expired reading when a late index still mentions it', async () => {
+  vi.useFakeTimers();
+  const current = {...invitation, expires_at:new Date(Date.now()+1000).toISOString()};
+  let finish!: (response: Response) => void;
+  const fetch = vi.fn().mockResolvedValueOnce(Response.json([current]))
+    .mockResolvedValueOnce(Response.json({body}))
+    .mockReturnValueOnce(new Promise<Response>(resolve => { finish = resolve; }));
+  prepare(fetch);
+  render(<SavedResults session="this" />);
+  await act(async () => { fireEvent.click(screen.getByText('取阅作品')); });
+  await act(async () => { fireEvent.click(screen.getByText(current.title)); });
+  expect(document.querySelector('pre')?.textContent).toBe(body);
+  act(() => privateSourcesChanged('access'));
+  act(() => vi.advanceTimersByTime(1000));
+  await act(async () => finish(Response.json([current])));
+  expect(screen.getByRole('alert')).toBeTruthy();
+  expect(document.querySelector('pre')).toBeNull();
+});
+
+it.each(['bubble', 'list'])('keeps only the newest permission check for an open %s', async entry => {
+  const responses: ((r:Response) => void)[] = [];
+  const fetch = vi.fn().mockResolvedValueOnce(Response.json([invitation, second]))
+    .mockResolvedValueOnce(Response.json({body}))
+    .mockImplementation(() => new Promise<Response>(resolve => { responses.push(resolve); }));
+  if (entry === 'bubble') {
+    prepare(fetch);
+    render(<Bubble session="this" message={{messageId: invitation.message_id, proactive:true}}/>);
+    fireEvent.click(await screen.findByText('读这一稿'));
+  } else {
+    await openInvitation(fetch);
+  }
+  const pane = await screen.findByRole('region', {name:'阅读区'});
+  pane.scrollTop = 230;
+  fireEvent.scroll(pane);
+  act(privateSourcesChanged);
+  expect(document.querySelector('pre')).toBeNull();
+  act(privateSourcesChanged);
+  expect(responses).toHaveLength(2);
+  await act(async () => responses[1]!(Response.json([invitation])));
+  expect(screen.getByRole('region', {name:'阅读区'}).scrollTop).toBe(230);
+  await act(async () => responses[0]!(Response.json([])));
+  expect(document.querySelector('pre')?.textContent).toBe(body);
+  act(privateSourcesChanged);
+  act(privateSourcesChanged);
+  expect(responses).toHaveLength(4);
+  await act(async () => responses[3]!(Response.json([second])));
+  await act(async () => responses[2]!(Response.json([invitation])));
+  expect(document.querySelector('pre')).toBeNull();
+  expect(fetch.mock.calls.filter(([url]) => url.includes('/story/'))).toHaveLength(1);
 });

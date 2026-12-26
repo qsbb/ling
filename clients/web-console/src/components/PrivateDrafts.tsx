@@ -40,7 +40,9 @@ export function PrivateDrafts() {
     if (!open) return;
     const controller = new AbortController();
     const { signal } = controller;
-    const unsubscribe = watchPrivateSources(refresh);
+    const unsubscribe = watchPrivateSources(change => {
+      if (change === 'source') refresh();
+    });
     setMessage('正在核对私稿…');
     void request<PrivateDraft[]>(privateDrafts, { signal, cache: 'no-store' }).then(rows => {
       if (signal.aborted) return;

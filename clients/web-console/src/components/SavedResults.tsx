@@ -50,7 +50,7 @@ function indexPath(session: string) {
 
 /** The bubble is only a shortcut. A new click must authorize the exact edition again. */
 export function useInvitations(session: string | undefined, messages: UiMessage[]) {
-  const [entries, set] = useState<{ session: string; data: Entry[] }>();
+  const [entries, set] = useState<{ session: string; data: Entry[]; checking?: boolean }>();
   const candidates = messages.filter(m => m.proactive && m.messageId && !m.recalledAt)
     .map(m => m.messageId).join(',');
   useEffect(() => {
@@ -74,7 +74,10 @@ export function useInvitations(session: string | undefined, messages: UiMessage[
       }
     };
     void refresh();
-    const stop = watchPrivateSources(refresh);
+    const stop = watchPrivateSources(() => {
+      set(previous => previous && {...previous, checking:true});
+      void refresh();
+    });
     const focus = () => { if (!document.hidden) void refresh(); };
     document.addEventListener('visibilitychange', focus);
     return () => {
@@ -84,12 +87,16 @@ export function useInvitations(session: string | undefined, messages: UiMessage[
       stop();
     };
   }, [session, candidates]);
-  return (message: UiMessage) => entries?.session === session && message.proactive && !message.recalledAt
-    ? entries?.data.find(e => e.message_id === message.messageId && live(e)) : undefined;
+  return (message: UiMessage) => {
+    if (!entries || entries.session !== session || !message.proactive || message.recalledAt) return;
+    const entry = entries.data.find(e => e.message_id === message.messageId && live(e));
+    return entry && {...entry, checking:!!entries.checking};
+  };
 }
 
 export function SavedResults({ session, direct, onReply, onJumpToMessage }: {
-  session: string; direct?: Entry; onReply?: (messageId: string, text: string, passage?: string) => void | string;
+  session: string; direct?: Entry & { checking?: boolean };
+  onReply?: (messageId: string, text: string, passage?: string) => void | string;
   onJumpToMessage?: (messageId: string) => void;
 }) {
   const ref = useRef<HTMLDialogElement>(null);
@@ -106,6 +113,10 @@ export function SavedResults({ session, direct, onReply, onJumpToMessage }: {
   const [passage, select] = useState<{ text: string; position: Span }>();
   const [draftError, warn] = useState('');
   const [error, report] = useState(false);
+  const [checkingList, checkList] = useState(false);
+  const checking = checkingList || !!direct?.checking;
+  const hasShortcutIndex = direct?.checking !== undefined;
+  const scrollTop = useRef(0);
   const version = useRef(0);
   const root = indexPath(session);
   const canReply = !!(onReply && reading?.item.invitation && reading.item.message_id);
@@ -114,6 +125,11 @@ export function SavedResults({ session, direct, onReply, onJumpToMessage }: {
   useLayoutEffect(() => {
     if (destination) highlight.current?.scrollIntoView({block:'center'});
   }, [destination]);
+
+  useLayoutEffect(() => {
+    const pane = manuscript.current?.parentElement;
+    if (!checking && pane) pane.scrollTop = scrollTop.current;
+  }, [checking]);
 
   // The first visible frame must already accept a selection.
   useLayoutEffect(() => {
@@ -124,7 +140,7 @@ export function SavedResults({ session, direct, onReply, onJumpToMessage }: {
         ? {text, position:[start, end]} : undefined);
       warn('');
     });
-  }, [reading, busy, confirm]);
+  }, [reading, busy, confirm, checking]);
 
   function clearSelection() {
     // A live browser Range can shift to other text as the highlight moves.
@@ -143,6 +159,7 @@ export function SavedResults({ session, direct, onReply, onJumpToMessage }: {
 
   function invalidate() {
     ++version.current;
+    checkList(false);
     jump(undefined);
     clearSelection();
     list([]);
@@ -154,6 +171,7 @@ export function SavedResults({ session, direct, onReply, onJumpToMessage }: {
 
   const load = async (entry?: Entry, revoke = false) => {
     const current = ++version.current;
+    scrollTop.current = 0;
     jump(undefined);
     clearSelection();
     pending(revoke ? 'closing' : 'reading');
@@ -169,8 +187,8 @@ export function SavedResults({ session, direct, onReply, onJumpToMessage }: {
           await request(editionPath(root, entry, '/withdraw'), {
             method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}',
           });
-          if (version.current === current) list(old => old.filter(i => i.id !== entry.id));
-          if (entry.invitation) privateSourcesChanged();
+          if (version.current === current) list(old => old.filter(i => i.id !== entry.id && live(i)));
+          if (entry.invitation) privateSourcesChanged('access');
         } else {
           const result = await request<Manuscript>(editionPath(root, entry), { cache: 'no-store' });
           if (version.current === current) {
@@ -201,38 +219,65 @@ export function SavedResults({ session, direct, onReply, onJumpToMessage }: {
     if (!open || error || busy === 'closing' || (reading && !reading.item.invitation)) return;
     const invitations = reading ? [reading.item] : items.filter(item => item.invitation);
     if (!invitations.length && !busy) return;
-    const unsubscribe = watchPrivateSources(invalidate);
-    if (!invitations.length) return unsubscribe;
+    if (!invitations.length) return watchPrivateSources(invalidate);
     let active = true;
-    let checking = false;
-    // Revalidate only the index. Never pull a body on a timer or in a background tab.
-    const verify = async () => {
-      if (document.hidden || checking) return;
-      if (!invitations.every(live)) { invalidate(); return; }
-      checking = true;
+    let requestId = 0;
+    let pendingCheck: 'background' | 'change' | undefined;
+    function prune(latest?: Entry[]) {
+      const valid = (item: Entry) => latest ? stillReadable(item, latest) : live(item);
+      if (reading && !valid(reading.item)) { invalidate(); return; }
+      // Closing the current reading can reveal the underlying list again.
+      if (items.some(item => item.invitation && !valid(item))) {
+        list(rows => rows.filter(item => !item.invitation || valid(item)));
+      }
+    }
+    // Broadcasts reveal no identifiers. Hide the page while we check this
+    // permission, keeping unrelated manuscripts and the reader's place.
+    const verify = async (changed = false) => {
+      if (changed) {
+        if (busy) { invalidate(); return; }
+        // The chat shortcut already refreshes this same index.
+        if (hasShortcutIndex) return;
+        checkList(true);
+      } else if (document.hidden || pendingCheck) return;
+      const ticket = ++requestId;
+      pendingCheck = changed ? 'change' : 'background';
       try {
         const latest = await request<Entry[]>(root + '?invitations_only=true', { cache: 'no-store' });
-        if (active && !invitations.every(i => stillReadable(i, latest))) invalidate();
+        if (active && ticket === requestId) prune(latest);
       } catch {
-        if (active) invalidate();
-      } finally { checking = false; }
+        if (active && ticket === requestId) invalidate();
+      } finally {
+        if (active && ticket === requestId) {
+          pendingCheck = undefined;
+          checkList(false);
+        }
+      }
     };
-    const interval = window.setInterval(verify, 5000);
+    const unsubscribe = watchPrivateSources(() => void verify(true));
+    const focus = () => void verify();
+    const interval = window.setInterval(focus, 5000);
     const end = Math.min(...invitations.map(i => Date.parse(i.expires_at!)));
     const remaining = end - Date.now();
-    const expiry = remaining <= 2147483647 ? window.setTimeout(invalidate, Math.max(0, remaining)) : undefined;
-    document.addEventListener('visibilitychange', verify);
+    const expire = () => {
+      // A covered list is filtered against both the clock and the new index
+      // before redisplay. Replacing it now would cancel the pending check.
+      if (reading || pendingCheck !== 'change') prune();
+    };
+    const expiry = remaining <= 2147483647 ? window.setTimeout(expire, Math.max(0, remaining)) : undefined;
+    document.addEventListener('visibilitychange', focus);
     return () => {
       active = false;
       unsubscribe();
       window.clearTimeout(expiry);
       window.clearInterval(interval);
-      document.removeEventListener('visibilitychange', verify);
+      document.removeEventListener('visibilitychange', focus);
     };
-  }, [open, items, reading, busy, error, root]);
+  }, [open, items, reading, busy, error, root, hasShortcutIndex]);
 
   const close = () => {
     ++version.current;
+    checkList(false);
     jump(undefined);
     ref.current?.close();
     clearSelection();
@@ -321,10 +366,12 @@ export function SavedResults({ session, direct, onReply, onJumpToMessage }: {
 
   return <>
     <button type="button" className={direct ? 'button button--small saved-results__read' : 'ghost-button'}
+      disabled={direct?.checking}
       onClick={() => { toggle(true); void load(direct); }}>{direct ? '读这一稿' : '取阅作品'}</button>
     {open && <dialog className="saved-results" ref={ref} aria-label="本会话的定稿" onCancel={close}>
       <header><h2>本会话的定稿</h2><button type="button" className="ghost-button" onClick={close}>关闭</button></header>
-      {busy === 'reading' || busy === 'closing' ? <p role="status">{busy === 'closing' ? '正在关闭取阅…' : '读取中…'}</p>
+      {checking ? <p role="status">正在核对许可…</p>
+        : busy === 'reading' || busy === 'closing' ? <p role="status">{busy === 'closing' ? '正在关闭取阅…' : '读取中…'}</p>
         : error ? <p role="alert">作品或权限已变化，请重新打开。</p>
         : reading ? <>
           {reading.item.invitation && <small className="saved-results__meta">
@@ -336,7 +383,8 @@ export function SavedResults({ session, direct, onReply, onJumpToMessage }: {
                 onClick={() => locate(reading.quote!)}>定位上次引用</button>}
             </span>}
           </small>}
-          <section className="saved-results__page" aria-label="阅读区" tabIndex={0}>
+          <section className="saved-results__page" aria-label="阅读区" tabIndex={0}
+            onScroll={e => { scrollTop.current = e.currentTarget.scrollTop; }}>
             <h3>{reading.item.title}</h3>
             <pre ref={manuscript}>{parts
               ? <>{parts.before}<mark ref={highlight}>{parts.quote}</mark>{parts.after}</>

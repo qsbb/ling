@@ -1,25 +1,30 @@
 // Announce a possible change of permission, never the source, its text or an id.
 const event = 'ling:private-works-changed';
+export type PrivateWorkChange = 'source' | 'access';
 
 function updates() {
   try { return new BroadcastChannel(event); }
   catch { return undefined; }
 }
 
-export function privateSourcesChanged() {
-  window.dispatchEvent(new Event(event));
+export function privateSourcesChanged(change: PrivateWorkChange = 'source') {
+  // Closing a reader's access does not change any author's source material.
+  // The old, unqualified notification still means the source may be gone.
+  const data = change === 'access' ? 'access' : null;
+  window.dispatchEvent(new MessageEvent(event, {data}));
   const channel = updates();
-  channel?.postMessage(null);
+  channel?.postMessage(data);
   channel?.close();
 }
 
-export function watchPrivateSources(refresh: () => void) {
+export function watchPrivateSources(refresh: (change: PrivateWorkChange) => void) {
+  const receive = (e: Event) => refresh((e as MessageEvent).data === 'access' ? 'access' : 'source');
   const channel = updates();
-  if (channel) channel.onmessage = refresh;
-  else window.addEventListener(event, refresh);
+  if (channel) channel.onmessage = receive;
+  else window.addEventListener(event, receive);
   return () => {
     channel?.close();
-    window.removeEventListener(event, refresh);
+    window.removeEventListener(event, receive);
   };
 }
 
