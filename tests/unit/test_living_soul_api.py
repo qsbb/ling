@@ -40,20 +40,25 @@ SUBJECT = "subject_a"
 OTHER = "subject_b"
 OWNER = "subject_owner"
 ACTOR = "actor_test"
-NOW = datetime.now(UTC)
-EXPIRES = NOW + timedelta(hours=2)
-LOOP_BODY = {"title": "下周面试", "expires_at": EXPIRES.isoformat()}
-OBSESSION_BODY = {
-    "topic": "胶片摄影", "started_at": NOW.isoformat(), "expires_at": EXPIRES.isoformat(), "enthusiasm": 0.8,
-}
 
 
 @pytest.fixture
-def stores(tmp_path):
+def now():
+    # A long run can spend more than the entire lifetime of a draft in collection and earlier tests.
+    return datetime.now(UTC)
+
+
+@pytest.fixture
+def expires(now):
+    return now + timedelta(hours=2)
+
+
+@pytest.fixture
+def stores(tmp_path, now, expires):
     loops = OpenLoopStore(tmp_path / OPEN_LOOPS_FILENAME)
-    loops.add_loop(OpenLoop("private-loop", "user", SUBJECT, "subject_private", "私聊线头", "", None, EXPIRES))
-    loops.add_loop(OpenLoop("other-loop", "user", OTHER, "subject_private", "别人的线头", "", None, EXPIRES))
-    loops.add_loop(OpenLoop("actor-loop", "actor", None, "actor_private", "水彩练习", "", None, EXPIRES))
+    loops.add_loop(OpenLoop("private-loop", "user", SUBJECT, "subject_private", "私聊线头", "", None, expires))
+    loops.add_loop(OpenLoop("other-loop", "user", OTHER, "subject_private", "别人的线头", "", None, expires))
+    loops.add_loop(OpenLoop("actor-loop", "actor", None, "actor_private", "水彩练习", "", None, expires))
     strata = StrataStore(tmp_path / STRATA_FILENAME)
     symbol = SharedSymbol("private-symbol", SUBJECT, "subject_private", "私聊暗梗", "解释", 2, None, ["private"])
     strata.upsert_symbol(symbol)
@@ -65,9 +70,9 @@ def stores(tmp_path):
     living = LivingStateStore(tmp_path / LIVING_STATE_FILENAME)
     living.save(LivingPersonaState(ACTOR, mood_label="专注", social_battery=0.2))
     drafts = UnsentDraftStore(tmp_path / UNSENT_DRAFTS_FILENAME)
-    draft = UnsentDraft("draft", SUBJECT, "还顺利吗？", "dnd", NOW, EXPIRES)
-    drafts.add_draft(draft, now=NOW)
-    drafts.add_draft(replace(draft, subject_id=OTHER, text="别人的草稿"), now=NOW)
+    draft = UnsentDraft("draft", SUBJECT, "还顺利吗？", "dnd", now, expires)
+    drafts.add_draft(draft, now=now)
+    drafts.add_draft(replace(draft, subject_id=OTHER, text="别人的草稿"), now=now)
     return SimpleNamespace(loops=loops, strata=strata, drafts=drafts)
 
 
@@ -98,7 +103,7 @@ def bearer(token):
     return {"Authorization": f"Bearer {token}"}
 
 
-def test_ls_c7_reads_are_mounted_authenticated_and_fail_closed(api, stores):
+def test_ls_c7_reads_are_mounted_authenticated_and_fail_closed(api, stores, now):
     client, purging = api
     member = bearer("member")
     empty = {"open-loops": {"loops": []}, "strata": {"stance": "new", "shared_symbols": [], "milestones": []},
@@ -130,29 +135,33 @@ def test_ls_c7_reads_are_mounted_authenticated_and_fail_closed(api, stores):
     assert stores.drafts.list_drafts(subject_id=SUBJECT)[0].mentioned is False
     assert client.get("/v1/living/unsent-drafts", headers=bearer("other")).json()["drafts"][0]["text"] == "别人的草稿"
     purging.clear()
-    assert stores.drafts.consume(subject_id=SUBJECT, now=NOW).selected_for_prompt is True
+    assert stores.drafts.consume(subject_id=SUBJECT, now=now).selected_for_prompt is True
     used = client.get("/v1/living/unsent-drafts", headers=member).json()["drafts"][0]
     assert used["selected_for_prompt"] is True and used["mentioned"] is False
 
 
-def test_ls_c7_owner_create_and_patch_reject_unknown_fields(api):
+def test_ls_c7_owner_create_and_patch_reject_unknown_fields(api, now, expires):
+    loop_body = {"title": "下周面试", "expires_at": expires.isoformat()}
+    obsession_body = {
+        "topic": "胶片摄影", "started_at": now.isoformat(), "expires_at": expires.isoformat(), "enthusiasm": 0.8,
+    }
     client, _ = api
     owner = bearer("owner")
     member = bearer("member")
     loops_path = "/v1/living/open-loops"
     state_path = "/v1/living/state"
-    assert client.post(loops_path, headers=member, json=LOOP_BODY).status_code == 403
-    assert client.post(loops_path, headers=owner, json={**LOOP_BODY, "state": "resolved"}).status_code == 422
-    created = client.post(loops_path, headers=owner, json=LOOP_BODY)
+    assert client.post(loops_path, headers=member, json=loop_body).status_code == 403
+    assert client.post(loops_path, headers=owner, json={**loop_body, "state": "resolved"}).status_code == 422
+    created = client.post(loops_path, headers=owner, json=loop_body)
     assert created.status_code == 201
     assert created.json()["subject_id"] == OWNER
     assert created.json()["state"] == "open"
     assert client.get(loops_path, headers=owner).json()["loops"] == [created.json()]
 
-    patch = {"social_battery": 0.25, "current_obsessions": [OBSESSION_BODY]}
+    patch = {"social_battery": 0.25, "current_obsessions": [obsession_body]}
     assert client.patch(state_path, headers=member, json=patch).status_code == 403
     assert client.patch(state_path, headers=owner, json={**patch, "actor_id": "spoof"}).status_code == 422
-    nested_extra = {"current_obsessions": [{**OBSESSION_BODY, "extra": True}]}
+    nested_extra = {"current_obsessions": [{**obsession_body, "extra": True}]}
     assert client.patch(state_path, headers=owner, json=nested_extra).status_code == 422
     updated = client.patch(state_path, headers=owner, json=patch)
     assert updated.status_code == 200
@@ -184,14 +193,14 @@ def test_ls_c7_resolve_requires_subject_or_owner_and_respects_target_purge(api, 
 
 
 @pytest.fixture
-def compile_context(tmp_path, monkeypatch):
-    monkeypatch.setattr(env_facts, "_utcnow", lambda: NOW)
+def compile_context(tmp_path, monkeypatch, now):
+    monkeypatch.setattr(env_facts, "_utcnow", lambda: now)
 
     async def run(*, is_group=False, sealed=False, purging=False, purge_error=False, data_dir=tmp_path):
         visibility = "group_scope" if is_group else "subject_private"
         snapshot = AudienceSnapshot(
             SUBJECT, "window", visibility, IsolationMode.sealed if sealed else IsolationMode.continuous, 1, False,
-            frozen_at=NOW,
+            frozen_at=now,
         )
         session = AsyncMock(spec=AsyncSession)
         session.get.return_value = None
@@ -204,8 +213,9 @@ def compile_context(tmp_path, monkeypatch):
             raise RuntimeError("unrelated DB access")
 
         session.execute.side_effect = execute
+        # This fixture has no published persona or settings database.
         compiler = ContextCompiler(
-            session, actor_id=ACTOR, data_dir=data_dir,
+            session, actor_id=ACTOR, data_dir=data_dir, persona_id="",
             group_history=GroupHistoryAccess("window", frozenset({"group-message"})),
         )
         compiler._persona.get_or_none = AsyncMock(return_value=None)
@@ -232,13 +242,15 @@ def prompt(compiled):
 
 
 @pytest.mark.asyncio
-async def test_context_real_compile_wires_all_four_sources_and_respects_hard_gates(compile_context, stores, tmp_path):
+async def test_context_real_compile_wires_all_four_sources_and_respects_hard_gates(
+    compile_context, stores, tmp_path, now,
+):
     markers = ("私聊线头", "水彩练习", "私聊暗梗", "私聊里程碑", "社交电量偏低（来源不明）", "还顺利吗？")
     absent = await compile_context(data_dir=tmp_path / "empty")
     for kwargs in ({"purging": True}, {"sealed": True}, {"purge_error": True}):
         gated = await compile_context(**kwargs)
         assert all(marker not in prompt(gated) for marker in markers)
-        assert stores.drafts.list_drafts(subject_id=SUBJECT, now=NOW)
+        assert stores.drafts.list_drafts(subject_id=SUBJECT, now=now)
     assert prompt(await compile_context(purging=True)) == prompt(absent)
     active = await compile_context()
     assert all(marker in prompt(active) for marker in markers)
@@ -249,20 +261,22 @@ async def test_context_real_compile_wires_all_four_sources_and_respects_hard_gat
 
 
 @pytest.mark.asyncio
-async def test_context_group_source_is_checked_before_ranking_and_draft_stays_private(compile_context, stores):
+async def test_context_group_source_is_checked_before_ranking_and_draft_stays_private(
+    compile_context, stores, now, expires,
+):
     own = SharedSymbol("known", SUBJECT, "group_scope", "本群暗梗", "解释", 2, None, ["message:group-message"])
     stores.strata.upsert_symbol(own)
     stores.strata.upsert_symbol(replace(own, symbol_id="foreign", phrase="外群暗梗", hit_count=99, source_event_ids=["other-group"]))
     stores.strata.upsert_symbol(replace(own, symbol_id="unknown", phrase="未知来源暗梗", hit_count=99, source_event_ids=[]))
     stores.loops.add_loop(OpenLoop(
-        "group-loop", "user", SUBJECT, "group_scope", "本群线头", "", None, EXPIRES,
+        "group-loop", "user", SUBJECT, "group_scope", "本群线头", "", None, expires,
         source_event_ids=["group-message"],
     ))
     result = prompt(await compile_context(is_group=True))
     assert "本群暗梗" in result and "本群线头" in result and "水彩练习" in result
     for marker in ("外群暗梗", "未知来源暗梗", "私聊线头", "私聊暗梗", "私聊里程碑", "还顺利吗？"):
         assert marker not in result
-    assert stores.drafts.list_drafts(subject_id=SUBJECT, now=NOW)
+    assert stores.drafts.list_drafts(subject_id=SUBJECT, now=now)
 
 
 @pytest.mark.asyncio
@@ -272,7 +286,7 @@ async def test_context_continues_when_an_optional_store_is_corrupt(compile_conte
     assert "hi" in context and "私聊线头" in context and "社交电量偏低（来源不明）" in context and "还顺利吗？" in context
 
 
-def test_self_canon_read_is_authenticated_scoped_and_fail_closed(api, tmp_path):
+def test_self_canon_read_is_authenticated_scoped_and_fail_closed(api, tmp_path, now):
     """她说过的关于自己的话：只读视图与提示词同一份台账、同一套可见性。
 
     判据：未登录 401；本人看到公开条目与**自己**私聊里的条目，看不到别人私聊里的、
@@ -286,7 +300,7 @@ def test_self_canon_read_is_authenticated_scoped_and_fail_closed(api, tmp_path):
     def entry(entry_id, statement, *, visibility="actor_public", subject_id=None, **extra):
         return SelfCanonEntry(
             entry_id=entry_id, actor_id=ACTOR, category="meal", statement=statement, source="reply",
-            visibility=visibility, subject_id=subject_id, created_at=NOW, **extra,
+            visibility=visibility, subject_id=subject_id, created_at=now, **extra,
         )
 
     for item in (
@@ -294,7 +308,7 @@ def test_self_canon_read_is_authenticated_scoped_and_fail_closed(api, tmp_path):
         entry("mine", "周末想去看展", visibility="subject_private", subject_id=SUBJECT),
         entry("theirs", "最近在学吉他", visibility="subject_private", subject_id=OTHER),
         entry("old", "以前不吃辣", superseded=True),
-        entry("expired", "今早喝了咖啡", expires_at=NOW - timedelta(minutes=1)),
+        entry("expired", "今早喝了咖啡", expires_at=now - timedelta(minutes=1)),
     ):
         store.add_entry(item)
 
