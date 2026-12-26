@@ -79,6 +79,7 @@ class ActionMenu:
     preselected: bool = False
     reselect: bool = False
     can_note: bool = False
+    call: bool = False
     code: str = ""
     prompt: str = ""
     generation: int = 0
@@ -175,6 +176,18 @@ class ActionMenu:
                 opts[f"看视频 {alias}"] = Action("看视频", video)
         return menu
 
+    def offer_call(self, gestures: Mapping[str, str]) -> None:
+        """Only a live, private call may ask for acoustic direction or timed gestures."""
+        if self.group:
+            return
+        self.call = True
+        self.choices["轻笑"] = Action("气声", "giggles")
+        self.choices["叹气"] = Action("气声", "sighing")
+        for alias, label in gestures.items():
+            if re.fullmatch(r"g[0-9]{1,5}", alias):
+                self.choices[f"做 {alias}"] = Action("做", alias)
+                self.labels.append(f"{alias} 是{label}")
+
     def issue(self, messages: Sequence[ChatMessageIn]) -> str:
         entries = list(self.choices)
         if self.group:
@@ -194,6 +207,8 @@ class ActionMenu:
             entries.append(f"延后 90（1 到 {MAX_DELAY_SECONDS} 整秒）")
         if self.revisit:
             entries.append("再提 分钟数 话题")
+        if self.call:
+            entries.insert(0, "语气 说话方式")
         if not entries or not self.code:
             self.prompt = ""
             return ""
@@ -219,6 +234,12 @@ class ActionMenu:
         needs_text = "、".join(kind for kind in ("引用", "提及") if kind in verbs)
         if needs_text:
             rules.append(needs_text + "需要正文。")
+        if self.call:
+            rules.append(
+                "语气后用自己的话简述怎么说，只给声音方向，不含台词、人名或背景。"
+                "轻笑和叹气最多选一个。用「 | 」组合语气、气声和一个可用动作。"
+                "语气和气声须有台词，做动作可以不说话。未选时直接说话即可。"
+            )
         if "语音" in verbs:
             rules.append("语音单独使用，下一行写朗读正文。")
         standalone = ("延后", "沉默", "看视频", "续接事项")
@@ -310,6 +331,19 @@ class ActionMenu:
             counts[verb] = counts.get(verb, 0) + 1
             if counts[verb] > (MAX_TARGETS if verb == "提及" else 1):
                 return reject
+            if self.call:
+                if verb in ("轻笑", "叹气", "语气") and not body.strip():
+                    return reject
+                if verb in ("轻笑", "叹气") and any(a.kind == "气声" for a in controls):
+                    return reject
+                if verb == "语气":
+                    tone = item.removeprefix("语气 ").strip()
+                    if not item.startswith("语气 ") or not re.fullmatch(
+                        r"[^\x00-\x1f\x7f<>\[\]{}|]{1,60}", tone
+                    ):
+                        return reject
+                    controls.append(Action("语气", tone))
+                    continue
             if verb in ("引用", "提及", "语音") and not body.strip():
                 return reject
             if verb in ("看视频", "延后", "沉默", "旁听", "等待", "离开", "续接事项") and (

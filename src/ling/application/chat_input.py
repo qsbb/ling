@@ -24,6 +24,7 @@ from ling.infra.asr_jobs import AsrJob
 from ling.infra.group_limits import GroupLimit, period
 from ling.infra.models import ActorEvent, Message, Turn, User, Window
 from ling.kernel.autonomy import ModelStatus, TurnChoice
+from ling.kernel.call_delivery import LiveReply
 from ling.kernel.decision import GroupBudgetRegistry, TurnDecision
 from ling.kernel.forget_source import forget_from_conversation
 from ling.kernel.turn import ActorSequencer, TurnCoordinator, TurnStreamEvent
@@ -59,6 +60,7 @@ class WebInput:
     attachment_evidence_ids: tuple[str, ...] = ()
     sticker_id: str | None = None
     verify_device: Callable[[AsyncSession], Awaitable[None]] | None = None
+    live_reply: LiveReply | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -398,12 +400,20 @@ async def receive_input(
     if window.channel != "web":
         raise LingError(ErrorCode.conflict, "平台会话使用渠道发送，不能启动网页对话轮次", status_code=409)
 
+    if body.live_reply is not None:
+        if not body.voice_call or not body.verify_device or not body.client_turn_id.startswith("call:"):
+            raise LingError(ErrorCode.invalid_request, "通话输入需要绑定有效连接", status_code=422)
+        await body.verify_device(conversation.session)
+    elif body.client_turn_id.startswith("call:"):
+        raise LingError(ErrorCode.invalid_request, "通话请求只能由原接听端提交", status_code=422)
     if not body.verify_device and body.client_turn_id.startswith("device:"):
         raise LingError(ErrorCode.invalid_request, "设备请求需要独立的输入许可", status_code=422)
     if not voice and body.client_turn_id.startswith("asr:"):
         raise LingError(ErrorCode.conflict, "语音任务标识不能用于网页发送", status_code=409)
 
     async def replay_existing(existing: Turn) -> AcceptedTurn:
+        if body.live_reply is not None:
+            return AcceptedTurn(existing.id, int(existing.attempt), ())
         if voice:
             source_row = await conversation.session.get(Message, voice.message_id, populate_existing=True)
             if source_row is None or source_row.turn_id != existing.id:
@@ -645,6 +655,8 @@ async def receive_input(
             conversation.session, voice, actor_id=settings.actor_id, window_id=window.id,
         )
     turn.speech_endpoint = effective.speech_endpoint
+    if body.live_reply is not None:
+        await body.live_reply.attach(conversation.session, turn.id, int(turn.attempt))
     if forget is None:
         await calls.save(turn.id, attempt=turn.attempt)
     user_msg = await conversation.adopt_input(
@@ -718,7 +730,7 @@ async def receive_input(
             "turn_id": turn.id,
             "window_id": window.id,
             "is_group": getattr(window, "visibility", "") == "group_scope",
-            "source": "universal" if body.verify_device else "web",
+            "source": "voice_call" if body.live_reply else "universal" if body.verify_device else "web",
             "config_revision": effective.revision,
         },
     )
@@ -855,6 +867,7 @@ async def receive_input(
         reply_reference=reply_reference,
         direct_inbound_debug=effective.dialogue.direct_inbound_debug,
         choose_in_reply=decision.choose_in_reply,
+        live_reply=body.live_reply,
     )
     started = TurnStreamEvent(
         "turn.started",

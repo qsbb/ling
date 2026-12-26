@@ -21,6 +21,7 @@ from ling.domains.proactive.unsent_drafts import DraftSelection
 from ling.infra import db
 from ling.infra.models import ActorEvent, Message, Subject, Turn, Window, utcnow
 from ling.infra.security import new_id
+from ling.kernel.call_delivery import LiveReply
 
 logger = logging.getLogger(__name__)
 
@@ -184,6 +185,7 @@ class TurnSettlement:
     result: TurnStreamEvent | None = None
     deferred: TurnStreamEvent | None = None
     event_id: str | None = None
+    live_reply: LiveReply | None = field(default=None, init=False, repr=False)
     device_options: tuple = field(default=(), init=False, repr=False)
     source_ids: tuple[str, ...] = field(default=(), init=False, repr=False)
     draft: DraftSelection | None = field(default=None, init=False, repr=False)
@@ -267,6 +269,8 @@ class TurnSettlement:
 
     async def recover(self, *, stopped: bool, text: str = "", changed: bool = False) -> None:
         """Recheck on another connection *after* the failed transaction has closed."""
+        if self.live_reply is not None:
+            text = ""
         try:
             async with asyncio.timeout(5), db.independent_session_scope() as session:
                 result = await self._resolve(session, stopped=stopped, text=text, changed=changed)
