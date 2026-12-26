@@ -13,6 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from ling.contracts.v1 import Origin
 from ling.domains.awareness.service import IsolationMode, PolicyView
+from ling.domains.persona.current import dialogue_persona
 from ling.domains.relationship.concepts import REFLECTION_FORMAT
 from ling.domains.relationship.concepts import Revision as Revision
 from ling.domains.relationship.concepts import parse_reflection as parse_reflection
@@ -476,16 +477,8 @@ async def choice_sources_current(
         setting = await background(db, actor_id=actor_id, window_id=window_id, subject_id=subject_id, group=False)
         if not setting or settings != {setting.source}:
             return False
-    from ling.config import get_settings
-    from ling.infra.security import SecretBox
-    from ling.settings.service import ConfigService
-    from ling.settings.window_policy import locked_window_policy
-
     # A valid session override may differ from the persona saved at window creation.
-    env = get_settings()
-    cfg = ConfigService(db, SecretBox(env), persona_id=env.persona_id, test_mode_default=env.test_mode)
-    snapshot = await locked_window_policy(db, cfg, window.id)
-    persona = snapshot.resolved.persona_id.value or ""
+    persona, policy = await dialogue_persona(db, window.id)
     roles = {ref for ref in sources if ref.startswith("persona:")}
     if roles and roles != {choice_persona(persona)}:
         return False
@@ -497,7 +490,6 @@ async def choice_sources_current(
     if not access:
         return False
     scope = (f"audience:{window.visibility}", f"persona:{persona}", f"revision:{access[0]}")
-    policy = snapshot.config.memory
     event = RelationshipEvent
     query = select(event).where(
         event.id.in_([ref.partition(":")[0] for ref in notes]), event.actor_id == actor_id,
