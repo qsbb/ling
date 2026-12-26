@@ -1,4 +1,4 @@
-"""A private bookmark follows an invitation, without reporting reading to the author."""
+"""Reading, bookmarking and actually responding to a private invitation."""
 
 import asyncio
 from datetime import timedelta
@@ -6,12 +6,17 @@ from datetime import timedelta
 import pytest
 
 from ling import worker
+from ling.contracts.v1 import Origin
+from ling.domains.conversation.service import ConversationService
 from ling.infra.db import session_scope
-from ling.infra.models import Message
+from ling.infra.models import Message, ProactiveDraftBinding
+from ling.kernel.autonomy import CHOICE_PROMPT
 from tests.integration.test_life_creation import _one_work
-from tests.integration.test_scheduled_contact import _sent
+from tests.integration.test_scheduled_contact import _rows, _sent
 from tests.integration.test_work import get
 from tests.integration.test_work_invitation import (
+    EXCERPT,
+    INVITE,
     LAST,
     Choices,
     _revoke,
@@ -24,6 +29,7 @@ from tests.integration.test_work_invitation import motive_gap as motive_gap
 from tests.integration.test_work_invitation import private_days as private_days
 from tests.integration.test_work_invitation import route as route
 from tests.integration.test_work_invitation import yesterday as yesterday
+from tests.integration.test_work_invitation_feedback import _web
 
 pytestmark = pytest.mark.w0_web
 
@@ -38,6 +44,63 @@ async def mark(env, url, position, previous=None, status=200):
     if status == 200:
         assert result.json() == {"bookmark": position}
         assert "no-store" in result.headers["cache-control"]
+
+
+async def test_a_short_reply_to_an_invitation_has_context_before_deciding_to_speak(
+    logged_in, edition, route, monkeypatch,
+):
+    approval = await allow(logged_in, edition)
+    monkeypatch.setattr(worker, "_MEMORY_ROUTER", Choices("draft"))
+    await worker.handle_scheduled_contact({})
+    [item] = await listings(logged_in)
+    [sent] = await _rows()
+    invitation = item["message_id"]
+    async with session_scope() as db:
+        copy = await ConversationService(db, actor_id=logged_in.settings.actor_id).add_message(
+            "here", role="actor", origin=Origin.simulated, text=INVITE,
+        )
+        (await db.get_one(Message, copy.message_id)).delivery_confirmed_at = route.now
+
+    prompts = []
+    router = logged_in.app.state.router
+    original = router.stream
+
+    async def capture(config, *, profile, messages, **kwargs):
+        if profile == "life.action" and CHOICE_PROMPT in messages[0].content:
+            prompts.append(messages[-1].content)
+        async for part in original(config, profile=profile, messages=messages, **kwargs):
+            yield part
+
+    monkeypatch.setattr(router, "stream", capture)
+
+    async def respond(key, quote, *, known):
+        prompts.clear()
+        await _web(logged_in, route, "好呀，谢谢。", key=key, quote=quote)
+        [question] = prompts
+        assert "好呀，谢谢。" in question
+        assert ("作品邀请" in question) is known
+        assert all(secret not in question for secret in (INVITE, LAST, EXCERPT, invitation, edition[0]))
+
+    await respond("same-words", copy.message_id, known=False)
+    await respond("unrelated", None, known=False)
+    await respond("direct-quote", invitation, known=True)
+    assert (await _revoke(logged_in, edition, approval)).status_code == 200
+    # Closing the manuscript does not retract the already delivered invitation.
+    await respond("history", invitation, known=True)
+    assert not await listings(logged_in)
+    async with session_scope() as db:
+        binding = await db.get_one(ProactiveDraftBinding, sent.id)
+        snapshot = dict(binding.snapshot)
+        binding.snapshot = {**snapshot, "persona_id": "another"}
+    await respond("other-author", invitation, known=False)
+    async with session_scope() as db:
+        (await db.get_one(ProactiveDraftBinding, sent.id)).snapshot = snapshot
+        (await db.get_one(Message, invitation)).delivery_confirmed_at = None
+    await respond("unconfirmed", invitation, known=False)
+    async with session_scope() as db:
+        msg = await db.get_one(Message, invitation)
+        msg.delivery_confirmed_at = msg.memory_hidden_at = route.now
+    await respond("hidden", invitation, known=False)
 
 
 async def test_bookmark_does_not_change_the_work_conversation_or_next_invitation(logged_in, edition, monkeypatch):

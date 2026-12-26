@@ -252,6 +252,7 @@ async def evaluate_turn_decision(
     persona_id: str | None = None,
     direct_inbound_debug: bool = False,
     combine_private: bool = False,
+    quotes_work_invitation: bool = False,
 ) -> TurnChoice:
     """计算本轮接话决策。
 
@@ -278,6 +279,7 @@ async def evaluate_turn_decision(
         recent_actor_turns=recent,
         has_meaningful_text=DecisionEngine.has_meaningful_text(text),
         group_turn_budget=limit,
+        quotes_work_invitation=quotes_work_invitation,
     )
     # 与 QQ 路径共用同一个选择器（kernel/autonomy.py）。
     return await _choose_by_autonomy(
@@ -605,6 +607,15 @@ async def receive_input(
     if forget is None:
         from ling.kernel.private_interaction import can_share_dialogue
 
+        # The chooser may run on a separate profile. Give it the fact of
+        # the reply, never the old message, excerpt or any reading data.
+        quotes_work_invitation = False
+        if reply_reference:
+            from ling.kernel.work.invitation import quoted_invitation
+
+            quotes_work_invitation = await quoted_invitation(
+                conversation.session, window, subject_id, persona_id, reply_reference.message,
+            )
         with collect_calls("decision", effective.speech_endpoint) as calls:
             decide = evaluate or evaluate_turn_decision
             decision = await decide(
@@ -617,6 +628,7 @@ async def receive_input(
                 actor_id=settings.actor_id,
                 persona_id=persona_id,
                 direct_inbound_debug=effective.dialogue.direct_inbound_debug,
+                quotes_work_invitation=quotes_work_invitation,
                 combine_private=(
                     window.channel == "web" and window.visibility in {"subject_private", "window_private"}
                     and not attachments_json and reply_reference is None and can_share_dialogue(snapshot, text, effective)

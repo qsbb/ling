@@ -78,6 +78,8 @@ class DecisionContext:
     # Already bounded and serialized as a complete, locally numbered group page.
     group_page: str = ""
     group_speaker: int | None = None
+    # A verified private reply target, independent of what the reader thinks.
+    quotes_work_invitation: bool = False
 
 
 # 「为什么没回」的**受控枚举**。

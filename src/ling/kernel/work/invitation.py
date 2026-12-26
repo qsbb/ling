@@ -270,6 +270,33 @@ async def receipt(db, row):
     ).execution_options(populate_existing=True))
 
 
+async def quoted_invitation(db, window, subject_id, persona_id, quoted) -> bool:
+    """Identify a sent invitation in this chat without reopening the manuscript.
+
+    Closing a grant ends access to the work. The message itself can still
+    be quoted until it is removed, just like other delivered messages.
+    """
+    if (
+        not quoted or quoted.role != "actor" or quoted.origin != "simulated" or not quoted.turn_id
+        or not persona_id or window.channel != "web" or window.visibility != "subject_private"
+        or window.subject_id != subject_id or window.recovery_owner_subject_id
+    ):
+        return False
+    meta = ProactiveDraftBinding.snapshot
+    row = await db.scalar(select(ProactiveOpportunity).join(
+        ProactiveDraftBinding, ProactiveDraftBinding.opportunity_id == ProactiveOpportunity.id,
+    ).where(
+        ProactiveOpportunity.actor_id == window.actor_id, ProactiveOpportunity.subject_id == subject_id,
+        ProactiveOpportunity.target_window_id == window.id, ProactiveOpportunity.state == "sent",
+        meta["persona_id"].as_string() == persona_id, meta["message_id"].as_string() == quoted.message_id,
+    ))
+    if not row or not invitation_need(opportunity_source(row)):
+        return False
+    original = await receipt(db, row)
+    return bool(original and original.id == quoted.message_id and original.turn_id == quoted.turn_id
+                and original.attempt == quoted.attempt and original.text == quoted.text)
+
+
 async def options(db, settings, work, user, now):
     """Do not disclose the name of a window controlled by a different account."""
     item = work.source.get("invitation")

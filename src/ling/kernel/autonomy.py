@@ -589,6 +589,8 @@ def _describe(
     if social_note:
         # 同样只陈述事实：要不要再说一句，由人设决定。
         parts.append(f"对话走向：{social_note}")
+    if not ctx.is_group and ctx.quotes_work_invitation:
+        parts.append("对方在本私聊引用了你发出的作品邀请。")
     parts.append(f"消息内容：{ctx.group_page or text[:DECISION_TEXT_LIMIT]}")
     return "\n".join(parts)
 
