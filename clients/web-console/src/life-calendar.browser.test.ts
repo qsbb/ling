@@ -201,6 +201,23 @@ for (const width of [375, 1440]) {
   }, TIMEOUT);
 }
 
+it('手机上世界的分区名称各自保持一行，保留完整触控区域', async () => {
+  await open(375, true);
+  const tabs = page.getByRole('tablist', {name:'世界分区'}).getByRole('tab');
+  for (const width of [375, 320, 414]) {
+    await page.setViewportSize({width, height:920});
+    const labels = await tabs.evaluateAll(items => items.map(el => {
+      const range = document.createRange();
+      range.selectNodeContents(el);
+      const rect = el.getBoundingClientRect();
+      return {lines:range.getClientRects().length, top:rect.top, height:rect.height, width:rect.width};
+    }));
+    expect(labels.map(r => r.lines)).toEqual([1, 1, 1, 1]);
+    expect(new Set(labels.map(r => r.top)).size).toBe(1);
+    expect(labels.every(r => r.height >= 44 && r.width >= 44)).toBe(true);
+  }
+}, TIMEOUT);
+
 it('普通成员不请求月历或私人日程管理、不展示私密数量或依据', async () => {
   const {reads} = await open(375, true);
   await page.getByText('看看完整安排').click();

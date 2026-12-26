@@ -163,6 +163,7 @@
   .life-later__items { grid-template-columns: 1fr; gap: 19px; }
 }
 @media (max-width: 460px) {
+  .life-page > .domain-tabs .domain-tab { flex-basis: auto; padding-inline: 3px; }
   .life-hero { display: block; padding: 27px 24px 18px; }
   .life-hero__copy { max-width: 100%; }
   .life-hero h1,
