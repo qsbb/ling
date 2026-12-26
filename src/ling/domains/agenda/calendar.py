@@ -2,32 +2,24 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+import json
 from datetime import UTC, date, datetime, timedelta
+from hashlib import sha256
 from zoneinfo import ZoneInfo
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from ling.infra.models import ScheduleRecurrenceExceptionRow, ScheduleRecurrenceRuleRow
+from ling.domains.agenda.calendar_book import CalendarBook, load_book
+from ling.domains.agenda.calendar_rules import Occurrence as Occurrence
+from ling.infra.models import (
+    AgendaPlanRow,
+    ScheduleRecurrenceExceptionRow,
+    ScheduleRecurrenceRuleRow,
+)
 
 CALENDAR_SOURCE = "life_calendar"
 PRIVATE_APPOINTMENT = "私人安排"
-
-
-@dataclass(frozen=True)
-class Occurrence:
-    rule_id: str
-    occurrence_day: date
-    title: str
-    start_at: datetime
-    end_at: datetime
-    overridden: bool
-    revision: int
-
-    @property
-    def source_id(self) -> str:
-        return f"recurrence:{self.rule_id}:{self.occurrence_day.isoformat()}"
 
 
 def expand_occurrences(
@@ -57,13 +49,13 @@ def expand_occurrences(
             if start < end and start < window_end and end > window_start:
                 results.append(Occurrence(
                     rule.id, current, rule.title, start, end,
-                    exception is not None, rule.revision,
+                    exception is not None, rule.revision, timezone=rule.timezone,
                 ))
         current += timedelta(days=7)
     return results
 
 
-async def load_occurrences(
+async def _legacy_occurrences(
     session: AsyncSession, *, actor_id: str, window_start: datetime, window_end: datetime,
 ) -> list[Occurrence]:
     # All supported IANA offsets are within one UTC day. Windows are small and bounded
@@ -90,6 +82,87 @@ async def load_occurrences(
         )),
         key=lambda item: (item.start_at, item.end_at, item.source_id),
     )
+
+
+async def load_occurrences(
+    session: AsyncSession, *, actor_id: str, window_start: datetime, window_end: datetime,
+    book: CalendarBook | None = None,
+) -> list[Occurrence]:
+    """A single, full-duration source for the monthly, daily and action views."""
+    if book is None:
+        book = await load_book(session, actor_id)
+    items = await _legacy_occurrences(
+        session, actor_id=actor_id, window_start=window_start, window_end=window_end,
+    )
+    items.extend(book.expand(window_start, window_end))
+    return sorted(items, key=lambda item: (item.start_at, item.end_at, item.source_id))
+
+
+async def load_occurrence(
+    session: AsyncSession, *, actor_id: str, source_id: str,
+    window_start: datetime, window_end: datetime,
+) -> Occurrence | None:
+    """Revalidate the source rather than interpreting a stale day-plan segment."""
+    if not source_id.startswith("recurrence:") or window_start >= window_end:
+        return None
+    items = await load_occurrences(
+        session, actor_id=actor_id, window_start=window_start, window_end=window_end,
+    )
+    matches = [item for item in items if item.source_id == source_id]
+    return matches[0] if len(matches) == 1 else None
+
+
+async def calendar_context(
+    session: AsyncSession, *, actor_id: str, window_start: datetime, window_end: datetime,
+    timezone: str = "UTC",
+) -> dict[str, object]:
+    """Private first-person planning context. No proof of attendance, location or activity."""
+    book = await load_book(session, actor_id)
+    items = await load_occurrences(
+        session, actor_id=actor_id, window_start=window_start, window_end=window_end, book=book,
+    )
+    notes = [
+        {"day": note.day.isoformat(), "category": note.category, "explanation": note.explanation}
+        for note in book.notes(window_start, window_end, timezone)
+    ]
+    if not items and not notes:
+        return {}
+    appointments = list((await session.execute(select(
+        AgendaPlanRow.start_at, AgendaPlanRow.end_at,
+    ).where(
+        AgendaPlanRow.actor_id == actor_id, AgendaPlanRow.commitment_level == "confirmed",
+        AgendaPlanRow.state.in_(("planned", "active")),
+        AgendaPlanRow.start_at < window_end, AgendaPlanRow.end_at > window_start,
+    ))).all())
+    events = []
+    for item in items:
+        zone = strict_zone(item.timezone)
+        payload: dict[str, object] = {
+            "source_id": item.source_id,
+            "category": item.category,
+            "title": item.title,
+            "start_at": item.start_at.astimezone(zone).isoformat(),
+            "end_at": item.end_at.astimezone(zone).isoformat(),
+        }
+        if item.location:
+            payload["location"] = item.location
+        if item.prepare_at:
+            payload["prepare_at"] = item.prepare_at.astimezone(zone).isoformat()
+        if item.teaching_week:
+            payload["teaching_week"] = item.teaching_week
+        if item.origin_day and item.origin_day != item.occurrence_day:
+            payload["origin_day"] = item.origin_day.isoformat()
+        if item.explanation:
+            payload["explanation"] = item.explanation
+        if any(
+            item is not other and item.start_at < other.end_at and item.end_at > other.start_at
+            for other in items
+        ) or any(left < item.end_at and right > item.start_at for left, right in appointments):
+            payload["conflict"] = True
+        events.append(payload)
+    view: dict[str, object] = {"events": events, "notes": notes}
+    view["snapshot"] = sha256(json.dumps(view, sort_keys=True).encode()).hexdigest()
+    return view
 
 
 def strict_zone(name: str) -> ZoneInfo:
