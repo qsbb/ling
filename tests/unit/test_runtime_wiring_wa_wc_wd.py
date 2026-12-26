@@ -74,15 +74,20 @@ async def test_self_canon_is_written_and_compiled_without_ungranted_agenda(input
 
     async def compile_for(subject_id, *, is_group):
         visibility = "group_scope" if is_group else "subject_private"
-        monkeypatch.setattr(
-            ConversationService, "get_window_for_turn",
-            AsyncMock(return_value=SimpleNamespace(id=WINDOW, visibility=visibility, channel="qqbot")),
+        window = Window(
+            id=WINDOW, visibility=visibility, channel="qqbot", actor_id=ACTOR, subject_id=subject_id,
+            archived=False, origin_status="known", origin_scope="qqbot", origin_instance_id="default",
+            platform_account_ref="test-app",
         )
+        monkeypatch.setattr(ConversationService, "get_window_for_turn", AsyncMock(return_value=window))
         snapshot = AudienceSnapshot(
             subject_id, WINDOW, visibility, IsolationMode.per_window, 1, is_group, inputs.clock,
         )
         monkeypatch.setattr(AudienceSnapshot, "freeze", AsyncMock(return_value=snapshot))
-        inputs.session.get = AsyncMock(return_value=None)
+        # Dialogue policy and conversation history must see the same audience.
+        inputs.session.get = AsyncMock(
+            side_effect=lambda model, key, **_: window if model is Window and key == WINDOW else None,
+        )
         return _prompt(await ContextCompiler(inputs.session, data_dir=inputs.data_dir).compile(
             subject_id=subject_id, window_id=WINDOW, user_text="今天有什么新鲜事？", is_group=is_group,
             user_sender_name="测试发言人",
@@ -274,7 +279,9 @@ async def test_turn_records_recall_for_the_next_reaction(inputs, post_turn, monk
 
     # Finalization records the event. The living-effects consumer handles the
     # original input and the confirmed reply after commit, in separate steps.
-    monkeypatch.setattr(await inputs.session.get(Window, WINDOW), "channel", "web")
+    window = await inputs.session.get(Window, WINDOW)
+    window.channel, window.origin_status = "web", "not_applicable"
+    window.origin_scope = window.origin_instance_id = window.platform_account_ref = None
     first = await inputs.compile()
     assert first.memory_ids == ["memory-test"]
     assert "上周参观了航海展" in _prompt(first)
