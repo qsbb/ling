@@ -303,7 +303,7 @@ PREPARATION_MIN_GAP_MINUTES = 30
 # 优先，超预算时先删可选场景与口癖细节。这些条数是**工程初值**，不是研究结论。
 PERSONA_TOKEN_LIMIT = 400
 PERSONA_MAX_ITEMS = 4  # 每类先限条数，再按优先级压 token
-PERSONA_MAX_ITEM_CHARS = 60  # 超长设定整条略过，不能只保留主句
+PERSONA_MAX_ITEM_CHARS = 60  # 旧人设零散字段和正文摘录的单条长度
 # 缺字段的占位。**不能**从空白处编人格。
 PERSONA_UNKNOWN = "未知"
 # token 估算口径：复用项目里预算裁剪那把"尺子"，并**如实**说明它只是粗略估算。
@@ -2049,9 +2049,16 @@ async def build_persona_projection(
     truncated = False
     omitted = "另有设定未展开"
 
-    def include(key: str, text: str) -> None:
+    def include(key: str, text: str, *, authored: bool = False) -> None:
         nonlocal truncated
-        if not text or len(text) > PERSONA_MAX_ITEM_CHARS or len(sections[key]) >= PERSONA_MAX_ITEMS:
+        too_long = len(text) > PERSONA_MAX_ITEM_CHARS
+        if too_long and authored:
+            # 作者写明了用途与例外。用完整条目试装，单独就放不下的不可挤掉后续短条目。
+            minimal = {part: [text if part == key else PERSONA_UNKNOWN] for part in sections}
+            too_long = _estimate_projection_tokens(
+                {"name": name, "identity": identity, **minimal}
+            ) > PERSONA_TOKEN_LIMIT
+        if not text or too_long or len(sections[key]) >= PERSONA_MAX_ITEMS:
             truncated = True
             if not sections[key] and key in {"values", "habits", "boundaries"}:
                 sections[key].append(omitted)
@@ -2073,7 +2080,7 @@ async def build_persona_projection(
             bucket = {
                 "values": "values", "interests": "interests", "relationships": "relationships", "action": "habits",
             }.get(entry.section or "", "personality")
-            include(bucket, render_entries((entry,), limit=PERSONA_MAX_ITEM_CHARS))
+            include(bucket, render_entries((entry,)), authored=True)
 
         narrative = legacy_narrative(persona.system_prompt or "", entries)
         for motive in motivation_excerpts(narrative):

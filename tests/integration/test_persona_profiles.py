@@ -328,9 +328,32 @@ async def test_agenda_keeps_unreplaced_motives_and_only_background_material(logg
         projection = await build_persona_projection(session, publication["persona_id"])
     lines = "".join(projection.personality)
     assert "晨练" in lines and "守约" in lines
-    assert all(word not in lines for word in ("熬夜", "陶艺", "日出", "笑话", "游泳", "拟声词", "总会赴约"))
-    assert all(projection.personality) and projection.truncated
+    assert all(word not in lines for word in ("熬夜", "陶艺", "日出", "笑话", "游泳", "拟声词"))
+    assert any("总会赴约" * 16 in line and "除非生病" in line for line in projection.personality)
+    assert all(projection.personality) and not projection.truncated
     assert any("周末跟朋友散步" in item and "有空时" in item for item in projection.relationships)
+
+
+async def test_agenda_keeps_complete_conditions_that_fit_the_persona_budget(logged_in):
+    from ling.domains.agenda.timeline import PERSONA_TOKEN_LIMIT, build_persona_projection
+    from ling.infra.db import session_scope
+
+    path, draft = await _draft(logged_in.client, display_name="雨禾")
+    study = "上学前会在桌旁整理实验本，一般要二十分钟。先从抽屉里翻出昨天记录的数据，再按课上用到的顺序理一遍。"
+    exception = "第二天确有课，且实验本尚未收好时"
+    draft = await _save(logged_in.client, path, draft, [
+        {"id": "oversize", "text": "先去河边" * 110, "section": "action", "purposes": ["agenda"]},
+        {"id": "prepare", "text": study, "section": "action", "condition": exception, "purposes": ["agenda"]},
+        {"id": "after", "text": "收拾好就去看书。", "section": "action", "purposes": ["agenda"]},
+        {"id": "private", "text": "悄悄约好的人", "audience": "private", "purposes": ["agenda"]},
+    ])
+    publication = await _publish(logged_in.client, path, draft)
+    async with session_scope() as db:
+        profile = await build_persona_projection(db, publication["persona_id"])
+    assert any(study in line and exception in line for line in profile.habits)
+    assert "收拾好就去看书" in "".join(profile.habits)
+    assert "先去河边" not in str(profile.as_dict()) and "悄悄约好的人" not in str(profile.as_dict())
+    assert profile.truncated and profile.token_estimate <= PERSONA_TOKEN_LIMIT
 
 
 async def test_video_choice_and_content_receipt_use_the_same_id(logged_in, monkeypatch):
