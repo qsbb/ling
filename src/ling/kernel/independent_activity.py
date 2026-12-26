@@ -403,7 +403,8 @@ async def consider(
         focus = await boundaries.attention(session, settings.actor_id, now)
         if not focus:
             return
-        clues = await own_clues(session, settings.actor_id)
+        ongoing = await own_clues(session, settings.actor_id)
+        clues: dict = {}
         work_revision, work_policy = await work.policy(session, settings.actor_id)
         enabled = work_policy.enabled
         policy = await published_life_policy(session)
@@ -453,7 +454,7 @@ async def consider(
             creative_options = life_creation.options(settings, association, motives, menu, can_start=context is not None)
         if enabled:
             initiatives = await own_work(session)
-            clues.update(initiatives)
+            ongoing.update(initiatives)
             linked = any("当时选用的灵感" in item for item in initiatives["自己在做或做过的事"])
         can_read = (router is not None and reflection_generation == menu.generation
                     and await solitude.may_offer(session, cfg, activity.id)
@@ -496,7 +497,7 @@ async def consider(
         motive += '想亲自试一次已有模拟动作，可用 {"action":"body","kind":"drink|eat|rest|sleep"}，休息可填 minutes。'
     checks: _StreamChecks = {"recheck_authorization": recheck} if autonomous else {}
     choice = await _decision(
-        settings, router, motive, {"刚开始的时段": title, **clues},
+        settings, router, motive, {"刚开始的时段": title, **ongoing, **clues},
         profile="life.action", timeout=MOTIVE_TIMEOUT_SECONDS, reflection_menu=menu,
         **checks,
     )
