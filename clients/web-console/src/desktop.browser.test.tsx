@@ -434,6 +434,69 @@ describe('电脑操作与配对页', () => {
   }, TIMEOUT);
 
   for (const width of [1440, 390]) {
+    it('追问只提交回答，更正先暂停并保留旧操作，宽度 ' + width, async ctx => {
+      if (skip(ctx)) return;
+      const scope = { scope_ref: 'draft', kind: 'field', label: '绘图备注',
+        actions: ['set_value'], pixels: false, verify_copy: false };
+      const grant = { id: 'g', revision: 3, scope, purposes: ['manual'], mode: 'field',
+        pixels: false, confirm_input: true, expires_at: null, available: true, reason: '' };
+      let run: Record<string, unknown> = {
+        id: 'a', goal: '标记东岸', goal_rev: 1, grant_id: grant.id, revision: 5, seq: 1,
+        state: 'waiting', source: 'manual', scope: scope.label, check: 'value',
+        reason: 'question', outcome: '', summary: '需要补充信息', created_at: NOW, updated_at: NOW,
+        decision: { kind: 'question', id: 'ask', detail: '保留原桥名吗？', target: scope.label, action: '' },
+      };
+      const calls: [string, Record<string, unknown>][] = [];
+      let available = true;
+      const { page } = await openDesktop({ width, height: 900 }, {
+        path: '/desktop?tab=computer',
+        status: { device: { name: '演练电脑', state: 'ready', last_seen_at: NOW, notepad_ready: false } },
+        computer: req => {
+          if (req.method() === 'GET') return json({ connected: true, ready: true, taken: false, paused: false, scope,
+            action_model: { key: 'a', label: '动作' }, vision_model: null, grants: [{...grant, available}], runs: [run] });
+          const data = req.postDataJSON();
+          const path = req.url().split('/').pop()!;
+          calls.push([path, data]);
+          if (req.method() === 'DELETE') { available = false; return {status:204}; }
+          if (path === 'revisions' && calls.length === 3) return json({},503);
+          run = { ...run, revision: data.expected_revision + 1, decision: null,
+            state: data.kind === 'pause' || path === 'revisions' ? 'paused' : 'running' };
+          if (path === 'revisions') run = { ...run, goal: data.goal, goal_rev: 2, previous_action:
+            { seq: 1, goal_rev: 1, action: 'set_value', pending: true, dispatch: 'unknown', effect: 'unknown' } };
+          return json(run);
+        },
+      });
+      const area = page.getByTestId('computer-use');
+      const button = (name: string) => area.getByRole('button', { name, exact: true });
+      await area.getByText('保留原桥名吗？').waitFor();
+      expect(await button('允许这一步').count() + await button('我已验收').count()).toBe(0);
+      await area.getByLabel('补充回答').fill('保留');
+      await button('回答并继续').click();
+      await area.getByText('进行中', {exact:true}).waitFor();
+      await button('更正目标').click();
+      await area.getByLabel('新目标').fill('标记西岸');
+      await area.getByLabel('更换稿件', {exact:false}).fill('西岸新渡口');
+      expect(await button('继续任务').count()).toBe(0);
+      expect((await overflowOf(page)).doc).toBeLessThanOrEqual(1);
+      await button('保存更正').click();
+      await area.getByRole('alert').waitFor();
+      await button('保存更正').click();
+      await area.getByText(/尚在查证/).waitFor();
+      await button('继续任务').waitFor();
+      expect(calls.map(([path]) => path)).toEqual(['answers','commands','revisions','revisions']);
+      expect(calls[0]![1]).toMatchObject({decision_id:'ask', answer:'保留', expected_revision:5, expected_goal_rev:1});
+      expect(calls[1]![1]).toMatchObject({kind:'pause', expected_revision:6});
+      expect(calls[2]![1]).toMatchObject({goal:'标记西岸', value:'西岸新渡口', expected_revision:7, expected_goal_rev:1});
+      expect(calls[2]![1].command_id).toMatch(UUID4);
+      expect(calls[3]).toEqual(calls[2]);
+      await button('更正目标').click();
+      await area.getByLabel('新目标').fill('待撤回的修改');
+      await button('收回授权').click();
+      await area.getByLabel('新目标').waitFor({state:'detached'});
+      expect(await button('更正目标').count()).toBe(0);
+      expect((await overflowOf(page)).doc).toBeLessThanOrEqual(1);
+    }, TIMEOUT);
+
     it('逐步授权、断网重试、暂停与查证，宽度 ' + width, async ctx => {
       if (skip(ctx)) return;
       const scope = { scope_ref: 'selected', kind: 'field', label: '示例编辑区',

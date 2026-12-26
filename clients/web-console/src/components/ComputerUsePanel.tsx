@@ -3,11 +3,12 @@ import { ApiError } from '../api';
 import {
   actionNames, checks, computer, computerError, grantName, modes, purposes,
   reasonFor, resultOf, scopeKinds,
-  type ComputerStatus, type PointerPreview, type SaveGrant, type StartRun, type UseCheck, type UseCommand,
+  type ChangeRun, type ComputerStatus, type PointerPreview, type SaveGrant, type StartRun, type UseCheck, type UseCommand,
   type UseGrant, type UseMode, type UsePurpose, type UseRun,
 } from '../computerUse';
 import { isoToLocalInput, localInputToIso, sinceText } from '../desktop';
 import { newRequestId } from '../desktop-polling';
+import { ComputerTaskChange, PreviousAction } from './ComputerTaskChange';
 import './computerUse.css';
 
 export function useComputerStatus(focus?: string) {
@@ -210,12 +211,13 @@ function WindowPosition({ preview }: { preview: PointerPreview }) {
   </figure>;
 }
 
-function RunCard({ run, selected, available, busy, onCommand }: {
+function RunCard({ run, selected, available, busy, onCommand, onChange }: {
   run: UseRun;
   selected: boolean;
   available: boolean;
   busy: boolean;
-  onCommand: (kind: UseCommand) => void;
+  onCommand: (kind: UseCommand) => Promise<boolean>;
+  onChange: (data: ChangeRun) => Promise<boolean>;
 }) {
   const card = useRef<HTMLElement>(null);
   useEffect(() => {
@@ -224,7 +226,17 @@ function RunCard({ run, selected, available, busy, onCommand }: {
       card.current?.scrollIntoView({ block: 'center' });
     }
   }, [selected, run.id]);
-  const waiting = run.decision;
+  const [editGoal, setEditGoal] = useState<number | null>(null);
+  const waiting = run.decision?.kind === 'question' ? null : run.decision;
+  const editable = run.source === 'manual' && !!run.goal_rev && available;
+  const changing = editable && editGoal === run.goal_rev && run.state === 'paused';
+  useEffect(() => {
+    if (!editable || run.state !== 'paused') setEditGoal(null);
+  }, [editable, run.state]);
+  const revise = async () => {
+    if (!run.goal_rev) return;
+    if (run.state === 'paused' || await onCommand('pause')) setEditGoal(run.goal_rev);
+  };
   const live = run.state !== 'ended' && run.state !== 'stopping';
   const decision = {
     input: ['请在本机核对目标后再允许操作。', '允许这一步'],
@@ -236,10 +248,15 @@ function RunCard({ run, selected, available, busy, onCommand }: {
     <div className="desktop-card__head">
       <strong>{run.goal}</strong><span className="cu-status" data-alert={!!waiting || run.outcome === 'unresolved'}>{resultOf(run)}</span>
     </div>
-    <span className="desktop-card__meta">{purposes[run.source]} · {run.scope} · {checks[run.check]} · {run.seq > 0 && waiting?.kind !== 'input' ? '第 ' + run.seq + ' 步 · ' : ''}{sinceText(run.updated_at)}</span>
+    <span className="desktop-card__meta">{purposes[run.source]} · {!!run.goal_rev && run.goal_rev > 1 && `目标第 ${run.goal_rev} 版 · `}{run.scope} · {checks[run.check]} · {run.seq > 0 && waiting?.kind !== 'input' ? '第 ' + run.seq + ' 步 · ' : ''}{sinceText(run.updated_at)}</span>
     <div>{run.summary}</div>
     {reasonFor(run.reason) && <div className="desktop-card__note">{reasonFor(run.reason)}</div>}
-    {waiting && <div className="cu-disclosure">
+    {run.previous_action && <PreviousAction previous={run.previous_action} />}
+    {live && changing && <ComputerTaskChange key={run.goal_rev} run={run} busy={busy}
+      dismiss={() => setEditGoal(null)} submit={onChange} />}
+    {editable && run.state === 'waiting' && run.decision?.kind === 'question' &&
+      <ComputerTaskChange key={run.decision.id} run={run} busy={busy} submit={onChange} />}
+    {waiting && waiting.kind !== 'question' && <div className="cu-disclosure">
       <strong>{waiting.kind === 'input'
         ? '第 ' + (run.seq + 1) + ' 步 · ' + (actionNames[waiting.action] || '操作电脑')
         : decision[waiting.kind][0]}</strong>
@@ -252,14 +269,16 @@ function RunCard({ run, selected, available, busy, onCommand }: {
         : waiting.kind === 'input' && <span className="desktop-card__note">{decision.input[0]}</span>}
     </div>}
     {live && <div className="desktop-form__actions">
-      {waiting && <>
+      {waiting && waiting.kind !== 'question' && <>
         <button type="button" className="button button--small button--primary" disabled={busy || !available}
           onClick={() => onCommand('approve')}>{decision[waiting.kind][1]}</button>
         <button type="button" className="ghost-button" disabled={busy} onClick={() => onCommand('reject')}>拒绝并结束</button>
       </>}
-      {run.state === 'paused'
+      {!changing && editable && <button type="button" className="ghost-button" disabled={busy}
+        onClick={() => void revise()}>更正目标</button>}
+      {!changing && (run.state === 'paused'
         ? <button type="button" className="button button--small" disabled={busy || !available} onClick={() => onCommand('resume')}>继续任务</button>
-        : <button type="button" className="ghost-button" disabled={busy} onClick={() => onCommand('pause')}>暂停任务</button>}
+        : <button type="button" className="ghost-button" disabled={busy} onClick={() => onCommand('pause')}>暂停任务</button>)}
       {!waiting && <button type="button" className="ghost-button cu-stop" disabled={busy} onClick={() => onCommand('stop')}>停止任务</button>}
     </div>}
   </article>;
@@ -308,7 +327,8 @@ export function ComputerUsePanel({ status, error, refresh, setup, devicePaused, 
     : devicePaused || status.paused ? '已暂停接收' : '已连接';
   const row = (run: UseRun) => <RunCard key={run.id} run={run} selected={focus === run.id}
     available={!devicePaused && grants.some(g => g.id === run.grant_id && g.available)}
-    busy={busy === run.id} onCommand={kind => void send(run.id, () => computer.command(run,kind))} />;
+    busy={busy === run.id} onCommand={kind => send(run.id, () => computer.command(run, kind))}
+    onChange={data => send(run.id, () => computer.change(run.id, data))} />;
   return <div className="cu-stack" data-testid="computer-use">
     {error && <div className="banner banner--error" role="alert">{error}</div>}
     {issue && <div className="banner banner--error" role="alert">{issue}</div>}

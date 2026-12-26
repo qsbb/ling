@@ -34,6 +34,15 @@ export interface UseRun {
   id: string;
   grant_id: string;
   revision: number;
+  goal_rev?: number;
+  previous_action?: {
+    goal_rev: number;
+    seq: number;
+    action: string;
+    dispatch: 'not_called' | 'returned' | 'partial' | 'unknown';
+    effect: string;
+    pending: boolean;
+  } | null;
   goal: string;
   summary: string;
   seq: number;
@@ -47,7 +56,7 @@ export interface UseRun {
   updated_at: string;
   decision: {
     id: string;
-    kind: 'input' | 'review' | 'uncertain';
+    kind: 'input' | 'review' | 'uncertain' | 'question';
     target: string;
     action: string;
     text: string | null;
@@ -85,6 +94,11 @@ export interface StartRun {
   goal: string;
   value: string | null;
 }
+export type ChangeRun = {
+  command_id: string;
+  expected_revision: number;
+  expected_goal_rev: number;
+} & ({ goal: string; value?: string } | { decision_id: string; answer: string });
 
 const root = '/v1/desktop/computer';
 function body(method: string, data: object) {
@@ -99,6 +113,9 @@ export const computer = {
   revoke: (id: string) =>
     request<void>(`${root}/grants/${encodeURIComponent(id)}`, { method: 'DELETE' }),
   start: (data: StartRun) => request<UseRun>(root + '/runs', body('POST', data)),
+  change: (id: string, data: ChangeRun) => request<UseRun>(
+    `${root}/runs/${encodeURIComponent(id)}/${'answer' in data ? 'answers' : 'revisions'}`,
+    body('POST', data)),
   command: (run: UseRun, kind: UseCommand) =>
     request<UseRun>(`${root}/runs/${encodeURIComponent(run.id)}/commands`, body('POST', {
       kind, command_id: newRequestId(), expected_revision: run.revision,
@@ -115,6 +132,7 @@ export const actionNames: Record<string, string> = {
   click: '点击', scroll: '滚动', drag: '拖动', switch: '切换窗口', launch: '打开应用',
 };
 const reasons: Record<string, string> = {
+  prior_effect: '已停止派发旧步骤，正在查证上一版要求的最后一次输入。',
   offline: '伴生端离线，请在电脑上重新连接。', paused: '设备已暂停接收。', owner_paused: '设备已暂停，恢复接收后可单独继续。',
   unavailable: '请解锁电脑并将共享窗口切到前台。', taken: '控制权已交给本机。按 F9 交还后可继续。',
   expired: '已过截止时间。', private: '检测到受保护内容，请在本机处理。', capture_failed: '未能取得有效的窗口图像。',
@@ -146,6 +164,8 @@ export function computerError(error: unknown) {
   return '未能读取最新结果，请刷新后核对。';
 }
 export function resultOf(run: UseRun): string {
+  if (run.state === 'waiting' && run.decision?.kind === 'question') return '等你回答';
+  if (run.state === 'waiting' && run.reason === 'prior_effect') return '正在查证旧操作';
   if (run.state === 'waiting' && run.decision) return run.decision.kind === 'input' ? '等你确认' : '等你核实';
   if (run.state !== 'ended') {
     return { queued: '待开始', running: '进行中', waiting: '等待中', paused: '已暂停', stopping: '停止中，正在查证' }[run.state];
