@@ -663,6 +663,7 @@ describe('电脑操作与配对页', () => {
       expect(await date.count()).toBe(0);
       await life.check();
       expect(await area.getByText(/带着这段内容续做时只看原范围的控件/).isVisible()).toBe(true);
+      expect(await area.getByText(/要写想法时会再调用一次.*本次和上次选留的原文/).isVisible()).toBe(true);
       expect(await date.inputValue()).toBe('');
       const future = (days: number) => {
         const d = new Date(Date.now() + days * 86400000);

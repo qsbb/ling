@@ -1,5 +1,6 @@
 """One private observation must not turn into content for another activity or audience."""
 
+import json
 from datetime import datetime, timedelta
 from io import BytesIO
 
@@ -22,7 +23,8 @@ from tests.integration.test_computer_use import wire as wire
 DISPLAY = "东岸渡口公告：渡船暂停至周三"
 IDEA = "西岸是否也停航还需要查"
 OTHER = "不属于选中条目的临时清单"
-REFLECT = {"kind": "reflect", "target_ref": "announcement", "field": "value", "thought": IDEA}
+REFLECT = {"kind": "reflect", "target_ref": "announcement", "field": "value"}
+WITH_THOUGHT = {**REFLECT, "with_thought": True}
 CHOICE = {**CHOOSE, "goal": "看看两岸的公告"}
 
 
@@ -45,7 +47,14 @@ async def private_step(wire, aid, decision, *, rev=1, **kwargs):
 
 
 async def reading(
-    wire, *, choice=REFLECT, remember=True, vision=False, mode="read", truncated=False
+    wire,
+    *,
+    choice=WITH_THOUGHT,
+    remember=True,
+    vision=False,
+    mode="read",
+    truncated=False,
+    note=None,
 ):
     wire.http.headers["Accept"] = c.V2_MEDIA
     await wire.close()
@@ -59,7 +68,7 @@ async def reading(
     aid = await new_activity(wire.env)
     await choose(wire, aid, decision=CHOICE)
     run = (await get(aid)).checkpoint["computer_pending"]["run_id"]
-    wire.env.app.state.router.choices = [choice]
+    wire.env.app.state.router.choices = [choice, {"thought": IDEA} if note is None else note]
     watch = await wire.watch()
     assert watch["mode"] == mode
     await wire.send(
@@ -390,9 +399,9 @@ async def test_vision_cannot_write_thought_but_can_return_to_controls(
     watch = await wire.watch()
     assert watch["pixels"]
     router.choices = (
-        [{"kind": "controls"}, REFLECT]
+        [{"kind": "controls"}, WITH_THOUGHT, {"thought": IDEA}]
         if return_to_controls
-        else [{**REFLECT, "thought": "图中另一处的内容"}]
+        else [WITH_THOUGHT]
     )
     buf = BytesIO()
     Image.new("RGB", (12, 8), "#132a2f").save(buf, format="PNG")
@@ -447,12 +456,14 @@ async def test_record_keeps_time_of_arrival_distinct_from_time_of_selection(wire
         raw = cu.unseal(box, run)
         raw.pop("received_at")
         raw.pop("truncated")
-        import json
+        raw.pop("thought_source", None)
+        raw["thought"] = "来源不明的旧想法"
 
         run.sealed = box.encrypt(json.dumps(raw))
         await db.flush()
         old = await computer_readings.recall(db, wire.env.settings, row, utcnow())
         assert old and old.render()["选留时间"] == data["选留时间"]
+        assert old.observed == DISPLAY and old.thought is None
         assert (
             "收到界面文字的时间" not in old.render() and "当时未读全控件或文字" not in old.render()
         )
@@ -478,3 +489,132 @@ async def test_life_planner_sees_what_each_source_can_offer_before_choosing(wire
     sources = menus[0]["资料来源"]
     assert "知识库" in sources["search"] and "当前" in sources["computer_use"]
     assert (await get(aid)).checkpoint["computer_pending"]
+
+
+@pytest.mark.parametrize("check", ["explore", "review"])
+async def test_revisit_compares_only_the_prior_excerpt_and_new_controls(wire, check):
+    aid, rid = await reading(wire, truncated=True)
+    await deliver(rid)
+    await private_step(wire, aid, {**CHOICE, "check": check, "goal": "复查现在有什么变化"})
+    row = await get(aid)
+    second = row.checkpoint["computer_pending"]["run_id"]
+    router = wire.env.app.state.router
+    router.choices = [REFLECT if check == "explore" else {"kind": "yield"}]
+    watch = await wire.watch()
+    await wire.send(notice(wire, watch))
+    await wire.recv("unwatch")
+    last = router.requests[-1]
+    assert last["pinned_target"].profile == cu.ACTION and not last["allow_fallback"]
+    data = json.loads(last["messages"][-1].content)
+    assert all(t not in str(data) for t in (IDEA, OTHER, rid))
+    assert DISPLAY not in str(data["控件"]) and "现场控件" in str(data["控件"])
+    if check == "review":
+        assert DISPLAY not in str(data)
+        return
+    earlier = data["上次选留的原文，仅供对照"]
+    assert DISPLAY in str(earlier) and earlier["当时未读全控件或文字"] is True
+    assert not {"target_ref", "actions", "state_ref"}.intersection(earlier)
+    first = datetime.fromisoformat(earlier["收到界面文字的时间"])
+    now = datetime.fromisoformat(data["本次收到界面文字的时间"])
+    assert first <= now and first.tzinfo == now.tzinfo
+    async with session_scope() as db:
+        run = await db.get_one(cu.Run, second)
+        record = cu.unseal(wire.env.app.state.secret_box, run)
+        assert record["observed"] == "现场控件" and DISPLAY not in str(record)
+        assert run.binding["reading_id"] == rid
+
+
+async def test_unselected_control_cannot_be_retained_in_a_free_text_thought(wire):
+    _, rid = await reading(wire, choice={**REFLECT, "thought": "临时清单上还有两件事"})
+    async with session_scope() as db:
+        run = await db.get_one(cu.Run, rid)
+        assert run.state == "paused" and run.reason == "model_failed"
+        assert not run.evidence.get("reading_until")
+
+
+@pytest.mark.parametrize("ask", [False, True])
+async def test_optional_thought_sees_only_the_selected_text(wire, ask):
+    aid, rid = await reading(wire, choice=WITH_THOUGHT if ask else REFLECT)
+    calls = wire.env.app.state.router.requests
+    assert len(calls) == (2 if ask else 1)
+    if ask:
+        first, isolated = calls
+        assert isolated["pinned_target"] == first["pinned_target"]
+        assert not isolated.get("tools") and not isolated["allow_fallback"]
+        assert all(not m.images for m in isolated["messages"])
+        text = str(isolated["messages"])
+        assert DISPLAY in text and "未读全" not in text
+        assert all(
+            s not in text for s in (OTHER, "岸边公告", CHOICE["goal"], "announcement", rid, aid)
+        )
+    async with session_scope() as db:
+        run = await db.get_one(cu.Run, rid)
+        assert run.reason == "reflected"
+        saved = cu.unseal(wire.env.app.state.secret_box, run)
+        assert saved["observed"] == DISPLAY
+        assert saved["thought"] == (IDEA if ask else None)
+
+
+@pytest.mark.parametrize(
+    "note",
+    [
+        {"thought": "想法", "observed": "伪造的原文"},
+        {"thought": None},
+        {"kind": "invoke", "target_ref": "other"},
+    ],
+)
+async def test_thought_may_be_absent_but_never_changes_the_selected_fact_or_acts(wire, note):
+    _, rid = await reading(wire, note=note)
+    assert len(wire.env.app.state.router.requests) == 2
+    async with session_scope() as db:
+        run = await db.get_one(cu.Run, rid)
+        assert run.reason == "reflected" and "op_id" not in run.evidence
+        saved = cu.unseal(wire.env.app.state.secret_box, run)
+        assert saved["observed"] == DISPLAY and saved["thought"] is None
+
+
+async def test_comparing_selected_excerpts_does_not_relay_the_old_thought_or_current_neighbors(
+    wire,
+):
+    aid, rid = await reading(wire)
+    await deliver(rid)
+    await private_step(wire, aid, {**CHOICE, "goal": "核对新公告有没有变化"})
+    router = wire.env.app.state.router
+    router.choices = [WITH_THOUGHT, {"thought": "公告有改动"}]
+    watch = await wire.watch()
+    msg = notice(wire, watch)
+    msg["targets"].append(
+        dict(target_ref="side", state_ref="s", role="Text", name="借书时间已改", actions=[])
+    )
+    await wire.send(msg)
+    await wire.recv("unwatch")
+    last = router.requests[-1]
+    assert len(router.requests) == 4 and not last.get("tools")
+    assert last["pinned_target"] == router.requests[0]["pinned_target"]
+    body = str(last["messages"])
+    assert all(
+        s not in body for s in (OTHER, IDEA, "借书时间已改", "核对新公告有没有变化", "新公告", rid)
+    )
+    assert DISPLAY in body and "现场控件" in body
+
+
+@pytest.mark.parametrize("field", ["name", "value"])
+async def test_exploration_offers_only_fields_present_in_this_reading(wire, field):
+    aid, rid = await reading(wire)
+    await deliver(rid)
+    await private_step(wire, aid, CHOICE)
+    next_run = (await get(aid)).checkpoint["computer_pending"]["run_id"]
+    router = wire.env.app.state.router
+    router.choices = [{**REFLECT, "field": field}]
+    data = notice(wire, await wire.watch())
+    item = data["targets"][0]
+    item["value"] = item["name"] = ""
+    item[field] = "图书室周末照常开放"
+    await wire.send(data)
+    await wire.recv("unwatch")
+    payload = json.loads(router.requests[-1]["messages"][-1].content)
+    form = next(a for a in payload["动作"] if a.startswith("reflect"))
+    assert f'"field":"{field}"' in form
+    async with session_scope() as db:
+        record = cu.unseal(wire.env.app.state.secret_box, await db.get_one(cu.Run, next_run))
+        assert record["observed"] == item[field] and record["field"] == field

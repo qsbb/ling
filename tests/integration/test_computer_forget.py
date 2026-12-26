@@ -19,6 +19,7 @@ from tests.integration.test_computer_readings import (
     IDEA,
     OTHER,
     REFLECT,
+    WITH_THOUGHT,
     notice,
     private_step,
     reading,
@@ -44,7 +45,7 @@ async def retain_another(wire):
         aid = await db.scalar(select(ActivityRow.id).where(ActivityRow.intent_id == item.intent_id))
     await choose(wire, aid, decision=CHOICE)
     rid = (await get(aid)).checkpoint["computer_pending"]["run_id"]
-    wire.env.app.state.router.choices = [{**REFLECT, "thought": "灯塔还在吗"}]
+    wire.env.app.state.router.choices = [WITH_THOUGHT, {"thought": "灯塔还在吗"}]
     await wire.send(notice(wire, await wire.watch()))
     await wire.recv("unwatch")
     await deliver(rid)
@@ -179,3 +180,49 @@ async def test_discard_during_input_respects_permit_boundary_and_late_receipt(wi
         assert not cu.owns_input(await db.get_one(cu.Device, run.actor_id), run)
     await deliver(active)
     assert (await get(aid)).state == "paused"
+
+
+async def test_withdraw_during_comparison_prevents_late_recording(wire):
+    aid, rid = await reading(wire)
+    await deliver(rid)
+    await private_step(wire, aid, {**CHOICE, "goal": "再看一眼公告"})
+    active = (await get(aid)).checkpoint["computer_pending"]["run_id"]
+
+    async def discard():
+        response = await wire.http.delete(f"{NOTES}/{rid}")
+        assert response.is_success and response.json()["removed"] == 1
+        return WITH_THOUGHT
+
+    router = wire.env.app.state.router
+    router.choices = [discard]
+    await wire.send(notice(wire, await wire.watch()))
+    await wire.recv("unwatch")
+    assert DISPLAY in router.requests[-1]["messages"][-1].content
+    assert not (await wire.http.get(NOTES)).json()
+    async with session_scope() as db:
+        run = await db.get_one(cu.Run, active)
+        assert run.state == "ended" and run.reason == "source_changed"
+        assert not run.sealed and "reading_until" not in run.evidence
+        assert not (await db.get_one(cu.Run, rid)).sealed
+
+
+async def test_withdrawal_while_thinking_discards_the_late_interpretation(wire):
+    aid, rid = await reading(wire)
+    await deliver(rid)
+    await private_step(wire, aid, {**CHOICE, "goal": "核对当前变化"})
+    active = (await get(aid)).checkpoint["computer_pending"]["run_id"]
+
+    async def discard():
+        response = await wire.http.delete(f"{NOTES}/{rid}")
+        assert response.is_success
+        return {"thought": "已撤回的公告不应带回来"}
+
+    router = wire.env.app.state.router
+    router.choices = [WITH_THOUGHT, discard]
+    await wire.send(notice(wire, await wire.watch()))
+    await wire.recv("unwatch")
+    assert len(router.requests) == 4 and not (await wire.http.get(NOTES)).json()
+    async with session_scope() as db:
+        run = await db.get_one(cu.Run, active)
+        assert run.state == "ended" and not run.sealed
+        assert not (await db.get_one(cu.Run, rid)).sealed

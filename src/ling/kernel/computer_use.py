@@ -20,6 +20,8 @@ from ling.kernel.tool_view import EMERGENCY_STOP_FILENAME, EmergencyStopRegistry
 from ling.models.router import RequestWithdrawn
 from ling.ports.model import ChatMessageIn, ImagePart, ModelError, ModelTarget, ToolDefinition
 
+Decision = c.Action | c.Read | c.ReviewReport | computer_readings.Selection
+
 
 class Proposal(RootModel[c.Choice | computer_context.Report]):
     """A complete, unambiguous candidate action."""
@@ -39,7 +41,6 @@ FORMATS = {
     "observe": "observe 请求查看窗口图像。已有图像可带 crop={x,y,width,height} 放大局部",
     "controls": "controls 放下画面，重新读取控件文字。不会把图像或看图时的想法带过去",
     "wait": "wait 等待目标变化",
-    "reflect": "reflect 用 target_ref 和 field（name 或 value）选一段当前显示的文字，结束本轮探索并回到本次活动。thought 可选，只写待核实的想法，不复述其他材料。",
     "ask": "ask 请人接手。手动任务需要澄清时可带 question 写清要问的一个问题，不索取密码或权限",
     "yield": "yield 放下本次使用",
     "finish": "finish 任务目标已满足或探索结束",
@@ -168,7 +169,9 @@ def description(
     return FORMATS[kind]
 
 
-def tool_spec(kind: str, label: str, *, material: bool, framed: bool) -> ToolDefinition:
+def tool_spec(
+    kind: str, label: str, *, material: bool, framed: bool, excerpt_fields: tuple[str, ...] = ()
+) -> ToolDefinition:
     # Flat schemas work with both native tool adapters and text providers.
     point = c.Point.model_json_schema()
     fields: dict[str, Any] = {}
@@ -191,8 +194,8 @@ def tool_spec(kind: str, label: str, *, material: bool, framed: bool) -> ToolDef
         }
     elif kind == "reflect":
         fields["target_ref"] = {"type": "string"}
-        fields["field"] = {"type": "string", "enum": ["name", "value"]}
-        fields["thought"] = {"type": "string", "maxLength": 1024}
+        fields["field"] = {"type": "string", "enum": list(excerpt_fields)}
+        fields["with_thought"] = {"type": "boolean"}
     elif kind == "ask":
         fields["question"] = {"type": "string", "maxLength": 1024}
     elif kind == "key":
@@ -212,7 +215,9 @@ def tool_spec(kind: str, label: str, *, material: bool, framed: bool) -> ToolDef
             "type": "object",
             "properties": fields,
             "additionalProperties": False,
-            "required": [k for k in fields if k not in {"button", "crop", "question", "thought"}],
+            "required": [
+                k for k in fields if k not in {"button", "crop", "question", "with_thought"}
+            ],
         },
     )
 
@@ -229,8 +234,9 @@ async def decide(
     previous: computer_context.Previous | None = None,
     *,
     received_at: datetime,
+    reference: computer_readings.Reading | None = None,
     from_picture: bool = False,
-) -> c.Choice | c.ReviewReport | None:
+) -> Decision | None:
     if (pixels or obs.frame) and not can_view(grant, run):
         return None
     profile = cu.VISION if pixels else cu.ACTION
@@ -238,14 +244,25 @@ async def decide(
     if not resolved.usable or not resolved.provider_id or not resolved.model_id:
         return None
     target = ModelTarget(resolved.provider_id, resolved.model_id, profile, cfg.revision)
-    offered = options(grant, obs, run)
-    if (
-        not pixels
-        and not obs.frame
-        and any(t.name.strip() or t.value.strip() for t in obs.targets)
-        and computer_readings.until(grant, run, cfg, utcnow())
+    if reference and (
+        pixels
+        or obs.frame
+        or run.source != "life"
+        or run.check != "explore"
+        or run.binding.get("reading_id") != reference.run_id
+        or run.grant_id != reference.grant_id
+        or target != reference.model
+        or reference.expires <= utcnow()
     ):
-        offered.append("reflect")
+        return None
+    offered = options(grant, obs, run)
+    excerpt_fields: tuple[str, ...] = ()
+    if not pixels and not obs.frame and computer_readings.until(grant, run, cfg, utcnow()):
+        excerpt_fields = tuple(
+            key for key in ("value", "name") if any(getattr(t, key).strip() for t in obs.targets)
+        )
+        if excerpt_fields:
+            offered.append("reflect")
     controls, refs = computer_context.controls(obs)
     framed = obs.frame is not None
     for item in controls:
@@ -262,7 +279,9 @@ async def decide(
     if "report" in offered and not sources:
         offered.remove("report")
     labels = {
-        k: description(k, material=run.check == "value", framed=framed, returning=from_picture)
+        k: computer_readings.selection_format(excerpt_fields)
+        if k == "reflect"
+        else description(k, material=run.check == "value", framed=framed, returning=from_picture)
         for k in offered
     }
     if sources and not previous and "invoke" in labels:
@@ -278,6 +297,13 @@ async def decide(
         "控件": controls,
         "动作": list(labels.values()),
     }
+    if reference:
+        payload["上次选留的原文，仅供对照"] = reference.excerpt(received_at.tzinfo)
+        payload["本次收到界面文字的时间"] = received_at.isoformat()
+        payload["核对变化"] = (
+            "对照上次记录和本次控件，按两次读取的日期分清当时与现在。"
+            "若用 reflect，只选本次的编号和字段。可选 with_thought，随后再写想法。"
+        )
     if obs.truncated:
         payload["读取范围"] = "部分控件或文字未能读全，不能据此认定其余内容不存在。"
     if framed and cu.wants_sources(run):
@@ -334,7 +360,13 @@ async def decide(
     native = action_choice.use_native(router, cfg, profile)
     tools = (
         [
-            tool_spec(k, label, material=run.check == "value", framed=framed)
+            tool_spec(
+                k,
+                label,
+                material=run.check == "value",
+                framed=framed,
+                excerpt_fields=excerpt_fields,
+            )
             for k, label in labels.items()
         ]
         if native
@@ -420,7 +452,25 @@ async def decide(
         if isinstance(choice, c.Invoke | c.Edit | c.Key | c.Reflect):
             if choice.target_ref not in refs:
                 return None
-            return choice.model_copy(update={"target_ref": refs[choice.target_ref]})
+            choice = choice.model_copy(update={"target_ref": refs[choice.target_ref]})
+        if isinstance(choice, c.Reflect):
+            _, text = computer_readings.selected(obs, choice)
+            if not text.strip():
+                return None
+            selected_at = utcnow()
+            thought = None
+            if choice.with_thought:
+                thought = await computer_readings.interpret(
+                    router,
+                    cfg,
+                    target,
+                    before_io,
+                    text,
+                    received_at=received_at,
+                    truncated=obs.truncated,
+                    reference=reference,
+                )
+            return computer_readings.Selection(choice, selected_at, thought)
         return choice
     except (ValueError, ModelError, RequestWithdrawn, TimeoutError, RecursionError):
         return None

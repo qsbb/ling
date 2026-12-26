@@ -263,3 +263,89 @@ async def test_fresh_feedback_after_vision_never_forwards_the_old_frame_or_its_l
                 s not in raw for s in ("仅图像轮的提示", "data:image/", "private_witness", "crop")
             )
         assert "已查看画面并回到控件" not in endpoint.requests[-1]["messages"][-1]["content"]
+
+
+@pytest.mark.parametrize("interpret", ["ok", "unavailable", "skip"])
+async def test_native_excerpt_selection_is_the_only_input_to_an_optional_thought(
+    logged_in, endpoint, tmp_path, monkeypatch, interpret
+):
+    from datetime import timedelta
+
+    from ling import worker
+    from ling.domains.desktop import computer_use as cu
+    from ling.infra.db import session_scope
+    from ling.infra.models import utcnow
+    from tests.integration.test_activity_continuity import new_activity
+    from tests.integration.test_computer_activity import CHOOSE, choose, get
+
+    class Library(Field):
+        scope = c.Scope(scope_ref="bulletin", label="共享阅读区", kind="window", actions=[])
+
+        def capture(self, watch):
+            assert not watch.pixels
+            return Scene(
+                "notice",
+                [
+                    c.Target(
+                        target_ref="date",
+                        state_ref="n1",
+                        role="Text",
+                        name="展厅周五开放",
+                        actions=[],
+                    ),
+                    c.Target(
+                        target_ref="next",
+                        state_ref="n2",
+                        role="Text",
+                        name="剧场周六放映",
+                        actions=[],
+                    ),
+                ],
+            )
+
+    monkeypatch.setattr(worker, "get_settings", lambda: logged_in.settings)
+    await configure(logged_in)
+    source = Library()
+    endpoint.script = [
+        proposal("reflect", target_ref="date", field="name", with_thought=interpret != "skip"),
+        ({"content": json.dumps({"thought": "我想确认是哪周"})}, "stop"),
+    ]
+    if interpret == "unavailable":
+        endpoint.fail_request = 2
+
+    async with linked(logged_in, source, tmp_path, logged_in.app.state.router, frames=True) as (
+        wire,
+        sock,
+    ):
+        await wire.grant(
+            mode="read",
+            purposes=["life"],
+            remember_until=(utcnow() + timedelta(hours=1)).isoformat(),
+        )
+        aid = await new_activity(logged_in)
+        await choose(wire, aid, decision={**CHOOSE, "goal": "看看展厅的告示"})
+        rid = (await get(aid)).checkpoint["computer_pending"]["run_id"]
+        result = await done(wire, {"id": rid})
+        assert result["reason"] == "reflected" and source.calls == 0 and not sock.images
+        expected = 1 if interpret == "skip" else 2
+        assert [r["model"] for r in endpoint.requests] == ["control"] * expected
+        first = endpoint.requests[0]
+        assert "剧场周六放映" in str(first)
+        tool = next(
+            f["function"] for f in first["tools"] if f["function"]["name"] == "computer_reflect"
+        )
+        assert set(tool["parameters"]["properties"]) == {"target_ref", "field", "with_thought"}
+        assert tool["parameters"]["properties"]["field"]["enum"] == ["name"]
+        if expected == 2:
+            isolated = endpoint.requests[1]
+            assert not isolated.get("tools")
+            assert "展厅周五开放" in str(isolated)
+            assert all(
+                x not in str(isolated)
+                for x in ("剧场周六放映", "看看展厅的告示", "共享阅读区", rid)
+            )
+        async with session_scope() as db:
+            run = await db.get_one(cu.Run, rid)
+            record = cu.unseal(logged_in.app.state.secret_box, run)
+            assert record["observed"] == "展厅周五开放"
+            assert record["thought"] == ("我想确认是哪周" if interpret == "ok" else None)

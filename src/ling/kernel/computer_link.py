@@ -10,9 +10,11 @@ from datetime import datetime
 from time import monotonic
 
 from PIL import Image
+from pydantic import RootModel
 from sqlalchemy import case, select
 
 from ling.contracts import computer_use as c
+from ling.domains.agenda.timeline import resolve_plan_timezone, resolve_zone
 from ling.domains.desktop import computer_artifacts
 from ling.domains.desktop import computer_use as cu
 from ling.domains.desktop import execution as ex
@@ -22,6 +24,10 @@ from ling.infra.models import utcnow
 from ling.infra.security import new_id
 from ling.kernel import computer_context, computer_frames, computer_readings
 from ling.kernel import computer_use as controller
+
+
+class ApprovedAction(RootModel[c.Action]):
+    """Only an input action can be replayed after the owner's confirmation."""
 
 
 def image(frame: c.Frame, wire: bytes) -> bytes:
@@ -295,7 +301,8 @@ class Link:
             or (obs.frame and obs.frame.local and not obs.targets)
         )
         self.last_seq, self.stage = obs.capture_seq, "thinking"
-        self.received_at = utcnow()
+        self.received_at = received_at = utcnow()
+        reference = None
         previous, self.previous = self.previous, None
         from_picture, self.from_picture = self.from_picture, False
         if pixels and obs.frame:
@@ -322,7 +329,7 @@ class Link:
                 return None
             if run.decision and run.decision.get("approved"):
                 pending = json.loads(self.box.decrypt(run.decision["pending"]))
-                return controller.Proposal.model_validate(pending["action"]).root
+                return ApprovedAction.model_validate(pending["action"]).root
             ex.require(not watch.local_frame)
             if run.source == "work" and run.check == "value":
                 # The model already chose the draft and a human approved this exact replacement.
@@ -339,6 +346,15 @@ class Link:
                 run.reason = ""
                 run.evidence = {k: v for k, v in run.evidence.items() if k != "scene_wait"}
             material = cu.unseal(self.box, run)
+            if not obs.frame and computer_readings.until(grant, run, cfg, utcnow()):
+                if run.binding.get("reading_id"):
+                    reference = await computer_readings.source(
+                        db, self.settings, run, cfg, utcnow()
+                    )
+                    if reference is None:
+                        return None
+                zone, _ = await resolve_plan_timezone(db)
+                received_at = received_at.astimezone(resolve_zone(zone))
 
         async def before_io() -> None:
             async with session_scope() as db:
@@ -357,7 +373,8 @@ class Link:
             before_io,
             previous,
             from_picture=from_picture,
-            received_at=self.received_at,
+            reference=reference,
+            received_at=received_at,
         )
 
     def scene_stamp(self, obs: c.Observation) -> str:
@@ -378,7 +395,7 @@ class Link:
     async def chosen(
         self,
         obs: c.Observation,
-        choice: c.Choice | c.ReviewReport | None,
+        choice: controller.Decision | None,
         *,
         dependency: str | None = None,
     ):
@@ -411,7 +428,7 @@ class Link:
                 else:
                     cu.transition(run, "paused", "model_failed")
                 return self.release()
-            if isinstance(choice, c.Reflect):
+            if isinstance(choice, computer_readings.Selection):
                 computer_readings.reflect(
                     db, self.box, run, grant, cfg, obs, choice, received_at=self.received_at
                 )

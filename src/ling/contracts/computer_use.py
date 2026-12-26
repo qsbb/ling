@@ -370,7 +370,7 @@ class Reflect(Strict):
     kind: Literal["reflect"]
     target_ref: Ref
     field: Literal["name", "value"]
-    thought: Goal | None = None
+    with_thought: StrictBool = False
 
 
 class Invoke(Strict):
