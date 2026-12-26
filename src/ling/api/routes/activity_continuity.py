@@ -155,6 +155,7 @@ class PrivateCreationOptions(BaseModel):
     autonomous_life: bool
     motives: bool
     automatic_memory: bool
+    records_on_request: bool
     reflection: bool
     action: bool
     ongoing: bool
@@ -192,6 +193,7 @@ async def list_motives(
         autonomous_life=settings.autonomous_life_enabled,
         motives=settings.life_motives_enabled,
         automatic_memory=life_motives.can_retain(cfg),
+        records_on_request=cfg.memory.records_on_request,
         reflection=cfg.reflection_mode in {"follow", "explicit"},
         action=cfg.resolve_profile("life.action").usable,
         ongoing=policy.enabled,
