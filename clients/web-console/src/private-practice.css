@@ -3,6 +3,89 @@
   color: var(--ink);
 }
 
+
+.private-practice .mem-core-form__grid,
+.private-practice__comparison {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 15rem), 1fr));
+  gap: 0.85rem;
+}
+
+.private-practice .mem-field input,
+.private-practice .mem-field select,
+.private-practice .mem-field textarea {
+  min-width: 0;
+  max-width: 100%;
+  box-sizing: border-box;
+}
+
+.private-practice .mem-core-form__grid + .panel__note {
+  margin-top: 0.6rem;
+}
+
+.private-practice__study-fields {
+  display: grid;
+  gap: 0.75rem;
+  padding-block: 0.9rem;
+  margin-top: 0.6rem;
+  border-block: 1px solid var(--line);
+}
+
+.private-practice details > summary {
+  cursor: pointer;
+  padding-block: 0.4rem;
+  font-size: 0.9rem;
+}
+
+.private-practice__study-fields details .mem-field {
+  margin-block: 0.55rem;
+}
+
+.private-practice__method {
+  border-left: 2px solid var(--line-strong);
+  padding-inline-start: 0.75rem;
+}
+
+.private-practice__method,
+.private-practice__progress,
+.private-practice__results {
+  font-size: 0.9rem;
+  line-height: 1.65;
+  overflow-wrap: anywhere;
+}
+
+.private-practice__results article {
+  margin-top: 0.65rem;
+  padding-top: 0.9rem;
+  border-top: 1px solid var(--line);
+}
+
+.private-practice__results h4 {
+  margin: 0.4rem 0;
+  font-size: 1rem;
+}
+
+.private-practice__results small,
+.private-practice__method small {
+  color: var(--ink-soft);
+  font-size: 0.8rem;
+}
+
+.private-practice__results p,
+.private-practice__method p,
+.private-practice__progress p {
+  margin: 0.35rem 0 0.7rem;
+  white-space: pre-wrap;
+}
+
+.private-practice__comparison {
+  margin: 0.65rem 0;
+}
+
+.private-practice__comparison > div {
+  min-width: 0;
+}
+
 .private-practice > summary h2 {
   display: inline;
 }

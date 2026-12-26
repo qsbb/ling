@@ -2772,11 +2772,16 @@ export const api = {
     return request<PracticeRecord>('/v1/private-practice', jsonInit('POST', body));
   },
 
-  approvePrivatePractice(id: string, proposalSha256: string): Promise<PracticeRecord> {
+  approvePrivatePractice(id: string, proposalSha256: string, study = false): Promise<PracticeRecord> {
     return request<PracticeRecord>(`/v1/private-practice/${encodeURIComponent(id)}/approve`, jsonInit('POST', {
       proposal_sha256: proposalSha256,
       allow_model_to_read_supplied_public_excerpts: true,
+      ...(study ? { allow_private_study: true } : {}),
     }));
+  },
+
+  retryPrivateStudy(id: string, step: number): Promise<PracticeRecord> {
+    return request<PracticeRecord>(`/v1/private-practice/${encodeURIComponent(id)}/retry`, jsonInit('POST', { step }));
   },
 
   revokePrivatePractice(id: string): Promise<PracticeRecord> {

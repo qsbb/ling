@@ -32,6 +32,8 @@ class PrivatePracticeRow(Base):
     persona_id: Mapped[str | None] = mapped_column(String(64))
     persona_revision: Mapped[int | None] = mapped_column(Integer)
     sources: Mapped[list[dict[str, str]]] = mapped_column(JSON)
+    # NULL is always a one-shot note. It cannot imply permission to run a study.
+    study: Mapped[dict | None] = mapped_column(JSON(none_as_null=True))
     lease_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     lease_token: Mapped[str | None] = mapped_column(String(36))
     error_code: Mapped[str | None] = mapped_column(String(32))

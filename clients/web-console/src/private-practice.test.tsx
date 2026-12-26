@@ -2,7 +2,7 @@
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { PrivatePracticeDisclosure, PrivatePracticePanel } from './components/PrivatePracticePanel';
-import { practiceLocalMinute, validatePracticeWindow, type PracticeRecord } from './privatePractice';
+import { practiceLocalMinute, validatePracticeWindow, type PracticeRecord, type StudyView } from './privatePractice';
 
 const DIGEST = 'd'.repeat(64);
 const RECEIPT = 'b'.repeat(64);
@@ -42,6 +42,10 @@ function fixture(first: PracticeRecord[] = []) {
     }
     if (path.endsWith('/approve')) {
       rows = [{ ...initial, state: 'scheduled', granted_at: '2026-12-04T10:00:00Z' }];
+      return respond(rows[0]);
+    }
+    if (path.endsWith('/retry')) {
+      rows = [{ ...initial, state: 'scheduled', study: { ...study, stage: 'review' } }];
       return respond(rows[0]);
     }
     if (path.endsWith('/revoke')) {
@@ -198,4 +202,92 @@ it('polls only active tasks and stops when a receipt is verified', async () => {
   expect(screen.getByLabelText('私下练习笔记').textContent).toBe('已保存');
   await act(async () => { await vi.advanceTimersByTimeAsync(24000); });
   expect(f.history.map((entry) => entry.method)).toEqual(['GET', 'GET']);
+});
+
+const study: StudyView = {
+  round_limit: 2, previous: null, problem_sha256: DIGEST, has_expected: true,
+  model: '行动模型', stage: null, rounds_checked: 0, next_at: null, retry_step: null,
+  attempts: [], challenge: null,
+};
+
+const complete: PracticeRecord = {
+  ...initial, state: 'verified', proposal_sha256: null, artifact_text: '凭证', artifact_sha256: RECEIPT,
+  study: {
+    ...study, stage: 'done', rounds_checked: 1, attempts: [{
+      question: '怎样跨整点？', hypothesis: '满六十换小时', work: '<b>八点十分</b>', opened: ['S1'], ranges: { 'S1.2': [2, 9] },
+      tried_at: initial.begins_at, reviewed_at: initial.ends_at, work_quote: '八点', finding: '还要考虑跨日。',
+      method: '先加分钟，再核对整点。',
+    }],
+    challenge: {
+      problem: '过一刻钟是几点？', blind: '09:75', applied: '10:15', blind_matches: false,
+      applied_matches: true, finding: '第二次更准确。', blind_quote: '09:75', applied_quote: '10:15',
+    },
+  },
+};
+
+it('selects the exact reviewed method without copying it into a new proposal, retaining unsaved fields on refresh', async () => {
+  vi.spyOn(Date, 'now').mockReturnValue(Date.parse('2026-12-03T11:00:00Z'));
+  const f = fixture([complete]);
+  render(<PrivatePracticePanel />);
+  const change = (name: string, value: string) => fireEvent.change(screen.getByLabelText(name), { target: { value } });
+  await screen.findByLabelText('练习方式');
+  change('练习方式', 'study');
+  change('接着上次的做法练习', `${Id}:${RECEIPT}`);
+  change('最早开始', '2026-12-04T19:30');
+  change('最晚结束', '2026-12-04T20:00');
+  change('当地时区', 'Asia/Shanghai');
+  change('最多试作几轮', '3');
+  change('新题', '  换一个时间试试  ');
+  change('标准答案（可选）', ' 六点整 ');
+  await act(async () => { fireEvent.click(screen.getByRole('button', { name: '刷新练习' })); });
+  expect((screen.getByLabelText('新题') as HTMLTextAreaElement).value).toContain('换一个时间');
+  expect(screen.getByLabelText('第 1 轮试作').querySelector('b')).toBeNull();
+  expect(screen.getByText(/已核对「公开例子」第 3–9 字/)).toBeTruthy();
+  expect(screen.getByText('与预填答案不同')).toBeTruthy();
+  expect(screen.getByText('与预填答案逐字相符')).toBeTruthy();
+  fireEvent.click(screen.getByRole('button', { name: '请她提议时间' }));
+  await screen.findByText('正在选时间');
+  const writes = f.history.filter((h) => h.method === 'POST');
+  expect(writes).toHaveLength(1);
+  expect(writes[0]?.body).toMatchObject({
+    title: '由她自选问题', sources: [], study: {
+      round_limit: 3, previous: { id: Id, artifact_sha256: RECEIPT }, problem: '换一个时间试试', expected: '六点整',
+    },
+  });
+  expect(JSON.stringify(writes[0]?.body)).not.toContain('先加分钟');
+});
+
+it('shows the model and approved uses, rejects a stale checkbox and grants only the displayed study', async () => {
+  const f = fixture([{ ...initial, study }]);
+  render(<PrivatePracticePanel />);
+  await screen.findByText(/最多 2 轮试作 · 行动模型/);
+  expect(screen.getByText(/题目随成果保留/)).toBeTruthy();
+  fireEvent.click(screen.getByRole('checkbox', { name: /自选、阅读、试作和核对/ }));
+  f.setRows([{ ...initial, study, proposal_sha256: RECEIPT }]);
+  fireEvent.click(screen.getByRole('button', { name: '刷新练习' }));
+  await waitFor(() => expect((screen.getByRole('checkbox') as HTMLInputElement).checked).toBe(false));
+  const accept = screen.getByRole('button', { name: '批准这项练习' });
+  expect((accept as HTMLButtonElement).disabled).toBe(true);
+  fireEvent.click(screen.getByRole('checkbox'));
+  fireEvent.click(accept);
+  await screen.findByText('已批准，等到选定时间');
+  expect(f.history.filter(h => h.method === 'POST').map(h => h.body)).toEqual([{
+    proposal_sha256: RECEIPT, allow_private_study: true, allow_model_to_read_supplied_public_excerpts: true,
+  }]);
+});
+
+it('retries a paused step without granting again or exposing partial work', async () => {
+  const f = fixture([{
+    ...complete, state: 'scheduled', error_code: 'invalid_model_output',
+    study: { ...study, stage: 'review', retry_step: 3 },
+  }]);
+  render(<PrivatePracticePanel />);
+  const retry = await screen.findByRole('button', { name: '重试这一步' });
+  expect(screen.queryByLabelText('研习成果')).toBeNull();
+  expect(screen.getByText(/原文、试作未能核对/)).toBeTruthy();
+  fireEvent.click(retry);
+  await waitFor(() => expect(screen.queryByText('研习已暂停')).toBeNull());
+  expect(f.history.filter(h => h.method === 'POST')).toEqual([
+    { path: `/v1/private-practice/${Id}/retry`, method: 'POST', body: { step: 3 } },
+  ]);
 });

@@ -3,6 +3,62 @@ export type PracticeState =
   | 'skipped' | 'expired' | 'cancelled' | 'failed';
 
 export interface PracticeSource { label: string; excerpt: string }
+export interface StudyReference { id: string; artifact_sha256: string }
+export interface StudyOptions {
+  round_limit: number;
+  previous?: StudyReference;
+  problem?: string;
+  expected?: string;
+}
+
+export interface StudyAttempt {
+  question: string;
+  tried_at: string;
+  hypothesis: string;
+  work: string;
+  opened: string[];
+  ranges: Record<string, [number, number]>;
+  reviewed_at: string;
+  work_quote: string;
+  finding: string;
+  method: string;
+}
+
+export interface StudyChallenge {
+  problem: string;
+  blind: string;
+  applied: string | null;
+  blind_matches: boolean | null;
+  applied_matches: boolean | null;
+  finding: string | null;
+  blind_quote: string | null;
+  applied_quote: string | null;
+}
+
+export const STUDY_STAGES = {
+  choose: '选题和挑材料',
+  trial: '阅读和试作',
+  review: '回看试作',
+  blind: '独立作答',
+  apply: '参考做法再试',
+  compare: '核对两次作答',
+  done: '已保存研习成果',
+};
+
+export interface StudyView {
+  round_limit: number;
+  previous: StudyReference | null;
+  problem_sha256: string | null;
+  has_expected: boolean;
+  model: string | null;
+  stage: keyof typeof STUDY_STAGES | null;
+  rounds_checked: number;
+  next_at: string | null;
+  retry_step: number | null;
+  attempts: StudyAttempt[];
+  challenge: StudyChallenge | null;
+}
+
 export interface PracticeProposal {
   request_id: string;
   title: string;
@@ -10,6 +66,7 @@ export interface PracticeProposal {
   begins_at: string;
   ends_at: string;
   sources: PracticeSource[];
+  study?: StudyOptions;
 }
 
 export interface PracticeRecord {
@@ -27,6 +84,7 @@ export interface PracticeRecord {
   artifact_text: string | null;
   artifact_sha256: string | null;
   error_code: string | null;
+  study?: StudyView | null;
 }
 
 export function isActivePractice(state: PracticeState): boolean {

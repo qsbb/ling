@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
 import { ApiError, api } from '../api';
+import { emptyStudy, priorKey, StudyFields, StudyProgress, StudyResult } from './PrivateStudy';
 import {
   PRACTICE_LABELS, browserTimezone, isActivePractice, practiceRequestId, practiceTimeLabel,
   validatePracticeWindow, type PracticeProposal, type PracticeRecord, type PracticeSource,
@@ -38,6 +39,8 @@ export function PrivatePracticePanel({ active = true }: { active?: boolean }) {
   const [begins, setBegins] = useState('');
   const [ends, setEnds] = useState('');
   const [sources, setSources] = useState<PracticeSource[]>([emptySource()]);
+  const [study, setStudy] = useState(false);
+  const [studyForm, setStudyForm] = useState(emptyStudy);
   const [checkedDigest, setCheckedDigest] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -64,7 +67,7 @@ export function PrivatePracticePanel({ active = true }: { active?: boolean }) {
       }
     } catch (cause) {
       if (control.signal.aborted || version !== revision.current) return;
-      if (cause instanceof ApiError && [403, 404, 405].includes(cause.status)) {
+      if (cause instanceof ApiError && [401, 403, 404, 405].includes(cause.status)) {
         setUnavailable(true);
         setRows(null);
         setReady(false);
@@ -79,7 +82,10 @@ export function PrivatePracticePanel({ active = true }: { active?: boolean }) {
   useEffect(() => {
     if (!active) return;
     void refresh(true);
+    const resume = () => { if (!document.hidden) void refresh(); };
+    document.addEventListener('visibilitychange', resume);
     return () => {
+      document.removeEventListener('visibilitychange', resume);
       reading.current?.abort();
       reading.current = null;
     };
@@ -132,14 +138,29 @@ export function PrivatePracticePanel({ active = true }: { active?: boolean }) {
     event.preventDefault();
     if (writing.current || outstanding || !ready || unavailable) return;
     try {
-      const safeTitle = title.trim();
-      const safeSources = sources.map((source) => ({ label: source.label.trim(), excerpt: source.excerpt.trim() }));
+      const safeTitle = title.trim() || (study ? '由她自选问题' : '');
+      const previous = study && studyForm.previous && rows?.find((item) => priorKey(item) === studyForm.previous);
+      if (study && studyForm.previous && !previous) throw new Error('上次的成果已变化，请重新选择。');
+      const safeSources = sources.map((source) => ({ label: source.label.trim(), excerpt: source.excerpt.trim() }))
+        .filter((source) => !previous || source.label || source.excerpt);
       if (!safeTitle || safeSources.some((source) => !source.label || !source.excerpt)) {
         throw new Error('请填写练习目标和每份材料的名称与节选。');
       }
       const proposal: Omit<PracticeProposal, 'request_id'> = {
         title: safeTitle, ...validatePracticeWindow(begins, ends, timezone.trim()), sources: safeSources,
       };
+      if (study) {
+        const problem = studyForm.problem.trim();
+        const expected = studyForm.expected.trim();
+        if (expected && !problem) throw new Error('填写标准答案后，请同时填写新题。');
+        proposal.study = {
+          round_limit: Number(studyForm.limit),
+          ...(previous && previous.artifact_sha256
+            ? { previous: { id: previous.id, artifact_sha256: previous.artifact_sha256 } } : {}),
+          ...(problem ? { problem } : {}),
+          ...(expected ? { expected } : {}),
+        };
+      }
       const key = JSON.stringify(proposal);
       if (previousSubmission.current?.body !== key) {
         previousSubmission.current = { body: key, id: practiceRequestId() };
@@ -151,6 +172,8 @@ export function PrivatePracticePanel({ active = true }: { active?: boolean }) {
         setBegins('');
         setEnds('');
         setSources([emptySource()]);
+        setStudy(false);
+        setStudyForm(emptyStudy);
       });
     } catch (cause) {
       setError(errorText(cause));
@@ -161,7 +184,7 @@ export function PrivatePracticePanel({ active = true }: { active?: boolean }) {
   const approvalKey = proposeDigest && outstanding ? `${outstanding.id}:${proposeDigest}` : null;
   return (
     <section aria-label="私下练习工作区">
-      <p className="panel__note">你先定一个时间范围，角色可以选时间，也可以不做。提交只请求选时间；未经第二次批准，摘录不会发送给执行模型。产物仅在此处查看，不进入聊天或日历。</p>
+      <p className="panel__note">她可以挑时间，也可以不做。先请她选时间，再由你批准这一次的材料和用途。成果仅在这里查看，不写入人设、记忆或聊天。</p>
       {error ? <p className="kb__error" role="alert">{error}</p> : null}
       {unavailable ? (
         <p>当前服务未开放私下练习。请使用所有者账号，并确认 API 与 worker 已更新。</p>
@@ -174,8 +197,15 @@ export function PrivatePracticePanel({ active = true }: { active?: boolean }) {
         <form className="mem-core-form" onSubmit={onSubmit}>
           <fieldset disabled={busy}>
             <div className="mem-core-form__grid">
-              <label className="mem-field">练习目标
-                <input required maxLength={80} value={title} onChange={(e) => setTitle(e.target.value)} />
+              <label className="mem-field">练习方式
+                <select value={study ? 'study' : 'note'} onChange={(e) => setStudy(e.target.value === 'study')}>
+                  <option value="note">单次笔记</option>
+                  <option value="study">自主研习</option>
+                </select>
+              </label>
+              <label className="mem-field">{study ? '研习方向（可选）' : '练习目标'}
+                <input required={!study} maxLength={80} value={title} onChange={(e) => setTitle(e.target.value)}
+                  placeholder={study ? '留空由她自选问题' : undefined} />
               </label>
               <label className="mem-field">当地时区
                 <input required maxLength={64} spellCheck={false} value={timezone}
@@ -190,15 +220,16 @@ export function PrivatePracticePanel({ active = true }: { active?: boolean }) {
                   onChange={(e) => setEnds(e.target.value)} />
               </label>
             </div>
-            <p className="panel__note">窗口 5 分钟至 8 小时，至少两分钟后开始，最迟七天内结束。只填写你有权提供的公开摘录，不要贴聊天记录、密码或私密信息。</p>
+            <p className="panel__note">窗口 5 分钟至 8 小时，至少两分钟后开始，最迟七天内结束。只提供获准使用的公开材料和题目，请勿填写私聊、密码或私密信息。</p>
+            {study ? <StudyFields form={studyForm} rows={rows ?? []} onChange={setStudyForm} /> : null}
             {sources.map((source, index) => (
               <div className="private-practice__source" key={index}>
                 <label className="mem-field">材料 {index + 1} 名称
-                  <input required maxLength={80} value={source.label}
+                  <input required={!study || !studyForm.previous} maxLength={80} value={source.label}
                     onChange={(e) => changeSource(index, 'label', e.target.value)} />
                 </label>
                 <label className="mem-field">材料 {index + 1} 公开摘录
-                  <textarea required rows={3} maxLength={3000} value={source.excerpt}
+                  <textarea required={!study || !studyForm.previous} rows={3} maxLength={3000} value={source.excerpt}
                     onChange={(e) => changeSource(index, 'excerpt', e.target.value)} />
                 </label>
               </div>
@@ -221,7 +252,13 @@ export function PrivatePracticePanel({ active = true }: { active?: boolean }) {
           {rows.map((row) => (
             <li className="mem-core-item private-practice__record" key={row.id}>
               <h3>{row.title}</h3>
-              <p role={row.id === outstanding?.id ? 'status' : undefined}>{PRACTICE_LABELS[row.state] ?? '未知状态'}</p>
+              <p role={row.id === outstanding?.id ? 'status' : undefined}>
+                {row.study?.retry_step != null ? '研习已暂停' : row.study && row.state === 'verified'
+                  ? '已保存研习成果' : row.study && row.state === 'scheduled' && row.study.stage !== 'choose'
+                    ? '下一步已安排' : PRACTICE_LABELS[row.state] ?? '未知状态'}
+              </p>
+              {row.study ? <StudyProgress row={row} study={row.study} disabled={busy}
+                onRetry={(step) => void write(() => api.retryPrivateStudy(row.id, step))} /> : null}
               <p className="panel__note">时间范围：{practiceTimeLabel(row.begins_at)} 至 {practiceTimeLabel(row.ends_at)}（{row.timezone}）</p>
               {row.scheduled_at ? <p>角色选定：<time dateTime={row.scheduled_at}>{practiceTimeLabel(row.scheduled_at)}</time></p> : null}
               <details>
@@ -229,6 +266,9 @@ export function PrivatePracticePanel({ active = true }: { active?: boolean }) {
                 <ul>{row.source_labels_and_hashes.map((source) => (
                   <li key={source.id}>{source.label} <code>{source.sha256}</code></li>
                 ))}</ul>
+                {row.study?.problem_sha256 ? <p>新题校验值 <code>{row.study.problem_sha256}</code></p> : null}
+                {row.study?.previous ? <p>上次成果校验值 <code>{row.study.previous.artifact_sha256}</code></p> : null}
+                {row.study?.model && row.finished_at ? <p>研习模型 {row.study.model}</p> : null}
                 {row.proposal_sha256 ? <p>提案校验：<code>{row.proposal_sha256}</code></p> : null}
                 {row.granted_at ? <p>批准时间：{practiceTimeLabel(row.granted_at)}</p> : null}
                 {row.finished_at ? <p>结束时间：{practiceTimeLabel(row.finished_at)}</p> : null}
@@ -236,7 +276,8 @@ export function PrivatePracticePanel({ active = true }: { active?: boolean }) {
                 {row.error_code ? <p>结果原因：<code>{row.error_code}</code></p> : null}
               </details>
               {row.state === 'verified' && row.artifact_text && row.artifact_sha256 ? (
-                <pre className="private-practice__artifact" aria-label="私下练习笔记">{row.artifact_text}</pre>
+                row.study ? <StudyResult row={row} study={row.study} /> :
+                  <pre className="private-practice__artifact" aria-label="私下练习笔记">{row.artifact_text}</pre>
               ) : null}
               {row.id === outstanding?.id ? (
                 <div className="private-practice__actions">
@@ -244,10 +285,14 @@ export function PrivatePracticePanel({ active = true }: { active?: boolean }) {
                     <>
                       <label><input type="checkbox" checked={checkedDigest === approvalKey}
                         disabled={busy} onChange={(e) => setCheckedDigest(e.target.checked ? approvalKey : null)} />
-                        我确认有权提供这些公开摘录，批准模型在选定时间读取它们</label>
+                        {row.study
+                          ? '我确认有权提供上述材料，批准此模型在本次窗口内按所列范围自选、阅读、试作和核对'
+                          : '我确认有权提供这些公开摘录，批准模型在选定时间读取它们'}</label>
                       <button className="button button--small" type="button" disabled={busy || checkedDigest !== approvalKey}
                         onClick={() => {
-                          if (checkedDigest === approvalKey) void write(() => api.approvePrivatePractice(row.id, proposeDigest));
+                          if (checkedDigest === approvalKey) {
+                            void write(() => api.approvePrivatePractice(row.id, proposeDigest, !!row.study));
+                          }
                         }}>批准这项练习</button>
                     </>
                   ) : null}

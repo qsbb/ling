@@ -9,11 +9,13 @@ from sqlalchemy import select
 from ling.domains.desktop import recovery as desktop_recovery
 from ling.domains.memory.service import remember_completed_activity
 from ling.domains.work import restore
-from ling.infra.models import WorkRow
+from ling.infra.models import WorkRow, utcnow
+from ling.kernel.private_practice import quarantine_studies
 from ling.kernel.work import invitation
 
 
 async def quarantine(db, markers):
+    await quarantine_studies(db, utcnow())
     await desktop_recovery.quarantine(db)
     # These grants live on completed private works, separate from delivery.
     # A reader may have withdrawn after the snapshot without changing revision.

@@ -21,10 +21,13 @@ from sqlalchemy import select
 from ling.api.deps import AuthContext, DbSession, SettingsDep
 from ling.api.errors import LingError, not_found
 from ling.api.guards import OwnerAuth, OwnerWrite, OwnerWriteAction
+from ling.contracts.private_study import StudyOptions, StudyRetry, StudyView
 from ling.contracts.v1 import ErrorCode
+from ling.domains.private_study import Notebook, previous_method
 from ling.infra.models import User, utcnow
 from ling.infra.private_practice import PrivatePracticeRow
 from ling.kernel import private_practice as practice
+from ling.kernel import private_study
 
 router = APIRouter(prefix="/private-practice", tags=["private-practice"])
 ShortText = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=80)]
@@ -44,13 +47,15 @@ class ProposalInput(BaseModel):
     timezone: str = Field(min_length=1, max_length=64)
     begins_at: AwareDatetime
     ends_at: AwareDatetime
-    sources: list[SourceInput] = Field(min_length=1, max_length=2)
+    sources: list[SourceInput] = Field(max_length=2)
+    study: StudyOptions | None = None
 
 
 class ApprovalInput(BaseModel):
     model_config = ConfigDict(extra="forbid")
     proposal_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
     allow_model_to_read_supplied_public_excerpts: StrictBool
+    allow_private_study: StrictBool = False
 
 
 class PrivatePracticeView(BaseModel):
@@ -68,6 +73,7 @@ class PrivatePracticeView(BaseModel):
     artifact_text: str | None
     artifact_sha256: str | None
     error_code: str | None
+    study: StudyView | None
 
 
 def _conflict(detail: str, message: str) -> LingError:
@@ -84,16 +90,20 @@ def _private_response(response: Response) -> None:
 
 def _view(row: PrivatePracticeRow) -> PrivatePracticeView:
     zone = ZoneInfo(row.timezone)
+    study = Notebook.model_validate(row.study).view(row) if row.study else None
+    invalid = bool(study and row.state == "verified" and study.stage != "done")
+    running = row.state == "scheduled" and row.lease_until and row.lease_until > utcnow()
     return PrivatePracticeView(
         id=row.id,
-        state="running" if row.state == "scheduled" and row.lease_until and row.lease_until > utcnow() else row.state,
+        state="failed" if invalid else "running" if running else row.state,
         title=row.title, timezone=row.timezone,
         begins_at=row.begins_at.astimezone(zone), ends_at=row.ends_at.astimezone(zone),
         scheduled_at=row.scheduled_at.astimezone(zone) if row.scheduled_at else None,
         granted_at=row.granted_at, finished_at=row.finished_at,
         source_labels_and_hashes=[{k: v for k, v in s.items() if k != "excerpt"} for s in row.sources],
         proposal_sha256=practice.approval_digest(row) if row.state in {"proposed", "scheduled"} else None,
-        artifact_text=row.artifact, artifact_sha256=row.artifact_sha256, error_code=row.error_code,
+        artifact_text=None if invalid else row.artifact, artifact_sha256=row.artifact_sha256,
+        error_code="receipt_changed" if invalid else row.error_code, study=study,
     )
 
 
@@ -149,9 +159,19 @@ async def propose(body: ProposalInput, response: Response, auth: OwnerWrite,
         {"id": f"S{i}", "label": s.label, "excerpt": s.excerpt, "sha256": practice.sha256(s.excerpt)}
         for i, s in enumerate(body.sources, 1)
     ]
-    fingerprint = practice.sha256(practice.canonical([
-        body.title, body.timezone, begin.isoformat(), end.isoformat(), sources,
-    ]))
+    book = Notebook.new(body.study) if body.study else None
+    if book and book.previous:
+        previous = await previous_method(
+            session, book.previous, actor=settings.actor_id, owner=auth.user.id, subject=auth.user.subject_id,
+        )
+        if not previous:
+            raise not_found("这份研习成果不可用，请重新选择")
+        sources.append({
+            "id": "P1", "label": f"上次做法 · {previous[0].title}", "sha256": practice.sha256(previous[1]),
+        })
+    if not sources:
+        raise _invalid("source_required", "请至少提供一份材料")
+    fingerprint = practice.request_digest(body.title, body.timezone, begin, end, sources, book)
     # One outstanding task per owner. Lock the stable owner row rather than an empty result.
     owner = await session.get(User, auth.user.id, with_for_update=True)
     if owner is None or owner.disabled or owner.role != "owner" or owner.subject_id != auth.user.subject_id:
@@ -180,9 +200,10 @@ async def propose(body: ProposalInput, response: Response, auth: OwnerWrite,
         id=task_id, owner_id=auth.user.id, subject_id=auth.user.subject_id,
         actor_id=settings.actor_id, title=body.title, timezone=body.timezone, begins_at=begin,
         ends_at=end, fingerprint=fingerprint, sources=sources, state="proposing", created_at=now,
+        study=book.model_dump(mode="json", exclude_none=True) if book else None,
     )
     session.add(row)
-    practice.enqueue(session, row, phase="plan", available_at=now, now=now)
+    practice.enqueue(session, row, phase=private_study.PLAN if book else "plan", available_at=now, now=now)
     practice.enqueue(session, row, phase="expire", available_at=end, now=now)
     await session.commit()
     return _view(row)
@@ -212,6 +233,8 @@ async def approve(task_id: UUID4, body: ApprovalInput, response: Response, auth:
     row = await _read(session, settings, auth, task_id, lock=True)
     if not body.allow_model_to_read_supplied_public_excerpts:
         raise _invalid("approval_required", "必须单独批准模型读取本次提供的公开摘录")
+    if body.allow_private_study != (row.study is not None):
+        raise _invalid("study_approval_required", "请核对练习方式、所选材料和用途，再批准这一项")
     if row.state not in {"proposed", "scheduled"} or row.scheduled_at is None:
         raise _conflict("not_proposed", "这项练习没有可批准的提案")
     if not hmac.compare_digest(body.proposal_sha256, practice.approval_digest(row)):
@@ -222,7 +245,31 @@ async def approve(task_id: UUID4, body: ApprovalInput, response: Response, auth:
     if now >= row.scheduled_at or practice.emergency_stopped(settings):
         raise _conflict("approval_unavailable", "选定时刻已过或全局工具急停已开启")
     row.state, row.granted_at = "scheduled", now
-    practice.enqueue(session, row, phase="note", available_at=row.scheduled_at, now=now)
+    if row.study is not None:
+        book = Notebook.model_validate(row.study)
+        book.grant, book.due = body.proposal_sha256, row.scheduled_at
+        private_study.schedule(session, row, book, now)
+    else:
+        practice.enqueue(session, row, phase="note", available_at=row.scheduled_at, now=now)
+    await session.commit()
+    return _view(row)
+
+
+@router.post("/{task_id}/retry")
+async def retry(task_id: UUID4, body: StudyRetry, response: Response, auth: OwnerWrite,
+                session: DbSession, settings: SettingsDep) -> PrivatePracticeView:
+    _private_response(response)
+    row = await _read(session, settings, auth, task_id, lock=True)
+    now = utcnow()
+    if (
+        row.state != "scheduled" or not row.study or now >= row.ends_at or practice.emergency_stopped(settings)
+        or row.error_code not in {"model_unavailable", "invalid_model_output"}
+        or body.step != row.study["step"]
+    ):
+        raise _conflict("retry_unavailable", "步骤已变化、窗口已过或全局急停已开启，请刷新后核对")
+    book = Notebook.model_validate(row.study)
+    book.due = now
+    private_study.schedule(session, row, book, now)
     await session.commit()
     return _view(row)
 

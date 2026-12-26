@@ -2,18 +2,17 @@
 from __future__ import annotations
 
 import asyncio
-import hashlib
-import json
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import select
+from sqlalchemy import inspect, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ling.config import Settings
 from ling.domains.persona.service import PersonaIdSnapshot, PersonaService, fit_lines, format_traits
+from ling.domains.private_study import Notebook, canonical, sha256
 from ling.infra.db import session_scope
 from ling.infra.models import OutboxEvent, User
 from ling.infra.private_practice import PrivatePracticeRow
@@ -44,12 +43,16 @@ RUN_PROMPT = (
 )
 
 
-def sha256(text: str) -> str:
-    return hashlib.sha256(text.encode("utf-8")).hexdigest()
-
-
-def canonical(data: object) -> str:
-    return json.dumps(data, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+def request_digest(
+    title: str, timezone: str, begin: datetime, end: datetime, sources: list[dict[str, str]],
+    study: Notebook | None,
+) -> str:
+    inputs: list[object] = [
+        title, timezone, begin.astimezone(UTC).isoformat(), end.astimezone(UTC).isoformat(), sources,
+    ]
+    if study:
+        inputs.append(study.scope())
+    return sha256(canonical(inputs))
 
 
 def emergency_stopped(settings: Settings) -> bool:
@@ -59,19 +62,23 @@ def emergency_stopped(settings: Settings) -> bool:
 def enqueue(session: AsyncSession, row: PrivatePracticeRow, *, phase: str,
             available_at: datetime, now: datetime) -> None:
     session.add(OutboxEvent(
-        id=f"private_practice_{phase}_{row.id}", topic=TOPIC,
+        id=f"private_practice_{phase}_{row.id}" if not row.study else f"study_{phase}_{row.id}",
+        topic=TOPIC,
         payload={"task_id": row.id, "phase": phase},
         available_at=available_at, created_at=now,
     ))
 
 
 def approval_digest(row: PrivatePracticeRow) -> str:
-    return sha256(canonical({
+    body: dict = {
         "task": row.id,
         "request": row.fingerprint,
         "scheduled_at": row.scheduled_at.astimezone(UTC).isoformat() if row.scheduled_at else None,
         "persona": [row.persona_id, row.persona_revision],
-    }))
+    }
+    if row.study is not None:
+        body["study"] = [row.actor_id, row.owner_id, row.subject_id, row.study.get("model_key")]
+    return sha256(canonical(body))
 
 
 def finish(row: PrivatePracticeRow, state: str, now: datetime, *, code: str | None = None) -> None:
@@ -79,6 +86,23 @@ def finish(row: PrivatePracticeRow, state: str, now: datetime, *, code: str | No
     row.lease_token = row.lease_until = None
     # Keep provenance and its digest, not the supplied excerpt itself, after use/revocation.
     row.sources = [{k: v for k, v in source.items() if k != "excerpt"} for source in row.sources]
+    if row.study is not None:
+        row.study = Notebook.model_validate(row.study).close(state == "verified")
+
+
+async def quarantine_studies(session: AsyncSession, now: datetime) -> None:
+    """A restored backup cannot tell us which authorizations were withdrawn later."""
+    connection = await session.connection()
+    table = PrivatePracticeRow.__tablename__
+    has_study = await connection.run_sync(lambda c: inspect(c).has_table(table) and any(
+        col["name"] == "study" for col in inspect(c).get_columns(table)
+    ))
+    if not has_study:
+        return
+    for row in await session.scalars(select(PrivatePracticeRow).where(
+        PrivatePracticeRow.study.is_not(None), PrivatePracticeRow.state.in_(ACTIVE_STATES),
+    ).with_for_update()):
+        finish(row, "cancelled", now, code="backup_restored")
 
 
 async def _load_owner(session: AsyncSession, row: PrivatePracticeRow) -> User | None:
@@ -88,11 +112,18 @@ async def _load_owner(session: AsyncSession, row: PrivatePracticeRow) -> User | 
     ).with_for_update())
 
 
-async def _snapshot(session: AsyncSession, settings: Settings) -> tuple[EffectiveConfig, dict]:
+async def _snapshot(
+    session: AsyncSession, settings: Settings, *, for_study: bool = False,
+) -> tuple[EffectiveConfig, dict]:
     cfg = await ConfigService(
         session, SecretBox(settings), test_mode_default=settings.test_mode, persona_id=settings.persona_id,
     ).effective()
     persona = await PersonaService(session).get_or_none(PersonaIdSnapshot(cfg.persona_id))
+    if for_study and persona:
+        return cfg, {
+            "name": persona.display_name, "revision": persona.revision,
+            "适用设定": persona.decision_context(purpose="agenda", audience="background", limit=2400),
+        }
     projection: dict = {
         "name": persona.display_name, "traits": fit_lines(format_traits(persona.traits_for()), 800),
     } if persona else {}
@@ -141,6 +172,11 @@ def _write_note(row: PrivatePracticeRow, result: dict) -> bool:
 
 async def perform(settings: Settings, router: ModelRouter | None, *,
                   task_id: str, phase: str, clock: Callable[[], datetime]) -> None:
+    if phase.startswith("study_"):
+        from ling.kernel.private_study import perform_study
+
+        await perform_study(settings, router, task_id=task_id, phase=phase, clock=clock)
+        return
     if phase == "expire":
         async with session_scope() as session:
             row = await session.get(PrivatePracticeRow, task_id, with_for_update=True)
@@ -155,7 +191,7 @@ async def perform(settings: Settings, router: ModelRouter | None, *,
     async with session_scope() as session:
         row = await session.get(PrivatePracticeRow, task_id, with_for_update=True)
         now = clock()
-        if row is None or row.actor_id != settings.actor_id or row.state != states[phase]:
+        if row is None or row.actor_id != settings.actor_id or row.state != states[phase] or row.study is not None:
             return
         if now >= row.ends_at or (phase == "plan" and now >= row.begins_at):
             finish(row, "expired", now)
