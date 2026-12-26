@@ -141,12 +141,12 @@ export function EmergencyStopBar({ compact = false }: EmergencyStopBarProps): Re
           {!compact ? (
             <p className="estop-bar__desc">
               {stateUnavailable
-                ? '状态文件暂不可读，已按故障闭锁暂停全部对话工具，请检查数据目录后重试。'
+                ? '暂时读不到急停状态，已暂停对话工具和新的电脑操作。请检查数据目录后重试。'
                 : globalActive
                   ? activatedLabel
-                    ? `自 ${activatedLabel} 起已阻断全部外部工具调用，仅保留纯对话回复。`
-                    : '已阻断全部外部工具调用，仅保留纯对话回复。'
-                  : '发生异常时可一键切断全部对话工具调用，即时生效，无需重启。'}
+                    ? `自 ${activatedLabel} 起已阻断新工具调用和电脑操作。已开始的输入请在本机核对。`
+                    : '已阻断新工具调用和电脑操作。已开始的输入请在本机核对。'
+                  : '全局急停会阻止新工具调用和电脑操作。只暂停一项电脑任务，请前往桌面页。'}
             </p>
           ) : null}
         </div>

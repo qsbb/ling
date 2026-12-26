@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
 import { directionState, useDirections } from './GoalDirections';
 import { explainError } from '../errors';
+import { computerTaskPath } from '../computerUse';
+import { navigate } from '../route';
 import { formatSessionTime } from '../format';
 import { watchPrivateSources } from '../privateWorks';
 import type { GoalRecord } from '../types';
@@ -14,6 +16,7 @@ const labels: Record<string, string> = {
   plan_recovered: '找回保留稿', timeout: '调用超时',
   waiting_job: '等待作业回执', job_queued: '作业已排队',
   wait_job: '等待原作业', job_receipt: '取得作业结果', restore_review: '备份恢复后待核对', succeeded: '已成功', running: '进行中',
+  already_satisfied: '编辑区已有相同内容',
   ready: '待继续', thinking: '正在考虑', completed: '已完成', paused: '已暂停', cancelled: '已停止',
   receipt: '等待交付核实', negotiation: '需要协商', review: '需要复核', expired: '已过期', children: '等待助手',
   knowledge_changed: '等待资料更新', knowledge_updated: '资料有变化', wait_elapsed: '等候时间已到',
@@ -45,9 +48,47 @@ function readChecks(form: FormData): TextCheck[] {
 function JobRequirement({ kind, required = false }: { kind: string; required?: boolean }) {
   return <label>
     <input name="require_job" type="checkbox" defaultChecked={required} />
-    {kind === 'notepad' ? '最新稿写入并核验后才能完成'
+    {kind === 'notepad' || kind === 'computer' ? '最新稿写入并核验后才能完成'
       : kind === 'desktop' ? '原作业写入并核验后才能完成' : '取得有效视频描述后才能完成'}
   </label>;
+}
+
+function fieldTitle(job: LinkedJob) {
+  return `编辑区 · ${job.name} · 授权第 ${job.revision} 版`;
+}
+
+function RevisionJob({ item }: { item: Detail }) {
+  const job = item.job_check;
+  const choose = (!job || job.kind === 'computer') && !item.interval_days && !item.external_blocked
+    && (item.source === 'owner' || item.source === 'chat');
+  const [fields, setFields] = useState<LinkedJob[]>([]);
+  const [selected, select] = useState('');
+  const [failed, setFailed] = useState(false);
+  useEffect(() => {
+    if (!choose) return;
+    let live = true;
+    work.sources().then(rows => {
+      if (live) setFields(rows.filter(j => j.ref.startsWith('computer:') && j.revision));
+    }).catch(() => { if (live) setFailed(true); });
+    return () => { live = false; };
+  }, [choose]);
+  const field = choose && fields.find(j => j.ref === selected);
+  return <>
+    {choose && fields.length > 0 && <label>关联电脑编辑区
+      <select value={selected} onChange={event => select(event.target.value)}>
+        <option value="">{job ? '保留原授权版本' : '不关联'}</option>
+        {fields.map(j => <option key={j.ref} value={j.ref}>{fieldTitle(j)}</option>)}
+      </select>
+    </label>}
+    {choose && failed && <small>暂时无法读取电脑授权，可重新打开改约面板重试。</small>}
+    {field && <>
+      <input type="hidden" name="computer_id" value={field.ref.slice('computer:'.length)} />
+      <input type="hidden" name="computer_revision" value={field.revision} />
+      <small>更新后将重新起稿。替换编辑区前还要核对原文并确认。</small>
+    </>}
+    {field ? <JobRequirement key={field.ref} kind="computer" required={job?.required ?? true} />
+      : job && <JobRequirement key="original" {...job} />}
+  </>;
 }
 
 function CheckFields({ checks = [] }: { checks?: TextCheck[] }) {
@@ -96,6 +137,7 @@ function NewWork({ done, syncVersion }: { done: () => void; syncVersion: number 
     const field = (key: string) => String(form.get(key) ?? '').trim();
     const data = { checks: readChecks(form), objective: field('objective'), requirements: field('requirements'), material: field('material'),
       delivery, job: source || null, ...(linked ? { require_job: form.has('require_job') } : {}),
+      ...(linked?.ref.startsWith('computer:') ? { job_revision: linked.revision } : {}),
       window_id: linked?.window_id || field('window') || null, goal_id: goal?.goal_id ?? null, goal_revision: goal?.revision,
       interval_days: repeat ? Number(repeat) : null, missed: field('missed') || 'once',
       due: instant(field('due')), deadline: instant(field('deadline')) };
@@ -114,18 +156,22 @@ function NewWork({ done, syncVersion }: { done: () => void; syncVersion: number 
     <label>可用资料<textarea name="material" maxLength={16000} rows={3} /></label>
     {jobs.length > 0 && <label>关联作业<select value={source} onChange={e => { setSource(e.target.value); setRepeat(''); }}>
       <option value="">不关联</option>
-      {jobs.map(j => j.ref === 'notepad:paired'
+      {jobs.map(j => j.ref.startsWith('computer:')
+        ? <option key={j.ref} value={j.ref}>{fieldTitle(j)}</option>
+        : j.ref === 'notepad:paired'
         ? <option key={j.ref} value={j.ref}>写入记事本 · {j.name}</option>
         : j.ref.startsWith('video:')
           ? <option key={j.ref} value={j.ref}>读取原视频 · {formatSessionTime(j.at)} · {j.ref.slice(-6)}</option>
           : <option key={j.ref} value={j.ref}>{j.window_id ? '视频读取' : '桌面写入'} · {formatSessionTime(j.at)} · {label(j.state)} · {j.ref.slice(-6)}</option>)}
     </select></label>}
-    {linked?.ref === 'notepad:paired'
+    {linked?.ref.startsWith('computer:')
+      ? <small>确认稿件后才会替换本机编辑区的原文，最多 12000 字符。发送给联系人仍按交付约定执行。</small>
+      : linked?.ref === 'notepad:paired'
       ? <small>每次写入前都要核对电脑和最新稿件。记事本最多写入 2000 字符。</small>
       : linked?.ref.startsWith('video:')
         ? <small>{original ? windowTitle(original) : '原私聊'} · 读取前需核对本次视频和模型。</small>
         : linked && <small>等原作业结束后继续。{linked.window_id ? '视频描述仅用于原私聊。' : '仅读取桌面执行状态。'}</small>}
-    {linked && <JobRequirement key={linked.ref} kind={linked.ref.slice(0, linked.ref.indexOf(':'))} />}
+    {linked && <JobRequirement key={linked.ref} kind={linked.ref.slice(0, linked.ref.indexOf(':'))} required={linked.ref.startsWith('computer:')} />}
     {(available.length > 0 || goal) && <label>关联方向<select name="goal"
       value={staleGoal ? 'stale' : goal?.goal_id ?? ''}
       onChange={e => selectGoal(available.find(g => g.goal_id === e.target.value))}>
@@ -164,22 +210,25 @@ function NewWork({ done, syncVersion }: { done: () => void; syncVersion: number 
 
 type Command = (action: string, data?: object) => void;
 
-const toolNames: Record<string, string> = { 'media.watch_video': '读取视频', 'desktop.write': '写入记事本', 'work.inspect': '核对稿件', 'clock.now': '查阅时间' };
+const toolNames: Record<string, string> = { 'media.watch_video': '读取视频', 'desktop.write': '写入记事本', 'computer.write': '替换选定编辑区', 'work.inspect': '核对稿件', 'clock.now': '查阅时间' };
 
 function ToolCall({ a, act }: { a: Assignment; act: Command }) {
   const proposal = a.tool_proposal;
   const desktop = a.tool === 'desktop.write';
-  const rewrite = desktop && proposal?.rewrite === true;
+  const field = a.tool === 'computer.write';
+  const rewrite = (desktop || field) && proposal?.rewrite === true;
   const video = a.tool === 'media.watch_video';
   const name = proposal?.name ?? (a.tool ? toolNames[a.tool] ?? a.tool : '工具调用');
   return <div className="work-branch">
     <strong>{name} · {label(a.state)}</strong>
     {a.state === 'approval' && <>
       {proposal ? <>
-        <p>{desktop ? '配对电脑' : video ? '视频模型' : proposal.kind.toUpperCase()} · {proposal.destination}</p>
+        <p>{field ? '本机编辑区' : desktop ? '配对电脑' : video ? '视频模型' : proposal.kind.toUpperCase()} · {proposal.destination}</p>
+        {field && <p>稿件 #{String(proposal.args.ref)} · 授权第 {String(proposal.args.revision)} 版</p>}
         {video ? <p>原私聊视频 · {String(proposal.args.evidence_id)}</p>
-          : <pre>{desktop ? String(proposal.args.text) : JSON.stringify(proposal.args, null, 2)}</pre>}
-        <small>{rewrite ? '相同文字此前已写入。确认后会再次打开记事本并写入上方原文。'
+          : <pre>{desktop || field ? String(proposal.args.text) : JSON.stringify(proposal.args, null, 2)}</pre>}
+        <small>{field ? (rewrite ? '相同文字已经写入过。确认后会再次替换当前内容。' : '将用上方原文替换编辑区全部内容并回读。')
+          : rewrite ? '相同文字此前已写入。确认后会再次打开记事本并写入上方原文。'
           : desktop ? '将在电脑上打开记事本并写入上方原文。'
           : video ? '优先使用已有描述。否则将视频抽帧发送给上方模型，可能计费。'
           : '仅允许将这些参数发送一次，外部服务可能计费。'}有效至 {formatSessionTime(a.expires_at)}</small>
@@ -187,13 +236,17 @@ function ToolCall({ a, act }: { a: Assignment; act: Command }) {
       <div className="work-actions">
         {proposal && <button className={button}
           onClick={() => act(rewrite ? 'approve_rewrite' : 'approve_tool', { target: a.id })}>
-          {rewrite ? '确认再次写入' : desktop ? '允许本次写入' : video ? '允许本次读取' : '允许本次调用'}
+          {rewrite ? '确认再次写入' : field ? '确认替换并回读' : desktop ? '允许本次写入' : video ? '允许本次读取' : '允许本次调用'}
         </button>}
         <button className={button} onClick={() => act('stop_tool', { target: a.id })}>拒绝调用</button>
       </div>
     </>}
     {a.state === 'unknown' && <p>未能核实这次调用，系统不会自动重发。</p>}
-    {desktop && a.receipt.verified && <small>已核验写入</small>}
+    {field && a.state === 'already_satisfied' && <p>未重复写入。请核对现状，必要时修订验收要求。</p>}
+    {(desktop || field) && a.receipt.verified && <small>已核验写入</small>}
+    {field && a.state === 'succeeded' && !a.receipt.verified && <small>当前无法复核原稿或授权。</small>}
+    {field && a.computer_run && <button type="button" className={button}
+      onClick={() => navigate(computerTaskPath(a.computer_run!))}>查看电脑任务</button>}
     {a.receipt.data && <details>
       <summary>查看工具结果</summary>
       {a.receipt.truncated && <small>仅显示部分结果</small>}
@@ -472,7 +525,11 @@ function Progress({ item, reload }: { item: Item; reload: () => void }) {
         {detail.waiting.until && <small>最晚等到 {formatSessionTime(detail.waiting.until)}</small>}
       </div>}
       {detail.job_check && <p className="work-branch">
-        {detail.job_check.kind === 'notepad' ? '最新稿写入' : detail.job_check.kind === 'desktop' ? '原作业写入' : '视频描述'}
+        {detail.job_check.kind === 'computer'
+          ? detail.computer_field
+            ? `编辑区 · ${detail.computer_field.name} · 授权第 ${detail.computer_field.revision} 版${detail.computer_field.ready ? '' : ' · 暂不可用'}`
+            : '原编辑区授权已失效'
+          : detail.job_check.kind === 'notepad' ? '最新稿写入' : detail.job_check.kind === 'desktop' ? '原作业写入' : '视频描述'}
         {' · '}{detail.job_check.required ? '必须核验' : '可选'}{' · '}{detail.job_check.passed ? '已通过' : '待核验'}
       </p>}
       {detail.job_result?.description && <details className="work-branch">
@@ -516,13 +573,15 @@ function Progress({ item, reload }: { item: Item; reload: () => void }) {
         event.preventDefault();
         const form = new FormData(event.currentTarget);
         act('revise', { text: revisionText, due: instant(date), checks: readChecks(form),
-          ...(detail.job_check ? { require_job: form.has('require_job') } : {}) });
+          ...(form.has('computer_id') ? { computer: { grant_id: form.get('computer_id'),
+            revision: Number(form.get('computer_revision')) } } : {}),
+          ...(detail.job_check || form.has('computer_id') ? { require_job: form.has('require_job') } : {}) });
       }}>
         <label>调整时间<input type="datetime-local" value={date} onChange={e => setDate(e.target.value)} /></label>
         <button type="button" className={button} disabled={!date} onClick={() => act('reschedule',{ due: instant(date) })}>改为此时开始</button>
         <label>修订要求和材料<textarea value={revisionText} onChange={e => revise(e.target.value)} required /></label>
         <CheckFields checks={detail.checks} />
-        {detail.job_check && <JobRequirement key={item.version} {...detail.job_check} />}
+        <RevisionJob key={item.version} item={detail} />
         {item.delivery.mode !== 'none' && <small>更新要求会撤销当前和后续的发送许可。</small>}
         <button className={button} disabled={!revisionText.trim()}>更新要求{date && '及截止时间'}</button>
       </form>}

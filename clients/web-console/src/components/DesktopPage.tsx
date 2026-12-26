@@ -912,8 +912,11 @@ export interface DesktopPageProps {
 
 export function DesktopPage({ siteUrl, pairingOnly }: DesktopPageProps): React.ReactElement {
   const location = useLocationHref();
-  const tab = new URLSearchParams(location.split('?')[1]).get('tab');
-  const { data: computer, error: computerError, refresh: refreshComputer, clear: clearComputer } = useComputerStatus();
+  const query = new URLSearchParams(location.split('?')[1]);
+  const tab = query.get('tab');
+  const target = query.get('run') ?? '';
+  const focus = tab === 'computer' && /^[A-Za-z0-9_-]{1,64}$/.test(target) ? target : undefined;
+  const { data: computer, error: computerError, refresh: refreshComputer, clear: clearComputer } = useComputerStatus(focus);
   const [status, setStatus] = useState<DesktopStatus | null>(null);
   const [initialTab, setInitialTab] = useState<'notepad' | 'computer'>();
   const section = tab === 'computer' || (!tab && initialTab === 'computer') ? 'computer' : 'notepad';
@@ -1271,7 +1274,7 @@ export function DesktopPage({ siteUrl, pairingOnly }: DesktopPageProps): React.R
           { key: 'notepad', label: '记事本' + (activeTaskOf(status.tasks) ? ' · 进行中' : ''), testid: 'desktop-notepad' },
         ]} />
       <div className="cu-tab" id="domain-panel-computer" role="tabpanel" aria-labelledby="domain-tab-computer" hidden={section !== 'computer'}>
-        <ComputerUsePanel status={computer} error={computerError} refresh={refreshComputer} siteUrl={siteUrl} devicePaused={status.paused} />
+        <ComputerUsePanel focus={focus} status={computer} error={computerError} refresh={refreshComputer} siteUrl={siteUrl} devicePaused={status.paused} />
       </div>
       <div className="cu-tab" id="domain-panel-notepad" role="tabpanel" aria-labelledby="domain-tab-notepad" hidden={section !== 'notepad'}>
       <CurrentPanel status={status} onCancel={(task) => void cancel(task)} cancelBusy={cancelBusy} />

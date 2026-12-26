@@ -68,3 +68,9 @@
   .cu-options label, .cu-stack button { min-height: 40px }
   .cu-grant .desktop-form__actions { width: 100% }
 }
+.cu-run[aria-current="true"] {
+  border-radius: 8px;
+  outline: 2px solid var(--accent);
+  outline-offset: 5px;
+  scroll-margin-block: 24px;
+}

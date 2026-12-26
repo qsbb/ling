@@ -44,6 +44,7 @@ export interface Assignment {
   local_stopped?: boolean;
   input_withheld?: boolean;
   tool?: string;
+  computer_run?: string;
   tool_proposal?: { name: string; kind: string; destination: string; args: Record<string, unknown>; rewrite?: boolean };
   state: string;
   expires_at: string;
@@ -61,7 +62,8 @@ export interface TextCheck {
 }
 export interface Detail extends Item {
   direction?: { title: string; state: string; note: string } | null;
-  job_check?: { kind: 'desktop' | 'media' | 'notepad' | 'video'; required: boolean; passed: boolean };
+  computer_field?: { name: string; revision: number; ready: boolean } | null;
+  job_check?: { kind: 'desktop' | 'media' | 'notepad' | 'video' | 'computer'; required: boolean; passed: boolean };
   job_result?: { kind: 'media' | 'desktop'; state: string; description?: string; origin?: string; verified?: boolean };
   checks?: TextCheck[];
   check_results?: (TextCheck & { passed: boolean })[];
@@ -91,6 +93,7 @@ export interface Options {
 }
 export interface LinkedJob {
   name?: string;
+  revision?: number;
   ref: string;
   window_id?: string;
   state: string;

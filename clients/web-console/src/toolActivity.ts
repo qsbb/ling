@@ -23,6 +23,7 @@ export interface ToolEvent {
   at: string;
   scope: ToolScope | null;
   steps: ToolStep[];
+  computer?: 'manual' | 'life' | 'work';
   review?: boolean;
 }
 

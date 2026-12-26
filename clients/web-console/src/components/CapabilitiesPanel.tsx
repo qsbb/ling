@@ -1,5 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { api } from '../api';
+import { computerTaskPath, purposes } from '../computerUse';
+import { navigate } from '../route';
 import type { LegacyLimit, ToolActivity, ToolEvent, ToolScope, ToolStep } from '../toolActivity';
 import { ChevronIcon, RefreshIcon } from './Icons';
 import { PersonaFeed } from './persona/PersonaFeed';
@@ -12,7 +14,7 @@ const limits: Record<LegacyLimit, string> = {
   tools_enabled: '对话工具', browser_search_enabled: '公开网页浏览', bilibili_search_enabled: 'B 站搜索',
 };
 const labels: Record<string, string> = {
-  work_manage: '处理持续事项', 'clock.now': '查看时间', 'web.search': '查找公开资料', 'knowledge.search': '查阅本地资料',
+  computer_use: '电脑操作', work_manage: '处理持续事项', 'clock.now': '查看时间', 'web.search': '查找公开资料', 'knowledge.search': '查阅本地资料',
   'web.read': '阅读网页正文', 'media.sample_frames': '理解视频采样帧',
   'memory.experience': '核对原话', 'memory.shared_arrangement': '查看本群约定',
   memory_current_fact: '核对近况', memory_source: '查阅记忆来源', 'media.watch_video': '观看视频',
@@ -20,6 +22,8 @@ const labels: Record<string, string> = {
   unoffered: '请求未开放的工具', plugin: '调用扩展工具', mcp: '调用 MCP 工具',
 };
 const states: Record<string, string> = {
+  queued: '已排队', running: '执行中', paused: '已暂停', stopping: '正在停止',
+  already_satisfied: '原本已满足', incomplete: '未完成',
   succeeded: '已完成', failed: '未成功', empty: '没有找到结果', unknown: '结果待核实', timeout: '请求超时',
   rejected: '未执行', skipped: '已跳过', cancelled: '已取消', expired: '已过期', blocked: '受限',
   awaiting_confirmation: '待确认', denied: '已拒绝', submitted: '已提交', observed: '已读取', dispatching: '正在提交',
@@ -84,7 +88,7 @@ function Recent({ item, busy, change, decide }: {
         <span className="tool-event__stamp" aria-hidden="true">{main.recall ? '撤' : title[0]}</span>
         <span className="tool-event__text">
           <strong>{title}</strong>
-          <small><time dateTime={item.at}>{time.format(new Date(item.at))}</time> · {location(scope)}</small>
+          <small><time dateTime={item.at}>{time.format(new Date(item.at))}</time> · {item.computer ? purposes[item.computer] : location(scope)}</small>
         </span>
         <span className="tool-event__result" data-ok={last.status === 'succeeded' && !last.result && !mixed}>
           {mixed ? '查看经过' : result(last)}
@@ -93,6 +97,9 @@ function Recent({ item, busy, change, decide }: {
       </summary>
       <div className="tool-event__body">
         <ol>{steps.map((step, i) => <li key={i}>{description(step)}</li>)}</ol>
+        {item.computer && <footer>
+          <button type="button" onClick={() => navigate(computerTaskPath(item.id))}>查看电脑任务</button>
+        </footer>}
         {item.review && <McpReview id={item.id} busy={busy} decide={decide}/>}
         {scope && !scope.group && <footer>
           <span>会话 {scope.window_id.slice(-6)} · 联网搜索与第三方插件</span>

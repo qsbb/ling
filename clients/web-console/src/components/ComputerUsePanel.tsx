@@ -1,4 +1,4 @@
-import { useCallback, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { ApiError } from '../api';
 import {
   actionNames, checks, computer, computerError, grantName, modes, purposes,
@@ -10,7 +10,7 @@ import { isoToLocalInput, localInputToIso, sinceText } from '../desktop';
 import { newRequestId } from '../desktop-polling';
 import './computerUse.css';
 
-export function useComputerStatus() {
+export function useComputerStatus(focus?: string) {
   const [data, setData] = useState<ComputerStatus | null>(null);
   const [error, setError] = useState('');
   const ticket = useRef(0);
@@ -22,7 +22,7 @@ export function useComputerStatus() {
   const refresh = useCallback(async (signal?: AbortSignal) => {
     const id = ++ticket.current;
     try {
-      const status = await computer.status(signal);
+      const status = await computer.status(signal, focus);
       if (id !== ticket.current || signal?.aborted) return;
       setData(status);
       setError('');
@@ -37,7 +37,7 @@ export function useComputerStatus() {
       });
       setError(computerError(err));
     }
-  }, []);
+  }, [focus]);
   return { data, error, refresh, clear };
 }
 
@@ -185,12 +185,20 @@ function StartForm({ grants, busy, start }: {
   </form>;
 }
 
-function RunCard({ run, available, busy, onCommand }: {
+function RunCard({ run, selected, available, busy, onCommand }: {
   run: UseRun;
+  selected: boolean;
   available: boolean;
   busy: boolean;
   onCommand: (kind: UseCommand) => void;
 }) {
+  const card = useRef<HTMLElement>(null);
+  useEffect(() => {
+    if (selected) {
+      card.current?.focus({ preventScroll: true });
+      card.current?.scrollIntoView({ block: 'center' });
+    }
+  }, [selected, run.id]);
   const waiting = run.decision;
   const live = run.state !== 'ended' && run.state !== 'stopping';
   const decision = {
@@ -198,7 +206,8 @@ function RunCard({ run, available, busy, onCommand }: {
     review: ['请在电脑上确认目标是否已经完成。', '我已验收'],
     uncertain: ['上一次输入可能已生效。请先在本机查证，继续后可能再次写入。', '已查证，允许继续'],
   };
-  return <article className="cu-run" data-state={run.state}>
+  return <article ref={card} tabIndex={-1} className="cu-run" data-state={run.state}
+    aria-current={selected ? 'true' : undefined}>
     <div className="desktop-card__head">
       <strong>{run.goal}</strong><span className="cu-status" data-alert={!!waiting || run.outcome === 'unresolved'}>{resultOf(run)}</span>
     </div>
@@ -225,7 +234,8 @@ function RunCard({ run, available, busy, onCommand }: {
   </article>;
 }
 
-export function ComputerUsePanel({ status, error, refresh, siteUrl, devicePaused }: {
+export function ComputerUsePanel({ status, error, refresh, siteUrl, devicePaused, focus }: {
+  focus?: string;
   status: ComputerStatus | null;
   error: string;
   refresh: () => Promise<void>;
@@ -267,12 +277,14 @@ export function ComputerUsePanel({ status, error, refresh, siteUrl, devicePaused
     && g.scope.scope_ref === scope.scope_ref));
   const state = !scope ? '等待共享' : !status.ready ? '桌面不可用' : status.taken ? '本机接管中'
     : devicePaused || status.paused ? '已暂停接收' : '已连接';
-  const row = (run: UseRun) => <RunCard key={run.id} run={run}
+  const row = (run: UseRun) => <RunCard key={run.id} run={run} selected={focus === run.id}
     available={!devicePaused && grants.some(g => g.id === run.grant_id && g.available)}
     busy={busy === run.id} onCommand={kind => void send(run.id, () => computer.command(run,kind))} />;
   return <div className="cu-stack" data-testid="computer-use">
     {error && <div className="banner banner--error" role="alert">{error}</div>}
     {issue && <div className="banner banner--error" role="alert">{issue}</div>}
+    {focus && !error && !runs.some(run => run.id === focus) &&
+      <p role="status" className="desktop-card__note">当前无法查看指定的电脑任务。</p>}
     {pending.length > 0 && <section className="desktop-card" aria-label="当前电脑任务">
       <h2 className="desktop-card__title">当前任务</h2>
       {pending.map(row)}

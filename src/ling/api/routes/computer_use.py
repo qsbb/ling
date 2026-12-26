@@ -36,7 +36,8 @@ async def paired(db, settings):
 
 @router.get("/computer")
 async def status(
-    request: Request, response: Response, db: DbSession, auth: OwnerAuth, settings: SettingsDep
+    request: Request, response: Response, db: DbSession, auth: OwnerAuth, settings: SettingsDep,
+    focus: c.Ref | None = None,
 ) -> c.Status:
     response.headers["Cache-Control"] = "no-store"
     device = await lock_device(db, settings.actor_id)
@@ -52,7 +53,7 @@ async def status(
             cu.Run.actor_id == settings.actor_id,
             cu.Grant.owner == auth.user.id,
         )
-        .order_by((cu.Run.state == "ended"), cu.Run.created_at.desc())
+        .order_by((cu.Run.id == focus).desc(), cu.Run.state == "ended", cu.Run.created_at.desc())
         .limit(20)
     )
     link = (device.computer_link or {}) if device else {}

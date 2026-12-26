@@ -84,8 +84,10 @@ const root = '/v1/desktop/computer';
 function body(method: string, data: object) {
   return { method, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(data) };
 }
+export const computerTaskPath = (id: string) => '/desktop?tab=computer&run=' + encodeURIComponent(id);
 export const computer = {
-  status: (signal?: AbortSignal) => request<ComputerStatus>(root, { signal, cache: 'no-store' }),
+  status: (signal?: AbortSignal, focus?: string) =>
+    request<ComputerStatus>(focus ? root + '?focus=' + encodeURIComponent(focus) : root, { signal, cache: 'no-store' }),
   save: (id: string, data: SaveGrant) =>
     request<UseGrant>(`${root}/grants/${encodeURIComponent(id)}`, body('PUT', data)),
   revoke: (id: string) =>

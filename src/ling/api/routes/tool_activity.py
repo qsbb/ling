@@ -13,6 +13,7 @@ from ling.api.guards import OwnerAuth, OwnerWrite
 from ling.api.routes.settings import PublishBody, publish
 from ling.audit import audit_event
 from ling.contracts.v1 import ErrorCode
+from ling.infra.computer_use import ComputerGrant, ComputerRun
 from ling.infra.models import (
     ActivityRow,
     Operation,
@@ -107,6 +108,44 @@ def _independent_steps(receipts: list) -> tuple[datetime | None, list[dict]]:
     return at, steps
 
 
+def _computer_status(state: str, outcome: str, reason: str) -> str:
+    if state == "ended":
+        if reason in ("stopped", "rejected"):
+            return "unknown" if outcome == "unresolved" else "cancelled"
+        return {
+            "achieved": "succeeded", "explored": "observed", "unresolved": "unknown",
+            "already_satisfied": "already_satisfied",
+        }.get(outcome, "incomplete")
+    if state == "waiting":
+        return "pending" if reason == "input_busy" else "awaiting_confirmation"
+    return state if state in {"paused", "running", "queued", "stopping"} else "unknown"
+
+
+async def _computer_events(session, actor, user):
+    # Select only lifecycle facts. Neither the goal, scope label, draft, decision
+    # nor the native observation belongs in a generic tools view.
+    run = ComputerRun
+    window = run.binding["window_id"].as_string()
+    readable = select(Window.id).where(*_visible(actor), Window.subject_id == user.subject_id)
+    rows = await session.execute(
+        select(run.id, run.source, run.updated_at, run.state, run.outcome, run.reason)
+        .join(ComputerGrant, run.grant_id == ComputerGrant.id)
+        .where(
+            run.actor_id == actor, ComputerGrant.actor_id == actor,
+            ComputerGrant.owner == user.id, run.source.in_(("manual", "life", "work")),
+            window.is_(None) | window.in_(readable),
+        )
+        .order_by(run.updated_at.desc()).limit(50)
+    )
+    return [
+        {
+            "id": key, "at": at, "scope": None, "computer": source,
+            "steps": [{"tool": "computer_use", "status": _computer_status(state, outcome, reason)}],
+        }
+        for key, source, at, state, outcome, reason in rows
+    ]
+
+
 @router.get("")
 async def activity(auth: OwnerAuth, session: DbSession, settings: SettingsDep, config: ConfigDep) -> dict:
     actor = settings.actor_id
@@ -115,7 +154,7 @@ async def activity(auth: OwnerAuth, session: DbSession, settings: SettingsDep, c
     paused = (await session.execute(select(*scope).where(
         *_visible(actor), Window.external_tools_paused.is_(True), Window.visibility != GROUP_VISIBILITY,
     ).order_by(Window.updated_at.desc()))).all()
-    events = []
+    events = await _computer_events(session, actor, auth.user)
     mcp_turns: set[str] = set()
     operations = await session.execute(select(*scope, Operation)
         .join_from(Operation, Window, Window.id == Operation.payload["source"].as_string())

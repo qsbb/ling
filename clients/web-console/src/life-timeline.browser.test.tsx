@@ -1320,6 +1320,143 @@ for (const valid of [true, false]) {
   }, TIMEOUT);
 }
 
+
+for (const width of [1440, 390]) {
+  it('电脑事项核稿、关联授权版本并定向暂停，宽度 ' + width, async ctx => {
+    if (skip(ctx)) return;
+    const page = await openRoute('/world', { width, height: 900 }, 'life-presence');
+    page.setDefaultTimeout(6500);
+    const fromChat = width === 390;
+    const sample = '东岸渡口 · 图例第三稿\n保留换行与两个  空格。';
+    const field = { name: '渡口说明', ref: 'computer:field_a', state: 'available', revision: 3, at: NOW };
+    const edits: Record<string, unknown>[] = [];
+    const actions: Record<string, unknown>[] = [];
+    const focused: (string | null)[] = [];
+    let linked = false;
+    let approved = false;
+    await page.route('**/v1/work**', async route => {
+      const req = route.request();
+      const path = new URL(req.url()).pathname;
+      if (path === '/v1/work-sources') return route.fulfill(json([field]));
+      if (path === '/v1/work-windows' || path.endsWith('/events')) return route.fulfill(json([]));
+      if (req.method() === 'POST') {
+        const data = req.postDataJSON();
+        edits.push(data);
+        if (data.action === 'approve_tool') approved = true;
+        else linked = true;
+      }
+      const item = {
+        id: 'map', version: approved ? 14 : linked ? 13 : 5, revision: linked && fromChat ? 2 : 1,
+        source: fromChat ? 'chat' : 'owner', objective: '填写渡口说明', state: linked ? 'tool' : 'ready',
+        delivery: { mode: 'none', state: 'none' }, spent: 4, budget: 32,
+      };
+      if (req.method() === 'POST') return route.fulfill(json(item, path === '/v1/work' ? 202 : 200));
+      if (path === '/v1/work') return route.fulfill(json(linked || fromChat ? [item] : []));
+      return route.fulfill(json({ ...item, plan: [], requirements: '',
+        computer_field: linked ? { name: field.name, revision: 3, ready: true } : undefined,
+        job_check: linked ? { kind: 'computer', required: true, passed: false } : undefined,
+        attempts: linked ? [{
+          id: 'call_a', runner: 'tool', tool: 'computer.write', receipt: {}, expires_at: NOW,
+          state: approved ? 'waiting_job' : 'approval', computer_run: approved ? 'run_a' : undefined,
+          tool_proposal: approved ? null : { name: '替换选定编辑区', kind: 'computer', destination: field.name,
+            args: { text: sample, ref: 7, revision: 3 } },
+        }] : [],
+      }));
+    });
+    const scope = { scope_ref: 'selected', kind: 'field', label: '渡口说明', actions: ['set_value'] };
+    await page.route('**/v1/desktop**', async route => {
+      const req = route.request();
+      const url = new URL(req.url());
+      if (url.pathname === '/v1/desktop') return route.fulfill(json({ paused: false, tasks: [],
+        device: { name: '演示电脑', state: 'ready', last_seen_at: NOW, notepad_ready: false } }));
+      if (url.pathname === '/v1/desktop/autonomy') return route.fulfill(json({ enabled: false }));
+      if (req.method() === 'POST') actions.push({ ...req.postDataJSON(), path: url.pathname });
+      const runs = ['run_b', 'run_a'].map(id => ({
+        id, goal: id === 'run_a' ? '事项稿件' : '另一项任务', source: 'work', check: 'value',
+        state: id === 'run_a' && actions.length ? 'paused' : 'queued', scope: scope.label,
+        grant_id: 'field_a', revision: 4, seq: 0, reason: '', outcome: '', decision: null,
+        summary: '尚未取得可核实结果', created_at: NOW, updated_at: NOW,
+      }));
+      if (req.method() === 'POST') return route.fulfill(json(runs[1]));
+      focused.push(url.searchParams.get('focus'));
+      return route.fulfill(json({ connected: true, ready: true, taken: false, paused: false, scope, runs,
+        action_model: { key: 'a', label: '动作模型' }, vision_model: null,
+        grants: [{ id: 'field_a', revision: 3, purposes: ['work'], mode: 'field', available: true, scope }] }));
+    });
+    await page.getByText('持续事项', { exact: true }).click();
+    const panel = page.locator('.work-panel');
+    const press = (name: string) => panel.getByRole('button', { name, exact: true }).click();
+    if (fromChat) {
+      await panel.getByRole('button', { name: /填写渡口说明/ }).click();
+      await press('改约与控制');
+      await panel.getByLabel('修订要求和材料').fill('核对后写入编辑区');
+      await panel.getByLabel('关联电脑编辑区').selectOption(field.ref);
+      expect(await panel.getByLabel('最新稿写入并核验后才能完成').isChecked()).toBe(true);
+      await press('更新要求');
+      await expect.poll(() => edits[0]).toMatchObject({ action: 'revise', expected: 5,
+        computer: { grant_id: 'field_a', revision: 3 }, require_job: true });
+    } else {
+      await press('新建事项');
+      await panel.getByLabel('想交给她的事').fill('填写渡口说明');
+      await panel.getByLabel('关联作业').selectOption(field.ref);
+      expect(await panel.getByLabel('周期').isDisabled()).toBe(true);
+      await press('登记事项');
+      await expect.poll(() => edits[0]).toMatchObject({ job: field.ref, job_revision: 3, require_job: true });
+      await panel.getByRole('button', { name: /填写渡口说明/ }).click();
+    }
+    await panel.getByText(/稿件 #7 · 授权第 3 版/).waitFor();
+    expect(await panel.locator('pre').textContent()).toBe(sample);
+    expect(await panel.evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
+    await press('确认替换并回读');
+    await panel.getByText('替换选定编辑区 · 等待作业回执').waitFor();
+    expect(edits[1]).toMatchObject({ expected: 13, action: 'approve_tool', target: 'call_a' });
+    expect(await panel.getByText(/已核验写入/).count()).toBe(0);
+    await press('查看电脑任务');
+    const active = page.locator('.cu-run[aria-current="true"]');
+    await active.getByText('事项稿件').waitFor();
+    expect(focused[0]).toBe('run_a');
+    expect(await active.innerText()).not.toContain(sample);
+    await active.getByRole('button', { name: '暂停任务' }).click();
+    await active.getByRole('button', { name: '继续任务' }).waitFor();
+    expect(actions).toHaveLength(1);
+    expect(actions[0]).toMatchObject({ kind: 'pause', path: '/v1/desktop/computer/runs/run_a/commands' });
+    expect(await page.locator('.cu-run[data-state="queued"]').textContent()).toContain('另一项任务');
+    expect(await active.evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
+  }, TIMEOUT);
+}
+
+it('电脑事项使用独立设置，能力页只显示任务类型与结果', async ctx => {
+  if (skip(ctx)) return;
+  const page = await openRoute('/extensions?tab=capabilities', { width: 390, height: 860 }, 'extensions-page');
+  page.setDefaultTimeout(6500);
+  let saved: string[] = [];
+  await page.route('**/v1/agent-runners**', async route => {
+    const req = route.request();
+    if (req.method() === 'PUT') {
+      saved = req.postDataJSON().background_tools;
+      return route.fulfill(json({ revision: 2, options: req.postDataJSON() }));
+    }
+    return route.fulfill(json({ revision: 1, options: { enabled: true, background_tools: ['desktop'],
+      internal: false, runners: [], budget: 32 }, bindings: {} }));
+  });
+  await page.route('**/v1/settings/tool-activity', route => route.fulfill(json({
+    revision: 1, limits: [], legacy: [], events: [{ id: 'run_a', computer: 'work', at: NOW, scope: null,
+      steps: [{ tool: 'computer_use', status: 'already_satisfied' }] }],
+  })));
+  await page.getByLabel('刷新工具活动').click();
+  await page.locator('.tool-event').getByText(/电脑操作/).first().click();
+  await page.locator('.tool-event').getByText(/持续事项/).first().waitFor();
+  await page.locator('.tool-event').getByText(/原本已满足/).first().waitFor();
+  await page.locator('.tool-event').getByRole('button', { name: '查看电脑任务' }).waitFor();
+  await page.getByText('持续事项与助手', { exact: true }).click();
+  const settings = page.locator('.work-settings');
+  expect(await settings.getByLabel('记事本写入').isChecked()).toBe(true);
+  expect(await settings.getByLabel('固定编辑区写入').isChecked()).toBe(false);
+  await settings.getByLabel('固定编辑区写入').check();
+  await settings.getByRole('button', { name: '保存设置' }).click();
+  await expect.poll(() => saved).toEqual(['desktop', 'computer']);
+}, TIMEOUT);
+
 it('持续事项选定配对电脑后必须可见原稿和设备，接收队列并不等于验证', async ctx => {
   if (skip(ctx)) return;
   const page = await openRoute('/world', { width: 375, height: 840 }, 'life-presence');
