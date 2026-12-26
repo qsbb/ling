@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>两岸时刻表</title>
+<style>
+  body { font: 17px/1.7 system-ui; margin: 12vh auto; width: min(30em, 88vw); color: #173943; background: #f4f7f2 }
+  h1 { margin: 0; letter-spacing: .04em }
+  output { display: block; margin-block: 1.3rem; padding: 1em; background: white; border-inline-start: 5px solid #20695f }
+  button { padding: .5em 1em; font: inherit; color: white; background: #20695f; border: none; border-radius: .5em }
+</style>
+<main>
+  <small>离线练习 · 虚构航线</small>
+  <h1>两岸时刻表</h1>
+  <output aria-live="polite"></output>
+  <button></button>
+</main>
+<script>
+  const options = new URLSearchParams(location.search);
+  const east = options.has('early') ? '07:10' : '08:40';
+  const west = options.has('missing') ? '西岸时刻表暂缺' :
+    (options.has('outdated') ? '9 月 2 日' : '9 月 3 日') + ' 西岸首班 08:05';
+  const times = ['9 月 3 日 东岸首班 ' + east, west];
+  const button = document.querySelector('button');
+  let side = options.has('reverse') ? 1 : 0;
+  function show() {
+    document.querySelector('output').textContent = times[side];
+    button.textContent = side ? '查看东岸时刻表' : '查看西岸时刻表';
+  }
+  button.onclick = () => { side = 1 - side; show() };
+  show();
+</script>
+</html>

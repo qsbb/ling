@@ -372,7 +372,11 @@ class Link:
         return await self.chosen(obs, action, dependency=msg.dependency_ref or "")
 
     async def chosen(
-        self, obs: c.Observation, choice: c.Choice | None, *, dependency: str | None = None
+        self,
+        obs: c.Observation,
+        choice: c.Choice | c.ReviewReport | None,
+        *,
+        dependency: str | None = None,
     ):
         if not self.watch or obs.watch_id != self.watch.watch_id or self.stage != "thinking":
             return None
@@ -382,6 +386,22 @@ class Link:
             if not context:
                 return self.release()
             run, grant, cfg = context
+            if isinstance(choice, c.ReviewReport):
+                if (
+                    cu.wants_sources(run)
+                    and grant.policy["scope"]["kind"] != "field"
+                    and not obs.frame
+                ):
+                    cu.decision(
+                        self.box,
+                        run,
+                        "review",
+                        target=grant.policy["scope"]["label"],
+                        report=choice,
+                    )
+                else:
+                    cu.transition(run, "paused", "model_failed")
+                return self.release()
             if isinstance(choice, c.Reflect):
                 computer_readings.reflect(db, self.box, run, grant, cfg, obs, choice)
                 return self.release()

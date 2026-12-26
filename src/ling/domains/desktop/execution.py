@@ -494,7 +494,7 @@ def finish_choice(db, box, run, grant, choice: c.Read) -> None:
     elif choice.kind == "finish":
         if run.check == "explore" and run.evidence.get("seen"):
             cu.end(db, run, "finished", "explored")
-        elif run.check == "review":
+        elif run.check == "review" and not cu.wants_sources(run):
             cu.decision(box, run, "review", target=grant.policy["scope"]["label"])
         else:
             cu.transition(run, "paused", "missing_evidence")

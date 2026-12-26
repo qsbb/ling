@@ -173,6 +173,7 @@ class NewRun(Strict):
     goal: Goal
     check: Check
     value: Text | None = None
+    review_sources: StrictBool = False
 
     @model_validator(mode="after")
     def has_value(self) -> Self:
@@ -278,6 +279,19 @@ class PointerPreview(Strict):
     points: Annotated[list[Point], Field(min_length=1, max_length=256)]
 
 
+class ControlExcerpt(Strict):
+    step: Literal["previous", "current"]
+    field: Literal["name", "value"]
+    text: str
+
+
+class ReviewReport(Strict):
+    """Only the interpretation is model-written. Excerpts are selected by the server."""
+
+    conclusion: Goal
+    sources: Annotated[list[ControlExcerpt], Field(min_length=1)]
+
+
 class DecisionView(Strict):
     id: str
     kind: Literal["input", "review", "uncertain", "question"]
@@ -286,6 +300,7 @@ class DecisionView(Strict):
     target: str
     text: str | None = None
     pointer: PointerPreview | None = None
+    report: ReviewReport | None = None
 
 
 class PriorAction(Strict):
@@ -310,6 +325,7 @@ class RunView(Strict):
     revision: int
     goal_rev: Count = 1
     previous_action: PriorAction | None = None
+    review_sources: bool = False
     release: Literal["pending", "unconfirmed"] | None = None
     artifact: ArtifactView | None = None
     seq: int

@@ -61,6 +61,7 @@ def project(view: c.RunView, v2: bool) -> c.RunView:
         view.release = None
     if not v2 and (
         view.check == "artifact"
+        or view.review_sources
         or (view.source == "work" and view.check != "value")
         or (view.decision and view.decision.kind == "question")
     ):
@@ -294,11 +295,13 @@ async def start(
     auth: OwnerWrite,
     settings: SettingsDep,
 ) -> c.RunView:
-    v2 = negotiate(request, response, required=body.check == "artifact")
+    v2 = negotiate(request, response, required=body.check == "artifact" or body.review_sources)
     device = await paired(db, settings)
     cfg = await solitude.config(db, settings)
     box = request.app.state.secret_box
-    binding = {"owner": auth.user.id}
+    binding: dict = {"owner": auth.user.id}
+    if body.review_sources:
+        binding["review_sources"] = True
     run = await cu.start(
         db,
         device,
@@ -366,7 +369,11 @@ async def command(
     v2 = negotiate(
         request,
         response,
-        required=(run.check == "artifact" or (run.source == "work" and run.check != "value"))
+        required=(
+            run.check == "artifact"
+            or cu.wants_sources(run)
+            or (run.source == "work" and run.check != "value")
+        )
         and body.kind not in {"pause", "stop"},
     )
     problem = ""
@@ -392,7 +399,7 @@ async def change_goal(
     settings: SettingsDep,
 ) -> c.RunView:
     device, run, grant = await owned_run(db, settings.actor_id, auth.user.id, key)
-    negotiate(request, response, required=run.check == "artifact")
+    negotiate(request, response, required=run.check == "artifact" or cu.wants_sources(run))
     box = request.app.state.secret_box
     problem = await computer_use.problem(
         db, settings, device, run, grant, await solitude.config(db, settings)

@@ -13,7 +13,8 @@ async function main() {
     const page = await browser.newPage({offline: true, acceptDownloads: true,
       viewport: {width: flags.includes("reverse") ? 700 : 980, height: 800}});
     page.setDefaultTimeout(3000);
-    const input = pathToFileURL(join(__dirname, "ferry.html"));
+    const timetable = new URLSearchParams(flags).has("timetable");
+    const input = pathToFileURL(join(__dirname, timetable ? "timetable.html" : "ferry.html"));
     input.search = flags;
     await page.goto(input.href);
     let outputs = 0;

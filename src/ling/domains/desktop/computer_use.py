@@ -395,6 +395,14 @@ async def start(
     mode = grant.policy["mode"]
     if (
         (req.check == "value") != (req.value is not None)
+        or (
+            req.binding.get("review_sources")
+            and (
+                req.source != "manual"
+                or req.check != "review"
+                or grant.policy["scope"]["kind"] == "field"
+            )
+        )
         or (req.check == "value" and mode != "field")
         or (req.check == "copy" and (mode != "operate" or not grant.policy["scope"]["verify_copy"]))
         or (
@@ -498,6 +506,14 @@ def release_status(device: Device | None, run: Run) -> str | None:
     return "unconfirmed"
 
 
+def wants_sources(run: Run) -> bool:
+    return (
+        run.source == "manual"
+        and run.check == "review"
+        and run.binding.get("review_sources") is True
+    )
+
+
 def view(
     box: SecretBox,
     run: Run,
@@ -524,7 +540,12 @@ def view(
     if available:
         if run.source == "manual" and run.sealed:
             goal = unseal(box, run)["goal"]
-        if run.decision and not run.decision.get("approved") and (not commission or focused):
+        # Questions and input previews can quote the same window text as a report.
+        if (
+            run.decision
+            and not run.decision.get("approved")
+            and (focused or not (commission or wants_sources(run)))
+        ):
             if commission and run.sealed:
                 goal = unseal(box, run)["goal"]
             preview = c.DecisionView.model_validate_json(box.decrypt(run.decision["preview"]))
@@ -541,6 +562,7 @@ def view(
             outcome=run.outcome,
             revision=run.revision,
             goal_rev=run.evidence.get("goal_rev", 1),
+            review_sources=wants_sources(run),
             artifact=artifact_view(run, grant)
             if available and grant and run.check == "artifact"
             else None,
@@ -567,11 +589,19 @@ def decision(
     detail: str = "",
     text: str | None = None,
     pointer: c.PointerPreview | None = None,
+    report: c.ReviewReport | None = None,
     pending: dict | None = None,
 ) -> None:
     key = new_id("decision")
     preview = c.DecisionView(
-        id=key, kind=kind, target=target, action=action, detail=detail, text=text, pointer=pointer
+        id=key,
+        kind=kind,
+        target=target,
+        action=action,
+        detail=detail,
+        text=text,
+        pointer=pointer,
+        report=report,
     )
     run.decision = {
         "id": key,

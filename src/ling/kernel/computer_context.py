@@ -5,7 +5,9 @@ from __future__ import annotations
 import json
 import re
 from dataclasses import dataclass
-from typing import Any
+from typing import Annotated, Any, Literal
+
+from pydantic import Field
 
 from ling.contracts import computer_use as c
 from ling.ports.model import ChatMessageIn
@@ -44,7 +46,7 @@ def after_picture(payload: dict[str, Any], offered: list[str]) -> None:
             actionable.append(current)
         else:
             # A retained reading may still refer to a non-interactive label.
-            if "reflect" not in offered:
+            if "reflect" not in offered and "report" not in offered:
                 current.pop("target_ref", None)
             current.pop("actions", None)
             display.append(current)
@@ -140,3 +142,85 @@ class Previous:
             ChatMessageIn(role="user", content=json.dumps(previous, ensure_ascii=False)),
             ChatMessageIn(role="assistant", content=json.dumps(self.action, ensure_ascii=False)),
         )
+
+
+def excerpts(
+    controls: list[dict[str, Any]], previous: Previous | None
+) -> dict[str, c.ControlExcerpt]:
+    """Only displayed fields can be quoted. A value gets its own non-actionable alias."""
+    result: dict[str, c.ControlExcerpt] = {}
+    if previous:
+        for item in previous.labels:
+            if item["name"].strip():
+                result[item["target_ref"]] = c.ControlExcerpt(
+                    step="previous", field="name", text=item["name"]
+                )
+    reserved = {t["target_ref"] for t in controls}
+    for number, item in enumerate(controls, 1):
+        if item["name"].strip():
+            result[item["target_ref"]] = c.ControlExcerpt(
+                step="current", field="name", text=item["name"]
+            )
+        if item["value"].strip():
+            while f"v{number}" in reserved:
+                number += len(controls)
+            alias = f"v{number}"
+            result[alias] = c.ControlExcerpt(step="current", field="value", text=item.pop("value"))
+            item["value_ref"] = alias
+    return result
+
+
+def for_review(
+    payload: dict[str, Any],
+    sources: dict[str, c.ControlExcerpt],
+    previous: Previous | None,
+    *,
+    can_invoke: bool,
+) -> None:
+    now = {ref: t.text for ref, t in sources.items() if t.step == "current"}
+    if not previous:
+        payload["原文编号"] = now
+        payload["验收依据"] = (
+            "先核对目标要求查看的每一项。未打开的页面不代表资料缺失。"
+            "如果还需查看且有相应按钮，用 invoke 打开。已有足够依据或确实缺资料时用 report，"
+            "只引用与目标相关的原文，说明判断和无法确认的部分。"
+            if can_invoke
+            else "只引用界面实际显示的有关原文，用 report 说明能确认与不能确认的部分。"
+        )
+        return
+    # Keep the actual action and labels beside the new reading. Never replay old
+    # controls as actionable. The two source maps have disjoint keys.
+    payload["可用操作"] = payload.pop("动作")
+    payload["可操作的控件"] = [item for item in payload.pop("控件") if item["actions"]]
+    payload["上一步已做"] = previous.action
+    payload["原目标"] = payload.pop("目标")
+    payload["上一步读到的原文（只可引用）"] = {
+        ref: t.text for ref, t in sources.items() if t.step == "previous"
+    }
+    payload["本次读到的原文"] = now
+    payload["本步选择"] = (
+        "请先回答原问题。根据上一步和本次的原文，尽量用 report 引用已有依据，给出判断。"
+        "如仍需补充，可继续操作。"
+        "需要对照不同的资料时，sources 分别引用各份相关原文，缺页提示也可以引用。"
+        "先简述所见，再给出一个结论，不必写编号。"
+    )
+
+
+class Report(c.Strict):
+    """Names a subset of this request's excerpts. Never accepts a proposed quote."""
+
+    kind: Literal["report"]
+    sources: Annotated[list[c.Ref], Field(min_length=1)]
+    conclusion: c.Goal
+
+    def resolve(self, available: dict[str, c.ControlExcerpt]) -> c.ReviewReport:
+        if len(set(self.sources)) != len(self.sources) or any(
+            ref not in available for ref in self.sources
+        ):
+            raise ValueError("引用的控件文字已失效或重复")
+        report = c.ReviewReport(
+            conclusion=self.conclusion, sources=[available[ref] for ref in self.sources]
+        )
+        if len(report.model_dump_json().encode()) > c.MAX_TEXT_FRAME:
+            raise ValueError("摘录超出单次文字传输范围")
+        return report
