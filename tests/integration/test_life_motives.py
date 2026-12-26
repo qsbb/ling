@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 
@@ -53,6 +54,30 @@ async def _visible(env):
     assert response.status_code == 200, response.text
     assert response.json()["enabled"]
     return {row["text"]: row for row in response.json()["items"]}
+
+
+async def test_gap_explains_only_executable_choices_with_the_current_targets(logged_in, motive_gap, route):
+    async def ask(answer):
+        wire = await motive_gap(answer)
+        data = json.loads(route.last_observation)
+        prompt = wire.removesuffix(route.last_observation)
+        examples = [json.loads(sample) for sample in re.findall(r'\{[^{}]*"decision"[^{}]*\}', prompt)]
+        assert {a["decision"] for a in examples} == set(data["allowed"])
+        assert all(isinstance(a["basis"], list) for a in examples)
+        return {a["decision"]: a for a in examples}
+
+    start = await ask({"decision": "keep", "basis": [], "note": FIRST})
+    assert "keep" in start and "revise" not in start and "choose" not in start
+    saved = await ask({"decision": "remember_motive", "basis": ["n1"], "note": SECOND})
+    assert "keep" not in saved and saved["revise"]["ref"] == "n1"
+    assert "revise_motive" not in saved
+    _desk(logged_in)
+    # Even with an unambiguous target, don't silently infer a missing ref.
+    choices = await ask({"decision": "revise", "basis": ["n1"], "note": "未指明是哪一件"})
+    assert choices["revise_motive"]["ref"] == "m1" and choices["revise"]["ref"] == "n1"
+    assert choices["write_motive"]["ref"] == "mw1" and choices["choose"]["ref"] == "o1"
+    assert (await logged_in.client.get("/v1/life/reflection")).json()["text"] == FIRST
+    assert set(await _visible(logged_in)) == {SECOND}
 
 
 async def test_can_keep_a_new_motive_after_24_and_only_project_a_selection(logged_in, motive_gap, route):

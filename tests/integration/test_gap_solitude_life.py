@@ -1,5 +1,7 @@
 """Actual gap offer/worker/owner route; no live model, users, or desktop."""
 
+import json
+import re
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 
@@ -159,6 +161,16 @@ async def test_exactly_one_bounded_work_lookup_and_reissued_aliases(logged_in, g
     )
     assert route.calls == ["reflection"] * 4
     assert len(await _history()) == 1
+    # The second request cannot read another file and must use the new aliases.
+    def targets(wire):
+        return {item["decision"]: item.get("ref") for item in (
+            json.loads(raw) for raw in re.findall(r'\{[^{}]*"decision"[^{}]*\}', wire)
+        )}
+
+    before, after = map(targets, route.entries[-2:])
+    assert before["read"] == "r1" and before["revise"] == "n1"
+    assert "read" not in after and after["revise"] == "bn1"
+    assert before["choose"] == "o1" and after["choose"] == "bo1"
 
 
 async def test_gap_explicitly_withdraws_authorization_before_a_waiting_provider_sends(logged_in, gap, route):
