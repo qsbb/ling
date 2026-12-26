@@ -8,6 +8,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from ling.domains.activity_sources import source_current
 from ling.domains.attention.availability import FREE, Availability, read_availability
+from ling.domains.evidence_kinds import schedule_outcome
 from ling.domains.fallback import DependencyValue
 from ling.domains.phone.service import PhoneInterval, PhoneService, ScheduleNow
 from ling.domains.presence.body import rest
@@ -57,7 +58,7 @@ async def current_attention(session: AsyncSession, actor: str, now: datetime) ->
         if (
             row and row.actor_id == actor and row.state == "running" and row.origin != "simulated"
             and row.ended_at is None and (row.started_at is None or row.started_at <= now)
-            and await source_current(session, row)
+            and await source_current(session, row, now=now)
         ):
             # 用前台指针选中活动，之后的同活动回执才可以更新「等待中」。
             clue = row.attention or {}
@@ -77,10 +78,11 @@ async def current_attention(session: AsyncSession, actor: str, now: datetime) ->
         return idle
     if scene.activity_id:
         activity = await session.get(ActivityRow, scene.activity_id, populate_existing=True)
-        if activity and (
+        if not activity or (
             activity.actor_id != actor or activity.state != "running" or activity.ended_at is not None
             or (activity.started_at is not None and activity.started_at > now)
-            or not await source_current(session, activity)
+            or schedule_outcome(activity) not in {None, "simulating"}
+            or not await source_current(session, activity, now=now)
         ):
             return idle
     busy = read_availability(

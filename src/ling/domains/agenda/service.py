@@ -319,12 +319,36 @@ class AgendaService:
         )
         return list(rows.scalars())
 
-    async def due_plans(self, *, now: datetime | None = None) -> list[PlanView]:
-        """已经到点、可以开始进行的计划。"""
+    async def due_plans(
+        self, *, now: datetime | None = None, for_update: bool = False,
+    ) -> list[PlanView]:
+        """旧模拟活动可用的计划。主人日历的固定约定不等于选择出席。"""
         now = now or utcnow()
-        return [
-            self._view(r) for r in await self._live_plans() if _aware(r.start_at) <= now
-        ]
+        query = select(AgendaPlanRow).where(
+            AgendaPlanRow.actor_id == self._actor_id,
+            AgendaPlanRow.state.in_(("planned", "active")),
+            AgendaPlanRow.calendar_title.is_(None),
+            AgendaPlanRow.start_at <= now,
+            AgendaPlanRow.end_at > now,
+        ).order_by(AgendaPlanRow.start_at, AgendaPlanRow.id)
+        if for_update:
+            query = query.with_for_update().execution_options(populate_existing=True)
+        return [self._view(r) for r in await self._session.scalars(query)]
+
+    async def settle_legacy_window(self, plan_id: str, *, now: datetime) -> bool:
+        """活动需退出时返回 True。取消和已有的完成证据优先于时钟。"""
+        row = await self._session.get(
+            AgendaPlanRow, plan_id, with_for_update=True, populate_existing=True,
+        )
+        if (
+            row is None or row.actor_id != self._actor_id or row.calendar_title is not None
+            or row.state not in {"planned", "active"}
+        ):
+            return True
+        if _aware(row.end_at) <= now:
+            await self.set_state(plan_id, "skipped", reason="schedule_window")
+            return True
+        return _aware(row.start_at) > now
 
     async def upcoming(
         self,

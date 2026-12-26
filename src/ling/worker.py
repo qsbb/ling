@@ -5230,15 +5230,6 @@ def _activity_label(kind: str) -> str:
     return _ACTIVITY_LABELS.get(str(kind), "手头的事")
 
 
-async def _plan_window_ended(session, plan_id: str, *, now):  # noqa: ANN001, ANN202
-    """这条计划的时间窗是否已经结束。"""
-    from ling.domains.agenda.service import _aware as _as_aware
-    from ling.infra.models import AgendaPlanRow
-
-    plan_row = await session.get(AgendaPlanRow, plan_id)
-    return plan_row is not None and _as_aware(plan_row.end_at) <= now
-
-
 # 旧路径的周期（600 秒）**已不再使用**：`life.plan` 移出 `PERIODIC_JOBS`，
 # 只剩手工触发。留着这个数字是为了让"它原本多久跑一次"在代码里可查，
 # 而不是让人以为它还在按时跑。
@@ -5523,6 +5514,7 @@ async def _advance_timeline_boundaries(
     4. 没有覆盖段 → 场景回 ``unknown``（不硬编"我在看书"）。
     """
     from ling.domains.activity.service import ActivityService
+    from ling.domains.agenda.service import AgendaService
     from ling.domains.agenda.timeline import boundary_view
     from ling.domains.evidence_kinds import schedule_outcome
     from ling.domains.presence.service import (
@@ -5576,8 +5568,13 @@ async def _advance_timeline_boundaries(
                 settled = ended.action
             if settled:
                 actions.append(f"end:{item.schedule_segment_id}:{settled}")
-        elif item.plan_id and not item.schedule_segment_id and item.state == "running" and await _plan_window_ended(session, item.plan_id, now=now):
-            await activity.transition(item.activity_id, "paused", now=now)
+        elif item.plan_id and item.state == "running" and await AgendaService(
+            session, actor_id=actor_id,
+        ).settle_legacy_window(item.plan_id, now=now):
+            await activity.transition(
+                item.activity_id, "paused", now=now,
+                checkpoint={**(item.checkpoint or {}), "closed_by": "schedule_window"},
+            )
             actions.append(f"end_legacy:{item.activity_id}")
 
     if view.sleep is not None and not resting.occupied:
@@ -5756,14 +5753,12 @@ async def handle_life_tick(payload: dict) -> None:
 
     - **新时间轴已接管**（`day_plans` 有行）→ 交给
       :func:`_advance_timeline_boundaries`，按段推进活动。有段内模拟动作时可结算模拟结果；
-    - 否则走旧 `agenda_plans` 路径（下面这段逻辑保持不变）：醒着且有到点的
-      计划 → 开模拟活动；该歇了 → 暂停；旧计划时段结束 → 旧的 clock-only
-      收尾（它的证据种类仍是 `clock_only`，事实读侧（`ling.domains.evidence`）
-      照旧排除它，所以不会因为这条旧路径产生新的"经历"）。
+    - 否则只推进旧 `agenda_plans` 的模拟小事。实际休息时暂停，
+      日历约定不自动出席，时钟经过不等于完成。
     """
     from ling.domains.activity.service import ActivityService
     from ling.domains.agenda.service import AgendaService
-    from ling.domains.presence.service import PresenceService
+    from ling.domains.presence.service import PresenceService, resting_now
     from ling.kernel.life_boundary import offer_if_free
 
     settings = get_settings()
@@ -5771,7 +5766,6 @@ async def handle_life_tick(payload: dict) -> None:
     now = utcnow()
     async with session_scope() as session:
         agenda = AgendaService(session, actor_id=actor_id)
-        routine = await agenda.routine()
         activity = ActivityService(session, actor_id=actor_id)
 
         if await _new_timeline_owns(session, actor_id=actor_id):
@@ -5787,26 +5781,25 @@ async def handle_life_tick(payload: dict) -> None:
 
         presence = PresenceService(session, actor_id=actor_id, policy=await published_life_policy(session))
         await presence.settle_rest_boundary(now=now)
-        awake = routine.is_awake(now)
-        # Legacy plans advance independently of both attention and the newer segment timeline.
+        due = await agenda.due_plans(now=now, for_update=True)
+        due_ids = {plan.plan_id for plan in due}
         scheduled = [a for a in await activity.scheduled() if a.plan_id and not a.schedule_segment_id]
-        if not awake:
-            for item in scheduled:
-                if item.state == "running":
-                    await activity.transition(item.activity_id, "paused")
-            await presence.commit_scene(state="rest", origin="simulated")
-            return
-
+        asleep = await resting_now(session, actor_id, now)
         for item in scheduled:
-            if item.state == "running" and item.plan_id and await _plan_window_ended(session, item.plan_id, now=now):
+            if (
+                item.plan_id and item.plan_id not in due_ids
+                and await agenda.settle_legacy_window(item.plan_id, now=now)
+            ):
                 await activity.transition(
-                    item.activity_id, "completed", completion_evidence=f"模拟活动「{item.kind}」的计划时段已结束",
+                    item.activity_id, "cancelled", now=now,
+                    checkpoint={**(item.checkpoint or {}), "closed_by": "schedule_window"},
                 )
-                await agenda.on_activity_completed(item.plan_id)
-        due = await agenda.due_plans(now=now)
+            elif asleep and item.state == "running":
+                await activity.transition(item.activity_id, "paused", now=now)
+        if asleep:
+            await presence.commit_scene(state="rest", origin="simulated", now=now)
+            return
         for plan in due:
-            if plan.end_at and plan.end_at <= now:
-                continue
             existing = next((item for item in scheduled if item.plan_id == plan.plan_id), None)
             if existing and existing.state == "running":
                 continue
@@ -5814,10 +5807,14 @@ async def handle_life_tick(payload: dict) -> None:
                 existing = await activity.propose(kind=plan.kind, plan_id=plan.plan_id, origin="simulated",
                                                   source_event_ids=[f"plan:{plan.plan_id}"])
                 await agenda.set_state(plan.plan_id, "active")
-            await activity.transition(existing.activity_id, "running")
-            await presence.commit_scene(state="focus", activity_id=existing.activity_id, origin="simulated")
+            await activity.transition(existing.activity_id, "running", now=now)
+            await presence.commit_scene(state="focus", activity_id=existing.activity_id, origin="simulated", now=now)
         if not due:
-            await presence.clear_scene()
+            scene = await presence.scene(now=now)
+            if scene.origin == "simulated" and (
+                not scene.activity_id or any(scene.activity_id == item.activity_id for item in scheduled)
+            ):
+                await presence.clear_scene(now=now)
             await offer_if_free(session, settings, now=now)
 
 
