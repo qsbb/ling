@@ -65,9 +65,10 @@ describe('dialogue policy & tool status', () => {
       dialogue: { direct_inbound_debug: false, group_mention_requires_reply: false, group_turn_budget: 3 },
     })));
     render(<DialoguePage onBack={() => {}} />);
+    fireEvent.click(await screen.findByRole('button', { name: /^调试模式/ }));
     await screen.findByText(/私聊直接回复，群聊立即判断是否开口/);
     fireEvent.click(screen.getByTestId('dialogue-tab-groups'));
-    await screen.findByText('允许发送群聊回复');
+    await screen.findByRole('radiogroup', { name: '群聊回复' });
     const summary = screen.getByText('普通消息处理');
     const details = summary.closest('details')!;
     expect(details.open).toBe(false);

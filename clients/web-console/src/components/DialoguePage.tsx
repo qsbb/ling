@@ -1,4 +1,4 @@
-import { describeLimit, validLimit } from './GroupLimitInput';
+import { groupDefaults, replyRules } from './DialogueRules';
 import { GroupAccounts } from './GroupAccounts';
 import { useCallback, useMemo, useRef, useState, type SetStateAction } from 'react';
 import { explainError, type ExplainedError } from '../errors';
@@ -14,10 +14,9 @@ import {
   type VoiceField,
 } from '../voiceSettings';
 import type { SettingsConfig } from '../types';
-import { PolicyForm, fieldKeyWithinSection, type PolicyField, type PolicyGroup } from './PolicyForm';
+import { PolicyForm, fieldKeyWithinSection } from './PolicyForm';
 import { navigate, useLocationHref } from '../route';
 import { dialogueTabFromHref, dialogueTabHref, type DialogueTab } from '../tabs';
-import { ChatIcon, LifeIcon, RelationshipsIcon } from './Icons';
 import { GroupCulturePanel } from './GroupCulturePanel';
 import { PageTabPanel, PageTabs, SectionHeader, type PageTabSpec } from './PageTabs';
 import { ConnectorsPage } from './ConnectorsPage';
@@ -27,107 +26,6 @@ import { VoiceSettings } from './VoiceSettings';
 interface DialoguePageProps {
   onBack: () => void;
 }
-
-const PRIVATE_FIELDS: PolicyField[] = [
-  {
-    key: 'private_reply_preference',
-    label: '私聊偏好',
-    hint: '留空沿用人设。她会结合你们的经历和当下情形决定是否回应。',
-    kind: 'text',
-  },
-  {
-    key: 'rest_may_skip',
-    label: '休息时稍后处理',
-    hint: '正在休息时，等休息结束再看待处理的消息。',
-    kind: 'bool',
-  },
-  {
-    key: 'inbound_merge_enabled',
-    label: 'QQ 私聊连发合并',
-    hint: '将短时间内连发的消息合并处理。只影响 QQ 等异步渠道的私聊。',
-    kind: 'bool',
-  },
-  {
-    key: 'reply_when_available',
-    label: 'QQ 私聊有空才回',
-    hint: '忙碌时延后查看。需开启连发合并，紧急消息优先。',
-    kind: 'bool',
-  },
-];
-
-const PROACTIVE_FIELDS: PolicyField[] = [
-  {
-    key: 'proactive_delivery_enabled',
-    label: '允许主动联系我',
-    hint: '关闭时只生成草稿。开启后仍受免打扰时段和每日上限约束。',
-    kind: 'bool',
-  },
-  {
-    key: 'proactive_daily_limit',
-    label: '每天最多主动联系',
-    hint: '设为 0 时不主动联系。',
-    step: 1,
-    min: 0,
-    max: 20,
-  },
-  {
-    key: 'quiet_start_minute',
-    label: '免打扰开始',
-    hint: '按个人设置中的时区计算，支持跨午夜。',
-    kind: 'minutes',
-  },
-  {
-    key: 'quiet_end_minute',
-    label: '免打扰结束',
-    hint: '免打扰期间暂停主动联系，私聊仍按回复规则处理。',
-    kind: 'minutes',
-  },
-];
-
-const REPLY_FIELDS: (PolicyGroup | PolicyField)[] = [
-  { title: '私聊回复', icon: <ChatIcon />, fields: PRIVATE_FIELDS },
-  { title: '主动联系与免打扰', icon: <LifeIcon />, fields: PROACTIVE_FIELDS },
-  {
-    key: 'direct_inbound_debug',
-    label: '调试模式 · 直入处理',
-    hint: '跳过忙碌、睡眠和连发等待。私聊直接回复，群聊立即判断是否开口，仍遵守群聊设置。',
-    kind: 'bool',
-  },
-];
-
-const GROUP_POLICY: PolicyGroup = {
-  title: '群聊默认设置',
-  icon: <RelationshipsIcon />,
-  fields: [{
-    key: 'group_reply_delivery_enabled',
-    label: '允许发送群聊回复',
-    hint: '关闭后，Ling 不会自动在群里发消息、贴表情或回戳。',
-    kind: 'bool',
-  }],
-  more: {
-    title: '普通消息处理',
-    summary: values => {
-      const limit = values.group_turn_budget ?? 'unlimited';
-      const timing = (values.group_attention_deferred ?? true) ? '稍后一起看' : '即时判断';
-      const budget = typeof limit !== 'boolean' && (typeof limit !== 'string' || limit === 'unlimited') && validLimit(limit) ? describeLimit(limit) : '上限未填完整';
-      return timing + ' · ' + budget;
-    },
-    fields: [
-      {
-        key: 'group_attention_deferred',
-        label: '稍后一起看',
-        hint: '关闭后，每条普通消息到达时就判断是否接话。',
-        kind: 'bool',
-      },
-      {
-        key: 'group_turn_budget',
-        label: '普通接话上限',
-        hint: '每群单独计数，一轮可发多条。被点名时可超出上限，回复仍计入之后的轮数。',
-        kind: 'limit',
-      },
-    ],
-  },
-};
 
 const TABS: readonly PageTabSpec<DialogueTab>[] = [
   { key: 'replies', label: '回复规则', testid: 'dialogue-tab-replies' },
@@ -139,17 +37,23 @@ const TABS: readonly PageTabSpec<DialogueTab>[] = [
 export function DialoguePage({ onBack }: DialoguePageProps) {
   const tab = dialogueTabFromHref(useLocationHref());
   const [groupRevision, refreshAccounts] = useState(0);
+  const [repliesDirty, setRepliesDirty] = useState(false);
+  const [groupsDirty, setGroupsDirty] = useState(false);
+  const tabs = TABS.map(item => ({
+    ...item,
+    pending: (item.key === 'replies' && repliesDirty) || (item.key === 'groups' && groupsDirty),
+  }));
   return (
     <section className="page settings-view dialogue-settings">
       <SectionHeader title="对话设置" onBack={onBack}>
-        <PageTabs label="对话设置" tabs={TABS} current={tab} onSelect={next => navigate(dialogueTabHref(next))} />
+        <PageTabs label="对话设置" tabs={tabs} current={tab} onSelect={next => navigate(dialogueTabHref(next))} />
       </SectionHeader>
-      <PageTabPanel tab="replies" current={tab}>
-        <PolicyForm embedded title="回复规则" hint="" section="dialogue" fields={REPLY_FIELDS} onBack={onBack} />
+      <PageTabPanel tab="replies" current={tab} keepMounted={repliesDirty}>
+        <PolicyForm embedded title="回复规则" hint="" section="dialogue" editor={replyRules} onDirtyChange={setRepliesDirty} onBack={onBack} />
       </PageTabPanel>
-      <PageTabPanel tab="groups" current={tab}>
+      <PageTabPanel tab="groups" current={tab} keepMounted={groupsDirty}>
         <PolicyForm embedded title="群聊" hint="" onPublished={() => refreshAccounts(n => n + 1)}
-          section="dialogue" fields={[GROUP_POLICY]} onBack={onBack} />
+          section="dialogue" editor={groupDefaults} onDirtyChange={setGroupsDirty} onBack={onBack} />
         <GroupAccounts key={groupRevision} />
         <GroupCulturePanel />
       </PageTabPanel>

@@ -9,8 +9,7 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react';
 import { api } from '../api';
 import { explainError, type ExplainedError } from '../errors';
-import { GroupLimitInput, validLimit } from './GroupLimitInput';
-import type { GroupLimit, SettingsConfig } from '../types';
+import type { DialoguePolicy, GroupLimit, SettingsConfig } from '../types';
 import { voiceIssueFromError } from '../voiceSettings';
 import { AlertIcon, ArrowLeftIcon, RefreshIcon } from './Icons';
 
@@ -18,11 +17,6 @@ export interface PolicyField {
   key: string;
   label: string;
   hint: string;
-  /**
-   * number：普通数字。minutes：存的是"当天第几分钟"，但用时间选择器编辑。
-   * 让用户手填 1380 表示 23:00 是不可用的。
-   */
-  kind?: 'number' | 'minutes' | 'bool' | 'limit' | 'text';
   /**
    * 'any' 表示不限制步长。**整数用 1，小数一律用 'any'。**
    * HTML 的 step 以 min 为基准，写死步长很容易让默认值自己就非法。
@@ -32,17 +26,26 @@ export interface PolicyField {
   max?: number;
 }
 
-export interface PolicyGroup {
-  title: string;
-  icon: ReactNode;
-  fields: PolicyField[];
-  more?: { title: string; summary: (values: Values) => string; fields: PolicyField[] };
+export interface PolicyEditorProps extends PolicyFormSectionContext {
+  values: Readonly<Values>;
+  edit: (key: keyof DialoguePolicy, value: Values[string]) => void;
+  changed: ReadonlySet<string>;
+  actions: ReactNode;
+}
+
+/** 分区只声明自己的字段，同一页内的所有分区共用一次校验和发布。 */
+export interface PolicyEditor {
+  keys: readonly (keyof DialoguePolicy)[];
+  validate: (values: Values) => ReadonlyMap<string, string>;
+  Fields: (props: PolicyEditorProps) => ReactNode;
 }
 
 interface PolicyFormProps {
   title: string;
   hint: string;
-  fields: (PolicyField | PolicyGroup)[];
+  fields?: PolicyField[];
+  editor?: PolicyEditor;
+  onDirtyChange?: (dirty: boolean) => void;
   /** 从 /v1/settings/config 的哪一段读初值。 */
   section: 'memory' | 'life' | 'dialogue';
   onBack: () => void;
@@ -87,21 +90,7 @@ interface PolicyFormProps {
    * "已上传"——两边不一致，且没有任何报错。
    */
   busy?: boolean;
-  /**
-   * 本段里**不是数字**的字段（音色的 `voice` 对象、`voice_willingness` 枚举）。
-   *
-   * 在**保存那一刻**调用，返回值浅合并进同一次 `PUT /v1/settings/draft` 的本段：
-   *
-   * ```json
-   * { "dialogue": { "group_turn_budget": 3, "voice": {...}, "voice_willingness": "natural" } }
-   * ```
-   *
-   * 为什么不直接放进 `fields`：`fields` 的 `Values` 是 `Record<string, number>`，
-   * 把对象/枚举硬塞进去，等于让每个数字字段自己记着"我不是数字"。
-   *
-   * 为什么不另发一个请求：一次保存必须是一个草稿 + 一次发布，否则"改音色但没改
-   * 数字"会连带把两段各自存一次，其中一段失败时界面上分不清哪段生效了。
-   */
+  /** 与当前表单同批发布的附加字段，例如语音意愿与音色。 */
   extraValues?: () => Record<string, unknown>;
   /**
    * 草稿的 `validation_errors`（含非本段的段外提示）交给调用方看一遍。
@@ -154,37 +143,12 @@ export function fieldKeyWithinSection(field: string, section: string): string {
   return field.startsWith(prefix) ? field.slice(prefix.length) : field;
 }
 
-/**
- * 从任意保存失败里取出 `error.field` 与它的文案。
- *
- * 复用 `voiceIssueFromError`（它读的是 `connectorErrorField()`，也就是 `api.ts`
- * 里挂在 `ApiError` 实例上的 `field`），不在这里重写一遍取字段的方式：
- * 两处各写一份 `(error as any).field` 迟早不一致，而不一致的表现是"某条错误
- * 再也不标到输入框上"，没有任何报错。
- */
-
-
-/** 当天分钟数 → HH:MM（用于 <input type="time">）。 */
-function minutesToHhmm(total: number): string {
-  const safe = ((Math.round(total) % 1440) + 1440) % 1440;
-  const hh = String(Math.floor(safe / 60)).padStart(2, '0');
-  const mm = String(safe % 60).padStart(2, '0');
-  return `${hh}:${mm}`;
-}
-
-/** HH:MM → 当天分钟数。空值按 0 处理，避免变成 NaN 写进配置。 */
-function hhmmToMinutes(value: string): number {
-  const [hh, mm] = value.split(':');
-  const h = Number(hh);
-  const m = Number(mm);
-  if (!Number.isFinite(h) || !Number.isFinite(m)) return 0;
-  return h * 60 + m;
-}
-
 export function PolicyForm({
   title,
   hint,
-  fields: items,
+  fields = [],
+  editor,
+  onDirtyChange,
   section,
   onBack,
   backLabel = '返回设置',
@@ -199,15 +163,8 @@ export function PolicyForm({
   onConfigLoaded,
   onPublished,
 }: PolicyFormProps) {
-  const grouped = items.some(item => 'fields' in item);
-  const fields = items.flatMap(item =>
-    'fields' in item ? [...item.fields, ...(item.more?.fields ?? [])] : [item]);
   const [initial, setInitial] = useState<Values | null>(null);
   const [values, setValues] = useState<Values | null>(null);
-  const invalidLimit = fields.some(field => {
-    const value = values?.[field.key];
-    return field.kind === 'limit' && value !== undefined && (typeof value === 'boolean' || (typeof value === 'string' && value !== 'unlimited') || !validLimit(value));
-  });
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<ExplainedError | null>(null);
@@ -241,15 +198,37 @@ export function PolicyForm({
     void load();
   }, [load]);
 
-  const update = (key: string, raw: string) => {
-    setValues((current) => (current ? { ...current, [key]: Number(raw) } : current));
-  };
+  const changed = new Set<string>();
+  if (editor && initial && values) {
+    for (const key of editor.keys) {
+      const a = initial[key], b = values[key];
+      // 旧配置里开关可能为 0/1，接话上限可能是重新构造的对象。
+      const equal = typeof a === 'boolean' || typeof b === 'boolean'
+        ? Boolean(a) === Boolean(b) : JSON.stringify(a) === JSON.stringify(b);
+      if (!equal) changed.add(key);
+    }
+  }
+  const dirty = changed.size > 0;
+  useEffect(() => { onDirtyChange?.(dirty); }, [dirty, onDirtyChange]);
+  const localIssues = editor && values ? editor.validate(values) : new Map<string, string>();
+  const blockedByEditor = !!editor && (!dirty || localIssues.size > 0);
+
+  function edit(key: string, value: Values[string]) {
+    setValues(current => current && { ...current, [key]: value });
+    setMessage(null);
+    if (issues.has(key)) {
+      const next = new Map(issues);
+      next.delete(key);
+      setIssues(next);
+      if (!next.size) setError(null);
+    }
+  }
 
   const save = async (event: FormEvent) => {
     event.preventDefault();
     // `busy` = 外部占用（上传中）。**必须在这里挡**：按钮禁用只是外观，
     // 回车提交同样会走到这条路径。
-    if (!values || saving || busy || loading || invalidLimit) return;
+    if (!values || saving || busy || loading || blockedByEditor) return;
     // 面板的保存前拦截：缺 `voice_id` 这类"发出去也注定被拒"的不必绕一圈 422。
     const blocked = beforeSave?.() ?? null;
     if (blocked) {
@@ -275,7 +254,7 @@ export function PolicyForm({
       const extra = extraValues?.() ?? {};
       // 多个独立页面共用 dialogue，不能把读取时的其他页面配置一并写回。
       const patch = section === 'dialogue'
-        ? Object.fromEntries(fields.map(({ key }) => [key, values[key]]))
+        ? Object.fromEntries((editor?.keys ?? []).map(key => [key, values[key]]))
         : values;
       const draft = await api.saveDraft({ [section]: { ...patch, ...extra } });
       // 段外的字段（音色）由调用方自己去标——它在 `fields` 里根本没有对应项。
@@ -305,6 +284,7 @@ export function PolicyForm({
         return;
       }
       await api.publish(draft.revision);
+      setInitial(values);
       setMessage(publishedMessage);
       onPublished?.();
       await load();
@@ -322,88 +302,33 @@ export function PolicyForm({
   };
 
   const disabled = saving || busy || loading;
-  const changed = grouped && initial && values ? fields.filter(({ key, kind }) =>
-    kind === 'bool' ? Boolean(values[key]) !== Boolean(initial[key]) : values[key] !== initial[key],
-  ).length : 0;
+  function discard() {
+    setMessage(null);
+    if (!editor) {
+      void load();
+      return;
+    }
+    setValues(initial);
+    setIssues(new Map());
+    setError(null);
+  }
 
-  const renderField = (field: PolicyField) => values && (field.kind === 'text' ? (
-    <div className="policy-limit" key={field.key}>
-      <label className="memory-form__label" htmlFor={field.key}>{field.label}</label>
-      <textarea id={field.key} rows={3} disabled={disabled} maxLength={500}
-        className="policy-preference" aria-describedby={field.key + '-hint'}
-        placeholder="比如，工作日白天不用急着回，晚上再慢慢聊。"
-        value={String(values[field.key] ?? '')}
-        onChange={e => setValues({ ...values, [field.key]: e.target.value })} />
-      <span className="memory-form__hint" id={field.key + '-hint'}>{field.hint}</span>
-      {issues.get(field.key) && <span role="alert" className="memory-form__error">{issues.get(field.key)}</span>}
+  const actions = (
+    <div className="memory-form__actions">
+      {editor && <span className="policy-groups__status" role="status">
+        {localIssues.size ? '请检查输入' : dirty ? changed.size + ' 项修改尚未发布' : message || '修改将在发布后生效'}
+      </span>}
+      {(!editor || dirty) && <button type="button" className="button" onClick={discard} disabled={disabled}>
+        放弃修改
+      </button>}
+      <button type="submit" className="button button--primary" disabled={disabled || blockedByEditor}>
+        {busy ? '上传中…' : saving ? '发布中…' : '保存并发布'}
+      </button>
     </div>
-  ) : field.kind === 'limit' ? (
-    <div key={field.key} className="policy-limit">
-      <label htmlFor={field.key} className="memory-form__label">{field.label}</label>
-      <GroupLimitInput id={field.key} disabled={disabled}
-        value={(values[field.key] ?? 'unlimited') as GroupLimit}
-        onChange={limit => {
-          if (limit !== 'inherit') setValues({ ...values, [field.key]: limit });
-        }} />
-      <span className="memory-form__hint">{field.hint}</span>
-      {issues.get(field.key) && <span className="memory-form__error" role="alert">{issues.get(field.key)}</span>}
-    </div>
-  ) :
-    <label key={field.key} className="memory-form__row">
-      <span className="memory-form__head">
-        <span className="memory-form__label">{field.label}</span>
-        {field.kind === 'bool' ? (
-          <input
-            className="memory-form__check"
-            type="checkbox"
-            disabled={disabled}
-            checked={Boolean(values[field.key])}
-            onChange={(event) =>
-              setValues((current) =>
-                current
-                  ? { ...current, [field.key]: field.key === 'group_attention_deferred' ? event.target.checked : event.target.checked ? 1 : 0 }
-                  : current,
-              )
-            }
-          />
-        ) : field.kind === 'minutes' ? (
-          <input
-            className="memory-form__input"
-            type="time"
-            disabled={disabled}
-            value={minutesToHhmm(Number(values[field.key] ?? 0))}
-            onChange={(event) =>
-              setValues((current) =>
-                current
-                  ? { ...current, [field.key]: hhmmToMinutes(event.target.value) }
-                  : current,
-              )
-            }
-          />
-        ) : (
-          <input
-            className="memory-form__input"
-            type="number"
-            disabled={disabled}
-            value={String(values[field.key] ?? '')}
-            step={field.step ?? 'any'}
-            min={field.min}
-            max={field.max}
-            onChange={(event) => update(field.key, event.target.value)}
-          />
-        )}
-      </span>
-      <span className="memory-form__hint">{field.hint}</span>
-      {issues.get(field.key) ? (
-        <span className="memory-form__error" role="alert">
-          {issues.get(field.key)}
-        </span>
-      ) : null}
-    </label>
   );
 
   return (
-    <section className={embedded ? 'page page--embedded' : 'page'}>
+    <section className={editor ? 'policy-editor' : embedded ? 'page page--embedded' : 'page'}>
       {embedded ? null : (
         <>
           <button type="button" className="back-link" onClick={onBack}>
@@ -418,54 +343,49 @@ export function PolicyForm({
       {loading ? <p className="page__hint">加载中…</p> : null}
 
       {error ? (
-        <div className="banner banner--error">
+        <div className="banner banner--error" role="alert">
           <AlertIcon />
           <div>
             <strong>{error.reason}</strong>
             {error.hint ? <div className="banner__detail">{error.hint}</div> : null}
           </div>
-          <button type="button" className="button button--small" onClick={() => void load()}>
-            <RefreshIcon /> 重试
-          </button>
+          {(!values || message) && (
+            <button type="button" className="button button--small" disabled={loading} onClick={() => void load()}>
+              <RefreshIcon /> 重试
+            </button>
+          )}
         </div>
       ) : null}
 
-      {!grouped && message ? <div className="banner banner--ok" role="status">{message}</div> : null}
+      {!editor && message ? <div className="banner banner--ok" role="status">{message}</div> : null}
 
       {values ? (
-        <form className={grouped ? 'memory-form policy-groups' : 'memory-form'} onSubmit={save}
+        <form className={editor ? 'policy-groups' : 'memory-form'} onSubmit={save}
           onChange={() => { if (message) setMessage(null); }}>
-          {items.map(item => 'fields' in item ? (
-            <section key={item.title} className="policy-group" aria-label={item.title}>
-              <h2>{item.icon}{item.title}</h2>
-              {item.fields.map(renderField)}
-              {item.more && (
-                <details className="policy-more">
-                  <summary>
-                    <span>{item.more.title}</span>
-                    <span>{item.more.summary(values)}</span>
-                  </summary>
-                  {item.more.fields.map(renderField)}
-                </details>
-              )}
-            </section>
-          ) : renderField(item))}
-
-          {sections ? sections({ saving: disabled, issues }) : null}
-
-          <div className="memory-form__actions">
-            {grouped && (
-              <span className="policy-groups__status" role="status">
-                {changed ? changed + ' 项修改尚未发布' : message}
-              </span>
-            )}
-            <button type="submit" className="button button--primary" disabled={disabled || invalidLimit}>
-              {busy ? '上传中…' : saving ? '发布中…' : '保存并发布'}
-            </button>
-            <button type="button" className="button" onClick={() => { setMessage(null); void load(); }} disabled={disabled}>
-              放弃修改
-            </button>
-          </div>
+          {editor ? (
+            <editor.Fields values={values} edit={edit} saving={disabled} changed={changed}
+              issues={new Map([...issues, ...localIssues])} actions={actions} />
+          ) : (
+            <>
+              {fields.map(field => (
+                <label key={field.key} className="memory-form__row">
+                  <span className="memory-form__head">
+                    <span className="memory-form__label">{field.label}</span>
+                    <input className="memory-form__input" type="number" required disabled={disabled}
+                      value={String(values[field.key] ?? '')} step={field.step ?? 'any'}
+                      min={field.min} max={field.max} aria-invalid={issues.has(field.key)}
+                      onChange={event => edit(field.key, event.target.value === '' ? '' : Number(event.target.value))} />
+                  </span>
+                  <span className="memory-form__hint">{field.hint}</span>
+                  {issues.has(field.key) && (
+                    <span className="memory-form__error" role="alert">{issues.get(field.key)}</span>
+                  )}
+                </label>
+              ))}
+              {sections?.({ saving: disabled, issues })}
+              {actions}
+            </>
+          )}
         </form>
       ) : null}
     </section>

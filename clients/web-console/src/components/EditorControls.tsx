@@ -1,0 +1,86 @@
+import { useId, type ReactNode } from 'react';
+import { ChevronIcon } from './Icons';
+import './editor-controls.css';
+
+interface EditorSection<K> {
+  key: K;
+  label: string;
+  icon: ReactNode;
+  detail: string;
+  pending?: boolean;
+  error?: boolean;
+}
+
+/** 导航仅选择当前分区。草稿、作用对象和提交范围由页面持有。 */
+export function SectionEditor<K extends string>({
+  label, sections, current, onSelect, children,
+}: {
+  label: string;
+  sections: readonly EditorSection<K>[];
+  current: K;
+  onSelect: (key: K) => void;
+  children: ReactNode;
+}) {
+  const editorId = useId();
+  return (
+    <div className="section-editor">
+      <div className="section-editor__layout">
+        <div className="section-nav" role="group" aria-label={label}>
+          {sections.map(({ key, label, icon, detail, pending, error }) => (
+            <button key={key} type="button" aria-pressed={current === key} aria-controls={editorId}
+              data-pending={pending} data-error={error}
+              aria-label={[label, detail, error ? '请检查输入' : pending && '有未保存修改'].filter(Boolean).join('，')}
+              onClick={() => onSelect(key)}>
+              {icon}
+              <span>{label}<small>{error ? '请检查输入' : detail}</small></span>
+              <ChevronIcon size={15} />
+            </button>
+          ))}
+        </div>
+        <div className="section-editor__content" id={editorId}>{children}</div>
+      </div>
+    </div>
+  );
+}
+
+interface ChoiceProps {
+  options: readonly [off: string, on: string];
+  value: boolean;
+  onChange: (next: boolean) => void;
+  disabled?: boolean;
+}
+
+/** 保存前的互斥选择，优先写明两个结果。原生单选提供方向键和焦点行为。 */
+export function BinaryChoice({
+  labelledBy, describedBy, options, value, onChange, disabled,
+}: ChoiceProps & { labelledBy: string; describedBy?: string }) {
+  const name = useId();
+  return (
+    <div className="binary-choice" role="radiogroup" aria-labelledby={labelledBy} aria-describedby={describedBy}>
+      {options.map((text, index) => (
+        <label key={index}>
+          <input type="radio" name={name} disabled={disabled} checked={value === (index === 1)}
+            onChange={() => onChange(index === 1)} />
+          <span>{text}</span>
+        </label>
+      ))}
+    </div>
+  );
+}
+
+export function ChoiceRow({
+  label, hint, error, ...props
+}: ChoiceProps & { label: ReactNode; hint?: ReactNode; error?: string }) {
+  const id = useId();
+  return (
+    <div className="choice-row">
+      <div className="choice-row__copy">
+        <span id={id}>{label}</span>
+        {hint && <small id={id + '-hint'}>{hint}</small>}
+        {error && <small id={id + '-error'} role="alert">{error}</small>}
+      </div>
+      <BinaryChoice {...props} labelledBy={id}
+        describedBy={error ? id + '-error' : hint ? id + '-hint' : undefined} />
+    </div>
+  );
+}

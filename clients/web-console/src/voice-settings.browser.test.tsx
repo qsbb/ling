@@ -92,6 +92,7 @@ interface FakeDialogue {
 function configBody(dialogue: FakeDialogue) {
   const defaults = {
     group_turn_budget: 3,
+    group_attention_deferred: false,
     proactive_daily_limit: 2,
     quiet_start_minute: 0,
     quiet_end_minute: 0,
@@ -296,7 +297,7 @@ async function checkedKind(page: Page): Promise<string | null> {
 /* ------------------------------------------------------------ 用例 */
 
 describe('对话工具设置', () => {
-  it('手机切换开关可见修改计数，放弃后回到原值且不发布', async (ctx) => {
+  it('手机切换规则分区可见修改计数，放弃后回到原值且不发布', async (ctx) => {
     if (skip(ctx)) return;
     const { page, drafts } = await openDialogue();
     await page.setViewportSize({ width: 375, height: 812 });
@@ -305,7 +306,9 @@ describe('对话工具设置', () => {
     const preference = replies.getByLabel('私聊偏好');
     await preference.fill('晚上再聊');
     await page.getByText('1 项修改尚未发布').waitFor();
-    await page.getByLabel(/允许主动联系我/).check();
+    await page.getByRole('button', { name: /^主动联系/ }).click();
+    const allow = page.getByRole('radio', { name: '允许发送' });
+    await allow.check();
     await page.getByText('2 项修改尚未发布').waitFor();
     const saveButton = page.getByRole('button', { name: '保存并发布' });
     const box = await saveButton.boundingBox();
@@ -316,10 +319,58 @@ describe('对话工具设置', () => {
     expect(await form.locator('.memory-form__actions').evaluate(el =>
       el.getBoundingClientRect().bottom >= window.innerHeight - 1)).toBe(true);
     await page.getByRole('button', { name: '放弃修改' }).click();
+    expect(await allow.isChecked()).toBe(false);
+    await page.getByRole('button', { name: /^私聊回复/ }).click();
     await expect.poll(() => preference.inputValue()).toBe('');
     expect(await page.getByText(/项修改尚未发布/).count()).toBe(0);
-    expect(await page.getByLabel(/允许主动联系我/).isChecked()).toBe(false);
+    expect(await saveButton.isDisabled()).toBe(true);
     expect(drafts).toEqual([]);
+  }, TIMEOUT);
+
+  it('分区内键盘编辑与跨午夜预览，未填完或服务端校验失败时保留草稿', async (ctx) => {
+    if (skip(ctx)) return;
+    const { page, drafts, queueDraftIssues } = await openDialogue();
+    await page.getByTestId('dialogue-tab-replies').click();
+    const contact = page.getByRole('button', { name: /^主动联系/ });
+    await contact.click();
+    await page.getByRole('radio', { name: '仅留草稿' }).press('ArrowRight');
+    expect(await page.getByRole('radio', { name: '允许发送' }).isChecked()).toBe(true);
+    const number = page.getByLabel('每日上限', { exact: true });
+    await number.fill('0');
+    await page.getByText(/仍不会主动联系/).waitFor();
+    await number.fill('1.5');
+    const saveButton = page.getByRole('button', { name: '保存并发布' });
+    expect(await saveButton.isDisabled()).toBe(true);
+    await number.fill('4');
+    const start = page.getByLabel('免打扰开始');
+    await start.fill('');
+    await page.getByRole('button', { name: /^私聊回复/ }).click();
+    expect(await saveButton.isDisabled()).toBe(true);
+    expect(await contact.getAttribute('data-error')).toBe('true');
+    await page.getByTestId('dialogue-tab-voice').click();
+    await page.getByTestId('dialogue-tab-replies').click();
+    await contact.click();
+    expect(await number.inputValue()).toBe('4');
+    expect(await start.inputValue()).toBe('');
+    await start.fill('23:15');
+    await page.getByLabel('免打扰结束').fill('07:00');
+    await page.getByText('次日结束').waitFor();
+    await page.getByText('7 小时 45 分钟').waitFor();
+    await page.getByRole('button', { name: /^调试模式/ }).click();
+    expect(drafts).toEqual([]);
+    queueDraftIssues([{ field: 'dialogue.proactive_daily_limit', message: '请调整上限' }]);
+    await save(page);
+    await page.getByText('草稿未通过校验').waitFor();
+    expect(await contact.getAttribute('data-error')).toBe('true');
+    await contact.click();
+    expect(await number.inputValue()).toBe('4');
+    expect(await number.getAttribute('aria-invalid')).toBe('true');
+    await number.fill('3');
+    await save(page);
+    await page.getByText(/已发布。新策略/).waitFor();
+    expect(drafts[1]?.body.dialogue).toMatchObject({
+      proactive_delivery_enabled: 1, proactive_daily_limit: 3, quiet_start_minute: 1395, quiet_end_minute: 420,
+    });
   }, TIMEOUT);
 
   it('旧书签进入日常的对话设置，切换分区独立发布，返回时保留正确页签', async (ctx) => {
@@ -342,7 +393,7 @@ describe('对话工具设置', () => {
     expect(await disclosure.evaluate(node => node.hasAttribute('open'))).toBe(false);
     await disclosure.locator('summary').click();
     expect(await page.getByText(/群里被点名必须回/).count()).toBe(0);
-    const timing = page.getByRole('checkbox', { name: /稍后一起看/ });
+    const timing = page.getByRole('radio', { name: '稍后一起看' });
     await timing.check();
     const minutes = disclosure.getByRole('spinbutton', { name: '分钟内' });
     await minutes.fill('');
@@ -351,7 +402,7 @@ describe('对话工具设置', () => {
     await disclosure.getByRole('spinbutton', { name: '轮' }).fill('4');
     await disclosure.locator('summary').click();
     expect(await disclosure.locator('summary').textContent()).toContain('17 分钟内 4 轮');
-    await page.getByRole('checkbox', { name: /允许发送群聊回复/ }).check();
+    await page.getByRole('radio', { name: '允许发送' }).check();
     await save(page);
     await expect.poll(() => drafts.length).toBe(2);
     expect(drafts[1]?.body.dialogue).toEqual({

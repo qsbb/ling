@@ -87,7 +87,7 @@ input[type='file']:enabled:hover::file-selector-button { background: var(--accen
     background-repeat: no-repeat;
   }
 
-  input:is([type='checkbox'], [type='radio']):not([hidden], .update-download-source input) {
+  input:is([type='checkbox'], [type='radio']):not([hidden], .update-download-source input, .binary-choice input) {
     appearance: none;
     margin: 0;
     padding: 0;
@@ -105,7 +105,7 @@ input[type='file']:enabled:hover::file-selector-button { background: var(--accen
     color: var(--accent-ink);
     cursor: pointer;
   }
-  input:is([type='checkbox'], [type='radio']):not([hidden]):disabled { opacity: .56; cursor: not-allowed; }
+  input:is([type='checkbox'], [type='radio']):not([hidden], .binary-choice input, .update-download-source input):disabled { opacity: .56; cursor: not-allowed; }
   input:is([type='checkbox'], [type='radio']):enabled:hover {
     box-shadow: 0 0 0 3px var(--focus-ring);
     border-color: var(--accent);
@@ -130,13 +130,13 @@ input[type='file']:enabled:hover::file-selector-button { background: var(--accen
     background: currentColor;
     transform: none;
   }
-  input[type='radio']:not([hidden], .update-download-source input) {
+  input[type='radio']:not([hidden], .update-download-source input, .binary-choice input) {
     border-radius: 50%;
   }
-  input[type='radio']:not(.update-download-source input):checked {
+  input[type='radio']:not(.update-download-source input, .binary-choice input):checked {
     border-color: var(--accent);
   }
-  input[type='radio']:not(.update-download-source input):checked::before {
+  input[type='radio']:not(.update-download-source input, .binary-choice input):checked::before {
     content: '';
     width: 10px;
     height: 10px;

@@ -924,6 +924,7 @@ export interface DialoguePolicy {
   direct_inbound_debug?: boolean;
   group_turn_budget: GroupLimit;
   group_attention_deferred?: boolean;
+  proactive_delivery_enabled?: number | boolean;
   proactive_daily_limit: number;
   quiet_start_minute: number;
   quiet_end_minute: number;

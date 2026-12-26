@@ -1,4 +1,4 @@
-/** 领域页共用的受控 tab 条（与 URL `?tab=` 同步，panel 保留 DOM + hidden）。 */
+/** 领域页共用的受控 tab 条（与 URL `?tab=` 同步）。 */
 import type { ReactElement, ReactNode } from 'react';
 import { ArrowLeftIcon } from './Icons';
 
@@ -27,6 +27,7 @@ export interface PageTabSpec<T extends string> {
   key: T;
   label: string;
   testid: string;
+  pending?: boolean;
 }
 
 interface PageTabsProps<T extends string> {
@@ -60,6 +61,8 @@ export function PageTabs<T extends string>({
           aria-controls={`domain-panel-${tab.key}`}
           className={`domain-tab${current === tab.key ? ' domain-tab--active' : ''}`}
           data-testid={tab.testid}
+          data-pending={tab.pending}
+          aria-label={tab.pending ? tab.label + '，有未保存修改' : undefined}
           onClick={() => onSelect(tab.key)}
         >
           {tab.label}
@@ -72,10 +75,13 @@ export function PageTabs<T extends string>({
 export function PageTabPanel<T extends string>({
   tab,
   current,
+  keepMounted = false,
   children,
 }: {
   tab: T;
   current: T;
+  /** 由上层在需要保留草稿时启用。 */
+  keepMounted?: boolean;
   children: ReactNode;
 }): ReactElement {
   return (
@@ -86,7 +92,7 @@ export function PageTabPanel<T extends string>({
       aria-labelledby={`domain-tab-${tab}`}
       hidden={current !== tab}
     >
-      {current === tab ? children : null}
+      {current === tab || keepMounted ? children : null}
     </div>
   );
 }
