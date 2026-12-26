@@ -523,7 +523,7 @@ describe('电脑操作与配对页', () => {
     it('原件、格式和内容分别核对，验收后等待文件复核，宽度 ' + width, async ctx => {
       if (skip(ctx)) return;
       const scope = { scope_ref: 'selected', kind: 'window', label: '示例图纸',
-        actions: ['invoke'], pixels: false, verify_copy: false, artifact: 'png' };
+        actions: ['invoke'], pixels: false, verify_copy: false, artifact: 'png', project:{project_ref:'studio',base:7} };
       const grant = { id: 'g', revision: 1, scope, purposes: ['manual'], mode: 'operate',
         pixels: false, confirm_input: false, expires_at: null, available: true, reason: '' };
       let runs: Record<string, unknown>[] = [];
@@ -558,6 +558,14 @@ describe('电脑操作与配对页', () => {
       await area.getByRole('button',{name:'验收这一版'}).click();
       await area.getByText('正在复核验收版本').waitFor();
       expect(await area.getByText('已验收并复核').count()).toBe(0);
+      expect(await area.getByText(/已存 v/).count()).toBe(0);
+      runs = [{ ...runs[0], state:'ended', outcome:'achieved', reason:'', revision:6,
+        artifact:{...result, review:'accepted', saved:{project_ref:'studio',base:7,number:9,separate:true} } }];
+      await area.getByText('已验收并复核').waitFor();
+      await area.getByText('第 2 版 · 可读').waitFor();
+      await area.getByText('已存 v9 · 起点 v7 · 另存，保留了原有进度').waitFor();
+      expect(await area.getByRole('button',{name:'验收这一版'}).count()).toBe(0);
+      expect((await overflowOf(page)).doc).toBeLessThanOrEqual(1);
       expect(requests.every(r => r.headers().accept === 'application/vnd.ling.computer.v2+json')).toBe(true);
       expect(requests.find(r => r.url().endsWith('/commands'))?.postDataJSON()).toMatchObject(
         {kind:'approve', decision_id:'verify_2', expected_revision:4});

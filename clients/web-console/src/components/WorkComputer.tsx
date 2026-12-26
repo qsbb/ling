@@ -29,6 +29,7 @@ export function CommissionPreview({ args, repeat }: {
     <small>目标和可见控件文字交给 {String(args.action_model)}。
       {!!args.vision_model && <>图像、目标和控件也可交给 {String(args.vision_model)}。</>}
       {output ? `本机核对原件和 ${output} 文件后，由你验收导出版本。` : '请在本机验收结果。'}
+      {typeof args.base === 'number' && <>验收后将明文保存在本机版本库，起点 v{args.base}。</>}
       {repeat && '这个范围已有一项完成的委托，请核对是否需要再次操作。'}</small>
   </>;
 }

@@ -13,5 +13,8 @@ export function ComputerArtifact({ result }: { result: ArtifactView }) {
     <div><dt>{formats[result.format]} 导出</dt>
       <dd>{result.output === 'ready' && `第 ${result.version} 版 · `}{outputs[result.output]}</dd></div>
     <div><dt>内容</dt><dd>{reviews[result.review]}</dd></div>
+    {result.saved && <div><dt>本机版本库</dt>
+      <dd>已存 v{result.saved.number} · 起点 v{result.saved.base}
+        {result.saved.separate && ' · 另存，保留了原有进度'}</dd></div>}
   </dl>;
 }

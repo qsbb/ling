@@ -49,7 +49,7 @@ export interface Assignment {
   state: string;
   expires_at: string;
   receipt: { verified?: boolean; data?: string; truncated?: boolean; observed_at?: string;
-    check?: ComputerTarget['check']; version?: number;
+    check?: ComputerTarget['check']; version?: number; local_version?: number;
     report?: string; review?: string; output_kind?: 'file' | 'message'; assistant_reply?: string;
     native?: string; usage?: string; tokens?: number };
   proposal?: { task: string; input: string; ticket: {
@@ -108,6 +108,7 @@ export interface Options {
 }
 export interface ComputerTarget {
   mode?: 'operate' | 'read';
+  base?: number | null;
   check?: 'artifact' | 'review';
   format?: 'text' | 'json' | 'png' | null;
 }

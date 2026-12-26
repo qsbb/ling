@@ -250,7 +250,8 @@ function ToolCall({ a, act }: { a: Assignment; act: Command }) {
     {(desktop || field) && a.receipt.verified && <small>已核验写入</small>}
     {field && a.state === 'succeeded' && !a.receipt.verified && <small>当前无法复核原稿或授权。</small>}
     {perform && a.receipt.verified && <small>{a.receipt.version
-      ? `本机第 ${a.receipt.version} 个导出版本已验收` : '本机结果已验收'}</small>}
+      ? `本机第 ${a.receipt.version} 个导出版本已验收` : '本机结果已验收'}
+      {a.receipt.local_version && ` · 版本库 v${a.receipt.local_version}`}</small>}
     {perform && a.state === 'succeeded' && !a.receipt.verified && <small>当前无法复核原委托或授权。</small>}
     {(field || perform) && a.computer_run && <button type="button" className={button}
       onClick={() => navigate(computerTaskPath(a.computer_run!))}>查看电脑任务</button>}

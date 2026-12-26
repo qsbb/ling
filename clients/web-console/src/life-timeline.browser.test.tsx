@@ -3102,7 +3102,7 @@ for (const width of [1440, 390]) {
     const page = await openRoute('/world', { width, height: 900 }, 'life-presence');
     page.setDefaultTimeout(6500);
     const field = { name: '路线图', ref: 'computer:map', state: 'available', revision: 4,
-      mode: 'operate', check: 'artifact', format: 'png', at: NOW };
+      mode: 'operate', check: 'artifact', format: 'png', base: 3, at: NOW };
     const goal = '只改工作副本，给西岸渡口补上标记。';
     const edits: Record<string, unknown>[] = [];
     await page.route('**/v1/work**', async route => {
@@ -3122,7 +3122,7 @@ for (const width of [1440, 390]) {
         computer_field: { ...field, ready: true }, job_check: { kind: 'computer', required: true, passed: done },
         attempts: [{
           id: 'call_map', runner: 'tool', tool: 'computer.perform', expires_at: NOW,
-          receipt: done ? { verified:true, version:2, check:'artifact' } : {},
+          receipt: done ? { verified:true, version:2, local_version:5, check:'artifact' } : {},
           state: done ? 'succeeded' : 'approval',
           tool_proposal: done ? null : { name: '操作选定范围', kind: 'computer', destination: field.name,
             args: { ...field, goal, action_model: '行动模型', vision_model: '识图模型', confirm_input: true } },
@@ -3146,10 +3146,11 @@ for (const width of [1440, 390]) {
     const text = await panel.innerText();
     expect(text).toContain('行动模型');
     expect(text).toContain('识图模型');
+    expect(text).toContain('明文保存在本机版本库，起点 v3');
     expect(text).not.toContain('替换编辑区');
     expect(await panel.evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
     await press('批准本次委托');
-    await panel.getByText('本机第 2 个导出版本已验收').waitFor();
+    await panel.getByText('本机第 2 个导出版本已验收 · 版本库 v5').waitFor();
     expect(edits[1]).toMatchObject({ expected: 2, action: 'approve_tool', target: 'call_map' });
     expect(await panel.getByText(/已核验写入|已发送文件/).count()).toBe(0);
     expect(await panel.evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);

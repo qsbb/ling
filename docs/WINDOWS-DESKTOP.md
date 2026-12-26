@@ -95,6 +95,27 @@ py -m connectors.desktop --url https://ling.example --computer window --pixels -
 2. 本机比较原件身份、内容与修改时间。新输出须在任务中先被观察为不存在，之后出现独立普通文件。支持非动画 PNG、UTF-8 JSON 和非空 UTF-8 文本，对应 `png`、`json`、`text`。输出核对上限为 8 MiB，PNG 最多 9,437,184 像素。链接、云占位符和网络盘不适用。文件被占用或尚未写完时，待应用保存后再继续核对。
 3. 等「内容」显示待验收，打开本机文件检查内容。点「验收这一版」后设备重新读取。原件发生变化时暂停。导出文件变更时要求重新验收。版本号只标记这次任务观察到的可读版本，不保存可还原的历史文件，也不能推断谁做了修改。
 
+### 隔天继续一份作品
+
+希望下次还能找回今天的原件和验收版时，给上面两条命令都加 `--project`，指向本机专用的空目录或已有版本库。第一次使用时会**立即明文保存原件**，即使后来没有配对或完成任务。请放在只有本人可读写的本地目录，避免同步到云端。每份文件最多 8 MiB，每个版本占用独立空间。工作文件、原件和导出文件放在版本库之外。
+
+```powershell
+py -m connectors.desktop --project "C:\Demo\history" --original "C:\Demo\map.png" --prepare-copy "C:\Demo\work.png"
+py -m connectors.desktop --url https://ling.example --computer window --pixels --project "C:\Demo\history" --original "C:\Demo\map.png" --copy-target "C:\Demo\marked.png" --verify-format png
+```
+
+文件经你验收并由设备复核后，才把这一版导出存进版本库。页面上的「第 1 版」从本次任务算起，「版本库 v2」从整个项目算起。若期间项目已有新进度，验收版会单独保存，当前版本不变。电脑操作页会列出两个编号和本次起点，关联事项的回执也保留版本号。遇到断线，可以用下面的查询命令核对是否已保存。
+
+```powershell
+py -m connectors.desktop --project "C:\Demo\history" --list-versions
+py -m connectors.desktop --project "C:\Demo\history" --compare-version 2 --original "C:\Demo\marked.png"
+py -m connectors.desktop --project "C:\Demo\history" --restore-version 2 --prepare-copy "C:\Demo\recovered.png"
+```
+
+- 继续当前版本时，以相符的原文件为新原件，另选空闲的工作与导出文件名。继续旧版本、另存版本或恢复出的同内容副本时，在准备和配对命令中都加 `--base-version 2`，并指定实际使用的 `--original`。每次都会重新核对内容。
+- 如果文件在任务外被改过，先检查变化。希望保留时，运行 `py -m connectors.desktop --project "C:\Demo\history" --record-change --base-version 2 --original "C:\Demo\marked.png"`。这里的 `2` 是你选择的比较起点，无法据此认定修改者。恢复只创建新文件，不会改写原文件或切换当前版本。
+- 设备只回报核对事实、项目代号和版本号。版本库不随 Ling 服务备份，撤回授权或解除配对也不会删除本机文件。请在停止使用后自行备份或删除整个目录。它可用于找回副本，无法防止有本机写权限的人篡改或删除数据。
+
 ### 本地演练
 
 用临时浏览器配置打开仓库的 [渡口路线图](../tests/fixtures/computer_use/ferry.html)。默认是控件版，文件地址末尾加 `?canvas` 切换为自绘版，加 `&reverse` 可以改变布局。将浏览器设为下载到空的测试目录，关闭同窗口的其他标签，选择该窗口并设置副本路径。自绘版额外加 `--pixels`。

@@ -118,6 +118,7 @@ function GrantEditor({ status, initial, busy, onSave, close }: {
       {mode === 'operate' && <span>允许更改窗口及所属对话框中的内容。{scope.kind === 'desktop' ? '可切换本机选定的窗口。' : ''}
         {scope.actions.includes('launch') ? '可启动本机指定的应用。' : ''}请移走无关账号和材料。</span>}
       {scope.artifact && mode === 'operate' && <span>成果任务在电脑上读取原件和指定的 {formats[scope.artifact]} 输出，回传核对结果与版本标识。请只打开独立工作副本。</span>}
+      {scope.project && mode === 'operate' && <span>本机版本库以 v{scope.project.base} 为起点，明文保留原件和你验收的版本。收回授权不会删除本机文件。</span>}
       {mode === 'field' && <span>仅替换本机选中的编辑区。原文留在电脑上，稿件由设备逐字核对。</span>}
       {allowed.includes('life') && <span>即使没有新消息，角色也能在自己的活动中选择这个范围。</span>}
       {allowed.includes('work') && <span>{fixed
@@ -200,7 +201,8 @@ function StartForm({ grants, busy, start }: {
     <div className="desktop-form__actions">
       <button className="button button--small button--primary" disabled={blocked}>开始任务</button>
       <span className="desktop-card__note">{grant && !grant.available ? reasonFor(grant.reason)
-        : { artifact: `核对原件是否变化和新导出的 ${grant?.scope.artifact ? formats[grant.scope.artifact] : '文件'} 能否读取。由你在本机查看内容，确认后再复核同一版本。`,
+        : { artifact: `核对原件是否变化和新导出的 ${grant?.scope.artifact ? formats[grant.scope.artifact] : '文件'} 能否读取。由你在本机查看内容，确认后再复核同一版本。`
+            + (grant?.scope.project ? `通过后存入本机版本库，起点 v${grant.scope.project.base}。` : ''),
           value: '原样替换并回读，不会自动保存。', copy: '只核对指定位置新出现非空文件，内容需另行检查。',
           review: 'Ling 结束操作后，等你在本机验收。', explore: '只记录探索经历，不认定交付。' }[chosen]}</span>
     </div>
