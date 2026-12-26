@@ -2132,6 +2132,8 @@ export interface DreamCard {
 
 /** `GET /v1/life/timeline` 的完整响应（字段名严格对齐后端契约）。 */
 export interface LifeTimelineOut {
+  /** 该日大纲中仍有效、可向主人展示的一句话。 */
+  day_focus?: string | null;
   /** Server-authorized actor day. Display windows can span multiple plan days. */
   action?: {
     position: 'today' | 'tomorrow';

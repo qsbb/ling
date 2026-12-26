@@ -472,6 +472,7 @@ export function LifeNowPage({ onBack, liveActivity, practiceOwner = false }: {
         ) : null}
 
         <LifeDay
+          owner={practiceOwner}
           timeline={timeline}
           timelineFailed={timelineFailed}
           onScheduleChange={setTimeline}

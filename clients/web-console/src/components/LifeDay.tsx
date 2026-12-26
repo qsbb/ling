@@ -71,6 +71,7 @@ interface LifeDayProps {
   timelineFailed?: boolean;
   onScheduleChange?: (value: LifeTimelineOut) => void;
   onInspect?: (segmentId: string) => void;
+  owner?: boolean;
   calendar?: CalendarDay;
   onCalendar?: () => void;
   /**
@@ -93,7 +94,11 @@ interface LifeDayProps {
  * 以前这一块自己按 `state === 'completed'` 另筛了一遍「今天留下的片段」，
  * 与时间线里那两处的口径都不一样——同一件事在页面上有三种说法。
  */
-export function LifeDay({ timeline, timelineFailed = false, fallbackCurrent, rest, now, onScheduleChange, onInspect, calendar, onCalendar }: LifeDayProps) {
+export function LifeDay({
+  timeline, timelineFailed = false, fallbackCurrent, rest, now, onScheduleChange, onInspect,
+  owner = false, calendar, onCalendar,
+}: LifeDayProps) {
+  const focus = owner ? timeline?.day_focus?.trim() : '';
   const preparations = calendar?.preparations ?? [];
   const at = useTimelineClock(now, timeline, rest?.until, ...preparations.map(item => item.start));
   const actualRest = rest?.until && rest.mode !== 'awake' && Date.parse(rest.until) > at.valueOf() ? rest : null;
@@ -199,6 +204,7 @@ export function LifeDay({ timeline, timelineFailed = false, fallbackCurrent, res
           ) : <div className="life-section-heading">
             <h2 id="life-today-title">今天</h2><time>{dayLabel(timeline.display_date)}</time>
           </div>}
+          {focus && <p className="life-day-focus">{focus}</p>}
           {calendar?.notes.length && onCalendar ? <button type="button" className="life-day-note" onClick={onCalendar}>
             {calendar.notes.join(' · ')} <span>查看月历 ›</span>
           </button> : null}

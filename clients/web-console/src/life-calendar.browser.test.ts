@@ -67,7 +67,9 @@ const calendar: LifeCalendar = {
   skipped: {}, rules: [], schedules: [school], day_notes: {[DAY]: ['本周按春季课表上课']}, adjustments: [],
   plan_states: {[DAY]: 'ready'}, entries: [lesson, call],
 };
+const focus = '今天先冲洗照片，晚一点再看选片。';
 const timeline = {
+  day_focus: focus,
   state: 'ready', plan_state: 'ready', revision: 7, display_date: DAY, plan_day: DAY,
   display_timezone: ZONE, actor_timezone: ZONE, display_window_start_at: DAY + 'T00:00:00+08:00',
   display_window_end_at: NEXT + 'T00:00:00+08:00', hidden_segment_count: 0, facts: [], intents: [],
@@ -153,6 +155,12 @@ async function capture(name: string) {
 for (const width of [375, 1440]) {
   it(`${width}px 从今天选课、调到另一天，预览同时保留冲突约定，回执未知时重用原请求`, async () => {
     const {commands, failures} = await open(width);
+    expect(await page.getByText(focus, {exact:true}).count()).toBe(1);
+    const today = page.locator('.life-today');
+    await today.scrollIntoViewIfNeeded();
+    if (process.env.SHOTS_DIR) {
+      await today.screenshot({path:join(process.env.SHOTS_DIR, 'today-' + width + '.png')});
+    }
     await capture('month-' + width);
     expect(await page.locator('.cal-selected').innerText()).toContain('提前 20 分钟准备');
     await button('调整这一次').click();
@@ -190,6 +198,7 @@ it('普通成员不请求月历、不展示私密数量或依据', async () => {
   await page.getByText('看看完整安排').click();
   await page.getByTestId('life-timeline').waitFor();
   expect(await page.getByText('月历与固定日程').count()).toBe(0);
+  expect(await page.getByText(focus).count()).toBe(0);
   expect(await page.locator('body').innerText()).not.toMatch(/摄影实验|春季课表|计划段 9|活动 7/);
   expect(reads).toEqual([]);
 }, TIMEOUT);

@@ -519,3 +519,18 @@ describe('每日日程按事情聚合', () => {
       .not.toContain('正在写作');
   });
 });
+
+it('今天只在主人看到有效大纲时保留原句，不重复标签或空间', () => {
+  const focus = '留出傍晚，把相册的最后一页做完。';
+  const render = (day_focus: string | null | undefined, owner: boolean) => renderToStaticMarkup(h(LifeDay, {
+    timeline: { ...TIMELINE, day_focus }, owner,
+  }));
+  const view = render(focus, true);
+  expect(view.split(focus)).toHaveLength(2);
+  expect(view.indexOf('life-today-title')).toBeLessThan(view.indexOf(focus));
+  expect(view.indexOf(focus)).toBeLessThan(view.indexOf('life-plan-list'));
+  expect(render(focus, false)).not.toContain(focus);
+  for (const empty of [null, undefined, '  ']) {
+    expect(render(empty, true)).not.toContain('life-day-focus');
+  }
+});
