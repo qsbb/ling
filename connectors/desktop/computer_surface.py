@@ -238,10 +238,39 @@ class Scene:
         old, new = self.target(action.target_ref), fresh.target(action.target_ref)
         return old.state_ref == new.state_ref and action.kind in new.actions
 
-    def message(self, watch: c.Watch, seq: int, crop=None):
+    def stamp(self, geometry: object, data: bytes) -> str:
+        return signature(
+            self.document,
+            geometry,
+            data,
+            self.surface_ref,
+            self.output_ref,
+            self.check_result,
+            self.artifact,
+            self.truncated,
+            [
+                (t.target_ref, t.state_ref, t.role, t.name, t.value, t.actions, t.focused)
+                for t in self.targets
+            ],
+        )
+
+    def wait_stamp(self, region: tuple[int, int, int, int] | None) -> str | None:
+        """Compare a fresh native crop before PNG encoding. Keep no pixels or labels."""
+        if self.image is None or self.image.mode != "RGB":
+            return None
+        x, y, width, height = region or (0, 0, *self.image.size)
+        pixels = hashlib.sha256()
+        # Avoid a second window-sized allocation for unscaled multi-monitor captures.
+        rows = max(1, 1024 * 1024 // (3 * width))
+        for top in range(y, y + height, rows):
+            strip = self.image.crop((x, top, x + width, min(y + height, top + rows)))
+            pixels.update(strip.tobytes())
+        return self.stamp((self.origin, self.image.size, x, y, width, height), pixels.digest())
+
+    def message(self, watch: c.Watch, seq: int, crop=None, *, repeated: str | None = None):
         frame = None
         data = b""
-        if self.image is not None and watch.pixels:
+        if self.image is not None and watch.pixels and repeated is None:
             if watch.local_frame:
                 if not self.projection or self.projection.region != crop:
                     raise Unavailable("target_changed")
@@ -259,20 +288,7 @@ class Scene:
                     width=self.image.width, height=self.image.height, area=self.projection.area
                 ),
             )
-        fingerprint = signature(
-            self.document,
-            self.projection,
-            data,
-            self.surface_ref,
-            self.output_ref,
-            self.check_result,
-            self.artifact,
-            self.truncated,
-            [
-                (t.target_ref, t.state_ref, t.role, t.name, t.value, t.actions, t.focused)
-                for t in self.targets
-            ],
-        )
+        fingerprint = repeated or self.stamp(self.projection, data)
         obs = c.Observation.model_validate(
             dict(
                 type="observation",
@@ -287,7 +303,8 @@ class Scene:
                 surface_ref=self.surface_ref,
                 output_ref=self.output_ref if watch.check in {"copy", "artifact"} else None,
                 artifact=self.artifact,
-                targets=[] if watch.local_frame else self.targets,
+                targets=[] if watch.local_frame or repeated else self.targets,
+                unchanged=True if repeated else None,
                 frame=frame,
                 truncated=self.truncated,
                 check_result=self.check_result,

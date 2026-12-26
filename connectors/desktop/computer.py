@@ -115,6 +115,7 @@ class Computer:
         self.stop = Event()
         self.region: tuple | None = None
         self.last_seen: tuple | None = None
+        self.last_wait_stamp: str | None = None
 
     def pulse(self, *, busy: bool = False) -> c.Pulse:
         # The peer must echo a live request to begin a capture. Each is consumed once.
@@ -199,16 +200,21 @@ class Computer:
                         scene.projection = projection
                 else:
                     raise Unavailable("target_changed")
-            self.obs, binary = scene.message(watch, self.seq, region)
+            context = (watch.run_id, watch.run_revision, watch.goal_rev, watch.grant_revision)
+            stamp = scene.wait_stamp(region) if watch.compare_previous and watch.pixels else None
+            repeated = None
+            if (
+                stamp
+                and self.last_wait_stamp == stamp
+                and self.last_seen
+                and self.last_seen[:-1] == context
+            ):
+                repeated = self.last_seen[-1]
+            self.obs, binary = scene.message(watch, self.seq, region, repeated=repeated)
             if not self.valid(deadline):
                 raise Unavailable("timeout")
-            seen = (
-                watch.run_id,
-                watch.run_revision,
-                watch.goal_rev,
-                watch.grant_revision,
-                self.obs.scene_ref,
-            )
+            self.last_wait_stamp = stamp
+            seen = (*context, self.obs.scene_ref)
             if watch.compare_previous and self.last_seen == seen:
                 self.obs = self.obs.model_copy(
                     update={"unchanged": True, "targets": [], "frame": None}
@@ -230,6 +236,7 @@ class Computer:
             )
             return self.obs, binary
         except (Unavailable, OSError, ValueError) as exc:
+            self.last_wait_stamp = None
             self.scene = self.obs = None
             return c.Observation.model_validate(
                 dict(

@@ -608,18 +608,37 @@ def test_point_confirmation_binds_document_state_and_every_path_pixel_but_ignore
 
 def test_identical_visual_observations_drop_the_frame_and_tree_only_for_the_same_running_task(
     tmp_path,
+    monkeypatch,
 ):
+    from connectors.desktop import computer_surface
+
+    encoded = []
+
+    def compress(*args):
+        encoded.append(True)
+        return encode(*args)
+
+    monkeypatch.setattr(computer_surface, "encode", compress)
+
     class Visual(Field):
         scope = c.Scope(
             scope_ref="local", kind="window", label="地图", actions=["click"], pixels=True
         )
         picture = Image.new("RGB", (800, 600), "navy")
+        label = "渡口"
+        origin = (0, 0)
 
         def capture(self, watch):
+            self.captures += 1
             return Scene(
                 "map",
-                [c.Target(target_ref="place", state_ref="s", name="渡口", role="Text", actions=[])],
+                [
+                    c.Target(
+                        target_ref="place", state_ref="s", name=self.label, role="Text", actions=[]
+                    )
+                ],
                 image=self.picture.copy(),
+                origin=self.origin,
             )
 
     surface = Visual()
@@ -644,10 +663,24 @@ def test_identical_visual_observations_drop_the_frame_and_tree_only_for_the_same
     assert png and same.unchanged and not empty and not same.frame and not same.targets
     assert computer.scene is None
     assert same.scene_ref == first.scene_ref and same.capture_seq > first.capture_seq
+    for _ in range(3):
+        empty, data = grab(compare_previous=True, viewport=first.frame.frame_id)
+        assert empty.unchanged and empty.scene_ref == first.scene_ref and not data
+        assert computer.scene is None and not empty.targets and not empty.frame
+    assert surface.captures == 5 and len(encoded) == 2
     surface.picture.putpixel((10, 10), (255, 0, 0))
     changed, png = grab(compare_previous=True, viewport=first.frame.frame_id)
-    assert not changed.unchanged and png and changed.targets
+    assert not changed.unchanged and png and changed.targets and len(encoded) == 3
+    surface.label = "停运"
+    labels, _ = grab(compare_previous=True, viewport=changed.frame.frame_id)
+    assert labels.targets[0].name == "停运" and len(encoded) == 4
+    surface.origin = (-1280, 0)
+    moved, _ = grab(compare_previous=True, viewport=labels.frame.frame_id)
+    assert moved.frame and not moved.unchanged and len(encoded) == 5
+    revised, _ = grab(compare_previous=True, run_revision=3)
+    assert revised.frame and revised.targets and len(encoded) == 6
     other, data = grab(run_id="other", compare_previous=True)
+    assert len(encoded) == 7
     assert not other.unchanged and data == png.replace(
         changed.frame.frame_id.encode(), other.frame.frame_id.encode()
     )
@@ -691,3 +724,27 @@ def test_only_a_target_change_can_support_a_new_attempt_after_an_input(kind):
         fresh.origin = old.origin
     assert driver._verify(old, None, action, lambda: True) == ("observed", proof)
     assert driver._verify(old, None, action, lambda: False) == ("unknown", "")
+
+
+def test_wait_stamp_compares_the_authorized_crop_and_all_control_and_output_metadata():
+    canvas = Image.new("RGB", (1080, 720), "navy")
+    original = Scene("map", [], image=canvas, surface_ref="surface", output_ref="slot")
+    region = (20, 30, 900, 640)
+    before = original.wait_stamp(region)
+    assert before
+    canvas.putpixel((5, 719), (255, 0, 0))
+    assert original.wait_stamp(region) == before
+    for change in (
+        dict(surface_ref="other"),
+        dict(output_ref="another"),
+        dict(check_result="copy_created"),
+        dict(artifact=c.ArtifactRead(original="same", output="missing")),
+        dict(document="another"),
+        dict(origin=(-1, -1)),
+        dict(truncated=True),
+    ):
+        assert replace(original, **change).wait_stamp(region) != before
+    assert original.wait_stamp((20, 31, 900, 640)) != before
+    assert replace(original, image=canvas.convert("P")).wait_stamp(region) is None
+    canvas.putpixel((919, 669), (255, 0, 0))
+    assert original.wait_stamp(region) != before
