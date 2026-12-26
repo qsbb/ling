@@ -1203,10 +1203,11 @@ requests 目录，**不**访问 registry、**不**改 `status.json`。它是只�
 | `plan_day` | **角色**计划日（角色本地午夜日）——展示窗口起点落在哪个计划日 |
 | `plan_window_start_at` / `plan_window_end_at` | 该计划日的 UTC 半开区间（**角色**时区） |
 | `outline_due_at` | 生成到期时刻：`plan_day − 1` 角色本地 21:00 的 UTC 瞬时 |
-| `generated_at` | 当前版本**实际提交**时刻（`day_plans.updated_at`）；无计划行时为 `null` |
+| `generated_at` | 当前计划行最后修改时间（`day_plans.updated_at`）。失败标记等操作也会更新它 |
+| `last_model_outline_at` | 该角色所有计划日中，最近一次实际提交模型大纲的时间。没有可确认的提交时为 `null` |
 
-`outline_due_at` 与 `generated_at` 是两件事："应当什么时候生成"与"实际上什么时候
-生成"。DST 当天窗口可能是 23/25 小时，**不要**用 `+24h` 自己算。
+只有主人可读最后修改时间和模型大纲提交时间。两者都不能用来判断某项活动已经开始。
+遇到夏令时切换，当天窗口可能是 23 或 25 小时，按响应中的边界展示。
 
 ### 11.3 状态：`state` 与 `plan_state`
 
@@ -1258,18 +1259,40 @@ requests 目录，**不**访问 registry、**不**改 `status.json`。它是只�
   可能不同。前端不要用 `start_at` 反推归属日。
 - 已替代（`superseded`）的段**不返回**（它们与当前段在时间上重叠），只由顶层
   `superseded_segment_count` 计数——用来标"计划改动过"。
-- 预计睡眠段 `anchor_kind=sleep` 只表示**预计休息**，不能读成"她睡着了"，
-  也不能当承诺展示。
+- `anchor_kind=sleep` 表示为休息预留的时段。是否开始睡觉要核对实际记录。
 
-### 11.5 `facts[]`：事实层（与计划分开）
+### 11.5 `facts[]` 中的活动与选择
 
-每条：`activity_id`、`state`（`running|paused|completed|failed`）、`origin`、
-`evidence_kind`、`scene_valid_until`、`started_at`、`ended_at`、`place_id`。
+每条包含 `activity_id`、`kind`、`state`、`origin`、`evidence_kind`、`started_at`、
+`ended_at`、`place_id` 和 `scene_valid_until`。双方都可见且关联有效时才会给出
+`schedule_segment_id`。同一时段可能先产生一次选择，再产生一条独立的工作记录。
+`state` 除了 `running`、`paused`、`completed` 和 `failed`，还可能是日程机会的
+`proposed` 或 `cancelled`。不能把 `facts` 的长度直接当成做过的事的数量。
 
-**计划时段结束不会把段改名成"已做"。** 只有 `activities` 里已经发生过的进程
-出现在这里；`evidence_kind=clock_only` 只证明"时间到了"，`observed` /
-`user_confirmed` 才是事实。`scene_valid_until` 只在情景提交**仍有效**时给出
-（过期即 unknown，`null`），且只挂在那条与之对应的活动上。
+| `schedule_outcome` | 如何理解 |
+| --- | --- |
+| `null` | 独立活动，按它自己的状态和回执判断 |
+| `pending` | 尚未选择。时段过去后仍无回执，只能说明执行未确认 |
+| `elapsed` / `skipped` | 时段已过或她明确略过了这一次 |
+| `delegated` | 转去执行其他行动，结果看对应的工作或工具回执 |
+| `simulating` | 已选择并开始模拟。只有对应场景仍有效时才显示正在进行 |
+| `simulated` | 这段模拟已结束，只确认参与，不推断产生了计划里的成果 |
+| `unverified` | 现有依据不足，或关联已失效，不能据此声称做过 |
+
+`evidence_kind=clock_only` 只证明时间到了。`simulated_outcome` 记录模拟中的经过。
+外部事实需要 `observed` 或 `user_confirmed` 等实际依据。`scene_valid_until` 只挂在
+当前仍有效的对应活动上，到期需要重新读取。仅凭 `state=running` 不能断定她此刻在做什么。
+
+`simulation_name` 给出可展示的活动类别。原题「打算去河堤散步，看看水鸟」可保留在
+计划里。模拟散步已结束时，活动一栏写「散步」，看到水鸟需要单独的依据。
+`body_actions[]` 逐条给出 `occurred_at` 和 `description`，只包含展示日内已核实的
+模拟动作。例如同一顿早餐可有「08:05 喝了水」和「08:08 吃了一部分」两条记录。
+时段跨午夜时，每个动作只出现在对应的展示日。休息起止见 §11.4。
+
+只有 `role=owner` 的账号可获得具体身体动作和顶层 `body_generation`。其他账号的
+动作数组为空，版本为 `null`。同步读取时间轴和 `/v1/life/body` 时，若两边均有版本号，
+将 `body_generation` 与身体响应的 `generation` 比较，补读版本较早的一侧。
+某次动作被撤回后，旧响应不能再用于显示它仍然有效。
 
 ### 11.6 `intents[]`：未来 7 天的意向（不是日计划）
 
@@ -1306,7 +1329,8 @@ owner 的判定：`role=owner`，或登录账号绑在 owner 的 subject 上。
 非 owner 不返回私有部分的存在性。计数为零，`has_private_content` 为假，
 不可据此推断是否有私有安排，亦不能把视图中的空白当作可约时间。
 私聊产生的承诺按当事人隔离。即使是主人，也不能读取别人的约定内容。
-实际休息记录与 `/v1/life/body` 一样要求账号具有 owner 角色。
+实际休息记录、具体身体动作与身体版本均要求账号具有 `owner` 角色，
+与 `/v1/life/body` 的权限一致。仅绑定到相同主体的账号不能读取这些字段的内容。
 
 ### 11.9 `GET /v1/dashboard` 的两块新摘要（与旧 `agenda` 并列）
 
@@ -1351,10 +1375,12 @@ owner 的判定：`role=owner`，或登录账号绑在 owner 的 subject 上。
 
 ### 11.10 聊天侧复用同一投影
 
-聊天里问"今天她要干什么"时读**同一份**只读投影：只能说"她**打算/可能**在
-09:00 左右吃早餐；下午还没决定"；只有存在真实的 `activities` 且 scene 未过期
-才能说"模拟生活中正在……"；`tentative` 不能说约好，`confirmed` 必须附来源；
-梦只有用户明确问且受众允许时，以"模拟梦景"呈现。
+聊天按当前受众能读到的记录区分时间。未来的计划可以说「打算九点吃早餐」。
+已经过去却只有安排时，可以说「原来留了九点吃早餐」。有可见的模拟散步记录时，
+可以说明散步已结束。只有活动和对应场景都仍有效，才能表示此刻正在进行。
+这些例子说明记录能支持的范围，实际措辞由角色决定。网页上的主人权限不随聊天转交。
+`tentative` 不能说成约好，`confirmed` 必须附来源。梦只有用户明确问且受众允许时，
+才以「模拟梦景」呈现。
 
 
 ### 11.11 月历与固定日程
