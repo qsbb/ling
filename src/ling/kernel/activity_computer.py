@@ -74,6 +74,8 @@ async def options(db, settings, cfg, now, *, only: str | None = None) -> dict[st
         label = {"read": "只读", "operate": "操作窗口", "field": "替换选定编辑区"}[mode]
         if policy["vision_model"]:
             label += "，沿用选留内容时只看控件" if only else "，按需看图"
+        if computer_readings.grant_limit(grant, cfg, now):
+            label += "，explore 可为本活动限时选留一段控件原文和自己的想法"
         result[grant.id] = Option(
             grant.id,
             grant.revision,

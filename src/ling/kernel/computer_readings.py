@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, tzinfo
 
 from cryptography.exceptions import InvalidTag
 
@@ -15,12 +15,11 @@ from ling.infra.security import SecretBox
 from ling.ports.model import ModelTarget
 
 
-def until(grant, run, cfg, now: datetime) -> datetime | None:
+def grant_limit(grant, cfg, now: datetime) -> datetime | None:
+    """What a new exploration can request. The actual activity can end sooner."""
     deadline = grant.policy.get("remember_until")
     if (
         not deadline
-        or run.source != "life"
-        or run.check != "explore"
         or grant.policy["scope"]["kind"] == "field"
         or "life" not in grant.policy["purposes"]
         or not cfg.memory.max_injected_memories
@@ -28,6 +27,17 @@ def until(grant, run, cfg, now: datetime) -> datetime | None:
     ):
         return None
     end = datetime.fromisoformat(deadline)
+    if grant.expires_at:
+        end = min(end, grant.expires_at)
+    return end if end > now else None
+
+
+def until(grant, run, cfg, now: datetime) -> datetime | None:
+    if run.source != "life" or run.check != "explore":
+        return None
+    end = grant_limit(grant, cfg, now)
+    if not end:
+        return None
     if run.expires_at:
         end = min(end, run.expires_at)
     end = min(end, run.created_at + timedelta(days=cfg.memory.max_retention_days))
@@ -88,16 +98,27 @@ class Reading:
     received_at: str | None
     truncated: bool | None
 
-    def render(self) -> dict:
-        times: dict = {"选留时间": self.when}
+    def excerpt(self, zone: tzinfo | None = None) -> dict:
+        """A prior observation has neither an actionable target nor a current value."""
+
+        def local(value: str) -> str:
+            return datetime.fromisoformat(value).astimezone(zone).isoformat() if zone else value
+
+        times: dict = {"选留时间": local(self.when)}
         if self.received_at:
-            times["收到界面文字的时间"] = self.received_at
+            times["收到界面文字的时间"] = local(self.received_at)
             times["当时未读全控件或文字"] = self.truncated
         return {
             **times,
             "当时控件显示的片段，内容未经查证": self.observed,
+        }
+
+    def render(self, zone: tzinfo | None = None) -> dict:
+        deadline = self.expires.astimezone(zone) if zone else self.expires
+        return {
+            **self.excerpt(zone),
             "当时的想法，可能有误": self.thought,
-            "仅限当前活动使用至": self.expires.isoformat(),
+            "仅限当前活动使用至": deadline.isoformat(),
         }
 
 

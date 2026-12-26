@@ -249,6 +249,20 @@ async def test_reschedule_and_choose_after_midnight(wire):
         clock=lambda: due + timedelta(minutes=2),
     )
     assert len(plan.menus) == 1 and DISPLAY in str(plan.menus[0])
+    context = plan.menus[0]
+    opened = datetime.fromisoformat(context["提出目的的时间"])
+    current = datetime.fromisoformat(context["当前时间"])
+    selected = context["本次活动中选留的电脑观察"]
+    received = datetime.fromisoformat(selected["收到界面文字的时间"])
+    assert opened <= received < due <= current
+    assert opened.tzinfo == current.tzinfo == received.tzinfo
+    assert current.date() > opened.date()
+    assert context["日期参照"] == {
+        "目的提出当天": opened.date().isoformat(),
+        "当时说的明天": (opened.date() + timedelta(days=1)).isoformat(),
+        "现在的今天": current.date().isoformat(),
+    }
+    assert rid not in str(context)
     assert (await get(aid)).state == "completed"
 
 
@@ -439,4 +453,28 @@ async def test_record_keeps_time_of_arrival_distinct_from_time_of_selection(wire
         await db.flush()
         old = await computer_readings.recall(db, wire.env.settings, row, utcnow())
         assert old and old.render()["选留时间"] == data["选留时间"]
-        assert "收到界面文字的时间" not in old.render() and "当时未读全控件或文字" not in old.render()
+        assert (
+            "收到界面文字的时间" not in old.render() and "当时未读全控件或文字" not in old.render()
+        )
+
+
+@pytest.mark.parametrize("native", [False, True])
+async def test_life_planner_sees_what_each_source_can_offer_before_choosing(wire, native):
+    wire.http.headers["Accept"] = c.V2_MEDIA
+    await wire.close()
+    wire.scope = dict(scope_ref="notice", kind="window", label="图书馆", actions=[], pixels=False)
+    await wire.connect()
+    await wire.grant(
+        mode="read", purposes=["life"], remember_until=(utcnow() + timedelta(days=1)).isoformat()
+    )
+    await wire.grant("grant_b", mode="read", purposes=["life"])
+    await wire.grant("grant_c", mode="read", purposes=["manual"])
+    aid = await new_activity(wire.env)
+    menus = await choose(wire, aid, decision=CHOICE, native=native)
+    choices = menus[0]["电脑自用范围"]
+    assert {choice["scope_ref"] for choice in choices} == {"grant_a", "grant_b"}
+    assert {choice["scope_ref"] for choice in choices if "选留" in choice["用途"]} == {"grant_a"}
+    assert {"search", "computer_use"} <= set(menus[0]["工具"])
+    sources = menus[0]["资料来源"]
+    assert "知识库" in sources["search"] and "当前" in sources["computer_use"]
+    assert (await get(aid)).checkpoint["computer_pending"]
