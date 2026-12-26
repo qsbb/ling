@@ -18,7 +18,7 @@ from ling.domains.desktop.service import lock_device
 from ling.infra.db import session_scope
 from ling.infra.models import utcnow
 from ling.infra.security import new_id
-from ling.kernel import computer_readings
+from ling.kernel import computer_context, computer_readings
 from ling.kernel import computer_use as controller
 
 
@@ -61,6 +61,7 @@ class Link:
     wait_scene: str = ""
     last_waited: str = ""
     wait_run: tuple[str, int] | None = None
+    previous: computer_context.Previous | None = None
 
     async def device(self, db):
         device = await lock_device(db, self.actor)
@@ -84,6 +85,8 @@ class Link:
 
     def release(self, settled_op: str | None = None) -> c.Unwatch | None:
         watch, self.watch = self.watch, None
+        if self.previous and self.previous.op_id != settled_op:
+            self.previous = None
         self.inspecting = None
         self.stage = ""
         if watch:
@@ -130,6 +133,7 @@ class Link:
                     )
                 return None
             if not msg.ready or msg.taken or not msg.idle or device.paused or device.computer_input:
+                self.previous = None
                 return None
             run = await db.scalar(
                 select(cu.Run)
@@ -154,13 +158,17 @@ class Link:
                 .limit(1)
             )
             if run is None:
+                self.previous = None
                 return None
             if run.state == "waiting" and await ex.input_busy(db, device, utcnow()):
                 return None
             checked = await controller.valid(db, self.settings, device, run)
             if not checked:
+                self.previous = None
                 return None
             grant, _ = checked
+            if self.previous and not self.previous.matches(run, grant.policy["action_model"]):
+                self.previous = None
             now = utcnow()
             if ex.remaining(run, now) < 1:
                 await cu.interrupt(db, device, run, "expired")
@@ -235,6 +243,7 @@ class Link:
             or (obs.frame and obs.frame.local and not obs.targets)
         )
         self.last_seq, self.stage = obs.capture_seq, "thinking"
+        previous, self.previous = self.previous, None
         async with session_scope() as db:
             device = await self.device(db)
             context = await self.active(db, device, watch)
@@ -281,7 +290,7 @@ class Link:
                 ex.require(current and current[2].revision == cfg.revision and self.watch == watch)
 
         return await controller.decide(
-            self.router, cfg, grant, run, material, obs, pixels, before_io
+            self.router, cfg, grant, run, material, obs, pixels, before_io, previous
         )
 
     def scene_stamp(self, obs: c.Observation) -> str:
@@ -374,6 +383,7 @@ class Link:
                         run.decision = None
                         cu.transition(run, "paused", "timeout")
                         return self.release()
+                confirmed = bool((run.decision or {}).get("approved"))
                 message = await ex.prepare(
                     db, device, run, grant, obs, choice, self.box, dependency=dependency
                 )
@@ -383,6 +393,13 @@ class Link:
                 return self.release()
             if message is None:
                 return self.release()
+            self.previous = computer_context.Previous.prepare(
+                message,
+                obs,
+                grant.policy["action_model"],
+                [controller.description(k) for k in controller.options(grant, obs, run.check)],
+                confirmed=confirmed,
+            )
             self.stage = "prepared"
             return message
 
@@ -418,6 +435,8 @@ class Link:
             if run.state == "running":
                 await controller.valid(db, self.settings, device, run)
             ex.record(db, device, run, step, msg)
+            if msg.dispatch != "returned" or run.state != "running":
+                self.previous = None
             return self.release(msg.op_id) or c.Ack(
                 type="ack", epoch=self.epoch, settled_op=msg.op_id
             )
@@ -430,6 +449,7 @@ class Link:
             return c.Ack(type="ack", epoch=self.epoch, settled_op=msg.op_id)
 
     async def close(self):
+        self.previous = None
         async with session_scope() as db:
             device = await lock_device(db, self.actor)
             if device and device.computer_epoch == self.epoch:

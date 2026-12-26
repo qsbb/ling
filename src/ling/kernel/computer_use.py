@@ -13,7 +13,7 @@ from ling.contracts import computer_use as c
 from ling.domains.desktop import computer_use as cu
 from ling.domains.desktop import execution as ex
 from ling.infra.models import User, utcnow
-from ling.kernel import action_choice, computer_readings, solitude
+from ling.kernel import action_choice, computer_context, computer_readings, solitude
 from ling.kernel.behavior import BehaviorResponse
 from ling.kernel.tool_view import EMERGENCY_STOP_FILENAME, EmergencyStopRegistry
 from ling.models.router import RequestWithdrawn
@@ -29,7 +29,7 @@ PROMPT = """你正在操作已获准的电脑，每次只选下一步。当前�
 不要登录、输入密码或联系他人。需要本人处理用 ask。可以换方法、等变化或结束。
 只有真实回读能证明结果。避免重复写入。控件用本次 target_ref。点位用所给图像左上角起算的整数像素。
 控件明确时优先使用控件。打开菜单或对话框后重新观察。目标不清时可用 observe 查看局部。
-已选稿件必须原样使用 material=selected，不要猜写文本。只提交一个完整动作，不输出推理或说明。"""
+只提交一个完整动作，不输出推理或说明。"""
 FORMATS = {
     "observe": "observe 请求查看窗口图像。已有图像可带 crop={x,y,width,height} 放大局部",
     "wait": "wait 等待目标变化",
@@ -40,8 +40,8 @@ FORMATS = {
     "invoke": "invoke target_ref 激活控件",
     "switch": "switch target_ref 切到所选窗口",
     "launch": "launch target_ref 打开本机已选应用",
-    "set_value": "set_value target_ref 及 text 或 material，替换编辑区内容",
-    "type_text": "type_text target_ref 及 text，在光标处输入",
+    "set_value": '{"kind":"set_value","target_ref":"...","text":"..."} 替换该控件的全部文字',
+    "type_text": '{"kind":"type_text","target_ref":"...","text":"..."} 在光标处输入',
     "key": "key target_ref 及 key，为允许的单一按键或组合",
     "click": "click point={x,y}，button 可为 left 或 right",
     "scroll": "scroll point={x,y} 及 ticks，正数向上、负数向下",
@@ -136,6 +136,12 @@ def options(grant, obs: c.Observation, check: str) -> list[str]:
     return sorted(offered | {"wait", "ask", "finish", "yield"})
 
 
+def description(kind: str, *, material: bool = False) -> str:
+    if kind == "set_value" and material:
+        return 'set_value target_ref 和 material="selected"，逐字替换为已选稿件'
+    return FORMATS[kind]
+
+
 def tool_spec(kind: str, *, material: bool) -> ToolDefinition:
     # Flat schemas work with both native tool adapters and text providers.
     point = c.Point.model_json_schema()
@@ -168,7 +174,7 @@ def tool_spec(kind: str, *, material: bool) -> ToolDefinition:
             fields["button"] = {"type": "string", "enum": ["left", "right"]}
     return ToolDefinition(
         name="computer_" + kind,
-        description=FORMATS[kind],
+        description=description(kind, material=material),
         parameters={
             "type": "object",
             "properties": fields,
@@ -187,6 +193,7 @@ async def decide(
     obs: c.Observation,
     pixels: bytes | None,
     before_io: Callable[[], Awaitable[None]],
+    previous: computer_context.Previous | None = None,
 ) -> c.Choice | None:
     profile = cu.VISION if pixels else cu.ACTION
     resolved = cfg.resolve_profile(profile)
@@ -198,6 +205,7 @@ async def decide(
         grant, run, cfg, utcnow()
     ):
         offered.append("reflect")
+    controls, refs = computer_context.controls(obs)
     payload: dict[str, Any] = {
         "目标": material["goal"],
         "目标版本": run.evidence.get("goal_rev", 1),
@@ -206,16 +214,16 @@ async def decide(
         "上次实际结果": cu.describe(run),
         "上次操作": run.evidence.get("action"),
         "控件列表已截断": obs.truncated,
-        "控件": [t.model_dump(exclude={"state_ref"}) for t in obs.targets],
-        "动作": [FORMATS[k] for k in offered],
+        "控件": controls,
+        "动作": [description(k, material=run.check == "value") for k in offered],
     }
     if run.check == "artifact":
         payload["导出核对"] = {
             "格式": grant.policy["scope"]["artifact"],
             "方式": "仅在工作副本中操作。导出到本机已选位置，原件须保持不变。无法确定目标位置时请询问。文件可读后由人验收内容。",
         }
-    if previous := run.evidence.get("previous_action"):
-        payload["旧目标的最后一步，先核对现状，保留人的改动"] = previous
+    if former := run.evidence.get("previous_action"):
+        payload["旧目标的最后一步，先核对现状，保留人的改动"] = former
     if run.source == "manual" and material.get("answers"):
         payload["本次补充，不能改变权限和验收条件"] = material["answers"]
     if "key" in offered:
@@ -227,8 +235,16 @@ async def decide(
     instructions = (
         "只用一个对应的工具。" if native else '只返回一个 JSON 对象，如 {"kind":"finish"}。'
     )
+    if run.check == "value":
+        instructions += "已选稿件必须原样使用 material=selected，不要猜写文本。"
+    history: tuple[ChatMessageIn, ...] = ()
+    if previous and not pixels and previous.matches(run, grant.policy["action_model"]):
+        instructions += "之前的动作只用于核对进度。只选择最后一轮控件的 actions 所列动作。"
+        instructions += "历史编号 p1、p2 等已失效。核对上一步的结果，只做尚未完成的事。"
+        history = previous.messages(material["goal"])
     messages = [
         ChatMessageIn(role="system", content=PROMPT + instructions),
+        *history,
         ChatMessageIn(
             role="user",
             content=json.dumps(payload, ensure_ascii=False),
@@ -279,6 +295,10 @@ async def decide(
         choice = Proposal.model_validate(proposal).root
         if choice.kind not in offered:
             return None
+        if isinstance(choice, c.Invoke | c.Edit | c.Key | c.Reflect):
+            if choice.target_ref not in refs:
+                return None
+            return choice.model_copy(update={"target_ref": refs[choice.target_ref]})
         return choice
     except (ValueError, ModelError, RequestWithdrawn, TimeoutError, RecursionError):
         return None
