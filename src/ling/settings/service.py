@@ -42,6 +42,7 @@ from ling.ports.config import (
     voice_requirement_issue,
 )
 from ling.ports.model import (
+    DEFAULT_MODEL_TIMEOUT_SECONDS,
     SLOT_LABELS,
     SLOT_ORDER,
     ModelCapability,
@@ -667,7 +668,7 @@ class ConfigService:
             # 传输与额度：-1 表示不限制，其余必须是正数。
             # 这些校验放在**供应商**这一层，因为三项都跟着供应商走；
             # 职责那边只回答"交给谁"，不回答"怎么连、能用多少"。
-            timeout = cfg.get("timeout_seconds", 60.0)
+            timeout = cfg.get("timeout_seconds", DEFAULT_MODEL_TIMEOUT_SECONDS)
             try:
                 timeout_val = float(timeout)
             except (TypeError, ValueError):
@@ -1420,7 +1421,7 @@ def _apply_patch(
                 "extra": dict(raw.get("extra", existing.get("extra", {}))),
                 "models": models,
                 "timeout_seconds": float(
-                    raw.get("timeout_seconds", existing.get("timeout_seconds", 60.0))
+                    raw.get("timeout_seconds", existing.get("timeout_seconds", DEFAULT_MODEL_TIMEOUT_SECONDS))
                 ),
                 "max_output_tokens": raw.get(
                     "max_output_tokens", existing.get("max_output_tokens")
@@ -1623,7 +1624,7 @@ def effective_from_payload(
             enabled=bool(raw.get("enabled", True)),
             extra=dict(raw.get("extra") or {}),
             models=_provider_models(raw.get("models")),
-            timeout_seconds=float(raw.get("timeout_seconds", 60.0)),
+            timeout_seconds=float(raw.get("timeout_seconds", DEFAULT_MODEL_TIMEOUT_SECONDS)),
             max_output_tokens=raw.get("max_output_tokens"),
             daily_token_limit=raw.get("daily_token_limit"),
         )

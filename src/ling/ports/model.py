@@ -15,6 +15,8 @@ from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import Any, Protocol, runtime_checkable
 
+DEFAULT_MODEL_TIMEOUT_SECONDS = 60.0
+
 
 class ProviderKind(StrEnum):
     fake = "fake"
@@ -494,7 +496,7 @@ class ModelRequest:
     profile: str = "dialogue.fast"
     config_revision: int = 0
     trace_id: str | None = None
-    timeout_seconds: float = 60.0
+    timeout_seconds: float = DEFAULT_MODEL_TIMEOUT_SECONDS
     # ---------------------------------------------------- 原生工具回路
     #
     # 空元组 = **不发** ``tools`` 字段（而不是发一个空数组）。有些兼容端点
@@ -800,6 +802,7 @@ class ModelTarget:
 
 
 __all__ = [
+    "DEFAULT_MODEL_TIMEOUT_SECONDS",
     "LEGACY_PROVIDER_KIND_ALIASES",
     "NATIVE_TOOLS_PROFILES",
     "PROFILE_CAPABILITIES",

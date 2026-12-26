@@ -11,6 +11,7 @@ from typing import Literal, Protocol, runtime_checkable
 
 from ling.infra.group_limits import GroupLimit
 from ling.ports.model import (
+    DEFAULT_MODEL_TIMEOUT_SECONDS,
     SLOT_LABELS,
     TEXT_ROLE_SPECS,
     ModelTarget,
@@ -491,7 +492,7 @@ class ProviderConfig:
     #
     # 温度不在这里：它已经交给上游模型的默认值（`ModelRequest.temperature=None`
     # 时不发这个字段）。留一个只影响措辞、不影响成本的旋钮，比没有更糟。
-    timeout_seconds: float = 60.0
+    timeout_seconds: float = DEFAULT_MODEL_TIMEOUT_SECONDS
     # 单次请求的输出上限。-1（或 None）= 不限制，不往请求里放 max_tokens。
     max_output_tokens: int | None = None
     # 每日 token 额度。-1（或 None）= 不限制。超了之后这一家不再被调用，
@@ -712,6 +713,12 @@ class EffectiveConfig:
         return (self.test_mode or provider.kind != "fake") and kind_supports_profile(
             provider.kind, binding.profile
         )
+
+    def model_timeout(self, profile: str) -> float:
+        """跟随职责使用实际选中的供应商。不可用的职责仍由路由拒绝。"""
+        target = self.resolve_profile(profile)
+        provider = self.providers.get(target.provider_id) if target.provider_id else None
+        return provider.timeout_seconds if provider else DEFAULT_MODEL_TIMEOUT_SECONDS
 
     def slot_of(self, profile: str) -> str | None:
         key = slot_for_profile(profile)

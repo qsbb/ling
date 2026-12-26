@@ -74,9 +74,6 @@ logger = logging.getLogger(__name__)
 _QQ_TOOL = object()  # Sentinels cannot be supplied by model-generated JSON.
 CONSIDER = "activity.intent.consider"
 STEP = "activity.intent.step"
-# Only the first deliberation at a new time slot gets the longer planning budget.
-# Device grants, notice recognition and single steps keep the short timeout.
-MOTIVE_TIMEOUT_SECONDS = 60.0
 _SLOT_CHOICE = "时段标题仅是计划，开始计时不会执行它。根据兴趣、精力、已有进度与可用能力自由选择。"
 MOTIVE = _SLOT_CHOICE + (
     "要动手落实这项计划、接着已有作品做一步或另做一件事，选 act。"
@@ -154,7 +151,7 @@ def action_formats(actions: list[str], *, private_draft: bool = False) -> str:
 
 async def _decision(
     settings: Settings, router: ModelRouter | None, prompt: str, data: dict, *,
-    profile: str, action_tools=(), wire_rows=None, timeout: float = 20.0, speech_endpoint: str | None = None,
+    profile: str, action_tools=(), wire_rows=None, speech_endpoint: str | None = None,
     persona_purpose: Literal["agenda", "dialogue"] | None = "agenda",
     reflection_menu: solitude.Menu | None = None, audience_bound: bool = False,
     pinned_target: ModelTarget | None = None,
@@ -238,7 +235,7 @@ async def _decision(
         try:
             return await request_behavior(
                 router, cfg, profile=profile, prompt=prompt, observation=context,
-                timeout=timeout, require_stop=True, allow_fallback=can_retry,
+                require_stop=True, allow_fallback=can_retry,
                 **checks,
             )
         except life_association.Withdrawn:
@@ -252,7 +249,7 @@ async def _decision(
     call_id = None
     try:
         with collect_wire() as wire:
-            async with asyncio.timeout(timeout):
+            async with asyncio.timeout(cfg.model_timeout(profile)):
                 async for chunk, outcome in router.stream(
                     cfg,
                     profile=profile,
@@ -516,7 +513,7 @@ async def consider(
     checks: _StreamChecks = {"recheck_authorization": recheck} if autonomous else {}
     choice = await _decision(
         settings, router, motive, decision_input,
-        profile="life.action", timeout=MOTIVE_TIMEOUT_SECONDS, reflection_menu=menu,
+        profile="life.action", reflection_menu=menu,
         **checks,
     )
     if autonomous:
@@ -537,7 +534,7 @@ async def consider(
                 ]
         choice = await _decision(
             settings, router, independent_prompt, clean,
-            profile="life.action", timeout=MOTIVE_TIMEOUT_SECONDS, **checks,
+            profile="life.action", **checks,
         )
         async with session_scope() as session:
             if not await still_open(session):

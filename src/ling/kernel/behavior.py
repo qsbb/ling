@@ -25,7 +25,7 @@ class _StreamChecks(TypedDict, total=False):
 
 async def request_behavior(
     router: ModelRouter, config: EffectiveConfig, *, prompt: str, observation: dict,
-    profile: str = "life.action", timeout: float = 20, limit: int = 4096, require_stop: bool = False,
+    profile: str = "life.action", timeout: float | None = None, limit: int = 4096, require_stop: bool = False,
     allow_fallback: bool = False, pinned_target: ModelTarget | None = None,
     recheck_authorization: Callable[[], Awaitable[None]] | None = None,
     images: tuple[ImagePart, ...] = (),
@@ -33,6 +33,8 @@ async def request_behavior(
     cancelled: Callable[[], bool] | None = None, observe: Callable[[StreamOutcome], None] | None = None,
 ) -> dict:
     """只收一个 JSON 对象。即时外部动作还必须有唯一的正常结束帧。"""
+    if timeout is None:
+        timeout = config.model_timeout(profile)
     started = time.monotonic()
     status = "invalid"
     checks: _StreamChecks = {}

@@ -1,8 +1,10 @@
 """Activity choices through the real router, HTTP adapter and persisted checkpoint."""
 
+import asyncio
 import json
 from datetime import UTC, datetime
 from functools import partial
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import httpx
@@ -10,12 +12,32 @@ import pytest
 
 from ling.infra.db import session_scope
 from ling.infra.models import ActivityRow, IntentRow
-from ling.kernel import independent_activity
+from ling.kernel import behavior, independent_activity
 from ling.models.openai_compatible import OpenAICompatibleProvider
 from ling.models.registry import ProviderRegistry
 from ling.models.router import ModelRouter
 from tests.integration.test_activity_continuity import new_activity
 from tests.integration.test_chain_fallback_boundaries import _router, _routes
+
+
+@pytest.mark.parametrize("native", [False, True], ids=["text", "with_tools"])
+async def test_ordinary_decision_allows_the_full_default_minute(logged_in, monkeypatch, native):
+    _routes(monkeypatch, "life.action", tools=native)
+    limits = []
+
+    def observe(seconds):
+        limits.append(seconds)
+        return asyncio.timeout(seconds)
+
+    for module in (behavior, independent_activity):
+        monkeypatch.setattr(module, "asyncio", SimpleNamespace(timeout=observe))
+    requests = []
+    await independent_activity._decision(
+        logged_in.settings, _router(requests, {"action": "stop"}), "选一步",
+        {"工具": ["search"], "上一步真实结果": None}, profile="life.action",
+    )
+    assert requests and bool(requests[0].tools) is native
+    assert limits == [requests[0].timeout_seconds] == [60]
 
 
 def _stream(case: str) -> httpx.Response:

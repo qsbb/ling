@@ -27,6 +27,7 @@ import {
   effectiveNote,
   groupSlotOptions,
   kindLabel,
+  newProviderDraft,
   parseSlotSelectValue,
   profileEquals,
   providerEquals,
@@ -37,6 +38,7 @@ import {
   slotDraftDirty,
   slotOptions,
   slotSelectValue,
+  toProviderDraft,
   visibleRoleKeys,
 } from './components/model-settings/shared';
 import type {
@@ -329,6 +331,19 @@ function renderProvider(provider: ProviderDraftInput, knownKinds: string[] = [])
     />,
   );
 }
+
+describe('供应商请求超时', () => {
+  it('新连接默认 60 秒，编辑连接时保留原值', () => {
+    const draft = newProviderDraft('openai_compatible', true);
+    expect(draft.timeout_seconds).toBe(60);
+    for (const seconds of [60, 7, 95]) {
+      const provider = toProviderDraft({ ...draft, timeout_seconds: seconds });
+      expect(renderProvider(provider)).toMatch(
+        new RegExp('超时（秒）</span><input[^>]*value="' + seconds + '"'),
+      );
+    }
+  });
+});
 
 describe('供应商原生工具配置', () => {
   it.each(['chat_responses', 'anthropic', 'openai_compatible', 'local'])(

@@ -38,6 +38,29 @@ async def _request(expected, *, mode):
         assert not calls
 
 
+async def test_default_timeout_and_saved_override_reach_the_selected_model(logged_in):
+    client = logged_in.client
+    current = await read(client)
+    profile = {"profile": "memory.extract", "provider_id": "writer", "model_id": "paper"}
+    for patch, seconds in [
+        ({"kind": "fake", "enabled": True}, 60),
+        ({"timeout_seconds": 95}, 95),
+        ({"enabled": True}, 95),
+        ({"timeout_seconds": 7}, 7),
+    ]:
+        current = await save(client, current, providers=[{"provider_id": "writer", **patch}], profiles=[profile])
+        saved = next(item for item in current["providers"] if item["provider_id"] == "writer")
+        assert saved["timeout_seconds"] == seconds
+        async with session_scope() as session:
+            cfg = await ConfigService(session, SecretBox(get_settings())).effective()
+        dispatched = []
+        await request_reflection(
+            _router([], primary_ok=True, on_request=dispatched.append), cfg, prompt="回想", observation={},
+        )
+        [request] = dispatched
+        assert request.timeout_seconds == cfg.model_timeout("reflection") == seconds
+
+
 async def test_route_after_publish_inherit_disable_change_parent_restore_and_rollback(logged_in):
     c = logged_in.client
     initial = await read(c)

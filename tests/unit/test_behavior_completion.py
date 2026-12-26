@@ -4,12 +4,45 @@ from types import SimpleNamespace
 
 import pytest
 
+from ling.kernel import behavior
 from ling.kernel.behavior import request_behavior
 from ling.models.router import StreamOutcome
+from ling.ports.config import EffectiveConfig, ProfileBinding, ProviderConfig
 from ling.ports.model import ModelChunk, ModelChunkKind, ModelError, ModelErrorKind
 
 STOP = ModelChunk(done=True, finish_reason="stop")
 TEXT = ModelChunk(delta='{"action":"stop"}')
+
+
+@pytest.mark.parametrize(("seconds", "elapsed", "budget", "accept"), [
+    (None, 59.9, None, True),
+    (None, 60.0, None, False),
+    (7, 7.5, None, False),
+    (90, 61, None, True),
+    (90, 8, 5, False),
+])
+async def test_model_timeout_and_explicit_action_deadlines(monkeypatch, seconds, elapsed, budget, accept):
+    config = EffectiveConfig(
+        revision=1,
+        providers={"chosen": ProviderConfig("chosen", "openai_compatible", **(
+            {"timeout_seconds": seconds} if seconds is not None else {}
+        ))},
+        profiles={"life.action": ProfileBinding("life.action", "chosen", "test")},
+    )
+    now = 0
+    monkeypatch.setattr(behavior, "time", SimpleNamespace(monotonic=lambda: now))
+
+    async def stream(config, **kwargs):
+        nonlocal now
+        now += elapsed
+        yield TEXT, StreamOutcome()
+        yield STOP, StreamOutcome()
+
+    result = await request_behavior(
+        SimpleNamespace(stream=stream), config, prompt="选一步", observation={}, require_stop=True,
+        **({"timeout": budget} if budget is not None else {}),
+    )
+    assert result == ({"action": "stop"} if accept else {})
 
 
 async def _ask(events, *, allow_fallback=False):
@@ -21,7 +54,7 @@ async def _ask(events, *, allow_fallback=False):
             yield event
 
     result = await request_behavior(
-        SimpleNamespace(stream=stream), None, prompt="只选一步", observation={},
+        SimpleNamespace(stream=stream), EffectiveConfig(revision=1), prompt="只选一步", observation={},
         require_stop=True, allow_fallback=allow_fallback,
     )
     assert policies == [allow_fallback]
@@ -75,5 +108,5 @@ async def test_existing_strict_callers_do_not_need_to_opt_out_of_fallback():
         yield STOP, StreamOutcome(fallback_used=True)
 
     assert await request_behavior(
-        SimpleNamespace(stream=stream), None, prompt="只选一步", observation={}, require_stop=True,
+        SimpleNamespace(stream=stream), EffectiveConfig(revision=1), prompt="只选一步", observation={}, require_stop=True,
     ) == {}

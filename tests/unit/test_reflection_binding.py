@@ -1,9 +1,11 @@
 """Actual reflection calls use only the selected main route."""
 
 from dataclasses import replace
+from types import SimpleNamespace
 
 import pytest
 
+from ling.kernel import behavior
 from ling.kernel.reflection import ReflectionFailure, request_reflection
 from ling.models.registry import bootstrap_config
 from ling.ports.config import BindingMode, ProfileBinding, allows_model_fallback
@@ -43,6 +45,38 @@ def test_reserved_row_never_becomes_an_authorized_target_on_reload(enabled):
         assert cfg.resolve_profile("reflection").provider_id is None
         assert cfg.resolve_profile("memory.extract").model_id == "memory.extract"
         payload = payload_from_effective(cfg)
+
+
+@pytest.mark.parametrize(("explicit", "elapsed", "timeout"), [
+    (False, 24.7, 45.0),
+    (False, 45.0, 45.0),
+    (True, 4.5, 5.0),
+    (True, 6.0, 5.0),
+])
+async def test_reflection_uses_timeout_of_the_chosen_provider(monkeypatch, explicit, elapsed, timeout):
+    parent = _primary("memory.extract")
+    fixed = ProfileBinding("reflection", "other", "think", mode=BindingMode.fixed)
+    cfg = _config(parent, fixed) if explicit else _config(parent)
+    cfg.providers["p"] = replace(cfg.providers["p"], timeout_seconds=45)
+    cfg.providers["other"] = replace(cfg.providers["other"], timeout_seconds=5)
+    clock = SimpleNamespace(now=0.0)
+    monkeypatch.setattr(behavior, "time", SimpleNamespace(monotonic=lambda: clock.now))
+    calls = []
+    observed = []
+
+    def advance(request):
+        observed.append(request.timeout_seconds)
+        clock.now += elapsed
+
+    router = _router(calls, primary_ok=True, on_request=advance)
+    if elapsed >= timeout:
+        with pytest.raises(ReflectionFailure, match="timeout"):
+            await request_reflection(router, cfg, prompt="回想", observation={})
+    else:
+        answer = await request_reflection(router, cfg, prompt="回想", observation={})
+        assert answer["reason"] == "ok"
+    assert observed == [timeout]
+    assert calls == [("reflection", "think" if explicit else "memory.extract", False)]
 
 
 async def test_reflection_requests_keep_their_role_and_forbid_implicit_retry():
