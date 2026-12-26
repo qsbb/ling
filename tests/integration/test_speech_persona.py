@@ -90,3 +90,34 @@ async def test_switch_before_the_first_visible_word(logged_in, monkeypatch, swit
     assert ("盛夏" in str(events)) is not switch
     _, _, replies, _ = await _facts(events[0][1]["turn_id"])
     assert ("盛夏" in str([row.text for row in replies])) is not switch
+
+
+@pytest.mark.parametrize("quote", [False, True])
+async def test_prior_persona_is_not_the_current_speaker(logged_in, monkeypatch, quote):
+    env = logged_in
+    wid, source, original = await _say(env, monkeypatch, FIRST)
+    pid = await _role(env)
+    await _select(env, wid, pid)
+    seen = []
+
+    async def answer(self, request):
+        if request.profile.startswith("dialogue"):
+            seen.extend((m.role, m.content) for m in request.messages)
+            yield ModelChunk(delta="我正在给旧书包封皮。")
+        yield ModelChunk(done=True, finish_reason="stop")
+
+    monkeypatch.setattr(FakeProvider, "stream", answer)
+    body = {"client_turn_id": "after_switch", "text": "说到哪了？"}
+    if quote:
+        body["reply_to_message_id"] = original.id
+    events = await read_sse(await env.client.post(f"/v1/sessions/{wid}/turns", json=body))
+    assert "包封皮" in str(events)
+    assert any(source.text in text and role == "user" for role, text in seen)
+    mentions = [(role, text) for role, text in seen if FIRST in text]
+    if quote:
+        assert len(mentions) == 1
+        assert mentions[0][0] == "user" and "另一位角色" in mentions[0][1]
+    else:
+        assert not mentions
+    history = await env.client.get(f"/v1/sessions/{wid}/messages")
+    assert history.status_code == 200 and FIRST in history.text

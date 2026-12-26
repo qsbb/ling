@@ -32,6 +32,7 @@ from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, AsyncSession
 from ling.config import get_settings
 from ling.contracts.v1 import CapabilityDescriptor, ContextContribution, Origin, Visibility
 from ling.domains.consent.service import ConsentService
+from ling.domains.conversation.context_sources import other_persona_reply
 from ling.domains.conversation.service import (
     MAX_QUOTE_ATTACHMENTS_SHOWN,
     PLATFORM_MESSAGE_ID_SCOPE,
@@ -1172,6 +1173,21 @@ class ContextCompiler:
             )
         group_window = is_group_visibility(window_row.visibility)
         is_group = is_group or group_window
+        speaker_id = None
+        other_quote = False
+        if not is_group and window_row.visibility == "subject_private":
+            speaker_id = self._persona_id
+            if speaker_id is None:
+                from ling.domains.persona.current import dialogue_persona
+
+                speaker_id, _ = await dialogue_persona(self._session, window_id)
+            if quoted is not None and quoted.role == "actor":
+                from ling.infra.models import Message as QuotedMessage
+
+                other_quote = bool(await self._session.scalar(select(QuotedMessage.id).where(
+                    QuotedMessage.id == quoted.message_id, QuotedMessage.window_id == window_id,
+                    other_persona_reply(speaker_id),
+                )))
         if (
             is_group and window_row.channel == "onebot" and reply_reference is not None
             and quoted is not None and (quoted.retracted_at is not None or quoted.recalled_at is not None)
@@ -2093,6 +2109,7 @@ class ContextCompiler:
                     .where(
                         _Message.window_id == window_id,
                         _Message.role == "actor",
+                        ~other_persona_reply(speaker_id),
                         visible_to_model(group_sources=group_memory_sources),
                     )
                     .order_by(_Message.sequence.desc())
@@ -2390,6 +2407,7 @@ class ContextCompiler:
                 before_sequence=cursor,
                 group_sources=group_memory_sources,
                 confirmed_replies=records_on_request or is_group,
+                speaker_id=speaker_id,
                 setting_source=setting.source if setting else None, speech_origins=origins,
             )
             if not page:
@@ -3142,7 +3160,7 @@ class ContextCompiler:
                 m.message_id: m.attachment_display or m.text for m in prompt_history
                 if m.role == "actor" and (quoted is None or m.message_id != quoted.message_id)
             }
-            if (quoted and quoted.role == "actor" and reply_reference
+            if (quoted and quoted.role == "actor" and not other_quote and reply_reference
                     and not reply_reference.voice_text and not reply_reference.attachments):
                 previews[quoted.message_id] = _fit_message_text(quoted.text, QUOTE_TOKEN_BUDGET)
                 original_text[quoted.message_id] = quoted.text
@@ -3322,7 +3340,10 @@ class ContextCompiler:
             ))
         elif quoted is not None:
             quote_text = _fit_message_text(quoted.text, QUOTE_TOKEN_BUDGET)
-            if quoted.role == "actor":
+            if other_quote:
+                quote_sender = "另一位角色"
+                quote_prefix = "当前消息引用了同一会话中另一位角色的发言："
+            elif quoted.role == "actor":
                 quote_sender = "你"
                 quote_prefix = "当前消息引用了你之前的一条回复。那一轮的正文："
                 if not is_group and window_row.channel == "web":

@@ -13,6 +13,7 @@ from sqlalchemy import (
     any_,
     case,
     cast,
+    false,
     func,
     literal,
     or_,
@@ -25,6 +26,7 @@ from ling.contracts.v1 import TurnState
 from ling.infra.gist_privacy import available_batch
 from ling.infra.models import (
     ConfigRevision,
+    ConversationAttemptSnapshot,
     KnowledgeItem,
     MediaEvidenceRow,
     MemoryGistBatch,
@@ -146,6 +148,21 @@ def context_sources_available(
         )
     invalid = select(refs.c.ref).where(~available).correlate(owner).exists()
     return owner.context_sources.is_(None) | ~invalid
+
+
+def other_persona_reply(persona_id: str | None) -> ColumnElement[bool]:
+    """Another persona's reply is not our first-person dialogue.
+
+    Compare the actual attempt, not the window's initial persona or the
+    revision of a persona. Legacy messages without a snapshot stay readable.
+    """
+    if persona_id is None:
+        return false()
+    attempt = ConversationAttemptSnapshot
+    return (Message.role == "actor") & select(attempt.turn_id).where(
+        attempt.turn_id == Message.turn_id, attempt.attempt == Message.attempt,
+        func.coalesce(attempt.persona_id, "") != persona_id,
+    ).correlate(Message).exists()
 
 
 def visible_to_model(
