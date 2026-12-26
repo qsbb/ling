@@ -63,7 +63,11 @@ export function useBody(enabled: boolean) {
   const [view, set] = useState<BodyView | null>(null);
   const [error, report] = useState('');
   const sequence = useRef(0);
+  const saving = useRef(false);
   const update = useCallback(async (data?: object) => {
+    // 轮询不能用更早的快照覆盖正在提交的唤醒或撤回。
+    if (saving.current) return false;
+    saving.current = !!data;
     const id = ++sequence.current;
     try {
       const fresh = await request<BodyView>(path, data ? {
@@ -79,6 +83,8 @@ export function useBody(enabled: boolean) {
         set(null);
         report(explainError(err).reason);
       }
+    } finally {
+      if (data) saving.current = false;
     }
     return false;
   }, []);

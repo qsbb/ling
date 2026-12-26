@@ -911,6 +911,8 @@ export interface TimelinePanelApi extends OutlineJobApi {
 export interface LifeTimelinePanelProps extends Pick<TimelineLinks, 'inspected' | 'onCalendar'> {
   title?: string;
   embedded?: boolean;
+  /** 核对身体变化时暂时收起旧依据，日程编辑器和草稿保持挂载。 */
+  recordsHidden?: boolean;
   ownerControls?: 'full' | 'day';
   client?: TimelinePanelApi;
   timeline?: LifeTimelineOut | null;
@@ -924,6 +926,7 @@ export interface LifeTimelinePanelProps extends Pick<TimelineLinks, 'inspected' 
 export function LifeTimelinePanel({
   title = '今天的时间轴',
   embedded = false,
+  recordsHidden = false,
   ownerControls,
   client = api,
   timeline: initialTimeline = null,
@@ -936,17 +939,21 @@ export function LifeTimelinePanel({
   const [timeline, setTimeline] = useState<LifeTimelineOut | null>(initialTimeline);
   const [loading, setLoading] = useState(initialTimeline === null);
   const [error, setError] = useState<ExplainedError | null>(null);
+  const readId = useRef(0);
+  useEffect(() => () => { ++readId.current; }, [initialTimeline, recordsHidden]);
   const load = useCallback(async () => {
+    const request = ++readId.current;
     setLoading(true);
     setError(null);
     try {
       const next = await client.lifeTimeline(initialTimeline?.display_date);
+      if (request !== readId.current) return;
       setTimeline(next);
       onTimelineChange?.(next);
     } catch (cause) {
-      setError(explainError(cause));
+      if (request === readId.current) setError(explainError(cause));
     } finally {
-      setLoading(false);
+      if (request === readId.current) setLoading(false);
     }
   }, [client, initialTimeline?.display_date, onTimelineChange]);
 
@@ -987,10 +994,10 @@ export function LifeTimelinePanel({
       {timeline && (ownerControls && client === api ?
         <AgendaControls key={timeline.display_date + '/' + timeline.revision} day={timeline.display_date}
           timezone={timeline.display_timezone} dayOnly={ownerControls === 'day'} onChange={() => void load()}>
-          {segmentAction => <LifeTimeline owner timeline={timeline} onRetry={() => void load()}
+          {segmentAction => !recordsHidden && <LifeTimeline owner timeline={timeline} onRetry={() => void load()}
             inspected={inspected} segmentAction={segmentAction} onCalendar={onCalendar} />}
         </AgendaControls>
-        : <LifeTimeline timeline={timeline} onRetry={() => void load()} inspected={inspected} />)}
+        : !recordsHidden && <LifeTimeline timeline={timeline} onRetry={() => void load()} inspected={inspected} />)}
     </div>
   );
 }

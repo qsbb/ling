@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { api } from '../api';
+import { api, ApiError } from '../api';
 import type {
   ActivityResponse,
   LifeTimelineOut,
@@ -17,6 +17,7 @@ import { LifePage } from './LifePage';
 import { LifeTimelinePanel } from './LifeTimeline';
 import type { CalendarDay } from '../life/calendarModel';
 import { scheduleOutcomeLabel } from '../life/timelineModel';
+import { useTimelineRead } from '../life/useTimelineClock';
 import { LifeCalendarDisclosure } from './LifeCalendar';
 import { activityKind, LifeDay } from './LifeDay';
 import { AlertIcon, ArrowLeftIcon, RefreshIcon } from './Icons';
@@ -354,32 +355,56 @@ export function LifeNowPage({ onBack, liveActivity, practiceOwner = false }: {
   const [syncVersion, setSyncVersion] = useState(0);
   const [error, setError] = useState<ExplainedError | null>(null);
   const [timelineFailed, setTimelineFailed] = useState(false);
+  const [checkingBody, setCheckingBody] = useState(false);
+  const recordsHidden = checkingBody || timelineFailed;
   const [showRecords, setShowRecords] = useState(false);
   const body = useBody(practiceOwner && tab === 'now');
 
-  // 唤醒、结束小休及跨日后重新读取来源关联，不用原定的截止时刻补写实际结束。
-  const restVersion = body.view && [body.view.mode, ...body.view.events
-    .filter(e => e.kind === 'sleep' || e.kind === 'rest')
-    .map(e => e.id + '/' + e.until + '/' + e.interrupted)].join('|');
-  const lastRest = useRef<string | null>(null);
+  const latestLifeRead = useRef(0);
+  const retryLife = useRef(false);
+  const acceptTimeline = useCallback((next: LifeTimelineOut) => {
+    ++latestLifeRead.current;
+    retryLife.current = false;
+    setTimeline(next);
+    setCheckingBody(false);
+    setTimelineFailed(false);
+    setError(null);
+  }, []);
+  const readLife = useCallback(async () => {
+    const request = ++latestLifeRead.current;
+    retryLife.current = false;
+    const [activityResult, timelineResult] = await Promise.allSettled([api.activity(), api.lifeTimeline()]);
+    if (request !== latestLifeRead.current) return;
+    setActivity(activityResult.status === 'fulfilled' ? activityResult.value : null);
+    if (timelineResult.status === 'fulfilled') {
+      acceptTimeline(timelineResult.value);
+      return;
+    }
+    retryLife.current = true;
+    const cause = timelineResult.reason;
+    if (cause instanceof ApiError && [401, 403].includes(cause.status)) setTimeline(null);
+    setCheckingBody(false);
+    setTimelineFailed(true);
+    setError(explainError(cause));
+  }, [acceptTimeline]);
+  useTimelineRead(tab === 'now' && !recordsHidden ? timeline : null, readLife);
+
+  // 撤回任一身体动作都可能撤销活动依据。读回之前不再沿用旧记录。
+  // 写请求丢失回执时也需重读，避免把网络错误理解成动作没有发生。
+  const bodyVersion = body.view
+    ? [body.view.generation, body.view.mode, ...body.view.events.map(e => e.id)].join('|')
+    : body.error ? 'unavailable' : null;
+  const lastBody = useRef<string | null>(null);
   useEffect(() => {
-    if (tab !== 'now' || !timeline) return;
-    let live = true;
-    const read = () => {
-      void api.lifeTimeline().then(next => {
-        if (live) setTimeline(current => current === timeline ? next : current);
-      }).catch(() => { /* 保留原有记录，进行中状态仍按各自有效期退出。 */ });
-    };
-    if (restVersion && lastRest.current && restVersion !== lastRest.current) read();
-    if (restVersion) lastRest.current = restVersion;
-    const now = Date.now();
-    const boundary = Math.min(...[timeline.display_window_end_at, ...timeline.segments.flatMap(s =>
-      (s.rest_periods ?? []).map(p => p.valid_until))]
-      .map(value => value ? Date.parse(value) : NaN).filter(t => t > now));
-    const timer = Number.isFinite(boundary) && boundary - now < 2_147_483_647
-      ? window.setTimeout(read, boundary - now + 1) : undefined;
-    return () => { live = false; window.clearTimeout(timer); };
-  }, [tab, timeline, restVersion]);
+    if (tab !== 'now' || !practiceOwner || !bodyVersion) return;
+    const changed = lastBody.current !== null && lastBody.current !== bodyVersion;
+    lastBody.current = bodyVersion;
+    if (changed) {
+      setActivity(null);
+      setCheckingBody(true);
+    }
+    if (changed || retryLife.current) void readLife();
+  }, [body.view, bodyVersion, practiceOwner, readLife, tab]);
 
   const openTab = (next: WorldTab) => {
     navigate(worldTabHref(next, href));
@@ -408,18 +433,8 @@ export function LifeNowPage({ onBack, liveActivity, practiceOwner = false }: {
   }, []);
 
   const load = useCallback(async () => {
-    setError(null);
-    const [activityResult, timelineResult] = await Promise.allSettled([
-      api.activity(),
-      api.lifeTimeline(),
-      loadProactiveSummary(),
-    ]);
-    setActivity(activityResult.status === 'fulfilled' ? activityResult.value : null);
-    setTimeline(timelineResult.status === 'fulfilled' ? timelineResult.value : null);
-    setTimelineFailed(timelineResult.status === 'rejected');
-    const cause = timelineResult.status === 'rejected' ? timelineResult.reason : null;
-    setError(cause === null ? null : explainError(cause));
-  }, [loadProactiveSummary]);
+    await Promise.all([readLife(), loadProactiveSummary()]);
+  }, [readLife, loadProactiveSummary]);
 
   useEffect(() => {
     if (tab !== 'now') return;
@@ -431,15 +446,16 @@ export function LifeNowPage({ onBack, liveActivity, practiceOwner = false }: {
     };
     const visibilityChanged = () => {
       if (document.visibilityState === 'hidden') clearPreviews();
-      else void loadProactiveSummary();
+      else void load();
     };
     document.addEventListener('visibilitychange', visibilityChanged);
     return () => {
       disposed = true;
+      ++latestLifeRead.current;
       document.removeEventListener('visibilitychange', visibilityChanged);
       clearPreviews();
     };
-  }, [load, loadProactiveSummary, tab]);
+  }, [load, tab]);
 
   useEffect(() => {
     if (tab !== 'now' || !proactiveSummary?.pending.length) return;
@@ -499,9 +515,9 @@ export function LifeNowPage({ onBack, liveActivity, practiceOwner = false }: {
 
         <LifeDay
           owner={practiceOwner}
-          timeline={timeline}
+          timeline={recordsHidden ? null : timeline}
           timelineFailed={timelineFailed}
-          onScheduleChange={setTimeline}
+          onScheduleChange={acceptTimeline}
           onCalendar={inspectCalendar}
           calendar={practiceOwner && dayNotes?.day === timeline?.display_date ? dayNotes : undefined}
           onInspect={segmentId => {
@@ -538,17 +554,14 @@ export function LifeNowPage({ onBack, liveActivity, practiceOwner = false }: {
             <div className="life-full-schedule__body">
               <LifeTimelinePanel embedded ownerControls={practiceOwner ? 'full' : undefined}
                 inspected={inspected} onCalendar={inspectCalendar} title="今天的安排"
-                timeline={timeline} onTimelineChange={setTimeline} />
+                timeline={timeline} onTimelineChange={acceptTimeline} recordsHidden={recordsHidden} />
             </div>
           </details>
         ) : null}
         {practiceOwner && <BodyPanel {...body} />}
         {practiceOwner && <LifeCalendarDisclosure today={timeline} target={calendarTarget} onNotes={setDayNotes}
-          onTodayChange={next => {
-            setTimeline(next);
-            setTimelineFailed(false);
-            setError(null);
-          }}
+          bodyVersion={bodyVersion}
+          onTodayChange={acceptTimeline}
           onOpenToday={() => {
             const panel = fullSchedule.current;
             if (!panel) return;
