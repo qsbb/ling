@@ -1871,11 +1871,14 @@ describe('模型分工与场景选择', () => {
     const save = ui.getByRole('button', { name: '保存', exact: true });
     expect(await edit.getAttribute('aria-label')).toContain('跟随记忆提炼');
     await edit.click();
+    const statementNote = ui.locator('.lx-note').filter({ hasText: '自述' });
+    expect(await statementNote.allTextContents()).toEqual([expect.stringContaining('可从已送达的私聊回复中摘录自述')]);
     await pick.click();
     expect(await ui.getByRole('option', { name: /跟随默认/ }).count()).toBe(0);
     await ui.getByRole('combobox').fill('swift green');
     await ui.getByRole('option').click();
     const limit = ui.getByRole('spinbutton', { name: /事后反思/ });
+    expect(await statementNote.allTextContents()).toEqual([expect.stringContaining('已有自述保留')]);
     expect(await limit.inputValue()).toBe('0');
     await limit.fill('-1');
     expect(await save.isDisabled()).toBe(true);
@@ -1884,10 +1887,12 @@ describe('模型分工与场景选择', () => {
     expect(await overflowX(page)).toBeLessThanOrEqual(1);
     await save.click();
     await edit.waitFor();
-    for (const name of [/停用/, /跟随记忆提炼/]) {
+    for (const [name, note] of [[/停用/, '停止摘录自述'], [/跟随记忆提炼/, '可从已送达的私聊回复中摘录自述']] as const) {
       await edit.click();
       await pick.click();
       await ui.getByRole('option', { name }).click();
+      expect(await statementNote.allTextContents()).toEqual([expect.stringContaining(note)]);
+      expect(await overflowX(page)).toBeLessThanOrEqual(1);
       await save.click();
       await edit.waitFor();
     }

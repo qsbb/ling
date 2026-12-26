@@ -270,8 +270,10 @@ export function DistributionEditor({ edit, config, onDirty, onSecret, ...props }
             </label>
             {invalidLimit && <p role="alert" className="lx-warn">请输入 0 或正整数。</p>}
             <p className="lx-note">设为 0 时，聊天结束后不额外请求模型。独处时仍可回看获准的经历。</p>
-            {primary === 'slot' && <p className="lx-note">只跟随记忆提炼的首选模型，不沿用备用模型。</p>}
-          </> : <p className="lx-note">停用后不再自动生成新的看法，已有认识和事实记忆保留。</p>)}
+            <p className="lx-note">{primary === 'slot'
+              ? '只跟随记忆提炼的首选模型，不沿用备用模型。符合条件时，可从已送达的私聊回复中摘录自述。'
+              : '单独指定后，仍可形成新的看法，但不再从私聊回复中自动摘录自述。已有自述保留。'}</p>
+          </> : <p className="lx-note">停用后不再自动形成新的看法，同时停止摘录自述。已有认识、自述和事实记忆保留。</p>)}
           {edit.kind === 'role' && !reflection && <p className="lx-note">
             {isSpeech ? '已有场景分配保持不变。暂停发言会同时暂停所有场景。'
               : role === 'dialogue.group' ? '仅决定是否接话、接哪条消息。' : roleMeta(role)?.hint}
