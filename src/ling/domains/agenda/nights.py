@@ -118,6 +118,7 @@ class Nights(Windows):
     next_revision: int
     editable: bool
     earliest: datetime | None
+    prepare_by: datetime | None = None
 
     def help(self) -> str:
         if not self.editable:
@@ -125,7 +126,11 @@ class Nights(Windows):
         bound = (
             self.earliest.astimezone(t.resolve_zone(self.zone)).isoformat() if self.earliest else ""
         )
-        return NIGHT_INSTRUCTION + (f"明日最早占用从 {bound} 开始。" if bound else "")
+        instruction = NIGHT_INSTRUCTION + (f"明日最早占用从 {bound} 开始。" if bound else "")
+        if self.prepare_by:
+            instant = self.prepare_by.astimezone(t.resolve_zone(self.zone)).isoformat()
+            instruction += f"日历中最早需要准备的时刻为 {instant}，可结合情况提前收尾。"
+        return instruction
 
     def propose(self, raw: object, now: datetime) -> dict | None:
         if raw is None:
@@ -161,7 +166,7 @@ async def snapshot(db: AsyncSession, actor: str, day: date, zone: str, now: date
         )
     )
     allowed = (not row or row.source == "default") and routine.rest_minute > routine.wake_minute
-    earliest = None
+    earliest = prepare_by = None
     old = interval(tonight) if tonight else None
     planned = old[0] if old else t.local_minute_instant(day, routine.rest_minute, zone)
     allowed = allowed and now < planned
@@ -182,12 +187,17 @@ async def snapshot(db: AsyncSession, actor: str, day: date, zone: str, now: date
                 ),
             )
         )
-        starts = [a.start_at for a in commitments]
+        starts = [a.start_at for a in commitments if a.end_at > start and a.start_at < end]
+        prepare_by = min((
+            a.prepare_at for a in commitments
+            if a.prepare_at and a.prepare_at > now and a.start_at < end and a.end_at > start
+        ), default=None)
         if next_item:
             starts.append(t._aware(next_item))
         earliest = min(starts, default=None)
     return Nights(
-        day, zone, routine, view.previous, tonight, int(following or 0), allowed, earliest
+        day, zone, routine, view.previous, tonight, int(following or 0), allowed, earliest,
+        prepare_by,
     )
 
 
@@ -306,3 +316,73 @@ async def replace_night(
         )
     )
     await db.flush()
+
+
+def planned_bounds(plan: DayPlanRow) -> tuple[datetime, datetime] | None:
+    """The original proposal, including an unstarted night paused by a new duty."""
+    if not plan.night:
+        return None
+    return interval(plan.night.get("calendar_base", plan.night))
+
+
+async def reconcile_calendar_night(
+    db: AsyncSession, plan: DayPlanRow, *, now: datetime, revision: int, omit: tuple[str, ...] = (),
+) -> bool:
+    """Protect a new appointment without inferring sleep, attendance or a new bedtime."""
+    from ling.domains.agenda.calendar import CALENDAR_SOURCE
+
+    base = planned_bounds(plan)
+    if not base or not plan.night or base[0] <= now:
+        return False
+    bed, original_wake = base
+    original = plan.night.get("calendar_base", plan.night)
+    old = await db.scalar(select(ScheduleSegmentRow).where(
+        ScheduleSegmentRow.plan_id == plan.id,
+        ScheduleSegmentRow.status == "current", ScheduleSegmentRow.anchor_kind == "sleep",
+        ScheduleSegmentRow.source == "model", ScheduleSegmentRow.start_at == bed,
+    ).with_for_update())
+    if old is None and "calendar_base" not in plan.night:
+        return False
+    fixed = await t.load_commitment_anchors(
+        db, actor_id=plan.actor_id, window_start=bed, window_end=original_wake,
+    )
+    limits = [
+        event.start_at for event in fixed if event.source_id not in omit
+        and event.end_at > bed and event.start_at < original_wake
+    ]
+    if "calendar_base" in plan.night:
+        # Restoring one notice must preserve any later independent choice
+        # that occupies the time released by the edit.
+        other = await db.scalar(select(func.min(ScheduleSegmentRow.start_at)).where(
+            ScheduleSegmentRow.actor_id == plan.actor_id,
+            ScheduleSegmentRow.status == "current", ScheduleSegmentRow.anchor_kind == "",
+            ScheduleSegmentRow.start_at < original_wake, ScheduleSegmentRow.end_at > bed,
+        ))
+        if other:
+            limits.append(t._aware(other))
+    wake = min(limits, default=original_wake)
+    if wake == original_wake:
+        choice = original
+    elif wake > bed and wake >= plan.window_end_at:
+        choice = {"bed": original["bed"], "wake": wake.isoformat(), "calendar_base": original}
+    else:
+        choice = {"open": True, "calendar_base": original}
+    if choice == plan.night:
+        return False
+    if old:
+        old.status = "superseded"
+        old.revision_ended = revision
+    plan.night = choice
+    if not choice.get("open"):
+        sources = [f"night:{plan.plan_day}"]
+        if choice != original:
+            sources.extend([CALENDAR_SOURCE, "reason:routine_conflict"])
+        db.add(ScheduleSegmentRow(
+            id=new_id("seg"), actor_id=plan.actor_id, plan_id=plan.id,
+            kind="sleep", title="预计休息", layer="block", start_at=bed, end_at=wake,
+            anchor_kind="sleep", is_leaf=False, commitment_level="tentative", source="model",
+            status="current", revision_created=revision, source_event_ids=sources,
+            visibility="actor_private", created_at=now, updated_at=now,
+        ))
+    await db.flush()
+    return True

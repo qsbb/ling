@@ -304,3 +304,128 @@ async def test_cross_month_night_single_source_leave_and_later_edit_dont_rewrite
         )
         assert len(items) == 1 and items[0].end_at == revised.end_at
     assert not (await month(client, "2030-02"))["schedules"]
+
+
+async def test_evening_preparation_invalidates_only_for_its_own_changed_source(logged_in):
+    from ling.domains.agenda import nights
+    from ling.domains.agenda.calendar import preparation_refs, valid_preparation
+
+    client = logged_in.client
+    previous = MON - DAY
+    await plans(previous, MON)
+    definition = save(slot("lab", 420, 600, preparation_minutes=45, location="教室"))
+    current = await apply(client, definition)
+    left, right = plan_day_window(MON, ZONE)
+    start = left - timedelta(hours=5)
+    end = start + timedelta(minutes=15)
+    async with session_scope() as db:
+        event, = await load_occurrences(db, actor_id=ACTOR, window_start=left, window_end=right)
+        context = await calendar_context(db, actor_id=ACTOR, window_start=left, window_end=right)
+        refs = preparation_refs(event)
+        assert refs == [event.source_id, context["events"][0]["revision_ref"]]
+        params = dict(actor_id=ACTOR, window_start=start, window_end=end, refs=refs)
+        assert await valid_preparation(db, **params)
+        assert not await valid_preparation(db, **{**params, "refs": refs[:1]})
+        view = await nights.snapshot(db, ACTOR, previous, ZONE, NOW)
+        assert view.earliest == event.start_at and view.prepare_by == event.prepare_at
+        assert "06:15" in view.help()
+        plan = await db.scalar(select(DayPlanRow).where(DayPlanRow.plan_day == previous))
+        for key, delta, source in [("prep", 0, refs), ("other", 1, [])]:
+            db.add(ScheduleSegmentRow(
+                id=key, plan_id=plan.id, actor_id=ACTOR, kind="chore", title="整理",
+                start_at=start + timedelta(hours=delta), end_at=end + timedelta(hours=delta),
+                source_event_ids=source, revision_created=plan.revision,
+            ))
+    updated = await apply(client, adjust(current, "skip", MON + DAY, slot_id="lab"))
+    async with session_scope() as db:
+        assert await valid_preparation(db, **params)
+        assert (await db.get(ScheduleSegmentRow, "prep")).status == "current"
+    online = await apply(client, adjust(
+        updated, "override", slot_id="lab", location="线上", preparation_minutes=0,
+    ))
+    async with session_scope() as db:
+        assert not await valid_preparation(db, **params)
+        assert (await db.get(ScheduleSegmentRow, "prep")).status == "superseded"
+        assert (await db.get(ScheduleSegmentRow, "other")).status == "current"
+        view = await nights.snapshot(db, ACTOR, previous, ZONE, NOW)
+        assert view.earliest == event.start_at and view.prepare_by is None
+        assert "06:15" not in view.help()
+    await apply(client, adjust(online, "skip", slot_id="lab"))
+    async with session_scope() as db:
+        view = await nights.snapshot(db, ACTOR, previous, ZONE, NOW)
+        assert "07:00:00" not in view.help()
+        context = await calendar_context(db, actor_id=ACTOR, window_start=left, window_end=right)
+        assert context["events"] == [] and context["notes"]
+
+
+async def test_reconcile_future_model_night_but_do_not_rewrite_a_started_one(logged_in, clock):
+    from ling.domains.agenda import nights
+
+    client = logged_in.client
+    previous = MON - DAY
+    await plans(previous, MON)
+    midnight = plan_day_window(MON, ZONE)[0]
+    bed, wake = midnight - timedelta(hours=1), midnight + timedelta(hours=9)
+    async with session_scope() as db:
+        plan = await db.scalar(select(DayPlanRow).where(DayPlanRow.plan_day == previous))
+        view = await nights.snapshot(db, ACTOR, previous, ZONE, NOW)
+        await nights.replace_night(
+            db, plan, view, dict(bed=bed.isoformat(), wake=wake.isoformat()), NOW, plan.revision + 1,
+        )
+        plan.revision += 1
+
+    async def one_night():
+        async with session_scope() as db:
+            night, = list(await db.scalars(select(ScheduleSegmentRow).where(
+                ScheduleSegmentRow.anchor_kind == "sleep", ScheduleSegmentRow.source == "model",
+                ScheduleSegmentRow.status == "current",
+            )))
+            state = await nights.windows(db, ACTOR, MON, ZONE)
+            assert nights.interval(state.previous) == (night.start_at, night.end_at)
+            return night
+
+    assert (await one_night()).end_at == wake
+    normal = await apply(client, save(slot("lab", 420, 600)))
+    assert (await one_night()).end_at == midnight + timedelta(hours=7)
+    off = await apply(client, adjust(normal, "holiday"))
+    restored = await one_night()
+    assert restored.end_at == wake
+    clock.instant = bed + timedelta(minutes=5)
+    await apply(client, command(off, "restore", adjustment_id=off["adjustment_id"]))
+    started = await one_night()
+    assert started.id == restored.id and started.end_at == wake
+
+
+async def test_pending_commitment_refresh_keeps_audience_and_an_independent_calendar(logged_in):
+    from ling.domains.agenda.calendar import flag_existing_days
+    from ling.infra.models import CommitmentRow
+    from ling.kernel.schedule_visibility import visible_segments
+
+    await plans(MON)
+    await apply(logged_in.client, save(slot("day", 540, 600)))
+    start = plan_day_window(MON, ZONE)[0] + timedelta(hours=9)
+    async with session_scope() as session:
+        for person in ("a", "b"):
+            session.add(CommitmentRow(
+                id=person, actor_id=ACTOR, subject_id=person, text="通话",
+                due_at=start, source_event_ids=[], timezone=ZONE,
+            ))
+        await session.flush()
+        await flag_existing_days(
+            session, actor_id=ACTOR, first=MON, last=MON, now=NOW, refresh_hard=True,
+            changed_sources=("commitment:a", "commitment:b"),
+        )
+    _, obligations = await anchors()
+    assert len(obligations) == 3
+    async with session_scope() as session:
+        for person in ("a", "b"):
+            visible = await visible_segments(session, ACTOR, obligations, subject_id=person)
+            assert len(visible) == 1 and visible[0].anchor_source_key == "commitment:" + person
+        cancelled = await session.get(CommitmentRow, "a")
+        cancelled.state = "cancelled"
+        await flag_existing_days(
+            session, actor_id=ACTOR, first=MON, last=MON, now=NOW, refresh_hard=True,
+            changed_sources=("commitment:a",),
+        )
+    _, retained = await anchors()
+    assert len(retained) == 2 and not any(r.anchor_source_key == "commitment:a" for r in retained)

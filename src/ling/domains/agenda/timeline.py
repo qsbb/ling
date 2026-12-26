@@ -684,6 +684,8 @@ class Anchor:
     protective: bool = False
     source_id: str = ""
     reason_codes: tuple[str, ...] = ()
+    prepare_at: datetime | None = None
+    private_calendar: bool = False
 
     def as_dict(self) -> dict[str, object]:
         payload: dict[str, object] = {
@@ -849,6 +851,8 @@ def resolve_anchor_conflicts(
     返回 ``(anchors, conflicts)``；``anchors`` 按开始时间排序，冲突码同时挂在
     相关锚点上（落库时进段的 ``source_event_ids``）和冲突清单里（供日报/审计）。
     """
+    from ling.domains.agenda.calendar import calendar_source_refs
+
     conflicts: list[AnchorConflict] = []
     wake = int(routine.wake_minute) % (24 * 60)
     rest = int(routine.rest_minute) % (24 * 60)
@@ -958,7 +962,10 @@ def resolve_anchor_conflicts(
                 continue
             resolved.append(
                 replace(
-                    _with_reason_codes(sleep, *extra), start_at=start, end_at=end
+                    _with_reason_codes(sleep, *extra), start_at=start, end_at=end,
+                    private_calendar=sleep.private_calendar or any(
+                        calendar_source_refs([cut.source_id]) for cut in cuts
+                    ),
                 )
             )
     resolved.extend(hard)
@@ -1046,6 +1053,7 @@ async def load_commitment_anchors(
             end_at=occurrence.end_at,
             title=PRIVATE_APPOINTMENT,
             source_id=occurrence.source_id,
+            prepare_at=occurrence.prepare_at,
         ))
     anchors.sort(key=lambda item: (item.start_at, item.end_at, item.source_id))
     return anchors
@@ -2906,6 +2914,8 @@ def rule_outline(
     （"过去永不回填"）；部分落在起点之前的锚点整段保留——它描述的是作息
     预期（预计睡眠），不是"已经做过的事"。
     """
+    from ling.domains.agenda.calendar import CALENDAR_SOURCE, calendar_source_refs
+
     drafts: list[SegmentDraft] = []
     for anchor in anchors:
         if not overlaps(anchor.start_at, anchor.end_at, window_start, window_end):
@@ -2917,6 +2927,9 @@ def rule_outline(
         if anchor.source_id:
             source_event_ids.append(anchor.source_id)
         source_event_ids.extend(f"{REASON_TAG_PREFIX}{code}" for code in anchor.reason_codes)
+        if anchor.private_calendar:
+            # A bedtime shortened by a private shift exposes the same boundary.
+            source_event_ids.append(CALENDAR_SOURCE)
         drafts.append(
             SegmentDraft(
                 kind=SLEEP_ANCHOR if anchor.kind == SLEEP_ANCHOR else "commitment",
@@ -2929,6 +2942,7 @@ def rule_outline(
                 anchor_kind=anchor.kind,
                 commitment_level="confirmed",
                 source="baseline" if anchor.kind == SLEEP_ANCHOR else "rule",
+                visibility="actor_private" if calendar_source_refs(source_event_ids) else None,
                 source_event_ids=source_event_ids,
             )
         )

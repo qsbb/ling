@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Sequence
 from datetime import UTC, date, datetime, timedelta
 from hashlib import sha256
 from zoneinfo import ZoneInfo
@@ -112,15 +113,51 @@ async def load_occurrence(
     return matches[0] if len(matches) == 1 else None
 
 
+def preparation_refs(item: Occurrence) -> list[str]:
+    """Bind a draft to this particular event, not every revision of its term."""
+    values = [
+        item.source_id, item.start_at.isoformat(), item.end_at.isoformat(),
+        item.title, item.category, item.location, item.timezone, item.preparation_minutes,
+        item.teaching_week, item.adjustment_ids,
+    ]
+    revision = sha256(json.dumps(values).encode()).hexdigest()
+    return [item.source_id, f"calendar_revision:{revision}"]
+
+
+async def valid_preparation(
+    session: AsyncSession, *, actor_id: str, refs: Sequence[object],
+    window_start: datetime, window_end: datetime,
+) -> bool:
+    """Only a matching, still upcoming event may authorize its preparation."""
+    ids = {
+        ref for ref in refs if isinstance(ref, str) and ref.startswith("recurrence:")
+    }
+    revisions = {
+        ref for ref in refs if isinstance(ref, str) and ref.startswith("calendar_revision:")
+    }
+    if len(ids) != 1 or len(revisions) != 1 or window_start >= window_end:
+        return False
+    item = await load_occurrence(
+        session, actor_id=actor_id, source_id=next(iter(ids)),
+        window_start=window_start, window_end=window_end + timedelta(days=1, microseconds=1),
+    )
+    return bool(
+        item and item.start_at >= window_end and preparation_refs(item)[1] in revisions
+    )
+
+
 async def calendar_context(
     session: AsyncSession, *, actor_id: str, window_start: datetime, window_end: datetime,
     timezone: str = "UTC",
 ) -> dict[str, object]:
     """Private first-person planning context. No proof of attendance, location or activity."""
     book = await load_book(session, actor_id)
-    items = await load_occurrences(
-        session, actor_id=actor_id, window_start=window_start, window_end=window_end, book=book,
-    )
+    items = [
+        item for item in await load_occurrences(
+            session, actor_id=actor_id, window_start=window_start,
+            window_end=window_end + timedelta(days=1), book=book,
+        ) if item.start_at < window_end or (item.prepare_at and item.prepare_at < window_end)
+    ]
     notes = [
         {"day": note.day.isoformat(), "category": note.category, "explanation": note.explanation}
         for note in book.notes(window_start, window_end, timezone)
@@ -132,13 +169,15 @@ async def calendar_context(
     ).where(
         AgendaPlanRow.actor_id == actor_id, AgendaPlanRow.commitment_level == "confirmed",
         AgendaPlanRow.state.in_(("planned", "active")),
-        AgendaPlanRow.start_at < window_end, AgendaPlanRow.end_at > window_start,
+        AgendaPlanRow.start_at < max((i.end_at for i in items), default=window_end),
+        AgendaPlanRow.end_at > window_start,
     ))).all())
     events = []
     for item in items:
         zone = strict_zone(item.timezone)
         payload: dict[str, object] = {
             "source_id": item.source_id,
+            "revision_ref": preparation_refs(item)[1],
             "category": item.category,
             "title": item.title,
             "start_at": item.start_at.astimezone(zone).isoformat(),
@@ -176,7 +215,7 @@ def calendar_source_refs(refs: object) -> bool:
         return False
     return any(
         isinstance(value, str) and (
-            value == CALENDAR_SOURCE or value.startswith(("recurrence:", "agenda_plan:lcal_"))
+            value == CALENDAR_SOURCE or value.startswith(("recurrence:", "agenda_plan:lcal_", "calendar_revision:"))
         )
         for value in refs
     )
@@ -199,6 +238,7 @@ async def flag_existing_days(
     Preserve untouched flexible sections, and leave missing plans to the existing planner.
     A soft change only marks the day as eligible for a fresh decision; it does not add a slot.
     """
+    from ling.domains.agenda import nights
     from ling.domains.agenda.calendar_reconcile import reconcile_plan
     from ling.domains.agenda.outline_jobs import enqueue_manual_outline
     from ling.domains.agenda.timeline import plan_day_for
@@ -206,11 +246,17 @@ async def flag_existing_days(
 
     plans = list(await session.scalars(select(DayPlanRow).where(
         DayPlanRow.actor_id == actor_id,
-        DayPlanRow.plan_day.between(first, last),
+        DayPlanRow.plan_day.between(first - timedelta(days=int(refresh_hard)), last),
         DayPlanRow.window_end_at > now,
     ).order_by(DayPlanRow.plan_day).with_for_update()))
     for plan in plans:
-        if weekday is not None and plan.plan_day.weekday() != weekday:
+        if plan.plan_day < first or (weekday is not None and plan.plan_day.weekday() != weekday):
+            if refresh_hard and plan.night and await nights.reconcile_calendar_night(
+                session, plan, now=now, revision=plan.revision + 1,
+                omit=() if preserve_changed else changed_sources,
+            ):
+                plan.revision += 1
+                plan.updated_at = now
             continue
         if refresh_hard:
             await reconcile_plan(

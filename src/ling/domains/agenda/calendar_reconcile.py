@@ -20,7 +20,12 @@ from ling.infra.security import new_id
 def _relevant(
     book: CalendarBook, plan: DayPlanRow, schedule_id: str,
 ) -> dict[str, Occurrence]:
+    from ling.domains.agenda.nights import planned_bounds
+
     start, end = plan.window_start_at, plan.window_end_at
+    night = planned_bounds(plan)
+    if night:
+        end = max(end, night[1])
     return {
         event.source_id: replace(event, revision=0)
         for event in book.expand(start, end + DAY)
@@ -49,11 +54,37 @@ async def reconcile_schedule_change(session: AsyncSession, proposal: Proposal) -
         before = _relevant(proposal.before, plan, record.schedule_id)
         after = _relevant(proposal.after, plan, record.schedule_id)
         changed = {key for key in before.keys() | after.keys() if before.get(key) != after.get(key)}
+        # An evening draft may prepare for tomorrow, before the commute itself.
+        changed.update(await _stale_preparations(session, proposal, plan))
         if changed:
             await reconcile_plan(
                 session, plan, now=record.effective_at, changed_sources=changed,
             )
     await session.flush()
+
+
+async def _stale_preparations(
+    session: AsyncSession, proposal: Proposal, plan: DayPlanRow,
+) -> set[str]:
+    from ling.domains.agenda.calendar import preparation_refs
+
+    sources = await session.scalars(select(ScheduleSegmentRow.source_event_ids).where(
+        ScheduleSegmentRow.plan_id == plan.id, ScheduleSegmentRow.status == "current",
+        ScheduleSegmentRow.anchor_kind == "", ScheduleSegmentRow.start_at >= proposal.record.effective_at,
+    ))
+    prefix = f"recurrence:{proposal.record.schedule_id}:"
+    linked = [
+        (ref, refs) for refs in sources for ref in refs
+        if isinstance(ref, str) and ref.startswith(prefix)
+    ]
+    if not linked:
+        return set()
+    current = {
+        item.source_id: preparation_refs(item)[1] for item in proposal.after.expand(
+            plan.window_start_at, plan.window_end_at + DAY,
+        )
+    }
+    return {key for key, refs in linked if current.get(key) not in refs}
 
 
 async def reconcile_plan(
@@ -66,11 +97,13 @@ async def reconcile_plan(
 
     start, end = plan.window_start_at, plan.window_end_at
     revision = plan.revision + 1
+    await nights.reconcile_calendar_night(session, plan, now=now, revision=revision, omit=omit)
     rows = list(await session.scalars(select(ScheduleSegmentRow).where(
         ScheduleSegmentRow.plan_id == plan.id,
         ScheduleSegmentRow.status == "current",
         ScheduleSegmentRow.end_at > now,
     ).with_for_update()))
+    commitments = {ref for ref in changed_sources if ref.startswith("commitment:")}
     hard = [
         item for item in await timeline.load_commitment_anchors(
             session, actor_id=plan.actor_id, window_start=start, window_end=end,
@@ -83,7 +116,7 @@ async def reconcile_plan(
     desired = timeline.rule_outline(
         anchors=[
             a for a in resolved
-            if calendar_source_refs([a.source_id])
+            if calendar_source_refs([a.source_id]) or a.source_id in commitments
             or (a.kind == "sleep" and not a.source_id and plan.state != "pending")
         ], window_start=start, window_end=end, not_before=now,
     )
@@ -96,7 +129,7 @@ async def reconcile_plan(
     for row in sorted(rows, key=lambda r: ("block", "hour", "minute").index(r.layer)):
         refs = tuple(row.source_event_ids or ())
         managed = (
-            (row.anchor_kind == "commitment" and calendar_source_refs(refs))
+            (row.anchor_kind == "commitment" and (calendar_source_refs(refs) or commitments.intersection(refs)))
             or (row.anchor_kind == "sleep" and row.source == "baseline")
         )
         if managed:
@@ -126,13 +159,13 @@ async def reconcile_plan(
         row.revision_ended = revision
         retired.add(row.id)
     for draft in additions.values():
-        private = draft.anchor_kind == "commitment"
+        commitment = draft.anchor_kind == "commitment"
         session.add(ScheduleSegmentRow(
             id=new_id("seg"), plan_id=plan.id, actor_id=plan.actor_id,
             kind=draft.kind, title=draft.title, start_at=draft.start_at, end_at=draft.end_at,
             layer="block", source=draft.source, anchor_kind=draft.anchor_kind, is_leaf=False,
-            anchor_source_key=draft.source_event_ids[0] if private else "",
-            commitment_level="confirmed", visibility="actor_private" if private else None,
+            anchor_source_key=draft.source_event_ids[0] if commitment else "",
+            commitment_level="confirmed", visibility=draft.visibility,
             source_event_ids=list(draft.source_event_ids), revision_created=revision,
         ))
     plan.revision = revision
