@@ -158,6 +158,7 @@ from ling.kernel.memory_tools import (
 from ling.kernel.outbound_hygiene import repair_orphan_tool_calls
 from ling.kernel.pending_reply import projections_current, uses_projection
 from ling.kernel.private_interaction import FollowupStream
+from ling.kernel.reply_pressure import PressureReview, review_pressure
 from ling.kernel.self_recall import choose_recall, execute_recall, rejected
 from ling.kernel.stream_log import StreamLog
 from ling.kernel.tool_scope import external_allowed
@@ -1342,9 +1343,12 @@ class TurnCoordinator:
                     respect_boundaries,
                 )
 
-                guarded_stream = window.channel == "web" and bool(
-                    await reply_boundaries(session, window=window, subject_id=subject_id)
-                )
+                private_reply = window.visibility == "subject_private" and window.subject_id == subject_id
+                rules = await reply_boundaries(session, window=window, subject_id=subject_id) if (
+                    window.channel == "web" or private_reply
+                ) else []
+                check_pressure = private_reply and "催促" in rules
+                guarded_stream = check_pressure or (window.channel == "web" and bool(rules))
                 if window.channel == "web" and not is_group_window:
                     from ling.kernel.continuity_commands import execute_command, read_command
 
@@ -2964,6 +2968,7 @@ class TurnCoordinator:
                         # 话一定拿得到观察"。
                         delivered = await self._stream_follow_up(
                             messages=messages, candidate=stream_state.candidate,
+                            observe=stream_state.observe,
                             request_guard=protect_recall, note_request=note_request,
                             choose_in_reply=choose_in_reply,
                             instruction=self._watch_follow_up_fact(
@@ -2981,6 +2986,7 @@ class TurnCoordinator:
                     elif skipped and (not delivered.strip() or withheld or must_rewrite):
                         delivered = await self._stream_follow_up(
                             messages=messages, candidate=stream_state.candidate,
+                            observe=stream_state.observe,
                             request_guard=protect_recall, note_request=note_request,
                             choose_in_reply=choose_in_reply,
                             instruction=self._watch_follow_up_fact(
@@ -3005,6 +3011,7 @@ class TurnCoordinator:
                     if not speech_text and (requested_delay or is_explicit_silence(delivered)):
                         delivered = await self._stream_follow_up(
                             messages=messages, candidate=stream_state.candidate,
+                            observe=stream_state.observe,
                             request_guard=protect_recall, note_request=note_request,
                             instruction="请现在直接回答前一条消息，只输出要发给对方的回复。",
                             config=config, profile=profile, turn_id=turn_id, token=token, queue=queue,
@@ -3069,8 +3076,35 @@ class TurnCoordinator:
                         ).limit(1)))
                     except Exception as exc:  # deliveries are reconciled by the common ledger
                         logger.warning("同一私聊事项未能完成处理 type=%s", type(exc).__name__)
+                pressure = None
+                if check_pressure and delivered and not (stopped or error or token.stopped or lease_lost):
+                    target = stream_state.outcomes[-1].target if stream_state.outcomes else None
+                    if target is not None:
+                        # Check before the final delivery gate. A queued review must keep the
+                        # same model, source permissions and attempt as the actual reply.
+                        try:
+                            await ensure_current()
+                            async with track_calls("pressure_review", turn_id, attempt=attempt):
+                                pressure = await review_pressure(
+                                    self._router, config, target, delivered, speech_text,
+                                    recheck=ensure_current, stopped=lambda: token.stopped, observe=stream_state.observe,
+                                )
+                        except RequestWithdrawn as exc:
+                            raise TurnSourceChanged from exc
+                        await _emit_batch("")
+                        if self._private_ticket and await self._private_ticket.interrupted(
+                            session, subject_id=subject_id, target=ReplyReceiptTarget(window_id, turn_id, attempt, None),
+                        ):
+                            settlement.result = TurnStreamEvent("turn.stopped", {"state": "stopped"})
+                            return
+                        if worldbook_private and await worldbook_lore() != lore:
+                            raise TurnSourceChanged
+                if check_pressure and (stopped or token.stopped):
+                    stopped, delivered, speech_text = True, "", None
+                    stream_state.followup = None
                 await self._finalize(
                     config=config,
+                    pressure=pressure,
                     derive_input_facts=not quoted_external_content and not focus_only and not worldbook_private
                     and (qq_browse is None or (qq_browse.private_chat and not qq_browse.opened)),
                     private_choice=stream_state.followup,
@@ -3754,6 +3788,7 @@ class TurnCoordinator:
         choose_in_reply: bool = False,
         self_initiated: bool = False,
         candidate: Candidate | None = None,
+        observe: Callable[[StreamOutcome], None] | None = None,
         request_guard: Callable[[_StreamPrivacyOptions], Awaitable[None]] | None = None,
         note_request: Callable[[Sequence[ChatMessageIn]], None] | None = None,
     ) -> str:
@@ -3788,12 +3823,14 @@ class TurnCoordinator:
             if request_guard:
                 await request_guard(scope)
             prepared = cast(list[ChatMessageIn], _repair_model_messages([*messages, follow_up]))
-            async for chunk, _outcome in self._router.stream(
+            async for chunk, outcome in self._router.stream(
                 config,
                 profile=profile,
                 messages=prepared,
                 **scope,
             ):
+                if observe:
+                    observe(outcome)
                 if getattr(token, "stopped", False):
                     break
                 if group and chunk.finish_reason in _INCOMPLETE_REASONS:
@@ -3932,6 +3969,7 @@ class TurnCoordinator:
         recall_result: dict[str, str | None] | None = None,
         literal_reply: bool = False,
         expression_selection: Selection | None = None,
+        pressure: PressureReview | None = None,
         group_seen: frozenset[str] = frozenset(),
         speech_text: str | None = None,
         source_generation: int | None = None,
@@ -4040,12 +4078,17 @@ class TurnCoordinator:
             if without_context_tags != delivered:
                 delivered = without_context_tags.strip()
         boundary_blocked = False
+        original_text = delivered
         if delivered or speech_text:
             from ling.domains.relationship.continuity import reply_boundaries, respect_boundaries
 
             reply_window = await conversation.get_window_for_turn(window_id, subject_id=subject_id)
             boundaries = await reply_boundaries(conversation.session, window=reply_window, subject_id=subject_id)
-            original_text = delivered
+            if pressure and pressure.original == delivered and pressure.speech == speech_text and "催促" in boundaries:
+                delivered = pressure.kept
+                if not pressure.keep_speech:
+                    speech_text = None
+                boundaries = [rule for rule in boundaries if rule != "催促"]
             delivered = respect_boundaries(delivered, boundaries)
             boundary_blocked = bool(original_text and not delivered)
             if boundary_blocked:
@@ -4062,7 +4105,10 @@ class TurnCoordinator:
         if chosen is not None and chosen.first("语音"):
             choice = SpeakChoice(speak=True, explicit=True, text=delivered.strip())
         else:
-            choice = parse_speak_choice("" if verbatim else delivered)
+            # Removing a sentence can expose a quoted [speak] at the new start.
+            # Only the original prefix or the separate action menu can choose voice.
+            allow_prefix = not verbatim and (original_text == delivered or parse_speak_choice(original_text).explicit)
+            choice = parse_speak_choice(delivered if allow_prefix else "")
             if chosen and choice.explicit:
                 # Protect old private drafts, but a body tag can never authorize synthesis.
                 voice_state = None

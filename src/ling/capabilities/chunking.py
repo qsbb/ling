@@ -107,6 +107,26 @@ def _split_sentences(text: str) -> list[str]:
     return [p for p in _SENTENCE_END.split(text) if p]
 
 
+def reply_sentences(text: str) -> list[str]:
+    """Lossless units for selecting whole sentences. Quotes, URLs and code stay intact."""
+    ends = []
+    offset = 0
+    for piece, protected in _split_protected(text, _GROUP_INLINE_PROTECTED):
+        if not protected:
+            for match in re.finditer(r"(?:[。！？!?]+|\.(?=\s)|\n)\s*", piece):
+                ends.append(offset + match.end())
+        offset += len(piece)
+    parts = []
+    start = 0
+    for end in [*ends, len(text)]:
+        if text[start:end].strip():
+            parts.append(text[start:end])
+            start = end
+    if parts and start < len(text):
+        parts[-1] += text[start:]
+    return parts
+
+
 def split_semantic(
     text: str,
     *,
@@ -454,5 +474,6 @@ __all__ = [
     "PART_DELAY_SECONDS",
     "part_typing_seconds",
     "plan_parts",
+    "reply_sentences",
     "split_semantic",
 ]
