@@ -3022,6 +3022,7 @@ it('邀请只授权正在预览的定稿，换宽度和刷新后仍只有一份�
   const digest = 'a'.repeat(64);
   const deadline = '2040-03-14T11:25';
   let permission: unknown;
+  let invitationState = 'observation_paused';
   let version = 7;
   const row = {
     id: 'story', revision: 1, source: 'life', state: 'completed',
@@ -3040,7 +3041,7 @@ it('邀请只授权正在预览的定稿，换宽度和刷新后仍只有一份�
       return route.fulfill(json({event: 8}));
     }
     const invitation = permission
-      ? {current: {event: 8, state: 'passed', window_id: 'home', title: '窗台边'}}
+      ? {current: {event: 8, state: invitationState, window_id: 'home', title: '窗台边'}}
       : {choices: [{window_id: 'home', title: '窗台边'}]};
     return route.fulfill(json({...row, invitation, version}));
   });
@@ -3086,6 +3087,10 @@ it('邀请只授权正在预览的定稿，换宽度和刷新后仍只有一份�
   }
   expect(permission).toBeUndefined();
   await submit.click();
+  await panel.getByText('日程观察已关闭，邀请暂停中').waitFor();
+  expect(await panel.getByRole('button', {name: '撤回邀请许可'}).isVisible()).toBe(true);
+  invitationState = 'passed';
+  await panel.getByRole('button', {name:'刷新', exact:true}).click();
   await panel.getByText('她决定这次不邀请').waitFor();
   expect(permission).toEqual({
     version: 7, revision: 1, ref: 3, digest, excerpt: '一小片月亮', window_id: 'home',

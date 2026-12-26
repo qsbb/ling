@@ -6,6 +6,7 @@ import { work, type Detail } from '../work';
 
 const status: Record<string, string> = {
   candidate: '已许可，等她决定',
+  observation_paused: '日程观察已关闭，邀请暂停中',
   drafting: '正在考虑邀请',
   bound_candidate: '邀请已起草，尚未发送',
   dispatching: '正在核对发送结果',

@@ -136,8 +136,10 @@ def _basis(work, draft, event, row, reader):
 
 async def _unavailable(db, settings, work, user, now):
     """The form and the approval must agree, even if settings changed mid-preview."""
-    if not settings.agenda_observation_enabled or not settings.autonomous_life_enabled:
-        return "自主生活或日程联系尚未启用"
+    if not settings.autonomous_life_enabled:
+        return "自主生活尚未启用"
+    if not settings.agenda_observation_enabled:
+        return "日程观察尚未启用"
     policy = await published_dialogue_policy(db)
     if not policy.proactive_delivery_enabled or policy.proactive_daily_limit <= 0:
         return "主动投递已关闭或每日额度为零"
@@ -323,6 +325,8 @@ async def options(db, settings, work, user, now):
                 binding = await db.get(ProactiveDraftBinding, row.id)
                 if row.state == "sent":
                     status["state"] = "available" if await receipt(db, row) else "unavailable"
+                elif row.state in {"candidate", "bound_candidate"} and not settings.agenda_observation_enabled:
+                    status["state"] = "observation_paused"
                 elif row.state == "drafting" and binding and binding.state == "uncertain":
                     status["state"] = "interrupted"
                 elif row.state == "rejected" and row.rejected_reason == "角色选择这次不联系":

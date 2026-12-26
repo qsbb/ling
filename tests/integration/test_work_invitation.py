@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import asyncio
 import json
+from dataclasses import replace
 from datetime import datetime, timedelta
 
 import pytest
 from sqlalchemy import select
 
 from ling import worker
+from ling.api.deps import get_settings_dep
 from ling.api.routes import saved_results
 from ling.domains.consent.service import ConsentService
 from ling.infra.db import session_scope
@@ -604,6 +606,48 @@ async def test_disabled_controls_also_apply_to_direct_approvals(logged_in, editi
     assert (await get(logged_in, edition[0]))["invitation"]["unavailable"]
     await allow(logged_in, edition, code=409)
     assert not await _rows()
+
+
+async def test_observation_off_explains_the_pause_without_hiding_the_work(logged_in, edition, monkeypatch):
+    disabled = replace(worker.get_settings(), agenda_observation_enabled=False)
+    monkeypatch.setitem(logged_in.app.dependency_overrides, get_settings_dep, lambda: disabled)
+    why = "日程观察尚未启用"
+    assert (await get(logged_in, edition[0]))["invitation"] == {"unavailable": why}
+    assert (await allow(logged_in, edition, code=409))["error"]["message"] == why
+    assert not await _rows()
+    # Disabling the whole source still hides the private creation itself.
+    disabled = replace(disabled, autonomous_life_enabled=False)
+    await get(logged_in, edition[0], code=404)
+    await allow(logged_in, edition, code=404)
+
+
+@pytest.mark.parametrize("withdraw", [False, True])
+async def test_observation_off_holds_a_pending_invitation_until_rechecked(logged_in, edition, monkeypatch, withdraw):
+    model = Choices("draft", "draft")
+    monkeypatch.setattr(worker, "_MEMORY_ROUTER", model)
+    grant = await allow(logged_in, edition)
+    await worker.handle_proactive_draft({})
+    assert len(model.calls) == 2
+    disabled = replace(worker.get_settings(), agenda_observation_enabled=False)
+    with monkeypatch.context() as pause:
+        pause.setattr(worker, "get_settings", lambda: disabled)
+        pause.setattr(scheduled_contact, "get_settings", lambda: disabled)
+        pause.setitem(logged_in.app.dependency_overrides, get_settings_dep, lambda: disabled)
+        assert (await get(logged_in, edition[0]))["invitation"]["current"]["state"] == "observation_paused"
+        await worker.handle_scheduled_contact({})
+        assert len(model.calls) == 2 and not await _sent() and not await listings(logged_in)
+        assert (await get(logged_in, edition[0]))["invitation"]["current"]["state"] == "observation_paused"
+        if withdraw:
+            assert (await _revoke(logged_in, edition, grant)).status_code == 200
+    await worker.handle_scheduled_contact({})
+    if withdraw:
+        assert len(model.calls) == 2 and not await _sent() and not await listings(logged_in)
+    else:
+        assert len(model.calls) == 4 and await _sent() == [("here", INVITE)]
+        # The switch governs contact, not reading a previously delivered invitation.
+        monkeypatch.setitem(logged_in.app.dependency_overrides, get_settings_dep, lambda: disabled)
+        assert (await get(logged_in, edition[0]))["invitation"]["current"]["state"] == "available"
+        assert (await listings(logged_in, link(edition, grant)))["body"] == LAST
 
 
 async def test_withdrawal_while_dispatch_claim_is_busy_settles_it_without_leaving_a_quota_reservation(
