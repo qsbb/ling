@@ -3093,17 +3093,16 @@ class InboundBridge:
         "事件处理失败，撤回认领以便重投"——为了丢一句提醒，把整条消息的处置
         也丢了（见 `_remember_platform_message_id` 的同类说明）。
         """
-        followup = getattr(decision, "followup", None)
-        if followup is None:
+        if getattr(decision, "followup", None) is None:
             return
-        from ling.domains.intent.service import record_followup
+        from ling.kernel.intent_handoff import record_chat_followup
 
         try:
             async with self._session.begin_nested():
-                await record_followup(
+                await record_chat_followup(
                     self._session,
                     actor_id=self._actor_id,
-                    followup=followup,
+                    decision=decision,
                     subject_id=subject_id,
                     window_id=window_id,
                     source_ref=f"msg:{message_id}",

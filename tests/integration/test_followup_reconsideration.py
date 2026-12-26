@@ -79,7 +79,7 @@ async def _say(chat, text, key, *, sid="here"):
 
 
 @pytest.fixture
-async def chat(logged_in, monkeypatch):
+async def chat(logged_in, monkeypatch, request):
     env = logged_in
     monkeypatch.setattr(worker, "get_settings", lambda: env.settings)
     await _publish_dialogue(env, {"proactive_daily_limit": 5})
@@ -109,7 +109,11 @@ async def chat(logged_in, monkeypatch):
         yield ModelChunk(done=True, finish_reason="stop"), StreamOutcome(text=answer)
 
     monkeypatch.setattr(env.app.state.router, "stream", think)
-    chat = SimpleNamespace(env=env)
+    chat = SimpleNamespace(env=env, setting=getattr(request, "param", None) == "setting")
+    if chat.setting:
+        from tests.integration.test_relationship_settings import BASE, save
+
+        assert (await save(env.client, BASE + "person/" + env.subject_id, "一起画过一张地图。")).status_code == 200
     _at(monkeypatch, chat, datetime.now(UTC) + timedelta(minutes=1))
     chat.source = await _say(chat, SOURCE, "original")
     await _say(chat, OTHER, "unrelated", sid="elsewhere")
@@ -118,9 +122,38 @@ async def chat(logged_in, monkeypatch):
     async with session_scope() as db:
         intent = (await db.scalars(select(IntentRow).where(IntentRow.source_ref == "msg:" + chat.source))).one()
         assert intent.kind == "reach_out" and intent.goal == OLD and intent.state == "handed_off"
+        assert bool(intent.followup_sources) == chat.setting
         chat.oid = intent.handoff_ref.removeprefix("opportunity:")
         chat.expires = intent.expires_at
     return chat
+
+
+@pytest.mark.parametrize("can_reread", [True, False])
+async def test_legacy_wish_needs_readable_words_and_cannot_reuse_unverified_goal(chat, monkeypatch, can_reread):
+    from tests.integration.test_memory_policy import _publish
+
+    async with session_scope() as db:
+        row = await db.get_one(ProactiveOpportunity, chat.oid)
+        intent = await db.get_one(IntentRow, row.source_event_id.removeprefix("intent:"))
+        # Legacy topic after upgrade, with the original target, permission and source intact.
+        intent.followup_sources, intent.goal, intent.rationale, row.reason = None, "", None, ""
+    if not can_reread:
+        await _publish(chat.env, {"memory": {"max_injected_memories": 0}})
+    writer = Model()
+    monkeypatch.setattr(worker, "_MEMORY_ROUTER", writer)
+    await worker.handle_proactive_draft({})
+    await worker.handle_proactive_dispatch({})
+    async with session_scope() as db:
+        row = await db.get_one(ProactiveOpportunity, chat.oid)
+        assert row.state == ("sent" if can_reread else "rejected")
+        sent = list(await db.scalars(select(Message.text).where(Message.text == DRAFT)))
+        assert sent == ([DRAFT] if can_reread else [])
+    if can_reread:
+        assert len(writer.decisions) == len(writer.expressions) == 1
+        for prompt in writer.decisions + writer.expressions:
+            assert SOURCE in prompt and OLD not in prompt
+    else:
+        assert not writer.decisions and not writer.expressions
 
 
 async def test_decide_after_hearing_the_original_request_and_what_changed(chat, monkeypatch):
@@ -663,11 +696,12 @@ async def _voice(chat, monkeypatch, *, pause):
 
 
 @pytest.mark.parametrize("voice", [False, True])
+@pytest.mark.parametrize("chat", ["setting", None], indirect=True)
 async def test_web_write_locks_permission_and_source_even_without_extra_recall(chat, monkeypatch, voice):
     from sqlalchemy.exc import DBAPIError
 
     from ling.capabilities import voice_reply
-    from ling.infra.models import ConsentRule
+    from ling.infra.models import ConsentRule, Subject
     from tests.integration.test_memory_policy import _publish
 
     if voice:
@@ -689,6 +723,7 @@ async def test_web_write_locks_permission_and_source_even_without_extra_recall(c
                 ConsentRule.subject_id == chat.env.subject_id, ConsentRule.scope == "proactive_contact",
             )),
             ("source", select(Message.id).where(Message.id == chat.source)),
+            ("subject", select(Subject.id).where(Subject.id == chat.env.subject_id)),
         ):
             try:
                 async with session_scope() as competing:
@@ -700,7 +735,7 @@ async def test_web_write_locks_permission_and_source_even_without_extra_recall(c
 
     monkeypatch.setattr(target, method, check)
     await worker.handle_proactive_dispatch({})
-    assert locked == {"permission", "source"}
+    assert locked == ({"permission", "source", "subject"} if chat.setting else {"permission", "source"})
     async with session_scope() as db:
         row = await db.get_one(ProactiveOpportunity, chat.oid)
         assert row.state == "sent" and row.output_modality == ("voice" if voice else "text")

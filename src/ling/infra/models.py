@@ -3087,6 +3087,10 @@ class IntentRow(Base, TimestampMixin):
     )
     source_ref: Mapped[str | None] = mapped_column(String(128), nullable=True)
 
+    # For a private follow-up, [] means no extra relationship material was used.
+    # NULL means the original choice predates source tracking.
+    followup_sources: Mapped[list[str] | None] = mapped_column(ARRAY(Text))
+
     origin: Mapped[str] = mapped_column(
         String(32), default="model_inference", server_default="model_inference"
     )

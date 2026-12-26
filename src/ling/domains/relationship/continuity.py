@@ -60,17 +60,23 @@ async def note_impression(
 async def latest_understanding(
     session: AsyncSession, *, subject_id: str, window: Window,
 ) -> tuple[str, str] | None:
+    row = await latest_understanding_event(session, subject_id=subject_id, window=window)
+    return (row.kind, row.note) if row and row.note is not None else None
+
+
+async def latest_understanding_event(
+    session: AsyncSession, *, subject_id: str, window: Window,
+) -> RelationshipEvent | None:
     if window.visibility != "subject_private" or window.subject_id != subject_id:
         return None
-    row = (await session.execute(select(RelationshipEvent.kind, RelationshipEvent.note).join(
+    return await session.scalar(select(RelationshipEvent).join(
         Message, RelationshipEvent.source_event_ids[0].as_string() == (literal("message:") + Message.id),
     ).where(
         RelationshipEvent.actor_id == window.actor_id, RelationshipEvent.subject_id == subject_id,
         RelationshipEvent.kind.in_(("impression", "clarification")), RelationshipEvent.note.is_not(None),
         Message.window_id == window.id, Message.memory_hidden_at.is_(None), Message.retracted_at.is_(None),
         Message.recalled_at.is_(None),
-    ).order_by(Message.created_at.desc(), Message.sequence.desc()).limit(1))).one_or_none()
-    return (row.kind, row.note) if row is not None else None
+    ).order_by(Message.created_at.desc(), Message.sequence.desc()).limit(1).execution_options(populate_existing=True))
 
 
 async def reply_boundaries(

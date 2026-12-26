@@ -41,6 +41,7 @@ from ling.domains.proactive.sources import (
 )
 from ling.infra.db import session_scope
 from ling.infra.models import Message, ProactiveDraftBinding, ProactiveOpportunity, Window, utcnow
+from ling.kernel.intent_handoff import followup_topic
 from ling.kernel.proactive.followup import revisit, unavailable
 from ling.models.router import RequestWithdrawn
 from ling.settings.window_policy import FixedConfigReader, runtime_window_snapshot
@@ -216,6 +217,25 @@ async def _generate(
         async with session_scope() as db:
             followup = await revisit(db, opportunity, window, snapshot.resolved.persona_id.value, now)
 
+    legacy_words = None
+    if personal and not opportunity.reason:
+        # Keep a private inference out of the opportunity, binding and diagnostics.
+        # This detached copy goes only to the guarded model calls below.
+        async with session_scope() as db:
+            topic = await followup_topic(db, opportunity) if intent_source_ok is not None else ""
+            if topic:
+                opportunity.reason = topic
+            elif topic is None:
+                if reader:
+                    legacy_words = reader.context.get("当初对方回复邀请")
+                elif followup:
+                    legacy_words = followup.context.get("当初对方说")
+                if legacy_words:
+                    opportunity.reason = "之前想等有空再聊，具体打算没有保留。只根据对方说过的话考虑"
+            if not opportunity.reason:
+                await finish_generation(session=db, claim=claim, text=None, decline_reason="无法从原消息确认想谈的事")
+                return "cancelled"
+
     async def blocked(*, check_activity: bool) -> ShareDecision | None:
         async with session_scope() as db:
             bound = await db.get(ProactiveDraftBinding, opportunity_id)
@@ -312,6 +332,8 @@ async def _generate(
             recent=followup.latest if followup and choice and choice.decision == "recent" else None,
             reconsidered=followup is not None and "上回我的决定" in followup.context,
         )
+        if legacy_words and choice and choice.decision == "draft":
+            material = json.dumps({"对方那时说": legacy_words}, ensure_ascii=False)
         turn_id, terminal, reply = await express(
             window=window, snapshot=snapshot, connector=connector, current=current,
             wish=wish, material=material, scoped=scoped, recheck_authorization=guard,

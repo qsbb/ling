@@ -52,7 +52,11 @@ from ling.kernel.activity_creative import can_recount
 from ling.kernel.activity_focus import current_view
 from ling.kernel.audience import AudienceSnapshot
 from ling.kernel.autonomy import make_situation_reader
-from ling.kernel.intent_handoff import contact_grant_current, speech_source_available
+from ling.kernel.intent_handoff import (
+    contact_grant_current,
+    followup_topic,
+    speech_source_available,
+)
 from ling.kernel.proactive.conversation import pending_input, readable, unquoted, words
 from ling.kernel.scheduled_contact import (
     modern_contact_disabled,
@@ -510,7 +514,8 @@ async def share_decision(
         RelationshipState.actor_id == row.actor_id, RelationshipState.subject_id == row.subject_id,
     )):
         boundaries += [label for label in legacy if isinstance(label, str)]
-    topic = f"{row.reason} {row.draft_text or ''}"
+    reason = await followup_topic(session, row) if boundaries else row.reason
+    topic = f"{reason or ''} {row.draft_text or ''}"
     expected = None
     if row.reason_code == REASON_SCHEDULE_CONTACT:
         from ling.domains.agenda.observation_sources import agenda_contact_paused

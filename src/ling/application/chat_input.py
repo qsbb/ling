@@ -711,12 +711,12 @@ async def receive_input(
     # 她说"稍后再提"时落一条意图；来源固定为这条消息。
     reader_followup_recorded = False
     if getattr(decision, "followup", None) is not None:
-        from ling.domains.intent.service import record_followup
+        from ling.kernel.intent_handoff import record_chat_followup
 
-        registered = await record_followup(
+        registered = await record_chat_followup(
             conversation.session,
             actor_id=settings.actor_id,
-            followup=decision.followup,
+            decision=decision,
             subject_id=subject_id,
             window_id=window.id,
             source_ref=f"msg:{user_msg.message_id}",

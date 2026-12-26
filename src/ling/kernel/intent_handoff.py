@@ -31,6 +31,29 @@ from ling.infra.models import (
     utcnow,
 )
 from ling.kernel.onebot_deferred import current_onebot_target
+from ling.kernel.relationship_review import choice_sources_current
+
+
+async def record_chat_followup(
+    session: AsyncSession, *, actor_id: str, decision: object,
+    subject_id: str, window_id: str, source_ref: str,
+) -> IntentView | None:
+    """The original model call may have been waiting while its inputs changed."""
+    from ling.domains.intent.service import record_followup
+
+    # Bind the inputs of this decision, including a silent turn. A model
+    # cannot provide, replace or omit these references in its followup JSON.
+    sources = getattr(decision, "relationship_sources", ())
+    if setting := getattr(decision, "observed_setting", None):
+        sources = tuple(dict.fromkeys((setting, *sources)))
+    if not await choice_sources_current(
+        session, actor_id=actor_id, subject_id=subject_id, window_id=window_id, sources=sources,
+    ):
+        return None
+    return await record_followup(
+        session, actor_id=actor_id, subject_id=subject_id, window_id=window_id,
+        source_ref=source_ref, followup=getattr(decision, "followup", None), sources=sources,
+    )
 
 
 def _personal_contact(item: IntentRow | IntentView) -> bool:
@@ -50,6 +73,18 @@ async def contact_grant_current(session: AsyncSession, row: ProactiveOpportunity
             and (grant.valid_until is None or grant.valid_until > now))
 
 
+async def followup_topic(session: AsyncSession, row: ProactiveOpportunity) -> str | None:
+    """Read a checked wish for drafting or boundary checks. A legacy wish must reread the original."""
+    if row.reason or not private_followup(row):
+        return row.reason
+    intent = await session.get(IntentRow, (row.source_event_id or "").removeprefix("intent:"))
+    if (not intent or intent.actor_id != row.actor_id or intent.subject_id != row.subject_id
+            or intent.window_id != row.target_window_id or intent.handoff_ref != f"opportunity:{row.id}"
+            or intent.source_kind != "message" or intent.kind != "reach_out" or intent.state != "handed_off"):
+        return ""
+    return intent.goal[:1000] if intent.followup_sources is not None else None
+
+
 async def handoff_due(
     session: AsyncSession, *, actor_id: str, now: datetime, limit: int = 20
 ) -> None:
@@ -64,6 +99,12 @@ async def handoff_due(
             subject_id=item.subject_id,
             kind=item.kind,
         )
+        if item.followup_sources and not await choice_sources_current(
+            session, actor_id=actor_id, subject_id=item.subject_id, window_id=item.window_id,
+            sources=item.followup_sources,
+        ):
+            await intents.retire_followup_topic(item.intent_id)
+            unavailable = True
         reason = "expired" if expired else "source_unavailable" if unavailable else None
         ref: str | None
         if item.kind == "act":
@@ -152,7 +193,9 @@ async def handoff_due(
                     source_consent_revision=revision, source_target_fingerprint=fingerprint,
                     subject_id=item.subject_id,
                     kind="public_link" if is_link else "reach_out",
-                    reason=item.goal,
+                    # Don't duplicate a revocable inference. Read it only in
+                    # memory when this particular contact is considered.
+                    reason="" if item.source_kind == "message" and item.followup_sources != () else item.goal,
                     source_event_id=key,
                     dedupe_key=key,
                     reason_code=REASON_INTENT_DUE,
@@ -288,6 +331,17 @@ async def speech_source_available(
             return False
         if target.channel != "web" and not await IdentityService(session).owns_private_window(target, row.subject_id):
             return False
+        if intent.source_kind == "message" and intent.kind == "reach_out":
+            if intent.followup_sources is None and row.reason:
+                # A pending legacy topic has no proof of its relationship inputs.
+                return False
+            if intent.followup_sources and (not intent.goal or not await choice_sources_current(
+                session, actor_id=row.actor_id, subject_id=row.subject_id, window_id=target.id,
+                sources=intent.followup_sources, hold_for_receipt=hold_for_receipt,
+            )):
+                if not hold_for_receipt:
+                    await IntentService(session, actor_id=row.actor_id).retire_followup_topic(intent.id)
+                return False
         if intent.source_kind == "activity":
             from ling.domains.activity_sources import source_current
 

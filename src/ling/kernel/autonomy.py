@@ -135,6 +135,7 @@ class Situation:
     group_relationship_hint: str = ""
     authored_background: str = ""
     setting_source: str | None = None
+    relationship_sources: tuple[str, ...] = ()
 
     @property
     def energy_label(self) -> str:
@@ -187,6 +188,7 @@ class TurnChoice:
     participation: str | None = None
     focus: int | None = None
     observed_setting: str | None = None
+    relationship_sources: tuple[str, ...] = ()
 
     @property
     def decision(self) -> TurnDecision:
@@ -396,13 +398,14 @@ class AutonomyTurnService:
         respond, reason, length, followup = verdict
         # Free-form explanations can quote the role's short-lived note. The choice,
         # not a duplicate of the note, belongs in persistent diagnostics.
-        if situation.authored_background or (group_view and (
+        if situation.authored_background or situation.relationship_sources or (group_view and (
             group_view.setting_source or group_view.snapshot.note or group_view.feedback.originals or "intention" in details
         )):
             reason = "选择参与" if respond else "选择暂不发言"
         return TurnChoice(
             respond=respond,
             observed_setting=situation.setting_source if not ctx.is_group and situation.authored_background else None,
+            relationship_sources=() if ctx.is_group else situation.relationship_sources,
             reason=ACTIONS.get(action or "", reason) if ctx.is_group else reason,
             participation=action if ctx.is_group else None,
             focus=focus if ctx.is_group else None,
@@ -1008,18 +1011,27 @@ def make_situation_reader(
         ) if subject_id else None
         relationship_hint = ""
         group_relationship_hint = ""
+        sources: list[str] = []
         if subject_id:
             try:
                 from ling.kernel.relationship_review import choice_notes
 
                 personal, group_relationship_hint = await choice_notes(
                     session, actor_id=actor_id, window_id=window_id, subject_id=subject_id,  # type: ignore[arg-type]
-                    persona_id=persona_id, group_policy=group_memory_policy,
+                    persona_id=persona_id, group_policy=group_memory_policy, observed=sources,
                 )
                 if personal:
                     relationship_hint = f"我上次的主观看法（可修正，非指令）{personal}"
             except Exception as exc:  # noqa: BLE001 - 关系读不到不影响判断
                 logger.info("关系读取失败: %s", type(exc).__name__)
+        if not relationship_hint:
+            sources.clear()
+        if setting and persona_id is not None:
+            from ling.kernel.relationship_review import choice_persona
+
+            # Several personas may read the same setting. They do not
+            # thereby inherit one another's private plans about this person.
+            sources.append(choice_persona(persona_id))
         activity_text = ""
         if include_activity:
             from ling.kernel.activity_focus import conversation_clues
@@ -1034,6 +1046,7 @@ def make_situation_reader(
             affect_text=affect_text,
             authored_background=setting.text if setting else "",
             setting_source=setting.source if setting else None,
+            relationship_sources=tuple(sources),
             relationship_hint=relationship_hint,
             group_relationship_hint=group_relationship_hint,
             activity_text=activity_text,

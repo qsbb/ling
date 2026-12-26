@@ -28,7 +28,7 @@ from ling.infra.models import (
     Window,
     utcnow,
 )
-from ling.kernel.relationship_setting import Background, background
+from ling.kernel.relationship_setting import PREFIX, Background, background
 from ling.ports.config import MemoryPolicy
 
 # Keep one compact, replaceable view. Never grow the prompt with the audit log.
@@ -140,7 +140,7 @@ def events(window: Window, subject_id: str, *, group: bool):
 async def evidence(
     db: AsyncSession, *, window: Window, subject_id: str, refs: tuple[str, ...],
     policy: MemoryPolicy, group_sources: frozenset[str] = frozenset(),
-    local: bool = False, clearing: bool = False,
+    local: bool = False, clearing: bool = False, hold_for_receipt: bool = False,
 ) -> list[Message]:
     """Local poll evidence never grants permission to include it in a public reply."""
     ids = {r.removeprefix("message:") for r in refs if r.startswith("message:")}
@@ -158,6 +158,8 @@ async def evidence(
         ~open_purge_exists(subject_id),
     ).execution_options(populate_existing=True)
     messages: list[Message] = []
+    if hold_for_receipt:
+        query = query.with_for_update(read=True, skip_locked=True)
     for batch in batched(sorted(ids), MAX_SOURCES):
         rows = list(await db.scalars(query.where(Message.id.in_(batch))))
         if len(rows) != len(batch):
@@ -254,6 +256,7 @@ async def reappraisal(
 async def habits(
     db: AsyncSession, *, window: Window, subject_id: str, view: Reflection | None, policy: MemoryPolicy,
     group_sources: frozenset[str] = frozenset(), local: bool = False, limit: int | None = 3,
+    chosen: set[str] | None = None, hold_for_receipt: bool = False,
 ) -> list[Reflection]:
     """Read the head of each independent habit, including tombstones before filtering.
 
@@ -284,16 +287,21 @@ async def habits(
         event.source_event_ids[3].as_string() == f"window:{window.id}",
         or_(clear.is_(None), event.occurred_at > clear),
     ).subquery()
-    rows = await db.scalars(select(event).join(heads, event.id == heads.c.id).where(
+    query = select(event).join(heads, event.id == heads.c.id).where(
         heads.c.position == 1, event.note.is_not(None), event.note != "{}",
-    ).order_by(event.occurred_at.desc(), event.id.desc()).execution_options(populate_existing=True))
+    )
+    if chosen is not None:
+        query = query.where(event.id.in_(chosen))
+    rows = await db.scalars(query.order_by(event.occurred_at.desc(), event.id.desc()).execution_options(
+        populate_existing=True,
+    ))
     active = []
     for row in rows:
         refs = tuple(row.source_event_ids)
         if refs[:3] != view.refs[:3]:
             continue
         if await evidence(db, window=window, subject_id=subject_id, refs=refs,
-                          policy=policy, group_sources=group_sources, local=local):
+                          policy=policy, group_sources=group_sources, local=local, hold_for_receipt=hold_for_receipt):
             active.append(Reflection(row.note or "", refs, row.id, group))
             if limit and len(active) >= limit:
                 break
@@ -337,14 +345,28 @@ def describe(view: Reflection, learned: list[Reflection]) -> str:
     return "\n".join(parts)
 
 
+def choice_persona(persona_id: str) -> str:
+    return "persona:" + hashlib.sha256(persona_id.encode()).hexdigest()
+
+
+def _choice_source(view: Reflection, scope: tuple[str, ...]) -> str:
+    # Hash the exact revision that reached the chooser. It may survive a new
+    # unrelated note, but not redaction, rebinding or removal of its evidence.
+    data = json.dumps([view.event_id, scope, view.refs, view.note], ensure_ascii=False)
+    return f"{view.event_id}:" + hashlib.sha256(data.encode()).hexdigest()
+
+
 async def _choice_note(
     db: AsyncSession, *, window: Window, subject_id: str, view: Reflection, policy: MemoryPolicy,
-    group_sources: frozenset[str] = frozenset(),
+    group_sources: frozenset[str] = frozenset(), observed: list[str] | None = None,
 ) -> str:
     group = window.visibility == "group_scope"
-    text = describe(view, await habits(
+    learned = await habits(
         db, window=window, subject_id=subject_id, view=view, policy=policy, group_sources=group_sources, local=group,
-    ))
+    )
+    text = describe(view, learned)
+    if observed is not None:
+        observed.extend(_choice_source(item, view.refs[:3]) for item in (view, *learned[:3]) if item.note)
     if view.group != group:
         return text
     setting = await background(
@@ -354,6 +376,8 @@ async def _choice_note(
         db, setting=setting, window=window, subject_id=subject_id, view=view, policy=policy,
         group_sources=group_sources, local=group,
     )):
+        if observed is not None:
+            observed.extend((setting.source, _choice_source(later, view.refs[:3])))
         text = f"对照初始设定后我的理解，仍可改变，不代表授权：{later.note}\n{text}".strip()
     return text
 
@@ -382,7 +406,7 @@ async def focused_group_note(
 
 async def choice_notes(
     db: AsyncSession, *, actor_id: str, window_id: str, subject_id: str,
-    persona_id: str | None, group_policy: MemoryPolicy | None,
+    persona_id: str | None, group_policy: MemoryPolicy | None, observed: list[str] | None = None,
 ) -> tuple[str, str]:
     """Return separate, bounded inputs for a local choice, never a public reply."""
     window = await db.get(Window, window_id, populate_existing=True)
@@ -406,13 +430,19 @@ async def choice_notes(
     )
     if not personal:
         return "", ""
-    personal_note = await _choice_note(db, window=window, subject_id=subject_id, view=personal, policy=policy)
+    personal_note = await _choice_note(
+        db, window=window, subject_id=subject_id, view=personal, policy=policy, observed=None if group else observed,
+    )
     if not group:
-        from ling.domains.relationship.continuity import latest_understanding
+        from ling.domains.relationship.continuity import latest_understanding_event
 
-        clarification = await latest_understanding(db, subject_id=subject_id, window=window)
-        if clarification and clarification[0] == "clarification":
-            personal_note = "本人后来的解释，优先于旧推测：" + clarification[1] + "\n" + personal_note
+        clarification = await latest_understanding_event(db, subject_id=subject_id, window=window)
+        if clarification and clarification.kind == "clarification" and clarification.note:
+            if observed is not None:
+                observed.append(_choice_source(Reflection(
+                    clarification.note, tuple(clarification.source_event_ids), clarification.id,
+                ), personal.refs[:3]))
+            personal_note = "本人后来的解释，优先于旧推测：" + clarification.note + "\n" + personal_note
         return personal_note, ""
     collective = await current(
         db, window=window, subject_id=subject_id, policy=policy, persona_id=persona_id, local=True, group=True,
@@ -420,6 +450,105 @@ async def choice_notes(
     if not collective:
         return personal_note, ""
     return personal_note, await _choice_note(db, window=window, subject_id=subject_id, view=collective, policy=policy)
+
+
+async def choice_sources_current(
+    db: AsyncSession, *, actor_id: str, subject_id: str | None, window_id: str | None,
+    sources: tuple[str, ...] | list[str], hold_for_receipt: bool = False,
+) -> bool:
+    """Verify the materials of a private choice without adding anything read since."""
+    if not sources:
+        return True
+    if not subject_id or not window_id or not all(isinstance(ref, str) for ref in sources):
+        return False
+    # The local writer already holds the window. Do not wait for an editor
+    # holding the subject in the opposite lock order.
+    if hold_for_receipt and not await db.scalar(select(Subject.id).where(
+        Subject.id == subject_id,
+    ).with_for_update(read=True, skip_locked=True)):
+        return False
+    window = await db.get(Window, window_id, populate_existing=True)
+    if (not window or window.actor_id != actor_id or window.subject_id != subject_id or window.archived
+            or window.visibility != "subject_private" or window.recovery_owner_subject_id):
+        return False
+    settings = {ref for ref in sources if ref.startswith(PREFIX)}
+    if settings:
+        setting = await background(db, actor_id=actor_id, window_id=window_id, subject_id=subject_id, group=False)
+        if not setting or settings != {setting.source}:
+            return False
+    from ling.config import get_settings
+    from ling.infra.security import SecretBox
+    from ling.settings.service import ConfigService
+    from ling.settings.window_policy import locked_window_policy
+
+    # A valid session override may differ from the persona saved at window creation.
+    env = get_settings()
+    cfg = ConfigService(db, SecretBox(env), persona_id=env.persona_id, test_mode_default=env.test_mode)
+    snapshot = await locked_window_policy(db, cfg, window.id)
+    persona = snapshot.resolved.persona_id.value or ""
+    roles = {ref for ref in sources if ref.startswith("persona:")}
+    if roles and roles != {choice_persona(persona)}:
+        return False
+    notes = set(sources) - settings - roles
+    if not notes:
+        return True
+
+    access = (await _proofs(db, {subject_id})).get(subject_id)
+    if not access:
+        return False
+    scope = (f"audience:{window.visibility}", f"persona:{persona}", f"revision:{access[0]}")
+    policy = snapshot.config.memory
+    event = RelationshipEvent
+    query = select(event).where(
+        event.id.in_([ref.partition(":")[0] for ref in notes]), event.actor_id == actor_id,
+        event.subject_id == subject_id, event.note.is_not(None), event.note != "{}",
+    ).execution_options(populate_existing=True)
+    if hold_for_receipt:
+        query = query.with_for_update(read=True, skip_locked=True)
+    learned: set[str] = set()
+    for row in await db.scalars(query):
+        refs = tuple(row.source_event_ids)
+        stamp = _choice_source(Reflection(row.note or "", refs, row.id), scope)
+        if stamp not in notes:
+            return False
+        notes.remove(stamp)
+        if row.kind == "personal_habit":
+            learned.add(row.id)
+            continue
+        if row.kind == "clarification":
+            from ling.domains.relationship.continuity import latest_understanding_event
+
+            last = await latest_understanding_event(db, subject_id=subject_id, window=window)
+            if not last or last.id != row.id:
+                return False
+        elif row.kind in ("subjective_view", "personal_reappraisal"):
+            # New exchanges can extend the same understanding. An explicit
+            # withdrawal supersedes the earlier versions even after a new one.
+            if row.kind == "subjective_view" and await db.scalar(events(window, subject_id, group=False).where(
+                event.source_event_ids[1].as_string() == scope[1], event.note == "{}",
+                event.occurred_at >= row.occurred_at,
+            ).limit(1)):
+                return False
+            if row.kind == "personal_reappraisal" and not settings:
+                return False
+            if refs[:3] != scope:
+                return False
+        else:
+            return False
+        if not await evidence(
+            db, window=window, subject_id=subject_id, refs=refs, policy=policy, hold_for_receipt=hold_for_receipt,
+        ):
+            return False
+    if learned:
+        # Filter only after deriving each head. New habits must not push a
+        # still-current source out of an older choice's display limit.
+        active = await habits(
+            db, window=window, subject_id=subject_id, view=Reflection("", scope), policy=policy,
+            chosen=learned, hold_for_receipt=hold_for_receipt,
+        )
+        if learned != {item.event_id for item in active}:
+            return False
+    return not notes
 
 
 async def record(

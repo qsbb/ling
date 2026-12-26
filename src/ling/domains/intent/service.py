@@ -53,6 +53,7 @@ class IntentView:
     visibility: str
     not_before: datetime | None
     expires_at: datetime | None
+    followup_sources: tuple[str, ...] | None = None
 
 
 class IntentService:
@@ -78,6 +79,7 @@ class IntentService:
         visibility: str = "subject_private",
         origin: str = "model_inference",
         dedupe_key: str | None = None,
+        followup_sources: tuple[str, ...] = (),
     ) -> IntentView | None:
         """登记一个念头。重复（同 dedupe_key）返回 ``None``，不报错。
 
@@ -125,6 +127,7 @@ class IntentService:
             rationale=(rationale or "").strip()[:2000] or None,
             source_kind=source_kind,
             source_ref=source_ref.strip()[:128],
+            followup_sources=list(followup_sources) if source_kind == "message" and kind == "reach_out" else None,
             origin=origin,
             visibility=visibility,
             state=STATE_OPEN,
@@ -174,6 +177,13 @@ class IntentService:
         row.state, row.handoff_ref = "handed_off", owner_ref
         await self._session.flush()
 
+    async def retire_followup_topic(self, intent_id: str) -> None:
+        """An obsolete private inference is not a missing handoff or a new request."""
+        row = await self._session.get(IntentRow, intent_id)
+        if (row and row.actor_id == self._actor_id and row.followup_sources
+                and row.kind == "reach_out" and row.source_kind == "message"):
+            row.goal, row.rationale = "", None
+
 
 async def record_followup(
     session: AsyncSession,
@@ -183,6 +193,7 @@ async def record_followup(
     subject_id: str | None,
     window_id: str | None,
     source_ref: str,
+    sources: tuple[str, ...] = (),
 ) -> IntentView | None:
     """把「她刚才说想稍后再提」落成一条意图。
 
@@ -200,7 +211,8 @@ async def record_followup(
         goal=goal,
         source_kind="message",
         source_ref=source_ref,
-        rationale=f"对话中选择稍后再提：{goal[:80]}",
+        rationale="对话中选择稍后再提" if sources else f"对话中选择稍后再提：{goal[:80]}",
+        followup_sources=sources,
         subject_id=subject_id,
         window_id=window_id,
         kind="reach_out",
@@ -220,6 +232,7 @@ def _view(row: IntentRow) -> IntentView:
         rationale=row.rationale,
         source_kind=row.source_kind,
         source_ref=row.source_ref,
+        followup_sources=tuple(row.followup_sources) if row.followup_sources is not None else None,
         subject_id=row.subject_id,
         window_id=row.window_id,
         visibility=row.visibility,
