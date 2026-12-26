@@ -436,3 +436,84 @@ def test_only_known_read_only_documents_are_identified_as_quotable_after_navigat
     node.element_info.control_type = "Edit"
     node.iface_value = Body()
     assert surface.capture(watch).targets[0].role == "Edit"
+
+
+@pytest.mark.parametrize("flag", [False, 0, True, 1, -1, None, ""])
+def test_only_an_explicit_public_flag_allows_a_control_read(editor, flag):
+    surface, node, watch, _ = editor
+    watch = share_window(surface, watch, "read")
+    node.element_info.element.CurrentIsPassword = flag
+    if flag == 0 and isinstance(flag, int):
+        assert surface.capture(watch).targets[0].value == "原稿"
+    else:
+        with pytest.raises(Unavailable) as raised:
+            surface.capture(watch)
+        assert raised.value.reason == "private"
+
+
+def test_control_turns_private_while_the_provider_reads_the_value(editor):
+    surface, node, watch, _ = editor
+    watch = share_window(surface, watch, "read")
+
+    class Changing:
+        CurrentIsReadOnly = True
+
+        @property
+        def CurrentValue(self):
+            node.element_info.element.CurrentIsPassword = True
+            return "未公开的文字"
+
+    node.iface_value = Changing()
+    with pytest.raises(Unavailable) as raised:
+        surface.capture(watch)
+    assert raised.value.reason == "private"
+
+
+@pytest.mark.parametrize("change", ["none", "private", "title"])
+def test_screenshot_rechecks_window_after_capture_including_new_children(editor, change):
+    from PIL import Image
+
+    surface, node, watch, _ = editor
+    watch = share_window(surface, watch, "read").model_copy(update={"pixels": True})
+    image = Image.new("RGB", (100, 100), "white")
+
+    def capture(handle):
+        child = window_node(2)
+        child.element_info.element.CurrentIsPassword = change == "private"
+        node.descendants = lambda: [child]
+        if change == "title":
+            node.element_info.name = "另一个文档"
+        return image, (0, 0)
+
+    surface.native.capture = capture
+    if change == "none":
+        assert surface.capture(watch).image is image
+        return
+    with pytest.raises(Unavailable) as raised:
+        surface.capture(watch)
+    assert raised.value.reason == ("private" if change == "private" else "target_changed")
+
+
+@pytest.mark.parametrize("change", ["private", "read_only"])
+def test_field_protection_changes_during_the_last_local_readback(editor, change):
+    surface, node, watch, action = editor
+    before = surface.capture(watch)
+
+    class FinalCheck:
+        CurrentIsReadOnly = False
+
+        @property
+        def CurrentValue(self):
+            if change == "private":
+                node.element_info.element.CurrentIsPassword = True
+            else:
+                self.CurrentIsReadOnly = True
+            return "原稿"
+
+        def SetValue(self, value):
+            pytest.fail("the provider no longer permits writing")
+
+    node.iface_value = FinalCheck()
+    with pytest.raises(NotCalled):
+        surface.execute(before, action, watch, lambda: True)
+    assert not node.written

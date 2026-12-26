@@ -72,7 +72,8 @@ class Window:
 def public(info) -> bool:
     # Check before reading the name or value. Unknown protection is not consent.
     try:
-        return not info.element.CurrentIsPassword
+        flag = info.element.CurrentIsPassword
+        return isinstance(flag, int) and flag == 0
     except Exception:
         return False
 
@@ -444,8 +445,13 @@ class WindowsSurface:
                 focused = node.has_keyboard_focus()
                 if watch.mode != "read" and focused and composing(info):
                     raise Unavailable("composing")
-                name = self.scope.label if self.fixed else display(info.name, scene=scene)
+                raw_name = self.scope.label if self.fixed else info.name
+                name = self.scope.label if self.fixed else display(raw_name, scene=scene)
                 text, writable = value_of(node, allow_read_only=self.fixed is None)
+                # ValuePattern and Name are separate provider calls. Protection
+                # may change while either is in progress.
+                if not public(info):
+                    raise Unavailable("private")
                 actions: list[str] = []
                 if enabled and watch.mode != "read":
                     if writable and text is not None:
@@ -475,7 +481,7 @@ class WindowsSurface:
                 state = (
                     signature(doc, key, text)
                     if self.fixed
-                    else signature(doc, key, info.name, text, enabled, focused)
+                    else signature(doc, key, raw_name, text, enabled, focused)
                 )
                 role = info.control_type
                 if not self.fixed and role == "Document" and text and writable is False:
@@ -502,7 +508,14 @@ class WindowsSurface:
                 raise Unavailable("target_changed")
             if watch.pixels:
                 scene.image, scene.origin = self.native.capture(win.hwnd)
-            if self.native.foreground() != win.hwnd or self.taken() or self.resolve(win) is None:
+            current = self.resolve(win)
+            if current is None:
+                raise Unavailable("target_changed")
+            # Printing the window can run application code. A private child,
+            # another tab or a modal may now be part of the captured bitmap.
+            if watch.pixels and document(win, current, controls(current)) != doc:
+                raise Unavailable("target_changed")
+            if self.native.foreground() != win.hwnd or self.taken():
                 raise Unavailable("target_changed")
             return scene
         except Unavailable:
@@ -589,6 +602,8 @@ class WindowsSurface:
                     or not node.is_enabled()
                     or (node.has_keyboard_focus() and composing(node.element_info))
                     or scene.nodes.get("before:" + action.target_ref) != iface.CurrentValue
+                    or not public(node.element_info)
+                    or _writable(iface) is not True
                     or not current()
                 ):
                     raise NotCalled

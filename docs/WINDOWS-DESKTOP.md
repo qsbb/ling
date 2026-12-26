@@ -49,7 +49,7 @@ py -m connectors.desktop --url https://ling.example --computer field
 | `--guided-export png` | 从本机引导准备独立工作副本，在共享期间限制原件写入，验收导出的 PNG。也可选 `json` 或 `text` |
 | `--copy-target "C:\Demo\ferry-copy.json"` | 在本机指定一个尚不存在的输出文件。只核对该位置是否新出现非空常规文件。不能据此确认内容、作者、送达或已读。副本路径留在设备上 |
 
-窗口内可能有其他文档、账号、链接和可产生外部影响的控件。使用虚构材料或专用会话，移走无关窗口和账号。只需填一稿时优先选固定编辑区。密码控件、部分系统界面、即时通讯和终端应用会阻止共享。自绘界面可能没有可识别的保密标记，窗口授权也无法限制应用自身访问文件或联网。逐步确认时先在本机看清目标和可能的结果。
+窗口内可能有其他文档、账号、链接和可产生外部影响的控件。使用虚构材料或专用会话，移走无关窗口和账号。只需填一稿时优先选固定编辑区。密码控件、无法确认密码标记的控件、部分系统界面、即时通讯和终端应用会阻止共享。读取文字后会复核控件保护状态。截取窗口后会再核对可见文档和窗口内的控件，若发现新增的密码框、标题或选中标签页变化，会放弃这次画面。应用可能在两次检查之间切换内容，自绘界面也可能没有可识别的保密标记，窗口授权也无法限制应用自身访问文件或联网。逐步确认时先在本机看清目标和可能的结果。
 
 - **读取正文**时，窗口或桌面授权可读应用通过 [UI Automation 提供的值](https://learn.microsoft.com/en-us/windows/win32/api/uiautomationclient/nf-uiautomationclient-iuiautomationvaluepattern-get_currentvalue)，包括只读编辑框或文档。应用标为只读时仍可在操作授权下按键翻页，Ling 不会向该控件输入或替换文字。输入时会在字符之间复查状态，已写的部分可能保留。固定编辑区只接受[可写控件](https://learn.microsoft.com/en-us/windows/win32/api/uiautomationclient/nf-uiautomationclient-iuiautomationvaluepattern-setvalue)，原文只在本机核对。
 - **连续操作**时，动作模型使用本次观察中的控件编号。对话框若向 UI Automation 报告为模态窗口，就只提供其中的控件。模型有可能选错目标或重复点击，涉及真实修改时建议开启逐步确认。
