@@ -80,6 +80,7 @@ class Profile(Strict):
     recipient_label: str = ""
     destinations: list[str] = Field(default_factory=list)
     captions_allowed: bool = False
+    mic_allowed: bool = False
     retention: str = ""
 
 

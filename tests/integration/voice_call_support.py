@@ -38,7 +38,13 @@ async def publish(env: TestEnv, **patch):
 async def configure(env: TestEnv):
     async with session_scope() as db:
         if not await db.get(Persona, env.settings.persona_id):
-            db.add(Persona(id=env.settings.persona_id, display_name="小禾", system_prompt="说话自在，记得听对方说完。"))
+            db.add(
+                Persona(
+                    id=env.settings.persona_id,
+                    display_name="小禾",
+                    system_prompt="说话自在，记得听对方说完。",
+                )
+            )
     await publish(env, providers=[PROVIDER])
     result = await env.client.put(
         "/v1/settings/providers/live/secret", json={"secret": "sample-credentials"}
@@ -66,3 +72,67 @@ async def configured(env: TestEnv):
     await mark_previewed(ref)
     await publish(env, dialogue={"call_voices": {env.settings.persona_id: ref}})
     return ref
+
+
+async def call_peer(env, *, name="phone", resource="avatar", capabilities=None):
+    from connectors.sdk.universal import Client
+
+    from tests.integration.test_universal_links import register
+
+    peer = Client(name, resource, "test-token")
+    for capability in (
+        capabilities if capabilities is not None else [{"kind": "input", "id": "mic"}]
+    ):
+        peer.register(capability)
+    key = await register(env, peer, "poll")
+
+    async def post(frame):
+        r = await env.client.post(
+            f"/v1/universal/{key}/frames",
+            json=frame,
+            headers={**peer.headers(), "X-Ling-Link": peer.lease},
+        )
+        assert r.status_code == 200, r.text
+        return r.json()
+
+    peer.lease = (await post(peer.hello()))["lease"]
+    await post(peer.catalog(await post({"type": "claim"})))
+    return peer, key, post
+
+
+async def propose_calls(env, peer, key, source, *, captions=False):
+    url = f"/v1/universal/instances/{key}/call-grant"
+    res = await env.client.get(url, params={"source": source})
+    assert res.status_code == 200, res.text
+    data = res.json()
+    assert data["profile"]["available"], data
+    body = dict(
+        enabled=True,
+        source=source,
+        resource=peer.resource,
+        revision=data["revision"],
+        snapshot=data["snapshot"],
+        captions=captions,
+    )
+    return url, body
+
+
+async def allow_calls(env, peer, key, source, *, captions=False):
+    url, body = await propose_calls(env, peer, key, source, captions=captions)
+    response = await env.client.put(url, json=body)
+    assert response.status_code == 200, response.text
+    return url, body
+
+
+def call_args(profile, *, request="first", mic=False, captions=False):
+    return dict(
+        protocol="ling.call.v1",
+        profile_ref=profile["profile_ref"],
+        request_id=request,
+        input="pcm" if mic else "text",
+        captions=captions,
+    )
+
+
+def phone_headers(peer):
+    return {**peer.headers(), "X-Ling-Link": peer.lease}

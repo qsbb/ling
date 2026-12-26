@@ -21,6 +21,7 @@ from ling.infra.models import UniversalCall as Call
 from ling.infra.models import UniversalEndpoint as Endpoint
 from ling.infra.models import UniversalRule as Rule
 from ling.infra.security import SecretBox
+from ling.infra.voice_calls import DeviceCallGrant
 from ling.kernel.mcp_execution import digest
 from ling.kernel.tool_view import EMERGENCY_STOP_FILENAME, EmergencyStopRegistry
 from ling.settings.service import published_dialogue_policy
@@ -105,9 +106,19 @@ async def handshake(db, ep, device: str) -> str:
     return lease
 
 
+async def revoke_call_grant(db, ep):
+    row = await db.get(DeviceCallGrant, ep.id, with_for_update=True)
+    if row and row.enabled:
+        row.enabled = row.captions = False
+        row.binding = ""
+        row.revision += 1
+
+
 async def publish(db, ep, body: Catalog):
     snapshot = body.snapshot()
     if ep.catalog and snapshot != ep.catalog:
+        if snapshot["resource"] != ep.catalog["resource"]:
+            await revoke_call_grant(db, ep)
         require(
             snapshot["revision"] != ep.catalog["revision"]
             or snapshot["resource"] != ep.catalog["resource"],
@@ -214,6 +225,21 @@ async def bound(db, ep: Endpoint, rule: Rule) -> dict:
     return cap
 
 
+async def require_call_source_available(db, ep: Endpoint, source: str, *, text: bool = False):
+    """Called with the endpoint and (actor, source) locked, for both input paths."""
+    grants = await db.scalars(
+        select(DeviceCallGrant).join(Endpoint, DeviceCallGrant.endpoint == Endpoint.id).where(
+            Endpoint.actor_id == ep.actor_id, ~Endpoint.deleted, DeviceCallGrant.enabled,
+            (DeviceCallGrant.source == source) | (DeviceCallGrant.endpoint == ep.id),
+        )
+    )
+    for other in grants:
+        require(
+            other.endpoint == ep.id and (not text or other.source == source),
+            "已有其他通话定稿来源，请先解绑",
+        )
+
+
 async def grant(db, ep: Endpoint, g: Grant):
     rule = await db.scalar(
         select(Rule).where(
@@ -267,6 +293,7 @@ async def grant(db, ep: Endpoint, g: Grant):
             )
         if cap["kind"] == "input":
             require(g.policy == "allow")
+            await require_call_source_available(db, ep, g.source, text=True)
             existing = await db.scalar(
                 select(Rule).where(
                     Rule.endpoint == ep.id,

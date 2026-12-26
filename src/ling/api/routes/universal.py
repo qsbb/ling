@@ -149,6 +149,8 @@ async def edit(
     if changed and ep.token and data.token is None:
         raise invalid("切换地址或设备时请重新填写或清除令牌")
     await s.invalidate(db, ep)
+    if changed or data.token is not None or ep.ips != data.ips or not data.enabled:
+        await s.revoke_call_grant(db, ep)
     if changed or data.token is not None or ep.ips != data.ips:
         for rule in await db.scalars(select(s.Rule).where(s.Rule.endpoint == ep.id)):
             rule.version += 1
@@ -170,6 +172,7 @@ async def remove(
     ep = await s.endpoint(db, settings.actor_id, key)
     s.require(ep.version == version)
     await s.invalidate(db, ep, disable=True)
+    await s.revoke_call_grant(db, ep)
     for rule in await db.scalars(select(s.Rule).where(s.Rule.endpoint == key)):
         rule.policy = "off"
         rule.binding = ""

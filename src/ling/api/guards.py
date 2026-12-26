@@ -5,6 +5,7 @@ from typing import Annotated
 from urllib.parse import urlsplit
 
 from fastapi import Depends, Request
+from starlette.requests import HTTPConnection
 
 from ling.api.deps import AuthContext, CurrentAuth
 from ling.api.errors import LingError, not_found
@@ -46,7 +47,7 @@ def _origin_key(scheme: str, netloc: str) -> tuple[str, str, int] | None:
     return (scheme, host, port) if host and 1 <= port <= 65535 else None
 
 
-def _origin_problem(request: Request, auth: AuthContext) -> str | None:
+def _origin_problem(request: HTTPConnection, auth: AuthContext) -> str | None:
     # Use the credential current_auth actually accepted. A Bearer header does
     # not exempt a request authenticated by its Cookie.
     if auth.source != "cookie":
@@ -66,7 +67,8 @@ def _origin_problem(request: Request, auth: AuthContext) -> str | None:
         return DETAIL_ORIGIN_MISMATCH
 
     # Use the request URL as seen by the server, not raw forwarded headers.
-    expected = _origin_key(request.url.scheme, request.url.netloc)
+    scheme = {"ws": "http", "wss": "https"}.get(request.url.scheme, request.url.scheme)
+    expected = _origin_key(scheme, request.url.netloc)
     if expected is None or _origin_key(parsed.scheme, parsed.netloc) != expected:
         return DETAIL_ORIGIN_MISMATCH
     return None

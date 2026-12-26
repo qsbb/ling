@@ -11,6 +11,7 @@ from typing import Annotated, Literal
 
 from fastapi import Depends, Request
 from sqlalchemy.ext.asyncio import AsyncSession
+from starlette.requests import HTTPConnection
 
 from ling.api.errors import LingError, unauthorized
 from ling.config import Settings
@@ -58,6 +59,10 @@ def authorize_message_view(auth: AuthContext, view: str) -> bool:
 
 
 async def current_auth(request: Request, session: DbSession) -> AuthContext:
+    return await connection_auth(request, session)
+
+
+async def connection_auth(request: HTTPConnection, session: AsyncSession) -> AuthContext:
     settings: Settings = request.app.state.settings
     token = request.cookies.get(settings.cookie_name) or ""
     source: Literal["cookie", "bearer"] = "cookie"
