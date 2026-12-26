@@ -95,6 +95,7 @@ class AdjustmentSpec(CalendarData):
     occurrence_id: str | None = Field(default=None, max_length=160)
     target_day: date | None = None
     replace_target: bool = False
+    exchange: bool = False
     start_minute: Start | None = None
     end_minute: End | None = None
     title: Title | None = None
@@ -118,6 +119,8 @@ class AdjustmentSpec(CalendarData):
                 raise ValueError("目标日应在这份日历的生效期内")
         elif self.target_day is not None or self.replace_target:
             raise ValueError("仅调班或借用课表时可以指定目标日")
+        if self.exchange and (self.action != "move" or self.slot_id or self.replace_target):
+            raise ValueError("互换整日班表时请保留双方的时段，不能同时替换或指定单节")
         if self.pause_cycle and (self.action != "holiday" or self.slot_id is not None):
             raise ValueError("只有整份日历放假时才可暂停轮转")
         if self.occurrence_id and self.action not in ("skip", "override"):
@@ -143,6 +146,15 @@ class AdjustmentSpec(CalendarData):
 class Adjustment(AdjustmentSpec):
     id: str
     schedule_id: str
+
+    @property
+    def transfers(self) -> tuple[tuple[date, date], ...]:
+        if self.target_day is None:
+            return ()
+        pair = (self.date_start, self.target_day)
+        if self.exchange:
+            return (pair, (self.target_day, self.date_start))
+        return (pair,)
 
     def applies(self, day: date, slot_id: str | None = None) -> bool:
         return self.date_start <= day <= self.date_end and (
@@ -203,16 +215,25 @@ def _minutes(day: date, zone: ZoneInfo, start: int, end: int) -> tuple[datetime,
     )
 
 
-def _paused(changes: Iterable[Adjustment], start: date, day: date) -> int:
-    """Count the union of pauses, without expanding a multi-year holiday into dates."""
+def _paused(
+    changes: Iterable[Adjustment], start: date, day: date, *, teaching: bool = False,
+) -> int:
+    """Count distinct rotation days, or paused Mondays for a school calendar."""
     pauses = sorted(
         (max(start, c.date_start), min(day, c.date_end + DAY))
         for c in changes if c.pause_cycle and c.date_start < day and c.date_end >= start
     )
     count = 0
     for left, right in pauses:
-        count += max(0, (right - max(start, left)).days)
-        start = max(start, right)
+        left = max(start, left)
+        if right <= left:
+            continue
+        if teaching:
+            monday = left + ((7 - left.weekday()) % 7) * DAY
+            count += max(0, ((right - monday).days + 6) // 7)
+        else:
+            count += (right - left).days
+        start = right
     return count
 
 
@@ -220,12 +241,32 @@ def _paused(changes: Iterable[Adjustment], start: date, day: date) -> int:
 class ScheduleState:
     schedule: Schedule
     adjustments: tuple[Adjustment, ...] = ()
+    # Restoring an earlier transfer after its target began must not silently
+    # demand the same occurrence again on the future original day.
+    elapsed_transfers: frozenset[str] = frozenset()
+
+    def linked_days(self, change: Adjustment) -> set[date]:
+        """Also visit the current destination when undoing an instance edit."""
+        days = {change.target_day} if change.target_day else set()
+        if change.occurrence_id:
+            # check_change accepted this key from a concrete occurrence.
+            # Moves keep the original date in the key even after an undo.
+            original = date.fromisoformat(change.occurrence_id.split(":", 4)[3])
+            days.add(original)
+            days.update(
+                target for move in self.adjustments if move.action == "move"
+                for source, target in move.transfers if source == original
+            )
+        return days
 
     def teaching_week(self, day: date) -> int | None:
         start = self.schedule.week_start
         if start is None:
             return None
-        return ((day - start).days - _paused(self.adjustments, start, day)) // 7 + 1
+        monday = day - day.weekday() * DAY
+        return (monday - start).days // 7 + 1 - _paused(
+            self.adjustments, start, monday, teaching=True,
+        )
 
     def template(self, day: date) -> Iterator[Slot]:
         """The original teaching/rotation day, before closures and personal edits."""
@@ -258,17 +299,19 @@ class ScheduleState:
         start, end = _minutes(day, zone, slot.start_minute, slot.end_minute)
         key = f"recurrence:{rule.id}:{_key(slot.id)}:{original}"
         week = self.teaching_week(original)
+        if week is not None and week < 1:
+            week = None
         explanation = None
         if change is not None and change.action == "borrow":
             key += ":b" + _key(change.id)
             label = f"第 {week} 教学周" if week else ""
             explanation = f"按{label} {original} 的安排"
         elif change is not None and change.action == "move":
-            explanation = f"从 {original} 调至今天"
+            explanation = f"与 {original} 互换安排" if change.exchange else f"从 {original} 调至今天"
         elif change is not None:
             key += ":a"
             explanation = change.source
-        result = Occurrence(
+        return Occurrence(
             rule.id, day, slot.title, start, end, bool(change), rule.revision,
             timezone=rule.timezone, schedule_id=rule.id,
             slot_id=None if change and change.action == "add" else slot.id,
@@ -276,39 +319,46 @@ class ScheduleState:
             preparation_minutes=slot.preparation_minutes, teaching_week=week,
             adjustment_ids=(change.id,) if change else (), explanation=explanation, key=key,
         )
-        return _override(result, change) if change and change.action == "move" else result
 
-    def _candidates(self, day: date) -> Iterator[tuple[Occurrence, int]]:
+    def _candidates(self, day: date) -> Iterator[tuple[Occurrence, Adjustment | None]]:
         changes = self.adjustments
         if not any(c.target_day == day and c.replace_target for c in changes):
             for slot in self.template(day):
-                if not any(c.action == "move" and c.applies(day, slot.id) for c in changes):
-                    yield self._instance(day, day, slot), -1
+                if not any(
+                    c.action == "move" and (c.applies(day, slot.id) or (c.exchange and c.target_day == day))
+                    for c in changes
+                ):
+                    yield self._instance(day, day, slot), None
         for change in changes:
-            if change.target_day == day:
-                for slot in self.template(change.date_start):
+            for source, target in change.transfers:
+                if target != day:
+                    continue
+                for slot in self.template(source):
                     if not change.slot_id or change.slot_id == slot.id:
-                        yield (
-                            self._instance(day, change.date_start, slot, change),
-                            PRIORITY[change.scope],
-                        )
-            elif change.action == "add" and change.date_start == day:
+                        yield self._instance(day, source, slot, change), change
+            if change.action == "add" and change.date_start == day:
                 assert change.title and change.start_minute is not None and change.end_minute is not None
                 extra = Slot(
                     id=change.id, title=change.title, start_minute=change.start_minute,
                     end_minute=change.end_minute, location=change.location,
                     preparation_minutes=change.preparation_minutes or 0,
                 )
-                yield self._instance(day, day, extra, change), PRIORITY[change.scope]
+                yield self._instance(day, day, extra, change), change
 
     def day(self, day: date) -> Iterator[Occurrence]:
         if not self.schedule.date_start <= day <= self.schedule.date_end:
             return
-        for occurrence, priority in self._candidates(day):
+        for occurrence, creation in self._candidates(day):
+            if occurrence.source_id in self.elapsed_transfers:
+                continue
+            priority = PRIORITY[creation.scope] if creation else -1
+            # A dated cancellation stays on its local day. An edit addressed
+            # to the original occurrence follows its move, never a borrowed copy.
             edits = [
-                c for c in self.adjustments
-                if c.applies(day, occurrence.slot_id)
-                and (not c.occurrence_id or c.occurrence_id.partition(":p")[0] == occurrence.source_id)
+                c for c in self.adjustments if c is creation or (
+                    c.occurrence_id.partition(":p")[0] == occurrence.source_id
+                    if c.occurrence_id else c.applies(day, occurrence.slot_id)
+                )
             ]
             # A general holiday withdraws the regular template only. A specific
             # cancellation at the same level also closes a moved or extra shift.
@@ -318,7 +368,9 @@ class ScheduleState:
                 default=-2,
             )
             for edit in sorted(edits, key=lambda c: PRIORITY[c.scope]):
-                if edit.action == "override" and PRIORITY[edit.scope] >= priority:
+                if (edit.action == "override" or (edit is creation and edit.action == "move")) and (
+                    PRIORITY[edit.scope] >= priority
+                ):
                     occurrence = _override(occurrence, edit)
                     priority = PRIORITY[edit.scope]
             if cancelled < priority and occurrence.start_at < occurrence.end_at:

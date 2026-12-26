@@ -429,3 +429,127 @@ async def test_pending_commitment_refresh_keeps_audience_and_an_independent_cale
         )
     _, retained = await anchors()
     assert len(retained) == 2 and not any(r.anchor_source_key == "commitment:a" for r in retained)
+
+
+async def test_exchange_two_days_leaves_independent_appointments_in_place(logged_in):
+    client = logged_in.client
+    other = MON + DAY
+    await plans(MON, other)
+    current = await apply(client, save(
+        slot("coffee", 510, 660, weekdays=[0]),
+        slot("lunch", 720, 780, weekdays=[0]),
+        slot("late", 1020, 1260, weekdays=[1]),
+    ))
+    await appointment(client, MON)
+    invalid = adjust(current, "move", exchange=True, replace_target=True, target_day=other.isoformat())
+    assert (await client.post(PREVIEW, json=invalid)).status_code == 422
+    swap = adjust(current, "move", exchange=True, target_day=other.isoformat())
+    before = await month(client)
+    changed = await apply(client, swap)
+    result = await month(client)
+    assert sorted(e["title"] for e in on(result)) == ["late", "私人电话"]
+    assert [e["title"] for e in on(result, other)] == ["coffee", "lunch"]
+    assert len((await anchors(MON))[1]) == len((await anchors(other))[1]) == 2
+    await apply(client, command(changed, "restore", adjustment_id=changed["adjustment_id"]))
+    restored = await month(client)
+    for day in (MON, other):
+        assert [i["id"] for i in on(before, day)] == [i["id"] for i in on(restored, day)]
+
+
+async def test_undo_earlier_transfer_preserves_elapsed_part_without_distributing_it_twice(logged_in, clock):
+    client = logged_in.client
+    original = MON + 7 * DAY
+    current = await apply(client, save(slot(weekdays=[0])))
+    target = MON + 2 * DAY
+    moved = await apply(client, adjust(current, "move", original, target_day=target.isoformat()))
+    clock.instant = plan_day_window(target, ZONE)[0] + timedelta(hours=18)
+    await apply(client, command(moved, "restore", adjustment_id=moved["adjustment_id"]))
+    result = await month(client)
+    assert len(on(result, target)) == 1
+    assert not on(result, original)
+    assert not result["adjustments"]
+    assert target.isoformat() not in result["day_notes"]
+    assert len(on(result, original + 7 * DAY)) == 1
+
+
+@pytest.mark.parametrize("notice_first", [False, True])
+async def test_transfer_and_target_closure_can_arrive_in_either_order(logged_in, notice_first):
+    client = logged_in.client
+    await plans(MON, SUN)
+    receipt = await apply(client, save(slot()))
+    changes = [
+        ("move", MON, {"scope": "region", "target_day": SUN.isoformat()}),
+        ("skip", SUN, {"scope": "organization", "slot_id": "morning"}),
+    ]
+    closure = None
+    for action, day, attributes in (reversed(changes) if notice_first else changes):
+        receipt = await apply(client, adjust(receipt, action, day, **attributes))
+        if action == "skip":
+            closure = receipt["adjustment_id"]
+    result = await month(client)
+    assert not on(result, MON) and not on(result, SUN)
+    assert not (await anchors(SUN))[1]
+    await apply(client, command(receipt, "restore", adjustment_id=closure))
+    assert len((await anchors(SUN))[1]) == 1
+
+
+async def test_restoring_one_edit_rechecks_its_later_destination_and_the_night_tail(logged_in, clock):
+    client = logged_in.client
+    destination = date(2030, 1, 31)
+    tomorrow = destination + DAY
+    await plans(MON, destination, tomorrow)
+    base = await apply(client, save(slot("night", 1320, 360, weekdays=[0])))
+    item, = on(await month(client))
+    early = await apply(client, adjust(
+        base, "override", occurrence_id=item["id"], start_minute=1260, end_minute=240,
+    ))
+    moved = await apply(client, adjust(early, "move", target_day=destination.isoformat()))
+    assert (await anchors(tomorrow))[1][0].end_at == plan_day_window(tomorrow, ZONE)[0] + timedelta(hours=4)
+    clock.instant = plan_day_window(MON + 3 * DAY, ZONE)[0]
+    restore = command(moved, "restore", adjustment_id=early["adjustment_id"])
+    view = await preview(client, restore)
+    assert {p["day"] for p in view["days"]} >= {destination.isoformat(), tomorrow.isoformat()}
+    await apply(client, restore, view)
+    assert (await anchors(destination))[1][0].start_at == plan_day_window(destination, ZONE)[0] + timedelta(hours=22)
+    assert (await anchors(tomorrow))[1][0].end_at == plan_day_window(tomorrow, ZONE)[0] + timedelta(hours=6)
+
+
+async def test_shift_that_already_started_after_override_cannot_move_later(logged_in, clock):
+    client = logged_in.client
+    base = await apply(client, save(slot()))
+    updated = await apply(client, adjust(
+        base, "override", slot_id="morning", start_minute=420, end_minute=600,
+    ))
+    clock.instant = plan_day_window(MON, ZONE)[0] + timedelta(hours=8)
+    move = adjust(updated, "move", target_day=SUN.isoformat())
+    assert (await client.post(PREVIEW, json=move)).status_code == 422
+
+
+async def test_mid_shift_pause_and_later_resume_keep_distinct_stable_sources(logged_in, clock):
+    from ling.domains.agenda.calendar import load_occurrence
+
+    client = logged_in.client
+    await plans(MON)
+    current = await apply(client, save(slot()))
+    initial, = on(await month(client))
+    day_start, day_end = plan_day_window(MON, ZONE)
+    clock.instant = day_start + timedelta(hours=10)
+    pause = await apply(client, adjust(current, "skip", occurrence_id=initial["id"]))
+    clock.instant += timedelta(minutes=5)
+    resume = command(pause, "restore", adjustment_id=pause["adjustment_id"])
+    view = await preview(client, resume)
+    clock.instant += timedelta(seconds=10)
+    active = await apply(client, resume, view)
+    first, second = on(await month(client))
+    assert initial["id"] == first["id"] != second["id"]
+    assert first["end_minute"] == 600 and second["start_minute"] == 605
+    clock.instant += timedelta(minutes=5)
+    await apply(client, adjust(active, "holiday", MON + DAY))
+    assert [i["id"] for i in on(await month(client))] == [first["id"], second["id"]]
+    async with session_scope() as db:
+        for item in (first, second):
+            occurrence = await load_occurrence(
+                db, actor_id=ACTOR, source_id=item["id"], window_start=day_start, window_end=day_end,
+            )
+            assert occurrence and occurrence.start_at == datetime.fromisoformat(item["start_at"])
+    assert {r.anchor_source_key for r in (await anchors())[1]} == {first["id"], second["id"]}

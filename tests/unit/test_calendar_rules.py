@@ -174,3 +174,37 @@ def test_history_preserves_elapsed_hours_and_no_restart_when_an_unrelated_notice
     assert elapsed.start_at == full.start_at and elapsed.end_at == cancellation.effective_at
     assert book.current("s") is None
     assert not list(book.expand(start + 7 * DAY, start + 8 * DAY))
+
+
+def test_pause_preserves_monday_week_boundaries_after_a_midweek_return():
+    rule = schedule(slot(days=tuple(range(7))), week_start=MON)
+    holiday = edit("holiday", MON + 7 * DAY, MON + 11 * DAY, pause_cycle=True)
+    state = ScheduleState(rule, (holiday,))
+    assert state.teaching_week(MON + 14 * DAY) == 2
+    assert state.teaching_week(MON + 20 * DAY) == 2
+    assert state.teaching_week(MON + 21 * DAY) == 3
+
+
+def test_dated_closure_wins_independently_of_delivery_order_but_does_not_cancel_another_job():
+    rule = schedule(slot())
+    target = MON + 5 * DAY
+    change = edit("move", target_day=target, scope="region")
+    cancel = edit("skip", target, slot_id="main", scope="organization")
+    for notifications in ((change, cancel), (cancel, change)):
+        assert not times(ScheduleState(rule, notifications), target)
+    other = ScheduleState(schedule(slot("second", days=(5,))))
+    assert times(other, target) == [("second", 9, 17)]
+
+
+def test_single_instance_edits_follow_the_move_but_a_borrow_uses_the_template():
+    rule = schedule(slot())
+    original, = ScheduleState(rule).day(MON)
+    target = MON + DAY
+    changed = edit("override", occurrence_id=original.source_id, start_minute=690, end_minute=840)
+    transfer = edit("move", target_day=target)
+    copied = edit("borrow", target_day=MON + 2 * DAY)
+    state = ScheduleState(rule, (changed, transfer, copied))
+    assert times(state, target) == [("main", 11, 14)]
+    assert times(state, MON + 2 * DAY) == [("main", 9, 17)]
+    precise = edit("move", slot_id="main", target_day=target, start_minute=960, end_minute=1200)
+    assert times(ScheduleState(rule, (changed, precise)), target) == [("main", 16, 20)]

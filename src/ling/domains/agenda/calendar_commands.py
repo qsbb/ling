@@ -81,8 +81,7 @@ class Proposal:
             # A paused rotation/term can move the first class after the break.
             last = previous.schedule.date_end if c.pause_cycle else c.date_end
             periods = [(c.date_start, last)]
-            if c.target_day:
-                periods.append((c.target_day, c.target_day))
+            periods.extend((d, d) for d in previous.linked_days(c) if not c.date_start <= d <= last)
             return periods
         return [
             (state.schedule.date_start, state.schedule.date_end)
@@ -97,8 +96,13 @@ class Proposal:
         for first, last in self.affected():
             if not self.adjustment:
                 first = max(first, today)
+            if last < first:
+                continue
             limit = min(last, first + 30 * DAY)
-            selected.update(dates(first, limit))
+            # A night tail can change either adjacent day. Unchanged days
+            # are filtered out after comparing their actual timed entries.
+            selected.update(dates(first - DAY, limit + DAY))
+            selected.update((last, last + DAY))
             truncated |= last > limit
         if self.adjustment:
             selected.add(self.adjustment.date_end)
@@ -167,7 +171,8 @@ async def propose(
         adjustment = next((c for c in current.adjustments if c.id == command.adjustment_id), None)
         if not adjustment:
             raise UnknownCalendar("这次调整不存在或已经恢复")
-        if max(adjustment.date_end, adjustment.target_day or adjustment.date_end) + DAY < now.astimezone(ZoneInfo(zone)).date():
+        last = max({adjustment.date_end, *current.linked_days(adjustment)})
+        if last + DAY < now.astimezone(ZoneInfo(zone)).date():
             raise ValueError("这次调整已结束，保留原记录")
     row = Change(
         actor_id=actor_id, subject_id=subject_id, request_key=key, request_hash=hash_value,

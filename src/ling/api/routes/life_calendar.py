@@ -633,8 +633,13 @@ async def _preview(session: DbSession, proposal: Proposal) -> SchedulePreview:
                 for d in item.display_dates:
                     if d in by_day:
                         (by_day[d].before if before else by_day[d].after).append(item)
+    def contents(entries: list[CalendarEntry]) -> list[dict]:
+        # A revision belongs to the whole calendar. An unrelated weekday
+        # does not need to look altered just because its sibling changed.
+        return [entry.model_dump(exclude={"revision"}) for entry in entries]
+
     days = [
-        day for day in by_day.values() if day.before != day.after
+        day for day in by_day.values() if contents(day.before) != contents(day.after)
         or (proposal.adjustment and day.day in (
             proposal.adjustment.date_start, proposal.adjustment.target_day,
         ))
