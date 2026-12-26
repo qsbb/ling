@@ -91,14 +91,22 @@ def test_upstream_points_at_api_6520(name: str) -> None:
 
 
 @pytest.mark.parametrize("name", (*CONFIGS, "nginx.web-gateway.conf"))
-def test_only_onebot_socket_upgrades_while_inheriting_proxy_headers(name: str) -> None:
+def test_only_bound_sockets_upgrade_while_inheriting_proxy_headers(name: str) -> None:
     config = (DEPLOY / name).read_text(encoding="utf-8")
     assert HOST_HEADER.findall(config) == ["$http_host"]
     block = re.search(r"map \"\$uri:\$http_upgrade\" \$ling_onebot_upgrade \{([^}]+)\}", config)
     assert block and 'default "";' in block[1]
-    rule = re.search(r"~\*(\S+) websocket;", block[1])
-    assert rule
-    pattern = re.compile(rule[1], re.I)
+    rules = re.findall(r"~\*(\S+) websocket;", block[1])
+    assert len(rules) == 3
+    pattern = re.compile("|".join(rules), re.I)
+    assert pattern.fullmatch("/v1/voice-calls/media:WebSocket")
+    assert pattern.fullmatch("/v1/universal/bx/ws:websocket")
+    assert not pattern.fullmatch("/v1/universal/bx/frames:websocket")
+    assert not pattern.fullmatch("/v1/universal/bx/admin/ws:websocket")
+    assert not pattern.fullmatch("/v1/voice-calls/media/other:websocket")
+    assert not pattern.fullmatch("/v1/voice-calls/media:h2c")
+    media = config.split("location ~ ^/v1/(?:voice-calls/media|", 1)[1].split("}", 1)[0]
+    assert "proxy_set_header" not in media and "proxy_buffering off;" in media
     assert pattern.fullmatch("/v1/onebot/instances/daily/ws:WebSocket")
     assert not pattern.fullmatch("/v1/onebot/instances/daily/ws:h2c")
     assert not pattern.fullmatch("/v1/onebot/instances/a/b/ws:websocket")
