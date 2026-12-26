@@ -105,6 +105,7 @@ _observers: set[asyncio.Task[None]] = set()
 def _observe(
     runtime: ChatRuntime, *, turn_id: str, window_id: str, visibility: str,
     source: asyncio.Queue[TurnStreamEvent | None],
+    origin: str,
     updates: asyncio.Queue[TurnStreamEvent | None] | None,
 ) -> asyncio.Task[None]:
     async def consume() -> None:
@@ -130,7 +131,7 @@ def _observe(
                 attributes={
                     "turn_id": turn_id,
                     "outcome": ("delivered" if produced else "no_text") if outcome == "completed" else outcome,
-                    "source": "web",
+                    "source": origin,
                     "duration_ms": round((time.perf_counter() - started_at) * 1000, 1),
                 },
             )
@@ -721,6 +722,7 @@ async def receive_input(
             source_ref=f"msg:{user_msg.message_id}",
         )
 
+    origin_name = "voice_call" if body.live_reply else "universal" if body.verify_device else "web"
     emit_event(
         logger,
         logging.INFO,
@@ -730,7 +732,7 @@ async def receive_input(
             "turn_id": turn.id,
             "window_id": window.id,
             "is_group": getattr(window, "visibility", "") == "group_scope",
-            "source": "voice_call" if body.live_reply else "universal" if body.verify_device else "web",
+            "source": origin_name,
             "config_revision": effective.revision,
         },
     )
@@ -748,7 +750,7 @@ async def receive_input(
             # 机器可读的「为什么」，与日志里的同一套枚举
             "skip_code": decision.skip_code,
             "hard_rule": decision.hard,
-            "source": "web",
+            "source": origin_name,
             # 与连接器路径字段对齐：同一个查询要看得出群聊还是私聊
             "is_group": getattr(window, "visibility", "") == "group_scope",
             "model_status": getattr(decision.model_status, "value", ""),
@@ -892,5 +894,6 @@ async def receive_input(
     completion = _observe(
         runtime, turn_id=turn.id, window_id=window.id, visibility=window.visibility,
         source=queue, updates=updates,
+        origin=origin_name,
     )
     return AcceptedTurn(turn.id, turn.attempt, (started,), updates, completion)

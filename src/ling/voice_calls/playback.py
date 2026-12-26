@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Sequence
 from dataclasses import dataclass
+from time import monotonic
 from typing import Any, Protocol
 
 from ling.contracts.voice_calls import (
@@ -20,6 +21,7 @@ from ling.contracts.voice_calls import (
 from ling.kernel.call_delivery import SpokenContext
 from ling.ports.speech import SpeechCall, SpeechError, SpeechErrorKind, TtsChunk
 from ling.ports.voice_calls import CallAudio, Phrase
+from ling.voice_calls.timing import Timing
 
 # At most 20 packets in flight. Local hold still takes effect at the device read head.
 LEAD_SAMPLES = 20 * SPEAKER_SAMPLES
@@ -56,6 +58,7 @@ class Output:
         listen_id: str | None = None,
         captions: bool = False,
     ) -> None:
+        self.timing = Timing()
         self.id = output_id
         self.kind = kind
         self.input_id = input_id
@@ -106,6 +109,8 @@ class Output:
         if self.state is not None or not self.played <= cursor <= self.sent:
             return False
         if self.played != cursor:
+            if not self.played:
+                self.timing.reported = monotonic()
             self.played = cursor
             self._advance()
             self._wake.set()
@@ -199,9 +204,13 @@ class Output:
             start = self.sent
             part_id = f"p{n}"
             opened = False
+            if n == 1:
+                self.timing.synthesis = monotonic()
             source = audio.synthesize(phrase, call=call)
             async with contextlib.aclosing(_packets(source)) as packets:
                 async for pcm in packets:
+                    if not self.sent:
+                        self.timing.pcm = monotonic()
                     if not await self._room():
                         return
                     if not opened:
@@ -222,6 +231,8 @@ class Output:
                         return
                     packet = AudioPacket(self.id, self._seq, self.sent, pcm)
                     await sink.frame(packet.encode())
+                    if not self.sent:
+                        self.timing.sent = monotonic()
                     self.sent += len(pcm) // 2
                     self._seq += 1
             if not self.active:
@@ -250,6 +261,8 @@ class Output:
         """Run synthesis in a cancellable child, keeping the enclosing turn able to settle."""
         self.abort_inference = None
         if self.active:
+            if phrases:
+                self.timing.playable = monotonic()
             self._producer = asyncio.create_task(self._produce(sink, audio, call, phrases))
             try:
                 await self._producer

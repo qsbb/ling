@@ -17,6 +17,7 @@ from ling.infra.models import OutboxEvent
 from ling.infra.voice_calls import CallOutput, VoiceCall
 from ling.models import bailian_call as ba
 from ling.ports.model import ModelChunk
+from ling.voice_calls import timing
 from tests.integration.test_universal_links import serving
 from tests.integration.test_voice_call_live import history
 from tests.integration.voice_call_support import BASE, configure
@@ -50,6 +51,15 @@ async def test_private_phone_conversation_with_real_console(logged_in, monkeypat
     wid = await new_window(env, title="周末安排")
     answers = ["去河边吧。", "下午两点。"]
     requests = []
+    timings = []
+    emit = timing.emit_event
+
+    def record(*args, **kwargs):
+        assert kwargs["event_name"] == "voice_call_output"
+        timings.append(kwargs["attributes"])
+        emit(*args, **kwargs)
+
+    monkeypatch.setattr(timing, "emit_event", record)
 
     async def script(request):
         system = request.messages[0].content
@@ -158,6 +168,27 @@ async def test_private_phone_conversation_with_real_console(logged_in, monkeypat
                 proc.kill()
                 await proc.wait()
     assert len(verified) >= 3 and len(frames) >= 12
+    assert [entry["source"] for entry in timings] == ["preview", "asr", "text"]
+    for entry in timings:
+        assert entry["endpoint"] == "web" and entry["outcome"] == "completed"
+        stages = [
+            "playable_ms",
+            "synthesis_ms",
+            "first_pcm_ms",
+            "first_send_ms",
+            "first_progress_ms",
+            "duration_ms",
+        ]
+        if entry["source"] != "preview":
+            stages.insert(0, "submit_ms")
+        if entry["source"] == "asr":
+            stages.insert(0, "decision_ms")
+        values = [entry[stage] for stage in stages]
+        assert values == sorted(values) and min(values) >= 0
+        metadata = {"endpoint", "outcome", "source"}
+        if entry["source"] != "preview":
+            metadata.add("turn_id")
+        assert set(entry) == metadata | set(stages)
     assert spoken == ["我在听呢，慢慢说。", *answers]
     assert "周日去哪里" in requests[0] and "周四去哪里" not in repr(requests)
     assert "去河边吧" in requests[1] and "那几点出发" in requests[1]

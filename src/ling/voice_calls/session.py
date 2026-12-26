@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 from dataclasses import dataclass, field
+from time import monotonic
 from typing import Literal
 
 from fastapi import WebSocket
@@ -39,6 +40,7 @@ from ling.voice_calls.playback import Output
 from ling.voice_calls.recovery import check_sources
 from ling.voice_calls.reply import CallReply, phrasing
 from ling.voice_calls.tickets import renew
+from ling.voice_calls.timing import Timing
 
 # Recover a local false start when the recognizer never detected speech.
 # Covers the configured ASR endpoint silence plus one further second for delivery.
@@ -67,6 +69,7 @@ class Statement:
     event_id: str | None = None
     listen_id: str | None = None
     hint: str = ""
+    timing: Timing = field(default_factory=Timing)
 
 
 class LiveCall(Media):
@@ -260,6 +263,7 @@ class LiveCall(Media):
         elif isinstance(event, ClientError) and event.scope == "cue":
             await self.cues.stop()
         elif isinstance(event, InputText):
+            timing = Timing()
             self._new_epoch()
             await self._end_listen()
             self._submit(
@@ -268,6 +272,7 @@ class LiveCall(Media):
                     "text",
                     digest(["text", event.event_id])[:32],
                     event_id=event.event_id,
+                    timing=timing,
                 )
             )
         elif isinstance(event, ClientError) and event.scope == "input" and self.call.mic:
@@ -283,6 +288,7 @@ class LiveCall(Media):
             raise ProtocolError("input_forbidden")
 
     async def _heard(self, mic: Microphone, event: AsrEvent, hint: str) -> None:
+        received = monotonic()
         if not self._listening and not event.text.strip():
             return
         epoch = self._new_epoch()
@@ -318,9 +324,9 @@ class LiveCall(Media):
             await self._end_listen()
             await self._resume(out, "no_speech")
             return
-        self._planning = self.fork(self._take_turn(entry, epoch))
+        self._planning = self.fork(self._take_turn(entry, epoch, Timing(origin=received)))
 
-    async def _take_turn(self, entry: Listening, epoch: int) -> None:
+    async def _take_turn(self, entry: Listening, epoch: int, timing: Timing) -> None:
         out = self.current
         speaking = bool(out and out.active and out.id == entry.overlap and out.sent)
         decision = await self._decide(
@@ -336,6 +342,7 @@ class LiveCall(Media):
         )
         if self._stale(epoch) or self._listening is not entry:
             return
+        timing.decided = monotonic()
         # A failed small-model decision may not lose an otherwise valid user statement.
         if decision and decision.choice.act == "backchannel" and speaking:
             await self._end_listen()
@@ -360,6 +367,7 @@ class LiveCall(Media):
                 entry.text,
                 "asr",
                 digest(["asr", entry.mic, entry.id])[:32],
+                timing=timing,
                 listen_id=entry.id,
                 hint="\n这次通话的声音线索（估算，可能受设备、噪声和声调影响）："
                 + "。".join(entry.hints)
@@ -369,6 +377,8 @@ class LiveCall(Media):
         )
 
     def _submit(self, item: Statement) -> None:
+        item.timing.source = item.source
+        item.timing.submitted = monotonic()
         self._accepted += 1
         self.fork(self._reply(item, self._accepted))
 
@@ -381,6 +391,7 @@ class LiveCall(Media):
                 return
             self._speaker = asyncio.current_task()
             out = await self.open_output("reply", input_id=item.input_id, listen_id=item.listen_id)
+            out.timing = item.timing
             try:
                 if number < self._accepted:
                     out.seal("interrupted")

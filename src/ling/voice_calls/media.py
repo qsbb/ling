@@ -222,6 +222,12 @@ class Media:
         async with session_scope() as db:
             await evidence.settle(db, self.call.id, output)
         self.current = None
+        output.timing.emit(
+            device=self.call.endpoint is not None,
+            kind=output.kind,
+            state=output.result().state,
+            turn_id=output.turn_id,
+        )
         await self.send(
             "settled", output_id=output.id, state=output.state, confirmed_until=output.confirmed
         )

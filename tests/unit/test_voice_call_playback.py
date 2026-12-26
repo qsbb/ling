@@ -220,3 +220,18 @@ async def test_corrupt_audio_or_cancel_before_first_sample_never_advances():
     audio = Synth([bytes(960)])
     assert (await out.render(sink, audio, CALL, [Phrase("甲")])).state == "interrupted"
     assert not audio.calls
+
+async def test_timing_does_not_guess_missing_stages_when_cancelled(monkeypatch):
+    events = []
+    monkeypatch.setattr(
+        "ling.voice_calls.timing.emit_event",
+        lambda *args, **kwargs: events.append(kwargs["attributes"]),
+    )
+    out = Output(1, "reply")
+    assert out.receipt(interrupt(0))
+    result = await out.render(TestSink(), Synth([]), CALL, [Phrase("永远不会播放")])
+    out.timing.emit(device=True, kind=out.kind, state=result.state, turn_id=None)
+    assert len(events) == 1
+    duration = events[0].pop("duration_ms")
+    assert duration >= 0
+    assert events == [{"source": "reply", "endpoint": "device", "outcome": "interrupted"}]
