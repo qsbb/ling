@@ -416,6 +416,7 @@ async def test_real_download_and_version_bound_acceptance(
                 version=1,
                 review="waiting",
                 saved=None,
+                region=None,
             )
             assert len(surface.actions) == 3
             verify(tmp_path)

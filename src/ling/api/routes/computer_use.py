@@ -169,6 +169,7 @@ async def status(
             result.scope.artifact = None
             result.scope.project = None
             result.scope.guarded_copy = None
+            result.scope.check_region = None
         for item in result.grants:
             if (
                 item.scope.artifact
@@ -178,6 +179,7 @@ async def status(
                 item.scope.artifact = None
                 item.scope.project = None
                 item.scope.guarded_copy = None
+                item.scope.check_region = None
                 item.remember_until = None
                 item.available, item.reason = False, "needs_v2"
     return result

@@ -28,6 +28,7 @@ class Export:
     fmt: c.OutputFormat
     project: Path | None = None
     base: int | None = None
+    area: c.Crop | None = None
 
     @classmethod
     def ask(
@@ -41,15 +42,27 @@ class Export:
             folder = _path("本机版本库目录（可选，回车不留存）：")
             if folder != Path("."):
                 project = folder
+        area = None
+        if fmt == "png":
+            print(
+                "若原件也是 PNG，可核对原尺寸、区域内有像素变化、区域外像素未改。坐标只在本机使用。"
+            )
+            line = input("原图左上角为 0 0。输入区域 x y 宽 高，空格分隔，回车跳过：").strip()
+            if line:
+                try:
+                    x, y, width, height = map(int, line.split())
+                    area = c.Crop(x=x, y=y, width=width, height=height)
+                except ValueError:
+                    raise ValueError("区域需要四个整数，位置非负，宽高为正") from None
         print("即将新建独立副本。本次共享期间原件只允许读取，退出伴生端后解除。")
         if project:
             print("版本库将立即明文保存起始原件，验收后另存导出版本。取消共享不会删除文件。")
         if input("输入 YES 准备副本，其他输入取消：").strip() != "YES":
             raise ValueError("已取消，未创建副本")
-        return cls(original, draft, output, fmt, project, base)
+        return cls(original, draft, output, fmt, project, base, area)
 
     def selections(self) -> tuple[ArtifactWitness, Selection]:
-        witness = ArtifactWitness(self.original, self.output, self.fmt)
+        witness = ArtifactWitness(self.original, self.output, self.fmt, area=self.area)
         draft = Selection(self.draft)
         if draft.ref in {witness.source.ref, witness.target.ref} or draft.metadata() is not None:
             raise ValueError("原件、工作副本和导出不能重合，请为副本和导出选择新位置")

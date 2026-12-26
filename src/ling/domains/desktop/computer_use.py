@@ -458,6 +458,7 @@ def artifact_view(run: Run, grant: Grant) -> c.ArtifactView:
             "format": grant.policy["scope"]["artifact"],
             "original": facts.get("original", "pending"),
             "output": facts.get("output", "pending"),
+            "region": facts.get("region"),
             "version": facts.get("version", 0),
             "review": state,
             "saved": run.evidence.get("saved") if state == "accepted" else None,

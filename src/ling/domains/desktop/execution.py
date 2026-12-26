@@ -66,6 +66,13 @@ def validate_observation(watch: c.Watch, obs: c.Observation, grant: cu.Grant) ->
             and obs.output_ref
             and obs.artifact
         )
+        if obs.artifact:
+            requires_region = (
+                grant.policy["scope"].get("check_region")
+                and obs.artifact.original == "same"
+                and obs.artifact.output == "ready"
+            )
+            require(bool(obs.artifact.region) == bool(requires_region))
         if obs.artifact and obs.artifact.saved:
             project = grant.policy["scope"].get("project")
             require(

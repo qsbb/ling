@@ -248,6 +248,7 @@ function CompanionLaunch({ url, pairing = false, computer = false }: {
     {kind !== 'notepad' && <p className="desktop-card__note">在本机选定范围并切到目标窗口，再到「桌面 → 电脑操作」授权。远程连接请使用 HTTPS。</p>}
     {canUseImages && <p className="desktop-card__note">{guidedExport
       ? '到 Windows 终端选择原件、工作副本和导出位置。引导会新建副本，退出伴生端前限制原件写入。请只在应用中打开副本。'
+        + (guidedExport === 'png' ? '原件是 PNG 时，还可在本机指定改动区域。' : '')
       : '只核对是否生成副本时，可在命令末尾加上 --copy-target 和新文件绝对路径。要保护原件并验收内容，请选择副本引导。'}</p>}
     {kind === 'desktop' && <p className="desktop-card__note">专用桌面请使用隔离会话。</p>}
   </div>;

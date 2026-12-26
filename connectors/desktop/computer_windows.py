@@ -308,6 +308,7 @@ class WindowsSurface:
                 verify_copy=isinstance(witness, CopyWitness),
                 artifact=verify_format,
                 guarded_copy=True if prepared else None,
+                check_region=True if prepared and prepared.region else None,
                 project=prepared.base if prepared else None,
             )
         )

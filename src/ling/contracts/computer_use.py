@@ -38,6 +38,7 @@ Mode = Literal["read", "field", "operate"]
 Effect = Literal["not_called", "observed", "unchanged", "verified", "partial", "unknown"]
 Check = Literal["explore", "value", "copy", "review", "artifact"]
 OutputFormat = Literal["png", "json", "text"]
+RegionResult = Literal["matches", "unchanged", "outside", "resized", "unsupported"]
 V2_PROTOCOL = "ling.computer.v2"
 V2_FRAMES = "ling.computer.v2.frames"
 # At 1 MiB/s this keeps the serialized part of a frame near one local handover poll.
@@ -74,12 +75,17 @@ class ArtifactRead(Strict):
     original: Literal["same", "changed", "unavailable"]
     output: Literal["missing", "occupied", "unavailable", "incomplete", "limit", "removed", "ready"]
     version_ref: Ref | None = None
+    region: RegionResult | None = None
     saved: SavedVersion | None = None
 
     @model_validator(mode="after")
     def bound(self) -> Self:
         if (self.output == "ready") != bool(self.version_ref):
             raise ValueError("可读成果必须绑定具体版本")
+        if self.region and (not self.version_ref or self.original != "same"):
+            raise ValueError("改动区域核对需要相符的原件和可读版本")
+        if self.saved and self.region not in (None, "matches"):
+            raise ValueError("改动区域未通过核对")
         if self.saved and (not self.version_ref or self.original != "same"):
             raise ValueError("本机留存需要相符的原件和可读版本")
         return self
@@ -92,6 +98,7 @@ class ArtifactView(Strict):
         "pending", "missing", "occupied", "unavailable", "incomplete", "limit", "removed", "ready"
     ]
     version: Index
+    region: RegionResult | None = None
     review: Literal["pending", "waiting", "rechecking", "accepted"]
     saved: SavedVersion | None = None
 
@@ -106,10 +113,15 @@ class Scope(Strict):
     artifact: OutputFormat | None = None
     project: ProjectBase | None = None
     guarded_copy: StrictBool | None = None
+    check_region: StrictBool | None = None
 
     @model_validator(mode="after")
     def supported(self) -> Self:
         actions = set(self.actions)
+        if self.check_region is not None and (
+            not self.check_region or not self.guarded_copy or self.artifact != "png"
+        ):
+            raise ValueError("改动区域核对需要 PNG 副本引导")
         if self.guarded_copy is not None and (not self.guarded_copy or not self.artifact):
             raise ValueError("原件保护需要指定导出文件格式")
         if self.project and not self.artifact:

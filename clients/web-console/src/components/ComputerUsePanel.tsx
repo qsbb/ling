@@ -384,6 +384,7 @@ export function ComputerUsePanel({ status, error, refresh, setup, devicePaused, 
         <span className="cu-status">{state}</span>
       </header>
       {scope && <p className="desktop-card__note">在电脑上按 F8 接管，F9 交还。交还后可单独继续已暂停的任务。</p>}
+      {scope?.check_region && <p className="desktop-card__note">导出核对会比较原图尺寸和本机指定的改动区域。请另行验收具体内容。</p>}
       {scope?.guarded_copy && <p className="desktop-card__note">已在本机准备独立副本。原件受到写入保护，退出伴生端后解除。请确认窗口打开的是副本。</p>}
       {!scope && (setup ? <>
         <p className="desktop-card__note">在已配对的 Windows 上打开终端，在 Ling 源码目录运行下方命令。</p>

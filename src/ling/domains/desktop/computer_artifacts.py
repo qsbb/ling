@@ -43,6 +43,7 @@ def observe(db, box, run: cu.Run, grant: cu.Grant, obs: c.Observation, pairing: 
     facts = {
         "original": current.original,
         "output": output,
+        "region": current.region if output == "ready" else None,
         "version": number,
         "stamp": stamp,
         "baseline": bool(
@@ -60,6 +61,10 @@ def observe(db, box, run: cu.Run, grant: cu.Grant, obs: c.Observation, pairing: 
         return False
     if output == "missing":
         return True
+    if grant.policy["scope"].get("check_region") and current.region != "matches":
+        run.decision = None
+        cu.transition(run, "paused", "region_" + (current.region or "unsupported"))
+        return False
     binding = {"version": stamp, "goal_rev": run.evidence.get("goal_rev", 1)}
     project = grant.policy["scope"].get("project")
     if project:

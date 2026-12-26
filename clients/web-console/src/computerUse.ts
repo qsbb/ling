@@ -11,6 +11,7 @@ export interface ArtifactView {
   output: 'pending' | 'missing' | 'occupied' | 'unavailable' | 'incomplete' | 'limit' | 'removed' | 'ready';
   version: number;
   review: 'pending' | 'waiting' | 'rechecking' | 'accepted';
+  region?: 'matches' | 'unchanged' | 'outside' | 'resized' | 'unsupported' | null;
   saved?: { project_ref: string; base: number; number: number; separate: boolean } | null;
 }
 export type UseCommand = 'pause' | 'resume' | 'stop' | 'approve' | 'reject';
@@ -23,6 +24,7 @@ export interface UseScope {
   verify_copy: boolean;
   artifact?: FileFormat | null;
   guarded_copy?: true | null;
+  check_region?: true | null;
   project?: { project_ref: string; base: number } | null;
 }
 export interface UseGrant {
@@ -166,6 +168,10 @@ const reasons: Record<string, string> = {
   output_incomplete: '导出文件为空或格式不完整。请等待保存完成或在本机检查文件，再继续核对。',
   output_occupied: '导出位置已有文件或已留给另一项任务。请在电脑上另选新位置。', output_removed: '原有输出已移走，已停止操作。',
   output_limit: '文件超过设备可核对的大小。请在本机检查。',
+  region_outside: '指定区域外也有像素变化。请在本机修正导出文件，再继续核对。',
+  region_unchanged: '指定区域内未检测到可见像素变化。请检查是否已保存，再继续核对。',
+  region_resized: '图片尺寸与原图不同。请按原尺寸重新导出，再继续核对。',
+  region_unsupported: '请重新导出未旋转的 8 位或更低位深 PNG，再继续核对。',
   version_unavailable: '导出可读，但本机版本库未确认保存。请检查目录与剩余空间，再继续核对。',
   output_unavailable: '文件正在写入或无法读取，待本机保存完成后可继续核对。',
   prior_effect: '已停止派发旧步骤，正在查证上一版要求的最后一次输入。',
