@@ -373,3 +373,43 @@ async def test_queued_attempt_after_reconnect_reads_only_the_original_local_oper
         assert (await db.scalars(select(cu.Step))).one().id == issued["op_id"]
     assert (await wire.http.delete(ROOT + "/grants/grant_a")).status_code == 204
     assert not (await get(wire.env, wid))["job_check"]["passed"]
+
+
+@pytest.mark.parametrize("on_return", ["unchanged", "changed", "changed_again"])
+async def test_approved_draft_cannot_replace_a_human_edit_on_resume(wire, on_return):
+    wid = await link(wire)
+    run, _, _ = await queue(wire, wid)
+    old = await wire.prepare()
+    await wire.pulse(taken=True)
+    await wire.recv("unwatch")
+    await wire.pulse()
+    await wire.until(lambda s: not s["taken"])
+    assert (await wire.command(await wire.detail(run), "resume")).is_success
+
+    stamp = "state_a" if on_return == "unchanged" else "human_edit"
+    await wire.send(wire.observation(await wire.watch(), state=stamp))
+    if on_return != "unchanged":
+        await wire.recv("unwatch")
+        waiting = await wire.detail(run)
+        assert waiting["state"] == "waiting" and waiting["seq"] == 1
+        decision = waiting["decision"]
+        assert decision["kind"] == "input" and "替换" in decision["detail"]
+        assert decision["text"] is None and MATERIAL not in str(waiting)
+        assert (await wire.command(waiting, "approve", decision_id=decision["id"])).is_success
+        if on_return == "changed_again":
+            await wire.send(wire.observation(await wire.watch(), state="later_human_edit"))
+            await wire.recv("unwatch")
+            paused = await wire.detail(run)
+            assert paused["reason"] == "target_changed" and paused["seq"] == 1
+            assert not (await get(wire.env, wid))["job_check"]["passed"]
+            return
+        await wire.send(wire.observation(await wire.watch(), state=stamp))
+    issued = await wire.issue(await wire.recv("prepare"))
+    assert issued["op_id"] != old["op_id"]
+    await wire.send(wire.proof(issued))
+    await wire.recv("unwatch")
+    await collect(wire)
+    assert (await get(wire.env, wid))["job_check"]["passed"]
+    async with session_scope() as db:
+        assert (await db.get(cu.Step, old["op_id"])).effect == "not_called"
+        assert (await db.get(cu.Step, issued["op_id"])).effect == "verified"

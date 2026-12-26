@@ -339,7 +339,12 @@ class WindowsSurface:
                     scene.check_result = "value_matches"
                 if not name and not actions and not text and not self.fixed and not focused:
                     continue
-                state = signature(doc, key, info.name, text, enabled, focused)
+                # SetValue is independent of keyboard focus. Check availability via actions.
+                state = (
+                    signature(doc, key, text)
+                    if self.fixed
+                    else signature(doc, key, info.name, text, enabled, focused)
+                )
                 # Fixed-field readback is local. Do not send the original manuscript to a model.
                 scene.targets.append(
                     c.Target.model_validate(

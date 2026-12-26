@@ -79,6 +79,11 @@ def validate_action(obs: c.Observation, action: c.Action, allowed: set[str], che
             require(check != "value" or action.kind == "set_value")
 
 
+def field_stamp(box, run, target: c.Target) -> str:
+    # Compare successive local versions without retaining a manuscript or its raw digest.
+    return box.computer_label(f"field:{run.id}:{target.target_ref}:{target.state_ref}".encode())
+
+
 def confirmation(obs: c.Observation, action: c.Action) -> dict:
     target = target_of(obs, action)
     # Stable identifiers belong to the selected local object. Never re-use an
@@ -159,6 +164,11 @@ async def prepare(
         )
         return None
     binding = confirmation(obs, action)
+    changed = (
+        grant.policy["mode"] == "field"
+        and target is not None
+        and run.evidence.get("field_stamp") != field_stamp(box, run, target)
+    )
     pending = run.decision
     if pending:
         approved = json.loads(box.decrypt(pending["pending"]))
@@ -166,7 +176,7 @@ async def prepare(
         if not pending.get("approved") or binding != approved:
             cu.transition(run, "paused", "target_changed")
             return None
-    elif grant.policy["confirm_input"]:
+    elif changed or grant.policy["confirm_input"]:
         # Work and life contents do not go into a generic desktop history.
         label = grant.policy["scope"]["label"]
         if target and run.source == "manual":
@@ -174,7 +184,7 @@ async def prepare(
         text = action.text if isinstance(action, c.Edit) and run.source == "manual" else None
         if isinstance(action, c.Edit) and action.material and run.source == "manual":
             text = cu.unseal(box, run)["value"]
-        detail = ""
+        detail = "编辑区内容已变化，继续会替换当前内容。请先在本机核对。" if changed else ""
         if isinstance(action, c.Key):
             detail = action.key
         elif isinstance(action, c.Click):
@@ -315,6 +325,9 @@ def record(db, device, run, step, msg: c.Receipt | None) -> None:
         "proof": proof or effect,
         "action": step.action,
     }
+    if effect == "verified" and proof == "value_matches":
+        # A verified write by this run establishes a new baseline on its next read.
+        run.evidence.pop("field_stamp", None)
     if run.state == "stopping":
         cu.end(db, run, run.reason)
     elif run.source == "work" and (
@@ -355,6 +368,8 @@ async def observe(db, device, run, grant, box, obs: c.Observation) -> bool:
         return False
     newly_observed = not run.evidence.get("seen")
     run.evidence = {"proof": "observed", **run.evidence, "seen": True}
+    if grant.policy["mode"] == "field" and obs.targets and "field_stamp" not in run.evidence:
+        run.evidence["field_stamp"] = field_stamp(box, run, obs.targets[0])
     if obs.check_result in {"value_matches", "copy_created"}:
         # The current goal is satisfied. This observation cannot retroactively prove
         # what a timed-out operation achieved, especially after a human took over.
