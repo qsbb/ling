@@ -2759,6 +2759,37 @@ it('非 owner 不请求独处私记或作者控制设置，也不渲染计数', 
   await page.close();
 }, TIMEOUT);
 
+for (const onRequest of [true, false]) {
+  it(`私稿说明区分原记录按需查阅与自动召回关闭 · ${onRequest}`, async ctx => {
+    if (skip(ctx)) return;
+    const page = await openRoute('/world', { width: 375, height: 930 }, 'life-presence');
+    page.setDefaultTimeout(6000);
+    await page.route('**/v1/life/agenda-controls**', route => route.fulfill(json({
+      opportunities: [], editable_segments: [],
+    })));
+    await page.route('**/v1/life/observations', route => route.fulfill(json({
+      items: [], revision: 5, contact_paused: true, autonomous_paused: false, autonomous_life_enabled: true,
+    })));
+    await page.route('**/v1/life/motives', route => route.fulfill(json({ enabled: false, items: [], creation: {
+      autonomous_life: true, motives: true, automatic_memory: false, records_on_request: onRequest,
+      reflection: true, action: true, ongoing: true, workshop: false,
+    } })));
+    await page.reload();
+    await page.locator('[data-testid="life-full-schedule"]').evaluate(el => { (el as HTMLDetailsElement).open = true; });
+    const agenda = page.getByTestId('agenda-controls');
+    await agenda.getByText('如何从独处时的想法开始创作').click();
+    const mode = '按需查阅原记录';
+    const limit = '每轮最多带入的旧记忆';
+    const detail = await agenda.textContent();
+    expect(detail).toContain(onRequest ? mode : limit);
+    expect(detail).not.toContain(onRequest ? limit : mode);
+    expect(detail).not.toContain('LING_LIFE_MOTIVES_ENABLED');
+    expect(await agenda.getByRole('link', { name: '查看学习设置' }).getAttribute('href')).toBe('/memory?tab=settings');
+    expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+    await page.close();
+  }, TIMEOUT);
+}
+
 it('owner 灰度未开启和暂缓私记，不伪造暂停状态或显示失效文字', async ctx => {
   if (skip(ctx)) return;
   const page = await openRoute('/world', { width: 375, height: 930 }, 'life-presence');

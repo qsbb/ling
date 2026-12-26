@@ -1,6 +1,7 @@
 import { useEffect, useState, type FormEvent } from 'react';
 import { ApiError, request } from '../api';
 import { explainError } from '../errors';
+import { memoryTabHref } from '../memory/memoryHelpers';
 import { privateSourcesChanged } from '../privateWorks';
 
 type Entry = { id: string; start: string; end: string; source: string };
@@ -34,7 +35,7 @@ type Motive = {
   updated_at?: string | null; source_types?: string[];
 };
 type CreationOptions = {
-  autonomous_life: boolean; motives: boolean; automatic_memory: boolean;
+  autonomous_life: boolean; motives: boolean; automatic_memory: boolean; records_on_request?: boolean;
   reflection: boolean; action: boolean; ongoing: boolean; workshop: boolean;
 };
 type Motives = { enabled: boolean; items: Motive[]; creation?: CreationOptions };
@@ -54,7 +55,14 @@ function CreationStatus({ options, paused }: { options: CreationOptions; paused?
         {!options.autonomous_life && !options.motives && ' 和 '}
         {!options.motives && <code>LING_LIFE_MOTIVES_ENABLED</code>}
         {' '}设为 1，让 API 和工作进程加载新配置。</p>}
-      {!options.automatic_memory && <p>当前记忆设置不允许自动保留或回想经历。</p>}
+      {!options.automatic_memory && <p>
+        {options.records_on_request
+          ? '当前的经历记忆只允许按需查阅原记录，无法自动取用旧想法创作。'
+          : options.records_on_request === false
+            ? '「每轮最多带入的旧记忆」已设为 0，自动召回已关闭。'
+            : '当前记忆设置不允许自动保留或回想经历。'}
+        {' '}<a className="link-button" href={memoryTabHref('settings')}>查看学习设置</a>
+      </p>}
       <p>创作不需要开启日程主动联系。</p>
     </details>;
   }

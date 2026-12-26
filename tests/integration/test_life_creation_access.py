@@ -57,6 +57,20 @@ async def test_owner_can_distinguish_the_model_policy_and_workshop(logged_in, pr
     assert not (await state())["reflection"]
 
 
+@pytest.mark.parametrize(("mode", "recall", "on_request", "allowed"), [
+    ("off", 0, False, False), ("shadow", 2, False, True),
+    ("active", 2, True, False), ("records", 2, True, False), ("records", 0, True, False),
+])
+async def test_private_creation_explains_the_active_memory_policy(
+    logged_in, private_days, mode, recall, on_request, allowed,
+):
+    await publish(logged_in.client, {"memory": {"gist_mode": mode, "max_injected_memories": recall}})
+    data = (await logged_in.client.get(MOTIVES)).json()
+    assert data["creation"]["records_on_request"] is on_request
+    assert data["creation"]["automatic_memory"] is allowed
+    assert data["enabled"] is allowed and data["items"] == []
+
+
 async def test_one_shot_requires_a_desk_but_work_does_not(logged_in, route, yesterday):
     await _choose(logged_in, route, {"action": "act", "ref": "m1"})
     assert '"action":"act"' not in route.entries[-1] and '"action":"work"' in route.entries[-1]
