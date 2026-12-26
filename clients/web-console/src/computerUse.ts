@@ -50,6 +50,7 @@ export interface UseRun {
   grant_id: string;
   revision: number;
   goal_rev?: number;
+  review_sources?: boolean;
   release?: 'pending' | 'unconfirmed' | null;
   artifact?: ArtifactView | null;
   previous_action?: {
@@ -79,6 +80,10 @@ export interface UseRun {
     text: string | null;
     detail?: string;
     pointer?: PointerPreview | null;
+    report?: {
+      conclusion: string;
+      sources: { step: 'previous' | 'current'; field: 'name' | 'value'; text: string }[];
+    } | null;
   } | null;
 }
 interface Destination { key: string; label: string }
@@ -112,6 +117,7 @@ export interface StartRun {
   check: UseCheck;
   goal: string;
   value: string | null;
+  review_sources?: boolean;
 }
 export type ChangeRun = {
   command_id: string;

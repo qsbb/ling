@@ -147,6 +147,7 @@ function StartForm({ grants, busy, start }: {
     return first ? first.id + ':' + first.revision : '';
   });
   const [check, setCheck] = useState<UseCheck>();
+  const [reviewSources, setReviewSources] = useState(false);
   const [goal, setGoal] = useState('');
   const [value, setValue] = useState('');
   const retry = useRef<StartRun | null>(null);
@@ -157,6 +158,7 @@ function StartForm({ grants, busy, start }: {
   if (grant?.mode === 'operate' && grant.scope.artifact) methods.unshift('artifact');
   if (grant?.mode === 'read') methods.reverse();
   const chosen = check && methods.includes(check) ? check : methods[0]!;
+  const canQuote = chosen === 'review' && grant && grant.scope.kind !== 'field';
   const blocked = busy || !grant?.available || !goal.trim() || (chosen === 'value' && !value.length);
   const submit = async () => {
     if (blocked || !grant) return;
@@ -164,11 +166,13 @@ function StartForm({ grants, busy, start }: {
       request_id: retry.current?.request_id ?? newRequestId(), goal: goal.trim(),
       grant_id: grant.id, grant_revision: grant.revision, check: chosen,
       value: chosen === 'value' ? value : null,
+      ...(canQuote && reviewSources ? { review_sources: true } : {}),
     };
     if (retry.current && JSON.stringify(request) !== JSON.stringify(retry.current)) request.request_id = newRequestId();
     retry.current = request;
     if (await start(request)) {
       retry.current = null;
+      setReviewSources(false);
       setGoal('');
       setValue('');
     }
@@ -178,21 +182,29 @@ function StartForm({ grants, busy, start }: {
     <div className="cu-fields">
       <label className="desktop-field"><span className="desktop-field__label">使用范围</span>
         <select className="desktop-field__input" value={grant ? selection : ''} disabled={busy}
-          onChange={event => { setSelection(event.target.value); setCheck(undefined); }}>
+          onChange={event => { setSelection(event.target.value); setCheck(undefined); setReviewSources(false); }}>
           {!grant && <option value="">请重新选择授权</option>}
           {grants.map(g => <option key={g.id} value={g.id + ':' + g.revision}>{grantName(g)}</option>)}
         </select>
       </label>
       <label className="desktop-field"><span className="desktop-field__label">如何核实</span>
         <select className="desktop-field__input" value={chosen} disabled={busy}
-          onChange={e => setCheck(e.target.value as UseCheck)}>
+          onChange={e => { setCheck(e.target.value as UseCheck); setReviewSources(false); }}>
           {methods.map(m => <option key={m} value={m}>{checks[m]}</option>)}
         </select>
       </label>
     </div>
+    {canQuote && <div className="cu-options">
+      <label><input type="checkbox" disabled={busy} checked={reviewSources}
+        onChange={e => setReviewSources(e.target.checked)} />验收时附上界面原文和判断</label>
+      {reviewSources && <span className="desktop-card__note">
+        选中的控件文字会在任务详情中显示。暂停、结束任务或收回授权后清除。
+      </span>}
+    </div>}
     <label className="desktop-field"><span className="desktop-field__label">目标</span>
       <textarea className="desktop-textarea desktop-textarea--short" value={goal} disabled={busy} maxLength={1024}
-        placeholder={chosen === 'value' ? '把下面的稿件填进选定的编辑区' : '例如，给东岸渡口加一个标记，再另存副本'}
+        placeholder={chosen === 'value' ? '把下面的稿件填进选定的编辑区'
+          : canQuote && reviewSources ? '例如，比较两岸今天的首班船，哪边更早？' : '例如，给东岸渡口加一个标记，再另存副本'}
         onChange={e => setGoal(e.target.value)} />
     </label>
     {chosen === 'value' && <label className="desktop-field"><span className="desktop-field__label">指定稿件</span>
@@ -252,7 +264,10 @@ function RunCard({ run, selected, available, editable, busy, onCommand, onChange
     }
   }, [selected, run.id]);
   const [editGoal, setEditGoal] = useState<number | null>(null);
-  const waiting = run.decision?.kind === 'question' ? null : run.decision;
+  const privateTask = run.review_sources || (run.source === 'work' && run.check !== 'value');
+  const reviewing = run.review_sources && run.state === 'waiting' && run.reason === 'review';
+  const preview = privateTask && !selected ? null : run.decision;
+  const waiting = preview?.kind === 'question' || (reviewing && !preview?.report) ? null : preview;
   const changing = editable && editGoal === run.goal_rev && run.state === 'paused';
   useEffect(() => {
     if (!editable || run.state !== 'paused') setEditGoal(null);
@@ -284,24 +299,34 @@ function RunCard({ run, selected, available, editable, busy, onCommand, onChange
     {run.previous_action && <PreviousAction previous={run.previous_action} />}
     {live && changing && <ComputerTaskChange key={run.goal_rev} run={run} busy={busy}
       dismiss={() => setEditGoal(null)} submit={onChange} />}
-    {editable && run.state === 'waiting' && run.decision?.kind === 'question' &&
-      <ComputerTaskChange key={run.decision.id} run={run} busy={busy} submit={onChange} />}
+    {editable && run.state === 'waiting' && preview?.kind === 'question' &&
+      <ComputerTaskChange key={preview.id} run={run} busy={busy} submit={onChange} />}
     {waiting && waiting.kind !== 'question' && <div className="cu-disclosure">
-      <strong>{waiting.kind === 'input'
+      {!reviewing && <strong>{waiting.kind === 'input'
         ? '第 ' + (run.seq + 1) + ' 步 · ' + (actionNames[waiting.action] || '操作电脑')
-        : decision[waiting.kind][0]}</strong>
-      <span>{waiting.target}</span>
+        : decision[waiting.kind][0]}</strong>}
+      {(!reviewing || waiting.target !== run.scope) && <span>{waiting.target}</span>}
       {waiting.kind !== 'input' && actionNames[waiting.action] && <span>{actionNames[waiting.action]}</span>}
       {waiting.detail && <span>{waiting.detail}</span>}
       {waiting.pointer && <WindowPosition preview={waiting.pointer} />}
+      {reviewing && waiting.report && <section className="cu-report" aria-label="验收依据">
+        <h3>Ling 的判断</h3>
+        <p dir="auto">{waiting.report.conclusion}</p>
+        <h3>界面原文</h3>
+        <dl>{waiting.report.sources.map((source, index) => <div key={index}>
+          <dt>{source.step === 'previous' ? '上一步操作前' : '本次读到'} · {source.field === 'value' ? '控件值' : '控件名称'}</dt>
+          <dd dir="auto">{source.text}</dd>
+        </div>)}</dl>
+        <p className="desktop-card__note">原文只代表当时界面显示的内容。请在本机核对来源、时间和判断，验收后这里不再保留。</p>
+      </section>}
       {waiting.text != null && <pre>{waiting.text}</pre>}
       {run.source === 'work' && run.check === 'value' ? <span>待交付的稿件请在原事项中核对。</span>
         : waiting.kind === 'input' && <span className="desktop-card__note">{decision.input[0]}</span>}
     </div>}
     {live && <div className="desktop-form__actions">
-      {!selected && run.state === 'waiting' && !waiting && run.source === 'work' && run.check !== 'value' &&
+      {!selected && run.state === 'waiting' && privateTask &&
         <button type="button" className="button button--small" onClick={() => navigate(computerTaskPath(run.id))}>
-          查看本次委托
+          {reviewing ? '查看验收依据' : run.source === 'work' ? '查看本次委托' : '查看本次任务'}
         </button>}
       {waiting && waiting.kind !== 'question' && <>
         <button type="button" className="button button--small button--primary" disabled={busy || !available}

@@ -487,6 +487,67 @@ describe('电脑操作与配对页', () => {
       await area.getByText('月光渡口').waitFor({state:'hidden'});
     }, TIMEOUT);
 
+    it('按需查看两页的原文与判断，验收后清除，宽度 ' + width, async ctx => {
+      if (skip(ctx)) return;
+      const scope = { scope_ref:'tables', kind:'window', label:'两岸时间表', actions:['invoke'], pixels:false };
+      const changes: Record<string, unknown>[] = [];
+      const quote = '西岸首班 08:05 · <strong>现场文字</strong>' + '渡'.repeat(160);
+      const { page } = await openDesktop({width,height:900}, {
+        path:'/desktop?tab=computer',
+        status:{device:{name:'演练电脑',state:'ready',last_seen_at:NOW,notepad_ready:false}},
+        computer:req => {
+          if (req.method() !== 'GET') {
+            changes.push(req.postDataJSON());
+            return json({id:'notice',revision:3});
+          }
+          const focus = new URL(req.url()).searchParams.get('focus') === 'notice';
+          const waiting = changes.length === 1;
+          return json({connected:true,ready:true,taken:false,paused:false,scope,
+            grants:[{id:'permit',scope,revision:1,purposes:['manual'],mode:'operate',available:true}],
+            runs:changes.length ? [{id:'notice',goal:'比较两岸',goal_rev:1,source:'manual',check:'review',
+              review_sources:true,scope:scope.label,grant_id:'permit',revision:3,seq:1,
+              state:waiting?'waiting':'ended',reason:waiting?'review':'reviewed',outcome:waiting?'':'achieved',
+              summary:waiting?'已观察到目标控件变化':'本人已核对',created_at:NOW,updated_at:NOW,
+              decision:waiting && focus?{id:'reading',kind:'review',target:scope.label,
+                report:{conclusion:'西岸早一些',sources:[
+                  {step:'previous',field:'name',text:'东岸首班 08:40'},
+                  {step:'current',field:'value',text:quote},
+                ]}}:null}] : [],
+            action_model:{key:'m',label:'动作'},vision_model:null});
+        },
+      });
+      const area = page.getByTestId('computer-use');
+      const press = (name:string) => area.getByRole('button',{name,exact:true}).click();
+      const option = area.getByLabel('验收时附上界面原文和判断');
+      await option.waitFor();
+      expect(await option.isChecked()).toBe(false);
+      await option.check();
+      await area.getByLabel('如何核实').selectOption('explore');
+      expect(await option.count()).toBe(0);
+      await area.getByLabel('如何核实').selectOption('review');
+      expect(await option.isChecked()).toBe(false);
+      await option.check();
+      await area.getByLabel('目标',{exact:true}).fill('比较两岸');
+      await press('开始任务');
+      await area.getByText('查看验收依据').waitFor();
+      expect(changes[0]).toMatchObject({check:'review',review_sources:true});
+      expect(await area.getByText('西岸早一些').count()).toBe(0);
+      expect(await area.getByText('我已验收').count()).toBe(0);
+      expect(await option.isChecked()).toBe(false);
+      await press('查看验收依据');
+      const report = area.getByRole('region',{name:'验收依据'});
+      await report.getByText('西岸早一些').waitFor();
+      expect(await report.getByText('上一步操作前 · 控件名称').isVisible()).toBe(true);
+      expect(await report.getByText('本次读到 · 控件值').isVisible()).toBe(true);
+      expect(await report.locator('dd').allTextContents()).toEqual(['东岸首班 08:40',quote]);
+      expect((await overflowOf(page)).doc).toBeLessThanOrEqual(1);
+      await press('我已验收');
+      await area.getByText('本人已核对').waitFor();
+      expect(changes[1]).toMatchObject({kind:'approve',expected_revision:3,decision_id:'reading'});
+      expect(await report.count()).toBe(0);
+      expect(await area.getByText('东岸首班 08:40').count()).toBe(0);
+    }, TIMEOUT);
+
     it('停止后等设备回报，断线保留未确认状态，宽度 ' + width, async ctx => {
       if (skip(ctx)) return;
       const scope = { scope_ref:'selected', kind:'window', label:'演练公告', actions:['invoke'], pixels:false };

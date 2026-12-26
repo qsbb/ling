@@ -75,6 +75,14 @@ py -m connectors.desktop --url https://ling.example --computer field
 
 从「通用能力 → 最近活动」可以按任务进入电脑页。暂停某一项不影响其他任务。全局急停阻止新操作，也会使旧许可失效。已经发到本机的操作可能先完成，恢复前请检查应用和实际结果。
 
+### 对照两页的界面原文
+
+例如，要比较两张时刻表，选好窗口，在「如何核实」中选「由我验收」，勾选「验收时附上界面原文和判断」。目标可以写「分别看两岸 9 月 3 日的首班时间，告诉我哪一边更早。缺页或日期不同就说明无法比较」。只读授权只能看当前界面。如需让 Ling 自己点按钮翻页，要给这个范围读取并操作的授权。固定编辑区不提供这项功能。
+
+在当前任务点「查看验收依据」，分别看 Ling 的判断和界面原文。原文按控件编号从当次实际读到的名称或值中取出。完成一次控件激活、应用切换或启动后，还可以引用操作前已看到的控件名称。旧编辑值、旧图和视觉模型写的说明不能作为摘录。只有画面时可先返回控件。应用没有提供文字时可能无法提交依据。原文可能不完整，模型也可能漏看、算错或把过时的内容当成当前事实，请在本机核对。
+
+勾选只对这一次手动任务生效。待确认的内容加密保存在这次决定中，只在所属账号打开具体任务时显示。暂停、拒绝、验收、结束或收回授权会清除待验收的原文与判断。手动填写的目标和回答仍按任务原有规则保存。需要换问题时用「更正目标」，原来的依据不能直接验收新目标。
+
 ### 让角色次日接着看
 
 创建窗口或桌面授权时，勾选「角色自主使用」并填写「自用观察保留至」。留空只返回进度。期限同时受授权截止时间、活动期限与记忆设置约束。关闭自动召回或设置为仅应请求使用记录时，无法启用。固定编辑区不提供这项功能。
@@ -194,7 +202,7 @@ py tests\fixtures\computer_use\verify.py C:\Handover --handover
 | `DELETE /v1/desktop/computer/grants/{id}` | 收回一份授权 |
 | `GET /v1/desktop/computer/grants/{id}/readings` | 按记录时间倒序返回原授权下仍在保留期内的观察编号、记录和到期时间 |
 | `DELETE /v1/desktop/computer/grants/{id}/readings/{item}` | 清除所选观察及依赖项。返回本次清除条数、停止派发的任务数和是否仍需等本机回执。重试不会重复计数 |
-| `POST /v1/desktop/computer/runs` | 同一 `request_id` 和内容可安全重试。核对条件 `value` 用指定稿件，`copy` 核对副本出现，`artifact` 同时核对原件、新输出、格式和指定版本的人工验收，`review` 由所有者验收，`explore` 仅记录探索 |
+| `POST /v1/desktop/computer/runs` | 同一 `request_id` 和内容可安全重试。核对条件 `value` 用指定稿件，`copy` 核对副本出现，`artifact` 同时核对原件、新输出、格式和指定版本的人工验收，`review` 由所有者验收（手动查看窗口或专用桌面时可用 `review_sources: true` 请求显示原文），`explore` 仅记录探索 |
 | `GET /v1/desktop/computer/runs/{id}` | 查看该任务的进度、证据和未完成原因 |
 | `POST /v1/desktop/computer/runs/{id}/commands` | 用 `command_id`、`expected_revision` 和 `kind` 暂停、恢复、停止、同意或拒绝。确认操作须带本次 `decision_id` |
 | `POST /v1/desktop/computer/runs/{id}/revisions` | 手动更正传 `command_id`、`expected_revision`、`expected_goal_rev`、`goal` 和可选的 `value`，省略时沿用原稿 |

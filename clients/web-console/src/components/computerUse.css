@@ -99,3 +99,12 @@
   padding-top: 8px;
 }
 .cu-reading p { margin: 0 0 6px; }
+
+.cu-report { display: grid; gap: 6px; min-width: 0; }
+.cu-report :is(h3, p, dl, dd) { margin: 0; }
+.cu-report h3 { font-size: 13px; }
+.cu-report h3:not(:first-child) { border-top: 1px solid var(--line); margin-top: 4px; padding-top: 10px; }
+.cu-report dl { display: grid; gap: 10px; max-height: 20rem; overflow: auto; }
+.cu-report dl > div { border-inline-start: 2px solid var(--line); padding-inline-start: 10px; }
+.cu-report dt { color: var(--ink-soft); font-size: 12px; }
+.cu-report :is(p, dd) { white-space: pre-wrap; overflow-wrap: anywhere; unicode-bidi: plaintext; }
