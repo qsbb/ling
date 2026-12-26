@@ -1008,7 +1008,7 @@ async def list_activity(auth: CurrentAuth, session: DbSession, settings: Setting
         )
         if linked and not await source_current(session, await service._get(key), now=now):
             continue
-        visible[key] = _activity_dict(item)
+        visible[key] = _activity_dict(item, include_body=auth.user.role == "owner")
     return {
         "current": visible.get(current.activity_id) if current else None,
         "history": [visible[a.activity_id] for a in history if a.activity_id in visible],
@@ -1044,14 +1044,17 @@ async def transition_activity(
         )
     except (InvalidTransition, KeyError) as exc:
         raise LingError(ErrorCode.conflict, str(exc), status_code=409) from exc
-    return _activity_dict(view)
+    return _activity_dict(view, include_body=True)
 
 
-def _activity_dict(view) -> dict:
-    from ling.domains.evidence_kinds import schedule_outcome
+def _activity_dict(view, *, include_body: bool = False) -> dict:
+    from ling.domains.evidence_kinds import schedule_choice, schedule_outcome
 
     checkpoint = view.checkpoint
     outcome = schedule_outcome(view)
+    # A public schedule can contain a private body result. Use the same role
+    # as /life/body and the timeline without hiding the public activity itself.
+    private_action = outcome is not None and schedule_choice(view) == "body" and not include_body
     if checkpoint and "inspiration" in checkpoint:
         # Only the dedicated owner read may reopen a private draft.
         checkpoint = {k: v for k, v in checkpoint.items() if k in {"step", "goal", "outcome", "not_before"}}
@@ -1063,7 +1066,7 @@ def _activity_dict(view) -> dict:
         "checkpoint": checkpoint,
         "started_at": view.started_at.isoformat() if view.started_at else None,
         "ended_at": view.ended_at.isoformat() if view.ended_at else None,
-        "completion_evidence": view.completion_evidence if outcome != "unverified" else None,
+        "completion_evidence": None if private_action or outcome == "unverified" else view.completion_evidence,
         "schedule_outcome": outcome,
         # 前端 ActivityRecord 必填 origin；漏掉会让生活页渲染出空徽标。
         "origin": view.origin,

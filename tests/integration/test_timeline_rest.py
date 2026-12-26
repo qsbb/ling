@@ -246,11 +246,23 @@ async def test_meal_keeps_actual_drinking_and_partial_food_separate_from_the_pla
     final = await fact(logged_in.client)
     assert final["schedule_outcome"] == "simulated"
     assert [a["description"] for a in final["body_actions"]] == ["喝了水", "吃了一部分"]
+
+    async def history(client):
+        response = await client.get("/v1/activity")
+        assert response.status_code == 200
+        return next(a for a in response.json()["history"] if a["activity_id"] == aid)
+
+    private = await history(logged_in.client)
+    assert "吃了一部分" in private["completion_evidence"]
     await _create_member()
     async with _member_client(logged_in) as member:
         await _login(member)
         shared = await fact(member)
         assert shared["body_actions"] == [] and shared["simulation_name"] == "日常活动"
+        public = await history(member)
+        assert public["state"] == "completed" and public["schedule_outcome"] == "simulated"
+        assert not public["completion_evidence"]
+        assert all(word not in str(public) for word in ("喝了水", "吃了一部分", "私下动作"))
     async with session_scope() as db:
         actor = body(db, logged_in)
         assert await actor.correct(end, (await actor.view(end))["generation"], "eat", interpretation_only=False)

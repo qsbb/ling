@@ -36,3 +36,11 @@ def test_activity_dict_origin_defaults_to_simulated() -> None:
 
     assert view.origin == "simulated"
     assert _activity_dict(view)["origin"] == "simulated"
+
+
+def test_public_independent_receipt_is_not_a_simulated_body_action() -> None:
+    view = _view(
+        state="completed", origin="tool_receipt", visibility="public",
+        evidence_kind="observed", completion_evidence="字幕文件里有一句「喝了水」",
+    )
+    assert _activity_dict(view)["completion_evidence"] == view.completion_evidence
