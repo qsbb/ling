@@ -17,12 +17,17 @@ function json(body: unknown, status = 200): Response {
 }
 
 describe('LifeNowPage unified tabs and single h1', () => {
-  it.each([403, 200])('keeps the world shell and deduplicates proactive fetch when the owner gate returns %s without owner data', async (status) => {
+  it.each([
+    { owner: false, status: 403, scenario: '普通成员不探测私人日程' },
+    { owner: true, status: 403, scenario: '主人收到权限拒绝' },
+    { owner: true, status: 200, scenario: '主人收到不含管理数据的响应' },
+  ])('$scenario 时保留世界页和公共记录，主动联系只读取一次', async ({ owner, status }) => {
     window.history.replaceState(null, '', '/world');
     let proactiveCalls = 0;
     let goalCalls = 0;
     let gatedCalls = 0;
     let ownerProbeCalls = 0;
+    let calendarCalls = 0;
     vi.stubGlobal(
       'fetch',
       vi.fn(async (input: RequestInfo | URL) => {
@@ -30,6 +35,10 @@ describe('LifeNowPage unified tabs and single h1', () => {
         if (path.startsWith('/v1/life/agenda-controls?')) {
           ownerProbeCalls += 1;
           return json({}, status);
+        }
+        if (path.startsWith('/v1/life/calendar')) {
+          calendarCalls += 1;
+          return json({}, 403);
         }
         if (path === '/v1/life/observations' || path === '/v1/life/reflection' || path === '/v1/life/motives') {
           gatedCalls += 1;
@@ -107,16 +116,23 @@ describe('LifeNowPage unified tabs and single h1', () => {
       }),
     );
 
-    const { container } = render(<LifeNowPage onBack={() => {}} />);
+    const { container } = render(<LifeNowPage onBack={() => {}} practiceOwner={owner} />);
     await screen.findByTestId('life-now-headline');
     expect(container.querySelectorAll('h1')).toHaveLength(1);
     expect(proactiveCalls).toBe(1);
-    await waitFor(() => expect(ownerProbeCalls).toBeGreaterThan(0));
+    await screen.findByTestId('life-full-schedule');
+    if (owner) await waitFor(() => expect(ownerProbeCalls).toBeGreaterThan(0));
+    expect(screen.queryByTestId('agenda-controls')).toBeNull();
 
     fireEvent.click(screen.getByText('更多生活记录'));
     await screen.findByRole('heading', { name: '活动记录' });
-    expect(screen.queryByRole('region', { name: '方向' })).toBeNull();
-    expect(goalCalls).toBe(0);
+    if (owner) {
+      await screen.findByRole('region', { name: '方向' });
+      await waitFor(() => expect(goalCalls).toBe(1));
+    } else {
+      expect(screen.queryByRole('region', { name: '方向' })).toBeNull();
+      expect(goalCalls).toBe(0);
+    }
     expect(proactiveCalls).toBe(1);
 
     fireEvent.click(screen.getByRole('tab', { name: '生活节奏' }));
@@ -127,6 +143,9 @@ describe('LifeNowPage unified tabs and single h1', () => {
     expect(container.querySelectorAll('h1')).toHaveLength(1);
     expect(screen.getByRole('heading', { level: 1, name: '世界' })).toBeTruthy();
     expect(gatedCalls).toBe(0);
+    expect(ownerProbeCalls).toBe(owner ? 1 : 0);
+    expect(calendarCalls).toBe(owner ? 1 : 0);
+    expect(screen.queryByTestId('agenda-controls')).toBeNull();
     expect(screen.queryByTestId('private-reflection')).toBeNull();
   });
 });
