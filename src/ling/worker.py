@@ -5353,13 +5353,10 @@ async def _advance_timeline_boundaries(
                 settled = ended.action
             if settled:
                 actions.append(f"end:{item.schedule_segment_id}:{settled}")
-        elif item.plan_id and item.state == "running" and await AgendaService(
+        elif item.plan_id and await AgendaService(
             session, actor_id=actor_id,
         ).settle_legacy_window(item.plan_id, now=now):
-            await activity.transition(
-                item.activity_id, "paused", now=now,
-                checkpoint={**(item.checkpoint or {}), "closed_by": "schedule_window"},
-            )
+            await activity.close_legacy_window(item.activity_id, now=now)
             actions.append(f"end_legacy:{item.activity_id}")
 
     if view.sleep is not None and not resting.occupied:
@@ -5417,12 +5414,11 @@ async def _advance_timeline_boundaries(
     # ④ 此刻没有任何覆盖段：场景回 unknown，别拿旧场景自述。
     # 只有"她还声称在做事、但其实没有活动在跑"时才清：对话场景（chat）由
     # 对话路径维护，不在这里踩掉。
-    if not any(item.state == "running" for item in await activity.scheduled()):
-        scene = await presence.scene(now=now)
-        ended_scene = scene.expired_activity_id and any(item.activity_id == scene.expired_activity_id for item in scheduled)
-        if ended_scene or (scene.state != "unknown" and (scene.state != "chat" or scene.activity_id)):
-            await presence.clear_scene(now=now)
-            actions.append("scene:unknown")
+    if (
+        not any(item.state == "running" for item in await activity.scheduled())
+        and await presence.clear_scene(now=now, scheduled_ids={item.activity_id for item in scheduled})
+    ):
+        actions.append("scene:unknown")
     return actions
 
 
@@ -5565,7 +5561,8 @@ async def handle_life_tick(payload: dict) -> None:
 
         from ling.settings.service import published_life_policy
 
-        presence = PresenceService(session, actor_id=actor_id, policy=await published_life_policy(session))
+        policy = await published_life_policy(session)
+        presence = PresenceService(session, actor_id=actor_id, policy=policy)
         await presence.settle_rest_boundary(now=now)
         due = await agenda.due_plans(now=now, for_update=True)
         due_ids = {plan.plan_id for plan in due}
@@ -5594,13 +5591,12 @@ async def handle_life_tick(payload: dict) -> None:
                                                   source_event_ids=[f"plan:{plan.plan_id}"])
                 await agenda.set_state(plan.plan_id, "active")
             await activity.transition(existing.activity_id, "running", now=now)
-            await presence.commit_scene(state="focus", activity_id=existing.activity_id, origin="simulated", now=now)
+            await presence.commit_scene(
+                state="focus", activity_id=existing.activity_id, origin="simulated", now=now,
+                ttl=min(timedelta(minutes=policy.scene_ttl_minutes), plan.end_at - now),
+            )
         if not due:
-            scene = await presence.scene(now=now)
-            if scene.origin == "simulated" and (
-                not scene.activity_id or any(scene.activity_id == item.activity_id for item in scheduled)
-            ):
-                await presence.clear_scene(now=now)
+            await presence.clear_scene(now=now, scheduled_ids={item.activity_id for item in scheduled})
             await offer_if_free(session, settings, now=now)
 
 

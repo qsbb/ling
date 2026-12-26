@@ -24,6 +24,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from ling.domains.schedule_sources import legacy_plans_at
 from ling.infra.models import ActorRoutineRow, AgendaPlanRow, utcnow
 from ling.infra.security import new_id
 from ling.ports.config import LifePolicy
@@ -324,13 +325,7 @@ class AgendaService:
     ) -> list[PlanView]:
         """旧模拟活动可用的计划。主人日历的固定约定不等于选择出席。"""
         now = now or utcnow()
-        query = select(AgendaPlanRow).where(
-            AgendaPlanRow.actor_id == self._actor_id,
-            AgendaPlanRow.state.in_(("planned", "active")),
-            AgendaPlanRow.calendar_title.is_(None),
-            AgendaPlanRow.start_at <= now,
-            AgendaPlanRow.end_at > now,
-        ).order_by(AgendaPlanRow.start_at, AgendaPlanRow.id)
+        query = legacy_plans_at(self._actor_id, now).order_by(AgendaPlanRow.start_at, AgendaPlanRow.id)
         if for_update:
             query = query.with_for_update().execution_options(populate_existing=True)
         return [self._view(r) for r in await self._session.scalars(query)]

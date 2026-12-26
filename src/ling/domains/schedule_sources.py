@@ -4,14 +4,30 @@ from __future__ import annotations
 
 from datetime import datetime
 
-from sqlalchemy import select
+from sqlalchemy import Select, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ling.domains.evidence_kinds import schedule_choice, schedule_outcome, schedule_sources
 from ling.infra.agenda_source_refs import stale_schedule_observations
-from ling.infra.models import ActivityRow, ScheduleSegmentRow, utcnow
+from ling.infra.models import ActivityRow, AgendaPlanRow, ScheduleSegmentRow, utcnow
 
 CALENDAR_SOURCE = "life_calendar"
+
+
+def legacy_plans_at(actor: str, now: datetime) -> Select[tuple[AgendaPlanRow]]:
+    """旧模拟活动的有效时段。主人的日历约定不意味着角色出席。"""
+    return select(AgendaPlanRow).where(
+        AgendaPlanRow.actor_id == actor,
+        AgendaPlanRow.state.in_(("planned", "active")),
+        AgendaPlanRow.calendar_title.is_(None),
+        AgendaPlanRow.start_at <= now,
+        AgendaPlanRow.end_at > now,
+    )
+
+
+async def legacy_window_end(db: AsyncSession, actor: str, plan_id: str, now: datetime) -> datetime | None:
+    query = legacy_plans_at(actor, now).where(AgendaPlanRow.id == plan_id)
+    return await db.scalar(query.with_only_columns(AgendaPlanRow.end_at))
 
 
 def calendar_source_refs(refs: object) -> bool:

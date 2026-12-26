@@ -46,6 +46,7 @@ from ling.domains.evidence_kinds import (
     schedule_outcome,
     schedule_sources,
 )
+from ling.domains.schedule_sources import legacy_window_end
 from ling.infra.models import (
     ActivityForeground,
     ActivityRow,
@@ -272,6 +273,11 @@ class ActivityService:
                 raise InvalidTransition("完成意图活动时必须同时处理经历和通知承诺")
             settle = on_intent_completed
         moment = now or utcnow()
+        if (
+            to_state == "running" and row.origin == "simulated" and row.plan_id and not row.schedule_segment_id
+            and await legacy_window_end(self._session, self._actor_id, row.plan_id, moment) is None
+        ):
+            raise InvalidTransition("当前不在这项模拟活动的有效计划时段内")
         row.state = to_state
         if to_state == "running" and row.started_at is None:
             row.started_at = moment
@@ -774,6 +780,21 @@ class ActivityService:
                 )
                 return "completed"
             return None
+
+    async def close_legacy_window(self, activity_id: str, *, now: datetime) -> None:
+        """接管后保留旧模拟活动的停点，已暂停的活动只需标记时段结束。"""
+        row = await self._session.get(ActivityRow, activity_id, with_for_update=True, populate_existing=True)
+        if (
+            not row or row.actor_id != self._actor_id or row.origin != "simulated" or not row.plan_id
+            or row.schedule_segment_id or row.state not in {"running", "paused"}
+        ):
+            return
+        row.checkpoint = {**(row.checkpoint or {}), "closed_by": "schedule_window"}
+        if row.state == "running":
+            await self.transition(activity_id, "paused", now=now)
+        else:
+            row.updated_at = now
+            await self._session.flush()
 
     async def end_schedule_window(
         self, segment_id: str, *, detail: str = "计划时段已结束", now: datetime | None = None,

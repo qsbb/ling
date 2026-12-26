@@ -171,6 +171,7 @@ class SceneView:
     source_event_ids: tuple[object, ...] = field(default=(), repr=False, compare=False)
     # Keep expired ancestry for privacy filtering without reporting a live activity.
     expired_activity_id: str | None = field(default=None, repr=False, compare=False)
+    valid_until: datetime | None = field(default=None, repr=False, compare=False)
 
     def dependency(self) -> DependencyValue[SceneView]:
         """投影成回退契约要的上游状态。
@@ -445,18 +446,24 @@ class PresenceService:
         await self._session.flush()
         return row
 
-    async def clear_scene(self, *, now: datetime | None = None) -> None:
-        """打断/结束时清空——留着旧场景会让它继续自述。
-
-        ``now`` 可显式传入（调度/测试用固定时刻）；不传就是真实时钟。
-        """
-        row = await self._session.get(SceneCommitRow, self._actor_id)
-        if row is not None:
-            row.state = "unknown"
-            row.activity_id = None
-            row.place_id = None
-            row.valid_until = now or utcnow()
-            await self._session.flush()
+    async def clear_scene(self, *, now: datetime | None = None, scheduled_ids: set[str] | None = None) -> bool:
+        """调度只收回自己的模拟场景，保留其后发生的对话、工具回执和其他活动。"""
+        moment = now or utcnow()
+        row = await self._session.get(SceneCommitRow, self._actor_id, with_for_update=True, populate_existing=True)
+        if row is None or row.state == "unknown":
+            return False
+        if scheduled_ids is not None and (
+            row.origin != "simulated" or row.committed_at > moment
+            or (row.activity_id is not None and row.activity_id not in scheduled_ids)
+            or (row.activity_id is None and row.state == "chat")
+        ):
+            return False
+        row.state = "unknown"
+        row.activity_id = None
+        row.place_id = None
+        row.valid_until = moment
+        await self._session.flush()
+        return True
 
     async def refresh_scene_ttl(
         self,
@@ -514,19 +521,26 @@ class PresenceService:
             valid_until = valid_until.replace(tzinfo=UTC)
         # clear_scene 会把有效期设为当前时刻，主动清空与旧场景自然过期需要区分。
         expired = row.state != "unknown" and valid_until is not None and valid_until <= now
-        if not expired and row.origin == "simulated" and row.activity_id and any(
-            isinstance(ref, str) and ref.startswith("schedule_segment:") for ref in row.source_event_ids or ()
-        ):
-            # A shift or its preparation can end before the next clock tick.
+        if not expired and row.origin == "simulated" and row.activity_id:
             from ling.domains.evidence_kinds import schedule_outcome
-            from ling.domains.schedule_sources import schedule_current
+            from ling.domains.schedule_sources import legacy_window_end, schedule_current
             from ling.infra.models import ActivityRow
 
             activity = await self._session.get(ActivityRow, row.activity_id, populate_existing=True)
-            expired = (
-                not activity or activity.actor_id != self._actor_id or schedule_outcome(activity) != "simulating"
-                or not await schedule_current(self._session, activity, now=now)
-            )
+            if any(isinstance(ref, str) and ref.startswith("schedule_segment:") for ref in row.source_event_ids or ()):
+                expired = (
+                    not activity or activity.actor_id != self._actor_id or schedule_outcome(activity) != "simulating"
+                    or not await schedule_current(self._session, activity, now=now)
+                )
+            elif activity and activity.origin == "simulated" and activity.plan_id and not activity.schedule_segment_id:
+                # 旧场景未存来源标记，且通用 TTL 可能长于计划。暂停、撤回和改期立即生效。
+                end = await legacy_window_end(self._session, self._actor_id, activity.plan_id, now)
+                expired = (
+                    end is None or activity.actor_id != self._actor_id or activity.state != "running"
+                    or activity.ended_at is not None or (activity.started_at is not None and activity.started_at > now)
+                )
+                if end is not None:
+                    valid_until = min(end, valid_until) if valid_until else end
         if expired:
             # 过期不返回旧状态，避免"我还在读书"说三天
             return SceneView(
@@ -540,6 +554,7 @@ class PresenceService:
             place_id=row.place_id,
             origin=str(row.origin),
             committed_at=row.committed_at,
+            valid_until=valid_until,
             expired=False,
             source_event_ids=tuple(row.source_event_ids or ()),
         )

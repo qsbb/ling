@@ -100,6 +100,7 @@ from ling.domains.agenda.timeline import (
 from ling.domains.evidence import activity_evidence_kind
 from ling.domains.evidence_kinds import schedule_outcome, schedule_sources
 from ling.domains.identity.service import normalize_display_name
+from ling.domains.presence.service import PresenceService
 from ling.domains.proactive.sources import REASON_SCHEDULE_CONTACT
 from ling.infra.agenda_source_refs import stale_schedule_observations
 from ling.infra.models import (
@@ -111,7 +112,6 @@ from ling.infra.models import (
     OutboxEvent,
     PresenceState,
     ProactiveOpportunity,
-    SceneCommitRow,
     ScheduleSegmentRow,
     WorkEvent,
     WorkRow,
@@ -687,13 +687,9 @@ async def _load_facts(
     除活动外，主人能看到已投递的日程机会及其处置。时钟和提议不构成活动证据。
     `scene_valid_until` 只在情景和来源仍有效时给出。
     """
-    scene = await session.get(SceneCommitRow, actor_id)
-    scene_activity = str(scene.activity_id) if scene is not None and scene.activity_id else None
-    scene_until = scene.valid_until if scene is not None else None
-    if scene_until is not None and (
-        _aware(scene_until) <= _aware(now) or not window_start <= now < window_end
-    ):
-        scene_until = None
+    scene = await PresenceService(session, actor_id=actor_id).scene(now=now)
+    scene_activity = scene.activity_id
+    scene_until = scene.valid_until if window_start <= now < window_end else None
 
     activity_start = func.coalesce(
         ActivityRow.started_at,
