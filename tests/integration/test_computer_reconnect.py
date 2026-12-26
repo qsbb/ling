@@ -14,6 +14,7 @@ import uvicorn
 from connectors.desktop.__main__ import computer_url
 from connectors.desktop.computer import Journal, run
 
+from tests.fixtures.computer_use.verify import verify
 from tests.integration.test_computer_companion import CONSOLE, FIXTURES, Browser, FerryModel, done
 from tests.integration.test_computer_use import DESK, Wire
 
@@ -146,10 +147,4 @@ async def test_real_socket_preserves_human_edit_and_recovers_lost_download(logge
     finally:
         await asyncio.to_thread(surface.close)
     assert (FIXTURES / "ferry.html").read_bytes() == before
-    assert [p.name for p in tmp_path.glob("*.json")] == ["ferry-copy.json"]
-    assert json.loads((tmp_path / "ferry-copy.json").read_bytes()) == [
-        dict(bank="西岸", place="渡口", marks=0),
-        dict(bank="东岸", place="渡口", marks=1),
-        dict(bank="东岸", place="旧桥", marks=1),
-        dict(bank="西岸", place="柳树湾", marks=0),
-    ]
+    verify(tmp_path, handover=True)

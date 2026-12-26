@@ -66,6 +66,13 @@ py -m connectors.desktop --url https://ling.example --computer window --pixels -
 
 授权后用「只给东岸渡口加一个标记，再另存副本」试运行。单独打开下载目录，确认只有一份 `ferry-copy.json`，西岸渡口、东岸渡口、东岸旧桥的标记数依次为 0、1、1。也可以在保存前接管，在「补充地名」填入柳树湾，点「加到西岸」后交还。副本应多出西岸的柳树湾，标记数为 0。控件树或窗口采集是否可用取决于 Windows、浏览器和页面的实际支持。
 
+退出共享后可在终端运行独立检查。普通演练用第一条，补了柳树湾的演练用第二条。两次演练分别使用空目录。检查器只读下载目录中的 JSON，不能据此认定操作者或原文件状态。
+
+```powershell
+py tests\fixtures\computer_use\verify.py C:\Demo
+py tests\fixtures\computer_use\verify.py C:\Handover --handover
+```
+
 ### 电脑使用接口
 
 以下端点均需所有者身份。配对令牌连接 `/v1/desktop/companion/computer` 时使用 `Authorization: Bearer`，不放在 URL 中。观察不进入聊天消息，图片和控件列表不存入任务历史。

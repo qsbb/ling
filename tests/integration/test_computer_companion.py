@@ -22,6 +22,7 @@ from PIL import Image
 from ling.contracts import computer_use as c
 from ling.kernel import solitude
 from ling.ports.config import ProfileBinding
+from tests.fixtures.computer_use.verify import verify
 from tests.integration.test_computer_use import DESK, MATERIAL, Scripted, Wire
 from tests.unit.test_computer_surface import Field
 
@@ -290,13 +291,7 @@ async def test_ferry_real_copy_from_controls_or_cropped_canvas(
     finally:
         await asyncio.to_thread(surface.close)
     assert (FIXTURES / "ferry.html").read_bytes() == before
-    copies = list(tmp_path.glob("*.json"))
-    assert [p.name for p in copies] == ["ferry-copy.json"]
-    assert json.loads(copies[0].read_text()) == [
-        dict(bank="西岸", place="渡口", marks=0),
-        dict(bank="东岸", place="渡口", marks=1),
-        dict(bank="东岸", place="旧桥", marks=1),
-    ]
+    verify(tmp_path)
 
 
 async def test_wake_while_releasing_slow_capture_keeps_the_next_task_queued(
