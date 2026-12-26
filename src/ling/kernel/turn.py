@@ -863,6 +863,7 @@ class Initiative:
     executed: list[dict[str, str]] = field(default_factory=list)
     offered: set[str] = field(default_factory=set)
     results: list[PromptToolResult] = field(default_factory=list)
+    recheck_authorization: Callable[[], Awaitable[None]] | None = field(default=None, repr=False, compare=False)
 
 
 class TurnCoordinator:
@@ -2586,7 +2587,7 @@ class TurnCoordinator:
                         # Replace, never union: an abandoned model step is not the selected request.
                         settlement.draft = compiled.draft_in_request(request) if compiled is not None else None
 
-                    async def ensure_current() -> None:
+                    async def ensure_current(initiative: Initiative | None = self._initiative) -> None:
                         async with session_scope() as current:
                             await settlement.check_attempt(current)
                             if uses_projection(sources) and not await _projection_allowed(
@@ -2594,11 +2595,15 @@ class TurnCoordinator:
                                 group_history=group_history, config=config,
                             ):
                                 raise RequestWithdrawn
+                        if initiative and initiative.recheck_authorization:
+                            await initiative.recheck_authorization()
 
-                    async def protect_recall(scope: _StreamPrivacyOptions) -> None:
-                        await ensure_current()
-                        if uses_projection(sources):
-                            scope["recheck_authorization"] = ensure_current
+                    async def protect_recall(
+                        scope: _StreamPrivacyOptions, *, initiative: Initiative | None = self._initiative,
+                    ) -> None:
+                        await ensure_current(initiative)
+                        if uses_projection(sources) or (initiative and initiative.recheck_authorization):
+                            scope["recheck_authorization"] = partial(ensure_current, initiative)
 
                     tool_ledger.before_call = ensure_current
 
@@ -3042,7 +3047,8 @@ class TurnCoordinator:
                             text = await self._stream_follow_up(
                                 messages=context, candidate=stream_state.candidate,
                                 instruction=initiative_prompt(initiative.wish, initiative.material),
-                                self_initiated=True, request_guard=protect_recall, note_request=note_request,
+                                self_initiated=True, request_guard=partial(protect_recall, initiative=initiative),
+                                note_request=note_request,
                                 config=config, profile=profile, turn_id=turn_id, token=token, queue=queue,
                                 attempt=attempt, held_by_me=False,
                             )

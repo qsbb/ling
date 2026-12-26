@@ -93,10 +93,16 @@ class WindowDecision:
     review_at: datetime | None = None
 
 
-async def _window_json(*, call_ref: str, router, config, system, context, purpose) -> dict | None:
+async def _window_json(
+    *, call_ref: str, router, config, system, context, purpose,
+    recheck_authorization: Callable[[], Awaitable[None]] | None = None,
+) -> dict | None:
     async def collect():
         parts: list[str] = []
         ended = False
+        checks = {"recheck_authorization": recheck_authorization} if recheck_authorization else {}
+        if recheck_authorization:
+            await recheck_authorization()
         async with track_calls(purpose, call_ref):
             async for chunk, outcome in router.stream(
                 config, profile=PROFILE, tools=(), allow_fallback=False,
@@ -104,6 +110,7 @@ async def _window_json(*, call_ref: str, router, config, system, context, purpos
                     ChatMessageIn(role="system", content=system),
                     ChatMessageIn(role="user", content=json.dumps(context, ensure_ascii=False)),
                 ],
+                **checks,
             ):
                 if (ended or outcome.error is not None or outcome.fallback_used or outcome.tool_call_proposed
                         or chunk.is_tool_event() or chunk.kind == "tool_call" or chunk.provider_call_id is not None):
@@ -170,7 +177,9 @@ def _review_time(answer: dict, context: dict, expires_at: datetime) -> datetime 
         return None
 
 
-async def decide_window_contact(*, opportunity, router, config, activity, persona="") -> WindowDecision | None:
+async def decide_window_contact(
+    *, opportunity, router, config, activity, persona="", recheck_authorization=None,
+) -> WindowDecision | None:
     context = activity.decision_context
     if not context:
         return None
@@ -189,7 +198,7 @@ async def decide_window_contact(*, opportunity, router, config, activity, person
     answer = await _window_json(
         call_ref=opportunity.id, router=router, config=config,
         system=prompt + ("\n角色人设：\n" + persona if persona else ""),
-        context=context, purpose="schedule_contact_decision",
+        context=context, purpose="schedule_contact_decision", recheck_authorization=recheck_authorization,
     )
     if not answer:
         return None

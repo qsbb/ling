@@ -216,7 +216,7 @@ async def release_preparing(session: AsyncSession, *, claim: DraftClaim) -> None
 async def finish_generation(
     session: AsyncSession, *, claim: DraftClaim, text: str | None, modality: str = "text",
     rejected: bool = False, now: datetime | None = None,
-    reconsider_at: datetime | None = None, decline_reason: str | None = None,
+    reconsider_at: datetime | None = None, defer_reason: str | None = None, decline_reason: str | None = None,
     turn_metadata: dict[str, Any] | None = None,
 ) -> str:
     """Commit text and binding together, or retain an uncertain model result."""
@@ -240,7 +240,7 @@ async def finish_generation(
         opportunity.state = "candidate"
         if opportunity.reason_code != REASON_ACTIVITY_DONE:
             opportunity.last_gate_at, opportunity.last_gate_allowed = moment, False
-            opportunity.last_gate_reasons = ["角色选择稍后再考虑联系"]
+            opportunity.last_gate_reasons = [defer_reason or "角色选择稍后再考虑联系"]
             if opportunity.not_before is not None:
                 reconsider_at = max(reconsider_at, opportunity.not_before)
         opportunity.not_before = min(reconsider_at, opportunity.expires_at)

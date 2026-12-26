@@ -38,6 +38,7 @@ from ling.domains.proactive.sources import (
 )
 from ling.infra.db import session_scope
 from ling.infra.models import Message, ProactiveDraftBinding, ProactiveOpportunity, Window, utcnow
+from ling.models.router import RequestWithdrawn
 from ling.settings.window_policy import FixedConfigReader, runtime_window_snapshot
 
 if TYPE_CHECKING:
@@ -99,7 +100,7 @@ async def _last_sequence(session, window_id: str) -> int | None:
     ).order_by(Message.sequence.desc()).limit(1))
 
 
-async def _decide(opportunity, router, config, persona, activity, now) -> WindowDecision | None:
+async def _decide(opportunity, router, config, persona, activity, now, recheck) -> WindowDecision | None:
     if activity is None:
         choice = await choose_contact(
             opportunity=opportunity, router=router, config=config,
@@ -118,6 +119,7 @@ async def _decide(opportunity, router, config, persona, activity, now) -> Window
             profile = persona.public_profile_voice()
         return await decide_window_contact(
             opportunity=opportunity, router=router, config=config, activity=activity, persona=profile,
+            recheck_authorization=recheck,
         )
     return await decide_activity_contact(
         opportunity=opportunity, router=router, config=config, activity=activity, persona=profile, now=now,
@@ -161,12 +163,13 @@ def _initiative(opportunity, activity: ActivityDraftInput | None) -> tuple[str, 
     return wish, json.dumps(material, ensure_ascii=False), scoped
 
 
-async def _express(
+async def _generate(
     *, claim, snapshot, window, connector, opportunity, watermark, activity, activity_input, intent_source_ok, express,
-    voice_help_for,
+    voice_help_for, router, now,
 ) -> str:
     opportunity_id = claim.opportunity_id
     selected_target = target_fingerprint(window)
+    invitation = activity is not None and activity.context.get("topic_kind") == "private_work_invitation"
 
     async def blocked(*, check_activity: bool) -> ShareDecision | None:
         async with session_scope() as db:
@@ -182,8 +185,15 @@ async def _express(
                 return ShareDecision("原私聊窗口已失效", True)
             if route.platform_account_ref != window.platform_account_ref:
                 return ShareDecision("原私聊绑定的账号已变化", True)
-            if activity is not None and check_activity:
-                fresh = await activity_input(db, row, now=utcnow(), policy=snapshot.config.dialogue)
+            if activity is not None and (check_activity or invitation):
+                if check_activity:
+                    fresh = await activity_input(db, row, now=utcnow(), policy=snapshot.config.dialogue)
+                else:
+                    # While holding the speaking lease, revalidate the edition
+                    # and reader's words without treating our own turn as busy.
+                    from ling.kernel.scheduled_contact import scheduled_input
+
+                    fresh = await scheduled_input(db, row, utcnow())
                 if isinstance(fresh, ShareDecision):
                     return fresh
                 if fresh is None or fresh.references != activity.references:
@@ -199,7 +209,28 @@ async def _express(
         # outside-of-chat busy check until this turn releases its lease.
         return await blocked(check_activity=False) is None
 
-    block = await blocked(check_activity=True)
+    async def recheck() -> None:
+        if not await current():
+            raise RequestWithdrawn
+
+    guard = recheck if invitation else None
+    choice = await _decide(
+        opportunity, router, snapshot.config.for_window(window), snapshot.persona.view, activity, now, guard,
+    )
+    writing = choice is not None and choice.decision == "draft"
+    block = await blocked(check_activity=True) if writing or invitation else None
+    if not block and not writing:
+        decline = {
+            "pass": "角色选择这次不联系",
+            "invalid": "未取得有效联系决定或可分享的内容",
+        }.get(choice.decision) if choice else None
+        async with session_scope() as session:
+            await finish_generation(
+                session, claim=claim, text=None, reconsider_at=choice.review_at if choice else None,
+                decline_reason=decline,
+            )
+        return "failed" if choice is None or choice.decision == "invalid" else "cancelled"
+
     reply = None
     terminal = ""
     voice_allowed = True
@@ -207,9 +238,9 @@ async def _express(
         wish, material, scoped = _initiative(opportunity, activity)
         turn_id, terminal, reply = await express(
             window=window, snapshot=snapshot, connector=connector, current=current,
-            wish=wish, material=material, scoped=scoped,
+            wish=wish, material=material, scoped=scoped, recheck_authorization=guard,
         )
-        if reply and reply.chose_voice and activity and activity.context.get("topic_kind") == "private_work_invitation":
+        if reply and reply.chose_voice and invitation:
             voice_allowed = False
         elif reply and reply.chose_voice:
             audio_supported = connector is None or connector.capabilities().media_supported(Modality.audio)
@@ -221,6 +252,7 @@ async def _express(
             result = await finish_generation(
                 session, claim=claim, text=None, decline_reason=block.reason if block.terminal else None,
                 reconsider_at=None if block.terminal else utcnow() + timedelta(minutes=1),
+                defer_reason=block.reason,
             )
         elif terminal == "turn.completed" and reply is not None and reply.text.strip():
             from ling.kernel.initiative import reply_binding
@@ -305,7 +337,6 @@ async def draft_bound_pending(
             window, connector = target
             selected_target = target_fingerprint(window)
             snapshot = await runtime_window_snapshot(config, window.id)
-            speech = snapshot.config.for_window(window)
             activity: ActivityDraftInput | None = None
             async with session_scope() as session:
                 row = await session.get(ProactiveOpportunity, opportunity_id)
@@ -354,7 +385,8 @@ async def draft_bound_pending(
                     return text
 
                 text = await draft_for(
-                    None, opportunity=opportunity, router=router, config_reader=FixedConfigReader(speech),
+                    None, opportunity=opportunity, router=router,
+                    config_reader=FixedConfigReader(snapshot.config.for_window(window)),
                     persona=persona.decision_context("private", purpose="proactive", decision=False) if persona else "",
                     voice_help_for=hint,
                 )
@@ -368,23 +400,9 @@ async def draft_bound_pending(
                 failed += result != "ready"
                 continue
 
-            choice = await _decide(opportunity, router, speech, persona, activity, now)
-            if choice is None or choice.decision != "draft":
-                decline = {
-                    "pass": "角色选择这次不联系",
-                    "invalid": "未取得有效联系决定或可分享的内容",
-                }.get(choice.decision) if choice else None
-                async with session_scope() as session:
-                    await finish_generation(
-                        session, claim=claim, text=None, reconsider_at=choice.review_at if choice else None,
-                        decline_reason=decline,
-                    )
-                failed += choice is None or choice.decision == "invalid"
-                continue
-
-            result = await _express(
+            result = await _generate(
                 claim=claim, snapshot=snapshot, window=window, connector=connector, opportunity=opportunity,
-                watermark=watermark, activity=activity, activity_input=activity_input,
+                watermark=watermark, activity=activity, activity_input=activity_input, router=router, now=now,
                 intent_source_ok=intent_source_ok, express=express, voice_help_for=voice_help_for,
             )
             drafted += result == "ready"

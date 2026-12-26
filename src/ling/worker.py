@@ -2907,13 +2907,14 @@ async def handle_proactive_dispatch(
 
 async def _express_contact(
     *, settings, router, continuation, resolve, window, snapshot, connector, current, wish, material, scoped,
+    recheck_authorization=None,
 ):
     from ling.infra.coordination import SpeakLeaseStore, TurnControlStore
     from ling.infra.security import new_id
     from ling.kernel.initiative import run_initiative
     from ling.kernel.turn import CancelRegistry, Initiative, TurnCoordinator
 
-    initiative = Initiative(wish, material=material, scoped=scoped)
+    initiative = Initiative(wish, material=material, scoped=scoped, recheck_authorization=recheck_authorization)
     if continuation is not None:
         # The live conversation already holds the speaking lease. A nested
         # turn would queue behind its caller and stale the original choice.

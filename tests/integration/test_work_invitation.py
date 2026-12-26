@@ -180,6 +180,36 @@ async def _revoke(env, edition, approval):
     return await env.client.delete(f"/v1/work/{edition[0]}/invitation/{approval['event']}")
 
 
+@pytest.mark.parametrize("waiting", ["decision", "wording"])
+async def test_withdrawal_in_the_model_queue_stops_the_request_itself(logged_in, edition, monkeypatch, waiting):
+    """A delayed model request must not receive an excerpt that has just been withdrawn."""
+    grant = await allow(logged_in, edition)
+    sent_to_provider = []
+    withdrawn = []
+
+    class Queued(Choices):
+        async def stream(self, config, *, messages, **kwargs):
+            step = "wording" if contact_material(messages) else "decision"
+            if step == waiting:
+                recheck = kwargs.get("recheck_authorization")
+                if recheck:
+                    await recheck()
+                withdrawn.append((await _revoke(logged_in, edition, grant)).status_code)
+                if recheck:
+                    await recheck()
+            sent_to_provider.append(step)
+            async for item in super().stream(config, messages=messages, **kwargs):
+                yield item
+
+    monkeypatch.setattr(worker, "_MEMORY_ROUTER", Queued("draft"))
+    await worker.handle_scheduled_contact({})
+    assert withdrawn == [200]
+    assert sent_to_provider == ([] if waiting == "decision" else ["decision"])
+    assert not await _sent() and not await listings(logged_in)
+    [row] = await _rows()
+    assert row.state == "rejected" and not row.draft_text
+
+
 async def _incoming(env, route, name, text, *, unread=False):
     from ling.domains.conversation.service import ConversationService
 
@@ -205,6 +235,7 @@ async def test_can_pass_or_wait_and_reconsider_using_only_the_recent_seen_topic(
     await worker.handle_scheduled_contact({})
     [row] = await _rows()
     assert row.state == "candidate" and row.not_before == route.now + timedelta(minutes=10)
+    assert row.last_gate_reasons == ["角色选择稍后再考虑联系"]
     assert model.calls[0]["recent"] == "今天有点累"
     assert (await get(logged_in, edition[0]))["invitation"]["current"]["state"] == "candidate"
     route.now = row.not_before

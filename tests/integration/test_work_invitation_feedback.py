@@ -252,6 +252,42 @@ async def test_only_a_still_live_invitation_can_influence_sending(logged_in, rou
     assert (await _rows())[-1].state == "rejected"
 
 
+@pytest.mark.parametrize("waiting", ["decision", "wording"])
+async def test_a_queued_request_loses_the_readers_previous_reply_but_can_reconsider(
+    logged_in, route, edition, monkeypatch, waiting,
+):
+    approval, _ = await _next(logged_in, route, edition, monkeypatch)
+    received = []
+    withdrawn = []
+
+    class Queued(Choices):
+        async def stream(self, config, *, messages, **kwargs):
+            step = "decision" if messages[-1].role == "user" else "wording"
+            if not withdrawn and step == waiting:
+                withdrawn.append((await _revoke(logged_in, edition, approval)).status_code)
+                await kwargs["recheck_authorization"]()
+            received.append(step)
+            async for item in super().stream(config, messages=messages, **kwargs):
+                yield item
+
+    model = Queued("draft", "draft")
+    monkeypatch.setattr(worker, "_MEMORY_ROUTER", model)
+    await worker.handle_scheduled_contact({})
+    assert withdrawn == [200]
+    assert received == ([] if waiting == "decision" else ["decision"])
+    [_, pending] = await _rows()
+    assert pending.state == "candidate" and not pending.draft_text
+    assert pending.last_gate_reasons == ["联系资料已变化，稍后重新考虑"]
+    assert not await listings(logged_in)
+    route.now = pending.not_before
+    _clock(monkeypatch, route.now)
+    await worker.handle_scheduled_contact({})
+    assert received[-2:] == ["decision", "wording"]
+    assert REPLY not in str(model.prompts[-2:])
+    [fresh] = await listings(logged_in)
+    assert fresh["id"] != edition[0]
+
+
 async def test_a_month_of_private_life_between_two_invitations(
     logged_in, route, motive_gap, yesterday, edition, monkeypatch,
 ):
