@@ -10,16 +10,28 @@ import pytest
 from sqlalchemy import func, select
 
 from ling import worker
+from ling.domains.evidence_kinds import schedule_outcome
 from ling.domains.phone import PhoneService
 from ling.domains.presence.service import PresenceService
 from ling.infra.db import session_scope
-from ling.infra.models import IdempotencyKey, Message, Operation, PhoneStateRow, Turn, utcnow
+from ling.infra.models import (
+    ActivityRow,
+    IdempotencyKey,
+    Message,
+    Operation,
+    OutboxEvent,
+    PhoneStateRow,
+    Turn,
+    utcnow,
+)
+from ling.kernel import independent_activity
 from ling.kernel import phone_shadow as shadow
 from ling.models.router import StreamOutcome
 from ling.ports.model import ModelChunk
 from tests.integration import test_attention_tickets as inbox
 from tests.integration import test_onebot_loop as onebot
 from tests.integration.test_phone_schedule_fallback import _seed_ready_segment
+from tests.integration.test_work import Model
 
 
 class Router:
@@ -129,13 +141,35 @@ async def test_take_rechecks_expiry_and_withdrawal_no_live_effects_or_cross_wind
     assert await _claim_results() == ["notification:take:1:react:put_down"]
 
 
-async def test_real_life_tick_creates_transition_no_notification_needed(logged_in, monkeypatch):
+@pytest.mark.parametrize("choice", ["simulate", "rest"])
+async def test_only_a_started_commute_creates_a_phone_transition(logged_in, monkeypatch, choice):
     env = logged_in
     settings = replace(env.settings, phone_shadow_enabled=True)
     monkeypatch.setattr(worker, "get_settings", lambda: settings)
     await _seed_ready_segment(kind="commute", title="一个从不应进入手机提示的地点")
     await worker.handle_life_tick({})
     peer = Router('{"pickup":"take"}', '{"read":[],"action":"pass","put_down":true}')
+    # Reaching the scheduled time offers the commute, without changing her scene.
+    assert await shadow.tick(settings, peer, now=utcnow()) is None
+    assert not peer.calls and not await _claim_results()
+    async with session_scope() as session:
+        request, = (await session.scalars(select(OutboxEvent.payload).where(
+            OutboxEvent.topic == independent_activity.CONSIDER,
+        ))).all()
+        activity_id = request["source_activity_id"]
+        assert schedule_outcome(await session.get_one(ActivityRow, activity_id)) == "pending"
+
+    decision = Model({"action": choice})
+    monkeypatch.setattr(worker, "_MEMORY_ROUTER", decision)
+    await worker.handle_activity_intent_consider(request)
+    assert len(decision.inputs) == 1
+    async with session_scope() as session:
+        activity = await session.get_one(ActivityRow, activity_id)
+        assert schedule_outcome(activity) == ("simulating" if choice == "simulate" else "skipped")
+    if choice == "rest":
+        assert await shadow.tick(settings, peer, now=utcnow()) is None
+        assert not peer.calls and not await _claim_results()
+        return
     before = await _snapshot(settings.actor_id)
     assert await shadow.tick(settings, peer, now=utcnow()) == "take:0:pass:put_down"
     assert peer.calls[0][2]["trigger"] == "transition" and peer.calls[0][2]["scene"] == "errand"
