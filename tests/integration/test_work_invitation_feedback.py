@@ -1,0 +1,311 @@
+"""Timing a new invitation can reflect an actual, still available private exchange."""
+
+import asyncio
+from datetime import timedelta
+
+import pytest
+from sqlalchemy import select
+
+from ling import worker
+from ling.infra.db import session_scope
+from ling.infra.models import (
+    ActorEvent,
+    MemorySourceForgetMarker,
+    Message,
+    ProactiveDraftBinding,
+    Turn,
+    WorkRow,
+)
+from ling.kernel import scheduled_contact
+from ling.kernel.work import invitation_context
+from ling.kernel.work.runtime import advance
+from ling.ports.config import MemoryPolicy
+from tests.integration.test_life_creation import _choose, _erase
+from tests.integration.test_life_motives import _visible
+from tests.integration.test_life_phase2_simulation import ready_day
+from tests.integration.test_scheduled_contact import _clock, _rows
+from tests.integration.test_work import Model, get
+from tests.integration.test_work_invitation import Choices, _revoke, allow, listings
+from tests.integration.test_work_invitation import edition as edition
+from tests.integration.test_work_invitation import motive_gap as motive_gap
+from tests.integration.test_work_invitation import private_days as private_days
+from tests.integration.test_work_invitation import route as route
+from tests.integration.test_work_invitation import yesterday as yesterday
+
+pytestmark = pytest.mark.w0_web
+REPLY = "上回那篇我只看了开头，最近我想先自己写一写。"
+NOW = "刚收拾完花盆，泡了杯茶。"
+NEXT = "没有把手的杯子留在窗台，盛满了昨晚的雨。"
+
+
+async def _web(env, route, text, *, quote=None, key="reader", sid="here"):
+    body = {"client_turn_id": key, "text": text}
+    if quote:
+        body["reply_to_message_id"] = quote
+    result = await env.client.post(f"/v1/sessions/{sid}/turns", json=body)
+    assert result.status_code == 200 and "turn.completed" in result.text, result.text
+    async with session_scope() as db:
+        turn = (await db.scalars(select(Turn).where(Turn.client_turn_id == key, Turn.window_id == sid))).one()
+        assert turn.state == "completed"
+        msg = (await db.scalars(select(Message).where(Message.turn_id == turn.id, Message.role == "user"))).one()
+        assert msg.reply_to_message_id == quote and msg.seen_at is None and msg.attention_state is None
+        # Put Web's wall-clock timestamp on the simulated life clock, leaving the
+        # actual attention, event provenance and links written by the route intact.
+        msg.created_at = route.now - timedelta(hours=1)
+        return msg.id
+
+
+async def _next(env, route, edition, monkeypatch, *, text=REPLY, sid="here", days=3):
+    approval = await allow(env, edition, expires_at=(route.now + timedelta(days=days)).isoformat())
+    monkeypatch.setattr(worker, "_MEMORY_ROUTER", Choices("draft"))
+    await worker.handle_scheduled_contact({})
+    [item] = await listings(env)
+    route.now += timedelta(hours=2)
+    _clock(monkeypatch, route.now)
+    reply = await _web(env, route, text, quote=item["message_id"])
+    route.now += timedelta(hours=22)
+    _clock(monkeypatch, route.now)
+    await _another_work(env, route, edition, monkeypatch, sid)
+    return approval, reply
+
+
+async def _another_work(env, route, edition, monkeypatch, sid):
+    monkeypatch.setattr(worker, "_MEMORY_ROUTER", route)
+    await _choose(env, route, {"action": "work", "ref": "m1"})
+    async with session_scope() as db:
+        wid = (await db.scalars(select(WorkRow.id).where(WorkRow.id != edition[0]))).one()
+    settings = worker.get_settings()
+    writer = Model(dict(action="write", text=NEXT))
+    assert await advance(settings, writer, clock=lambda: route.now)
+    ref = (await get(env, wid))["latest"]
+    assert await advance(settings, Model(dict(action="submit", ref=ref, note="这次想留住雨声")), clock=lambda: route.now)
+    work = await get(env, wid)
+    assert work["state"] == "completed", work
+    draft = await get(env, wid, f"/artifacts/{ref}")
+    assert draft["body"] == NEXT
+    await allow(env, (wid, {**edition[1], "window_id": sid, "revision": work["revision"],
+                "version": work["version"], "ref": ref, "digest": draft["digest"], "excerpt": "",
+                "expires_at": (route.now + timedelta(hours=4)).isoformat()}), key="next")
+    return wid, writer.inputs[0]
+
+
+async def test_a_web_turn_seen_by_this_role_can_inform_timing_only(logged_in, route, edition, monkeypatch):
+    mid = await _web(logged_in, route, NOW)
+    await allow(logged_in, edition)
+    [candidate] = await _rows()
+    async with session_scope() as db:
+        message = await db.get_one(Message, mid)
+        event = (await db.scalars(select(ActorEvent).where(
+            ActorEvent.type == "turn.completed", ActorEvent.causation_id == message.turn_id,
+        ))).one()
+        original = dict(event.payload)
+        for changed in (
+            {"persona_id": "someone-else"}, {"subject_id": "someone-else"}, {"window_id": "elsewhere"},
+            {"origin": "verified_source"}, {"type": "turn.stopped"},
+            {"payload": {**original, "attempt": original["attempt"] + 1}},
+            {"payload": {**original, "suppressed": True}}, {"payload": {**original, "staged": True}},
+        ):
+            async with db.begin_nested() as savepoint:
+                for field, value in changed.items():
+                    setattr(event, field, value)
+                await db.flush()
+                packet = await scheduled_contact.scheduled_input(db, candidate, route.now)
+                assert packet and "recent" not in packet.decision_context, changed
+                await savepoint.rollback()
+            await db.refresh(event)
+        # A role can see a message and deliberately stay silent.
+        message.handled_as = "ignored"
+        event.payload = {**original, "decision": "silence", "decision_hard": False, "model_status": "ok"}
+        await db.flush()
+        packet = await scheduled_contact.scheduled_input(db, candidate, route.now)
+        assert packet.decision_context["recent"] == NOW
+        await db.rollback()
+    model = Choices("draft")
+    monkeypatch.setattr(worker, "_MEMORY_ROUTER", model)
+    await worker.handle_scheduled_contact({})
+    assert model.calls[0].get("recent") == NOW
+    assert NOW not in model.prompts[1]
+    [row] = await _rows()
+    assert row.state == "sent"
+
+
+async def test_quoted_reply_survives_a_change_of_topic_only_for_the_decision(logged_in, route, edition, monkeypatch):
+    await _next(logged_in, route, edition, monkeypatch)
+    await _web(logged_in, route, NOW, key="today")
+    model = Choices("draft")
+    monkeypatch.setattr(worker, "_MEMORY_ROUTER", model)
+    await worker.handle_scheduled_contact({})
+    assert model.calls, [(r.state, r.last_gate_reasons, r.not_before, r.rejected_reason) for r in await _rows()]
+    decision, words = model.calls
+    previous, recent = decision["上次收到邀请后，对方说"], decision["后来对方说"]
+    assert previous["原话"] == REPLY and recent["原话"] == NOW
+    assert previous["当时"] < recent["当时"] < decision["now"]
+    assert NOW not in model.prompts[1] and REPLY not in model.prompts[1]
+    assert NEXT not in str(model.prompts) and "上次收到邀请后，对方说" not in words
+    assert len(await listings(logged_in)) == 2
+    async with session_scope() as db:
+        for row in await _rows():
+            binding = await db.get_one(ProactiveDraftBinding, row.id)
+            assert all(s not in str((row.reason, row.draft_text, binding.snapshot)) for s in (REPLY, NOW, NEXT))
+
+
+async def test_an_invitation_reply_must_still_be_recallable(logged_in, route, edition, monkeypatch):
+    approval, mid = await _next(logged_in, route, edition, monkeypatch)
+    await _web(logged_in, route, NOW, key="today")
+    [_, candidate] = await _rows()
+    policy = MemoryPolicy()
+
+    async def memory(_):
+        return policy
+
+    monkeypatch.setattr(invitation_context, "published_memory_policy", memory)
+    async with session_scope() as db:
+        async def decision():
+            packet = await scheduled_contact.scheduled_input(db, candidate, route.now)
+            assert packet and packet.decision_context["topic"]
+            return packet
+
+        original = await decision()
+        assert REPLY in str(original.decision_context) and NOW in str(original.decision_context)
+        assert REPLY not in str(original.references)
+        for restricted in (MemoryPolicy(max_injected_memories=0), MemoryPolicy(gist_mode="active"),
+                           MemoryPolicy(gist_mode="records")):
+            policy = restricted
+            private = await decision()
+            assert NOW not in str(private.decision_context) and REPLY not in str(private.decision_context)
+        policy = MemoryPolicy(max_injected_memories=1)
+        limited = await decision()
+        assert limited.decision_context["recent"] == NOW and REPLY not in str(limited.decision_context)
+        policy = MemoryPolicy()
+        response = await db.get_one(Message, mid)
+        parent = await db.get_one(Message, response.reply_to_message_id)
+        # Each loss is independent. Keep the latest ordinary remark in the same chat.
+        for target, field, replacement in (
+            (response, "retracted_at", route.now), (response, "memory_hidden_at", route.now),
+            (response, "context_sources", ["private"]), (response, "attachments_json", [{"file": "private"}]),
+            (response, "sender_subject_id", "unknown"), (response, "origin", "simulated"),
+            (response, "created_at", route.now - timedelta(days=policy.max_retention_days + 1)),
+            (response, "reply_to_message_id", None),
+            (parent, "delivery_confirmed_at", None), (parent, "recalled_at", route.now),
+            (parent, "text", "另一条邀请"),
+        ):
+            async with db.begin_nested() as savepoint:
+                setattr(target, field, replacement)
+                await db.flush()
+                changed = await decision()
+                assert REPLY not in str(changed.decision_context), field
+                assert changed.decision_context["recent"] == NOW and changed.references != original.references
+                await savepoint.rollback()
+            await db.refresh(target)
+        assert (await decision()).references == original.references
+        async with db.begin_nested() as savepoint:
+            response.attention_state = "missed"
+            await db.flush()
+            assert await scheduled_contact.scheduled_input(db, candidate, route.now) is None
+            await savepoint.rollback()
+        await db.refresh(response)
+        db.add(MemorySourceForgetMarker(message_id=mid, window_id="here", subject_id=logged_in.subject_id,
+                                        turn_id=response.turn_id, forgotten_at=route.now))
+        await db.flush()
+        assert REPLY not in str((await decision()).decision_context)
+        await db.rollback()
+    assert (await _revoke(logged_in, edition, approval)).status_code == 200
+    model = Choices("pass")
+    monkeypatch.setattr(worker, "_MEMORY_ROUTER", model)
+    await worker.handle_scheduled_contact({})
+    assert model.calls[0]["recent"] == NOW and REPLY not in str(model.prompts)
+
+
+@pytest.mark.parametrize("loss", ["other_chat", "expired", "before_words", "before_dispatch"])
+async def test_only_a_still_live_invitation_can_influence_sending(logged_in, route, edition, monkeypatch, loss):
+    sid = "elsewhere" if loss == "other_chat" else "here"
+    approval, mid = await _next(logged_in, route, edition, monkeypatch, sid=sid, days=1 if loss == "expired" else 3)
+
+    async def retract():
+        async with session_scope() as db:
+            (await db.get_one(Message, mid)).retracted_at = route.now
+
+    model = Choices("draft", "pass", before_words=retract if loss == "before_words" else None)
+    monkeypatch.setattr(worker, "_MEMORY_ROUTER", model)
+    await asyncio.wait_for(worker.handle_proactive_draft({}), 15)
+    if loss in {"other_chat", "expired"}:
+        assert REPLY not in str(model.prompts) and len(model.calls) == 2
+        await worker.handle_proactive_dispatch({})
+        assert (await _rows())[-1].state == "sent"
+        return
+    assert model.calls[0]["上次收到邀请后，对方说"]["原话"] == REPLY
+    assert "后来对方说" not in model.calls[0]
+    if loss == "before_words":
+        assert len(model.calls) == 1
+    else:
+        assert len(model.calls) == 2
+        assert (await _revoke(logged_in, edition, approval)).status_code == 200
+    await worker.handle_proactive_dispatch({})
+    [sent, candidate] = await _rows()
+    assert sent.state == "sent" and candidate.state == "candidate" and not candidate.delivery_operation_id
+    assert not candidate.draft_text
+    assert not any(item["id"] != edition[0] for item in await listings(logged_in))
+    route.now += timedelta(minutes=2)
+    _clock(monkeypatch, route.now)
+    await worker.handle_scheduled_contact({})
+    assert not model.decisions and REPLY not in model.prompts[-1]
+    assert (await _rows())[-1].state == "rejected"
+
+
+async def test_a_month_of_private_life_between_two_invitations(
+    logged_in, route, motive_gap, yesterday, edition, monkeypatch,
+):
+    """Fixed choices test what can happen, including 27 days with no conversation."""
+    env = logged_in
+    settings = worker.get_settings()
+    first = route.now  # the first motive was saved the previous day
+    grant = await allow(env, edition, expires_at=(first + timedelta(days=31)).isoformat())
+    monkeypatch.setattr(worker, "_MEMORY_ROUTER", Choices("draft"))
+    await worker.handle_scheduled_contact({})
+    [entry] = await listings(env)
+    route.now += timedelta(hours=2)
+    _clock(monkeypatch, route.now)
+    response = "这几天我一直在赶稿，等到下个月，我也许就能有空多读一点了。"
+    await _web(env, route, response, quote=entry["message_id"])
+
+    async def messages():
+        async with session_scope() as db:
+            return list(await db.scalars(select(Message.id).order_by(Message.sequence)))
+
+    pause = "/v1/life/observations/contact-pause"
+    assert (await env.client.put(pause, json={"paused": True})).status_code == 200
+    before = await messages()
+    monkeypatch.setattr(worker, "_MEMORY_ROUTER", route)
+    thought = "想写写旧柜子里的其他杯碟"
+    revised = "想再写一回那只杯子，这回把它放在雨里"
+    choices = {
+        10: {"decision": "remember_motive", "note": thought, "basis": []},
+        19: {"decision": "revise_motive", "ref": "m1", "note": revised, "basis": ["m1"]},
+    }
+    for day in range(3, 30):
+        route.now = first + timedelta(days=day - 2)
+        _clock(monkeypatch, route.now)
+        await ready_day(settings, env, route.now.date(), "Asia/Shanghai")
+        packet = await motive_gap(choices.get(day, {"decision": "pass", "basis": []}), advance=False)
+        assert response not in packet
+        await worker.handle_scheduled_contact({})
+        assert await messages() == before
+    assert revised in await _visible(env)
+    assert (await env.client.put(pause, json={"paused": False})).status_code == 200
+    route.now = first + timedelta(days=28)
+    _clock(monkeypatch, route.now)
+    wid, materials = await _another_work(env, route, edition, monkeypatch, "here")
+    assert revised in materials["授权材料"] and response not in str(materials)
+    today = "新稿我能看一眼吗？"
+    await _web(env, route, today, key="next-month")
+    choice = Choices("draft")
+    monkeypatch.setattr(worker, "_MEMORY_ROUTER", choice)
+    await worker.handle_scheduled_contact({})
+    decision, words = choice.prompts
+    assert response in decision and today in decision
+    assert all(s not in words for s in (response, today, revised, thought, NEXT))
+    assert len(await listings(env)) == 2
+    assert (await _revoke(env, edition, grant)).status_code == 200
+    assert [item["id"] for item in await listings(env)] == [wid]
+    await _erase(env, route, yesterday)
+    assert not await listings(env)

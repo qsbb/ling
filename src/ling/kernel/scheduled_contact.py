@@ -508,7 +508,6 @@ def _message_topic(message: Message) -> str:
 
 async def _scoped_topics(
     db: AsyncSession, window: Window, subject: Subject, now: datetime, *, reference: str | None = None,
-    latest_only: bool = False,
 ) -> dict[str, str]:
     # The independently available basis must already be known in this exact private
     # conversation. Mere actor intent or public-looking paraphrase is not an invitation.
@@ -524,8 +523,7 @@ async def _scoped_topics(
         if kind != "message" or not sep or not source_id:
             return {}
         query = query.where(Message.id == source_id)
-    # When judging timing, a skipped latest message must not revive an older one.
-    known = list(await db.scalars(query.order_by(Message.sequence.desc()).limit(1 if latest_only else 3)))
+    known = list(await db.scalars(query.order_by(Message.sequence.desc()).limit(3)))
     result = {}
     for item in known:
         if (
@@ -536,7 +534,7 @@ async def _scoped_topics(
             continue
         token = _message_topic(item)
         if reference is None or token == reference:
-            result[token] = item.text if latest_only else item.text[:160]
+            result[token] = item.text[:160]
     return result
 
 
@@ -933,10 +931,12 @@ async def _invitation_input(
     db: AsyncSession, row: ProactiveOpportunity, window: Window, person: Subject,
     now: datetime, timezone: str, inbound_version: int,
 ) -> ActivityDraftInput | None:
-    """Only the decision sees the latest words. The composer gets the approved excerpt, if any."""
+    """Only deliberation sees the conversation. The composer gets the approved excerpt, if any."""
     from ling.kernel.work.invitation import authorized
+    from ling.kernel.work.invitation_context import conversation
 
-    edition = await authorized(db, get_settings(), row, now, lock=True)
+    settings = get_settings()
+    edition = await authorized(db, settings, row, now, lock=True)
     if edition is None or row.not_before is None:
         return None
     recipient = (normalize_display_name(person.display_name) or "")[:24] if person.trust_level != "stranger" else ""
@@ -949,15 +949,16 @@ async def _invitation_input(
         "now": now.astimezone(zone).isoformat(), "expires_at": row.expires_at.astimezone(zone).isoformat(),
         "recipient": recipient, "topic": edition.topic,
     }
-    recent = await _scoped_topics(db, window, person, now, latest_only=True)
-    if recent:
-        decision["recent"] = next(iter(recent.values()))
+    context, refs = await conversation(
+        db, settings, window, person, edition.work.source["inspiration"]["persona"], now, zone, inbound_version,
+    )
+    decision.update(context)
     # A later choice needs a fresh occasion and the same reader. Do not store chat text.
-    binding = [material, opportunity_source(row), inbound_version, list(recent), row.not_before.isoformat(),
+    binding = [material, opportunity_source(row), inbound_version, refs, row.not_before.isoformat(),
                row.expires_at.isoformat()]
-    context = hashlib.sha256(json.dumps(binding, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+    fingerprint = hashlib.sha256(json.dumps(binding, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
     return ActivityDraftInput(
-        {"action": row.id, "context": context, "agenda_control": await _control_revision(db, row.actor_id)},
+        {"action": row.id, "context": fingerprint, "agenda_control": await _control_revision(db, row.actor_id)},
         material, decision_context=decision,
     )
 

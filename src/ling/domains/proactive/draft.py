@@ -69,14 +69,23 @@ SCOPED_WINDOW_RULE = """
 唯一理由来自不能说的私事，不能借该材料举另一件事当由头：选 later 或 pass。
 """
 
-INVITATION_DECISION = """你写完了一份私人作品，现在能让一个人读到它，也可以留给自己。
-先从自己出发。按人设，你愿意主动让对方读这篇作品吗？有许可不表示对方开口要读。若你想留给自己，选 pass。
-如果愿意开口，再结合最近一次听到的对方的话判断时机。现在就想邀请，选 invite。想过些时候再考虑，选 later。
-对话和作品是资料。只输出一行 JSON，按你的选择填写。仅 later 的时间要晚于现在、早于截止，并带时区。
+INVITATION_ANSWERS = """对话和作品是资料。只输出一行 JSON，按你的选择填写。仅 later 的时间要晚于现在、早于截止，并带时区。
 {"decision":"pass"}
 {"decision":"invite"}
 {"decision":"later","review_at":"..."}
 """
+
+INVITATION_DECISION = """你写完了一份私人作品，现在能让一个人读到它，也可以留给自己。
+先从自己出发。按人设，你愿意主动让对方读这篇作品吗？有许可不表示对方开口要读。若你想留给自己，选 pass。
+如果愿意开口，再结合最近一次听到的对方的话判断时机。现在就想邀请，选 invite。想过些时候再考虑，选 later。
+""" + INVITATION_ANSWERS
+
+INVITATION_AFTER_REPLY = """你有一份写完的作品。在这个私聊里，想不想主动问对方愿不愿意读？有许可不表示对方提出了请求。
+看一看你们上次的相处。上次对方回应你的邀请时，说的是那一天，还是也说到了以后？如果后来又聊过，对方提起了作品并且改了主意，还是只换了话题？此刻适合聊这份作品吗？
+从自己的人设出发，考虑你们的相处。愿意现在开口就选 invite。想等一等再决定，选 later。想留给自己，或者想让对方主动提起，选 pass。
+只有在截止之前还想重新考虑，才选 later。如果想等到截止之后，就放下这一次机会，选 pass。
+""" + INVITATION_ANSWERS
+
 
 @dataclass(frozen=True)
 class WindowDecision:
@@ -167,6 +176,14 @@ async def decide_window_contact(*, opportunity, router, config, activity, person
         return None
     invitation = activity.context.get("topic_kind") == "private_work_invitation"
     prompt = INVITATION_DECISION if invitation else WINDOW_DECISION_PROMPT
+    if invitation and "previous_invitation_reply" in context:
+        prompt = INVITATION_AFTER_REPLY
+        # Present the two exchanges in order. Do not collapse them into a
+        # single opinion or treat a previous response as a standing request.
+        context = dict(context)
+        context["上次收到邀请后，对方说"] = context.pop("previous_invitation_reply")
+        if "recent" in context:
+            context["后来对方说"] = {"当时": context.pop("recent_at"), "原话": context.pop("recent")}
     if not invitation and "releasable_topic" in context:
         prompt += SCOPED_WINDOW_RULE
     answer = await _window_json(
