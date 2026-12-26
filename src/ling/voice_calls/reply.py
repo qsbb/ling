@@ -105,7 +105,7 @@ class CallReply:
         try:
             if out.active and phrase.action and not phrase.text:
                 await self.media.check(out)
-                await self.media.cue(out, phrase.action, 0)
+                await self.media.cue(out, phrase.action, 0, silent=True)
             result = await self.media.render(out, phrasing(phrase))
             return result.text
         finally:

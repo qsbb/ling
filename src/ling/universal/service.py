@@ -465,6 +465,11 @@ async def claim(db, settings, ep):
     )
     for op in rows:
         ctx = op.context
+        if ctx.get("voice_call"):
+            # The bound media socket is the only sender, including cancels and status.
+            if op.state in SENT and op.expires <= now:
+                op.state = "unknown"
+            continue
         if op.state in PENDING and (op.expires <= now or not ep.ready):
             end_call(op, "expired")
         if op.state in SENT and op.expires <= now:
@@ -556,10 +561,11 @@ async def audio_message(db, op):
     return None
 
 
-async def receipt(db, settings, ep, body: Receipt):
+async def receipt(db, settings, ep, body: Receipt, *, voice_call: str | None = None):
     op = await db.get(Call, body.operation_id, populate_existing=True)
     require(op and op.endpoint == ep.id and body.generation == ep.generation)
     ctx = op.context
+    require(ctx.get("voice_call") == voice_call)
     if op.generation != ep.generation:
         require(
             op.state == "unknown"

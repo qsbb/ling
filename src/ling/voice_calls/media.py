@@ -155,7 +155,7 @@ class Media:
     async def checkpoint(self, output: Output) -> None:
         await evidence.checkpoint(self.state.secret_box, self.call.id, output)
 
-    async def cue(self, output: Output, action: str, start: int) -> None:
+    async def cue(self, output: Output, action: str, start: int, *, silent: bool = False) -> None:
         """Only an authorized live endpoint can supply gesture options."""
 
     async def open_output(
@@ -320,6 +320,9 @@ class Media:
     async def control(self, event: Control) -> None:
         raise ProtocolError("input_forbidden")
 
+    async def renewed(self) -> None:
+        """A live endpoint may have pending actions to revalidate."""
+
     async def _watch(self) -> None:
         while not self.closing.is_set():
             await asyncio.sleep(1)
@@ -327,6 +330,7 @@ class Media:
                 return
             async with asyncio.timeout(5):
                 await renew(self.ws, self.call.id)
+                await self.renewed()
                 out = self.current
                 if out and out.active and out.verify_attempt:
                     try:

@@ -14,6 +14,7 @@ from ling.contracts.voice_calls import (
     AudioPacket,
     ClientError,
     Control,
+    CueReceipt,
     Hold,
     InputText,
     Mute,
@@ -28,6 +29,7 @@ from ling.kernel.turn_settlement import TurnSourceChanged
 from ling.ports.speech import AsrEvent
 from ling.voice_calls import evidence
 from ling.voice_calls.access import Target
+from ling.voice_calls.cues import CueBook
 from ling.voice_calls.decisions import Decision, Occasion, boundaries, choose, recent
 from ling.voice_calls.listening import Microphone
 from ling.voice_calls.media import Media, ProtocolError
@@ -77,7 +79,7 @@ class LiveCall(Media):
         self._speaker: asyncio.Task[None] | None = None
         self._planning: asyncio.Task[None] | None = None
         self._recognizers: set[asyncio.Task[None]] = set()
-        self._gestures: dict[str, str] = {}
+        self.cues = CueBook(self)
 
     async def _check(self) -> None:
         if self.closing.is_set():
@@ -99,15 +101,14 @@ class LiveCall(Media):
             occasion,
             target=self.target,
             router=self.state.router,
-            gestures=self._gestures,
+            gestures=self.cues.labels(activity=occasion in ("open", "quiet")),
             check=self._check,
             cancelled=lambda: self._stale(epoch),
             facts=facts,
         )
 
     async def begin(self, ready: Ready) -> None:
-        if ready.resources and not self.target.endpoint:
-            raise ProtocolError("invalid_resource")
+        await self.cues.prepare(ready.resources)
         await self.state.chat_runtime(self.state.settings, self.state.router).refresh()
         epoch = self._epoch
         answer = await self._decide("open", epoch, {"麦克风": self.call.mic})
@@ -174,6 +175,7 @@ class LiveCall(Media):
         entry, self._listening = self._listening, None
         if entry:
             await self.send("listen.end", listen_id=entry.id, mic_id=entry.mic)
+            await self.cues.end_listen(entry.id)
         return entry
 
     async def _mute(self, error: str = "") -> None:
@@ -228,8 +230,23 @@ class LiveCall(Media):
 
         self.fork(check_silence())
 
+    async def cue(self, output: Output, action: str, start: int, *, silent: bool = False) -> None:
+        await self.cues.issue(output, action, start, silent=silent)
+
+    async def close_output(self, output: Output) -> None:
+        if output.state not in ("completed", "silent"):
+            await self.cues.stop(output)
+        await super().close_output(output)
+
+    async def renewed(self) -> None:
+        await self.cues.watch()
+
     async def control(self, event: Control) -> None:
-        if isinstance(event, InputText):
+        if isinstance(event, CueReceipt):
+            await self.cues.receive(event)
+        elif isinstance(event, ClientError) and event.scope == "cue":
+            await self.cues.stop()
+        elif isinstance(event, InputText):
             self._new_epoch()
             await self._end_listen()
             self._submit(
@@ -354,7 +371,7 @@ class LiveCall(Media):
             try:
                 if number < self._accepted:
                     out.seal("interrupted")
-                reply = CallReply(self, out, item.source, item.hint, self._gestures)
+                reply = CallReply(self, out, item.source, item.hint, self.cues.labels())
                 turn = await reply.receive(item.text)
                 await self.send(
                     "input.accepted",
@@ -396,7 +413,13 @@ class LiveCall(Media):
         owner = dict(actor_id=self.call.actor_id, window_id=wid, turn_id=f"{self.call.id}:e{epoch}")
 
         async def valid() -> None:
-            if self._stale(epoch) or (entry and self._listening is not entry):
+            # Once the greeting is audible, a backchannel can resume it on the same cursor.
+            audible = self.current and self.current.kind == "initiative" and self.current.sent
+            if (
+                self.closing.is_set()
+                or (not audible and self._stale(epoch))
+                or (entry and self._listening is not entry)
+            ):
                 raise TurnSourceChanged
             if not await lease.extend(**owner):
                 raise TurnSourceChanged
@@ -426,7 +449,7 @@ class LiveCall(Media):
                 try:
                     if phrase.action and not phrase.text:
                         await self.check(out)
-                        await self.cue(out, phrase.action, 0)
+                        await self.cue(out, phrase.action, 0, silent=True)
                     played = await self.render(out, phrasing(phrase))
                     if played.text:
                         async with session_scope() as db:
@@ -452,6 +475,7 @@ class LiveCall(Media):
                 self._speaker = None
 
     async def drain(self) -> None:
+        await self.cues.stop()
         if self._speaker and self._speaker is not asyncio.current_task():
             with contextlib.suppress(TimeoutError):
                 await asyncio.wait_for(asyncio.shield(self._speaker), 8)
