@@ -95,6 +95,7 @@ export function reason(code: string): string {
     asr_unavailable: '识别服务暂不可用，已关麦。可以打字或重新打开麦克风。',
     voice_unavailable: '声线暂不可用，请检查服务状态和用量。',
     audio_gap: '上行音频不连续，已关麦。可以重新打开麦克风。',
+    private_chat_required: '这条指令未执行。请在网页私聊中操作，通话可以继续。',
     output_failed: '这次回复没能播出。',
     playback_timeout: '播放超时，这段语音已停止。',
     timeout: '等待通话服务超时。',

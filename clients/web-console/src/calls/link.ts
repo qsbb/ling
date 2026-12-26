@@ -246,6 +246,7 @@ export class CallLink {
       return;
     }
     if (type === 'input.accepted') {
+      if (this.view.note === reason('private_chat_required')) this.show({ note: '' });
       this.options.refresh?.();
       return;
     }

@@ -190,6 +190,17 @@ it('模拟麦克风静音释放轨道，重新打开从新流的第一包开始'
   send('transcript',{listen_id:'l',utterance_id:'u',revision:1,text:'未经允许的字幕',final:false});
   await captureScreen('mic');
   expect(await page.getByText('未经允许的字幕').count()).toEqual(0);
+  send('listen.end',{listen_id:'l'});
+  send('output.open',{output_id:1,kind:'reply'});
+  send('error',{scope:'output',code:'private_chat_required',output_id:1,retryable:false});
+  send('settled',{output_id:1,state:'failed',confirmed_until:0});
+  const privateHint = page.getByText(/这条指令未执行/);
+  await privateHint.waitFor({timeout:3000});
+  expect(await tracks()).toEqual(['live']);
+  send('output.open',{output_id:2,kind:'reply'});
+  send('input.accepted',{input_id:'next',source:'asr'});
+  await privateHint.waitFor({state:'hidden',timeout:3000});
+  send('settled',{output_id:2,state:'completed',confirmed_until:0});
   await button('静音').click();
   await expect.poll(tracks).toEqual(['ended']);
   await button('开麦').click();

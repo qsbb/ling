@@ -612,7 +612,12 @@ async def receive_input(
     # --- 接话决策：确定性硬规则优先，模型只在弹性区间参与 ---
     forget = parse_forget_request(text) if window.visibility in {"subject_private", "window_private"} else None
     if body.verify_device and (forget is not None or text.lstrip().startswith("/")):
-        raise LingError(ErrorCode.forbidden, "设备输入仅用于对话", status_code=403)
+        raise LingError(
+            ErrorCode.forbidden,
+            "设备输入仅用于对话",
+            status_code=403,
+            detail="private_chat_required" if body.live_reply is not None else None,
+        )
     if forget is None:
         from ling.kernel.private_interaction import can_share_dialogue
 

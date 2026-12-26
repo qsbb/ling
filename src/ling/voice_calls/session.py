@@ -10,7 +10,8 @@ from typing import Literal
 
 from fastapi import WebSocket
 
-from ling.contracts.v1 import Origin
+from ling.contracts.errors import LingError
+from ling.contracts.v1 import ErrorCode, Origin
 from ling.contracts.voice_calls import (
     UP_HZ,
     AudioPacket,
@@ -408,7 +409,21 @@ class LiveCall(Media):
                 if number < self._accepted:
                     out.seal("interrupted")
                 reply = CallReply(self, out, item.source, item.hint, self.cues.labels())
-                turn = await reply.receive(item.text)
+                try:
+                    turn = await reply.receive(item.text)
+                except LingError as exc:
+                    # Reject the command, keeping actual access revocations terminal.
+                    if exc.code != ErrorCode.forbidden or exc.detail != "private_chat_required":
+                        raise
+                    out.seal("failed")
+                    await self.send(
+                        "error",
+                        scope="output",
+                        output_id=out.id,
+                        code=exc.detail,
+                        retryable=False,
+                    )
+                    return
                 await self.send(
                     "input.accepted",
                     input_id=item.input_id,

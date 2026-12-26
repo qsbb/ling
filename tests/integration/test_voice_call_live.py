@@ -791,3 +791,39 @@ async def test_continued_speech_before_first_audio_keeps_the_floor(
     expected = SECOND if followup == "correction" else FIRST
     assert [phrase.text for _, phrase, _ in speech] == [expected]
     assert history_items[-1] == ("actor", expected)
+
+
+async def test_private_commands_fail_only_their_own_output(logged_in, speech, asr):
+    env = logged_in
+    wid, ticket, _ = await setup(env, mic=True, captions=False)
+    async with serving(env.app) as host, media_socket(env, host, ticket) as ws:
+        cursor = AudioCursor((await handshake(ws, ticket, mic=True))["mic_id"])
+        await send(ws, "input.text", event_id="cmd", text="/reset")
+        for source in ("text", "asr"):
+            if source == "asr":
+                await say(ws, asr, cursor, "请忘记我的住址。")
+                await receive(ws, "listen.start")
+                await receive(ws, "listen.end")
+            rejected = (await receive(ws, "output.open"))["output_id"]
+            assert await receive(ws, "error") == {
+                "type": "error",
+                "scope": "output",
+                "output_id": rejected,
+                "code": "private_chat_required",
+                "retryable": False,
+            }
+            assert (await receive(ws, "settled"))["state"] == "failed"
+        assert await history(wid) == [] and not speech
+        await say(ws, asr, cursor, "周日见吗？", utterance="u2")
+        await receive(ws, "listen.start")
+        await receive(ws, "listen.end")
+        out = (await receive(ws, "output.open"))["output_id"]
+        assert (await receive(ws, "input.accepted"))["source"] == "asr"
+        await part(ws, out)
+        await part(ws, out, 480)
+        await receive(ws, "output.end")
+        await send(ws, "playback", output_id=out, state="done", played_until=960)
+        assert (await receive(ws, "settled"))["state"] == "completed"
+        await hangup(ws)
+    assert len(speech) == 2
+    assert await history(wid) == [("user", "周日见吗？"), ("actor", FIRST + SECOND)]
