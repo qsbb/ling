@@ -193,8 +193,9 @@ async def read_day_focus(
     )
     if data.get("calendar") != current.snapshot:
         return None
-    reservations = await t.load_commitment_anchors(
+    reservations = await t.load_personal_commitment_anchors(
         db, actor_id=actor_id, window_start=plan.window_start_at, window_end=plan.window_end_at,
+        subject_id=None,
     )
     if data.get("reservations") != _reservations(reservations):
         return None
