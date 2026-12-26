@@ -88,11 +88,18 @@ function SelectedDay({ data, selected, entries, editing, edit, exception }: {
       ? '当天时间轴待更新' : '当天时间轴尚未生成'}</p> : null}
     {entries.length ? <ul className="cal-items">{entries.map(item => {
       const schedule = item.schedule_id ? rules.get(item.schedule_id) : undefined;
+      // 同一份课表当天有多节、单节叠加多次调整时，保留每节的来由。
+      const ids = item.adjustment_ids;
+      const change = ids?.length === 1 && data.adjustments?.find(a => a.id === ids[0] && a.schedule_id === item.schedule_id);
+      const summarized = schedule && change && !entries.some(e => e !== item && e.schedule_id === schedule.id)
+        && note?.some(text => text.includes(schedule.title) && text.includes(change.source)
+          && ((item.explanation && text.includes(item.explanation))
+            || (change.action === 'move' && item.origin_day && text.includes(item.origin_day))));
       return <li key={entryKey(item)}>
-        <CalendarEntryText item={item} day={selected} zone={data.display_timezone} />
+        <CalendarEntryText item={item} day={selected} zone={data.display_timezone} showExplanation={!summarized} />
         <div className="cal-actions">
           {item.schedule_id ? schedule && <>
-            <small>{schedule.title}</small>
+            {!summarized && <small>{schedule.title}</small>}
             <button type="button" className="cal-text" disabled={editing}
               onClick={() => edit({action: 'adjust', schedule, entry: item})}>调整这一次</button>
           </> : item.kind === 'weekly' ? <>

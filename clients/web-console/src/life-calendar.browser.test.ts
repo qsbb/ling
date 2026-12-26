@@ -60,12 +60,19 @@ const call: CalendarEntry = {
 };
 const moved: CalendarEntry = {
   ...lesson, date_start: NEXT, date_end: NEXT, display_dates: [NEXT], occurrence_day: NEXT,
+  adjustment_ids:['transfer'], explanation:`从 ${DAY} 调至 ${NEXT}`,
   start_at: NEXT + 'T09:00:00+08:00', end_at: NEXT + 'T10:30:00+08:00', conflict: true, overridden: true,
 };
 const calendar: LifeCalendar = {
   month: '2027-03-01', display_today: DAY, actor_today: DAY, display_timezone: ZONE, actor_timezone: ZONE,
   skipped: {}, rules: [], schedules: [school], day_notes: {[DAY]: ['本周按春季课表上课']}, adjustments: [],
   plan_states: {[DAY]: 'ready'}, entries: [lesson, call],
+};
+const transferred: LifeCalendar = {
+  ...calendar, entries: [moved, call],
+  day_notes: {...calendar.day_notes, [NEXT]: [`春季课表 · 由 ${DAY} 调至 ${NEXT}，调动通知`]},
+  adjustments: [{id:'transfer', schedule_id:school.id, action:'move', scope:'organization', date_start:DAY,
+    date_end:DAY, slot_id:'lab', target_day:NEXT, source:'调动通知'}],
 };
 const focus = '今天先冲洗照片，晚一点再看选片。';
 const timeline = {
@@ -333,12 +340,14 @@ it('统一放假可以暂停教学周，个人半天假按选定时段扣除，�
 }, TIMEOUT);
 
 it('修改已调动的课程按实际日期和实例，撤销同时恢复两天，过期预览须重读', async () => {
-  const {commands, failures} = await open(1440, false, {...calendar, entries:[moved, call], adjustments:[
-    {id:'transfer', schedule_id:school.id, action:'move', scope:'organization', date_start:DAY, date_end:DAY,
-      slot_id:'lab', target_day:NEXT, source:'调动通知'},
-  ]});
+  const {commands, failures} = await open(1440, false, transferred);
   await button(NEXT).click();
+  const selected = await page.locator('.cal-selected').innerText();
+  expect(selected).toContain('调动通知');
+  expect(selected.match(new RegExp(DAY, 'g'))).toHaveLength(1);
+  expect(selected.match(/春季课表/g)).toHaveLength(1);
   await button('调整这一次').click();
+  expect(await page.locator('.cal-editor').innerText()).toContain(moved.explanation);
   expect(await page.getByLabel('调整方式').locator('option').allTextContents()).toEqual(['修改本次安排', '跳过本次']);
   await page.getByLabel('改地点').check();
   await page.getByLabel('地点', {exact:true}).fill('');
@@ -369,6 +378,15 @@ it('修改已调动的课程按实际日期和实例，撤销同时恢复两天�
   await button('重新读取月历').click();
   await button('撤销这次调整').waitFor();
   expect(commands).toHaveLength(4);
+}, TIMEOUT);
+
+it('同一课表当天还有其他课时，单独标明调入的那一节来自哪天', async () => {
+  const regular: CalendarEntry = {...call, title:'常规课', kind:'weekly', schedule_id:school.id, slot_id:'art'};
+  await open(375, false, {...transferred, entries:[moved, regular]});
+  await button(NEXT).click();
+  const rows = page.locator('.cal-selected li');
+  expect(await rows.filter({hasText:moved.title}).innerText()).toContain(moved.explanation);
+  expect(await rows.filter({hasText:regular.title}).innerText()).not.toContain(DAY);
 }, TIMEOUT);
 
 it('通知重复时预览提供已处理回执，停用另需一次确认', async () => {

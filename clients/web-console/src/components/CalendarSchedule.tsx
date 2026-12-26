@@ -6,7 +6,9 @@ import { adjustmentLabel, entryTime, rangeLabel, WEEKDAYS, weekday } from '../li
 import { adjustmentTitle, buildScheduleCommand, type ScheduleEdit } from '../life/calendarSchedule';
 import { AdjustmentFields, ScheduleFields } from './CalendarFields';
 
-export function CalendarEntryText({ item, day, zone }: { item: CalendarEntry; day: string; zone: string }) {
+export function CalendarEntryText({ item, day, zone, showExplanation = true }: {
+  item: CalendarEntry; day: string; zone: string; showExplanation?: boolean;
+}) {
   const time = entryTime(item, day, zone);
   const extra = [
     item.teaching_week && `第 ${item.teaching_week} 教学周`,
@@ -19,7 +21,7 @@ export function CalendarEntryText({ item, day, zone }: { item: CalendarEntry; da
     </div>
     <strong>{item.title}</strong>
     {extra && <small>{extra}</small>}
-    {item.explanation && <small>{item.explanation}</small>}
+    {showExplanation && item.explanation && <small>{item.explanation}</small>}
   </div>;
 }
 
