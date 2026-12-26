@@ -651,3 +651,43 @@ def test_identical_visual_observations_drop_the_frame_and_tree_only_for_the_same
     assert not other.unchanged and data == png.replace(
         changed.frame.frame_id.encode(), other.frame.frame_id.encode()
     )
+
+
+@pytest.mark.parametrize("kind", ["click", "drag", "scroll", "invoke"])
+def test_only_a_target_change_can_support_a_new_attempt_after_an_input(kind):
+    canvas = Image.new("RGB", (320, 200), "white")
+    projection, _ = encode(canvas, (-640, 15), (40, 20, 240, 150))
+    target = c.Target(
+        target_ref="button", state_ref="before", role="Button", name="保存", actions=["invoke"]
+    )
+    old = Scene(
+        "map",
+        [target],
+        nodes={"button": object()},
+        image=canvas,
+        origin=(-640, 15),
+        projection=projection,
+    )
+    point = c.Point(x=45, y=40)
+    action = {
+        "click": c.Click(kind="click", point=point),
+        "drag": c.Drag(kind="drag", points=[point, c.Point(x=225, y=40)]),
+        "scroll": c.Scroll(kind="scroll", point=point, ticks=1),
+        "invoke": c.Invoke(kind="invoke", target_ref="button"),
+    }[kind]
+    driver = object.__new__(WindowsSurface)
+    fresh = replace(old, image=canvas.copy(), projection=None)
+    driver.capture = lambda _: fresh
+    fresh.image.putpixel((310, 4), (0, 0, 0))
+    assert driver._verify(old, None, action, lambda: True) == ("unknown", "")
+    if kind == "invoke":
+        fresh.targets = [target.model_copy(update={"state_ref": "saved"})]
+        proof = "control_changed"
+    else:
+        fresh.image.putpixel((158 if kind == "drag" else 85, 60), (0, 0, 0))
+        proof = "scene_changed"
+        fresh.origin = (0, 0)
+        assert driver._verify(old, None, action, lambda: True) == ("unknown", "")
+        fresh.origin = old.origin
+    assert driver._verify(old, None, action, lambda: True) == ("observed", proof)
+    assert driver._verify(old, None, action, lambda: False) == ("unknown", "")

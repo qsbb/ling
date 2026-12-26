@@ -580,7 +580,8 @@ class WindowsSurface:
             != {t.target_ref for t in after.targets if t.actions}
         ):
             return "observed", "control_changed"
-        if old.image and after.image and old.image.tobytes() != after.image.tobytes():
+        # A clock, caret or animation elsewhere cannot settle this operation.
+        if isinstance(action, c.Click | c.Drag | c.Scroll) and old.pixel_change(after, action):
             return "observed", "scene_changed"
         # Even an apparently unchanged application can finish a slow write after this call.
         return "unknown", ""

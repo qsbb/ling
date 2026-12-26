@@ -539,3 +539,54 @@ async def test_handover_revise_then_review_preserves_new_place(logged_in, tmp_pa
     finally:
         await asyncio.to_thread(surface.close)
     verify(tmp_path, handover=True)
+
+
+async def test_slow_click_and_unrelated_clock_need_fresh_evidence_before_continuing(
+    logged_in, tmp_path, monkeypatch
+):
+    allow_test_vision(monkeypatch)
+    router = FerryModel()
+    surface = Browser(tmp_path, "canvas&reverse", original=(FIXTURES / "ferry.html").resolve())
+    deferred = []
+
+    def defer(handle, action, points, allowed):
+        assert allowed() and not deferred
+        deferred.append((handle, action, points))
+
+    def clock(handle):
+        picture, origin = surface._image(handle)
+        if deferred:
+            picture.putpixel((1, 1), (220, 50, 96))
+        return picture, origin
+
+    surface.native.pointer = defer
+    surface.native.capture = clock
+    try:
+        async with linked(logged_in, surface, tmp_path, router, frames=True) as (wire, socket):
+            status = await wire.status()
+            await wire.grant(mode="operate", vision_model=status["vision_model"]["key"])
+            run = await wire.start(
+                goal="给东岸渡口标记一次并保存副本", check="artifact", value=None
+            )
+            uncertain = await done(wire, run)
+            assert uncertain["decision"]["kind"] == "uncertain", uncertain
+            assert len(deferred) == 1 and not surface.actions and len(router.requests) == 3
+            assert not list(tmp_path.glob("*.json"))
+            # The original input finally takes effect. The next turn must see it.
+            await asyncio.to_thread(surface._pointer, *deferred[0], lambda: True)
+            response = await wire.command(
+                uncertain, "approve", decision_id=uncertain["decision"]["id"]
+            )
+            assert response.is_success
+            ready = await done(wire, run)
+            assert ready["decision"]["kind"] == "review", ready
+            assert [a["kind"] for a in surface.actions] == ["click", "invoke", "invoke"]
+            verify(tmp_path)
+            assert (
+                await wire.command(ready, "approve", decision_id=ready["decision"]["id"])
+            ).is_success
+            assert (await done(wire, run))["outcome"] == "achieved"
+            assert len(deferred) == 1
+    finally:
+        await asyncio.to_thread(surface.close)
+    verify(tmp_path)

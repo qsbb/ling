@@ -200,6 +200,23 @@ class Scene:
             pixels.digest(),
         )
 
+    def pixel_change(self, fresh: Scene, action: c.Click | c.Drag | c.Scroll) -> bool | None:
+        """Only compare the actual gesture in the same physical window geometry."""
+        if (
+            not self.image
+            or not fresh.image
+            or not self.projection
+            or self.origin != fresh.origin
+            or self.surface_ref != fresh.surface_ref
+            or self.image.size != fresh.image.size
+            or self.image.mode != fresh.image.mode
+        ):
+            return None
+        for box in self.footprint(action):
+            if self.image.crop(box).tobytes() != fresh.image.crop(box).tobytes():
+                return True
+        return False
+
     def unchanged(self, fresh: Scene, action: c.Action) -> bool:
         """Recheck the dependency of this input, not an unrelated status bar clock."""
         if (
@@ -212,18 +229,12 @@ class Scene:
             if (
                 not self.image
                 or not fresh.image
-                or self.origin != fresh.origin
-                or self.image.size != fresh.image.size
                 or self.truncated != fresh.truncated
                 or self.active_controls() != fresh.active_controls()
                 or (self.truncated and self.image.tobytes() != fresh.image.tobytes())
-                or not self.projection
             ):
                 return False
-            for box in self.footprint(action):
-                if self.image.crop(box).tobytes() != fresh.image.crop(box).tobytes():
-                    return False
-            return True
+            return self.pixel_change(fresh, action) is False
         old, new = self.target(action.target_ref), fresh.target(action.target_ref)
         return old.state_ref == new.state_ref and action.kind in new.actions
 
