@@ -837,8 +837,7 @@ def resolve_anchor_conflicts(
        （完全落在 D 外的锚点直接丢弃：它不属于这一天。）
     2. **同级硬约定冲突：两边都留**、两边都带 ``needs_review``，冲突清单里
        记下两个来源 id。不让代码或模型选一个"赢家"，履约由各自状态机解决。
-       完全同一区间的两条视为同一条约定的两种来源，**不报冲突**（否则每晚
-       都会因为同一件事被记一次）。
+       只有同一来源重复投影的同一区间才合并。同刻的独立约定仍须分别履约。
     3. **承诺 × 预计睡眠：保留承诺**，预计睡眠缩短/分裂并标 ``routine_conflict``；
        若剩余睡眠 < :data:`MIN_SLEEP_MINUTES` 再加 ``needs_review``。
        承诺本身既不动、也不带冲突码——"睡眠下限"不能当成暗中撤销承诺的理由。
@@ -857,6 +856,7 @@ def resolve_anchor_conflicts(
 
     sleep_inputs: list[Anchor] = []
     hard: list[Anchor] = []
+    known: set[tuple[str, datetime, datetime]] = set()
     for anchor in anchors:
         start = _aware(anchor.start_at)
         end = _aware(anchor.end_at)
@@ -870,6 +870,10 @@ def resolve_anchor_conflicts(
         clipped_end = min(end, _aware(window_end))
         if clipped_start >= clipped_end:
             continue
+        key = (anchor.source_id, clipped_start, clipped_end)
+        if anchor.source_id and key in known:
+            continue
+        known.add(key)
         hard.append(
             anchor
             if (clipped_start, clipped_end) == (start, end)
@@ -880,8 +884,6 @@ def resolve_anchor_conflicts(
     for index in range(len(hard)):
         for other in range(index + 1, len(hard)):
             left, right = hard[index], hard[other]
-            if (left.start_at, left.end_at) == (right.start_at, right.end_at):
-                continue
             if not overlaps(left.start_at, left.end_at, right.start_at, right.end_at):
                 continue
             hard[index] = _with_reason_codes(hard[index], REASON_NEEDS_REVIEW)
@@ -3178,6 +3180,10 @@ async def _commit_revision(
                 status="current",
                 is_leaf=draft.is_leaf,
                 anchor_kind=draft.anchor_kind,
+                anchor_source_key=(
+                    draft.source_event_ids[0]
+                    if draft.anchor_kind == COMMITMENT_ANCHOR and draft.source_event_ids else ""
+                ),
                 source=draft.source,
                 revision_created=new_revision,
                 revision_ended=None,

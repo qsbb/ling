@@ -50,3 +50,26 @@ def test_schedule_rollback_preserves_legacy_rules_and_protects_changes() -> None
         assert asyncio.run(_fetch(url, """
             SELECT payload->>'title' FROM schedule_calendar_changes
         """)) == [("秋季课表",)]
+
+
+def test_rollback_keeps_independent_same_start_records() -> None:
+    with _temporary_database() as url:
+        _run_alembic("upgrade", url, "0179_schedule_rules")
+        asyncio.run(_execute(url, """
+            INSERT INTO day_plans
+              (id,actor_id,plan_day,timezone,window_start_at,window_end_at,created_at,updated_at)
+            VALUES ('p','a','2030-01-01','UTC','2030-01-01','2030-01-02',now(),now())
+        """))
+        asyncio.run(_execute(url, """
+            INSERT INTO schedule_segments
+              (id,plan_id,actor_id,layer,kind,title,start_at,end_at,is_leaf,anchor_kind,
+               anchor_source_key,source_event_ids,created_at,updated_at)
+            SELECT id,'p','a','block','commitment','约定','2030-01-01 10:00:00'::timestamptz,
+                   '2030-01-01 11:00:00'::timestamptz,false,'commitment',
+                   'commitment:' || id,json_build_array('commitment:' || id),now(),now()
+            FROM unnest(ARRAY['one','two']) AS id
+        """))
+        with pytest.raises(RuntimeError, match="多项独立约定"):
+            _run_alembic("downgrade", url, "0178_followup")
+        assert _current_version(url) == "0179_schedule_rules"
+        assert asyncio.run(_fetch(url, "SELECT count(*) FROM schedule_segments")) == [(2,)]

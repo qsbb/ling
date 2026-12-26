@@ -9,8 +9,22 @@ down_revision = "0178_followup"
 branch_labels = None
 depends_on = None
 
+_SEGMENT_KEY = ["plan_id", "revision_created", "layer", "start_at", "parent_key"]
+
 
 def upgrade() -> None:
+    op.add_column(
+        "schedule_segments",
+        sa.Column("anchor_source_key", sa.String(160), nullable=False, server_default=""),
+    )
+    op.create_check_constraint(
+        "ck_schedule_segments_source_key", "schedule_segments",
+        "anchor_kind = 'commitment' OR anchor_source_key = ''",
+    )
+    op.drop_constraint("uq_schedule_segments_rev", "schedule_segments", type_="unique")
+    op.create_unique_constraint(
+        "uq_schedule_segments_rev", "schedule_segments", [*_SEGMENT_KEY, "anchor_source_key"],
+    )
     op.create_table(
         "schedule_calendar_changes",
         sa.Column("actor_id", sa.String(64), primary_key=True),
@@ -45,4 +59,15 @@ def upgrade() -> None:
 def downgrade() -> None:
     if op.get_bind().scalar(sa.text("SELECT EXISTS (SELECT 1 FROM schedule_calendar_changes)")):
         raise RuntimeError("已保存班表、课表或调整记录。请保留完整数据库备份，旧版本无法读取这些记录。")
+    if op.get_bind().scalar(sa.text("""
+        SELECT EXISTS (
+            SELECT 1 FROM schedule_segments
+            GROUP BY plan_id, revision_created, layer, start_at, parent_key HAVING count(*) > 1
+        )
+    """)):
+        raise RuntimeError("同一时刻有多项独立约定，旧版本不能保留这些来源。请先核对备份。")
     op.drop_table("schedule_calendar_changes")
+    op.drop_constraint("uq_schedule_segments_rev", "schedule_segments", type_="unique")
+    op.create_unique_constraint("uq_schedule_segments_rev", "schedule_segments", _SEGMENT_KEY)
+    op.drop_constraint("ck_schedule_segments_source_key", "schedule_segments", type_="check")
+    op.drop_column("schedule_segments", "anchor_source_key")

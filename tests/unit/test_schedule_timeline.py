@@ -440,16 +440,19 @@ def test_resolve_keeps_both_same_level_commitments_with_needs_review() -> None:
     assert conflicts[0].anchor_ids == ("commitment:a", "commitment:b")
 
 
-def test_resolve_does_not_report_conflict_for_identical_interval() -> None:
-    """完全同一区间的两个来源视为同一条约定，不报冲突（否则每晚记一次）。"""
+def test_resolve_identical_intervals_by_source_instead_of_start_time() -> None:
+    """保留两个独立来源的冲突，同一来源被读到两次时只记一次。"""
     anchors, conflicts = _resolve(
         [
             _commitment(9 * 60, 10 * 60, title="A", source_id="commitment:a"),
             _commitment(9 * 60, 10 * 60, title="B", source_id="agenda_plan:b"),
+            _commitment(9 * 60, 10 * 60, title="A", source_id="commitment:a"),
         ]
     )
     assert len(anchors) == 2
-    assert conflicts == []
+    assert len(conflicts) == 1
+    assert conflicts[0].anchor_ids == ("commitment:a", "agenda_plan:b")
+    assert all(REASON_NEEDS_REVIEW in item.reason_codes for item in anchors)
 
 
 def test_resolve_keeps_commitment_and_shortens_expected_sleep() -> None:

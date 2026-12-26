@@ -3736,7 +3736,7 @@ class ScheduleSegmentRow(Base, TimestampMixin):
     ## 为什么 `parent_key` 是非空字符串
 
     PostgreSQL 的 UNIQUE 对 NULL 互不相等：根段若把 `parent_id` 写成 NULL，
-    `UNIQUE(plan_id, revision_created, layer, start_at, parent_key)` 对根段就失效。
+    根段的唯一约束就失效。只有独立确认的约定能用不同来源区分同一起点。
     所以根段用空串（与 `affect_states.window_id` 同一个理由）。
 
     ## 重叠防护分两层
@@ -3781,7 +3781,12 @@ class ScheduleSegmentRow(Base, TimestampMixin):
             "layer",
             "start_at",
             "parent_key",
+            "anchor_source_key",
             name="uq_schedule_segments_rev",
+        ),
+        CheckConstraint(
+            "anchor_kind = 'commitment' OR anchor_source_key = ''",
+            name="ck_schedule_segments_source_key",
         ),
         Index("ix_schedule_segments_actor_window", "actor_id", "start_at", "end_at"),
         Index("ix_schedule_segments_plan_rev", "plan_id", "revision_created"),
@@ -3819,6 +3824,8 @@ class ScheduleSegmentRow(Base, TimestampMixin):
     parent_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
     # 根段为 ''（见类注释：NULL 会绕过唯一约束）
     parent_key: Mapped[str] = mapped_column(String(64), default="", server_default="")
+    # Independent appointments can coincide. Keep their audiences and durations separate.
+    anchor_source_key: Mapped[str] = mapped_column(String(160), default="", server_default="")
     detail: Mapped[str | None] = mapped_column(String(120), nullable=True)
     # block / hour / minute
     layer: Mapped[str] = mapped_column(String(8), default="block")
