@@ -1,0 +1,138 @@
+{
+  "callApi.add": {
+    "body": {
+      "alias": "string",
+      "created_at": "string",
+      "id": "string",
+      "previewed": "boolean",
+      "provider_id": "string",
+      "revoked": "boolean",
+      "source_kind": "string"
+    },
+    "media_type": "application/json",
+    "operation": "POST /v1/settings/speech/call-voices",
+    "status": 200
+  },
+  "callApi.dial": {
+    "body": {
+      "call_id": "string",
+      "expires_at": "string",
+      "media_path": "string",
+      "purpose": "string",
+      "ticket": "string"
+    },
+    "media_type": "application/json",
+    "operation": "POST /v1/sessions/{window_id}/voice-calls",
+    "status": 200
+  },
+  "callApi.grant": {
+    "body": {
+      "captions": "boolean",
+      "enabled": "boolean",
+      "profile": {
+        "available": "boolean",
+        "captions_allowed": "boolean",
+        "destinations": [
+          "string"
+        ],
+        "mic_allowed": "boolean",
+        "profile_ref": "string",
+        "reason": "string",
+        "recipient_label": "string",
+        "retention": "string",
+        "voice_alias": "string"
+      },
+      "resource": "null",
+      "revision": "integer",
+      "snapshot": "string",
+      "source": "null",
+      "valid": "boolean"
+    },
+    "media_type": "application/json",
+    "operation": "GET /v1/universal/instances/{key}/call-grant",
+    "status": 200
+  },
+  "callApi.preview": {
+    "body": {
+      "call_id": "string",
+      "expires_at": "string",
+      "media_path": "string",
+      "purpose": "string",
+      "ticket": "string"
+    },
+    "media_type": "application/json",
+    "operation": "POST /v1/settings/speech/call-voices/{version}/preview",
+    "status": 200
+  },
+  "callApi.profile": {
+    "body": {
+      "available": "boolean",
+      "captions_allowed": "boolean",
+      "destinations": [
+        "string"
+      ],
+      "mic_allowed": "boolean",
+      "profile_ref": "string",
+      "reason": "string",
+      "recipient_label": "string",
+      "retention": "string",
+      "voice_alias": "string"
+    },
+    "media_type": "application/json",
+    "operation": "GET /v1/sessions/{window_id}/voice-calls",
+    "status": 200
+  },
+  "callApi.revoke": {
+    "body": {
+      "alias": "string",
+      "created_at": "string",
+      "id": "string",
+      "previewed": "boolean",
+      "provider_id": "string",
+      "revoked": "boolean",
+      "source_kind": "string"
+    },
+    "media_type": "application/json",
+    "operation": "DELETE /v1/settings/speech/call-voices/{version}",
+    "status": 200
+  },
+  "callApi.setGrant": {
+    "body": {
+      "captions": "boolean",
+      "enabled": "boolean",
+      "resource": "string",
+      "revision": "integer",
+      "source": "string"
+    },
+    "media_type": "application/json",
+    "operation": "PUT /v1/universal/instances/{key}/call-grant",
+    "status": 200
+  },
+  "callApi.voices": {
+    "body": {
+      "asr_model": "string",
+      "system_voices": [
+        {
+          "id": "string",
+          "name": "string"
+        }
+      ],
+      "tts_model": "string",
+      "voices": [
+        {
+          "alias": "string",
+          "created_at": "string",
+          "id": "string",
+          "previewed": "boolean",
+          "problem": "string",
+          "provider_id": "string",
+          "revoked": "boolean",
+          "source_kind": "string"
+        }
+      ]
+    },
+    "media_type": "application/json",
+    "operation": "GET /v1/settings/speech/call-voices",
+    "status": 200
+  }
+}

@@ -661,3 +661,45 @@ async def test_api_updates(
         "requestImageUpdate", status=201, headers=update_headers, json=image_update_body()
     )
     capture.check("updates")
+
+
+async def test_api_voice_calls(capture: Capture) -> None:
+    from tests.integration.voice_call_support import (
+        SYSTEM_VOICE,
+        call_args,
+        call_peer,
+        configure,
+        mark_previewed,
+        publish,
+    )
+
+    env = capture.env
+    await configure(env)
+    ref = (await capture.json("callApi.add", json=SYSTEM_VOICE))["id"]
+    await capture.json("callApi.voices")
+    await capture.json(
+        "callApi.preview",
+        path_args={"version": ref},
+        json={"request_id": "sample", "sample": "warm"},
+    )
+    await mark_previewed(ref)
+    await publish(env, dialogue={"call_voices": {env.settings.persona_id: ref}})
+    wid = await new_window(env)
+    profile = await capture.json("callApi.profile", path_args={"window_id": wid})
+    await capture.json("callApi.dial", path_args={"window_id": wid}, json=call_args(profile))
+    peer, key, _ = await call_peer(env)
+    view = await capture.json("callApi.grant", path_args={"key": key}, params={"source": wid})
+    await capture.json(
+        "callApi.setGrant",
+        path_args={"key": key},
+        json={
+            "source": wid,
+            "enabled": True,
+            "resource": peer.resource,
+            "captions": False,
+            "revision": view["revision"],
+            "snapshot": view["snapshot"],
+        },
+    )
+    await capture.json("callApi.revoke", path_args={"version": ref})
+    capture.check("voice-calls")

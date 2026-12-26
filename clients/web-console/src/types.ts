@@ -921,6 +921,7 @@ export interface LifePolicy {
 export type GroupLimit = number | 'unlimited' | { minutes: number; turns: number };
 
 export interface DialoguePolicy {
+  call_voices?: Record<string, string>;
   direct_inbound_debug?: boolean;
   group_turn_budget: GroupLimit;
   group_attention_deferred?: boolean;

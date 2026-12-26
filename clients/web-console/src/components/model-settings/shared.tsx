@@ -208,6 +208,7 @@ export const PROVIDER_KIND_OPTIONS = [
   { value: 'openai_rerank', label: '重排（OpenAI 兼容）' },
   { value: 'siliconflow_asr', label: '语音识别（SiliconFlow）' },
   { value: 'dashscope_asr', label: '语音识别（百炼 Qwen）' },
+  { value: 'dashscope_call', label: '实时通话（百炼北京）' },
   { value: 'minimax_tts', label: '语音合成（MiniMax）' },
   { value: 'fishaudio_tts', label: '语音合成（FishAudio）' },
   { value: 'mimo_tts', label: '语音合成（MiMo）' },
@@ -370,6 +371,8 @@ export function capabilityLabel(capability: string): string {
       return '语音合成';
     case 'asr':
       return '语音识别';
+    case 'voice_call':
+      return '实时通话';
     default:
       return capability;
   }
@@ -538,6 +541,14 @@ export function providerShapeIssues(input: {
         message: 'API 地址必须以 http:// 或 https:// 开头',
       });
     }
+  }
+
+  if (kind === 'dashscope_call' &&
+      !/^https:\/\/[a-z0-9][a-z0-9-]{0,61}[a-z0-9]\.cn-beijing\.maas\.aliyuncs\.com(?:\/api\/v1)?\/?$/i.test(baseUrl)) {
+    issues.push({
+      field: 'providers.' + providerId + '.base_url',
+      message: '请填写百炼北京工作空间的 HTTPS 地址',
+    });
   }
 
   if (isAsr && baseUrl && !validUrl) {
@@ -1028,6 +1039,7 @@ export function baseUrlPlaceholder(kind: string): string {
   if (kind === 'openai_embedding') return 'https://api.openai.com/v1（或 Ollama / 硅基流动等兼容地址）';
   if (kind === 'siliconflow_rerank') return 'https://api.siliconflow.cn/v1';
   if (kind === 'openai_rerank') return 'https://…/v1（兼容 /rerank 接口）';
+  if (kind === 'dashscope_call') return 'https://工作空间ID.cn-beijing.maas.aliyuncs.com';
   if (kind === 'siliconflow_asr') return '可留空，默认 https://api.siliconflow.cn/v1';
   if (kind === 'dashscope_asr') return '可填百炼工作空间地址，留空使用北京默认端点';
   return 'https://…/v1';
@@ -1039,6 +1051,7 @@ export function catalogCapabilities(provider: ProviderDraftInput): string[] {
   if (known) return known;
   if (provider.kind.endsWith('_embedding')) return ['embed'];
   if (provider.kind.endsWith('_rerank')) return ['rerank'];
+  if (provider.kind === 'dashscope_call') return ['voice_call'];
   if (provider.kind.endsWith('_asr')) return ['asr'];
   if (provider.kind.endsWith('_tts')) return ['tts'];
   if (['openai_compatible', 'chat_responses', 'anthropic', 'local', 'fake'].includes(provider.kind)) {
