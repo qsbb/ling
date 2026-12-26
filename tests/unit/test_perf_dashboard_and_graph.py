@@ -13,6 +13,7 @@ from ling.api.routes import dashboard as dashboard_module
 from ling.api.routes.life_timeline import ActorDayView
 from ling.contracts.v1 import TimelineState
 from ling.domains.memory import graph as graph_module
+from ling.domains.presence.service import PresenceService, SceneView
 from ling.infra.models import (
     MemoryEpisode,
     MemoryGraphEventRow,
@@ -115,7 +116,8 @@ def _patch_dashboard_services(
         def __init__(self, session, *, actor_id):  # noqa: ANN001
             pass
 
-        async def pending(self, subject_id, *, source_visible=None):  # noqa: ANN001, ANN202
+        async def pending(self, subject_id, *, source_visible=None, operator=False):  # noqa: ANN001, ANN202
+            assert operator and callable(source_visible)
             return []
 
     class _StubMemoryService:
@@ -144,10 +146,7 @@ def _patch_dashboard_services(
 
     monkeypatch.setattr(dashboard_module, "published_life_policy", fake_life_policy)
 
-    class _StubPresenceService:
-        def __init__(self, session, *, actor_id, policy):  # noqa: ANN001
-            pass
-
+    class _StubPresenceService(PresenceService):
         async def snapshot(self):  # noqa: ANN202
             return SimpleNamespace(
                 availability="available",
@@ -156,19 +155,8 @@ def _patch_dashboard_services(
                 describe=lambda: "",
             )
 
-        async def scene(self):  # noqa: ANN202
-            return None
-
-        def resolve_scene(self, raw):  # noqa: ANN001, ANN202
-            scene = SimpleNamespace(state="unknown", expired=False, describe=lambda: "")
-            notice = {
-                "used": False,
-                "source": "upstream",
-                "upstream": "scene",
-                "state": "ready",
-                "reason": None,
-            }
-            return scene, SimpleNamespace(notice=lambda: notice)
+        async def scene(self) -> SceneView:
+            return SceneView("unknown", None, None, "unknown", None, expired=False)
 
     class _StubAgendaService:
         def __init__(self, session, *, actor_id):  # noqa: ANN001
@@ -301,6 +289,9 @@ async def test_dashboard_deduplicates_actor_timezone_and_actor_day(
 
     assert tz_calls == ["subject-owner"]
     assert body["sections"]["presence"]["data"]["energy"] == 80
+    assert body["sections"]["presence"]["data"]["scene"]["state"] == "unknown"
+    assert body["sections"]["proactive"]["status"] == "empty"
+    assert session.rollbacks == 0
     assert len(day_calls) == 1, f"expected 1 load_actor_day call, got {len(day_calls)}"
     assert body["schema_version"] == "v1"
     assert body["timezone"] == "Asia/Shanghai"
