@@ -983,56 +983,71 @@ def resolve_anchor_conflicts(
     return plan.anchors, plan.conflicts
 
 
-async def load_commitment_anchors(
-    session: AsyncSession, *, actor_id: str, window_start: datetime, window_end: datetime
+async def load_personal_commitment_anchors(
+    session: AsyncSession, *, actor_id: str, window_start: datetime, window_end: datetime,
+    subject_id: str | None,
 ) -> list[Anchor]:
-    """窗口内（含保护窗）的不可移动约定。
+    """Read reserved times. Only the actor-wide planner explicitly passes None.
 
-    来源两类，都是**已经存在的事实**，不是这次大纲要生成的内容：
-    - ``commitments``（对人的承诺，``state=active``）；
-    - ``agenda_plans`` 里 ``commitment_level=confirmed`` 的约定。
-
-    每条锚点都带可追溯的 ``source_id``（``commitment:<id>`` /
-    ``agenda_plan:<id>``）：冲突清单与段的 ``source_event_ids`` 要能指回来源。
+    A viewer receives only their own intervals. The query never returns
+    message text or conversation references for this conflict check.
     """
-    from ling.domains.agenda.calendar import PRIVATE_APPOINTMENT, load_occurrences
+    from sqlalchemy import null
+
     from ling.domains.goals.service import (
         commitment_source_ref,
         readable_commitment,
         reserved_commitment,
     )
 
-    anchors: list[Anchor] = []
+    if window_end <= window_start:
+        return []
     pad = timedelta(minutes=COMMITMENT_PROTECTIVE_MINUTES)
-    rows = (
-        await session.execute(
-            select(CommitmentRow).where(
-                CommitmentRow.actor_id == actor_id,
-                reserved_commitment(),
-                or_(
-                    and_(CommitmentRow.reserved_until.is_(None), CommitmentRow.due_at > window_start - pad),
-                    CommitmentRow.reserved_until > window_start,
-                ),
-                CommitmentRow.due_at < window_end,
-                readable_commitment(),
-            ).order_by(CommitmentRow.due_at, CommitmentRow.id)
-        )
-    ).scalars()
-    for row in rows:
-        due = _aware(row.due_at)
+    rows = await session.execute(
+        select(
+            CommitmentRow.id, CommitmentRow.due_at, CommitmentRow.reserved_until,
+            CommitmentRow.text if subject_id is None else null(),
+            CommitmentRow.source_event_ids if subject_id is None else null(),
+        ).where(
+            CommitmentRow.actor_id == actor_id,
+            CommitmentRow.subject_id == subject_id if subject_id is not None else true(),
+            reserved_commitment(),
+            or_(
+                and_(CommitmentRow.reserved_until.is_(None), CommitmentRow.due_at > window_start - pad),
+                CommitmentRow.reserved_until > window_start,
+            ),
+            CommitmentRow.due_at < window_end,
+            readable_commitment(),
+        ).order_by(CommitmentRow.due_at, CommitmentRow.id)
+    )
+    anchors: list[Anchor] = []
+    for identifier, due_at, reserved_until, text, refs in rows:
+        due = _aware(due_at)
         anchors.append(
             Anchor(
                 kind=COMMITMENT_ANCHOR,
                 start_at=due,
-                end_at=_aware(row.reserved_until) if row.reserved_until else due + pad,
+                end_at=_aware(reserved_until) if reserved_until else due + pad,
                 title=(
-                    "私人约定" if commitment_source_ref(row.source_event_ids or ())
-                    else f"约定：{_short(str(row.text), 40)}"
+                    "私人约定" if subject_id is not None or commitment_source_ref(refs or ())
+                    else f"约定：{_short(str(text), 40)}"
                 ),
-                protective=row.reserved_until is None,
-                source_id=f"commitment:{row.id}",
+                protective=reserved_until is None,
+                source_id=f"commitment:{identifier}",
             )
         )
+    return anchors
+
+
+async def load_commitment_anchors(
+    session: AsyncSession, *, actor_id: str, window_start: datetime, window_end: datetime
+) -> list[Anchor]:
+    """合并有效的个人约定、已确认的预约和日历时段，用独立来源追溯冲突。"""
+    from ling.domains.agenda.calendar import PRIVATE_APPOINTMENT, load_occurrences
+
+    anchors = await load_personal_commitment_anchors(
+        session, actor_id=actor_id, window_start=window_start, window_end=window_end, subject_id=None,
+    )
     plans = (
         await session.execute(
             select(AgendaPlanRow).where(

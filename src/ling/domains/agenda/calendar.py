@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from datetime import UTC, date, datetime, timedelta
 from hashlib import sha256
 from zoneinfo import ZoneInfo
@@ -168,9 +168,39 @@ async def valid_preparation(
     )
 
 
+async def personal_conflicts(
+    session: AsyncSession, *, actor_id: str, subject_id: str | None,
+    intervals: Iterable[tuple[datetime, datetime]],
+) -> set[tuple[datetime, datetime]]:
+    """Only report which already visible intervals overlap this viewer's reservations."""
+    from ling.domains.agenda.timeline import load_personal_commitment_anchors
+
+    if not subject_id:
+        return set()
+    times = sorted(set(intervals))
+    if not times:
+        return set()
+    # An overnight occurrence may extend outside either end of the requested
+    # month. Check its entire span to give both projections the same flag.
+    reservations = iter(await load_personal_commitment_anchors(
+        session, actor_id=actor_id, subject_id=subject_id,
+        window_start=times[0][0], window_end=max(end for _, end in times),
+    ))
+    reserved = next(reservations, None)
+    conflicts = set()
+    for start, end in times:
+        while reserved and reserved.end_at <= start:
+            reserved = next(reservations, None)
+        if reserved is None:
+            break
+        if reserved.start_at < end:
+            conflicts.add((start, end))
+    return conflicts
+
+
 async def calendar_context(
     session: AsyncSession, *, actor_id: str, window_start: datetime, window_end: datetime,
-    timezone: str = "UTC",
+    timezone: str = "UTC", subject_id: str | None = None,
 ) -> dict[str, object]:
     """Private first-person planning context. No proof of attendance, location or activity."""
     book = await load_book(session, actor_id)
@@ -197,6 +227,10 @@ async def calendar_context(
         AgendaPlanRow.start_at < max((i.end_at for i in items), default=window_end),
         AgendaPlanRow.end_at > window_start,
     ))).all())
+    conflicts = await personal_conflicts(
+        session, actor_id=actor_id, subject_id=subject_id,
+        intervals=((item.start_at, item.end_at) for item in items),
+    )
     events = []
     for item in items:
         zone = strict_zone(item.timezone)
@@ -220,7 +254,7 @@ async def calendar_context(
             payload["actions"] = list(item.adjustment_actions)
         if item.explanation:
             payload["explanation"] = item.explanation
-        if any(
+        if (item.start_at, item.end_at) in conflicts or any(
             item is not other and item.start_at < other.end_at and item.end_at > other.start_at
             for other in items
         ) or any(left < item.end_at and right > item.start_at for left, right in appointments):

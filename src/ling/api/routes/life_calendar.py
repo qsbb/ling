@@ -22,6 +22,7 @@ from ling.domains.agenda.calendar import (
     flag_existing_days,
     load_occurrences,
     lock_writes,
+    personal_conflicts,
     strict_zone,
 )
 from ling.domains.agenda.calendar_book import CalendarBook, load_book
@@ -216,7 +217,7 @@ def _occurrence(item: Occurrence) -> CalendarEntry:
 
 
 async def _read_month(
-    session: DbSession, actor: str, first: date, timezone: str, book: CalendarBook,
+    session: DbSession, actor: str, first: date, timezone: str, book: CalendarBook, *, subject_id: str,
 ) -> tuple[list[CalendarEntry], list[CalendarEntry], dict[date, str], dict[str, list[date]]]:
     until = _next_month(first)
     display_days = _days(first, until - timedelta(days=1))
@@ -271,12 +272,18 @@ async def _read_month(
     ):
         put(_occurrence(occurrence))
     timed = [
-        (item.start_at, item.end_at, item)
+        (_utc(item.start_at), _utc(item.end_at), item)
         for item in entries if item.start_at is not None and item.end_at is not None
     ]
     timed.sort(key=lambda value: (value[0], value[1], value[2].id))
+    conflicts = await personal_conflicts(
+        session, actor_id=actor, subject_id=subject_id,
+        intervals=((start, end) for start, end, _ in timed),
+    )
     furthest: tuple[datetime, CalendarEntry] | None = None
     for start_at, end_at, entry in timed:
+        if (start_at, end_at) in conflicts:
+            entry.conflict = True
         if furthest and start_at < furthest[0]:
             entry.conflict = furthest[1].conflict = True
         if furthest is None or end_at > furthest[0]:
@@ -307,7 +314,7 @@ async def month(auth: CurrentAuth, session: DbSession, settings: SettingsDep,
         raise _invalid("请输入有效的月份 YYYY-MM") from exc
     book = await load_book(session, settings.actor_id)
     entries, rules, states, skipped = await _read_month(
-        session, settings.actor_id, first, zones.display_timezone, book,
+        session, settings.actor_id, first, zones.display_timezone, book, subject_id=auth.user.subject_id,
     )
     left = plan_day_window(first, zones.display_timezone)[0]
     right = plan_day_window(_next_month(first) - DAY, zones.display_timezone)[1]
@@ -594,14 +601,14 @@ async def _proposal(
         raise _invalid(str(exc)) from exc
 
 
-async def _preview(session: DbSession, proposal: Proposal) -> SchedulePreview:
+async def _preview(session: DbSession, proposal: Proposal, *, subject_id: str) -> SchedulePreview:
     record = proposal.record
     requested, truncated = proposal.preview_dates()
     by_day = {d: PreviewDay(day=d, before=[], after=[]) for d in requested}
     for first in sorted({d.replace(day=1) for d in requested}):
         for before, book in ((True, proposal.before), (False, proposal.after)):
             items, _, _, _ = await _read_month(
-                session, record.actor_id, first, proposal.timezone, book,
+                session, record.actor_id, first, proposal.timezone, book, subject_id=subject_id,
             )
             for item in items:
                 if item.kind == "intent":
@@ -640,7 +647,8 @@ async def _preview(session: DbSession, proposal: Proposal) -> SchedulePreview:
 async def preview_schedule(
     body: ScheduleCommand, auth: CurrentAuth, session: DbSession, settings: SettingsDep,
 ) -> SchedulePreview:
-    return await _preview(session, await _proposal(body, auth, session, settings))
+    proposal = await _proposal(body, auth, session, settings)
+    return await _preview(session, proposal, subject_id=auth.user.subject_id)
 
 
 @router.post("/schedules/apply")
@@ -652,7 +660,7 @@ async def apply_schedule(
     if not proposal.replay:
         if not body.preview_token:
             raise _invalid("请先预览日历变动")
-        current = await _preview(session, proposal)
+        current = await _preview(session, proposal, subject_id=auth.user.subject_id)
         if body.preview_token != current.preview_token:
             raise LingError(ErrorCode.conflict, "预览内容已变化，请重新核对后确认", status_code=409)
         session.add(record)
