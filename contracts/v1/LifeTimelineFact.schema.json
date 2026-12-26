@@ -1,4 +1,27 @@
 {
+  "$defs": {
+    "TimelineBodyAction": {
+      "additionalProperties": false,
+      "description": "时段内已确认的模拟动作。休息起止由 TimelineRestPeriod 单独呈现。",
+      "properties": {
+        "description": {
+          "title": "Description",
+          "type": "string"
+        },
+        "occurred_at": {
+          "format": "date-time",
+          "title": "Occurred At",
+          "type": "string"
+        }
+      },
+      "required": [
+        "description",
+        "occurred_at"
+      ],
+      "title": "TimelineBodyAction",
+      "type": "object"
+    }
+  },
   "$id": "https://ling.local/contracts/v1/LifeTimelineFact.schema.json",
   "additionalProperties": false,
   "description": "活动进程或日程机会的状态。关联只在两侧都可见时提供。\n\n``evidence_kind`` 是完成证据的种类：``clock_only`` 只证明\"时间到了\"，\n不能当成她做过；``observed`` / ``user_confirmed`` 才是事实。\n``scene_valid_until`` 只在情景提交仍有效时给出（过期即 unknown）。\n``kind`` 是活动自身的类型。",
@@ -8,6 +31,14 @@
       "minLength": 1,
       "title": "Activity Id",
       "type": "string"
+    },
+    "body_actions": {
+      "description": "仅主人可见的实际模拟动作",
+      "items": {
+        "$ref": "#/$defs/TimelineBodyAction"
+      },
+      "title": "Body Actions",
+      "type": "array"
     },
     "ended_at": {
       "anyOf": [
@@ -109,6 +140,19 @@
       "default": "v1",
       "title": "Schema Version",
       "type": "string"
+    },
+    "simulation_name": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "实际参与的模拟活动类别，独立于原定标题",
+      "title": "Simulation Name"
     },
     "started_at": {
       "anyOf": [

@@ -128,6 +128,14 @@
           "title": "Activity Id",
           "type": "string"
         },
+        "body_actions": {
+          "description": "仅主人可见的实际模拟动作",
+          "items": {
+            "$ref": "#/$defs/TimelineBodyAction"
+          },
+          "title": "Body Actions",
+          "type": "array"
+        },
         "ended_at": {
           "anyOf": [
             {
@@ -228,6 +236,19 @@
           "default": "v1",
           "title": "Schema Version",
           "type": "string"
+        },
+        "simulation_name": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "实际参与的模拟活动类别，独立于原定标题",
+          "title": "Simulation Name"
         },
         "started_at": {
           "anyOf": [
@@ -536,6 +557,27 @@
         "revision"
       ],
       "title": "ScheduleAction",
+      "type": "object"
+    },
+    "TimelineBodyAction": {
+      "additionalProperties": false,
+      "description": "时段内已确认的模拟动作。休息起止由 TimelineRestPeriod 单独呈现。",
+      "properties": {
+        "description": {
+          "title": "Description",
+          "type": "string"
+        },
+        "occurred_at": {
+          "format": "date-time",
+          "title": "Occurred At",
+          "type": "string"
+        }
+      },
+      "required": [
+        "description",
+        "occurred_at"
+      ],
+      "title": "TimelineBodyAction",
       "type": "object"
     },
     "TimelineRestPeriod": {

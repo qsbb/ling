@@ -1343,6 +1343,13 @@ class LifeTimelineSegment(StrictModel):
     continues_next_day: bool = False
 
 
+class TimelineBodyAction(StrictModel):
+    """时段内已确认的模拟动作。休息起止由 TimelineRestPeriod 单独呈现。"""
+
+    description: str
+    occurred_at: datetime
+
+
 class LifeTimelineFact(StrictModel):
     """活动进程或日程机会的状态。关联只在两侧都可见时提供。
 
@@ -1355,6 +1362,8 @@ class LifeTimelineFact(StrictModel):
     schema_version: Literal["v1"] = SCHEMA_VERSION
     activity_id: IdStr
     schedule_segment_id: IdStr | None = None
+    simulation_name: str | None = Field(default=None, description="实际参与的模拟活动类别，独立于原定标题")
+    body_actions: list[TimelineBodyAction] = Field(default_factory=list, description="仅主人可见的实际模拟动作")
     schedule_outcome: Literal[
         "pending", "elapsed", "skipped", "delegated", "simulating", "simulated", "unverified",
     ] | None = None

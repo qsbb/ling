@@ -203,6 +203,89 @@ async def test_short_break_uses_the_linked_activity_only(logged_in, monkeypatch)
     assert not times((await timeline(logged_in.client))[seg])
 
 
+async def test_meal_keeps_actual_drinking_and_partial_food_separate_from_the_plan(logged_in, monkeypatch):
+    from ling.domains.activity.service import ActivityService
+
+    start, end = _at(DAY, 8), _at(DAY, 9)
+    seg = await _insert_segment(
+        await _insert_plan(DAY), start_at=start, end_at=end, title="打算吃早餐和喝水", visibility="public",
+    )
+    aid = await _insert_activity(started_at=start)
+    async with session_scope() as db:
+        row = await db.get_one(ActivityRow, aid)
+        row.kind, row.visibility, row.schedule_segment_id = "meal", "public", seg
+        (await db.get_one(ScheduleSegmentRow, seg)).kind = "meal"
+
+    async def action(kind, minute, outcome, portion):
+        async with session_scope() as db:
+            actor = body(db, logged_in)
+            now = _at(DAY, 8, minute)
+            assert await actor.record(
+                key=kind, now=now, generation=(await actor.view(now))["generation"], segment_id=seg, activity_id=aid,
+                proposal=Proposal(action="body", kind=kind, movement="私下动作"),
+                result=Result.model_validate({**DONE, "outcome": outcome, "portion": portion}),
+            )
+
+    async def fact(client):
+        response = await client.get("/v1/life/timeline", params={"date": DAY.isoformat()})
+        assert response.status_code == 200 and "私下动作" not in response.text
+        return next(f for f in response.json()["facts"] if f["activity_id"] == aid)
+
+    await action("drink", 5, "done", 100)
+    freeze(monkeypatch, _at(DAY, 8, 6))
+    first = await fact(logged_in.client)
+    assert first["kind"] == "meal" and first["schedule_outcome"] == "simulating"
+    water, = first["body_actions"]
+    assert first["simulation_name"] == "日常活动" and water["description"] == "喝了水"
+    assert datetime.fromisoformat(water["occurred_at"]) == _at(DAY, 8, 5)
+
+    await action("eat", 8, "partial", 40)
+    async with session_scope() as db:
+        assert await ActivityService(db, actor_id=ACTOR).advance_simulation(seg, now=end, active=False)
+    freeze(monkeypatch, end)
+    final = await fact(logged_in.client)
+    assert final["schedule_outcome"] == "simulated"
+    assert [a["description"] for a in final["body_actions"]] == ["喝了水", "吃了一部分"]
+    await _create_member()
+    async with _member_client(logged_in) as member:
+        await _login(member)
+        shared = await fact(member)
+        assert shared["body_actions"] == [] and shared["simulation_name"] == "日常活动"
+    async with session_scope() as db:
+        actor = body(db, logged_in)
+        assert await actor.correct(end, (await actor.view(end))["generation"], "eat", interpretation_only=False)
+    assert (await fact(logged_in.client))["body_actions"] == [water]
+    async with session_scope() as db:
+        actor = body(db, logged_in)
+        assert await actor.correct(end, (await actor.view(end))["generation"], "drink", interpretation_only=False)
+    withdrawn = await fact(logged_in.client)
+    assert not withdrawn["body_actions"] and withdrawn["schedule_outcome"] == "unverified"
+
+
+async def test_action_belongs_to_its_display_day_even_if_the_schedule_crosses_midnight(logged_in, monkeypatch):
+    from ling.domains.activity.service import ActivityService
+    from ling.settings.user_preferences import save_user_timezone
+
+    start, end = _at(DAY, 7, 50), _at(DAY, 8, 10)
+    seg = await _insert_segment(await _insert_plan(DAY), start_at=start, end_at=end, title="收拾行李")
+    aid = await _insert_activity(started_at=start)
+    async with session_scope() as db:
+        await save_user_timezone(db, subject_id=logged_in.subject_id, raw="UTC")
+        (await db.get_one(ActivityRow, aid)).schedule_segment_id = seg
+    await record(logged_in, seg, _at(DAY, 7, 55), activity=aid, key="earlier", kind="prepare")
+    await record(logged_in, seg, _at(DAY, 8, 5), activity=aid, key="later", kind="voice")
+    async with session_scope() as db:
+        assert await ActivityService(db, actor_id=ACTOR).advance_simulation(seg, now=end, active=False)
+    freeze(monkeypatch, end)
+    for display_day, expected in [(DAY - timedelta(days=1), _at(DAY, 7, 55)), (DAY, _at(DAY, 8, 5))]:
+        response = await logged_in.client.get("/v1/life/timeline", params={"date": display_day.isoformat()})
+        data = response.json()
+        assert data["display_timezone"] == "UTC"
+        fact, = data["facts"]
+        action, = fact["body_actions"]
+        assert datetime.fromisoformat(action["occurred_at"]) == expected
+
+
 async def test_unverified_or_private_body_is_never_projected(logged_in, monkeypatch):
     start = _at(DAY, 21, 30)
     bed = await night(await _insert_plan(DAY), _at(DAY, 21), _at(DAY, 23))

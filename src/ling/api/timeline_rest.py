@@ -1,4 +1,4 @@
-"""Rest observations for already visible schedule segments, shared by both life views."""
+"""Verified body observations for already visible schedule segments."""
 
 from collections.abc import Sequence
 from datetime import datetime
@@ -6,7 +6,9 @@ from datetime import datetime
 from sqlalchemy import and_, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from ling.contracts.v1 import TimelineRestPeriod
+from ling.contracts.v1 import TimelineBodyAction, TimelineRestPeriod
+from ling.domains.activity_phrasing import observed_body_action
+from ling.domains.evidence_kinds import schedule_choice, schedule_outcome
 from ling.domains.persona.service import active_persona_id
 from ling.domains.presence.clock import interval
 from ling.infra.agenda_source_refs import stale_schedule_observations
@@ -20,6 +22,45 @@ from ling.infra.models import (
 from ling.kernel.schedule_visibility import excluded_commitments
 
 RestPeriods = dict[str, list[TimelineRestPeriod]]
+
+
+async def load_body_actions(
+    session: AsyncSession, rows: Sequence[ActivityRow], *, actor_id: str,
+    visible: dict[str, ScheduleSegmentRow], now: datetime, window_start: datetime, window_end: datetime,
+) -> dict[str, list[TimelineBodyAction]]:
+    """Read only the kind, result and time. A plan title cannot establish an intake."""
+    selected = {
+        row.id: row for row in rows
+        if row.actor_id == actor_id and row.schedule_segment_id in visible and schedule_choice(row) == "body"
+        and schedule_outcome(row) in {"simulating", "simulated"} and row.simulation_observed_at
+    }
+    if not selected:
+        return {}
+    event = BodyEpisode
+    records = await session.execute(
+        select(
+            event.activity_id, event.segment_id, event.occurred_at,
+            event.proposal["kind"].astext, event.result["outcome"].astext,
+        ).where(
+            event.activity_id.in_(selected.keys()), event.actor_id == actor_id,
+            event.persona_id == await active_persona_id(session),
+            event.invalidated_at.is_(None), event.occurred_at <= now,
+            event.occurred_at >= window_start, event.occurred_at < window_end,
+        ).order_by(event.occurred_at, event.id)
+    )
+    actions: dict[str, list[TimelineBodyAction]] = {}
+    for key, segment_id, at, kind, outcome in records:
+        row = selected[key]
+        if (
+            row.schedule_segment_id != segment_id or not row.started_at or at < row.started_at
+            or not row.simulation_observed_at or at > row.simulation_observed_at
+            or not visible[segment_id].start_at <= at < visible[segment_id].end_at
+            or kind in {"sleep", "rest"}
+        ):
+            continue
+        if description := observed_body_action(kind, outcome):
+            actions.setdefault(key, []).append(TimelineBodyAction(description=description, occurred_at=at))
+    return actions
 
 
 async def load_rest_periods(

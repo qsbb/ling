@@ -61,7 +61,7 @@ from sqlalchemy.orm import aliased
 
 from ling.api.deps import ConfigDep, CurrentAuth, DbSession, RouterDep, SettingsDep
 from ling.api.errors import LingError
-from ling.api.timeline_rest import RestPeriods, load_rest_periods
+from ling.api.timeline_rest import RestPeriods, load_body_actions, load_rest_periods
 from ling.contracts.v1 import (
     DayIntentSummary,
     DreamCard,
@@ -77,6 +77,7 @@ from ling.contracts.v1 import (
     TimelineState,
     TodayOutlineItem,
 )
+from ling.domains.activity_phrasing import simulation_label
 from ling.domains.agenda.calendar import CALENDAR_SOURCE, calendar_source_refs
 from ling.domains.agenda.contacts import contact_cue, fixed_contact_window
 from ling.domains.agenda.day_context import read_day_focus
@@ -98,7 +99,7 @@ from ling.domains.agenda.timeline import (
     plan_day_window,
 )
 from ling.domains.evidence import activity_evidence_kind
-from ling.domains.evidence_kinds import schedule_outcome, schedule_sources
+from ling.domains.evidence_kinds import schedule_choice, schedule_outcome, schedule_sources
 from ling.domains.identity.service import normalize_display_name
 from ling.domains.presence.service import PresenceService
 from ling.domains.proactive.sources import REASON_SCHEDULE_CONTACT
@@ -681,6 +682,7 @@ async def _load_facts(
     now: datetime,
     is_owner: bool,
     segments: Sequence[ScheduleSegmentRow] = (),
+    include_body: bool = False,
 ) -> tuple[tuple[LifeTimelineFact, ...], int]:
     """已发生活动的投影 + 被受众隐藏的条数。
 
@@ -770,6 +772,10 @@ async def _load_facts(
         segment_ids=[key for row in rows for key in schedule_sources(row)],
     )
     handoffs = await _receipt_segments(session, actor_id, rows) if is_owner else {}
+    actions = await load_body_actions(
+        session, rows, actor_id=actor_id, visible=visible, now=now,
+        window_start=window_start, window_end=window_end,
+    ) if is_owner and include_body else {}
     for row in rows:
         if not visible_to(row.visibility, is_owner=is_owner):
             hidden += 1
@@ -793,10 +799,16 @@ async def _load_facts(
                     live = await effective_occurrence(session, actor_id=actor_id, source_id=source, now=now)
                     scene_until = min(scene_until, live.end_at) if live else None
                     break
+        # 单次喝水、吃了部分等只对主人按实际时间列出。不能从时段类别推断吃过饭。
+        name = None
+        if outcome in {"simulating", "simulated"}:
+            name = "日常活动" if schedule_choice(row) == "body" else simulation_label(row)
         facts.append(
             LifeTimelineFact(
                 activity_id=row.id,
                 schedule_segment_id=linked if not stale and linked in visible else None,
+                simulation_name=name,
+                body_actions=actions.get(row.id, []) if not stale else [],
                 schedule_outcome=outcome,
                 kind=row.kind,
                 state=str(row.state),
@@ -1237,6 +1249,7 @@ async def get_life_timeline(
             now=now,
             is_owner=is_owner,
             segments=available,
+            include_body=auth.user.role == "owner",
         )
         report = await _load_dream_report(
             session, actor_id=actor_id, sleep_date=window.plan_day
