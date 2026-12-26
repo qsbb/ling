@@ -8,6 +8,7 @@ from datetime import datetime
 from sqlalchemy import or_, select
 
 from ling.contracts import computer_use as c
+from ling.domains.desktop import computer_changes
 from ling.domains.desktop import computer_use as cu
 from ling.domains.desktop.service import HEARTBEAT_TTL
 from ling.infra.models import DesktopTaskRow, utcnow
@@ -333,6 +334,10 @@ def record(db, device, run, step, msg: c.Receipt | None) -> None:
     cu.settle_step(step, dispatch, effect, now)
     device.computer_input = None
     run.updated_at = now
+    if computer_changes.record_previous(run, step):
+        if run.state == "stopping":
+            cu.end(db, run, run.reason)
+        return
     proof = msg.proof if msg else ""
     run.evidence = {
         **run.evidence,
@@ -388,6 +393,19 @@ async def observe(db, device, run, grant, box, obs: c.Observation) -> bool:
     run.evidence = {"proof": "observed", **run.evidence, "seen": True}
     if grant.policy["mode"] == "field" and obs.targets and "field_stamp" not in run.evidence:
         run.evidence["field_stamp"] = field_stamp(box, run, obs.targets[0])
+    if (
+        obs.check_result == "copy_created"
+        and run.evidence.get("goal_start_seq", 0) == run.seq
+        and run.evidence.get("goal_rev")
+    ):
+        cu.decision(
+            box,
+            run,
+            "review",
+            target=grant.policy["scope"]["label"],
+            detail="改目标前后已有副本。请在本机确认它符合现在的要求。",
+        )
+        return False
     if obs.check_result in {"value_matches", "copy_created"}:
         # The current goal is satisfied. This observation cannot retroactively prove
         # what a timed-out operation achieved, especially after a human took over.
@@ -414,6 +432,10 @@ async def observe(db, device, run, grant, box, obs: c.Observation) -> bool:
 def finish_choice(db, box, run, grant, choice: c.Read) -> None:
     if choice.kind == "yield":
         cu.end(db, run, "yielded")
+    elif choice.kind == "ask" and choice.question and run.source == "manual":
+        cu.decision(
+            box, run, "question", target=grant.policy["scope"]["label"], detail=choice.question
+        )
     elif choice.kind == "ask":
         cu.transition(run, "paused", "needs_help")
     elif choice.kind == "finish":

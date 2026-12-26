@@ -415,6 +415,10 @@ def view(box: SecretBox, run: Run, grant: Grant | None, *, visible: bool = True)
             reason=run.reason,
             outcome=run.outcome,
             revision=run.revision,
+            goal_rev=run.evidence.get("goal_rev", 1),
+            previous_action=run.evidence.get("previous_action")
+            if available and run.source == "manual"
+            else None,
             seq=run.seq,
             summary=describe(run),
             decision=preview,
@@ -427,7 +431,7 @@ def view(box: SecretBox, run: Run, grant: Grant | None, *, visible: bool = True)
 def decision(
     box: SecretBox,
     run: Run,
-    kind: Literal["input", "review", "uncertain"],
+    kind: Literal["input", "review", "uncertain", "question"],
     *,
     target: str,
     action: str = "",
@@ -485,6 +489,8 @@ async def command(
             reject("decision_changed", "确认请求已过期")
         if cmd.kind == "reject":
             end(db, run, "rejected")
+        elif item["kind"] == "question":
+            reject("answer_required", "请回复这个问题，或修改任务目标")
         elif item["kind"] == "review":
             run.evidence = {**run.evidence, "proof": "accepted"}
             end(db, run, "reviewed", "achieved")

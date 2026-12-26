@@ -15,6 +15,7 @@ from ling.api.errors import not_found
 from ling.api.guards import OwnerAuth, OwnerWrite, OwnerWriteAction
 from ling.contracts import computer_use as c
 from ling.contracts.model_output import parse_model_json
+from ling.domains.desktop import computer_changes
 from ling.domains.desktop import computer_use as cu
 from ling.domains.desktop import execution as ex
 from ling.domains.desktop.service import HEARTBEAT_TTL, lock_device
@@ -205,6 +206,53 @@ async def command(
     result = cu.view(request.app.state.secret_box, run, item, visible=not problem)
     await notify(request, db)
     return result
+
+
+async def change_goal(
+    key: str,
+    body: c.Revise | c.Answer,
+    request: Request,
+    response: Response,
+    db: DbSession,
+    auth: OwnerWrite,
+    settings: SettingsDep,
+) -> c.RunView:
+    response.headers["Cache-Control"] = "no-store"
+    device, run, grant = await owned_run(db, settings.actor_id, auth.user.id, key)
+    box = request.app.state.secret_box
+    problem = await computer_use.problem(
+        db, settings, device, run, grant, await solitude.config(db, settings)
+    )
+    await computer_changes.change(db, device, run, box, body, problem=problem)
+    result = cu.view(box, run, grant, visible=not problem)
+    await notify(request, db)
+    return result
+
+
+@router.post("/computer/runs/{key}/revisions")
+async def revise(
+    key: c.Ref,
+    body: c.Revise,
+    request: Request,
+    response: Response,
+    db: DbSession,
+    auth: OwnerWrite,
+    settings: SettingsDep,
+) -> c.RunView:
+    return await change_goal(key, body, request, response, db, auth, settings)
+
+
+@router.post("/computer/runs/{key}/answers")
+async def answer(
+    key: c.Ref,
+    body: c.Answer,
+    request: Request,
+    response: Response,
+    db: DbSession,
+    auth: OwnerWrite,
+    settings: SettingsDep,
+) -> c.RunView:
+    return await change_goal(key, body, request, response, db, auth, settings)
 
 
 def credential(ws: WebSocket) -> str:

@@ -103,6 +103,23 @@ class NewRun(Strict):
         return self
 
 
+class Change(Strict):
+    command_id: UUID4
+    expected_revision: Count
+    expected_goal_rev: Count
+
+
+class Revise(Change):
+    goal: Goal
+    # Omission keeps the original verification and exact manuscript.
+    value: Text | None = None
+
+
+class Answer(Change):
+    decision_id: Ref
+    answer: Goal
+
+
 class Command(Strict):
     command_id: UUID4
     kind: Literal["pause", "resume", "stop", "approve", "reject"]
@@ -172,12 +189,21 @@ class PointerPreview(Strict):
 
 class DecisionView(Strict):
     id: str
-    kind: Literal["input", "review", "uncertain"]
+    kind: Literal["input", "review", "uncertain", "question"]
     action: str
     detail: str = ""
     target: str
     text: str | None = None
     pointer: PointerPreview | None = None
+
+
+class PriorAction(Strict):
+    goal_rev: Count
+    seq: Count
+    action: InputKind
+    dispatch: Literal["not_called", "returned", "partial", "unknown"]
+    effect: Effect
+    pending: bool
 
 
 class RunView(Strict):
@@ -191,6 +217,8 @@ class RunView(Strict):
     reason: str
     outcome: str
     revision: int
+    goal_rev: Count = 1
+    previous_action: PriorAction | None = None
     seq: int
     summary: str
     decision: DecisionView | None
@@ -213,11 +241,14 @@ class Status(Strict):
 class Read(Strict):
     kind: Literal["observe", "wait", "finish", "yield", "ask"]
     crop: Crop | None = None
+    question: Goal | None = None
 
     @model_validator(mode="after")
     def region(self) -> Self:
         if self.crop and self.kind != "observe":
             raise ValueError("只有观察可选择局部")
+        if self.question and self.kind != "ask":
+            raise ValueError("只能在询问时提出问题")
         return self
 
 

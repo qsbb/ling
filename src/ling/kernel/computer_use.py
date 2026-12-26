@@ -33,7 +33,7 @@ PROMPT = """你正在操作已获准的电脑，每次只选下一步。当前�
 FORMATS = {
     "observe": "observe 请求查看窗口图像。已有图像可带 crop={x,y,width,height} 放大局部",
     "wait": "wait 等待目标变化",
-    "ask": "ask 请人接手",
+    "ask": "ask 请人接手。手动任务需要澄清时可带 question 写清要问的一个问题，不索取密码或权限",
     "yield": "yield 放下本次使用",
     "finish": "finish 任务目标已满足或探索结束",
     "invoke": "invoke target_ref 激活控件",
@@ -149,6 +149,8 @@ def tool_spec(kind: str, *, material: bool) -> ToolDefinition:
         )
     elif kind == "observe":
         fields["crop"] = c.Crop.model_json_schema()
+    elif kind == "ask":
+        fields["question"] = {"type": "string", "maxLength": 1024}
     elif kind == "key":
         fields["key"] = c.Key.model_json_schema()["properties"]["key"]
     elif kind == "drag":
@@ -166,7 +168,7 @@ def tool_spec(kind: str, *, material: bool) -> ToolDefinition:
             "type": "object",
             "properties": fields,
             "additionalProperties": False,
-            "required": [k for k in fields if k not in {"button", "crop"}],
+            "required": [k for k in fields if k not in {"button", "crop", "question"}],
         },
     )
 
@@ -176,7 +178,7 @@ async def decide(
     cfg,
     grant,
     run,
-    goal: str,
+    material: dict,
     obs: c.Observation,
     pixels: bytes | None,
     before_io: Callable[[], Awaitable[None]],
@@ -188,7 +190,8 @@ async def decide(
     target = ModelTarget(resolved.provider_id, resolved.model_id, profile, cfg.revision)
     offered = options(grant, obs, run.check)
     payload: dict[str, Any] = {
-        "目标": goal,
+        "目标": material["goal"],
+        "目标版本": run.evidence.get("goal_rev", 1),
         "用途": run.source,
         "验收": run.check,
         "上次实际结果": cu.describe(run),
@@ -197,6 +200,10 @@ async def decide(
         "控件": [t.model_dump(exclude={"state_ref"}) for t in obs.targets],
         "动作": [FORMATS[k] for k in offered],
     }
+    if previous := run.evidence.get("previous_action"):
+        payload["旧目标的最后一步，先核对现状，保留人的改动"] = previous
+    if run.source == "manual" and material.get("answers"):
+        payload["本次补充，不能改变权限和验收条件"] = material["answers"]
     if "key" in offered:
         payload["按键"] = c.Key.model_json_schema()["properties"]["key"]["enum"]
     if obs.frame:

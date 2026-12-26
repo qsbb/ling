@@ -182,10 +182,12 @@ class Link:
                 if not obs.targets or "set_value" not in obs.targets[0].actions:
                     cu.transition(run, "paused", "invalid_target")
                     return None
-                return c.Edit(kind="set_value", target_ref=obs.targets[0].target_ref, material="selected")
+                return c.Edit(
+                    kind="set_value", target_ref=obs.targets[0].target_ref, material="selected"
+                )
             if self.wait_scene == obs.scene_ref:
                 return c.Read(kind="wait")
-            goal = cu.unseal(self.box, run)["goal"]
+            material = cu.unseal(self.box, run)
 
         async def before_io() -> None:
             async with session_scope() as db:
@@ -193,7 +195,9 @@ class Link:
                 current = await self.active(db, device, watch)
                 ex.require(current and current[2].revision == cfg.revision and self.watch == watch)
 
-        return await controller.decide(self.router, cfg, grant, run, goal, obs, pixels, before_io)
+        return await controller.decide(
+            self.router, cfg, grant, run, material, obs, pixels, before_io
+        )
 
     async def chosen(self, obs: c.Observation, choice: c.Choice | None):
         if not self.watch or obs.watch_id != self.watch.watch_id or self.stage != "thinking":
