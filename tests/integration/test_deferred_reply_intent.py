@@ -151,6 +151,28 @@ async def _deferred_rows(window_id: str) -> list[DeferredReply]:
         return list(rows)
 
 
+async def test_deferral_keeps_the_input_that_was_being_answered(logged_in: TestEnv, monkeypatch) -> None:  # noqa: F811
+    """Another input may already be present when the first choice is registered."""
+    from ling.domains.deferred import service
+
+    window_id = await _new_window(logged_in.client)
+    schedule = TurnCoordinator._schedule_deferred
+
+    async def with_another_input(self, **kwargs):
+        await _make_turn(window_id, "等等，我想说另一件事。")
+        return await schedule(self, **kwargs)
+
+    monkeypatch.setattr(TurnCoordinator, "_schedule_deferred", with_another_input)
+    turn_id, _ = await _run(
+        logged_in, window_id=window_id, text="给我十秒钟", model_output="<<等会回 10>>",
+    )
+    [row] = await _deferred_rows(window_id)
+    async with session_scope() as session:
+        first = (await session.scalars(select(Message).filter_by(turn_id=turn_id, role="user"))).one()
+        assert row.input_sequence == first.sequence and row.source_message_id == first.id
+        assert await service.input_preempted(session, window_id=window_id, input_sequence=row.input_sequence)
+
+
 async def _actor_texts(window_id: str) -> list[str]:
     async with session_scope() as session:
         rows = (

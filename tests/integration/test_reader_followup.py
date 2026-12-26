@@ -361,3 +361,91 @@ async def test_current_reply_knows_if_a_later_contact_was_recorded(
         if delayed:
             assert delayed.applied_delay_ms == 10_000 and delayed.state == "pending"
             assert not await db.scalar(select(Message.id).where(Message.turn_id == msg.turn_id, Message.role == "actor"))
+    if mode == "both":
+        from tests.integration.test_deferred_reply_flow import _CountingRouter, _sweep_at
+
+        answer = _CountingRouter(reply="读到你这句啦。")
+        monkeypatch.setattr(worker, "_MEMORY_ROUTER", answer)
+        await _sweep_at(delayed.chosen_due_at + timedelta(seconds=1))
+        [again] = answer.prompts
+        assert "作品邀请" in again and "当时已经定稿" in again, again
+        assert again.count(words_from_reader) == 1
+        assert "延后 90" not in again and "蓝风筝" not in again and LAST not in again
+        async with session_scope() as db:
+            done = await db.get_one(DeferredReply, delayed.id)
+            assert done.state == "delivered" and done.delivered_turn_id
+            assert (await db.get_one(IntentRow, wish.id)).not_before == wish.not_before
+            [sent] = (await db.scalars(select(Message).where(Message.turn_id == done.delivered_turn_id))).all()
+            assert sent.role == "actor" and sent.text == answer.reply
+
+
+@pytest.mark.parametrize("change", ["unchanged", "legacy", "closed", "receipt_hidden", "queued", "unrelated"])
+async def test_resume_an_invitation_reply_without_a_second_user_message(
+    logged_in, route, edition, monkeypatch, change,
+):
+    from tests.integration.test_deferred_reply_flow import _sweep_at
+
+    approval = await allow(logged_in, edition, excerpt="")
+    monkeypatch.setattr(worker, "_MEMORY_ROUTER", Choices("draft"))
+    await worker.handle_scheduled_contact({})
+    [invitation] = await listings(logged_in)
+    parent = invitation["message_id"]
+    original = logged_in.app.state.router.stream
+    user = "等十秒钟，再回答我前一句的问题。"
+
+    async def defer(config, *, profile, messages, **kwargs):
+        if _is_choice_call(messages):
+            text = '{"respond":true,"reason":"想回答这个问题。"}'
+        elif profile.startswith("dialogue."):
+            code = re.search(r"<<动作 ([A-HJ-NP-Z2-9]{4}) 延后", "\n".join(m.content for m in messages))
+            assert code
+            text = f"<<动作 {code[1]} 延后 10>>"
+        else:
+            async for event in original(config, profile=profile, messages=messages, **kwargs):
+                yield event
+            return
+        yield ModelChunk(delta=text), StreamOutcome()
+        yield ModelChunk(done=True, finish_reason="stop"), StreamOutcome()
+
+    monkeypatch.setattr(logged_in.app.state.router, "stream", defer)
+    mid = await _web(logged_in, route, user, quote=None if change == "unrelated" else parent)
+
+    async def hide_receipt():
+        async with session_scope() as db:
+            (await db.get_one(Message, parent)).memory_hidden_at = route.now
+
+    async with session_scope() as db:
+        [job] = (await db.scalars(select(DeferredReply))).all()
+        assert job.source_message_id == mid
+        if change == "legacy":
+            job.source_message_id = None
+    if change == "closed":
+        assert (await _revoke(logged_in, edition, approval)).status_code == 200
+    if change == "receipt_hidden":
+        await hide_receipt()
+    requests = []
+
+    class Resume:
+        async def stream(self, config, *, messages, recheck_authorization, **kwargs):
+            if change == "queued":
+                await hide_receipt()
+            await recheck_authorization()
+            requests.append(messages)
+            yield ModelChunk(delta="这回轮到我来说了。"), StreamOutcome()
+            yield ModelChunk(done=True, finish_reason="stop"), StreamOutcome()
+
+    monkeypatch.setattr(worker, "_MEMORY_ROUTER", Resume())
+    await _sweep_at(job.chosen_due_at)
+    await _sweep_at(job.chosen_due_at + timedelta(seconds=1))
+    async with session_scope() as db:
+        [done] = (await db.scalars(select(DeferredReply))).all()
+        assert done.state == ("cancelled" if change == "queued" else "delivered")
+    if change == "queued":
+        assert not requests
+        return
+    [request] = requests
+    prompt = "\n".join(m.content for m in request)
+    assert prompt.count(user) == 1 and LAST not in prompt and EXCERPT not in prompt
+    assert ("当时已经定稿" in prompt) == (change not in {"receipt_hidden", "unrelated"})
+    assert [m.content for m in request if m.role == "user"] == [user]
+    assert all(m.role == "system" for m in request if "当时已经定稿" in m.content)

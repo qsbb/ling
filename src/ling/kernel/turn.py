@@ -202,6 +202,7 @@ if TYPE_CHECKING:
     from ling.kernel.continuity_sharing import ContactContinuation
     from ling.kernel.private_reply import TicketResume
     from ling.kernel.qq_browse import QQBrowse
+    from ling.kernel.web_deferred import ResumedReply
     from ling.kernel.work.chat import WorkView
     from ling.ports.channel import GroupJargonAudience
 
@@ -915,6 +916,7 @@ class TurnCoordinator:
         # 只有延后回复那条路径会传它（见 `worker.py` 的 `_run_deferred_turn`）；
         # 普通对话无需额外的投递检查时不传。
         deliver_gate: Callable[[], Awaitable[bool]] | None = None,
+        resumed_reply: ResumedReply | None = None,
         # Focused QQ uses a private worker queue, then promotes only confirmed parts.
         initiative: Initiative | None = None,
         stage_reply_for_delivery: bool = False,
@@ -965,6 +967,7 @@ class TurnCoordinator:
         self._speak_lease = speak_lease
         self._secret_reader = secret_reader
         self._deliver_gate = deliver_gate
+        self._resumed_reply = resumed_reply
         self._contact_continuation = contact_continuation
         self._private_ticket = private_ticket
         if (stage_reply_for_delivery or stage_group_text) and stream_log is not None:
@@ -1451,6 +1454,7 @@ class TurnCoordinator:
                     # 请求路径已把本轮用户消息落库，这里必须排除以免重复输入
                     current_turn_id=turn_id,
                     defer_draft_use=True,
+                    resumed_reply=self._resumed_reply.source if self._resumed_reply else None,
                     choose_in_reply=choose_in_reply,
                     qq_group_screen=bool(is_group_window and qq_browse is not None and qq_browse.native_tools),
                     choosing_group=bool(
@@ -2176,6 +2180,8 @@ class TurnCoordinator:
                         contact_continuation=contact_continuation,
                     )
                     prompt = menu.issue(messages)
+                    if not prompt and self._resumed_reply:
+                        prompt = "你是发送这条回复的人。发信人由聊天窗口标明。分清来信中谁在说话、谁来回答，只写给对方的消息正文。"
                     if prompt:
                         notices = [("capabilities", prompt)]
                         if reader_followup_recorded and menu.delay:
@@ -2614,12 +2620,14 @@ class TurnCoordinator:
                                 raise RequestWithdrawn
                         if initiative and initiative.recheck_authorization:
                             await initiative.recheck_authorization()
+                        if self._resumed_reply and self._deliver_gate and not await self._deliver_gate():
+                            raise RequestWithdrawn
 
                     async def protect_recall(
                         scope: _StreamPrivacyOptions, *, initiative: Initiative | None = self._initiative,
                     ) -> None:
                         await ensure_current(initiative)
-                        if uses_projection(sources) or (initiative and initiative.recheck_authorization):
+                        if self._resumed_reply or uses_projection(sources) or (initiative and initiative.recheck_authorization):
                             scope["recheck_authorization"] = partial(ensure_current, initiative)
 
                     tool_ledger.before_call = ensure_current
@@ -2847,6 +2855,11 @@ class TurnCoordinator:
                     defer_intent = (DeferIntent(float(delay.target), int(delay.target), False)
                                     if delay else None)
                     defer_bad = None
+                    # A stale marker alone cannot extend a completed wait or serve as its reply.
+                    # Preserve normal speech, examples and literal echoes of the reader's input.
+                    if (self._resumed_reply and not selected.literal and parse_defer_marker(delivered)[1]
+                            and not any(m.role == "user" and delivered.strip() in m.content for m in messages)):
+                        delivered = ""
                 else:
                     delivered, defer_intent, defer_bad = parse_defer_marker(delivered)
                 if defer_bad:
@@ -2866,7 +2879,7 @@ class TurnCoordinator:
                     )
                 if (
                     defer_intent is not None and not delivered.strip()
-                    and not worldbook_private and not direct_inbound_debug
+                    and not worldbook_private and not direct_inbound_debug and self._resumed_reply is None
                 ):
                     # 合法延后：到点再说。**本轮不产生任何外发**。
                     defer_plan = await self._schedule_deferred(
@@ -3650,26 +3663,18 @@ class TurnCoordinator:
 
         ## `input_sequence` 从哪来
 
-        当前窗口里**最大的用户消息序号**（就是她这一轮在回的那条）。
+        她这一轮在回的那条消息。生成期间已经进来的下一条也能抢占旧回复。
         到点时任何比它更大的用户消息都意味着"用户又说话了"→ 作废这条延后。
         派生栅栏，没有写入点，也就没有漏写的可能。
         """
-        from sqlalchemy import func, select
+        from sqlalchemy import select
 
         from ling.domains.deferred import service as deferred
-        from ling.infra.models import Message
-
-        sequence = await conversation.session.scalar(
-            select(func.max(Message.sequence)).where(
-                Message.window_id == window_id, Message.role == "user"
-            )
-        )
-        from ling.infra.models import Window
+        from ling.infra.models import Message, Window
 
         window = await conversation.session.get(Window, window_id)
         channel = str(getattr(window, "channel", "") or "")
         delivery_target = None
-        source_message_id = None
         if channel == "onebot" and user_text.strip():
             from ling.kernel.onebot_deferred import current_onebot_target
 
@@ -3678,13 +3683,6 @@ class TurnCoordinator:
             )
             if delivery_target is None:
                 return None
-            source = await conversation.session.scalar(select(Message).where(
-                Message.turn_id == turn_id, Message.window_id == window_id,
-                Message.role == "user", Message.retracted_at.is_(None),
-            ).order_by(Message.sequence.desc()).limit(1))
-            if source is None:
-                return None
-            source_message_id, sequence = source.id, source.sequence
         elif channel not in deferred.SUPPORTED_CHANNELS:
             # 不支持的渠道：**不登记**，让她正常回。
             # 登记了却到点发不出去，用户会白等一轮——比不支持更糟。
@@ -3693,14 +3691,20 @@ class TurnCoordinator:
             )
             return None
 
+        source = (await conversation.session.execute(select(Message.id, Message.sequence).where(
+            Message.turn_id == turn_id, Message.window_id == window_id,
+            Message.role == "user", Message.retracted_at.is_(None),
+        ).order_by(Message.sequence.desc()).limit(1))).first()
+        if source is None:
+            return None
         row = await deferred.schedule(
             conversation.session,
             actor_id=self._actor_id,
             window_id=window_id,
             subject_id=subject_id,
             source_turn_id=turn_id,
-            source_message_id=source_message_id,
-            input_sequence=int(sequence or 0),
+            source_message_id=source.id,
+            input_sequence=source.sequence,
             applied_delay_ms=int(intent.applied_seconds) * 1000,
             requested_delay_ms=int(intent.requested_seconds) * 1000,
             clamped=bool(intent.clamped),
@@ -4202,6 +4206,10 @@ class TurnCoordinator:
             # planned_chunks 只塞进事件里当装饰，消息仍然存成一条——
             # Web 上就永远看不到"连发"。
             segments = plan_parts(delivered, is_group=False)
+        if (self._resumed_reply and (delivered or actions or sticker_choice)
+                and not await self._resumed_reply.current(conversation.session, lock=True)):
+            delivered, speech_text = "", None
+            segments, actions, sticker_choice = [], [], None
         if reply_target is not None and expression is not None:
             reply_target = reply_target.model_copy(update={"at_user_refs": list(expression.at)})
         if not delivered:
@@ -4227,7 +4235,8 @@ class TurnCoordinator:
         # 用户主动停止且尚无输出：也要留一条可见记录。
         # 否则前端会"消息凭空消失"，用户不知道自己是停成功了还是坏了
         # （设计文档 §2：沉默/失败都要能被解释）。
-        if state is TurnState.stopped and not delivered and not self._stage_reply_for_delivery:
+        if (state is TurnState.stopped and not delivered and not self._stage_reply_for_delivery
+                and self._resumed_reply is None):
             actor_message = await conversation.add_message(
                 window_id,
                 role="actor",

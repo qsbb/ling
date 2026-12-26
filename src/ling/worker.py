@@ -1919,51 +1919,6 @@ async def _claim_one_deferred(*, now: datetime | None = None):
         return await deferred.claim_due(session, lease_owner=WORKER_ID, now=now)
 
 
-async def _deferred_input_preempted(window_id: str, input_sequence: int) -> bool:
-    """抢占栅栏（认领后、生成前、外发前各调一次）。"""
-    from ling.domains.deferred import service as deferred
-
-    async with session_scope() as session:
-        return await deferred.input_preempted(
-            session, window_id=window_id, input_sequence=input_sequence
-        )
-
-
-async def _deferred_window_deliverable(window_id: str, subject_id: str | None) -> str:
-    """到点后**重新取**受众与授权：返回空串表示可以投，否则返回原因码。
-
-    ## 为什么必须重新取，不能复用原轮的缓存
-
-    60 秒里场景可能已经变了：窗口被归档、会话主人变了、记忆被真删、授权被撤。
-    原轮编译时成立的条件，到点不一定还成立。复用缓存等于"用 60 秒前的授权去
-    说 60 秒后的话"——那正是本项目反复要防的那类越权。
-
-    只查自己需要的三张表（窗口 / 授权不在这里判，由 `TurnCoordinator` 重新
-    编译上下文时判），所以本函数不构成跨域依赖。
-    """
-    from sqlalchemy import select
-
-    from ling.domains.deferred import service as deferred
-    from ling.infra.models import Window
-
-    async with session_scope() as session:
-        row = await session.scalar(
-            select(Window).where(Window.id == window_id, Window.archived.is_(False))
-        )
-    if row is None:
-        return "window_gone"
-    if str(row.channel or "") not in deferred.SUPPORTED_CHANNELS:
-        # 外部渠道**当前不支持延后**，见 `service.SUPPORTED_CHANNELS` 的论证：
-        # 外发闸拦的是"落库"，而 QQ 的投递发生在 `bridge._deliver`，绕开它。
-        # 宁可在这里诚实拒绝（用户与日志都能看到 `channel_unsupported`），
-        # 也不要静默走一条没被闸保护的投递路径。
-        return "channel_unsupported"
-    if subject_id is not None and str(row.subject_id or "") != subject_id:
-        # 窗口换了主人：那句"等会儿"是对原来那个人说的，不能发给新的人。
-        return "subject_changed"
-    return ""
-
-
 async def _onebot_deferred_reason(reply_id: str, claim_generation: int) -> str:
     from ling.domains.deferred import service as deferred
     from ling.infra.models import DeferredReply, Message
@@ -2113,8 +2068,10 @@ async def _run_deferred_turn(
     from ling.domains.deferred import service as deferred
     from ling.domains.deferred.state import HARD_DEADLINE_SECONDS
     from ling.infra.coordination import SpeakLeaseStore
+    from ling.infra.models import Window
     from ling.infra.security import SecretBox
     from ling.kernel.turn import CancelRegistry, TurnCoordinator
+    from ling.kernel.web_deferred import ResumedReply, current_source, interrupted
     from ling.settings.service import ConfigService
     from ling.settings.window_policy import (
         record_conversation_attempt_snapshot,
@@ -2138,17 +2095,14 @@ async def _run_deferred_turn(
             namespace = delivery_target["window_ref"].rpartition(":private:")[0]
             if connector is None or connector.instance_id != namespace:
                 blocked = "channel_unavailable"
-    else:
-        blocked = await _deferred_window_deliverable(window_id, subject_id)
-    if blocked:
-        return "cancelled", blocked, ""
-
-    # --- 栅栏 2：新输入抢占（生成前）---
-    if await _deferred_input_preempted(window_id, input_sequence):
-        return "cancelled", deferred.PREEMPT_REASON_NEW_INPUT, ""
+        if blocked:
+            return "cancelled", blocked, ""
 
     # --- 建新轮次并提交（协调器跑在自己的会话里，看不到未提交的行）---
+    resumed = None
     async with session_scope() as session:
+        if await session.get(Window, window_id) is None:
+            return "cancelled", "window_gone", ""
         config = ConfigService(
             session,
             SecretBox(settings),
@@ -2157,6 +2111,16 @@ async def _run_deferred_turn(
         )
         snapshot = await runtime_window_snapshot(config, window_id)
         effective = snapshot.config
+        if delivery_target is None:
+            web_source = partial(
+                current_source, reply_id=reply_id, actor_id=settings.actor_id, window_id=window_id,
+                subject_id=subject_id, input_sequence=input_sequence, lease_owner=WORKER_ID,
+                claim_generation=claim_generation, persona_id=snapshot.persona,
+            )
+            source, blocked = await web_source(session)
+            if not source:
+                return interrupted(blocked)
+            resumed = ResumedReply(source, web_source)
         conversation = ConversationService(session, actor_id=settings.actor_id)
         turn = await conversation.create_turn(
             window_id,
@@ -2180,8 +2144,9 @@ async def _run_deferred_turn(
             lease_owner=WORKER_ID,
             claim_generation=claim_generation,
         )
-    if delivery_target is not None and not started:
-        await _discard_onebot_deferred_text(turn_id, cancelled=True)
+    if not started:
+        if delivery_target is not None:
+            await _discard_onebot_deferred_text(turn_id, cancelled=True)
         return "cancelled", "claim_expired", ""
 
     async def _still_allowed() -> bool:
@@ -2192,9 +2157,10 @@ async def _run_deferred_turn(
         又说话了。栅栏 3 在轮次结束后才判，那时消息早已落库、`turn.completed`
         已经带着它发给前端了，拦不住任何东西（阶段 3 的变异测试抓到了这一点）。
         """
-        if delivery_target is not None:
+        if resumed is None:
             return not await _onebot_deferred_reason(reply_id, claim_generation)
-        return not await _deferred_input_preempted(window_id, input_sequence)
+        async with session_scope() as current:
+            return await resumed.current(current)
 
     cancels = CancelRegistry()
     coordinator = TurnCoordinator(
@@ -2208,6 +2174,7 @@ async def _run_deferred_turn(
         secret_reader=_SECRET_CACHE.get,
         speak_lease=SpeakLeaseStore(),
         deliver_gate=_still_allowed,
+        resumed_reply=resumed,
         allow_self_recall=False,  # 续发任务没有新的入站，不能再选择一次动作。
     )
     queue = await coordinator.run_turn(
@@ -2217,6 +2184,7 @@ async def _run_deferred_turn(
         # 空串：这一轮**没有**新的用户输入，她回的是"之前那条还没答的话"。
         # 传原文会把旧输入再喂一遍，变成"她又说了一遍"。
         user_text="",
+        attention_note="现在到了你选的回复时间。这次接着回应之前的来信，对方没有重复发送。",
         config=effective,
         persona_id=snapshot.persona,
         # OneBot 晚回走文字投递。Web 保留自己的语音能力。
@@ -2243,6 +2211,8 @@ async def _run_deferred_turn(
                 return "delivered", "", turn_id
             return "uncertain", "delivery_uncertain", ""
         if name in {"turn.superseded", "turn.deferred", "turn.stopped"}:
+            if resumed and resumed.blocked:
+                return interrupted(resumed.blocked)
             return "cancelled", name, ""
         if data.get("decision") in {"silence", "recall", "deferred_by_floor"}:
             return "cancelled", data["decision"], ""
@@ -2288,8 +2258,8 @@ async def _run_deferred_turn(
             await _discard_onebot_deferred_text(turn_id, cancelled=result[0] == "cancelled")
         return result
 
-    if await _deferred_input_preempted(window_id, input_sequence):
-        return "cancelled", deferred.PREEMPT_REASON_NEW_INPUT, ""
+    if resumed and resumed.blocked:
+        return interrupted(resumed.blocked)
 
     if state != "completed" or not reply_text.strip():
         return "failed", f"no_text:{state}", ""

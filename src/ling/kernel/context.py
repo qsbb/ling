@@ -123,6 +123,7 @@ from ling.ports.model import ChatMessageIn, SystemLayout, SystemSection
 if TYPE_CHECKING:
     from ling.domains.knowledge.service import KnowledgeView
     from ling.kernel.audience import AudienceSnapshot
+    from ling.kernel.web_deferred import WebReplySource
     from ling.ports.channel import GroupJargonAudience
 
 logger = logging.getLogger("ling.kernel.context")
@@ -1055,6 +1056,7 @@ class ContextCompiler:
         poll_history_before: int | None = None,
         current_turn_id: str | None = None,
         defer_draft_use: bool = False,
+        resumed_reply: WebReplySource | None = None,
         # 当前这条消息是谁说的（群聊才有意义）。
         # 历史里每条都带署名了，当前这条要单独追加，所以也得带——
         # 否则"刚开口那个人"反而是唯一没署名的一句。
@@ -2266,8 +2268,8 @@ class ContextCompiler:
                 token_budget=DEFAULT_BUDGETS["capabilities"],
             ))
         elif self._unified_actions:
-            action_delay = defer_available(turn_env) or onebot_target is not None
-        elif defer_available(turn_env) or onebot_target is not None:
+            action_delay = resumed_reply is None and (defer_available(turn_env) or onebot_target is not None)
+        elif resumed_reply is None and (defer_available(turn_env) or onebot_target is not None):
             contributions.append(
                 ContextContribution(
                     lane="capabilities",
@@ -3354,15 +3356,18 @@ class ContextCompiler:
             }
         if current_mark:
             current = f"{MESSAGE_ID_MARKER.format(token=current_mark)} {current}"
-        annotated.append(
-            CompiledMessage(
-                role="system" if initiative else "user",
-                content=opening if initiative else current,
-                key="system" if initiative else "input",
-                lane="self_state" if initiative else "input",
-                sender=None if initiative else user_sender_name,
+        # A resumed Web reply already has its source in the conversation.
+        # Appending an empty user turn would imply another incoming message.
+        if initiative or current or not resumed_reply:
+            annotated.append(
+                CompiledMessage(
+                    role="system" if initiative else "user",
+                    content=opening if initiative else current,
+                    key="system" if initiative else "input",
+                    lane="self_state" if initiative else "input",
+                    sender=None if initiative else user_sender_name,
+                )
             )
-        )
         # 收尾校验用的映射：token → 原始平台 id。**当前这句也在里面**——
         # 她最常引用的就是"正在回的这条"。只放在 `reply_ids` 一处：
         # 同一事实写两份（meta 再抄一份）迟早会不一致。
@@ -3435,6 +3440,16 @@ class ContextCompiler:
                 CompiledMessage(role="system", content=c.text, key=lane_key(c.lane), lane=c.lane)
                 for c in contributions
             ]
+        if (resumed_reply and resumed_reply.invitation and not is_group and channel == "web"
+                and any(m.message_id == resumed_reply.message_id and m.role == "user" for m in prompt_history)):
+            # Identify the verified invitation separately from the reader's own words.
+            system_messages.append(CompiledMessage(
+                role="system", key=lane_key("self_state"), lane="self_state",
+                content=(
+                    "对方这条消息是在回复你的作品邀请。你是作者，作品当时已经定稿。"
+                    "本次未附上原稿和阅读进度，无法据此复述原文或判断对方读到了哪里。"
+                ),
+            ))
         compiled_meta["system_message_count"] = len(system_messages)
         annotated = system_messages + annotated
         if "gist_candidates" in compiled_meta:

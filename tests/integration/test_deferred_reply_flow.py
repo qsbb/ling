@@ -172,23 +172,24 @@ async def _actor_messages(window_id: str) -> list[str]:
 
 async def _sweep_at(moment: datetime) -> None:
     """在**注入的时刻**跑一次完整 sweep（扫描 + 认领 + 生成 + 终结）。"""
-    from ling.domains.deferred import service as _svc
+    from ling.kernel import web_deferred
 
     await worker_module._deferred_sweep_once(now=moment)
     claimed = await worker_module._claim_one_deferred(now=moment)
     if claimed is None:
         return
-    outcome, reason, delivered_turn_id = await worker_module._run_deferred_turn(
-        reply_id=claimed.id,
-        window_id=claimed.window_id,
-        subject_id=str(claimed.subject_id or ""),
-        input_sequence=int(claimed.input_sequence),
-        claim_generation=int(claimed.claim_generation),
-    )
+    with pytest.MonkeyPatch.context() as clock:
+        clock.setattr(web_deferred, "utcnow", lambda: moment)
+        outcome, reason, delivered_turn_id = await worker_module._run_deferred_turn(
+            reply_id=claimed.id,
+            window_id=claimed.window_id,
+            subject_id=str(claimed.subject_id or ""),
+            input_sequence=int(claimed.input_sequence),
+            claim_generation=int(claimed.claim_generation),
+        )
     await worker_module._settle_deferred(
         claimed, outcome=outcome, reason=reason, delivered_turn_id=delivered_turn_id
     )
-    _ = _svc
 
 
 # ------------------------------------------------------------------ 断言 8
@@ -227,6 +228,127 @@ async def test_no_reply_before_due_then_exactly_one_new_turn(
     assert stored is not None
     assert stored.state == DeferredReplyState.delivered.value
     assert stored.delivered_turn_id is not None
+
+
+@pytest.mark.parametrize("phase", [
+    "waiting", "queued", "expired_in_queue", "generating", "owner_changed", "changed", "withdrawn",
+])
+async def test_deferred_reply_still_belongs_to_this_input(web_env, monkeypatch, phase):  # noqa: F811
+    await _web_window()
+    await _user_message("win_def", sequence=1)
+    await _schedule()
+
+    async def change():
+        async with session_scope() as session:
+            message = await session.get_one(Message, "msg_win_def_1")
+            if phase == "owner_changed":
+                (await session.get_one(Window, "win_def")).subject_id = "subj_b"
+            elif phase == "expired_in_queue":
+                job = (await session.scalars(select(DeferredReply))).one()
+                job.hard_deadline_at = NOW + timedelta(seconds=46)
+            elif phase == "changed":
+                message.text = "后来换掉的内容"
+            elif phase == "withdrawn":
+                message.retracted_at = NOW
+                message.retracted_after_seen = True
+            else:
+                message.memory_hidden_at = NOW
+
+    class Router(_CountingRouter):
+        async def stream(self, config, *, profile, messages, **kwargs):
+            if phase in {"queued", "expired_in_queue"}:
+                await change()
+                if check := kwargs.get("recheck_authorization"):
+                    await check()
+            async for chunk, outcome in super().stream(config, profile=profile, messages=messages, **kwargs):
+                if chunk.done and phase in {"generating", "owner_changed", "changed"}:
+                    await change()
+                yield chunk, outcome
+
+    router = Router()
+    monkeypatch.setattr(worker_module, "_MEMORY_ROUTER", router)
+    if phase in {"waiting", "withdrawn"}:
+        await change()
+    await _sweep_at(NOW + timedelta(seconds=46))
+    assert router.calls == int(phase in {"generating", "owner_changed", "changed"})
+    assert not await _actor_messages("win_def")
+    async with session_scope() as session:
+        [row] = (await session.scalars(select(DeferredReply))).all()
+        assert row.delivered_turn_id is None
+        if phase == "expired_in_queue":
+            assert row.state == "failed" and row.reason == "hard_deadline_exceeded"
+        else:
+            assert row.state == "cancelled"
+
+
+async def test_a_scheduled_reply_does_not_start_a_second_wait(web_env, monkeypatch):  # noqa: F811
+    await _web_window()
+    await _user_message("win_def", sequence=1)
+    await _schedule()
+    router = _CountingRouter(reply="<<等会回 120>>")
+    monkeypatch.setattr(worker_module, "_MEMORY_ROUTER", router)
+    await _sweep_at(NOW + timedelta(seconds=46))
+    async with session_scope() as session:
+        assert await session.scalar(select(func.count()).select_from(DeferredReply)) == 1
+    [prompt] = router.prompts
+    assert "延后 90" not in prompt and "到了你选的回复时间" in prompt
+    assert not await _actor_messages("win_def")
+
+
+@pytest.mark.parametrize("change", ["new_message", "hidden", "claim", "timeout", "lease"])
+async def test_deferred_input_checked_at_the_write(web_env, monkeypatch, change):  # noqa: F811
+    """Another transaction can commit during the last checks on the generated text."""
+    from ling.domains.relationship import continuity
+
+    await _web_window()
+    await _user_message("win_def", sequence=1)
+    job = await _schedule()
+    router = _CountingRouter()
+    monkeypatch.setattr(worker_module, "_MEMORY_ROUTER", router)
+    original = continuity.reply_boundaries
+    changed = []
+
+    async def interrupt(*args, **kwargs):
+        rules = await original(*args, **kwargs)
+        if router.calls and not changed:
+            changed.append(change)
+            if change == "new_message":
+                await _user_message("win_def", sequence=2, text="刚找到答案，不用再找啦。")
+                return rules
+            async with session_scope() as db:
+                if change == "claim":
+                    (await db.get_one(DeferredReply, job.id)).claim_generation += 1
+                elif change == "timeout":
+                    (await db.get_one(DeferredReply, job.id)).hard_deadline_at = NOW + timedelta(seconds=46)
+                elif change == "lease":
+                    (await db.get_one(DeferredReply, job.id)).lease_until = NOW + timedelta(seconds=46)
+                else:
+                    (await db.get_one(Message, "msg_win_def_1")).memory_hidden_at = NOW
+        return rules
+
+    monkeypatch.setattr(continuity, "reply_boundaries", interrupt)
+    await _sweep_at(NOW + timedelta(seconds=46))
+    assert router.calls == 1 and changed == [change]
+    assert not await _actor_messages("win_def")
+    async with session_scope() as db:
+        saved = await db.get_one(DeferredReply, job.id)
+        assert saved.state == {"claim": "claimed", "timeout": "failed"}.get(change, "cancelled")
+        if change == "timeout":
+            assert saved.reason == "hard_deadline_exceeded"
+        assert saved.delivered_turn_id is None
+
+
+@pytest.mark.parametrize(("question", "answer"), [
+    ("请照原样发给我 <<等会回 120>>", "<<等会回 120>>"),
+    ("旧版怎么写？", "举个例子，<<等会回 120>> 就是等两分钟。"),
+])
+async def test_delayed_reply_can_still_explain_an_old_marker(web_env, monkeypatch, question, answer):  # noqa: F811
+    await _web_window()
+    await _user_message("win_def", sequence=1, text=question)
+    await _schedule()
+    monkeypatch.setattr(worker_module, "_MEMORY_ROUTER", _CountingRouter(reply=answer))
+    await _sweep_at(NOW + timedelta(seconds=46))
+    assert await _actor_messages("win_def") == [answer]
 
 
 async def test_deferred_reply_uses_window_persona_snapshot(
