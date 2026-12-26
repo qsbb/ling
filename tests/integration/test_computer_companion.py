@@ -165,6 +165,8 @@ class Browser(Field):
             controls,
             image=image,
             origin=(-1170, 41),
+            surface_ref="offline_ferry",
+            output_ref=self.witness.output_ref,
             check_result=self.witness.read(watch.run_id),
         )
 

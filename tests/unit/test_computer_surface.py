@@ -138,6 +138,9 @@ def test_copy_witness_never_follows_links_or_credits_preexisting_files(tmp_path)
     with pytest.raises(ValueError):
         CopyWitness(existing)
     check = CopyWitness(target)
+    assert check.output_ref == CopyWitness(target).output_ref
+    assert check.output_ref != CopyWitness(tmp_path / "另存.json").output_ref
+    assert "副本" not in check.output_ref
     assert not check.read("run_a")
     target.symlink_to(existing)
     assert check.read("run_a") == "copy_exists"

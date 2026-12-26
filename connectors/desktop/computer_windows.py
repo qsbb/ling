@@ -290,8 +290,9 @@ class WindowsSurface:
             doc = document(win, root, nodes)
             if self.fixed and doc != self.fixed[0]:
                 raise Unavailable("target_changed")
-            scene = Scene(doc, [], {"window": win})
+            scene = Scene(doc, [], {"window": win}, surface_ref=signature(win))
             if watch.check == "copy" and self.output:
+                scene.output_ref = self.output.output_ref
                 scene.check_result = self.output.read(watch.run_id)
             if self.scope.kind == "desktop":
                 self._navigation(scene, win, watch)

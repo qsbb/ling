@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 from datetime import datetime
 
-from sqlalchemy import select
+from sqlalchemy import or_, select
 
 from ling.contracts import computer_use as c
 from ling.domains.desktop import computer_use as cu
@@ -53,6 +53,7 @@ def validate_observation(watch: c.Watch, obs: c.Observation, grant: cu.Grant) ->
         == (watch.epoch, watch.run_id, watch.run_revision, watch.watch_id, watch.scope_ref)
     )
     require(not obs.frame or watch.pixels)
+    require(not obs.output_ref or watch.check == "copy")
     require(not obs.issue or not (obs.targets or obs.frame or obs.check_result))
     require(
         not obs.check_result
@@ -117,19 +118,34 @@ async def prepare(
     require(run.revision == obs.run_revision and run.id == obs.run_id)
     validate_action(obs, action, scope_actions(grant), run.check)
     target = target_of(obs, action)
-    target_key = cu.digest(
-        [device.pairing_rev, grant.scope_ref, target.target_ref if target else "canvas"]
+    # A sharing ID is a permission boundary. The same field or output can be
+    # reselected under a new permission without resolving a previous write.
+    surface_key = cu.digest([device.pairing_rev, "window", obs.surface_ref or grant.scope_ref])
+    output_key = cu.digest([device.pairing_rev, "copy", obs.output_ref]) if obs.output_ref else None
+    target_key = (
+        cu.digest([device.pairing_rev, "control", target.target_ref]) if target else surface_key
     )
-    # A new request ID cannot bypass an unresolved effect on the same target.
+    # A coordinate cannot be reliably matched to a specific UIA control. In that case
+    # compare windows, while leaving two distinct known controls independent.
+    same_surface = cu.Run.evidence["surface_key"].as_string() == surface_key
+    matches = [
+        cu.Step.target_key == target_key,
+        same_surface & cu.Step.action.in_(PIXEL) if target else same_surface,
+    ]
+    if output_key:
+        matches.append(cu.Run.evidence["output_key"].as_string() == output_key)
     conflict = await db.scalar(
         select(cu.Step.id)
         .join(cu.Run)
         .where(
             cu.Run.actor_id == device.actor_id,
             cu.Run.id != run.id,
-            cu.Step.target_key == target_key,
+            cu.Run.evidence["uncertain"].as_boolean().is_(True),
+            cu.Step.seq == cu.Run.seq,
             cu.Step.effect.in_(("unknown", "partial")),
+            or_(*matches),
         )
+        .order_by(cu.Step.created_at.desc())
         .limit(1)
     )
     if conflict and run.evidence.get("acknowledged") != conflict:
@@ -193,6 +209,7 @@ async def prepare(
         cu.transition(run, "waiting", "input_busy")
         return None
     run.seq += 1
+    run.evidence = {**run.evidence, "surface_key": surface_key, "output_key": output_key}
     run.updated_at = now
     step = cu.Step(
         id=new_id("op"),
@@ -339,11 +356,8 @@ async def observe(db, device, run, grant, box, obs: c.Observation) -> bool:
     newly_observed = not run.evidence.get("seen")
     run.evidence = {"proof": "observed", **run.evidence, "seen": True}
     if obs.check_result in {"value_matches", "copy_created"}:
-        if run.evidence.get("uncertain"):
-            previous = await db.get(cu.Step, run.evidence.get("op_id"))
-            if previous and previous.run_id == run.id:
-                previous.effect = "verified"
-                run.evidence = {**run.evidence, "op_effect": "verified"}
+        # The current goal is satisfied. This observation cannot retroactively prove
+        # what a timed-out operation achieved, especially after a human took over.
         run.evidence = {**run.evidence, "proof": obs.check_result, "uncertain": False}
         cu.end(db, run, "verified", "already_satisfied")
         return False

@@ -347,6 +347,9 @@ class Observation(Bound):
     scope_ref: Ref
     capture_seq: Count
     scene_ref: Ref
+    # Opaque local identities for an unresolved input, independent of a new sharing session.
+    surface_ref: Ref | None = None
+    output_ref: Ref | None = None
     targets: Annotated[list[Target], Field(max_length=256)]
     frame: Frame | None = None
     truncated: StrictBool = False

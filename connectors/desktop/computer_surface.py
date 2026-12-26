@@ -110,6 +110,8 @@ class Scene:
     projection: Projection | None = None
     truncated: bool = False
     check_result: str = ""
+    surface_ref: str | None = None
+    output_ref: str | None = None
 
     def target(self, key: str) -> c.Target:
         match = next((t for t in self.targets if t.target_ref == key), None)
@@ -183,6 +185,8 @@ class Scene:
                 capture_seq=seq,
                 obs_id=ref(),
                 scene_ref=fingerprint,
+                surface_ref=self.surface_ref,
+                output_ref=self.output_ref if watch.check == "copy" else None,
                 targets=self.targets,
                 frame=frame,
                 truncated=self.truncated,
@@ -215,6 +219,7 @@ class CopyWitness:
         self.file = file.parent.resolve(strict=True) / file.name
         parent = self.file.parent.stat()
         self.directory = (parent.st_dev, parent.st_ino)
+        self.output_ref = signature(self.directory, self.file.name.casefold())
         self.run: str | None = None
 
     def read(self, run: str) -> str:

@@ -582,3 +582,114 @@ async def test_device_pause_and_repair_do_not_resurrect_grants(wire):
     assert (await wire.detail(run))["state"] == "ended"
     await wire.pulse()
     assert (await wire.read())["type"] == "websocket.close"
+
+
+@pytest.mark.parametrize("dispatch", ["unknown", "partial"])
+async def test_later_matching_field_does_not_rewrite_the_original_effect(wire, dispatch):
+    await wire.grant()
+    run = await wire.start()
+    permit = await wire.issue(await wire.prepare())
+    await wire.send(
+        {**operation(permit), "type": "receipt", "dispatch": dispatch, "effect": dispatch}
+    )
+    await wire.recv("unwatch")
+    # Another writer may have completed the field between the two observations.
+    await wire.send(wire.observation(await wire.watch(), check_result="value_matches"))
+    await wire.recv("unwatch")
+    assert (await wire.detail(run))["outcome"] == "already_satisfied"
+    async with session_scope() as db:
+        original = await db.get(cu.Step, permit["op_id"])
+        assert (original.dispatch, original.effect) == (dispatch, dispatch)
+        assert (await db.get(cu.Run, run["id"])).evidence["op_effect"] == dispatch
+    # Current evidence settles the user's goal. A genuinely new edit is still possible.
+    wire.env.app.state.router.choices = [EDIT]
+    next_run = await wire.start(value="下一版")
+    await wire.send(wire.observation(await wire.watch(), state="state_b"))
+    assert (await wire.recv("prepare"))["run_id"] == next_run["id"]
+
+
+@pytest.mark.parametrize("same", [True, False])
+async def test_reselecting_field_does_not_bypass_uncertain_effect_or_block_other_fields(wire, same):
+    await wire.grant()
+    first = await wire.start()
+    permit = await wire.issue(await wire.prepare())
+    await wire.send(
+        {**operation(permit), "type": "receipt", "dispatch": "unknown", "effect": "unknown"}
+    )
+    await wire.recv("unwatch")
+    assert (await wire.command(first, "stop")).json()["outcome"] == "unresolved"
+    await wire.close()
+
+    wire.scope = {**FIELD, "scope_ref": "reselected"}
+    await wire.connect()
+    await wire.grant(key="grant_b")
+    second = await wire.start(grant_id="grant_b")
+    target = "field_a" if same else "field_b"
+    wire.env.app.state.router.choices = [{**EDIT, "target_ref": target}, EDIT]
+    obs = wire.observation(await wire.watch())
+    obs["targets"][0]["target_ref"] = target
+    await wire.send(obs)
+    if not same:
+        assert (await wire.recv("prepare"))["run_id"] == second["id"]
+        return
+    await wire.recv("unwatch")
+    waiting = await wire.detail(second)
+    assert waiting["seq"] == 0 and waiting["decision"]["kind"] == "uncertain"
+    assert (
+        await wire.command(waiting, "approve", decision_id=waiting["decision"]["id"])
+    ).is_success
+    permit2 = await wire.issue(await wire.prepare())
+    assert permit2["op_id"] != permit["op_id"]
+    await wire.send(wire.proof(permit2))
+    await wire.recv("unwatch")
+    assert (await wire.detail(second))["outcome"] == "achieved"
+    assert (await wire.detail(first))["outcome"] == "unresolved"
+
+
+@pytest.mark.parametrize("same_output", [True, False])
+async def test_uncertain_download_follows_output_across_two_save_dialogs(wire, same_output):
+    await wire.close()
+    wire.scope = dict(
+        scope_ref="map", label="路线图", kind="window", verify_copy=True, actions=["invoke"]
+    )
+    await wire.connect()
+    await wire.grant(mode="operate")
+    wire.env.app.state.router.choices = [
+        dict(kind="invoke", target_ref=ref) for ref in ("save_1", "save_2")
+    ]
+
+    async def save(dialog, output):
+        run = await wire.start(goal="另存本次地图", check="copy", value=None)
+        target = dict(
+            role="Button",
+            target_ref="save_" + dialog,
+            actions=["invoke"],
+            state_ref="visible",
+            name="保存",
+        )
+        await wire.send(
+            wire.observation(
+                await wire.watch(),
+                targets=[target],
+                surface_ref="dialog_" + dialog,
+                output_ref=output,
+            )
+        )
+        return run
+
+    first = await save("1", "file_a")
+    permit = await wire.issue(await wire.recv("prepare"))
+    await wire.send(
+        {**operation(permit), "type": "receipt", "dispatch": "unknown", "effect": "unknown"}
+    )
+    await wire.recv("unwatch")
+    await wire.command(first, "stop")
+    second = await save("2", "file_a" if same_output else "file_b")
+    if same_output:
+        await wire.recv("unwatch")
+        assert (await wire.detail(second))["decision"]["kind"] == "uncertain"
+    else:
+        assert (await wire.recv("prepare"))["run_id"] == second["id"]
+    for call in wire.env.app.state.router.requests:
+        payload = call["messages"][-1].content
+        assert "file_a" not in payload and "dialog_1" not in payload
