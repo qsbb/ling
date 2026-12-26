@@ -40,13 +40,20 @@ async function main() {
       } else if (request.kind !== "read") {
         throw Error("Unknown command");
       }
-      const names = (await page.getByRole("button").allTextContents()).map(v => v.replace(/\s+/gu," ").trim());
+      const buttons = async area => (await area.getByRole("button").allTextContents())
+        .map(v => v.replace(/\s+/gu," ").trim());
+      const names = await buttons(page);
+      const dialog = page.locator(":modal");
+      const modal = await dialog.count() ? {
+        title: await dialog.getByRole("heading").innerText(),
+        text: await dialog.getByRole("paragraph").innerText(), names: await buttons(dialog),
+      } : null;
       const text = await page.locator("output").textContent();
       const image = request.pixels ? (await page.screenshot()).toString("base64") : null;
-      console.log(JSON.stringify({names, text, image}));
+      console.log(JSON.stringify({names, text, modal, image}));
     }
   } finally {
     await browser.close();
   }
 }
-main().catch(error => { console.error(error); process.exitCode = 1; });
+main().catch(error => { console.error(error); process.stdin.destroy(); process.exitCode = 1; });

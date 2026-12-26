@@ -85,13 +85,41 @@ def stable_id(win: Window, node) -> str:
     return signature(win, tuple(rid), info.automation_id, info.control_type)
 
 
-def controls(root):
+def _visible(root):
     nodes = [root, *root.descendants()]
     # Inspect password flags on the full window, including controls beyond
     # the returned UI tree limit. Never send a screenshot if this check fails.
     if not all(public(node.element_info) for node in nodes):
         raise Unavailable("private")
     return [node for node in nodes if node.is_visible()]
+
+
+def _modal(node) -> bool:
+    return (
+        node.element_info.control_type == "Window"
+        and node.is_dialog()
+        and bool(node.iface_window.CurrentIsModal)
+    )
+
+
+def controls(root):
+    # Some UIA providers leave the owning surface enabled and visible behind an
+    # embedded modal. Restrict the tree to the innermost blocking dialog. The
+    # password check still covers the whole window, including its background.
+    nodes = _visible(root)
+    modals = [node for node in nodes if node is not root and _modal(node)]
+    if not modals:
+        return nodes
+    candidates = []
+    for modal in modals:
+        subtree = _visible(modal)
+        if not subtree or subtree[0] is not modal or not _modal(modal):
+            raise Unavailable("target_changed")
+        if not any(_modal(n) for n in subtree[1:]):
+            candidates.append(subtree)
+    if len(candidates) != 1:
+        raise Unavailable("target_changed")
+    return candidates[0]
 
 
 def document(win, root, nodes) -> str:
@@ -102,6 +130,8 @@ def document(win, root, nodes) -> str:
             and node.iface_selection_item.CurrentIsSelected
         ):
             tabs.append((stable_id(win, node), node.element_info.name))
+    if nodes and nodes[0] is not root and _modal(nodes[0]):
+        tabs.append((stable_id(win, nodes[0]), nodes[0].element_info.name))
     return signature(win, root.element_info.name, tabs)
 
 

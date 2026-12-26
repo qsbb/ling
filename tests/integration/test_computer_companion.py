@@ -204,6 +204,14 @@ class Browser(WindowsSurface):
         result = self.exchange(dict(kind="read"))
         children = [self._node("Button", name) for name in result["names"]]
         children.append(self._node("Text", result["text"]))
+        if modal := result["modal"]:
+            dialog = self._node("Window", modal["title"])
+            dialog.is_dialog = lambda: True
+            dialog.iface_window = SimpleNamespace(CurrentIsModal=True)
+            inside = [self._node("Button", title) for title in modal["names"]]
+            inside.append(self._node("Text", modal["text"]))
+            dialog.descendants = lambda: inside
+            children.extend([dialog, *inside])
         self.root_node = self._node("Window", self.scope.label)
         self.root_node.descendants = lambda: children
         return self.win, self.root_node
@@ -412,6 +420,8 @@ async def test_real_download_and_version_bound_acceptance(logged_in, tmp_path, m
             )
             assert len(surface.actions) == 3
             assert len(router.requests) == (5 if "canvas" in flags else 3)
+            dialog = json.loads(router.requests[-1]["messages"][-1].content)["控件"]
+            assert {t["name"] for t in dialog if t["actions"]} == {"保存副本", "返回"}
             assert all(str(original) not in str(m["messages"]) for m in router.requests)
     finally:
         await asyncio.to_thread(surface.close)

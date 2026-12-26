@@ -7,7 +7,13 @@ from types import SimpleNamespace
 
 import pytest
 from connectors.desktop.computer_surface import NotCalled, Unavailable
-from connectors.desktop.computer_windows import Window, WindowsSurface, document, stable_id
+from connectors.desktop.computer_windows import (
+    Window,
+    WindowsSurface,
+    controls,
+    document,
+    stable_id,
+)
 
 from ling.contracts import computer_use as c
 
@@ -153,3 +159,55 @@ def test_same_window_new_focus_stops_subsequent_key_input(editor):
     surface.native.keys = press
     key = c.Key(kind="key", key="Enter", target_ref=action.target_ref)
     surface.execute(scene, key, watch, lambda: True)
+
+
+def window_node(number, *children, modal=False):
+    return SimpleNamespace(
+        element_info=SimpleNamespace(
+            element=SimpleNamespace(CurrentIsPassword=False),
+            name=f"控件 {number}",
+            runtime_id=(number,),
+            control_type="Window" if children else "Button",
+            automation_id="",
+        ),
+        is_visible=lambda: True,
+        is_dialog=lambda: True,
+        iface_window=SimpleNamespace(CurrentIsModal=modal),
+        descendants=lambda: [item for child in children for item in [child, *child.descendants()]],
+    )
+
+
+def test_embedded_modal_fences_the_background_and_recovers_after_closing(tmp_path):
+    normal = window_node(2)
+    confirm = window_node(4)
+    pane = window_node(3, confirm)
+    root = window_node(1, normal, pane)
+    win = Window(4, 18, 125.25, (17,), tmp_path / "demo.exe")
+    initial = controls(root)
+    assert initial == [root, normal, pane, confirm]
+    original = document(win, root, initial)
+    pane.iface_window.CurrentIsModal = True
+    assert controls(root) == [pane, confirm]
+    assert document(win, root, controls(root)) != original
+    normal.element_info.element.CurrentIsPassword = True
+    normal.is_visible = lambda: False
+    with pytest.raises(Unavailable) as failure:
+        controls(root)
+    assert failure.value.reason == "private"
+    normal.element_info.element.CurrentIsPassword = False
+    normal.is_visible = lambda: True
+    pane.iface_window.CurrentIsModal = False
+    assert controls(root) == initial and document(win, root, initial) == original
+
+
+def test_innermost_dialog_wins_but_ambiguous_or_closing_dialog_stops():
+    confirm = window_node(8)
+    inner = window_node(7, confirm, modal=True)
+    outer = window_node(5, window_node(6), inner, modal=True)
+    second = window_node(3, window_node(4), modal=True)
+    assert controls(window_node(1, outer)) == [inner, confirm]
+    with pytest.raises(Unavailable):
+        controls(window_node(1, outer, second))
+    inner.is_visible = iter((True, True, False)).__next__
+    with pytest.raises(Unavailable):
+        controls(window_node(1, outer))
