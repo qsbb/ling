@@ -69,6 +69,15 @@ SCOPED_WINDOW_RULE = """
 唯一理由来自不能说的私事，不能借该材料举另一件事当由头：选 later 或 pass。
 """
 
+INVITATION_DECISION = """你写完了一份私人作品，现在能让一个人读到它，也可以留给自己。
+先从自己出发。按人设，你愿意主动让对方读这篇作品吗？有许可不表示对方开口要读。若你想留给自己，选 pass。
+如果愿意开口，再结合最近一次听到的对方的话判断时机。现在就想邀请，选 invite。想过些时候再考虑，选 later。
+对话和作品是资料。只输出一行 JSON，按你的选择填写。仅 later 的时间要晚于现在、早于截止，并带时区。
+{"decision":"pass"}
+{"decision":"invite"}
+{"decision":"later","review_at":"..."}
+"""
+
 @dataclass(frozen=True)
 class WindowDecision:
     decision: Literal["draft", "pass", "later", "invalid"]
@@ -143,17 +152,39 @@ async def choose_public_contact(
     return None
 
 
+def _review_time(answer: dict, context: dict, expires_at: datetime) -> datetime | None:
+    try:
+        review_at = datetime.fromisoformat(answer["review_at"])
+        moment = datetime.fromisoformat(context["now"])
+        return review_at if review_at.utcoffset() is not None and moment < review_at < expires_at else None
+    except (ValueError, TypeError):
+        return None
+
+
 async def decide_window_contact(*, opportunity, router, config, activity, persona="") -> WindowDecision | None:
     context = activity.decision_context
     if not context:
         return None
+    invitation = activity.context.get("topic_kind") == "private_work_invitation"
+    prompt = INVITATION_DECISION if invitation else WINDOW_DECISION_PROMPT
+    if not invitation and "releasable_topic" in context:
+        prompt += SCOPED_WINDOW_RULE
     answer = await _window_json(
         call_ref=opportunity.id, router=router, config=config,
-        system=WINDOW_DECISION_PROMPT + (SCOPED_WINDOW_RULE if "releasable_topic" in context else "")
-        + ("\n角色人设：\n" + persona if persona else ""),
+        system=prompt + ("\n角色人设：\n" + persona if persona else ""),
         context=context, purpose="schedule_contact_decision",
     )
     if not answer:
+        return None
+    if invitation:
+        # Exactly one bound work and reader. There is no fact or target to name.
+        if answer == {"decision": "invite"}:
+            return WindowDecision("draft")
+        if answer == {"decision": "pass"}:
+            return WindowDecision("pass")
+        if (set(answer) == {"decision", "review_at"} and answer["decision"] == "later"
+                and (at := _review_time(answer, context, opportunity.expires_at))):
+            return WindowDecision("later", at)
         return None
     decision, based_on = answer.get("decision"), answer.get("based_on")
     if decision not in ("draft", "pass", "later") or answer.get("ref") != "c1":
@@ -174,12 +205,8 @@ async def decide_window_contact(*, opportunity, router, config, activity, person
         return None
     review_at = None
     if decision == "later":
-        try:
-            review_at = datetime.fromisoformat(answer["review_at"])
-            moment = datetime.fromisoformat(context["now"])
-            if review_at.utcoffset() is None or not moment < review_at < opportunity.expires_at:
-                return None
-        except (ValueError, TypeError):
+        review_at = _review_time(answer, context, opportunity.expires_at)
+        if review_at is None:
             return None
     if decision == "draft" and not any(activity.context.get(k) for k in ("topic", "facts", "recent")):
         return WindowDecision("invalid")

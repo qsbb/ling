@@ -74,6 +74,7 @@ from sqlalchemy import and_, func, select, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
+from ling.domains.agenda.original_expression import invitation_need, opportunity_source
 from ling.domains.delivery_keys import digest, target_fingerprint
 from ling.domains.proactive.service import ShareDecision
 from ling.domains.proactive.sources import REASON_SCHEDULE_CONTACT, RECONSIDER_AT_DUE
@@ -1291,20 +1292,25 @@ async def dispatch_pending(
                     reason=f"发送前校验未通过：{web_guard.reason}",
                 )
                 continue
-            if only_opportunity_id is not None:
-                # The live-turn override is specific and may disappear while
-                # the regular target and binding are being verified.
+            invitation = invitation_need(opportunity_source(row))
+            if only_opportunity_id is not None or invitation:
+                # Recheck the live turn or exact permission at the Web write.
+                # A local invitation and its chat receipt commit together.
                 try:
                     await continuity_gate(row, window)
                 except _ShareBlocked as block:
                     await settle_blocked(row, block)
                     continue
-            await _append_conversation_message(
+            saved = await _append_conversation_message(
                 session,
                 window_id=window.id,
                 text=str(row.draft_text),
                 opportunity_id=row.id,
             )
+            if invitation and not saved:
+                await settle(row, state="failed", reason="未能在原私聊保存邀请")
+                failed += 1
+                continue
             await settle(row, state="sent", reason="web")
             settle_proactive_ledger_attempt(
                 delivery_ledger, opportunity_id=row.id, state="sent"
@@ -1861,7 +1867,7 @@ async def _repair_transcripts(session: AsyncSession, actor_id: str) -> None:
 
 async def _append_conversation_message(
     session: AsyncSession, *, window_id: str, text: str, opportunity_id: str
-) -> None:
+) -> str | None:
     """把主动消息落成会话里的一条她的消息。
 
     `origin=simulated` 标明这是**模拟生成**的内容（不是真实经历、不是用户的
@@ -1882,7 +1888,7 @@ async def _append_conversation_message(
             # A receipt can arrive after the conversation was reassigned.
             window = await session.get(Window, window_id, populate_existing=True, with_for_update=True)
             if not window or target_fingerprint(window) != (binding.snapshot or {}).get("target_fingerprint"):
-                return
+                return None
         from ling.domains.proactive.binding import dialogue_sources
 
         references = dialogue_sources(binding.snapshot or {})
@@ -1890,7 +1896,7 @@ async def _append_conversation_message(
     reserved = meta.get("message_id")
     if reserved and meta.get("turn_id"):
         if not window or meta.get("account_digest") != digest(window.platform_account_ref):
-            return
+            return None
         prior = await session.get(Message, reserved, with_for_update=True, populate_existing=True)
         if prior is not None:
             if (prior.window_id == window_id and prior.turn_id == meta["turn_id"]
@@ -1898,7 +1904,7 @@ async def _append_conversation_message(
                     and not (prior.retracted_at or prior.recalled_at or prior.memory_hidden_at)
                     and text.startswith(prior.text + "\n")):
                 prior.text = text
-            return
+            return None
     message = await conversation.add_message(
         window_id, role="actor", text=text, origin=Origin.simulated, context_sources=references,
         turn_id=meta.get("turn_id"), attempt=meta.get("turn_attempt", 1),
@@ -1913,6 +1919,7 @@ async def _append_conversation_message(
         message.message_id,
         opportunity_id,
     )
+    return message.message_id
 
 
 __all__ = [

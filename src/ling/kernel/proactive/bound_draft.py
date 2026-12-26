@@ -112,6 +112,8 @@ async def _decide(opportunity, router, config, persona, activity, now) -> Window
         return WindowDecision("draft") if choice == "draft" else None
     profile = persona.decision_context("private", purpose="proactive") if persona else ""
     if activity.decision_context is not None:
+        # An invitation is scoped to this persona's own verified owner.
+        # Its private decision may use character traits, not expression-only examples.
         if persona and activity.context.get("topic_kind") in {"new_original_expression", "verified_public_result"}:
             profile = persona.public_profile_voice()
         return await decide_window_contact(
@@ -139,6 +141,15 @@ def _initiative(opportunity, activity: ActivityDraftInput | None) -> tuple[str, 
         wish = "第一次提起自己的想法。这件事没有和对方讨论过"
     elif material.get("topic_kind") == "verified_public_result":
         wish = "第一次和对方分享自己已核实的公开成果。没有证据表明对方参与过或已经看过"
+    elif material.get("topic_kind") == "private_work_invitation":
+        material = dict(material)
+        wish = (
+            "想问问眼前这个人，愿不愿意读我刚写好的作品。只说邀请对方的那句话，读稿入口由界面提供。"
+            if material.pop("has_excerpt", False) else
+            "想邀请对方读一下我写完的作品。用我平常说话的口吻，直接问对方愿不愿意读。"
+            "只写这句问话，读稿入口由界面提供。"
+        )
+        wish += "如果有摘录，可以引用这句正文。保留不知道的细节，不添加标题、情节、创作经过、对方近况或操作说明"
     elif "模拟活动" in material:
         wish = "想和对方聊聊刚才在模拟生活中的经历"
         material = {key: value for key, value in material.items() if key in {
@@ -198,7 +209,9 @@ async def _express(
             window=window, snapshot=snapshot, connector=connector, current=current,
             wish=wish, material=material, scoped=scoped,
         )
-        if reply and reply.chose_voice:
+        if reply and reply.chose_voice and activity and activity.context.get("topic_kind") == "private_work_invitation":
+            voice_allowed = False
+        elif reply and reply.chose_voice:
             audio_supported = connector is None or connector.capabilities().media_supported(Modality.audio)
             _, voice_allowed = await voice_help_for(window, snapshot, audio_supported)
         block = await blocked(check_activity=True)

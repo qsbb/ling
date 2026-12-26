@@ -29,6 +29,7 @@ from ling.domains.agenda.contacts import edit_planned_window as edit_planned_win
 from ling.domains.agenda.intents import IntentService
 from ling.domains.agenda.original_expression import (
     authorized_originals,
+    invitation_need,
     opportunity_source,
     original_need,
     public_result_need,
@@ -38,6 +39,7 @@ from ling.domains.agenda.timeline import (
     load_commitment_anchors,
     plan_day_for,
     resolve_plan_timezone,
+    resolve_zone,
 )
 from ling.domains.conversation.service import UNREAD_ATTENTION_STATES
 from ling.domains.identity.service import IdentityService, normalize_display_name
@@ -67,6 +69,7 @@ from ling.infra.models import (
     SessionPolicyRow,
     Subject,
     Window,
+    WindowDialogueOverride,
 )
 from ling.infra.security import new_id
 from ling.kernel.calendar_lineage import CalendarLineage
@@ -132,6 +135,21 @@ async def original_expression_recipient(
     if not await _owned(db, window) or (await share_pause(db, subject.id, now=now)).paused:
         return None
     return _recipient(window, subject, grant, policy)
+
+
+async def invitation_windows(db: AsyncSession, *, actor: str, subject: str, now: datetime, config, persona: str):
+    """Resolve this owner's Web chats in one query. Web has no instance-level override."""
+    from ling.settings.conversation_inheritance import resolve_conversation_settings
+
+    query = _eligible(actor, now).add_columns(WindowDialogueOverride.overrides).outerjoin(
+        WindowDialogueOverride, WindowDialogueOverride.window_id == Window.id,
+    ).where(
+        Subject.id == subject, Window.channel == "web", Window.recovery_owner_subject_id.is_(None),
+    ).order_by(Window.updated_at.desc(), Window.id)
+    return [
+        window for window, _, _, _, overrides in await db.execute(query)
+        if resolve_conversation_settings(config, session_overrides=overrides).persona_id.value == persona
+    ]
 
 
 async def _contacts(
@@ -309,19 +327,26 @@ def _independent_key(actor: str, route: Recipient | None, need: str) -> str:
     return f"schedule_contact:request:{proposal}"
 
 
-async def _register_independent(
-    db: AsyncSession, actor: str, route: Recipient, reference: str, t0: datetime, t1: datetime, *, public: bool,
+async def register_independent_contact(
+    db: AsyncSession, actor: str, route: Recipient, reference: str, t0: datetime, t1: datetime,
 ) -> str | None:
-    need = public_result_need(reference) if public else original_need(reference)
+    public = public_result_need(reference)
+    invitation = invitation_need(reference)
+    need = public or invitation or original_need(reference)
     if not need or t0 >= t1:
         return None
+    version, motive = 3, "考虑分享一段已有许可的本人原表达"
+    if public:
+        version, motive = 4, "考虑分享一个本人公开成果"
+    elif invitation:
+        version, motive = 5, "考虑邀请对方读自己的定稿、聊聊想法。也可以留给自己或稍后再想"
     try:
         async with db.begin_nested():
             item = await ProactivityService(db, actor_id=actor).propose(
                 kind=REASON_SCHEDULE_CONTACT, reason_code=REASON_SCHEDULE_CONTACT,
                 reason=json.dumps({
-                    "v": 4 if public else 3, "need": need, "purpose": None, "facts": [], "cue": "分享",
-                    "motive": "考虑分享一个本人公开成果" if public else "考虑分享一段已有许可的本人原表达",
+                    "v": version, "need": need, "purpose": None, "facts": [], "cue": "分享",
+                    "motive": motive,
                     "topic": reference,
                 }, ensure_ascii=False),
                 visibility="actor_private", subject_id=route.subject, target_window_id=route.window,
@@ -405,7 +430,7 @@ async def select_public_contact_for_sweep(
         ):
             ledger.result_ref = "source_or_recipient_changed"
             return None
-        action_id = await _register_independent(db, actor, route, result.reference, now, result.expires_at, public=True)
+        action_id = await register_independent_contact(db, actor, route, result.reference, now, result.expires_at)
         ledger.result_ref = "selected" if action_id else "already_claimed"
         return action_id
 
@@ -438,7 +463,7 @@ async def collect_independent_contact_opportunities(
             consent_revision=route.revision, target_fingerprint=route.fingerprint, now=now, reference=reference,
             window_start=grant.starts_at, window_end=grant.expires_at, exact_interval=True, lock=True,
         ):
-            await _register_independent(db, actor, route, reference, grant.starts_at, grant.expires_at, public=False)
+            await register_independent_contact(db, actor, route, reference, grant.starts_at, grant.expires_at)
 
     result = await public_result(db, actor, now)
     if result is None or not (need := public_result_need(result.reference)):
@@ -464,7 +489,7 @@ async def collect_independent_contact_opportunities(
         id=new_id("idem"), scope=PUBLIC_CHOICE_SCOPE, key=chosen_key, result_ref="single", created_at=now,
     ).on_conflict_do_nothing(index_elements=["scope", "key"]).returning(IdempotencyKey.id))
     if claimed:
-        await _register_independent(db, actor, route, result.reference, now, result.expires_at, public=True)
+        await register_independent_contact(db, actor, route, result.reference, now, result.expires_at)
     return False
 
 
@@ -483,6 +508,7 @@ def _message_topic(message: Message) -> str:
 
 async def _scoped_topics(
     db: AsyncSession, window: Window, subject: Subject, now: datetime, *, reference: str | None = None,
+    latest_only: bool = False,
 ) -> dict[str, str]:
     # The independently available basis must already be known in this exact private
     # conversation. Mere actor intent or public-looking paraphrase is not an invitation.
@@ -498,7 +524,8 @@ async def _scoped_topics(
         if kind != "message" or not sep or not source_id:
             return {}
         query = query.where(Message.id == source_id)
-    known = list(await db.scalars(query.order_by(Message.sequence.desc()).limit(3)))
+    # When judging timing, a skipped latest message must not revive an older one.
+    known = list(await db.scalars(query.order_by(Message.sequence.desc()).limit(1 if latest_only else 3)))
     result = {}
     for item in known:
         if (
@@ -509,7 +536,7 @@ async def _scoped_topics(
             continue
         token = _message_topic(item)
         if reference is None or token == reference:
-            result[token] = item.text[:160]
+            result[token] = item.text if latest_only else item.text[:160]
     return result
 
 
@@ -783,6 +810,10 @@ async def original_contact_basis_available(
     reference = opportunity_source(opportunity)
     if reference is None:
         return True
+    if invitation_need(reference):
+        from ling.kernel.work.invitation import authorized
+
+        return await authorized(db, get_settings(), opportunity, now) is not None
     target = await planned_target(db, opportunity, now)
     if target is None or opportunity.not_before is None:
         return False
@@ -898,6 +929,39 @@ async def modern_contact_window_busy(
     return any(item.start_at <= now < item.end_at for item in anchors)
 
 
+async def _invitation_input(
+    db: AsyncSession, row: ProactiveOpportunity, window: Window, person: Subject,
+    now: datetime, timezone: str, inbound_version: int,
+) -> ActivityDraftInput | None:
+    """Only the decision sees the latest words. The composer gets the approved excerpt, if any."""
+    from ling.kernel.work.invitation import authorized
+
+    edition = await authorized(db, get_settings(), row, now, lock=True)
+    if edition is None or row.not_before is None:
+        return None
+    recipient = (normalize_display_name(person.display_name) or "")[:24] if person.trust_level != "stranger" else ""
+    material: dict[str, object] = {
+        "recipient": recipient, "topic_kind": "private_work_invitation", "topic": edition.topic,
+        "has_excerpt": bool(edition.excerpt),
+    }
+    zone = resolve_zone(timezone)
+    decision: dict[str, object] = {
+        "now": now.astimezone(zone).isoformat(), "expires_at": row.expires_at.astimezone(zone).isoformat(),
+        "recipient": recipient, "topic": edition.topic,
+    }
+    recent = await _scoped_topics(db, window, person, now, latest_only=True)
+    if recent:
+        decision["recent"] = next(iter(recent.values()))
+    # A later choice needs a fresh occasion and the same reader. Do not store chat text.
+    binding = [material, opportunity_source(row), inbound_version, list(recent), row.not_before.isoformat(),
+               row.expires_at.isoformat()]
+    context = hashlib.sha256(json.dumps(binding, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+    return ActivityDraftInput(
+        {"action": row.id, "context": context, "agenda_control": await _control_revision(db, row.actor_id)},
+        material, decision_context=decision,
+    )
+
+
 async def _window_input(
     db: AsyncSession, row: ProactiveOpportunity, now: datetime,
 ) -> ActivityDraftInput | ShareDecision | None:
@@ -948,13 +1012,14 @@ async def _window_input(
     purpose_revision = None
     is_original = life and metadata.get("v") == 3 and bool(original_need(topic_ref))
     is_public_result = life and metadata.get("v") == 4 and bool(public_result_need(topic_ref))
-    clean_basis = is_original or is_public_result
+    is_invitation = life and metadata.get("v") == 5 and bool(invitation_need(topic_ref))
+    clean_basis = is_original or is_public_result or is_invitation
     if independent != clean_basis:
         # Reject pre-separation candidate rows created by a mixed planner.
         return None
     if life:
         if (
-            metadata.get("v") != (4 if is_public_result else 3 if is_original else 2) or not isinstance(metadata.get("need"), str)
+            (not clean_basis and metadata.get("v") != 2) or not isinstance(metadata.get("need"), str)
             or not metadata["need"].startswith("need:") or not topic_ref
         ):
             return None
@@ -967,6 +1032,10 @@ async def _window_input(
         inbound_version, unread = await _inbound_version(db, row, now)
         if unread:
             return None
+        if is_invitation:
+            if invitation_need(topic_ref) != metadata["need"] or purpose is not None or refs:
+                return None
+            return await _invitation_input(db, row, window, person, now, timezone, inbound_version)
         if is_public_result:
             if public_result_need(topic_ref) != metadata["need"] or purpose is not None or refs:
                 return None

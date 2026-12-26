@@ -12,7 +12,11 @@ from typing import TYPE_CHECKING, Protocol
 from sqlalchemy import select
 
 from ling.domains.agenda.observation import Observation, ObservedFact
-from ling.domains.agenda.original_expression import opportunity_source, public_result_need
+from ling.domains.agenda.original_expression import (
+    invitation_need,
+    opportunity_source,
+    public_result_need,
+)
 from ling.infra.models import ProactiveDraftBinding, ProactiveOpportunity
 from ling.ports.agenda import REASON_SCHEDULE_CONTACT
 
@@ -178,6 +182,12 @@ def contact_cue(row: ScheduleSegmentRow) -> str | None:
             return ref.removeprefix(CONTACT_REF)
     return None
 
+
+def fixed_contact_window(reference: str | None) -> bool:
+    """An invitation or a public result has its own expiry and reconsideration time."""
+    return bool(invitation_need(reference) or public_result_need(reference))
+
+
 async def edit_planned_window(
     db: AsyncSession, *, actor_id: str, action_id: str, now: datetime,
     start: datetime | None = None, end: datetime | None = None,
@@ -203,7 +213,7 @@ async def edit_planned_window(
     ):
         return False
     if start is not None and (reference := opportunity_source(row)):
-        if public_result_need(reference):
+        if fixed_contact_window(reference):
             return False
         from ling.domains.agenda.original_expression import authorized_originals
 

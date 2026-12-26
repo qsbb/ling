@@ -1,4 +1,4 @@
-"""An authenticated pull of a final, save-only commission in its original chat."""
+"""An authenticated pull of a verified commission or an invited private edition."""
 
 from fastapi import APIRouter, Depends, Response
 from sqlalchemy import select
@@ -7,7 +7,8 @@ from ling.api.deps import CurrentAuth, DbSession, SettingsDep
 from ling.api.errors import not_found
 from ling.api.guards import SameOriginWrite
 from ling.domains.work import grants, service
-from ling.infra.models import WorkRow
+from ling.infra.models import WorkRow, utcnow
+from ling.kernel.work import invitation
 
 
 def private(response: Response):
@@ -46,12 +47,22 @@ async def _verified(db, w, user):
 
 
 @router.get("/sessions/{sid}/saved-results")
-async def listing(sid: str, auth: CurrentAuth, db: DbSession, settings: SettingsDep):
+async def listing(
+    sid: str, auth: CurrentAuth, db: DbSession, settings: SettingsDep, invitations_only: bool = False,
+):
     actor, user = settings.actor_id, auth.user
     win = await service.private(db, actor, user.subject_id, sid)
     if not win or win.channel != "web":
         raise not_found("没有可取阅的作品")
     items = []
+    async for edition, message, expires in invitation.readings(db, settings, user, sid, utcnow()):
+        items.append(dict(
+            id=edition.work.id, revision=edition.work.revision, ref=edition.draft.seq,
+            title=message.text, at=message.created_at, invitation=edition.event.seq,
+            message_id=message.id, expires_at=expires,
+        ))
+    if invitations_only:
+        return items
     rows = await db.scalars(
         _eligible(actor, user.subject_id, sid).order_by(WorkRow.updated_at.desc())
     )
@@ -73,8 +84,15 @@ async def read(
     auth: CurrentAuth,
     db: DbSession,
     settings: SettingsDep,
+    grant: int | None = None,
 ):
     user = auth.user
+    if grant is not None:
+        async for edition, _, _ in invitation.readings(
+            db, settings, user, sid, utcnow(), target=(wid, revision, ref, grant),
+        ):
+            return {"body": edition.draft.data["body"], "ref": edition.draft.seq}
+        raise not_found("作品不可用或版本已变化")
     w = await db.scalar(
         _eligible(settings.actor_id, user.subject_id, sid)
         .where(WorkRow.id == wid, WorkRow.revision == revision)
@@ -95,8 +113,16 @@ async def withdraw(
     auth: SameOriginWrite,
     db: DbSession,
     settings: SettingsDep,
+    grant: int | None = None,
 ):
     user = auth.user
+    if grant is not None:
+        async for edition, _, _ in invitation.readings(
+            db, settings, user, sid, utcnow(), target=(wid, revision, ref, grant), withdraw=True,
+        ):
+            if await invitation.withdraw(db, edition.work, grant):
+                return {"withdrawn": True}
+        raise not_found("作品不可用或版本已变化")
     w = await db.scalar(
         _eligible(settings.actor_id, user.subject_id, sid)
         .where(WorkRow.id == wid, WorkRow.revision == revision)

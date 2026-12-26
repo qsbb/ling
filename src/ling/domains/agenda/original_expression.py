@@ -19,6 +19,7 @@ from ling.ports.agenda import REASON_SCHEDULE_CONTACT
 
 ORIGINAL_PREFIX = "original-expression:"
 PUBLIC_RESULT = "public-result:"
+WORK_INVITATION = "work-invitation:"
 
 
 def origin_key(text: str) -> str:
@@ -51,6 +52,16 @@ def public_result_need(reference: str | None) -> str | None:
     return "need:" + hashlib.sha256(f"public-result:{source}".encode()).hexdigest()
 
 
+def invitation_need(reference: str | None) -> str | None:
+    """One explicit permission, not an original expression or a public work."""
+    if not reference or not reference.startswith(WORK_INVITATION):
+        return None
+    work, _, event = reference.removeprefix(WORK_INVITATION).partition(":")
+    if not work or not event.isascii() or not event.isdecimal() or len(event) > 10:
+        return None
+    return "need:" + content_digest(reference)
+
+
 def opportunity_source(row: ProactiveOpportunity) -> str | None:
     if (
         row.reason_code != REASON_SCHEDULE_CONTACT
@@ -62,7 +73,9 @@ def opportunity_source(row: ProactiveOpportunity) -> str | None:
     except ValueError:
         return None
     topic = payload.get("topic") if isinstance(payload, dict) else None
-    return topic if isinstance(topic, str) and (original_need(topic) or public_result_need(topic)) else None
+    if isinstance(topic, str) and (original_need(topic) or public_result_need(topic) or invitation_need(topic)):
+        return topic
+    return None
 
 
 async def authorized_originals(

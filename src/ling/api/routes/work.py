@@ -8,7 +8,7 @@ from sqlalchemy import or_, select, update
 
 from ling.api.deps import DbSession, SettingsDep
 from ling.api.errors import LingError, not_found
-from ling.api.guards import OwnerAuth, OwnerWrite
+from ling.api.guards import OwnerAuth, OwnerWrite, OwnerWriteAction
 from ling.capabilities import agent_runners
 from ling.contracts.v1 import ErrorCode
 from ling.domains.agenda.timeline import resolve_plan_timezone
@@ -18,7 +18,7 @@ from ling.domains.work.contracts import Command, Options, Request, Strict
 from ling.domains.work.observations import observed_drafts
 from ling.infra.models import Window, WorkEvent, WorkPolicy, WorkRow, WorkRunnerProbe, utcnow
 from ling.kernel.life_creation import work_current
-from ling.kernel.work import boundaries, calls, children, domain_tools, external, probes
+from ling.kernel.work import boundaries, calls, children, domain_tools, external, invitation, probes
 
 
 def no_cache(response: Response):
@@ -178,6 +178,8 @@ async def detail(wid: str, db: DbSession, auth: OwnerAuth, settings: SettingsDep
             attempts=[],
         )
     item = await summary(db, w)
+    if invitation.eligible(w):
+        item["invitation"] = await invitation.options(db, settings, w, auth.user, utcnow())
     if w.source.get("input_job", "").startswith("computer:"):
         ref = w.source["input_job"][9:]
         field = (await jobs.work_fields(db, w.actor_id, w.subject_id, owner=auth.user.id)).get(ref)
@@ -295,6 +297,26 @@ async def read(wid: str, ref: int, db: DbSession, auth: OwnerAuth, settings: Set
     if not ev:
         raise not_found("版本不可用")
     return service.draft_data(ev)
+
+
+@router.post("/work/{wid}/invitation")
+async def allow_invitation(
+    wid: str, data: invitation.Approval, db: DbSession, auth: OwnerWrite, settings: SettingsDep,
+    request_key: str = Depends(key),
+):
+    w = await access(db, auth, settings, wid, lock=True)
+    try:
+        return {"event": await invitation.allow(db, settings, w, auth.user, data, request_key, utcnow())}
+    except service.Conflict as exc:
+        raise conflict(exc) from exc
+
+
+@router.delete("/work/{wid}/invitation/{event}")
+async def revoke_invitation(wid: str, event: int, db: DbSession, auth: OwnerWriteAction, settings: SettingsDep):
+    w = await access(db, auth, settings, wid, lock=True, forgetting=True)
+    if not await invitation.withdraw(db, w, event):
+        raise not_found("这份邀请许可已失效或已更换")
+    return {"withdrawn": True}
 
 
 @router.post("/work/{wid}/commands")

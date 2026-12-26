@@ -77,8 +77,9 @@ from ling.contracts.v1 import (
     TodayOutlineItem,
 )
 from ling.domains.agenda.calendar import CALENDAR_SOURCE, calendar_source_refs
-from ling.domains.agenda.contacts import contact_cue
+from ling.domains.agenda.contacts import contact_cue, fixed_contact_window
 from ling.domains.agenda.intents import IntentService, IntentView
+from ling.domains.agenda.original_expression import invitation_need, opportunity_source
 from ling.domains.agenda.timeline import (
     COMMITMENT_ANCHOR,
     SLEEP_ANCHOR,
@@ -1212,10 +1213,12 @@ async def get_agenda_controls(
         if not target and state != "unknown":
             continue
         new = (row.source_event_id or "").startswith("agenda-plan:")
+        reference = opportunity_source(row)
         opportunities.append({
             "id": row.id, "state": state, "start": row.not_before, "end": row.expires_at,
             "label": (normalize_display_name(target[1].display_name) or "私聊对象") if target else "私聊机会",
-            "source": "自主日程" if new else "旧日程",
+            "source": "作品邀请" if invitation_need(reference) else "自主日程" if new else "旧日程",
+            "fixed_window": fixed_contact_window(reference),
             "editable": bool(new and target and state == "consider" and row.state in ("candidate", "bound_candidate")
                              and row.not_before is not None and _aware(row.not_before) > now),
         })
