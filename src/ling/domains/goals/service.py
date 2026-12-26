@@ -11,7 +11,7 @@ from __future__ import annotations
 import hashlib
 import json
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta, tzinfo
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -228,6 +228,7 @@ class CommitmentView:
     conversation_source: bool = False
     duration_minutes: int | None = None
     reminder_event_id: str | None = None
+    request_replayed: bool = False
 
 
 def direction_key(row: GoalRow) -> str:
@@ -252,6 +253,30 @@ class GoalsService:
         self._session = session
         self._actor_id = actor_id
 
+    async def _claim_create(
+        self, scope: str, key: str, signature: str, record_id: str,
+    ) -> str | None:
+        """Return the original record ID for a retry, including concurrent requests."""
+        inserted = await self._session.scalar(
+            insert(IdempotencyKey).values(
+                id=new_id("idem"), scope=scope, key=key,
+                result_ref=f"{record_id}:{signature}",
+            )
+            .on_conflict_do_nothing(index_elements=["scope", "key"])
+            .returning(IdempotencyKey.id)
+        )
+        if not inserted:
+            result = await self._session.scalar(
+                select(IdempotencyKey.result_ref).where(
+                    IdempotencyKey.scope == scope, IdempotencyKey.key == key
+                )
+            )
+            previous, _, stamp = (result or "").partition(":")
+            if stamp != signature:
+                raise GoalConflict("创建请求的内容已变化")
+            return previous
+        return None
+
     # ---------------------------------------------------------- 目标
 
     async def create_goal(
@@ -267,23 +292,8 @@ class GoalsService:
             scope = "goal.create"
             key = _fingerprint([self._actor_id, request_key])
             signature = _fingerprint([title, horizon, note])
-            inserted = await self._session.scalar(
-                insert(IdempotencyKey).values(
-                    id=new_id("idem"), scope=scope, key=key,
-                    result_ref=f"{goal_id}:{signature}",
-                )
-                .on_conflict_do_nothing(index_elements=["scope", "key"])
-                .returning(IdempotencyKey.id)
-            )
-            if not inserted:
-                result = await self._session.scalar(
-                    select(IdempotencyKey.result_ref).where(
-                        IdempotencyKey.scope == scope, IdempotencyKey.key == key
-                    )
-                )
-                previous, _, stamp = (result or "").partition(":")
-                if stamp != signature:
-                    raise GoalConflict("创建请求的内容已变化")
+            previous = await self._claim_create(scope, key, signature, goal_id)
+            if previous:
                 old = await self._session.get(GoalRow, previous)
                 if not old or old.actor_id != self._actor_id:
                     raise GoalConflict("原方向已不可用")
@@ -409,6 +419,7 @@ class GoalsService:
         source_event_ids: list[str] | None = None,
         user_message_id: str | None = None,
         duration_minutes: int | None = None,
+        request_key: str | None = None,
     ) -> CommitmentView:
         if due_at.tzinfo is None:
             raise ValueError("承诺到期时间必须带时区")
@@ -453,8 +464,24 @@ class GoalsService:
             if user_message_id is not None:
                 sources = [f"turn:{source.turn_id}", f"message:{source.id}"]
 
+        cid = new_id("cmt")
+        if request_key is not None:
+            key = _fingerprint([self._actor_id, subject_id, request_key])
+            signature = _fingerprint([
+                text.strip()[:1000], due_at.astimezone(UTC).isoformat(), duration_minutes,
+                timezone, window_id, sources,
+            ])
+            previous = await self._claim_create("commitment.create", key, signature, cid)
+            if previous:
+                old = await self._session.scalar(select(CommitmentRow).where(
+                    CommitmentRow.id == previous, CommitmentRow.actor_id == self._actor_id,
+                    CommitmentRow.subject_id == subject_id, readable_commitment(),
+                ).execution_options(populate_existing=True))
+                if old is None:
+                    raise GoalConflict("原约定已不可用")
+                return replace(self._commitment_view(old), request_replayed=True)
         row = CommitmentRow(
-            id=new_id("cmt"),
+            id=cid,
             actor_id=self._actor_id,
             subject_id=subject_id,
             window_id=window_id,

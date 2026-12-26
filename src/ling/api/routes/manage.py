@@ -1077,6 +1077,7 @@ class GoalEdit(DirectionChange):
 
 
 class CommitmentCreate(BaseModel):
+    request_key: str | None = Field(default=None, min_length=1, max_length=128, pattern=r"\S")
     text: str = Field(min_length=1, max_length=1000)
     due_at: datetime
     duration_minutes: int | None = Field(default=None, strict=True, ge=0, description="0 仅提醒，正数预留时段")
@@ -1224,10 +1225,14 @@ async def create_commitment(
             timezone=body.timezone,
             window_id=body.window_id,
             source_event_ids=body.source_event_ids,
+            request_key=body.request_key,
         )
+    except GoalConflict as exc:
+        raise LingError(ErrorCode.conflict, str(exc), status_code=409) from exc
     except ValueError as exc:
         raise LingError(ErrorCode.invalid_request, str(exc), status_code=422) from exc
-    await _project_commitment(session, actor, view)
+    if not view.request_replayed:
+        await _project_commitment(session, actor, view)
     return {"commitment_id": view.commitment_id, "due_at": view.due_at.isoformat()}
 
 

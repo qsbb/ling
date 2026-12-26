@@ -14,6 +14,7 @@ from ling.domains.goals.service import GoalsService
 from ling.infra.db import session_scope
 from ling.infra.models import ActivityRow, DayPlanRow, OutboxEvent, ScheduleSegmentRow
 from ling.kernel.schedule_visibility import visible_segments
+from tests.integration.test_life_timeline import _create_member, _login, _member_client
 from tests.integration.test_schedule_calendars import (
     ACTOR,
     DAY,
@@ -160,6 +161,40 @@ async def test_invalid_calendar_end_rolls_back_the_reminder_event(logged_in):
     assert result.status_code == 422
     async with session_scope() as db:
         assert not await db.scalar(select(OutboxEvent.id).where(OutboxEvent.topic == "commitment.dispatch"))
+
+
+@pytest.mark.parametrize("duration", [30, 0])
+async def test_a_request_key_replays_the_same_persons_clock_without_recreating_a_cancelled_one(logged_in, duration):
+    await plans(MON)
+    client = logged_in.client
+    body = {
+        "text": "写张明信片", "due_at": at(15).isoformat(), "duration_minutes": duration,
+        "request_key": "postcard-1",
+    }
+
+    async def book(data, owner=client):
+        response = await owner.post("/v1/commitments", json=data)
+        assert response.status_code == 200, response.text
+        return response.json()["commitment_id"]
+
+    first, again = await asyncio.gather(book(body), book(body))
+    assert first == again
+    revision, _ = await anchors()
+    assert await book(body) == first and (await anchors())[0] == revision
+    changed = await client.post("/v1/commitments", json={**body, "text": "换一件事"})
+    assert changed.status_code == 409
+    await cancel(client, first, at(15))
+    assert await book(body) == first and not await rows_for(first)
+    async with session_scope() as db:
+        assert (await GoalsService(db).current_commitment(first)).state == "cancelled"
+        events = await db.scalars(select(OutboxEvent).where(OutboxEvent.topic == "commitment.dispatch"))
+        assert [event.state for event in events] == ["cancelled"]
+    deliberate = await book({**body, "request_key": "postcard-2"})
+    await _create_member()
+    async with _member_client(logged_in) as member:
+        await _login(member)
+        other = await book(body, member)
+    assert len({first, deliberate, other}) == 3
 
 
 async def test_rescheduling_does_not_remove_non_overlapping_blocks(logged_in):
