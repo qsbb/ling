@@ -91,13 +91,13 @@ def test_upstream_points_at_api_6520(name: str) -> None:
 
 
 @pytest.mark.parametrize("name", (*CONFIGS, "nginx.web-gateway.conf"))
-def test_only_paired_desktop_and_onebot_sockets_inherit_proxy_headers(name: str) -> None:
+def test_only_bound_sockets_upgrade_while_inheriting_proxy_headers(name: str) -> None:
     config = (DEPLOY / name).read_text(encoding="utf-8")
     assert HOST_HEADER.findall(config) == ["$http_host"]
     block = re.search(r"map \"\$uri:\$http_upgrade\" \$ling_ws_upgrade \{([^}]+)\}", config)
     assert block and 'default "";' in block[1]
     rules = re.findall(r"~\*(\S+) websocket;", block[1])
-    assert len(rules) == 2
+    assert len(rules) == 4
 
     def upgrades(uri: str) -> bool:
         return any(re.fullmatch(rule, uri, re.I) for rule in rules)
@@ -113,5 +113,13 @@ def test_only_paired_desktop_and_onebot_sockets_inherit_proxy_headers(name: str)
     assert not upgrades("/v1/update:websocket")
     assert "proxy_set_header Connection $ling_ws_connection;" in config
     assert "proxy_set_header Upgrade $ling_ws_upgrade;" in config
+    assert upgrades("/v1/voice-calls/media:WebSocket")
+    assert upgrades("/v1/universal/bx/ws:websocket")
+    assert not upgrades("/v1/universal/bx/frames:websocket")
+    assert not upgrades("/v1/universal/bx/admin/ws:websocket")
+    assert not upgrades("/v1/voice-calls/media/other:websocket")
+    assert not upgrades("/v1/voice-calls/media:h2c")
+    media = config.split("location ~ ^/v1/(?:voice-calls/media|", 1)[1].split("}", 1)[0]
+    assert "proxy_set_header" not in media and "proxy_buffering off;" in media
     location = config.split("location ~ ^/v1/onebot/instances/", 1)[1].split("}", 1)[0]
     assert "proxy_set_header" not in location  # 只要本层另配一个头，整组 server 头就失去继承。

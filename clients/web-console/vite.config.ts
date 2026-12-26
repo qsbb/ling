@@ -14,6 +14,7 @@ export default defineConfig({
     port: 5173,
     strictPort: true,
     proxy: {
+      '^/v1/(?:voice-calls/media|universal/[^/]+/ws)$': { target, changeOrigin: false, ws: true },
       // SSE 必须直通，不能压缩或缓冲
       '/v1': { target, changeOrigin: false, ws: false },
       '/healthz': { target, changeOrigin: false },

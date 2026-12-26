@@ -87,6 +87,7 @@ interface PolicyFormProps {
    * "已上传"——两边不一致，且没有任何报错。
    */
   busy?: boolean;
+  busyLabel?: string;
   /**
    * 本段里**不是数字**的字段（音色的 `voice` 对象、`voice_willingness` 枚举）。
    *
@@ -193,6 +194,7 @@ export function PolicyForm({
   sections,
   beforeSave,
   busy = false,
+  busyLabel = '上传中…',
   extraValues,
   onDraftIssues,
   onSaveError,
@@ -460,7 +462,7 @@ export function PolicyForm({
               </span>
             )}
             <button type="submit" className="button button--primary" disabled={disabled || invalidLimit}>
-              {busy ? '上传中…' : saving ? '发布中…' : '保存并发布'}
+              {busy ? busyLabel : saving ? '发布中…' : '保存并发布'}
             </button>
             <button type="button" className="button" onClick={() => { setMessage(null); void load(); }} disabled={disabled}>
               放弃修改

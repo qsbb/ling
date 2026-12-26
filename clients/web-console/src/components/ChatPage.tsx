@@ -20,7 +20,7 @@ import {
   SessionSidebar,
   supportsOneBotDeferred,
 } from './SessionSidebar';
-import { VoiceCallOverlay } from './VoiceCallOverlay';
+import { RoleCallDialog, useRoleCall } from './RoleCallDialog';
 import { ChatInspectorDrawer, inspectorTitles, type InspectorTab } from './chat/ChatInspectorDrawer';
 import { ShareMessageDialog } from './chat/ShareMessageDialog';
 import { ImageLightbox, type LightboxImage } from './chat/ImageLightbox';
@@ -210,7 +210,8 @@ export function ChatPage({
     }).catch(() => { if (active) setLocalSpeech(false); });
     return () => { active = false; };
   }, [voiceEligible]);
-  const canCall = voiceEligible && localSpeech;
+  const roleCall = useRoleCall(voiceEligible && session ? session.session_id : null);
+  const canCall = voiceEligible && (localSpeech || roleCall !== null);
   const renamable = session ? canRenameSession(session, user.role) : false;
   const editingTitle = renamable && editingTitleId !== null && editingTitleId === chat.currentId;
   const titleRequired = heading?.kind === 'web';
@@ -956,9 +957,14 @@ export function ChatPage({
             />
           )}
 
-          <VoiceCallOverlay
+          {voiceEligible && voiceCallOpen && session && <RoleCallDialog
+            key={session.session_id}
+            session={session.session_id}
+            profile={roleCall}
+            local={localSpeech}
+            onRefresh={() => { chat.reloadMessages(); chat.reloadSessions(); }}
             nativeOwner={voiceEligible}
-            open={canCall && voiceCallOpen}
+            open
             busy={busy}
             lastReplyText={latestActorMessage?.text || ''}
             onSendText={(text) => handleSend(text, { voiceCall: true })}
@@ -968,7 +974,7 @@ export function ChatPage({
               navigate('/settings/model');
             }}
             onClose={() => setVoiceCallOpen(false)}
-          />
+          />}
 
           {chat.notice ? (
             <div className={`toast toast--${chat.notice.kind}`} role="status">

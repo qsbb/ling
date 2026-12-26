@@ -23,6 +23,7 @@ import { PageTabPanel, PageTabs, SectionHeader, type PageTabSpec } from './PageT
 import { ConnectorsPage } from './ConnectorsPage';
 import { StickerExpressionPanel } from './StickerExpressionPanel';
 import { VoiceSettings } from './VoiceSettings';
+import { CallVoiceSettings } from './CallVoiceSettings';
 
 interface DialoguePageProps {
   onBack: () => void;
@@ -185,6 +186,9 @@ function VoicePolicy({ onBack }: DialoguePageProps) {
     error: null,
   });
   const [uploading, setUploading] = useState(false);
+  const [published, setPublished] = useState<SettingsConfig>();
+  const [bindings, setBindings] = useState<Record<string, string>>();
+  const [previewing, setPreviewing] = useState(false);
   /** 字段级错误（音色）：键是短名。 */
   const [fieldIssues, setFieldIssues] = useState<ReadonlyMap<VoiceField | 'kind', string>>(
     new Map(),
@@ -194,6 +198,8 @@ function VoicePolicy({ onBack }: DialoguePageProps) {
     try {
       const dialogue = config.dialogue ?? {};
       const legacy = normalizeWillingness(dialogue.voice_willingness);
+      setPublished(config);
+      setBindings(undefined);
       setVoice({
         loaded: true,
         preference: dialogue.voice_preference || (legacy === 'natural' ? ''
@@ -287,8 +293,9 @@ function VoicePolicy({ onBack }: DialoguePageProps) {
     return {
       voice: voicePayloadFrom(current.draft),
       voice_preference: current.preference,
+      ...(bindings ? { call_voices: bindings } : {}),
     };
-  }, []);
+  }, [bindings]);
 
   const issuesForPanel = useMemo(() => new Map<string, string>(fieldIssues), [fieldIssues]);
 
@@ -306,7 +313,8 @@ function VoicePolicy({ onBack }: DialoguePageProps) {
       onDraftIssues={collectDraftIssues}
       onSaveError={collectErrorIssue}
       onConfigLoaded={handleConfigLoaded}
-      busy={uploading}
+      busy={uploading || previewing}
+      busyLabel={previewing ? '声线处理中…' : undefined}
       sections={({ saving, issues }) => {
         const merged = new Map<VoiceField | 'kind', string>();
         for (const [key, value] of [...issuesForPanel, ...issues]) {
@@ -335,6 +343,12 @@ function VoicePolicy({ onBack }: DialoguePageProps) {
         }
         return (
           <>
+            {published && <CallVoiceSettings
+              providers={published.providers ?? []}
+              bindings={bindings ?? published.dialogue?.call_voices ?? {}}
+              onBindings={setBindings} saving={saving || uploading}
+              onBusy={setPreviewing} issue={issues.get('call_voices')}
+            />}
             <VoiceSettings
               preference={voice.preference}
               onPreference={(next) => setVoice((current) => ({ ...current, preference: next }))}

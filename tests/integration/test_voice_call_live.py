@@ -1,0 +1,485 @@
+"""A real private coordinator. Only the upstream model and audio are scripted."""
+
+import asyncio
+import json
+import re
+
+import pytest
+from sqlalchemy import select
+
+from ling.contracts.voice_calls import AudioCursor, AudioPacket
+from ling.infra.db import session_scope
+from ling.infra.models import ActorEvent, Message, OutboxEvent, SpeechSynthesisJob, Turn, utcnow
+from ling.infra.voice_calls import CallInput, CallOutput
+from ling.models.bailian_call import BailianAudio
+from ling.ports.model import ModelChunk
+from ling.ports.speech import AsrEvent
+from ling.voice_calls.evidence import Prefix
+from tests.integration.test_universal_links import serving
+from tests.integration.test_voice_call_media import speech as speech
+from tests.integration.voice_call_support import (
+    call_args,
+    configured,
+    handshake,
+    media_socket,
+    receive,
+    send,
+)
+from tests.regression.chat_fixture import ReplyProvider, install_provider, new_window
+
+pytestmark = pytest.mark.w0_web
+FIRST = "好，周日下午。"
+SECOND = "我们去公园吧？"
+
+
+async def setup(
+    env, *, mic=False, captions=True, answer=None, listen=None, render=None, quiet=None
+):
+    await configured(env)
+    wid = await new_window(env)
+    path = f"/v1/sessions/{wid}/voice-calls"
+    profile = (await env.client.get(path)).json()
+    response = await env.client.post(path, json=call_args(profile, mic=mic, captions=captions))
+    assert response.status_code == 200, response.text
+
+    async def script(request):
+        system = request.messages[0].content
+        if "接听选择" in system:
+            value = json.dumps(answer or {"act": "accept"})
+        elif "话轮选择" in system:
+            value = json.dumps(listen.pop(0) if listen else {"act": "submit"})
+        elif "双方仍然安静" in system:
+            value = json.dumps(quiet or {"act": "wait"})
+        elif render:
+            async for chunk in render(request):
+                yield chunk
+            return
+        else:
+            value = FIRST + SECOND
+        yield ModelChunk(delta=value)
+        yield ModelChunk(done=True, finish_reason="stop")
+
+    model = ReplyProvider(script)
+    install_provider(env, model)
+    return wid, response.json(), model
+
+
+async def history(wid):
+    async with session_scope() as db:
+        rows = await db.scalars(
+            select(Message).where(Message.window_id == wid).order_by(Message.sequence)
+        )
+        return [(row.role, row.text) for row in rows]
+
+
+async def part(ws, output, start=0, text=None):
+    item = await receive(ws, "output.part")
+    assert item["output_id"] == output and item["start_sample"] == start
+    assert item.get("text") == text
+    packet = AudioPacket.decode(await receive(ws), uplink=False)
+    assert packet.stream_id == output and packet.start_sample == start
+    assert (await receive(ws, "output.boundary"))["end_sample"] == start + 480
+
+
+async def text_turn(ws, text, event="input"):
+    await send(ws, "input.text", event_id=event, text=text)
+    opened = await receive(ws, "output.open")
+    accepted = await receive(ws, "input.accepted")
+    assert accepted["event_id"] == event and accepted["input_id"] == opened["input_id"]
+    assert opened["kind"] == "reply"
+    return opened["output_id"]
+
+
+async def hangup(ws):
+    await send(ws, "hangup", event_id="bye")
+    assert (await receive(ws, "ended"))["reason"] == "hangup"
+
+
+async def test_text_reply_settles_only_played_prefix_once(logged_in, speech):
+    env = logged_in
+    wid, ticket, model = await setup(env)
+    async with serving(env.app) as host, media_socket(env, host, ticket) as ws:
+        await handshake(ws, ticket)
+        out = await text_turn(ws, "周日有空吗")
+        await send(ws, "input.text", event_id="input", text="周日有空吗")
+        await part(ws, out, text=FIRST)
+        await part(ws, out, 480, SECOND)
+        assert (await receive(ws, "output.end"))["total_samples"] == 960
+        assert await history(wid) == [("user", "周日有空吗")]
+        async with session_scope() as db:
+            turn_id = (await db.scalars(select(Turn.id))).one()
+            assert env.app.state.cancels.partial(turn_id) == ""
+            assert not await db.scalar(
+                select(OutboxEvent).where(OutboxEvent.topic == "memory.extract")
+            )
+        await send(ws, "playback", state="playing", output_id=out, played_until=480)
+        await send(
+            ws, "interrupt", event_id="cut", played_until=720, output_id=out, reason="button"
+        )
+        end = await receive(ws, "settled")
+        assert end["confirmed_until"] == 480 and end["state"] == "interrupted"
+        await hangup(ws)
+    assert await history(wid) == [("user", "周日有空吗"), ("actor", FIRST)]
+    assert len(speech) == 2
+    assert any("正在实时通话" in m.content for r in model.requests for m in r.messages)
+    async with session_scope() as db:
+        output = (await db.scalars(select(CallOutput))).one()
+        source = (await db.scalars(select(CallInput))).one()
+        turn = (await db.scalars(select(Turn))).one()
+        assert turn.id == output.turn_id == source.turn_id and output.message_id
+        assert (
+            not output.sealed_prefix
+            and output.played_until == 720
+            and output.confirmed_until == 480
+        )
+        assert source.source == "text" and turn.client_turn_id.startswith("call:")
+        assert not await db.scalar(select(SpeechSynthesisJob))
+        async_events = (await db.scalars(select(OutboxEvent))).all()
+        assert [e.payload["actor_text"] for e in async_events if e.topic == "memory.extract"] == [
+            FIRST
+        ]
+        assert SECOND not in repr([e.payload for e in async_events])
+        assert SECOND not in repr(list(await db.scalars(select(ActorEvent.payload))))
+
+
+async def test_greeting_does_not_invent_user_turn(logged_in, speech):
+    env = logged_in
+    wid, ticket, _ = await setup(
+        env, answer={"act": "accept", "text": "你来啦。", "tone": "带一点笑意", "effect": "giggles"}
+    )
+    async with serving(env.app) as host, media_socket(env, host, ticket) as ws:
+        await handshake(ws, ticket)
+        opened = await receive(ws, "output.open")
+        assert opened["kind"] == "initiative" and "input_id" not in opened
+        out = opened["output_id"]
+        await part(ws, out, text="你来啦。")
+        await receive(ws, "output.end")
+        assert await history(wid) == []
+        await send(ws, "playback", state="done", output_id=out, played_until=480)
+        assert (await receive(ws, "settled"))["state"] == "completed"
+        await hangup(ws)
+    assert await history(wid) == [("actor", "你来啦。")]
+    assert speech[0][1].effect == "giggles" and speech[0][1].instruction == "带一点笑意"
+    async with session_scope() as db:
+        assert not await db.scalar(select(Turn))
+
+
+@pytest.fixture
+def asr(monkeypatch):
+    results = []
+    uploads = []
+
+    async def recognition(self, frames, options, *, call):
+        async for frame in frames:
+            uploads.append((call, frame.sequence, frame.data))
+            if results:
+                item = results.pop(0)
+                if isinstance(item, Exception):
+                    raise item
+                yield item
+
+    monkeypatch.setattr(BailianAudio, "recognize_stream", recognition)
+    return results, uploads
+
+
+async def say(ws, asr, cursor, text, *, utterance="u1", final=True, revision=1):
+    asr[0].append(AsrEvent(utterance, revision, text, final))
+    await ws.send(cursor.send(bytes(640)))
+
+
+async def test_partial_wait_and_correction_are_one_utterance(logged_in, speech, asr):
+    env = logged_in
+    wid, ticket, model = await setup(
+        env,
+        mic=True,
+        listen=[
+            {"act": "wait", "text": "嗯哼。", "tone": "轻快地应一声"},
+            {"act": "submit"},
+        ],
+    )
+    async with serving(env.app) as host, media_socket(env, host, ticket) as ws:
+        cursor = AudioCursor((await handshake(ws, ticket, mic=True))["mic_id"])
+        await say(ws, asr, cursor, "周四", final=False)
+        first = await receive(ws, "listen.start")
+        assert not (await receive(ws, "transcript"))["final"]
+        assert await history(wid) == [] and len(model.requests) == 1
+        await say(ws, asr, cursor, "周六……", revision=2)
+        assert (await receive(ws, "transcript"))["final"]
+        listener = await receive(ws, "output.open")
+        assert listener["kind"] == "listener" and listener["listen_id"] == first["listen_id"]
+        await part(ws, listener["output_id"], text="嗯哼。")
+        await receive(ws, "output.end")
+        await send(ws, "playback", state="done", output_id=listener["output_id"], played_until=480)
+        await receive(ws, "settled")
+        await say(ws, asr, cursor, "被重发的定稿", revision=3)
+        await say(ws, asr, cursor, "不对，是周日。", utterance="u2")
+        assert (await receive(ws, "transcript"))["utterance_id"] == "u2"
+        assert (await receive(ws, "listen.end"))["listen_id"] == first["listen_id"]
+        reply = await receive(ws, "output.open")
+        assert reply["kind"] == "reply" and reply["listen_id"] == first["listen_id"]
+        assert (await receive(ws, "input.accepted"))["source"] == "asr"
+        await part(ws, reply["output_id"], text=FIRST)
+        await part(ws, reply["output_id"], 480, SECOND)
+        await receive(ws, "output.end")
+        await send(ws, "playback", state="done", output_id=reply["output_id"], played_until=960)
+        await receive(ws, "settled")
+        await hangup(ws)
+    assert await history(wid) == [
+        ("actor", "嗯哼。"),
+        ("user", "周六……不对，是周日。"),
+        ("actor", FIRST + SECOND),
+    ]
+    assert len(asr[1]) == 4
+    assert len(speech) == 3
+
+
+async def test_false_hold_resumes_same_stream_then_correction_cuts_it(logged_in, speech, asr):
+    env = logged_in
+    wid, ticket, _ = await setup(
+        env, mic=True, captions=False, listen=[{"act": "backchannel"}, {"act": "submit"}]
+    )
+    async with serving(env.app) as host, media_socket(env, host, ticket) as ws:
+        cursor = AudioCursor((await handshake(ws, ticket, mic=True))["mic_id"])
+        out = await text_turn(ws, "你还记得上次吗？")
+        await part(ws, out)
+        await part(ws, out, 480)
+        await receive(ws, "output.end")
+        await send(ws, "hold", event_id="h", output_id=out, played_until=320)
+        await say(ws, asr, cursor, "嗯")
+        await receive(ws, "listen.start")
+        await receive(ws, "listen.end")
+        assert await receive(ws, "resume") == {
+            "type": "resume",
+            "hold_id": "h",
+            "output_id": out,
+            "reason": "backchannel",
+        }
+        await send(ws, "hold", event_id="h2", output_id=out, played_until=580)
+        await say(ws, asr, cursor, "等下，是早上。", utterance="u2")
+        await receive(ws, "listen.start")
+        await receive(ws, "listen.end")
+        cancel = await receive(ws, "cancel")
+        assert cancel["hold_id"] == "h2"
+        await send(
+            ws, "interrupt", event_id="final", output_id=out, played_until=580, reason="new_input"
+        )
+        assert (await receive(ws, "settled"))["confirmed_until"] == 480
+        out2 = (await receive(ws, "output.open"))["output_id"]
+        assert out2 != out
+        assert (await receive(ws, "input.accepted"))["source"] == "asr"
+        await send(ws, "playback", output_id=out, state="done", played_until=960)
+        await part(ws, out2)
+        await part(ws, out2, 480)
+        await receive(ws, "output.end")
+        await send(ws, "hangup", event_id="bye", output_id=out2, played_until=120)
+        assert (await receive(ws, "settled"))["confirmed_until"] == 0
+        assert (await receive(ws, "ended"))["reason"] == "hangup"
+    assert await history(wid) == [
+        ("user", "你还记得上次吗？"),
+        ("actor", FIRST),
+        ("user", "等下，是早上。"),
+    ]
+    assert len(speech) == 4
+
+
+async def test_mute_discards_partial_fresh_stream_and_asr_failure_keeps_text(
+    logged_in, speech, asr
+):
+    from ling.ports.speech import SpeechError, SpeechErrorKind
+
+    env = logged_in
+    wid, ticket, _ = await setup(env, mic=True)
+    async with serving(env.app) as host, media_socket(env, host, ticket) as ws:
+        cursor = AudioCursor((await handshake(ws, ticket, mic=True))["mic_id"])
+        await say(ws, asr, cursor, "半句话", final=False)
+        await receive(ws, "listen.start")
+        await receive(ws, "transcript")
+        await send(ws, "mute", muted=True, event_id="mute")
+        await receive(ws, "listen.end")
+        assert (await receive(ws, "mic.state"))["mic_id"] is None
+        await ws.send(cursor.send(b"\x03" * 640))
+        await send(ws, "mute", muted=False, event_id="unmute")
+        second = AudioCursor((await receive(ws, "mic.state"))["mic_id"])
+        assert second.stream_id > cursor.stream_id
+        await ws.send(cursor.send(b"\x04" * 640))
+        asr[0].append(SpeechError(SpeechErrorKind.unavailable, "供应商内部细节"))
+        await ws.send(second.send(bytes(640)))
+        assert (await receive(ws, "mic.state"))["muted"]
+        assert (await receive(ws, "error"))["code"] == "asr_unavailable"
+        out = await text_turn(ws, "这句打字")
+        await part(ws, out, text=FIRST)
+        await part(ws, out, 480, SECOND)
+        await receive(ws, "output.end")
+        await send(ws, "playback", state="done", output_id=out, played_until=960)
+        await receive(ws, "settled")
+        await hangup(ws)
+    assert await history(wid) == [("user", "这句打字"), ("actor", FIRST + SECOND)]
+    assert [item[1:] for item in asr[1]] == [(0, bytes(640)), (0, bytes(640))]
+
+
+async def test_disconnect_keeps_checkpoint_no_unheard_promise(logged_in, speech):
+    env = logged_in
+    wid, ticket, _ = await setup(env)
+    async with serving(env.app) as host, media_socket(env, host, ticket) as ws:
+        await handshake(ws, ticket)
+        out = await text_turn(ws, "去哪里")
+        await part(ws, out, text=FIRST)
+        await part(ws, out, 480, SECOND)
+        await receive(ws, "output.end")
+        await send(ws, "playback", state="playing", output_id=out, played_until=640)
+        await send(ws, "playback", state="playing", output_id=out, played_until=320)
+        assert (await receive(ws, "error"))["code"] == "invalid_cursor"
+        async with session_scope() as db:
+            checkpoint = (await db.scalars(select(CallOutput))).one()
+            assert checkpoint.sealed_prefix and FIRST not in checkpoint.sealed_prefix
+            sealed = env.app.state.secret_box.decrypt(checkpoint.sealed_prefix)
+            prefix = Prefix.model_validate_json(sealed)
+            assert prefix.text == FIRST and prefix.confirmed == 480 and SECOND not in sealed
+            assert prefix.context.source_ids and prefix.turn_id == checkpoint.turn_id
+        await ws.close()
+    assert await history(wid) == [("user", "去哪里"), ("actor", FIRST)]
+    async with session_scope() as db:
+        result = (await db.scalars(select(CallOutput))).one()
+        assert result.state == "unknown" and result.message_id and result.confirmed_until == 480
+        assert not result.sealed_prefix
+
+
+async def test_manual_stop_before_audio_cancels_only_current_generation(logged_in, speech):
+    env = logged_in
+    prepared = asyncio.Event()
+    gate = asyncio.Event()
+
+    async def held(request):
+        if not prepared.is_set():
+            prepared.set()
+            yield ModelChunk(delta="这段话不能送进播放器。")
+            await gate.wait()
+        yield ModelChunk(delta="重新开口。")
+        yield ModelChunk(done=True, finish_reason="stop")
+
+    wid, ticket, _ = await setup(env, render=held)
+    async with serving(env.app) as host, media_socket(env, host, ticket) as ws:
+        await handshake(ws, ticket)
+        out = await text_turn(ws, "第一件事")
+        await asyncio.wait_for(prepared.wait(), 3)
+        await send(ws, "interrupt", event_id="cut", output_id=out, played_until=0, reason="button")
+        result = await receive(ws, "settled")
+        assert result["state"] == "interrupted" and not speech
+        gate.set()
+        out2 = await text_turn(ws, "第二件事", "other")
+        await send(ws, "interrupt", event_id="late", output_id=out, played_until=0, reason="button")
+        await part(ws, out2, text="重新开口。")
+        await receive(ws, "output.end")
+        await send(ws, "playback", state="done", output_id=out2, played_until=480)
+        await receive(ws, "settled")
+        await hangup(ws)
+    assert await history(wid) == [
+        ("user", "第一件事"),
+        ("user", "第二件事"),
+        ("actor", "重新开口。"),
+    ]
+
+
+async def test_decline_no_mic_no_fake_turn(logged_in, speech, asr):
+    env = logged_in
+    wid, ticket, _ = await setup(env, mic=True, answer={"act": "decline", "text": "这句不该念出来"})
+    async with serving(env.app) as host, media_socket(env, host, ticket) as ws:
+        await send(ws, "bind", call_id=ticket["call_id"], ticket=ticket["ticket"])
+        await receive(ws, "bound")
+        await send(ws, "ready", capture=True, playback=True)
+        assert (await receive(ws, "ended"))["reason"] == "declined"
+    assert not speech and not asr[1] and await history(wid) == []
+
+
+async def test_retracted_source_stops_unplayed_reply(logged_in, speech):
+    env = logged_in
+    wid, ticket, _ = await setup(env)
+    async with serving(env.app) as host, media_socket(env, host, ticket) as ws:
+        await handshake(ws, ticket)
+        out = await text_turn(ws, "我改主意了")
+        await part(ws, out, text=FIRST)
+        await part(ws, out, 480, SECOND)
+        await receive(ws, "output.end")
+        async with session_scope() as db:
+            message = (await db.scalars(select(Message).where(Message.window_id == wid))).one()
+            message.retracted_at = utcnow()
+        assert (await receive(ws, "cancel"))["reason"] == "source_changed"
+        await send(
+            ws, "interrupt", event_id="gate", output_id=out, played_until=0, reason="revoked"
+        )
+        assert (await receive(ws, "settled"))["confirmed_until"] == 0
+        await hangup(ws)
+    assert await history(wid) == [("user", "我改主意了")]
+
+
+async def test_voice_controls_are_executed_only_from_the_issued_menu(logged_in, speech):
+    env = logged_in
+
+    async def render(request):
+        match = next(
+            m
+            for msg in request.messages
+            if (m := re.search(r"<<动作 (\S+) 语气 说话方式>>", msg.content))
+        )
+        yield ModelChunk(delta=f"<<动作 {match[1]} 语气 轻声慢一点 | 叹气>>\n没事，我在呢。")
+        yield ModelChunk(done=True, finish_reason="stop")
+
+    wid, ticket, _ = await setup(env, render=render)
+    async with serving(env.app) as host, media_socket(env, host, ticket) as ws:
+        await handshake(ws, ticket)
+        out = await text_turn(ws, "没事")
+        await part(ws, out, text="没事，我在呢。")
+        await receive(ws, "output.end")
+        await send(ws, "playback", state="done", output_id=out, played_until=480)
+        await receive(ws, "settled")
+        await hangup(ws)
+    assert speech[0][1].instruction == "轻声慢一点" and speech[0][1].effect == "sighing"
+    assert await history(wid) == [("user", "没事"), ("actor", "没事，我在呢。")]
+
+
+async def test_wait_timer_is_invalidated_by_new_partial_and_mute(logged_in, speech, asr):
+    env = logged_in
+    wid, ticket, model = await setup(env, mic=True, listen=[{"act": "wait", "after_seconds": 0.1}])
+    async with serving(env.app) as host, media_socket(env, host, ticket) as ws:
+        cursor = AudioCursor((await handshake(ws, ticket, mic=True))["mic_id"])
+        await say(ws, asr, cursor, "那个……")
+        await receive(ws, "listen.start")
+        await receive(ws, "transcript")
+        async with asyncio.timeout(3):
+            while len(model.requests) < 2:
+                await asyncio.sleep(0.01)
+        await say(ws, asr, cursor, "其实", utterance="u2", final=False)
+        await receive(ws, "transcript")
+        await send(ws, "mute", muted=True, event_id="stop")
+        await receive(ws, "listen.end")
+        await receive(ws, "mic.state")
+        await asyncio.sleep(0.15)
+        await hangup(ws)
+    assert not speech and await history(wid) == []
+
+async def test_mic_acknowledges_distinct_packets_not_words(logged_in, speech, asr):
+    wid, ticket, _ = await setup(logged_in, mic=True, captions=False)
+    async with serving(logged_in.app) as host, media_socket(logged_in, host, ticket) as ws:
+        cursor = AudioCursor((await handshake(ws, ticket, mic=True))["mic_id"])
+        first = cursor.send(bytes(640))
+        await ws.send(first)
+        await ws.send(first)
+        for _ in range(9):
+            await ws.send(cursor.send(bytes(640)))
+        ack = await receive(ws, "mic.ack")
+        assert ack == {"type": "mic.ack", "mic_id": cursor.stream_id, "received_until": 3200}
+        await hangup(ws)
+    assert await history(wid) == []
+
+
+async def test_media_grant_only_renews_on_a_valid_connection(logged_in, speech, monkeypatch):
+    from datetime import timedelta
+
+    from ling.voice_calls import media
+
+    monkeypatch.setattr(media, "LIVE_TTL", timedelta(seconds=3))
+    _, ticket, _ = await setup(logged_in)
+    async with serving(logged_in.app) as host, media_socket(logged_in, host, ticket) as ws:
+        await handshake(ws, ticket)
+        assert (await receive(ws, "grant"))["ttl_ms"] == 3000
+        await hangup(ws)

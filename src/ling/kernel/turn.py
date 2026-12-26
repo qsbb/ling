@@ -140,6 +140,7 @@ from ling.infra.models import (
 )
 from ling.kernel.arbiter import AcquireResult, SpeakerArbiter
 from ling.kernel.audience import AudienceSnapshot
+from ling.kernel.call_delivery import LiveReply, SpokenContext
 from ling.kernel.context import CompiledMessage, ContextCompiler, estimate_tokens, lane_key
 from ling.kernel.living_effects import flush_effects, input_ids, queue_incoming, queue_result
 from ling.kernel.marker_stream import (
@@ -189,6 +190,7 @@ from ling.ports.model import (
     profile_supports_native_tools,
 )
 from ling.ports.tool_ids import DEFAULT_TOOL_ALLOWLIST
+from ling.ports.voice_calls import Phrase
 
 if TYPE_CHECKING:
     from ling.capabilities.tag_specs import TurnEnvironment
@@ -1073,6 +1075,7 @@ class TurnCoordinator:
         choose_in_reply: bool = False,
         qq_browse: QQBrowse | None = None,
         dialogue_media: Callable[[], Awaitable[list[ChatMessageIn]]] | None = None,
+        live_reply: LiveReply | None = None,
     ) -> asyncio.Queue[TurnStreamEvent | None]:
         queue: asyncio.Queue[TurnStreamEvent | None] = asyncio.Queue()
         token = StopToken()
@@ -1104,7 +1107,7 @@ class TurnCoordinator:
                     focus_only=focus_only,
                     direct_inbound_debug=direct_inbound_debug,
                     choose_in_reply=choose_in_reply,
-                    qq_browse=qq_browse, dialogue_media=dialogue_media,
+                    qq_browse=qq_browse, dialogue_media=dialogue_media, live_reply=live_reply,
                 ),
                 name=f"turn:{turn_id}",
             )
@@ -1121,6 +1124,11 @@ class TurnCoordinator:
                 name=f"stopwatch:{turn_id}",
             )
         self._cancels.register(turn_id, token, task, watcher=watcher, attempt=attempt)
+        if live_reply is not None:
+            def stop_attempt() -> None:
+                self._cancels.stop(turn_id, attempt=attempt)
+
+            live_reply.generating(stop_attempt, lambda: token.stopped)
 
         def _cleanup(done: asyncio.Task) -> None:
             queue.put_nowait(None)  # Always close, even when cleanup or lease release fails.
@@ -1162,9 +1170,14 @@ class TurnCoordinator:
         choose_in_reply: bool = False,
         qq_browse: QQBrowse | None = None,
         dialogue_media: Callable[[], Awaitable[list[ChatMessageIn]]] | None = None,
+        live_reply: LiveReply | None = None,
     ) -> None:
         started_at = time.monotonic()
         settlement = TurnSettlement(ReplyReceiptTarget(window_id, turn_id, attempt, None), queue)
+        settlement.live_reply = live_reply
+        # A call reserves the floor through device playback. Late receipts cannot
+        # extend or release a different output, even when its turn ID is reused.
+        floor_id = live_reply.floor_id if live_reply is not None else turn_id
         expression_env: TurnEnvironment | None = None
         compile_ms: float | None = None
         first_delta_ms: float | None = None
@@ -1174,7 +1187,7 @@ class TurnCoordinator:
             nonlocal floor_wait_ms
             before = time.monotonic()
             try:
-                return await self._wait_for_floor(window_id=window_id, turn_id=turn_id, token=token)
+                return await self._wait_for_floor(window_id=window_id, turn_id=floor_id, token=token)
             finally:
                 floor_wait_ms = (floor_wait_ms or 0.0) + (time.monotonic() - before) * 1000
 
@@ -1196,7 +1209,7 @@ class TurnCoordinator:
         voice_probe_text = ""
         voice_probe_done = False
         voice_probe_selected = False
-        guarded_stream = False
+        guarded_stream = live_reply is not None
         worldbook_private = False
         quoted_external_content = bool(reply_reference and any(a.excerpt for a in reply_reference.attachments))
         source_generation: int | None = None
@@ -1217,11 +1230,11 @@ class TurnCoordinator:
                 floor_started = time.monotonic()
                 if self._speak_lease is not None:
                     acquired: LeaseResult | AcquireResult = await self._speak_lease.acquire(  # type: ignore[attr-defined]
-                        actor_id=self._actor_id, window_id=window_id, turn_id=turn_id
+                        actor_id=self._actor_id, window_id=window_id, turn_id=floor_id
                     )
                 else:
                     acquired = self._arbiter.acquire(  # type: ignore[union-attr]
-                        window_id=window_id, turn_id=turn_id
+                        window_id=window_id, turn_id=floor_id
                     )
                 floor_wait_ms = (time.monotonic() - floor_started) * 1000
                 held_by_me = acquired.acquired
@@ -1341,7 +1354,7 @@ class TurnCoordinator:
                     respect_boundaries,
                 )
 
-                guarded_stream = window.channel == "web" and bool(
+                guarded_stream = guarded_stream or window.channel == "web" and bool(
                     await reply_boundaries(session, window=window, subject_id=subject_id)
                 )
                 if window.channel == "web" and not is_group_window:
@@ -1379,7 +1392,7 @@ class TurnCoordinator:
                     and channel_capabilities.enabled
                     and channel_capabilities.media_supported(Modality.audio)
                 )
-                if channel_audio and config.dialogue.voice.kind is not None:
+                if live_reply is None and channel_audio and config.dialogue.voice.kind is not None:
                     try:
                         voice_service = VoiceReplyService(session, settings=settings)
                         prepared = await voice_service.prepare(
@@ -1399,6 +1412,8 @@ class TurnCoordinator:
                     config.dialogue.voice_willingness, unified=self._unified_actions,
                     advice=config.dialogue.voice_preference,
                 ) if prepared else ""
+                if live_reply is not None:
+                    voice_prompt = live_reply.scene
                 if prepared is not None and user_sent_voice:
                     voice_prompt += "对方本轮发来语音。"
                 if qq_browse is not None:
@@ -1824,7 +1839,11 @@ class TurnCoordinator:
                     try:
                         async with independent_session_scope() as device_db:
                             choices = await devices.options(device_db, self._settings, window_id)
-                        settlement.device_options = tuple(choices)
+                        if live_reply is not None:
+                            # No text echo, file TTS, or second dispatch of timed gestures.
+                            choices = [option for option in choices if option.cap["kind"] == "tool"]
+                        else:
+                            settlement.device_options = tuple(choices)
                         if (choices and config.dialogue.tools_enabled and self._tool_registry is None
                                 and not self._tool_protocol_error(
                                     config, profile, self._resolved_tool_target(config, profile)[1],
@@ -2075,10 +2094,10 @@ class TurnCoordinator:
                             may_recall = held_by_me and not cancelled()
                             if may_recall and self._speak_lease is not None:
                                 may_recall = await self._speak_lease.extend(  # type: ignore[attr-defined]
-                                    actor_id=self._actor_id, window_id=window_id, turn_id=turn_id,
+                                    actor_id=self._actor_id, window_id=window_id, turn_id=floor_id,
                                 )
                             elif may_recall and self._arbiter is not None:
-                                may_recall = self._arbiter.extend(window_id=window_id, turn_id=turn_id)
+                                may_recall = self._arbiter.extend(window_id=window_id, turn_id=floor_id)
                             if may_recall and self._deliver_gate is not None:
                                 try:
                                     may_recall = await self._deliver_gate()
@@ -2136,7 +2155,7 @@ class TurnCoordinator:
                             videos = ()
                     contact_continuation = None
                     if (
-                        self._contact_continuation is not None
+                        self._contact_continuation is not None and live_reply is None
                         and choose_in_reply and held_by_me and not is_group_window and not direct_inbound_debug
                         and not (quoted_external_content or focus_only or lore)
                         and self._settings is not None and self._settings.agenda_observation_enabled
@@ -2153,7 +2172,10 @@ class TurnCoordinator:
                             subject_id=subject_id, now=utcnow(),
                         )
                     menu = ActionMenu.build(
-                        replace(expression_env, visible_message_ids=replyable_ids if caps_ready else {}),
+                        replace(
+                            expression_env, visible_message_ids=replyable_ids if caps_ready else {},
+                            sticker_emotions=frozenset() if live_reply else expression_env.sticker_emotions,
+                        ),
                         sender=sender_ref[1:] if sender_ref else None, people=people,
                         member_marks=member_marks,
                         can_react=bool(caps_ready and channel_capabilities and channel_capabilities.supports_emoji_like),
@@ -2162,11 +2184,13 @@ class TurnCoordinator:
                         group=is_group_window, preselected=group_view is None,
                         can_note=bool(group_view and group_view.snapshot.available),
                         revisit=choose_in_reply,
-                        delay=compiled.action_delay and not direct_inbound_debug,
+                        delay=compiled.action_delay and not direct_inbound_debug and not live_reply,
                         videos=() if native_read else videos,
                         enabled=not (quoted_external_content or focus_only or lore),
                         contact_continuation=contact_continuation,
                     )
+                    if live_reply and not (quoted_external_content or focus_only or lore):
+                        menu.offer_call(live_reply.gestures)
                     prompt = menu.issue(messages)
                     if prompt:
                         insert_at = next((i for i,m in enumerate(messages) if m.role != "system"),len(messages))
@@ -2492,7 +2516,7 @@ class TurnCoordinator:
                         renewed = await self._speak_lease.extend(  # type: ignore[attr-defined]
                             actor_id=self._actor_id,
                             window_id=window_id,
-                            turn_id=turn_id,
+                            turn_id=floor_id,
                         )
                         if not renewed:
                             # 续约失败 = 这条租约已经不属于我了（被别人抢走、
@@ -2517,7 +2541,7 @@ class TurnCoordinator:
                             lease_lost = True
                             return
                     elif self._arbiter is not None and not self._arbiter.extend(
-                        window_id=window_id, turn_id=turn_id
+                        window_id=window_id, turn_id=floor_id
                     ):
                         # 嵌套 if 合成一个条件：语义完全相同（都是"有仲裁器且
                         # 续约失败"才停），但少一层缩进。CI 的 ruff 版本比本地
@@ -3181,7 +3205,7 @@ class TurnCoordinator:
             if self._speak_lease is not None:
                 if held_by_me:
                     released = await self._speak_lease.release(  # type: ignore[attr-defined]
-                        actor_id=self._actor_id, window_id=window_id, turn_id=turn_id
+                        actor_id=self._actor_id, window_id=window_id, turn_id=floor_id
                     )
                     if not released:
                         logger.warning(
@@ -3195,7 +3219,7 @@ class TurnCoordinator:
                     # 先离队：`acquire()` 只要没拿到就一定把我塞进了队列。
                     with contextlib.suppress(Exception):
                         left = await self._speak_lease.leave(  # type: ignore[attr-defined]
-                            actor_id=self._actor_id, window_id=window_id, turn_id=turn_id
+                            actor_id=self._actor_id, window_id=window_id, turn_id=floor_id
                         )
                         if not left:
                             # 离队没命中 = 我不在队列里。可能的原因之一：
@@ -3207,7 +3231,7 @@ class TurnCoordinator:
                             recovered = await self._speak_lease.release(  # type: ignore[attr-defined]
                                 actor_id=self._actor_id,
                                 window_id=window_id,
-                                turn_id=turn_id,
+                                turn_id=floor_id,
                             )
                             if recovered:
                                 logger.warning(
@@ -3217,7 +3241,7 @@ class TurnCoordinator:
                                 )
             elif self._arbiter is not None:
                 # 进程内仲裁器的 `release()` 本来就同时清队列项，持不持有都可调
-                self._arbiter.release(window_id=window_id, turn_id=turn_id)
+                self._arbiter.release(window_id=window_id, turn_id=floor_id)
             # 这一轮（这个 attempt）已经终结，它的停止标记没有读者了。
             # **只清自己这一行**：`stop → 立即 retry（旧轮次还没终结）` 时
             # 新旧两个 attempt 同时在跑，清掉旧 attempt 的行会让旧轮次
@@ -4137,6 +4161,55 @@ class TurnCoordinator:
             # planned_chunks 只塞进事件里当装饰，消息仍然存成一条——
             # Web 上就永远看不到"连发"。
             segments = plan_parts(delivered, is_group=False)
+        call = settlement.live_reply
+        if call is not None:
+            # All channel and privacy filters have run. No player-owned queue, TTS
+            # completion or generated draft is itself evidence of a spoken word.
+            can_play = state is TurnState.completed and may_deliver and floor_held and not floor_lost
+            tone = chosen.first("语气") if chosen else None
+            effect = chosen.first("气声") if chosen else None
+            gesture = chosen.first("做") if chosen else None
+            phrase = Phrase(
+                delivered if can_play else "",
+                instruction=tone.target if tone and not boundary_blocked else "",
+                effect="giggles" if effect and effect.target == "giggles" else "sighing" if effect else "",
+                action=gesture.target if gesture and not boundary_blocked else "",
+            )
+            # Never pin a turn, audience or DB connection while human playback runs.
+            await conversation.session.commit()
+
+            async def guard_call() -> None:
+                if self._speak_lease is not None:
+                    if not await self._speak_lease.extend(  # type: ignore[attr-defined]
+                        actor_id=self._actor_id, window_id=window_id, turn_id=call.floor_id,
+                    ):
+                        raise TurnSourceChanged
+                elif self._arbiter is not None and not self._arbiter.extend(
+                    window_id=window_id, turn_id=call.floor_id,
+                ):
+                    raise TurnSourceChanged
+                async with session_scope() as current:
+                    await settlement.check_attempt(current)
+                    if uses_projection(context_sources) and not await _projection_allowed(
+                        current, sources=context_sources, subject_id=subject_id,
+                        window_id=window_id, group_history=group_history, config=config,
+                    ):
+                        raise TurnSourceChanged
+
+            delivered = await call.play(
+                phrase, guard=guard_call, allowed=can_play,
+                context=SpokenContext(
+                    source_ids=settlement.source_ids, generation=settlement.source_generation,
+                    context_sources=tuple(context_sources), literal=bool(literal_reply),
+                    hidden=worldbook_private, model_label=target_label,
+                ),
+            )
+            segments = [delivered] if delivered else []
+            actions.clear()
+            reply_target = sticker_choice = speech_text = None
+            chose_voice = False
+            if not delivered or delivered != phrase.text:
+                private_choice = None
         if reply_target is not None and expression is not None:
             reply_target = reply_target.model_copy(update={"at_user_refs": list(expression.at)})
         if not delivered:
@@ -4162,7 +4235,7 @@ class TurnCoordinator:
         # 用户主动停止且尚无输出：也要留一条可见记录。
         # 否则前端会"消息凭空消失"，用户不知道自己是停成功了还是坏了
         # （设计文档 §2：沉默/失败都要能被解释）。
-        if state is TurnState.stopped and not delivered and not self._stage_reply_for_delivery:
+        if state is TurnState.stopped and not delivered and not self._stage_reply_for_delivery and call is None:
             actor_message = await conversation.add_message(
                 window_id,
                 role="actor",
@@ -4194,6 +4267,8 @@ class TurnCoordinator:
                 attempt=attempt,
                 context_sources=context_sources,
             )
+        if call is not None:
+            await call.settle(conversation.session, actor_message.message_id if actor_message else None)
         if actor_message is not None and worldbook_private:
             # Keep the actual reply visible to the owner in its conversation,
             # but never turn a literary echo into future recall or derived facts.
