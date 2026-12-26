@@ -327,13 +327,13 @@ async def test_cancelled_commitment_cannot_be_rescheduled(logged_in: TestEnv) ->
 
 
 async def test_delivered_commitment_cannot_be_cancelled(logged_in: TestEnv) -> None:
-    """已经做到的承诺不能"取消"——那会抹掉事实。"""
+    """提醒送达的记录应当保留，履约状态另行核对。"""
     original = await _create(logged_in)
     async with session_scope() as session:
         await GoalsService(session).mark_delivery(
             original.commitment_id, operation_id="op_1", delivery_state="delivered"
         )
-    with pytest.raises(ValueError, match="已履行"):
+    with pytest.raises(ValueError, match="已经送达"):
         async with session_scope() as session:
             await GoalsService(session).cancel(original.commitment_id)
 

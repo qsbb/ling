@@ -60,7 +60,6 @@ from ling.kernel.living_receipts import default_onebot_origin
 from ling.kernel.visibility import (
     GROUP_VISIBILITY,
     is_group_visibility,
-    is_group_window_ref,
 )
 from ling.ops import diagnostics as diag
 from ling.ops.worker_progress import MEDIA_CONSUMER_TOPICS
@@ -1166,222 +1165,12 @@ async def handle_relationship_update(payload: dict) -> None:
     logger.info("relationship.update 完成 turn=%s kind=%s", turn_id, kind)
 
 
-async def _commitment_window_ref(
-    session: object, *, commitment: object, connector: object
-) -> str:
-    """承诺到期该发到哪：`Window.id` → 平台 `window_ref`（`Window.title`）。
-
-    两跳是必须的：承诺行记的是 `window_id`（本地会话主键），而连接器要的是
-    `window_ref`（如 `onebot-x:private:9001`，存在 `Window.title` 里）。
-    直接把 id 当 ref 传下去，连接器会把 `win_xxx` 当成 QQ 号——
-    发错人是比发不出去严重得多的事故。
-
-    顺序：
-    1. 承诺自己记的窗口，且**属于同一渠道**（`connector_id`）→ 用它。
-       跨渠道发不行：OneBot 的 ref 给 qqbot 连接器解析不出目标。
-    2. 承诺没记窗口（历史数据 / 面板建的单没带 `window_id`），或记的窗口
-       属于别的渠道 / 已归档 / 是群聊 → 回落到"这个人最近活跃的**同渠道
-       私聊**窗口"。不回落的话，库里已有的承诺行会立刻被标
-       `undeliverable`，等于换一种方式继续永久失效。
-    3. 都找不到 → 返回空串，由调用方如实标 `unsupported`。
-
-    为什么只挑私聊：到期提醒是一对一的事。往群里发"该吃药了"是泄漏。
-    """
-    from ling.infra.models import Window
-
-    channel = str(getattr(connector, "connector_id", "") or "")
-    subject_id = str(getattr(commitment, "subject_id", "") or "")
-    window_id = getattr(commitment, "window_id", None)
-
-    if window_id:
-        stmt = select(Window).where(
-            Window.id == window_id, Window.subject_id == subject_id, Window.archived.is_(False),
-        )
-        if channel:
-            stmt = stmt.where(Window.channel == channel)
-        row = (await session.execute(stmt)).scalars().first()  # type: ignore[attr-defined]
-        # 群窗口的 title 也是 window_ref，这里必须挡住：承诺提醒不发到群里
-        if row is not None and not is_group_visibility(row.visibility) and row.platform_reference:
-            return str(row.platform_reference)
-
-    if not subject_id or getattr(commitment, "conversation_source", False):
-        return ""
-    # 与 `kernel/proactive/dispatch.py::_target_window_ref` 同一条选窗规则：
-    # 最近活跃的同渠道私聊窗口。这里复制查询而不是 import 那个私有函数——
-    # 它是 proactive 域的投递细节，worker 不该依赖它的内部形状。
-    stmt = (
-        select(Window)
-        .where(
-            Window.subject_id == subject_id,
-            Window.channel.in_((channel,) if channel else ("onebot", "qqbot")),
-            Window.visibility == "subject_private",
-            Window.archived.is_(False),
-        )
-        .order_by(Window.last_message_at.desc().nulls_last())
-        .limit(1)
-    )
-    row = (await session.execute(stmt)).scalars().first()  # type: ignore[attr-defined]
-    return str(row.platform_reference or "") if row is not None else ""
-
-
 @handler("commitment.dispatch")
 async def handle_commitment_dispatch(payload: dict) -> None:
-    """把到期的承诺推进到真实投递状态（或明确标记不可达）。
+    """创建、改期时就登记到期任务，旧维护任务仍负责漏排补偿。"""
+    from ling.kernel.commitment_clock import dispatch
 
-    此前实现的缺口：`due_commitments()` 存在，但 worker 主循环从没调用它——
-    承诺能创建、能查询、能取消，**却永远不会触发**。用户把它当提醒器就会失灵，
-    而且失灵是静默的（状态一直停在 active）。
-
-    这里不做假交付：
-    - 有支持主动推送的渠道 → 走 DeliveryService 真实投递，按回执记状态
-    - 没有任何渠道能主动推送（例如只有 Web）→ 记 undeliverable 并写明原因。
-      ``undeliverable`` 与 ``missed`` 语义不同：前者是"根本没能力发"，
-      不是"角色没做到"，用户看到的解释应该不一样。
-    """
-    from ling.domains.goals.service import GoalsService, commitment_source_available
-
-    async with session_scope() as session:
-        actor_id = get_settings().actor_id
-        goals = GoalsService(session, actor_id=actor_id)
-        due = await goals.due_commitments()
-        if not due:
-            return
-
-        # 只认**真实投递**：没有渠道就如实标不可达，绝不写 sent。
-        #
-        # 原实现有渠道时直接 `delivery_state="sent"` 却没有发任何消息——
-        # 这违反项目自己的硬规则"没有回执不声称已发送"，
-        # 用户会以为提醒到了，实际什么都没发生（而且是静默的）。
-        from ling.capabilities.delivery import DeliveryService
-        from ling.ports.channel import ChannelError, OutboundMessage
-
-        delivery = DeliveryService(session)
-        dispatched = 0
-        for commitment in due:
-            from ling.domains.consent.service import ConsentService
-            from ling.domains.conversation.service import ConversationService
-            from ling.infra.models import CommitmentRow, Window
-
-            row = await session.get(CommitmentRow, commitment.commitment_id, with_for_update=True, populate_existing=True)
-            # The due scan is only a candidate snapshot. Reschedule can commit
-            # before this row lock without changing the active state.
-            if row is None or row.state != "active" or row.due_at > utcnow():
-                continue
-            route_window = await session.get(Window, commitment.window_id) if commitment.window_id else None
-            if commitment.conversation_source:
-                available = await session.scalar(select(CommitmentRow.id).where(
-                    CommitmentRow.id == row.id, commitment_source_available(),
-                ))
-                if route_window is None or available is None:
-                    await goals.mark_delivery(commitment.commitment_id, operation_id=None, delivery_state="unsupported")
-                    continue
-                if route_window.channel == "web":
-                    from ling.contracts.v1 import Origin
-
-                    await ConversationService(session, actor_id=actor_id).add_message(
-                        route_window.id, role="actor", text=commitment.text, origin=Origin.simulated,
-                    )
-                    await goals.mark_delivery(commitment.commitment_id, operation_id=None, delivery_state="delivered")
-                    dispatched += 1
-                    continue
-                if not await ConsentService(session).is_active(commitment.subject_id, "proactive_contact"):
-                    await goals.mark_delivery(commitment.commitment_id, operation_id=None, delivery_state="unsupported")
-                    continue
-            # 会话定位**从承诺行自己取**，不依赖调度方传参。
-            #
-            # 原来这里只读 `payload["proactive_window_ref"]`，而调度方
-            # （`enqueue_maintenance`）只投 `{"bucket": hour_bucket}`——
-            # 于是每条到期承诺都拿不到 ref、被标 `unsupported`，行状态随之
-            # 推进到 `undeliverable`；而 `due_commitments()` 只取 `active`，
-            # 承诺到期即**永久失效**（创建时好好的，一到点就再也不出现）。
-            #
-            # 现在以承诺行记的 `window_id` 为准（视图已暴露该字段），
-            # 找不到可用会话时才回落到"这个人最近的同渠道私聊窗口"。
-            # payload 里的显式值仍优先：它是运维手工补投的逃生口，
-            # 也保证既有手工投递用法不改变语义。
-            window_ref = route_window.platform_reference if commitment.conversation_source and route_window is not None else (
-                str(payload.get("proactive_window_ref") or "")
-            )
-            if not window_ref and not commitment.conversation_source:
-                window_ref = await _commitment_window_ref(
-                    session, commitment=commitment, connector=None
-                )
-            instance = (route_window.trusted_instance_key
-                        if route_window and route_window.platform_reference == window_ref else None)
-            if instance and route_window is not None and window_ref:
-                from ling.domains.identity.service import IdentityService
-
-                if await IdentityService(session).owns_private_window(route_window, commitment.subject_id):
-                    connector = await _group_reply_connector(instance[0], window_ref, instance_key=instance)
-                else:
-                    connector = None
-            elif commitment.conversation_source:
-                connector = None
-            else:
-                connector = await _group_reply_connector("", window_ref) if window_ref else None
-            if connector is None:
-                await goals.mark_delivery(
-                    commitment.commitment_id,
-                    operation_id=None,
-                    delivery_state="unsupported",
-                )
-                logger.info(
-                    "承诺 %s 缺少可投递的会话定位（window_id 与同渠道私聊窗口都不可用），"
-                    "标记 unsupported",
-                    commitment.commitment_id,
-                )
-                continue
-            try:
-                outcome = await delivery.deliver(
-                    connector=connector,
-                    message=OutboundMessage(
-                        operation_id=f"commit:{commitment.commitment_id}",
-                        window_ref=window_ref,
-                        text=commitment.text,
-                        is_group=is_group_window_ref(window_ref),
-                    ),
-                    actor_id=actor_id,
-                    subject_id=commitment.subject_id,
-                    require_proactive=True,
-                    payload_extra={
-                        "source": "commitment", "commitment_id": commitment.commitment_id,
-                        **({"target_instance_id": instance[1]} if instance else {}),
-                    },
-                )
-            except ChannelError as exc:
-                # 不确定 ≠ 失败：结果未知只能等对账，不能当成功也不能盲目重发
-                state = (
-                    "uncertain"
-                    if exc.kind.value == "delivery_uncertain"
-                    else "failed"
-                )
-                await goals.mark_delivery(
-                    commitment.commitment_id, operation_id=None, delivery_state=state
-                )
-                logger.warning("承诺 %s 投递异常: %s", commitment.commitment_id, exc.kind)
-                continue
-            # 只有真正送达才算送达（proposed/running 是"还没结果"，
-            # uncertain 要等对账）。判据集中在 DeliveryOutcome.delivered，
-            # 不在这里另写一种拼法。
-            _delivered = outcome.delivered
-            state = "sent" if _delivered else (
-                str(outcome.receipt.state) if outcome.receipt is not None else str(outcome.state)
-            )
-            if state not in {"sent", "delivered", "failed", "uncertain", "unsupported"}:
-                state = "failed"
-            await goals.mark_delivery(
-                commitment.commitment_id,
-                operation_id=outcome.operation_id,
-                delivery_state=state,
-            )
-            if _delivered:
-                dispatched += 1
-            else:
-                logger.info(
-                    "承诺 %s 未送达: %s", commitment.commitment_id, outcome.detail
-                )
-        if dispatched:
-            logger.info("承诺投递成功 %d 条", dispatched)
+    await dispatch(payload, actor=get_settings().actor_id, clock=utcnow, connector_for=_group_reply_connector)
 
 
 @handler("memory.purge")
@@ -6157,7 +5946,7 @@ async def enqueue_maintenance() -> int:
                 )
             )
             created += 1
-        # 到期承诺：每小时扫一次，避免"能创建但永远不触发"
+        # 独立到期事件负责准点唤起，旧维护任务补偿漏排。
         dispatch_id = f"maint_commitment_{hour_bucket}"
         if await session.get(OutboxEvent, dispatch_id) is None:
             session.add(

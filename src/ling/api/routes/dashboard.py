@@ -518,6 +518,7 @@ async def get_dashboard(
                         "commitment_id": c.commitment_id,
                         "text": c.text,
                         "due_at": c.due_at.isoformat(),
+                        "duration_minutes": c.duration_minutes,
                         "state": c.state,
                     }
                     for c in commitments[:5]

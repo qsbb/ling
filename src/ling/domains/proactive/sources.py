@@ -23,6 +23,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 
+from sqlalchemy import ColumnElement, or_
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ling.infra.models import ProactiveOpportunity
@@ -102,6 +103,15 @@ def dedupe_key_for(candidate: Candidate) -> str:
     return f"{candidate.subject_id}:{candidate.reason_code}:{candidate.source_event_id}"
 
 
+def optional_contact() -> ColumnElement[bool]:
+    """旧承诺的候选仍可供查询，只有约定时钟能真正投递它。"""
+    return or_(
+        ProactiveOpportunity.reason_code.is_distinct_from(REASON_COMMITMENT_DUE),
+        ProactiveOpportunity.source_event_id.is_(None),
+        ~ProactiveOpportunity.source_event_id.startswith("commitment:"),
+    )
+
+
 class CausalSource:
     """从可追溯事件收集候选。**只读**，不写库。"""
 
@@ -124,12 +134,11 @@ class CausalSource:
         from ling.domains.goals.service import GoalsService
 
         goals = GoalsService(self._session, actor_id=self._actor_id)
-        # due_commitments 内部按当前时间取，不接受 now 参数
-        due = await goals.due_commitments()
+        due = await goals.due_commitments(now=now)
         out: list[Candidate] = []
         for commitment in due:
-            if commitment.conversation_source:
-                # The dedicated dispatcher keeps this reminder in its original conversation.
+            if commitment.conversation_source or commitment.duration_minutes is not None:
+                # Explicit events and reminders have a dedicated due task.
                 continue
             out.append(
                 Candidate(

@@ -40,6 +40,7 @@ from ling.domains.proactive.sources import (
     REASON_COMMITMENT_DUE,
     REASON_INTENT_DUE,
     RECONSIDER_AT_DUE,
+    optional_contact,
     private_followup,
 )
 from ling.infra.db import session_scope
@@ -412,6 +413,7 @@ async def draft_bound_pending(
                 *([ProactiveOpportunity.reason_code == only_reason] if only_reason else []),
                 *([ProactiveOpportunity.id == only_opportunity_id] if only_opportunity_id else []),
                 ProactiveOpportunity.state.in_(("candidate", "drafting")),
+                optional_contact(),
                 ProactiveOpportunity.draft_text.is_(None),
                 draft_time_allowed(now),
                 ProactiveOpportunity.expires_at > now,

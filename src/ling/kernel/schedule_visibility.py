@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+from datetime import timedelta
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ling.domains.agenda.calendar import calendar_source_refs
-from ling.domains.goals.service import readable_commitment
+from ling.domains.agenda.timeline import COMMITMENT_PROTECTIVE_MINUTES
+from ling.domains.goals.service import readable_commitment, reserved_commitment
 from ling.infra.models import CommitmentRow, ScheduleSegmentRow
 
 
@@ -44,14 +46,24 @@ async def excluded_commitments(
         return set()
     if not subject_id:
         return _descendants(rows, {key for key, refs in sources.items() if refs})
-    visible = set(await session.scalars(select(CommitmentRow.id).where(
+    readable = list(await session.scalars(select(CommitmentRow).where(
         CommitmentRow.actor_id == actor_id,
         CommitmentRow.subject_id == subject_id,
         CommitmentRow.id.in_(ids),
-        CommitmentRow.state == "active",
+        reserved_commitment(),
         readable_commitment(),
-    )))
-    return _descendants(rows, {key for key, refs in sources.items() if refs - visible})
+    ).execution_options(populate_existing=True)))
+    visible = {c.id: c for c in readable}
+    excluded = set()
+    for row in rows:
+        for ref in sources[row.id]:
+            current = visible.get(ref)
+            if current is None or current.due_at > row.start_at or (
+                current.reserved_until or current.due_at + timedelta(minutes=COMMITMENT_PROTECTIVE_MINUTES)
+            ) < row.end_at:
+                excluded.add(row.id)
+                break
+    return _descendants(rows, excluded)
 
 
 def private_segment_ids(rows: Sequence[ScheduleSegmentRow]) -> set[str]:

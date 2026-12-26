@@ -286,6 +286,7 @@ async def test_delivery_completion_keeps_actual_result_and_uses_default_bot_rout
 async def test_qq_user_reminder_is_delivered_during_share_pause(
     logged_in: TestEnv, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    from ling.domains.goals.service import GoalsService
     from ling.infra.models import CommitmentRow
 
     transport, window_id = await _base(logged_in, monkeypatch, route_id="default")
@@ -302,7 +303,8 @@ async def test_qq_user_reminder_is_delivered_during_share_pause(
         reminder = await session.scalar(select(CommitmentRow).where(CommitmentRow.text == content))
         assert reminder is not None and reminder.window_id == window_id and reminder.state == "active"
         reminder_id = reminder.id
-        reminder.due_at = datetime.now(UTC) - timedelta(seconds=1)
+        assert reminder.reserved_until == reminder.due_at
+        await GoalsService(session).reschedule(reminder.id, datetime.now(UTC) - timedelta(seconds=1))
 
     original_count = len(transport.sent)
     await worker.handle_commitment_dispatch({})

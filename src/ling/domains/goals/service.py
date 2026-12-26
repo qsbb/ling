@@ -3,7 +3,7 @@
 唯一写入方。硬规则（设计文档 §1 第 6 条 / §5）：
 - 承诺是**持久任务**，直到完成/取消/失败。
 - 到期投递必须记录真实回执；平台不支持主动投递时标"无法投递"，不能记成已发送。
-- 改期会让旧定时任务失效（由 due_at + state 派生，不需要额外取消）。
+- 改期会更新到期任务，旧任务即使已经被领取也不能投递新的约定。
 """
 
 from __future__ import annotations
@@ -15,7 +15,17 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta, tzinfo
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from sqlalchemy import ColumnElement, SQLColumnExpression, and_, case, delete, func, or_, select
+from sqlalchemy import (
+    ColumnElement,
+    SQLColumnExpression,
+    and_,
+    case,
+    delete,
+    func,
+    or_,
+    select,
+    update,
+)
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -28,13 +38,14 @@ from ling.infra.models import (
     IdempotencyKey,
     MemoryPurgeTombstone,
     Message,
+    OutboxEvent,
     Subject,
     Window,
     utcnow,
 )
 from ling.infra.security import new_id
 
-COMMITMENT_STATES = {"active", "delivered", "missed", "cancelled", "undeliverable"}
+COMMITMENT_STATES = {"active", "delivered", "missed", "cancelled", "undeliverable", "uncertain"}
 # 仍在等履约的状态。``delivered`` 已完成、``missed``/``cancelled``/
 # ``undeliverable`` 是已经结束的失败/撤回——它们都是事实，需要可查，
 # 但不属于"还欠着对方的事"，默认可见集不能把它们算进来。
@@ -112,6 +123,25 @@ def _user_commitment_source(subject_id: str | SQLColumnExpression[str]) -> Colum
 
 def readable_commitment() -> ColumnElement[bool]:
     return or_(~conversation_commitment(), commitment_source_available())
+
+
+def reserved_commitment() -> ColumnElement[bool]:
+    """Explicit intervals survive reminder delivery. Leave older active-only promises unchanged."""
+    return or_(
+        and_(CommitmentRow.reserved_until.is_(None), CommitmentRow.state == "active"),
+        and_(CommitmentRow.reserved_until > CommitmentRow.due_at, CommitmentRow.state != "cancelled"),
+    )
+
+
+def _reserve_until(due: datetime, minutes: int | None) -> datetime | None:
+    if minutes is None:
+        return None
+    if type(minutes) is not int or minutes < 0:
+        raise ValueError("占用时长必须是非负整数分钟，单次提醒填 0")
+    try:
+        return due.astimezone(UTC) + timedelta(minutes=minutes)
+    except OverflowError as exc:
+        raise ValueError("约定结束时间超出可用日期范围") from exc
 
 
 def commitment_memory_state(row: CommitmentRow, now: datetime) -> str:
@@ -196,6 +226,8 @@ class CommitmentView:
     # 这个值在库里一直存着（`CommitmentRow.window_id`），只是没被读出来。
     window_id: str | None = None
     conversation_source: bool = False
+    duration_minutes: int | None = None
+    reminder_event_id: str | None = None
 
 
 def direction_key(row: GoalRow) -> str:
@@ -327,7 +359,7 @@ class GoalsService:
         ``actor_id`` 也一并校验——会话属于某个 actor，不能被另一个 actor
         的承诺借道；当前所有窗口都由本 actor 创建，这项检查不会误伤。
 
-        群窗口在**创建时**就拒绝：投递侧（``_commitment_window_ref``）虽然
+        群窗口在**创建时**就拒绝：投递侧虽然
         也会挡 ``group_scope``，但等到到期才失败会把一条承诺变成
         ``undeliverable``——用户以为提醒设好了，实际永远不会发。早失败
         比晚失败清楚。
@@ -347,6 +379,25 @@ class GoalsService:
         if window.visibility == "group_scope":
             raise ValueError("承诺提醒只能发往私聊会话，群聊窗口不能作为投递目标")
 
+    async def _retire_event(self, row: CommitmentRow) -> None:
+        if row.reminder_event_id:
+            await self._session.execute(update(OutboxEvent).where(
+                OutboxEvent.id == row.reminder_event_id, OutboxEvent.topic == "commitment.dispatch",
+                OutboxEvent.state == "pending",
+            ).values(state="cancelled", processed_at=utcnow()))
+
+    async def _schedule(self, row: CommitmentRow) -> None:
+        """Same transaction as the promise. An old claimed event cannot serve a new revision."""
+        from ling.domains.memory.purge import current_generation
+
+        generation = await current_generation(self._session, row.subject_id)
+        row.reminder_event_id = new_id("due")
+        self._session.add(OutboxEvent(
+            id=row.reminder_event_id, topic="commitment.dispatch", subject_id=row.subject_id,
+            forget_generation=generation, available_at=row.due_at,
+            payload={"commitment_id": row.id, "event_id": row.reminder_event_id},
+        ))
+
     async def create_commitment(
         self,
         *,
@@ -357,9 +408,15 @@ class GoalsService:
         window_id: str | None = None,
         source_event_ids: list[str] | None = None,
         user_message_id: str | None = None,
+        duration_minutes: int | None = None,
     ) -> CommitmentView:
         if due_at.tzinfo is None:
             raise ValueError("承诺到期时间必须带时区")
+        try:
+            ZoneInfo(timezone)
+        except (ValueError, ZoneInfoNotFoundError) as exc:
+            raise ValueError("请使用有效的时区，例如 Asia/Shanghai") from exc
+        reserved_until = _reserve_until(due_at, duration_minutes)
         # 空 window_id 保持原语义：到期时回落到"这个人最近活跃的同渠道私聊"。
         # 只有显式指定了窗口才校验；空值（None / ``""``）不是错误——``""``
         # 在旧数据与客户端里都按"没指定"处理，worker 也是按真值判断回落的。
@@ -403,35 +460,57 @@ class GoalsService:
             window_id=window_id,
             text=text.strip()[:1000],
             due_at=due_at,
+            reserved_until=reserved_until,
             timezone=timezone,
             state="active",
             source_event_ids=sources,
         )
         self._session.add(row)
+        await self._schedule(row)
         await self._session.flush()
         return self._commitment_view(row)
 
-    async def reschedule(self, commitment_id: str, new_due: datetime) -> CommitmentView:
+    async def reschedule(
+        self, commitment_id: str, new_due: datetime, *,
+        subject_id: str | None = None, expected_due_at: datetime | None = None,
+    ) -> CommitmentView:
         """改期：旧时间失效，仍是同一条承诺（保留证据链）。"""
-        if new_due.tzinfo is None:
+        if new_due.tzinfo is None or (expected_due_at is not None and expected_due_at.tzinfo is None):
             raise ValueError("改期时间必须带时区")
-        row = await self._session.get(CommitmentRow, commitment_id, with_for_update=True, populate_existing=True)
-        if row is None or row.actor_id != self._actor_id:
+        query = select(CommitmentRow).where(
+            CommitmentRow.id == commitment_id, CommitmentRow.actor_id == self._actor_id, readable_commitment(),
+        )
+        if subject_id is not None:
+            query = query.where(CommitmentRow.subject_id == subject_id)
+        row = await self._session.scalar(query.with_for_update().execution_options(populate_existing=True))
+        if row is None:
             raise KeyError(f"承诺不存在: {commitment_id}")
-        if row.state in {"cancelled"}:
+        if row.state == "uncertain":
+            raise GoalConflict("提醒的送达结果还在核对，不能重复安排")
+        if expected_due_at is not None and (expected_due_at != row.due_at or row.state != "active"):
+            raise GoalConflict("这条约定已经变化，请刷新后再试")
+        if row.state == "cancelled":
             raise ValueError("已取消的承诺不能改期")
-        if row.due_at != new_due:
-            row.previous_due_at = row.due_at
+        if row.due_at == new_due:
+            return self._commitment_view(row)
+        until = _reserve_until(new_due, self._commitment_view(row).duration_minutes)
+        # Retiring an older event can flush the session. Move both ends in
+        # one update so an earlier reminder never has a transient negative span.
+        await self._retire_event(row)
+        row.previous_due_at = row.due_at
         row.due_at = new_due
+        row.reserved_until = until
         row.state = "active"
         row.delivery_operation_id = None
         row.delivery_state = None
         row.updated_at = utcnow()
+        await self._schedule(row)
         await self._session.flush()
         return self._commitment_view(row)
 
     async def cancel(
         self, commitment_id: str, *, reason: str | None = None, subject_id: str | None = None,
+        expected_due_at: datetime | None = None,
     ) -> CommitmentView:
         """取消承诺（终态）。
 
@@ -442,15 +521,22 @@ class GoalsService:
         取消保留记录（不删除）：承诺是"我说过要做的事"，
         撤回本身也是事实，需要可解释。
         """
-        row = await self._session.get(CommitmentRow, commitment_id, with_for_update=True)
+        row = await self._session.get(CommitmentRow, commitment_id, with_for_update=True, populate_existing=True)
         if row is None or row.actor_id != self._actor_id or (subject_id is not None and subject_id != row.subject_id):
             raise KeyError(f"承诺不存在: {commitment_id}")
-        if row.state == "delivered":
-            raise ValueError("已履行的承诺不能取消")
+        if expected_due_at is not None:
+            if expected_due_at.tzinfo is None:
+                raise ValueError("原约定时间必须带时区")
+            if row.due_at != expected_due_at:
+                raise GoalConflict("约定时间已经变化，请刷新后再试")
+        if row.state == "delivered" and (not row.reserved_until or row.reserved_until <= row.due_at):
+            raise ValueError("已经送达的提醒不能撤回")
         if row.state == "cancelled":
             return self._commitment_view(row)  # 幂等
         row.state = "cancelled"
-        row.delivery_state = "cancelled"
+        if row.delivery_state is None:
+            row.delivery_state = "cancelled"
+        await self._retire_event(row)
         row.updated_at = utcnow()
         if reason:
             row.cancel_reason = reason[:500]
@@ -464,7 +550,7 @@ class GoalsService:
         operation_id: str | None,
         delivery_state: str,
     ) -> CommitmentView:
-        """记录投递结果。只有 ``sent``/``delivered`` 才算已履行。"""
+        """记录提醒的送达情况，实际履约另行核对。"""
         row = await self._session.get(CommitmentRow, commitment_id)
         if row is None or row.actor_id != self._actor_id:
             raise KeyError(f"承诺不存在: {commitment_id}")
@@ -482,9 +568,12 @@ class GoalsService:
         await self._session.flush()
         return self._commitment_view(row)
 
-    async def due_commitments(self, *, within: timedelta = timedelta(0)) -> list[CommitmentView]:
+    async def due_commitments(
+        self, *, within: timedelta = timedelta(0), commitment_id: str | None = None,
+        now: datetime | None = None,
+    ) -> list[CommitmentView]:
         """到期且仍 active 的承诺（供 worker 调度）。"""
-        cutoff = datetime.now(UTC) + within
+        cutoff = (now or utcnow()) + within
         rows = list(
             (
                 await self._session.execute(
@@ -493,6 +582,7 @@ class GoalsService:
                         CommitmentRow.actor_id == self._actor_id,
                         CommitmentRow.state == "active",
                         CommitmentRow.due_at <= cutoff,
+                        *([CommitmentRow.id == commitment_id] if commitment_id else []),
                         readable_commitment(),
                     )
                     .order_by(CommitmentRow.due_at)
@@ -564,6 +654,11 @@ class GoalsService:
             subject_id=row.subject_id,
             text=row.text,
             due_at=due,
+            duration_minutes=(
+                None if row.reserved_until is None
+                else int((row.reserved_until.astimezone(UTC) - due.astimezone(UTC)) // timedelta(minutes=1))
+            ),
+            reminder_event_id=row.reminder_event_id,
             timezone=row.timezone,
             state=row.state,
             delivery_operation_id=row.delivery_operation_id,

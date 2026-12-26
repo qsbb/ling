@@ -1073,6 +1073,7 @@ class GoalEdit(DirectionChange):
 class CommitmentCreate(BaseModel):
     text: str = Field(min_length=1, max_length=1000)
     due_at: datetime
+    duration_minutes: int | None = Field(default=None, strict=True, ge=0, description="0 仅提醒，正数预留时段")
     timezone: str = "Asia/Shanghai"
     window_id: str | None = None
     source_event_ids: list[str] = Field(default_factory=list)
@@ -1173,6 +1174,8 @@ async def list_commitments(
                 "commitment_id": c.commitment_id,
                 "text": c.text,
                 "due_at": c.due_at.isoformat(),
+                "duration_minutes": c.duration_minutes,
+                "window_id": c.window_id,
                 "timezone": c.timezone,
                 "state": c.state,
                 "delivery_operation_id": c.delivery_operation_id,
@@ -1181,7 +1184,7 @@ async def list_commitments(
             for c in items
         ],
         "state_filter": state or "active",
-        "note": "计划不是结果：只有真实回执才算已履行",
+        "note": "提醒送达只说明消息已送到，是否履约仍需核实",
     }
 
 
@@ -1195,6 +1198,7 @@ async def create_commitment(
             subject_id=auth.user.subject_id,
             text=body.text,
             due_at=body.due_at,
+            duration_minutes=body.duration_minutes,
             timezone=body.timezone,
             window_id=body.window_id,
             source_event_ids=body.source_event_ids,
@@ -1312,8 +1316,35 @@ async def edit_relationship_preference(
     return preference_record(row)
 
 
+class CommitmentMoveBody(BaseModel):
+    expected_due_at: datetime
+    due_at: datetime
+
+
+@router.post("/commitments/{commitment_id}/reschedule")
+async def reschedule_commitment(
+    commitment_id: str, body: CommitmentMoveBody, auth: CurrentAuth,
+    session: DbSession, settings: SettingsDep,
+) -> dict:
+    """仅移动自己待处理的约定，保留原收件人、时区、出处和占用时长。"""
+    if body.due_at.tzinfo is None or body.due_at <= datetime.now(UTC):
+        raise LingError(ErrorCode.invalid_request, "请提供带时区的未来时间", status_code=422)
+    try:
+        view = await GoalsService(session, actor_id=_actor_id(settings)).reschedule(
+            commitment_id, body.due_at, subject_id=auth.user.subject_id, expected_due_at=body.expected_due_at,
+        )
+    except KeyError as exc:
+        raise LingError(ErrorCode.not_found, "约定不可用", status_code=404) from exc
+    except GoalConflict as exc:
+        raise LingError(ErrorCode.conflict, str(exc), status_code=409) from exc
+    except ValueError as exc:
+        raise LingError(ErrorCode.invalid_request, str(exc), status_code=422) from exc
+    return {"commitment_id": view.commitment_id, "due_at": view.due_at.isoformat()}
+
+
 class CommitmentCancelBody(BaseModel):
     reason: str | None = Field(default=None, max_length=500)
+    expected_due_at: datetime | None = None
 
 
 @router.post("/commitments/{commitment_id}/cancel")
@@ -1332,9 +1363,12 @@ async def cancel_commitment(
     try:
         view = await GoalsService(session, actor_id=settings.actor_id).cancel(
             commitment_id, subject_id=auth.user.subject_id, reason=body.reason,
+            expected_due_at=body.expected_due_at,
         )
     except KeyError as exc:
         raise LingError(ErrorCode.not_found, str(exc), status_code=404) from exc
+    except GoalConflict as exc:
+        raise LingError(ErrorCode.conflict, str(exc), status_code=409) from exc
     except ValueError as exc:
         raise LingError(ErrorCode.invalid_request, str(exc), status_code=422) from exc
     return {

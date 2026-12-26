@@ -55,6 +55,8 @@ def read_command(text: str) -> ContinuityCommand | None:
         plain.removeprefix("/提醒 "),
     ):
         return ContinuityCommand("reminder", f"{match[1].replace(' ', 'T')} {match[2]}")
+    if match := re.fullmatch(r"/提醒\s+(\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2})\s+(.{1,180})", plain):
+        return ContinuityCommand("reminder", f"{match[1].replace(' ', 'T')} {match[2].strip()}")
     if boundary := boundary_from_message(plain):
         return ContinuityCommand("boundary", boundary)
     return None
@@ -116,14 +118,19 @@ async def execute_command(
         tz_name, _ = await load_user_timezone(
             session, subject_id=subject_id, env=get_settings().user_timezone,
         )
-        due_at = local_time.replace(tzinfo=ZoneInfo(tz_name))
+        zone = ZoneInfo(tz_name)
+        due_at = local_time.replace(tzinfo=zone)
+        if due_at.astimezone(UTC).astimezone(zone).replace(tzinfo=None) != local_time:
+            return "当地时钟会跳过这个时间，请换一个提醒时间。"
+        if due_at.utcoffset() != due_at.replace(fold=1).utcoffset():
+            return "当地时钟会两次到达这个时间，请换一个明确的提醒时间。"
         if due_at <= utcnow():
             return "提醒时间已经过去，请选一个未来时间。"
         if window.channel != "web" and not await ConsentService(session).is_active(subject_id, "proactive_contact"):
             return "发送定时提醒需要先在设置中授权主动联系。"
         await GoalsService(session, actor_id=window.actor_id).create_commitment(
             subject_id=subject_id, window_id=window.id, text=content, due_at=due_at,
-            timezone=tz_name, user_message_id=source.id,
+            timezone=tz_name, user_message_id=source.id, duration_minutes=0,
         )
         return f"已约好在 {due_at:%Y-%m-%d %H:%M} 提醒你。"
     if kind == "handoff_group":

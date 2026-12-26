@@ -54,6 +54,10 @@ def identify(actor: str, subject: str | None, payload: dict) -> Source | None:
         key = payload.get("opportunity_id")
     elif kind == "commitment":
         key = payload.get("commitment_id")
+        # Preserve the original key even for an upgraded or recovered first
+        # delivery. Only an explicit change of due time creates another intent.
+        if key and payload.get("rescheduled_event"):
+            key = f"{key}/{payload['rescheduled_event']}"
     elif kind == "attention.tick":
         key = payload.get("attention_source_id")
         if plan == f"focus_{key}":

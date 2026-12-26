@@ -78,6 +78,7 @@ class Commitment(StrictModel):
     commitment_id: str
     text: str
     due_at: AwareDatetime
+    duration_minutes: int | None = None
     state: str
 
 

@@ -209,6 +209,30 @@ async def test_worker_uses_single_live_connection_without_http(logged_in, unused
         assert "该出发了" in str(sent[0]["message"])
 
 
+async def test_a_rescheduled_reminder_has_its_own_delivery_evidence(logged_in, unused_tcp_port):
+    """同一承诺明确改期后需要一份新回执。重复领取不能制造第三份发送记录。"""
+    env = logged_in
+    async with _live(env, unused_tcp_port) as (connector, frames):
+        key, _ = await _due(env, connector)
+        await _dispatch(env)
+        async with session_scope() as db:
+            service = GoalsService(db)
+            initial = await service.current_commitment(key)
+            assert initial.state == "delivered"
+            await service.reschedule(key, utcnow() - timedelta(seconds=1))
+        await asyncio.gather(_dispatch(env), _dispatch(env))
+        async with session_scope() as db:
+            current = await GoalsService(db).current_commitment(key)
+            assert current.state == "delivered"
+            attempts = list(await db.scalars(select(OneBotEffectAttempt)))
+            assert len(attempts) == 2 and all(r.state == "confirmed" for r in attempts)
+            assert {r.operation_id for r in attempts} == {
+                initial.delivery_operation_id, current.delivery_operation_id,
+            }
+        sent = [f["params"] for f in frames if f["action"] == "send_private_msg"]
+        assert len(sent) == 2 and all(str(item["user_id"]) == TARGET for item in sent)
+
+
 async def test_heartbeat_requires_current_route_and_live_session(
     logged_in, unused_tcp_port, monkeypatch
 ):

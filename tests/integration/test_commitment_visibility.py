@@ -54,8 +54,15 @@ async def _mk_states(env: TestEnv) -> dict[str, str]:
             missed, operation_id="op_2", delivery_state="failed"
         )
 
+    uncertain = await _active(env, "等待回执的事")
+    async with session_scope() as session:
+        await GoalsService(session).mark_delivery(
+            uncertain, operation_id="op_3", delivery_state="uncertain"
+        )
+
     return {
         "active": active,
+        "uncertain": uncertain,
         "cancelled": cancelled,
         "undeliverable": undeliverable,
         "delivered": delivered,
@@ -73,7 +80,7 @@ async def test_default_only_returns_active(logged_in: TestEnv) -> None:
 
 async def test_explicit_state_returns_history(logged_in: TestEnv) -> None:
     ids = await _mk_states(logged_in)
-    for state in ("cancelled", "undeliverable", "delivered", "missed"):
+    for state in ("cancelled", "undeliverable", "delivered", "missed", "uncertain"):
         async with session_scope() as session:
             got = await GoalsService(session).list_commitments(logged_in.subject_id, state=state)
         assert [c.commitment_id for c in got] == [ids[state]], state
@@ -81,7 +88,7 @@ async def test_explicit_state_returns_history(logged_in: TestEnv) -> None:
 
 
 async def test_all_state_keeps_every_record(logged_in: TestEnv) -> None:
-    """默认集合收窄不等于删数据：`state="all"` 必须能看到全部五条。"""
+    """查询全部状态时，保留待核实、未送达和送达的记录。"""
     ids = await _mk_states(logged_in)
     async with session_scope() as session:
         got = await GoalsService(session).list_commitments(logged_in.subject_id, state="all")

@@ -80,6 +80,7 @@ from ling.domains.proactive.service import ShareDecision
 from ling.domains.proactive.sources import (
     REASON_SCHEDULE_CONTACT,
     RECONSIDER_AT_DUE,
+    optional_contact,
     private_followup,
 )
 from ling.infra.delivery_ledger import (
@@ -1009,6 +1010,7 @@ async def dispatch_pending(
                     *([ProactiveOpportunity.id == only_opportunity_id] if only_opportunity_id else
                       [ProactiveOpportunity.reason_code.is_distinct_from("action_test")]),
                     ProactiveOpportunity.state.in_(("candidate", "bound_candidate")),
+                    optional_contact(),
                     ProactiveOpportunity.draft_text.is_not(None),
                     (ProactiveOpportunity.not_before.is_(None) | (ProactiveOpportunity.not_before <= moment)),
                     ProactiveOpportunity.expires_at > moment,  # type: ignore[arg-type]

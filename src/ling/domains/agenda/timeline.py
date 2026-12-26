@@ -670,7 +670,7 @@ class Anchor:
 
     ``protective`` 说明这个区间是**保护窗**还是真实时长：
     - 睡眠来自作息，区间就是作息窗；
-    - 承诺只有到期时刻，区间是 ``[due, due+60)`` 的保护窗，不代表"她要花一小时"。
+    - 旧约定保留原一小时保护窗。新约定按明确时长预留，时点提醒没有占用。
 
     ``source_id`` 是**可追溯的来源 id**（``commitment:<id>`` /
     ``agenda_plan:<id>``），``reason_codes`` 是这条锚点自带的冲突原因码
@@ -994,7 +994,11 @@ async def load_commitment_anchors(
     ``agenda_plan:<id>``）：冲突清单与段的 ``source_event_ids`` 要能指回来源。
     """
     from ling.domains.agenda.calendar import PRIVATE_APPOINTMENT, load_occurrences
-    from ling.domains.goals.service import commitment_source_ref, readable_commitment
+    from ling.domains.goals.service import (
+        commitment_source_ref,
+        readable_commitment,
+        reserved_commitment,
+    )
 
     anchors: list[Anchor] = []
     pad = timedelta(minutes=COMMITMENT_PROTECTIVE_MINUTES)
@@ -1002,11 +1006,14 @@ async def load_commitment_anchors(
         await session.execute(
             select(CommitmentRow).where(
                 CommitmentRow.actor_id == actor_id,
-                CommitmentRow.state == "active",
-                CommitmentRow.due_at >= window_start - pad,
-                CommitmentRow.due_at < window_end + pad,
+                reserved_commitment(),
+                or_(
+                    and_(CommitmentRow.reserved_until.is_(None), CommitmentRow.due_at > window_start - pad),
+                    CommitmentRow.reserved_until > window_start,
+                ),
+                CommitmentRow.due_at < window_end,
                 readable_commitment(),
-            )
+            ).order_by(CommitmentRow.due_at, CommitmentRow.id)
         )
     ).scalars()
     for row in rows:
@@ -1015,12 +1022,12 @@ async def load_commitment_anchors(
             Anchor(
                 kind=COMMITMENT_ANCHOR,
                 start_at=due,
-                end_at=due + pad,
+                end_at=_aware(row.reserved_until) if row.reserved_until else due + pad,
                 title=(
                     "私人约定" if commitment_source_ref(row.source_event_ids or ())
                     else f"约定：{_short(str(row.text), 40)}"
                 ),
-                protective=True,
+                protective=row.reserved_until is None,
                 source_id=f"commitment:{row.id}",
             )
         )

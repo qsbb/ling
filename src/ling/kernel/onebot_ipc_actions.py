@@ -413,13 +413,21 @@ async def _validate_send(
         require(not msg.is_group)
         await _proactive(db, settings, origin, window, msg, caps.max_text_length)
     elif origin.kind == "commitment":
-        row = await db.get(CommitmentRow, origin.key)
-        if not row or row.state != "active" or row.actor_id != origin.actor:
+        cid, _, revision = origin.key.partition("/")
+        row = await db.get(CommitmentRow, cid, populate_existing=True)
+        if not row or row.actor_id != origin.actor:
             raise Rejected
+        # The worker persists the operation before handing it to the API
+        # process. A pending receipt only allows that exact operation.
+        require(
+            (row.state == "active" and not row.delivery_operation_id)
+            or (row.state == "uncertain" and row.delivery_operation_id == msg.operation_id)
+        )
         require(
             not msg.is_group
             and not msg.attachments
             and origin.part == 0
+            and revision == ((row.reminder_event_id or "") if row.previous_due_at else "")
             and row.subject_id == origin.subject
             and row.text == msg.text
             and row.due_at <= utcnow()

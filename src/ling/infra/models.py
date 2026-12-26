@@ -2595,6 +2595,9 @@ class CommitmentRow(Base, TimestampMixin):
     """对人的承诺（提醒/约定）。到期必须有真实投递状态。"""
 
     __tablename__ = "commitments"
+    __table_args__ = (
+        CheckConstraint("reserved_until IS NULL OR reserved_until >= due_at", name="ck_commitments_reservation"),
+    )
 
     id: Mapped[str] = mapped_column(String(64), primary_key=True)
     actor_id: Mapped[str] = mapped_column(String(64), index=True)
@@ -2603,6 +2606,9 @@ class CommitmentRow(Base, TimestampMixin):
     text: Mapped[str] = mapped_column(Text)
     due_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
     previous_due_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    # Legacy duration unknown / reminder at a point / interval with an explicit end.
+    reserved_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    reminder_event_id: Mapped[str | None] = mapped_column(String(64))
     timezone: Mapped[str] = mapped_column(String(64), default="Asia/Shanghai")
     state: Mapped[str] = mapped_column(String(24), default="active", index=True)
     delivery_operation_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
