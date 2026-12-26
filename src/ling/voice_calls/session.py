@@ -11,6 +11,7 @@ from fastapi import WebSocket
 
 from ling.contracts.v1 import Origin
 from ling.contracts.voice_calls import (
+    UP_HZ,
     AudioPacket,
     ClientError,
     Control,
@@ -200,7 +201,13 @@ class LiveCall(Media):
                     raise ProtocolError("invalid_stream")
                 return
             out = self.current
-            self.mic.put(packet, overlap=bool(out and out.active and not out.hold_id and out.sent))
+            mic = self.mic
+            previous = mic.cursor.position
+            mic.put(packet, overlap=bool(out and out.active and not out.hold_id and out.sent))
+            # Five watermarks per second, tied to accepted audio, not ASR hypotheses.
+            # Clients can revoke capture on a stalled socket even without bufferedAmount.
+            if previous // (UP_HZ // 5) != mic.cursor.position // (UP_HZ // 5):
+                await self.send("mic.ack", mic_id=mic.id, received_until=mic.cursor.position)
         except (ValueError, asyncio.QueueFull):
             await self._mute("audio_gap")
 

@@ -32,7 +32,7 @@ beforeAll(async () => {
 afterEach(async () => { await context?.close(); });
 afterAll(async () => { await browser?.close(); await server?.close(); });
 
-async function open(width: number, preview = false) {
+async function open(width: number, preview = false, stall = false) {
   context = await browser.newContext({ viewport: { width, height: 800 } });
   const page = await context.newPage();
   page.setDefaultTimeout(8500);
@@ -77,10 +77,17 @@ async function open(width: number, preview = false) {
   await page.routeWebSocket('**/v1/voice-calls/media', ws => {
     socket = ws;
     ws.onMessage(raw => {
-      if (typeof raw !== 'string') { packets.push(raw); return; }
+      if (typeof raw !== 'string') {
+        packets.push(raw);
+        if (!stall && raw.readUInt32BE(4) % 10 === 9) send('mic.ack', {
+          mic_id: raw.readUInt32BE(0), received_until: (raw.readUInt32BE(4) + 1) * 320,
+        });
+        return;
+      }
       const frame = JSON.parse(raw);
       received.push(frame);
-      if (frame.type === 'bind') send('bound', { capture, captions, up_hz:16000, down_hz:24000, protocol, purpose:preview?'preview':'call' });
+      if (frame.type === 'bind') send('bound', { capture, captions, up_hz:16000, down_hz:24000, protocol,
+        ttl_ms:30000, mic_window:16000, purpose:preview?'preview':'call' });
       if (frame.type === 'ready') {
         send('connected', { mic_id:capture ? 1 : null });
         if (preview) speak(1);
@@ -214,5 +221,18 @@ it('导入克隆音色，完整试听后才能选用，发布保留其他人设�
     .toMatchObject({call_voices:{p1:'cv1',other:'cv2'}});
   expect(JSON.stringify(writes.filter(w=>w.path!==voicesPath))).not.toContain('sample-clone');
   expect(await tracks()).toEqual([]);
+  expect(errors).toEqual([]);
+},30000);
+it('链路停滞先关闭输入，通话授权到期后结束收听',async()=>{
+  const {page,tracks,received,packets,button,send,errors}=await open(390,false,true);
+  await button('开麦拨号').click();
+  await expect.poll(()=>received.some(m=>m.type==='mute'&&m.muted),{timeout:6500}).toBe(true);
+  expect(packets).toHaveLength(50);
+  await expect.poll(tracks).toEqual(['ended']);
+  await page.getByLabel('通话中输入文字').fill('还能听见吗');
+  await button('发送').click();
+  await expect.poll(()=>received.some(m=>m.type==='input.text')).toBe(true);
+  send('grant',{ttl_ms:120});
+  await page.getByText(/未收到通话授权续期/).waitFor();
   expect(errors).toEqual([]);
 },30000);

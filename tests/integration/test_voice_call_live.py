@@ -452,3 +452,30 @@ async def test_wait_timer_is_invalidated_by_new_partial_and_mute(logged_in, spee
         await asyncio.sleep(0.15)
         await hangup(ws)
     assert not speech and await history(wid) == []
+
+async def test_mic_acknowledges_distinct_packets_not_words(logged_in, speech, asr):
+    wid, ticket, _ = await setup(logged_in, mic=True, captions=False)
+    async with serving(logged_in.app) as host, media_socket(logged_in, host, ticket) as ws:
+        cursor = AudioCursor((await handshake(ws, ticket, mic=True))["mic_id"])
+        first = cursor.send(bytes(640))
+        await ws.send(first)
+        await ws.send(first)
+        for _ in range(9):
+            await ws.send(cursor.send(bytes(640)))
+        ack = await receive(ws, "mic.ack")
+        assert ack == {"type": "mic.ack", "mic_id": cursor.stream_id, "received_until": 3200}
+        await hangup(ws)
+    assert await history(wid) == []
+
+
+async def test_media_grant_only_renews_on_a_valid_connection(logged_in, speech, monkeypatch):
+    from datetime import timedelta
+
+    from ling.voice_calls import media
+
+    monkeypatch.setattr(media, "LIVE_TTL", timedelta(seconds=3))
+    _, ticket, _ = await setup(logged_in)
+    async with serving(logged_in.app) as host, media_socket(logged_in, host, ticket) as ws:
+        await handshake(ws, ticket)
+        assert (await receive(ws, "grant"))["ttl_ms"] == 3000
+        await hangup(ws)

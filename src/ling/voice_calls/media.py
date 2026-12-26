@@ -39,7 +39,7 @@ from ling.universal.service import Rejected
 from ling.voice_calls import evidence
 from ling.voice_calls.access import Target
 from ling.voice_calls.playback import Output, Played
-from ling.voice_calls.tickets import bind, expire_call, renew
+from ling.voice_calls.tickets import LIVE_TTL, bind, expire_call, renew
 
 log = logging.getLogger(__name__)
 PREVIEWS = {
@@ -324,6 +324,10 @@ class Media:
         """A live endpoint may have pending actions to revalidate."""
 
     async def _watch(self) -> None:
+        # Re-authorization and UI liveness have different costs. Renew the
+        # client's local timer only after the database checks actually pass.
+        clock = asyncio.get_running_loop()
+        notify_at = clock.time() + LIVE_TTL.total_seconds() / 3
         while not self.closing.is_set():
             await asyncio.sleep(1)
             if self.closing.is_set():
@@ -331,6 +335,9 @@ class Media:
             async with asyncio.timeout(5):
                 await renew(self.ws, self.call.id)
                 await self.renewed()
+                if clock.time() >= notify_at:
+                    await self.send("grant", ttl_ms=int(LIVE_TTL.total_seconds() * 1000))
+                    notify_at = clock.time() + LIVE_TTL.total_seconds() / 3
                 out = self.current
                 if out and out.active and out.verify_attempt:
                     try:
@@ -371,6 +378,8 @@ class Media:
             up_hz=UP_HZ,
             down_hz=DOWN_HZ,
             grant_until=self.call.expires_at.isoformat(),
+            ttl_ms=int(LIVE_TTL.total_seconds() * 1000),
+            mic_window=UP_HZ if self.call.mic else None,
             captions=self.call.captions,
             capture=self.call.mic,
         )

@@ -98,6 +98,7 @@ export function reason(code: string): string {
     output_failed: '这次回复没能播出。',
     playback_timeout: '播放超时，这段语音已停止。',
     timeout: '等待通话服务超时。',
+    grant_expired: '未收到通话授权续期，已停止收音和播放。',
     invalid_cursor: '播放进度不一致，请重新拨号。',
     device_unavailable: '音频设备不可用，请检查设备和权限。',
     disconnected: '连接已断开。为防止重复说话，请重新拨号。',

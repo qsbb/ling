@@ -73,6 +73,10 @@ export class CallLink {
   private bound = false;
   private timer?: number;
   private joining?: number;
+  private grant?: number;
+  private windowSamples = 0;
+  private sent = 0;
+  private acknowledged = 0;
   private output?: Output;
   private mic: number | null = null;
   private wantMic: boolean;
@@ -149,6 +153,12 @@ export class CallLink {
     }
   }
 
+  private renew(ttl: number): void {
+    if (!ttl || ttl > 30000) throw new RangeError('invalid grant');
+    window.clearTimeout(this.grant);
+    this.grant = window.setTimeout(() => this.close('grant_expired'), ttl);
+  }
+
   private control(m: Frame): void {
     const type = str(m.type);
     const capture = this.options.mic;
@@ -173,10 +183,27 @@ export class CallLink {
           m.capture !== capture || m.captions !== this.options.captions ||
           m.purpose !== (this.options.preview ? 'preview' : 'call')) throw new Error('wrong binding');
       this.bound = true;
+      this.renew(pos(m.ttl_ms ?? 30000));
+      if (capture && m.mic_window != null) {
+        this.windowSamples = pos(m.mic_window);
+        if (this.windowSamples < micHz / 50 || this.windowSamples > micHz) throw new RangeError('invalid mic window');
+      }
       this.send('ready', { capture, playback: true, resources: [] });
       return;
     }
     if (!this.bound) throw new Error('missing binding');
+    if (type === 'grant') {
+      this.renew(pos(m.ttl_ms));
+      return;
+    }
+    if (type === 'mic.ack') {
+      if (this.mic && this.mic === m.mic_id) {
+        const received = pos(m.received_until);
+        if (received > this.sent) throw new RangeError('invalid mic position');
+        this.acknowledged = Math.max(this.acknowledged, received);
+      }
+      return;
+    }
     if (type === 'connected' || type === 'mic.state') {
       const starting = type === 'connected';
       if (this.view.stage !== (starting ? 'dialing' : 'connected')) throw new Error('mic state');
@@ -186,6 +213,7 @@ export class CallLink {
       window.clearTimeout(this.joining);
       this.mic = id;
       if (id) this.lastMic = id;
+      this.sent = this.acknowledged = 0;
       this.wantMic = !!id;
       this.show({ stage: 'connected', mic: !!id, switching: false, ...(id ? { note: '' } : {}) });
       this.device.microphone(id);
@@ -278,11 +306,15 @@ export class CallLink {
 
   private uplink(id: number, data: ArrayBuffer): void {
     if (this.closed || this.mic !== id || !this.wantMic || !this.socket) return;
-    if (this.socket.bufferedAmount > micHz * 2) {
+    if (this.socket.bufferedAmount > micHz * 2 ||
+        (this.windowSamples && this.sent + micHz / 50 - this.acknowledged > this.windowSamples)) {
       this.mute('网络积压，已关麦。恢复后可重新打开。');
       return;
     }
-    if (this.socket.readyState === WebSocket.OPEN) this.socket.send(data);
+    if (this.socket.readyState === WebSocket.OPEN) {
+      this.socket.send(data);
+      this.sent += micHz / 50;
+    }
   }
 
   private position(out: Output): number {
@@ -372,6 +404,7 @@ export class CallLink {
     if (this.closed) return;
     this.abort.abort();
     window.clearInterval(this.timer);
+    window.clearTimeout(this.grant);
     window.clearTimeout(this.joining);
     this.device.dispose();
     this.mic = null;
