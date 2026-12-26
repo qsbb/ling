@@ -2005,6 +2005,8 @@ def test_install_env_provides_every_required_interpolation(ws: Workspace) -> Non
     ):
         assert key in required, (key, "compose 里应保持必填插值")
     env_values = _updater_env_lines(ws.install_dir / ".env")
+    assert env_values["LING_AUTONOMOUS_LIFE_ENABLED"] == "0"
+    assert env_values["LING_LIFE_MOTIVES_ENABLED"] == "0"
     missing = sorted(required - set(env_values))
     assert not missing, (missing, "安装器没给这些必填插值写值；真机 config 会失败")
 

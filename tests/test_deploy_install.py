@@ -545,6 +545,8 @@ def test_default_install_builds_then_starts_and_prints_help_without_secrets(
     # 在全文找绝对路径，命中的其实是注释，无法证明“有效值不是绝对路径”。
     effective = env_file_values(repo / "deploy" / ".env")
     assert effective["LING_WEB_DIST_HOST"] == "../clients/web-console/dist"
+    assert effective["LING_AUTONOMOUS_LIFE_ENABLED"] == "0"
+    assert effective["LING_LIFE_MOTIVES_ENABLED"] == "0"
     custom_lines = [
         line for line in env_text.splitlines() if line.startswith("LING_WEB_DIST_HOST=")
     ]
