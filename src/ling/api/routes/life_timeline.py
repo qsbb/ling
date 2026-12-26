@@ -78,6 +78,7 @@ from ling.contracts.v1 import (
 )
 from ling.domains.agenda.calendar import CALENDAR_SOURCE, calendar_source_refs
 from ling.domains.agenda.contacts import contact_cue, fixed_contact_window
+from ling.domains.agenda.day_context import read_day_focus
 from ling.domains.agenda.intents import IntentService, IntentView
 from ling.domains.agenda.original_expression import invitation_need, opportunity_source
 from ling.domains.agenda.state_replan import (
@@ -153,6 +154,8 @@ REASON_EXPLANATIONS = {
     "model_timeout": "生成日程时模型请求超时。",
     "model_error": "生成日程时模型调用发生错误。",
     "outline_invalid": "模型生成的日程未通过校验。",
+    "agenda_observation_incomplete": "她还缺少作安排所需的信息，已保留确定的约定。",
+    "observation_budget_exhausted": "这次无法完整读到必要信息，已保留确定的约定。",
     "budget_exhausted": "上次规划未完成，可以重新尝试。",
     "degraded_late": "计划日已经开始，系统只补排了确定的安排。",
     "needs_review": "部分安排存在冲突，需要检查。",
@@ -886,6 +889,7 @@ class TimelineInputs:
     actor_timezone_source: str
     is_owner: bool = False
     plan: DayPlanRow | None = None
+    day_focus: str | None = None
     last_model_outline_at: datetime | None = None
     segment_rows: tuple[tuple[ScheduleSegmentRow, date], ...] = ()
     facts: tuple[LifeTimelineFact, ...] = ()
@@ -995,6 +999,7 @@ def build_timeline(
     )
     return LifeTimelineOut(
         state=state,
+        day_focus=inputs.day_focus if inputs.is_owner else None,
         plan_state=str(plan.state) if plan is not None else None,
         revision=int(plan.revision or 0) if plan is not None and inputs.is_owner else 0,
         last_error_code=str(plan.last_error_code) if plan is not None and plan.last_error_code else None,
@@ -1139,6 +1144,13 @@ async def get_life_timeline(
 
     try:
         plan = await _load_plan(session, actor_id=actor_id, plan_day=window.plan_day) if is_owner else None
+        focus = await read_day_focus(session, plan, actor_id=actor_id, now=now, is_owner=is_owner)
+        outline_note = None
+        if plan and plan.state == "ready" and isinstance(plan.outline, dict) and not plan.calendar_refresh_required:
+            if plan.outline.get("choice") == "leave_open":
+                outline_note = "这次决定把剩下的时间留空。"
+            elif plan.outline.get("choice") == "keep":
+                outline_note = "这次决定沿用已有安排。"
         action = None
         if is_owner:
             from ling.domains.agenda.outline_jobs import (
@@ -1223,6 +1235,8 @@ async def get_life_timeline(
             actor_timezone_source=pair.actor_timezone_source,
             is_owner=is_owner,
             plan=plan,
+            day_focus=focus,
+            note=outline_note,
             last_model_outline_at=last_model_outline_at,
             segment_rows=tuple(segment_rows),
             contact_titles=contact_titles,

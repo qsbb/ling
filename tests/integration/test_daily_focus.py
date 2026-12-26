@@ -1,0 +1,220 @@
+"""One daily choice, calendar provenance, private projections and concurrent changes."""
+from __future__ import annotations
+
+import json
+
+import pytest
+from sqlalchemy import select
+
+from ling.domains.agenda import timeline
+from ling.domains.agenda.calendar import valid_preparation
+from ling.infra.db import session_scope
+from ling.infra.models import ActivityRow, AgendaObservationItemRow, DayPlanRow, ScheduleSegmentRow
+from ling.kernel.scheduled_contact import planning_reader
+from tests.integration.test_life_timeline import _create_member, _login, _member_client
+from tests.integration.test_schedule_calendars import (
+    ACTOR,
+    DAY,
+    MON,
+    NOW,
+    ZONE,
+    adjust,
+    apply,
+    save,
+    slot,
+)
+from tests.integration.test_schedule_outline import _config, _seed, _StubConfig, _StubRouter
+
+pytestmark = pytest.mark.w0_web
+FOCUS = "下午只读一遍开头，晚上不必排满。"
+LAB = "青峦电子实验课"
+ADDRESS = "湖岸路四十号三楼"
+OTHER = "旧稿今晚接着看"
+
+
+def _item(day, start=840, end=900, title=OTHER, **fields):
+    return {
+        "op": "reserve_time", "title": title, "kind": "leisure",
+        "window": [timeline.local_minute_instant(day, n, ZONE).isoformat() for n in [start, end]],
+        "based_on": [], **fields,
+    }
+
+
+def _request(*items, focus=FOCUS):
+    return {
+        "decision": "revise", "items": list(items), "day_focus": focus, "reason": "内心推演无需给页面或外界",
+    }
+
+
+async def _outline(env, payload, day=MON, *, force=False, while_waiting=None):
+    class WhileThinking(_StubRouter):
+        async def stream(self, config, **kwargs):
+            if while_waiting:
+                await while_waiting()
+            async for chunk in super().stream(config, **kwargs):
+                yield chunk
+
+    router = WhileThinking([json.dumps(payload, ensure_ascii=False)] * 2)
+    async with session_scope() as db:
+        outcome = await timeline.ensure_day_plan(
+            db, actor_id=ACTOR, plan_day=day, now=NOW, timezone=ZONE,
+            router=router, config_reader=_StubConfig(_config()), force=force,
+            planning_reader=planning_reader(db, ACTOR, env.settings),
+        )
+    return outcome, router.prompts
+
+
+async def _page(client, day=MON):
+    response = await client.get(f"/v1/life/timeline?date={day}")
+    assert response.status_code == 200, response.text
+    return response.json()
+
+
+async def _segments(db):
+    return list(await db.scalars(select(ScheduleSegmentRow).where(
+        ScheduleSegmentRow.status == "current", ScheduleSegmentRow.actor_id == ACTOR,
+    )))
+
+
+async def test_regular_day_first_person_focus_is_optional_private_and_withdrawable(logged_in):
+    env = logged_in
+    await _seed()
+    await _create_member()
+    async with session_scope() as db:
+        db.add(AgendaObservationItemRow(
+            actor_id=ACTOR, key="draft_note", content={"text": "灯下读到旧稿的开头"},
+        ))
+    result, prompts = await _outline(env, _request(_item(MON)))
+    assert result.state == "ready" and len(prompts) == 1, result
+    assert "灯下读到旧稿的开头" in prompts[0] and "day_focus" in prompts[0]
+    assert (await _page(env.client))["day_focus"] == FOCUS
+    async with _member_client(env) as client:
+        await _login(client)
+        data = await _page(client)
+        assert data.get("day_focus") is None and FOCUS not in str(data) and OTHER not in str(data)
+    async with session_scope() as db:
+        plan = await db.scalar(select(DayPlanRow))
+        assert "内心推演" not in str(plan.outline) and "灯下读到" not in str(plan.outline)
+        assert not await db.scalar(select(ActivityRow.id))
+        fact = await db.scalar(select(AgendaObservationItemRow))
+        fact.enabled = False
+    page = await _page(env.client)
+    assert not page.get("day_focus") and FOCUS not in str(page) and OTHER not in str(page)
+
+
+async def _school(env, *, start=600):
+    return await apply(env.client, save(
+        slot("lab", start, 720, title=LAB, weekdays=[0], location=ADDRESS, preparation_minutes=40),
+        title="青峦校历", category="school", week_start=MON.isoformat(), source="不得外传的通知",
+    ))
+
+
+@pytest.mark.parametrize("previous", [False, True])
+async def test_calendar_preparation_on_same_or_previous_day_is_a_choice_not_attendance(logged_in, previous):
+    env = logged_in
+    await _seed()
+    schedule = await _school(env)
+    day = MON - DAY if previous else MON
+    start = 1110 if previous else 560
+    proposal = _request(
+        _item(day, start, start + 15, title="准备纸笔", prepare_for="c1"),
+        _item(day, 910, 945),
+    )
+    result, prompts = await _outline(env, proposal, day=day)
+    assert result.state == "ready" and result.calls == 1, result
+    [prompt] = prompts
+    assert "prepare_for" in prompt and "09:20:00+08:00" in prompt
+    assert prompt.count('"category": "school"') == 1 and '"teaching_week": 1' in prompt
+    assert all(v not in prompt for v in (LAB, ADDRESS, "青峦校历", "不得外传的通知", schedule["id"]))
+    async with session_scope() as db:
+        rows = await _segments(db)
+        prep, = [r for r in rows if r.title == "准备纸笔"]
+        assert prep.is_leaf and not prep.anchor_kind and prep.visibility == "actor_private"
+        assert await valid_preparation(
+            db, actor_id=ACTOR, window_start=prep.start_at, window_end=prep.end_at, refs=prep.source_event_ids,
+        )
+        assert not await db.scalar(select(ActivityRow.id))
+    assert (await _page(env.client, day))["day_focus"] == FOCUS
+    await apply(env.client, adjust(schedule, "skip", slot_id="lab"))
+    async with session_scope() as db:
+        rows = await _segments(db)
+        assert OTHER in {r.title for r in rows} and "准备纸笔" not in {r.title for r in rows}
+    assert not (await _page(env.client, day)).get("day_focus")
+
+
+async def test_holiday_does_not_cancel_second_job_or_invent_an_arrival(logged_in):
+    env = logged_in
+    await _seed()
+    school = await _school(env)
+    await apply(env.client, adjust(school, "holiday", scope="organization"))
+    await apply(env.client, save(slot("bookshop", 930, 1050, title="私人书店地址")))
+    result, prompts = await _outline(env, _request(_item(MON)))
+    assert result.state == "ready" and result.calls == 1, result
+    [prompt] = prompts
+    assert '"action": "holiday"' in prompt and '"category": "work"' in prompt
+    assert "私人书店地址" not in prompt and "09:20:00" not in prompt
+    async with session_scope() as db:
+        assert len([r for r in await _segments(db) if r.anchor_kind == "commitment"]) == 1
+        assert not await db.scalar(select(ActivityRow.id))
+
+
+@pytest.mark.parametrize("bad", ["c9", "after", "blank", "long", "wrong_type"])
+async def test_invented_condition_wrong_window_or_invalid_focus_does_not_become_a_plan(logged_in, bad):
+    await _seed()
+    await _school(logged_in)
+    start = 790 if bad == "after" else 560
+    ref = {"c9": "c9", "blank": None}.get(bad, "c1")
+    focus = {"long": "慢" * 121, "wrong_type": 7}.get(bad, FOCUS)
+    outcome, _ = await _outline(logged_in, _request(_item(MON, start, start + 20, prepare_for=ref), focus=focus))
+    assert outcome.state == "degraded" and outcome.reason_code == "outline_invalid"
+    async with session_scope() as db:
+        assert not any(s.title == OTHER for s in await _segments(db))
+        assert not (await db.scalar(select(DayPlanRow))).outline
+
+
+@pytest.mark.parametrize(("choice", "code"), [
+    ("keep", "intentional_keep"), ("leave_open", "intentional_leave_open"),
+    ("need_info", "agenda_observation_incomplete"),
+])
+async def test_no_new_choices_preserve_the_existing_plan(logged_in, choice, code):
+    await _seed()
+    prior, _ = await _outline(logged_in, _request(_item(MON)))
+    assert prior.state == "ready"
+    after, _ = await _outline(logged_in, {"decision": choice, "items": []}, force=True)
+    assert after.state == "unchanged" and after.reason_code == code and after.revision == prior.revision
+    page = await _page(logged_in.client)
+    assert page["day_focus"] == FOCUS and OTHER in str(page)
+
+
+async def test_first_outline_cannot_overwrite_a_shift_accepted_during_model_call(logged_in):
+    await _seed()
+
+    async def external():
+        await _school(logged_in)
+
+    result, _ = await _outline(logged_in, _request(_item(MON, 630, 655)), while_waiting=external)
+    assert result.state == "busy" and result.reason_code == "stale_revision", result
+    async with session_scope() as db:
+        assert not await _segments(db)
+    retry, _ = await _outline(logged_in, _request(_item(MON)))
+    assert retry.state == "ready"
+    async with session_scope() as db:
+        assert len([s for s in await _segments(db) if s.anchor_kind == "commitment"]) == 1
+
+
+@pytest.mark.parametrize("choice", ["keep", "leave_open", "need_info"])
+async def test_first_empty_day_has_its_own_explanation(logged_in, choice):
+    await _seed()
+    payload = {"decision": choice, "items": []}
+    if choice == "leave_open":
+        payload["day_focus"] = FOCUS
+    outcome, prompts = await _outline(logged_in, payload)
+    assert len(prompts) == 1
+    page = await _page(logged_in.client)
+    if choice == "need_info":
+        assert outcome.state == "degraded"
+        assert "信息" in page["reason_explanation"] and not page["day_focus"]
+    else:
+        assert outcome.state == "ready" and outcome.reason_code == f"intentional_{choice}"
+        assert ("留空" if choice == "leave_open" else "沿用") in page["note"]
+        assert page["day_focus"] == payload.get("day_focus")

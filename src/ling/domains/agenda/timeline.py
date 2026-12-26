@@ -93,6 +93,7 @@ from ling.domains.agenda.contacts import (
     contact_cue,
     contact_need_ref,
 )
+from ling.domains.agenda.day_context import DayContext, FixedTime, day_context, outline_record
 from ling.domains.agenda.intents import (
     IntentError,
     IntentService,
@@ -1096,6 +1097,7 @@ class PlannedBlock:
     intention_id: str | None = None
     preparation: bool = False
     calendar_target: bool = False
+    calendar_preparation: tuple[str, ...] = ()
     contact: Contact | None = None
     contact_window: bool = False
 
@@ -1120,6 +1122,7 @@ class IntentProposal:
 
 _ALLOWED_KEYS = {
     "kind",
+    "prepare_for",
     "contact",
     "title",
     "detail",
@@ -1152,6 +1155,18 @@ class OutlineOutput:
     choice: str = "revise"
     observed_protocol: bool = False
     night: object = None
+    day_focus: str | None = None
+
+
+def _day_focus(payload: dict, choice: object) -> str | None:
+    if "day_focus" not in payload:
+        return None
+    if choice not in ("revise", "leave_open"):
+        raise OutlineValidationError(["保留原计划或缺少信息时不能另写当天打算"])
+    try:
+        return plan_detail(payload["day_focus"])
+    except ValueError as exc:
+        raise OutlineValidationError([str(exc).replace("detail", "day_focus")]) from exc
 
 
 def _observation_proposal(
@@ -1167,7 +1182,9 @@ def _observation_proposal(
         raise OutlineValidationError(["决策不能重复字段或使用无效数值"], issue="json") from None
     if not isinstance(payload, dict) or "decision" not in payload or "items" not in payload:
         return None
-    keys = {"decision", "items", "reason"} | ({"intention_proposals", "night"} if parent is None else set())
+    keys = {"decision", "items", "reason"} | (
+        {"intention_proposals", "night", "day_focus"} if parent is None else set()
+    )
     if set(payload) - keys:
         raise OutlineValidationError(["决策包含未定义字段"], issue="fields")
     choice = payload["decision"]
@@ -1196,6 +1213,8 @@ def _observation_proposal(
         kind = item.get("op")
         if kind == "reserve_time":
             allowed = {"op", "based_on", "title", "window", "parent", "kind", "for", "place_id", "detail"}
+            if parent is None:
+                allowed.add("prepare_for")
             if set(item) - allowed:
                 raise OutlineValidationError(["保留时间操作有未定义字段"], issue="reserve_fields")
             if (parent is not None and item.get("parent") != parent) or (
@@ -1209,6 +1228,8 @@ def _observation_proposal(
             row["detail"] = item.get("detail")
             if parent is None:
                 row["intention_id"] = item.get("for")
+                if "prepare_for" in item:
+                    row["prepare_for"] = item["prepare_for"]
         elif kind == "consider_contact" and parent is None:
             admitted = {"op", "based_on", "to", "window", "because", "reconsider_if", "about"}
             if planning.strict_contact:
@@ -1258,7 +1279,10 @@ def _observation_proposal(
         else:
             raise OutlineValidationError(["每项必须用 op 指定本轮允许的操作"], issue="op")
         converted.append(row)
-    return OutlineOutput(converted, proposals, choice=choice, observed_protocol=True, night=payload.get("night"))
+    return OutlineOutput(
+        converted, proposals, choice=choice, observed_protocol=True,
+        night=payload.get("night"), day_focus=_day_focus(payload, choice),
+    )
 
 
 def parse_outline_output(
@@ -1283,7 +1307,7 @@ def parse_outline_output(
         raise OutlineValidationError(["JSON 字段重复、嵌套过深或数值无效"]) from None
     if not isinstance(payload, dict):
         raise OutlineValidationError(["顶层必须是 JSON 对象"])
-    extra = set(payload) - {"segments", "intention_proposals", "night"}
+    extra = set(payload) - {"segments", "intention_proposals", "night", "day_focus"}
     if extra:
         raise OutlineValidationError([f"顶层有未定义字段：{sorted(extra)}"], issue="fields")
     segments = payload.get("segments")
@@ -1292,7 +1316,9 @@ def parse_outline_output(
     proposals = payload.get("intention_proposals", [])
     if not isinstance(proposals, list):
         raise OutlineValidationError(["intention_proposals 必须是数组"])
-    return OutlineOutput(segments=segments, proposals=proposals, night=payload.get("night"))
+    return OutlineOutput(
+        segments=segments, proposals=proposals, night=payload.get("night"), day_focus=_day_focus(payload, "revise"),
+    )
 
 
 def parse_outline_payload(raw: str) -> list[dict[str, object]]:
@@ -1323,6 +1349,7 @@ def validate_outline(
     future_intents: FutureIntentZone | None = None,
     planning: PlanningContext | None = None,
     observed_protocol: bool = False,
+    calendar_targets: dict[str, FixedTime] | None = None,
 ) -> list[PlannedBlock]:
     """把模型输出校验成可入库的块；任何一条不合就整份拒收。
 
@@ -1466,9 +1493,22 @@ def validate_outline(
         except ValueError as exc:
             problems.append(f"{label}.contact {exc}")
             continue
+        preparation: tuple[str, ...] = ()
+        if "prepare_for" in raw:
+            ref = raw["prepare_for"]
+            target = (calendar_targets or {}).get(ref) if isinstance(ref, str) else None
+            if not target or contact or cited:
+                problems.append(f"{label}.prepare_for 只引用本轮有准备条件的安排，不与联系或意向合用")
+                continue
+            try:
+                preparation = target.preparation(end)
+            except ValueError as exc:
+                problems.append(f"{label}.prepare_for {exc}")
+                continue
         blocks.append(
             PlannedBlock(
                 contact=contact,
+                calendar_preparation=preparation,
                 kind=kind,
                 title=clean_title,
                 detail=detail,
@@ -2756,6 +2796,7 @@ def build_outline_prompt(
     planning: PlanningContext | None = None,
     on_material: Callable[[FutureIntentZone, MemoryZone], None] | None = None,
     night_help: str = "",
+    day: DayContext | None = None,
 ) -> str:
     """把大纲输入快照拼成提示词。
 
@@ -2797,7 +2838,7 @@ def build_outline_prompt(
                 "rest_local": _minute_hhmm(routine.rest_minute),
             },
             "immutable_anchors": [
-                anchor.as_dict() for anchor in anchors
+                (day.anchor(anchor) if day else anchor.as_dict()) for anchor in anchors
                 if not (night_help and anchor.kind == SLEEP_ANCHOR and anchor.end_at == window_end)
             ],
             "persona_summary": persona,
@@ -2829,8 +2870,14 @@ def build_outline_prompt(
                 '"target_end_day":"YYYY-MM-DD","source_ref":"来源短 ID"}]，遵守第 12 条。'
             )
             contact_help = FACT_INSTRUCTION + _observation_contact_help(planning) + "\n"
+        focus_help = (
+            "可在顶层用 day_focus 写一句今天想怎样过、愿意留白或接到哪里，最多120字。"
+            "不写解释、私聊原文或已完成的结果，无主题可省略。keep 或 need_info 不写。"
+        )
+        calendar_help = day.enrich(snapshot) if day else ""
         return _OUTLINE_INSTRUCTIONS.format(
-            output_instructions=output_help + night_help, contact_instructions=contact_help,
+            output_instructions=output_help + focus_help + calendar_help + night_help,
+            contact_instructions=contact_help,
             plan_day=plan_day.isoformat(),
             timezone=timezone,
             window_local_start=local_hhmm(window_start, timezone),
@@ -3075,6 +3122,7 @@ async def _commit_revision(
     timezone_source: str,
     timezone_revision: int,
     not_before: datetime | None = None,
+    outline: dict | None = None,
 ) -> tuple[int, int, list[tuple[ScheduleSegmentRow, SegmentDraft]]]:
     """CAS 提交一版：段先 supersede 未来段，再插新段，最后抬 ``revision``。
 
@@ -3143,6 +3191,7 @@ async def _commit_revision(
             "generation_source": source,
             "last_error_code": error_code,
             "calendar_refresh_required": False,
+            "outline": outline,
             "timezone": timezone,
             "timezone_source": timezone_source,
             "timezone_revision": timezone_revision,
@@ -3926,7 +3975,7 @@ async def ensure_day_plan(
     commitment_anchors = await load_commitment_anchors(
         session, actor_id=actor_id, window_start=window_start, window_end=window_end
     )
-    from ling.domains.agenda import nights
+    from ling.domains.agenda import calendar, nights
 
     planning_started = monotonic()
     night_view = await nights.snapshot(session, actor_id, plan_day, timezone, now)
@@ -3950,11 +3999,8 @@ async def ensure_day_plan(
         )
     places = await _valid_places(session, actor_id)
     place_ids = {item["id"] for item in places}
-    persona = (
-        await build_persona_projection(
-            session, await _resolve_persona_id(session), actor_id=actor_id, now=now
-        )
-    ).as_dict()
+    persona_id = await _resolve_persona_id(session)
+    persona = (await build_persona_projection(session, persona_id, actor_id=actor_id, now=now)).as_dict()
     experiences = await _experience_summary(session, actor_id=actor_id, now=now)
     # 设计 §3A 的两块夜间输入：未来意向（按可用上下文选取）与记忆
     # （经历/核心记忆/关系/owner 授权摘要）。两块都在装配时压到 token 上限，
@@ -3974,8 +4020,13 @@ async def ensure_day_plan(
     calls = 0
     model_provider: str | None = None
     proposals: list[IntentProposal] = []
+    choice: str | None = None
+    focus: str | None = None
 
     model_ready = await _outline_model_ready(router, config_reader)
+    day = await day_context(
+        session, actor_id=actor_id, start=window_start, end=window_end, timezone=timezone,
+    ) if model_ready else None
     planning = (
         await planning_reader(plan_day, now, False, scope_start=not_before, scope_end=window_end)
         if planning_reader and model_ready and not_before < window_end else PlanningContext()
@@ -3995,7 +4046,7 @@ async def ensure_day_plan(
             window_start=window_start, window_end=window_end, not_before=not_before,
             routine=routine, anchors=anchors, experiences=experiences, presence=presence,
             places=places, intents=intents, memory=memory, planning=context, on_material=retain_material,
-            night_help=night_view.help(),
+            night_help=night_view.help(), day=day,
         ),
         OUTLINE_RESERVED_INPUT_TOKENS,
     )
@@ -4037,17 +4088,10 @@ async def ensure_day_plan(
             )
             output = parse_outline_output(raw, planning=planning, future_intents=sent_intents)
             if output.choice == "need_info":
+                choice = output.choice
                 reason_code = "agenda_observation_incomplete"
                 await finish_behavior_call(session, call_id=reservation.call_id, state="committed")
                 break
-            if output.choice in {"keep", "leave_open"} and int(row.revision or 0) > 0:
-                await finish_behavior_call(session, call_id=reservation.call_id, state="committed")
-                return _outcome(
-                    row, state="unchanged", segments=await _count_current_segments(session, row.id),
-                    source=str(row.generation_source),
-                    reason_code="intentional_leave_open" if output.choice == "leave_open" else "intentional_keep",
-                    timezone=timezone, timezone_source=timezone_source, routine=routine, calls=calls,
-                )
             validation_stage = "segments"
             candidate = night_view.propose(output.night, now)
             if candidate and page and not candidate.get("open") and datetime.fromisoformat(candidate["bed"]) < page.available_at:
@@ -4070,6 +4114,7 @@ async def ensure_day_plan(
                 future_intents=sent_intents,
                 planning=planning,
                 observed_protocol=output.observed_protocol,
+                calendar_targets=day.targets if day else None,
             )
             validation_stage = "proposals"
             proposals = validate_intention_proposals(
@@ -4127,6 +4172,7 @@ async def ensure_day_plan(
                 provider_id=_resolved_provider_id(await reader.effective(), OUTLINE_PROFILE),
             )
             anchors, anchor_conflicts = proposed_anchors, conflicts
+            choice, focus = output.choice, output.day_focus
             change = candidate if candidate != night_view.tonight else None
             model_provider = _resolved_provider_id(
                 await reader.effective(), OUTLINE_PROFILE
@@ -4150,7 +4196,7 @@ async def ensure_day_plan(
                 link = by_index.get(index)
                 # 引用了意向的段留下 `intention:<id>` 审计足迹（不带标题）：
                 # 准备段还会由 `attach_preparation` 追加确认来源。
-                source_event_ids = list(traced)
+                source_event_ids = [*block.calendar_preparation, *traced]
                 if block.contact:
                     source_event_ids.append(block.contact.reference)
                 if block.intention_id:
@@ -4177,7 +4223,10 @@ async def ensure_day_plan(
                         preparation_for_day=link.preparation_for_day if link else None,
                         calendar_intention_id=block.intention_id if block.calendar_target else None,
                         visibility=(
-                            Visibility.actor_private.value if block.calendar_target or planning.private_output else None
+                            Visibility.actor_private.value if (
+                                block.calendar_target or block.calendar_preparation or planning.private_output
+                                or (day and (day.fixed or day.changes))
+                            ) else None
                         ),
                         source_event_ids=source_event_ids,
                     )
@@ -4235,18 +4284,50 @@ async def ensure_day_plan(
             if page and (
                 not await page.current(checked_at) or (await resolve_plan_timezone(session))[0] != timezone
                 or any(d.start_at < checked_at for d in drafts)
-                or (await build_persona_projection(
-                    session, await _resolve_persona_id(session), actor_id=actor_id, now=checked_at
-                )).as_dict() != persona
-                or await load_commitment_anchors(
-                    session, actor_id=actor_id, window_start=window_start, window_end=window_end,
-                ) != commitment_anchors
             ):
                 raise StaleRevisionError("page_changed")
+            # The first plan may still be invisible to a concurrent shift edit.
+            # A successful model call is useful only for the inputs it saw.
+            if not await calendar.pin_for_plan(session, actor_id):
+                raise StaleRevisionError("calendar_busy")
+            if await load_commitment_anchors(
+                session, actor_id=actor_id, window_start=window_start, window_end=window_end,
+            ) != commitment_anchors or (day and await day_context(
+                session, actor_id=actor_id, start=window_start, end=window_end, timezone=timezone,
+            ) != day):
+                raise StaleRevisionError("calendar_changed")
+            if calls and (
+                await _resolve_persona_id(session) != persona_id
+                or (await build_persona_projection(
+                    session, persona_id, actor_id=actor_id, now=checked_at if page else now,
+                )).as_dict() != persona
+                or await _routine_snapshot(session, actor_id) != routine
+            ):
+                raise StaleRevisionError("planner_changed")
             await nights.check_current(session, actor_id, night_view, checked_at, changing=bool(change))
+            if snapshot_same and int(row.revision) > 0 and choice in {"keep", "leave_open", "need_info"}:
+                # No proposals are authorised. Do not turn an explicit choice
+                # to leave time open, or missing evidence, into a deletion.
+                if choice != "need_info":
+                    saved = await session.execute(update(DayPlanRow).where(
+                        DayPlanRow.id == row.id, DayPlanRow.revision == row.revision,
+                    ).values(calendar_refresh_required=False, last_model_outline_at=utcnow()))
+                    if not getattr(saved, "rowcount", 0):
+                        raise StaleRevisionError("plan_changed")
+                    reason_code = "intentional_leave_open" if choice == "leave_open" else "intentional_keep"
+                return _outcome(
+                    row, state="unchanged", segments=await _count_current_segments(session, row.id),
+                    source=str(row.generation_source), reason_code=reason_code, timezone=timezone,
+                    timezone_source=timezone_source, routine=routine, calls=calls,
+                )
+            outline = outline_record(
+                choice=choice, focus=focus, persona_id=persona_id, calendar=day,
+                refs=traced, memory=sent_memory,
+            ) if choice and day and source == "model" else None
             new_revision, inserted, created = await _commit_revision(
                 session,
                 row=row,
+                outline=outline,
                 segments=merged,
                 state=state,
                 source=source,
@@ -4301,7 +4382,9 @@ async def ensure_day_plan(
         state=state,
         segments=inserted,
         source=source,
-        reason_code=reason_code,
+        reason_code=reason_code or (
+            "intentional_leave_open" if choice == "leave_open" else "intentional_keep" if choice == "keep" else None
+        ),
         timezone=timezone,
         timezone_source=timezone_source,
         routine=routine,

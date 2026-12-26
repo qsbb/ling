@@ -3460,6 +3460,8 @@ class DayPlanRow(Base, TimestampMixin):
     # None follows the routine. An explicit open night differs from a missing choice.
     night: Mapped[dict | None] = mapped_column(JSON(none_as_null=True), nullable=True)
     calendar_refresh_required: Mapped[bool] = mapped_column(Boolean, default=False, server_default=sa.false())
+    # Owner-only projection of the latest accepted outline. No model reasoning or original prompts.
+    outline: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
     # 最近一次失败/降级的确定性原因码（不含正文、不含路径）
     last_error_code: Mapped[str | None] = mapped_column(String(48), nullable=True)
     # 最近一次模型大纲成功提交的时间；旧数据与只有规则兜底时为未知。

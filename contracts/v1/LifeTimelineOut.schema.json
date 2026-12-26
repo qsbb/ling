@@ -569,6 +569,20 @@
       "title": "Actor Timezone Source",
       "type": "string"
     },
+    "day_focus": {
+      "anyOf": [
+        {
+          "maxLength": 120,
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "角色当天打算，限主人查看",
+      "title": "Day Focus"
+    },
     "display_date": {
       "format": "date",
       "title": "Display Date",

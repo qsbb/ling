@@ -95,6 +95,7 @@ FAILURE_NOTES: dict[str, str] = {
     "outline_invalid": "模型给出的安排不合规，已经改按规则安排",
     "degraded_late": "这一天已经开始一段时间了，只能补接下来的确定安排",
     "needs_review": "有几个安排互相冲突，需要有人看一眼",
+    "agenda_observation_incomplete": "她还缺少安排这一天所需的信息，现有约定保留",
     "stale_revision": "另一边正好也在改这一天，这一版没写进去，可以重试",
     "lease_busy": "已经有一次生成正在跑",
 }
@@ -584,6 +585,9 @@ __all__ = [
 
 
 REVIEW_NOTES = {
+    "agenda_observation_incomplete": "她还缺少安排这一天所需的信息，现有约定保留。",
+    "intentional_keep": "她决定沿用已有安排。",
+    "intentional_leave_open": "她决定暂时留白。",
     "revised": "已更新还没开始的安排。",
     "same": "安排没有变化。",
     "keep": "保留原计划。",
