@@ -601,7 +601,7 @@ async def test_an_owner_task_keeps_its_existing_write_protocol(logged_in, route,
 
 @pytest.mark.parametrize("case", [
     "new_ending", "stale", "missing", "ambiguous", "mixed", "withdrawn", "too_long", "long_anchor", "unchanged",
-    "third", "no_such_occurrence", "boolean", "long_mismatch", "no_anchor",
+    "third", "no_such_occurrence", "boolean", "long_mismatch", "no_anchor", "folded_line", "short_repeats",
 ])
 async def test_rewrite_only_the_chosen_ending_of_a_verified_private_draft(logged_in, route, yesterday, case):
     settings = worker.get_settings()
@@ -609,6 +609,8 @@ async def test_rewrite_only_the_chosen_ending_of_a_verified_private_draft(logged
     work = await _one_work()
     prefix = "# 窗前的杯子\n\n他把杯子搁在窗前。  \n风停了。\n\n"
     original = prefix + FIRST + ("风又起了。" * 19 if case.startswith("long_") else "")
+    if case == "folded_line":
+        original += "  \n雨停了。"
     if case == "stale":
         assert await advance(settings, Model(dict(action="write", text=FIRST)), clock=lambda: route.now)
         previous = (await get(logged_in, work.id))["latest"]
@@ -620,6 +622,10 @@ async def test_rewrite_only_the_chosen_ending_of_a_verified_private_draft(logged
         change["ref"] = previous
     if case == "missing":
         change["target"] = "不存在的原句"
+    if case == "folded_line":
+        change["target"] = FIRST + "  雨停了。"
+    if case == "short_repeats":
+        change["target"] = "杯子，雨停了。"
     if case.startswith("long_"):
         change["target"] = original[len(prefix):]
         if case == "long_mismatch":
@@ -640,6 +646,14 @@ async def test_rewrite_only_the_chosen_ending_of_a_verified_private_draft(logged
     assert review.inputs[0]["已读回的最新稿"]["body"] == original
     assert (await get(logged_in, work.id))["latest"] == base
     event = (await get(logged_in, work.id, "/events"))[-1]
+    if case == "folded_line":
+        assert event["kind"] == "invalid" and FIRST[:-1] not in str(event)
+        progress = (await _one_work()).progress
+        assert "draft_request" not in progress and FIRST[:-1] not in str(progress["observation"])
+        retry = Model({**change, "target": FIRST[:-1]})
+        assert await advance(settings, retry, clock=lambda: route.now)
+        assert retry.inputs[0]["上一步观察"]["可核对的起点"] == {"ref": base, "target": FIRST[:-1]}
+        event = (await get(logged_in, work.id, "/events"))[-1]
     if case == "third":
         assert event["kind"] == "invalid"
         retry = Model({**change, "occurrence": 3})
@@ -647,7 +661,10 @@ async def test_rewrite_only_the_chosen_ending_of_a_verified_private_draft(logged
         reason = retry.inputs[0]["上一步观察"]["error"]
         assert "occurrence" in reason and "3" in reason and "杯子" not in reason
         event = (await get(logged_in, work.id, "/events"))[-1]
-    if case in {"stale", "missing", "ambiguous", "mixed", "no_such_occurrence", "boolean", "long_mismatch", "no_anchor"}:
+    if case in {
+        "stale", "missing", "ambiguous", "mixed", "no_such_occurrence", "boolean", "long_mismatch",
+        "no_anchor", "short_repeats",
+    }:
         assert event["kind"] == "invalid"
         assert "draft_request" not in (await _one_work()).progress
         retry = Model(dict(action="submit", ref=base, note="先留下原稿"))
@@ -656,6 +673,9 @@ async def test_rewrite_only_the_chosen_ending_of_a_verified_private_draft(logged
         assert retry.inputs[0]["上一步观察"]["error"]
         if case == "long_mismatch":
             assert change["target"] not in retry.inputs[0]["上一步观察"]["error"]
+            assert retry.inputs[0]["上一步观察"]["可核对的起点"] == {"ref": base, "target": FIRST[:-1]}
+        else:
+            assert "可核对的起点" not in retry.inputs[0]["上一步观察"]
         assert (await _one_work()).state == "completed"
         return
     assert event["kind"] == "draft_requested"
@@ -666,6 +686,7 @@ async def test_rewrite_only_the_chosen_ending_of_a_verified_private_draft(logged
             await recheck_authorization()
             packet = json.loads(messages[-1].content)
             assert "动作" not in packet and "只输出新结尾" in messages[0].content
+            assert "可核对的起点" not in str(packet)
             assert packet["已读回的最新稿"] == {
                 "ref": base, "自动保留的前文": prefix, "待替换的结尾": original[len(prefix):],
             }

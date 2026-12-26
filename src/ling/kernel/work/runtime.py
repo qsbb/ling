@@ -388,6 +388,12 @@ async def experience(db, w, a, now, label, ev):
     await remember_completed_activity(db, actor_id=w.actor_id, activity_id=activity_id)
 
 
+class _MissingExcerpt(Conflict):
+    def __init__(self, draft: dict, excerpt: str):
+        super().__init__("最新稿中找不到这段原文，请逐字摘录替换起点附近的几个字")
+        self.hint = life_creation.shorter_start(draft, excerpt)
+
+
 async def apply(db, w, a, d, now, view):
     p = w.progress
     if d.action in {"reply", "review", "follow_up"}:
@@ -491,7 +497,8 @@ async def apply(db, w, a, d, now, view):
                 ensure(latest and d.ref == latest["ref"] == request["base"], "改写结尾须指定已读回的最新稿号")
                 ensure(d.target and d.target.strip(), "请用 target 指定从哪里开始改写")
                 starts = life_creation.ending_offsets(latest["body"], d.target)
-                ensure(starts, "最新稿中找不到这段原文，请逐字摘录替换起点附近的几个字")
+                if not starts:
+                    raise _MissingExcerpt(latest, d.target)
                 if len(starts) > 1 or d.occurrence is not None:
                     ensure(
                         d.occurrence is not None and d.occurrence <= len(starts),
@@ -680,19 +687,7 @@ async def advance(settings, router, *, clock=utcnow):
     checks: _StreamChecks = {"recheck_authorization": recheck} if scope.inspiration else {}
     withdrawn = False
     try:
-        observation = view
-        if scope.inspiration:
-            # Retain proof and empty integration menus for the commit checks only.
-            observation = {
-                key: value for key, value in view.items()
-                if value not in (None, "", [], {}) and key not in {"交付", "最近活动", "来自"}
-            }
-            if view["已读回的最新稿"] and view["授权材料"]:
-                # The generated title repeats the original inspiration, including
-                # relative dates. After a revised brief it may be the only subject.
-                observation.pop("目标", None)
-            if (previous := view["上一步观察"]) and previous.get("duplicate"):
-                observation["上一步观察"] = {"未新增版本": "与已保存的全文相同", "稿号": previous["duplicate"]}
+        observation = life_creation.writing_view(view) if scope.inspiration else view
         if scope.inspiration and view.get("动笔决定"):
             choice = await life_creation.compose(router, cfg, observation, recheck)
         else:
@@ -792,7 +787,10 @@ async def advance(settings, router, *, clock=utcnow):
                         note = "计划的 name 只接受 1 到 32 个英文字母、数字、下划线或短横线。中文描述请填入 task。"
                     elif choice.get("action") == "write" and any(e["loc"] == ("occurrence",) for e in errors):
                         note = "occurrence 表示原文第几次出现，请给出从 1 开始的整数。"
-                observe(w, {"error": note}, progress=False)
+                failure: dict = {"error": note}
+                if isinstance(exc, _MissingExcerpt) and exc.hint:
+                    failure["excerpt_hint"] = exc.hint
+                observe(w, failure, progress=False)
                 record(db, w, "invalid", {"reason": note})
             return True
         record(db, w, w.state)

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 
@@ -228,6 +229,42 @@ def ending_offsets(body: str, excerpt: str) -> list[int]:
         offsets.append(match)
         start = match + 1
     return offsets
+
+
+def shorter_start(draft: dict, excerpt: str) -> dict | None:
+    """Offer a literal first clause for a new decision. Never shorten a write in place."""
+    head = re.split(r"[\s，。！？；：、,.!?;:]", excerpt, maxsplit=1)[0]
+    if not head or head == excerpt:
+        return None
+    starts = ending_offsets(draft["body"], head)
+    if len(starts) != 1:
+        return None
+    return {"ref": draft["ref"], "digest": draft["digest"], "start": starts[0], "end": starts[0] + len(head)}
+
+
+def writing_view(view: dict) -> dict:
+    """Keep the original snapshot intact for authorization and commit checks."""
+    packet = {
+        key: value for key, value in view.items()
+        if value not in (None, "", [], {}) and key not in {"交付", "最近活动", "来自"}
+    }
+    latest = view["已读回的最新稿"]
+    if latest and view["授权材料"]:
+        # The generated title repeats the original inspiration, including
+        # relative dates. After a revised brief it may be the only subject.
+        packet.pop("目标", None)
+    previous = view["上一步观察"] or {}
+    if previous.get("duplicate"):
+        packet["上一步观察"] = {"未新增版本": "与已保存的全文相同", "稿号": previous["duplicate"]}
+    elif hint := previous.get("excerpt_hint"):
+        packet.pop("上一步观察", None)
+        if (not view.get("动笔决定") and latest and hint["ref"] == latest["ref"]
+                and hint["digest"] == latest["digest"]):
+            packet["上一步观察"] = {
+                "error": previous["error"] + "。如果下方短引文正是你想改的起点，可以用它重新选择。原稿未改动。",
+                "可核对的起点": {"ref": latest["ref"], "target": latest["body"][hint["start"]:hint["end"]]},
+            }
+    return packet
 
 
 def review_prompt(*, writable: bool) -> str:
