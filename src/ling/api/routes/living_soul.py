@@ -306,7 +306,7 @@ async def get_self_canon(
     """本人可查阅的历史，或在当前会话可回看的材料。"""
     from ling.domains.audience import AudienceSnapshot
     from ling.domains.conversation.service import ConversationService
-    from ling.domains.persona.current import effective_config
+    from ling.domains.persona.current import dialogue_persona
     from ling.kernel.materials import ChatScope, MaterialReader
     from ling.kernel.self_account import sayings
 
@@ -317,6 +317,7 @@ async def get_self_canon(
         return {"entries": [], "scope": "clearing"} if window_id is not None else {"entries": []}
     now = datetime.now(UTC)
     policy = None
+    persona_id = None
     group = False
     extra: dict = {}
     if window_id is not None:
@@ -333,7 +334,7 @@ async def get_self_canon(
         if window.visibility not in {"group_scope", "subject_private"}:
             return {"entries": [], "scope": "restricted"}
         group = snapshot.is_group
-        policy = (await effective_config(session)).memory
+        persona_id, policy = await dialogue_persona(session, window_id)
         if group:
             extra["scope"] = "group"
         else:
@@ -352,6 +353,6 @@ async def get_self_canon(
             )
     entries = await sayings(
         session, data_dir=settings.data_dir, actor_id=settings.actor_id, subject_id=subject_id,
-        now=now, is_group=group, policy=policy, limit=50, window_id=window_id,
+        now=now, is_group=group, policy=policy, limit=50, window_id=window_id, persona_id=persona_id,
     )
     return {"entries": [entry.as_record() for entry in entries], **extra}

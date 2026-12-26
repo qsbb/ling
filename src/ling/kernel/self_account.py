@@ -17,7 +17,7 @@ from ling.domains import activity_promises
 from ling.domains.audience import AudienceSnapshot
 from ling.domains.delivery_keys import target_fingerprint
 from ling.domains.memory.purge import has_open_purge
-from ling.domains.persona.current import effective_config, effective_persona_id
+from ling.domains.persona.current import dialogue_persona, effective_persona_id
 from ling.domains.persona.self_canon import (
     SELF_CANON_CONTEXT_LIMIT,
     SELF_CANON_FILENAME,
@@ -211,7 +211,11 @@ async def sayings(
         progress = {}
         if refs and not is_group:
             async with session.begin_nested():
-                persona_id = persona_id or await effective_persona_id(session)
+                if persona_id is None:
+                    if window_id:
+                        persona_id, _ = await dialogue_persona(session, window_id)
+                    else:
+                        persona_id = await effective_persona_id(session)
                 texts = await visible_statements(
                     session, actor_id=actor_id, subject_id=subject_id, message_ids=refs, persona_id=persona_id,
                 )
@@ -269,13 +273,12 @@ async def speech_current(
     snapshot = await AudienceSnapshot.freeze(
         db, window_id=window.id, subject_id=subject_id, window_visibility=window.visibility,
     )
-    config = await effective_config(db)
-    policy = config.memory
+    persona_id, policy = await dialogue_persona(db, window_id)
     if not snapshot.allows_long_term_memory() or policy.records_on_request or not policy.max_injected_memories:
         return False
     ids = {ref.removeprefix(SPEECH_PREFIX).partition(":")[0] for ref in selected}
     originals = await visible_statements(
-        db, actor_id=window.actor_id, subject_id=subject_id, message_ids=ids, persona_id=config.persona_id,
+        db, actor_id=window.actor_id, subject_id=subject_id, message_ids=ids, persona_id=persona_id,
     )
     if not ids or len(originals) != len(selected):
         return False

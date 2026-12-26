@@ -53,7 +53,7 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:  # pragma: no cover - 只为类型标注
     from sqlalchemy.ext.asyncio import AsyncSession
 
-    from ling.ports.config import EffectiveConfig
+    from ling.ports.config import EffectiveConfig, MemoryPolicy
     from ling.settings.service import ConfigService
 
 logger = logging.getLogger("ling.domains.persona.current")
@@ -118,6 +118,14 @@ async def effective_config(session: AsyncSession | None = None) -> EffectiveConf
         return await (await _config_reader(session)).effective()
     async with session_scope() as own_session:
         return await (await _config_reader(own_session)).effective()
+
+
+async def dialogue_persona(session: AsyncSession, window_id: str) -> tuple[str, MemoryPolicy]:
+    """按全局、实例和会话的继承结果读取对话人格，显式空值不能退回全局人格。"""
+    from ling.settings.window_policy import locked_window_policy
+
+    snapshot = await locked_window_policy(session, await _config_reader(session), window_id)
+    return snapshot.resolved.persona_id.value or "", snapshot.config.memory
 
 
 async def effective_persona_id(session: AsyncSession | None = None) -> str:
