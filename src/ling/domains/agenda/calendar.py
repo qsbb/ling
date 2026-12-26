@@ -199,10 +199,10 @@ async def flag_existing_days(
     Preserve untouched flexible sections, and leave missing plans to the existing planner.
     A soft change only marks the day as eligible for a fresh decision; it does not add a slot.
     """
+    from ling.domains.agenda.calendar_reconcile import reconcile_plan
     from ling.domains.agenda.outline_jobs import enqueue_manual_outline
-    from ling.domains.agenda.timeline import load_commitment_anchors, plan_day_for
+    from ling.domains.agenda.timeline import plan_day_for
     from ling.infra.models import DayPlanRow, ScheduleSegmentRow
-    from ling.infra.security import new_id
 
     plans = list(await session.scalars(select(DayPlanRow).where(
         DayPlanRow.actor_id == actor_id,
@@ -210,65 +210,39 @@ async def flag_existing_days(
         DayPlanRow.window_end_at > now,
     ).order_by(DayPlanRow.plan_day).with_for_update()))
     for plan in plans:
+        if weekday is not None and plan.plan_day.weekday() != weekday:
+            continue
+        if refresh_hard:
+            await reconcile_plan(
+                session, plan, now=now, changed_sources=set(changed_sources),
+                omit=() if preserve_changed else changed_sources,
+            )
+            continue
         revision = plan.revision + 1
         segments = list(await session.scalars(select(ScheduleSegmentRow).where(
             ScheduleSegmentRow.plan_id == plan.id,
             ScheduleSegmentRow.status == "current",
         )))
-        if weekday is not None and plan.plan_day.weekday() != weekday:
-            continue
-        hard = [
-            (max(anchor.start_at, plan.window_start_at), min(anchor.end_at, plan.window_end_at), anchor)
-            for anchor in await load_commitment_anchors(
-                session, actor_id=actor_id, window_start=plan.window_start_at, window_end=plan.window_end_at,
-            ) if calendar_source_refs([anchor.source_id])
-        ] if refresh_hard else []
         retired: set[str] = set()
-        kept_calendar = {
-            ref for segment in segments
-            for ref in (segment.source_event_ids or [])
-            if segment.anchor_kind and ref not in changed_sources
-        }
         ordered = sorted(segments, key=lambda segment: ("block", "hour", "minute").index(segment.layer))
         for segment in ordered:
             if segment.start_at < now:
                 continue
             references = set(segment.source_event_ids or ())
-            editable = not segment.anchor_kind and segment.commitment_level != "confirmed"
-            collision = editable and any(
-                start < segment.end_at and end > segment.start_at for start, end, _ in hard
-            )
-            if segment.parent_id in retired or references.intersection(changed_sources) or collision:
+            if segment.parent_id in retired or references.intersection(changed_sources):
                 segment.status = "superseded"
                 segment.revision_ended = revision
                 retired.add(segment.id)
-        created_starts: set[datetime] = set()
-        for start, end, anchor in hard:
-            if (start < now or start >= end or anchor.source_id in kept_calendar
-                    or start in created_starts
-                    or (not preserve_changed and anchor.source_id in changed_sources)):
-                continue
-            # Real hard collisions remain explicit in the month projection. Keep
-            # already-started blocks and unrelated hard sources intact.
-            session.add(ScheduleSegmentRow(
-                id=new_id("seg"), plan_id=plan.id, actor_id=actor_id,
-                kind="other", title=PRIVATE_APPOINTMENT, start_at=start, end_at=end,
-                anchor_kind="commitment", commitment_level="confirmed", layer="block",
-                source="rule", visibility="actor_private",
-                source_event_ids=[anchor.source_id], revision_created=revision,
-            ))
-            created_starts.add(start)
         plan.revision = revision
-        if not refresh_hard:
-            was_dirty = plan.calendar_refresh_required
-            plan.calendar_refresh_required = True
-            # A calendar edit is a new chance to decide, not a commitment to
-            # schedule the item. Reuse the same worker and model budget as the
-            # rest of the agenda, and never pre-generate distant plans.
-            today = plan_day_for(now, plan.timezone)
-            if not was_dirty and today <= plan.plan_day <= today + timedelta(days=1):
-                await enqueue_manual_outline(
-                    session, actor_id=actor_id, plan_day=plan.plan_day, force=False,
-                    request_id=f"{CALENDAR_SOURCE}:{plan.revision}", now=now,
-                )
+        was_dirty = plan.calendar_refresh_required
+        plan.calendar_refresh_required = True
+        # A calendar edit is a new chance to decide, not a commitment to
+        # schedule the item. Reuse the same worker and model budget as the
+        # rest of the agenda, and never pre-generate distant plans.
+        today = plan_day_for(now, plan.timezone)
+        if not was_dirty and today <= plan.plan_day <= today + timedelta(days=1):
+            await enqueue_manual_outline(
+                session, actor_id=actor_id, plan_day=plan.plan_day, force=False,
+                request_id=f"{CALENDAR_SOURCE}:{plan.revision}", now=now,
+            )
     await session.flush()

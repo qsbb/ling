@@ -23,6 +23,17 @@ from ling.domains.agenda.calendar import (
     load_occurrences,
     strict_zone,
 )
+from ling.domains.agenda.calendar_book import CalendarBook, load_book
+from ling.domains.agenda.calendar_commands import (
+    Proposal,
+    RevisionConflict,
+    ScheduleCommand,
+    UnknownCalendar,
+    digest,
+    propose,
+)
+from ling.domains.agenda.calendar_reconcile import reconcile_schedule_change
+from ling.domains.agenda.calendar_rules import DAY, Adjustment, Occurrence, Schedule
 from ling.domains.agenda.intents import IntentError, IntentService
 from ling.domains.agenda.timeline import _local_minute_instant, display_day_for, plan_day_window
 from ling.infra.models import (
@@ -57,6 +68,14 @@ class CalendarEntry(BaseModel):
     conflict: bool = False
     duration_minutes: int | None = None
     selected_day: date | None = None
+    schedule_id: str | None = None
+    slot_id: str | None = None
+    origin_day: date | None = None
+    adjustment_ids: list[str] = Field(default_factory=list)
+    location: str | None = None
+    preparation_minutes: int = 0
+    teaching_week: int | None = None
+    explanation: str | None = None
 
 
 class CalendarOut(BaseModel):
@@ -69,6 +88,30 @@ class CalendarOut(BaseModel):
     rules: list[CalendarEntry]
     plan_states: dict[date, str]
     skipped: dict[str, list[date]]
+    schedules: list[Schedule]
+    adjustments: list[Adjustment]
+    day_notes: dict[date, list[str]]
+
+
+class PreviewDay(BaseModel):
+    day: date
+    before: list[CalendarEntry]
+    after: list[CalendarEntry]
+
+
+class SchedulePreview(BaseModel):
+    preview_token: str
+    days: list[PreviewDay]
+    truncated: bool
+    timezone: str
+    replayed: bool
+
+
+class ScheduleReceipt(BaseModel):
+    id: str
+    revision: int
+    adjustment_id: str | None
+    replayed: bool
 
 
 class CalendarWrite(BaseModel):
@@ -157,8 +200,25 @@ def _rule(row: ScheduleRecurrenceRuleRow) -> CalendarEntry:
     )
 
 
+def _occurrence(item: Occurrence) -> CalendarEntry:
+    zone = strict_zone(item.timezone)
+    local_start, local_end = item.start_at.astimezone(zone), item.end_at.astimezone(zone)
+    return CalendarEntry(
+        id=item.source_id if item.schedule_id else item.rule_id, kind="weekly",
+        title=item.title, state="active", revision=item.revision, timezone=item.timezone,
+        date_start=item.occurrence_day, date_end=(local_end - timedelta(microseconds=1)).date(),
+        occurrence_day=item.occurrence_day, start_at=item.start_at, end_at=item.end_at,
+        start_minute=local_start.hour * 60 + local_start.minute,
+        end_minute=(local_end.hour * 60 + local_end.minute) or 1440,
+        overridden=item.overridden, schedule_id=item.schedule_id, slot_id=item.slot_id,
+        origin_day=item.origin_day, adjustment_ids=list(item.adjustment_ids),
+        location=item.location, preparation_minutes=item.preparation_minutes,
+        teaching_week=item.teaching_week, explanation=item.explanation,
+    )
+
+
 async def _read_month(
-    session: DbSession, actor: str, first: date, timezone: str,
+    session: DbSession, actor: str, first: date, timezone: str, book: CalendarBook,
 ) -> tuple[list[CalendarEntry], list[CalendarEntry], dict[date, str], dict[str, list[date]]]:
     until = _next_month(first)
     display_days = _days(first, until - timedelta(days=1))
@@ -209,27 +269,20 @@ async def _read_month(
         ).order_by(ScheduleRecurrenceExceptionRow.occurrence_day)):
             skipped.setdefault(exception.rule_id, []).append(exception.occurrence_day)
     for occurrence in await load_occurrences(
-        session, actor_id=actor, window_start=window_start, window_end=window_end,
+        session, actor_id=actor, window_start=window_start, window_end=window_end, book=book,
     ):
-        # Instance identity is its source rule plus original rule-local date.
-        put(CalendarEntry(
-            id=occurrence.rule_id, kind="weekly", title=occurrence.title, state="active",
-            revision=occurrence.revision,
-            timezone=next(rule.timezone for rule in rules if rule.id == occurrence.rule_id),
-            date_start=occurrence.occurrence_day, date_end=occurrence.occurrence_day,
-            occurrence_day=occurrence.occurrence_day, start_at=occurrence.start_at, end_at=occurrence.end_at,
-            overridden=occurrence.overridden,
-        ))
+        put(_occurrence(occurrence))
     timed = [
         (item.start_at, item.end_at, item)
         for item in entries if item.start_at is not None and item.end_at is not None
     ]
     timed.sort(key=lambda value: (value[0], value[1], value[2].id))
-    for index, (_, left_end, left) in enumerate(timed):
-        for right_start, _, right in timed[index + 1:]:
-            if right_start >= left_end:
-                break
-            left.conflict = right.conflict = True
+    furthest: tuple[datetime, CalendarEntry] | None = None
+    for start_at, end_at, entry in timed:
+        if furthest and start_at < furthest[0]:
+            entry.conflict = furthest[1].conflict = True
+        if furthest is None or end_at > furthest[0]:
+            furthest = (end_at, entry)
     states: dict[date, str] = {}
     for plan in await session.scalars(select(DayPlanRow).where(
         DayPlanRow.actor_id == actor,
@@ -254,11 +307,39 @@ async def month(auth: CurrentAuth, session: DbSession, settings: SettingsDep,
             raise ValueError
     except ValueError as exc:
         raise _invalid("请输入有效的月份 YYYY-MM") from exc
-    entries, rules, states, skipped = await _read_month(session, settings.actor_id, first, zones.display_timezone)
+    book = await load_book(session, settings.actor_id)
+    entries, rules, states, skipped = await _read_month(
+        session, settings.actor_id, first, zones.display_timezone, book,
+    )
+    left = plan_day_window(first, zones.display_timezone)[0]
+    right = plan_day_window(_next_month(first) - DAY, zones.display_timezone)[1]
+    schedules: list[Schedule] = []
+    adjustments: list[Adjustment] = []
+    notes: dict[date, list[str]] = {}
+    visible_rules = {e.schedule_id for e in entries if e.schedule_id}
+    visible_changes = {key for e in entries for key in e.adjustment_ids}
+    for key in book.versions:
+        state = book.current(key)
+        if not state:
+            continue
+        rule = state.schedule
+        start = display_day_for(left, rule.timezone)
+        end = display_day_for(right - timedelta(microseconds=1), rule.timezone)
+        if key not in visible_rules and (rule.date_start > end or rule.date_end < start):
+            continue
+        schedules.append(rule)
+        adjustments.extend(
+            c for c in state.adjustments
+            if (c.date_start <= end and c.date_end >= start)
+            or (c.target_day is not None and start <= c.target_day <= end) or c.id in visible_changes
+        )
+    for note in book.notes(left, right, zones.display_timezone):
+        notes.setdefault(note.day, []).append(note.explanation)
     return CalendarOut(
         month=first, display_today=today, actor_today=display_day_for(now, zones.actor_timezone),
         display_timezone=zones.display_timezone, actor_timezone=zones.actor_timezone,
         entries=entries, rules=rules, plan_states=states, skipped=skipped,
+        schedules=schedules, adjustments=adjustments, day_notes=notes,
     )
 
 
@@ -515,3 +596,91 @@ async def remove(kind: Literal["intent", "appointment", "weekly"], entry_id: str
     await _flag(session, actor=actor, first=start, last=end, now=now, sources=sources,
                 refresh_hard=kind != "intent", weekday=recurrence_weekday)
     return {"id": entry_id}
+
+
+async def _proposal(
+    body: ScheduleCommand, auth: CurrentAuth, session: DbSession, settings: SettingsDep,
+) -> Proposal:
+    await _authorize(auth, session)
+    await _lock_writes(session, settings.actor_id)
+    zones = await resolve_timezones(session, subject_id=auth.user.subject_id, env=settings.user_timezone)
+    book = await load_book(session, settings.actor_id)
+    try:
+        return await propose(
+            session, actor_id=settings.actor_id, subject_id=auth.user.subject_id,
+            now=datetime.now(UTC), actor_timezone=zones.actor_timezone, book=book, command=body,
+        )
+    except UnknownCalendar as exc:
+        raise LingError(ErrorCode.not_found, str(exc), status_code=404) from exc
+    except RevisionConflict as exc:
+        raise LingError(ErrorCode.conflict, str(exc), status_code=409) from exc
+    except ValueError as exc:
+        raise _invalid(str(exc)) from exc
+
+
+async def _preview(session: DbSession, proposal: Proposal) -> SchedulePreview:
+    record = proposal.record
+    requested, truncated = proposal.preview_dates()
+    by_day = {d: PreviewDay(day=d, before=[], after=[]) for d in requested}
+    for first in sorted({d.replace(day=1) for d in requested}):
+        for before, book in ((True, proposal.before), (False, proposal.after)):
+            items, _, _, _ = await _read_month(
+                session, record.actor_id, first, proposal.timezone, book,
+            )
+            for item in items:
+                if item.kind == "intent":
+                    continue
+                for d in item.display_dates:
+                    if d in by_day:
+                        (by_day[d].before if before else by_day[d].after).append(item)
+    days = [
+        day for day in by_day.values() if day.before != day.after
+        or (proposal.adjustment and day.day in (
+            proposal.adjustment.date_start, proposal.adjustment.target_day,
+        ))
+    ]
+    # A cut through an ongoing shift is effective at confirmation. The wall
+    # clock can advance between the two requests, but not past another boundary.
+    snapshot = [day.model_dump(mode="json") for day in days]
+    for preview, raw in zip(days, snapshot, strict=True):
+        for side in ("before", "after"):
+            for item, obj in zip(getattr(preview, side), raw[side], strict=True):
+                for clock in ("start", "end"):
+                    if getattr(item, clock + "_at") == record.effective_at:
+                        obj[clock + "_at"] = obj[clock + "_minute"] = "now"
+    token = digest([record.actor_id, record.request_hash, proposal.timezone, snapshot])
+    return SchedulePreview(
+        preview_token=token, days=days, truncated=truncated, timezone=proposal.timezone,
+        replayed=proposal.replay,
+    )
+
+
+@router.post("/schedules/preview")
+async def preview_schedule(
+    body: ScheduleCommand, auth: CurrentAuth, session: DbSession, settings: SettingsDep,
+) -> SchedulePreview:
+    return await _preview(session, await _proposal(body, auth, session, settings))
+
+
+@router.post("/schedules/apply")
+async def apply_schedule(
+    body: ScheduleCommand, auth: CurrentAuth, session: DbSession, settings: SettingsDep,
+) -> ScheduleReceipt:
+    proposal = await _proposal(body, auth, session, settings)
+    record = proposal.record
+    if not proposal.replay:
+        if not body.preview_token:
+            raise _invalid("请先预览日历变动")
+        current = await _preview(session, proposal)
+        if body.preview_token != current.preview_token:
+            raise LingError(ErrorCode.conflict, "预览内容已变化，请重新核对后确认", status_code=409)
+        session.add(record)
+        await session.flush()
+        await reconcile_schedule_change(session, proposal)
+    elif record.action == "replay":
+        session.add(record)
+        await session.flush()
+    return ScheduleReceipt(
+        id=record.schedule_id, revision=record.revision, adjustment_id=record.adjustment_id,
+        replayed=proposal.replay,
+    )

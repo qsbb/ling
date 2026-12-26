@@ -1,0 +1,140 @@
+"""Reconcile existing day plans without generating activities or new plans."""
+
+from __future__ import annotations
+
+from dataclasses import replace
+from datetime import datetime
+from zoneinfo import ZoneInfo
+
+from sqlalchemy import and_, or_, select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from ling.domains.agenda.calendar_book import CalendarBook
+from ling.domains.agenda.calendar_commands import Proposal
+from ling.domains.agenda.calendar_rules import DAY, Occurrence
+from ling.infra.local_time import resolve_local_minute
+from ling.infra.models import DayPlanRow, ScheduleSegmentRow
+from ling.infra.security import new_id
+
+
+def _relevant(
+    book: CalendarBook, plan: DayPlanRow, schedule_id: str,
+) -> dict[str, Occurrence]:
+    start, end = plan.window_start_at, plan.window_end_at
+    return {
+        event.source_id: replace(event, revision=0)
+        for event in book.expand(start, end + DAY)
+        if event.schedule_id == schedule_id
+        and (event.start_at < end or (event.prepare_at and event.prepare_at < end))
+    }
+
+
+async def reconcile_schedule_change(session: AsyncSession, proposal: Proposal) -> None:
+    record = proposal.record
+    zone = ZoneInfo(proposal.timezone)
+    # Include preparation on the preceding day and the final shift's night
+    # tail. Select real plans by UTC window, not by another zone's weekday.
+    windows = [
+        and_(
+            DayPlanRow.window_start_at < resolve_local_minute(last + DAY, 1440, zone),
+            DayPlanRow.window_end_at > resolve_local_minute(first, 0, zone) - DAY,
+        ) for first, last in proposal.affected()
+    ]
+    plans = list(await session.scalars(select(DayPlanRow).where(
+        DayPlanRow.actor_id == record.actor_id,
+        DayPlanRow.window_end_at > record.effective_at,
+        or_(*windows),
+    ).order_by(DayPlanRow.plan_day).with_for_update().execution_options(populate_existing=True)))
+    for plan in plans:
+        before = _relevant(proposal.before, plan, record.schedule_id)
+        after = _relevant(proposal.after, plan, record.schedule_id)
+        changed = {key for key in before.keys() | after.keys() if before.get(key) != after.get(key)}
+        if changed:
+            await reconcile_plan(
+                session, plan, now=record.effective_at, changed_sources=changed,
+            )
+    await session.flush()
+
+
+async def reconcile_plan(
+    session: AsyncSession, plan: DayPlanRow, *, now: datetime, changed_sources: set[str],
+    omit: tuple[str, ...] = (),
+) -> None:
+    """Replace only affected anchors, dependent preparations and colliding flexible blocks."""
+    from ling.domains.agenda import nights, timeline
+    from ling.domains.agenda.calendar import calendar_source_refs
+
+    start, end = plan.window_start_at, plan.window_end_at
+    revision = plan.revision + 1
+    rows = list(await session.scalars(select(ScheduleSegmentRow).where(
+        ScheduleSegmentRow.plan_id == plan.id,
+        ScheduleSegmentRow.status == "current",
+        ScheduleSegmentRow.end_at > now,
+    ).with_for_update()))
+    hard = [
+        item for item in await timeline.load_commitment_anchors(
+            session, actor_id=plan.actor_id, window_start=start, window_end=end,
+        ) if item.source_id not in omit
+    ]
+    view = await nights.windows(session, plan.actor_id, plan.plan_day, plan.timezone)
+    resolved, _ = timeline.resolve_anchor_conflicts(
+        [*view.anchors(), *hard], window_start=start, window_end=end, routine=view.routine,
+    )
+    desired = timeline.rule_outline(
+        anchors=[
+            a for a in resolved
+            if calendar_source_refs([a.source_id])
+            or (a.kind == "sleep" and not a.source_id and plan.state != "pending")
+        ], window_start=start, window_end=end, not_before=now,
+    )
+    additions = {
+        (draft.start_at, draft.end_at, tuple(draft.source_event_ids)): draft
+        for draft in desired
+    }
+    calendar = [a for a in desired if a.anchor_kind == "commitment"]
+    retired: set[str] = set()
+    for row in sorted(rows, key=lambda r: ("block", "hour", "minute").index(r.layer)):
+        refs = tuple(row.source_event_ids or ())
+        managed = (
+            (row.anchor_kind == "commitment" and calendar_source_refs(refs))
+            or (row.anchor_kind == "sleep" and row.source == "baseline")
+        )
+        if managed:
+            if additions.pop((row.start_at, row.end_at, refs), None) is not None:
+                continue
+            # The original row remains available to activity receipts and
+            # older revisions. Carry its elapsed part into the current view.
+            if row.start_at < now and not any(
+                d.start_at == row.start_at and d.anchor_kind == row.anchor_kind
+                and (row.anchor_kind == "sleep" or d.source_event_ids[0] in refs)
+                for d in additions.values()
+            ):
+                session.add(ScheduleSegmentRow(
+                    id=new_id("seg"), plan_id=plan.id, actor_id=plan.actor_id,
+                    layer="block", kind=row.kind, title=row.title, start_at=row.start_at,
+                    end_at=now, source=row.source, anchor_kind=row.anchor_kind,
+                    anchor_source_key=row.anchor_source_key, is_leaf=False,
+                    commitment_level=row.commitment_level, visibility=row.visibility,
+                    source_event_ids=list(refs), revision_created=revision,
+                ))
+        elif row.start_at < now or row.anchor_kind or row.commitment_level == "confirmed" or not (
+            row.parent_id in retired or changed_sources.intersection(refs)
+            or any(a.start_at < row.end_at and a.end_at > row.start_at for a in calendar)
+        ):
+            continue
+        row.status = "superseded"
+        row.revision_ended = revision
+        retired.add(row.id)
+    for draft in additions.values():
+        private = draft.anchor_kind == "commitment"
+        session.add(ScheduleSegmentRow(
+            id=new_id("seg"), plan_id=plan.id, actor_id=plan.actor_id,
+            kind=draft.kind, title=draft.title, start_at=draft.start_at, end_at=draft.end_at,
+            layer="block", source=draft.source, anchor_kind=draft.anchor_kind, is_leaf=False,
+            anchor_source_key=draft.source_event_ids[0] if private else "",
+            commitment_level="confirmed", visibility="actor_private" if private else None,
+            source_event_ids=list(draft.source_event_ids), revision_created=revision,
+        ))
+    plan.revision = revision
+    plan.updated_at = now
+    await session.flush()
