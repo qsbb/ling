@@ -411,6 +411,17 @@ class PresenceService:
 
     # ---------------------------------------------------------- 当前场景
 
+    async def _scene_deadline(
+        self, row: SceneCommitRow, now: datetime, deadline: datetime | None,
+    ) -> datetime | None:
+        # 无活动编号的模拟休息由身体记录支撑。独立活动和真实陈述有自己的有效期。
+        if row.state != "rest" or row.origin != "simulated" or row.activity_id:
+            return deadline
+        from ling.domains.presence.body import rest
+
+        end = (await rest(self._session, self._actor_id, now)).until or now
+        return min(deadline, end) if deadline else end
+
     async def commit_scene(
         self,
         *,
@@ -440,9 +451,8 @@ class PresenceService:
         row.origin = origin
         row.source_event_ids = list(source_event_ids or [])
         row.committed_at = now
-        row.valid_until = now + (
-            ttl or timedelta(minutes=self._policy.scene_ttl_minutes)
-        )
+        window = ttl or timedelta(minutes=self._policy.scene_ttl_minutes)
+        row.valid_until = await self._scene_deadline(row, now, now + window)
         await self._session.flush()
         return row
 
@@ -501,7 +511,10 @@ class PresenceService:
         remaining = valid_until - moment
         if remaining > window * SCENE_REFRESH_THRESHOLD_RATIO:
             return False
-        row.valid_until = moment + window
+        deadline = await self._scene_deadline(row, moment, moment + window)
+        if deadline is None or deadline <= valid_until:
+            return False
+        row.valid_until = deadline
         await self._session.flush()
         return True
 
@@ -519,6 +532,9 @@ class PresenceService:
         valid_until = row.valid_until
         if valid_until is not None and valid_until.tzinfo is None:
             valid_until = valid_until.replace(tzinfo=UTC)
+        # 中断或撤回可以早于原结束时刻，也要兼容旧的整段 TTL。
+        if valid_until is None or valid_until > now:
+            valid_until = await self._scene_deadline(row, now, valid_until)
         # clear_scene 会把有效期设为当前时刻，主动清空与旧场景自然过期需要区分。
         expired = row.state != "unknown" and valid_until is not None and valid_until <= now
         if not expired and row.origin == "simulated" and row.activity_id:

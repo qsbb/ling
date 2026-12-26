@@ -167,14 +167,27 @@ async def test_scene_expires_to_unknown(logged_in: TestEnv) -> None:
     assert scene.describe() == ""
 
 
-async def test_scene_within_ttl_is_visible(logged_in: TestEnv) -> None:
+@pytest.mark.parametrize(("origin", "activity_id"), [
+    ("user_stated", None), ("tool_receipt", None), ("simulated", "act_rest"),
+])
+async def test_scene_within_ttl_is_visible(
+    logged_in: TestEnv, origin: str, activity_id: str | None,
+) -> None:
     now = datetime.now(UTC)
     async with session_scope() as session:
-        await _svc(session).commit_scene(state="rest", now=now)
+        await _svc(session).commit_scene(state="rest", origin=origin, activity_id=activity_id, now=now)
     async with session_scope() as session:
         scene = await _svc(session).scene(now=now + timedelta(minutes=5))
     assert scene.state == "rest"
     assert "歇着" in scene.describe()
+
+
+async def test_simulated_rest_alone_cannot_establish_body_state(logged_in: TestEnv) -> None:
+    now = datetime.now(UTC)
+    async with session_scope() as session:
+        await _svc(session).commit_scene(state="rest", now=now)
+        scene = await _svc(session).scene(now=now)
+        assert scene.expired and scene.state == "unknown" and not scene.describe()
 
 
 async def test_simulated_scene_is_labelled(logged_in: TestEnv) -> None:

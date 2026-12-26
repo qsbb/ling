@@ -198,6 +198,6 @@ async def test_default_policy_keeps_old_behavior(logged_in: TestEnv) -> None:
     async with session_scope() as session:
         default = PresenceService(session, actor_id=ACTOR)
         now = datetime.now(UTC)
-        row = await default.commit_scene(state="rest", now=now)
+        row = await default.commit_scene(state="rest", origin="user_stated", now=now)
         delta = (row.valid_until - now).total_seconds() / 60.0
         assert 14.9 <= delta <= 15.1, f"默认值变了：{delta} 分钟"

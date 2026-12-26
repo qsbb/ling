@@ -1,7 +1,7 @@
 """Exercise the worker, life model, work model, owner UI and simulated time together."""
 
 import asyncio
-from datetime import timedelta
+from datetime import datetime, timedelta
 from unittest.mock import AsyncMock
 
 import pytest
@@ -16,6 +16,7 @@ from ling.infra.models import (
     ActivityRow,
     BodyEpisode,
     OutboxEvent,
+    SceneCommitRow,
     ScheduleSegmentRow,
     Turn,
     utcnow,
@@ -25,7 +26,7 @@ from ling.kernel.ticket_availability import current_ticket_availability
 from ling.ports.config import LifePolicy
 from ling.settings.user_preferences import save_user_timezone
 from tests.integration import test_phone_schedule_fallback as phone
-from tests.integration.test_life_timeline import DAY, _at
+from tests.integration.test_life_timeline import DAY, _at, _core
 from tests.integration.test_solitude import _start
 from tests.integration.test_work import Model, advance, get, post
 
@@ -335,6 +336,42 @@ async def test_sleep_and_work(logged_in, monkeypatch, when):
             env.settings, Model(dict(action="write", text="醒后续写")), clock=lambda: late
         )
         assert (await get(env, wid))["latest"] is not None
+
+
+@pytest.mark.parametrize("end", ["interrupt", "withdraw", "elapsed", "renewal"])
+async def test_rest_scene_ends_without_another_tick(logged_in, monkeypatch, end):
+    env = logged_in
+    await start(env, monkeypatch)
+    payload = await bedtime(env)
+    minutes = 20 if end == "renewal" else 5
+    kind = "rest" if end == "withdraw" else "sleep"
+    choice = dict(action="body", kind=kind, movement="闭眼小憩", minutes=minutes)
+    monkeypatch.setattr(worker, "_MEMORY_ROUTER", Model(choice, DONE))
+    await worker.handle_bedtime(payload)
+    await worker.handle_life_tick({})
+    view = await state(env)
+    assert view["mode"] == kind
+    until = datetime.fromisoformat(view["until"])
+    assert (await _core(env.client))["presence"]["data"]["scene"]["state"] == "rest"
+
+    if end in {"interrupt", "withdraw"}:
+        awake = await change(env, end, generation=view["generation"], event=view["events"][0]["id"])
+        assert awake["mode"] == "awake"
+    else:
+        if end == "renewal":
+            monkeypatch.setattr(worker, "utcnow", lambda: until - timedelta(minutes=10))
+            await worker.handle_life_tick({})
+        async with session_scope() as db:
+            scene = await db.get_one(SceneCommitRow, env.settings.actor_id)
+            assert scene.valid_until == until
+            # Older workers wrote a full TTL, possibly beyond the end of rest.
+            scene.valid_until = until + timedelta(minutes=5)
+        monkeypatch.setattr(presence, "utcnow", lambda: until)
+    assert (await _core(env.client))["presence"]["data"]["scene"]["state"] == "unknown"
+    async with session_scope() as db:
+        service = body(db, env).presence
+        assert not (await service.scene()).describe()
+        assert not await service.refresh_scene_ttl(reason=presence.SCENE_REFRESH_REASON_SLEEP)
 
 
 async def test_sleep_end_and_partial_settle(logged_in, monkeypatch):
