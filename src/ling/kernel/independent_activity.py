@@ -946,7 +946,7 @@ async def step(
             desk_actions = ["save_work"] if local_workshop.writable(settings.data_dir, row.actor_id) else []
             context = {
                 "目的": row.checkpoint["goal"], "工具": desk_actions, "上一步真实结果": last,
-                "当前时间": await life_creation.local_time(session, now),
+                "当前时间": (await life_creation.local_time(session, now)).isoformat(),
                 "私人创作": True, **({"选中的灵感": seed} if seed else {}),
             }
             if previous_observation and previous_observation.get("derived"):

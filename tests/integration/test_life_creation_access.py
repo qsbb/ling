@@ -2,6 +2,7 @@
 
 import json
 from datetime import timedelta
+from zoneinfo import ZoneInfo
 
 import pytest
 from sqlalchemy import select
@@ -33,10 +34,11 @@ from tests.integration.test_life_creation import yesterday as yesterday  # noqa:
 from tests.integration.test_life_model_routing import publish
 from tests.integration.test_life_motives import MOTIVES, _visible
 from tests.integration.test_life_motives import motive_gap as motive_gap  # noqa: F401
+from tests.integration.test_life_timeline import TZ
 from tests.integration.test_solitude import _desk
 from tests.integration.test_solitude import route as route  # noqa: F401
 from tests.integration.test_voice_reply_acceptance import _create_and_login
-from tests.integration.test_work import Model, get, post
+from tests.integration.test_work import Model, command, get, post
 
 pytestmark = pytest.mark.w0_web
 PAUSE = "/v1/life/observations/autonomous-pause"
@@ -503,6 +505,81 @@ async def test_private_writing_turn_is_prose_only_and_has_its_own_receipt(logged
             state = await get(logged_in, work.id)
             assert state["spent"] == 3 and state["latest"]
             assert (await get(logged_in, work.id, f"/artifacts/{state['latest']}"))["body"] == text
+
+
+@pytest.mark.parametrize("early", [False, True])
+async def test_private_writer_sees_when_it_asked_to_return_to_this_draft(logged_in, route, yesterday, early):
+    settings = worker.get_settings()
+    await _choose(logged_in, route, {"action": "work", "ref": "m1"})
+    wid = (await _one_work()).id
+    saved = route.now
+    assert await advance(settings, Model(dict(action="write", text=FIRST)), clock=lambda: route.now)
+    route.now += timedelta(minutes=3)
+    chosen = route.now
+    due = chosen + timedelta(days=1)
+    later = Model(dict(action="wait", until=due.isoformat(), note="明天再看看"))
+    assert await advance(settings, later, clock=lambda: route.now)
+    assert "上次主动等待" not in later.inputs[0]
+    assert not await advance(settings, Model(), clock=lambda: route.now)
+    if early:
+        route.now += timedelta(hours=1)
+        # The wait falls out of the eight recent actions before the author returns.
+        for _ in range(5):
+            await command(logged_in, wid, "pause")
+            await command(logged_in, wid, "resume")
+    else:
+        route.now = due
+        assert await claim(settings, route.now)
+        route.now += timedelta(minutes=2)
+    next_due = route.now + timedelta(hours=3)
+    reread = Model(dict(action="wait", until=next_due.isoformat()))
+    assert await advance(settings, reread, clock=lambda: route.now)
+    local = ZoneInfo(TZ)
+    assert reread.inputs[0]["上次主动等待"] == {
+        "决定时": chosen.astimezone(local).isoformat(), "想等到": due.astimezone(local).isoformat(), "已经到时": not early,
+    }
+    assert reread.inputs[0]["最新稿保存时间"] == saved.astimezone(local).isoformat()
+    assert reread.inputs[0]["立项时间"] == saved.astimezone(local).isoformat()
+    assert "目标" not in reread.inputs[0]
+    assert IDEA in reread.inputs[0]["授权材料"] and str(reread.inputs[0]).count(IDEA) == 1
+    assert reread.inputs[0]["已读回的最新稿"]["body"] == FIRST
+    assert reread.inputs[0]["便笺"] == "明天再看看"
+    assert reread.inputs[0]["便笺写于"] == chosen.astimezone(local).isoformat()
+    route.now = next_due
+    update = Model(dict(action="write", text=LAST))
+    assert await advance(settings, update, clock=lambda: route.now)
+    assert update.inputs[0]["上次主动等待"]["想等到"] == next_due.astimezone(local).isoformat()
+    assert update.inputs[0]["上次主动等待"]["已经到时"]
+    assert update.inputs[0]["便笺写于"] == chosen.astimezone(local).isoformat()
+    latest = (await get(logged_in, wid))["latest"]
+    final = Model(dict(action="submit", ref=latest, note="留下改过的一版"))
+    assert await advance(settings, final, clock=lambda: route.now)
+    assert "上次主动等待" not in final.inputs[0]
+    assert final.inputs[0]["最新稿保存时间"] == next_due.astimezone(local).isoformat()
+    assert (await _one_work()).state == "completed"
+
+
+async def test_revising_the_brief_keeps_the_subject_but_retires_the_old_wait(logged_in, route, yesterday):
+    settings = worker.get_settings()
+    await _choose(logged_in, route, {"action": "work", "ref": "m1"})
+    wid = (await _one_work()).id
+    due = route.now + timedelta(days=1)
+    initial = Model(dict(action="write", text=FIRST), dict(action="wait", until=due.isoformat(), note=NOTE))
+    for _ in range(2):
+        assert await advance(settings, initial, clock=lambda: route.now)
+    requirement = "用一句话来写"
+    await command(logged_in, wid, "revise", text=requirement)
+    revised = Model(dict(action="write", text=LAST))
+    assert await advance(settings, revised, clock=lambda: route.now)
+    latest = (await get(logged_in, wid))["latest"]
+    decision = Model(dict(action="submit", ref=latest, note="保留这一句"))
+    assert await advance(settings, decision, clock=lambda: route.now)
+    for packet in (revised.inputs[0], decision.inputs[0]):
+        assert packet["要求"] == requirement and IDEA in str(packet)
+        assert "上次主动等待" not in packet and "便笺写于" not in packet
+        assert NOTE not in str(packet) and FIRST not in str(packet)
+    assert decision.inputs[0]["已读回的最新稿"]["body"] == LAST
+    assert (await get(logged_in, wid))["state"] == "completed"
 
 
 async def test_an_owner_task_keeps_its_existing_write_protocol(logged_in, route, yesterday):

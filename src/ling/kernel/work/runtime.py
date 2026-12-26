@@ -3,7 +3,7 @@
 import asyncio
 import contextlib
 import logging
-from datetime import timedelta
+from datetime import datetime, timedelta
 
 from pydantic import ValidationError
 from sqlalchemy import select
@@ -102,14 +102,13 @@ async def snapshot(db, w, now, settings, offers, commission: Commission):
     last = await artifact(db, w, p.get("latest"))
     if p.get("latest") and not last:
         raise Conflict("稿件已变动，需要复核")
-    events = list(
-        await db.scalars(
-            select(WorkEvent)
-            .where(WorkEvent.work_id == w.id, WorkEvent.revision == w.revision)
-            .order_by(WorkEvent.seq.desc())
-            .limit(8)
-        )
+    private = "inspiration" in w.source
+    recent = (
+        select(WorkEvent)
+        .where(WorkEvent.work_id == w.id, WorkEvent.revision == w.revision)
+        .order_by(WorkEvent.seq.desc())
     )
+    events = [] if private else list(await db.scalars(recent.limit(8)))
     previous = None
     if cycle := p.get("cycle"):
         ref = cycle.get("ref")
@@ -121,9 +120,10 @@ async def snapshot(db, w, now, settings, offers, commission: Commission):
     agents = list(offers)
     external = children.describe(offers)
     assignments = await children.context(db, w)
+    local_now = await life_creation.local_time(db, now) if private else now
     view = {
         **({"上期成品": previous} if previous else {}),
-        **({"私人创作": True} if "inspiration" in w.source else {}),
+        **({"私人创作": True} if private else {}),
         "调用记录": history,
         "可用工具": tools,
         "可用助手": agents,
@@ -134,7 +134,7 @@ async def snapshot(db, w, now, settings, offers, commission: Commission):
         "计划": p.get("plan"),
         "需要重定计划": p.get("plan_required", False),
         "已核验步骤": p.get("done"),
-        "现在": await life_creation.local_time(db, now) if "inspiration" in w.source else now.isoformat(),
+        "现在": local_now.isoformat(),
         "目标": w.objective,
         "要求": w.requirements,
         "作业验收": await jobs.check(db, w, last),
@@ -169,6 +169,21 @@ async def snapshot(db, w, now, settings, offers, commission: Commission):
     if view.get("私人创作"):
         from ling.domains.knowledge.service import KnowledgeService
 
+        zone = local_now.tzinfo
+        if last:
+            view["立项时间"] = w.created_at.astimezone(zone).isoformat()
+            view["最新稿保存时间"] = last.at.astimezone(zone).isoformat()
+        if p.get("note") and p.get("note_at"):
+            view["便笺写于"] = datetime.fromisoformat(p["note_at"]).astimezone(zone).isoformat()
+        # A retry or a manual resume need not coincide with the author's chosen time.
+        previous_wait = await db.scalar(recent.where(WorkEvent.kind == "wait").limit(1))
+        if (previous_wait and previous_wait.data.get("revisit_at")
+                and previous_wait.data.get("base") == p.get("latest")):
+            due = datetime.fromisoformat(previous_wait.data["revisit_at"])
+            view["上次主动等待"] = {
+                "决定时": previous_wait.at.astimezone(zone).isoformat(),
+                "想等到": due.astimezone(zone).isoformat(), "已经到时": now >= due,
+            }
         if p.get("plan"):
             view["可写步骤"] = [s["name"] for s in plan.step_results(p) if s["state"] == "ready"]
             if not view["可写步骤"]:
@@ -455,7 +470,10 @@ async def apply(db, w, a, d, now, view):
             w.state = "input"
             update_progress(w, question_id=new_id("ask"))
             w.wake_at = None
-        record(db, w, d.action, {"note": d.note})
+        event = record(db, w, d.action, {"note": d.note})
+        if view.get("私人创作") and d.action == "wait" and d.until and not d.condition:
+            event.at = now
+            event.data = {**event.data, "revisit_at": d.until.isoformat(), "base": p.get("latest")}
     elif d.action == "write":
         plan.resolve(p, d.step)
         if isinstance(d, PrivateWrite) and (not d.text or d.model_fields_set & {"target", "occurrence"}):
@@ -483,7 +501,7 @@ async def apply(db, w, a, d, now, view):
             update_progress(w, draft_request=request)
             record(db, w, "draft_requested", {"step": d.step})
             if d.note:
-                update_progress(w, note=d.note)
+                update_progress(w, note=d.note, note_at=now.isoformat())
             return
         ensure(d.text)
         fp = digest(d.text)
@@ -503,6 +521,8 @@ async def apply(db, w, a, d, now, view):
                 "attempt": a.id,
             },
         )
+        if view.get("私人创作"):
+            ev.at = now
         if not d.step:
             proof = {"ref": ev.seq, "digest": fp}
             ev.data = {**ev.data, "basis": plan.evidence_inputs(p, [None, proof])}
@@ -613,7 +633,7 @@ async def apply(db, w, a, d, now, view):
     if w.revision == a.revision:
         await plan.rotate(db, w, view["其他可做的事"])
     if d.note and w.revision == a.revision:
-        update_progress(w, note=d.note)
+        update_progress(w, note=d.note, **({"note_at": now.isoformat()} if view.get("私人创作") else {}))
 
 
 async def private_draft_current(db, w, view):
@@ -667,6 +687,10 @@ async def advance(settings, router, *, clock=utcnow):
                 key: value for key, value in view.items()
                 if value not in (None, "", [], {}) and key not in {"交付", "最近活动", "来自"}
             }
+            if view["已读回的最新稿"] and view["授权材料"]:
+                # The generated title repeats the original inspiration, including
+                # relative dates. After a revised brief it may be the only subject.
+                observation.pop("目标", None)
             if (previous := view["上一步观察"]) and previous.get("duplicate"):
                 observation["上一步观察"] = {"未新增版本": "与已保存的全文相同", "稿号": previous["duplicate"]}
         if scope.inspiration and view.get("动笔决定"):

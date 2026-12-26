@@ -22,10 +22,10 @@ from ling.ports.config import EffectiveConfig
 from ling.ports.model import ChatMessageIn, ModelError
 
 
-async def local_time(db: AsyncSession, now: datetime) -> str:
+async def local_time(db: AsyncSession, now: datetime) -> datetime:
     """Present the same instant on the role's calendar, including its UTC offset."""
     timezone, _ = await resolve_plan_timezone(db)
-    return now.astimezone(resolve_zone(timezone)).isoformat()
+    return now.astimezone(resolve_zone(timezone))
 
 
 @dataclass(frozen=True)
@@ -246,17 +246,18 @@ def writing_prompt(view: dict) -> str:
     rules = [
         "这是你自己的私人创作。素材只供参考，作品允许虚构，原先的心愿也可以改变。不会向任何人发送。",
         "根据实际进度，只选一个动作。只返回一个 JSON 对象，只填这个动作的字段。正文下一步另写。",
-        '想改天再看用 {"action":"wait","until":"未来的带时区 ISO 时间"}。放下用 {"action":"stop"}。'
-        "需要补充时可用 ask 和 text 留问题。",
     ]
     if "search" in view["动作"]:
         rules.append('另需资料可用 {"action":"search","text":"本地检索词"}。结果为空表示未找到，重复同一查询不会增加信息。')
     if view.get("可对照的旧稿号"):
         rules.append("需要对照其他稿件时用 read，ref 从可对照的旧稿号中选。已经展示的版本无需再打开。")
+    if previous := view.get("上次主动等待"):
+        rules.append("你上次选的回看时间已到。" if previous["已经到时"] else "还没到你上次选的回看时间。")
     latest = view.get("已读回的最新稿")
     if latest:
         rules.append(
-            f"你正在审阅已存好、已逐字读回的第 {latest['ref']} 号稿。回顾当初的想法和已有的改动，判断是否还想动笔。"
+            f"你现在已经读回第 {latest['ref']} 号稿。授权材料是最初的灵感，便笺是你当时的想法。"
+            "其中的明天、隔天都相对写下它时而言。今天读完全文，想怎样处理这一版？"
             "文字效果由你自己判断。check 仅用来逐字查找，ref 是稿号，text 填要找的原句。"
         )
         if (view.get("上一步观察") or {}).get("duplicate") == latest["ref"]:
@@ -289,6 +290,10 @@ def writing_prompt(view: dict) -> str:
     )
     if view.get("计划") or view.get("需要重定计划"):
         rules.append("所有必做分稿完成后可以定稿。可用 plan 重新安排计划，steps 为空数组表示取消分步。")
+    rules.append(
+        '想再等等用 {"action":"wait","until":"未来的带时区 ISO 时间"}，可以用 note 给自己留个理由。'
+        '放下用 {"action":"stop"}。需要补充时可用 ask 和 text 留问题。'
+    )
     return "\n".join(rules)
 
 
