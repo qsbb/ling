@@ -70,3 +70,18 @@
 .goal-directions { margin: 22px 0; }
 .goal-directions .life-section { margin: 0 auto 0 0; }
 .goal-directions .life-list__main { flex: 1 1 145px; }
+
+.work-invitation {
+  min-width: 0;
+  padding: 12px 14px;
+  border: 1px solid var(--line);
+  background: var(--paper-raised);
+  border-radius: 10px;
+}
+.work-invitation summary, .work-invitation strong { color: var(--accent); font-weight: 600; }
+section.work-invitation, .work-invitation form { display: grid; gap: 8px; grid-template-columns: minmax(0, 1fr); }
+.work-invitation form { margin-top: 10px; gap: 12px; }
+.work-invitation form > button { justify-self: start; }
+.work-invitation .work-actions { margin-block: 4px 0; }
+.work-excerpt { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; margin-top: -8px; }
+.work-excerpt small { margin-left: auto; }

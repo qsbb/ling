@@ -8,10 +8,10 @@ import { usePersonaName } from '../personaName';
 import { navigate, routePath, sessionMode, useLocationHref } from '../route';
 import type { SendTurnOptions, UserInfo } from '../types';
 import { useChat, type UiMessage } from '../useChat';
-import { SavedResults } from './SavedResults';
+import { SavedResults, useInvitations } from './SavedResults';
 import { Composer } from './Composer';
 import { AlertIcon, EyeIcon, MoreIcon, PhoneIcon, SearchIcon, SettingsIcon } from './Icons';
-import { avatarInitial, avatarTone, MessageList, speakerLabel } from './MessageList';
+import { avatarInitial, avatarTone, buildQuoteExcerpt, MessageList, speakerLabel } from './MessageList';
 import { PlatformAvatar } from './PlatformAvatar';
 import { canOpenPromptSnapshot, promptEntryAction } from './PromptDrawer';
 import {
@@ -183,6 +183,9 @@ export function ChatPage({
   }, [chat.messages]);
 
   const session = chat.sessions.find((item) => item.session_id === chat.currentId) ?? null;
+  const readerSession = !platform && session?.channel === 'web' && !session.archived && !session.receive_only
+    ? session.session_id : undefined;
+  const invitationFor = useInvitations(user.role === 'owner' ? readerSession : undefined, chat.messages);
   useEffect(() => {
     if (!session && inspectorTab === 'overview') setInspectorTab(null);
   }, [session, inspectorTab]);
@@ -423,6 +426,13 @@ export function ChatPage({
     }
   }, [inspectorTab]);
 
+  function replyToInvitation(messageId: string, text: string) {
+    if (inspectorTab) closeInspector();
+    setSelectionMode(false);
+    setSelectedMessageKeys(new Set());
+    setQuoteTarget({ messageId, senderName: personaName, excerpt: buildQuoteExcerpt(text) });
+  }
+
   const toggleInspectorTab = (target: Exclude<InspectorTab, 'prompt'>, opener: HTMLButtonElement) => {
     if (inspectorTab === target) {
       closeInspector();
@@ -469,17 +479,17 @@ export function ChatPage({
     [inspectorTab, closeInspector, promptOpenKey],
   );
 
-  // 只有网页对话的未读数跟随后台用户的阅读进度。
+  // 自动已读跟随当前网页私聊的可见进度。手动「标为已读」仍可直接操作侧栏。
   const canMarkRead = session !== null && sessionMode(session) === 'agent';
   useEffect(() => {
-    if (!canMarkRead || !chat.currentId || chat.bootstrapping) return;
-    const hasUnread =
-      (chat.unreadBySession[chat.currentId] ?? 0) > 0
-      || (session?.unread_count ?? 0) > 0;
-    if (hasUnread) {
-      chat.markSessionRead(chat.currentId);
-    }
-  }, [canMarkRead, chat.currentId, chat.bootstrapping, chat.unreadBySession, chat.markSessionRead, session?.unread_count]);
+    const id = chat.currentId;
+    if (!canMarkRead || !id || chat.bootstrapping || chat.loadingMessages || !isNearBottom) return;
+    const mark = () => chat.markSessionRead(id, 'visible');
+    mark();
+    document.addEventListener('visibilitychange', mark);
+    return () => document.removeEventListener('visibilitychange', mark);
+  }, [canMarkRead, chat.currentId, chat.bootstrapping, chat.loadingMessages, chat.messages,
+    chat.markSessionRead, isNearBottom, session?.latest_sequence, session?.unread_count]);
 
   const scrollToBottom = useCallback(() => {
     const node = listRef.current;
@@ -487,16 +497,13 @@ export function ChatPage({
     isNearBottomRef.current = true;
     setIsNearBottom(true);
     setUnreadWhileScrolledUp(0);
-    if (canMarkRead && chat.currentId) {
-      chat.markSessionRead(chat.currentId);
-    }
     if (!node) return;
     if (typeof node.scrollTo === 'function') {
       node.scrollTo({ top: node.scrollHeight, behavior: 'smooth' });
     } else {
       node.scrollTop = node.scrollHeight;
     }
-  }, [canMarkRead, chat]);
+  }, []);
 
   const handleSend = useCallback(
     (text: string, options?: SendTurnOptions) => {
@@ -868,6 +875,11 @@ export function ChatPage({
                 onInspectMessage={operator && platform && session && !session.receive_only
                   ? id => navigate('/logs?view=messages&message_id=' + encodeURIComponent(id)) : undefined}
                 onShareMessage={user.role === 'owner' && session && !session.archived && !session.receive_only ? setShareMessage : undefined}
+                renderInvitation={message => {
+                  const entry = invitationFor(message);
+                  return readerSession && entry ? <SavedResults key={readerSession + ':' + entry.invitation}
+                    session={readerSession} direct={entry} onReply={replyToInvitation} /> : null;
+                }}
                 onReplyMessage={
                   session && !session.archived && !session.receive_only
                     ? (quote) => {
@@ -1017,9 +1029,7 @@ export function ChatPage({
               : undefined}
             overviewActions={session && (
               <>
-                {!platform && session.channel === 'web' && !session.archived && !session.receive_only && (
-                  <SavedResults key={session.session_id} session={session.session_id} />
-                )}
+                {readerSession && <SavedResults key={readerSession} session={readerSession} onReply={replyToInvitation} />}
                 {session.current_session_id ? (
                   <button type="button" className="ghost-button"
                     onClick={() => chat.selectSession(session.current_session_id!)}>

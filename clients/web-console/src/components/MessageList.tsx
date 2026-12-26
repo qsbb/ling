@@ -146,6 +146,7 @@ export interface MessageListProps {
   /** 点击「引用回复」时回调。 */
   onInspectMessage?: (id: string) => void;
   onShareMessage?: (message: UiMessage) => void;
+  renderInvitation?: (message: UiMessage) => React.ReactNode;
   onReplyMessage?: (quote: QuoteReference) => void;
   /** 点击气泡内引用块跳转原消息。 */
   onJumpToMessage?: (messageId: string) => void;
@@ -992,7 +993,7 @@ function sameSenderGroup(prev: DialogueRow | null, curr: DialogueRow): boolean {
   );
 }
 
-function buildQuoteExcerpt(text: string): string {
+export function buildQuoteExcerpt(text: string): string {
   const trimmed = text.trim();
   if (!trimmed) return '（无内容）';
   const firstLine = trimmed.split('\n')[0] ?? trimmed;
@@ -1037,6 +1038,7 @@ export function MessageList({
   onReplyMessage,
   onInspectMessage,
   onShareMessage,
+  renderInvitation,
   onJumpToMessage,
   onPreviewImage,
   selectionMode = false,
@@ -1800,6 +1802,7 @@ export function MessageList({
 
                     只画她自己说的（`role=actor`）：用户的语音属于入站媒体，另一套授权。
                   */}
+                  {isActor && message.proactive && !message.recalledAt && !selectionMode && renderInvitation?.(message)}
                   {isActor && voiceFor(message.messageId) ? (
                     <VoicePlayer
                       voice={voiceFor(message.messageId)!}

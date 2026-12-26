@@ -185,6 +185,7 @@ function maxSequenceFromMessages(list: UiMessage[]): number {
 
 export interface UiMessage {
   key: string;
+  proactive?: boolean;
   messageId: string | null;
   turnId: string | null;
   clientTurnId: string | null;
@@ -282,6 +283,7 @@ function buildServerMessage(message: ChatMessage): UiMessage {
     : null;
   return {
     key: message.message_id,
+    proactive: message.role === 'actor' && message.origin === 'simulated',
     messageId: message.message_id,
     turnId: message.turn_id,
     clientTurnId: null,
@@ -428,7 +430,7 @@ export interface ChatState {
   moveSession: (sessionId: string, anchorId: string, before: boolean) => Promise<void>;
   archiveSession: (sessionId: string) => Promise<void>;
   unarchiveSession: (sessionId: string) => Promise<void>;
-  markSessionRead: (sessionId: string) => void;
+  markSessionRead: (sessionId: string, scope?: 'visible' | 'all') => void;
   unreadBySession: Record<string, number>;
   lastPreviewBySession: Record<string, string>;
   selectSession: (sessionId: string) => void;
@@ -650,17 +652,20 @@ export function useChat(
     const normalized = Math.max(0, Math.trunc(sequence));
     const lastReported = lastReportedReadSeqRef.current[sessionId] ?? -1;
     if (!force && (normalized <= 0 || normalized <= lastReported)) return;
-    if (normalized <= lastReported && !force) return;
     lastReportedReadSeqRef.current[sessionId] = Math.max(lastReported, normalized);
     void api.markSessionRead(sessionId, normalized).catch(() => undefined);
   }, []);
 
-  const syncSessionReadState = useCallback(
-    (sessionId: string, explicit: boolean) => {
+  const markSessionRead = useCallback(
+    (sessionId: string, scope: 'visible' | 'all' = 'all') => {
       if (!sessionId) return;
       const found = sessionsRef.current.find((item) => item.session_id === sessionId);
       // 平台会话由 Ling 打开时清除已有未读，后台打开或滚动不改变角标。
       if (!found || sessionMode(found) === 'platform') return;
+      const visible = currentIdRef.current === sessionId ? maxSequenceFromMessages(messagesRef.current) : 0;
+      // Only the sidebar command may mark a message read from its summary.
+      // A poll, a slow initial page or another tab may have advanced the cursor.
+      if (scope === 'visible' && (document.hidden || (found.latest_sequence ?? 0) > visible)) return;
       const knownCount =
         typeof found.message_count === 'number' && Number.isFinite(found.message_count)
           ? Math.max(0, Math.trunc(found.message_count))
@@ -681,15 +686,9 @@ export function useChat(
         delete next[sessionId];
         return next;
       });
-      const activeMaxSeq =
-        currentIdRef.current === sessionId ? maxSequenceFromMessages(messagesRef.current) : 0;
-      const serverLatestSeq =
-        typeof found.latest_sequence === 'number' && Number.isFinite(found.latest_sequence)
-          ? Math.max(0, Math.trunc(found.latest_sequence))
-          : 0;
       const hasServerCursor =
         typeof found.latest_sequence === 'number' || typeof found.unread_count === 'number';
-      const targetSeq = Math.max(serverLatestSeq, activeMaxSeq, knownCount ?? 0);
+      const targetSeq = scope === 'visible' ? visible : Math.max(found.latest_sequence ?? knownCount ?? 0, visible);
 
       if ((found.unread_count ?? 0) > 0) {
         setSessions((prev) =>
@@ -705,20 +704,13 @@ export function useChat(
         );
       }
 
-      if (explicit) {
+      if (scope === 'all') {
         reportReadToServer(sessionId, targetSeq, true);
       } else if (hasServerCursor && (targetSeq > 0 || (found.unread_count ?? 0) > 0)) {
         reportReadToServer(sessionId, targetSeq, (found.unread_count ?? 0) > 0);
       }
     },
     [reportReadToServer],
-  );
-
-  const markSessionRead = useCallback(
-    (sessionId: string) => {
-      syncSessionReadState(sessionId, true);
-    },
-    [syncSessionReadState],
   );
 
   const recordSessionPreview = useCallback((sessionId: string, list: UiMessage[]) => {
@@ -828,10 +820,6 @@ export function useChat(
           nextSeen[item.session_id] = target;
           seenChanged = true;
         }
-        if (hasServerUnread && (item.unread_count ?? 0) > 0) {
-          const seq = Math.max(item.latest_sequence ?? 0, count);
-          reportReadToServer(activeId, seq, true);
-        }
       } else if (hasServerUnread) {
         const unread = Math.max(0, Math.trunc(item.unread_count!));
         if (unread > 0) nextUnread[item.session_id] = unread;
@@ -871,7 +859,7 @@ export function useChat(
     }
     setUnreadBySession((prev) => (shallowEqualNumberMap(prev, nextUnread) ? prev : nextUnread));
     return all;
-  }, [mode, reportReadToServer]);
+  }, [mode]);
 
   const reloadSessions = useCallback(() => {
     void loadSessions().catch(() => undefined);
@@ -901,7 +889,6 @@ export function useChat(
       if (viewWasEmpty) {
         setHasMoreHistory(data.messages.length >= PAGE_SIZE);
       }
-      syncSessionReadState(sessionId, false);
     } catch (error) {
       if (currentIdRef.current !== sessionId || revision !== historyRevision.current) return;
       const explained = explainError(error);
@@ -909,7 +896,7 @@ export function useChat(
     } finally {
       if (currentIdRef.current === sessionId && revision === historyRevision.current) setLoadingMessages(false);
     }
-  }, [syncSessionReadState]);
+  }, []);
 
   /**
    * 往上取一页。
@@ -1118,7 +1105,6 @@ export function useChat(
         }
         currentIdRef.current = target;
         setCurrentId(target);
-        syncSessionReadState(target, false);
         setBootstrapping(false);
         await Promise.all([
           loadMessages(target),
@@ -1136,7 +1122,7 @@ export function useChat(
     return () => {
       cancelled = true;
     };
-  }, [routeSessionId, mode, routeName, loadMessages, loadRecallProposals, loadSessions, loadVoices, commitLive, syncSessionReadState]);
+  }, [routeSessionId, mode, routeName, loadMessages, loadRecallProposals, loadSessions, loadVoices, commitLive]);
 
   useEffect(() => {
     if (!currentId && (mode !== 'platform' || bootstrapping)) return;
@@ -1162,14 +1148,17 @@ export function useChat(
     [],
   );
 
-  // An open platform window can receive messages independently of any browser turn.
-  // Idle reads request only new sequences; a known remote turn also needs in-place
-  // state updates. Local Agent SSE remains the owner while it is streaming.
+  // Web invitations and other background turns can arrive in an already open chat.
+  // The existing session list cursor wakes an idle Web chat only when it is behind.
+  // Keep the dedicated platform poll and let local SSE own a streaming turn.
   const activeTurnId = activeTurn?.turn_id ?? null;
   const watchPlatform = mode === 'platform';
   const hasLocalStream = live !== null;
+  const liveSequence = watchPlatform || hasLocalStream || activeTurnId ? 0
+    : sessions.find(s => s.session_id === currentId && !s.archived)?.latest_sequence ?? 0;
+  const webBehind = liveSequence > 0 && liveSequence > maxSequenceFromMessages(messages);
   useEffect(() => {
-    if (!currentId || loadingMessages || hasLocalStream || (!watchPlatform && !activeTurnId)) return;
+    if (!currentId || loadingMessages || hasLocalStream || (!watchPlatform && !activeTurnId && !webBehind)) return;
     let cancelled = false;
     let busy = false;
     let timer: number;
@@ -1182,18 +1171,19 @@ export function useChat(
         || revision !== historyRevision.current || Boolean(liveRef.current);
       try {
         const cursor = maxSequenceFromMessages(messagesRef.current);
-        const after = watchPlatform && !activeTurnId ? cursor : undefined;
+        const after = !activeTurnId ? cursor : undefined;
         let data = await api.messages(currentId, PAGE_SIZE, undefined, after);
         // A busy group can advance by more than a full page during a turn.
         // Bridge that gap from our cursor instead of jumping to the latest page.
-        if (watchPlatform && activeTurnId && data.messages.length === PAGE_SIZE
+        if (activeTurnId && data.messages.length === PAGE_SIZE
             && (data.messages[0]?.sequence ?? 0) > cursor + 1) {
           if (stale()) return;
           data = await api.messages(currentId, PAGE_SIZE, undefined, cursor);
         }
-        if (stale()) return;
+        if (stale() || document.visibilityState !== 'visible') return;
         if (data.messages.length) {
-          setMessages((prev) => mergeLatestPage(prev, mapServerMessages(data.messages)));
+          const latest = mapServerMessages(data.messages);
+          setMessages((prev) => mergeLatestPage(prev, latest));
         }
         setActiveTurn(data.active_turn);
       } catch {
@@ -1207,14 +1197,15 @@ export function useChat(
       window.clearTimeout(timer);
       if (document.visibilityState === 'visible') void tick();
     };
-    if (document.visibilityState === 'visible') timer = window.setTimeout(tick, POLL_MS);
+    if (webBehind) void tick();
+    else if (document.visibilityState === 'visible') timer = window.setTimeout(tick, POLL_MS);
     document.addEventListener('visibilitychange', onVisibility);
     return () => {
       cancelled = true;
       window.clearTimeout(timer);
       document.removeEventListener('visibilitychange', onVisibility);
     };
-  }, [watchPlatform, activeTurnId, hasLocalStream, currentId, loadingMessages]);
+  }, [watchPlatform, webBehind, activeTurnId, hasLocalStream, currentId, loadingMessages]);
 
   /* ------------------------------------------------------------ 流处理 */
   const pump = useCallback(
@@ -2158,11 +2149,10 @@ export function useChat(
 
   const selectSession = useCallback(
     (sessionId: string) => {
-      syncSessionReadState(sessionId, false);
       if (sessionId === currentIdRef.current) return;
       navigate(routePath({ name: routeName, sessionId }));
     },
-    [routeName, syncSessionReadState],
+    [routeName],
   );
 
   const reloadRecallProposals = useCallback(() => {

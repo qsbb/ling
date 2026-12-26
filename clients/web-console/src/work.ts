@@ -60,7 +60,21 @@ export interface TextCheck {
   text: string;
   present: boolean;
 }
+export interface Invitation {
+  current?: {
+    event: number;
+    state: string;
+    window_id?: string;
+    title?: string;
+    expires_at?: string;
+    sent_at?: string;
+    not_before?: string;
+  };
+  choices?: Pick<WorkWindow, 'window_id' | 'title'>[];
+  unavailable?: string;
+}
 export interface Detail extends Item {
+  invitation?: Invitation;
   direction?: { title: string; state: string; note: string } | null;
   computer_field?: { name: string; revision: number; ready: boolean } | null;
   job_check?: { kind: 'desktop' | 'media' | 'notepad' | 'video' | 'computer'; required: boolean; passed: boolean };
@@ -133,6 +147,13 @@ export const work = {
   detail: (id: string) => request<Detail>(item(id)),
   events: (id: string, after = 0) => request<WorkEvent[]>(item(id) + '/events?after=' + after),
   artifact: (id: string, ref: number) => request<{ body: string; digest: string }>(item(id) + '/artifacts/' + ref),
+  allowInvitation: (target: Item, approval: {
+    window_id: string; expires_at: string; ref: number; digest: string; excerpt: string;
+  }) => request<{event: number}>(item(target.id) + '/invitation', body({
+    version: target.version, revision: target.revision, confirm: 'invite_to_this_private_edition', ...approval,
+  })),
+  revokeInvitation: (id: string, event: number) =>
+    request(item(id) + '/invitation/' + event, { method: 'DELETE' }),
   create: (data: object, key: string) => request<Item>(root, body(data, key)),
   command: (target: Item, action: string, data: object) =>
     request<Item>(item(target.id) + '/commands', body({ action, expected: target.version, ...data })),

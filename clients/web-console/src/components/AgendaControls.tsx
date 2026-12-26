@@ -9,6 +9,7 @@ type Opportunity = Entry & {
   state: 'consider' | 'unknown' | 'sent' | 'delivered' | 'failed' | 'closed';
   label: string;
   editable: boolean;
+  fixed_window?: boolean;
 };
 type Segment = Entry & { title: string; revision: number };
 type Controls = { opportunities: Opportunity[]; editable_segments: Segment[] };
@@ -629,7 +630,8 @@ export function AgendaControls({ day, timezone, onChange }: {
               <li key={item.id}>
                 <span>{item.label} · {range(item)} · 来源：{item.source}</span>
                 {item.editable ? <span>
-                  <button type="button" disabled={busy} onClick={() => setEdit({ group: 'opportunities', entry: item, mode: 'move' })}>改期</button>
+                  {!item.fixed_window && <button type="button" disabled={busy}
+                    onClick={() => setEdit({ group: 'opportunities', entry: item, mode: 'move' })}>改期</button>}
                   <button type="button" disabled={busy} onClick={() => change('opportunities', item, { operation: 'cancel' })}>取消机会</button>
                 </span> : null}
               </li>

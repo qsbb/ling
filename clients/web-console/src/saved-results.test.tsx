@@ -1,9 +1,11 @@
 // @vitest-environment jsdom
-import { cleanup, fireEvent, render, screen } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, expect, it, vi } from 'vitest';
-import { SavedResults } from './components/SavedResults';
+import { SavedResults, useInvitations } from './components/SavedResults';
+import { privateSourcesChanged } from './privateWorks';
+import type { UiMessage } from './useChat';
 
-afterEach(() => { cleanup(); vi.unstubAllGlobals(); });
+afterEach(() => { cleanup(); vi.useRealTimers(); vi.unstubAllGlobals(); });
 it('opens the version named in this chat only on request and closes it on session changes', async () => {
   HTMLDialogElement.prototype.showModal = vi.fn();
   const fetch = vi.fn().mockResolvedValueOnce(Response.json([
@@ -18,4 +20,119 @@ it('opens the version named in this chat only on request and closes it on sessio
   expect(fetch.mock.calls.map(([url]) => url)).toEqual(['/v1/sessions/a/saved-results','/v1/sessions/a/saved-results/w/3/8']);
   rerender(<SavedResults key="b" session="b" />);
   expect(screen.queryByText('仅此一份')).toBeNull();
+});
+
+const invitation = {
+  id: 'story', revision: 1, ref: 3, invitation: 5, message_id: 'message-7',
+  title: '想听听你对结尾的看法。', at: new Date().toISOString(),
+  expires_at: new Date(Date.now() + 86_400_000).toISOString(),
+};
+
+function prepare(fetch: ReturnType<typeof vi.fn>) {
+  HTMLDialogElement.prototype.showModal = function () { this.open = true; };
+  HTMLDialogElement.prototype.close = function () { this.open = false; };
+  vi.stubGlobal('fetch', fetch);
+  vi.stubGlobal('BroadcastChannel', undefined);
+}
+
+async function openInvitation(fetch: ReturnType<typeof vi.fn>, onReply = vi.fn()) {
+  prepare(fetch);
+  render(<SavedResults session="this" onReply={onReply} />);
+  fireEvent.click(screen.getByText('取阅作品'));
+  fireEvent.click(await screen.findByText(invitation.title));
+}
+
+it('replies to the invitation message without inserting the manuscript into chat', async () => {
+  const onReply = vi.fn();
+  const fetch = vi.fn().mockResolvedValueOnce(Response.json([invitation]))
+    .mockResolvedValueOnce(Response.json({ body: '未公开的结尾。' }));
+  await openInvitation(fetch, onReply);
+  expect(await screen.findByText('未公开的结尾。')).toBeTruthy();
+  expect(fetch.mock.calls[1]).toEqual(['/v1/sessions/this/saved-results/story/1/3?grant=5',
+    expect.objectContaining({cache: 'no-store'})]);
+  fireEvent.click(screen.getByText('回复这次邀请'));
+  expect(onReply.mock.calls).toEqual([['message-7', invitation.title]]);
+  expect(screen.queryByRole('dialog')).toBeNull();
+  expect(fetch).toHaveBeenCalledTimes(2);
+});
+
+it('discards a delayed body on withdrawal and cannot offer its reply shortcut', async () => {
+  let finish!: (r: Response) => void;
+  const pending = new Promise<Response>(resolve => { finish = resolve; });
+  const fetch = vi.fn().mockResolvedValueOnce(Response.json([invitation])).mockReturnValueOnce(pending);
+  await openInvitation(fetch);
+  act(() => privateSourcesChanged());
+  await act(async () => { finish(Response.json({body: '已经失效的正文'})); });
+  expect(screen.getByRole('alert')).toBeTruthy();
+  expect(screen.queryByText('已经失效的正文')).toBeNull();
+  expect(screen.queryByText('回复这次邀请')).toBeNull();
+});
+
+it('closes only the exact invited edition and removes the old index entry', async () => {
+  const fetch = vi.fn().mockResolvedValueOnce(Response.json([invitation]))
+    .mockResolvedValueOnce(Response.json({body: '一页小诗'}))
+    .mockResolvedValueOnce(Response.json({withdrawn:true}));
+  await openInvitation(fetch);
+  fireEvent.click(await screen.findByText('关闭本项取阅'));
+  fireEvent.click(screen.getByText('确认关闭取阅'));
+  expect(await screen.findByText('还没有可取阅的定稿。')).toBeTruthy();
+  expect(fetch.mock.calls[2]).toEqual(['/v1/sessions/this/saved-results/story/1/3/withdraw?grant=5',
+    expect.objectContaining({method: 'POST'})]);
+  expect(screen.queryByText('一页小诗')).toBeNull();
+});
+
+function Bubble({ session, message }: { session?: string; message: Partial<UiMessage> }) {
+  const actor = { role:'actor', text:invitation.title, ...message } as UiMessage;
+  const entry = useInvitations(session, [actor])(actor);
+  return session && entry ? <SavedResults key={session + ':' + entry.invitation} session={session} direct={entry}/> : null;
+}
+
+it('loads no manuscript until the correct original invitation is opened, then removes a withdrawn shortcut', async () => {
+  const fetch = vi.fn().mockResolvedValueOnce(Response.json([invitation]))
+    .mockResolvedValueOnce(Response.json({body:'只有主动点开才能读到的结尾'}))
+    .mockResolvedValueOnce(Response.json([]));
+  prepare(fetch);
+  const message = {messageId: invitation.message_id, proactive:true};
+  const {rerender} = render(<Bubble session={undefined} message={message}/>);
+  rerender(<Bubble session="this" message={{...message, proactive:false}}/>);
+  rerender(<Bubble session="this" message={{...message, recalledAt:'2026-01-01T00:00Z'}}/>);
+  expect(fetch).not.toHaveBeenCalled();
+  rerender(<Bubble session="this" message={message}/>);
+  const open = await screen.findByRole('button', {name:'读这一稿'});
+  expect(fetch.mock.calls.map(([url])=>url)).toEqual(['/v1/sessions/this/saved-results?invitations_only=true']);
+  fireEvent.click(open);
+  expect(await screen.findByText('只有主动点开才能读到的结尾')).toBeTruthy();
+  expect(fetch.mock.calls[1]?.[0]).toBe('/v1/sessions/this/saved-results/story/1/3?grant=5');
+  act(() => privateSourcesChanged());
+  await waitFor(() => expect(screen.queryByText('读这一稿')).toBeNull());
+  expect(screen.queryByText('只有主动点开才能读到的结尾')).toBeNull();
+  expect(fetch).toHaveBeenCalledTimes(3);
+});
+
+it('discards a stale session index even for identical wording, and never opens an expired edition', async () => {
+  let finish!: (value: Response) => void;
+  const fetch = vi.fn().mockReturnValueOnce(new Promise<Response>(resolve => { finish=resolve; }))
+    .mockResolvedValueOnce(Response.json([{...invitation,message_id:'a-different-message'},
+      {...invitation,expires_at:'2001-11-21T07:00:00Z'}]));
+  prepare(fetch);
+  const message = { messageId:invitation.message_id, proactive:true };
+  const {rerender} = render(<Bubble session="first" message={message}/>);
+  rerender(<Bubble session="second" message={message}/>);
+  await act(async () => { finish(Response.json([invitation])); });
+  expect(fetch).toHaveBeenCalledTimes(2);
+  expect(screen.queryByText('读这一稿')).toBeNull();
+});
+
+it('hides the open invitation at the exact deadline without pulling the body again', async () => {
+  vi.useFakeTimers();
+  const current = {...invitation, expires_at:new Date(Date.now()+1000).toISOString()};
+  const fetch = vi.fn().mockResolvedValueOnce(Response.json({body:'仅可读到截止前'}));
+  prepare(fetch);
+  render(<SavedResults session="this" direct={current}/>);
+  await act(async () => { fireEvent.click(screen.getByText('读这一稿')); });
+  expect(screen.getByText('仅可读到截止前')).toBeTruthy();
+  act(() => vi.advanceTimersByTime(1000));
+  expect(screen.queryByText('仅可读到截止前')).toBeNull();
+  expect(screen.getByRole('alert')).toBeTruthy();
+  expect(fetch).toHaveBeenCalledTimes(1);
 });

@@ -2540,6 +2540,7 @@ for (const width of [1440, 375]) {
     await page.route('**/v1/life/agenda-controls**', route => route.fulfill(json({
       opportunities: [
         { id: 'open', label: '考虑找小雨谈谈', state: 'consider', source: '自主日程', start, end, editable: true },
+        { id: 'invite', label: '小雨', state: 'consider', source: '作品邀请', start, end, editable: true, fixed_window: true },
         { id: 'unknown', label: '待查旧操作', state: 'unknown', source: '自主日程', start, end, editable: false },
       ],
       editable_segments: [{ id: 'seg', title: '旧安排', source: 'model', start, end, revision: 6 }],
@@ -2558,6 +2559,9 @@ for (const width of [1440, 375]) {
     const panel = page.getByTestId('agenda-controls');
     await panel.waitFor();
     expect(await panel.getByTestId('agenda-consider').getByRole('button', { name: '改期' }).count()).toBe(1);
+    const invitation = panel.getByRole('listitem').filter({hasText: '作品邀请'});
+    expect(await invitation.getByText('取消机会').count()).toBe(1);
+    expect(await invitation.getByText('改期').count()).toBe(0);
     expect(await panel.getByTestId('agenda-unknown').getByRole('button').count()).toBe(0);
     await panel.getByRole('button', { name: '暂停日程主动联系' }).click();
     await panel.getByRole('button', { name: '恢复日程主动联系' }).waitFor();
@@ -3009,3 +3013,85 @@ for (const width of [375, 1440]) {
     await page.close();
   }, TIMEOUT);
 }
+
+it('邀请只授权正在预览的定稿，换宽度和刷新后仍只有一份表单', async ctx => {
+  if (skip(ctx)) return;
+  const page = await openRoute('/world', { width: 1440, height: 930 }, 'life-presence');
+  page.setDefaultTimeout(6000);
+  const manuscript = '杯子的缺口里，接住了一小片月亮。';
+  const digest = 'a'.repeat(64);
+  const deadline = '2040-03-14T11:25';
+  let permission: unknown;
+  let version = 7;
+  const row = {
+    id: 'story', revision: 1, source: 'life', state: 'completed',
+    objective: '私人创作 · 瓷杯小传', private_creation: true, note: '她选择的收尾',
+    delivery: { mode: 'none', state: 'none' }, latest: 3, budget: 16, spent: 6, plan: [], attempts: [],
+  };
+  await page.route('**/v1/work**', async route => {
+    const req = route.request();
+    const path = new URL(req.url()).pathname;
+    if (path === '/v1/work') return route.fulfill(json([{...row, version}]));
+    if (path.endsWith('/artifacts/3')) return route.fulfill(json({body: manuscript, digest}));
+    if (path.endsWith('/events')) return route.fulfill(json([]));
+    if (path.endsWith('/invitation') && req.method() === 'POST') {
+      permission = req.postDataJSON();
+      version++;
+      return route.fulfill(json({event: 8}));
+    }
+    const invitation = permission
+      ? {current: {event: 8, state: 'passed', window_id: 'home', title: '窗台边'}}
+      : {choices: [{window_id: 'home', title: '窗台边'}]};
+    return route.fulfill(json({...row, invitation, version}));
+  });
+  await page.getByText('持续事项', {exact: true}).click();
+  const panel = page.locator('.work-panel').filter({hasText: row.objective});
+  await panel.getByRole('button', {name: /瓷杯小传/}).click();
+  const open = panel.getByRole('button', {name: '查看作品', exact: true});
+  await open.waitFor();
+  expect(await panel.locator('.work-invitation').count()).toBe(0);
+  await open.click();
+  await panel.getByText('允许她邀请我读这一稿').click();
+  const form = panel.locator('.work-invitation form');
+  const submit = form.getByRole('button', {name: '允许她自行决定'});
+  expect(await submit.isDisabled()).toBe(true);
+  await form.getByLabel('本人 Web 私聊').selectOption('home');
+  const expires = form.locator('input[type=datetime-local]');
+  await expires.fill(deadline);
+  const utc = await expires.evaluate(el => new Date((el as HTMLInputElement).value).toISOString());
+  const excerpt = form.getByLabel(/邀请里可提的原文/);
+  expect(await excerpt.inputValue()).toBe('');
+  await excerpt.fill('私下的便笺');
+  expect(await submit.isDisabled()).toBe(true);
+  await panel.locator('pre').evaluate(node => {
+    const text = node.firstChild!;
+    const start = text.textContent!.indexOf('一小片月亮');
+    const range = document.createRange();
+    range.setStart(text, start);
+    range.setEnd(text, start + 5);
+    window.getSelection()!.removeAllRanges();
+    window.getSelection()!.addRange(range);
+  });
+  await form.getByRole('button', {name: '填入选中原文'}).click();
+  for (const width of [375, 1440]) {
+    await page.setViewportSize({width, height: 930});
+    await Promise.all([
+      page.waitForResponse(r => new URL(r.url()).pathname === '/v1/work/story'),
+      panel.getByRole('button', {name:'刷新', exact:true}).click(),
+    ]);
+    expect(await panel.locator('.work-invitation').count()).toBe(1);
+    expect(await excerpt.inputValue()).toBe('一小片月亮');
+    await assertNoHorizontalOverflow(page, 'invitation ' + width, []);
+  }
+  expect(permission).toBeUndefined();
+  await submit.click();
+  await panel.getByText('她决定这次不邀请').waitFor();
+  expect(permission).toEqual({
+    version: 7, revision: 1, ref: 3, digest, excerpt: '一小片月亮', window_id: 'home',
+    expires_at: utc, confirm: 'invite_to_this_private_edition',
+  });
+  expect(await form.count()).toBe(0);
+  expect(await panel.locator('pre').count()).toBe(0);
+  expect(await panel.getByRole('button', {name: '打开原私聊'}).count()).toBe(0);
+  await page.close();
+}, TIMEOUT);

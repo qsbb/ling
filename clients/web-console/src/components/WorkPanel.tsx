@@ -1,10 +1,11 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
 import { directionState, useDirections } from './GoalDirections';
+import { WorkInvitation } from './WorkInvitation';
 import { explainError } from '../errors';
 import { computerTaskPath } from '../computerUse';
 import { navigate } from '../route';
 import { formatSessionTime } from '../format';
-import { watchPrivateSources } from '../privateWorks';
+import { privateSourcesChanged, watchPrivateSources } from '../privateWorks';
 import type { GoalRecord } from '../types';
 import { requestKey, work, type Assignment, type Detail, type TextCheck, type Item, type WorkEvent, type LinkedJob, type WorkWindow } from '../work';
 import '../work.css';
@@ -27,6 +28,7 @@ const labels: Record<string, string> = {
   prepared: '待执行', stopping: '正在停止', discarded: '未采纳', rejected: '已退回',
   draft_requested: '决定动笔', draft_unchanged: '原稿未变', draft_unavailable: '未取得完整正文',
   artifact: '保存并读回', check: '检查引文', read: '打开作品', verified: '核对成品', next_cycle: '已安排下次',
+  invitation_allowed: '允许考虑邀请', invitation_withdrawn: '已撤回邀请许可',
   created: '已登记', plan: '调整步骤', delegate: '委派', ask: '提出问题', wait: '稍后继续', answer: '已补充',
   notice_promised: '已答应完成后告知', notice_fulfilled: '本次送达也履行了完成通知', read_withdrawn: '已关闭取阅',
   withdraw: '撤回外送', delivery: '交付状态更新', native: '外部回执', child: '助手进度', invalid: '动作未通过',
@@ -446,8 +448,9 @@ function History({ item, read }: { item: Item; read: ReadDraft }) {
 
 function Progress({ item, reload }: { item: Item; reload: () => void }) {
   const [detail, setDetail] = useState<Detail>();
-  const [preview, setPreview] = useState<{ version: number; ref: number; body: string; previous: boolean }>();
+  const [preview, setPreview] = useState<{ version: number; ref: number; body: string; digest: string; previous: boolean }>();
   const previewArea = useRef<HTMLElement>(null);
+  const manuscript = useRef<HTMLPreElement>(null);
   const opener = useRef<HTMLButtonElement | null>(null);
   useEffect(() => {
     if (preview) {
@@ -483,19 +486,26 @@ function Progress({ item, reload }: { item: Item; reload: () => void }) {
     }).catch(e => { if (live) { setDetail(undefined); setPreview(undefined); setError(explainError(e).reason); } });
     return () => { live = false; };
   }, [item]);
-  const act: Command = async (action, data = {}) => {
+  async function change(action: () => Promise<unknown>, invalidate = false) {
     setBusy(true); setError(''); setConfirm('');
-    try { await work.command(detail ?? item, action, data); setText(''); revise(''); setPreview(undefined); }
+    try {
+      await action();
+      reading.current++;
+      setText(''); revise(''); setPreview(undefined);
+      if (invalidate) privateSourcesChanged();
+    }
     catch (e) { setError(explainError(e).reason); }
     finally { setBusy(false); reload(); }
-  };
+  }
+  const act: Command = (action, data = {}) =>
+    change(() => work.command(detail ?? item, action, data), !!item.private_creation && action === 'forget');
   const read: ReadDraft = async (ref, origin) => {
     const ticket = ++reading.current;
     try {
       const result = await work.artifact(item.id, ref);
       if (ticket === reading.current) {
         opener.current = origin;
-        setPreview({ version: item.version, ref, body: result.body, previous: ref === item.last_cycle });
+        setPreview({ version: item.version, ref, body: result.body, digest: result.digest, previous: ref === item.last_cycle });
       }
     } catch (e) {
       if (ticket === reading.current) { setPreview(undefined); setError(explainError(e).reason); }
@@ -514,7 +524,7 @@ function Progress({ item, reload }: { item: Item; reload: () => void }) {
   return <fieldset className="work-detail" disabled={busy}>
     {error && <p role="alert">{error}</p>}
     {detail && detail.version === item.version && <>
-      {item.private_creation && <p>这份作品只保存在本地。更正或清除相关来源后，将停止展示和续写。</p>}
+      {item.private_creation && <p>{!detail.invitation?.current && '这份作品只保存在本地。'}更正或清除相关来源后，将停止展示和续写。</p>}
       {detail.requirements && <p>{detail.requirements}</p>}
       {detail.direction && !item.sources_changed && <div className="work-branch">
         <p>关联方向 · {detail.direction.title} · {directionState(detail.direction.state)}</p>
@@ -564,9 +574,12 @@ function Progress({ item, reload }: { item: Item; reload: () => void }) {
       {preview?.version === item.version && !item.sources_changed && (!preview.previous || preview.ref === item.last_cycle) &&
         <section aria-label={`稿件 #${preview.ref}`} tabIndex={-1} ref={previewArea}>
           <strong>稿件 #{preview.ref}</strong>
-          <pre>{preview.body}</pre>
+          <pre ref={manuscript}>{preview.body}</pre>
           {!showingLatest && <button className={button} onClick={closePreview}>收起作品</button>}
         </section>}
+      {detail.invitation && <WorkInvitation key={'invitation-' + item.version} detail={detail}
+        preview={showingLatest ? preview : undefined} manuscript={manuscript}
+        change={action => void change(action, !!detail.invitation?.current)} />}
       {item.state === 'input' && item.question_id && <label>{item.question || '需要补充资料'}<textarea value={text} onChange={e => setText(e.target.value)} /></label>}
       {item.state === 'input' && item.question_id && <button className={button} disabled={!text.trim()}
         onClick={() => act('answer', { text, target: item.question_id })}>提交回答</button>}

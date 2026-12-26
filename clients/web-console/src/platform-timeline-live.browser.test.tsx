@@ -170,3 +170,92 @@ it.each([1440, 375])('平台会话在 %ipx 只跟随 Ling 的阅读进度', asyn
     expect(reads).toEqual([]);
   } finally { await context.close(); }
 }, 30_000);
+
+it.each([1440, 375])('网页私聊在 %ipx 收到邀请后才标记新消息，保留输入并按需取阅', async width => {
+  const context = await browser.newContext({viewport:{width, height:860}});
+  const page = await context.newPage();
+  const chat = {
+    session_id:'here', window_id:'here', channel:'web', title:'同一个私聊',
+    archived:false, created_at:DATE, updated_at:DATE, message_count:2, latest_sequence:4, unread_count:0,
+  };
+  const first = msg(4, 'user', '上一条消息');
+  const history = msg(3, 'actor', '一封很长的旧信。\n'.repeat(100));
+  const invitation = {...msg(5, 'actor', '愿意来读一读吗？'), origin:'simulated'};
+  const calls: (string|null)[] = [];
+  const reads: number[] = [];
+  const retrievals: string[] = [];
+  let resume!: () => void;
+  const waiting = new Promise<void>(resolve => { resume = resolve; });
+  try {
+    await page.clock.install();
+    await page.route('**/*', async route => {
+      const url = new URL(route.request().url());
+      if (url.origin !== origin) return route.abort();
+      const path = url.pathname;
+      if (path === '/v1/auth/me') return route.fulfill({json:{user:{
+        id:'owner', username:'fixture', role:'owner', subject_id:'self',
+      }, config_revision:1, csrf_token:'fixture', test_mode:false}});
+      if (path === '/v1/sessions') return route.fulfill({json:{sessions:[chat]}});
+      if (path === '/v1/sessions/here/messages') {
+        const after = url.searchParams.get('after_sequence');
+        calls.push(after);
+        if (after) await waiting;
+        return route.fulfill({json:{messages:after ? [invitation] : [history, first], active_turn:null}});
+      }
+      if (path === '/v1/sessions/here/read') {
+        reads.push(route.request().postDataJSON().sequence);
+        return route.fulfill({json:{unread_count:0}});
+      }
+      if (path.startsWith('/v1/sessions/here/saved-results')) {
+        retrievals.push(url.pathname+url.search);
+        return route.fulfill({json:path.endsWith('saved-results') ? [{
+          id:'w',revision:1,ref:3,invitation:9,message_id:'m5',title:invitation.text,at:DATE,
+          expires_at:new Date(Date.now() + 86400000).toISOString(),
+        }] : {body:'这句只在读稿窗口出现。'}});
+      }
+      if (path.startsWith('/v1/')) return route.fulfill({json:{voices:[],proposals:[]}});
+      return route.continue();
+    });
+    await page.goto(origin + '/chat/here');
+    const scroll = page.getByTestId('message-scroll');
+    await scroll.getByText(first.text).waitFor();
+    const input = page.getByRole('textbox',{name:'消息输入框'});
+    await input.fill('写到一半');
+    const unchanged = page.waitForResponse(r => new URL(r.url()).pathname === '/v1/sessions');
+    await page.clock.fastForward(5000);
+    await (await unchanged).finished();
+    expect(calls).toEqual([null]);
+    await scroll.evaluate(el => { el.scrollTop = 100; el.dispatchEvent(new Event('scroll')); });
+    await page.getByRole('button',{name:'回到底部'}).waitFor();
+    chat.latest_sequence = 5;
+    chat.message_count++;
+    chat.unread_count = 1;
+    await page.clock.fastForward(5000);
+    await expect.poll(() => calls).toEqual([null,'4']);
+    expect(reads).not.toContain(5);
+    expect(retrievals).toEqual([]);
+    resume();
+    const shortcut = scroll.getByRole('button',{name:'读这一稿'});
+    await shortcut.waitFor();
+    expect(retrievals).toEqual(['/v1/sessions/here/saved-results?invitations_only=true']);
+    const jump = page.getByRole('button',{name:'查看 1 条新消息'});
+    await jump.waitFor();
+    expect(reads).not.toContain(5);
+    await jump.click();
+    await expect.poll(() => reads).toContain(5);
+    expect(await scroll.getByText(invitation.text, {exact:true}).count()).toBe(1);
+    expect(await scroll.getByText(first.text).count()).toBe(1);
+    await shortcut.click();
+    const dialog = page.getByRole('dialog',{name:'本会话的定稿'});
+    await dialog.getByText('这句只在读稿窗口出现。').waitFor();
+    await dialog.getByRole('button',{name:'回复这次邀请'}).click();
+    expect(retrievals[1]).toBe('/v1/sessions/here/saved-results/w/1/3?grant=9');
+    expect(await input.inputValue()).toBe('写到一半');
+    expect(await page.getByTestId('composer-quote-wrap').innerText()).toContain(invitation.text);
+    expect(await page.getByText('这句只在读稿窗口出现。').count()).toBe(0);
+    expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+  } finally {
+    resume();
+    await context.close();
+  }
+}, 30_000);

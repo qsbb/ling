@@ -1397,7 +1397,10 @@ describe('Phase 2 全栈 IM 升级', () => {
           return jsonResponse({ session_id: 's-srv-1', last_read_sequence: 12, unread_count: 0 });
         }
         if (url.includes('/messages')) {
-          return jsonResponse({ schema_version: 'v1', messages: [], active_turn: null });
+          return jsonResponse({ schema_version: 'v1', messages: [{
+            message_id: 'm12', sequence: 12, role: 'actor', text: '加载后的消息',
+            state: 'completed', created_at: '2026-12-05T08:00:00Z',
+          }], active_turn: null });
         }
         if (url.includes('/recall-proposals')) return jsonResponse({ schema_version: 'v1', items: [] });
         if (url.includes('/voice-messages')) return jsonResponse({ schema_version: 'v1', voice_messages: [] });
@@ -1420,7 +1423,7 @@ describe('Phase 2 全栈 IM 升级', () => {
     expect(screen.getByText('3')).toBeTruthy();
 
     await waitFor(() => {
-      expect(readCalls.some((c) => c.url.includes('/v1/sessions/s-srv-1/read'))).toBe(true);
+      expect(readCalls).toEqual([{url:'/v1/sessions/s-srv-1/read',body:{sequence:12}}]);
     });
   });
 });
