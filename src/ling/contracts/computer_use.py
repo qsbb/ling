@@ -309,7 +309,7 @@ class Status(Strict):
 
 
 class Read(Strict):
-    kind: Literal["observe", "wait", "finish", "yield", "ask"]
+    kind: Literal["observe", "controls", "wait", "finish", "yield", "ask"]
     crop: Crop | None = None
     question: Goal | None = None
 

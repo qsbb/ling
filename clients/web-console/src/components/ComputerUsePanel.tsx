@@ -108,7 +108,7 @@ function GrantEditor({ status, initial, busy, onSave, close }: {
       <span className="desktop-field__label">自用观察保留至 · 留空不留存</span>
       <input className="desktop-field__input" type="datetime-local" value={remember}
         max={expires || undefined} aria-invalid={badReading} onChange={e => setRemember(e.target.value)} />
-      <span className="desktop-card__note">只在原活动中保留角色选中的一段控件文字和她的想法。由 {action.label} 读取，续做仍限原授权范围。上限 {status.reading_days} 天。</span>
+      <span className="desktop-card__note">只在原活动中保留一段控件文字和角色的想法，供 {action.label} 读取。带着这段内容续做时只看原范围的控件，不传给视觉模型。上限 {status.reading_days} 天。</span>
       {badReading && <span className="cu-error">请选不晚于授权截止和记忆期限的未来时间。</span>}
     </label> : <span className="desktop-card__note">记忆设置已关闭自动召回或原文使用，电脑观察不留存。</span>)}
     <div className="cu-disclosure">

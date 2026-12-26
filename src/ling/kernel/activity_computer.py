@@ -73,7 +73,7 @@ async def options(db, settings, cfg, now, *, only: str | None = None) -> dict[st
             checks.append("artifact")
         label = {"read": "只读", "operate": "操作窗口", "field": "替换选定编辑区"}[mode]
         if policy["vision_model"]:
-            label += "，按需看图"
+            label += "，沿用选留内容时只看控件" if only else "，按需看图"
         result[grant.id] = Option(
             grant.id,
             grant.revision,
@@ -209,11 +209,12 @@ async def begin(db, settings, row, decision, offered, now, generation, *, readin
     device = await lock_device(db, row.actor_id)
     cfg = await solitude.config(db, settings)
     intent = await db.get(IntentRow, row.intent_id, populate_existing=True)
+    allowed = await options(db, settings, cfg, now, only=reading.grant_id if reading else None)
     if (
         not device
         or not intent
         or not eligible(row, intent)
-        or option != (await options(db, settings, cfg, now)).get(chosen)
+        or option != allowed.get(chosen)
         or cp.get("computer_pending")
         or row.state != "running"
     ):

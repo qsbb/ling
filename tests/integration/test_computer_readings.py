@@ -1,8 +1,10 @@
 """One private observation must not turn into content for another activity or audience."""
 
 from datetime import timedelta
+from io import BytesIO
 
 import pytest
+from PIL import Image
 from sqlalchemy import func, select
 
 from ling.contracts import computer_use as c
@@ -13,6 +15,7 @@ from ling.kernel import activity_computer, computer_readings, independent_activi
 from tests.integration.test_activity_continuity import new_activity
 from tests.integration.test_computer_activity import CHOOSE, Planner, choose, deliver, get
 from tests.integration.test_computer_activity import same_worker_instance as same_worker_instance
+from tests.integration.test_computer_companion import allow_test_vision
 from tests.integration.test_computer_use import ROOT
 from tests.integration.test_computer_use import wire as wire
 
@@ -41,13 +44,16 @@ async def private_step(wire, aid, decision, *, rev=1, **kwargs):
     return planner.menus
 
 
-async def reading(wire, *, choice=REFLECT, remember=True):
+async def reading(wire, *, choice=REFLECT, remember=True, vision=False):
     wire.http.headers["Accept"] = c.V2_MEDIA
     await wire.close()
-    wire.scope = dict(scope_ref="map", kind="window", label="图纸", actions=["invoke"])
+    wire.scope = dict(
+        scope_ref="map", kind="window", label="图纸", actions=["invoke"], pixels=vision
+    )
     await wire.connect()
     end = (utcnow() + timedelta(days=2)).isoformat() if remember else None
-    await wire.grant(mode="read", purposes=["life"], remember_until=end)
+    model = (await wire.status())["vision_model"]["key"] if vision else None
+    await wire.grant(mode="read", purposes=["life"], remember_until=end, vision_model=model)
     aid = await new_activity(wire.env)
     await choose(wire, aid, decision=CHOICE)
     run = (await get(aid)).checkpoint["computer_pending"]["run_id"]
@@ -307,3 +313,92 @@ async def test_no_retention_from_legacy_api_or_manual_scope(wire):
     wire.http.headers["Accept"] = "application/json"
     assert (await wire.status())["grants"][0]["reason"] == "needs_v2"
     assert not (await put(remember_until=None, expected_revision=1)).is_success
+
+
+def notice(wire, watch, **kwargs):
+    return wire.observation(
+        watch,
+        targets=[
+            dict(
+                target_ref="announcement",
+                state_ref="current",
+                role="Text",
+                name="新公告",
+                value="现场控件",
+                actions=[],
+            )
+        ],
+        **kwargs,
+    )
+
+
+@pytest.mark.parametrize("action", ["observe", "reflect"])
+async def test_goal_derived_from_private_reading_stays_with_action_profile(
+    wire, monkeypatch, action
+):
+    allow_test_vision(monkeypatch)
+    aid, rid = await reading(wire, vision=True)
+    await deliver(rid)
+    menu = (await private_step(wire, aid, {**CHOICE, "goal": IDEA}))[0]
+    row = await get(aid)
+    second = row.checkpoint["computer_pending"]["run_id"]
+    router = wire.env.app.state.router
+    router.choices = [REFLECT if action == "reflect" else {"kind": "observe"}]
+    watch = await wire.watch()
+    assert not watch["pixels"]
+    await wire.send(notice(wire, watch))
+    await wire.recv("unwatch")
+    request = router.requests[-1]
+    assert request["pinned_target"].profile == cu.ACTION
+    assert IDEA in request["messages"][-1].content
+    async with session_scope() as db:
+        run = await db.get_one(cu.Run, second)
+        if action == "observe":
+            assert run.state == "paused" and run.reason == "model_failed"
+        else:
+            old = await db.get_one(cu.Run, rid)
+            assert run.reason == "reflected"
+            assert run.evidence["reading_until"] <= old.evidence["reading_until"]
+    assert "按需看图" not in menu["电脑自用范围"][0]["用途"]
+    assert "observe" not in request["messages"][-1].content
+
+
+@pytest.mark.parametrize("return_to_controls", [False, True])
+async def test_vision_cannot_write_thought_but_can_return_to_controls(
+    wire, monkeypatch, return_to_controls
+):
+    allow_test_vision(monkeypatch)
+    aid, rid = await reading(wire, vision=True, choice={"kind": "observe"})
+    router = wire.env.app.state.router
+    watch = await wire.watch()
+    assert watch["pixels"]
+    router.choices = (
+        [{"kind": "controls"}, REFLECT]
+        if return_to_controls
+        else [{**REFLECT, "thought": "图中另一处的内容"}]
+    )
+    buf = BytesIO()
+    Image.new("RGB", (12, 8), "#132a2f").save(buf, format="PNG")
+    data = buf.getvalue()
+    frame = dict(frame_id="lake", format="png", width=12, height=8, byte_length=len(data))
+    await wire.send(notice(wire, watch, frame=frame))
+    await wire.sent.put({"type": "websocket.receive", "bytes": b"lake\n" + data})
+    await wire.recv("unwatch")
+    visual = router.requests[-1]
+    assert visual["pinned_target"].profile == cu.VISION
+    if return_to_controls:
+        reread = await wire.watch()
+        assert not reread["pixels"]
+        await wire.send(notice(wire, reread))
+        await wire.recv("unwatch")
+        assert router.requests[-1]["pinned_target"].profile == cu.ACTION
+        assert not router.requests[-1]["messages"][-1].images
+    async with session_scope() as db:
+        run = await db.get_one(cu.Run, rid)
+        if return_to_controls:
+            assert run.reason == "reflected"
+            saved = cu.unseal(wire.env.app.state.secret_box, run)
+            assert saved["observed"] == "现场控件" and saved["thought"] == IDEA
+        else:
+            assert run.state == "paused" and not run.evidence.get("reading_until")
+    assert "reflect" not in visual["messages"][-1].content

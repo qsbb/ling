@@ -52,7 +52,7 @@ def reflect(db, box, run, grant, cfg, obs: c.Observation, choice: c.Reflect) -> 
     end = until(grant, run, cfg, now)
     target = next((t for t in obs.targets if t.target_ref == choice.target_ref), None)
     text = (target.name if choice.field == "name" else target.value) if target else ""
-    if not end or not target or not text.strip() or not run.evidence.get("seen"):
+    if obs.frame or not end or not target or not text.strip() or not run.evidence.get("seen"):
         cu.transition(run, "paused", "reading_unavailable")
         return
     # Only an exact displayed field is testimony. Never persist a proposed quote or full tree.

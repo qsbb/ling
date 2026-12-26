@@ -212,7 +212,7 @@ class Link:
                 self.visual = bool(self.viewport or wait.get("pixels"))
                 self.wait_run = (run.id, run.revision)
             # Start with controls. Images cross the wire only after a request to look.
-            pixels = self.visual and bool(grant.policy["vision_model"])
+            pixels = self.visual and controller.can_view(grant, run)
             watch = c.Watch.model_validate(
                 dict(
                     type="watch",
@@ -383,6 +383,8 @@ class Link:
                     self.wait_scene = self.scene_stamp(obs)
                     self.crop = None
                     self.viewport = obs.frame.frame_id if obs.frame else None
+                elif choice.kind == "controls":
+                    self.wait_scene, self.crop, self.visual, self.viewport = "", None, False, None
                 elif choice.kind == "observe":
                     crop = choice.crop
                     if crop and (
@@ -463,7 +465,7 @@ class Link:
                 message,
                 obs,
                 grant.policy["action_model"],
-                [controller.description(k) for k in controller.options(grant, obs, run.check)],
+                [controller.description(k) for k in controller.options(grant, obs, run)],
                 only_target=only_target,
             )
             self.stage = "prepared"
