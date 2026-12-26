@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Iterator
+from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import dataclass, replace
 from datetime import date, datetime
 from zoneinfo import ZoneInfo
@@ -38,9 +38,10 @@ class Version:
     state: ScheduleState | None
 
 
-def _next_version(previous: ScheduleState | None, row: ScheduleCalendarChangeRow) -> Version:
+def _next_version(history: Sequence[Version], row: ScheduleCalendarChangeRow) -> Version:
     if row.action == "cancel":
         return Version(row.effective_at, None)
+    previous = history[-1].state if history else None
     elapsed = previous.elapsed_transfers if previous else frozenset()
     if row.action == "save":
         spec = Schedule(id=row.schedule_id, revision=row.revision, **row.payload)
@@ -52,13 +53,22 @@ def _next_version(previous: ScheduleState | None, row: ScheduleCalendarChangeRow
         if row.action == "restore":
             removed = next(c for c in changes if c.id == row.adjustment_id)
             if removed.action == "move":
-                elapsed |= frozenset(
-                    item.source_id.partition(":p")[0]
-                    for original, target in removed.transfers if target < original
-                    for item in previous.day(target)
-                    if item.origin_day == original and removed.id in item.adjustment_ids
-                    and item.start_at < row.effective_at
-                )
+                # A later pause can hide the transfer in the current template.
+                # Only count the part that overlapped a version in force on
+                # the target day, never an earlier plan cancelled before start.
+                zone = ZoneInfo(spec.timezone)
+                for original, target in removed.transfers:
+                    if target >= original:
+                        continue
+                    start = resolve_local_minute(target, 0, zone)
+                    end = min(row.effective_at, resolve_local_minute(target + DAY, 1440, zone))
+                    elapsed |= frozenset(
+                        item.source_id.partition(":p")[0]
+                        for state, since, until in _periods(history, start, end)
+                        for item in state.day(target)
+                        if item.origin_day == original and removed.id in item.adjustment_ids
+                        and max(item.start_at, since) < min(item.end_at, until)
+                    )
             changes = tuple(c for c in changes if c.id != row.adjustment_id)
         else:
             assert row.action == "adjust" and row.adjustment_id is not None
@@ -68,7 +78,7 @@ def _next_version(previous: ScheduleState | None, row: ScheduleCalendarChangeRow
 
 
 def _periods(
-    versions: tuple[Version, ...], window_start: datetime, window_end: datetime,
+    versions: Sequence[Version], window_start: datetime, window_end: datetime,
 ) -> Iterator[tuple[ScheduleState, datetime, datetime]]:
     for index, version in enumerate(versions):
         if version.since >= window_end:
@@ -89,9 +99,8 @@ class CalendarBook:
         return history[-1].state if history else None
 
     def changed(self, row: ScheduleCalendarChangeRow) -> CalendarBook:
-        current = self.current(row.schedule_id)
         history = self.versions.get(row.schedule_id, ())
-        version = _next_version(current, row)
+        version = _next_version(history, row)
         return CalendarBook({**self.versions, row.schedule_id: (*history, version)})
 
     def expand(self, window_start: datetime, window_end: datetime) -> Iterator[Occurrence]:
@@ -181,8 +190,7 @@ def calendar_book(changes: Iterable[ScheduleCalendarChangeRow]) -> CalendarBook:
     history: dict[str, list[Version]] = {}
     for row in changes:
         versions = history.setdefault(row.schedule_id, [])
-        state = versions[-1].state if versions else None
-        version = _next_version(state, row)
+        version = _next_version(versions, row)
         # Several changes in one transaction can share an effective instant.
         if versions and version.since == versions[-1].since:
             versions.pop()

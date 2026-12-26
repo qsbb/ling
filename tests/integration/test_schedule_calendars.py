@@ -714,3 +714,32 @@ async def test_a_withdrawn_morning_preparation_does_not_hold_the_original_wake_t
         assert nights.interval(previous_plan.night) == (bed, midnight + timedelta(hours=8) if independent else wake)
         if independent:
             assert (await db.get(ScheduleSegmentRow, "own")).status == "current"
+
+
+@pytest.mark.parametrize("pause_hour", [8, 9, 10])
+async def test_undo_earlier_transfer_after_a_dated_pause_uses_actual_history(logged_in, clock, pause_hour):
+    client = logged_in.client
+    original = MON + 7 * DAY
+    target = MON + 2 * DAY
+    await plans(target, original)
+    current = await apply(client, save(slot("day", 540, 1020, weekdays=[0])))
+    moved = await apply(client, adjust(current, "move", original, target_day=target.isoformat()))
+    midnight = plan_day_window(target, ZONE)[0]
+    clock.instant = midnight + timedelta(hours=pause_hour)
+    paused = await apply(client, adjust(moved, "skip", target, slot_id="day"))
+    # The current template no longer shows the transfer, even when an hour
+    # had already elapsed. The date-specific pause must survive the undo.
+    clock.instant = midnight + timedelta(hours=11)
+    restore = command(paused, "restore", adjustment_id=moved["adjustment_id"])
+    view = await preview(client, restore)
+    original_day, = [day for day in view["days"] if day["day"] == original.isoformat()]
+    await apply(client, restore, view)
+    result = await month(client)
+    assert [item["id"] for item in result["adjustments"]] == [paused["adjustment_id"]]
+    assert [(e["start_minute"], e["end_minute"]) for e in on(result, target)] == (
+        [(540, 600)] if pause_hour > 9 else []
+    )
+    assert bool(on(result, original)) == (pause_hour <= 9)
+    assert bool(original_day["after"]) == (pause_hour <= 9)
+    assert bool((await anchors(original))[1]) == (pause_hour <= 9)
+    assert len(on(result, original + 7 * DAY)) == 1
