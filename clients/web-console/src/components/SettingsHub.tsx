@@ -3,6 +3,7 @@
  */
 import { useCallback, useEffect, useState } from 'react';
 import { api } from '../api';
+import { PersonalCommitments } from './PersonalCommitments';
 import { explainError, type ExplainedError } from '../errors';
 import type {
   TaxonomyResponse,
@@ -33,7 +34,7 @@ export interface SettingsGroup {
   entries: readonly SettingsEntry[];
 }
 
-export type SettingsTile = 'timezone';
+export type SettingsTile = 'timezone' | 'commitments';
 
 export interface SettingsCardSpec {
   key: string;
@@ -109,7 +110,14 @@ function buildSettingsSections(): readonly SettingsSection[] {
           path: '',
           testid: 'settings-card-timezone',
           tile: 'timezone',
-
+        },
+        {
+          key: 'commitments',
+          label: '我的提醒与约定',
+          verb: '改期沿用原来的时区和预留时长。',
+          path: '',
+          testid: 'settings-card-commitments',
+          tile: 'commitments',
         },
       ],
     },
@@ -230,7 +238,7 @@ export function TimezoneForm({
   );
 }
 
-export function TimezoneSection() {
+export function TimezoneSection({onTimezone}: {onTimezone?: (value: string) => void}) {
   const [prefs, setPrefs] = useState<UserPreferencesResponse | null>(null);
   const [draft, setDraft] = useState('');
   const [loading, setLoading] = useState(true);
@@ -244,13 +252,14 @@ export function TimezoneSection() {
     try {
       const next = await api.userPreferences();
       setPrefs(next);
+      onTimezone?.(next.timezone);
       setDraft(next.stored ?? '');
     } catch (err) {
       setError(explainError(err));
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [onTimezone]);
 
   useEffect(() => {
     void load();
@@ -263,6 +272,7 @@ export function TimezoneSection() {
     try {
       const next = await api.setTimezone(value);
       setPrefs(next);
+      onTimezone?.(next.timezone);
       setDraft(next.stored ?? '');
       setMessage({
         kind: 'ok',
@@ -361,7 +371,7 @@ export function SettingsCard({
         </span>
       </span>
       <span className="settings-card__verb">{card.verb}</span>
-      {tile ? <span className="settings-card__tile">{tile}</span> : null}
+      {tile ? <div className="settings-card__tile">{tile}</div> : null}
     </>
   );
 
@@ -403,6 +413,7 @@ const INITIAL_PULSE: SettingsPulseState = {
 };
 
 export function SettingsHub({ onBack, onOpen }: SettingsHubProps) {
+  const [timezone, setTimezone] = useState<string>();
   const [taxonomy, setTaxonomy] = useState<TaxonomyResponse | null>(null);
   const [error, setError] = useState<ExplainedError | null>(null);
   const [pulse, setPulse] = useState<SettingsPulseState>(INITIAL_PULSE);
@@ -502,10 +513,10 @@ export function SettingsHub({ onBack, onOpen }: SettingsHubProps) {
                   decorate={decorate}
                   tile={
                     spec.tile === 'timezone' ? (
-                      <span className="ms-timezone">
-                        <TimezoneSection />
-                      </span>
-                    ) : undefined
+                      <div className="ms-timezone">
+                        <TimezoneSection onTimezone={setTimezone} />
+                      </div>
+                    ) : spec.tile === 'commitments' ? <PersonalCommitments timezone={timezone} /> : undefined
                   }
                 />
               ))}

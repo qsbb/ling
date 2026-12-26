@@ -102,7 +102,7 @@ export function mainPage(props: MainPageProps): ReactElement {
           onGo={onGo} onStop={props.onStopLive ?? (() => undefined)} />
       ) : <ForbiddenPage title="直播控制台" detail="直播控制台由所有者管理。" onGo={onGo} />;
     case 'settings':
-      return <SettingsHub onBack={user.role === 'member' ? undefined : goSystem} onOpen={onGo} />;
+      return <SettingsHub key={user.subject_id} onBack={user.role === 'member' ? undefined : goSystem} onOpen={onGo} />;
     case 'dialogue':
       return user.role === 'owner' ? <DialoguePage onBack={goChat} />
         : <ForbiddenPage title="对话设置" detail="对话设置由所有者管理。" onGo={onGo} />;

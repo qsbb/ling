@@ -4,6 +4,7 @@
  */
 import { lazy, Suspense, createContext, useContext, useCallback, useEffect, useRef, useState } from 'react';
 import { panelNames } from '../dashboardPanels';
+import { commitmentKind, commitmentStatus } from '../life/commitments';
 import { DashboardRoom } from './DashboardRoom';
 import { RecentStories } from './DashboardStories';
 import type { DormMemory } from '../dorm/Dorm';
@@ -77,28 +78,7 @@ const PLAN_STATE_LABEL: Record<string, string> = {
   skipped: '跳过了',
 };
 
-/**
- * 承诺的 state（后端 `COMMITMENT_STATES`：active/delivered/missed/cancelled/undeliverable）。
- *
- * 之前界面对 state 一个字都不渲染，于是 `cancelled`（已取消）和
- * `undeliverable`（送不出去）看起来与待履行的承诺一模一样。
- */
-const COMMITMENT_STATE_LABEL: Record<string, string> = {
-  active: '待履行',
-  delivered: '已送到',
-  missed: '没送到',
-  cancelled: '已取消',
-  undeliverable: '送不出去',
-};
-
-/** 承诺里这几种状态已经不是"待办"了：界面上不能让它冒充待履行。 */
-const INACTIVE_COMMITMENT_STATES = new Set(['cancelled', 'undeliverable', 'missed', 'delivered']);
-
-export function commitmentStateLabel(value: unknown): string {
-  const raw = String(value ?? '').trim();
-  if (!raw) return '';
-  return COMMITMENT_STATE_LABEL[raw] ?? raw;
-}
+export { commitmentStateLabel } from '../life/commitments';
 
 export function planStateLabel(value: unknown): string {
   const raw = String(value ?? '').trim();
@@ -399,19 +379,22 @@ export function AgendaBody({ data }: { data: Record<string, unknown> }): React.R
         <p className="dash-card__muted">另有 {plans.length - plansShown.length} 条计划</p>
       ) : null}
       {commitmentsShown.length > 0 ? (
-        <ul className="dash-list" aria-label="承诺">
+        <ul className="dash-list" aria-label="提醒与约定">
           {commitmentsShown.map((c) => {
             const state = String(c.state ?? '');
-            const inactive = INACTIVE_COMMITMENT_STATES.has(state);
+            const inactive = state !== 'active';
             return (
               <li key={String(c.commitment_id)} className="dash-list__row dash-list__row--life">
-                <span className="dash-list__kind">{formatDayTime(String(c.due_at ?? ''))}</span>
+                <span className="dash-list__kind">{formatDayTimeInZone(String(c.due_at ?? ''), timezone)}</span>
                 <span className="dash-list__text">{String(c.text ?? '')}</span>
-                {/* 已取消 / 送不出去不能看起来和待履行一样。 */}
                 <span
                   className={`dash-list__meta${inactive ? ' dash-list__meta--inactive' : ''}`}
                 >
-                  <span className="dash-list__state">承诺 · {commitmentStateLabel(c.state)}</span>
+                  <span className="dash-list__state">
+                    {commitmentKind(c.duration_minutes)} · {commitmentStatus({
+                      state, duration_minutes: c.duration_minutes, delivery_state: c.delivery_state,
+                    })}
+                  </span>
                 </span>
               </li>
             );
@@ -419,7 +402,7 @@ export function AgendaBody({ data }: { data: Record<string, unknown> }): React.R
         </ul>
       ) : null}
       {commitments.length > commitmentsShown.length ? (
-        <p className="dash-card__muted">另有 {commitments.length - commitmentsShown.length} 条承诺</p>
+        <p className="dash-card__muted">另有 {commitments.length - commitmentsShown.length} 条提醒与约定</p>
       ) : null}
       {goals.length > 0 ? (
         <p className="dash-card__muted">

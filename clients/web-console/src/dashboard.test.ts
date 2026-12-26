@@ -765,16 +765,29 @@ describe('今天的安排：日期与状态（F4）', () => {
     expect(isToday('not-a-date', now)).toBe(false);
   });
 
-  it('承诺状态有中文映射，未知值兜底原文', () => {
-    expect(commitmentStateLabel('active')).toBe('待履行');
+  it('提醒送达和履约分开判断，未知状态待核实', () => {
+    expect(commitmentStateLabel('active')).toBe('已安排');
     expect(commitmentStateLabel('cancelled')).toBe('已取消');
-    expect(commitmentStateLabel('undeliverable')).toBe('送不出去');
-    expect(commitmentStateLabel('delivered')).toBe('已送到');
-    expect(commitmentStateLabel('future_state')).toBe('future_state');
-    expect(commitmentStateLabel('')).toBe('');
+    expect(commitmentStateLabel('undeliverable')).toBe('提醒无法送达');
+    expect(commitmentStateLabel('delivered')).toBe('提醒已送达');
+    expect(commitmentStateLabel('future_state')).toBe('状态待核实');
+    expect(commitmentStateLabel('')).toBe('状态待核实');
   });
 
-  it('过期日程标「不是今天」，已取消/送不出去的承诺不再冒充待履行', () => {
+  it('提醒只对应消息状态，约定时长以明确记录为准', () => {
+    const item = { text:'带伞', due_at:'2035-04-03T19:30:00+08:00', state:'delivered' };
+    const markup = renderToStaticMarkup(h(AgendaBody, {data: {commitments: [
+      {...item, commitment_id:'point', duration_minutes:0},
+      {...item, commitment_id:'reserved', duration_minutes:30},
+      {...item, commitment_id:'other', duration_minutes:null, state:'uncertain'},
+    ]}}));
+    expect(markup).toContain('仅提醒 · 提醒已送达');
+    expect(markup).toContain('预留 30 分钟 · 提醒已送达，履约待核实');
+    expect(markup).toContain('约定时长未记录 · 提醒送达待核实');
+    expect(markup).not.toMatch(/履约完成|已履行|已参加/);
+  });
+
+  it('过期日程标「不是今天」，已取消和无法送达的提醒不冒充待处理', () => {
     const markup = renderToStaticMarkup(
       h(AgendaBody, {
         data: {
@@ -813,9 +826,9 @@ describe('今天的安排：日期与状态（F4）', () => {
     );
     expect(markup).toContain('01-02 15:00');
     expect(markup).toContain('不是今天');
-    expect(markup).toContain('送不出去');
+    expect(markup).toContain('提醒无法送达');
     expect(markup).toContain('已取消');
-    expect(markup).toContain('待履行');
+    expect(markup).toContain('已安排');
     // 已结束的承诺带 inactive 标记；待履行的不带
     expect(markup).toContain('dash-list__meta--inactive');
     expect(markup.match(/dash-list__meta--inactive/g) ?? []).toHaveLength(2);
@@ -1083,7 +1096,7 @@ describe('§5 总览布局：区块顺序与栅格跨度', () => {
     const items = renderBody(payload);
     expect(items).toContain('单独登记');
     expect(items).toContain('提醒我取书');
-    expect(items).toContain('承诺 · 待履行');
+    expect(items).toContain('约定时长未记录 · 已安排');
     expect(items).toContain('完成读书笔记');
     expect(items).not.toContain('单独登记的计划');
     payload.sections.agenda = { status: 'unavailable', as_of: '' } as never;

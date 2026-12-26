@@ -1240,3 +1240,36 @@
   line-height: 1.6;
 }
 .policy-preference:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+
+.personal-due { color: var(--ink); font-size: .88rem; line-height: 1.6; }
+.personal-due summary { cursor: pointer; color: var(--accent); width: fit-content; }
+.personal-due__body { margin-top: 1rem; display: grid; gap: .8rem; grid-template-columns: minmax(0, 1fr); }
+.personal-due p { margin: 0; overflow-wrap: anywhere; }
+.personal-due__body > .personal-due__line > p { font-size: .82rem; color: var(--ink-soft); }
+.personal-due [role="alert"] { color: var(--danger); }
+.personal-due [role="status"] { color: var(--accent); }
+.personal-due ul { list-style: none; padding: 0; margin: 0; }
+.personal-due li { padding: .7rem 0; border-top: 1px solid var(--line); }
+.personal-due__line, .personal-due__actions {
+  display: flex;
+  gap: .6rem;
+  flex-wrap: wrap;
+  align-items: center;
+}
+.personal-due__line { justify-content: space-between; }
+.personal-due__copy {
+  flex: 1 1 18rem;
+  display: grid;
+  min-width: 0;
+  gap: .15rem;
+  color: var(--ink-soft);
+  overflow-wrap: anywhere;
+  font-size: .81rem;
+}
+.personal-due__copy strong { color: var(--ink); font-size: .93rem; }
+.personal-due__copy time { font-variant-numeric: tabular-nums; }
+.personal-due__edit { margin: .7rem 0; display: grid; gap: .7rem; }
+.personal-due__edit label { width: min(100%, 20rem); }
+.personal-due__edit input { min-width: 0; max-width: 100%; box-sizing: border-box; }
+:root[data-theme="dark"] .personal-due__edit input { color-scheme: dark; }
+.personal-due details[open] > summary { margin-bottom: .6rem; }

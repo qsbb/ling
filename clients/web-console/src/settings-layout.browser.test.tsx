@@ -193,16 +193,16 @@ describe('设置页布局', () => {
     const [left = 0, right = 0] = widths.find(grid => grid.length === 2)!;
     expect(Math.abs(left - right)).toBeLessThan(2);
 
-    // 「基础运行」只留时区一格（视频模式已迁入 /settings/model），独占整行宽度
+    // 「基础运行」的时区和提醒各占整行宽度
     const tiles = report.cards.filter((c) => c.key === 'timezone');
     expect(tiles.length).toBe(1);
     expect(report.cards.some((c) => c.key === 'video')).toBe(false);
     const [timezoneTile] = tiles;
     expect(timezoneTile?.w ?? 0).toBeGreaterThan(500);
 
-    // 跳转卡片都有箭头；就地可改的时区格没有
+    // 跳转卡片都有箭头；就地编辑的卡片没有
     for (const card of report.cards) {
-      if (card.key === 'timezone') expect(card.arrow).toBe(false);
+      if (card.key === 'timezone' || card.key === 'commitments') expect(card.arrow).toBe(false);
       else expect(card.arrow, `${card.key} 缺箭头`).toBe(true);
     }
 
@@ -2304,5 +2304,159 @@ describe('供应商管理', () => {
     await ui.getByText('连接设置').click();
     expect(await ui.getByLabel('API Base URL').isDisabled()).toBe(true);
     expect(await ui.locator('[type=password]').count()).toBe(0);
+  }, TIMEOUT);
+});
+
+describe('我的提醒与约定', () => {
+  const original = '2035-04-03T23:30:00+00:00';
+  const item = {
+    commitment_id:'lesson', text:'核对旅行计划', due_at:original, timezone:'America/New_York', duration_minutes:45,
+    state:'active', delivery_state:null, delivery_operation_id:null, window_id:'private-a',
+  };
+  const current = '[data-testid="settings-card-commitments"]';
+  const due = '2035-04-06T20:00:00-04:00';
+
+  async function openPersonal(width: number, role = 'member') {
+    let early = 0;
+    const page = await openSettings('/settings', {width, height:900}, current, path => {
+      if (path === '/v1/auth/me') return {user: {id:'u1', username:'demo', role, subject_id:'self',
+        display_name:'示例', must_change_password:false}, csrf_token:'test'};
+      if (path === '/v1/commitments') ++early;
+    });
+    page.setDefaultTimeout(9_000);
+    await page.clock.setFixedTime(new Date('2035-01-15T00:00:00Z'));
+    if (width === 375) await page.evaluate(() => { document.documentElement.dataset.theme = 'dark'; });
+    expect(early).toBe(0);
+    return page;
+  }
+
+  for (const width of [375, 1440]) {
+    it(`${width}px 只按本人记录改期、取消，明确原时区并校验夏令时`, async ctx => {
+      if (skip(ctx)) return;
+      const page = await openPersonal(width, width === 375 ? 'member' : 'owner');
+      const card = page.locator(current);
+      let latest = {...item};
+      const reads: string[] = [];
+      const writes: {path:string; data:unknown}[] = [];
+      await page.route('**/v1/commitments**', route => {
+        const request = route.request();
+        const {pathname, search} = new URL(request.url());
+        if (request.method() === 'GET') {
+          reads.push(pathname + search);
+          return route.fulfill(json({commitments:[
+            latest,
+            {...item, commitment_id:'rain', text:'带伞', duration_minutes:0, timezone:'Asia/Shanghai'},
+            {...item, commitment_id:'old', text:'旧约定', duration_minutes:null, state:'delivered',
+              delivery_state:'sent', delivery_operation_id:'hidden-receipt'},
+            {...item, commitment_id:'unknown', text:'状态不明', state:'unknown'},
+          ]}));
+        }
+        writes.push({path:pathname, data:request.postDataJSON()});
+        if (pathname.endsWith('/reschedule')) latest = {...latest, due_at:due};
+        if (pathname.endsWith('/cancel')) latest = {...latest, state:'cancelled'};
+        return route.fulfill(json(latest));
+      });
+      await card.getByText('查看、改期或取消').click();
+      const entry = card.locator('li').filter({hasText:'核对旅行计划'});
+      await entry.waitFor();
+      expect(await entry.innerText()).toContain('预留 45 分钟');
+      expect(await entry.innerText()).toContain('2035-04-03 19:30 · America/New_York');
+      expect(await entry.innerText()).toContain('2035-04-04 07:30 · Asia/Shanghai');
+      expect(await card.locator('li').filter({hasText:'带伞'}).innerText()).toContain('仅提醒');
+      await entry.getByRole('button', {name:'改期'}).click();
+      const field = entry.getByLabel('新时间（America/New_York）');
+      expect(await field.inputValue()).toBe('2035-04-03T19:30');
+      const submit = entry.getByRole('button', {name:'保存改期'});
+      for (const [value, message] of [
+        ['2035-03-11T02:30', '不存在'], ['2035-11-04T01:30', '重复出现'], ['2035-01-01T08:30', '未来'],
+      ] as const) {
+        await field.fill(value);
+        await submit.click();
+        expect(await entry.getByRole('alert').innerText()).toContain(message);
+      }
+      expect(writes).toEqual([]);
+      await field.fill('2035-04-06T20:00');
+      await entry.getByText('对应 2035-04-07 08:00 · Asia/Shanghai').waitFor();
+      expect(await overflowX(page)).toBe(0);
+      if (process.env.SHOTS_DIR) await card.screenshot({path:`${process.env.SHOTS_DIR}/commitments-${width}.png`});
+      await submit.click();
+      await entry.getByText(/2035-04-06 20:00/).waitFor();
+      expect(writes[0]).toEqual({path:'/v1/commitments/lesson/reschedule',
+        data:{expected_due_at:original, due_at:due}});
+      await entry.getByRole('button', {name:'取消约定'}).click();
+      expect(writes).toHaveLength(1);
+      await entry.getByRole('button', {name:'确认取消'}).click();
+      await card.getByText('已取消这项安排。').waitFor();
+      expect(await card.locator('li').filter({hasText:'状态不明'}).innerText()).toContain('状态待核实');
+      expect(await card.locator('li').filter({hasText:'状态不明'}).getByRole('button').count()).toBe(0);
+      await card.getByText('过往记录（2）').click();
+      expect(writes[1]).toEqual({path:'/v1/commitments/lesson/cancel', data:{expected_due_at:due}});
+      expect(reads).toEqual(Array(3).fill('/v1/commitments?state=all'));
+      expect(await entry.getByRole('button').count()).toBe(0);
+      expect(await card.innerText()).toContain('约定时长未记录 · 提醒已发出，履约待核实');
+      expect(await card.innerText()).toContain('状态待核实');
+      expect(await card.innerText()).not.toMatch(/已履约|已履行|private-a|hidden-receipt|unknown/);
+      expect(await overflowX(page)).toBe(0);
+    }, TIMEOUT);
+  }
+
+  it('有时长的约定已提醒仍可取消剩余时间，保留提醒回执，缺少回执不报保存成功', async ctx => {
+    if (skip(ctx)) return;
+    const page = await openPersonal(375);
+    await page.clock.setFixedTime(new Date('2035-04-03T23:35:00Z'));
+    const card = page.locator(current);
+    const sent = {...item, state:'delivered', delivery_state:'delivered', delivery_operation_id:'operation'};
+    let cancelled = false;
+    await page.route('**/v1/commitments**', route => {
+      if (route.request().method() === 'GET') return route.fulfill(json({commitments:[
+        {...sent, state:cancelled ? 'cancelled' : 'delivered'},
+        {...sent, text:'只带伞', duration_minutes:0, commitment_id:'notice'},
+      ]}));
+      cancelled = true;
+      return route.fulfill(json({}));
+    });
+    await card.getByText('查看、改期或取消').click();
+    await card.getByText('预留 45 分钟 · 提醒已送达，履约待核实').waitFor();
+    expect(await card.getByRole('button', {name:'改期'}).count()).toBe(0);
+    await card.getByRole('button', {name:'取消约定'}).click();
+    await card.getByRole('button', {name:'确认取消'}).click();
+    await card.getByText(/未收到保存结果/).waitFor();
+    await card.getByText('过往记录（2）').click();
+    expect(await card.getByText('已取消这项安排。').count()).toBe(0);
+    expect(await card.innerText()).toContain('已取消，原提醒已送达');
+    expect(await card.innerText()).toContain('仅提醒 · 提醒已送达');
+    expect(await card.getByRole('button', {name:'取消提醒'}).count()).toBe(0);
+  }, TIMEOUT);
+
+  it('旧时间冲突立即替换表单，权限撤回后不残留内容，无法读取和空列表分开', async ctx => {
+    if (skip(ctx)) return;
+    const page = await openPersonal(375);
+    let reads = 0;
+    const writes: unknown[] = [];
+    await page.route('**/v1/commitments**', route => {
+      const req = route.request();
+      if (req.method() === 'GET') {
+        ++reads;
+        if (reads === 3) return route.fulfill({status:403, json:{error:{code:'forbidden', message:'没有权限'}}});
+        return route.fulfill(json({commitments:reads > 3 ? [] : [
+          {...item, duration_minutes:0, due_at:reads === 1 ? original : due},
+        ]}));
+      }
+      writes.push(req.postDataJSON());
+      return route.fulfill({status:409, json:{error:{code:'conflict',message:'已变更'}}});
+    });
+    const card = page.locator(current);
+    await card.getByText('查看、改期或取消').click();
+    await card.getByRole('button', {name:'取消提醒'}).click();
+    await card.getByRole('button', {name:'确认取消'}).click();
+    await card.getByText('记录已变更，请核对最新时间和状态。').waitFor();
+    await card.getByText(/2035-04-06 20:00/).waitFor();
+    expect(await card.getByRole('button', {name:'确认取消'}).count()).toBe(0);
+    expect(writes).toEqual([{expected_due_at:original}]);
+    await card.getByRole('button', {name:'刷新'}).click();
+    await card.getByRole('alert').waitFor();
+    expect(await card.innerText()).not.toMatch(/核对旅行计划|目前没有待处理/);
+    await card.getByRole('button', {name:'重试'}).click();
+    await card.getByText(/目前没有待处理/).waitFor();
   }, TIMEOUT);
 });

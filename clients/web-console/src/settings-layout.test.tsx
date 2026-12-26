@@ -57,7 +57,7 @@ describe('设置页：分组与顺序', () => {
 
   it('个人设置不再混入模型、版本和备份', () => {
     const cards = settingsSections().flatMap((section) => section.cards.map((card) => card.key));
-    expect(cards).toEqual(['timezone', 'privacy', 'account']);
+    expect(cards).toEqual(['timezone', 'commitments', 'privacy', 'account']);
   });
 
   it('个人设置保留两个可区分的分组', () => {
@@ -136,6 +136,7 @@ describe('设置页：卡片是等宽网格里的一格', () => {
     const visibleLabels = (text: string) =>
       (html.match(new RegExp(`settings-card__label">${text}<`, 'g')) ?? []).length;
     expect(visibleLabels('时区')).toBe(1);
+    expect(visibleLabels('我的提醒与约定')).toBe(1);
     // 块内不再有第二份标题
     expect(html).not.toContain('settings-tile__title');
   });

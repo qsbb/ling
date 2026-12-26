@@ -268,6 +268,10 @@ for (const width of [1440, 375]) {
       sections: {
         ...base.sections,
         activity: section({ state: 'running', kind: 'reading', origin: 'simulated', place_id: 'home' }),
+        agenda: section({plans: [], goals: [], commitments: [
+          {commitment_id:'notice', text:'记得带伞', state:'active', duration_minutes:0, due_at:'2026-11-08T08:00:00Z'},
+          {commitment_id:'appointment', text:'核对旅行计划', state:'delivered', duration_minutes:120, due_at:'2026-11-08T11:00:00Z'},
+        ]}),
         today_outline: section({
           display_date: '2026-11-08', display_timezone: base.timezone, state: 'ready',
           items: [
@@ -293,6 +297,9 @@ for (const width of [1440, 375]) {
     expect(await page.getByTestId('dash-未来意向').innerText()).toContain('你提的');
     expect(await page.getByTestId('dash-近期生活').innerText()).toContain('薄荷');
     expect(await outline.innerText()).not.toMatch(/薄荷|暂无安排|暂无其他安排/);
+    const reminders = page.getByRole('list', {name:'提醒与约定'});
+    expect(await reminders.innerText()).toContain('仅提醒 · 已安排');
+    expect(await reminders.innerText()).toContain('预留 120 分钟 · 提醒已送达，履约待核实');
     await checkLayout(page);
     if (process.env.SHOTS_DIR) {
       await page.locator('.dash').screenshot({ path: `${process.env.SHOTS_DIR}/dashboard-active-${width}.png` });

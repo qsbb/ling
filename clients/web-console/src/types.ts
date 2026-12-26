@@ -1877,6 +1877,19 @@ export interface GoalRecord {
   note: string | null;
 }
 
+/** 仅当前登录人的约定，消息回执与实际履约分别判断。 */
+export interface PersonalCommitment {
+  commitment_id: string;
+  window_id?: string | null;
+  text: string;
+  due_at: string;
+  timezone: string;
+  duration_minutes?: number | null;
+  state: string;
+  delivery_state: string | null;
+  delivery_operation_id: string | null;
+}
+
 export interface GoalsResponse {
   goals: GoalRecord[];
 }
@@ -2410,7 +2423,7 @@ export interface DashboardData {
   agenda: {
     appointments: TimedPlan[];
     plans: (TimedPlan & { commitment_level: string; state: string })[];
-    commitments: { commitment_id: string; text: string; due_at: string; state: string }[];
+    commitments: Pick<PersonalCommitment, 'commitment_id' | 'text' | 'due_at' | 'duration_minutes' | 'state'>[];
     goals: { goal_id: string; title: string; state: string }[];
   };
   phone: {

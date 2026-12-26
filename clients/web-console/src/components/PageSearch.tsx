@@ -23,7 +23,7 @@ const aliases: Partial<Record<NavSectionId, string>> = {
   tasks: '维护任务 已解决 已核验 任务历史 预检 核验',
   backup: '恢复 还原 归档',
   about: '关于与维护 更新器 升级 回滚 镜像 版本',
-  settings: '时区 偏好 账号',
+  settings: '时区 偏好 账号 我的提醒 约定 改期',
   extensions: '扩展与接入 消息渠道 连接器 QQ OneBot 群消息恢复 群消息接收',
   access: '出入许可 谁能使用 Ling 黑名单 白名单 群范围 群友互戳 围观互戳',
   model: '模型分配 生成 主备 角色职责 视频',

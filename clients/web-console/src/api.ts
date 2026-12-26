@@ -60,6 +60,7 @@ import type {
   VideoMode,
   ActivityResponse,
   GoalsResponse,
+  PersonalCommitment,
   ProactiveResponse,
   LifeTimelineOut,
   OutlineJobOut,
@@ -1631,6 +1632,19 @@ export const api = {
   /** 按作业 id 读生成进度（终态后调用方重读时间轴）。 */
   outlineJob(jobId: string): Promise<OutlineJobOut> {
     return request<OutlineJobOut>(`/v1/life/outline-jobs/${encodeURIComponent(jobId)}`);
+  },
+
+  /** 接口按当前登录人过滤，管理员也只管理自己的记录。 */
+  personalCommitments(): Promise<{commitments: PersonalCommitment[]}> {
+    return request('/v1/commitments?state=all');
+  },
+  rescheduleCommitment(item: PersonalCommitment, dueAt: string): Promise<{commitment_id: string; due_at: string}> {
+    return request('/v1/commitments/' + encodeURIComponent(item.commitment_id) + '/reschedule',
+      jsonInit('POST', {expected_due_at: item.due_at, due_at: dueAt}));
+  },
+  cancelCommitment(item: PersonalCommitment): Promise<{commitment_id: string; state: string}> {
+    return request('/v1/commitments/' + encodeURIComponent(item.commitment_id) + '/cancel',
+      jsonInit('POST', {expected_due_at: item.due_at}));
   },
 
   /* ------------------------------------------------ 设置分类法与授权 */
