@@ -11,7 +11,7 @@ from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ling.config import Settings
-from ling.domains.agenda.timeline import resolve_plan_timezone
+from ling.domains.agenda.timeline import resolve_plan_timezone, resolve_zone
 from ling.domains.persona.service import PersonaIdSnapshot, PersonaService
 from ling.domains.understanding import motives
 from ling.domains.understanding import solitude as notes
@@ -455,7 +455,7 @@ async def reflect_gap(
             allowed.append("write_motive")
         reverse_aliases = {motive.ident: alias for alias, motive in motive_aliases.items()}
         data = {
-            "persona": persona_data, "now": now.isoformat(),
+            "persona": persona_data, "now": now.astimezone(resolve_zone(entry["timezone"])).isoformat(),
             "question": "这一刻有什么想留给自己，或想换一种做法吗？也可以什么都不做。",
             "facts": facts, "previous": previous,
             "readable": [{"id": alias, "text": "另一件本人获准回看的作品"} for alias in may_read],

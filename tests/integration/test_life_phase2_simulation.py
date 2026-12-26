@@ -137,7 +137,6 @@ async def test_fortnight_real_ticks_and_distinct_private_motives(logged_in, rout
         assert profile == "reflection" and not kwargs.get("tools") and not kwargs.get("allow_fallback")
         await kwargs["recheck_authorization"]()
         packet = json.loads(messages[-1].content)
-        assert packet["now"] == route.now.isoformat()
         assert authored_persona in json.dumps(packet["persona"], ensure_ascii=False)
         facts = packet["facts"]
         assert estimate_fact_tokens(packet["motives"]) <= 420
@@ -166,7 +165,7 @@ async def test_fortnight_real_ticks_and_distinct_private_motives(logged_in, rout
         elif plan == "receipt":
             assert any("实际作品回执" in fact.get("basis", "") for fact in facts)
         recorded.append({
-            "day": index, "decision": answer["decision"],
+            "day": index, "decision": answer["decision"], "now": packet["now"],
             "input_chars": sum(len(m.content) for m in messages),
             "packet_estimate": estimate_fact_tokens(packet), "fact_count": len(facts),
             "motives_seen": len(packet["motives"]),
@@ -197,6 +196,9 @@ async def test_fortnight_real_ticks_and_distinct_private_motives(logged_in, rout
         expected = index not in muted_days
         assert len(await drive(due, zone, day, expected=expected)) == int(expected)
         assert len(recorded) - n == int(expected), (day, plan)
+        if expected:
+            assert datetime.fromisoformat(recorded[-1]["now"]) == due
+            assert recorded[-1]["now"] == due.astimezone(ZoneInfo(zone)).isoformat()
         if index in muted_days:
             assert (await logged_in.client.put(PAUSE, json={"paused": False})).status_code == 200
         per_day.append((day.isoformat(), zone, plan, len(recorded) - n))
