@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react'
 import { directionState, useDirections } from './GoalDirections';
 import { explainError } from '../errors';
 import { formatSessionTime } from '../format';
+import { watchPrivateSources } from '../privateWorks';
 import type { GoalRecord } from '../types';
 import { requestKey, work, type Assignment, type Detail, type TextCheck, type Item, type WorkEvent, type LinkedJob, type WorkWindow } from '../work';
 import '../work.css';
@@ -21,7 +22,7 @@ const labels: Record<string, string> = {
   unknown: '结果未知', failed: '未成功', blocked: '受限', unsupported: '渠道不支持', stop_unconfirmed: '停止未确认',
   active: '执行中', accepted: '已核对', approval: '等待授权', returned: '待核对', question: '有疑问',
   prepared: '待执行', stopping: '正在停止', discarded: '未采纳', rejected: '已退回',
-  artifact: '保存并读回', check: '检查引文', read: '打开作品', verified: '核对成品', next_cycle: '已安排下次',
+  draft_requested: '决定动笔', artifact: '保存并读回', check: '检查引文', read: '打开作品', verified: '核对成品', next_cycle: '已安排下次',
   created: '已登记', plan: '调整步骤', delegate: '委派', ask: '提出问题', wait: '稍后继续', answer: '已补充',
   notice_promised: '已答应完成后告知', notice_fulfilled: '本次送达也履行了完成通知', read_withdrawn: '已关闭取阅',
   withdraw: '撤回外送', delivery: '交付状态更新', native: '外部回执', child: '助手进度', invalid: '动作未通过',
@@ -447,11 +448,19 @@ function Progress({ item, reload }: { item: Item; reload: () => void }) {
     }
   };
   const terminal = ['completed','cancelled'].includes(item.state);
+  const showingLatest = item.private_creation && preview?.version === item.version
+    && !item.sources_changed && preview.ref === item.latest;
+  function closePreview() {
+    reading.current++;
+    setPreview(undefined);
+    opener.current?.focus();
+  }
   const waitingReceipt = ['sending', 'sent', 'unknown'].includes(item.delivery.state);
   const canEdit = !terminal && !item.sources_changed && !waitingReceipt;
   return <fieldset className="work-detail" disabled={busy}>
     {error && <p role="alert">{error}</p>}
     {detail && detail.version === item.version && <>
+      {item.private_creation && <p>这份作品只保存在本地。更正或清除相关来源后，将停止展示和续写。</p>}
       {detail.requirements && <p>{detail.requirements}</p>}
       {detail.direction && !item.sources_changed && <div className="work-branch">
         <p>关联方向 · {detail.direction.title} · {directionState(detail.direction.state)}</p>
@@ -476,12 +485,15 @@ function Progress({ item, reload }: { item: Item; reload: () => void }) {
           : detail.checks.map((c, i) => <p key={i}>{c.present ? '须含' : '排除'}「{c.text}」</p>)}
       </div>}
       {detail.discrepancies?.map((x, i) => <p key={i}>待核对 · 稿件 #{x.ref}{ x.expected === 'present' ? '未找到' : '包含' }「{x.text}」</p>)}
-      <small>第 {item.revision} 版 · 已用 {item.spent} / {item.budget} 次调用
+      <small>{!item.private_creation && `第 ${item.revision} 版 · `}已用 {item.spent} / {item.budget} 次调用
         {item.deadline && ' · 截止 ' + formatSessionTime(item.deadline)}</small>
       {detail.plan_required && <p>步骤依据有变化，等待重新安排。</p>}
       {detail.plan.length > 0 && <Steps detail={detail} read={read} />}
       <div className="work-actions">
-        {item.latest && <button className={button} onClick={event => void read(item.latest!, event.currentTarget)}>查看作品</button>}
+        {item.latest && <button className={button} aria-expanded={showingLatest}
+          onClick={event => showingLatest ? closePreview() : void read(item.latest!, event.currentTarget)}>
+          {showingLatest ? '收起作品' : '查看作品'}
+        </button>}
         {item.last_cycle && <button className={button} onClick={event => void read(item.last_cycle!, event.currentTarget)}>上期作品</button>}
         {item.sources_changed && !terminal && !waitingReceipt &&
           <button className={button} onClick={() => act('refresh')}>重新核对资料</button>}
@@ -495,11 +507,7 @@ function Progress({ item, reload }: { item: Item; reload: () => void }) {
         <section aria-label={`稿件 #${preview.ref}`} tabIndex={-1} ref={previewArea}>
           <strong>稿件 #{preview.ref}</strong>
           <pre>{preview.body}</pre>
-          <button className={button} onClick={() => {
-            reading.current++;
-            setPreview(undefined);
-            opener.current?.focus();
-          }}>收起作品</button>
+          {!showingLatest && <button className={button} onClick={closePreview}>收起作品</button>}
         </section>}
       {item.state === 'input' && item.question_id && <label>{item.question || '需要补充资料'}<textarea value={text} onChange={e => setText(e.target.value)} /></label>}
       {item.state === 'input' && item.question_id && <button className={button} disabled={!text.trim()}
@@ -524,7 +532,7 @@ function Progress({ item, reload }: { item: Item; reload: () => void }) {
         : <Branch key={a.id} a={a} act={act} step={detail.plan.find(node => node.name === a.step)?.task} />)}
       {!item.sources_changed && <History key={item.version} item={item} read={read} />}
       <div className="work-actions">
-        {item.external_blocked ? <small>已撤回外送</small> : !terminal && <button className={button} onClick={() => act('withdraw')}>撤回外送</button>}
+        {!item.private_creation && (item.external_blocked ? <small>已撤回外送</small> : !terminal && <button className={button} onClick={() => act('withdraw')}>撤回外送</button>)}
         {(!terminal || (item.interval_days && item.state === 'completed')) &&
           <button className={button} onClick={() => setConfirm('cancel')}>{item.interval_days ? '停止整个系列' : '停止工作'}</button>}
         <button className={button} onClick={() => setConfirm('forget')}>遗忘事项</button>
@@ -555,8 +563,12 @@ export function WorkPanel({ syncVersion = 0 }: { syncVersion?: number }) {
   }, []);
   useEffect(() => {
     void load();
+    const unsubscribe = watchPrivateSources(() => {
+      setItems(current => current.filter(item => !item.private_creation));
+      void load();
+    });
     const timer = setInterval(() => { if (!document.hidden) void load(); }, 5000);
-    return () => { ++generation.current; clearInterval(timer); };
+    return () => { ++generation.current; clearInterval(timer); unsubscribe(); };
   }, [load]);
   return <div className="work-panel">
     <div className="work-actions">

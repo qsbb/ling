@@ -24,6 +24,7 @@ export interface Item {
   spent: number;
   budget: number;
   source: string;
+  private_creation?: boolean;
   external_blocked: boolean;
   sources_changed?: boolean;
   can_deliver?: boolean;

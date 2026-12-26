@@ -2521,6 +2521,10 @@ for (const width of [375, 1440]) {
     await page.route('**/v1/life/observations', route => route.fulfill(json({
       items: [], revision, contact_paused: contact, autonomous_paused: autonomous, autonomous_life_enabled: true,
     })));
+    await page.route('**/v1/life/motives', route => route.fulfill(json({ enabled: true, items: [], creation: {
+      autonomous_life: true, motives: true, automatic_memory: true, reflection: true,
+      action: width === 1440, ongoing: true, workshop: false,
+    } })));
     await page.route('**/v1/life/observations/*-pause', async route => {
       const body = route.request().postDataJSON();
       const kind = route.request().url().split('/').at(-1);
@@ -2551,8 +2555,12 @@ for (const width of [375, 1440]) {
     await page.locator('[data-testid="life-full-schedule"]').evaluate(el => { (el as HTMLDetailsElement).open = true; });
     const agenda = page.getByTestId('agenda-controls');
     const pause = (name: string) => agenda.getByRole('button', { name, exact: true });
+    const motives = page.getByTestId('private-motives');
+    await motives.locator('summary').click();
+    await motives.getByText(width === 1440 ? /选择发起持续事项/ : /自主行为模型未启用或不可用/).waitFor();
     await pause('暂停自主生活').click();
     await pause('恢复自主生活').waitFor();
+    await motives.getByText(/自主生活已暂停/).waitFor();
     await pause('暂停日程主动联系').click();
     await pause('恢复日程主动联系').waitFor();
     expect(await pause('恢复自主生活').isVisible()).toBe(true);
@@ -2623,6 +2631,10 @@ it('owner 灰度未开启和暂缓私记，不伪造暂停状态或显示失效�
   await page.route('**/v1/life/observations', route => route.fulfill(json({
     items: [], revision: 5, contact_paused: true, autonomous_paused: false, autonomous_life_enabled: false,
   })));
+  await page.route('**/v1/life/motives', route => route.fulfill(json({ enabled: false, items: [], creation: {
+    autonomous_life: false, motives: true, automatic_memory: true, reflection: true,
+    action: true, ongoing: true, workshop: false,
+  } })));
   await page.route('**/v1/life/reflection', route => route.fulfill(json({
     activity_id: 'deferred-example', kind: 'deferred', text: '此旧句不得渲染',
   })));
@@ -2630,6 +2642,10 @@ it('owner 灰度未开启和暂缓私记，不伪造暂停状态或显示失效�
   await page.locator('[data-testid="life-full-schedule"]').evaluate(el => { (el as HTMLDetailsElement).open = true; });
   const agenda = page.getByTestId('agenda-controls');
   await agenda.getByText('自主生活当前未启用。').waitFor();
+  await agenda.getByText('如何从独处时的想法开始创作').click();
+  await agenda.getByText('LING_AUTONOMOUS_LIFE_ENABLED', {exact:true}).waitFor();
+  expect(await agenda.getByText('LING_LIFE_MOTIVES_ENABLED', {exact:true}).count()).toBe(0);
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
   expect(await agenda.getByRole('button', { name: '暂停自主生活', exact: true }).count()).toBe(0);
   expect(await agenda.getByRole('button', { name: '恢复日程主动联系', exact: true }).isVisible()).toBe(true);
   const reflection = page.getByTestId('private-reflection');
@@ -2641,6 +2657,110 @@ it('owner 灰度未开启和暂缓私记，不伪造暂停状态或显示失效�
 }, TIMEOUT);
 
 for (const width of [375, 1440]) {
+  it(`在日记与创作读私稿，清除想法时收起依赖它的正文 · ${width}px`, async ctx => {
+    if (skip(ctx)) return;
+    const page = await openRoute('/world', { width, height: 930 }, 'life-presence');
+    page.setDefaultTimeout(6000);
+    let visible = true;
+    let opened = 0;
+    await page.route('**/v1/life/drafts', route => route.fulfill(json(visible ? [
+      {activity_id: 'note', version: 2, title: '星星'.repeat(24), started_at: NOW, state: 'completed'},
+    ] : [])));
+    await page.route('**/v1/life/drafts/note?version=2', route => {
+      opened++;
+      return route.fulfill(json({text: '# ' + '星星'.repeat(24) + '\n\n缺口盛着一小片月亮。\n' + 'x'.repeat(150)}));
+    });
+    await page.route('**/v1/life/reflection', route => route.fulfill(json({
+      activity_id: 'note', kind: 'reflection', text: '我想给一只杯子写小传。',
+    })));
+    await page.route('**/v1/life/reflection/clear', route => {
+      visible = false;
+      return route.fulfill({ status: 204 });
+    });
+    await page.getByTestId('world-tab-diary').click();
+    await page.getByText('试写的私稿', { exact: true }).click();
+    const read = page.getByRole('button', { name: '阅读私稿' });
+    await read.waitFor();
+    expect(opened).toBe(0);
+    await read.click();
+    const draft = page.getByText(/缺口盛着一小片月亮/);
+    await draft.waitFor();
+    expect(await draft.innerText()).not.toContain('星星');
+    expect(opened).toBe(1);
+    await assertNoHorizontalOverflow(page, 'private draft ' + width, []);
+    await page.getByText('独处时的想法', {exact: true}).click();
+    page.once('dialog', d => d.accept());
+    await page.getByRole('button', { name: '清除独处想法', exact: true }).click();
+    await page.getByText('暂时没有可查看的私稿。').waitFor();
+    expect(await draft.count()).toBe(0);
+    expect(await read.count()).toBe(0);
+    await page.close();
+  }, TIMEOUT);
+
+  it(`清除动机时立即撤下私人创作和迟到的正文，保留新事项输入 · ${width}px`, async ctx => {
+    if (skip(ctx)) return;
+    const page = await openRoute('/world', { width, height: 930 }, 'life-presence');
+    page.setDefaultTimeout(6000);
+    let visible = true;
+    let release!: () => void;
+    const reply = new Promise<void>(resolve => { release = resolve; });
+    const row = { id: 'story', version: 4, revision: 1, source: 'life', state: 'ready',
+      objective: '私人创作 · 瓷杯小传', private_creation: true, note: '换一个结尾',
+      delivery: {mode:'none', state:'none'}, latest: 3, budget: 16, spent: 1, plan: [], attempts: [] };
+    await page.route('**/v1/life/agenda-controls**', route => route.fulfill(json({ opportunities: [], editable_segments: [] })));
+    await page.route('**/v1/life/reflection', route => route.fulfill(json(null)));
+    await page.route('**/v1/life/motives', route => route.fulfill(json({ enabled: true,
+      items: visible ? [{ id:'cup', revision:1, state:'active', text:'杯口有一弯月' }] : [] })));
+    await page.route('**/v1/life/motives/cup*', route => {
+      visible = false;
+      return route.fulfill({ status: 204 });
+    });
+    await page.route('**/v1/work**', async route => {
+      const path = new URL(route.request().url()).pathname;
+      if (path === '/v1/work') {
+        if (!visible) await reply; // The API has not supplied the new list yet.
+        return route.fulfill(json(visible ? [row] : []));
+      }
+      if (path.endsWith('/artifacts/3')) {
+        if (width === 375) await reply;
+        return route.fulfill(json({ body: '杯子接住了月亮' }));
+      }
+      return route.fulfill(json(path.endsWith('/story') ? row : []));
+    });
+    await page.reload();
+    await page.locator('[data-testid="life-full-schedule"]').evaluate(el => { (el as HTMLDetailsElement).open = true; });
+    const motives = page.getByTestId('private-motives');
+    await motives.locator('summary').click();
+    await page.getByText('持续事项', {exact:true}).click();
+    const panel = page.locator('.work-panel');
+    await panel.getByText(row.objective).click();
+    await panel.getByText(/只保存在本地/).waitFor();
+    expect(await panel.getByText('撤回外送').count()).toBe(0);
+    await panel.getByRole('button', {name:'新建事项'}).click();
+    const input = panel.getByLabel('想交给她的事');
+    await input.fill('另一件事');
+    const started = page.waitForRequest('**/artifacts/3');
+    const result = page.waitForResponse('**/artifacts/3');
+    await panel.getByRole('button', {name:'查看作品', exact:true}).click();
+    await started;
+    if (width === 1440) {
+      await panel.getByText('杯子接住了月亮').waitFor();
+      expect(await panel.getByRole('button', {name:'查看作品', exact:true}).count()).toBe(0);
+      expect(await panel.getByRole('button', {name:'收起作品', exact:true}).count()).toBe(1);
+    }
+    await motives.getByRole('button', {name:'清除动机',exact:true}).click();
+    await motives.getByRole('button', {name:'确认清除动机'}).click();
+    try {
+      await panel.getByText(row.objective).waitFor({state:'detached',timeout:2500});
+      expect(await panel.innerText()).not.toMatch(/杯子接住了月亮|换一个结尾/);
+    } finally { release(); }
+    await (await result).finished();
+    await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+    expect(await panel.innerText()).not.toMatch(/杯子接住了月亮|换一个结尾|瓷杯小传/);
+    expect(await input.inputValue()).toBe('另一件事');
+    expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+  }, TIMEOUT);
+
   it(`owner 动机在 ${width}px 可核对冲突、逐条清除且不渲染墓碑`, async ctx => {
     if (skip(ctx)) return;
     const page = await openRoute('/world', { width, height: 930 }, 'life-presence');

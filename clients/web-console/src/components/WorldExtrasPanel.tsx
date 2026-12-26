@@ -2,6 +2,8 @@ import React, { useCallback, useEffect, useState } from 'react';
 import { useLocationHref } from '../route';
 import { api, ApiError, request } from '../api';
 import { explainError, type ExplainedError } from '../errors';
+import { privateSourcesChanged } from '../privateWorks';
+import { PrivateDrafts } from './PrivateDrafts';
 import {
   canStartGeneration,
   describeGeneration,
@@ -347,7 +349,7 @@ function ReflectionDisclosure() {
   }, [opened, revision]);
 
   async function clear() {
-    if (!thought || busy || !window.confirm('清除当前人设的全部独处想法和疑问？原有作品和活动记录会保留。')) return;
+    if (!thought || busy || !window.confirm('清除当前人设的全部独处想法和疑问？依赖这些想法的作品将停止展示和续写。其他作品和活动记录会保留。')) return;
     clearing.current = true;
     setBusy(true);
     setThought(null);
@@ -363,6 +365,7 @@ function ReflectionDisclosure() {
         ? '内容已变化，请刷新后重新确认。'
         : '暂时无法确认清除结果，请刷新查看。');
     } finally {
+      privateSourcesChanged();
       clearing.current = false;
       setBusy(false);
     }
@@ -618,6 +621,7 @@ export function WorldExtrasPanel({ practiceOwner = false }: { practiceOwner?: bo
       />
 
       {practiceOwner && <ReflectionDisclosure />}
+      {practiceOwner && <PrivateDrafts />}
       {practiceOwner ? <PrivatePracticeDisclosure /> : null}
       <LivingSoulOpsPanel />
     </div>

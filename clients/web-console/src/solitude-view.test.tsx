@@ -1,7 +1,8 @@
 // @vitest-environment jsdom
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, expect, it, vi } from 'vitest';
 import { WorldExtrasPanel } from './components/WorldExtrasPanel';
+import { privateSourcesChanged } from './privateWorks';
 
 const root = '/v1/life/reflection';
 const thought = { activity_id: 'draft-a', kind: 'question', text: '为什么走动时反而能想到结尾？' };
@@ -68,4 +69,52 @@ it('drops stale text and asks for a new choice on conflict, never resubmitting a
   fireEvent.click(screen.getByText('刷新想法'));
   await screen.findByText('后来，我想写一段关于雨的故事。');
   expect(history.filter((item) => item.method === 'POST')).toHaveLength(1);
+});
+
+it('私稿只在所有者展开后读取，过期稿号不能替换为另一版', async () => {
+  const seen: string[] = [];
+  let available = true;
+  vi.stubGlobal('fetch', vi.fn(async (path: string, init: RequestInit) => {
+    if (!path.startsWith('/v1/life/drafts')) return new Response(null, { status: 404 });
+    expect(init.cache).toBe('no-store');
+    seen.push(path);
+    if (path === '/v1/life/drafts') return Response.json(available
+      ? [{activity_id: 'cup', version: 3, state: 'paused', title: '缺口瓷杯', started_at: null}] : []);
+    available = false;
+    return new Response(null, {status: 404});
+  }));
+  const {rerender} = render(<WorldExtrasPanel />);
+  expect(screen.queryByText('试写的私稿')).toBeNull();
+  rerender(<WorldExtrasPanel practiceOwner />);
+  expect(seen).toHaveLength(0);
+  fireEvent.click(screen.getByText('试写的私稿'));
+  await screen.findByText('缺口瓷杯');
+  expect(seen).toEqual(['/v1/life/drafts']);
+  fireEvent.click(screen.getByText('阅读私稿'));
+  await screen.findByText('暂时没有可查看的私稿。');
+  expect(screen.queryByText('缺口瓷杯')).toBeNull();
+  expect(seen).toEqual(['/v1/life/drafts', '/v1/life/drafts/cup?version=3', '/v1/life/drafts']);
+});
+
+it('来源更正后即使原来请求的正文才到达也不会展示', async () => {
+  vi.stubGlobal('BroadcastChannel', undefined);
+  let reply!: (value: Response) => void;
+  const response = new Promise<Response>(resolve => { reply = resolve; });
+  let available = true;
+  vi.stubGlobal('fetch', vi.fn(async (path: string) => {
+    if (path === '/v1/life/drafts') return Response.json(available
+      ? [{activity_id: 'lamp', version: 1, state: 'completed', title: '灯罩上的星', started_at: null}] : []);
+    if (path.endsWith('/drafts/lamp?version=1')) return response;
+    return new Response(null, {status: 404});
+  }));
+  render(<WorldExtrasPanel practiceOwner />);
+  fireEvent.click(screen.getByText('试写的私稿'));
+  fireEvent.click(await screen.findByText('阅读私稿'));
+  await screen.findByText('正在核对稿件…');
+  available = false;
+  await act(async () => privateSourcesChanged());
+  await screen.findByText('暂时没有可查看的私稿。');
+  await act(async () => reply(Response.json({text:'旧版结尾'})));
+  expect(screen.queryByText('灯罩上的星')).toBeNull();
+  expect(screen.queryByText('旧版结尾')).toBeNull();
 });

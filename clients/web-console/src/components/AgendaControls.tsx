@@ -1,6 +1,7 @@
 import { useEffect, useState, type FormEvent } from 'react';
 import { ApiError, request } from '../api';
 import { explainError } from '../errors';
+import { privateSourcesChanged } from '../privateWorks';
 
 type Entry = { id: string; start: string; end: string; source: string };
 type Opportunity = Entry & {
@@ -32,7 +33,11 @@ type Motive = {
   text?: string | null; tension?: string | null;
   updated_at?: string | null; source_types?: string[];
 };
-type Motives = { enabled: boolean; items: Motive[] };
+type CreationOptions = {
+  autonomous_life: boolean; motives: boolean; automatic_memory: boolean;
+  reflection: boolean; action: boolean; ongoing: boolean; workshop: boolean;
+};
+type Motives = { enabled: boolean; items: Motive[]; creation?: CreationOptions };
 const MOTIVES = '/v1/life/motives';
 const REFLECTION = '/v1/life/reflection';
 
@@ -40,7 +45,34 @@ function accessDenied(cause: unknown) {
   return cause instanceof ApiError && [401, 403, 404].includes(cause.status);
 }
 
-function MotiveControls({ timezone }: { timezone: string }) {
+function CreationStatus({ options, paused }: { options: CreationOptions; paused?: boolean }) {
+  if (!options.autonomous_life || !options.motives || !options.automatic_memory) {
+    return <details className="tl-private-reflection">
+      <summary>如何从独处时的想法开始创作</summary>
+      {(!options.autonomous_life || !options.motives) && <p>部署者可将{' '}
+        {!options.autonomous_life && <code>LING_AUTONOMOUS_LIFE_ENABLED</code>}
+        {!options.autonomous_life && !options.motives && ' 和 '}
+        {!options.motives && <code>LING_LIFE_MOTIVES_ENABLED</code>}
+        {' '}设为 1，让 API 和工作进程加载新配置。</p>}
+      {!options.automatic_memory && <p>当前记忆设置不允许自动保留或回想经历。</p>}
+      <p>创作不需要开启日程主动联系。</p>
+    </details>;
+  }
+  if (paused) return <p>自主生活已暂停。恢复后，她可以再考虑自己的创作。</p>;
+  const destinations = [
+    options.ongoing && '发起持续事项',
+    options.workshop && '试写一份私稿',
+  ].filter(Boolean);
+  return <>
+    {!options.reflection && <p>自主反思模型未启用或不可用，暂时无法在空档留下新想法。</p>}
+    {!options.action ? <p>自主行为模型未启用或不可用，暂时无法开始创作。</p>
+      : !destinations.length ? <p>开启持续事项或配置可写的服务器私有作品区后，她就能动笔。</p>
+      : <p>{options.reflection && '她可以在空档留下想法。'}日程开始时，她可以选择{destinations.join('或')}，也可以略过。</p>}
+    {options.workshop && <p>保存的私稿可在「日记与创作」中查看。</p>}
+  </>;
+}
+
+function MotiveControls({ timezone, paused }: { timezone: string; paused?: boolean }) {
   const [data, setData] = useState<Motives | null>(null);
   const [draft, setDraft] = useState<{ id: string; revision: number; text: string; tension: string; tensionEdited: boolean } | null>(null);
   const [remove, setRemove] = useState<Motive | null>(null);
@@ -67,7 +99,7 @@ function MotiveControls({ timezone }: { timezone: string }) {
         && (item.state === 'active' || item.state === 'shelved')
         && typeof item.text === 'string' && Boolean(item.text.trim())
         && typeof item.id === 'string' && Number.isInteger(item.revision)) : [];
-      setData({ enabled: current.enabled, items });
+      setData({ enabled: current.enabled, items, creation: current.creation });
       setDraft(old => old && items.some(item => item.id === old.id) ? old : null);
     }).catch(cause => {
       if (!active) return;
@@ -107,15 +139,19 @@ function MotiveControls({ timezone }: { timezone: string }) {
         setError(content === undefined ? '未能清除这条动机。' : '未能保存这条动机。');
       }
     } finally {
+      privateSourcesChanged();
       setPending(false);
     }
   }
 
+  const status = data?.creation && <CreationStatus options={data.creation} paused={paused} />;
+  if (data?.enabled === false && !error) return status ?? null;
   if (!data?.enabled && !error) return null;
   const editing = data?.items.find(item => item.id === draft?.id);
   const date = new Intl.DateTimeFormat('zh-CN', { timeZone: timezone, dateStyle: 'short', timeStyle: 'short' });
   return <details className="tl-private-reflection" data-testid="private-motives">
     <summary>保留的动机（仅你可见）</summary>
+    {status}
     {error ? <p role="alert">{error}
       {!data && error === '暂时无法读取动机。' ? <> <button type="button" onClick={() => {
         setError(null); bump(old => old + 1);
@@ -142,7 +178,7 @@ function MotiveControls({ timezone }: { timezone: string }) {
         }}>清除动机</button>
       </div> : null}
       {remove?.id === item.id ? <div>
-        <p>确定清除这条动机？</p>
+        <p>确定清除这条动机？依赖它的私人作品将停止展示和续写。</p>
         <div className="tl-reflection-actions">
           <button type="button" disabled={pending || remove.revision !== item.revision}
             onClick={() => void write(remove.id, remove.revision)}>确认清除动机</button>
@@ -239,6 +275,7 @@ function ReflectionControls({ timezone }: { timezone: string }) {
         setError(mode === 'edit' ? '未能保存个人理解。' : '未能清除个人理解。');
       }
     } finally {
+      privateSourcesChanged();
       setPending(false);
     }
   }
@@ -271,7 +308,7 @@ function ReflectionControls({ timezone }: { timezone: string }) {
         }}>清除个人理解</button>
       </div> : null}
       {clearId ? <div>
-        <p>确定清除这条个人理解？清除后不会再使用这一条。</p>
+        <p>确定清除这条个人理解？依赖它的私人作品将停止展示和续写。</p>
         <div className="tl-reflection-actions">
           <button type="button" disabled={pending || clearId !== note.activity_id}
             onClick={() => void change('clear', clearId)}>确认清除</button>
@@ -360,6 +397,7 @@ function ObservationControls({ state, loadError, busy, changed }: {
       setConflict(collision);
       if (collision) changed();
     } finally {
+      privateSourcesChanged();
       setPending(false);
     }
   }
@@ -571,7 +609,7 @@ export function AgendaControls({ day, timezone, onChange }: {
       ) : observations?.autonomous_life_enabled === false ? <p>自主生活当前未启用。</p> : null}
       {error ? <p role="alert">{error}</p> : null}
       <ReflectionControls timezone={timezone} />
-      <MotiveControls timezone={timezone} />
+      <MotiveControls timezone={timezone} paused={observations?.autonomous_paused} />
       <ObservationControls state={observations} loadError={observationsError} busy={busy}
         changed={() => bump(old => old + 1)} />
       {(['consider', 'unknown', 'sent', 'delivered', 'failed', 'closed'] as const).map((state) => {
