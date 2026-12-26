@@ -180,7 +180,7 @@ def _derive_mood_label(valence: float, arousal: float, social_battery: float) ->
 
 def remember_self_statements(
     *, data_dir: Path, reply_text: str, actor_id: str, subject_id: str, is_group: bool, now: datetime,
-    source_message_id: str | None = None,
+    source_message_id: str | None = None, setting_source: str | None = None,
 ) -> int:
     store = SelfCanonStore(data_dir / SELF_CANON_FILENAME)
     added = 0
@@ -188,6 +188,8 @@ def remember_self_statements(
         reply_text, actor_id=actor_id, subject_id=subject_id, is_group=is_group,
     ):
         entry = replace(entry, created_at=now, source_message_id=source_message_id)
+        if setting_source is not None:
+            entry = entry.as_reference(setting_source)
         if store.add_entry(entry).entry_id == entry.entry_id:
             added += 1
     return added

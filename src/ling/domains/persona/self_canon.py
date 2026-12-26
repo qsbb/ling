@@ -7,6 +7,7 @@ import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
+from hashlib import sha256
 from pathlib import Path
 from typing import Any, Literal
 from uuid import uuid4
@@ -147,6 +148,7 @@ class SelfCanonEntry:
     expires_at: datetime | None = None
     superseded: bool = False
     source_message_id: str | None = field(default=None, repr=False)
+    reference_digest: str | None = field(default=None, repr=False)
 
     def __post_init__(self) -> None:
         if self.source_message_id is not None and (
@@ -162,12 +164,24 @@ class SelfCanonEntry:
         if self.visibility not in _VALID_VISIBILITIES:
             raise ValueError(f"invalid visibility: {self.visibility!r}")
         statement = self.statement.strip()
-        if not statement:
+        if self.reference_digest is not None:
+            if (not self.source_message_id or statement or not isinstance(self.reference_digest, str)
+                    or not re.fullmatch(r"[0-9a-f]{64}", self.reference_digest)):
+                raise ValueError("invalid scoped reference")
+        elif not statement:
             raise ValueError("statement must not be empty")
         object.__setattr__(self, "statement", statement)
         object.__setattr__(self, "created_at", as_utc(self.created_at))
         if self.expires_at is not None:
             object.__setattr__(self, "expires_at", as_utc(self.expires_at))
+
+    def as_reference(self, setting_source: str) -> SelfCanonEntry:
+        """Keep only a lookup key when this reply depends on an editable, window-bound setting."""
+        if not self.source_message_id or not self.statement or not setting_source:
+            raise ValueError("missing scoped statement")
+        fields = [self.source_message_id, setting_source, self.category, self.statement]
+        digest = sha256(json.dumps(fields).encode()).hexdigest()
+        return replace(self, statement="", reference_digest=digest)
 
     def is_expired(self, now: datetime) -> bool:
         return self.expires_at is not None and self.expires_at <= as_utc(now)
@@ -203,6 +217,7 @@ class SelfCanonEntry:
             expires_at=as_utc(data["expires_at"]) if data.get("expires_at") is not None else None,
             superseded=bool(data.get("superseded", False)),
             source_message_id=data.get("source_message_id"),
+            reference_digest=data.get("reference_digest"),
         )
 
 
@@ -239,7 +254,8 @@ class SelfCanonStore:
         payload = {
             "schema_version": SELF_CANON_SCHEMA_VERSION,
             "entries": [
-                {**entry.to_dict(), "source_message_id": entry.source_message_id}
+                {**entry.to_dict(), "source_message_id": entry.source_message_id,
+                 **({"reference_digest": entry.reference_digest} if entry.reference_digest else {})}
                 if entry.source_message_id else entry.to_dict()
                 for entry in entries
             ],
@@ -260,6 +276,7 @@ class SelfCanonStore:
                     and existing.visibility == entry.visibility
                     and existing.subject_id == entry.subject_id
                     and existing.source_message_id == entry.source_message_id
+                    and existing.reference_digest == entry.reference_digest
                     and _normalize_statement(existing.statement) == target_norm
                 ):
                     return existing

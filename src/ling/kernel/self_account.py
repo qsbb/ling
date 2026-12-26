@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Collection
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta, tzinfo
 from hashlib import blake2s
 from itertools import batched
@@ -23,11 +23,13 @@ from ling.domains.persona.self_canon import (
     SELF_CANON_FILENAME,
     SelfCanonEntry,
     SelfCanonStore,
+    extract_self_statements,
 )
 from ling.infra.models import ActivityCompletionNotice, Window, utcnow
 from ling.kernel.calendar_lineage import CalendarLineage
 from ling.kernel.living_effects import SpokenText, visible_statements
 from ling.kernel.materials import ChatScope, ExperienceReading, MaterialReader
+from ling.kernel.relationship_setting import PREFIX
 from ling.ports.config import MemoryPolicy
 
 SPEECH_PREFIX = "past_speech:"
@@ -180,6 +182,20 @@ class Saying:
         return f"{stamp} · 未核对原话的记录「{self.entry.statement}」"
 
 
+def _resolve(entry: SelfCanonEntry, original: SpokenText) -> SelfCanonEntry | None:
+    if not entry.reference_digest:
+        return entry if original.setting_source is None else None
+    if not original.setting_source:
+        return None
+    for part in extract_self_statements(
+        original.text, actor_id=entry.actor_id, subject_id=entry.subject_id, is_group=False,
+    ):
+        restored = replace(part, source_message_id=entry.source_message_id)
+        if restored.as_reference(original.setting_source).reference_digest == entry.reference_digest:
+            return replace(entry, statement=part.statement, reference_digest=None)
+    return None
+
+
 async def sayings(
     session: AsyncSession,
     *,
@@ -218,6 +234,7 @@ async def sayings(
                         persona_id = await effective_persona_id(session)
                 texts = await visible_statements(
                     session, actor_id=actor_id, subject_id=subject_id, message_ids=refs, persona_id=persona_id,
+                    setting_window=window_id if any(item.reference_digest for item in page) else None,
                 )
                 if window_id:
                     plans = {ref for item in page if item.category == "plan"
@@ -226,11 +243,12 @@ async def sayings(
         for entry in page:
             if key := entry.source_message_id:
                 original = texts.get(key)
-                if not original or not (quote := _excerpt(original.text, entry.statement)):
+                resolved = _resolve(entry, original) if original else None
+                if not original or not resolved or not (quote := _excerpt(original.text, resolved.statement)):
                     continue
                 # Never pin one activity's result on a second intention in the same reply.
                 match = progress.get(key) if entry.category == "plan" and quote == original.text.strip() else None
-                word = Saying(entry, original.at, quote, original.persona_revision, original, match)
+                word = Saying(resolved, original.at, quote, original.persona_revision, original, match)
             else:
                 # Preserve legacy notes in their original scope. They have no
                 # verified wording or action receipt and cannot expand to one.
@@ -253,12 +271,15 @@ def _evidence(
     # Ordinary history keeps the originals. An in-flight answer must also
     # match the exact text, delivery and audience that went to this model.
     current = f"{audience.window_id}:{audience.revision}:{original.revision}"
+    if original.setting_source:
+        current += f":{original.setting_source}"
     if progress:
         current += f":{progress.binding}"
     stamp = blake2s(current.encode(), digest_size=16).hexdigest()
     return (
         f"{SPEECH_PREFIX}{key}:{'p' if progress else ''}{stamp}",
         f"message:{key}", *(f"message:{ref}" for ref in original.source_ids),
+        *((original.setting_source,) if original.setting_source else ()),
     )
 
 
@@ -279,6 +300,7 @@ async def speech_current(
     ids = {ref.removeprefix(SPEECH_PREFIX).partition(":")[0] for ref in selected}
     originals = await visible_statements(
         db, actor_id=window.actor_id, subject_id=subject_id, message_ids=ids, persona_id=persona_id,
+        setting_window=window_id if any(ref.startswith(PREFIX) for ref in sources) else None,
     )
     if not ids or len(originals) != len(selected):
         return False

@@ -185,7 +185,9 @@ def delivered_reply() -> ColumnElement[bool]:
     )
 
 
-def completed_actor_message(*, group_sources: Collection[str] = ()) -> ColumnElement[bool]:
+def completed_actor_message(
+    *, group_sources: Collection[str] = (), setting_source: str | None = None,
+) -> ColumnElement[bool]:
     # Use the retained final reply from the completed attempt.
     return and_(
         Message.role == "actor",
@@ -193,6 +195,6 @@ def completed_actor_message(*, group_sources: Collection[str] = ()) -> ColumnEle
         Message.memory_hidden_at.is_(None),
         Message.retracted_at.is_(None),
         Message.recalled_at.is_(None),
-        context_sources_available(Message, group_sources=group_sources),
+        context_sources_available(Message, group_sources=group_sources, setting_source=setting_source),
         _current_attempt(),
     )

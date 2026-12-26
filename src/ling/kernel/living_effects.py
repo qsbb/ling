@@ -49,6 +49,7 @@ from ling.kernel.living_hooks import (
     run_post_turn_metabolism,
 )
 from ling.kernel.living_receipts import confirmed_segments
+from ling.kernel.relationship_setting import background
 from ling.kernel.visibility import is_group_visibility
 
 logger = logging.getLogger(__name__)
@@ -118,16 +119,23 @@ class SpokenText:
     persona_revision: int | None
     source_ids: tuple[str, ...]
     revision: str
+    setting_source: str | None = field(default=None, repr=False)
 
 
 async def visible_statements(
     session: AsyncSession, *, actor_id: str, subject_id: str, message_ids: set[str], persona_id: str,
+    setting_window: str | None = None,
 ) -> dict[str, SpokenText]:
     """Check the exact originals recorded for each private reply, including merged inputs."""
     forgotten = select(MemoryPurgeTombstone.id).where(
         MemoryPurgeTombstone.subject_id == subject_id, MemoryPurgeTombstone.requested_at >= Message.created_at,
     ).correlate(Message).exists()
     attempt = ConversationAttemptSnapshot
+    setting = None
+    if setting_window:
+        setting = await background(
+            session, actor_id=actor_id, window_id=setting_window, subject_id=subject_id, group=False,
+        )
     replies = (await session.execute(select(
         Message, Window, attempt.persona_revision,
     ).join_from(Message, Window, Window.id == Message.window_id).outerjoin_from(
@@ -135,14 +143,17 @@ async def visible_statements(
     ).where(
         Message.output_modality == "text", (attempt.persona_id.is_(None) | (attempt.persona_id == persona_id)),
         Message.id.in_(message_ids), Message.recovery_record_only.is_(False),
-        Message.recall_attempted_at.is_(None), active_message(), completed_actor_message(), delivered_reply(),
+        Message.recall_attempted_at.is_(None), active_message(), delivered_reply(),
+        completed_actor_message(setting_source=setting.source if setting else None),
         Window.visibility == "subject_private", Window.actor_id == actor_id, Window.subject_id == subject_id,
         Window.archived.is_(False), Window.contact_unavailable_reason.is_(None),
         ~forgotten, ~open_purge_exists(subject_id),
     ).execution_options(populate_existing=True))).all()
     by_key = {
         _digest("reply", reply.turn_id, reply.attempt): (reply, window, version)
-        for reply, window, version in replies if reply.turn_id
+        for reply, window, version in replies if reply.turn_id and (
+            not setting or window.id == setting_window or setting.source not in (reply.context_sources or [])
+        )
     }
     if not by_key:
         return {}
@@ -188,6 +199,7 @@ async def visible_statements(
             result[reply.id] = SpokenText(
                 text, at, version, inputs,
                 _digest(key, actor_id, persona_id, subject_id, _binding(window), inputs, version, at.isoformat(), text),
+                setting.source if setting and setting.source in (reply.context_sources or []) else None,
             )
     return result
 
@@ -425,13 +437,27 @@ async def _reply(
         return
     group = is_group_visibility(window.visibility)
     stopped = turn.state == "stopped"
-    reply = await session.scalar(select(Message).where(
+    original = select(Message).where(
         Message.id == message_id, Message.window_id == window.id, Message.turn_id == turn.id,
         Message.attempt == attempt, Message.recovery_record_only.is_(False), Message.recall_attempted_at.is_(None),
         active_message(include_confirmed_stops=stopped),
-        (context_sources_available(Message) & delivered_reply()) if stopped else completed_actor_message(),
         delivered_reply() if window.channel == "web" else true(),
-    ).with_for_update())
+    ).with_for_update()
+    reply = await session.scalar(original.where(
+        (context_sources_available(Message) & delivered_reply()) if stopped else completed_actor_message(),
+    ))
+    scoped = None
+    if (not reply and not stopped and window.visibility == "subject_private"
+            and (statement_only or (window.channel == "web" and packet.get("allow_self") is True))):
+        # A setting-bound answer can be revisited in this chat, but its text
+        # must never enter the general post-turn effects or an unscoped note.
+        scoped = await background(
+            session, actor_id=window.actor_id, window_id=window.id, subject_id=subject_id, group=False,
+        )
+        if scoped:
+            bound = await session.scalar(original.where(completed_actor_message(setting_source=scoped.source)))
+            if bound and scoped.source in (bound.context_sources or []):
+                reply = bound
     if not reply:
         return
     text, prior_chars = reply.text, 0
@@ -443,12 +469,13 @@ async def _reply(
         text = "\n".join(parts[:ordinal])
     if reply.output_modality == "voice":
         text = ""
-    if statement_only:
-        if (ordinal and not group and text and reply.delivery_confirmed_at
-                and await _still_allowed(session, turn, subject_id)):
+    if statement_only or scoped:
+        confirmed = (ordinal and reply.delivery_confirmed_at) or (scoped and window.channel == "web")
+        if confirmed and not group and text and await _still_allowed(session, turn, subject_id):
             remember_self_statements(
                 data_dir=data_dir, reply_text=text, actor_id=window.actor_id, subject_id=subject_id,
-                is_group=False, now=reply.delivery_confirmed_at, source_message_id=reply.id,
+                is_group=False, now=reply.delivery_confirmed_at or reply.created_at, source_message_id=reply.id,
+                setting_source=scoped.source if scoped else None,
             )
         return
     _record_draft(data_dir, subject_id, packet, text)
