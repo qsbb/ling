@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
-from datetime import date, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from zoneinfo import ZoneInfo
 
 from sqlalchemy import and_, or_, select
@@ -95,6 +95,48 @@ async def reconcile_legacy_change(
             if await reconcile_calendar_night(session, plan, now=now, revision=plan.revision + 1):
                 plan.revision += 1
                 plan.updated_at = now
+    await session.flush()
+
+
+async def reconcile_reservation(
+    session: AsyncSession, *, actor_id: str, now: datetime, commitment_id: str,
+    due_at: datetime, duration_minutes: int | None, previous: datetime | None = None,
+    cancelled: bool = False,
+) -> None:
+    """Project a booking into existing days after the promise and its clock have changed."""
+    from ling.domains.agenda import nights, timeline
+
+    if duration_minutes == 0 or previous == due_at:
+        return
+    minutes = timeline.COMMITMENT_PROTECTIVE_MINUTES if duration_minutes is None else duration_minutes
+    ref = f"commitment:{commitment_id}"
+    windows = []
+    for origin in (previous, due_at):
+        if origin is None:
+            continue
+        start = origin.astimezone(UTC)
+        end = start + timedelta(minutes=minutes)
+        if end > now:
+            windows.append((max(start, now), end))
+    if not windows:
+        return
+    for plan in await _plans(session, actor_id, now, windows):
+        touched = any(
+            start < plan.window_end_at and plan.window_start_at < end for start, end in windows
+        )
+        if touched and cancelled:
+            # A replayed cancellation has no remaining future projection to retire.
+            touched = bool(await session.scalar(select(ScheduleSegmentRow.id).where(
+                ScheduleSegmentRow.plan_id == plan.id, ScheduleSegmentRow.status == "current",
+                ScheduleSegmentRow.anchor_source_key == ref, ScheduleSegmentRow.end_at > now,
+            ).limit(1)))
+        if touched:
+            await reconcile_plan(session, plan, now=now, changed_sources={ref})
+        elif plan.night and await nights.reconcile_calendar_night(
+            session, plan, now=now, revision=plan.revision + 1,
+        ):
+            plan.revision += 1
+            plan.updated_at = now
     await session.flush()
 
 

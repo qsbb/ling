@@ -102,6 +102,8 @@ async def test_manual_move_keeps_duration_and_target_and_rejects_stale_or_retrac
     result = await env.client.post(url, json=body)
     if retract:
         assert result.status_code == 404
+        hidden = await env.client.post(f"/v1/commitments/{cid}/cancel", json={})
+        assert hidden.status_code == 404
         monkeypatch.setattr(worker, "utcnow", lambda: moved)
         await worker.drain_outbox(only_topic="commitment.dispatch")
         async with session_scope() as db:

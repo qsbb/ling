@@ -55,10 +55,13 @@ from ling.contracts.v1 import (
 )
 from ling.domains.activity.service import ActivityService, InvalidTransition
 from ling.domains.affect.service import AffectService
+from ling.domains.agenda.calendar import lock_writes as lock_calendar
+from ling.domains.agenda.calendar_reconcile import reconcile_reservation
 from ling.domains.consent.service import KNOWN_SCOPES, ConsentService
 from ling.domains.conversation.service import ConversationService, completed_actor_message
 from ling.domains.goals.directions import DirectionChange
 from ling.domains.goals.service import (
+    CommitmentView,
     GoalConflict,
     GoalsService,
     commitment_source_available,
@@ -1188,11 +1191,27 @@ async def list_commitments(
     }
 
 
+async def _project_commitment(
+    session: DbSession, actor: str, view: CommitmentView, *, previous: datetime | None = None,
+) -> None:
+    try:
+        await reconcile_reservation(
+            session, actor_id=actor, now=datetime.now(UTC), commitment_id=view.commitment_id,
+            due_at=view.due_at, duration_minutes=view.duration_minutes, previous=previous,
+            cancelled=view.state == "cancelled",
+        )
+    except OverflowError as exc:
+        raise LingError(ErrorCode.invalid_request, "约定超出可排程的时间范围", status_code=422) from exc
+
+
 @router.post("/commitments")
 async def create_commitment(
     body: CommitmentCreate, auth: CurrentAuth, session: DbSession, settings: SettingsDep
 ) -> dict:
-    service = GoalsService(session, actor_id=_actor_id(settings))
+    actor = _actor_id(settings)
+    if body.duration_minutes != 0:
+        await lock_calendar(session, actor)
+    service = GoalsService(session, actor_id=actor)
     try:
         view = await service.create_commitment(
             subject_id=auth.user.subject_id,
@@ -1205,6 +1224,7 @@ async def create_commitment(
         )
     except ValueError as exc:
         raise LingError(ErrorCode.invalid_request, str(exc), status_code=422) from exc
+    await _project_commitment(session, actor, view)
     return {"commitment_id": view.commitment_id, "due_at": view.due_at.isoformat()}
 
 
@@ -1330,6 +1350,7 @@ async def reschedule_commitment(
     if body.due_at.tzinfo is None or body.due_at <= datetime.now(UTC):
         raise LingError(ErrorCode.invalid_request, "请提供带时区的未来时间", status_code=422)
     try:
+        await lock_calendar(session, settings.actor_id)
         view = await GoalsService(session, actor_id=_actor_id(settings)).reschedule(
             commitment_id, body.due_at, subject_id=auth.user.subject_id, expected_due_at=body.expected_due_at,
         )
@@ -1339,6 +1360,7 @@ async def reschedule_commitment(
         raise LingError(ErrorCode.conflict, str(exc), status_code=409) from exc
     except ValueError as exc:
         raise LingError(ErrorCode.invalid_request, str(exc), status_code=422) from exc
+    await _project_commitment(session, settings.actor_id, view, previous=body.expected_due_at)
     return {"commitment_id": view.commitment_id, "due_at": view.due_at.isoformat()}
 
 
@@ -1361,6 +1383,7 @@ async def cancel_commitment(
     但原实现没有任何路径能到达它——用户撤回不了自己的承诺。
     """
     try:
+        await lock_calendar(session, settings.actor_id)
         view = await GoalsService(session, actor_id=settings.actor_id).cancel(
             commitment_id, subject_id=auth.user.subject_id, reason=body.reason,
             expected_due_at=body.expected_due_at,
@@ -1371,6 +1394,7 @@ async def cancel_commitment(
         raise LingError(ErrorCode.conflict, str(exc), status_code=409) from exc
     except ValueError as exc:
         raise LingError(ErrorCode.invalid_request, str(exc), status_code=422) from exc
+    await _project_commitment(session, settings.actor_id, view)
     return {
         "commitment_id": view.commitment_id,
         "state": view.state,

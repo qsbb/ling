@@ -388,13 +388,13 @@ class GoalsService:
 
     async def _schedule(self, row: CommitmentRow) -> None:
         """Same transaction as the promise. An old claimed event cannot serve a new revision."""
-        from ling.domains.memory.purge import current_generation
-
-        generation = await current_generation(self._session, row.subject_id)
+        generation = await self._session.scalar(
+            select(Subject.forget_generation).where(Subject.id == row.subject_id)
+        )
         row.reminder_event_id = new_id("due")
         self._session.add(OutboxEvent(
             id=row.reminder_event_id, topic="commitment.dispatch", subject_id=row.subject_id,
-            forget_generation=generation, available_at=row.due_at,
+            forget_generation=int(generation or 0), available_at=row.due_at,
             payload={"commitment_id": row.id, "event_id": row.reminder_event_id},
         ))
 
@@ -521,8 +521,11 @@ class GoalsService:
         取消保留记录（不删除）：承诺是"我说过要做的事"，
         撤回本身也是事实，需要可解释。
         """
-        row = await self._session.get(CommitmentRow, commitment_id, with_for_update=True, populate_existing=True)
-        if row is None or row.actor_id != self._actor_id or (subject_id is not None and subject_id != row.subject_id):
+        query = select(CommitmentRow).where(CommitmentRow.id == commitment_id, CommitmentRow.actor_id == self._actor_id)
+        if subject_id is not None:
+            query = query.where(CommitmentRow.subject_id == subject_id, readable_commitment())
+        row = await self._session.scalar(query.with_for_update().execution_options(populate_existing=True))
+        if row is None:
             raise KeyError(f"承诺不存在: {commitment_id}")
         if expected_due_at is not None:
             if expected_due_at.tzinfo is None:
