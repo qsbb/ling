@@ -568,3 +568,27 @@ it('同一学期中每周课程和周期值班并存，改名称时完整保留�
     cycle_length:mixed.cycle_length, slots:mixed.slots,
   });
 }, TIMEOUT);
+
+it('查看过去日期时，单日和日期范围意向只显示填写过的计划时长', async () => {
+  const prior = '2027-03-01';
+  const single: CalendarEntry = {
+    ...call, kind:'intent', id:'single', title:'整理相册', date_start:prior, date_end:prior,
+    start_at:null, end_at:null, start_minute:null, end_minute:null, duration_minutes:35, display_dates:[prior],
+  };
+  await open(375, false, {...calendar, entries:[
+    lesson, single,
+    {...single, id:'untimed', title:'选照片', duration_minutes:null},
+    {...single, id:'range', title:'挑画框', date_start:'2027-02-28', duration_minutes:25},
+  ]});
+  await button(prior).click();
+  const entries = page.locator('.cal-selected .cal-entry');
+  expect(await entries.filter({hasText:'整理相册'}).innerText()).toContain('计划 35 分钟');
+  const untimed = entries.filter({hasText:'选照片'});
+  expect(await untimed.count()).toBe(1);
+  expect(await untimed.locator('time').count()).toBe(0);
+  const range = page.locator('.cal-row').filter({hasText:'挑画框'});
+  expect(await range.innerText()).toContain('计划 25 分钟');
+  expect((await page.locator('.cal-selected').innerText()) + await range.innerText())
+    .not.toMatch(/预计|已完成|\d\d:\d\d/);
+  await capture('past-intent-375');
+}, TIMEOUT);
