@@ -188,7 +188,7 @@ def _patch_dashboard_services(
         def __init__(self, session, *, actor_id):  # noqa: ANN001
             pass
 
-        async def list_active(self, *, start_day, end_day, limit):  # noqa: ANN001, ANN202
+        async def list_active(self, *, start_day, end_day, limit=None):  # noqa: ANN001, ANN202
             return []
 
     class _StubSelfTimelineService:
