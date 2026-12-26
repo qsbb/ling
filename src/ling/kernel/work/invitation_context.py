@@ -2,14 +2,19 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta, tzinfo
 from typing import TYPE_CHECKING
 
 from sqlalchemy import String, and_, cast, or_, select
 
+from ling.config import get_settings
+from ling.domains.agenda.timeline import resolve_plan_timezone, resolve_zone
 from ling.domains.delivery_keys import digest
+from ling.domains.proactive.sources import REASON_INTENT_DUE
 from ling.infra.models import (
     ActorEvent,
+    IntentRow,
     Message,
     ProactiveDraftBinding,
     ProactiveOpportunity,
@@ -108,6 +113,14 @@ def _remark(message: Message) -> str:
     return f"{message.sequence}:{version}"
 
 
+def _readable(window, person, persona, now, policy):
+    scope = (
+        *_visible_inbound(window.id, person.id, now), Message.origin == "user_statement",
+        Message.created_at >= now - timedelta(days=policy.max_retention_days),
+    )
+    return scope, select(Message).where(*scope, _heard(window, person, persona, now))
+
+
 async def conversation(
     db: AsyncSession, settings: Settings, window: Window, person: Subject, persona: str,
     now: datetime, zone: tzinfo, latest: int, *, earlier: object = None,
@@ -118,11 +131,7 @@ async def conversation(
     policy = await published_memory_policy(db)
     if policy.max_injected_memories <= 0 or policy.records_on_request:
         return {}, [], None
-    scope = (
-        *_visible_inbound(window.id, person.id, now), Message.origin == "user_statement",
-        Message.created_at >= now - timedelta(days=policy.max_retention_days),
-    )
-    heard = select(Message).where(*scope, _heard(window, person, persona, now))
+    scope, heard = _readable(window, person, persona, now, policy)
     current = await _words(db, heard.where(Message.sequence == latest, Message.reply_to_message_id.is_(None)))
     context: dict[str, object] = {}
     refs: list[str] = []
@@ -152,6 +161,16 @@ async def conversation(
                 if policy.max_injected_memories == 2:
                     return context, refs, remark
 
+    exchange = await _exchange(db, settings, window, person, scope, heard, now)
+    if exchange:
+        reply, original, body = exchange
+        moment = reply.created_at.astimezone(zone).isoformat()
+        context["previous_invitation_reply"] = _reader_reply(moment, reply.text, body)
+        refs.extend((original, reply.reply_to_message_id, moment, _message_topic(reply)))
+    return context, refs, remark
+
+
+async def _exchange(db, settings, window, person, scope, heard, now, *, exact=None):
     # Locate a reference without loading a reader's text. Ordinary quotes,
     # matching invitation wording and opening the manuscript do not qualify.
     candidate = select(
@@ -165,22 +184,81 @@ async def conversation(
         ProactiveOpportunity.subject_id == person.id, ProactiveOpportunity.target_window_id == window.id,
         ProactiveOpportunity.state == "sent", ProactiveOpportunity.sent_at <= Message.created_at,
     ).order_by(Message.sequence.desc()).limit(1).execution_options(populate_existing=True)
+    if exact is not None:
+        candidate = candidate.where(Message.id == exact)
     prior = (await db.execute(candidate)).first()
     if not prior:
-        return context, refs, remark
+        return None
     mid, quote, sequence, row = prior
     edition = await authorized(db, settings, row, now, lock=True)
     if not edition:
-        return context, refs, remark
+        return None
     parent = await receipt(db, row)
     if not parent or parent.id != quote or parent.sequence >= sequence:
-        return context, refs, remark
+        return None
     reply = await _words(db, heard.where(
         Message.id == mid, Message.reply_to_message_id == parent.id, Message.sequence == sequence,
         Message.created_at >= row.sent_at,
     ))
-    if reply:
-        moment = reply.created_at.astimezone(zone).isoformat()
-        context["previous_invitation_reply"] = _reader_reply(moment, reply.text, edition.draft.data["body"])
-        refs.extend((row.id, parent.id, moment, _message_topic(reply)))
-    return context, refs, remark
+    return (reply, row.id, edition.draft.data["body"]) if reply else None
+
+
+@dataclass(frozen=True)
+class ReaderFollowup:
+    context: dict[str, object]
+    revision: str
+
+
+async def reader_followup(
+    db: AsyncSession, row: ProactiveOpportunity, window: Window, persona: str | None, now: datetime,
+) -> ReaderFollowup | None:
+    """Revisit the reader's own words behind a wish, never an unrelated invitation."""
+    event = row.source_event_id or ""
+    if (row.reason_code != REASON_INTENT_DUE or not event.startswith("intent:") or not persona
+            or row.target_window_id != window.id or window.channel != "web" or window.recovery_owner_subject_id
+            or row.actor_id != window.actor_id or row.subject_id != window.subject_id
+            or window.visibility != "subject_private"):
+        return None
+    ref = await db.scalar(select(IntentRow.source_ref).where(
+        IntentRow.id == event.removeprefix("intent:"), IntentRow.kind == "reach_out",
+        IntentRow.actor_id == row.actor_id, IntentRow.subject_id == row.subject_id, IntentRow.window_id == window.id,
+        IntentRow.state == "handed_off", IntentRow.handoff_ref == "opportunity:" + row.id,
+        IntentRow.source_kind == "message",
+    ))
+    kind, _, mid = (ref or "").partition(":")
+    if kind not in ("msg", "message") or not mid:
+        return None
+    if not await db.scalar(select(Message.reply_to_message_id).where(
+        Message.id == mid, Message.window_id == window.id,
+    )):
+        return None
+    person = await db.get(Subject, row.subject_id)
+    if person is None or person.trust_level == "stranger":
+        return None
+    policy = await published_memory_policy(db)
+    if policy.max_injected_memories <= 0 or policy.records_on_request:
+        return None
+    scope, heard = _readable(window, person, persona, now, policy)
+    exchange = await _exchange(db, get_settings(), window, person, scope, heard, now, exact=mid)
+    if not exchange:
+        return None
+    source, original, body = exchange
+    zone = resolve_zone((await resolve_plan_timezone(db))[0])
+    # Don't search backwards for a different message if the latest one isn't available.
+    latest = await db.scalar(select(Message.sequence).where(
+        Message.window_id == window.id, Message.role == "user", Message.sequence > source.sequence,
+    ).order_by(Message.sequence.desc()).limit(1))
+    recent = await _words(db, heard.where(Message.sequence == latest, or_(
+        Message.reply_to_message_id.is_(None), Message.reply_to_message_id == source.reply_to_message_id,
+    ))) if latest else None
+    context: dict[str, object] = {}
+    if not recent or policy.max_injected_memories > 1:
+        context["当初对方回复邀请"] = _reader_reply(source.created_at.astimezone(zone).isoformat(), source.text, body)
+    if recent:
+        at = recent.created_at.astimezone(zone).isoformat()
+        context["后来对方说"] = _reader_reply(at, recent.text, body) if recent.reply_to_message_id else {
+            "当时": at, "原话": recent.text,
+        }
+    revision = digest([event, row.reason, original, source.reply_to_message_id, _remark(source),
+                       _remark(recent) if recent else None, context])
+    return ReaderFollowup({"现在": now.astimezone(zone).isoformat(), **context}, revision)

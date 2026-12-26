@@ -23,6 +23,7 @@ from ling.domains.proactive.binding import (
     target_fingerprint,
 )
 from ling.domains.proactive.draft import (
+    CONTACT_RECONSIDER_DELAY,
     ActivityDraftInput,
     WindowDecision,
     choose_contact,
@@ -47,7 +48,6 @@ if TYPE_CHECKING:
     from ling.settings.window_policy import RuntimeWindowSnapshot
 
 logger = logging.getLogger(__name__)
-_CONTACT_RECONSIDER_DELAY = timedelta(minutes=10)
 
 
 async def _target(
@@ -100,14 +100,15 @@ async def _last_sequence(session, window_id: str) -> int | None:
     ).order_by(Message.sequence.desc()).limit(1))
 
 
-async def _decide(opportunity, router, config, persona, activity, now, recheck) -> WindowDecision | None:
+async def _decide(opportunity, router, config, persona, activity, now, recheck, reader=None) -> WindowDecision | None:
     if activity is None:
         choice = await choose_contact(
             opportunity=opportunity, router=router, config=config,
             persona=persona.decision_context("private", purpose="proactive") if persona else "",
+            reader=reader.context if reader else None, recheck=recheck,
         )
         if choice == "wait":
-            return WindowDecision("later", now + _CONTACT_RECONSIDER_DELAY)
+            return WindowDecision("later", now + CONTACT_RECONSIDER_DELAY)
         if choice == "skip":
             return WindowDecision("pass")
         return WindowDecision("draft") if choice == "draft" else None
@@ -167,6 +168,12 @@ async def _generate(
     opportunity_id = claim.opportunity_id
     selected_target = target_fingerprint(window)
     invitation = activity is not None and activity.context.get("topic_kind") == "private_work_invitation"
+    reader = None
+    if activity is None and opportunity.reason_code == REASON_INTENT_DUE and window.channel == "web":
+        from ling.kernel.work.invitation_context import reader_followup
+
+        async with session_scope() as db:
+            reader = await reader_followup(db, opportunity, window, snapshot.resolved.persona_id.value, now)
 
     async def blocked(*, check_activity: bool) -> ShareDecision | None:
         async with session_scope() as db:
@@ -199,6 +206,10 @@ async def _generate(
                 return ShareDecision("原来想提起这件事的来源现在不可用", True)
             if await _last_sequence(db, window.id) != watermark:
                 return ShareDecision("原会话已变化，稍后重新考虑")
+            if reader:
+                fresh_reader = await reader_followup(db, row, route, snapshot.resolved.persona_id.value, utcnow())
+                if not fresh_reader or fresh_reader.revision != reader.revision:
+                    return ShareDecision("读者回复或取阅许可已变化，稍后重新考虑")
         return None
 
     async def current() -> bool:
@@ -210,12 +221,12 @@ async def _generate(
         if not await current():
             raise RequestWithdrawn
 
-    guard = recheck if invitation else None
+    guard = recheck if invitation or reader else None
     choice = await _decide(
-        opportunity, router, snapshot.config.for_window(window), snapshot.persona.view, activity, now, guard,
+        opportunity, router, snapshot.config.for_window(window), snapshot.persona.view, activity, now, guard, reader,
     )
     writing = choice is not None and choice.decision == "draft"
-    block = await blocked(check_activity=True) if writing or invitation else None
+    block = await blocked(check_activity=True) if writing or guard else None
     if not block and not writing:
         decline = {
             "pass": "角色选择这次不联系",
@@ -257,7 +268,10 @@ async def _generate(
             result = await finish_generation(
                 session, claim=claim, text=reply.text, modality="voice" if reply.chose_voice else "text",
                 rejected=not voice_allowed,
-                turn_metadata=reply_binding(window, turn_id, watermark, reply),
+                turn_metadata={
+                    **reply_binding(window, turn_id, watermark, reply),
+                    **({"reader_revision": reader.revision} if reader else {}),
+                },
             )
         else:
             result = await finish_generation(

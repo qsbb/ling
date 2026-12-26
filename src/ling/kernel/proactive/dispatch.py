@@ -667,6 +667,9 @@ async def _bound_delivery_target_allowed_in_session(
             if not original or binding.snapshot.get("account_digest") != digest(window.platform_account_ref):
                 return False
             if not await _turn_current(session, opportunity, window, binding.snapshot):
+                if "reader_revision" in binding.snapshot:
+                    binding.state = "cancelled"
+                    await session.flush()
                 return False
         if original and target_fingerprint(window) != binding.snapshot["target_fingerprint"]:
             return False
@@ -702,10 +705,18 @@ async def _turn_current(
             Message.id == snapshot.get("message_id")
         ) | Message.turn_id.is_not_distinct_from(f"proactive_{row.id}")),
     ).limit(1))
+    if newer:
+        return False
+    if "reader_revision" in snapshot:
+        from ling.kernel.work.invitation_context import reader_followup
+
+        reader = await reader_followup(db, row, window, snapshot.get("persona_id"), utcnow())
+        if not reader or reader.revision != snapshot["reader_revision"]:
+            return False
     sources = snapshot.get("turn_sources", [])
-    return not newer and (not uses_projection(sources) or await projections_current(
+    return not uses_projection(sources) or await projections_current(
         db, sources=sources, subject_id=row.subject_id, window_id=window.id,
-    ))
+    )
 
 
 async def _reconsider_contact(session: AsyncSession, row: ProactiveOpportunity) -> None:
@@ -742,7 +753,8 @@ async def _release_pre_send_claim(
             opportunity.state = "candidate"
             opportunity.draft_text = None
             opportunity.output_modality = "text"
-            reason = "草稿对应的人设已经变化，等待重新评估"
+            reason = ("对话或取阅条件已变化，等待重新评估" if "reader_revision" in (binding.snapshot or {})
+                      else "草稿对应的人设已经变化，等待重新评估")
             await session.delete(binding)
         else:
             opportunity.state = "bound_candidate" if binding is not None else "candidate"
@@ -1293,7 +1305,8 @@ async def dispatch_pending(
                 )
                 continue
             invitation = invitation_need(opportunity_source(row))
-            if only_opportunity_id is not None or invitation:
+            reader_contact = binding is not None and "reader_revision" in (binding.snapshot or {})
+            if only_opportunity_id is not None or invitation or reader_contact:
                 # Recheck the live turn or exact permission at the Web write.
                 # A local invitation and its chat receipt commit together.
                 try:
@@ -1301,14 +1314,22 @@ async def dispatch_pending(
                 except _ShareBlocked as block:
                     await settle_blocked(row, block)
                     continue
+            # The earlier provider and delivery checks used short transactions.
+            # Hold the source and edition locks through this local chat receipt.
+            if reader_contact and not await _bound_delivery_target_allowed_in_session(
+                session, opportunity_id=row.id, window_id=window.id, config_reader=config_reader,
+                channel="web", expected_target=selected_target_fingerprint or "",
+            ):
+                await _release_pre_send_claim(session, opportunity_id=row.id)
+                continue
             saved = await _append_conversation_message(
                 session,
                 window_id=window.id,
                 text=str(row.draft_text),
                 opportunity_id=row.id,
             )
-            if invitation and not saved:
-                await settle(row, state="failed", reason="未能在原私聊保存邀请")
+            if (invitation or reader_contact) and not saved:
+                await settle(row, state="failed", reason="未能在原私聊保存邀请" if invitation else "未能在原私聊保存回复")
                 failed += 1
                 continue
             await settle(row, state="sent", reason="web")
