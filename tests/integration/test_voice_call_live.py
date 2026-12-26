@@ -8,8 +8,19 @@ import pytest
 from sqlalchemy import select
 
 from ling.contracts.voice_calls import AudioCursor, AudioPacket
+from ling.domains.memory.core import CoreMemoryService
 from ling.infra.db import session_scope
-from ling.infra.models import ActorEvent, Message, OutboxEvent, SpeechSynthesisJob, Turn, utcnow
+from ling.infra.models import (
+    ActorEvent,
+    MemoryRow,
+    Message,
+    OutboxEvent,
+    Persona,
+    SpeechSynthesisJob,
+    Subject,
+    Turn,
+    utcnow,
+)
 from ling.infra.voice_calls import CallInput, CallOutput
 from ling.models.bailian_call import BailianAudio
 from ling.ports.model import ModelChunk
@@ -563,3 +574,70 @@ async def test_role_can_think_while_transport_opens_no_unapproved_tts(
         await receive(ws, "settled")
         await hangup(ws)
     assert len(speech) == 1 and await history(wid) == [("user", "在听吗"), ("actor", "好了。")]
+
+
+async def test_call_uses_role_and_visible_memory_without_reading_out_its_context(
+    logged_in, speech, asr
+):
+    env = logged_in
+    question = "你还记得旧书店的猫叫什么吗？"
+    line = "啊，想起来啦，小舟，它叫冬青。"
+    prompts = []
+
+    async def render(request):
+        prompts.append("\n".join(m.content for m in request.messages))
+        yield ModelChunk(delta=line)
+        yield ModelChunk(done=True, finish_reason="stop")
+
+    wid, ticket, model = await setup(env, mic=True, render=render)
+    async with session_scope() as db:
+        persona = await db.get(Persona, env.settings.persona_id)
+        persona.system_prompt = "想起往事会脱口而出「啊，想起来啦」。"
+        other = Subject(id="other-reader")
+        db.add(other)
+        await db.flush()
+        await CoreMemoryService(db).upsert(
+            subject_id=env.subject_id, label="称呼", text="叫对方小舟"
+        )
+        await CoreMemoryService(db).upsert(subject_id=other.id, label="称呼", text="叫对方小桥")
+        for key, owner, cat in (
+            ("seen", env.subject_id, "冬青"),
+            ("hidden", other.id, "松果"),
+            ("withdrawn", env.subject_id, "桑葚"),
+        ):
+            db.add(
+                MemoryRow(
+                    id=f"mem-cat-{key}",
+                    subject_id=owner,
+                    kind="assertion",
+                    text=f"旧书店的猫叫{cat}",
+                    origin="user_statement",
+                    visibility="subject_private",
+                    confidence=0.95,
+                    source_event_ids=[f"story:{key}"],
+                    retracted=key == "withdrawn",
+                )
+            )
+
+    async with serving(env.app) as host, media_socket(env, host, ticket) as ws:
+        cursor = AudioCursor((await handshake(ws, ticket, mic=True))["mic_id"])
+        await say(ws, asr, cursor, question)
+        await receive(ws, "listen.start")
+        await receive(ws, "transcript")
+        await receive(ws, "listen.end")
+        out = (await receive(ws, "output.open"))["output_id"]
+        assert (await receive(ws, "input.accepted"))["source"] == "asr"
+        await part(ws, out, text=line)
+        await receive(ws, "output.end")
+        await send(ws, "playback", state="done", output_id=out, played_until=480)
+        assert (await receive(ws, "settled"))["confirmed_until"] == 480
+        await hangup(ws)
+
+    dialogue = next(p for p in prompts if "正在实时通话" in p)
+    assert all(
+        item in dialogue for item in ("啊，想起来啦", "叫对方小舟", "旧书店的猫叫冬青", question)
+    )
+    every_request = "\n".join(m.content for req in model.requests for m in req.messages)
+    assert all(item not in every_request for item in ("小桥", "松果", "桑葚"))
+    assert [phrase.text for _, phrase, _ in speech] == [line]
+    assert await history(wid) == [("user", question), ("actor", line)]
