@@ -201,6 +201,55 @@ for (const width of [375, 1440]) {
   }, TIMEOUT);
 }
 
+it('从月历回到今天复用原时间轴，查看其他日期只管理那一天的安排', async () => {
+  await open(375);
+  const calendar = page.locator('.life-calendar');
+  const full = page.getByTestId('life-full-schedule');
+  await button('查看今天的完整安排').click();
+  await full.getByTestId('life-timeline').waitFor();
+  expect(await full.locator('summary').first().evaluate(el => el === document.activeElement)).toBe(true);
+  expect(await page.getByTestId('life-timeline').count()).toBe(1);
+  const reads: string[] = [];
+  await page.route('**/v1/life/observations', route => {
+    reads.push('observations');
+    return route.fulfill({json:{contact_paused:false}});
+  });
+  await page.route('**/v1/life/timeline?**', route => route.fulfill({json:{
+    ...timeline, display_date:NEXT, plan_day:NEXT, day_focus:null, segments:[],
+  }}));
+  await page.route('**/v1/life/agenda-controls?**', route => {
+    reads.push(new URL(route.request().url()).searchParams.get('date') || '');
+    return route.fulfill({json:{opportunities:[], editable_segments:[{
+      id:'edit', title:'去取照片', source:'角色计划', revision:2, start:call.start_at, end:call.end_at,
+    }]}});
+  });
+  await button(NEXT).click();
+  await button('查看当天时间轴').click();
+  await calendar.getByText('管理未来安排').click();
+  await calendar.getByRole('button', {name:'纠正标题'}).click();
+  expect(await calendar.getByLabel('正确标题').inputValue()).toBe('去取照片');
+  expect(new Set(reads)).toEqual(new Set([NEXT]));
+  expect(await calendar.getByText('暂停日程主动联系').count()).toBe(0);
+  await button('收起当天时间轴').click();
+  expect(await page.getByTestId('life-timeline').count()).toBe(1);
+}, TIMEOUT);
+
+it('今天首次读取失败时，月历可以单独打开今天并提供日程操作', async () => {
+  await open(375);
+  await page.route(/\/v1\/life\/timeline$/, route => route.fulfill({status:503,
+    json:{error:{code:'internal', message:'首次读取中断'}}}));
+  await page.route('**/v1/life/timeline?**', route => route.fulfill({json:{
+    ...timeline, action:{position:'today', plan_day:DAY, intent:'review', revision:7},
+  }}));
+  await page.reload();
+  await page.getByText('首次读取中断').first().waitFor();
+  await page.getByText('月历与固定日程', {exact:true}).click();
+  await button('查看当天时间轴').click();
+  await page.getByTestId('life-timeline').waitFor();
+  expect(await button('回到今天').count()).toBe(0);
+  expect(await page.getByTestId('tl-generate-button').innerText()).toContain('刷新日程');
+}, TIMEOUT);
+
 it('手机上世界的分区名称各自保持一行，保留完整触控区域', async () => {
   await open(375, true);
   const tabs = page.getByRole('tablist', {name:'世界分区'}).getByRole('tab');

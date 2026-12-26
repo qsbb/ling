@@ -512,15 +512,16 @@ const label: Record<Opportunity['state'], string> = {
   delivered: '平台已送达', failed: '机会处理失败', closed: '机会已关闭',
 };
 
-export function AgendaControls({ day, timezone, onChange, children }: {
-  day: string; timezone: string; onChange: () => void;
+export function AgendaControls({ day, timezone, dayOnly, onChange, children }: {
+  day: string; timezone: string; dayOnly: boolean; onChange: () => void;
   children?: (segmentAction?: SegmentAction) => ReactNode;
 }) {
   const future = useRef<HTMLDetailsElement>(null);
   const contacts = useRef<HTMLDivElement>(null);
   const editForm = useRef<HTMLFormElement>(null);
   const [controls, setControls] = useState<{ day: string; data: Controls } | null>(null);
-  const [observations, setObservations] = useState<Observations | null>(null);
+  const [loadedObservations, setObservations] = useState<Observations | null>(null);
+  const observations = dayOnly ? null : loadedObservations;
   const [observationsError, setObservationsError] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [edit, setEdit] = useState<Edit | null>(null);
@@ -539,6 +540,7 @@ export function AgendaControls({ day, timezone, onChange, children }: {
           return;
         }
         setControls({ day, data });
+        if (dayOnly) return;
         try {
           const state = await request<Observations>(OBSERVATIONS, { cache: 'no-store' });
           if (active) {
@@ -565,7 +567,7 @@ export function AgendaControls({ day, timezone, onChange, children }: {
         }
       });
     return () => { active = false; };
-  }, [day, refresh]);
+  }, [day, refresh, dayOnly]);
   const data = controls?.day === day ? controls.data : null;
   useEffect(() => {
     if (!edit) return;
@@ -665,10 +667,12 @@ export function AgendaControls({ day, timezone, onChange, children }: {
         </button>
       ) : observations?.autonomous_life_enabled === false ? <p>自主生活当前未启用。</p> : null}
       {!edit && error ? <p role="alert">{error}</p> : null}
-      <ReflectionControls timezone={timezone} />
-      <MotiveControls timezone={timezone} paused={observations?.autonomous_paused} />
-      <ObservationControls state={observations} loadError={observationsError} busy={busy}
-        changed={() => bump(old => old + 1)} />
+      {!dayOnly && <>
+        <ReflectionControls timezone={timezone} />
+        <MotiveControls timezone={timezone} paused={observations?.autonomous_paused} />
+        <ObservationControls state={observations} loadError={observationsError} busy={busy}
+          changed={() => bump(old => old + 1)} />
+      </>}
       {data.opportunities.length > 0 && <div ref={contacts} tabIndex={-1}>
       {(['consider', 'unknown', 'sent', 'delivered', 'failed', 'closed'] as const).map((state) => {
         const items = data.opportunities.filter((item) => item.state === state);

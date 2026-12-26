@@ -510,13 +510,27 @@ export function LifeNowPage({ onBack, liveActivity, practiceOwner = false }: {
           <details ref={fullSchedule} className="life-full-schedule" data-testid="life-full-schedule">
             <summary>看看完整安排</summary>
             <div className="life-full-schedule__body">
-              <LifeTimelinePanel embedded owner={practiceOwner} inspected={inspected} onCalendar={inspectCalendar} title="今天的安排" timeline={timeline} onTimelineChange={setTimeline} />
+              <LifeTimelinePanel embedded ownerControls={practiceOwner ? 'full' : undefined}
+                inspected={inspected} onCalendar={inspectCalendar} title="今天的安排"
+                timeline={timeline} onTimelineChange={setTimeline} />
             </div>
           </details>
         ) : null}
         {practiceOwner && <BodyPanel {...body} />}
-        {practiceOwner && <LifeCalendarDisclosure today={timeline} onTodayChange={setTimeline}
-          target={calendarTarget} onNotes={setDayNotes} />}
+        {practiceOwner && <LifeCalendarDisclosure today={timeline} target={calendarTarget} onNotes={setDayNotes}
+          onTodayChange={next => {
+            setTimeline(next);
+            setTimelineFailed(false);
+            setError(null);
+          }}
+          onOpenToday={() => {
+            const panel = fullSchedule.current;
+            if (!panel) return;
+            panel.open = true;
+            const heading = panel.querySelector('summary');
+            heading?.scrollIntoView({block: 'center'});
+            heading?.focus({preventScroll: true});
+          }} />}
         {practiceOwner && <WorkDisclosure syncVersion={syncVersion} />}
         <details
           className="life-full-schedule life-records-disclosure"

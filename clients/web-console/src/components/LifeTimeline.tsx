@@ -874,7 +874,7 @@ export interface TimelinePanelApi extends OutlineJobApi {
 export interface LifeTimelinePanelProps extends Pick<TimelineLinks, 'inspected' | 'onCalendar'> {
   title?: string;
   embedded?: boolean;
-  owner?: boolean;
+  ownerControls?: 'full' | 'day';
   client?: TimelinePanelApi;
   timeline?: LifeTimelineOut | null;
   onTimelineChange?: (timeline: LifeTimelineOut) => void;
@@ -887,7 +887,7 @@ export interface LifeTimelinePanelProps extends Pick<TimelineLinks, 'inspected' 
 export function LifeTimelinePanel({
   title = '今天的时间轴',
   embedded = false,
-  owner = false,
+  ownerControls,
   client = api,
   timeline: initialTimeline = null,
   onTimelineChange,
@@ -926,7 +926,7 @@ export function LifeTimelinePanel({
 
   return (
     <div className="tl-panel" data-testid="life-timeline-panel">
-      {timeline?.action?.position === 'tomorrow' && !embedded ? (
+      {timeline?.action && !embedded ? (
         <ScheduleHeader key={timeline.action.plan_day} timeline={timeline} client={client}
           heading={<h2 className="life-section tl-panel__title">{title}</h2>}
           onChange={next => { setTimeline(next); onTimelineChange?.(next); }}
@@ -947,9 +947,9 @@ export function LifeTimelinePanel({
         </div>
       ) : null}
 
-      {timeline && (owner && client === api ?
+      {timeline && (ownerControls && client === api ?
         <AgendaControls key={timeline.display_date + '/' + timeline.revision} day={timeline.display_date}
-          timezone={timeline.display_timezone} onChange={() => void load()}>
+          timezone={timeline.display_timezone} dayOnly={ownerControls === 'day'} onChange={() => void load()}>
           {segmentAction => <LifeTimeline timeline={timeline} onRetry={() => void load()}
             inspected={inspected} segmentAction={segmentAction} onCalendar={onCalendar} />}
         </AgendaControls>

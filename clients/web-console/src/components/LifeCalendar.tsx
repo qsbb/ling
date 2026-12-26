@@ -17,6 +17,7 @@ export { calendarCells, calendarText } from '../life/calendarModel';
 interface CalendarSync {
   today?: LifeTimelineOut | null;
   onTodayChange?: (value: LifeTimelineOut) => void;
+  onOpenToday?: () => void;
   target?: {day: string};
   onNotes?: (value: CalendarDay) => void;
 }
@@ -119,7 +120,7 @@ function SelectedDay({ data, selected, entries, editing, edit, exception }: {
   </>;
 }
 
-export function LifeCalendarDisclosure({today, onTodayChange, target, onNotes}: CalendarSync) {
+export function LifeCalendarDisclosure({today, onTodayChange, onOpenToday, target, onNotes}: CalendarSync) {
   const disclosure = useRef<HTMLDetailsElement>(null);
   const heading = useRef<HTMLDivElement>(null);
   const [month, setMonth] = useState<string>();
@@ -151,6 +152,8 @@ export function LifeCalendarDisclosure({today, onTodayChange, target, onNotes}: 
 
   const displayDate = today?.display_date;
   const displayMonth = displayDate?.slice(0, 7);
+  const openToday = selected === displayDate ? onOpenToday : undefined;
+  const inlineTimeline = showDayTimeline && !openToday;
   const selectedMonth = month ?? displayMonth;
   const read = open || !!displayDate;
   const readingToday = selectedMonth === displayMonth;
@@ -195,14 +198,14 @@ export function LifeCalendarDisclosure({today, onTodayChange, target, onNotes}: 
   }, [displayDate, displayMonth, readingToday, readingToday ? data : null, readingToday ? error : '', change, today?.revision, onNotes]);
 
   useEffect(() => {
-    if (!open || !showDayTimeline || !selected) return;
+    if (!open || !inlineTimeline || !selected) return;
     let live = true;
     setDayTimeline(null);
     setDayError('');
     void api.lifeTimeline(selected).then(result => live && setDayTimeline(result))
       .catch(cause => { if (live) setDayError(explainError(cause).reason); });
     return () => { live = false; };
-  }, [open, showDayTimeline, selected, change, today?.revision]);
+  }, [open, inlineTimeline, selected, change, today?.revision]);
 
   function go(day: string) {
     setMonth(day.slice(0, 7));
@@ -304,28 +307,26 @@ export function LifeCalendarDisclosure({today, onTodayChange, target, onNotes}: 
         <section className="cal-selected">
           <SelectedDay data={data} selected={selected} entries={dateItems.filter(item => containsDay(item, selected))}
             editing={busy} edit={edit} exception={(item, day, action) => void exception(item, day, action)} />
-          <button type="button" className="cal-text" aria-expanded={showDayTimeline}
-            onClick={() => setShowDayTimeline(value => !value)}>
-            {showDayTimeline ? '收起当天时间轴' : '查看当天时间轴'}
-          </button>
+          {openToday ? (
+            <button type="button" className="cal-text" onClick={openToday}>查看今天的完整安排</button>
+          ) : (
+            <button type="button" className="cal-text" aria-expanded={showDayTimeline}
+              onClick={() => setShowDayTimeline(value => !value)}>
+              {showDayTimeline ? '收起当天时间轴' : '查看当天时间轴'}
+            </button>
+          )}
         </section>
       </div>
-      {showDayTimeline && (dayTimeline ? <>
-        {dayTimeline.action?.position === 'today' && (
-          <button type="button" className="cal-text" onClick={() => {
-            const element = document.querySelector<HTMLElement>('.life-today [data-testid="tl-generate-button"]');
-            element?.scrollIntoView({block: 'center'});
-            element?.focus({preventScroll:true});
-          }}>回到今天</button>
-        )}
-        <LifeTimelinePanel owner key={dayTimeline.display_date} title="当天时间轴" timeline={dayTimeline}
+      {inlineTimeline && (dayTimeline ?
+        <LifeTimelinePanel ownerControls={today ? 'day' : 'full'} key={dayTimeline.display_date}
+          title="当天时间轴" timeline={dayTimeline}
           onTimelineChange={next => {
             if (next.display_date !== selected) return;
             if (next.revision !== dayTimeline.revision) setChange(v => v + 1);
             setDayTimeline(next);
-            if (next.display_date === today?.display_date) onTodayChange?.(next);
+            if (next.display_date === data.display_today) onTodayChange?.(next);
           }} />
-      </> : <p role={dayError ? 'alert' : 'status'}>{dayError || '正在读取时间轴…'}</p>)}
+        : <p role={dayError ? 'alert' : 'status'}>{dayError || '正在读取时间轴…'}</p>)}
       {broad.length > 0 && <section>
         <h3>日期范围意向</h3>
         {broad.map(item => <div key={item.id} className="cal-row">
