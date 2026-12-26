@@ -20,7 +20,7 @@
 | 为新平台接入回复、引用、分段和互动 | [模型输出标签接入规范](OUTPUT-TAGS.md) |
 | 接入 HTTP API、核对数据结构 | [Web API](API-WEB-V1.md) · [v1 契约及示例](../contracts/examples/README.md) |
 | 修改 Web 或移动端 | [Web 控制台](../clients/web-console/README.md) · [Flutter 客户端](../clients/mobile/README.md) |
-| 配对 Windows 电脑、提交并验收记事本任务 | [Windows 桌面任务](WINDOWS-DESKTOP.md) |
+| 配对 Windows 电脑、授权窗口操作、使用固定编辑区或测试记事本 | [Windows 桌面任务](WINDOWS-DESKTOP.md) · [窗口演练](WINDOWS-DESKTOP.md#本地演练) |
 | 理解架构取舍与运行规则 | [架构决策](adr/README.md) · [身份与多用户](IDENTITY-MULTIUSER-DESIGN.md) · [主动性](AUTONOMY-DESIGN.md) · [群聊轮询](GROUP-POLLING-DESIGN.md) |
 | 跑浏览器验收 | [浏览器 E2E](../tests/e2e/README.md) |
 

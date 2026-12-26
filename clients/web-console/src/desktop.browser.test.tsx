@@ -238,7 +238,21 @@ describe('Windows 桌面任务（真实浏览器）', () => {
       // 配对，拿到令牌面板（最长的不可断行内容就在这里）
       await page.fill('[data-testid="desktop-name"]', '客厅 Windows');
       await page.click('[data-testid="desktop-pair-submit"]');
-      await page.locator('[data-testid="desktop-token-value"]').waitFor({ timeout: TIMEOUT });
+      const token = page.getByTestId('desktop-token-value');
+      await token.waitFor({ timeout: TIMEOUT });
+      const mode = page.getByLabel('启动方式');
+      const command = page.getByTestId('desktop-command');
+      expect(await command.count()).toBe(1);
+      expect(await command.innerText()).not.toContain('--computer');
+      await mode.selectOption('window');
+      await page.getByLabel('支持画面操作').check();
+      expect(await command.innerText()).toContain('".[computer-use]"');
+      expect(await command.innerText()).toContain('--computer window --pixels');
+      expect(await command.innerText()).not.toContain(await token.innerText());
+      await mode.selectOption('field');
+      expect(await command.innerText()).toMatch(/--computer field$/);
+      await mode.selectOption('desktop');
+      expect(await command.innerText()).toContain('--computer desktop --pixels');
       const overflow = await overflowOf(page);
       expect(overflow.doc, `${viewport.width}px 横向溢出：${overflow.offenders.join(', ')}`).toBeLessThanOrEqual(1);
     }

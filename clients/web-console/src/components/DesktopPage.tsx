@@ -1,6 +1,6 @@
 /**
  * Windows 桌面任务（`/desktop`）：所有者把一台 Windows 电脑接到 Ling 上，
- * 让它打开记事本、写入一段文字并逐字回读。
+ * 管理本机共享、操作权限、任务和记事本写入。
  *
  * ## 这一页回答的三个问题
  *
@@ -30,6 +30,7 @@ import { ApiError, api } from '../api';
 import { navigate, useLocationHref } from '../route';
 import { PageTabs } from './PageTabs';
 import { ComputerUsePanel, useComputerStatus } from './ComputerUsePanel';
+import { scopeKinds, type UseScope } from '../computerUse';
 import { copyPlainText } from '../clipboard';
 import {
   DESKTOP_POLL_MS,
@@ -208,6 +209,40 @@ export function DevicePanel({
 
 /* ------------------------------------------------------------ 配对面板 */
 
+function CompanionLaunch({ url, pairing = false, computer = false }: {
+  url: string;
+  pairing?: boolean;
+  computer?: boolean;
+}) {
+  type Kind = UseScope['kind'] | 'notepad';
+  const [kind, setKind] = useState<Kind>(pairing && !computer ? 'notepad' : 'field');
+  const [pixels, setPixels] = useState(false);
+  const { copied, copy } = useCopy();
+  const canUseImages = kind === 'window' || kind === 'desktop';
+  const command = launchCommand(url, kind, pixels);
+  return <div className="desktop-form">
+    <div className="cu-options">
+      <label>{pairing ? '启动方式' : '共享范围'}
+        <select className="desktop-field__input" value={kind} onChange={e => setKind(e.target.value as Kind)}>
+          {pairing && <option value="notepad">记事本</option>}
+          {Object.entries(scopeKinds).map(([key, label]) => <option key={key} value={key}>{label}</option>)}
+        </select>
+      </label>
+      {canUseImages && <label><input type="checkbox" checked={pixels}
+        onChange={e => setPixels(e.target.checked)} />支持画面操作</label>}
+    </div>
+    <div className="desktop-command">
+      <pre data-testid="desktop-command">{command}</pre>
+      <button type="button" className="ghost-button" data-testid="desktop-command-copy"
+        onClick={() => void copy(command, command)}>{copied === command ? '已复制' : '复制命令'}</button>
+    </div>
+    {copied?.startsWith('failed:') && <p className="desktop-inline-error">请手动选中上面的命令复制。</p>}
+    {kind !== 'notepad' && <p className="desktop-card__note">在本机选定范围并切到目标窗口，再到「桌面 → 电脑操作」授权。远程连接请使用 HTTPS。</p>}
+    {canUseImages && <p className="desktop-card__note">要核对副本，请在命令末尾加上 --copy-target 和尚不存在的本机文件绝对路径。</p>}
+    {kind === 'desktop' && <p className="desktop-card__note">专用桌面请使用隔离会话。</p>}
+  </div>;
+}
+
 export function PairingPanel({
   status,
   token,
@@ -216,7 +251,9 @@ export function PairingPanel({
   onTokenDone,
   busy,
   url,
+  computer,
 }: {
+  computer?: boolean;
   status: DesktopStatus | null;
   token: string | null;
   onPair: (name: string) => Promise<void>;
@@ -334,18 +371,8 @@ export function PairingPanel({
 
           <ol className="desktop-steps-list">
             <li>
-              在<b>已登录、未锁屏</b>的 Windows 上，用普通用户打开终端，装好 Python 3.12+ 并在 Ling 源码目录运行：
-              <div className="desktop-command">
-                <pre data-testid="desktop-command">{launchCommand(url)}</pre>
-                <button
-                  type="button"
-                  className="ghost-button"
-                  data-testid="desktop-command-copy"
-                  onClick={() => void copy('command', launchCommand(url))}
-                >
-                  {copied === 'command' ? '已复制' : '复制命令'}
-                </button>
-              </div>
+              在<b>已登录、未锁屏</b>的 Windows 上，用普通用户打开终端，装好 Python 3.12+，按用途选择启动方式，在 Ling 源码目录运行下方命令。
+              <CompanionLaunch url={url} pairing computer={computer} />
             </li>
             <li>
               终端提示 <b>配对令牌</b> 时粘贴上面这一串（只有 {token.length} 个字符，不含空格）。
@@ -1168,8 +1195,7 @@ export function DesktopPage({ siteUrl, pairingOnly }: DesktopPageProps): React.R
           <div className="desktop-banner__body">
             <strong>这个页面只对所有者开放</strong>
             <div className="banner__detail">
-              当前账号是普通成员，接口返回 403。配对令牌能让那台电脑登录并写记事本，
-              所以这里只给所有者。
+              当前账号是普通成员，接口返回 403。配对、暂停和管理电脑操作权限都需要所有者身份。
             </div>
           </div>
         </div>
@@ -1253,6 +1279,7 @@ export function DesktopPage({ siteUrl, pairingOnly }: DesktopPageProps): React.R
           token={token}
           busy={busy === 'pair' || busy === 'unpair'}
           url={siteUrl}
+          computer={section === 'computer'}
           onPair={pair}
           onUnpair={unpair}
           onTokenDone={() => setToken(null)}
@@ -1274,7 +1301,8 @@ export function DesktopPage({ siteUrl, pairingOnly }: DesktopPageProps): React.R
           { key: 'notepad', label: '记事本' + (activeTaskOf(status.tasks) ? ' · 进行中' : ''), testid: 'desktop-notepad' },
         ]} />
       <div className="cu-tab" id="domain-panel-computer" role="tabpanel" aria-labelledby="domain-tab-computer" hidden={section !== 'computer'}>
-        <ComputerUsePanel focus={focus} status={computer} error={computerError} refresh={refreshComputer} siteUrl={siteUrl} devicePaused={status.paused} />
+        <ComputerUsePanel focus={focus} status={computer} error={computerError} refresh={refreshComputer}
+          setup={token ? null : <CompanionLaunch url={siteUrl} />} devicePaused={status.paused} />
       </div>
       <div className="cu-tab" id="domain-panel-notepad" role="tabpanel" aria-labelledby="domain-tab-notepad" hidden={section !== 'notepad'}>
       <CurrentPanel status={status} onCancel={(task) => void cancel(task)} cancelBusy={cancelBusy} />

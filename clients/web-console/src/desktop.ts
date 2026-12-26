@@ -600,13 +600,14 @@ export function maskToken(token: string): string {
   return `${token.slice(0, 4)}…${token.slice(-4)}`;
 }
 
-/**
- * 启动命令（后端文档第 2 步原文，保留 `py -m` 两段式）。
- *
- * 令牌**不写进命令**：写进去就会被 shell 历史、截图、粘贴板带走，
- * 而它只在一次响应里可见。命令用环境变量占位，让粘贴发生在一个明确的
- * "这个框是放令牌的"位置——这正是要求里"把启动命令和需要粘贴令牌的位置交代清楚"。
- */
-export function launchCommand(url: string): string {
-  return `py -m pip install .\npy -m connectors.desktop --url ${url || 'https://你的-ling-地址'}`;
+/** 只将地址和共享选项写入启动命令。令牌在终端运行后单独输入。 */
+export function launchCommand(
+  url: string,
+  kind: 'notepad' | import('./computerUse').UseScope['kind'] = 'notepad',
+  pixels = false,
+): string {
+  const target = kind === 'notepad' ? '.' : '".[computer-use]"';
+  const scope = kind === 'notepad' ? '' : ' --computer ' + kind;
+  const image = pixels && (kind === 'window' || kind === 'desktop') ? ' --pixels' : '';
+  return `py -m pip install ${target}\npy -m connectors.desktop --url ${url || 'https://你的-ling-地址'}${scope}${image}`;
 }

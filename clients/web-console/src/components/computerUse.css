@@ -52,7 +52,7 @@
 }
 .cu-run, .cu-disclosure { display: grid; gap: 6px; min-width: 0 }
 .cu-stack pre { white-space: pre-wrap; overflow-wrap: anywhere; margin: 0; font-size: 12px; max-height: 16rem; overflow: auto; }
-.cu-disclosure, .cu-terminal {
+.cu-disclosure {
   background: var(--paper);
   border: 1px solid var(--line);
   border-radius: 10px;

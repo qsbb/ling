@@ -234,19 +234,17 @@ function RunCard({ run, selected, available, busy, onCommand }: {
   </article>;
 }
 
-export function ComputerUsePanel({ status, error, refresh, siteUrl, devicePaused, focus }: {
+export function ComputerUsePanel({ status, error, refresh, setup, devicePaused, focus }: {
   focus?: string;
   status: ComputerStatus | null;
   error: string;
   refresh: () => Promise<void>;
-  siteUrl: string;
+  setup: React.ReactNode;
   devicePaused: boolean;
 }) {
   const [editing, setEditing] = useState<UseGrant | 'new' | null>(null);
   const [busy, setBusy] = useState('');
   const [issue, setIssue] = useState('');
-  const [scopeType, setScopeType] = useState<UseGrant['scope']['kind']>('field');
-  const [allowImages, setAllowImages] = useState(false);
   const active = useRef(new Set<string>());
   const send = async (id: string, action: () => Promise<unknown>) => {
     if (active.current.has(id)) return false;
@@ -295,19 +293,10 @@ export function ComputerUsePanel({ status, error, refresh, siteUrl, devicePaused
         <span className="cu-status">{state}</span>
       </header>
       {scope && <p className="desktop-card__note">在电脑上按 F8 接管，F9 交还。交还后可单独继续已暂停的任务。</p>}
-      {!scope && <div className="desktop-form">
-        <p className="desktop-card__note">在已配对的 Windows 终端运行命令，选定本次共享内容并切到目标窗口。本机确认后，还要在这里授权。</p>
-        <div className="cu-options">
-          <label>共享范围 <select className="desktop-field__input" value={scopeType}
-            onChange={e => setScopeType(e.target.value as UseGrant['scope']['kind'])}>
-            {Object.entries(scopeKinds).map(([k,v]) => <option key={k} value={k}>{v}</option>)}
-          </select></label>
-          {scopeType !== 'field' && <label><input type="checkbox" checked={allowImages}
-            onChange={e => setAllowImages(e.target.checked)} />支持画面操作</label>}
-        </div>
-        <pre className="cu-terminal">py -m pip install ".[computer-use]"{'\n'}py -m connectors.desktop --url {siteUrl || 'https://ling.example'} --computer {scopeType}{scopeType !== 'field' && allowImages ? ' --pixels' : ''}</pre>
-        {scopeType !== 'field' && <p className="desktop-card__note">要核对另存的副本，加上 --copy-target 和尚不存在的本机文件绝对路径。仅在隔离会话中使用专用桌面。</p>}
-      </div>}
+      {!scope && (setup ? <>
+        <p className="desktop-card__note">在已配对的 Windows 上打开终端，在 Ling 源码目录运行下方命令。</p>
+        {setup}
+      </> : <p className="desktop-card__note">请先在上方配对区选择启动方式，在电脑上完成共享。</p>)}
       {scope && !status.action_model && <p className="cu-error">请先在模型分配中配置可用的生活动作模型。</p>}
       {grants.map(g => <div className="cu-grant" key={g.id}>
         <div>

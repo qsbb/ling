@@ -253,7 +253,7 @@ export function DesktopForbiddenPage(): ReactElement {
         <div className="state-box__body">
           <strong>这个页面只对所有者开放</strong>
           <p>
-            配对令牌能让那台电脑登录并写记事本，所以配对、暂停与限时授权都只给所有者。
+            配对、暂停和管理电脑操作权限都需要所有者身份。
             当前账号是普通成员，接口会返回 403。
           </p>
         </div>
