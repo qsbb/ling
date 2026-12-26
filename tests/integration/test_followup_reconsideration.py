@@ -211,6 +211,7 @@ async def test_an_unbound_draft_still_needs_its_original_scope_when_review_resum
     history = await chat.env.client.get("/v1/proactive")
     assert history.status_code == 200 and OLD not in history.text and DRAFT not in history.text
     assert sum(item["web_saved"] for item in history.json()["recent"]) == count
+    assert all(not item.get("preview_unavailable") for item in history.json()["recent"] if item["web_saved"])
     async with session_scope() as db:
         assert len(list(await db.scalars(select(Message.id).where(Message.text == DRAFT)))) == count
 

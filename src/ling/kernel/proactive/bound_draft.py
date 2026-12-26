@@ -33,6 +33,7 @@ from ling.domains.proactive.draft import (
 )
 from ling.domains.proactive.service import ShareDecision
 from ling.domains.proactive.sources import (
+    CONTACT_DECLINED,
     REASON_ACTIVITY_DONE,
     REASON_COMMITMENT_DUE,
     REASON_INTENT_DUE,
@@ -309,7 +310,7 @@ async def _generate(
         block = ShareDecision("暂未取得有效的联系决定，稍后重新考虑")
     if not block and not writing:
         decline = {
-            "pass": "角色选择这次不联系",
+            "pass": CONTACT_DECLINED,
             "invalid": "未取得有效联系决定或可分享的内容",
         }.get(choice.decision) if choice else None
         async with session_scope() as session:

@@ -5,7 +5,11 @@ from __future__ import annotations
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from ling.domains.proactive.sources import REASON_SCHEDULE_CONTACT, private_followup
+from ling.domains.proactive.sources import (
+    CONTACT_DECLINED,
+    REASON_SCHEDULE_CONTACT,
+    private_followup,
+)
 from ling.infra.models import (
     DeliveryReceiptRow,
     Message,
@@ -16,6 +20,7 @@ from ling.infra.models import (
 
 _PARTICIPANT_VISIBILITY = ("subject_private", "public")
 _SAFE_TERMINAL_REASONS = frozenset({
+    CONTACT_DECLINED,
     "没有可投递的 Web 会话",
     "没有可投递的私聊会话",
     "机会已过期（时效性）",
@@ -96,11 +101,13 @@ async def recent_opportunities(
     for row in rows:
         receipt = receipts.get(row.id)
         reason = row.reason
+        needs_review = False
         if row.reason_code == REASON_SCHEDULE_CONTACT:
             reason = "日程里的私聊打算"
         elif private_followup(row) and (preview_ids is None or row.id not in preview_ids):
             # Keep the actual outcome, not a quotation from an unverified conversation.
             reason = ""
+            needs_review = row.state in {"candidate", "drafting", "bound_candidate"} and receipt is None
         acknowledgement = None
         if row.acknowledged_message_id is not None:
             message = await session.get(Message, row.acknowledged_message_id)
@@ -114,6 +121,7 @@ async def recent_opportunities(
             "opportunity_id": row.id,
             "kind": row.kind,
             "reason": reason,
+            **({"preview_unavailable": True} if needs_review else {}),
             "reason_code": row.reason_code,
             "has_source": row.source_event_id is not None,
             **({

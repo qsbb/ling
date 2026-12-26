@@ -1403,6 +1403,7 @@ async def list_proactive(
                 "draft_available": o.draft_text is not None,
                 "draft_state": o.draft_state,
                 "draft_origin": o.draft_origin,
+                **({"reconsider_at": o.reconsider_at.isoformat()} if o.reconsider_at else {}),
                 "output_modality": o.output_modality,
                 "expires_at": o.expires_at.isoformat(),
             }

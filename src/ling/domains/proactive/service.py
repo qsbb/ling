@@ -44,6 +44,7 @@ class OpportunityView:
     visibility: str = "subject_private"
     draft_state: str | None = None
     draft_origin: str | None = None
+    reconsider_at: datetime | None = None
 
 
 @dataclass
@@ -449,9 +450,20 @@ class ProactivityService:
 
     @staticmethod
     def _view(row: ProactiveOpportunity, *, draft_state: str | None = None) -> OpportunityView:
+        from ling.domains.proactive.sources import CONTACT_DEFERRED, private_followup
+
         expires = row.expires_at
         if expires.tzinfo is None:
             expires = expires.replace(tzinfo=UTC)
+        # not_before also schedules retries, holds and the initial handoff.
+        reconsider_at = None
+        if (
+            row.state == "candidate" and draft_state is None and row.draft_text is None
+            and not row.delivery_operation_id and private_followup(row)
+            and row.last_gate_allowed is False and row.last_gate_reasons == [CONTACT_DEFERRED]
+            and row.last_gate_at and row.not_before and row.last_gate_at < row.not_before < expires
+        ):
+            reconsider_at = row.not_before
         return OpportunityView(
             opportunity_id=row.id,
             subject_id=row.subject_id,
@@ -463,6 +475,7 @@ class ProactivityService:
             output_modality=row.output_modality,
             visibility=row.visibility,
             draft_state=draft_state,
+            reconsider_at=reconsider_at,
             draft_origin=("bound" if draft_state == "ready" else "unknown")
             if row.draft_text is not None else None,
         )

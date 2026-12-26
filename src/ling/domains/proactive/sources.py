@@ -40,6 +40,7 @@ RECONSIDER_AT_DUE = (REASON_ACTIVITY_DONE, REASON_SCHEDULE_CONTACT)
 # Existing opportunities persist this exact outcome in last_gate_reasons.
 # A delivery pause or an unavailable model must never be mistaken for a choice.
 CONTACT_DEFERRED = "角色选择稍后再考虑联系"
+CONTACT_DECLINED = "角色选择这次不联系"
 
 
 def private_followup(row: ProactiveOpportunity) -> bool:

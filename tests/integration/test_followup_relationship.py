@@ -184,6 +184,8 @@ async def test_preview_rechecks_the_draft_without_delivering_or_retiring_it(conv
             assert response.status_code == 200
             assert (WORDS in response.text) == visible
             assert bool(response.json()["pending"]) == visible
+            [record] = response.json()["recent"]
+            assert bool(record.get("preview_unavailable")) == (not visible)
             assert DETAIL not in str(response.json()["recent"])
 
     await check(True)
@@ -214,6 +216,55 @@ async def test_preview_rechecks_the_draft_without_delivering_or_retiring_it(conv
         assert not row.delivery_operation_id and not row.sent_at
         assert not await db.scalar(select(Message.id).where(Message.text == WORDS))
     assert len(model.decisions) == len(model.expressions) == 1
+
+
+@pytest.mark.parametrize("choice", ["wait", "skip", "invalid"])
+async def test_distinguish_choosing_to_wait_from_a_retry_or_giving_up(conversation, monkeypatch, choice):
+    chat = conversation
+    client = chat.env.client
+    assert (await save(client, chat.url, DETAIL)).status_code == 200
+    await _wish(chat)
+    await _handoff(chat, monkeypatch)
+    model = Model(choice=json.dumps({"decision": choice, "after_minutes": 20}) if choice == "wait" else choice,
+                  words=WORDS)
+    monkeypatch.setattr(worker, "_MEMORY_ROUTER", model)
+    await worker.handle_proactive_draft({})
+
+    async def inspect():
+        response = await client.get("/v1/proactive")
+        assert response.status_code == 200
+        body = response.json()
+        assert DETAIL not in str(body["recent"])
+        [record] = body["recent"]
+        return body["pending"], record
+
+    pending, record = await inspect()
+    assert not record["web_saved"] and not record["receipt"]
+    assert len(model.decisions) == 1 and not model.expressions
+    if choice == "skip":
+        assert not pending and record["state"] == "rejected"
+        assert record["terminal_reason"] == "角色选择这次不联系"
+        return
+    [item] = pending
+    assert record["state"] == "candidate" and not item["draft_available"]
+    assert not record["terminal_reason"] and not item["draft_text"]
+    if choice == "invalid":
+        assert not item.get("reconsider_at")
+        assert "暂未取得有效的联系决定" in str(record["gate"]["reasons"])
+        return
+    later = chat.now + timedelta(minutes=20)
+    assert item["reconsider_at"] == later.isoformat()
+    assert await inspect() == (pending, record)
+    _at(monkeypatch, chat, later)
+    model.choice = "draft"
+    await worker.handle_proactive_draft({})
+    pending, _ = await inspect()
+    [item] = pending
+    assert not item.get("reconsider_at") and item["draft_text"] == WORDS
+    await worker.handle_proactive_dispatch({})
+    pending, record = await inspect()
+    assert not pending and record["web_saved"] and record["state"] == "sent"
+    assert len(model.decisions) == 2 and len(model.expressions) == 1
 
 
 async def test_a_vague_draft_does_not_bypass_a_boundary_on_the_original_topic(conversation, monkeypatch):
