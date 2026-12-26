@@ -4487,6 +4487,7 @@ class TurnCoordinator:
                             conversation.session, self._settings or get_settings(), turn_id=turn_id,
                             window_id=window_id, subject_id=subject_id, generation=source_generation,
                             source_id=self._poll_target_message_id,
+                            observed_setting=next((r for r in context_sources if r.startswith("relationship_setting:")), None),
                         )
             except Exception as exc:
                 logger.warning("本群旁听回顾未登记 type=%s", type(exc).__name__)
@@ -4504,6 +4505,7 @@ class TurnCoordinator:
                             conversation.session, self._settings or get_settings(), turn_id=turn_id,
                             window_id=window_id, subject_id=subject_id, user_text=user_text,
                             generation=source_generation,
+                            observed_setting=next(iter(context_sources), None),
                         )
                 except Exception as exc:
                     logger.warning("本次沉默回顾未登记 type=%s", type(exc).__name__)

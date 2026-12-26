@@ -15,7 +15,12 @@ from ling.api.guards import OwnerAuth, OwnerWriteAction
 from ling.contracts.v1 import ErrorCode
 from ling.domains.group_audience import group_address as address
 from ling.domains.group_audience import group_receiver_version
-from ling.domains.relationship.settings import current_setting, group_windows, matches_group
+from ling.domains.relationship.settings import (
+    current_setting,
+    group_windows,
+    matches_group,
+    retire_reappraisals,
+)
 from ling.infra.memory_privacy import has_open_purge
 from ling.infra.models import NaturalPersonProfile, RelationshipSetting, Subject, Window
 from ling.infra.security import new_id
@@ -107,10 +112,15 @@ async def _setting(session: DbSession, actor: str, kind: Kind, target: str, body
         before = view()
         if before["revision"] != body.revision:
             raise _conflict()
-        if not row:
+        if row:
+            if (row.relationship, row.impression) == (body.relationship, body.impression):
+                return before
+            await retire_reappraisals(session, row)
+        else:
             if not (body.relationship or body.impression):
                 return before
             if retired:
+                await retire_reappraisals(session, retired)
                 await session.delete(retired)
                 await session.flush()
             row = RelationshipSetting(

@@ -4,6 +4,7 @@ from sqlalchemy import and_, cast, delete, or_, update
 from sqlalchemy.dialects.postgresql import JSONB, array
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from ling.domains.relationship.service import GROUP_REVIEWS, PERSONAL_REVIEWS
 from ling.infra.models import RelationshipEvent, RelationshipPreference
 
 
@@ -21,7 +22,7 @@ async def redact_notes(
         or_(
             and_(RelationshipEvent.subject_id == subject_id, RelationshipEvent.turn_id == turn_id),
             and_(
-                RelationshipEvent.kind.in_(("subjective_view", "group_view", "personal_habit", "group_habit")),
+                RelationshipEvent.kind.in_((*PERSONAL_REVIEWS, *GROUP_REVIEWS)),
                 cast(RelationshipEvent.source_event_ids, JSONB).has_any(array(refs)),
             ),
         ),

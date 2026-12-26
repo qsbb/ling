@@ -25,6 +25,8 @@ EVENT_EFFECTS = frozenset({
 })
 
 AMBIGUOUS_ORIGINS = {Origin.model_inference}
+PERSONAL_REVIEWS = ("subjective_view", "personal_habit", "personal_reappraisal")
+GROUP_REVIEWS = ("group_view", "group_habit", "group_reappraisal")
 
 
 @dataclass(frozen=True)
@@ -113,7 +115,7 @@ class RelationshipService:
         ``origin=model_inference`` 或缺少证据的事件**不改变投影**：
         模型推测不能改写关系。这是确定性规则，不由模型决定。
         """
-        if kind in {"subjective_view", "group_view", "personal_habit", "group_habit"}:
+        if kind in PERSONAL_REVIEWS or kind in GROUP_REVIEWS:
             if origin != Origin.model_inference or apply_to_projection or not turn_id:
                 raise ValueError("主观关系回顾必须关联原轮次，不得改动关系分数")
         elif kind not in EVENT_EFFECTS:

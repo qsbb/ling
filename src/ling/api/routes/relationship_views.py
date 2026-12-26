@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from fastapi import APIRouter, Request
+from fastapi import APIRouter, Request, Response
 from sqlalchemy import or_, select
 
 from ling.api.deps import ConfigDep, DbSession, SettingsDep
@@ -10,11 +10,13 @@ from ling.api.errors import LingError, not_found
 from ling.api.guards import OwnerAuth, OwnerWriteAction
 from ling.contracts.v1 import ErrorCode
 from ling.domains.relationship.concepts import display_revision
+from ling.domains.relationship.service import GROUP_REVIEWS, PERSONAL_REVIEWS
 from ling.infra.models import Message, RelationshipEvent, Subject, Turn, Window, utcnow
 from ling.infra.security import new_id
 from ling.kernel import relationship_review as review
 from ling.kernel.forget_source import apply_source_forget
 from ling.kernel.group_history import verified_history
+from ling.kernel.relationship_setting import background
 from ling.settings.window_policy import locked_window_policy
 
 router = APIRouter(prefix="/relationship/reflections")
@@ -53,9 +55,16 @@ async def _load(
     learned = await review.habits(
         session, window=window, subject_id=subject, view=latest, policy=policy, group_sources=sources, local=True, limit=None,
     )
-    if not latest.note and not learned:
+    setting = await background(session, actor_id=window.actor_id, window_id=window.id, subject_id=subject, group=group)
+    later = await review.reappraisal(
+        session, window=window, subject_id=subject, view=latest, setting=setting,
+        policy=policy, group_sources=sources, local=True,
+    ) if setting else None
+    if not latest.note and not learned and not later:
         return []
     current_ids = {h.event_id for h in learned}
+    if later:
+        current_ids.add(later.event_id)
     if latest.note:
         current_ids.add(latest.event_id)
     heads = list(await session.scalars(select(RelationshipEvent).where(
@@ -68,7 +77,22 @@ async def _load(
     history = list(await session.scalars(review.events(window, subject, group=group).limit(20))) if latest.note else []
     if history and history[0].id != latest.event_id:
         return []
-    entries = [*heads, *history[1:]]
+    earlier = history[1:]
+    if later and setting:
+        event = RelationshipEvent
+        lineage = await session.scalars(select(event).where(
+            event.actor_id == window.actor_id, event.subject_id == (window.id if group else subject),
+            event.kind == ("group_reappraisal" if group else "personal_reappraisal"),
+            event.source_event_ids[3].as_string() == f"window:{window.id}",
+            event.source_event_ids[5].as_string() == setting.binding,
+        ).order_by(event.occurred_at.desc(), event.id.desc()).limit(20))
+        for row in lineage:
+            if row.note == "{}" or tuple(row.source_event_ids[:3]) != latest.refs[:3]:
+                break
+            if row.id != later.event_id:
+                earlier.append(row)
+        earlier.sort(key=lambda e: (e.occurred_at, e.id), reverse=True)
+    entries = [*heads, *earlier[:19]]
     versions = []
     for row in entries:
         refs = tuple(row.source_event_ids)
@@ -84,10 +108,16 @@ async def _load(
             if row.id in current_ids:
                 return []
             continue
+        content = display_revision(row.note)
+        if setting and row.kind in ("personal_reappraisal", "group_reappraisal"):
+            content = {"nodes": [], "starting_point": {
+                "relationship": setting.relationship, "impression": setting.impression,
+                "message_ids": [msg.id for msg in messages], **content,
+            }}
         versions.append({
             "revision": row.id, "created_at": row.occurred_at.isoformat(),
             "reason": "reread" if "reason:reread" in refs else "exchange",
-            **display_revision(row.note),
+            **content,
             "evidence": [{
                 "message_id": msg.id, "window_id": window.id,
                 "speaker": "Ling" if msg.role == "actor" else ("群成员" if group else "我"),
@@ -104,14 +134,18 @@ async def _load(
         merged["nodes"] = [node for v in active for node in v["nodes"]]
         merged["evidence"] = list({e["message_id"]: e for v in active for e in v["evidence"]}.values())
         merged["change"] = "；".join(v["change"] for v in active if v.get("change"))
+        for item in active:
+            if "starting_point" in item:
+                merged["starting_point"] = item["starting_point"]
         return [merged, *versions[len(heads):]]
     return versions
 
 
 @router.get("")
 async def scopes(
-    request: Request, auth: OwnerAuth, session: DbSession, settings: SettingsDep, config: ConfigDep,
+    request: Request, response: Response, auth: OwnerAuth, session: DbSession, settings: SettingsDep, config: ConfigDep,
 ) -> dict:
+    response.headers["Cache-Control"] = "no-store"
     subject = auth.user.subject_id
     person = await session.get_one(Subject, subject)
     # Limit lookups to windows with an actual revision, including pre-upgrade notes.
@@ -120,8 +154,8 @@ async def scopes(
         or_(Turn.window_id == Window.id,
             RelationshipEvent.source_event_ids[3].as_string() == "window:" + Window.id),
         or_(
-            (RelationshipEvent.kind.in_(("subjective_view", "personal_habit"))) & (RelationshipEvent.subject_id == subject),
-            (RelationshipEvent.kind.in_(("group_view", "group_habit"))) & (RelationshipEvent.subject_id == Window.id),
+            (RelationshipEvent.kind.in_(PERSONAL_REVIEWS)) & (RelationshipEvent.subject_id == subject),
+            (RelationshipEvent.kind.in_(GROUP_REVIEWS)) & (RelationshipEvent.subject_id == Window.id),
         ),
     ).exists()
     results = []
@@ -157,9 +191,10 @@ async def _detail(
 
 @router.get("/{scope_id}")
 async def detail(
-    scope_id: str, request: Request, auth: OwnerAuth, session: DbSession,
+    scope_id: str, request: Request, response: Response, auth: OwnerAuth, session: DbSession,
     settings: SettingsDep, config: ConfigDep,
 ) -> dict:
+    response.headers["Cache-Control"] = "no-store"
     _, items = await _detail(scope_id, request, session, config, settings.actor_id, auth.user.subject_id)
     return {"scope_id": scope_id, "current": items[0], "history": items[1:], "can_clear": True}
 

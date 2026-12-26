@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
+from functools import partial
 
 from sqlalchemy import func, select
 from sqlalchemy.dialects.postgresql import insert
@@ -30,6 +31,7 @@ from ling.infra.models import (
     utcnow,
 )
 from ling.infra.security import SecretBox, new_id
+from ling.kernel import relationship_reappraisal as reappraisal
 from ling.kernel import relationship_review as review
 from ling.kernel.group_history import verified_history
 from ling.kernel.reflection import (
@@ -66,10 +68,10 @@ async def offer(
     db: AsyncSession, *, cfg: EffectiveConfig, window: Window, subject_id: str,
     turn: Turn, source: Message, previous: review.Reflection,
     collective: review.Reflection | None = None, reply_id: str | None = None, poll: bool = False,
-    observed_group: str | None = None,
+    observed_group: str | None = None, compare_setting: bool = False, observed_setting: str | None = None,
 ) -> None:
     """A silent decision has an observed input but no invented actor reply."""
-    if cfg.reflection_mode not in ({"explicit"} if reply_id else {"explicit", "follow"}):
+    if cfg.reflection_mode not in ({"explicit"} if reply_id and not compare_setting else {"explicit", "follow"}):
         return
     if cfg.model_routing.reflection_daily_limit <= 0 or not await matches_attempt(db, turn, cfg):
         return
@@ -88,6 +90,8 @@ async def offer(
             "subject_id": subject_id, "source_id": source.id, "reply_id": reply_id,
             "poll": poll, "revision": cfg.revision, "expected": _heads(previous, collective),
             **({"observed_group": observed_group} if observed_group else {}),
+            **({"compare_setting": True} if compare_setting else {}),
+            **({"observed_setting": observed_setting} if observed_setting and not reply_id else {}),
         },
     ))
 
@@ -110,12 +114,23 @@ class Material:
     reply: Message | None = field(compare=False)
     shared: frozenset[str] = field(compare=False)
     recalled: tuple[review.Reflection, ...] = ()
+    starting: reappraisal.StartingPoint | None = None
 
     @property
     def group_silence(self) -> bool:
         return self.group and self.reply_text is None
 
     def prompt(self, *, lookup: bool) -> tuple[str, dict]:
+        if self.starting:
+            instruction, origin = self.starting.prompt(group=self.group)
+            target = self.collective if self.group else self.personal
+            return instruction, {
+                **origin,
+                "这次的你": self.persona,
+                "独立于起点的看法": target.note if target else "",
+                "一位成员的本群发言" if self.group else "这位发言人的原话": self.source_text[:3000],
+                **({"实际选择": "我看过这条消息并选择沉默，没有发送回复。"} if self.reply_text is None else {}),
+            }
         if self.group_silence:
             return (
                 "回看你在这个群的感受，可以保留疑问、例外或改变看法。一个人不能代表全群。"
@@ -165,6 +180,11 @@ class Material:
 def conclusion(answer: dict, material: Material) -> tuple[str, review.Revision | None]:
     if set(answer) == {"outcome"} and answer["outcome"] in ("pass", "keep"):
         return answer["outcome"], None
+    if material.starting:
+        edit = reappraisal.parse(answer, group=material.group)
+        if not edit:
+            raise ReflectionFailure("invalid")
+        return "revise", edit
     if material.group_silence and set(answer) != {"group_relationship"}:
         raise ReflectionFailure("invalid")
     question = set(answer) == {"outcome", "text"} and answer["outcome"] == "question"
@@ -239,7 +259,7 @@ async def _load(
     persona_id = snapshot.resolved.persona_id.value or ""
     if (
         config.revision != payload["revision"] or config.reflection_mode not in {"follow", "explicit"}
-        or (payload["reply_id"] and config.reflection_mode != "explicit")
+        or (payload["reply_id"] and config.reflection_mode != "explicit" and not payload.get("compare_setting"))
         or not await matches_attempt(db, turn, config)
     ):
         return None
@@ -249,6 +269,7 @@ async def _load(
         observed = await _group_observation(
             db, window=window, turn=turn, subject_id=subject, source_id=payload["source_id"],
             config=config, persona_id=persona_id, poll=payload["poll"],
+            observed_setting=payload.get("observed_setting"),
         )
         if not observed:
             return None
@@ -301,17 +322,35 @@ async def _load(
     if poll and source.id not in shared:
         refs.append(f"poll:{source.id}")
     reply = None
+    starting = None
     if payload["reply_id"]:
         reply = await db.scalar(select(Message).where(
             Message.id == payload["reply_id"], Message.window_id == window.id,
             Message.turn_id == turn.id, completed_actor_message(group_sources=shared),
         ))
         if reply is None:
-            if not await db.scalar(select(Message.id).where(
-                Message.id == payload["reply_id"], Message.window_id == window.id,
-                Message.turn_id == turn.id, review.authored_receipt(),
-            )):
+            receipt = await reappraisal.receipt_for_turn(db, window=window, turn_id=turn.id, reply_id=payload["reply_id"])
+            if not receipt:
                 return None
+            target = collective if group else previous
+            if target:
+                starting = await reappraisal.starting_point(
+                    db, window=window, subject_id=subject, view=target, observed=receipt.context_sources or (),
+                    policy=config.memory, group_sources=shared, local=poll,
+                )
+            if starting and collective:
+                if await db.scalar(review.events(window, subject, group=True).where(
+                    RelationshipEvent.note == "{}", RelationshipEvent.occurred_at >= source.created_at,
+                ).limit(1)):
+                    return None
+                # A collective interpretation sees no personal card. Keep only
+                # this speaker's proof and the shared collective's dependencies.
+                refs = [
+                    *collective.refs, f"message:{source.id}",
+                    *(r for r in previous.refs if r == f"member:{subject}" or r.startswith(f"epoch:{subject}:")),
+                ]
+                if poll and source.id not in shared:
+                    refs.append(f"poll:{source.id}")
         else:
             refs.append(f"message:{reply.id}")
         for ref in (reply.context_sources or [] if reply else []):
@@ -323,7 +362,18 @@ async def _load(
         Message.turn_id == turn.id, Message.role == "actor", Message.text != "",
     ).limit(1)):
         return None
+    elif payload.get("observed_setting"):
+        starting = await reappraisal.starting_point(
+            db, window=window, subject_id=subject, view=previous, policy=config.memory,
+            observed=(payload["observed_setting"],),
+        )
 
+    if starting and starting.previous:
+        refs.extend(starting.previous.refs[6:])
+    if payload.get("compare_setting") and not starting:
+        return None
+    if expected and expected.starting != starting:
+        return None
     recalled = await review.recalled_habits(
         db, window=window, subject_id=subject, reply=reply, policy=config.memory, personal=previous,
         collective=collective, group_sources=shared, local=poll,
@@ -331,10 +381,13 @@ async def _load(
     for habit in recalled:
         refs.extend(r for r in habit.refs if r.startswith(("member:", "epoch:", "poll:")))
     # Verify the first input *before* using a question derived from it.
-    if not await review.evidence(
+    verified = await review.evidence(
         db, window=window, subject_id=subject, refs=tuple(refs), policy=config.memory,
         group_sources=shared, local=poll,
-    ):
+    )
+    # Workers can receive a delayed turn after the next correction has already
+    # informed the active view. Compare original utterances, not task order.
+    if not verified or (starting and any(m.role == "user" and m.sequence > source.sequence for m in verified)):
         return None
     persona = await reflection_persona(db, persona_id, group=group)
     # None denotes actual silence. Empty text means a reply was delivered,
@@ -364,7 +417,7 @@ async def _load(
             return None
     return Material(
         previous, collective, persona_id, persona, source.text, reply_text,
-        group, tuple(dict.fromkeys(refs)), originals, config, window, source, reply, shared, recalled,
+        group, tuple(dict.fromkeys(refs)), originals, config, window, source, reply, shared, recalled, starting,
     )
 
 
@@ -394,6 +447,14 @@ async def run(
             IdempotencyKey.result_ref == "queued",
         ).with_for_update())
 
+    async def recheck(expected: Material) -> None:
+        # A provider may wait for capacity after the job was loaded.
+        async with session_scope() as session:
+            if not await ticket(session) or await _load(
+                session, payload, settings, connector, expected=expected,
+            ) != expected:
+                raise ReflectionFailure("source_changed")
+
     material = None
     query = ""
     edit = None
@@ -417,11 +478,16 @@ async def run(
                 task.result_ref = "budget"
                 return
             material = candidate
+
         try:
             prompt, observation = material.prompt(lookup=attempt == 0)
             async with track_calls("reflection", payload["turn_id"], attempt=payload["attempt"]):
-                answer = await request_reflection(router, material.config, prompt=prompt, observation=observation)
-            if not material.group_silence and not attempt and set(answer) == {"outcome", "query"} and answer["outcome"] == "lookup":
+                answer = await request_reflection(
+                    router, material.config, prompt=prompt, observation=observation,
+                    recheck_authorization=partial(recheck, material) if material.starting else None,
+                )
+            if (not material.group_silence and not material.starting and not attempt
+                    and set(answer) == {"outcome", "query"} and answer["outcome"] == "lookup"):
                 query = answer["query"]
                 if not isinstance(query, str) or not query.strip() or len(query) > 320 or not query.isprintable():
                     raise ReflectionFailure("invalid")
@@ -438,7 +504,10 @@ async def run(
     subject = payload["subject_id"]
     async with session_scope() as db:
         await db.execute(select(Subject.id).where(
-            Subject.id.in_(review.contributors(subject, material.personal, material.collective, *material.recalled)),
+            Subject.id.in_(review.contributors(
+                subject, material.personal, material.collective, *material.recalled,
+                material.starting.previous if material.starting else None,
+            )),
         ).order_by(Subject.id).with_for_update())
         if not (task := await ticket(db)):
             return
@@ -453,6 +522,16 @@ async def run(
             return
         task.result_ref = status
         if not edit:
+            return
+        if live.starting:
+            prior = live.starting.previous
+            if edit.note == (prior.note if prior else "{}"):
+                task.result_ref = "keep"
+                return
+            await live.starting.record(
+                db, window=live.window, subject_id=subject, task_id=payload["turn_id"], note=edit.note,
+                refs=live.references, reason="exchange",
+            )
             return
         before = live.collective if edit.group else live.personal
         if not before or edit.note == (before.note or "{}"):
@@ -480,7 +559,7 @@ async def run(
 
 async def _group_observation(
     db: AsyncSession, *, window: Window, turn: Turn, subject_id: str, source_id: str,
-    config: EffectiveConfig, persona_id: str, poll: bool,
+    config: EffectiveConfig, persona_id: str, poll: bool, observed_setting: str | None = None,
 ) -> tuple[Material, str] | None:
     """A viewed bubble is local evidence only. Never load a member profile, private intent or lookup."""
     from ling.domains.attention.participation import group_binding
@@ -515,12 +594,18 @@ async def _group_observation(
     # Keep the group audience and the contributor's consent proof. A local
     # observation always needs the original, even after a later revision.
     speaker = review.Reflection("", (*collective.refs[:4], *access[1]))
+    starting = await reappraisal.starting_point(
+        db, window=window, subject_id=subject_id, view=collective, policy=config.memory,
+        observed=(observed_setting,), local=True,
+    ) if observed_setting else None
     refs = tuple(dict.fromkeys((
         *speaker.refs, *collective.refs[4:], f"message:{source.id}", f"poll:{source.id}",
+        *(starting.previous.refs[6:] if starting and starting.previous else ()),
     )))
-    if not await review.evidence(
+    verified = await review.evidence(
         db, window=window, subject_id=subject_id, refs=refs, policy=config.memory, local=True,
-    ):
+    )
+    if not verified or (starting and any(m.role == "user" and m.sequence > source.sequence for m in verified)):
         return None
     text = _label(source.text, 480)
     if not text.strip():
@@ -528,13 +613,13 @@ async def _group_observation(
     persona = await reflection_persona(db, persona_id, group=True)
     return Material(
         speaker, collective, persona_id, persona, text, None, True, refs, (),
-        config, window, source, None, frozenset(),
+        config, window, source, None, frozenset(), starting=starting,
     ), _digest((binding, source.id, subject_id, source.seen_at.isoformat(), text, persona))
 
 
 async def offer_group_silence(
     db: AsyncSession, settings: Settings, *, turn_id: str, window_id: str, subject_id: str,
-    generation: int | None, source_id: str | None = None,
+    generation: int | None, source_id: str | None = None, observed_setting: str | None = None,
 ) -> None:
     """Only for an explicit silent choice on one original actually shown in this turn."""
     turn = await db.get(Turn, turn_id)
@@ -563,19 +648,20 @@ async def offer_group_silence(
         source_id = ids[0]
     observed = await _group_observation(
         db, window=window, turn=turn, subject_id=subject_id, source_id=source_id, config=config,
-        persona_id=snapshot.resolved.persona_id.value or "", poll=poll,
+        persona_id=snapshot.resolved.persona_id.value or "", poll=poll, observed_setting=observed_setting,
     )
     if observed:
         material, binding = observed
         await offer(
             db, cfg=config, window=window, turn=turn, subject_id=subject_id, source=material.source,
             previous=material.personal, collective=material.collective, poll=poll, observed_group=binding,
+            observed_setting=observed_setting,
         )
 
 
 async def offer_silence(
     db: AsyncSession, settings: Settings, *, turn_id: str, window_id: str, subject_id: str,
-    user_text: str, generation: int | None,
+    user_text: str, generation: int | None, observed_setting: str | None = None,
 ) -> None:
     """Only called for a model's private, observed choice. Never infer this from a missing reply."""
     turn = await db.get(Turn, turn_id)
@@ -609,5 +695,5 @@ async def offer_silence(
     if previous:
         await offer(
             db, cfg=snapshot.config, window=window, subject_id=subject_id, turn=turn,
-            source=sources[0], previous=previous,
+            source=sources[0], previous=previous, observed_setting=observed_setting,
         )

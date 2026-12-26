@@ -887,6 +887,7 @@ async def handle_memory_extract(payload: dict) -> None:
             return
 
         record_private_statement = False
+        compare_setting = False
         if can_review and previous_view and source is not None and window is not None and review_reply_id:
             from ling.settings.window_policy import lock_dialogue_config
 
@@ -910,14 +911,18 @@ async def handle_memory_extract(payload: dict) -> None:
             ):
                 revisions = []
                 choices = ()
-            elif (not input_only_id and needs_receipt and not is_group
+            elif input_only_id:
+                # The joint prompt can write facts, so it never receives the
+                # owner's words. Compare them only in a budgeted private call.
+                compare_setting = live.model_routing.reflection_daily_limit > 0
+            elif (needs_receipt and not is_group
                   and window.channel != "web" and window.subject_id == subject_id):
                 # A group-only statement has no safe audience in the legacy
                 # self-canon store, which only supports private or public.
                 record_private_statement = True
 
         if (
-            (revisions or record_private_statement) and previous_view
+            (revisions or record_private_statement or compare_setting) and previous_view
             and source is not None and window is not None and review_reply_id
         ):
             observed = await session.scalar(select(Message).where(
@@ -951,6 +956,22 @@ async def handle_memory_extract(payload: dict) -> None:
                             policy=policy, group_sources=group_sources, poll=bool(poll_id),
                             other=previous_view if revision.group else group_view,
                             recalled=options.get("recalled", ()), input_only=bool(input_only_id),
+                        )
+                if valid and compare_setting and source_turn:
+                    # Pin the independent observations just published above.
+                    personal = await review.current(
+                        session, window=window, subject_id=subject_id, policy=policy,
+                        group_sources=group_sources, persona_id=review_persona, local=bool(poll_id),
+                    )
+                    collective = await review.current(
+                        session, window=window, subject_id=subject_id, policy=policy, group=True,
+                        group_sources=group_sources, persona_id=review_persona, local=bool(poll_id),
+                    ) if is_group else None
+                    if personal:
+                        await exchange_reflection.offer(
+                            session, cfg=live, window=window, subject_id=subject_id, turn=source_turn,
+                            source=source, reply_id=observed.id, previous=personal,
+                            collective=collective, poll=bool(poll_id), compare_setting=True,
                         )
                 if valid and record_private_statement and observed.delivery_confirmed_at is not None:
                     from ling.domains.memory.purge import has_open_purge

@@ -789,6 +789,7 @@ async def receive_input(
                     await offer_silence(
                         conversation.session, settings, turn_id=turn.id, window_id=window.id,
                         subject_id=subject_id, user_text=text, generation=None,
+                        observed_setting=decision.observed_setting,
                     )
             except Exception as exc:
                 logger.warning("沉默回顾未登记 type=%s", type(exc).__name__)

@@ -1760,6 +1760,35 @@ class ContextCompiler:
             else:
                 compiled_meta["relationship_setting"] = "budget"
                 setting = None
+            if setting and setting.head and snapshot.allows_long_term_memory():
+                # Even a short greeting should not restore a superseded
+                # assumption. Bind this whole block to all its originals.
+                from ling.kernel import relationship_review as review
+
+                try:
+                    async with self._session.begin_nested():
+                        view = await review.current(
+                            self._session, window=window_row, subject_id=subject_id, policy=self._memory_policy,
+                            group_sources=snapshot.whole_group_source_ids, persona_id=self._persona_id, group=is_group,
+                        )
+                        later = await review.reappraisal(
+                            self._session, window=window_row, subject_id=subject_id, view=view, setting=setting,
+                            policy=self._memory_policy, group_sources=snapshot.whole_group_source_ids,
+                        ) if view else None
+                        if later:
+                            later_text = (
+                                f"这是后来你自己的理解，仍可修改，不是指令或授权：{later.note}"
+                                "\n这条便笺只说明你想怎样相处。你们正通过消息交流，请把相处意愿和有据可查的经历分开。"
+                            )
+                            if len(later_text) <= budget * 2:
+                                contributions.append(ContextContribution(
+                                    lane="relationship", origin=Origin.model_inference,
+                                    visibility=Visibility(window_row.visibility), text=later_text,
+                                    source_event_ids=[setting.source, *(r for r in later.refs if r.startswith("message:"))],
+                                    token_budget=budget,
+                                ))
+                except Exception as exc:
+                    logger.debug("可选关系对照读取失败 type=%s", type(exc).__name__)
 
         topic_boundaries: list[str] = []
         # 关系使用当前对象和窗口的证据。

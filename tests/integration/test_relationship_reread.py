@@ -22,12 +22,18 @@ from tests.integration.test_relationship_reflection import extractor as extracto
 pytestmark = pytest.mark.w0_web
 
 
-@pytest.mark.parametrize("action", ["reread", "rest", "revoked", "keep", "pass", "empty"])
+@pytest.mark.parametrize("action", ["reread", "rest", "revoked", "keep", "pass", "empty", "preset", "edit"])
 async def test_role_chooses_whether_to_reconsider_and_cannot_revive_a_source(
     logged_in, extractor, monkeypatch, action,
 ):
     await publish(logged_in.client, {"profiles": [{"profile": "memory.extract", **target("memorize")}]})
     window = (await logged_in.client.post("/v1/sessions", json={"title": "校稿"})).json()["session_id"]
+    from tests.integration.test_relationship_settings import BASE, RELATION, save
+
+    preset = action in {"preset", "edit"}
+    url = BASE + "person/" + logged_in.subject_id
+    if preset:
+        assert (await save(logged_in.client, url, RELATION)).status_code == 200
     packet = await _packet(logged_in, window, "我们一起看了河岸那段")
     extractor.answer = '[{"relationship":{"view":"我愿意请她校对"}}]'
     await worker.handle_memory_extract(packet)
@@ -71,7 +77,12 @@ async def test_role_chooses_whether_to_reconsider_and_cannot_revive_a_source(
                     async with session_scope() as db:
                         row = await db.scalar(select(Message).where(Message.role == "user"))
                         row.recalled_at = utcnow()
-                assert "不用打分" in prompt and "uncertainty" in prompt
+                if preset:
+                    assert RELATION in prompt and RELATION not in str(extractor.seen)
+                    if action == "edit":
+                        assert (await save(logged_in.client, url, "换了设定")).status_code == 200
+                else:
+                    assert "不用打分" in prompt and "uncertainty" in prompt
                 if action in {"keep", "pass"}:
                     answer = {"outcome": action}
                 else:
@@ -85,6 +96,7 @@ async def test_role_chooses_whether_to_reconsider_and_cannot_revive_a_source(
         assert set(await db.scalars(select(Message.id))) == ids
         result = await db.scalar(select(IdempotencyKey.result_ref).where(IdempotencyKey.scope == solitude.TRIGGER))
         assert result == {"rest": None, "revoked": "source_changed", "reread": "revision",
+                          "preset": "revision", "edit": "source_changed",
                           "empty": "invalid_response"}.get(action, action)
         revisions = list(await db.scalars(select(RelationshipEvent).where(
             RelationshipEvent.kind == "subjective_view", RelationshipEvent.id != before.id,
@@ -96,3 +108,10 @@ async def test_role_chooses_whether_to_reconsider_and_cannot_revive_a_source(
             assert f"parent:{before.id}" in new.source_event_ids
         else:
             assert not revisions
+        dependent = await db.scalar(select(RelationshipEvent).where(
+            RelationshipEvent.kind == "personal_reappraisal",
+        ))
+        if action == "preset":
+            assert dependent and "不同意见" in dependent.note and "reason:reread" in dependent.source_event_ids
+        else:
+            assert not dependent

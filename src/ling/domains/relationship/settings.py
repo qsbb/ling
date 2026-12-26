@@ -2,12 +2,22 @@
 
 from __future__ import annotations
 
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ling.domains.group_audience import group_address as address
 from ling.domains.group_audience import group_receiver_version
-from ling.infra.models import ConnectorInstance, RelationshipSetting, Window
+from ling.infra.models import ConnectorInstance, RelationshipEvent, RelationshipSetting, Window
+
+
+async def retire_reappraisals(session: AsyncSession, setting: RelationshipSetting) -> None:
+    """Retire only interpretations that read this version of this starting point."""
+    await session.execute(update(RelationshipEvent).where(
+        RelationshipEvent.actor_id == setting.actor_id,
+        RelationshipEvent.subject_id == (setting.window_id or setting.subject_id),
+        RelationshipEvent.kind == ("group_reappraisal" if setting.window_id else "personal_reappraisal"),
+        RelationshipEvent.source_event_ids[4].as_string() == f"setting:{setting.revision}",
+    ).values(note=None))
 
 
 def group_windows(actor_id: str):

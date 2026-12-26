@@ -134,6 +134,7 @@ class Situation:
     activity_text: str = ""
     group_relationship_hint: str = ""
     authored_background: str = ""
+    setting_source: str | None = None
 
     @property
     def energy_label(self) -> str:
@@ -185,6 +186,7 @@ class TurnChoice:
     choose_in_reply: bool = False
     participation: str | None = None
     focus: int | None = None
+    observed_setting: str | None = None
 
     @property
     def decision(self) -> TurnDecision:
@@ -400,6 +402,7 @@ class AutonomyTurnService:
             reason = "选择参与" if respond else "选择暂不发言"
         return TurnChoice(
             respond=respond,
+            observed_setting=situation.setting_source if not ctx.is_group and situation.authored_background else None,
             reason=ACTIONS.get(action or "", reason) if ctx.is_group else reason,
             participation=action if ctx.is_group else None,
             focus=focus if ctx.is_group else None,
@@ -1030,6 +1033,7 @@ def make_situation_reader(
             load_text=load_text,
             affect_text=affect_text,
             authored_background=setting.text if setting else "",
+            setting_source=setting.source if setting else None,
             relationship_hint=relationship_hint,
             group_relationship_hint=group_relationship_hint,
             activity_text=activity_text,

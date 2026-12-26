@@ -16,6 +16,7 @@ from ling.domains.relationship.concepts import REFLECTION_FORMAT
 from ling.infra.db import session_scope
 from ling.infra.models import IdempotencyKey, Message, RelationshipEvent, Subject, Turn, Window
 from ling.infra.security import SecretBox, new_id
+from ling.kernel import relationship_reappraisal as reappraisal
 from ling.kernel import relationship_review as review
 from ling.kernel import solitude
 from ling.kernel.reflection import ReflectionFailure, reflection_persona
@@ -79,6 +80,7 @@ class Reading:
     view: review.Reflection
     persona: str
     excerpts: list[dict]
+    starting: reappraisal.StartingPoint | None = None
 
 
 async def _load(
@@ -115,7 +117,17 @@ async def _load(
             sender = msg.sender_subject_id or ""
             who = people.setdefault(sender, f"其他群成员{len(people) + 1}")
         excerpts.append({"原话": msg.text[:240], "来源": who, "时间": msg.created_at.isoformat()})
-    return snapshot.config, Reading(view, persona, excerpts)
+    starting = None
+    if view.event_id and group == (window.visibility == "group_scope"):
+        event = await db.get_one(RelationshipEvent, view.event_id)
+        if event.turn_id:
+            receipt = await reappraisal.receipt_for_turn(db, window=window, turn_id=event.turn_id)
+            if receipt:
+                starting = await reappraisal.starting_point(
+                    db, window=window, subject_id=subject, view=view, observed=receipt.context_sources or (),
+                    policy=policy, local=True,
+                )
+    return snapshot.config, Reading(view, persona, excerpts, starting)
 
 
 async def reconsider(
@@ -150,17 +162,20 @@ async def reconsider(
         ).on_conflict_do_update(index_elements=["scope", "key"], set_={"created_at": now}))
         window_id = window.id
 
+    prior = reading.starting.previous if reading.starting else None
+    refs = (*reading.view.refs, *(prior.refs if prior else ()))
+
     async def fresh(db: AsyncSession, *, writing: bool = False) -> Window | None:
         if writing:
             await db.execute(select(Subject.id).where(
-                Subject.id.in_(review.contributors(subject, reading.view)),
+                Subject.id.in_(review.contributors(subject, reading.view, prior)),
             ).order_by(Subject.id).with_for_update())
         if not await solitude.valid_lease(db, selected, writing=writing):
             return None
         live = await db.get(Window, window_id, with_for_update=writing)
         if writing:
             await db.execute(select(Message.id).where(Message.id.in_(
-                [ref.removeprefix("message:") for ref in reading.view.refs if ref.startswith("message:")],
+                [ref.removeprefix("message:") for ref in refs if ref.startswith("message:")],
             )).order_by(Message.id).with_for_update())
             await lock_dialogue_config(db)
         if not live or await _load(db, settings, live, subject, group, selected) != (cfg, reading):
@@ -171,8 +186,21 @@ async def reconsider(
         "适用人设": reading.persona, "对象": "本群" if group else "这位发言人",
         "旧看法": reading.view.note, "原始对话": reading.excerpts[-4:],
     }
+    prompt = PROMPT
+
+    async def recheck() -> None:
+        async with session_scope() as db:
+            if not await fresh(db):
+                raise ReflectionFailure("source_changed")
+
+    if reading.starting:
+        prompt, origin = reading.starting.prompt(group=group)
+        data.update(origin)
     try:
-        answer = await solitude.request(router, cfg, ticket, prompt=PROMPT + LOOKUP, observation=data)
+        answer = await solitude.request(
+            router, cfg, ticket, prompt=prompt + LOOKUP, observation=data,
+            recheck_authorization=recheck if reading.starting else None,
+        )
         if query := solitude.lookup_query(answer):
             async with session_scope() as db:
                 if not await fresh(db):
@@ -183,21 +211,28 @@ async def reconsider(
                 matches = [older[int(i)] for i in hits]
             data = {**data, "刚才想核对的内容": query,
                     "回查原件": matches[-4:] or "这次可用的材料里没找到，不能据此断定从未发生。"}
-            answer = await solitude.request(router, cfg, ticket, prompt=PROMPT, observation=data)
+            answer = await solitude.request(
+                router, cfg, ticket, prompt=prompt, observation=data,
+                recheck_authorization=recheck if reading.starting else None,
+            )
     except ReflectionFailure as exc:
         await solitude.finish(ticket, exc.reason, "degraded")
         return
     if answer == {"outcome": "keep"} or answer == {"outcome": "pass"}:
         await solitude.finish(ticket, answer["outcome"], "succeeded")
         return
-    if set(answer) == {"reflection"} and isinstance(answer["reflection"], str):
-        answer = {"relationship": answer["reflection"]}
-    edit = review.parse_reflection(json.dumps([answer], ensure_ascii=False))
+    if reading.starting:
+        edit = reappraisal.parse(answer, group=group)
+    else:
+        if set(answer) == {"reflection"} and isinstance(answer["reflection"], str):
+            answer = {"relationship": answer["reflection"]}
+        edit = review.parse_reflection(json.dumps([answer], ensure_ascii=False))
     if not edit:
         await solitude.finish(ticket, "invalid_response", "degraded")
         return
     view = reading.view
-    if edit.note == view.note:
+    previous_note = (prior.note if prior else "{}") if reading.starting else view.note
+    if edit.note == previous_note:
         await solitude.finish(ticket, "keep", "succeeded")
         return
     async with session_scope() as db:
@@ -205,6 +240,13 @@ async def reconsider(
         key = await db.get_one(IdempotencyKey, ticket)
         if not live:
             key.result_ref = "source_changed"
+            return
+        if reading.starting:
+            await reading.starting.record(
+                db, window=live, subject_id=subject, task_id=f"read_{ticket}", note=edit.note,
+                refs=view.refs, reason="reread",
+            )
+            key.result_ref = "revision"
             return
         await review.record(
             db, window=live, subject_id=subject, group=group,

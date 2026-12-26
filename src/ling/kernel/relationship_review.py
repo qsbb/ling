@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from datetime import timedelta
 from itertools import batched
 
-from sqlalchemy import func, or_, select
+from sqlalchemy import func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ling.contracts.v1 import Origin
@@ -28,6 +28,7 @@ from ling.infra.models import (
     Window,
     utcnow,
 )
+from ling.kernel.relationship_setting import Background, background
 from ling.ports.config import MemoryPolicy
 
 # Keep one compact, replaceable view. Never grow the prompt with the audit log.
@@ -226,6 +227,30 @@ async def current(
     return Reflection(last.note, refs, last.id, group)
 
 
+async def reappraisal(
+    db: AsyncSession, *, window: Window, subject_id: str, view: Reflection,
+    setting: Background, policy: MemoryPolicy, group_sources: frozenset[str] = frozenset(),
+    local: bool = False,
+) -> Reflection | None:
+    """The authored background and every source must still fit this exact view."""
+    if not setting.head or view.group != (window.visibility == "group_scope"):
+        return None
+    row = await db.get(RelationshipEvent, setting.head, populate_existing=True)
+    if not row or not row.note or row.note == "{}":
+        return None
+    refs = tuple(row.source_event_ids)
+    if refs[:6] != (
+        *view.refs[:3], f"window:{window.id}", f"setting:{setting.revision}", setting.binding,
+    ):
+        return None
+    if not await evidence(
+        db, window=window, subject_id=subject_id, refs=refs, policy=policy,
+        group_sources=group_sources, local=local,
+    ):
+        return None
+    return Reflection(row.note, refs, row.id, view.group)
+
+
 async def habits(
     db: AsyncSession, *, window: Window, subject_id: str, view: Reflection | None, policy: MemoryPolicy,
     group_sources: frozenset[str] = frozenset(), local: bool = False, limit: int | None = 3,
@@ -312,6 +337,27 @@ def describe(view: Reflection, learned: list[Reflection]) -> str:
     return "\n".join(parts)
 
 
+async def _choice_note(
+    db: AsyncSession, *, window: Window, subject_id: str, view: Reflection, policy: MemoryPolicy,
+    group_sources: frozenset[str] = frozenset(),
+) -> str:
+    group = window.visibility == "group_scope"
+    text = describe(view, await habits(
+        db, window=window, subject_id=subject_id, view=view, policy=policy, group_sources=group_sources, local=group,
+    ))
+    if view.group != group:
+        return text
+    setting = await background(
+        db, actor_id=window.actor_id, window_id=window.id, subject_id=subject_id, group=group,
+    )
+    if setting and (later := await reappraisal(
+        db, setting=setting, window=window, subject_id=subject_id, view=view, policy=policy,
+        group_sources=group_sources, local=group,
+    )):
+        text = f"对照初始设定后我的理解，仍可改变，不代表授权：{later.note}\n{text}".strip()
+    return text
+
+
 async def focused_group_note(
     db: AsyncSession, *, window: Window, speakers: set[str | None], sources: frozenset[str],
     policy: MemoryPolicy, persona_id: str | None,
@@ -329,9 +375,9 @@ async def focused_group_note(
     )
     if not view:
         return ""
-    return describe(view, await habits(
-        db, window=window, subject_id=min(subjects), view=view, policy=policy, group_sources=sources, local=True,
-    ))
+    return await _choice_note(
+        db, window=window, subject_id=min(subjects), view=view, policy=policy, group_sources=sources,
+    )
 
 
 async def choice_notes(
@@ -360,9 +406,7 @@ async def choice_notes(
     )
     if not personal:
         return "", ""
-    personal_note = describe(personal, await habits(
-        db, window=window, subject_id=subject_id, view=personal, policy=policy, local=group,
-    ))
+    personal_note = await _choice_note(db, window=window, subject_id=subject_id, view=personal, policy=policy)
     if not group:
         from ling.domains.relationship.continuity import latest_understanding
 
@@ -375,9 +419,7 @@ async def choice_notes(
     )
     if not collective:
         return personal_note, ""
-    return personal_note, describe(collective, await habits(
-        db, window=window, subject_id=subject_id, view=collective, policy=policy, local=True,
-    ))
+    return personal_note, await _choice_note(db, window=window, subject_id=subject_id, view=collective, policy=policy)
 
 
 async def record(
@@ -386,6 +428,14 @@ async def record(
 ) -> bool:
     kind = "group_view" if group else "subjective_view"
     data = json.loads(note)
+    if note == "{}" and "reason:clear" in refs:
+        await db.execute(update(RelationshipEvent).where(
+            RelationshipEvent.actor_id == window.actor_id,
+            RelationshipEvent.subject_id == (window.id if group else subject_id),
+            RelationshipEvent.kind == ("group_reappraisal" if group else "personal_reappraisal"),
+            RelationshipEvent.source_event_ids[1].as_string() == refs[1],
+            RelationshipEvent.source_event_ids[3].as_string() == f"window:{window.id}",
+        ).values(note=None))
     if "habit" in data and "change" in data:
         # The index contains no user text. Source erasure can redact a head
         # without resurrecting the previous version of that same habit.
