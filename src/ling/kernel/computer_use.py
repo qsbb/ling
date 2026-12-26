@@ -53,6 +53,13 @@ def gate(settings, binding: dict) -> str | None:
     )
 
 
+async def current_owner(db, grant) -> bool:
+    owner = await db.get(User, grant.owner, populate_existing=True)
+    return bool(
+        owner and owner.role == "owner" and not owner.disabled and not owner.must_change_password
+    )
+
+
 async def problem(db, settings, device, run, grant, cfg, *, allow_paused=False) -> str:
     now = utcnow()
     if (
@@ -66,12 +73,16 @@ async def problem(db, settings, device, run, grant, cfg, *, allow_paused=False) 
         return "expired"
     if gate(settings, run.binding) != run.gate:
         return "emergency_stop"
-    owner = await db.get(User, grant.owner, populate_existing=True)
-    if not owner or owner.role != "owner" or owner.disabled or owner.must_change_password:
+    if not await current_owner(db, grant):
         return "owner_changed"
     if run.source == "manual":
-        if owner.id != run.binding.get("owner"):
+        if grant.owner != run.binding.get("owner"):
             return "owner_changed"
+    elif run.source == "life":
+        from ling.kernel import activity_computer
+
+        if failure := await activity_computer.problem(db, settings, run, cfg, now):
+            return failure
     else:
         return "source_changed"
     reason = cu.grant_problem(device, grant, now, cfg)
@@ -98,6 +109,7 @@ async def valid(db, settings, device, run):
                 "paused",
                 "unavailable",
                 "model_changed",
+                "source_paused",
                 "tools_disabled",
             },
         )

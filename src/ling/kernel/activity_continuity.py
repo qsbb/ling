@@ -90,6 +90,11 @@ async def move_work(db, row, *, now, due=None, cancel=False):
     if row.state not in {"proposed", "paused", "running"}:
         raise InvalidTransition("活动已结束或设备正在执行；不能把已执行的部分改回未执行")
     svc = ActivityService(db, actor_id=row.actor_id)
+    if cp.get("computer_pending"):
+        from ling.kernel import activity_computer
+
+        await activity_computer.move(db, row, now=now, due=due, cancel=cancel)
+        return
     if task_id := cp.get("desktop_task_id"):
         from ling.domains.desktop.service import QUEUE_TTL, finish
 
@@ -215,6 +220,7 @@ async def reassess(db, row, now):
         or cp.get("outcome") != "source_changed"
         or cp.get("await_device")
         or cp.get("desktop_task_id")
+        or cp.get("computer_pending")
         or cp.get("device_readback")
         or not await source_current(db, row)
     ):
@@ -236,7 +242,7 @@ async def reassess(db, row, now):
 
 def ready(row, now):
     cp = row.checkpoint
-    if cp.get("await_device") or (row.state == "paused" and not cp.get("resume_scheduled")):
+    if cp.get("computer_pending") or cp.get("await_device") or (row.state == "paused" and not cp.get("resume_scheduled")):
         return False
     raw = cp.get("not_before")
     return not raw or datetime.fromisoformat(raw) <= now
@@ -257,6 +263,10 @@ async def reread(session, settings, row, search):
         return True
     if not isinstance(obs, dict):
         return False
+    if obs.get("tool") == "computer_use":
+        from ling.kernel.activity_computer import witnessed as computer_witnessed
+
+        return await computer_witnessed(session, settings, row, obs)
     if obs.get("tool") == "universal":
         from ling.universal.activity import witnessed
 

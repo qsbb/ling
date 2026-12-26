@@ -48,6 +48,7 @@ from ling.infra.models import (
 from ling.infra.security import SecretBox, new_id
 from ling.kernel import (
     action_choice,
+    activity_computer,
     activity_creative,
     activity_reading,
     activity_search,
@@ -121,6 +122,11 @@ def _step_observation(observation: dict | None) -> dict | None:
 
 def action_formats(actions: list[str]) -> str:
     prompt = f"从{'、'.join(actions)}中只选一个动作。回复必须是一个 JSON 对象，写完该对象即结束。action 写选中的动作名。"
+    if activity_computer.ACTION in actions:
+        prompt += (
+            '电脑操作用 {"action":"computer_use","scope_ref":"自用范围里的编号","goal":"目的","check":"explore"}。'
+            "只探索用 explore，请本人验收用 review，核对副本出现用 copy。按可用范围选择。"
+        )
     if "search" in actions:
         prompt += '检索时填 query，格式示例：{"action":"search","query":"要查的关键词"}。'
     if "save_work" in actions:
@@ -393,6 +399,8 @@ async def consider(
             if local_workshop.writable(settings.data_dir, settings.actor_id):
                 clues["可用能力"].append("保存作品新版本")
         cfg = await solitude.config(session, settings)
+        if await activity_computer.options(session, settings, cfg, now):
+            clues["可用能力"].append("自己选择是否使用本机已授权的电脑，具体范围在行动时核对")
         baseline = await simulated_life.living(session, settings, cfg, now, title)
         clues["自己的模拟身体"] = baseline
         clues["当前状态"]["饱腹"] = baseline["satiety"]
@@ -653,6 +661,7 @@ async def step(
     motive_view = None
     previous_observation = None
     restricted_actions = False
+    computer_options: dict[str, activity_computer.Option] = {}
 
     async def still_associated(session: AsyncSession, when: datetime, *, lock: bool = False) -> bool:
         if association is None and motive_view is None:
@@ -672,6 +681,9 @@ async def step(
                 row is None or row.checkpoint.get("observation") != previous_observation
                 or not await continuity.reread(session, settings, row, search_observation)
                 or not await still_associated(session, clock())
+                or (computer_options and computer_options != await activity_computer.options(
+                    session, settings, await solitude.config(session, settings), clock(),
+                ))
             ):
                 raise life_association.Withdrawn
 
@@ -851,6 +863,14 @@ async def step(
                 # Opening/checking an already listed private original can't
                 # import free model prose into another artifact or audience.
                 context["工具"] = [name for name in context["工具"] if name in {"open_work", "check_python"}]
+        if not restricted_actions and activity_computer.eligible(row, intent):
+            computer_options = await activity_computer.options(
+                session, settings, await solitude.config(session, settings), now,
+            )
+            if computer_options:
+                previous_observation = row.checkpoint.get("observation")
+                context["工具"].append(activity_computer.ACTION)
+                context["电脑自用范围"] = [item.menu() for item in computer_options.values()]
     private_association = association is not None or motive_view is not None
     prompt = (
         CHOOSE + f" 现在是 {now.isoformat()}。"
@@ -885,7 +905,7 @@ async def step(
             action_tools=action_tools, wire_rows=wire, audience_bound=True,
         )
     else:
-        checks: _StreamChecks = {"recheck_authorization": before_association_model} if private_association else {}
+        checks: _StreamChecks = {"recheck_authorization": before_association_model} if private_association or computer_options else {}
         decision = await _decision(settings, router, prompt, context, profile="life.action", **checks)
     if selected is not None:
         selected.decision = decision
@@ -1030,6 +1050,12 @@ async def step(
             cp.pop("outcome")
             cp.pop("resume_scheduled", None)
             row.checkpoint = cp
+        if action == activity_computer.ACTION:
+            try:
+                await activity_computer.begin(session, settings, row, decision, computer_options, now, generation)
+            except ValueError:
+                await svc.transition(row.id, "paused", checkpoint={**cp, "outcome": "source_changed"}, now=now)
+            return
         if action == "postpone":
             try:
                 due = datetime.fromisoformat(decision.get("not_before", ""))
@@ -1214,7 +1240,14 @@ async def step(
                 await svc.transition(row.id, "failed", checkpoint={**cp, "outcome": "syntax_check_failed"}, now=now)
                 return
 
-            if "operation_id" in obs:
+            if obs.get("tool") == activity_computer.ACTION:
+                if not activity_computer.complete(obs):
+                    await svc.transition(
+                        row.id, "paused", checkpoint={**cp, "outcome": "computer_unverified"}, now=now,
+                    )
+                    return
+                evidence = obs["summary"]
+            elif "operation_id" in obs:
                 if obs["status"] not in {"observed", "succeeded"}:
                     await svc.transition(row.id, "failed", checkpoint={**cp, "outcome": "tool_failed"}, now=now)
                     return

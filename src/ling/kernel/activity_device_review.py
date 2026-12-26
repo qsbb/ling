@@ -23,6 +23,7 @@ def challenge(row, device, now):
         row.state not in {"running", "paused"}
         or row.visibility != "actor_private"
         or cp.get("desktop_task_id")
+        or cp.get("computer_pending")
         or obs.get("tool") != "workshop"
         or not obs.get("sha256")
     ):
@@ -49,6 +50,7 @@ def confirm(db, row, device, report, now):
     if (
         row.state not in {"running", "paused"}
         or not cp.get("await_device")
+        or cp.get("computer_pending")
         or pending.get("nonce_hash") != digest(report.challenge)
         or cp["step"] != report.step
         or pending.get("pair") != pairing(device)

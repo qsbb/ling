@@ -292,6 +292,8 @@ def record(db, device, run, step, msg: c.Receipt | None) -> None:
     run.evidence = {
         **run.evidence,
         "op_id": step.id,
+        "op_seq": step.seq,
+        "op_effect": effect,
         "uncertain": effect in {"unknown", "partial"},
         "proof": proof or effect,
         "action": step.action,
@@ -331,6 +333,7 @@ async def observe(db, device, run, grant, box, obs: c.Observation) -> bool:
             previous = await db.get(cu.Step, run.evidence.get("op_id"))
             if previous and previous.run_id == run.id:
                 previous.effect = "verified"
+                run.evidence = {**run.evidence, "op_effect": "verified"}
         run.evidence = {**run.evidence, "proof": obs.check_result, "uncertain": False}
         cu.end(db, run, "verified", "already_satisfied")
         return False
