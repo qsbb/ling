@@ -16,7 +16,7 @@ from ling.infra.models import Message, Operation, SpeechSynthesisJob
 from ling.models.router import StreamOutcome
 from ling.ports.model import ModelChunk
 from ling.ports.speech import AudioSpec, SpeechUsage, TtsChunk, TtsEnd, TtsStart
-from tests.integration.test_activity_boundaries import _at, _seed_day
+from tests.integration.test_activity_boundaries import _at, _choose_simulation, _seed_day, _tick
 from tests.integration.test_tools_turn_wiring import endpoint as endpoint
 from tests.integration.test_voice_reply_acceptance import _create_and_login, _wav_bytes
 
@@ -158,9 +158,9 @@ async def test_settlement_requires_original_reservation(logged_in, monkeypatch, 
 async def prepare_slot(env, patch):
     await _seed_day()
     patch.setattr(worker, "get_settings", lambda: env.settings)
-    patch.setattr(worker, "utcnow", lambda: _at(600))
+    await _tick(patch, 599)
+    await _choose_simulation(env, _at(599))
     patch.setattr(life, "utcnow", lambda: _at(600))
-    await worker.handle_life_tick({})
 
 
 async def test_writing_real_step_and_readback(logged_in, monkeypatch):
