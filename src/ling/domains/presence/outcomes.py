@@ -69,3 +69,17 @@ SIMULATE = (
     "delay_minutes 写延迟，lasts_minutes 写观察有效期。"
     "仅当下已察觉才可用 interpretation 写暂时的理解，不把推测当病因。"
 )
+
+
+def intake_prompt(remaining: int) -> str:
+    partial = (
+        f"本人吃喝了一部分且仍有剩余时填 partial，portion 为 1 至 {remaining - 1}。"
+        if remaining > 1 else "只剩最后 1%，没有可填的 partial 份量。"
+    )
+    return (
+        SIMULATE
+        + "\n本次只判断这一份。本人没吃喝或无法确认时填 blocked 或 unknown，portion 为 0。"
+        + partial
+        + f"若吃喝完最后的 {remaining}%，没有剩余，则填 done，portion 为 {remaining}。"
+        "判断是否完成看最后还剩多少，不看之前已经吃喝了多少。"
+    )

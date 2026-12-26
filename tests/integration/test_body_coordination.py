@@ -141,6 +141,54 @@ async def test_partial_replay_resume_and_correction(logged_in, monkeypatch):
     assert view["satiety"] == 70 and not view["events"]
 
 
+@pytest.mark.parametrize(("resume", "amount"), [("", 100), ("cup", 40)])
+async def test_new_drink_or_remainder_uses_the_selected_serving(logged_in, monkeypatch, resume, amount):
+    env = logged_in
+    aid = await start(env, monkeypatch)
+    drink = dict(action="body", kind="drink", movement="喝水")
+    assert await record(env, aid, "cup", drink, {**DONE, "outcome": "partial", "portion": 60}, utcnow())
+    before = await state(env)
+    choice = {**drink, "resume": resume}
+    for outcome, portion in (("done", 0), ("partial", amount), ("done", amount - 1)):
+        assert not await record(
+            env, aid, "invalid", choice, {**DONE, "outcome": outcome, "portion": portion}, utcnow(),
+        )
+    unchanged = await state(env)
+    assert unchanged["events"] == before["events"] and unchanged["water"] == before["water"]
+    model = Model(choice, {**DONE, "portion": amount})
+    await consider(env.settings, model, source_activity_id=aid, now=utcnow())
+    simulation = model.inputs[-1]
+    assert simulation["尝试的动作"]["resume"] == resume
+    assert simulation["自己的模拟身体"]["events"][0]["remaining"] == 40
+    assert simulation["本次开始时的余量（整份百分比）"] == amount
+    after = await state(env)
+    report, old = after["events"]
+    assert report["portion"] == amount and report["remaining"] == 0
+    assert old["remaining"] == (0 if resume else 40)
+    assert after["water"] == min(100, before["water"] + amount / 4)
+
+
+async def test_the_last_sip_cannot_be_charged_twice_while_the_model_runs(logged_in, monkeypatch):
+    env = logged_in
+    aid = await start(env, monkeypatch)
+    drink = dict(action="body", kind="drink", movement="喝水")
+    assert await record(env, aid, "cup", drink, {**DONE, "outcome": "partial", "portion": 99}, utcnow())
+    choice = {**drink, "resume": "cup"}
+    last = {**DONE, "portion": 1}
+
+    async def finish():
+        assert await record(env, aid, "last", choice, last, utcnow())
+        return last
+
+    model = Model(choice, finish)
+    await consider(env.settings, model, source_activity_id=aid, now=utcnow())
+    assert model.inputs[-1]["本次开始时的余量（整份百分比）"] == 1
+    assert "1 至 0" not in model.rules[-1]
+    view = await state(env)
+    assert [(item["id"], item["remaining"]) for item in view["events"]] == [("last", 0), ("cup", 0)]
+    assert view["water"] == 95
+
+
 async def test_separate_action_subject_capability_and_experience(logged_in, monkeypatch):
     env = logged_in
     aid = await start(env, monkeypatch)

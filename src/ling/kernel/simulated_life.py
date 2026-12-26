@@ -10,7 +10,7 @@ from sqlalchemy.dialects.postgresql import insert
 from ling.domains.agenda.nights import windows
 from ling.domains.agenda.timeline import boundary_view, load_commitment_anchors, load_day_plan
 from ling.domains.presence.body import Body, rest, sleep_span
-from ling.domains.presence.outcomes import OPTIONS, SIMULATE, Proposal, Result
+from ling.domains.presence.outcomes import OPTIONS, SIMULATE, Proposal, Result, intake_prompt
 from ling.domains.work import service as work
 from ling.infra.db import session_scope
 from ling.infra.models import (
@@ -146,19 +146,20 @@ async def perform(
             return
         # A crashed call leaves an unresolved attempt. Never reroll its outcome.
         db.add(IdempotencyKey(id=new_id("idem"), scope="life.initiative", key=key))
-        inputs = await living(db, settings, cfg, now, proposal.movement + proposal.region)
+        body = Body(db, actor, cfg.persona_id, cfg.life)
+        inputs = await body.view(now, movement=proposal.movement + proposal.region)
         if inputs["generation"] != baseline["generation"]:
             return
-    response = await _decision(
-        settings,
-        router,
-        SIMULATE,
-        {
-            "自己的模拟身体": inputs,
-            "尝试的动作": proposal.model_dump(),
-        },
-        profile="life.action",
-    )
+        prompt = SIMULATE
+        context: dict = {"自己的模拟身体": inputs, "尝试的动作": proposal.model_dump()}
+        if proposal.kind in {"eat", "drink"} and (
+            not proposal.resume or any(event["id"] == proposal.resume for event in baseline["events"])
+        ):
+            remaining, _ = await body.serving(proposal, now)
+            if remaining:
+                context["本次开始时的余量（整份百分比）"] = remaining
+                prompt = intake_prompt(remaining)
+    response = await _decision(settings, router, prompt, context, profile="life.action")
     try:
         result = Result.model_validate(response)
     except ValidationError:

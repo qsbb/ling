@@ -410,25 +410,28 @@ class Body:
             await self.db.flush()
         return event
 
+    async def serving(self, proposal: Proposal, now: datetime) -> tuple[int, BodyEpisode | None]:
+        """The scale for this attempt, checked again when the observation returns."""
+        if not proposal.resume:
+            return 100, None
+        original = await self.db.scalar(self._events(now).where(BodyEpisode.id == proposal.resume))
+        if (
+            not original
+            or original.proposal["kind"] != proposal.kind
+            or original.proposal["meal"] != proposal.meal
+            or not original.result.get("remaining")
+            or original.proposal["resume"]
+            or now - original.occurred_at > timedelta(days=1)
+        ):
+            return 0, None
+        return original.result["remaining"], original
+
     async def _consume(self, row, key, proposal, result, now, facts) -> bool:
-        remaining = 100
-        root = proposal.resume or key
-        if proposal.resume:
-            original = await self.db.scalar(self._events(now).where(BodyEpisode.id == root))
-            if (
-                not original
-                or original.proposal["kind"] != proposal.kind
-                or original.proposal["meal"] != proposal.meal
-                or not original.result.get("remaining")
-                or original.proposal["resume"]
-                or now - original.occurred_at > timedelta(days=1)
-            ):
-                return False
-            remaining = original.result["remaining"]
+        remaining, original = await self.serving(proposal, now)
         portion = result.portion
         if not 0 < portion <= remaining or (result.outcome == "done") != (portion == remaining):
             return False
-        if proposal.resume:
+        if original is not None:
             original.result = {**original.result, "remaining": remaining - portion}
         food = proposal.kind == "eat"
         before = (
@@ -445,7 +448,7 @@ class Body:
         facts.update(
             portion=portion,
             remaining=0 if proposal.resume else remaining - portion,
-            root=root,
+            root=proposal.resume or key,
             before=before,
             after=min(100, before + gain),
             gain=gain,
