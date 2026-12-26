@@ -77,7 +77,7 @@ export function times(start: number, end: number): string {
 /** 以显示时区标注整次班的起止，跨午夜的后半段仍能看出从哪天开始。 */
 export function entryTime(entry: CalendarEntry, day: string, timezone: string): string {
   if (!entry.start_at || !entry.end_at) {
-    return entry.duration_minutes ? `预计 ${entry.duration_minutes} 分钟` : '';
+    return entry.duration_minutes ? `计划 ${entry.duration_minutes} 分钟` : '';
   }
   const start = formatFullDayTimeInZone(entry.start_at, timezone);
   const end = formatFullDayTimeInZone(entry.end_at, timezone);

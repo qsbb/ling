@@ -100,12 +100,12 @@ export function CalendarEntryEditor({ task, day, today, timezone, close, saved, 
               {WEEKDAYS.map((label, i) => <option key={label} value={i}>{label}</option>)}
             </select></label>}
           </>}
-          {kind === 'intent' ? <label>预计时长（可选，分钟）<input name="duration" type="number" min="5" max="1440"
+          {kind === 'intent' ? <label>计划时长（可选，分钟）<input name="duration" type="number" min="5" max="1440"
             defaultValue={entry?.duration_minutes ?? ''} /></label>
             : <CalendarTimes from={from} to={to} overnight={false} />}
         </div>
         {!once && <p className="cal-hint">{kind === 'intent'
-          ? '在所选日期内另找时间安排，预计时长仅供规划。'
+          ? '在所选日期内另找时间安排，时长仅供规划。'
           : '这个时段会留给约定。需要到点发消息，请单独设置提醒。'}</p>}
         <div className="cal-actions">
           <button type="submit" className="cal-primary">保存</button>

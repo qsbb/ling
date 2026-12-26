@@ -510,7 +510,7 @@ it('保留老版每周改时和恢复，弹性计划不收起止时刻，约定�
   await button('解析日期').click();
   expect(await page.getByLabel('起始日期').inputValue()).toBe('2027-03-04');
   expect(await page.getByLabel('开始时刻').count()).toBe(0);
-  await page.getByLabel('预计时长').fill('30');
+  await page.getByLabel('计划时长').fill('30');
   await button('保存').click();
   await page.getByText('已保存安排').waitFor();
   expect(writes[2]).toMatchObject({kind:'intent', title:'买书', date_start:'2027-03-04', date_end:'2027-03-04', duration_minutes:30});

@@ -331,7 +331,7 @@ export function LifeCalendarDisclosure({today, onTodayChange, onOpenToday, targe
         <h3>日期范围意向</h3>
         {broad.map(item => <div key={item.id} className="cal-row">
           <span>{item.title} · {rangeLabel(item.date_start, item.date_end)}
-            {item.duration_minutes ? ` · 预计 ${item.duration_minutes} 分钟` : ''}</span>
+            {item.duration_minutes ? ` · 计划 ${item.duration_minutes} 分钟` : ''}</span>
           <button type="button" onClick={() => edit({action:'entry', entry: item})}>编辑</button>
         </div>)}
       </section>}

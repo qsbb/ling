@@ -35,6 +35,13 @@ describe('常规安排按显示时区落到当地日期', () => {
     actor_timezone:zone, entries:[shift], rules:[], plan_states:{}, skipped:{},
   };
 
+  it('单日意向的分钟数始终表示计划时长，不呈现虚构的执行时刻', () => {
+    const item: CalendarEntry = {...shift, kind:'intent', start_at:null, end_at:null, duration_minutes:35,
+      date_start:'2026-01-01', date_end:'2026-01-01'};
+    expect(entryTime(item, item.date_start, zone)).toBe('计划 35 分钟');
+    expect(entryTime({...item, duration_minutes:null}, item.date_start, zone)).toBe('');
+  });
+
   it('跨夜前后不截成两次，另一个时区按当地时刻显示', () => {
     expect(entryTime(shift, '2027-03-31', zone)).toBe('20:00–次日 06:00');
     expect(entryTime(shift, '2027-04-01', zone)).toBe('前一天 20:00–06:00');
