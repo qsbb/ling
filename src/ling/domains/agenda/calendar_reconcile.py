@@ -169,11 +169,21 @@ async def reconcile_plan(
     resolved, _ = timeline.resolve_anchor_conflicts(
         [*view.anchors(), *hard], window_start=start, window_end=end, routine=view.routine,
     )
+    # A calendar change can trim or restore a night that was planned
+    # before. It cannot create a bedtime on an otherwise empty day.
+    baseline = (await session.execute(select(
+        ScheduleSegmentRow.start_at, ScheduleSegmentRow.end_at,
+    ).where(
+        ScheduleSegmentRow.plan_id == plan.id, ScheduleSegmentRow.source == "baseline",
+        ScheduleSegmentRow.anchor_kind == "sleep", ScheduleSegmentRow.end_at > now,
+    ))).all()
     desired = timeline.rule_outline(
         anchors=[
             a for a in resolved
             if calendar_source_refs([a.source_id]) or a.source_id in commitments
-            or (a.kind == "sleep" and not a.source_id and plan.state != "pending")
+            or (a.kind == "sleep" and not a.source_id and any(
+                left < a.end_at and right > a.start_at for left, right in baseline
+            ))
         ], window_start=start, window_end=end, not_before=now,
     )
     additions = {}
