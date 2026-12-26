@@ -208,6 +208,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         get_session_factory(), timezone=quota_timezone
     )
     app.state.router = ModelRouter(app.state.registry, app.state.quota)
+    app.state.voice_calls = {}
 
     async def contact_continuation(selection) -> None:
         from ling.capabilities.channels import connector_for_instance

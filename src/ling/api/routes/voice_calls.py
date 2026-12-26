@@ -3,7 +3,7 @@
 from collections.abc import Callable, Coroutine
 from typing import Any
 
-from fastapi import APIRouter, Request, Response
+from fastapi import APIRouter, Request, Response, WebSocket
 from fastapi.exceptions import RequestValidationError
 from fastapi.routing import APIRoute
 from sqlalchemy import select
@@ -128,6 +128,7 @@ async def add_voice(
 @router.delete(VOICES + "/{version}")
 async def revoke_voice(
     version: str,
+    request: Request,
     auth: OwnerWriteAction,
     db: DbSession,
     settings: SettingsDep,
@@ -137,7 +138,10 @@ async def revoke_voice(
     if row.revoked_at is None:
         row.revoked_at = utcnow()
         row.sealed_voice_id = ""
-        await db.flush()
+        await db.commit()
+        for media in tuple(request.app.state.voice_calls.values()):
+            if media.call.voice_version == row.id:
+                media.terminate("revoked")
         audit_event(
             "call_voice_revoked", actor=auth.user.id, target_type="call_voice", target_id=row.id
         )
@@ -252,6 +256,10 @@ async def save_grant(
     request: Request,
 ) -> dict[str, Any]:
     row = await grant_call(db, request, auth, key, body)
+    await db.commit()
+    for media in tuple(request.app.state.voice_calls.values()):
+        if media.call.endpoint == key and media.call.grant_revision != row.revision:
+            media.terminate("revoked")
     audit_event(
         "device_call_grant",
         actor=auth.user.id,
@@ -260,3 +268,11 @@ async def save_grant(
         attributes={"enabled": row.enabled, "revision": row.revision},
     )
     return describe_grant(row)
+
+
+@router.websocket("/voice-calls/media")
+async def media_socket(ws: WebSocket) -> None:
+    from ling.voice_calls.media import run_socket
+    from ling.voice_calls.session import LiveCall
+
+    await run_socket(ws, LiveCall)

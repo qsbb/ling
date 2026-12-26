@@ -136,3 +136,56 @@ def call_args(profile, *, request="first", mic=False, captions=False):
 
 def phone_headers(peer):
     return {**peer.headers(), "X-Ling-Link": peer.lease}
+
+
+def owner_headers(env):
+    key = env.settings.cookie_name
+    return {"Cookie": f"{key}={env.client.cookies[key]}"}
+
+
+def media_socket(env, host, invitation, *, headers=None, origin=None):
+    from websockets.asyncio.client import connect
+
+    if headers is None:
+        headers = owner_headers(env)
+        origin = origin or f"http://{host}"
+    return connect(
+        "ws://" + host + invitation["media_path"],
+        origin=origin,
+        additional_headers=headers,
+        proxy=None,
+        close_timeout=1,
+    )
+
+
+async def send(ws, kind, **fields):
+    import json
+
+    await ws.send(json.dumps({"type": kind, **fields}, ensure_ascii=False))
+
+
+async def receive(ws, kind=None):
+    import asyncio
+    import json
+
+    raw = await asyncio.wait_for(ws.recv(), 8)
+    if isinstance(raw, bytes):
+        assert not kind, kind
+        return raw
+    data = json.loads(raw)
+    if kind:
+        assert data["type"] == kind, data
+    return data
+
+
+async def handshake(ws, invitation, *, mic=False, resources=None):
+    await send(ws, "bind", call_id=invitation["call_id"], ticket=invitation["ticket"])
+    bound = await receive(ws, "bound")
+    assert bound["purpose"] == invitation["purpose"] and bound["capture"] == mic
+    assert (
+        bound["protocol"] == "ling.call.v1"
+        and bound["down_hz"] == 24000
+        and bound["up_hz"] == 16000
+    )
+    await send(ws, "ready", capture=mic, playback=True, resources=resources or [])
+    return await receive(ws, "connected")

@@ -84,7 +84,7 @@ def _processors(snapshot: EffectiveConfig) -> tuple[list[str], str]:
         raise unavailable("请先设置通话的对话模型")
     policies = []
     destinations = []
-    for role in ("dialogue.fast", "memory.extract", "memory.embed", "memory.rerank"):
+    for role in ("dialogue.fast", "life.action", "memory.extract", "memory.embed", "memory.rerank"):
         resolved = config.resolve_profile(role)
         if not resolved.enabled or not resolved.usable:
             continue
