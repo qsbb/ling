@@ -510,7 +510,7 @@ export function LifeNowPage({ onBack, liveActivity, practiceOwner = false }: {
           <details ref={fullSchedule} className="life-full-schedule" data-testid="life-full-schedule">
             <summary>看看完整安排</summary>
             <div className="life-full-schedule__body">
-              <LifeTimelinePanel embedded inspected={inspected} onCalendar={inspectCalendar} title="今天的安排" timeline={timeline} onTimelineChange={setTimeline} />
+              <LifeTimelinePanel embedded owner={practiceOwner} inspected={inspected} onCalendar={inspectCalendar} title="今天的安排" timeline={timeline} onTimelineChange={setTimeline} />
             </div>
           </details>
         ) : null}

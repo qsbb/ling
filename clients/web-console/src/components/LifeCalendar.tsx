@@ -311,7 +311,7 @@ export function LifeCalendarDisclosure({today, onTodayChange, target, onNotes}: 
             element?.focus({preventScroll:true});
           }}>回到今天</button>
         )}
-        <LifeTimelinePanel key={dayTimeline.display_date} title="当天时间轴" timeline={dayTimeline}
+        <LifeTimelinePanel owner key={dayTimeline.display_date} title="当天时间轴" timeline={dayTimeline}
           onTimelineChange={next => {
             if (next.display_date !== selected) return;
             if (next.revision !== dayTimeline.revision) setChange(v => v + 1);

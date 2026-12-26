@@ -874,6 +874,7 @@ export interface TimelinePanelApi extends OutlineJobApi {
 export interface LifeTimelinePanelProps extends Pick<TimelineLinks, 'inspected' | 'onCalendar'> {
   title?: string;
   embedded?: boolean;
+  owner?: boolean;
   client?: TimelinePanelApi;
   timeline?: LifeTimelineOut | null;
   onTimelineChange?: (timeline: LifeTimelineOut) => void;
@@ -886,6 +887,7 @@ export interface LifeTimelinePanelProps extends Pick<TimelineLinks, 'inspected' 
 export function LifeTimelinePanel({
   title = '今天的时间轴',
   embedded = false,
+  owner = false,
   client = api,
   timeline: initialTimeline = null,
   onTimelineChange,
@@ -945,13 +947,13 @@ export function LifeTimelinePanel({
         </div>
       ) : null}
 
-      {timeline && (client === api ?
+      {timeline && (owner && client === api ?
         <AgendaControls key={timeline.display_date + '/' + timeline.revision} day={timeline.display_date}
           timezone={timeline.display_timezone} onChange={() => void load()}>
           {segmentAction => <LifeTimeline timeline={timeline} onRetry={() => void load()}
             inspected={inspected} segmentAction={segmentAction} onCalendar={onCalendar} />}
         </AgendaControls>
-        : <LifeTimeline timeline={timeline} onRetry={() => void load()} />)}
+        : <LifeTimeline timeline={timeline} onRetry={() => void load()} inspected={inspected} />)}
     </div>
   );
 }

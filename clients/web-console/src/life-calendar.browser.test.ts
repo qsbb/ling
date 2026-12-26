@@ -97,6 +97,7 @@ async function open(width: number, member = false, data: LifeCalendar = calendar
     if (path === '/v1/proactive') return ok({pending: [], gate: false, gate_reasons: []});
     if (path === '/v1/life/timeline') return ok(member ?
       {...timeline, segments: [], hidden_segment_count: 9, hidden_fact_count: 7, has_private_content: true} : timeline);
+    if (path === '/v1/life/agenda-controls') reads.push(path);
     if (path === '/v1/life/calendar' && req.method() === 'GET') {
       const month = searchParams.get('month') ?? DAY.slice(0,7);
       reads.push(month);
@@ -193,7 +194,7 @@ for (const width of [375, 1440]) {
   }, TIMEOUT);
 }
 
-it('普通成员不请求月历、不展示私密数量或依据', async () => {
+it('普通成员不请求月历或私人日程管理、不展示私密数量或依据', async () => {
   const {reads} = await open(375, true);
   await page.getByText('看看完整安排').click();
   await page.getByTestId('life-timeline').waitFor();
