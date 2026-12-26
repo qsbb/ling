@@ -39,7 +39,7 @@ function ScheduleList({ data, edit }: { data: LifeCalendar; edit: (task: Edit) =
     {schedules.map(schedule => {
       const adjustments = data.adjustments?.filter(item => item.schedule_id === schedule.id) ?? [];
       const category = {work: '班表', school: '课表', other: '常规'}[schedule.category];
-      const mode = schedule.cycle_length ? `每 ${schedule.cycle_length} 天轮班`
+      const mode = schedule.cycle_length ? `${schedule.week_start ? '教学周内' : ''}每 ${schedule.cycle_length} 天轮班`
         : schedule.week_start ? '按教学周' : '每周重复';
       return <article key={schedule.id} className="cal-rule" aria-label={schedule.title}>
         <div className="cal-rule-head">

@@ -467,3 +467,19 @@ it('整日交换和替换互斥，指定一节后可边调班边改时', async (
     date_start:DAY, date_end:DAY, target_day:'2027-03-04', slot_id:'lab',
     title:'冲洗照片', start_minute:480, end_minute:630, replace_target:false});
 }, TIMEOUT);
+
+it('同一学期中每周课程和周期值班并存，改名称时完整保留两种规律', async () => {
+  const mixed: CalendarSchedule = {...school, cycle_start:'2027-03-01', cycle_length:4,
+    slots:[...school.slots, {id:'shift', title:'值班', start_minute:420, end_minute:480,
+      weekdays:[], cycle_days:[1,2], parity:'even', week_from:3, week_to:12,
+      preparation_minutes:10, location:null}]};
+  const {commands} = await open(1440, false, {...calendar, schedules:[mixed]});
+  await button('编辑规律').click();
+  await page.getByLabel('常规安排名称').fill('校内安排');
+  await button('预览变动').click();
+  await button('确认保存').waitFor();
+  expect(commands[0]?.schedule).toMatchObject({
+    title:'校内安排', week_start:school.week_start, cycle_start:mixed.cycle_start,
+    cycle_length:mixed.cycle_length, slots:mixed.slots,
+  });
+}, TIMEOUT);

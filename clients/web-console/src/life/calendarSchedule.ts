@@ -15,22 +15,22 @@ function scheduleFields(form: FormData): NonNullable<ScheduleCommand['schedule']
   const get = (name: string) => field(form, name);
   const title = get('title');
   if (!title) throw new Error('请填写常规安排名称。');
-  const mode = get('mode');
-  const week_start = mode === 'term' ? get('week_start') : null;
-  const cycle_start = mode === 'cycle' ? get('cycle_start') : null;
+  const week_start = get('week_start') || null;
+  const cycle_start = get('cycle_start') || null;
   const cycle_length = cycle_start ? Number(get('cycle_length')) : null;
   if (week_start && weekday(week_start) !== 0) throw new Error('请用第一教学周的周一作为起点。');
   const slots = form.getAll('slot').map((key, i): CalendarSlot => {
     const id = String(key);
     const value = (name: string) => get(id + '.' + name);
-    const weekdays = cycle_start ? [] : form.getAll(id + '.days').map(Number);
-    if (!cycle_start && !weekdays.length) throw new Error(`请为时段 ${i + 1} 选择星期。`);
+    const weekdays = form.getAll(id + '.days').map(Number);
+    const cycle_days = cycle_length && form.has(id + '.cycle') ? cycleDays(value('cycle'), cycle_length) : [];
+    if (!cycle_days.length && !weekdays.length) throw new Error(`请为时段 ${i + 1} 选择星期。`);
     const week_from = week_start && value('from') ? Number(value('from')) : null;
     const week_to = week_start && value('to') ? Number(value('to')) : null;
     if (week_from && week_to && week_from > week_to) throw new Error(`时段 ${i + 1} 的结束周不能早于起始周。`);
     return {
       id, title: value('title') || title, ...readTimes(value('start'), value('end')),
-      weekdays, cycle_days: cycle_length ? cycleDays(value('cycle'), cycle_length) : [],
+      weekdays, cycle_days,
       parity: week_start ? value('parity') as CalendarSlot['parity'] : 'all',
       week_from, week_to, location: value('location') || null, preparation_minutes: Number(value('preparation')),
     };

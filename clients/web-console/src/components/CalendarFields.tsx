@@ -40,7 +40,8 @@ export function CalendarDates({ start, end, single, first = '起始日期', last
 }
 
 function Weekdays({ prefix, initial }: {prefix: string; initial: number[]}) {
-  const [days, setDays] = useState(initial);
+  const [customDays, setDays] = useState<number[]>();
+  const days = customDays ?? initial;
   return <div className="cal-week" role="group" aria-label="重复星期">
     {WEEKDAYS.map((day, index) => <label key={day}>
       <input type="checkbox" name={prefix + 'days'} value={index} checked={days.includes(index)}
@@ -60,17 +61,22 @@ function Preparation({ prefix = '', value }: { prefix?: string; value?: number |
     name={prefix + 'preparation'} defaultValue={value ?? 0} /></label>;
 }
 
-type Mode = 'weekly' | 'term' | 'cycle';
+type Mode = 'weekly' | 'term' | 'cycle' | 'term-cycle';
 
-function SlotFields({ index, id, slot, mode, day, remove }: {
-  index: number; id: string; slot?: CalendarSlot; mode: Mode; day: string; remove?: () => void;
+function SlotFields({ index, id, slot, cycling, teaching, day, remove }: {
+  index: number; id: string; slot?: CalendarSlot; cycling: boolean; teaching: boolean; day: string; remove?: () => void;
 }) {
   const prefix = id + '.';
+  const [fixedWeek, setFixedWeek] = useState(cycling && !!slot?.weekdays.length);
   return <fieldset className="cal-slot">
     <legend>时段 {index + 1}</legend>
     <input type="hidden" name="slot" value={id} />
     {remove && <button type="button" className="cal-text cal-remove" onClick={remove}>移除时段 {index + 1}</button>}
-    {mode === 'cycle'
+    {cycling && <label className="cal-choice">
+      <input type="checkbox" checked={fixedWeek} onChange={e => setFixedWeek(e.target.checked)} />
+      这个时段按星期固定
+    </label>}
+    {cycling && !fixedWeek
       ? <label>周期内的第几天<input name={prefix + 'cycle'} defaultValue={slot?.cycle_days.join('，') ?? ''}
           placeholder="如 1，2" required /></label>
       : <Weekdays prefix={prefix} initial={slot?.weekdays.length ? slot.weekdays : [weekday(day)]} />}
@@ -79,7 +85,7 @@ function SlotFields({ index, id, slot, mode, day, remove }: {
         defaultValue={slot?.title} /></label>
       <CalendarTimes prefix={prefix} from={slot ? clock(slot.start_minute) : undefined}
         to={slot ? clock(slot.end_minute) : undefined} />
-      {mode === 'term' && <>
+      {teaching && <>
         <label>开课规律<select name={prefix + 'parity'} defaultValue={slot?.parity || 'all'}>
           <option value="all">每周</option><option value="odd">单周</option><option value="even">双周</option>
         </select></label>
@@ -103,7 +109,11 @@ export function ScheduleFields({ schedule, day, timezone }: {
   schedule?: CalendarSchedule; day: string; timezone: string;
 }) {
   const [ids, setIds] = useState(() => schedule?.slots.map(slot => slot.id) ?? [uuid()]);
-  const [mode, setMode] = useState<Mode>(schedule?.week_start ? 'term' : schedule?.cycle_start ? 'cycle' : 'weekly');
+  const [mode, setMode] = useState<Mode>(schedule?.week_start
+    ? schedule.cycle_start ? 'term-cycle' : 'term'
+    : schedule?.cycle_start ? 'cycle' : 'weekly');
+  const cycling = mode === 'cycle' || mode === 'term-cycle';
+  const teaching = mode === 'term' || mode === 'term-cycle';
   const [first, setFirst] = useState(schedule?.date_start ?? day);
   const [week, setWeek] = useState(schedule?.week_start ?? '');
   const [cycle, setCycle] = useState(schedule?.cycle_start ?? '');
@@ -117,14 +127,14 @@ export function ScheduleFields({ schedule, day, timezone }: {
       </select></label>
       <label>重复方式<select name="mode" value={mode} onChange={e => setMode(e.target.value as Mode)}>
         <option value="weekly">每周重复</option><option value="term">按教学周</option>
-        <option value="cycle">按天轮班</option>
+        <option value="cycle">按天轮班</option><option value="term-cycle">教学周内轮班</option>
       </select></label>
     </div>
     <div className="cal-fields">
       <CalendarDates start={first} end={schedule?.date_end} first="生效日期" last="最后一天（含）" onStart={setFirst} />
-      {mode === 'term' && <label>第一教学周的周一<input type="date" name="week_start"
+      {teaching && <label>第一教学周的周一<input type="date" name="week_start"
         value={week || firstMonday(first)} onChange={e => setWeek(e.target.value)} required /></label>}
-      {mode === 'cycle' && <>
+      {cycling && <>
         <label>轮班第 1 天<input type="date" name="cycle_start"
           value={cycle || first} onChange={e => setCycle(e.target.value)} required /></label>
         <label>每轮天数<input type="number" name="cycle_length" min="1" required
@@ -140,7 +150,7 @@ export function ScheduleFields({ schedule, day, timezone }: {
       </div>
     </details>
     {ids.map((id, index) => <SlotFields key={id} slot={schedule?.slots.find(slot => slot.id === id)}
-      id={id} index={index} mode={mode} day={first}
+      id={id} index={index} cycling={cycling} teaching={teaching} day={first}
       remove={ids.length > 1 ? () => setIds(ids.filter(key => key !== id)) : undefined} />)}
     <button type="button" className="cal-text" onClick={() => setIds([...ids, uuid()])}>＋ 添加时段</button>
   </>;
@@ -230,7 +240,8 @@ export function AdjustmentFields({ schedule, day, entry }: {
     </label>}
     {action === 'holiday' && !selected && (schedule.cycle_length || schedule.week_start) && <label className="cal-choice">
       <input type="checkbox" name="pause_cycle" />
-      {schedule.week_start ? '假期内暂停教学周计数' : '假期内暂停轮班计数'}
+      {schedule.week_start && schedule.cycle_length ? '假期内暂停教学周和轮班计数'
+        : schedule.week_start ? '假期内暂停教学周计数' : '假期内暂停轮班计数'}
     </label>}
     {action === 'leave' && <label className="cal-choice">
       <input type="checkbox" checked={partial} onChange={e => setPartial(e.target.checked)} />只请部分时段（每天相同）
