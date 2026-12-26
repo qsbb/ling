@@ -1,4 +1,5 @@
-import { activitySegments, dayActivities, factStateLabel, factOriginLabel, segmentEmptyText } from '../life/timelineModel';
+import type { CalendarDay } from '../life/calendarModel';
+import { activitySegments, formatFullDayTimeInZone, dayActivities, factStateLabel, factOriginLabel, segmentEmptyText } from '../life/timelineModel';
 import { useTimelineClock } from '../life/useTimelineClock';
 import type { ActivityResponse, LifeTimelineOut, LifeTimelineSegment } from '../types';
 import {
@@ -70,6 +71,8 @@ interface LifeDayProps {
   timelineFailed?: boolean;
   onScheduleChange?: (value: LifeTimelineOut) => void;
   onInspect?: (segmentId: string) => void;
+  calendar?: CalendarDay;
+  onCalendar?: () => void;
   /**
    * 时间轴拿不到时的兜底来源：`/v1/activity` 的 current。
    *
@@ -90,8 +93,9 @@ interface LifeDayProps {
  * 以前这一块自己按 `state === 'completed'` 另筛了一遍「今天留下的片段」，
  * 与时间线里那两处的口径都不一样——同一件事在页面上有三种说法。
  */
-export function LifeDay({ timeline, timelineFailed = false, fallbackCurrent, rest, now, onScheduleChange, onInspect }: LifeDayProps) {
-  const at = useTimelineClock(now, timeline, rest?.until);
+export function LifeDay({ timeline, timelineFailed = false, fallbackCurrent, rest, now, onScheduleChange, onInspect, calendar, onCalendar }: LifeDayProps) {
+  const preparations = calendar?.preparations ?? [];
+  const at = useTimelineClock(now, timeline, rest?.until, ...preparations.map(item => item.start));
   const actualRest = rest?.until && rest.mode !== 'awake' && Date.parse(rest.until) > at.valueOf() ? rest : null;
   const merged = timeline ? mergeDayTimeline(timeline) : null;
   const scene = timeline ? currentScene(timeline.facts, at) : null;
@@ -109,6 +113,8 @@ export function LifeDay({ timeline, timelineFailed = false, fallbackCurrent, res
   const linked = scene?.schedule_segment_id && planned.find(node =>
     activitySegments(node).some(s => s.segment_id === scene.schedule_segment_id));
   const next = timeline ? nextPlannedSegment(timeline.segments, at) : null;
+  const prepare = preparations.find(item => Date.parse(item.start) > at.getTime() &&
+    (!next || Date.parse(item.prepare) < Date.parse(next.display_start_at)));
   // 只数不列：内容由完整安排里那一处承担（见下面的渲染注释）。
   const recentCount = merged ? merged.records.filter((record) => !isLiveNow(record.fact, at)).length : 0;
   const intents = timeline?.intents ?? [];
@@ -164,7 +170,17 @@ export function LifeDay({ timeline, timelineFailed = false, fallbackCurrent, res
         <LifeIllustration active={Boolean(headlineKind && !actualRest)} />
       </section>
 
-      {timeline && next ? (
+      {timeline && prepare ? (
+        <section className="life-next" data-testid="life-next">
+          <span className="life-next__label">接下来</span>
+          <strong className="life-next__title">{prepare.title}</strong>
+          <span className="life-next__time">
+            建议 {formatInZone(prepare.prepare, timeline.display_timezone)} 开始准备 · {''}
+            {!formatFullDayTimeInZone(prepare.start, timeline.display_timezone).startsWith(timeline.display_date) && '次日 '}
+            {formatInZone(prepare.start, timeline.display_timezone)} 起
+          </span>
+        </section>
+      ) : timeline && next ? (
         <section className="life-next" data-testid="life-next">
           <span className="life-next__label">接下来</span>
           <strong className="life-next__title">{next.anchor_kind === 'sleep' ? '预计休息' : next.title}</strong>
@@ -183,6 +199,9 @@ export function LifeDay({ timeline, timelineFailed = false, fallbackCurrent, res
           ) : <div className="life-section-heading">
             <h2 id="life-today-title">今天</h2><time>{dayLabel(timeline.display_date)}</time>
           </div>}
+          {calendar?.notes.length && onCalendar ? <button type="button" className="life-day-note" onClick={onCalendar}>
+            {calendar.notes.join(' · ')} <span>查看月历 ›</span>
+          </button> : null}
           {planned.length === 0 ? (
             <p className="life-day-empty" data-testid="life-day-empty">{segmentEmptyText(timeline)}</p>
           ) : (

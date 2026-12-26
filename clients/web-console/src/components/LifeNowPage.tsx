@@ -15,6 +15,7 @@ import { KnowledgeWorkspace } from './KnowledgeWorkspace';
 import { WorldExtrasPanel } from './WorldExtrasPanel';
 import { LifePage } from './LifePage';
 import { LifeTimelinePanel } from './LifeTimeline';
+import type { CalendarDay } from '../life/calendarModel';
 import { LifeCalendarDisclosure } from './LifeCalendar';
 import { activityKind, LifeDay } from './LifeDay';
 import { AlertIcon, ArrowLeftIcon, RefreshIcon } from './Icons';
@@ -337,6 +338,9 @@ export function LifeNowPage({ onBack, liveActivity, practiceOwner = false }: {
   const [activity, setActivity] = useState<ActivityResponse | null>(null);
   const [timeline, setTimeline] = useState<LifeTimelineOut | null>(null);
   const fullSchedule = useRef<HTMLDetailsElement>(null);
+  const [dayNotes, setDayNotes] = useState<CalendarDay>();
+  const [calendarTarget, setCalendarTarget] = useState<{day: string}>();
+  const inspectCalendar = practiceOwner && timeline ? () => setCalendarTarget({day: timeline.display_date}) : undefined;
   const [inspected, setInspected] = useState<{ segmentId: string }>();
   const [proactiveSummary, setProactiveSummary] = useState<ProactiveResponse | null>(null);
   const [sharePrefs, setSharePrefs] = useState<RelationshipPreferences | null>(null);
@@ -471,6 +475,8 @@ export function LifeNowPage({ onBack, liveActivity, practiceOwner = false }: {
           timeline={timeline}
           timelineFailed={timelineFailed}
           onScheduleChange={setTimeline}
+          onCalendar={inspectCalendar}
+          calendar={practiceOwner && dayNotes?.day === timeline?.display_date ? dayNotes : undefined}
           onInspect={segmentId => {
             if (fullSchedule.current) fullSchedule.current.open = true;
             setInspected({segmentId});
@@ -503,12 +509,13 @@ export function LifeNowPage({ onBack, liveActivity, practiceOwner = false }: {
           <details ref={fullSchedule} className="life-full-schedule" data-testid="life-full-schedule">
             <summary>看看完整安排</summary>
             <div className="life-full-schedule__body">
-              <LifeTimelinePanel embedded inspected={inspected} title="今天的安排" timeline={timeline} onTimelineChange={setTimeline} />
+              <LifeTimelinePanel embedded inspected={inspected} onCalendar={inspectCalendar} title="今天的安排" timeline={timeline} onTimelineChange={setTimeline} />
             </div>
           </details>
         ) : null}
         {practiceOwner && <BodyPanel {...body} />}
-        <LifeCalendarDisclosure today={timeline} onTodayChange={setTimeline} />
+        {practiceOwner && <LifeCalendarDisclosure today={timeline} onTodayChange={setTimeline}
+          target={calendarTarget} onNotes={setDayNotes} />}
         {practiceOwner && <WorkDisclosure syncVersion={syncVersion} />}
         <details
           className="life-full-schedule life-records-disclosure"

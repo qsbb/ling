@@ -2,13 +2,13 @@ import { useEffect, useState } from 'react';
 import type { LifeTimelineOut } from '../types';
 
 /** 计划切换与活动过期使用同一时钟。只在下一个边界重算。 */
-export function useTimelineClock(now: Date | undefined, timeline: LifeTimelineOut | null, restUntil?: string | null) {
+export function useTimelineClock(now: Date | undefined, timeline: LifeTimelineOut | null, ...extra: (string | null | undefined)[]) {
   const [tick, setTick] = useState(0);
   const current = now ?? new Date();
   const boundaries = [
     ...(timeline?.facts.map(fact => fact.scene_valid_until) ?? []),
     ...(timeline?.segments.flatMap(s => [s.display_start_at, s.display_end_at]) ?? []),
-    restUntil,
+    ...extra,
   ].map(value => value ? Date.parse(value) : NaN).filter(time => time > current.getTime());
   const next = Math.min(...boundaries);
   useEffect(() => {

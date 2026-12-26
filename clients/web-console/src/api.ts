@@ -2,7 +2,7 @@ import type { GroupLimit } from './types';
 import type { NaturalPersonProfile, NaturalPersonUpdate } from "./person-profile";
 import type { PracticeProposal, PracticeRecord } from "./privatePractice";
 import type { OrdinaryWorldbook, WorldbookChange } from "./worldbook-chat";
-import type { CalendarEntry, CalendarWrite, LifeCalendar } from "./life-calendar-types";
+import type { CalendarEntry, CalendarWrite, LifeCalendar, ScheduleCommand, SchedulePreview, ScheduleReceipt } from "./life-calendar-types";
 import type {
   FeedSelection, RoleDraft, RoleDraftSummary, RolePreview, RoleProfile, RolePublication, RoleVersion,
   RoleAudience, RolePurpose,
@@ -1571,6 +1571,18 @@ export const api = {
   },
   lifeCalendar(month?: string): Promise<LifeCalendar> {
     return request('/v1/life/calendar' + (month ? '?month=' + encodeURIComponent(month) : ''));
+  },
+
+  previewLifeSchedule(body: ScheduleCommand): Promise<SchedulePreview> {
+    return request('/v1/life/calendar/schedules/preview', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+    });
+  },
+
+  applyLifeSchedule(body: ScheduleCommand & { preview_token: string }): Promise<ScheduleReceipt> {
+    return request('/v1/life/calendar/schedules/apply', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+    });
   },
 
   writeLifeCalendar(body: CalendarWrite, id?: string): Promise<{ id: string }> {
