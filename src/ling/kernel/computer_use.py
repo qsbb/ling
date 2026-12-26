@@ -16,6 +16,7 @@ from ling.infra.models import User, utcnow
 from ling.kernel import action_choice, solitude
 from ling.kernel.behavior import BehaviorResponse
 from ling.kernel.tool_view import EMERGENCY_STOP_FILENAME, EmergencyStopRegistry
+from ling.models.router import RequestWithdrawn
 from ling.ports.model import ChatMessageIn, ImagePart, ModelError, ModelTarget, ToolDefinition
 
 
@@ -258,5 +259,5 @@ async def decide(
         if choice.kind not in offered:
             return None
         return choice
-    except (ValueError, ModelError, TimeoutError, RecursionError):
+    except (ValueError, ModelError, RequestWithdrawn, TimeoutError, RecursionError):
         return None
