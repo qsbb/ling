@@ -58,6 +58,21 @@ async def _words(db, query):
     return msg
 
 
+def _reader_reply(at: str, text: str, body: str) -> dict[str, str | bool]:
+    # The reader can edit the entire message. Only set aside a standalone
+    # quotation at the start if it still matches this exact manuscript.
+    if text.startswith("「"):
+        end = len(text) - 1 if text.endswith("」") else text.rfind("」\n")
+        while end > 1 and text[1:end] not in body:
+            end = text.rfind("」\n", 1, end)
+        if end > 1 and text[1:end].strip():
+            comment = text[end + 2:]
+            if comment.strip():
+                return {"当时": at, "引用作品后写道": comment}
+            return {"当时": at, "仅引用了原文": True}
+    return {"当时": at, "原话": text}
+
+
 async def conversation(
     db: AsyncSession, settings: Settings, window: Window, person: Subject, persona: str,
     now: datetime, zone: tzinfo, latest: int,
@@ -101,7 +116,8 @@ async def conversation(
     if not prior:
         return context, refs
     mid, quote, sequence, row = prior
-    if not await authorized(db, settings, row, now, lock=True):
+    edition = await authorized(db, settings, row, now, lock=True)
+    if not edition:
         return context, refs
     parent = await receipt(db, row)
     if not parent or parent.id != quote or parent.sequence >= sequence:
@@ -112,6 +128,6 @@ async def conversation(
     ))
     if reply:
         moment = reply.created_at.astimezone(zone).isoformat()
-        context["previous_invitation_reply"] = {"当时": moment, "原话": reply.text}
+        context["previous_invitation_reply"] = _reader_reply(moment, reply.text, edition.draft.data["body"])
         refs.extend((row.id, parent.id, moment, _message_topic(reply)))
     return context, refs

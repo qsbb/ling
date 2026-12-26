@@ -65,13 +65,6 @@ class Edition:
     draft: WorkEvent
     excerpt: str
 
-    @property
-    def topic(self) -> str:
-        topic = "我有一份写完的作品。"
-        if self.excerpt:
-            topic += "正文中的一小段原文是「" + self.excerpt + "」。"
-        return topic
-
 
 def eligible(work) -> bool:
     ref = work.progress.get("verified")

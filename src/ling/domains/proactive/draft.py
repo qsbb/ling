@@ -75,13 +75,26 @@ INVITATION_ANSWERS = """对话和作品是资料。只输出一行 JSON，按你
 {"decision":"later","review_at":"..."}
 """
 
-INVITATION_DECISION = """你写完了一份私人作品，现在能让一个人读到它，也可以留给自己。
-先从自己出发。按人设，你愿意主动让对方读这篇作品吗？有许可不表示对方开口要读。若你想留给自己，选 pass。
-如果愿意开口，再结合最近一次听到的对方的话判断时机。现在就想邀请，选 invite。想过些时候再考虑，选 later。
+INVITATION_DECISION = """我有一份写完的作品，眼前这个人想不想读？我愿不愿意邀请？
+这次许可给我选择的余地。对方是否亲口问过作品，和我有没有许可，是两件不同的事。听听这个人最近说的话。是一般的闲聊，还是当真想读？此刻对方方便吗？是否希望留到以后，或者由自己来问？
+再看看自己。如果一向愿意等别人来问，对方现在问了吗？如果一向乐意先开口，我会怎样看今天的时机？
+我愿意现在开口就选 invite。想等会儿再看看就选 later。想留给自己，或想等对方先提就选 pass。
 """ + INVITATION_ANSWERS
 
-INVITATION_AFTER_REPLY = """你有一份写完的作品。在这个私聊里，想不想主动问对方愿不愿意读？有许可不表示对方提出了请求。
-看一看你们上次的相处。上次对方回应你的邀请时，说的是那一天，还是也说到了以后？如果后来又聊过，对方提起了作品并且改了主意，还是只换了话题？此刻适合聊这份作品吗？
+
+def _invitation_after_reply(reply: object) -> str:
+    # A reader may quote a line to discuss just that passage. Keep their
+    # feedback on the writing distinct from their wishes for the next contact.
+    quoted = isinstance(reply, dict) and ("引用作品后写道" in reply or "仅引用了原文" in reply)
+    question = (
+        "对方有没有说过希望以后由谁先开口？如果对方表示想等自己想读时再来问，后来真的有问起你的新作吗？"
+        "不要把称赞作品或普通闲聊理解成想收到邀请。"
+        if quoted else
+        "区分对方对作品的感受和对以后联系的想法。上次回复里，对方想让我先提起新作，想自己来问，还是没提到？"
+        "后来是否又主动问起了作品？日常闲聊不能说明对方对作品改了主意。"
+    )
+    return f"""你有一份写完的作品。在这个私聊里，想不想主动问对方愿不愿意读？有许可不表示对方提出了请求。
+{question}
 从自己的人设出发，考虑你们的相处。愿意现在开口就选 invite。想等一等再决定，选 later。想留给自己，或者想让对方主动提起，选 pass。
 只有在截止之前还想重新考虑，才选 later。如果想等到截止之后，就放下这一次机会，选 pass。
 """ + INVITATION_ANSWERS
@@ -185,14 +198,18 @@ async def decide_window_contact(
         return None
     invitation = activity.context.get("topic_kind") == "private_work_invitation"
     prompt = INVITATION_DECISION if invitation else WINDOW_DECISION_PROMPT
-    if invitation and "previous_invitation_reply" in context:
-        prompt = INVITATION_AFTER_REPLY
+    if invitation:
         # Present the two exchanges in order. Do not collapse them into a
         # single opinion or treat a previous response as a standing request.
         context = dict(context)
-        context["上次收到邀请后，对方说"] = context.pop("previous_invitation_reply")
+        label = "最近对方说"
+        if "previous_invitation_reply" in context:
+            previous = context.pop("previous_invitation_reply")
+            prompt = _invitation_after_reply(previous)
+            context["上次收到邀请后，对方说"] = previous
+            label = "后来对方说"
         if "recent" in context:
-            context["后来对方说"] = {"当时": context.pop("recent_at"), "原话": context.pop("recent")}
+            context[label] = {"当时": context.pop("recent_at"), "原话": context.pop("recent")}
     if not invitation and "releasable_topic" in context:
         prompt += SCOPED_WINDOW_RULE
     answer = await _window_json(

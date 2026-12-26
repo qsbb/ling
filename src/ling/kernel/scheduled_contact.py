@@ -940,14 +940,17 @@ async def _invitation_input(
     if edition is None or row.not_before is None:
         return None
     recipient = (normalize_display_name(person.display_name) or "")[:24] if person.trust_level != "stranger" else ""
+    excerpt = f"正文中的一小段原文是「{edition.excerpt}」。" if edition.excerpt else ""
+    # A work is available for consideration. Only the later speaking turn
+    # frames it as an announcement, without implying when it was finished.
     material: dict[str, object] = {
-        "recipient": recipient, "topic_kind": "private_work_invitation", "topic": edition.topic,
+        "recipient": recipient, "topic_kind": "private_work_invitation", "topic": "我写完了一份作品。" + excerpt,
         "has_excerpt": bool(edition.excerpt),
     }
     zone = resolve_zone(timezone)
     decision: dict[str, object] = {
         "now": now.astimezone(zone).isoformat(), "expires_at": row.expires_at.astimezone(zone).isoformat(),
-        "recipient": recipient, "topic": edition.topic,
+        "recipient": recipient, "topic": "我有一份写完的作品。" + excerpt,
     }
     context, refs = await conversation(
         db, settings, window, person, edition.work.source["inspiration"]["persona"], now, zone, inbound_version,

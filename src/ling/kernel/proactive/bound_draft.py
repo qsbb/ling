@@ -145,13 +145,10 @@ def _initiative(opportunity, activity: ActivityDraftInput | None) -> tuple[str, 
         wish = "第一次和对方分享自己已核实的公开成果。没有证据表明对方参与过或已经看过"
     elif material.get("topic_kind") == "private_work_invitation":
         material = dict(material)
-        wish = (
-            "想问问眼前这个人，愿不愿意读我刚写好的作品。只说邀请对方的那句话，读稿入口由界面提供。"
-            if material.pop("has_excerpt", False) else
-            "想邀请对方读一下我写完的作品。用我平常说话的口吻，直接问对方愿不愿意读。"
-            "只写这句问话，读稿入口由界面提供。"
-        )
-        wish += "如果有摘录，可以引用这句正文。保留不知道的细节，不添加标题、情节、创作经过、对方近况或操作说明"
+        wish = "想问问眼前这个人，愿不愿意读我写好的作品。只说邀请对方的那句话，读稿入口由界面提供。"
+        if material.pop("has_excerpt", False):
+            wish += "如果有摘录，可以引用这句正文。"
+        wish += "保留不知道的细节，不添加标题、情节、创作经过、对方近况或操作说明"
     elif "模拟活动" in material:
         wish = "想和对方聊聊刚才在模拟生活中的经历"
         material = {key: value for key, value in material.items() if key in {

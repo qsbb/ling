@@ -123,7 +123,7 @@ async def test_a_web_turn_seen_by_this_role_can_inform_timing_only(logged_in, ro
     model = Choices("draft")
     monkeypatch.setattr(worker, "_MEMORY_ROUTER", model)
     await worker.handle_scheduled_contact({})
-    assert model.calls[0].get("recent") == NOW
+    assert model.calls[0]["最近对方说"]["原话"] == NOW
     assert NOW not in model.prompts[1]
     [row] = await _rows()
     assert row.state == "sent"
@@ -147,6 +147,40 @@ async def test_quoted_reply_survives_a_change_of_topic_only_for_the_decision(log
         for row in await _rows():
             binding = await db.get_one(ProactiveDraftBinding, row.id)
             assert all(s not in str((row.reason, row.draft_text, binding.snapshot)) for s in (REPLY, NOW, NEXT))
+
+
+async def test_readers_comments_stay_distinct_from_verbatim_manuscript_text(logged_in, route, edition, monkeypatch):
+    passage = "缺口转向窗外"
+    comment = "这个动词我喜欢。下次等我来问你吧。"
+    original = f"「{passage}」\n{comment}"
+    _, mid = await _next(logged_in, route, edition, monkeypatch, text=original)
+    [_, candidate] = await _rows()
+    async with session_scope() as db:
+        response = await db.get_one(Message, mid)
+        assert response.text == original
+
+        async def feedback(text):
+            response.text = text
+            await db.flush()
+            packet = await scheduled_contact.scheduled_input(db, candidate, route.now)
+            return packet.decision_context["previous_invitation_reply"]
+
+        # Quotation marks alone do not authorize discarding the reader's words.
+        for other in (f"「这句不是原稿」\n{comment}", f"「{passage}」很贴切。", f"我也想起一句「{passage}」"):
+            assert (await feedback(other))["原话"] == other
+        fragment = await feedback(f"「{passage}」")
+        assert passage not in str(fragment) and "原话" not in fragment
+        annotated = await feedback(f"「{passage}」\n我喜欢这句里的「转」")
+        assert "我喜欢这句里的「转」" in annotated.values() and passage not in str(annotated)
+        await db.rollback()
+
+    model = Choices("pass")
+    monkeypatch.setattr(worker, "_MEMORY_ROUTER", model)
+    await worker.handle_scheduled_contact({})
+    previous = model.calls[0]["上次收到邀请后，对方说"]
+    assert comment in previous.values() and passage not in str(model.prompts)
+    async with session_scope() as db:
+        assert (await db.get_one(Message, mid)).text == original
 
 
 async def test_an_invitation_reply_must_still_be_recallable(logged_in, route, edition, monkeypatch):
@@ -213,7 +247,7 @@ async def test_an_invitation_reply_must_still_be_recallable(logged_in, route, ed
     model = Choices("pass")
     monkeypatch.setattr(worker, "_MEMORY_ROUTER", model)
     await worker.handle_scheduled_contact({})
-    assert model.calls[0]["recent"] == NOW and REPLY not in str(model.prompts)
+    assert model.calls[0]["最近对方说"]["原话"] == NOW and REPLY not in str(model.prompts)
 
 
 @pytest.mark.parametrize("loss", ["other_chat", "expired", "before_words", "before_dispatch"])

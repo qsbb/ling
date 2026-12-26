@@ -236,14 +236,15 @@ async def test_can_pass_or_wait_and_reconsider_using_only_the_recent_seen_topic(
     [row] = await _rows()
     assert row.state == "candidate" and row.not_before == route.now + timedelta(minutes=10)
     assert row.last_gate_reasons == ["角色选择稍后再考虑联系"]
-    assert model.calls[0]["recent"] == "今天有点累"
+    assert model.calls[0]["最近对方说"]["原话"] == "今天有点累"
     assert (await get(logged_in, edition[0]))["invitation"]["current"]["state"] == "candidate"
     route.now = row.not_before
     _clock(monkeypatch, route.now)
     await _incoming(logged_in, route, "here", "我先去陪家人啦")
     await worker.handle_scheduled_contact({})
     await worker.handle_scheduled_contact({})
-    assert len(model.calls) == 2 and model.calls[1]["recent"] == "我先去陪家人啦"
+    assert len(model.calls) == 2 and model.calls[1]["最近对方说"]["原话"] == "我先去陪家人啦"
+    assert model.calls[0]["最近对方说"]["当时"] < model.calls[1]["最近对方说"]["当时"]
     assert all(text not in str(model.prompts) for text in ("另一个窗口的请求", LAST, EXCERPT, IDEA, NOTE))
     assert (await get(logged_in, edition[0]))["invitation"]["current"]["state"] == "passed"
     assert not await _sent() and not await listings(logged_in)
@@ -427,7 +428,7 @@ async def test_unread_arrival_drops_the_draft_then_reconsiders_the_latest_seen_c
     model = Choices("draft", "pass")
     monkeypatch.setattr(worker, "_MEMORY_ROUTER", model)
     await worker.handle_proactive_draft({})
-    assert model.calls[0]["recent"] == "周末想聊你的故事"
+    assert model.calls[0]["最近对方说"]["原话"] == "周末想聊你的故事"
     assert "周末想聊你的故事" not in model.prompts[-1]
     msg = await _incoming(logged_in, route, "here", "家里临时有事改天聊", unread=True)
     await worker.handle_proactive_dispatch({})
@@ -442,7 +443,7 @@ async def test_unread_arrival_drops_the_draft_then_reconsiders_the_latest_seen_c
     _clock(monkeypatch, route.now)
     await worker.handle_scheduled_contact({})
     assert len(model.calls) == 3
-    assert model.calls[-1]["recent"] == "家里临时有事改天聊"
+    assert model.calls[-1]["最近对方说"]["原话"] == "家里临时有事改天聊"
     assert not await _sent()
 
 
@@ -735,5 +736,5 @@ async def test_timing_uses_the_last_plain_message_without_replacing_it_with_an_o
     monkeypatch.setattr(worker, "_MEMORY_ROUTER", model)
     await allow(logged_in, edition)
     await worker.handle_scheduled_contact({})
-    assert model.calls[0].get("recent") == (None if attached else text)
+    assert model.calls[0].get("最近对方说", {}).get("原话") == (None if attached else text)
     assert old not in str(model.prompts) and "some-private-material" not in str(model.prompts)
