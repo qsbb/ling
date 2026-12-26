@@ -7,6 +7,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ling.domains.agenda.calendar import calendar_source_refs
+from ling.domains.evidence_kinds import SCHEDULE_STEP
 from ling.domains.presence.service import SceneView
 from ling.infra.models import ActivityRow, AgendaPlanRow, ScheduleSegmentRow
 
@@ -35,7 +36,10 @@ class CalendarLineage:
         if calendar_source_refs(refs):
             return True
         for ref in refs or []:
-            if isinstance(ref, str) and ref.startswith("schedule_segment:") and await self._segment(ref.removeprefix("schedule_segment:")):
+            if not isinstance(ref, str) or not ref.startswith(("schedule_segment:", SCHEDULE_STEP)):
+                continue
+            segment_id = ref.partition(":")[2]
+            if not segment_id or await self._segment(segment_id):
                 return True
         return False
 

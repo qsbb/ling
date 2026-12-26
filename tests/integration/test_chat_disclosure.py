@@ -136,7 +136,10 @@ async def test_unknown_model_guess_never_expands_input(logged_in: TestEnv, monke
     assert SECRET not in str(requests[0][:-1]) and "[]" in requests[0][-2].content
 
 
-async def test_private_calendar_ancestor_cannot_become_public_scene_or_memory(logged_in):
+@pytest.mark.parametrize("private_source", ["parent", "step"])
+async def test_private_calendar_ancestor_cannot_become_public_scene_or_memory(logged_in, private_source):
+    from ling.domains.activity.service import ActivityService
+    from ling.domains.agenda.timeline import plan_day_for
     from ling.domains.presence.service import PresenceService
     from ling.infra.models import ActivityRow, ScheduleSegmentRow
     from ling.kernel.self_view import SelfViewBuilder
@@ -145,19 +148,32 @@ async def test_private_calendar_ancestor_cannot_become_public_scene_or_memory(lo
 
     env = logged_in
     moment = datetime.now(UTC)
-    plan = await _insert_plan(moment.date())
+    plan = await _insert_plan(plan_day_for(moment, "Asia/Shanghai"))
     top = await _insert_segment(plan, start_at=moment, end_at=moment + timedelta(hours=2),
                                 title="不可披露的约定", is_leaf=False)
     leaf = await _insert_segment(plan, start_at=moment, end_at=moment + timedelta(hours=1),
                                  title="泛化后的子段", parent_id=top, layer="hour")
+    await _insert_segment(plan, start_at=moment + timedelta(hours=1), end_at=moment + timedelta(hours=2),
+                          title="无关的私人安排", parent_id=top, layer="hour", refs=("life_calendar",))
     # Completed evidence is intentionally public; that flag is NOT the source permission.
     act = await _completed_activity(env, evidence="回家后收起伞", visibility="public")
     async with session_scope() as s:
         row = await s.get(ActivityRow, act)
-        row.schedule_segment_id = leaf
-        await PresenceService(s, actor_id=ACTOR).commit_scene(
-            state="errand", activity_id=act, source_event_ids=["schedule_segment:" + leaf],
+        presence = PresenceService(s, actor_id=ACTOR)
+        await presence.commit_scene(state="errand", activity_id=act, source_event_ids=["schedule_segment:" + leaf])
+        assert (await presence.scene()).expired  # A completed receipt cannot establish a current scene.
+        service = ActivityService(s, actor_id=ACTOR)
+        refs = ["schedule_segment:" + top]
+        started = await service.start_for_segment(
+            segment_id=top, kind="errand", source_event_ids=refs, offer_only=True, now=moment,
         )
+        current = started.activity.activity_id
+        assert await service.resolve_schedule_choice(
+            current, segment_id=top, choice="simulate", now=moment, step_ids=(leaf,),
+            simulation_action="整理伞架",
+        )
+        await presence.commit_scene(state="errand", activity_id=current, source_event_ids=refs)
+        row.schedule_segment_id = leaf
 
     async def fragments():
         async with session_scope() as s:
@@ -169,7 +185,8 @@ async def test_private_calendar_ancestor_cannot_become_public_scene_or_memory(lo
     assert all("scene" in v.sources() for v in before)
     assert all("self_timeline" in v.sources() for v in before[:2])
     async with session_scope() as s:
-        (await s.get(ScheduleSegmentRow, top)).source_event_ids = ["life_calendar"]
+        hidden = top if private_source == "parent" else leaf
+        (await s.get(ScheduleSegmentRow, hidden)).source_event_ids = ["life_calendar"]
     after = await fragments()
     for view in after:
         assert "scene" not in view.sources() and "self_timeline" not in view.sources()
