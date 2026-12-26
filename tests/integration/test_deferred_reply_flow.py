@@ -39,6 +39,7 @@ from ling.infra.models import (
     Persona,
     Turn,
     Window,
+    WindowContext,
     WindowDialogueOverride,
 )
 from tests.integration.conftest import (
@@ -58,6 +59,7 @@ class _CountingRouter:
         self.reply = reply
         self.calls = 0
         self.prompts: list[str] = []
+        self.inputs: list[list[tuple[str, str]]] = []
 
     async def stream(self, config, *, profile, messages, **kwargs):  # noqa: ANN001, ANN003, ARG002
         from ling.models.router import StreamOutcome
@@ -65,6 +67,7 @@ class _CountingRouter:
 
         self.calls += 1
         self.prompts.append("\n".join(str(message.content) for message in messages))
+        self.inputs.append([(m.role, m.content) for m in messages])
         yield ModelChunk(delta=self.reply), StreamOutcome()
         yield ModelChunk(done=True), StreamOutcome(text=self.reply)
 
@@ -231,7 +234,7 @@ async def test_no_reply_before_due_then_exactly_one_new_turn(
 
 
 @pytest.mark.parametrize("phase", [
-    "waiting", "queued", "expired_in_queue", "generating", "owner_changed", "changed", "withdrawn",
+    "waiting", "queued", "expired_in_queue", "generating", "owner_changed", "changed", "withdrawn", "rebound",
 ])
 async def test_deferred_reply_still_belongs_to_this_input(web_env, monkeypatch, phase):  # noqa: F811
     await _web_window()
@@ -248,6 +251,8 @@ async def test_deferred_reply_still_belongs_to_this_input(web_env, monkeypatch, 
                 job.hard_deadline_at = NOW + timedelta(seconds=46)
             elif phase == "changed":
                 message.text = "后来换掉的内容"
+            elif phase == "rebound":
+                message.group_feedback_binding = "group_history_only"
             elif phase == "withdrawn":
                 message.retracted_at = NOW
                 message.retracted_after_seen = True
@@ -261,7 +266,7 @@ async def test_deferred_reply_still_belongs_to_this_input(web_env, monkeypatch, 
                 if check := kwargs.get("recheck_authorization"):
                     await check()
             async for chunk, outcome in super().stream(config, profile=profile, messages=messages, **kwargs):
-                if chunk.done and phase in {"generating", "owner_changed", "changed"}:
+                if chunk.done and phase in {"generating", "owner_changed", "changed", "rebound"}:
                     await change()
                 yield chunk, outcome
 
@@ -270,7 +275,7 @@ async def test_deferred_reply_still_belongs_to_this_input(web_env, monkeypatch, 
     if phase in {"waiting", "withdrawn"}:
         await change()
     await _sweep_at(NOW + timedelta(seconds=46))
-    assert router.calls == int(phase in {"generating", "owner_changed", "changed"})
+    assert router.calls == int(phase in {"generating", "owner_changed", "changed", "rebound"})
     assert not await _actor_messages("win_def")
     async with session_scope() as session:
         [row] = (await session.scalars(select(DeferredReply))).all()
@@ -492,9 +497,11 @@ async def test_new_input_during_generation_still_blocks_delivery(
     assert stored.reason == deferred.PREEMPT_REASON_NEW_INPUT
 
 
+@pytest.mark.parametrize("intervening", [1, 5])
 async def test_actor_message_does_not_preempt_own_deferred_reply(
     web_env: TestEnv,  # noqa: F811
     monkeypatch: pytest.MonkeyPatch,
+    intervening: int,
 ) -> None:
     """她自己先说了一句（`role=actor`）不该把自己那条延后回复抢占掉。
 
@@ -504,21 +511,69 @@ async def test_actor_message_does_not_preempt_own_deferred_reply(
     monkeypatch.setattr(worker_module, "_MEMORY_ROUTER", router)
 
     await _web_window()
-    await _user_message("win_def", sequence=1)
+    question = "河边那株开白花的树叫什么？"
+    await _user_message("win_def", sequence=1, text=question)
     await _schedule(delay_ms=45_000, input_sequence=1)
     async with session_scope() as session:
-        session.add(
-            Message(
-                id="msg_actor_2",
-                window_id="win_def",
-                role="actor",
-                text="我先说别的",
-                sequence=2,
+        for seq in range(2, 2 + intervening):
+            session.add(
+                Message(
+                    id=f"msg_actor_{seq}",
+                    window_id="win_def",
+                    role="actor",
+                    text=f"我先说别的，第 {seq} 句。",
+                    sequence=seq,
+                )
             )
-        )
 
     await _sweep_at(NOW + timedelta(seconds=45))
     assert router.calls == 1, "她自己的话把她那条延后回复抢没了"
+    [prompt] = router.prompts
+    assert prompt.count(question) == 1
+    assert f"我先说别的，第 {intervening + 1} 句。" in prompt
+    assert prompt.count("我先说别的") < 5
+    [request] = router.inputs
+    assert request[-1] == ("user", question)
+    asides = [line for role, line in request if role == "assistant"]
+    assert f"我先说别的，第 {intervening + 1} 句。" == asides[-1]
+    assert any(role == "system" and f"最近的 {len(asides)} 条消息是在收到它之后" in line for role, line in request)
+    async with session_scope() as db:
+        saved = (await db.scalars(select(Message).where(Message.window_id == "win_def").order_by(Message.sequence))).all()
+        assert [m.text for m in saved] == [
+            question, *(f"我先说别的，第 {i} 句。" for i in range(2, 2 + intervening)), router.reply,
+        ]
+
+
+@pytest.mark.parametrize("status", ["summarized", "other_audience", "filtered"])
+async def test_deferred_turn_requires_a_visible_original(web_env, monkeypatch, status):  # noqa: F811
+    router = _CountingRouter()
+    monkeypatch.setattr(worker_module, "_MEMORY_ROUTER", router)
+    await _web_window()
+    await _user_message("win_def", sequence=1, text="更早的消息不应回到这里。")
+    question = "那片银杏叶夹在哪一页？"
+    await _user_message("win_def", sequence=2, text=question)
+    await _schedule(input_sequence=2)
+    async with session_scope() as db:
+        db.add(WindowContext(id="context_def", window_id="win_def", summary_through_sequence=2))
+        if status == "other_audience":
+            (await db.get_one(Message, "msg_win_def_2")).group_feedback_binding = "former_group"
+    if status == "filtered":
+        from ling.domains.conversation.service import ConversationService
+
+        async def withheld(*args, **kwargs):
+            return []
+
+        monkeypatch.setattr(ConversationService, "messages_for_prompt", withheld)
+    await _sweep_at(NOW + timedelta(seconds=45))
+    if status != "summarized":
+        assert not router.prompts and not await _actor_messages("win_def")
+        async with session_scope() as db:
+            [row] = (await db.scalars(select(DeferredReply))).all()
+            assert row.state == "cancelled" and row.reason == "source_unavailable"
+    else:
+        [prompt] = router.prompts
+        assert prompt.count(question) == 1 and "更早的消息" not in prompt
+        assert await _actor_messages("win_def") == [router.reply]
 
 
 # ------------------------------------------------------------------ 授权/受众重取

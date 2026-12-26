@@ -17,6 +17,7 @@ from ling.infra.models import DeferredReply, MemorySourceForgetMarker, Message, 
 @dataclass(frozen=True)
 class WebReplySource:
     message_id: str
+    sequence: int
     revision: str
     invitation: bool
 
@@ -66,7 +67,7 @@ async def current_source(
         Message.window_id == window_id, Message.role == "user", Message.sequence == input_sequence,
         Message.id == row.source_message_id if row.source_message_id else Message.turn_id == row.source_turn_id,
         Message.state == "completed", Message.retracted_at.is_(None), Message.recalled_at.is_(None),
-        visible_to_model(),
+        Message.group_feedback_binding.is_(None), visible_to_model(),
         ~select(MemorySourceForgetMarker.message_id).where(MemorySourceForgetMarker.message_id == Message.id).exists(),
     ).execution_options(populate_existing=True)
     source = await db.scalar(query.with_for_update(read=True, of=Message) if lock else query)
@@ -89,4 +90,4 @@ async def current_source(
         return None, "hard_deadline_exceeded"
     if not row.lease_until or now >= row.lease_until:
         return None, "claim_expired"
-    return WebReplySource(source.id, revision, invitation), ""
+    return WebReplySource(source.id, source.sequence, revision, invitation), ""

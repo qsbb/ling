@@ -1487,6 +1487,12 @@ class TurnCoordinator:
                     recall_connector=recall_connector,
                 )
                 compile_ms = (time.monotonic() - compile_started) * 1000
+                if self._resumed_reply and not any(
+                    m.role == "user" and m.source_message_id == self._resumed_reply.source.message_id
+                    for m in compiled.annotated
+                ):
+                    self._resumed_reply.blocked = "source_unavailable"
+                    raise TurnSourceChanged
                 # Context reads and recall bookkeeping are complete. The request
                 # and the window used to prepare it must not track later ORM reads.
                 await session.commit()

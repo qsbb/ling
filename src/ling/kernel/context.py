@@ -443,7 +443,7 @@ class CompiledMessage:
     sender: str | None = None
     at: datetime | None = None
     system_layout: SystemLayout | None = field(default=None, repr=False, compare=False)
-    # Turn-local deduplication between the short history and the actual QQ screen.
+    # Turn-local provenance for QQ screen deduplication and the scheduled Web input.
     source_message_id: str | None = field(default=None, repr=False, compare=False)
     source_attachment_id: str | None = field(default=None, repr=False, compare=False)
     source_reply_token: str | None = field(default=None, repr=False, compare=False)
@@ -2413,18 +2413,27 @@ class ContextCompiler:
             )
 
         usable.reverse()
-        nearest_self = next(iter(group_own.values()), None)
-        if nearest_self is not None and not any(row.message_id == nearest_self.message_id for row in usable):
-            # An early short-history stop can land between a member's line
-            # and our real reply. Preserve that reply within the same token budget.
-            clipped = _fit_message_text(nearest_self.text, single_cap)
+        # Keep the nearest group reply or the one still pending Web input.
+        # Other messages from the actor can push it out of short history.
+        anchor = next(iter(group_own.values()), None)
+        if resumed_reply and not is_group and not any(m.message_id == resumed_reply.message_id for m in usable):
+            original = await self._conversation.messages_for_prompt(
+                window_id, limit=1, after_sequence=resumed_reply.sequence - 1,
+                before_sequence=resumed_reply.sequence + 1, confirmed_replies=records_on_request,
+                setting_source=setting.source if setting else None,
+            )
+            anchor = next((m for m in original if m.message_id == resumed_reply.message_id and m.role == "user"), None)
+        if anchor is not None and not any(row.message_id == anchor.message_id for row in usable):
+            clipped = _fit_message_text(anchor.text, single_cap)
             cost = estimate_tokens(clipped)
-            while used_tokens + cost > HISTORY_TOKEN_BUDGET and usable:
+            while usable and (
+                used_tokens + cost > HISTORY_TOKEN_BUDGET or (resumed_reply and len(usable) >= recent_limit)
+            ):
                 oldest = usable.pop(0)
                 used_tokens -= estimate_tokens(oldest.text)
             if used_tokens + cost <= HISTORY_TOKEN_BUDGET:
-                fetched.append(nearest_self)
-                usable.append(replace(nearest_self, text=clipped))
+                fetched.append(anchor)
+                usable.append(replace(anchor, text=clipped))
                 usable.sort(key=lambda row: row.sequence)
                 used_tokens += cost
         dropped: list[MessageView] = []
@@ -3186,7 +3195,9 @@ class ContextCompiler:
                     # 发言没有署名，留 None 而不是编一个。
                     sender=name if role == "user" else None,
                     at=getattr(msg, "created_at", None),
-                    source_message_id=msg.message_id if is_group else None,
+                    source_message_id=msg.message_id if is_group or (
+                        resumed_reply and msg.message_id == resumed_reply.message_id
+                    ) else None,
                     source_reply_token=mark if is_group else None,
                 )
             )
@@ -3440,16 +3451,31 @@ class ContextCompiler:
                 CompiledMessage(role="system", content=c.text, key=lane_key(c.lane), lane=c.lane)
                 for c in contributions
             ]
-        if (resumed_reply and resumed_reply.invitation and not is_group and channel == "web"
-                and any(m.message_id == resumed_reply.message_id and m.role == "user" for m in prompt_history)):
-            # Identify the verified invitation separately from the reader's own words.
-            system_messages.append(CompiledMessage(
-                role="system", key=lane_key("self_state"), lane="self_state",
-                content=(
+        if resumed_reply and not is_group:
+            # Re-read the original question once. Do not present an intervening
+            # assistant message as the text to continue, or alter stored history.
+            pending = next((
+                i for i, m in enumerate(annotated)
+                if m.role == "user" and m.source_message_id == resumed_reply.message_id
+            ), None)
+            notices = []
+            if pending is not None and resumed_reply.invitation and channel == "web":
+                notices.append(
                     "对方这条消息是在回复你的作品邀请。你是作者，作品当时已经定稿。"
                     "本次未附上原稿和阅读进度，无法据此复述原文或判断对方读到了哪里。"
-                ),
-            ))
+                )
+            if pending is not None and (asides := annotated[pending + 1:]) and all(
+                m.role == "assistant" and m.lane == "history" for m in asides
+            ):
+                annotated.append(annotated.pop(pending))
+                notices.append(
+                    f"最后一条来信是你现在重看的原话。你最近的 {len(asides)} 条消息是在收到它之后、"
+                    "等待回复期间发出的。对方没有重发。"
+                )
+            system_messages.extend(
+                CompiledMessage(role="system", key=lane_key("self_state"), lane="self_state", content=notice)
+                for notice in notices
+            )
         compiled_meta["system_message_count"] = len(system_messages)
         annotated = system_messages + annotated
         if "gist_candidates" in compiled_meta:
