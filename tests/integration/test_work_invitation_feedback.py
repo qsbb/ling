@@ -1,7 +1,7 @@
 """Timing a new invitation can reflect an actual, still available private exchange."""
 
 import asyncio
-from datetime import timedelta
+from datetime import datetime, timedelta
 
 import pytest
 from sqlalchemy import select
@@ -34,6 +34,7 @@ from tests.integration.test_work_invitation import yesterday as yesterday
 
 pytestmark = pytest.mark.w0_web
 REPLY = "上回那篇我只看了开头，最近我想先自己写一写。"
+AWAY = "稿子等我旅行回来再看吧，我这几天都不方便。"
 NOW = "刚收拾完花盆，泡了杯茶。"
 NEXT = "没有把手的杯子留在窗台，盛满了昨晚的雨。"
 
@@ -127,6 +128,159 @@ async def test_a_web_turn_seen_by_this_role_can_inform_timing_only(logged_in, ro
     assert NOW not in model.prompts[1]
     [row] = await _rows()
     assert row.state == "sent"
+
+
+async def test_reconsidering_may_use_the_original_remark_but_not_a_copy_or_an_edited_message(
+    logged_in, route, edition, monkeypatch,
+):
+    mid = await _web(logged_in, route, AWAY)
+    await allow(logged_in, edition)
+    model = Choices("later", "draft")
+    monkeypatch.setattr(worker, "_MEMORY_ROUTER", model)
+    await worker.handle_scheduled_contact({})
+    [candidate] = await _rows()
+    assert AWAY not in candidate.reason and mid not in candidate.reason
+    route.now = candidate.not_before
+    _clock(monkeypatch, route.now)
+    async with session_scope() as db:
+        packet = await scheduled_contact.scheduled_input(db, candidate, route.now)
+        assert str(packet.decision_context).count(AWAY) == 1
+    await _web(logged_in, route, NOW, key="later")
+    policy = MemoryPolicy()
+
+    async def memory(_):
+        return policy
+
+    monkeypatch.setattr(invitation_context, "published_memory_policy", memory)
+    async with session_scope() as db:
+        async def decision():
+            return await scheduled_contact.scheduled_input(db, candidate, route.now)
+
+        original = await decision()
+        assert AWAY in str(original.decision_context) and NOW in str(original.decision_context)
+        assert AWAY not in str(original.references) and mid not in str(original.references)
+        for restricted in (MemoryPolicy(max_injected_memories=0), MemoryPolicy(gist_mode="records"),
+                           MemoryPolicy(max_injected_memories=1)):
+            policy = restricted
+            fresh = await decision()
+            assert AWAY not in str(fresh.decision_context) and fresh.references != original.references
+        assert fresh.decision_context["recent"] == NOW
+        policy = MemoryPolicy()
+        msg = await db.get_one(Message, mid)
+        for field, replacement in (
+            ("text", "我想读"), ("memory_hidden_at", route.now), ("retracted_at", route.now),
+            ("attachments_json", [{"name": "私人附件"}]), ("context_sources", ["private"]),
+        ):
+            prior = getattr(msg, field)
+            setattr(msg, field, replacement)
+            await db.flush()
+            changed = await decision()
+            assert AWAY not in str(changed.decision_context) and changed.references != original.references
+            assert "我想读" not in str(changed.decision_context) and changed.decision_context["recent"] == NOW
+            setattr(msg, field, prior)
+            await db.flush()
+        assert (await decision()).references == original.references
+    await worker.handle_scheduled_contact({})
+    first, second, wording = model.calls
+    assert second["上次考虑时听到的原话"] == first["最近对方说"]
+    assert second["后来对方说"]["原话"] == NOW
+    assert AWAY not in str(wording) and NOW not in str(wording)
+    assert len(await listings(logged_in)) == 1
+
+
+async def test_recheck_while_reconsidering_cannot_reuse_forgotten_words(logged_in, route, edition, monkeypatch):
+    mid = await _web(logged_in, route, AWAY)
+    await allow(logged_in, edition)
+    monkeypatch.setattr(worker, "_MEMORY_ROUTER", Choices("later"))
+    await worker.handle_scheduled_contact({})
+    [candidate] = await _rows()
+    route.now = candidate.not_before
+    _clock(monkeypatch, route.now)
+    await _web(logged_in, route, NOW, key="today")
+    attempts = []
+
+    class Queued(Choices):
+        async def stream(self, config, *, messages, **kwargs):
+            if not attempts:
+                attempts.append(messages[-1].content)
+                async with session_scope() as db:
+                    msg = await db.get_one(Message, mid)
+                    db.add(MemorySourceForgetMarker(
+                        message_id=mid, window_id="here", subject_id=logged_in.subject_id,
+                        turn_id=msg.turn_id, forgotten_at=route.now,
+                    ))
+                await kwargs["recheck_authorization"]()
+            async for item in super().stream(config, messages=messages, **kwargs):
+                yield item
+
+    model = Queued("pass")
+    monkeypatch.setattr(worker, "_MEMORY_ROUTER", model)
+    await worker.handle_scheduled_contact({})
+    assert AWAY in attempts[0] and not model.calls
+    [retry] = await _rows()
+    assert retry.state == "candidate"
+    route.now = retry.not_before
+    _clock(monkeypatch, route.now)
+    await worker.handle_scheduled_contact({})
+    [current] = model.calls
+    assert NOW in str(current) and AWAY not in str(current)
+    assert datetime.fromisoformat(current["我上次对这份邀请的决定"]["想再考虑的时间"]) == candidate.not_before
+    assert not await listings(logged_in)
+
+
+async def test_the_three_remarks_share_the_same_recall_budget(logged_in, route, edition, monkeypatch):
+    await _next(logged_in, route, edition, monkeypatch)
+    await _web(logged_in, route, AWAY, key="away")
+    model = Choices("later", "pass")
+    monkeypatch.setattr(worker, "_MEMORY_ROUTER", model)
+    await worker.handle_scheduled_contact({})
+    [_, pending] = await _rows()
+    route.now = pending.not_before
+    _clock(monkeypatch, route.now)
+    await _web(logged_in, route, NOW, key="later")
+
+    async def memory(_):
+        return MemoryPolicy(max_injected_memories=budget)
+
+    monkeypatch.setattr(invitation_context, "published_memory_policy", memory)
+    async with session_scope() as db:
+        for budget in range(4):
+            packet = await scheduled_contact.scheduled_input(db, pending, route.now)
+            seen = str(packet.decision_context)
+            for i, statement in enumerate((NOW, AWAY, REPLY)):
+                assert (statement in seen) == (i < budget)
+                assert statement not in str(packet.references) and statement not in str(packet.context)
+    await worker.handle_scheduled_contact({})
+    _, again = model.calls
+    assert again["上次考虑时听到的原话"]["原话"] == AWAY
+    assert again["上次收到邀请后，对方说"]["原话"] == REPLY
+    assert again["后来对方说"]["原话"] == NOW
+    assert len(await listings(logged_in)) == 1
+
+
+async def test_returning_to_an_invitation_keeps_the_readers_words_and_my_own_timing_separate(
+    logged_in, route, edition, monkeypatch,
+):
+    await _next(logged_in, route, edition, monkeypatch)
+    model = Choices("later", "later", "draft")
+    monkeypatch.setattr(worker, "_MEMORY_ROUTER", model)
+    await worker.handle_scheduled_contact({})
+    for _ in range(2):
+        [_, pending] = await _rows()
+        route.now = pending.not_before + timedelta(minutes=3)
+        _clock(monkeypatch, route.now)
+        await worker.handle_scheduled_contact({})
+    first, second, third, wording = model.calls
+    field = "我上次对这份邀请的决定"
+    assert field not in first
+    for past, current in ((first, second), (second, third)):
+        assert REPLY in str(current["上次收到邀请后，对方说"])
+        assert current[field]["当时"] == past["now"]
+        chosen = datetime.fromisoformat(past["now"]) + timedelta(minutes=10)
+        assert current[field]["想再考虑的时间"] == chosen.isoformat()
+        assert chosen < datetime.fromisoformat(current["now"])
+    assert field not in wording and REPLY not in model.prompts[-1]
+    assert len(await listings(logged_in)) == 2
 
 
 async def test_quoted_reply_survives_a_change_of_topic_only_for_the_decision(logged_in, route, edition, monkeypatch):
@@ -356,6 +510,7 @@ async def test_a_queued_request_loses_the_readers_previous_reply_but_can_reconsi
     await worker.handle_scheduled_contact({})
     assert received[-2:] == ["decision", "wording"]
     assert REPLY not in str(model.prompts[-2:])
+    assert "我上次对这份邀请的决定" not in model.calls[-2]
     [fresh] = await listings(logged_in)
     assert fresh["id"] != edition[0]
 

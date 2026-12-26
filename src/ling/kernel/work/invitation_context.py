@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta, tzinfo
+from datetime import UTC, datetime, timedelta, tzinfo
 from typing import TYPE_CHECKING
 
 from sqlalchemy import String, and_, cast, or_, select
 
+from ling.domains.delivery_keys import digest
 from ling.infra.models import (
     ActorEvent,
     Message,
@@ -98,16 +99,21 @@ async def last_quote(db: AsyncSession, parent: Message, subject_id: str, body: s
     return quote_position(reply.text, body) if reply else None
 
 
+def _remark(message: Message) -> str:
+    version = digest([_message_topic(message), message.created_at.astimezone(UTC).isoformat()])
+    return f"{message.sequence}:{version}"
+
+
 async def conversation(
     db: AsyncSession, settings: Settings, window: Window, person: Subject, persona: str,
-    now: datetime, zone: tzinfo, latest: int,
-) -> tuple[dict[str, object], list[str]]:
-    """At most the current remark and a direct reply to a still readable invitation."""
+    now: datetime, zone: tzinfo, latest: int, *, earlier: object = None,
+) -> tuple[dict[str, object], list[str], str | None]:
+    """The current remark, the one behind a deferral and a direct reply share one recall budget."""
     if not latest or person.trust_level == "stranger":
-        return {}, []
+        return {}, [], None
     policy = await published_memory_policy(db)
     if policy.max_injected_memories <= 0 or policy.records_on_request:
-        return {}, []
+        return {}, [], None
     scope = (
         *_visible_inbound(window.id, person.id, now), Message.origin == "user_statement",
         Message.created_at >= now - timedelta(days=policy.max_retention_days),
@@ -116,13 +122,31 @@ async def conversation(
     current = await _words(db, heard.where(Message.sequence == latest, Message.reply_to_message_id.is_(None)))
     context: dict[str, object] = {}
     refs: list[str] = []
+    remark = None
     if current:
         context["recent"] = current.text
         moment = current.created_at.astimezone(zone).isoformat()
         context["recent_at"] = moment
         refs.extend((_message_topic(current), moment))
-    if current and policy.max_injected_memories == 1:
-        return context, refs
+        remark = _remark(current)
+        if policy.max_injected_memories == 1:
+            return context, refs, remark
+
+    # An ordinary conversation can move on while the invitation is waiting.
+    # Re-open only the very same words; never substitute an older utterance.
+    if current and isinstance(earlier, str):
+        sequence = earlier.partition(":")[0]
+        if (sequence.isascii() and sequence.isdecimal() and len(sequence) <= len(str(latest))
+                and int(sequence) < latest):
+            past = await _words(db, heard.where(
+                Message.sequence == int(sequence), Message.reply_to_message_id.is_(None),
+            ))
+            if past and _remark(past) == earlier:
+                moment = past.created_at.astimezone(zone).isoformat()
+                context["earlier_remark"] = {"当时": moment, "原话": past.text}
+                refs.extend((earlier, moment))
+                if policy.max_injected_memories == 2:
+                    return context, refs, remark
 
     # Locate a reference without loading a reader's text. Ordinary quotes,
     # matching invitation wording and opening the manuscript do not qualify.
@@ -139,14 +163,14 @@ async def conversation(
     ).order_by(Message.sequence.desc()).limit(1).execution_options(populate_existing=True)
     prior = (await db.execute(candidate)).first()
     if not prior:
-        return context, refs
+        return context, refs, remark
     mid, quote, sequence, row = prior
     edition = await authorized(db, settings, row, now, lock=True)
     if not edition:
-        return context, refs
+        return context, refs, remark
     parent = await receipt(db, row)
     if not parent or parent.id != quote or parent.sequence >= sequence:
-        return context, refs
+        return context, refs, remark
     reply = await _words(db, heard.where(
         Message.id == mid, Message.reply_to_message_id == parent.id, Message.sequence == sequence,
         Message.created_at >= row.sent_at,
@@ -155,4 +179,4 @@ async def conversation(
         moment = reply.created_at.astimezone(zone).isoformat()
         context["previous_invitation_reply"] = _reader_reply(moment, reply.text, edition.draft.data["body"])
         refs.extend((row.id, parent.id, moment, _message_topic(reply)))
-    return context, refs
+    return context, refs, remark

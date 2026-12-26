@@ -236,6 +236,7 @@ async def test_can_pass_or_wait_and_reconsider_using_only_the_recent_seen_topic(
     [row] = await _rows()
     assert row.state == "candidate" and row.not_before == route.now + timedelta(minutes=10)
     assert row.last_gate_reasons == ["角色选择稍后再考虑联系"]
+    assert "我上次对这份邀请的决定" not in model.calls[0]
     assert model.calls[0]["最近对方说"]["原话"] == "今天有点累"
     assert (await get(logged_in, edition[0]))["invitation"]["current"]["state"] == "candidate"
     route.now = row.not_before
@@ -243,8 +244,12 @@ async def test_can_pass_or_wait_and_reconsider_using_only_the_recent_seen_topic(
     await _incoming(logged_in, route, "here", "我先去陪家人啦")
     await worker.handle_scheduled_contact({})
     await worker.handle_scheduled_contact({})
-    assert len(model.calls) == 2 and model.calls[1]["最近对方说"]["原话"] == "我先去陪家人啦"
-    assert model.calls[0]["最近对方说"]["当时"] < model.calls[1]["最近对方说"]["当时"]
+    assert len(model.calls) == 2 and model.calls[1]["后来对方说"]["原话"] == "我先去陪家人啦"
+    assert model.calls[1]["上次考虑时听到的原话"] == model.calls[0]["最近对方说"]
+    assert model.calls[1]["我上次对这份邀请的决定"] == {
+        "当时": model.calls[0]["now"], "想再考虑的时间": model.calls[1]["now"],
+    }
+    assert model.calls[0]["最近对方说"]["当时"] < model.calls[1]["后来对方说"]["当时"]
     assert all(text not in str(model.prompts) for text in ("另一个窗口的请求", LAST, EXCERPT, IDEA, NOTE))
     assert (await get(logged_in, edition[0]))["invitation"]["current"]["state"] == "passed"
     assert not await _sent() and not await listings(logged_in)

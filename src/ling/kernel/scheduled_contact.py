@@ -929,7 +929,7 @@ async def modern_contact_window_busy(
 
 async def _invitation_input(
     db: AsyncSession, row: ProactiveOpportunity, window: Window, person: Subject,
-    now: datetime, timezone: str, inbound_version: int,
+    now: datetime, timezone: str, inbound_version: int, review: object,
 ) -> ActivityDraftInput | None:
     """Only deliberation sees the conversation. The composer gets the approved excerpt, if any."""
     from ling.kernel.work.invitation import authorized
@@ -952,16 +952,33 @@ async def _invitation_input(
         "now": now.astimezone(zone).isoformat(), "expires_at": row.expires_at.astimezone(zone).isoformat(),
         "recipient": recipient, "topic": "我有一份写完的作品。" + excerpt,
     }
-    context, refs = await conversation(
+    # not_before can change due to a queue or a busy chat. Only a recorded
+    # decision has an actual time she wanted to come back to this question.
+    earlier = None
+    if isinstance(review, dict):
+        try:
+            at = datetime.fromisoformat(review["at"])
+            requested = datetime.fromisoformat(review["requested"])
+            if at > now or requested > now:
+                return None
+        except (KeyError, TypeError, ValueError):
+            return None
+        decision["previous_review"] = {
+            "当时": at.astimezone(zone).isoformat(), "想再考虑的时间": requested.astimezone(zone).isoformat(),
+        }
+        earlier = review.get("remark")
+    context, refs, remark = await conversation(
         db, settings, window, person, edition.work.source["inspiration"]["persona"], now, zone, inbound_version,
+        earlier=earlier,
     )
     decision.update(context)
     # A later choice needs a fresh occasion and the same reader. Do not store chat text.
     binding = [material, opportunity_source(row), inbound_version, refs, row.not_before.isoformat(),
-               row.expires_at.isoformat()]
+               row.expires_at.isoformat(), review]
     fingerprint = hashlib.sha256(json.dumps(binding, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
     return ActivityDraftInput(
-        {"action": row.id, "context": fingerprint, "agenda_control": await _control_revision(db, row.actor_id)},
+        {"action": row.id, "context": fingerprint, "agenda_control": await _control_revision(db, row.actor_id),
+         "invitation_remark": remark},
         material, decision_context=decision,
     )
 
@@ -997,6 +1014,8 @@ async def _window_input(
     fields = {"motive", "cue", "topic", "facts"}
     if life:
         fields |= {"v", "need", "purpose"}
+        if isinstance(metadata, dict) and metadata.get("v") == 5:
+            fields.add("review")
     if (
         not isinstance(metadata, dict)
         or set(metadata) - fields
@@ -1039,7 +1058,7 @@ async def _window_input(
         if is_invitation:
             if invitation_need(topic_ref) != metadata["need"] or purpose is not None or refs:
                 return None
-            return await _invitation_input(db, row, window, person, now, timezone, inbound_version)
+            return await _invitation_input(db, row, window, person, now, timezone, inbound_version, metadata.get("review"))
         if is_public_result:
             if public_result_need(topic_ref) != metadata["need"] or purpose is not None or refs:
                 return None

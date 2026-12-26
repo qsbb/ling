@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import secrets
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -241,6 +242,16 @@ async def finish_generation(
         if opportunity.reason_code != REASON_ACTIVITY_DONE:
             opportunity.last_gate_at, opportunity.last_gate_allowed = moment, False
             opportunity.last_gate_reasons = [defer_reason or "角色选择稍后再考虑联系"]
+            context = (binding.snapshot or {}).get("activity_context") or {}
+            if defer_reason is None and "invitation_remark" in context:
+                # This is her decision, not the scheduler's next retry. Keep
+                # just the times and a revocable reference to what she heard.
+                metadata = json.loads(opportunity.reason)
+                metadata["review"] = {
+                    "at": moment.isoformat(), "requested": reconsider_at.isoformat(),
+                    "remark": context["invitation_remark"],
+                }
+                opportunity.reason = json.dumps(metadata, ensure_ascii=False)
             if opportunity.not_before is not None:
                 reconsider_at = max(reconsider_at, opportunity.not_before)
         opportunity.not_before = min(reconsider_at, opportunity.expires_at)
