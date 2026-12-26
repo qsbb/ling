@@ -13,6 +13,7 @@ from sqlalchemy import and_, select, true
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from ling.domains.audience import AudienceSnapshot
 from ling.domains.conversation.service import (
     ReplyReceiptTarget,
     completed_actor_message,
@@ -49,7 +50,7 @@ from ling.kernel.living_hooks import (
     run_post_turn_metabolism,
 )
 from ling.kernel.living_receipts import confirmed_segments
-from ling.kernel.relationship_setting import Background, background
+from ling.kernel.relationship_setting import Background, background, shared_private_route
 from ling.kernel.visibility import is_group_visibility
 
 logger = logging.getLogger(__name__)
@@ -120,11 +121,12 @@ class SpokenText:
     source_ids: tuple[str, ...]
     revision: str
     setting_source: str | None = field(default=None, repr=False)
+    share: str | None = field(default=None, repr=False)
 
 
 async def visible_statements(
     session: AsyncSession, *, actor_id: str, subject_id: str, message_ids: set[str], persona_id: str,
-    setting: Background | None = None,
+    setting: Background | None = None, audience: AudienceSnapshot | None = None,
 ) -> dict[str, SpokenText]:
     """Check the exact originals recorded for each private reply, including merged inputs."""
     forgotten = select(MemoryPurgeTombstone.id).where(
@@ -144,9 +146,20 @@ async def visible_statements(
         Window.archived.is_(False), Window.contact_unavailable_reason.is_(None),
         ~forgotten, ~open_purge_exists(subject_id),
     ).execution_options(populate_existing=True))).all()
+    shares: dict[str, str | None] = {}
+    if audience:
+        target = await session.get(Window, audience.window_id, populate_existing=True)
+        if (not target or target.actor_id != actor_id or audience.subject_id != subject_id
+                or target.subject_id != subject_id or target.visibility != "subject_private"
+                or target.archived or target.contact_unavailable or not audience.allows_long_term_memory()):
+            return {}
+        for _, source, _ in replies:
+            if source.id == target.id or source.channel == target.channel == "web" or source.id in shares:
+                continue
+            shares[source.id] = await shared_private_route(session, source, target, audience)
     by_key = {
         _digest("reply", reply.turn_id, reply.attempt): (reply, window, version)
-        for reply, window, version in replies if reply.turn_id and (
+        for reply, window, version in replies if reply.turn_id and shares.get(window.id, "") is not None and (
             not setting or window.id == setting.window_id or setting.source not in (reply.context_sources or [])
         )
     }
@@ -195,6 +208,7 @@ async def visible_statements(
                 text, at, version, inputs,
                 _digest(key, actor_id, persona_id, subject_id, _binding(window), inputs, version, at.isoformat(), text),
                 setting.source if setting and setting.source in (reply.context_sources or []) else None,
+                shares.get(window.id),
             )
     return result
 

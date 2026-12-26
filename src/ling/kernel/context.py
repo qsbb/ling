@@ -113,7 +113,7 @@ from ling.kernel.prompt_zones import (
 from ling.kernel.prompt_zones import (
     SACRIFICE_ORDER as _SACRIFICE_ORDER,
 )
-from ling.kernel.self_account import ACTION_PREFIX, SPEECH_PREFIX, sayings
+from ling.kernel.self_account import ACTION_PREFIX, SHARE_PREFIX, SPEECH_PREFIX, sayings
 from ling.kernel.self_recall import RecallOffer, offer_recall
 from ling.ports.channel import ChannelConnector, GroupHistoryAccess
 from ling.ports.config import EffectiveConfig, MemoryPolicy
@@ -1003,7 +1003,7 @@ class ContextCompiler:
             words = await sayings(
                 self._session, data_dir=data_dir, actor_id=self._actor_id, subject_id=subject_id,
                 is_group=is_group, now=now, persona_id=self._persona_id, policy=self._memory_policy,
-                window_id=snapshot.window_id,
+                window_id=snapshot.window_id, audience=snapshot,
             )
             # Fit whole sentences only. Truncating an exception can reverse what was said.
             budget = 240
@@ -3454,7 +3454,7 @@ class ContextCompiler:
                 contribution.lane in {"goals", "self_state"} and contribution in living_contributions
             ):
                 for ref in contribution.source_event_ids:
-                    if ref.startswith((PREFIX, SPEECH_PREFIX)):
+                    if ref.startswith((PREFIX, SPEECH_PREFIX, SHARE_PREFIX)):
                         context_sources.add(ref)
                     if ref.startswith("message:"):
                         # Only incoming messages have a platform history grant. The role's

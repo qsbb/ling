@@ -34,6 +34,7 @@ from ling.kernel.relationship_setting import PREFIX, background
 from ling.ports.config import MemoryPolicy
 
 SPEECH_PREFIX = "past_speech:"
+SHARE_PREFIX = "speech_share:"
 ACTION_PREFIX = "past_action:"
 
 
@@ -214,6 +215,7 @@ async def sayings(
     window_id: str | None = None,
     persona_id: str | None = None,
     policy: MemoryPolicy | None = None,
+    audience: AudienceSnapshot | None = None,
     limit: int = SELF_CANON_CONTEXT_LIMIT,
 ) -> list[Saying]:
     """An explicit personal history read has no automatic recall budget."""
@@ -254,6 +256,10 @@ async def sayings(
         progress = {}
         if refs and not is_group:
             async with session.begin_nested():
+                if window_id and not audience:
+                    audience = await AudienceSnapshot.freeze(
+                        session, subject_id=subject_id, window_id=window_id, window_visibility="subject_private",
+                    )
                 if persona_id is None:
                     if window_id:
                         persona_id, _ = await dialogue_persona(session, window_id)
@@ -261,7 +267,7 @@ async def sayings(
                         persona_id = await effective_persona_id(session)
                 texts = await visible_statements(
                     session, actor_id=actor_id, subject_id=subject_id, message_ids=refs, persona_id=persona_id,
-                    setting=setting,
+                    setting=setting, audience=audience,
                 )
                 if window_id:
                     plans = {ref for item in page if item.category == "plan"
@@ -300,6 +306,8 @@ def _evidence(
     current = f"{audience.window_id}:{audience.revision}:{original.revision}"
     if original.setting_source:
         current += f":{original.setting_source}"
+    if original.share:
+        current += f":{original.share}"
     if progress:
         current += f":{progress.binding}"
     stamp = blake2s(current.encode(), digest_size=16).hexdigest()
@@ -307,6 +315,7 @@ def _evidence(
         f"{SPEECH_PREFIX}{key}:{'p' if progress else ''}{stamp}",
         f"message:{key}", *(f"message:{ref}" for ref in original.source_ids),
         *((original.setting_source,) if original.setting_source else ()),
+        *((f"{SHARE_PREFIX}{original.share}",) if original.share else ()),
     )
 
 
@@ -332,9 +341,13 @@ async def speech_current(
         )
     originals = await visible_statements(
         db, actor_id=window.actor_id, subject_id=subject_id, message_ids=ids, persona_id=persona_id,
-        setting=setting,
+        setting=setting, audience=snapshot,
     )
     if not ids or len(originals) != len(selected):
+        return False
+    if {ref for ref in sources if ref.startswith(SHARE_PREFIX)} != {
+        f"{SHARE_PREFIX}{word.share}" for word in originals.values() if word.share
+    }:
         return False
     linked = {ref.removeprefix(SPEECH_PREFIX).partition(":")[0] for ref in selected
               if ref.rpartition(":")[2].startswith("p")}

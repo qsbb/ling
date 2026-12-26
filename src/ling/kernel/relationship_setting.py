@@ -45,6 +45,7 @@ class Background:
 
 async def _private_access(
     db: AsyncSession, window: Window, subject: str, snapshot: AudienceSnapshot | None,
+    *, crossing: bool = False,
 ) -> list[object] | None:
     person = await db.scalar(select(Subject).where(
         Subject.id == subject, Subject.merged_into.is_(None), ~open_purge_exists(subject),
@@ -72,7 +73,7 @@ async def _private_access(
     proof.extend([binding.id, binding.updated_at.isoformat(), binding.consent_revision])
     # A standalone platform identity has one local route. A linked login,
     # merged identity or additional account needs the cross-device grant.
-    linked = binding.subject_id != subject or await db.scalar(select(User.id).where(User.subject_id == subject))
+    linked = crossing or binding.subject_id != subject or await db.scalar(select(User.id).where(User.subject_id == subject))
     if not linked:
         linked = await db.scalar(select(ActorAccount.id).where(
             ActorAccount.subject_id == subject, ActorAccount.id != binding.id, ActorAccount.revoked_at.is_(None),
@@ -86,6 +87,34 @@ async def _private_access(
             return None
         proof.append(grant.revision)
     return proof
+
+
+async def shared_private_route(
+    db: AsyncSession, source: Window, target: Window, audience: AudienceSnapshot,
+) -> str | None:
+    """Identify a current, explicitly shared route. Web sessions belong to one endpoint."""
+    if (not audience.cross_device_granted or not audience.allows_awareness()
+            or audience.window_id != target.id or audience.window_visibility != "subject_private"):
+        return None
+    ends: list[object] = []
+    for window in (source, target):
+        if (window.archived or window.contact_unavailable or window.recovery_owner_subject_id
+                or window.visibility != "subject_private" or window.actor_id != target.actor_id
+                or window.subject_id != audience.subject_id):
+            return None
+        if window.channel == "web":
+            ends.append("web")
+            continue
+        if not window.trusted_instance_key:
+            return None
+        instance = await db.get(ConnectorInstance, window.trusted_instance_key, populate_existing=True)
+        if not instance or instance.deleted_at or not instance.enabled:
+            return None
+        proof = await _private_access(db, window, audience.subject_id, audience, crossing=True)
+        if not proof:
+            return None
+        ends.append((window.id, window.trusted_instance_key, window.platform_reference, proof))
+    return hashlib.sha256(json.dumps(ends).encode()).hexdigest()
 
 
 async def background(

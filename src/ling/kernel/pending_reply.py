@@ -15,14 +15,21 @@ from ling.infra.models import Message, Window
 from ling.kernel.group_history import verified_history
 from ling.kernel.handoff import HandoffService
 from ling.kernel.relationship_setting import PREFIX, background
-from ling.kernel.self_account import ACTION_PREFIX, SPEECH_PREFIX, actions_current, speech_current
+from ling.kernel.self_account import (
+    ACTION_PREFIX,
+    SHARE_PREFIX,
+    SPEECH_PREFIX,
+    actions_current,
+    speech_current,
+)
 from ling.ports.channel import ChannelConnector
 from ling.settings.service import published_memory_policy
 
 
 def uses_projection(sources: Collection[str]) -> bool:
     return uses_gist(sources) or any(
-        ref.startswith(("handoff:", CURRENT_FACT_PREFIX, PREFIX, SPEECH_PREFIX, ACTION_PREFIX)) for ref in sources
+        ref.startswith(("handoff:", CURRENT_FACT_PREFIX, PREFIX, SPEECH_PREFIX, SHARE_PREFIX, ACTION_PREFIX))
+        for ref in sources
     )
 
 
@@ -35,7 +42,7 @@ async def projections_current(
         session, sources=sources, subject_id=subject_id, window_id=window_id,
     )):
         return False
-    speech = any(ref.startswith(SPEECH_PREFIX) for ref in sources)
+    speech = any(ref.startswith((SPEECH_PREFIX, SHARE_PREFIX)) for ref in sources)
     if speech and (group_sources is not None or not await speech_current(
         session, sources=sources, subject_id=subject_id, window_id=window_id,
     )):
