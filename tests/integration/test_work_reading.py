@@ -247,6 +247,70 @@ async def test_restore_respects_later_evidence_and_is_atomic(logged_in, edition,
         await allow(logged_in, edition, key="check", version=detail["version"], code=409)
 
 
+async def test_another_grant_at_the_same_event_cannot_read_move_or_withdraw(logged_in, edition, monkeypatch):
+    """Two copies of one backup can issue the same next work event with distinct permissions."""
+    from ling.api.deps import get_session
+    from ling.kernel.work.restore import quarantine
+
+    async def approve_copy(db):
+        await quarantine(db, {})
+        version = (await get(logged_in, edition[0]))["version"]
+        return version, await allow(logged_in, edition, version=version)
+
+    # Rewind the database once, keeping the handle returned to the first browser.
+    async with session_scope() as db:
+        async def fork():
+            yield db
+
+        with monkeypatch.context() as branch:
+            branch.setitem(logged_in.app.dependency_overrides, get_session, fork)
+            _, previous = await approve_copy(db)
+            await db.rollback()
+            version, active = await approve_copy(db)
+    assert previous["event"] == active["event"] and previous["grant"] != active["grant"]
+    monkeypatch.setattr(worker, "_MEMORY_ROUTER", Choices("draft"))
+    await worker.handle_scheduled_contact({})
+    url = link(edition, active)
+    await mark(logged_in, url, [2, 5])
+    for stale in ({"event": active["event"]}, previous):
+        stale_url = link(edition, stale)
+        assert (await logged_in.client.get(stale_url)).status_code == 404
+        await mark(logged_in, stale_url, [1, 2], [2, 5], status=404)
+        close = stale_url.replace("?grant=", "/withdraw?grant=")
+        assert (await logged_in.client.post(close, json={})).status_code == 404
+        assert (await _revoke(logged_in, edition, stale)).status_code == 404
+    assert (await listings(logged_in, url))["bookmark"] == [2, 5]
+    assert (await _revoke(logged_in, edition, active)).status_code == 200
+    assert await allow(logged_in, edition, version=version) == active
+    assert not await listings(logged_in)
+
+
+async def test_legacy_grant_remains_readable_without_admitting_numeric_links_for_new_ones(logged_in, edition, monkeypatch):
+    from ling.infra.models import WorkEvent
+
+    wid = edition[0]
+    active = await allow(logged_in, edition)
+    monkeypatch.setattr(worker, "_MEMORY_ROUTER", Choices("draft", "draft"))
+    await worker.handle_scheduled_contact({})
+    async with session_scope() as db:
+        event = await db.get_one(WorkEvent, (wid, active["event"]))
+        event.data = {k: v for k, v in event.data.items() if k != "opportunity"}
+
+    old = {"event": active["event"]}
+    legacy_url = link(edition, old)
+    await mark(logged_in, legacy_url, [1, 4])
+    [item] = await listings(logged_in)
+    assert item["grant"] == active["grant"]
+    assert (await listings(logged_in, link(edition, active)))["bookmark"] == [1, 4]
+    assert (await _revoke(logged_in, edition, old)).status_code == 200
+    detail = await get(logged_in, wid)
+    fresh = await allow(logged_in, edition, key="new", version=detail["version"])
+    await worker.handle_scheduled_contact({})
+    assert (await logged_in.client.get(legacy_url)).status_code == 404
+    assert (await logged_in.client.get(link(edition, {"event": fresh["event"]}))).status_code == 404
+    assert "bookmark" not in await listings(logged_in, link(edition, fresh))
+
+
 async def test_two_open_readers_cannot_silently_overwrite_or_remove_a_newer_place(logged_in, edition, monkeypatch):
     url = link(edition, await allow(logged_in, edition))
     monkeypatch.setattr(worker, "_MEMORY_ROUTER", Choices("draft"))

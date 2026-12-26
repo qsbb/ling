@@ -306,15 +306,16 @@ async def allow_invitation(
 ):
     w = await access(db, auth, settings, wid, lock=True)
     try:
-        return {"event": await invitation.allow(db, settings, w, auth.user, data, request_key, utcnow())}
+        event = await invitation.allow(db, settings, w, auth.user, data, request_key, utcnow())
+        return {"event": event.seq, "grant": event.data.get("opportunity", str(event.seq))}
     except service.Conflict as exc:
         raise conflict(exc) from exc
 
 
-@router.delete("/work/{wid}/invitation/{event}")
-async def revoke_invitation(wid: str, event: int, db: DbSession, auth: OwnerWriteAction, settings: SettingsDep):
+@router.delete("/work/{wid}/invitation/{grant}")
+async def revoke_invitation(wid: str, grant: str, db: DbSession, auth: OwnerWriteAction, settings: SettingsDep):
     w = await access(db, auth, settings, wid, lock=True, forgetting=True)
-    if not await invitation.withdraw(db, w, event):
+    if not await invitation.withdraw(db, w, grant):
         raise not_found("这份邀请许可已失效或已更换")
     return {"withdrawn": True}
 

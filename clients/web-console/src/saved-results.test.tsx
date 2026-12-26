@@ -23,7 +23,7 @@ it('opens the version named in this chat only on request and closes it on sessio
 });
 
 const invitation = {
-  id: 'story', revision: 1, ref: 3, invitation: 5, message_id: 'message-7',
+  id: 'story', revision: 1, ref: 3, invitation: 5, grant: 'opp_current', message_id: 'message-7',
   title: '想听听你对结尾的看法。', at: new Date().toISOString(),
   expires_at: new Date(Date.now() + 86_400_000).toISOString(),
 };
@@ -48,7 +48,7 @@ it('replies to the invitation message without inserting the manuscript into chat
     .mockResolvedValueOnce(Response.json({ body: '未公开的结尾。' }));
   await openInvitation(fetch, onReply);
   expect(await screen.findByText('未公开的结尾。')).toBeTruthy();
-  expect(fetch.mock.calls[1]).toEqual(['/v1/sessions/this/saved-results/story/1/3?grant=5',
+  expect(fetch.mock.calls[1]).toEqual(['/v1/sessions/this/saved-results/story/1/3?grant=opp_current',
     expect.objectContaining({cache: 'no-store'})]);
   fireEvent.click(screen.getByText('回复这次邀请'));
   expect(onReply.mock.calls).toEqual([['message-7', invitation.title]]);
@@ -172,7 +172,7 @@ it('keeps the exact occurrence across devices without sending text or changing t
   expect(fetch).toHaveBeenCalledTimes(2);
   fireEvent.click(screen.getByText('存书签'));
   await screen.findByText('回到书签');
-  expect(fetch.mock.calls[2]).toEqual(['/v1/sessions/this/saved-results/story/1/3/bookmark?grant=5',
+  expect(fetch.mock.calls[2]).toEqual(['/v1/sessions/this/saved-results/story/1/3/bookmark?grant=opp_current',
     expect.objectContaining({method:'PUT'})]);
   expect(JSON.parse(fetch.mock.calls[2]![1].body)).toEqual({bookmark:[6, 8], expected:null});
   expect(screen.queryByText('带上选段回复')).toBeNull();
@@ -263,6 +263,7 @@ it('only moves a chosen passage from the live edition after a second check, with
 
 it.each([
   [], [{...invitation, invitation:9}], [{...invitation, revision:2}], [{...invitation, ref:7}],
+  [{...invitation, grant:'opp_previous'}],
   [{...invitation, message_id:'another'}], [{...invitation, expires_at:'2001-01-01T01:00:00Z'}],
 ].map(latest => ({latest})))('rejects a replaced or unavailable selection at transfer time %#', async ({latest}) => {
   const onReply = vi.fn();
@@ -312,7 +313,7 @@ it('closes only the exact invited edition and removes the old index entry', asyn
   fireEvent.click(await screen.findByText('关闭本项取阅'));
   fireEvent.click(screen.getByText('确认关闭取阅'));
   expect(await screen.findByText('还没有可取阅的定稿。')).toBeTruthy();
-  expect(fetch.mock.calls[2]).toEqual(['/v1/sessions/this/saved-results/story/1/3/withdraw?grant=5',
+  expect(fetch.mock.calls[2]).toEqual(['/v1/sessions/this/saved-results/story/1/3/withdraw?grant=opp_current',
     expect.objectContaining({method: 'POST'})]);
   expect(screen.queryByText('一页小诗')).toBeNull();
 });
@@ -338,7 +339,7 @@ it('loads no manuscript until the correct original invitation is opened, then re
   expect(fetch.mock.calls.map(([url])=>url)).toEqual(['/v1/sessions/this/saved-results?invitations_only=true']);
   fireEvent.click(open);
   expect(await screen.findByText('只有主动点开才能读到的结尾')).toBeTruthy();
-  expect(fetch.mock.calls[1]?.[0]).toBe('/v1/sessions/this/saved-results/story/1/3?grant=5');
+  expect(fetch.mock.calls[1]?.[0]).toBe('/v1/sessions/this/saved-results/story/1/3?grant=opp_current');
   fireEvent.click(screen.getByText('关闭本项取阅'));
   expect(screen.getByText(/不会再回看这次邀请的回复/)).toBeTruthy();
   act(() => privateSourcesChanged());

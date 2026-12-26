@@ -60,7 +60,7 @@ async def listing(
         items.append(dict(
             id=edition.work.id, revision=edition.work.revision, ref=edition.draft.seq,
             title=message.text, at=message.created_at, invitation=edition.event.seq,
-            message_id=message.id, expires_at=expires,
+            grant=edition.grant, message_id=message.id, expires_at=expires,
         ))
     if invitations_only:
         return items
@@ -85,7 +85,7 @@ async def read(
     auth: CurrentAuth,
     db: DbSession,
     settings: SettingsDep,
-    grant: int | None = None,
+    grant: str | None = None,
 ):
     user = auth.user
     if grant is not None:
@@ -114,7 +114,7 @@ async def read(
 
 @router.put("/sessions/{sid}/saved-results/{wid}/{revision}/{ref}/bookmark")
 async def bookmark(
-    sid: str, wid: str, revision: int, ref: int, grant: int,
+    sid: str, wid: str, revision: int, ref: int, grant: str,
     change: invitation.BookmarkChange, auth: OwnerWrite, db: DbSession, settings: SettingsDep,
 ):
     async for edition, _, _ in invitation.readings(
@@ -139,7 +139,7 @@ async def withdraw(
     auth: SameOriginWrite,
     db: DbSession,
     settings: SettingsDep,
-    grant: int | None = None,
+    grant: str | None = None,
 ):
     user = auth.user
     if grant is not None:

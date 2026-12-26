@@ -7,7 +7,7 @@ import './saved-results.css';
 
 type Entry = {
   id: string; revision: number; ref: number; title: string; at: string;
-  invitation?: number; message_id?: string; expires_at?: string;
+  invitation?: number; grant?: string; message_id?: string; expires_at?: string;
 };
 
 type Span = [number, number];
@@ -30,7 +30,7 @@ function splitPassage(body: string, position?: Span | null) {
 type Highlight = NonNullable<ReturnType<typeof splitPassage>>;
 
 function editionPath(root: string, entry: Entry, action = '') {
-  const grant = entry.invitation ? '?grant=' + entry.invitation : '';
+  const grant = entry.invitation ? '?grant=' + encodeURIComponent(entry.grant ?? entry.invitation) : '';
   return root + '/' + encodeURIComponent(entry.id) + '/' + entry.revision + '/' + entry.ref + action + grant;
 }
 
@@ -40,6 +40,7 @@ function live(item: Entry) {
 
 function stillReadable(item: Entry, latest: Entry[]) {
   return live(item) && latest.some(entry => entry.id === item.id && entry.invitation === item.invitation
+    && entry.grant === item.grant
     && entry.ref === item.ref && entry.revision === item.revision && entry.message_id === item.message_id && live(entry));
 }
 

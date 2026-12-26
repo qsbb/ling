@@ -19,7 +19,7 @@ async def quarantine(db, markers):
     # A reader may have withdrawn after the snapshot without changing revision.
     pending = select(WorkRow).where(WorkRow.source["invitation"].astext.is_not(None))
     for work in await db.scalars(pending.with_for_update()):
-        await invitation.withdraw(db, work, work.source["invitation"]["event"])
+        await invitation.withdraw(db, work, work.source["invitation"]["opportunity"])
     await restore.quarantine(db, markers, on_completed=remember_completed_activity)
 
 

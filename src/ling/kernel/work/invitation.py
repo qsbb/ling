@@ -71,6 +71,7 @@ class Edition:
     event: WorkEvent
     draft: WorkEvent
     excerpt: str
+    grant: str
 
     @property
     def bookmark(self) -> tuple[int, int] | None:
@@ -161,14 +162,14 @@ async def _unavailable(db, settings, work, user, now):
     return None
 
 
-async def allow(db, settings, work, user, request: Approval, key: str, now: datetime) -> int:
+async def allow(db, settings, work, user, request: Approval, key: str, now: datetime) -> WorkEvent:
     """Serialize on the work. The client must have the exact version it previewed."""
     command = digest(["owner", key])
     fingerprint = digest([user.id, request.model_dump(mode="json")])
     prior = await db.scalar(select(WorkEvent).where(WorkEvent.work_id == work.id, WorkEvent.command == command))
     if prior:
         ensure(prior.kind == "invitation_allowed" and prior.data["fingerprint"] == fingerprint, "重复命令参数不同")
-        return prior.seq
+        return prior
     ensure(request.expires_at > now, "请设置将来的截止时间")
     ensure(eligible(work) and request.version == work.cursor and request.revision == work.revision
            and request.ref == work.progress["verified"], "请重新打开并核对定稿")
@@ -196,10 +197,12 @@ async def allow(db, settings, work, user, request: Approval, key: str, now: date
     )
     ensure(oid, "本次邀请已登记")
     row = await db.get_one(ProactiveOpportunity, oid)
-    event.data = {**event.data, "basis": _basis(work, draft, event, row, reader)}
+    # The event sequence orders local history. Two restores of the same backup
+    # can reuse it. Preserve the original grant identifier even on a later retry.
+    event.data = {**event.data, "opportunity": oid, "basis": _basis(work, draft, event, row, reader)}
     work.source = {**work.source, "invitation": {"event": event.seq, "opportunity": oid}}
     db.add(OutboxEvent(id=new_id("outbox"), topic="proactive.scheduled", payload={}, available_at=now))
-    return event.seq
+    return event
 
 
 async def authorized(db, settings, row, now, *, lock=False, uid=None) -> Edition | None:
@@ -217,6 +220,7 @@ async def authorized(db, settings, row, now, *, lock=False, uid=None) -> Edition
         return None
     event = await db.get(WorkEvent, (wid, int(seq)), populate_existing=True)
     if (not event or event.kind != "invitation_allowed" or event.revision != work.revision
+            or event.data.get("opportunity", row.id) != row.id
             or event.data.get("ref") != work.progress["verified"]):
         return None
     reader = await _reader(db, row.subject_id, uid)
@@ -228,14 +232,23 @@ async def authorized(db, settings, row, now, *, lock=False, uid=None) -> Edition
     if not draft or event.data.get("basis") != _basis(work, draft, event, row, reader):
         return None
     offset, size = event.data["excerpt"]
-    return Edition(work, event, draft, draft.data["body"][offset:offset + size])
+    return Edition(work, event, draft, draft.data["body"][offset:offset + size], grant=row.id)
 
 
-async def withdraw(db, work, seq):
+def _legacy_grant(event: WorkEvent, grant: str) -> bool:
+    """Only permissions created before the separate identifier accepted a sequence."""
+    return event.kind == "invitation_allowed" and "opportunity" not in event.data and grant == str(event.seq)
+
+
+async def withdraw(db, work, grant: str):
     """The event pointer is authoritative even when a worker already holds its claim."""
     item = work.source.get("invitation")
-    if not item or item["event"] != seq:
+    if not item:
         return False
+    if item["opportunity"] != grant:
+        event = await db.get(WorkEvent, (work.id, item["event"]))
+        if not event or not _legacy_grant(event, grant):
+            return False
     work.source = {**work.source, "invitation": None}
     work.source.pop("bookmark", None)
     service.record(db, work, "invitation_withdrawn", dict(item))
@@ -310,7 +323,7 @@ async def options(db, settings, work, user, now):
     """Do not disclose the name of a window controlled by a different account."""
     item = work.source.get("invitation")
     if item:
-        status = {"event": item["event"], "state": "unavailable"}
+        status = {"event": item["event"], "grant": item["opportunity"], "state": "unavailable"}
         row = await db.get(ProactiveOpportunity, item["opportunity"])
         if row and row.actor_id == work.actor_id and row.subject_id == user.subject_id:
             status.update(expires_at=row.expires_at, sent_at=row.sent_at)
@@ -356,7 +369,7 @@ async def readings(db, settings, user, sid, now, *, target=None, write=False):
         ProactiveOpportunity.state == "sent", ProactiveOpportunity.expires_at > now,
     ).order_by(ProactiveOpportunity.sent_at.desc())
     if target:
-        wid, revision, ref, seq = target
+        wid, revision, ref, grant = target
         query = query.where(WorkRow.id == wid, WorkRow.revision == revision).with_for_update(
             of=WorkRow, read=not write,
         )
@@ -364,7 +377,9 @@ async def readings(db, settings, user, sid, now, *, target=None, write=False):
         edition = await authorized(db, settings, row, now, lock=bool(target), uid=user.id)
         if not edition or edition.work.id != work.id:
             continue
-        if target and (edition.event.seq != seq or edition.draft.seq != ref):
+        if target and edition.draft.seq != ref:
+            continue
+        if target and edition.grant != grant and not _legacy_grant(edition.event, grant):
             continue
         message = await receipt(db, row)
         if message:

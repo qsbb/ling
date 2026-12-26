@@ -134,7 +134,7 @@ async def listings(env, path=READ):
 
 def link(edition, approval):
     wid, data = edition
-    return f"{READ}/{wid}/{data['revision']}/{data['ref']}?grant={approval['event']}"
+    return f"{READ}/{wid}/{data['revision']}/{data['ref']}?grant={approval.get('grant', approval['event'])}"
 
 
 async def test_one_invitation_only_after_choice_and_real_receipt(logged_in, edition, monkeypatch):
@@ -169,17 +169,19 @@ async def test_one_invitation_only_after_choice_and_real_receipt(logged_in, edit
     assert (await env.client.get(path.replace("here", "elsewhere"))).status_code == 404
     [item] = await listings(env)
     assert item["id"] == wid and item["title"] == INVITE and item["invitation"] == approval["event"]
+    assert item["grant"] == approval["grant"]
     assert item["message_id"] and LAST not in str(item)
     assert (await listings(env, path))["body"] == LAST
     status = (await get(env, wid))["invitation"]["current"]
     assert status["state"] == "available" and status["sent_at"]
+    assert status["grant"] == approval["grant"]
     after = await _one_work()
     assert not after.subject_id and not after.window_id and after.delivery["mode"] == "none"
     assert await _sent() == [("here", INVITE)]
 
 
 async def _revoke(env, edition, approval):
-    return await env.client.delete(f"/v1/work/{edition[0]}/invitation/{approval['event']}")
+    return await env.client.delete(f"/v1/work/{edition[0]}/invitation/{approval.get('grant', approval['event'])}")
 
 
 @pytest.mark.parametrize("waiting", ["decision", "wording"])
@@ -412,7 +414,7 @@ async def test_no_permission_to_another_person_or_from_a_member_or_another_origi
     assert (await logged_in.client.post(path, json=data, headers=headers)).status_code == 403
     assert not await _rows()
     grant = await allow(logged_in, edition)
-    url = path + "/" + str(grant["event"])
+    url = path + "/" + grant["grant"]
     assert (await logged_in.client.delete(url, headers=headers)).status_code == 403
     monkeypatch.setattr(worker, "_MEMORY_ROUTER", Choices("draft"))
     await worker.handle_scheduled_contact({})

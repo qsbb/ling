@@ -34,8 +34,10 @@ function windowName(title: string | undefined, id: string) {
 
 export function WorkInvitation({ detail, preview, manuscript, change }: Props) {
   const { current, unavailable, choices } = detail.invitation ?? {};
-  const [confirm, ask] = useState(false);
+  const [pendingGrant, ask] = useState<string>();
   if (current) {
+    const grant = current.grant ?? String(current.event);
+    const confirm = pendingGrant === grant;
     const name = current.window_id && windowName(current.title, current.window_id);
     const later = current.not_before && Date.parse(current.not_before) > Date.now();
     return <section className="work-invitation" aria-label="邀请许可">
@@ -50,10 +52,10 @@ export function WorkInvitation({ detail, preview, manuscript, change }: Props) {
             onClick={() => navigate('/chat/' + encodeURIComponent(current.window_id!))}>打开原私聊</button>}
         {confirm ? <>
           <button type="button" className="ghost-button" onClick={() => change(
-            () => work.revokeInvitation(detail.id, current.event),
+            () => work.revokeInvitation(detail.id, grant),
           )}>确认撤回许可</button>
-          <button type="button" className="ghost-button" onClick={() => ask(false)}>取消</button>
-        </> : <button type="button" className="ghost-button" onClick={() => ask(true)}>撤回邀请许可</button>}
+          <button type="button" className="ghost-button" onClick={() => ask(undefined)}>取消</button>
+        </> : <button type="button" className="ghost-button" onClick={() => ask(grant)}>撤回邀请许可</button>}
       </div>
     </section>;
   }

@@ -64,6 +64,7 @@ export interface TextCheck {
 export interface Invitation {
   current?: {
     event: number;
+    grant?: string;
     state: string;
     window_id?: string;
     title?: string;
@@ -156,11 +157,11 @@ export const work = {
   artifact: (id: string, ref: number) => request<{ body: string; digest: string }>(item(id) + '/artifacts/' + ref),
   allowInvitation: (target: Item, approval: {
     window_id: string; expires_at: string; ref: number; digest: string; excerpt: string;
-  }) => request<{event: number}>(item(target.id) + '/invitation', body({
+  }) => request<{event: number; grant?: string}>(item(target.id) + '/invitation', body({
     version: target.version, revision: target.revision, confirm: 'invite_to_this_private_edition', ...approval,
   })),
-  revokeInvitation: (id: string, event: number) =>
-    request(item(id) + '/invitation/' + event, { method: 'DELETE' }),
+  revokeInvitation: (id: string, grant: string) =>
+    request(item(id) + '/invitation/' + encodeURIComponent(grant), { method: 'DELETE' }),
   create: (data: object, key: string) => request<Item>(root, body(data, key)),
   command: (target: Item, action: string, data: object) =>
     request<Item>(item(target.id) + '/commands', body({ action, expected: target.version, ...data })),

@@ -3023,6 +3023,8 @@ it('邀请只授权正在预览的定稿，换宽度和刷新后仍只有一份�
   const deadline = '2040-03-14T11:25';
   let permission: unknown;
   let invitationState = 'observation_paused';
+  let grant = 'opp_this_copy';
+  let revoked = '';
   let version = 7;
   const row = {
     id: 'story', revision: 1, source: 'life', state: 'completed',
@@ -3038,10 +3040,16 @@ it('邀请只授权正在预览的定稿，换宽度和刷新后仍只有一份�
     if (path.endsWith('/invitation') && req.method() === 'POST') {
       permission = req.postDataJSON();
       version++;
-      return route.fulfill(json({event: 8}));
+      return route.fulfill(json({event: 8, grant:'opp_this_copy'}));
+    }
+    if (req.method() === 'DELETE') {
+      revoked = path;
+      permission = undefined;
+      version++;
+      return route.fulfill(json({withdrawn: true}));
     }
     const invitation = permission
-      ? {current: {event: 8, state: invitationState, window_id: 'home', title: '窗台边'}}
+      ? {current: {event: 8, grant, state: invitationState, window_id: 'home', title: '窗台边'}}
       : {choices: [{window_id: 'home', title: '窗台边'}]};
     return route.fulfill(json({...row, invitation, version}));
   });
@@ -3099,6 +3107,17 @@ it('邀请只授权正在预览的定稿，换宽度和刷新后仍只有一份�
   expect(await form.count()).toBe(0);
   expect(await panel.locator('pre').count()).toBe(0);
   expect(await panel.getByRole('button', {name: '打开原私聊'}).count()).toBe(0);
+  await panel.getByRole('button', {name: '撤回邀请许可'}).click();
+  await panel.getByRole('button', {name: '确认撤回许可'}).waitFor();
+  grant = 'opp_next_copy';
+  invitationState = 'candidate';
+  await panel.getByRole('button', {name:'刷新', exact:true}).click();
+  await panel.getByText('已许可，等她决定').waitFor();
+  expect(await panel.getByRole('button', {name: '确认撤回许可'}).count()).toBe(0);
+  expect(revoked).toBe('');
+  await panel.getByRole('button', {name: '撤回邀请许可'}).click();
+  await panel.getByRole('button', {name: '确认撤回许可'}).click();
+  await expect.poll(() => revoked).toBe('/v1/work/story/invitation/opp_next_copy');
   await page.close();
 }, TIMEOUT);
 for (const width of [1440, 390]) for (const again of [false, true]) {
