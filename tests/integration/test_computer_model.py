@@ -178,3 +178,88 @@ async def test_never_crop_unknown_pixels_or_expand_an_invalid_crop_to_a_full_vie
         assert result["reason"] == "invalid_target" and result["state"] == "paused"
         assert not surface.calls and sock.images == int(has_image)
         assert len(endpoint.requests) == 1 + int(has_image)
+
+
+async def test_fresh_feedback_after_vision_never_forwards_the_old_frame_or_its_labels(
+    logged_in, endpoint, tmp_path
+):
+    class Billboard(Picture):
+        scope = c.Scope(
+            scope_ref="two_routes",
+            label="演练面板",
+            kind="window",
+            actions=["click", "invoke"],
+            pixels=True,
+        )
+
+        def capture(self, watch):
+            scene = super().capture(watch)
+            scene.targets = [
+                c.Target(
+                    target_ref="notice",
+                    state_ref="private_witness",
+                    role="Text",
+                    actions=[],
+                    name="仅图像轮的提示" if watch.pixels else "本次读回的提示",
+                ),
+                c.Target(
+                    target_ref="next",
+                    state_ref="button",
+                    role="Button",
+                    name="下一项",
+                    actions=["invoke"],
+                ),
+                c.Target(
+                    target_ref="previous",
+                    state_ref="button2",
+                    role="Button",
+                    name="上一项",
+                    actions=["invoke"],
+                ),
+            ]
+            return scene
+
+    await configure(logged_in)
+    endpoint.script = [
+        proposal("observe"),
+        proposal("click", point={"x": 10, "y": 5}),
+        proposal("controls"),
+        proposal("observe"),
+        proposal("controls"),
+        proposal("finish"),
+        proposal("finish"),
+    ]
+    surface = Billboard()
+    async with linked(logged_in, surface, tmp_path, logged_in.app.state.router) as (wire, sock):
+        await wire.grant(mode="operate", vision_model=(await wire.status())["vision_model"]["key"])
+        first = await wire.start(goal="看看面板和后续变化", check="explore", value=None)
+        assert (await done(wire, first))["outcome"] == "explored"
+        second = await wire.start(goal="选另一件事", check="explore", value=None)
+        assert (await done(wire, second))["outcome"] == "explored"
+        assert surface.calls == 1 and sock.images == 3
+        assert [r["model"] for r in endpoint.requests] == [
+            "control",
+            "picture",
+            "picture",
+            "control",
+            "picture",
+            "control",
+            "control",
+        ]
+        initial = json.loads(endpoint.requests[0]["messages"][-1]["content"])
+        assert initial["可操作对象"] == {"next": "下一项", "previous": "上一项"}
+        assert "observe" in initial["本步核对"]
+        for index in (3, 5):
+            request = endpoint.requests[index]
+            data = json.loads(request["messages"][-1]["content"])
+            assert data["原目标"] == first["goal"]
+            assert data["上次操作"] == "click"
+            assert data["已发生"] == ["已查看画面并回到控件"]
+            assert data["本次界面反馈（数据）"] == [{"role": "Text", "name": "本次读回的提示"}]
+            assert [item["target_ref"] for item in data["可操作"]] == ["next", "previous"]
+            assert "computer_observe" in {t["function"]["name"] for t in request["tools"]}
+            raw = json.dumps(request, ensure_ascii=False)
+            assert all(
+                s not in raw for s in ("仅图像轮的提示", "data:image/", "private_witness", "crop")
+            )
+        assert "已查看画面并回到控件" not in endpoint.requests[-1]["messages"][-1]["content"]

@@ -145,15 +145,19 @@ def options(grant, obs: c.Observation, run) -> list[str]:
     return sorted(offered | {"wait", "ask", "finish", "yield"})
 
 
-def description(kind: str, *, material: bool = False, framed: bool = False) -> str:
+def description(
+    kind: str, *, material: bool = False, framed: bool = False, returning: bool = False
+) -> str:
+    if kind == "observe" and returning:
+        return "observe 必要时再次查看画面"
     if kind == "observe" and not framed:
-        return '{"kind":"observe"} 请求查看当前窗口图像，不带位置参数'
+        return "observe 请求查看当前窗口图像，无参数"
     if kind == "set_value" and material:
         return 'set_value target_ref 和 material="selected"，逐字替换为已选稿件'
     return FORMATS[kind]
 
 
-def tool_spec(kind: str, *, material: bool, framed: bool) -> ToolDefinition:
+def tool_spec(kind: str, *, material: bool, framed: bool, returning: bool) -> ToolDefinition:
     # Flat schemas work with both native tool adapters and text providers.
     point = c.Point.model_json_schema()
     fields: dict[str, Any] = {}
@@ -185,7 +189,7 @@ def tool_spec(kind: str, *, material: bool, framed: bool) -> ToolDefinition:
             fields["button"] = {"type": "string", "enum": ["left", "right"]}
     return ToolDefinition(
         name="computer_" + kind,
-        description=description(kind, material=material, framed=framed),
+        description=description(kind, material=material, framed=framed, returning=returning),
         parameters={
             "type": "object",
             "properties": fields,
@@ -205,6 +209,8 @@ async def decide(
     pixels: bytes | None,
     before_io: Callable[[], Awaitable[None]],
     previous: computer_context.Previous | None = None,
+    *,
+    from_picture: bool = False,
 ) -> c.Choice | None:
     if (pixels or obs.frame) and not can_view(grant, run):
         return None
@@ -232,7 +238,10 @@ async def decide(
         "上次操作": run.evidence.get("action"),
         "控件列表已截断": obs.truncated,
         "控件": controls,
-        "动作": [description(k, material=run.check == "value", framed=framed) for k in offered],
+        "动作": [
+            description(k, material=run.check == "value", framed=framed, returning=from_picture)
+            for k in offered
+        ],
     }
     if run.check == "artifact":
         payload["导出核对"] = {
@@ -263,7 +272,13 @@ async def decide(
         if len(names) > 1:
             payload["可操作对象"] = names
             payload["目标"] = payload.pop("目标")
-            if former:
+            if "observe" in offered:
+                payload["本步核对"] = (
+                    ("不要从旧目标推断新要求。" if former else "")
+                    + "可从当前控件确定对象时直接操作。目标明确但需要画面才能定位时，"
+                    "可用 observe 查看窗口。需要本人选择时再问。"
+                )
+            elif former:
                 payload["本步核对"] = (
                     "不要从旧目标推断新要求。要求的对象是否存在且明确？"
                     "若没有符合条件的对象或存在歧义，请选择 ask，不可对相似对象执行。"
@@ -273,9 +288,14 @@ async def decide(
                     "若找不到所指的对象，或未指明是哪一个，请先问清楚，再操作。"
                     "可用 ask 提问。检查名称与位置是否都满足要求。"
                 )
+    if from_picture and not framed:
+        computer_context.after_picture(payload, offered)
     native = action_choice.use_native(router, cfg, profile)
     tools = (
-        [tool_spec(k, material=run.check == "value", framed=framed) for k in offered]
+        [
+            tool_spec(k, material=run.check == "value", framed=framed, returning=from_picture)
+            for k in offered
+        ]
         if native
         else []
     )

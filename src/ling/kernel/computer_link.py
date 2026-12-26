@@ -58,6 +58,7 @@ class Link:
     last_seq: int = 0
     crop: c.Crop | None = None
     visual: bool = False
+    from_picture: bool = False
     viewport: str | None = None
     wait_scene: str = ""
     last_waited: str = ""
@@ -206,6 +207,7 @@ class Link:
             if run.reason == "scene_wait":
                 self.last_waited = run.id
             if self.wait_run != (run.id, run.revision):
+                self.from_picture = False
                 wait = run.evidence.get("scene_wait", {}) if run.reason == "scene_wait" else {}
                 self.wait_scene, self.crop = wait.get("stamp", ""), None
                 self.viewport = (run.decision or {}).get("viewport")
@@ -292,6 +294,7 @@ class Link:
         )
         self.last_seq, self.stage = obs.capture_seq, "thinking"
         previous, self.previous = self.previous, None
+        from_picture, self.from_picture = self.from_picture, False
         if pixels and obs.frame:
             # The control reader remains live while decoding and normalizing the image.
             pixels = await asyncio.to_thread(image, obs.frame, pixels)
@@ -341,7 +344,16 @@ class Link:
                 ex.require(current and current[2].revision == cfg.revision and self.watch == watch)
 
         return await controller.decide(
-            self.router, cfg, grant, run, material, obs, pixels, before_io, previous
+            self.router,
+            cfg,
+            grant,
+            run,
+            material,
+            obs,
+            pixels,
+            before_io,
+            previous,
+            from_picture=from_picture,
         )
 
     def scene_stamp(self, obs: c.Observation) -> str:
@@ -384,6 +396,8 @@ class Link:
                     self.crop = None
                     self.viewport = obs.frame.frame_id if obs.frame else None
                 elif choice.kind == "controls":
+                    # One handoff on this connection. Never carry image data or visual text.
+                    self.from_picture = True
                     self.wait_scene, self.crop, self.visual, self.viewport = "", None, False, None
                 elif choice.kind == "observe":
                     crop = choice.crop

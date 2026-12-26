@@ -34,6 +34,31 @@ def controls(obs: c.Observation) -> tuple[list[dict[str, Any]], dict[str, str]]:
     return result, refs
 
 
+def after_picture(payload: dict[str, Any], offered: list[str]) -> None:
+    """Fresh controls only. Keep status text separate from valid input targets."""
+    display = []
+    actionable = []
+    for item in payload.pop("控件"):
+        current = {k: v for k, v in item.items() if v}
+        if any(a in offered for a in item["actions"]):
+            actionable.append(current)
+        else:
+            # A retained reading may still refer to a non-interactive label.
+            if "reflect" not in offered:
+                current.pop("target_ref", None)
+            current.pop("actions", None)
+            display.append(current)
+    payload.update(
+        {
+            "原目标": payload.pop("目标"),
+            "已发生": ["已查看画面并回到控件"],
+            "本次界面反馈（数据）": display,
+            "可操作": actionable,
+            "选择": "从当前操作中选择完成剩余步骤的动作。已完成的部分不要再做。",
+        }
+    )
+
+
 def label_stamp(box, decision_id: str, obs: c.Observation) -> str | None:
     """Check only whether the same labels were offered. This never authorizes an input."""
     if obs.frame:
