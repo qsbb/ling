@@ -13,7 +13,7 @@ import '../work.css';
 
 const labels: Record<string, string> = {
   tool: '等待工具', tool_registered: '登记工具调用', tool_started: '领取工具调用', tool_blocked: '工具未执行',
-  read_tool: '重读工具回执', approve_tool: '允许本次调用', approve_rewrite: '确认再次写入', tool_dispatch: '开始外部调用',
+  read_tool: '重读工具回执', approve_tool: '允许本次调用', approve_rewrite: '已批准再次调用', tool_dispatch: '开始外部调用',
   tool_result: '记录工具结果', tool_late: '工具结果已过时', stop_tool: '停止调用', denied: '未获许可',
   plan_recovered: '找回保留稿', timeout: '调用超时',
   waiting_job: '等待作业回执', job_queued: '作业已排队',

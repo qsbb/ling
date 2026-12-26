@@ -126,6 +126,7 @@ async def test_perform_two_steps_verified_locally_without_a_text_artifact(export
     assert await advance(e.settings, model, clock=lambda: future)
     item = await get(e, wid)
     assert model.inputs[0]["作业验收"]["passed"]
+    assert TOOL not in {t["id"] for t in model.inputs[0]["可用工具"]}
     assert item["state"] == "completed" and item["delivery"]["state"] == "none"
     assert not await delivery.dispatch(e.settings, clock=lambda: future)
     assert not item["latest"] and not item.get("verified")
@@ -207,9 +208,14 @@ async def test_wrong_work_or_unresolved_attempt_never_proves_the_new_result(expo
         else:
             await input_once(wire, witness, uncertain=when == "unknown")
             if when == "unknown":
-                await settle_output(wire, witness, output, run)
+                due = await settle_output(wire, witness, output, run)
                 a = next(a for a in (await get(e, wid))["attempts"] if a["id"] == aid)
                 assert a["state"] == "unknown"
+                await command(e, wid, "revise", text="还是在这张图上标注西岸", require_job=True)
+                repeat = Model(dict(action="invoke", tool=TOOL, args={"goal": GOAL}))
+                assert await advance(e.settings, repeat, clock=lambda: due)
+                assert TOOL not in {t["id"] for t in repeat.inputs[0]["可用工具"]}
+                assert len((await wire.status())["runs"]) == 1
             else:
                 output.write_text('{"渡口":"东"}')
                 await review(wire, witness, run)
@@ -339,3 +345,69 @@ async def test_unapproved_work_or_different_revision_cannot_claim_accepted_resul
     detail = await get(e, wid)
     assert not detail["job_check"]["passed"]
     assert not await delivery.dispatch(e.settings)
+
+
+async def finish_read(wire, run):
+    wire.env.app.state.router.choices = [{"kind": "finish"}]
+    watch = await wire.watch()
+    await wire.send(wire.observation(watch, targets=[{**TARGET, "actions": []}]))
+    await wire.recv("unwatch")
+    task = await wire.detail(run)
+    assert task["decision"]["kind"] == "review"
+    decision = task["decision"]["id"]
+    assert (await wire.command(task, "approve", decision_id=decision)).is_success
+    return await collect(wire), decision
+
+
+@pytest.mark.parametrize("second", ["decline", "stop", "finish", "lost"])
+async def test_only_the_approved_computer_attempt_can_settle_the_current_result(wire, second):
+    await window(wire)
+    e = wire.env
+    wid = await commission(wire, mode="read")
+    one, first = await enqueue(wire, wid)
+    due, initial_review = await finish_read(wire, one)
+    assert (await get(e, wid))["job_check"]["passed"]
+    await command(e, wid, "revise", text="再看东岸是否已更新", require_job=True)
+    again = Model(dict(action="invoke", tool=TOOL, args={"goal": "再看东岸是否已更新"}))
+    assert await advance(e.settings, again, clock=lambda: due)
+    item = await get(e, wid)
+    assert not item["job_check"]["passed"]
+    assert TOOL in str(again.inputs[0]["可用工具"])
+    current = next(a["id"] for a in item["attempts"] if a["state"] == "approval")
+    assert current != first
+    proposal = next(a["tool_proposal"] for a in item["attempts"] if a["id"] == current)
+    assert proposal["rewrite"] and proposal["args"]["goal"] == "再看东岸是否已更新"
+    await post(
+        e,
+        dict(action="approve_tool", expected=item["version"], target=current),
+        key="wrong-choice",
+        path=f"/{wid}/commands",
+        code=409,
+    )
+    if second != "decline":
+        await command(e, wid, "approve_rewrite", target=current)
+    if second in {"decline", "stop"}:
+        await command(e, wid, "stop_tool", target=current)
+        assert not (await get(e, wid))["job_check"]["passed"]
+        assert len((await wire.status())["runs"]) == 1
+        return
+    assert await calls.dispatch(e.settings)
+    two = next(r for r in (await wire.status())["runs"] if r["state"] == "queued")
+    due, reviewed = await finish_read(wire, two)
+    assert reviewed != initial_review
+    async with session_scope() as db:
+        w = await db.get_one(WorkRow, wid)
+        if second == "lost":
+            row = await db.get_one(cu.Run, two["id"])
+            row.evidence = {**row.evidence, "acceptance": "unavailable"}
+            await db.flush()
+            assert not await jobs.proof(db, w, None)
+            return
+        proof = await jobs.proof(db, w, None)
+        assert proof and proof["ref"] == current and proof["operation"] == reviewed
+    assert await advance(
+        e.settings, Model(dict(action="submit", note="已核对最新结果")), clock=lambda: due
+    )
+    async with session_scope() as db:
+        row = await db.get_one(WorkRow, wid)
+        assert row.state == "completed" and row.progress["computer_result"] == proof

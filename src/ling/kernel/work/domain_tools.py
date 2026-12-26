@@ -5,6 +5,7 @@ from urllib.parse import urlsplit
 from uuid import uuid4
 
 from pydantic import TypeAdapter
+from sqlalchemy import select
 
 from ling.contracts.desktop import NoteText
 from ling.domains.desktop import service as desktop
@@ -44,7 +45,15 @@ async def video_route(db, settings):
 async def offer(db, w, settings):
     ref = w.source.get("input_job")
     if w.source["kind"] == "life" or (ref or "").startswith("computer:"):
-        return await computer.offer(db, w)
+        item = await computer.offer(db, w)
+        if item and item["id"] == computer.PERFORM and w.state != "tool":
+            # The whole effect is known before the model acts. Changing the
+            # wording of a goal cannot authorize another run in this edition.
+            try:
+                await _effect(db, w, item, w.source["input_grant"], [], [])
+            except service.Conflict:
+                return None
+        return item
     if not ref or w.source["kind"] != "owner" or w.progress.get("external_blocked"):
         return None
     revision, opt = await service.policy(db, w.actor_id)
@@ -95,29 +104,42 @@ async def offer(db, w, settings):
     return None
 
 
+async def _effect(db, w, item, grant, bodies, refs):
+    key = digest([item["kind"], grant, bodies])
+    prior = select(WorkAttempt.state, WorkAttempt.revision, WorkAttempt.package["refs"]).where(
+        WorkAttempt.work_id == w.id,
+        WorkAttempt.runner == "tool",
+        WorkAttempt.package["effect"].astext == key,
+    )
+    rewrite = False
+    for state, revision, old_refs in await db.execute(prior):
+        ensure(
+            state not in service.UNKNOWN | service.RUNNING,
+            "相同作业仍在执行或结果不明，不能重复登记",
+        )
+        if state == "succeeded":
+            # An earlier success must not satisfy a new draft. Only an owner who
+            # sees the duplicate warning can authorize one more effect.
+            ensure(
+                item["kind"] in {"desktop", "computer"}
+                and (revision != w.revision or old_refs != refs),
+                "本次委托已经验收，修改要求后才能再次委托"
+                if item["id"] == computer.PERFORM
+                else "该版本已核验写入，不能重复登记",
+            )
+            rewrite = True
+    return key, rewrite
+
+
 async def prepare(db, w, a, item, drafts):
     grant = (
         await computer.select_field(db, w, a, item)
         if item["kind"] == "computer"
         else w.source["input_grant"]
     )
-    key = digest([item["kind"], grant, list(drafts.values())])
-    for row in await service.attempts(db, w):
-        if row.runner != "tool" or row.package.get("effect") != key:
-            continue
-        ensure(
-            row.state not in service.UNKNOWN | service.RUNNING,
-            "相同作业仍在执行或结果不明，不能重复登记",
-        )
-        if row.state == "succeeded":
-            # An earlier success must not satisfy a new draft. Only an owner who
-            # sees the duplicate warning can authorize one more effect.
-            ensure(
-                item["kind"] in {"desktop", "computer"}
-                and (row.revision != w.revision or row.package.get("refs") != a.package["refs"]),
-                "该版本已核验写入，不能重复登记",
-            )
-            a.package = {**a.package, "rewrite": True}
+    key, rewrite = await _effect(db, w, item, grant, list(drafts.values()), a.package["refs"])
+    if rewrite:
+        a.package = {**a.package, "rewrite": True}
     a.id = new_id("wvideo") if item["kind"] == "video" else str(uuid4())
     a.package = {**a.package, "domain": item["kind"], "effect": key}
 

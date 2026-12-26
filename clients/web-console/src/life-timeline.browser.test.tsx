@@ -3096,8 +3096,8 @@ it('邀请只授权正在预览的定稿，换宽度和刷新后仍只有一份�
   expect(await panel.getByRole('button', {name: '打开原私聊'}).count()).toBe(0);
   await page.close();
 }, TIMEOUT);
-for (const width of [1440, 390]) {
-  it('直接交办电脑任务，在原事项核对目标、模型和导出版本，宽度 ' + width, async ctx => {
+for (const width of [1440, 390]) for (const again of [false, true]) {
+  it((again ? '再次委托' : '直接交办') + '电脑任务，在原事项核对目标、模型和导出版本，宽度 ' + width, async ctx => {
     if (skip(ctx)) return;
     const page = await openRoute('/world', { width, height: 900 }, 'life-presence');
     page.setDefaultTimeout(6500);
@@ -3109,11 +3109,14 @@ for (const width of [1440, 390]) {
       const req = route.request();
       const path = new URL(req.url()).pathname;
       if (path === '/v1/work-sources') return route.fulfill(json([field]));
-      if (path === '/v1/work-windows' || path.endsWith('/events')) return route.fulfill(json([]));
+      if (path === '/v1/work-windows') return route.fulfill(json([]));
+      if (path.endsWith('/events')) return route.fulfill(json([
+        {seq: 3, revision: again ? 2 : 1, kind: again ? 'approve_rewrite' : 'approve_tool', at: NOW},
+      ]));
       if (req.method() === 'POST') edits.push(req.postDataJSON());
       const done = edits.length === 2;
       const item = {
-        id: 'west', version: done ? 9 : 2, revision: 1, source: 'owner', objective: '补画西岸',
+        id: 'west', version: done ? 9 : 2, revision: again ? 2 : 1, source: 'owner', objective: '补画西岸',
         state: done ? 'completed' : 'tool', delivery: { mode: 'none', state: 'none' }, spent: 2, budget: 16,
       };
       if (req.method() === 'POST') return route.fulfill(json(item, path === '/v1/work' ? 202 : 200));
@@ -3124,7 +3127,7 @@ for (const width of [1440, 390]) {
           id: 'call_map', runner: 'tool', tool: 'computer.perform', expires_at: NOW,
           receipt: done ? { verified:true, version:2, local_version:5, check:'artifact' } : {},
           state: done ? 'succeeded' : 'approval',
-          tool_proposal: done ? null : { name: '操作选定范围', kind: 'computer', destination: field.name,
+          tool_proposal: done ? null : { name: '操作选定范围', kind: 'computer', destination: field.name, rewrite: again,
             args: { ...field, goal, action_model: '行动模型', vision_model: '识图模型', confirm_input: true } },
         }],
       }));
@@ -3149,10 +3152,13 @@ for (const width of [1440, 390]) {
     expect(text).toContain('明文保存在本机版本库，起点 v3');
     expect(text).not.toContain('替换编辑区');
     expect(await panel.evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
-    await press('批准本次委托');
+    expect(text.includes('此前有过验收记录')).toBe(again);
+    await press(again ? '确认再次委托' : '批准本次委托');
     await panel.getByText('本机第 2 个导出版本已验收 · 版本库 v5').waitFor();
-    expect(edits[1]).toMatchObject({ expected: 2, action: 'approve_tool', target: 'call_map' });
-    expect(await panel.getByText(/已核验写入|已发送文件/).count()).toBe(0);
+    expect(edits[1]).toMatchObject({ expected: 2, action: again ? 'approve_rewrite' : 'approve_tool', target: 'call_map' });
+    await panel.getByText('执行记录', { exact: true }).click();
+    await panel.locator('.work-event').filter({ hasText: again ? /已批准再次调用/ : /允许本次调用/ }).waitFor();
+    expect(await panel.getByText(/已核验写入|已发送文件|再次写入/).count()).toBe(0);
     expect(await panel.evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
   }, TIMEOUT);
 }

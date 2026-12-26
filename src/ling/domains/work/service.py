@@ -924,7 +924,9 @@ async def control(
         ensure(not message and await tool_check(target, now), "此调用已过期或条件已变化")
         ensure(
             (act == "approve_rewrite") == (target.package.get("rewrite") is True),
-            "同文曾写入，请确认是否再次写入",
+            "请核对本次电脑目标与此前的验收记录，再按提示批准"
+            if target.package.get("tool") == "computer.perform"
+            else "同文曾写入，请确认是否再次写入",
         )
         target.package = {**target.package, "approved": target.package["request"]}
         target.state = "prepared"
