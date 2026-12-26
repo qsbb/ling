@@ -993,7 +993,10 @@ async def list_activity(auth: CurrentAuth, session: DbSession, settings: Setting
         if revoked.intersection(schedule_sources(item)):
             continue
         # A goal in a handed-off activity can quote the original plan or step.
-        linked = any(isinstance(ref, str) and ref.startswith(("segment:", "work:")) for ref in item.source_event_ids)
+        linked = any(
+            isinstance(ref, str) and ref.startswith(("segment:", "work:", "recurrence:"))
+            for ref in item.source_event_ids
+        )
         if linked and not await source_current(session, await service._get(key), now=now):
             continue
         visible[key] = _activity_dict(item)

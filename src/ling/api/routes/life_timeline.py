@@ -91,6 +91,7 @@ from ling.domains.agenda.timeline import (
     SLEEP_ANCHOR,
     display_day_for,
     display_day_window,
+    effective_occurrence,
     outline_due_at,
     plan_day_for,
     plan_day_window,
@@ -99,6 +100,7 @@ from ling.domains.evidence import activity_evidence_kind
 from ling.domains.evidence_kinds import schedule_outcome, schedule_sources
 from ling.domains.identity.service import normalize_display_name
 from ling.domains.proactive.sources import REASON_SCHEDULE_CONTACT
+from ling.infra.agenda_source_refs import stale_schedule_observations
 from ling.infra.models import (
     ActivityRow,
     DayPlanRow,
@@ -610,8 +612,6 @@ def _private_timeline_ids(rows: Sequence[ScheduleSegmentRow]) -> set[str]:
 async def _revoked_agenda_segments(
     session: AsyncSession, rows: Sequence[ScheduleSegmentRow], *, actor_id: str, now: datetime,
 ) -> set[str]:
-    from ling.infra.agenda_source_refs import stale_schedule_observations
-
     return set(await stale_schedule_observations(session, actor_id=actor_id, rows=rows, now=now))
 
 
@@ -743,12 +743,10 @@ async def _load_facts(
             await stream.close()
     facts: list[LifeTimelineFact] = []
     hidden = 0
-    from ling.infra.agenda_source_refs import stale_schedule_observations
-
     visible = {s.id: s for s in segments if s.status == "current"}
     fixed = {
         ref: item.id for item in visible.values() for ref in item.source_event_ids or ()
-        if is_owner and isinstance(ref, str) and ref.startswith("recurrence:")
+        if is_owner and item.anchor_kind == COMMITMENT_ANCHOR and isinstance(ref, str) and ref.startswith("recurrence:")
     }
     revoked = await stale_schedule_observations(
         session, actor_id=actor_id, now=now,
@@ -772,6 +770,12 @@ async def _load_facts(
             stale = not await source_current(session, row, now=now)
         if stale and outcome:
             outcome = "unverified"
+        if scene_until and scene_activity == row.id and outcome == "simulating":
+            for source in row.source_event_ids or ():
+                if isinstance(source, str) and source.startswith("recurrence:"):
+                    live = await effective_occurrence(session, actor_id=actor_id, source_id=source, now=now)
+                    scene_until = min(scene_until, live.end_at) if live else None
+                    break
         facts.append(
             LifeTimelineFact(
                 activity_id=row.id,

@@ -5303,6 +5303,7 @@ async def _advance_timeline_boundaries(
     4. 没有覆盖段 → 场景回 ``unknown``（不硬编"我在看书"）。
     """
     from ling.domains.activity.service import ActivityService
+    from ling.domains.agenda.calendar import pin_for_plan
     from ling.domains.agenda.service import AgendaService
     from ling.domains.agenda.timeline import boundary_view
     from ling.domains.evidence_kinds import schedule_outcome
@@ -5315,6 +5316,8 @@ async def _advance_timeline_boundaries(
     from ling.settings.service import published_life_policy
 
     await schedule_activity.serialize(session, actor_id)
+    if not await pin_for_plan(session, actor_id):
+        return []  # The calendar writer owns the old-to-new projection handoff.
     activity = ActivityService(session, actor_id=actor_id)
     scheduled = await activity.scheduled()
     if any(
@@ -5323,6 +5326,7 @@ async def _advance_timeline_boundaries(
         for item in scheduled
     ):
         return []  # A late tick must not close an offer that arrived after its snapshot.
+    scheduled = [await activity.follow_calendar_projection(item, now=now) for item in scheduled]
     presence = PresenceService(session, actor_id=actor_id, policy=await published_life_policy(session))
     await presence.settle_rest_boundary(now=now)
     view = await boundary_view(session, actor_id=actor_id, now=now)
@@ -5423,7 +5427,8 @@ async def _advance_timeline_boundaries(
     # 对话路径维护，不在这里踩掉。
     if not any(item.state == "running" for item in await activity.scheduled()):
         scene = await presence.scene(now=now)
-        if scene.state != "unknown" and (scene.state != "chat" or scene.activity_id):
+        ended_scene = scene.expired_activity_id and any(item.activity_id == scene.expired_activity_id for item in scheduled)
+        if ended_scene or (scene.state != "unknown" and (scene.state != "chat" or scene.activity_id)):
             await presence.clear_scene(now=now)
             actions.append("scene:unknown")
     return actions

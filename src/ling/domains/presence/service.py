@@ -514,6 +514,19 @@ class PresenceService:
             valid_until = valid_until.replace(tzinfo=UTC)
         # clear_scene 会把有效期设为当前时刻，主动清空与旧场景自然过期需要区分。
         expired = row.state != "unknown" and valid_until is not None and valid_until <= now
+        if not expired and row.origin == "simulated" and row.activity_id and any(
+            isinstance(ref, str) and ref.startswith("schedule_segment:") for ref in row.source_event_ids or ()
+        ):
+            # A shift or its preparation can end before the next clock tick.
+            from ling.domains.evidence_kinds import schedule_outcome
+            from ling.domains.schedule_sources import schedule_current
+            from ling.infra.models import ActivityRow
+
+            activity = await self._session.get(ActivityRow, row.activity_id, populate_existing=True)
+            expired = (
+                not activity or activity.actor_id != self._actor_id or schedule_outcome(activity) != "simulating"
+                or not await schedule_current(self._session, activity, now=now)
+            )
         if expired:
             # 过期不返回旧状态，避免"我还在读书"说三天
             return SceneView(

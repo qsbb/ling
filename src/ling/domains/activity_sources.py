@@ -2,8 +2,8 @@
 
 from sqlalchemy import select
 
-from ling.domains.evidence_kinds import schedule_sources
 from ling.domains.intent.self_source import source_visibility
+from ling.domains.schedule_sources import schedule_current
 from ling.infra.memory_privacy import active_message, open_purge_exists
 from ling.infra.models import IntentRow, Message, Window, utcnow
 
@@ -14,13 +14,8 @@ def _msg_id(ref):
 
 
 async def source_current(db, activity, *, now=None):
-    if refs := schedule_sources(activity):
-        from ling.infra.agenda_source_refs import stale_schedule_observations
-
-        if await stale_schedule_observations(
-            db, actor_id=activity.actor_id, now=now or utcnow(), segment_ids=refs,
-        ):
-            return False
+    if not await schedule_current(db, activity, now=now or utcnow()):
+        return False
     refs = {r for r in (activity.source_event_ids or []) if isinstance(r, str)}
     for ref in refs:
         if ref.startswith("work:"):

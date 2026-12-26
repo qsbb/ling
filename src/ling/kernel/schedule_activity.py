@@ -9,7 +9,7 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ling.domains.activity.service import ActivityService, ActivityView
-from ling.domains.agenda.calendar import calendar_source_refs
+from ling.domains.agenda.calendar import calendar_source_refs, pin_for_plan
 from ling.domains.agenda.timeline import (
     BoundarySegment,
     BoundaryView,
@@ -19,7 +19,7 @@ from ling.domains.agenda.timeline import (
 from ling.domains.evidence_kinds import schedule_choice, schedule_outcome, schedule_sources
 from ling.domains.presence.service import SCENE_REFRESH_REASON_SEGMENT, PresenceService
 from ling.infra.agenda_source_refs import stale_schedule_observations
-from ling.infra.models import ActivityRow, DayPlanRow, ScheduleSegmentRow
+from ling.infra.models import ActivityRow, DayPlanRow, SceneCommitRow, ScheduleSegmentRow
 from ling.settings.service import published_life_policy
 
 
@@ -74,6 +74,8 @@ async def slot(
 ) -> Slot | None:
     if lock:
         await serialize(db, actor)
+        if expected and expected.private_calendar and not await pin_for_plan(db, actor):
+            return None
         if expected is not None:
             await db.get(DayPlanRow, expected.occurrence.plan_id, with_for_update=True, populate_existing=True)
     view = await boundary_view(db, actor_id=actor, now=now)
@@ -131,10 +133,15 @@ async def scene(
     ttl = min(timedelta(minutes=policy.scene_ttl_minutes), occurrence.end_at - now)
     if ttl <= timedelta(0):
         return None
-    if current.state != target or current.activity_id != activity_id:
+    source = f"schedule_segment:{occurrence.segment_id}"
+    committed = await db.get(SceneCommitRow, actor) if occurrence.recurrence_id else None
+    if (
+        current.state != target or current.activity_id != activity_id or source not in current.source_event_ids
+        or (committed and committed.valid_until and committed.valid_until > occurrence.end_at)
+    ):
         await presence.commit_scene(
             state=target, origin="simulated", activity_id=activity_id,
-            place_id=occurrence.place_id, source_event_ids=[f"schedule_segment:{occurrence.segment_id}"],
+            place_id=occurrence.place_id, source_event_ids=[source],
             now=now, ttl=ttl,
         )
         return f"scene:{target}"

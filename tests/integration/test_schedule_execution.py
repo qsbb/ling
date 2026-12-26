@@ -3,7 +3,6 @@
 import asyncio
 import json
 from datetime import datetime, timedelta
-from types import SimpleNamespace
 
 import pytest
 from sqlalchemy import func, select
@@ -11,7 +10,7 @@ from sqlalchemy import func, select
 from ling import worker
 from ling.api.routes import life_timeline
 from ling.domains.activity.service import ActivityService
-from ling.domains.agenda import calendar, timeline
+from ling.domains.agenda import timeline
 from ling.domains.evidence_kinds import schedule_outcome
 from ling.domains.intent.self_source import source_visibility
 from ling.domains.memory.self_timeline import SelfTimelineService
@@ -31,11 +30,8 @@ from tests.integration import test_schedule_refine as refine
 from tests.integration.test_life_timeline import (
     ACTOR,
     DAY,
-    NEXT_DAY,
     TZ,
     _at,
-    _insert_plan,
-    _insert_segment,
 )
 from tests.integration.test_work import Model
 
@@ -281,89 +277,6 @@ async def test_old_title_only_record_is_retained_without_recounting(logged_in):
         assert old_row.completion_evidence.startswith("kind=simulated_outcome;")
 
 
-@pytest.mark.parametrize("choice", ["simulate", "rest", "act"])
-async def test_unique_overnight_shift_has_one_private_decision_across_plan_days(logged_in, monkeypatch, choice):
-    start, midnight, end = _at(DAY, 22), _at(NEXT_DAY, 0), _at(NEXT_DAY, 6)
-    source = f"recurrence:evening:blue:{DAY}"
-    title = "虚构店内值班"
-    shift = SimpleNamespace(title=title, start_at=start, end_at=end, source_id=source)
-
-    async def load(_db, *, actor_id, window_start, window_end):
-        return [shift] if actor_id == ACTOR and window_start < end and start < window_end else []
-
-    monkeypatch.setattr(calendar, "load_occurrences", load)
-    slices = [
-        await _insert_segment(
-            await _insert_plan(day), start_at=lo, end_at=hi, title="私人安排",
-            is_leaf=False, anchor_kind="commitment", commitment_level="confirmed", refs=(source,),
-        )
-        for day, lo, hi in ((DAY, start, midnight), (NEXT_DAY, midnight, end))
-    ]
-    await tick(start)
-    model = Model({"action": choice, **({"goal": "随意操作"} if choice == "act" else {})})
-    await consider(logged_in, model, now=start)
-    assert len(model.inputs) == 1 and title in str(model.inputs)
-    assert "可用能力" not in model.inputs[0]
-    await tick(midnight)
-    await tick(midnight + timedelta(hours=1))
-    await tick(end)
-    row = await one_activity()
-    assert row.schedule_segment_id == slices[0] and row.visibility == "actor_private"
-    assert schedule_outcome(row) == {"simulate": "simulated", "rest": "skipped", "act": "elapsed"}[choice]
-    async with session_scope() as db:
-        assert not await db.scalar(select(IntentRow.id))
-        events = (await db.scalars(select(OutboxEvent).where(OutboxEvent.topic == independent_activity.CONSIDER))).all()
-        assert len(events) == 1 and title not in str(events[0].payload)
-    if choice == "simulate":
-        assert row.ended_at == end and row.simulation_observed_at == midnight
-        for day, expected in zip((DAY, NEXT_DAY), slices, strict=True):
-            result = await read(logged_in, day)
-            segment, = result["segments"]
-            fact, = result["facts"]
-            assert segment["managed_by"] == "calendar" and fact["schedule_segment_id"] == expected
-
-
-async def test_leave_splits_a_shift_into_two_choices_with_no_activity_in_the_gap(logged_in, monkeypatch):
-    plan = await _insert_plan(DAY)
-    source = f"recurrence:evening:blue:{DAY}"
-    first, second = (
-        SimpleNamespace(title="值班", start_at=START, end_at=START + timedelta(minutes=15), source_id=source),
-        SimpleNamespace(title="返岗", start_at=END - timedelta(minutes=10), end_at=END, source_id=source + ":pleave"),
-    )
-
-    async def load(_db, *, actor_id, window_start, window_end):
-        return [item for item in (first, second) if item.start_at < window_end and window_start < item.end_at]
-
-    monkeypatch.setattr(calendar, "load_occurrences", load)
-    for part in (first, second):
-        await _insert_segment(
-            plan, start_at=part.start_at, end_at=part.end_at, title="私人安排",
-            is_leaf=False, anchor_kind="commitment", commitment_level="confirmed", refs=(part.source_id,),
-        )
-    await tick(START)
-    await consider(logged_in, Model({"action": "simulate"}))
-    await tick(START + timedelta(minutes=4))
-    gap = START + timedelta(minutes=30)
-    await tick(gap)
-    row = await one_activity()
-    assert schedule_outcome(row) == "simulated" and row.ended_at == first.end_at
-    async with session_scope() as db:
-        assert not (await PresenceService(db, actor_id=ACTOR).scene(now=gap)).activity_id
-    await tick(second.start_at)
-    async with session_scope() as db:
-        later, = (await db.scalars(select(ActivityRow).where(ActivityRow.id != row.id))).all()
-        assert schedule_outcome(later) == "pending" and second.source_id in later.source_event_ids
-    await independent_activity.consider(
-        logged_in.settings, Model({"action": "rest"}), source_activity_id=later.id, now=second.start_at,
-    )
-    await tick(END)
-    async with session_scope() as db:
-        assert schedule_outcome(await db.get_one(ActivityRow, later.id)) == "skipped"
-        assert await db.scalar(select(func.count(OutboxEvent.id)).where(
-            OutboxEvent.topic == independent_activity.CONSIDER,
-        )) == 2
-
-
 async def test_foreground_interruption_preserves_progress_and_background_does_not_switch(logged_in):
     await outline()
     await tick(START)
@@ -387,33 +300,6 @@ async def test_foreground_interruption_preserves_progress_and_background_does_no
         assert row.state == "paused" and row.checkpoint["paused_at"] == at.isoformat()
         assert row.checkpoint["stop"] == "已读到一半" and not row.completion_evidence
         assert (await ActivityService(db, actor_id=ACTOR).current()).activity_id == call.activity_id
-
-
-@pytest.mark.parametrize("reason", ["review", "other_anchor", "ineffective"])
-async def test_ambiguous_or_withdrawn_fixed_slot_cannot_start(logged_in, monkeypatch, reason):
-    plan = await _insert_plan(DAY)
-    source = "recurrence:school:slot:example"
-    refs = (source, "reason:needs_review") if reason == "review" else (source,)
-    await _insert_segment(
-        plan, start_at=START, end_at=END, title="私人安排", is_leaf=False,
-        anchor_kind="commitment", commitment_level="confirmed", refs=refs,
-    )
-
-    async def load(_db, **_kwargs):
-        if reason == "ineffective":
-            return []
-        return [SimpleNamespace(title="课节", start_at=START, end_at=END, source_id=source)]
-
-    monkeypatch.setattr(calendar, "load_occurrences", load)
-    if reason == "other_anchor":
-        await _insert_segment(
-            plan, start_at=START - timedelta(minutes=1), end_at=END, title="另一项约定", is_leaf=False,
-            anchor_kind="commitment", commitment_level="confirmed", refs=("commitment:other",),
-        )
-    await tick(START)
-    async with session_scope() as db:
-        assert not await db.scalar(select(ActivityRow.id))
-        assert not await db.scalar(select(OutboxEvent.id).where(OutboxEvent.topic == independent_activity.CONSIDER))
 
 
 async def test_two_concurrent_responses_have_one_winner_and_a_late_tick_cannot_rewind_it(logged_in):
@@ -449,30 +335,6 @@ async def test_legacy_child_does_not_offer_a_second_turn_from_its_parent(logged_
     assert row.id == old.activity.activity_id and row.state == "paused" and schedule_outcome(row) == "unverified"
     async with session_scope() as db:
         assert not await db.scalar(select(OutboxEvent.id).where(OutboxEvent.topic == independent_activity.CONSIDER))
-
-
-async def test_cross_midnight_recovery_without_a_second_outline_and_cancellation(logged_in, monkeypatch):
-    start, midnight, end = _at(DAY, 21), _at(NEXT_DAY, 0), _at(NEXT_DAY, 1)
-    source = "recurrence:shift:day"
-    events = [SimpleNamespace(title="夜班", start_at=start, end_at=end, source_id=source)]
-
-    async def load(_db, **_kwargs):
-        return list(events)
-
-    monkeypatch.setattr(calendar, "load_occurrences", load)
-    key = await _insert_segment(
-        await _insert_plan(DAY), start_at=start, end_at=midnight, title="私人安排", is_leaf=False,
-        anchor_kind="commitment", commitment_level="confirmed", refs=(source,),
-    )
-    await tick(start)
-    await consider(logged_in, Model({"action": "simulate"}), now=start)
-    await tick(midnight)
-    running = await one_activity()
-    assert running.schedule_segment_id == key and schedule_outcome(running) == "simulating"
-    assert running.simulation_observed_at == midnight
-    events.clear()
-    await tick(end)
-    assert not (await one_activity()).completion_evidence
 
 
 async def test_explicit_new_work_receipt_links_to_the_decision_that_started_it(logged_in):

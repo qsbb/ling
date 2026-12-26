@@ -7,12 +7,11 @@ from datetime import timedelta
 from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from ling.domains.schedule_sources import segment_visibility
 from ling.infra.models import (
-    ActivityRow,
     ActorIntentNote,
     IntentRow,
     MemoryRow,
-    ScheduleSegmentRow,
     Window,
     utcnow,
 )
@@ -87,37 +86,7 @@ async def source_visibility(
             return None
         return note.visibility
     if prefix == "segment":
-        from ling.domains.agenda.calendar import calendar_source_refs
-        from ling.domains.evidence_kinds import schedule_choice, schedule_outcome, schedule_sources
-        from ling.infra.agenda_source_refs import stale_schedule_observations
-
-        segment = await session.get(ScheduleSegmentRow, key, populate_existing=True)
-        source = await session.scalar(
-            select(ActivityRow).where(
-                ActivityRow.actor_id == actor,
-                ActivityRow.schedule_segment_id == key,
-            ).order_by(ActivityRow.created_at, ActivityRow.id).limit(1).execution_options(populate_existing=True)
-        )
-        if (not segment or segment.actor_id != actor or segment.status != "current" or not source
-                or calendar_source_refs(segment.source_event_ids)):
-            return None
-        if await stale_schedule_observations(
-            session, actor_id=actor, now=utcnow(), rows=[segment], segment_ids=schedule_sources(source),
-        ):
-            return None
-        if schedule_outcome(source) == "delegated":
-            if schedule_choice(source) in {"act", "work", "desktop"} and kind in {"act", "note"}:
-                return "actor_private"
-            return None
-        if schedule_outcome(source) in {"skipped", "elapsed", "pending"}:
-            return None
-        if not source.started_at:
-            return None
-        return (
-            (segment.visibility or "actor_private")
-            if kind in {"act", "note"} or segment.visibility == "public"
-            else None
-        )
+        return await segment_visibility(session, actor=actor, key=key, kind=kind)
     if prefix == "memory" and window_id and subject_id:
         from ling.domains.audience import AudienceSnapshot
         from ling.domains.memory_sources import active_source, effective_retention_days

@@ -386,8 +386,6 @@ class ActivityService:
 
     async def _pause_simulation(self, at: datetime) -> None:
         """A new foreground receipt interrupts the scene, never a background update."""
-        from ling.domains.presence.service import PresenceService
-
         scene = await self._session.get(SceneCommitRow, self._actor_id, populate_existing=True)
         if not scene or not scene.activity_id or scene.origin != "simulated" or scene.committed_at > at:
             return
@@ -404,7 +402,6 @@ class ActivityService:
             **(current.checkpoint or {}), "reason_code": "interrupted", "closed_by": "attention_switch",
             "paused_at": at.isoformat(),
         })
-        await PresenceService(self._session, actor_id=self._actor_id).clear_scene(now=at)
 
     async def _switch(self, target: str, receipt_ref: str, at: datetime, *, expected: str | None = None) -> bool:
         pointer = await self._session.get(ActivityForeground, self._actor_id, populate_existing=True)
@@ -530,6 +527,47 @@ class ActivityService:
             )
         ).scalar_one_or_none()
         return self._view(row) if row else None
+
+    async def follow_calendar_projection(self, item: ActivityView, *, now: datetime) -> ActivityView:
+        """Keep the same activity when an edit retires its projected shift row."""
+        from ling.infra.agenda_source_refs import stale_schedule_observations
+
+        source = next((ref for ref in item.source_event_ids
+                       if isinstance(ref, str) and ref.startswith("recurrence:")), None)
+        onset = item.started_at or item.created_at
+        if not source or not onset or not item.schedule_segment_id or item.state not in {"proposed", "running"}:
+            return item
+        old = await self._session.get(ScheduleSegmentRow, item.schedule_segment_id, populate_existing=True)
+        if not old or old.actor_id != self._actor_id or old.status != "superseded" or old.anchor_source_key != source:
+            return item
+        # A later return after a real break has its own occurrence id. Match
+        # the original start, even when this is the first tick after an edit.
+        replacement = (await self._session.scalars(select(ScheduleSegmentRow).where(
+            ScheduleSegmentRow.actor_id == self._actor_id,
+            ScheduleSegmentRow.plan_id == old.plan_id, ScheduleSegmentRow.status == "current",
+            ScheduleSegmentRow.anchor_source_key == source, ScheduleSegmentRow.anchor_kind == "commitment",
+            ScheduleSegmentRow.start_at <= onset, ScheduleSegmentRow.end_at > onset,
+        ).with_for_update())).one_or_none()
+        if not replacement:
+            return item
+        if await stale_schedule_observations(
+            self._session, actor_id=self._actor_id, now=onset, rows=[replacement], active_occurrence=source,
+        ):
+            return item
+        row = await self._session.get(ActivityRow, item.activity_id, with_for_update=True, populate_existing=True)
+        if (
+            not row or row.actor_id != self._actor_id or row.state != item.state
+            or row.schedule_segment_id != old.id or source not in row.source_event_ids
+        ):
+            return item
+        row.schedule_segment_id = replacement.id
+        row.source_event_ids = [
+            f"schedule_segment:{replacement.id}" if ref == f"schedule_segment:{old.id}" else ref
+            for ref in row.source_event_ids
+        ]
+        row.updated_at = now
+        await self._session.flush()
+        return self._view(row)
 
     async def start_for_segment(
         self,

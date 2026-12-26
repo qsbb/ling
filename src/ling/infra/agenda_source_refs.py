@@ -18,13 +18,16 @@ ACTOR_FACT_LIMIT = 64
 AUTHORED_REFERENCE_PREFIX = "agenda_fact:authored:"
 MODULE_REFERENCE_PREFIX = "agenda_fact:module:"
 PlanResolver = Callable[["AsyncSession", str, datetime, frozenset[str]], Awaitable[frozenset[str]]]
+CalendarResolver = Callable[["AsyncSession", ScheduleSegmentRow, datetime], Awaitable[bool]]
 _resolve_modules: PlanResolver | None = None
+_resolve_calendar: CalendarResolver | None = None
 
 
-def install_plan_resolver(resolve: PlanResolver) -> None:
+def install_plan_resolver(resolve: PlanResolver, *, calendar: CalendarResolver) -> None:
     """The agenda supplies its own resolver. Processes without the source cannot use its derivatives."""
-    global _resolve_modules
+    global _resolve_modules, _resolve_calendar
     _resolve_modules = resolve
+    _resolve_calendar = calendar
 
 
 def authored_inputs(values: Iterable[object] | None) -> frozenset[str]:
@@ -76,7 +79,7 @@ async def current_authored_references(
 
 async def stale_schedule_observations(
     db: AsyncSession, *, actor_id: str, now: datetime, rows: Iterable[ScheduleSegmentRow] = (),
-    segment_ids: Iterable[str] = (),
+    segment_ids: Iterable[str] = (), active_occurrence: str | None = None,
 ) -> frozenset[str]:
     """Resolve observation lineage along at most three supported layers."""
     known = {str(row.id): row for row in rows if row.actor_id == actor_id}
@@ -86,7 +89,7 @@ async def stale_schedule_observations(
         if missing:
             found = (await db.scalars(select(ScheduleSegmentRow).where(
                 ScheduleSegmentRow.actor_id == actor_id, ScheduleSegmentRow.id.in_(missing),
-            ))).all()
+            ).execution_options(populate_existing=True))).all()
             known.update({str(row.id): row for row in found})
         missing = {str(row.parent_id) for row in known.values() if row.parent_id} - known.keys()
         if not missing:
@@ -95,6 +98,21 @@ async def stale_schedule_observations(
     current = await current_authored_references(db, actor_id, now, (ref for group in refs.values() for ref in group))
     unavailable = {key for key, linked in refs.items() if not linked <= current} | (requested - known.keys())
     unavailable.update(key for key, row in known.items() if row.parent_id and row.parent_id not in known)
+    for key, row in known.items():
+        links = row.source_event_ids or ()
+        if row.anchor_kind:
+            # Only a live scene requires a shift at this instant. Past receipts
+            # stay readable after the ordinary end of the shift.
+            if not active_occurrence or row.anchor_kind != "commitment":
+                continue
+            if active_occurrence not in links:
+                unavailable.add(key)
+                continue
+        elif not any(isinstance(ref, str) and ref.startswith(("recurrence:", "calendar_revision:")) for ref in links):
+            continue
+        # A preparation can be withdrawn even after its time has started.
+        if _resolve_calendar is None or not await _resolve_calendar(db, row, now):
+            unavailable.add(key)
     for _ in range(2):
         unavailable.update(key for key, row in known.items() if row.parent_id in unavailable)
     return frozenset(unavailable & requested)

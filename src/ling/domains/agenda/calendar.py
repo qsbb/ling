@@ -13,13 +13,14 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from ling.domains.agenda.calendar_book import CalendarBook, load_book
 from ling.domains.agenda.calendar_rules import Occurrence as Occurrence
+from ling.domains.schedule_sources import CALENDAR_SOURCE as CALENDAR_SOURCE
+from ling.domains.schedule_sources import calendar_source_refs as calendar_source_refs
 from ling.infra.models import (
     AgendaPlanRow,
     ScheduleRecurrenceExceptionRow,
     ScheduleRecurrenceRuleRow,
 )
 
-CALENDAR_SOURCE = "life_calendar"
 PRIVATE_APPOINTMENT = "私人安排"
 
 
@@ -233,18 +234,6 @@ async def calendar_context(
 def strict_zone(name: str) -> ZoneInfo:
     """Reject an invalid submitted zone instead of silently moving a confirmed event."""
     return ZoneInfo(name)
-
-
-def calendar_source_refs(refs: object) -> bool:
-    """Identify private data before legacy projection and its hidden counters."""
-    if not isinstance(refs, (list, tuple)):
-        return False
-    return any(
-        isinstance(value, str) and (
-            value == CALENDAR_SOURCE or value.startswith(("recurrence:", "agenda_plan:lcal_", "calendar_revision:"))
-        )
-        for value in refs
-    )
 
 
 async def flag_existing_days(

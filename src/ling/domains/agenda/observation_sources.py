@@ -59,8 +59,10 @@ def register_agenda_source(identity: str, factory: ExtraSource, *, track_plan_in
     def registered(db: AsyncSession, settings: Settings | None) -> ObservationSource:
         return replace(factory(db, settings), track_plan_inputs=track_plan_inputs)
 
+    from ling.domains.agenda.timeline import current_calendar_input
+
     _extra_sources[identity] = registered
-    install_plan_resolver(_current_plan_links)
+    install_plan_resolver(_current_plan_links, calendar=current_calendar_input)
 
 
 async def _current_plan_links(

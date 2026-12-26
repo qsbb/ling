@@ -131,6 +131,8 @@ from ling.ports.config import allows_model_fallback
 from ling.ports.model import ChatMessageIn, ModelError, ModelErrorKind
 
 if TYPE_CHECKING:
+    from ling.domains.agenda.calendar_rules import Occurrence
+
     # 只为注解：``router`` / ``config_reader`` 在公开入口处是宽松的 ``object``
     # （domain 不 import 设置域），收窄时才需要这个端口协议。
     from ling.ports.config import ConfigReader
@@ -5704,26 +5706,54 @@ def _recurrence_source(row: ScheduleSegmentRow) -> str | None:
     return source if source.startswith("recurrence:") else None
 
 
+async def current_calendar_input(
+    session: AsyncSession, row: ScheduleSegmentRow, now: datetime,
+) -> bool:
+    """Revalidate an active shift or the specific version behind a preparation."""
+    from ling.domains.agenda.calendar import valid_preparation
+
+    if row.anchor_kind == COMMITMENT_ANCHOR:
+        source = _recurrence_source(row)
+        if not source:
+            return False
+        live = await effective_occurrence(session, actor_id=row.actor_id, source_id=source, now=now)
+        return bool(live and live.start_at < row.end_at and live.end_at > row.start_at)
+    return await valid_preparation(
+        session, actor_id=row.actor_id, refs=row.source_event_ids or (),
+        window_start=row.start_at, window_end=row.end_at,
+    )
+
+
+async def effective_occurrence(
+    session: AsyncSession, *, actor_id: str, source_id: str, now: datetime,
+) -> Occurrence | None:
+    """Revalidate the full calendar interval, including an unprojected overnight tail."""
+    from ling.domains.agenda.calendar import load_occurrence
+
+    until = now + timedelta(microseconds=1)
+    occurrence = await load_occurrence(
+        session, actor_id=actor_id, source_id=source_id, window_start=now, window_end=until,
+    )
+    if not occurrence or not occurrence.start_at <= now < occurrence.end_at:
+        return None
+    # A new appointment can arrive before the daily projection is refreshed.
+    anchors = await load_commitment_anchors(
+        session, actor_id=actor_id, window_start=now, window_end=until,
+    )
+    if any(item.source_id != source_id and item.start_at <= now < item.end_at for item in anchors):
+        return None
+    return occurrence
+
+
 async def calendar_occurrence(
     session: AsyncSession, *, actor_id: str, row: ScheduleSegmentRow, now: datetime,
 ) -> BoundarySegment | None:
     """Re-read the effective class/shift. Calendar labels stay private to the actor."""
-    from ling.domains.agenda.calendar import load_occurrences
-
     source = _recurrence_source(row)
     if not source or row.status != "current" or row.actor_id != actor_id:
         return None
-    events = await load_occurrences(
-        session, actor_id=actor_id, window_start=row.start_at, window_end=row.end_at,
-    )
-    occurrence = next((item for item in events if item.source_id == source), None)
-    if not occurrence or not occurrence.start_at <= now < occurrence.end_at:
-        return None
-    # A new appointment can arrive before the daily projection has been refreshed.
-    anchors = await load_commitment_anchors(
-        session, actor_id=actor_id, window_start=now, window_end=now + timedelta(microseconds=1),
-    )
-    if any(item.source_id != source and item.start_at <= now < item.end_at for item in anchors):
+    occurrence = await effective_occurrence(session, actor_id=actor_id, source_id=source, now=now)
+    if not occurrence or occurrence.start_at >= row.end_at or occurrence.end_at <= row.start_at:
         return None
     first = row
     if occurrence.start_at < row.start_at:
@@ -5788,20 +5818,18 @@ async def boundary_view(
     if row is None and rows:
         row = await session.get(DayPlanRow, rows[0].plan_id)
     if row is None:
-        # A live night shift can outlast its first day's projection. If the next
-        # outline is absent, a restart may continue that same offer, not invent a new one.
-        from ling.infra.models import ActivityRow
-
+        # A night shift can outlast its first day's projection. A restart may
+        # encounter it for the first time after midnight, before today's plan.
+        if timezone is None:
+            timezone, _source = await resolve_plan_timezone(session)
+        midnight, _ = plan_day_window(plan_day, timezone)
         overnight = await session.scalars(
             select(ScheduleSegmentRow)
-            .join(ActivityRow, ActivityRow.schedule_segment_id == ScheduleSegmentRow.id)
             .where(
                 ScheduleSegmentRow.actor_id == actor_id,
                 ScheduleSegmentRow.anchor_kind == COMMITMENT_ANCHOR,
                 ScheduleSegmentRow.status == "current",
-                ScheduleSegmentRow.end_at <= moment,
-                ActivityRow.actor_id == actor_id, ActivityRow.origin == "simulated",
-                ActivityRow.state.in_(("proposed", "running")),
+                ScheduleSegmentRow.end_at == midnight,
             )
         )
         for prior in overnight:
