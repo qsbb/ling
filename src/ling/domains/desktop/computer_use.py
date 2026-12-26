@@ -178,6 +178,12 @@ async def interrupt(
         last = await db.scalar(select(Step).where(Step.run_id == run.id, Step.seq == run.seq))
         if last and last.phase == "prepared":
             settle_step(last, "not_called", "not_called", now)
+    link = device.computer_link or {}
+    watching = link.get("observing")
+    if watching and watching["run_id"] == run.id:
+        # Stopping new dispatch does not prove a local call or upload has drained.
+        run.evidence = {**run.evidence, "release_watch": watching["watch_id"]}
+        device.computer_link = {**link, "observing": {**watching, "interrupted": True}}
     issued = owns_input(device, run)
     if issued:
         # The previous observation says nothing about a call already permitted.
@@ -471,8 +477,25 @@ def describe(run: Run) -> str:
     }.get(run.evidence.get("proof", ""), "尚未取得可核实结果")
 
 
+def release_status(device: Device | None, run: Run) -> str | None:
+    watch = run.evidence.get("release_watch")
+    if not watch:
+        return None
+    if device and online(device, utcnow()):
+        live = (device.computer_link or {}).get("observing", {})
+        if live.get("watch_id") == watch and live["run_id"] == run.id:
+            return "pending"
+    return "unconfirmed"
+
+
 def view(
-    box: SecretBox, run: Run, grant: Grant | None, *, visible: bool = True, focused: bool = False
+    box: SecretBox,
+    run: Run,
+    grant: Grant | None,
+    *,
+    device: Device | None = None,
+    visible: bool = True,
+    focused: bool = False,
 ) -> c.RunView:
     available = bool(
         visible
@@ -511,6 +534,7 @@ def view(
             artifact=artifact_view(run, grant)
             if available and grant and run.check == "artifact"
             else None,
+            release=release_status(device, run),
             previous_action=run.evidence.get("previous_action")
             if available and run.source == "manual"
             else None,

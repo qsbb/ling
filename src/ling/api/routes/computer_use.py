@@ -57,6 +57,8 @@ def negotiate(request: Request, response: Response, *, required: bool = False) -
 
 
 def project(view: c.RunView, v2: bool) -> c.RunView:
+    if not v2:
+        view.release = None
     if not v2 and (
         view.check == "artifact"
         or (view.source == "work" and view.check != "value")
@@ -104,6 +106,9 @@ async def status(
     owned = (
         {g.id: g for g in await cu.grants(db, device) if g.owner == auth.user.id} if device else {}
     )
+    link = (device.computer_link or {}) if device else {}
+    holding = link.get("observing", {})
+    releasing = holding.get("run_id") if holding.get("interrupted") else None
     runs = await db.scalars(
         select(cu.Run)
         .join(cu.Grant)
@@ -111,10 +116,14 @@ async def status(
             cu.Run.actor_id == settings.actor_id,
             cu.Grant.owner == auth.user.id,
         )
-        .order_by((cu.Run.id == focus).desc(), cu.Run.state == "ended", cu.Run.created_at.desc())
+        .order_by(
+            (cu.Run.id == focus).desc(),
+            (cu.Run.id == releasing).desc(),
+            cu.Run.state == "ended",
+            cu.Run.created_at.desc(),
+        )
         .limit(20)
     )
-    link = (device.computer_link or {}) if device else {}
     online = bool(device and cu.online(device, now))
     views = []
     for run in runs:
@@ -130,6 +139,7 @@ async def status(
                     request.app.state.secret_box,
                     run,
                     grant,
+                    device=device,
                     visible=visible,
                     focused=v2 and focus == run.id,
                 ),
@@ -253,7 +263,7 @@ async def start(
         ),
         computer_use.gate(settings, binding),
     )
-    result = project(cu.view(box, run, await db.get(cu.Grant, run.grant_id)), v2)
+    result = project(cu.view(box, run, await db.get(cu.Grant, run.grant_id), device=device), v2)
     await notify(request, db)
     return result
 
@@ -282,7 +292,10 @@ async def detail(
         db, settings, device, run, item, await solitude.config(db, settings), allow_paused=True
     )
     return project(
-        cu.view(request.app.state.secret_box, run, item, visible=visible, focused=v2), v2
+        cu.view(
+            request.app.state.secret_box, run, item, device=device, visible=visible, focused=v2
+        ),
+        v2,
     )
 
 
@@ -309,7 +322,9 @@ async def command(
             db, settings, device, run, item, await solitude.config(db, settings)
         )
     await cu.command(db, device, run, body, problem=problem)
-    result = project(cu.view(request.app.state.secret_box, run, item, visible=not problem), v2)
+    result = project(
+        cu.view(request.app.state.secret_box, run, item, device=device, visible=not problem), v2
+    )
     await notify(request, db)
     return result
 
@@ -338,7 +353,7 @@ async def change_goal(
     ):
         problem = ""
     await computer_changes.change(db, device, run, box, body, problem=problem)
-    result = cu.view(box, run, grant, visible=not problem)
+    result = cu.view(box, run, grant, device=device, visible=not problem)
     await notify(request, db)
     return result
 

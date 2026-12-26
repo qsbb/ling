@@ -82,6 +82,7 @@ async def change(
         # Preserve possible side effects even through several consecutive edits.
         keep = (
             "previous_action",
+            "release_watch",
             "field_stamp",
             "surface_key",
             "output_key",

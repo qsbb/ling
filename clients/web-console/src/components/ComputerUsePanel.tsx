@@ -269,11 +269,16 @@ function RunCard({ run, selected, available, editable, busy, onCommand, onChange
   return <article ref={card} tabIndex={-1} className="cu-run" data-state={run.state}
     aria-current={selected ? 'true' : undefined}>
     <div className="desktop-card__head">
-      <strong>{run.goal}</strong><span className="cu-status" data-alert={!!waiting || run.outcome === 'unresolved'}>{resultOf(run)}</span>
+      <strong>{run.goal}</strong><span className="cu-status" data-alert={!!waiting || !!run.release || run.outcome === 'unresolved'}>{resultOf(run)}</span>
     </div>
     <span className="desktop-card__meta">{purposes[run.source]} · {!!run.goal_rev && run.goal_rev > 1 && `目标第 ${run.goal_rev} 版 · `}{run.scope} · {checks[run.check]} · {run.seq > 0 && waiting?.kind !== 'input' ? '第 ' + run.seq + ' 步 · ' : ''}{sinceText(run.updated_at)}</span>
     <div>{run.summary}</div>
-    {reasonFor(run.reason) && <div className="desktop-card__note">{reasonFor(run.reason)}</div>}
+    {run.release === 'pending'
+      ? <div role="status" className="desktop-card__note">已停止派发这次操作。尚未收到电脑退出的确认，已经发出的输入可能生效。</div>
+      : !run.release && reasonFor(run.reason) && <div className="desktop-card__note">{reasonFor(run.reason)}</div>}
+    {run.release === 'unconfirmed' && <div role="status" className="desktop-card__note">
+      断线前未收到电脑退出上次操作的确认。请在原电脑核对现场和输入结果。
+    </div>}
     {run.artifact && <ComputerArtifact result={run.artifact} />}
     {run.previous_action && <PreviousAction previous={run.previous_action} />}
     {live && changing && <ComputerTaskChange key={run.goal_rev} run={run} busy={busy}
@@ -344,8 +349,8 @@ export function ComputerUsePanel({ status, error, refresh, setup, devicePaused, 
   if (!status) return <section className="desktop-card">{error
     ? <p role="alert" className="cu-error">{error}</p> : '正在读取共享范围…'}</section>;
   const { scope, grants, runs } = status;
-  const pending = runs.filter(run => run.state !== 'ended');
-  const history = runs.filter(run => run.state === 'ended');
+  const pending = runs.filter(run => run.state !== 'ended' || run.release === 'pending');
+  const history = runs.filter(run => run.state === 'ended' && run.release !== 'pending');
   const manual = grants.filter(g => g.purposes.includes('manual'));
   const canEdit = !error && !!scope && !!status.action_model;
   const editor = editing === 'new' || !editing ? undefined : editing;

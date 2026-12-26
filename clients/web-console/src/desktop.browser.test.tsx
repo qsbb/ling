@@ -477,6 +477,46 @@ describe('电脑操作与配对页', () => {
       await area.getByText('月光渡口').waitFor({state:'hidden'});
     }, TIMEOUT);
 
+    it('停止后等设备回报，断线保留未确认状态，宽度 ' + width, async ctx => {
+      if (skip(ctx)) return;
+      const scope = { scope_ref:'selected', kind:'window', label:'演练公告', actions:['invoke'], pixels:false };
+      const grant = { id:'g', revision:1, scope, purposes:['manual'], mode:'operate',
+        pixels:false, confirm_input:true, expires_at:null, available:true, reason:'' };
+      const base = { id:'one', goal:'核对路线', check:'explore', source:'manual', grant_id:'g',
+        goal_rev:1, scope:scope.label, revision:2, summary:'已读取获准范围内的界面', seq:0,
+        state:'running', reason:'', outcome:'', decision:null, created_at:NOW, updated_at:NOW };
+      let run: Record<string, unknown> = base;
+      const { page } = await openDesktop({ width, height:900 }, {
+        path:'/desktop?tab=computer',
+        status:{device:{name:'演练电脑',state:'ready',last_seen_at:NOW,notepad_ready:false}},
+        computer:req => {
+          if (req.method() === 'GET') return json({ connected:true, ready:true, taken:false, paused:false,
+            scope, grants:[grant], runs:[run], action_model:{key:'m',label:'动作'}, vision_model:null });
+          expect(req.postDataJSON()).toMatchObject({kind:'stop',expected_revision:2});
+          run = { ...base, state:'ended', outcome:'incomplete', reason:'stopped', revision:3, release:'pending' };
+          return json(run);
+        },
+      });
+      const area = page.getByTestId('computer-use');
+      const active = area.getByLabel('当前电脑任务');
+      const history = area.getByLabel('电脑使用历史');
+      await active.getByRole('button',{name:'停止任务'}).click();
+      await active.getByText('等电脑退出本次操作').waitFor();
+      await active.getByText(/已经发出的输入可能生效/).waitFor();
+      expect(await active.getByRole('button').count()).toBe(0);
+      expect(await area.getByText('已停止。').count()).toBe(0);
+      expect((await overflowOf(page)).doc).toBeLessThanOrEqual(1);
+      run = { ...run, release:'unconfirmed' };
+      await history.getByText('本机退出情况未确认').waitFor();
+      await history.getByText(/请在原电脑核对/).waitFor();
+      expect(await area.getByText('已停止。').count()).toBe(0);
+      expect(await active.count()).toBe(0);
+      expect((await overflowOf(page)).doc).toBeLessThanOrEqual(1);
+      run = { ...run, id:'two', goal:'核对另一条路线', release:null };
+      await history.getByText('已停止。').waitFor();
+      expect(await history.getByText(/未确认/).count()).toBe(0);
+    }, TIMEOUT);
+
     it('只为角色自用保留观察，日期受授权限制，宽度 ' + width, async ctx => {
       if (skip(ctx)) return;
       const scope = { scope_ref:'selected', kind:'window', label:'演练公告', actions:['invoke'], pixels:false };

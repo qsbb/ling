@@ -442,6 +442,8 @@ async def session(ws, surface: Surface, journal: Journal, executor: ThreadPoolEx
     job: asyncio.Future[Any] | None = None
     upload: Upload | None = None
     publishing: asyncio.Task | None = None
+    heartbeat: asyncio.Task | None = None
+    released_watch: str | None = None
     timed_out: tuple[str, str] | None = None
 
     async def publish(obs: c.Observation):
@@ -462,20 +464,30 @@ async def session(ws, surface: Surface, journal: Journal, executor: ThreadPoolEx
             taken = surface.taken()
             if taken:
                 computer.stop.set()
-            if taken != last_taken or loop.time() >= next_heartbeat:
+            if not heartbeat and (taken != last_taken or loop.time() >= next_heartbeat):
                 # A stopped capture can still own the only UIA thread. Don't let
                 # a wake for a different run start a second watch while it drains.
                 pulse = computer.pulse(busy=job is not None or publishing is not None)
                 last_taken = pulse.taken
                 if pulse.taken or not pulse.ready:
                     computer.stop.set()
-                await send(pulse)
+                if released_watch and not job and not publishing and not release:
+                    pulse.released_watch, released_watch = released_watch, None
+                if frames:
+                    # Even a heartbeat can stall behind the picture on a congested socket.
+                    # Bound the queue to one and resample local control on each tick.
+                    heartbeat = asyncio.create_task(send(pulse))
+                else:
+                    await send(pulse)
                 next_heartbeat = loop.time() + (0.5 if watching else 2)
             done, _ = await asyncio.wait(
-                [task for task in (reader, job, publishing) if task is not None],
-                timeout=min(0.05, max(0, next_heartbeat - loop.time())),
+                [task for task in (reader, job, publishing, heartbeat) if task is not None],
+                timeout=0.05 if heartbeat else min(0.05, max(0, next_heartbeat - loop.time())),
                 return_when=asyncio.FIRST_COMPLETED,
             )
+            if heartbeat and heartbeat in done:
+                heartbeat.result()
+                heartbeat = None
             if publishing and publishing in done:
                 publishing.result()
                 publishing = None
@@ -499,6 +511,8 @@ async def session(ws, surface: Surface, journal: Journal, executor: ThreadPoolEx
                         computer.stop.set()
                         if upload:
                             upload.ready.set()
+                        if frames:
+                            released_watch = watching.watch_id
                         watching = None
                         if stop.settled_op:
                             journal.forget(computer.pair, stop.settled_op)
@@ -585,11 +599,10 @@ async def session(ws, surface: Surface, journal: Journal, executor: ThreadPoolEx
                     next_heartbeat = 0
     finally:
         computer.stop.set()
-        reader.cancel()
-        if publishing:
-            publishing.cancel()
-            await asyncio.gather(publishing, return_exceptions=True)
-        await asyncio.gather(reader, return_exceptions=True)
+        pending = [t for t in (reader, heartbeat, publishing) if t is not None]
+        for task in pending:
+            task.cancel()
+        await asyncio.gather(*pending, return_exceptions=True)
         if job:
             if upload:
                 job.cancel()

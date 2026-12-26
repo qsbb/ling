@@ -47,6 +47,7 @@ export interface UseRun {
   grant_id: string;
   revision: number;
   goal_rev?: number;
+  release?: 'pending' | 'unconfirmed' | null;
   artifact?: ArtifactView | null;
   previous_action?: {
     goal_rev: number;
@@ -191,6 +192,8 @@ export function computerError(error: unknown) {
   return '未能读取最新结果，请刷新后核对。';
 }
 export function resultOf(run: UseRun): string {
+  if (run.release === 'pending') return '等电脑退出本次操作';
+  if (run.release === 'unconfirmed' && run.state === 'ended' && ['incomplete', 'unresolved'].includes(run.outcome)) return '本机退出情况未确认';
   if (run.state === 'running' && run.reason === 'scene_wait') return '等界面变化';
   if (run.artifact?.review === 'rechecking') return '正在复核验收版本';
   if (run.state === 'waiting' && run.decision?.kind === 'question') return '等你回答';

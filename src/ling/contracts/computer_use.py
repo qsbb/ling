@@ -283,6 +283,7 @@ class RunView(Strict):
     revision: int
     goal_rev: Count = 1
     previous_action: PriorAction | None = None
+    release: Literal["pending", "unconfirmed"] | None = None
     artifact: ArtifactView | None = None
     seq: int
     summary: str
@@ -456,6 +457,7 @@ class Pulse(Connected):
     ready: StrictBool
     taken: StrictBool
     idle: StrictBool
+    released_watch: Ref | None = None
 
 
 class Bound(Connected):

@@ -104,10 +104,29 @@ class Link:
             )
         return None
 
+    async def released(self, db, device, watch_id: str) -> None:
+        link = device.computer_link or {}
+        live = link.get("observing", {})
+        ex.require(
+            not self.watch
+            and self.inbox
+            and watch_id == self.inbox.released
+            and live
+            and watch_id == live["watch_id"]
+        )
+        if live["interrupted"]:
+            run = await db.get(cu.Run, live["run_id"])
+            if run and run.actor_id == self.actor and run.evidence.get("release_watch") == watch_id:
+                # This is a device acknowledgement, not a new decision or input receipt.
+                run.evidence = {k: v for k, v in run.evidence.items() if k != "release_watch"}
+        device.computer_link = {k: v for k, v in link.items() if k != "observing"}
+
     async def pulse(self, msg: c.Pulse):
         ex.require(msg.epoch == self.epoch)
         async with session_scope() as db:
             device = await self.device(db)
+            if msg.released_watch:
+                await self.released(db, device, msg.released_watch)
             query = await ex.pulse(db, device, msg)
             if query:
                 return query
@@ -136,6 +155,9 @@ class Link:
                         request_ref=msg.request_ref,
                         remaining_ms=duration,
                     )
+                return None
+            if (device.computer_link or {}).get("observing"):
+                # A heartbeat may have been queued before unwatch reached the companion.
                 return None
             if not msg.ready or msg.taken or not msg.idle or device.paused or device.computer_input:
                 self.previous = None
@@ -229,6 +251,15 @@ class Link:
                     value=cu.unseal(self.box, run).get("value") if run.check == "value" else None,
                 )
             )
+            if self.inbox:
+                device.computer_link = {
+                    **(device.computer_link or {}),
+                    "observing": {
+                        "run_id": run.id,
+                        "watch_id": watch.watch_id,
+                        "interrupted": False,
+                    },
+                }
             self.watch, self.stage = watch, "watch"
             # A fresh device pulse is required half-way through each lease.
             self.renew_after = monotonic() + watch.remaining_ms / 2000

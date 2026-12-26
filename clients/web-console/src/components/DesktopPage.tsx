@@ -950,7 +950,7 @@ export function DesktopPage({ siteUrl, pairingOnly }: DesktopPageProps): React.R
   useEffect(() => {
     if (status && computer && !initialTab) {
       setInitialTab((status.device?.notepad_ready === false && computer.connected)
-        || computer.runs.some(r => r.state !== 'ended') ? 'computer' : 'notepad');
+        || computer.runs.some(r => r.state !== 'ended' || r.release === 'pending') ? 'computer' : 'notepad');
     }
   }, [status, computer, initialTab]);
   const [grant, setGrant] = useState<DesktopActivityGrant | null>(null);
