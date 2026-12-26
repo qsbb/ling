@@ -6,10 +6,11 @@ import ctypes as ct
 import threading
 from collections.abc import Callable
 from ctypes import wintypes as wt
+from itertools import pairwise
 
 from PIL import Image
 
-from connectors.desktop.computer_surface import NotCalled, Partial, Unavailable
+from connectors.desktop.computer_surface import NotCalled, Partial, Unavailable, segment
 from connectors.desktop.windows import WindowsNotepad, _bind
 from ling.contracts import computer_use as c
 
@@ -278,35 +279,49 @@ class Native:
         # SM_X/Y/CX/CYVIRTUALSCREEN include negative screen origins.
         x0, y0, width, height = (self.metric(index) for index in (76, 77, 78, 79))
 
-        def move(x, y):
+        def check(x, y):
             if self.top(self.hit(wt.POINT(x, y)), 2) != handle:
                 raise NotCalled
+
+        def move(x, y):
+            check(x, y)
             return mouse(0xC001, absolute(x, x0, width), absolute(y, y0, height))
 
-        # Validate the entire path before pressing, including any monitor gaps.
-        moves = [move(x, y) for x, y in points]
+        def clear(start, end):
+            absolute(end[0], x0, width)
+            absolute(end[1], y0, height)
+            for x, y in segment(start, end):
+                check(x, y)
+
+        # Crossing another window or a monitor gap between waypoints also matters.
+        for start, end in pairwise(points):
+            if not allowed():
+                raise NotCalled
+            clear(start, end)
+        first = move(*points[0])
         if not allowed() or not self.ready_for_input(handle):
             raise NotCalled
         if isinstance(action, c.Scroll):
-            if self._send([moves[0], mouse(0x0800, data=action.ticks * 120)]) != 2:
+            if self._send([first, mouse(0x0800, data=action.ticks * 120)]) != 2:
                 raise Partial
             return
         down, up = (8, 16) if isinstance(action, c.Click) and action.button == "right" else (2, 4)
         if isinstance(action, c.Click):
-            count = self._send([moves[0], mouse(down), mouse(up)])
+            count = self._send([first, mouse(down), mouse(up)])
             if count == 2:
                 self._send([mouse(up)])
             if count != 3:
                 raise Partial
             return
-        if self._send([moves[0], mouse(down)]) != 2:
+        if self._send([first, mouse(down)]) != 2:
             raise Partial
         try:
-            for x, y in points[1:]:
-                if not allowed() or self.foreground() != handle:
-                    raise Partial
+            for start, end in pairwise(points):
                 try:
-                    if self._send([move(x, y)]) != 1:
+                    clear(start, end)
+                    if not allowed() or self.foreground() != handle:
+                        raise Partial
+                    if self._send([move(*end)]) != 1:
                         raise Partial
                 except NotCalled as exc:
                     raise Partial from exc

@@ -484,3 +484,43 @@ def test_receipt_must_distinguish_observed_changes_from_verified_writes(effect, 
             effect=effect,
             proof=proof,
         )
+
+
+def test_drag_checks_middle_of_each_segment_but_not_rest_of_canvas():
+    canvas = Image.new("RGB", (200, 140), "blue")
+    old = Scene("map", [], image=canvas, projection=encode(canvas, (0, 0))[0])
+    drag = c.Drag(kind="drag", points=[c.Point(x=x, y=y) for x, y in [(8, 8), (188, 80), (8, 120)]])
+    new = replace(old, image=canvas.copy())
+    new.image.putpixel((90, 74), (10, 0, 1))
+    assert old.unchanged(new, drag)
+    for xy in [(98, 44), (98, 100)]:
+        middle = replace(old, image=canvas.copy())
+        middle.image.putpixel(xy, (10, 0, 1))
+        assert not old.unchanged(middle, drag)
+
+
+def test_drag_never_presses_across_an_unselected_window_in_the_middle():
+    native = fake_native()
+    points = [(-100, 20), (100, 20)]
+    action = c.Drag(kind="drag", points=[c.Point(x=x + 100, y=y) for x, y in points])
+    native.hit = lambda p: 5 if p.x == 43 else 4
+    native._send = lambda events: pytest.fail("must not press the mouse")
+    with pytest.raises(NotCalled):
+        native.pointer(4, action, points, lambda: True)
+
+
+def test_popup_during_drag_aborts_before_next_leg_and_releases():
+    native = fake_native()
+    points = [(12, 24), (63, 42), (127, 42)]
+    action = c.Drag(kind="drag", points=[c.Point(x=x, y=y) for x, y in points])
+    sent = []
+
+    def send(events):
+        sent.extend(e.body.mouse.flags for e in events)
+        return len(events)
+
+    native._send = send
+    native.hit = lambda p: 7 if len(sent) >= 3 and p.x == 81 else 4
+    with pytest.raises(Partial):
+        native.pointer(4, action, points, lambda: True)
+    assert sent == [0xC001, 2, 0xC001, 4]

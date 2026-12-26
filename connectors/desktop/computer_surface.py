@@ -7,8 +7,9 @@ import io
 import math
 import os
 import stat
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
+from itertools import pairwise
 from pathlib import Path
 from typing import Any, Protocol
 from uuid import uuid4
@@ -42,6 +43,17 @@ def signature(*parts) -> str:
         value.update(len(data).to_bytes(8, "big"))
         value.update(data)
     return value.hexdigest()
+
+
+def segment(
+    start: tuple[int, int], end: tuple[int, int], stride: int = 1
+) -> Iterator[tuple[int, int]]:
+    """Interpolate in physical pixels, excluding the already checked start."""
+    x, y = start
+    dx, dy = end[0] - x, end[1] - y
+    steps = max(1, (max(abs(dx), abs(dy)) + stride - 1) // stride)
+    for i in range(1, steps + 1):
+        yield x + (dx * i + steps // 2) // steps, y + (dy * i + steps // 2) // steps
 
 
 @dataclass(frozen=True)
@@ -130,6 +142,28 @@ class Scene:
             for p in (action.points if isinstance(action, c.Drag) else [action.point])
         ]
 
+    def footprint(self, action: c.Click | c.Drag | c.Scroll) -> Iterator[tuple[int, int, int, int]]:
+        """Sweep the sampled pixel and its context along each leg, not the whole canvas."""
+        p = self.projection
+        if not p:
+            raise NotCalled
+        points = [
+            p.window_point(pt)
+            for pt in (action.points if isinstance(action, c.Drag) else [action.point])
+        ]
+        rx = max(8, math.ceil(p.region[2] / p.sent[0]))
+        ry = max(8, math.ceil(p.region[3] / p.sent[1]))
+        prev = points[0]
+        for start, end in pairwise(points if len(points) > 1 else points * 2):
+            for x, y in segment(start, end, min(rx, ry)):
+                yield (
+                    max(0, min(prev[0], x) - rx),
+                    max(0, min(prev[1], y) - ry),
+                    min(p.width, max(prev[0], x) + rx + 1),
+                    min(p.height, max(prev[1], y) + ry + 1),
+                )
+                prev = x, y
+
     def unchanged(self, fresh: Scene, action: c.Action) -> bool:
         """Recheck the dependency of this input, not an unrelated status bar clock."""
         if self.document != fresh.document:
@@ -143,16 +177,7 @@ class Scene:
                 or not self.projection
             ):
                 return False
-            for point in action.points if isinstance(action, c.Drag) else [action.point]:
-                x, y = self.projection.window_point(point)
-                # Include the sampled pixel footprint and its immediate context.
-                half = max(8, math.ceil(self.projection.region[2] / self.projection.sent[0]))
-                box = (
-                    max(x - half, 0),
-                    max(y - half, 0),
-                    min(x + half + 1, self.image.width),
-                    min(y + half + 1, self.image.height),
-                )
+            for box in self.footprint(action):
                 if self.image.crop(box).tobytes() != fresh.image.crop(box).tobytes():
                     return False
             return True
