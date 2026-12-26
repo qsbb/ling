@@ -104,6 +104,21 @@ def document(win, root, nodes) -> str:
     return signature(win, root.element_info.name, tabs)
 
 
+def composing(info) -> bool:
+    """Check for an IME range when supported. Never request its contents."""
+    if info.control_type not in {"Edit", "Document"}:
+        return False
+    from pywinauto.uia_defines import NoPatternInterfaceError, get_elem_interface, pattern_ids
+
+    if "TextEdit" not in pattern_ids:
+        return False
+    try:
+        editor = get_elem_interface(info.element, "TextEdit")
+    except NoPatternInterfaceError:
+        return False
+    return bool(editor.GetActiveComposition())
+
+
 def value_of(node) -> str | None:
     if node.element_info.control_type not in {"Edit", "Document"}:
         return None
@@ -312,6 +327,8 @@ class WindowsSurface:
                 seen.add(key)
                 enabled = node.is_enabled()
                 focused = node.has_keyboard_focus()
+                if watch.mode != "read" and focused and composing(info):
+                    raise Unavailable("composing")
                 name = display(info.name)
                 text = value_of(node)
                 actions: list[str] = []
@@ -360,8 +377,8 @@ class WindowsSurface:
                     )
                 )
                 scene.nodes[key] = node
-                if text is not None and "type_text" in actions:
-                    # Keep an exact local copy for insertion checks, never a truncated preview.
+                if text is not None and "set_value" in actions:
+                    # The precondition and insertion check need the exact local value.
                     scene.nodes["before:" + key] = text
             if self.fixed and len(scene.targets) != 1:
                 raise Unavailable("target_changed")
@@ -439,13 +456,23 @@ class WindowsSurface:
             elif isinstance(action, c.Edit) and action.kind == "set_value":
                 value = watch.value if action.material else action.text
                 iface = node.iface_value
-                if value is None or iface.CurrentIsReadOnly or not current():
+                if (
+                    value is None
+                    or iface.CurrentIsReadOnly
+                    or (node.has_keyboard_focus() and composing(node.element_info))
+                    or scene.nodes.get("before:" + action.target_ref) != str(iface.CurrentValue)
+                    or not current()
+                ):
                     raise NotCalled
                 iface.SetValue(value)
             else:
-                if not node.has_keyboard_focus() or not current():
+
+                def focused() -> bool:
+                    return node.has_keyboard_focus() and public(node.element_info) and current()
+
+                if not focused() or composing(node.element_info):
                     raise NotCalled
-                self.native.keys(win.hwnd, action, current)
+                self.native.keys(win.hwnd, action, focused)
         return self._verify(scene, watch, action, allowed)
 
     def _verify(self, old, watch, action, allowed):

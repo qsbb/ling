@@ -392,3 +392,51 @@ def test_local_handback_requires_inactive_session_and_explicit_key():
     assert not native.taken()
     native.pressed = lambda code: 0x8000 if code == 0x77 else 0
     assert native.taken()
+
+
+@pytest.mark.parametrize("phase", ["observe", "prepare", "permit"])
+def test_composition_at_any_preflight_is_not_a_possible_write(tmp_path, phase):
+    computer = driver(tmp_path)
+
+    def pending(_watch):
+        raise Unavailable("composing")
+
+    if phase == "observe":
+        computer.surface.capture = pending
+        obs, frame = computer.capture(request(computer))
+        assert obs.issue == "composing" and not obs.targets and not frame
+    elif phase == "prepare":
+        message = prepare(computer)
+        computer.surface.capture = pending
+        assert computer.prepare(message).problem == "composing"
+    else:
+        message = permit(computer)
+        computer.surface.capture = pending
+        result = computer.perform(message)
+        assert result.dispatch == "not_called" and computer.perform(message) == result
+    assert not computer.surface.calls
+
+
+@pytest.mark.parametrize(
+    "effect, proof",
+    [
+        ("observed", "value_matches"),
+        ("observed", "copy_created"),
+        ("verified", "control_changed"),
+        ("verified", "scene_changed"),
+        ("unknown", "value_matches"),
+    ],
+)
+def test_receipt_must_distinguish_observed_changes_from_verified_writes(effect, proof):
+    with pytest.raises(ValueError):
+        c.Receipt(
+            type="receipt",
+            op_id="edit",
+            run_id="run",
+            run_revision=1,
+            seq=2,
+            epoch=3,
+            dispatch="returned",
+            effect=effect,
+            proof=proof,
+        )

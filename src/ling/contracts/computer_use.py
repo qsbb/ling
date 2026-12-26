@@ -359,7 +359,9 @@ class Observation(Bound):
     targets: Annotated[list[Target], Field(max_length=256)]
     frame: Frame | None = None
     truncated: StrictBool = False
-    issue: Literal["", "unavailable", "private", "capture_failed", "target_changed", "timeout"] = ""
+    issue: Literal[
+        "", "unavailable", "private", "composing", "capture_failed", "target_changed", "timeout"
+    ] = ""
     # Local comparisons only. No original file, path or private sibling fields.
     check_result: Literal["", "value_matches", "copy_created", "copy_exists"] = ""
 
@@ -385,7 +387,7 @@ class Prepare(Operation):
 class Ready(Operation):
     type: Literal["ready"]
     ready_id: Ref
-    problem: Literal["", "taken", "busy", "stale", "unsupported", "unavailable"] = ""
+    problem: Literal["", "taken", "busy", "stale", "unsupported", "unavailable", "composing"] = ""
 
 
 class Permit(Operation):
@@ -408,8 +410,8 @@ class Receipt(Operation):
             raise ValueError("已调用不能报告未调用")
         if (self.effect in {"verified", "observed"}) != bool(self.proof):
             raise ValueError("已观察的变化要有对应依据")
-        if self.effect == "verified" and self.proof not in {"value_matches", "copy_created"}:
-            raise ValueError("界面变化不能证明写入")
+        if (self.effect == "verified") != (self.proof in {"value_matches", "copy_created"}):
+            raise ValueError("界面变化和核对结果需要各自的证据")
         return self
 
 

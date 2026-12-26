@@ -259,7 +259,9 @@ class Computer:
                 ready.problem = "stale"
         except NotCalled:
             ready.problem = "stale"
-        except (Unavailable, OSError, ValueError):
+        except Unavailable as exc:
+            ready.problem = "composing" if exc.reason == "composing" else "unavailable"
+        except (OSError, ValueError):
             ready.problem = "unavailable"
         if not ready.problem:
             self.ready_id = ready.ready_id
@@ -296,6 +298,7 @@ class Computer:
             self.check(prepared)
             if not self.journal.reserve(self.pair, msg):
                 return self.journal.read(self.pair, msg.op_id) or receipt(msg, "unknown")
+            entered_driver = False
             try:
                 fresh = self.surface.capture(watch)
                 if (
@@ -305,6 +308,7 @@ class Computer:
                 ):
                     raise NotCalled
                 fresh.projection = scene.projection
+                entered_driver = True
                 effect, proof = self.surface.execute(fresh, prepared.action, watch, allowed)
                 result = receipt(msg, "returned", effect, proof)
             except NotCalled:
@@ -313,7 +317,7 @@ class Computer:
                 result = receipt(msg, "partial")
             except Exception:
                 # A native timeout or broken readback can occur after the app changed.
-                result = receipt(msg, "unknown")
+                result = receipt(msg, "unknown" if entered_driver else "not_called")
             self.journal.settle(self.pair, result)
             return result
 
