@@ -143,7 +143,7 @@ export function BackupRestorePage({ onBack }: { onBack: () => void }) {
               <Link to="/settings/about">检查更新服务 →</Link>
             </p>
           ) : null}
-          {status?.available && !working && <p>{status.archives.length ? '最近备份于 ' + archiveTime([...status.archives].sort((a,b) => Date.parse(b.created_at)-Date.parse(a.created_at))[0]!) : '备份服务可用。'}</p>}
+          {status?.available && !working && <p className="backup-page__status">{status.archives.length ? '最近备份于 ' + archiveTime([...status.archives].sort((a,b) => Date.parse(b.created_at)-Date.parse(a.created_at))[0]!) : '备份服务可用。'}</p>}
           {status?.available && <div className="backup-page__actions">
             <button
               type="button"
@@ -204,6 +204,7 @@ export function BackupRestorePage({ onBack }: { onBack: () => void }) {
             <label className="backup-page__schedule-toggle">
               <input
                 type="checkbox"
+                role="switch"
                 checked={schedule.enabled}
                 disabled={Boolean(scheduleBlock)}
                 onChange={(event) => {
@@ -255,7 +256,7 @@ export function BackupRestorePage({ onBack }: { onBack: () => void }) {
             </p>
             <div className="backup-page__actions">
               <button
-                className="button button--primary"
+                className="button button--danger"
                 type="button"
                 disabled={disabled}
                 onClick={() => {

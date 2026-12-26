@@ -4,6 +4,7 @@ import './styles.css';
 import './nav.css';
 import './voice.css';
 import App from './App';
+import './form-controls.css';
 import { initTheme } from './theme';
 
 initTheme();

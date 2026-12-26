@@ -1,0 +1,182 @@
+/* 保留浏览器的表单语义、键盘行为和强制颜色。页面只需布局控件。 */
+:where(button, input, textarea, select) {
+  accent-color: var(--accent);
+}
+
+:where(button:not([class])) {
+  background: var(--control-bg);
+  border: 1px solid var(--line-strong);
+  border-radius: var(--control-radius);
+  color: var(--ink);
+  padding: 6px 12px;
+  line-height: 1.45;
+}
+
+:where(button:not([class]):enabled:hover) {
+  color: var(--accent);
+  background: var(--accent-soft);
+}
+
+:where(a[href]) {
+  color: var(--accent);
+  text-decoration-color: color-mix(in srgb, var(--accent) 45%, transparent);
+  text-underline-offset: 3px;
+}
+:where(a[href]:hover) { color: var(--accent-hover); text-decoration-color: currentColor; }
+:where(button, input, select, textarea):disabled { cursor: not-allowed; }
+
+/* 低优先级的默认值也覆盖无类名的表单。聊天输入区等自定义布局保留自己的样式。 */
+:where(input:not([type]), input[type='text'], input[type='number'], input[type='search'],
+  input[type='url'], input[type='password'], input[type='email'], input[type='date'],
+  input[type='month'], input[type='time'], input[type='datetime-local'], textarea, select) {
+  background: var(--control-bg);
+  color: var(--ink);
+  min-width: 0;
+  max-width: 100%;
+  min-height: var(--control-height);
+  border: 1px solid var(--line-strong);
+  border-radius: var(--control-radius);
+  padding: 7px 11px;
+  font-size: 14px;
+  line-height: 1.45;
+}
+
+:where(input, textarea)::placeholder { color: var(--ink-faint); opacity: 1; }
+
+:where(input:not([type='checkbox'], [type='radio'], [type='file'], [type='range']), textarea, select):focus-visible {
+  border-color: var(--accent);
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+:where(select:enabled, label:has(> input:is([type='checkbox'], [type='radio']):enabled)) {
+  cursor: pointer;
+}
+
+:where(input:not([type='checkbox'], [type='radio'], [type='file'], [type='range']), textarea, select):disabled {
+  background-color: var(--paper-sunken);
+  color: var(--ink-soft);
+}
+
+input[type='file'] { max-width: 100%; min-width: 0; }
+input[type='file']::file-selector-button {
+  font: inherit;
+  font-weight: 550;
+  background: var(--control-bg);
+  color: var(--accent);
+  border: 1px solid var(--line-strong);
+  border-radius: var(--control-radius);
+  padding: 6px 12px;
+  min-height: var(--control-height);
+  margin-inline-end: 10px;
+  cursor: pointer;
+}
+input[type='file']:enabled:hover::file-selector-button { background: var(--accent-soft); }
+
+/* 仅改变折叠框的外观，选项列表交给系统，保留长名单输入定位和移动端选择器。 */
+@media not (forced-colors: active) {
+  :root select:not([multiple], [size]):not([hidden]) {
+    appearance: none;
+    padding-inline-end: 32px;
+    text-overflow: ellipsis;
+    background-image:
+      linear-gradient(45deg, transparent 43%, var(--ink-soft) 45% 65%, transparent 67%),
+      linear-gradient(-45deg, transparent 43%, var(--ink-soft) 45% 65%, transparent 67%);
+    background-size: 6px 6px;
+    background-position: right 16px center, right 11px center;
+    background-repeat: no-repeat;
+  }
+
+  input:is([type='checkbox'], [type='radio']):not([hidden], .update-download-source input) {
+    appearance: none;
+    margin: 0;
+    padding: 0;
+    flex: none;
+    display: inline-grid;
+    place-items: center;
+    width: 18px;
+    height: 18px;
+    min-width: 18px;
+    min-height: 0;
+    vertical-align: middle;
+    border: 1.5px solid color-mix(in srgb, var(--ink-soft) 66%, var(--line-strong));
+    border-radius: 5px;
+    background: var(--control-bg);
+    color: var(--accent-ink);
+    cursor: pointer;
+  }
+  input:is([type='checkbox'], [type='radio']):not([hidden]):disabled { opacity: .56; cursor: not-allowed; }
+  input:is([type='checkbox'], [type='radio']):enabled:hover {
+    box-shadow: 0 0 0 3px var(--focus-ring);
+    border-color: var(--accent);
+  }
+  input[type='checkbox']:not([role='switch']):is(:checked, :indeterminate) {
+    border-color: var(--accent);
+    background: var(--accent);
+  }
+  input[type='checkbox']:not([role='switch']):checked::before {
+    content: '';
+    width: 4px;
+    height: 9px;
+    transform: translateY(-1px) rotate(45deg);
+    border: solid currentColor;
+    border-width: 0 2px 2px 0;
+  }
+  input[type='checkbox']:not([role='switch']):indeterminate::before {
+    content: '';
+    width: 9px;
+    height: 2px;
+    border: 0;
+    background: currentColor;
+    transform: none;
+  }
+  input[type='radio']:not([hidden], .update-download-source input) {
+    border-radius: 50%;
+  }
+  input[type='radio']:not(.update-download-source input):checked {
+    border-color: var(--accent);
+  }
+  input[type='radio']:not(.update-download-source input):checked::before {
+    content: '';
+    width: 10px;
+    height: 10px;
+    border-radius: 50%;
+    background: var(--accent);
+  }
+
+  /* 即时保存的布尔项显式标为 switch，普通多选项保持方框。 */
+  input[type='checkbox'][role='switch']:not([hidden]) {
+    width: 40px;
+    height: 23px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: flex-start;
+    padding: 3px;
+    border: 0;
+    border-radius: 18px;
+    background: color-mix(in srgb, var(--ink-soft) 68%, var(--control-bg));
+  }
+  input[type='checkbox'][role='switch']::before {
+    content: '';
+    width: 17px;
+    height: 17px;
+    border-radius: 50%;
+    background: #fff;
+    box-shadow: 0 1px 3px rgb(16 31 48 / 20%);
+  }
+  input[type='checkbox'][role='switch']:checked { background: var(--accent); }
+  input[type='checkbox'][role='switch']:checked::before {
+    background: var(--accent-ink);
+    transform: translateX(17px);
+  }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  input[type='checkbox'][role='switch']::before { transition: transform .16s; }
+}
+@media (max-width: 760px), (pointer: coarse) {
+  :where(label:has(> input:is([type='checkbox'], [type='radio']))) { min-height: 44px; }
+  :where(input:not([type='checkbox'], [type='radio'], [type='range']), textarea, select) {
+    font-size: 16px;
+  }
+}

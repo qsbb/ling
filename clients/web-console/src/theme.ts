@@ -4,8 +4,8 @@ export const THEME_STORAGE_KEY = 'ling.theme';
 
 const DARK_MEDIA_QUERY = '(prefers-color-scheme: dark)';
 const THEME_COLORS: Record<'light' | 'dark', string> = {
-  light: '#f5f2ec',
-  dark: '#141413',
+  light: '#f2f6f8',
+  dark: '#141a20',
 };
 
 function isThemeMode(value: string | null): value is ThemeMode {
