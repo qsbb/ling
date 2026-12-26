@@ -253,6 +253,40 @@ it.each([1440, 375])('网页私聊在 %ipx 收到邀请后才标记新消息，�
     expect(await input.inputValue()).toBe('写到一半');
     expect(await page.getByTestId('composer-quote-wrap').innerText()).toContain(invitation.text);
     expect(await page.getByText('这句只在读稿窗口出现。').count()).toBe(0);
+    const withPassage = async () => {
+      await shortcut.click();
+      const pre = dialog.locator('pre');
+      const line = await pre.evaluate(node => {
+        const range = document.createRange();
+        range.setStart(node.firstChild!, 4);
+        range.setEnd(node.firstChild!, 8);
+        const {left, right, top, height} = range.getBoundingClientRect();
+        return {left, right, y:top+height/2, top:node.getBoundingClientRect().top};
+      });
+      await page.mouse.move(line.left + 1, line.y);
+      await page.mouse.down();
+      await page.mouse.move(line.right - 1, line.y, {steps:12});
+      await page.mouse.up();
+      const reply = dialog.getByRole('button',{name:'带上选段回复'});
+      await reply.waitFor();
+      expect(await pre.evaluate(el => el.getBoundingClientRect().top)).toBeCloseTo(line.top);
+      expect(await dialog.locator('q').textContent()).toBe('读稿窗口');
+      expect(await dialog.evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
+      await reply.click();
+    };
+    const full = '🌙'.repeat(7994);
+    await input.fill(full);
+    await withPassage();
+    await dialog.getByRole('alert').filter({hasText:/超过 8000 字/}).waitFor();
+    expect(await input.inputValue()).toBe(full);
+    await dialog.getByRole('button',{name:'关闭',exact:true}).click();
+    await input.fill('写到一半');
+    await withPassage();
+    await dialog.waitFor({state:'detached'});
+    expect(await input.inputValue()).toBe('「读稿窗口」\n写到一半');
+    expect(await page.getByTestId('composer-quote-wrap').innerText()).toContain(invitation.text);
+    expect(retrievals.filter(path => path.endsWith('?grant=9'))).toHaveLength(3);
+    expect(retrievals.at(-1)).toBe('/v1/sessions/here/saved-results?invitations_only=true');
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
   } finally {
     resume();

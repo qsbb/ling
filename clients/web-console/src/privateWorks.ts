@@ -22,3 +22,17 @@ export function watchPrivateSources(refresh: () => void) {
     window.removeEventListener(event, refresh);
   };
 }
+
+// Keep the last selection when pressing a button collapses it. Never take text
+// from the invitation, surrounding controls, another manuscript or a chat.
+export function watchManuscriptSelection(body: HTMLPreElement, select: (text: string) => void) {
+  function remember() {
+    const selection = window.getSelection();
+    if (!selection || selection.isCollapsed) return;
+    const range = selection.rangeCount === 1 ? selection.getRangeAt(0) : undefined;
+    const text = range && body.contains(range.commonAncestorContainer) ? range.toString() : '';
+    select(text.trim() ? text : '');
+  }
+  document.addEventListener('selectionchange', remember);
+  return () => document.removeEventListener('selectionchange', remember);
+}

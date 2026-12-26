@@ -1,5 +1,6 @@
 import { useEffect, useState, type FormEvent, type RefObject } from 'react';
 import { formatDateTime } from '../format';
+import { watchManuscriptSelection } from '../privateWorks';
 import { navigate } from '../route';
 import { work, type Detail } from '../work';
 
@@ -26,6 +27,7 @@ interface Props {
 }
 
 function windowName(title: string | undefined, id: string) {
+  if (title === id) return title;
   return (title || '未命名私聊') + ' · ' + id.slice(-6);
 }
 
@@ -71,16 +73,8 @@ function ApprovalForm({ detail, preview, manuscript, change }: Props & { preview
   const length = Array.from(excerpt).length;
   const validText = !excerpt || (excerpt.trim().length > 0 && length <= 220 && preview.body.includes(excerpt));
   useEffect(() => {
-    function rememberSelection() {
-      const selection = window.getSelection();
-      if (selection?.rangeCount && !selection.isCollapsed &&
-          manuscript.current?.contains(selection.getRangeAt(0).commonAncestorContainer)) {
-        select(selection.toString());
-      }
-    }
-    document.addEventListener('selectionchange', rememberSelection);
-    return () => document.removeEventListener('selectionchange', rememberSelection);
-  }, [manuscript]);
+    if (manuscript.current) return watchManuscriptSelection(manuscript.current, select);
+  }, [manuscript, preview.ref]);
 
   function submit(event: FormEvent) {
     event.preventDefault();

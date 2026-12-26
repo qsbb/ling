@@ -9,7 +9,7 @@ import { navigate, routePath, sessionMode, useLocationHref } from '../route';
 import type { SendTurnOptions, UserInfo } from '../types';
 import { useChat, type UiMessage } from '../useChat';
 import { SavedResults, useInvitations } from './SavedResults';
-import { Composer } from './Composer';
+import { Composer, type ComposerHandle } from './Composer';
 import { AlertIcon, EyeIcon, MoreIcon, PhoneIcon, SearchIcon, SettingsIcon } from './Icons';
 import { avatarInitial, avatarTone, buildQuoteExcerpt, MessageList, speakerLabel } from './MessageList';
 import { PlatformAvatar } from './PlatformAvatar';
@@ -119,6 +119,7 @@ export function ChatPage({
   const [density, setDensity] = useState<MessageDensity>(readStoredDensity);
   /** 输入区引用回复目标。 */
   const [quoteTarget, setQuoteTarget] = useState<QuoteReference | null>(null);
+  const composer = useRef<ComposerHandle>(null);
   /** 图片灯箱预览目标。 */
   const [shareMessage, setShareMessage] = useState<UiMessage | null>(null);
   const [lightboxImage, setLightboxImage] = useState<LightboxImage | null>(null);
@@ -426,7 +427,12 @@ export function ChatPage({
     }
   }, [inspectorTab]);
 
-  function replyToInvitation(messageId: string, text: string) {
+  function replyToInvitation(messageId: string, text: string, passage?: string) {
+    if (passage) {
+      if (!readerSession || !composer.current) return '请回到原私聊再试。';
+      const error = composer.current.insertPassage(readerSession, passage);
+      if (error) return error;
+    }
     if (inspectorTab) closeInspector();
     setSelectionMode(false);
     setSelectedMessageKeys(new Set());
@@ -932,6 +938,7 @@ export function ChatPage({
             <p className="chat-receive-only" role="status">{sendUnavailable}</p>
           ) : (
             <Composer
+              ref={composer}
               platform={platform}
               destinationHint={destinationHint}
               busy={busy}

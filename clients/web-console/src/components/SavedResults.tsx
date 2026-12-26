@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { request } from '../api';
 import { formatDateTime } from '../format';
-import { privateSourcesChanged, watchPrivateSources } from '../privateWorks';
+import { privateSourcesChanged, watchManuscriptSelection, watchPrivateSources } from '../privateWorks';
 import type { UiMessage } from '../useChat';
 import './saved-results.css';
 
@@ -12,6 +12,11 @@ type Entry = {
 
 function live(item: Entry) {
   return !item.invitation || !!item.expires_at && Date.parse(item.expires_at) > Date.now();
+}
+
+function stillReadable(item: Entry, latest: Entry[]) {
+  return live(item) && latest.some(entry => entry.id === item.id && entry.invitation === item.invitation
+    && entry.ref === item.ref && entry.revision === item.revision && entry.message_id === item.message_id && live(entry));
 }
 
 function indexPath(session: string) {
@@ -59,20 +64,38 @@ export function useInvitations(session: string | undefined, messages: UiMessage[
 }
 
 export function SavedResults({ session, direct, onReply }: {
-  session: string; direct?: Entry; onReply?: (messageId: string, text: string) => void;
+  session: string; direct?: Entry; onReply?: (messageId: string, text: string, passage?: string) => void | string;
 }) {
   const ref = useRef<HTMLDialogElement>(null);
+  const manuscript = useRef<HTMLPreElement>(null);
   const [open, toggle] = useState(false);
   const [items, list] = useState<Entry[]>([]);
   const [reading, show] = useState<{ item: Entry; body: string } | null>(null);
   const [confirm, ask] = useState(false);
-  const [busy, pending] = useState<'reading' | 'closing' | null>(null);
+  const [busy, pending] = useState<'reading' | 'closing' | 'quoting' | null>(null);
+  const [passage, select] = useState('');
+  const [draftError, warn] = useState('');
   const [error, report] = useState(false);
   const version = useRef(0);
   const root = indexPath(session);
+  const canReply = !!(onReply && reading?.item.invitation && reading.item.message_id);
+
+  useEffect(() => {
+    if (!canReply || !manuscript.current || !reading || busy || confirm) return;
+    return watchManuscriptSelection(manuscript.current, text => {
+      select(reading.body.includes(text) ? text : '');
+      warn('');
+    });
+  }, [reading, canReply, busy, confirm]);
+
+  function clearSelection() {
+    select('');
+    warn('');
+  }
 
   function invalidate() {
     ++version.current;
+    clearSelection();
     list([]);
     show(null);
     pending(null);
@@ -82,6 +105,7 @@ export function SavedResults({ session, direct, onReply }: {
 
   const load = async (entry?: Entry, revoke = false) => {
     const current = ++version.current;
+    clearSelection();
     pending(revoke ? 'closing' : 'reading');
     ask(false);
     report(false);
@@ -135,8 +159,7 @@ export function SavedResults({ session, direct, onReply }: {
       checking = true;
       try {
         const latest = await request<Entry[]>(root + '?invitations_only=true', { cache: 'no-store' });
-        if (active && !invitations.every(i => latest.some(j => i.id === j.id && i.invitation === j.invitation
-          && i.ref === j.ref && i.revision === j.revision && i.message_id === j.message_id && live(j)))) invalidate();
+        if (active && !invitations.every(i => stillReadable(i, latest))) invalidate();
       } catch {
         if (active) invalidate();
       } finally { checking = false; }
@@ -158,24 +181,59 @@ export function SavedResults({ session, direct, onReply }: {
   const close = () => {
     ++version.current;
     ref.current?.close();
+    clearSelection();
     toggle(false);
     show(null);
     list([]);
     ask(false);
   };
+
+  async function reply() {
+    if (!onReply || !reading?.item.message_id || !reading.item.invitation || busy) return;
+    const {item} = reading;
+    const id = reading.item.message_id;
+    if (!passage) {
+      close();
+      onReply(id, item.title);
+      return;
+    }
+    const ticket = ++version.current;
+    pending('quoting');
+    try {
+      const latest = await request<Entry[]>(root + '?invitations_only=true', { cache: 'no-store' });
+      if (ticket !== version.current) return;
+      if (!stillReadable(item, latest)) { invalidate(); return; }
+      const reason = onReply(id, item.title, passage);
+      if (reason) warn(reason);
+      else close();
+    } catch {
+      if (ticket === version.current) invalidate();
+    } finally {
+      if (ticket === version.current) pending(null);
+    }
+  }
+
   return <>
     <button type="button" className={direct ? 'button button--small saved-results__read' : 'ghost-button'}
       onClick={() => { toggle(true); void load(direct); }}>{direct ? '读这一稿' : '取阅作品'}</button>
     {open && <dialog className="saved-results" ref={ref} aria-label="本会话的定稿" onCancel={close}>
       <header><h2>本会话的定稿</h2><button type="button" className="ghost-button" onClick={close}>关闭</button></header>
-      {busy ? <p role="status">{busy === 'closing' ? '正在关闭取阅…' : '读取中…'}</p>
+      {busy && busy !== 'quoting' ? <p role="status">{busy === 'closing' ? '正在关闭取阅…' : '读取中…'}</p>
         : error ? <p role="alert">作品或权限已变化，请重新打开。</p>
         : reading ? <>
           <h3>{reading.item.title}</h3>
           {reading.item.invitation && <small>受邀阅读 · 截止 {formatDateTime(reading.item.expires_at)}</small>}
-          <pre>{reading.body}</pre>
+          <pre ref={manuscript}>{reading.body}</pre>
+          {canReply && !confirm && <div className="saved-results__passage">
+            {passage ? <>
+              <q>{passage}</q>
+              <small>已选 {Array.from(passage).length} 字，发送后会留在私聊里。</small>
+              <button type="button" className="ghost-button" disabled={!!busy} onClick={clearSelection}>清除选段</button>
+            </> : <small>选中正文，可以带上选段回复。</small>}
+          </div>}
+          {draftError && <p role="alert">{draftError}</p>}
           <footer>
-            {!direct && <button className="ghost-button" onClick={() => void load()}>返回列表</button>}
+            {!direct && <button className="ghost-button" disabled={!!busy} onClick={() => void load()}>返回列表</button>}
             {confirm ? <>
               <span>{reading.item.invitation
                 ? '关闭后无法再从这里取阅。她在考虑其他邀请时也不会再回看这次邀请的回复。'
@@ -183,12 +241,10 @@ export function SavedResults({ session, direct, onReply }: {
               <button className="button button--small" onClick={() => void load(reading.item, true)}>确认关闭取阅</button>
               <button className="ghost-button" onClick={() => ask(false)}>取消</button>
             </> : <>
-              <button className="ghost-button" onClick={() => ask(true)}>关闭本项取阅</button>
-              {onReply && reading.item.invitation && reading.item.message_id &&
-                <button className="button button--small" onClick={() => {
-                  close();
-                  onReply(reading.item.message_id!, reading.item.title);
-                }}>回复这次邀请</button>}
+              <button className="ghost-button" disabled={!!busy} onClick={() => { clearSelection(); ask(true); }}>关闭本项取阅</button>
+              {canReply && <button className="button button--small" disabled={!!busy} onClick={() => void reply()}>
+                {busy === 'quoting' ? '正在核对许可…' : passage ? '带上选段回复' : '回复这次邀请'}
+              </button>}
             </>}
           </footer>
         </> : !items.length ? <p>还没有可取阅的定稿。</p> :

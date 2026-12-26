@@ -1,4 +1,7 @@
-import { useCallback, useEffect, useRef, useState, type ClipboardEvent, type DragEvent } from 'react';
+import {
+  useCallback, useEffect, useImperativeHandle, useRef, useState,
+  type ClipboardEvent, type DragEvent, type Ref,
+} from 'react';
 import { api } from '../api';
 import type { MediaUploadResponse, SendTurnOptions } from '../types';
 import { AttachIcon, MicIcon, PlusIcon, SendIcon, StopIcon } from './Icons';
@@ -19,7 +22,12 @@ export interface ComposerSelectionBar {
   onCancel: () => void;
 }
 
+export interface ComposerHandle {
+  insertPassage: (session: string, passage: string) => string | undefined;
+}
+
 export interface ComposerProps {
+  ref?: Ref<ComposerHandle>;
   busy: boolean;
   stopping: boolean;
   checking?: boolean;
@@ -116,6 +124,7 @@ function SmileIcon({ size = 18 }: { size?: number }) {
  * - 严格保留中文 IME 双判据与刷新后的 `AudioInputComposer` 任务恢复。
  */
 export function Composer({
+  ref,
   busy,
   stopping,
   checking = false,
@@ -143,6 +152,15 @@ export function Composer({
         : value,
     }));
   }, [sessionId]);
+  useImperativeHandle(ref, () => ({
+    insertPassage(session, passage) {
+      if (session !== sessionId || platform || archived || disabled) return '请回到原私聊再试。';
+      const next = '「' + passage + '」\n' + text;
+      // The Web turn accepts up to 8,000 Unicode characters, including the reader's draft.
+      if (Array.from(next.trim()).length > 8000) return '选段和草稿合计超过 8000 字，请缩短选段或草稿。';
+      setText(next);
+    },
+  }), [sessionId, platform, archived, disabled, text, setText]);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const composingRef = useRef(false);
   const fileRef = useRef<HTMLInputElement | null>(null);

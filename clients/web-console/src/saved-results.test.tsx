@@ -56,6 +56,75 @@ it('replies to the invitation message without inserting the manuscript into chat
   expect(fetch).toHaveBeenCalledTimes(2);
 });
 
+function highlight(node: Node, start: number, end: number) {
+  const range = document.createRange();
+  range.setStart(node, start);
+  range.setEnd(node, end);
+  const selection = window.getSelection()!;
+  selection.removeAllRanges();
+  selection.addRange(range);
+  fireEvent(document, new Event('selectionchange'));
+}
+
+const body = '开场。一颗星\n在屋顶。结尾。';
+async function selectPassage() {
+  const page = await screen.findByText(/一颗星/, {selector:'pre'});
+  highlight(page.firstChild!, 3, body.indexOf('结尾'));
+  return screen.getByRole('button', {name: '带上选段回复'});
+}
+
+it('only moves a chosen passage from the live edition after a second check, without sending it', async () => {
+  const onReply = vi.fn();
+  const fetch = vi.fn().mockResolvedValueOnce(Response.json([invitation]))
+    .mockResolvedValueOnce(Response.json({body})).mockResolvedValueOnce(Response.json([invitation]));
+  await openInvitation(fetch, onReply);
+  const header = await screen.findByText(invitation.title, {selector:'h3'});
+  highlight(header.firstChild!, 0, 2);
+  expect(screen.queryByText('带上选段回复')).toBeNull();
+  await selectPassage();
+  fireEvent.click(screen.getByText('清除选段'));
+  expect(screen.queryByText('带上选段回复')).toBeNull();
+  expect(onReply).not.toHaveBeenCalled();
+  fireEvent.click(await selectPassage());
+  await waitFor(() => expect(onReply.mock.calls).toEqual([['message-7', invitation.title, '一颗星\n在屋顶。']]));
+  expect(fetch.mock.calls[2]).toEqual(['/v1/sessions/this/saved-results?invitations_only=true',
+    expect.objectContaining({cache:'no-store'})]);
+  expect(fetch.mock.calls[2]?.[1].method ?? 'GET').toBe('GET');
+  expect(fetch).toHaveBeenCalledTimes(3);
+  expect(screen.queryByRole('dialog')).toBeNull();
+});
+
+it.each([
+  [], [{...invitation, invitation:9}], [{...invitation, revision:2}], [{...invitation, ref:7}],
+  [{...invitation, message_id:'another'}], [{...invitation, expires_at:'2001-01-01T01:00:00Z'}],
+].map(latest => ({latest})))('rejects a replaced or unavailable selection at transfer time %#', async ({latest}) => {
+  const onReply = vi.fn();
+  const fetch = vi.fn().mockResolvedValueOnce(Response.json([invitation]))
+    .mockResolvedValueOnce(Response.json({body})).mockResolvedValueOnce(Response.json(latest));
+  await openInvitation(fetch, onReply);
+  fireEvent.click(await selectPassage());
+  expect(await screen.findByRole('alert')).toBeTruthy();
+  expect(screen.queryByText(/一颗星/)).toBeNull();
+  expect(onReply).not.toHaveBeenCalled();
+});
+
+it.each(['withdraw', 'session', 'close'])('ignores a late passage authorization after %s', async action => {
+  let finish!: (value:Response) => void;
+  const onReply = vi.fn();
+  const fetch = vi.fn().mockResolvedValueOnce(Response.json({body}))
+    .mockReturnValueOnce(new Promise<Response>(resolve => { finish = resolve; }));
+  prepare(fetch);
+  const {rerender} = render(<SavedResults key="this" session="this" direct={invitation} onReply={onReply}/>);
+  fireEvent.click(screen.getByText('读这一稿'));
+  fireEvent.click(await selectPassage());
+  if (action === 'withdraw') act(() => privateSourcesChanged());
+  if (action === 'session') rerender(<SavedResults key="other" session="other" onReply={onReply}/>);
+  if (action === 'close') fireEvent.click(screen.getByText('关闭'));
+  await act(async () => { finish(Response.json([invitation])); });
+  expect(onReply).not.toHaveBeenCalled();
+  expect(screen.queryByText(/一颗星/)).toBeNull();
+});
+
 it('discards a delayed body on withdrawal and cannot offer its reply shortcut', async () => {
   let finish!: (r: Response) => void;
   const pending = new Promise<Response>(resolve => { finish = resolve; });
