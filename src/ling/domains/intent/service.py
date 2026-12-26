@@ -19,6 +19,7 @@ from datetime import datetime, timedelta
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from ling.domains.intent import followup_fields
 from ling.infra.models import IntentRow, utcnow
 from ling.infra.security import new_id
 
@@ -200,12 +201,10 @@ async def record_followup(
     ``source_ref`` 必须是**具体**来源（如 ``msg:<message_id>``）。
     说不出为什么会有这个念头的，一律不产生——这是防假自主的最后一道闸。
     """
-    from datetime import timedelta
-
-    after = getattr(followup, "after_minutes", 0) or 0
-    goal = str(getattr(followup, "goal", "") or "")
-    if after <= 0 or not goal.strip():
+    fields = followup_fields(getattr(followup, "after_minutes", None), getattr(followup, "goal", None))
+    if fields is None:
         return None
+    after, goal = fields
     now = utcnow()
     result = await IntentService(session, actor_id=actor_id).propose(
         goal=goal,

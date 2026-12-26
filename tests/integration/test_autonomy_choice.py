@@ -584,6 +584,14 @@ async def test_context_line_does_not_forbid_affect_from_affecting_judgement(
 @pytest.mark.parametrize(("field", "status"), [
     ("", "absent"),
     (',"followup":{"after_minutes":0,"goal":"下次说的私事"}', "invalid"),
+    (',"followup":{"after_minutes":true,"goal":"下次说的私事"}', "invalid"),
+    (',"followup":{"after_minutes":1.5,"goal":"下次说的私事"}', "invalid"),
+    (',"followup":{"after_minutes":1e309,"goal":"下次说的私事"}', "invalid"),
+    (',"followup":{"after_minutes":1441,"goal":"下次说的私事"}', "invalid"),
+    (',"followup":{"after_minutes":1,"goal":["下次说的私事"]}', "invalid"),
+    (',"followup":{"after_minutes":1,"goal":{"话题":"下次说的私事"}}', "invalid"),
+    (',"followup":{"after_minutes":1,"goal":true}', "invalid"),
+    (',"followup":{"after_minutes":1,"goal":"话题\\u0000"}', "invalid"),
     (',"followup":{"after_minutes":5,"goal":"下次说的私事"}', "parsed"),
 ])
 async def test_followup_choice_reports_only_status(logged_in, respond, field, status, caplog):
@@ -596,3 +604,18 @@ async def test_followup_choice_reports_only_status(logged_in, respond, field, st
     assert [r.getMessage() for r in caplog.records if "私聊跟进判断" in r.getMessage()] == [
         f"私聊跟进判断 route=choice status={status}"
     ]
+
+
+@pytest.mark.parametrize(("raw", "minutes"), [("1", 1), ('" 60 "', 60), ("10.0", 10), ("1440", 1440)])
+async def test_integral_wait_and_entire_condition_survive(raw, minutes):
+    goal = "等对方有空再提".ljust(500, "甲")
+    for text in (goal, goal + "除非对方已回绝"):
+        router = _Router(reply='{"respond":false,"followup":{"after_minutes":' + raw + ',"goal":"' + text + '"}}')
+        result = await AutonomyTurnService(router=router, config_reader=_Config()).choose(
+            _private(), text="等我有空再说",
+        )
+        assert not result.respond
+        if text == goal:
+            assert result.followup and (result.followup.goal, result.followup.after_minutes) == (goal, minutes)
+        else:
+            assert result.followup is None

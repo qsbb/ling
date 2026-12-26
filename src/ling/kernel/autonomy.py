@@ -41,6 +41,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from ling.contracts.model_output import parse_model_json, unwrap_json_fence
 from ling.domains.attention import DECISION_TEXT_LIMIT
+from ling.domains.intent import followup_fields
 from ling.kernel.decision import (
     DecisionContext,
     DecisionEngine,
@@ -633,15 +634,8 @@ def _parse_followup(raw: object) -> Followup | None:
     """解析可选的稍后再提。任何不合规都当"没有"——不要为它退回整次选择。"""
     if not isinstance(raw, dict):
         return None
-    goal = str(raw.get("goal") or "").strip()
-    try:
-        minutes = int(raw.get("after_minutes") or 0)
-    except (TypeError, ValueError):
-        return None
-    if not goal or minutes <= 0:
-        return None
-    # 上限一天：想说的话过一天还没说出口，通常就不必再说了。
-    return Followup(after_minutes=min(minutes, 24 * 60), goal=goal[:500])
+    fields = followup_fields(raw.get("after_minutes"), raw.get("goal"))
+    return Followup(*fields) if fields else None
 
 
 @dataclass(frozen=True)

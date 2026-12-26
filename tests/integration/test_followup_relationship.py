@@ -49,7 +49,9 @@ async def conversation(logged_in, monkeypatch):
                 await chat.waiting()
             answer = json.dumps({
                 "respond": not chat.silent, "reason": "想改天再问",
-                "followup": {"after_minutes": 60, "goal": TOPIC if chat.observed else "聊聊近况"},
+                "followup": getattr(chat, "followup", {
+                    "after_minutes": 60, "goal": TOPIC if chat.observed else "聊聊近况",
+                }),
             }, ensure_ascii=False)
         yield ModelChunk(delta=answer), StreamOutcome()
         yield ModelChunk(done=True, finish_reason="stop"), StreamOutcome(text=answer)
@@ -57,6 +59,21 @@ async def conversation(logged_in, monkeypatch):
     monkeypatch.setattr(env.app.state.router, "stream", think)
     _at(monkeypatch, chat, datetime.now(UTC) + timedelta(minutes=1))
     return chat
+
+
+@pytest.mark.parametrize("silent", [False, True])
+async def test_malformed_followup_preserves_the_current_turn_only(conversation, silent):
+    chat = conversation
+    chat.silent = silent
+    chat.followup = {"after_minutes": True, "goal": "以后再说"}
+    mid = await _say(chat, "我今天在整理画册。", "invalid-time")
+    async with session_scope() as db:
+        source = await db.get_one(Message, mid)
+        replies = await db.scalars(select(Message.text).where(
+            Message.turn_id == source.turn_id, Message.role == "actor", Message.text != "",
+        ))
+        assert list(replies) == ([] if silent else ["好呀。"])
+        assert not await db.scalar(select(IntentRow.id).where(IntentRow.source_ref == "msg:" + mid))
 
 
 @pytest.mark.parametrize("withdraw", [False, True])

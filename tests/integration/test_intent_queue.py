@@ -299,6 +299,22 @@ async def test_record_followup_ignores_empty(logged_in: TestEnv) -> None:  # noq
         )
 
 
+@pytest.mark.parametrize(("minutes", "topic"), [
+    (True, "聊一页书"), (0.5, "聊一页书"), (5, ["聊一页书"]), (5, True),
+    (1441, "明天这个时候以后再聊"), pytest.param(1, "甲" * 500 + "只在收到回信后再提", id="lost-condition"),
+])
+async def test_invalid_followup_never_enters_queue(logged_in, minutes, topic):
+    from types import SimpleNamespace
+
+    async with session_scope() as session:
+        intent = await record_followup(
+            session, actor_id=ACTOR, followup=SimpleNamespace(after_minutes=minutes, goal=topic),
+            subject_id=logged_in.subject_id, window_id="win_sample", source_ref="msg:sample",
+        )
+        assert not intent
+        assert not await session.scalar(select(IntentRow.id).where(IntentRow.source_ref == "msg:sample"))
+
+
 async def test_followup_logging_distinguishes_duplicate_without_source_content(logged_in, caplog):
     from ling.kernel.autonomy import Followup
 
