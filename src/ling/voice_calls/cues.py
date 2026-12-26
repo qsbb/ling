@@ -232,8 +232,6 @@ class CueBook:
         resource = self.resource
         if not cue or cue.terminal or cue.operation != event.operation_id or not resource:
             return
-        if event.evidence == "playback_started" and event.state == "completed":
-            return
         async with session_scope() as db:
             ep = await devices.endpoint(db, media.call.actor_id, media.call.endpoint)
             op = await db.get(UniversalCall, cue.operation)
@@ -249,6 +247,18 @@ class CueBook:
                 or (cue.cancelled or op.state == "unknown")
                 and event.state in ("accepted", "started")
             ):
+                return
+            # Acknowledging a schedule or starting playback cannot confirm
+            # completion. Only the corresponding native witness can do that.
+            capability = op.context["name"].split(".", 1)[0]
+            if event.state == "started" and (
+                capability != "motion" or event.evidence != "playback_started"
+            ):
+                return
+            if event.state == "completed" and event.evidence != {
+                "motion": "playback_completed",
+                "face": "expression_applied",
+            }.get(capability):
                 return
             result = await devices.receipt(
                 db,

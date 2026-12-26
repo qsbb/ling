@@ -45,12 +45,12 @@ MOTION = {
 }
 
 
-async def phone(env, *, policy="allow", action_only=False, greeting=False):
+async def phone(env, *, policy="allow", action_only=False, greeting=False, capability=MOTION):
     await configured(env)
     wid = await new_window(env)
-    peer, key, post = await call_peer(env, capabilities=[MOTION])
+    peer, key, post = await call_peer(env, capabilities=[capability])
     if policy:
-        await grant(env, key, wid, MOTION["id"], policy)
+        await grant(env, key, wid, capability["id"], policy)
     await allow_calls(env, peer, key, wid, captions=True)
     headers = phone_headers(peer)
     path = f"/v1/universal/{key}/voice-calls"
@@ -106,8 +106,11 @@ async def test_exact_motion_only_claimed_by_call_with_actual_evidence(logged_in,
         await receive(ws, "output.end")
         assert (await post({"type": "claim"}))["type"] == "idle"
         await receipt(ws, cue, "accepted", "queued")
+        await receipt(ws, cue, "started", "scheduled")
         await receipt(ws, cue, "started", "playback_started")
         await receipt(ws, cue, "completed", "playback_started")
+        await receipt(ws, cue, "completed", "expression_applied")
+        await receipt(ws, cue, "completed", "scheduled")
         await receipt(ws, {**cue, "cue_id": "other"}, "completed", "finished")
         await send(ws, "playback", state="playing", output_id=out, played_until=999)
         await receive(ws, "error")
@@ -169,7 +172,7 @@ async def test_activity_motion_has_own_opportunity_no_audio_no_fake_text(logged_
         opportunity = (await receive(ws, "opportunity.open"))["opportunity_id"]
         cue = await receive(ws, "cue")
         assert cue["anchor"] == {"opportunity_id": opportunity}
-        await receipt(ws, cue, "completed", "finished")
+        await receipt(ws, cue, "completed", "playback_completed")
         assert (await receive(ws, "opportunity.end"))["opportunity_id"] == opportunity
         assert (await receive(ws, "output.end"))["total_samples"] == 0
         assert (await receive(ws, "settled"))["state"] == "silent"
@@ -195,3 +198,67 @@ async def test_rule_changed_during_call_does_not_cancel_ordinary_speech(logged_i
     assert await history(wid) == [("user", "点头吗"), ("actor", "好呀。")]
     async with session_scope() as db:
         assert not await db.scalar(select(UniversalCall))
+
+
+async def test_face_needs_expression_state_not_a_playback_witness(logged_in, speech):
+    env = logged_in
+    face = {
+        "kind": "action",
+        "id": "face.example",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"expression": {"type": "string", "enum": ["smile"]}},
+            "required": ["expression"],
+            "additionalProperties": False,
+        },
+    }
+    wid, _, headers, ticket, resources, _, _ = await phone(env, capability=face)
+    async with serving(env.app) as host, media_socket(env, host, ticket, headers=headers) as ws:
+        await handshake(ws, ticket, resources=resources)
+        out = await text_turn(ws, "笑一下")
+        await receive(ws, "output.part")
+        cue = await receive(ws, "cue")
+        assert cue["args"] == {"expression": "smile"}
+        await receive(ws)
+        await receive(ws, "output.boundary")
+        await receive(ws, "output.end")
+        await receipt(ws, cue, "accepted", "scheduled")
+        await receipt(ws, cue, "started", "playback_started")
+        await receipt(ws, cue, "completed", "playback_completed")
+        await send(ws, "playback", state="playing", output_id=out, played_until=481)
+        assert (await receive(ws, "error"))["code"] == "invalid_cursor"
+        async with session_scope() as db:
+            op = await db.get(UniversalCall, cue["operation_id"])
+            assert op.state == "accepted" and op.sequence == 1
+        await receipt(ws, cue, "completed", "expression_applied")
+        await send(ws, "playback", state="done", output_id=out, played_until=480)
+        await receive(ws, "settled")
+        await hangup(ws)
+    async with session_scope() as db:
+        op = await db.get(UniversalCall, cue["operation_id"])
+        assert op.state == "completed" and op.sequence == 2
+    assert await history(wid) == [("user", "笑一下"), ("actor", "好呀。")]
+
+
+async def test_missing_motion_completion_cannot_be_inferred_from_audio_or_hangup(logged_in, speech):
+    env = logged_in
+    wid, _, headers, ticket, resources, _, _ = await phone(env)
+    async with serving(env.app) as host, media_socket(env, host, ticket, headers=headers) as ws:
+        await handshake(ws, ticket, resources=resources)
+        out = await text_turn(ws, "点一下头")
+        await receive(ws, "output.part")
+        cue = await receive(ws, "cue")
+        await receive(ws)
+        await receive(ws, "output.boundary")
+        await receive(ws, "output.end")
+        await receipt(ws, cue, "accepted", "scheduled")
+        await receipt(ws, cue, "started", "playback_started")
+        await send(ws, "playback", state="done", output_id=out, played_until=480)
+        assert (await receive(ws, "settled"))["state"] == "completed"
+        await send(ws, "hangup", event_id="bye")
+        assert (await receive(ws, "cue.cancel"))["operation_id"] == cue["operation_id"]
+        assert (await receive(ws, "ended"))["reason"] == "hangup"
+    async with session_scope() as db:
+        op = await db.get(UniversalCall, cue["operation_id"])
+        assert op.state == "unknown" and op.sequence == 2
+    assert await history(wid) == [("user", "点一下头"), ("actor", "好呀。")]

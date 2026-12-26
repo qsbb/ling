@@ -14,7 +14,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from ling.contracts.v1 import Origin, TurnState
 from ling.domains.conversation.service import ConversationService
 from ling.infra.db import session_scope
-from ling.infra.models import Message, Subject, Turn, User, Window, utcnow
+from ling.infra.models import Message, Subject, Turn, UniversalCall, User, Window, utcnow
 from ling.infra.security import SecretBox
 from ling.infra.voice_calls import CallInput, CallOutput, VoiceCall
 from ling.kernel.call_delivery import SpokenContext
@@ -218,6 +218,20 @@ async def expire_call(db: AsyncSession, row: VoiceCall, reason: str, box: Secret
     )
     for output in outputs:
         await _close_open(db, box, row, output)
+    if row.endpoint:
+        # Only the bound media connection can report these gestures. Once
+        # closed, a requested stop is not evidence that the device stopped.
+        await db.execute(
+            update(UniversalCall)
+            .where(
+                UniversalCall.endpoint == row.endpoint,
+                UniversalCall.generation == row.generation,
+                UniversalCall.source == row.window_id,
+                UniversalCall.state.in_(u.SENT),
+                UniversalCall.context["voice_call"].as_string() == row.id,
+            )
+            .values(state="unknown", sealed="")
+        )
     await db.flush()
 
 
