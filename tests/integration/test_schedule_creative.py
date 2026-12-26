@@ -39,6 +39,7 @@ async def _work(env, patch, *, choice=None, change=None, rest=False):
     async with session_scope() as db:
         (await db.get(ScheduleSegmentRow, ids["work"])).title = "试试水彩"
     patch.setattr(worker, "utcnow", lambda: _at(600))
+    patch.setattr(worker.reflection, "utcnow", lambda: _at(600))
     patch.setattr(worker, "get_settings", lambda: env.settings)
     patch.setattr(worker, "refresh_memory_router_if_stale", AsyncMock())
     calls = []
@@ -212,12 +213,18 @@ async def test_interest_cannot_reauthorize_a_private_or_replaced_slot(logged_in,
         activity.source_event_ids = [f"schedule_segment:{segment.id}", f"plan:{segment.plan_id}"]
         segment.title, segment.place_id = activity.simulation_action, activity.place_id
         segment.start_at, segment.end_at = activity.ended_at - timedelta(minutes=20), activity.ended_at
+        activity.started_at = segment.start_at
         activity.simulation_observed_at = activity.ended_at - timedelta(minutes=5)
         segment.visibility = "actor_private"
     await worker.handle_proactive_collect({})
     assert not await _candidates()
     async with session_scope() as db:
         (await db.get(ScheduleSegmentRow, ids["work"])).visibility = "public"
+    await worker.handle_proactive_collect({})
+    assert not await _candidates()  # Old title-only observations cannot motivate a new contact.
+    async with session_scope() as db:
+        activity = await db.get(ActivityRow, aid)
+        activity.source_event_ids = [*activity.source_event_ids, "schedule_choice:simulate"]
     await worker.handle_proactive_collect({})
     share, = await _candidates()
     async with session_scope() as db:

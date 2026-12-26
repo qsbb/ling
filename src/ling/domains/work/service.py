@@ -136,6 +136,11 @@ async def origin_current(db, w):
     """Can we still identify the original request and its audience?"""
     if w.state == "forgotten":
         return False
+    if w.source.get("kind") == "life" and (segment := w.source.get("segment")):
+        from ling.domains.intent.self_source import source_visibility
+
+        if not await source_visibility(db, actor=w.actor_id, ref=segment, window_id=None, subject_id=None, kind="act"):
+            return False
     if w.subject_id and (
         await db.scalar(select(open_purge_exists(w.subject_id)))
         or await db.scalar(

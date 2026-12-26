@@ -23,7 +23,7 @@
 ## 时间轴语义（全部左闭右开、UTC 入库）
 
 - 任意分钟粒度，不强制整点；允许空档（空档 = 自由/未决定，UI 不得虚构活动）；
-- 大块 / 小时 / 分钟三层都是**意向**，父子段有意重叠；只有叶段能启动活动；
+- 大块 / 小时 / 分钟三层都是**意向**，父子段有意重叠；活动按同一次安排去重；
 - 睡眠与 confirmed 承诺是**不可移动锚点**，模型段不得压上去；
 - 段从不物理删除：改版时旧段置 ``superseded`` 并记 ``revision_ended``。
 
@@ -5538,6 +5538,10 @@ class BoundarySegment:
     visibility: str | None = None
     contact: bool = False
     source_current: bool = True
+    parent_id: str | None = None
+    detail: str | None = None
+    recurrence_id: str | None = None
+    source_refs: tuple[str, ...] = field(default=(), repr=False)
 
     @property
     def is_sleep(self) -> bool:
@@ -5563,16 +5567,91 @@ class BoundaryView:
     sleep: BoundarySegment | None = None
     active_leaf: BoundarySegment | None = None
     commitment: BoundarySegment | None = None
+    # An occurrence keeps its identity across refinement and midnight splits.
+    occurrence: BoundarySegment | None = None
+    steps: tuple[BoundarySegment, ...] = ()
 
     def covers_segment(self, segment_id: str | None) -> bool:
         """这条段此刻是否还覆盖 ``now``（覆盖 = 活动还没到边界）。"""
         if not segment_id:
             return False
-        return any(item.segment_id == segment_id for item in self.covering)
+        return bool(self.occurrence and self.occurrence.segment_id == segment_id) or any(
+            item.segment_id == segment_id for item in self.covering
+        )
 
     @property
     def has_plan(self) -> bool:
         return self.plan_id is not None
+
+
+def _ordinary_path(covering: tuple[BoundarySegment, ...]) -> tuple[BoundarySegment, ...]:
+    """A gap between optional steps still belongs to its original block."""
+    branch = [
+        item for item in covering
+        if item.source_current and not item.contact and not item.anchor_kind
+        and item.kind != SLEEP_ANCHOR and not item.is_confirmed_anchor
+    ]
+    path: list[BoundarySegment] = []
+    parent_id = None
+    for _ in range(3):
+        children = [item for item in branch if item.parent_id == parent_id]
+        if len(children) != 1:
+            break
+        child = children[0]
+        if path and not (path[-1].start_at <= child.start_at < child.end_at <= path[-1].end_at):
+            break
+        path.append(child)
+        parent_id = child.segment_id
+    return tuple(path)
+
+
+def _recurrence_source(row: ScheduleSegmentRow) -> str | None:
+    refs = {ref for ref in row.source_event_ids or () if isinstance(ref, str)}
+    sources = {ref for ref in refs if ref.startswith(("recurrence:", "commitment:", "agenda_plan:"))}
+    if len(sources) != 1 or f"{REASON_TAG_PREFIX}{REASON_NEEDS_REVIEW}" in refs:
+        return None
+    source = next(iter(sources))
+    return source if source.startswith("recurrence:") else None
+
+
+async def calendar_occurrence(
+    session: AsyncSession, *, actor_id: str, row: ScheduleSegmentRow, now: datetime,
+) -> BoundarySegment | None:
+    """Re-read the effective class/shift. Calendar labels stay private to the actor."""
+    from ling.domains.agenda.calendar import load_occurrences
+
+    source = _recurrence_source(row)
+    if not source or row.status != "current" or row.actor_id != actor_id:
+        return None
+    events = await load_occurrences(
+        session, actor_id=actor_id, window_start=row.start_at, window_end=row.end_at,
+    )
+    occurrence = next((item for item in events if item.source_id == source), None)
+    if not occurrence or not occurrence.start_at <= now < occurrence.end_at:
+        return None
+    # A new appointment can arrive before the daily projection has been refreshed.
+    anchors = await load_commitment_anchors(
+        session, actor_id=actor_id, window_start=now, window_end=now + timedelta(microseconds=1),
+    )
+    if any(item.source_id != source and item.start_at <= now < item.end_at for item in anchors):
+        return None
+    first = row
+    if occurrence.start_at < row.start_at:
+        earlier = await session.scalars(
+            select(ScheduleSegmentRow).where(
+                ScheduleSegmentRow.actor_id == actor_id,
+                ScheduleSegmentRow.status == "current",
+                ScheduleSegmentRow.anchor_kind == COMMITMENT_ANCHOR,
+                ScheduleSegmentRow.end_at > occurrence.start_at,
+                ScheduleSegmentRow.start_at < row.start_at,
+            ).order_by(ScheduleSegmentRow.start_at, ScheduleSegmentRow.id)
+            .execution_options(populate_existing=True)
+        )
+        first = next((item for item in earlier if _recurrence_source(item) == source), row)
+    return replace(
+        _boundary_segment(first), title=occurrence.title, start_at=occurrence.start_at,
+        end_at=occurrence.end_at, visibility="actor_private", recurrence_id=source,
+    )
 
 
 async def boundary_view(
@@ -5587,9 +5666,10 @@ async def boundary_view(
 
     - ``covering``：``current`` 且 ``start_at <= now < end_at`` 的段（含锚点）；
     - ``sleep``：覆盖此刻的睡眠锚点（有它就不开活动）；
-    - ``active_leaf``：可以启动活动的叶段（``is_leaf`` 且非睡眠、非锚点）；
+    - ``active_leaf``：此刻的叶段（``is_leaf`` 且非睡眠、非锚点）；
       多条重叠时按 ``start_at`` 取**最早**的一条，保证重启后选同一条；
-    - ``commitment``：覆盖此刻的已确认约定（只用于暂停/场景提示，不创建活动）。
+    - ``occurrence``：允许考虑的原安排，含有唯一生效来源且无冲突的固定活动；
+    - ``steps``：此刻有效的细化路径，不能再单独获得行动机会。
     """
     moment = _aware(now)
     if plan_day is None:
@@ -5611,21 +5691,51 @@ async def boundary_view(
                     ScheduleSegmentRow.end_at > moment,
                 )
                 .order_by(ScheduleSegmentRow.start_at, ScheduleSegmentRow.id)
+                .execution_options(populate_existing=True)
             )
         ).scalars()
     )
     if row is None and rows:
         row = await session.get(DayPlanRow, rows[0].plan_id)
     if row is None:
+        # A live night shift can outlast its first day's projection. If the next
+        # outline is absent, a restart may continue that same offer, not invent a new one.
+        from ling.infra.models import ActivityRow
+
+        overnight = await session.scalars(
+            select(ScheduleSegmentRow)
+            .join(ActivityRow, ActivityRow.schedule_segment_id == ScheduleSegmentRow.id)
+            .where(
+                ScheduleSegmentRow.actor_id == actor_id,
+                ScheduleSegmentRow.anchor_kind == COMMITMENT_ANCHOR,
+                ScheduleSegmentRow.status == "current",
+                ScheduleSegmentRow.end_at <= moment,
+                ActivityRow.actor_id == actor_id, ActivityRow.origin == "simulated",
+                ActivityRow.state.in_(("proposed", "running")),
+            )
+        )
+        for prior in overnight:
+            fixed = await calendar_occurrence(session, actor_id=actor_id, row=prior, now=moment)
+            if fixed:
+                return BoundaryView(occurrence=fixed, commitment=_boundary_segment(prior))
         return BoundaryView()
     revoked = await stale_schedule_observations(session, actor_id=actor_id, now=moment, rows=rows)
     covering = tuple(
         _boundary_segment(item) if item.id not in revoked else replace(
-            _boundary_segment(item), title="原安排的来源已撤回", source_current=False,
+            _boundary_segment(item), title="原安排的来源已撤回", detail=None, source_refs=(), source_current=False,
         ) for item in rows
     )
     sleep = next((item for item in covering if item.is_sleep), None)
     commitment = next((item for item in covering if item.is_confirmed_anchor), None)
+    path: tuple[BoundarySegment, ...] = ()
+    if not sleep:
+        if not commitment:
+            path = _ordinary_path(covering)
+        elif commitment.source_current and sum(item.is_confirmed_anchor for item in covering) == 1:
+            anchor = next(item for item in rows if item.id == commitment.segment_id)
+            fixed = await calendar_occurrence(session, actor_id=actor_id, row=anchor, now=moment)
+            if fixed:
+                path = (fixed,)
     active_leaf = next(
         (
             item
@@ -5644,6 +5754,8 @@ async def boundary_view(
         sleep=sleep,
         active_leaf=active_leaf,
         commitment=commitment,
+        occurrence=path[0] if path else None,
+        steps=path[1:],
     )
 
 
@@ -5662,6 +5774,9 @@ def _boundary_segment(row: ScheduleSegmentRow) -> BoundarySegment:
         is_leaf=bool(row.is_leaf),
         visibility=row.visibility,
         contact=contact_cue(row) is not None,
+        parent_id=row.parent_id,
+        detail=row.detail,
+        source_refs=tuple(ref for ref in row.source_event_ids or () if isinstance(ref, str)),
     )
 
 

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 from enum import StrEnum
+from typing import Literal
 
 
 class EvidenceKind(StrEnum):
@@ -13,6 +14,65 @@ class EvidenceKind(StrEnum):
     simulated_outcome = "simulated_outcome"
     observed = "observed"
     user_confirmed = "user_confirmed"
+
+
+ScheduleOutcome = Literal[
+    "pending", "elapsed", "skipped", "delegated", "simulating", "simulated", "unverified",
+]
+SCHEDULE_CHOICE = "schedule_choice:"
+SCHEDULE_STEP = "schedule_step:"
+
+
+def schedule_choice(row: object) -> str | None:
+    """Only the action coordinator writes these tags. User-editable checkpoints are not evidence."""
+    choices = [
+        ref.removeprefix(SCHEDULE_CHOICE) for ref in getattr(row, "source_event_ids", None) or ()
+        if isinstance(ref, str) and ref.startswith(SCHEDULE_CHOICE)
+    ]
+    return choices[0] if len(choices) == 1 else None
+
+
+def schedule_sources(row: object) -> tuple[str, ...]:
+    root = getattr(row, "schedule_segment_id", None)
+    if not isinstance(root, str) or not root:
+        return ()
+    return (root, *(
+        ref.removeprefix(SCHEDULE_STEP) for ref in getattr(row, "source_event_ids", None) or ()
+        if isinstance(ref, str) and ref.startswith(SCHEDULE_STEP)
+    ))
+
+
+def schedule_outcome(row: object) -> ScheduleOutcome | None:
+    """A schedule opportunity, an accepted simulation and an independent receipt are distinct.
+
+    Older workers promoted the title to simulated evidence after two ticks.
+    Preserve those rows for inspection without counting them as experiences.
+    """
+    if not getattr(row, "schedule_segment_id", None) or getattr(row, "origin", None) != "simulated":
+        return None
+    state = getattr(row, "state", None)
+    choice = schedule_choice(row)
+    if state == "proposed" and not choice:
+        return "pending"
+    if state == "cancelled":
+        if choice == "elapsed":
+            return "elapsed"
+        if choice == "rest":
+            return "skipped"
+        if choice in {"act", "work", "direction", "resume_work", "reflect", "reread", "desktop"}:
+            return "delegated"
+    started = getattr(row, "started_at", None)
+    if choice in {"simulate", "body"} and started:
+        if state == "running":
+            return "simulating"
+        observed = getattr(row, "simulation_observed_at", None)
+        ended = getattr(row, "ended_at", None)
+        if (
+            state == "completed" and observed and ended and started <= observed <= ended
+            and activity_evidence_kind(row) == EvidenceKind.simulated_outcome
+        ):
+            return "simulated"
+    return "unverified"
 
 
 #: 能进"事实"读侧的种类。``clock_only`` 永远不在里面。

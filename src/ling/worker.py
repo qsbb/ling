@@ -5510,23 +5510,6 @@ async def handle_life_plan(payload: dict) -> None:
 # 旧 clock-only 路径只对旧 `agenda_plans` 的活动生效（它自己的证据闸
 # `ling.domains.evidence` 也仍然兜底）；新时间轴的段整条不走那条路。
 
-# 段类别 → 场景状态。没列到的一律 focus（"手头有事在做"）。
-# `rest` 只给计划里的休息段；`free` 是"没定"，所以场景回 unknown 而不是编一个。
-SCENE_STATE_BY_KIND: dict[str, str] = {
-    "rest": "rest",
-    "social": "chat",
-    "errand": "errand",
-    "walk": "errand",
-    "commute": "errand",
-    "exercise": "errand",
-    "free": "unknown",
-}
-
-
-def _scene_state_for_kind(kind: str) -> str:
-    return SCENE_STATE_BY_KIND.get(str(kind), "focus")
-
-
 async def _advance_timeline_boundaries(
     session, *, actor_id: str, now: datetime  # noqa: ANN001
 ) -> list[str]:
@@ -5536,21 +5519,29 @@ async def _advance_timeline_boundaries(
 
     1. 来源段结束时结算已有的段内模拟动作，取消的段单独收尾，剩下的段交给复核；
     2. 预计睡眠只投递考虑休息的机会，实际休息才暂停活动、更新场景；
-    3. 覆盖 ``now`` 的叶段 → 按 ``schedule_segment_id`` **唯一去重**起活动，
-       场景跟随它；TTL 只在"真实边界事件"或"活动仍 running"时续（设计 §3）；
+    3. 每次安排只投递一次机会，模拟活动已实际开始才更新场景；
     4. 没有覆盖段 → 场景回 ``unknown``（不硬编"我在看书"）。
     """
     from ling.domains.activity.service import ActivityService
     from ling.domains.agenda.timeline import boundary_view
+    from ling.domains.evidence_kinds import schedule_outcome
     from ling.domains.presence.service import (
-        SCENE_REFRESH_REASON_SEGMENT,
         SCENE_REFRESH_REASON_SLEEP,
         PresenceService,
     )
+    from ling.kernel import schedule_activity
     from ling.kernel.desktop_activity import offer_activity
     from ling.settings.service import published_life_policy
 
+    await schedule_activity.serialize(session, actor_id)
     activity = ActivityService(session, actor_id=actor_id)
+    scheduled = await activity.scheduled()
+    if any(
+        item.schedule_segment_id and item.state != "paused"
+        and (item.simulation_observed_at or item.started_at or item.created_at or now) > now
+        for item in scheduled
+    ):
+        return []  # A late tick must not close an offer that arrived after its snapshot.
     presence = PresenceService(session, actor_id=actor_id, policy=await published_life_policy(session))
     await presence.settle_rest_boundary(now=now)
     view = await boundary_view(session, actor_id=actor_id, now=now)
@@ -5562,11 +5553,25 @@ async def _advance_timeline_boundaries(
         await offer_activity(session, actor_id=actor_id, view=view, now=now)
     actions: list[str] = []
 
-    scheduled = await activity.scheduled()
+    occurrence = view.occurrence
     for item in scheduled:
-        if item.schedule_segment_id and not view.covers_segment(item.schedule_segment_id):
-            settled = await activity.advance_simulation(item.schedule_segment_id, now=now, active=False)
-            if settled is None and item.state != "paused":
+        if item.schedule_segment_id:
+            if item.state == "paused":
+                continue
+            if (
+                occurrence and occurrence.segment_id == item.schedule_segment_id
+                and (not occurrence.recurrence_id or occurrence.recurrence_id in item.source_event_ids)
+                and schedule_outcome(item) in {"pending", "simulating"}
+                and await schedule_activity.sources_valid(session, actor_id, item, now)
+            ):
+                continue
+            valid, end = await schedule_activity.clock_end(session, actor_id, item)
+            settled = None
+            if valid:
+                settled = await activity.advance_simulation(
+                    item.schedule_segment_id, now=now, active=False, occurrence_end=end,
+                )
+            if settled is None:
                 ended = await activity.end_schedule_window(item.schedule_segment_id, now=now)
                 settled = ended.action
             if settled:
@@ -5594,75 +5599,45 @@ async def _advance_timeline_boundaries(
             actions.append("scene:rest_ttl")
         return actions
 
-    # ③ 覆盖此刻的叶段：按段唯一去重起活动（重启/重复 tick 不会各开一个）。
-    if view.active_leaf is not None and view.sleep is None:
-        segment = view.active_leaf
-        # 活动可见范围**只许收窄**：段哪怕是 public，"她此刻在做什么"也只是
-        # subject_private；段更严时跟着段走（未知取值按最严处理）。
+    if occurrence is not None:
         from ling.domains.agenda.intents import strictest_visibility
 
+        refs = [f"schedule_segment:{occurrence.segment_id}", f"plan:{occurrence.plan_id}"]
+        if occurrence.recurrence_id:
+            refs.append(occurrence.recurrence_id)
         started = await activity.start_for_segment(
-            segment_id=segment.segment_id,
-            kind=segment.kind,
-            place_id=segment.place_id,
-            visibility=strictest_visibility(segment.visibility, "subject_private"),
-            origin="simulated",
-            source_event_ids=[
-                f"schedule_segment:{segment.segment_id}",
-                f"plan:{segment.plan_id}",
-            ],
-            now=now,
+            segment_id=occurrence.segment_id, kind=occurrence.kind, place_id=occurrence.place_id,
+            visibility=strictest_visibility(occurrence.visibility, "subject_private"),
+            source_event_ids=refs, now=now, offer_only=True,
         )
         if started.created:
             from ling.kernel.independent_activity import offer
 
-            # Only reading snapshots during a quiet week keeps projecting from the
-            # same high-energy row, so a later recovery never has a low starting point.
-            # Settle once on the actual transition, not on every read or repeated tick.
             await presence.settle(now=now)
             await offer(session, actor=actor_id, activity_id=started.activity.activity_id, now=now)
-        if started.action == "existing":
-            progressed = await activity.advance_simulation(segment.segment_id, now=now, active=True)
-            if progressed:
-                actions.append(f"{progressed}:{segment.segment_id}")
-        if started.action in {"created", "resumed"}:
-            actions.append(f"{started.action}:{segment.segment_id}")
-        if started.activity.state != "running":
-            # 这一段的活动已经收尾（取消/已暂停到终态）：不再拿它当"此刻在做什么"。
-            return actions
-        target_scene = _scene_state_for_kind(segment.kind)
-        scene = await presence.scene(now=now)
-        if (
-            scene.state != target_scene
-            or scene.activity_id != started.activity.activity_id
+            actions.append(f"created:{occurrence.segment_id}")
+        elif (
+            schedule_outcome(started.activity) == "simulating"
+            and started.activity.schedule_segment_id == occurrence.segment_id
         ):
-            await presence.commit_scene(
-                state=target_scene,
-                origin="simulated",
-                activity_id=started.activity.activity_id,
-                place_id=segment.place_id,
-                source_event_ids=[f"schedule_segment:{segment.segment_id}"],
-                now=now,
+            progressed = await activity.advance_simulation(
+                occurrence.segment_id, now=now, active=True, occurrence_end=occurrence.end_at,
             )
-            actions.append(f"scene:{target_scene}")
-        # 真实边界事件（段仍覆盖此刻）+ 活动仍在 running：允许续 TTL。
-        # 写成单个 `if … and …` 而不是 `elif …:` 里再套 `if`：`and` 短路，
-        # `refresh_scene_ttl` 仍只在活动还在 running 时才被调用；`elif` 与上面
-        # `commit_scene` 分支的互斥关系也不变，合并只是去掉一层缩进。
-        elif started.activity.state == "running" and await presence.refresh_scene_ttl(
-            reason=SCENE_REFRESH_REASON_SEGMENT,
-            activity_running=True,
-            now=now,
-        ):
-            actions.append("scene:ttl")
-        return actions
+            if progressed:
+                actions.append(f"{progressed}:{occurrence.segment_id}")
+            changed = await schedule_activity.scene(
+                session, actor_id, started.activity.activity_id, occurrence, now,
+            )
+            if changed:
+                actions.append(changed)
+            return actions
 
     # ④ 此刻没有任何覆盖段：场景回 unknown，别拿旧场景自述。
     # 只有"她还声称在做事、但其实没有活动在跑"时才清：对话场景（chat）由
     # 对话路径维护，不在这里踩掉。
     if not any(item.state == "running" for item in await activity.scheduled()):
         scene = await presence.scene(now=now)
-        if scene.state not in {"unknown", "chat"}:
+        if scene.state != "unknown" and (scene.state != "chat" or scene.activity_id):
             await presence.clear_scene(now=now)
             actions.append("scene:unknown")
     return actions

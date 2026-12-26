@@ -79,14 +79,30 @@ async def activity(
     # Use the same segment -> activity order as the boundary worker.
     block = await db.get(ScheduleSegmentRow, segment_id, with_for_update=lock)
     row = await db.get(ActivityRow, activity_id, with_for_update=lock)
+    from ling.domains.evidence_kinds import (
+        SCHEDULE_CHOICE,
+        SCHEDULE_STEP,
+        schedule_choice,
+        schedule_sources,
+    )
+    from ling.infra.agenda_source_refs import stale_schedule_observations
+
+    choice = schedule_choice(row)
+    handoff = choice in {"reflect", "reread", "work", "act"}
     if (not block or not row or row.actor_id != settings.actor_id or row.intent_id
-            or not row.started_at or row.schedule_segment_id != segment_id
-            or row.state in {"cancelled", "failed"}
+            or row.schedule_segment_id != segment_id
+            or not (row.state == "proposed" or handoff or (row.started_at and row.state not in {"cancelled", "failed"}))
             or not set(row.source_event_ids or ()).issubset({
                 f"schedule_segment:{block.id}", f"plan:{block.plan_id}",
+                *([f"{SCHEDULE_CHOICE}{choice}"] if handoff else []),
+                *(f"{SCHEDULE_STEP}{item}" for item in schedule_sources(row)[1:]),
             })):
         return None
-    material = {"时段开始": row.started_at.isoformat(), "当时的计划（完成情况未知）": block.title}
+    if await stale_schedule_observations(
+        db, actor_id=settings.actor_id, now=utcnow(), rows=[block], segment_ids=schedule_sources(row),
+    ):
+        return None
+    material = {"时段开始": (row.started_at or block.start_at).isoformat(), "当时的计划（完成情况未知）": block.title}
     sources: list[object] = [row.actor_id, row.id, row.visibility, block.id, material]
     seen: set[str] = set()
     while block:

@@ -3,7 +3,7 @@
 from datetime import UTC, datetime
 from hashlib import sha256
 
-from sqlalchemy import or_, select
+from sqlalchemy import select
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -77,7 +77,7 @@ async def _window(
             DayPlanRow.actor_id == actor, DayPlanRow.plan_day == day,
         ).with_for_update())
     view = await boundary_view(db, actor_id=actor, now=now, plan_day=day)
-    if view.sleep or view.active_leaf or view.commitment:
+    if view.sleep or view.occurrence or view.active_leaf or view.commitment:
         return None
     if view.window_end is not None:
         end = min(end, view.window_end)
@@ -97,7 +97,7 @@ async def _window(
     else:
         upcoming = (await db.execute(select(ScheduleSegmentRow.start_at).where(
             ScheduleSegmentRow.plan_id == view.plan_id, ScheduleSegmentRow.status == "current",
-            or_(ScheduleSegmentRow.is_leaf.is_(True), ScheduleSegmentRow.anchor_kind != ""),
+            ScheduleSegmentRow.parent_id.is_(None),
             ScheduleSegmentRow.start_at > now,
         ).order_by(ScheduleSegmentRow.start_at).limit(1))).scalar_one_or_none()
         if upcoming is not None:

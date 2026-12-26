@@ -57,6 +57,7 @@ async def test_sleep_after_awake_rest_keeps_an_ordinary_notification_unread(
         )
 
     await worker.handle_life_tick({})
+    await agenda._choose_simulation(logged_in, now)
     async with session_scope() as session:
         scene = await PresenceService(session, actor_id=actor).scene(now=now)
         assert scene.state == "rest" and scene.activity_id
@@ -67,14 +68,14 @@ async def test_sleep_after_awake_rest_keeps_an_ordinary_notification_unread(
         note = await tickets._say(logged_in, text, 97602)
         assert note["decision"] == "deferred_attention"
 
-    # The last awake scene must still be live when the adjacent segment begins.
-    # An expired scene would be replaced even if the worker ignored its activity id.
+    # Awake rest remains attributable only until the half-open schedule boundary.
     now = boundary - timedelta(seconds=1)
     await worker.handle_life_tick({})
-    now = boundary
     async with session_scope() as session:
         previous = await PresenceService(session, actor_id=actor).scene(now=now)
         assert previous.state == "rest" and previous.activity_id == scene.activity_id
+        assert (await PresenceService(session, actor_id=actor).scene(now=boundary)).expired
+    now = boundary
     await worker.handle_life_tick({})
     await worker.handle_life_tick({})
     async with session_scope() as session:

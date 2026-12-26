@@ -247,12 +247,12 @@ async def _targets(
     for i, row in enumerate(visible[:_MAX_VISIBLE], 1):
         lo, hi = _aware(row.start_at), _aware(row.end_at)
         sources = authored_inputs(row.source_event_ids)
-        parent = by_id.get(row.parent_id)
+        parent = by_id.get(row.parent_id) if row.parent_id else None
         for _ in range(2):
             if parent is None:
                 break
             sources |= authored_inputs(parent.source_event_ids)
-            parent = by_id.get(parent.parent_id)
+            parent = by_id.get(parent.parent_id) if parent.parent_id else None
         out[f"b{i}"] = _Visible(
             row.id, row.kind, row.title[:75] if row.id not in revoked else "原安排的依据已撤回", lo, hi,
             row.id in editable, plan_id, row.id not in revoked,
@@ -270,7 +270,7 @@ async def _targets(
             contact.id, "contact", label, lo, hi,
             bool(contact.state in {"candidate", "bound_candidate"} and contact.delivery_operation_id is None
                  and contact.delivery_state is None and hi > now),
-            place, allowed, sources=links if allowed else frozenset(),
+            place, allowed, sources=links if allowed and links else frozenset(),
         )
     return out
 

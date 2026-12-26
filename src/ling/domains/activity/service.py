@@ -31,18 +31,26 @@ from datetime import UTC, datetime
 
 import sqlalchemy as sa
 from sqlalchemy import select
+from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import aliased
 
 from ling.domains.evidence_kinds import (
+    SCHEDULE_CHOICE,
+    SCHEDULE_STEP,
     EvidenceKind,
     encode_completion_evidence,
     evidence_kind_from_origin,
     parse_completion_evidence,
+    schedule_choice,
+    schedule_outcome,
+    schedule_sources,
 )
 from ling.infra.models import (
     ActivityForeground,
     ActivityRow,
     OutboxEvent,
+    SceneCommitRow,
     ScheduleSegmentRow,
     utcnow,
 )
@@ -104,9 +112,12 @@ class ActivityView:
     origin: str = "simulated"
     plan_id: str | None = None
     visibility: str = "subject_private"
-    # 这条活动由哪个日程叶段启动（新时间轴）。旧 `plan_id` 指的不是同一张表：
+    # 这条活动由哪次日程安排发起（新时间轴）。旧 `plan_id` 指的不是同一张表：
     # 计划时段结束**不是**完成证据，见 `end_schedule_window`。
     schedule_segment_id: str | None = None
+    source_event_ids: tuple[str, ...] = ()
+    created_at: datetime | None = None
+    simulation_observed_at: datetime | None = None
 
     attention: AttentionClues = field(default_factory=AttentionClues)
 
@@ -119,7 +130,7 @@ class ActivityView:
 class SegmentStart:
     """一次"到段边界起活动"的结果。
 
-    ``action``：``created``（新建并 running）/ ``resumed``（从 paused 恢复）/
+    ``action``：``created``（新建，等待决定或明确开始）/ ``resumed``（从 paused 恢复）/
     ``existing``（这一段已经有活动，本次什么都没写）。
     """
 
@@ -160,13 +171,14 @@ class ActivityService:
         source_event_ids: list[str] | None = None,
         visibility: str = "subject_private",
         schedule_segment_id: str | None = None,
+        now: datetime | None = None,
     ) -> ActivityView:
         """新建一个活动。
 
         ``origin`` 必须如实：``simulated`` 是模拟生活（不能冒充真实经历），
         ``tool_receipt`` 是有真实回执的动作，``user_stated`` 是用户刚说的。
 
-        ``schedule_segment_id`` 只在"从新时间轴的叶段启动"时给：它让同一个段
+        ``schedule_segment_id`` 只在"从新时间轴的原安排启动"时给：它让同一个段
         的活动可以**唯一去重**（重启/重复 tick 不会各开一个）。
         """
         row = ActivityRow(
@@ -182,6 +194,8 @@ class ActivityService:
             visibility=visibility,
             schedule_segment_id=schedule_segment_id,
         )
+        if now is not None:
+            row.created_at = row.updated_at = now
         self._session.add(row)
         await self._session.flush()
         return self._view(row)
@@ -370,12 +384,35 @@ class ActivityService:
             await self._session.execute(sa.text("SELECT pg_advisory_xact_lock(hashtextextended(:key,0))"),
                                         {"key": f"activity-focus:{self._actor_id}"})
 
+    async def _pause_simulation(self, at: datetime) -> None:
+        """A new foreground receipt interrupts the scene, never a background update."""
+        from ling.domains.presence.service import PresenceService
+
+        scene = await self._session.get(SceneCommitRow, self._actor_id, populate_existing=True)
+        if not scene or not scene.activity_id or scene.origin != "simulated" or scene.committed_at > at:
+            return
+        current = await self._session.get(ActivityRow, scene.activity_id, with_for_update=True, populate_existing=True)
+        if (
+            not current or current.actor_id != self._actor_id or schedule_outcome(current) != "simulating"
+            or (current.simulation_observed_at and current.simulation_observed_at > at)
+        ):
+            return
+        scene = await self._session.get(SceneCommitRow, self._actor_id, with_for_update=True, populate_existing=True)
+        if not scene or scene.activity_id != current.id or scene.committed_at > at:
+            return
+        await self.transition(current.id, "paused", now=at, checkpoint={
+            **(current.checkpoint or {}), "reason_code": "interrupted", "closed_by": "attention_switch",
+            "paused_at": at.isoformat(),
+        })
+        await PresenceService(self._session, actor_id=self._actor_id).clear_scene(now=at)
+
     async def _switch(self, target: str, receipt_ref: str, at: datetime, *, expected: str | None = None) -> bool:
         pointer = await self._session.get(ActivityForeground, self._actor_id, populate_existing=True)
         if expected and (pointer is None or pointer.target_ref != expected):
             return False
         if pointer is not None and (pointer.observed_at > at or pointer.receipt_ref == receipt_ref):
             return False
+        await self._pause_simulation(at)
         if pointer is not None and pointer.target_ref != target and pointer.target_ref.startswith("activity:"):
             old_id = pointer.target_ref.removeprefix("activity:")
             previous = await self._session.get(ActivityRow, old_id, with_for_update=True, populate_existing=True)
@@ -412,8 +449,14 @@ class ActivityService:
     async def scheduled(self) -> list[ActivityView]:
         rows = await self._session.scalars(select(ActivityRow).where(
             ActivityRow.actor_id == self._actor_id, ActivityRow.origin == "simulated",
-            ActivityRow.state.in_(["running", "paused"]),
-        ).order_by(ActivityRow.created_at, ActivityRow.id))
+            sa.or_(
+                ActivityRow.state == "running",
+                (ActivityRow.state == "paused")
+                & ActivityRow.checkpoint["closed_by"].as_string().is_distinct_from("schedule_window")
+                & ActivityRow.checkpoint["closed_by"].as_string().is_distinct_from("attention_switch"),
+                (ActivityRow.state == "proposed") & ActivityRow.schedule_segment_id.is_not(None),
+            ),
+        ).order_by(ActivityRow.created_at, ActivityRow.id).execution_options(populate_existing=True))
         return [self._view(row) for row in rows]
 
     async def history(self, limit: int = 20, *, visibility: str | None = None) -> list[ActivityView]:
@@ -456,6 +499,9 @@ class ActivityService:
             plan_id=row.plan_id,
             visibility=str(row.visibility),
             schedule_segment_id=row.schedule_segment_id,
+            source_event_ids=tuple(row.source_event_ids or ()),
+            created_at=_utc(row.created_at),
+            simulation_observed_at=_utc(row.simulation_observed_at),
         )
 
     # ---------------------------------------------------------- 日程段边界（阶段 2）
@@ -480,6 +526,7 @@ class ActivityService:
                 )
                 .order_by(ActivityRow.created_at, ActivityRow.id)
                 .limit(1)
+                .execution_options(populate_existing=True)
             )
         ).scalar_one_or_none()
         return self._view(row) if row else None
@@ -494,13 +541,14 @@ class ActivityService:
         origin: str = "simulated",
         source_event_ids: list[str] | None = None,
         resume: bool = True,
+        offer_only: bool = False,
         now: datetime | None = None,
     ) -> SegmentStart:
         """到段边界起活动：**按 ``schedule_segment_id`` 唯一去重**。
 
         三种结果（``SegmentStart.action``）：
 
-        - ``created``：新建并直接进 ``running``；
+        - ``created``：仅投递机会时保留 ``proposed``，明确开始才进 ``running``；
         - ``resumed``：这一段之前被暂停过，边界重新到了 → 恢复 ``running``；
         - ``existing``：已经有活动（running/proposed/终态）→ 原样返回，**不**再写。
 
@@ -509,11 +557,32 @@ class ActivityService:
         所以"重启不重复"靠这把锁 + 先查后插；单进程重复 tick 一定幂等，
         多 worker 的竞态窗口被这把锁压到事务级。
         """
-        async with _SegmentLock(self._session, segment_id):
+        recurrence = next((
+            ref for ref in source_event_ids or () if isinstance(ref, str) and ref.startswith("recurrence:")
+        ), None)
+        async with _SegmentLock(self._session, recurrence or segment_id):
             existing = await self.activity_for_segment(segment_id)
+            if existing is None and offer_only:
+                # Earlier versions keyed activities by the child. A restart must not
+                # give a second chance to a different projection of the same item.
+                if recurrence:
+                    query = select(ActivityRow).where(sa.cast(ActivityRow.source_event_ids, JSONB).contains([recurrence]))
+                else:
+                    parent = aliased(ScheduleSegmentRow)
+                    query = (
+                        select(ActivityRow)
+                        .join(ScheduleSegmentRow, ScheduleSegmentRow.id == ActivityRow.schedule_segment_id)
+                        .outerjoin(parent, parent.id == ScheduleSegmentRow.parent_id)
+                        .where(sa.or_(ScheduleSegmentRow.parent_id == segment_id, parent.parent_id == segment_id))
+                    )
+                other = await self._session.scalar(query.where(
+                    ActivityRow.actor_id == self._actor_id, ActivityRow.schedule_segment_id.is_not(None),
+                ).order_by(ActivityRow.created_at, ActivityRow.id).limit(1))
+                existing = self._view(other) if other else None
             if existing is not None:
                 if (
                     resume
+                    and not offer_only
                     and existing.state == "paused"
                     and existing.origin == "simulated"
                 ):
@@ -527,9 +596,42 @@ class ActivityService:
                 visibility=visibility,
                 source_event_ids=source_event_ids,
                 schedule_segment_id=segment_id,
+                now=now,
             )
+            if offer_only:
+                return SegmentStart("created", proposed)
             running = await self.transition(proposed.activity_id, "running", now=now)
             return SegmentStart("created", running)
+
+    async def resolve_schedule_choice(
+        self, activity_id: str, *, segment_id: str, choice: str, now: datetime,
+        step_ids: tuple[str, ...] = (), simulation_action: str | None = None,
+    ) -> bool:
+        """Bind one verified decision. A handoff never claims the downstream result."""
+        row = await self._session.get(ActivityRow, activity_id, with_for_update=True, populate_existing=True)
+        if (
+            row is None or row.actor_id != self._actor_id or row.origin != "simulated"
+            or row.schedule_segment_id != segment_id or row.state not in {"proposed", "running"}
+            or schedule_choice(row) is not None
+        ):
+            return False
+        row.source_event_ids = [
+            *(row.source_event_ids or ()), f"{SCHEDULE_CHOICE}{choice}",
+            *(f"{SCHEDULE_STEP}{key}" for key in step_ids),
+        ]
+        if choice in {"simulate", "attempt"}:
+            # A pre-upgrade running row may contain a title copied by the clock.
+            row.simulation_action = simulation_action[:120] if choice == "simulate" and simulation_action else None
+            row.simulation_observed_at = None
+            if row.state == "proposed":
+                await self.transition(row.id, "running", now=now)
+            else:
+                row.started_at = now
+                row.updated_at = now
+                await self._session.flush()
+        else:
+            await self.transition(row.id, "cancelled", now=now)
+        return True
 
     async def refresh_simulation(self, activity_id: str) -> None:
         """Redact private body details and supersede any previous schedule-title observation."""
@@ -554,6 +656,9 @@ class ActivityService:
         )
         activity.simulation_action = None
         activity.simulation_observed_at = None
+        if activity.schedule_segment_id:
+            refs = [ref for ref in activity.source_event_ids or () if not str(ref).startswith(SCHEDULE_CHOICE)]
+            activity.source_event_ids = [*refs, SCHEDULE_CHOICE + ("body" if latest else "attempt")]
         if latest:
             label = {
                 "eat": "进食", "drink": "喝水", "sleep": "入睡", "rest": "小休",
@@ -576,6 +681,7 @@ class ActivityService:
 
     async def advance_simulation(
         self, segment_id: str, *, now: datetime, active: bool,
+        occurrence_end: datetime | None = None,
     ) -> str | None:
         """Persist a simulated action during a live segment and settle it at the boundary."""
         async with _SegmentLock(self._session, segment_id):
@@ -585,10 +691,10 @@ class ActivityService:
             if segment is None or segment.actor_id != self._actor_id:
                 return None
             view = await self.activity_for_segment(segment_id)
-            if view is None or view.origin != "simulated" or view.state not in {"running", "paused"}:
+            if view is None or view.origin != "simulated" or view.state not in {"proposed", "running", "paused"}:
                 return None
             row = await self._session.get(ActivityRow, view.activity_id, with_for_update=True, populate_existing=True)
-            if row is None:
+            if row is None or row.state != view.state:
                 return None
             if segment.status != "current":
                 await self.transition(
@@ -599,35 +705,34 @@ class ActivityService:
             from ling.infra.agenda_source_refs import stale_schedule_observations
 
             if await stale_schedule_observations(
-                self._session, actor_id=self._actor_id, now=now, rows=[segment],
+                self._session, actor_id=self._actor_id, now=now, rows=[segment], segment_ids=schedule_sources(row),
             ):
                 return None  # Do not turn a withdrawn description into progress or evidence.
-            if active and view.state == "running" and segment.start_at <= now < segment.end_at:
-                if view.started_at is not None and view.started_at < now and row.simulation_observed_at is None:
-                    from ling.infra.models import BodyEpisode
-
-                    # A blocked or retracted attempt cannot turn back into the planned action.
-                    if await self._session.scalar(
-                        select(BodyEpisode.id).where(
-                            BodyEpisode.activity_id == row.id, BodyEpisode.actor_id == self._actor_id,
-                        ).limit(1)
-                    ):
-                        return None
+            choice = schedule_choice(row)
+            if row.state != "running" or choice not in {"simulate", "body"}:
+                return None
+            end = occurrence_end or segment.end_at
+            if active and segment.start_at <= now < end:
+                if (
+                    choice == "simulate" and row.simulation_action and view.started_at is not None and view.started_at < now
+                    and row.simulation_observed_at is None
+                ):
                     row.simulation_observed_at = now
-                    row.simulation_action = segment.title
+                    row.updated_at = now
+                    # A later live observation witnesses participation, never the goal or an artifact.
                     await self._session.flush()
                     return "progressed"
                 return None
             if (
-                view.state == "running" and row.simulation_action and row.simulation_observed_at is not None
-                and segment.start_at <= row.simulation_observed_at < segment.end_at <= now
+                row.simulation_action and row.simulation_observed_at is not None
+                and segment.start_at <= row.simulation_observed_at < end <= now
             ):
                 await self.transition(
                     view.activity_id, "completed",
-                    completion_evidence=f"模拟生活中已进行「{row.simulation_action}」",
+                    completion_evidence=f"模拟生活中参与了「{row.simulation_action}」，未核实实际成果",
                     evidence_kind=EvidenceKind.simulated_outcome,
                     checkpoint={**view.checkpoint, "reason_code": "simulation_completed"},
-                    now=segment.end_at,
+                    now=end,
                 )
                 return "completed"
             return None
@@ -661,7 +766,10 @@ class ActivityService:
             )
             return SegmentWindowEnd("paused", SEGMENT_END_REVIEW, paused)
         if view.state == "proposed":
-            cancelled = await self.transition(view.activity_id, "cancelled", now=now)
+            await self.resolve_schedule_choice(
+                view.activity_id, segment_id=segment_id, choice="elapsed", now=now or utcnow(),
+            )
+            cancelled = await self.activity_for_segment(segment_id)
             return SegmentWindowEnd("cancelled", SEGMENT_END_REVIEW, cancelled)
         # paused / 终态：边界已处理过，不重复写（幂等）。
         return SegmentWindowEnd("noop", SEGMENT_END_REVIEW, view)

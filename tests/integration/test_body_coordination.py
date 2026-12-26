@@ -101,16 +101,36 @@ def body(db, env):
 
 
 async def record(env, aid, key, choice, result, when, generation=0):
+    from ling.domains.activity.service import ActivityService
+
     async with session_scope() as db:
+        activity = await db.get(ActivityRow, aid, with_for_update=True)
+        if activity and activity.state == "proposed":
+            await ActivityService(db, actor_id=env.settings.actor_id).transition(aid, "running", now=when)
         return await body(db, env).record(
             key=key,
             now=when,
             generation=generation,
-            segment_id="seg_qa_now",
+            segment_id=activity.schedule_segment_id if activity else "seg_qa_now",
             activity_id=aid,
             proposal=Proposal.model_validate(choice),
             result=Result.model_validate(result),
         )
+
+
+async def next_opportunity():
+    """The earlier drink is a separate action. Its remaining serving survives a new slot."""
+    from tests.integration.test_activity_boundaries import _insert_segment
+
+    now = utcnow()
+    async with session_scope() as db:
+        first = await db.get_one(ScheduleSegmentRow, "seg_qa_now")
+        end, first.end_at = first.end_at, now
+        plan = first.plan_id
+    key = await _insert_segment(plan, start_at=now, end_at=end, title="稍后继续喝水", kind="rest")
+    await worker.handle_life_tick({})
+    async with session_scope() as db:
+        return await db.scalar(select(ActivityRow.id).where(ActivityRow.schedule_segment_id == key))
 
 
 async def test_partial_replay_resume_and_correction(logged_in, monkeypatch):
@@ -155,6 +175,7 @@ async def test_new_drink_or_remainder_uses_the_selected_serving(logged_in, monke
         )
     unchanged = await state(env)
     assert unchanged["events"] == before["events"] and unchanged["water"] == before["water"]
+    aid = await next_opportunity()
     model = Model(choice, {**DONE, "portion": amount})
     await consider(env.settings, model, source_activity_id=aid, now=utcnow())
     simulation = model.inputs[-1]
@@ -173,6 +194,7 @@ async def test_the_last_sip_cannot_be_charged_twice_while_the_model_runs(logged_
     aid = await start(env, monkeypatch)
     drink = dict(action="body", kind="drink", movement="喝水")
     assert await record(env, aid, "cup", drink, {**DONE, "outcome": "partial", "portion": 99}, utcnow())
+    aid = await next_opportunity()
     choice = {**drink, "resume": "cup"}
     last = {**DONE, "portion": 1}
 

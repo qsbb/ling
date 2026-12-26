@@ -2,6 +2,7 @@
 
 from sqlalchemy import select
 
+from ling.domains.evidence_kinds import schedule_sources
 from ling.domains.intent.self_source import source_visibility
 from ling.infra.memory_privacy import active_message, open_purge_exists
 from ling.infra.models import IntentRow, Message, Window, utcnow
@@ -12,12 +13,12 @@ def _msg_id(ref):
     return value if prefix in {"msg", "message"} else None
 
 
-async def source_current(db, activity):
-    if isinstance(segment_id := getattr(activity, "schedule_segment_id", None), str):
+async def source_current(db, activity, *, now=None):
+    if refs := schedule_sources(activity):
         from ling.infra.agenda_source_refs import stale_schedule_observations
 
         if await stale_schedule_observations(
-            db, actor_id=activity.actor_id, now=utcnow(), segment_ids=[segment_id],
+            db, actor_id=activity.actor_id, now=now or utcnow(), segment_ids=refs,
         ):
             return False
     refs = {r for r in (activity.source_event_ids or []) if isinstance(r, str)}

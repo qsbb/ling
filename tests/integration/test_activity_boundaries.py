@@ -223,6 +223,15 @@ async def _tick(monkeypatch: pytest.MonkeyPatch, minute: int) -> None:
     await worker.handle_life_tick({})
 
 
+async def _choose_simulation(env: TestEnv, now: datetime) -> None:
+    from ling.kernel.independent_activity import consider
+    from tests.integration.test_work import Model
+
+    for item in await _activities():
+        if item.state == "proposed" and item.schedule_segment_id:
+            await consider(env.settings, Model({"action": "simulate"}), source_activity_id=item.id, now=now)
+
+
 # ---------------------------------------------------------------- 跑一天
 
 
@@ -235,6 +244,7 @@ async def test_full_day_only_completes_activities_with_simulated_progress(
 
     for minute in range(0, 24 * 60, 30):
         await _tick(monkeypatch, minute)
+        await _choose_simulation(web_env, _at(minute))
 
     activities = await _activities()
     by_segment = {item.schedule_segment_id: item for item in activities}
@@ -280,7 +290,9 @@ async def test_segment_start_is_deduped_across_restarts(
     await _tick(monkeypatch, 9 * 60 + 15)
     first = [item for item in await _activities() if item.schedule_segment_id == ids["work"]]
     assert len(first) == 1, f"同一段起了 {len(first)} 个活动"
-    assert first[0].state == "running"
+    assert first[0].state == "proposed" and not first[0].started_at
+    assert (await _scene(_at(9 * 60 + 15))).state == "unknown"
+    await _choose_simulation(web_env, _at(9 * 60 + 15))
 
     await _tick(monkeypatch, 9 * 60 + 16)
     await _tick(monkeypatch, 9 * 60 + 30)
@@ -319,6 +331,7 @@ async def test_segment_end_pauses_with_needs_review(
     await _seed_routine()
     ids = await _seed_day()
     await _tick(monkeypatch, 9 * 60 + 30)
+    await _choose_simulation(web_env, _at(9 * 60 + 30))
     await _tick(monkeypatch, 10 * 60 + 31)
 
     rows = [item for item in await _activities() if item.schedule_segment_id == ids["work"]]
@@ -627,6 +640,10 @@ async def test_day_of_ticks_creates_no_fact_eligible_rows(
 
     activities = await _activities()
     assert activities, "这一天一条活动都没有，用例失去意义"
+    from ling.domains.evidence_kinds import schedule_outcome
+
+    assert all(schedule_outcome(row) == "elapsed" for row in activities)
+    assert not any(row.started_at or row.simulation_action or row.completion_evidence for row in activities)
     assert [item for item in activities if is_fact_eligible(item)] == []
     async with session_scope() as session:
         rows = list((await session.execute(select(SelfExperienceRow))).scalars())

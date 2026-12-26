@@ -26,7 +26,7 @@ async def own_slot(
 ) -> Slot | None:
     """Accept only a direct outline or its structural refinements, never borrowed events."""
     current = leaf = await db.get(ScheduleSegmentRow, key, populate_existing=True)
-    if not leaf or not leaf.is_leaf:
+    if not leaf:
         return None
     plan = await db.get(DayPlanRow, leaf.plan_id, populate_existing=True)
     if not plan or plan.actor_id != actor or plan.state not in {"ready", "degraded"}:
@@ -63,11 +63,28 @@ async def can_recount(db: AsyncSession, activity: ActivityRow) -> bool:
     slot = await own_slot(db, activity.actor_id, activity.schedule_segment_id, for_contact=True)
     if not slot:
         return False
+    from ling.domains.evidence_kinds import (
+        SCHEDULE_STEP,
+        schedule_choice,
+        schedule_outcome,
+        schedule_sources,
+    )
+
+    if schedule_outcome(activity) != "simulated" or schedule_choice(activity) != "simulate":
+        return False
     segment = slot.segment
+    refs = [f"schedule_segment:{segment.id}", f"plan:{slot.plan.id}", "schedule_choice:simulate"]
+    parent = segment.id
+    for key in schedule_sources(activity)[1:]:
+        step = await own_slot(db, activity.actor_id, key, for_contact=True)
+        if not step or step.segment.parent_id != parent:
+            return False
+        refs.append(SCHEDULE_STEP + key)
+        parent = key
     # Ordinary outlines have no visibility override. Require the worker's exact
     # binding and observed place before relying on the activity's own audience.
     return (
-        activity.source_event_ids == [f"schedule_segment:{segment.id}", f"plan:{slot.plan.id}"]
+        activity.source_event_ids == refs
         and activity.place_id == segment.place_id
         and activity.simulation_action == segment.title
         and activity.simulation_observed_at is not None
@@ -77,12 +94,15 @@ async def can_recount(db: AsyncSession, activity: ActivityRow) -> bool:
 
 
 async def source_slot(db: AsyncSession, row: ActivityRow, intent: IntentRow | None) -> Slot | None:
+    from ling.domains.activity_sources import source_current
+
     if (
         not intent or intent.id != row.intent_id or row.actor_id != intent.actor_id
         or intent.window_id or intent.subject_id or intent.source_kind != "self"
         or intent.kind != "act" or row.visibility != "actor_private" or intent.visibility != "actor_private"
         or intent.source_ref is None or not intent.source_ref.startswith("segment:")
         or row.source_event_ids != [f"intent:{intent.id}", intent.source_ref]
+        or not await source_current(db, row)
     ):
         return None
     return await own_slot(db, row.actor_id, intent.source_ref.removeprefix("segment:"))

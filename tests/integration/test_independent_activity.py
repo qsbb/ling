@@ -442,7 +442,11 @@ async def test_calendar_advances_offline_and_uses_only_a_simulated_outcome(
     for index, (segment, start, end) in enumerate(segments):
         await tick(start + timedelta(minutes=1))
         running = await activities()
-        assert running[segment].state == "running", (segment, running)
+        assert running[segment].state == "proposed", (segment, running)
+        from tests.integration.test_activity_boundaries import _choose_simulation
+
+        await _choose_simulation(logged_in, start + timedelta(minutes=1))
+        assert (await activities())[segment].state == "running"
         if index < 3:
             await tick(start + timedelta(minutes=12))
         if index == 2:

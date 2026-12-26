@@ -11,6 +11,7 @@ from sqlalchemy import select
 
 from ling import worker
 from ling.api.routes import desktop
+from ling.domains.evidence_kinds import schedule_outcome
 from ling.infra.db import session_scope
 from ling.infra.models import ActivityRow, OutboxEvent, Persona, ScheduleSegmentRow
 from ling.kernel.desktop_activity import AUTONOMY_TOPIC, RECHECK_DELAY
@@ -25,7 +26,7 @@ pytestmark = pytest.mark.w0_web
 
 @pytest.mark.parametrize("outcome", [
     "verified", "rest", "chose_rest", "invalid", "revoked", "revoked_during_choice",
-    "changed_during_choice", "expired", "locked", "mismatch",
+    "changed_during_choice", "expired", "locked", "mismatch", "missing_query",
 ])
 async def test_life_worker_spends_one_grant_and_records_only_verified_activity(
     linked, monkeypatch: pytest.MonkeyPatch, outcome: str,
@@ -69,6 +70,7 @@ async def test_life_worker_spends_one_grant_and_records_only_verified_activity(
             "rest": '{"action":"write"}',
             "chose_rest": '{"action":"rest"}',
             "invalid": "我去写一段吧",
+            "missing_query": '{"action":"search"}',
         }.get(outcome, '{"action":"write"}')
         yield ModelChunk(delta=output), StreamOutcome()
         yield ModelChunk(done=True, finish_reason="stop"), StreamOutcome(text=output)
@@ -107,10 +109,13 @@ async def test_life_worker_spends_one_grant_and_records_only_verified_activity(
     assert len(calls) == 1
     state = (await owner.get(f"{PATH}/autonomy")).json()["grant"]
     decision = {
-        "rest": "queued", "chose_rest": "rest", "invalid": "pending",
+        "rest": "queued", "chose_rest": "rest", "invalid": "pending", "missing_query": "pending",
         "revoked_during_choice": "revoked", "changed_during_choice": "queued",
     }.get(outcome, "queued")
     assert state["decision"] == decision
+    async with session_scope() as session:
+        offer, = (await session.scalars(select(ActivityRow).where(ActivityRow.schedule_segment_id == ids["work"]))).all()
+        assert schedule_outcome(offer) == {"queued": "delegated", "rest": "skipped"}.get(decision, "pending")
 
     if decision != "queued":
         assert await _claim(companion) is None
@@ -173,6 +178,34 @@ async def test_life_worker_spends_one_grant_and_records_only_verified_activity(
         assert response.status_code == 200, response.text
         matching = [fact for fact in response.json()["facts"] if fact["activity_id"] == facts[0].id]
         assert len(matching) == 1 and matching[0]["kind"] == "writing"
+
+
+async def test_a_grant_with_no_calendar_scope_does_not_consume_its_choice(linked, monkeypatch):
+    owner, companion = linked
+    now = _at(10 * 60)
+    _freeze(monkeypatch, now)
+    monkeypatch.setattr(desktop, "utcnow", lambda: now)
+    ids = await _seed_day()
+    await _seed_routine()
+    async with session_scope() as db:
+        block = await db.get_one(ScheduleSegmentRow, ids["work"])
+        block.title, block.source_event_ids = "私人准备安排", ["life_calendar"]
+    request_id = str(uuid4())
+    result = await owner.put(f"{PATH}/autonomy", json={
+        "request_id": request_id, "start_at": now.isoformat(),
+        "end_at": (now + timedelta(minutes=2)).isoformat(), "text": "仅用于虚构测试的授权记录",
+    })
+    assert result.is_success
+    await companion.post(POLL, json={"ready": True})
+    await worker.handle_life_tick({})
+    await worker.handle_life_tick({})
+    async with session_scope() as db:
+        events = list(await db.scalars(select(OutboxEvent).where(OutboxEvent.topic == AUTONOMY_TOPIC)))
+        entry, = (await db.scalars(select(ActivityRow).where(ActivityRow.schedule_segment_id == ids["work"]))).all()
+        assert len(events) == 2
+        assert sum(event.payload.get("source_activity_id") == entry.id for event in events) == 1
+        device, = [event for event in events if event.payload.get("request_id") == request_id]
+        assert device.payload["segment_id"] is None and "私人准备安排" not in str(device.payload)
 
 
 @pytest.mark.parametrize("case", ["ready", "offline", "expired", "paused", "revoked", "unavailable", "stop", "rest"])

@@ -9,13 +9,14 @@ from sqlalchemy import select
 
 from ling import worker
 from ling.domains.activity.service import ActivityService
+from ling.domains.agenda.timeline import plan_day_for
 from ling.infra.db import session_scope
 from ling.infra.models import IdempotencyKey, Message, OutboxEvent, RelationshipEvent, utcnow
 from ling.kernel import independent_activity, solitude
 from ling.models.router import StreamOutcome
 from ling.ports.model import ModelChunk
 from tests.integration.test_life_model_routing import publish, target
-from tests.integration.test_life_timeline import _insert_plan, _insert_segment
+from tests.integration.test_life_timeline import TZ, _insert_plan, _insert_segment
 from tests.integration.test_relationship_reflection import _packet
 from tests.integration.test_relationship_reflection import extractor as extractor
 
@@ -38,7 +39,7 @@ async def test_role_chooses_whether_to_reconsider_and_cannot_revive_a_source(
     extractor.answer = '[{"relationship":{"view":"我愿意请她校对"}}]'
     await worker.handle_memory_extract(packet)
     now = utcnow()
-    plan_id = await _insert_plan(now.date())
+    plan_id = await _insert_plan(plan_day_for(now, TZ))
     segment_id = await _insert_segment(
         plan_id, start_at=now - timedelta(minutes=1), end_at=now + timedelta(minutes=20), title="安静独处",
     )

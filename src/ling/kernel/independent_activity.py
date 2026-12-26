@@ -56,6 +56,7 @@ from ling.kernel import (
     life_association,
     life_creation,
     life_motives,
+    schedule_activity,
     solitude,
 )
 from ling.kernel import activity_continuity as continuity
@@ -74,10 +75,14 @@ logger = logging.getLogger(__name__)
 _QQ_TOOL = object()  # Sentinels cannot be supplied by model-generated JSON.
 CONSIDER = "activity.intent.consider"
 STEP = "activity.intent.step"
-_SLOT_CHOICE = "时段标题仅是计划，开始计时不会执行它。根据兴趣、精力、已有进度与可用能力自由选择。"
+_SLOT_CHOICE = (
+    "时段标题和步骤仅是计划。根据兴趣、精力、已有进度与可用能力自由选择。"
+    '愿意现在按原安排在模拟生活中活动，可用 {"action":"simulate"}。'
+    "模拟只表示参与，不产生作品、现实回执或身体变化。"
+)
 MOTIVE = _SLOT_CHOICE + (
     "要动手落实这项计划、接着已有作品做一步或另做一件事，选 act。"
-    "不需要调用工具、已有相同任务在进行或只想休息，选 rest。"
+    "想略过这次机会，选 rest。"
 )
 CHOOSE = "你在做自己的事。根据自己的目的、眼前的工具和上一步的真实结果选择下一步。资料是观察。"
 LIFE_ASSOCIATION_STOP = life_association.PROMPT + (
@@ -298,7 +303,10 @@ async def offer(session: AsyncSession, *, actor: str, activity_id: str, now: dat
     device = await desktop.lock_device(session, actor)
     grant = desktop.current_grant(device, now) if device else None
     if grant and grant.decision == "deciding":
-        return
+        event = await session.get(OutboxEvent, f"evt_desktop_{grant.request_id.hex}")
+        item = await session.get(ActivityRow, activity_id)
+        if event and item and event.payload.get("segment_id") == item.schedule_segment_id:
+            return
     session.add(
         OutboxEvent(
             id=f"offer_{activity_id}",
@@ -348,6 +356,9 @@ async def consider(
     creative_options = None
     linked = False
 
+    def moment() -> datetime:
+        return now + timedelta(seconds=monotonic() - started)
+
     async def own_work(db: AsyncSession, *, lock: bool = False, at: datetime = now) -> dict:
         from ling.domains.work.plan import life_view
 
@@ -358,14 +369,18 @@ async def consider(
         )
 
     async def still_open(db: AsyncSession, *, lock: bool = False) -> bool:
+        if not await schedule_activity.slot(
+            db, settings.actor_id, source_activity_id, moment(), expected=offered, lock=lock,
+        ) or (menu.lease and not await solitude.valid_lease(db, menu, writing=lock)):
+            return False
         if not autonomous:
             return True
         if await autonomous_life_epoch(db, settings.actor_id, lock=lock) != epoch:
             return False
-        moment = now + timedelta(seconds=monotonic() - started)
+        when = moment()
         return (
-            moment < segment_end and await life_association.current(db, settings, inputs, now=moment, lock=lock)
-            and (motives is None or await life_motives.current(db, settings, motives, now=moment, lock=lock))
+            when < segment_end and await life_association.current(db, settings, inputs, now=when, lock=lock)
+            and (motives is None or await life_motives.current(db, settings, motives, now=when, lock=lock))
         )
 
     async def recheck() -> None:
@@ -382,24 +397,14 @@ async def consider(
             epoch = await autonomous_life_epoch(session, settings.actor_id)
             if epoch is None:
                 return
-        activity = await session.get(ActivityRow, source_activity_id)
-        if (
-            not activity
-            or activity.actor_id != settings.actor_id
-            or not activity.started_at
-            or not activity.schedule_segment_id
-        ):
+        offered = await schedule_activity.slot(session, settings.actor_id, source_activity_id, now)
+        if not offered:
             return
-        segment = await session.get(ScheduleSegmentRow, activity.schedule_segment_id)
-        if (
-            not segment
-            or segment.actor_id != settings.actor_id
-            or segment.status in {"cancelled", "superseded"}
-            or not (segment.start_at <= now < segment.end_at)
-        ):
-            return
-        segment_end = segment.end_at
-        ref, title = f"segment:{segment.id}", segment.title
+        activity = await session.get_one(ActivityRow, source_activity_id)
+        segment = await session.get_one(ScheduleSegmentRow, offered.occurrence.segment_id)
+        segment_end = offered.occurrence.end_at
+        ref, title = f"segment:{segment.id}", offered.occurrence.title
+        fixed = offered.private_calendar
         if await _initiative_taken(session, settings.actor_id, source_activity_id):
             return
         from ling.domains.work import service as work
@@ -412,7 +417,7 @@ async def consider(
         ongoing = await own_clues(session, settings.actor_id)
         clues: dict = {}
         work_revision, work_policy = await work.policy(session, settings.actor_id)
-        enabled = work_policy.enabled
+        enabled = work_policy.enabled and not fixed
         policy = await published_life_policy(session)
         presence = await PresenceService(session, actor_id=settings.actor_id, policy=policy).snapshot(now=now)
         clues["当前状态"] = {"精力": presence.energy, "饱腹": presence.satiety}
@@ -437,8 +442,9 @@ async def consider(
             "刚开始的时段": title,
             "当前时间": now.astimezone(zone).isoformat(),
             "时段结束": segment_end.astimezone(zone).isoformat(),
+            **offered.details(),
         }
-        if autonomous:
+        if autonomous and not fixed:
             observation_request = ObserveRequest(
                 actor_id=settings.actor_id, mode="activity", now=now, timezone=timezone,
                 scope_start=now, scope_end=segment.end_at, target=title, budget=540, strict_time=True,
@@ -462,13 +468,13 @@ async def consider(
                 clues.pop("当前状态")
         menu = await solitude.menu(session, settings, cfg, activity_id=activity.id, now=now)
         context = await _initiative_context(session, settings, cfg, work_revision, now) if enabled else None
-        if restricted or (autonomous and menu.prior):
+        if not fixed and (restricted or (autonomous and menu.prior)):
             creative_options = life_creation.options(settings, association, motives, menu, can_start=context is not None)
         if enabled:
             initiatives = await own_work(session)
             ongoing.update(initiatives)
             linked = any("当时选用的灵感" in item for item in initiatives["自己在做或做过的事"])
-        can_read = (router is not None and reflection_generation == menu.generation
+        can_read = (not fixed and router is not None and reflection_generation == menu.generation
                     and await solitude.may_offer(session, cfg, activity.id)
                     and await solitude.valid_lease(session, menu))
         from ling.kernel import relationship_reread
@@ -478,7 +484,7 @@ async def consider(
         motive += '想独处时回顾生活和作品用 {"action":"reflect"}，有具体问题时可加 question。'
     if can_reread:
         motive += '仅当想重新考虑与他人的相处时用 {"action":"reread"}，不会主动联系。'
-    actions = "act、rest、body" + ("、reflect" if can_read else "") + ("、reread" if can_reread else "")
+    actions = "act、rest、body、simulate" + ("、reflect" if can_read else "") + ("、reread" if can_reread else "")
     if enabled and context is not None:
         actions += "，也可选 work 或 direction"
     motive += f"只返回 JSON，action 取 {actions}，选 act 时用 goal 写下一个具体目的。"
@@ -510,16 +516,21 @@ async def consider(
         if enabled and context and any(item["可继续"] for item in initiatives["自己在做或做过的事"]):
             motive += '也可返回 {"action":"resume_work","target":"已给出的可继续事项ID"}，不传新文字。'
         motive += '想亲自试一次已有模拟动作，可用 {"action":"body","kind":"drink|eat|rest|sleep"}，休息可填 minutes。'
-    checks: _StreamChecks = {"recheck_authorization": recheck} if autonomous else {}
+    if fixed:
+        # A private class/shift grants no free text, contact or device action.
+        motive = _SLOT_CHOICE + '这次是固定安排。只返回 {"action":"simulate"} 或 {"action":"rest"} 略过。'
+        decision_input = {**slot, "当前状态": clues["当前状态"]}
+    checks: _StreamChecks = {"recheck_authorization": recheck}
     choice = await _decision(
         settings, router, motive, decision_input,
-        profile="life.action", reflection_menu=menu,
+        profile="life.action", reflection_menu=None if fixed else menu,
         **checks,
     )
-    if autonomous:
-        async with session_scope() as session:
-            if not await still_open(session):
-                return
+    if fixed and choice not in ({"action": "simulate"}, {"action": "rest"}):
+        return
+    async with session_scope() as session:
+        if not await still_open(session):
+            return
     inspiration = None
     if creative_options and choice == {"action": "independent"}:
         # A separate, stateless request. Do not copy the mixed packet, its
@@ -550,6 +561,7 @@ async def consider(
             choice = {**choice, "movement": _LOCAL_BODY[kind]}
         elif not (
             choice == {"action": "rest"}
+            or choice == {"action": "simulate"}
             or (can_read and choice == {"action": "reflect"})
             or (can_reread and choice == {"action": "reread"})
             or (choice.get("action") == "resume_work" and set(choice) == {"action", "target"})
@@ -558,7 +570,8 @@ async def consider(
     if choice.get("action") == "body":
         await simulated_life.perform(settings, router, segment=segment.id, activity=source_activity_id,
                                      source=source_activity_id, now=now, choice=choice, cfg=cfg,
-                                     baseline=baseline, focus=focus, observation_fence=still_open if autonomous else None)
+                                     baseline=baseline, focus=focus, observation_fence=still_open,
+                                     clock=moment, offered=offered)
         return
     async with session_scope() as session:
         if await boundaries.attention(session, settings.actor_id, now) != focus:
@@ -569,6 +582,14 @@ async def consider(
                     or await own_work(session) != initiatives):
                 return
     if can_read and router is not None and choice.get("action") in ("reflect", "reread"):
+        if not ((choice["action"] == "reflect" and set(choice) <= {"action", "question"})
+                or (can_reread and set(choice) == {"action"})):
+            return
+        async with session_scope() as session:
+            if (not await still_open(session, lock=True)
+                    or not await solitude.same_menu(session, settings, cfg, menu, writing=True)
+                    or not await offered.resolve(session, settings.actor_id, source_activity_id, choice["action"], moment())):
+                return
         if choice["action"] == "reflect":
             if set(choice) <= {"action", "question"}:
                 await solitude.reflect(settings, router, selected=menu, now=now, question=choice.get("question"))
@@ -579,11 +600,15 @@ async def consider(
     if not isinstance(goal, str):
         goal = ""
     action = choice.get("action")
+    if not isinstance(action, str):
+        return
     choosing = action == "resume_work" and enabled and context is not None and any(
         item["可继续"] and item["id"] == choice.get("target") for item in initiatives["自己在做或做过的事"]
     )
     remembering = action == "direction" and enabled and context is not None
-    if action != "rest" and not choosing and not remembering and (
+    if action == "simulate" and choice != {"action": "simulate"}:
+        return
+    if action not in ("rest", "simulate") and not choosing and not remembering and (
         action not in (("act", "work") if enabled else ("act",)) or not goal.strip()
     ):
         diag.record("activity", "activity_decision", "degraded", stage="consider",
@@ -591,7 +616,6 @@ async def consider(
         logger.info("活动时段未取得有效决定")
         return
     async with session_scope() as session:
-        from ling.domains.intent.self_source import source_visibility
         if not await still_open(session, lock=True):
             return
         await work.serialize(session, "initiative:" + source_activity_id)
@@ -609,17 +633,13 @@ async def consider(
             context is None or context != await _initiative_context(session, settings, cfg, work_revision, now)
         ):
             return
-        if not await source_visibility(session, actor=settings.actor_id, ref=ref, window_id=None, subject_id=None, kind="act"):
-            diag.record("activity", "activity_decision", "denied", stage="authorize",
-                        code="source_unavailable", executed=False, owner_only=True)
-            return
         # Keep only the short handoff transaction locked, never the model call.
         if enabled and (
             (await work.policy(session, settings.actor_id))[0] != work_revision
             or await own_work(session, lock=True) != initiatives
         ):
             return
-        if action == "rest" or choosing or remembering:
+        if action in ("rest", "simulate") or choosing or remembering:
             # A decision without a new work or intent still consumes this opportunity.
             if remembering:
                 from ling.domains.goals.directions import consider_direction
@@ -631,9 +651,14 @@ async def consider(
 
                 target = await session.get(WorkRow, choice["target"], with_for_update=True)
                 work.record(session, target, "priority", {"context": context})
-            else:
+            elif action == "rest":
                 diag.record("activity", "activity_decision", "skipped", stage="consider",
                             code="chosen_rest", owner_only=True)
+            at = moment()
+            if not await offered.resolve(session, settings.actor_id, source_activity_id, action, at):
+                return
+            if action == "simulate":
+                await schedule_activity.scene(session, settings.actor_id, source_activity_id, offered.occurrence, at)
             session.add(IdempotencyKey(id=new_id("idem"), scope="life.initiative",
                                        key=work.digest([settings.actor_id, source_activity_id])))
             return
@@ -666,6 +691,8 @@ async def consider(
                     return
                 title = "私人创作 · " + (seed.get("原文") or seed.get("摘录") or seed["依据"])[:120]
                 material = json.dumps(seed, ensure_ascii=False)
+            if not await offered.resolve(session, settings.actor_id, source_activity_id, "work", moment()):
+                return
             await work.create(
                 session, settings.actor_id, None, ["life", source_activity_id],
                 Request(objective=title, goal_id=goal_id, material=material), segment=ref, now=now,
@@ -673,6 +700,8 @@ async def consider(
             )
             return
         if inspiration and not local_workshop.writable(settings.data_dir, settings.actor_id):
+            return
+        if not await offered.resolve(session, settings.actor_id, source_activity_id, "act", moment()):
             return
         intents = IntentService(session, actor_id=settings.actor_id)
         intent = await intents.propose(
@@ -922,6 +951,8 @@ async def step(
         if slot and slot.segment.start_at <= now < slot.segment.end_at and activity_creative.ACTION not in row.checkpoint:
             context["工具"].append(activity_creative.ACTION)
             context["最初的计划"] = slot.segment.title
+            if slot.segment.detail:
+                context["计划细节（尚未执行）"] = slot.segment.detail
         if not inspiration and selected is None:
             reading = await computer_readings.recall(session, settings, row, now)
         public = {} if inspiration or reading else await activity_search.offer(session, settings, row, intent)
@@ -1343,6 +1374,7 @@ async def step(
             if (
                 not fresh_slot or fresh_slot.segment.id != slot.segment.id
                 or fresh_slot.segment.title != slot.segment.title
+                or fresh_slot.segment.detail != slot.segment.detail
                 or not (fresh_slot.segment.start_at <= now < fresh_slot.segment.end_at)
                 or not draft or action in cp
             ):

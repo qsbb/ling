@@ -167,17 +167,24 @@ async def _night_life(
         ActivityRow.actor_id == night.actor_id,
         ActivityRow.ended_at >= start, ActivityRow.ended_at < end,
         ActivityRow.visibility.in_(("public", "subject_private", "actor_private")),
-    ).order_by(ActivityRow.ended_at.desc(), ActivityRow.id).limit(12))
+    ).order_by(ActivityRow.ended_at.desc(), ActivityRow.id))
+    from ling.domains.activity_sources import source_current
+    from ling.domains.evidence_kinds import schedule_outcome, schedule_sources
     from ling.infra.agenda_source_refs import stale_schedule_observations
 
-    activity_rows = list(activities)
+    activity_rows = [
+        row for row in activities
+        if schedule_outcome(row) in (None, "simulated") or (
+            row.state == "cancelled" and schedule_outcome(row) == "unverified"
+        )
+    ][:12]
     revoked = await stale_schedule_observations(
         session, actor_id=night.actor_id, now=utcnow(),
-        segment_ids=[row.schedule_segment_id for row in activity_rows if row.schedule_segment_id],
+        segment_ids=[key for row in activity_rows for key in schedule_sources(row)],
     )
     for activity in activity_rows:
         evidence, details = parse_completion_evidence(activity.completion_evidence)
-        if activity.schedule_segment_id in revoked:
+        if revoked.intersection(schedule_sources(activity)) or not await source_current(session, activity):
             details = "原活动内容的依据已撤回"
         if activity.state == "completed" and evidence is not EvidenceKind.clock_only:
             entries.append(LifeReviewEntry(
@@ -185,7 +192,7 @@ async def _night_life(
             ))
         elif activity.state == "cancelled" and activity.schedule_segment_id:
             segment = await session.get(ScheduleSegmentRow, activity.schedule_segment_id)
-            if segment is not None and segment.actor_id == night.actor_id:
+            if segment is not None and segment.actor_id == night.actor_id and segment.status == "cancelled":
                 entries.append(LifeReviewEntry(
                     kind="plan", source_id=segment.id,
                     text=segment.title if segment.id not in revoked else "原安排的依据已撤回",

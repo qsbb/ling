@@ -18,6 +18,7 @@ from ling.infra.models import (
     AffectState,
     Message,
     ProactiveOpportunity,
+    SceneCommitRow,
 )
 from ling.kernel.agenda_contact_feedback import verified_contact_feedback
 from ling.kernel.materials import MaterialReader
@@ -105,6 +106,8 @@ def _sources(db: AsyncSession, settings: Settings | None) -> dict[str, Observati
         ) for row in rows if _clip(row.title, 100)]
 
     async def actual(q: ObserveRequest, keys: frozenset[str] | None = None) -> Iterable[OfferedFact]:
+        from ling.domains.evidence_kinds import schedule_outcome
+
         records = await MaterialReader(db, q).timeline(keys)
         items: list[OfferedFact] = [
             OfferedFact(
@@ -121,15 +124,25 @@ def _sources(db: AsyncSession, settings: Settings | None) -> dict[str, Observati
             ActivityRow.actor_id == q.actor_id, ActivityRow.state == "running",
             ActivityRow.visibility.in_(visibility), ActivityRow.started_at <= q.now,
         ).order_by(ActivityRow.started_at.desc(), ActivityRow.id)
-        busy_query = busy_query.limit(1) if keys is None else busy_query.where(ActivityRow.id.in_(keys))
+        if keys is not None:
+            busy_query = busy_query.where(ActivityRow.id.in_(keys))
         for busy in await db.scalars(busy_query):
             # Do not project arbitrary checkpoint keys (tool inputs, credentials or private content).
-            has_source = await source_current(db, busy)
-            description = (_clip(busy.simulation_action, 100) if has_source else "") or f"正在进行{busy.kind}"
+            outcome = schedule_outcome(busy)
+            if outcome not in {None, "simulating"} or not await source_current(db, busy, now=q.now):
+                continue
+            if outcome == "simulating":
+                scene = await db.get(SceneCommitRow, q.actor_id, populate_existing=True)
+                if (not scene or scene.activity_id != busy.id or not scene.valid_until
+                        or not scene.committed_at <= q.now < scene.valid_until):
+                    continue
+            description = _clip(busy.simulation_action, 100) or f"正在进行{busy.kind}"
             items.append(OfferedFact(
                 busy.id, q.actor_id, f"实际进行状态（{busy.origin}）", source_timestamp(busy.updated_at),
                 text=description, observed_at=busy.started_at, required=True,
             ))
+            if keys is None:
+                break
         simulated_q = select(ActivityRow).where(
             ActivityRow.actor_id == q.actor_id, ActivityRow.origin == "simulated",
             ActivityRow.state == "completed", ActivityRow.visibility.in_(visibility),
@@ -137,17 +150,25 @@ def _sources(db: AsyncSession, settings: Settings | None) -> dict[str, Observati
             ActivityRow.simulation_observed_at.is_not(None),
         ).order_by(ActivityRow.ended_at.desc(), ActivityRow.id)
         if keys is None:
-            simulated_q = simulated_q.where(ActivityRow.ended_at >= q.now - timedelta(days=3)).limit(3)
+            simulated_q = simulated_q.where(ActivityRow.ended_at >= q.now - timedelta(days=3))
         else:
             simulated_q = simulated_q.where(ActivityRow.id.in_(keys))
+        simulated_count = 0
         for activity in await db.scalars(simulated_q):
             kind, summary = parse_completion_evidence(activity.completion_evidence)
-            if kind is not EvidenceKind.simulated_outcome or not summary or not await source_current(db, activity):
+            if (
+                kind is not EvidenceKind.simulated_outcome or not summary
+                or schedule_outcome(activity) not in {None, "simulated"}
+                or not await source_current(db, activity, now=q.now)
+            ):
                 continue
             items.append(OfferedFact(
                 activity.id, q.actor_id, "已记录的模拟活动，不是现实动作", source_timestamp(activity.updated_at),
                 text=_clip(summary, 120), observed_at=activity.ended_at,
             ))
+            simulated_count += 1
+            if keys is None and simulated_count >= 3:
+                break
         return items
 
 

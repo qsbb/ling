@@ -102,11 +102,11 @@ async def _source(db, actor, now, segment_id, activity_id):
         return bool(view.sleep and view.sleep.segment_id == segment_id)
     activity = await db.get(ActivityRow, activity_id, populate_existing=True)
     return bool(
-        view.active_leaf
-        and view.active_leaf.segment_id == segment_id
+        view.occurrence
+        and view.occurrence.segment_id == segment_id
         and activity
         and activity.actor_id == actor
-        and activity.state == "running"
+        and activity.state in {"proposed", "running"}
         and activity.schedule_segment_id == segment_id
         and activity.origin == "simulated"
         and not await CalendarLineage(db, actor).activity(activity)
@@ -115,7 +115,7 @@ async def _source(db, actor, now, segment_id, activity_id):
 
 async def perform(
     settings, router, *, segment, activity, source, now, choice, cfg, baseline, focus,
-    clock=utcnow, observation_fence=None,
+    clock=utcnow, observation_fence=None, offered=None,
 ):
     from ling.kernel.independent_activity import _decision, _initiative_taken
     from ling.kernel.work import boundaries
@@ -159,7 +159,17 @@ async def perform(
             if remaining:
                 context["本次开始时的余量（整份百分比）"] = remaining
                 prompt = intake_prompt(remaining)
-    response = await _decision(settings, router, prompt, context, profile="life.action")
+    async def recheck() -> None:
+        from ling.kernel.life_association import Withdrawn
+
+        async with session_scope() as db:
+            if not await observation_fence(db):
+                raise Withdrawn
+
+    response = await _decision(
+        settings, router, prompt, context, profile="life.action",
+        **({"recheck_authorization": recheck} if observation_fence else {}),
+    )
     try:
         result = Result.model_validate(response)
     except ValidationError:
@@ -182,6 +192,8 @@ async def perform(
         if not activity:
             anchor = await db.get_one(ScheduleSegmentRow, segment)
             sleep_until = await _sleep_limit(db, actor, anchor, when)
+        elif offered and not await offered.resolve(db, actor, activity, "attempt", when):
+            return
         await Body(db, actor, cfg.persona_id, cfg.life).record(
             sleep_until=sleep_until,
             key=key,
