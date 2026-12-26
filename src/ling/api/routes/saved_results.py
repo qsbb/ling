@@ -8,7 +8,7 @@ from ling.api.errors import not_found
 from ling.api.guards import SameOriginWrite
 from ling.domains.work import grants, service
 from ling.infra.models import WorkRow, utcnow
-from ling.kernel.work import invitation
+from ling.kernel.work import invitation, invitation_context
 
 
 def private(response: Response):
@@ -88,10 +88,15 @@ async def read(
 ):
     user = auth.user
     if grant is not None:
-        async for edition, _, _ in invitation.readings(
-            db, settings, user, sid, utcnow(), target=(wid, revision, ref, grant),
+        now = utcnow()
+        async for edition, message, _ in invitation.readings(
+            db, settings, user, sid, now, target=(wid, revision, ref, grant),
         ):
-            return {"body": edition.draft.data["body"], "ref": edition.draft.seq}
+            body = edition.draft.data["body"]
+            result = {"body": body, "ref": edition.draft.seq}
+            if quote := await invitation_context.last_quote(db, message, user.subject_id, body, now):
+                result["last_quote"] = quote
+            return result
         raise not_found("作品不可用或版本已变化")
     w = await db.scalar(
         _eligible(settings.actor_id, user.subject_id, sid)

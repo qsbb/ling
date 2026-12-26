@@ -1,4 +1,4 @@
-"""Transient evidence for one private invitation decision. No reader profile or stored quotes."""
+"""Read an invitation exchange in its original chat. No reader profile or stored quotes."""
 
 from __future__ import annotations
 
@@ -58,7 +58,7 @@ async def _words(db, query):
     return msg
 
 
-def _reader_reply(at: str, text: str, body: str) -> dict[str, str | bool]:
+def _opening_quote(text: str, body: str) -> str | None:
     # The reader can edit the entire message. Only set aside a standalone
     # quotation at the start if it still matches this exact manuscript.
     if text.startswith("「"):
@@ -66,11 +66,36 @@ def _reader_reply(at: str, text: str, body: str) -> dict[str, str | bool]:
         while end > 1 and text[1:end] not in body:
             end = text.rfind("」\n", 1, end)
         if end > 1 and text[1:end].strip():
-            comment = text[end + 2:]
-            if comment.strip():
-                return {"当时": at, "引用作品后写道": comment}
-            return {"当时": at, "仅引用了原文": True}
+            return text[1:end]
+    return None
+
+
+def _reader_reply(at: str, text: str, body: str) -> dict[str, str | bool]:
+    if quote := _opening_quote(text, body):
+        comment = text[len(quote) + 3:]
+        if comment.strip():
+            return {"当时": at, "引用作品后写道": comment}
+        return {"当时": at, "仅引用了原文": True}
     return {"当时": at, "原话": text}
+
+
+def quote_position(text: str, body: str) -> tuple[int, int] | None:
+    """The reader may have selected any occurrence, even overlapping ones."""
+    if quote := _opening_quote(text, body):
+        start = body.index(quote)
+        if body.find(quote, start + 1) == -1:
+            return start, start + len(quote)
+    return None
+
+
+async def last_quote(db: AsyncSession, parent: Message, subject_id: str, body: str, now: datetime):
+    """A place to return to when the reader opens the work. No claim that anyone read it."""
+    reply = await _words(db, select(Message).where(
+        *_visible_inbound(parent.window_id, subject_id, now), Message.origin == "user_statement",
+        Message.reply_to_message_id == parent.id, Message.sequence > parent.sequence,
+        Message.created_at >= parent.created_at, Message.text.startswith("「"),
+    ).order_by(Message.sequence.desc()).limit(1))
+    return quote_position(reply.text, body) if reply else None
 
 
 async def conversation(

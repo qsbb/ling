@@ -25,7 +25,7 @@ from tests.integration.test_life_motives import _visible
 from tests.integration.test_life_phase2_simulation import ready_day
 from tests.integration.test_scheduled_contact import _clock, _rows
 from tests.integration.test_work import Model, get
-from tests.integration.test_work_invitation import Choices, _revoke, allow, listings
+from tests.integration.test_work_invitation import Choices, _revoke, allow, link, listings
 from tests.integration.test_work_invitation import edition as edition
 from tests.integration.test_work_invitation import motive_gap as motive_gap
 from tests.integration.test_work_invitation import private_days as private_days
@@ -181,6 +181,44 @@ async def test_readers_comments_stay_distinct_from_verbatim_manuscript_text(logg
     assert comment in previous.values() and passage not in str(model.prompts)
     async with session_scope() as db:
         assert (await db.get_one(Message, mid)).text == original
+
+
+async def test_reopening_locates_only_the_readers_live_quote_of_this_edition(logged_in, route, edition, monkeypatch):
+    grant = await allow(logged_in, edition, expires_at=(route.now + timedelta(days=3)).isoformat())
+    monkeypatch.setattr(worker, "_MEMORY_ROUTER", Choices("draft"))
+    await worker.handle_scheduled_contact({})
+    [entry] = await listings(logged_in)
+    url = link(edition, grant)
+    original = await listings(logged_in, url)
+    assert "last_quote" not in original
+    route.now += timedelta(hours=2)
+    _clock(monkeypatch, route.now)
+    passage = "缺口转向窗外"
+    await _web(logged_in, route, f"「{passage}」\n这句很好。", key="unrelated")
+    assert await listings(logged_in, url) == original
+    mid = await _web(logged_in, route, f"「{passage}」\n特别喜欢「转」", quote=entry["message_id"])
+    opened = await listings(logged_in, url)
+    start, end = opened["last_quote"]
+    assert opened["body"][start:end] == passage
+    assert opened == {**original, "last_quote": [start, end]} and [entry] == await listings(logged_in)
+    await _web(logged_in, route, "去散步啦。", key="later")
+    assert await listings(logged_in, url) == opened
+    async with session_scope() as db:
+        response = await db.get_one(Message, mid)
+        db.add(MemorySourceForgetMarker(message_id=mid, window_id="here", subject_id=logged_in.subject_id,
+                                        turn_id=response.turn_id, forgotten_at=route.now))
+    assert await listings(logged_in, url) == original
+    assert (await _revoke(logged_in, edition, grant)).status_code == 200
+    assert (await logged_in.client.get(url)).status_code == 404
+
+
+def test_location_requires_one_unambiguous_verbatim_passage():
+    locate = invitation_context.quote_position
+    assert locate("「星星」", "星星星") is None
+    assert locate("「星星」\n喜欢", "星星和星星") is None
+    assert locate("「星星」很亮", "星星很亮") is None
+    assert locate("「星星」\n很亮", "字句已经改了") is None
+    assert locate("「星\n星」\n很亮", "🫧雨夜星\n星。") == (3, 6)
 
 
 async def test_an_invitation_reply_must_still_be_recallable(logged_in, route, edition, monkeypatch):

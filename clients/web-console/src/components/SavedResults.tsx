@@ -10,6 +10,21 @@ type Entry = {
   invitation?: number; message_id?: string; expires_at?: string;
 };
 
+type Manuscript = { body: string; last_quote?: [number, number] };
+
+function splitQuote({ body, last_quote }: Manuscript) {
+  if (!last_quote) return;
+  // The server counts Unicode code points. JS string offsets count UTF-16 units.
+  const [start, end] = last_quote;
+  const letters = Array.from(body);
+  if (!Number.isInteger(start) || !Number.isInteger(end) || start < 0 || start >= end || end > letters.length) return;
+  return {
+    before: letters.slice(0, start).join(''),
+    quote: letters.slice(start, end).join(''),
+    after: letters.slice(end).join(''),
+  };
+}
+
 function live(item: Entry) {
   return !item.invitation || !!item.expires_at && Date.parse(item.expires_at) > Date.now();
 }
@@ -68,9 +83,12 @@ export function SavedResults({ session, direct, onReply }: {
 }) {
   const ref = useRef<HTMLDialogElement>(null);
   const manuscript = useRef<HTMLPreElement>(null);
+  const previousQuote = useRef<HTMLElement>(null);
   const [open, toggle] = useState(false);
   const [items, list] = useState<Entry[]>([]);
-  const [reading, show] = useState<{ item: Entry; body: string } | null>(null);
+  const [reading, show] = useState<{
+    item: Entry; body: string; parts?: ReturnType<typeof splitQuote>;
+  } | null>(null);
   const [confirm, ask] = useState(false);
   const [busy, pending] = useState<'reading' | 'closing' | 'quoting' | null>(null);
   const [passage, select] = useState('');
@@ -124,9 +142,9 @@ export function SavedResults({ session, direct, onReply }: {
           if (version.current === current) list(old => old.filter(i => i.id !== entry.id));
           if (entry.invitation) privateSourcesChanged();
         } else {
-          const result = await request<{ body: string }>(path + grant, { cache: 'no-store' });
+          const result = await request<Manuscript>(path + grant, { cache: 'no-store' });
           if (version.current === current) {
-            if (live(entry)) show({ item: entry, body: result.body });
+            if (live(entry)) show({ item: entry, body: result.body, parts: entry.invitation ? splitQuote(result) : undefined });
             else invalidate();
           }
         }
@@ -222,8 +240,14 @@ export function SavedResults({ session, direct, onReply }: {
         : error ? <p role="alert">作品或权限已变化，请重新打开。</p>
         : reading ? <>
           <h3>{reading.item.title}</h3>
-          {reading.item.invitation && <small>受邀阅读 · 截止 {formatDateTime(reading.item.expires_at)}</small>}
-          <pre ref={manuscript}>{reading.body}</pre>
+          {reading.item.invitation && <small className="saved-results__meta">
+            受邀阅读 · 截止 {formatDateTime(reading.item.expires_at)}
+            {reading.parts && <button type="button" className="ghost-button"
+              onClick={() => previousQuote.current?.scrollIntoView({block:'center'})}>定位上次引用</button>}
+          </small>}
+          <pre ref={manuscript}>{reading.parts
+            ? <>{reading.parts.before}<mark ref={previousQuote}>{reading.parts.quote}</mark>{reading.parts.after}</>
+            : reading.body}</pre>
           {canReply && !confirm && <div className="saved-results__passage">
             {passage ? <>
               <q>{passage}</q>

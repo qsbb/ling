@@ -7,6 +7,10 @@
 .saved-results__item { display: grid; gap: 6px; text-align: left; background: transparent; border: 0; border-top: 1px solid var(--line); padding: 14px 0; width: 100%; color: inherit; cursor: pointer; }
 .saved-results__item small { color: var(--ink-soft); }
 .saved-results > small { color: var(--ink-soft); }
+.saved-results__meta { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 4px 12px; }
+.saved-results .ghost-button { color: var(--ink-soft); }
+.saved-results .ghost-button:hover { color: var(--ink); }
+.saved-results mark { color: inherit; background: var(--accent-soft); border-bottom: 1px solid var(--accent); }
 .saved-results h3 { margin-bottom: 6px; line-height: 1.6; font-size: 16px; }
 .saved-results footer { border-top: 1px solid var(--line); padding-top: 12px; }
 .saved-results__read { align-self: flex-start; margin-block: 4px; }

@@ -80,6 +80,8 @@ LING_LIFE_MOTIVES_ENABLED=1
 
 如果回复以单独一段「原文」开头，且引文能与收到邀请的那一稿逐字对上，考虑下次邀请时只会带入你在引文后写的话。只发了引文，就只说明你引用过作品。改写过的内容和普通聊天仍按原消息处理。
 
+换设备后，用同一账号从原私聊再次打开这一稿，可以点「定位上次引用」。只有你回复这次邀请时发过的引文能在稿中唯一定位，才会标出原句。重复出现的句子不会猜位置。选中、滚动和打开页面都不会登记阅读进度，也不会替你发言。
+
 这些原话仅在记忆设置允许时提供给做决定的模型，最多各一条，额度只够一条时优先保留近况。她不会从其他私聊取用回复。关闭取阅或许可到期后，以后的作品邀请不再参考这次引用回复。起草邀请时，作品方面只提供已完成的事实和你选的摘录，标题、旧稿、全文、创作便笺和上述私聊原话不会传给措辞环节。发出前还会核对来源、收件人、勿扰、额度和新来信。
 
 在持续事项中点「撤回邀请许可」，或在取阅时点「关闭本项取阅」，确认后便会停止本次授权。到期、来源失效或撤回后，原入口不能再打开正文，已经发出的消息仍在私聊里。重新许可需要重新核对定稿。发送结果待核实时不会重复发起邀请。
@@ -218,7 +220,7 @@ LING_WORK_RUNNER_DIR=/var/lib/ling/runner-work
 | 请求 | 用途 |
 | --- | --- |
 | `GET /v1/sessions/{sid}/saved-results` | 列出本会话可取阅的定稿，不含正文。用 `?invitations_only=true` 只查邀请，`invitation` 是本次许可编号。 |
-| `GET /v1/sessions/{sid}/saved-results/{id}/{revision}/{ref}` | 使用刚读到的版本取正文。受邀作品需加 `?grant={invitation}`。 |
+| `GET /v1/sessions/{sid}/saved-results/{id}/{revision}/{ref}` | 使用刚读到的版本取正文。受邀作品需加 `?grant={invitation}`。可选的 `last_quote` 给出上次引文在正文中的起止位置，按 Unicode 码点从 0 计数，含起点、不含终点。 |
 | `POST /v1/sessions/{sid}/saved-results/{id}/{revision}/{ref}/withdraw` | 关闭本项取阅。受邀作品同样需要 `?grant={invitation}`。 |
 | `GET /v1/life/body` | 所有者查看模拟状态、设定和近期经历。 |
 | `POST /v1/life/body` | 所有者提交当前 `generation` 和 `action`。中断休息用 `interrupt`，保存设定用 `profile` 并附同名对象。清除理解用 `clear_interpretation`，撤回记录用 `withdraw`，两者都附记录编号 `event`。 |

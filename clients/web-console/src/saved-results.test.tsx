@@ -67,6 +67,44 @@ function highlight(node: Node, start: number, end: number) {
 }
 
 const body = '开场。一颗星\n在屋顶。结尾。';
+
+it('finds my last quoted lines across devices without selecting or sending them', async () => {
+  const onReply = vi.fn();
+  const text = '🫧' + body;
+  const fetch = vi.fn().mockResolvedValueOnce(Response.json([invitation]))
+    .mockResolvedValueOnce(Response.json({body:text, last_quote:[4, 11]}))
+    .mockResolvedValueOnce(Response.json([invitation]));
+  await openInvitation(fetch, onReply);
+  const locate = await screen.findByRole('button', {name:'定位上次引用'});
+  const marked = screen.getByRole('dialog').querySelector('mark')!;
+  const pre = marked.closest('pre')!;
+  expect(pre.textContent).toBe(text);
+  expect(marked.textContent).toBe('一颗星\n在屋顶');
+  marked.scrollIntoView = vi.fn();
+  fireEvent.click(locate);
+  expect(marked.scrollIntoView).toHaveBeenCalledWith(expect.objectContaining({block:'center'}));
+  expect(onReply).not.toHaveBeenCalled();
+  expect(screen.queryByText('带上选段回复')).toBeNull();
+  expect(fetch).toHaveBeenCalledTimes(2);
+  const range = document.createRange();
+  range.setStart(pre.firstChild!, 2);
+  range.setEnd(marked.firstChild!, 3);
+  window.getSelection()!.removeAllRanges();
+  window.getSelection()!.addRange(range);
+  fireEvent(document, new Event('selectionchange'));
+  fireEvent.click(screen.getByText('带上选段回复'));
+  await waitFor(() => expect(onReply.mock.calls).toEqual([['message-7', invitation.title, '开场。一颗星']]));
+});
+
+it('does not infer reading progress from an absent or out-of-bounds quotation', async () => {
+  const fetch = vi.fn().mockResolvedValueOnce(Response.json([invitation]))
+    .mockResolvedValueOnce(Response.json({body, last_quote:[0, 8000]}));
+  await openInvitation(fetch);
+  await screen.findByText(/一颗星/, {selector:'pre'});
+  expect(screen.queryByText('定位上次引用')).toBeNull();
+  expect(document.querySelector('mark')).toBeNull();
+});
+
 async function selectPassage() {
   const page = await screen.findByText(/一颗星/, {selector:'pre'});
   highlight(page.firstChild!, 3, body.indexOf('结尾'));
