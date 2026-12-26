@@ -177,16 +177,6 @@
   overflow-wrap: anywhere;
 }
 
-.tl-private {
-  margin: 0;
-  padding: 7px 10px;
-  border: 1px dashed var(--line-strong);
-  border-radius: var(--radius-sm);
-  color: var(--ink-soft);
-  font-size: 12px;
-  overflow-wrap: anywhere;
-}
-
 /* ------------------------------------------------------------------ 主体 */
 
 .tl-body {
@@ -415,11 +405,12 @@
 }
 
 /* 三态：已过去压暗，此刻给左侧实线强调，未到保持原样。 */
-.tl-item--past .tl-seg {
-  opacity: 0.55;
+.tl-item--past > .tl-seg {
+  border-color: var(--line);
 }
+.tl-item--past > .tl-seg .tl-seg__title { color: var(--ink-soft); }
 
-.tl-item--now .tl-seg {
+.tl-item--now > .tl-seg {
   border-style: dashed;
   border-left: 3px solid var(--accent);
   box-shadow: var(--shadow-card);
@@ -890,3 +881,40 @@
 .tl-private-reflection form label { flex-basis: 100%; }
 .tl-private-reflection textarea { min-width: 0; max-width: 100%; }
 .tl-reflection-actions { display: flex; flex-wrap: wrap; gap: .5rem; }
+
+.tl-item:focus, .tl-agenda-controls [tabindex="-1"]:focus {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+  border-radius: var(--radius-sm);
+}
+.tl-manage { align-self: flex-start; font-size: 13px; }
+.tl-agenda-controls [data-edit-id] small { display: block; color: var(--ink-soft); margin-bottom: 4px; }
+.tl-agenda-controls form > p { flex-basis: 100%; margin: 0; }
+
+.tl-agenda-controls [data-edit-id] {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: .5rem;
+  padding-block: .65rem;
+  border-top: 1px solid var(--line);
+  font-size: 14px;
+}
+.tl-agenda-controls form:has(> strong) {
+  align-items: end;
+  background: var(--paper-raised);
+  padding: .9rem;
+  border-radius: var(--radius-sm);
+}
+.tl-agenda-controls form > strong { flex: 1 0 100%; overflow-wrap: anywhere; }
+.tl-agenda-controls [data-edit-id] button, .tl-agenda-controls form:has(> strong) button {
+  color: var(--ink);
+  background: var(--paper);
+  padding: .38rem .66rem;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--line-strong);
+}
+.tl-agenda-controls form:has(> strong) label { gap: .35rem; font-size: 13px; }
+.tl-agenda-controls form:has(> strong) button[type="submit"] { color: var(--accent); }
+.tl-agenda-controls [role="alert"] { color: var(--danger); }

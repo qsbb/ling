@@ -104,7 +104,7 @@
 .life-day-list__line::after { content: ''; position: absolute; top: 12px; bottom: -2px; width: 1px; background: var(--line); }
 .life-day-list li:last-child .life-day-list__line::after { display: none; }
 .life-day-list__line i { z-index: 1; width: 7px; height: 7px; margin-top: 7px; border: 1px solid var(--line-strong); border-radius: 50%; background: var(--paper); }
-.life-day-list li:first-child .life-day-list__line i { border-color: var(--accent); background: var(--accent); box-shadow: 0 0 0 4px color-mix(in srgb, var(--accent) 16%, transparent); }
+.life-day-list li[data-phase="now"] .life-day-list__line i { border-color: var(--accent); background: var(--accent); box-shadow: 0 0 0 4px color-mix(in srgb, var(--accent) 16%, transparent); }
 .life-day-list li > div { display: flex; align-items: baseline; justify-content: space-between; gap: 14px; padding: 0 0 22px 9px; }
 .life-day-list strong { color: var(--ink); font-size: 15px; font-weight: 500; }
 .life-day-list li > div > span { flex: none; color: var(--ink-faint); font-size: 11px; }
@@ -655,3 +655,22 @@
 .life-today:has(.tl-gen__status[data-current="true"]) li[data-latest="true"] strong {
   color: var(--ok);
 }
+
+.life-plan-link {
+  display: inline-flex;
+  align-items: baseline;
+  max-width: 100%;
+  gap: .45rem;
+  border: 0;
+  padding: 0;
+  background: transparent;
+  color: var(--accent);
+  font: inherit;
+  text-align: left;
+  overflow-wrap: anywhere;
+  cursor: pointer;
+}
+.life-plan-link:hover strong { color: var(--accent); }
+.life-hero .life-plan-link { margin-top: 12px; font-size: 13px; }
+.life-plan-status { display: inline-block; margin-left: .6rem; font-size: 12px; color: var(--ink-soft); }
+.life-next__title { overflow-wrap: anywhere; }

@@ -902,6 +902,8 @@ describe('真实浏览器：生活时间轴与总览两块', () => {
     async (ctx) => {
       if (skip(ctx)) return;
       const life = await openRoute('/world', { width: 1440, height: 900 }, 'life-timeline');
+      expect(await life.getByTestId('tl-toggle-seg-block').getAttribute('aria-expanded')).toBe('false');
+      await life.getByTestId('tl-toggle-seg-block').click();
       await life.locator('[data-testid="tl-seg-seg-hour"]').waitFor();
       await assertNoHorizontalOverflow(life, 'life 1440', ['page', 'timeline']);
       const diagnostics = life.locator('[data-testid="tl-diagnostics"]');
@@ -919,7 +921,7 @@ describe('真实浏览器：生活时间轴与总览两块', () => {
       await diagnostics.locator('summary').click();
       await life.screenshot({ path: `${process.env.SHOTS_DIR ?? '/tmp'}/ling-life-redesign-desktop.png`, fullPage: true });
 
-      // 折叠按钮真的在（不是只有文字）且默认展开
+      // 反复展开收起时仍可查看对应步骤
       const toggle = life.locator('[data-testid="tl-toggle-seg-block"]');
       expect(await toggle.getAttribute('aria-expanded')).toBe('true');
       await toggle.click();
@@ -940,6 +942,8 @@ describe('真实浏览器：生活时间轴与总览两块', () => {
     async (ctx) => {
       if (skip(ctx)) return;
       const life = await openRoute('/world', { width: 375, height: 667 }, 'life-timeline');
+      expect(await life.getByTestId('tl-toggle-seg-block').getAttribute('aria-expanded')).toBe('false');
+      await life.getByTestId('tl-toggle-seg-block').click();
       await life.locator('[data-testid="tl-seg-seg-hour"]').waitFor();
       expect(await life.locator('[data-testid="tl-unplanned"]').innerText()).toContain('11-08 07:00');
       const widths = await assertNoHorizontalOverflow(life, 'life 375', ['page', 'timeline']);
@@ -985,7 +989,7 @@ describe('真实浏览器：手动生成日程', () => {
         ...TIMELINE, revision: 1,
         segments: [...TIMELINE.segments, {
           ...TIMELINE.segments[3]!,
-          segment_id: 'generated-reading', revision: 1, detail: '接着读上次标记的章节。',
+          segment_id: 'generated-reading', parent_id: null, revision: 1, detail: '接着读上次标记的章节。',
           title: '读一会儿书',
           display_end_at: new Date(Date.now() + 60 * 60 * 1000).toISOString(),
         }],
@@ -3341,5 +3345,60 @@ for (const width of [1440, 390]) for (const again of [false, true]) {
     await panel.locator('.work-event').filter({ hasText: again ? /已批准再次调用/ : /允许本次调用/ }).waitFor();
     expect(await panel.getByText(/已核验写入|已发送文件|再次写入/).count()).toBe(0);
     expect(await panel.evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
+  }, TIMEOUT);
+}
+
+for (const width of [375, 1440]) {
+  it(`日程主线在 ${width}px 按关联检查进展并调整未来步骤`, async ctx => {
+    if (skip(ctx)) return;
+    const page = await openRoute('/world', { width, height: 900 }, 'life-presence');
+    const patches: unknown[] = [];
+    const start = '2026-11-08T00:00:00Z', end = '2026-11-08T01:00:00Z';
+    const root = { ...TIMELINE.segments[1]!, title: '改短篇《纸船》', detail: '只改开头，结尾留给明天。' };
+    const child = { ...TIMELINE.segments[2]!, title: '核对开场对白' };
+    const progress = { ...TIMELINE.facts[1]!, schedule_segment_id: root.segment_id, schedule_outcome: 'skipped', kind: 'writing' };
+    const separate = { ...TIMELINE.facts[1]!, activity_id: 'call', kind: 'call' };
+    await page.route('**/v1/life/timeline', route => route.fulfill(json({
+      ...TIMELINE, segments: [root, child], facts: [progress, separate],
+    })));
+    await page.route('**/v1/life/agenda-controls?*', route => route.fulfill(json({
+      opportunities: [],
+      editable_segments: [{ id: child.segment_id, parent_id: root.segment_id, parent_title: root.title,
+        title: child.title, source: '角色计划', start, end, revision: 7 }],
+    })));
+    await page.route('**/v1/life/agenda-controls/segments/seg-hour', async route => {
+      patches.push(route.request().postDataJSON());
+      await route.fulfill(json({ updated: true }));
+    });
+    await page.reload();
+    const today = page.getByTestId('life-plan-list');
+    await today.getByText('本次已略过').waitFor();
+    expect(await today.getByRole('listitem').count()).toBe(1);
+    expect(await today.getByText('核对开场对白').count()).toBe(0);
+    await today.getByRole('button', {name: root.title}).click();
+    const parent = page.getByTestId('tl-seg-seg-block');
+    await parent.getByText('核对开场对白', {exact:true}).waitFor();
+    expect(await parent.getByText('接电话').count()).toBe(0);
+    expect(await page.getByTestId('tl-loose').innerText()).toContain('接电话');
+    expect(await page.getByTestId('tl-seg-seg-block').evaluate(node => node === document.activeElement)).toBe(true);
+    if (width === 375) await page.evaluate(() => { document.documentElement.dataset.theme = 'dark'; });
+    await parent.getByRole('button', { name: '调整后续步骤' }).click();
+    const panel = page.getByTestId('agenda-controls');
+    await panel.getByText('取消这一步').waitFor();
+    expect(await panel.getByText('取消安排').count()).toBe(0);
+    await panel.getByRole('button', { name: '改期' }).click();
+    const begins = panel.getByLabel('开始（Asia/Shanghai）');
+    expect(await begins.inputValue()).toBe('2026-11-08T08:00');
+    await begins.fill('2026-11-08T09:30');
+    await panel.getByRole('button', { name: '保存修改' }).click();
+    await panel.getByText('结束时间须晚于开始时间。').waitFor();
+    expect(patches).toEqual([]);
+    await begins.fill('2026-11-08T08:30');
+    expect(await panel.getByText('结束时间须晚于开始时间。').count()).toBe(0);
+    await assertNoHorizontalOverflow(page, '调整未来步骤 ' + width, ['page', 'timeline']);
+    if (process.env.SHOTS_DIR) await page.screenshot({path: `${process.env.SHOTS_DIR}/steps-${width}.png`, fullPage: true});
+    await panel.getByRole('button', { name: '保存修改' }).click();
+    await expect.poll(() => patches.length).toBe(1);
+    expect(patches[0]).toEqual({ operation: 'move', revision: 7, start: '2026-11-08T08:30:00+08:00', end });
   }, TIMEOUT);
 }

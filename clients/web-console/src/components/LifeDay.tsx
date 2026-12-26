@@ -1,5 +1,5 @@
-import { useEffect, useState } from 'react';
-import { factOriginLabel, isSummarySegment, segmentEmptyText } from '../life/timelineModel';
+import { activitySegments, dayActivities, factStateLabel, factOriginLabel, segmentEmptyText } from '../life/timelineModel';
+import { useTimelineClock } from '../life/useTimelineClock';
 import type { ActivityResponse, LifeTimelineOut, LifeTimelineSegment } from '../types';
 import {
   ScheduleHeader,
@@ -29,10 +29,9 @@ export function activityKind(kind: string): string {
 
 export function futureSegments(timeline: LifeTimelineOut, now = new Date()): LifeTimelineSegment[] {
   const time = now.getTime();
-  return timeline.segments
-    .filter(isSummarySegment)
-    .filter((segment) => new Date(segment.display_end_at).getTime() > time)
-    .sort((a, b) => a.display_start_at.localeCompare(b.display_start_at));
+  return dayActivities(timeline.segments)
+    .map(node => node.segment)
+    .filter(segment => Date.parse(segment.display_end_at) > time);
 }
 
 export function dayLabel(date: string): string {
@@ -66,50 +65,11 @@ export function LifeIllustration({ active }: { active: boolean }) {
   );
 }
 
-/**
- * 一个会"自己走"的现在。
- *
- * 页面原来只在渲染那一刻取一次 `new Date()`，所以情景到期后**不会**自己变：
- * 校验过的表现是"有效期还剩 20 秒时显示正在读书，过了 8 秒还在显示，
- * 刷新才变成未知"。这不是数据问题——接口给的 `scene_valid_until` 一直是对的，
- * 是界面没有在到期那一刻重新算。
- *
- * 这里按**最近的到期时刻**安排一次定时器：到期瞬间重算一次，然后把清理掉。
- * 不用固定间隔轮询：那种写法要么太密（每秒重绘整页），要么在到期后仍空转。
- */
-function useSceneClock(now: Date | undefined, expiries: readonly (string | null | undefined)[]): Date {
-  const fixed = now !== undefined;
-  const [tick, setTick] = useState(0);
-  // 每次 tick 重新取一次"现在"；固定 now 时直接用它。
-  const current = fixed ? now : new Date();
-
-  // 只有到期时刻的集合变化才需要重排定时器（拼成字符串作依赖，避免数组身份每次渲染都变）。
-  const expiryKey = expiries.map((value) => value ?? '').join('|');
-
-  useEffect(() => {
-    // 测试/验收钉住了 now 时，时间由外部决定，不挂定时器。
-    if (fixed) return undefined;
-    const upcoming = expiryKey
-      .split('|')
-      .filter(Boolean)
-      .map((value) => new Date(value).getTime())
-      .filter((time) => Number.isFinite(time))
-      .filter((time) => time > Date.now())
-      .sort((a, b) => a - b)[0];
-    if (upcoming === undefined) return undefined;
-    // 多等 1ms：到期时刻本身仍算有效（比较用 `>`），早一毫秒会漏掉这一帧。
-    const delay = Math.max(0, upcoming - Date.now()) + 1;
-    const timer = setTimeout(() => setTick((value) => value + 1), delay);
-    return () => clearTimeout(timer);
-  }, [fixed, expiryKey, tick]);
-
-  return current;
-}
-
 interface LifeDayProps {
   timeline: LifeTimelineOut | null;
   timelineFailed?: boolean;
   onScheduleChange?: (value: LifeTimelineOut) => void;
+  onInspect?: (segmentId: string) => void;
   /**
    * 时间轴拿不到时的兜底来源：`/v1/activity` 的 current。
    *
@@ -130,14 +90,8 @@ interface LifeDayProps {
  * 以前这一块自己按 `state === 'completed'` 另筛了一遍「今天留下的片段」，
  * 与时间线里那两处的口径都不一样——同一件事在页面上有三种说法。
  */
-export function LifeDay({ timeline, timelineFailed = false, fallbackCurrent, rest, now, onScheduleChange }: LifeDayProps) {
-  // 到期时刻跟着数据走：时间线里所有情景的有效期 + 兜底来源的那个。
-  const at = useSceneClock(
-    now,
-    // 兜底来源（`/v1/activity` 的 current）不带有效期字段，所以没有可挂的到期时刻：
-    // 那条路径上的"正在做"本来就不主张自己还在有效期内。
-    [...(timeline?.facts.map((fact) => fact.scene_valid_until) ?? []), rest?.until],
-  );
+export function LifeDay({ timeline, timelineFailed = false, fallbackCurrent, rest, now, onScheduleChange, onInspect }: LifeDayProps) {
+  const at = useTimelineClock(now, timeline, rest?.until);
   const actualRest = rest?.until && rest.mode !== 'awake' && Date.parse(rest.until) > at.valueOf() ? rest : null;
   const merged = timeline ? mergeDayTimeline(timeline) : null;
   const scene = timeline ? currentScene(timeline.facts, at) : null;
@@ -151,7 +105,9 @@ export function LifeDay({ timeline, timelineFailed = false, fallbackCurrent, res
   const headlineStart = scene ? scene.started_at : fallbackScene ? fallbackScene.started_at : null;
   const headlineUntil = scene ? scene.scene_valid_until : null;
   const origin = scene?.origin ?? fallbackScene?.origin;
-  const planned = timeline ? summarySegments(timeline) : [];
+  const planned = dayActivities(timeline?.segments ?? []);
+  const linked = scene?.schedule_segment_id && planned.find(node =>
+    activitySegments(node).some(s => s.segment_id === scene.schedule_segment_id));
   const next = timeline ? nextPlannedSegment(timeline.segments, at) : null;
   // 只数不列：内容由完整安排里那一处承担（见下面的渲染注释）。
   const recentCount = merged ? merged.records.filter((record) => !isLiveNow(record.fact, at)).length : 0;
@@ -191,6 +147,8 @@ export function LifeDay({ timeline, timelineFailed = false, fallbackCurrent, res
                   <span>情景有效至 {formatInZone(headlineUntil, timeline!.display_timezone)}</span>
                 ) : null}
               </div>
+              {linked && onInspect && <button type="button" className="life-plan-link"
+                onClick={() => onInspect(linked.segment.segment_id)}>查看关联安排 · {linked.segment.title}</button>}
               {fallbackScene?.note ? (
                 <p className="life-hero__note" data-testid="life-now-note">{fallbackScene.note}</p>
               ) : null}
@@ -229,7 +187,11 @@ export function LifeDay({ timeline, timelineFailed = false, fallbackCurrent, res
             <p className="life-day-empty" data-testid="life-day-empty">{segmentEmptyText(timeline)}</p>
           ) : (
             <ol className="life-day-list" data-testid="life-plan-list">
-              {planned.map((segment) => {
+              {planned.map((node) => {
+                const {segment} = node;
+                const records = activitySegments(node).flatMap(s => merged?.bySegment.get(s.segment_id) ?? []);
+                const latest = records.find(r => isLiveNow(r.fact, at)) ?? records.sort((a, b) =>
+                  String(b.fact.started_at).localeCompare(String(a.fact.started_at)))[0];
                 const phase = dayPhase(segment, at);
                 const night = segment.anchor_kind === 'sleep';
                 const zone = timeline.display_timezone;
@@ -237,16 +199,26 @@ export function LifeDay({ timeline, timelineFailed = false, fallbackCurrent, res
                   <li key={segment.segment_id} data-phase={phase} data-testid={`life-plan-${segment.segment_id}`}
                     data-latest={segment.plan_day === timeline.action?.plan_day && segment.source === 'model'
                       && segment.revision === timeline.revision}>
-                    <time>{night && segment.continues_from_previous_day
+                    <time>{segment.continues_from_previous_day
                       ? <>前一天<br />{formatInZone(segment.start_at, zone)}</>
                       : formatInZone(segment.display_start_at, zone)}</time>
                     <span className="life-day-list__line"><i /></span>
                     <div>
                       <div className="life-plan-copy">
-                        <strong>{night ? '预计休息' : segment.title}</strong>
+                        {onInspect ? <button type="button" className="life-plan-link"
+                          onClick={() => onInspect(segment.segment_id)}>
+                          <strong>{night ? '预计休息' : segment.title}</strong>
+                          <span aria-hidden="true">›</span>
+                        </button> : <strong>{night ? '预计休息' : segment.title}</strong>}
+                        {latest && <span className="life-plan-status">
+                          {latest.segmentId !== segment.segment_id && '步骤 · '}
+                          {latest.fact.origin === 'simulated' && (!latest.fact.schedule_outcome || latest.fact.schedule_outcome === 'simulating') && '模拟 · '}
+                          {factStateLabel(latest.fact, at)}
+                        </span>}
+                        {!latest && phase === 'now' && <span className="life-plan-status">当前计划</span>}
                         {segment.detail && <p className="life-plan-detail">{segment.detail}</p>}
                       </div>
-                      <span>{night && segment.continues_next_day
+                      <span>{segment.continues_next_day
                         ? `至次日 ${formatInZone(segment.end_at, zone)}`
                         : segment.display_end_at === timeline.display_window_end_at
                           ? '至 24:00'
@@ -304,14 +276,6 @@ function browserTimeZone(): string {
   } catch {
     return 'UTC';
   }
-}
-
-/** 首屏只列具体安排、休息和约定。 */
-function summarySegments(timeline: LifeTimelineOut): LifeTimelineSegment[] {
-  return timeline.segments
-    .filter(isSummarySegment)
-    .slice()
-    .sort((a, b) => a.display_start_at.localeCompare(b.display_start_at));
 }
 
 /** 已过去 / 此刻 / 未到，按**展示区间**判，只用于画状态。 */

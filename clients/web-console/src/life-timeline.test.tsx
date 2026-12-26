@@ -25,7 +25,6 @@ import {
   evidenceLabel,
   formatInZone,
   GenerateScheduleButton,
-  hiddenSummary,
   LifeTimeline,
   LifeTimelinePanel,
   outlineButtonLabel,
@@ -196,6 +195,7 @@ const FACTS: LifeTimelineFact[] = [
   }),
   fact('fact-observed', {
     evidence_kind: 'observed',
+    schedule_segment_id: 'seg-block',
     started_at: '2026-11-08T00:15:00Z',
     ended_at: '2026-11-08T00:30:00Z',
   }),
@@ -503,7 +503,7 @@ describe('跨午夜标记与真实起止', () => {
   it('tooltip 用真实 start_at/end_at，画位置用 display_*', () => {
     const html = renderTimeline();
     // 睡觉：真实 21:00（11-07）→ 06:00（11-08），展示日只画 00:00–06:00。
-    expect(html).toContain('真实起止 11-07 21:00–11-08 06:00');
+    expect(html).toContain('计划起止 11-07 21:00–11-08 06:00');
     expect(html).toContain('min-height:');
     // 绘制时间轴上它从 00:00 起（裁剪值），与真实起点不同。
     const night = sliceByTestId(html, 'tl-continues-from', 'span');
@@ -525,22 +525,30 @@ describe('层级折叠（parent_id）', () => {
     ]);
   });
 
-  it('父段有展开/收起按钮；默认展开，传 defaultCollapsed 后子段不再渲染', () => {
-    const expanded = renderTimeline();
+  it('父段默认收起，展开后可见下属步骤', () => {
+    const expanded = renderTimeline({}, { defaultCollapsed: [] });
     const toggle = sliceByTestId(expanded, 'tl-toggle-seg-block', 'button');
     expect(toggle).toContain('aria-expanded="true"');
     expect(expanded).toContain('data-testid="tl-seg-seg-hour"');
     expect(expanded).toContain('data-testid="tl-seg-seg-minute"');
 
-    const collapsed = renderTimeline({}, { defaultCollapsed: ['seg-block'] });
+    const collapsed = renderTimeline();
     const collapsedToggle = sliceByTestId(collapsed, 'tl-toggle-seg-block', 'button');
     expect(collapsedToggle).toContain('aria-expanded="false"');
     expect(collapsed).not.toContain('data-testid="tl-seg-seg-hour"');
     expect(collapsed).not.toContain('data-testid="tl-seg-seg-minute"');
   });
 
+  it('折叠的主活动只预告下一步，明确略过后不再建议继续', () => {
+    const parent = segment('feature', {is_leaf: false});
+    const upcoming = segment('next', {parent_id: parent.segment_id, display_start_at: '2026-11-08T00:11:00Z', title: '录音'});
+    expect(renderTimeline({segments: [parent, upcoming]})).toContain('计划下一步 · 08:11 录音');
+    const skipped = fact('skip', {schedule_segment_id: parent.segment_id, schedule_outcome: 'skipped'});
+    expect(renderTimeline({segments: [parent, upcoming], facts: [skipped]})).not.toContain('计划下一步');
+  });
+
   it('block / hour / minute 用不同的层级类名（缩进与字号在 CSS 里）', () => {
-    const html = renderTimeline();
+    const html = renderTimeline({}, {defaultCollapsed: []});
     expect(html).toContain('tl-seg--layer-block');
     expect(html).toContain('tl-seg--layer-hour');
     expect(html).toContain('tl-seg--layer-minute');
@@ -575,7 +583,7 @@ describe('已过去 / 此刻 / 未到', () => {
     expect(html).toContain('data-phase="past"');
     expect(html).toContain('data-phase="now"');
     expect(html).toContain('data-phase="upcoming"');
-    expect(html).toContain('此刻');
+    expect(html).toContain('当前计划');
   });
 });
 
@@ -694,50 +702,26 @@ describe('未来意向区', () => {
     expect(intents).not.toContain('约好');
   });
 
-  it('没有意向时也不假装有；有隐藏时用计数说明', () => {
+  it('只有可见意向参与展示，隐藏条数不改变空态', () => {
     const empty = renderTimeline({ intents: [] });
-    expect(empty).toContain('暂无意向');
-    const hidden = renderTimeline({
-      intents: [],
-      hidden_intent_count: 2,
-      has_private_content: true,
-    });
-    expect(hidden).toContain('意向 2 条');
-    expect(hidden).toContain('暂无可见意向');
+    const hidden = renderTimeline({ intents: [], hidden_intent_count: 2, has_private_content: true });
+    expect(empty).toContain('暂无可见意向');
+    expect(hidden).not.toContain('意向 2 条');
+    expect(sliceByTestId(hidden, 'tl-intents', 'section')).toBe(sliceByTestId(empty, 'tl-intents', 'section'));
   });
 });
 
-/* ---------------------------------------------------------------- 隐私 */
-
 describe('私密内容与空数组', () => {
-  it('空数组 + hidden 计数 → 说明"被隐藏"而不是"没有内容"', () => {
+  it('即使旧服务给出了隐藏计数，也不展示私密条数或据此推算空档', () => {
     const html = renderTimeline({
-      segments: [],
-      facts: [],
-      intents: [],
-      hidden_segment_count: 3,
-      hidden_fact_count: 2,
-      hidden_intent_count: 1,
-      has_private_content: true,
+      segments: [], facts: [], intents: [],
+      hidden_segment_count: 3, hidden_fact_count: 2, hidden_intent_count: 1, has_private_content: true,
+      unplanned: {
+        scope_start_at: '2026-11-07T16:00:00Z', scope_end_at: '2026-11-08T16:00:00Z',
+        periods: [{ start_at: '2026-11-08T00:30:00Z', end_at: '2026-11-08T01:00:00Z' }],
+      },
     });
-    expect(html).toContain('已隐藏私密内容');
-    expect(html).toContain('计划段 3 条');
-    expect(html).toContain('活动 2 条');
-    expect(html).toContain('意向 1 条');
-    expect(html.match(/计划段 3 条/g)).toHaveLength(1);
-    expect(html.match(/活动 2 条/g)).toHaveLength(1);
-    expect(html).not.toMatch(/受众裁决|不是没有/);
-  });
-
-  it('hiddenSummary 在没有隐藏时返回 null', () => {
-    expect(
-      hiddenSummary({
-        has_private_content: false,
-        hidden_segment_count: 0,
-        hidden_fact_count: 0,
-        hidden_intent_count: 0,
-      }),
-    ).toBeNull();
+    expect(html).not.toMatch(/已隐藏私密内容|计划段 3 条|活动 2 条|意向 1 条|已替换|tl-unplanned/);
   });
 });
 

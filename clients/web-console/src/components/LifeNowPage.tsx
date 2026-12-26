@@ -336,6 +336,8 @@ export function LifeNowPage({ onBack, liveActivity, practiceOwner = false }: {
   const tab = worldTabFromHref(href);
   const [activity, setActivity] = useState<ActivityResponse | null>(null);
   const [timeline, setTimeline] = useState<LifeTimelineOut | null>(null);
+  const fullSchedule = useRef<HTMLDetailsElement>(null);
+  const [inspected, setInspected] = useState<{ segmentId: string }>();
   const [proactiveSummary, setProactiveSummary] = useState<ProactiveResponse | null>(null);
   const [sharePrefs, setSharePrefs] = useState<RelationshipPreferences | null>(null);
   const [prefsError, setPrefsError] = useState('');
@@ -469,6 +471,10 @@ export function LifeNowPage({ onBack, liveActivity, practiceOwner = false }: {
           timeline={timeline}
           timelineFailed={timelineFailed}
           onScheduleChange={setTimeline}
+          onInspect={segmentId => {
+            if (fullSchedule.current) fullSchedule.current.open = true;
+            setInspected({segmentId});
+          }}
           rest={body.view}
           fallbackCurrent={activity?.current ?? null}
         />
@@ -494,10 +500,10 @@ export function LifeNowPage({ onBack, liveActivity, practiceOwner = false }: {
         />
 
         {timeline ? (
-          <details className="life-full-schedule" data-testid="life-full-schedule">
+          <details ref={fullSchedule} className="life-full-schedule" data-testid="life-full-schedule">
             <summary>看看完整安排</summary>
             <div className="life-full-schedule__body">
-              <LifeTimelinePanel embedded title="今天的安排" timeline={timeline} onTimelineChange={setTimeline} />
+              <LifeTimelinePanel embedded inspected={inspected} title="今天的安排" timeline={timeline} onTimelineChange={setTimeline} />
             </div>
           </details>
         ) : null}

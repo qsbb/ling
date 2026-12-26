@@ -15,6 +15,8 @@ import {
   INTENT_SOURCE_LABEL,
   activityName,
   buildSegmentTree,
+  dayActivities,
+  isActivityRecord,
   commitmentTag,
   createOutlineScheduler,
   currentScene,
@@ -22,14 +24,12 @@ import {
   evidenceLabel,
   factOriginLabel,
   factStateLabel,
-  factsForSegment,
   formatDayTimeInZone,
   formatFullDayTimeInZone,
   formatInZone,
   formatRangeInZone,
   formatRecordRange,
   formatUnplannedRange,
-  hiddenSummary,
   intentDayRange,
   intentSourceLabel,
   intentStateLabel,
@@ -75,7 +75,8 @@ import type {
   LifeTimelineOut,
   LifeTimelineSegment,
 } from '../types';
-import { AgendaControls } from './AgendaControls';
+import { AgendaControls, type SegmentAction } from './AgendaControls';
+import { useTimelineClock } from '../life/useTimelineClock';
 import { AlertIcon, ChevronIcon, RefreshIcon } from './Icons';
 import '../timeline.css';
 
@@ -100,13 +101,11 @@ export {
   evidenceLabel,
   factOriginLabel,
   factStateLabel,
-  factsForSegment,
   formatDayTimeInZone,
   formatFullDayTimeInZone,
   formatInZone,
   formatRangeInZone,
   formatRecordRange,
-  hiddenSummary,
   intentDayRange,
   intentSourceLabel,
   intentStateLabel,
@@ -157,6 +156,11 @@ interface RecordRowProps {
 
 export function RecordRow({ record, now, timeZone, timeline, loose = false, testIdPrefix }: RecordRowProps) {
   const fact = record.fact;
+  if (!isActivityRecord(fact)) {
+    return <li className="tl-check" data-testid={`tl-check-${fact.activity_id}`}>
+      {factStateLabel(fact, now)}
+    </li>;
+  }
   const live = isLiveNow(fact, now);
   const visible = visibleRange(fact, timeline);
   const shown = formatRecordRange(visible, timeZone) || '时间未知';
@@ -218,7 +222,13 @@ function SegmentFacts({
   );
 }
 
-interface SegmentRowProps {
+interface TimelineLinks {
+  inspected?: {segmentId: string};
+  segmentAction?: SegmentAction;
+  onCalendar?: () => void;
+}
+
+interface SegmentRowProps extends TimelineLinks {
   node: SegmentNode;
   depth: number;
   bySegment: ReadonlyMap<string, DayRecord[]>;
@@ -229,18 +239,30 @@ interface SegmentRowProps {
   onToggle: (segmentId: string) => void;
 }
 
-function SegmentRow({ node, depth, bySegment, now, timeZone, timeline, collapsed, onToggle }: SegmentRowProps) {
+function SegmentRow({ node, depth, bySegment, now, timeZone, timeline, collapsed, onToggle, inspected,
+  segmentAction, onCalendar }: SegmentRowProps) {
   const segment = node.segment;
   const phase = segmentPhase(segment, now);
   const ownFacts = bySegment.get(segment.segment_id) ?? [];
   const hasChildren = node.children.length > 0;
+  const nextStep = phase !== 'past' && !ownFacts.some(record =>
+    ['skipped', 'elapsed', 'delegated', 'simulated'].includes(record.fact.schedule_outcome ?? ''),
+  ) && node.children.find(child => Date.parse(child.segment.display_start_at) > now.getTime())?.segment;
   const isCollapsed = collapsed.has(segment.segment_id);
   const tag = commitmentTag(segment);
   const layer = LAYER_LABEL[segment.layer] ?? segment.layer;
+  const target = useRef<HTMLLIElement>(null);
+  useEffect(() => {
+    if (inspected?.segmentId !== segment.segment_id) return;
+    target.current?.scrollIntoView?.({ block: 'center' });
+    target.current?.focus({ preventScroll: true });
+  }, [inspected, segment.segment_id]);
+  const end = segment.display_end_at === timeline.display_window_end_at ? '24:00' : formatInZone(segment.display_end_at, timeZone);
 
   return (
     <li
       className={`tl-item tl-item--${phase}`}
+      ref={target} tabIndex={-1}
       data-testid={`tl-seg-${segment.segment_id}`}
       data-phase={phase}
       data-layer={segment.layer}
@@ -248,13 +270,13 @@ function SegmentRow({ node, depth, bySegment, now, timeZone, timeline, collapsed
     >
       <div className="tl-item__time" aria-hidden="true">
         <span>{formatInZone(segment.display_start_at, timeZone)}</span>
-        <span className="tl-item__time-end">{formatInZone(segment.display_end_at, timeZone)}</span>
+        <span className="tl-item__time-end">{end}</span>
       </div>
 
       <div
         className={`tl-seg tl-seg--plan tl-seg--layer-${segment.layer} tl-seg--${phase}`}
         style={{ minHeight: `${segmentHeightPx(segment)}px` }}
-        title={`${segment.title}｜真实起止 ${formatDayTimeInZone(segment.start_at, timeZone)}–${formatDayTimeInZone(segment.end_at, timeZone)}（${timeZone}）｜计划日 ${segment.plan_day}`}
+        title={`${segment.title}｜计划起止 ${formatDayTimeInZone(segment.start_at, timeZone)}–${formatDayTimeInZone(segment.end_at, timeZone)}（${timeZone}）｜计划日 ${segment.plan_day}`}
       >
         {segment.continues_from_previous_day ? (
           <span className="tl-seg__edge tl-seg__edge--from" data-testid="tl-continues-from">
@@ -267,27 +289,34 @@ function SegmentRow({ node, depth, bySegment, now, timeZone, timeline, collapsed
               type="button"
               className="tl-seg__toggle"
               aria-expanded={!isCollapsed}
+              aria-label={`${isCollapsed ? '展开' : '收起'}${segment.title}的步骤`}
               data-testid={`tl-toggle-${segment.segment_id}`}
               onClick={() => onToggle(segment.segment_id)}
             >
               <ChevronIcon size={13} />
-              <span>{isCollapsed ? '展开' : '收起'}</span>
+              <span>{isCollapsed ? '展开步骤' : '收起步骤'}</span>
             </button>
           ) : null}
           <span className="tl-seg__title">{segment.title}</span>
           {tag && tag !== segment.title ? <span className="tl-seg__tag">{tag}</span> : null}
-          {phase === 'now' ? <span className="tl-seg__now">{segment.anchor_kind === 'sleep' ? '当前时段' : '此刻'}</span> : null}
+          {phase === 'now' ? <span className="tl-seg__now">当前计划</span> : null}
         </div>
         {segment.detail && <p className="life-plan-detail">{segment.detail}</p>}
         <div className="tl-seg__meta">
-          <span>{layer}</span>
+          {depth > 0 && <span>{layer}</span>}
           <span>{sourceLabel(segment.source)}</span>
           <span className="tl-seg__range">
-            {segment.anchor_kind === 'sleep' && (segment.continues_next_day || segment.continues_from_previous_day)
+            {segment.continues_next_day || segment.continues_from_previous_day
               ? `${formatDayTimeInZone(segment.start_at, timeZone)}–${formatDayTimeInZone(segment.end_at, timeZone)}`
-              : formatRangeInZone(segment.display_start_at, segment.display_end_at, timeZone)}
+              : `${formatInZone(segment.display_start_at, timeZone)}–${end}`}
           </span>
         </div>
+        {nextStep && isCollapsed && <p className="life-plan-detail">
+          计划下一步 · {formatInZone(nextStep.display_start_at, timeZone)} {nextStep.title}
+        </p>}
+        {segment.managed_by === 'calendar' ? onCalendar &&
+          <button type="button" className="link-button tl-manage" onClick={onCalendar}>在月历中查看</button>
+          : segmentAction?.(segment)}
         <SegmentFacts records={ownFacts} now={now} timeZone={timeZone} timeline={timeline} />
         {segment.continues_next_day ? (
           <span className="tl-seg__edge tl-seg__edge--next" data-testid="tl-continues-next">
@@ -309,6 +338,9 @@ function SegmentRow({ node, depth, bySegment, now, timeZone, timeline, collapsed
               timeline={timeline}
               collapsed={collapsed}
               onToggle={onToggle}
+              inspected={inspected}
+              segmentAction={segmentAction}
+              onCalendar={onCalendar}
             />
           ))}
         </ol>
@@ -317,7 +349,7 @@ function SegmentRow({ node, depth, bySegment, now, timeZone, timeline, collapsed
   );
 }
 
-export interface TimelineTrackProps {
+export interface TimelineTrackProps extends TimelineLinks {
   segments: readonly LifeTimelineSegment[];
   bySegment: ReadonlyMap<string, DayRecord[]>;
   timeZone: string;
@@ -332,12 +364,21 @@ export function TimelineTrack({
   timeZone,
   timeline,
   now,
-  defaultCollapsed = [],
+  defaultCollapsed, inspected, segmentAction, onCalendar,
 }: TimelineTrackProps) {
-  const [collapsed, setCollapsed] = useState<ReadonlySet<string>>(
-    () => new Set(defaultCollapsed),
-  );
   const tree = useMemo(() => buildSegmentTree(segments), [segments]);
+  const [collapsed, setCollapsed] = useState<ReadonlySet<string>>(
+    () => new Set(defaultCollapsed ?? tree.map(node => node.segment.segment_id)),
+  );
+  useEffect(() => {
+    if (!inspected) return;
+    setCollapsed(previous => {
+      if (!previous.has(inspected.segmentId)) return previous;
+      const next = new Set(previous);
+      next.delete(inspected.segmentId);
+      return next;
+    });
+  }, [inspected]);
   const toggle = (segmentId: string) => {
     setCollapsed((current) => {
       const next = new Set(current);
@@ -359,6 +400,9 @@ export function TimelineTrack({
           timeline={timeline}
           collapsed={collapsed}
           onToggle={toggle}
+          inspected={inspected}
+          segmentAction={segmentAction}
+          onCalendar={onCalendar}
         />
       ))}
     </ol>
@@ -375,7 +419,7 @@ export function TimelineHeader({
   const copy = TIMELINE_STATE_COPY[timeline.state];
   const code = reasonCode(timeline);
   const gap = timezoneGapNote(timeline);
-  const hidden = hiddenSummary(timeline);
+  const count = dayActivities(timeline.segments).length;
   const explanation = timeline.reason_explanation ?? (
     timeline.state === 'degraded' || timeline.state === 'failed' ? '具体原因暂不明确。' : null
   );
@@ -392,7 +436,7 @@ export function TimelineHeader({
           <span className="tl-day__tz">{timeline.display_timezone}</span>
         </div>
         {timeline.state !== 'unavailable' ? (
-          <span className="tl-heading__count">{timeline.segments.length} 个可见时段</span>
+          <span className="tl-heading__count">{count} 项安排</span>
         ) : null}
       </div>
       {gap ? (
@@ -458,7 +502,7 @@ export function TimelineHeader({
               <dt>计划版本</dt>
               <dd>
                 r{timeline.revision}
-                {timeline.superseded_segment_count > 0
+                {!timeline.has_private_content && timeline.superseded_segment_count > 0
                   ? ` · 已替换 ${timeline.superseded_segment_count} 个时段`
                   : ''}
               </dd>
@@ -467,18 +511,13 @@ export function TimelineHeader({
         </div>
       </details>
 
-      {hidden ? (
-        <p className="tl-private" data-testid="tl-private">
-          {hidden}
-        </p>
-      ) : null}
     </header>
   );
 }
 
 function UnplannedPeriods({ timeline }: { timeline: LifeTimelineOut }) {
   const unplanned = timeline.unplanned;
-  if (!unplanned) return null;
+  if (!unplanned || timeline.hidden_segment_count > 0) return null;
   const timeZone = timeline.display_timezone;
   return (
     <section className="tl-unplanned" data-testid="tl-unplanned">
@@ -503,8 +542,9 @@ function UnplannedPeriods({ timeline }: { timeline: LifeTimelineOut }) {
 
 export function TimelineChecks({
   checks,
-  timeZone,
+  timeZone, now,
 }: {
+  now: Date;
   checks: readonly LifeTimelineFact[];
   timeZone: string;
 }) {
@@ -514,7 +554,7 @@ export function TimelineChecks({
       <summary>
         <span className="tl-checks__title">到时记录</span>
         <span className="tl-checks__count">{checks.length}</span>
-        <span className="tl-checks__hint">时间到了，执行情况未确认</span>
+        <span className="tl-checks__hint">执行情况未确认</span>
       </summary>
       <ul className="tl-checks__list">
         {checks.map((fact) => (
@@ -524,11 +564,13 @@ export function TimelineChecks({
             data-testid={`tl-check-${fact.activity_id}`}
             data-evidence={fact.evidence_kind}
           >
-            <span className="tl-check__time">
-              {formatRangeInZone(fact.started_at, fact.ended_at, timeZone) || '时间未知'}
-            </span>
-            <span className="tl-check__origin">{factOriginLabel(fact.origin)}</span>
-            <span className="tl-check__label">{activityName(fact.kind)}</span>
+            {fact.schedule_outcome ? <span>{factStateLabel(fact, now)}</span> : <>
+              <span className="tl-check__time">
+                {formatRangeInZone(fact.started_at, fact.ended_at, timeZone) || '时间未知'}
+              </span>
+              <span className="tl-check__origin">{factOriginLabel(fact.origin)}</span>
+              <span className="tl-check__label">{activityName(fact.kind)} · 时间到了</span>
+            </>}
           </li>
         ))}
       </ul>
@@ -538,17 +580,15 @@ export function TimelineChecks({
 
 export function IntentSection({
   intents,
-  hiddenCount,
 }: {
   intents: readonly DayIntentSummary[];
-  hiddenCount: number;
 }) {
   return (
     <section className="tl-intents" aria-label="未来 7 天的意向" data-testid="tl-intents">
       <h3 className="tl-intents__title">未来 7 天的意向</h3>
       {intents.length === 0 ? (
         <p className="tl-intents__empty">
-          {hiddenCount > 0 ? '暂无可见意向' : '暂无意向'}
+          暂无可见意向
         </p>
       ) : (
         <ul className="tl-intents__list">
@@ -611,15 +651,15 @@ export function DreamCardView({ dream }: { dream: DreamCard | null | undefined }
   );
 }
 
-export interface LifeTimelineProps {
+export interface LifeTimelineProps extends TimelineLinks {
   timeline: LifeTimelineOut;
   now?: Date;
   defaultCollapsed?: readonly string[];
   onRetry?: () => void;
 }
 
-export function LifeTimeline({ timeline, now, defaultCollapsed, onRetry }: LifeTimelineProps) {
-  const at = now ?? new Date();
+export function LifeTimeline({ timeline, now, defaultCollapsed, onRetry, ...links }: LifeTimelineProps) {
+  const at = useTimelineClock(now, timeline);
   const timeZone = timeline.display_timezone;
   const merged = mergeDayTimeline(timeline);
   return (
@@ -640,13 +680,15 @@ export function LifeTimeline({ timeline, now, defaultCollapsed, onRetry }: LifeT
                     timeZone={timeZone}
                     timeline={timeline}
                     now={at}
-                    defaultCollapsed={defaultCollapsed ?? []}
+                    key={timeline.display_date + '/' + timeline.revision}
+                    defaultCollapsed={defaultCollapsed}
+                    {...links}
                   />
                 </>
               ) : null}
               {merged.loose.length > 0 ? (
                 <section className="tl-loose" data-testid="tl-loose">
-                  <h4 className="tl-loose__title">不属于任何时段</h4>
+                  <h4 className="tl-loose__title">未关联计划的活动</h4>
                   <ul className="tl-loose__list">
                     {merged.loose.map((record) => (
                       <RecordRow
@@ -665,11 +707,8 @@ export function LifeTimeline({ timeline, now, defaultCollapsed, onRetry }: LifeT
               <UnplannedPeriods timeline={timeline} />
             </div>
           ) : null}
-          <TimelineChecks checks={merged.checks} timeZone={timeZone} />
-          <IntentSection
-            intents={timeline.intents}
-            hiddenCount={timeline.hidden_intent_count}
-          />
+          <TimelineChecks checks={merged.checks} timeZone={timeZone} now={at} />
+          <IntentSection intents={timeline.intents} />
           <DreamCardView dream={timeline.dream} />
         </>
       ) : null}
@@ -802,7 +841,8 @@ export function ScheduleHeader({timeline, heading, client = api, onChange, aslee
     : unknown ? '查看进度' : retry ? '重试提交' : verb + (later ? '明天的' : '') + '日程';
   const refreshed = !readFailed && view.phase === 'ready' && view.revision === scope.revision
     && timeline.plan_day === scope.plan_day && timeline.revision === view.revision;
-  const added = refreshed ? timeline.segments.filter(s => s.plan_day === scope.plan_day && s.revision === scope.revision && !s.anchor_kind && s.is_leaf) : [];
+  const added = refreshed ? dayActivities(timeline.segments).map(node => node.segment)
+    .filter(s => s.plan_day === scope.plan_day && s.revision === scope.revision && !s.anchor_kind) : [];
   const note = readFailed ? '未能读取最新安排，当前仍显示旧内容。' :
     added.length ? `${view.note} 本次更新包括${added.slice(0, 2).map(s => s.title).join('、')}。` : view.note;
   const error = readFailed || unknown || view.phase === 'failed' || view.phase === 'error';
@@ -831,7 +871,7 @@ export interface TimelinePanelApi extends OutlineJobApi {
   lifeTimeline(date?: string): Promise<LifeTimelineOut>;
 }
 
-export interface LifeTimelinePanelProps {
+export interface LifeTimelinePanelProps extends Pick<TimelineLinks, 'inspected' | 'onCalendar'> {
   title?: string;
   embedded?: boolean;
   client?: TimelinePanelApi;
@@ -852,7 +892,7 @@ export function LifeTimelinePanel({
   pollMs,
   maxMs,
   sleep,
-  makeRequestId,
+  makeRequestId, inspected, onCalendar,
 }: LifeTimelinePanelProps) {
   const [timeline, setTimeline] = useState<LifeTimelineOut | null>(initialTimeline);
   const [loading, setLoading] = useState(initialTimeline === null);
@@ -905,15 +945,13 @@ export function LifeTimelinePanel({
         </div>
       ) : null}
 
-      {timeline ? (
-        <>
-          <LifeTimeline timeline={timeline} onRetry={() => void load()} />
-          {client === api ? (
-            <AgendaControls key={timeline.display_date + '/' + timeline.revision} day={timeline.display_date}
-              timezone={timeline.display_timezone} onChange={() => void load()} />
-          ) : null}
-        </>
-      ) : null}
+      {timeline && (client === api ?
+        <AgendaControls key={timeline.display_date + '/' + timeline.revision} day={timeline.display_date}
+          timezone={timeline.display_timezone} onChange={() => void load()}>
+          {segmentAction => <LifeTimeline timeline={timeline} onRetry={() => void load()}
+            inspected={inspected} segmentAction={segmentAction} onCalendar={onCalendar} />}
+        </AgendaControls>
+        : <LifeTimeline timeline={timeline} onRetry={() => void load()} />)}
     </div>
   );
 }

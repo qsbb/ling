@@ -2039,6 +2039,7 @@ export type TimelineLayer = 'block' | 'hour' | 'minute';
  * 裁剪后的值当成段的真实起止，也不要用 `start_at` 反推归属日（用 `plan_day`）。
  */
 export interface LifeTimelineSegment {
+  managed_by?: 'calendar' | 'contact' | null;
   detail?: string | null;
   schema_version: string;
   segment_id: string;
@@ -2075,6 +2076,9 @@ export interface LifeTimelineSegment {
  * 此刻情景状态 unknown（过期或未提交），不要读成"她还在做"。
  */
 export interface LifeTimelineFact {
+  /** 只在双方都可见时关联，时间重叠不代表执行了计划。 */
+  schedule_segment_id?: string | null;
+  schedule_outcome?: 'pending' | 'elapsed' | 'skipped' | 'delegated' | 'simulating' | 'simulated' | 'unverified' | null;
   schema_version: string;
   activity_id: string;
   /**

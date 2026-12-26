@@ -1,6 +1,9 @@
-import { useEffect, useState, type FormEvent } from 'react';
+import { useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react';
+import type { LifeTimelineSegment } from '../types';
 import { ApiError, request } from '../api';
 import { explainError } from '../errors';
+import { formatFullDayTimeInZone } from '../life/timelineModel';
+import { practiceLocalMinute as parseLocalMinute } from '../privatePractice';
 import { memoryTabHref } from '../memory/memoryHelpers';
 import { privateSourcesChanged } from '../privateWorks';
 
@@ -11,7 +14,8 @@ type Opportunity = Entry & {
   editable: boolean;
   fixed_window?: boolean;
 };
-type Segment = Entry & { title: string; revision: number };
+type Segment = Entry & { title: string; revision: number; parent_id?: string | null; parent_title?: string | null };
+export type SegmentAction = (segment: LifeTimelineSegment) => ReactNode;
 type Controls = { opportunities: Opportunity[]; editable_segments: Segment[] };
 type Edit = { group: 'opportunities' | 'segments'; entry: Opportunity | Segment; mode: 'move' | 'correct' };
 
@@ -508,9 +512,13 @@ const label: Record<Opportunity['state'], string> = {
   delivered: '平台已送达', failed: '机会处理失败', closed: '机会已关闭',
 };
 
-export function AgendaControls({ day, timezone, onChange }: {
+export function AgendaControls({ day, timezone, onChange, children }: {
   day: string; timezone: string; onChange: () => void;
+  children?: (segmentAction?: SegmentAction) => ReactNode;
 }) {
+  const future = useRef<HTMLDetailsElement>(null);
+  const contacts = useRef<HTMLDivElement>(null);
+  const editForm = useRef<HTMLFormElement>(null);
   const [controls, setControls] = useState<{ day: string; data: Controls } | null>(null);
   const [observations, setObservations] = useState<Observations | null>(null);
   const [observationsError, setObservationsError] = useState<string | null>(null);
@@ -559,6 +567,11 @@ export function AgendaControls({ day, timezone, onChange }: {
     return () => { active = false; };
   }, [day, refresh]);
   const data = controls?.day === day ? controls.data : null;
+  useEffect(() => {
+    if (!edit) return;
+    editForm.current?.scrollIntoView?.({block: 'center'});
+    editForm.current?.querySelector('input')?.focus({preventScroll: true});
+  }, [edit]);
   const date = new Intl.DateTimeFormat('zh-CN', {
     timeZone: timezone, month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit',
   });
@@ -589,16 +602,51 @@ export function AgendaControls({ day, timezone, onChange }: {
       : { previous_start: entry.start, previous_end: entry.end };
     void mutate(`/v1/life/agenda-controls/${group}/${encodeURIComponent(entry.id)}`, 'PATCH', { ...body, ...expected });
   }
+  const local = (iso: string) => formatFullDayTimeInZone(iso, timezone).replace(' ', 'T');
   function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (!edit) return;
     const fields = new FormData(event.currentTarget);
-    change(edit.group, edit.entry, edit.mode === 'correct'
-      ? { operation: 'correct', title: fields.get('title') }
-      : { operation: 'move', start: fields.get('start'), end: fields.get('end') });
+    if (edit.mode === 'correct') {
+      change(edit.group, edit.entry, { operation: 'correct', title: fields.get('title') });
+      return;
+    }
+    // 未改动的一端保留原精度和夏令时偏移。
+    const read = (key: 'start' | 'end') => {
+      const value = String(fields.get(key));
+      return value === local(edit.entry[key]) ? edit.entry[key] : parseLocalMinute(value, timezone).iso;
+    };
+    try {
+      const start = read('start'), end = read('end');
+      if (Date.parse(start) >= Date.parse(end)) return setError('结束时间须晚于开始时间。');
+      change(edit.group, edit.entry, { operation: 'move', start, end });
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : '请核对开始和结束时间。');
+    }
   }
-  if (!data) return error ? <p role="alert">{error}</p> : null;
-  return (
+  function reveal(element?: HTMLElement | null) {
+    element?.scrollIntoView?.({ block: 'center' });
+    element?.focus({preventScroll: true});
+  }
+  const segmentAction: SegmentAction = segment => {
+    if (!data) return null;
+    if (segment.managed_by === 'contact') {
+      return data.opportunities.length ? <button type="button" className="link-button tl-manage"
+        onClick={() => reveal(contacts.current)}>查看联系机会</button> : null;
+    }
+    const direct = data.editable_segments.find(item => item.id === segment.segment_id);
+    const item = direct ?? data.editable_segments.find(item => item.parent_id === segment.segment_id);
+    if (!item) return null;
+    return <button type="button" className="link-button tl-manage" onClick={() => {
+      if (!future.current) return;
+      future.current.open = true;
+      const entries = future.current.querySelectorAll<HTMLElement>('[data-edit-id]');
+      reveal(Array.from(entries).find(element => element.dataset.editId === item.id));
+    }}>{direct ? item.parent_id ? '调整这一步' : '调整这项安排' : '调整后续步骤'}</button>;
+  };
+  return <>
+    {children?.(data ? segmentAction : undefined)}
+    {!data ? error && <p role="alert">{error}</p> :
     <section data-testid="agenda-controls" aria-label="日程管理" className="tl-agenda-controls">
       {observations ? (
         <button type="button" disabled={busy} className="button button--small" onClick={() =>
@@ -616,11 +664,12 @@ export function AgendaControls({ day, timezone, onChange }: {
           {observations.autonomous_paused ? '恢复自主生活' : '暂停自主生活'}
         </button>
       ) : observations?.autonomous_life_enabled === false ? <p>自主生活当前未启用。</p> : null}
-      {error ? <p role="alert">{error}</p> : null}
+      {!edit && error ? <p role="alert">{error}</p> : null}
       <ReflectionControls timezone={timezone} />
       <MotiveControls timezone={timezone} paused={observations?.autonomous_paused} />
       <ObservationControls state={observations} loadError={observationsError} busy={busy}
         changed={() => bump(old => old + 1)} />
+      {data.opportunities.length > 0 && <div ref={contacts} tabIndex={-1}>
       {(['consider', 'unknown', 'sent', 'delivered', 'failed', 'closed'] as const).map((state) => {
         const items = data.opportunities.filter((item) => item.state === state);
         return items.length ? (
@@ -639,33 +688,40 @@ export function AgendaControls({ day, timezone, onChange }: {
           </section>
         ) : null;
       })}
+      </div>}
       {data.editable_segments.length ? (
-        <details>
+        <details ref={future}>
           <summary>管理未来安排</summary>
           <ul>{data.editable_segments.map((item) => (
-            <li key={item.id}>
-              <span>{item.title} · {range(item)} · 来源：{item.source}</span>
+            <li key={item.id} data-edit-id={item.id} tabIndex={-1}>
+              <span>{item.parent_title && <small>{item.parent_title} · 仅调整尚未开始的步骤</small>}
+                {item.title} · {range(item)} · {item.source}</span>
               <span>
                 <button type="button" disabled={busy} onClick={() => setEdit({ group: 'segments', entry: item, mode: 'correct' })}>纠正标题</button>
                 <button type="button" disabled={busy} onClick={() => setEdit({ group: 'segments', entry: item, mode: 'move' })}>改期</button>
-                <button type="button" disabled={busy} onClick={() => change('segments', item, { operation: 'cancel' })}>取消安排</button>
+                <button type="button" disabled={busy} onClick={() => change('segments', item, { operation: 'cancel' })}>{item.parent_id ? '取消这一步' : '取消安排'}</button>
               </span>
             </li>
           ))}</ul>
         </details>
       ) : null}
       {edit ? (
-        <form onSubmit={submit} key={`${edit.mode}:${edit.entry.id}`}>
+        <form ref={editForm} onInput={() => setError(null)} onSubmit={submit} key={`${edit.mode}:${edit.entry.id}`}>
+          <strong>{'title' in edit.entry ? edit.entry.title : edit.entry.label}</strong>
+          {'parent_id' in edit.entry && edit.entry.parent_id && <p>
+            这一步只能在「{edit.entry.parent_title || '原安排'}」内调整，已开始的部分会保留。
+          </p>}
           {edit.mode === 'correct' && 'title' in edit.entry
-            ? <label>正确标题 <input name="title" defaultValue={edit.entry.title} maxLength={120} required /></label>
+            ? <label>正确标题 <input name="title" className="field__input" defaultValue={edit.entry.title} maxLength={120} required /></label>
             : <>
-              <label>开始（含时区偏移） <input name="start" defaultValue={edit.entry.start} required /></label>
-              <label>结束（含时区偏移） <input name="end" defaultValue={edit.entry.end} required /></label>
+              <label>开始（{timezone}）<input name="start" className="field__input" type="datetime-local" defaultValue={local(edit.entry.start)} required /></label>
+              <label>结束（{timezone}）<input name="end" className="field__input" type="datetime-local" defaultValue={local(edit.entry.end)} required /></label>
             </>}
+          {error && <p role="alert">{error}</p>}
           <button type="submit" disabled={busy}>保存修改</button>
           <button type="button" onClick={() => setEdit(null)}>关闭编辑</button>
         </form>
       ) : null}
-    </section>
-  );
+    </section>}
+  </>;
 }

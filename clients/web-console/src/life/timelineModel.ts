@@ -142,57 +142,38 @@ export interface SegmentNode {
 }
 
 export function buildSegmentTree(segments: readonly LifeTimelineSegment[]): SegmentNode[] {
-  const byId = new Map(segments.map((segment) => [segment.segment_id, segment]));
-  const nodes = new Map<string, SegmentNode>(
-    segments.map((segment) => [segment.segment_id, { segment, children: [] }]),
-  );
-  const roots: SegmentNode[] = [];
+  const nodes = new Map<string, SegmentNode>();
   for (const segment of segments) {
-    const node = nodes.get(segment.segment_id);
-    if (!node) continue;
-    const parentId = segment.parent_id;
-    const parent = parentId ? nodes.get(parentId) : undefined;
-    if (parent && parentId && byId.has(parentId) && parentId !== segment.segment_id) {
-      parent.children.push(node);
-    } else {
-      roots.push(node);
-    }
+    if (segment.status === 'current') nodes.set(segment.segment_id, { segment, children: [] });
+  }
+  const roots: SegmentNode[] = [];
+  for (const node of nodes.values()) {
+    const { parent_id, plan_id } = node.segment;
+    const parent = parent_id && nodes.get(parent_id);
+    if (parent && parent !== node && parent.segment.plan_id === plan_id) parent.children.push(node);
+    else roots.push(node);
   }
   const byTime = (a: SegmentNode, b: SegmentNode) =>
-    a.segment.display_start_at.localeCompare(b.segment.display_start_at) ||
-    a.segment.display_end_at.localeCompare(b.segment.display_end_at) ||
-    a.segment.segment_id.localeCompare(b.segment.segment_id);
+    Date.parse(a.segment.display_start_at) - Date.parse(b.segment.display_start_at) ||
+    Date.parse(a.segment.display_end_at) - Date.parse(b.segment.display_end_at);
   roots.sort(byTime);
   for (const node of nodes.values()) node.children.sort(byTime);
   return roots;
 }
 
-function overlaps(
-  startIso: string | null,
-  endIso: string | null,
-  start: string,
-  end: string,
-): boolean {
-  const factStart = toDate(startIso);
-  const segStart = toDate(start);
-  const segEnd = toDate(end);
-  if (!segStart || !segEnd || !factStart) return false;
-  const factEnd = toDate(endIso) ?? new Date();
-  return factStart.getTime() < segEnd.getTime() && factEnd.getTime() > segStart.getTime();
+/** 只在可见的父子关系内收拢步骤，同名、同时的其他安排各自保留。 */
+export function dayActivities(segments: readonly LifeTimelineSegment[]): SegmentNode[] {
+  return buildSegmentTree(segments).filter(({segment, children}) =>
+    children.length || segment.is_leaf || segment.anchor_kind || segment.commitment_level === 'confirmed');
 }
 
-export function factsForSegment(
-  facts: readonly LifeTimelineFact[],
-  segment: LifeTimelineSegment,
-  children: readonly LifeTimelineSegment[] = [],
-): LifeTimelineFact[] {
-  return facts.filter(
-    (fact) =>
-      overlaps(fact.started_at, fact.ended_at, segment.display_start_at, segment.display_end_at) &&
-      !children.some((child) =>
-        overlaps(fact.started_at, fact.ended_at, child.display_start_at, child.display_end_at),
-      ),
-  );
+export function activitySegments(node: SegmentNode): LifeTimelineSegment[] {
+  return [node.segment, ...node.children.flatMap(activitySegments)];
+}
+
+export function isActivityRecord(fact: LifeTimelineFact): boolean {
+  if (fact.schedule_outcome) return ['simulating', 'simulated'].includes(fact.schedule_outcome);
+  return fact.evidence_kind !== 'clock_only';
 }
 
 export interface DayRecord {
@@ -288,47 +269,27 @@ export function mergeDayTimeline(
   timeline: Pick<LifeTimelineOut, 'segments' | 'facts'>,
 ): DayTimeline {
   const checks: LifeTimelineFact[] = [];
-  const leaves = timeline.segments.filter(
-    (segment) => segment.status === 'current' && segment.is_leaf,
-  );
-
+  const visible = new Set(timeline.segments.filter(s => s.status === 'current').map(s => s.segment_id));
+  const seen = new Set<string>();
   const records: DayRecord[] = [];
   const bySegment = new Map<string, DayRecord[]>();
   const loose: DayRecord[] = [];
 
   for (const fact of timeline.facts) {
-    if (fact.evidence_kind === 'clock_only') {
+    if (seen.has(fact.activity_id)) continue;
+    seen.add(fact.activity_id);
+    const id = fact.schedule_segment_id;
+    const segmentId = id && visible.has(id) ? id : null;
+    const record = { fact, segmentId };
+    if (isActivityRecord(fact)) records.push(record);
+    else if (!segmentId || !fact.schedule_outcome) {
       checks.push(fact);
       continue;
     }
-    const start = toDate(fact.started_at);
-    let host: LifeTimelineSegment | null = null;
-    if (start) {
-      host =
-        leaves.find((segment) => {
-          const from = toDate(segment.display_start_at);
-          const to = toDate(segment.display_end_at);
-          return Boolean(from && to && from.getTime() <= start.getTime() && start.getTime() < to.getTime());
-        }) ?? null;
-      if (!host) {
-        const end = toDate(fact.ended_at) ?? start;
-        const reach = Math.max(end.getTime(), start.getTime() + 1);
-        host =
-          leaves
-            .filter((segment) => {
-              const from = toDate(segment.display_start_at);
-              const to = toDate(segment.display_end_at);
-              return Boolean(from && to && from.getTime() < reach && to.getTime() > start.getTime());
-            })
-            .sort((a, b) => a.display_start_at.localeCompare(b.display_start_at))[0] ?? null;
-      }
-    }
-    const record: DayRecord = { fact, segmentId: host ? host.segment_id : null };
-    records.push(record);
-    if (host) {
-      const bucket = bySegment.get(host.segment_id);
+    if (segmentId) {
+      const bucket = bySegment.get(segmentId);
       if (bucket) bucket.push(record);
-      else bySegment.set(host.segment_id, [record]);
+      else bySegment.set(segmentId, [record]);
     } else {
       loose.push(record);
     }
@@ -347,28 +308,13 @@ export function currentScene(
   return facts.find((fact) => isLiveNow(fact, now)) ?? null;
 }
 
-// 与总览相同，固定休息和约定本身就是时段。不能把普通父项当作可见子项。
-export function isSummarySegment(segment: LifeTimelineSegment): boolean {
-  return segment.status === 'current' && (
-    segment.is_leaf || segment.anchor_kind === 'sleep' || segment.anchor_kind === 'commitment' ||
-    (!segment.anchor_kind && segment.commitment_level === 'confirmed')
-  );
-}
-
 export function nextPlannedSegment(
   segments: readonly LifeTimelineSegment[],
   now: Date,
 ): LifeTimelineSegment | null {
-  const nowMs = now.getTime();
-  return (
-    segments
-      .filter(isSummarySegment)
-      .filter((segment) => {
-        const start = toDate(segment.display_start_at);
-        return Boolean(start && start.getTime() > nowMs);
-      })
-      .sort((a, b) => a.display_start_at.localeCompare(b.display_start_at))[0] ?? null
-  );
+  return dayActivities(segments).find(({segment}) =>
+    Date.parse(segment.display_start_at) > now.getTime(),
+  )?.segment ?? null;
 }
 
 export function formatRecordRange(visible: VisibleRange, timeZone: string): string {
@@ -379,7 +325,7 @@ export function formatRecordRange(visible: VisibleRange, timeZone: string): stri
 }
 
 export function isLiveNow(fact: LifeTimelineFact, now: Date): boolean {
-  if (fact.state !== 'running' || fact.evidence_kind === 'clock_only') return false;
+  if (fact.state !== 'running' || !isActivityRecord(fact) || fact.schedule_outcome === 'simulated') return false;
   const until = toDate(fact.scene_valid_until);
   return Boolean(until && until.getTime() > now.getTime());
 }
@@ -400,12 +346,24 @@ export function evidenceLabel(evidenceKind: string): string {
 }
 
 export function factStateLabel(fact: LifeTimelineFact, now: Date): string {
+  switch (fact.schedule_outcome) {
+    case 'pending': return '等待选择';
+    case 'skipped': return '本次已略过';
+    case 'elapsed': return '时段已过，执行未确认';
+    case 'delegated': return '另选了行动，结果另记';
+    case 'unverified': return '进度待核实';
+    case 'simulated': return '模拟活动已完成';
+  }
+  if (fact.state === 'paused') return '已暂停';
+  if (fact.state === 'failed') return '未完成';
   if (fact.state === 'running') return isLiveNow(fact, now) ? '进行中' : '记录在此停下';
   if (fact.state === 'cancelled') return '已取消';
   return evidenceLabel(fact.evidence_kind);
 }
 
 export function commitmentTag(segment: LifeTimelineSegment): string | null {
+  if (segment.managed_by === 'calendar') return '固定日程';
+  if (segment.managed_by === 'contact') return '联系机会';
   if (segment.anchor_kind === 'commitment') {
     return segment.commitment_level === 'confirmed' ? '已约好' : '固定时段（未确认）';
   }
@@ -415,13 +373,14 @@ export function commitmentTag(segment: LifeTimelineSegment): string | null {
 }
 
 export const LAYER_LABEL: Record<string, string> = {
-  block: '大块',
-  hour: '小时',
-  minute: '分钟',
+  block: '安排',
+  hour: '步骤',
+  minute: '细节',
 };
 
 const SOURCE_LABEL: Record<string, string> = {
-  model: '模型排的',
+  model: '角色计划',
+  calendar: '来自月历',
   rule: '规则排的',
   baseline: '日常作息',
   user: '你定的',
@@ -525,24 +484,9 @@ export function dreamView(dream: DreamCard | null | undefined): DreamView {
   return dream.restricted ? 'restricted' : 'content';
 }
 
-export function hiddenSummary(
-  timeline: Pick<
-    LifeTimelineOut,
-    'has_private_content' | 'hidden_segment_count' | 'hidden_fact_count' | 'hidden_intent_count'
-  >,
-): string | null {
-  if (!timeline.has_private_content) return null;
-  const parts: string[] = [];
-  if (timeline.hidden_segment_count > 0) parts.push(`计划段 ${timeline.hidden_segment_count} 条`);
-  if (timeline.hidden_fact_count > 0) parts.push(`活动 ${timeline.hidden_fact_count} 条`);
-  if (timeline.hidden_intent_count > 0) parts.push(`意向 ${timeline.hidden_intent_count} 条`);
-  return parts.length ? `已隐藏私密内容 · ${parts.join('、')}` : '部分私密内容已隐藏';
-}
-
 export function segmentEmptyText(
   timeline: Pick<LifeTimelineOut, 'state' | 'hidden_segment_count'>,
 ): string {
-  if (timeline.hidden_segment_count > 0) return '暂无可见时段';
   if (timeline.state === 'ready') return '日程已生成，暂无可见时段';
   return TIMELINE_STATE_COPY[timeline.state].label;
 }

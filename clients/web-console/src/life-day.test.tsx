@@ -249,14 +249,14 @@ describe('合并视图：每条活动只出现一次', () => {
       display_start_at: '2026-11-08T01:00:00Z', display_end_at: '2026-11-08T02:00:00Z',
     });
     const straddle = fact({
-      activity_id: 'straddle', kind: 'meal', started_at: '2026-11-08T00:50:00Z',
+      activity_id: 'straddle', schedule_segment_id: 'right', kind: 'meal', started_at: '2026-11-08T00:50:00Z',
       ended_at: '2026-11-08T01:10:00Z',
     });
     const merged = mergeDayTimeline({ segments: [left, right], facts: [straddle] });
     expect(merged.records).toHaveLength(1);
-    // 落在包含**开始时刻**的那一段（left），不是两段都挂。
-    expect(merged.bySegment.get('left')?.map((r) => r.fact.activity_id)).toEqual(['straddle']);
-    expect(merged.bySegment.get('right')).toBeUndefined();
+    // 开始时刻落在 left，只有 right 与记录有明确关联。
+    expect(merged.bySegment.get('right')?.map((r) => r.fact.activity_id)).toEqual(['straddle']);
+    expect(merged.bySegment.get('left')).toBeUndefined();
   });
 
   /**
@@ -341,7 +341,7 @@ describe('合并视图：每条活动只出现一次', () => {
       display_start_at: '2026-11-08T00:30:00Z', display_end_at: '2026-11-08T03:00:00Z',
     });
     const inside = fact({
-      activity_id: 'inside', kind: 'writing',
+      activity_id: 'inside', schedule_segment_id: 'left2', kind: 'writing',
       started_at: '2026-11-08T00:40:00Z', ended_at: '2026-11-08T00:50:00Z',
     });
     const merged = mergeDayTimeline({ segments: [left, right], facts: [inside] });
@@ -457,5 +457,65 @@ describe('来源与类型都不露内部代码', () => {
   it('未知来源显示「其他来源」而不是原值', () => {
     expect(factOriginLabel('weird_origin')).toBe('其他来源');
     expect(factOriginLabel('')).toBe('来源未标注');
+  });
+});
+
+describe('每日日程按事情聚合', () => {
+  const root = segment({ segment_id: 'story', title: '改纸船', is_leaf: false,
+    detail: '只改开头，保留结尾。', layer: 'block' });
+  const step = segment({ segment_id: 'step', parent_id: 'story', title: '打开前一版',
+    display_start_at: '2026-11-08T00:35:00Z' });
+  const other = segment({ segment_id: 'second', title: '改纸船',
+    display_start_at: '2026-11-08T02:00:00Z', display_end_at: '2026-11-08T02:30:00Z' });
+  const timeline = { ...TIMELINE, segments: [step, other, root] };
+  const now = new Date('2026-11-08T00:30:00Z');
+
+  it('父段有独立标题与原计划，后续步骤不抢占接下来，同名事项保留', () => {
+    const html = renderToStaticMarkup(h(LifeDay, { timeline, now }));
+    expect(html).toContain('只改开头，保留结尾。');
+    expect(html).not.toContain('打开前一版');
+    expect(html).toContain('10:00 起');
+    expect(html.match(/data-testid="life-plan-(story|second)"/g)).toHaveLength(2);
+    expect(futureSegments(timeline, now)).toEqual([root, other]);
+  });
+
+  it('重叠和不可见引用均不作关联，重复事实只保留一次', () => {
+    const chat = fact({activity_id: 'a', kind: 'chatting', started_at: '2026-11-08T00:39:00Z'});
+    const unknown = fact({...chat, activity_id: 'b', schedule_segment_id: 'gone'});
+    const linked = fact({...chat, activity_id: 'c', schedule_segment_id: 'story'});
+    const merged = mergeDayTimeline({...timeline, facts: [chat, unknown, linked, linked]});
+    expect(merged.loose.map(r => r.fact.activity_id)).toEqual(['a', 'b']);
+    expect(merged.bySegment.get('story')?.map(r => r.fact.activity_id)).toEqual(['c']);
+    expect(merged.bySegment.has('step')).toBe(false);
+    expect(merged.records).toHaveLength(3);
+  });
+
+  it.each([
+    ['elapsed', '时段已过'], ['pending', '等待选择'], ['delegated', '另选了行动'],
+    ['skipped', '本次已略过'], ['unverified', '进度待核实'],
+  ] as const)('%s 没有活动依据，不按开始和结束字段宣称做过', (schedule_outcome, label) => {
+    const item = fact({ activity_id: 'a', schedule_outcome, schedule_segment_id: 'story',
+      kind: 'writing', state: 'running', evidence_kind: 'simulated_outcome',
+      started_at: '2026-11-08T00:23:00Z', scene_valid_until: '2026-11-08T00:50:00Z' });
+    const day = {...timeline, facts: [item]};
+    const html = renderToStaticMarkup(h(LifeDay, { timeline: day, now }));
+    expect(html).toContain(label);
+    expect(html).not.toMatch(/正在写作|活动记录 1 条|模拟活动已完成/);
+    const track = renderToStaticMarkup(h(LifeTimeline, {timeline: day, now}));
+    expect(track).toContain(label);
+    expect(track).not.toMatch(/08:23|模拟活动已完成/);
+  });
+
+  it('仅有模拟行动依据和有效情景时显示正在模拟，过期不再宣称正在进行', () => {
+    const item = fact({ activity_id: 'a', schedule_outcome: 'simulating', schedule_segment_id: 'step',
+      state: 'running', kind: 'writing', origin: 'simulated', evidence_kind: 'clock_only',
+      started_at: '2026-11-08T00:23:00Z', scene_valid_until: '2026-11-08T00:50:00Z' });
+    const day = {...timeline, facts: [item]};
+    const html = renderToStaticMarkup(h(LifeDay, {timeline: day, now, onInspect: () => {}}));
+    expect(html).toContain('正在写作');
+    expect(html).toContain('模拟日常');
+    expect(html).toContain('查看关联安排 · 改纸船');
+    expect(renderToStaticMarkup(h(LifeDay, {timeline: day, now: new Date(item.scene_valid_until!)})))
+      .not.toContain('正在写作');
   });
 });
