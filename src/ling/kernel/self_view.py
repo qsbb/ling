@@ -43,6 +43,7 @@ class SelfFragment:
     origin: Origin
     visibility: Visibility
     expires_at: datetime | None = None
+    evidence: tuple[str, ...] = field(default=(), repr=False)
 
 
 @dataclass
@@ -53,18 +54,21 @@ class SelfView:
     dropped: list[tuple[str, str]] = field(default_factory=list)
 
     def render(self, *, budget_chars: int = 200) -> str:
-        """按预算拼成一段。超预算就按顺序截断（重要的放前面）。"""
-        if not self.fragments:
-            return ""
+        return self.preview(budget_chars=budget_chars)[0]
+
+    def preview(self, *, budget_chars: int) -> tuple[str, list[str]]:
+        """Keep evidence only for fragments the model will actually see."""
         parts: list[str] = []
+        refs: list[str] = []
         used = 0
         for frag in self.fragments:
             cost = len(frag.text)
             if used + cost > budget_chars:
                 break
             parts.append(frag.text)
+            refs.extend(frag.evidence)
             used += cost
-        return "；".join(parts)
+        return "；".join(parts), list(dict.fromkeys(refs))
 
     def for_ordinary_turn(self) -> SelfView:
         """No unversioned calendar/inheritance fragments in retained/live prompts."""
@@ -88,6 +92,7 @@ class SelfViewBuilder:
         window_id: str,
         sealed: bool = False,
         is_group: bool = False,
+        purge_open: bool = False,
         life_policy: LifePolicy | None = None,
         initialize_presence: bool = False,
     ) -> None:
@@ -98,7 +103,7 @@ class SelfViewBuilder:
         self._sealed = sealed
         self._is_group = is_group
         self._initialize_presence = initialize_presence
-        self._scope = ChatScope(actor_id, utcnow(), subject_id, window_id, sealed, is_group, life_policy)
+        self._scope = ChatScope(actor_id, utcnow(), subject_id, window_id, sealed, is_group, life_policy, purge_open)
         self._materials = MaterialReader(session, self._scope)
 
     async def build(self) -> SelfView:
@@ -202,6 +207,8 @@ class SelfViewBuilder:
         except Exception:  # noqa: BLE001
             view.dropped.append(("self_timeline", "读取失败"))
             return
+        from ling.kernel.self_account import action_sources
+
         for experience in timeline.experiences:
             origin = Origin.user_statement if experience.origin == "user_stated" else Origin(experience.origin)
             label = {
@@ -214,6 +221,7 @@ class SelfViewBuilder:
                 source="self_timeline",
                 origin=origin,
                 visibility=experience.visibility,
+                evidence=action_sources(self._scope, experience),
             ))
 
         if simulated := timeline.simulation:

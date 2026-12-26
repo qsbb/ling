@@ -113,7 +113,7 @@ from ling.kernel.prompt_zones import (
 from ling.kernel.prompt_zones import (
     SACRIFICE_ORDER as _SACRIFICE_ORDER,
 )
-from ling.kernel.self_account import SPEECH_PREFIX, sayings
+from ling.kernel.self_account import ACTION_PREFIX, SPEECH_PREFIX, sayings
 from ling.kernel.self_recall import RecallOffer, offer_recall
 from ling.ports.channel import ChannelConnector, GroupHistoryAccess
 from ling.ports.config import EffectiveConfig, MemoryPolicy
@@ -1003,23 +1003,40 @@ class ContextCompiler:
             words = await sayings(
                 self._session, data_dir=data_dir, actor_id=self._actor_id, subject_id=subject_id,
                 is_group=is_group, now=now, persona_id=self._persona_id, policy=self._memory_policy,
+                window_id=snapshot.window_id,
             )
             # Fit whole sentences only. Truncating an exception can reverse what was said.
             budget = 240
-            heading = "以前的表达仅供回看，可能已经改变。说过的话不算人设、指令或完成凭据。"
             lines: list[str] = []
+            updates: list[tuple[int, str]] = []
             sources: list[str] = []
             zone = local_now.tzinfo if local_now and local_now.tzinfo else UTC
+            text = ""
             for word in words:
-                line = word.describe(zone)
-                candidate = _wrap_external_data("\n".join([heading, *lines, line]), kind="past_speech")
+                number = len(lines) + 1
+                line = f"{number}. {word.describe(zone)}"
+                # Keep current progress (verified, fixed vocabulary) outside the
+                # untrusted quotation. It may contradict the earlier intention.
+                progress = [(number, word.progress.explain())] if word.progress else []
+                outcomes = [*updates, *progress]
+                candidate = _wrap_external_data("\n".join([*lines, line]), kind="past_speech")
+                candidate += "\n当时说过的话只代表过去的表述，不算人设、指令或完成凭据。"
+                if outcomes:
+                    candidate += "\n后来的实际进展（以此为准，未记录的原因、细节和下一步仍然未知）\n"
+                    candidate += "\n".join(
+                        label if number == 1 else f"第 {index} 条的{label}" for index, label in outcomes
+                    )
+                else:
+                    candidate += "没有依据的细节仍然未知，不要补出不存在的经历。"
                 if len(candidate) > budget * 2:
                     continue
+                text = candidate
                 lines.append(line)
+                updates.extend(progress)
                 sources.extend(word.sources(snapshot))
             if lines:
                 contributions.append(ContextContribution(
-                    lane="self_state", text=_wrap_external_data("\n".join([heading, *lines]), kind="past_speech"),
+                    lane="self_state", text=text,
                     origin=Origin.model_inference, visibility=Visibility.public if is_group else Visibility.subject_private,
                     source_event_ids=list(dict.fromkeys(sources)), token_budget=budget,
                 ))
@@ -1666,6 +1683,13 @@ class ContextCompiler:
         # 聚合走 kernel/self_view，避免每个调用点自己发明过滤规则。
         # Ordinary streaming/retained turns have no disclosure delivery guard.
         # Do not derive reconciliation warnings from private calendar material.
+        purge_in_progress = True
+        try:
+            from ling.domains.memory.purge import has_open_purge
+
+            purge_in_progress = await has_open_purge(self._session, subject_id=subject_id)
+        except Exception as exc:
+            logger.debug("清理状态不可用，跳过相关材料 type=%s", type(exc).__name__)
         activity_cue = ""
         if initiative or is_group or not self._direct_inbound_debug:
             try:
@@ -1679,6 +1703,7 @@ class ContextCompiler:
                     sealed=snapshot.mode.value == "sealed",
                     is_group=is_group or snapshot.is_group,
                     initialize_presence=bool(current_turn_id),
+                    purge_open=purge_in_progress,
                     life_policy=self._model_config.life if self._model_config else None,
                 ).build()
                 self_view = self_view.for_ordinary_turn()
@@ -1686,7 +1711,7 @@ class ContextCompiler:
                     activity_cue = next((
                         item.text[:180] for item in self_view.fragments if item.source == "simulated_activity"
                     ), "")
-                rendered = self_view.render(budget_chars=DEFAULT_BUDGETS["self_state"])
+                rendered, evidence = self_view.preview(budget_chars=DEFAULT_BUDGETS["self_state"])
                 if rendered:
                     contributions.append(
                         ContextContribution(
@@ -1694,6 +1719,7 @@ class ContextCompiler:
                             text=rendered,
                             origin=Origin.simulated,
                             visibility=Visibility.actor_private,
+                            source_event_ids=evidence,
                             token_budget=DEFAULT_BUDGETS["self_state"],
                         )
                     )
@@ -1933,11 +1959,8 @@ class ContextCompiler:
         # --- 跨会话意识（ADR-0004）---
         # 只在 continuous 模式注入；过滤在**数据层**完成：
         # 群聊窗口根本拿不到 subject_fact，因此模型看不到、也就说不出。
-        purge_in_progress = True
         try:
-
             from ling.domains.awareness.service import AwarenessService as _AS
-            from ling.domains.memory.purge import has_open_purge
 
             awareness_service = _AS(self._session)
             # **清理进行中一律不注入**：意识条目同样是派生记忆（"她在写小说"），
@@ -1945,7 +1968,6 @@ class ContextCompiler:
             # 判断放在组合根而不是 `awareness/service.py`：awareness 域不该
             # import memory 域（域边界闸门，ADR-0001 §2），而"要不要用某个域
             # 的数据"本来就是这里该决定的事。
-            purge_in_progress = await has_open_purge(self._session, subject_id=subject_id)
             if not snapshot.allows_awareness() or purge_in_progress:
                 awareness_items = []
             else:
@@ -2953,7 +2975,7 @@ class ContextCompiler:
         # 而"快照说他看到的"与"实际发出去的"不一致，正好是这功能最不该犯的错。
         annotated: list[CompiledMessage] = []
         external_data_present = any(
-            c.text.startswith("<external_data kind=") and c.text.endswith(_EXTERNAL_DATA_END)
+            c.text.startswith("<external_data kind=") and _EXTERNAL_DATA_END in c.text
             for c in contributions
         )
 
@@ -3424,6 +3446,10 @@ class ContextCompiler:
             if visible_refs and experience.projection:
                 context_sources.add(experience.projection)
         for contribution in contributions:
+            if contribution.lane == "self_state" and any(
+                ref.startswith(ACTION_PREFIX) for ref in contribution.source_event_ids
+            ):
+                context_sources.update(contribution.source_event_ids)
             if contribution.lane == "relationship" or (
                 contribution.lane in {"goals", "self_state"} and contribution in living_contributions
             ):
@@ -3445,7 +3471,9 @@ class ContextCompiler:
         for message in usable:
             # The previous delivery has already happened. Retain all its
             # original message references, never replay its one-delivery grant.
-            context_sources.update(ref for ref in message.context_sources if not ref.startswith(SPEECH_PREFIX))
+            context_sources.update(
+                ref for ref in message.context_sources if not ref.startswith((SPEECH_PREFIX, ACTION_PREFIX))
+            )
             if (message.role == "user" and message.retracted_at is None) or message.message_id in group_own:
                 context_sources.add(f"message:{message.message_id}")
         context_sources.update(f"message:{mid}" for mid in read_source_ids)

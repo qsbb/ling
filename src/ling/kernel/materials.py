@@ -24,7 +24,15 @@ from ling.domains.proactive.unsent_drafts import DraftSelection, UnsentDraftStor
 from ling.domains.work import plan
 from ling.domains.work.service import current, digest
 from ling.infra.agenda_source_refs import source_timestamp
-from ling.infra.models import ActivityRow, GoalRow, PresenceState, SelfExperienceRow, User, WorkRow
+from ling.infra.models import (
+    ActivityRow,
+    GoalRow,
+    IntentRow,
+    PresenceState,
+    SelfExperienceRow,
+    User,
+    WorkRow,
+)
 from ling.kernel.calendar_lineage import CalendarLineage
 from ling.ports.config import LifePolicy
 from ling.settings.service import published_life_policy
@@ -97,6 +105,7 @@ class ExperienceReading:
     summary: str = field(repr=False)
     origin: str
     visibility: Visibility
+    message_ids: tuple[str, ...] = field(default=(), repr=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -199,7 +208,7 @@ class MaterialReader:
             return TimelineReading()
         since: datetime | None
         if isinstance(q, ChatScope):
-            if q.sealed or q.is_group or q.purge_open or keys is not None:
+            if q.sealed or q.is_group or q.purge_open or keys == frozenset():
                 return TimelineReading()
             since = q.now - timedelta(days=1)
             private = await self.is_owner_chat()
@@ -217,8 +226,13 @@ class MaterialReader:
         calendar = CalendarLineage(self.db, q.actor_id) if isinstance(q, ChatScope) else None
         pairs: list[tuple[SelfExperienceRow, ActivityRow]] = []
         if isinstance(q, ChatScope) and since is not None:
+            # Verify an in-flight answer by its exact receipts. Newer independent
+            # arrivals must not push them out of the three-item chat preview.
             pairs.extend(
-                await timeline.conversation_records(q.window_id, q.subject_id, since=since)
+                await timeline.conversation_records(
+                    q.window_id, q.subject_id, since=since, experience_ids=keys,
+                    limit=3 if keys is None else len(keys),
+                )
             )
         pairs.extend(
             await timeline.library_records(
@@ -239,6 +253,11 @@ class MaterialReader:
                 visibility = Visibility.public
             elif calendar and activity.visibility in {"subject_private", "window_private"}:
                 visibility = Visibility.subject_private
+            references = list(activity.source_event_ids or [])
+            if calendar and activity.intent_id:
+                intent = await self.db.get(IntentRow, activity.intent_id)
+                if intent and intent.source_kind == "message":
+                    references.append(intent.source_ref)
             visible.append(
                 ExperienceReading(
                     experience.id,
@@ -247,11 +266,15 @@ class MaterialReader:
                     experience.summary,
                     experience.origin,
                     visibility,
+                    tuple(sorted({
+                        ref.partition(":")[2] for ref in references
+                        if isinstance(ref, str) and ref.startswith(("message:", "msg:")) and ref.partition(":")[2]
+                    })),
                 )
             )
-            if calendar and len(visible) == 3:
+            if calendar and keys is None and len(visible) == 3:
                 break
-        if calendar and since is not None:
+        if calendar and since is not None and keys is None:
             for row in await timeline.simulated_records(allow_actor_private=private, since=since):
                 if await source_current(self.db, row) and not await calendar.activity(row):
                     return TimelineReading(

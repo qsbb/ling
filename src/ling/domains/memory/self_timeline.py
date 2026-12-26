@@ -362,9 +362,14 @@ class SelfTimelineService:
             if message_ids[activity.id] <= public_ids
         ]
 
-    async def conversation_records(self, window_id: str, subject_id: str, *, since: datetime, limit: int = 3):
+    async def conversation_records(
+        self, window_id: str, subject_id: str, *, since: datetime, limit: int = 3,
+        experience_ids: frozenset[str] | None = None,
+    ):
         """Exact originating DM only. Other DMs, even another DM of the owner, are not interchangeable."""
         from ling.infra.models import IntentRow
+        if limit <= 0 or experience_ids == frozenset():
+            return []
         window = await self._session.scalar(
             select(Window).where(Window.id == window_id, self._current_rows(Window))
             .execution_options(populate_existing=True)
@@ -381,6 +386,8 @@ class SelfTimelineService:
                        ActivityRow.visibility.in_(("subject_private", "window_private")))
                 .order_by(SelfExperienceRow.occurred_at.desc(), SelfExperienceRow.id.desc())
                 .execution_options(populate_existing=True))
+        if experience_ids is not None:
+            stmt = stmt.where(SelfExperienceRow.id.in_(experience_ids))
         results = []
         for exp, act in await self._session.execute(stmt):
             if (activity_ids_of_experience(exp) == [act.id] and is_fact_eligible(act) and is_fact_eligible(exp)

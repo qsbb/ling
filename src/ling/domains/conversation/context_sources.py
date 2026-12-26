@@ -17,6 +17,7 @@ from ling.infra.models import (
     MemoryGistBatch,
     MemoryPurgeTombstone,
     Message,
+    SelfExperienceRow,
     Turn,
     Window,
     WindowContext,
@@ -51,6 +52,9 @@ def context_sources_available(
     message_available = select(message.id).where(
         message.id == source_id, message.memory_hidden_at.is_(None),
         message.retracted_at.is_(None), message.recalled_at.is_(None), ~forgotten,
+    ).correlate(refs).exists()
+    experience_available = select(SelfExperienceRow.id).where(
+        SelfExperienceRow.id == source_id, SelfExperienceRow.archived_at.is_(None),
     ).correlate(refs).exists()
     media_available = select(MediaEvidenceRow.id).where(
         MediaEvidenceRow.id == source_id, media_source_available(now=now),
@@ -100,6 +104,7 @@ def context_sources_available(
         # A past utterance has explicit references to both the speaker's
         # message and its inputs. Exact wording is rechecked at delivery.
         (kind.in_(("message", "past_speech")), message_available),
+        (kind.in_(("experience", "past_action")), experience_available),
         (kind == "shared", message_available & source_id.in_(group_sources)),
         (kind == "media", media_available),
         (kind == "knowledge", knowledge_available),

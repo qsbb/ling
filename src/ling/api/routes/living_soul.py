@@ -279,13 +279,27 @@ class SelfCanonRecord(BaseModel):
     basis: Literal["said", "note"]
     quote: str | None
     persona_revision: int | None
+    progress: str | None
+
+
+class ExperienceRecord(BaseModel):
+    model_config = _PUBLIC_RECORD
+
+    summary: str
+    origin: str
+    occurred_at: datetime
 
 
 class SelfCanonResponse(BaseModel):
     entries: list[SelfCanonRecord]
+    scope: Literal["private", "group", "sealed", "clearing", "restricted"] | None = None
+    experiences: list[ExperienceRecord] = Field(default_factory=list)
+    simulation: str | None = None
+    drafts: list[DraftRecord] = Field(default_factory=list)
+    state: LivingPersonaState | None = None
 
 
-@router.get("/living/self-canon", response_model=SelfCanonResponse)
+@router.get("/living/self-canon", response_model=SelfCanonResponse, response_model_exclude_unset=True)
 async def get_self_canon(
     auth: CurrentAuth, session: DbSession, settings: SettingsDep, window_id: str | None = None,
 ) -> dict:
@@ -293,13 +307,18 @@ async def get_self_canon(
     from ling.domains.audience import AudienceSnapshot
     from ling.domains.conversation.service import ConversationService
     from ling.domains.persona.current import effective_config
+    from ling.kernel.materials import ChatScope, MaterialReader
     from ling.kernel.self_account import sayings
 
+    if window_id is not None:
+        _require_owner(auth)
     subject_id = auth.user.subject_id
     if await has_open_purge(session, subject_id=subject_id):
-        return {"entries": []}
+        return {"entries": [], "scope": "clearing"} if window_id is not None else {"entries": []}
+    now = datetime.now(UTC)
     policy = None
     group = False
+    extra: dict = {}
     if window_id is not None:
         window = await ConversationService(session, actor_id=settings.actor_id).get_window(
             window_id, subject_id=subject_id,
@@ -310,11 +329,29 @@ async def get_self_canon(
             session, subject_id=subject_id, window_id=window_id, window_visibility=window.visibility,
         )
         if not snapshot.allows_long_term_memory():
-            return {"entries": []}
+            return {"entries": [], "scope": "sealed"}
+        if window.visibility not in {"group_scope", "subject_private"}:
+            return {"entries": [], "scope": "restricted"}
         group = snapshot.is_group
         policy = (await effective_config(session)).memory
+        if group:
+            extra["scope"] = "group"
+        else:
+            # One scoped read for the entire preview. A group or an isolated
+            # window must never need to fetch the operator's private dashboard.
+            scope = ChatScope(settings.actor_id, now, subject_id, window.id, False, False,
+                              window_visibility=window.visibility)
+            timeline = await MaterialReader(session, scope).timeline()
+            store = UnsentDraftStore(settings.data_dir / UNSENT_DRAFTS_FILENAME)
+            state = LivingStateStore(settings.data_dir / LIVING_STATE_FILENAME)
+            extra.update(
+                scope="private", experiences=list(timeline.experiences),
+                simulation=timeline.simulation.action if timeline.simulation else None,
+                drafts=store.list_drafts(subject_id=subject_id, now=now, include_mentioned=True),
+                state=state.get(settings.actor_id),
+            )
     entries = await sayings(
         session, data_dir=settings.data_dir, actor_id=settings.actor_id, subject_id=subject_id,
-        now=datetime.now(UTC), is_group=group, policy=policy, limit=50,
+        now=now, is_group=group, policy=policy, limit=50, window_id=window_id,
     )
-    return {"entries": [entry.as_record() for entry in entries]}
+    return {"entries": [entry.as_record() for entry in entries], **extra}

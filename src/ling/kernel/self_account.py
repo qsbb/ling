@@ -10,9 +10,13 @@ from hashlib import blake2s
 from itertools import batched
 from pathlib import Path
 
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from ling.domains import activity_promises
 from ling.domains.audience import AudienceSnapshot
+from ling.domains.delivery_keys import target_fingerprint
+from ling.domains.memory.purge import has_open_purge
 from ling.domains.persona.current import effective_config, effective_persona_id
 from ling.domains.persona.self_canon import (
     SELF_CANON_CONTEXT_LIMIT,
@@ -20,11 +24,47 @@ from ling.domains.persona.self_canon import (
     SelfCanonEntry,
     SelfCanonStore,
 )
-from ling.infra.models import Window, utcnow
+from ling.infra.models import ActivityCompletionNotice, Window, utcnow
+from ling.kernel.calendar_lineage import CalendarLineage
 from ling.kernel.living_effects import SpokenText, visible_statements
+from ling.kernel.materials import ChatScope, ExperienceReading, MaterialReader
 from ling.ports.config import MemoryPolicy
 
 SPEECH_PREFIX = "past_speech:"
+ACTION_PREFIX = "past_action:"
+
+
+def action_sources(scope: ChatScope, item: ExperienceReading) -> tuple[str, ...]:
+    """Only the witness is carried forward. The preview stamp is for this reply."""
+    fields = (scope.actor_id, scope.window_id, scope.subject_id, item.key, item.revision,
+              item.origin, item.visibility.value, item.occurred_at.isoformat(), item.summary, item.message_ids)
+    stamp = blake2s(repr(fields).encode(), digest_size=16).hexdigest()
+    return (
+        f"{ACTION_PREFIX}{item.key}:{stamp}", f"experience:{item.key}",
+        *(f"message:{mid}" for mid in item.message_ids),
+    )
+
+
+async def actions_current(
+    db: AsyncSession, *, sources: Collection[str], subject_id: str, window_id: str,
+) -> bool:
+    selected = {ref for ref in sources if ref.startswith(ACTION_PREFIX)}
+    keys = frozenset(ref.removeprefix(ACTION_PREFIX).partition(":")[0] for ref in selected)
+    window = await db.get(Window, window_id, populate_existing=True)
+    if (not keys or not window or window.subject_id != subject_id or window.archived or window.contact_unavailable
+            or await has_open_purge(db, subject_id=subject_id)):
+        return False
+    audience = await AudienceSnapshot.freeze(
+        db, window_id=window_id, subject_id=subject_id, window_visibility=window.visibility,
+    )
+    if audience.is_group or not audience.allows_long_term_memory():
+        return False
+    scope = ChatScope(window.actor_id, utcnow(), subject_id, window_id, False, False,
+                      window_visibility=window.visibility)
+    timeline = await MaterialReader(db, scope).timeline(keys)
+    return len(timeline.experiences) == len(selected) and all(
+        set(action_sources(scope, item)).issubset(sources) for item in timeline.experiences
+    )
 
 # Preserve modifiers around a matched fragment. A comma or semicolon alone is
 # not a safe stopping point ("我喜欢下雨，但只在不用出门的时候").
@@ -48,22 +88,87 @@ def _excerpt(original: str, fragment: str) -> str:
 
 
 @dataclass(frozen=True, slots=True)
+class Progress:
+    label: str
+    binding: str = field(repr=False)
+    started: bool
+
+    def explain(self) -> str:
+        return {
+            "进行中": "关联活动进行中，已经动手，尚未完成。",
+            "执行失败": "关联活动执行失败。你动手试过，没能完成，这次尝试已经结束。" if self.started else "关联活动执行失败，未记录开始。",
+            "有完成回执": "关联活动有完成回执，已确认的内容以实际回执为准。",
+        }.get(self.label, f"关联活动{self.label}。")
+
+
+async def _progress(
+    db: AsyncSession, window_id: str, subject_id: str, actor_id: str, ids: set[str],
+) -> dict[str, Progress]:
+    """Only the original recipient can see an explicitly linked activity, never its private checkpoint."""
+    if not ids:
+        return {}
+    window = await db.get(Window, window_id, populate_existing=True)
+    if (not window or window.actor_id != actor_id or window.subject_id != subject_id
+            or window.visibility != "subject_private" or window.archived or window.contact_unavailable):
+        return {}
+    linked: dict[str, list[ActivityCompletionNotice]] = {}
+    for notice in await db.scalars(select(ActivityCompletionNotice).where(
+        ActivityCompletionNotice.message_id.in_(ids), ActivityCompletionNotice.window_id == window.id,
+        ActivityCompletionNotice.subject_id == subject_id,
+    ).execution_options(populate_existing=True)):
+        linked.setdefault(notice.message_id, []).append(notice)
+    if not linked:
+        return {}
+    candidates = await activity_promises.candidates_for(
+        db, actor_id, window, [n.activity_id for group in linked.values() for n in group],
+    )
+    result = {}
+    calendar = CalendarLineage(db, actor_id)
+    for key, group in linked.items():
+        if len(group) != 1:
+            continue
+        notice = group[0]
+        if (notice.cancelled_at or notice.target_fingerprint != target_fingerprint(window)
+                or notice.activity_id not in candidates):
+            continue
+        source = await activity_promises.delivered_source(db, message_id=key, actor=actor_id)
+        row, _ = candidates[notice.activity_id]
+        if not source or source[1].id != window_id or await calendar.activity(row):
+            continue
+        label = {
+            "proposed": "尚未开始", "running": "进行中", "paused": "已暂停",
+            "failed": "执行失败", "cancelled": "已取消",
+        }.get(row.state)
+        if row.state == "completed" and await activity_promises.available(
+            db, notice=notice, actor=actor_id, window_id=window.id, subject_id=subject_id,
+        ):
+            label = "有完成回执"
+        if label:
+            started = row.started_at is not None
+            binding = f"{notice.id}:{row.id}:{row.state}:{row.updated_at.isoformat()}:{started}"
+            result[key] = Progress(label, binding, started)
+    return result
+
+
+@dataclass(frozen=True, slots=True)
 class Saying:
     entry: SelfCanonEntry = field(repr=False)
     at: datetime
     quote: str | None = field(default=None, repr=False)
     persona_revision: int | None = None
     original: SpokenText | None = field(default=None, repr=False)
+    progress: Progress | None = None
 
     def sources(self, audience: AudienceSnapshot) -> tuple[str, ...]:
         if not self.original or not self.entry.source_message_id:
             return ()
-        return _evidence(audience, self.entry.source_message_id, self.original)
+        return _evidence(audience, self.entry.source_message_id, self.original, self.progress)
 
     def as_record(self) -> dict[str, object]:
         return {
             **self.entry.to_dict(), "basis": "said" if self.quote else "note",
             "created_at": self.at, "quote": self.quote, "persona_revision": self.persona_revision,
+            "progress": self.progress.label if self.progress else None,
         }
 
     def describe(self, zone: tzinfo = UTC) -> str:
@@ -83,6 +188,7 @@ async def sayings(
     subject_id: str,
     is_group: bool,
     now: datetime,
+    window_id: str | None = None,
     persona_id: str | None = None,
     policy: MemoryPolicy | None = None,
     limit: int = SELF_CANON_CONTEXT_LIMIT,
@@ -102,18 +208,25 @@ async def sayings(
     for page in batched(candidates, SELF_CANON_CONTEXT_LIMIT):
         refs = {entry.source_message_id for entry in page if entry.source_message_id}
         texts = {}
+        progress = {}
         if refs and not is_group:
             async with session.begin_nested():
                 persona_id = persona_id or await effective_persona_id(session)
                 texts = await visible_statements(
                     session, actor_id=actor_id, subject_id=subject_id, message_ids=refs, persona_id=persona_id,
                 )
+                if window_id:
+                    plans = {ref for item in page if item.category == "plan"
+                             and (ref := item.source_message_id) and ref in texts}
+                    progress = await _progress(session, window_id, subject_id, actor_id, plans)
         for entry in page:
             if key := entry.source_message_id:
                 original = texts.get(key)
                 if not original or not (quote := _excerpt(original.text, entry.statement)):
                     continue
-                word = Saying(entry, original.at, quote, original.persona_revision, original)
+                # Never pin one activity's result on a second intention in the same reply.
+                match = progress.get(key) if entry.category == "plan" and quote == original.text.strip() else None
+                word = Saying(entry, original.at, quote, original.persona_revision, original, match)
             else:
                 # Preserve legacy notes in their original scope. They have no
                 # verified wording or action receipt and cannot expand to one.
@@ -130,12 +243,17 @@ async def sayings(
     return result
 
 
-def _evidence(audience: AudienceSnapshot, key: str, original: SpokenText) -> tuple[str, ...]:
+def _evidence(
+    audience: AudienceSnapshot, key: str, original: SpokenText, progress: Progress | None,
+) -> tuple[str, ...]:
     # Ordinary history keeps the originals. An in-flight answer must also
     # match the exact text, delivery and audience that went to this model.
     current = f"{audience.window_id}:{audience.revision}:{original.revision}"
+    if progress:
+        current += f":{progress.binding}"
+    stamp = blake2s(current.encode(), digest_size=16).hexdigest()
     return (
-        f"{SPEECH_PREFIX}{key}:{blake2s(current.encode(), digest_size=16).hexdigest()}",
+        f"{SPEECH_PREFIX}{key}:{'p' if progress else ''}{stamp}",
         f"message:{key}", *(f"message:{ref}" for ref in original.source_ids),
     )
 
@@ -161,9 +279,12 @@ async def speech_current(
     )
     if not ids or len(originals) != len(selected):
         return False
+    linked = {ref.removeprefix(SPEECH_PREFIX).partition(":")[0] for ref in selected
+              if ref.rpartition(":")[2].startswith("p")}
+    progress = await _progress(db, window_id, subject_id, window.actor_id, linked)
     now = utcnow()
     return all(
         now - timedelta(days=policy.max_retention_days) <= word.at <= now
-        and set(_evidence(snapshot, key, word)).issubset(sources)
+        and set(_evidence(snapshot, key, word, progress.get(key))).issubset(sources)
         for key, word in originals.items()
     )
