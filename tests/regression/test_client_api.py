@@ -477,7 +477,9 @@ async def test_api_model_settings(capture: Capture) -> None:
     provider = {"provider_id": "fake"}
     await capture.raw("setSecret", path_args=provider, json={"secret": probe})
     await capture.raw("probeProvider", path_args=provider)
-    config = await capture.raw("settingsConfig", opaque_maps=frozenset({".providers[].extra"}))
+    config = await capture.raw(
+        "settingsConfig", opaque_maps=frozenset({".providers[].extra", ".dialogue.call_voices"})
+    )
     assert probe not in config.text
     assert any(p["models"] for p in config.json()["providers"])
     model = {"provider_id": "fake", "model_id": "sample-chat"}

@@ -646,6 +646,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         onebot,
         ops,
         sessions,
+        voice_calls,
     )
     from ling.api.routes import emergency_stop as emergency_stop_routes
     from ling.api.routes import external_plugins as external_plugins_routes
@@ -736,6 +737,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     # 它只读本项目自己的表与本地媒体目录，没有外部依赖。
     app.include_router(media.router, prefix="/v1")
     app.include_router(settings_routes.router, prefix="/v1")
+    app.include_router(voice_calls.router, prefix="/v1")
     app.include_router(tool_activity_routes.router, prefix="/v1")
     app.include_router(tool_plugins_routes.router, prefix="/v1")
     app.include_router(emergency_stop_routes.router, prefix="/v1")

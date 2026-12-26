@@ -114,6 +114,7 @@ def config_service(request: Request, session: DbSession) -> ConfigService:
     return ConfigService(
         session,
         request.app.state.secret_box,
+        actor_id=settings.actor_id,
         test_mode_default=settings.test_mode,
         # 不传 persona_id：`ConfigService` 只在"没有已发布修订"时用得到它，
         # 而那个默认值现在由它自己从 `Settings` 取（唯一来源），这里再抄

@@ -83,10 +83,13 @@ class Profile(Strict):
     retention: str = ""
 
 
+ResourceKey = Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9_.:-]{1,96}$")]
+
+
 class CallGrant(Strict):
     enabled: bool
     source: Ref | None = None
-    resource: Title | None = None
+    resource: ResourceKey | None = None
     captions: bool = False
     revision: Position
     snapshot: Ref
@@ -99,9 +102,9 @@ class Bind(Strict):
 
 
 class Resource(Strict):
-    resource: Title
-    revision: Ref
-    attachment: Title
+    resource: ResourceKey
+    revision: ResourceKey
+    attachment: Ref
 
 
 class Ready(Strict):
