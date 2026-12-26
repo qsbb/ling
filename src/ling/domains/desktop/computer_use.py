@@ -433,11 +433,12 @@ def decision(
     action: str = "",
     detail: str = "",
     text: str | None = None,
+    pointer: c.PointerPreview | None = None,
     pending: dict | None = None,
 ) -> None:
     key = new_id("decision")
     preview = c.DecisionView(
-        id=key, kind=kind, target=target, action=action, detail=detail, text=text
+        id=key, kind=kind, target=target, action=action, detail=detail, text=text, pointer=pointer
     )
     run.decision = {
         "id": key,

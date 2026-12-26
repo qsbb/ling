@@ -398,6 +398,41 @@ describe('电脑操作与配对页', () => {
     expect((await overflowOf(page)).doc).toBeLessThanOrEqual(1);
   }, TIMEOUT);
 
+  it('手机确认按完整窗口显示拖动路径，缺少窗口尺寸时只给图像坐标', async ctx => {
+    if (skip(ctx)) return;
+    const scope = { scope_ref: 'canvas', kind: 'window', label: '渡口图',
+      actions: ['drag', 'scroll'], pixels: true, verify_copy: false };
+    const grant = { id: 'grant_a', revision: 1, scope, purposes: ['manual'], mode: 'operate',
+      pixels: true, confirm_input: true, expires_at: null, available: true, reason: '' };
+    const run = { state: 'waiting', source: 'manual', scope: scope.label, check: 'review',
+      grant_id: grant.id, revision: 4, seq: 2, reason: 'input', outcome: '',
+      summary: '已读取获准范围内的界面', created_at: NOW, updated_at: NOW };
+    const pointer = { width: 1280, height: 720, points: [{x:0,y:5},{x:488,y:307},{x:1229,y:719}] };
+    const { page } = await openDesktop({ width: 390, height: 844 }, {
+      path: '/desktop?tab=computer',
+      status: { device: { name: '演练电脑', state: 'ready', last_seen_at: NOW, notepad_ready: false } },
+      computer: () => json({ connected: true, ready: true, taken: false, paused: false, scope,
+        action_model: {key:'a', label:'动作'}, vision_model: {key:'b', label:'视觉'}, grants: [grant],
+        runs: [
+          { ...run, id: 'line', goal: '连接两岸', decision: { kind: 'input', id: 'p', action: 'drag',
+            target: scope.label, detail: '(0, 5) → (1229, 719) · 窗口 1280 × 720', pointer } },
+          { ...run, id: 'read', goal: '下滚地图', decision: { kind: 'input', id: 'q', action: 'scroll',
+            target: scope.label, detail: '(23, 17) -1 格 · 图像 400 × 300' } },
+        ] }),
+    });
+    const area = page.getByTestId('computer-use');
+    const path = area.getByRole('img', { name: '窗口内拖动路径' });
+    await path.waitFor();
+    expect(await path.getAttribute('viewBox')).toBe('0 0 1280 720');
+    expect(await path.locator('polyline').getAttribute('points')).toBe('0.5,5.5 488.5,307.5 1229.5,719.5');
+    expect(await path.locator('circle').count()).toBe(2);
+    await area.getByText('第 3 步 · 拖动').waitFor();
+    const legacy = area.getByRole('article').filter({hasText: '下滚地图'});
+    expect(await legacy.innerText()).toContain('图像 400 × 300');
+    expect(await legacy.getByRole('img').count()).toBe(0);
+    expect((await overflowOf(page)).doc).toBeLessThanOrEqual(1);
+  }, TIMEOUT);
+
   for (const width of [1440, 390]) {
     it('逐步授权、断网重试、暂停与查证，宽度 ' + width, async ctx => {
       if (skip(ctx)) return;

@@ -55,14 +55,17 @@ class Projection:
     region: tuple[int, int, int, int]
     sent: tuple[int, int]
 
-    def window_point(self, point: c.Point) -> tuple[int, int]:
+    @property
+    def area(self) -> c.Crop:
         x, y, w, h = self.region
-        if not (point.x < self.sent[0] and point.y < self.sent[1]):
-            raise NotCalled
-        return (
-            x + (2 * point.x + 1) * w // (2 * self.sent[0]),
-            y + (2 * point.y + 1) * h // (2 * self.sent[1]),
-        )
+        return c.Crop(x=x, y=y, width=w, height=h)
+
+    def window_point(self, point: c.Point) -> tuple[int, int]:
+        try:
+            mapped = self.area.window_point(point, *self.sent)
+        except ValueError as exc:
+            raise NotCalled from exc
+        return mapped.x, mapped.y
 
     def physical(self, point: c.Point) -> tuple[int, int]:
         x, y = self.window_point(point)
@@ -167,6 +170,10 @@ class Scene:
                 height=self.projection.sent[1],
                 byte_length=len(data),
                 format="png",
+                # Approval can show window geometry without disclosing monitor positions.
+                window=c.WindowRegion(
+                    width=self.image.width, height=self.image.height, area=self.projection.area
+                ),
             )
         fingerprint = signature(
             self.document,

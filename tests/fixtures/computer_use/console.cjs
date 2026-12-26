@@ -7,6 +7,7 @@ const {chromium} = fromConsole("playwright");
 
 async function main() {
   const origin = new URL(process.argv[2]);
+  const canvas = process.argv[3] === "canvas";
   assert.equal(origin.protocol, "http:");
   assert.equal(origin.hostname, "127.0.0.1");
   const browser = await chromium.launch({headless: true});
@@ -34,17 +35,30 @@ async function main() {
     await button("设置授权").click();
     await area.getByLabel("允许的操作").selectOption("operate");
     assert(await area.getByLabel("每次输入前由我确认").isChecked());
+    if (canvas) await area.getByLabel("允许按需查看窗口图像").check();
     await button("确认授权").click();
     const goal = "只给东岸渡口加一个标记，再另存副本";
     await area.getByLabel("目标", {exact: true}).fill(goal);
     assert.equal(await area.getByLabel("如何核实").inputValue(), "copy");
     await button("开始任务").click();
     for (const [index, name] of ["东岸 · 渡口", "另存副本", "保存副本"].entries()) {
+      const pointing = canvas && index === 0;
       const pending = area.getByRole("article")
         .filter({hasText: "等你确认"})
-        .filter({hasText: "渡口路线图 · " + name});
-      const step = pending.getByText("第 " + (index + 1) + " 步 · 激活控件", {exact: true});
+        .filter({hasText: pointing ? "渡口路线图" : "渡口路线图 · " + name});
+      const action = pointing ? "点击" : "激活控件";
+      const step = pending.getByText("第 " + (index + 1) + " 步 · " + action, {exact: true});
       await step.waitFor();
+      const marker = pending.getByRole("img", {name: "窗口内落点"});
+      if (pointing) {
+        await marker.waitFor();
+        assert.equal(await marker.getAttribute("viewBox"), "0 0 700 800");
+        assert(Number(await marker.locator("circle").getAttribute("cx")) >= 350);
+        assert.equal(await pending.locator("img, image, canvas").count(), 0);
+        await pending.getByText("窗口 700 × 800", {exact: false}).waitFor();
+      } else {
+        assert.equal(await marker.count(), 0);
+      }
       if (name === "另存副本") {
         // Lose the page state while approval is pending, then resume on a larger screen.
         await page.setViewportSize({width: 1440, height: 940});

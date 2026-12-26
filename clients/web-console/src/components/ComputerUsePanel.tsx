@@ -3,7 +3,7 @@ import { ApiError } from '../api';
 import {
   actionNames, checks, computer, computerError, grantName, modes, purposes,
   reasonFor, resultOf, scopeKinds,
-  type ComputerStatus, type SaveGrant, type StartRun, type UseCheck, type UseCommand,
+  type ComputerStatus, type PointerPreview, type SaveGrant, type StartRun, type UseCheck, type UseCommand,
   type UseGrant, type UseMode, type UsePurpose, type UseRun,
 } from '../computerUse';
 import { isoToLocalInput, localInputToIso, sinceText } from '../desktop';
@@ -185,6 +185,31 @@ function StartForm({ grants, busy, start }: {
   </form>;
 }
 
+function WindowPosition({ preview }: { preview: PointerPreview }) {
+  const { width, height, points } = preview;
+  const start = points[0];
+  const end = points[points.length - 1];
+  if (!start || !end || width <= 0 || height <= 0) return null;
+  const unit = Math.max(width / 236, height / 126);
+  const route = points.map(p => (p.x + 0.5) + ',' + (p.y + 0.5)).join(' ');
+  return <figure className="cu-window-position">
+    <svg role="img" aria-label={points.length > 1 ? '窗口内拖动路径' : '窗口内落点'}
+      width={width / unit} height={height / unit} viewBox={`0 0 ${width} ${height}`}>
+      <rect width={width} height={height} fill="var(--paper-raised)" stroke="var(--line)" strokeWidth={unit} />
+      <g transform="translate(0.5 0.5)" stroke="currentColor" strokeWidth={unit} strokeDasharray={3 * unit}>
+        <line x1={end.x} x2={end.x} y1={0} y2={height} />
+        <line x1={0} x2={width} y1={end.y} y2={end.y} />
+      </g>
+      {points.length > 1 && <>
+        <polyline points={route} stroke="currentColor" strokeWidth={2 * unit} strokeLinejoin="round" fill="none" />
+        <circle cx={start.x + 0.5} cy={start.y + 0.5} r={4 * unit} fill="var(--paper)" stroke="currentColor" strokeWidth={2 * unit} />
+      </>}
+      <circle cx={end.x + 0.5} cy={end.y + 0.5} r={5 * unit} fill="currentColor" />
+    </svg>
+    <figcaption>位置示意 · 坐标从窗口左上角起算{points.length > 1 && ' · 空心为起点'}</figcaption>
+  </figure>;
+}
+
 function RunCard({ run, selected, available, busy, onCommand }: {
   run: UseRun;
   selected: boolean;
@@ -221,6 +246,7 @@ function RunCard({ run, selected, available, busy, onCommand }: {
       <span>{waiting.target}</span>
       {waiting.kind !== 'input' && actionNames[waiting.action] && <span>{actionNames[waiting.action]}</span>}
       {waiting.detail && <span>{waiting.detail}</span>}
+      {waiting.pointer && <WindowPosition preview={waiting.pointer} />}
       {waiting.text != null && <pre>{waiting.text}</pre>}
       {run.source === 'work' ? <span>待交付的稿件请在原事项中核对。</span>
         : waiting.kind === 'input' && <span className="desktop-card__note">{decision.input[0]}</span>}

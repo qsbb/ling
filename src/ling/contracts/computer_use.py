@@ -129,6 +129,47 @@ class GrantView(Strict):
     reason: str
 
 
+class Point(Strict):
+    x: Index
+    y: Index
+
+
+class Crop(Point):
+    width: Count
+    height: Count
+
+    def window_point(self, point: Point, width: int, height: int) -> Point:
+        """The centre of the sampled pixel, relative to the selected window only."""
+        if point.x >= width or point.y >= height:
+            raise ValueError("落点超出观察画面")
+        return Point(
+            x=self.x + (2 * point.x + 1) * self.width // (2 * width),
+            y=self.y + (2 * point.y + 1) * self.height // (2 * height),
+        )
+
+
+class WindowRegion(Strict):
+    width: Count
+    height: Count
+    area: Crop
+
+    @model_validator(mode="after")
+    def bounded(self) -> Self:
+        if (
+            self.width * self.height > 4 * MAX_PIXELS
+            or self.area.x + self.area.width > self.width
+            or self.area.y + self.area.height > self.height
+        ):
+            raise ValueError("裁剪区域超出共享窗口")
+        return self
+
+
+class PointerPreview(Strict):
+    width: Count
+    height: Count
+    points: Annotated[list[Point], Field(min_length=1, max_length=256)]
+
+
 class DecisionView(Strict):
     id: str
     kind: Literal["input", "review", "uncertain"]
@@ -136,6 +177,7 @@ class DecisionView(Strict):
     detail: str = ""
     target: str
     text: str | None = None
+    pointer: PointerPreview | None = None
 
 
 class RunView(Strict):
@@ -166,16 +208,6 @@ class Status(Strict):
     vision_model: Destination | None
     grants: list[GrantView]
     runs: list[RunView]
-
-
-class Point(Strict):
-    x: Index
-    y: Index
-
-
-class Crop(Point):
-    width: Count
-    height: Count
 
 
 class Read(Strict):
@@ -338,6 +370,7 @@ class Frame(Strict):
     height: Count
     byte_length: Annotated[Count, Field(le=MAX_BYTES)]
     format: Literal["png"]
+    window: WindowRegion | None = None
 
     @model_validator(mode="after")
     def allocation(self) -> Self:

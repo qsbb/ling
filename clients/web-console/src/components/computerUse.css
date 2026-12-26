@@ -74,3 +74,6 @@
   outline-offset: 5px;
   scroll-margin-block: 24px;
 }
+.cu-window-position { margin: 4px 0 0; color: var(--accent) }
+.cu-window-position svg { display: block; max-width: 100%; height: auto; overflow: visible }
+.cu-window-position figcaption { margin-top: 7px; font-size: 12px; color: var(--ink-soft) }

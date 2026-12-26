@@ -138,14 +138,15 @@ class Browser(WindowsSurface):
         super().__init__(native, {"local": self.win}, scope, None, witness, {})
 
     def close(self):
-        self.process.stdin.close()
+        # Request Playwright shutdown and drain the child before checking its exit.
+        # Leave time for Chromium to flush downloads and remove its temporary profile.
         try:
-            assert self.process.wait(timeout=5) == 0
+            self.process.communicate('{"kind":"end"}\n', timeout=30)
+            assert self.process.returncode == 0
         finally:
             if self.process.poll() is None:
                 self.process.kill()
-                self.process.wait()
-            self.process.stdout.close()
+                self.process.communicate()
 
     def exchange(self, request):
         print(json.dumps(request), file=self.process.stdin, flush=True)
@@ -244,14 +245,7 @@ class FerryModel(Scripted):
             yield item
 
 
-@pytest.mark.skipif(
-    not shutil.which("node") or not (CONSOLE / "node_modules/playwright").exists(),
-    reason="requires the console Playwright and its headless Chromium",
-)
-@pytest.mark.parametrize("flags", ["seed=1", "reverse", "canvas&seed=1", "canvas&reverse"])
-async def test_ferry_real_copy_from_controls_or_cropped_canvas(
-    logged_in, tmp_path, monkeypatch, flags
-):
+def allow_test_vision(monkeypatch):
     original_config = solitude.config
 
     async def visual(db, settings):
@@ -261,6 +255,17 @@ async def test_ferry_real_copy_from_controls_or_cropped_canvas(
         return replace(cfg, profiles={**cfg.profiles, "perception.vision": binding})
 
     monkeypatch.setattr(solitude, "config", visual)
+
+
+@pytest.mark.skipif(
+    not shutil.which("node") or not (CONSOLE / "node_modules/playwright").exists(),
+    reason="requires the console Playwright and its headless Chromium",
+)
+@pytest.mark.parametrize("flags", ["seed=1", "reverse", "canvas&seed=1", "canvas&reverse"])
+async def test_ferry_real_copy_from_controls_or_cropped_canvas(
+    logged_in, tmp_path, monkeypatch, flags
+):
+    allow_test_vision(monkeypatch)
     router = FerryModel()
     before = (FIXTURES / "ferry.html").read_bytes()
     surface = Browser(tmp_path, flags)
@@ -282,11 +287,22 @@ async def test_ferry_real_copy_from_controls_or_cropped_canvas(
                         result
                     )
                     assert len(surface.actions) == index
+                    if index == 0:
+                        # This model clicked inside the cropped right half. The owner's
+                        # preview must be in the full window, including after a refresh.
+                        preview = result["decision"]["pointer"]
+                        assert (preview["width"], preview["height"]) == (700, 800)
+                        assert preview["points"][0]["x"] >= 350
+                        assert (await wire.detail(run))["decision"]["pointer"] == preview
+                    else:
+                        assert result["decision"]["pointer"] is None
                     granted = await wire.command(
                         result, "approve", decision_id=result["decision"]["id"]
                     )
                     assert granted.status_code == 200, granted.text
                     result = await done(wire, run)
+                    if index == 0:
+                        assert surface.actions[0] == {"kind": "click", **preview["points"][0]}
             assert result["state"] == "ended" and result["outcome"] == "achieved", (
                 result,
                 surface.actions,

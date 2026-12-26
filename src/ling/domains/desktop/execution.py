@@ -88,11 +88,34 @@ def confirmation(obs: c.Observation, action: c.Action) -> dict:
     target = target_of(obs, action)
     # Stable identifiers belong to the selected local object. Never re-use an
     # observation ID or silently substitute another identically named field.
-    return {
+    result: dict = {
         "scene": None if target else obs.scene_ref,
         "state": target.state_ref if target else None,
         "action": action.model_dump(exclude_none=True),
     }
+    if not target and obs.frame and obs.frame.window:
+        # Even a visually identical crop at a different location needs a new approval.
+        result["projection"] = [obs.frame.width, obs.frame.height, obs.frame.window.model_dump()]
+    return result
+
+
+def pointer_preview(frame: c.Frame, action: c.Click | c.Scroll | c.Drag):
+    points = action.points if isinstance(action, c.Drag) else [action.point]
+    window = frame.window
+    preview = None
+    origin = f"图像 {frame.width} × {frame.height}"
+    if window:
+        points = [window.area.window_point(p, frame.width, frame.height) for p in points]
+        preview = c.PointerPreview(width=window.width, height=window.height, points=points)
+        origin = f"窗口 {window.width} × {window.height}"
+    start = f"({points[0].x}, {points[0].y})"
+    if isinstance(action, c.Click):
+        detail = f"{'右键' if action.button == 'right' else '左键'} {start}"
+    elif isinstance(action, c.Drag):
+        detail = f"{start} → ({points[-1].x}, {points[-1].y})"
+    else:
+        detail = f"{start} {action.ticks:+d} 格"
+    return preview, f"{detail} · {origin}"
 
 
 async def input_busy(db, device, now) -> bool:
@@ -179,23 +202,17 @@ async def prepare(
     elif changed or grant.policy["confirm_input"]:
         # Work and life contents do not go into a generic desktop history.
         label = grant.policy["scope"]["label"]
-        if target and run.source == "manual":
+        if target and run.source == "manual" and (target.name or target.role) != label:
             label += " · " + (target.name or target.role)
         text = action.text if isinstance(action, c.Edit) and run.source == "manual" else None
         if isinstance(action, c.Edit) and action.material and run.source == "manual":
             text = cu.unseal(box, run)["value"]
         detail = "编辑区内容已变化，继续会替换当前内容。请先在本机核对。" if changed else ""
+        pointer = None
         if isinstance(action, c.Key):
             detail = action.key
-        elif isinstance(action, c.Click):
-            detail = f"{'右键' if action.button == 'right' else '左键'} ({action.point.x}, {action.point.y})"
-        elif isinstance(action, c.Drag):
-            first, last = action.points[0], action.points[-1]
-            detail = f"({first.x}, {first.y}) → ({last.x}, {last.y})"
-        elif isinstance(action, c.Scroll):
-            detail = f"({action.point.x}, {action.point.y}) {action.ticks:+d} 格"
-        if not target and obs.frame:
-            detail += f" · 图像 {obs.frame.width} × {obs.frame.height}"
+        elif isinstance(action, c.Click | c.Scroll | c.Drag) and obs.frame:
+            pointer, detail = pointer_preview(obs.frame, action)
         cu.decision(
             box,
             run,
@@ -204,6 +221,7 @@ async def prepare(
             action=action.kind,
             text=text,
             detail=detail,
+            pointer=pointer,
             pending=binding,
         )
         if not target and obs.frame:

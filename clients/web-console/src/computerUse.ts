@@ -25,6 +25,11 @@ export interface UseGrant {
   available: boolean;
   reason: string;
 }
+export interface PointerPreview {
+  width: number;
+  height: number;
+  points: { x: number; y: number }[];
+}
 export interface UseRun {
   id: string;
   grant_id: string;
@@ -47,6 +52,7 @@ export interface UseRun {
     action: string;
     text: string | null;
     detail?: string;
+    pointer?: PointerPreview | null;
   } | null;
 }
 interface Destination { key: string; label: string }

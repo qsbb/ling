@@ -26,6 +26,7 @@ from connectors.sdk.desktop_input import idle, input_slot
 from PIL import Image
 
 from ling.contracts import computer_use as c
+from ling.domains.desktop.execution import confirmation, pointer_preview
 
 
 def test_transport_requires_encryption_outside_loopback():
@@ -62,6 +63,49 @@ def test_downsample_crop_and_negative_second_monitor(monkeypatch):
         assert absolute(x, -1920, 3840) * 3840 // 65536 == x + 1920
     with pytest.raises(NotCalled):
         absolute(1920, -1920, 3840)
+
+
+@pytest.mark.parametrize("kind", ["click", "drag", "scroll"])
+def test_approval_and_actual_window_points_agree_without_exposing_monitor(kind):
+    from connectors.desktop.computer_surface import Projection
+
+    projection = Projection(-2100, -750, 900, 600, (510, 117, 341, 279), (157, 98))
+    frame = c.Frame(
+        frame_id="a",
+        width=157,
+        height=98,
+        format="png",
+        byte_length=20,
+        window=c.WindowRegion(width=900, height=600, area=projection.area),
+    )
+    first, last = c.Point(x=0, y=0), c.Point(x=156, y=97)
+    if kind == "drag":
+        action = c.Drag(kind="drag", points=[first, c.Point(x=87, y=66), last])
+    elif kind == "click":
+        action = c.Click(kind="click", point=last, button="right")
+    else:
+        action = c.Scroll(kind="scroll", point=first, ticks=-2)
+    preview, text = pointer_preview(frame, action)
+    assert "窗口 900 × 600" in text
+    assert "-2100" not in text and "-750" not in preview.model_dump_json()
+    scene = Scene("document", [], projection=projection)
+    assert [(p.x - 2100, p.y - 750) for p in preview.points] == scene.points(action)
+    # The same image from a new offset cannot consume approval for the old location.
+    obs = SimpleNamespace(frame=frame, scene_ref="same", targets=[])
+    before = confirmation(obs, action)
+    shifted = projection.area.model_copy(update={"x": 500})
+    frame.window = c.WindowRegion(width=900, height=600, area=shifted)
+    assert confirmation(obs, action) != before
+    frame.window = None
+    preview, text = pointer_preview(frame, action)
+    assert preview is None and "图像 157 × 98" in text
+
+
+def test_invalid_window_region_cannot_create_an_approval():
+    with pytest.raises(ValueError):
+        c.WindowRegion(width=900, height=300, area=c.Crop(x=100, y=60, width=801, height=80))
+    with pytest.raises(ValueError):
+        c.WindowRegion(width=900, height=300, area=c.Crop(x=100, y=60, width=800, height=241))
 
 
 def test_visual_target_rechecks_origin_roi_and_document_but_not_clock():
