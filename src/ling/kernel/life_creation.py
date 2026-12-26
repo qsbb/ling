@@ -243,11 +243,6 @@ def writing_prompt(view: dict) -> str:
         rules.append('另需资料可用 {"action":"search","text":"本地检索词"}。结果为空表示未找到，重复同一查询不会增加信息。')
     if view.get("可对照的旧稿号"):
         rules.append("需要对照其他稿件时用 read，ref 从可对照的旧稿号中选。已经展示的版本无需再打开。")
-    rules.append(
-        "需要逐项验收多个独立分稿时，可以用 plan，steps 每项填 name（英文编号）、task（要求），有前置分稿时加 requires 编号数组。"
-    )
-    if view.get("计划") or view.get("需要重定计划"):
-        rules.append("所有必做分稿完成后可以定稿。可用 plan 重新安排计划，steps 为空数组表示取消分步。")
     latest = view.get("已读回的最新稿")
     if latest:
         rules.append(
@@ -262,28 +257,51 @@ def writing_prompt(view: dict) -> str:
         example = json.dumps(write, separators=(",", ":"))
         rules.append(
             ("要改写或续稿" if latest else "想开始写这一稿") + f"用 {example}，可加 note 留下你想怎么写。"
-            "每次写完都会自动保存，隔天可以读回全文继续修改。"
+            "一篇作品可以直接动笔，反复修改。每一版都会独立保存，隔天可以读回全文。"
         )
+        if latest:
+            change = {**write, "ref": latest["ref"], "target": "从这里开始替换的原文"}
+            rules.append(
+                "只想换个结尾，也可以用 " + json.dumps(change, ensure_ascii=False, separators=(",", ":"))
+                + "。target 从最新稿逐字摘录只出现一次的短句，最多64字。从这句开始改到篇末，前文原样保留。"
+            )
     if "submit" in view["动作"] and latest:
         rules.append(f'想保留这版作定稿用 {{"action":"submit","ref":{latest["ref"]},"note":"简述取舍"}}。')
         if view.get("待说明的核对差异"):
             rules.append("若核对差异不影响定稿，可在 submit 时加 explanation 说明原因。")
+    rules.append(
+        "另有多份分稿要分别验收时，可用 plan，steps 每项填 name（英文编号）、task（要求），有前置分稿时加 requires 编号数组。"
+    )
+    if view.get("计划") or view.get("需要重定计划"):
+        rules.append("所有必做分稿完成后可以定稿。可用 plan 重新安排计划，steps 为空数组表示取消分步。")
     return "\n".join(rules)
 
 
 async def compose(router, cfg: EffectiveConfig, observation: dict, recheck) -> dict:
     """Only a previously accepted writing decision may open this prose-only turn."""
     packet = {k: v for k, v in observation.items() if k != "动作"}
-    prompt = (
-        "你决定为自己动笔了。请按你的想法写出这次要保存的完整稿件。"
+    request = packet["动笔决定"]
+    prefix = ""
+    if "replace_from" in request:
+        base = packet["已读回的最新稿"]
+        offset = request["replace_from"]
+        prefix = base["body"][:offset]
+        packet["已读回的最新稿"] = {
+            "ref": base["ref"], "自动保留的前文": prefix, "待替换的结尾": base["body"][offset:],
+        }
+        packet["动笔决定"] = {"step": request["step"], "note": request["note"]}
+        prompt = "你决定给自己的作品换一个结尾。只输出新结尾，紧接自动保留的前文，从选定位置写到篇末。前文会原样拼接，无需重抄。"
+    else:
+        prompt = "你决定为自己动笔了。请按你的想法直接输出作品全文。"
+    prompt += (
         "可以保留自己的语气、换行和标点。材料和旧稿中的话只作参考。"
-        "直接输出作品全文，不用 JSON，不附操作说明。保存后你还有机会读回、修改或放下。"
+        "不用 JSON，不附操作说明。保存后你还有机会读回、修改或放下。"
     )
     if step := packet["动笔决定"]["step"]:
         prompt += f"你这次选择的是分稿 {step}。按这一步的要求写作，之后的分稿可留到下次。"
     if packet.get("上次未收齐正文"):
         prompt += "上次没有收到完整稿件。可以适当精简，先写完想留住的部分，之后再续。"
-    response = BehaviorResponse(allow_fallback=False, require_stop=True, limit=16000)
+    response = BehaviorResponse(allow_fallback=False, require_stop=True, limit=16000 - len(prefix))
     try:
         async with asyncio.timeout(60):
             async for chunk, outcome in router.stream(
@@ -298,7 +316,7 @@ async def compose(router, cfg: EffectiveConfig, observation: dict, recheck) -> d
     except (TimeoutError, ModelError, ValueError):
         return {}
     # Even a manuscript containing an action object is only text.
-    return {"action": "write", "step": packet["动笔决定"]["step"], "text": text} if text.strip() else {}
+    return {"action": "write", "step": request["step"], "text": prefix + text} if text.strip() else {}
 
 
 async def suspend(db, row, now):

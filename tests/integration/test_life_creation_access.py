@@ -503,3 +503,108 @@ async def test_private_writing_turn_is_prose_only_and_has_its_own_receipt(logged
             state = await get(logged_in, work.id)
             assert state["spent"] == 3 and state["latest"]
             assert (await get(logged_in, work.id, f"/artifacts/{state['latest']}"))["body"] == text
+
+
+@pytest.mark.parametrize("case", ["new_ending", "stale", "missing", "ambiguous", "mixed", "withdrawn", "too_long"])
+async def test_rewrite_only_the_chosen_ending_of_a_verified_private_draft(logged_in, route, yesterday, case):
+    settings = worker.get_settings()
+    await _choose(logged_in, route, {"action": "work", "ref": "m1"})
+    work = await _one_work()
+    prefix = "# 窗前的杯子\n\n他把杯子搁在窗前。  \n风停了。\n\n"
+    original = prefix + FIRST
+    if case == "stale":
+        assert await advance(settings, Model(dict(action="write", text=FIRST)), clock=lambda: route.now)
+        previous = (await get(logged_in, work.id))["latest"]
+    assert await advance(settings, Model(dict(action="write", text=original)), clock=lambda: route.now)
+    base = (await get(logged_in, work.id))["latest"]
+    route.now += timedelta(days=1)
+    change = dict(action="write", ref=base, target="杯子以为", note=NOTE)
+    if case == "stale":
+        change["ref"] = previous
+    if case == "missing":
+        change["target"] = "不存在的原句"
+    if case == "ambiguous":
+        change["target"] = "杯子"
+    if case == "mixed":
+        change["text"] = "不应覆盖全文或直接拼接"
+    review = Model(change)
+    assert await advance(settings, review, clock=lambda: route.now)
+    assert review.inputs[0]["已读回的最新稿"]["body"] == original
+    assert (await get(logged_in, work.id))["latest"] == base
+    event = (await get(logged_in, work.id, "/events"))[-1]
+    if case in {"stale", "missing", "ambiguous", "mixed"}:
+        assert event["kind"] == "invalid"
+        assert "draft_request" not in (await _one_work()).progress
+        retry = Model(dict(action="submit", ref=base, note="先留下原稿"))
+        assert await advance(settings, retry, clock=lambda: route.now)
+        assert retry.inputs[0]["已读回的最新稿"]["body"] == original
+        assert retry.inputs[0]["上一步观察"]["error"]
+        assert (await _one_work()).state == "completed"
+        return
+    assert event["kind"] == "draft_requested"
+    assert "杯子以为" not in str((await _one_work()).progress["draft_request"])
+
+    class Ending:
+        async def stream(self, config, *, messages, recheck_authorization, **kwargs):
+            await recheck_authorization()
+            packet = json.loads(messages[-1].content)
+            assert "动作" not in packet and "只输出新结尾" in messages[0].content
+            assert packet["已读回的最新稿"] == {"ref": base, "自动保留的前文": prefix, "待替换的结尾": FIRST}
+            if case == "withdrawn":
+                await _erase(logged_in, route, yesterday)
+            text = LAST if case != "too_long" else "字" * (16001 - len(prefix))
+            yield ModelChunk(delta=text, done=True, finish_reason="stop"), StreamOutcome()
+
+    assert await advance(settings, Ending(), clock=lambda: route.now)
+    work = await _one_work()
+    if case in {"withdrawn", "too_long"}:
+        assert work.state == ("blocked" if case == "withdrawn" else "ready")
+        async with session_scope() as db:
+            assert list(await db.scalars(select(WorkEvent.seq).where(WorkEvent.kind == "artifact"))) == [base]
+        return
+    latest = (await get(logged_in, work.id))["latest"]
+    assert latest != base
+    assert (await get(logged_in, work.id, f"/artifacts/{base}"))["body"] == original
+    updated = await get(logged_in, work.id, f"/artifacts/{latest}")
+    assert updated["base"] == base and updated["body"] == prefix + LAST
+    finish = Model(dict(action="submit", ref=latest, note="保留原先的开头"))
+    assert await advance(settings, finish, clock=lambda: route.now)
+    assert finish.inputs[0]["已读回的最新稿"]["body"] == prefix + LAST
+    assert (await _one_work()).state == "completed"
+
+
+@pytest.mark.parametrize("when", ["before_send", "returning"])
+async def test_recovered_older_head_cannot_receive_a_newer_drafts_ending(logged_in, route, yesterday, when):
+    settings = worker.get_settings()
+    await _choose(logged_in, route, {"action": "work", "ref": "m1"})
+    wid = (await _one_work()).id
+    versions = []
+    for body in (FIRST, "窗前有一只杯子。\n\n" + FIRST):
+        assert await advance(settings, Model(dict(action="write", text=body)), clock=lambda: route.now)
+        versions.append((await get(logged_in, wid))["latest"])
+    change = Model(dict(action="write", ref=versions[-1], target=FIRST))
+    assert await advance(settings, change, clock=lambda: route.now)
+    sent = []
+
+    class Changed:
+        async def stream(self, config, *, messages, recheck_authorization, **kwargs):
+            async def restore():
+                async with session_scope() as db:
+                    row = await db.get_one(WorkRow, wid, with_for_update=True)
+                    row.progress = {**row.progress, "latest": versions[0]}
+
+            if when == "before_send":
+                await restore()
+            await recheck_authorization()
+            sent.append(messages)
+            if when == "returning":
+                await restore()
+            yield ModelChunk(delta=LAST, done=True, finish_reason="stop"), StreamOutcome()
+
+    assert await advance(settings, Changed(), clock=lambda: route.now)
+    assert len(sent) == int(when == "returning")
+    assert (await get(logged_in, wid))["latest"] == versions[0]
+    history = [e["kind"] for e in await get(logged_in, wid, "/events")]
+    assert history.count("artifact") == 2 and history[-1] == "outdated"
+    assert not await advance(settings, Model(), clock=lambda: route.now)
+    assert (await _one_work()).state == "review"

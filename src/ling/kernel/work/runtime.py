@@ -180,6 +180,13 @@ async def snapshot(db, w, now, settings, offers, commission: Commission):
         if request := p.get("draft_request"):
             if request["base"] != p.get("latest") or request["revision"] != w.revision:
                 raise Conflict("动笔前的稿件或要求已变化")
+            if "replace_from" in request:
+                offset = request["replace_from"]
+                ensure(
+                    last and last.data["digest"] == request.get("base_digest")
+                    and type(offset) is int and 0 <= offset < len(last.data["body"]),
+                    "要改写的原稿已变化",
+                )
             plan.resolve(p, request["step"])
             view["动笔决定"] = request
             if p.get("failures"):
@@ -203,6 +210,9 @@ async def snapshot(db, w, now, settings, offers, commission: Commission):
             view["动作"].remove("read")
         if not await KnowledgeService(db).work_search_available(subject_id=w.subject_id):
             view["动作"].remove("search")
+        # Multiple versions of one piece do not require a multi-part plan.
+        view["动作"].remove("plan")
+        view["动作"].append("plan")
     return view
 
 
@@ -448,12 +458,22 @@ async def apply(db, w, a, d, now, view):
         record(db, w, d.action, {"note": d.note})
     elif d.action == "write":
         plan.resolve(p, d.step)
-        if view.get("私人创作") and d.model_fields_set <= {"action", "step", "note"}:
+        if view.get("私人创作") and (not d.text or "target" in d.model_fields_set):
             # The next claim has its own budget, lease and source checks. A
             # request to write is neither a draft nor a successful observation.
-            update_progress(w, draft_request={
+            request = {
                 "step": d.step, "note": d.note, "base": p.get("latest"), "revision": w.revision,
-            })
+            }
+            ensure(d.model_fields_set <= {"action", "step", "note", "target", "ref"}, "动笔时只选写法，正文下一步另写")
+            if d.model_fields_set & {"target", "ref"}:
+                latest = view.get("已读回的最新稿")
+                ensure(latest and d.ref == latest["ref"] == request["base"], "改写结尾须指定已读回的最新稿号")
+                ensure(d.target and d.target.strip(), "请用 target 指定从哪里开始改写")
+                body = latest["body"]
+                start = body.find(d.target)
+                ensure(start >= 0 and start == body.rfind(d.target), "请从最新稿选一处只出现一次的原文")
+                request.update(replace_from=start, base_digest=latest["digest"])
+            update_progress(w, draft_request=request)
             record(db, w, "draft_requested", {"step": d.step})
             if d.note:
                 update_progress(w, note=d.note)
@@ -589,6 +609,17 @@ async def apply(db, w, a, d, now, view):
         update_progress(w, note=d.note)
 
 
+async def private_draft_current(db, w, view):
+    """A pending decision may refer only to the version the role actually saw."""
+    latest = view.get("已读回的最新稿")
+    if not latest:
+        return not w.progress.get("latest")
+    if latest["ref"] != w.progress.get("latest"):
+        return False
+    saved = await artifact(db, w, latest["ref"])
+    return saved is not None and saved.data["digest"] == latest["digest"]
+
+
 async def advance(settings, router, *, clock=utcnow):
     if await calls.dispatch(settings, clock=clock):
         return True
@@ -609,6 +640,7 @@ async def advance(settings, router, *, clock=utcnow):
                 not w or not a or w.state != "thinking" or a.state != "active"
                 or w.progress.get("attempt") != aid or w.epoch != a.epoch or a.expires_at <= now
                 or w.progress.get("draft_request") != view.get("动笔决定")
+                or not await private_draft_current(db, w, view)
                 or await autonomous_life_epoch(db, settings.actor_id) != a.package["life_epoch"]
                 or (await config(db, settings)).revision != cfg.revision
                 or boundaries.permit(settings, w) != a.package["permit"]
@@ -684,6 +716,7 @@ async def advance(settings, router, *, clock=utcnow):
             or await grants.view(db, w) != view["发送许可"]
             or checked != scope
             or w.progress.get("draft_request") != view.get("动笔决定")
+            or (scope.inspiration and not await private_draft_current(db, w, view))
             or commission != Commission(view["授权材料"], view["方向"])
             or await plan.choices(db, w, a.created_at, lock=True) != view["其他可做的事"]
             or digest(await children.capabilities(db, w)) != a.package.get("assistants")
