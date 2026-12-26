@@ -122,6 +122,7 @@ from ling.kernel.schedule_visibility import (
     private_calendar_ids,
     private_segment_ids,
     visible_segments,
+    visible_to,
 )
 from ling.kernel.scheduled_contact import original_contact_basis_available, planned_target
 from ling.settings.user_preferences import load_user_timezone, owner_subject_id
@@ -209,13 +210,6 @@ def continues_flags(
     拿它比永远得到 False。
     """
     return _aware(start_at) < _aware(window_start), _aware(end_at) > _aware(window_end)
-
-
-def visible_to(visibility: str | None, *, is_owner: bool) -> bool:
-    """``actor_private`` 只对 owner 可见；``NULL``（旧段未知）按可见处理。"""
-    if is_owner:
-        return True
-    return visibility in (None, "", "public")
 
 
 def viewer_is_owner(

@@ -446,13 +446,18 @@ class ActivityService:
         await self._lock_focus()
         return await self._switch(f"window:{window_id}", receipt_ref, at, expected=f"activity:{expected_activity_id}")
 
-    async def current(self, *, visibility: str | None = None) -> ActivityView | None:
+    async def current(
+        self, *, visibility: str | None = None,
+        exclude: Callable[[ActivityRow], Awaitable[bool]] | None = None,
+    ) -> ActivityView | None:
         pointer = await self._session.get(ActivityForeground, self._actor_id)
         if pointer is None or not pointer.target_ref.startswith("activity:"):
             return None
         row = await self._session.get(ActivityRow, pointer.target_ref.removeprefix("activity:"))
         if (row is None or row.actor_id != self._actor_id or row.state not in {"running", "paused"}
                 or (visibility is not None and row.visibility != visibility)):
+            return None
+        if exclude and await exclude(row):
             return None
         return self._view(row)
 
@@ -469,18 +474,30 @@ class ActivityService:
         ).order_by(ActivityRow.created_at, ActivityRow.id).execution_options(populate_existing=True))
         return [self._view(row) for row in rows]
 
-    async def history(self, limit: int = 20, *, visibility: str | None = None) -> list[ActivityView]:
+    async def history(
+        self, limit: int = 20, *, visibility: str | None = None,
+        exclude: Callable[[ActivityRow], Awaitable[bool]] | None = None,
+    ) -> list[ActivityView]:
+        if limit <= 0:
+            return []
         query = select(ActivityRow).where(ActivityRow.actor_id == self._actor_id)
         if visibility is not None:
             query = query.where(ActivityRow.visibility == visibility)
-        rows = list(
-            (
-                await self._session.execute(
-                    query.order_by(ActivityRow.updated_at.desc()).limit(limit)
-                )
-            ).scalars()
-        )
-        return [self._view(r) for r in rows]
+        query = query.order_by(ActivityRow.updated_at.desc(), ActivityRow.id)
+        if exclude is None:
+            return [self._view(row) for row in await self._session.scalars(query.limit(limit))]
+        # 私有来源不能挤掉公开历史，否则仅凭返回条数就能推断隐藏的活动。
+        views = []
+        rows = await self._session.stream_scalars(query.execution_options(yield_per=limit))
+        try:
+            async for row in rows:
+                if not await exclude(row):
+                    views.append(self._view(row))
+                    if len(views) == limit:
+                        break
+        finally:
+            await rows.close()
+        return views
 
     @staticmethod
     def _view(row: ActivityRow) -> ActivityView:

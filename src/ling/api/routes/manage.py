@@ -974,18 +974,27 @@ async def list_places(auth: CurrentAuth, session: DbSession, settings: SettingsD
 
 @router.get("/activity")
 async def list_activity(auth: CurrentAuth, session: DbSession, settings: SettingsDep) -> dict:
+    from ling.api.routes.life_timeline import viewer_is_owner
     from ling.domains.activity_sources import source_current
     from ling.domains.evidence_kinds import schedule_sources
     from ling.infra.agenda_source_refs import stale_schedule_observations
+    from ling.kernel.calendar_lineage import CalendarLineage
+    from ling.settings.user_preferences import owner_subject_id
 
-    service = ActivityService(session, actor_id=_actor_id(settings))
+    actor_id = _actor_id(settings)
+    service = ActivityService(session, actor_id=actor_id)
     visibility = None if auth.user.role == "owner" else "public"
-    current = await service.current(visibility=visibility)
-    history = await service.history(limit=10, visibility=visibility)
-    views = {item.activity_id: item for item in [*history, current] if item}
     now = datetime.now(UTC)
+    exclude = None
+    if visibility and not viewer_is_owner(
+        role=auth.user.role, subject_id=auth.user.subject_id, owner_subject=await owner_subject_id(session),
+    ):
+        exclude = CalendarLineage(session, actor_id, member_subject_id=auth.user.subject_id, now=now).activity
+    current = await service.current(visibility=visibility, exclude=exclude)
+    history = await service.history(limit=10, visibility=visibility, exclude=exclude)
+    views = {item.activity_id: item for item in [*history, current] if item}
     revoked = await stale_schedule_observations(
-        session, actor_id=_actor_id(settings), now=now,
+        session, actor_id=actor_id, now=now,
         segment_ids=[key for row in views.values() for key in schedule_sources(row)],
     )
     visible = {}

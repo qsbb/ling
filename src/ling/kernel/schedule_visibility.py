@@ -18,6 +18,11 @@ from ling.domains.goals.service import readable_commitment, reserved_commitment
 from ling.infra.models import CommitmentRow, ScheduleSegmentRow
 
 
+def visible_to(visibility: str | None, *, is_owner: bool) -> bool:
+    """成员只读公开段，兼容没有可见性标记的旧段。"""
+    return is_owner or visibility in (None, "", "public")
+
+
 def _descendants(rows: Sequence[ScheduleSegmentRow], excluded: set[str]) -> set[str]:
     """细化子段仅记录父段引用，沿 block → hour → minute 继承受众。"""
     for _ in range(2):

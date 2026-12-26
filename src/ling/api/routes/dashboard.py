@@ -230,6 +230,7 @@ async def get_dashboard(
     cached_purge_open: bool | None = None
     cached_owner_subject_loaded = False
     cached_owner_subject: str | None = None
+    member_lineage = CalendarLineage(session, actor_id, member_subject_id=subject_id, now=snapshot_moment)
 
     async def get_actor_timezone() -> str:
         nonlocal cached_actor_timezone
@@ -293,7 +294,7 @@ async def get_dashboard(
         )
         if current is None:
             return _section(SECTION_EMPTY)
-        if not await can_view_calendar() and await CalendarLineage(session, actor_id).activity(
+        if not await can_view_calendar() and await member_lineage.activity(
             await session.get(ActivityRow, current.activity_id)
         ):
             return _section(SECTION_EMPTY)
@@ -422,7 +423,7 @@ async def get_dashboard(
         # 这里用 presence 域的默认回退（`unknown`），并把"这次是不是回退"标出来，
         # 免得前端把 unknown 读成"她闲着"。见 `domains/fallback.py`。
         raw = await service.scene()
-        if not await can_view_calendar() and await CalendarLineage(session, actor_id).scene(raw):
+        if not await can_view_calendar() and await member_lineage.scene(raw):
             raw = SceneView("unknown", None, None, "unknown", None, expired=False)
         scene, scene_input = service.resolve_scene(raw)
         notice = FallbackNotice.model_validate(scene_input.notice())
