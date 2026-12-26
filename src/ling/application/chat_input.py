@@ -604,12 +604,12 @@ async def receive_input(
     forget = parse_forget_request(text) if window.visibility in {"subject_private", "window_private"} else None
     if body.verify_device and (forget is not None or text.lstrip().startswith("/")):
         raise LingError(ErrorCode.forbidden, "设备输入仅用于对话", status_code=403)
+    quotes_work_invitation = False
     if forget is None:
         from ling.kernel.private_interaction import can_share_dialogue
 
         # The chooser may run on a separate profile. Give it the fact of
         # the reply, never the old message, excerpt or any reading data.
-        quotes_work_invitation = False
         if reply_reference:
             from ling.kernel.work.invitation import quoted_invitation
 
@@ -709,10 +709,11 @@ async def receive_input(
         return AcceptedTurn(turn.id, turn.attempt, tuple(forget_response()))
 
     # 她说"稍后再提"时落一条意图；来源固定为这条消息。
+    reader_followup_recorded = False
     if getattr(decision, "followup", None) is not None:
         from ling.domains.intent.service import record_followup
 
-        await record_followup(
+        registered = await record_followup(
             conversation.session,
             actor_id=settings.actor_id,
             followup=decision.followup,
@@ -720,6 +721,8 @@ async def receive_input(
             window_id=window.id,
             source_ref=f"msg:{user_msg.message_id}",
         )
+        # Only the fact of registration belongs to the current reply.
+        reader_followup_recorded = quotes_work_invitation and registered is not None
 
     emit_event(
         logger,
@@ -865,6 +868,7 @@ async def receive_input(
         # 不列 `[poke:…]` 这类渠道动作，因为它们在 Web 上无处执行。
         channel_capabilities=None,
         reply_reference=reply_reference,
+        reader_followup_recorded=reader_followup_recorded,
         direct_inbound_debug=effective.dialogue.direct_inbound_debug,
         choose_in_reply=decision.choose_in_reply,
     )

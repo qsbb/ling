@@ -1,6 +1,7 @@
 """An intention to follow up is the author's wish. The reader may have other plans."""
 
 import json
+import re
 from datetime import timedelta
 
 import pytest
@@ -10,6 +11,7 @@ from ling import worker
 from ling.domains.intent import service
 from ling.infra.db import session_scope
 from ling.infra.models import (
+    DeferredReply,
     IntentRow,
     Message,
     ProactiveDraftBinding,
@@ -150,6 +152,8 @@ async def test_reader_decision_stays_current_until_actual_delivery(logged_in, ro
     await worker.handle_proactive_draft({})
     [decision, words] = model.calls
     assert ASK in decision and later in decision and EXCERPT not in decision
+    assert "谁来开口" in decision and "后来" in decision
+    assert GOAL in words and "读者" in words and "原稿" in words and "当时已经定稿" in words
     assert "当初对方回复邀请" not in words and "后来对方说" not in words
     assert all(secret not in str(model.calls) for secret in (OTHER, LAST, FIRST, IDEA, NOTE))
     async with session_scope() as db:
@@ -220,7 +224,7 @@ async def test_when_she_waits_a_new_reply_can_change_her_mind(logged_in, route, 
     async with session_scope() as db:
         op = await db.get_one(ProactiveOpportunity, oid)
         assert op.state == "candidate" and route.now < op.not_before < op.expires_at
-        assert "十分钟" in before and op.not_before == route.now + timedelta(minutes=10)
+        assert op.not_before == route.now + timedelta(minutes=10)
         when = op.not_before
     route.now += timedelta(minutes=1)
     _clock(monkeypatch, route.now)
@@ -280,6 +284,7 @@ async def test_only_the_latest_words_fit_a_single_recall_and_closed_work_adds_no
     await worker.handle_proactive_draft({})
     [prompt] = model.calls
     assert GOAL in prompt and ASK not in prompt and LATER not in prompt
+    assert "谁来开口" not in prompt
 
 
 async def test_queued_reader_choice_rechecks_before_sending_words_to_the_model(logged_in, route, edition, monkeypatch):
@@ -295,3 +300,64 @@ async def test_queued_reader_choice_rechecks_before_sending_words_to_the_model(l
     async with session_scope() as db:
         op = await db.get_one(ProactiveOpportunity, oid)
         assert not op.draft_text and op.state != "sent"
+
+
+@pytest.mark.parametrize("mode", ["saved", "both", "not_recorded", "no_wish", "ordinary"])
+async def test_current_reply_knows_if_a_later_contact_was_recorded(
+    logged_in, route, edition, monkeypatch, mode,
+):
+    monkeypatch.setattr(service, "utcnow", lambda: route.now)
+    await allow(logged_in, edition, excerpt="")
+    monkeypatch.setattr(worker, "_MEMORY_ROUTER", Choices("draft"))
+    await worker.handle_scheduled_contact({})
+    [item] = await listings(logged_in)
+    dialogue = []
+    original = logged_in.app.state.router.stream
+
+    async def respond(config, *, profile, messages, **kwargs):
+        if _is_choice_call(messages):
+            choice = {"respond": True, "reason": "想接眼前这句话。"}
+            if mode != "no_wish":
+                choice["followup"] = {"goal": "只在稍后的打算里有的蓝风筝", "after_minutes": 20}
+            answer = json.dumps(choice, ensure_ascii=False)
+        elif profile.startswith("dialogue."):
+            dialogue.append("\n".join(m.content for m in messages))
+            answer = "等你有空我们再说。"
+            if mode == "both":
+                code = re.search(r"<<动作 ([A-HJ-NP-Z2-9]{4}) 延后", dialogue[-1])
+                assert code
+                answer = f"<<动作 {code[1]} 延后 10>>"
+        else:
+            async for part in original(config, profile=profile, messages=messages, **kwargs):
+                yield part
+            return
+        yield ModelChunk(delta=answer), StreamOutcome()
+        yield ModelChunk(done=True, finish_reason="stop"), StreamOutcome()
+
+    async def no_record(*args, **kwargs):
+        return None
+
+    if mode == "not_recorded":
+        monkeypatch.setattr(service, "record_followup", no_record)
+    monkeypatch.setattr(logged_in.app.state.router, "stream", respond)
+    quote = None if mode == "ordinary" else item["message_id"]
+    words_from_reader = "等十秒再回这一条。二十分钟后你来问我对结尾的看法吧。" if mode == "both" else ASK
+    mid = await _web(logged_in, route, words_from_reader, quote=quote)
+    [words] = dialogue
+    assert ("另行记下" in words) == (mode in ("saved", "both"))
+    if mode in ("saved", "both"):
+        assert words.index("延后 90") < words.index("另行记下") < words.index(words_from_reader)
+    assert ("当时已经定稿" in words) == (mode != "ordinary")
+    assert "蓝风筝" not in words and LAST not in words and EXCERPT not in words
+    async with session_scope() as db:
+        wish = await db.scalar(select(IntentRow).where(IntentRow.source_ref == "msg:" + mid))
+        assert (wish is not None) == (mode in ("saved", "ordinary", "both"))
+        if wish:
+            assert "蓝风筝" in wish.goal
+            assert wish.not_before == route.now + timedelta(minutes=20)
+        msg = await db.get_one(Message, mid)
+        delayed = await db.scalar(select(DeferredReply).where(DeferredReply.source_turn_id == msg.turn_id))
+        assert (delayed is not None) == (mode == "both")
+        if delayed:
+            assert delayed.applied_delay_ms == 10_000 and delayed.state == "pending"
+            assert not await db.scalar(select(Message.id).where(Message.turn_id == msg.turn_id, Message.role == "actor"))

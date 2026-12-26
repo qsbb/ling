@@ -1073,6 +1073,7 @@ class TurnCoordinator:
         focus_only: bool = False,
         direct_inbound_debug: bool = False,
         choose_in_reply: bool = False,
+        reader_followup_recorded: bool = False,
         qq_browse: QQBrowse | None = None,
         dialogue_media: Callable[[], Awaitable[list[ChatMessageIn]]] | None = None,
     ) -> asyncio.Queue[TurnStreamEvent | None]:
@@ -1106,6 +1107,7 @@ class TurnCoordinator:
                     focus_only=focus_only,
                     direct_inbound_debug=direct_inbound_debug,
                     choose_in_reply=choose_in_reply,
+                    reader_followup_recorded=reader_followup_recorded,
                     qq_browse=qq_browse, dialogue_media=dialogue_media,
                 ),
                 name=f"turn:{turn_id}",
@@ -1162,6 +1164,7 @@ class TurnCoordinator:
         focus_only: bool = False,
         direct_inbound_debug: bool = False,
         choose_in_reply: bool = False,
+        reader_followup_recorded: bool = False,
         qq_browse: QQBrowse | None = None,
         dialogue_media: Callable[[], Awaitable[list[ChatMessageIn]]] | None = None,
     ) -> None:
@@ -2174,12 +2177,22 @@ class TurnCoordinator:
                     )
                     prompt = menu.issue(messages)
                     if prompt:
-                        insert_at = next((i for i,m in enumerate(messages) if m.role != "system"),len(messages))
-                        messages.insert(insert_at, ChatMessageIn(role="system", content=prompt))
-                        compiled.annotated.insert(insert_at,CompiledMessage(
-                            role="system",content=prompt,key=lane_key("capabilities"),lane="capabilities",
-                        ))
-                        compiled.meta["system_message_count"] = insert_at+1
+                        notices = [("capabilities", prompt)]
+                        if reader_followup_recorded and menu.delay:
+                            notices.append((
+                                "self_state",
+                                "你想稍后再来找读者，这件事已另行记下。读者说的时间是指下一次联系，"
+                                "还是指眼前这一条回复？此刻可以直接回复。要把眼前的回复也推迟几秒，才用延后。",
+                            ))
+                        insert_at = next((i for i, m in enumerate(messages) if m.role != "system"), len(messages))
+                        for notice_lane, notice in notices:
+                            annotated = CompiledMessage(
+                                role="system", content=notice, key=lane_key(notice_lane), lane=notice_lane,
+                            )
+                            messages.insert(insert_at, annotated.as_model_input())
+                            compiled.annotated.insert(insert_at, annotated)
+                            insert_at += 1
+                        compiled.meta["system_message_count"] = insert_at
                     stream_state.candidate = Candidate(menu)
 
                 if session.in_transaction():

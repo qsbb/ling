@@ -23,7 +23,6 @@ from ling.domains.proactive.binding import (
     target_fingerprint,
 )
 from ling.domains.proactive.draft import (
-    CONTACT_RECONSIDER_DELAY,
     ActivityDraftInput,
     WindowDecision,
     choose_contact,
@@ -48,6 +47,7 @@ if TYPE_CHECKING:
     from ling.settings.window_policy import RuntimeWindowSnapshot
 
 logger = logging.getLogger(__name__)
+_CONTACT_RECONSIDER_DELAY = timedelta(minutes=10)
 
 
 async def _target(
@@ -108,7 +108,7 @@ async def _decide(opportunity, router, config, persona, activity, now, recheck, 
             reader=reader.context if reader else None, recheck=recheck,
         )
         if choice == "wait":
-            return WindowDecision("later", now + CONTACT_RECONSIDER_DELAY)
+            return WindowDecision("later", now + _CONTACT_RECONSIDER_DELAY)
         if choice == "skip":
             return WindowDecision("pass")
         return WindowDecision("draft") if choice == "draft" else None
@@ -127,7 +127,9 @@ async def _decide(opportunity, router, config, persona, activity, now, recheck, 
     )
 
 
-def _initiative(opportunity, activity: ActivityDraftInput | None) -> tuple[str, str, bool]:
+def _initiative(
+    opportunity, activity: ActivityDraftInput | None, *, replying_to_reader: bool = False,
+) -> tuple[str, str, bool]:
     """Only recipient material crosses the boundary from deliberation to dialogue."""
     wish = "此刻想主动和对方聊聊"
     if activity is None:
@@ -138,6 +140,12 @@ def _initiative(opportunity, activity: ActivityDraftInput | None) -> tuple[str, 
             and (opportunity.source_event_id or "").startswith("intent:")
             and opportunity.visibility in {"window_private", "subject_private", "public"}
         ) else ""
+        if replying_to_reader and topic:
+            wish = (
+                "想接着上次的事找对方说话。你是作者，作品当时已经定稿，眼前的人曾回复你的作品邀请。"
+                "这次没有附上原稿或阅读进度，不能虚构作品原句、情节或读者的感受。"
+                "直接向这位读者表达自己的来意"
+            )
         return wish, json.dumps({"想谈的事": topic}, ensure_ascii=False) if topic else "", False
     material = activity.context
     if material.get("topic_kind") == "new_original_expression":
@@ -243,7 +251,7 @@ async def _generate(
     terminal = ""
     voice_allowed = True
     if not block:
-        wish, material, scoped = _initiative(opportunity, activity)
+        wish, material, scoped = _initiative(opportunity, activity, replying_to_reader=reader is not None)
         turn_id, terminal, reply = await express(
             window=window, snapshot=snapshot, connector=connector, current=current,
             wish=wish, material=material, scoped=scoped, recheck_authorization=guard,
