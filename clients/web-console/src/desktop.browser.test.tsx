@@ -525,6 +525,56 @@ describe('电脑操作与配对页', () => {
       expect(await history.getByText(/未确认/).count()).toBe(0);
     }, TIMEOUT);
 
+    it('在原授权管理选留的观察，清除后核对关联操作，宽度 ' + width, async ctx => {
+      if (skip(ctx)) return;
+      const scope = { scope_ref:'selected', kind:'window', label:'路线图', actions:['invoke'], pixels:false };
+      const until = new Date(Date.now() + 86400000).toISOString();
+      const grant = { id:'g', revision:1, scope, purposes:['life'], mode:'read',
+        pixels:false, confirm_input:false, expires_at:null, remember_until:until, available:false, reason:'offline' };
+      const deleted: string[] = [];
+      let requests = 0;
+      const { page } = await openDesktop({ width, height:900 }, {
+        path:'/desktop?tab=computer',
+        status:{device:{name:'演练电脑', state:'offline', last_seen_at:NOW, notepad_ready:false}},
+        computer:req => {
+          const url = new URL(req.url());
+          if (url.pathname.endsWith('/readings')) {
+            requests++;
+            return json(deleted.length ? [] : ['child','root'].map((id,i) => ({
+              id, recorded_at:new Date(Date.now() - i*60000).toISOString(), expires_at:until,
+            })));
+          }
+          if (req.method() === 'DELETE') {
+            deleted.push(url.pathname);
+            return json({removed:2, stopped:1, awaiting_receipt:true});
+          }
+          return json({connected:false, ready:false, taken:false, paused:false,
+            grants:[grant], runs:[], scope:null, reading_days:10, action_model:{key:'m',label:'动作'}, vision_model:null });
+        },
+      });
+      const area = page.getByTestId('computer-use');
+      const button = area.getByRole('button',{name:'管理自用观察'});
+      await button.waitFor();
+      expect(requests).toBe(0);
+      await button.click();
+      const list = area.getByRole('region',{name:'自用观察记录'});
+      const remove = list.getByRole('button',{name:'清除这条'});
+      await remove.last().click();
+      expect(await list.getByText(/本机文件和授权保留/).isVisible()).toBe(true);
+      await list.getByRole('button',{name:'取消'}).click();
+      expect(deleted).toEqual([]);
+      await remove.last().click();
+      await list.getByRole('button',{name:'确认清除'}).click();
+      await list.getByText(/已清除 2 条观察.*等本机回执/).waitFor();
+      await list.getByText(/当前没有选留/).waitFor();
+      expect(deleted).toEqual(['/v1/desktop/computer/grants/g/readings/root']);
+      expect(requests).toBe(2);
+      expect((await overflowOf(page)).doc).toBeLessThanOrEqual(1);
+      await area.getByRole('button',{name:'收起观察记录'}).click();
+      expect(await list.count()).toBe(0);
+      expect(await area.getByRole('button',{name:'收回授权'}).count()).toBe(1);
+    }, TIMEOUT);
+
     it('只为角色自用保留观察，日期受授权限制，宽度 ' + width, async ctx => {
       if (skip(ctx)) return;
       const scope = { scope_ref:'selected', kind:'window', label:'演练公告', actions:['invoke'], pixels:false };

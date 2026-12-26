@@ -87,3 +87,15 @@
 .cu-artifact > div { border-inline-start: 2px solid currentColor; padding-inline-start: 9px }
 .cu-artifact dt { opacity: .75 }
 .cu-artifact dd { margin: 0; overflow-wrap: anywhere; font-weight: 500 }
+.cu-readings { flex-basis: 100%; min-width: 0; }
+.cu-readings .cu-disclosure { margin-top: 8px; }
+.cu-reading {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  border-top: 1px solid var(--line);
+  padding-top: 8px;
+}
+.cu-reading p { margin: 0 0 6px; }

@@ -44,7 +44,7 @@ async def private_step(wire, aid, decision, *, rev=1, **kwargs):
     return planner.menus
 
 
-async def reading(wire, *, choice=REFLECT, remember=True, vision=False):
+async def reading(wire, *, choice=REFLECT, remember=True, vision=False, mode="read"):
     wire.http.headers["Accept"] = c.V2_MEDIA
     await wire.close()
     wire.scope = dict(
@@ -53,13 +53,13 @@ async def reading(wire, *, choice=REFLECT, remember=True, vision=False):
     await wire.connect()
     end = (utcnow() + timedelta(days=2)).isoformat() if remember else None
     model = (await wire.status())["vision_model"]["key"] if vision else None
-    await wire.grant(mode="read", purposes=["life"], remember_until=end, vision_model=model)
+    await wire.grant(mode=mode, purposes=["life"], remember_until=end, vision_model=model)
     aid = await new_activity(wire.env)
     await choose(wire, aid, decision=CHOICE)
     run = (await get(aid)).checkpoint["computer_pending"]["run_id"]
     wire.env.app.state.router.choices = [choice]
     watch = await wire.watch()
-    assert watch["mode"] == "read"
+    assert watch["mode"] == mode
     await wire.send(
         wire.observation(
             watch,

@@ -10,6 +10,7 @@ import {
 import { isoToLocalInput, localInputToIso, sinceText } from '../desktop';
 import { newRequestId } from '../desktop-polling';
 import { ComputerArtifact } from './ComputerArtifact';
+import { ComputerReadings } from './ComputerReadings';
 import { ComputerTaskChange, PreviousAction } from './ComputerTaskChange';
 import './computerUse.css';
 
@@ -403,6 +404,7 @@ export function ComputerUsePanel({ status, error, refresh, setup, devicePaused, 
           <button type="button" className="ghost-button cu-stop" disabled={busy === g.id}
             onClick={() => void send(g.id, () => computer.revoke(g.id))}>收回授权</button>
         </div>
+        {g.remember_until && <ComputerReadings key={g.revision} grant={g.id} refresh={refresh} />}
       </div>)}
       {open && <GrantEditor key={[scope?.scope_ref, editor?.id, editor?.revision, status.action_model?.key, status.vision_model?.key].join(':')}
         status={status} initial={editor} busy={busy === 'grant'} close={() => setEditing(null)}

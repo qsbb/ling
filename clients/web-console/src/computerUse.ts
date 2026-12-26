@@ -117,6 +117,9 @@ export type ChangeRun = {
   expected_goal_rev: number;
 } & ({ goal: string; value?: string } | { decision_id: string; answer: string });
 
+export type ReadingView = { id: string; recorded_at: string; expires_at: string };
+type ReadingRemoval = { removed: number; stopped: number; awaiting_receipt: boolean };
+
 const root = '/v1/desktop/computer';
 const Accept = 'application/vnd.ling.computer.v2+json';
 function body(method: string, data: object) {
@@ -126,6 +129,10 @@ export const computerTaskPath = (id: string) => '/desktop?tab=computer&run=' + e
 export const computer = {
   status: (signal?: AbortSignal, focus?: string) =>
     request<ComputerStatus>(focus ? root + '?focus=' + encodeURIComponent(focus) : root, { headers: { Accept }, signal, cache: 'no-store' }),
+  readings: (id: string, signal: AbortSignal) =>
+    request<ReadingView[]>(`${root}/grants/${encodeURIComponent(id)}/readings`, { headers: { Accept }, signal, cache: 'no-store' }),
+  forget: (id: string, item: string) =>
+    request<ReadingRemoval>(`${root}/grants/${encodeURIComponent(id)}/readings/${encodeURIComponent(item)}`, { method: 'DELETE', headers: { Accept } }),
   save: (id: string, data: SaveGrant) =>
     request<UseGrant>(`${root}/grants/${encodeURIComponent(id)}`, body('PUT', data)),
   revoke: (id: string) =>

@@ -83,6 +83,8 @@ py -m connectors.desktop --url https://ling.example --computer field
 
 这些文字不会写进对话、通用记忆、任务摘要或通知。换人设、换来源或模型发生变化时会重新核权。收回或更换授权、重新配对及恢复备份都会清掉相应记录。到期后立即停止使用，后台清理密文。已经发给获准模型的请求无法撤回。
 
+希望只忘掉一次观察时，在原授权下打开「管理自用观察」，按记录和到期时间选「清除这条」。页面只列时间，电脑离线时也可操作。确认后清除这条记录和依赖它的后续观察，停止相关任务。已经发出的操作仍要等本机回执。其他独立观察、本机文件和授权保留。想停止后续选留时，可修改授权并清空保留日期。
+
 ### 核对一份导出文件
 
 #### 使用副本引导
@@ -179,6 +181,8 @@ py tests\fixtures\computer_use\verify.py C:\Handover --handover
 | `GET /v1/desktop/computer` | 查看当前共享、可用模型、授权、最近的任务和等待决定。可用 `?focus={id}` 定位有权查看的旧任务。设备配对页仅查询 `GET /v1/desktop?device_only=true` |
 | `PUT /v1/desktop/computer/grants/{id}` | 以 `expected_revision` 新建或修改授权。新建传 0，更新传当前版本。`purposes` 区分手动、自用和事项 |
 | `DELETE /v1/desktop/computer/grants/{id}` | 收回一份授权 |
+| `GET /v1/desktop/computer/grants/{id}/readings` | 按记录时间倒序返回原授权下仍在保留期内的观察编号、记录和到期时间 |
+| `DELETE /v1/desktop/computer/grants/{id}/readings/{item}` | 清除所选观察及依赖项。返回本次清除条数、停止派发的任务数和是否仍需等本机回执。重试不会重复计数 |
 | `POST /v1/desktop/computer/runs` | 同一 `request_id` 和内容可安全重试。核对条件 `value` 用指定稿件，`copy` 核对副本出现，`artifact` 同时核对原件、新输出、格式和指定版本的人工验收，`review` 由所有者验收，`explore` 仅记录探索 |
 | `GET /v1/desktop/computer/runs/{id}` | 查看该任务的进度、证据和未完成原因 |
 | `POST /v1/desktop/computer/runs/{id}/commands` | 用 `command_id`、`expected_revision` 和 `kind` 暂停、恢复、停止、同意或拒绝。确认操作须带本次 `decision_id` |

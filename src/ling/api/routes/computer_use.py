@@ -16,7 +16,7 @@ from ling.api.errors import not_found
 from ling.api.guards import OwnerAuth, OwnerWrite, OwnerWriteAction
 from ling.contracts import computer_use as c
 from ling.contracts.model_output import parse_model_json
-from ling.domains.desktop import computer_changes
+from ling.domains.desktop import computer_changes, computer_materials
 from ling.domains.desktop import computer_use as cu
 from ling.domains.desktop import execution as ex
 from ling.domains.desktop.service import HEARTBEAT_TTL, lock_device
@@ -232,6 +232,55 @@ async def revoke(
         await cu.revoke(db, device, auth.user.id, key)
         await notify(request, db)
     return Response(status_code=204)
+
+
+async def owned_grant(db, actor, owner, key):
+    device = await lock_device(db, actor)
+    grant = await db.get(cu.Grant, key)
+    if (
+        not device
+        or not grant
+        or grant.actor_id != actor
+        or grant.owner != owner
+        or grant.pairing_rev != device.pairing_rev
+        or grant.revoked_at
+        or not grant.policy.get("remember_until")
+    ):
+        raise not_found("没有这份电脑观察授权")
+    return device, grant
+
+
+@router.get("/computer/grants/{key}/readings")
+async def readings(
+    key: c.Ref,
+    request: Request,
+    response: Response,
+    db: DbSession,
+    auth: OwnerAuth,
+    settings: SettingsDep,
+) -> list[c.ReadingView]:
+    negotiate(request, response, required=True)
+    _, grant = await owned_grant(db, settings.actor_id, auth.user.id, key)
+    return await computer_materials.retained(db, grant)
+
+
+@router.delete("/computer/grants/{key}/readings/{item}")
+async def withdraw_reading(
+    key: c.Ref,
+    item: c.Ref,
+    request: Request,
+    response: Response,
+    db: DbSession,
+    auth: OwnerWriteAction,
+    settings: SettingsDep,
+) -> c.ReadingRemoval:
+    negotiate(request, response, required=True)
+    device, grant = await owned_grant(db, settings.actor_id, auth.user.id, key)
+    result = await computer_materials.withdraw(db, device, grant, item)
+    if result is None:
+        raise not_found("没有这条电脑观察")
+    await notify(request, db)
+    return result
 
 
 @router.post("/computer/runs", status_code=202)

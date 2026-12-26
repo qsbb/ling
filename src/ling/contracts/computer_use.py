@@ -213,6 +213,18 @@ class GrantView(Strict):
     reason: str
 
 
+class ReadingView(Strict):
+    id: Ref
+    recorded_at: AwareDatetime
+    expires_at: AwareDatetime
+
+
+class ReadingRemoval(Strict):
+    removed: Index
+    stopped: Index
+    awaiting_receipt: bool
+
+
 class Point(Strict):
     x: Index
     y: Index
