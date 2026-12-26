@@ -60,10 +60,11 @@ async def _recover_dangling_turns() -> None:
     """
     from datetime import timedelta
 
-    from sqlalchemy import update
+    from sqlalchemy import exists, update
 
     from ling.capabilities.voice_reply import recover_synthesis_jobs
     from ling.infra.models import Turn, utcnow
+    from ling.infra.voice_calls import CallOutput
 
     cutoff = utcnow() - timedelta(minutes=DANGLING_TURN_MINUTES)
     async with session_scope() as session:
@@ -73,6 +74,13 @@ async def _recover_dangling_turns() -> None:
             .where(
                 Turn.state.in_(["pending", "streaming", "stopping"]),
                 Turn.updated_at < cutoff,
+                # A call can spend the entire interval playing validated speech.
+                # Its lease owner or the prefix recovery worker will settle it.
+                ~exists().where(
+                    CallOutput.turn_id == Turn.id,
+                    CallOutput.attempt == Turn.attempt,
+                    CallOutput.state == "open",
+                ),
             )
             .values(
                 state="failed",
@@ -566,9 +574,13 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     from ling.ops import diagnostics as diag
     from ling.ops.event_archive import archive_events
     from ling.universal.runtime import links
+    from ling.voice_calls.recovery import recover_calls
 
     try:
-        async with archive_events("api"), publish_backup_health(settings), links(app):
+        async with (
+            archive_events("api"), publish_backup_health(settings), links(app),
+            recover_calls(app.state.secret_box, settings.actor_id),
+        ):
             diag.record("service", "startup", "succeeded", stage="ready")
             try:
                 yield

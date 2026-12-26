@@ -7,13 +7,14 @@ from dataclasses import dataclass
 from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, ValidationError
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ling.domains.conversation.service import ConversationService
 from ling.domains.persona.service import PersonaService
 from ling.domains.relationship.continuity import reply_boundaries, respect_boundaries
 from ling.infra.db import session_scope
-from ling.infra.models import Window
+from ling.infra.models import Subject, Window
 from ling.kernel.autonomy import make_situation_reader
 from ling.kernel.behavior import request_behavior
 from ling.models.router import ModelRouter
@@ -64,6 +65,7 @@ class Decision:
     choice: Choice
     phrase: Phrase
     sources: tuple[str, ...]
+    generation: int | None
 
 
 async def recent(db: AsyncSession, target: Target) -> list[tuple[str, str, str]]:
@@ -101,6 +103,9 @@ async def choose(
     assert target.persona_id and target.window_id
     cfg = target.config.for_speech("realtime:web")
     async with session_scope() as db:
+        generation = await db.scalar(
+            select(Subject.forget_generation).where(Subject.id == target.subject_id)
+        )
         persona = await PersonaService(db, target.persona_id).get(target.persona_id)
         situation = await make_situation_reader(
             db,
@@ -173,4 +178,4 @@ async def choose(
                 choice.effect,
                 choice.gesture if choice.gesture in gestures else "",
             )
-    return Decision(choice, phrase, tuple(row[0] for row in past))
+    return Decision(choice, phrase, tuple(row[0] for row in past), generation)

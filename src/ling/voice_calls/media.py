@@ -39,7 +39,8 @@ from ling.universal.service import Rejected
 from ling.voice_calls import evidence
 from ling.voice_calls.access import Target
 from ling.voice_calls.playback import Output, Played
-from ling.voice_calls.tickets import LIVE_TTL, bind, expire_call, renew
+from ling.voice_calls.recovery import expire_call
+from ling.voice_calls.tickets import LIVE_TTL, bind, renew
 
 log = logging.getLogger(__name__)
 PREVIEWS = {
@@ -153,7 +154,7 @@ class Media:
             raise SpeechError(SpeechErrorKind.rate_limited, "此通话供应商今日额度已用完")
 
     async def checkpoint(self, output: Output) -> None:
-        await evidence.checkpoint(self.state.secret_box, self.call.id, output)
+        await evidence.checkpoint(self.state.secret_box, self.call.id, output, self.target)
 
     async def cue(self, output: Output, action: str, start: int, *, silent: bool = False) -> None:
         """Only an authorized live endpoint can supply gesture options."""
@@ -411,7 +412,7 @@ class Media:
             async with session_scope() as db:
                 row = await db.get(VoiceCall, self.call.id, with_for_update=True)
                 if row:
-                    await expire_call(db, row, self.reason)
+                    await expire_call(db, row, self.reason, self.state.secret_box)
             await self.send("ended", reason=self.reason)
 
 

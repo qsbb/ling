@@ -17,10 +17,11 @@ from ling.contracts.v1 import ErrorCode
 from ling.contracts.voice_calls import Bind, CreateCall, Invite, Preview
 from ling.infra.db import session_scope
 from ling.infra.models import utcnow
-from ling.infra.security import hash_token, new_id
-from ling.infra.voice_calls import CallOutput, VoiceCall
+from ling.infra.security import SecretBox, hash_token, new_id
+from ling.infra.voice_calls import VoiceCall
 from ling.kernel.mcp_execution import digest
 from ling.voice_calls.access import Target, device, preview_target, private_target
+from ling.voice_calls.recovery import expire_call
 
 # An invitation only has to cover the socket handshake (audio is prepared before POST).
 TICKET_TTL = timedelta(seconds=60)
@@ -32,25 +33,9 @@ def conflict(code: str, message: str) -> LingError:
     return LingError(ErrorCode.conflict, message, status_code=409, detail=code)
 
 
-async def expire_call(db: AsyncSession, row: VoiceCall, reason: str) -> None:
-    """Release an abandoned ticket/call, without replaying media, tools or gestures."""
-    if row.ended_at:
-        return
-    row.ended_at = utcnow()
-    row.ticket_digest = ""
-    row.reason = reason
-    row.status = "ended"
-    outputs = await db.scalars(
-        select(CallOutput)
-        .where(CallOutput.call_id == row.id, CallOutput.state == "open")
-        .with_for_update()
-    )
-    for output in outputs:
-        output.state = "unknown"
-    await db.flush()
-
-
-async def issue(db: AsyncSession, target: Target, request: CreateCall | Preview) -> Invite:
+async def issue(
+    db: AsyncSession, target: Target, request: CreateCall | Preview, box: SecretBox
+) -> Invite:
     purpose: Literal["call", "preview"] = "call" if isinstance(request, CreateCall) else "preview"
     if isinstance(request, CreateCall):
         if request.profile_ref != target.profile.profile_ref:
@@ -94,7 +79,7 @@ async def issue(db: AsyncSession, target: Target, request: CreateCall | Preview)
             if active:
                 if active.expires_at > now:
                     raise conflict("call_active", "此私聊已经有一通电话，请先挂断")
-                await expire_call(db, active, "expired")
+                await expire_call(db, active, "expired", box)
         ep = target.endpoint
         row = VoiceCall(
             id=new_id("vc"),

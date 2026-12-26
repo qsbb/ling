@@ -198,6 +198,10 @@ class TurnSettlement:
             window.actor_id, subject_id, generation, _audience(window), frozenset(self.source_ids),
         )
 
+    @property
+    def source_generation(self) -> int | None:
+        return self._inputs.generation if self._inputs is not None else None
+
     async def check_attempt(self, session: AsyncSession, *, lock: bool = False) -> None:
         """One snapshot per outgoing batch. Only lock for dispatch or final settlement."""
         scope, target = self._inputs, self.target

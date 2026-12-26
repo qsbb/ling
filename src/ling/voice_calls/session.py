@@ -25,6 +25,7 @@ from ling.domains.conversation.service import ConversationService
 from ling.domains.relationship.continuity import respect_boundaries
 from ling.infra.db import session_scope
 from ling.infra.voice_calls import VoiceCall
+from ling.kernel.call_delivery import SpokenContext
 from ling.kernel.mcp_execution import digest
 from ling.kernel.turn_settlement import TurnSourceChanged
 from ling.ports.speech import AsrEvent
@@ -35,6 +36,7 @@ from ling.voice_calls.decisions import Decision, Occasion, boundaries, choose, r
 from ling.voice_calls.listening import Microphone
 from ling.voice_calls.media import Media, ProtocolError
 from ling.voice_calls.playback import Output
+from ling.voice_calls.recovery import check_sources
 from ling.voice_calls.reply import CallReply, phrasing
 from ling.voice_calls.tickets import renew
 
@@ -452,6 +454,9 @@ class LiveCall(Media):
                 out = await self.open_output(
                     "listener" if entry else "initiative", listen_id=entry.id if entry else None
                 )
+                out.context = SpokenContext(
+                    source_ids=decision.sources, generation=decision.generation
+                )
                 out.verify_attempt = valid
                 try:
                     if phrase.action and not phrase.text:
@@ -462,6 +467,14 @@ class LiveCall(Media):
                         async with session_scope() as db:
                             conversation = ConversationService(
                                 db, actor_id=self.call.actor_id, persona_id=self.target.persona_id
+                            )
+                            await check_sources(
+                                db,
+                                self.call,
+                                subject_id=self.target.subject_id,
+                                window_scope=self.target.window_scope,
+                                context=out.context,
+                                turn_id=None,
                             )
                             message = await conversation.add_message(
                                 wid,

@@ -5,9 +5,22 @@ from __future__ import annotations
 from collections.abc import Awaitable, Callable, Mapping
 from typing import Protocol
 
+from pydantic import BaseModel, ConfigDict
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ling.ports.voice_calls import Phrase
+
+
+class SpokenContext(BaseModel):
+    """Only references needed to recheck a confirmed utterance. No planned words."""
+
+    model_config = ConfigDict(frozen=True, strict=True, extra="forbid")
+    source_ids: tuple[str, ...]
+    generation: int | None
+    context_sources: tuple[str, ...] = ()
+    hidden: bool = False
+    literal: bool = False
+    model_label: str | None = None
 
 
 class LiveReply(Protocol):
@@ -23,6 +36,7 @@ class LiveReply(Protocol):
         *,
         guard: Callable[[], Awaitable[None]],
         allowed: bool,
+        context: SpokenContext,
     ) -> str:
         """Return only the contiguous, verified, spoken prefix."""
         ...

@@ -14,6 +14,7 @@ from ling.infra.voice_calls import CallInput, CallOutput
 from ling.models.bailian_call import BailianAudio
 from ling.ports.model import ModelChunk
 from ling.ports.speech import AsrEvent
+from ling.voice_calls.evidence import Prefix
 from tests.integration.test_universal_links import serving
 from tests.integration.test_voice_call_media import speech as speech
 from tests.integration.voice_call_support import (
@@ -331,7 +332,10 @@ async def test_disconnect_keeps_checkpoint_no_unheard_promise(logged_in, speech)
         async with session_scope() as db:
             checkpoint = (await db.scalars(select(CallOutput))).one()
             assert checkpoint.sealed_prefix and FIRST not in checkpoint.sealed_prefix
-            assert env.app.state.secret_box.decrypt(checkpoint.sealed_prefix) == FIRST
+            sealed = env.app.state.secret_box.decrypt(checkpoint.sealed_prefix)
+            prefix = Prefix.model_validate_json(sealed)
+            assert prefix.text == FIRST and prefix.confirmed == 480 and SECOND not in sealed
+            assert prefix.context.source_ids and prefix.turn_id == checkpoint.turn_id
         await ws.close()
     assert await history(wid) == [("user", "去哪里"), ("actor", FIRST)]
     async with session_scope() as db:

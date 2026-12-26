@@ -12,6 +12,8 @@ from ling.application.chat_input import AcceptedTurn, WebInput, receive_input
 from ling.domains.conversation.service import ConversationService
 from ling.infra.db import session_scope
 from ling.infra.voice_calls import VoiceCall
+from ling.kernel.call_delivery import SpokenContext
+from ling.kernel.pending_reply import pending_sources_current
 from ling.kernel.turn_settlement import TurnSourceChanged
 from ling.ports.voice_calls import Phrase
 from ling.voice_calls import evidence
@@ -87,7 +89,12 @@ class CallReply:
             self.output.abort_inference = stop
 
     async def play(
-        self, phrase: Phrase, *, guard: Callable[[], Awaitable[None]], allowed: bool
+        self,
+        phrase: Phrase,
+        *,
+        guard: Callable[[], Awaitable[None]],
+        allowed: bool,
+        context: SpokenContext,
     ) -> str:
         out = self.output
         out.abort_inference = None
@@ -101,6 +108,7 @@ class CallReply:
                 raise TurnSourceChanged
             await guard()
 
+        out.context = context
         out.verify_attempt = visible
         try:
             if out.active and phrase.action and not phrase.text:
@@ -114,6 +122,19 @@ class CallReply:
     async def settle(self, session: AsyncSession, message_id: str | None) -> None:
         if self.output.state is None:
             self.output.seal("silent")
+        context = self.output.context
+        if message_id and context and context.context_sources:
+            target = self.media.target
+            assert target.window_id
+            if not await pending_sources_current(
+                session,
+                target.window_id,
+                message_id,
+                target.subject_id,
+                context.context_sources,
+                None,
+            ):
+                raise TurnSourceChanged
         await evidence.settle(session, self.media.call.id, self.output, message_id=message_id)
 
     async def receive(self, text: str) -> AcceptedTurn:

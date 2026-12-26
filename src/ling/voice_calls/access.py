@@ -44,6 +44,7 @@ class Target:
     grant_revision: int | None = None
     gate: str = ""
     binding: str = ""
+    window_scope: str = ""
 
 
 def config_for(db: AsyncSession, conn: HTTPConnection) -> ConfigService:
@@ -278,6 +279,7 @@ async def private_target(
         revision,
         gate,
         stamp,
+        scope,
     )
 
 

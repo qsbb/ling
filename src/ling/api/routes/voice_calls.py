@@ -162,7 +162,7 @@ async def preview(
     request: Request,
 ) -> Invite:
     target = await preview_target(db, request, auth, version)
-    return await issue(db, target, body)
+    return await issue(db, target, body, request.app.state.secret_box)
 
 
 @router.get(WEB)
@@ -184,7 +184,7 @@ async def web_call(
     target = await private_target(
         db, request, auth=auth, window_id=window_id, mic=body.input == "pcm"
     )
-    return await issue(db, target, body)
+    return await issue(db, target, body, request.app.state.secret_box)
 
 
 @router.get(DEVICE)
@@ -205,7 +205,7 @@ async def device_call(
 ) -> Invite:
     ep = await device(db, request, key, lock=True)
     target = await private_target(db, request, ep=ep, mic=body.input == "pcm")
-    return await issue(db, target, body)
+    return await issue(db, target, body, request.app.state.secret_box)
 
 
 def describe_grant(row: DeviceCallGrant | None) -> dict[str, Any]:

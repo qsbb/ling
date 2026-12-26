@@ -140,7 +140,7 @@ from ling.infra.models import (
 )
 from ling.kernel.arbiter import AcquireResult, SpeakerArbiter
 from ling.kernel.audience import AudienceSnapshot
-from ling.kernel.call_delivery import LiveReply
+from ling.kernel.call_delivery import LiveReply, SpokenContext
 from ling.kernel.context import CompiledMessage, ContextCompiler, estimate_tokens, lane_key
 from ling.kernel.living_effects import flush_effects, input_ids, queue_incoming, queue_result
 from ling.kernel.marker_stream import (
@@ -4196,7 +4196,14 @@ class TurnCoordinator:
                     ):
                         raise TurnSourceChanged
 
-            delivered = await call.play(phrase, guard=guard_call, allowed=can_play)
+            delivered = await call.play(
+                phrase, guard=guard_call, allowed=can_play,
+                context=SpokenContext(
+                    source_ids=settlement.source_ids, generation=settlement.source_generation,
+                    context_sources=tuple(context_sources), literal=bool(literal_reply),
+                    hidden=worldbook_private, model_label=target_label,
+                ),
+            )
             segments = [delivered] if delivered else []
             actions.clear()
             reply_target = sticker_choice = speech_text = None

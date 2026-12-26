@@ -17,6 +17,7 @@ from ling.contracts.voice_calls import (
     Kind,
     Playback,
 )
+from ling.kernel.call_delivery import SpokenContext
 from ling.ports.speech import SpeechCall, SpeechError, SpeechErrorKind, TtsChunk
 from ling.ports.voice_calls import CallAudio, Phrase
 
@@ -79,6 +80,7 @@ class Output:
         self.abort_inference: Callable[[], None] | None = None
         self.verify_attempt: Callable[[], Awaitable[None]] | None = None
         self.persisted = 0
+        self.context: SpokenContext | None = None
         self.writing = asyncio.Lock()
 
     @property
