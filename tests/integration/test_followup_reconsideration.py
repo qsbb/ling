@@ -109,7 +109,8 @@ async def chat(logged_in, monkeypatch, request):
         yield ModelChunk(done=True, finish_reason="stop"), StreamOutcome(text=answer)
 
     monkeypatch.setattr(env.app.state.router, "stream", think)
-    chat = SimpleNamespace(env=env, setting=getattr(request, "param", None) == "setting")
+    mode = getattr(request, "param", None)
+    chat = SimpleNamespace(env=env, setting=mode == "setting", direct=mode == "direct")
     if chat.setting:
         from tests.integration.test_relationship_settings import BASE, save
 
@@ -154,6 +155,56 @@ async def test_legacy_wish_needs_readable_words_and_cannot_reuse_unverified_goal
             assert SOURCE in prompt and OLD not in prompt
     else:
         assert not writer.decisions and not writer.expressions
+
+
+@pytest.mark.parametrize("change", ["unchanged", "expiry", "source", "regrant", "actor", "audience", "persona"])
+async def test_an_unbound_draft_still_needs_its_original_scope_when_review_resumes(chat, change):
+    from ling.domains.proactive.service import ProactivityService
+    from ling.kernel.continuity_sharing import share_decision
+    from tests.integration.test_followup_relationship import _switch_persona
+
+    class Enabled:
+        async def effective(self):
+            return SimpleNamespace(dialogue=SimpleNamespace(
+                proactive_delivery_enabled=True, proactive_daily_limit=5,
+                quiet_start=(0, 0), quiet_end=(0, 0),
+            ))
+
+    actor = chat.env.settings.actor_id
+
+    async def send(*, review):
+        async with session_scope() as db:
+            result = await dispatch.dispatch_pending(
+                db, actor_id=actor, connector=None, config_reader=Enabled(), now=chat.now, deliver_to_web=True,
+                review_share=(lambda row, now: share_decision(db, row, now=now)) if review else None,
+            )
+            return result["sent"]
+
+    async with session_scope() as db:
+        await ProactivityService(db, actor_id=actor).set_draft(chat.oid, text=DRAFT)
+    assert await send(review=False) == 0
+    async with session_scope() as db:
+        row = await db.get_one(ProactiveOpportunity, chat.oid)
+        assert row.state == "candidate" and row.draft_text == DRAFT and not row.delivery_operation_id
+        if change == "expiry":
+            intent = await db.get_one(IntentRow, row.source_event_id.removeprefix("intent:"))
+            intent.expires_at = chat.now - timedelta(seconds=1)
+        if change == "source":
+            (await db.get_one(Message, chat.source)).retracted_at = chat.now
+        if change == "actor":
+            (await db.get_one(Window, "here")).actor_id = "other"
+        if change == "audience":
+            (await db.get_one(Window, "here")).visibility = "group_scope"
+        if change == "regrant":
+            await ConsentService(db).revoke(subject_id=chat.env.subject_id, scope="proactive_contact")
+            await ConsentService(db).grant(subject_id=chat.env.subject_id, scope="proactive_contact")
+    if change == "persona":
+        await _switch_persona(chat)
+    count = int(change == "unchanged")
+    assert await send(review=True) == count
+    assert await send(review=True) == 0
+    async with session_scope() as db:
+        assert len(list(await db.scalars(select(Message.id).where(Message.text == DRAFT)))) == count
 
 
 async def test_decide_after_hearing_the_original_request_and_what_changed(chat, monkeypatch):
@@ -696,7 +747,7 @@ async def _voice(chat, monkeypatch, *, pause):
 
 
 @pytest.mark.parametrize("voice", [False, True])
-@pytest.mark.parametrize("chat", ["setting", None], indirect=True)
+@pytest.mark.parametrize("chat", ["direct", "setting", None], indirect=True)
 async def test_web_write_locks_permission_and_source_even_without_extra_recall(chat, monkeypatch, voice):
     from sqlalchemy.exc import DBAPIError
 
@@ -709,8 +760,16 @@ async def test_web_write_locks_permission_and_source_even_without_extra_recall(c
     await _publish(chat.env, {"memory": {"max_injected_memories": 0}})
     model = Model("draft", ("[speak] " if voice else "") + DRAFT)
     monkeypatch.setattr(worker, "_MEMORY_ROUTER", model)
-    await worker.handle_proactive_draft({})
-    assert len(model.decisions) == 1 and SOURCE not in model.decisions[0]
+    if chat.direct:
+        from ling.domains.proactive.service import ProactivityService
+
+        async with session_scope() as db:
+            await ProactivityService(db, actor_id=chat.env.settings.actor_id).set_draft(
+                chat.oid, text=DRAFT, output_modality="voice" if voice else "text",
+            )
+    else:
+        await worker.handle_proactive_draft({})
+        assert len(model.decisions) == 1 and SOURCE not in model.decisions[0]
     target, method = (voice_reply, "record_voice_reply") if voice else (dispatch, "_append_conversation_message")
     append = getattr(target, method)
     locked = set()
@@ -735,7 +794,10 @@ async def test_web_write_locks_permission_and_source_even_without_extra_recall(c
 
     monkeypatch.setattr(target, method, check)
     await worker.handle_proactive_dispatch({})
-    assert locked == ({"permission", "source", "subject"} if chat.setting else {"permission", "source"})
+    expected = {"permission", "source"}
+    if chat.setting or chat.direct:
+        expected.add("subject")
+    assert locked == expected
     async with session_scope() as db:
         row = await db.get_one(ProactiveOpportunity, chat.oid)
         assert row.state == "sent" and row.output_modality == ("voice" if voice else "text")

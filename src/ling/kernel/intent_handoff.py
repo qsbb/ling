@@ -21,17 +21,20 @@ from ling.infra.models import (
     ActivityRow,
     ActorIntentNote,
     ConsentRule,
+    ConversationAttemptSnapshot,
     DeferredReply,
     IntentRow,
     MemorySourceForgetMarker,
     Message,
     OutboxEvent,
+    ProactiveDraftBinding,
     ProactiveOpportunity,
+    Turn,
     Window,
     utcnow,
 )
 from ling.kernel.onebot_deferred import current_onebot_target
-from ling.kernel.relationship_review import choice_sources_current
+from ling.kernel.relationship_review import choice_persona, choice_sources_current
 
 
 async def record_chat_followup(
@@ -359,6 +362,24 @@ async def speech_source_available(
             prefix, _, mid = (intent.source_ref or "").partition(":")
             if prefix not in {"msg", "message"} or not mid:
                 return False
+            if (intent.kind == "reach_out" and row.draft_text and not intent.followup_sources
+                    and await session.get(ProactiveDraftBinding, row.id) is None):
+                # A directly supplied draft lacks a generation binding. Reuse
+                # the original turn's effective persona, never an unverified
+                # legacy goal or a new role selected during the pause.
+                if intent.followup_sources is None:
+                    return False
+                attempt = await session.scalar(select(ConversationAttemptSnapshot).join(
+                    Turn, Turn.id == ConversationAttemptSnapshot.turn_id,
+                ).join(Message, Message.turn_id == Turn.id).where(
+                    Message.id == mid, Turn.window_id == target.id, ConversationAttemptSnapshot.attempt == Turn.attempt,
+                ))
+                persona = attempt.persona_id if attempt else target.persona_id
+                if not await choice_sources_current(
+                    session, actor_id=row.actor_id, subject_id=row.subject_id, window_id=target.id,
+                    sources=(choice_persona(persona or ""),), hold_for_receipt=hold_for_receipt,
+                ):
+                    return False
             source = select(Message.id).where(
                 Message.id == mid, Message.window_id == target.id, Message.role == "user",
                 Message.sender_subject_id == row.subject_id, Message.recovery_record_only.is_(False),

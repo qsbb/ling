@@ -2798,11 +2798,11 @@ async def handle_proactive_dispatch(
                         opportunity.last_gate_reasons = [block.reason]
                         opportunity.last_gate_at = utcnow()
                         return False
-                if valid and binding is not None:
+                if valid and (binding is not None or (local_receipt and private_followup(opportunity))):
                     if local_receipt and private_followup(opportunity):
                         current = await web_followup_current(
                             session, row=opportunity, window_id=window.id, config_reader=config,
-                            expected_target=selected_target,
+                            expected_target=selected_target, unbound=binding is None,
                         )
                     else:
                         current = await bound_delivery_target_allowed(

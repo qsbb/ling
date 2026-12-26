@@ -697,11 +697,28 @@ async def _bound_delivery_target_allowed_in_session(
 
 async def web_followup_current(
     session: AsyncSession, *, row: ProactiveOpportunity, window_id: str, config_reader: object, expected_target: str,
+    unbound: bool = False,
 ) -> bool:
     """Serialize a local text or voice write with changes to the source and grant."""
     from ling.kernel.intent_handoff import speech_source_available
 
-    if not await _bound_delivery_target_allowed_in_session(
+    if unbound:
+        from ling.settings.window_policy import lock_dialogue_config
+
+        draft = row.draft_text, row.output_modality, row.actor_id, row.subject_id, row.source_event_id
+        await lock_dialogue_config(session)
+        fresh = await session.get(ProactiveOpportunity, row.id, with_for_update=True, populate_existing=True)
+        if (not fresh or fresh.state != "dispatching" or not private_followup(fresh)
+                or fresh.target_window_id != window_id or not fresh.draft_text
+                or (fresh.draft_text, fresh.output_modality, fresh.actor_id, fresh.subject_id,
+                    fresh.source_event_id) != draft
+                or await session.get(ProactiveDraftBinding, row.id) is not None):
+            return False
+        row = fresh
+        window = await session.get(Window, window_id, with_for_update=True, populate_existing=True)
+        if not window or window.channel != "web":
+            return False
+    elif not await _bound_delivery_target_allowed_in_session(
         session, opportunity_id=row.id, window_id=window_id, config_reader=config_reader,
         channel="web", expected_target=expected_target,
     ):
@@ -1141,6 +1158,12 @@ async def dispatch_pending(
             continue
 
         binding = await session.get(ProactiveDraftBinding, row.id)
+        if review_share is None and not binding and row.state == "candidate" and private_followup(row):
+            # A directly supplied draft has no generation to reconsider. A
+            # missing reviewer cannot authorize it or invalidate its wording.
+            row.last_gate_allowed = False
+            row.last_gate_reasons = ["共同经历暂时无法复核"]
+            continue
         bound_web_window: Window | None = None
         selected_target_fingerprint: str | None = None
         selected = connector
@@ -1277,7 +1300,7 @@ async def dispatch_pending(
                         delivery_state="uncertain",
                     )
                     raise
-                if result == "target_unavailable" and binding is not None:
+                if result == "target_unavailable" and (binding is not None or private_followup(row)):
                     await _release_pre_send_claim(session, opportunity_id=row.id)
                     continue
                 await settle(
@@ -1334,7 +1357,7 @@ async def dispatch_pending(
                 )
                 continue
             invitation = invitation_need(opportunity_source(row))
-            followup = binding is not None and (private_followup(row) or "reader_revision" in (binding.snapshot or {}))
+            followup = private_followup(row) or (binding is not None and "reader_revision" in (binding.snapshot or {}))
             if only_opportunity_id is not None or invitation or followup:
                 # Recheck the live turn or exact permission at the Web write.
                 # A local invitation and its chat receipt commit together.
@@ -1347,7 +1370,7 @@ async def dispatch_pending(
             # Hold the source and edition locks through this local chat receipt.
             if followup and not await web_followup_current(
                 session, row=row, window_id=window.id, config_reader=config_reader,
-                expected_target=selected_target_fingerprint or "",
+                expected_target=selected_target_fingerprint or "", unbound=binding is None,
             ):
                 await _release_pre_send_claim(session, opportunity_id=row.id)
                 continue
