@@ -80,7 +80,11 @@ class DayContext:
                 "只依据有效时段考虑休息与准备，不能据此认定到场。"
             )
         if self.targets:
-            help_text += '可为有 prepare_at 的安排另留准备时间，附 "prepare_for":"c1"（填对应 ref），不重复排原活动。'
+            help_text += (
+                '可为有 prepare_at 的安排另留准备时间，不重复排原活动。'
+                '例如 "prepare_for":"c1","based_on":[]。班课代号只填在 prepare_for，'
+                'based_on 只填 life.facts 的 id，标题和正文用自然语言。'
+            )
         return help_text
 
 
