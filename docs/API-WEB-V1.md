@@ -890,21 +890,34 @@ requests 目录，**不**访问 registry、**不**改 `status.json`。它是只�
 - 每条计划仍带 `start_at`（ISO-8601，含 UTC 偏移）。前端继续用它显示日期
   并做“不是今天”的兜底；**字段名与语义未变**。正常情况下后端已过滤，
   前端不会再看到“不是今天”的日程。
-- `sections.agenda.data.commitments[]` 默认只含 `state="active"` 的承诺；
-  `cancelled` / `undeliverable` / `delivered` / `missed` 不出现。
+- `sections.agenda.data.commitments[]` 默认只含 `state="active"` 的承诺。
 
 ### 9.2 `GET /v1/commitments`
 
 | 查询参数 | 含义 |
 | --- | --- |
 | 不传（默认） | `state="active"`：仍待履行 |
-| `?state=cancelled`（或 `undeliverable` / `delivered` / `missed`） | 只查该历史状态 |
+| `?state=cancelled`（或 `undeliverable` / `delivered` / `missed` / `uncertain`） | 只查该历史状态 |
 | `?state=all` | 全部状态（含历史） |
 | 其它值 | `422 invalid_request`，不静默返回空列表 |
 
 这是**对外契约变更**：2026-10 之前该端点不过滤状态，已取消/送不出去的
 承诺会和待履行的一起返回。数据**没有删除**，只是默认可见集收窄。
 响应新增 `state_filter` 回显实际生效的过滤值（默认 `"active"`）。
+
+只能查看和操作自己的约定。每条返回 `commitment_id`、`text`、`due_at`、`timezone`、
+`window_id`、`duration_minutes`、`state`、`delivery_operation_id` 和 `delivery_state`。
+提醒送达只代表消息收到。投递结果不明时保留 `uncertain`，不据此认定已经履约或再次自动发送。
+
+- `POST /v1/commitments` 至少传 `text` 和带时区的 `due_at`。创建重试可复用正文里的
+  `request_key`。同一角色与当事人重试相同内容返回原记录，改用同一键创建不同约定返回
+  `409`。已经取消或改期的记录不会因重试恢复到原来的时间。
+- `duration_minutes: 0` 只在到点时提醒。正整数从 `due_at` 起预留对应分钟数，提醒送达
+  后仍保留这段时间。省略或传 `null` 沿用旧约定的规则，待履行期间预留 60 分钟。
+- `POST /v1/commitments/{commitment_id}/reschedule` 传原 `expected_due_at` 与新的
+  `due_at`，保留收件人、时区和时长。创建和改期返回 `commitment_id` 和 `due_at`。
+- `POST /v1/commitments/{commitment_id}/cancel` 可传 `expected_due_at` 和 `reason`。
+  时间冲突时重新读取后再决定是否操作。原日和新日已生成的安排会按变动重新核对。
 
 ### 9.3 生活时间轴的两块新摘要（2026-11）
 
@@ -1215,6 +1228,9 @@ requests 目录，**不**访问 registry、**不**改 `status.json`。它是只�
 
 ### 11.4 `segments[]`：计划层（父子段都在）
 
+顶层 `day_focus` 为角色给自己留下的一句话，仅主人可看，最多 120 字。她可以留空。
+日历、约定或依赖的记录发生变化后，过时的取舍不再展示。这个字段不能证明活动已开始。
+
 每条：`segment_id`、`plan_id`、`plan_day`、`parent_id`、`layer`（`block|hour|minute`）、
 `is_leaf`、`status`（恒为 `current`）、`revision`（创建它的计划版本）、`source`
 （`model|rule|baseline|user`）、`anchor_kind`（`''` 可变 / `sleep` / `commitment`）、
@@ -1222,6 +1238,15 @@ requests 目录，**不**访问 registry、**不**改 `status.json`。它是只�
 `start_at` / `end_at`（**原始**区间）、`display_start_at` / `display_end_at`
 （**裁剪到展示日窗口**后的区间）、`continues_from_previous_day` /
 `continues_next_day`。
+
+角色实际睡眠和小休另见段上的 `rest_periods[]`，只向 `role=owner` 提供。
+每条含 `kind`（`sleep` 或 `rest`）和实际 `started_at`。进行中的 `ended_at` 留空，
+`valid_until` 只表示本次状态的有效期，到期要重新读取。结束后的 `ended_at` 是记录的
+结束时刻，`valid_until` 为空，`interrupted` 区分中途唤醒或停止。一次跨午夜的睡眠可
+在相邻两天保留同一组原始时间，汇总时只计一次。空数组表示没有可展示的记录。
+
+未来时段可以显示「预计休息」。时段开始后，有记录时显示入睡、小休或醒来的实际时间，
+缺少记录时仅显示原安排。时钟到点不能证明确实入睡。用户输入和角色写下的原文原样保留。
 
 - 查询条件是**相交**（`start_at < window_end AND end_at > window_start`），不是
   "按 `start_at` 归到某一天"：23:30–00:30 的段在两天各自被裁剪成
@@ -1258,10 +1283,10 @@ requests 目录，**不**访问 registry、**不**改 `status.json`。它是只�
 ### 11.7 `dream`：梦卡片（模拟叙事）
 
 `{status, origin, visibility, title, narrative, restricted}` 或 `null`。
-`null` = **没有记录**；`restricted=true` = 有记录但你看不到正文。
+`null` 表示没有可供当前账号查看的梦卡片。若卡片标有 `restricted=true`，不得展示正文。
 
 - 库里固定 `origin=simulated`、`visibility=actor_private`；
-- 非 owner 读到 `title` / `narrative` 均为 `null`，`restricted=true`；
+- 非 owner 不查询梦记录，返回 `dream=null`；
 - `sleep_date` 取角色计划日（醒来所在的角色本地日）。
 
 ### 11.8 受众裁决与 `hidden_*` 计数
@@ -1278,8 +1303,10 @@ owner 的判定：`role=owner`，或登录账号绑在 owner 的 subject 上。
 | `hidden_intent_count` | 被隐藏的意向数 |
 | `dream.restricted` | 梦有记录但正文被隐藏 |
 
-隐藏的内容**不出现在**数组里——不要用"空数组"当"没有内容"，两者靠上面的
-计数与 `has_private_content` 区分。
+非 owner 不返回私有部分的存在性。计数为零，`has_private_content` 为假，
+不可据此推断是否有私有安排，亦不能把视图中的空白当作可约时间。
+私聊产生的承诺按当事人隔离。即使是主人，也不能读取别人的约定内容。
+实际休息记录与 `/v1/life/body` 一样要求账号具有 owner 角色。
 
 ### 11.9 `GET /v1/dashboard` 的两块新摘要（与旧 `agenda` 并列）
 
@@ -1293,7 +1320,7 @@ owner 的判定：`role=owner`，或登录账号绑在 owner 的 subject 上。
 | `state` | 同 §11.3（`empty`/`pending`/`ready`/`degraded`/`failed`/`unavailable`） |
 | `display_date` / `display_timezone` | 你的今天（展示时区） |
 | `plan_day` / `actor_timezone` | 她的今天（角色时区）——两者可以不是同一天 |
-| `items[]` | 最多 3 条 `{segment_id, relation, title, start_at, end_at}` |
+| `items[]` | 最多 3 条 `{segment_id, relation, title, anchor_kind, start_at, end_at, rest_periods}`。休息记录与时间轴共用 §11.4 的语义和权限 |
 | `note` | 一句纯文本状态说明（空态/降级/失败各不相同） |
 
 `now` 表示覆盖此刻的计划段，`next` 是下一条普通计划或预计睡眠，
