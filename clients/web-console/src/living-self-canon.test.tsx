@@ -64,6 +64,17 @@ function install(entries: SelfCanonRecord[]): string[] {
 }
 
 describe('她说过的自己', () => {
+  it('优先显示带有条件的原句，旧笔记明确标出来源不详', async () => {
+    const original = '昨天吃了拉面，不过只吃了两口。';
+    install([{ ...ENTRIES[0]!, basis: 'said', quote: original, persona_revision: 3 }, ENTRIES[1]!]);
+    render(<LivingSoulOpsPanel />);
+    const section = within(await screen.findByTestId('living-self-canon'));
+    expect(section.getByText(original)).toBeTruthy();
+    expect(section.queryByText('昨天吃了拉面')).toBeNull();
+    expect(section.getByText(/已核对原话 · 人设版本 3/)).toBeTruthy();
+    expect(section.getByText(/未核对原话/)).toBeTruthy();
+  });
+
   it('逐条显示，并标出只在私聊里用的条目', async () => {
     const calls = install(ENTRIES);
     render(<LivingSoulOpsPanel />);

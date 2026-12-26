@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { ApiError, api } from '../api';
 import { explainError, type ExplainedError } from '../errors';
-import { draftStatus, sourceLabel } from '../living-evidence';
+import { draftStatus, pastWords, sourceLabel } from '../living-evidence';
 import type {
   LivingStateResponse,
   LivingStrataResponse,
@@ -44,6 +44,7 @@ export function LivingSoulOpsPanel(): React.ReactElement {
   const load = useCallback(async (signal?: AbortSignal) => {
     setLoading(true);
     setError(null);
+    setCanon([]);
     const results = await Promise.allSettled([
       api.livingOpenLoops(signal),
       api.livingStrata(signal),
@@ -58,7 +59,7 @@ export function LivingSoulOpsPanel(): React.ReactElement {
     if (st.status === 'fulfilled') setStrata(st.value);
     if (ls.status === 'fulfilled') setState(ls.value);
     if (ud.status === 'fulfilled') setUnsent(ud.value.drafts);
-    if (sc.status === 'fulfilled') setCanon(sc.value.entries);
+    setCanon(sc.status === 'fulfilled' ? sc.value.entries : []);
 
     const firstRejected = results.find(
       (result): result is PromiseRejectedResult => result.status === 'rejected',
@@ -211,7 +212,8 @@ export function LivingSoulOpsPanel(): React.ReactElement {
                     {entry.visibility === 'subject_private' ? ' · 仅私聊' : ''}
                   </span>
                 </div>
-                <p className="mem-core-item__text">{entry.statement}</p>
+                <p className="mem-core-item__text">{pastWords(entry).text}</p>
+                <span className="mem-core-item__meta">{pastWords(entry).source}</span>
               </li>
             ))}
           </ul>

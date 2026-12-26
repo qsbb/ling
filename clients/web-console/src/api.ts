@@ -152,7 +152,7 @@ import type {
   OpenLoopRecord,
   LivingStrataResponse,
   LivingStateResponse,
-  SelfCanonRecord,
+  SelfAccount,
   UnsentDraftRecord,
   LogQuery,
   LogsResponse,
@@ -2991,8 +2991,9 @@ export const api = {
   },
 
   /** `GET /v1/living/self-canon`：只读查看她说过的关于自己的话。 */
-  livingSelfCanon(signal?: AbortSignal): Promise<{ entries: SelfCanonRecord[] }> {
-    return request<{ entries: SelfCanonRecord[] }>('/v1/living/self-canon', {
+  livingSelfCanon(signal?: AbortSignal, windowId?: string): Promise<SelfAccount> {
+    const query = windowId === undefined ? '' : '?window_id=' + encodeURIComponent(windowId);
+    return request<SelfAccount>('/v1/living/self-canon' + query, {
       cache: 'no-store',
       ...(signal ? { signal } : {}),
     });

@@ -1,4 +1,15 @@
-import type { LivingValueSource, UnsentDraftRecord } from './types';
+import { formatDateTime } from './format';
+import type { LivingValueSource, SelfCanonRecord, UnsentDraftRecord } from './types';
+
+export function pastWords(entry: SelfCanonRecord) {
+  const verified = entry.basis === 'said' && !!entry.quote;
+  const time = formatDateTime(entry.created_at);
+  const revision = entry.persona_revision != null ? '人设版本 ' + entry.persona_revision : '';
+  return {
+    text: verified ? entry.quote : entry.statement,
+    source: [time, verified ? '已核对原话' : '未核对原话', verified && revision].filter(Boolean).join(' · '),
+  };
+}
 
 export function draftStatus(draft: UnsentDraftRecord): string {
   // Older servers set mentioned when selecting a prompt, before a reply existed.

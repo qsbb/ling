@@ -3833,6 +3833,10 @@ export interface LivingStateResponse {
 /** `GET /v1/living/self-canon`：她说过的关于自己的话（与提示词同一份台账）。 */
 export interface SelfCanonRecord {
   entry_id: string;
+  basis?: 'said' | 'note';
+  quote?: string | null;
+  persona_revision?: number | null;
+  progress?: string | null;
   category: 'meal' | 'activity' | 'preference' | 'plan' | 'experience';
   statement: string;
   source: 'reply' | 'agenda' | 'diary';
@@ -3840,6 +3844,15 @@ export interface SelfCanonRecord {
   visibility: 'actor_public' | 'subject_private';
   created_at: string;
   expires_at: string | null;
+}
+
+export interface SelfAccount {
+  entries: SelfCanonRecord[];
+  scope?: 'private' | 'group' | 'sealed' | 'restricted' | 'clearing';
+  experiences?: { summary: string; occurred_at: string; origin: string }[];
+  simulation?: string | null;
+  drafts?: UnsentDraftRecord[];
+  state?: LivingStateResponse | null;
 }
 
 export interface UnsentDraftRecord {

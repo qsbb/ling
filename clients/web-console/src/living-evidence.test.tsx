@@ -17,6 +17,7 @@ function install(drafts: unknown[], state: unknown = null) {
       '/v1/living/strata': { stance: 'new', shared_symbols: [], milestones: [] },
       '/v1/living/unsent-drafts': { drafts },
       '/v1/living/self-canon': { entries: [] },
+      '/v1/living/self-canon?window_id=window': { scope: 'private', entries: [], drafts, state },
     };
     return Response.json(records[String(input)]);
   }));
@@ -57,7 +58,10 @@ it('聊天视角保留草稿和状态的来源，不将缺失的心情补作平�
     current_obsessions: [], soft_catchphrases: [],
   });
   render(<ChatInspectorDrawer
-    tab="pov" onClose={vi.fn()} session={null} heading={null} variant="web"
+    tab="pov" onClose={vi.fn()} session={{
+      schema_version: 'v1', actor_id: 'ling', session_id: 's', window_id: 'window', subject_id: 'member',
+      message_count: 0, title: '对话', created_at: '', updated_at: '', archived: false,
+    }} heading={null} variant="web"
     user={{ id: 'user', username: 'sample', role: 'owner', subject_id: 'member', display_name: '甲' }}
     messages={[]} latestActorMessage={null} hasMoreHistory={false} loadingOlder={false}
     onLoadOlder={vi.fn()} onJumpToMessage={vi.fn()} canEditPolicy={false} onebotDeferred={false}
