@@ -12,6 +12,40 @@ const base: ProactiveRecord = {
 };
 
 describe('主动联系记录', () => {
+  it('无法核实的候选只提示待复核，已有的投递回执仍然优先', () => {
+    const stale = { ...base, reason: '', preview_unavailable: true };
+    const html = renderToStaticMarkup(<ProactiveHistory records={[stale]} />);
+    expect(html).toContain('待复核');
+    expect(html).not.toContain('待处理');
+    expect(classifyProactiveOutcome({ ...stale, web_saved: true }).badge).toBe('已写入会话');
+    expect(classifyProactiveOutcome({
+      ...stale, receipt: { state: 'delivered', channel: 'fake', observed_at: base.created_at },
+    }).badge).toBe('确认送达');
+  });
+
+  it('本人打算晚点再想时标出最早时间，生成和回执有自己的状态', () => {
+    const item: ProactiveOpportunity = {
+      opportunity_id: 'wish', kind: 'reach_out', reason: '', draft_text: null,
+      reconsider_at: '2030-06-01T04:20:00Z', expires_at: '2030-06-01T06:00:00Z',
+    };
+    const preview = (changes: Partial<ProactiveOpportunity>) => renderToStaticMarkup(
+      <ProactiveDraft item={{ ...item, ...changes }} />,
+    );
+    expect(preview({})).toContain('最早');
+    expect(preview({})).toContain('再考虑');
+    expect(preview({})).not.toContain('还没生成');
+    expect(preview({ draft_state: 'generating' })).toContain('正在准备开场白');
+    expect(preview({ draft_available: true, output_modality: 'voice' })).toContain('正文已隐藏');
+    expect(preview({ draft_text: '写好的话' })).not.toContain('再考虑');
+    expect(preview({ reconsider_at: undefined })).not.toContain('再考虑');
+    expect(preview({ reconsider_at: 'unknown' })).not.toContain('再考虑');
+    const html = renderToStaticMarkup(<ProactiveHistory records={[{
+      ...base, reason: '', state: 'rejected', terminal_reason: '角色选择这次不联系',
+    }]} />);
+    expect(html).toContain('角色选择这次不联系');
+    expect(html).not.toContain('缘由：');
+  });
+
   it('区分排队、尝试发送、已发送、回执和会话内的分享', () => {
     const receipt = { channel: 'fake', observed_at: base.created_at };
     expect(classifyProactiveOutcome({ ...base, state: 'dispatching', receipt: { ...receipt, state: 'queued' } }))

@@ -604,6 +604,163 @@ it('1920：生活页在主栏内居中，状态标题保持单行', async (ctx) 
   await assertNoHorizontalOverflow(page, 'life 1920', ['page']);
 }, TIMEOUT);
 
+it('私聊晚点再考虑只列一次，保留已放下的决定和真实回执', async (ctx) => {
+  if (skip(ctx)) return;
+  const page = await openRoute('/world', { width: 375, height: 812 }, 'life-presence');
+  const wish = {
+    opportunity_id: 'later', state: 'candidate', kind: 'reach_out', reason: '',
+    has_source: true, reason_code: 'intent_due', created_at: NOW,
+    gate: { allowed: false, reasons: ['角色选择稍后再考虑联系'], checked_at: NOW },
+  };
+  await page.route('**/v1/relationship/preferences', route => route.fulfill(json({
+    share_pause: { paused: false, until: null }, preferences: [],
+  })));
+  await page.route('**/v1/proactive', (route) => route.fulfill(json({
+    gate: true, gate_reasons: [],
+    pending: [{
+      ...wish, draft_text: null, draft_available: false,
+      expires_at: new Date(Date.now() + 3_600_000).toISOString(),
+      reconsider_at: new Date(Date.now() + 1_200_000).toISOString(),
+    }],
+    recent: [
+      wish,
+      { ...wish, opportunity_id: 'pass', state: 'rejected', terminal_reason: '角色选择这次不联系',
+        gate: { allowed: null, reasons: [], checked_at: null } },
+      { ...wish, opportunity_id: 'delivered', state: 'sent', reason: '书铺的事',
+        gate: { allowed: true, reasons: [], checked_at: NOW },
+        receipt: { state: 'delivered', channel: 'fake', observed_at: NOW } },
+    ],
+  })));
+  await page.reload();
+  const preview = page.getByTestId('life-proactive-summary');
+  const history = page.getByTestId('life-delivery-outcomes');
+  await history.getByText('确认送达', { exact: true }).waitFor();
+  expect(await history.locator('li').count()).toBe(2);
+  expect(await history.innerText()).toContain('角色选择这次不联系');
+  expect(await history.getByText('已跳过', { exact: true }).count()).toBe(1);
+  expect(await preview.innerText()).toContain('再考虑');
+  expect(await preview.innerText()).not.toContain('开场白还没生成');
+  await preview.getByRole('button', { name: '管理话题边界与查看全部记录' }).click();
+  const records = page.locator('.life-records-disclosure');
+  await page.getByTestId('proactive-history').waitFor();
+  await expect.poll(() => page.evaluate(() => document.activeElement?.id)).toBe('life-contact-records');
+  expect(await records.innerText()).toContain('最早');
+  expect(await records.innerText()).not.toMatch(/reach_out|缘由：[ \t]*\n/);
+  await assertNoHorizontalOverflow(page, '待联系和历史', ['page']);
+}, TIMEOUT);
+
+async function setVisibility(page: Page, state: 'hidden' | 'visible') {
+  await page.evaluate(value => {
+    Object.defineProperty(document, 'visibilityState', { configurable: true, value });
+    document.dispatchEvent(new Event('visibilitychange'));
+  }, state);
+}
+
+it('到再次考虑的时间刷新待处理项，不把时间当成送达', async (ctx) => {
+  if (skip(ctx)) return;
+  const page = await openRoute('/world', { width: 375, height: 812 }, 'life-presence');
+  await page.clock.install();
+  let checks = 0;
+  let ready = false;
+  await page.route('**/v1/proactive', route => {
+    checks++;
+    return route.fulfill(json({
+      gate: true, gate_reasons: [], pending: [{
+        opportunity_id: 'review', kind: 'reach_out', reason: '',
+        draft_text: ready ? '要来听听今天的趣事吗？' : null,
+        reconsider_at: ready ? null : new Date(Date.now() + 20_000).toISOString(),
+        expires_at: new Date(Date.now() + 1_800_000).toISOString(),
+      }],
+    }));
+  });
+  await page.reload();
+  const section = page.getByTestId('life-proactive-summary');
+  await section.getByText('稍后再想').waitFor({ timeout: 5000 });
+  expect(checks).toBe(1);
+  ready = true;
+  await page.clock.fastForward(25_000);
+  await section.getByTestId('proactive-draft').waitFor({ timeout: 5000 });
+  expect(checks).toBe(2);
+  expect(await section.innerText()).not.toMatch(/再考虑|写入会话|确认送达/);
+}, TIMEOUT);
+
+it('回到世界页先收起失效的草稿，保留正在写的话题边界且分享开关只有一处', async (ctx) => {
+  if (skip(ctx)) return;
+  const page = await openRoute('/world', { width: 1440, height: 900 }, 'life-presence');
+  const draft = '老街的灯画好了吗？';
+  let refresh = false;
+  await page.route('**/v1/relationship/preferences', route => route.fulfill(json({
+    share_pause: { paused: false, until: null }, preferences: [],
+  })));
+  await page.route('**/v1/proactive', route => route.fulfill(json({
+    gate: true, gate_reasons: [], recent: [],
+    pending: refresh ? [] : [{
+      opportunity_id: 'lamp', kind: 'reach_out', reason: '', draft_text: draft,
+      expires_at: new Date(Date.now() + 3_600_000).toISOString(),
+    }],
+  })));
+  await page.reload();
+  await page.getByTestId('proactive-draft').waitFor();
+  await page.getByRole('button', { name: '管理话题边界与查看全部记录' }).click();
+  const edit = page.getByLabel('不希望提起的话题');
+  await edit.fill('稍后再说涂色');
+  refresh = true;
+  await setVisibility(page, 'hidden');
+  await expect.poll(() => page.getByTestId('proactive-draft').count()).toBe(0);
+  await setVisibility(page, 'visible');
+  await page.getByText('目前没有可以预览的主动联系。', { exact: true }).waitFor();
+  expect(await page.getByTestId('proactive-draft').count()).toBe(0);
+  expect(await edit.inputValue()).toBe('稍后再说涂色');
+  expect(await page.getByRole('button', { name: '暂停主动分享', exact: true }).count()).toBe(1);
+  const changes: string[] = [];
+  let paused = false;
+  await page.route('**/v1/relationship/preferences', route => route.fulfill(json({
+    share_pause: { paused, until: null },
+    preferences: changes.map(text => ({ id: 'color', text, kind: 'boundary', scope: 'private', state: 'active' })),
+  })));
+  await page.route('**/v1/relationship/preferences/pause', route => {
+    paused = route.request().postDataJSON().paused;
+    return route.fulfill(json({ paused, until: null }));
+  });
+  await page.route('**/v1/relationship/preferences/boundary', route => {
+    changes.push(route.request().postDataJSON().text);
+    return route.fulfill(json({ id: 'color' }));
+  });
+  await page.getByTestId('life-share-toggle').click();
+  await page.getByRole('button', { name: '恢复主动分享' }).waitFor();
+  expect(await edit.inputValue()).toBe('稍后再说涂色');
+  await page.getByRole('button', { name: '添加边界' }).click();
+  await page.getByText('稍后再说涂色', { exact: true }).waitFor();
+  expect(changes).toEqual(['稍后再说涂色']);
+  expect(await edit.inputValue()).toBe('');
+  expect(await page.getByTestId('proactive-draft').count()).toBe(0);
+}, TIMEOUT);
+
+it('返回总览时收起未重新核对的草稿，刷新失败仍保留日程', async (ctx) => {
+  if (skip(ctx)) return;
+  const page = await openRoute('/dashboard', { width: 375, height: 812 }, 'dash-今天的安排');
+  const draft = '你最近读到哪篇了？';
+  let fail = false;
+  await page.route('**/v1/dashboard**', route => route.fulfill(fail
+    ? json({ error: { code: 'offline', message: 'fixture unavailable' } }, 503)
+    : json({ ...DASHBOARD, sections: {
+      ...DASHBOARD.sections,
+      proactive: { ...EMPTY_SECTION, data: { pending_count: 1, delivery_enabled: true, top: { draft_text: draft } } },
+    } })));
+  await page.reload();
+  await page.getByRole('button', { name: '查看今天' }).click();
+  const quote = page.getByText(draft, { exact: false });
+  await quote.waitFor({ state: 'attached', timeout: 5000 });
+  fail = true;
+  await setVisibility(page, 'hidden');
+  await expect.poll(() => quote.count()).toBe(0);
+  const failed = page.waitForResponse(r => r.url().includes('/v1/dashboard') && r.status() === 503);
+  await setVisibility(page, 'visible');
+  await failed;
+  expect(await quote.count()).toBe(0);
+  expect(await page.getByTestId('dash-今天的安排').count()).toBe(1);
+}, TIMEOUT);
+
 it('分享状态读取失败时保留投递历史，并区分暂停和可用状态', async (ctx) => {
   if (skip(ctx)) return;
   const page = await openRoute('/world', { width: 375, height: 812 }, 'life-presence');

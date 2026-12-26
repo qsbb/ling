@@ -1884,6 +1884,8 @@ export interface GoalsResponse {
 export interface ProactiveOpportunity {
   opportunity_id: string;
   kind: string;
+  /** 她自己选的最早再次考虑时间。到时可以不联系。 */
+  reconsider_at?: string | null;
   /** 内部推理：她为什么会想找你。不是要发出去的话。 */
   reason: string;
   /** 生成好的开场白。null = 还没生成。 */
@@ -1898,6 +1900,8 @@ export interface ProactiveOpportunity {
 
 export interface ProactiveRecord {
   opportunity_id: string;
+  /** 这个候选在本次读取时未能核实，仍按原始记录保留投递证据。 */
+  preview_unavailable?: boolean;
   kind: string;
   reason: string;
   reason_code: string | null;

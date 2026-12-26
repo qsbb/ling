@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { api } from '../api';
 import type {
   ActivityResponse,
@@ -19,7 +19,7 @@ import { LifeCalendarDisclosure } from './LifeCalendar';
 import { activityKind, LifeDay } from './LifeDay';
 import { AlertIcon, ArrowLeftIcon, RefreshIcon } from './Icons';
 import { PageTabPanel, PageTabs, type PageTabSpec } from './PageTabs';
-import { ProactiveDraft } from './ProactiveDraft';
+import { ProactiveDraft, reconsiderTime } from './ProactiveDraft';
 import {
   classifyProactiveOutcome,
   ProactiveHistory,
@@ -70,7 +70,8 @@ function ProactivePendingList({
           <li key={item.opportunity_id} className="life-list__row">
             <span className="life-list__main"><ProactiveDraft item={item} /></span>
             <span className="life-list__meta">
-              {item.reason}<br />{item.kind} · 到 {formatSessionTime(item.expires_at)}
+              {item.reason ? <>{item.reason}<br /></> : null}
+              {item.kind === 'reach_out' ? '私聊联系' : item.kind} · 有效期至 {formatSessionTime(item.expires_at)}
               {canCancel && onCancel ? (
                 <button
                   type="button"
@@ -92,12 +93,18 @@ function ProactivePendingList({
 function LifeRecords({
   activity,
   proactive,
+  preferences,
+  prefsError,
+  readError,
   syncVersion,
   onDirectionChanged,
   onSyncProactive,
 }: {
   activity: ActivityResponse | null;
   proactive: ProactiveResponse | null;
+  preferences: RelationshipPreferences | null;
+  prefsError: string;
+  readError: string;
   syncVersion: number;
   onDirectionChanged?: () => void;
   onSyncProactive: () => Promise<void>;
@@ -160,10 +167,10 @@ function LifeRecords({
         <p className="page__hint">{activity ? '还没有活动记录。' : '暂时读不到活动记录。'}</p>
       )}
 
+      <h2 className="life-section" id="life-contact-records" tabIndex={-1}>主动联系</h2>
+      <ContinuityControls data={preferences} loadError={prefsError} onChanged={handleChanged} />
       {proactive ? (
         <>
-          <h2 className="life-section">主动联系</h2>
-          <ContinuityControls onChanged={handleChanged} syncVersion={syncVersion} />
           {!proactive.gate && proactive.gate_reasons.length > 0 ? (
             <p className="page__hint">{proactive.gate_reasons.join('；')}</p>
           ) : null}
@@ -180,11 +187,15 @@ function LifeRecords({
               />
             </>
           ) : (
-            <p className="page__hint">没有待发的主动机会。</p>
+            <p className="page__hint">目前没有可以预览的主动联系。</p>
           )}
           <ProactiveHistory records={proactive.recent ?? []} defaultOpen />
         </>
-      ) : null}
+      ) : readError ? (
+        <p className="life-controls__error" role="alert">
+          {readError} <button type="button" className="button button--small" onClick={() => void handleChanged()}>重试</button>
+        </p>
+      ) : <p className="page__hint">正在核对联系记录…</p>}
     </div>
   );
 }
@@ -204,8 +215,11 @@ function ProactiveSummarySection({
   onTogglePause: () => void;
   onOpenRecords: () => void;
 }) {
-  const recentRecords = proactiveSummary?.recent ?? [];
   const pendingItems = proactiveSummary?.pending ?? [];
+  const pendingIds = new Set(pendingItems.map(item => item.opportunity_id));
+  const recentRecords = (proactiveSummary?.recent ?? []).filter(record =>
+    record.state !== 'candidate' || record.receipt || record.web_saved || !pendingIds.has(record.opportunity_id),
+  );
   const sharePause = sharePrefs?.share_pause ?? proactiveSummary?.share_pause;
   if (!sharePause && pendingItems.length === 0 && recentRecords.length === 0) {
     return null;
@@ -255,8 +269,10 @@ function ProactiveSummarySection({
             {pendingItems.slice(0, 2).map((item) => (
               <li key={item.opportunity_id} className="life-proactive-preview__item" data-outcome="pending">
                 <div className="life-proactive-preview__top">
-                  <span className="proactive-badge proactive-badge--pending">待处理</span>
-                  <span className="life-proactive-preview__reason">{item.reason}</span>
+                  <span className="proactive-badge proactive-badge--pending">
+                    {reconsiderTime(item) ? '稍后再想' : '待处理'}
+                  </span>
+                  {item.reason ? <span className="life-proactive-preview__reason">{item.reason}</span> : null}
                   <time dateTime={item.expires_at}>有效期至 {formatSessionTime(item.expires_at)}</time>
                 </div>
                 <div className="life-proactive-preview__draft">
@@ -269,10 +285,11 @@ function ProactiveSummarySection({
       ) : null}
       {recentRecords.length > 0 ? (
         <div className="life-proactive-card__block">
-          <h3>最近投递结果</h3>
+          <h3>最近的联系记录</h3>
           <ul className="life-proactive-preview" data-testid="life-delivery-outcomes">
             {recentRecords.slice(0, 5).map((record) => {
               const classified = classifyProactiveOutcome(record);
+              const outcome = proactiveOutcomeText(record);
               return (
                 <li
                   key={record.opportunity_id}
@@ -283,12 +300,12 @@ function ProactiveSummarySection({
                     <span className={`proactive-badge proactive-badge--${classified.tone}`}>
                       {classified.badge}
                     </span>
-                    <strong>{proactiveOutcomeText(record)}</strong>
+                    {outcome !== classified.badge ? <strong>{outcome}</strong> : null}
                     <time dateTime={record.created_at}>{formatSessionTime(record.created_at)}</time>
                   </div>
                   <p className="life-proactive-preview__meta">
                     <span>{proactiveSourceLabel(record)}</span>
-                    <span> · {record.reason}</span>
+                    {record.reason ? <span> · {record.reason}</span> : null}
                     {record.terminal_reason ? <span> · {record.terminal_reason}</span> : null}
                   </p>
                 </li>
@@ -321,6 +338,9 @@ export function LifeNowPage({ onBack, liveActivity, practiceOwner = false }: {
   const [timeline, setTimeline] = useState<LifeTimelineOut | null>(null);
   const [proactiveSummary, setProactiveSummary] = useState<ProactiveResponse | null>(null);
   const [sharePrefs, setSharePrefs] = useState<RelationshipPreferences | null>(null);
+  const [prefsError, setPrefsError] = useState('');
+  const [contactError, setContactError] = useState('');
+  const latestContactRead = useRef(0);
   const [pauseBusy, setPauseBusy] = useState(false);
   const [pauseError, setPauseError] = useState<string | null>(null);
   const [syncVersion, setSyncVersion] = useState(0);
@@ -333,13 +353,26 @@ export function LifeNowPage({ onBack, liveActivity, practiceOwner = false }: {
     navigate(worldTabHref(next, href));
   };
 
+  const openContacts = () => {
+    setShowRecords(true);
+    requestAnimationFrame(() => {
+      const heading = document.getElementById('life-contact-records');
+      heading?.scrollIntoView({ block: 'center' });
+      heading?.focus({ preventScroll: true });
+    });
+  };
+
   const loadProactiveSummary = useCallback(async () => {
+    const request = ++latestContactRead.current;
     const [proactiveResult, prefsResult] = await Promise.allSettled([
       api.proactive(),
       api.relationshipPreferences(),
     ]);
+    if (latestContactRead.current !== request || document.visibilityState === 'hidden') return;
     setProactiveSummary(proactiveResult.status === 'fulfilled' ? proactiveResult.value : null);
+    setContactError(proactiveResult.status === 'rejected' ? explainError(proactiveResult.reason).reason : '');
     setSharePrefs(prefsResult.status === 'fulfilled' ? prefsResult.value : null);
+    setPrefsError(prefsResult.status === 'rejected' ? explainError(prefsResult.reason).reason : '');
   }, []);
 
   const load = useCallback(async () => {
@@ -357,8 +390,42 @@ export function LifeNowPage({ onBack, liveActivity, practiceOwner = false }: {
   }, [loadProactiveSummary]);
 
   useEffect(() => {
-    if (tab === 'now') void load();
-  }, [load, tab]);
+    if (tab !== 'now') return;
+    let disposed = false;
+    queueMicrotask(() => { if (!disposed) void load(); });
+    const clearPreviews = () => {
+      ++latestContactRead.current;
+      setProactiveSummary(null);
+    };
+    const visibilityChanged = () => {
+      if (document.visibilityState === 'hidden') clearPreviews();
+      else void loadProactiveSummary();
+    };
+    document.addEventListener('visibilitychange', visibilityChanged);
+    return () => {
+      disposed = true;
+      document.removeEventListener('visibilitychange', visibilityChanged);
+      clearPreviews();
+    };
+  }, [load, loadProactiveSummary, tab]);
+
+  useEffect(() => {
+    if (tab !== 'now' || !proactiveSummary?.pending.length) return;
+    // Only pending contacts need the same periodic check as the dashboard.
+    // Check sooner at a known deadline. The server decides what has changed.
+    const now = Date.now();
+    let delay = 60_000;
+    for (const item of proactiveSummary.pending) {
+      for (const time of [item.expires_at, item.reconsider_at]) {
+        const remaining = time ? Date.parse(time) - now : 0;
+        if (remaining > 0) delay = Math.min(delay, remaining);
+      }
+    }
+    const timer = window.setTimeout(() => {
+      if (document.visibilityState === 'visible') void loadProactiveSummary();
+    }, delay);
+    return () => window.clearTimeout(timer);
+  }, [loadProactiveSummary, proactiveSummary, tab]);
 
   const toggleSharePause = async () => {
     if (!sharePrefs || pauseBusy) return;
@@ -423,7 +490,7 @@ export function LifeNowPage({ onBack, liveActivity, practiceOwner = false }: {
           pauseBusy={pauseBusy}
           pauseError={pauseError}
           onTogglePause={() => void toggleSharePause()}
-          onOpenRecords={() => setShowRecords(true)}
+          onOpenRecords={openContacts}
         />
 
         {timeline ? (
@@ -447,6 +514,9 @@ export function LifeNowPage({ onBack, liveActivity, practiceOwner = false }: {
             <LifeRecords
               activity={activity}
               proactive={proactiveSummary}
+              preferences={sharePrefs}
+              prefsError={prefsError}
+              readError={contactError}
               syncVersion={syncVersion}
               onDirectionChanged={practiceOwner ? () => setSyncVersion(v => v + 1) : undefined}
               onSyncProactive={load}

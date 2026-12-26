@@ -467,23 +467,6 @@
   color: var(--ink);
 }
 
-.life-controls__rule {
-  font-size: 12px;
-  color: var(--ink-faint);
-}
-
-.life-controls__pause {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 8px 12px;
-}
-
-.life-controls__status {
-  font-size: 12.5px;
-  color: var(--ink-soft);
-}
-
 .life-controls__form,
 .life-controls__edit-form {
   display: flex;

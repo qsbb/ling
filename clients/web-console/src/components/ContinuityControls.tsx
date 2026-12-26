@@ -1,7 +1,6 @@
-import { useEffect, useState } from 'react';
+import { useState } from 'react';
 import { api } from '../api';
 import { explainError } from '../errors';
-import { formatSessionTime } from '../format';
 import type { RelationshipPreference, RelationshipPreferences } from '../types';
 
 function PreferenceRow({
@@ -51,28 +50,24 @@ function PreferenceRow({
 }
 
 export function ContinuityControls({
+  data,
+  loadError,
   onChanged,
-  syncVersion = 0,
 }: {
+  data: RelationshipPreferences | null;
+  loadError: string;
   onChanged: () => Promise<void>;
-  syncVersion?: number;
 }) {
-  const [data, setData] = useState<RelationshipPreferences | null>(null);
   const [text, setText] = useState('');
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
-
-  const reload = () => api.relationshipPreferences().then(setData);
-  useEffect(() => {
-    void reload().catch((cause) => setError(explainError(cause).reason));
-  }, [syncVersion]);
 
   const run = async (write: () => Promise<unknown>) => {
     setBusy(true);
     setError('');
     try {
       await write();
-      await Promise.all([reload(), onChanged()]);
+      await onChanged();
     } catch (cause) {
       setError(explainError(cause).reason);
     } finally {
@@ -83,27 +78,11 @@ export function ContinuityControls({
   return (
     <section className="life-controls" aria-label="联系与表达设置">
       <div className="life-controls__head">
-        <h3>联系与表达</h3>
-        <span className="life-controls__rule">原有定时提醒按各自规则执行，不受主动分享开关影响。</span>
+        <h3>话题边界与表达习惯</h3>
       </div>
       {error ? <p className="life-controls__error" role="alert">{error}</p> : null}
       {data ? (
         <>
-          <div className="life-controls__pause">
-            <button
-              type="button"
-              className={`button button--small${data.share_pause.paused ? ' button--primary' : ''}`}
-              disabled={busy}
-              onClick={() => void run(() => api.setSharePause(!data.share_pause.paused))}
-            >
-              {data.share_pause.paused ? '恢复主动分享' : '暂停主动分享'}
-            </button>
-            <span className="life-controls__status">
-              {data.share_pause.paused
-                ? `已暂停主动分享${data.share_pause.until ? `（至 ${formatSessionTime(data.share_pause.until)}）` : ''}`
-                : '当前允许按节奏主动分享'}
-            </span>
-          </div>
           <form className="life-controls__form" onSubmit={(event) => {
             event.preventDefault();
             const value = text.trim();
@@ -126,8 +105,10 @@ export function ContinuityControls({
             </ul>
           ) : null}
         </>
-      ) : error ? (
-        <button type="button" className="button button--small" disabled={busy} onClick={() => void run(reload)}>重试</button>
+      ) : loadError ? (
+        <p className="life-controls__error" role="alert">
+          {loadError} <button type="button" className="button button--small" disabled={busy} onClick={() => void onChanged()}>重试</button>
+        </p>
       ) : <p className="page__hint">读取设置中…</p>}
     </section>
   );

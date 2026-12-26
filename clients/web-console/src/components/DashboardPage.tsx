@@ -871,6 +871,15 @@ export function DashboardBody({
 
 const DASHBOARD_CACHE_TTL_MS = 60_000;
 
+// Counts and channel information can be dated snapshots. A draft needs a fresh read.
+function withoutDraft(value: DashboardPayload): DashboardPayload {
+  const panel = value.sections.proactive;
+  if (!panel?.data?.top) return value;
+  const data = { ...panel.data };
+  delete data.top;
+  return { ...value, sections: { ...value.sections, proactive: { ...panel, data } } };
+}
+
 interface DashboardSnapshot {
   data: DashboardPayload;
   cachedAt: number;
@@ -935,7 +944,7 @@ function Overview({
     setDetailError(false);
 
     const store = (value: DashboardPayload) => {
-      if (cache) cache.current = { data: value, cachedAt: Date.now() };
+      if (cache) cache.current = { data: withoutDraft(value), cachedAt: Date.now() };
       setData(value);
     };
 
@@ -978,6 +987,8 @@ function Overview({
       if (cause instanceof ApiError && (cause.status === 401 || cause.status === 403)) {
         if (cache) cache.current = null;
         setData(null);
+      } else {
+        setData(current => current && withoutDraft(current));
       }
       const explained = explainError(cause);
       setError((current) => current ?? explained);
@@ -994,13 +1005,25 @@ function Overview({
   useEffect(() => {
     // Let a synchronous unmount (including StrictMode's first cleanup) cancel the read before fetch.
     let disposed = false;
-    queueMicrotask(() => { if (!disposed) void load(); });
-    // In-flight refreshes never overlap, and navigating away cancels both phases.
-    const timer = window.setInterval(() => {
+    const refreshVisible = () => {
       if (document.visibilityState === 'visible') void load();
-    }, 60_000);
+    };
+    queueMicrotask(() => { if (!disposed) refreshVisible(); });
+    const visibilityChanged = () => {
+      if (document.visibilityState === 'hidden') {
+        active.current?.abort();
+        active.current = null;
+        setLoadingDetails(false);
+        setRefreshing(false);
+        setData(current => current && withoutDraft(current));
+      } else refreshVisible();
+    };
+    document.addEventListener('visibilitychange', visibilityChanged);
+    // In-flight refreshes never overlap, and navigating away cancels both phases.
+    const timer = window.setInterval(refreshVisible, DASHBOARD_CACHE_TTL_MS);
     return () => {
       disposed = true;
+      document.removeEventListener('visibilitychange', visibilityChanged);
       active.current?.abort();
       active.current = null;
       window.clearInterval(timer);

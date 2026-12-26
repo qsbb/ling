@@ -41,6 +41,7 @@ export function classifyProactiveOutcome(record: ProactiveRecord): { tone: Proac
   if (record.web_saved) return { tone: 'delivered', badge: '已写入会话' };
   switch (record.state) {
     case 'candidate':
+      if (record.preview_unavailable) return { tone: 'other', badge: '待复核' };
       return { tone: 'pending', badge: '待处理' };
     case 'dispatching':
       return { tone: 'pending', badge: '投递中' };
@@ -71,7 +72,7 @@ export function proactiveOutcomeText(record: ProactiveRecord): string {
   }
   if (record.web_saved) return '已写入 Web 会话';
   switch (record.state) {
-    case 'candidate': return '待处理，尚无投递回执';
+    case 'candidate': return record.preview_unavailable ? '暂时无法核实联系依据' : '待处理，尚无投递回执';
     case 'dispatching': return '正在尝试发送，尚无投递回执';
     case 'sent': return '记录为已发送，未找到独立回执';
     case 'failed': return '发送失败，未找到独立回执';
@@ -98,6 +99,7 @@ export function ProactiveHistory({
       <ul className="proactive-history__list">
         {records.map((record) => {
           const classified = classifyProactiveOutcome(record);
+          const outcome = proactiveOutcomeText(record);
           return (
             <li
               className={`proactive-history__item proactive-history__item--${classified.tone}`}
@@ -109,12 +111,12 @@ export function ProactiveHistory({
                   <span className={`proactive-badge proactive-badge--${classified.tone}`} data-testid="proactive-outcome-badge">
                     {classified.badge}
                   </span>
-                  <strong>{proactiveOutcomeText(record)}</strong>
+                  {outcome !== classified.badge ? <strong>{outcome}</strong> : null}
                 </div>
                 <time dateTime={record.created_at}>{formatSessionTime(record.created_at)}</time>
               </div>
               <p>来源：{proactiveSourceLabel(record)}</p>
-              <p>缘由：{record.reason}</p>
+              {record.reason ? <p>缘由：{record.reason}</p> : null}
               {record.draft_origin === 'unknown' && !record.activity_id ? <p>草稿来源：未记录</p> : null}
               {record.related_memory_id ? <p>关联记忆 <code>{record.related_memory_id}</code></p> : null}
               {record.acknowledgement ? <p>{({
