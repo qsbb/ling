@@ -1,4 +1,62 @@
 {
+  "$defs": {
+    "TimelineRestPeriod": {
+      "additionalProperties": false,
+      "description": "已发生的入睡或小休。进行中只给状态有效期，实际结束后才填结束时刻。",
+      "properties": {
+        "ended_at": {
+          "anyOf": [
+            {
+              "format": "date-time",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Ended At"
+        },
+        "interrupted": {
+          "default": false,
+          "title": "Interrupted",
+          "type": "boolean"
+        },
+        "kind": {
+          "enum": [
+            "sleep",
+            "rest"
+          ],
+          "title": "Kind",
+          "type": "string"
+        },
+        "started_at": {
+          "format": "date-time",
+          "title": "Started At",
+          "type": "string"
+        },
+        "valid_until": {
+          "anyOf": [
+            {
+              "format": "date-time",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Valid Until"
+        }
+      },
+      "required": [
+        "kind",
+        "started_at"
+      ],
+      "title": "TimelineRestPeriod",
+      "type": "object"
+    }
+  },
   "$id": "https://ling.local/contracts/v1/LifeTimelineSegment.schema.json",
   "additionalProperties": false,
   "description": "时间轴上的一个段（大块/小时/分钟）。父子段都会返回，前端据此折叠层级。\n\n``start_at`` / ``end_at`` 是**原始**区间；``display_*`` 是裁剪到展示日窗口\n后的区间。跨午夜的段在两天各自被裁剪，并用 ``continues_*`` 说明还有\n另一半——**不要**把裁剪后的时间当成段的真实起止。",
@@ -112,6 +170,13 @@
       "minLength": 1,
       "title": "Plan Id",
       "type": "string"
+    },
+    "rest_periods": {
+      "items": {
+        "$ref": "#/$defs/TimelineRestPeriod"
+      },
+      "title": "Rest Periods",
+      "type": "array"
     },
     "revision": {
       "default": 0,

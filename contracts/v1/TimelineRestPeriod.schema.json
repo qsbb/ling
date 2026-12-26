@@ -1,0 +1,58 @@
+{
+  "$id": "https://ling.local/contracts/v1/TimelineRestPeriod.schema.json",
+  "additionalProperties": false,
+  "description": "已发生的入睡或小休。进行中只给状态有效期，实际结束后才填结束时刻。",
+  "properties": {
+    "ended_at": {
+      "anyOf": [
+        {
+          "format": "date-time",
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Ended At"
+    },
+    "interrupted": {
+      "default": false,
+      "title": "Interrupted",
+      "type": "boolean"
+    },
+    "kind": {
+      "enum": [
+        "sleep",
+        "rest"
+      ],
+      "title": "Kind",
+      "type": "string"
+    },
+    "started_at": {
+      "format": "date-time",
+      "title": "Started At",
+      "type": "string"
+    },
+    "valid_until": {
+      "anyOf": [
+        {
+          "format": "date-time",
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Valid Until"
+    }
+  },
+  "required": [
+    "kind",
+    "started_at"
+  ],
+  "title": "TimelineRestPeriod",
+  "type": "object",
+  "x-ling-schema-version": "v1"
+}

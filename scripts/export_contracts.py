@@ -46,6 +46,7 @@ EXPORTED = [
     # 仪表盘两块摘要（today_outline / intent_teaser）也在这一组里。
     "LifeTimelineOut",
     "LifeTimelineSegment",
+    "TimelineRestPeriod",
     "LifeTimelineFact",
     "DayIntentSummary",
     "DreamCard",

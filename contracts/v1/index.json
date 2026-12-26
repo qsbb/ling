@@ -59,6 +59,7 @@
     "SubjectAccountOut": "SubjectAccountOut.schema.json",
     "SubjectRow": "SubjectRow.schema.json",
     "SubjectsPage": "SubjectsPage.schema.json",
+    "TimelineRestPeriod": "TimelineRestPeriod.schema.json",
     "TodayOutlineItem": "TodayOutlineItem.schema.json",
     "TodayOutlineOut": "TodayOutlineOut.schema.json",
     "WindowDialoguePolicyFields": "WindowDialoguePolicyFields.schema.json",

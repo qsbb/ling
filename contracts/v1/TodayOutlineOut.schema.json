@@ -10,6 +10,62 @@
       "title": "OutlineRelation",
       "type": "string"
     },
+    "TimelineRestPeriod": {
+      "additionalProperties": false,
+      "description": "已发生的入睡或小休。进行中只给状态有效期，实际结束后才填结束时刻。",
+      "properties": {
+        "ended_at": {
+          "anyOf": [
+            {
+              "format": "date-time",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Ended At"
+        },
+        "interrupted": {
+          "default": false,
+          "title": "Interrupted",
+          "type": "boolean"
+        },
+        "kind": {
+          "enum": [
+            "sleep",
+            "rest"
+          ],
+          "title": "Kind",
+          "type": "string"
+        },
+        "started_at": {
+          "format": "date-time",
+          "title": "Started At",
+          "type": "string"
+        },
+        "valid_until": {
+          "anyOf": [
+            {
+              "format": "date-time",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Valid Until"
+        }
+      },
+      "required": [
+        "kind",
+        "started_at"
+      ],
+      "title": "TimelineRestPeriod",
+      "type": "object"
+    },
     "TimelineState": {
       "description": "只读生活时间轴的对外状态（设计 §7/§8）。\n\n这几种状态**必须互相区分**，否则\"今天没安排\"和\"读不到今天\"在界面上\n长得一模一样：\n\n- ``empty``：这一天没有计划行——真的没有，不是故障；\n- ``pending``：行已建、大纲还没生成（例如 21:00 到期前）；\n- ``ready``：模型或规则大纲已提交，内容可当计划读；\n- ``degraded``：有行，但内容是规则兜底（模型不可用/输出被拒收）；\n- ``failed``：最近一次生成失败，原因在 ``last_error_code``；\n- ``unavailable``：这一次读取出错，投影拿不到。",
       "enum": [
@@ -27,6 +83,11 @@
       "additionalProperties": false,
       "description": "仪表盘上的一条今日摘要。``relation`` 说明它和\"此刻\"的关系。",
       "properties": {
+        "anchor_kind": {
+          "default": "",
+          "title": "Anchor Kind",
+          "type": "string"
+        },
         "end_at": {
           "format": "date-time",
           "title": "End At",
@@ -34,6 +95,13 @@
         },
         "relation": {
           "$ref": "#/$defs/OutlineRelation"
+        },
+        "rest_periods": {
+          "items": {
+            "$ref": "#/$defs/TimelineRestPeriod"
+          },
+          "title": "Rest Periods",
+          "type": "array"
         },
         "schema_version": {
           "const": "v1",

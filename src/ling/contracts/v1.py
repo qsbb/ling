@@ -1298,6 +1298,16 @@ class SleepReviewsOut(StrictModel):
 #    `dream.restricted=true` 而不是 `dream=null`（后者表示"没有记录"）。
 
 
+class TimelineRestPeriod(StrictModel):
+    """已发生的入睡或小休。进行中只给状态有效期，实际结束后才填结束时刻。"""
+
+    kind: Literal["sleep", "rest"]
+    started_at: datetime
+    ended_at: datetime | None = None
+    valid_until: datetime | None = None
+    interrupted: bool = False
+
+
 class LifeTimelineSegment(StrictModel):
     """时间轴上的一个段（大块/小时/分钟）。父子段都会返回，前端据此折叠层级。
 
@@ -1320,6 +1330,7 @@ class LifeTimelineSegment(StrictModel):
     revision: int = Field(default=0, ge=0, description="创建该段的计划版本号")
     source: str = Field(description="model / rule / baseline / user")
     anchor_kind: str = Field(description="'' 可变段；sleep/commitment 是不可移动锚点")
+    rest_periods: list[TimelineRestPeriod] = Field(default_factory=list)
     commitment_level: str = Field(description="tentative / confirmed")
     place_id: IdStr | None = None
     detail: str | None = None
@@ -1482,6 +1493,8 @@ class TodayOutlineItem(StrictModel):
     schema_version: Literal["v1"] = SCHEMA_VERSION
     segment_id: IdStr | None = None
     relation: OutlineRelation
+    anchor_kind: str = ""
+    rest_periods: list[TimelineRestPeriod] = Field(default_factory=list)
     title: str
     start_at: datetime
     end_at: datetime

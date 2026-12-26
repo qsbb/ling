@@ -61,6 +61,7 @@ from sqlalchemy.orm import aliased
 
 from ling.api.deps import ConfigDep, CurrentAuth, DbSession, RouterDep, SettingsDep
 from ling.api.errors import LingError
+from ling.api.timeline_rest import RestPeriods, load_rest_periods
 from ling.contracts.v1 import (
     DayIntentSummary,
     DreamCard,
@@ -300,6 +301,17 @@ class SegmentProjection:
     superseded_count: int = 0
 
 
+def _segment_title(row: ScheduleSegmentRow, now: datetime | None) -> str:
+    # 只有系统生成的睡眠时段使用相对时态。保留角色或用户写的原文。
+    if (
+        now is not None and row.anchor_kind == SLEEP_ANCHOR
+        and row.title in ("预计休息", "预计睡眠") and getattr(row, "source", "") != "user"
+        and _aware(row.start_at) <= _aware(now)
+    ):
+        return "休息时段"
+    return str(row.title)
+
+
 def project_segments(
     rows: Sequence[tuple[ScheduleSegmentRow, date]],
     *,
@@ -307,6 +319,8 @@ def project_segments(
     window_end: datetime,
     is_owner: bool,
     contact_titles: dict[str, str] | None = None,
+    now: datetime | None = None,
+    rest_periods: RestPeriods | None = None,
 ) -> SegmentProjection:
     """裁剪、过滤受众、算出 ``continues_*``；当前段与已替代段分开计数。
 
@@ -343,6 +357,7 @@ def project_segments(
         from_previous, to_next = continues_flags(
             row.start_at, row.end_at, window_start, window_end
         )
+        title = _segment_title(row, now)
         visible.append(
             LifeTimelineSegment(
                 segment_id=row.id,
@@ -360,7 +375,8 @@ def project_segments(
                 anchor_kind=str(row.anchor_kind or ""),
                 commitment_level=str(row.commitment_level),
                 place_id=row.place_id,
-                title=contact_titles.get(row.id, row.title) if is_owner and contact_titles else row.title,
+                title=contact_titles.get(row.id, title) if is_owner and contact_titles else title,
+                rest_periods=(rest_periods or {}).get(row.id, []) if is_owner else [],
                 detail=row.detail if is_owner and row.id not in (contact_titles or {}) else None,
                 start_at=_aware(row.start_at),
                 end_at=_aware(row.end_at),
@@ -401,6 +417,7 @@ def select_today_outline(
     *,
     now: datetime,
     limit: int = OUTLINE_MAX_ITEMS,
+    rest_periods: RestPeriods | None = None,
 ) -> tuple[TodayOutlineItem, ...]:
     """从**角色当天**的段里挑 2–3 条最有信息量的摘要（当前段 + 下一条 + 锚点）。
 
@@ -440,7 +457,9 @@ def select_today_outline(
             TodayOutlineItem(
                 segment_id=segment_id,
                 relation=relation,
-                title=str(segment.title),
+                anchor_kind=str(segment.anchor_kind or ""),
+                rest_periods=(rest_periods or {}).get(segment_id, []),
+                title=_segment_title(segment, moment),
                 start_at=_aware(segment.start_at),
                 end_at=_aware(segment.end_at),
             )
@@ -903,6 +922,8 @@ class TimelineInputs:
     dream: DreamCard | None = None
     note: str | None = None
     contact_titles: dict[str, str] = field(default_factory=dict)
+    rest_periods: RestPeriods = field(default_factory=dict)
+    now: datetime | None = None
 
 
 def state_note(state: TimelineState, *, dream: DreamCard | None = None) -> str | None:
@@ -992,6 +1013,8 @@ def build_timeline(
         window_end=window.display_end_at,
         is_owner=inputs.is_owner,
         contact_titles=inputs.contact_titles,
+        now=inputs.now,
+        rest_periods=inputs.rest_periods,
     )
     state = state or derive_state(inputs.plan)
     plan = inputs.plan if inputs.is_owner else None
@@ -1072,17 +1095,20 @@ class ActorDayView:
     state: TimelineState
     plan: DayPlanRow | None = None
     segments: tuple[ScheduleSegmentRow, ...] = field(default_factory=tuple)
+    rest_periods: RestPeriods = field(default_factory=dict)
 
     async def for_viewer(
         self, session: AsyncSession, *, actor_id: str, subject_id: str, is_owner: bool,
+        now: datetime | None = None, include_body: bool = False,
     ) -> ActorDayView:
         """总览与手机间隔使用同一份受众投影，先过滤，再选择当前或下一段。"""
         segments = await visible_segments(
             session, actor_id, self.segments, subject_id=subject_id, is_owner=is_owner,
         )
+        moment = now or datetime.now(UTC)
         if is_owner:
             hidden = await _revoked_agenda_segments(
-                session, segments, actor_id=actor_id, now=datetime.now(UTC),
+                session, segments, actor_id=actor_id, now=moment,
             )
         else:
             hidden = _private_timeline_ids(segments)
@@ -1092,6 +1118,10 @@ class ActorDayView:
             state=self.state if is_owner else (TimelineState.ready if segments else TimelineState.empty),
             plan=self.plan if is_owner else None,
             segments=segments,
+            rest_periods=await load_rest_periods(
+                session, [row for row in segments if row.end_at > moment],
+                actor_id=actor_id, subject_id=subject_id, now=moment,
+            ) if is_owner and include_body else {},
         )
 
 
@@ -1194,6 +1224,10 @@ async def get_life_timeline(
         if not is_owner:
             segment_rows = [(row, day) for row, day in segment_rows if row.id not in hidden]
         contact_titles = {key: "来源已失效的安排" for key in hidden} if is_owner else {}
+        available = [item for item, _ in segment_rows if item.id not in hidden]
+        periods = await load_rest_periods(
+            session, available, actor_id=actor_id, subject_id=auth.user.subject_id, now=now,
+        ) if auth.user.role == "owner" else {}
         facts, hidden_facts = await _load_facts(
             session,
             actor_id=actor_id,
@@ -1201,7 +1235,7 @@ async def get_life_timeline(
             window_end=window.display_end_at,
             now=now,
             is_owner=is_owner,
-            segments=[item for item, _ in segment_rows if item.id not in hidden],
+            segments=available,
         )
         report = await _load_dream_report(
             session, actor_id=actor_id, sleep_date=window.plan_day
@@ -1244,6 +1278,8 @@ async def get_life_timeline(
             last_model_outline_at=last_model_outline_at,
             segment_rows=tuple(segment_rows),
             contact_titles=contact_titles,
+            now=now,
+            rest_periods=periods,
             facts=facts,
             hidden_fact_count=hidden_facts if is_owner else 0,
             intents=intents,

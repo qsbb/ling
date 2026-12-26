@@ -254,6 +254,7 @@ async def get_dashboard(
         day = await load_actor_day(session, actor_id=actor_id, now=moment, actor_timezone=timezone)
         return await day.for_viewer(
             session, actor_id=actor_id, subject_id=subject_id, is_owner=await can_view_calendar(),
+            now=moment, include_body=allow_actor_private,
         )
 
     async def get_actor_day() -> DependencyValue[ActorDayView]:
@@ -556,7 +557,9 @@ async def get_dashboard(
         view = read.value
         if read.state is not DependencyState.ready or view is None:
             return _section(SECTION_UNAVAILABLE)
-        items = select_today_outline(view.segments, now=moment, limit=OUTLINE_MAX_ITEMS)
+        items = select_today_outline(
+            view.segments, now=moment, limit=OUTLINE_MAX_ITEMS, rest_periods=view.rest_periods,
+        )
         data = TodayOutlineOut(
             state=view.state,
             display_date=display_day_for(moment, user_timezone),
