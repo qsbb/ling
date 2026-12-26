@@ -264,9 +264,10 @@ async def _race():
         ran = await advance(settings, model)
         if ran:
             assert model.inputs[0]["上一步观察"] == {"knowledge_changed": True, "query": "lilac"}
-        print(json.dumps([ran, len(model.inputs)]), flush=True)
     finally:
         await dispose_engine()
+    # The parent consumes the last line. Pool shutdown can write diagnostics to stdout.
+    print(json.dumps([ran, len(model.inputs)]), flush=True)
 
 
 async def test_competing_worker_processes_observe_one_change(logged_in):
