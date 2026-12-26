@@ -1948,6 +1948,13 @@ export interface ReflectionRevision {
   reason: 'exchange' | 'reread' | 'clear';
   change?: string;
   nodes: ReflectionNode[];
+  starting_point?: {
+    relationship: string;
+    impression: string;
+    nodes: ReflectionNode[];
+    change?: string;
+    message_ids: string[];
+  };
   evidence: Array<{
     message_id: string;
     window_id: string;

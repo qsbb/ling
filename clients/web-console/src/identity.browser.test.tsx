@@ -1238,6 +1238,43 @@ describe('关系页 · Ling 的看法', () => {
   beforeEach(() => resetStore(SUBJECTS.slice(0, 1)));
 
   for (const width of [1440, 375, 320]) {
+    it(`${width} 对照手填起点、后来理解和独立认识，切换会话不复用旧设定`, async (ctx) => {
+      if (skip(ctx)) return;
+      const { page } = await openRelations({ width, height: 900 });
+      page.setDefaultTimeout(5000);
+      const state = await mockViews(page);
+      const current = state.web.current!;
+      const initial = '他以前喜欢自己读，最近还不确定。';
+      const now = '我想等他读完这一段，再陪他一起读下去。';
+      current.starting_point = {
+        relationship: '我们曾一起写校刊。', impression: initial,
+        nodes: [{ name: '一起读书', text: now, children: [] }],
+        change: '他愿意分享喜欢的句子了。', message_ids: ['day1'],
+      };
+      if (width === 320) {
+        current.nodes = [];
+        delete current.change;
+      }
+      await page.getByRole('tab', { name: 'Ling 的看法' }).click();
+      const panel = page.getByRole('tabpanel', { name: 'Ling 的看法' });
+      await panel.getByText(now).waitFor();
+      expect(await panel.getByText(initial, { exact: false }).count()).toBe(1);
+      expect(await panel.getByText('清空当前看法').count()).toBe(1);
+      expect(await panel.getByText('单凭相处形成的看法').count()).toBe(width === 320 ? 0 : 1);
+      await panel.getByText('查看依据 · 2 条').click();
+      expect(await panel.getByText(/对照起点时参考/).count()).toBe(1);
+      await assertNoHorizontalOverflow(page, `${width} 起点和后来的看法`);
+      if (process.env.LING_RELATIONSHIP_SHOT_DIR) {
+        await page.screenshot({ path: `${process.env.LING_RELATIONSHIP_SHOT_DIR}/starting-${width}.png`, fullPage: true });
+      }
+      await panel.getByLabel('切换修订版本').selectOption('r1');
+      await panel.getByText('初印象').waitFor();
+      expect(await panel.getByText(initial, { exact: false }).count()).toBe(0);
+      await panel.getByRole('button', { name: /小麦.*群聊/ }).click();
+      await panel.getByText('大家先聊喜欢的句子。').waitFor();
+      expect(await panel.getByText(now).count()).toBe(0);
+    }, TEST_TIMEOUT);
+
     it(`${width} 同名人群分开、按会话和修订查看层级与原话`, async (ctx) => {
       if (skip(ctx)) return;
       const { page } = await openRelations({ width, height: width === 375 ? 812 : 900 });
@@ -1413,6 +1450,38 @@ describe('关系页 · Ling 的看法', () => {
 describe('关系设定', () => {
   beforeEach(() => resetStore(SUBJECTS.slice(0, 2)));
 
+  it('按需读取已生效的反思设置，区分独处回看、额外额度和未启用', async ctx => {
+    if (skip(ctx)) return;
+    const { page } = await openRelations({ width: 320, height: 880 });
+    page.setDefaultTimeout(4000);
+    let reads = 0;
+    await page.route('**/v1/settings/config', async route => {
+      const index = reads++;
+      if (index === 3) return route.fulfill(json({ error: { code: 'unavailable' } }, 503));
+      return route.fulfill(json({
+        model_routing: { reflection_daily_limit: index === 0 ? 0 : 4 },
+        profile_resolutions: [{ profile: 'reflection', enabled: index !== 2,
+          effective: index !== 2 ? { model_id: 'studio', provider_id: 'test' } : null }],
+      }));
+    });
+    await page.getByTestId('detail-open').first().click();
+    const form = page.getByRole('form');
+    const toggle = form.getByText('她什么时候会回看？');
+    await toggle.waitFor();
+    expect(reads).toBe(0);
+    for (const hint of [/聊天后不额外请求模型.*独处时/, /共用 4 次/, /跟随可用的记忆提炼模型/, /暂时读不到/]) {
+      await toggle.click();
+      await form.getByText(hint).waitFor();
+      const settings = form.getByRole('link', { name: '模型与生成' });
+      expect(await settings.getAttribute('href')).toBe('/settings/model');
+      expect(await settings.getAttribute('target')).toBe('_blank');
+      await assertNoHorizontalOverflow(page, '反思入口');
+      await toggle.click();
+      await settings.waitFor({ state: 'detached' });
+    }
+    expect(reads).toBe(4);
+  }, TEST_TIMEOUT);
+
   for (const width of [1440, 960, 768, 390, 320]) {
     it(`${width}px 选人、同名群、切回草稿并清空`, async ctx => {
       if (skip(ctx)) return;
@@ -1431,6 +1500,10 @@ describe('关系设定', () => {
       expect(await form.locator('textarea').count()).toBe(2);
       await relation.fill('我们是从小一起画画的朋友。');
       await impression.fill('他把没画完的稿子给我看，多半是想听我挑毛病。');
+      await form.getByText(/相处起点/).waitFor();
+      if (process.env.LING_RELATIONSHIP_SHOT_DIR) {
+        await page.screenshot({ path: `${process.env.LING_RELATIONSHIP_SHOT_DIR}/author-${width}.png`, fullPage: true });
+      }
       await assertNoHorizontalOverflow(page, '人物设定');
       if (mobile) await back.click();
       await page.getByTestId('detail-open').nth(1).click();
@@ -1440,6 +1513,7 @@ describe('关系设定', () => {
       await search.fill('山风');
       await search.press('Enter');
       await page.locator('[data-group="room0"]').click();
+      await form.getByText(/只用于这个群/).waitFor();
       await relation.fill('常来的画室');
       await save.click();
       await form.getByText('已保存').waitFor();
@@ -1463,6 +1537,7 @@ describe('关系设定', () => {
       await form.getByText('已保存').waitFor();
       await impression.fill('');
       await save.click();
+      await page.getByRole('dialog').getByText(/单凭相处形成的看法和聊天记录/).waitFor();
       await page.getByRole('dialog').getByText('清空设定').click();
       await form.getByText('已保存').waitFor();
       await page.goto(baseUrl + '/relationships?tab=groups&group=room0');

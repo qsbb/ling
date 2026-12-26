@@ -2,6 +2,16 @@
 .relationship-form .field, .person-profile-facts label:not(.person-profile-check) { display: grid; gap: 7px; min-width: 0; font-size: 14px; font-weight: 500; }
 .relationship-form .field__input, .person-profile-facts .field__input { font-weight: 400; font-size: 14px; padding: 11px 13px; }
 .relationship-form textarea[rows="2"] { min-height: 76px; }
+.relationship-origin { font-size: 14px; }
+.relationship-origin summary { cursor: pointer; color: var(--accent); margin-top: 6px; font-size: 13px; }
+.relationship-origin a { color: var(--accent); text-decoration: underline; text-underline-offset: 2px; }
+.relationship-origin p { color: var(--ink-soft); margin: 5px 0 0; font-size: 13px; line-height: 1.6; }
+.reflection-start { display: grid; gap: 14px; }
+.reflection-origin { border-inline-start: 2px solid var(--line-strong); padding-inline-start: 12px; }
+.reflection-origin p { margin: 4px 0 0; white-space: pre-wrap; }
+.reflection-origin span { color: var(--ink-soft); font-size: 13px; margin-inline-end: 8px; }
+.reflection-start > div:last-child > strong { color: var(--accent); }
+.reflection-start .reflection-tree { margin-top: 6px; }
 .relationship-save { display: flex; align-items: center; justify-content: flex-end; gap: 10px; flex-wrap: wrap; }
 .relationship-save [role="status"] { margin-right: auto; font-size: 13px; color: var(--accent); }
 .relationship-save .btn--primary { min-width: 80px; }

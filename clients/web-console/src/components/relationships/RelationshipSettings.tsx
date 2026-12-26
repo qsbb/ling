@@ -60,6 +60,39 @@ function same(a: TextFields, b: TextFields) {
   return a.relationship === b.relationship && a.impression === b.impression;
 }
 
+function ReflectionPath() {
+  const [open, setOpen] = useState(false);
+  const [hint, setHint] = useState('');
+  useEffect(() => {
+    if (!open) return;
+    let active = true;
+    const unknown = '暂时读不到自主反思设置。可到模型分配里核对。';
+    void api.settingsConfig().then(config => {
+      if (!active) return;
+      const role = config.profile_resolutions?.find(item => item.profile === 'reflection');
+      const limit = config.model_routing?.reflection_daily_limit;
+      if (!role) setHint(unknown);
+      else if (!role.enabled || !role.effective) {
+        setHint('自主反思目前不可用。可让它跟随可用的记忆提炼模型，或单独指定模型。');
+      } else if (limit == null) setHint(unknown);
+      else setHint(limit === 0
+        ? '聊天后不额外请求模型。独处时，她仍可选择重读有原话依据的看法，对照当时的起点。'
+        : `独处时她可以重读旧对话，也可以在聊天后回看。事后反思每天共用 ${limit} 次额外请求额度。`);
+    }).catch(() => { if (active) setHint(unknown); });
+    return () => { active = false; };
+  }, [open]);
+  return <details onToggle={event => {
+    setHint('正在读取自主反思设置…');
+    setOpen(event.currentTarget.open);
+  }}>
+    <summary>她什么时候会回看？</summary>
+    {open && <>
+      <p role="status">{hint}</p>
+      <p>在<a href="/settings/model" target="_blank" rel="noopener">模型与生成</a>的「反思记忆 → 自主反思」中调整。</p>
+    </>}
+  </details>;
+}
+
 export function NotesEditor({ kind, id, name }: { kind: RelationshipKind; id: string; name: string }) {
   const store = useContext(Drafts)!;
   const key = kind + ':' + id;
@@ -187,17 +220,25 @@ export function NotesEditor({ kind, id, name }: { kind: RelationshipKind; id: st
           change(fields);
         }}>保留草稿继续编辑</button>
       </div>}
-      <label className="field"><span>关系</span>
+      <div className="relationship-origin">
+        <strong>{group ? '这个群的相处起点' : '相处起点'}</strong>
+        <p>{group ? '只用于这个群，不套用到群成员身上。' : '可以留空，也可以写下双方过去如何相处。'}
+          原文由你修改。在「Ling 的看法」里可对照有权查看的会话。</p>
+        <ReflectionPath />
+      </div>
+      <label className="field"><span>关系背景</span>
         <textarea className="field__input field__textarea" aria-label="关系" rows={2} maxLength={280} disabled={saving}
           placeholder={group ? '例如，这是我刚加入的画画小组。' : '例如，我们是从小一起长大的朋友。'}
           value={fields.relationship} onChange={e => change({ ...fields, relationship: e.target.value })} />
       </label>
-      <label className="field"><span>印象</span>
+      <label className="field"><span>最初的印象</span>
         <textarea className="field__input field__textarea" aria-label="印象" rows={3} maxLength={280} disabled={saving}
-          placeholder={group ? '例如，大家很愿意听没想完的点子。' : '例如，他说话很直接，心思却很细。'}
+          placeholder={group ? '例如，大家常聊还没想完的点子，正式评稿时会更认真。' : '例如，他赶稿时喜欢先独处，不知道现在是不是也这样。'}
           value={fields.impression} onChange={e => change({ ...fields, impression: e.target.value })} />
       </label>
       {error && <p role="alert">{error}</p>}
+      {dirty && hasText(record) && hasText(fields) && !conflict &&
+        <p className="page__hint">保存后，依赖旧设定的看法会停止使用。单凭相处形成的看法仍保留。</p>}
       <div className="relationship-save">
         <span role="status">{saved && '已保存'}</span>
         {dirty && <button type="button" className="btn btn--ghost" disabled={saving}
@@ -212,7 +253,7 @@ export function NotesEditor({ kind, id, name }: { kind: RelationshipKind; id: st
           {question === 'clear' ? '清空「' + name + '」的关系设定？' :
             question === 'copy' ? '替换现有草稿？' : '保存「' + name + '」的新设定？'}
         </h3>
-        <p>{question === 'clear' ? '保留 Ling 的看法和聊天记录。' :
+        <p>{question === 'clear' ? '依赖这份设定的看法会一并清除。仍保留单凭相处形成的看法和聊天记录。' :
           question === 'copy' ? '当前输入将被旧版备注替换。' : '新设定会用于对话，挑选联系对象时将不再参考旧版备注。'}</p>
         <div className="rename-dialog__actions">
           <button type="button" className="btn" onClick={() => ask(null)}>取消</button>

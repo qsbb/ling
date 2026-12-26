@@ -42,6 +42,29 @@ function ViewNodes({ nodes }: { nodes: ReflectionNode[] }) {
   );
 }
 
+function Understanding({ version }: { version: ReflectionRevision }) {
+  const start = version.starting_point;
+  return <>
+    {start && (
+      <div className="reflection-start">
+        <div className="reflection-origin">
+          <strong>手动填写的起点</strong>
+          {start.relationship && <p><span>关系背景</span>{start.relationship}</p>}
+          {start.impression && <p><span>最初的印象</span>{start.impression}</p>}
+        </div>
+        <div>
+          <strong>后来她的理解</strong>
+          <ViewNodes nodes={start.nodes} />
+          {start.change && <p className="reflection-note"><span>改观的缘由</span>{start.change}</p>}
+        </div>
+      </div>
+    )}
+    {start && version.nodes.length > 0 && <strong>单凭相处形成的看法</strong>}
+    {version.nodes.length > 0 && <ViewNodes nodes={version.nodes} />}
+    {version.change && <p className="reflection-note"><span>改观的缘由</span>{version.change}</p>}
+  </>;
+}
+
 function ReadError({ message, onRetry }: { message: string; onRetry: () => void }) {
   return (
     <div role="alert" className="banner banner--error">
@@ -73,13 +96,13 @@ function RevisionContent({ scope, version, earlier, canClear, onDelete }: {
   const dialog = useRef<HTMLDialogElement>(null);
   useEffect(() => { if (action) dialog.current?.showModal(); }, [action]);
   const evidence = version.evidence.filter((entry) => entry.window_id === scope.window_id);
+  const hasView = version.nodes.length > 0 || Boolean(version.starting_point);
   return (
     <>
-      {version.nodes.length > 0 ? <ViewNodes nodes={version.nodes} /> : (
+      {hasView ? <Understanding version={version} /> : (
         <p className="page__hint">{version.reason === 'clear' ? '这个会话里的看法已清空。' : '暂无可读的看法。'}</p>
       )}
-      {version.change && <p className="reflection-note"><span>改观的缘由</span>{version.change}</p>}
-      {earlier && earlier.nodes.length > 0 && (
+      {earlier && (earlier.nodes.length > 0 || earlier.starting_point) && (
         <div className="reflection-compare">
           <button type="button" className="btn btn--ghost" aria-expanded={comparing}
             onClick={() => setComparing(!comparing)}>{comparing ? '收起对照' : '对照较早版本'}</button>
@@ -88,7 +111,7 @@ function RevisionContent({ scope, version, earlier, canClear, onDelete }: {
               <time className="reflection-meta" dateTime={earlier.created_at}>
                 {formatSessionTime(earlier.created_at)} · {REASONS[earlier.reason]}
               </time>
-              <ViewNodes nodes={earlier.nodes} />
+              <Understanding version={earlier} />
             </section>
           )}
         </div>
@@ -102,6 +125,8 @@ function RevisionContent({ scope, version, earlier, canClear, onDelete }: {
             return (
               <div className="reflection-source" key={entry.message_id}>
                 <strong>{entry.speaker}</strong>
+                {version.starting_point?.message_ids.includes(entry.message_id) &&
+                  <span className="reflection-meta"> · 她对照起点时参考了这条消息</span>}
                 <blockquote>{entry.text}</blockquote>
                 <div className="reflection-actions">
                   <a href={href} onClick={(event) => {
@@ -118,8 +143,8 @@ function RevisionContent({ scope, version, earlier, canClear, onDelete }: {
             );
           })}
         </details>
-      ) : version.nodes.length > 0 && <p className="page__hint">目前没有可查看的依据。</p>}
-      {canClear && version.nodes.length > 0 && (
+      ) : hasView && <p className="page__hint">目前没有可查看的依据。</p>}
+      {canClear && hasView && (
         <button type="button" className="btn btn--ghost reflection-clear"
           onClick={() => setAction({ kind: 'clear' })}>清空当前看法</button>
       )}
