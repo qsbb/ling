@@ -255,6 +255,7 @@ class LivingEffect:
     incoming: bool
     prior_chars: int = 0
     group_sources: frozenset[str] = frozenset()
+    spoken_at: datetime | None = None
 
     def claim(self, keys: list[str]) -> list[str] | None:
         if self.key in keys:
@@ -546,7 +547,8 @@ async def run_post_turn_metabolism(
         try:
             result.self_canon_added = remember_self_statements(
                 data_dir=base_dir, reply_text=reply_text, actor_id=actor_id,
-                subject_id=subject_id, is_group=is_group, now=current,
+                subject_id=subject_id, is_group=is_group,
+                now=effect.spoken_at if effect and effect.spoken_at else current,
                 source_message_id=effect.message_id if effect else None,
             )
         except Exception as exc:  # noqa: BLE001 - 单步隔离，绝不阻断主回复

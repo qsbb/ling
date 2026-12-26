@@ -75,7 +75,13 @@ _END = re.compile(r"(?<=[。！？!?\n])")
 
 
 def _excerpt(original: str, fragment: str) -> str:
-    sentences = _END.split(original)
+    sentences: list[str] = []
+    for part in _END.split(original):
+        # A line break after a comma still belongs to the same sentence.
+        if sentences and sentences[-1].rstrip().endswith(("，", ",", "、", "；", ";", "：", ":")):
+            sentences[-1] += part
+        else:
+            sentences.append(part)
     spans: list[str] = []
     adjacent = False
     for sentence in sentences:

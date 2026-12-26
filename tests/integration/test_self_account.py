@@ -7,7 +7,9 @@ from ling.domains.awareness.service import AwarenessService, IsolationMode
 from ling.domains.persona.self_canon import SELF_CANON_FILENAME, SelfCanonStore
 from ling.infra.db import independent_session_scope, session_scope
 from ling.infra.models import ConversationAttemptSnapshot, Message, OutboxEvent, Window, utcnow
+from ling.kernel import turn
 from ling.kernel.context import ContextCompiler
+from ling.kernel.living_effects import flush_effects
 from ling.kernel.pending_reply import projections_current, uses_projection
 from ling.models.fake import FakeProvider
 from ling.ports.config import MemoryPolicy
@@ -70,6 +72,34 @@ async def test_conditions_belong_to_the_speaker_and_the_time_of_the_original(log
         assert str(reply.id) not in str(result) and "这里不涉及旁边" not in str(result)
         assert not result.get("experiences")
     assert (env.settings.data_dir / SELF_CANON_FILENAME).read_bytes() == before
+
+
+@pytest.mark.parametrize("text", ["我喜欢赏月，\n但只在月圆时去。", "仅限月圆时，\n我喜欢赏月。"])
+async def test_a_line_break_after_a_comma_keeps_the_condition(logged_in, monkeypatch, text):
+    await _say(logged_in, monkeypatch, text + "\n今天还有一件别的事。")
+    window = await _window(logged_in)
+    assert [row["quote"] for row in (await _read(logged_in, window))["entries"]] == [text]
+    prompt, _ = await _prompt(logged_in, window)
+    assert text in prompt and "别的事" not in prompt
+
+
+async def test_a_delayed_write_keeps_the_time_of_the_reply(logged_in, monkeypatch):
+    pending = []
+
+    async def delay(key, *, data_dir):
+        if key:
+            pending.append(key)
+
+    with monkeypatch.context() as delayed:
+        delayed.setattr(turn, "flush_effects", delay)
+        await _say(logged_in, delayed, FIRST)
+    await _say(logged_in, monkeypatch, SECOND)
+    assert pending
+    for key in pending:
+        await flush_effects(key, data_dir=logged_in.settings.data_dir)
+    assert [row["quote"] for row in (await _read(logged_in))["entries"]] == [SECOND, FIRST]
+    system, _ = await _prompt(logged_in, await _window(logged_in), memory_policy=MemoryPolicy(max_injected_memories=1))
+    assert SECOND in system and FIRST not in system
 
 
 @pytest.mark.parametrize("lost", ["old", "new"])

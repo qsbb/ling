@@ -482,6 +482,7 @@ async def _reply(
         effect=LivingEffect(
             job.id, await _acknowledged(session, data_dir), message_id, incoming=False,
             prior_chars=prior_chars, group_sources=await _group_sources(session, window, subject_id, data_dir),
+            spoken_at=reply.delivery_confirmed_at or reply.created_at,
         ),
     )
     if result.errors:
