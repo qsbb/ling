@@ -89,6 +89,13 @@ def simulation_label(row: object) -> str | None:
     return _ACTIVITIES.get(getattr(row, "kind", ""), "日常活动")
 
 
+def simulation_category(row: object) -> str | None:
+    """Name the activity without treating a private, momentary action as its duration."""
+    if schedule_choice(row) == "body" and schedule_outcome(row) in {"simulating", "simulated"}:
+        return "日常活动"
+    return simulation_label(row)
+
+
 def simulation_text(row: ActivityRow, *, ended: bool) -> str:
     """The caller witnesses a live scene or settles the observed segment."""
     if schedule_choice(row) == "body":

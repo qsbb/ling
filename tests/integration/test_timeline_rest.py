@@ -253,6 +253,7 @@ async def test_meal_keeps_actual_drinking_and_partial_food_separate_from_the_pla
         return next(a for a in response.json()["history"] if a["activity_id"] == aid)
 
     private = await history(logged_in.client)
+    assert private["simulation_name"] == "日常活动"
     assert "吃了一部分" in private["completion_evidence"]
     await _create_member()
     async with _member_client(logged_in) as member:
@@ -260,6 +261,7 @@ async def test_meal_keeps_actual_drinking_and_partial_food_separate_from_the_pla
         shared = await fact(member)
         assert shared["body_actions"] == [] and shared["simulation_name"] == "日常活动"
         public = await history(member)
+        assert public["simulation_name"] == "日常活动"
         assert public["state"] == "completed" and public["schedule_outcome"] == "simulated"
         assert not public["completion_evidence"]
         assert all(word not in str(public) for word in ("喝了水", "吃了一部分", "私下动作"))

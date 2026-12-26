@@ -25,7 +25,16 @@ from ling.kernel import self_view
 from ling.kernel.attention_state import current_attention
 from ling.kernel.materials import ChatScope, MaterialReader
 from tests.integration import test_schedule_execution as execution
-from tests.integration.test_life_timeline import ACTOR, DAY, TZ
+from tests.integration.test_life_timeline import (
+    ACTOR,
+    DAY,
+    TZ,
+    _core,
+    _create_member,
+    _freeze_dashboard,
+    _login,
+    _member_client,
+)
 from tests.integration.test_schedule_execution import END, START
 from tests.integration.test_work import Model
 
@@ -175,6 +184,42 @@ async def test_scene_does_not_turn_a_schedule_category_into_a_specific_claim(log
     assert "模拟" in str(descriptions)
     for text in descriptions:
         assert all(token not in text for token in ("外面办事", "沿河堤", "水鸟", "散步")), text
+
+
+async def test_dashboard_distinguishes_a_walk_from_its_attention_category(logged_in, monkeypatch):
+    key = await _start(logged_in, "walk", TITLE, Model({"action": "simulate"}))
+    activity = await execution.one_activity()
+    _freeze_dashboard(monkeypatch, DURING)
+    monkeypatch.setattr(presence, "utcnow", lambda: DURING)
+
+    async def scene(client):
+        return (await _core(client))["presence"]["data"]["scene"]
+
+    owner = await scene(logged_in.client)
+    assert owner["state"] == "errand"  # use only for attention
+    assert "外出办事" not in owner["note"] and TITLE not in str(owner)
+    assert owner["simulation_name"] == "散步"
+    assert DURING < datetime.fromisoformat(owner["valid_until"]) <= END
+    await _create_member()
+    async with _member_client(logged_in) as member:
+        await _login(member)
+        hidden = await scene(member)
+        assert hidden["state"] == "unknown" and not hidden.get("simulation_name")
+        async with session_scope() as db:
+            (await db.get_one(ScheduleSegmentRow, key)).visibility = "public"
+            (await db.get_one(ActivityRow, activity.id)).visibility = "public"
+        assert (await scene(member))["simulation_name"] == "散步"
+        async with session_scope() as db:
+            (await db.get_one(ActivityRow, activity.id)).visibility = "actor_private"
+        assert (await scene(member))["state"] == "unknown"
+
+    await execution.tick(END)
+    _freeze_dashboard(monkeypatch, END)
+    monkeypatch.setattr(presence, "utcnow", lambda: END)
+    assert not (await scene(logged_in.client)).get("simulation_name")
+    history = (await logged_in.client.get("/v1/activity")).json()["history"]
+    record, = [item for item in history if item["activity_id"] == activity.id]
+    assert record["simulation_name"] == "散步" and TITLE not in str(record)
 
 
 async def test_public_schedule_cannot_disclose_a_body_result_to_ordinary_chat(logged_in, monkeypatch):

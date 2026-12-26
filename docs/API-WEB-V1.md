@@ -1294,6 +1294,11 @@ requests 目录，**不**访问 registry、**不**改 `status.json`。它是只�
 将 `body_generation` 与身体响应的 `generation` 比较，补读版本较早的一侧。
 某次动作被撤回后，旧响应不能再用于显示它仍然有效。
 
+`GET /v1/activity` 的 `current` 和 `history[]` 也使用 `simulation_name` 与
+`schedule_outcome` 展示活动。例如只喝过水的用餐时段统一标为「日常活动」。
+公开的日程仍可显示已结束，但取自身体动作的 `completion_evidence` 只给
+`role=owner`，其他账号此字段为 `null`。独立的公开工具回执保留原文。
+
 ### 11.6 `intents[]`：未来 7 天的意向（不是日计划）
 
 每条：`intention_id`、`target_start_day`、`target_end_day`、`state`、`source_kind`
@@ -1601,6 +1606,8 @@ messages** + 每一段属于哪个语义块。用来回答"她为什么这么说
 | `scene.expired` | 仅当已记录的具体场景自然过期时为 `true`，从未记录、主动清空时均为 `false` |
 | `scene.origin` | `simulated`、`tool_receipt`、`user_stated` 等来源，场景未知时为 `unknown` |
 | `scene.note` | 面向查看者的简短状态或缺失原因 |
+| `scene.simulation_name` | 有权查看进行中的日程模拟时，提供活动名称。散步和外出办事都可使用 `errand` 处理消息节奏，界面用此名称区分两者 |
+| `scene.valid_until` | 这次模拟场景的有效期限。到期收起正在发生的描述，重新读取后核对结果 |
 | `availability` | 根据精力和社交负担得出的可用性，与当前场景独立 |
 | `describe`、`describe_note` | 为兼容旧客户端保留的空字符串 |
 | `fallback` | 见 §13.2，`upstream=scene` |

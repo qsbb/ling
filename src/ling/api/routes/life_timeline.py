@@ -77,7 +77,7 @@ from ling.contracts.v1 import (
     TimelineState,
     TodayOutlineItem,
 )
-from ling.domains.activity_phrasing import simulation_label
+from ling.domains.activity_phrasing import simulation_category
 from ling.domains.agenda.calendar import CALENDAR_SOURCE, calendar_source_refs
 from ling.domains.agenda.contacts import contact_cue, fixed_contact_window
 from ling.domains.agenda.day_context import read_day_focus
@@ -99,7 +99,7 @@ from ling.domains.agenda.timeline import (
     plan_day_window,
 )
 from ling.domains.evidence import activity_evidence_kind
-from ling.domains.evidence_kinds import schedule_choice, schedule_outcome, schedule_sources
+from ling.domains.evidence_kinds import schedule_outcome, schedule_sources
 from ling.domains.identity.service import normalize_display_name
 from ling.domains.presence.service import PresenceService
 from ling.domains.proactive.sources import REASON_SCHEDULE_CONTACT
@@ -794,14 +794,11 @@ async def _load_facts(
                     scene_until = min(scene_until, live.end_at) if live else None
                     break
         # 单次喝水、吃了部分等只对主人按实际时间列出。不能从时段类别推断吃过饭。
-        name = None
-        if outcome in {"simulating", "simulated"}:
-            name = "日常活动" if schedule_choice(row) == "body" else simulation_label(row)
         facts.append(
             LifeTimelineFact(
                 activity_id=row.id,
                 schedule_segment_id=linked if not stale and linked in visible else None,
-                simulation_name=name,
+                simulation_name=None if stale else simulation_category(row),
                 body_actions=actions.get(row.id, []) if not stale else [],
                 schedule_outcome=outcome,
                 kind=row.kind,

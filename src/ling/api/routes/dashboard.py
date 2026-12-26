@@ -80,6 +80,7 @@ from ling.contracts.v1 import (
     TodayOutlineOut,
 )
 from ling.domains.activity.service import ActivityService
+from ling.domains.activity_phrasing import simulation_category
 from ling.domains.affect.service import AffectService
 from ling.domains.agenda.calendar import CALENDAR_SOURCE
 from ling.domains.agenda.intents import IntentService
@@ -162,6 +163,8 @@ def _scene_note(scene: SceneView, reason: str | None) -> str:
     """总览只展示场景事实，模型使用的第二人称提示词不出接口。"""
     if scene.state == "unknown":
         return reason or "暂无有效场景"
+    if scene.is_schedule_simulation:
+        return "模拟活动进行中"
     label = {"chat": "聊天中", "focus": "专注中", "rest": "休息中", "errand": "外出办事"}
     return label.get(scene.state, "场景未知") + ("（模拟）" if scene.origin == "simulated" else "")
 
@@ -423,8 +426,18 @@ async def get_dashboard(
         # 这里用 presence 域的默认回退（`unknown`），并把"这次是不是回退"标出来，
         # 免得前端把 unknown 读成"她闲着"。见 `domains/fallback.py`。
         raw = await service.scene()
-        if not await can_view_calendar() and await member_lineage.scene(raw):
+        owner = await can_view_calendar()
+        if not owner and await member_lineage.scene(raw):
             raw = SceneView("unknown", None, None, "unknown", None, expired=False)
+        # A walk and an errand use the same attention state. Name the actual
+        # activity only when both it and its schedule can be read here.
+        name = None
+        if raw.is_schedule_simulation:
+            row = await session.get(ActivityRow, raw.activity_id)
+            if row and row.actor_id == actor_id and (owner or row.visibility == "public"):
+                name = simulation_category(row)
+            if not name:
+                raw = SceneView("unknown", None, None, "unknown", None, expired=False)
         scene, scene_input = service.resolve_scene(raw)
         notice = FallbackNotice.model_validate(scene_input.notice())
         return _section(
@@ -438,6 +451,8 @@ async def get_dashboard(
                     "expired": scene.expired,
                     "origin": scene.origin if scene.state != "unknown" else "unknown",
                     "note": _scene_note(scene, notice.reason),
+                    **({"simulation_name": name, "valid_until": scene.valid_until}
+                       if name and scene.is_schedule_simulation else {}),
                 },
                 "fallback": notice.model_dump(mode="json"),
                 # 兼容旧客户端的字符串字段。可用性已有 availability，不能泄露表达提示。

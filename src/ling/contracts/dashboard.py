@@ -30,6 +30,8 @@ class Scene(StrictModel):
     expired: StrictBool
     origin: str
     note: str
+    simulation_name: str | None = None
+    valid_until: AwareDatetime | None = None
 
 
 class Presence(StrictModel):

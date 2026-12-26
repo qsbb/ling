@@ -1048,6 +1048,7 @@ async def transition_activity(
 
 
 def _activity_dict(view, *, include_body: bool = False) -> dict:
+    from ling.domains.activity_phrasing import simulation_category
     from ling.domains.evidence_kinds import schedule_choice, schedule_outcome
 
     checkpoint = view.checkpoint
@@ -1067,6 +1068,7 @@ def _activity_dict(view, *, include_body: bool = False) -> dict:
         "started_at": view.started_at.isoformat() if view.started_at else None,
         "ended_at": view.ended_at.isoformat() if view.ended_at else None,
         "completion_evidence": None if private_action or outcome == "unverified" else view.completion_evidence,
+        "simulation_name": simulation_category(view),
         "schedule_outcome": outcome,
         # 前端 ActivityRecord 必填 origin；漏掉会让生活页渲染出空徽标。
         "origin": view.origin,
