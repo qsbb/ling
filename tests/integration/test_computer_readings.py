@@ -1,6 +1,7 @@
 """One private observation must not turn into content for another activity or audience."""
 
 import json
+from dataclasses import replace
 from datetime import datetime, timedelta
 from io import BytesIO
 
@@ -263,6 +264,8 @@ async def test_reschedule_and_choose_after_midnight(wire):
     current = datetime.fromisoformat(context["当前时间"])
     selected = context["本次活动中选留的电脑观察"]
     received = datetime.fromisoformat(selected["收到界面文字的时间"])
+    assert context["已完成的查看日期"] == [received.date().isoformat()]
+    assert datetime.fromisoformat(context["已经等到的活动恢复时间"]) == due
     assert opened <= received < due <= current
     assert opened.tzinfo == current.tzinfo == received.tzinfo
     assert current.date() > opened.date()
@@ -464,6 +467,8 @@ async def test_record_keeps_time_of_arrival_distinct_from_time_of_selection(wire
         old = await computer_readings.recall(db, wire.env.settings, row, utcnow())
         assert old and old.render()["选留时间"] == data["选留时间"]
         assert old.observed == DISPLAY and old.thought is None
+        when = utcnow()
+        assert "已完成的查看日期" not in old.progress(when, when, available=False)
         assert (
             "收到界面文字的时间" not in old.render() and "当时未读全控件或文字" not in old.render()
         )
@@ -618,3 +623,101 @@ async def test_exploration_offers_only_fields_present_in_this_reading(wire, fiel
     async with session_scope() as db:
         record = cu.unseal(wire.env.app.state.secret_box, await db.get_one(cu.Run, next_run))
         assert record["observed"] == item[field] and record["field"] == field
+
+
+async def revisit(wire, aid, revision, text):
+    menus = await private_step(wire, aid, CHOICE, rev=revision)
+    run_id = (await get(aid)).checkpoint["computer_pending"]["run_id"]
+    wire.env.app.state.router.choices = [REFLECT]
+    msg = notice(wire, await wire.watch())
+    msg["targets"][0]["value"] = text
+    await wire.send(msg)
+    await wire.recv("unwatch")
+    await deliver(run_id)
+    return menus[0], run_id
+
+
+async def test_reconsider_uses_a_direct_comparison_without_forcing_an_end_or_retaining_history(
+    wire,
+):
+    aid, first = await reading(wire)
+    await deliver(first)
+    second_text, third_text = "东岸已有试航", "东岸恢复通航"
+    _, second = await revisit(wire, aid, 1, second_text)
+    decision, third = await revisit(wire, aid, 2, third_text)
+    assert DISPLAY in str(decision) and second_text in str(decision)
+    pair = decision["本次活动中选留的电脑观察"]
+    assert decision["已完成的查看日期"] == [
+        pair[key]["收到界面文字的时间"].split("T")[0] for key in ("较早一次", "最近一次")
+    ]
+    assert "computer_use" in decision["工具"]
+    assert all(x not in str(decision) for x in (first, second, IDEA, OTHER, third_text))
+    final = (await private_step(wire, aid, {"action": "finish"}, rev=3))[0]
+    assert second_text in str(final) and third_text in str(final)
+    assert all(x not in str(final) for x in (DISPLAY, IDEA, OTHER, first, second, third))
+    assert (await get(aid)).state == "completed"
+
+
+@pytest.mark.parametrize("case", ["one", "substitute", "legacy"])
+async def test_prior_excerpt_is_never_added_from_an_unverified_link_or_beyond_budget(wire, case):
+    from tests.integration.test_life_model_routing import publish
+
+    aid, first = await reading(wire)
+    await deliver(first)
+    _, second = await revisit(wire, aid, 1, "新通知已发布")
+    if case == "one":
+        await publish(wire.http, {"memory": {"max_injected_memories": 1}})
+    async with session_scope() as db:
+        row = await db.get_one(ActivityRow, aid)
+        latest = await db.get_one(cu.Run, second)
+        if case != "one":
+            box = wire.env.app.state.secret_box
+            raw = cu.unseal(box, latest)
+            assert raw.pop("compared_to") == first
+            if case == "substitute":
+                raw["compared_to"] = "not-the-original"
+            latest.sealed = box.encrypt(json.dumps(raw))
+            await db.flush()
+        note = await computer_readings.recall(db, wire.env.settings, row, utcnow())
+        if case == "substitute":
+            assert not note
+        else:
+            assert note and note.observed == "新通知已发布" and not note.previous
+
+
+async def test_two_views_in_one_local_day_do_not_imply_a_second_day_or_an_available_device(wire):
+    aid, first = await reading(wire)
+    await deliver(first)
+    async with session_scope() as db:
+        row = await db.get_one(ActivityRow, aid)
+        note = await computer_readings.recall(db, wire.env.settings, row, utcnow())
+        assert note
+    # UTC midnight lies between these receipts, local midnight does not.
+    now = datetime.fromisoformat("2030-02-01T11:00:00+08:00")
+    before = replace(note, received_at="2030-01-31T23:30:00+00:00")
+    after = replace(note, received_at="2030-02-01T02:30:00+00:00", previous=before)
+    progress = after.progress(now, now - timedelta(days=1), available=False)
+    assert progress["已完成的查看日期"] == ["2030-02-01", "2030-02-01"]
+    assert progress["日期参照"]["目的提出当天"] == "2030-01-31"
+    assert "computer_use" not in str(progress)
+    assert "postpone" in str(progress)
+
+
+async def test_self_scheduled_revisit_keeps_the_reading_until_due_without_contacting_early(wire):
+    aid, rid = await reading(wire)
+    await deliver(rid)
+    due = utcnow() + timedelta(days=1)
+    (menu,) = await private_step(wire, aid, {"action": "postpone", "not_before": due.isoformat()})
+    assert "postpone" in menu["现在要决定的事"]
+    assert "已经等到的活动恢复时间" not in menu
+    row = await get(aid)
+    assert row.state == "running" and "computer_pending" not in row.checkpoint
+    assert datetime.fromisoformat(row.checkpoint["not_before"]) == due
+    assert not await private_step(wire, aid, CHOICE, rev=row.checkpoint["step"])
+    plan = Resume({"action": "finish"})
+    await independent_activity.step(
+        wire.env.settings, plan, activity_id=aid, revision=row.checkpoint["step"], clock=lambda: due
+    )
+    assert len(plan.menus) == 1 and DISPLAY in str(plan.menus[0])
+    assert datetime.fromisoformat(plan.menus[0]["已经等到的活动恢复时间"]) == due
+    assert (await get(aid)).state == "completed"

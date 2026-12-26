@@ -998,7 +998,7 @@ async def step(
                 "提出目的的时间": proposed.isoformat(),
                 "目的": row.checkpoint["goal"], "工具": [],
                 "上一步真实结果": {k: previous_observation[k] for k in ("tool", "summary", "check")},
-                "本次活动中选留的电脑观察": reading.render(local_now.tzinfo),
+                "本次活动中选留的电脑观察": reading.review(local_now.tzinfo),
                 "当前时间": local_now.isoformat(),
             }
         elif (settings.autonomous_life_enabled and row.visibility == "actor_private"
@@ -1061,12 +1061,11 @@ async def step(
                         "computer_use": "去看下面共享的电脑窗口当前实际显示的内容",
                     }
                 context["电脑自用范围"] = [item.menu() for item in computer_options.values()]
-        if reading and local_now.date() != proposed.date():
-            context["日期参照"] = {
-                "目的提出当天": proposed.date().isoformat(),
-                "当时说的明天": (proposed.date() + timedelta(days=1)).isoformat(),
-                "现在的今天": local_now.date().isoformat(),
-            }
+        if reading:
+            context.update(reading.progress(
+                local_now, proposed, available=bool(computer_options),
+                not_before=row.checkpoint.get("not_before"),
+            ))
     private_association = association is not None or motive_view is not None or inspiration is not None
     display_time = context["当前时间"] if inspiration or reading or computer_options else now.isoformat()
     prompt = (

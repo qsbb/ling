@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, tzinfo
 
 from cryptography.exceptions import InvalidTag
@@ -150,6 +150,7 @@ def reflect(
     # Only an exact displayed field is testimony. Never persist a proposed quote or full tree.
     value = {
         "source": binding(run),
+        "compared_to": run.binding.get("reading_id"),
         # Inference may finish on a different day. Timestamp the input we received.
         "when": selection.selected_at.isoformat(),
         "received_at": received_at.isoformat(),
@@ -178,6 +179,8 @@ class Reading:
     when: str
     received_at: str | None
     truncated: bool | None
+    compared_to: str | None = field(default=None, repr=False)
+    previous: Reading | None = field(default=None, repr=False)
 
     def excerpt(self, zone: tzinfo | None = None) -> dict:
         """A prior observation has neither an actionable target nor a current value."""
@@ -203,12 +206,64 @@ class Reading:
             "仅限当前活动使用至": deadline.isoformat(),
         }
 
+    def review(self, zone: tzinfo | None) -> dict:
+        if not self.previous:
+            return self.render(zone)
+        return {
+            "较早一次": self.previous.excerpt(zone),
+            "最近一次": self.render(zone),
+        }
+
+    def progress(
+        self, now: datetime, proposed: datetime, *, available: bool, not_before: str | None = None
+    ) -> dict:
+        # Keep duplicate dates. Two visits can fall on the same local day.
+        dates = [
+            datetime.fromisoformat(note.received_at).astimezone(now.tzinfo).date().isoformat()
+            for note in (self.previous, self)
+            if note and note.received_at
+        ]
+        facts: dict = {}
+        if now.date() != proposed.date():
+            facts["日期参照"] = {
+                "目的提出当天": proposed.date().isoformat(),
+                "当时说的明天": (proposed.date() + timedelta(days=1)).isoformat(),
+                "现在的今天": now.date().isoformat(),
+            }
+        if dates:
+            facts["已完成的查看日期"] = dates
+        if not_before:
+            due = datetime.fromisoformat(not_before)
+            if due <= now:
+                facts["已经等到的活动恢复时间"] = due.astimezone(now.tzinfo).isoformat()
+            return facts
+        if self.previous:
+            options = "computer_use、postpone 或 stop" if available else "postpone 或 stop"
+            facts["现在要决定的事"] = (
+                "最初的目的已经满足了吗？对照已经看过的日期，已满足用 finish。"
+                f"如果仍有想做的事，可以选 {options}。"
+            )
+            return facts
+        facts["现在要决定的事"] = (
+            "最初的目的已经满足了吗？对照已经看过的日期。"
+            "已经满足用 finish。需要等到未来再看用 postpone，not_before 写下一次查看的时间。"
+            + ("computer_use 会立即再次查看当前窗口，无法提前看到以后的情况。" if available else "")
+            + "也可以用 stop 放下。"
+        )
+        return facts
+
 
 async def source(db, settings, run, cfg, now: datetime) -> Reading | None:
+    if not run:
+        return None
+    ident = run.id if run.evidence.get("reading_until") else run.binding.get("reading_id")
+    return await _verified(db, settings, run, cfg, now, ident)
+
+
+async def _verified(db, settings, run, cfg, now: datetime, ident: str | None) -> Reading | None:
     from ling.kernel import activity_computer, computer_use
 
-    ident = run.id if run.evidence.get("reading_until") else run.binding.get("reading_id")
-    if not ident or run.source != "life":
+    if not ident or not run or run.source != "life":
         return None
     origin = await db.get(cu.Run, ident, populate_existing=True)
     if (
@@ -221,7 +276,7 @@ async def source(db, settings, run, cfg, now: datetime) -> Reading | None:
         or origin.actor_id != settings.actor_id
         or origin.grant_id != run.grant_id
         or origin.grant_revision != run.grant_revision
-        or origin.binding["source_step"] > run.binding["source_step"]
+        or (origin.id != run.id and origin.binding["source_step"] >= run.binding["source_step"])
         or any(
             origin.binding[k] != run.binding[k]
             for k in ("activity_id", "intent_id", "source_key", "persona", "life_epoch")
@@ -250,6 +305,8 @@ async def source(db, settings, run, cfg, now: datetime) -> Reading | None:
         value = cu.unseal(SecretBox(settings), origin)
         if value["source"] != binding(origin):
             return None
+        if "compared_to" in value and value["compared_to"] != origin.binding.get("reading_id"):
+            return None
         end = min(end, datetime.fromisoformat(value["until"]))
         if now >= end:
             return None
@@ -264,6 +321,7 @@ async def source(db, settings, run, cfg, now: datetime) -> Reading | None:
             value["when"],
             value.get("received_at"),
             value.get("truncated"),
+            value.get("compared_to"),
         )
     except (InvalidTag, ValueError, KeyError, TypeError):
         return None
@@ -281,4 +339,14 @@ async def recall(db, settings, row, now: datetime) -> Reading | None:
     if not await activity_computer.witnessed(db, settings, row, observation):
         return None
     run = await db.get(cu.Run, observation["run_id"])
-    return await source(db, settings, run, await solitude.config(db, settings), now)
+    cfg = await solitude.config(db, settings)
+    latest = await source(db, settings, run, cfg, now)
+    if not latest or not latest.compared_to or cfg.memory.max_injected_memories < 2:
+        return latest
+    # Only the two observations that were compared. Never walk a history or
+    # infer the previous item from another session using the same window.
+    origin = await db.get(cu.Run, latest.run_id)
+    previous = await _verified(db, settings, origin, cfg, now, latest.compared_to)
+    if not previous or previous.model != latest.model or previous.run_id == latest.run_id:
+        return None
+    return replace(latest, previous=replace(previous, thought=None))
