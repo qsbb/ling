@@ -822,7 +822,7 @@ export function GenerateScheduleButton({
 
 interface ScheduleHeaderProps {
   timeline: LifeTimelineOut;
-  onChange: (value: LifeTimelineOut) => void;
+  onChange: (value: LifeTimelineOut, started?: number) => void;
   heading: React.ReactNode;
   asleep?: boolean;
   client?: TimelinePanelApi;
@@ -838,12 +838,13 @@ export function ScheduleHeader({timeline, heading, client = api, onChange, aslee
   const mounted = useRef(false);
   const reload = async () => {
     const before = current.current.timeline;
+    const started = Date.now();
     try {
       const next = await client.lifeTimeline(before.action?.position === 'today' ? undefined : before.display_date);
       if (!mounted.current || before !== current.current.timeline) return;
       if (next.state === 'unavailable') { setReadFailed(true); return; }
       setReadFailed(false);
-      current.current.onChange(next);
+      current.current.onChange(next, started);
     } catch {
       if (mounted.current) setReadFailed(true);
     }
@@ -916,7 +917,7 @@ export interface LifeTimelinePanelProps extends Pick<TimelineLinks, 'inspected' 
   ownerControls?: 'full' | 'day';
   client?: TimelinePanelApi;
   timeline?: LifeTimelineOut | null;
-  onTimelineChange?: (timeline: LifeTimelineOut) => void;
+  onTimelineChange?: (timeline: LifeTimelineOut, started?: number) => void;
   pollMs?: number;
   maxMs?: number;
   sleep?: (ms: number) => Promise<void>;
@@ -943,19 +944,20 @@ export function LifeTimelinePanel({
   useEffect(() => () => { ++readId.current; }, [initialTimeline, recordsHidden]);
   const load = useCallback(async () => {
     const request = ++readId.current;
+    const started = Date.now();
     setLoading(true);
     setError(null);
     try {
       const next = await client.lifeTimeline(initialTimeline?.display_date);
       if (request !== readId.current) return;
-      setTimeline(next);
-      onTimelineChange?.(next);
+      if (!initialTimeline || next.state !== 'unavailable') setTimeline(next);
+      onTimelineChange?.(next, started);
     } catch (cause) {
       if (request === readId.current) setError(explainError(cause));
     } finally {
       if (request === readId.current) setLoading(false);
     }
-  }, [client, initialTimeline?.display_date, onTimelineChange]);
+  }, [client, initialTimeline, onTimelineChange]);
 
   useEffect(() => {
     if (initialTimeline === null) void load();
@@ -973,7 +975,7 @@ export function LifeTimelinePanel({
       {timeline?.action && !embedded ? (
         <ScheduleHeader key={timeline.action.plan_day} timeline={timeline} client={client}
           heading={<h2 className="life-section tl-panel__title">{title}</h2>}
-          onChange={next => { setTimeline(next); onTimelineChange?.(next); }}
+          onChange={(next, started) => { setTimeline(next); onTimelineChange?.(next, started); }}
           options={{...(pollMs === undefined ? {} : {pollMs}), ...(maxMs === undefined ? {} : {maxMs}),
                     ...(sleep ? {sleep} : {}), ...(makeRequestId ? {makeRequestId} : {})}} />
       ) : <h2 className="life-section tl-panel__title">{title}</h2>}

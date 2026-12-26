@@ -64,6 +64,7 @@ export function useBody(enabled: boolean) {
   const [error, report] = useState('');
   const sequence = useRef(0);
   const saving = useRef(false);
+  const [recheck, setRecheck] = useState(0);
   const update = useCallback(async (data?: object) => {
     // 轮询不能用更早的快照覆盖正在提交的唤醒或撤回。
     if (saving.current) return false;
@@ -84,7 +85,11 @@ export function useBody(enabled: boolean) {
         report(explainError(err).reason);
       }
     } finally {
-      if (data) saving.current = false;
+      if (data) {
+        saving.current = false;
+        // 切换分区后旧请求的回执不能复用。此时重新进入的首次读取也可能被写入挡住。
+        if (id !== sequence.current) setRecheck(n => n + 1);
+      }
     }
     return false;
   }, []);
@@ -103,7 +108,7 @@ export function useBody(enabled: boolean) {
       window.clearInterval(timer);
       document.removeEventListener('visibilitychange', reload);
     };
-  }, [enabled, update]);
+  }, [enabled, update, recheck]);
   return { view: enabled ? view : null, error, update };
 }
 

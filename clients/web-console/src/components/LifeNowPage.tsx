@@ -340,6 +340,7 @@ export function LifeNowPage({ onBack, liveActivity, practiceOwner = false }: {
   const tab = worldTabFromHref(href);
   const [activity, setActivity] = useState<ActivityResponse | null>(null);
   const [timeline, setTimeline] = useState<LifeTimelineOut | null>(null);
+  const [readStarted, setReadStarted] = useState<number>();
   const fullSchedule = useRef<HTMLDetailsElement>(null);
   const [dayNotes, setDayNotes] = useState<CalendarDay>();
   const [calendarTarget, setCalendarTarget] = useState<{day: string}>();
@@ -362,32 +363,50 @@ export function LifeNowPage({ onBack, liveActivity, practiceOwner = false }: {
 
   const latestLifeRead = useRef(0);
   const retryLife = useRef(false);
-  const acceptTimeline = useCallback((next: LifeTimelineOut) => {
-    ++latestLifeRead.current;
-    retryLife.current = false;
-    setTimeline(next);
-    setCheckingBody(false);
-    setTimelineFailed(false);
-    setError(null);
-  }, []);
-  const readLife = useCallback(async () => {
-    const request = ++latestLifeRead.current;
-    retryLife.current = false;
-    const [activityResult, timelineResult] = await Promise.allSettled([api.activity(), api.lifeTimeline()]);
-    if (request !== latestLifeRead.current) return;
-    setActivity(activityResult.status === 'fulfilled' ? activityResult.value : null);
-    if (timelineResult.status === 'fulfilled') {
-      acceptTimeline(timelineResult.value);
-      return;
-    }
+  const failTimeline = useCallback((cause: unknown) => {
     retryLife.current = true;
-    const cause = timelineResult.reason;
     if (cause instanceof ApiError && [401, 403].includes(cause.status)) setTimeline(null);
     setCheckingBody(false);
     setTimelineFailed(true);
     setError(explainError(cause));
-  }, [acceptTimeline]);
-  useTimelineRead(tab === 'now' && !recordsHidden ? timeline : null, readLife);
+  }, []);
+  const acceptTimeline = useCallback((next: LifeTimelineOut, started = Date.now()) => {
+    ++latestLifeRead.current;
+    if (next.state === 'unavailable') {
+      // 服务端仍会给出日期。此时没有可用的新版本，收起旧结果，保留打开的编辑器。
+      failTimeline({code:'unavailable', message:'暂时无法读取日程', retriable:true});
+      return;
+    }
+    retryLife.current = false;
+    setReadStarted(started);
+    setTimeline(next);
+    setCheckingBody(false);
+    setTimelineFailed(false);
+    setError(null);
+  }, [failTimeline]);
+  const readLife = useCallback(async () => {
+    const request = ++latestLifeRead.current;
+    retryLife.current = false;
+    const started = Date.now();
+    const [activityResult, timelineResult] = await Promise.allSettled([api.activity(), api.lifeTimeline()]);
+    if (request !== latestLifeRead.current) return;
+    setActivity(activityResult.status === 'fulfilled' ? activityResult.value : null);
+    if (timelineResult.status === 'fulfilled') {
+      acceptTimeline(timelineResult.value, started);
+      return;
+    }
+    failTimeline(timelineResult.reason);
+  }, [acceptTimeline, failTimeline]);
+  const checkBoundary = useCallback(() => {
+    // 进入新的一天后，等待当日快照期间不能继续用「今天」展示昨天。
+    if (timeline && Date.parse(timeline.display_window_end_at) <= Date.now()) {
+      setTimeline(null);
+      setActivity(null);
+      setDayNotes(undefined);
+    }
+    void readLife();
+  }, [readLife, timeline]);
+  useTimelineRead(tab === 'now' && !recordsHidden ? timeline : null, checkBoundary, readStarted);
 
   // 撤回任一身体动作都可能撤销活动依据。读回之前不再沿用旧记录。
   // 写请求丢失回执时也需重读，避免把网络错误理解成动作没有发生。
@@ -438,8 +457,7 @@ export function LifeNowPage({ onBack, liveActivity, practiceOwner = false }: {
 
   useEffect(() => {
     if (tab !== 'now') {
-      // 离开分区时编辑器也已卸载。返回后需要新快照才能重新显示安排。
-      lastBody.current = null;
+      // 离开时清除旧安排。保留身体版本供返回时核对期间结算的变动。
       retryLife.current = false;
       setActivity(null);
       setTimeline(null);
@@ -537,6 +555,7 @@ export function LifeNowPage({ onBack, liveActivity, practiceOwner = false }: {
           }}
           rest={body.view}
           fallbackCurrent={activity?.current ?? null}
+          fallbackValidUntil={timeline?.facts.find(f => f.activity_id === activity?.current?.activity_id)?.scene_valid_until}
         />
 
         {liveActivity ? (
@@ -572,7 +591,7 @@ export function LifeNowPage({ onBack, liveActivity, practiceOwner = false }: {
         {practiceOwner && <BodyPanel {...body} />}
         {practiceOwner && <LifeCalendarDisclosure today={timeline} target={calendarTarget} onNotes={setDayNotes}
           bodyVersion={bodyVersion}
-          onTodayChange={acceptTimeline}
+          onRefreshToday={readLife}
           onOpenToday={() => {
             const panel = fullSchedule.current;
             if (!panel) return;

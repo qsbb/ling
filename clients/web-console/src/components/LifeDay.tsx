@@ -74,7 +74,7 @@ export function LifeIllustration({ active }: { active: boolean }) {
 interface LifeDayProps {
   timeline: LifeTimelineOut | null;
   timelineFailed?: boolean;
-  onScheduleChange?: (value: LifeTimelineOut) => void;
+  onScheduleChange?: (value: LifeTimelineOut, started?: number) => void;
   onInspect?: (segmentId: string) => void;
   owner?: boolean;
   calendar?: CalendarDay;
@@ -87,6 +87,8 @@ interface LifeDayProps {
    * 无从确认；界面据此只写"正在做"，**不写**有效期。
    */
   fallbackCurrent?: ActivityResponse['current'] | null;
+  /** 来自上一次成功读取中同一活动的情景截止时间。 */
+  fallbackValidUntil?: string | null;
   /** 判断"此刻"的参照时刻（测试可钉住）。 */
   now?: Date;
   rest?: import('./BodyPanel').BodyView | null;
@@ -100,12 +102,12 @@ interface LifeDayProps {
  * 与时间线里那两处的口径都不一样——同一件事在页面上有三种说法。
  */
 export function LifeDay({
-  timeline, timelineFailed = false, fallbackCurrent, rest, now, onScheduleChange, onInspect,
+  timeline, timelineFailed = false, fallbackCurrent, fallbackValidUntil, rest, now, onScheduleChange, onInspect,
   owner = false, calendar, onCalendar,
 }: LifeDayProps) {
   const focus = owner ? timeline?.day_focus?.trim() : '';
   const preparations = calendar?.preparations ?? [];
-  const at = useTimelineClock(now, timeline, rest?.since, rest?.until, fallbackCurrent?.ended_at,
+  const at = useTimelineClock(now, timeline, rest?.since, rest?.until, fallbackCurrent?.ended_at, fallbackValidUntil,
     ...preparations.map(item => item.start));
   const zone = timeline?.display_timezone ?? browserTimeZone();
   const day = timeline?.display_date ?? formatFullDayTimeInZone(at.toISOString(), zone).slice(0, 10);
@@ -122,6 +124,8 @@ export function LifeDay({
    * 明确说的 `running`。计划时段**永远**不能顶替它（那是打算，不是事实）。
    */
   const fallbackScene = !timeline && fallbackCurrent?.state === 'running'
+    && (!fallbackValidUntil || Date.parse(fallbackValidUntil) > at.getTime()
+      || (fallbackCurrent.started_at && Date.parse(fallbackCurrent.started_at) >= Date.parse(fallbackValidUntil)))
     && (!fallbackCurrent.schedule_outcome || fallbackCurrent.schedule_outcome === 'simulating')
     && (!fallbackCurrent.started_at || Date.parse(fallbackCurrent.started_at) <= at.getTime())
     && (!fallbackCurrent.ended_at || Date.parse(fallbackCurrent.ended_at) > at.getTime()) ? fallbackCurrent : null;

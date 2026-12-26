@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useTimelineRead } from '../life/useTimelineClock';
-import { api } from '../api';
+import { api, ApiError } from '../api';
 import { explainError } from '../errors';
 import type { CalendarEntry, LifeCalendar } from '../life-calendar-types';
 import type { LifeTimelineOut } from '../types';
@@ -18,7 +18,7 @@ export { calendarCells, calendarText } from '../life/calendarModel';
 interface CalendarSync {
   today?: LifeTimelineOut | null;
   bodyVersion?: string | null;
-  onTodayChange?: (value: LifeTimelineOut) => void;
+  onRefreshToday?: () => void;
   onOpenToday?: () => void;
   target?: {day: string};
   onNotes?: (value: CalendarDay) => void;
@@ -122,7 +122,7 @@ function SelectedDay({ data, selected, entries, editing, edit, exception }: {
   </>;
 }
 
-export function LifeCalendarDisclosure({today, onTodayChange, onOpenToday, target, onNotes, bodyVersion}: CalendarSync) {
+export function LifeCalendarDisclosure({today, onRefreshToday, onOpenToday, target, onNotes, bodyVersion}: CalendarSync) {
   const disclosure = useRef<HTMLDetailsElement>(null);
   const heading = useRef<HTMLDivElement>(null);
   const [month, setMonth] = useState<string>();
@@ -138,8 +138,7 @@ export function LifeCalendarDisclosure({today, onTodayChange, onOpenToday, targe
   const [note, setNote] = useState('');
   const [writeError, setWriteError] = useState('');
   const [open, setOpen] = useState(false);
-  const todayRead = useRef(0);
-  useEffect(() => () => { ++todayRead.current; }, [bodyVersion, today?.display_date]);
+  const [readStarted, setReadStarted] = useState<number>();
 
   useEffect(() => {
     if (!target || !disclosure.current) return;
@@ -203,7 +202,7 @@ export function LifeCalendarDisclosure({today, onTodayChange, onOpenToday, targe
   const [version, refresh] = useState(0);
   const [checkingDay, setCheckingDay] = useState(false);
   const readSelected = useCallback(() => refresh(x => x + 1), []);
-  useTimelineRead(open && inlineTimeline ? dayTimeline : null, readSelected);
+  useTimelineRead(open && inlineTimeline && !checkingDay && !dayError ? dayTimeline : null, readSelected, readStarted);
   useEffect(() => {
     if (!open || !inlineTimeline || !selected) {
       setDayTimeline(null);
@@ -215,11 +214,18 @@ export function LifeCalendarDisclosure({today, onTodayChange, onOpenToday, targe
     setDayTimeline(old => old?.display_date === selected ? old : null);
     setCheckingDay(true);
     setDayError('');
+    const started = Date.now();
     void api.lifeTimeline(selected).then(result => {
-      if (live) setDayTimeline(result);
+      if (!live) return;
+      if (result.state === 'unavailable') {
+        setDayError('暂时无法读取日程');
+        return;
+      }
+      setReadStarted(started);
+      setDayTimeline(result);
     }).catch(cause => {
       if (!live) return;
-      setDayTimeline(null);
+      if (cause instanceof ApiError && [401, 403].includes(cause.status)) setDayTimeline(null);
       setDayError(explainError(cause).reason);
     }).finally(() => { if (live) setCheckingDay(false); });
     return () => { live = false; document.removeEventListener('visibilitychange', visible); };
@@ -249,17 +255,12 @@ export function LifeCalendarDisclosure({today, onTodayChange, onOpenToday, targe
     setChange(value => value + 1);
   }
   function saved(day: string, message: string) {
+    if (!disclosure.current) return;
     go(day);
     reload();
     setNote(message);
-    if (onTodayChange) {
-      const request = ++todayRead.current;
-      void api.lifeTimeline().then(value => {
-        if (request === todayRead.current) onTodayChange(value);
-      }).catch(() => {
-        if (request === todayRead.current) setWriteError('今天的安排未能重新读取，请稍后刷新。');
-      });
-    }
+    // 让今天的自动更新和手动保存共用同一个读取顺序。
+    onRefreshToday?.();
   }
   async function exception(item: CalendarEntry, day: string, action: 'skip' | 'restore') {
     if (busy) return;
@@ -335,18 +336,21 @@ export function LifeCalendarDisclosure({today, onTodayChange, onOpenToday, targe
           )}
         </section>
       </div>
-      {inlineTimeline && (dayTimeline ?
+      {inlineTimeline && dayTimeline &&
         <LifeTimelinePanel ownerControls={today ? 'day' : 'full'} key={dayTimeline.display_date}
-          title="当天时间轴" timeline={dayTimeline} recordsHidden={checkingDay}
-          onTimelineChange={next => {
+          title="当天时间轴" timeline={dayTimeline} recordsHidden={checkingDay || !!dayError}
+          onTimelineChange={(next, started) => {
             if (next.display_date !== selected) return;
+            if (next.state === 'unavailable') { setDayError('暂时无法读取日程'); return; }
             if (next.revision !== dayTimeline.revision) setChange(v => v + 1);
+            setReadStarted(started);
             setDayTimeline(next);
-            if (next.display_date === data.display_today) onTodayChange?.(next);
-          }} />
-        : <p role={dayError ? 'alert' : 'status'}>{dayError || '正在读取时间轴…'}
+            if (next.display_date === data.display_today) onRefreshToday?.();
+          }} />}
+      {inlineTimeline && (!dayTimeline || dayError) &&
+          <p role={dayError ? 'alert' : 'status'}>{dayError || '正在读取时间轴…'}
             {dayError && <button type="button" className="cal-text" onClick={readSelected}>重新读取这一天</button>}
-          </p>)}
+          </p>}
       {broad.length > 0 && <section>
         <h3>日期范围意向</h3>
         {broad.map(item => <div key={item.id} className="cal-row">

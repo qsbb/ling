@@ -34,7 +34,7 @@ function setup(time = woke) {
     today:day, rest:'sleeping', activity:'', hasVoice:false, generation:1, fail:false, calls:0,
     defer:null as ((value: Response) => Promise<Response>) | null,
     blockWrite:null as Promise<void> | null,
-    controls:false, loseWriteReply:false,
+    controls:false, loseWriteReply:false, unavailable:false, forbidden:false, fallback:'', writes:0,
   };
   function timeline(date: string) {
     const prev = date === previous;
@@ -69,6 +69,7 @@ function setup(time = woke) {
     const reply = (value: unknown) => new Response(JSON.stringify(value),{headers:{'Content-Type':'application/json'}});
     if (pathname === '/v1/life/body') {
       if (init.method === 'POST') {
+        state.writes++;
         if (state.blockWrite) await state.blockWrite;
         const action = JSON.parse(String(init.body));
         if (action.action === 'interrupt') state.rest = 'interrupted';
@@ -89,15 +90,21 @@ function setup(time = woke) {
     if (pathname === '/v1/life/timeline') {
       const date = searchParams.get('date') || state.today;
       reads.push(date);
+      if (state.forbidden) return new Response('{}',{status:403});
       if (state.fail) return new Response('{}',{status:503});
+      if (state.unavailable) return reply({...timeline(date), state:'unavailable', revision:0, segments:[], facts:[]});
       const result = reply(timeline(date));
       return state.defer ? state.defer(result) : result;
     }
+    if (pathname === '/v1/life/calendar' && init.method === 'POST') return reply({id:'new'});
     if (pathname === '/v1/life/calendar') return reply({
       month:'2030-04-01', display_today:state.today, actor_today:state.today,
       display_timezone:'Asia/Shanghai', actor_timezone:'Asia/Shanghai', rules:[], entries:[], plan_states:{}, skipped:{},
     });
-    if (pathname === '/v1/activity') return reply({current:null, history:[]});
+    if (pathname === '/v1/activity') return reply({current:state.fallback ? {
+      activity_id:state.fallback, kind:'reading', state:'running', origin:'simulated', schedule_outcome:'simulating',
+      started_at:iso(day,'05:00'), ended_at:null,
+    } : null, history:[]});
     if (pathname === '/v1/life/agenda-controls' && state.controls) return reply({
       opportunities:[], editable_segments:[{
         id:'evening', title:'晚餐', revision:1, source:'model', start:iso(day,'18:00'), end:iso(day,'18:30'),
@@ -296,4 +303,194 @@ it('返回世界时读不到当前安排，不再展示上次的睡眠和完整�
   await advance();
   expect(headline()).toBe('暂时无法确认当前活动');
   expect(screen.queryByTestId('life-full-schedule')).toBeNull();
+});
+
+it.each([false,true])('提交唤醒时切走并返回，写入结算后主动核对且只提交一次（回执丢失 %s）', async lost => {
+  const {state} = setup();
+  await open();
+  await click('模拟身体与感受');
+  let finish!: () => void;
+  state.loseWriteReply = lost;
+  state.blockWrite = new Promise<void>(resolve => { finish = resolve; });
+  await click('唤醒');
+  for (const name of ['生活节奏','此刻与日程']) {
+    fireEvent.click(screen.getByRole('tab',{name}));
+    await advance();
+  }
+  finish();
+  await advance();
+  expect(state.writes).toBe(1);
+  expect(todayText()).toContain('睡眠已中断');
+  expect(track()).toContain('06:20');
+  expect(headline()).not.toBe('正在睡觉');
+});
+
+it('首次读取跨午夜后主动核对新的一天，不把昨天当作今天', async () => {
+  const {state,reads} = setup(iso(day,'23:59'));
+  state.rest = '';
+  let release!: () => void;
+  state.defer = result => new Promise(resolve => { release = () => resolve(result); });
+  await open();
+  state.today = tomorrow;
+  let fresh!: () => void;
+  state.defer = result => new Promise(resolve => { fresh = () => resolve(result); });
+  await advance(60_010);
+  release();
+  await advance();
+  expect(reads).toEqual([day,tomorrow]);
+  expect(todayText() ?? '').not.toContain('4月8日');
+  state.defer = null;
+  fresh();
+  await advance();
+  expect(todayText()).toContain('4月9日');
+  await calendar();
+  expect(document.querySelector('.life-calendar__grid [aria-current="date"]')?.getAttribute('aria-label')).toBe(tomorrow);
+});
+
+it('首次读取跨活动结束边界，按后来记录更新一次', async () => {
+  const {state,reads} = setup();
+  state.rest = '';
+  state.activity = 'simulating';
+  let release!: () => void;
+  state.defer = result => new Promise(resolve => { release = () => resolve(result); });
+  await open();
+  state.activity = 'simulated';
+  state.defer = null;
+  await advance(60_010);
+  release();
+  await advance();
+  expect(reads).toEqual([day,day]);
+  expect(todayText()).toContain('模拟活动已完成');
+});
+
+it('月历保存后的响应晚到，不覆盖较新的活动进展', async () => {
+  const {state,reads} = setup();
+  state.rest = '';
+  state.activity = 'simulating';
+  await open();
+  await calendar();
+  await click('＋ 日历安排');
+  const field = screen.getByLabelText('安排名称');
+  fireEvent.change(field,{target:{value:'收拾窗台'}});
+  let release!: () => void;
+  state.defer = result => new Promise(resolve => { release = () => resolve(result); });
+  fireEvent.submit(field.closest('form')!);
+  await advance();
+  expect(reads).toHaveLength(2);
+  state.defer = null;
+  state.activity = 'simulated';
+  await advance(60_010);
+  expect(todayText()).toContain('模拟活动已完成');
+  release();
+  await advance();
+  expect(todayText()).toContain('模拟活动已完成');
+  expect(reads).toHaveLength(3);
+});
+
+it('服务暂不可用的成功响应保留草稿，在下一轮核对后恢复记录', async () => {
+  const {state} = setup();
+  state.controls = true;
+  await open();
+  await click('看看完整安排');
+  await click('纠正标题');
+  const title = () => screen.queryByLabelText('正确标题') as HTMLInputElement | null;
+  fireEvent.change(title()!,{target:{value:'准备旧相册'}});
+  state.unavailable = true;
+  await click('模拟身体与感受');
+  await click('唤醒');
+  expect(headline()).toBe('暂时无法确认当前活动');
+  expect(track()).not.toContain('正在睡觉');
+  expect(title()?.value).toBe('准备旧相册');
+  state.unavailable = false;
+  await advance(60_001);
+  expect(todayText()).toContain('睡眠已中断');
+  expect(title()?.value).toBe('准备旧相册');
+});
+
+it.each(['vocal','another'])('时间轴到期且重读失败，核对备用活动 %s 是否就是过期记录', async id => {
+  const {state} = setup();
+  state.rest = '';
+  state.activity = 'simulating';
+  state.fallback = id;
+  await open();
+  expect(todayText()).toContain('进行中');
+  state.fail = true;
+  await advance(60_010);
+  expect(headline()).toBe(id === 'vocal' ? '暂时无法确认当前活动' : '正在读书');
+});
+
+it.each(['fail','unavailable'] as const)('跨夜记录复核遇到 %s 时收起旧结论，保留选定日期和输入', async cause => {
+  const {state} = setup();
+  state.controls = true;
+  await open();
+  await calendar();
+  fireEvent.click(screen.getByRole('button',{name:previous}));
+  await click('查看当天时间轴');
+  fireEvent.click(document.querySelector('.life-calendar [data-edit-id] button')!);
+  const title = () => screen.queryByLabelText('正确标题') as HTMLInputElement | null;
+  fireEvent.change(title()!,{target:{value:'新鲜番茄炖汤'}});
+  state[cause] = true;
+  await click('模拟身体与感受');
+  await click('唤醒');
+  expect(other()).toBeUndefined();
+  expect(title()?.value).toBe('新鲜番茄炖汤');
+  state[cause] = false;
+  await click('重新读取这一天');
+  expect(other()).toContain('睡眠已中断');
+  expect(title()?.value).toBe('新鲜番茄炖汤');
+  expect(screen.getByRole('button',{name:previous}).getAttribute('aria-pressed')).toBe('true');
+});
+
+it('唤醒回执在离开后到达，不在别的分区发起读取，返回后再核实', async () => {
+  const {state,reads} = setup();
+  await open();
+  await click('模拟身体与感受');
+  let finish!: () => void;
+  state.blockWrite = new Promise<void>(resolve => { finish = resolve; });
+  await click('唤醒');
+  fireEvent.click(screen.getByRole('tab',{name:'生活节奏'}));
+  await advance();
+  finish();
+  await advance();
+  expect(reads).toEqual([day]);
+  fireEvent.click(screen.getByRole('tab',{name:'此刻与日程'}));
+  await advance();
+  expect(todayText()).toContain('睡眠已中断');
+  expect(state.writes).toBe(1);
+});
+
+it('月历查昨天时跨过今早的睡眠截止，同步读回已结束记录', async () => {
+  const {state,reads} = setup(iso(day,'07:59'));
+  await open();
+  await calendar();
+  fireEvent.click(screen.getByRole('button',{name:previous}));
+  let release!: () => void;
+  state.defer = result => new Promise(resolve => { release = () => resolve(result); });
+  await click('查看当天时间轴');
+  state.defer = null;
+  state.rest = 'interrupted';
+  state.generation++;
+  await advance(60_010);
+  release();
+  await advance();
+  expect(other()).toContain('睡眠已中断');
+  expect(reads.filter(d => d === previous)).toHaveLength(2);
+  expect(todayText()).toContain('睡眠已中断');
+});
+
+it('失去时间轴权限时丢弃原页面的私人内容与编辑框', async () => {
+  const {state} = setup();
+  state.controls = true;
+  await open();
+  await calendar();
+  fireEvent.click(screen.getByRole('button',{name:previous}));
+  await click('查看当天时间轴');
+  fireEvent.click(document.querySelector('.life-calendar [data-edit-id] button')!);
+  expect(screen.queryByLabelText('正确标题')).not.toBeNull();
+  state.forbidden = true;
+  fireEvent(document,new Event('visibilitychange'));
+  await advance();
+  expect(screen.queryByLabelText('正确标题')).toBeNull();
+  expect(other()).toBeUndefined();
+  expect(track()).toBeUndefined();
 });
