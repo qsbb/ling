@@ -11,7 +11,7 @@ type Entry = {
 };
 
 type Span = [number, number];
-type Manuscript = { body: string; last_quote?: Span; bookmark?: Span };
+type Manuscript = { body: string; last_quote?: Span; last_quote_message_id?: string; bookmark?: Span };
 
 function splitPassage(body: string, position?: Span | null) {
   if (!position) return;
@@ -87,8 +87,9 @@ export function useInvitations(session: string | undefined, messages: UiMessage[
     ? entries?.data.find(e => e.message_id === message.messageId && live(e)) : undefined;
 }
 
-export function SavedResults({ session, direct, onReply }: {
+export function SavedResults({ session, direct, onReply, onJumpToMessage }: {
   session: string; direct?: Entry; onReply?: (messageId: string, text: string, passage?: string) => void | string;
+  onJumpToMessage?: (messageId: string) => void;
 }) {
   const ref = useRef<HTMLDialogElement>(null);
   const manuscript = useRef<HTMLPreElement>(null);
@@ -97,10 +98,10 @@ export function SavedResults({ session, direct, onReply }: {
   const [open, toggle] = useState(false);
   const [items, list] = useState<Entry[]>([]);
   const [reading, show] = useState<{
-    item: Entry; body: string; quote?: Highlight; bookmark?: Highlight;
+    item: Entry; body: string; quote?: Highlight; quoteMessageId?: string; bookmark?: Highlight;
   } | null>(null);
   const [confirm, ask] = useState(false);
-  const [busy, pending] = useState<'reading' | 'closing' | 'quoting' | 'saving' | null>(null);
+  const [busy, pending] = useState<'reading' | 'closing' | 'quoting' | 'saving' | 'locating' | null>(null);
   const [passage, select] = useState<{ text: string; position: Span }>();
   const [draftError, warn] = useState('');
   const [error, report] = useState(false);
@@ -113,7 +114,8 @@ export function SavedResults({ session, direct, onReply }: {
     if (destination) highlight.current?.scrollIntoView({block:'center'});
   }, [destination]);
 
-  useEffect(() => {
+  // The first visible frame must already accept a selection.
+  useLayoutEffect(() => {
     if (!manuscript.current || !reading?.item.invitation || busy || confirm) return;
     return watchManuscriptSelection(manuscript.current, (text, start) => {
       const end = start + Array.from(text).length;
@@ -124,8 +126,18 @@ export function SavedResults({ session, direct, onReply }: {
   }, [reading, busy, confirm]);
 
   function clearSelection() {
+    // A live browser Range can shift to other text as the highlight moves.
+    const selection = window.getSelection();
+    if (selection?.rangeCount === 1 && manuscript.current?.contains(selection.getRangeAt(0).commonAncestorContainer)) {
+      selection.removeAllRanges();
+    }
     select(undefined);
     warn('');
+  }
+
+  function locate(target: Highlight) {
+    clearSelection();
+    jump({target});
   }
 
   function invalidate() {
@@ -165,6 +177,7 @@ export function SavedResults({ session, direct, onReply }: {
             else show({
               item: entry, body: result.body,
               quote: entry.invitation ? splitPassage(result.body, result.last_quote) : undefined,
+              quoteMessageId: entry.invitation ? result.last_quote_message_id : undefined,
               bookmark: entry.invitation ? splitPassage(result.body, result.bookmark) : undefined,
             });
           }
@@ -253,6 +266,33 @@ export function SavedResults({ session, direct, onReply }: {
     }
   }
 
+  async function revisit() {
+    if (busy || !onJumpToMessage || !reading?.quote || !reading.quoteMessageId) return;
+    const {item, body, quote, quoteMessageId} = reading;
+    const ticket = ++version.current;
+    pending('locating');
+    warn('');
+    try {
+      // Another device can quote exactly the same words in a different message.
+      const latest = await request<Manuscript>(editionPath(root, item), { cache: 'no-store' });
+      if (ticket !== version.current) return;
+      if (!live(item) || latest.body !== body) { invalidate(); return; }
+      if (latest.last_quote_message_id !== quoteMessageId || latest.last_quote?.[0] !== quote.position[0]
+        || latest.last_quote[1] !== quote.position[1]) {
+        jump(undefined);
+        show({...reading, quote:undefined, quoteMessageId:undefined});
+        warn('引用消息已变化，请重新打开这一稿。');
+        return;
+      }
+      close();
+      onJumpToMessage(quoteMessageId);
+    } catch {
+      if (ticket === version.current) invalidate();
+    } finally {
+      if (ticket === version.current) pending(null);
+    }
+  }
+
   async function reply() {
     if (!onReply || !reading?.item.message_id || !reading.item.invitation || busy) return;
     const {item} = reading;
@@ -290,10 +330,10 @@ export function SavedResults({ session, direct, onReply }: {
           {reading.item.invitation && <small className="saved-results__meta">
             受邀阅读 · 截止 {formatDateTime(reading.item.expires_at)}
             {(reading.bookmark || reading.quote) && <span>
-              {reading.bookmark && <button type="button" className="ghost-button"
-                onClick={() => jump({target: reading.bookmark!})}>回到书签</button>}
-              {reading.quote && <button type="button" className="ghost-button"
-                onClick={() => jump({target: reading.quote!})}>定位上次引用</button>}
+              {reading.bookmark && <button type="button" className="ghost-button" disabled={!!busy}
+                onClick={() => locate(reading.bookmark!)}>回到书签</button>}
+              {reading.quote && <button type="button" className="ghost-button" disabled={!!busy}
+                onClick={() => locate(reading.quote!)}>定位上次引用</button>}
             </span>}
           </small>}
           <pre ref={manuscript}>{parts
@@ -308,6 +348,10 @@ export function SavedResults({ session, direct, onReply }: {
                   onClick={() => void bookmark(passage.position)}>{reading.bookmark ? '移动书签' : '存书签'}</button>
                 <button type="button" className="ghost-button" disabled={!!busy} onClick={clearSelection}>清除选段</button>
               </span>
+            </> : destination && destination.target === reading.quote && reading.quoteMessageId && onJumpToMessage ? <>
+              <small>这里是你上次引用的原句。</small>
+              <span><button type="button" className="ghost-button" disabled={!!busy}
+                onClick={() => void revisit()}>{busy === 'locating' ? '正在核对…' : '回看那条消息'}</button></span>
             </> : reading.bookmark ? <>
               <small role="status">书签仅自己可见，随本次取阅失效。</small>
               <span><button type="button" className="ghost-button" disabled={!!busy}

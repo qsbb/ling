@@ -184,7 +184,9 @@ it.each([1440, 375])('网页私聊在 %ipx 收到邀请后才标记新消息，�
   const calls: (string|null)[] = [];
   const reads: number[] = [];
   const retrievals: string[] = [];
-  let edition: {body: string; last_quote?: [number,number]} = {body:'这句只在读稿窗口出现。'};
+  let edition: {body: string; last_quote?: [number,number]; last_quote_message_id?: string} =
+    {body:'这句只在读稿窗口出现。'};
+  const quoted = msg(6, 'user', '「缺口转向窗外」\n这个动词我喜欢。');
   let resume!: () => void;
   const waiting = new Promise<void>(resolve => { resume = resolve; });
   try {
@@ -201,7 +203,8 @@ it.each([1440, 375])('网页私聊在 %ipx 收到邀请后才标记新消息，�
         const after = url.searchParams.get('after_sequence');
         calls.push(after);
         if (after) await waiting;
-        return route.fulfill({json:{messages:after ? [invitation] : [history, first], active_turn:null}});
+        const messages = after === '5' ? [quoted] : after ? [invitation] : [history, first];
+        return route.fulfill({json:{messages, active_turn:null}});
       }
       if (path === '/v1/sessions/here/read') {
         reads.push(route.request().postDataJSON().sequence);
@@ -292,7 +295,12 @@ it.each([1440, 375])('网页私聊在 %ipx 收到邀请后才标记新消息，�
     const opening = '一朵云飘过。☁️\n'.repeat(80);
     const prior = '缺口转向窗外';
     const start = Array.from(opening).length;
-    edition = {body:opening + prior + '\n窗外又开始落雨。'.repeat(40), last_quote:[start,start + prior.length]};
+    chat.latest_sequence = 6;
+    chat.message_count++;
+    await page.clock.fastForward(5000);
+    await scroll.locator('[data-message-id="m6"]').waitFor();
+    edition = {body:opening + prior + '\n窗外又开始落雨。'.repeat(40),
+      last_quote:[start,start + prior.length], last_quote_message_id:quoted.message_id};
     await shortcut.click();
     const locate = dialog.getByRole('button',{name:'定位上次引用'});
     await locate.waitFor();
@@ -309,6 +317,11 @@ it.each([1440, 375])('网页私聊在 %ipx 收到邀请后才标记新消息，�
     expect(await dialog.locator('pre').textContent()).toBe(edition.body);
     expect(await dialog.getByRole('button',{name:'带上选段回复'}).count()).toBe(0);
     expect(await input.inputValue()).toBe('「读稿窗口」\n写到一半');
+    await dialog.getByRole('button',{name:'回看那条消息'}).click();
+    await dialog.waitFor({state:'detached'});
+    await scroll.locator('[data-message-id="m6"].message--highlighted').waitFor();
+    expect(await input.inputValue()).toBe('「读稿窗口」\n写到一半');
+    expect(await page.getByTestId('composer-quote-wrap').innerText()).toContain(invitation.text);
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
   } finally {
     resume();

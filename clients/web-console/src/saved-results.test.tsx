@@ -35,9 +35,9 @@ function prepare(fetch: ReturnType<typeof vi.fn>) {
   vi.stubGlobal('BroadcastChannel', undefined);
 }
 
-async function openInvitation(fetch: ReturnType<typeof vi.fn>, onReply = vi.fn()) {
+async function openInvitation(fetch: ReturnType<typeof vi.fn>, onReply = vi.fn(), onJumpToMessage = vi.fn()) {
   prepare(fetch);
-  render(<SavedResults session="this" onReply={onReply} />);
+  render(<SavedResults session="this" onReply={onReply} onJumpToMessage={onJumpToMessage} />);
   fireEvent.click(screen.getByText('取阅作品'));
   fireEvent.click(await screen.findByText(invitation.title));
 }
@@ -83,6 +83,7 @@ it('finds my last quoted lines across devices without selecting or sending them'
   marked.scrollIntoView = vi.fn();
   fireEvent.click(locate);
   expect(marked.scrollIntoView).toHaveBeenCalledWith(expect.objectContaining({block:'center'}));
+  expect(screen.queryByText('回看那条消息')).toBeNull();
   expect(onReply).not.toHaveBeenCalled();
   expect(screen.queryByText('带上选段回复')).toBeNull();
   expect(fetch).toHaveBeenCalledTimes(2);
@@ -95,6 +96,50 @@ it('finds my last quoted lines across devices without selecting or sending them'
   fireEvent.click(screen.getByText('带上选段回复'));
   await waitFor(() => expect(onReply.mock.calls).toEqual([['message-7', invitation.title, '开场。一颗星']]));
 });
+
+it.each(['same', 'repeated', 'moved', 'withdrawn', 'closed'])(
+  'only returns to a still-current reply after locating its exact passage (%s)', async scenario => {
+    const edition = {body, last_quote:[3, 6], last_quote_message_id:'my-reply', bookmark:[0, 2]};
+    const onReply = vi.fn();
+    const onJump = vi.fn();
+    let finish!: (response: Response) => void;
+    const fetch = vi.fn().mockResolvedValueOnce(Response.json([invitation]))
+      .mockResolvedValueOnce(Response.json(edition))
+      .mockReturnValueOnce(new Promise<Response>(resolve => { finish = resolve; }));
+    await openInvitation(fetch, onReply, onJump);
+    const locate = await screen.findByText('定位上次引用');
+    document.querySelector('mark')!.scrollIntoView = vi.fn();
+    highlight(document.querySelector('mark')!.firstChild!, 0, 1);
+    expect(screen.getByText('带上选段回复')).toBeTruthy();
+    expect(screen.queryByText('回看那条消息')).toBeNull();
+    fireEvent.click(locate);
+    fireEvent(document, new Event('selectionchange'));
+    expect(screen.queryByText('带上选段回复')).toBeNull();
+    expect(document.querySelector('mark')?.textContent).toBe('一颗星');
+    fireEvent.click(screen.getByText('回到书签'));
+    expect(screen.queryByText('回看那条消息')).toBeNull();
+    fireEvent.click(locate);
+    expect(fetch).toHaveBeenCalledTimes(2);
+    fireEvent.click(screen.getByText('回看那条消息'));
+    expect(fetch.mock.calls[2]).toEqual(fetch.mock.calls[1]);
+    expect(onJump).not.toHaveBeenCalled();
+    if (scenario === 'withdrawn') act(privateSourcesChanged);
+    if (scenario === 'closed') fireEvent.click(screen.getByText('关闭'));
+    await act(async () => {
+      finish(Response.json(scenario === 'repeated' ? {...edition, last_quote_message_id:'new-reply'}
+        : scenario === 'moved' ? {...edition, last_quote:[4, 5]} : edition));
+    });
+    expect(onReply).not.toHaveBeenCalled();
+    expect(onJump.mock.calls).toEqual(scenario === 'same' ? [['my-reply']] : []);
+    if (scenario === 'repeated' || scenario === 'moved') {
+      expect(screen.getByRole('alert').textContent).toContain('引用消息已变化');
+      expect(screen.queryByText('定位上次引用')).toBeNull();
+      expect(document.querySelector('mark')!.textContent).toBe('开场');
+    } else {
+      expect(document.querySelector('pre')).toBeNull();
+    }
+  },
+);
 
 it('does not infer reading progress from an absent or out-of-bounds quotation', async () => {
   const fetch = vi.fn().mockResolvedValueOnce(Response.json([invitation]))
@@ -150,6 +195,10 @@ it('keeps the exact occurrence across devices without sending text or changing t
   fireEvent(document, new Event('selectionchange'));
   fireEvent.click(screen.getByText('移动书签'));
   await waitFor(() => expect(document.querySelector('mark')?.textContent).toBe('雨。\n又落'));
+  // A delayed selectionchange must not reinterpret the old Range after <mark> moves.
+  fireEvent(document, new Event('selectionchange'));
+  expect(screen.queryByText('带上选段回复')).toBeNull();
+  expect(window.getSelection()?.toString()).toBe('');
   expect(JSON.parse(fetch.mock.calls[5]![1].body)).toEqual({bookmark:[2, 7], expected:[6, 8]});
   fireEvent.click(screen.getByText('移除书签'));
   await waitFor(() => expect(screen.queryByText('回到书签')).toBeNull());
@@ -200,6 +249,7 @@ it('only moves a chosen passage from the live edition after a second check, with
   expect(screen.queryByText('带上选段回复')).toBeNull();
   await selectPassage();
   fireEvent.click(screen.getByText('清除选段'));
+  fireEvent(document, new Event('selectionchange'));
   expect(screen.queryByText('带上选段回复')).toBeNull();
   expect(onReply).not.toHaveBeenCalled();
   fireEvent.click(await selectPassage());

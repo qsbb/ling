@@ -884,7 +884,7 @@ export function ChatPage({
                 renderInvitation={message => {
                   const entry = invitationFor(message);
                   return readerSession && entry ? <SavedResults key={readerSession + ':' + entry.invitation}
-                    session={readerSession} direct={entry} onReply={replyToInvitation} /> : null;
+                    session={readerSession} direct={entry} onReply={replyToInvitation} onJumpToMessage={jumpToMessage} /> : null;
                 }}
                 onReplyMessage={
                   session && !session.archived && !session.receive_only
@@ -1036,7 +1036,8 @@ export function ChatPage({
               : undefined}
             overviewActions={session && (
               <>
-                {readerSession && <SavedResults key={readerSession} session={readerSession} onReply={replyToInvitation} />}
+                {readerSession && <SavedResults key={readerSession} session={readerSession} onReply={replyToInvitation}
+                  onJumpToMessage={jumpToMessage} />}
                 {session.current_session_id ? (
                   <button type="button" className="ghost-button"
                     onClick={() => chat.selectSession(session.current_session_id!)}>
