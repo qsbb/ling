@@ -35,6 +35,12 @@ from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
 
+from ling.domains.activity_phrasing import (
+    displayed_evidence,
+    simulation_body_label,
+    simulation_label,
+    simulation_text,
+)
 from ling.domains.evidence_kinds import (
     SCHEDULE_CHOICE,
     SCHEDULE_STEP,
@@ -121,6 +127,7 @@ class ActivityView:
     simulation_observed_at: datetime | None = None
 
     attention: AttentionClues = field(default_factory=AttentionClues)
+    simulation_name: str | None = None
 
     @property
     def is_active(self) -> bool:
@@ -485,7 +492,7 @@ class ActivityService:
         # 对外的 `completion_evidence` 只给人读文本：`kind=…;` 前缀是**存储层**
         # 的结构化段（见 `ling.domains.evidence`），不该漏进界面或回复。
         # 种类单独用 `evidence_kind` 透出，读侧据此判断能不能当事实用。
-        evidence_kind, evidence_text = parse_completion_evidence(row.completion_evidence)
+        evidence_kind, evidence_text = displayed_evidence(row)
         return ActivityView(
             activity_id=row.id,
             kind=row.kind,
@@ -505,6 +512,7 @@ class ActivityService:
             source_event_ids=tuple(row.source_event_ids or ()),
             created_at=_utc(row.created_at),
             simulation_observed_at=_utc(row.simulation_observed_at),
+            simulation_name=simulation_label(row),
         )
 
     # ---------------------------------------------------------- 日程段边界（阶段 2）
@@ -704,20 +712,14 @@ class ActivityService:
             refs = [ref for ref in activity.source_event_ids or () if not str(ref).startswith(SCHEDULE_CHOICE)]
             activity.source_event_ids = [*refs, SCHEDULE_CHOICE + ("body" if latest else "attempt")]
         if latest:
-            label = {
-                "eat": "进食", "drink": "喝水", "sleep": "入睡", "rest": "小休",
-                "practice": "练习", "voice": "用嗓", "prepare": "做准备", "notice": "留意感受",
-            }[latest.proposal["kind"]]
-            if latest.result["outcome"] == "partial":
-                label += "（进行了部分）"
-            activity.simulation_action = label
+            activity.simulation_action = simulation_body_label(latest.proposal["kind"], latest.result["outcome"])
             activity.simulation_observed_at = latest.occurred_at
         if activity.state == "completed" and (activity.completion_evidence or "").startswith(
             "kind=simulated_outcome;"
         ):
             activity.completion_evidence = (
                 encode_completion_evidence(
-                    EvidenceKind.simulated_outcome, f"模拟生活中已进行「{activity.simulation_action}」"
+                    EvidenceKind.simulated_outcome, simulation_text(activity, ended=True)
                 )
                 if latest
                 else encode_completion_evidence(EvidenceKind.clock_only, "原模拟结果已撤回")
@@ -773,7 +775,7 @@ class ActivityService:
             ):
                 await self.transition(
                     view.activity_id, "completed",
-                    completion_evidence=f"模拟生活中参与了「{row.simulation_action}」，未核实实际成果",
+                    completion_evidence=simulation_text(row, ended=True),
                     evidence_kind=EvidenceKind.simulated_outcome,
                     checkpoint={**view.checkpoint, "reason_code": "simulation_completed"},
                     now=end,
