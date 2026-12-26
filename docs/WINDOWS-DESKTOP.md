@@ -19,7 +19,9 @@
 
 ## 让 Ling 使用已选的窗口
 
-电脑使用需要新版 API、已迁移的数据库、启用工具的动作模型和运行在同一 Windows 会话中的新版伴生端。远程连接用 HTTPS，反向代理需支持 WebSocket。仅在同一台机器的回环地址可用 HTTP。
+电脑使用需要新版 API、已迁移的数据库、启用工具的动作模型和运行在同一 Windows 会话中的新版伴生端。远程连接用 HTTPS，仅在同一台机器的回环地址可用 HTTP。
+
+使用反向代理时，允许 `/v1/desktop/companion/computer` 升级 WebSocket，并保留 `Authorization` 请求头。TLS 在代理处终止时，代理应传递原始协议，API 的 `LING_FORWARDED_ALLOW_IPS` 应只信任实际代理地址。已部署旧版 Nginx 示例的实例需要同步更新升级规则，参见 [TLS 示例](../deploy/nginx-tls.conf)。
 
 ```powershell
 py -m pip install ".[computer-use]"

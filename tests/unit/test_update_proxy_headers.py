@@ -91,19 +91,27 @@ def test_upstream_points_at_api_6520(name: str) -> None:
 
 
 @pytest.mark.parametrize("name", (*CONFIGS, "nginx.web-gateway.conf"))
-def test_only_onebot_socket_upgrades_while_inheriting_proxy_headers(name: str) -> None:
+def test_only_paired_desktop_and_onebot_sockets_inherit_proxy_headers(name: str) -> None:
     config = (DEPLOY / name).read_text(encoding="utf-8")
     assert HOST_HEADER.findall(config) == ["$http_host"]
-    block = re.search(r"map \"\$uri:\$http_upgrade\" \$ling_onebot_upgrade \{([^}]+)\}", config)
+    block = re.search(r"map \"\$uri:\$http_upgrade\" \$ling_ws_upgrade \{([^}]+)\}", config)
     assert block and 'default "";' in block[1]
-    rule = re.search(r"~\*(\S+) websocket;", block[1])
-    assert rule
-    pattern = re.compile(rule[1], re.I)
-    assert pattern.fullmatch("/v1/onebot/instances/daily/ws:WebSocket")
-    assert not pattern.fullmatch("/v1/onebot/instances/daily/ws:h2c")
-    assert not pattern.fullmatch("/v1/onebot/instances/a/b/ws:websocket")
-    assert not pattern.fullmatch("/v1/update:websocket")
-    assert "proxy_set_header Connection $ling_onebot_connection;" in config
-    assert "proxy_set_header Upgrade $ling_onebot_upgrade;" in config
+    rules = re.findall(r"~\*(\S+) websocket;", block[1])
+    assert len(rules) == 2
+
+    def upgrades(uri: str) -> bool:
+        return any(re.fullmatch(rule, uri, re.I) for rule in rules)
+
+    assert upgrades("/v1/onebot/instances/daily/ws:WebSocket")
+    assert upgrades("/v1/desktop/companion/computer:websocket")
+    assert not upgrades("/v1/onebot/instances/daily/ws:h2c")
+    assert not upgrades("/v1/onebot/instances/a/b/ws:websocket")
+    assert not upgrades("/v1/desktop/companion/computer:h2c")
+    assert not upgrades("/v1/desktop/companion/computer/other:websocket")
+    assert not upgrades("/v1/desktop/computer:websocket")
+    assert not upgrades("/v1/desktop/companion/poll:websocket")
+    assert not upgrades("/v1/update:websocket")
+    assert "proxy_set_header Connection $ling_ws_connection;" in config
+    assert "proxy_set_header Upgrade $ling_ws_upgrade;" in config
     location = config.split("location ~ ^/v1/onebot/instances/", 1)[1].split("}", 1)[0]
     assert "proxy_set_header" not in location  # 只要本层另配一个头，整组 server 头就失去继承。
