@@ -1,5 +1,8 @@
 import type { CalendarDay } from '../life/calendarModel';
-import { activitySegments, formatFullDayTimeInZone, dayActivities, factStateLabel, factOriginLabel, segmentEmptyText } from '../life/timelineModel';
+import {
+  activitySegments, dayActivities, factOriginLabel, factStateLabel, formatFullDayTimeInZone,
+  isActivityRecord, segmentEmptyText,
+} from '../life/timelineModel';
 import { useTimelineClock } from '../life/useTimelineClock';
 import type { ActivityResponse, LifeTimelineOut, LifeTimelineSegment } from '../types';
 import {
@@ -215,8 +218,11 @@ export function LifeDay({
               {planned.map((node) => {
                 const {segment} = node;
                 const records = activitySegments(node).flatMap(s => merged?.bySegment.get(s.segment_id) ?? []);
-                const latest = records.find(r => isLiveNow(r.fact, at)) ?? records.sort((a, b) =>
-                  String(b.fact.started_at).localeCompare(String(a.fact.started_at)))[0];
+                // 摘要先给正在进行的行动和已有结果，未到的步骤留在展开项里。
+                const latest = records.find(r => isLiveNow(r.fact, at)) ?? records.sort(({fact:a}, {fact:b}) =>
+                  Number(isActivityRecord(b)) - Number(isActivityRecord(a))
+                  || Number(a.schedule_outcome === 'pending') - Number(b.schedule_outcome === 'pending')
+                  || (Date.parse(b.started_at ?? '') || 0) - (Date.parse(a.started_at ?? '') || 0))[0];
                 const phase = dayPhase(segment, at);
                 const night = segment.anchor_kind === 'sleep';
                 const zone = timeline.display_timezone;

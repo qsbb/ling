@@ -506,6 +506,20 @@ describe('每日日程按事情聚合', () => {
     expect(track).not.toMatch(/08:23|模拟活动已完成/);
   });
 
+  it('下一步尚未选择时，今天保留已有的实际进展', () => {
+    const recorded = fact({activity_id:'saved', schedule_segment_id:'story', kind:'writing',
+      started_at:'2026-11-08T00:23:00Z', ended_at:'2026-11-08T00:28:00Z'});
+    const pending = fact({activity_id:'future', schedule_segment_id:'step', kind:'writing',
+      schedule_outcome:'pending', evidence_kind:'clock_only'});
+    for (const facts of [[recorded, pending], [pending, recorded]]) {
+      const day = {...timeline, facts};
+      const html = renderToStaticMarkup(h(LifeDay, {timeline:day, now}));
+      expect(html).toContain('做过');
+      expect(html).not.toContain('等待选择');
+      expect(html).toContain('今日活动记录 1 条');
+    }
+  });
+
   it('仅有模拟行动依据和有效情景时显示正在模拟，过期不再宣称正在进行', () => {
     const item = fact({ activity_id: 'a', schedule_outcome: 'simulating', schedule_segment_id: 'step',
       state: 'running', kind: 'writing', origin: 'simulated', evidence_kind: 'clock_only',
