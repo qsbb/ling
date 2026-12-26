@@ -6,6 +6,7 @@ import sys
 from types import SimpleNamespace
 
 import pytest
+from connectors.desktop import computer_windows
 from connectors.desktop.computer_surface import NotCalled, Partial, Unavailable
 from connectors.desktop.computer_win32 import Native
 from connectors.desktop.computer_windows import (
@@ -17,6 +18,49 @@ from connectors.desktop.computer_windows import (
 )
 
 from ling.contracts import computer_use as c
+
+
+def test_lock_after_pairing_stops_before_initializing_uia(monkeypatch):
+    monkeypatch.setattr(computer_windows, "sys", SimpleNamespace(platform="win32"))
+    monkeypatch.setattr(
+        computer_windows, "Native", lambda: SimpleNamespace(available=lambda: False)
+    )
+    monkeypatch.setitem(sys.modules, "pywinauto", None)
+    with pytest.raises(Unavailable):
+        WindowsSurface.select("window", False, None, [])
+
+
+@pytest.mark.parametrize("lock_at", ["choose_field", "confirm", None])
+def test_check_interactive_desktop_again_after_local_prompts(monkeypatch, tmp_path, lock_at):
+    info = SimpleNamespace(name="渡口", element=SimpleNamespace(CurrentIsPassword=False))
+    root = SimpleNamespace(element_info=info)
+    desk = SimpleNamespace(windows=lambda **kwargs: [root])
+    target = Window(7, 9, 1.0, (11,), tmp_path / "map.exe")
+    native = SimpleNamespace(physical_thread=lambda: None, minimized=lambda hwnd: False)
+    native.available = lambda: True
+    answers = iter(["1", "渡口", "YES"])
+
+    def reply(prompt):
+        answer = next(answers)
+        if (lock_at == "choose_field" and answer == "1") or (
+            lock_at == "confirm" and answer == "YES"
+        ):
+            native.available = lambda: False
+        return answer
+
+    monkeypatch.setattr(computer_windows, "sys", SimpleNamespace(platform="win32"))
+    monkeypatch.setattr(computer_windows, "Native", lambda: native)
+    monkeypatch.setattr(computer_windows, "controls", lambda root: pytest.fail("read fields"))
+    monkeypatch.setattr(Window, "of", lambda root: target)
+    monkeypatch.setitem(sys.modules, "pywinauto", SimpleNamespace(Desktop=lambda backend: desk))
+    monkeypatch.setattr("builtins.input", reply)
+    if lock_at:
+        with pytest.raises(Unavailable):
+            WindowsSurface.select(
+                "field" if lock_at == "choose_field" else "window", False, None, []
+            )
+    else:
+        assert WindowsSurface.select("window", False, None, []).scope.label == "渡口"
 
 
 @pytest.fixture

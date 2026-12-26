@@ -250,11 +250,13 @@ class WindowsSurface:
     ):
         if sys.platform != "win32":
             raise OSError("需要 Windows 交互桌面")
-        from pywinauto import Desktop
-
         if (kind == "field" and (pixels or output)) or (apps and kind != "desktop"):
             raise ValueError("选定的选项超出共享范围")
         native = Native()
+        if not native.available():
+            raise Unavailable
+        from pywinauto import Desktop
+
         native.physical_thread()
         desk = Desktop(backend="uia")
         if not native.available():
@@ -284,12 +286,16 @@ class WindowsSurface:
         fixed = None
         if kind == "field":
             win, root = candidates[ids[0]]
+            if not native.available() or Window.of(root) != win:
+                raise Unavailable
             nodes = controls(root)
             fields = [node for node in nodes if node.is_enabled() and value_of(node)[0] is not None]
             for i, field in enumerate(fields):
                 info = field.element_info
                 print(f"{i + 1}. {display(info.name) or info.control_type} {field.rectangle()}")
             chosen = fields[choose_index("允许回读和替换哪个编辑区？输入编号：", len(fields))]
+            if not native.available() or Window.of(root) != win:
+                raise Unavailable
             fixed = (document(win, root, nodes), stable_id(win, chosen))
         approved: dict[str, tuple[Path, str]] = {}
         for source in apps:
@@ -357,6 +363,8 @@ class WindowsSurface:
         print("确认后仍需在 Ling 中授权。请将共享窗口置于前台。按 F8 接管，F9 交还，Ctrl+C 退出。")
         if input("输入 YES 开始本次共享：").strip() != "YES":
             raise ValueError("未确认")
+        if not native.available():
+            raise Unavailable
         if project and isinstance(witness, ArtifactWitness):
             scope.project = witness.track(project, base)
             print(f"本机项目核对起点为 v{scope.project.base}。")

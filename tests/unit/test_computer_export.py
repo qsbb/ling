@@ -3,8 +3,11 @@
 import os
 import sys
 from dataclasses import replace
+from types import SimpleNamespace
 
 import pytest
+from connectors.desktop import __main__ as cli
+from connectors.desktop import windows
 from connectors.desktop.__main__ import main
 from connectors.desktop.computer_export import Export
 
@@ -70,6 +73,38 @@ def test_invalid_flags_do_not_start_an_interactive_session(monkeypatch, options,
     with pytest.raises(SystemExit) as error:
         main()
     assert error.value.code == 2 and "副本引导" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("kind", ["field", "window", "desktop"])
+def test_sharing_needs_a_live_desktop_before_asking_for_pairing(monkeypatch, capsys, kind):
+    argv = ["desktop", "--url", "https://ling.example", "--computer", kind]
+    monkeypatch.setattr(sys, "argv", argv)
+    monkeypatch.setattr(cli, "sys", SimpleNamespace(platform="win32", stderr=sys.stderr))
+    monkeypatch.delenv("LING_DESKTOP_TOKEN", raising=False)
+    monkeypatch.setattr(windows, "WindowsNotepad", lambda: SimpleNamespace(ready=lambda: False))
+    monkeypatch.setattr(cli.getpass, "getpass", lambda _: pytest.fail("asked for pairing"))
+    with pytest.raises(SystemExit) as error:
+        main()
+    assert error.value.code == 2 and "未锁屏的 Windows 交互桌面" in capsys.readouterr().err
+
+    calls = []
+    monkeypatch.setattr(windows, "WindowsNotepad", lambda: SimpleNamespace(ready=lambda: True))
+    monkeypatch.setattr(cli.getpass, "getpass", lambda _: "t" * 43)
+    monkeypatch.setattr(cli, "_computer", lambda url, token, args: calls.append(args.computer))
+    assert main() == 0 and calls == [kind]
+
+
+def test_lock_while_pairing_prevents_guided_file_selection(monkeypatch, capsys):
+    argv = ["desktop", "--url", "https://ling.example", "--computer", "window"]
+    monkeypatch.setattr(sys, "argv", [*argv, "--guided-export", "json"])
+    monkeypatch.setattr(cli, "sys", SimpleNamespace(platform="win32", stderr=sys.stderr))
+    states = iter([True, False])
+    monkeypatch.setattr(
+        windows, "WindowsNotepad", lambda: SimpleNamespace(ready=lambda: next(states))
+    )
+    monkeypatch.setenv("LING_DESKTOP_TOKEN", "t" * 43)
+    monkeypatch.setattr(Export, "ask", lambda *args: pytest.fail("prepared files"))
+    assert main() == 1 and "未锁屏的 Windows 交互桌面" in capsys.readouterr().err
 
 
 def test_guided_sharing_must_include_artifact_verification():

@@ -59,6 +59,17 @@ def computer_url(url: httpx.URL) -> str:
     return str(url.copy_with(scheme=scheme, path="/v1/desktop/companion/computer"))
 
 
+def _require_interactive_desktop() -> None:
+    from connectors.desktop.windows import WindowsNotepad
+
+    try:
+        if WindowsNotepad().ready():
+            return
+    except OSError:
+        pass
+    raise ManualSelectionError("请先进入未锁屏的 Windows 交互桌面")
+
+
 def _computer(endpoint: str, token: str, args: argparse.Namespace) -> None:
     from connectors.desktop.computer import Journal, run
     from connectors.desktop.computer_surface import Unavailable
@@ -68,11 +79,9 @@ def _computer(endpoint: str, token: str, args: argparse.Namespace) -> None:
         prepared = None
         if args.guided_export:
             from connectors.desktop.computer_export import Export
-            from connectors.desktop.computer_win32 import Native
 
+            _require_interactive_desktop()
             try:
-                if not Native().available():
-                    raise ValueError("请先进入未锁屏的 Windows 交互桌面")
                 task = Export.ask(args.guided_export, args.project, args.base_version)
                 prepared = lifetime.enter_context(task.prepare())
             except ValueError as exc:
@@ -290,6 +299,8 @@ def main() -> int:
         parser.error("请输入 Ling 实例的 HTTP 或 HTTPS 根地址")
     try:
         endpoint = computer_url(url) if args.computer else ""
+        if endpoint:
+            _require_interactive_desktop()
     except ValueError as exc:
         parser.error(str(exc))
     token = os.environ.get("LING_DESKTOP_TOKEN") or getpass.getpass("配对令牌：")
