@@ -141,7 +141,15 @@ async def separate_export(env, root, first_router, second_router):
 
 
 async def test_keep_east_and_mark_west_once_after_correction(logged_in, tmp_path):
-    await keep_first_mark(logged_in, tmp_path, Press(EAST_BUTTON, "另存副本", WEST_BUTTON, *SAVE))
+    router = Press(EAST_BUTTON, "另存副本", WEST_BUTTON, *SAVE)
+    await keep_first_mark(logged_in, tmp_path, router)
+    first = json.loads(router.requests[0]["messages"][-1].content)
+    revised = router.requests[2]["messages"]
+    latest = json.loads(revised[-1].content)
+    assert len(revised) == 2 and EAST not in str(revised)
+    assert latest["目标"] == BOTH and latest["本步核对"] != first["本步核对"]
+    assert any(name.startswith("西岸 · 渡口") for name in latest["可操作对象"].values())
+    assert "可操作对象" not in json.loads(router.requests[3]["messages"][-1].content)
 
 
 async def test_fresh_west_export_does_not_credit_or_replace_old_east_file(logged_in, tmp_path):

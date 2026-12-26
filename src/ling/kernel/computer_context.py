@@ -10,6 +10,8 @@ from typing import Any
 from ling.contracts import computer_use as c
 from ling.ports.model import ChatMessageIn
 
+CLARIFICATION = "本次补充，不能改变权限和验收条件"
+
 # The companion uses UUID hex and SHA-256 identifiers. Other devices may already
 # supply short readable names. Keep these except for our reserved history IDs.
 _DEVICE_ID = re.compile(r"(?:[a-f0-9]{32}){1,2}|p[0-9]+")
@@ -101,8 +103,14 @@ class Previous:
             and run.evidence.get("op_effect") in {"observed", "verified", "unchanged"}
         )
 
-    def messages(self, goal: str) -> tuple[ChatMessageIn, ChatMessageIn]:
-        previous = {"目标": goal, "控件": self.labels, "动作": self.options}
+    def messages(
+        self, goal: str, answers: list[dict] | None = None
+    ) -> tuple[ChatMessageIn, ChatMessageIn]:
+        previous: dict[str, Any] = {"目标": goal, "控件": self.labels, "动作": self.options}
+        if answers:
+            # Reconstruct the request that led to this action. A clarification
+            # arriving *after* the click would read like another instruction.
+            previous[CLARIFICATION] = answers
         return (
             ChatMessageIn(role="user", content=json.dumps(previous, ensure_ascii=False)),
             ChatMessageIn(role="assistant", content=json.dumps(self.action, ensure_ascii=False)),

@@ -238,12 +238,38 @@ async def decide(
         }
     if former := run.evidence.get("previous_action"):
         payload["旧目标的最后一步，先核对现状，保留人的改动"] = former
-    if run.source == "manual" and material.get("answers"):
-        payload["本次补充，不能改变权限和验收条件"] = material["answers"]
     if "key" in offered:
         payload["按键"] = c.Key.model_json_schema()["properties"]["key"]["enum"]
     if obs.frame:
         payload["图像宽高"] = [obs.frame.width, obs.frame.height]
+    if run.source == "manual" and material.get("answers"):
+        payload["目标"] = payload.pop("目标")
+        payload[computer_context.CLARIFICATION] = material["answers"]
+    elif (
+        run.source == "manual"
+        and not obs.frame
+        and run.seq == run.evidence.get("goal_start_seq", 0)
+    ):
+        # Put competing labels next to the request before the first input. Never
+        # repeat the contents of an editor or make an unavailable action eligible.
+        names = {
+            item["target_ref"]: item["name"]
+            for item in controls
+            if item["name"] and any(action in offered for action in item["actions"])
+        }
+        if len(names) > 1:
+            payload["可操作对象"] = names
+            payload["目标"] = payload.pop("目标")
+            if former:
+                payload["本步核对"] = (
+                    "不要从旧目标推断新要求。要求的对象是否存在且明确？"
+                    "若没有符合条件的对象或存在歧义，请选择 ask，不可对相似对象执行。"
+                )
+            else:
+                payload["本步核对"] = (
+                    "若找不到所指的对象，或未指明是哪一个，请先问清楚，再操作。"
+                    "可用 ask 提问。检查名称与位置是否都满足要求。"
+                )
     native = action_choice.use_native(router, cfg, profile)
     tools = [tool_spec(k, material=run.check == "value") for k in offered] if native else []
     instructions = (
@@ -255,7 +281,9 @@ async def decide(
     if previous and not pixels and previous.matches(run, grant.policy["action_model"]):
         instructions += "之前的动作只用于核对进度。只选择最后一轮控件的 actions 所列动作。"
         instructions += "历史编号 p1、p2 等已失效。核对上一步的结果，只做尚未完成的事。"
-        history = previous.messages(material["goal"])
+        history = previous.messages(
+            material["goal"], payload.pop(computer_context.CLARIFICATION, None)
+        )
     messages = [
         ChatMessageIn(role="system", content=PROMPT + instructions),
         *history,

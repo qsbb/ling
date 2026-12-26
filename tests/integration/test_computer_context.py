@@ -164,3 +164,38 @@ async def test_only_exact_current_reference_is_accepted(export, bad):
     await read(wire, ORIGINAL)
     await wire.recv("unwatch")
     assert (await wire.detail(run))["seq"] == 0
+
+
+async def test_first_choice_names_only_current_actionable_targets_and_can_ask(export):
+    wire, _, _, _ = export
+    router = wire.env.app.state.router
+    router.choices = [
+        {"kind": "ask", "question": "选哪一座桥？"},
+        activate("t2"),
+        {"kind": "finish"},
+    ]
+    run = await wire.start(goal="标一座桥", check="explore", value=None)
+    background = dict(TARGET, actions=[], target_ref="side", name="无关的说明")
+    await read(wire, ORIGINAL, NOW, background)
+    await wire.recv("unwatch")
+    proposed = json.loads(router.requests[0]["messages"][-1].content)
+    assert proposed["可操作对象"] == {"t1": OLD, "t2": "当前操作"}
+    assert PRIVATE not in str(proposed["可操作对象"])
+    pending = await wire.detail(run)
+    decision = pending["decision"]
+    assert decision["kind"] == "question" and pending["seq"] == 0
+    result = await post(
+        wire, pending, change(pending, decision_id=decision["id"], answer="第二座桥")
+    )
+    assert result.is_success
+    await read(wire, dict(ORIGINAL, name="第一座桥", value=""), dict(NOW, name="第二座桥"))
+    await receipt(wire, NEXT)
+    answered = router.requests[1]["messages"]
+    assert OLD not in str(answered) and "第二座桥" in str(answered)
+    await read(wire, NOW)
+    await wire.recv("unwatch")
+    continued = router.requests[2]["messages"]
+    assert "可操作对象" not in json.loads(continued[-1].content)
+    assert "选哪一座桥" in continued[1].content and "选哪一座桥" not in continued[-1].content
+    assert "第二座桥" in continued[1].content and continued[2].role == "assistant"
+    assert (await wire.detail(run))["seq"] == 1
