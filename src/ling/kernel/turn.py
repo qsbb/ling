@@ -4162,6 +4162,7 @@ class TurnCoordinator:
             # Web 上就永远看不到"连发"。
             segments = plan_parts(delivered, is_group=False)
         call = settlement.live_reply
+        unconfirmed_call = None
         if call is not None:
             # All channel and privacy filters have run. No player-owned queue, TTS
             # completion or generated draft is itself evidence of a spoken word.
@@ -4196,7 +4197,7 @@ class TurnCoordinator:
                     ):
                         raise TurnSourceChanged
 
-            delivered = await call.play(
+            played = await call.play(
                 phrase, guard=guard_call, allowed=can_play,
                 context=SpokenContext(
                     source_ids=settlement.source_ids, generation=settlement.source_generation,
@@ -4204,6 +4205,11 @@ class TurnCoordinator:
                     hidden=worldbook_private, model_label=target_label,
                 ),
             )
+            delivered = played.text
+            # Keep a clean, playable reply distinct from an empty model output.
+            # A confirmed prefix remains a real reply even if the rest was interrupted.
+            if phrase.text and not delivered:
+                unconfirmed_call = played.state
             segments = [delivered] if delivered else []
             actions.clear()
             reply_target = sticker_choice = speech_text = None
@@ -4365,6 +4371,8 @@ class TurnCoordinator:
             actor_message = conversation._to_view(row)
         if state is TurnState.completed and recall_result is None:
             await settlement.check_attempt(conversation.session, lock=True)
+        if unconfirmed_call in {"interrupted", "unknown"}:
+            state = TurnState.stopped
         await conversation.set_turn_state(
             turn_id,
             state,
@@ -4442,6 +4450,15 @@ class TurnCoordinator:
                 turn_id,
                 outcome="failed",
                 reason="另一个窗口正在说话，本轮内容没有对外交付",
+            )
+        elif unconfirmed_call in {"interrupted", "unknown"}:
+            await conversation.correct_handled_for_turn(
+                turn_id, outcome="stopped",
+                reason="这次回复被打断了" if unconfirmed_call == "interrupted" else "未能确认这次回复的播放进度",
+            )
+        elif unconfirmed_call == "failed":
+            await conversation.correct_handled_for_turn(
+                turn_id, outcome="failed", reason="这次语音没能完整播出",
             )
         elif state is TurnState.completed and not delivered:
             await conversation.correct_handled_for_turn(

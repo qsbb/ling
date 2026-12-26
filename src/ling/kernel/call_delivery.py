@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 from collections.abc import Awaitable, Callable, Mapping
+from dataclasses import dataclass
 from typing import Protocol
 
 from pydantic import BaseModel, ConfigDict
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from ling.contracts.voice_calls import EndState
 from ling.ports.voice_calls import Phrase
 
 
@@ -21,6 +23,14 @@ class SpokenContext(BaseModel):
     hidden: bool = False
     literal: bool = False
     model_label: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class Played:
+    state: EndState
+    played_until: int
+    confirmed_until: int
+    text: str
 
 
 class LiveReply(Protocol):
@@ -38,8 +48,8 @@ class LiveReply(Protocol):
         guard: Callable[[], Awaitable[None]],
         allowed: bool,
         context: SpokenContext,
-    ) -> str:
-        """Return only the contiguous, verified, spoken prefix."""
+    ) -> Played:
+        """Return the terminal outcome and only the verified, spoken prefix."""
         ...
 
     async def settle(self, session: AsyncSession, message_id: str | None) -> None: ...

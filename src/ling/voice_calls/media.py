@@ -31,6 +31,7 @@ from ling.contracts.voice_calls import (
 from ling.domains.conversation.service import TurnAttemptChanged
 from ling.infra.db import session_scope
 from ling.infra.voice_calls import VoiceCall
+from ling.kernel.call_delivery import Played
 from ling.kernel.mcp_execution import digest
 from ling.kernel.turn_settlement import TurnSourceChanged
 from ling.ports.speech import SpeechCall, SpeechError, SpeechErrorKind, SpeechUsage
@@ -38,7 +39,7 @@ from ling.ports.voice_calls import CallAudio, Phrase
 from ling.universal.service import Rejected
 from ling.voice_calls import evidence
 from ling.voice_calls.access import Target
-from ling.voice_calls.playback import Output, Played
+from ling.voice_calls.playback import Output
 from ling.voice_calls.recovery import expire_call
 from ling.voice_calls.tickets import LIVE_TTL, bind, renew
 

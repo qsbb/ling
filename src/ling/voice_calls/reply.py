@@ -12,7 +12,7 @@ from ling.application.chat_input import AcceptedTurn, WebInput, receive_input
 from ling.domains.conversation.service import ConversationService
 from ling.infra.db import session_scope
 from ling.infra.voice_calls import VoiceCall
-from ling.kernel.call_delivery import SpokenContext
+from ling.kernel.call_delivery import Played, SpokenContext
 from ling.kernel.pending_reply import pending_sources_current
 from ling.kernel.turn_settlement import TurnSourceChanged
 from ling.ports.voice_calls import Phrase
@@ -97,13 +97,13 @@ class CallReply:
         guard: Callable[[], Awaitable[None]],
         allowed: bool,
         context: SpokenContext,
-    ) -> str:
+    ) -> Played:
         out = self.output
         out.abort_inference = None
         if not allowed or self._stopped():
             if out.state is None:
                 out.seal("interrupted" if self._stopped() else "failed")
-            return out.text
+            return out.result()
 
         async def visible() -> None:
             if self._stopped() or self.media.current is not out or self.media.closing.is_set():
@@ -116,8 +116,7 @@ class CallReply:
             if out.active and phrase.action and not phrase.text:
                 await self.media.check(out)
                 await self.media.cue(out, phrase.action, 0, silent=True)
-            result = await self.media.render(out, phrasing(phrase))
-            return result.text
+            return await self.media.render(out, phrasing(phrase))
         finally:
             out.verify_attempt = None
 

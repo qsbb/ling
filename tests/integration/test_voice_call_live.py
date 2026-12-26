@@ -138,6 +138,9 @@ async def test_text_reply_settles_only_played_prefix_once(logged_in, speech):
         source = (await db.scalars(select(CallInput))).one()
         turn = (await db.scalars(select(Turn))).one()
         assert turn.id == output.turn_id == source.turn_id and output.message_id
+        assert turn.state == "completed"
+        user = (await db.scalars(select(Message).where(Message.role == "user"))).one()
+        assert user.handled_as == "replied"
         assert (
             not output.sealed_prefix
             and output.played_until == 720
@@ -326,6 +329,54 @@ async def test_mute_discards_partial_fresh_stream_and_asr_failure_keeps_text(
         await hangup(ws)
     assert await history(wid) == [("user", "这句打字"), ("actor", FIRST + SECOND)]
     assert [item[1:] for item in asr[1]] == [(0, bytes(640)), (0, bytes(640))]
+
+
+@pytest.mark.parametrize(
+    ("end", "handled", "reason"),
+    [
+        ("interrupted", "stopped", "这次回复被打断了"),
+        ("unknown", "stopped", "未能确认这次回复的播放进度"),
+        ("failed", "failed", "这次语音没能完整播出"),
+    ],
+    ids=["cut", "disconnect", "player"],
+)
+async def test_no_complete_phrase_keeps_real_playback_outcome(
+    logged_in, speech, end, handled, reason
+):
+    env = logged_in
+    wid, ticket, _ = await setup(env)
+    async with serving(env.app) as host, media_socket(env, host, ticket) as ws:
+        await handshake(ws, ticket)
+        out = await text_turn(ws, "说到哪里了")
+        await part(ws, out, text=FIRST)
+        await part(ws, out, 480, SECOND)
+        await receive(ws, "output.end")
+        if end == "unknown":
+            await ws.close()
+        else:
+            if end == "interrupted":
+                await send(
+                    ws,
+                    "interrupt",
+                    event_id="cut",
+                    played_until=190,
+                    output_id=out,
+                    reason="button",
+                )
+            else:
+                await send(ws, "playback", state="failed", output_id=out, played_until=190)
+            assert (await receive(ws, "settled"))["state"] == end
+            await hangup(ws)
+
+    assert await history(wid) == [("user", "说到哪里了")]
+    async with session_scope() as db:
+        row = (await db.scalars(select(Message).where(Message.window_id == wid))).one()
+        assert (row.handled_as, row.handled_reason) == (handled, reason)
+        turn = await db.get(Turn, row.turn_id)
+        assert turn.state == ("stopped" if handled == "stopped" else "completed")
+        output = (await db.scalars(select(CallOutput))).one()
+        assert output.state == end and not output.message_id and not output.sealed_prefix
+        assert not await db.scalar(select(OutboxEvent).where(OutboxEvent.topic == "memory.extract"))
 
 
 async def test_disconnect_keeps_checkpoint_no_unheard_promise(logged_in, speech):

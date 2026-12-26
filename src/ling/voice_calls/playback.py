@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import contextlib
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Sequence
-from dataclasses import dataclass
 from time import monotonic
 from typing import Any, Protocol
 
@@ -18,7 +17,7 @@ from ling.contracts.voice_calls import (
     Kind,
     Playback,
 )
-from ling.kernel.call_delivery import SpokenContext
+from ling.kernel.call_delivery import Played, SpokenContext
 from ling.ports.speech import SpeechCall, SpeechError, SpeechErrorKind, TtsChunk
 from ling.ports.voice_calls import CallAudio, Phrase
 from ling.voice_calls.timing import Timing
@@ -28,14 +27,6 @@ LEAD_SAMPLES = 20 * SPEAKER_SAMPLES
 ACK_TIMEOUT = 5.0
 HOLD_TIMEOUT = 15.0
 FINAL_CURSOR_TIMEOUT = 2.0
-
-
-@dataclass(frozen=True, slots=True)
-class Played:
-    state: EndState
-    played_until: int
-    confirmed_until: int
-    text: str
 
 
 class Sink(Protocol):
