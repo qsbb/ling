@@ -161,6 +161,92 @@ async def test_bookmark_does_not_change_the_work_conversation_or_next_invitation
     assert fresh["event"] != approval["event"]
 
 
+@pytest.mark.parametrize("stage", ["allowed", "drafted", "sent"])
+async def test_restore_keeps_the_manuscript_but_never_reopens_an_invitation(logged_in, edition, monkeypatch, stage):
+    from ling.kernel.work.restore import quarantine
+
+    wid, data = edition
+    old = await allow(logged_in, edition)
+    url = link(edition, old)
+    model = Choices("draft", "draft")
+    monkeypatch.setattr(worker, "_MEMORY_ROUTER", model)
+    if stage == "drafted":
+        await worker.handle_proactive_draft({})
+        assert (await _rows())[0].draft_text == INVITE
+    elif stage == "sent":
+        await worker.handle_scheduled_contact({})
+        await mark(logged_in, url, [1, 3])
+        assert (await listings(logged_in, url))["bookmark"] == [1, 3]
+
+    messages, calls = await _sent(), len(model.calls)
+    markers = {wid: {"actor": worker.get_settings().actor_id, "state": "completed", "revision": data["revision"]}}
+    async with session_scope() as db:
+        await quarantine(db, markers if stage == "sent" else {})
+    await worker.handle_scheduled_contact({})
+    assert await _sent() == messages and len(model.calls) == calls
+    assert not await listings(logged_in)
+    assert (await logged_in.client.get(url)).status_code == 404
+    await mark(logged_in, url, [2, 4], status=404)
+    assert "bookmark" not in (await _one_work()).source
+    [row] = await _rows()
+    if stage != "sent":
+        assert row.state == "rejected" and not row.draft_text
+        async with session_scope() as db:
+            assert await db.get(ProactiveDraftBinding, row.id) is None
+
+    assert (await get(logged_in, wid, f"/artifacts/{data['ref']}"))["body"] == LAST
+    detail = await get(logged_in, wid)
+    assert detail["state"] == "completed" and detail["invitation"]["choices"]
+    fresh = await allow(logged_in, edition, key="after-restore", version=detail["version"])
+    assert fresh["event"] != old["event"]
+    await worker.handle_scheduled_contact({})
+    assert (await logged_in.client.get(url)).status_code == 404
+    assert await listings(logged_in, link(edition, fresh)) == {"body": LAST, "ref": data["ref"]}
+
+
+@pytest.mark.parametrize("stage", ["failed_restore", "forgotten", "uncertain"])
+async def test_restore_respects_later_evidence_and_is_atomic(logged_in, edition, monkeypatch, stage):
+    from ling.infra.models import ProactiveOpportunity
+    from ling.kernel.work.restore import quarantine
+
+    wid, data = edition
+    grant = await allow(logged_in, edition)
+    model = Choices("draft")
+    monkeypatch.setattr(worker, "_MEMORY_ROUTER", model)
+    await worker.handle_proactive_draft({})
+    [before] = await _rows()
+    marker = {"actor": worker.get_settings().actor_id}
+    if stage == "failed_restore":
+        with pytest.raises(KeyError):
+            async with session_scope() as db:
+                await quarantine(db, {wid: {**marker, "state": "completed"}})
+        await worker.handle_scheduled_contact({})
+        assert (await listings(logged_in, link(edition, grant)))["body"] == LAST
+        return
+    if stage == "uncertain":
+        async with session_scope() as db:
+            row = await db.get_one(ProactiveOpportunity, before.id)
+            row.state = row.delivery_state = "uncertain"
+            row.delivery_operation_id = "unresolved"
+
+    async with session_scope() as db:
+        state = "forgotten" if stage == "forgotten" else "completed"
+        await quarantine(db, {wid: {**marker, "revision": data["revision"], "state": state}})
+        await quarantine(db, {})
+    await worker.handle_scheduled_contact({})
+    assert not await _sent() and not await listings(logged_in) and len(model.calls) == 2
+    [after] = await _rows()
+    if stage == "forgotten":
+        await get(logged_in, wid, code=404)
+        assert after.state == "rejected" and not after.draft_text
+        assert not (await _one_work()).source
+    else:
+        assert after.state == "uncertain" and after.delivery_operation_id == "unresolved"
+        detail = await get(logged_in, wid)
+        assert "待核实" in detail["invitation"]["unavailable"]
+        await allow(logged_in, edition, key="check", version=detail["version"], code=409)
+
+
 async def test_two_open_readers_cannot_silently_overwrite_or_remove_a_newer_place(logged_in, edition, monkeypatch):
     url = link(edition, await allow(logged_in, edition))
     monkeypatch.setattr(worker, "_MEMORY_ROUTER", Choices("draft"))

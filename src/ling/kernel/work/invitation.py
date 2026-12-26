@@ -247,7 +247,7 @@ async def withdraw(db, work, seq):
         ProactiveOpportunity.delivery_operation_id.is_(None), ProactiveOpportunity.delivery_state.is_(None),
     ).with_for_update(skip_locked=True).execution_options(populate_existing=True))
     if row:
-        row.state, row.rejected_reason, row.draft_text = "rejected", "用户撤回了作品邀请许可", None
+        row.state, row.rejected_reason, row.draft_text = "rejected", "作品邀请许可已撤回", None
         binding = await db.get(ProactiveDraftBinding, row.id)
         if binding and binding.state in {"preparing", "generating", "ready"}:
             await db.delete(binding)

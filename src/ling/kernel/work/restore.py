@@ -4,13 +4,22 @@ import asyncio
 import json
 import sys
 
+from sqlalchemy import select
+
 from ling.domains.desktop import recovery as desktop_recovery
 from ling.domains.memory.service import remember_completed_activity
 from ling.domains.work import restore
+from ling.infra.models import WorkRow
+from ling.kernel.work import invitation
 
 
 async def quarantine(db, markers):
     await desktop_recovery.quarantine(db)
+    # These grants live on completed private works, separate from delivery.
+    # A reader may have withdrawn after the snapshot without changing revision.
+    pending = select(WorkRow).where(WorkRow.source["invitation"].astext.is_not(None))
+    for work in await db.scalars(pending.with_for_update()):
+        await invitation.withdraw(db, work, work.source["invitation"]["event"])
     await restore.quarantine(db, markers, on_completed=remember_completed_activity)
 
 
