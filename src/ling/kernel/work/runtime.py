@@ -174,7 +174,14 @@ async def snapshot(db, w, now, settings, offers, commission: Commission):
             view["立项时间"] = w.created_at.astimezone(zone).isoformat()
             view["最新稿保存时间"] = last.at.astimezone(zone).isoformat()
         if p.get("note") and p.get("note_at"):
-            view["便笺写于"] = datetime.fromisoformat(p["note_at"]).astimezone(zone).isoformat()
+            noted = datetime.fromisoformat(p["note_at"]).astimezone(zone).isoformat()
+            if (p.get("draft_request") or {}).get("note") == p["note"]:
+                view.pop("便笺")
+                view["动笔决定写于"] = noted
+            elif last and p.get("note_for") == last.seq:
+                view["本稿动笔时的打算"] = {"稿号": last.seq, "写于": noted, "内容": view.pop("便笺")}
+            else:
+                view["便笺写于"] = noted
         # A retry or a manual resume need not coincide with the author's chosen time.
         previous_wait = await db.scalar(recent.where(WorkEvent.kind == "wait").limit(1))
         if (previous_wait and previous_wait.data.get("revisit_at")
@@ -388,6 +395,12 @@ async def experience(db, w, a, now, label, ev):
     await remember_completed_activity(db, actor_id=w.actor_id, activity_id=activity_id)
 
 
+class _MissingExcerpt(Conflict):
+    def __init__(self, draft: dict, excerpt: str):
+        super().__init__("最新稿中找不到这段原文，请逐字摘录替换起点附近的几个字")
+        self.hint = life_creation.shorter_start(draft, excerpt)
+
+
 async def apply(db, w, a, d, now, view):
     p = w.progress
     if d.action in {"reply", "review", "follow_up"}:
@@ -491,7 +504,8 @@ async def apply(db, w, a, d, now, view):
                 ensure(latest and d.ref == latest["ref"] == request["base"], "改写结尾须指定已读回的最新稿号")
                 ensure(d.target and d.target.strip(), "请用 target 指定从哪里开始改写")
                 starts = life_creation.ending_offsets(latest["body"], d.target)
-                ensure(starts, "最新稿中找不到这段原文，请逐字摘录替换起点附近的几个字")
+                if not starts:
+                    raise _MissingExcerpt(latest, d.target)
                 if len(starts) > 1 or d.occurrence is not None:
                     ensure(
                         d.occurrence is not None and d.occurrence <= len(starts),
@@ -499,15 +513,17 @@ async def apply(db, w, a, d, now, view):
                     )
                 request.update(replace_from=starts[(d.occurrence or 1) - 1], base_digest=latest["digest"])
             update_progress(w, draft_request=request)
-            record(db, w, "draft_requested", {"step": d.step})
+            record(db, w, "draft_requested", {"step": d.step}).at = now
             if d.note:
-                update_progress(w, note=d.note, note_at=now.isoformat())
+                update_progress(w, note=d.note, note_at=now.isoformat(), note_for=None)
             return
         ensure(d.text)
         fp = digest(d.text)
         last = await artifact(db, w, p.get("latest"))
         if last and last.data["digest"] == fp:
             observe(w, {"duplicate": last.seq}, progress=False)
+            if view.get("私人创作"):
+                record(db, w, "draft_unchanged", {"reason": f"与稿件 #{last.seq} 完全相同。"}).at = now
             return
         ev = record(
             db,
@@ -535,6 +551,9 @@ async def apply(db, w, a, d, now, view):
         if d.step:
             await children.invalidate(db, w)
         update_progress(w, latest=ev.seq, verified=None, discrepancies=[])
+        if (view.get("动笔决定") or {}).get("note"):
+            # Bind the intention only after reading back a genuinely new draft.
+            update_progress(w, note_for=ev.seq)
         observe(w, {"saved": ev.seq, "digest": fp})
         await experience(db, w, a, now, "已保存并逐字读回一版文字", ev)
     elif d.action in {"read", "check", "submit"}:
@@ -633,7 +652,8 @@ async def apply(db, w, a, d, now, view):
     if w.revision == a.revision:
         await plan.rotate(db, w, view["其他可做的事"])
     if d.note and w.revision == a.revision:
-        update_progress(w, note=d.note, **({"note_at": now.isoformat()} if view.get("私人创作") else {}))
+        dates = {"note_at": now.isoformat(), "note_for": None} if view.get("私人创作") else {}
+        update_progress(w, note=d.note, **dates)
 
 
 async def private_draft_current(db, w, view):
@@ -680,19 +700,7 @@ async def advance(settings, router, *, clock=utcnow):
     checks: _StreamChecks = {"recheck_authorization": recheck} if scope.inspiration else {}
     withdrawn = False
     try:
-        observation = view
-        if scope.inspiration:
-            # Retain proof and empty integration menus for the commit checks only.
-            observation = {
-                key: value for key, value in view.items()
-                if value not in (None, "", [], {}) and key not in {"交付", "最近活动", "来自"}
-            }
-            if view["已读回的最新稿"] and view["授权材料"]:
-                # The generated title repeats the original inspiration, including
-                # relative dates. After a revised brief it may be the only subject.
-                observation.pop("目标", None)
-            if (previous := view["上一步观察"]) and previous.get("duplicate"):
-                observation["上一步观察"] = {"未新增版本": "与已保存的全文相同", "稿号": previous["duplicate"]}
+        observation = life_creation.writing_view(view) if scope.inspiration else view
         if scope.inspiration and view.get("动笔决定"):
             choice = await life_creation.compose(router, cfg, observation, recheck)
         else:
@@ -769,7 +777,10 @@ async def advance(settings, router, *, clock=utcnow):
             w.state = "ready" if count < 3 else "review"
             w.wake_at = now + timedelta(seconds=30 * count)
             a.state = "unknown"
-            record(db, w, "decision_unavailable")
+            if scope.inspiration and view.get("动笔决定"):
+                record(db, w, "draft_unavailable").at = now
+            else:
+                record(db, w, "decision_unavailable")
             return True
         else:
             w.state = "ready"
@@ -792,7 +803,10 @@ async def advance(settings, router, *, clock=utcnow):
                         note = "计划的 name 只接受 1 到 32 个英文字母、数字、下划线或短横线。中文描述请填入 task。"
                     elif choice.get("action") == "write" and any(e["loc"] == ("occurrence",) for e in errors):
                         note = "occurrence 表示原文第几次出现，请给出从 1 开始的整数。"
-                observe(w, {"error": note}, progress=False)
+                failure: dict = {"error": note}
+                if isinstance(exc, _MissingExcerpt) and exc.hint:
+                    failure["excerpt_hint"] = exc.hint
+                observe(w, failure, progress=False)
                 record(db, w, "invalid", {"reason": note})
             return True
         record(db, w, w.state)

@@ -2841,9 +2841,9 @@ for (const width of [375, 1440]) {
     let visible = true;
     let release!: () => void;
     const reply = new Promise<void>(resolve => { release = resolve; });
-    const row = { id: 'story', version: 4, revision: 1, source: 'life', state: 'ready',
+    const row = { id: 'story', version: 7, revision: 1, source: 'life', state: 'review',
       objective: '私人创作 · 瓷杯小传', private_creation: true, note: '换一个结尾',
-      delivery: {mode:'none', state:'none'}, latest: 3, budget: 16, spent: 1, plan: [], attempts: [] };
+      delivery: {mode:'none', state:'none'}, latest: 3, budget: 16, spent: 6, plan: [], attempts: [] };
     await page.route('**/v1/life/agenda-controls**', route => route.fulfill(json({ opportunities: [], editable_segments: [] })));
     await page.route('**/v1/life/reflection', route => route.fulfill(json(null)));
     await page.route('**/v1/life/motives', route => route.fulfill(json({ enabled: true,
@@ -2862,6 +2862,13 @@ for (const width of [375, 1440]) {
         if (width === 375) await reply;
         return route.fulfill(json({ body: '杯子接住了月亮' }));
       }
+      if (path.endsWith('/story/events')) return route.fulfill(json([
+        {seq:3, at: NOW, kind:'artifact', readable:true},
+        {seq:4, at: NOW, kind:'draft_requested'},
+        {seq:5, at: NOW, kind:'draft_unavailable'},
+        {seq:6, at: NOW, kind:'draft_unchanged', reason:'与稿件 #3 完全相同。'},
+        {seq:7, at: NOW, kind:'draft_unchanged', reason:'与稿件 #3 完全相同。'},
+      ]));
       return route.fulfill(json(path.endsWith('/story') ? row : []));
     });
     await page.reload();
@@ -2873,6 +2880,12 @@ for (const width of [375, 1440]) {
     await panel.getByText(row.objective).click();
     await panel.getByText(/只保存在本地/).waitFor();
     expect(await panel.getByText('撤回外送').count()).toBe(0);
+    await panel.getByText('执行记录', {exact:true}).click();
+    await panel.locator('.work-event').filter({hasText:'原稿未变'}).first().waitFor();
+    expect(await panel.locator('.work-event').filter({hasText:'原稿未变'}).count()).toBe(2);
+    await panel.locator('.work-event').filter({hasText:'未取得完整正文'}).waitFor();
+    await panel.getByRole('button', {name:'重新核对', exact:true}).waitFor();
+    expect(await panel.getByRole('button', {name:/^打开 #/}).allTextContents()).toEqual(['打开 #3']);
     await panel.getByRole('button', {name:'新建事项'}).click();
     const input = panel.getByLabel('想交给她的事');
     await input.fill('另一件事');
@@ -2893,7 +2906,7 @@ for (const width of [375, 1440]) {
     } finally { release(); }
     await (await result).finished();
     await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
-    expect(await panel.innerText()).not.toMatch(/杯子接住了月亮|换一个结尾|瓷杯小传/);
+    expect(await panel.innerText()).not.toMatch(/杯子接住了月亮|换一个结尾|瓷杯小传|原稿未变|未取得完整正文/);
     expect(await input.inputValue()).toBe('另一件事');
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
   }, TIMEOUT);

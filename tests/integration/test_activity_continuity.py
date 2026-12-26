@@ -80,15 +80,17 @@ async def test_simulated_progress_has_its_own_recall_not_a_real_receipt(logged_i
         assert "self_timeline" not in projected.sources()
 
 
-@pytest.mark.parametrize("authorize_editor", [False, True])
+@pytest.mark.parametrize(("authorize_editor", "expired"), [(False, False), (True, False), (True, True)])
 async def test_repair_must_reread_selected_copy_before_continuing(
-    logged_in, monkeypatch, tmp_path, authorize_editor
+    logged_in, monkeypatch, tmp_path, authorize_editor, expired
 ):
     from uuid import uuid4
 
     from connectors.desktop.checkpoint import verify_copy
     from connectors.desktop.companion import DesktopCompanion
 
+    from ling.api.routes import desktop
+    from ling.domains.desktop.service import HEARTBEAT_TTL
     from ling.infra.db import dispose_engine, init_engine
     from ling.kernel import independent_activity as lane
     from tests.integration.test_desktop_tasks import PATH, POLL, _client, _pair
@@ -130,8 +132,12 @@ async def test_repair_must_reread_selected_copy_before_continuing(
         assert len(calls) == 1
         other_file.write_text("已保存的稿子")
         assert await verify_copy(device, aid, other_file)
+        # A successful copy check is not a heartbeat. The earlier heartbeat
+        # may already have expired during the failed check and engine restart.
+        now = datetime.now(UTC)
+        monkeypatch.setattr(desktop, "utcnow", lambda: now)
+        assert (await device.post(POLL, json={"ready": True})).is_success
         if authorize_editor:
-            now = datetime.now(UTC)
             result = await owner.put(
                 f"{PATH}/autonomy",
                 json={
@@ -145,12 +151,15 @@ async def test_repair_must_reread_selected_copy_before_continuing(
     async with session_scope() as db:
         row = await db.get(ActivityRow, aid)
         revision = row.checkpoint["step"]
+    if expired:
+        now += HEARTBEAT_TTL
     await lane.step(
-        settings, None, activity_id=aid, revision=revision, clock=lambda: datetime.now(UTC)
+        settings, None, activity_id=aid, revision=revision, clock=lambda: now
     )
     assert calls[-1]["已核对的设备副本"]["file"] == other_file.name
-    assert ("write" in calls[-1]["工具"]) == authorize_editor
-    if authorize_editor:
+    can_write = authorize_editor and not expired
+    assert ("write" in calls[-1]["工具"]) == can_write
+    if can_write:
         # A file-backed stand-in for the native Notepad editor, using the production
         # polling/ordered step protocol. No physical Windows desktop or external message.
         target = tmp_path / "device-B-editor.txt"
