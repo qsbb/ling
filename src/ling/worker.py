@@ -4369,8 +4369,8 @@ async def handle_delivery_reconcile(payload: dict) -> None:
 
 async def _reconcile_phase(phase: Literal["all", "receipts", "pending"]) -> None:
     from ling.domains.goals.delivery_reconcile import reconcile_deliveries
-    from ling.domains.goals.service import GoalsService
-    from ling.infra.models import CommitmentRow, DeliveryReceiptRow, Message, Operation
+    from ling.infra.models import DeliveryReceiptRow, Message, Operation
+    from ling.kernel.commitment_clock import settle_receipt
     from ling.kernel.proactive.dispatch import settle_reconciled_opportunity
 
     if phase != "receipts":
@@ -4424,16 +4424,8 @@ async def _reconcile_phase(phase: Literal["all", "receipts", "pending"]) -> None
                 )
                 if ok and finished:
                     await queue_deferred(session, turn.id)
-        elif operation.payload.get("source") == "commitment":
-            row = await session.scalar(select(CommitmentRow).where(
-                CommitmentRow.id == operation.payload.get("commitment_id"),
-                CommitmentRow.actor_id == operation.actor_id, CommitmentRow.subject_id == operation.subject_id,
-                CommitmentRow.delivery_operation_id == operation.id, CommitmentRow.state == "uncertain",
-            ).with_for_update().execution_options(populate_existing=True))
-            if row is not None:
-                await GoalsService(session, actor_id=row.actor_id).mark_delivery(
-                    row.id, operation_id=operation.id, delivery_state=receipt.state,
-                )
+        if operation.payload.get("source") in ("commitment", "proactive"):
+            await settle_receipt(session, operation, receipt)
 
     from ling.infra.security import SecretBox
     from ling.kernel.onebot_group_pilot import current_worker_source

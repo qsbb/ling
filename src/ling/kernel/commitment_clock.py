@@ -15,7 +15,14 @@ from ling.domains.goals.service import CommitmentView, GoalsService, readable_co
 from ling.domains.identity.service import IdentityService
 from ling.domains.proactive.sources import REASON_COMMITMENT_DUE
 from ling.infra.db import session_scope
-from ling.infra.models import CommitmentRow, IdempotencyKey, Operation, ProactiveOpportunity, Window
+from ling.infra.models import (
+    CommitmentRow,
+    DeliveryReceiptRow,
+    IdempotencyKey,
+    Operation,
+    ProactiveOpportunity,
+    Window,
+)
 from ling.kernel.visibility import is_group_window_ref
 from ling.ports.channel import ChannelConnector, OutboundMessage
 
@@ -80,6 +87,44 @@ async def _retire_parallel_choice(db: AsyncSession, row: CommitmentRow) -> bool:
     return True
 
 
+async def settle_receipt(db: AsyncSession, operation: Operation, receipt: DeliveryReceiptRow) -> None:
+    """Only the exact reminder that crossed the boundary may record this receipt."""
+    payload = operation.payload
+    if (
+        operation.kind != "delivery" or receipt.operation_id != operation.id
+        or receipt.channel != payload.get("channel")
+        or receipt.state not in {"sent", "delivered", "failed", "unsupported"}
+    ):
+        return
+    if payload.get("source") == "commitment":
+        cid = payload.get("commitment_id")
+    elif payload.get("source") == "proactive":
+        # Older deliveries were linked through a proactive opportunity.
+        prior = ProactiveOpportunity
+        source = await db.scalar(select(prior.source_event_id).where(
+            prior.id == payload.get("opportunity_id"),
+            prior.actor_id == operation.actor_id, prior.subject_id == operation.subject_id,
+            prior.delivery_operation_id == operation.id,
+            prior.reason_code == REASON_COMMITMENT_DUE,
+        ))
+        if not source or not source.startswith("commitment:"):
+            return
+        cid = source.removeprefix("commitment:")
+    else:
+        return
+    if not isinstance(cid, str) or not cid:
+        return
+    row = await db.scalar(select(CommitmentRow).where(
+        CommitmentRow.id == cid, CommitmentRow.actor_id == operation.actor_id,
+        CommitmentRow.subject_id == operation.subject_id, CommitmentRow.delivery_operation_id == operation.id,
+        CommitmentRow.delivery_state == "uncertain", CommitmentRow.state.in_(("uncertain", "cancelled")),
+    ).with_for_update().execution_options(populate_existing=True))
+    if row is not None:
+        await GoalsService(db, actor_id=row.actor_id).mark_delivery(
+            row.id, operation_id=operation.id, delivery_state=receipt.state,
+        )
+
+
 async def _external(
     db: AsyncSession, row: CommitmentRow, target: Window, commitment: CommitmentView,
     connector_for: ConnectorFor,
@@ -116,11 +161,13 @@ async def _external(
         await db.refresh(op, with_for_update=True)
         if op.state != OperationState.uncertain.value:
             return False
+        # Keep reconciliation away from this in-flight operation, but don't
+        # block a change to the reservation during the network round trip.
         current = await db.scalar(select(CommitmentRow).where(
             CommitmentRow.id == commitment.commitment_id, CommitmentRow.actor_id == actor,
             CommitmentRow.state == "uncertain", CommitmentRow.delivery_operation_id == op.id,
             readable_commitment(),
-        ).with_for_update().execution_options(populate_existing=True))
+        ).execution_options(populate_existing=True))
         if current is None or current.reminder_event_id != commitment.reminder_event_id:
             return False
         route = await _recipient(db, current, original=commitment.conversation_source)
@@ -143,7 +190,8 @@ async def _external(
     latest = await db.get(CommitmentRow, commitment.commitment_id, populate_existing=True, with_for_update=True)
     if (
         latest is None or latest.reminder_event_id != commitment.reminder_event_id
-        or latest.state not in {"active", "uncertain"}
+        or latest.state not in {"active", "uncertain", "cancelled"}
+        or (latest.state != "active" and latest.delivery_operation_id != result.operation_id)
     ):
         return
     state = "sent" if result.delivered else str(result.receipt.state if result.receipt else result.state)

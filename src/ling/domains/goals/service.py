@@ -554,9 +554,19 @@ class GoalsService:
         delivery_state: str,
     ) -> CommitmentView:
         """记录提醒的送达情况，实际履约另行核对。"""
-        row = await self._session.get(CommitmentRow, commitment_id)
+        row = await self._session.get(CommitmentRow, commitment_id, with_for_update=True, populate_existing=True)
         if row is None or row.actor_id != self._actor_id:
             raise KeyError(f"承诺不存在: {commitment_id}")
+        if row.state == "cancelled":
+            # 取消只释放将来占用。已经交给平台的原操作仍有可能带回回执。
+            if (
+                operation_id and row.delivery_operation_id == operation_id and row.delivery_state == "uncertain"
+                and delivery_state in {"sent", "delivered", "failed", "unsupported"}
+            ):
+                row.delivery_state = delivery_state
+                row.updated_at = utcnow()
+                await self._session.flush()
+            return self._commitment_view(row)
         row.delivery_operation_id = operation_id
         row.delivery_state = delivery_state
         if delivery_state in {"sent", "delivered"}:
