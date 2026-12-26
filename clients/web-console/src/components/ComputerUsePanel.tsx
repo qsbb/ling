@@ -202,7 +202,7 @@ function RunCard({ run, selected, available, busy, onCommand }: {
   const waiting = run.decision;
   const live = run.state !== 'ended' && run.state !== 'stopping';
   const decision = {
-    input: ['请核对本机目标和即将执行的操作。', '允许这一步'],
+    input: ['请在本机核对目标后再允许操作。', '允许这一步'],
     review: ['请在电脑上确认目标是否已经完成。', '我已验收'],
     uncertain: ['上一次输入可能已生效。请先在本机查证，继续后可能再次写入。', '已查证，允许继续'],
   };
@@ -211,14 +211,19 @@ function RunCard({ run, selected, available, busy, onCommand }: {
     <div className="desktop-card__head">
       <strong>{run.goal}</strong><span className="cu-status" data-alert={!!waiting || run.outcome === 'unresolved'}>{resultOf(run)}</span>
     </div>
-    <span className="desktop-card__meta">{purposes[run.source]} · {run.scope} · {checks[run.check]} · {run.seq > 0 ? '第 ' + run.seq + ' 步 · ' : ''}{sinceText(run.updated_at)}</span>
+    <span className="desktop-card__meta">{purposes[run.source]} · {run.scope} · {checks[run.check]} · {run.seq > 0 && waiting?.kind !== 'input' ? '第 ' + run.seq + ' 步 · ' : ''}{sinceText(run.updated_at)}</span>
     <div>{run.summary}</div>
     {reasonFor(run.reason) && <div className="desktop-card__note">{reasonFor(run.reason)}</div>}
     {waiting && <div className="cu-disclosure">
-      <strong>{decision[waiting.kind][0]}</strong>
-      <span>{waiting.target} {actionNames[waiting.action]} {waiting.detail}</span>
+      <strong>{waiting.kind === 'input'
+        ? '第 ' + (run.seq + 1) + ' 步 · ' + (actionNames[waiting.action] || '操作电脑')
+        : decision[waiting.kind][0]}</strong>
+      <span>{waiting.target}</span>
+      {waiting.kind !== 'input' && actionNames[waiting.action] && <span>{actionNames[waiting.action]}</span>}
+      {waiting.detail && <span>{waiting.detail}</span>}
       {waiting.text != null && <pre>{waiting.text}</pre>}
-      {run.source === 'work' && <span>待交付的稿件请在原事项中核对。</span>}
+      {run.source === 'work' ? <span>待交付的稿件请在原事项中核对。</span>
+        : waiting.kind === 'input' && <span className="desktop-card__note">{decision.input[0]}</span>}
     </div>}
     {live && <div className="desktop-form__actions">
       {waiting && <>

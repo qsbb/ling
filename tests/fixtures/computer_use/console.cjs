@@ -39,16 +39,17 @@ async function main() {
     await area.getByLabel("目标", {exact: true}).fill(goal);
     assert.equal(await area.getByLabel("如何核实").inputValue(), "copy");
     await button("开始任务").click();
-    for (const name of ["东岸 · 渡口", "另存副本", "保存副本"]) {
+    for (const [index, name] of ["东岸 · 渡口", "另存副本", "保存副本"].entries()) {
       const pending = area.getByRole("article")
         .filter({hasText: "等你确认"})
         .filter({hasText: "渡口路线图 · " + name});
-      await pending.getByText("激活控件", {exact: false}).waitFor();
+      const step = pending.getByText("第 " + (index + 1) + " 步 · 激活控件", {exact: true});
+      await step.waitFor();
       if (name === "另存副本") {
         // Lose the page state while approval is pending, then resume on a larger screen.
         await page.setViewportSize({width: 1440, height: 940});
         await page.reload();
-        await pending.getByText("激活控件", {exact: false}).waitFor();
+        await step.waitFor();
       }
       assert(await page.locator("html").evaluate(el => el.scrollWidth <= el.clientWidth + 1));
       await pending.getByRole("button", {name: "允许这一步"}).click();
