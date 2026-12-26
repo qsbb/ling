@@ -3,7 +3,7 @@
 from typing import Literal
 
 from fastapi import APIRouter, Depends, Header, Response
-from pydantic import Field
+from pydantic import AwareDatetime, Field
 from sqlalchemy import or_, select, update
 
 from ling.api.deps import DbSession, SettingsDep
@@ -12,12 +12,13 @@ from ling.api.guards import OwnerAuth, OwnerWrite, OwnerWriteAction
 from ling.capabilities import agent_runners
 from ling.contracts.v1 import ErrorCode
 from ling.domains.agenda.timeline import resolve_plan_timezone
+from ling.domains.desktop.local_workshop import INVENTORY_LIMIT
 from ling.domains.memory.service import remember_completed_activity
 from ling.domains.work import grants, jobs, plan, service
 from ling.domains.work.contracts import Command, Options, Request, Strict
 from ling.domains.work.observations import observed_drafts
 from ling.infra.models import Window, WorkEvent, WorkPolicy, WorkRow, WorkRunnerProbe, utcnow
-from ling.kernel.life_creation import work_current
+from ling.kernel.life_creation import local_time, owner_drafts, work_current
 from ling.kernel.work import boundaries, calls, children, domain_tools, external, invitation, probes
 
 
@@ -90,6 +91,58 @@ async def summary(db, w, *, stale=False):
         note=p.get("note"),
         external_blocked=w.progress.get("external_blocked", False),
     )
+
+
+class Manuscript(Strict):
+    kind: Literal["draft", "work"]
+    id: str
+    version: int
+    at: AwareDatetime | None
+    sealed: bool
+
+
+class Desk(Strict):
+    clock: AwareDatetime
+    pages: list[Manuscript]
+
+
+@router.get("/life/manuscripts")
+async def manuscripts(db: DbSession, auth: OwnerAuth, settings: SettingsDep) -> Desk:
+    """The room needs paper and dates, never briefs, titles, excerpts or invitation details."""
+    now = utcnow()
+    clock = await local_time(db, now)
+    if not settings.autonomous_life_enabled:
+        return Desk(clock=clock, pages=[])
+    pages = [
+        Manuscript(
+            kind="draft", id=row.id, version=row.checkpoint["step"], sealed=False,
+            at=row.started_at.astimezone(clock.tzinfo) if row.started_at else None,
+        )
+        for row, _ in await owner_drafts(db, settings, now)
+    ]
+    # Match the private workshop's shelf size. Never pull ordinary assignments
+    # or their notes into the room just to discard them in the browser.
+    recent = select(WorkRow).where(
+        WorkRow.actor_id == settings.actor_id, WorkRow.state != "forgotten",
+        WorkRow.subject_id.is_(None), WorkRow.window_id.is_(None),
+        WorkRow.source.bool_op("?")("inspiration"), WorkRow.progress["latest"].as_string().is_not(None),
+    ).order_by(WorkRow.updated_at.desc(), WorkRow.id).limit(INVENTORY_LIMIT)
+    for w in await db.scalars(recent):
+        if (not await service.manageable(db, w, auth.user.subject_id)
+                or not await work_current(db, settings, w, now)
+                or not await service.sources_current(db, w)):
+            continue
+        progress = await service.progress_view(db, w)
+        ref = progress.get("latest")
+        if not (event := await service.artifact(db, w, ref)):
+            continue
+        # sources_current checks the verification event and its exact saved version.
+        pages.append(Manuscript(
+            kind="work", id=w.id, version=event.seq, at=event.at.astimezone(clock.tzinfo),
+            sealed=w.state == "completed" and progress.get("verified") == ref and bool(progress.get("verification")),
+        ))
+    pages.sort(key=lambda page: (page.at is not None, page.at, page.id), reverse=True)
+    return Desk(clock=clock, pages=pages[:INVENTORY_LIMIT])
 
 
 @router.get("/work")
@@ -289,13 +342,21 @@ async def events(wid: str, db: DbSession, auth: OwnerAuth, settings: SettingsDep
 
 
 @router.get("/work/{wid}/artifacts/{ref}")
-async def read(wid: str, ref: int, db: DbSession, auth: OwnerAuth, settings: SettingsDep):
-    w = await access(db, auth, settings, wid)
+async def read(
+    wid: str, ref: int, db: DbSession, auth: OwnerAuth, settings: SettingsDep, current_creation: bool = False,
+):
+    w = await access(db, auth, settings, wid, lock=current_creation)
+    if current_creation and (
+        "inspiration" not in w.source or (await service.progress_view(db, w)).get("latest") != ref
+    ):
+        raise not_found("版本不可用")
     if not await service.sources_current(db, w):
         raise not_found("版本不可用")
-    ev = await service.artifact(db, w, ref, historical=True)
+    ev = await service.artifact(db, w, ref, historical=not current_creation)
     if not ev:
         raise not_found("版本不可用")
+    if current_creation:
+        return {"body": ev.data["body"]}
     return service.draft_data(ev)
 
 
