@@ -59,7 +59,7 @@ async def test_complete_picture_is_seen_once_without_changing_pixels(
             assert actual.tobytes() == screen.picture.tobytes()
 
 
-@pytest.mark.parametrize("stage", ["encode", "block", "ack", "commit", "decode"])
+@pytest.mark.parametrize("stage", ["capture", "encode", "block", "ack", "commit", "decode"])
 @pytest.mark.parametrize("interrupt", ["take", "stop"])
 async def test_release_while_picture_in_flight_and_reuse_connection(
     logged_in, tmp_path, monkeypatch, stage, interrupt
@@ -91,6 +91,23 @@ async def test_release_while_picture_in_flight_and_reuse_connection(
             released.set()
         return raw
 
+    encoded = []
+    if stage == "capture":
+        capture, encode = screen.capture, computer_surface.encode
+
+        def stalled(watch):
+            scene = capture(watch)
+            if watch.pixels:
+                loop.call_soon_threadsafe(entered.set)
+                assert unlock.wait(8)
+            return scene
+
+        def track(*args, **kwargs):
+            encoded.append(True)
+            return encode(*args, **kwargs)
+
+        monkeypatch.setattr(screen, "capture", stalled)
+        monkeypatch.setattr(computer_surface, "encode", track)
     if stage in {"encode", "decode"}:
         module, name = (
             (computer_surface, "encode") if stage == "encode" else (computer_link, "image")
@@ -135,8 +152,9 @@ async def test_release_while_picture_in_flight_and_reuse_connection(
         assert (await wire.detail(run))["release"] is None
         assert len(router.requests) == 2
         assert not any(r["messages"][-1].images for r in router.requests)
-        if stage in {"block", "encode"}:
+        if stage in {"capture", "block", "encode"}:
             assert socket.images == int(stage == "block")
+        assert not encoded
         assert screen.calls == 0
 
 

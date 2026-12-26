@@ -385,20 +385,17 @@ def test_crash_after_reservation_is_unknown(tmp_path):
 
 
 def test_value_readback_stops_at_partial_or_other_document():
-    class Node:
-        element_info = SimpleNamespace(control_type="Edit")
-        iface_value = SimpleNamespace(CurrentIsReadOnly=False, CurrentValue="东岸")
-
     watch = SimpleNamespace(value="东岸渡口")
     action = c.Edit(kind="set_value", material="selected", target_ref="field")
     driver = object.__new__(WindowsSurface)
-    old = Scene("a", [], nodes={"field": Node()})
-    driver.capture = lambda _: old
+    old = Scene("a", [], nodes={"field": object(), "before:field": "旧稿"})
+    after = Scene("a", [], nodes={"field": object(), "before:field": "东岸"})
+    driver.capture = lambda _: after
     with pytest.raises(Partial):
         driver._verify(old, watch, action, lambda: True)
-    Node.iface_value.CurrentValue = watch.value
+    after.nodes["before:field"] = watch.value
     assert driver._verify(old, watch, action, lambda: True) == ("verified", "value_matches")
-    driver.capture = lambda _: replace(old, document="b")
+    driver.capture = lambda _: replace(after, document="b")
     assert driver._verify(old, watch, action, lambda: True) == ("unknown", "")
 
 
@@ -748,3 +745,26 @@ def test_wait_stamp_compares_the_authorized_crop_and_all_control_and_output_meta
     assert replace(original, image=canvas.convert("P")).wait_stamp(region) is None
     canvas.putpixel((919, 669), (255, 0, 0))
     assert original.wait_stamp(region) != before
+
+
+@pytest.mark.parametrize("event", ["stop", "expire"])
+def test_discard_late_capture_before_processing_the_scene(tmp_path, event, monkeypatch):
+    computer = driver(tmp_path)
+    capture = computer.surface.capture
+
+    def stalled(watch):
+        scene = capture(watch)
+        if event == "stop":
+            computer.stop.set()
+        else:
+            computer.deadline = 0
+        return scene
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("the watch ended before scene preparation")
+
+    monkeypatch.setattr(computer.surface, "capture", stalled)
+    monkeypatch.setattr(Scene, "message", unexpected)
+    obs, data = computer.capture(request(computer))
+    assert not obs.targets and not data and obs.issue == "timeout"
+    assert computer.scene is computer.obs is None

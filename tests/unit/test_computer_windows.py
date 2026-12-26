@@ -517,3 +517,110 @@ def test_field_protection_changes_during_the_last_local_readback(editor, change)
     with pytest.raises(NotCalled):
         surface.execute(before, action, watch, lambda: True)
     assert not node.written
+
+
+@pytest.mark.parametrize("stop_at", ["window", "tree", "value", "picture", "none"])
+def test_slow_window_returns_to_current_permission_before_taking_the_next_step(editor, stop_at):
+    from PIL import Image
+
+    surface, node, watch, _ = editor
+    watch = share_window(surface, watch, "read").model_copy(update={"pixels": True})
+    checked = []
+    stages = ["window", "tree", "value", "picture", "resolve"]
+
+    def visit(name):
+        checked.append(name)
+
+    original = surface.foreground
+
+    def window():
+        visit("window")
+        return original()
+
+    def tree():
+        visit("tree")
+        return []
+
+    def visible():
+        assert stop_at not in checked
+        return True
+
+    class Document:
+        CurrentIsReadOnly = True
+
+        @property
+        def CurrentValue(self):
+            visit("value")
+            return "公告"
+
+    def picture(hwnd):
+        visit("picture")
+        return Image.new("RGB", (100, 100), "white"), (0, 0)
+
+    def resolve(win):
+        visit("resolve")
+        return node
+
+    monitored = []
+    surface.native.monitor = monitored.append
+    surface.foreground = window
+    node.descendants = tree
+    node.is_visible = visible
+    node.iface_value = Document()
+    surface.native.capture = picture
+    surface.resolve = resolve
+    surface.monitor(lambda: stop_at not in checked)
+    try:
+        if stop_at == "none":
+            scene = surface.capture(watch)
+            assert scene.targets[0].value == "公告" and scene.image
+            assert checked[:5] == stages
+        else:
+            with pytest.raises(Unavailable):
+                surface.capture(watch)
+            assert checked == stages[: stages.index(stop_at) + 1]
+    finally:
+        surface.monitor(None)
+    assert monitored == [True, False]
+
+
+def test_takeover_during_the_final_field_observation_cannot_verify_input(editor):
+    surface, node, watch, action = editor
+    before = surface.capture(watch)
+    original = surface.capture
+    active = True
+
+    def stalled(request):
+        nonlocal active
+        after = original(request)
+        active = False
+        return after
+
+    surface.capture = stalled
+    assert surface.execute(before, action, watch, lambda: active) == ("unknown", "")
+    assert node.written == [watch.value]
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+def test_partial_edit_uses_only_the_snapshot_that_passed_its_protection_checks(editor, enabled):
+    surface, node, watch, action = editor
+    before = surface.capture(watch)
+    reads = []
+
+    class ShortWrite:
+        CurrentIsReadOnly = False
+        text = "原稿"
+
+        @property
+        def CurrentValue(self):
+            reads.append(self.text)
+            return self.text
+
+        def SetValue(self, value):
+            self.text = value[:1]
+            node.is_enabled = lambda: enabled
+
+    node.iface_value = ShortWrite()
+    with pytest.raises(Partial):
+        surface.execute(before, action, watch, lambda: True)
+    assert reads == ["原稿", watch.value[:1]]

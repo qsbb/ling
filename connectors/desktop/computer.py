@@ -134,16 +134,20 @@ class Computer:
 
     def unwatch(self) -> None:
         self.stop.set()
-        self.surface.monitor(False)
+        self.surface.monitor(None)
         self.watch = self.scene = self.obs = self.prepared = None
         self.ready_id = ""
+
+    def _watching(self, deadline: float = float("inf")) -> bool:
+        """Cheap checks between provider calls, including while the socket loop stops a watch."""
+        return not self.stop.is_set() and monotonic() < min(deadline, self.deadline)
 
     def valid(self, deadline: float) -> bool:
         return (
             not self.stop.is_set()
             and self.surface.available()
             and not self.surface.taken()
-            and monotonic() < min(deadline, self.deadline)
+            and self._watching(deadline)
         )
 
     def capture(self, watch: c.Watch) -> tuple[c.Observation, bytes | None]:
@@ -174,11 +178,13 @@ class Computer:
         self.deadline = deadline
         self.seq += 1
         self.watch = watch
-        self.surface.monitor(True)
+        self.surface.monitor(self._watching)
         try:
             if not self.valid(deadline):
                 raise Unavailable("timeout")
             scene = self.surface.capture(watch)
+            if not self.valid(deadline):
+                raise Unavailable("timeout")
             if scene.image and not watch.pixels:
                 raise Unavailable("private")
             if watch.mode == "read":

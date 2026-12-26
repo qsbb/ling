@@ -86,13 +86,17 @@ def stable_id(win: Window, node) -> str:
     return signature(win, tuple(rid), info.automation_id, info.control_type)
 
 
-def _visible(root):
-    nodes = [root, *root.descendants()]
-    # Inspect password flags on the full window, including controls beyond
-    # the returned UI tree limit. Never send a screenshot if this check fails.
-    if not all(public(node.element_info) for node in nodes):
-        raise Unavailable("private")
-    return [node for node in nodes if node.is_visible()]
+def _visible(root, check):
+    # Include private children even when off screen or beyond the UI tree limit.
+    visible = []
+    for node in [root, *root.descendants()]:
+        if check:
+            check()
+        if not public(node.element_info):
+            raise Unavailable("private")
+        if node.is_visible():
+            visible.append(node)
+    return visible
 
 
 def _modal(node) -> bool:
@@ -103,17 +107,17 @@ def _modal(node) -> bool:
     )
 
 
-def controls(root):
+def controls(root, check: Callable[[], None] | None = None):
     # Some UIA providers leave the owning surface enabled and visible behind an
     # embedded modal. Restrict the tree to the innermost blocking dialog. The
     # password check still covers the whole window, including its background.
-    nodes = _visible(root)
+    nodes = _visible(root, check)
     modals = [node for node in nodes if node is not root and _modal(node)]
     if not modals:
         return nodes
     candidates = []
     for modal in modals:
-        subtree = _visible(modal)
+        subtree = _visible(modal, check)
         if not subtree or subtree[0] is not modal or not _modal(modal):
             raise Unavailable("target_changed")
         if not any(_modal(n) for n in subtree[1:]):
@@ -228,6 +232,7 @@ class WindowsSurface:
         self.apps = apps
         self.started: dict[int, float] = {}
         self._thread = threading.local()
+        self._current: Callable[[], bool] | None = None
 
     @classmethod
     def select(
@@ -363,8 +368,13 @@ class WindowsSurface:
     def taken(self) -> bool:
         return self.native.taken()
 
-    def monitor(self, active: bool) -> None:
-        self.native.monitor(active)
+    def monitor(self, current: Callable[[], bool] | None) -> None:
+        self._current = current
+        self.native.monitor(current is not None)
+
+    def _check_watch(self) -> None:
+        if self._current is not None and not self._current():
+            raise Unavailable("timeout")
 
     def desktop(self):
         if not hasattr(self._thread, "desk"):
@@ -407,13 +417,21 @@ class WindowsSurface:
                 return win, root
         raise Unavailable("target_changed")
 
+    def _tree(self, win: Window, root):
+        self._check_watch()
+        nodes = controls(root, self._check_watch)
+        self._check_watch()
+        doc = document(win, root, nodes)
+        self._check_watch()
+        return nodes, doc
+
     def capture(self, watch: c.Watch) -> Scene:
         try:
             if not self.available() or self.taken():
                 raise Unavailable
+            self._check_watch()
             win, root = self.foreground()
-            nodes = controls(root)
-            doc = document(win, root, nodes)
+            nodes, doc = self._tree(win, root)
             if self.fixed and doc != self.fixed[0]:
                 raise Unavailable("target_changed")
             scene = Scene(doc, [], {"window": win}, surface_ref=signature(win))
@@ -429,6 +447,7 @@ class WindowsSurface:
                 self._navigation(scene, win, watch)
             seen: set[str] = set()
             for node in nodes:
+                self._check_watch()
                 if len(scene.targets) >= 256:
                     scene.truncated = True
                     break
@@ -445,9 +464,12 @@ class WindowsSurface:
                 focused = node.has_keyboard_focus()
                 if watch.mode != "read" and focused and composing(info):
                     raise Unavailable("composing")
+                self._check_watch()
                 raw_name = self.scope.label if self.fixed else info.name
                 name = self.scope.label if self.fixed else display(raw_name, scene=scene)
+                self._check_watch()
                 text, writable = value_of(node, allow_read_only=self.fixed is None)
+                self._check_watch()
                 # ValuePattern and Name are separate provider calls. Protection
                 # may change while either is in progress.
                 if not public(info):
@@ -501,19 +523,22 @@ class WindowsSurface:
                     )
                 )
                 scene.nodes[key] = node
-                if text is not None and "set_value" in actions:
-                    # The precondition and insertion check need the exact local value.
+                if text is not None and writable and watch.mode != "read":
+                    # Only retain complete editable values locally for preconditions and readback.
                     scene.nodes["before:" + key] = text
             if self.fixed and len(scene.targets) != 1:
                 raise Unavailable("target_changed")
+            self._check_watch()
             if watch.pixels:
                 scene.image, scene.origin = self.native.capture(win.hwnd)
+                self._check_watch()
             current = self.resolve(win)
+            self._check_watch()
             if current is None:
                 raise Unavailable("target_changed")
             # Printing the window can run application code. A private child,
             # another tab or a modal may now be part of the captured bitmap.
-            if watch.pixels and document(win, current, controls(current)) != doc:
+            if watch.pixels and self._tree(win, current)[1] != doc:
                 raise Unavailable("target_changed")
             if self.native.foreground() != win.hwnd or self.taken():
                 raise Unavailable("target_changed")
@@ -525,10 +550,15 @@ class WindowsSurface:
 
     def _navigation(self, scene, win, watch):
         for key, window in self.windows.items():
+            self._check_watch()
             if win.hwnd == window.hwnd:
                 continue
-            with contextlib.suppress(Exception):
+            try:
                 root = self.resolve(window)
+            except Exception:
+                continue
+            self._check_watch()
+            with contextlib.suppress(Exception):
                 if public(root.element_info) and self.native.visible(window.hwnd):
                     name = display(root.element_info.name, scene=scene)
                     scene.targets.append(
@@ -641,12 +671,16 @@ class WindowsSurface:
             after = self.capture(watch)
         except Unavailable:
             return "unknown", ""
+        if not allowed():
+            return "unknown", ""
         if after.check_result == "copy_created":
             return "verified", "copy_created"
         if isinstance(action, c.Edit):
             if after.document != old.document or action.target_ref not in after.nodes:
                 return "unknown", ""
-            actual, _ = value_of(after.nodes[action.target_ref])
+            # Reuse the value from the checked capture. A second UIA read can
+            # block or observe an edit made after the user has taken over.
+            actual = after.nodes.get("before:" + action.target_ref)
             value = watch.value if action.material else action.text
             if action.kind == "set_value":
                 if actual == value:
