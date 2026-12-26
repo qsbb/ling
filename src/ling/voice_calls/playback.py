@@ -23,7 +23,7 @@ from ling.ports.speech import SpeechCall, SpeechError, SpeechErrorKind, TtsChunk
 from ling.ports.voice_calls import CallAudio, Phrase
 from ling.voice_calls.timing import Timing
 
-# At most 20 packets in flight. Local hold still takes effect at the device read head.
+# Count samples, since phrase tails and real playback cursors need not be frame aligned.
 LEAD_SAMPLES = 20 * SPEAKER_SAMPLES
 ACK_TIMEOUT = 5.0
 HOLD_TIMEOUT = 15.0
@@ -187,8 +187,8 @@ class Output:
         self._wake.clear()
         await asyncio.wait_for(self._wake.wait(), HOLD_TIMEOUT if self.hold_id else ACK_TIMEOUT)
 
-    async def _room(self) -> bool:
-        while self.active and (self.hold_id or self.sent - self.played >= LEAD_SAMPLES):
+    async def _room(self, samples: int = 1) -> bool:
+        while self.active and (self.hold_id or self.sent + samples - self.played > LEAD_SAMPLES):
             await self._wait()
         return self.active
 
@@ -211,7 +211,7 @@ class Output:
                 async for pcm in packets:
                     if not self.sent:
                         self.timing.pcm = monotonic()
-                    if not await self._room():
+                    if not await self._room(len(pcm) // 2):
                         return
                     if not opened:
                         await sink.check(self)
@@ -227,7 +227,7 @@ class Output:
                         if self.active and phrase.action:
                             await sink.cue(self, phrase.action, start)
                         opened = True
-                    if not await self._room():
+                    if not await self._room(len(pcm) // 2):
                         return
                     packet = AudioPacket(self.id, self._seq, self.sent, pcm)
                     await sink.frame(packet.encode())

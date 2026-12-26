@@ -12,6 +12,9 @@ from websockets.asyncio.client import connect
 from websockets.asyncio.server import serve
 
 from ling.contracts.voice_calls import (
+    DOWN_HZ,
+    PROTOCOL,
+    UP_HZ,
     AudioCursor,
     AudioPacket,
     Bind,
@@ -47,6 +50,12 @@ def test_cross_platform_numbers_and_client_controls():
         assert packet.encode().hex() == v["hex"]
         assert AudioPacket.decode(bytes.fromhex(v["hex"]), uplink=v["direction"] == "up") == packet
 
+    for setup in VECTORS["setup"].values():
+        bound = setup[1]["s"]
+        assert bound["type"] == "bound" and bound["protocol"] == PROTOCOL
+        assert bound["up_hz"] == bound["mic_window"] == UP_HZ and bound["down_hz"] == DOWN_HZ
+        assert bound["capture"] is setup[2]["c"]["capture"] is True
+        assert bound["ttl_ms"] > 0 and bound["captions"]
     for trace in VECTORS["traces"]:
         for step in VECTORS["setup"][trace["setup"]] + trace["steps"]:
             if "c" not in step:

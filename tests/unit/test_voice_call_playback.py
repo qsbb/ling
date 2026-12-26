@@ -24,21 +24,46 @@ CALL = SpeechCall("op", "attempt", "window", "turn", 1)
 def test_public_cursor_traces(trace):
     outputs = {}
     parts = {}
+    inputs = []
+    cues = {}
     for step in trace["steps"]:
         event = step.get("s") or step.get("c") or {}
         kind = event.get("type")
         if kind == "output.open":
-            active = Output(event["output_id"], event["kind"])
+            active = Output(
+                event["output_id"],
+                event["kind"],
+                input_id=event.get("input_id"),
+                listen_id=event.get("listen_id"),
+            )
+            assert active.id not in outputs
             outputs[active.id] = active
+        elif kind == "input.accepted":
+            assert active.input_id == event["input_id"] and active.kind == "reply"
+            assert active.listen_id == event.get("listen_id")
+            assert event["source"] == ("asr" if active.listen_id else "text")
+            inputs.append(active.input_id)
+        elif kind == "cue":
+            assert event["cue_id"] not in cues
+            assert event["anchor"].get("output_id") == active.id or (
+                active.listen_id and event["anchor"].get("listen_id") == active.listen_id
+            )
+            cues[event["cue_id"]] = (event["operation_id"], "sent")
+        elif kind == "cue.receipt":
+            assert cues[event["cue_id"]][0] == event["operation_id"]
+            cues[event["cue_id"]] = (event["operation_id"], event["state"])
         elif kind == "output.part":
             parts[event["part_id"]] = event["text"]
         elif "audio" in step:
             packet = step["audio"]
             assert active.active and active.sent == packet["from"]
+            assert not active.hold_id and active.id == packet["output_id"]
+            assert active.sent < packet["until"] <= active.played + LEAD_SAMPLES
             active.sent = packet["until"]
         elif kind == "output.boundary":
             active.boundary(event["end_sample"], parts[event["part_id"]])
         elif kind == "output.end":
+            assert active.sent == event["total_samples"]
             active.eof = True
         elif kind == "cancel":
             active.freeze()
@@ -58,6 +83,8 @@ def test_public_cursor_traces(trace):
             assert not active.active
     result = next(iter(outputs.values())).result()
     expected = trace["expect"]
+    assert inputs == expected["accepted_inputs"]
+    assert {cue: status for cue, (_, status) in cues.items()} == expected.get("cues", {})
     assert (result.state, result.text, result.confirmed_until) == (
         expected["output_state"],
         expected["confirmed_text"],
@@ -221,6 +248,7 @@ async def test_corrupt_audio_or_cancel_before_first_sample_never_advances():
     assert (await out.render(sink, audio, CALL, [Phrase("甲")])).state == "interrupted"
     assert not audio.calls
 
+
 async def test_timing_does_not_guess_missing_stages_when_cancelled(monkeypatch):
     events = []
     monkeypatch.setattr(
@@ -235,3 +263,25 @@ async def test_timing_does_not_guess_missing_stages_when_cancelled(monkeypatch):
     duration = events[0].pop("duration_ms")
     assert duration >= 0
     assert events == [{"source": "reply", "endpoint": "device", "outcome": "interrupted"}]
+
+
+async def test_partial_speaker_progress_does_not_admit_an_entire_extra_packet():
+    async with asyncio.timeout(3):
+        sink = TestSink()
+        out = Output(1, "reply")
+        audio = Synth([bytes(2 * (LEAD_SAMPLES + 480))])
+        task = asyncio.create_task(out.render(sink, audio, CALL, [Phrase("一段话。")]))
+        try:
+            while await sink.packets.get() < LEAD_SAMPLES:
+                pass
+            await asyncio.sleep(0)
+            assert out.sent == LEAD_SAMPLES and out.receipt(progress(1))
+            with pytest.raises(TimeoutError):
+                await asyncio.wait_for(sink.packets.get(), 0.05)
+            assert out.receipt(progress(480))
+            assert await sink.packets.get() == LEAD_SAMPLES + 480
+            await sink.done.wait()
+            assert out.receipt(progress(out.sent, "done"))
+        finally:
+            out.seal("unknown")
+            await task
