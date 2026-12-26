@@ -86,6 +86,7 @@ class StateReading:
     text: str = field(repr=False)
     revision: str = field(repr=False)
     explicit_mood: str = field(default="", repr=False)
+    retained_revision: str | None = field(default=None, repr=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -161,7 +162,12 @@ class MaterialReader:
             f"{state.mood_source}:{state.mood_label[:40]}:"
             f"{state.battery_source}:{state.social_battery:.2f}"
         )
-        return StateReading(state.observation(), revision)
+        # Changing an estimate is ordinary life. Keep the provenance, any
+        # free-form words (including legacy labels) and non-estimated values.
+        mood = "" if state.mood_source in {"estimated", "default"} else state.mood_label[:40]
+        battery = "" if state.battery_source == "estimated" else f"{state.social_battery:.2f}"
+        retained = f"{state.mood_source}:{mood}:{state.battery_source}:{battery}"
+        return StateReading(state.observation(), revision, retained_revision=retained)
 
     def draft(self, store: UnsentDraftStore) -> DraftSelection | None:
         q = self.request

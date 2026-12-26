@@ -260,7 +260,7 @@ def observation_dependencies(observation: Observation, request: ObserveRequest) 
         if item.fact.sampled_at is not None:
             payload.append(item.fact.sampled_at.isoformat())
         token = urlsafe_b64encode(json.dumps(payload, separators=(",", ":")).encode()).decode().rstrip("=")
-        refs["observation:" + token] = item.binding()
+        refs["observation:" + token] = item.binding(retained=True)
     return refs
 
 

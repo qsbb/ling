@@ -128,6 +128,31 @@ async def test_next_scheduled_slot_can_resume_a_private_work_without_leaking_its
         assert not await db.scalar(select(IntentRow.id).where(IntentRow.kind == "reach_out"))
 
 
+@pytest.mark.parametrize("attribution", ["estimated", "self_assessment", "owner", "unknown"])
+async def test_a_new_battery_reading_does_not_withdraw_a_private_work(logged_in, route, yesterday, attribution):
+    from ling.domains.persona.living_state import LIVING_STATE_FILENAME, LivingStateStore
+
+    env = logged_in
+    store = LivingStateStore(env.settings.data_dir / LIVING_STATE_FILENAME)
+    store.update(env.settings.actor_id, mood_label="平静", mood_source=attribution,
+                 social_battery=0.81, battery_source="estimated")
+    await _choose(env, route, {"action": "work", "ref": "m1"})
+    assert "社交电量" in route.last_observation and "平静" in route.last_observation
+    wid = (await _one_work()).id
+    store.update(env.settings.actor_id, social_battery=0.53, battery_source="estimated")
+    assert (await get(env, wid))["private_creation"]
+    assert await advance(worker.get_settings(), Model(dict(action="write", text=FIRST)), clock=lambda: route.now)
+    # A new generated mood estimate is a moving gauge. A changed free-form
+    # label, even if the same words are now attributed to someone else, is not.
+    if attribution == "estimated":
+        store.update(env.settings.actor_id, mood_label="轻快", mood_source="estimated")
+        assert (await get(env, wid))["latest"]
+        await _erase(env, route, yesterday)
+    else:
+        store.update(env.settings.actor_id, mood_label="平静", mood_source="estimated")
+    await get(env, wid, code=404)
+
+
 async def _writer(cfg, timestamp, interrupt):
     """Only the isolated database and its clock are passed from the first worker."""
     from ling.infra.db import dispose_engine, init_engine

@@ -95,6 +95,9 @@ class OfferedFact:
     original_ref: str | None = None
     evidence: str = ""
     sampled_at: datetime | None = None
+    # For a composite gauge only: provenance and the non-moving parts of its
+    # text. A live observation and its planning stamp still use the full reading.
+    retained_revision: str | None = None
 
     def __post_init__(self) -> None:
         if not self.key or not self.actor_id or not self.revision:
@@ -210,11 +213,15 @@ class ObservedFact:
             fingerprint = hashlib.sha256(json.dumps(access).encode()).hexdigest()
         return f"{MODULE_REFERENCE_PREFIX}{code}:{fingerprint}"
 
-    def binding(self) -> str:
+    def binding(self, *, retained: bool = False) -> str:
         # No role prose, account, or timestamp-only resampling is reconstructed from this hash.
         f = self.fact
-        signature = [self.source, f.actor_id, f.key, f.original_ref, f.revision, f.visibility,
-                     f.subject_id, f.status, f.kind, f.evidence, f.label, f.text, f.value, f.unit,
+        # Keep the scope and metadata. Use a distinct shape so an old exact
+        # dependency cannot silently become a permission for a later reading.
+        projected = retained and f.retained_revision is not None
+        revision = ["retained", f.retained_revision] if projected else f.revision
+        signature = [self.source, f.actor_id, f.key, f.original_ref, revision, f.visibility,
+                     f.subject_id, f.status, f.kind, f.evidence, f.label, None if projected else f.text, f.value, f.unit,
                      f.explanation, f.valid_from.isoformat() if f.valid_from else None,
                      f.valid_until.isoformat() if f.valid_until else None]
         return hashlib.sha256(json.dumps(signature, separators=(",", ":"), ensure_ascii=False).encode()).hexdigest()
@@ -359,14 +366,17 @@ class ObservationRegistry:
             request, {source: frozenset(keys) for source, keys in by_source.items()},
         )
         current = {
-            (source, fact.key): ObservedFact("", source, fact).binding()
+            (source, fact.key): ObservedFact("", source, fact)
             for source, fact in possible if fact.status != "read_failed"
         }
         uncertain = False
         for identity, digest in expected.items():
             if identity[0] in failed:
                 uncertain = True
-            elif current.get(identity) != digest:
+            elif not (item := current.get(identity)) or (
+                item.binding() != digest
+                and (item.fact.retained_revision is None or item.binding(retained=True) != digest)
+            ):
                 return False
         return None if uncertain else True
 

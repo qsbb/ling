@@ -93,6 +93,7 @@ def _sources(db: AsyncSession, settings: Settings | None) -> dict[str, Observati
             return []
         return [OfferedFact(
             "last_self_assessment", q.actor_id, "角色状态", reading.revision, text=reading.text,
+            retained_revision=reading.retained_revision,
         )]
 
     async def goals(q: ObserveRequest, keys: frozenset[str] | None = None) -> Iterable[OfferedFact]:

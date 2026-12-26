@@ -27,6 +27,29 @@ from tests.integration.test_work import Model, advance, post
 pytestmark = pytest.mark.w0_web
 
 
+async def test_only_the_estimate_can_move_in_an_autonomous_state_reference(logged_in):
+    settings = logged_in.settings
+    state = LivingStateStore(settings.data_dir / LIVING_STATE_FILENAME)
+    state.update(settings.actor_id, mood_label="盼着晴天", mood_source="owner",
+                 social_battery=0.81, battery_source="estimated")
+    q = _request(logged_in)
+    async with session_scope() as db:
+        before = await read_observation(db, q, settings)
+        [item] = [item for item in before.facts if item.source == "self_assessment"]
+        retained = observation_dependencies(replace(before, facts=(item,)), q)
+        [key] = retained
+        legacy = {key: item.binding()}
+        assert retained != legacy and "盼着晴天" not in str(retained)
+        assert await observation_dependencies_current(db, settings, legacy, now=q.now)
+        state.update(settings.actor_id, social_battery=0.45, battery_source="estimated")
+        after = await read_observation(db, q, settings)
+        assert "0.45" in str(after.model_facts()) and before.stamp != after.stamp
+        assert await observation_dependencies_current(db, settings, retained, now=q.now)
+        assert not await observation_dependencies_current(db, settings, legacy, now=q.now)
+        state.update(settings.actor_id, mood_label="盼着落雪", mood_source="owner")
+        assert not await observation_dependencies_current(db, settings, retained, now=q.now)
+
+
 @pytest.mark.parametrize("substitute", [False, True])
 async def test_background_and_draft_have_different_audiences(logged_in, monkeypatch, substitute):
     if substitute:
