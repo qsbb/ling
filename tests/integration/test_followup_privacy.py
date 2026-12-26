@@ -26,8 +26,14 @@ class Router:
         self.calls = []
 
     async def stream(self, *args, **kwargs):
-        self.calls.append([m.content for m in kwargs["messages"]])
-        answer = "draft" if "输出 draft" in self.calls[-1][0] else "还想聊青桐街那件事吗？"
+        messages = kwargs["messages"]
+        self.calls.append([m.content for m in messages])
+        if [m.role for m in messages] == ["system", "user"]:
+            assert kwargs["profile"] == "dialogue.fast" and not kwargs["tools"] and not kwargs["allow_fallback"]
+            answer = "draft"
+        else:
+            assert any("此刻自己的意愿" in m.content for m in messages if m.role == "system")
+            answer = "还想聊青桐街那件事吗？"
         yield ModelChunk(delta=answer), StreamOutcome()
         yield ModelChunk(done=True, finish_reason="stop"), StreamOutcome(text=answer)
 

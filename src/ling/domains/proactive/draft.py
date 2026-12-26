@@ -10,13 +10,14 @@ import json
 import logging
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import datetime
 from typing import Literal
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ling.contracts.model_output import parse_model_json
+from ling.domains.proactive.contact_time import interval_choice, single_remark, wait_until
 from ling.domains.proactive.sources import REASON_SCHEDULE_CONTACT
 from ling.infra.models import ProactiveOpportunity, utcnow
 from ling.models.call_evidence import track_calls
@@ -293,10 +294,9 @@ async def decide_activity_contact(
             return WindowDecision("pass")
         case {"action": "chat"} if len(choice) == 1 and not scheduled:
             return WindowDecision("later", opportunity.expires_at)
-        case {"action": "later", "after_minutes": minutes} if len(choice) == 2 and type(minutes) is int and minutes > 0:
-            remaining = (opportunity.expires_at - now).total_seconds() / 60
-            at = opportunity.expires_at if minutes >= remaining else now + timedelta(minutes=minutes)
-            return WindowDecision("later", at)
+        case {"action": "later", "after_minutes": minutes} if len(choice) == 2:
+            if at := wait_until(minutes, now=now, expires_at=opportunity.expires_at):
+                return WindowDecision("later", at)
     return WindowDecision("invalid")
 
 
@@ -337,6 +337,7 @@ async def choose_contact(
     conversation: dict[str, object] | None = None,
 ) -> ContactChoice | datetime | None:
     """Ask about this opportunity before spending a call on its wording."""
+    said_at = None
     if reader:
         system = f"角色设定\n{persona}\n\n" if persona else ""
         system += (
@@ -351,8 +352,11 @@ async def choose_contact(
             "放下这次打算，或者想由对方先来找你，选 skip。只输出一个词。"
         )
     elif conversation:
-        system = _conversation_choice(persona, conversation)
-        occasion = json.dumps({"当时自己的打算": opportunity.reason, **conversation}, ensure_ascii=False)
+        if anchored := single_remark(conversation, opportunity.reason, persona):
+            system, occasion, said_at = anchored
+        else:
+            system = _conversation_choice(persona, conversation)
+            occasion = json.dumps({"当时自己的打算": opportunity.reason, **conversation}, ensure_ascii=False)
     else:
         system = (
             "根据设定和这次的联系理由作决定。设定描述习惯与取舍，允许因处境变化。"
@@ -403,15 +407,18 @@ async def choose_contact(
         case "skip":
             return "skip"
         case _ if conversation:
+            if said_at is not None and raw.lower().startswith(("draft ", "wait ")):
+                return interval_choice(
+                    raw.lower(), said_at=said_at, now=datetime.fromisoformat(str(conversation["现在"])),
+                    expires_at=opportunity.expires_at,
+                )
             try:
                 choice = parse_model_json(raw)
             except ValueError:
                 return None
             if isinstance(choice, dict) and set(choice) == {"decision", "after_minutes"} and choice["decision"] == "wait":
-                minutes = choice["after_minutes"]
                 now = datetime.fromisoformat(str(conversation["现在"]))
-                if type(minutes) is int and 0 < minutes < (opportunity.expires_at - now).total_seconds() / 60:
-                    return now + timedelta(minutes=minutes)
+                return wait_until(choice["after_minutes"], now=now, expires_at=opportunity.expires_at)
             return None
         case _:
             return None

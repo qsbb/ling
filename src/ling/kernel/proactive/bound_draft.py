@@ -23,6 +23,7 @@ from ling.domains.proactive.binding import (
     release_preparing,
     target_fingerprint,
 )
+from ling.domains.proactive.contact_time import elapsed_minutes
 from ling.domains.proactive.draft import (
     ActivityDraftInput,
     WindowDecision,
@@ -144,7 +145,7 @@ async def _decide(
 
 def _initiative(
     opportunity, activity: ActivityDraftInput | None, *, replying_to_reader: bool = False,
-    recent: dict[str, str] | None = None, reconsidered: bool = False,
+    recent: dict[str, str] | None = None, minutes_since_remark: int | None = None,
 ) -> tuple[str, str, bool]:
     """Only recipient material crosses the boundary from deliberation to dialogue."""
     wish = "此刻想主动和对方聊聊"
@@ -168,8 +169,13 @@ def _initiative(
                 "这次没有附上原稿或阅读进度，不能虚构作品原句、情节或读者的感受。"
                 "直接向这位读者表达自己的来意"
             )
-        elif topic and reconsidered:
-            wish = "自己想等的时间已经到了，你现在就想开口。问问对方此刻是否方便聊聊这件事。保留未知的细节"
+        elif topic and minutes_since_remark is not None:
+            wish = (
+                "时间已经过去。你现在正主动给对方发这条消息。表达这次的来意，别把它重新约到以后。"
+                "不要编造你们聊过的话、任何人的经历或近况"
+            )
+            details = {"想谈的事": topic, "从那句话算起已过": f"{minutes_since_remark} 分钟"}
+            return wish, json.dumps(details, ensure_ascii=False), False
         elif topic and private_followup(opportunity):
             wish = (
                 "想邀请对方聊聊这件事。现在只想把这句来意说出口。"
@@ -331,7 +337,7 @@ async def _generate(
         wish, material, scoped = _initiative(
             opportunity, activity, replying_to_reader=reader is not None,
             recent=followup.latest if followup and choice and choice.decision == "recent" else None,
-            reconsidered=followup is not None and "上回我的决定" in followup.context,
+            minutes_since_remark=elapsed_minutes(followup.context) if followup else None,
         )
         if legacy_words and choice and choice.decision == "draft":
             material = json.dumps({"对方那时说": legacy_words}, ensure_ascii=False)

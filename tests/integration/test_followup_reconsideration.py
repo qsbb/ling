@@ -19,7 +19,7 @@ from ling.infra.models import (
     ProactiveOpportunity,
     Window,
 )
-from ling.kernel import intent_handoff
+from ling.kernel import env_facts, intent_handoff
 from ling.kernel.proactive import dispatch, preview
 from ling.models.router import StreamOutcome
 from ling.ports.model import ModelChunk
@@ -30,6 +30,9 @@ from tests.integration.test_work_invitation_feedback import _web
 
 pytestmark = pytest.mark.w0_web
 SOURCE = "画完那一页，再找我聊聊这张地图吧。"
+LATER = "两小时以后，再找我聊聊这张地图吧。"
+FAR = "48 小时以后，再找我聊聊这张地图吧。"
+HALF = "过一小时半来聊聊画地图的事。"
 OLD = "想找对方聊一聊街区地图。"
 UPDATE = "临时要去医院，地图改天再说。"
 LATEST = "窗外的雨真大。"
@@ -67,6 +70,7 @@ class Model:
 def _at(monkeypatch, chat, now):
     chat.now = now
     _clock(monkeypatch, now)
+    monkeypatch.setattr(env_facts, "_utcnow", lambda: now)
     monkeypatch.setattr(service, "utcnow", lambda: now)
     monkeypatch.setattr(intent_handoff, "utcnow", lambda: now)
     monkeypatch.setattr(preview, "utcnow", lambda: now)
@@ -117,7 +121,8 @@ async def chat(logged_in, monkeypatch, request):
 
         assert (await save(env.client, BASE + "person/" + env.subject_id, "一起画过一张地图。")).status_code == 200
     _at(monkeypatch, chat, datetime.now(UTC) + timedelta(minutes=1))
-    chat.source = await _say(chat, SOURCE, "original")
+    text = {"later": LATER, "far": FAR, "half": HALF}.get(mode, SOURCE)
+    chat.source = await _say(chat, text, "original")
     await _say(chat, OTHER, "unrelated", sid="elsewhere")
     _at(monkeypatch, chat, chat.now + timedelta(minutes=61))
     await worker.handle_intent_tick({})
@@ -128,6 +133,56 @@ async def chat(logged_in, monkeypatch, request):
         chat.oid = intent.handoff_ref.removeprefix("opportunity:")
         chat.expires = intent.expires_at
     return chat
+
+
+@pytest.mark.parametrize(("chat", "duration", "minutes", "change"), [
+    ("later", "2小时", 120, "keep"),
+    ("later", "2小时", 120, "decline"),
+    ("far", "48小时", 2880, "beyond"),
+    ("half", "1小时30分钟", 90, "keep"),
+], indirect=["chat"])
+async def test_requested_interval_is_measured_once_from_the_message(chat, monkeypatch, duration, minutes, change):
+    async with session_scope() as db:
+        source = await db.get_one(Message, chat.source)
+        due = min(source.created_at + timedelta(minutes=minutes), chat.expires)
+        original = source.text
+    model = Model(f"draft {duration}")
+    monkeypatch.setattr(worker, "_MEMORY_ROUTER", model)
+    await worker.handle_proactive_draft({})
+    [first] = model.decisions
+    assert original in first and OTHER not in first and not model.expressions
+    async with session_scope() as db:
+        row = await db.get_one(ProactiveOpportunity, chat.oid)
+        assert row.state == "candidate" and row.not_before == due and row.expires_at == chat.expires
+        assert not row.draft_text and not row.sent_at and await db.get(ProactiveDraftBinding, row.id) is None
+    _at(monkeypatch, chat, due - timedelta(seconds=1))
+    if change == "decline":
+        await _say(chat, UPDATE, "changed")
+        model.choice = "skip"
+    await worker.handle_proactive_draft({})
+    assert len(model.decisions) == 1 and not model.expressions
+    _at(monkeypatch, chat, due)
+    if change == "beyond":
+        await worker.handle_proactive_collect({})
+    await worker.handle_proactive_draft({})
+    await worker.handle_proactive_dispatch({})
+    async with session_scope() as db:
+        row = await db.get_one(ProactiveOpportunity, chat.oid)
+        assert row.state == {"keep": "sent", "decline": "rejected", "beyond": "expired"}[change]
+        assert bool(row.sent_at) == (change == "keep")
+        assert len(model.expressions) == int(change == "keep")
+        if change == "keep":
+            [expression] = model.expressions
+            assert f'"从那句话算起已过": "{minutes} 分钟"' in expression
+            assert OLD in expression and OTHER not in expression
+            assert all(key not in expression for key in ("上回我的决定", "机会截止", "起初想联系的时间"))
+            assert await db.scalar(select(Message.id).where(Message.text == DRAFT))
+            assert (await db.scalars(select(ProactiveOpportunity.id))).all() == [chat.oid]
+        if change == "beyond":
+            assert len(model.decisions) == 1
+        else:
+            assert len(model.decisions) == 2 and original in model.decisions[1]
+            assert (UPDATE in model.decisions[1]) == (change == "decline")
 
 
 @pytest.mark.parametrize("can_reread", [True, False])
@@ -348,6 +403,7 @@ async def test_choose_a_time_then_rethink_using_the_newest_information(chat, mon
     assert decision.index(SOURCE) < decision.index(UPDATE) < decision.index(welcome)
     assert "上回我的决定" in decision and "27 分钟" in decision
     assert OLD in again.expressions[0] and "上回我的决定" not in again.expressions[0]
+    assert "从那句话算起已过" not in again.expressions[0]
     async with session_scope() as db:
         [row] = (await db.scalars(select(ProactiveOpportunity))).all()
         assert row.draft_text == DRAFT and row.id == chat.oid
@@ -441,9 +497,30 @@ async def test_change_while_queued_never_uses_a_stale_decision(chat, monkeypatch
     assert UPDATE in decision and not new.expressions
 
 
-async def test_a_temporarily_unavailable_choice_can_recover_but_an_expired_wish_cannot(chat, monkeypatch):
+@pytest.mark.parametrize("past", [0, 30])
+async def test_explicit_wait_until_or_past_expiry_cannot_retry_early(chat, monkeypatch, past):
+    await _say(chat, UPDATE, "changed")
     until_expiry = int((chat.expires - chat.now).total_seconds() // 60)
-    model = Model(json.dumps({"decision": "wait", "after_minutes": until_expiry}))
+    model = Model(json.dumps({"decision": "wait", "after_minutes": until_expiry + past}))
+    monkeypatch.setattr(worker, "_MEMORY_ROUTER", model)
+    await worker.handle_proactive_draft({})
+    async with session_scope() as db:
+        row = await db.get_one(ProactiveOpportunity, chat.oid)
+        assert row.state == "candidate" and row.not_before == row.expires_at == chat.expires
+    model.choice = "draft"
+    _at(monkeypatch, chat, chat.expires - timedelta(seconds=1))
+    await worker.handle_proactive_draft({})
+    await worker.handle_proactive_dispatch({})
+    _at(monkeypatch, chat, chat.expires)
+    await worker.handle_proactive_collect({})
+    async with session_scope() as db:
+        row = await db.get_one(ProactiveOpportunity, chat.oid)
+        assert row.state == "expired" and not row.sent_at and not row.draft_text
+    assert len(model.decisions) == 1 and not model.expressions
+
+
+async def test_a_temporarily_unavailable_choice_can_recover_but_an_expired_wish_cannot(chat, monkeypatch):
+    model = Model('{"decision":"wait","after_minutes":')
     monkeypatch.setattr(worker, "_MEMORY_ROUTER", model)
     await worker.handle_proactive_draft({})
     async with session_scope() as db:
