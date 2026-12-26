@@ -68,16 +68,16 @@ PRIVATE_PROFILE = "life.action"
 # 允许的长度档位。**不给自由文本**：否则模型会返回"中等偏长"这种没法用的值。
 LENGTHS = ("brief", "normal", "extended")
 
-CHOICE_PROMPT = """你在决定要不要回应一条消息。
-
-只输出一个 JSON 对象，不要有任何其他文字、不要 Markdown 代码块。字段：
-- "respond": true 或 false —— 要不要回应
-- "reason": 一句话说明为什么（中文，不超过 40 字）
-- "followup"（可选）：如果你这轮不回、但过一会儿想再提这件事，写
-  {"after_minutes": 分钟数, "goal": "想说什么"}；不想提就省略这个字段
-
-结合你的性格、此刻的处境和对话，决定现在是否想回应。
-"""
+CHOICE_PROMPT = (
+    "你在决定要不要回应一条消息。\n"
+    "结合你的性格、此刻的处境和对话，决定现在是否想回应。\n"
+    "只输出一个 JSON 对象，不要有任何其他文字、不要 Markdown 代码块。"
+    "写两个字段，respond（true 或 false）和 reason（一句中文，不超过 40 字）。\n"
+    "另有一个独立选择：你有没有打算过一会儿主动再联系对方？"
+    "如果你想应对方的请求或按自己的意愿稍后主动开口，才附加 followup 对象，"
+    "填 after_minutes（几分钟以后）和 goal（到时想主动说什么）。"
+    "仅想接着说话、等对方来找你或到此为止，请只填 respond 和 reason。\n"
+)
 
 GROUP_CHOICE_PROMPT = (
     '你在决定怎样参与本群交流。只输出一个 JSON 对象，"respond" 为是否发言的布尔值。'
@@ -590,7 +590,11 @@ def _describe(
         # 同样只陈述事实：要不要再说一句，由人设决定。
         parts.append(f"对话走向：{social_note}")
     if not ctx.is_group and ctx.quotes_work_invitation:
-        parts.append("对方在本私聊引用了你发出的作品邀请。")
+        parts.append(
+            "对方在本私聊引用了你发出的作品邀请。你是作者，读者说了什么以消息原话为准。"
+            "引用本身不能说明对方是否读过、想不想下次再聊。"
+            "你可以只接眼前这句话，另一次联系需要有具体打算，不要凭空编造共同经历。"
+        )
     parts.append(f"消息内容：{ctx.group_page or text[:DECISION_TEXT_LIMIT]}")
     return "\n".join(parts)
 
