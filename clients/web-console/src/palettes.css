@@ -1,0 +1,170 @@
+/* 配色同时用于页面与外观面板的小样。明暗模式只由根节点决定。 */
+:root,
+[data-palette='mist'] {
+  --paper: #f2f6f8;
+  --paper-raised: #fff;
+  --paper-elevated: #fff;
+  --paper-sunken: #e6edf1;
+  --paper-hover: #e9eff2;
+  --ink: #192c3a;
+  --ink-soft: #536674;
+  --ink-faint: #61727e;
+  --line: #dbe4ea;
+  --line-hairline: #e7edf0;
+  --line-strong: #c7d5de;
+  --accent: #266e83;
+  --accent-hover: #185769;
+  --accent-soft: #e2f0f3;
+  --accent-ink: #fff;
+  --user-bubble: #dcecf2;
+  --actor-bubble: var(--paper-elevated);
+  --control-bg: #fff;
+}
+
+:root[data-theme='dark'],
+[data-theme='dark'] [data-palette='mist'] {
+  --paper: #141a20;
+  --paper-elevated: #1d252d;
+  --paper-raised: #1d252d;
+  --paper-sunken: #2e373f;
+  --paper-hover: #283644;
+  --ink: #e4edf1;
+  --ink-soft: #b2c0cb;
+  --ink-faint: #9cabba;
+  --line: #36434d;
+  --line-hairline: #32414e;
+  --line-strong: #465863;
+  --accent: #8bcee0;
+  --accent-hover: #a4dfed;
+  --accent-soft: #273e46;
+  --accent-ink: #102a35;
+  --control-bg: #232e38;
+  --user-bubble: #263e4a;
+}
+
+[data-palette='paper'] {
+  --paper: #f5f2ec;
+  --paper-raised: #fbf9f4;
+  --paper-elevated: #fcfaf6;
+  --paper-sunken: #efe9de;
+  --paper-hover: #f3eee4;
+  --ink: #26221d;
+  --ink-soft: #5d564c;
+  --ink-faint: #756c5f;
+  --line: #e3dbcd;
+  --line-hairline: #ece6dc;
+  --line-strong: #d3c8b6;
+  --accent: #60694f;
+  --accent-hover: #555e45;
+  --accent-soft: #e7e6d6;
+  --accent-ink: #ffffff;
+  --user-bubble: #e9dfcd;
+  --control-bg: #fffdf8;
+  --paper-wash:
+    radial-gradient(1100px 700px at 12% -10%, rgb(232 219 195 / 55%), transparent 60%),
+    radial-gradient(900px 600px at 100% 0%, rgb(226 227 210 / 40%), transparent 55%);
+}
+
+[data-theme='dark'][data-palette='paper'],
+[data-theme='dark'] [data-palette='paper'] {
+  --paper: #141413;
+  --paper-raised: #1d1d1a;
+  --paper-elevated: #1b1b19;
+  --paper-sunken: #252522;
+  --paper-hover: #2d2c28;
+  --ink: #eeebe3;
+  --ink-soft: #b4afa2;
+  --ink-faint: #a1998a;
+  --line: #3c3b35;
+  --line-hairline: #31312d;
+  --line-strong: #514f46;
+  --accent: #95ad7e;
+  --accent-hover: #b3c7a0;
+  --accent-soft: #30372a;
+  --accent-ink: #131610;
+  --user-bubble: #2a2d24;
+  --control-bg: #252522;
+  --paper-wash: radial-gradient(1100px 700px at 12% -10%, rgb(149 173 126 / 7%), transparent 60%);
+}
+
+[data-palette='bamboo'] {
+  --paper: #f1f6f3;
+  --paper-raised: #ffffff;
+  --paper-elevated: #ffffff;
+  --paper-sunken: #e4eee8;
+  --paper-hover: #e9f2ed;
+  --ink: #17352d;
+  --ink-soft: #4e665d;
+  --ink-faint: #5e7269;
+  --line: #d7e5de;
+  --line-hairline: #e4eee9;
+  --line-strong: #bcd2c6;
+  --accent: #226c53;
+  --accent-hover: #14523c;
+  --accent-soft: #dcefe5;
+  --accent-ink: #ffffff;
+  --user-bubble: #d9eee4;
+  --control-bg: #ffffff;
+}
+
+[data-theme='dark'][data-palette='bamboo'],
+[data-theme='dark'] [data-palette='bamboo'] {
+  --paper: #101c19;
+  --paper-raised: #192923;
+  --paper-elevated: #192923;
+  --paper-sunken: #263b33;
+  --paper-hover: #24382f;
+  --ink: #e1eee8;
+  --ink-soft: #b4c8be;
+  --ink-faint: #9eb3a8;
+  --line: #334c40;
+  --line-hairline: #2c4037;
+  --line-strong: #456254;
+  --accent: #87d5ac;
+  --accent-hover: #acedca;
+  --accent-soft: #233f32;
+  --accent-ink: #0e2b21;
+  --user-bubble: #214537;
+  --control-bg: #1f312a;
+}
+
+[data-palette='iris'] {
+  --paper: #f5f4fa;
+  --paper-raised: #ffffff;
+  --paper-elevated: #ffffff;
+  --paper-sunken: #ebe8f4;
+  --paper-hover: #efedf7;
+  --ink: #2c2742;
+  --ink-soft: #635d79;
+  --ink-faint: #716986;
+  --line: #e2deed;
+  --line-hairline: #ece9f4;
+  --line-strong: #d1cbe1;
+  --accent: #6a54a0;
+  --accent-hover: #553e88;
+  --accent-soft: #ede8fa;
+  --accent-ink: #ffffff;
+  --user-bubble: #e8e2f6;
+  --control-bg: #ffffff;
+}
+
+[data-theme='dark'][data-palette='iris'],
+[data-theme='dark'] [data-palette='iris'] {
+  --paper: #1a1822;
+  --paper-raised: #242233;
+  --paper-elevated: #242233;
+  --paper-sunken: #342f47;
+  --paper-hover: #302c40;
+  --ink: #eeeaf9;
+  --ink-soft: #c4bed7;
+  --ink-faint: #a9a2c0;
+  --line: #443d58;
+  --line-hairline: #39334a;
+  --line-strong: #5d5475;
+  --accent: #c5b5f6;
+  --accent-hover: #d7cafb;
+  --accent-soft: #3a3251;
+  --accent-ink: #281f41;
+  --user-bubble: #393151;
+  --control-bg: #2d293e;
+}

@@ -1202,6 +1202,74 @@ it('系统概览在窄屏和桌面展示性能表，查看趋势后返回原筛�
   await region.getByRole('table', { name: '回复阶段耗时' }).waitFor();
 }, TIMEOUT);
 
+describe('侧栏外观', () => {
+  it('保留原来的夜间设置，配色独立切换、刷新后恢复，跟随系统只影响明暗', async ctx => {
+    if (skip(ctx)) return;
+    const page = await openSettings('/settings', { width: 1360, height: 860 }, '.settings-card');
+    await page.evaluate(() => localStorage.setItem('ling.theme', 'dark'));
+    await page.reload();
+    const root = page.locator('html');
+    const toggle = page.getByTestId('theme-toggle');
+    await toggle.click();
+    const panel = page.getByRole('dialog', { name: '外观' });
+    expect(await root.getAttribute('data-theme')).toBe('dark');
+    expect(await panel.getByRole('radio', { name: '夜间' }).isChecked()).toBe(true);
+
+    const colors = new Set<string>();
+    for (const mode of ['夜间', '浅色']) {
+      await panel.getByRole('radio', { name: mode }).check();
+      for (const palette of ['雾蓝', '暖纸', '青竹', '藤紫']) {
+        await panel.getByRole('radio', { name: palette }).check();
+        expect(await root.getAttribute('data-theme')).toBe(mode === '夜间' ? 'dark' : 'light');
+        const [paper, bar] = await page.evaluate(() => [
+          getComputedStyle(document.documentElement).getPropertyValue('--paper').trim(),
+          document.querySelector<HTMLMetaElement>('meta[name="theme-color"]')?.content,
+        ]);
+        expect(paper).toBeTruthy();
+        expect(bar).toBe(paper);
+        colors.add(paper!);
+      }
+    }
+    expect(colors.size).toBe(8);
+    await page.emulateMedia({ colorScheme: 'dark' });
+    expect(await root.getAttribute('data-theme')).toBe('light');
+    await panel.getByRole('radio', { name: '跟随系统' }).check();
+    expect(await root.getAttribute('data-theme')).toBe('dark');
+    await page.reload();
+    await toggle.waitFor();
+    expect(await toggle.innerText()).toContain('藤紫');
+    expect(await toggle.innerText()).toContain('跟随系统');
+    await page.emulateMedia({ colorScheme: 'light' });
+    await page.waitForFunction(() => document.documentElement.dataset.theme === 'light');
+    expect(await root.getAttribute('data-palette')).toBe('iris');
+  }, TIMEOUT);
+
+  it('手机上的配色支持键盘选择，先关外观，再关导航；无法存储时当前页仍可切换', async ctx => {
+    if (skip(ctx)) return;
+    const page = await openSettings('/settings', { width: 320, height: 720 }, '.settings-card');
+    await page.addInitScript(() => {
+      Object.defineProperty(window, 'localStorage', {
+        get() { throw new DOMException('不可用', 'SecurityError'); },
+      });
+    });
+    await page.reload();
+    await page.getByTestId('nav-open').click();
+    const drawer = page.getByTestId('nav-drawer');
+    await drawer.getByTestId('theme-toggle').click();
+    const panel = drawer.getByRole('dialog', { name: '外观' });
+    await panel.getByRole('radio', { name: '雾蓝' }).press('ArrowRight');
+    expect(await page.locator('html').getAttribute('data-palette')).toBe('paper');
+    await panel.getByRole('radio', { name: '夜间' }).check();
+    expect(await page.locator('html').getAttribute('data-theme')).toBe('dark');
+    expect(await panel.evaluate(el => el.scrollWidth <= el.clientWidth && el.getBoundingClientRect().right <= innerWidth)).toBe(true);
+    await page.keyboard.press('Escape');
+    await panel.waitFor({ state: 'hidden' });
+    expect(await drawer.isVisible()).toBe(true);
+    await page.keyboard.press('Escape');
+    await drawer.waitFor({ state: 'hidden' });
+  }, TIMEOUT);
+});
+
 describe('日常与系统导航', () => {
   for (const width of [1440, 375]) {
     it(`${width}：按旧名搜索、键盘直达和权限内排查`, async (ctx) => {

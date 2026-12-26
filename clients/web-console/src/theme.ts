@@ -1,100 +1,104 @@
-export type ThemeMode = 'light' | 'dark' | 'system';
-
 export const THEME_STORAGE_KEY = 'ling.theme';
+export const PALETTE_STORAGE_KEY = 'ling.palette';
 
+export const modes = { light: '浅色', dark: '夜间', system: '跟随系统' } as const;
+export const palettes = { mist: '雾蓝', paper: '暖纸', bamboo: '青竹', iris: '藤紫' } as const;
+export type ThemeMode = keyof typeof modes;
+export type Palette = keyof typeof palettes;
+interface Appearance { mode: ThemeMode; palette: Palette }
+
+const initial: Appearance = { mode: 'light', palette: 'mist' };
+let current = initial;
+const listeners = new Set<() => void>();
 const DARK_MEDIA_QUERY = '(prefers-color-scheme: dark)';
-const THEME_COLORS: Record<'light' | 'dark', string> = {
-  light: '#f2f6f8',
-  dark: '#141a20',
-};
 
-function isThemeMode(value: string | null): value is ThemeMode {
-  return value === 'light' || value === 'dark' || value === 'system';
+function read<T extends Record<string, string>>(name: string, options: T, fallback: keyof T): keyof T {
+  try {
+    const value = window.localStorage.getItem(name);
+    if (value && Object.hasOwn(options, value)) return value;
+  } catch {
+    // 存储受限时仍能在本页切换。
+  }
+  return fallback;
 }
 
 export function getStoredTheme(): ThemeMode {
-  try {
-    if (typeof window === 'undefined' || !window.localStorage) {
-      return 'light';
-    }
-    const raw = window.localStorage.getItem(THEME_STORAGE_KEY);
-    return isThemeMode(raw) ? raw : 'light';
-  } catch {
-    return 'light';
-  }
+  return read(THEME_STORAGE_KEY, modes, initial.mode);
+}
+
+function storedAppearance(): Appearance {
+  return { mode: getStoredTheme(), palette: read(PALETTE_STORAGE_KEY, palettes, initial.palette) };
 }
 
 export function resolveTheme(mode: ThemeMode): 'light' | 'dark' {
-  if (mode === 'dark') {
-    return 'dark';
-  }
-  if (mode === 'light') {
-    return 'light';
-  }
-  try {
-    if (typeof window !== 'undefined' && typeof window.matchMedia === 'function') {
-      return window.matchMedia(DARK_MEDIA_QUERY).matches ? 'dark' : 'light';
-    }
-  } catch {
-    // 忽略 matchMedia 不可用时的异常，回退浅色
-  }
-  return 'light';
+  if (mode !== 'system') return mode;
+  return typeof window !== 'undefined' && window.matchMedia?.(DARK_MEDIA_QUERY).matches ? 'dark' : 'light';
 }
 
-function applyResolvedTheme(resolved: 'light' | 'dark'): void {
-  if (typeof document === 'undefined') {
-    return;
-  }
-  const root = document.documentElement;
-  root.dataset.theme = resolved;
-  root.style.colorScheme = resolved;
-
-  const meta = document.querySelector<HTMLMetaElement>('meta[name="theme-color"]');
-  if (meta) {
-    meta.content = THEME_COLORS[resolved];
-  }
-}
-
-export function applyTheme(mode: ThemeMode): 'light' | 'dark' {
-  try {
-    if (typeof window !== 'undefined' && window.localStorage) {
-      window.localStorage.setItem(THEME_STORAGE_KEY, mode);
-    }
-  } catch {
-    // 隐私模式或存储受限时仍继续更新当前会话主题
-  }
+function renderTheme({ mode, palette }: Appearance) {
   const resolved = resolveTheme(mode);
-  applyResolvedTheme(resolved);
+  if (typeof document !== 'undefined') {
+    const root = document.documentElement;
+    root.dataset.theme = resolved;
+    root.dataset.palette = palette;
+    root.style.colorScheme = resolved;
+    const meta = document.querySelector<HTMLMetaElement>('meta[name="theme-color"]');
+    // 浏览器栏与页面使用同一份色值。
+    if (meta) meta.content = getComputedStyle(root).getPropertyValue('--paper').trim();
+  }
   return resolved;
 }
 
-export function initTheme(): () => void {
-  applyResolvedTheme(resolveTheme(getStoredTheme()));
+function update(next: Appearance) {
+  current = next;
+  const resolved = renderTheme(next);
+  listeners.forEach(notify => notify());
+  return resolved;
+}
 
-  if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') {
-    return () => undefined;
+export const appearanceStore = {
+  getSnapshot: () => current,
+  getServerSnapshot: () => initial,
+  subscribe(notify: () => void) {
+    listeners.add(notify);
+    return () => { listeners.delete(notify); };
+  },
+};
+
+function store(key: string, value: string) {
+  try {
+    window.localStorage.setItem(key, value);
+  } catch {
+    // 本次会话继续使用选中的样式。
   }
+}
 
-  const mql = window.matchMedia(DARK_MEDIA_QUERY);
-  const handleChange = () => {
-    if (getStoredTheme() === 'system') {
-      applyResolvedTheme(mql.matches ? 'dark' : 'light');
+export function applyTheme(mode: ThemeMode) {
+  store(THEME_STORAGE_KEY, mode);
+  return update({ ...current, mode });
+}
+
+export function applyPalette(palette: Palette) {
+  store(PALETTE_STORAGE_KEY, palette);
+  update({ ...current, palette });
+}
+
+export function initTheme(): () => void {
+  update(storedAppearance());
+  if (typeof window === 'undefined') return () => {};
+  const media = window.matchMedia?.(DARK_MEDIA_QUERY);
+  const handleSystem = () => {
+    if (current.mode === 'system') renderTheme(current);
+  };
+  const handleStorage = (event: StorageEvent) => {
+    if (event.key === null || event.key === THEME_STORAGE_KEY || event.key === PALETTE_STORAGE_KEY) {
+      update(storedAppearance());
     }
   };
-
-  if (typeof mql.addEventListener === 'function') {
-    mql.addEventListener('change', handleChange);
-    return () => {
-      mql.removeEventListener('change', handleChange);
-    };
-  }
-
-  if (typeof mql.addListener === 'function') {
-    mql.addListener(handleChange);
-    return () => {
-      mql.removeListener(handleChange);
-    };
-  }
-
-  return () => undefined;
+  window.addEventListener('storage', handleStorage);
+  media?.addEventListener('change', handleSystem);
+  return () => {
+    window.removeEventListener('storage', handleStorage);
+    media?.removeEventListener('change', handleSystem);
+  };
 }

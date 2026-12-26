@@ -17,6 +17,8 @@
       (function () {
         try {
           var mode = localStorage.getItem('ling.theme');
+          var palette = localStorage.getItem('ling.palette');
+          if (palette) document.documentElement.dataset.palette = palette;
           var dark =
             mode === 'dark' ||
             (mode === 'system' &&

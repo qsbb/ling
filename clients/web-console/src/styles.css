@@ -1,22 +1,6 @@
-/* 浅色与深色共用语义色。专属视图可在自己的容器中覆盖。 */
+@import './palettes.css';
+
 :root {
-  --paper: #f2f6f8;
-  --paper-raised: #fff;
-  --paper-elevated: #fff;
-  --paper-sunken: #e6edf1;
-  --paper-hover: #e9eff2;
-  --ink: #192c3a;
-  --ink-soft: #536674;
-  --ink-faint: #61727e;
-  --line: #dbe4ea;
-  --line-hairline: #e7edf0;
-  --line-strong: #c7d5de;
-  --accent: #266e83;
-  --accent-hover: #185769;
-  --accent-soft: #e2f0f3;
-  --accent-ink: #fff;
-  --user-bubble: #dcecf2;
-  --actor-bubble: var(--paper-elevated);
   --danger: #a63932;
   --danger-soft: #fbe9e8;
   --ok: #376a50;
@@ -27,7 +11,6 @@
   --shadow-card: 0 2px 4px rgb(26 56 75 / 4%);
   --control-height: 38px;
   --control-radius: 9px;
-  --control-bg: #fff;
   --focus-ring: color-mix(in srgb, var(--accent) 16%, transparent);
   --radius-lg: 18px;
   --radius-md: 12px;
@@ -55,6 +38,7 @@ body,
 body {
   margin: 0;
   background: var(--paper);
+  background-image: var(--paper-wash, none);
   color: var(--ink);
   font-family: var(--font-ui);
   font-size: 15px;
@@ -3663,23 +3647,6 @@ button {
 
 /* 夜间模式 */
 :root[data-theme='dark'] {
-  --paper: #141a20;
-  --paper-elevated: #1d252d;
-  --paper-raised: #1d252d;
-  --paper-sunken: #2e373f;
-  --paper-hover: #283644;
-  --ink: #e4edf1;
-  --ink-soft: #b2c0cb;
-  --ink-faint: #9cabba;
-  --line: #36434d;
-  --line-hairline: #32414e;
-  --line-strong: #465863;
-  --accent: #8bcee0;
-  --accent-hover: #a4dfed;
-  --accent-soft: #273e46;
-  --accent-ink: #102a35;
-  --control-bg: #232e38;
-  --user-bubble: #263e4a;
   --ok: #78c28a;
   --ok-soft: rgba(120, 194, 138, 0.14);
   --warn: #e0a85c;
