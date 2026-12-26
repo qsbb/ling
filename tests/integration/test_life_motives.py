@@ -80,6 +80,22 @@ async def test_gap_explains_only_executable_choices_with_the_current_targets(log
     assert set(await _visible(logged_in)) == {SECOND}
 
 
+async def test_missing_motive_projection_keeps_private_reflection_available(motive_gap, route, monkeypatch):
+    from ling.kernel import life_motives
+
+    # A conflicting source version can exclude the whole set of motives.
+    async def excluded(*args, **kwargs):
+        return life_motives.MotiveProjection()
+
+    monkeypatch.setattr(life_motives, "read_motive_projection", excluded)
+    wire = await motive_gap({"decision": "keep", "basis": [], "note": FIRST})
+    packet = json.loads(route.last_observation)
+    assert "keep" in packet["allowed"] and "remember_motive" not in packet["allowed"]
+    assert "tension" not in wire
+    await motive_gap({"decision": "pass", "basis": []})
+    assert json.loads(route.last_observation)["previous"][0]["text"] == FIRST
+
+
 async def test_can_keep_a_new_motive_after_24_and_only_project_a_selection(logged_in, motive_gap, route):
     from ling.domains.understanding import motives
 

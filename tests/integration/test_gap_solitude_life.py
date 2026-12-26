@@ -101,6 +101,26 @@ async def test_two_days_keep_and_choose_real_private_work(logged_in, gap, route)
         assert await db.scalar(select(func.count(SelfExperienceRow.id))) == 1
 
 
+async def test_repeated_or_oversized_thoughts_do_not_replace_the_record(logged_in, gap, route):
+    _desk(logged_in)
+    await gap({"decision": "keep", "basis": [], "note": NOTE})
+    first = (await logged_in.client.get(REFLECTION)).json()
+    assert first["text"] == NOTE
+    for answer in (
+        {"decision": "pass", "basis": []},
+        {"decision": "revise", "ref": "n1", "basis": ["n1"], "note": NOTE},
+        {"decision": "revise", "ref": "n1", "basis": ["n1"], "note": "雨" * 321},
+    ):
+        route.now += timedelta(days=1)
+        await gap(answer)
+        assert (await logged_in.client.get(REFLECTION)).json() == first
+    route.now += timedelta(days=1)
+    changed = "我想把雨停后的声音留给结尾。"
+    await gap({"decision": "revise", "ref": "n1", "basis": ["n1"], "note": changed})
+    current = (await logged_in.client.get(REFLECTION)).json()
+    assert current["text"] == changed and current["activity_id"] != first["activity_id"]
+
+
 async def test_actual_displayed_source_revoked_during_decision_invalidates_empty_basis(logged_in, gap, route):
     client = logged_in.client
     body = {"key": "rain-fact", "text": "新测试托盘上传来第二次雨声。"}
