@@ -176,6 +176,21 @@ export function isActivityRecord(fact: LifeTimelineFact): boolean {
   return fact.evidence_kind !== 'clock_only';
 }
 
+export function simulatedName(fact?: LifeTimelineFact | null) {
+  if (!fact || !['simulating', 'simulated'].includes(fact.schedule_outcome ?? '')) return null;
+  return fact.simulation_name?.trim() || null;
+}
+
+/** 已吃喝的时刻属于那一次动作，不能延长到整个活动时段。 */
+export function bodyActions(fact: LifeTimelineFact | null | undefined, owner: boolean, now: Date) {
+  if (!owner || !fact || !['simulating', 'simulated'].includes(fact.schedule_outcome ?? '')) return [];
+  return (fact.body_actions ?? []).filter(item => {
+    const instant = Date.parse(item.occurred_at);
+    return item.description && instant <= now.getTime() && fact.started_at && instant >= Date.parse(fact.started_at)
+      && (!fact.ended_at || instant <= Date.parse(fact.ended_at));
+  });
+}
+
 export interface DayRecord {
   fact: LifeTimelineFact;
   segmentId: string | null;
@@ -364,7 +379,7 @@ export function evidenceLabel(evidenceKind: string): string {
     case 'observed':
       return '做过';
     case 'simulated_outcome':
-      return '模拟活动已完成';
+      return '模拟活动已结束';
     case 'user_confirmed':
       return '做过（你确认过）';
     default:
@@ -383,7 +398,7 @@ export function scheduleOutcomeLabel(
     case 'elapsed': return '时段已过，执行未确认';
     case 'delegated': return '另选了行动，结果另记';
     case 'unverified': return '进度待核实';
-    case 'simulated': return '模拟活动已完成';
+    case 'simulated': return '模拟活动已结束';
     default: return null;
   }
 }

@@ -1,9 +1,10 @@
+import { Fragment } from 'react';
 import { activeBodyRest, eventTime, isResting, planTitle, restByItem, restSummary } from '../life/restModel';
 import { RestLines } from './RestLines';
 import type { CalendarDay } from '../life/calendarModel';
 import {
   activityProgress, activitySegments, dayActivities, factOriginLabel, factStateLabel, formatFullDayTimeInZone,
-  isActivityRecord, segmentEmptyText, showSimulationOrigin,
+  bodyActions, isActivityRecord, segmentEmptyText, showSimulationOrigin, simulatedName,
 } from '../life/timelineModel';
 import { useTimelineClock } from '../life/useTimelineClock';
 import type { ActivityResponse, LifeTimelineOut, LifeTimelineSegment } from '../types';
@@ -133,7 +134,10 @@ export function LifeDay({
     && (!fallbackCurrent.started_at || Date.parse(fallbackCurrent.started_at) <= at.getTime())
     && (!fallbackCurrent.ended_at || Date.parse(fallbackCurrent.ended_at) > at.getTime()) ? fallbackCurrent : null;
   const headlineKind = scene ? scene.kind : fallbackScene ? fallbackScene.kind : null;
-  const headlineName = activityName(headlineKind);
+  const lastAction = bodyActions(scene, owner, at).at(-1);
+  const headlineName = simulatedName(scene) ?? activityName(headlineKind);
+  const liveTitle = headlineName === '活动记录' ? '有活动进行中'
+    : /活动$|事务$|安排$/.test(headlineName) ? '正在进行' + headlineName : '正在' + headlineName;
   const headlineStart = scene ? scene.started_at : fallbackScene ? fallbackScene.started_at : null;
   const headlineUntil = scene ? scene.scene_valid_until : null;
   const origin = scene?.origin ?? fallbackScene?.origin;
@@ -142,8 +146,11 @@ export function LifeDay({
   const next = timeline ? nextPlannedSegment(timeline.segments, at, merged?.bySegment, periods) : null;
   const prepare = preparations.find(item => Date.parse(item.start) > at.getTime() &&
     (!next || Date.parse(item.prepare) < Date.parse(next.display_start_at)));
-  // 只数不列：内容由完整安排里那一处承担（见下面的渲染注释）。
-  const recentCount = (merged?.records.filter(record => !isLiveNow(record.fact, at)).length ?? 0)
+  // 同一活动可以有多次动作回执。逐次计数，不再重复计算外层活动。
+  const recentCount = (merged?.records.reduce((total, {fact}) => {
+    const actions = bodyActions(fact, owner, at);
+    return total + (actions.length || (isLiveNow(fact, at) ? 0 : 1));
+  }, 0) ?? 0)
     + restsToday.filter(p => !isResting(p, at)).length;
   const intents = timeline?.intents ?? [];
 
@@ -155,7 +162,9 @@ export function LifeDay({
         data-activity={actualRest ? actualRest.mode : headlineKind ? 'running' : 'unknown'}
       >
         <div className="life-hero__copy">
-          <div className="life-hero__eyebrow"><span className="life-hero__dot" />此刻的她</div>
+          <div className="life-hero__eyebrow"><span className="life-hero__dot" />
+            {!actualRest && lastAction ? '最近的动作' : '此刻的她'}
+          </div>
           {actualRest ? (
             <>
               <h2 data-testid="life-now-headline">{actualRest.mode === 'sleep' ? '正在睡觉' : '正在小休'}</h2>
@@ -168,16 +177,16 @@ export function LifeDay({
           ) : headlineKind ? (
             <>
               <h2 data-testid="life-now-headline">
-                {headlineName === '活动记录' ? '有活动进行中' : `正在${headlineName}`}
+                {lastAction?.description ?? liveTitle}
               </h2>
               <div className="life-hero__meta" data-testid="life-now-basis">
                 {origin ? <span>{factOriginLabel(origin)}</span> : null}
-                {headlineStart ? (
+                {lastAction ? <span>{eventTime(lastAction.occurred_at, zone, day)}</span> : headlineStart ? (
                   <span>
                     {eventTime(headlineStart, zone, day)} 起
                   </span>
                 ) : null}
-                {headlineUntil ? (
+                {headlineUntil && !lastAction ? (
                   <span>情景有效至 {eventTime(headlineUntil, zone, day)}</span>
                 ) : null}
               </div>
@@ -244,11 +253,15 @@ export function LifeDay({
                 const progress = latest && !night && (!rests.length || isActivityRecord(latest.fact)) ? latest : null;
                 // 步骤只说明该步骤的进展，不能拿它的起止替代整件事。
                 const record = progress && !progress.step && isActivityRecord(progress.fact) ? progress.fact : null;
+                const actions = bodyActions(record, owner, at);
+                const firstAction = actions[0];
+                const observed = firstAction?.description ?? (rests.length ? null : simulatedName(record));
+                const displayTitle = observed ?? title;
                 const started = record?.started_at && Date.parse(record.started_at) <= at.getTime()
                   ? eventTime(record.started_at, zone, day) : '';
                 const ended = started && record?.ended_at && Date.parse(record.ended_at) <= at.getTime()
                   ? eventTime(record.ended_at, zone, day) : '';
-                const phase = episode ? isResting(episode, at) ? 'now' : 'past'
+                const phase = firstAction ? 'past' : episode ? isResting(episode, at) ? 'now' : 'past'
                   : record && started ? isLiveNow(record, at) ? 'now' : 'past' : dayPhase(segment, at);
                 const status = night ? owner && unrecorded && '暂无休息记录'
                   : !progress && !rests.length && (phase === 'now' ? '当前计划' : phase === 'past' ? '原计划' : '');
@@ -256,7 +269,8 @@ export function LifeDay({
                   <li key={segment.segment_id} data-phase={phase} data-testid={`life-plan-${segment.segment_id}`}
                     data-latest={segment.plan_day === timeline.action?.plan_day && segment.source === 'model'
                       && segment.revision === timeline.revision}>
-                    <time>{times ? times.start : started || (segment.continues_from_previous_day
+                    <time>{firstAction ? eventTime(firstAction.occurred_at, zone, day)
+                      : times ? times.start : started || (segment.continues_from_previous_day
                       ? <>前一天<br />{formatInZone(segment.start_at, zone)}</>
                       : formatInZone(segment.display_start_at, zone))}</time>
                     <span className="life-day-list__line"><i /></span>
@@ -264,20 +278,20 @@ export function LifeDay({
                       <div className="life-plan-copy">
                         {onInspect ? <button type="button" className="life-plan-link"
                           onClick={() => onInspect(segment.segment_id)}>
-                          <strong>{title}</strong>
+                          <strong>{displayTitle}</strong>
                           <span aria-hidden="true">›</span>
-                        </button> : <strong>{title}</strong>}
-                        {progress && <span className="life-plan-status">
+                        </button> : <strong>{displayTitle}</strong>}
+                        {firstAction ? <span className="life-plan-status">模拟记录</span> : progress && <span className="life-plan-status">
                           {progress.step && '步骤 · '}
                           {showSimulationOrigin(progress.fact) && '模拟 · '}
                           {factStateLabel(progress.fact, at, progress.segment.end_at)}
                         </span>}
                         {status && <span className="life-plan-status">{status}</span>}
                         {times && <span className="life-plan-status">{times.finish}</span>}
-                        {!night && segment.detail && <p className="life-plan-detail">{segment.detail}</p>}
+                        {!night && !observed && segment.detail && <p className="life-plan-detail">{segment.detail}</p>}
                         <RestLines periods={others} earlier={!!episode} now={at} zone={zone} day={day} />
                       </div>
-                      {ended ? <span>至 {ended}</span> : !started && !times && (
+                      {ended && !actions.length ? <span>至 {ended}</span> : !started && !times && (
                         <span>{progress && '原定'}{segment.continues_next_day
                           ? `至次日 ${formatInZone(segment.end_at, zone)}`
                           : segment.display_end_at === timeline.display_window_end_at
@@ -285,16 +299,16 @@ export function LifeDay({
                             : `至 ${formatInZone(segment.display_end_at, zone)}`}</span>
                       )}
                     </div>
+                    {actions.slice(1).map((action,i) => <Fragment key={i}>
+                      <time>{eventTime(action.occurred_at, zone, day)}</time>
+                      <span className="life-day-list__line"><i /></span>
+                      <div><strong>{action.description}</strong></div>
+                    </Fragment>)}
                   </li>
                 );
               })}
             </ol>
           )}
-          {/*
-            这里**不再列一遍活动**。首屏曾经单独渲染「今天留下的片段」，与时间线
-            段内那一份、右列那一份各说一次，同一条活动在页面上出现三回。
-            现在首屏只给出"今天留下了几条"这个计数，内容留给完整安排里的那唯一一处。
-          */}
           {recentCount > 0 && timeline ? (
             <p className="life-happened-count" data-testid="life-happened">
               今日活动记录 {recentCount} 条

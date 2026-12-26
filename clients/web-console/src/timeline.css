@@ -740,6 +740,14 @@
  * 再谈证据。所以它排第一、用正文色；证据与来源退到后面。
  */
 
+.tl-fact__actions {
+  flex-basis: 100%;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 3px 14px;
+  font-variant-numeric: tabular-nums;
+}
+
 .tl-fact__name {
   flex: none;
   color: var(--ink);

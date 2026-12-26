@@ -187,13 +187,13 @@ it('撤回非睡眠动作后不沿用模拟完成凭据', async () => {
   state.hasVoice = true;
   state.activity = 'simulated';
   await open();
-  expect(todayText()).toContain('模拟活动已完成');
+  expect(todayText()).toContain('模拟活动已结束');
   await click('模拟身体与感受');
   await click(/哼唱/);
   await click('撤回记录');
   await click('确认撤回这次记录');
   expect(todayText()).toContain('进度待核实');
-  expect(track()).not.toContain('模拟活动已完成');
+  expect(track()).not.toContain('模拟活动已结束');
 });
 
 it('普通活动跨过结束和情景边界时读取真实结果，同一时刻读一次', async () => {
@@ -204,7 +204,7 @@ it('普通活动跨过结束和情景边界时读取真实结果，同一时刻�
   expect(todayText()).toContain('进行中');
   state.activity = 'simulated';
   await advance(60_010);
-  expect(todayText()).toContain('模拟活动已完成');
+  expect(todayText()).toContain('模拟活动已结束');
   expect(reads).toEqual([day,day]);
   expect(state.calls).toBe(1);
 });
@@ -367,7 +367,7 @@ it('首次读取跨活动结束边界，按后来记录更新一次', async () =
   release();
   await advance();
   expect(reads).toEqual([day,day]);
-  expect(todayText()).toContain('模拟活动已完成');
+  expect(todayText()).toContain('模拟活动已结束');
 });
 
 it('月历保存后的响应晚到，不覆盖较新的活动进展', async () => {
@@ -387,10 +387,10 @@ it('月历保存后的响应晚到，不覆盖较新的活动进展', async () =
   state.defer = null;
   state.activity = 'simulated';
   await advance(60_010);
-  expect(todayText()).toContain('模拟活动已完成');
+  expect(todayText()).toContain('模拟活动已结束');
   release();
   await advance();
-  expect(todayText()).toContain('模拟活动已完成');
+  expect(todayText()).toContain('模拟活动已结束');
   expect(reads).toHaveLength(3);
 });
 

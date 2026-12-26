@@ -18,6 +18,8 @@ import {
   activityName,
   activityProgress,
   activitySegments,
+  bodyActions,
+  simulatedName,
   recordsForDisplay,
   buildSegmentTree,
   dayActivities,
@@ -153,6 +155,7 @@ export type {
 };
 
 interface RecordRowProps {
+  owner?: boolean;
   record: DayRecord;
   now: Date;
   timeZone: string;
@@ -162,7 +165,7 @@ interface RecordRowProps {
   planEnd?: string;
 }
 
-export function RecordRow({ record, now, timeZone, timeline, loose = false, testIdPrefix, planEnd }: RecordRowProps) {
+export function RecordRow({ record, now, timeZone, timeline, loose = false, testIdPrefix, planEnd, owner = false }: RecordRowProps) {
   const fact = record.fact;
   if (!isActivityRecord(fact)) {
     return <li className="tl-check" data-testid={`tl-check-${fact.activity_id}`}>
@@ -170,6 +173,7 @@ export function RecordRow({ record, now, timeZone, timeline, loose = false, test
     </li>;
   }
   const live = isLiveNow(fact, now);
+  const actions = bodyActions(fact, owner, now);
   const visible = visibleRange(fact, timeline);
   const day = formatFullDayTimeInZone(timeline.display_window_start_at, timeZone).slice(0, 10);
   const shown = fact.started_at && !fact.ended_at
@@ -187,10 +191,14 @@ export function RecordRow({ record, now, timeZone, timeline, loose = false, test
       data-state={fact.state}
       data-origin={fact.origin}
     >
-      <span className="tl-fact__name">{activityName(fact.kind)}</span>
+      {actions.length ? <span className="tl-fact__actions">{actions.map((action, i) =>
+        <span className="tl-fact__name" key={i}>
+          {eventTime(action.occurred_at, timeZone, day)} {action.description}
+        </span>
+      )}</span> : <span className="tl-fact__name">{simulatedName(fact) ?? activityName(fact.kind)}</span>}
       <span className="tl-fact__label">{factStateLabel(fact, now)}</span>
       <span className="tl-fact__time">
-        {shown}
+        {actions.length ? '活动时段 ' : ''}{shown}
         {visible.crossesForward ? ' · 跨到次日' : ''}
         {visible.crossesBackward ? ' · 从前一天延续' : ''}
       </span>
@@ -207,12 +215,13 @@ export function RecordRow({ record, now, timeZone, timeline, loose = false, test
 }
 
 function SegmentFacts({
-  records, planEnd,
+  records, planEnd, owner,
   now,
   timeZone,
   timeline,
 }: {
   records: readonly DayRecord[];
+  owner: boolean;
   planEnd: string;
   now: Date;
   timeZone: string;
@@ -224,6 +233,7 @@ function SegmentFacts({
       {records.map((record) => (
         <RecordRow
           key={record.fact.activity_id}
+          owner={owner}
           record={record}
           now={now}
           timeZone={timeZone}
@@ -329,6 +339,7 @@ function SegmentRow({ node, owner, rests, depth, bySegment, now, timeZone, timel
               <span>{isCollapsed ? '展开步骤' : '收起步骤'}</span>
             </button>
           ) : null}
+          {ownFacts.some(record => simulatedName(record.fact)) && <span className="tl-seg__tag">原计划</span>}
           <span className="tl-seg__title">{title}</span>
           {tag && tag !== title ? <span className="tl-seg__tag">{tag}</span> : null}
           {status && <span className={highlighted ? 'tl-seg__now' : 'tl-seg__history'}>{status}</span>}
@@ -351,7 +362,7 @@ function SegmentRow({ node, owner, rests, depth, bySegment, now, timeZone, timel
         {segment.managed_by === 'calendar' ? onCalendar &&
           <button type="button" className="link-button tl-manage" onClick={onCalendar}>在月历中查看</button>
           : segmentAction?.(segment)}
-        <SegmentFacts records={ownFacts} planEnd={segment.end_at} now={now} timeZone={timeZone} timeline={timeline} />
+        <SegmentFacts records={ownFacts} owner={owner} planEnd={segment.end_at} now={now} timeZone={timeZone} timeline={timeline} />
         {segment.continues_next_day ? (
           <span className="tl-seg__edge tl-seg__edge--next" data-testid="tl-continues-next">
             → 次日
@@ -730,6 +741,7 @@ export function LifeTimeline({ timeline, now, defaultCollapsed, onRetry, ...link
                     {merged.loose.map((record) => (
                       <RecordRow
                         key={record.fact.activity_id}
+                        owner={links.owner}
                         record={record}
                         now={at}
                         timeZone={timeZone}

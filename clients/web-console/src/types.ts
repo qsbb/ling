@@ -2100,6 +2100,9 @@ export interface LifeTimelineSegment {
  * 此刻情景状态 unknown（过期或未提交），不要读成"她还在做"。
  */
 export interface LifeTimelineFact {
+  /** 已绑定的模拟活动类别。身体动作仅在主人的实际记录里展开。 */
+  simulation_name?: string | null;
+  body_actions?: {occurred_at:string; description:string}[];
   /** 只在双方都可见时关联，时间重叠不代表执行了计划。 */
   schedule_segment_id?: string | null;
   schedule_outcome?: 'pending' | 'elapsed' | 'skipped' | 'delegated' | 'simulating' | 'simulated' | 'unverified' | null;

@@ -130,7 +130,7 @@ describe('LifeNowPage unified tabs and single h1', () => {
     fireEvent.click(screen.getByText('更多生活记录'));
     await screen.findByRole('heading', { name: '活动记录' });
     expect(screen.getByText('进度待核实')).toBeTruthy();
-    expect(screen.getByText('模拟活动已完成')).toBeTruthy();
+    expect(screen.getByText('模拟活动已结束')).toBeTruthy();
     if (owner) {
       await screen.findByRole('region', { name: '方向' });
       await waitFor(() => expect(goalCalls).toBe(1));

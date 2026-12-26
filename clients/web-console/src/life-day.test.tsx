@@ -521,10 +521,10 @@ describe('每日日程按事情聚合', () => {
     const day = {...timeline, facts: [item]};
     const html = renderToStaticMarkup(h(LifeDay, { timeline: day, now }));
     expect(html).toContain(label);
-    expect(html).not.toMatch(/正在写作|活动记录 1 条|模拟活动已完成/);
+    expect(html).not.toMatch(/正在写作|活动记录 1 条|模拟活动已结束/);
     const track = renderToStaticMarkup(h(LifeTimeline, {timeline: day, now}));
     expect(track).toContain(label);
-    expect(track).not.toMatch(/08:23|模拟活动已完成/);
+    expect(track).not.toMatch(/08:23|模拟活动已结束/);
   });
 
   it('下一步尚未选择时，今天保留已有的实际进展', () => {
@@ -656,6 +656,58 @@ describe('休息事实和原计划', () => {
     }
   });
 
+  it('实际散步和原先想看水鸟分开，隐藏早先的意愿不会改写原题', () => {
+    const plan = {...night, title:'打算沿河堤慢走看水鸟', anchor_kind:'', detail:'可能走到桥边'};
+    const done = fact({activity_id:'walk', schedule_segment_id:plan.segment_id, schedule_outcome:'simulated',
+      kind:'walk', state:'completed', origin:'simulated', evidence_kind:'simulated_outcome', simulation_name:'散步',
+      started_at:'2026-11-08T00:02:00Z', ended_at:'2026-11-08T00:09:00Z'});
+    const [today, track] = render([plan],now,true,[done]);
+    expect(today).toContain('<strong>散步</strong>');
+    expect(today).not.toMatch(/打算|水鸟|桥边|已完成/);
+    expect(track).toContain(plan.title);
+    expect(track).toContain(plan.detail);
+    for (const page of [today,track]) {
+      expect(page).toContain('模拟活动已结束');
+      expect(page).not.toContain('看到了水鸟');
+    }
+  });
+
+  it('原定吃早餐，实际只喝了水，不能把动作延续到时段结束或写成吃完了', () => {
+    const plan = {...night, title:'打算吃早餐', detail:null, anchor_kind:''};
+    const water = {description:'喝了水', occurred_at:'2026-11-08T00:05:00Z'};
+    const food = {description:'吃了一部分', occurred_at:'2026-11-08T00:08:00Z'};
+    const active = fact({activity_id:'b', schedule_segment_id:plan.segment_id, schedule_outcome:'simulating',
+      kind:'meal', state:'running', origin:'simulated', evidence_kind:'clock_only', simulation_name:'日常活动',
+      started_at:'2026-11-08T00:02:00Z', ended_at:null, scene_valid_until:'2026-11-08T00:15:00Z',
+      body_actions:[water]});
+    const [today, track] = render([plan],now,true,[active]);
+    for (const html of [today, track]) {
+      expect(html).toContain('喝了水');
+      expect(html).toContain('08:05');
+      expect(html).not.toMatch(/正在吃饭|正在喝水|吃了一部分|吃完|已完成/);
+    }
+    expect(today).not.toContain('<strong>打算吃早餐</strong>');
+    expect(today).toContain('模拟记录');
+    expect(today).not.toContain('进行中');
+    expect(today).toContain('今日活动记录 1 条');
+    const done = {...active, state:'completed', schedule_outcome:'simulated' as const, scene_valid_until:null,
+      ended_at:'2026-11-08T00:09:00Z', evidence_kind:'simulated_outcome', body_actions:[water,food]};
+    const recorded = render([plan],now,true,[done]);
+    expect(recorded[0]).toContain('<time>08:08</time>');
+    expect(recorded[0]).toContain('今日活动记录 2 条');
+    expect(recorded[1]).toContain('模拟活动已结束');
+    for (const html of recorded) {
+      expect(html).toContain('喝了水');
+      expect(html).toContain('吃了一部分');
+      expect(html).toContain('08:08');
+      expect(html).not.toMatch(/吃过早餐|正在吃饭|吃完|已完成/);
+    }
+    for (const html of render([plan],now,false,[done])) expect(html).not.toMatch(/喝了水|吃了一部分|08:05|08:08/);
+    for (const html of render([plan],now,true,[{...done, schedule_outcome:'unverified'}])) {
+      expect(html).not.toMatch(/喝了水|吃了一部分|模拟活动已结束/);
+    }
+  });
+
   it('新旧模拟结果只标一次来源，保留真实起止', () => {
     const item = {...night, title:'校对短篇', anchor_kind:'', detail:null};
     for (const schedule_outcome of [null, 'simulated'] as const) {
@@ -663,7 +715,7 @@ describe('休息事实和原计划', () => {
         kind:'writing', state:'completed', origin:'simulated', evidence_kind:'simulated_outcome',
         started_at:'2026-11-08T00:02:00Z', ended_at:'2026-11-08T00:09:00Z'});
       for (const html of render([item],now,true,[finished])) {
-        expect(html).toContain('模拟活动已完成');
+        expect(html).toContain('模拟活动已结束');
         expect(html).not.toMatch(/模拟 · |模拟日常|当前计划/);
         expect(html).toContain('08:02');
         expect(html).toContain('08:09');
