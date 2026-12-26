@@ -681,21 +681,23 @@ async def get_dashboard(
         空态与故障必须分开：从没看过手机（没有记录）是**事实**，返回 empty；
         读取出错由 `_guard` 标成 unavailable。两者在界面上长得不一样。
         """
-        view = await PhoneService(session, actor_id=actor_id).current()
-        # 「下次什么时候看手机」由日程决定（在忙拉长、睡着不排）。日程是**上游**：
-        # 还没生成 / 生成失败 / 读不到时，用本域自己的默认节奏跑这一次，
-        # 并在 `fallback` 里说清"这次用了默认值，因为……"。见 `domains/fallback.py`。
+        from ling.kernel.attention_state import AttentionNow, current_attention
+
+        service = PhoneService(session, actor_id=actor_id)
+        view = await service.current()
+        # 只有主人可用完整占用推算间隔。其他受众仅从可见计划推算，空态也一样。
         schedule = await get_actor_day()
         dependency = schedule_dependency(schedule.value, now=snapshot_moment)
         if schedule.state is not DependencyState.ready:
             dependency = DependencyValue(
                 state=schedule.state, upstream="schedule", reason=schedule.reason,
             )
-        interval = PhoneService(session, actor_id=actor_id).interval_from_schedule(dependency)
+        is_owner = await can_view_calendar()
+        attention = await current_attention(session, actor_id, snapshot_moment) if is_owner else AttentionNow()
+        interval = attention.phone_interval(service, dependency)
         fallback = _fallback_payload(interval.notice())
         # 已登记的下一次时间可能由私密日程推导，手机状态表不存该决定的来源。
         # 非主人只能看到按自己可见时段推算的间隔，空态也不能透露是否存在私密排程。
-        is_owner = await can_view_calendar()
         next_look_at = view.next_look_at if is_owner else None
         never_looked = (
             view.last_looked_at is None

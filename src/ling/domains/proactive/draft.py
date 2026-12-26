@@ -335,6 +335,7 @@ async def choose_contact(
     *, opportunity: ProactiveOpportunity, persona: str, router, config,
     reader: dict[str, object] | None = None, recheck: Callable[[], Awaitable[None]] | None = None,
     conversation: dict[str, object] | None = None,
+    attention: dict[str, object] | None = None,
 ) -> ContactChoice | datetime | None:
     """Ask about this opportunity before spending a call on its wording."""
     said_at = None
@@ -364,6 +365,9 @@ async def choose_contact(
             "只输出这三个词中的一个。\n\n角色设定\n" + persona
         )
         occasion = f"本次联系的缘由\n{opportunity.reason}"
+    if attention:
+        system += "\n只在决定能否切换时参考眼前的占用、等待和停点。正在等设备时也可以做别的事。"
+        occasion += "\n" + json.dumps(attention, ensure_ascii=False)
     parts: list[str] = []
     ended = False
     try:

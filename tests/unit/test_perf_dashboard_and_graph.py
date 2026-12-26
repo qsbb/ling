@@ -64,8 +64,11 @@ def _patch_dashboard_services(
     channel_fn: Any = None,
 ) -> None:
     """Stub out DB-backed services so get_dashboard() runs as a pure unit test."""
+    from unittest.mock import AsyncMock
+
     from ling.capabilities import channels as channels_module
     from ling.domains.media import slot as slot_module
+    from ling.kernel import attention_state
     from ling.settings import user_preferences
 
     async def fake_load_user_timezone(session, *, subject_id, env):  # noqa: ANN001, ANN202
@@ -242,6 +245,7 @@ def _patch_dashboard_services(
         ]
 
     monkeypatch.setattr(user_preferences, "load_user_timezone", fake_load_user_timezone)
+    monkeypatch.setattr(attention_state, "current_attention", AsyncMock(return_value=attention_state.AttentionNow()))
     monkeypatch.setattr(dashboard_module, "load_actor_day", fake_load_actor_day)
     monkeypatch.setattr(dashboard_module, "owner_subject_id", fake_owner_subject_id)
     monkeypatch.setattr(dashboard_module, "has_open_purge", fake_has_open_purge)

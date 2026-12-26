@@ -132,7 +132,12 @@ async def test_wait_does_not_advance_a_read(logged_in, monkeypatch, endpoint, st
     await _prepare(logged_in, monkeypatch)
     mid, _ = await _enqueue(logged_in)
     if state == "sleep":
-        await _seed_ready_segment(kind="sleep", title="睡觉")
+        from tests.integration.test_attention_tickets import _sleep
+        from tests.integration.test_phone_schedule_fallback import _dashboard, _phone_section
+
+        await _sleep(logged_in)
+        data = _phone_section(await _dashboard(logged_in))["data"]
+        assert data["next_look_interval_minutes"] == 0 and data["fallback"]["upstream"] == "presence"
     elif state == "quiet":
         from zoneinfo import ZoneInfo
 
@@ -154,7 +159,66 @@ async def test_wait_does_not_advance_a_read(logged_in, monkeypatch, endpoint, st
     assert not endpoint.requests and await _phone(logged_in) == before
 
 
-@pytest.mark.parametrize("reason", ["recalled", "lost_access", "archived", "new_look", "bad_verdict"])
+async def test_sleep_plan_is_a_reminder_while_awake(logged_in, monkeypatch, endpoint):
+    from ling.kernel.ticket_availability import current_ticket_availability
+    from tests.integration.test_attention_tickets import _set_scene
+    from tests.integration.test_phone_schedule_fallback import _dashboard, _phone_section
+
+    await _prepare(logged_in, monkeypatch)
+    mid, _ = await _enqueue(logged_in)
+    await _seed_ready_segment(kind="sleep", title="不会出现在通知里的寝室门禁时间")
+    await _set_scene(logged_in, "rest")
+    async with session_scope() as db:
+        state = await current_ticket_availability(db, logged_in.settings.actor_id)
+        assert not state.asleep
+    data = _phone_section(await _dashboard(logged_in))["data"]
+    assert data["next_look_interval_minutes"] == DEFAULT_IDLE_MINUTES
+    endpoint.script.extend([LOOK, PASS])
+    await worker.handle_attention_tick({})
+    info = json.loads(endpoint.requests[0]["messages"][1]["content"])
+    assert info["当前计划类别"] == "sleep" and "寝室门禁" not in str(endpoint.requests)
+    async with session_scope() as db:
+        assert (await db.get(Message, mid)).attention_state == "seen"
+    phone = await _phone(logged_in)
+    assert phone.next_look_at == phone.last_looked_at + timedelta(minutes=DEFAULT_IDLE_MINUTES)
+
+
+@pytest.mark.parametrize("waiting", [True, False])
+async def test_actual_attention_beats_a_different_plan(logged_in, monkeypatch, endpoint, waiting):
+    from ling.domains.activity.service import ActivityService
+    from ling.kernel.ticket_availability import current_ticket_availability
+    from tests.integration.test_phone_schedule_fallback import _dashboard, _phone_section
+
+    actor = logged_in.settings.actor_id
+    await _prepare(logged_in, monkeypatch)
+    await _enqueue(logged_in)
+    await _seed_ready_segment(kind="work" if waiting else "social", title="无关的安排")
+    async with session_scope() as db:
+        tasks = ActivityService(db, actor_id=actor)
+        item = await tasks.propose(kind="work", origin="tool_receipt", visibility="actor_private")
+        await tasks.transition(item.activity_id, "running")
+        await tasks.observe(
+            item.activity_id, receipt_ref="edit:42", foreground=True, at=utcnow(),
+            stopping_place="甲班同学录录到第二行", waiting_environment=waiting,
+        )
+        state = await current_ticket_availability(db, actor)
+        assert state.kind == ("free" if waiting else "focus")
+        assert not state.ordinary.busy
+    data = _phone_section(await _dashboard(logged_in))["data"]
+    minutes = DEFAULT_IDLE_MINUTES if waiting else 45
+    assert data["next_look_interval_minutes"] == minutes
+    endpoint.script.extend([LOOK, PASS])
+    await worker.handle_attention_tick({})
+    info = json.loads(endpoint.requests[0]["messages"][1]["content"])
+    assert info["眼前"]["等环境"] is waiting and info["眼前"]["有停点"]
+    assert "甲班同学录" not in str(endpoint.requests)
+    phone = await _phone(logged_in)
+    assert phone.next_look_at == phone.last_looked_at + timedelta(minutes=minutes)
+
+
+@pytest.mark.parametrize("reason", [
+    "recalled", "lost_access", "archived", "new_look", "bad_verdict", "sleep", "new_task",
+])
 async def test_lost_source_or_failed_read_keeps_unread(logged_in, monkeypatch, endpoint, reason):
     await _prepare(logged_in, monkeypatch)
     mid, wid = await _enqueue(logged_in)
@@ -171,6 +235,14 @@ async def test_lost_source_or_failed_read_keeps_unread(logged_in, monkeypatch, e
                 (await db.get(Message, mid)).retracted_at = utcnow()
             elif reason == "lost_access":
                 monkeypatch.setattr(phone_attention, "current_worker_source", AsyncMock(return_value=False))
+            elif reason == "sleep":
+                from tests.integration.test_attention_tickets import _sleep
+
+                await _sleep(logged_in)
+            elif reason == "new_task":
+                from tests.integration.test_attention_tickets import _set_scene
+
+                await _set_scene(logged_in, "focus", activity_id="new_task")
             elif reason == "new_look":
                 await PhoneService(db, actor_id=logged_in.settings.actor_id).observe_qq_view(
                     message_count=2, now=newer, next_in_minutes=30,

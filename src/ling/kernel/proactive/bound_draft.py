@@ -6,6 +6,7 @@ import asyncio
 import json
 import logging
 from collections.abc import Awaitable, Callable
+from dataclasses import replace
 from datetime import datetime, timedelta
 from typing import TYPE_CHECKING
 
@@ -43,6 +44,7 @@ from ling.domains.proactive.sources import (
 )
 from ling.infra.db import session_scope
 from ling.infra.models import Message, ProactiveDraftBinding, ProactiveOpportunity, Window, utcnow
+from ling.kernel.attention_state import current_attention
 from ling.kernel.intent_handoff import followup_topic
 from ling.kernel.proactive.followup import revisit, unavailable
 from ling.models.router import RequestWithdrawn
@@ -109,7 +111,7 @@ async def _last_sequence(session, window_id: str) -> int | None:
 
 
 async def _decide(
-    opportunity, router, config, persona, activity, now, recheck, reader=None, followup=None,
+    opportunity, router, config, persona, activity, now, recheck, attention, reader=None, followup=None,
 ) -> WindowDecision | None:
     if activity is None:
         choice = await choose_contact(
@@ -117,6 +119,7 @@ async def _decide(
             persona=persona.decision_context("private", purpose="proactive") if persona else "",
             reader=reader.context if reader else None, recheck=recheck,
             conversation=followup.context if followup else None,
+            attention=attention,
         )
         if isinstance(choice, datetime):
             return WindowDecision("later", choice)
@@ -129,6 +132,7 @@ async def _decide(
         return WindowDecision("draft") if choice == "draft" else None
     profile = persona.decision_context("private", purpose="proactive") if persona else ""
     if activity.decision_context is not None:
+        activity = replace(activity, decision_context={**activity.decision_context, **attention})
         # An invitation is scoped to this persona's own verified owner.
         # Its private decision may use character traits, not expression-only examples.
         if persona and activity.context.get("topic_kind") in {"new_original_expression", "verified_public_result"}:
@@ -138,7 +142,8 @@ async def _decide(
             recheck_authorization=recheck,
         )
     return await decide_activity_contact(
-        opportunity=opportunity, router=router, config=config, activity=activity, persona=profile, now=now,
+        opportunity=opportunity, router=router, config=config, persona=profile, now=now,
+        activity=replace(activity, context={**activity.context, **attention}),
         recheck_authorization=recheck,
     )
 
@@ -206,7 +211,7 @@ def _initiative(
 
 async def _generate(
     *, claim, snapshot, window, connector, opportunity, watermark, activity, activity_input, intent_source_ok, express,
-    voice_help_for, router, now, config,
+    voice_help_for, router, now, config, attention,
 ) -> str:
     opportunity_id = claim.opportunity_id
     selected_target = target_fingerprint(window)
@@ -259,6 +264,8 @@ async def _generate(
                 return ShareDecision("原私聊绑定的账号已变化", True)
             if personal and (hold := await unavailable(db, row, utcnow())):
                 return hold
+            if await current_attention(db, row.actor_id, utcnow()) != attention:
+                return ShareDecision("手头活动已变化，稍后重新考虑")
             current_snapshot = snapshot
             if personal or sharing:
                 current_snapshot = await runtime_window_snapshot(config, window.id)
@@ -306,8 +313,8 @@ async def _generate(
 
     guard = recheck if invitation or reader or personal or sharing else None
     choice = await _decide(
-        opportunity, router, snapshot.config.for_window(window), snapshot.persona.view, activity, now, guard, reader,
-        followup,
+        opportunity, router, snapshot.config.for_window(window), snapshot.persona.view, activity, now, guard,
+        attention.for_choice(), reader, followup,
     )
     writing = choice is not None and choice.decision in {"draft", "recent"}
     block = await blocked(check_activity=True) if writing or guard else None
@@ -482,6 +489,16 @@ async def draft_bound_pending(
                         row.not_before = min(utcnow() + _TEMPORARY_HOLD, row.expires_at)
                     continue
                 watermark = await _last_sequence(session, window.id)
+                attention = None
+                if row and row.reason_code != REASON_COMMITMENT_DUE:
+                    attention = await current_attention(session, row.actor_id, utcnow())
+                    if attention.resting:
+                        await release_preparing(session, claim=claim)
+                        if row.state == "candidate":
+                            row.last_gate_at, row.last_gate_allowed = utcnow(), False
+                            row.last_gate_reasons = ["当前在休息，稍后重新考虑"]
+                            row.not_before = utcnow() + _TEMPORARY_HOLD
+                        continue
                 started = await begin_generation(
                     session, claim=claim, snapshot=snapshot, actor_id=actor_id,
                     target_window_id=window.id, expected_target=selected_target,
@@ -520,6 +537,7 @@ async def draft_bound_pending(
                 continue
 
             result = await _generate(
+                attention=attention,
                 claim=claim, snapshot=snapshot, window=window, connector=connector, opportunity=opportunity,
                 watermark=watermark, activity=activity, activity_input=activity_input, router=router, now=now,
                 intent_source_ok=intent_source_ok, express=express, voice_help_for=voice_help_for, config=config,

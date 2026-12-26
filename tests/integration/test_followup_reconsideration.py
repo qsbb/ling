@@ -135,6 +135,41 @@ async def chat(logged_in, monkeypatch, request):
     return chat
 
 
+@pytest.mark.parametrize("switch", [False, True])
+async def test_foreground_can_inform_a_choice_without_becoming_its_contents(chat, monkeypatch, switch):
+    from ling.domains.activity.service import ActivityService
+
+    actor = chat.env.settings.actor_id
+    async with session_scope() as db:
+        tasks = ActivityService(db, actor_id=actor)
+        task = await tasks.propose(kind="work", origin="tool_receipt", visibility="actor_private")
+        await tasks.transition(task.activity_id, "running", now=chat.now)
+        await tasks.observe(
+            task.activity_id, receipt_ref="draft:9", foreground=True, at=chat.now,
+            stopping_place="石榴班同学录收尾", waiting_environment=True,
+        )
+
+    async def resume():
+        async with session_scope() as db:
+            await ActivityService(db, actor_id=actor).observe(
+                task.activity_id, receipt_ref="draft:10", at=chat.now, waiting_environment=False,
+            )
+
+    model = Model(before_expression=resume if switch else None)
+    monkeypatch.setattr(worker, "_MEMORY_ROUTER", model)
+    await worker.handle_proactive_draft({})
+    [consider] = model.decisions
+    assert "等环境" in consider and "有停点" in consider and "石榴班" not in consider
+    async with session_scope() as db:
+        row = await db.get_one(ProactiveOpportunity, chat.oid)
+        if switch:
+            assert not model.expressions and not row.draft_text and row.state == "candidate"
+        else:
+            [words] = model.expressions
+            assert "等环境" not in words and "石榴班" not in words
+            assert row.draft_text and row.state == "bound_candidate"
+
+
 @pytest.mark.parametrize(("chat", "duration", "minutes", "change"), [
     ("later", "2小时", 120, "keep"),
     ("later", "2小时", 120, "decline"),

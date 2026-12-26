@@ -107,9 +107,8 @@ def read_availability(
     """
     state = "" if scene_expired else str(scene_state or "")
     if state == "rest":
-        # 睡眠锚点覆盖时 worker 只提交 rest、不挂活动；作息外同理。
-        # 挂着活动的 rest 是日程里的"歇一会儿"，醒着。
-        return Availability("rest" if scene_activity_id else "asleep")
+        # 睡眠只由身体的生效区间证明。计划、旧作息和醒来前留下的场景不足以断言睡着。
+        return Availability("rest") if scene_activity_id else FREE
     if state in {"errand", "focus"}:
         return Availability(state)
     return FREE

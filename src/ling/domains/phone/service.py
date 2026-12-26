@@ -43,7 +43,6 @@ WATCHING = "watching"
 # 正在做的活动类别 → 多久看一次手机。日程给不出"现在在做什么"时用
 # `DEFAULT_IDLE_MINUTES`；给了就按这条映射调整（"在忙就拉长"）。
 ACTIVITY_INTERVAL_MINUTES: dict[str, int] = {
-    "sleep": 0,  # 睡着不排下一次（醒来再说）
     "work": 45,
     "focus": 45,
     "study": 45,
@@ -353,7 +352,9 @@ class PhoneService:
         reason = _default_reason(dependency.state)
         if is_usable(dependency.state, allow_degraded=True) and dependency.value is not None:
             minutes = ACTIVITY_INTERVAL_MINUTES.get(dependency.value.kind)
-            if minutes is None:
+            if dependency.value.kind == "sleep":
+                reason = "计划就寝，尚无正在睡眠的记录"
+            elif minutes is None:
                 reason = "当前安排未设查看间隔"
         resolved: ResolvedInput[int] = resolve_input(
             DependencyValue(
@@ -363,6 +364,16 @@ class PhoneService:
             default=DEFAULT_IDLE_MINUTES, default_reason=reason, allow_degraded=True,
         )
         return PhoneInterval(minutes=resolved.value, resolved=resolved)
+
+    @staticmethod
+    def interval_from_attention(kind: str, *, resting: bool = False) -> PhoneInterval:
+        """此刻确有休息占用时等结束，其余前台活动沿用同类节奏。"""
+        minutes = 0 if resting else ACTIVITY_INTERVAL_MINUTES.get(kind, DEFAULT_IDLE_MINUTES)
+        resolved = resolve_input(
+            DependencyValue(state=DependencyState.ready, value=minutes, upstream="presence"),
+            default=DEFAULT_IDLE_MINUTES, default_reason="暂无生效中的活动",
+        )
+        return PhoneInterval(minutes=minutes, resolved=resolved)
 
     async def schedule_next_from_upstream(
         self,

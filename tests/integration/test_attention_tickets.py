@@ -57,6 +57,15 @@ async def _set_scene(env: TestEnv, state: str | None, *, activity_id: str | None
             )
 
 
+async def _sleep(env: TestEnv, *, awake: bool = False) -> None:
+    async with session_scope() as session:
+        row = await PresenceService(session, actor_id=env.settings.actor_id)._row()
+        now = utcnow()
+        row.body = {} if awake else {
+            "mode": "sleep", "since": now.isoformat(), "until": (now + timedelta(hours=2)).isoformat(),
+        }
+
+
 async def _rows(texts: list[str]) -> list[Message]:
     async with session_scope() as session:
         rows = (await session.scalars(
@@ -137,7 +146,7 @@ async def test_busy_waits_for_a_glance_then_replies_with_the_situation(logged_in
 async def test_asleep_postpones_until_awake_without_dropping_the_message(logged_in: TestEnv) -> None:
     """她在睡觉：到点复查仍在睡就继续放着（不进决策），醒了再看，消息不丢。"""
     fake = await _setup(logged_in)
-    await _set_scene(logged_in, "rest")  # 不挂活动 = 睡眠锚点
+    await _sleep(logged_in)
 
     body = await _say(logged_in, "明天几点出发", 821)
     assert "在睡觉" in body["reason"]
@@ -153,7 +162,7 @@ async def test_asleep_postpones_until_awake_without_dropping_the_message(logged_
         ticket = await session.scalar(select(AttentionTicketRow))
     assert ticket is not None and ticket.state == "pending" and ticket.postponed == 1
 
-    await _set_scene(logged_in, None)  # 醒了
+    await _sleep(logged_in, awake=True)
     assert await process_due_tickets(logged_in.app, now=utcnow() + timedelta(minutes=50)) == ["done"]
     assert _sends(fake)
     rows = await _rows(["明天几点出发"])

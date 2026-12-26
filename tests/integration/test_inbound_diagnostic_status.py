@@ -13,7 +13,7 @@ from ling.infra.db import session_scope
 from ling.infra.models import AttentionTicketRow, InboundDiagnostic, Message, PromptSnapshot, utcnow
 from ling.kernel.attention_tickets_runtime import process_due_tickets
 from tests.integration.conftest import TestEnv
-from tests.integration.test_attention_tickets import _say, _sends, _set_scene, _setup
+from tests.integration.test_attention_tickets import _say, _sends, _setup, _sleep
 from tests.integration.test_logs_api import _login_as_member, _login_as_owner
 
 URL = "/v1/logs/inbound"
@@ -27,7 +27,7 @@ async def _items(env: TestEnv) -> list[dict]:
 
 async def test_sleep_burst_and_resumption_share_receipt(logged_in: TestEnv) -> None:
     fake = await _setup(logged_in)
-    await _set_scene(logged_in, "rest")
+    await _sleep(logged_in)
     for msg in (501, 502):
         assert (await _say(logged_in, "合成保密正文", msg))["accepted"]
     waiting = await _items(logged_in)
@@ -48,7 +48,7 @@ async def test_sleep_burst_and_resumption_share_receipt(logged_in: TestEnv) -> N
     recheck = await _items(logged_in)
     assert {r["current"]["next_check_at"] for r in recheck} == {due.isoformat()}
     assert not _sends(fake)
-    await _set_scene(logged_in, None)
+    await _sleep(logged_in, awake=True)
     assert await process_due_tickets(logged_in.app, now=now + timedelta(minutes=50)) == ["done"]
     final = await _items(logged_in)
     assert _sends(fake)
@@ -102,7 +102,7 @@ async def test_sleep_burst_and_resumption_share_receipt(logged_in: TestEnv) -> N
 
 async def test_burst_is_not_busy_when_delay_disabled(logged_in: TestEnv) -> None:
     await _setup(logged_in)
-    await _set_scene(logged_in, "rest")
+    await _sleep(logged_in)
     draft = await logged_in.client.put(
         "/v1/settings/draft",
         json={"dialogue": {"reply_when_available": False, "inbound_merge_enabled": True}},
