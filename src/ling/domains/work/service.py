@@ -615,7 +615,8 @@ async def _edition_current(db, w, *, cycle=None, evidence=None):
 
 
 async def artifact(db, w, seq, *, historical=False):
-    ev = await db.get(WorkEvent, (w.id, seq)) if seq else None
+    # 原稿可能在等待模型或回执时已被撤回，不能用会话缓存证明它仍存在。
+    ev = await db.get(WorkEvent, (w.id, seq), populate_existing=True) if seq else None
     if not ev or ev.kind != "artifact":
         return None
     if live_artifact(w, ev):

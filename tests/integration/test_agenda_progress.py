@@ -225,3 +225,22 @@ async def test_inaccessible_or_circular_evidence_cannot_be_offered(logged_in, ro
         assert not await current_authored_references(
             db, worker.get_settings().actor_id, route.now, (fact.plan_reference,),
         )
+
+
+async def test_retained_draft_is_checked_again_in_the_same_read_session(
+    logged_in, route, motive_gap, monkeypatch,
+):
+    monkeypatch.setattr(config, "get_settings", worker.get_settings)
+    wid, ref = await _draft(logged_in, route, "东", wait=False)
+    [fact] = await _facts(route)
+    assert fact.plan_reference
+    async with session_scope() as db:
+        # Keep a strong reference to the first read as the planner may do across a model call.
+        loaded = await db.get_one(WorkEvent, (wid, ref))
+        args = db, worker.get_settings().actor_id, route.now, (fact.plan_reference,)
+        assert await current_authored_references(*args)
+        async with independent_session_scope() as writer:
+            current = await writer.get_one(WorkEvent, (wid, ref))
+            current.data = {**current.data, "body": "原稿已经清除"}
+        assert loaded.seq == ref
+        assert not await current_authored_references(*args)
