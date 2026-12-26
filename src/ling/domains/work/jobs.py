@@ -175,6 +175,7 @@ async def menu(db, actor, subject, *, video_ready=False, owner=None):
                         window_id=None,
                         state="available",
                         at=field.seen,
+                        **field.requirements(),
                     )
                 )
     if opt.enabled and "desktop" in opt.background_tools:
@@ -218,6 +219,7 @@ def field_binding(w, a) -> dict:
         "attempt_id": a.id,
         "window_id": w.window_id,
         "kind": w.source["kind"],
+        **({"check": p["computer"]["check"]} if "check" in p["computer"] else {}),
         "source_key": digest(
             [
                 w.actor_id,
@@ -242,9 +244,15 @@ async def selected_field(db, w, a):
     if not item or w.progress.get("external_blocked") or "inspiration" in w.source:
         return None
     field = (await work_fields(db, w.actor_id, w.subject_id)).get(item["id"])
-    if not field or item != dict(
-        id=field.id, revision=field.revision, stamp=field.stamp, owner=field.owner
-    ):
+    if not field or item != field.binding():
+        return None
+    if field.check == "value":
+        if a.package.get("tool") != "computer.write":
+            return None
+    elif a.package.get("tool") != "computer.perform" or w.source.get("kind") not in {
+        "chat",
+        "owner",
+    }:
         return None
     if w.source.get("kind") == "life":
         if (
@@ -324,7 +332,7 @@ async def retire(db, w, a, *, on_completed: CompletedActivityHandler | None, for
         result = await field_result(db, w, a, cancel=True, forget=forget)
         if result.state == "succeeded":
             if not forget and await selected_field(db, w, a):
-                await verified_result(result.at, operation=result.operation)
+                await verified_result(result.at, **result.receipt())
             else:
                 a.state = "discarded"
         else:
@@ -365,13 +373,29 @@ async def collect_video(db, w, job, *, permitted):
     return "succeeded"
 
 
+def _approved_input(call, ev, tool):
+    package = call.package
+    if tool == "computer.perform":
+        args = package.get("args") or {}
+        if set(args) != {"goal"} or not isinstance(args["goal"], str) or not args["goal"].strip():
+            return False
+        refs, drafts = [], {}
+    elif ev and package.get("args") == {"ref": ev.seq}:
+        refs, drafts = [ev.seq], {ev.seq: ev.data["body"]}
+    else:
+        return False
+    return (
+        call.receipt.get("refs") == refs
+        and package.get("refs") == refs
+        and package.get("input_digest") == digest(drafts)
+    )
+
+
 async def proof(db, w, ev):
-    """The named job must support the exact claim being made about the submitted draft."""
+    """Bind a field write to its exact text, or a local review to its approved attempt."""
     computer = w.source.get("input_job", "").startswith("computer:")
     if computer or w.source.get("input_job") == "notepad:paired":
-        domain, tool = ("computer", "computer.write") if computer else ("desktop", "desktop.write")
-        if not ev:
-            return None
+        domain = "computer" if computer else "desktop"
         from ling.infra.models import WorkAttempt, WorkEvent
 
         calls = select(WorkAttempt).where(
@@ -382,16 +406,17 @@ async def proof(db, w, ev):
         )
         for call in await db.scalars(calls):
             receipt = call.receipt
+            tool = call.package.get("tool")
+            if tool not in (
+                {"computer.write", "computer.perform"} if computer else {"desktop.write"}
+            ):
+                continue
             if (
                 call.package.get("domain") != domain
                 or call.package.get("superseded")
                 or not call.package.get("request")
                 or call.package.get("approved") != call.package["request"]
-                or call.package.get("tool") != tool
-                or call.package.get("args") != {"ref": ev.seq}
-                or receipt.get("refs") != [ev.seq]
-                or call.package.get("refs") != [ev.seq]
-                or call.package.get("input_digest") != digest({ev.seq: ev.data["body"]})
+                or not _approved_input(call, ev, tool)
                 or receipt.get("call") != call.id
                 or receipt.get("tool") != tool
                 or receipt.get("verified") is not True
@@ -402,7 +427,9 @@ async def proof(db, w, ev):
                 if not call.package.get("run_id") or not await selected_field(db, w, call):
                     continue
                 result = await field_result(db, w, call)
-                if result.state != "succeeded" or result.operation != receipt.get("operation"):
+                if result.state != "succeeded" or any(
+                    receipt.get(key) != value for key, value in result.receipt().items()
+                ):
                     continue
             else:
                 task = await db.get(DesktopTaskRow, (w.actor_id, call.id), populate_existing=True)
@@ -422,6 +449,8 @@ async def proof(db, w, ev):
                 .limit(1)
             )
             if accepted is not None:
+                if tool == "computer.perform":
+                    return {"kind": "computer", "ref": call.id, **result.receipt()}
                 return {"kind": "computer" if computer else "notepad", "ref": call.id}
         return None
     if ref := w.source.get("job"):
@@ -438,6 +467,18 @@ async def proof(db, w, ev):
                 "ref": ref.partition(":")[2],
             }
     return None
+
+
+def local_only(w):
+    """A text or delivery obligation can never be discharged by accepting a screen."""
+    return bool(
+        w.source.get("input_job", "").startswith("computer:")
+        and not w.source.get("checks")
+        and not w.progress.get("latest")
+        and not w.progress.get("discrepancies")
+        and not w.source.get("interval")
+        and w.delivery["mode"] == "none"
+    )
 
 
 async def check(db, w, ev):

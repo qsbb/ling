@@ -184,7 +184,7 @@ async def detail(wid: str, db: DbSession, auth: OwnerAuth, settings: SettingsDep
         ref = w.source["input_job"][9:]
         field = (await jobs.work_fields(db, w.actor_id, w.subject_id, owner=auth.user.id)).get(ref)
         item["computer_field"] = (
-            dict(name=field.label, revision=field.revision, ready=field.ready)
+            dict(name=field.label, revision=field.revision, ready=field.ready, **field.requirements())
             if field and field.stamp == w.source["input_grant"] else None
         )
     ev = await service.artifact(db, w, item["latest"])

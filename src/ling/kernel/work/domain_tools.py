@@ -137,6 +137,8 @@ async def proposal(db, w, a, drafts, settings):
         field = await jobs.selected_field(db, w, a)
         if not field or not field.ready:
             return None
+        if field.check != "value":
+            return await computer.proposal(db, a, field, settings)
         ref = a.package["args"]["ref"]
         return dict(
             kind="computer",
@@ -223,7 +225,7 @@ async def collect(db, w, a, now, *, permitted):
             state = "discarded"
         receipt = {"verified": state == "succeeded"}
         if state == "succeeded":
-            receipt["operation"] = result.operation
+            receipt.update(result.receipt())
         await settle(db, w, a, now, state, receipt)
         if state in {"unknown", "already_satisfied"} and w.state == "ready":
             w.state, w.wake_at = "review", None

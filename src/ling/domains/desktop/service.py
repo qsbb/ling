@@ -9,6 +9,7 @@ from datetime import datetime, timedelta
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from ling.contracts.computer_use import Check, Mode, OutputFormat
 from ling.contracts.desktop import DesktopActivityGrant, TaskReason, TaskState
 from ling.infra.models import DesktopDeviceRow, DesktopTaskRow
 
@@ -151,7 +152,7 @@ async def work_task(
 
 @dataclass(frozen=True, slots=True)
 class WorkField:
-    """A selectable field, never the field's contents or its native handle."""
+    """An owner-selected target, never its contents or native handles."""
 
     id: str
     revision: int
@@ -160,6 +161,20 @@ class WorkField:
     owner: str
     ready: bool
     seen: datetime | None
+    mode: Mode
+    check: Check
+    output: OutputFormat | None
+
+    def requirements(self) -> dict:
+        if self.check == "value":
+            return {}
+        return {"mode": self.mode, "check": self.check, "format": self.output}
+
+    def binding(self) -> dict:
+        result = dict(id=self.id, revision=self.revision, stamp=self.stamp, owner=self.owner)
+        if self.check != "value":
+            result.update(check=self.check)
+        return result
 
 
 async def work_fields(
@@ -178,7 +193,8 @@ async def work_fields(
     for grant in await cu.grants(db, device):
         policy = grant.policy
         if (
-            policy["mode"] != "field" or purpose not in policy["purposes"]
+            purpose not in policy["purposes"]
+            or (subject is None and policy["mode"] != "field")
             or (owner is not None and grant.owner != owner)
         ):
             continue
@@ -199,7 +215,8 @@ async def work_fields(
         ])
         result[grant.id] = WorkField(
             grant.id, grant.revision, policy["scope"]["label"], stamp, principal.id,
-            not reason, device.last_seen_at,
+            not reason, device.last_seen_at, policy["mode"], cu.work_check(policy),
+            policy["scope"].get("artifact") if policy["mode"] == "operate" else None,
         )
     return result
 
@@ -209,19 +226,67 @@ class FieldResult:
     state: str
     operation: str | None = None
     at: datetime | None = None
+    check: Check = "value"
+    version: int | None = None
+
+    def receipt(self) -> dict:
+        result: dict[str, str | int | None] = {"operation": self.operation}
+        if self.check != "value":
+            result["check"] = self.check
+        if self.version is not None:
+            result["version"] = self.version
+        return result
+
+
+async def _reviewed(db, run) -> FieldResult:
+    """The owner accepted a result. This evidence cannot establish authorship or delivery."""
+    from ling.domains.desktop import computer_use as cu
+
+    evidence = run.evidence
+    acceptance = evidence.get("acceptance")
+    if (
+        run.check not in {"review", "artifact"} or run.reason != "reviewed"
+        or not evidence.get("seen") or evidence.get("proof") != "accepted"
+        or not acceptance or evidence.get("uncertain")
+    ):
+        return FieldResult("unknown")
+    if run.seq:
+        if not evidence.get("op_id"):
+            return FieldResult("unknown")
+        step = await db.get(cu.Step, evidence["op_id"], populate_existing=True)
+        if (
+            not step or step.run_id != run.id or step.seq != run.seq
+            or step.seq != evidence.get("op_seq") or step.phase != "settled"
+            or step.action != evidence.get("action") or step.dispatch != "returned"
+            or step.effect in {"unknown", "partial"} or step.effect != evidence.get("op_effect")
+        ):
+            return FieldResult("unknown")
+    version = None
+    if run.check == "artifact":
+        facts = evidence.get("artifact") or {}
+        version = facts.get("version")
+        if (
+            not facts.get("baseline") or not facts.get("occupied")
+            or facts.get("original") != "same" or facts.get("output") != "ready"
+            or type(version) is not int or version < 1 or not facts.get("stamp")
+            or facts["stamp"] != evidence.get("accepted_version")
+        ):
+            return FieldResult("unknown")
+    return FieldResult("succeeded", acceptance, run.updated_at, run.check, version)
 
 
 async def work_field_result(
     db: AsyncSession, actor: str, run_id: str, binding: dict, grant_id: str, revision: int,
     *, cancel: bool = False, forget: bool = False,
 ) -> FieldResult:
-    """Distinguish a witnessed write from finding the same words already present."""
+    """Report a witnessed field write or the owner's acceptance of a local result."""
     from ling.domains.desktop import computer_use as cu
 
     device = await lock_device(db, actor) if cancel else None
     run = await db.get(cu.Run, run_id, populate_existing=True)
     if (
-        not run or run.actor_id != actor or run.source != "work" or run.check != "value"
+        not run or run.actor_id != actor or run.source != "work"
+        or run.check != binding.get("check", "value")
         or run.binding != binding or (run.grant_id, run.grant_revision) != (grant_id, revision)
     ):
         return FieldResult("unknown")
@@ -233,6 +298,8 @@ async def work_field_result(
     if run.state != "ended":
         return FieldResult("unknown" if cancel else "waiting_job")
     evidence = run.evidence
+    if run.outcome == "achieved" and run.check != "value":
+        return await _reviewed(db, run)
     if run.outcome == "achieved" and evidence.get("op_id"):
         step = await db.get(cu.Step, evidence["op_id"], populate_existing=True)
         if (

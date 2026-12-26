@@ -213,7 +213,9 @@ async def visible(db, w, a, settings):
             return {}
         if a.state == "succeeded":
             result = await jobs.field_result(db, w, a)
-            if result.state != "succeeded" or result.operation != a.receipt.get("operation"):
+            if result.state != "succeeded" or any(
+                a.receipt.get(k) != v for k, v in result.receipt().items()
+            ):
                 return {}
     keys = a.package.get("refs", [])
     drafts = await material(db, w, keys)

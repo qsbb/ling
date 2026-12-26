@@ -274,7 +274,7 @@ async def put_grant(
         (req.mode == "field" and (scope.kind != "field" or "set_value" not in scope.actions))
         or (req.mode == "operate" and (scope.kind == "field" or not scope.actions))
         or (req.vision_model and not scope.pixels)
-        or ("work" in req.purposes and req.mode != "field")
+        or ("work" in req.purposes and req.mode == "read" and scope.kind == "field")
     ):
         reject(
             "cannot_constrain_effect", "此共享对象不支持选定操作。交付稿件请在本机选定固定编辑区"
@@ -325,6 +325,15 @@ async def revoke(db: AsyncSession, device: Device, owner: str, key: str) -> None
 
 def unseal(box: SecretBox, run: Run) -> dict:
     return json.loads(box.decrypt(run.sealed)) if run.sealed else {}
+
+
+def work_check(policy: dict) -> c.Check:
+    """A fixed field only warrants a readback. A general commission needs an owner review."""
+    if policy["mode"] == "field":
+        return "value"
+    if policy["mode"] == "operate" and policy["scope"].get("artifact"):
+        return "artifact"
+    return "review"
 
 
 def purpose(source: str, binding: dict) -> str:
@@ -381,7 +390,19 @@ async def start(
                 or (device.computer_link or {}).get("version") != "computer.v2"
             )
         )
-        or (req.source == "work" and req.check != "value")
+        or (
+            req.source == "work"
+            and (
+                req.check != work_check(grant.policy)
+                or (
+                    req.check != "value"
+                    and (
+                        req.binding.get("kind") not in {"owner", "chat"}
+                        or req.binding.get("check") != req.check
+                    )
+                )
+            )
+        )
     ):
         reject("wrong_check", "已选范围无法核对此结果")
     deadlines = [t for t in (grant.expires_at, req.until) if t]
@@ -449,7 +470,9 @@ def describe(run: Run) -> str:
     }.get(run.evidence.get("proof", ""), "尚未取得可核实结果")
 
 
-def view(box: SecretBox, run: Run, grant: Grant | None, *, visible: bool = True) -> c.RunView:
+def view(
+    box: SecretBox, run: Run, grant: Grant | None, *, visible: bool = True, focused: bool = False
+) -> c.RunView:
     available = bool(
         visible
         and grant
@@ -460,11 +483,16 @@ def view(box: SecretBox, run: Run, grant: Grant | None, *, visible: bool = True)
     goal = {"manual": "手动任务", "life": "自主活动", "work": "事项稿件"}.get(
         run.source, "电脑任务"
     )
+    commission = run.source == "work" and run.check != "value"
+    if commission:
+        goal = "事项委托"
     preview = None
     if available:
         if run.source == "manual" and run.sealed:
             goal = unseal(box, run)["goal"]
-        if run.decision and not run.decision.get("approved"):
+        if run.decision and not run.decision.get("approved") and (not commission or focused):
+            if commission and run.sealed:
+                goal = unseal(box, run)["goal"]
             preview = c.DecisionView.model_validate_json(box.decrypt(run.decision["preview"]))
     return c.RunView.model_validate(
         dict(
@@ -558,7 +586,7 @@ async def command(
         elif item["kind"] == "question":
             reject("answer_required", "请回复这个问题，或修改任务目标")
         elif item["kind"] == "review" and run.check != "artifact":
-            run.evidence = {**run.evidence, "proof": "accepted"}
+            run.evidence = {**run.evidence, "proof": "accepted", "acceptance": item["id"]}
             end(db, run, "reviewed", "achieved")
         elif item["kind"] == "uncertain":
             # Consent to retry after local inspection does not retroactively verify the first effect.

@@ -56,7 +56,12 @@ def observe(db, box, run: cu.Run, grant: cu.Grant, obs: c.Observation, pairing: 
     if review and review["kind"] == "review" and review.get("approved"):
         accepted = json.loads(box.decrypt(review["pending"]))
         if accepted == binding:
-            run.evidence = {**run.evidence, "accepted_version": stamp, "proof": "accepted"}
+            run.evidence = {
+                **run.evidence,
+                "accepted_version": stamp,
+                "proof": "accepted",
+                "acceptance": review["id"],
+            }
             outcome = (
                 "already_satisfied"
                 if run.seq == run.evidence.get("goal_start_seq", 0)

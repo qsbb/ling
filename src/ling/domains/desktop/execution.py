@@ -222,11 +222,12 @@ async def prepare(
             cu.transition(run, "paused", "target_changed")
             return None
     elif changed or grant.policy["confirm_input"]:
-        # Work and life contents do not go into a generic desktop history.
+        # Only the grant owner can inspect a general commission, on its focused approval page.
+        preview = run.source == "manual" or (run.source == "work" and run.check != "value")
         label = grant.policy["scope"]["label"]
-        if target and run.source == "manual" and (target.name or target.role) != label:
+        if target and preview and (target.name or target.role) != label:
             label += " · " + (target.name or target.role)
-        text = action.text if isinstance(action, c.Edit) and run.source == "manual" else None
+        text = action.text if isinstance(action, c.Edit) and preview else None
         if isinstance(action, c.Edit) and action.material and run.source == "manual":
             text = cu.unseal(box, run)["value"]
         detail = "编辑区内容已变化，继续会替换当前内容。请先在本机核对。" if changed else ""
@@ -374,9 +375,13 @@ def record(db, device, run, step, msg: c.Receipt | None) -> None:
         run.evidence.pop("field_stamp", None)
     if run.state == "stopping":
         cu.end(db, run, run.reason)
-    elif run.source == "work" and (
-        (run.state == "running" and run.revision == step.revision and run.epoch == step.epoch)
-        or (run.state == "paused" and run.reason == "connection_lost")
+    elif (
+        run.source == "work"
+        and run.check == "value"
+        and (
+            (run.state == "running" and run.revision == step.revision and run.epoch == step.epoch)
+            or (run.state == "paused" and run.reason == "connection_lost")
+        )
     ):
         # One approved replacement. A recovered journal entry can prove that operation,
         # but neither an ambiguous result nor an unchanged field authorizes another.

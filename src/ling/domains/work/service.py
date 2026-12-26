@@ -498,6 +498,16 @@ async def _edition_current(db, w, *, cycle=None, evidence=None):
     from ling.domains.work.plan import legacy_inputs, ready, valid_inputs
 
     p = cycle or w.progress
+    if not cycle and p.get("computer_result"):
+        from ling.domains.work import jobs
+
+        if not jobs.local_only(w) or not p.get("verification") or p.get("verified"):
+            return False
+        review = await db.get(WorkEvent, (w.id, p["verification"]), populate_existing=True)
+        return bool(
+            review and review.kind == "computer_reviewed" and review.revision == w.revision
+            and review.data.get("job") == p["computer_result"] == await jobs.proof(db, w, None)
+        )
     done = p.get("done", {})
     nodes = {n["name"]: n for n in p.get("plan", [])}
     drafts = {}
@@ -758,6 +768,7 @@ async def change_delivery(db, w, mode, dispatches, now):
     """A new agreement can release an obligation. It never grants a send."""
     previous = w.delivery["mode"]
     ensure(w.window_id and mode and mode != previous, "请选择新的交付方式")
+    ensure(not w.progress.get("computer_result"), "本机验收没有可发送的正文，请先修订事项")
     ensure(
         w.delivery["state"] not in {"sending", "sent", "unknown", "delivered"},
         "需先确认现有交付的结果",
@@ -829,7 +840,7 @@ async def control(
             and w.source["kind"] in {"owner", "chat"} and not w.source.get("interval")
             and not w.source.get("job") and not w.progress.get("external_blocked")
             and w.source.get("input_job", "computer:").startswith("computer:"),
-            "只能为本人一次性事项明确选择编辑区，不能替换其他作业",
+            "只能为本人一次性事项明确选择电脑范围，不能替换其他作业",
         )
         _, opt = await policy(db, w.actor_id)
         ref = "computer:" + c.computer.grant_id
@@ -837,7 +848,7 @@ async def control(
             db, w.actor_id, w.subject_id, w.window_id, ref, opt.background_tools,
             revision=c.computer.revision, owner=controller,
         )
-        ensure(opt.enabled and stamp, "编辑区或授权已变化，请重新选择")
+        ensure(opt.enabled and stamp, "电脑范围或授权已变化，请重新选择")
         selected = dict(input_job=ref, input_grant=stamp, input_revision=c.computer.revision,
                         input_owner=controller)
     ensure(

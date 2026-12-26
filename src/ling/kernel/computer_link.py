@@ -256,7 +256,7 @@ class Link:
                 pending = json.loads(self.box.decrypt(run.decision["pending"]))
                 return controller.Proposal.model_validate(pending["action"]).root
             ex.require(not watch.local_frame)
-            if run.source == "work":
+            if run.source == "work" and run.check == "value":
                 # The model already chose the draft and a human approved this exact replacement.
                 # A field has a single target. It cannot invite a second, free-form operation.
                 if not obs.targets or "set_value" not in obs.targets[0].actions:

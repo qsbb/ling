@@ -85,8 +85,12 @@ def work_prompt(view: dict) -> str:
     kinds = {item.get("kind") for item in view.get("可用工具", [])}
     if kinds & {"http", "mcp"}:
         rules.append("HTTP 和 MCP 只可引用委托人提供的原文参数。")
-    if "computer" in kinds:
+    if any(t["id"] == "computer.perform" for t in view.get("可用工具", [])):
+        rules.append("电脑委托用 computer.perform，args 只填 goal。只送审完成这一项所需的文字。本人验收仅代表本机结果获认可，不能推断作者或发送状态。")
+    elif "computer" in kinds:
         rules.append("选定编辑区只能原样替换成最新稿。先等本人确认，只有 verified 表示本次写入已核实。")
+    if view.get("可凭本机回执收尾"):
+        rules.append("本次只有本机任务，无需写稿。确认约定已满足时可用 submit 加 note 收尾，省略 ref。")
     if "desktop" in kinds:
         rules.append("写记事本指定最新稿号，只认 verified 的回读。")
     if "video" in kinds:
@@ -166,6 +170,8 @@ async def snapshot(db, w, now, settings, offers, commission: Commission):
         + (["switch"] if candidates else [])
         + ["search", "plan", "read", "write", "check", "submit", "ask", "wait", "stop"],
     }
+    if jobs.local_only(w) and (view["作业验收"] or {}).get("passed"):
+        view["可凭本机回执收尾"] = True
     if view.get("私人创作"):
         from ling.domains.knowledge.service import KnowledgeService
 
@@ -401,6 +407,20 @@ class _MissingExcerpt(Conflict):
         self.hint = life_creation.shorter_start(draft, excerpt)
 
 
+async def _ready_to_submit(db, w, d):
+    p = w.progress
+    ensure(
+        not any(
+            x["state"] in {"active", "approval", "prepared", "question", "returned"}
+            for x in await children.context(db, w)
+        ),
+        "请先核对或停止委派",
+    )
+    ensure(not p.get("plan_required"), "部分步骤的依据已变化，请重新决定计划")
+    ensure(plan.sufficient(p), "计划中仍有未核验的步骤")
+    ensure(not p.get("discrepancies") or d.explanation, "请修订或说明未通过的引文核对")
+
+
 async def apply(db, w, a, d, now, view):
     p = w.progress
     if d.action in {"reply", "review", "follow_up"}:
@@ -556,6 +576,14 @@ async def apply(db, w, a, d, now, view):
             update_progress(w, note_for=ev.seq)
         observe(w, {"saved": ev.seq, "digest": fp})
         await experience(db, w, a, now, "已保存并逐字读回一版文字", ev)
+    elif d.action == "submit" and d.ref is None and view.get("可凭本机回执收尾"):
+        ensure(jobs.local_only(w) and d.note.strip(), "请核对本机结果与约定")
+        await _ready_to_submit(db, w, d)
+        proof = await jobs.proof(db, w, None)
+        ensure(proof and proof.get("operation"), "本次电脑委托缺少有效的验收记录")
+        verification = record(db, w, "computer_reviewed", {"job": proof, "assessment": d.note})
+        update_progress(w, computer_result=proof, verification=verification.seq)
+        w.state, w.wake_at = "completed", None
     elif d.action in {"read", "check", "submit"}:
         if d.action == "read" and view.get("私人创作"):
             ensure(d.ref in view.get("可对照的旧稿号", []), "请从可对照的旧稿号中选择，最新稿已读回")
@@ -568,16 +596,7 @@ async def apply(db, w, a, d, now, view):
         ensure(ev, "版本不可用")
         if d.action == "submit":
             ensure(d.ref == p.get("latest") and d.note.strip(), "请核对最新版本与要求")
-            ensure(
-                not any(
-                    x["state"] in {"active", "approval", "prepared", "question", "returned"}
-                    for x in await children.context(db, w)
-                ),
-                "请先核对或停止委派",
-            )
-            ensure(not p.get("plan_required"), "部分步骤的依据已变化，请重新决定计划")
-            ensure(plan.sufficient(p), "计划中仍有未核验的步骤")
-            ensure(not p.get("discrepancies") or d.explanation, "请修订或说明未通过的引文核对")
+            await _ready_to_submit(db, w, d)
             receipt = await queue_delivery(db, w, ev, now, permit=a.package["permit"])
             if w.delivery["mode"] != "deliver":
                 w.state = "completed"

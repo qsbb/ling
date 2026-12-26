@@ -58,7 +58,9 @@ def negotiate(request: Request, response: Response, *, required: bool = False) -
 
 def project(view: c.RunView, v2: bool) -> c.RunView:
     if not v2 and (
-        view.check == "artifact" or (view.decision and view.decision.kind == "question")
+        view.check == "artifact"
+        or (view.source == "work" and view.check != "value")
+        or (view.decision and view.decision.kind == "question")
     ):
         return view.model_copy(
             update={
@@ -123,7 +125,16 @@ async def status(
                 db, settings, device, run, grant, cfg, allow_paused=True
             )
         views.append(
-            project(cu.view(request.app.state.secret_box, run, grant, visible=visible), v2)
+            project(
+                cu.view(
+                    request.app.state.secret_box,
+                    run,
+                    grant,
+                    visible=visible,
+                    focused=v2 and focus == run.id,
+                ),
+                v2,
+            )
         )
     result = c.Status(
         reading_days=(
@@ -147,7 +158,11 @@ async def status(
         if result.scope:
             result.scope.artifact = None
         for item in result.grants:
-            if item.scope.artifact or item.remember_until:
+            if (
+                item.scope.artifact
+                or item.remember_until
+                or ("work" in item.purposes and item.mode != "field")
+            ):
                 item.scope.artifact = None
                 item.remember_until = None
                 item.available, item.reason = False, "needs_v2"
@@ -173,11 +188,17 @@ async def grant(
         required=bool(
             (device.computer_link or {}).get("scope", {}).get("artifact")
             or body.remember_until
+            or ("work" in body.purposes and body.mode != "field")
             or (
                 original
                 and original.actor_id == device.actor_id
                 and original.owner == auth.user.id
-                and original.policy.get("remember_until")
+                and (
+                    original.policy.get("remember_until")
+                    or (
+                        "work" in original.policy["purposes"] and original.policy["mode"] != "field"
+                    )
+                )
             )
         ),
     )
@@ -258,7 +279,9 @@ async def detail(
     visible = not run.decision or not await computer_use.problem(
         db, settings, device, run, item, await solitude.config(db, settings), allow_paused=True
     )
-    return project(cu.view(request.app.state.secret_box, run, item, visible=visible), v2)
+    return project(
+        cu.view(request.app.state.secret_box, run, item, visible=visible, focused=v2), v2
+    )
 
 
 @router.post("/computer/runs/{key}/commands")
@@ -273,7 +296,10 @@ async def command(
 ) -> c.RunView:
     device, run, item = await owned_run(db, settings.actor_id, auth.user.id, key)
     v2 = negotiate(
-        request, response, required=run.check == "artifact" and body.kind not in {"pause", "stop"}
+        request,
+        response,
+        required=(run.check == "artifact" or (run.source == "work" and run.check != "value"))
+        and body.kind not in {"pause", "stop"},
     )
     problem = ""
     if body.kind in {"resume", "approve"}:
