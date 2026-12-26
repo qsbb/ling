@@ -301,7 +301,7 @@ export class CallLink {
     const out = this.output;
     if (!out || out.stopped || out.done) return;
     const pcm = out.data.decode(bytes);
-    // The server's credit is 20 packets. One packet may straddle the last acknowledged sample.
+    // Allow one packet of slack for peers that account for progress by whole frames.
     if (out.data.received - out.reported > 21 * speakerHz / 50) throw new Error('audio backlog');
     if (pcm) this.device.pcm(out.id, pcm);
   }

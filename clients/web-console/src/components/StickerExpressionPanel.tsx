@@ -371,7 +371,7 @@ export function StickerExpressionPanel(): React.ReactElement {
                       表情包 {p.supports_stickers ? '支持' : '降级文本'}
                     </span>
                     <span className={p.supports_realtime_voice_call ? 'stk__cap stk__cap--ok' : 'stk__cap'}>
-                      实时通话 {p.supports_realtime_voice_call ? '支持' : '仅 Web'}
+                      实时通话 {p.supports_realtime_voice_call ? '支持' : '此渠道不支持'}
                     </span>
                     <span className={p.supports_interactive_confirmation ? 'stk__cap stk__cap--ok' : 'stk__cap'}>
                       工具确认 {p.supports_interactive_confirmation ? '交互卡片' : '回 Web 确认'}
