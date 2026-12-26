@@ -8,7 +8,7 @@ from datetime import UTC, date, datetime, timedelta
 from hashlib import sha256
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ling.domains.agenda.calendar_book import CalendarBook, load_book
@@ -21,6 +21,26 @@ from ling.infra.models import (
 
 CALENDAR_SOURCE = "life_calendar"
 PRIVATE_APPOINTMENT = "私人安排"
+
+
+def _actor_calendar_key(actor_id: str) -> int:
+    digest = sha256(f"{CALENDAR_SOURCE}:mutate:{actor_id}".encode()).digest()
+    return int.from_bytes(digest[:8], "big", signed=True)
+
+
+async def lock_writes(session: AsyncSession, actor_id: str) -> None:
+    """Serialize confirmed changes before locking their plan or commitment rows."""
+    await session.execute(select(func.pg_advisory_xact_lock(_actor_calendar_key(actor_id))))
+
+
+async def pin_for_plan(session: AsyncSession, actor_id: str) -> bool:
+    """Fence the final calendar recheck and insertion of a not-yet-visible day.
+
+    Never wait while holding a day row. An edit may already be waiting for it.
+    """
+    return bool(await session.scalar(select(
+        func.pg_try_advisory_xact_lock_shared(_actor_calendar_key(actor_id)),
+    )))
 
 
 def expand_occurrences(
@@ -51,6 +71,7 @@ def expand_occurrences(
                 results.append(Occurrence(
                     rule.id, current, rule.title, start, end,
                     exception is not None, rule.revision, timezone=rule.timezone,
+                    adjustment_actions=("override",) if exception is not None else (),
                 ))
         current += timedelta(days=7)
     return results
@@ -159,7 +180,10 @@ async def calendar_context(
         ) if item.start_at < window_end or (item.prepare_at and item.prepare_at < window_end)
     ]
     notes = [
-        {"day": note.day.isoformat(), "category": note.category, "explanation": note.explanation}
+        {
+            "day": note.day.isoformat(), "category": note.category,
+            "action": note.action, "explanation": note.explanation,
+        }
         for note in book.notes(window_start, window_end, timezone)
     ]
     if not items and not notes:
@@ -191,6 +215,8 @@ async def calendar_context(
             payload["teaching_week"] = item.teaching_week
         if item.origin_day and item.origin_day != item.occurrence_day:
             payload["origin_day"] = item.origin_day.isoformat()
+        if item.adjustment_actions:
+            payload["actions"] = list(item.adjustment_actions)
         if item.explanation:
             payload["explanation"] = item.explanation
         if any(

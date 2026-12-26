@@ -29,6 +29,7 @@ class CalendarNote:
     explanation: str
     schedule_id: str
     adjustment_id: str
+    action: str
 
 
 @dataclass(frozen=True)
@@ -149,7 +150,7 @@ class CalendarBook:
                         label = _explanation(change, state, day)
                         if label:
                             yield CalendarNote(
-                                shown, spec.category, f"{spec.title} · {label}", spec.id, change.id,
+                                shown, spec.category, f"{spec.title} · {label}", spec.id, change.id, change.action,
                             )
                             break
 

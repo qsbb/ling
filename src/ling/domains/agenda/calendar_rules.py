@@ -194,6 +194,7 @@ class Occurrence:
     preparation_minutes: int = 0
     teaching_week: int | None = None
     adjustment_ids: tuple[str, ...] = ()
+    adjustment_actions: tuple[str, ...] = ()
     explanation: str | None = None
     key: str = ""
 
@@ -317,7 +318,9 @@ class ScheduleState:
             slot_id=None if change and change.action == "add" else slot.id,
             origin_day=original, category=rule.category, location=slot.location or None,
             preparation_minutes=slot.preparation_minutes, teaching_week=week,
-            adjustment_ids=(change.id,) if change else (), explanation=explanation, key=key,
+            adjustment_ids=(change.id,) if change else (),
+            adjustment_actions=(change.action,) if change else (),
+            explanation=explanation, key=key,
         )
 
     def _candidates(self, day: date) -> Iterator[tuple[Occurrence, Adjustment | None]]:
@@ -406,6 +409,7 @@ class ScheduleState:
                 item, start_at=start, end_at=end, overridden=True,
                 key=item.key if not index else f"{item.key}:p{int(start.timestamp())}",
                 adjustment_ids=(*item.adjustment_ids, *(change.id for change in changes)),
+                adjustment_actions=(*item.adjustment_actions, "leave"),
                 explanation="、".join(filter(None, (item.explanation, *(c.source for c in changes)))),
                 preparation_minutes=item.preparation_minutes if not index else 0,
             )
@@ -433,5 +437,6 @@ def _override(item: Occurrence, change: Adjustment) -> Occurrence:
             item.preparation_minutes if change.preparation_minutes is None else change.preparation_minutes
         ),
         adjustment_ids=tuple(dict.fromkeys((*item.adjustment_ids, change.id))),
+        adjustment_actions=tuple(dict.fromkeys((*item.adjustment_actions, change.action))),
         explanation=item.explanation if change.action == "move" else change.source,
     )

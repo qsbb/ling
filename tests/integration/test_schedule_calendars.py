@@ -205,6 +205,8 @@ async def test_parallel_calendars_holiday_borrow_partial_leave_and_private_confl
         )
         assert len(context["events"]) == 2
         assert all(e["conflict"] for e in context["events"])
+        assert context["notes"][0]["action"] == "borrow"
+        assert next(e["actions"] for e in context["events"] if e["category"] == "school") == ["borrow"]
     online = await apply(client, adjust(
         borrowed, "override", target, slot_id="lab", occurrence_id=lab["id"],
         location="线上", preparation_minutes=0,
@@ -606,3 +608,37 @@ async def test_releasing_a_legacy_early_shift_does_not_recreate_last_nights_slee
         ("sleep", start, start + timedelta(hours=6)),
         ("commitment", start + timedelta(hours=6), clock.instant),
     ]
+
+
+async def test_confirm_waits_for_first_plan_but_planning_never_waits_for_an_edit(logged_in, monkeypatch):
+    from ling.domains.agenda.calendar import lock_writes, pin_for_plan
+
+    client = logged_in.client
+    body = save(slot())
+    view = await preview(client, body)
+    reached_write = asyncio.Event()
+
+    async def observing_lock(session, actor_id):
+        reached_write.set()
+        await lock_writes(session, actor_id)
+
+    monkeypatch.setattr(life_calendar, "lock_writes", observing_lock)
+    async with session_scope() as db:
+        # Final input check and publication share a lock. The new plan
+        # remains invisible to an edit on a different connection until commit.
+        assert await pin_for_plan(db, ACTOR)
+        await ensure_day_plan(db, actor_id=ACTOR, plan_day=MON, timezone=ZONE, now=NOW)
+        pending = asyncio.create_task(apply(client, body, view))
+        await asyncio.wait_for(reached_write.wait(), timeout=5)
+        assert not pending.done()
+        assert not await db.scalar(select(ScheduleCalendarChangeRow))
+    result = await asyncio.wait_for(pending, timeout=10)
+    anchor, = (await anchors())[1]
+    assert result["id"] in anchor.anchor_source_key
+    async with session_scope() as editing, session_scope() as planning:
+        await lock_writes(editing, ACTOR)
+        assert not await pin_for_plan(planning, ACTOR)
+        assert await pin_for_plan(planning, "other")
+        # Previews are reads, with a fresh comparison upon confirmation.
+        pending_preview = adjust(result, "holiday")
+        assert (await asyncio.wait_for(preview(client, pending_preview), timeout=5))["days"]

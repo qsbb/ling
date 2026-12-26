@@ -10,7 +10,7 @@ from zoneinfo import ZoneInfoNotFoundError
 
 from fastapi import APIRouter, Query
 from pydantic import BaseModel, Field
-from sqlalchemy import func, select
+from sqlalchemy import select
 
 from ling.api.deps import CurrentAuth, DbSession, SettingsDep
 from ling.api.errors import LingError
@@ -21,6 +21,7 @@ from ling.domains.agenda.calendar import (
     PRIVATE_APPOINTMENT,
     flag_existing_days,
     load_occurrences,
+    lock_writes,
     strict_zone,
 )
 from ling.domains.agenda.calendar_book import CalendarBook, load_book
@@ -161,13 +162,6 @@ def _conflict() -> LingError:
 def _check_revision(actual: int, requested: int | None) -> None:
     if requested != actual:
         raise _conflict()
-
-
-async def _lock_writes(session: DbSession, actor: str) -> None:
-    # Row locks cannot serialize two identical creates when the row does not
-    # yet exist. Use an actor-local transaction lock, like the intention service.
-    number = int.from_bytes(sha256(f"{CALENDAR_SOURCE}:mutate:{actor}".encode()).digest()[:8], "big", signed=True)
-    await session.execute(select(func.pg_advisory_xact_lock(number)))
 
 
 def _days(first: date, last: date) -> list[date]:
@@ -371,7 +365,7 @@ async def write(
 ) -> dict[str, str]:
     await _authorize(auth, session)
     actor = settings.actor_id
-    await _lock_writes(session, actor)
+    await lock_writes(session, actor)
     now = datetime.now(UTC)
     zones = await resolve_timezones(session, subject_id=auth.user.subject_id, env=settings.user_timezone)
     title = " ".join(body.title.split())
@@ -501,7 +495,7 @@ async def write(
 async def exception(entry_id: str, day: date, body: ExceptionWrite, auth: CurrentAuth,
                     session: DbSession, settings: SettingsDep) -> dict[str, str]:
     await _authorize(auth, session)
-    await _lock_writes(session, settings.actor_id)
+    await lock_writes(session, settings.actor_id)
     rule = await session.get(ScheduleRecurrenceRuleRow, entry_id, with_for_update=True)
     if rule is None or rule.actor_id != settings.actor_id or rule.state == "cancelled":
         raise _not_found()
@@ -538,7 +532,7 @@ async def remove(kind: Literal["intent", "appointment", "weekly"], entry_id: str
                  revision: int, auth: CurrentAuth, session: DbSession, settings: SettingsDep) -> dict[str, str]:
     await _authorize(auth, session)
     actor, now = settings.actor_id, datetime.now(UTC)
-    await _lock_writes(session, actor)
+    await lock_writes(session, actor)
     if kind == "intent":
         item = await session.scalar(select(ScheduleIntentionRow).where(
             ScheduleIntentionRow.id == entry_id, ScheduleIntentionRow.actor_id == actor,
@@ -580,9 +574,11 @@ async def remove(kind: Literal["intent", "appointment", "weekly"], entry_id: str
 
 async def _proposal(
     body: ScheduleCommand, auth: CurrentAuth, session: DbSession, settings: SettingsDep,
+    *, writing: bool = False,
 ) -> Proposal:
     await _authorize(auth, session)
-    await _lock_writes(session, settings.actor_id)
+    if writing:
+        await lock_writes(session, settings.actor_id)
     zones = await resolve_timezones(session, subject_id=auth.user.subject_id, env=settings.user_timezone)
     book = await load_book(session, settings.actor_id)
     try:
@@ -651,7 +647,7 @@ async def preview_schedule(
 async def apply_schedule(
     body: ScheduleCommand, auth: CurrentAuth, session: DbSession, settings: SettingsDep,
 ) -> ScheduleReceipt:
-    proposal = await _proposal(body, auth, session, settings)
+    proposal = await _proposal(body, auth, session, settings, writing=True)
     record = proposal.record
     if not proposal.replay:
         if not body.preview_token:
