@@ -111,6 +111,11 @@
       "default": null,
       "title": "Segment Id"
     },
+    "source": {
+      "default": "",
+      "title": "Source",
+      "type": "string"
+    },
     "start_at": {
       "format": "date-time",
       "title": "Start At",

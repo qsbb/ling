@@ -1494,6 +1494,7 @@ class TodayOutlineItem(StrictModel):
     segment_id: IdStr | None = None
     relation: OutlineRelation
     anchor_kind: str = ""
+    source: str = ""
     rest_periods: list[TimelineRestPeriod] = Field(default_factory=list)
     title: str
     start_at: datetime

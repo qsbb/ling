@@ -81,6 +81,7 @@ async def test_sleep_changes_from_plan_to_record_and_early_waking(logged_in, mon
     for read in (timeline, outline):
         item = (await read(client))[bed]
         assert item["title"] == "预计休息" and item["anchor_kind"] == "sleep"
+        assert item["source"] == "model"
         assert times(item) == []
 
     start = _at(DAY, 21, 18)
@@ -116,6 +117,17 @@ async def test_elapsed_anchors_do_not_certify_sleep_or_rewrite_free_text(logged_
         items = await timeline(logged_in.client)
         assert items[bed]["title"] == "休息时段" and times(items[bed]) == []
         assert items[draft]["title"] == title and not times(items[draft])
+
+
+async def test_authored_sleep_title_keeps_its_original_words_on_both_views(logged_in, monkeypatch):
+    bed = await night(await _insert_plan(DAY), _at(DAY, 21), _at(DAY, 22))
+    async with session_scope() as db:
+        (await db.get_one(ScheduleSegmentRow, bed)).source = "user"
+    freeze(monkeypatch, _at(DAY, 21, 20))
+    for read in (timeline, outline):
+        item = (await read(logged_in.client))[bed]
+        assert item["title"] == "预计休息" and item["source"] == "user"
+        assert not times(item)
 
 
 async def test_sleep_across_touching_midnight_keeps_original_times(logged_in, monkeypatch):

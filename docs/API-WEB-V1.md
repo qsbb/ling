@@ -1320,7 +1320,7 @@ owner 的判定：`role=owner`，或登录账号绑在 owner 的 subject 上。
 | `state` | 同 §11.3（`empty`/`pending`/`ready`/`degraded`/`failed`/`unavailable`） |
 | `display_date` / `display_timezone` | 你的今天（展示时区） |
 | `plan_day` / `actor_timezone` | 她的今天（角色时区）——两者可以不是同一天 |
-| `items[]` | 最多 3 条 `{segment_id, relation, title, anchor_kind, start_at, end_at, rest_periods}`。休息记录与时间轴共用 §11.4 的语义和权限 |
+| `items[]` | 最多 3 条 `{segment_id, relation, title, source, anchor_kind, start_at, end_at, rest_periods}`。标题来源和休息记录与时间轴共用 §11.4 的语义和权限 |
 | `note` | 一句纯文本状态说明（空态/降级/失败各不相同） |
 
 `now` 表示覆盖此刻的计划段，`next` 是下一条普通计划或预计睡眠，

@@ -458,6 +458,7 @@ def select_today_outline(
                 segment_id=segment_id,
                 relation=relation,
                 anchor_kind=str(segment.anchor_kind or ""),
+                source=str(getattr(segment, "source", "") or ""),
                 rest_periods=(rest_periods or {}).get(segment_id, []),
                 title=_segment_title(segment, moment),
                 start_at=_aware(segment.start_at),
