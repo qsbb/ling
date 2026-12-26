@@ -1652,6 +1652,8 @@ LING_WEB_DIST_HOST=../clients/web-console/dist
 # 本检出对应的绝对路径，仅作人工核对/复制 export 用，**未生效、不要取消注释**：
 #   LING_WEB_DIST_HOST=$ROOT/clients/web-console/dist
 LING_USER_TIMEZONE=Asia/Shanghai
+# 日程观察。设为 0 使用旧版日程规划，暂停作品邀请。
+LING_AGENDA_OBSERVATION_ENABLED=1
 # 从独处时留下的想法发起私人创作，需同时启用这两项。
 LING_AUTONOMOUS_LIFE_ENABLED=0
 LING_LIFE_MOTIVES_ENABLED=0

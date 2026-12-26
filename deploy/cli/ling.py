@@ -2452,6 +2452,8 @@ def render_env(options: InstallOptions, secret_values: dict[str, str]) -> str:
         "LING_API_REPLICAS=1",
         "LING_WORKER_REPLICAS=1",
         "",
+        "# 日程观察。设为 0 使用旧版日程规划，暂停作品邀请。",
+        "LING_AGENDA_OBSERVATION_ENABLED=1",
         "# 从独处时留下的想法发起私人创作，需同时启用这两项。",
         "LING_AUTONOMOUS_LIFE_ENABLED=0",
         "LING_LIFE_MOTIVES_ENABLED=0",

@@ -2005,6 +2005,7 @@ def test_install_env_provides_every_required_interpolation(ws: Workspace) -> Non
     ):
         assert key in required, (key, "compose 里应保持必填插值")
     env_values = _updater_env_lines(ws.install_dir / ".env")
+    assert env_values["LING_AGENDA_OBSERVATION_ENABLED"] == "1"
     assert env_values["LING_AUTONOMOUS_LIFE_ENABLED"] == "0"
     assert env_values["LING_LIFE_MOTIVES_ENABLED"] == "0"
     missing = sorted(required - set(env_values))
@@ -2524,7 +2525,7 @@ def test_instance_appearing_after_lock_is_refused(ws: Workspace) -> None:
 def test_existing_env_is_never_overwritten(ws: Workspace) -> None:
     ws.install_dir.mkdir(parents=True)
     env_file = ws.install_dir / ".env"
-    env_file.write_text("MARKER=keep-me\n", encoding="utf-8")
+    env_file.write_text("MARKER=keep-me\nLING_AGENDA_OBSERVATION_ENABLED=0\n", encoding="utf-8")
     env_file.chmod(0o600)
     before = hashlib.sha256(env_file.read_bytes()).hexdigest()
 
