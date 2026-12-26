@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-from dataclasses import replace
-from datetime import datetime
+from dataclasses import dataclass, replace
+from datetime import date, datetime, timedelta
 from zoneinfo import ZoneInfo
 
 from sqlalchemy import and_, or_, select
@@ -11,7 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from ling.domains.agenda.calendar_book import CalendarBook
 from ling.domains.agenda.calendar_commands import Proposal
-from ling.domains.agenda.calendar_rules import DAY, Occurrence
+from ling.domains.agenda.calendar_rules import DAY, Occurrence, dates
 from ling.infra.local_time import resolve_local_minute
 from ling.infra.models import DayPlanRow, ScheduleSegmentRow
 from ling.infra.security import new_id
@@ -34,22 +34,78 @@ def _relevant(
     }
 
 
+async def _plans(
+    session: AsyncSession, actor_id: str, now: datetime, windows: list[tuple[datetime, datetime]],
+) -> list[DayPlanRow]:
+    # Include preparation on the preceding day. Select real plans by UTC
+    # window, not by another zone's weekday or a fixed look-ahead limit.
+    return list(await session.scalars(select(DayPlanRow).where(
+        DayPlanRow.actor_id == actor_id,
+        DayPlanRow.window_end_at > now,
+        or_(*(
+            and_(DayPlanRow.window_start_at < end, DayPlanRow.window_end_at > start - DAY)
+            for start, end in windows
+        )),
+    ).order_by(DayPlanRow.plan_day).with_for_update().execution_options(populate_existing=True)))
+
+
+@dataclass(frozen=True)
+class LegacyPeriod:
+    """Where a single-weekday rule or appointment applied before or after an edit."""
+
+    id: str
+    first: date
+    last: date
+    zone: ZoneInfo
+    weekday: int | None
+
+    def sources(self, start: datetime, end: datetime) -> set[str]:
+        first = max(self.first, start.astimezone(self.zone).date())
+        last = min(self.last, (end - timedelta(microseconds=1)).astimezone(self.zone).date())
+        if self.weekday is None:
+            return {f"agenda_plan:{self.id}"} if first <= last else set()
+        return {
+            f"recurrence:{self.id}:{day}" for day in dates(first, last)
+            if day.weekday() == self.weekday
+        }
+
+
+async def reconcile_legacy_change(
+    session: AsyncSession, *, actor_id: str, now: datetime, periods: list[LegacyPeriod],
+) -> None:
+    windows = [
+        (resolve_local_minute(p.first, 0, p.zone), resolve_local_minute(p.last, 1440, p.zone))
+        for p in periods
+    ]
+    for plan in await _plans(session, actor_id, now, windows):
+        start, end = plan.window_start_at, plan.window_end_at
+        refs = {ref for p in periods for ref in p.sources(start, end)}
+        upcoming = {ref for p in periods for ref in p.sources(end, end + DAY)} - refs
+        if upcoming:
+            sources = await session.scalars(select(ScheduleSegmentRow.source_event_ids).where(
+                ScheduleSegmentRow.plan_id == plan.id, ScheduleSegmentRow.status == "current",
+                ScheduleSegmentRow.anchor_kind == "", ScheduleSegmentRow.start_at >= now,
+            ))
+            refs.update(ref for row in sources for ref in row if ref in upcoming)
+        if refs:
+            await reconcile_plan(session, plan, now=now, changed_sources=refs)
+        elif upcoming and plan.night:
+            from ling.domains.agenda.nights import reconcile_calendar_night
+
+            if await reconcile_calendar_night(session, plan, now=now, revision=plan.revision + 1):
+                plan.revision += 1
+                plan.updated_at = now
+    await session.flush()
+
+
 async def reconcile_schedule_change(session: AsyncSession, proposal: Proposal) -> None:
     record = proposal.record
     zone = ZoneInfo(proposal.timezone)
-    # Include preparation on the preceding day and the final shift's night
-    # tail. Select real plans by UTC window, not by another zone's weekday.
     windows = [
-        and_(
-            DayPlanRow.window_start_at < resolve_local_minute(last + DAY, 1440, zone),
-            DayPlanRow.window_end_at > resolve_local_minute(first, 0, zone) - DAY,
-        ) for first, last in proposal.affected()
+        (resolve_local_minute(first, 0, zone), resolve_local_minute(last + DAY, 1440, zone))
+        for first, last in proposal.affected()
     ]
-    plans = list(await session.scalars(select(DayPlanRow).where(
-        DayPlanRow.actor_id == record.actor_id,
-        DayPlanRow.window_end_at > record.effective_at,
-        or_(*windows),
-    ).order_by(DayPlanRow.plan_day).with_for_update().execution_options(populate_existing=True)))
+    plans = await _plans(session, record.actor_id, record.effective_at, windows)
     for plan in plans:
         before = _relevant(proposal.before, plan, record.schedule_id)
         after = _relevant(proposal.after, plan, record.schedule_id)
@@ -120,11 +176,24 @@ async def reconcile_plan(
             or (a.kind == "sleep" and not a.source_id and plan.state != "pending")
         ], window_start=start, window_end=end, not_before=now,
     )
-    additions = {
-        (draft.start_at, draft.end_at, tuple(draft.source_event_ids)): draft
-        for draft in desired
-    }
-    calendar = [a for a in desired if a.anchor_kind == "commitment"]
+    additions = {}
+    for draft in desired:
+        if draft.start_at < now:
+            # Restoring an early shift's time does not make the person go
+            # back to bed, or add a second full night over elapsed segments.
+            active = next((
+                row for row in rows if row.start_at < now and row.anchor_kind == draft.anchor_kind
+                and (row.source == "baseline" if draft.anchor_kind == "sleep"
+                     else draft.source_event_ids[0] in row.source_event_ids)
+            ), None)
+            if draft.anchor_kind == "sleep" and active is None:
+                continue
+            draft = replace(draft, start_at=max(draft.start_at, active.start_at if active else now))
+        additions[(draft.start_at, draft.end_at, tuple(draft.source_event_ids))] = draft
+    calendar = [
+        a for a in additions.values()
+        if a.anchor_kind == "commitment" and a.source_event_ids[0] in changed_sources
+    ]
     retired: set[str] = set()
     for row in sorted(rows, key=lambda r: ("block", "hour", "minute").index(r.layer)):
         refs = tuple(row.source_event_ids or ())

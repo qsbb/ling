@@ -248,7 +248,7 @@ async def flag_existing_days(
         DayPlanRow.actor_id == actor_id,
         DayPlanRow.plan_day.between(first - timedelta(days=int(refresh_hard)), last),
         DayPlanRow.window_end_at > now,
-    ).order_by(DayPlanRow.plan_day).with_for_update()))
+    ).order_by(DayPlanRow.plan_day).with_for_update().execution_options(populate_existing=True)))
     for plan in plans:
         if plan.plan_day < first or (weekday is not None and plan.plan_day.weekday() != weekday):
             if refresh_hard and plan.night and await nights.reconcile_calendar_night(

@@ -553,3 +553,56 @@ async def test_mid_shift_pause_and_later_resume_keep_distinct_stable_sources(log
             )
             assert occurrence and occurrence.start_at == datetime.fromisoformat(item["start_at"])
     assert {r.anchor_source_key for r in (await anchors())[1]} == {first["id"], second["id"]}
+
+
+async def test_legacy_rule_edit_after_90_days_reconciles_the_actual_utc_day(logged_in):
+    client = logged_in.client
+    local_day = MON + 140 * DAY
+    first, second = local_day - DAY, local_day
+    async with session_scope() as db:
+        for day in (first, second):
+            await ensure_day_plan(db, actor_id=ACTOR, plan_day=day, timezone="UTC", now=NOW)
+    body = {
+        "kind": "weekly", "title": "早市", "start_minute": 30, "end_minute": 90,
+        "weekday": 0, "date_start": MON.isoformat(), "date_end": (local_day + 7 * DAY).isoformat(),
+        "request_key": str(uuid4()),
+    }
+    created = await client.post(ROOT, json=body)
+    assert created.status_code == 200, created.text
+    key = created.json()["id"]
+    original, = (await anchors(first))[1]
+    assert original.start_at.hour == 16 and original.anchor_source_key == f"recurrence:{key}:{local_day}"
+    assert not (await anchors(second))[1]
+    updated = await client.put(f"{ROOT}/{key}", json={**body, "revision": 1, "weekday": 1})
+    assert updated.status_code == 200, updated.text
+    assert not (await anchors(first))[1]
+    replacement, = (await anchors(second))[1]
+    assert replacement.anchor_source_key == f"recurrence:{key}:{local_day + DAY}"
+    deleted = await client.delete(f"{ROOT}/weekly/{key}", params={"revision": 2})
+    assert deleted.status_code == 200, deleted.text
+    assert not (await anchors(second))[1]
+
+
+async def test_releasing_a_legacy_early_shift_does_not_recreate_last_nights_sleep(logged_in, clock):
+    client = logged_in.client
+    await plans(MON)
+    start = plan_day_window(MON, ZONE)[0]
+    created = await client.post(ROOT, json={
+        "kind": "weekly", "title": "早市", "start_minute": 360, "end_minute": 420,
+        "weekday": 0, "date_start": MON.isoformat(), "date_end": MON.isoformat(),
+        "request_key": str(uuid4()),
+    })
+    assert created.status_code == 200, created.text
+    clock.instant = start + timedelta(hours=6, minutes=30)
+    key = created.json()["id"]
+    deleted = await client.delete(f"{ROOT}/weekly/{key}", params={"revision": 1})
+    assert deleted.status_code == 200, deleted.text
+    async with session_scope() as db:
+        earlier = list(await db.scalars(select(ScheduleSegmentRow).where(
+            ScheduleSegmentRow.actor_id == ACTOR, ScheduleSegmentRow.status == "current",
+            ScheduleSegmentRow.start_at < clock.instant,
+        ).order_by(ScheduleSegmentRow.start_at)))
+    assert [(row.anchor_kind, row.start_at, row.end_at) for row in earlier] == [
+        ("sleep", start, start + timedelta(hours=6)),
+        ("commitment", start + timedelta(hours=6), clock.instant),
+    ]

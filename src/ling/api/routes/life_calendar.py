@@ -32,7 +32,11 @@ from ling.domains.agenda.calendar_commands import (
     digest,
     propose,
 )
-from ling.domains.agenda.calendar_reconcile import reconcile_schedule_change
+from ling.domains.agenda.calendar_reconcile import (
+    LegacyPeriod,
+    reconcile_legacy_change,
+    reconcile_schedule_change,
+)
 from ling.domains.agenda.calendar_rules import DAY, Adjustment, Occurrence, Schedule
 from ling.domains.agenda.intents import IntentError, IntentService
 from ling.domains.agenda.timeline import _local_minute_instant, display_day_for, plan_day_window
@@ -353,14 +357,9 @@ def _derived_id(actor: str, kind: str, key: UUID) -> str:
     return "lcal_" + sha256(f"{actor}:{kind}:{key}".encode()).hexdigest()[:40]
 
 
-async def _flag(
-    session: DbSession, *, actor: str, first: date, last: date, now: datetime,
-    sources: tuple[str, ...] = (), refresh_hard: bool = False, weekday: int | None = None,
-    preserve_changed: bool = True,
-) -> None:
-    await flag_existing_days(
-        session, actor_id=actor, first=first,
-        last=last, now=now, changed_sources=sources, refresh_hard=refresh_hard, weekday=weekday, preserve_changed=preserve_changed,
+def _period(entry: CalendarEntry, day: date | None = None) -> LegacyPeriod:
+    return LegacyPeriod(
+        entry.id, day or entry.date_start, day or entry.date_end, strict_zone(entry.timezone), entry.weekday,
     )
 
 
@@ -404,9 +403,9 @@ async def write(
                 _check_revision(old.revision, body.revision)
                 timezone = old.target_timezone
                 await service.revoke(old.id, evidence_ref=source, now=now)
-                await _flag(
-                    session, actor=actor, first=old.target_start_day, last=old.target_end_day,
-                    now=now, sources=(f"intention:{old.id}",),
+                await flag_existing_days(
+                    session, actor_id=actor, first=old.target_start_day, last=old.target_end_day,
+                    now=now, changed_sources=(f"intention:{old.id}",),
                 )
             result = await service.create(
                 kind="other", title=title, target_start_day=body.date_start,
@@ -418,11 +417,11 @@ async def write(
         stored = await session.get(ScheduleIntentionRow, result.intention_id)
         assert stored is not None
         stored.calendar_duration_minutes = body.duration_minutes
-        await _flag(session, actor=actor, first=body.date_start, last=body.date_end, now=now)
+        await flag_existing_days(session, actor_id=actor, first=body.date_start, last=body.date_end, now=now)
         return {"id": result.intention_id}
     start, end = _clock_range(body.start_minute, body.end_minute)
     identifier = entry_id or _derived_id(actor, body.kind, body.request_key)
-    old_sources: tuple[str, ...] = ()
+    periods: list[LegacyPeriod] = []
     if body.kind == "appointment":
         row = await session.get(AgendaPlanRow, identifier, with_for_update=True)
         if row is not None:
@@ -439,12 +438,7 @@ async def write(
             if _utc(row.start_at) <= now:
                 raise _invalid("已经开始的安排不能改期")
             timezone = row.timezone
-            old_sources = (f"agenda_plan:{row.id}",)
-            previous_appointment = _appointment(row)
-            await _flag(
-                session, actor=actor, first=previous_appointment.date_start, last=previous_appointment.date_end,
-                now=now, sources=old_sources, refresh_hard=True, preserve_changed=False,
-            )
+            periods.append(_period(_appointment(row)))
         elif entry_id is not None:
             raise _not_found()
         if body.date_start != body.date_end:
@@ -466,6 +460,7 @@ async def write(
         else:
             row.revision += 1
         row.calendar_title, row.timezone, row.start_at, row.end_at = title, timezone, start_at, end_at
+        periods.append(LegacyPeriod(identifier, body.date_start, body.date_end, zone, None))
     else:
         if body.weekday is None:
             raise _invalid("请选择每周重复的星期")
@@ -481,14 +476,7 @@ async def write(
                     raise _conflict()
                 return {"id": rule.id}
             _check_revision(rule.revision, body.revision)
-            old_sources = tuple(
-                f"recurrence:{rule.id}:{d}" for d in _days(
-                    max(rule.effective_start_day, display_day_for(now, rule.timezone)),
-                    min(rule.effective_end_day, display_day_for(now, rule.timezone) + timedelta(days=90)),
-                ) if d.weekday() == rule.weekday
-            )
-            await _flag(session, actor=actor, first=rule.effective_start_day,
-                        last=rule.effective_end_day, now=now, sources=old_sources, refresh_hard=True, weekday=rule.weekday, preserve_changed=False)
+            periods.append(_period(_rule(rule)))
             rule.revision += 1
             timezone = rule.timezone
         elif entry_id is not None:
@@ -503,11 +491,9 @@ async def write(
         rule.title, rule.weekday, rule.timezone = title, body.weekday, timezone
         rule.start_local_minute, rule.end_local_minute = start, end
         rule.effective_start_day, rule.effective_end_day = body.date_start, body.date_end
+        periods.append(_period(_rule(rule)))
     await session.flush()
-    await _flag(
-        session, actor=actor, first=body.date_start, last=body.date_end, now=now,
-        refresh_hard=True, weekday=body.weekday if body.kind == "weekly" else None,
-    )
+    await reconcile_legacy_change(session, actor_id=actor, now=now, periods=periods)
     return {"id": identifier}
 
 
@@ -527,6 +513,8 @@ async def exception(entry_id: str, day: date, body: ExceptionWrite, auth: Curren
     if original <= now:
         raise _invalid("不能修改已经发生的单次安排")
     row = await session.get(ScheduleRecurrenceExceptionRow, (entry_id, day), with_for_update=True)
+    if row and row.start_minute is not None and _local_minute_instant(day, row.start_minute, strict_zone(rule.timezone)) <= now:
+        raise _invalid("调整后的时段已经开始")
     if body.action == "restore":
         if row is None:
             return {"id": entry_id}
@@ -541,8 +529,7 @@ async def exception(entry_id: str, day: date, body: ExceptionWrite, auth: Curren
         row.start_minute, row.end_minute = start, end
     rule.revision += 1
     await session.flush()
-    await _flag(session, actor=rule.actor_id, first=day, last=day, now=now,
-                sources=(f"recurrence:{rule.id}:{day}",), refresh_hard=True)
+    await reconcile_legacy_change(session, actor_id=rule.actor_id, now=now, periods=[_period(_rule(rule), day)])
     return {"id": entry_id}
 
 
@@ -552,8 +539,6 @@ async def remove(kind: Literal["intent", "appointment", "weekly"], entry_id: str
     await _authorize(auth, session)
     actor, now = settings.actor_id, datetime.now(UTC)
     await _lock_writes(session, actor)
-    sources: tuple[str, ...]
-    recurrence_weekday: int | None = None
     if kind == "intent":
         item = await session.scalar(select(ScheduleIntentionRow).where(
             ScheduleIntentionRow.id == entry_id, ScheduleIntentionRow.actor_id == actor,
@@ -567,8 +552,11 @@ async def remove(kind: Literal["intent", "appointment", "weekly"], entry_id: str
             )
         except IntentError as exc:
             raise _invalid(str(exc)) from exc
-        start, end = item.target_start_day, item.target_end_day
-        sources = (f"intention:{item.id}",)
+        await flag_existing_days(
+            session, actor_id=actor, first=item.target_start_day, last=item.target_end_day, now=now,
+            changed_sources=(f"intention:{item.id}",),
+        )
+        return {"id": entry_id}
     elif kind == "appointment":
         row = await session.get(AgendaPlanRow, entry_id, with_for_update=True)
         if row is None or row.actor_id != actor or row.calendar_title is None or row.state != "planned":
@@ -576,25 +564,17 @@ async def remove(kind: Literal["intent", "appointment", "weekly"], entry_id: str
         _check_revision(row.revision, revision)
         if _utc(row.start_at) <= now:
             raise _invalid("已开始的时间约定不能取消")
-        view = _appointment(row)
-        start, end, sources = view.date_start, view.date_end, (f"agenda_plan:{row.id}",)
+        period = _period(_appointment(row))
         row.state, row.revision = "cancelled", row.revision + 1
     else:
         rule = await session.get(ScheduleRecurrenceRuleRow, entry_id, with_for_update=True)
         if rule is None or rule.actor_id != actor or rule.state == "cancelled":
             raise _not_found()
         _check_revision(rule.revision, revision)
-        start, end = rule.effective_start_day, rule.effective_end_day
-        recurrence_weekday = rule.weekday
-        today = display_day_for(now, rule.timezone)
-        sources = tuple(
-            f"recurrence:{rule.id}:{d}" for d in _days(max(start, today), min(end, today + timedelta(days=90)))
-            if d.weekday() == rule.weekday
-        )
+        period = _period(_rule(rule))
         rule.state, rule.revision = "cancelled", rule.revision + 1
     await session.flush()
-    await _flag(session, actor=actor, first=start, last=end, now=now, sources=sources,
-                refresh_hard=kind != "intent", weekday=recurrence_weekday)
+    await reconcile_legacy_change(session, actor_id=actor, now=now, periods=[period])
     return {"id": entry_id}
 
 
