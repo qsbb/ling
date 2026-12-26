@@ -6,6 +6,7 @@ import asyncio
 import io
 import json
 from dataclasses import dataclass
+from datetime import datetime
 from time import monotonic
 
 from PIL import Image
@@ -56,6 +57,7 @@ class Link:
     inspecting: tuple[c.Observation, c.Click | c.Drag | c.Scroll] | None = None
     stage: str = ""
     last_seq: int = 0
+    received_at: datetime | None = None
     crop: c.Crop | None = None
     visual: bool = False
     from_picture: bool = False
@@ -293,6 +295,7 @@ class Link:
             or (obs.frame and obs.frame.local and not obs.targets)
         )
         self.last_seq, self.stage = obs.capture_seq, "thinking"
+        self.received_at = utcnow()
         previous, self.previous = self.previous, None
         from_picture, self.from_picture = self.from_picture, False
         if pixels and obs.frame:
@@ -354,6 +357,7 @@ class Link:
             before_io,
             previous,
             from_picture=from_picture,
+            received_at=self.received_at,
         )
 
     def scene_stamp(self, obs: c.Observation) -> str:
@@ -378,7 +382,12 @@ class Link:
         *,
         dependency: str | None = None,
     ):
-        if not self.watch or obs.watch_id != self.watch.watch_id or self.stage != "thinking":
+        if (
+            not self.watch
+            or obs.watch_id != self.watch.watch_id
+            or self.stage != "thinking"
+            or self.received_at is None
+        ):
             return None
         async with session_scope() as db:
             device = await self.device(db)
@@ -403,7 +412,9 @@ class Link:
                     cu.transition(run, "paused", "model_failed")
                 return self.release()
             if isinstance(choice, c.Reflect):
-                computer_readings.reflect(db, self.box, run, grant, cfg, obs, choice)
+                computer_readings.reflect(
+                    db, self.box, run, grant, cfg, obs, choice, received_at=self.received_at
+                )
                 return self.release()
             if choice is None:
                 cu.transition(run, "paused", "model_failed")
@@ -501,6 +512,7 @@ class Link:
                 grant.policy["action_model"],
                 [controller.description(k) for k in controller.options(grant, obs, run)],
                 only_target=only_target,
+                received_at=self.received_at,
             )
             self.stage = "prepared"
             return message

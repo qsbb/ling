@@ -47,7 +47,9 @@ def binding(run) -> list:
     ]
 
 
-def reflect(db, box, run, grant, cfg, obs: c.Observation, choice: c.Reflect) -> None:
+def reflect(
+    db, box, run, grant, cfg, obs: c.Observation, choice: c.Reflect, *, received_at: datetime
+) -> None:
     now = utcnow()
     end = until(grant, run, cfg, now)
     target = next((t for t in obs.targets if t.target_ref == choice.target_ref), None)
@@ -58,7 +60,10 @@ def reflect(db, box, run, grant, cfg, obs: c.Observation, choice: c.Reflect) -> 
     # Only an exact displayed field is testimony. Never persist a proposed quote or full tree.
     value = {
         "source": binding(run),
+        # Inference may finish on a different day. Timestamp the input we received.
         "when": now.isoformat(),
+        "received_at": received_at.isoformat(),
+        "truncated": obs.truncated,
         "until": end.isoformat(),
         "witness": [obs.obs_id, target.target_ref, target.state_ref],
         "field": choice.field,
@@ -80,10 +85,16 @@ class Reading:
     observed: str = field(repr=False)
     thought: str | None = field(repr=False)
     when: str
+    received_at: str | None
+    truncated: bool | None
 
     def render(self) -> dict:
+        times: dict = {"选留时间": self.when}
+        if self.received_at:
+            times["收到界面文字的时间"] = self.received_at
+            times["当时只取得部分控件"] = self.truncated
         return {
-            "观察时间": self.when,
+            **times,
             "当时控件显示的片段，内容未经查证": self.observed,
             "当时的想法，可能有误": self.thought,
             "仅限当前活动使用至": self.expires.isoformat(),
@@ -147,6 +158,8 @@ async def source(db, settings, run, cfg, now: datetime) -> Reading | None:
             value["observed"],
             value["thought"],
             value["when"],
+            value.get("received_at"),
+            value.get("truncated"),
         )
     except (InvalidTag, ValueError, KeyError, TypeError):
         return None

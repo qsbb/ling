@@ -314,10 +314,15 @@ function RunCard({ run, selected, available, editable, busy, onCommand, onChange
         <p dir="auto">{waiting.report.conclusion}</p>
         <h3>界面原文</h3>
         <dl>{waiting.report.sources.map((source, index) => <div key={index}>
-          <dt>{source.step === 'previous' ? '上一步操作前' : '本次读到'} · {source.field === 'value' ? '控件值' : '控件名称'}</dt>
+          <dt>
+            <span>{source.step === 'previous' ? '上一步操作前' : '本次读到'} · {source.field === 'value' ? '控件值' : '控件名称'}</span>
+            <time dateTime={source.received_at}>收到于 {new Date(source.received_at).toLocaleString('zh-CN')}</time>
+          </dt>
           <dd dir="auto">{source.text}</dd>
         </div>)}</dl>
-        <p className="desktop-card__note">原文只代表当时界面显示的内容。请在本机核对来源、时间和判断，验收后这里不再保留。</p>
+        {waiting.report.sources.some(s => s.truncated) &&
+          <p className="cu-error">至少一次只读取了部分控件，未读到的内容仍需核实。</p>}
+        <p className="desktop-card__note">时间以服务收到界面文字为准。请在本机核对原文和判断，验收后这里不再保留。</p>
       </section>}
       {waiting.text != null && <pre>{waiting.text}</pre>}
       {run.source === 'work' && run.check === 'value' ? <span>待交付的稿件请在原事项中核对。</span>

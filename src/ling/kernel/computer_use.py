@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 from collections.abc import Awaitable, Callable
+from datetime import datetime
 from typing import Any
 
 from pydantic import RootModel
@@ -227,6 +228,7 @@ async def decide(
     before_io: Callable[[], Awaitable[None]],
     previous: computer_context.Previous | None = None,
     *,
+    received_at: datetime,
     from_picture: bool = False,
 ) -> c.Choice | c.ReviewReport | None:
     if (pixels or obs.frame) and not can_view(grant, run):
@@ -251,7 +253,11 @@ async def decide(
     if previous and (pixels or framed or not previous.matches(run, grant.policy["action_model"])):
         previous = None
     sources = (
-        computer_context.excerpts(controls, previous) if "report" in offered and not pixels else {}
+        computer_context.excerpts(
+            controls, previous, received_at=received_at, truncated=obs.truncated
+        )
+        if "report" in offered and not pixels
+        else {}
     )
     if "report" in offered and not sources:
         offered.remove("report")

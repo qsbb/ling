@@ -106,5 +106,5 @@
 .cu-report h3:not(:first-child) { border-top: 1px solid var(--line); margin-top: 4px; padding-top: 10px; }
 .cu-report dl { display: grid; gap: 10px; max-height: 20rem; overflow: auto; }
 .cu-report dl > div { border-inline-start: 2px solid var(--line); padding-inline-start: 10px; }
-.cu-report dt { color: var(--ink-soft); font-size: 12px; }
+.cu-report dt { display: flex; flex-wrap: wrap; column-gap: 16px; color: var(--ink-soft); font-size: 12px; }
 .cu-report :is(p, dd) { white-space: pre-wrap; overflow-wrap: anywhere; unicode-bidi: plaintext; }

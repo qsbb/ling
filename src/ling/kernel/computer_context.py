@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import re
 from dataclasses import dataclass
+from datetime import datetime
 from typing import Annotated, Any, Literal
 
 from pydantic import Field
@@ -77,6 +78,8 @@ class Previous:
     revision: int
     op_id: str
     model: str
+    received_at: datetime
+    truncated: bool
     labels: list[dict[str, Any]]
     action: dict[str, str]
     options: list[str]
@@ -90,6 +93,7 @@ class Previous:
         options: list[str],
         *,
         only_target: bool,
+        received_at: datetime,
     ) -> Previous | None:
         # Never collect a screenshot, device identifier, editor content, selected
         # manuscript, key sequence or typed text. A title and a button click suffice.
@@ -115,6 +119,8 @@ class Previous:
             step.run_revision,
             step.op_id,
             model,
+            received_at,
+            only_target or obs.truncated,
             labels,
             {"kind": action.kind, "target_ref": chosen},
             options,
@@ -145,7 +151,11 @@ class Previous:
 
 
 def excerpts(
-    controls: list[dict[str, Any]], previous: Previous | None
+    controls: list[dict[str, Any]],
+    previous: Previous | None,
+    *,
+    received_at: datetime,
+    truncated: bool,
 ) -> dict[str, c.ControlExcerpt]:
     """Only displayed fields can be quoted. A value gets its own non-actionable alias."""
     result: dict[str, c.ControlExcerpt] = {}
@@ -153,19 +163,33 @@ def excerpts(
         for item in previous.labels:
             if item["name"].strip():
                 result[item["target_ref"]] = c.ControlExcerpt(
-                    step="previous", field="name", text=item["name"]
+                    step="previous",
+                    field="name",
+                    text=item["name"],
+                    received_at=previous.received_at,
+                    truncated=previous.truncated,
                 )
     reserved = {t["target_ref"] for t in controls}
     for number, item in enumerate(controls, 1):
         if item["name"].strip():
             result[item["target_ref"]] = c.ControlExcerpt(
-                step="current", field="name", text=item["name"]
+                step="current",
+                field="name",
+                text=item["name"],
+                received_at=received_at,
+                truncated=truncated,
             )
         if item["value"].strip():
             while f"v{number}" in reserved:
                 number += len(controls)
             alias = f"v{number}"
-            result[alias] = c.ControlExcerpt(step="current", field="value", text=item.pop("value"))
+            result[alias] = c.ControlExcerpt(
+                step="current",
+                field="value",
+                text=item.pop("value"),
+                received_at=received_at,
+                truncated=truncated,
+            )
             item["value_ref"] = alias
     return result
 
@@ -197,6 +221,8 @@ def for_review(
     payload["上一步读到的原文（只可引用）"] = {
         ref: t.text for ref, t in sources.items() if t.step == "previous"
     }
+    if previous.truncated:
+        payload["上一步只取得部分文字"] = True
     payload["本次读到的原文"] = now
     payload["本步选择"] = (
         "请先回答原问题。根据上一步和本次的原文，尽量用 report 引用已有依据，给出判断。"

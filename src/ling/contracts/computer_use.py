@@ -281,6 +281,8 @@ class PointerPreview(Strict):
 
 class ControlExcerpt(Strict):
     step: Literal["previous", "current"]
+    received_at: AwareDatetime
+    truncated: StrictBool
     field: Literal["name", "value"]
     text: str
 

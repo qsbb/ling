@@ -1,6 +1,6 @@
 """One private observation must not turn into content for another activity or audience."""
 
-from datetime import timedelta
+from datetime import datetime, timedelta
 from io import BytesIO
 
 import pytest
@@ -44,7 +44,9 @@ async def private_step(wire, aid, decision, *, rev=1, **kwargs):
     return planner.menus
 
 
-async def reading(wire, *, choice=REFLECT, remember=True, vision=False, mode="read"):
+async def reading(
+    wire, *, choice=REFLECT, remember=True, vision=False, mode="read", truncated=False
+):
     wire.http.headers["Accept"] = c.V2_MEDIA
     await wire.close()
     wire.scope = dict(
@@ -63,6 +65,7 @@ async def reading(wire, *, choice=REFLECT, remember=True, vision=False, mode="re
     await wire.send(
         wire.observation(
             watch,
+            truncated=truncated,
             targets=[
                 dict(
                     target_ref="announcement",
@@ -402,3 +405,38 @@ async def test_vision_cannot_write_thought_but_can_return_to_controls(
         else:
             assert run.state == "paused" and not run.evidence.get("reading_until")
     assert "reflect" not in visual["messages"][-1].content
+
+
+async def test_record_keeps_time_of_arrival_distinct_from_time_of_selection(wire):
+    called = []
+
+    async def select():
+        called.append(utcnow())
+        return REFLECT
+
+    aid, rid = await reading(wire, choice=select, truncated=True)
+    await deliver(rid)
+    async with session_scope() as db:
+        row = await db.get_one(ActivityRow, aid)
+        note = await computer_readings.recall(db, wire.env.settings, row, utcnow())
+        assert note
+        data = note.render()
+        assert data["当时只取得部分控件"] is True
+        assert (
+            datetime.fromisoformat(data["收到界面文字的时间"])
+            <= called[0]
+            <= datetime.fromisoformat(data["选留时间"])
+        )
+        # An older retained note has a recording timestamp but no receipt time.
+        run = await db.get_one(cu.Run, rid)
+        box = wire.env.app.state.secret_box
+        raw = cu.unseal(box, run)
+        raw.pop("received_at")
+        raw.pop("truncated")
+        import json
+
+        run.sealed = box.encrypt(json.dumps(raw))
+        await db.flush()
+        old = await computer_readings.recall(db, wire.env.settings, row, utcnow())
+        assert old and old.render()["选留时间"] == data["选留时间"]
+        assert "收到界面文字的时间" not in old.render() and "当时只取得部分控件" not in old.render()

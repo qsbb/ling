@@ -2,6 +2,7 @@
 
 import json
 import shutil
+from datetime import datetime
 from uuid import uuid4
 
 import pytest
@@ -66,6 +67,17 @@ class Timetables(Field):
         return "observed", "scene_changed"
 
 
+def checked_sources(review):
+    sources = review["decision"]["report"]["sources"]
+    times = [datetime.fromisoformat(s["received_at"]) for s in sources]
+    assert all(t.tzinfo and t <= datetime.fromisoformat(review["updated_at"]) for t in times)
+    if [s["step"] for s in sources] == ["previous", "current"]:
+        assert times[0] < times[1]
+    if len({s["step"] for s in sources}) == 1:
+        assert len(set(times)) == 1
+    return [dict(step=s["step"], field=s["field"], text=s["text"]) for s in sources]
+
+
 def start(wire, **kwargs):
     return wire.start(goal=GOAL, value=None, check="review", review_sources=True, **kwargs)
 
@@ -90,13 +102,12 @@ async def test_compare_two_tables_shows_only_requested_excerpts_in_owner_review(
         result = await done(wire, run)
         assert result["reason"] == "review", result
         assert surface.calls == 1 and sock.images == 0
-        assert result["decision"]["report"] == {
-            "conclusion": RESULT,
-            "sources": [
-                dict(step="previous", field="name", text=EAST),
-                dict(step="current", field="value", text=WEST),
-            ],
-        }
+        assert result["decision"]["report"]["conclusion"] == RESULT
+        assert checked_sources(result) == [
+            dict(step="previous", field="name", text=EAST),
+            dict(step="current", field="value", text=WEST),
+        ]
+        assert not any(s["truncated"] for s in result["decision"]["report"]["sources"])
         assert UNRELATED not in json.dumps(result, ensure_ascii=False)
         shown = json.loads(endpoint.requests[1]["messages"][-1]["content"])
         assert shown["上一步读到的原文（只可引用）"]["p1"] == EAST
@@ -291,7 +302,7 @@ async def test_compare_offline_timetables_in_reverse_after_confirming_page_chang
             ).status_code == 200
             review = await done(wire, run)
             assert review["reason"] == "review", review
-            assert review["decision"]["report"]["sources"] == [
+            assert checked_sources(review) == [
                 dict(step="previous", field="name", text="9 月 3 日 西岸首班 08:05"),
                 dict(step="current", field="name", text="9 月 3 日 东岸首班 08:40"),
             ]
@@ -357,7 +368,7 @@ async def test_value_references_do_not_shadow_live_targets_and_cannot_be_invoked
     async with linked(logged_in, surface, tmp_path, model, frames=True) as (wire, _):
         await wire.grant(mode="operate")
         review = await done(wire, await start(wire))
-        assert review["decision"]["report"]["sources"] == [
+        assert checked_sources(review) == [
             {"step": "current", "field": "name", "text": UNRELATED},
             {"step": "current", "field": "value", "text": OLD_VALUE},
         ]
@@ -366,3 +377,32 @@ async def test_value_references_do_not_shadow_live_targets_and_cannot_be_invoked
         ).status_code == 200
         invalid = await done(wire, await start(wire))
         assert invalid["reason"] == "model_failed" and not surface.calls
+
+
+async def test_review_records_receipt_before_the_answer_and_marks_partial_data(logged_in, tmp_path):
+    from ling.infra.models import utcnow
+
+    class Partial(Timetables):
+        def capture(self, watch):
+            scene = super().capture(watch)
+            scene.truncated = True
+            return scene
+
+    called = []
+
+    async def answer():
+        called.append(utcnow())
+        return dict(kind="report", sources=["notice"], conclusion="还需要核对另一份资料")
+
+    model = Scripted()
+    model.choices = [answer]
+    async with linked(logged_in, Partial(), tmp_path, model, frames=True) as (wire, _):
+        await wire.grant(mode="read")
+        row = await done(wire, await start(wire))
+        (source,) = row["decision"]["report"]["sources"]
+        assert source["text"] == EAST and source["truncated"] is True
+        assert (
+            datetime.fromisoformat(source["received_at"])
+            <= called[0]
+            <= datetime.fromisoformat(row["updated_at"])
+        )

@@ -82,7 +82,10 @@ export interface UseRun {
     pointer?: PointerPreview | null;
     report?: {
       conclusion: string;
-      sources: { step: 'previous' | 'current'; field: 'name' | 'value'; text: string }[];
+      sources: {
+        step: 'previous' | 'current'; field: 'name' | 'value'; text: string;
+        received_at: string; truncated: boolean;
+      }[];
     } | null;
   } | null;
 }

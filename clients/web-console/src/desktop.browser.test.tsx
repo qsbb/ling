@@ -510,8 +510,8 @@ describe('电脑操作与配对页', () => {
               summary:waiting?'已观察到目标控件变化':'本人已核对',created_at:NOW,updated_at:NOW,
               decision:waiting && focus?{id:'reading',kind:'review',target:scope.label,
                 report:{conclusion:'西岸早一些',sources:[
-                  {step:'previous',field:'name',text:'东岸首班 08:40'},
-                  {step:'current',field:'value',text:quote},
+                  {step:'previous',field:'name',text:'东岸首班 08:40',received_at:'2026-11-24T00:59:45Z',truncated:true},
+                  {step:'current',field:'value',text:quote,received_at:NOW,truncated:false},
                 ]}}:null}] : [],
             action_model:{key:'m',label:'动作'},vision_model:null});
         },
@@ -540,6 +540,9 @@ describe('电脑操作与配对页', () => {
       expect(await report.getByText('上一步操作前 · 控件名称').isVisible()).toBe(true);
       expect(await report.getByText('本次读到 · 控件值').isVisible()).toBe(true);
       expect(await report.locator('dd').allTextContents()).toEqual(['东岸首班 08:40',quote]);
+      expect(await report.locator('time').first().getAttribute('datetime')).toBe('2026-11-24T00:59:45Z');
+      expect(await report.locator('time').last().getAttribute('datetime')).toBe(NOW);
+      expect(await report.getByText(/只读取了部分控件/).isVisible()).toBe(true);
       expect((await overflowOf(page)).doc).toBeLessThanOrEqual(1);
       await press('我已验收');
       await area.getByText('本人已核对').waitFor();
