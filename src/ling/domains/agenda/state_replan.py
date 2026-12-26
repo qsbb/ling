@@ -15,6 +15,8 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ling.contracts.model_output import parse_model_json
+from ling.domains.agenda.calendar import calendar_source_refs
+from ling.domains.agenda.contacts import contact_cue
 from ling.domains.agenda.replan import (
     REPLAN_KIND,
     REPLAN_LEASE_SECONDS,
@@ -74,6 +76,7 @@ class _Visible:
     plan_id: str
     source_current: bool = True
     detail: str | None = None
+    sources: frozenset[str] = frozenset()
 
     def model_value(self, alias: str) -> dict:
         return {
@@ -98,6 +101,33 @@ class _Edit:
 
 class _Conflict(ValueError):
     """Invalid proposal or no longer the snapshot the model saw."""
+
+
+def ordinary_segment(row: ScheduleSegmentRow) -> bool:
+    return (row.status == "current" and row.kind != "contact" and scope_movable(row) and not contact_cue(row)
+            and not calendar_source_refs(row.source_event_ids))
+
+
+def editable_branches(rows, now, *, owner=False, hidden=()):
+    """Move a whole future item, or only its unstarted steps once it has begun."""
+    current = {row.id: row for row in rows if row.status == "current"}
+    blocked = {
+        row.id for row in current.values()
+        if not ordinary_segment(row) or row.id in hidden or (not owner and row.source == "user")
+    }
+    for _ in range(2):  # block → hour → minute
+        blocked.update(row.id for row in current.values() if row.parent_id in blocked)
+    for _ in range(2):
+        blocked.update(row.parent_id for row in current.values() if row.id in blocked and row.parent_id)
+    selected = {}
+    for row in current.values():
+        if row.id in blocked or row.start_at <= now:
+            continue
+        parent = current.get(row.parent_id)
+        if row.parent_id and (not parent or not parent.start_at <= now < parent.end_at):
+            continue
+        selected[row.id] = row
+    return selected
 
 
 def _parse(raw, targets, aliases, start, end):
@@ -177,10 +207,9 @@ async def _targets(
                 ScheduleSegmentRow.actor_id == actor_id,
                 ScheduleSegmentRow.plan_id == plan_id,
                 ScheduleSegmentRow.status == "current",
-                ScheduleSegmentRow.parent_id.is_(None) if review else ScheduleSegmentRow.is_leaf.is_(True),
                 ScheduleSegmentRow.end_at > now,
                 ScheduleSegmentRow.start_at < end,
-            ).order_by(ScheduleSegmentRow.start_at, ScheduleSegmentRow.id).limit(_MAX_VISIBLE)
+            ).order_by(ScheduleSegmentRow.start_at, ScheduleSegmentRow.id).execution_options(populate_existing=True)
         )
     ).all()
     # A contact is not a timed activity. Prior-plan windows can cross midnight.
@@ -212,13 +241,22 @@ async def _targets(
         required.update(links or ())
     current = await current_authored_references(session, actor_id, now, required)
     out = {}
-    for i, row in enumerate(segments, 1):
+    editable = editable_branches(segments, now, hidden=revoked if review else ())
+    by_id = {row.id: row for row in segments}
+    visible = [s for s in segments if s.parent_id is None or s.id in editable]
+    for i, row in enumerate(visible[:_MAX_VISIBLE], 1):
         lo, hi = _aware(row.start_at), _aware(row.end_at)
+        sources = authored_inputs(row.source_event_ids)
+        parent = by_id.get(row.parent_id)
+        for _ in range(2):
+            if parent is None:
+                break
+            sources |= authored_inputs(parent.source_event_ids)
+            parent = by_id.get(parent.parent_id)
         out[f"b{i}"] = _Visible(
             row.id, row.kind, row.title[:75] if row.id not in revoked else "原安排的依据已撤回", lo, hi,
-            bool(lo > now and row.is_leaf and row.source != "user" and scope_movable(row)
-                 and (not review or row.id not in revoked)), plan_id, row.id not in revoked,
-            row.detail if review and row.id not in revoked else None,
+            row.id in editable, plan_id, row.id not in revoked,
+            row.detail if row.id not in revoked else None, sources if row.id not in revoked else frozenset(),
         )
     for i, contact in enumerate(contacts, 1):
         if contact.not_before is None:
@@ -232,7 +270,7 @@ async def _targets(
             contact.id, "contact", label, lo, hi,
             bool(contact.state in {"candidate", "bound_candidate"} and contact.delivery_operation_id is None
                  and contact.delivery_state is None and hi > now),
-            place, allowed,
+            place, allowed, sources=links if allowed else frozenset(),
         )
     return out
 
@@ -265,26 +303,40 @@ def _render(observed, targets, now, end, timezone, persona, *, review=None):
     )
 
 
-async def _apply(session, *, actor_id, plan, revision, edits, now, authored_refs):
+async def _apply(session, *, actor_id, plan, revision, edits, now, authored_refs, targets=None, owner=False):
     from ling.domains.agenda.contacts import edit_planned_window
 
     # Revalidate all candidates under write locks. Keep identity and receipts
     # on contact edits; a changed send claim invalidates the entire proposal.
+    sources = {ref for target in (targets or {}).values() for ref in target.sources}
+    if sources and await current_authored_references(session, actor_id, now, sources) != sources:
+        raise _Conflict("withdrawn_source")
     moved_ids = [e.target.id for e in edits if e.target is not None and e.target.kind != "contact"]
     rows = {}
+    branches = {}
     if moved_ids:
-        rows = {
+        current = {
             row.id: row for row in await session.scalars(
                 select(ScheduleSegmentRow).where(
                     ScheduleSegmentRow.actor_id == actor_id, ScheduleSegmentRow.plan_id == plan.id,
-                    ScheduleSegmentRow.id.in_(moved_ids),
+                    ScheduleSegmentRow.status == "current",
                 ).order_by(ScheduleSegmentRow.id).with_for_update().execution_options(populate_existing=True)
             )
         }
-        if len(rows) != len(moved_ids):
+        stale = await stale_schedule_observations(session, actor_id=actor_id, now=now, rows=current.values())
+        eligible = editable_branches(current.values(), now, owner=owner, hidden=stale if owner else ())
+        if not set(moved_ids) <= eligible.keys():
             raise _Conflict("segments_disappeared")
+        for key in moved_ids:
+            branch = {key: current[key]}
+            for _ in range(2):
+                branch.update({r.id: r for r in current.values() if r.parent_id in branch})
+            if any(r.start_at <= now for r in branch.values()):
+                raise _Conflict("already_started")
+            branches[key] = branch
+            rows.update(branch)
         actual = await session.scalar(select(ActivityRow.id).where(
-            ActivityRow.actor_id == actor_id, ActivityRow.schedule_segment_id.in_(moved_ids),
+            ActivityRow.actor_id == actor_id, ActivityRow.schedule_segment_id.in_(rows),
             ActivityRow.started_at.is_not(None),
         ).limit(1))
         if actual:
@@ -296,14 +348,13 @@ async def _apply(session, *, actor_id, plan, revision, edits, now, authored_refs
             continue
         row = rows.get(e.target.id) if e.target is not None else None
         if row and (
-            row.status != "current" or not row.is_leaf or row.source == "user" or not scope_movable(row)
-            or _aware(row.start_at) <= now
-            or (_aware(row.start_at), _aware(row.end_at)) != (e.target.start, e.target.end)
+            (_aware(row.start_at), _aware(row.end_at)) != (e.target.start, e.target.end)
+            or (e.op != "release" and any(key in stale for key in branches[row.id]))
         ):
             raise _Conflict("stale_target")
         if e.op == "release":
             continue
-        if not now < e.start < e.end <= _aware(plan.window_end_at):
+        if not now < e.start < e.end <= _aware(plan.window_end_at) or e.start < _aware(plan.window_start_at):
             raise _Conflict("late")
         if row is not None and row.parent_id:
             parent = await session.get(ScheduleSegmentRow, row.parent_id, populate_existing=True)
@@ -316,7 +367,7 @@ async def _apply(session, *, actor_id, plan, revision, edits, now, authored_refs
             (ScheduleSegmentRow.is_leaf.is_(True) | (ScheduleSegmentRow.anchor_kind != "")
              | (ScheduleSegmentRow.parent_id.is_(None) if not row or not row.parent_id else False)),
             ScheduleSegmentRow.start_at < e.end, ScheduleSegmentRow.end_at > e.start,
-            ScheduleSegmentRow.id.not_in(moved_ids),
+            ScheduleSegmentRow.id.not_in(rows),
         )
         if await session.scalar(conflict.limit(1)):
             raise _Conflict("occupied")
@@ -346,23 +397,76 @@ async def _apply(session, *, actor_id, plan, revision, edits, now, authored_refs
         if not any(isinstance(ref, str) and ref.startswith(_SEGMENT_ACTION) for ref in refs):
             refs.append(_SEGMENT_ACTION + (prior.id if prior else seg_id))
         refs.extend(authored_refs)
-        refs.append("reason:observation_replan")
+        if not prior:
+            # New prose may paraphrase private context. A rigid move keeps
+            # the original text and need not inherit unrelated plan sources.
+            refs.extend(sorted(sources))
+        refs.append("reason:owner_edit" if owner else "reason:observation_replan")
+        keep_steps = bool(prior and e.op == "move" and e.end - e.start == prior.end_at - prior.start_at
+                          and len(branches[prior.id]) > 1)
         session.add(ScheduleSegmentRow(
             id=seg_id, actor_id=actor_id, plan_id=plan.id,
             parent_id=prior.parent_id if prior else None, parent_key=prior.parent_key if prior else "",
             layer=prior.layer if prior else "block", kind=prior.kind if prior else e.kind,
-            title=prior.title if prior else e.title, detail=prior.detail if prior else e.detail,
+            title=prior.title if prior and e.op == "move" else e.title,
+            detail=prior.detail if prior and e.op == "move" else e.detail,
             place_id=prior.place_id if prior else None,
             start_at=e.start, end_at=e.end, commitment_level="tentative", status="current",
-            is_leaf=True, anchor_kind="", source="model", revision_created=revision + 1,
-            source_event_ids=list(dict.fromkeys(refs)), visibility="actor_private",
+            is_leaf=not keep_steps, anchor_kind="", source="user" if owner else "model", revision_created=revision + 1,
+            source_event_ids=list(dict.fromkeys(refs)),
+            visibility=prior.visibility if owner and e.op == "move" and prior else "actor_private",
             intention_id=prior.intention_id if prior else None,
             preparation_for_day=prior.preparation_for_day if prior else None,
             created_at=now, updated_at=now,
         ))
+        if keep_steps:
+            await session.flush()
+            await _shift_steps(session, branches[prior.id], prior, seg_id, e.start - prior.start_at, revision + 1, now)
     plan.revision = revision + 1
     plan.updated_at = now
     await session.flush()
+
+
+async def _shift_steps(session, branch, prior, seg_id, offset, revision, now):
+    """Keep the steps' relative times on a rigid move. Changed durations need fresh steps."""
+    parents = {prior.id: seg_id}
+    for _ in range(2):
+        children = {}
+        for step in branch.values():
+            if step.parent_id not in parents:
+                continue
+            new_parent = parents[step.parent_id]
+            children[step.id] = new_id("seg")
+            refs = [f"refine:{new_parent}" if r == f"refine:{step.parent_id}" else r
+                    for r in step.source_event_ids or ()]
+            session.add(ScheduleSegmentRow(
+                id=children[step.id], actor_id=step.actor_id, plan_id=step.plan_id,
+                parent_id=new_parent, parent_key=new_parent, layer=step.layer, kind=step.kind,
+                title=step.title, detail=step.detail, place_id=step.place_id,
+                start_at=step.start_at + offset, end_at=step.end_at + offset, is_leaf=step.is_leaf,
+                source=step.source, revision_created=revision, source_event_ids=refs, visibility=step.visibility,
+                intention_id=step.intention_id, preparation_for_day=step.preparation_for_day,
+                created_at=now, updated_at=now,
+            ))
+        if not children:
+            break
+        await session.flush()
+        parents = children
+
+
+async def edit_future_segment(session, *, plan, row, now, operation, title, start, end) -> bool:
+    """Use the locked plan and the same tree and conflict checks as an observation replan."""
+    target = _Visible(row.id, row.kind, row.title, row.start_at, row.end_at, True, row.plan_id)
+    edit = _Edit("release" if operation == "cancel" else operation, target, start, end, title)
+    try:
+        async with session.begin_nested():
+            await _apply(
+                session, actor_id=plan.actor_id, plan=plan, revision=plan.revision, edits=[edit],
+                now=now, authored_refs=(), owner=True,
+            )
+    except (_Conflict, IntegrityError):
+        return False
+    return True
 
 
 async def replan_on_observation_change(
@@ -516,7 +620,7 @@ async def replan_on_observation_change(
             async with session.begin_nested():
                 await _apply(
                     session, actor_id=actor_id, plan=plan, revision=revision,
-                    edits=edits, now=moment, authored_refs=sent.authored_references(),
+                    edits=edits, now=moment, authored_refs=sent.authored_references(), targets=targets,
                 )
         except (_Conflict, IntegrityError):
             return await defer_failed_attempt("stale")
@@ -642,7 +746,7 @@ async def review_day(
                         moving=[edit.target.id for edit in edits if edit.target],
                     )
                 await _apply(session, actor_id=actor_id, plan=plan, revision=revision, edits=edits,
-                             now=moment, authored_refs=sent.authored_references())
+                             now=moment, authored_refs=sent.authored_references(), targets=targets)
         except (_Conflict, IntegrityError, StaleRevisionError):
             return await finish("stale", failed=True)
         return await finish("revised")

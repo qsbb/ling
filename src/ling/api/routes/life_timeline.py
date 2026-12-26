@@ -80,21 +80,19 @@ from ling.domains.agenda.calendar import CALENDAR_SOURCE, calendar_source_refs
 from ling.domains.agenda.contacts import contact_cue, fixed_contact_window
 from ling.domains.agenda.intents import IntentService, IntentView
 from ling.domains.agenda.original_expression import invitation_need, opportunity_source
+from ling.domains.agenda.state_replan import (
+    edit_future_segment,
+    editable_branches,
+    ordinary_segment,
+)
 from ling.domains.agenda.timeline import (
     COMMITMENT_ANCHOR,
     SLEEP_ANCHOR,
-    ScopedDraft,
-    ScopeEdit,
-    ScopeError,
-    SegmentDraft,
-    StaleRevisionError,
     display_day_for,
     display_day_window,
     outline_due_at,
     plan_day_for,
     plan_day_window,
-    replace_scope,
-    scope_movable,
 )
 from ling.domains.evidence import activity_evidence_kind
 from ling.domains.identity.service import normalize_display_name
@@ -1232,22 +1230,21 @@ async def get_agenda_controls(
     hidden = await _revoked_agenda_segments(
         session, [row for row, _ in segment_rows], actor_id=settings.actor_id, now=now,
     )
+    rows = {row.id: row for row, _ in segment_rows}
     editable = [{
+        "parent_id": row.parent_id,
+        "parent_title": rows[row.parent_id].title if row.parent_id else None,
         "id": row.id, "title": row.title, "start": row.start_at, "end": row.end_at,
         "revision": plans[row.plan_id].revision,
         "source": "含作者授权状态" if any(
             isinstance(ref, str) and ref.startswith("agenda_fact:authored:") for ref in row.source_event_ids or []
         ) else {"model": "角色计划", "rule": "规则保底", "user": "主人调整"}.get(row.source, "原日程"),
-    } for row, _ in segment_rows if row.plan_id in plans and row.id not in hidden and _agenda_editable(row, now)]
+    } for row in editable_branches(rows.values(), now, owner=True, hidden=hidden).values() if row.plan_id in plans]
     return {"opportunities": opportunities, "editable_segments": editable}
 
 
 def _agenda_editable(row: ScheduleSegmentRow, now: datetime) -> bool:
-    return bool(
-        row.status == "current" and row.is_leaf and row.parent_id is None and
-        _aware(row.start_at) > now and scope_movable(row) and not contact_cue(row)
-        and not calendar_source_refs(row.source_event_ids)
-    )
+    return row.parent_id is None and ordinary_segment(row) and _aware(row.start_at) > now
 
 
 def _move_window(body: AgendaEdit, now: datetime) -> tuple[datetime, datetime]:
@@ -1291,9 +1288,8 @@ async def edit_agenda_segment(
     segment_id: str, body: AgendaEdit, auth: CurrentAuth, session: DbSession, settings: SettingsDep,
 ) -> dict:
     await _agenda_owner(session, auth)
-    now = datetime.now(UTC)
     segment = await session.get(ScheduleSegmentRow, segment_id)
-    if not segment or segment.actor_id != settings.actor_id or not _agenda_editable(segment, now):
+    if not segment or segment.actor_id != settings.actor_id or not ordinary_segment(segment):
         raise _edit_conflict()
     plan = await session.scalar(select(DayPlanRow).where(
         DayPlanRow.id == segment.plan_id, DayPlanRow.actor_id == settings.actor_id,
@@ -1301,9 +1297,8 @@ async def edit_agenda_segment(
     if plan is None or body.revision != plan.revision:
         raise _edit_conflict()
     await session.refresh(segment)
-    if not _agenda_editable(segment, now) or await _revoked_agenda_segments(
-        session, [segment], actor_id=settings.actor_id, now=now,
-    ):
+    now = datetime.now(UTC)
+    if not segment.parent_id and not _agenda_editable(segment, now):
         raise _edit_conflict()
     start, end = segment.start_at, segment.end_at
     title = segment.title
@@ -1313,33 +1308,12 @@ async def edit_agenda_segment(
         title = " ".join((body.title or "").split())
         if not title:
             raise _edit_conflict()
-    if start < plan.window_start_at or end > plan.window_end_at:
+    if not await edit_future_segment(
+        session, plan=plan, row=segment, now=now, operation=body.operation,
+        title=title, start=start, end=end,
+    ):
         raise _edit_conflict()
-    lo, hi = min(start, segment.start_at), max(end, segment.end_at)
-    # A manual single-item edit must not delete neighbours in the range replacement.
-    others = await session.scalar(select(ScheduleSegmentRow.id).where(
-        ScheduleSegmentRow.plan_id == plan.id, ScheduleSegmentRow.status == "current",
-        ScheduleSegmentRow.id != segment.id, ScheduleSegmentRow.start_at < hi,
-        ScheduleSegmentRow.end_at > lo,
-    ).limit(1))
-    if others is not None:
-        raise _edit_conflict()
-    draft = SegmentDraft(
-        kind=segment.kind, title=title, start_at=start, end_at=end, place_id=segment.place_id,
-        detail=segment.detail if body.operation == "move" else None,
-        layer=segment.layer, source="user",
-        visibility="actor_private" if body.operation == "correct" else segment.visibility,
-        intention_id=segment.intention_id, preparation_for_day=segment.preparation_for_day,
-        source_event_ids=segment.source_event_ids,
-    )
-    try:
-        result = await replace_scope(session, ScopeEdit(
-            plan, lo, hi, () if body.operation == "cancel" else (ScopedDraft(draft),),
-            expected_revision=body.revision,
-        ), now=now)
-    except (ScopeError, StaleRevisionError) as exc:
-        raise _edit_conflict() from exc
-    return {"updated": True, "revision": result.revision_after}
+    return {"updated": True, "revision": plan.revision}
 
 
 # ---------------------------------------------------------------- 手动生成日程

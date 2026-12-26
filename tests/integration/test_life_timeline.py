@@ -1070,3 +1070,82 @@ async def test_owner_cannot_recover_an_expired_fact_from_an_old_title(
     assert "来自已授权状态的私标题" not in later.text
     edit_view = await logged_in.client.get(controls)
     assert edit_view.status_code == 200 and edit_view.json()["editable_segments"] == []
+
+
+async def test_move_refined_item_across_neighbour_then_adjust_only_its_future_step(
+    logged_in: TestEnv, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from ling.api.routes import life_timeline
+    from ling.domains.agenda.state_replan import _targets
+
+    now = _at(DAY, 8)
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return now.astimezone(tz)
+
+    monkeypatch.setattr(life_timeline, "datetime", Clock)
+    plan = await _insert_plan(DAY)
+    root = await _insert_segment(
+        plan, start_at=_at(DAY, 9), end_at=_at(DAY, 10), title="改短篇", is_leaf=False,
+    )
+    steps = [await _insert_segment(
+        plan, start_at=a, end_at=b, title=title, layer="hour", parent_id=root, refs=(f"refine:{root}",),
+    ) for a, b, title in (
+        (_at(DAY, 9), _at(DAY, 9, 30), "读回"),
+        (_at(DAY, 9, 30), _at(DAY, 10), "试写开头"),
+    )]
+    neighbour = await _insert_segment(
+        plan, start_at=_at(DAY, 10), end_at=_at(DAY, 11), title="改短篇", commitment_level="confirmed",
+    )
+    async with session_scope() as db:
+        (await db.get_one(ScheduleSegmentRow, root)).detail = "先改开头，结尾明天再看"
+        for review in (False, True):
+            targets = await _targets(db, ACTOR, plan, now, _at(DAY, 23), review=review)
+            assert [t.id for t in targets.values() if t.editable] == [root]
+            assert targets["b1"].detail == "先改开头，结尾明天再看"
+    url = "/v1/life/agenda-controls"
+
+    async def edits():
+        response = await logged_in.client.get(url, params={"date": DAY.isoformat()})
+        assert response.status_code == 200
+        return response.json()["editable_segments"]
+
+    async def move(key, start, end, revision):
+        response = await logged_in.client.patch(f"{url}/segments/{key}", json={
+            "operation": "move", "revision": revision, "start": start.isoformat(), "end": end.isoformat(),
+        })
+        return response.status_code
+
+    item, = await edits()
+    assert item["id"] == root and item["revision"] == 1
+    assert await move(steps[0], _at(DAY, 9), _at(DAY, 9, 15), 1) == 409
+    assert await move(root, _at(DAY, 10), _at(DAY, 11), 1) == 409
+    assert await move(root, _at(DAY, 11), _at(DAY, 12), 1) == 200
+    shifted, = await edits()
+    async with session_scope() as db:
+        from sqlalchemy import select
+
+        moved = await db.get_one(ScheduleSegmentRow, shifted["id"])
+        assert moved.id != root and moved.detail == "先改开头，结尾明天再看" and not moved.is_leaf
+        assert "agenda_action:" + root in moved.source_event_ids
+        assert (await db.get_one(ScheduleSegmentRow, neighbour)).status == "current"
+        for key in [root, *steps]:
+            assert (await db.get_one(ScheduleSegmentRow, key)).status == "superseded"
+        first, last = (await db.scalars(select(ScheduleSegmentRow).where(
+            ScheduleSegmentRow.parent_id == moved.id,
+        ).order_by(ScheduleSegmentRow.start_at))).all()
+        assert first.start_at == _at(DAY, 11) and last.end_at == _at(DAY, 12)
+        assert last.source_event_ids == [f"refine:{moved.id}"]
+    now = _at(DAY, 11, 15)
+    step, = await edits()
+    assert (step["id"], step["parent_id"], step["parent_title"]) == (last.id, moved.id, moved.title)
+    assert await move(moved.id, _at(DAY, 12), _at(DAY, 13), 2) == 409
+    assert await move(last.id, _at(DAY, 11, 40), _at(DAY, 12, 30), 2) == 409
+    assert await move(last.id, _at(DAY, 11, 40), _at(DAY, 12), 2) == 200
+    changed, = await edits()
+    assert changed["id"] != last.id and changed["parent_id"] == moved.id
+    async with session_scope() as db:
+        for key in (first.id, moved.id, neighbour):
+            assert (await db.get_one(ScheduleSegmentRow, key)).status == "current"
