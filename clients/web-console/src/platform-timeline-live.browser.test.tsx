@@ -180,11 +180,11 @@ it.each([1440, 375])('网页私聊在 %ipx 收到邀请后才标记新消息，�
   };
   const first = msg(4, 'user', '上一条消息');
   const history = msg(3, 'actor', '一封很长的旧信。\n'.repeat(100));
-  const invitation = {...msg(5, 'actor', '愿意来读一读吗？'), origin:'simulated'};
+  const invitation = {...msg(5, 'actor', '我刚写完一篇东西，想听听你对结尾的看法。要不要在取阅作品里读一读？'), origin:'simulated'};
   const calls: (string|null)[] = [];
   const reads: number[] = [];
   const retrievals: string[] = [];
-  let edition: {body: string; last_quote?: [number,number]; last_quote_message_id?: string} =
+  let edition: {body: string; last_quote?: [number,number]; last_quote_message_id?: string; bookmark?: [number,number]} =
     {body:'这句只在读稿窗口出现。'};
   const quoted = msg(6, 'user', '「缺口转向窗外」\n这个动词我喜欢。');
   let resume!: () => void;
@@ -292,28 +292,51 @@ it.each([1440, 375])('网页私聊在 %ipx 收到邀请后才标记新消息，�
     expect(retrievals.filter(path => path.endsWith('?grant=9'))).toHaveLength(3);
     expect(retrievals.at(-1)).toBe('/v1/sessions/here/saved-results?invitations_only=true');
     // A later reading can locate an actual quote deep in a long manuscript.
-    const opening = '一朵云飘过。☁️\n'.repeat(80);
+    const line = '一朵云飘过。☁️\n';
+    const opening = line.repeat(80);
     const prior = '缺口转向窗外';
     const start = Array.from(opening).length;
     chat.latest_sequence = 6;
     chat.message_count++;
     await page.clock.fastForward(5000);
     await scroll.locator('[data-message-id="m6"]').waitFor();
-    edition = {body:opening + prior + '\n窗外又开始落雨。'.repeat(40),
+    const bookmarkStart = Array.from(line.repeat(20)).length;
+    edition = {body:opening + prior + '\n窗外又开始落雨。'.repeat(40), bookmark:[bookmarkStart, bookmarkStart + 3],
       last_quote:[start,start + prior.length], last_quote_message_id:quoted.message_id};
     await shortcut.click();
     const locate = dialog.getByRole('button',{name:'定位上次引用'});
     await locate.waitFor();
     const marked = dialog.locator('mark');
-    expect(await marked.innerText()).toEqual(prior);
+    expect(await marked.innerText()).toEqual('一朵云');
     const onScreen = () => marked.evaluate(el => {
-      const viewport = el.closest('pre')!.getBoundingClientRect();
-      const selection = el.getBoundingClientRect();
-      return selection.top >= viewport.top && selection.bottom <= viewport.bottom;
+      const {x,y,width,height} = el.getBoundingClientRect();
+      return el === document.elementFromPoint(x + width / 2, y + height / 2);
     });
     expect(await onScreen()).toBe(false);
     await locate.click();
     await expect.poll(onScreen).toBe(true);
+    expect(await marked.innerText()).toEqual(prior);
+    await dialog.getByRole('button',{name:'回到书签'}).click();
+    await expect.poll(onScreen).toBe(true);
+    expect(await marked.innerText()).toEqual('一朵云');
+    const reading = dialog.getByRole('region',{name:'阅读区'});
+    await reading.press('Home');
+    await expect.poll(onScreen).toBe(false);
+    const sizes: [number, number][] = width === 375 ? [[320,568],[568,320],[375,860]] : [[width,860]];
+    for (const [w,h] of sizes) {
+      await page.setViewportSize({width:w,height:h});
+      await locate.click();
+      await expect.poll(onScreen).toBe(true);
+      expect(await marked.innerText()).toEqual(prior);
+      // The marked line and the two lines on either side should be in view.
+      expect(await marked.evaluate(el => {
+        const {x,y,width,height} = el.getBoundingClientRect();
+        const step = parseFloat(getComputedStyle(el).lineHeight);
+        const text = el.closest('pre')!;
+        return [-2, 2].every(n => text.contains(document.elementFromPoint(x + width / 2, y + height / 2 + step * n)));
+      }), `${w}×${h}`).toBe(true);
+      expect(await dialog.evaluate(el => el.scrollHeight <= el.clientHeight && el.scrollWidth <= el.clientWidth)).toBe(true);
+    }
     expect(await dialog.locator('pre').textContent()).toBe(edition.body);
     expect(await dialog.getByRole('button',{name:'带上选段回复'}).count()).toBe(0);
     expect(await input.inputValue()).toBe('「读稿窗口」\n写到一半');

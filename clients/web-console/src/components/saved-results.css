@@ -2,16 +2,21 @@
 .saved-results::backdrop { background: rgb(0 0 0 / 30%); }
 .saved-results header, .saved-results footer { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; justify-content: space-between; }
 .saved-results h2 { margin: 0; font-size: 18px; }
-.saved-results[open]:has(> pre) { display: flex; flex-direction: column; }
-.saved-results pre { white-space: pre-wrap; font: inherit; line-height: 1.8; min-height: 1.8em; overflow-y: auto; user-select: text; }
+.saved-results[open]:has(> .saved-results__page) { display: flex; flex-direction: column; }
+/* The invitation can be several paragraphs. Scroll it away with the text
+   while keeping navigation and the actions for a selection within reach. */
+.saved-results__page { min-height: 1.8em; overflow: auto; overscroll-behavior: contain; margin-block: 14px; }
+.saved-results__page:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
+.saved-results pre { margin: 0; white-space: pre-wrap; font: inherit; line-height: 1.8; user-select: text; }
 .saved-results__item { display: grid; gap: 6px; text-align: left; background: transparent; border: 0; border-top: 1px solid var(--line); padding: 14px 0; width: 100%; color: inherit; cursor: pointer; }
 .saved-results__item small { color: var(--ink-soft); }
 .saved-results > small { color: var(--ink-soft); }
-.saved-results__meta { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 4px 12px; }
+.saved-results__meta { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 4px 12px; margin-top: 6px; }
 .saved-results .ghost-button { color: var(--ink-soft); }
 .saved-results .ghost-button:hover { color: var(--ink); }
 .saved-results mark { color: inherit; background: var(--accent-soft); border-bottom: 1px solid var(--accent); }
-.saved-results h3 { margin-bottom: 6px; line-height: 1.6; font-size: 16px; }
+.saved-results h3 { margin: 0 0 14px; line-height: 1.6; font-size: 16px; }
+.saved-results__meta + .saved-results__page h3 { padding-bottom: 12px; border-bottom: 1px solid var(--line); }
 .saved-results footer { border-top: 1px solid var(--line); padding-top: 12px; }
 .saved-results__read { align-self: flex-start; margin-block: 4px; }
 /* Reserve both actions while dragging so the centered dialog stays put. */
@@ -20,3 +25,23 @@
 .saved-results__meta span { display: flex; gap: 10px; }
 .saved-results__passage span { grid-column: 2; grid-row: 1 / 3; display: flex; flex-direction: column; align-items: end; gap: 4px; }
 .saved-results__passage + footer { margin-top: 8px; }
+@media (max-width: 640px), (max-height: 640px) {
+  .saved-results[open]:has(> .saved-results__page) {
+    width: 38rem;
+    max-width: calc(100vw - 2 * max(10px, env(safe-area-inset-left), env(safe-area-inset-right)));
+    max-height: calc(100dvh - 2 * max(12px, env(safe-area-inset-top), env(safe-area-inset-bottom)));
+    padding: 12px 14px;
+  }
+  .saved-results__page { margin-block: 10px; }
+  .saved-results footer { gap: 6px; padding-top: 8px; }
+  .saved-results__passage + footer { margin-top: 4px; }
+}
+@media (orientation: landscape) and (max-height: 480px) {
+  .saved-results[open]:has(> .saved-results__page) { padding-block: 6px; }
+  .saved-results header:has(+ .saved-results__meta) { position: absolute; top: 6px; right: 14px; }
+  .saved-results header:has(+ .saved-results__meta) h2 { display: none; }
+  .saved-results__meta { min-height: 32px; margin-top: 0; padding-right: 4.5em; }
+  .saved-results__page { margin-block: 6px; }
+  .saved-results__passage { min-height: 3.2em; }
+  .saved-results__passage span { flex-direction: row; align-items: center; }
+}

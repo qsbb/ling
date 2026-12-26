@@ -326,7 +326,6 @@ export function SavedResults({ session, direct, onReply, onJumpToMessage }: {
       {busy === 'reading' || busy === 'closing' ? <p role="status">{busy === 'closing' ? '正在关闭取阅…' : '读取中…'}</p>
         : error ? <p role="alert">作品或权限已变化，请重新打开。</p>
         : reading ? <>
-          <h3>{reading.item.title}</h3>
           {reading.item.invitation && <small className="saved-results__meta">
             受邀阅读 · 截止 {formatDateTime(reading.item.expires_at)}
             {(reading.bookmark || reading.quote) && <span>
@@ -336,9 +335,12 @@ export function SavedResults({ session, direct, onReply, onJumpToMessage }: {
                 onClick={() => locate(reading.quote!)}>定位上次引用</button>}
             </span>}
           </small>}
-          <pre ref={manuscript}>{parts
-            ? <>{parts.before}<mark ref={highlight}>{parts.quote}</mark>{parts.after}</>
-            : reading.body}</pre>
+          <section className="saved-results__page" aria-label="阅读区" tabIndex={0}>
+            <h3>{reading.item.title}</h3>
+            <pre ref={manuscript}>{parts
+              ? <>{parts.before}<mark ref={highlight}>{parts.quote}</mark>{parts.after}</>
+              : reading.body}</pre>
+          </section>
           {reading.item.invitation && !confirm && <div className="saved-results__passage">
             {passage ? <>
               <q>{passage.text}</q>
