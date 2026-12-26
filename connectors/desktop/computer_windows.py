@@ -485,6 +485,14 @@ class WindowsSurface:
             )
 
     def execute(self, scene: Scene, action: c.Action, watch: c.Watch, allowed: Callable[[], bool]):
+        if watch.check in {"copy", "artifact"}:
+            if self.output is None:
+                raise NotCalled
+            with self.output.reserve(watch.run_id):
+                return self._execute(scene, action, watch, allowed)
+        return self._execute(scene, action, watch, allowed)
+
+    def _execute(self, scene: Scene, action: c.Action, watch: c.Watch, allowed: Callable[[], bool]):
         win: Window = scene.nodes["window"]
 
         def current() -> bool:

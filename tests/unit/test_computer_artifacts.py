@@ -7,6 +7,7 @@ import sys
 import pytest
 from connectors.desktop.computer_artifacts import ArtifactWitness, readable
 from connectors.desktop.computer_files import Selection
+from connectors.desktop.computer_surface import CopyWitness, NotCalled
 from PIL import Image
 
 from ling.contracts import computer_use as c
@@ -159,3 +160,38 @@ def test_windows_excludes_live_writer_and_alternate_paths(files):
     for name in ("export:part", "COM1.txt", "draft.", "export "):
         with pytest.raises(ValueError):
             Selection(source.with_name(name))
+
+
+@pytest.mark.parametrize("strict", [False, True])
+def test_reserve_only_after_input_and_preserve_old_claim_even_on_timeout(files, strict):
+    source, output = files
+    witness = ArtifactWitness(source, output, "json") if strict else CopyWitness(output)
+
+    def state(run):
+        value = witness.read(run)
+        return value.output if strict else value
+
+    missing = "missing" if strict else ""
+    occupied = "occupied" if strict else "copy_exists"
+    assert state("a") == missing
+    assert state("b") == missing
+    with pytest.raises(NotCalled), witness.reserve("a"):
+        pytest.fail("stale observation")
+    with pytest.raises(NotCalled), witness.reserve("b"):
+        raise NotCalled
+    assert state("a") == missing
+    with pytest.raises(TimeoutError), witness.reserve("a"):
+        raise TimeoutError
+    assert state("b") == occupied
+    with pytest.raises(NotCalled), witness.reserve("a"):
+        raise NotCalled
+    assert state("b") == occupied
+    output.write_bytes(b"[]")
+    assert state("a") == ("ready" if strict else "copy_created")
+    if strict:
+        seen = witness.read("a")
+        assert seen.version_ref
+        other = witness.read("b")
+        assert other.output == "occupied" and not other.version_ref and not other.saved
+        assert witness.read("a") == seen
+    assert state("b") == occupied

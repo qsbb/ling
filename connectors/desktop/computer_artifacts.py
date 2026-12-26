@@ -12,7 +12,7 @@ from typing import Any
 from PIL import Image
 
 from connectors.desktop.computer_files import Selection, Snapshot
-from connectors.desktop.computer_surface import ref
+from connectors.desktop.computer_surface import OutputSlot, ref
 from connectors.desktop.computer_versions import Project
 from ling.contracts import computer_use as c
 
@@ -64,7 +64,7 @@ def readable(data: bytes, fmt: c.OutputFormat) -> bool:
         return False
 
 
-class ArtifactWitness:
+class ArtifactWitness(OutputSlot):
     """One local output slot. Only a witnessed absence permits a subsequent new file."""
 
     def __init__(self, original: Path, output: Path, fmt: c.OutputFormat):
@@ -75,7 +75,7 @@ class ArtifactWitness:
             raise ValueError("请指定独立、尚不存在的输出文件")
         self.format = fmt
         self.output_ref = self.target.ref
-        self.run: str | None = None
+        super().__init__()
         self.observed = False
         self.changed = False
         self.version: Snapshot | None = None
@@ -124,11 +124,12 @@ class ArtifactWitness:
         saved = None
         output = "unavailable"
         original = "unavailable"
+        occupied = self.reserved_for_other(run) or (self.observed and self.run != run)
         try:
             with self.source.open() as (_, version):
                 self.changed |= version != self.baseline
                 try:
-                    output = self._output(run)
+                    output = "occupied" if occupied else self._output(run)
                     if (
                         output == "ready"
                         and not self.changed
@@ -157,14 +158,14 @@ class ArtifactWitness:
             original = "changed" if self.changed else "same"
         except (ValueError, OSError):
             pass
-        if output != "ready":
+        if output != "ready" and not occupied:
             self.version = None
             self.version_ref = None
         return c.ArtifactRead.model_validate(
             dict(
                 original=original,
                 output=output,
-                version_ref=self.version_ref,
+                version_ref=self.version_ref if output == "ready" else None,
                 saved=saved if original == "same" and output == "ready" else None,
             )
         )

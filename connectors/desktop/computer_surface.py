@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import io
 import math
@@ -327,7 +328,31 @@ class Surface(Protocol):
     ) -> tuple[str, str]: ...
 
 
-class CopyWitness:
+class OutputSlot:
+    """An input can spawn a delayed export. A second run must not adopt that file."""
+
+    def __init__(self):
+        self.run: str | None = None
+        self._reserved = False
+
+    def reserved_for_other(self, run: str) -> bool:
+        return self._reserved and self.run != run
+
+    @contextlib.contextmanager
+    def reserve(self, run: str):
+        if self.run != run:
+            raise NotCalled
+        previous = self._reserved
+        self._reserved = True
+        try:
+            yield
+        except NotCalled:
+            # Nothing entered the native driver this time. Preserve any earlier claim.
+            self._reserved = previous
+            raise
+
+
+class CopyWitness(OutputSlot):
     """Only the operator can choose the exact local output. No remote path resolution."""
 
     def __init__(self, file: Path):
@@ -337,9 +362,11 @@ class CopyWitness:
         parent = self.file.parent.stat()
         self.directory = (parent.st_dev, parent.st_ino)
         self.output_ref = signature(self.directory, self.file.name.casefold())
-        self.run: str | None = None
+        super().__init__()
 
     def read(self, run: str) -> str:
+        if self.reserved_for_other(run):
+            return "copy_exists"
         directory = self.file.parent.stat()
         if (directory.st_dev, directory.st_ino) != self.directory:
             raise Unavailable("target_changed")

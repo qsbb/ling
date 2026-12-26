@@ -590,3 +590,48 @@ async def test_slow_click_and_unrelated_clock_need_fresh_evidence_before_continu
     finally:
         await asyncio.to_thread(surface.close)
     verify(tmp_path)
+
+
+@pytest.mark.parametrize("check", ["artifact", "copy"])
+async def test_a_second_run_cannot_inherit_a_save_that_is_still_in_progress(
+    logged_in, tmp_path, check
+):
+    router = FerryModel()
+    original = (FIXTURES / "ferry.html").resolve() if check == "artifact" else None
+    surface = Browser(tmp_path, "reverse", original=original)
+    try:
+        async with linked(logged_in, surface, tmp_path, router, frames=True) as (wire, socket):
+            await wire.grant(mode="operate", confirm_input=True)
+            first = await wire.start(goal="给东岸渡口加标记后另存", check=check, value=None)
+            for _ in range(2):
+                row = await done(wire, first)
+                assert row["decision"]["kind"] == "input"
+                assert (
+                    await wire.command(row, "approve", decision_id=row["decision"]["id"])
+                ).is_success
+            save = await done(wire, first)
+            assert save["decision"]["target"].endswith("保存副本")
+            assert not list(tmp_path.glob("*.json"))
+            second = await wire.start(goal="把另一条路线另存", check=check, value=None)
+            blocked = await done(wire, second)
+            assert blocked["state"] == "paused" and not blocked["decision"]
+            assert blocked["reason"] == ("output_occupied" if original else "copy_exists")
+            assert len(router.requests) == 3 and len(surface.actions) == 2
+            assert (
+                await wire.command(save, "approve", decision_id=save["decision"]["id"])
+            ).is_success
+            result = await done(wire, first)
+            if original:
+                assert result["decision"]["kind"] == "review"
+                verify(tmp_path)
+                assert (
+                    await wire.command(result, "approve", decision_id=result["decision"]["id"])
+                ).is_success
+                result = await done(wire, first)
+            assert result["outcome"] == "achieved"
+            assert (await wire.command(blocked, "resume")).is_success
+            assert (await done(wire, second))["state"] == "paused"
+            assert len(surface.actions) == 3 and len(router.requests) == 3
+    finally:
+        await asyncio.to_thread(surface.close)
+    verify(tmp_path)
