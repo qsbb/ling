@@ -1195,9 +1195,7 @@ def _observation_proposal(
             raise OutlineValidationError(["操作需要两个时间边界"], issue="window")
         kind = item.get("op")
         if kind == "reserve_time":
-            allowed = {"op", "based_on", "title", "window", "parent", "kind", "for", "place_id"}
-            if parent is None:
-                allowed.add("detail")
+            allowed = {"op", "based_on", "title", "window", "parent", "kind", "for", "place_id", "detail"}
             if set(item) - allowed:
                 raise OutlineValidationError(["保留时间操作有未定义字段"], issue="reserve_fields")
             if (parent is not None and item.get("parent") != parent) or (
@@ -1208,9 +1206,9 @@ def _observation_proposal(
                 "kind": item.get("kind", "leisure"), "title": item.get("title"),
                 "start_at": window[0], "end_at": window[1], "place_id": item.get("place_id"),
             }
+            row["detail"] = item.get("detail")
             if parent is None:
                 row["intention_id"] = item.get("for")
-                row["detail"] = item.get("detail")
         elif kind == "consider_contact" and parent is None:
             admitted = {"op", "based_on", "to", "window", "because", "reconsider_if", "about"}
             if planning.strict_contact:
@@ -4635,6 +4633,8 @@ class CoarseSegment:
     end_at: datetime
     place_id: str | None = None
     visibility: str | None = None
+    detail: str | None = None
+    outline_detail: str | None = None
 
 
 @dataclass(frozen=True)
@@ -4677,6 +4677,7 @@ class RefineChild:
     end_at: datetime
     place_id: str | None = None
     contact: Contact | None = None
+    detail: str | None = None
 
 
 @dataclass(frozen=True)
@@ -4711,15 +4712,13 @@ class RefineValidationError(ValueError):
 
 
 _REFINE_OUTPUT_KEYS = {"parent_id", "children"}
-_REFINE_CHILD_KEYS = {"contact", "layer", "start_at", "end_at", "title", "kind", "place_id"}
+_REFINE_CHILD_KEYS = {"contact", "layer", "start_at", "end_at", "title", "kind", "place_id", "detail"}
 
 
 def refine_trigger_due(now: datetime, *, start_at: datetime) -> bool:
     """这个粗段现在值得细化吗（距开始 ≤ 60 分钟）。
 
-    只判"最早未细化段"：调用方按 ``start_at`` 升序取第一个候选，
-    它不够近就整轮不跑——**不允许**跳过它去细化更远的段，否则每 5 分钟
-    都会换一个父段重烧调用。
+    调用方按起点升序找第一个有足够剩余时间的候选。它不够近则停止本轮查找。
     """
     return _aware(start_at) <= _ceil_minute(now) + timedelta(
         minutes=REFINE_TRIGGER_MINUTES
@@ -4770,6 +4769,7 @@ async def load_coarse_segments(
                     ScheduleSegmentRow.end_at > moment,
                 )
                 .order_by(ScheduleSegmentRow.start_at, ScheduleSegmentRow.id)
+                .execution_options(populate_existing=True)
             )
         ).scalars()
     )
@@ -4791,6 +4791,7 @@ async def load_coarse_segments(
         ).all()
         if parent_id
     }
+    by_id = {row.id: row for row in rows}
     return [
         CoarseSegment(
             segment_id=str(item.id),
@@ -4801,9 +4802,12 @@ async def load_coarse_segments(
             end_at=_aware(item.end_at),
             place_id=item.place_id,
             visibility=item.visibility,
+            detail=item.detail,
+            outline_detail=by_id[item.parent_id].detail if item.parent_id and item.parent_id in by_id else None,
         )
         for item in rows
         if str(item.id) not in refined_parent_ids and contact_cue(item) is None and item.id not in revoked
+        and (not item.parent_id or item.parent_id in by_id)
     ]
 
 
@@ -4822,9 +4826,9 @@ async def load_refine_target(
     1. 只看**当前计划日**（``now`` 落在该计划窗口内）的 ``current`` 段；
     2. 候选 = ``layer ∈ {block, hour}``、``anchor_kind = ''``（睡眠/承诺锚点不可
        细化）、``end_at > now``（过去的不追补）、**没有 current 子段**（= 未细化）；
-    3. 按 ``start_at`` 升序取**第一个**；它距开始还超过 60 分钟就整轮不跑；
+    3. 按 ``start_at`` 升序取**第一个合格窗口**；超过 60 分钟就停止查找；
     4. 子段层 = 父层下一层（block→hour、hour→minute）；minute 不再细化；
-    5. 窗口 = :func:`refine_window`；不够 30 分钟就不细化。
+    5. 窗口 = :func:`refine_window`；不够 30 分钟就跳过，继续找下一项。
 
     第 3 条就是"避免每 5 分钟反复选同一父段白烧调用"的固定规则：
     幂等键固定，且同一键只允许一次尝试（见 :data:`REFINE_MAX_ATTEMPTS_PER_WINDOW`）。
@@ -4844,19 +4848,16 @@ async def load_refine_target(
         return None
 
     candidates = await load_coarse_segments(session, plan_id=str(row.id), now=moment)
-    if not candidates:
+    for parent in candidates:
+        if not refine_trigger_due(moment, start_at=parent.start_at):
+            return None
+        bounds = refine_window(moment, start_at=parent.start_at, end_at=parent.end_at)
+        if bounds is not None:
+            window_start, window_end = bounds
+            child_layer = REFINE_LAYER_STEPS[parent.layer]
+            break
+    else:
         return None
-
-    parent = candidates[0]
-    if not refine_trigger_due(moment, start_at=parent.start_at):
-        return None  # 最早的一段还远：现在细化只会白烧调用
-    child_layer = REFINE_LAYER_STEPS.get(parent.layer)
-    if child_layer is None:
-        return None  # 已经是最细层
-    bounds = refine_window(moment, start_at=parent.start_at, end_at=parent.end_at)
-    if bounds is None:
-        return None
-    window_start, window_end = bounds
 
     anchor_rows = list(
         (
@@ -5039,12 +5040,18 @@ def validate_refine_children(
         except ValueError as exc:
             problems.append(f"{label}.contact {exc}")
             continue
+        try:
+            detail = plan_detail(raw.get("detail"))
+        except ValueError as exc:
+            problems.append(f"{label}.{exc}")
+            continue
         accepted.append(
             RefineChild(
                 contact=contact,
                 layer=layer,
                 kind=kind,
                 title=clean_title,
+                detail=detail,
                 start_at=start,
                 end_at=end,
                 place_id=place,
@@ -5105,6 +5112,8 @@ def build_refine_prompt(
                 "layer": target.parent.layer,
                 "kind": target.parent.kind,
                 "title": _short(target.parent.title, REFINE_CHILD_TITLE_CHARS),
+                **({"detail": target.parent.detail} if target.parent.detail else {}),
+                **({"outline_detail": target.parent.outline_detail} if target.parent.outline_detail else {}),
                 "start_at": target.parent.start_at.isoformat(),
                 "end_at": target.parent.end_at.isoformat(),
                 "local": [
@@ -5149,7 +5158,7 @@ def build_refine_prompt(
             output_help = (
                 '只返回 {"decision":"revise|keep|leave_open|need_info","items":[],"reason":"…"}。'
                 "revise 只带 reserve_time，含 parent、title、kind、window 和 based_on。"
-                "未覆盖部分保持父段原意，不虚构已经做过的事；没有改动就不填 items。"
+                "可选 detail 写眼前一步或停点。仅在分步确有用时拆，余下保持原意，无需改动选 keep。"
             )
             contact_help = FACT_INSTRUCTION + "\n"
         return _REFINE_INSTRUCTIONS.format(
@@ -5203,6 +5212,7 @@ async def _commit_refinement(
     now: datetime,
     planning: PlanningContext | None = None,
     preserve_remaining: bool = False,
+    checked_at: datetime | None = None,
 ) -> int:
     """CAS 提交一次细化：**父段 is_leaf 翻转 + 子段插入在同一事务**。
 
@@ -5225,6 +5235,15 @@ async def _commit_refinement(
             .values(revision=new_revision, updated_at=now)
         )
         if int(getattr(result, "rowcount", 0) or 0) != 1:
+            raise StaleRevisionError(target.revision)
+        # A source may be withdrawn without writing a plan revision. Re-read
+        # the lineage after winning the CAS, including when observations are off.
+        checked = checked_at or now
+        if target.parent not in await load_coarse_segments(
+            session, plan_id=target.plan_id, now=checked,
+        ) or any(
+            child.start_at < checked.replace(second=0, microsecond=0) for child in children
+        ):
             raise StaleRevisionError(target.revision)
         parent_result = await session.execute(
             update(ScheduleSegmentRow)
@@ -5261,7 +5280,11 @@ async def _commit_refinement(
                 layer=child.layer,
                 kind=child.kind,
                 title=CONTACT_TITLE if child.contact else child.title,
-                visibility=Visibility.actor_private.value if planning.private_output else target.parent.visibility,
+                detail=child.detail if not child.contact else None,
+                # A step title can paraphrase the owner's non-public stopping point.
+                visibility=Visibility.actor_private.value if (
+                    planning.private_output or target.parent.detail or target.parent.outline_detail
+                ) else target.parent.visibility,
                 start_at=child.start_at,
                 end_at=child.end_at,
                 place_id=child.place_id,
@@ -5308,6 +5331,7 @@ async def refine_work(
     调用方负责 commit/rollback；本函数内部只在"预留"和"提交"两处用嵌套事务。
     """
     moment = _aware(now or utcnow())
+    started = monotonic()
     target = await load_refine_target(
         session, actor_id=actor_id, now=moment, plan_day=plan_day, timezone=timezone
     )
@@ -5450,6 +5474,7 @@ async def refine_work(
         revision_after = await _commit_refinement(
             session, target=target, children=children, now=moment, planning=planning,
             preserve_remaining=observed is not None,
+            checked_at=moment + timedelta(seconds=monotonic() - started),
         )
     except StaleRevisionError:
         await finish_behavior_call(

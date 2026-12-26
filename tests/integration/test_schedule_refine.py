@@ -915,3 +915,58 @@ async def test_handler_discards_stale_event(
     )
     assert router.calls == 0
     assert await _children_of(ids["work"]) == []
+
+
+async def test_short_first_item_does_not_hide_next_block_or_its_stopping_point(web_env: TestEnv) -> None:
+    from ling.domains.agenda.timeline import build_refine_prompt
+    from ling.kernel.scheduled_contact import planning_reader
+
+    await _seed_routine()
+    ids = await _seed_day(work_leaf=True)
+    await _insert_segment(ids["plan"], start_at=_at(520), end_at=_at(535), title="归还钥匙")
+    goal = "先改开头，结尾留到明天"
+    stop = "在码头的批注处停下"
+    async with session_scope() as db:
+        (await db.get_one(ScheduleSegmentRow, ids["work"])).detail = goal
+    async with session_scope() as db:
+        for minute in (510, 534):
+            target = await load_refine_target(db, actor_id=ACTOR, now=_at(minute))
+            assert target is not None and target.parent.segment_id == ids["work"]
+            assert goal in build_refine_prompt(target=target, now=_at(minute))
+        result = await refine_work(
+            db, actor_id=ACTOR, now=_at(510), router=_StubRouter([json.dumps({
+                "decision": "revise", "reason": "先读批注", "items": [{
+                    "op": "reserve_time", "title": "读回", "detail": stop, "kind": "work",
+                    "parent": ids["work"], "window": [_iso(540), _iso(600)], "based_on": [],
+                }],
+            })]), config_reader=_StubConfig(_config()), planning_reader=planning_reader(db, ACTOR, web_env.settings),
+        )
+        assert result.state == "refined"
+    first, tail = await _children_of(ids["work"])
+    assert first.detail == stop and tail.detail is None
+    assert first.visibility == "actor_private"
+    async with session_scope() as db:
+        nested = await load_refine_target(db, actor_id=ACTOR, now=_at(511))
+        assert nested is not None and nested.parent.segment_id == first.id
+        prompt = build_refine_prompt(target=nested, now=_at(511))
+        assert goal in prompt and stop in prompt
+
+
+async def test_refine_rechecks_a_withdrawn_source_even_without_a_plan_revision(web_env: TestEnv) -> None:
+    await _seed_routine()
+    ids = await _seed_day(work_leaf=True)
+
+    async def withdraw() -> None:
+        async with session_scope() as db:
+            row = await db.get_one(ScheduleSegmentRow, ids["work"])
+            row.source_event_ids = ["agenda_fact:authored:withdrawn"]
+
+    router = _StubRouter([_children(ids["work"], spans=[(540, 600)])])
+    router.on_call = withdraw
+    async with session_scope() as db:
+        result = await refine_work(
+            db, actor_id=ACTOR, now=_at(510), router=router, config_reader=_StubConfig(_config()),
+        )
+    assert result.state == "busy" and result.reason_code == "stale_revision"
+    assert not await _children_of(ids["work"])
+    assert (await _plan_row()).revision == 1
