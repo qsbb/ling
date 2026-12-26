@@ -20,6 +20,7 @@ from tests.integration.test_activity_boundaries import _at, _seed_day
 from tests.integration.test_desktop_tasks import NOTE, PATH, _claim, _queue, _report
 from tests.integration.test_desktop_tasks import linked as linked
 from tests.integration.test_proactive_dispatch import _candidate, _settlement, _window
+from tests.integration.test_work import Model
 
 pytestmark = pytest.mark.w0_web
 
@@ -54,6 +55,8 @@ async def test_timeout_and_verified_through_same_report(linked, monkeypatch):
 async def test_only_one_actual_call_at_the_new_information_boundary(logged_in, monkeypatch):
     clock = _at(599)
     monkeypatch.setattr(worker, "utcnow", lambda: clock)
+    # The outbox claim and its authorization check must use the same simulation clock.
+    monkeypatch.setattr(worker.reflection, "utcnow", lambda: clock)
     monkeypatch.setattr(worker, "get_settings", lambda: logged_in.settings)
     monkeypatch.setattr(worker, "refresh_memory_router_if_stale", AsyncMock())
     calls = []
@@ -87,6 +90,23 @@ async def test_only_one_actual_call_at_the_new_information_boundary(logged_in, m
     )
     assert (first, idle, next_event, idle_again) == (1, 1, 2, 2)
     assert calls[0] != calls[1]
+
+
+@pytest.mark.parametrize("seconds_left", [1, 0])
+async def test_schedule_choice_requires_a_live_claim_within_the_same_slot(logged_in, monkeypatch, seconds_left):
+    clock = _at(600)
+    monkeypatch.setattr(worker, "utcnow", lambda: clock)
+    monkeypatch.setattr(worker.reflection, "utcnow", lambda: clock)
+    monkeypatch.setattr(worker, "get_settings", lambda: logged_in.settings)
+    model = Model({"action": "rest"})
+    monkeypatch.setattr(worker, "_MEMORY_ROUTER", model)
+    await _seed_day()
+    await worker.handle_life_tick({})
+    claim = await worker.claim_next_outbox_event(only_topic=CONSIDER)
+    assert claim and claim.lease_until and clock < claim.lease_until < _at(630)
+    clock = claim.lease_until - timedelta(seconds=seconds_left)
+    assert await worker._run_claim(claim)
+    assert len(model.inputs) == (1 if seconds_left else 0)
 
 
 async def test_process_restarted_after_send_and_normal_delivery(logged_in, tmp_path):
