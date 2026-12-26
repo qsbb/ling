@@ -11,8 +11,8 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Literal
 
-from pydantic import AwareDatetime, Field
-from sqlalchemy import or_, select
+from pydantic import AwareDatetime, Field, StrictInt
+from sqlalchemy import or_, select, update
 
 from ling.domains.agenda.observation_sources import agenda_contact_paused
 from ling.domains.agenda.original_expression import (
@@ -58,12 +58,48 @@ class Approval(Strict):
     expires_at: AwareDatetime
 
 
+class BookmarkChange(Strict):
+    """Two code point offsets in the exact authorized edition, never a copy of the text."""
+
+    expected: tuple[StrictInt, StrictInt] | None
+    bookmark: tuple[StrictInt, StrictInt] | None
+
+
 @dataclass(frozen=True)
 class Edition:
     work: WorkRow
     event: WorkEvent
     draft: WorkEvent
     excerpt: str
+
+    @property
+    def bookmark(self) -> tuple[int, int] | None:
+        record = self.work.source.get("bookmark")
+        if record and record["grant"] == self.event.seq:
+            return record["start"], record["end"]
+        return None
+
+
+async def set_bookmark(db, edition: Edition, change: BookmarkChange) -> None:
+    """The caller holds the work lock. A second reader may have moved the bookmark."""
+    work, current = edition.work, edition.bookmark
+    if current == change.bookmark:
+        return
+    ensure(current == change.expected, "书签已在别处更新，请重新打开作品")
+    source = dict(work.source)
+    if change.bookmark is None:
+        source.pop("bookmark", None)
+    else:
+        start, end = change.bookmark
+        body = edition.draft.data["body"]
+        if not (0 <= start < end <= len(body) and body[start:end].strip()):
+            raise ValueError("请在这一稿中选一段文字")
+        source["bookmark"] = {"grant": edition.event.seq, "start": start, "end": end}
+    # A reader's place is not an author activity. Preserve the work cursor,
+    # timestamp and order in the author's next selection of recent works.
+    await db.execute(update(WorkRow).where(WorkRow.id == work.id).values(
+        source=source, updated_at=WorkRow.updated_at,
+    ))
 
 
 def eligible(work) -> bool:
@@ -199,6 +235,7 @@ async def withdraw(db, work, seq):
     if not item or item["event"] != seq:
         return False
     work.source = {**work.source, "invitation": None}
+    work.source.pop("bookmark", None)
     service.record(db, work, "invitation_withdrawn", dict(item))
     # An in-flight claim belongs to the dispatcher. It must settle its own quota
     # after checking the event pointer in the transaction that writes to Web.
@@ -269,7 +306,7 @@ async def options(db, settings, work, user, now):
     return {"choices": choices} if choices else {"unavailable": "没有同一角色且允许主动联系的本人 Web 私聊"}
 
 
-async def readings(db, settings, user, sid, now, *, target=None, withdraw=False):
+async def readings(db, settings, user, sid, now, *, target=None, write=False):
     """A new grant cannot satisfy an old link, even for the same text and chat."""
     if user.role != "owner":
         return
@@ -283,7 +320,7 @@ async def readings(db, settings, user, sid, now, *, target=None, withdraw=False)
     if target:
         wid, revision, ref, seq = target
         query = query.where(WorkRow.id == wid, WorkRow.revision == revision).with_for_update(
-            of=WorkRow, read=not withdraw,
+            of=WorkRow, read=not write,
         )
     for work, row in await db.execute(query):
         edition = await authorized(db, settings, row, now, lock=bool(target), uid=user.id)

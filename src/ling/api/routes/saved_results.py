@@ -4,8 +4,9 @@ from fastapi import APIRouter, Depends, Response
 from sqlalchemy import select
 
 from ling.api.deps import CurrentAuth, DbSession, SettingsDep
-from ling.api.errors import not_found
-from ling.api.guards import SameOriginWrite
+from ling.api.errors import LingError, invalid, not_found
+from ling.api.guards import OwnerWrite, SameOriginWrite
+from ling.contracts.v1 import ErrorCode
 from ling.domains.work import grants, service
 from ling.infra.models import WorkRow, utcnow
 from ling.kernel.work import invitation, invitation_context
@@ -96,6 +97,8 @@ async def read(
             result = {"body": body, "ref": edition.draft.seq}
             if quote := await invitation_context.last_quote(db, message, user.subject_id, body, now):
                 result["last_quote"] = quote
+            if edition.bookmark:
+                result["bookmark"] = edition.bookmark
             return result
         raise not_found("作品不可用或版本已变化")
     w = await db.scalar(
@@ -107,6 +110,24 @@ async def read(
     if not ev or ev.seq != ref:
         raise not_found("作品不可用或版本已变化")
     return {"body": ev.data["body"], "ref": ev.seq}
+
+
+@router.put("/sessions/{sid}/saved-results/{wid}/{revision}/{ref}/bookmark")
+async def bookmark(
+    sid: str, wid: str, revision: int, ref: int, grant: int,
+    change: invitation.BookmarkChange, auth: OwnerWrite, db: DbSession, settings: SettingsDep,
+):
+    async for edition, _, _ in invitation.readings(
+        db, settings, auth.user, sid, utcnow(), target=(wid, revision, ref, grant), write=True,
+    ):
+        try:
+            await invitation.set_bookmark(db, edition, change)
+        except service.Conflict as exc:
+            raise LingError(ErrorCode.conflict, str(exc), status_code=409) from exc
+        except ValueError as exc:
+            raise invalid(str(exc)) from exc
+        return {"bookmark": change.bookmark}
+    raise not_found("作品不可用或版本已变化")
 
 
 @router.post("/sessions/{sid}/saved-results/{wid}/{revision}/{ref}/withdraw")
@@ -123,7 +144,7 @@ async def withdraw(
     user = auth.user
     if grant is not None:
         async for edition, _, _ in invitation.readings(
-            db, settings, user, sid, utcnow(), target=(wid, revision, ref, grant), withdraw=True,
+            db, settings, user, sid, utcnow(), target=(wid, revision, ref, grant), write=True,
         ):
             if await invitation.withdraw(db, edition.work, grant):
                 return {"withdrawn": True}

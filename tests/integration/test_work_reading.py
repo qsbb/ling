@@ -1,0 +1,136 @@
+"""A private bookmark follows an invitation, without reporting reading to the author."""
+
+import asyncio
+from datetime import timedelta
+
+import pytest
+
+from ling import worker
+from ling.infra.db import session_scope
+from ling.infra.models import Message
+from tests.integration.test_life_creation import _one_work
+from tests.integration.test_scheduled_contact import _sent
+from tests.integration.test_work import get
+from tests.integration.test_work_invitation import (
+    LAST,
+    Choices,
+    _revoke,
+    allow,
+    link,
+    listings,
+)
+from tests.integration.test_work_invitation import edition as edition
+from tests.integration.test_work_invitation import motive_gap as motive_gap
+from tests.integration.test_work_invitation import private_days as private_days
+from tests.integration.test_work_invitation import route as route
+from tests.integration.test_work_invitation import yesterday as yesterday
+
+pytestmark = pytest.mark.w0_web
+
+
+def endpoint(url):
+    return url.replace("?grant=", "/bookmark?grant=")
+
+
+async def mark(env, url, position, previous=None, status=200):
+    result = await env.client.put(endpoint(url), json={"bookmark": position, "expected": previous})
+    assert result.status_code == status, result.text
+    if status == 200:
+        assert result.json() == {"bookmark": position}
+        assert "no-store" in result.headers["cache-control"]
+
+
+async def test_bookmark_does_not_change_the_work_conversation_or_next_invitation(logged_in, edition, monkeypatch):
+    wid, data = edition
+    approval = await allow(logged_in, edition)
+    url = link(edition, approval)
+    await mark(logged_in, url, [1, 3], status=404)
+    model = Choices("draft")
+    monkeypatch.setattr(worker, "_MEMORY_ROUTER", model)
+    await worker.handle_scheduled_contact({})
+    assert "bookmark" not in await listings(logged_in, url)
+    prior = await _one_work()
+    index = await listings(logged_in)
+    detail = await get(logged_in, wid)
+    quote = [LAST.index("缺口"), LAST.index("窗外") + 2]
+    await mark(logged_in, url, quote)
+    await mark(logged_in, url, quote)  # a lost response can be retried
+    assert await listings(logged_in, url) == {"body": LAST, "ref": data["ref"], "bookmark": quote}
+    assert await listings(logged_in) == index
+    assert await get(logged_in, wid) == detail
+    updated = await _one_work()
+    assert (prior.cursor, prior.updated_at, prior.fingerprint) == (updated.cursor, updated.updated_at, updated.fingerprint)
+    assert prior.progress == updated.progress and prior.delivery == updated.delivery
+    assert "缺口转向窗外" not in str(updated.source)
+    await worker.handle_scheduled_contact({})
+    assert len(model.calls) == 2 and len(await _sent()) == 1
+    await mark(logged_in, url, None, quote)
+    assert "bookmark" not in await listings(logged_in, url)
+    assert (await _one_work()).source == prior.source
+    await mark(logged_in, url, quote)
+    assert (await _revoke(logged_in, edition, approval)).status_code == 200
+    await mark(logged_in, url, [2, 4], quote, status=404)
+    assert "bookmark" not in str((await _one_work()).source)
+    fresh = await allow(logged_in, edition, key="again", version=(await get(logged_in, wid))["version"])
+    await mark(logged_in, url, [2, 4], status=404)
+    assert fresh["event"] != approval["event"]
+
+
+async def test_two_open_readers_cannot_silently_overwrite_or_remove_a_newer_place(logged_in, edition, monkeypatch):
+    url = link(edition, await allow(logged_in, edition))
+    monkeypatch.setattr(worker, "_MEMORY_ROUTER", Choices("draft"))
+    await worker.handle_scheduled_contact({})
+    places = [[0, 3], [3, len(LAST)]]
+    replies = await asyncio.gather(*(
+        logged_in.client.put(endpoint(url), json={"bookmark": place, "expected": None}) for place in places
+    ))
+    assert sorted(r.status_code for r in replies) == [200, 409]
+    [winner] = [r.json()["bookmark"] for r in replies if r.status_code == 200]
+    assert (await listings(logged_in, url))["bookmark"] == winner
+    other = next(place for place in places if place != winner)
+    await mark(logged_in, url, other, winner)
+    await mark(logged_in, url, None, winner, status=409)
+    assert (await listings(logged_in, url))["bookmark"] == other
+    await mark(logged_in, url, None, other)
+    assert "bookmark" not in await listings(logged_in, url)
+
+
+async def test_only_this_reader_can_mark_the_still_delivered_edition(logged_in, edition, monkeypatch):
+    from tests.integration.test_life_timeline import _create_member, _login, _member_client
+
+    await _create_member()
+    approval = await allow(logged_in, edition)
+    url = link(edition, approval)
+    monkeypatch.setattr(worker, "_MEMORY_ROUTER", Choices("draft"))
+    await worker.handle_scheduled_contact({})
+    position = [0, 2]
+    data = {"bookmark": position, "expected": None}
+    async with _member_client(logged_in) as guest:
+        await _login(guest)
+        assert (await guest.put(endpoint(url), json=data)).status_code == 403
+    assert (await logged_in.client.put(
+        endpoint(url), json=data, headers={"Origin": "https://unrelated.invalid"},
+    )).status_code == 403
+    await mark(logged_in, url.replace("/here/", "/elsewhere/"), position, status=404)
+    await mark(logged_in, link(edition, {"event": approval["event"] + 1}), position, status=404)
+    for bad in ([-1, 0], [0, 0], [2, 1], [0, len(LAST) + 1], [True, 2], ["0", 2], [0], [0, 2, 4]):
+        await mark(logged_in, url, bad, status=422)
+    assert (await logged_in.client.put(endpoint(url), json={**data, "text": LAST})).status_code == 422
+    assert (await logged_in.client.put(endpoint(url), json={"bookmark": None})).status_code == 422
+    await mark(logged_in, url, position)
+    [item] = await listings(logged_in)
+    async with session_scope() as db:
+        msg = await db.get_one(Message, item["message_id"])
+        msg.delivery_confirmed_at = None
+    assert (await logged_in.client.get(url)).status_code == 404
+    await mark(logged_in, url, [4, 5], position, status=404)
+
+
+async def test_expiry_closes_the_bookmark_along_with_the_edition(logged_in, edition, route, monkeypatch):
+    url = link(edition, await allow(logged_in, edition))
+    monkeypatch.setattr(worker, "_MEMORY_ROUTER", Choices("draft"))
+    await worker.handle_scheduled_contact({})
+    await mark(logged_in, url, [2, 5])
+    route.now += timedelta(hours=2)
+    assert (await logged_in.client.get(url)).status_code == 404
+    await mark(logged_in, url, [4, 5], [2, 5], status=404)
