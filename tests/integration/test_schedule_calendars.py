@@ -669,3 +669,48 @@ async def test_pausing_a_term_updates_an_earlier_day_borrowing_the_affected_week
     await apply(client, command(vacation, "restore", adjustment_id=vacation["adjustment_id"]))
     restored, = (await anchors(target))[1]
     assert restored.anchor_source_key == lab.anchor_source_key
+
+
+@pytest.mark.parametrize("independent", [False, True])
+async def test_a_withdrawn_morning_preparation_does_not_hold_the_original_wake_time(logged_in, independent):
+    from ling.domains.agenda import nights
+    from ling.domains.agenda.calendar import preparation_refs
+
+    previous = MON - DAY
+    await plans(previous, MON)
+    client = logged_in.client
+    midnight, right = plan_day_window(MON, ZONE)
+    bed, wake = midnight - timedelta(hours=1), midnight + timedelta(hours=9)
+    async with session_scope() as db:
+        plan = await db.scalar(select(DayPlanRow).where(DayPlanRow.plan_day == previous))
+        view = await nights.snapshot(db, ACTOR, previous, ZONE, NOW)
+        await nights.replace_night(
+            db, plan, view, dict(bed=bed.isoformat(), wake=wake.isoformat()), NOW, plan.revision + 1,
+        )
+        plan.revision += 1
+    current = await apply(client, save(
+        slot("sports", 420, 435), slot("lab", 510, 720, preparation_minutes=60),
+    ))
+    async with session_scope() as db:
+        plan = await db.scalar(select(DayPlanRow).where(DayPlanRow.plan_day == MON))
+        previous_plan = await db.scalar(select(DayPlanRow).where(DayPlanRow.plan_day == previous))
+        assert nights.interval(previous_plan.night) == (bed, midnight + timedelta(hours=7))
+        _, lab = await load_occurrences(db, actor_id=ACTOR, window_start=midnight, window_end=right)
+        db.add(ScheduleSegmentRow(
+            id="prep", plan_id=plan.id, actor_id=ACTOR, kind="chore", title="预习",
+            start_at=lab.prepare_at, end_at=lab.prepare_at + timedelta(minutes=20),
+            source_event_ids=preparation_refs(lab), revision_created=plan.revision,
+        ))
+        if independent:
+            db.add(ScheduleSegmentRow(
+                id="own", plan_id=plan.id, actor_id=ACTOR, kind="leisure", title="晨读",
+                start_at=midnight + timedelta(hours=8), end_at=midnight + timedelta(hours=8, minutes=15),
+                source_event_ids=[], revision_created=plan.revision,
+            ))
+    await apply(client, adjust(current, "holiday"))
+    async with session_scope() as db:
+        assert (await db.get(ScheduleSegmentRow, "prep")).status == "superseded"
+        previous_plan = await db.scalar(select(DayPlanRow).where(DayPlanRow.plan_day == previous))
+        assert nights.interval(previous_plan.night) == (bed, midnight + timedelta(hours=8) if independent else wake)
+        if independent:
+            assert (await db.get(ScheduleSegmentRow, "own")).status == "current"

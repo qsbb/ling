@@ -329,7 +329,7 @@ async def reconcile_calendar_night(
     db: AsyncSession, plan: DayPlanRow, *, now: datetime, revision: int, omit: tuple[str, ...] = (),
 ) -> bool:
     """Protect a new appointment without inferring sleep, attendance or a new bedtime."""
-    from ling.domains.agenda.calendar import CALENDAR_SOURCE
+    from ling.domains.agenda.calendar import CALENDAR_SOURCE, valid_preparation
 
     base = planned_bounds(plan)
     if not base or not plan.night or base[0] <= now:
@@ -353,13 +353,23 @@ async def reconcile_calendar_night(
     if "calendar_base" in plan.night:
         # Restoring one notice must preserve any later independent choice
         # that occupies the time released by the edit.
-        other = await db.scalar(select(func.min(ScheduleSegmentRow.start_at)).where(
+        # Tomorrow's plan may still contain a preparation that this very
+        # edit just withdrew. Its children belong to the same block.
+        blocks = await db.scalars(select(ScheduleSegmentRow).where(
             ScheduleSegmentRow.actor_id == plan.actor_id,
             ScheduleSegmentRow.status == "current", ScheduleSegmentRow.anchor_kind == "",
-            ScheduleSegmentRow.start_at < original_wake, ScheduleSegmentRow.end_at > bed,
-        ))
-        if other:
-            limits.append(t._aware(other))
+            ScheduleSegmentRow.parent_id.is_(None), ScheduleSegmentRow.start_at < original_wake,
+            ScheduleSegmentRow.end_at > bed,
+        ).order_by(ScheduleSegmentRow.start_at))
+        for block in blocks:
+            refs = [ref for ref in block.source_event_ids if isinstance(ref, str)]
+            preparation = block.commitment_level != "confirmed" and any(ref.startswith("recurrence:") for ref in refs)
+            if preparation and (any(ref in omit for ref in refs) or not await valid_preparation(
+                db, actor_id=plan.actor_id, refs=refs, window_start=block.start_at, window_end=block.end_at,
+            )):
+                continue
+            limits.append(t._aware(block.start_at))
+            break
     wake = min(limits, default=original_wake)
     if wake == original_wake:
         choice = original
