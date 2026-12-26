@@ -3,7 +3,15 @@ import { newRequestId } from './desktop-polling';
 
 export type UsePurpose = 'manual' | 'life' | 'work';
 export type UseMode = 'read' | 'field' | 'operate';
-export type UseCheck = 'value' | 'explore' | 'copy' | 'review';
+export type UseCheck = 'value' | 'explore' | 'copy' | 'review' | 'artifact';
+export type FileFormat = 'png' | 'json' | 'text';
+export interface ArtifactView {
+  format: FileFormat;
+  original: 'pending' | 'same' | 'changed' | 'unavailable';
+  output: 'pending' | 'missing' | 'occupied' | 'unavailable' | 'incomplete' | 'limit' | 'removed' | 'ready';
+  version: number;
+  review: 'pending' | 'waiting' | 'rechecking' | 'accepted';
+}
 export type UseCommand = 'pause' | 'resume' | 'stop' | 'approve' | 'reject';
 export interface UseScope {
   scope_ref: string;
@@ -12,6 +20,7 @@ export interface UseScope {
   actions: string[];
   pixels: boolean;
   verify_copy: boolean;
+  artifact?: FileFormat | null;
 }
 export interface UseGrant {
   id: string;
@@ -35,6 +44,7 @@ export interface UseRun {
   grant_id: string;
   revision: number;
   goal_rev?: number;
+  artifact?: ArtifactView | null;
   previous_action?: {
     goal_rev: number;
     seq: number;
@@ -101,13 +111,14 @@ export type ChangeRun = {
 } & ({ goal: string; value?: string } | { decision_id: string; answer: string });
 
 const root = '/v1/desktop/computer';
+const Accept = 'application/vnd.ling.computer.v2+json';
 function body(method: string, data: object) {
-  return { method, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(data) };
+  return { method, headers: { Accept, 'Content-Type': 'application/json' }, body: JSON.stringify(data) };
 }
 export const computerTaskPath = (id: string) => '/desktop?tab=computer&run=' + encodeURIComponent(id);
 export const computer = {
   status: (signal?: AbortSignal, focus?: string) =>
-    request<ComputerStatus>(focus ? root + '?focus=' + encodeURIComponent(focus) : root, { signal, cache: 'no-store' }),
+    request<ComputerStatus>(focus ? root + '?focus=' + encodeURIComponent(focus) : root, { headers: { Accept }, signal, cache: 'no-store' }),
   save: (id: string, data: SaveGrant) =>
     request<UseGrant>(`${root}/grants/${encodeURIComponent(id)}`, body('PUT', data)),
   revoke: (id: string) =>
@@ -126,12 +137,20 @@ export const computer = {
 export const purposes = { manual: '手动任务', life: '角色自主使用', work: '持续事项' };
 export const modes = { field: '替换选定编辑区', operate: '读取并操作', read: '只读观察' };
 export const scopeKinds = { field: '固定编辑区', window: '窗口', desktop: '专用桌面' };
-export const checks = { value: '逐字回读稿件', copy: '核对新副本出现', review: '由我验收', explore: '自由探索' };
+export const formats = { png: 'PNG', json: 'JSON', text: 'UTF-8 文本' };
+export const checks = { artifact: '核对原件、导出格式并验收内容', value: '逐字回读稿件', copy: '核对新副本出现', review: '由我验收', explore: '自由探索' };
 export const actionNames: Record<string, string> = {
   invoke: '激活控件', set_value: '替换文字', type_text: '输入文字', key: '按键',
   click: '点击', scroll: '滚动', drag: '拖动', switch: '切换窗口', launch: '打开应用',
 };
 const reasons: Record<string, string> = {
+  needs_v2: '请更新电脑任务页面后重试。',
+  original_changed: '原件版本已变化。请保留现场，重新选择原件与工作副本。',
+  original_unavailable: '无法确认原件，请核对文件位置和占用情况。',
+  output_incomplete: '导出文件为空或格式不完整。请等待保存完成或在本机检查文件，再继续核对。',
+  output_occupied: '目标位置已有其他文件，请选择新位置。', output_removed: '原有输出已移走，已停止操作。',
+  output_limit: '文件超过设备可核对的大小。请在本机检查。',
+  output_unavailable: '文件正在写入或无法读取，待本机保存完成后可继续核对。',
   prior_effect: '已停止派发旧步骤，正在查证上一版要求的最后一次输入。',
   offline: '伴生端离线，请在电脑上重新连接。', paused: '设备已暂停接收。', owner_paused: '设备已暂停，恢复接收后可单独继续。',
   unavailable: '请解锁电脑并将共享窗口切到前台。', taken: '控制权已交给本机。按 F9 交还后可继续。',
@@ -164,6 +183,7 @@ export function computerError(error: unknown) {
   return '未能读取最新结果，请刷新后核对。';
 }
 export function resultOf(run: UseRun): string {
+  if (run.artifact?.review === 'rechecking') return '正在复核验收版本';
   if (run.state === 'waiting' && run.decision?.kind === 'question') return '等你回答';
   if (run.state === 'waiting' && run.reason === 'prior_effect') return '正在查证旧操作';
   if (run.state === 'waiting' && run.decision) return run.decision.kind === 'input' ? '等你确认' : '等你核实';

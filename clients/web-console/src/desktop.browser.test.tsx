@@ -434,6 +434,49 @@ describe('电脑操作与配对页', () => {
   }, TIMEOUT);
 
   for (const width of [1440, 390]) {
+    it('原件、格式和内容分别核对，验收后等待文件复核，宽度 ' + width, async ctx => {
+      if (skip(ctx)) return;
+      const scope = { scope_ref: 'selected', kind: 'window', label: '示例图纸',
+        actions: ['invoke'], pixels: false, verify_copy: false, artifact: 'png' };
+      const grant = { id: 'g', revision: 1, scope, purposes: ['manual'], mode: 'operate',
+        pixels: false, confirm_input: false, expires_at: null, available: true, reason: '' };
+      let runs: Record<string, unknown>[] = [];
+      const result = { format: 'png', original: 'same', output: 'ready', version: 2, review: 'waiting' };
+      const requests: Request[] = [];
+      const { page } = await openDesktop({ width, height: 900 }, {
+        path: '/desktop?tab=computer',
+        status: { device: { name: '演练电脑', state: 'ready', last_seen_at: NOW, notepad_ready: false } },
+        computer: req => {
+          requests.push(req);
+          if (req.method() === 'GET') return json({ connected:true, ready:true, taken:false, paused:false,
+            grants:[grant], runs, scope, action_model:{key:'m',label:'动作'}, vision_model:null });
+          const data = req.postDataJSON();
+          if (req.url().endsWith('/runs')) {
+            runs = [{ id:'atlas', state:'waiting', check:data.check, goal:data.goal, goal_rev:1, revision:4,
+              artifact:result, grant_id:grant.id, scope:scope.label, source:'manual', reason:'review', outcome:'',
+              seq:3, summary:'请验收', created_at:NOW, updated_at:NOW,
+              decision:{ id:'verify_2', kind:'review', target:scope.label, detail:'请确认标记的位置。' } }];
+          } else {
+            runs = [{ ...runs[0], state:'queued', decision:null, artifact:{...result, review:'rechecking'} }];
+          }
+          return json(runs[0]);
+        },
+      });
+      const area = page.getByTestId('computer-use');
+      await area.getByLabel('目标',{exact:true}).fill('给东岸渡口加标记');
+      expect(await area.getByLabel('如何核实').inputValue()).toBe('artifact');
+      await area.getByRole('button',{name:'开始任务'}).click();
+      await area.getByText('与起始版本相同').waitFor();
+      await area.getByText('第 2 版 · 可读').waitFor();
+      expect((await overflowOf(page)).doc).toBeLessThanOrEqual(1);
+      await area.getByRole('button',{name:'验收这一版'}).click();
+      await area.getByText('正在复核验收版本').waitFor();
+      expect(await area.getByText('已验收并复核').count()).toBe(0);
+      expect(requests.every(r => r.headers().accept === 'application/vnd.ling.computer.v2+json')).toBe(true);
+      expect(requests.find(r => r.url().endsWith('/commands'))?.postDataJSON()).toMatchObject(
+        {kind:'approve', decision_id:'verify_2', expected_revision:4});
+    }, TIMEOUT);
+
     it('追问只提交回答，更正先暂停并保留旧操作，宽度 ' + width, async ctx => {
       if (skip(ctx)) return;
       const scope = { scope_ref: 'draft', kind: 'field', label: '绘图备注',

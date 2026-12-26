@@ -1,0 +1,17 @@
+import { formats, type ArtifactView } from '../computerUse';
+
+const originals = { pending: '待检查', same: '与起始版本相同', changed: '已变化', unavailable: '暂时无法核对' };
+const outputs = {
+  pending: '待检查', missing: '尚未生成', occupied: '位置已占用', unavailable: '暂时无法读取',
+  incomplete: '为空或格式不完整', limit: '超出核对范围', removed: '已移走', ready: '可读',
+};
+const reviews = { pending: '未验收', waiting: '请在本机查看', rechecking: '正复核同一版本', accepted: '已验收并复核' };
+
+export function ComputerArtifact({ result }: { result: ArtifactView }) {
+  return <dl className="cu-artifact" aria-label="最近一次核对">
+    <div><dt>原件</dt><dd>{originals[result.original]}</dd></div>
+    <div><dt>{formats[result.format]} 导出</dt>
+      <dd>{result.output === 'ready' && `第 ${result.version} 版 · `}{outputs[result.output]}</dd></div>
+    <div><dt>内容</dt><dd>{reviews[result.review]}</dd></div>
+  </dl>;
+}

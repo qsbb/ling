@@ -77,3 +77,13 @@
 .cu-window-position { margin: 4px 0 0; color: var(--accent) }
 .cu-window-position svg { display: block; max-width: 100%; height: auto; overflow: visible }
 .cu-window-position figcaption { margin-top: 7px; font-size: 12px; color: var(--ink-soft) }
+.cu-artifact {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(136px, 100%), 1fr));
+  gap: 6px 14px;
+  margin: 4px 0;
+  font-size: 13px;
+}
+.cu-artifact > div { border-inline-start: 2px solid currentColor; padding-inline-start: 9px }
+.cu-artifact dt { opacity: .75 }
+.cu-artifact dd { margin: 0; overflow-wrap: anywhere; font-weight: 500 }

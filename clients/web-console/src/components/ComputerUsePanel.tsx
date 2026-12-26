@@ -1,13 +1,14 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { ApiError } from '../api';
 import {
-  actionNames, checks, computer, computerError, grantName, modes, purposes,
+  actionNames, checks, computer, computerError, formats, grantName, modes, purposes,
   reasonFor, resultOf, scopeKinds,
   type ChangeRun, type ComputerStatus, type PointerPreview, type SaveGrant, type StartRun, type UseCheck, type UseCommand,
   type UseGrant, type UseMode, type UsePurpose, type UseRun,
 } from '../computerUse';
 import { isoToLocalInput, localInputToIso, sinceText } from '../desktop';
 import { newRequestId } from '../desktop-polling';
+import { ComputerArtifact } from './ComputerArtifact';
 import { ComputerTaskChange, PreviousAction } from './ComputerTaskChange';
 import './computerUse.css';
 
@@ -101,6 +102,7 @@ function GrantEditor({ status, initial, busy, onSave, close }: {
         : '尚未配置视觉模型。请先关闭图像或在模型分配中配置识图。'}</span>}
       {mode === 'operate' && <span>允许更改窗口及所属对话框中的内容。{scope.kind === 'desktop' ? '可切换本机选定的窗口。' : ''}
         {scope.actions.includes('launch') ? '可启动本机指定的应用。' : ''}请移走无关账号和材料。</span>}
+      {scope.artifact && mode === 'operate' && <span>成果任务在电脑上读取原件和指定的 {formats[scope.artifact]} 输出，回传核对结果与版本标识。请只打开独立工作副本。</span>}
       {mode === 'field' && <span>仅替换本机选中的编辑区。原文留在电脑上，稿件由设备逐字核对。</span>}
       {allowed.includes('life') && <span>即使没有新消息，角色也能在自己的活动中选择这个范围。</span>}
       {allowed.includes('work') && <span>每件事项仍需单独选定这个范围并核准稿件。</span>}
@@ -133,6 +135,7 @@ function StartForm({ grants, busy, start }: {
   const methods: UseCheck[] = ['review', 'explore'];
   if (grant?.mode === 'field') methods.unshift('value');
   if (grant?.mode === 'operate' && grant.scope.verify_copy) methods.unshift('copy');
+  if (grant?.mode === 'operate' && grant.scope.artifact) methods.unshift('artifact');
   if (grant?.mode === 'read') methods.reverse();
   const chosen = check && methods.includes(check) ? check : methods[0]!;
   const blocked = busy || !grant?.available || !goal.trim() || (chosen === 'value' && !value.length);
@@ -180,7 +183,8 @@ function StartForm({ grants, busy, start }: {
     <div className="desktop-form__actions">
       <button className="button button--small button--primary" disabled={blocked}>开始任务</button>
       <span className="desktop-card__note">{grant && !grant.available ? reasonFor(grant.reason)
-        : { value: '原样替换并回读，不会自动保存。', copy: '只核对指定位置新出现非空文件，内容需另行检查。',
+        : { artifact: `核对原件是否变化和新导出的 ${grant?.scope.artifact ? formats[grant.scope.artifact] : '文件'} 能否读取。由你在本机查看内容，确认后再复核同一版本。`,
+          value: '原样替换并回读，不会自动保存。', copy: '只核对指定位置新出现非空文件，内容需另行检查。',
           review: 'Ling 结束操作后，等你在本机验收。', explore: '只记录探索经历，不认定交付。' }[chosen]}</span>
     </div>
   </form>;
@@ -240,7 +244,7 @@ function RunCard({ run, selected, available, busy, onCommand, onChange }: {
   const live = run.state !== 'ended' && run.state !== 'stopping';
   const decision = {
     input: ['请在本机核对目标后再允许操作。', '允许这一步'],
-    review: ['请在电脑上确认目标是否已经完成。', '我已验收'],
+    review: run.artifact ? ['请核对本机导出的内容。', '验收这一版'] : ['请在电脑上确认目标是否已经完成。', '我已验收'],
     uncertain: ['上一次输入可能已生效。请先在本机查证，继续后可能再次写入。', '已查证，允许继续'],
   };
   return <article ref={card} tabIndex={-1} className="cu-run" data-state={run.state}
@@ -251,6 +255,7 @@ function RunCard({ run, selected, available, busy, onCommand, onChange }: {
     <span className="desktop-card__meta">{purposes[run.source]} · {!!run.goal_rev && run.goal_rev > 1 && `目标第 ${run.goal_rev} 版 · `}{run.scope} · {checks[run.check]} · {run.seq > 0 && waiting?.kind !== 'input' ? '第 ' + run.seq + ' 步 · ' : ''}{sinceText(run.updated_at)}</span>
     <div>{run.summary}</div>
     {reasonFor(run.reason) && <div className="desktop-card__note">{reasonFor(run.reason)}</div>}
+    {run.artifact && <ComputerArtifact result={run.artifact} />}
     {run.previous_action && <PreviousAction previous={run.previous_action} />}
     {live && changing && <ComputerTaskChange key={run.goal_rev} run={run} busy={busy}
       dismiss={() => setEditGoal(null)} submit={onChange} />}

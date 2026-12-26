@@ -51,6 +51,8 @@ py -m connectors.desktop --url https://ling.example --computer field
 窗口内可能有其他文档、账号、链接和可产生外部影响的控件。使用虚构材料或专用会话，移走无关窗口和账号。只需填一稿时优先选固定编辑区。密码控件、部分系统界面、即时通讯和终端应用会阻止共享。自绘界面可能没有可识别的保密标记，窗口授权也无法限制应用自身访问文件或联网。逐步确认时先在本机看清目标和可能的结果。
 
 - **逐步确认**时，先在本机核对目标，再允许卡片中标明的那一步。点击、滚动和拖动会显示窗口内的位置示意。坐标从所选窗口左上角起算，拖动时空心点表示起点。示意图不含截图。设备没有提供完整窗口范围时只显示图像坐标，无法核实落点时请先接管。
+- **更正目标**先暂停这项手动任务。修改后可以沿用原稿，或为固定编辑区换一份稿件。保存后点「继续任务」。更正不扩大授权，原来的决定和回答不再生效。已派发步骤的迟到结果仍归旧目标，等查清后才开始新操作。
+- **回答追问**会把回答交给本任务获准的模型。回答本身不许可输入，不改变核对方式。请勿提供账号、口令或验证码。
 - **接管**时按 F8。正在操作期间检测到本机其他输入也会让出控制。已经进入应用的调用可能完成。处理完按 F9 交还，再在控制台恢复该任务。F8、F9 需要在本机会话内使用，应用本身也可能响应这些键。
 - **输入法组字**时，支持 [UI Automation 组字检测](https://learn.microsoft.com/en-us/windows/win32/api/uiautomationclient/nf-uiautomationclient-iuiautomationtexteditpattern-getactivecomposition) 的编辑区会暂停操作。请在本机完成选词或取消组字后再继续。部分应用不提供这个状态。
 - **恢复编辑**前会重新查看选定编辑区。若内容已与指定稿件一致，不会再写。若与上次查看时不同且仍需替换，即使之前已批准稿件，也要在本机核对后再允许这一步。拒绝会保留现有内容并结束任务。
@@ -66,6 +68,24 @@ py -m connectors.desktop --url https://ling.example --computer field
 - **持续事项**仅限固定编辑区。需要在[事项中选择并审核稿件](WORK.md#把稿件交给固定编辑区)。电脑任务列表仅显示动作与结果，稿件原文由事项页提供。
 
 从「通用能力 → 最近活动」可以按任务进入电脑页。暂停某一项不影响其他任务。全局急停阻止新操作，也会使旧许可失效。已经发到本机的操作可能先完成，恢复前请检查应用和实际结果。
+
+### 核对一份导出文件
+
+需要保留原件时，可先在本机生成独立工作副本。目标必须尚不存在。此命令只复制和核对本机文件，不使用配对令牌。
+
+```powershell
+py -m connectors.desktop --original "C:\Demo\map.png" --prepare-copy "C:\Demo\work.png"
+```
+
+让绘图应用只打开 `work.png`。选择独立的导出位置，例如让应用导出到 `marked.png`。文件路径只交给本机检查器，无法替应用设置保存位置。请在本机核对导出对话框和默认位置，必要时接管。观察窗口时，可见的路径或文字也可能随控件或图像送入获准模型。
+
+```powershell
+py -m connectors.desktop --url https://ling.example --computer window --pixels --original "C:\Demo\map.png" --copy-target "C:\Demo\marked.png" --verify-format png
+```
+
+1. 在「电脑操作」授权读取并操作。选「核对原件、导出格式并验收内容」。应用自身仍能改写文件，检查器只能报告核对时发现的变化。原件需严格只读时，还应在应用运行账户下限制对原件的写入。
+2. 本机比较原件身份、内容与修改时间。新输出须在任务中先被观察为不存在，之后出现独立普通文件。支持非动画 PNG、UTF-8 JSON 和非空 UTF-8 文本，对应 `png`、`json`、`text`。输出核对上限为 8 MiB，PNG 最多 9,437,184 像素。链接、云占位符和网络盘不适用。文件被占用或尚未写完时，待应用保存后再继续核对。
+3. 等「内容」显示待验收，打开本机文件检查内容。点「验收这一版」后设备重新读取。原件发生变化时暂停。导出文件变更时要求重新验收。版本号只标记这次任务观察到的可读版本，不保存可还原的历史文件，也不能推断谁做了修改。
 
 ### 本地演练
 
@@ -88,14 +108,18 @@ py tests\fixtures\computer_use\verify.py C:\Handover --handover
 
 以下端点均需所有者身份。配对令牌连接 `/v1/desktop/companion/computer` 时使用 `Authorization: Bearer`，不放在 URL 中。观察不进入聊天消息，图片和控件列表不存入任务历史。
 
+新版伴生端在握手中提供 `ling.computer.v2`。只有协商成功才使用 `computer.v2` 和版本核对，否则沿用 `computer.v1` 的原有功能。启用了成果核对的共享不能降级。控制台请求用 `Accept: application/vnd.ling.computer.v2+json` 选择新版视图，写入沿用 `Content-Type: application/json` 与所有者校验。旧页面仍能暂停、停止新版任务。
+
 | 方法与路径 | 用途 |
 | --- | --- |
 | `GET /v1/desktop/computer` | 查看当前共享、可用模型、授权、最近的任务和等待决定。可用 `?focus={id}` 定位有权查看的旧任务。设备配对页仅查询 `GET /v1/desktop?device_only=true` |
 | `PUT /v1/desktop/computer/grants/{id}` | 以 `expected_revision` 新建或修改授权。新建传 0，更新传当前版本。`purposes` 区分手动、自用和事项 |
 | `DELETE /v1/desktop/computer/grants/{id}` | 收回一份授权 |
-| `POST /v1/desktop/computer/runs` | 同一 `request_id` 和内容可安全重试。核对条件 `value` 用指定稿件，`copy` 核对副本出现，`review` 由所有者验收，`explore` 仅记录探索 |
+| `POST /v1/desktop/computer/runs` | 同一 `request_id` 和内容可安全重试。核对条件 `value` 用指定稿件，`copy` 核对副本出现，`artifact` 同时核对原件、新输出、格式和指定版本的人工验收，`review` 由所有者验收，`explore` 仅记录探索 |
 | `GET /v1/desktop/computer/runs/{id}` | 查看该任务的进度、证据和未完成原因 |
 | `POST /v1/desktop/computer/runs/{id}/commands` | 用 `command_id`、`expected_revision` 和 `kind` 暂停、恢复、停止、同意或拒绝。确认操作须带本次 `decision_id` |
+| `POST /v1/desktop/computer/runs/{id}/revisions` | 手动更正传 `command_id`、`expected_revision`、`expected_goal_rev`、`goal` 和可选的 `value`，省略时沿用原稿 |
+| `POST /v1/desktop/computer/runs/{id}/answers` | 回答传同样的命令号与两个版本号，再传 `decision_id` 和 `answer`。相同请求重试沿用原命令号，改内容须用新号 |
 
 ## 记事本与配对接口
 
