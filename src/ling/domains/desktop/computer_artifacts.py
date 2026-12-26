@@ -8,6 +8,15 @@ from ling.contracts import computer_use as c
 from ling.domains.desktop import computer_use as cu
 
 
+def retain(box, run: cu.Run) -> str | None:
+    if run.check != "artifact" or not run.decision:
+        return None
+    review = run.decision
+    if review.get("approved") and review["kind"] == "review":
+        return json.loads(box.decrypt(review["pending"])).get("keep")
+    return None
+
+
 def observe(db, box, run: cu.Run, grant: cu.Grant, obs: c.Observation, pairing: int) -> bool:
     """True only if input may still be considered. Never retry into a populated slot."""
     current = obs.artifact
@@ -52,12 +61,20 @@ def observe(db, box, run: cu.Run, grant: cu.Grant, obs: c.Observation, pairing: 
     if output == "missing":
         return True
     binding = {"version": stamp, "goal_rev": run.evidence.get("goal_rev", 1)}
+    project = grant.policy["scope"].get("project")
+    if project:
+        binding["keep"] = current.version_ref
     review = run.decision
     if review and review["kind"] == "review" and review.get("approved"):
         accepted = json.loads(box.decrypt(review["pending"]))
         if accepted == binding:
+            if project and not current.saved:
+                run.decision = None
+                cu.transition(run, "paused", "version_unavailable")
+                return False
             run.evidence = {
                 **run.evidence,
+                **({"saved": current.saved.model_dump()} if current.saved else {}),
                 "accepted_version": stamp,
                 "proof": "accepted",
                 "acceptance": review["id"],
@@ -76,7 +93,8 @@ def observe(db, box, run: cu.Run, grant: cu.Grant, obs: c.Observation, pairing: 
         "review",
         target=grant.policy["scope"]["label"],
         detail=("文件已变化，请重新查看。" if changed else "")
-        + f"请在本机打开导出文件，确认第 {number} 个可读版本符合当前目标。",
+        + f"请在本机打开导出文件，确认第 {number} 个可读版本符合当前目标。"
+        + ("通过后将在本机项目中保存这一版。" if project else ""),
         pending=binding,
     )
     return False

@@ -66,6 +66,15 @@ def validate_observation(watch: c.Watch, obs: c.Observation, grant: cu.Grant) ->
             and obs.output_ref
             and obs.artifact
         )
+        if obs.artifact and obs.artifact.saved:
+            project = grant.policy["scope"].get("project")
+            require(
+                project
+                and watch.keep_version
+                and watch.keep_version == obs.artifact.version_ref
+                and obs.artifact.saved.project_ref == project["project_ref"]
+                and obs.artifact.saved.base == project["base"]
+            )
     else:
         require(not obs.artifact)
     require(

@@ -13,6 +13,7 @@ from PIL import Image
 
 from connectors.desktop.computer_files import Selection, Snapshot
 from connectors.desktop.computer_surface import ref
+from connectors.desktop.computer_versions import Project
 from ling.contracts import computer_use as c
 
 
@@ -79,6 +80,18 @@ class ArtifactWitness:
         self.changed = False
         self.version: Snapshot | None = None
         self.version_ref: str | None = None
+        self.project: Project | None = None
+        self.base: c.ProjectBase | None = None
+
+    def track(self, folder: Path, base: int | None = None) -> c.ProjectBase:
+        if self.run is not None or self.project is not None:
+            raise ValueError("请在本次共享前选择本机版本库")
+        project = Project(folder, create=base is None)
+        project.outside(self.target)
+        number = project.start(self.source, self.baseline, base=base)
+        self.project = project
+        self.base = c.ProjectBase(project_ref=project.id, base=number)
+        return self.base
 
     def _output(self, run: str) -> str:
         meta = self.target.metadata()
@@ -107,7 +120,8 @@ class ArtifactWitness:
             self.version_ref = ref()
         return "ready"
 
-    def read(self, run: str) -> c.ArtifactRead:
+    def read(self, run: str, keep_version: str | None = None) -> c.ArtifactRead:
+        saved = None
         output = "unavailable"
         original = "unavailable"
         try:
@@ -115,6 +129,29 @@ class ArtifactWitness:
                 self.changed |= version != self.baseline
                 try:
                     output = self._output(run)
+                    if (
+                        output == "ready"
+                        and not self.changed
+                        and keep_version
+                        and keep_version == self.version_ref
+                        and self.version
+                        and self.project
+                        and self.base
+                    ):
+                        try:
+                            number, separate = self.project.save(
+                                self.base.base,
+                                self.baseline,
+                                self.target,
+                                self.version,
+                                keep_version,
+                            )
+                            saved = c.SavedVersion(
+                                **self.base.model_dump(), number=number, separate=separate
+                            )
+                        except (ValueError, OSError):
+                            # A verified output remains readable even if local retention failed.
+                            saved = None
                 except (ValueError, OSError):
                     output = "unavailable"
             original = "changed" if self.changed else "same"
@@ -124,5 +161,10 @@ class ArtifactWitness:
             self.version = None
             self.version_ref = None
         return c.ArtifactRead.model_validate(
-            dict(original=original, output=output, version_ref=self.version_ref)
+            dict(
+                original=original,
+                output=output,
+                version_ref=self.version_ref,
+                saved=saved if original == "same" and output == "ready" else None,
+            )
         )

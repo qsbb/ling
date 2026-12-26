@@ -164,11 +164,15 @@ class WorkField:
     mode: Mode
     check: Check
     output: OutputFormat | None
+    base: int | None
 
     def requirements(self) -> dict:
         if self.check == "value":
             return {}
-        return {"mode": self.mode, "check": self.check, "format": self.output}
+        return {
+            "mode": self.mode, "check": self.check, "format": self.output,
+            **({"base": self.base} if self.base is not None else {}),
+        }
 
     def binding(self) -> dict:
         result = dict(id=self.id, revision=self.revision, stamp=self.stamp, owner=self.owner)
@@ -213,10 +217,13 @@ async def work_fields(
             actor, subject, principal.id, principal.updated_at.isoformat(), grant.id,
             grant.revision, grant.pairing_rev, grant.scope_ref, policy, purpose,
         ])
+        check = cu.work_check(policy)
+        project = policy["scope"].get("project") if check == "artifact" else None
         result[grant.id] = WorkField(
             grant.id, grant.revision, policy["scope"]["label"], stamp, principal.id,
-            not reason, device.last_seen_at, policy["mode"], cu.work_check(policy),
+            not reason, device.last_seen_at, policy["mode"], check,
             policy["scope"].get("artifact") if policy["mode"] == "operate" else None,
+            project["base"] if project else None,
         )
     return result
 
@@ -228,6 +235,7 @@ class FieldResult:
     at: datetime | None = None
     check: Check = "value"
     version: int | None = None
+    local_version: int | None = None
 
     def receipt(self) -> dict:
         result: dict[str, str | int | None] = {"operation": self.operation}
@@ -235,6 +243,8 @@ class FieldResult:
             result["check"] = self.check
         if self.version is not None:
             result["version"] = self.version
+        if self.local_version is not None:
+            result["local_version"] = self.local_version
         return result
 
 
@@ -261,7 +271,7 @@ async def _reviewed(db, run) -> FieldResult:
             or step.effect in {"unknown", "partial"} or step.effect != evidence.get("op_effect")
         ):
             return FieldResult("unknown")
-    version = None
+    version = local_version = None
     if run.check == "artifact":
         facts = evidence.get("artifact") or {}
         version = facts.get("version")
@@ -272,7 +282,19 @@ async def _reviewed(db, run) -> FieldResult:
             or facts["stamp"] != evidence.get("accepted_version")
         ):
             return FieldResult("unknown")
-    return FieldResult("succeeded", acceptance, run.updated_at, run.check, version)
+        grant = await db.get(cu.Grant, run.grant_id, populate_existing=True)
+        if not grant or grant.revision != run.grant_revision:
+            return FieldResult("unknown")
+        if project := grant.policy["scope"].get("project"):
+            saved = evidence.get("saved") or {}
+            local_version = saved.get("number")
+            if (
+                saved.get("project_ref") != project["project_ref"]
+                or saved.get("base") != project["base"]
+                or type(local_version) is not int or local_version <= project["base"]
+            ):
+                return FieldResult("unknown")
+    return FieldResult("succeeded", acceptance, run.updated_at, run.check, version, local_version)
 
 
 async def work_field_result(

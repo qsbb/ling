@@ -159,6 +159,7 @@ class Computer:
             or (watch.check != "value" and watch.value is not None)
             or (watch.check == "copy" and (not scope.verify_copy or watch.mode != "operate"))
             or (watch.goal_rev is not None) != self.v2
+            or (watch.keep_version and (not scope.project or watch.check != "artifact"))
             or (watch.compare_previous and (not self.v2 or watch.local_frame))
             or (watch.local_frame and not (self.v2 and watch.pixels and watch.viewport))
             or (

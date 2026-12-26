@@ -48,7 +48,7 @@ async def test_v1_never_silently_accepts_unnegotiated_output(logged_in, v2, sele
 
 
 @pytest_asyncio.fixture
-async def export(logged_in, tmp_path):
+async def export(logged_in, tmp_path, request):
     env = logged_in
     env.app.state.router = Scripted()
     env.app.state.router.choices = [SAVE]
@@ -59,6 +59,9 @@ async def export(logged_in, tmp_path):
     source.write_text("舞台时刻表", encoding="utf-8")
     output = root / "本机地图.json"
     witness = ArtifactWitness(source, output, "json")
+    if getattr(request, "param", None) == "project":
+        base = witness.track(root / "本机项目")
+        wire.scope = {**SCOPE, "project": base.model_dump()}
     try:
         await hello(wire)
         welcome = await wire.recv("welcome")
@@ -85,7 +88,7 @@ async def observe(wire, witness, **patch):
         watch,
         targets=[TARGET],
         output_ref=witness.output_ref,
-        artifact=witness.read(watch["run_id"]).model_dump(),
+        artifact=witness.read(watch["run_id"], watch.get("keep_version")).model_dump(),
     )
     await wire.send({**data, **patch})
     return watch
@@ -204,3 +207,97 @@ async def test_unsupported_evidence_cannot_downgrade_to_a_copy(export, patch):
     await wire.close()
     assert not (await wire.detail(run))["outcome"]
     assert not wire.env.app.state.router.requests
+
+
+@pytest.mark.parametrize("export", ["project"], indirect=True)
+@pytest.mark.parametrize("event", ["ordinary", "changed", "busy", "another", "decline"])
+async def test_preserve_only_the_approved_version_in_the_selected_project(export, event):
+    from connectors.desktop.computer_files import Selection
+    from connectors.desktop.computer_versions import Project
+
+    wire, witness, source, output = export
+    legacy = (await wire.http.get(ROOT, headers={"Accept": "application/json"})).json()
+    assert "project_ref" not in str(legacy)
+    run = await issue(wire, witness)
+    project = witness.project
+    output.write_bytes(b'{"bank": "west"}')
+    assert project.list_versions()[0] == 1
+    if event == "decline":
+        watch = await observe(wire, witness)
+        assert not watch.get("keep_version")
+        await wire.recv("unwatch")
+        current = await wire.detail(run)
+        assert (
+            await wire.command(current, "reject", decision_id=current["decision"]["id"])
+        ).is_success
+        assert len(project.list_versions()[1]) == 1
+        return
+    await review(wire, witness, run)
+    assert len(project.list_versions()[1]) == 1
+    approved = witness.version_ref
+    if event == "changed":
+        output.write_bytes(b'{"bank": "east"}')
+    if event == "another":
+        edit = source.with_name("别人补一笔.txt")
+        edit.write_bytes(b"new drawing")
+        assert project.record_change(1, Selection(edit)) == (2, False)
+    if event == "busy":
+        storage = project.db.path
+        storage.rename(storage.with_name("saved.db"))
+    watch = await observe(wire, witness)
+    assert watch["keep_version"] == approved
+    await wire.recv("unwatch")
+    current = await wire.detail(run)
+    if event == "changed":
+        assert current["state"] == "waiting" and current["artifact"]["version"] == 2
+        assert current["artifact"]["review"] == "waiting"
+        assert not current["artifact"].get("saved")
+        assert len(project.list_versions()[1]) == 1
+        return
+    if event == "busy":
+        assert current["state"] == "paused" and current["reason"] == "version_unavailable"
+        assert current["artifact"]["output"] == "ready"
+        assert not current["artifact"].get("saved")
+        storage.with_name("saved.db").rename(storage)
+        assert len(project.list_versions()[1]) == 1
+        assert (await wire.command(current, "resume")).is_success
+        await review(wire, witness, run)
+        await observe(wire, witness)
+        await wire.recv("unwatch")
+        current = await wire.detail(run)
+        assert len(wire.env.app.state.router.requests) == 1
+    assert current["state"] == "ended" and current["artifact"]["review"] == "accepted"
+    saved = current["artifact"]["saved"]
+    number = 3 if event == "another" else 2
+    assert saved == dict(project_ref=project.id, number=number, base=1, separate=event == "another")
+    assert approved not in str(current) and str(project.root) not in str(current)
+    output.write_bytes(b'{"changed": true}')
+    reopened = Project(project.root)
+    assert reopened.list_versions()[0] == 2
+    copy = Selection(output.with_name("找回的地图.json"))
+    reopened.restore(number, copy)
+    assert copy.path.read_bytes() == b'{"bank": "west"}'
+    assert output.read_bytes() == b'{"changed": true}'
+
+
+@pytest.mark.parametrize("export", ["project"], indirect=True)
+@pytest.mark.parametrize("field", ["project", "number", "before"])
+async def test_reject_invented_or_unrequested_local_version_confirmation(export, field):
+    wire, witness, _, output = export
+    run = await issue(wire, witness)
+    output.write_bytes(b'{"bank": "west"}')
+    if field != "before":
+        await review(wire, witness, run)
+    watch = await wire.watch()
+    artifact = witness.read(run["id"]).model_dump()
+    artifact["saved"] = dict(
+        project_ref="wrong" if field == "project" else witness.project.id,
+        number=1 if field == "number" else 2,
+        base=1,
+        separate=False,
+    )
+    await wire.send(
+        wire.observation(watch, targets=[TARGET], output_ref=witness.output_ref, artifact=artifact)
+    )
+    assert (await wire.read())["type"] == "websocket.close"
+    assert not (await wire.detail(run)).get("outcome")

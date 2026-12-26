@@ -94,6 +94,7 @@ async def settle_output(wire, witness, output, run):
     return await collect(wire)
 
 
+@pytest.mark.parametrize("export", [None, "project"], indirect=True)
 async def test_perform_two_steps_verified_locally_without_a_text_artifact(export):
     wire, witness, original, output = export
     e = wire.env
@@ -117,6 +118,10 @@ async def test_perform_two_steps_verified_locally_without_a_text_artifact(export
     assert a["state"] == "succeeded" and a["receipt"]["refs"] == []
     assert a["receipt"]["verified"] and a["receipt"]["operation"]
     assert a["receipt"]["version"] == 1 and a["receipt"]["check"] == "artifact"
+    if "project" in wire.scope:
+        assert a["receipt"]["local_version"] == 2
+    else:
+        assert "local_version" not in a["receipt"]
     model = Model(dict(action="submit", note="指定导出已由本人验收"))
     assert await advance(e.settings, model, clock=lambda: future)
     item = await get(e, wid)
@@ -133,6 +138,15 @@ async def test_perform_two_steps_verified_locally_without_a_text_artifact(export
         assert not row.sealed
         assert row.evidence["acceptance"] == a["receipt"]["operation"]
         assert original.name not in str(item) and output.name not in str(item)
+        if "project" in wire.scope:
+            verified = row.evidence
+            row.evidence = {k: v for k, v in verified.items() if k != "saved"}
+            await db.flush()
+            assert not await jobs.proof(db, w, None)
+            row.evidence = {**verified, "saved": {**verified["saved"], "project_ref": "other"}}
+            await db.flush()
+            assert not await jobs.proof(db, w, None)
+            row.evidence = verified
         row.evidence = {**row.evidence, "accepted_version": "different"}
         await db.flush()
         assert not await jobs.proof(db, w, None)

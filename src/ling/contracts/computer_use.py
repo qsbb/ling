@@ -49,17 +49,36 @@ class Strict(BaseModel):
     model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
 
 
+class ProjectBase(Strict):
+    project_ref: Ref
+    base: Count
+
+
+class SavedVersion(ProjectBase):
+    number: Count
+    separate: StrictBool
+
+    @model_validator(mode="after")
+    def newer(self) -> Self:
+        if self.number <= self.base:
+            raise ValueError("保存时需要新的本机版本号")
+        return self
+
+
 class ArtifactRead(Strict):
     """Only the facts known on the selected device, never the name or a content hash."""
 
     original: Literal["same", "changed", "unavailable"]
     output: Literal["missing", "occupied", "unavailable", "incomplete", "limit", "removed", "ready"]
     version_ref: Ref | None = None
+    saved: SavedVersion | None = None
 
     @model_validator(mode="after")
     def bound(self) -> Self:
         if (self.output == "ready") != bool(self.version_ref):
             raise ValueError("可读成果必须绑定具体版本")
+        if self.saved and (not self.version_ref or self.original != "same"):
+            raise ValueError("本机留存需要相符的原件和可读版本")
         return self
 
 
@@ -71,6 +90,7 @@ class ArtifactView(Strict):
     ]
     version: Index
     review: Literal["pending", "waiting", "rechecking", "accepted"]
+    saved: SavedVersion | None = None
 
 
 class Scope(Strict):
@@ -81,10 +101,13 @@ class Scope(Strict):
     pixels: StrictBool = False
     verify_copy: StrictBool = False
     artifact: OutputFormat | None = None
+    project: ProjectBase | None = None
 
     @model_validator(mode="after")
     def supported(self) -> Self:
         actions = set(self.actions)
+        if self.project and not self.artifact:
+            raise ValueError("本机版本库需要原件与导出核对")
         if self.artifact and (self.kind == "field" or self.verify_copy):
             raise ValueError("成果核对需为窗口或桌面单独指定原件与输出")
         if self.kind == "field" and (actions - {"set_value"} or self.pixels or self.verify_copy):
@@ -445,6 +468,8 @@ class Watch(Bound):
     compare_previous: Literal[True] | None = None
     remaining_ms: Count
     check: Check
+    # Issued only after explicit review, for one device-generated version reference.
+    keep_version: Ref | None = None
     # Only the confirmed version. Never sent on read-only requests.
     value: Text | None = None
 

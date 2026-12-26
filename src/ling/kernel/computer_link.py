@@ -11,6 +11,7 @@ from PIL import Image
 from sqlalchemy import case, select
 
 from ling.contracts import computer_use as c
+from ling.domains.desktop import computer_artifacts
 from ling.domains.desktop import computer_use as cu
 from ling.domains.desktop import execution as ex
 from ling.domains.desktop.service import lock_device
@@ -211,6 +212,7 @@ class Link:
                     else None,
                     remaining_ms=ex.remaining(run, now),
                     check=run.check,
+                    keep_version=computer_artifacts.retain(self.box, run),
                     value=cu.unseal(self.box, run).get("value") if run.check == "value" else None,
                 )
             )

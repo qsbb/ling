@@ -157,6 +157,7 @@ async def status(
     if not v2:
         if result.scope:
             result.scope.artifact = None
+            result.scope.project = None
         for item in result.grants:
             if (
                 item.scope.artifact
@@ -164,6 +165,7 @@ async def status(
                 or ("work" in item.purposes and item.mode != "field")
             ):
                 item.scope.artifact = None
+                item.scope.project = None
                 item.remember_until = None
                 item.available, item.reason = False, "needs_v2"
     return result

@@ -395,7 +395,12 @@ async def test_real_download_and_version_bound_acceptance(logged_in, tmp_path, m
             pending = await done(wire, run)
             assert pending["state"] == "waiting", (pending, surface.actions)
             assert pending["artifact"] == dict(
-                format="json", original="same", output="ready", version=1, review="waiting"
+                format="json",
+                original="same",
+                output="ready",
+                version=1,
+                review="waiting",
+                saved=None,
             )
             assert len(surface.actions) == 3
             verify(tmp_path)

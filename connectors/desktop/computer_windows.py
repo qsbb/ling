@@ -174,6 +174,8 @@ class WindowsSurface:
         *,
         original: Path | None = None,
         verify_format: c.OutputFormat | None = None,
+        project: Path | None = None,
+        base: int | None = None,
     ):
         if sys.platform != "win32":
             raise OSError("需要 Windows 交互桌面")
@@ -246,6 +248,10 @@ class WindowsSurface:
             raise ValueError("请同时指定原件、输出文件和格式")
         else:
             witness = CopyWitness(output) if output else None
+        if project:
+            if not isinstance(witness, ArtifactWitness):
+                raise ValueError("留存版本需要指定原件和导出格式")
+            print("本机版本库将明文保留原件和你验收的导出版本。撤回授权不会删除本机文件。")
         print("取一个可显示在 Ling 中的名称。不要填写原始文件路径、账号或私密信息。")
         label = input("共享名称：").strip()
         scope = c.Scope.model_validate(
@@ -264,6 +270,9 @@ class WindowsSurface:
         print("确认后仍需在 Ling 中授权。请将共享窗口置于前台。按 F8 接管，F9 交还，Ctrl+C 退出。")
         if input("输入 YES 开始本次共享：").strip() != "YES":
             raise ValueError("未确认")
+        if project and isinstance(witness, ArtifactWitness):
+            scope.project = witness.track(project, base)
+            print(f"本机项目核对起点为 v{scope.project.base}。")
         return cls(native, windows, scope, fixed, witness, approved)
 
     def available(self) -> bool:
@@ -333,7 +342,7 @@ class WindowsSurface:
                 if not isinstance(self.output, ArtifactWitness):
                     raise Unavailable("target_changed")
                 scene.output_ref = self.output.output_ref
-                scene.artifact = self.output.read(watch.run_id)
+                scene.artifact = self.output.read(watch.run_id, watch.keep_version)
             if self.scope.kind == "desktop":
                 self._navigation(scene, win, watch)
             seen: set[str] = set()

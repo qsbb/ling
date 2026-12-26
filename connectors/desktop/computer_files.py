@@ -48,8 +48,11 @@ def _ordinary(meta: os.stat_result, *, folder=False) -> None:
         raise ValueError("不能核对链接、占位符或非常规文件")
 
 
-def _open(path: Path) -> BinaryIO:
+def _open(path: Path, *, new: bool = False) -> BinaryIO:
     if sys.platform != "win32":
+        if new:
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+            return os.fdopen(fd, "wb")
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
         return os.fdopen(fd, "rb", buffering=0)
 
@@ -60,9 +63,10 @@ def _open(path: Path) -> BinaryIO:
     create = api.CreateFileW
     create.argtypes = [wt.LPCWSTR, wt.DWORD, wt.DWORD, wt.LPVOID, wt.DWORD, wt.DWORD, wt.HANDLE]
     create.restype = wt.HANDLE
-    # GENERIC_READ, FILE_SHARE_READ, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT.
-    # An active writer or delete handle makes this read inconclusive.
-    handle = create(str(path), 0x80000000, 1, None, 3, 0x00200000, None)
+    # GENERIC_WRITE + CREATE_NEW or GENERIC_READ + OPEN_EXISTING.
+    # FILE_SHARE_READ excludes active writers and replacement during the operation.
+    access, disposition = (0x40000000, 1) if new else (0x80000000, 3)
+    handle = create(str(path), access, 1, None, disposition, 0x00200000, None)
     if handle == ct.c_void_p(-1).value:
         raise ct.WinError(ct.get_last_error())
     try:
@@ -77,11 +81,11 @@ def _open(path: Path) -> BinaryIO:
             raise OSError("实际文件位置已变化")
         if Path(buffer.value.removeprefix("\\\\?\\")) != path:
             raise ValueError("文件位置已变化")
-        fd = msvcrt.open_osfhandle(handle, os.O_RDONLY | os.O_BINARY)
+        fd = msvcrt.open_osfhandle(handle, (os.O_WRONLY if new else os.O_RDONLY) | os.O_BINARY)
     except BaseException:
         api.CloseHandle(wt.HANDLE(handle))
         raise
-    return os.fdopen(fd, "rb", buffering=0)
+    return os.fdopen(fd, "wb") if new else os.fdopen(fd, "rb", buffering=0)
 
 
 @dataclass(frozen=True)
@@ -163,6 +167,24 @@ class Selection:
         with self.open() as (_, version):
             return version
 
+    @contextlib.contextmanager
+    def create(self) -> Iterator[BinaryIO]:
+        """Write only to a fresh, independently bound file in the selected directory."""
+        if self.metadata() is not None:
+            raise FileExistsError("请选择尚不存在的文件")
+        with _open(self.path, new=True) as output:
+            first = self.metadata()
+            if not first or (
+                sys.platform != "win32" and not os.path.samestat(first, os.fstat(output.fileno()))
+            ):
+                raise ValueError("本机输出位置已变化")
+            yield output
+            output.flush()
+            os.fsync(output.fileno())
+            last = self.metadata()
+            if not last or Identity.of(first) != Identity.of(last):
+                raise ValueError("输出文件已更换")
+
     def create_copy(self, target: Selection, expected: Snapshot) -> Snapshot:
         """A separate, explicit local operation. Never truncate an existing file."""
         if target.metadata() is not None:
@@ -170,11 +192,9 @@ class Selection:
         with self.open() as (source, version):
             if version != expected:
                 raise ValueError("请重新核对起始版本")
-            with target.path.open("xb") as out:
+            with target.create() as out:
                 for chunk in iter(lambda: source.read(1024 * 1024), b""):
                     out.write(chunk)
-                out.flush()
-                os.fsync(out.fileno())
         result = target.snapshot()
         if result.digest != version.digest or result.identity == version.identity:
             raise ValueError("未能核对工作副本")

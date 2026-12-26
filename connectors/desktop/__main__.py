@@ -71,6 +71,8 @@ def _computer(endpoint: str, token: str, args: argparse.Namespace) -> None:
             args.application,
             original=args.original,
             verify_format=args.verify_format,
+            project=args.project,
+            base=args.base_version,
         )
     except ImportError:
         raise ManualSelectionError(
@@ -81,6 +83,77 @@ def _computer(endpoint: str, token: str, args: argparse.Namespace) -> None:
     root = Path(os.environ.get("LOCALAPPDATA") or Path.home()) / "Ling" / "computer"
     namespace = hashlib.sha256((endpoint + "\n" + token).encode()).hexdigest()
     asyncio.run(run(endpoint, token, surface, Journal(root / namespace / "receipts.sqlite3")))
+
+
+def _local_version(args: argparse.Namespace) -> None:
+    from connectors.desktop.computer_files import Selection
+    from connectors.desktop.computer_versions import KINDS, Project
+
+    if any(
+        (
+            args.url,
+            args.computer,
+            args.verify_copy,
+            args.application,
+            args.pixels,
+            args.verify_format,
+            args.copy_target,
+        )
+    ):
+        raise ValueError("请单独运行本机版本命令")
+    source = Selection(args.original) if args.original else None
+    output = Selection(args.prepare_copy) if args.prepare_copy else None
+    if output and output.metadata() is not None:
+        raise FileExistsError("目标已存在")
+    base = args.base_version
+    if args.list_versions:
+        if source or output or base is not None or not args.project:
+            raise ValueError("请仅指定项目")
+        head, versions = Project(args.project).list_versions()
+        for item in versions:
+            label = "当前" if head == item.number else "另存" if item.separate else "历史"
+            print(
+                f"v{item.number} · {label} · {KINDS[item.kind]} · {item.size} 字节 · "
+                f"{item.created} · 核对起点 {item.base or '无'}"
+            )
+        return
+    if args.restore_version is not None:
+        if not args.project or source or not output or base is not None:
+            raise ValueError("恢复版本需要新副本")
+        Project(args.project).restore(args.restore_version, output)
+        print(f"已将 v{args.restore_version} 恢复为独立副本，项目当前版本未改变。")
+        return
+    if not source:
+        raise ValueError("需要本机原件")
+    if args.compare_version is not None:
+        if not args.project or output or base is not None:
+            raise ValueError("核对版本只读取一份原件")
+        state = Project(args.project).compare(args.compare_version, source)
+        print(
+            {
+                "same": "内容、文件身份与修改时间都与所选版本相符。",
+                "same_content": "内容相同，文件身份或修改时间不同。再次使用时请显式选择起始版。",
+                "changed": "内容与所选版本不同，无法判定修改者。",
+            }[state]
+        )
+        return
+    if args.record_change:
+        if not args.project or output or base is None:
+            raise ValueError("登记变化需要版本库与明确起点")
+        number, separate = Project(args.project).record_change(base, source)
+        result = "当前版本已变化，新内容单独保留。" if separate else "已将其设为本机当前版本。"
+        print(f"已登记本机版本 v{number}，修改者未知。{result}")
+        return
+    if not output or (base is not None and not args.project):
+        raise ValueError("请指定独立工作副本")
+    start = source.snapshot()
+    if args.project:
+        project = Project(args.project, create=base is None)
+        project.outside(output)
+        number = project.start(source, start, base=base)
+        print(f"已核对本机起始版 v{number}。版本库在本机明文保存，请妥善保管。")
+    source.create_copy(output, start)
+    print("已新建并核对独立工作副本。请在应用中只打开副本进行编辑。")
 
 
 def main() -> int:
@@ -115,29 +188,40 @@ def main() -> int:
         default=[],
         help="专用桌面中允许启动的应用绝对路径，可重复",
     )
+    parser.add_argument("--project", type=Path, help="可选。本机明文保留原件和验收版的独立目录")
+    parser.add_argument("--base-version", type=int, help="明确选用的本机起始版本号")
+    versions = parser.add_mutually_exclusive_group()
+    versions.add_argument("--list-versions", action="store_true", help="仅列出本机项目的已有版本")
+    versions.add_argument(
+        "--restore-version", type=int, help="恢复指定版本到 --prepare-copy 新位置"
+    )
+    versions.add_argument("--compare-version", type=int, help="将 --original 与指定版本作只读比较")
+    versions.add_argument(
+        "--record-change", action="store_true", help="以 --base-version 为核对起点登记本机另选原件"
+    )
     args = parser.parse_args()
-    if args.prepare_copy:
-        if not args.original or any(
-            (
-                args.verify_copy,
-                args.computer,
-                args.application,
-                args.pixels,
-                args.verify_format,
-                args.copy_target,
-                args.url,
-            )
-        ):
-            parser.error("准备工作副本只需 --original 和 --prepare-copy")
-        from connectors.desktop.computer_files import Selection
-
+    if (
+        args.prepare_copy
+        or args.list_versions
+        or args.record_change
+        or args.restore_version is not None
+        or args.compare_version is not None
+    ):
         try:
-            source = Selection(args.original)
-            source.create_copy(Selection(args.prepare_copy), source.snapshot())
-        except (ValueError, OSError):
-            parser.error("未能确认独立副本。请检查本机原件和输出位置，不要使用未核实的文件。")
-        print("已新建并核对独立工作副本。请在应用中只打开副本进行编辑。")
+            _local_version(args)
+        except (ValueError, OSError) as exc:
+            parser.error(
+                f"本机操作未完成。{exc}"
+                if isinstance(exc, ValueError)
+                else "请检查原件、目录和输出位置。不会覆盖既有文件。"
+            )
         return 0
+    if args.base_version is not None and not args.project:
+        parser.error("选择起始版本时需要 --project")
+    if args.project and not (
+        args.computer and args.original and args.copy_target and args.verify_format
+    ):
+        parser.error("使用版本库时请同时启用原件和导出格式核对")
     if not args.url:
         parser.error("请提供 --url")
     if (args.original or args.verify_format) and not (
