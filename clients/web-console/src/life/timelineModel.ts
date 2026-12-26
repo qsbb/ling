@@ -171,8 +171,13 @@ export function activitySegments(node: SegmentNode): LifeTimelineSegment[] {
   return [node.segment, ...node.children.flatMap(activitySegments)];
 }
 
+function stoppedWithAction(fact: LifeTimelineFact): boolean {
+  return fact.origin === 'simulated' && fact.schedule_outcome === 'unverified' && !!fact.schedule_segment_id
+    && ['paused', 'failed', 'cancelled'].includes(fact.state) && !!fact.body_actions?.length;
+}
+
 export function isActivityRecord(fact: LifeTimelineFact): boolean {
-  if (fact.schedule_outcome) return ['simulating', 'simulated'].includes(fact.schedule_outcome);
+  if (fact.schedule_outcome) return ['simulating', 'simulated'].includes(fact.schedule_outcome) || stoppedWithAction(fact);
   return fact.evidence_kind !== 'clock_only';
 }
 
@@ -188,7 +193,7 @@ export function ongoingActivity(label: string) {
 
 /** 已吃喝的时刻属于那一次动作，不能延长到整个活动时段。 */
 export function bodyActions(fact: LifeTimelineFact | null | undefined, owner: boolean, now: Date) {
-  if (!owner || !fact || !['simulating', 'simulated'].includes(fact.schedule_outcome ?? '')) return [];
+  if (!owner || !fact || !fact.schedule_outcome || !isActivityRecord(fact)) return [];
   return (fact.body_actions ?? []).filter(item => {
     const instant = Date.parse(item.occurred_at);
     return item.description && instant <= now.getTime() && fact.started_at && instant >= Date.parse(fact.started_at)
@@ -287,6 +292,8 @@ function sortByStart(a: DayRecord, b: DayRecord): number {
 
 export function mergeDayTimeline(
   timeline: Pick<LifeTimelineOut, 'segments' | 'facts'>,
+  owner = false,
+  now = new Date(),
 ): DayTimeline {
   const checks: LifeTimelineFact[] = [];
   const visible = new Set(timeline.segments.filter(s => s.status === 'current').map(s => s.segment_id));
@@ -295,7 +302,9 @@ export function mergeDayTimeline(
   const bySegment = new Map<string, DayRecord[]>();
   const loose: DayRecord[] = [];
 
-  for (const fact of timeline.facts) {
+  for (const raw of timeline.facts) {
+    // 先按受众和时间收起不可见动作，再决定这一行能否计入今天。
+    const fact = raw.body_actions?.length ? {...raw, body_actions:bodyActions(raw, owner, now)} : raw;
     if (seen.has(fact.activity_id)) continue;
     seen.add(fact.activity_id);
     const id = fact.schedule_segment_id;
@@ -409,7 +418,7 @@ export function scheduleOutcomeLabel(
 }
 
 export function factStateLabel(fact: LifeTimelineFact, now: Date, planEnd?: string): string {
-  const label = scheduleOutcomeLabel(fact, now, planEnd);
+  const label = stoppedWithAction(fact) ? null : scheduleOutcomeLabel(fact, now, planEnd);
   if (label) return label;
   if (fact.state === 'paused') return '已暂停';
   if (fact.state === 'failed') return '未完成';

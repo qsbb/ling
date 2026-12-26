@@ -31,8 +31,10 @@ async def load_body_actions(
     """Read only the kind, result and time. A plan title cannot establish an intake."""
     selected = {
         row.id: row for row in rows
-        if row.actor_id == actor_id and row.schedule_segment_id in visible and schedule_choice(row) == "body"
-        and schedule_outcome(row) in {"simulating", "simulated"} and row.simulation_observed_at
+        if row.actor_id == actor_id and row.origin == "simulated" and row.schedule_segment_id in visible
+        and schedule_choice(row) == "body" and row.simulation_observed_at
+        # A stopped activity does not prove completion or undo an earlier recorded action.
+        and (schedule_outcome(row) in {"simulating", "simulated"} or row.state in {"paused", "cancelled", "failed"})
     }
     if not selected:
         return {}
@@ -53,6 +55,7 @@ async def load_body_actions(
         row = selected[key]
         if (
             row.schedule_segment_id != segment_id or not row.started_at or at < row.started_at
+            or (row.ended_at is not None and at > row.ended_at)
             or not row.simulation_observed_at or at > row.simulation_observed_at
             or not visible[segment_id].start_at <= at < visible[segment_id].end_at
             or kind in {"sleep", "rest"}

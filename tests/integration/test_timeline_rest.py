@@ -276,6 +276,48 @@ async def test_meal_keeps_actual_drinking_and_partial_food_separate_from_the_pla
     assert not withdrawn["body_actions"] and withdrawn["schedule_outcome"] == "unverified"
 
 
+@pytest.mark.parametrize("state", ["paused", "cancelled", "failed"])
+async def test_stopping_an_activity_preserves_an_earlier_drink_until_withdrawn(logged_in, monkeypatch, state):
+    from ling.domains.activity.service import ActivityService
+
+    start, sip, stop = _at(DAY, 9), _at(DAY, 9, 3), _at(DAY, 9, 5)
+    seg = await _insert_segment(
+        await _insert_plan(DAY), start_at=start, end_at=_at(DAY, 10), title="打算整理房间", visibility="public",
+    )
+    aid = await _insert_activity(started_at=start)
+    async with session_scope() as db:
+        row = await db.get_one(ActivityRow, aid)
+        row.visibility, row.schedule_segment_id = "public", seg
+        await db.flush()
+        actor = body(db, logged_in)
+        assert await actor.record(
+            key="sip", now=sip, generation=(await actor.view(sip))["generation"], segment_id=seg, activity_id=aid,
+            proposal=Proposal(action="body", kind="drink", movement="拿起水杯"),
+            result=Result.model_validate({**DONE, "portion": 100}),
+        )
+        await ActivityService(db, actor_id=ACTOR).transition(aid, state, now=stop)
+    freeze(monkeypatch, stop)
+
+    async def facts(client):
+        response = await client.get("/v1/life/timeline", params={"date": DAY.isoformat()})
+        assert response.status_code == 200 and "拿起水杯" not in response.text
+        fact, = response.json()["facts"]
+        assert fact["activity_id"] == aid and fact["state"] == state
+        assert fact["schedule_outcome"] == "unverified" and fact["scene_valid_until"] is None
+        return fact["body_actions"]
+
+    drink, = await facts(logged_in.client)
+    assert drink["description"] == "喝了水" and datetime.fromisoformat(drink["occurred_at"]) == sip
+    await _create_member()
+    async with _member_client(logged_in) as member:
+        await _login(member)
+        assert not await facts(member)
+    async with session_scope() as db:
+        actor = body(db, logged_in)
+        assert await actor.correct(stop, (await actor.view(stop))["generation"], "sip", interpretation_only=False)
+    assert not await facts(logged_in.client)
+
+
 async def test_action_belongs_to_its_display_day_even_if_the_schedule_crosses_midnight(logged_in, monkeypatch):
     from ling.domains.activity.service import ActivityService
     from ling.settings.user_preferences import save_user_timezone

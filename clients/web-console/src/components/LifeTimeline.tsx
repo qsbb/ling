@@ -339,7 +339,8 @@ function SegmentRow({ node, owner, rests, depth, bySegment, now, timeZone, timel
               <span>{isCollapsed ? '展开步骤' : '收起步骤'}</span>
             </button>
           ) : null}
-          {ownFacts.some(record => simulatedName(record.fact)) && <span className="tl-seg__tag">原计划</span>}
+          {ownFacts.some(({fact}) => simulatedName(fact) || fact.body_actions?.length) &&
+            <span className="tl-seg__tag">原计划</span>}
           <span className="tl-seg__title">{title}</span>
           {tag && tag !== title ? <span className="tl-seg__tag">{tag}</span> : null}
           {status && <span className={highlighted ? 'tl-seg__now' : 'tl-seg__history'}>{status}</span>}
@@ -709,7 +710,7 @@ export interface LifeTimelineProps extends TimelineLinks {
 export function LifeTimeline({ timeline, now, defaultCollapsed, onRetry, ...links }: LifeTimelineProps) {
   const at = useTimelineClock(now, timeline);
   const timeZone = timeline.display_timezone;
-  const merged = mergeDayTimeline(timeline);
+  const merged = mergeDayTimeline(timeline, links.owner, at);
   return (
     <section className="tl" data-testid="life-timeline" data-state={timeline.state}>
       <TimelineHeader timeline={timeline} onRetry={onRetry} />

@@ -693,6 +693,22 @@ describe('休息事实和原计划', () => {
     expect(today).toContain('模拟记录');
     expect(today).not.toContain('进行中');
     expect(today).toContain('今日活动记录 1 条');
+    for (const [state, status] of [['paused', '已暂停'], ['cancelled', '已取消'], ['failed', '未完成']] as const) {
+      const stopped = {...active, state, schedule_outcome:'unverified' as const, scene_valid_until:null,
+        simulation_name:null, ended_at:state === 'paused' ? null : '2026-11-08T00:08:00Z'};
+      const [day, history] = render([plan],now,true,[stopped]);
+      for (const html of [day, history]) {
+        expect(html).toContain('喝了水');
+        expect(html).toContain('08:05');
+        expect(html).not.toMatch(/正在吃饭|正在喝水|已完成|模拟活动已结束/);
+      }
+      expect(day).toContain('今日活动记录 1 条');
+      expect(history).toContain(status);
+      for (const html of render([plan],now,false,[stopped])) expect(html).not.toMatch(/喝了水|08:05|今日活动记录/);
+      for (const html of render([plan],now,true,[{...stopped,body_actions:[]}])) {
+        expect(html).not.toMatch(/喝了水|08:05|今日活动记录/);
+      }
+    }
     const done = {...active, state:'completed', schedule_outcome:'simulated' as const, scene_valid_until:null,
       ended_at:'2026-11-08T00:09:00Z', evidence_kind:'simulated_outcome', body_actions:[water,food]};
     const recorded = render([plan],now,true,[done]);

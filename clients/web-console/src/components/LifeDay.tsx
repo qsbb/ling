@@ -118,7 +118,7 @@ export function LifeDay({
   const active = restsToday.find(p => isResting(p, at));
   const bodyRest = owner ? activeBodyRest(rest, at) : null;
   const actualRest = bodyRest ?? (active ? {mode:active.kind, since:active.started_at, until:active.valid_until} : null);
-  const merged = timeline ? mergeDayTimeline(timeline) : null;
+  const merged = timeline ? mergeDayTimeline(timeline, owner, at) : null;
   const scene = timeline ? currentScene(timeline.facts, at) : null;
   /*
    * 时间线读不到时，仍要回答"此刻她是不是在做着什么"——但只能给出活动接口
