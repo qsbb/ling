@@ -417,8 +417,6 @@ async def disconnected(db, device, reason: str = "connection_lost") -> None:
             cu.Run.state.in_(("running", "waiting", "queued")),
         )
     ):
-        if cu.owns_input(device, run):
-            run.evidence = {**run.evidence, "uncertain": True}
         await cu.interrupt(db, device, run, reason, pause=True)
 
 

@@ -11,6 +11,7 @@
  * 与 `offline + paused` 的 blocker 文案不同，只断言"不能提交"是证明不了区别的）。
  */
 import { describe, expect, it } from 'vitest';
+import { reasonFor } from './computerUse';
 import {
   activeTaskOf,
   capabilityOf,
@@ -31,6 +32,13 @@ import {
   stepsOf,
 } from './desktop';
 import type { DesktopActivityGrant, DesktopDevice, DesktopStatus, DesktopTask } from './desktop';
+
+it('电脑任务区分主动暂停、本机接管和输入法组字', () => {
+  expect(reasonFor('task_paused')).toContain('重新检查');
+  expect(reasonFor('task_paused')).not.toContain('F9');
+  expect(reasonFor('taken')).toContain('F9');
+  expect(reasonFor('composing')).toContain('完成选词或取消组字');
+});
 
 function device(state: DesktopDevice['state'], name = '客厅 Windows'): DesktopDevice {
   return { name, state, last_seen_at: state === 'offline' ? null : '2026-11-24T01:00:00Z' };

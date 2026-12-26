@@ -112,6 +112,8 @@ const reasons: Record<string, string> = {
   offline: '伴生端离线，请在电脑上重新连接。', paused: '设备已暂停接收。', owner_paused: '设备已暂停，恢复接收后可单独继续。',
   unavailable: '请解锁电脑并将共享窗口切到前台。', taken: '控制权已交给本机。按 F9 交还后可继续。',
   expired: '已过截止时间。', private: '检测到受保护内容，请在本机处理。', capture_failed: '未能取得有效的窗口图像。',
+  task_paused: '继续任务时会重新检查当前界面。',
+  composing: '输入法正在组字。请先在本机完成选词或取消组字，再继续任务。',
   target_changed: '原目标已变化，请检查当前文档和窗口。', invalid_target: '所选控件或位置已不可用。',
   no_controls: '没有可读控件。自绘窗口需要在本机启用画面，并授权视觉模型。',
   scope_changed: '本机已选择其他范围。', revoked: '授权已收回。', grant_changed: '授权已更新，请重新选择。',

@@ -177,9 +177,13 @@ async def interrupt(
         last = await db.scalar(select(Step).where(Step.run_id == run.id, Step.seq == run.seq))
         if last and last.phase == "prepared":
             settle_step(last, "not_called", "not_called", now)
+    issued = owns_input(device, run)
+    if issued:
+        # The previous observation says nothing about a call already permitted.
+        run.evidence = {**run.evidence, "uncertain": True}
     if pause:
         transition(run, "paused", reason)
-    elif owns_input(device, run):
+    elif issued:
         transition(run, "stopping", reason)
     else:
         end(db, run, reason)
@@ -464,7 +468,7 @@ async def command(
         await interrupt(db, device, run, "stopped")
     elif cmd.kind == "pause":
         if run.state != "paused":
-            await interrupt(db, device, run, "taken", pause=True)
+            await interrupt(db, device, run, "task_paused", pause=True)
     elif cmd.kind == "resume":
         if run.state != "paused" or owns_input(device, run):
             reject("not_released", "请确认本机已交还控制")

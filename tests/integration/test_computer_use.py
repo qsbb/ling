@@ -400,12 +400,33 @@ async def test_lost_receipt_reconnect_looks_up_original_never_reissues(wire):
         assert (await db.scalars(select(cu.Step))).one().effect == "unknown"
 
 
+async def test_pause_after_issue_until_late_receipt_never_implies_local_takeover(wire):
+    await wire.grant()
+    run = await wire.start()
+    permit = await wire.issue(await wire.prepare())
+    paused = (await wire.command(run, "pause")).json()
+    assert paused["state"] == "paused" and paused["reason"] == "task_paused"
+    assert "尚待核实" in paused["summary"]
+    assert (await wire.command(paused, "resume")).status_code == 409
+    await wire.send(wire.proof(permit))
+    await wire.recv("unwatch")
+    result = await wire.detail(run)
+    assert result["state"] == "paused" and not result["outcome"]
+    assert "内容一致" in result["summary"]
+    assert (await wire.command(result, "resume")).status_code == 200
+    await wire.send(wire.observation(await wire.watch(), check_result="value_matches"))
+    await wire.recv("unwatch")
+    assert (await wire.detail(run))["outcome"] == "already_satisfied"
+    assert len(wire.env.app.state.router.requests) == 1
+
+
 async def test_stop_after_issue_preserves_outcome_without_restarting(wire):
     await wire.grant()
     run = await wire.start()
     permit = await wire.issue(await wire.prepare())
     r = await wire.command(run, "stop")
     assert r.json()["state"] == "stopping"
+    assert "尚待核实" in r.json()["summary"]
     await wire.send(wire.proof(permit))
     await wire.recv("unwatch")
     result = await wire.detail(run)
