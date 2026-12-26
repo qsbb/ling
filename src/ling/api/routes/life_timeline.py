@@ -55,7 +55,7 @@ from typing import Literal
 
 from fastapi import APIRouter, Query, Response
 from pydantic import BaseModel, Field
-from sqlalchemy import and_, func, or_, select
+from sqlalchemy import and_, case, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
 
@@ -95,16 +95,21 @@ from ling.domains.agenda.timeline import (
     plan_day_window,
 )
 from ling.domains.evidence import activity_evidence_kind
+from ling.domains.evidence_kinds import schedule_outcome, schedule_sources
 from ling.domains.identity.service import normalize_display_name
 from ling.domains.proactive.sources import REASON_SCHEDULE_CONTACT
 from ling.infra.models import (
     ActivityRow,
     DayPlanRow,
+    DesktopTaskRow,
     DreamReportRow,
+    IntentRow,
     OutboxEvent,
     ProactiveOpportunity,
     SceneCommitRow,
     ScheduleSegmentRow,
+    WorkEvent,
+    WorkRow,
 )
 from ling.kernel.schedule_visibility import (
     excluded_commitments,
@@ -339,6 +344,9 @@ def project_segments(
                 plan_id=row.plan_id,
                 plan_day=plan_day,
                 parent_id=row.parent_id,
+                managed_by=(
+                    "calendar" if row.id in private_calendar else "contact" if contact_cue(row) else None
+                ) if is_owner else None,
                 layer=row.layer,
                 is_leaf=bool(row.is_leaf),
                 status=str(row.status),
@@ -357,6 +365,11 @@ def project_segments(
                 continues_next_day=to_next,
             )
         )
+    ids = {item.segment_id for item in visible}
+    visible = [
+        item.model_copy(update={"parent_id": None}) if item.parent_id and item.parent_id not in ids else item
+        for item in visible
+    ]
     visible.sort(key=lambda s: (s.display_start_at, s.display_end_at, s.segment_id))
     return SegmentProjection(
         segments=tuple(visible),
@@ -599,6 +612,42 @@ async def _revoked_agenda_segments(
     return set(await stale_schedule_observations(session, actor_id=actor_id, rows=rows, now=now))
 
 
+async def _receipt_segments(
+    session: AsyncSession, actor_id: str, rows: Sequence[ActivityRow],
+) -> dict[str, str]:
+    """Link only explicit handoffs. Coincident titles, dates and locations say nothing."""
+    intent_ids = [row.intent_id for row in rows if row.intent_id]
+    refs = {
+        intent.id: intent.source_ref.removeprefix("segment:")
+        for intent in await session.scalars(select(IntentRow).where(
+            IntentRow.actor_id == actor_id, IntentRow.kind == "act", IntentRow.source_kind == "self",
+            IntentRow.id.in_(intent_ids), IntentRow.source_ref.startswith("segment:"),
+        )) if intent.source_ref
+    } if intent_ids else {}
+    result = {row.id: refs[row.intent_id] for row in rows if row.intent_id and row.intent_id in refs}
+    receipt_ids = [row.id for row in rows if row.origin == "tool_receipt" and not row.schedule_segment_id]
+    if receipt_ids:
+        for key, source in await session.execute(
+            select(WorkEvent.activity_id, WorkRow.source["segment"].as_string())
+            .join(WorkRow, WorkRow.id == WorkEvent.work_id)
+            .where(
+                WorkRow.actor_id == actor_id, WorkEvent.activity_id.in_(receipt_ids),
+                WorkRow.source["kind"].as_string() == "life",
+            )
+        ):
+            if key and isinstance(source, str) and source.startswith("segment:"):
+                result[key] = source.removeprefix("segment:")
+        for key, source in await session.execute(select(
+            DesktopTaskRow.activity_id, DesktopTaskRow.source_segment_id,
+        ).where(
+            DesktopTaskRow.actor_id == actor_id, DesktopTaskRow.activity_id.in_(receipt_ids),
+            DesktopTaskRow.source == "life", DesktopTaskRow.source_segment_id.is_not(None),
+        )):
+            if key and source:
+                result[key] = source
+    return result
+
+
 async def _load_facts(
     session: AsyncSession,
     *,
@@ -607,12 +656,12 @@ async def _load_facts(
     window_end: datetime,
     now: datetime,
     is_owner: bool,
+    segments: Sequence[ScheduleSegmentRow] = (),
 ) -> tuple[tuple[LifeTimelineFact, ...], int]:
     """已发生活动的投影 + 被受众隐藏的条数。
 
-    只看真的发生过的状态（:data:`FACT_STATES`）：``proposed`` 还没发生，
-    ``cancelled`` 是撤销。`scene_valid_until` 只在情景仍有效时给出——过期即
-    unknown（设计 §8），不要把它读成"她还在做"。
+    除活动外，主人能看到已投递的日程机会及其处置。时钟和提议不构成活动证据。
+    `scene_valid_until` 只在情景和来源仍有效时给出。
     """
     scene = await session.get(SceneCommitRow, actor_id)
     scene_activity = str(scene.activity_id) if scene is not None and scene.activity_id else None
@@ -622,7 +671,11 @@ async def _load_facts(
     ):
         scene_until = None
 
-    activity_start = func.coalesce(ActivityRow.started_at, ActivityRow.ended_at, ActivityRow.created_at)
+    activity_start = func.coalesce(
+        ActivityRow.started_at,
+        case((ActivityRow.schedule_segment_id.is_not(None), ActivityRow.created_at)),
+        ActivityRow.ended_at, ActivityRow.created_at,
+    )
     # 缺结束时刻的旧记录只归属开始日。有效情景能证明当前活动仍在继续。
     reaches_window = or_(activity_start >= window_start, ActivityRow.ended_at > window_start)
     if scene_until is not None and scene_activity is not None:
@@ -638,7 +691,10 @@ async def _load_facts(
             ActivityRow.actor_id == actor_id,
             or_(
                 ActivityRow.state.in_(FACT_STATES),
-                and_(ActivityRow.state == "cancelled", ActivityRow.schedule_segment_id.is_not(None)),
+                and_(
+                    ActivityRow.state.in_(("cancelled", "proposed") if is_owner else ("cancelled",)),
+                    ActivityRow.schedule_segment_id.is_not(None),
+                ),
             ),
             activity_start < window_end,
             reaches_window,
@@ -684,19 +740,46 @@ async def _load_facts(
             await stream.close()
     facts: list[LifeTimelineFact] = []
     hidden = 0
+    from ling.infra.agenda_source_refs import stale_schedule_observations
+
+    visible = {s.id: s for s in segments if s.status == "current"}
+    fixed = {
+        ref: item.id for item in visible.values() for ref in item.source_event_ids or ()
+        if is_owner and isinstance(ref, str) and ref.startswith("recurrence:")
+    }
+    revoked = await stale_schedule_observations(
+        session, actor_id=actor_id, now=now,
+        segment_ids=[key for row in rows for key in schedule_sources(row)],
+    )
+    handoffs = await _receipt_segments(session, actor_id, rows) if is_owner else {}
     for row in rows:
         if not visible_to(row.visibility, is_owner=is_owner):
             hidden += 1
             continue
+        stale = bool(revoked.intersection(schedule_sources(row)))
+        if not is_owner and (stale or any(key not in visible for key in schedule_sources(row))):
+            continue
+        outcome = schedule_outcome(row)
+        linked = row.schedule_segment_id or handoffs.get(row.id)
+        if linked not in visible and is_owner:
+            linked = next((fixed[ref] for ref in row.source_event_ids or () if isinstance(ref, str) and ref in fixed), None)
+        if not row.schedule_segment_id and linked:
+            from ling.domains.activity_sources import source_current
+
+            stale = not await source_current(session, row, now=now)
+        if stale and outcome:
+            outcome = "unverified"
         facts.append(
             LifeTimelineFact(
                 activity_id=row.id,
+                schedule_segment_id=linked if not stale and linked in visible else None,
+                schedule_outcome=outcome,
                 kind=row.kind,
                 state=str(row.state),
                 origin=str(row.origin),
                 evidence_kind=activity_evidence_kind(row).value,
                 scene_valid_until=scene_until
-                if scene_activity is not None and scene_activity == row.id
+                if scene_activity == row.id and not stale and outcome in {None, "simulating"}
                 else None,
                 started_at=_aware(row.started_at) if row.started_at else None,
                 ended_at=_aware(row.ended_at) if row.ended_at else None,
@@ -851,7 +934,7 @@ def unplanned_periods(
     """
     plan = inputs.plan
     if (
-        plan is None
+        not inputs.is_owner or plan is None
         or state not in (TimelineState.ready, TimelineState.degraded)
         or int(plan.revision or 0) <= 0
     ):
@@ -863,13 +946,7 @@ def unplanned_periods(
         return None
 
     occupied: list[tuple[datetime, datetime]] = []
-    private_calendar = private_calendar_ids([row for row, _day in inputs.segment_rows])
     for row, _plan_day in inputs.segment_rows:
-        # A member's projection describes only what that viewer can see. Do
-        # not change even the availability of this projection based on omitted
-        # calendar content; that would itself signal the content's existence.
-        if not inputs.is_owner and row.id in private_calendar:
-            continue
         if str(row.status) != "current":
             continue
         clipped = clip_to_window(row.start_at, row.end_at, *scope)
@@ -909,8 +986,8 @@ def build_timeline(
         contact_titles=inputs.contact_titles,
     )
     state = state or derive_state(inputs.plan)
-    plan = inputs.plan
-    has_private = bool(
+    plan = inputs.plan if inputs.is_owner else None
+    has_private = inputs.is_owner and bool(
         projection.hidden_count
         or inputs.hidden_fact_count
         or inputs.hidden_intent_count
@@ -946,9 +1023,9 @@ def build_timeline(
         intents=list(inputs.intents),
         dream=inputs.dream,
         superseded_segment_count=projection.superseded_count if inputs.is_owner else 0,
-        hidden_segment_count=projection.hidden_count,
-        hidden_fact_count=inputs.hidden_fact_count,
-        hidden_intent_count=inputs.hidden_intent_count,
+        hidden_segment_count=projection.hidden_count if inputs.is_owner else 0,
+        hidden_fact_count=inputs.hidden_fact_count if inputs.is_owner else 0,
+        hidden_intent_count=inputs.hidden_intent_count if inputs.is_owner else 0,
         has_private_content=has_private,
         note=state_note(state, dream=inputs.dream) or inputs.note,
     )
@@ -1095,12 +1172,12 @@ async def get_life_timeline(
         hidden = _private_timeline_ids(private_rows) if not is_owner else set()
         segment_rows = [(row, d) for row, d in segment_rows if not contact_cue(row) and row.id not in hidden
                         and visible_to(row.visibility, is_owner=is_owner)]
-        contact_titles: dict[str, str] = {}
-        if is_owner:
-            hidden = await _revoked_agenda_segments(
-                session, [row for row, _ in segment_rows], actor_id=actor_id, now=now,
-            )
-            contact_titles = {key: "来源已失效的安排" for key in hidden}
+        hidden = await _revoked_agenda_segments(
+            session, [row for row, _ in segment_rows], actor_id=actor_id, now=now,
+        )
+        if not is_owner:
+            segment_rows = [(row, day) for row, day in segment_rows if row.id not in hidden]
+        contact_titles = {key: "来源已失效的安排" for key in hidden} if is_owner else {}
         facts, hidden_facts = await _load_facts(
             session,
             actor_id=actor_id,
@@ -1108,6 +1185,7 @@ async def get_life_timeline(
             window_end=window.display_end_at,
             now=now,
             is_owner=is_owner,
+            segments=[item for item, _ in segment_rows if item.id not in hidden],
         )
         report = await _load_dream_report(
             session, actor_id=actor_id, sleep_date=window.plan_day

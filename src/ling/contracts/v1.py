@@ -1313,6 +1313,7 @@ class LifeTimelineSegment(StrictModel):
     # 两套时区不一致、或段跨过午夜时会等于相邻那一天。
     plan_day: date
     parent_id: IdStr | None = None
+    managed_by: Literal["calendar", "contact"] | None = None
     layer: str
     is_leaf: bool
     status: str = Field(description="current / superseded / cancelled")
@@ -1332,7 +1333,7 @@ class LifeTimelineSegment(StrictModel):
 
 
 class LifeTimelineFact(StrictModel):
-    """已发生的活动进程（**不是**计划段）。
+    """活动进程或日程机会的状态。关联只在两侧都可见时提供。
 
     ``evidence_kind`` 是完成证据的种类：``clock_only`` 只证明"时间到了"，
     不能当成她做过；``observed`` / ``user_confirmed`` 才是事实。
@@ -1342,6 +1343,10 @@ class LifeTimelineFact(StrictModel):
 
     schema_version: Literal["v1"] = SCHEMA_VERSION
     activity_id: IdStr
+    schedule_segment_id: IdStr | None = None
+    schedule_outcome: Literal[
+        "pending", "elapsed", "skipped", "delegated", "simulating", "simulated", "unverified",
+    ] | None = None
     kind: str | None = None
     state: str
     origin: str

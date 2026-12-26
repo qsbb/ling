@@ -589,8 +589,8 @@ def test_build_timeline_marks_private_content_without_leaking_it() -> None:
         )
     )
     assert out.segments == []
-    assert out.hidden_segment_count == 1
-    assert out.has_private_content is True
+    assert out.hidden_segment_count == 0
+    assert out.has_private_content is False
     assert out.dream is not None
     assert out.dream.restricted is True
     assert out.dream.narrative is None

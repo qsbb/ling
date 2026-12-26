@@ -58,6 +58,22 @@
       "title": "Layer",
       "type": "string"
     },
+    "managed_by": {
+      "anyOf": [
+        {
+          "enum": [
+            "calendar",
+            "contact"
+          ],
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Managed By"
+    },
     "parent_id": {
       "anyOf": [
         {

@@ -971,13 +971,32 @@ async def list_places(auth: CurrentAuth, session: DbSession, settings: SettingsD
 
 @router.get("/activity")
 async def list_activity(auth: CurrentAuth, session: DbSession, settings: SettingsDep) -> dict:
+    from ling.domains.activity_sources import source_current
+    from ling.domains.evidence_kinds import schedule_sources
+    from ling.infra.agenda_source_refs import stale_schedule_observations
+
     service = ActivityService(session, actor_id=_actor_id(settings))
     visibility = None if auth.user.role == "owner" else "public"
     current = await service.current(visibility=visibility)
     history = await service.history(limit=10, visibility=visibility)
+    views = {item.activity_id: item for item in [*history, current] if item}
+    now = datetime.now(UTC)
+    revoked = await stale_schedule_observations(
+        session, actor_id=_actor_id(settings), now=now,
+        segment_ids=[key for row in views.values() for key in schedule_sources(row)],
+    )
+    visible = {}
+    for key, item in views.items():
+        if revoked.intersection(schedule_sources(item)):
+            continue
+        # A goal in a handed-off activity can quote the original plan or step.
+        linked = any(isinstance(ref, str) and ref.startswith(("segment:", "work:")) for ref in item.source_event_ids)
+        if linked and not await source_current(session, await service._get(key), now=now):
+            continue
+        visible[key] = _activity_dict(item)
     return {
-        "current": _activity_dict(current) if current else None,
-        "history": [_activity_dict(a) for a in history],
+        "current": visible.get(current.activity_id) if current else None,
+        "history": [visible[a.activity_id] for a in history if a.activity_id in visible],
         "can_manage": auth.user.role == "owner",
         "note": "模拟活动不是现实人体经历；完成必须有证据",
     }
@@ -1014,7 +1033,10 @@ async def transition_activity(
 
 
 def _activity_dict(view) -> dict:
+    from ling.domains.evidence_kinds import schedule_outcome
+
     checkpoint = view.checkpoint
+    outcome = schedule_outcome(view)
     if checkpoint and "inspiration" in checkpoint:
         # Only the dedicated owner read may reopen a private draft.
         checkpoint = {k: v for k, v in checkpoint.items() if k in {"step", "goal", "outcome", "not_before"}}
@@ -1026,7 +1048,8 @@ def _activity_dict(view) -> dict:
         "checkpoint": checkpoint,
         "started_at": view.started_at.isoformat() if view.started_at else None,
         "ended_at": view.ended_at.isoformat() if view.ended_at else None,
-        "completion_evidence": view.completion_evidence,
+        "completion_evidence": view.completion_evidence if outcome != "unverified" else None,
+        "schedule_outcome": outcome,
         # 前端 ActivityRecord 必填 origin；漏掉会让生活页渲染出空徽标。
         "origin": view.origin,
     }

@@ -115,6 +115,7 @@ async def test_calendar_source_is_private_without_counts_or_exact_free_slots(log
 
 async def test_refined_calendar_activity_has_no_member_busy_time_or_hidden_count(logged_in, monkeypatch):
     from ling.api.routes import life_timeline
+    from ling.domains.activity.service import ActivityService
     from ling.domains.agenda.timeline import (
         CoarseSegment,
         RefineChild,
@@ -185,6 +186,11 @@ async def test_refined_calendar_activity_has_no_member_busy_time_or_hidden_count
                 committed_at=start, valid_until=hour_end,
             ),
         ])
+        await session.flush()
+        assert await ActivityService(session, actor_id=ACTOR).resolve_schedule_choice(
+            "private-refined-activity", segment_id=leaf.id, now=start,
+            choice="simulate", simulation_action="固定安排",
+        )
 
     async def get_timeline(client):
         response = await client.get(f"/v1/life/timeline?date={DAY}")
@@ -193,7 +199,8 @@ async def test_refined_calendar_activity_has_no_member_busy_time_or_hidden_count
 
     owner = await get_timeline(logged_in.client)
     assert {item["activity_id"] for item in owner["facts"]} == {"private-refined-activity", "ordinary-activity"}
-    assert next(item for item in owner["facts"] if item["activity_id"] == "private-refined-activity")["scene_valid_until"]
+    current = next(item for item in owner["facts"] if item["activity_id"] == "private-refined-activity")
+    assert current["schedule_outcome"] == "simulating" and current["scene_valid_until"]
 
     await _create_member()
     async with _member_client(logged_in) as member:
