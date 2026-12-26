@@ -44,7 +44,10 @@ describe('LifeNowPage unified tabs and single h1', () => {
           gatedCalls += 1;
           return json(null, 403);
         }
-        if (path === '/v1/activity') return json({ current: null, history: [], note: '' });
+        if (path === '/v1/activity') return json({ current: null, history: [
+          { activity_id: 'a', kind: 'reading', origin: 'simulated', state: 'running', schedule_outcome: 'unverified' },
+          { activity_id: 'b', kind: 'writing', origin: 'simulated', state: 'completed', schedule_outcome: 'simulated' },
+        ], note: '' });
         if (path === '/v1/life/timeline') {
           return json({
             display_date: '2026-12-06',
@@ -126,6 +129,8 @@ describe('LifeNowPage unified tabs and single h1', () => {
 
     fireEvent.click(screen.getByText('更多生活记录'));
     await screen.findByRole('heading', { name: '活动记录' });
+    expect(screen.getByText('进度待核实')).toBeTruthy();
+    expect(screen.getByText('模拟活动已完成')).toBeTruthy();
     if (owner) {
       await screen.findByRole('region', { name: '方向' });
       await waitFor(() => expect(goalCalls).toBe(1));

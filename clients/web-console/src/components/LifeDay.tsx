@@ -105,7 +105,8 @@ export function LifeDay({
 }: LifeDayProps) {
   const focus = owner ? timeline?.day_focus?.trim() : '';
   const preparations = calendar?.preparations ?? [];
-  const at = useTimelineClock(now, timeline, rest?.since, rest?.until, ...preparations.map(item => item.start));
+  const at = useTimelineClock(now, timeline, rest?.since, rest?.until, fallbackCurrent?.ended_at,
+    ...preparations.map(item => item.start));
   const zone = timeline?.display_timezone ?? browserTimeZone();
   const day = timeline?.display_date ?? formatFullDayTimeInZone(at.toISOString(), zone).slice(0, 10);
   const planned = dayActivities(timeline?.segments ?? []);
@@ -120,7 +121,10 @@ export function LifeDay({
    * 时间线读不到时，仍要回答"此刻她是不是在做着什么"——但只能给出活动接口
    * 明确说的 `running`。计划时段**永远**不能顶替它（那是打算，不是事实）。
    */
-  const fallbackScene = !timeline && fallbackCurrent?.state === 'running' ? fallbackCurrent : null;
+  const fallbackScene = !timeline && fallbackCurrent?.state === 'running'
+    && (!fallbackCurrent.schedule_outcome || fallbackCurrent.schedule_outcome === 'simulating')
+    && (!fallbackCurrent.started_at || Date.parse(fallbackCurrent.started_at) <= at.getTime())
+    && (!fallbackCurrent.ended_at || Date.parse(fallbackCurrent.ended_at) > at.getTime()) ? fallbackCurrent : null;
   const headlineKind = scene ? scene.kind : fallbackScene ? fallbackScene.kind : null;
   const headlineName = activityName(headlineKind);
   const headlineStart = scene ? scene.started_at : fallbackScene ? fallbackScene.started_at : null;

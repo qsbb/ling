@@ -16,6 +16,7 @@ import { WorldExtrasPanel } from './WorldExtrasPanel';
 import { LifePage } from './LifePage';
 import { LifeTimelinePanel } from './LifeTimeline';
 import type { CalendarDay } from '../life/calendarModel';
+import { scheduleOutcomeLabel } from '../life/timelineModel';
 import { LifeCalendarDisclosure } from './LifeCalendar';
 import { activityKind, LifeDay } from './LifeDay';
 import { AlertIcon, ArrowLeftIcon, RefreshIcon } from './Icons';
@@ -132,6 +133,7 @@ function LifeRecords({
   };
 
   const history = activity?.history ?? [];
+  const now = new Date();
 
   return (
     <div className="life-full-schedule__body life-records">
@@ -154,8 +156,8 @@ function LifeRecords({
                 {activityKind(item.kind)}{item.note ? ` · ${item.note}` : ''}
               </span>
               <span className="life-list__meta">
-                {ACTIVITY_STATES[item.state] ?? item.state}
-                {item.origin === 'simulated' ? ' · 模拟' : ''}
+                {scheduleOutcomeLabel(item, now) ?? ACTIVITY_STATES[item.state] ?? item.state}
+                {item.origin === 'simulated' && (!item.schedule_outcome || item.schedule_outcome === 'simulating') ? ' · 模拟' : ''}
                 {item.started_at ? ` · ${formatSessionTime(item.started_at)}` : ''}
               </span>
               {activity?.can_manage && item.kind === 'independent' ? (

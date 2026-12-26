@@ -4,7 +4,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { LifeDay, futureSegments } from './components/LifeDay';
 import { LifeTimeline } from './components/LifeTimeline';
 import { activityName, factOriginLabel, formatRecordRange, mergeDayTimeline, visibleRange } from './components/LifeTimeline';
-import type { LifeTimelineFact, LifeTimelineOut, LifeTimelineSegment } from './types';
+import type { ActivityRecord, LifeTimelineFact, LifeTimelineOut, LifeTimelineSegment } from './types';
 
 vi.useFakeTimers();
 vi.setSystemTime(new Date('2026-11-08T00:10:00Z'));
@@ -45,6 +45,24 @@ function segment(overrides: Partial<LifeTimelineSegment> & Pick<LifeTimelineSegm
 }
 
 describe('生活首屏', () => {
+  it('时间轴不可读时，只把确实在进行的活动当作此刻', () => {
+    const current: ActivityRecord = {
+      activity_id:'a', kind:'reading', state:'running', origin:'simulated',
+      started_at:'2026-11-08T00:08:00Z', ended_at:null, completion_evidence:null,
+    };
+    const show = (change: Partial<ActivityRecord>) => renderToStaticMarkup(h(LifeDay, {
+      timeline:null, timelineFailed:true, fallbackCurrent:{...current, ...change},
+      now:new Date('2026-11-08T00:10:00Z'),
+    }));
+    for (const schedule_outcome of ['unverified','pending','elapsed','skipped','simulated','delegated'] as const) {
+      expect(show({schedule_outcome})).toContain('暂时无法确认当前活动');
+    }
+    expect(show({ended_at:'2026-11-08T00:10:00Z'})).not.toContain('正在读书');
+    expect(show({started_at:'2026-11-08T00:11:00Z'})).not.toContain('正在读书');
+    expect(show({schedule_outcome:'simulating'})).toContain('正在读书');
+    expect(show({origin:'tool_receipt'})).toContain('正在读书');
+  });
+
   /**
    * 没有 running 情景时必须是"未知"。
    *

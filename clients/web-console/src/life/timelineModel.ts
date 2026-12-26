@@ -372,7 +372,10 @@ export function evidenceLabel(evidenceKind: string): string {
   }
 }
 
-export function factStateLabel(fact: LifeTimelineFact, now: Date, planEnd?: string): string {
+/** 时间轴和活动记录共用同一次选择。仅有运行状态不能证明一次模拟已执行。 */
+export function scheduleOutcomeLabel(
+  fact: Pick<LifeTimelineFact, 'schedule_outcome' | 'ended_at'>, now: Date, planEnd?: string,
+) {
   switch (fact.schedule_outcome) {
     case 'pending': return Date.parse(planEnd ?? fact.ended_at ?? '') <= now.getTime()
       ? '时段已过，执行未确认' : '等待选择';
@@ -381,7 +384,13 @@ export function factStateLabel(fact: LifeTimelineFact, now: Date, planEnd?: stri
     case 'delegated': return '另选了行动，结果另记';
     case 'unverified': return '进度待核实';
     case 'simulated': return '模拟活动已完成';
+    default: return null;
   }
+}
+
+export function factStateLabel(fact: LifeTimelineFact, now: Date, planEnd?: string): string {
+  const label = scheduleOutcomeLabel(fact, now, planEnd);
+  if (label) return label;
   if (fact.state === 'paused') return '已暂停';
   if (fact.state === 'failed') return '未完成';
   if (fact.state === 'running') return isLiveNow(fact, now) ? '进行中' : '记录在此停下';

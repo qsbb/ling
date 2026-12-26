@@ -1837,6 +1837,7 @@ export interface PublicActivityReceipt {
 }
 
 export interface ActivityRecord {
+  schedule_outcome?: LifeTimelineFact['schedule_outcome'];
   checkpoint?: { goal?: string; outcome?: string; not_before?: string; public_searches?: PublicActivityReceipt[] };
   activity_id: string;
   kind: string;
