@@ -95,8 +95,8 @@ class OfferedFact:
     original_ref: str | None = None
     evidence: str = ""
     sampled_at: datetime | None = None
-    # For a composite gauge only: provenance and the non-moving parts of its
-    # text. A live observation and its planning stamp still use the full reading.
+    # The original still required for a saved plan, distinct from a live reading
+    # (e.g. a draft persists while its next review time changes).
     retained_revision: str | None = None
 
     def __post_init__(self) -> None:
@@ -206,7 +206,7 @@ class ObservedFact:
             f.sampled_at.isoformat() if f.sampled_at and not f.volatile else None,
         ]
         code = urlsafe_b64encode(json.dumps(context, separators=(",", ":")).encode()).decode().rstrip("=")
-        fingerprint = self.binding()
+        fingerprint = self.binding(retained=True)
         if f.volatile:
             # A fresh reading of a moving gauge is not a withdrawal of the gauge.
             access = [self.source, f.actor_id, f.key, f.original_ref, f.visibility, f.subject_id, f.status]

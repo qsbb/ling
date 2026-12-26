@@ -21,6 +21,7 @@ from ling.infra.models import (
     SceneCommitRow,
 )
 from ling.kernel.agenda_contact_feedback import verified_contact_feedback
+from ling.kernel.agenda_progress import progress_source
 from ling.kernel.materials import MaterialReader
 from ling.ports.agenda import REASON_SCHEDULE_CONTACT, PagePlanningScope
 
@@ -241,6 +242,7 @@ def install_default_agenda_sources() -> None:
         # These live projections use domain-specific checks. Resolving them as
         # plan dependencies can read the very plan being validated.
         register_agenda_source(identity, factory, track_plan_inputs=False)
+    register_agenda_source("work_progress", progress_source)
     _installed = True
 
 

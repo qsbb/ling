@@ -18,6 +18,8 @@ from ling.domains.work.service import (
 from ling.infra.local_time import resolve_local_minute
 from ling.infra.models import GoalRow, WorkEvent, WorkRow
 
+LIFE_WORK_LIMIT = 8
+
 
 async def legacy_inputs(db, w):
     """Recover the last read shown to an old writer, without reopening its prose."""
@@ -550,7 +552,7 @@ async def life_view(db, actor, now, *, lock=False, private_current=None, origina
             WorkRow.actor_id == actor, WorkRow.subject_id.is_(None), WorkRow.state != "forgotten"
         )
         .order_by(WorkRow.updated_at.desc())
-        .limit(8)
+        .limit(LIFE_WORK_LIMIT)
     )
     if lock:
         goal_query = goal_query.with_for_update()
