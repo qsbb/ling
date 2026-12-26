@@ -214,7 +214,9 @@ def test_innermost_dialog_wins_but_ambiguous_or_closing_dialog_stops():
         controls(window_node(1, outer))
 
 
-@pytest.mark.parametrize("event", ["composition", "replaced", "focus", "complete"])
+@pytest.mark.parametrize(
+    "event", ["composition", "replaced", "focus", "locked", "disabled", "disconnected", "complete"]
+)
 def test_typing_rechecks_the_editor_between_characters(editor, event):
     surface, node, watch, original = editor
     surface.fixed = None
@@ -228,7 +230,8 @@ def test_typing_rechecks_the_editor_between_characters(editor, event):
         assert (down.body.key.flags, up.body.key.flags) == (4, 6)
         char = chr(down.body.key.scan)
         sent.append(char)
-        node.iface_value.CurrentValue += char
+        if hasattr(node, "iface_value"):
+            node.iface_value.CurrentValue += char
         if event == "composition":
             node.composing = True
         if event == "replaced":
@@ -236,6 +239,12 @@ def test_typing_rechecks_the_editor_between_characters(editor, event):
             node.element_info.runtime_id = (14, 8)
         if event == "focus":
             node.focused = False
+        if event == "locked":
+            node.iface_value.CurrentIsReadOnly = True
+        if event == "disabled":
+            node.is_enabled = lambda: False
+        if event == "disconnected" and hasattr(node, "iface_value"):
+            del node.iface_value
         return len(events)
 
     surface.native._send = input_events
@@ -305,3 +314,97 @@ def test_local_field_comparison_never_discloses_long_source_or_its_length(editor
     assert not message.truncated and message.targets[0].value == ""
     assert message.check_result == "value_matches"
     assert "原件" not in message.model_dump_json()
+
+
+def share_window(surface, watch, mode):
+    surface.fixed = None
+    surface.scope = c.Scope(
+        scope_ref="selected",
+        label="公告板",
+        kind="window",
+        actions=["type_text", "key", "set_value"],
+    )
+    return watch.model_copy(update={"mode": mode, "check": "review", "value": None})
+
+
+@pytest.mark.parametrize("mode", ["read", "operate"])
+@pytest.mark.parametrize("role", ["Edit", "Document"])
+def test_shared_read_only_value_is_visible_without_offering_to_write(editor, mode, role):
+    surface, node, watch, _ = editor
+    watch = share_window(surface, watch, mode)
+    node.element_info.control_type = role
+    node.iface_value.CurrentValue = "西岸今日停航"
+    node.iface_value.CurrentIsReadOnly = True
+    message, _ = surface.capture(watch).message(watch, 1)
+    (target,) = message.targets
+    assert target.value == "西岸今日停航"
+    assert target.actions == (["key"] if mode == "operate" else [])
+
+
+def test_read_only_password_or_fixed_field_never_reads_or_exposes_body(editor):
+    surface, node, watch, action = editor
+    scene = surface.capture(watch)
+
+    class Private:
+        CurrentIsReadOnly = True
+
+        @property
+        def CurrentValue(self):
+            pytest.fail("the body must not be fetched")
+
+    node.iface_value = Private()
+    with pytest.raises(NotCalled):
+        surface.execute(scene, action, watch, lambda: True)
+    with pytest.raises(Unavailable) as fixed:
+        surface.capture(watch)
+    assert fixed.value.reason == "target_changed" and not node.written
+    watch = share_window(surface, watch, "read")
+    node.element_info.element.CurrentIsPassword = True
+    with pytest.raises(Unavailable) as private:
+        surface.capture(watch)
+    assert private.value.reason == "private"
+
+
+def test_missing_value_pattern_allows_typing_but_indeterminate_write_access_does_not(editor):
+    surface, node, watch, _ = editor
+    watch = share_window(surface, watch, "operate")
+    del node.iface_value
+    (target,) = surface.capture(watch).targets
+    assert target.actions == ["key", "type_text"] and target.value == ""
+    node.iface_value = SimpleNamespace(CurrentValue="渡口公告")
+    (target,) = surface.capture(watch).targets
+    assert target.actions == ["key"] and target.value == "渡口公告"
+    node.iface_value.CurrentIsReadOnly = None
+    assert surface.capture(watch).targets[0].actions == ["key"]
+
+
+def test_editor_without_value_pattern_can_type_but_cannot_certify_the_result(editor, monkeypatch):
+    surface, node, watch, original = editor
+    watch = share_window(surface, watch, "operate")
+
+    def no_pattern(self):
+        raise sys.modules["pywinauto.uia_defines"].NoPatternInterfaceError()
+
+    monkeypatch.setattr(type(node), "iface_value", property(no_pattern), raising=False)
+    before = surface.capture(watch)
+    assert before.targets[0].actions == ["key", "type_text"]
+    sent = []
+
+    def input_events(events):
+        sent.append(chr(events[0].body.key.scan))
+        return len(events)
+
+    surface.native._send = input_events
+    surface.native.keys = Native.keys.__get__(surface.native)
+    typing = c.Edit(kind="type_text", target_ref=original.target_ref, text="东岸")
+    assert surface.execute(before, typing, watch, lambda: True) == ("unknown", "")
+    assert sent == ["东", "岸"]
+
+
+def test_field_disabled_immediately_before_input_keeps_its_original_text(editor):
+    surface, node, watch, action = editor
+    before = surface.capture(watch)
+    node.is_enabled = lambda: False
+    with pytest.raises(NotCalled):
+        surface.execute(before, action, watch, lambda: True)
+    assert not node.written and node.iface_value.CurrentValue == "原稿"

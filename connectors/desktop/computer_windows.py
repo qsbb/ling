@@ -150,16 +150,37 @@ def composing(info) -> bool:
     return bool(editor.GetActiveComposition())
 
 
-def value_of(node) -> str | None:
+def value_access(node):
+    """Return the UIA value interface and whether the editor permits text input."""
     if node.element_info.control_type not in {"Edit", "Document"}:
-        return None
+        return None, False
     try:
         interface = node.iface_value
-        if not interface.CurrentIsReadOnly:
-            return str(interface.CurrentValue)
+    except AttributeError:
+        return None, True
+    except Exception as exc:
+        from pywinauto.uia_defines import NoPatternInterfaceError
+
+        # Editors without ValuePattern may still take ordinary keyboard input.
+        return None, isinstance(exc, NoPatternInterfaceError)
+    try:
+        # UIA BOOL can arrive as a Python bool or a signed integer.
+        read_only = interface.CurrentIsReadOnly
+        return interface, isinstance(read_only, int) and read_only == 0
     except Exception:
-        pass
-    return None
+        return interface, False
+
+
+def value_of(node, *, allow_read_only: bool = False) -> tuple[str | None, bool]:
+    interface, writable = value_access(node)
+    if interface is not None and (writable or allow_read_only):
+        try:
+            value = interface.CurrentValue
+            if isinstance(value, str):
+                return value, writable
+        except Exception:
+            pass
+    return None, writable
 
 
 def display(text: str | None, limit=160, *, scene: Scene | None = None) -> str:
@@ -250,7 +271,7 @@ class WindowsSurface:
         if kind == "field":
             win, root = candidates[ids[0]]
             nodes = controls(root)
-            fields = [node for node in nodes if value_of(node) is not None and node.is_enabled()]
+            fields = [node for node in nodes if node.is_enabled() and value_of(node)[0] is not None]
             for i, field in enumerate(fields):
                 info = field.element_info
                 print(f"{i + 1}. {display(info.name) or info.control_type} {field.rectangle()}")
@@ -416,15 +437,15 @@ class WindowsSurface:
                 if watch.mode != "read" and focused and composing(info):
                     raise Unavailable("composing")
                 name = self.scope.label if self.fixed else display(info.name, scene=scene)
-                text = value_of(node)
+                text, writable = value_of(node, allow_read_only=self.fixed is None)
                 actions: list[str] = []
                 if enabled and watch.mode != "read":
-                    if text is not None:
+                    if writable and text is not None:
                         actions.append("set_value")
                     if not self.fixed:
                         if focused:
                             actions.append("key")
-                            if info.control_type in {"Edit", "Document"}:
+                            if writable:
                                 actions.append("type_text")
                         if info.control_type in {
                             "Button",
@@ -549,12 +570,14 @@ class WindowsSurface:
                 invoke.Invoke()
             elif isinstance(action, c.Edit) and action.kind == "set_value":
                 value = watch.value if action.material else action.text
-                iface = node.iface_value
+                iface, writable = value_access(node)
                 if (
                     value is None
-                    or iface.CurrentIsReadOnly
+                    or not writable
+                    or iface is None
+                    or not node.is_enabled()
                     or (node.has_keyboard_focus() and composing(node.element_info))
-                    or scene.nodes.get("before:" + action.target_ref) != str(iface.CurrentValue)
+                    or scene.nodes.get("before:" + action.target_ref) != iface.CurrentValue
                     or not current()
                 ):
                     raise NotCalled
@@ -565,13 +588,21 @@ class WindowsSurface:
                     # The same foreground window may now be composing or may
                     # have replaced the editor between two character events.
                     try:
-                        return (
-                            node.has_keyboard_focus()
-                            and stable_id(win, node) == action.target_ref
-                            and not composing(node.element_info)
-                            and current()
-                        )
-                    except Unavailable:
+                        if (
+                            not node.has_keyboard_focus()
+                            or not node.is_enabled()
+                            or stable_id(win, node) != action.target_ref
+                            or composing(node.element_info)
+                        ):
+                            return False
+                        if isinstance(action, c.Edit):
+                            interface, writable = value_access(node)
+                            had_value = "before:" + action.target_ref in scene.nodes
+                            if not writable or (had_value and interface is None):
+                                return False
+                        return current()
+                    except Exception:
+                        # Provider errors between two events must stop a partial input.
                         return False
 
                 self.native.keys(win.hwnd, action, focused)
@@ -589,7 +620,7 @@ class WindowsSurface:
         if isinstance(action, c.Edit):
             if after.document != old.document or action.target_ref not in after.nodes:
                 return "unknown", ""
-            actual = value_of(after.nodes[action.target_ref])
+            actual, _ = value_of(after.nodes[action.target_ref])
             value = watch.value if action.material else action.text
             if action.kind == "set_value":
                 if actual == value:

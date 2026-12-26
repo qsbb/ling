@@ -51,6 +51,7 @@ py -m connectors.desktop --url https://ling.example --computer field
 
 窗口内可能有其他文档、账号、链接和可产生外部影响的控件。使用虚构材料或专用会话，移走无关窗口和账号。只需填一稿时优先选固定编辑区。密码控件、部分系统界面、即时通讯和终端应用会阻止共享。自绘界面可能没有可识别的保密标记，窗口授权也无法限制应用自身访问文件或联网。逐步确认时先在本机看清目标和可能的结果。
 
+- **读取正文**时，窗口或桌面授权可读应用通过 [UI Automation 提供的值](https://learn.microsoft.com/en-us/windows/win32/api/uiautomationclient/nf-uiautomationclient-iuiautomationvaluepattern-get_currentvalue)，包括只读编辑框或文档。应用标为只读时仍可在操作授权下按键翻页，Ling 不会向该控件输入或替换文字。输入时会在字符之间复查状态，已写的部分可能保留。固定编辑区只接受[可写控件](https://learn.microsoft.com/en-us/windows/win32/api/uiautomationclient/nf-uiautomationclient-iuiautomationvaluepattern-setvalue)，原文只在本机核对。
 - **连续操作**时，动作模型使用本次观察中的控件编号。对话框若向 UI Automation 报告为模态窗口，就只提供其中的控件。模型有可能选错目标或重复点击，涉及真实修改时建议开启逐步确认。
 - **按需看图**时，能从控件定位的对象可以直接操作。若要在画面中寻找，先查看当前获准的窗口，收到画面后才能请求局部放大。回到控件时重新读取界面，行动模型能分清这一刻的提示文字和可操作对象，只会得知刚看过图，不会收到先前的画面或视觉模型的描述。
 - **进度核对**只在同一任务、同一连接和获准的动作模型中进行。激活控件、切换或启动应用后，模型可用上一步的控件标签和已执行动作对照当前界面。旧编号不能用于输入，上一轮的编辑区值和图像不会重送。这段临时记录不写入任务历史，接管或更改目标后不再使用。
