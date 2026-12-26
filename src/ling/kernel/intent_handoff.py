@@ -295,7 +295,7 @@ async def _reply(session: AsyncSession, actor: str, item: IntentView, now: datet
 
 async def speech_source_available(
     session: AsyncSession, row: ProactiveOpportunity, *, now: datetime | None = None,
-    hold_for_receipt: bool = False,
+    hold_for_receipt: bool = False, retire_invalid: bool = True,
 ) -> bool:
     event_id = row.source_event_id or ""
     if row.reason_code != REASON_INTENT_DUE or not event_id.startswith("intent:"):
@@ -342,7 +342,7 @@ async def speech_source_available(
                 session, actor_id=row.actor_id, subject_id=row.subject_id, window_id=target.id,
                 sources=intent.followup_sources, hold_for_receipt=hold_for_receipt,
             )):
-                if not hold_for_receipt:
+                if retire_invalid and not hold_for_receipt:
                     await IntentService(session, actor_id=row.actor_id).retire_followup_topic(intent.id)
                 return False
         if intent.source_kind == "activity":

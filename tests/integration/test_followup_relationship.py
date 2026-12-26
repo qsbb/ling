@@ -162,6 +162,60 @@ async def _switch_persona(chat):
                                       overrides={"persona_id": selected.json()["persona_id"]}))
 
 
+@pytest.mark.parametrize("change", ["setting", "role", "source", "grant", "new_message", "elsewhere"])
+async def test_preview_rechecks_the_draft_without_delivering_or_retiring_it(conversation, monkeypatch, change):
+    chat = conversation
+    client = chat.env.client
+    assert (await save(client, chat.url, DETAIL)).status_code == 200
+    await _wish(chat)
+    await _handoff(chat, monkeypatch)
+    model = Model(words=WORDS)
+    monkeypatch.setattr(worker, "_MEMORY_ROUTER", model)
+    await worker.handle_proactive_draft({})
+
+    async def check(visible):
+        panel = await client.get("/v1/dashboard")
+        assert panel.status_code == 200
+        contact = panel.json()["sections"]["proactive"]
+        assert contact["status"] == ("ok" if visible else "empty")
+        assert (WORDS in str(contact)) == visible
+        for view in ("participant", "operator"):
+            response = await client.get("/v1/proactive", params={"view": view})
+            assert response.status_code == 200
+            assert (WORDS in response.text) == visible
+            assert bool(response.json()["pending"]) == visible
+            assert DETAIL not in str(response.json()["recent"])
+
+    await check(True)
+    if change == "setting":
+        assert (await save(client, chat.url)).status_code == 200
+        assert (await save(client, chat.url, DETAIL)).status_code == 200
+    elif change == "role":
+        await _switch_persona(chat)
+    elif change == "source":
+        async with session_scope() as db:
+            intent = await db.get_one(IntentRow, chat.intent)
+            (await db.get_one(Message, intent.source_ref.removeprefix("msg:"))).memory_hidden_at = chat.now
+    elif change == "grant":
+        async with session_scope() as db:
+            await ConsentService(db).revoke(subject_id=chat.env.subject_id, scope="proactive_contact")
+    elif change == "new_message":
+        await _say(chat, "换个话题吧。", "update")
+    else:
+        async with session_scope() as db:
+            db.add(Window(id="other", actor_id=chat.env.settings.actor_id, subject_id=chat.env.subject_id,
+                          visibility="subject_private", persona_id=chat.env.settings.persona_id, title="另一处"))
+        await _say(chat, "换个话题吧。", "update", sid="other")
+    await check(change == "elsewhere")
+    async with session_scope() as db:
+        intent = await db.get_one(IntentRow, chat.intent)
+        row = await db.get_one(ProactiveOpportunity, intent.handoff_ref.removeprefix("opportunity:"))
+        assert intent.goal == TOPIC and row.state == "bound_candidate" and row.draft_text == WORDS
+        assert not row.delivery_operation_id and not row.sent_at
+        assert not await db.scalar(select(Message.id).where(Message.text == WORDS))
+    assert len(model.decisions) == len(model.expressions) == 1
+
+
 async def test_a_vague_draft_does_not_bypass_a_boundary_on_the_original_topic(conversation, monkeypatch):
     from ling.domains.relationship.service import RelationshipService
 

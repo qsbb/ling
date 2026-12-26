@@ -20,7 +20,7 @@ from ling.infra.models import (
     Window,
 )
 from ling.kernel import intent_handoff
-from ling.kernel.proactive import dispatch
+from ling.kernel.proactive import dispatch, preview
 from ling.models.router import StreamOutcome
 from ling.ports.model import ModelChunk
 from tests.integration.test_proactive_dispatch_policy import _publish_dialogue
@@ -69,6 +69,7 @@ def _at(monkeypatch, chat, now):
     _clock(monkeypatch, now)
     monkeypatch.setattr(service, "utcnow", lambda: now)
     monkeypatch.setattr(intent_handoff, "utcnow", lambda: now)
+    monkeypatch.setattr(preview, "utcnow", lambda: now)
 
 
 async def _say(chat, text, key, *, sid="here"):
@@ -201,8 +202,15 @@ async def test_an_unbound_draft_still_needs_its_original_scope_when_review_resum
     if change == "persona":
         await _switch_persona(chat)
     count = int(change == "unchanged")
+    history = await chat.env.client.get("/v1/proactive")
+    assert history.status_code == 200
+    assert (DRAFT in history.text) == bool(count)
+    assert (OLD in str(history.json()["recent"])) == bool(count)
     assert await send(review=True) == count
     assert await send(review=True) == 0
+    history = await chat.env.client.get("/v1/proactive")
+    assert history.status_code == 200 and OLD not in history.text and DRAFT not in history.text
+    assert sum(item["web_saved"] for item in history.json()["recent"]) == count
     async with session_scope() as db:
         assert len(list(await db.scalars(select(Message.id).where(Message.text == DRAFT)))) == count
 

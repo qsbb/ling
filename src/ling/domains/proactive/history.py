@@ -5,7 +5,7 @@ from __future__ import annotations
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from ling.domains.proactive.sources import REASON_SCHEDULE_CONTACT
+from ling.domains.proactive.sources import REASON_SCHEDULE_CONTACT, private_followup
 from ling.infra.models import (
     DeliveryReceiptRow,
     Message,
@@ -35,7 +35,8 @@ _SAFE_TERMINAL_REASONS = frozenset({
 
 
 async def recent_opportunities(
-    session: AsyncSession, *, actor_id: str, subject_id: str, operator: bool, limit: int = 50
+    session: AsyncSession, *, actor_id: str, subject_id: str, operator: bool, limit: int = 50,
+    preview_ids: set[str] | None = None,
 ) -> list[dict]:
     """Return recent records without scheduling work or exposing raw platform errors.
 
@@ -94,6 +95,12 @@ async def recent_opportunities(
     result = []
     for row in rows:
         receipt = receipts.get(row.id)
+        reason = row.reason
+        if row.reason_code == REASON_SCHEDULE_CONTACT:
+            reason = "日程里的私聊打算"
+        elif private_followup(row) and (preview_ids is None or row.id not in preview_ids):
+            # Keep the actual outcome, not a quotation from an unverified conversation.
+            reason = ""
         acknowledgement = None
         if row.acknowledged_message_id is not None:
             message = await session.get(Message, row.acknowledged_message_id)
@@ -106,7 +113,7 @@ async def recent_opportunities(
         result.append({
             "opportunity_id": row.id,
             "kind": row.kind,
-            "reason": "日程里的私聊打算" if row.reason_code == REASON_SCHEDULE_CONTACT else row.reason,
+            "reason": reason,
             "reason_code": row.reason_code,
             "has_source": row.source_event_id is not None,
             **({

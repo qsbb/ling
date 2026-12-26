@@ -670,7 +670,7 @@ async def _bound_delivery_target_allowed_in_session(
         if binding.snapshot.get("turn_id"):
             if not original or binding.snapshot.get("account_digest") != digest(window.platform_account_ref):
                 return False
-            if not await _turn_current(session, opportunity, window, binding.snapshot):
+            if not await draft_turn_current(session, opportunity, window, binding.snapshot):
                 if "reader_revision" in binding.snapshot:
                     binding.state = "cancelled"
                     await session.flush()
@@ -683,9 +683,7 @@ async def _bound_delivery_target_allowed_in_session(
             # resolvable persona. Preserve that case and guard any persona change.
             if current["persona_status"] == "unavailable" and binding.snapshot.get("persona_status") == "resolved":
                 return False
-            if any(binding.snapshot.get(key) != current[key] for key in (
-                "persona_status", "persona_id", "persona_revision", "profile_digest",
-            )):
+            if not same_draft_persona(binding.snapshot, current):
                 binding.state = "cancelled"
                 return False
             return True
@@ -726,7 +724,13 @@ async def web_followup_current(
     return await speech_source_available(session, row, now=utcnow(), hold_for_receipt=True)
 
 
-async def _turn_current(
+def same_draft_persona(snapshot: dict, current: dict) -> bool:
+    return all(snapshot.get(key) == current[key] for key in (
+        "persona_status", "persona_id", "persona_revision", "profile_digest",
+    ))
+
+
+async def draft_turn_current(
     db: AsyncSession, row: ProactiveOpportunity, window: Window, snapshot: dict,
 ) -> bool:
     from ling.kernel.pending_reply import needs_recheck, projections_current

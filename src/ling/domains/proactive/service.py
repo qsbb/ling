@@ -420,8 +420,9 @@ class ProactivityService:
     async def pending(
         self, subject_id: str | None = None,
         *, source_visible: Callable[[ProactiveOpportunity], Awaitable[bool]] | None = None,
+        operator: bool = False,
     ) -> list[OpportunityView]:
-        from ling.domains.proactive.sources import REASON_SCHEDULE_CONTACT
+        from ling.domains.proactive.sources import REASON_SCHEDULE_CONTACT, private_followup
 
         # The private schedule is shown only in the owner timeline. Neither its
         # rationale nor an unsent message belongs in the recipient's dashboard.
@@ -434,10 +435,12 @@ class ProactivityService:
         )
         if subject_id:
             stmt = stmt.where(ProactiveOpportunity.subject_id == subject_id)
+        if not operator:
+            stmt = stmt.where(ProactiveOpportunity.visibility.in_(("subject_private", "public")))
         rows = (await self._session.execute(stmt)).all()
         pending = []
         for row, state in rows:
-            if row.related_memory_id and (
+            if (row.related_memory_id or private_followup(row)) and (
                 row.expires_at <= utcnow() or source_visible is None or not await source_visible(row)
             ):
                 continue

@@ -1333,8 +1333,7 @@ async def list_proactive(
     from ling.api.deps import authorize_message_view
     from ling.domains.proactive.history import recent_opportunities
     from ling.domains.relationship.preferences import share_pause
-    from ling.infra.models import ProactiveOpportunity, utcnow
-    from ling.kernel.continuity_sharing import share_evidence
+    from ling.kernel.proactive.preview import pending_previews
 
     operator = authorize_message_view(auth, view)
     service = ProactivityService(session, actor_id=_actor_id(settings))
@@ -1342,15 +1341,13 @@ async def list_proactive(
         effective_dialogue = (await config.effective()).dialogue
     except Exception:  # noqa: BLE001 - 读不到配置就按"未开启"报，不假装已开
         effective_dialogue = None
-    async def source_visible(row: ProactiveOpportunity) -> bool:
-        return await share_evidence(session, row, now=utcnow()) is not None
-
-    pending = await service.pending(auth.user.subject_id, source_visible=source_visible)
+    pending = await pending_previews(session, service, auth.user.subject_id, config, operator=operator)
     recent = await recent_opportunities(
         session,
         actor_id=_actor_id(settings),
         subject_id=auth.user.subject_id,
         operator=operator,
+        preview_ids={item.opportunity_id for item in pending},
     )
     # **必须真的探测**渠道能力，不能硬编码 False。
     # 原来这里写死 False，于是 gate 永远说"当前渠道不支持主动投递"——
@@ -1410,7 +1407,6 @@ async def list_proactive(
                 "expires_at": o.expires_at.isoformat(),
             }
             for o in pending
-            if operator or o.visibility in {"subject_private", "public"}
         ],
         "recent": recent,
         "gate": gate.allowed,
