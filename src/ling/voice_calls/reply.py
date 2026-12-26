@@ -61,6 +61,7 @@ class CallReply:
         self.media = media
         self.output = output
         self.source = source
+        self.reconsider_after: int | None = None
         self.scene = (
             SCENE
             + ("\n对方此刻用键盘输入。" if source == "text" else "\n你听到的是对方说话的转写。")

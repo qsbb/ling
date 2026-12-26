@@ -209,6 +209,7 @@ class ActionMenu:
             entries.append("再提 分钟数 话题")
         if self.call:
             entries.insert(0, "语气 说话方式")
+            entries.append("安静后再想 秒数")
         if not entries or not self.code:
             self.prompt = ""
             return ""
@@ -239,6 +240,8 @@ class ActionMenu:
                 "语气后用自己的话简述怎么说，只给声音方向，不含台词、人名或背景。"
                 "轻笑和叹气最多选一个。用「 | 」组合语气、气声和一个可用动作。"
                 "语气和气声须有台词，做动作可以不说话。未选时直接说话即可。"
+                "如果说完后想留一点时间给对方，可加「安静后再想 8」，数字是你选择的 1 到 3600 整秒。"
+                "只有通话仍在继续且对方没有接话时，才会再考虑一次要不要开口。"
             )
         if "语音" in verbs:
             rules.append("语音单独使用，下一行写朗读正文。")
@@ -336,6 +339,12 @@ class ActionMenu:
                     return reject
                 if verb in ("轻笑", "叹气") and any(a.kind == "气声" for a in controls):
                     return reject
+                if verb == "安静后再想":
+                    match = re.fullmatch(r"安静后再想 ([1-9][0-9]{0,3})", item)
+                    if not match or int(match[1]) > 3600 or not body.strip():
+                        return reject
+                    controls.append(Action(verb, match[1]))
+                    continue
                 if verb == "语气":
                     tone = item.removeprefix("语气 ").strip()
                     if not item.startswith("语气 ") or not re.fullmatch(

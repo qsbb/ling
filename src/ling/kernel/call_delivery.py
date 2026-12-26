@@ -26,6 +26,7 @@ class SpokenContext(BaseModel):
 class LiveReply(Protocol):
     floor_id: str
     scene: str
+    reconsider_after: int | None
     gestures: Mapping[str, str]
 
     async def attach(self, session: AsyncSession, turn_id: str, attempt: int) -> None: ...

@@ -387,9 +387,9 @@ class LiveCall(Media):
         item.timing.source = item.source
         item.timing.submitted = monotonic()
         self._accepted += 1
-        self.fork(self._reply(item, self._accepted))
+        self.fork(self._reply(item, self._accepted, self._epoch))
 
-    async def _reply(self, item: Statement, number: int) -> None:
+    async def _reply(self, item: Statement, number: int, epoch: int) -> None:
         previous = self.current
         if previous and previous.active:
             await previous.stop(self, "new_input")
@@ -430,6 +430,16 @@ class LiveCall(Media):
             finally:
                 await self.close_output(out)
                 self._speaker = None
+            # The role may leave room for a response. Never arm this from a draft,
+            # an interrupted phrase, a newer utterance or a non-call channel.
+            if (
+                reply.reconsider_after
+                and not failed
+                and out.state == "completed"
+                and not self._stale(epoch)
+                and not self._listening
+            ):
+                self._planning = self.fork(self._quiet(epoch, reply.reconsider_after))
 
     async def _independent(
         self, decision: Decision, epoch: int, entry: Listening | None = None

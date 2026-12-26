@@ -4210,6 +4210,8 @@ class TurnCoordinator:
             chose_voice = False
             if not delivered or delivered != phrase.text:
                 private_choice = None
+            elif chosen and not boundary_blocked and (pause := chosen.first("安静后再想")):
+                call.reconsider_after = int(pause.target)
         if reply_target is not None and expression is not None:
             reply_target = reply_target.model_copy(update={"at_user_refs": list(expression.at)})
         if not delivered:

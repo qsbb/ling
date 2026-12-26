@@ -672,3 +672,65 @@ async def test_forgotten_context_stops_a_greeting_even_during_synthesis(
         assert (await receive(ws, "settled"))["confirmed_until"] == 0
         await hangup(ws)
     assert await history(wid) == []
+
+
+@pytest.mark.parametrize("mode", ["quiet", "partial", "interrupted", "mute"])
+async def test_role_may_revisit_silence_once_after_a_spoken_reply(logged_in, speech, asr, mode):
+    env = logged_in
+    first = "好，你慢慢看。"
+    again = "刚翻到哪儿啦？"
+
+    async def render(request):
+        code = next(
+            match[1]
+            for m in request.messages
+            if (match := re.search(r"<<动作 (\S+) 语气 说话方式>>", m.content))
+        )
+        yield ModelChunk(delta=f"<<动作 {code} 安静后再想 1>>\n{first}")
+        yield ModelChunk(done=True, finish_reason="stop")
+
+    wid, ticket, model = await setup(
+        env,
+        mic=True,
+        render=render,
+        quiet={"act": "initiative", "text": again, "tone": "轻一点", "after_seconds": 0.1},
+    )
+    async with serving(env.app) as host, media_socket(env, host, ticket) as ws:
+        cursor = AudioCursor((await handshake(ws, ticket, mic=True))["mic_id"])
+        out = await text_turn(ws, "我找找那本书，你等一下。")
+        await part(ws, out, text=first)
+        await receive(ws, "output.end")
+        if mode == "interrupted":
+            await send(
+                ws, "interrupt", event_id="stop", output_id=out, played_until=260, reason="button"
+            )
+        else:
+            await send(ws, "playback", state="done", output_id=out, played_until=480)
+        await receive(ws, "settled")
+        if mode == "quiet":
+            opened = await receive(ws, "output.open")
+            assert opened["kind"] == "initiative" and "input_id" not in opened
+            out = opened["output_id"]
+            await part(ws, out, text=again)
+            await receive(ws, "output.end")
+            await send(ws, "playback", state="done", output_id=out, played_until=480)
+            await receive(ws, "settled")
+        elif mode == "partial":
+            await say(ws, asr, cursor, "找到", final=False)
+            await receive(ws, "listen.start")
+            await receive(ws, "transcript")
+        elif mode == "mute":
+            await send(ws, "mute", event_id="mute", muted=True)
+            await receive(ws, "mic.state")
+        with pytest.raises(TimeoutError):
+            await asyncio.wait_for(ws.recv(), 1.2)
+        await hangup(ws)
+    rechecks = [r for r in model.requests if "双方仍然安静" in r.messages[0].content]
+    assert len(rechecks) == int(mode == "quiet")
+    if rechecks:
+        assert first in "\n".join(m.content for m in rechecks[0].messages)
+    assert [task[1].text for task in speech] == ([first, again] if mode == "quiet" else [first])
+    history_items = await history(wid)
+    assert history_items == [("user", "我找找那本书，你等一下。")] + (
+        [] if mode == "interrupted" else [("actor", first)]
+    ) + ([("actor", again)] if mode == "quiet" else [])
