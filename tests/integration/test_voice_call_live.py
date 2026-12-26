@@ -641,3 +641,34 @@ async def test_call_uses_role_and_visible_memory_without_reading_out_its_context
     assert all(item not in every_request for item in ("小桥", "松果", "桑葚"))
     assert [phrase.text for _, phrase, _ in speech] == [line]
     assert await history(wid) == [("user", question), ("actor", line)]
+
+
+async def test_forgotten_context_stops_a_greeting_even_during_synthesis(
+    logged_in, speech, monkeypatch
+):
+    env = logged_in
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    synth = BailianAudio.synthesize
+
+    async def delayed(self, phrase, *, call):
+        entered.set()
+        await release.wait()
+        async for part in synth(self, phrase, call=call):
+            yield part
+
+    monkeypatch.setattr(BailianAudio, "synthesize", delayed)
+    wid, ticket, _ = await setup(env, answer={"act": "accept", "text": "那家书店又开门啦。"})
+    async with serving(env.app) as host, media_socket(env, host, ticket) as ws:
+        await handshake(ws, ticket)
+        out = (await receive(ws, "output.open"))["output_id"]
+        await asyncio.wait_for(entered.wait(), 3)
+        async with session_scope() as db:
+            subject = await db.get(Subject, env.subject_id)
+            subject.forget_generation += 1
+        release.set()
+        assert (await receive(ws, "cancel"))["reason"] == "source_changed"
+        await send(ws, "interrupt", event_id="forget", output_id=out, played_until=0, reason="stop")
+        assert (await receive(ws, "settled"))["confirmed_until"] == 0
+        await hangup(ws)
+    assert await history(wid) == []

@@ -33,7 +33,14 @@ from ling.ports.speech import AsrEvent
 from ling.voice_calls import evidence
 from ling.voice_calls.access import Target
 from ling.voice_calls.cues import CueBook
-from ling.voice_calls.decisions import Decision, Occasion, boundaries, choose, recent
+from ling.voice_calls.decisions import (
+    Decision,
+    Occasion,
+    boundaries,
+    choose,
+    forget_generation,
+    recent,
+)
 from ling.voice_calls.listening import Microphone
 from ling.voice_calls.media import Media, ProtocolError
 from ling.voice_calls.playback import Output
@@ -448,6 +455,8 @@ class LiveCall(Media):
             if not await lease.extend(**owner):
                 raise TurnSourceChanged
             async with session_scope() as db:
+                if await forget_generation(db, self.target) != decision.generation:
+                    raise TurnSourceChanged
                 live = await recent(db, self.target)
                 rules = await boundaries(db, self.target)
                 if (

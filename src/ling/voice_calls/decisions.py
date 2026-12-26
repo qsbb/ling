@@ -82,6 +82,10 @@ async def recent(db: AsyncSession, target: Target) -> list[tuple[str, str, str]]
     ]
 
 
+async def forget_generation(db: AsyncSession, target: Target) -> int | None:
+    return await db.scalar(select(Subject.forget_generation).where(Subject.id == target.subject_id))
+
+
 async def boundaries(db: AsyncSession, target: Target) -> list[str]:
     window = await db.get(Window, target.window_id)
     if not window:
@@ -103,9 +107,9 @@ async def choose(
     assert target.persona_id and target.window_id
     cfg = target.config.for_speech("realtime:web")
     async with session_scope() as db:
-        generation = await db.scalar(
-            select(Subject.forget_generation).where(Subject.id == target.subject_id)
-        )
+        generation = await forget_generation(db, target)
+        if generation is None:
+            return None
         persona = await PersonaService(db, target.persona_id).get(target.persona_id)
         situation = await make_situation_reader(
             db,
