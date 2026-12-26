@@ -1,5 +1,5 @@
-import { useEffect, useRef, useState } from 'react';
-import { request } from '../api';
+import { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { ApiError, request } from '../api';
 import { formatDateTime } from '../format';
 import { privateSourcesChanged, watchManuscriptSelection, watchPrivateSources } from '../privateWorks';
 import type { UiMessage } from '../useChat';
@@ -10,19 +10,28 @@ type Entry = {
   invitation?: number; message_id?: string; expires_at?: string;
 };
 
-type Manuscript = { body: string; last_quote?: [number, number] };
+type Span = [number, number];
+type Manuscript = { body: string; last_quote?: Span; bookmark?: Span };
 
-function splitQuote({ body, last_quote }: Manuscript) {
-  if (!last_quote) return;
+function splitPassage(body: string, position?: Span | null) {
+  if (!position) return;
   // The server counts Unicode code points. JS string offsets count UTF-16 units.
-  const [start, end] = last_quote;
+  const [start, end] = position;
   const letters = Array.from(body);
   if (!Number.isInteger(start) || !Number.isInteger(end) || start < 0 || start >= end || end > letters.length) return;
   return {
+    position,
     before: letters.slice(0, start).join(''),
     quote: letters.slice(start, end).join(''),
     after: letters.slice(end).join(''),
   };
+}
+
+type Highlight = NonNullable<ReturnType<typeof splitPassage>>;
+
+function editionPath(root: string, entry: Entry, action = '') {
+  const grant = entry.invitation ? '?grant=' + entry.invitation : '';
+  return root + '/' + encodeURIComponent(entry.id) + '/' + entry.revision + '/' + entry.ref + action + grant;
 }
 
 function live(item: Entry) {
@@ -83,36 +92,45 @@ export function SavedResults({ session, direct, onReply }: {
 }) {
   const ref = useRef<HTMLDialogElement>(null);
   const manuscript = useRef<HTMLPreElement>(null);
-  const previousQuote = useRef<HTMLElement>(null);
+  const highlight = useRef<HTMLElement>(null);
+  const [destination, jump] = useState<{ target: Highlight }>();
   const [open, toggle] = useState(false);
   const [items, list] = useState<Entry[]>([]);
   const [reading, show] = useState<{
-    item: Entry; body: string; parts?: ReturnType<typeof splitQuote>;
+    item: Entry; body: string; quote?: Highlight; bookmark?: Highlight;
   } | null>(null);
   const [confirm, ask] = useState(false);
-  const [busy, pending] = useState<'reading' | 'closing' | 'quoting' | null>(null);
-  const [passage, select] = useState('');
+  const [busy, pending] = useState<'reading' | 'closing' | 'quoting' | 'saving' | null>(null);
+  const [passage, select] = useState<{ text: string; position: Span }>();
   const [draftError, warn] = useState('');
   const [error, report] = useState(false);
   const version = useRef(0);
   const root = indexPath(session);
   const canReply = !!(onReply && reading?.item.invitation && reading.item.message_id);
+  const parts = destination?.target ?? reading?.bookmark ?? reading?.quote;
+
+  useLayoutEffect(() => {
+    if (destination) highlight.current?.scrollIntoView({block:'center'});
+  }, [destination]);
 
   useEffect(() => {
-    if (!canReply || !manuscript.current || !reading || busy || confirm) return;
-    return watchManuscriptSelection(manuscript.current, text => {
-      select(reading.body.includes(text) ? text : '');
+    if (!manuscript.current || !reading?.item.invitation || busy || confirm) return;
+    return watchManuscriptSelection(manuscript.current, (text, start) => {
+      const end = start + Array.from(text).length;
+      select(text && Array.from(reading.body).slice(start, end).join('') === text
+        ? {text, position:[start, end]} : undefined);
       warn('');
     });
-  }, [reading, canReply, busy, confirm]);
+  }, [reading, busy, confirm]);
 
   function clearSelection() {
-    select('');
+    select(undefined);
     warn('');
   }
 
   function invalidate() {
     ++version.current;
+    jump(undefined);
     clearSelection();
     list([]);
     show(null);
@@ -123,6 +141,7 @@ export function SavedResults({ session, direct, onReply }: {
 
   const load = async (entry?: Entry, revoke = false) => {
     const current = ++version.current;
+    jump(undefined);
     clearSelection();
     pending(revoke ? 'closing' : 'reading');
     ask(false);
@@ -133,19 +152,21 @@ export function SavedResults({ session, direct, onReply }: {
         const result = await request<Entry[]>(root, { cache: 'no-store' });
         if (version.current === current) list(result.filter(live));
       } else {
-        const path = root + '/' + encodeURIComponent(entry.id) + '/' + entry.revision + '/' + entry.ref;
-        const grant = entry.invitation ? '?grant=' + entry.invitation : '';
         if (revoke) {
-          await request(path + '/withdraw' + grant, {
+          await request(editionPath(root, entry, '/withdraw'), {
             method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}',
           });
           if (version.current === current) list(old => old.filter(i => i.id !== entry.id));
           if (entry.invitation) privateSourcesChanged();
         } else {
-          const result = await request<Manuscript>(path + grant, { cache: 'no-store' });
+          const result = await request<Manuscript>(editionPath(root, entry), { cache: 'no-store' });
           if (version.current === current) {
-            if (live(entry)) show({ item: entry, body: result.body, parts: entry.invitation ? splitQuote(result) : undefined });
-            else invalidate();
+            if (!live(entry)) invalidate();
+            else show({
+              item: entry, body: result.body,
+              quote: entry.invitation ? splitPassage(result.body, result.last_quote) : undefined,
+              bookmark: entry.invitation ? splitPassage(result.body, result.bookmark) : undefined,
+            });
           }
         }
       }
@@ -198,6 +219,7 @@ export function SavedResults({ session, direct, onReply }: {
 
   const close = () => {
     ++version.current;
+    jump(undefined);
     ref.current?.close();
     clearSelection();
     toggle(false);
@@ -205,6 +227,31 @@ export function SavedResults({ session, direct, onReply }: {
     list([]);
     ask(false);
   };
+
+  async function bookmark(position: Span | null) {
+    if (!reading?.item.invitation || busy) return;
+    const ticket = ++version.current;
+    pending('saving');
+    warn('');
+    try {
+      const result = await request<{bookmark: Span | null}>(editionPath(root, reading.item, '/bookmark'), {
+        method: 'PUT', headers: {'Content-Type':'application/json'},
+        body: JSON.stringify({ bookmark: position, expected: reading.bookmark?.position ?? null }),
+      });
+      if (ticket !== version.current) return;
+      if (!live(reading.item)) { invalidate(); return; }
+      clearSelection();
+      jump(undefined);
+      show({...reading, bookmark: splitPassage(reading.body, result.bookmark)});
+    } catch (cause) {
+      if (ticket !== version.current) return;
+      if (cause instanceof ApiError && cause.status === 409) warn('书签已在别处更新，请重新打开作品。');
+      else if (cause instanceof ApiError && [401, 403, 404].includes(cause.status)) invalidate();
+      else warn('未能确认书签，请重新打开作品核对。');
+    } finally {
+      if (ticket === version.current) pending(null);
+    }
+  }
 
   async function reply() {
     if (!onReply || !reading?.item.message_id || !reading.item.invitation || busy) return;
@@ -221,7 +268,7 @@ export function SavedResults({ session, direct, onReply }: {
       const latest = await request<Entry[]>(root + '?invitations_only=true', { cache: 'no-store' });
       if (ticket !== version.current) return;
       if (!stillReadable(item, latest)) { invalidate(); return; }
-      const reason = onReply(id, item.title, passage);
+      const reason = onReply(id, item.title, passage.text);
       if (reason) warn(reason);
       else close();
     } catch {
@@ -236,24 +283,36 @@ export function SavedResults({ session, direct, onReply }: {
       onClick={() => { toggle(true); void load(direct); }}>{direct ? '读这一稿' : '取阅作品'}</button>
     {open && <dialog className="saved-results" ref={ref} aria-label="本会话的定稿" onCancel={close}>
       <header><h2>本会话的定稿</h2><button type="button" className="ghost-button" onClick={close}>关闭</button></header>
-      {busy && busy !== 'quoting' ? <p role="status">{busy === 'closing' ? '正在关闭取阅…' : '读取中…'}</p>
+      {busy === 'reading' || busy === 'closing' ? <p role="status">{busy === 'closing' ? '正在关闭取阅…' : '读取中…'}</p>
         : error ? <p role="alert">作品或权限已变化，请重新打开。</p>
         : reading ? <>
           <h3>{reading.item.title}</h3>
           {reading.item.invitation && <small className="saved-results__meta">
             受邀阅读 · 截止 {formatDateTime(reading.item.expires_at)}
-            {reading.parts && <button type="button" className="ghost-button"
-              onClick={() => previousQuote.current?.scrollIntoView({block:'center'})}>定位上次引用</button>}
+            {(reading.bookmark || reading.quote) && <span>
+              {reading.bookmark && <button type="button" className="ghost-button"
+                onClick={() => jump({target: reading.bookmark!})}>回到书签</button>}
+              {reading.quote && <button type="button" className="ghost-button"
+                onClick={() => jump({target: reading.quote!})}>定位上次引用</button>}
+            </span>}
           </small>}
-          <pre ref={manuscript}>{reading.parts
-            ? <>{reading.parts.before}<mark ref={previousQuote}>{reading.parts.quote}</mark>{reading.parts.after}</>
+          <pre ref={manuscript}>{parts
+            ? <>{parts.before}<mark ref={highlight}>{parts.quote}</mark>{parts.after}</>
             : reading.body}</pre>
-          {canReply && !confirm && <div className="saved-results__passage">
+          {reading.item.invitation && !confirm && <div className="saved-results__passage">
             {passage ? <>
-              <q>{passage}</q>
-              <small>已选 {Array.from(passage).length} 字，发送后会留在私聊里。</small>
-              <button type="button" className="ghost-button" disabled={!!busy} onClick={clearSelection}>清除选段</button>
-            </> : <small>选中正文，可以带上选段回复。</small>}
+              <q>{passage.text}</q>
+              <small>已选 {passage.position[1] - passage.position[0]} 字{canReply ? '，发送后会留在私聊里。' : ''}</small>
+              <span>
+                <button type="button" className="ghost-button" disabled={!!busy}
+                  onClick={() => void bookmark(passage.position)}>{reading.bookmark ? '移动书签' : '存书签'}</button>
+                <button type="button" className="ghost-button" disabled={!!busy} onClick={clearSelection}>清除选段</button>
+              </span>
+            </> : reading.bookmark ? <>
+              <small role="status">书签仅自己可见，随本次取阅失效。</small>
+              <span><button type="button" className="ghost-button" disabled={!!busy}
+                onClick={() => void bookmark(null)}>移除书签</button></span>
+            </> : <small>选中正文，可以存书签{canReply ? '或带上选段回复' : ''}。</small>}
           </div>}
           {draftError && <p role="alert">{draftError}</p>}
           <footer>

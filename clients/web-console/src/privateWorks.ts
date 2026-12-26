@@ -25,13 +25,21 @@ export function watchPrivateSources(refresh: () => void) {
 
 // Keep the last selection when pressing a button collapses it. Never take text
 // from the invitation, surrounding controls, another manuscript or a chat.
-export function watchManuscriptSelection(body: HTMLPreElement, select: (text: string) => void) {
+export function watchManuscriptSelection(body: HTMLPreElement, select: (text: string, start: number) => void) {
   function remember() {
     const selection = window.getSelection();
     if (!selection || selection.isCollapsed) return;
     const range = selection.rangeCount === 1 ? selection.getRangeAt(0) : undefined;
-    const text = range && body.contains(range.commonAncestorContainer) ? range.toString() : '';
-    select(text.trim() ? text : '');
+    if (!range || !body.contains(range.commonAncestorContainer) || !range.toString().trim()) {
+      select('', 0);
+      return;
+    }
+    // A selection can cross a <mark> or repeat a phrase. Measure from the
+    // actual start of the selection across text nodes, in Unicode code points.
+    const prefix = document.createRange();
+    prefix.selectNodeContents(body);
+    prefix.setEnd(range.startContainer, range.startOffset);
+    select(range.toString(), Array.from(prefix.toString()).length);
   }
   document.addEventListener('selectionchange', remember);
   return () => document.removeEventListener('selectionchange', remember);

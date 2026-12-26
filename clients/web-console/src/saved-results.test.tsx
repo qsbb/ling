@@ -111,6 +111,85 @@ async function selectPassage() {
   return screen.getByRole('button', {name: '带上选段回复'});
 }
 
+it('keeps the exact occurrence across devices without sending text or changing the quoted passage', async () => {
+  const text = '🫧落雨。\n又落雨。';
+  const onReply = vi.fn();
+  const fetch = vi.fn().mockResolvedValueOnce(Response.json([invitation]))
+    .mockResolvedValueOnce(Response.json({ body: text }))
+    .mockResolvedValueOnce(Response.json({ bookmark: [6, 8] }))
+    .mockResolvedValueOnce(Response.json([invitation]))
+    .mockResolvedValueOnce(Response.json({ body: text, bookmark: [6, 8], last_quote: [1, 3] }))
+    .mockResolvedValueOnce(Response.json({ bookmark: [2, 7] }))
+    .mockResolvedValueOnce(Response.json({ bookmark: null }));
+  await openInvitation(fetch, onReply);
+  const pre = await screen.findByText(/又落雨/, {selector:'pre'});
+  highlight(pre.firstChild!, 7, 9);
+  expect(fetch).toHaveBeenCalledTimes(2);
+  fireEvent.click(screen.getByText('存书签'));
+  await screen.findByText('回到书签');
+  expect(fetch.mock.calls[2]).toEqual(['/v1/sessions/this/saved-results/story/1/3/bookmark?grant=5',
+    expect.objectContaining({method:'PUT'})]);
+  expect(JSON.parse(fetch.mock.calls[2]![1].body)).toEqual({bookmark:[6, 8], expected:null});
+  expect(screen.queryByText('带上选段回复')).toBeNull();
+  cleanup();
+  await openInvitation(fetch, onReply);
+  const jump = await screen.findByText('回到书签');
+  const mark = document.querySelector('mark')!;
+  mark.scrollIntoView = vi.fn();
+  fireEvent.click(screen.getByText('定位上次引用'));
+  expect(mark.previousSibling!.textContent).toBe('🫧');
+  fireEvent.click(jump);
+  expect(mark.previousSibling!.textContent).toBe('🫧落雨。\n又');
+  expect(mark.scrollIntoView).toHaveBeenCalledTimes(2);
+  expect(fetch).toHaveBeenCalledTimes(5);
+  const range = document.createRange();
+  range.setStart(mark.previousSibling!, 3);
+  range.setEnd(mark.firstChild!, 1);
+  window.getSelection()!.removeAllRanges();
+  window.getSelection()!.addRange(range);
+  fireEvent(document, new Event('selectionchange'));
+  fireEvent.click(screen.getByText('移动书签'));
+  await waitFor(() => expect(document.querySelector('mark')?.textContent).toBe('雨。\n又落'));
+  expect(JSON.parse(fetch.mock.calls[5]![1].body)).toEqual({bookmark:[2, 7], expected:[6, 8]});
+  fireEvent.click(screen.getByText('移除书签'));
+  await waitFor(() => expect(screen.queryByText('回到书签')).toBeNull());
+  expect(JSON.parse(fetch.mock.calls[6]![1].body)).toEqual({bookmark:null, expected:[2, 7]});
+  expect(document.querySelector('mark')!.previousSibling!.textContent).toBe('🫧');
+  expect(document.querySelector('pre')!.textContent).toBe(text);
+  expect(onReply).not.toHaveBeenCalled();
+});
+
+it('leaves the newer bookmark alone and explains a conflict without losing the selection', async () => {
+  const onReply = vi.fn();
+  const fetch = vi.fn().mockResolvedValueOnce(Response.json([invitation]))
+    .mockResolvedValueOnce(Response.json({ body }))
+    .mockResolvedValueOnce(Response.json({error:{code:'conflict', message:'书签已在别处更新，请重新打开作品'}}, {status:409}))
+    .mockResolvedValueOnce(Response.json([invitation]));
+  await openInvitation(fetch, onReply);
+  const reply = await selectPassage();
+  fireEvent.click(screen.getByText('存书签'));
+  expect((await screen.findByRole('alert')).textContent).toContain('书签已在别处更新');
+  expect(fetch).toHaveBeenCalledTimes(3);
+  expect(screen.queryByText('回到书签')).toBeNull();
+  fireEvent.click(reply);
+  await waitFor(() => expect(onReply).toHaveBeenCalledWith('message-7', invitation.title, '一颗星\n在屋顶。'));
+});
+
+it('ignores delayed bookmark responses on withdrawal', async () => {
+  let finish!: (r:Response) => void;
+  const fetch = vi.fn().mockResolvedValueOnce(Response.json([invitation]))
+    .mockResolvedValueOnce(Response.json({ body }))
+    .mockImplementationOnce(() => new Promise<Response>(resolve => { finish = resolve; }));
+  await openInvitation(fetch);
+  await selectPassage();
+  fireEvent.click(screen.getByText('存书签'));
+  act(privateSourcesChanged);
+  await act(async () => { finish(Response.json({bookmark:[3, 11]})); });
+  expect(screen.queryByText('回到书签')).toBeNull();
+  expect(document.querySelector('pre')).toBeNull();
+  expect(screen.getByRole('alert').textContent).toContain('权限已变化');
+});
+
 it('only moves a chosen passage from the live edition after a second check, without sending it', async () => {
   const onReply = vi.fn();
   const fetch = vi.fn().mockResolvedValueOnce(Response.json([invitation]))
