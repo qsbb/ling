@@ -201,9 +201,35 @@ def test_private_delay_prompt_never_advertises_unoffered_actions():
     menu = ActionMenu(delay=True)
     prompt = menu.issue([])
     assert prompt.count("延后 90") == 1 and "原文" in prompt and "300 整秒" in prompt
-    for disabled in ("戳", "提及", "沉默", "看视频", "撤回", "语音", "表情包"):
+    hold = menu.parse(f"<<动作 {menu.code} 延后 90>>")
+    assert hold.actions == (Action("延后", "90"),) and hold.revisit is None
+    assert menu.parse(f"<<动作 {menu.code} 再提 20 作品>>\n好。").rejected
+    for disabled in ("戳", "提及", "沉默", "看视频", "撤回", "语音", "表情包", "再提"):
         assert disabled not in prompt
         assert menu.parse(f"<<动作 {menu.code} {disabled}>>").rejected
+
+
+@pytest.mark.parametrize("may_listen", [False, True])
+def test_private_reply_keeps_ordinary_words_separate_from_selected_actions(may_listen):
+    menu = ActionMenu.build(
+        TurnEnvironment(), sender=None, can_react=False, voice=False,
+        delay=True, silence=may_listen, revisit=True,
+    )
+    prompt = menu.issue([])
+    assert ("沉默" in prompt) is may_listen
+    assert "再提" in prompt and "原文" in prompt
+    for text in ("沉默", "原文", "「缺口转向窗外」里的动词我还想留着。"):
+        selection = menu.parse(text)
+        assert selection.body == text and not selection.actions and not selection.literal
+    silent = f"<<动作 {menu.code} 沉默>>"
+    assert menu.parse(silent).rejected is not may_listen
+    literal = menu.parse(f"<<动作 {menu.code} 原文>>\n{silent}")
+    assert literal.literal and literal.body == silent and not literal.actions
+    follow = menu.parse(f"<<动作 {menu.code} 再提 20 窗台上的花>>\n知道啦。")
+    assert follow.revisit == (20, "窗台上的花") and follow.body == "知道啦。"
+    quiet = menu.parse(f"<<动作 {menu.code} 沉默 | 再提 20 窗台上的花>>")
+    assert quiet.rejected is not may_listen
+    assert quiet.revisit == ((20, "窗台上的花") if may_listen else None)
 
 
 def test_contact_continuation_is_an_offered_exact_action_not_an_ordinary_reply():

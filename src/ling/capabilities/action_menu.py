@@ -197,13 +197,23 @@ class ActionMenu:
         if not entries or not self.code:
             self.prompt = ""
             return ""
-        example = entries[0].split("（")[0]
         start = f"{_PREFIX}{self.code} "
-        rules = [
-            f"直接写回复。附加动作只在第一行写 {start}{example}>>，正文另起一行。"
-            + (f"延后时间为 1 到 {MAX_DELAY_SECONDS} 整秒。" if example == "延后 90" else "")
-            + ("其他写法：" + "、".join(entries[1:]) + "。" if len(entries) > 1 else "")
-        ]
+        if self.delay and len(entries) == 1:
+            self.prompt = (
+                f"普通回复直接写给对方。仅在暂时不回复、打算过几秒再处理这条消息时，附加动作只在第一行写 {start}延后 90>>，"
+                f"把 90 换成 1 到 {MAX_DELAY_SECONDS} 整秒，不附正文。延后只针对本轮，不能安排未来主动联系。"
+                "展示指令时可用动作名「原文」，下一行写示例。"
+            )
+            return self.prompt
+        # Show the grammar without making the first available action the
+        # example to copy on every reply.
+        rules = [f"普通回复直接说话。附加动作只在第一行写 {start}动作名和参数>>，正文另起一行。"]
+        can_listen = "沉默" in entries
+        if can_listen:
+            rules.append(f"若要保持沉默，单独写 {start}沉默>>。")
+        options = [item for item in entries if item != "沉默"]
+        if options:
+            rules.append(("其他可选动作：" if can_listen else "可选动作：") + "、".join(options) + "。")
         if self.labels:
             rules.append("，".join(self.labels) + "。")
         verbs = {item.split(" ", 1)[0] for item in entries}
@@ -228,11 +238,12 @@ class ActionMenu:
         if "续接事项" in verbs:
             rules.append("续接事项会在这段私聊重新判断一个已经到期的想法，不保证联系，不能另附正文。")
         if self.revisit:
+            quiet = "，或「沉默 | 再提 分钟数 话题」不发言" if can_listen else ""
             rules.append(
-                "私下留个念头可用「再提 分钟数 话题」配文字，或「沉默 | 再提 分钟数 话题」不发言。"
+                f"私下留个念头可用「再提 分钟数 话题」配文字{quiet}。"
                 "限1至1440分钟，话题摘自本条原文，最多60字。这个念头不代表已经约定或联系。"
             )
-        rules.append(f"要逐字展示动作范例，先写一行 <<动作 {self.code} 原文>>，下文只作文字。")
+        rules.append("只有展示动作指令本身时才用动作名「原文」。不需要动作时，从第一句想说的话开始，直接写给对方。")
         self.prompt = "".join(rules)
         return self.prompt
 
