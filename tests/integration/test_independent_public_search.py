@@ -10,7 +10,7 @@ from sqlalchemy import select
 from ling import worker
 from ling.capabilities import web_search
 from ling.domains.activity.service import ActivityService
-from ling.domains.intent.service import IntentService
+from ling.domains.intent.service import IntentError, IntentService
 from ling.infra.db import session_scope
 from ling.infra.models import ActivityRow, IntentRow, ScheduleSegmentRow
 from ling.kernel import activity_search
@@ -18,28 +18,36 @@ from ling.kernel.independent_activity import step
 from ling.kernel.tool_view import EMERGENCY_STOP_FILENAME, EmergencyStopRegistry
 from ling.models.router import StreamOutcome
 from ling.ports.model import ModelChunk, ToolCall
-from tests.integration.test_activity_boundaries import _seed_day
+from tests.integration.test_activity_boundaries import _at, _seed_day
+from tests.integration.test_life_timeline import _insert_segment
 
 PRIVATE = "没有公开的笔记短语"
 TOPIC = "古典吉他作品"
 PUBLIC = {"action": "public_search", "source": "browser", "topic": 0}
 
 
-async def activity(env, *, calendar=False, subject=False):
+async def activity(env, *, calendar=None, subject=False):
     actor = env.settings.actor_id
     ids = await _seed_day()
+    source = ids["work"]
+    if calendar == "parent":
+        source = await _insert_segment(
+            ids["plan"], parent_id=source, layer="hour", title="整理资料",
+            start_at=_at(9 * 60), end_at=_at(10 * 60),
+        )
     now = datetime.now(UTC)
     async with session_scope() as db:
         if calendar:
-            segment = await db.get(ScheduleSegmentRow, ids["work"])
-            segment.source_event_ids = ["recurrence:private_meeting"]
+            segment = await db.get_one(ScheduleSegmentRow, ids["work"])
+            segment.is_leaf = calendar != "parent"
+            segment.source_event_ids = ["life_calendar" if calendar == "parent" else calendar]
         svc = ActivityService(db, actor_id=actor)
         scheduled = await svc.propose(
-            kind="hobby", visibility="actor_private", schedule_segment_id=ids["work"],
+            kind="hobby", visibility="actor_private", schedule_segment_id=source,
         )
         await svc.transition(scheduled.activity_id, "running", now=now)
         item = await IntentService(db, actor_id=actor).propose(
-            kind="act", goal=PRIVATE, source_kind="self", source_ref=f"segment:{ids['work']}",
+            kind="act", goal=PRIVATE, source_kind="self", source_ref=f"segment:{source}",
             subject_id=env.subject_id if subject else None, visibility="actor_private",
         )
     await worker.handle_intent_tick({})
@@ -140,10 +148,18 @@ async def test_public_search_has_an_isolated_query_and_a_real_choice_of_sources(
     assert TOPIC not in str(records) and PRIVATE not in str(records)
 
 
-@pytest.mark.parametrize("case", ["private", "calendar", "forged", "stopped", "late_stop", "disabled", "cancelled"])
+@pytest.mark.parametrize("source", ["life_calendar", "recurrence:private_meeting"])
+async def test_calendar_cannot_originate_an_independent_search(logged_in, source):
+    with pytest.raises(IntentError, match="缺少当前可用的来源"):
+        await activity(logged_in, calendar=source)
+
+
+@pytest.mark.parametrize("case", [
+    "private", "calendar", "forged", "stopped", "late_stop", "late_calendar", "disabled", "cancelled",
+])
 async def test_public_search_does_not_export_private_or_revoked_material(logged_in, monkeypatch, case):
     env = logged_in
-    aid = await activity(env, calendar=case == "calendar", subject=case == "private")
+    aid = await activity(env, calendar="parent" if case == "calendar" else None, subject=case == "private")
     external = []
     decisions = []
     registry = EmergencyStopRegistry(env.settings.data_dir / EMERGENCY_STOP_FILENAME)
@@ -165,6 +181,12 @@ async def test_public_search_does_not_export_private_or_revoked_material(logged_
             assert PRIVATE not in str(messages)
             if case == "late_stop":
                 registry.activate()
+            if case == "late_calendar":
+                async with session_scope() as db:
+                    row = await db.get_one(ActivityRow, aid)
+                    intent = await db.get_one(IntentRow, row.intent_id)
+                    segment = await db.get_one(ScheduleSegmentRow, intent.source_ref.removeprefix("segment:"))
+                    segment.source_event_ids = ["recurrence:private_meeting"]
             if case == "cancelled":
                 async with session_scope() as db:
                     row = await db.get(ActivityRow, aid)
@@ -197,6 +219,8 @@ async def test_public_search_does_not_export_private_or_revoked_material(logged_
     assert not row.completion_evidence
     if case == "late_stop":
         assert row.checkpoint["public_searches"][0]["status"] == "blocked"
+    elif case == "late_calendar":
+        assert row.state == "cancelled" and row.checkpoint["outcome"] == "source_unavailable"
     elif case == "cancelled":
         assert row.state == "cancelled"
 
