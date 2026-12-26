@@ -105,6 +105,7 @@ from ling.domains.agenda.intents import (
 from ling.domains.agenda.observation import FACT_INSTRUCTION, Observation
 from ling.domains.evidence import fact_eligible_experiences
 from ling.domains.memory_sources import active_source, effective_retention_days
+from ling.domains.presence.service import PresenceService
 from ling.infra.agenda_source_refs import stale_schedule_observations
 from ling.infra.local_time import resolve_local_minute as _local_minute_instant
 from ling.infra.memory_privacy import has_open_purge
@@ -117,7 +118,6 @@ from ling.infra.models import (
     CoreMemoryRow,
     DayPlanRow,
     MemoryRow,
-    SceneCommitRow,
     ScheduleIntentionRow,
     ScheduleSegmentRow,
     SelfExperienceRow,
@@ -1963,14 +1963,12 @@ async def _persona_situation(
             f"作息：{_minute_hhmm(int(routine.wake_minute))} 醒 / "
             f"{_minute_hhmm(int(routine.rest_minute))} 歇（软作息，可被打断）"
         )
-    scene = await session.get(SceneCommitRow, actor_id)
-    if scene is not None:
-        valid_until = scene.valid_until
-        if valid_until is None or _aware(valid_until) > now:
-            state = str(scene.state)
-            lines.append(f"此刻：{_SCENE_LABELS.get(state, PERSONA_UNKNOWN)}（模拟）")
-        else:
-            lines.append("此刻：未知（场景已过期）")
+    scene = await PresenceService(session, actor_id=actor_id).scene(now=now)
+    if scene.expired:
+        lines.append("此刻：未知（场景已过期）")
+    elif scene.state != "unknown":
+        origin = "（模拟）" if scene.origin == "simulated" else ""
+        lines.append(f"此刻：{_SCENE_LABELS.get(scene.state, PERSONA_UNKNOWN)}{origin}")
     return lines
 
 
@@ -2146,7 +2144,6 @@ async def _experience_summary(
 
 
 async def _presence_snapshot(session: AsyncSession, actor_id: str, now: datetime) -> dict[str, int]:
-    from ling.domains.presence.service import PresenceService
     from ling.settings.service import published_life_policy
 
     return await PresenceService(session, actor_id=actor_id, policy=await published_life_policy(session)).planning(now)
@@ -4331,7 +4328,7 @@ async def ensure_day_plan(
                 )
             outline = outline_record(
                 choice=choice, focus=focus, persona_id=persona_id, calendar=day,
-                refs=traced, memory=sent_memory,
+                refs=traced, memory=sent_memory, anchors=commitment_anchors,
             ) if choice and day and source == "model" else None
             new_revision, inserted, created = await _commit_revision(
                 session,

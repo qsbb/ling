@@ -102,6 +102,24 @@ async def test_regular_day_first_person_focus_is_optional_private_and_withdrawab
     assert not page.get("day_focus") and FOCUS not in str(page) and OTHER not in str(page)
 
 
+async def test_moving_a_reservation_invalidates_the_day_focus_but_a_point_reminder_does_not(logged_in):
+    from tests.integration.test_reservation_changes import add, at, move
+
+    client = logged_in.client
+    await _seed()
+    cid = await add(client, at(16), 45)
+    focus = "下午四点前合上书。"
+    result, prompts = await _outline(logged_in, _request(_item(MON), focus=focus))
+    assert result.state == "ready" and len(prompts) == 1
+    assert (await _page(client))["day_focus"] == focus
+    await add(client, at(15), 0)
+    assert (await _page(client))["day_focus"] == focus
+    assert (await move(client, cid, at(16), at(18))).status_code == 200
+    page = await _page(client)
+    assert not page.get("day_focus") and focus not in str(page)
+    assert OTHER in str(page)
+
+
 async def _school(env, *, start=600):
     return await apply(env.client, save(
         slot("lab", start, 720, title=LAB, weekdays=[0], location=ADDRESS, preparation_minutes=40),

@@ -12,6 +12,8 @@ from ling.domains.agenda.calendar import calendar_context
 from ling.infra.agenda_source_refs import current_authored_references
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
+
     from sqlalchemy.ext.asyncio import AsyncSession
 
     from ling.domains.agenda.timeline import Anchor, MemoryZone
@@ -145,15 +147,23 @@ def _memory_proofs(zone: MemoryZone) -> list[str]:
     ]
 
 
+def _reservations(anchors: Sequence[Anchor]) -> str:
+    """The clock can invalidate a choice without retaining anyone's note or name."""
+    return _stamp(sorted(
+        (anchor.source_id, anchor.start_at.isoformat(), anchor.end_at.isoformat(), anchor.protective)
+        for anchor in anchors if anchor.source_id.startswith("commitment:")
+    ))
+
+
 def outline_record(
     *, choice: str, focus: str | None, persona_id: str, calendar: DayContext,
-    refs: tuple[str, ...], memory: MemoryZone,
+    refs: tuple[str, ...], memory: MemoryZone, anchors: Sequence[Anchor],
 ) -> dict | None:
     if not focus:
         return {"choice": choice} if choice in {"leave_open", "keep"} else None
     return {
         "choice": choice, "focus": focus, "persona": persona_id, "calendar": calendar.snapshot,
-        "refs": list(refs), "memory": _memory_proofs(memory),
+        "refs": list(refs), "memory": _memory_proofs(memory), "reservations": _reservations(anchors),
     }
 
 
@@ -182,6 +192,11 @@ async def read_day_focus(
         db, actor_id=actor_id, start=plan.window_start_at, end=plan.window_end_at, timezone=plan.timezone,
     )
     if data.get("calendar") != current.snapshot:
+        return None
+    reservations = await t.load_commitment_anchors(
+        db, actor_id=actor_id, window_start=plan.window_start_at, window_end=plan.window_end_at,
+    )
+    if data.get("reservations") != _reservations(reservations):
         return None
     try:
         return t.plan_detail(data.get("focus"))
