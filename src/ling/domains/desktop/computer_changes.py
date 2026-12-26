@@ -83,6 +83,7 @@ async def change(
         keep = (
             "previous_action",
             "release_watch",
+            "shared_history",
             "field_stamp",
             "surface_key",
             "output_key",

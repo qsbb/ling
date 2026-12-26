@@ -53,10 +53,12 @@ class Socket:
 
 
 @asynccontextmanager
-async def linked(env, surface, tmp_path, router, *, frames=False):
+async def linked(env, surface, tmp_path, router, *, frames=False, existing_token=None):
     env.app.state.router = router
-    pair = await env.client.put(DESK + "/pair", json={"name": "本机演练"})
-    wire = Wire(env, pair.json()["token"], surface.scope.model_dump())
+    if not existing_token:
+        pair = await env.client.put(DESK + "/pair", json={"name": "本机演练"})
+        existing_token = pair.json()["token"]
+    wire = Wire(env, existing_token, surface.scope.model_dump())
     protocols = [c.V2_PROTOCOL] if surface.scope.artifact else []
     if frames:
         protocols = [c.V2_FRAMES, c.V2_PROTOCOL]

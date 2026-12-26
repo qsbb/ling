@@ -35,6 +35,10 @@ export function ComputerTaskChange({ run, busy, dismiss, submit }: {
         placeholder={question ? '补充你希望 Ling 知道的信息' : undefined} rows={2} disabled={busy} maxLength={1024}
         value={text} onChange={e => setText(e.target.value)} />
     </label>
+    {!question && run.check === 'artifact' && (run.seq > 0 || run.artifact?.output === 'ready') &&
+      <span className="desktop-card__note">
+        更正会保留已经发生的修改。要在当前副本上继续，请写明保留哪些内容。要从原件另做一份，请保留旧文件，停止任务后用副本引导选择两个新位置。
+      </span>}
     {!question && run.check === 'value' && <label className="desktop-field">
       <span>更换稿件（留空沿用原稿）</span>
       <textarea className="desktop-field__input" rows={3} disabled={busy} maxLength={12000}

@@ -87,13 +87,16 @@ def observe(db, box, run: cu.Run, grant: cu.Grant, obs: c.Observation, pairing: 
             cu.end(db, run, "reviewed", outcome)
             return False
     changed = bool(previous and previous != stamp)
+    prior = run.evidence.get("goal_rev", 1) > 1 and run.evidence.get("goal_start_seq") == run.seq
     cu.decision(
         box,
         run,
         "review",
         target=grant.policy["scope"]["label"],
         detail=("文件已变化，请重新查看。" if changed else "")
+        + ("更正后没有发出新输入，导出可能属于原目标。" if prior else "")
         + f"请在本机打开导出文件，确认第 {number} 个可读版本符合当前目标。"
+        + ("需要另做时，请拒绝并结束，保留旧文件，再用副本引导从原件开始。" if prior else "")
         + ("通过后将在本机项目中保存这一版。" if project else ""),
         pending=binding,
     )

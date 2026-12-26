@@ -184,6 +184,15 @@ async def interrupt(
         # Stopping new dispatch does not prove a local call or upload has drained.
         run.evidence = {**run.evidence, "release_watch": watching["watch_id"]}
         device.computer_link = {**link, "observing": {**watching, "interrupted": True}}
+    if pause and reason in {
+        "taken",
+        "task_paused",
+        "owner_paused",
+        "connection_lost",
+        "unavailable",
+    }:
+        # The application may now have edits from another writer in its undo stack.
+        run.evidence = {**run.evidence, "shared_history": True}
     issued = owns_input(device, run)
     if issued:
         # The previous observation says nothing about a call already permitted.

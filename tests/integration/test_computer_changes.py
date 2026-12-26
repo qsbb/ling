@@ -187,3 +187,54 @@ async def test_revise_during_takeover_does_not_resume_or_bypass_current_authorit
     assert (await wire.detail(run))["state"] == "paused"
     assert (await wire.command(current, "resume")).is_success
     assert (await wire.watch())["value"] == NEW_TEXT
+
+
+@pytest.mark.parametrize(
+    ("key", "handover", "approve"),
+    [
+        ("Ctrl+Z", True, True),
+        ("Ctrl+Y", True, False),
+        ("Ctrl+Z", False, None),
+        ("Ctrl+S", True, None),
+    ],
+)
+async def test_only_undo_or_redo_after_intervention_requires_a_fresh_confirmation(
+    wire, key, handover, approve
+):
+    await wire.close()
+    wire.scope = dict(scope_ref="editor", label="草稿", kind="window", actions=["key"])
+    await wire.connect()
+    await wire.grant(mode="operate", confirm_input=False)
+    run = await wire.start(check="review", value=None)
+    action = dict(kind="key", target_ref="editor", key=key)
+    wire.env.app.state.router.choices = [action]
+    target = dict(
+        target_ref="editor",
+        state_ref="current",
+        role="Edit",
+        name="说明",
+        focused=True,
+        actions=["key"],
+    )
+    if handover:
+        await wire.watch()
+        await wire.pulse(taken=True)
+        await wire.recv("unwatch")
+        await wire.pulse(taken=False)
+        await wire.until(lambda s: not s["taken"])
+        assert (await wire.command(await wire.detail(run), "resume")).is_success
+    await wire.send(wire.observation(await wire.watch(), targets=[target]))
+    if approve is not None:
+        await wire.recv("unwatch")
+        decision = await wire.detail(run)
+        assert decision["seq"] == 0 and decision["decision"]["kind"] == "input"
+        assert key in decision["decision"]["detail"] and "接手" in decision["decision"]["detail"]
+        result = await wire.command(
+            decision, "approve" if approve else "reject", decision_id=decision["decision"]["id"]
+        )
+        assert result.is_success
+        if not approve:
+            assert result.json()["state"] == "ended" and result.json()["seq"] == 0
+            return
+        await wire.send(wire.observation(await wire.watch(), targets=[target]))
+    assert (await wire.recv("prepare"))["action"] == action

@@ -223,6 +223,11 @@ async def prepare(
         and target is not None
         and run.evidence.get("field_stamp") != field_stamp(box, run, target)
     )
+    shared_history = (
+        isinstance(action, c.Key)
+        and action.key in {"Ctrl+Z", "Ctrl+Y"}
+        and (run.evidence.get("shared_history") or run.evidence.get("goal_start_seq"))
+    )
     pending = run.decision
     if pending:
         approved = json.loads(box.decrypt(pending["pending"]))
@@ -230,7 +235,7 @@ async def prepare(
         if not pending.get("approved") or binding != approved:
             cu.transition(run, "paused", "target_changed")
             return None
-    elif changed or grant.policy["confirm_input"]:
+    elif changed or shared_history or grant.policy["confirm_input"]:
         # Only the grant owner can inspect a general commission, on its focused approval page.
         preview = run.source == "manual" or (run.source == "work" and run.check != "value")
         label = grant.policy["scope"]["label"]
@@ -243,6 +248,8 @@ async def prepare(
         pointer = None
         if isinstance(action, c.Key):
             detail = action.key
+            if shared_history:
+                detail += " · 接手或更正后，撤销和重做可能影响其他人留下的修改。请在本机核对。"
         elif isinstance(action, c.Click | c.Scroll | c.Drag) and obs.frame:
             pointer, detail = pointer_preview(obs.frame, action)
         cu.decision(
