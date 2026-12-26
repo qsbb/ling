@@ -437,7 +437,18 @@ export function LifeNowPage({ onBack, liveActivity, practiceOwner = false }: {
   }, [readLife, loadProactiveSummary]);
 
   useEffect(() => {
-    if (tab !== 'now') return;
+    if (tab !== 'now') {
+      // 离开分区时编辑器也已卸载。返回后需要新快照才能重新显示安排。
+      lastBody.current = null;
+      retryLife.current = false;
+      setActivity(null);
+      setTimeline(null);
+      setDayNotes(undefined);
+      setError(null);
+      setCheckingBody(false);
+      setTimelineFailed(false);
+      return;
+    }
     let disposed = false;
     queueMicrotask(() => { if (!disposed) void load(); });
     const clearPreviews = () => {

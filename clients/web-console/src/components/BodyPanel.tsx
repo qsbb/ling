@@ -89,7 +89,11 @@ export function useBody(enabled: boolean) {
     return false;
   }, []);
   useEffect(() => {
-    if (!enabled) return;
+    if (!enabled) {
+      set(null);
+      report('');
+      return;
+    }
     void update();
     const reload = () => { if (!document.hidden) void update(); };
     const timer = window.setInterval(reload, 60000);

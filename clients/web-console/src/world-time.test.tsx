@@ -283,3 +283,17 @@ it('另一页撤回后回到前台，未保存标题保留，昨天不复用已�
   expect(other()).toContain('暂无休息记录');
   expect(title().value).toBe('准备旧相册');
 });
+
+it('返回世界时读不到当前安排，不再展示上次的睡眠和完整日程入口', async () => {
+  const {state} = setup();
+  await open();
+  expect(headline()).toBe('正在睡觉');
+  fireEvent.click(screen.getByRole('tab',{name:'生活节奏'}));
+  await advance();
+  state.rest = '';
+  state.fail = true;
+  fireEvent.click(screen.getByRole('tab',{name:'此刻与日程'}));
+  await advance();
+  expect(headline()).toBe('暂时无法确认当前活动');
+  expect(screen.queryByTestId('life-full-schedule')).toBeNull();
+});
