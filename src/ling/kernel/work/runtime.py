@@ -506,7 +506,7 @@ async def apply(db, w, a, d, now, view):
                     )
                 request.update(replace_from=starts[(d.occurrence or 1) - 1], base_digest=latest["digest"])
             update_progress(w, draft_request=request)
-            record(db, w, "draft_requested", {"step": d.step})
+            record(db, w, "draft_requested", {"step": d.step}).at = now
             if d.note:
                 update_progress(w, note=d.note, note_at=now.isoformat())
             return
@@ -515,6 +515,8 @@ async def apply(db, w, a, d, now, view):
         last = await artifact(db, w, p.get("latest"))
         if last and last.data["digest"] == fp:
             observe(w, {"duplicate": last.seq}, progress=False)
+            if view.get("私人创作"):
+                record(db, w, "draft_unchanged", {"reason": f"与稿件 #{last.seq} 完全相同。"}).at = now
             return
         ev = record(
             db,
@@ -764,7 +766,10 @@ async def advance(settings, router, *, clock=utcnow):
             w.state = "ready" if count < 3 else "review"
             w.wake_at = now + timedelta(seconds=30 * count)
             a.state = "unknown"
-            record(db, w, "decision_unavailable")
+            if scope.inspiration and view.get("动笔决定"):
+                record(db, w, "draft_unavailable").at = now
+            else:
+                record(db, w, "decision_unavailable")
             return True
         else:
             w.state = "ready"

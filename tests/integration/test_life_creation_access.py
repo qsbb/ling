@@ -497,6 +497,10 @@ async def test_private_writing_turn_is_prose_only_and_has_its_own_receipt(logged
         async with session_scope() as db:
             assert not await db.scalar(select(WorkEvent.seq).where(WorkEvent.kind == "artifact"))
         assert FIRST not in str(work.progress)
+        if outcome in {"cut_short", "fallback", "tool"}:
+            event = (await get(logged_in, work.id, "/events"))[-1]
+            assert event["kind"] == "draft_unavailable" and not event["readable"]
+            assert FIRST not in str(event)
         if outcome == "cut_short":
             outcome = "ok"
             route.now += timedelta(minutes=1)
@@ -505,6 +509,28 @@ async def test_private_writing_turn_is_prose_only_and_has_its_own_receipt(logged
             state = await get(logged_in, work.id)
             assert state["spent"] == 3 and state["latest"]
             assert (await get(logged_in, work.id, f"/artifacts/{state['latest']}"))["body"] == text
+
+
+async def test_owner_sees_unchanged_writes_when_a_private_draft_stops_for_review(logged_in, route, yesterday):
+    settings = worker.get_settings()
+    await _choose(logged_in, route, {"action": "work", "ref": "m1"})
+    wid = (await _one_work()).id
+    for _ in range(3):
+        assert await advance(settings, Model(dict(action="write", text=FIRST)), clock=lambda: route.now)
+    detail = await get(logged_in, wid)
+    history = await get(logged_in, wid, "/events")
+    assert [e["kind"] for e in history] == ["created", "artifact", "draft_unchanged", "draft_unchanged"]
+    assert detail["state"] == "review" and detail["version"] == history[-1]["seq"]
+    ref = detail["latest"]
+    assert ref == history[1]["seq"] and (await get(logged_in, wid, f"/artifacts/{ref}"))["body"] == FIRST
+    assert FIRST not in str(history)
+    for event in history[-2:]:
+        assert not event["readable"] and f"#{ref}" in event["reason"]
+    await command(logged_in, wid, "resume")
+    assert await advance(settings, Model(dict(action="submit", ref=ref, note="保留这个开头")), clock=lambda: route.now)
+    assert (await get(logged_in, wid))["state"] == "completed"
+    await _erase(logged_in, route, yesterday)
+    await get(logged_in, wid, "/events", code=404)
 
 
 @pytest.mark.parametrize("early", [False, True])
@@ -707,6 +733,7 @@ async def test_rewrite_only_the_chosen_ending_of_a_verified_private_draft(logged
     latest = (await get(logged_in, work.id))["latest"]
     if case == "unchanged":
         assert latest == base
+        assert (await get(logged_in, work.id, "/events"))[-1]["kind"] == "draft_unchanged"
         keep = Model(dict(action="submit", ref=base, note="还是保留这一版"))
         assert await advance(settings, keep, clock=lambda: route.now)
         assert keep.inputs[0]["上一步观察"]["稿号"] == base
