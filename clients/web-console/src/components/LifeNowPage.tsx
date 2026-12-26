@@ -16,7 +16,7 @@ import { WorldExtrasPanel } from './WorldExtrasPanel';
 import { LifePage } from './LifePage';
 import { LifeTimelinePanel } from './LifeTimeline';
 import type { CalendarDay } from '../life/calendarModel';
-import { scheduleOutcomeLabel } from '../life/timelineModel';
+import { scheduleOutcomeLabel, simulatedName } from '../life/timelineModel';
 import { useTimelineRead } from '../life/useTimelineClock';
 import { LifeCalendarDisclosure } from './LifeCalendar';
 import { activityKind, LifeDay } from './LifeDay';
@@ -154,7 +154,7 @@ function LifeRecords({
           {history.map((item) => (
             <li key={item.activity_id} className="life-list__row">
               <span className="life-list__main">
-                {activityKind(item.kind)}{item.note ? ` · ${item.note}` : ''}
+                {simulatedName(item) ?? activityKind(item.kind)}{item.note ? ` · ${item.note}` : ''}
               </span>
               <span className="life-list__meta">
                 {scheduleOutcomeLabel(item, now) ?? ACTIVITY_STATES[item.state] ?? item.state}

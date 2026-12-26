@@ -46,7 +46,8 @@ describe('LifeNowPage unified tabs and single h1', () => {
         }
         if (path === '/v1/activity') return json({ current: null, history: [
           { activity_id: 'a', kind: 'reading', origin: 'simulated', state: 'running', schedule_outcome: 'unverified' },
-          { activity_id: 'b', kind: 'writing', origin: 'simulated', state: 'completed', schedule_outcome: 'simulated' },
+          { activity_id: 'b', kind: 'meal', origin: 'simulated', state: 'completed', schedule_outcome: 'simulated',
+            simulation_name: '日常活动' },
         ], note: '' });
         if (path === '/v1/life/timeline') {
           return json({
@@ -131,6 +132,9 @@ describe('LifeNowPage unified tabs and single h1', () => {
     await screen.findByRole('heading', { name: '活动记录' });
     expect(screen.getByText('进度待核实')).toBeTruthy();
     expect(screen.getByText('模拟活动已结束')).toBeTruthy();
+    const record = screen.getByText('模拟活动已结束').closest('li');
+    expect(record?.textContent).toContain('日常活动');
+    expect(record?.textContent).not.toContain('吃饭');
     if (owner) {
       await screen.findByRole('region', { name: '方向' });
       await waitFor(() => expect(goalCalls).toBe(1));

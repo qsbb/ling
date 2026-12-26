@@ -15,7 +15,7 @@ import { navigate, useLocationHref } from '../route';
 import { api, ApiError } from '../api';
 import {
   activityName, factOriginLabel, formatDayTimeInZone, formatInZone, formatRangeInZone,
-  intentDayRange, intentSourceLabel, intentStateLabel,
+  intentDayRange, intentSourceLabel, intentStateLabel, ongoingActivity,
 } from '../life/timelineModel';
 import { explainError, type ExplainedError } from '../errors';
 import { formatClock, formatDayTime, isToday } from '../format';
@@ -221,8 +221,14 @@ const SCENE_LABEL: Record<string, string> = {
 // 旧响应里的场景说明既含模型提示词，又可能把无记录写成过期。只展示有效的结构化状态。
 function CurrentScene({ presence }: { presence?: DashboardSection }) {
   const scene = presence?.data?.scene as Record<string, unknown> | undefined;
-  const label = presence?.status === 'ok' && scene && scene.expired === false
-    ? SCENE_LABEL[String(scene.state)] : undefined;
+  const name = scene?.origin === 'simulated' && typeof scene.simulation_name === 'string'
+    ? scene.simulation_name.trim() : '';
+  const until = name && typeof scene?.valid_until === 'string' ? scene.valid_until : null;
+  const now = useTimelineClock(undefined, null, until);
+  const present = presence?.status === 'ok' && scene?.expired === false && scene.state !== 'unknown';
+  const label = !present ? null : name
+    ? until && Date.parse(until) > now.getTime() && ongoingActivity(name)
+    : SCENE_LABEL[String(scene.state)];
   if (!label || !scene) return <p className="dash-card__muted">暂无当前活动记录</p>;
   return (
     <p className="dash-now__line">

@@ -176,9 +176,14 @@ export function isActivityRecord(fact: LifeTimelineFact): boolean {
   return fact.evidence_kind !== 'clock_only';
 }
 
-export function simulatedName(fact?: LifeTimelineFact | null) {
+export function simulatedName(fact?: Pick<LifeTimelineFact, 'schedule_outcome' | 'simulation_name'> | null) {
   if (!fact || !['simulating', 'simulated'].includes(fact.schedule_outcome ?? '')) return null;
   return fact.simulation_name?.trim() || null;
+}
+
+export function ongoingActivity(label: string) {
+  if (label === '活动记录') return '有活动进行中';
+  return /活动$|事务$|安排$/.test(label) ? '正在进行' + label : '正在' + label;
 }
 
 /** 已吃喝的时刻属于那一次动作，不能延长到整个活动时段。 */

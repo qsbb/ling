@@ -168,6 +168,22 @@ describe('场景和可用性独立呈现', () => {
     expect(html).not.toMatch(/已过期|随时说话|你现在很累|默认值|真实状态|场景不明/);
   });
 
+  it('把日程里的散步和内部忙闲分类分开，超过有效期后不继续声称外出', () => {
+    const walk = {state:'errand', expired:false, origin:'simulated', simulation_name:'散步',
+      valid_until:'2099-01-02T00:30:00Z'};
+    const running = withScene(walk);
+    expect(running).toContain('正在散步');
+    expect(running).not.toMatch(/外出办事|你此刻的状态/);
+    const ended = withScene({...walk, valid_until:'2020-01-01T00:30:00Z'});
+    expect(ended).toContain('暂无当前活动记录');
+    expect(ended).not.toMatch(/正在散步|外出办事/);
+    const body = withScene({...walk, state:'focus', simulation_name:'日常活动'});
+    expect(body).toContain('正在进行日常活动');
+    expect(body).not.toMatch(/正在吃饭|正在喝水/);
+    expect(withScene({...walk, expired:true})).not.toContain('散步');
+    expect(withScene({...walk, origin:'tool_receipt'})).toContain('外出办事');
+  });
+
   it('有当前活动时只呈现活动本身和来源', () => {
     const html = withScene({ state: 'chat', expired: false, origin: 'simulated' },
       { status: 'ok', as_of: AS_OF, data: { state: 'running', kind: 'reading', origin: 'tool_receipt' } });

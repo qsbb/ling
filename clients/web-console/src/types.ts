@@ -1838,6 +1838,7 @@ export interface PublicActivityReceipt {
 
 export interface ActivityRecord {
   schedule_outcome?: LifeTimelineFact['schedule_outcome'];
+  simulation_name?: LifeTimelineFact['simulation_name'];
   checkpoint?: { goal?: string; outcome?: string; not_before?: string; public_searches?: PublicActivityReceipt[] };
   activity_id: string;
   kind: string;
@@ -2426,7 +2427,8 @@ export interface DashboardData {
   affect: { emotion: string; intensity: number; cause: string | null; tone_hint: string; updated_at: string | null };
   presence: {
     availability: 'available' | 'low' | 'resting'; energy: number; social_load: number;
-    scene: { state: string; origin: string; expired: boolean; note: string };
+    scene: { state: string; origin: string; expired: boolean; note: string;
+      simulation_name?: string | null; valid_until?: string | null };
     fallback: FallbackNotice; describe: string; describe_note: string;
   };
   proactive: Gate & {

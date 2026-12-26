@@ -60,6 +60,9 @@ describe('生活首屏', () => {
     expect(show({ended_at:'2026-11-08T00:10:00Z'})).not.toContain('正在读书');
     expect(show({started_at:'2026-11-08T00:11:00Z'})).not.toContain('正在读书');
     expect(show({schedule_outcome:'simulating'})).toContain('正在读书');
+    const meal = show({schedule_outcome:'simulating', kind:'meal', simulation_name:'日常活动'});
+    expect(meal).toContain('正在进行日常活动');
+    expect(meal).not.toContain('正在吃饭');
     expect(show({origin:'tool_receipt'})).toContain('正在读书');
     expect(show({origin:'tool_receipt'}, null)).toContain('正在读书');
     expect(show({schedule_outcome:'simulating'}, null)).toContain('暂时无法确认当前活动');

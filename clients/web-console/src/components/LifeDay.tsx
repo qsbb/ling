@@ -4,7 +4,7 @@ import { RestLines } from './RestLines';
 import type { CalendarDay } from '../life/calendarModel';
 import {
   activityProgress, activitySegments, dayActivities, factOriginLabel, factStateLabel, formatFullDayTimeInZone,
-  bodyActions, isActivityRecord, segmentEmptyText, showSimulationOrigin, simulatedName,
+  bodyActions, isActivityRecord, ongoingActivity, segmentEmptyText, showSimulationOrigin, simulatedName,
 } from '../life/timelineModel';
 import { useTimelineClock } from '../life/useTimelineClock';
 import type { ActivityResponse, LifeTimelineOut, LifeTimelineSegment } from '../types';
@@ -135,9 +135,7 @@ export function LifeDay({
     && (!fallbackCurrent.ended_at || Date.parse(fallbackCurrent.ended_at) > at.getTime()) ? fallbackCurrent : null;
   const headlineKind = scene ? scene.kind : fallbackScene ? fallbackScene.kind : null;
   const lastAction = bodyActions(scene, owner, at).at(-1);
-  const headlineName = simulatedName(scene) ?? activityName(headlineKind);
-  const liveTitle = headlineName === '活动记录' ? '有活动进行中'
-    : /活动$|事务$|安排$/.test(headlineName) ? '正在进行' + headlineName : '正在' + headlineName;
+  const liveTitle = ongoingActivity(simulatedName(scene ?? fallbackScene) ?? activityName(headlineKind));
   const headlineStart = scene ? scene.started_at : fallbackScene ? fallbackScene.started_at : null;
   const headlineUntil = scene ? scene.scene_valid_until : null;
   const origin = scene?.origin ?? fallbackScene?.origin;
