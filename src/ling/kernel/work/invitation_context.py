@@ -3,26 +3,26 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import UTC, datetime, timedelta, tzinfo
+from datetime import UTC, datetime, tzinfo
 from typing import TYPE_CHECKING
 
-from sqlalchemy import String, and_, cast, or_, select
+from sqlalchemy import or_, select
 
 from ling.config import get_settings
 from ling.domains.agenda.timeline import resolve_plan_timezone, resolve_zone
 from ling.domains.delivery_keys import digest
 from ling.domains.proactive.sources import REASON_INTENT_DUE
 from ling.infra.models import (
-    ActorEvent,
     IntentRow,
     Message,
     ProactiveDraftBinding,
     ProactiveOpportunity,
     Subject,
-    Turn,
     Window,
     WorkRow,
 )
+from ling.kernel.proactive.conversation import readable as _readable
+from ling.kernel.proactive.conversation import words as _words
 from ling.kernel.scheduled_contact import _message_topic, _visible_inbound
 from ling.kernel.work.invitation import authorized, receipt
 from ling.settings.service import published_memory_policy
@@ -31,37 +31,6 @@ if TYPE_CHECKING:
     from sqlalchemy.ext.asyncio import AsyncSession
 
     from ling.config import Settings
-
-
-def _heard(window, person, persona, now):
-    # Direct Web inputs have no platform attention flag. handled_as can be
-    # assigned before inference, so require the actual completed attempt too.
-    event = ActorEvent.payload
-    completed = select(Turn.id).join(ActorEvent, ActorEvent.causation_id == Turn.id).where(
-        Turn.id == Message.turn_id, Turn.window_id == window.id, Turn.state == "completed",
-        ActorEvent.actor_id == window.actor_id, ActorEvent.persona_id == persona, ActorEvent.subject_id == person.id,
-        ActorEvent.window_id == window.id, ActorEvent.type == "turn.completed", ActorEvent.origin == "model_inference",
-        ActorEvent.occurred_at <= now, event["turn_id"].as_string() == Turn.id,
-        event["window_id"].as_string() == window.id, event["attempt"].as_string() == cast(Turn.attempt, String),
-        event["staged"].as_string() == "false", event["suppressed"].as_string() == "false",
-        event["error"].as_string().is_(None), event["decision_hard"].as_string().is_distinct_from("true"),
-    ).correlate(Message).exists()
-    tracked = and_(
-        Message.turn_id.is_(None), window.persona_id == persona,
-        or_(Message.seen_at <= now, and_(Message.attention_state == "seen", Message.seen_at.is_(None))),
-    )
-    return or_(tracked, and_(
-        completed, Message.handled_as.in_(("replied", "ignored", "deferred")),
-        or_(Message.attention_state.is_(None), Message.attention_state == "seen", Message.seen_at <= now),
-    ))
-
-
-async def _words(db, query):
-    msg = await db.scalar(query.with_for_update(read=True).execution_options(populate_existing=True))
-    if (not msg or not msg.text.strip() or msg.context_sources or msg.attachments_json
-            or msg.attachment_display or msg.audio_asset_id):
-        return None
-    return msg
 
 
 def _opening_quote(text: str, body: str) -> str | None:
@@ -111,14 +80,6 @@ async def last_quote(
 def _remark(message: Message) -> str:
     version = digest([_message_topic(message), message.created_at.astimezone(UTC).isoformat()])
     return f"{message.sequence}:{version}"
-
-
-def _readable(window, person, persona, now, policy):
-    scope = (
-        *_visible_inbound(window.id, person.id, now), Message.origin == "user_statement",
-        Message.created_at >= now - timedelta(days=policy.max_retention_days),
-    )
-    return scope, select(Message).where(*scope, _heard(window, person, persona, now))
 
 
 async def conversation(

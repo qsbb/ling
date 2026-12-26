@@ -25,6 +25,7 @@ from datetime import UTC, datetime, timedelta
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from ling.infra.models import ProactiveOpportunity
 from ling.ports.agenda import REASON_SCHEDULE_CONTACT as REASON_SCHEDULE_CONTACT
 
 # 结构化原因码。与给用户看的文案分开：
@@ -36,6 +37,19 @@ REASON_USER_ASKED_LATER = "user_asked_later"
 # 与 user_asked_later 分开：那个是**用户**要求的稍后，这个是**她自己**的念头。
 REASON_INTENT_DUE = "intent_due"
 RECONSIDER_AT_DUE = (REASON_ACTIVITY_DONE, REASON_SCHEDULE_CONTACT)
+# Existing opportunities persist this exact outcome in last_gate_reasons.
+# A delivery pause or an unavailable model must never be mistaken for a choice.
+CONTACT_DEFERRED = "角色选择稍后再考虑联系"
+
+
+def private_followup(row: ProactiveOpportunity) -> bool:
+    """A personal wish from chat or its activity. Excludes notices and pre-authorized links."""
+    return bool(
+        row.reason_code == REASON_INTENT_DUE and row.kind == "reach_out"
+        and row.target_window_id and row.source_consent_revision is not None
+        and (row.source_event_id or "").startswith("intent:")
+    )
+
 
 REASON_CODES = (
     REASON_COMMITMENT_DUE,

@@ -77,7 +77,11 @@ from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 from ling.domains.agenda.original_expression import invitation_need, opportunity_source
 from ling.domains.delivery_keys import digest, target_fingerprint
 from ling.domains.proactive.service import ShareDecision
-from ling.domains.proactive.sources import REASON_SCHEDULE_CONTACT, RECONSIDER_AT_DUE
+from ling.domains.proactive.sources import (
+    REASON_SCHEDULE_CONTACT,
+    RECONSIDER_AT_DUE,
+    private_followup,
+)
 from ling.infra.delivery_ledger import (
     DeliveryLedgerStore,
     PreSendAuthSnapshot,
@@ -691,6 +695,20 @@ async def _bound_delivery_target_allowed_in_session(
         return False
 
 
+async def web_followup_current(
+    session: AsyncSession, *, row: ProactiveOpportunity, window_id: str, config_reader: object, expected_target: str,
+) -> bool:
+    """Serialize a local text or voice write with changes to the source and grant."""
+    from ling.kernel.intent_handoff import speech_source_available
+
+    if not await _bound_delivery_target_allowed_in_session(
+        session, opportunity_id=row.id, window_id=window_id, config_reader=config_reader,
+        channel="web", expected_target=expected_target,
+    ):
+        return False
+    return await speech_source_available(session, row, now=utcnow(), hold_for_receipt=True)
+
+
 async def _turn_current(
     db: AsyncSession, row: ProactiveOpportunity, window: Window, snapshot: dict,
 ) -> bool:
@@ -713,6 +731,12 @@ async def _turn_current(
         reader = await reader_followup(db, row, window, snapshot.get("persona_id"), utcnow())
         if not reader or reader.revision != snapshot["reader_revision"]:
             return False
+    if "followup_revision" in snapshot:
+        from ling.kernel.proactive.followup import revisit
+
+        followup = await revisit(db, row, window, snapshot.get("persona_id"), utcnow())
+        if (followup.revision if followup else None) != snapshot["followup_revision"]:
+            return False
     sources = snapshot.get("turn_sources", [])
     return not uses_projection(sources) or await projections_current(
         db, sources=sources, subject_id=row.subject_id, window_id=window.id,
@@ -721,7 +745,9 @@ async def _turn_current(
 
 async def _reconsider_contact(session: AsyncSession, row: ProactiveOpportunity) -> None:
     """Caller holds the opportunity lock. No delivery has begun."""
-    if row.reason_code not in RECONSIDER_AT_DUE or row.state not in {"candidate", "bound_candidate"}:
+    if row.reason_code not in RECONSIDER_AT_DUE and not private_followup(row):
+        return
+    if row.state not in {"candidate", "bound_candidate"} or row.delivery_operation_id or row.sent_at:
         return
     binding = await session.get(ProactiveDraftBinding, row.id, populate_existing=True)
     if binding is not None:
@@ -730,10 +756,11 @@ async def _reconsider_contact(session: AsyncSession, row: ProactiveOpportunity) 
         await session.delete(binding)
     row.state = "candidate"
     row.draft_text = None
+    row.output_modality = "text"
 
 
 async def _release_pre_send_claim(
-    session: AsyncSession, *, opportunity_id: str, reason: str = "草稿对应的目标暂不可用",
+    session: AsyncSession, *, opportunity_id: str, reason: str | None = None,
 ) -> None:
     """Release a claim only while no external delivery has begun."""
     opportunity = await session.scalar(
@@ -758,6 +785,8 @@ async def _release_pre_send_claim(
             await session.delete(binding)
         else:
             opportunity.state = "bound_candidate" if binding is not None else "candidate"
+            if reason is None:
+                reason = "原私聊或联系依据已变化，等待重新评估" if private_followup(opportunity) else "草稿对应的目标暂不可用"
         opportunity.last_gate_allowed = False
         opportunity.last_gate_reasons = [reason]
         opportunity.last_gate_at = utcnow()
@@ -1078,7 +1107,7 @@ async def dispatch_pending(
         row.last_gate_reasons = list(getattr(gate, "reasons", []))
         row.last_gate_at = checked_at
         if not getattr(gate, "allowed", False):
-            if row.reason_code in RECONSIDER_AT_DUE:
+            if row.reason_code in RECONSIDER_AT_DUE or private_followup(row):
                 await session.flush([row])
                 await session.refresh(row, with_for_update=True)
                 await _reconsider_contact(session, row)
@@ -1305,8 +1334,8 @@ async def dispatch_pending(
                 )
                 continue
             invitation = invitation_need(opportunity_source(row))
-            reader_contact = binding is not None and "reader_revision" in (binding.snapshot or {})
-            if only_opportunity_id is not None or invitation or reader_contact:
+            followup = binding is not None and (private_followup(row) or "reader_revision" in (binding.snapshot or {}))
+            if only_opportunity_id is not None or invitation or followup:
                 # Recheck the live turn or exact permission at the Web write.
                 # A local invitation and its chat receipt commit together.
                 try:
@@ -1316,9 +1345,9 @@ async def dispatch_pending(
                     continue
             # The earlier provider and delivery checks used short transactions.
             # Hold the source and edition locks through this local chat receipt.
-            if reader_contact and not await _bound_delivery_target_allowed_in_session(
-                session, opportunity_id=row.id, window_id=window.id, config_reader=config_reader,
-                channel="web", expected_target=selected_target_fingerprint or "",
+            if followup and not await web_followup_current(
+                session, row=row, window_id=window.id, config_reader=config_reader,
+                expected_target=selected_target_fingerprint or "",
             ):
                 await _release_pre_send_claim(session, opportunity_id=row.id)
                 continue
@@ -1328,7 +1357,7 @@ async def dispatch_pending(
                 text=str(row.draft_text),
                 opportunity_id=row.id,
             )
-            if (invitation or reader_contact) and not saved:
+            if (invitation or followup) and not saved:
                 await settle(row, state="failed", reason="未能在原私聊保存邀请" if invitation else "未能在原私聊保存回复")
                 failed += 1
                 continue
@@ -1393,6 +1422,9 @@ async def dispatch_pending(
                     delivery_state="uncertain",
                 )
                 raise
+            if result == "target_unavailable" and binding is not None:
+                await _release_pre_send_claim(session, opportunity_id=row.id)
+                continue
             await settle(
                 row,
                 state="sent" if result == "delivered" else result,
@@ -1640,6 +1672,7 @@ async def _deliver_conversation(
     from typing import cast
 
     from ling.capabilities.channel_status import delivery_blocker
+    from ling.contracts.v1 import OperationState
     from ling.kernel.bridge import deliver_text
     from ling.ops.diagnostics import reason_text
     from ling.ports.delivery import DeliveryOutcome
@@ -1651,10 +1684,11 @@ async def _deliver_conversation(
     body = str(row.draft_text)
     target = target_fingerprint(window)
     blocked = ""
+    withdrawn: _ShareBlocked | None = None
     total = confirmed = 0
 
     async def check(*, before_claim: bool = False) -> bool:
-        nonlocal blocked
+        nonlocal blocked, withdrawn
         # Re-read the bound route, account, release permissions and source
         # material after pacing, including immediately before connector.send.
         blocked = delivery_blocker(connector, proactive=True) or ""
@@ -1666,15 +1700,19 @@ async def _deliver_conversation(
             try:
                 await continuity_gate(row, window)
             except _ShareBlocked as exc:
-                # Only before the first part claim can a temporary pause
-                # return this opportunity for reconsideration.
                 if before_claim and not confirmed:
                     raise
+                if not confirmed and private_followup(row):
+                    withdrawn = exc
                 blocked = str(exc)
         if not blocked and not await bound_delivery_target_allowed(
             session, opportunity_id=oid, window_id=wid, config_reader=config_reader,
             channel=window.channel, expected_target=target,
         ):
+            if not confirmed and private_followup(row):
+                withdrawn = _ShareBlocked(reason="原私聊或联系依据已变化，等待重新评估")
+                if before_claim:
+                    raise withdrawn
             blocked = "无法复核原会话或发言依据，已停止发送，请查看会话和权限设置"
         return not blocked
 
@@ -1685,6 +1723,11 @@ async def _deliver_conversation(
         outcome: DeliveryOutcome[DeliveryReceiptRow], ordinal: int, count: int, prefix: str,
     ) -> None:
         nonlocal total, confirmed
+        if (withdrawn and ordinal == 1 and outcome.state is OperationState.cancelled
+                and not outcome.skipped and not outcome.receipt and not row.sent_at and not row.delivery_operation_id):
+            # A local first-part operation was reserved but cancelled before
+            # connector.send. A replay of an older operation is not such proof.
+            raise withdrawn
         total = count
         row.delivery_operation_id = outcome.operation_id
         if outcome.delivered:
@@ -1949,4 +1992,5 @@ __all__ = [
     "dispatch_pending",
     "guard_proactive_pre_send",
     "settle_proactive_ledger_attempt",
+    "web_followup_current",
 ]

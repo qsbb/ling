@@ -171,8 +171,15 @@ async def test_activity_followup_keeps_original_source(logged_in, monkeypatch, c
     monkeypatch.setattr(worker, "_MEMORY_ROUTER", SimpleNamespace(stream=choose))
     await worker.handle_activity_intent_step({"activity_id": aid, "step": 0})
     await worker.handle_intent_tick({})
-    monkeypatch.setattr(worker, "_MEMORY_ROUTER", Router())
+    async with session_scope() as db:
+        activity = await db.get_one(ActivityRow, aid)
+        activity.checkpoint = {**activity.checkpoint, "internal_note": "自己的临时工作记录"}
+    router = Router()
+    monkeypatch.setattr(worker, "_MEMORY_ROUTER", router)
     await worker.handle_proactive_draft({})
+    thought = "\n".join(router.calls[0])
+    assert all(value in thought for value in (FACT, original.goal, "paused", "想再聊一聊青桐街"))
+    assert "自己的临时工作记录" not in str(router.calls)
     async with session_scope() as db:
         followup = await db.scalar(select(IntentRow).where(IntentRow.source_ref == f"activity:{aid}"))
         assert followup and followup.state == "handed_off"

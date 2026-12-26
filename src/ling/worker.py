@@ -2728,8 +2728,12 @@ async def handle_proactive_dispatch(
             from ling.contracts.v1 import Origin
             from ling.domains.conversation.service import ConversationService
             from ling.domains.proactive.binding import dialogue_sources, target_fingerprint
+            from ling.domains.proactive.sources import private_followup
             from ling.infra.models import Message, ProactiveDraftBinding
-            from ling.kernel.proactive.dispatch import bound_delivery_target_allowed
+            from ling.kernel.proactive.dispatch import (
+                bound_delivery_target_allowed,
+                web_followup_current,
+            )
 
             binding = await session.get(ProactiveDraftBinding, opportunity.id)
             selected_target = target_fingerprint(window)
@@ -2770,7 +2774,10 @@ async def handle_proactive_dispatch(
                 await session.commit()
                 return "failed"
 
-            async def allowed() -> bool:
+            reconsider = False
+
+            async def allowed(*, local_receipt: bool = False) -> bool:
+                nonlocal reconsider
                 if connector is not None and getattr(connector, "_ling_runtime_active", True) is False:
                     return False
                 valid = await _proactive_voice_allowed(
@@ -2785,15 +2792,25 @@ async def handle_proactive_dispatch(
                     if block is not None:
                         if block.terminal:
                             opportunity.draft_text = None
+                        elif private_followup(opportunity):
+                            reconsider = True
                         opportunity.last_gate_allowed = False
                         opportunity.last_gate_reasons = [block.reason]
                         opportunity.last_gate_at = utcnow()
                         return False
                 if valid and binding is not None:
-                    return await bound_delivery_target_allowed(
-                        session, opportunity_id=opportunity.id, window_id=window.id, config_reader=config,
-                        channel=selected_channel, expected_target=selected_target,
-                    )
+                    if local_receipt and private_followup(opportunity):
+                        current = await web_followup_current(
+                            session, row=opportunity, window_id=window.id, config_reader=config,
+                            expected_target=selected_target,
+                        )
+                    else:
+                        current = await bound_delivery_target_allowed(
+                            session, opportunity_id=opportunity.id, window_id=window.id, config_reader=config,
+                            channel=selected_channel, expected_target=selected_target,
+                        )
+                    reconsider = not current and private_followup(opportunity)
+                    return current
                 return valid
 
             try:
@@ -2806,15 +2823,19 @@ async def handle_proactive_dispatch(
                 ):
                     await record_voice_reply(session, message)
                     await session.commit()
+                    if reconsider and message.speech_state == "cancelled":
+                        return "target_unavailable"
                     return "failed"
-                if not await allowed():
+                if not await allowed(local_receipt=connector is None):
                     message.speech_delivery_state = "cancelled"
                     if message.audio_asset_id:
                         await voice.media.soft_delete(message.audio_asset_id, reason="reply_cancelled")
                         message.audio_asset_id = None
                     await record_voice_reply(session, message)
                     await session.commit()
-                    return "failed"
+                    return "target_unavailable" if reconsider else "failed"
+                # Beyond this point the script or audio can leave the worker.
+                # Keep the actual delivery result, even if a later check fails.
                 message.text = script
                 if connector is None:
                     message.speech_delivery_state = "delivered"

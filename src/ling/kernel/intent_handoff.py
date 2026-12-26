@@ -15,7 +15,7 @@ from ling.domains.intent.self_source import source_visibility
 from ling.domains.intent.service import IntentService, IntentView
 from ling.domains.proactive.binding import target_fingerprint
 from ling.domains.proactive.service import ProactivityService
-from ling.domains.proactive.sources import REASON_INTENT_DUE
+from ling.domains.proactive.sources import REASON_INTENT_DUE, private_followup
 from ling.infra.memory_privacy import active_message, open_purge_exists
 from ling.infra.models import (
     ActivityRow,
@@ -23,6 +23,7 @@ from ling.infra.models import (
     ConsentRule,
     DeferredReply,
     IntentRow,
+    MemorySourceForgetMarker,
     Message,
     OutboxEvent,
     ProactiveOpportunity,
@@ -248,18 +249,34 @@ async def _reply(session: AsyncSession, actor: str, item: IntentView, now: datet
 
 async def speech_source_available(
     session: AsyncSession, row: ProactiveOpportunity, *, now: datetime | None = None,
+    hold_for_receipt: bool = False,
 ) -> bool:
     event_id = row.source_event_id or ""
     if row.reason_code != REASON_INTENT_DUE or not event_id.startswith("intent:"):
         return True
-    intent = await session.get(IntentRow, event_id.removeprefix("intent:"), populate_existing=True)
+    lock = {"read": True} if hold_for_receipt else None
+    intent = await session.get(
+        IntentRow, event_id.removeprefix("intent:"), populate_existing=True, with_for_update=lock,
+    )
     if not intent or intent.actor_id != row.actor_id:
+        return False
+    # Existing opportunities created before exact expiry binding can still
+    # have a longer lifetime than the original wish.
+    if private_followup(row) and (
+        intent.kind != "reach_out" or (intent.expires_at and intent.expires_at <= (now or utcnow()))
+    ):
         return False
     if _personal_contact(intent):
         if (not row.target_window_id or intent.window_id != row.target_window_id
                 or intent.subject_id != row.subject_id or intent.state != "handed_off"
                 or intent.handoff_ref != f"opportunity:{row.id}"):
             return False
+        if hold_for_receipt:
+            # Even when recall is off, the original permission and source
+            # must remain current through the Web receipt. Lock only IDs.
+            await session.scalar(select(ConsentRule.id).where(
+                ConsentRule.subject_id == row.subject_id, ConsentRule.scope == "proactive_contact",
+            ).with_for_update(read=True))
         if not await contact_grant_current(session, row, now or utcnow()):
             return False
         target = await session.scalar(select(Window).where(
@@ -274,20 +291,27 @@ async def speech_source_available(
         if intent.source_kind == "activity":
             from ling.domains.activity_sources import source_current
 
-            activity = await session.get(ActivityRow, (intent.source_ref or "").removeprefix("activity:"))
+            activity = await session.get(
+                ActivityRow, (intent.source_ref or "").removeprefix("activity:"),
+                populate_existing=True, with_for_update=lock,
+            )
             if (not activity or activity.actor_id != row.actor_id or not activity.intent_id
                     or not await source_current(session, activity)):
                 return False
-            intent = await session.get(IntentRow, activity.intent_id, populate_existing=True)
+            intent = await session.get(IntentRow, activity.intent_id, populate_existing=True, with_for_update=lock)
             if not intent or intent.window_id != target.id or intent.subject_id != row.subject_id:
                 return False
         if intent.source_kind == "message":
             prefix, _, mid = (intent.source_ref or "").partition(":")
-            return bool(prefix in {"msg", "message"} and mid and await session.scalar(select(Message.id).where(
+            if prefix not in {"msg", "message"} or not mid:
+                return False
+            source = select(Message.id).where(
                 Message.id == mid, Message.window_id == target.id, Message.role == "user",
                 Message.sender_subject_id == row.subject_id, Message.recovery_record_only.is_(False),
+                ~select(MemorySourceForgetMarker.message_id).where(MemorySourceForgetMarker.message_id == mid).exists(),
                 active_message(),
-            )))
+            )
+            return bool(await session.scalar(source.with_for_update(read=True) if hold_for_receipt else source))
     if row.kind == "public_link":
         from ling.kernel.im_share import share_text
 

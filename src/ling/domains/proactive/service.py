@@ -116,7 +116,7 @@ class ProactivityService:
         draft_text: str | None = None,
     ) -> OpportunityView | None:
         """登记一个主动机会。``dedupe_key`` 已存在时返回 None（不重复登记）。"""
-        from ling.domains.proactive.sources import REASON_SCHEDULE_CONTACT
+        from ling.domains.proactive.sources import REASON_SCHEDULE_CONTACT, private_followup
 
         if dedupe_key:
             existing = (
@@ -155,6 +155,10 @@ class ProactivityService:
             source_target_fingerprint=source_target_fingerprint,
             draft_text=draft_text,
         )
+        # A personal intention has its own expiry, including any time spent
+        # waiting. Handoff must not add the generic post-event grace period.
+        if best_until and private_followup(row):
+            row.expires_at = best_until
         self._session.add(row)
         await self._session.flush()
         return self._view(row)

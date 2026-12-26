@@ -14,6 +14,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from ling.contracts.v1 import TurnState
 from ling.domains.agenda.contacts import CONTACT_PLAN_REF
 from ling.domains.consent.service import ConsentService
+from ling.domains.delivery_keys import digest
 from ling.domains.evidence import EvidenceKind, activity_evidence_kind
 from ling.domains.identity.service import IdentityService
 from ling.domains.memory.experience import active_message
@@ -26,6 +27,7 @@ from ling.domains.proactive.sources import (
     REASON_COMMITMENT_DUE,
     REASON_SCHEDULE_CONTACT,
     Candidate,
+    private_followup,
 )
 from ling.domains.relationship.preferences import blocks_topic, preferences, share_pause
 from ling.infra.models import (
@@ -40,6 +42,7 @@ from ling.infra.models import (
     ProactiveOpportunity,
     RelationshipState,
     SpeakLeaseRow,
+    Subject,
     Turn,
     Window,
     WorldPlace,
@@ -50,6 +53,7 @@ from ling.kernel.activity_focus import current_view
 from ling.kernel.audience import AudienceSnapshot
 from ling.kernel.autonomy import make_situation_reader
 from ling.kernel.intent_handoff import contact_grant_current, speech_source_available
+from ling.kernel.proactive.conversation import pending_input, readable, unquoted, words
 from ling.kernel.scheduled_contact import (
     modern_contact_disabled,
     modern_contact_window_busy,
@@ -279,16 +283,27 @@ async def share_evidence(
     return item
 
 
-async def _share_context_now(session: AsyncSession, row: ProactiveOpportunity, item: ShareEvidence) -> ActivityDraftInput:
-    latest = await session.scalar(select(Message).where(
-        Message.window_id == row.target_window_id, Message.role == "user",
-        Message.sender_subject_id == row.subject_id, Message.recovery_record_only.is_(False),
-        active_message(),
-    ).order_by(Message.sequence.desc()).limit(1))
-
+async def _share_context_now(
+    session: AsyncSession, row: ProactiveOpportunity, item: ShareEvidence, *, persona: str | None, now: datetime,
+) -> ActivityDraftInput:
+    latest = None
+    if persona and not item.experience:
+        policy = await published_memory_policy(session)
+        person = await session.get(Subject, row.subject_id, populate_existing=True)
+        if (person and not person.merged_into and person.trust_level != "stranger"
+                and not policy.records_on_request and policy.max_injected_memories > 1):
+            # A hidden/retracted latest message leaves no recent topic. Never
+            # substitute an earlier conversation or read an attachment preview.
+            position = await session.scalar(select(Message.id).where(
+                Message.window_id == item.window.id, Message.role == "user",
+            ).order_by(Message.sequence.desc()).limit(1))
+            _, heard = readable(item.window, person, persona, now, policy)
+            latest = await words(session, unquoted(heard).where(Message.id == position))
 
     current = await current_view(session, actor=row.actor_id, window=item.window)
     refs = {"message_id": latest.id if latest else None, "activity_id": current.activity_id if current else None}
+    if latest:
+        refs["remark"] = digest([latest.id, latest.text])
     if item.experience:
         refs["experience"] = item.experience
     from ling.kernel.relationship_setting import background
@@ -306,7 +321,7 @@ async def _share_context_now(session: AsyncSession, row: ProactiveOpportunity, i
             "地点": item.place.name,
             "结束时间": str(item.activity.ended_at),
             "当时聊过": item.conversation[:240],
-            "最近的话题": latest.text[:240] if latest and not item.experience else None,
+            "最近的话题": latest.text[:240] if latest else None,
             "当前活动": current.attention.render() if current else None,
         },
     )
@@ -377,7 +392,7 @@ async def available_contact_continuation(
 
 async def activity_draft_context(
     session: AsyncSession, row: ProactiveOpportunity, *, now: datetime, policy: DialoguePolicy, timezone: str | None,
-    continuation: ContactContinuation | None = None,
+    continuation: ContactContinuation | None = None, persona: str | None = None, holding_floor: bool = False,
 ) -> ActivityDraftInput | ShareDecision:
     if not row.target_window_id:
         return ShareDecision("原会话目标已不可用", True)
@@ -404,8 +419,10 @@ async def activity_draft_context(
         item = await share_evidence(session, row, now=now)
         if item is None:
             return ShareDecision("共同经历或授权已不可用", True)
-        block = await share_decision(session, row, now=now, evidence=item)
-        inputs = await _share_context_now(session, row, item)
+        block = await share_decision(session, row, now=now, evidence=item, in_conversation=holding_floor)
+        if block:
+            return block
+        inputs = await _share_context_now(session, row, item, now=now, persona=persona)
     if block:
         return block
     if not policy.proactive_delivery_enabled:
@@ -416,9 +433,10 @@ async def activity_draft_context(
     )
     if not gate.allowed:
         return ShareDecision("；".join(gate.reasons))
-    if row.reason_code == REASON_SCHEDULE_CONTACT:
+    if row.reason_code == REASON_SCHEDULE_CONTACT or holding_floor:
         # Modern scheduled contacts separate choice and wording; stored legacy windows
-        # have no separate choice call, so they can receive only the shared material.
+        # have no separate choice call. Once a turn holds the speaking lease
+        # only recheck the references, without reading a new situation.
         return inputs
     # 每次想起这件事都重新看一眼自己的状态。感受只供这次选择，不作为发送许可或草稿失效条件。
     situation = await make_situation_reader(
@@ -478,6 +496,12 @@ async def share_decision(
         return ShareDecision("这次私聊已不再持有该联系动作")
     if (await share_pause(session, row.subject_id, now=now)).paused:
         return ShareDecision("用户已暂停主动分享")
+    if (
+        (not in_conversation or evidence is not None)
+        and (row.reason_code == REASON_ACTIVITY_DONE or private_followup(row))
+        and await pending_input(session, row.target_window_id or "", row.subject_id, now)
+    ):
+        return ShareDecision("原私聊有未读来信，暂缓联系")
     rules = await preferences(
         session, actor_id=row.actor_id, subject_id=row.subject_id, scope="private", active_only=True,
     )
@@ -516,7 +540,9 @@ async def share_decision(
             return ShareDecision("共同经历已不可用", True)
         topic += f" {item.place.name} {item.boundary_text}"
         if row.draft_text and not in_conversation:
-            expected = (await _share_context_now(session, row, item)).references
+            binding = await session.get(ProactiveDraftBinding, row.id, populate_existing=True)
+            persona = (binding.snapshot or {}).get("persona_id") if binding else None
+            expected = (await _share_context_now(session, row, item, now=now, persona=persona)).references
     else:
         return ShareDecision("用户已设定话题边界", True) if blocks_topic(topic, boundaries) else None
     if blocks_topic(topic, boundaries):

@@ -12,7 +12,12 @@ from typing import TYPE_CHECKING, Any
 from sqlalchemy import and_, delete, or_, select
 
 from ling.domains.delivery_keys import target_fingerprint
-from ling.domains.proactive.sources import REASON_ACTIVITY_DONE, RECONSIDER_AT_DUE
+from ling.domains.proactive.sources import (
+    CONTACT_DEFERRED,
+    REASON_ACTIVITY_DONE,
+    RECONSIDER_AT_DUE,
+    private_followup,
+)
 from ling.infra.models import ProactiveDraftBinding, ProactiveOpportunity, Window, utcnow
 
 if TYPE_CHECKING:
@@ -139,10 +144,15 @@ async def claim_draft(
         if not stale or binding.state in {"ready", "uncertain", "cancelled"}:
             return None
         if binding.state == "generating":
-            binding.state = "uncertain"
-            binding.updated_at = moment
-            await session.flush()
-            return None
+            # An abandoned tool-free choice is safe to resume. Once a
+            # speaking turn could have acted, keep the original uncertainty.
+            if private_followup(opportunity) and (binding.snapshot or {}).get("choosing") is True:
+                binding.state = "preparing"
+            else:
+                binding.state = "uncertain"
+                binding.updated_at = moment
+                await session.flush()
+                return None
         if binding.state != "preparing":
             return None
     token = secrets.token_hex(16)
@@ -194,10 +204,24 @@ async def begin_generation(
     binding.state = "generating"
     binding.target_window_id = target.id
     binding.snapshot = {**snapshot_metadata(snapshot), "target_fingerprint": expected_target}
+    if private_followup(opportunity):
+        binding.snapshot["choosing"] = True
     if activity_context is not None:
         binding.snapshot["activity_context"] = activity_context
     binding.updated_at = moment
     await session.flush()
+    return True
+
+
+async def begin_followup_turn(session: AsyncSession, *, claim: DraftClaim) -> bool:
+    """Fence out a delayed choice after a newer worker reclaimed it."""
+    row = await session.get(ProactiveOpportunity, claim.opportunity_id, with_for_update=True)
+    binding = await session.get(ProactiveDraftBinding, claim.opportunity_id, populate_existing=True)
+    if (not row or row.state != "drafting" or not binding or binding.claim_token != claim.token
+            or binding.state != "generating" or (binding.snapshot or {}).get("choosing") is not True):
+        return False
+    binding.snapshot = {key: value for key, value in (binding.snapshot or {}).items() if key != "choosing"}
+    binding.updated_at = utcnow()
     return True
 
 
@@ -228,6 +252,11 @@ async def finish_generation(
     binding = await session.get(ProactiveDraftBinding, claim.opportunity_id, populate_existing=True)
     if binding is None or binding.claim_token != claim.token or binding.state != "generating":
         return "lost"
+    if (text is None and reconsider_at is None and not (decline_reason or rejected)
+            and (binding.snapshot or {}).get("choosing") is True):
+        # A graceful worker shutdown can interrupt the same tool-free step
+        # as a crash. No outgoing turn was allowed to begin.
+        reconsider_at, defer_reason = moment, "主动联系判断中断，稍后重新评估"
     if (opportunity is None or opportunity.state != "drafting" or opportunity.draft_text is not None
             or _aware(opportunity.expires_at) <= _aware(moment)):
         binding.state = "cancelled"
@@ -241,7 +270,7 @@ async def finish_generation(
         opportunity.state = "candidate"
         if opportunity.reason_code != REASON_ACTIVITY_DONE:
             opportunity.last_gate_at, opportunity.last_gate_allowed = moment, False
-            opportunity.last_gate_reasons = [defer_reason or "角色选择稍后再考虑联系"]
+            opportunity.last_gate_reasons = [defer_reason or CONTACT_DEFERRED]
             context = (binding.snapshot or {}).get("activity_context") or {}
             if defer_reason is None and "invitation_remark" in context:
                 # This is her decision, not the scheduler's next retry. Keep
