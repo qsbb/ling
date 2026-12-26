@@ -3687,6 +3687,44 @@ class ScheduleRecurrenceExceptionRow(Base):
     end_minute: Mapped[int | None] = mapped_column(Integer)
 
 
+class ScheduleCalendarChangeRow(Base):
+    """A confirmed edit to one calendar, or the receipt for a repeated notice.
+
+    The ordered edits retain the template and exceptions as they were known at
+    the time. A new school term never rewrites the history of the previous one.
+    """
+
+    __tablename__ = "schedule_calendar_changes"
+    __table_args__ = (
+        Index(
+            "uq_calendar_change_revision", "actor_id", "schedule_id", "revision",
+            unique=True, postgresql_where=sa.text("action <> 'replay'"),
+        ),
+        UniqueConstraint("actor_id", "schedule_id", "notice_id", name="uq_calendar_notice"),
+        CheckConstraint("revision > 0", name="ck_calendar_change_revision"),
+        _in_check(
+            "action", ("save", "cancel", "adjust", "restore", "replay"),
+            name="ck_calendar_change_action",
+        ),
+        CheckConstraint(
+            "(adjustment_id IS NOT NULL) = (action IN ('adjust', 'restore', 'replay'))",
+            name="ck_calendar_change_adjustment",
+        ),
+    )
+
+    actor_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    request_key: Mapped[str] = mapped_column(String(36), primary_key=True)
+    request_hash: Mapped[str] = mapped_column(String(64))
+    subject_id: Mapped[str] = mapped_column(String(64))
+    schedule_id: Mapped[str] = mapped_column(String(64))
+    revision: Mapped[int] = mapped_column(Integer)
+    action: Mapped[str] = mapped_column(String(16))
+    adjustment_id: Mapped[str | None] = mapped_column(String(64))
+    notice_id: Mapped[str | None] = mapped_column(String(120))
+    payload: Mapped[dict] = mapped_column(JSONB)
+    effective_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
 class ScheduleSegmentRow(Base, TimestampMixin):
     """日程时间轴上的一个段（大块 / 小时 / 分钟）。
 
@@ -4088,6 +4126,7 @@ __all__ = [
     "DreamReportRow",
     "ScheduleChangeRequestRow",
     "ScheduleIntentionRow",
+    "ScheduleCalendarChangeRow",
     "ScheduleRecurrenceExceptionRow",
     "ScheduleRecurrenceRuleRow",
     "ScheduleSegmentRow",
