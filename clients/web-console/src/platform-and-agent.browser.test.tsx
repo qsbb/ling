@@ -49,6 +49,13 @@ it('keeps account and agent sending separate on desktop and phone', async () => 
                 id: 'user_test', role: 'owner', subject_id: 'subj_test', display_name: '测试', username: 'test',
               } } });
           }
+          if (path === '/v1/dashboard') {
+            return route.fulfill({json: {schema_version:'v1', generated_at:'2026-01-12T09:00:00Z',
+              timezone:'Asia/Shanghai', sections:{}}});
+          }
+          if (new URL(page.url()).pathname === '/world' && method === 'GET') {
+            return route.fulfill({status:503, json:{error:{code:'unavailable', message:'生活记录暂不可用'}}});
+          }
           if (path === '/v1/sessions' && method === 'GET') {
             if (new URL(page.url()).pathname === '/chat') {
               agentListStarted();
@@ -122,6 +129,27 @@ it('keeps account and agent sending separate on desktop and phone', async () => 
         ]);
         await page.goto(`http://127.0.0.1:${address.port}/s/win_web?message=msg_old`);
         await page.waitForURL('**/chat/win_web?message=msg_old');
+        // A platform group is the first (most recent) entry in the mixed session list.
+        for (const [path, label] of [['/dashboard', '去聊天'], ['/world', '返回对话'], ['/unknown', '回到聊天']] as const) {
+          await page.goto(`http://127.0.0.1:${address.port}${path}`);
+          if (path === '/dashboard') {
+            await page.getByRole('button', {name:'查看今天'}).click();
+            await page.locator('.room-overview[data-mode=compact]').waitFor();
+          }
+          await page.getByRole('button', {name:label, exact:true}).click();
+          await expect.poll(() => new URL(page.url()).pathname).toBe('/chat/win_web');
+          await agentInput.waitFor();
+          expect(await platformInput.count()).toBe(0);
+          if (path === '/dashboard') {
+            await agentInput.fill('刚从小屋过来');
+            await agentInput.press('Enter');
+            await expect.poll(() => requests.at(-1)).toEqual({
+              path:'/v1/sessions/win_web/turns', text:'刚从小屋过来',
+            });
+          }
+        }
+        expect(created).toEqual([]);
+        expect(requests).toHaveLength(3);
       } finally {
         await context.close();
       }

@@ -36,6 +36,9 @@ import { legacyRedirectTarget, navigate, routePath, useRoute, type Route } from 
 import { liveStatus } from './live';
 import type { AuthResponse, UserInfo } from './types';
 
+// Generic chat buttons always talk to Ling. The platform inbox can send as the connected account.
+const webChat = routePath({ name: 'agentChat', sessionId: null });
+
 type AuthState =
   | { status: 'loading' }
   | { status: 'anonymous' }
@@ -57,7 +60,7 @@ export function mainPage(props: MainPageProps): ReactElement {
   const { route, user, sidebarOpen, onCloseSidebar, onTestMode, onUserChange, onLogout, onGo } = props;
   const goSystem = () => onGo(user.role === 'owner' || user.role === 'admin' ? '/logs' : '/settings');
   const goSettings = () => onGo(routePath({ name: 'settings' }));
-  const goChat = () => onGo(routePath({ name: 'chat', sessionId: null }));
+  const goChat = () => onGo(webChat);
 
   switch (route.name) {
     case 'dashboard':
@@ -185,7 +188,7 @@ function ForbiddenPage({
           <button type="button" className="button button--primary" onClick={() => onGo(routePath({ name: 'dashboard' }))}>
             回到总览
           </button>
-          <button type="button" className="button button--ghost" onClick={() => onGo(routePath({ name: 'chat', sessionId: null }))}>
+          <button type="button" className="button button--ghost" onClick={() => onGo(webChat)}>
             回到聊天
           </button>
         </div>
@@ -223,7 +226,7 @@ export function NotFoundPage({
           <button
             type="button"
             className="button button--ghost"
-            onClick={() => onGo(routePath({ name: 'chat', sessionId: null }))}
+            onClick={() => onGo(webChat)}
           >
             回到聊天
           </button>
@@ -489,7 +492,7 @@ export function AppShell({
         </button>
         <button type="button" className="ghost-button app-header__chat"
           data-testid="agent-chat-entry"
-          onClick={() => onGo(routePath({ name: 'agentChat', sessionId: null }))}>
+          onClick={() => onGo(webChat)}>
           聊天
         </button>
         <div className="app-header__spacer" />
