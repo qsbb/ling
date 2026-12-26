@@ -556,10 +556,18 @@ class WindowsSurface:
             else:
 
                 def focused() -> bool:
-                    return node.has_keyboard_focus() and public(node.element_info) and current()
+                    # The same foreground window may now be composing or may
+                    # have replaced the editor between two character events.
+                    try:
+                        return (
+                            node.has_keyboard_focus()
+                            and stable_id(win, node) == action.target_ref
+                            and not composing(node.element_info)
+                            and current()
+                        )
+                    except Unavailable:
+                        return False
 
-                if not focused() or composing(node.element_info):
-                    raise NotCalled
                 self.native.keys(win.hwnd, action, focused)
         return self._verify(scene, watch, action, allowed)
 

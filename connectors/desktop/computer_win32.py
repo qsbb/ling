@@ -250,22 +250,32 @@ class Native:
             raise Partial
 
     def keys(self, handle: int, action: c.Edit | c.Key, allowed: Callable[[], bool]):
-        if not self.ready_for_input(handle) or not allowed():
-            raise NotCalled
         if isinstance(action, c.Key):
+            if not allowed() or not self.ready_for_input(handle):
+                raise NotCalled
             codes = [VK[k] for k in action.key.split("+")]
             self._keys([(key_event(k), key_event(k, up=True)) for k in codes])
             return
         if not action.text or any(ord(char) < 32 for char in action.text):
             raise NotCalled
-        for char in action.text:
-            if not self.ready_for_input(handle) or not allowed():
-                raise Partial
-            # Unicode input, no system clipboard or automatic Enter.
+        for index, char in enumerate(action.text):
+            if not allowed() or not self.ready_for_input(handle):
+                if index:
+                    raise Partial
+                raise NotCalled
+            # Keep both UTF-16 units of a supplementary character in a single
+            # SendInput call. The next character needs a new focus / IME check.
             raw = char.encode("utf-16-le")
+            events: list[_Input] = []
             for start in range(0, len(raw), 2):
                 unit = int.from_bytes(raw[start : start + 2], "little")
-                self._keys([(key_event(0, scan=unit), key_event(0, scan=unit, up=True))])
+                events.extend((key_event(0, scan=unit), key_event(0, scan=unit, up=True)))
+            sent = self._send(events)
+            if sent != len(events):
+                # Never complete a partially inserted character in a new focus.
+                if sent % 2:
+                    self._send([events[sent]])
+                raise Partial
 
     def pointer(
         self,

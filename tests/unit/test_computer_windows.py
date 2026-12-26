@@ -6,7 +6,8 @@ import sys
 from types import SimpleNamespace
 
 import pytest
-from connectors.desktop.computer_surface import NotCalled, Unavailable
+from connectors.desktop.computer_surface import NotCalled, Partial, Unavailable
+from connectors.desktop.computer_win32 import Native
 from connectors.desktop.computer_windows import (
     Window,
     WindowsSurface,
@@ -211,3 +212,56 @@ def test_innermost_dialog_wins_but_ambiguous_or_closing_dialog_stops():
     inner.is_visible = iter((True, True, False)).__next__
     with pytest.raises(Unavailable):
         controls(window_node(1, outer))
+
+
+@pytest.mark.parametrize("event", ["composition", "replaced", "focus", "complete"])
+def test_typing_rechecks_the_editor_between_characters(editor, event):
+    surface, node, watch, original = editor
+    surface.fixed = None
+    watch = watch.model_copy(update={"mode": "operate", "check": "review", "value": None})
+    before = surface.capture(watch)
+    typing = c.Edit(kind="type_text", target_ref=original.target_ref, text="东岸")
+    sent = []
+
+    def input_events(events):
+        down, up = events
+        assert (down.body.key.flags, up.body.key.flags) == (4, 6)
+        char = chr(down.body.key.scan)
+        sent.append(char)
+        node.iface_value.CurrentValue += char
+        if event == "composition":
+            node.composing = True
+        if event == "replaced":
+            # A same-named control can take over before the next character.
+            node.element_info.runtime_id = (14, 8)
+        if event == "focus":
+            node.focused = False
+        return len(events)
+
+    surface.native._send = input_events
+    surface.native.keys = Native.keys.__get__(surface.native)
+    if event == "complete":
+        surface.execute(before, typing, watch, lambda: True)
+        assert sent == ["东", "岸"]
+        return
+    with pytest.raises(Partial):
+        surface.execute(before, typing, watch, lambda: True)
+    assert sent == ["东"]
+
+
+@pytest.mark.parametrize("accepted", [0, 1, 2, 3, 4])
+def test_unicode_pair_is_one_submission_and_only_a_missing_release_is_repaired(accepted):
+    native = object.__new__(Native)
+    native.ready_for_input = lambda _handle: True
+    calls = []
+
+    def send(events):
+        calls.append([(e.body.key.scan, e.body.key.flags) for e in events])
+        return accepted if len(calls) == 1 else len(events)
+
+    native._send = send
+    action = c.Edit(kind="type_text", target_ref="t", text="🌙西")
+    with pytest.raises(Partial):
+        native.keys(4, action, lambda: not calls)
+    expected = [(0xD83C, 4), (0xD83C, 6), (0xDF19, 4), (0xDF19, 6)]
+    assert calls == [expected] + ([[expected[accepted]]] if accepted in (1, 3) else [])
