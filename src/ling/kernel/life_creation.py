@@ -242,6 +242,15 @@ def shorter_start(draft: dict, excerpt: str) -> dict | None:
     return {"ref": draft["ref"], "digest": draft["digest"], "start": starts[0], "end": starts[0] + len(head)}
 
 
+def _current_excerpt(view: dict) -> bool:
+    latest = view.get("已读回的最新稿")
+    hint = (view.get("上一步观察") or {}).get("excerpt_hint")
+    return bool(
+        hint and latest and not view.get("动笔决定")
+        and hint["ref"] == latest["ref"] and hint["digest"] == latest["digest"]
+    )
+
+
 def writing_view(view: dict) -> dict:
     """Keep the original snapshot intact for authorization and commit checks."""
     packet = {
@@ -258,8 +267,7 @@ def writing_view(view: dict) -> dict:
         packet["上一步观察"] = {"未新增版本": "与已保存的全文相同", "稿号": previous["duplicate"]}
     elif hint := previous.get("excerpt_hint"):
         packet.pop("上一步观察", None)
-        if (not view.get("动笔决定") and latest and hint["ref"] == latest["ref"]
-                and hint["digest"] == latest["digest"]):
+        if _current_excerpt(view):
             packet["上一步观察"] = {
                 "error": previous["error"] + "。如果下方短引文正是你想改的起点，可以用它重新选择。原稿未改动。",
                 "可核对的起点": {"ref": latest["ref"], "target": latest["body"][hint["start"]:hint["end"]]},
@@ -292,11 +300,15 @@ def writing_prompt(view: dict) -> str:
         rules.append("你上次选的回看时间已到。" if previous["已经到时"] else "还没到你上次选的回看时间。")
     latest = view.get("已读回的最新稿")
     if latest:
-        rules.append(
-            f"你现在已经读回第 {latest['ref']} 号稿。授权材料是最初的灵感，便笺是你当时的想法。"
-            "其中的明天、隔天都相对写下它时而言。今天读完全文，想怎样处理这一版？"
-            "文字效果由你自己判断。check 仅用来逐字查找，ref 是稿号，text 填要找的原句。"
-        )
+        review = f"你现在已经读回第 {latest['ref']} 号稿。授权材料是最初的灵感，"
+        if view.get("本稿动笔时的打算"):
+            review += (
+                "本稿动笔时的打算记录了这一版已经试过的写法。现在从头读完全文，看看前后是否连贯，"
+                "实际读起来和当初想要的感觉有什么异同。你愿意留下这一版吗？再动笔的话，有什么值得改？"
+            )
+        else:
+            review += "便笺是你当时的想法。其中的明天、隔天都相对写下它时而言。今天读完全文，想怎样处理这一版？"
+        rules.append(review + "文字效果由你自己判断。check 仅用来逐字查找，ref 是稿号，text 填要找的原句。")
         if (view.get("上一步观察") or {}).get("duplicate") == latest["ref"]:
             rules.append(
                 f"上次写的内容和第 {latest['ref']} 号稿完全相同，仍保留这版，没增加新稿。"
@@ -308,10 +320,10 @@ def writing_prompt(view: dict) -> str:
             write["step"] = steps[0]
             rules.append("分稿时 step 从可写步骤中选一个编号（" + "、".join(steps) + "）。")
         example = json.dumps(write, separators=(",", ":"))
-        rules.append(
-            ("要改写或续稿" if latest else "想开始写这一稿") + f"用 {example}，可加 note 留下你想怎么写。"
-            "一篇作品可以直接动笔，反复修改。每一版都会独立保存，隔天可以读回全文。"
-        )
+        instruction = ("要改写或续稿" if latest else "想开始写这一稿") + f"用 {example}，可加 note 留下你想怎么写。"
+        if not view.get("本稿动笔时的打算"):
+            instruction += "一篇作品可以直接动笔，反复修改。每一版都会独立保存，隔天可以读回全文。"
+        rules.append(instruction)
         if latest:
             rules.append(
                 f"只想改结尾，可在 write 里加 ref={latest['ref']} 和 target。"
@@ -331,6 +343,11 @@ def writing_prompt(view: dict) -> str:
         '想再等等用 {"action":"wait","until":"未来的带时区 ISO 时间"}，可以用 note 给自己留个理由。'
         '放下用 {"action":"stop"}。需要补充时可用 ask 和 text 留问题。'
     )
+    if "write" in view["动作"] and _current_excerpt(view):
+        rules.append(
+            "若要从上一步的「可核对的起点」改写，选择 write，把给出的 ref 和 target 原样填回即可。"
+            "target 只用来定位，后面不用再接上原文。也可以另选起点或改主意。"
+        )
     return "\n".join(rules)
 
 

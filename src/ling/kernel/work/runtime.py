@@ -174,7 +174,14 @@ async def snapshot(db, w, now, settings, offers, commission: Commission):
             view["立项时间"] = w.created_at.astimezone(zone).isoformat()
             view["最新稿保存时间"] = last.at.astimezone(zone).isoformat()
         if p.get("note") and p.get("note_at"):
-            view["便笺写于"] = datetime.fromisoformat(p["note_at"]).astimezone(zone).isoformat()
+            noted = datetime.fromisoformat(p["note_at"]).astimezone(zone).isoformat()
+            if (p.get("draft_request") or {}).get("note") == p["note"]:
+                view.pop("便笺")
+                view["动笔决定写于"] = noted
+            elif last and p.get("note_for") == last.seq:
+                view["本稿动笔时的打算"] = {"稿号": last.seq, "写于": noted, "内容": view.pop("便笺")}
+            else:
+                view["便笺写于"] = noted
         # A retry or a manual resume need not coincide with the author's chosen time.
         previous_wait = await db.scalar(recent.where(WorkEvent.kind == "wait").limit(1))
         if (previous_wait and previous_wait.data.get("revisit_at")
@@ -508,7 +515,7 @@ async def apply(db, w, a, d, now, view):
             update_progress(w, draft_request=request)
             record(db, w, "draft_requested", {"step": d.step}).at = now
             if d.note:
-                update_progress(w, note=d.note, note_at=now.isoformat())
+                update_progress(w, note=d.note, note_at=now.isoformat(), note_for=None)
             return
         ensure(d.text)
         fp = digest(d.text)
@@ -544,6 +551,9 @@ async def apply(db, w, a, d, now, view):
         if d.step:
             await children.invalidate(db, w)
         update_progress(w, latest=ev.seq, verified=None, discrepancies=[])
+        if (view.get("动笔决定") or {}).get("note"):
+            # Bind the intention only after reading back a genuinely new draft.
+            update_progress(w, note_for=ev.seq)
         observe(w, {"saved": ev.seq, "digest": fp})
         await experience(db, w, a, now, "已保存并逐字读回一版文字", ev)
     elif d.action in {"read", "check", "submit"}:
@@ -642,7 +652,8 @@ async def apply(db, w, a, d, now, view):
     if w.revision == a.revision:
         await plan.rotate(db, w, view["其他可做的事"])
     if d.note and w.revision == a.revision:
-        update_progress(w, note=d.note, **({"note_at": now.isoformat()} if view.get("私人创作") else {}))
+        dates = {"note_at": now.isoformat(), "note_for": None} if view.get("私人创作") else {}
+        update_progress(w, note=d.note, **dates)
 
 
 async def private_draft_current(db, w, view):

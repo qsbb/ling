@@ -447,6 +447,7 @@ async def test_private_writing_turn_is_prose_only_and_has_its_own_receipt(logged
     settings = worker.get_settings()
     await _choose(logged_in, route, {"action": "work", "ref": "m1"})
     work = await _one_work()
+    began = route.now
     choice = Model(dict(action="write", note=NOTE))
     assert await advance(settings, choice, clock=lambda: route.now)
     proposed = await get(logged_in, work.id)
@@ -463,6 +464,9 @@ async def test_private_writing_turn_is_prose_only_and_has_its_own_receipt(logged
             await recheck_authorization()
             packet = json.loads(messages[-1].content)
             assert "动作" not in packet and IDEA in str(packet) and NOTE in str(packet)
+            assert packet["动笔决定"]["note"] == NOTE and str(packet).count(NOTE) == 1
+            assert "便笺" not in packet and "本稿动笔时的打算" not in packet
+            assert packet["动笔决定写于"] == began.astimezone(ZoneInfo(TZ)).isoformat()
             sent.append(packet)
             yield ModelChunk(delta=text[:16]), StreamOutcome()
             if outcome == "withdrawn":
@@ -488,9 +492,23 @@ async def test_private_writing_turn_is_prose_only_and_has_its_own_receipt(logged
         assert history.count("lost_decision") == int(outcome == "lost_claim")
         ref = (await get(logged_in, work.id))["latest"]
         assert (await get(logged_in, work.id, f"/artifacts/{ref}"))["body"] == text
+        if outcome == "ok":
+            # A note left after actually reading the draft can have identical text.
+            due = route.now + timedelta(hours=1)
+            pause = Model(dict(action="wait", until=due.isoformat(), note=NOTE))
+            assert await advance(settings, pause, clock=lambda: route.now)
+            assert "便笺" not in pause.inputs[0]
+            assert pause.inputs[0]["本稿动笔时的打算"] == {
+                "稿号": ref, "写于": began.astimezone(ZoneInfo(TZ)).isoformat(), "内容": NOTE,
+            }
+            route.now = due
         review = Model(dict(action="submit", ref=ref, note="保留原文中的引号与换行"))
         assert await advance(settings, review, clock=lambda: route.now)
         assert review.inputs[0]["已读回的最新稿"]["body"] == text
+        if outcome == "ok":
+            assert "本稿动笔时的打算" not in review.inputs[0] and review.inputs[0]["便笺"] == NOTE
+        else:
+            assert review.inputs[0]["本稿动笔时的打算"]["稿号"] == ref and "便笺" not in review.inputs[0]
         assert (await _one_work()).state == "completed"
     else:
         assert work.state == ("blocked" if outcome in {"withdrawn", "not_sent"} else "ready")
@@ -679,6 +697,7 @@ async def test_rewrite_only_the_chosen_ending_of_a_verified_private_draft(logged
         retry = Model({**change, "target": FIRST[:-1]})
         assert await advance(settings, retry, clock=lambda: route.now)
         assert retry.inputs[0]["上一步观察"]["可核对的起点"] == {"ref": base, "target": FIRST[:-1]}
+        assert "可核对的起点" in retry.rules[0] and "原样填回" in retry.rules[0]
         event = (await get(logged_in, work.id, "/events"))[-1]
     if case == "third":
         assert event["kind"] == "invalid"
@@ -702,6 +721,7 @@ async def test_rewrite_only_the_chosen_ending_of_a_verified_private_draft(logged
             assert retry.inputs[0]["上一步观察"]["可核对的起点"] == {"ref": base, "target": FIRST[:-1]}
         else:
             assert "可核对的起点" not in retry.inputs[0]["上一步观察"]
+            assert "可核对的起点" not in retry.rules[0]
         assert (await _one_work()).state == "completed"
         return
     assert event["kind"] == "draft_requested"
