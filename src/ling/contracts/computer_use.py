@@ -448,6 +448,11 @@ Choice = Annotated[
 ]
 
 
+# An explicit document role is required to cite its value after navigation.
+# A plain Document with no offered actions might still be a writable editor.
+READ_ONLY_DOCUMENT = "ReadOnlyDocument"
+
+
 class Target(Strict):
     target_ref: Ref
     state_ref: Ref

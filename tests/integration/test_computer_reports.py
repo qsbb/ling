@@ -407,3 +407,108 @@ async def test_review_records_receipt_before_the_answer_and_marks_partial_data(l
             <= called[0]
             <= datetime.fromisoformat(row["updated_at"])
         )
+
+
+class Bulletins(Timetables):
+    body = EAST
+    role = "ReadOnlyDocument"
+
+    def capture(self, watch):
+        scene = super().capture(watch)
+        if not self.calls:
+            scene.targets[0] = scene.targets[0].model_copy(
+                update={"role": self.role, "value": self.body, "name": "时刻正文"}
+            )
+        return scene
+
+
+@pytest.mark.parametrize("confirm", [False, True])
+async def test_prior_read_only_document_is_quoted_verbatim_only_in_the_requested_review(
+    logged_in, tmp_path, confirm
+):
+    model = Scripted()
+    model.choices = [NEXT, {**REPORT, "sources": ["p4", "v1"]}]
+    async with linked(logged_in, Bulletins(), tmp_path, model, frames=True) as (wire, sock):
+        await wire.grant(mode="operate", confirm_input=confirm)
+        run = await start(wire)
+        if confirm:
+            step = await done(wire, run)
+            assert step["reason"] == "input"
+            response = await wire.command(step, "approve", decision_id=step["decision"]["id"])
+            assert response.is_success, response.text
+        result = await done(wire, run)
+        assert result["reason"] == "review" and not sock.images
+        assert checked_sources(result) == [
+            dict(step="previous", field="value", text=EAST),
+            dict(step="current", field="value", text=WEST),
+        ]
+        body = json.loads(model.requests[-1]["messages"][-1].content)
+        prior = body["上一步读到的原文（只可引用）"]
+        assert prior["p1"] == "时刻正文" and prior["p4"] == {"控件": "p1", "正文": EAST}
+        assert body["本次读到的原文"]["v1"] == {"控件": "notice", "正文": WEST}
+        assert EAST not in str(body["可操作的控件"])
+        assert EAST not in str(await wire.status())
+
+
+@pytest.mark.parametrize("case", ["changed", "now_writable", "legacy", "edit", "ordinary"])
+async def test_unseen_or_unrequested_document_never_follows_the_page_turn(
+    logged_in, tmp_path, case
+):
+    surface = Bulletins()
+    model = Scripted()
+    if case in ("legacy", "edit"):
+        surface.role = "Document" if case == "legacy" else "Edit"
+    model.choices = [
+        NEXT,
+        dict(kind="finish") if case == "ordinary" else {**REPORT, "sources": ["p4", "v1"]},
+    ]
+    async with linked(logged_in, surface, tmp_path, model, frames=True) as (wire, _):
+        await wire.grant(mode="operate", confirm_input=True)
+        run = await wire.start(
+            goal=GOAL, value=None, check="review", review_sources=case != "ordinary"
+        )
+        step = await done(wire, run)
+        assert step["reason"] == "input" and EAST in str(model.requests[0]["messages"])
+        if case == "changed":
+            surface.body = "批准以前模型没有读过的另一段正文"
+        if case == "now_writable":
+            surface.role = "Document"
+        assert (await wire.command(step, "approve", decision_id=step["decision"]["id"])).is_success
+        result = await done(wire, run)
+        assert len(model.requests) == 2
+        if case == "ordinary":
+            assert result["reason"] == "review" and not result["decision"]["report"]
+        else:
+            assert result["state"] == "paused" and not result["decision"]
+        for text in (EAST, surface.body):
+            assert text not in str(model.requests[-1]["messages"]) and text not in str(result)
+
+
+async def test_document_reference_never_becomes_an_invokable_button_on_the_new_page(
+    logged_in, tmp_path
+):
+    class Collision(Bulletins):
+        def capture(self, watch):
+            scene = super().capture(watch)
+            if self.calls:
+                scene.targets.append(
+                    c.Target(
+                        target_ref="p4",
+                        state_ref="exit",
+                        role="Button",
+                        name="离开",
+                        actions=["invoke"],
+                    )
+                )
+            return scene
+
+    model = Scripted()
+    model.choices = [NEXT, dict(kind="invoke", target_ref="p4")]
+    surface = Collision()
+    async with linked(logged_in, surface, tmp_path, model, frames=True) as (wire, _):
+        await wire.grant(mode="operate")
+        result = await done(wire, await start(wire))
+        assert result["reason"] == "model_failed" and surface.calls == 1
+        data = json.loads(model.requests[-1]["messages"][-1].content)
+        assert data["上一步读到的原文（只可引用）"]["p4"]["正文"] == EAST
+        assert all(t["target_ref"] != "p4" for t in data["可操作的控件"])

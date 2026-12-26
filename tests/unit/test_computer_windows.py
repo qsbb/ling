@@ -408,3 +408,31 @@ def test_field_disabled_immediately_before_input_keeps_its_original_text(editor)
     with pytest.raises(NotCalled):
         surface.execute(before, action, watch, lambda: True)
     assert not node.written and node.iface_value.CurrentValue == "原稿"
+
+
+@pytest.mark.parametrize("flag", [True, -1, False, None, "true", "changes", "error"])
+def test_only_known_read_only_documents_are_identified_as_quotable_after_navigation(editor, flag):
+    surface, node, watch, _ = editor
+    watch = share_window(surface, watch, "read")
+    node.element_info.control_type = "Document"
+
+    class Body:
+        count = 0
+        CurrentValue = "闭馆期间请走东门"
+
+        @property
+        def CurrentIsReadOnly(self):
+            self.count += 1
+            if flag == "error":
+                raise RuntimeError
+            if flag == "changes":
+                return self.count == 1
+            return flag
+
+    node.iface_value = Body()
+    (item,) = surface.capture(watch).message(watch, 1)[0].targets
+    assert item.value == Body.CurrentValue and item.actions == []
+    assert item.role == ("ReadOnlyDocument" if flag in (True, -1) else "Document")
+    node.element_info.control_type = "Edit"
+    node.iface_value = Body()
+    assert surface.capture(watch).targets[0].role == "Edit"

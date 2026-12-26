@@ -150,6 +150,16 @@ def composing(info) -> bool:
     return bool(editor.GetActiveComposition())
 
 
+def _writable(interface) -> bool | None:
+    """Absence of a write permission is not evidence of a read-only document."""
+    try:
+        flag = interface.CurrentIsReadOnly
+    except Exception:
+        return None
+    # UIA BOOL can arrive as a Python bool or a signed integer.
+    return flag == 0 if isinstance(flag, int) and flag in (-1, 0, 1) else None
+
+
 def value_access(node):
     """Return the UIA value interface and whether the editor permits text input."""
     if node.element_info.control_type not in {"Edit", "Document"}:
@@ -163,20 +173,18 @@ def value_access(node):
 
         # Editors without ValuePattern may still take ordinary keyboard input.
         return None, isinstance(exc, NoPatternInterfaceError)
-    try:
-        # UIA BOOL can arrive as a Python bool or a signed integer.
-        read_only = interface.CurrentIsReadOnly
-        return interface, isinstance(read_only, int) and read_only == 0
-    except Exception:
-        return interface, False
+    return interface, _writable(interface)
 
 
-def value_of(node, *, allow_read_only: bool = False) -> tuple[str | None, bool]:
+def value_of(node, *, allow_read_only: bool = False) -> tuple[str | None, bool | None]:
     interface, writable = value_access(node)
     if interface is not None and (writable or allow_read_only):
         try:
             value = interface.CurrentValue
             if isinstance(value, str):
+                if writable is False and _writable(interface) is not False:
+                    # A change during capture gives no authority to write or cite it later.
+                    return value, None
                 return value, writable
         except Exception:
             pass
@@ -469,13 +477,16 @@ class WindowsSurface:
                     if self.fixed
                     else signature(doc, key, info.name, text, enabled, focused)
                 )
+                role = info.control_type
+                if not self.fixed and role == "Document" and text and writable is False:
+                    role = c.READ_ONLY_DOCUMENT
                 # Fixed-field readback is local. Do not send the original manuscript to a model.
                 scene.targets.append(
                     c.Target.model_validate(
                         dict(
                             target_ref=key,
                             state_ref=state,
-                            role=info.control_type,
+                            role=role,
                             name=name,
                             value="" if self.fixed else display(text, 1024, scene=scene),
                             focused=focused,

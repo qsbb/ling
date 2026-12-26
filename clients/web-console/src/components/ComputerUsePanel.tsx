@@ -198,7 +198,7 @@ function StartForm({ grants, busy, start }: {
       <label><input type="checkbox" disabled={busy} checked={reviewSources}
         onChange={e => setReviewSources(e.target.checked)} />验收时附上界面原文和判断</label>
       {reviewSources && <span className="desktop-card__note">
-        选中的控件文字会在任务详情中显示。暂停、结束任务或收回授权后清除。
+        翻页时，行动模型可以对照上一步的控件名称和只读文档正文。选中的原文只在任务详情中显示，暂停、结束或收回授权后清除。
       </span>}
     </div>}
     <label className="desktop-field"><span className="desktop-field__label">目标</span>

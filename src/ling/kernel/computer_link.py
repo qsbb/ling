@@ -515,13 +515,15 @@ class Link:
                 ):
                     run.decision = {
                         **run.decision,
-                        "labels": computer_context.label_stamp(self.box, run.decision["id"], obs),
+                        "labels": computer_context.label_stamp(
+                            self.box, run.decision["id"], obs, review=cu.wants_sources(run)
+                        ),
                     }
                 return self.release()
             only_target = bool(approval)
             if approval and approval.get("labels"):
                 only_target = approval["labels"] != computer_context.label_stamp(
-                    self.box, approval["id"], obs
+                    self.box, approval["id"], obs, review=cu.wants_sources(run)
                 )
             self.previous = computer_context.Previous.prepare(
                 message,
@@ -529,6 +531,7 @@ class Link:
                 grant.policy["action_model"],
                 [controller.description(k) for k in controller.options(grant, obs, run)],
                 only_target=only_target,
+                review=cu.wants_sources(run),
                 received_at=self.received_at,
             )
             self.stage = "prepared"

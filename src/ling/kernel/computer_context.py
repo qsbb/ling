@@ -62,11 +62,22 @@ def after_picture(payload: dict[str, Any], offered: list[str]) -> None:
     )
 
 
-def label_stamp(box, decision_id: str, obs: c.Observation) -> str | None:
-    """Check only whether the same labels were offered. This never authorizes an input."""
+def _document(target: c.Target) -> bool:
+    return (
+        target.role == c.READ_ONLY_DOCUMENT
+        and not {"set_value", "type_text"}.intersection(target.actions)
+        and bool(target.value.strip())
+    )
+
+
+def label_stamp(box, decision_id: str, obs: c.Observation, *, review: bool) -> str | None:
+    """Check whether the same sources were offered. This never authorizes an input."""
     if obs.frame:
         return None
-    fields = [t.model_dump(exclude={"state_ref", "value"}) for t in obs.targets]
+    fields = [
+        t.model_dump(exclude={"state_ref"} if review and _document(t) else {"state_ref", "value"})
+        for t in obs.targets
+    ]
     return box.computer_label(json.dumps(["controls", decision_id, fields]).encode())
 
 
@@ -81,6 +92,7 @@ class Previous:
     received_at: datetime
     truncated: bool
     labels: list[dict[str, Any]]
+    documents: dict[str, str]
     action: dict[str, str]
     options: list[str]
 
@@ -93,14 +105,16 @@ class Previous:
         options: list[str],
         *,
         only_target: bool,
+        review: bool,
         received_at: datetime,
     ) -> Previous | None:
-        # Never collect a screenshot, device identifier, editor content, selected
-        # manuscript, key sequence or typed text. A title and a button click suffice.
+        # Carry no screenshot, device identifier, editable value, manuscript or keystroke.
+        # A document excerpt stays separate from the ordinary action history.
         action = step.action
         if obs.frame or not isinstance(action, c.Invoke):
             return None
         labels = []
+        documents = {}
         chosen = None
         for i, item in enumerate(obs.targets, 1):
             # A confirmation can arrive after the surrounding window changed.
@@ -111,6 +125,10 @@ class Previous:
             label["target_ref"] = f"p{i}"
             if item.target_ref == action.target_ref:
                 chosen = label["target_ref"]
+            if review and not only_target and _document(item):
+                # Number the values after the names, within the same non-actionable namespace.
+                label["value_ref"] = f"p{len(obs.targets) + i}"
+                documents[label["value_ref"]] = item.value
             labels.append(label)
         if not chosen:
             return None
@@ -122,6 +140,7 @@ class Previous:
             received_at,
             only_target or obs.truncated,
             labels,
+            documents,
             {"kind": action.kind, "target_ref": chosen},
             options,
         )
@@ -169,6 +188,14 @@ def excerpts(
                     received_at=previous.received_at,
                     truncated=previous.truncated,
                 )
+        for ref, text in previous.documents.items():
+            result[ref] = c.ControlExcerpt(
+                step="previous",
+                field="value",
+                text=text,
+                received_at=previous.received_at,
+                truncated=previous.truncated,
+            )
     reserved = {t["target_ref"] for t in controls}
     for number, item in enumerate(controls, 1):
         if item["name"].strip():
@@ -201,7 +228,7 @@ def for_review(
     *,
     can_invoke: bool,
 ) -> None:
-    now = {ref: t.text for ref, t in sources.items() if t.step == "current"}
+    now: dict[str, Any] = {ref: t.text for ref, t in sources.items() if t.step == "current"}
     if not previous:
         payload["原文编号"] = now
         payload["验收依据"] = (
@@ -215,12 +242,19 @@ def for_review(
     # Keep the actual action and labels beside the new reading. Never replay old
     # controls as actionable. The two source maps have disjoint keys.
     payload["可用操作"] = payload.pop("动作")
-    payload["可操作的控件"] = [item for item in payload.pop("控件") if item["actions"]]
+    current = payload.pop("控件")
+    payload["可操作的控件"] = [item for item in current if item["actions"]]
     payload["上一步已做"] = previous.action
     payload["原目标"] = payload.pop("目标")
-    payload["上一步读到的原文（只可引用）"] = {
-        ref: t.text for ref, t in sources.items() if t.step == "previous"
-    }
+    earlier: dict[str, Any] = {ref: t.text for ref, t in sources.items() if t.step == "previous"}
+    if previous.documents:
+        # In a side-by-side reading, associate each body with its own title
+        # while keeping the two fields independently quotable.
+        for parts, items in ((earlier, previous.labels), (now, current)):
+            for item in items:
+                if (ref := item.get("value_ref")) and item["target_ref"] in parts:
+                    parts[ref] = {"控件": item["target_ref"], "正文": parts[ref]}
+    payload["上一步读到的原文（只可引用）"] = earlier
     if previous.truncated:
         payload["上一步只取得部分文字"] = True
     payload["本次读到的原文"] = now
@@ -230,6 +264,8 @@ def for_review(
         "需要对照不同的资料时，sources 分别引用各份相关原文，缺页提示也可以引用。"
         "先简述所见，再给出一个结论，不必写编号。"
     )
+    if previous.documents:
+        payload["本步选择"] += "引用正文时，只列正文所在的原文编号。"
 
 
 class Report(c.Strict):

@@ -492,6 +492,7 @@ describe('电脑操作与配对页', () => {
       const scope = { scope_ref:'tables', kind:'window', label:'两岸时间表', actions:['invoke'], pixels:false };
       const changes: Record<string, unknown>[] = [];
       const quote = '西岸首班 08:05 · <strong>现场文字</strong>' + '渡'.repeat(160);
+      const previousField = width === 390 ? 'value' : 'name';
       const { page } = await openDesktop({width,height:900}, {
         path:'/desktop?tab=computer',
         status:{device:{name:'演练电脑',state:'ready',last_seen_at:NOW,notepad_ready:false}},
@@ -510,7 +511,7 @@ describe('电脑操作与配对页', () => {
               summary:waiting?'已观察到目标控件变化':'本人已核对',created_at:NOW,updated_at:NOW,
               decision:waiting && focus?{id:'reading',kind:'review',target:scope.label,
                 report:{conclusion:'西岸早一些',sources:[
-                  {step:'previous',field:'name',text:'东岸首班 08:40',received_at:'2026-11-24T00:59:45Z',truncated:true},
+                  {step:'previous',field:previousField,text:'东岸首班 08:40',received_at:'2026-11-24T00:59:45Z',truncated:true},
                   {step:'current',field:'value',text:quote,received_at:NOW,truncated:false},
                 ]}}:null}] : [],
             action_model:{key:'m',label:'动作'},vision_model:null});
@@ -521,7 +522,9 @@ describe('电脑操作与配对页', () => {
       const option = area.getByLabel('验收时附上界面原文和判断');
       await option.waitFor();
       expect(await option.isChecked()).toBe(false);
+      expect(await area.getByText(/对照上一步的控件名称和只读文档正文/).count()).toBe(0);
       await option.check();
+      expect(await area.getByText(/对照上一步的控件名称和只读文档正文/).isVisible()).toBe(true);
       await area.getByLabel('如何核实').selectOption('explore');
       expect(await option.count()).toBe(0);
       await area.getByLabel('如何核实').selectOption('review');
@@ -537,7 +540,8 @@ describe('电脑操作与配对页', () => {
       await press('查看验收依据');
       const report = area.getByRole('region',{name:'验收依据'});
       await report.getByText('西岸早一些').waitFor();
-      expect(await report.getByText('上一步操作前 · 控件名称').isVisible()).toBe(true);
+      const before = previousField === 'value' ? '控件值' : '控件名称';
+      expect(await report.getByText('上一步操作前 · ' + before).isVisible()).toBe(true);
       expect(await report.getByText('本次读到 · 控件值').isVisible()).toBe(true);
       expect(await report.locator('dd').allTextContents()).toEqual(['东岸首班 08:40',quote]);
       expect(await report.locator('time').first().getAttribute('datetime')).toBe('2026-11-24T00:59:45Z');
