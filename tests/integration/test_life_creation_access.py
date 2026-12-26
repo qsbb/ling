@@ -13,7 +13,7 @@ from ling.infra.db import session_scope
 from ling.infra.models import ActivityRow, IntentRow, Message, WorkEvent, WorkRow
 from ling.kernel import independent_activity
 from ling.kernel.materials import MaterialReader, WorkScope
-from ling.kernel.work.runtime import advance
+from ling.kernel.work.runtime import advance, claim
 from ling.models.router import StreamOutcome
 from ling.ports.model import ModelChunk, ToolCall
 from tests.integration.test_life_association_worker import _line
@@ -440,7 +440,7 @@ async def test_private_plan_can_correct_a_step_name_and_finish_only_after_both_d
     assert (await get(logged_in, work.id))["state"] == "completed"
 
 
-@pytest.mark.parametrize("outcome", ["ok", "cut_short", "withdrawn", "not_sent", "fallback", "tool"])
+@pytest.mark.parametrize("outcome", ["ok", "lost_claim", "cut_short", "withdrawn", "not_sent", "fallback", "tool"])
 async def test_private_writing_turn_is_prose_only_and_has_its_own_receipt(logged_in, route, yesterday, outcome):
     settings = worker.get_settings()
     await _choose(logged_in, route, {"action": "work", "ref": "m1"})
@@ -470,13 +470,20 @@ async def test_private_writing_turn_is_prose_only_and_has_its_own_receipt(logged
             yield ModelChunk(delta=text[16:]), StreamOutcome(fallback_used=outcome == "fallback")
             yield ModelChunk(done=True, finish_reason="length" if outcome == "cut_short" else "stop"), StreamOutcome()
 
+    if outcome == "lost_claim":
+        # The worker stopped after taking the writing turn, before returning any text.
+        assert await claim(settings, route.now)
+        assert (await get(logged_in, work.id))["latest"] is None
     route.now += timedelta(days=1)
     assert await advance(settings, Prose(), clock=lambda: route.now)
     assert len(sent) == (0 if outcome == "not_sent" else 1)
     work = await _one_work()
-    assert work.spent == 2
-    if outcome == "ok":
+    assert work.spent == (3 if outcome == "lost_claim" else 2)
+    if outcome in {"ok", "lost_claim"}:
         assert work.state == "ready"
+        history = [event["kind"] for event in await get(logged_in, work.id, "/events")]
+        assert history.count("draft_requested") == history.count("artifact") == 1
+        assert history.count("lost_decision") == int(outcome == "lost_claim")
         ref = (await get(logged_in, work.id))["latest"]
         assert (await get(logged_in, work.id, f"/artifacts/{ref}"))["body"] == text
         review = Model(dict(action="submit", ref=ref, note="保留原文中的引号与换行"))
