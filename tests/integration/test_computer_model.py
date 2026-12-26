@@ -114,10 +114,23 @@ async def test_only_approved_vision_route_gets_image_parts_and_pixel_tools(
         result = await done(wire, run)
         assert [r["model"] for r in endpoint.requests] == ["control", "picture", "picture"]
         first, *frames = endpoint.requests
+
+        def observation_tool(request):
+            return next(
+                tool["function"]
+                for tool in request["tools"]
+                if tool["function"]["name"] == "computer_observe"
+            )
+
         assert "data:image/" not in json.dumps(first)
+        assert "crop" not in json.dumps(first)
+        assert observation_tool(first)["parameters"]["properties"] == {}
+        assert "observe" in first["messages"][-1]["content"]
         assert "computer_click" not in {t["function"]["name"] for t in first["tools"]}
         for request in frames:
+            assert "crop" in observation_tool(request)["parameters"]["properties"]
             content = request["messages"][-1]["content"]
+            assert "crop" in content[0]["text"]
             assert [part["type"] for part in content] == ["text", "image_url"]
             assert "data:image" not in content[0]["text"]
             assert content[1]["image_url"]["url"].startswith("data:image/png;base64,")
@@ -146,3 +159,22 @@ async def test_revocation_during_tool_option_retry_keeps_pair_connected(
         assert result["state"] == "ended" and result["reason"] == "revoked"
         assert not editor.calls and len(endpoint.requests) == 1
         assert (await wire.status())["ready"]
+
+
+@pytest.mark.parametrize("has_image", [False, True])
+async def test_never_crop_unknown_pixels_or_expand_an_invalid_crop_to_a_full_view(
+    logged_in, endpoint, tmp_path, has_image
+):
+    await configure(logged_in)
+    endpoint.script = ([proposal("observe")] if has_image else []) + [
+        proposal("observe", crop=dict(x=4, y=3, width=21 if has_image else 3, height=5))
+    ]
+    surface = Picture()
+    async with linked(logged_in, surface, tmp_path, logged_in.app.state.router) as (wire, sock):
+        vision = (await wire.status())["vision_model"]
+        await wire.grant(mode="operate", vision_model=vision["key"])
+        run = await wire.start(goal="看看画板", check="explore", value=None)
+        result = await done(wire, run)
+        assert result["reason"] == "invalid_target" and result["state"] == "paused"
+        assert not surface.calls and sock.images == int(has_image)
+        assert len(endpoint.requests) == 1 + int(has_image)

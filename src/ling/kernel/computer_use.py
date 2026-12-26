@@ -145,13 +145,15 @@ def options(grant, obs: c.Observation, run) -> list[str]:
     return sorted(offered | {"wait", "ask", "finish", "yield"})
 
 
-def description(kind: str, *, material: bool = False) -> str:
+def description(kind: str, *, material: bool = False, framed: bool = False) -> str:
+    if kind == "observe" and not framed:
+        return '{"kind":"observe"} 请求查看当前窗口图像，不带位置参数'
     if kind == "set_value" and material:
         return 'set_value target_ref 和 material="selected"，逐字替换为已选稿件'
     return FORMATS[kind]
 
 
-def tool_spec(kind: str, *, material: bool) -> ToolDefinition:
+def tool_spec(kind: str, *, material: bool, framed: bool) -> ToolDefinition:
     # Flat schemas work with both native tool adapters and text providers.
     point = c.Point.model_json_schema()
     fields: dict[str, Any] = {}
@@ -163,7 +165,7 @@ def tool_spec(kind: str, *, material: bool) -> ToolDefinition:
             if material
             else {"text": {"type": "string"}}
         )
-    elif kind == "observe":
+    elif kind == "observe" and framed:
         fields["crop"] = c.Crop.model_json_schema()
     elif kind == "reflect":
         fields["target_ref"] = {"type": "string"}
@@ -183,7 +185,7 @@ def tool_spec(kind: str, *, material: bool) -> ToolDefinition:
             fields["button"] = {"type": "string", "enum": ["left", "right"]}
     return ToolDefinition(
         name="computer_" + kind,
-        description=description(kind, material=material),
+        description=description(kind, material=material, framed=framed),
         parameters={
             "type": "object",
             "properties": fields,
@@ -220,6 +222,7 @@ async def decide(
     ):
         offered.append("reflect")
     controls, refs = computer_context.controls(obs)
+    framed = obs.frame is not None
     payload: dict[str, Any] = {
         "目标": material["goal"],
         "目标版本": run.evidence.get("goal_rev", 1),
@@ -229,7 +232,7 @@ async def decide(
         "上次操作": run.evidence.get("action"),
         "控件列表已截断": obs.truncated,
         "控件": controls,
-        "动作": [description(k, material=run.check == "value") for k in offered],
+        "动作": [description(k, material=run.check == "value", framed=framed) for k in offered],
     }
     if run.check == "artifact":
         payload["导出核对"] = {
@@ -271,7 +274,11 @@ async def decide(
                     "可用 ask 提问。检查名称与位置是否都满足要求。"
                 )
     native = action_choice.use_native(router, cfg, profile)
-    tools = [tool_spec(k, material=run.check == "value") for k in offered] if native else []
+    tools = (
+        [tool_spec(k, material=run.check == "value", framed=framed) for k in offered]
+        if native
+        else []
+    )
     instructions = (
         "只用一个对应的工具。" if native else '只返回一个 JSON 对象，如 {"kind":"finish"}。'
     )
