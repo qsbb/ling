@@ -8,7 +8,7 @@ import math
 import re
 from base64 import urlsafe_b64encode
 from collections.abc import Awaitable, Callable, Iterable
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from typing import Literal
 
@@ -98,6 +98,9 @@ class OfferedFact:
     # The original still required for a saved plan, distinct from a live reading
     # (e.g. a draft persists while its next review time changes).
     retained_revision: str | None = None
+    # An older automatic summary can be checked against the same exact original
+    # after a display-only change. Never include the prior text in model input.
+    previous_text: str | None = field(default=None, repr=False)
 
     def __post_init__(self) -> None:
         if not self.key or not self.actor_id or not self.revision:
@@ -225,6 +228,16 @@ class ObservedFact:
                      f.explanation, f.valid_from.isoformat() if f.valid_from else None,
                      f.valid_until.isoformat() if f.valid_until else None]
         return hashlib.sha256(json.dumps(signature, separators=(",", ":"), ensure_ascii=False).encode()).hexdigest()
+
+    def matches_binding(self, digest: str) -> bool:
+        if self.binding() == digest or self.fact.retained_revision is not None and self.binding(retained=True) == digest:
+            return True
+        if self.fact.previous_text is None:
+            return False
+        # The old rendering had no separate plan caption. Retain all original
+        # identity, visibility, status and revision checks for prior references.
+        prior = replace(self.fact, text=self.fact.previous_text, explanation="")
+        return replace(self, fact=prior).binding() == digest
 
 
 @dataclass(frozen=True)
@@ -373,10 +386,7 @@ class ObservationRegistry:
         for identity, digest in expected.items():
             if identity[0] in failed:
                 uncertain = True
-            elif not (item := current.get(identity)) or (
-                item.binding() != digest
-                and (item.fact.retained_revision is None or item.binding(retained=True) != digest)
-            ):
+            elif not (item := current.get(identity)) or not item.matches_binding(digest):
                 return False
         return None if uncertain else True
 

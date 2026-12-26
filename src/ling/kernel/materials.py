@@ -11,8 +11,10 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ling.contracts.v1 import Visibility
+from ling.domains.activity_phrasing import simulation_text
 from ling.domains.activity_sources import source_current
 from ling.domains.agenda.observation import ObserveRequest
+from ling.domains.evidence_kinds import schedule_choice
 from ling.domains.memory.self_timeline import SelfTimelineService
 from ling.domains.persona.living_state import (
     LIVING_STATE_FILENAME,
@@ -112,6 +114,7 @@ class ExperienceReading:
 class Simulation:
     action: str = field(repr=False)
     visibility: Visibility
+    scheduled: bool
 
 
 @dataclass(frozen=True, slots=True)
@@ -276,10 +279,13 @@ class MaterialReader:
                 break
         if calendar and since is not None and keys is None:
             for row in await timeline.simulated_records(allow_actor_private=private, since=since):
-                if await source_current(self.db, row) and not await calendar.activity(row):
+                if row.ended_at > q.now or not await source_current(self.db, row) or await calendar.activity(row):
+                    continue
+                action = simulation_text(row, ended=True) if row.schedule_segment_id else row.simulation_action
+                if action:
+                    scope = Visibility.actor_private if schedule_choice(row) == "body" else Visibility(row.visibility)
                     return TimelineReading(
-                        tuple(visible),
-                        Simulation(row.simulation_action, Visibility(row.visibility)),
+                        tuple(visible), Simulation(action, scope, scheduled=bool(row.schedule_segment_id)),
                     )
         return TimelineReading(tuple(visible))
 

@@ -90,4 +90,8 @@ async def current_attention(session: AsyncSession, actor: str, now: datetime) ->
     )
     if busy.busy and await CalendarLineage(session, actor).scene(scene):
         busy = Availability(busy.kind, ordinary_kind="free")
+    elif busy.busy and scene.is_schedule_simulation:
+        # Keep the internal cadence. The ticket may mention being busy, never
+        # infer a specific action from an attention category.
+        busy = Availability(busy.kind, ordinary_kind="focus")
     return AttentionNow(busy, scene.state, version=(body.generation, scene.activity_id, scene.committed_at))

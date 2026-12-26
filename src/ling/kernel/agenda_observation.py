@@ -7,18 +7,20 @@ from typing import TYPE_CHECKING
 
 from sqlalchemy import or_, select
 
+from ling.domains.activity_phrasing import displayed_evidence, simulation_text
 from ling.domains.activity_sources import source_current
 from ling.domains.agenda.observation import ObservationSource, ObserveRequest, OfferedFact
 from ling.domains.agenda.observation_sources import guarded_source, register_agenda_source
 from ling.domains.evidence import EvidenceKind, parse_completion_evidence
+from ling.domains.evidence_kinds import schedule_choice, schedule_outcome
 from ling.domains.presence.body import rest
+from ling.domains.presence.service import PresenceService
 from ling.infra.agenda_source_refs import source_timestamp
 from ling.infra.models import (
     ActivityRow,
     AffectState,
     Message,
     ProactiveOpportunity,
-    SceneCommitRow,
 )
 from ling.kernel.agenda_contact_feedback import verified_contact_feedback
 from ling.kernel.agenda_progress import progress_source
@@ -106,9 +108,12 @@ def _sources(db: AsyncSession, settings: Settings | None) -> dict[str, Observati
             explanation=_clip(row.note, 120), observed_at=row.updated_at,
         ) for row in rows if _clip(row.title, 100)]
 
-    async def actual(q: ObserveRequest, keys: frozenset[str] | None = None) -> Iterable[OfferedFact]:
-        from ling.domains.evidence_kinds import schedule_outcome
+    def plan_caption(row: ActivityRow) -> str:
+        if schedule_choice(row) == "simulate" and row.simulation_action and row.simulation_action != "固定安排":
+            return f"原计划标题（不代表成果）「{row.simulation_action}」"
+        return ""
 
+    async def actual(q: ObserveRequest, keys: frozenset[str] | None = None) -> Iterable[OfferedFact]:
         records = await MaterialReader(db, q).timeline(keys)
         items: list[OfferedFact] = [
             OfferedFact(
@@ -132,15 +137,25 @@ def _sources(db: AsyncSession, settings: Settings | None) -> dict[str, Observati
             outcome = schedule_outcome(busy)
             if outcome not in {None, "simulating"} or not await source_current(db, busy, now=q.now):
                 continue
+            original = _clip(busy.simulation_action, 100) or f"正在进行{busy.kind}"
             if outcome == "simulating":
-                scene = await db.get(SceneCommitRow, q.actor_id, populate_existing=True)
-                if (not scene or scene.activity_id != busy.id or not scene.valid_until
+                scene = await PresenceService(db, actor_id=q.actor_id).scene(now=q.now)
+                if (scene.expired or scene.activity_id != busy.id or not scene.committed_at or not scene.valid_until
                         or not scene.committed_at <= q.now < scene.valid_until):
                     continue
-            description = _clip(busy.simulation_action, 100) or f"正在进行{busy.kind}"
+                if schedule_choice(busy) == "body" and (
+                    not busy.simulation_observed_at or busy.simulation_observed_at > q.now
+                ):
+                    continue
+                description = simulation_text(busy, ended=False)
+            else:
+                description = original
             items.append(OfferedFact(
                 busy.id, q.actor_id, f"实际进行状态（{busy.origin}）", source_timestamp(busy.updated_at),
-                text=description, observed_at=busy.started_at, required=True,
+                text=description, required=True,
+                observed_at=busy.simulation_observed_at if schedule_choice(busy) == "body" else busy.started_at,
+                explanation=plan_caption(busy) if outcome == "simulating" else "",
+                previous_text=original if outcome == "simulating" else None,
             ))
             if keys is None:
                 break
@@ -156,16 +171,20 @@ def _sources(db: AsyncSession, settings: Settings | None) -> dict[str, Observati
             simulated_q = simulated_q.where(ActivityRow.id.in_(keys))
         simulated_count = 0
         for activity in await db.scalars(simulated_q):
-            kind, summary = parse_completion_evidence(activity.completion_evidence)
+            kind, summary = displayed_evidence(activity)
             if (
                 kind is not EvidenceKind.simulated_outcome or not summary
                 or schedule_outcome(activity) not in {None, "simulated"}
                 or not await source_current(db, activity, now=q.now)
             ):
                 continue
+            _, original = parse_completion_evidence(activity.completion_evidence)
+            caption = plan_caption(activity) if activity.schedule_segment_id else ""
             items.append(OfferedFact(
                 activity.id, q.actor_id, "已记录的模拟活动，不是现实动作", source_timestamp(activity.updated_at),
                 text=_clip(summary, 120), observed_at=activity.ended_at,
+                explanation=caption,
+                previous_text=_clip(original, 120) if original != summary or caption else None,
             ))
             simulated_count += 1
             if keys is None and simulated_count >= 3:

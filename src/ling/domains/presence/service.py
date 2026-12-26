@@ -173,6 +173,14 @@ class SceneView:
     expired_activity_id: str | None = field(default=None, repr=False, compare=False)
     valid_until: datetime | None = field(default=None, repr=False, compare=False)
 
+    @property
+    def is_schedule_simulation(self) -> bool:
+        # A scene category controls attention. For example, a walk shares the
+        # errand cadence but does not establish that the actor ran an errand.
+        return self.origin == "simulated" and bool(self.activity_id) and any(
+            isinstance(ref, str) and ref.startswith("schedule_segment:") for ref in self.source_event_ids
+        )
+
     def dependency(self) -> DependencyValue[SceneView]:
         """投影成回退契约要的上游状态。
 
@@ -208,6 +216,8 @@ class SceneView:
         """
         if self.expired or self.state == "unknown":
             return ""
+        if self.is_schedule_simulation:
+            return "你此刻有一项模拟活动正在进行。"
         label = {
             "chat": "在跟人说话",
             "focus": "手头有事在做",

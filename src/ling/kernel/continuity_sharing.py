@@ -12,6 +12,7 @@ from sqlalchemy import String, case, cast, func, literal, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ling.contracts.v1 import TurnState
+from ling.domains.activity_phrasing import simulation_text
 from ling.domains.agenda.contacts import CONTACT_PLAN_REF
 from ling.domains.consent.service import ConsentService
 from ling.domains.delivery_keys import digest
@@ -321,7 +322,7 @@ async def _share_context_now(
         refs,
         {
             **({"作者设定": setting.text} if setting else {}),
-            "模拟活动": item.activity.kind,
+            "模拟活动": simulation_text(item.activity, ended=True) if item.activity.schedule_segment_id else item.activity.kind,
             "地点": item.place.name,
             "结束时间": str(item.activity.ended_at),
             "当时聊过": item.conversation[:240],
@@ -657,8 +658,12 @@ async def share_context(
             status = "未送达" if row.state == "failed" else "投递结果未知"
             return linked(f"稍早想分享{item.place.name}，{status}。避免把尝试当作已经发过。")
         if row.state in {"candidate", "drafting", "bound_candidate"} and row.expires_at > now:
+            context = (
+                f"{simulation_text(item.activity, ended=True)}关联地点是{item.place.name}。"
+                if item.activity.schedule_segment_id else f"刚在模拟活动中经过{item.place.name}，"
+            )
             return linked(
-                f"刚在模拟活动中经过{item.place.name}，当时想把这个经历说给对方。"
+                context + "当时想把这个经历说给对方。"
                 "可按眼前话题自然带一句，或者继续聊眼前的事。"
             )
     return ""

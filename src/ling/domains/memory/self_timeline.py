@@ -401,7 +401,7 @@ class SelfTimelineService:
 
     async def simulated_records(self, *, allow_actor_private: bool, since: datetime, limit: int = 3):
         """The simulation ledger is the simulated activity itself, never a real-world memory."""
-        from ling.domains.evidence_kinds import schedule_outcome
+        from ling.domains.evidence_kinds import schedule_choice, schedule_outcome
         visible = ("public", "actor_private") if allow_actor_private else ("public",)
         rows = await self._session.scalars(select(ActivityRow).where(
             self._current_rows(ActivityRow), ActivityRow.state == "completed",
@@ -413,6 +413,8 @@ class SelfTimelineService:
         for row in rows:
             if (
                 schedule_outcome(row) in {None, "simulated"}
+                # A public slot does not authorize disclosing a private body episode.
+                and (allow_actor_private or schedule_choice(row) != "body")
                 and await unbound(self._session, row) and await source_current(self._session, row)
             ):
                 accepted.append(row)

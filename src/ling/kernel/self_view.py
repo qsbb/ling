@@ -226,7 +226,8 @@ class SelfViewBuilder:
 
         if simulated := timeline.simulation:
             view.fragments.append(SelfFragment(
-                text=f"模拟生活中：{simulated.action}", source="simulated_activity",
+                text=simulated.action if simulated.scheduled else f"模拟生活中：{simulated.action}",
+                source="simulated_activity",
                 origin=Origin.simulated, visibility=simulated.visibility,
             ))
 

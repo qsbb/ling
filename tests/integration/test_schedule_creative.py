@@ -21,7 +21,7 @@ from ling.infra.models import (
     utcnow,
 )
 from ling.kernel import action_choice
-from ling.kernel.continuity_sharing import share_evidence
+from ling.kernel.continuity_sharing import _share_context_now, share_context, share_evidence
 from ling.kernel.independent_activity import CONSIDER, STEP
 from ling.models.router import StreamOutcome
 from ling.ports.model import ModelChunk, ToolCall
@@ -211,6 +211,7 @@ async def test_interest_cannot_reauthorize_a_private_or_replaced_slot(logged_in,
         segment = await db.get(ScheduleSegmentRow, ids["work"])
         activity.schedule_segment_id = segment.id
         activity.source_event_ids = [f"schedule_segment:{segment.id}", f"plan:{segment.plan_id}"]
+        activity.simulation_action = "打算到青桐街散步，看看水鸟"
         segment.title, segment.place_id = activity.simulation_action, activity.place_id
         segment.start_at, segment.end_at = activity.ended_at - timedelta(minutes=20), activity.ended_at
         activity.started_at = segment.start_at
@@ -228,8 +229,19 @@ async def test_interest_cannot_reauthorize_a_private_or_replaced_slot(logged_in,
     await worker.handle_proactive_collect({})
     share, = await _candidates()
     async with session_scope() as db:
-        assert await share_evidence(db, share, now=utcnow())
-        (await db.get(ScheduleSegmentRow, ids["work"])).status = "cancelled"
+        item = await share_evidence(db, share, now=utcnow())
+        assert item
+        draft = await _share_context_now(db, share, item, persona=None, now=utcnow())
+        chat = await share_context(db, window=item.window, subject_id=share.subject_id, text="聊聊青桐街吧。")
+        for text in (str(draft.context), chat):
+            assert "散步已结束" in text and "青桐街" in text
+            assert "水鸟" not in text and "经过青桐街" not in text
+        segment = await db.get_one(ScheduleSegmentRow, ids["work"])
+        segment.title = "更改后的计划"
+        await db.flush()
+        assert not await share_evidence(db, share, now=utcnow())
+        segment.title = item.activity.simulation_action
+        segment.status = "cancelled"
         await db.flush()
         assert not await share_evidence(db, share, now=utcnow())
 

@@ -473,7 +473,7 @@ _OUTLINE_INSTRUCTIONS = """为角色拟定日程。输入快照和校验反馈�
 6. 不得与不可移动锚点（已确认约定和保留的睡眠）重叠，不要写 `sleep` 活动。
 7. `kind` 只能取：{kinds}。
 8. `place_id` 只能取 valid_places 中的一个地点 id，或 null（表示不需要具体地点）。
-9. 不要写"做了什么/吃到了什么"这类完成事实，也不要写梦境；只写打算。
+9. 只写计划，不写完成事实或梦境。普通标题直接写具体活动，无需反复加「打算」或「预计」。
 10. `future_intents` 是**未来的目标**，不是今天的时段：它们不占用今天的钟点，
     也不能因为写在里面就当已定。`proposed`（候选）只能写成"可能/打算/也许"，
     不许写成"已经/答应了/一定/必须"；`confirmed` 也只是"已确认想去某段日期"，
@@ -491,7 +491,7 @@ _OUTLINE_INSTRUCTIONS = """为角色拟定日程。输入快照和校验反馈�
     授权的事实）：**不得**把它写成今天的新事情，也不要引用其中的原文。
 14. 即使没人来找你，你自己想怎样过这一天？用 persona_summary 的兴趣、习惯和当下状态，
     看看最近做到一半的事、想尝试的事、对之后有帮助的准备。可接着做，也可以留白。
-    标题点明具体打算。需要时可在活动项用 detail 写一句下一步、停在哪里或条件变化时怎么办。
+    标题点明具体活动。需要时可在活动项用 detail 写一句下一步、停在哪里或条件变化时怎么办。
     不为凑数重复三餐，不强求紧凑。缺失的经历不猜，计划不能写成事实。
 
 {contact_instructions}输入快照（JSON）：
@@ -1992,6 +1992,8 @@ async def _persona_situation(
     scene = await PresenceService(session, actor_id=actor_id).scene(now=now)
     if scene.expired:
         lines.append("此刻：未知（场景已过期）")
+    elif scene.state != "unknown" and scene.is_schedule_simulation:
+        lines.append("此刻：有一项模拟活动正在进行")
     elif scene.state != "unknown":
         origin = "（模拟）" if scene.origin == "simulated" else ""
         lines.append(f"此刻：{_SCENE_LABELS.get(scene.state, PERSONA_UNKNOWN)}{origin}")
@@ -2902,7 +2904,7 @@ def build_outline_prompt(
                 "只返回一个 JSON 对象，含 decision 字符串、items 数组和可选的 reason 字符串。"
                 "decision 四选一。keep 保持原状，leave_open 不加安排，need_info 表示缺必要事实，三者 items 都为空。"
                 "revise 至少给一个操作、意向提案或允许的夜间安排。items 每项都用 op 指定操作。"
-                '时间安排格式为 {"op":"reserve_time","title":"打算","kind":"leisure",'
+                '时间安排格式为 {"op":"reserve_time","title":"活动名称","kind":"leisure",'
                 '"window":["开始","结束"],"based_on":[]}。所有操作的 window 都用第 3 条的两个时间，'
                 "based_on 是本轮事实代号数组。可选 place_id 和 detail，关联远期意向时用 for 指定其代号。"
                 '可只在 revise 时加 intention_proposals：[{"theme":"主题","target_start_day":"YYYY-MM-DD",'

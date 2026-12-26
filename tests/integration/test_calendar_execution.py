@@ -408,12 +408,15 @@ async def test_scene_deadline_tracks_a_new_leave_before_the_next_tick(logged_in,
         assert await source_current(db, running, now=clock.instant)
         assert (await presence.scene(now=clock.instant)).activity_id == running.id
         situation = await timeline._persona_situation(db, ACTOR, clock.instant)
-        assert any("专注" in line for line in situation)
+        current, = [line for line in situation if line.startswith("此刻")]
+        assert "模拟活动" in current and "正在进行" in current
         clock.instant = at(9, 7)
         assert not await source_current(db, running, now=clock.instant)
         assert not (await presence.scene(now=clock.instant)).activity_id
         expired = await timeline._persona_situation(db, ACTOR, clock.instant)
-        assert not any("专注" in line for line in expired)
+        assert current not in expired
+        assert not any("正在进行" in line for line in expired)
+        assert any("场景已过期" in line for line in expired)
     ended, = (await read(client))["facts"]
     assert not ended["scene_valid_until"]
     await tick(clock, at(9, 8))

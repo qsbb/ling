@@ -18,7 +18,8 @@ from ling.contracts.v1 import (
     TurnState,
     Visibility,
 )
-from ling.domains.evidence import EvidenceKind, parse_completion_evidence
+from ling.domains.activity_phrasing import displayed_evidence
+from ling.domains.evidence import EvidenceKind
 from ling.domains.memory.consolidate import recent_consolidations
 from ling.domains.memory.purge import has_open_purge
 from ling.domains.memory.service import MemoryAudience, MemoryHit, MemoryService
@@ -183,7 +184,7 @@ async def _night_life(
         segment_ids=[key for row in activity_rows for key in schedule_sources(row)],
     )
     for activity in activity_rows:
-        evidence, details = parse_completion_evidence(activity.completion_evidence)
+        evidence, details = displayed_evidence(activity)
         if revoked.intersection(schedule_sources(activity)) or not await source_current(session, activity):
             details = "原活动内容的依据已撤回"
         if activity.state == "completed" and evidence is not EvidenceKind.clock_only:
