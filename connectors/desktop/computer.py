@@ -111,7 +111,7 @@ class Computer:
         self.stop = Event()
         self.region: tuple | None = None
 
-    def pulse(self) -> c.Pulse:
+    def pulse(self, *, busy: bool = False) -> c.Pulse:
         # The peer must echo a live request to begin a capture. Each is consumed once.
         now = monotonic()
         self.requests = {k: v for k, v in self.requests.items() if now - v < 10}
@@ -123,7 +123,7 @@ class Computer:
             request_ref=key,
             ready=self.surface.available(),
             taken=self.surface.taken(),
-            idle=idle(),
+            idle=not busy and idle(),
         )
 
     def unwatch(self) -> None:
@@ -338,7 +338,13 @@ async def session(ws, surface: Surface, journal: Journal, executor: ThreadPoolEx
         await ws.send(msg.model_dump_json(exclude_none=True))
 
     await send(
-        c.Hello(type="hello", version="computer.v1", scope=surface.scope, arbitration="desktop.v1")
+        c.Hello(
+            type="hello",
+            version="computer.v1",
+            scope=surface.scope,
+            arbitration="desktop.v1",
+            wake=True,
+        )
     )
     welcome = c.Welcome.model_validate(decode(await asyncio.wait_for(ws.recv(), 10)))
     computer = Computer(surface, journal, welcome)
@@ -358,7 +364,9 @@ async def session(ws, surface: Surface, journal: Journal, executor: ThreadPoolEx
             if taken:
                 computer.stop.set()
             if taken != last_taken or loop.time() >= next_heartbeat:
-                pulse = computer.pulse()
+                # A stopped capture can still own the only UIA thread. Don't let
+                # a wake for a different run start a second watch while it drains.
+                pulse = computer.pulse(busy=job is not None)
                 last_taken = pulse.taken
                 if pulse.taken or not pulse.ready:
                     computer.stop.set()
@@ -375,7 +383,10 @@ async def session(ws, surface: Surface, journal: Journal, executor: ThreadPoolEx
                     raise ValueError("obsolete connection")
                 reader = asyncio.create_task(ws.recv())
                 kind = data.get("type")
-                if kind == "unwatch":
+                if kind == "wake":
+                    c.Wake.model_validate(data)
+                    next_heartbeat = 0
+                elif kind == "unwatch":
                     stop = c.Unwatch.model_validate(data)
                     if watching and (watching.run_id, watching.run_revision) == (
                         stop.run_id,

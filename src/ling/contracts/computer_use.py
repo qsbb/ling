@@ -277,6 +277,7 @@ class Hello(Strict):
     version: Literal["computer.v1"]
     scope: Scope
     arbitration: Literal["desktop.v1"]
+    wake: StrictBool = False
     max_image_bytes: Annotated[Count, Field(le=MAX_BYTES)] = MAX_BYTES
 
 
@@ -288,6 +289,11 @@ class Welcome(Connected):
     type: Literal["welcome"]
     version: Literal["computer.v1"]
     pairing_rev: Index
+
+
+class Wake(Connected):
+    # An optional hint to send a fresh pulse, never an instruction to capture or act.
+    type: Literal["wake"]
 
 
 class Pulse(Connected):

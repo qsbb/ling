@@ -34,9 +34,22 @@ async def paired(db, settings):
     return device
 
 
+async def notify(request: Request, db: DbSession) -> None:
+    # Local API fast path. A worker or a different replica relies on the next
+    # normal heartbeat. A hint has no task data and grants no authority.
+    await db.commit()
+    wake = getattr(request.app.state, "computer_wake", None)
+    if wake:
+        wake.set()
+
+
 @router.get("/computer")
 async def status(
-    request: Request, response: Response, db: DbSession, auth: OwnerAuth, settings: SettingsDep,
+    request: Request,
+    response: Response,
+    db: DbSession,
+    auth: OwnerAuth,
+    settings: SettingsDep,
     focus: c.Ref | None = None,
 ) -> c.Status:
     response.headers["Cache-Control"] = "no-store"
@@ -82,21 +95,30 @@ async def status(
 
 @router.put("/computer/grants/{key}")
 async def grant(
-    key: c.Ref, body: c.GrantRequest, db: DbSession, auth: OwnerWrite, settings: SettingsDep
+    key: c.Ref,
+    body: c.GrantRequest,
+    request: Request,
+    db: DbSession,
+    auth: OwnerWrite,
+    settings: SettingsDep,
 ) -> c.GrantView:
     device = await paired(db, settings)
     cfg = await solitude.config(db, settings)
     item = await cu.put_grant(db, device, auth.user.id, key, body, cfg)
-    return cu.grant_view(device, item, utcnow(), cfg)
+    result = cu.grant_view(device, item, utcnow(), cfg)
+    if body.expected_revision:
+        await notify(request, db)
+    return result
 
 
 @router.delete("/computer/grants/{key}", status_code=204)
 async def revoke(
-    key: c.Ref, db: DbSession, auth: OwnerWriteAction, settings: SettingsDep
+    key: c.Ref, request: Request, db: DbSession, auth: OwnerWriteAction, settings: SettingsDep
 ) -> Response:
     device = await lock_device(db, settings.actor_id)
     if device:
         await cu.revoke(db, device, auth.user.id, key)
+        await notify(request, db)
     return Response(status_code=204)
 
 
@@ -131,7 +153,9 @@ async def start(
         ),
         computer_use.gate(settings, binding),
     )
-    return cu.view(box, run, await db.get(cu.Grant, run.grant_id))
+    result = cu.view(box, run, await db.get(cu.Grant, run.grant_id))
+    await notify(request, db)
+    return result
 
 
 async def owned_run(db, actor, owner, key):
@@ -178,7 +202,9 @@ async def command(
             db, settings, device, run, item, await solitude.config(db, settings)
         )
     await cu.command(db, device, run, body, problem=problem)
-    return cu.view(request.app.state.secret_box, run, item, visible=not problem)
+    result = cu.view(request.app.state.secret_box, run, item, visible=not problem)
+    await notify(request, db)
+    return result
 
 
 def credential(ws: WebSocket) -> str:
@@ -228,14 +254,19 @@ async def receive(ws: WebSocket, link: computer_link.Link):
         return spec.model_validate(raw), None
 
 
-async def serve(ws: WebSocket, link: computer_link.Link) -> None:
+async def serve(ws: WebSocket, link: computer_link.Link, *, wake: bool) -> None:
     # The receive loop stays live during inference, including takeover and stop.
     reader = asyncio.create_task(receive(ws, link))
     choice: asyncio.Task | None = None
+    signal = asyncio.Event()
+    waiter = None
+    if wake:
+        ws.app.state.computer_wake = signal
+        waiter = asyncio.create_task(signal.wait())
     observation = None
     try:
         while True:
-            tasks = [reader] if choice is None else [reader, choice]
+            tasks = [t for t in (reader, choice, waiter) if t is not None]
             done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
             outgoing = None
             if reader in done:
@@ -262,8 +293,14 @@ async def serve(ws: WebSocket, link: computer_link.Link) -> None:
                 choice = observation = None
             if outgoing:
                 await ws.send_json(outgoing.model_dump(mode="json", exclude_none=True))
+            if waiter and waiter in done:
+                signal.clear()
+                waiter = asyncio.create_task(signal.wait())
+                await ws.send_json(c.Wake(type="wake", epoch=link.epoch).model_dump())
     finally:
-        active = [reader, choice] if choice else [reader]
+        if getattr(ws.app.state, "computer_wake", None) is signal:
+            ws.app.state.computer_wake = None
+        active = [t for t in (reader, choice, waiter) if t is not None]
         for task in active:
             task.cancel()
         await asyncio.gather(*active, return_exceptions=True)
@@ -298,7 +335,7 @@ async def computer_socket(ws: WebSocket) -> None:
             hello.max_image_bytes,
         )
         await ws.send_json(welcome.model_dump())
-        await serve(ws, link)
+        await serve(ws, link, wake=hello.wake)
     except (
         WebSocketDisconnect,
         ValueError,

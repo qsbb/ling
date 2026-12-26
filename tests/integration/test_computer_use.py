@@ -80,10 +80,16 @@ class Wire:
         await self.sent.put({"type": "websocket.connect"})
         return await self.read()
 
-    async def connect(self):
+    async def connect(self, *, wake=False):
         assert (await self.open())["type"] == "websocket.accept"
         await self.send(
-            dict(type="hello", version="computer.v1", arbitration="desktop.v1", scope=self.scope)
+            dict(
+                type="hello",
+                version="computer.v1",
+                arbitration="desktop.v1",
+                scope=self.scope,
+                **({"wake": True} if wake else {}),
+            )
         )
         self.epoch = (await self.recv("welcome"))["epoch"]
         await self.pulse()
@@ -693,3 +699,27 @@ async def test_uncertain_download_follows_output_across_two_save_dialogs(wire, s
     for call in wire.env.app.state.router.requests:
         payload = call["messages"][-1].content
         assert "file_a" not in payload and "dialog_1" not in payload
+
+
+async def test_local_wake_after_commit_requests_only_a_fresh_pulse(wire):
+    await wire.close()
+    await wire.connect(wake=True)
+    await wire.grant(confirm_input=True)
+    run = await wire.start()
+    assert await wire.recv("wake") == {"type": "wake", "epoch": wire.epoch}
+    assert (await wire.detail(run))["state"] == "queued"
+    assert not wire.env.app.state.router.requests and wire.received.empty()
+    await wire.send(wire.observation(await wire.watch()))
+    await wire.recv("unwatch")
+    waiting = await wire.detail(run)
+    assert (await wire.command(waiting, "approve", decision_id="stale")).status_code == 409
+    assert wire.received.empty()
+    response = await wire.command(waiting, "approve", decision_id=waiting["decision"]["id"])
+    assert response.is_success
+    await wire.recv("wake")
+    assert (await wire.detail(run))["seq"] == 0
+    await wire.pulse(taken=True)
+    status = await wire.until(lambda s: s["taken"])
+    assert status["runs"][0]["state"] == "paused" and wire.received.empty()
+    await wire.close()
+    assert wire.env.app.state.computer_wake is None

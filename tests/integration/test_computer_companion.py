@@ -8,6 +8,7 @@ import io
 import json
 import shutil
 import subprocess
+import threading
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from dataclasses import replace
@@ -296,3 +297,50 @@ async def test_ferry_real_copy_from_controls_or_cropped_canvas(
         dict(bank="东岸", place="渡口", marks=1),
         dict(bank="东岸", place="旧桥", marks=1),
     ]
+
+
+async def test_wake_while_releasing_slow_capture_keeps_the_next_task_queued(
+    logged_in, tmp_path, monkeypatch
+):
+    entered, finish = threading.Event(), threading.Event()
+    unwatch = asyncio.Event()
+    pulses = asyncio.Queue()
+    field = Field()
+    read, send, capture = Socket.recv, Socket.send, field.capture
+
+    def slow(watch):
+        entered.set()
+        assert finish.wait(10)
+        return capture(watch)
+
+    async def observe_release(self):
+        raw = await read(self)
+        if json.loads(raw)["type"] == "unwatch":
+            unwatch.set()
+        return raw
+
+    async def observe_idle(self, raw):
+        data = json.loads(raw)
+        if data["type"] == "pulse" and unwatch.is_set():
+            await pulses.put(data["idle"])
+        await send(self, raw)
+
+    monkeypatch.setattr(Socket, "recv", observe_release)
+    monkeypatch.setattr(Socket, "send", observe_idle)
+    monkeypatch.setattr(field, "capture", slow)
+    model = Scripted()
+    model.choices = [dict(kind="set_value", target_ref="edit", material="selected")]
+    async with linked(logged_in, field, tmp_path, model) as (wire, _):
+        try:
+            await wire.grant()
+            first = await wire.start(value="第一份")
+            assert await asyncio.to_thread(entered.wait, 4)
+            assert (await wire.command(first, "stop")).is_success
+            await asyncio.wait_for(unwatch.wait(), 4)
+            second = await wire.start()
+            assert await asyncio.wait_for(pulses.get(), 4) is False
+            assert (await wire.detail(second))["state"] == "queued"
+        finally:
+            finish.set()
+        assert (await done(wire, second))["outcome"] == "achieved"
+        assert field.value == MATERIAL and field.calls == 1 and len(model.requests) == 1
