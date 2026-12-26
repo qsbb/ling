@@ -49,7 +49,7 @@ sequenceDiagram
 ```
 
 1. 第一个控制帧是 `bind`。核对 `bound` 中 `protocol`、`purpose`、`capture`、`captions`、`up_hz` 和 `down_hz` 与申请一致。`bind` 和 `ready` 各自等待上限为 10 秒。入站控制帧是 UTF-8 JSON 对象，最多 32 KiB，不允许额外字段。
-2. `ready.playback` 必须为真，`capture` 与许可一致，`resources` 的每项有 `resource`、`revision`、`attachment`。本版半夏传当前挂载的一项，无动作资源时可传空数组。Web 和试听传空数组。试听只播放固定文案，不接收用户输入，不建聊天轮次。
+2. `ready.playback` 必须为真，`capture` 与许可一致，`resources` 的每项有 `resource`、`revision`、`attachment`。本版伴夏传当前挂载的一项，无动作资源时可传空数组。Web 和试听传空数组。试听只播放固定文案，不接收用户输入，不建聊天轮次。
 3. 只有 `connected` 或随后 `mic.state` 给出非空的当前 `mic_id` 才能传音。`mic_id: null` 表示不采集。识别不可用时，正式通话仍可打字。
 4. 从 `bound.ttl_ms` 开始按本机单调时钟倒计时，当前为 30 秒。每收到通过授权复核后的 `grant`，以其 `ttl_ms` 重新计时。`grant_until` 是服务端时间。续期缺失、断网、页面离开或设备失效时停止采集、播放和待执行动作。重拨要新邀请。
 
@@ -88,10 +88,12 @@ sequenceDiagram
 - `played_until` 不可倒退、超过已发送位置或在暂停中继续前进。旧输出回执不能推进新输出。失联时仅恢复已持久化、来源和受众仍有效的完整句段，不重播也不重跑工具。
 - 静音先本机停采再发 `mute(event_id, muted=true)`。复开需新的 `mic.state`。挂断本机立即生效，`hangup` 带 `event_id`，可以同时带当前 `output_id` 和 `played_until`。`ended` 表明服务端收尾，不能等待它才关麦。
 
-## 5. 半夏动作与故障
+## 5. 伴夏动作与故障
 
 设备只执行匹配当前资源、版本、挂载实例且已授权的 `cue`。`anchor` 可为正在听取的 `listen_id`、`opportunity.open` 到 `opportunity.end` 之间的 `opportunity_id`，或者 `output_id` 上的 `[at_sample, until_sample)` 起动窗口。后一种目前为相应语句开始后的 250 ms。错过时报告过期。`cue.cancel` 只取消匹配的动作。
 
 `cue.receipt` 同时绑定 `cue_id` 和 `operation_id`。`accepted` 表示收到或排队。动作 `started` 要有 `playback_started`，`completed` 要有 `playback_completed`。表情生效以 `completed + expression_applied` 为准。取消、拒绝、过期、失败和结果未知分别报告。通话音频的播放进度不证明动画已执行。
 
-`error` 带 `scope`、`code` 和 `retryable`。区分输入、输出、动作和整通电话。不要在失败后自动重新拨号、换声线、补发录音或重复执行指令。可回放 [七条交互样例](vectors.json) 检查进度与打断，再使用 [真实媒体回环测试](../../tests/integration/test_voice_call_console.py) 核对服务端和 Web 客户端的联动。
+`error` 带 `scope`、`code` 和 `retryable`。区分输入、输出、动作和整通电话。遇到 `scope=output`、`code=private_chat_required` 时，当前指令未执行。服务端发送对应的 `settled(state=failed)`，不会发送 `input.accepted`。终端提示改用网页私聊，保留通话和当前麦克风状态。下一次输入被接受后清除该提示。
+
+不要在失败后自动重新拨号、换声线、补发录音或重复执行指令。可回放 [七条交互样例](vectors.json) 检查进度与打断，再使用 [真实媒体回环测试](../../tests/integration/test_voice_call_console.py) 核对服务端和 Web 客户端的联动。
