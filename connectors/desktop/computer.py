@@ -16,6 +16,7 @@ from websockets.asyncio.client import connect
 from websockets.exceptions import ConnectionClosed, InvalidStatus
 from websockets.typing import Subprotocol
 
+from connectors.desktop.computer_frames import Upload
 from connectors.desktop.computer_surface import (
     NotCalled,
     Partial,
@@ -418,7 +419,9 @@ async def session(ws, surface: Surface, journal: Journal, executor: ThreadPoolEx
     async def send(msg):
         await ws.send(msg.model_dump_json(exclude_none=True))
 
-    v2 = getattr(ws, "subprotocol", None) == c.V2_PROTOCOL
+    protocol = getattr(ws, "subprotocol", None)
+    frames = protocol == c.V2_FRAMES
+    v2 = frames or protocol == c.V2_PROTOCOL
     if not v2 and surface.scope.artifact:
         raise ValueError("服务尚未提供成果核对，无法共享该范围")
     await send(
@@ -437,6 +440,16 @@ async def session(ws, surface: Surface, journal: Journal, executor: ThreadPoolEx
     loop = asyncio.get_running_loop()
     reader = asyncio.create_task(ws.recv())
     job: asyncio.Future[Any] | None = None
+    upload: Upload | None = None
+    publishing: asyncio.Task | None = None
+    timed_out: tuple[str, str] | None = None
+
+    async def publish(obs: c.Observation):
+        # A whole text message may have reached the peer while send() is still draining.
+        # Keep handling its reply and sampling takeover even during that drain.
+        if not computer.stop.is_set() and not surface.taken():
+            await send(obs)
+
     release = False
     next_heartbeat = 0.0
     watching: c.Watch | None = None
@@ -452,17 +465,22 @@ async def session(ws, surface: Surface, journal: Journal, executor: ThreadPoolEx
             if taken != last_taken or loop.time() >= next_heartbeat:
                 # A stopped capture can still own the only UIA thread. Don't let
                 # a wake for a different run start a second watch while it drains.
-                pulse = computer.pulse(busy=job is not None)
+                pulse = computer.pulse(busy=job is not None or publishing is not None)
                 last_taken = pulse.taken
                 if pulse.taken or not pulse.ready:
                     computer.stop.set()
                 await send(pulse)
                 next_heartbeat = loop.time() + (0.5 if watching else 2)
             done, _ = await asyncio.wait(
-                [reader, job] if job else [reader],
+                [task for task in (reader, job, publishing) if task is not None],
                 timeout=min(0.05, max(0, next_heartbeat - loop.time())),
                 return_when=asyncio.FIRST_COMPLETED,
             )
+            if publishing and publishing in done:
+                publishing.result()
+                publishing = None
+                if not watching:
+                    next_heartbeat = 0
             if reader in done:
                 data = decode(reader.result())
                 if data.get("epoch") != computer.epoch:
@@ -479,6 +497,8 @@ async def session(ws, surface: Surface, journal: Journal, executor: ThreadPoolEx
                         stop.run_revision,
                     ):
                         computer.stop.set()
+                        if upload:
+                            upload.ready.set()
                         watching = None
                         if stop.settled_op:
                             journal.forget(computer.pair, stop.settled_op)
@@ -487,6 +507,14 @@ async def session(ws, surface: Surface, journal: Journal, executor: ThreadPoolEx
                             computer.unwatch()
                             release = False
                             next_heartbeat = loop.time() + 0.5 if stop.wait_change else 0
+                elif kind == "frame_ready" and frames:
+                    ack = c.FrameReady.model_validate(data)
+                    if (ack.watch_id, ack.frame_id) == timed_out:
+                        timed_out = None
+                    elif not computer.stop.is_set():
+                        if not upload:
+                            raise ValueError("unexpected image receipt")
+                        upload.confirm(ack)
                 elif kind == "renew":
                     if not v2:
                         raise ValueError("unexpected renewal")
@@ -498,7 +526,7 @@ async def session(ws, surface: Surface, journal: Journal, executor: ThreadPoolEx
                 elif job:
                     raise ValueError("concurrent commands")
                 elif kind == "watch":
-                    if watching:
+                    if watching or publishing:
                         raise ValueError("concurrent watch")
                     watching = c.Watch.model_validate(data)
                     computer.stop.clear()
@@ -522,18 +550,35 @@ async def session(ws, surface: Surface, journal: Journal, executor: ThreadPoolEx
             if job and job in done:
                 result = job.result()
                 job = None
-                if isinstance(result, c.Receipt):
+                if upload:
+                    if result is not None and not result.issue and not computer.valid(float("inf")):
+                        result = upload.expired(computer)
+                    if upload.sent and not upload.ready.is_set() and upload.obs.frame:
+                        timed_out = upload.obs.watch_id, upload.obs.frame.frame_id
+                    upload = None
+                    if release or result is None or computer.stop.is_set() or surface.taken():
+                        next_heartbeat = 0
+                    else:
+                        publishing = asyncio.create_task(publish(result))
+                elif isinstance(result, c.Receipt):
                     await send(result)
                 elif not release and isinstance(result, tuple):
                     obs, image = result
                     if computer.stop.is_set() or surface.taken():
                         next_heartbeat = 0
+                    elif image and frames:
+                        upload = Upload(obs, image)
+                        job = asyncio.create_task(upload.send(ws, computer))
+                    elif frames:
+                        publishing = asyncio.create_task(publish(obs))
                     else:
                         await send(obs)
                         if image:
                             await ws.send(image)
+                    obs = image = None
                 elif not release:
                     await send(result)
+                result = None
                 if release:
                     computer.unwatch()
                     release = False
@@ -541,8 +586,13 @@ async def session(ws, surface: Surface, journal: Journal, executor: ThreadPoolEx
     finally:
         computer.stop.set()
         reader.cancel()
+        if publishing:
+            publishing.cancel()
+            await asyncio.gather(publishing, return_exceptions=True)
         await asyncio.gather(reader, return_exceptions=True)
         if job:
+            if upload:
+                job.cancel()
             await asyncio.gather(job, return_exceptions=True)
         computer.unwatch()
 
@@ -554,7 +604,7 @@ async def run(url: str, token: str, surface: Surface, journal: Journal) -> None:
                 async with Direct(
                     url,
                     additional_headers={"Authorization": "Bearer " + token},
-                    subprotocols=[Subprotocol(c.V2_PROTOCOL)],
+                    subprotocols=[Subprotocol(c.V2_FRAMES), Subprotocol(c.V2_PROTOCOL)],
                     proxy=None,
                     max_size=c.MAX_TEXT_FRAME,
                     compression=None,

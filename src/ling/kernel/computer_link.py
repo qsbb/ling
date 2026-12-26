@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import io
 import json
 from dataclasses import dataclass
@@ -18,7 +19,7 @@ from ling.domains.desktop.service import lock_device
 from ling.infra.db import session_scope
 from ling.infra.models import utcnow
 from ling.infra.security import new_id
-from ling.kernel import computer_context, computer_readings
+from ling.kernel import computer_context, computer_frames, computer_readings
 from ling.kernel import computer_use as controller
 
 
@@ -62,6 +63,7 @@ class Link:
     last_waited: str = ""
     wait_run: tuple[str, int] | None = None
     previous: computer_context.Previous | None = None
+    inbox: computer_frames.Inbox | None = None
 
     async def device(self, db):
         device = await lock_device(db, self.actor)
@@ -90,6 +92,8 @@ class Link:
         self.inspecting = None
         self.stage = ""
         if watch:
+            if self.inbox:
+                self.inbox.release(watch.watch_id)
             return c.Unwatch(
                 type="unwatch",
                 wait_change=bool(self.wait_scene),
@@ -113,7 +117,8 @@ class Link:
                     return self.release()
                 if (
                     self.watch.goal_rev
-                    and self.stage not in {"watch", "issued"}
+                    and self.stage != "issued"
+                    and (self.stage != "watch" or (self.inbox and self.inbox.data))
                     and monotonic() >= self.renew_after
                 ):
                     duration = ex.remaining(context[0], utcnow())
@@ -229,6 +234,18 @@ class Link:
             self.renew_after = monotonic() + watch.remaining_ms / 2000
             return watch
 
+    async def block(self, data: bytes):
+        if self.inbox is None:
+            raise ex.Stale
+        reply = self.inbox.add(self.watch if self.stage == "watch" else None, data)
+        if reply and self.watch:
+            # Do not request a commit after a stop, authorization change or takeover.
+            async with session_scope() as db:
+                device = await self.device(db)
+                if not await self.active(db, device, self.watch):
+                    return self.release()
+        return reply
+
     async def on_observation(self, obs: c.Observation, pixels: bytes | None):
         watch = self.watch
         if not watch or self.stage != "watch" or obs.watch_id != watch.watch_id:
@@ -244,6 +261,9 @@ class Link:
         )
         self.last_seq, self.stage = obs.capture_seq, "thinking"
         previous, self.previous = self.previous, None
+        if pixels and obs.frame:
+            # The control reader remains live while decoding and normalizing the image.
+            pixels = await asyncio.to_thread(image, obs.frame, pixels)
         async with session_scope() as db:
             device = await self.device(db)
             context = await self.active(db, device, watch)
@@ -465,6 +485,8 @@ class Link:
 
     async def close(self):
         self.previous = None
+        if self.inbox:
+            self.inbox.clear()
         async with session_scope() as db:
             device = await lock_device(db, self.actor)
             if device and device.computer_epoch == self.epoch:

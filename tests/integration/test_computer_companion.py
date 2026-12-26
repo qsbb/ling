@@ -53,11 +53,13 @@ class Socket:
 
 
 @asynccontextmanager
-async def linked(env, surface, tmp_path, router):
+async def linked(env, surface, tmp_path, router, *, frames=False):
     env.app.state.router = router
     pair = await env.client.put(DESK + "/pair", json={"name": "本机演练"})
     wire = Wire(env, pair.json()["token"], surface.scope.model_dump())
     protocols = [c.V2_PROTOCOL] if surface.scope.artifact else []
+    if frames:
+        protocols = [c.V2_FRAMES, c.V2_PROTOCOL]
     opening = await wire.open(protocols=protocols)
     assert opening["type"] == "websocket.accept"
     sock = Socket(wire)
@@ -386,15 +388,18 @@ async def test_wake_while_releasing_slow_capture_keeps_the_next_task_queued(
         assert field.value == MATERIAL and field.calls == 1 and len(model.requests) == 1
 
 
+@pytest.mark.parametrize("frames", [False, True])
 @pytest.mark.parametrize("flags", ["reverse", "canvas&reverse"])
-async def test_real_download_and_version_bound_acceptance(logged_in, tmp_path, monkeypatch, flags):
+async def test_real_download_and_version_bound_acceptance(
+    logged_in, tmp_path, monkeypatch, flags, frames
+):
     allow_test_vision(monkeypatch)
     router = FerryModel()
     original = (FIXTURES / "ferry.html").resolve()
     surface = Browser(tmp_path, flags, original=original)
     try:
-        async with linked(logged_in, surface, tmp_path, router) as (wire, socket):
-            assert socket.subprotocol == c.V2_PROTOCOL
+        async with linked(logged_in, surface, tmp_path, router, frames=frames) as (wire, socket):
+            assert socket.subprotocol == (c.V2_FRAMES if frames else c.V2_PROTOCOL)
             status = await wire.status()
             await wire.grant(mode="operate", vision_model=status["vision_model"]["key"])
             run = await wire.start(

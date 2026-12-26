@@ -23,7 +23,7 @@ from ling.domains.desktop.service import HEARTBEAT_TTL, lock_device
 from ling.infra.db import session_scope
 from ling.infra.models import utcnow
 from ling.infra.security import hash_token
-from ling.kernel import computer_link, computer_use, solitude
+from ling.kernel import computer_frames, computer_link, computer_use, solitude
 from ling.ports.computer_use import ComputerRequest
 
 
@@ -379,7 +379,10 @@ def credential(ws: WebSocket) -> str:
 
 
 async def read_json(ws: WebSocket) -> dict:
-    text = await ws.receive_text()
+    return decode(await ws.receive_text())
+
+
+def decode(text: str) -> dict:
     ex.require(len(text.encode()) <= c.MAX_TEXT_FRAME)
     raw = parse_model_json(text)
     if not isinstance(raw, dict):
@@ -389,10 +392,22 @@ async def read_json(ws: WebSocket) -> dict:
 
 async def receive(ws: WebSocket, link: computer_link.Link):
     async with asyncio.timeout(HEARTBEAT_TTL.total_seconds()):
-        raw = await read_json(ws)
+        if link.inbox:
+            packet = await ws.receive()
+            if packet["type"] == "websocket.disconnect":
+                raise WebSocketDisconnect(packet.get("code", 1000))
+            if packet.get("bytes") is not None:
+                return packet["bytes"], None
+            ex.require(isinstance(packet.get("text"), str))
+            raw = decode(packet["text"])
+        else:
+            raw = await read_json(ws)
         kind = raw.get("type")
         if kind == "observation":
             obs = c.Observation.model_validate(raw)
+            if link.inbox and obs.watch_id == link.inbox.released:
+                # This upload lost a race with a stop. Do not touch the next buffer.
+                return obs, None
             pixels = None
             if obs.frame:
                 ex.require(
@@ -402,9 +417,13 @@ async def receive(ws: WebSocket, link: computer_link.Link):
                     and obs.frame.byte_length <= link.max_bytes
                     and obs.frame.local == link.watch.local_frame
                 )
-                if not obs.frame.local:
-                    data = await ws.receive_bytes()
-                    pixels = await asyncio.to_thread(computer_link.image, obs.frame, data)
+                if not obs.frame.local and not link.inbox:
+                    pixels = await ws.receive_bytes()
+            if link.inbox:
+                ex.require(
+                    link.stage == "watch" and link.watch and link.watch.watch_id == obs.watch_id
+                )
+                pixels = link.inbox.consume(obs)
             return obs, pixels
         specs: dict[str, type[c.Connected]] = {
             "pulse": c.Pulse,
@@ -436,12 +455,15 @@ async def serve(ws: WebSocket, link: computer_link.Link, *, wake: bool) -> None:
             outgoing = None
             if reader in done:
                 msg, pixels = reader.result()
-                if isinstance(msg, c.Pulse):
+                if isinstance(msg, bytes):
+                    outgoing = await link.block(msg)
+                elif isinstance(msg, c.Pulse):
                     outgoing = await link.pulse(msg)
                 elif isinstance(msg, c.Observation):
                     if link.watch and msg.watch_id == link.watch.watch_id and choice is None:
                         observation = msg
                         choice = asyncio.create_task(link.on_observation(msg, pixels))
+                    pixels = None
                 elif isinstance(msg, c.Inspected):
                     outgoing = await link.inspected(msg)
                 elif isinstance(msg, c.Ready):
@@ -484,8 +506,10 @@ async def computer_socket(ws: WebSocket) -> None:
             ex.require(
                 device and device.token_hash and hmac.compare_digest(device.token_hash, supplied)
             )
-        v2 = c.V2_PROTOCOL in ws.scope.get("subprotocols", ())
-        await ws.accept(subprotocol=c.V2_PROTOCOL if v2 else None)
+        offered = ws.scope.get("subprotocols", ())
+        frames = c.V2_FRAMES in offered
+        v2 = frames or c.V2_PROTOCOL in offered
+        await ws.accept(subprotocol=c.V2_FRAMES if frames else c.V2_PROTOCOL if v2 else None)
         async with asyncio.timeout(HEARTBEAT_TTL.total_seconds()):
             hello = c.Hello.model_validate(await read_json(ws))
             ex.require((hello.version == "computer.v2") == v2)
@@ -502,6 +526,7 @@ async def computer_socket(ws: WebSocket) -> None:
             settings.actor_id,
             welcome.epoch,
             hello.max_image_bytes,
+            inbox=computer_frames.Inbox(hello.max_image_bytes) if frames else None,
         )
         await ws.send_json(welcome.model_dump())
         await serve(ws, link, wake=hello.wake)

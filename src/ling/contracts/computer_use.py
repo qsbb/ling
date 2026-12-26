@@ -39,6 +39,9 @@ Effect = Literal["not_called", "observed", "unchanged", "verified", "partial", "
 Check = Literal["explore", "value", "copy", "review", "artifact"]
 OutputFormat = Literal["png", "json", "text"]
 V2_PROTOCOL = "ling.computer.v2"
+V2_FRAMES = "ling.computer.v2.frames"
+# At 1 MiB/s this keeps the serialized part of a frame near one local handover poll.
+FRAME_BLOCK = 64 * 1024
 V2_MEDIA = "application/vnd.ling.computer.v2+json"
 InputKind = Literal[
     "invoke", "set_value", "click", "drag", "scroll", "key", "type_text", "switch", "launch"
@@ -432,6 +435,14 @@ class Welcome(Connected):
     type: Literal["welcome"]
     version: Literal["computer.v1", "computer.v2"]
     pairing_rev: Index
+
+
+class FrameReady(Connected):
+    """The service has received this specific PNG. It still needs a fresh observation."""
+
+    type: Literal["frame_ready"]
+    watch_id: Ref
+    frame_id: Ref
 
 
 class Wake(Connected):

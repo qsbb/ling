@@ -139,7 +139,11 @@ py tests\fixtures\computer_use\verify.py C:\Handover --handover
 
 以下端点均需所有者身份。配对令牌连接 `/v1/desktop/companion/computer` 时使用 `Authorization: Bearer`，不放在 URL 中。观察不进入聊天消息，图片和控件列表不存入任务历史。
 
-新版伴生端在握手中提供 `ling.computer.v2`。只有协商成功才使用 `computer.v2` 和版本核对，否则沿用 `computer.v1` 的原有功能。启用了成果核对的共享不能降级。控制台请求用 `Accept: application/vnd.ling.computer.v2+json` 选择新版视图，写入沿用 `Content-Type: application/json` 与所有者校验。旧页面仍能暂停、停止新版任务。
+新版伴生端在握手中依次提供 `ling.computer.v2.frames` 和 `ling.computer.v2`。两者都使用 `computer.v2` 和版本核对。若服务未协商子协议，沿用 `computer.v1` 的原有功能。启用了成果核对的共享不能降到 v1。控制台请求用 `Accept: application/vnd.ling.computer.v2+json` 选择新版视图，写入沿用 `Content-Type: application/json` 与所有者校验。旧页面仍能暂停、停止新版任务。
+
+选中 `ling.computer.v2.frames` 时，PNG 按顺序分块，每块最多 64 KiB 内容。每条二进制消息依次包含观察许可编号、换行、画面编号、换行、总字节数、起始偏移和内容。两个数字均为 4 字节无符号大端整数。服务每次只接收一张图，校验通过后回 `frame_ready`。电脑再次检查本机接管状态和许可有效期，才发出对应的 `observation`。服务会再次核对任务、权限和图像，之后才能交给已选模型。旧版整图传输仍按原顺序发送。
+
+分块期间可处理接管和停止。尚未提交的图像随观察结束丢弃。发往网络的部分无法收回，已被模型接收的数据也无法撤回。网络完全堵塞时，以电脑本机的接管为先，页面更新可能延迟。
 
 | 方法与路径 | 用途 |
 | --- | --- |
