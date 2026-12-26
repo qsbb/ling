@@ -456,7 +456,7 @@ class WindowsSurface:
             seen: set[str] = set()
             for node in nodes:
                 self._check_watch()
-                if len(scene.targets) >= 256:
+                if len(scene.targets) >= c.MAX_TARGETS:
                     scene.truncated = True
                     break
                 info = node.element_info
@@ -556,29 +556,42 @@ class WindowsSurface:
         except Exception as exc:
             raise Unavailable("target_changed") from exc
 
+    def _switch_title(self, window: Window) -> str:
+        root = self.resolve(window)
+        self._check_watch()
+        if not self.native.visible(window.hwnd) or not public(root.element_info):
+            raise NotCalled
+        title = root.element_info.name or ""
+        if not public(root.element_info) or not self.native.visible(window.hwnd):
+            raise NotCalled
+        return title
+
     def _navigation(self, scene, win, watch):
         for key, window in self.windows.items():
             self._check_watch()
             if win.hwnd == window.hwnd:
                 continue
+            if len(scene.targets) >= c.MAX_TARGETS:
+                scene.truncated = True
+                return
             try:
-                root = self.resolve(window)
+                title = self._switch_title(window)
             except Exception:
                 continue
             self._check_watch()
-            with contextlib.suppress(Exception):
-                if public(root.element_info) and self.native.visible(window.hwnd):
-                    name = display(root.element_info.name, scene=scene)
-                    scene.targets.append(
-                        c.Target(
-                            target_ref=key,
-                            state_ref=signature(window, name),
-                            name=name,
-                            role="Window",
-                            actions=["switch"] if watch.mode == "operate" else [],
-                        )
-                    )
+            scene.targets.append(
+                c.Target(
+                    target_ref=key,
+                    state_ref=signature(window, title),
+                    name=display(title, scene=scene),
+                    role="Window",
+                    actions=["switch"] if watch.mode == "operate" else [],
+                )
+            )
         for key, (app, stamp) in self.apps.items():
+            if len(scene.targets) >= c.MAX_TARGETS:
+                scene.truncated = True
+                return
             scene.targets.append(
                 c.Target(
                     target_ref=key,
@@ -599,6 +612,7 @@ class WindowsSurface:
 
     def _execute(self, scene: Scene, action: c.Action, watch: c.Watch, allowed: Callable[[], bool]):
         win: Window = scene.nodes["window"]
+        launched: tuple[int, float] | None = None
 
         def current() -> bool:
             return self.native.foreground() == win.hwnd and allowed()
@@ -609,18 +623,29 @@ class WindowsSurface:
             self.native.pointer(win.hwnd, action, scene.points(action), current)
         elif isinstance(action, c.Invoke) and action.kind == "switch":
             target = self.windows[action.target_ref]
-            self.resolve(target)
-            if not current():
+            try:
+                title = self._switch_title(target)
+            except Exception as exc:
+                raise NotCalled from exc
+            if (
+                scene.target(action.target_ref).state_ref != signature(target, title)
+                or not current()
+            ):
                 raise NotCalled
             self.native.activate(target.hwnd)
         elif isinstance(action, c.Invoke) and action.kind == "launch":
             import psutil
 
             path, stamp = self.apps[action.target_ref]
-            if file_id(path) != stamp or not current():
-                raise NotCalled
+            try:
+                if file_id(path) != stamp or not current():
+                    raise NotCalled
+            except OSError as exc:
+                raise NotCalled from exc
             proc = subprocess.Popen([str(path)], cwd=path.parent, shell=False)
-            self.started[proc.pid] = psutil.Process(proc.pid).create_time()
+            started = psutil.Process(proc.pid).create_time()
+            self.started[proc.pid] = started
+            launched = (proc.pid, started)
         else:
             node = scene.nodes[action.target_ref]
 
@@ -696,9 +721,9 @@ class WindowsSurface:
                         return False
 
                 self.native.keys(win.hwnd, action, focused)
-        return self._verify(scene, watch, action, allowed)
+        return self._verify(scene, watch, action, allowed, launched=launched)
 
-    def _verify(self, old, watch, action, allowed):
+    def _verify(self, old, watch, action, allowed, *, launched=None):
         if not allowed():
             return "unknown", ""
         try:
@@ -707,6 +732,19 @@ class WindowsSurface:
             return "unknown", ""
         if not allowed():
             return "unknown", ""
+        if isinstance(action, c.Invoke) and action.kind in {"switch", "launch"}:
+            # Another selected window may have taken focus. Its changes cannot
+            # settle a switch or show that the requested program opened.
+            active: Window = after.nodes["window"]
+            if action.kind == "switch":
+                target = self.windows[action.target_ref]
+                if active != target and not (
+                    (active.pid, active.started) == (target.pid, target.started)
+                    and self.native.top(active.hwnd, 3) == target.hwnd
+                ):
+                    return "unknown", ""
+            elif (active.pid, active.started) != launched:
+                return "unknown", ""
         if after.check_result == "copy_created":
             return "verified", "copy_created"
         if isinstance(action, c.Edit):

@@ -21,6 +21,7 @@ from pydantic import (
 MAX_BYTES = 8 * 1024 * 1024
 MAX_PIXELS = 4096 * 2304
 MAX_TEXT_FRAME = 512 * 1024
+MAX_TARGETS = 256
 Ref = Annotated[str, StringConstraints(pattern=r"^[a-zA-Z0-9_-]{1,64}$")]
 Label = Annotated[
     str,
@@ -595,7 +596,7 @@ class Observation(Bound):
     surface_ref: Ref | None = None
     output_ref: Ref | None = None
     artifact: ArtifactRead | None = None
-    targets: Annotated[list[Target], Field(max_length=256)]
+    targets: Annotated[list[Target], Field(max_length=MAX_TARGETS)]
     frame: Frame | None = None
     truncated: StrictBool = False
     issue: Literal[
