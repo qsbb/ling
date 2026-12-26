@@ -294,8 +294,10 @@ def writing_prompt(view: dict) -> str:
     ]
     if "search" in view["动作"]:
         rules.append('另需资料可用 {"action":"search","text":"本地检索词"}。结果为空表示未找到，重复同一查询不会增加信息。')
-    if view.get("可对照的旧稿号"):
-        rules.append("需要对照其他稿件时用 read，ref 从可对照的旧稿号中选。已经展示的版本无需再打开。")
+    if refs := view.get("可对照的旧稿号"):
+        example = json.dumps({"action": "read", "ref": refs[0]}, separators=(",", ":"))
+        numbers = "、".join(map(str, refs))
+        rules.append(f"想对照旧稿，read 的 ref 只能选 {numbers}。例如 {example}。已经展示的稿件可以直接读。")
     if previous := view.get("上次主动等待"):
         rules.append("你上次选的回看时间已到。" if previous["已经到时"] else "还没到你上次选的回看时间。")
     latest = view.get("已读回的最新稿")

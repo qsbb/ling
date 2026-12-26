@@ -406,9 +406,12 @@ async def test_only_earlier_verified_versions_need_an_explicit_read(logged_in, r
     for _ in range(2):
         assert await advance(settings, model, clock=lambda: route.now)
     assert "read" in model.inputs[0]["动作"] and model.inputs[0]["可对照的旧稿号"] == [earlier]
+    assert f'{{"action":"read","ref":{earlier}}}' in model.rules[0]
+    assert f'{{"action":"read","ref":{latest}}}' not in model.rules[0]
     assert model.inputs[1]["上一步观察"]["body"] == FIRST
     assert model.inputs[1]["已读回的最新稿"]["body"] == LAST
     assert "read" not in model.inputs[1]["动作"]
+    assert '"action":"read"' not in model.rules[1]
     assert (await get(logged_in, work.id))["state"] == "completed"
 
 
