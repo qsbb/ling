@@ -37,6 +37,17 @@ class Options:
     can_write: bool
     can_start: bool
 
+    def original_choice(self, inspiration: dict) -> str | None:
+        """A previous choice names one source, not everything available at the time."""
+        key = inspiration.get("selected")
+        if not key or key not in self.sources or self.sources[key] != inspiration["sources"].get(key):
+            return None
+        # An edited motive can still permit reading the old draft. That does
+        # not mean the author chose today's wording when starting that draft.
+        if self.motive_versions.get(key) != inspiration.get("revision"):
+            return None
+        return next((alias for alias, source in self.aliases.items() if source == key), None)
+
     def prompt(self) -> str:
         prompt = (
             "可以休息、做自己的事，也可以从本轮材料选一条灵感。"

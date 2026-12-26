@@ -114,6 +114,7 @@ async def test_next_scheduled_slot_can_resume_a_private_work_without_leaking_its
     decision = await _scheduled_choice(logged_in, route, {"action": "resume_work", "target": wid})
     [item] = decision["自己在做或做过的事"]
     assert item["id"] == wid and item["可继续"] and item["现存稿号"] == ref
+    assert item["当时选用的灵感"] == "m1"
     assert item["objective"] == "私人创作"
     assert NOTE not in route.last_observation and FIRST not in route.last_observation
     assert (await get(logged_in, wid, "/events"))[-1]["kind"] == "priority"
@@ -126,6 +127,89 @@ async def test_next_scheduled_slot_can_resume_a_private_work_without_leaking_its
         assert not await db.scalar(select(Message.id))
         assert not await db.scalar(select(ProactiveOpportunity.id))
         assert not await db.scalar(select(IntentRow.id).where(IntentRow.kind == "reach_out"))
+
+
+@pytest.mark.parametrize("change", ["new_number", "revised", "independent"])
+async def test_later_creation_links_the_original_choice_only_in_this_private_menu(
+    logged_in, route, yesterday, private_days, change,
+):
+    await _choose(logged_in, route, {"action": "work", "ref": "m1"})
+    wid = (await _one_work()).id
+    settings = worker.get_settings()
+    assert await advance(settings, Model(dict(action="write", text=FIRST)), clock=lambda: route.now)
+    ref = (await get(logged_in, wid))["latest"]
+    assert await advance(settings, Model(dict(action="submit", ref=ref, note=NOTE)), clock=lambda: route.now)
+    route.now += timedelta(days=1)
+    other = "换个角度，想写写柜子旁的旧台灯"
+    if change == "revised":
+        await private_days({"decision": "revise_motive", "ref": "m1", "note": other, "basis": ["m1"]})
+    else:
+        await private_days({"decision": "remember_motive", "note": other, "basis": []})
+    original = route.stream
+    packets = []
+
+    async def choose(*args, **kwargs):
+        packets.append(json.loads(kwargs["messages"][-1].content))
+        if len(packets) == 2:
+            route.decision = {"action": "rest"}
+        async for chunk in original(*args, **kwargs):
+            yield chunk
+
+    route.stream = choose
+    action = "independent" if change == "independent" else "rest"
+    await _choose(logged_in, route, {"action": action})
+    [prior] = packets[0]["自己在做或做过的事"]
+    assert prior["id"] == wid and prior["state"] == "completed"
+    assert FIRST not in str(packets) and NOTE not in str(packets)
+    assert yesterday["id"] not in str(packets)
+    current = packets[0]["最近仍在意、可以改口的几件事（不是事实）"]
+    assert current[0]["id"] == "m1" and current[0]["text"] == other
+    if change == "revised":
+        assert "当时选用的灵感" not in prior and IDEA not in str(packets)
+    else:
+        assert current[1]["text"] == IDEA and prior["当时选用的灵感"] == current[1]["id"] == "m2"
+    if change == "independent":
+        [clean] = packets[1]["自己在做或做过的事"]
+        assert clean["id"] == wid and "当时选用的灵感" not in clean
+        assert IDEA not in str(packets[1]) and other not in str(packets[1])
+
+
+async def test_forgetting_the_work_while_queued_withdraws_the_link_but_keeps_the_thought(
+    logged_in, route, private_days,
+):
+    from ling.kernel.life_association import Withdrawn
+
+    await private_days({"decision": "keep", "note": IDEA, "basis": []})
+    await _choose(logged_in, route, {"action": "work", "ref": "n1"})
+    wid = (await _one_work()).id
+    route.now += timedelta(days=1)
+    stream = route.stream
+    attempts = []
+
+    async def queued(*args, **kwargs):
+        [item] = json.loads(kwargs["messages"][-1].content)["自己在做或做过的事"]
+        attempts.append(item.get("当时选用的灵感"))
+        await command(logged_in, wid, "forget")
+        try:
+            await kwargs["recheck_authorization"]()
+        except Withdrawn:
+            attempts.append("withdrawn")
+            raise
+        attempts.append("sent")
+        async for chunk in stream(*args, **kwargs):
+            yield chunk
+
+    route.stream = queued
+    await _choose(logged_in, route, {"action": "work", "ref": "n1"})
+    assert attempts == ["n1", "withdrawn"]
+    assert (await logged_in.client.get("/v1/work")).json() == []
+    assert (await logged_in.client.get("/v1/life/reflection")).json()["text"] == IDEA
+    route.stream = stream
+    route.now += timedelta(days=1)
+    await _choose(logged_in, route, {"action": "work", "ref": "n1"})
+    assert wid not in route.last_observation and IDEA in route.last_observation
+    [fresh] = (await logged_in.client.get("/v1/work")).json()
+    assert fresh["id"] != wid
 
 
 @pytest.mark.parametrize("attribution", ["estimated", "self_assessment", "owner", "unknown"])

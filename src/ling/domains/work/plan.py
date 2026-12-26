@@ -529,7 +529,7 @@ async def wake_conditions(db, actor, now, *, on_completed):
             release_wait(db, w, now, "knowledge_updated", {"knowledge_changed": True, **query})
 
 
-async def life_view(db, actor, now, *, lock=False, private_current=None):
+async def life_view(db, actor, now, *, lock=False, private_current=None, original_choice=None):
     from ling.domains.work.service import (
         TERMINAL,
         current,
@@ -577,6 +577,8 @@ async def life_view(db, actor, now, *, lock=False, private_current=None):
             # Only the work itself may receive its prose. A later, unrelated
             # initiative can continue this ID without inheriting that material.
             summary.update(objective="私人创作", 便笺=None, 上次观察={})
+            if intact and original_choice and (ref := original_choice(w.source["inspiration"])):
+                summary["当时选用的灵感"] = ref
         own.append(
             {
                 **summary,

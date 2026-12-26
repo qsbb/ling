@@ -340,13 +340,15 @@ async def consider(
     restricted = False
     motives = None
     creative_options = None
+    linked = False
 
-    async def own_work(db: AsyncSession, *, lock: bool = False) -> dict:
+    async def own_work(db: AsyncSession, *, lock: bool = False, at: datetime = now) -> dict:
         from ling.domains.work.plan import life_view
 
         return await life_view(
             db, settings.actor_id, now, lock=lock,
-            private_current=lambda w: life_creation.work_current(db, settings, w, now, lock=lock),
+            private_current=lambda w: life_creation.work_current(db, settings, w, at, lock=lock),
+            original_choice=creative_options.original_choice if creative_options else None,
         )
 
     async def still_open(db: AsyncSession, *, lock: bool = False) -> bool:
@@ -365,6 +367,8 @@ async def consider(
             if not await still_open(session) or (
                 menu.prior and not await solitude.same_menu(session, settings, await solitude.config(session, settings), menu)
             ):
+                raise life_association.Withdrawn
+            if linked and await own_work(session, at=now + timedelta(seconds=monotonic() - started)) != initiatives:
                 raise life_association.Withdrawn
 
     async with session_scope() as session:
@@ -402,9 +406,6 @@ async def consider(
         clues = await own_clues(session, settings.actor_id)
         work_revision, work_policy = await work.policy(session, settings.actor_id)
         enabled = work_policy.enabled
-        if enabled:
-            initiatives = await own_work(session)
-            clues.update(initiatives)
         policy = await published_life_policy(session)
         presence = await PresenceService(session, actor_id=settings.actor_id, policy=policy).snapshot(now=now)
         clues["当前状态"] = {"精力": presence.energy, "饱腹": presence.satiety}
@@ -450,6 +451,10 @@ async def consider(
         context = await _initiative_context(session, settings, cfg, work_revision, now) if enabled else None
         if restricted or (autonomous and menu.prior):
             creative_options = life_creation.options(settings, association, motives, menu, can_start=context is not None)
+        if enabled:
+            initiatives = await own_work(session)
+            clues.update(initiatives)
+            linked = any("当时选用的灵感" in item for item in initiatives["自己在做或做过的事"])
         can_read = (router is not None and reflection_generation == menu.generation
                     and await solitude.may_offer(session, cfg, activity.id)
                     and await solitude.valid_lease(session, menu))
@@ -506,6 +511,11 @@ async def consider(
         clean = {"刚开始的时段": title, "可用能力": clues["可用能力"], "自己的模拟身体": baseline}
         if enabled:
             clean.update(initiatives)
+            if linked:
+                clean["自己在做或做过的事"] = [
+                    {k: v for k, v in item.items() if k != "当时选用的灵感"}
+                    for item in initiatives["自己在做或做过的事"]
+                ]
         choice = await _decision(
             settings, router, independent_prompt, clean,
             profile="life.action", timeout=MOTIVE_TIMEOUT_SECONDS, **checks,
