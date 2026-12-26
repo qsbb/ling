@@ -529,7 +529,8 @@ async def test_contact_voice_with_new_inbound(logged_in, monkeypatch, interrupt)
             )
 
 
-async def test_life_open_result(logged_in, monkeypatch):
+@pytest.mark.parametrize("expired", [False, True])
+async def test_life_open_result(logged_in, monkeypatch, expired):
     from tests.integration.test_independent_reading import OPEN, PUBLIC, Loop
 
     env = logged_in
@@ -540,7 +541,14 @@ async def test_life_open_result(logged_in, monkeypatch):
     search = await run(env, "public_search")
     assert search["status"] == "ok", search
     loop.answer = OPEN
+    if expired:
+        monkeypatch.setattr(life, "utcnow", lambda: _at(630))
     result = await run(env, "public_open", 2)
+    if expired:
+        assert result["status"] == "blocked" and not loop.materials
+        assert [what for what, _ in loop.fetches] == ["search"]
+        assert len(loop.decisions) == 1
+        return
     assert result["status"] == "ok", result
     assert [what for what, _ in loop.fetches] == ["search", "page"]
     assert "吉他" in loop.materials[0]["外部正文"]

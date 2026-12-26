@@ -7,15 +7,18 @@ import json
 from sqlalchemy import select
 
 from ling.domains.activity.service import ActivityService
+from ling.domains.agenda.timeline import boundary_view
 from ling.domains.desktop import local_workshop
+from ling.domains.evidence_kinds import schedule_choice
 from ling.domains.intent.service import IntentService
 from ling.infra.db import session_scope
-from ling.infra.models import ActivityRow, IntentRow, ScheduleSegmentRow, utcnow
+from ling.infra.models import ActivityRow, IntentRow, utcnow
 from ling.kernel import (
     activity_continuity,
     activity_creative,
     activity_search,
     independent_activity,
+    schedule_activity,
 )
 from ling.kernel.work import boundaries
 from ling.models.call_evidence import track_calls
@@ -24,32 +27,33 @@ from .catalog import INTENTS
 
 
 async def _private_slot(db, actor, now):
-    # Only an already-started, unbound segment can accept a new wish.
-    segment = await db.scalar(
-        select(ScheduleSegmentRow)
-        .join(ActivityRow, ActivityRow.schedule_segment_id == ScheduleSegmentRow.id)
-        .where(
-            ActivityRow.actor_id == actor,
-            ActivityRow.started_at.is_not(None),
-            ActivityRow.ended_at.is_(None),
-            ScheduleSegmentRow.start_at <= now,
-            ScheduleSegmentRow.end_at > now,
-            ScheduleSegmentRow.is_leaf.is_(True),
-            ScheduleSegmentRow.status == "current",
-        )
-        .order_by(ActivityRow.started_at.desc())
-        .limit(1)
-    )
-    if not segment or not await activity_creative.own_slot(db, actor, segment.id):
+    # Refinements describe the current step. Only the original occurrence owns the choice.
+    view = await boundary_view(db, actor_id=actor, now=now)
+    original = view.occurrence
+    if not original:
         return None
-    return segment
+    source = await ActivityService(db, actor_id=actor).activity_for_segment(original.segment_id)
+    if (
+        not source
+        or source.origin != "simulated"
+        or not source.is_active
+        or source.ended_at
+        or not source.started_at
+        or not original.start_at <= source.started_at <= now
+        or schedule_choice(source) not in {"simulate", "body"}
+        or not await schedule_activity.sources_valid(db, actor, source, now)
+    ):
+        return None
+    step = view.steps[-1] if view.steps else original
+    if not await activity_creative.own_slot(db, actor, step.segment_id):
+        return None
+    return original
 
 
-async def _conditions(db, settings, now):
+async def _slot_conditions(db, actor, now):
     """Read the same gates for the page and again at execution, without starting an activity."""
     from ling.domains.presence.body import rest
 
-    actor = settings.actor_id
     issues = []
     if not await boundaries.attention(db, actor, now):
         state = await rest(db, actor, now)
@@ -57,17 +61,23 @@ async def _conditions(db, settings, now):
     segment = await _private_slot(db, actor, now)
     if not segment:
         issues.append("当前没有可用的独处时段")
-    desk = local_workshop.inspect_desk(settings.data_dir, actor)
+    return segment, issues
+
+
+async def _conditions(db, settings, now):
+    segment, issues = await _slot_conditions(db, settings.actor_id, now)
+    desk = local_workshop.inspect_desk(settings.data_dir, settings.actor_id)
     save = desk.read_error or desk.write_error
     read = desk.read_error or ("" if desk.files else "作品区还没有旧作")
     return segment, {
         "save_work": ([save] if save else []) + issues,
         "open_work": ([read] if read else []) + issues,
         "creative_draft": issues,
+        "public_search": issues,
     }
 
 
-async def creation_issues(settings):
+async def activity_issues(settings):
     async with session_scope() as db:
         _, issues = await _conditions(db, settings, utcnow())
     return {feature: "。".join(reasons) for feature, reasons in issues.items() if reasons}
@@ -76,15 +86,9 @@ async def creation_issues(settings):
 async def _start(settings, run):
     now, actor = utcnow(), settings.actor_id
     async with session_scope() as db:
-        if run.feature in {"public_open", "public_search"}:
+        if run.feature == "public_open":
             if not await boundaries.attention(db, actor, now):
                 return "角色正在休息或对话，暂时无法检索"
-            segment = await _private_slot(db, actor, now) if run.feature == "public_search" else None
-        else:
-            segment, issues = await _conditions(db, settings, now)
-            if issues[run.feature]:
-                return "。".join(issues[run.feature])
-        if run.feature == "public_open":
             rows = await db.scalars(
                 select(ActivityRow)
                 .where(
@@ -104,13 +108,18 @@ async def _start(settings, run):
                 ):
                     return row.id, row.checkpoint["step"]
             return "当前没有可继续阅读的检索结果"
-        if not segment:
-            return "当前没有可用的独处时段"
+        if run.feature == "public_search":
+            segment, issues = await _slot_conditions(db, actor, now)
+        else:
+            segment, by_feature = await _conditions(db, settings, now)
+            issues = by_feature[run.feature]
+        if issues:
+            return "。".join(issues)
         intents = IntentService(db, actor_id=actor)
         item = await intents.propose(
             goal=INTENTS[run.feature],
             source_kind="self",
-            source_ref="segment:" + segment.id,
+            source_ref="segment:" + segment.segment_id,
             kind="act",
             visibility="actor_private",
             not_before=now,

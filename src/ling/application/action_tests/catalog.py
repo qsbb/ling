@@ -217,14 +217,14 @@ async def targets(settings, feature=None):
 async def catalog(settings, config):
     from ling.domains.media.routing import use_dialogue_original
 
-    from .life import creation_issues
+    from .life import activity_issues
 
     choices = await targets(settings)
-    blocked = await creation_issues(settings)
+    blocked = await activity_issues(settings)
     effective = await config.effective()
     items = []
     for feature, group, name, intent, description, warning in FEATURES:
-        item = dict(
+        item: dict[str, str | list[dict[str, str]]] = dict(
             id=feature,
             group=group,
             name=name,
