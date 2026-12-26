@@ -134,7 +134,7 @@ async def snapshot(db, w, now, settings, offers, commission: Commission):
         "计划": p.get("plan"),
         "需要重定计划": p.get("plan_required", False),
         "已核验步骤": p.get("done"),
-        "现在": now.isoformat(),
+        "现在": await life_creation.local_time(db, now) if "inspiration" in w.source else now.isoformat(),
         "目标": w.objective,
         "要求": w.requirements,
         "作业验收": await jobs.check(db, w, last),

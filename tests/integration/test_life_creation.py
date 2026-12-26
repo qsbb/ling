@@ -5,6 +5,7 @@ import json
 import subprocess
 import sys
 from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
 
 import pytest
 from sqlalchemy import func, select
@@ -17,6 +18,7 @@ from ling.infra.db import session_scope
 from ling.infra.models import ActivityRow, IntentRow, Message, ProactiveOpportunity, WorkRow
 from ling.kernel import independent_activity
 from ling.kernel.work.runtime import advance, claim
+from ling.settings.user_preferences import save_user_timezone
 from tests.integration.test_life_motives import MOTIVES, _delete_during_model, _visible
 from tests.integration.test_life_motives import motive_gap as motive_gap  # noqa: F401
 from tests.integration.test_life_phase2_simulation import ready_day
@@ -118,6 +120,7 @@ async def test_next_scheduled_slot_can_resume_a_private_work_without_leaking_its
     review = Model(dict(action="submit", ref=ref, note="愿意保留这个结尾"))
     assert await advance(settings, review, clock=lambda: route.now)
     assert review.inputs[0]["已读回的最新稿"]["body"] == FIRST
+    assert review.inputs[0]["现在"] == route.now.astimezone(ZoneInfo(TZ)).isoformat()
     assert (await _one_work()).state == "completed"
     async with session_scope() as db:
         assert not await db.scalar(select(Message.id))
@@ -280,6 +283,8 @@ async def test_one_private_action_reads_the_real_file_and_keeps_it_out_of_genera
     logged_in, route, yesterday,
 ):
     settings = worker.get_settings()
+    async with session_scope() as db:
+        await save_user_timezone(db, subject_id=logged_in.subject_id, raw=TZ)
     folder = settings.data_dir / "actor-workspaces" / settings.actor_id
     folder.mkdir(parents=True)
     await _choose(logged_in, route, {"action": "act", "ref": "m1"})
@@ -293,6 +298,7 @@ async def test_one_private_action_reads_the_real_file_and_keeps_it_out_of_genera
         assert FIRST not in str(action.checkpoint) and IDEA not in str(action.checkpoint)
     packet = await _step(route, {"action": "finish"})
     assert packet["上一步真实结果"]["text"] == FIRST
+    assert packet["当前时间"] == route.now.astimezone(ZoneInfo(TZ)).isoformat()
     async with session_scope() as db:
         assert (await db.get_one(ActivityRow, action.id)).state == "completed"
     assert (await logged_in.client.get("/v1/action-tests/works")).json() == []

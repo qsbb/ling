@@ -11,6 +11,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ling.config import Settings
+from ling.domains.agenda.timeline import resolve_plan_timezone, resolve_zone
 from ling.domains.desktop import local_workshop
 from ling.domains.understanding import motives
 from ling.infra.models import ActivityRow
@@ -19,6 +20,12 @@ from ling.kernel import life_association, life_motives, solitude, solitude_sourc
 from ling.models.behavior import BehaviorResponse
 from ling.ports.config import EffectiveConfig
 from ling.ports.model import ChatMessageIn, ModelError
+
+
+async def local_time(db: AsyncSession, now: datetime) -> str:
+    """Present the same instant on the role's calendar, including its UTC offset."""
+    timezone, _ = await resolve_plan_timezone(db)
+    return now.astimezone(resolve_zone(timezone)).isoformat()
 
 
 @dataclass(frozen=True)

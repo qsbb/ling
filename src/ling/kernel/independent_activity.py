@@ -946,10 +946,11 @@ async def step(
             desk_actions = ["save_work"] if local_workshop.writable(settings.data_dir, row.actor_id) else []
             context = {
                 "目的": row.checkpoint["goal"], "工具": desk_actions, "上一步真实结果": last,
+                "当前时间": await life_creation.local_time(session, now),
                 "私人创作": True, **({"选中的灵感": seed} if seed else {}),
             }
             if previous_observation and previous_observation.get("derived"):
-                context.update(目的="审阅这份已保存的私稿，决定是否收尾", 私稿已保存=True, 当前时间=now.isoformat())
+                context.update(目的="审阅这份已保存的私稿，决定是否收尾", 私稿已保存=True)
         elif (settings.autonomous_life_enabled and row.visibility == "actor_private"
                 and not intent.subject_id and not intent.window_id and not write and not public
                 and (row.checkpoint.get("observation") or {}).get("tool") != "web.search"
@@ -1003,8 +1004,9 @@ async def step(
                 context["工具"].append(activity_computer.ACTION)
                 context["电脑自用范围"] = [item.menu() for item in computer_options.values()]
     private_association = association is not None or motive_view is not None or inspiration is not None
+    display_time = context["当前时间"] if inspiration else now.isoformat()
     prompt = (
-        CHOOSE + f" 现在是 {now.isoformat()}。"
+        CHOOSE + f" 现在是 {display_time}。"
         '得到所需结果后可返回 {"action":"finish"}，放弃用 {"action":"stop"}。'
         "延期用 action=postpone，not_before 填带时区的未来 ISO 时间。"
     )
