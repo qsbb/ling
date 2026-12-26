@@ -205,7 +205,9 @@ def loopback(monkeypatch, server):
     async def opened(url, **kwargs):
         assert url == "wss://" + BASE[8:] + "/api-ws/v1/inference"
         assert kwargs["additional_headers"] == {"Authorization": "Bearer demo"}
-        return await connect(f"ws://127.0.0.1:{server.sockets[0].getsockname()[1]}", proxy=None)
+        return await connect(
+            f"ws://127.0.0.1:{server.sockets[0].getsockname()[1]}", proxy=None, **kwargs
+        )
 
     monkeypatch.setattr(ba, "Direct", opened)
 
@@ -369,3 +371,52 @@ async def test_warm_socket_sends_no_task_or_charge_until_a_checked_phrase(monkey
         await service.close()
     assert len(connections) == 1
     assert submitted == [{"input": {"text": "去河边。"}}] and charges == [("tts", True)]
+
+
+async def test_interruption_does_not_wait_for_closing_peer(monkeypatch):
+    closing, permit_close, retired = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    opened = []
+
+    async def provider(ws):
+        opened.append(ws)
+        first = len(opened) == 1
+        task, _ = await start(ws, "tts")
+        await read(ws, "continue-task")
+        await read(ws, "finish-task")
+        await ws.send(b"\1\0" if first else b"\2\0")
+        if first:
+            await ws.wait_closed()
+            retired.set()
+        else:
+            await emit(ws, task, "task-finished")
+
+    async with asyncio.timeout(6), serve(provider, "127.0.0.1", 0) as server:
+        loopback(monkeypatch, server)
+        service = audio()
+        old = service.synthesize(Phrase("旧话。"), call=CALL)
+        assert (await anext(old)).audio == b"\1\0"
+        original_close = service._tts.close
+
+        async def delayed_close():
+            closing.set()
+            await permit_close.wait()
+            await original_close()
+
+        monkeypatch.setattr(service._tts, "close", delayed_close)
+
+        async def correct():
+            await old.aclose()
+            return [c.audio async for c in service.synthesize(Phrase("改口。"), call=CALL)]
+
+        newer = asyncio.create_task(correct())
+        try:
+            await closing.wait()
+            done, _ = await asyncio.wait({newer}, timeout=1)
+            assert newer in done, "next utterance was blocked on the retired synthesis socket"
+            assert newer.result() == [b"\2\0"]
+            assert len(opened) == 2 and not retired.is_set()
+        finally:
+            permit_close.set()
+            await newer
+            await service.close()
+        await retired.wait()

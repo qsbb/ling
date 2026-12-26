@@ -156,7 +156,7 @@ async def test_private_phone_conversation_with_real_console(logged_in, monkeypat
             assert url == "wss://" + BASE[8:] + "/api-ws/v1/inference"
             assert kwargs["additional_headers"] == {"Authorization": "Bearer sample-credentials"}
             return await connect(
-                f"ws://127.0.0.1:{upstream.sockets[0].getsockname()[1]}", proxy=None
+                f"ws://127.0.0.1:{upstream.sockets[0].getsockname()[1]}", proxy=None, **kwargs
             )
 
         monkeypatch.setattr(ba, "Direct", local)

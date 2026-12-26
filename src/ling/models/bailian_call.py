@@ -125,6 +125,7 @@ class BailianAudio:
         self._silence = silence_ms
         self._usage = usage
         self._tts: ClientConnection | None = None
+        self._retiring: set[asyncio.Task[None]] = set()
         self._idle_since = 0.0
         self._output_lock = asyncio.Lock()
 
@@ -175,16 +176,31 @@ class BailianAudio:
         if not isinstance(first, str) or _event(first, task_id)[0] != "task-started":
             raise ValueError("task not started")
 
-    async def close(self) -> None:
+    def _retire_synthesis(self) -> None:
+        # A full receive buffer can delay the close handshake until close_timeout.
+        # Detach first. A correction must never wait for, or read from, this socket.
         ws, self._tts = self._tts, None
-        if ws is not None:
-            await ws.close()
+        if ws is None:
+            return
+
+        async def finish(old: ClientConnection) -> None:
+            with contextlib.suppress(OSError, TimeoutError, WebSocketException):
+                await old.close()
+
+        retiring = asyncio.create_task(finish(ws))
+        self._retiring.add(retiring)
+        retiring.add_done_callback(self._retiring.discard)
+
+    async def close(self) -> None:
+        self._retire_synthesis()
+        if self._retiring:
+            await asyncio.gather(*self._retiring)
 
     async def _synthesis_socket(self) -> ClientConnection:
         if self._tts and (
             self._tts.close_code is not None or time.monotonic() - self._idle_since >= 55
         ):
-            await self.close()
+            self._retire_synthesis()
         if self._tts is None:
             self._tts = await self._open()
             self._idle_since = time.monotonic()
@@ -262,7 +278,7 @@ class BailianAudio:
                         raise ValueError("unexpected synthesis event")
             finally:
                 if not clean:
-                    await self.close()
+                    self._retire_synthesis()
                 if self._usage:
                     await self._usage("tts", usage, complete=clean)
 
