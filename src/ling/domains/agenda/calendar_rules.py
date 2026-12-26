@@ -315,7 +315,7 @@ class ScheduleState:
             label = f"第 {week} 教学周" if week else ""
             explanation = f"按{label} {original} 的安排"
         elif change is not None and change.action == "move":
-            explanation = f"与 {original} 互换安排" if change.exchange else f"从 {original} 调至今天"
+            explanation = f"与 {original} 互换安排" if change.exchange else f"从 {original} 调至 {day}"
         elif change is not None:
             key += ":a"
             explanation = change.source

@@ -174,7 +174,7 @@ def _explanation(change: Adjustment, state: ScheduleState, day: date) -> str | N
         return f"与 {other} 互换安排，{change.source}"
     if day == change.target_day:
         if change.action == "move":
-            return f"由 {change.date_start} 调至今天，{change.source}"
+            return f"由 {change.date_start} 调至 {change.target_day}，{change.source}"
         week = state.teaching_week(change.date_start)
         week_label = f"第 {week} 教学周" if week else ""
         return f"按{week_label} {change.date_start} 的安排，{change.source}"

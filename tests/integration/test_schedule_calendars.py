@@ -743,3 +743,18 @@ async def test_undo_earlier_transfer_after_a_dated_pause_uses_actual_history(log
     assert bool(original_day["after"]) == (pause_hour <= 9)
     assert bool((await anchors(original))[1]) == (pause_hour <= 9)
     assert len(on(result, original + 7 * DAY)) == 1
+
+
+async def test_move_names_actual_target_date_in_preview_and_calendar_without_rewriting_notice(logged_in):
+    client = logged_in.client
+    current = await apply(client, save(slot(weekdays=[0])))
+    notice = "今天发布的周末排班"
+    move = adjust(current, "move", target_day=SUN.isoformat(), source=notice)
+    view = await preview(client, move)
+    _, target = view["days"]
+    assert target["after"][0]["explanation"] == f"从 {MON} 调至 {SUN}"
+    await apply(client, move, view)
+    result = await month(client)
+    assert on(result, SUN)[0]["explanation"] == f"从 {MON} 调至 {SUN}"
+    assert result["day_notes"][SUN.isoformat()] == [f"兼职 · 由 {MON} 调至 {SUN}，{notice}"]
+    assert result["adjustments"][0]["source"] == notice
