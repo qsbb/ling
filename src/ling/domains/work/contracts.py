@@ -24,8 +24,8 @@ class Strict(BaseModel):
 class Options(Strict):
     enabled: bool = True
     internal: bool = False
-    background_tools: list[Literal["http", "mcp", "desktop", "video"]] = Field(
-        default_factory=list, max_length=4
+    background_tools: list[Literal["http", "mcp", "desktop", "video", "computer"]] = Field(
+        default_factory=list, max_length=5
     )
     runners: list[Literal["codex", "dsh", "pi"]] = Field(default_factory=list, max_length=3)
     budget: int = Field(default=32, ge=1, le=512, strict=True)
@@ -58,8 +58,9 @@ class Request(Strict):
     _check_text = field_validator("checks")(consistent)
     objective: Short
     job: str | None = Field(
-        default=None, pattern=r"^(media|desktop|notepad|video):[a-zA-Z0-9_-]{1,64}$"
+        default=None, pattern=r"^(media|desktop|notepad|video|computer):[a-zA-Z0-9_-]{1,64}$"
     )
+    job_revision: int | None = Field(default=None, ge=1, strict=True)
     requirements: str = Field(default="", max_length=3000)
     material: str = Field(default="", max_length=16000)
     goal_id: str | None = Field(default=None, min_length=1, max_length=64)
@@ -75,6 +76,8 @@ class Request(Strict):
     def coherent(self):
         if self.goal_revision is not None and not self.goal_id:
             raise ValueError("请先选择一个方向")
+        if (self.job or "").startswith("computer:") != (self.job_revision is not None):
+            raise ValueError("选定编辑区需同时指定授权版本")
         if self.require_job and not self.job:
             raise ValueError("请先选择需要核对的作业")
         if self.delivery != "none" and not self.window_id:
@@ -86,7 +89,13 @@ class Request(Strict):
         return self
 
 
+class FieldSelection(Strict):
+    grant_id: str = Field(pattern=r"^[a-zA-Z0-9_-]{1,64}$")
+    revision: int = Field(ge=1, strict=True)
+
+
 class Command(Strict):
+    computer: FieldSelection | None = None
     require_job: bool | None = Field(default=None, strict=True)
     checks: list[TextCheck] | None = Field(default=None, max_length=12)
     _check_text = field_validator("checks")(consistent)

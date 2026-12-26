@@ -300,6 +300,16 @@ def record(db, device, run, step, msg: c.Receipt | None) -> None:
     }
     if run.state == "stopping":
         cu.end(db, run, run.reason)
+    elif run.source == "work" and (
+        (run.state == "running" and run.revision == step.revision and run.epoch == step.epoch)
+        or (run.state == "paused" and run.reason == "connection_lost")
+    ):
+        # One approved replacement. A recovered journal entry can prove that operation,
+        # but neither an ambiguous result nor an unchanged field authorizes another.
+        if dispatch == "returned" and effect == "verified" and proof == "value_matches":
+            cu.end(db, run, "verified", "achieved")
+        else:
+            cu.end(db, run, "not_called" if dispatch == "not_called" else "missing_evidence")
     elif run.state == "running" and run.revision == step.revision and run.epoch == step.epoch:
         if effect == "verified" and (run.check, proof) in {
             ("copy", "copy_created"),

@@ -101,7 +101,7 @@ async def prepare(db, w, a, d, now, offered):
     ensure(item and Draft202012Validator(item["schema"]).is_valid(d.args), "工具或参数不可用")
     refs = (
         [d.args[k] for k in ("ref", "compare") if k in d.args]
-        if d.tool in {INSPECT, domain_tools.WRITE}
+        if d.tool in {INSPECT, domain_tools.WRITE, domain_tools.FIELD}
         else []
     )
     ensure(all(type(ref) is int for ref in refs), "稿号必须是整数")
@@ -129,7 +129,7 @@ async def prepare(db, w, a, d, now, offered):
         },
     )
     if item.get("approval"):
-        if item["kind"] in {"desktop", "video"}:
+        if item["kind"] in {"desktop", "video", "computer"}:
             await domain_tools.prepare(db, w, call, item, drafts)
         else:
             effect = await remote_tools.propose(db, w, item, d.args)
@@ -206,6 +206,15 @@ async def visible(db, w, a, settings):
         and not await remote_tools.binding(db, w, a, settings)
     ):
         return {}
+    if a.package.get("domain") == "computer":
+        from ling.domains.work import jobs
+
+        if not await jobs.selected_field(db, w, a):
+            return {}
+        if a.state == "succeeded":
+            result = await jobs.field_result(db, w, a)
+            if result.state != "succeeded" or result.operation != a.receipt.get("operation"):
+                return {}
     keys = a.package.get("refs", [])
     drafts = await material(db, w, keys)
     if drafts is None or digest(drafts) != a.package.get("input_digest"):
@@ -357,7 +366,7 @@ async def reserve(settings, now):
             await settle(db, w, a, now, "denied")
             return a, None
         if a.package.get("domain"):
-            if not await domain_tools.enqueue(db, w, a, drafts, now):
+            if not await domain_tools.enqueue(db, w, a, drafts, now, settings):
                 await settle(db, w, a, now, "denied")
             return a, None
         w.spent += 1

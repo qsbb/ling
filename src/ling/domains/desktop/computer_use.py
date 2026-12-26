@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 from datetime import datetime
-from typing import NoReturn
+from typing import Literal, NoReturn
 from urllib.parse import urlsplit
 
 from sqlalchemy import select
@@ -291,6 +291,11 @@ def unseal(box: SecretBox, run: Run) -> dict:
     return json.loads(box.decrypt(run.sealed)) if run.sealed else {}
 
 
+def purpose(source: str, binding: dict) -> str:
+    # A role's own long-running work cannot borrow permission from a commission.
+    return "life" if source == "work" and binding.get("kind") == "life" else source
+
+
 async def start(
     db: AsyncSession,
     device: Device,
@@ -319,7 +324,7 @@ async def start(
     grant = await db.get(Grant, req.grant_id)
     if not grant or grant.actor_id != device.actor_id or grant.revision != req.grant_revision:
         reject("grant_changed", "需要当前任务的有效授权")
-    if req.source not in grant.policy["purposes"] or (
+    if purpose(req.source, req.binding) not in grant.policy["purposes"] or (
         req.source == "manual" and grant.owner != req.binding.get("owner")
     ):
         reject("wrong_source", "此授权未开放给本次用途")
@@ -418,7 +423,7 @@ def view(box: SecretBox, run: Run, grant: Grant | None, *, visible: bool = True)
 def decision(
     box: SecretBox,
     run: Run,
-    kind: str,
+    kind: Literal["input", "review", "uncertain"],
     *,
     target: str,
     action: str = "",
@@ -429,7 +434,7 @@ def decision(
     key = new_id("decision")
     preview = c.DecisionView(
         id=key, kind=kind, target=target, action=action, detail=detail, text=text
-    )  # type: ignore[arg-type]
+    )
     run.decision = {
         "id": key,
         "kind": kind,

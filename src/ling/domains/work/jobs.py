@@ -5,7 +5,7 @@ from typing import Protocol
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from ling.domains.desktop.service import work_task
+from ling.domains.desktop.service import work_field_result, work_fields, work_task
 from ling.domains.media.service import (
     cancel_work_video,
     is_work_video,
@@ -123,7 +123,7 @@ async def inspect(db, w):
     return result[1]
 
 
-async def menu(db, actor, subject, *, video_ready=False):
+async def menu(db, actor, subject, *, video_ready=False, owner=None):
     options = []
     for model, column in (
         (MediaReadJob, MediaReadJob.requested_at),
@@ -164,6 +164,19 @@ async def menu(db, actor, subject, *, video_ready=False):
                         at=clip.created_at,
                     )
                 )
+    if opt.enabled and "computer" in opt.background_tools and owner and subject:
+        for field in (await work_fields(db, actor, subject, owner=owner)).values():
+            if field.ready:
+                options.append(
+                    dict(
+                        ref="computer:" + field.id,
+                        revision=field.revision,
+                        name=field.label,
+                        window_id=None,
+                        state="available",
+                        at=field.seen,
+                    )
+                )
     if opt.enabled and "desktop" in opt.background_tools:
         device = await db.get(DesktopDeviceRow, actor)
         if pairing(device):
@@ -185,12 +198,85 @@ def pairing(device):
     return digest([device.actor_id, device.token_hash, device.name])
 
 
-async def select_input(db, actor, subject, window, ref, allowed):
+async def select_input(db, actor, subject, window, ref, allowed, *, revision=None, owner=None):
+    if ref.startswith("computer:") and "computer" in allowed and subject and owner:
+        field = (await work_fields(db, actor, subject, owner=owner)).get(ref[9:])
+        if field and field.ready and revision == field.revision:
+            return field.stamp
     if ref.startswith("video:") and "video" in allowed:
         return original(await video(db, actor, subject, window, ref[6:]))
     if ref == "notepad:paired" and "desktop" in allowed:
         return pairing(await db.get(DesktopDeviceRow, actor))
     return None
+
+
+def field_binding(w, a) -> dict:
+    """Only references and a fingerprint cross to the desktop. Never copy the commission."""
+    p = a.package
+    return {
+        "work_id": w.id,
+        "attempt_id": a.id,
+        "window_id": w.window_id,
+        "kind": w.source["kind"],
+        "source_key": digest(
+            [
+                w.actor_id,
+                w.subject_id,
+                w.window_id,
+                w.source.get("route"),
+                w.request_key,
+                w.revision,
+                a.epoch,
+                a.id,
+                p["request"],
+                p["args"],
+                p["input_digest"],
+                p["computer"],
+            ]
+        ),
+    }
+
+
+async def selected_field(db, w, a):
+    item = a.package.get("computer")
+    if not item or w.progress.get("external_blocked") or "inspiration" in w.source:
+        return None
+    field = (await work_fields(db, w.actor_id, w.subject_id)).get(item["id"])
+    if not field or item != dict(
+        id=field.id, revision=field.revision, stamp=field.stamp, owner=field.owner
+    ):
+        return None
+    if w.source.get("kind") == "life":
+        if (
+            w.subject_id
+            or w.window_id
+            or not w.source.get("segment")
+            or a.package["args"].get("scope_ref") != field.id
+        ):
+            return None
+    elif not (
+        w.subject_id
+        and w.source.get("input_job") == "computer:" + field.id
+        and w.source.get("input_grant") == field.stamp
+        and w.source.get("input_owner") == field.owner
+        and w.source.get("input_revision") == field.revision
+    ):
+        return None
+    return field
+
+
+async def field_result(db, w, a, *, cancel=False, forget=False):
+    item = a.package["computer"]
+    return await work_field_result(
+        db,
+        w.actor_id,
+        a.package["run_id"],
+        field_binding(w, a),
+        item["id"],
+        item["revision"],
+        cancel=cancel,
+        forget=forget,
+    )
 
 
 def verified(task):
@@ -204,7 +290,11 @@ def verified(task):
 
 class CompletedActivityHandler(Protocol):
     async def __call__(
-        self, session: AsyncSession, *, actor_id: str, activity_id: str,
+        self,
+        session: AsyncSession,
+        *,
+        actor_id: str,
+        activity_id: str,
     ) -> bool: ...
 
 
@@ -213,9 +303,11 @@ async def retire(db, w, a, *, on_completed: CompletedActivityHandler | None, for
     from ling.domains.work.observations import record_tool_result
     from ling.domains.work.service import interrupt, update_progress
 
-    async def verified_result(at):
+    async def verified_result(at, **evidence):
         # Settle before the caller replaces the revision or clears the receipt.
-        activity_id = await record_tool_result(db, w, a, at, "succeeded", {"verified": True})
+        activity_id = await record_tool_result(
+            db, w, a, at, "succeeded", {"verified": True, **evidence}
+        )
         if activity_id is None or on_completed is None:
             raise RuntimeError("已验证的工作缺少活动或接收方")
         await on_completed(db, actor_id=w.actor_id, activity_id=activity_id)
@@ -228,6 +320,15 @@ async def retire(db, w, a, *, on_completed: CompletedActivityHandler | None, for
             await verified_result(job.completed_at)
         else:
             a.state = state or "unknown"
+    if a.package.get("domain") == "computer" and a.state == "waiting_job":
+        result = await field_result(db, w, a, cancel=True, forget=forget)
+        if result.state == "succeeded":
+            if not forget and await selected_field(db, w, a):
+                await verified_result(result.at, operation=result.operation)
+            else:
+                a.state = "discarded"
+        else:
+            a.state = result.state
     if a.package.get("domain") == "desktop" and (a.state == "waiting_job" or forget):
         task = await work_task(db, w.actor_id, a.id, utcnow(), cancel=True, forget=forget)
         if a.state == "waiting_job":
@@ -266,7 +367,9 @@ async def collect_video(db, w, job, *, permitted):
 
 async def proof(db, w, ev):
     """The named job must support the exact claim being made about the submitted draft."""
-    if w.source.get("input_job") == "notepad:paired":
+    computer = w.source.get("input_job", "").startswith("computer:")
+    if computer or w.source.get("input_job") == "notepad:paired":
+        domain, tool = ("computer", "computer.write") if computer else ("desktop", "desktop.write")
         if not ev:
             return None
         from ling.infra.models import WorkAttempt, WorkEvent
@@ -280,24 +383,31 @@ async def proof(db, w, ev):
         for call in await db.scalars(calls):
             receipt = call.receipt
             if (
-                call.package.get("domain") != "desktop"
+                call.package.get("domain") != domain
                 or call.package.get("superseded")
                 or not call.package.get("request")
                 or call.package.get("approved") != call.package["request"]
-                or call.package.get("tool") != "desktop.write"
+                or call.package.get("tool") != tool
                 or call.package.get("args") != {"ref": ev.seq}
                 or receipt.get("refs") != [ev.seq]
                 or call.package.get("refs") != [ev.seq]
                 or call.package.get("input_digest") != digest({ev.seq: ev.data["body"]})
                 or receipt.get("call") != call.id
-                or receipt.get("tool") != "desktop.write"
+                or receipt.get("tool") != tool
                 or receipt.get("verified") is not True
                 or receipt.get("outcome") != "succeeded"
             ):
                 continue
-            task = await db.get(DesktopTaskRow, (w.actor_id, call.id), populate_existing=True)
-            if not verified(task) or task.source != "work" or task.text != ev.data["body"]:
-                continue
+            if computer:
+                if not call.package.get("run_id") or not await selected_field(db, w, call):
+                    continue
+                result = await field_result(db, w, call)
+                if result.state != "succeeded" or result.operation != receipt.get("operation"):
+                    continue
+            else:
+                task = await db.get(DesktopTaskRow, (w.actor_id, call.id), populate_existing=True)
+                if not verified(task) or task.source != "work" or task.text != ev.data["body"]:
+                    continue
             accepted = await db.scalar(
                 select(WorkEvent.seq)
                 .where(
@@ -312,7 +422,7 @@ async def proof(db, w, ev):
                 .limit(1)
             )
             if accepted is not None:
-                return {"kind": "notepad", "ref": call.id}
+                return {"kind": "computer" if computer else "notepad", "ref": call.id}
         return None
     if ref := w.source.get("job"):
         result = await inspect(db, w)

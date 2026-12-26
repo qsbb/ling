@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
 from datetime import datetime, timedelta
 
 from sqlalchemy import select
@@ -147,3 +148,106 @@ async def work_task(
     if forget:
         task.text = ""
     return task
+
+@dataclass(frozen=True, slots=True)
+class WorkField:
+    """A selectable field, never the field's contents or its native handle."""
+
+    id: str
+    revision: int
+    label: str
+    stamp: str
+    owner: str
+    ready: bool
+    seen: datetime | None
+
+
+async def work_fields(
+    db: AsyncSession, actor: str, subject: str | None, *, owner: str | None = None,
+) -> dict[str, WorkField]:
+    """A commission and the role's own writing use different grants."""
+    from ling.domains.desktop import computer_use as cu
+    from ling.infra.models import User, utcnow
+
+    device = await db.get(DesktopDeviceRow, actor)
+    if device is None:
+        return {}
+    purpose = "work" if subject is not None else "life"
+    result = {}
+    now = utcnow()
+    for grant in await cu.grants(db, device):
+        policy = grant.policy
+        if (
+            policy["mode"] != "field" or purpose not in policy["purposes"]
+            or (owner is not None and grant.owner != owner)
+        ):
+            continue
+        principal = await db.get(User, grant.owner)
+        if (
+            not principal or principal.disabled or principal.must_change_password
+            or principal.role != "owner"
+            or (subject is not None and principal.subject_id != subject)
+        ):
+            continue
+        reason = cu.grant_problem(device, grant, now)
+        # A temporary loss of focus or connection does not unwrite a verified result.
+        if reason not in {"", "offline", "taken", "unavailable", "paused"}:
+            continue
+        stamp = cu.digest([
+            actor, subject, principal.id, principal.updated_at.isoformat(), grant.id,
+            grant.revision, grant.pairing_rev, grant.scope_ref, policy, purpose,
+        ])
+        result[grant.id] = WorkField(
+            grant.id, grant.revision, policy["scope"]["label"], stamp, principal.id,
+            not reason, device.last_seen_at,
+        )
+    return result
+
+
+@dataclass(frozen=True, slots=True)
+class FieldResult:
+    state: str
+    operation: str | None = None
+    at: datetime | None = None
+
+
+async def work_field_result(
+    db: AsyncSession, actor: str, run_id: str, binding: dict, grant_id: str, revision: int,
+    *, cancel: bool = False, forget: bool = False,
+) -> FieldResult:
+    """Distinguish a witnessed write from finding the same words already present."""
+    from ling.domains.desktop import computer_use as cu
+
+    device = await lock_device(db, actor) if cancel else None
+    run = await db.get(cu.Run, run_id, populate_existing=True)
+    if (
+        not run or run.actor_id != actor or run.source != "work" or run.check != "value"
+        or run.binding != binding or (run.grant_id, run.grant_revision) != (grant_id, revision)
+    ):
+        return FieldResult("unknown")
+    if device is not None:
+        await cu.interrupt(db, device, run, "source_changed")
+        if forget:
+            run.sealed = ""
+            run.decision = None
+    if run.state != "ended":
+        return FieldResult("unknown" if cancel else "waiting_job")
+    evidence = run.evidence
+    if run.outcome == "achieved" and evidence.get("op_id"):
+        step = await db.get(cu.Step, evidence["op_id"], populate_existing=True)
+        if (
+            step and step.run_id == run.id and step.seq == run.seq == evidence.get("op_seq")
+            and step.action == evidence.get("action") == "set_value"
+            and step.phase == "settled" and step.dispatch == "returned"
+            and step.effect == evidence.get("op_effect") == "verified"
+            and evidence.get("proof") == "value_matches" and not evidence.get("uncertain")
+        ):
+            return FieldResult("succeeded", step.id, step.updated_at)
+        return FieldResult("unknown")
+    if run.outcome == "already_satisfied":
+        return FieldResult("already_satisfied")
+    if evidence.get("uncertain") or run.outcome == "unresolved":
+        return FieldResult("unknown")
+    if evidence.get("op_effect") not in {None, "not_called", "unchanged"}:
+        return FieldResult("unknown")
+    return FieldResult("failed" if evidence.get("op_effect") == "unchanged" else "cancelled")

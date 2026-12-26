@@ -85,6 +85,8 @@ def work_prompt(view: dict) -> str:
     kinds = {item.get("kind") for item in view.get("可用工具", [])}
     if kinds & {"http", "mcp"}:
         rules.append("HTTP 和 MCP 只可引用委托人提供的原文参数。")
+    if "computer" in kinds:
+        rules.append("选定编辑区只能原样替换成最新稿。先等本人确认，只有 verified 表示本次写入已核实。")
     if "desktop" in kinds:
         rules.append("写记事本指定最新稿号，只认 verified 的回读。")
     if "video" in kinds:

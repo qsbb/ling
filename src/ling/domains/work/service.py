@@ -290,11 +290,14 @@ async def create(
     inspiration=None,
     timezone="UTC",
     now=None,
+    controller=None,
 ):
     now = now or utcnow()
     scope = digest([actor, subject, req.window_id, key])
     await serialize(db, scope)
     fields = req.model_dump(mode="json")
+    if req.job_revision is None:
+        fields.pop("job_revision")
     if req.goal_revision is None:
         fields.pop("goal_revision")
     if not req.require_job:
@@ -362,12 +365,15 @@ async def create(
         source["require_job"] = req.require_job
 
         ensure(subject and not message and not segment and not req.interval_days, "仅限一次性关联")
-        if req.job.startswith(("notepad:", "video:")):
+        if req.job.startswith(("notepad:", "video:", "computer:")):
             grant = await jobs.select_input(
-                db, actor, subject, req.window_id, req.job, opt.background_tools
+                db, actor, subject, req.window_id, req.job, opt.background_tools,
+                revision=req.job_revision, owner=controller,
             )
             ensure(grant, "选定的操作不可用")
             source.update(input_job=req.job, input_grant=grant)
+            if req.job_revision is not None:
+                source.update(input_revision=req.job_revision, input_owner=controller)
         else:
             job = await jobs.read(db, actor, subject, req.window_id, req.job)
             ensure(job, "作业不可用")
@@ -789,11 +795,14 @@ async def control(
     delivery_permit=None,
     tool_check=None,
     child_check=None,
+    controller=None,
 ):
     """Caller owns the row lock. Chat may propose changes, never issue grants."""
     now = now or utcnow()
     cmd = digest(key)
     body = c.model_dump(mode="json")
+    if c.computer is None:
+        body.pop("computer")
     if c.require_job is None:
         body.pop("require_job")
     if c.checks is None:
@@ -811,9 +820,29 @@ async def control(
         return
     act = c.action
     ensure(c.checks is None or (act == "revise" and not message))
+    selected = None
+    if c.computer is not None:
+        from ling.domains.work import jobs
+
+        ensure(
+            act == "revise" and not message and controller and w.subject_id
+            and w.source["kind"] in {"owner", "chat"} and not w.source.get("interval")
+            and not w.source.get("job") and not w.progress.get("external_blocked")
+            and w.source.get("input_job", "computer:").startswith("computer:"),
+            "只能为本人一次性事项明确选择编辑区，不能替换其他作业",
+        )
+        _, opt = await policy(db, w.actor_id)
+        ref = "computer:" + c.computer.grant_id
+        stamp = await jobs.select_input(
+            db, w.actor_id, w.subject_id, w.window_id, ref, opt.background_tools,
+            revision=c.computer.revision, owner=controller,
+        )
+        ensure(opt.enabled and stamp, "编辑区或授权已变化，请重新选择")
+        selected = dict(input_job=ref, input_grant=stamp, input_revision=c.computer.revision,
+                        input_owner=controller)
     ensure(
         c.require_job is None
-        or (act == "revise" and not message and (w.source.get("job") or w.source.get("input_job"))),
+        or (act == "revise" and not message and (selected or w.source.get("job") or w.source.get("input_job"))),
         "只能由本人修订已关联的作业要求",
     )
     ensure((act == "change_delivery") == (c.delivery is not None))
@@ -879,6 +908,8 @@ async def control(
     elif act in {"approve_tool", "approve_rewrite"}:
         if not target or target.runner != "tool" or target.state != "approval" or not tool_check:
             raise Conflict("调用未在等待授权")
+        if target.package.get("domain") == "computer":
+            ensure(controller and controller == target.package.get("computer", {}).get("owner"))
         ensure(not message and await tool_check(target, now), "此调用已过期或条件已变化")
         ensure(
             (act == "approve_rewrite") == (target.package.get("rewrite") is True),
@@ -1019,6 +1050,8 @@ async def control(
             ensure(w.delivery["state"] not in {"unknown", "sending", "sent", "delivered"})
             w.revision += 1
             w.requirements = c.text
+            if selected:
+                w.source = {**w.source, **selected}
             if c.require_job is not None:
                 w.source = {**w.source, "require_job": c.require_job}
             if c.checks is not None:

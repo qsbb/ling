@@ -176,6 +176,13 @@ class Link:
             if run.decision and run.decision.get("approved"):
                 pending = json.loads(self.box.decrypt(run.decision["pending"]))
                 return controller.Proposal.model_validate(pending["action"]).root
+            if run.source == "work":
+                # The model already chose the draft and a human approved this exact replacement.
+                # A field has a single target. It cannot invite a second, free-form operation.
+                if not obs.targets or "set_value" not in obs.targets[0].actions:
+                    cu.transition(run, "paused", "invalid_target")
+                    return None
+                return c.Edit(kind="set_value", target_ref=obs.targets[0].target_ref, material="selected")
             if self.wait_scene == obs.scene_ref:
                 return c.Read(kind="wait")
             goal = cu.unseal(self.box, run)["goal"]

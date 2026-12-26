@@ -15,10 +15,11 @@ from ling.domains.work.service import digest, ensure, record
 from ling.infra.models import DesktopDeviceRow, WorkAttempt, WorkRow, utcnow
 from ling.infra.security import new_id
 from ling.kernel.solitude import config
-from ling.kernel.work import external
+from ling.kernel.work import computer, external
 
 WATCH = "media.watch_video"
 WRITE = "desktop.write"
+FIELD = computer.WRITE
 NOTE = TypeAdapter(NoteText)
 
 
@@ -42,6 +43,8 @@ async def video_route(db, settings):
 
 async def offer(db, w, settings):
     ref = w.source.get("input_job")
+    if w.source["kind"] == "life" or (ref or "").startswith("computer:"):
+        return await computer.offer(db, w)
     if not ref or w.source["kind"] != "owner" or w.progress.get("external_blocked"):
         return None
     revision, opt = await service.policy(db, w.actor_id)
@@ -93,7 +96,12 @@ async def offer(db, w, settings):
 
 
 async def prepare(db, w, a, item, drafts):
-    key = digest([item["kind"], w.source["input_grant"], list(drafts.values())])
+    grant = (
+        await computer.select_field(db, w, a, item)
+        if item["kind"] == "computer"
+        else w.source["input_grant"]
+    )
+    key = digest([item["kind"], grant, list(drafts.values())])
     for row in await service.attempts(db, w):
         if row.runner != "tool" or row.package.get("effect") != key:
             continue
@@ -105,7 +113,7 @@ async def prepare(db, w, a, item, drafts):
             # An earlier success must not satisfy a new draft. Only an owner who
             # sees the duplicate warning can authorize one more effect.
             ensure(
-                item["kind"] == "desktop"
+                item["kind"] in {"desktop", "computer"}
                 and (row.revision != w.revision or row.package.get("refs") != a.package["refs"]),
                 "该版本已核验写入，不能重复登记",
             )
@@ -125,6 +133,18 @@ async def proposal(db, w, a, drafts, settings):
             destination=route[1],
             args={"evidence_id": w.source["input_job"][6:]},
         )
+    if a.package["domain"] == "computer":
+        field = await jobs.selected_field(db, w, a)
+        if not field or not field.ready:
+            return None
+        ref = a.package["args"]["ref"]
+        return dict(
+            kind="computer",
+            name="替换选定编辑区",
+            destination=field.label,
+            rewrite=a.package.get("rewrite", False),
+            args={"text": drafts[ref], "ref": ref, "revision": field.revision},
+        )
     device = await db.get(DesktopDeviceRow, w.actor_id)
     if not device or jobs.pairing(device) != w.source["input_grant"]:
         return None
@@ -137,9 +157,12 @@ async def proposal(db, w, a, drafts, settings):
     )
 
 
-async def enqueue(db, w, a, drafts, now):
+async def enqueue(db, w, a, drafts, now, settings):
     until = min(a.expires_at, w.deadline) if w.deadline else a.expires_at
-    if a.package["domain"] == "video":
+    if a.package["domain"] == "computer":
+        if not await computer.enqueue(db, w, a, drafts, settings, until):
+            return False
+    elif a.package["domain"] == "video":
         clip = await jobs.video(
             db, w.actor_id, w.subject_id, w.window_id, w.source["input_job"][6:]
         )
@@ -190,6 +213,21 @@ async def valid_job(db, settings, task_id, now, *, video=None):
 async def collect(db, w, a, now, *, permitted):
     from ling.kernel.work.calls import settle
 
+    if a.package["domain"] == "computer":
+        result = await jobs.field_result(db, w, a, cancel=not permitted)
+        if result.state == "waiting_job":
+            w.wake_at = now + timedelta(seconds=2)
+            return False
+        state = result.state
+        if state == "succeeded" and not permitted:
+            state = "discarded"
+        receipt = {"verified": state == "succeeded"}
+        if state == "succeeded":
+            receipt["operation"] = result.operation
+        await settle(db, w, a, now, state, receipt)
+        if state in {"unknown", "already_satisfied"} and w.state == "ready":
+            w.state, w.wake_at = "review", None
+        return True
     if a.package["domain"] == "video":
         job = await media.work_video(db, a.id, actor=w.actor_id, now=now, cancel=not permitted)
         state = await jobs.collect_video(db, w, job, permitted=permitted)

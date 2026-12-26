@@ -66,7 +66,7 @@ async def problem(db, settings, device, run, grant, cfg, *, allow_paused=False) 
         not grant
         or grant.revision != run.grant_revision
         or grant.actor_id != run.actor_id
-        or run.source not in grant.policy["purposes"]
+        or cu.purpose(run.source, run.binding) not in grant.policy["purposes"]
     ):
         return "grant_changed"
     if run.expires_at and run.expires_at <= now:
@@ -83,6 +83,11 @@ async def problem(db, settings, device, run, grant, cfg, *, allow_paused=False) 
 
         if failure := await activity_computer.problem(db, settings, run, cfg, now):
             return failure
+    elif run.source == "work":
+        from ling.kernel.work import computer
+
+        if not await computer.authorized(db, settings, run, now):
+            return "source_changed"
     else:
         return "source_changed"
     reason = cu.grant_problem(device, grant, now, cfg)

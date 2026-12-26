@@ -72,6 +72,7 @@ async def record_tool_result(db, w, a, now, state, receipt=None) -> str | None:
         label = {
             "media.watch_video": "已取得所选视频的描述",
             "desktop.write": "已通过记事本回读核对写入内容",
+            "computer.write": "已把当前稿写入选定编辑区并逐字核对",
             "clock.now": "已查阅时间",
             "work.inspect": "已核对稿件",
         }.get(p["tool"], "已收到外部工具的查询结果")

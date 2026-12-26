@@ -132,7 +132,9 @@ async def sources(db: DbSession, auth: OwnerAuth, settings: SettingsDep):
         and "video" in options.background_tools
         and bool(await domain_tools.video_route(db, settings))
     )
-    return await jobs.menu(db, settings.actor_id, auth.user.subject_id, video_ready=video_ready)
+    return await jobs.menu(
+        db, settings.actor_id, auth.user.subject_id, video_ready=video_ready, owner=auth.user.id,
+    )
 
 
 @router.post("/work", status_code=202)
@@ -154,6 +156,7 @@ async def start(
                 ["owner", request_key],
                 data,
                 timezone=tz,
+                controller=auth.user.id,
             ),
         )
     except service.Conflict as exc:
@@ -175,6 +178,13 @@ async def detail(wid: str, db: DbSession, auth: OwnerAuth, settings: SettingsDep
             attempts=[],
         )
     item = await summary(db, w)
+    if w.source.get("input_job", "").startswith("computer:"):
+        ref = w.source["input_job"][9:]
+        field = (await jobs.work_fields(db, w.actor_id, w.subject_id, owner=auth.user.id)).get(ref)
+        item["computer_field"] = (
+            dict(name=field.label, revision=field.revision, ready=field.ready)
+            if field and field.stamp == w.source["input_grant"] else None
+        )
     ev = await service.artifact(db, w, item["latest"])
     return dict(
         **item,
@@ -189,11 +199,14 @@ async def detail(wid: str, db: DbSession, auth: OwnerAuth, settings: SettingsDep
         plan=w.progress.get("plan", []),
         step_results=plan.step_results(w.progress),
         plan_required=w.progress.get("plan_required", False),
-        attempts=[await attempt_view(db, w, a, settings) for a in await service.attempts(db, w)],
+        attempts=[
+            await attempt_view(db, w, a, settings, auth.user.id)
+            for a in await service.attempts(db, w)
+        ],
     )
 
 
-async def attempt_view(db, w, a, settings):
+async def attempt_view(db, w, a, settings, owner):
     view = dict(
         id=a.id,
         runner=a.runner,
@@ -208,6 +221,11 @@ async def attempt_view(db, w, a, settings):
     if a.runner in agent_runners.NAMES and a.receipt.get("input_withheld") is True:
         view["input_withheld"] = True
     if a.runner == "tool":
+        if a.package.get("domain") == "computer":
+            if a.package["computer"]["owner"] != owner:
+                return view
+            if a.state == "waiting_job":
+                view["computer_run"] = a.package.get("run_id")
         view.update(tool=a.package.get("tool"), receipt=await calls.visible(db, w, a, settings))
         if a.state == "approval":
             view["tool_proposal"] = await calls.proposal(db, w, a, settings, utcnow())
@@ -295,6 +313,7 @@ async def change(
             w,
             data,
             ["owner", request_key],
+            controller=auth.user.id,
             on_completed=remember_completed_activity,
             tool_check=lambda target, now: calls.proposal(db, w, target, settings, now),
             child_check=lambda target, now: children.can_approve(db, w, target, settings, now),
