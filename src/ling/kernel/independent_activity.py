@@ -21,7 +21,7 @@ from ling.domains.agenda.observation import FACT_INSTRUCTION, ObserveRequest
 from ling.domains.agenda.observation_sources import (
     autonomous_life_epoch,
 )
-from ling.domains.agenda.timeline import motivation_excerpts, resolve_plan_timezone
+from ling.domains.agenda.timeline import motivation_excerpts, resolve_plan_timezone, resolve_zone
 from ling.domains.desktop import local_workshop
 from ling.domains.desktop import service as desktop
 from ling.domains.intent.service import IntentService
@@ -76,8 +76,8 @@ STEP = "activity.intent.step"
 # Only the first deliberation at a new time slot gets the longer planning budget.
 # Device grants, notice recognition and single steps keep the short timeout.
 MOTIVE_TIMEOUT_SECONDS = 60.0
-MOTIVE = (
-    "时段标题仅是计划，开始计时不会执行它。根据兴趣、精力、已有进度与可用能力自由选择。"
+_SLOT_CHOICE = "时段标题仅是计划，开始计时不会执行它。根据兴趣、精力、已有进度与可用能力自由选择。"
+MOTIVE = _SLOT_CHOICE + (
     "要动手落实这项计划、接着已有作品做一步或另做一件事，选 act。"
     "不需要调用工具、已有相同任务在进行或只想休息，选 rest。"
 )
@@ -425,8 +425,14 @@ async def consider(
         baseline = await simulated_life.living(session, settings, cfg, now, title)
         clues["自己的模拟身体"] = baseline
         clues["当前状态"]["饱腹"] = baseline["satiety"]
+        timezone, _ = await resolve_plan_timezone(session)
+        zone = resolve_zone(timezone)
+        slot = {
+            "刚开始的时段": title,
+            "当前时间": now.astimezone(zone).isoformat(),
+            "时段结束": segment_end.astimezone(zone).isoformat(),
+        }
         if autonomous:
-            timezone, _ = await resolve_plan_timezone(session)
             observation_request = ObserveRequest(
                 actor_id=settings.actor_id, mode="activity", now=now, timezone=timezone,
                 scope_start=now, scope_end=segment.end_at, target=title, budget=540, strict_time=True,
@@ -484,8 +490,11 @@ async def consider(
             motive += "也可选 resume_work，用 target 指定一件可继续的事的 id 优先做下一步，不必重复立项。"
     independent_prompt = motive + simulated_life.OPTIONS
     motive = independent_prompt
+    decision_input = {**slot, **ongoing, **clues}
     if creative_options:
-        motive = life_association.PROMPT + FACT_INSTRUCTION + creative_options.prompt() + (
+        # Only this choice has the matching material and permission to use it.
+        decision_input["可用能力"] = [*clues["可用能力"], *creative_options.capabilities()]
+        motive = _SLOT_CHOICE + life_association.PROMPT + FACT_INSTRUCTION + creative_options.prompt() + (
             '只返回一个 JSON 对象。用 {"action":"rest"} 略过这次机会，不改变原安排。'
         )
         if can_read:
@@ -497,7 +506,7 @@ async def consider(
         motive += '想亲自试一次已有模拟动作，可用 {"action":"body","kind":"drink|eat|rest|sleep"}，休息可填 minutes。'
     checks: _StreamChecks = {"recheck_authorization": recheck} if autonomous else {}
     choice = await _decision(
-        settings, router, motive, {"刚开始的时段": title, **ongoing, **clues},
+        settings, router, motive, decision_input,
         profile="life.action", timeout=MOTIVE_TIMEOUT_SECONDS, reflection_menu=menu,
         **checks,
     )
@@ -509,7 +518,7 @@ async def consider(
     if creative_options and choice == {"action": "independent"}:
         # A separate, stateless request. Do not copy the mixed packet, its
         # reflection menu, titles, notes or any words returned by that decision.
-        clean = {"刚开始的时段": title, "可用能力": clues["可用能力"], "自己的模拟身体": baseline}
+        clean = {**slot, "可用能力": clues["可用能力"], "自己的模拟身体": baseline}
         if enabled:
             clean.update(initiatives)
             if linked:

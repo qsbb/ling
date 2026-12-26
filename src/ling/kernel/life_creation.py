@@ -48,12 +48,20 @@ class Options:
             return None
         return next((alias for alias, source in self.aliases.items() if source == key), None)
 
+    def capabilities(self) -> list[str]:
+        available = []
+        if self.aliases and self.can_write:
+            available.append("试写私稿")
+        if self.aliases and self.can_start:
+            available.append("可跨天续写的私人作品")
+        return available
+
     def prompt(self) -> str:
         prompt = (
             "可以休息、做自己的事，也可以从本轮材料选一条灵感。"
             '想另做无关的事，返回 {"action":"independent"}，下一步再单独构思。'
         )
-        if self.aliases and (self.can_write or self.can_start):
+        if self.capabilities():
             prompt += "取材时 ref 只填这次给出的编号（" + "、".join(self.aliases) + "）。"
             if self.can_write:
                 prompt += '想试写一份私稿用 {"action":"act","ref":"编号"}。'

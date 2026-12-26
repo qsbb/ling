@@ -4,7 +4,7 @@ import asyncio
 import json
 import subprocess
 import sys
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from zoneinfo import ZoneInfo
 
 import pytest
@@ -318,6 +318,43 @@ async def test_private_reflection_can_inspire_a_work_and_be_withdrawn(
     await get(logged_in, work.id, f"/artifacts/{ref}", code=404)
 
 
+@pytest.mark.parametrize(("start", "end"), [
+    ("2030-03-10T01:55:00-05:00", "2030-03-10T03:05:00-04:00"),
+    ("2030-11-03T01:55:00-04:00", "2030-11-03T01:05:00-05:00"),
+])
+async def test_slot_clock_shows_both_offsets_across_daylight_saving(logged_in, route, private_days, start, end):
+    route.now = datetime.fromisoformat(start).astimezone(UTC)
+    async with session_scope() as db:
+        await save_user_timezone(db, subject_id=logged_in.subject_id, raw="America/New_York")
+    await _choose(logged_in, route, {"action": "rest"})
+    packet = json.loads(route.last_observation)
+    assert packet["当前时间"] == start
+    assert packet["时段结束"] == end
+    assert "跨天续写" not in str(packet["可用能力"])
+
+
+@pytest.mark.parametrize(("desk", "can_start"), [(False, False), (False, True), (True, False), (True, True)])
+async def test_slot_creative_capabilities_match_this_decision(
+    logged_in, route, yesterday, monkeypatch, desk, can_start,
+):
+    if desk:
+        (logged_in.settings.data_dir / "actor-workspaces" / logged_in.settings.actor_id).mkdir(parents=True)
+    if not can_start:
+        async def unavailable(*args, **kwargs):
+            return None
+
+        monkeypatch.setattr(independent_activity, "_initiative_context", unavailable)
+    await _choose(logged_in, route, {"action": "rest"})
+    packet = json.loads(route.last_observation)
+    choices = str(packet["可用能力"])
+    assert ("试写" in choices) == desk
+    assert ("跨天续写" in choices) == can_start
+    assert ('"action":"act","ref"' in route.entries[-1]) == desk
+    assert ('"action":"work","ref"' in route.entries[-1]) == can_start
+    async with session_scope() as db:
+        assert await db.scalar(select(WorkRow.id)) is None
+
+
 async def test_tomorrow_revision_readback_and_withdrawal(logged_in, route, yesterday):
     settings = worker.get_settings()
     async with session_scope() as db:
@@ -377,7 +414,11 @@ async def test_new_unrelated_action_uses_a_fresh_packet(logged_in, route, yester
     await _choose(logged_in, route, {"action": "independent"})
     assert route.calls == ["reflection", "life.action", "life.action"]
     assert IDEA in route.entries[-2] and IDEA not in route.entries[-1]
-    assert "可用能力" in json.loads(route.last_observation)
+    clean = json.loads(route.last_observation)
+    assert "可用能力" in clean and "跨天续写" not in str(clean["可用能力"])
+    assert "试写" not in str(clean["可用能力"])
+    assert datetime.fromisoformat(clean["当前时间"]) == route.now
+    assert datetime.fromisoformat(clean["时段结束"]) == route.now + timedelta(minutes=10)
     await _erase(logged_in, route, yesterday)
     if action == "work":
         work = await _one_work()
