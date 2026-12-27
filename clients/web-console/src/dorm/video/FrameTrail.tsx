@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import type { Detail } from './api';
 import { dateLabel, Original, precise, stamp } from './shared';
+import { BiliPlayer } from './BiliPlayer';
 
 export function FrameTrail({ entry, add }: {entry: Detail; add?: (url: string) => void}) {
   const { item, history } = entry;
@@ -36,6 +37,7 @@ export function FrameTrail({ entry, add }: {entry: Detail; add?: (url: string) =
         </> : <p>这张画面已确认。可在更早的记录里查看当时的观察。</p>}
       </div>
       <div className="vid-actions">
+        <BiliPlayer item={item} at={selected / 1000} />
         <Original url={target.href} label={'去原站 ' + stamp(start) + ' ↗'} />
         {add && <button className="button button--small" onClick={() => add(target.href)}>从 {stamp(start)} 推荐</button>}
       </div>

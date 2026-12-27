@@ -876,3 +876,65 @@ for (const [label, invalid] of [
     } finally { await page.close(); }
   }, 20000);
 }
+
+for (const width of [1440, 390, 320]) {
+  it(`B 站官方预览只按点击载入指定分集和时点，不改变她的记录 · ${width}`, async () => {
+    const page = await browser.newPage({ viewport: { width, height: 868 }, reducedMotion: 'reduce' });
+    try {
+      const errors = await fixture(page);
+      const { item, home, history, invalid } = await catalog(page);
+      const id = 'BV123456789A', link = 'https://www.bilibili.com/video/' + id + '?p=2';
+      item.details = { ...item.details, bvid: id, url: link };
+      item.last_seen_at = '2026-10-14T10:30:00Z';
+      item.progress.frames = {kind:'frames',seen_ms:[12000,16500], more:true, note:'桥下映着灯光。'};
+      home.recent = [item];
+      const requests: string[] = [];
+      await page.route('https://player.bilibili.com/**', route => {
+        requests.push(route.request().url());
+        expect(route.request().headers()['referer']).toBeUndefined();
+        return route.fulfill({ contentType: 'text/html; charset=utf-8',
+          body: '<body style="background:#212335;color:#e2edfa;display:grid;place-items:center;font:14px system-ui">播放器测试页</body>' });
+      });
+      page.setDefaultTimeout(4800);
+      await page.goto(origin + '/dashboard?view=apps&app=bilibili&tab=library&item=work');
+      const app = page.locator('.video-app');
+      await app.getByText('查看字幕、评论和弹幕').waitFor();
+      expect(requests).toEqual([]);
+      const dialog = app.getByRole('dialog', { name: '哔哩哔哩 · 我的预览' });
+      const check = async (time: number) => {
+        const iframe = dialog.locator('iframe');
+        await dialog.frameLocator('iframe').getByText('播放器测试页').waitFor();
+        expect(await iframe.getAttribute('referrerpolicy')).toBe('no-referrer');
+        expect(await iframe.getAttribute('sandbox')).not.toContain('allow-top-navigation');
+        const src = new URL(requests.at(-1)!);
+        expect(src.origin + src.pathname).toBe('https://player.bilibili.com/player.html');
+        expect(Object.fromEntries(src.searchParams)).toEqual({
+          bvid: id, cid: '22', t: String(time), autoplay: '0', refer: '0',
+        });
+        expect(await dialog.getByRole('link').getAttribute('href')).toBe(link + (time ? '&t=' + Math.floor(time) : ''));
+        await layout(page);
+        if (time === 16.5) await picture(page,'video-bili-player-' + width);
+        if (time === 0) await page.keyboard.press('Escape');
+        else await dialog.getByRole('button', { name: '关闭' }).click();
+        await dialog.waitFor({ state: 'detached' });
+        expect(await app.locator('iframe').count()).toBe(0);
+        expect(await app.locator('.vid-bili-preview:focus').count()).toBe(1);
+      };
+      await app.getByRole('button', { name: 'B 站预览' }).click();
+      await check(0);
+      await app.getByText('核对画面位置 · 2 个采样点').click();
+      await app.getByRole('button', { name: '00:16.5', exact: true }).click();
+      expect(requests).toHaveLength(1);
+      expect(await app.getByRole('button', { name: 'B 站预览' }).count()).toBe(0);
+      await app.getByRole('button', { name: '预览 00:16.5' }).click();
+      await check(16.5);
+      await app.getByText('查看字幕、评论和弹幕').click();
+      await app.getByText('字幕节选 · 1 句').click();
+      await app.getByRole('button', { name: '预览 00:14' }).click();
+      await check(14);
+      expect(requests).toHaveLength(3);
+      expect(history.map(r => r.path)).toEqual(['/materials']);
+      expect([...errors, ...invalid]).toEqual([]);
+    } finally { await page.close(); }
+  }, 25_000);
+}

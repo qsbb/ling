@@ -3,6 +3,7 @@ import { failure, videoApi, type Discovery, type Evidence, type Item, type Mater
 import { Dialog, ErrorNote, ItemButton, Original, Progress, dateLabel, earlierOnly, evidenceLabel, filters, metadata, stamp, states, usePages } from './shared';
 import { LocalViewer } from './Discover';
 import { DouyinPlayer } from './DouyinPlayer';
+import { BiliPlayer } from './BiliPlayer';
 import { History } from './History';
 import { FrameTrail } from './FrameTrail';
 import { navigate } from '../../route';
@@ -44,7 +45,8 @@ export function Library({ data, open, revision }: {data: Overview; open: (id: st
   </div>;
 }
 
-function SourceInfo({ url, cid, add }: {url: string; cid?: number; add: (url: string) => void}) {
+function SourceInfo({ item, add }: {item: Item; add: (url: string) => void}) {
+  const url = item.details.url!, cid = item.details.cid;
   const [material, setMaterial] = useState<Materials>();
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
@@ -69,11 +71,14 @@ function SourceInfo({ url, cid, add }: {url: string; cid?: number; add: (url: st
       <details className="vid-tools"><summary>字幕节选 · {material.subtitles.length} 句</summary>
         {material.subtitles.map((cue, i) => <div className="vid-line" key={i}>
           <p>{cue.text}</p>
-          <div><button className="button button--small" onClick={() => {
-            const link = new URL(url);
-            link.searchParams.set('t', String(Math.floor(cue.start_sec)));
-            add(link.href);
-          }}>从 {stamp(cue.start_sec)} 推荐</button></div>
+          <div className="vid-actions">
+            <BiliPlayer item={item} at={cue.start_sec} />
+            <button className="button button--small" onClick={() => {
+              const link = new URL(url);
+              link.searchParams.set('t', String(Math.floor(cue.start_sec)));
+              add(link.href);
+            }}>从 {stamp(cue.start_sec)} 推荐</button>
+          </div>
         </div>)}
         {!material.subtitles.length && <p>{material.missing?.includes('subtitles_login_required') ?
           '公开来源没有返回字幕，可能需要在原站登录查看。' : '本次未取得可读字幕。'}</p>}
@@ -165,8 +170,10 @@ export function WorkDetail({ data, id, activity, revision, invite, busy: locked,
           disabled={disabled} onClick={() => invite(id, true)}>邀她重看</button>}
         {d.kind === 'bilibili' && canRead && !item.hidden && d.url && <button className="button"
           onClick={() => add(d.url!)}>另选分集或起点</button>}
+        {d.kind === 'bilibili' && <BiliPlayer item={item} />}
         <Original url={d.url} />
       </div>
+      {d.kind === 'bilibili' && !item.hidden && <small>预览会加载 B 站播放器，可能产生站内记录。</small>}
       {d.kind === 'link' && <DouyinPlayer item={item} />}
       {d.intro && <p>{d.intro}</p>}
       {data.capabilities.search && d.bvid && <div className="vid-actions">
@@ -174,7 +181,7 @@ export function WorkDetail({ data, id, activity, revision, invite, busy: locked,
         {item.author && <button className="button button--small" onClick={() => search({ source: 'search', query: item.author, page: 1 })}>搜作者名</button>}
       </div>}
       {d.kind === 'bilibili' && d.url && data.capabilities.read &&
-        <SourceInfo key={d.url + d.cid} url={d.url} cid={d.cid} add={add} />}
+        <SourceInfo key={d.url + d.cid} item={item} add={add} />}
       <ErrorNote error={actionError} />
       <section className="vid-stack vid-section">
         <h3>本地片库</h3>
