@@ -145,6 +145,12 @@ async def web_env(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[TestEnv]:
                 yield TestEnv(client=client, settings=settings, schema=schema, app=app)
         finally:
             await dispose_engine()
+            # SQLAlchemy 2.0 的 ORM 写入缓存属于映射器，关闭引擎后仍会引用
+            # 各用例独有的方言对象。只清理本项目已产生的缓存，不触发新建。
+            for mapper in Base.registry.mappers:
+                cache = vars(mapper).get("_compiled_cache")
+                if cache is not None:
+                    cache.clear()
             async with admin.begin() as conn:
                 await conn.execute(text(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE'))
     finally:
