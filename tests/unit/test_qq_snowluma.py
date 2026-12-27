@@ -89,7 +89,25 @@ QUOTA = {"can_at_all": False, "remain_at_all_count_for_group": 0, "remain_at_all
 # Resolved Ling fields and the native data portion of a successful envelope.
 ALBUM = GROUP | {"album_id": "album"}
 PHOTO = ALBUM | {"lloc": "photo"}
+AI = GROUP | {"character": "v1", "text": "读书时间"}
 EXAMPLES = {
+    "get_ai_characters": (
+        GROUP,
+        [{"type": "通用", "characters": [{"character_id": "v1", "character_name": "明亮"}]}],
+    ),
+    "get_ai_record": (AI, "https://multimedia.nt.qq.com/sample.silk"),
+    "send_group_ai_record": (AI, SENT),
+    "ocr_image": (
+        {"image": IMAGE["file"]},
+        {"language": "zh", "texts": [{"text": "读书时间", "confidence": 98}]},
+    ),
+    **{
+        a: (
+            {"file_id": "cached"},
+            {"file": IMAGE["file"], "url": IMAGE["file"], "file_name": "asset", "file_size": "230"},
+        )
+        for a in ("get_file", "get_record", "get_image")
+    },
     "get_qun_album_list": (GROUP, {"album_list": [], "attach_info": "", "has_more": False}),
     "get_group_album_media_list": (ALBUM, {"mediaList": [], "nextAttachInfo": ""}),
     "set_group_album_media_like": (PHOTO | {"batch_id": "12"}, {"status": 0}),

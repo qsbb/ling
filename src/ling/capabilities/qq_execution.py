@@ -16,6 +16,7 @@ from ling.capabilities import (
 from ling.capabilities import qq_snowluma_albums as sl_albums
 from ling.capabilities import qq_snowluma_files as sl_files
 from ling.capabilities import qq_snowluma_groups as sl_groups
+from ling.capabilities import qq_snowluma_media as sl_media
 from ling.capabilities.qq_catalog import (
     field_types,
     lock,
@@ -504,6 +505,8 @@ async def execute_onebot(
             observed: Any
             if capability == qq_contacts.LIKERS:
                 observed = await qq_contacts.likers(db, s, keybox(connector), data)
+            elif sl and action in sl_media.READS:
+                observed = await sl_media.observe(db, s, keybox(connector), action, args, p, data)
             elif sl and action in sl_albums.READS:
                 observed = await sl_albums.observe(db, s, keybox(connector), action, args, p, data)
             elif sl and action in sl_files.READS:

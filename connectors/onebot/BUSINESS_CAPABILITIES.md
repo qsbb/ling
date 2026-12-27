@@ -21,7 +21,13 @@ python -m connectors.onebot.verify_qq_contracts 4.18.28 /path/to/copy/napcat.mjs
 
 4.18.41-local 在原生 API 中只报裸 `4.18.41`。确认是这个版本但没有对应包锁证明时，只走四版共同且签名相同的方法。完全无法识别包/版本时，不向模型挂出未核实的原生业务；目录仍能查条件，独立的已授权客户端通道不冒充原生支持。需要专属能力时，管理员可在原生端对**确切运行包**做上述核查，加 `--attest-root <共享登记目录> --key-file <专用发布密钥> --stable-instance <设置实例键> --runtime-instance <运行标识> --receiver <本账号> --endpoint <配置的API基址>`。签名、包哈希、绑定或有效期（一天）不符，不信任 fork 专有路由。绝不为了探测可用性调用一个写操作。
 
-SnowLuma 单独核对 `get_version_info` 的 `SnowLuma`、`2.4.2-node` 和 `v11` 三个字段。当前支持 159 个原生动作，其中 29 个涉及空间。对应的请求和回执规则见 `ling.capabilities.qq_snowluma` 和 `ling.capabilities.qq_qzone`。相同动作在两端的参数、消息号和回执可能不同。切换平台后，原平台的空间对象和翻页凭据不能沿用。
+SnowLuma 单独核对 `get_version_info` 的 `SnowLuma`、`2.4.2-node` 和 `v11` 三个字段。当前支持 166 个原生动作，其中 29 个涉及空间。对应的请求和回执规则见 `ling.capabilities.qq_snowluma` 和 `ling.capabilities.qq_qzone`。相同动作在两端的参数、消息号和回执可能不同。切换平台后，原平台的空间对象和翻页凭据不能沿用。
+
+## 图片、语音和文字识别
+
+SnowLuma 可以从原消息选择图片或语音，多附件时按序号区分。刷新缓存时会比对原资源地址的主机、路径和资源参数，允许下载签名更新。元数据中不展示缓存标识和地址。OCR 返回文字、置信度和语言，文字来自外部图片。
+
+群 AI 朗读先从该群可用音色中选取。生成只返回语音资源引用，发送合成语音须单独确认，并以实际群消息号核对。音色引用不能用于其他群。
 
 ## 群相册
 

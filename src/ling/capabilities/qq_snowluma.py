@@ -16,6 +16,7 @@ from ling.capabilities import qq_contacts, qq_expressions
 from ling.capabilities import qq_snowluma_albums as albums
 from ling.capabilities import qq_snowluma_files as files
 from ling.capabilities import qq_snowluma_groups as groups
+from ling.capabilities import qq_snowluma_media as media
 from ling.capabilities.qq_observation import MID, NUM, cdn_url
 from ling.capabilities.qq_params import native_schema, valid
 from ling.capabilities.qq_qzone import SL_TYPES
@@ -83,6 +84,7 @@ _NODE = _segment("node", {"id": "string", "nickname?": '=""', "content?": "=[]"}
 _CONTRACTS: dict[str, tuple[dict[str, Any], str]] = {
     **groups.CONTRACTS,
     **files.CONTRACTS,
+    **media.CONTRACTS,
     **albums.CONTRACTS,
     **qq_contacts.CONTRACTS,
     "fetch_sys_faces": ({}, "expression"),
@@ -242,6 +244,8 @@ def prepare(action: str, p: dict[str, Any]) -> dict[str, Any]:
         if not code.isascii() or not code.isdigit() or len(code) > 6:
             raise ScopeError("invalid_status_face")
         wire["face_id"] = int(code)
+    if action in media.CONTRACTS:
+        media.prepare(action, p)
     if action in groups.CONTRACTS:
         groups.prepare(action, p, wire)
     if action == "send_custom_face":
@@ -316,6 +320,8 @@ def validate_result(action: str, p: dict[str, Any], data: Any) -> bool:
     if action not in _CONTRACTS:
         return False
     shape = _CONTRACTS[action][1]
+    if action in media.READS:
+        return media.valid_result(action, data)
     if action in albums.CONTRACTS:
         return albums.valid_result(action, p, data)
     if action in files.CONTRACTS:

@@ -216,6 +216,12 @@ def _attachment(t: str, d: dict) -> InputAttachment | None:
     size = int(raw_size) if len(raw_size) <= 19 and raw_size.isascii() and raw_size.isdigit() else None
     file_id = (_forward_id(d) if t == "forward" else
                _opaque(d.get("file_id"), 512) if t == "file" else None)
+    if t in {"image", "record", "voice"}:
+        # SnowLuma uses the segment's file as its media-cache key. Keep a bare
+        # identifier only. A signed URL, filesystem path or blob is not a key.
+        cache = _opaque(d.get("file_id") or d.get("file"), 512)
+        if cache and re.fullmatch(r"[a-zA-Z0-9_+.=-]+", cache) and ".." not in cache and cache != ".":
+            file_id = cache
     name = _field(d.get("file" if t == "file" else "fileName")) if k in {"file","onlinefile"} else None
     ref = str(d.get("url") or d.get("file") or "") if k in {"image","emoji","audio","video"} else ""
     sticker = None

@@ -393,8 +393,11 @@ def plan_schema(action: str, types: dict[str, Any], tool_id: str) -> dict[str, A
     from ling.capabilities import qq_contacts, qq_expressions
     from ling.capabilities import qq_snowluma_albums as albums
     from ling.capabilities import qq_snowluma_files as files
+    from ling.capabilities import qq_snowluma_media as media
     from ling.capabilities.qq_qzone import ACTIONS, plan
 
+    if types.get("snowluma") and action in media.CONTRACTS:
+        return media.schema(action)
     if types.get("snowluma") and action in albums.CONTRACTS:
         return albums.schema(action)
     if types.get("snowluma") and action in files.CONTRACTS:

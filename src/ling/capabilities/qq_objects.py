@@ -19,6 +19,20 @@ async def witnessed(db: Any, s: BoundScope, ref: str) -> tuple[Message, str]:
     return await s.read_port.witnessed(db, s, ref)
 
 
+async def attachments(db: Any, s: BoundScope, msg: Message) -> list[MessageAttachment]:
+    from datetime import UTC, datetime
+
+    q = select(MessageAttachment).where(
+        MessageAttachment.message_id == msg.id,
+        MessageAttachment.window_id == s.window_id,
+        MessageAttachment.actor_id == s.actor,
+        MessageAttachment.platform_ref["receiver"].as_string() == s.receiver,
+        MessageAttachment.platform_ref["instance"].as_string() == s.instance,
+    )
+    now = datetime.now(UTC)
+    return [a for a in (await db.scalars(q)).all() if not a.expires_at or a.expires_at > now]
+
+
 async def source_value(db: Any, s: BoundScope, box: Any, ref: str, kind: str, target: str) -> Any:
     if ref.startswith("msg_"):
         msg, mid = await witnessed(db, s, ref)
@@ -26,25 +40,17 @@ async def source_value(db: Any, s: BoundScope, box: Any, ref: str, kind: str, ta
             return mid
         if kind == "collection_object" and msg.text:
             return msg.text[:2000]
-        q = select(MessageAttachment).where(
-            MessageAttachment.message_id == msg.id,
-            MessageAttachment.window_id == s.window_id,
-            MessageAttachment.actor_id == s.actor,
-            MessageAttachment.platform_ref["receiver"].as_string() == s.receiver,
-            MessageAttachment.platform_ref["instance"].as_string() == s.instance,
-        )
         candidates = []
-        for att in (await db.scalars(q)).all():
-            from datetime import UTC, datetime
-
-            if att.expires_at and att.expires_at <= datetime.now(UTC):
-                continue
+        for att in await attachments(db, s, msg):
             p = att.platform_ref or {}
             if (
                 kind == "forward"
                 and att.kind == "forward"
                 and p.get("file_id")
                 or kind == "file"
+                and att.kind == "file"
+                and p.get("file_id")
+                or kind == "media_file"
                 and att.kind in {"file", "emoji", "image", "video", "audio"}
                 and p.get("file_id")
             ):
@@ -64,6 +70,8 @@ async def source_value(db: Any, s: BoundScope, box: Any, ref: str, kind: str, ta
         if len(candidates) != 1:
             raise ScopeError("no_unique_scoped_asset")
         return candidates[0]
+    if kind == "media_file":
+        kind = "file"
     kinds = {kind, "sl_asset"} if kind == "resource" else {kind}
     v, row = await get_ref(db, s, box, ref, kinds, target=target)
     if row.kind == "sl_asset":
@@ -104,8 +112,11 @@ async def parameters(
     from ling.capabilities import qq_snowluma_albums as albums
     from ling.capabilities import qq_snowluma_files as files
     from ling.capabilities import qq_snowluma_groups as groups
+    from ling.capabilities import qq_snowluma_media as media
     from ling.capabilities.qq_params import GROUP_ADMIN
 
+    if types.get("snowluma") and action in media.CONTRACTS:
+        return await media.parameters(db, c, s, action, args)
     if types.get("snowluma") and action in albums.CONTRACTS:
         return await albums.parameters(db, c, s, action, args)
     if types.get("snowluma") and action in files.CONTRACTS:
@@ -367,6 +378,16 @@ async def parameters(
                 )
             else:
                 vals = v if isinstance(v, list) else [v]
+                # Cache keys are scoped to readers. They never identify a group
+                # file for removal, renaming, moving, transfer or link requests.
+                if kind == "file" and action in {
+                    "get_image",
+                    "get_record",
+                    "get_file",
+                    "download_file_image_stream",
+                    "download_file_record_stream",
+                }:
+                    kind = "media_file"
                 resolved = [await source_value(db, s, box, item, kind, target) for item in vals]
                 p[key] = resolved if isinstance(v, list) else resolved[0]
                 if vals[0].startswith("msg_"):

@@ -67,3 +67,13 @@ def test_equivalent_market_emoji_and_no_heuristic_for_gif():
     assert len(native.attachments) == 1
     assert native.attachments[0].segment_type == "face"
     assert native.attachments[0].element_id == "12" and native.attachments[0].sticker is None
+
+
+def test_native_image_and_record_cache_keys_are_not_paths_or_addresses():
+    for kind in ("image", "record", "voice"):
+        for key in ("abc123.png", "cache_voice-1.amr", "token_55="):
+            item, = parse_message([{"type": kind,"data": {"file":key}}]).attachments
+            assert item.file_id == key
+        for unsafe in ("../name", "/tmp/secret", "file:///abc", "base64://abc", "https://host", ".", "abc\n", "x"*513):
+            item, = parse_message([{"type":kind,"data":{"file":unsafe}}]).attachments
+            assert item.file_id is None
