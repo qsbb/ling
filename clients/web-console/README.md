@@ -1,11 +1,16 @@
-# ling Web 控制台（W0）
+# Ling Web 控制台
 
-会话优先的 Web 客户端：首屏直接是聊天框，不设落地页。浏览器只负责显示与交互，
-权威历史、轮次状态和模型配置全部在服务端。
+浏览器负责显示和交互，会话历史、轮次状态和模型配置由服务端管理。
 
 - 技术栈：TypeScript + React 19 + Vite 7；手写 CSS，不引入 UI 框架。
 - 数据来源：只调用 `docs/API-WEB-V1.md` 冻结的 `/v1` 接口。
 - 构建产物：`clients/web-console/dist`，由 `src/ling/app.py` 托管（或任意静态服务器 + 反代 `/v1`）。
+
+## 外观和控件
+
+在侧栏底部打开「外观」，可以在雾蓝、暖纸、青竹和藤紫之间切换。每种配色都可选择浅色、夜间或跟随系统。手机先打开左上角导航。
+
+设置页面采用分区编辑。新增页面可参考[控件用法与验证示例](CONTROLS.md)，复用已有页签、选项、开关、表单和配色。
 
 ## 运行
 
@@ -29,8 +34,7 @@ pnpm build
 LING_WEB_DIST=$PWD/clients/web-console/dist python -m ling
 ```
 
-> 后端的默认 dist 查找路径目前有一处偏差（`parents[3]` 指向仓库上一级），
-> 部署时请显式设置 `LING_WEB_DIST`。
+页面脚本在首次访问时加载。交付构建产物时请保留同一次构建的 `index.html` 和完整的 `assets/` 目录。
 
 ## 命令
 
@@ -39,7 +43,7 @@ LING_WEB_DIST=$PWD/clients/web-console/dist python -m ling
 | `pnpm dev` | Vite 开发服务器 + API 代理 |
 | `pnpm typecheck` | `tsc --noEmit` |
 | `pnpm build` | 类型检查 + 生产构建到 `dist/` |
-| `pnpm test` | Vitest：SSE 解析器单测（跨 chunk、粘包、多行 data、CRLF、UTF-8 切分、超时、取消） |
+| `pnpm test` | 运行 Vitest 单元测试和组件、浏览器交互测试 |
 
 ## 行为与不变量
 
@@ -75,7 +79,9 @@ LING_WEB_DIST=$PWD/clients/web-console/dist python -m ling
 | 停止 | `button.composer__stop` |
 | 新建对话 | `[data-testid="new-session"]` |
 | 会话侧栏开关 | `button[aria-label="打开会话列表"]` |
-| 设置入口 | `button.header-link:has-text("设置")` |
+| 个人设置 | `[data-testid="nav-settings"]` |
+| 对话设置 | `[data-testid="nav-dialogue"]` |
+| 外观 | `[data-testid="theme-toggle"]` |
 | 角色气泡 / 用户气泡 | `[data-role="actor"]` / `[data-role="user"]` |
 | 会话标题 | `[data-testid="session-title"]` |
 | 生成中徽标 | `[data-testid="generating-badge"]` |
@@ -89,9 +95,11 @@ src/
   sse.ts          # fetch + ReadableStream 的 SSE 解析（含空闲超时）
   sse.test.ts     # 解析器单测
   useChat.ts      # 会话/消息/流/停止/重试状态机
-  route.ts        # /、/s/{id}、/settings、/persona
-  components/     # 登录、聊天、消息、会话栏、设置、角色
-  styles.css      # 全部样式（手写）
+  route.ts        # 页面路径与浏览器导航
+  components/     # 页面、共享控件和局部样式
+  styles.css      # 全局布局和基础样式
+  palettes.css    # 配色和明暗模式
+  form-controls.css  # 原生表单控件
 ```
 
 ## 已知后端依赖

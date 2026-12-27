@@ -297,6 +297,71 @@ async function checkedKind(page: Page): Promise<string | null> {
 /* ------------------------------------------------------------ 用例 */
 
 describe('对话工具设置', () => {
+  it('窄屏群互动把待保存选项、即时开关和两个关系入口分开，切换分区不丢修改', async ctx => {
+    if (skip(ctx)) return;
+    const { page } = await openDialogue();
+    const writes: unknown[] = [];
+    const group = {
+      group_id: '100200300', accounts: [{ session_id: 's_group_a', instance_id: 'first' }],
+      jargon_learning_enabled: false, allow_cross_group_export: true, activity_level: 0.5,
+      repeat_willingness: 0.2, poke_preference: 'auto', updated_at: null,
+    };
+    await page.route('**/v1/group-culture/**', async route => {
+      const req = route.request();
+      const path = new URL(req.url()).pathname;
+      if (path.endsWith('/groups')) return route.fulfill(json([group]));
+      if (path.endsWith('/advice') && req.method() === 'GET') {
+        return route.fulfill(json({ text: '', revision: null, instance_id: 'first' }));
+      }
+      if (path.endsWith('/jargon')) return route.fulfill(json([]));
+      if (req.method() === 'PATCH' && path.endsWith('/100200300/settings')) {
+        writes.push(req.postDataJSON());
+        return route.fulfill(json(Object.assign(group, req.postDataJSON())));
+      }
+      return route.fulfill(json({}, 404));
+    });
+    await page.setViewportSize({ width: 320, height: 820 });
+    await page.getByTestId('nav-open').click();
+    await page.getByTestId('nav-drawer').getByTestId('theme-toggle').click();
+    await page.getByRole('radio', { name: '夜间' }).check();
+    await page.keyboard.press('Escape');
+    await page.keyboard.press('Escape');
+    await page.getByTestId('dialogue-tab-groups').click();
+    const editor = page.getByTestId('group-personality-card');
+    const background = editor.getByRole('textbox', { name: /本群背景/ });
+    await background.fill('画友群');
+    const choice = editor.getByRole('radiogroup', { name: '跟读群消息' });
+    await choice.getByRole('radio', { name: '不允许' }).check();
+    expect(writes).toEqual([]);
+    const links = editor.getByRole('link');
+    expect(await links.evaluateAll(elements => elements.map(el => el.getAttribute('href')))).toEqual([
+      '/relationships?tab=groups&group=s_group_a',
+      '/relationships?tab=views&group=s_group_a',
+    ]);
+    const first = (await links.nth(0).boundingBox())!;
+    const second = (await links.nth(1).boundingBox())!;
+    expect(second.y).toBeGreaterThanOrEqual(first.y + first.height);
+    const select = page.getByRole('combobox', { name: '当前群' });
+    expect(await select.evaluate(el => {
+      const style = getComputedStyle(el);
+      return style.appearance !== 'none' || style.backgroundImage !== 'none';
+    })).toBe(true);
+
+    const nav = page.getByRole('group', { name: '群聊分区' });
+    await nav.getByRole('button', { name: /^群黑话与梗/ }).click();
+    const learn = page.getByRole('switch', { name: '自动学习黑话' });
+    await learn.press('Space');
+    await expect.poll(() => writes).toEqual([{ jargon_learning_enabled: true }]);
+    expect(await learn.isChecked()).toBe(true);
+    await nav.getByRole('button', { name: /群互动.*有未保存修改/ }).click();
+    expect(await background.inputValue()).toBe('画友群');
+    expect(await choice.getByRole('radio', { name: '不允许' }).isChecked()).toBe(true);
+    await page.getByTestId('group-personality-save').click();
+    await expect.poll(() => writes).toEqual([{ jargon_learning_enabled: true }, { repeat_willingness: 0 }]);
+    expect(await background.inputValue()).toBe('画友群');
+    expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
+  }, TIMEOUT);
+
   it('页签方向键和首尾键只移焦，回车切换，离开后从选中页签返回', async ctx => {
     if (skip(ctx)) return;
     const { page, drafts } = await openDialogue();

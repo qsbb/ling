@@ -644,6 +644,17 @@ describe('接入器：窄屏表单可用', () => {
   it('375：不横向溢出，输入框与保存按钮都 ≥44px', async (ctx) => {
     if (skip(ctx)) return;
     const { page } = await openConnectors({ width: 375, height: 720 });
+    await page.getByTestId('nav-open').click();
+    await page.getByTestId('nav-drawer').getByTestId('theme-toggle').click();
+    await page.getByRole('radio', { name: '夜间' }).check();
+    await page.keyboard.press('Escape');
+    await page.keyboard.press('Escape');
+    const selects = page.locator('select.connector-input:visible');
+    expect(await selects.count()).toBeGreaterThan(0);
+    expect(await selects.evaluateAll(fields => fields.every(field => {
+      const style = getComputedStyle(field);
+      return style.appearance !== 'none' || style.backgroundImage !== 'none';
+    }))).toBe(true);
     await showField(page, 'LING_ONEBOT_API_BASE');
     await showField(page, 'LING_ONEBOT_WS_TOKEN');
 
