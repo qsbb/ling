@@ -3,7 +3,7 @@ import { failure, videoApi, type Discovery, type Evidence, type Item, type Mater
 import { Dialog, ErrorNote, ItemButton, Original, Progress, dateLabel, earlierOnly, evidenceLabel, filters, metadata, stamp, states, usePages } from './shared';
 import { LocalViewer } from './Discover';
 import { DouyinPlayer } from './DouyinPlayer';
-import { BiliPlayer } from './BiliPlayer';
+import { BiliPlayer, biliTarget } from './BiliPlayer';
 import { History } from './History';
 import { FrameTrail } from './FrameTrail';
 import { navigate } from '../../route';
@@ -173,7 +173,7 @@ export function WorkDetail({ data, id, activity, revision, invite, busy: locked,
         {d.kind === 'bilibili' && <BiliPlayer item={item} />}
         <Original url={d.url} />
       </div>
-      {d.kind === 'bilibili' && !item.hidden && <small>预览会加载 B 站播放器，可能产生站内记录。</small>}
+      {biliTarget(item) && <small>预览会加载 B 站播放器，可能产生站内记录。</small>}
       {d.kind === 'link' && <DouyinPlayer item={item} />}
       {d.intro && <p>{d.intro}</p>}
       {data.capabilities.search && d.bvid && <div className="vid-actions">

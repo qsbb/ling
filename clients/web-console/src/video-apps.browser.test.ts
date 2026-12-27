@@ -4,7 +4,7 @@ import { browser, fixture, origin, picture, videoHome } from './dorm.browser.tes
 import type { Item, Overview } from './dorm/video/api';
 
 const bili = '/v1/media/videos/bilibili';
-const bv = 'BV1234567890';
+const bv = 'BV1AAAAAAAAA';
 const url = 'https://www.bilibili.com/video/' + bv;
 const parts = [
   { page: 1, cid: 11, title: '起稿', duration_sec: 130 },
@@ -978,5 +978,28 @@ it('B 站搜索受限时只给同一关键词的原站入口，编辑、权限�
     expect(await link.count()).toBe(0);
     expect(calls).toEqual([input, '别的词', '别的词']);
     expect([...external, ...errors]).toEqual([]);
+  } finally { await page.close(); }
+}, 20000);
+
+it('缺失分集编号、作品编号无效或已隐藏时不加载 B 站播放器', async () => {
+  const page = await browser.newPage({ viewport: { width: 390, height: 850 } });
+  try {
+    const errors = await fixture(page);
+    const { item, invalid } = await catalog(page);
+    const details = item.details;
+    page.setDefaultTimeout(4500);
+    const urls: string[] = [];
+    page.on('request', r => { if (new URL(r.url()).hostname === 'player.bilibili.com') urls.push(r.url()); });
+    for (const state of [{ cid: 0 }, { page: 0 }, { bvid: bv + '&t=8' }, {}]) {
+      item.details = { ...details, ...state };
+      item.hidden = !Object.keys(state).length;
+      await page.goto(origin + '/dashboard?view=apps&app=bilibili&tab=library&item=work');
+      const app = page.locator('.video-app');
+      await app.getByText('查看字幕、评论和弹幕').waitFor();
+      expect(await app.locator('.vid-bili-preview').count()).toBe(0);
+      expect(await app.getByText(/预览会加载 B 站播放器/).count()).toBe(0);
+      expect(await app.getByRole('link', { name: /去原站/ }).count()).toBe(1);
+    }
+    expect([...urls, ...errors, ...invalid]).toEqual([]);
   } finally { await page.close(); }
 }, 20000);
