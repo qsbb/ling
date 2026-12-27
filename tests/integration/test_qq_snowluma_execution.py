@@ -231,7 +231,8 @@ async def test_snowluma_group_card_checks_role_and_reads_back_specific_member(sn
     actor["role"] = "admin"
     assert set(await projected(c, w, *names)) == names
     assert (await run("qq_set_group_card", args))["status"] == "succeeded"
-    assert calls[-1][0] == "get_group_member_info" and int(calls[-1][1]["user_id"]) == 22222
+    assert calls[-1] == ("get_login_info", {})
+    assert calls[-2][0] == "get_group_member_info" and int(calls[-2][1]["user_id"]) == 22222
     other["group_id"] = 55555
     assert (await run("qq_set_group_card", args))["status"] == "submitted"
     assert [p for a, p in calls if a == "set_group_card"] == [
@@ -311,7 +312,8 @@ async def test_snowluma_card_generation_and_sending_are_separate(snow):
             "qq_messages_send_attachment", {"modality": "card", "resource_ref": ref}, f"card-{i}"
         )
         assert result["status"] == "succeeded"
-        action, payload = calls[-1]
+        assert calls[-1] == ("get_login_info", {})
+        action, payload = calls[-2]
         assert action == "send_msg" and payload["user_id"] == 22222
         segment = payload["message"][0]
         assert segment["type"] == "json" and json.loads(segment["data"]["data"]) == expected

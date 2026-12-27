@@ -90,15 +90,20 @@ def err(exc: ChannelError, write: bool) -> dict[str, Any]:
     return result("failed", "platform_rejected_or_unavailable", "平台拒绝操作或未能读取结果。")
 
 
+async def _same_account(connector: Any, receiver: str) -> bool:
+    # A retired runtime can still finish its final in-flight account probe.
+    if not getattr(connector, "_ling_runtime_active", True):
+        return False
+    current = await connector.verified_recovery_receiver(refresh=True)
+    return current == receiver and bool(getattr(connector, "_ling_runtime_active", True))
+
+
 async def verify_effect(
     c: Any, s: BoundScope, action: str, p: dict[str, Any], target: str, *, sl: bool
 ) -> bool:
     """Use independent object/target-bound readback when the platform exposes it."""
     if sl and action == qq_flash.RENAME:
-        return (
-            await qq_flash.renamed(c, p)
-            and await c.verified_recovery_receiver(refresh=True) == s.receiver
-        )
+        return await qq_flash.renamed(c, p)
     if sl and action == "set_friends_category":
         categories = await invoke(c, "get_friends_with_category", {})
         if not qq_snowluma.validate_result("get_friends_with_category", {}, categories):
@@ -109,21 +114,16 @@ async def verify_effect(
             for friend in x["buddyList"]
             if str(friend["user_id"]) == p["uin"]
         ]
-        return (
-            len(found) == 1
-            and type(found[0]) is int
-            and found[0] == p["categoryId"]
-            and await c.verified_recovery_receiver(refresh=True) == s.receiver
-        )
+        return len(found) == 1 and type(found[0]) is int and found[0] == p["categoryId"]
     if sl and action == "delete_friend" and p.get("block"):
         return False  # disappearance from the friends list cannot prove a block
     if sl and action in sl_groups.CONTRACTS:
-        if await c.verified_recovery_receiver(refresh=True) != s.receiver:
+        if not await _same_account(c, s.receiver):
             return False
         if await sl_groups.readback(c, action, p):
-            return await c.verified_recovery_receiver(refresh=True) == s.receiver
+            return True
     if action in {"set_qq_profile", "set_self_longnick", "set_qzone_profile"}:
-        if await c.verified_recovery_receiver(refresh=True) != s.receiver:
+        if not await _same_account(c, s.receiver):
             return False
         if action == "set_qzone_profile":
             d = await invoke(c, "get_qzone_profile", {})
@@ -151,7 +151,6 @@ async def verify_effect(
             isinstance(d, dict)
             and bool(profile_fields)
             and all(d.get(k) == v for k, v in profile_fields.items())
-            and await c.verified_recovery_receiver(refresh=True) == s.receiver
         )
     if action in {"set_group_name", "set_group_remark", "set_group_whole_ban"}:
         d = await invoke(
@@ -295,7 +294,7 @@ async def execute_onebot(
     action = row["action"]
     try:
         s = scope_for(connector, window, receiver, subject_id)
-        if await connector.verified_recovery_receiver(refresh=True) != receiver:
+        if not await _same_account(connector, receiver):
             raise ScopeError("live_account_mismatch")
         if row["route"] == "current_objects":
             if args or s.read_port is None:
@@ -345,7 +344,7 @@ async def execute_onebot(
                 return result(
                     "unknown", "membership_unavailable", "尚无可信群成员身份信息，未发起申请。"
                 )
-            if await connector.verified_recovery_receiver(refresh=True) != receiver:
+            if not await _same_account(connector, receiver):
                 raise ScopeError("membership_account_rotated")
             if any(str(x["group_id"]) == args["group_number"] for x in member):
                 return result(
@@ -384,7 +383,17 @@ async def execute_onebot(
                     )
                     if recall.window_ref != window.connector_window_ref:
                         raise ScopeError("wrong_original_delivery_window")
+                    if not await _same_account(connector, receiver):
+                        raise ScopeError("binding_changed_before_dispatch")
                     outcome = await perform_recall(db, connector=connector, target=recall)
+                    if not await _same_account(connector, receiver):
+                        # Keep a receipt from a different account out of the original history.
+                        await db.rollback()
+                        return result(
+                            "unknown",
+                            "write_account_rotated",
+                            "撤回期间账号或连接已变，无法确认结果。",
+                        )
             except RecallRejected:
                 raise ScopeError("own_message_receipt_missing_or_expired") from None
             return (
@@ -432,10 +441,7 @@ async def execute_onebot(
                 "同一接口端暂存内容的哈希匹配。",
                 evidence_ref=p["sha256"],
             )
-        if (
-            not getattr(connector, "_ling_runtime_active", True)
-            or await connector.verified_recovery_receiver(refresh=True) != receiver
-        ):
+        if not await _same_account(connector, receiver):
             raise ScopeError("binding_changed_before_dispatch")
     except ScopeError as ex:
         return result("denied", str(ex), "来源、账号、权限或对象未通过核验，未执行目标动作。")
@@ -450,7 +456,7 @@ async def execute_onebot(
     ):
         return result("failed", "negative_native_receipt", "平台明确返回失败。")
     if action == "get_qzone_share_ark":
-        if await connector.verified_recovery_receiver(refresh=True) != receiver:
+        if not await _same_account(connector, receiver):
             return result("unknown", "write_account_rotated", "账号已变动，未提供分享卡片。")
         async with session_scope() as db:
             card = await qq_qzone_observation.share_card(db, s, keybox(connector), p["feed"], data)
@@ -466,10 +472,7 @@ async def execute_onebot(
     ):
         return result("unknown", "malformed_native_receipt", "接口回包与本次操作不符，结果未核实。")
     if sl and action == sl_albums.COMMENT:
-        if (
-            str(data["user"]["uin"]) != receiver
-            or await connector.verified_recovery_receiver(refresh=True) != receiver
-        ):
+        if str(data["user"]["uin"]) != receiver or not await _same_account(connector, receiver):
             return result(
                 "unknown", "album_comment_author_mismatch", "未能核实相册评论的发送账号。"
             )
@@ -477,11 +480,15 @@ async def execute_onebot(
     if action == "delete_msg":
         # Only a claimed own_message reference can reach this branch. invoke()
         # already checked the OneBot status and retcode, including null data.
+        if not await _same_account(connector, receiver):
+            return result(
+                "unknown", "write_account_rotated", "撤回期间账号或连接已变，无法确认结果。"
+            )
         return result("succeeded", "native_recall_receipt", "平台确认撤回了这条消息。")
     if row["effect"] == "read_only":
         # Discard data on rotation even if the old account was still valid immediately
         # before the request. A malformed/surprising identity cannot mint model handles.
-        if await connector.verified_recovery_receiver(refresh=True) != receiver:
+        if not await _same_account(connector, receiver):
             return result("denied", "read_account_rotated", "读取期间账号已改变，没有返回内容。")
         if isinstance(data, dict):
             for key in ["group_id", "user_id"]:
@@ -587,7 +594,7 @@ async def execute_onebot(
     if action == sl_media.GENERATE:
         # Both vendors use the same group publication primitive for get_ai_record
         # and send_group_ai_record. An audio URL is not evidence of a silent preview.
-        if await connector.verified_recovery_receiver(refresh=True) != receiver:
+        if not await _same_account(connector, receiver):
             return result(
                 "unknown", "write_account_rotated", "群朗读期间账号已变化，无法核对结果。"
             )
@@ -618,7 +625,7 @@ async def execute_onebot(
             "平台已受理群朗读，返回占位号，无法核对或撤回，请勿补发。",
         )
     if sl and action == sl_streams.DOWNLOAD:
-        if await connector.verified_recovery_receiver(refresh=True) != receiver:
+        if not await _same_account(connector, receiver):
             return result("unknown", "write_account_rotated", "下载期间账号已改变，无法核实结果。")
         return result(
             "submitted",
@@ -627,7 +634,7 @@ async def execute_onebot(
             data={"file_name": p["name"]},
         )
     if sl and action in {qq_sharing.CARD, qq_sharing.UPLOAD}:
-        if await connector.verified_recovery_receiver(refresh=True) != receiver:
+        if not await _same_account(connector, receiver):
             return result("unknown", "write_account_rotated", "账号已变化，无法核对本次操作。")
         if action == qq_sharing.CARD:
             return result(
@@ -647,7 +654,7 @@ async def execute_onebot(
             data={"forward_ref": handle},
         )
     if action == qq_flash.CREATE or (sl and action == qq_flash.DOWNLOAD):
-        if await connector.verified_recovery_receiver(refresh=True) != receiver:
+        if not await _same_account(connector, receiver):
             return result("unknown", "write_account_rotated", "账号已变化，无法确认文件集。")
         async with session_scope() as db:
             info = await qq_flash.observe(
@@ -678,7 +685,7 @@ async def execute_onebot(
         if (
             not isinstance(body, bytes)
             or len(body) != info["file_size"]
-            or await connector.verified_recovery_receiver(refresh=True) != receiver
+            or not await _same_account(connector, receiver)
         ):
             return result("unknown", "flash_bytes_unverified", "未能从原账号核对完整文件内容。")
         info["content_sha256"] = hashlib.sha256(body).hexdigest()
@@ -697,7 +704,7 @@ async def execute_onebot(
                 return result("unknown", "unconfirmed_flash_send", "没有可信的闪传发送回执。")
             if data["errCode"] != 0:
                 return result("failed", "negative_native_receipt", "平台拒绝了闪传分享。")
-        if await connector.verified_recovery_receiver(refresh=True) != receiver:
+        if not await _same_account(connector, receiver):
             return result(
                 "unknown", "write_account_rotated", "闪传期间账号改变，无法核准发送结果。"
             )
@@ -705,7 +712,7 @@ async def execute_onebot(
             "submitted", "flash_share_accepted", "平台已受理闪传分享，没有可供核对或撤回的消息号。"
         )
     if action == "send_qzone_msg":
-        if await connector.verified_recovery_receiver(refresh=True) != receiver:
+        if not await _same_account(connector, receiver):
             return result("unknown", "write_account_rotated", "账号已变动，无法核准新动态。")
         async with session_scope() as db:
             ref = await remember(
@@ -749,6 +756,32 @@ async def execute_onebot(
             return result(
                 "unknown", "no_native_message_id", "平台未提供目标消息号，不宣称送达，也不重发。"
             )
+        if not await _same_account(connector, receiver):
+            return result(
+                "unknown",
+                "write_account_rotated",
+                "发送期间账号或连接已变化，无法核准消息号，不重复发送。",
+            )
+        verified_nodes = True
+        if action == "send_forward_msg":
+            fwd = data.get("forward_id") or data.get("res_id")
+            wanted = [x["data"]["id"] for x in p["message"]]
+            back = None
+            if isinstance(fwd, str) and 0 < len(fwd) <= 512:
+                from contextlib import suppress
+
+                with suppress(ChannelError):
+                    back = await invoke(connector, "get_forward_msg", {"id": fwd})
+            nodes = back.get("messages") if isinstance(back, dict) else None
+            if not await _same_account(connector, receiver):
+                return result(
+                    "unknown", "write_account_rotated", "核对转发内容时账号已改变，不重复发送。"
+                )
+            verified_nodes = (
+                isinstance(nodes, list)
+                and [str(x.get("message_id", "")) if isinstance(x, dict) else "" for x in nodes]
+                == wanted
+            )
         async with session_scope() as db:
             ref = await remember(
                 db,
@@ -760,32 +793,18 @@ async def execute_onebot(
                 event_key=operation_id,
                 ttl=86400,
             )
-        if action == "send_forward_msg":
-            fwd = data.get("forward_id") or data.get("res_id")
-            wanted = [x["data"]["id"] for x in p["message"]]
-            back = None
-            if isinstance(fwd, str) and 0 < len(fwd) <= 512:
-                from contextlib import suppress
-
-                with suppress(ChannelError):
-                    back = await invoke(connector, "get_forward_msg", {"id": fwd})
-            nodes = back.get("messages") if isinstance(back, dict) else None
-            if (
-                not isinstance(nodes, list)
-                or [str(x.get("message_id", "")) if isinstance(x, dict) else "" for x in nodes]
-                != wanted
-            ):
-                return result(
-                    "submitted",
-                    "native_forward_card_unverified_items",
-                    "已收到合并卡片的消息号，但未逐条核实原内容。不重发。",
-                    evidence_ref=ref,
-                    data={
-                        "own_message_ref": ref,
-                        "submitted_items": len(wanted),
-                        "verified_items": 0,
-                    },
-                )
+        if not verified_nodes:
+            return result(
+                "submitted",
+                "native_forward_card_unverified_items",
+                "已收到合并卡片的消息号，但未逐条核实原内容。不重发。",
+                evidence_ref=ref,
+                data={
+                    "own_message_ref": ref,
+                    "submitted_items": len(p["message"]),
+                    "verified_items": 0,
+                },
+            )
         return result(
             "succeeded",
             "native_message_id",
@@ -795,12 +814,12 @@ async def execute_onebot(
         )
     try:
         if sl and action in sl_files.CONTRACTS:
-            if await connector.verified_recovery_receiver(refresh=True) != receiver:
+            if not await _same_account(connector, receiver):
                 return result(
                     "unknown", "write_account_rotated", "文件操作期间账号改变，无法确认结果。"
                 )
             found = await sl_files.readback(connector, action, p, data)
-            if found and await connector.verified_recovery_receiver(refresh=True) == receiver:
+            if found and await _same_account(connector, receiver):
                 return result(
                     "succeeded", "native_state_readback", "已在目标群目录核实文件或文件夹。"
                 )
@@ -810,6 +829,12 @@ async def execute_onebot(
                 "平台已接受文件操作，尚无最终状态的独立回读。",
             )
         if await verify_effect(connector, s, action, p, target, sl=sl):
+            if not await _same_account(connector, receiver):
+                return result(
+                    "unknown",
+                    "write_account_rotated",
+                    "核对状态时账号或连接已变化，无法确认操作结果。",
+                )
             return result("succeeded", "native_state_readback", "已从原账号读回目标状态。")
     except ChannelError:
         return result(
@@ -820,6 +845,8 @@ async def execute_onebot(
         and isinstance(data, dict)
         and any(k in data for k in {"file_id", "fileset_id", "task_id"})
     ):
+        if not await _same_account(connector, receiver):
+            return result("unknown", "write_account_rotated", "账号已改变，无法确认返回的对象。")
         async with session_scope() as db:
             info = await observe_data(
                 db, s, keybox(connector), action, data, target=target, source=source

@@ -100,7 +100,8 @@ async def test_granted_directory_to_bound_destination_no_raw_identity(setup):
     target = r["data"][1]["group_id_ref"]
     res["send_msg"] = {"message_id": "7997"}
     r = await run("qq_send_msg", {"text": "fixture", "destination_ref": target})
-    assert r["status"] == "succeeded" and calls[-1] == (
+    assert calls[-1] == ("get_login_info", {})
+    assert r["status"] == "succeeded" and calls[-2] == (
         "send_msg",
         {"group_id": "44444", "message": [{"type": "text", "data": {"text": "fixture"}}]},
     )
@@ -703,8 +704,10 @@ async def test_real_window_source_to_target_and_withdrawal(setup, monkeypatch):
     )
     assert (
         r["status"] == "succeeded"
-        and calls[-1][1]["message"][0]["type"] == "image"
-        and "https://" not in str(calls[-1][1])
+        and calls[-1] == ("get_login_info", {})
+        and calls[-2][0] == "send_msg"
+        and calls[-2][1]["message"][0]["type"] == "image"
+        and "https://" not in str(calls[-2][1])
     )
     assert (
         await run(
@@ -1375,3 +1378,132 @@ async def test_napcat_profile_likes_and_group_card_check_actual_objects(setup):
     assert (await run("qq_set_group_card", {"card": "小夏"}))["status"] == "succeeded"
     assert ("set_group_card", {"group_id": "33333", "user_id": "11111", "card": "小夏"}) in calls
     assert sum(a == "send_like" for a, _ in calls) == 1
+
+
+@pytest.mark.parametrize("backend", ["napcat", "snowluma"])
+async def test_rotation_during_send_never_mints_a_recall_handle(setup, backend):
+    from tests.integration.test_qq_qzone import NC, SL
+
+    run, _, calls, res, *_ = setup
+    res["get_version_info"] = NC if backend == "napcat" else SL
+
+    def rotates(_):
+        res["get_login_info"] = {"user_id": "98765"}
+        return {"message_id": 4567}
+
+    res["send_msg"] = rotates
+    sent = await run("qq_send_msg", {"text": "模拟账号切换"})
+    assert sent["status"] == "unknown" and "own_message_ref" not in str(sent)
+    assert sum(a == "send_msg" for a, _ in calls) == 1
+
+
+async def test_matching_group_name_after_sender_rotation_is_not_confirmation(setup):
+    run, _, calls, res, w, _, _ = setup
+    w.visibility = "group_scope"
+    w.connector_window_ref = "onebot-test:group:33333"
+    res["set_group_name"] = None
+    res["get_group_member_info"] = {"group_id": 33333, "user_id": 11111, "role": "owner"}
+
+    def readback(_):
+        res["get_login_info"] = {"user_id": "98765"}
+        return {"group_id": 33333, "group_name": "测试群"}
+
+    res["get_group_info"] = readback
+    r = await run("qq_set_group_name", {"group_name": "测试群"})
+    assert r["status"] == "unknown" and r["evidence_type"] == "write_account_rotated"
+    assert sum(a == "set_group_name" for a, _ in calls) == 1
+
+
+async def test_connection_stops_while_checking_sent_message(setup):
+    run, connector, calls, res, *_ = setup
+
+    def disconnect(_):
+        connector._ling_runtime_active = False
+        return {"user_id": "11111"}
+
+    def sent(_):
+        res["get_login_info"] = disconnect
+        return {"message_id": 4567}
+
+    res["send_msg"] = sent
+    receipt = await run("qq_send_msg", {"text": "测试连接替换"})
+    assert receipt["status"] == "unknown" and "own_message_ref" not in str(receipt)
+    assert sum(a == "send_msg" for a, _ in calls) == 1
+
+
+@pytest.mark.parametrize("rotate", [True, False])
+async def test_recall_receipt_checked_on_sender_account(setup, rotate):
+    run, _, calls, res, *_ = setup
+    res["send_msg"] = {"message_id": 7654}
+    sent = await run("qq_send_msg", {"text": "测试撤回"}, "op_artificial_send")
+
+    def recall(_):
+        if rotate:
+            res["get_login_info"] = {"user_id": "98765"}
+        return None
+
+    res["delete_msg"] = recall
+    args = {"message_ref": sent["data"]["own_message_ref"]}
+    receipt = await run("qq_delete_msg", args, "op_artificial_recall")
+    assert receipt["status"] == ("unknown" if rotate else "succeeded")
+    res["get_login_info"] = {"user_id": "11111"}
+    assert (await run("qq_delete_msg", args, "op_repeat_recall"))["status"] == "denied"
+    assert sum(a == "delete_msg" for a, _ in calls) == 1
+
+
+@pytest.mark.parametrize("rotate", [True, False])
+async def test_history_recall_does_not_mark_other_accounts_receipt(setup, rotate):
+    from datetime import UTC, datetime
+
+    from ling.infra.models import DeliveryReceiptRow, Message, Operation
+    from tests.integration.test_qq_snowluma_execution import witnessed
+
+    run, _, calls, res, w, _, tx = setup
+    await witnessed(setup)
+    async with tx() as db:
+        db.add(
+            Message(
+                id="msg_actor",
+                window_id=w.id,
+                turn_id="turn_actor",
+                role="actor",
+                text="模拟回复",
+                origin="model_inference",
+                sequence=2,
+                state="completed",
+            )
+        )
+        db.add(
+            Operation(
+                id="op_delivery",
+                kind="delivery",
+                actor_id=w.actor_id,
+                state="succeeded",
+                payload={"reply_plan": "plan_turn_actor", "part_ordinal": 1, "parts_total": 1},
+            )
+        )
+        await db.flush()
+        db.add(
+            DeliveryReceiptRow(
+                id="rcpt_actor",
+                operation_id="op_delivery",
+                channel="onebot",
+                state="delivered",
+                platform_message_id="7654",
+                observed_at=datetime.now(UTC),
+            )
+        )
+
+    def recall(_):
+        if rotate:
+            res["get_login_info"] = {"user_id": "98765"}
+        return None
+
+    res["delete_msg"] = recall
+    receipt = await run("qq_delete_msg", {"message_ref": "msg_actor"})
+    assert receipt["status"] == ("unknown" if rotate else "succeeded"), receipt
+    assert [p for a, p in calls if a == "delete_msg"] == [{"message_id": "7654"}]
+    async with tx() as db:
+        msg = await db.get(Message, "msg_actor")
+        assert (msg.recalled_at is None) is rotate
+        assert (msg.recall_receipt_id is None) is rotate
