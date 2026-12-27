@@ -124,6 +124,7 @@ function MemoryWorkspace({
   // Only an explicit full-library search starts a fresh list, including its local filters.
   const [searchSession, setSearchSession] = useState(0);
   const [importOpen, setImportOpen] = useState(false);
+  const [learningDirty, setLearningDirty] = useState(false);
   const [graphVisited, setGraphVisited] = useState(tab === 'graph');
 
   useEffect(() => {
@@ -150,6 +151,8 @@ function MemoryWorkspace({
             aria-selected={active}
             className={`mem-subswitch__item${active ? ' mem-subswitch__item--active' : ''}`}
             data-testid={`mem-subtab-${id}`}
+            data-pending={id === 'settings' && learningDirty ? true : undefined}
+            aria-label={id === 'settings' && learningDirty ? label + '，有未保存修改' : undefined}
             onClick={(event) => {
               if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
               event.preventDefault();
@@ -198,6 +201,8 @@ function MemoryWorkspace({
                 className={`mem-tab${active ? ' mem-tab--active' : ''}`}
                 aria-current={active ? 'location' : undefined}
                 data-testid={`mem-tab-${defaultTab}`}
+                data-pending={id === 'manage' && learningDirty && !active ? true : undefined}
+                aria-label={id === 'manage' && learningDirty && !active ? label + '，有未保存修改' : undefined}
                 onClick={(event) => {
                   if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
                   event.preventDefault();
@@ -272,8 +277,8 @@ function MemoryWorkspace({
       <PageTabPanel tab="debug" current={tab}>
         <MemoryRecallDebugger />
       </PageTabPanel>
-      <PageTabPanel tab="settings" current={tab}>
-        <MemorySettingsTab onBack={() => navigate('/memory')} />
+      <PageTabPanel tab="settings" current={tab} keepMounted={learningDirty}>
+        <MemorySettingsTab onDirtyChange={setLearningDirty} onBack={() => navigate('/memory')} />
       </PageTabPanel>
     </section>
   );

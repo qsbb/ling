@@ -8,34 +8,25 @@
  */
 import { useCallback, useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react';
 import { api } from '../api';
+import './policy-form.css';
 import { explainError, type ExplainedError } from '../errors';
-import type { DialoguePolicy, GroupLimit, SettingsConfig } from '../types';
+import type { DialoguePolicy, GroupLimit, LifePolicy, MemoryPolicy, SettingsConfig } from '../types';
 import { voiceIssueFromError } from '../voiceSettings';
 import { AlertIcon, ArrowLeftIcon, RefreshIcon } from './Icons';
 
-export interface PolicyField {
-  key: string;
-  label: string;
-  hint: string;
-  /**
-   * 'any' 表示不限制步长。**整数用 1，小数一律用 'any'。**
-   * HTML 的 step 以 min 为基准，写死步长很容易让默认值自己就非法。
-   */
-  step?: number | 'any';
-  min?: number;
-  max?: number;
-}
+type PolicyKey = keyof DialoguePolicy | keyof LifePolicy | keyof MemoryPolicy;
 
 export interface PolicyEditorProps extends PolicyFormSectionContext {
   values: Readonly<Values>;
-  edit: (key: keyof DialoguePolicy, value: Values[string]) => void;
+  initial: Readonly<Values>;
+  edit: (key: PolicyKey, value: Values[string]) => void;
   changed: ReadonlySet<string>;
   actions: ReactNode;
 }
 
 /** 分区只声明自己的字段，同一页内的所有分区共用一次校验和发布。 */
 export interface PolicyEditor {
-  keys: readonly (keyof DialoguePolicy)[];
+  keys: readonly PolicyKey[];
   validate: (values: Values) => ReadonlyMap<string, string>;
   Fields: (props: PolicyEditorProps) => ReactNode;
 }
@@ -43,7 +34,6 @@ export interface PolicyEditor {
 interface PolicyFormProps {
   title: string;
   hint: string;
-  fields?: PolicyField[];
   editor?: PolicyEditor;
   onDirtyChange?: (dirty: boolean) => void;
   /** 附加表单持有自己的字段时，由它判断是否改动。 */
@@ -58,7 +48,7 @@ interface PolicyFormProps {
   /**
    * 发布成功后的提示。默认文案声称「下一轮对话起生效」——
    * **只有确认运行时真的读取这一段配置时才能用默认值**。
-   * 记忆的 memory 段截至本次实现尚未接线，调用方必须传诚实文案。
+   * 各策略的生效时机不同，记忆与生活设置分别传入自己的说明。
    */
   publishedMessage?: string;
   onPublished?: () => void;
@@ -99,7 +89,7 @@ interface PolicyFormProps {
    *
    * 为什么需要：本段里**不是数字**的字段（音色）由调用方自己维护，而它们的
    * 校验结果只在 `validation_errors` 里出现。`PolicyForm` 只标那些能对上
-   * `fields[].key` 的，剩下的必须交给"知道那些字段的人"，否则错误只出现在
+   * 编辑器字段 的，剩下的必须交给"知道那些字段的人"，否则错误只出现在
    * 横幅里、对不上任何输入框。
    */
   onDraftIssues?: (issues: readonly DraftIssue[]) => void;
@@ -148,7 +138,6 @@ export function fieldKeyWithinSection(field: string, section: string): string {
 export function PolicyForm({
   title,
   hint,
-  fields = [],
   editor,
   onDirtyChange,
   externalDirty,
@@ -176,14 +165,21 @@ export function PolicyForm({
   const onConfigLoadedRef = useRef(onConfigLoaded);
   onConfigLoadedRef.current = onConfigLoaded;
 
+  const request = useRef(0);
   const load = useCallback(async () => {
+    const current = ++request.current;
     setLoading(true);
     setError(null);
     setIssues(new Map());
     try {
       const config = await api.settingsConfig();
+      if (current !== request.current) return;
       onConfigLoadedRef.current?.(config);
       const raw = { ...config[section] } as unknown as Values;
+      if (section === 'memory') {
+        raw.gist_mode ??= 'off';
+        raw.gist_processing ??= true;
+      }
       if (section === 'dialogue') raw.group_attention_deferred ??= true;
       if (section === 'dialogue' && !raw.private_reply_preference) {
         raw.private_reply_preference = (raw.private_may_stay_silent === false || raw.private_may_stay_silent === 0)
@@ -192,14 +188,15 @@ export function PolicyForm({
       setValues(raw);
       setInitial(raw);
     } catch (err) {
-      setError(explainError(err));
+      if (current === request.current) setError(explainError(err));
     } finally {
-      setLoading(false);
+      if (current === request.current) setLoading(false);
     }
   }, [section]);
 
   useEffect(() => {
     void load();
+    return () => { request.current++; };
   }, [load]);
 
   const changed = new Set<string>();
@@ -212,11 +209,10 @@ export function PolicyForm({
       if (!equal) changed.add(key);
     }
   }
-  const tracked = !!editor || externalDirty !== undefined;
   const dirty = changed.size > 0 || !!externalDirty;
   useEffect(() => { onDirtyChange?.(dirty); }, [dirty, onDirtyChange]);
   const localIssues = editor && values ? editor.validate(values) : new Map<string, string>();
-  const blockedByEditor = tracked && (!dirty || localIssues.size > 0);
+  const blockedByEditor = !dirty || localIssues.size > 0;
 
   function edit(key: string, value: Values[string]) {
     setValues(current => current && { ...current, [key]: value });
@@ -262,7 +258,7 @@ export function PolicyForm({
         ? Object.fromEntries((editor?.keys ?? []).map(key => [key, values[key]]))
         : values;
       const draft = await api.saveDraft({ [section]: { ...patch, ...extra } });
-      // 段外的字段（音色）由调用方自己去标——它在 `fields` 里根本没有对应项。
+      // 段外的字段（音色）由调用方自己去标——它没有对应的数字字段。
       onDraftIssues?.(draft.validation_errors);
       // 只有 severity=error 才阻断；warning 是"别的供应商还没存密钥"这类
       // 与本段策略无关的提示，不该拦住保存。
@@ -319,13 +315,13 @@ export function PolicyForm({
   }
 
   const status = localIssues.size ? '请检查输入'
-    : externalDirty ? '语音设置尚未发布'
+    : externalDirty ? title + '设置尚未发布'
     : dirty ? changed.size + ' 项修改尚未发布'
     : message || '修改将在发布后生效';
   const actions = (
     <div className="memory-form__actions">
-      {tracked && <span className="policy-groups__status" role="status">{status}</span>}
-      {(!tracked || dirty) && <button type="button" className="button" onClick={discard} disabled={disabled}>
+      <span className="policy-groups__status" role="status">{status}</span>
+      {dirty && <button type="button" className="button" onClick={discard} disabled={disabled}>
         放弃修改
       </button>}
       <button type="submit" className="button button--primary" disabled={disabled || blockedByEditor}>
@@ -335,7 +331,7 @@ export function PolicyForm({
   );
 
   return (
-    <section className={tracked ? 'policy-editor' : embedded ? 'page page--embedded' : 'page'}>
+    <section className="policy-editor">
       {embedded ? null : (
         <>
           <button type="button" className="back-link" onClick={onBack}>
@@ -364,31 +360,14 @@ export function PolicyForm({
         </div>
       ) : null}
 
-      {!tracked && message ? <div className="banner banner--ok" role="status">{message}</div> : null}
-
-      {values ? (
-        <form className={tracked ? 'policy-groups' : 'memory-form'} onSubmit={save}
+      {values && initial ? (
+        <form className="policy-groups" onSubmit={save}
           onChange={() => { if (message) setMessage(null); }}>
           {editor ? (
-            <editor.Fields values={values} edit={edit} saving={disabled} changed={changed}
+            <editor.Fields values={values} initial={initial} edit={edit} saving={disabled} changed={changed}
               issues={new Map([...issues, ...localIssues])} actions={actions} />
           ) : (
             <>
-              {fields.map(field => (
-                <label key={field.key} className="memory-form__row">
-                  <span className="memory-form__head">
-                    <span className="memory-form__label">{field.label}</span>
-                    <input className="memory-form__input" type="number" required disabled={disabled}
-                      value={String(values[field.key] ?? '')} step={field.step ?? 'any'}
-                      min={field.min} max={field.max} aria-invalid={issues.has(field.key)}
-                      onChange={event => edit(field.key, event.target.value === '' ? '' : Number(event.target.value))} />
-                  </span>
-                  <span className="memory-form__hint">{field.hint}</span>
-                  {issues.has(field.key) && (
-                    <span className="memory-form__error" role="alert">{issues.get(field.key)}</span>
-                  )}
-                </label>
-              ))}
               {!loading && sections?.({ saving: disabled, issues })}
               {actions}
             </>

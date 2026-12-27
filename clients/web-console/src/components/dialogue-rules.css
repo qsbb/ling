@@ -8,13 +8,6 @@
 }
 .dialogue-settings .section-header { border-bottom: 0; padding-bottom: 4px; }
 .dialogue-settings .domain-tabpanel { flex: none; }
-.policy-editor { display: grid; gap: 12px; min-width: 0; }
-.policy-groups .editor-panel > .choice-row:last-child,
-.policy-groups .editor-panel > details > :last-child { padding-bottom: 2px; }
-.policy-groups .editor-panel > h2 { margin-bottom: 4px; }
-.policy-groups small { color: var(--ink-soft); font-size: 12.5px; line-height: 1.6; }
-.policy-groups small[role=alert] { display: block; color: var(--danger); }
-.policy-groups [aria-invalid=true] { border-color: var(--danger); }
 .rule-warning { color: var(--warn); }
 .rule-preference, .rule-daily, .rule-quiet {
   display: grid;
@@ -133,20 +126,6 @@
   font-size: 11px;
   margin-top: 5px;
 }
-.policy-groups .memory-form__actions {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  justify-content: flex-end;
-  position: sticky;
-  bottom: 0;
-  gap: 8px;
-  margin: 12px 0 0;
-  padding: 12px 0 max(12px, env(safe-area-inset-bottom));
-  background: var(--paper);
-  z-index: 2;
-}
-.policy-groups__status { font-size: 13px; color: var(--ink-soft); margin-right: auto; }
 @container editor (max-width: 440px) {
   .rule-daily__controls { flex-basis: 68%; gap: 10px; }
   .rule-quiet__inputs { gap: 6px; }
@@ -166,12 +145,4 @@
     flex: 1 0 auto;
   }
   .policy-groups .section-editor__content { gap: 12px; }
-  .policy-groups .memory-form__actions {
-    margin-top: auto;
-    gap: 6px;
-    border-top: 1px solid var(--line);
-    box-shadow: 14px 0 var(--paper), -14px 0 var(--paper);
-  }
-  .policy-groups .memory-form__actions .button { padding-inline: 10px; }
-  .policy-groups__status { font-size: 12px; }
 }

@@ -486,6 +486,10 @@ async function openRoute(
     if (pathname === '/v1/persona') return route.fulfill(json({ name: '灵', display_name: '灵' }));
     if (pathname === '/v1/sessions') return route.fulfill(json({ sessions: [] }));
     if (pathname === '/v1/dashboard') return route.fulfill(json(DASHBOARD));
+    if (pathname === '/v1/settings/config') return route.fulfill(json({
+      life: { scene_ttl_minutes: 45, max_live_plans: 4, energy_decay_per_hour: 2,
+        social_load_per_turn: 1, social_load_decay_per_hour: 1.5 },
+    }));
     if (pathname === '/v1/life/timeline') {
       if (schedule) {
         schedule.calls.timelineReads += 1;
@@ -818,16 +822,20 @@ it('分享状态读取失败时保留投递历史，并区分暂停和可用状�
       await page.getByRole('heading', { name: '方向', exact: true }).waitFor();
       await assertNoHorizontalOverflow(page, 'life 375 更多记录', ['page']);
       await page.getByRole('tab', { name: '生活节奏' }).click();
-      await page.getByText('改的是「它自己在干嘛」').waitFor();
+      await page.getByRole('spinbutton', { name: '场景有效期（分钟）' }).waitFor();
       const rhythm = new URL(page.url());
       expect(rhythm.pathname + rhythm.search).toBe('/world?from=test&tab=rhythm');
       await page.reload({ waitUntil: 'domcontentloaded' });
-      await page.getByText('改的是「它自己在干嘛」').waitFor();
+      const ttl = page.getByRole('spinbutton', { name: '场景有效期（分钟）' });
+      expect(await ttl.inputValue()).toBe('45');
+      await ttl.fill('60');
       await page.getByRole('tab', { name: '此刻与日程' }).click();
       await page.locator('[data-testid="life-presence"]').waitFor();
       expect(new URL(page.url()).search).toBe('?from=test');
       await page.goBack();
-      await page.getByText('改的是「它自己在干嘛」').waitFor();
+      expect(await ttl.inputValue()).toBe('60');
+      await page.getByRole('button', { name: '放弃修改' }).click();
+      expect(await ttl.inputValue()).toBe('45');
       await page.goForward();
       await page.locator('[data-testid="life-presence"]').waitFor();
       expect(new URL(page.url()).search).toBe('?from=test');
@@ -852,10 +860,10 @@ it('分享状态读取失败时保留投递历史，并区分暂停和可用状�
         if (pathname === '/v1/life/timeline') {
           return route.fulfill(json({ error: { code: 'offline', message: 'timeline offline' } }, 503));
         }
-        return route.continue();
+        return route.fallback();
       });
       await page.getByRole('tab', { name: '生活节奏' }).click();
-      await page.getByText('改的是「它自己在干嘛」').waitFor();
+      await page.getByRole('spinbutton', { name: '场景有效期（分钟）' }).waitFor();
       await page.getByRole('tab', { name: '此刻与日程' }).click();
       await expect.poll(() => page.locator('[data-testid="life-presence"]').innerText()).toContain('正在读书');
       await expect.poll(() => page.locator('[data-testid="life-presence"]').innerText()).toContain('窗边有点风。');

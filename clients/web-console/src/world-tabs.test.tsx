@@ -149,6 +149,17 @@ describe('LifeNowPage unified tabs and single h1', () => {
       expect(screen.getByRole('tab', { name: '生活节奏' }).getAttribute('aria-selected')).toBe('true'),
     );
     await screen.findByText('场景有效期（分钟）');
+    const cost = screen.getByRole('spinbutton', { name: '精力每小时消耗' }) as HTMLInputElement;
+    const publish = screen.getByRole('button', { name: '保存并发布' }) as HTMLButtonElement;
+    expect(publish.disabled).toBe(true);
+    fireEvent.change(cost, { target: { value: '101' } });
+    expect(publish.disabled).toBe(true);
+    expect(cost.getAttribute('aria-invalid')).toBe('true');
+    fireEvent.change(cost, { target: { value: '0.5' } });
+    expect(publish.disabled).toBe(false);
+    fireEvent.click(screen.getByRole('button', { name: '放弃修改' }));
+    expect(cost.value).toBe('5');
+    expect(publish.disabled).toBe(true);
     expect(container.querySelectorAll('h1')).toHaveLength(1);
     expect(screen.getByRole('heading', { level: 1, name: '世界' })).toBeTruthy();
     expect(gatedCalls).toBe(0);
