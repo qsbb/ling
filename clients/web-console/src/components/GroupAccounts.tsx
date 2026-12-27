@@ -114,7 +114,7 @@ function AccountForm({ scope, id, revision, onDirtyChange }: AccountProps & { sc
   </div>;
 }
 
-export function GroupAccounts({ revision, onDirtyChange }: AccountProps) {
+export function GroupAccounts({ revision, pending, onDirtyChange }: AccountProps & { pending?: boolean }) {
   const requested = new URLSearchParams(window.location.search).get('account') ?? '';
   const [selected, setSelected] = useState(requested);
   const [attempt, retry] = useState(0);
@@ -145,7 +145,7 @@ export function GroupAccounts({ revision, onDirtyChange }: AccountProps) {
         <button type="button" className="button" disabled={loading} onClick={() => retry(n => n + 1)}>重试</button>
       </div>}
       <label className="group-accounts__row">接收账号
-        <select value={selected} disabled={!accounts.length} onChange={e => {
+        <select value={selected} aria-describedby={pending ? 'account-switch-note' : undefined} disabled={!accounts.length} onChange={e => {
           setSelected(e.target.value);
           onDirtyChange(false);
         }}>
@@ -153,6 +153,7 @@ export function GroupAccounts({ revision, onDirtyChange }: AccountProps) {
           {accounts.map(a => <option value={a.key} key={a.key}>{a.name} · {a.scope} / {a.id}</option>)}
         </select>
       </label>
+      {pending && <small className="group-switch-note" id="account-switch-note">切换账号会舍弃这个账号未保存的修改。</small>}
       {!loading && selected && !account && <p role="alert">没有找到该接收账号，请重新选择。</p>}
       {account && <AccountForm key={account.key} scope={account.scope} id={account.id}
         revision={revision} onDirtyChange={onDirtyChange} />}

@@ -94,11 +94,11 @@ function GroupSettings({ onBack, onDirtyChange }: DialoguePageProps & { onDirtyC
           section="dialogue" editor={groupDefaults} onDirtyChange={setDefaults} onBack={onBack} />
       </EditorPane>
       <EditorPane active={current === 'accounts'}>
-        <GroupAccounts revision={revision} onDirtyChange={setAccounts} />
+        <GroupAccounts revision={revision} pending={accounts} onDirtyChange={setAccounts} />
       </EditorPane>
       <EditorPane active={current === 'interaction' || current === 'terms'}>
         <GroupCulturePanel active={current === 'interaction' || current === 'terms' ? current : null}
-          onInteractionChange={setInteraction} onTermsChange={setTerms} />
+          pending={interaction || terms} onInteractionChange={setInteraction} onTermsChange={setTerms} />
       </EditorPane>
     </SectionEditor>
   );

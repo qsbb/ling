@@ -29,6 +29,21 @@
 .group-advice > label small { margin-left: 4px; }
 .group-advice > label > small { margin-left: auto; }
 .group-advice textarea { width: 100%; resize: vertical; line-height: 1.55; }
+.group-advice p { margin: 0; overflow-wrap: anywhere; }
+.group-advice__latest {
+  background: var(--paper);
+  border-inline-start: 3px solid var(--accent);
+  padding: 10px 12px;
+  font-size: 14px;
+  line-height: 1.6;
+}
+.group-advice__latest p { margin-top: 4px; white-space: pre-wrap; }
+.gc .group-switch-note, .group-accounts .group-switch-note {
+  display: block;
+  margin-top: 8px;
+  font-size: 13px;
+  color: var(--warn);
+}
 .group-actions {
   display: flex;
   align-items: center;

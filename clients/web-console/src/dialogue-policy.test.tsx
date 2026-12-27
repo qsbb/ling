@@ -180,6 +180,100 @@ it('saves optional group background to the current session without saving the ex
 });
 
 
+it('群背景遇到冲突时先对照，再按最新版本保存调整后的草稿', async () => {
+  const { GroupAdvice } = await import('./components/GroupAdvice');
+  const initial = { instance_id: 'alpha', revision: 'r1', text: '每周讨论' };
+  const latest = { ...initial, revision: 'r2', text: '周六讨论' };
+  const writes: unknown[] = [];
+  let reads = 0;
+  const dirty = vi.fn();
+  vi.stubGlobal('fetch', vi.fn(async (_input, init?: RequestInit) => {
+    if (!init?.body) return json(++reads === 1 ? initial : latest);
+    const body = JSON.parse(String(init.body));
+    writes.push(body);
+    if (body.revision !== 'r2') return json({ error: { code: 'conflict', message: '背景已更改' } }, 409);
+    return json({ ...body, revision: 'r3' });
+  }));
+  render(<GroupAdvice sessionId="w1" instanceId="alpha" onDirtyChange={dirty} />);
+  const editor = await screen.findByRole<HTMLTextAreaElement>('textbox');
+  fireEvent.change(editor, { target: { value: '读书会' } });
+  fireEvent.click(screen.getByText('保存背景'));
+  await screen.findByRole('alert');
+  expect(editor.value).toBe('读书会');
+  expect(screen.queryByText('保存背景')).toBeNull();
+  fireEvent.click(screen.getByText('查看最新背景'));
+  await screen.findByText('周六讨论');
+  expect(editor.value).toBe('读书会');
+  expect(dirty).toHaveBeenLastCalledWith('w1', true);
+  expect(writes).toEqual([{ ...initial, text: '读书会' }]);
+  fireEvent.change(editor, { target: { value: '读书会，周六讨论' } });
+  fireEvent.click(screen.getByText('保存我的修改'));
+  await screen.findByText('已保存');
+  expect(writes).toEqual([{ ...initial, text: '读书会' }, { ...latest, text: '读书会，周六讨论' }]);
+  expect(dirty).toHaveBeenLastCalledWith('w1', false);
+  expect(screen.queryByText('采用最新背景')).toBeNull();
+});
+
+it('初次读取核对接收账号，对照时若内容已一致，不再要求写入', async () => {
+  const { GroupAdvice } = await import('./components/GroupAdvice');
+  const dirty = vi.fn();
+  const responses = [
+    json({ instance_id: 'bravo', revision: 'r1', text: '其他群的背景' }),
+    json({ instance_id: 'alpha', revision: 'r2', text: '周五讨论' }),
+    json({ error: { code: 'conflict', message: '背景已更改' } }, 409),
+    json({ instance_id: 'alpha', revision: 'r3', text: '周日讨论' }),
+  ];
+  const fetch = vi.fn(async () => responses.shift());
+  vi.stubGlobal('fetch', fetch);
+  render(<GroupAdvice sessionId="w1" instanceId="alpha" onDirtyChange={dirty} />);
+  await screen.findByText(/接收账号已变更/);
+  expect(screen.queryByRole('textbox')).toBeNull();
+  expect(screen.queryByText('其他群的背景')).toBeNull();
+  fireEvent.click(screen.getByText('重试'));
+  const editor = await screen.findByRole<HTMLTextAreaElement>('textbox');
+  fireEvent.change(editor, { target: { value: '周日讨论' } });
+  fireEvent.click(screen.getByText('保存背景'));
+  fireEvent.click(await screen.findByText('查看最新背景'));
+  await screen.findByText(/无需保存/);
+  expect(editor.value).toBe('周日讨论');
+  expect(dirty).toHaveBeenLastCalledWith('w1', false);
+  expect(fetch).toHaveBeenCalledTimes(4);
+  expect(screen.queryByText('保存我的修改')).toBeNull();
+});
+
+it('对照背景时可重试，接收账号变动时不回填其他账号的内容，采用对方的清空操作不产生写入', async () => {
+  const { GroupAdvice } = await import('./components/GroupAdvice');
+  const initial = { instance_id: 'alpha', revision: 'r1', text: '周六讨论' };
+  const results = [
+    json(initial), json({ error: { code: 'internal', message: '读取失败' } }, 500),
+    json({ ...initial, instance_id: 'bravo', text: '另一账号背景' }),
+    json({ ...initial, revision: 'r2', text: '' }),
+  ];
+  let writes = 0;
+  vi.stubGlobal('fetch', vi.fn(async (_input, init?: RequestInit) => {
+    if (!init?.body) return results.shift();
+    writes++;
+    return json({ error: { code: 'conflict', message: '背景已更改' } }, 409);
+  }));
+  render(<GroupAdvice sessionId="w1" instanceId="alpha" />);
+  const editor = await screen.findByRole<HTMLTextAreaElement>('textbox');
+  fireEvent.change(editor, { target: { value: '读书会' } });
+  fireEvent.click(screen.getByText('保存背景'));
+  fireEvent.click(await screen.findByText('查看最新背景'));
+  await screen.findByText('读取失败');
+  fireEvent.click(screen.getByText('查看最新背景'));
+  await screen.findByText(/接收账号已变更/);
+  expect(screen.queryByText('另一账号背景')).toBeNull();
+  expect(screen.queryByText('保存我的修改')).toBeNull();
+  expect(editor.value).toBe('读书会');
+  fireEvent.click(screen.getByText('查看最新背景'));
+  fireEvent.click(await screen.findByText('采用最新背景'));
+  expect(editor.value).toBe('');
+  expect(screen.queryByRole('alert')).toBeNull();
+  expect(screen.queryByText('保存背景')).toBeNull();
+  expect(writes).toBe(1);
+});
+
 it('群互动按接收窗口独立保存，切换分区保留草稿，换群后清除未保存内容', async () => {
   const writes: [string, unknown][] = [];
   const groups = [
@@ -194,7 +288,7 @@ it('群互动按接收窗口独立保存，切换分区保留草稿，换群后�
       if (init?.body) {
         const body = JSON.parse(String(init.body));
         writes.push([url, body]);
-        if (writes.length === 1) return json({ error: { code: 'internal', message: '保存冲突' } }, 409);
+        if (writes.length === 1) return json({ error: { code: 'internal', message: '暂时无法保存' } }, 500);
         return json({ ...body, revision: 'new' });
       }
       return json({ instance_id: url.includes('w%2F1') ? '甲' : '乙', revision: 'original', text: '' });
@@ -230,8 +324,10 @@ it('群互动按接收窗口独立保存，切换分区保留草稿，换群后�
     instance_id: '甲', revision: 'original', text: '画画',
   }]));
   expect(two.value).toBe('摄影');
+  expect(screen.getByText(/切换群会舍弃/)).toBeTruthy();
   fireEvent.change(screen.getByLabelText('当前群'), { target: { value: '20' } });
   const next = await screen.findByLabelText(/本群背景/);
+  expect(screen.queryByText(/切换群会舍弃/)).toBeNull();
   expect((next as HTMLTextAreaElement).value).toBe('');
   expect(screen.queryByText('已保存')).toBeNull();
   expect(screen.getByTestId('dialogue-tab-groups').dataset.pending).toBe('false');

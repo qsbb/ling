@@ -60,11 +60,12 @@ export function groupLabel(groupId: string): string {
 
 interface GroupCultureProps {
   active: 'interaction' | 'terms' | null;
+  pending?: boolean;
   onInteractionChange?: (dirty: boolean) => void;
   onTermsChange?: (dirty: boolean) => void;
 }
 
-export function GroupCulturePanel({ active, onInteractionChange, onTermsChange }: GroupCultureProps): React.ReactElement {
+export function GroupCulturePanel({ active, pending, onInteractionChange, onTermsChange }: GroupCultureProps): React.ReactElement {
   const [groups, setGroups] = useState<GroupCultureSettings[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<ExplainedError | null>(null);
@@ -98,6 +99,7 @@ export function GroupCulturePanel({ active, onInteractionChange, onTermsChange }
   }, [load]);
 
   const group = useMemo(() => groups.find((g) => g.group_id === selectedId) ?? null, [groups, selectedId]);
+  const warnOnSwitch = pending && groups.length > 1;
   // 两个分区共用同一份群设置。只回填本次提交的键，避免晚到的回执覆盖另一次独立操作。
   const patchSettings = useCallback(
     async (groupId: string, patch: GroupCultureSettingsPatch): Promise<ExplainedError | null> => {
@@ -119,7 +121,7 @@ export function GroupCulturePanel({ active, onInteractionChange, onTermsChange }
       <div className="gc-picker">
         <h2 id="gc-picker-title">{active === 'terms' ? '群黑话与梗' : '群互动'}</h2>
         {groups.length > 0 && (
-          <select aria-label="当前群"
+          <select aria-label="当前群" aria-describedby={warnOnSwitch ? 'gc-switch-note' : undefined}
             value={selectedId} data-testid="group-culture-select"
             onChange={e => setSelectedId(e.target.value)}>
             {groups.map(g => (
@@ -128,6 +130,7 @@ export function GroupCulturePanel({ active, onInteractionChange, onTermsChange }
           </select>
         )}
       </div>
+      {warnOnSwitch && <small className="group-switch-note" id="gc-switch-note">切换群会舍弃本群未保存的修改。</small>}
       <div>
         {error ? <ErrorBanner error={error} onRetry={() => void load()} /> : null}
         {loading && groups.length === 0 ? <p className="page__hint">正在读取 QQ 群…</p> : null}
@@ -205,7 +208,7 @@ function GroupPersonalityCard({ group, onPatch, onDirtyChange }: GroupEditorProp
   return (
     <div data-testid="group-personality-card">
       {accounts.map(account => (
-        <div key={account.session_id} className="group-account" role="group" aria-label={'账号 ' + account.instance_id}>
+        <div key={account.session_id + ':' + account.instance_id} className="group-account" role="group" aria-label={'账号 ' + account.instance_id}>
           <GroupAdvice sessionId={account.session_id} instanceId={account.instance_id} onDirtyChange={trackAdvice} />
           {accounts.length > 1 && <GroupLinks sessionId={account.session_id} />}
         </div>
