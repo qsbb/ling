@@ -113,11 +113,14 @@ async def parameters(
     from ling.capabilities import qq_snowluma_files as files
     from ling.capabilities import qq_snowluma_groups as groups
     from ling.capabilities import qq_snowluma_media as media
+    from ling.capabilities import qq_snowluma_streams as streams
     from ling.capabilities.qq_params import GROUP_ADMIN
 
     sl = bool(types.get("snowluma"))
     if action in qq_flash.COMMON or (sl and action in qq_flash.CONTRACTS):
         return await qq_flash.parameters(db, c, s, action, args, sl=sl)
+    if sl and action in streams.CONTRACTS:
+        return await streams.parameters(db, c, s, action, args)
     if types.get("snowluma") and action in media.CONTRACTS:
         return await media.parameters(db, c, s, action, args)
     if types.get("snowluma") and action in albums.CONTRACTS:

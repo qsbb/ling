@@ -93,7 +93,34 @@ AI = GROUP | {"character": "v1", "text": "读书时间"}
 FILESET = {"fileset_id": "set"}
 FLASH_ITEM = FILESET | {"file_name": "图.png", "file_id": "f", "size": 2}
 FLASH_URL = "https://multimedia.qfile.qq.com/download?fileid=f"
+TAG = "1" * 32
+NAME = f"ling_{TAG}.bin"
+STREAM_RECEIPT = {"content_sha256": "a" * 64, "file_size": 10}
 EXAMPLES = {
+    "upload_file_stream": (
+        {"stream_id": TAG, "is_complete": True},
+        {
+            "type": "response",
+            "stream_id": TAG,
+            "status": "file_complete",
+            "file_name": NAME,
+            "file_size": 10,
+            "file_path": f"/tmp/upload/12345/{TAG}__{NAME}",
+            "sha256": "a" * 64,
+            "received_chunks": 1,
+            "total_chunks": 1,
+        },
+    ),
+    "download_file_stream": (IMAGE, STREAM_RECEIPT),
+    "download_file_record_stream": (
+        {"file": "https://grouptalk.c2c.qq.com/test.amr"},
+        STREAM_RECEIPT,
+    ),
+    "download_file_image_stream": (IMAGE, STREAM_RECEIPT),
+    "download_file": (
+        {"url": IMAGE["file"], "name": NAME},
+        {"file": "/sample/data/downloads/" + NAME},
+    ),
     "list_filesets": ({}, [FLASH_ITEM]),
     "get_fileset_info": (FILESET, FILESET | {"file_list": [FLASH_ITEM]}),
     "get_flash_file_list": (FILESET, [FLASH_ITEM]),

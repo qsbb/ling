@@ -14,11 +14,16 @@ from ling.capabilities.qq_observation import NUM
 from ling.capabilities.qq_state import BoundScope, ScopeError, get_ref, keybox
 
 
-async def stage_resource(db: Any, c: Any, s: BoundScope, ref: str) -> dict[str, str]:
+async def source_bytes(db: Any, c: Any, s: BoundScope, ref: str) -> bytes:
     url = await source_value(db, s, keybox(c), ref, "resource", s.target)
     content, _ = await c.fetch_media(url)
     if not isinstance(content, bytes) or not 0 < len(content) <= 1024 * 1024:
         raise ScopeError("resource_unavailable_or_oversize")
+    return content
+
+
+async def stage_resource(db: Any, c: Any, s: BoundScope, ref: str) -> dict[str, str]:
+    content = await source_bytes(db, c, s, ref)
     tag = secrets.token_hex(16)
     filename = "ling_" + tag + ".bin"
     sha = hashlib.sha256(content).hexdigest()

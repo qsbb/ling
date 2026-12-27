@@ -1416,6 +1416,20 @@ class OneBotV11Connector(ChannelConnector):
 
         url = f"{self._config.api_base.rstrip('/')}/{action}"
         headers = {"Content-Type": "application/json"}
+        download = bounded_business.get() and action in {
+            "download_file_stream", "download_file_image_stream", "download_file_record_stream",
+        }
+        stream_echo = None
+        if download:
+            from ling.capabilities.qq_snowluma import VERSION as snow_version
+
+            if getattr(self, "_qq_observed_version", None) == snow_version:
+                import secrets
+
+                # SL mirrors the caller's echo on every frame. Without one it
+                # omits echo entirely. Keep transport metadata out of params.
+                stream_echo = secrets.token_hex(16)
+                params = {"echo": stream_echo, "params": params}
         if self._config.access_token:
             headers["Authorization"] = f"Bearer {self._config.access_token}"
         client = self._http
@@ -1484,10 +1498,11 @@ class OneBotV11Connector(ChannelConnector):
                 f"OneBot 返回 {response.status_code}",
                 retriable=False,
             )
-        if bounded_business.get() and action in {"download_file_stream","download_file_image_stream","download_file_record_stream"}:
+        if download:
             from .business import decode_download_stream
 
-            return {"status": "ok", "retcode": 0, "data": decode_download_stream(response.content)}
+            return {"status": "ok", "retcode": 0,
+                    "data": decode_download_stream(response.content, expected_echo=stream_echo)}
         try:
             body = response.json()
         except ValueError as exc:

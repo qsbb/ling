@@ -181,6 +181,19 @@ async def test_cancelled_and_timed_out_calls_never_own_later_replies():
         assert not transport.status()["actions"]["last_confirmed_send_at"]
 
 
+async def test_each_upload_frame_is_one_receipt_and_cannot_complete_another_call():
+    async with _reverse() as (connector, _, peer, _):
+        for state in ("chunk_received", "file_complete"):
+            pending = asyncio.create_task(connector._call("upload_file_stream", {"stream_id": "example"}))
+            frame = await _receive(peer)
+            await _answer(peer, frame, {"status": state, "stream_id": "example"}, stream="stream-action")
+            assert await pending == {"status": state, "stream_id": "example"}
+        unrelated = asyncio.create_task(connector._call("get_msg", {"message_id": 12}))
+        await _answer(peer, await _receive(peer), {}, stream="stream-action")
+        with pytest.raises(ChannelError):
+            await unrelated
+
+
 async def test_stream_receipt_validates_sequence_and_concurrent_call():
     async with _reverse() as (connector, _, peer, _):
         for index in (1, 0):

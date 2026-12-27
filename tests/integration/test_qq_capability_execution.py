@@ -896,7 +896,12 @@ async def test_actual_stream_connector_http_responses_all_three_routes(setup):
                 },
             )
         frames = [
-            {"type": "stream", "data_type": "file_info", "file_size": len(file)},
+            {
+                "type": "stream",
+                "data_type": "file_info",
+                "file_name": "fixture.bin",
+                "file_size": len(file),
+            },
             {
                 "type": "stream",
                 "data_type": "file_chunk",

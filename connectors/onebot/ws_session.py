@@ -194,9 +194,12 @@ class Session:
                 self.end()
                 return
         data = body.get("data")
-        # NapCat marks ordinary replies as normal-action. Other OneBot peers omit the field.
+        # Each upload request receives exactly one acknowledgement, including
+        # peers which mark the acknowledgement as a stream frame.
+        marker = body.get("stream", "normal-action")
+        upload_frame = call.action == "upload_file_stream" and marker == "stream-action"
         if (size > call.limit or ("action" in body and body["action"] != call.action)
-                or (call.action not in STREAMS and body.get("stream", "normal-action") != "normal-action")):
+                or (call.action not in STREAMS and marker != "normal-action" and not upload_frame)):
             call.failure_code = "invalid_receipt"
             call.future.set_exception(_failure(call.action, True))
             return

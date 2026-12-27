@@ -19,6 +19,7 @@ from ling.capabilities import qq_snowluma_albums as sl_albums
 from ling.capabilities import qq_snowluma_files as sl_files
 from ling.capabilities import qq_snowluma_groups as sl_groups
 from ling.capabilities import qq_snowluma_media as sl_media
+from ling.capabilities import qq_snowluma_streams as sl_streams
 from ling.capabilities.qq_catalog import (
     field_types,
     lock,
@@ -401,6 +402,19 @@ async def execute_onebot(
                 )
             from ling.capabilities.qq_params import native_schema
 
+            if sl and action == sl_streams.UPLOAD:
+                # parameters() has already sent and verified both acknowledgements.
+                return result(
+                    "succeeded",
+                    "content_hash_readback",
+                    "上传回执的文件大小和摘要与原件一致，可用文件引用再次读取。",
+                    evidence_ref=p["sha256"],
+                    data={
+                        "file_ref": p["file_ref"],
+                        "file_size": p["file_size"],
+                        "content_sha256": p["sha256"],
+                    },
+                )
             if action != "upload_file_stream" and not valid(native_schema(types), p):
                 raise ScopeError("native_signature_mismatch")
             wire_params = qq_snowluma.prepare(action, p) if sl and not zone else p
@@ -426,7 +440,7 @@ async def execute_onebot(
     except ScopeError as ex:
         return result("denied", str(ex), "来源、账号、权限或对象未通过核验，未执行目标动作。")
     except ChannelError as ex:
-        return err(ex, False)
+        return err(ex, action == sl_streams.UPLOAD)
     try:
         data = await invoke(connector, action, wire_params)
     except ChannelError as ex:
@@ -532,6 +546,8 @@ async def execute_onebot(
                 observed = await qq_flash.observe(
                     db, s, keybox(connector), action, args, p, data, sl=sl, source=source
                 )
+            elif sl and action in sl_streams.READS:
+                observed = await sl_streams.observe(db, s, keybox(connector), action, args, p, data)
             elif sl and action in sl_media.READS:
                 observed = await sl_media.observe(db, s, keybox(connector), action, args, p, data)
             elif sl and action in sl_albums.READS:
@@ -565,6 +581,15 @@ async def execute_onebot(
             "bound_native_observation",
             "已读取当前授权范围的结果；不会因此标记聊天已读。",
             data=observed,
+        )
+    if sl and action == sl_streams.DOWNLOAD:
+        if await connector.verified_recovery_receiver(refresh=True) != receiver:
+            return result("unknown", "write_account_rotated", "下载期间账号已改变，无法核实结果。")
+        return result(
+            "submitted",
+            "connector_saved_resource",
+            "平台报告已保存到下载目录，未独立核实文件内容。",
+            data={"file_name": p["name"]},
         )
     if sl and action in {qq_sharing.CARD, qq_sharing.UPLOAD}:
         if await connector.verified_recovery_receiver(refresh=True) != receiver:

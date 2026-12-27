@@ -32,8 +32,8 @@ async def invoke(connector: Any, action: str, params: dict[str, Any]) -> Any:
         bounded_business.reset(token)
 
 
-def decode_download_stream(raw: bytes) -> dict[str, Any]:
-    """NapCat HTTP uses blank-line delimited JSON envelopes with one final file_complete.
+def decode_download_stream(raw: bytes, *, expected_echo: str | None = None) -> dict[str, Any]:
+    """NapCat and SnowLuma HTTP use blank-line delimited JSON envelopes with one final file_complete.
 
     Return a digest, not raw bytes, a signed CDN URL or path. A partial chunk is not a read.
     """
@@ -53,6 +53,7 @@ def decode_download_stream(raw: bytes) -> dict[str, Any]:
         raise bad()
     h = hashlib.sha256()
     size = 0
+    first_name = None
     expected = None
     idx = 0
     echo = None
@@ -72,12 +73,19 @@ def decode_download_stream(raw: bytes) -> dict[str, Any]:
             raise bad()
         if i == 0:
             echo = frame.get("echo")
-        if not isinstance(echo, str) or frame.get("echo") != echo:
+        if (
+            not isinstance(echo, str)
+            or frame.get("echo") != echo
+            or (expected_echo is not None and echo != expected_echo)
+        ):
             raise bad()
         d = frame["data"]
+        if "type" in d and d["type"] != ("response" if i == len(frames) - 1 else "stream"):
+            raise bad()
         if i == 0:
             if d.get("data_type") != "file_info":
                 raise bad()
+            first_name = d.get("file_name")
             expected = d.get("file_size")
             if type(expected) is not int or not 0 <= expected <= 1024 * 1024:
                 raise bad()
@@ -88,6 +96,7 @@ def decode_download_stream(raw: bytes) -> dict[str, Any]:
                 or d["total_chunks"] != idx
                 or type(d.get("total_bytes")) is not int
                 or d["total_bytes"] != size
+                or ("file_name" in d and d["file_name"] != first_name)
                 or size != expected
             ):
                 raise bad()

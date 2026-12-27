@@ -17,6 +17,7 @@ from ling.capabilities import qq_snowluma_albums as albums
 from ling.capabilities import qq_snowluma_files as files
 from ling.capabilities import qq_snowluma_groups as groups
 from ling.capabilities import qq_snowluma_media as media
+from ling.capabilities import qq_snowluma_streams as streams
 from ling.capabilities.qq_observation import MID, NUM, cdn_url
 from ling.capabilities.qq_params import native_schema, valid
 from ling.capabilities.qq_qzone import SL_TYPES
@@ -86,6 +87,7 @@ _CONTRACTS: dict[str, tuple[dict[str, Any], str]] = {
     **files.CONTRACTS,
     **qq_flash.CONTRACTS,
     **media.CONTRACTS,
+    **streams.CONTRACTS,
     **albums.CONTRACTS,
     **qq_contacts.CONTRACTS,
     "fetch_sys_faces": ({}, "expression"),
@@ -270,6 +272,8 @@ def prepare(action: str, p: dict[str, Any]) -> dict[str, Any]:
         wire["face_id"] = int(code)
     if action in qq_flash.CONTRACTS:
         qq_flash.prepare(action, p)
+    if action in streams.CONTRACTS:
+        streams.prepare(action, p)
     if action in media.CONTRACTS:
         media.prepare(action, p)
     if action in groups.CONTRACTS:
@@ -357,6 +361,8 @@ def validate_result(action: str, p: dict[str, Any], data: Any) -> bool:
     shape = _CONTRACTS[action][1]
     if action in qq_flash.CONTRACTS:
         return qq_flash.valid_result(action, p, data)
+    if action in streams.CONTRACTS:
+        return streams.valid_result(action, p, data)
     if action in media.READS:
         return media.valid_result(action, data)
     if action in albums.CONTRACTS:
