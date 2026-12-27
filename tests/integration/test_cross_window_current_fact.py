@@ -298,6 +298,11 @@ async def test_each_borrowed_value_has_its_own_delivery_check(logged_in, slot, f
     tool = await recall_current_fact({"slot": slot}, audience=audience, context_sources=refs)
     assert first in tool and second in tool
     assert len(refs) == 4 and {f"message:{mid}", f"message:{mid2}"} <= refs
+    lookup_refs = set()
+    answer = await recall_experience(
+        {"query": "我的近况", "mode": "current", "slot": slot}, audience=audience, context_sources=lookup_refs,
+    )
+    assert first in answer and second in answer and lookup_refs == refs
     assert await valid(refs)
     async with independent_session_scope() as db:
         db.add(Message(id="draft", window_id=dest, role="actor", text="两件都记得。", context_sources=sorted(refs)))

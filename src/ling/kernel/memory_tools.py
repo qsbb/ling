@@ -183,6 +183,7 @@ async def recall_experience(
                 at=at, audience=audience, policy=policy,
             )
     if context_sources is not None:
+        context_sources.update(result.additional_fact_sources)
         if result.fact_source:
             context_sources.add(result.fact_source)
         if result.projection:
