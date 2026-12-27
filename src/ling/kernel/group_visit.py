@@ -12,9 +12,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from ling.capabilities import qq_activity
 from ling.config import Settings
-from ling.domains.audience import AudienceSnapshot
+from ling.domains.awareness.service import IsolationMode
 from ling.infra.memory_privacy import open_purge_exists
-from ling.infra.models import ActivityRow, IntentRow, Window
+from ling.infra.models import ActivityRow, IntentRow, SessionPolicyRow, Window
 from ling.kernel import channel_actions, tool_discovery
 from ling.settings.service import published_dialogue_policy
 
@@ -46,17 +46,13 @@ def is_visit(intent: IntentRow) -> bool:
     return intent.source_kind == "self" and (intent.source_ref or "").startswith("group_visit:")
 
 
-async def destination(db: AsyncSession, settings: Settings, window: Window) -> Destination | None:
+def _destination(settings: Settings, window: Window) -> Destination | None:
     grant = window.tool_grants or {}
     label = grant.get("independent_browse_label")
     if (
-        not settings.autonomous_life_enabled
-        or not isinstance(label, str)
+        not isinstance(label, str)
         or not label
-        or window.actor_id != settings.actor_id
         or not window.subject_id
-        or window.visibility != "group_scope"
-        or window.channel != "onebot"
         or window.external_tools_paused
         or window.recovery_owner_subject_id
         or not channel_actions.origin_allowed(window, window)
@@ -64,23 +60,32 @@ async def destination(db: AsyncSession, settings: Settings, window: Window) -> D
         or grant.get("binding") != channel_actions.binding(window)
         or not (readers := qq_activity.visit_readers(grant.get("tools", [])))
         or not (permit := channel_actions._permit(settings, window.id, window.id))
-        or await db.scalar(select(open_purge_exists(window.subject_id)))
     ):
-        return None
-    audience = await AudienceSnapshot.freeze(
-        db,
-        window_id=window.id,
-        subject_id=window.subject_id,
-        window_visibility=window.visibility,
-    )
-    if audience.mode.value == "sealed":
         return None
     return Destination(window.id, window.subject_id, label, grant["revision"], permit, readers)
 
 
-async def options(db: AsyncSession, settings: Settings) -> tuple[Destination, ...]:
+async def options(
+    db: AsyncSession,
+    settings: Settings,
+    *,
+    windows: tuple[str, ...] | None = None,
+    lock: bool = False,
+) -> tuple[Destination, ...]:
     """Use only explicit local opt-ins. No connector probes during deliberation."""
-    windows = await db.scalars(
+    if not settings.autonomous_life_enabled:
+        return ()
+    # A missing session policy defaults to per-window. At this stage we need
+    # only the isolation mode, not a cross-device consent lookup per nickname.
+    closed = (
+        select(SessionPolicyRow.subject_id)
+        .where(
+            SessionPolicyRow.subject_id == Window.subject_id,
+            SessionPolicyRow.mode.not_in((IsolationMode.per_window, IsolationMode.continuous)),
+        )
+        .exists()
+    )
+    query = (
         select(Window)
         .where(
             Window.actor_id == settings.actor_id,
@@ -88,21 +93,25 @@ async def options(db: AsyncSession, settings: Settings) -> tuple[Destination, ..
             Window.channel == "onebot",
             Window.visibility == "group_scope",
             Window.tool_grants["independent_browse_label"].as_string().is_not(None),
+            ~closed,
+            ~open_purge_exists(Window.subject_id),
         )
         .order_by(Window.id)
+        .execution_options(populate_existing=True)
     )
-    return tuple([item for window in windows if (item := await destination(db, settings, window))])
+    if windows is not None:
+        query = query.where(Window.id.in_(windows))
+    rows = await db.scalars(query.with_for_update() if lock else query)
+    return tuple(item for window in rows if (item := _destination(settings, window)))
 
 
-async def current(
-    db: AsyncSession, settings: Settings, item: Destination, *, lock: bool = False
+async def current_page(
+    db: AsyncSession, settings: Settings, page: tuple[Destination, ...], *, lock: bool = False
 ) -> bool:
-    window = await db.get(Window, item.window, with_for_update=lock, populate_existing=True)
-    return bool(
-        window
-        and (await published_dialogue_policy(db)).tools_enabled
-        and await destination(db, settings, window) == item
-    )
+    if not page or not (await published_dialogue_policy(db)).tools_enabled:
+        return False
+    keys = tuple(item.window for item in page)
+    return await options(db, settings, windows=keys, lock=lock) == page
 
 
 async def allowed(
@@ -121,10 +130,10 @@ async def allowed(
         or not (await published_dialogue_policy(db)).tools_enabled
     ):
         return frozenset()
-    item = await destination(db, settings, window)
-    if not item or item.permit != row.checkpoint.get("visit_permit"):
+    choices = await options(db, settings, windows=(window.id,))
+    if not choices or choices[0].permit != row.checkpoint.get("visit_permit"):
         return frozenset()
-    return item.readers
+    return choices[0].readers
 
 
 def pages(items: tuple[Destination, ...]) -> Iterator[dict[str, Destination]]:

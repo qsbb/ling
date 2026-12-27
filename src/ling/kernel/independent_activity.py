@@ -703,9 +703,8 @@ async def consider(
             async def check_page():
                 await recheck()
                 async with session_scope() as db:
-                    for item in page:
-                        if not await group_visit.current(db, settings, item):
-                            raise life_association.Withdrawn
+                    if not await group_visit.current_page(db, settings, page):
+                        raise life_association.Withdrawn
 
             return await _decision(
                 settings, router, prompt, data, profile="life.action", audience_bound=True,
@@ -887,7 +886,7 @@ async def consider(
             return
         if inspiration and not local_workshop.writable(settings.data_dir, settings.actor_id):
             return
-        if visit and not await group_visit.current(session, settings, visit, lock=True):
+        if visit and not await group_visit.current_page(session, settings, (visit,), lock=True):
             return
         if not await offered.resolve(session, settings.actor_id, source_activity_id, "act", moment()):
             return

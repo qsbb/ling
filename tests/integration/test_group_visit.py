@@ -500,3 +500,92 @@ async def test_nonempty_file_result_lets_a_visit_check_albums_again(free_slot):
     await dispatch(f, activity_id=aid)
     [(m, shown)] = await decide(f, 2, "activity_finish", activity_id=aid)
     assert ALBUMS in shown and "船.txt" in str(m)
+
+
+async def test_page_recheck_uses_current_privacy_purge_and_binding_for_each_group(free_slot):
+    from sqlalchemy import event
+
+    from ling.infra.models import MemoryPurgeTombstone, SessionPolicyRow, Window
+    from ling.kernel import group_visit
+
+    f = free_slot
+    async with session_scope() as db:
+        for i, state in enumerate(
+            (
+                "default",
+                "per_window",
+                "continuous",
+                "sealed",
+                "pending",
+                "running",
+                "failed",
+                "done",
+                "archived",
+                "paused",
+            )
+        ):
+            key = "group-" + state
+            w = Window(
+                id=key,
+                actor_id=f.settings.actor_id,
+                persona_id=f.settings.persona_id,
+                subject_id=key,
+                title="不提供的群名",
+                channel="onebot",
+                visibility="group_scope",
+                origin_status="known",
+                origin_scope="onebot",
+                origin_instance_id="fixture_gallery",
+                platform_account_ref=ACCOUNT,
+                connector_window_ref=f"qa:group:{800000 + i}",
+            )
+            db.add(w)
+            await db.flush()
+            await channel_actions.set_grants(
+                db,
+                actor=f.settings.actor_id,
+                window_id=key,
+                target_window_id=None,
+                revision=0,
+                tools=[ALBUMS],
+                independent_browse_label=state,
+            )
+            if state in ("per_window", "continuous", "sealed"):
+                db.add(SessionPolicyRow(subject_id=key, mode=state))
+            if state in ("pending", "running", "failed", "done"):
+                db.add(MemoryPurgeTombstone(id=key, subject_id=key, generation=1, state=state))
+            if state == "archived":
+                w.archived = True
+            if state == "paused":
+                w.external_tools_paused = True
+    async with session_scope() as db:
+        conn = (await db.connection()).sync_connection
+        statements = []
+
+        def count(*_):
+            statements.append(1)
+
+        event.listen(conn, "before_cursor_execute", count)
+        try:
+            choices = await group_visit.options(db, f.settings)
+            assert {w.label for w in choices} == {"default", "per_window", "continuous", "done"}
+            statements.clear()
+            assert await group_visit.current_page(db, f.settings, choices[:1])
+            one = len(statements)
+            statements.clear()
+            assert await group_visit.current_page(db, f.settings, choices)
+            assert len(statements) == one
+        finally:
+            event.remove(conn, "before_cursor_execute", count)
+
+        async with session_scope() as update:
+            policy = await update.get_one(SessionPolicyRow, "group-continuous")
+            policy.mode = "sealed"
+            other = await update.get_one(Window, "group-default")
+            other.platform_account_ref = "333771"
+        assert not await group_visit.current_page(db, f.settings, choices)
+        assert {w.label for w in await group_visit.options(db, f.settings)} == {
+            "per_window",
+            "done",
+        }
+    assert f.calls == []

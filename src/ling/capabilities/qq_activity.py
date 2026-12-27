@@ -94,8 +94,11 @@ _CHILDREN = {
 
 def visit_readers(grants: list[str]) -> frozenset[str]:
     return frozenset(
-        name for root, child in _CHILDREN.items() if root in grants
-        for name in (root, child) if name in grants
+        name
+        for root, child in _CHILDREN.items()
+        if root in grants
+        for name in (root, child)
+        if name in grants
     )
 
 
@@ -137,7 +140,10 @@ def model_spec(spec: ToolSpec, *, in_group: bool, activity: bool) -> ToolSpec:
     if activity and in_group and "file_count" in required and "file_count" in fields:
         fields = {
             **fields,
-            "file_count": {"description": "这次希望列出的条数，首页也要填。", **fields["file_count"]},
+            "file_count": {
+                "description": "这次希望列出的条数，首页也要填。",
+                **fields["file_count"],
+            },
         }
     return replace(
         spec,
@@ -255,8 +261,11 @@ async def capture(
     # An empty continuation is not an empty catalogue. Preserve that distinction
     # with the encrypted page, without retaining any request parameters.
     if (
-        empty and not page["items"] and capability in VISIT_ROOTS
-        and set(args) <= {"file_count"} and not page.get("partial")
+        empty
+        and not page["items"]
+        and capability in VISIT_ROOTS
+        and set(args) <= {"file_count"}
+        and not page.get("partial")
     ):
         page["empty_root"] = True
     return await remember(db, scope, box, kind=_KIND, value=page)
