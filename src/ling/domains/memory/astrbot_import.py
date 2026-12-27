@@ -172,27 +172,27 @@ class ArchiveRecord(BaseModel):
     def is_group(self) -> bool:
         return self.scope == "group"
 
-    def belongs_to_private(self, source: SourcePair) -> bool:
+    def _matches_private(self, owner_qq: str, bot_qq: str) -> bool:
         instance, session_kind, qq = self._session()
         return (
             self.platform in _QQ_PLATFORMS
             and bool(instance)
             and session_kind in _PRIVATE_SESSIONS
-            and qq == source.owner_qq
+            and qq == owner_qq
             and self.scope == "private"
             and not self.group_id
             and self.visibility == "private_pair"
             and self.subject_kind == "user"
-            and self.subject_id == source.owner_qq
+            and self.subject_id == owner_qq
             and (self.object_kind, self.object_id) in {
-                ("bot", source.bot_qq), ("user", source.owner_qq),
+                ("bot", bot_qq), ("user", owner_qq),
             }
-            and (self.owner_bot_id == source.bot_qq or (
+            and (self.owner_bot_id == bot_qq or (
                 not self.owner_bot_id and self.export_format in {"livingmemory", "csv"}
             ))
         )
 
-    def belongs_to_group(self, source: SourcePair) -> bool:
+    def _matches_group(self, bot_qq: str) -> bool:
         """群聊历史：Bot 在群里看到/总结的共同经历。
 
         只接受 Bot 自己作为 subject、群作为 object 的群摘要；群成员个人资料
@@ -208,13 +208,13 @@ class ArchiveRecord(BaseModel):
             and self.scope == "group"
             and self.visibility in {"group_public", "group_scope"}
             and self.subject_kind == "bot"
-            and bool(source.bot_qq)
-            and (self.subject_id == source.bot_qq or (
+            and bool(bot_qq)
+            and (self.subject_id == bot_qq or (
                 not self.subject_id and self.export_format in {"livingmemory", "csv"}
             ))
             and self.object_kind == "group"
             and self.object_id == self.group_id
-            and (self.owner_bot_id == source.bot_qq or (
+            and (self.owner_bot_id == bot_qq or (
                 not self.owner_bot_id and self.export_format in {"livingmemory", "csv"}
             ))
         )
@@ -224,7 +224,12 @@ class ArchiveRecord(BaseModel):
             return False
         if not self.owner_bot_id and self.export_format not in {"livingmemory", "csv"}:
             return False
-        return self.belongs_to_private(source) or self.belongs_to_group(source)
+        return self._matches_private(source.owner_qq, source.bot_qq) or self._matches_group(source.bot_qq)
+
+    def is_document_copy(self) -> bool:
+        if not self.document_id or self.export_format not in {"portable", "panel"} or not self.owner_bot_id:
+            return False
+        return self._matches_private(self.subject_id, self.owner_bot_id) or self._matches_group(self.owner_bot_id)
 
     def skip_reason(
         self, source: SourcePair, *, reviewed_at: datetime, now: datetime, retention_cutoff: datetime,
@@ -624,7 +629,7 @@ async def process_archive(
         with timing.stage("dedup"):
             candidates: dict[str, ArchiveRecord] = {}
             roots: dict[str, str] = {}
-            accepted_rows: list[tuple[ArchiveRecord, tuple[str, ...]]] = []
+            accepted_rows: list[tuple[ArchiveRecord, lineage.Addresses]] = []
             lookup: set[str] = set()
             for record in batch:
                 if record is not None and archive.inventory:
@@ -642,19 +647,13 @@ async def process_archive(
                     scope_skip_reasons.setdefault(scope, Counter())[reason] += 1
                     continue
                 assert record is not None
-                chain = lineage.key_chain(archive.source, target.library, record)
-                accepted_rows.append((record, chain))
-                lookup.update(chain)
-                if record.persona_id and not target.library and record.export_format in {"portable", "panel"}:
-                    lookup.add(_import_key(archive.source, record.id))
+                addresses = lineage.addresses(archive, target.library, record)
+                accepted_rows.append((record, addresses))
+                lookup.update(addresses.lookup())
             resolved = await lineage.resolve(session, target.destination.subject_id, lookup)
             mappings: dict[str, str] = {}
-            for record, chain in accepted_rows:
-                if record.persona_id and not target.library and record.export_format in {"portable", "panel"}:
-                    legacy = _import_key(archive.source, record.id)
-                    old = resolved.existing.get(legacy)
-                    if legacy in resolved.forgotten or (old and "persona_id" not in old.source):
-                        chain = (*chain, legacy)
+            for record, addresses in accepted_rows:
+                chain = addresses.confirmed(resolved)
                 root = resolved.root(chain)
                 if resolved.forgotten.intersection((*chain, root)):
                     skip_reasons["forgotten"] += 1

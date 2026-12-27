@@ -11,6 +11,7 @@ from sqlalchemy.dialects.postgresql import ARRAY, insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ling.domains.memory.astrbot_import import (
+    Archive,
     ArchiveRecord,
     ImportTarget,
     SourcePair,
@@ -26,10 +27,14 @@ def _hash(*parts: str) -> str:
     return hashlib.sha256(json.dumps(parts, separators=(",", ":")).encode()).hexdigest()
 
 
+def _companion_key(source: SourcePair, library: str, identifier: str) -> str:
+    if library or source.persona_id:
+        return _hash("companion", library, source.owner_qq, source.bot_qq, source.persona_id, identifier)
+    return _import_key(source, identifier)
+
+
 def key_chain(source: SourcePair, library: str, record: ArchiveRecord) -> tuple[str, ...]:
-    own = _import_key(source, record.id)
-    if library or record.persona_id:
-        own = _hash("companion", library, source.owner_qq, source.bot_qq, record.persona_id, record.id)
+    own = _companion_key(source, library, record.id)
     if not record.document_id:
         return (own,)
     # Only a migrated documents row carries the same identity as original_id.
@@ -69,6 +74,45 @@ class Resolution:
             if key in self.existing:
                 return key
         return chain[0]
+
+
+@dataclass(frozen=True)
+class Addresses:
+    current: tuple[str, ...]
+    legacy: tuple[tuple[str, str], ...]
+
+    def lookup(self) -> tuple[str, ...]:
+        return (*self.current, *(key for key, _ in self.legacy))
+
+    def confirmed(self, resolved: Resolution) -> tuple[str, ...]:
+        # A current import that explicitly had no persona shares the old
+        # key format. Do not claim it for a different persona.
+        if not self.legacy:
+            return self.current
+        keys = list(self.current)
+        for key, session in self.legacy:
+            old = resolved.existing.get(key)
+            if key in resolved.forgotten or (
+                old and "persona_id" not in old.source and old.source.get("session_id") == session
+            ):
+                keys.append(key)
+        return tuple(keys)
+
+
+def addresses(archive: Archive, library: str, record: ArchiveRecord) -> Addresses:
+    """Use the entire upload's explicit copy links before processing a single batch."""
+    source = archive.source
+    chain = key_chain(source, library, record)
+    refs = archive.inventory.companion_refs(record, source.bot_qq) if archive.inventory else set()
+    if refs:
+        companions = (_companion_key(source, library, key) for key, _ in sorted(refs))
+        chain = tuple(dict.fromkeys((*chain, *companions)))
+    if library or not record.persona_id:
+        return Addresses(chain, ())
+    if record.export_format in {"portable", "panel"} and not refs:
+        refs = {(record.id, record.session_id)}
+    legacy = tuple((_import_key(source, key), session) for key, session in sorted(refs))
+    return Addresses(chain, legacy)
 
 
 async def resolve(db: AsyncSession, subject: str, keys: set[str]) -> Resolution:
@@ -142,13 +186,13 @@ async def withdrawals(db: AsyncSession, archive, target: ImportTarget) -> tuple[
     index = archive.inventory
     if not index or not (index.withdrawn or index.blocked):
         return ()
-    keys: set[str] = set()
-    for record in index.withdrawn:
-        if record.belongs_to(archive.source) and (target.include_group or not record.is_group):
-            keys.update(key_chain(archive.source, target.library, record))
-    if keys:
-        resolved = await resolve(db, target.destination.subject_id, keys)
-        keys.update(resolved.aliases.values())
+    pending = [
+        addresses(archive, target.library, record) for record in index.withdrawn
+        if record.belongs_to(archive.source) and (target.include_group or not record.is_group)
+    ]
+    resolved = await resolve(db, target.destination.subject_id, {k for item in pending for k in item.lookup()})
+    keys = {k for item in pending for k in item.confirmed(resolved)}
+    keys.update([resolved.aliases[k] for k in keys if k in resolved.aliases])
     info = MemoryRow.import_source
     peer_filter = []
     for scope, peer in index.blocked:

@@ -324,6 +324,17 @@ class Inventory:
     withdrawn: list[ArchiveRecord] = field(default_factory=list)
     incomplete: set[str] = field(default_factory=set)
     limits: dict[tuple[str, ...], tuple[datetime | None, datetime | None]] = field(default_factory=dict)
+    copies: dict[tuple[str, ...], set[tuple[str, str]]] = field(default_factory=dict)
+
+    @staticmethod
+    def _document(record: ArchiveRecord, bot_qq: str) -> tuple[str, ...]:
+        peer = record.group_id if record.is_group else record.subject_id
+        return record.scope, peer, bot_qq, record.original_session, record.persona_id, record.document_id
+
+    def companion_refs(self, record: ArchiveRecord, bot_qq: str) -> set[tuple[str, str]]:
+        if not record.document_id:
+            return set()
+        return self.copies.get(self._document(record, bot_qq), set())
 
     @staticmethod
     def _addresses(record: ArchiveRecord) -> Iterator[tuple[str, ...]]:
@@ -342,6 +353,11 @@ class Inventory:
                 "content": "", "source_event_ids": [], "source_message_ids": [], "replaces": [],
             }))
 
+        # Record only the ids. A later file can prove that an earlier document
+        # corresponds to a Companion id imported before Ling kept provenance.
+        if record.is_document_copy():
+            key = self._document(record, record.owner_bot_id)
+            self.copies.setdefault(key, set()).add((record.id, record.session_id))
         if record.valid_from or record.valid_to:
             for key in self._addresses(record):
                 self.limits[key] = _limits(*self.limits.get(key, (None, None)), record.valid_from, record.valid_to)
