@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { navigate, onNavigationAttempt, useLocationHref } from '../route';
+import { ChoiceRow } from './EditorControls';
 import { PageTabs, PageTabPanel } from './PageTabs';
 import { modelChanges, ModelReview } from './model-settings/ModelReview';
 import { api } from '../api';
@@ -24,7 +25,6 @@ import { probeOutcome } from './model-settings/ProviderProbes';
 import { RolesPanel } from './model-settings/RolesPanel';
 import {
   MessageBanner,
-  MsSwitch,
   kindLabel,
   catalogCapabilities,
   missingProfile,
@@ -690,14 +690,10 @@ export function SettingsPage({ owner, onBack, onTestMode }: SettingsPageProps) {
           <details className="ms-library__run">
             <summary>运行选项</summary>
             <fieldset className="ms-fields" disabled={!owner}>
-              <div className="ms-run__row">
-                <div><strong>测试模式</strong><p>用本地测试供应商生成对话。</p></div>
-                <MsSwitch checked={testMode} label="测试模式" onChange={setTestMode} />
-              </div>
-              <div className="ms-run__row">
-                <div><strong>入站拒绝日志</strong><p>逐条记录白名单拒绝。</p></div>
-                <MsSwitch checked={logDenials} label="入站拒绝日志" onChange={setLogDenials} />
-              </div>
+              <ChoiceRow label="测试模式" hint="用本地测试供应商生成对话。"
+                options={['关闭', '开启']} value={testMode} onChange={setTestMode} />
+              <ChoiceRow label="入站拒绝日志" hint="逐条记录白名单拒绝。"
+                options={['关闭', '开启']} value={logDenials} onChange={setLogDenials} />
             </fieldset>
           </details>
         </section>

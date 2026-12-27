@@ -4,7 +4,7 @@ import { ChevronIcon, PlusIcon, RefreshIcon, SettingsIcon } from '../Icons';
 import { Glyph, matches } from './ModelPicker';
 import { ProbeStatus, supportsProbe, type Probes } from './ProviderProbes';
 import { limitErrors, outputLimit, parseLimit, tokenLabel, type InputValues, type Limit } from './modelLimits';
-import { MsSwitch } from './shared';
+import { BinaryChoice } from '../EditorControls';
 import type { ProviderUse } from './distribution';
 
 interface Props {
@@ -98,7 +98,8 @@ export function ProviderModels({ draft, chat, owner, dirty, probes, uses, select
           {!chat && model.note && <small>{model.note}</small>}
         </button>
         {owner ? <>
-          <MsSwitch checked={model.enabled} label={'启用模型 ' + name} onChange={enabled => edit({ enabled })} />
+          <BinaryChoice label={'模型 ' + name} options={['停用', '启用']}
+            value={model.enabled} onChange={enabled => edit({ enabled })} />
           <button className="lx-link" aria-label={'测试 ' + name}
             disabled={!draft.enabled || !model.enabled || dirty || probes.running || result === null}
             title={dirty ? '请先保存改动' : '将向已保存的型号发送测试请求，可能计费'}

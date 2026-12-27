@@ -564,8 +564,7 @@ describe('模型设置 · 职责分工', () => {
       await drawer.getByRole('button', { name: '新增供应商', exact: true }).click();
       expect(await drawer.getByLabel('日限额（tokens）').inputValue()).toBe('');
       expect(await drawer.getByLabel('单次输出上限（tokens）').inputValue()).toBe('');
-      const enabled = drawer.getByRole('switch', { name: 'orchard 启用' });
-      if (await enabled.getAttribute('aria-checked') === 'false') await enabled.click();
+      await drawer.getByRole('radiogroup', { name: '供应商 orchard' }).getByRole('radio', { name: '启用' }).check();
       await drawer.getByLabel('手动输入模型 ID').fill('swift');
       await drawer.getByRole('button', { name: '添加模型', exact: true }).click();
       const review = async () => {
@@ -1623,7 +1622,7 @@ describe('模型设置 · 首选与回退', () => {
       const drawer = page.getByRole('dialog');
       expect(await drawer.getByText(`${parentLabel}回退`).isVisible()).toBe(true);
       expect(await drawer.getByText(`${childLabel}回退`).count()).toBe(0);
-      await drawer.getByRole('switch', { name: 'second 启用' }).click();
+      await drawer.getByRole('radiogroup', { name: '供应商 second' }).getByRole('radio', { name: '停用' }).check();
       await drawer.getByRole('button', { name: '核对改动', exact: true }).click();
       await upstream.waitFor({ timeout: 5000 });
       expect(await upstream.textContent()).toContain('回退 · second / swift（供应商不可用）');
@@ -2039,7 +2038,9 @@ describe('模型分工与场景选择', () => {
     const { drawer } = await openConnection();
     for (const id of ['swift', 'composer']) {
       expect(await drawer.getByLabel('移除模型 ' + id).isDisabled()).toBe(true);
-      expect(await drawer.getByLabel(id + ' 启用').isEnabled()).toBe(true);
+      const group = drawer.getByRole('radiogroup', { name: '模型 ' + id, exact: true });
+      expect(await group.getByRole('radio', { name: '启用' }).isEnabled()).toBe(true);
+      expect(await group.getByRole('radio', { name: '停用' }).isEnabled()).toBe(true);
     }
     await drawer.getByLabel('移除模型 archive').click();
     expect(await drawer.locator('.ms-drawer-model').count()).toBe(2);
@@ -2271,6 +2272,36 @@ describe('供应商管理', () => {
     ]);
   }, TIMEOUT);
 
+  it('供应商面板和当前配色同步，窄屏能完整操作且切换外观保留草稿', async ctx => {
+    if (skip(ctx)) return;
+    const { page } = await openDistribution(1360, true);
+    const ui = page.locator('.ms-routing');
+    await ui.getByText('供应商管理').click();
+    await ui.locator('.pm-overview-row[data-provider="studio"] .pm-name').first().click();
+    const model = ui.getByRole('radiogroup', { name: '模型 swift' });
+    await model.getByRole('radio', { name: '停用' }).check();
+    await page.getByTestId('theme-toggle').click();
+    const panel = page.getByRole('dialog', { name: '外观' });
+    await panel.getByRole('radio', { name: '夜间' }).check();
+    await panel.getByRole('radio', { name: '藤紫' }).check();
+    await page.keyboard.press('Escape');
+    await page.setViewportSize({ width: 320, height: 820 });
+    await model.waitFor();
+    expect(await model.getByRole('radio', { name: '停用' }).isChecked()).toBe(true);
+    const report = await ui.evaluate((element) => {
+      const styles = getComputedStyle(element);
+      return {
+        ink: styles.color,
+        clipped: [...element.querySelectorAll('.pm-model-row,.pm-header,.binary-choice')]
+          .some(node => node.scrollWidth > node.clientWidth + 1),
+        overflow: document.documentElement.scrollWidth - window.innerWidth,
+      };
+    });
+    expect(report.ink).toBe(await page.locator('body').evaluate(node => getComputedStyle(node).color));
+    expect(report.clipped).toBe(false);
+    expect(report.overflow).toBeLessThanOrEqual(1);
+  }, TIMEOUT);
+
   it('两个型号同时开启，参数只影响当前连接，清空一项时仍保留另一项', async ctx => {
     if (skip(ctx)) return;
     const { page, config } = await openDistribution(1360);
@@ -2285,19 +2316,22 @@ describe('供应商管理', () => {
     });
     await ui.getByText('供应商管理').click();
     await ui.locator('.pm-overview-row[data-provider="studio"] .pm-name').first().click();
-    const on = ui.getByRole('switch', { name: '启用模型 swift' });
-    const sibling = ui.getByRole('switch', { name: '启用模型 composer' });
-    await on.click();
-    expect(await on.evaluate(el => el === document.activeElement)).toBe(true);
-    expect(await on.getAttribute('aria-checked')).toBe('false');
-    expect(await sibling.getAttribute('aria-checked')).toBe('true');
-    await ui.getByRole('switch', { name: '启用供应商 studio' }).click();
-    await ui.getByRole('switch', { name: '启用供应商 studio' }).click();
-    expect(await on.getAttribute('aria-checked')).toBe('false');
-    await on.click();
+    const swift = ui.getByRole('radiogroup', { name: '模型 swift' });
+    const sibling = ui.getByRole('radiogroup', { name: '模型 composer' }).getByRole('radio', { name: '启用' });
+    const provider = ui.getByRole('radiogroup', { name: '供应商 studio' });
+    const off = swift.getByRole('radio', { name: '停用' });
+    await off.check();
+    expect(await off.evaluate(el => el === document.activeElement)).toBe(true);
+    expect(await off.isChecked()).toBe(true);
+    expect(await sibling.isChecked()).toBe(true);
+    await provider.getByRole('radio', { name: '停用' }).check();
+    await provider.getByRole('radio', { name: '启用' }).check();
+    expect(await off.isChecked()).toBe(true);
+    await off.press('ArrowRight');
     await ui.getByLabel('设置模型 swift').click();
-    expect(await on.getAttribute('aria-checked')).toBe('true');
-    expect(await sibling.getAttribute('aria-checked')).toBe('true');
+    expect(await swift.getByRole('radio', { name: '启用' }).isChecked()).toBe(true);
+    expect(await sibling.isChecked()).toBe(true);
+    expect(writes).toHaveLength(0);
     const preview = ui.getByText('预览改动');
     await ui.getByLabel('上下文窗口').fill('65536');
     for (const value of ['-1', '0', '3.4', '65536']) {
@@ -2398,6 +2432,7 @@ describe('供应商管理', () => {
     await ui.getByLabel('设置模型 swift').click();
     expect(await ui.getByLabel('上下文窗口').isEditable()).toBe(false);
     expect(await ui.getByRole('switch').count()).toBe(0);
+    expect(await ui.getByRole('radiogroup', { name: /^(供应商|模型) / }).count()).toBe(0);
     expect(await ui.innerText()).not.toMatch(/全部探测|预览改动|移出清单|获取模型|新增供应商/);
     await ui.getByText('连接设置').click();
     expect(await ui.getByLabel('API Base URL').isDisabled()).toBe(true);

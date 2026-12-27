@@ -58,14 +58,16 @@ interface ChoiceProps {
   disabled?: boolean;
 }
 
+type ChoiceName = { labelledBy: string; label?: never } | { label: string; labelledBy?: never };
+
 /** 保存前的互斥选择，优先写明两个结果。原生单选提供方向键和焦点行为。 */
 export function BinaryChoice({
-  labelledBy, describedBy, id, testId, invalid, options, value, onChange, disabled,
-}: ChoiceProps & { labelledBy: string; describedBy?: string | undefined; id?: string; testId?: string; invalid?: boolean }) {
+  label, labelledBy, describedBy, id, testId, invalid, options, value, onChange, disabled,
+}: ChoiceProps & ChoiceName & { describedBy?: string; id?: string; testId?: string; invalid?: boolean }) {
   const name = useId();
   return (
     <div className="binary-choice" id={id} role="radiogroup" data-testid={testId}
-      aria-labelledby={labelledBy} aria-describedby={describedBy} aria-invalid={invalid || undefined}>
+      aria-label={label} aria-labelledby={labelledBy} aria-describedby={describedBy} aria-invalid={invalid || undefined}>
       {options.map((text, index) => (
         <label key={index}>
           <input type="radio" name={name} disabled={disabled} checked={value === (index === 1)}
@@ -88,7 +90,7 @@ export function ChoiceRow({
         {hint && <small id={id + '-hint'}>{hint}</small>}
         {error && <small id={id + '-error'} role="alert">{error}</small>}
       </div>
-      <BinaryChoice {...props} labelledBy={id}
+      <BinaryChoice {...props} labelledBy={id} invalid={!!error}
         describedBy={error ? id + '-error' : hint ? id + '-hint' : undefined} />
     </div>
   );

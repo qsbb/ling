@@ -1,6 +1,7 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import type { ModelRef, ProviderDraftInput, ProviderView, SecretStatus } from '../../types';
 import { ArrowLeftIcon, ChevronIcon } from '../Icons';
+import { BinaryChoice } from '../EditorControls';
 import { ModelSave } from './ModelSave';
 import { ProviderFields, ProviderLimits, ProviderSecret, protocolOptions } from './ProviderDrawer';
 import { ProviderModels } from './ProviderModels';
@@ -8,7 +9,7 @@ import { ProviderMark, ProviderOverview, type Pane } from './ProviderOverview';
 import { ProbeStatus, supportsProbe, useProviderProbes } from './ProviderProbes';
 import { providerUses, type Config } from './distribution';
 import { limitErrors, providerChanges, type InputValues } from './modelLimits';
-import { catalogCapabilities, kindLabel, MsSwitch, providerEquals, providerShapeIssues, targetChanged, newProviderDraft, toProviderDraft } from './shared';
+import { catalogCapabilities, kindLabel, providerEquals, providerShapeIssues, targetChanged, newProviderDraft, toProviderDraft } from './shared';
 import { useModelGuard } from './useModelGuard';
 
 interface Props {
@@ -198,9 +199,10 @@ export function ProviderManager({ config, owner, initial, startOverview, remembe
               {!dirty && saved?.enabled && supportsProbe(saved) && <ProbeStatus probe={probes.result(id)} />}
             </div>
           </div>
-          {owner && <MsSwitch label={'启用供应商 ' + draft.provider_id} checked={draft.enabled} disabled={busy || preview}
-            onChange={enabled => update({ enabled })} />}
-          <small>{draft.enabled ? '已启用' : '已停用'}</small>
+          {owner ? (
+            <BinaryChoice label={'供应商 ' + draft.provider_id} options={['停用', '启用']}
+              value={draft.enabled} disabled={busy || preview} onChange={enabled => update({ enabled })} />
+          ) : <small>{draft.enabled ? '已启用' : '已停用'}</small>}
         </div>
         {!draft.enabled && <small className="lx-warn">连接已停用，保留模型开关、参数与 {uses.length} 项分配。</small>}
         {preview && changes ? <section className="pm-review" tabIndex={-1}>
@@ -228,7 +230,7 @@ export function ProviderManager({ config, owner, initial, startOverview, remembe
             uses={uses} probes={probes} selected={selected} expand={setSelected} inputs={inputs} setInputs={setInputs}
             change={models => update({ models })} showCap={showCap} showUsage={model => { setSelected(model); setTab('usage'); }} />}
           {pane === 'connection' && <fieldset className="pm-connection" disabled={!owner || busy} key={newProvider ? '' : id}>
-            <ProviderFields editing={!newProvider} showSwitch={false} provider={draft}
+            <ProviderFields editing={!newProvider} showEnabledChoice={false} provider={draft}
               kindOptions={protocolOptions(config.known_kinds, draft)} onPatch={update} />
             {saved && owner ? <>
               <ProviderSecret provider={draft} saved={saved} secretStatus={secret} confirmSave

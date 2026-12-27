@@ -1,5 +1,5 @@
 /**
- * 模型设置页的共用零件：角色元数据、草稿比较、状态点、开关。
+ * 模型设置页的共用零件：角色元数据、草稿比较、状态点。
  *
  * 这一页把「供应商」和「职责绑定」拆成两个视图，但两边编辑的是**同一份草稿**
  * ——所以比较/复制逻辑必须只有一份，否则一个视图说"没改"、另一个说"改了
@@ -828,32 +828,6 @@ export function formatAgo(iso: string | undefined, now = Date.now()): string {
 
 export function StatusDot({ tone }: { tone: 'ok' | 'warn' | 'danger' | 'idle' }) {
   return <span className={`ms-dot ms-dot--${tone}`} aria-hidden="true" />;
-}
-
-export function MsSwitch({
-  checked,
-  onChange,
-  label,
-  disabled = false,
-}: {
-  checked: boolean;
-  onChange: (value: boolean) => void;
-  label: string;
-  disabled?: boolean;
-}) {
-  return (
-    <button
-      type="button"
-      role="switch"
-      aria-checked={checked}
-      aria-label={label}
-      className={`ms-switch${checked ? ' ms-switch--on' : ''}`}
-      disabled={disabled}
-      onClick={() => onChange(!checked)}
-    >
-      <span className="ms-switch__thumb" />
-    </button>
-  );
 }
 
 /** 角色图标：不用 emoji，用细线 SVG，和全站图标一致。 */
