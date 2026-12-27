@@ -367,12 +367,12 @@ async function liveNavState(page) {
     const scope = document.querySelector('.sidenav [aria-label="主导航"]');
     if (!scope) return { present: false, reason: '没有主导航 landmark' };
     const items = [...scope.querySelectorAll('[data-testid="nav-live"]')];
-    const list = scope.querySelector('[data-nav-group="live"]');
+    const list = scope.querySelector('[data-nav-group="reach"]');
     return {
       present: items.length > 0,
       count: items.length,
       label: items[0] ? (items[0].textContent || '').trim() : null,
-      inOwnGroup: !!list,
+      inReachGroup: !!list?.contains(items[0]),
       groupFirst: list ? list.getAttribute('data-group-first') : null,
       hasDot: items[0] ? !!items[0].querySelector('.live-nav-dot') : false,
       dotTone: items[0]?.querySelector('.live-nav-dot')?.getAttribute('data-tone') ?? null,
@@ -458,8 +458,8 @@ async function main(browser) {
   assert(freshNav.present, `未配置时左栏应有「直播」，实际 ${JSON.stringify(freshNav)}`);
   assert(freshNav.count === 1, `左栏「直播」应恰好一个，实际 ${freshNav.count}`);
   assert(freshNav.label === '直播', `左栏「直播」文字不对：${freshNav.label}`);
-  assert(freshNav.inOwnGroup, '「直播」应在自己的导航组里（data-nav-group="live"）');
-  ok('桌面：未配置也有常驻「直播」，且在自己的组里', JSON.stringify(freshNav));
+  assert(freshNav.inReachGroup, '「直播」应在直播与桌面组里（data-nav-group="reach"）');
+  ok('桌面：未配置也有常驻「直播」，且在直播与桌面组里', JSON.stringify(freshNav));
 
   // 点进去 → /live 工作台 + 空态三步 + 引导按钮
   await railItem(page, 'nav-live').click();
@@ -485,29 +485,35 @@ async function main(browser) {
   });
   assert(empty, '未配置时应显示首次配置引导（live-empty）');
   assert(empty.steps >= 3, `引导应是分步的，实际 ${empty.steps} 步`);
-  assert(empty.hasSetup, '引导里应有可点的「去添加直播间」');
+  assert(empty.hasSetup, '引导里应有可点的「添加直播间」');
   await shot(page, 'desktop-02-live-empty');
   ok('桌面：未配置工作台给出分步引导与可点入口', empty.text);
 
-  // 引导按钮真的把人送到接入设置，并能用工作台的「接入设置」走回来（往返）
-  await page.locator('[data-testid="live-empty-setup"]').click();
-  assert(await waitPath(page, '/settings/connectors'), `引导应到接入设置，实际 ${await pathOf(page)}`);
-  await page.waitForTimeout(600);
-  await shot(page, 'desktop-03-connectors');
-  const dup = await page.evaluate(() => ({
-    manage: [...document.querySelectorAll('button')].filter((b) => (b.textContent || '').trim() === '管理直播').length,
-    custom: document.querySelectorAll('details.live-connector').length,
-  }));
-  assert(dup.manage === 0, `平台接入里不应再有「管理直播」重复入口，实际 ${dup.manage} 个`);
-  assert(dup.custom === 1, `「自定义接入器」这一栏应仍在，实际 ${dup.custom}`);
-  ok('平台接入：重复入口已移除，接入栏仍在', JSON.stringify(dup));
+  // 工作台的两个入口都应在本页打开直播间表单，关闭后留在工作台。
+  const dialog = page.getByRole('dialog', { name: '直播间设置' });
+  for (const entry of ['live-empty-setup', 'live-room-settings-open']) {
+    await page.getByTestId(entry).click();
+    await dialog.getByTestId('live-room-form').waitFor({ state: 'visible' });
+    assert(await pathOf(page) === '/live', `从 ${entry} 进入设置后离开了工作台`);
+    await shot(page, 'desktop-03-' + entry);
+    await dialog.getByRole('button', { name: '关闭', exact: true }).click();
+    await dialog.waitFor({ state: 'hidden' });
+    await page.getByTestId('live-empty').waitFor({ state: 'visible' });
+  }
+  ok('工作台的引导和页头都能打开、关闭直播间设置');
 
-  await gotoPage(page, '/live');
-  await page.waitForSelector('[data-testid="live-page"]', { timeout: 20_000 });
-  await page.locator('[data-testid="live-page"] header button', { hasText: '接入设置' }).first().click();
-  assert(await waitPath(page, '/settings/connectors'), `工作台「接入设置」应能回去，实际 ${await pathOf(page)}`);
-  await shot(page, 'desktop-04-back-to-connectors');
-  ok('往返：工作台 → 接入设置 仍通畅');
+  await gotoPage(page, '/settings/connectors');
+  await page.getByRole('button', { name: '接入', exact: true }).click();
+  await page.getByRole('button', { name: '直播间', exact: true }).click();
+  const panel = page.getByTestId('live-rooms-panel');
+  await panel.getByRole('button', { name: '保存直播间' }).waitFor({ state: 'visible' });
+  assert(await page.getByRole('button', { name: '管理直播', exact: true }).count() === 0,
+    '渠道与设备里不应有重复的管理直播入口');
+  assert(await page.locator('details.live-connector').count() === 0, '渠道与设备里仍有旧直播接入栏');
+  await shot(page, 'desktop-04-connectors');
+  ok('渠道与设备的直播间表单可达，没有重复入口');
+
+  await gotoPage(page, '/dashboard');
 
   /* ---------------- 2. 状态接口失效 ---------------- */
   const broken = await browser.newContext({ viewport: { width: 1440, height: 900 } });
@@ -564,8 +570,7 @@ async function main(browser) {
   await page.waitForTimeout(400);
   const liveNav = await liveNavState(page);
   assert(liveNav.present, `直播中左栏应有「直播」，实际 ${JSON.stringify(liveNav)}`);
-  // 有场次时才有状态点；它的颜色不能影响入口是否存在
-  assert(liveNav.hasDot || true, '（状态点可有可无）');
+  await railItem(page, 'nav-live').locator('.live-nav-dot').waitFor({ state: 'visible' });
   await railItem(page, 'nav-live').click();
   assert(await waitPath(page, '/live'), '直播中点直播应到 /live');
   await page.waitForSelector('[data-testid="live-run-status"]', { timeout: 25_000 });
@@ -634,17 +639,17 @@ async function main(browser) {
     const drawer = document.querySelector('[data-testid="nav-drawer"]');
     if (!drawer) return null;
     const item = drawer.querySelector('[data-testid="nav-live"]');
-    const group = drawer.querySelector('[data-nav-group="live"]');
+    const group = drawer.querySelector('[data-nav-group="reach"]');
     return {
       present: !!item,
       label: item ? (item.textContent || '').trim() : null,
-      inOwnGroup: !!group,
+      inReachGroup: !!group?.contains(item),
       rect: item ? item.getBoundingClientRect().toJSON() : null,
     };
   });
   assert(drawerLive?.present, `窄屏抽屉里应有「直播」，实际 ${JSON.stringify(drawerLive)}`);
   assert(drawerLive.label === '直播', `抽屉里「直播」文字不对：${drawerLive.label}`);
-  assert(drawerLive.inOwnGroup, '抽屉里「直播」应在自己的组里（与桌面同一份数据）');
+  assert(drawerLive.inReachGroup, '抽屉里「直播」应在直播与桌面组里（与桌面同一份数据）');
   assert(
     drawerLive.rect && drawerLive.rect.height >= 44 - 0.5,
     `抽屉里「直播」触控目标应 ≥44，实际 ${drawerLive.rect?.height}`,

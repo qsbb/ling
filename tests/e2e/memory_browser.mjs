@@ -416,14 +416,18 @@ async function openFromNav(page, mobile = false) {
   await nav.getByTestId('nav-memory').click();
   await page.waitForURL(`${webBase}/memory`);
   await tabLinks(page).getByRole('link', exact('记忆库')).waitFor({ state: 'visible' });
-  await page.getByRole('button', exact('列表')).click();
+  await switchTab(page, '列表', 'content');
 }
 
-async function switchTab(page, name, tab = null) {
-  const link = tabLinks(page).getByRole('link', exact(name));
-  await link.click();
-  await page.waitForURL(`${webBase}/memory${tab ? `?tab=${tab}` : ''}`);
-  await waitUntil(async () => await link.getAttribute('aria-current') === 'location', `${name}成为当前分区`);
+async function switchTab(page, name, tab) {
+  const parent = tab === 'settings' || tab === 'privacy' ? '设置与隐私' : '记忆库';
+  const section = tabLinks(page).getByRole('link', exact(parent));
+  if (await section.getAttribute('aria-current') !== 'location') await section.click();
+  const view = page.getByRole('tablist', exact('子视图切换')).getByRole('tab', exact(name));
+  await view.click();
+  await page.waitForURL(`${webBase}/memory?tab=${tab}`);
+  assert(await section.getAttribute('aria-current') === 'location', `${parent}应为当前分区`);
+  await waitUntil(async () => await view.getAttribute('aria-selected') === 'true', `${name}成为当前视图`);
 }
 
 async function expectRows(page, texts) {
@@ -512,7 +516,7 @@ async function exerciseCore(page, ids) {
 }
 
 async function exerciseHistory(page, ids) {
-  await switchTab(page, '记忆库');
+  await switchTab(page, '列表', 'content');
   const detail = await selectMemory(page, SEED.cat);
   await detail.getByRole('button', exact('撤回…')).click();
   const retract = detail.getByRole('form', exact('撤回这条记忆'));
@@ -629,7 +633,7 @@ async function exerciseTypedLibrary(errors) {
       capturePageErrors(page, errors);
       await loginUi(page);
       await page.goto(webBase + '/memory', { waitUntil: 'domcontentloaded' });
-      await page.getByRole('button', exact('列表')).click();
+      await switchTab(page, '列表', 'content');
       const types = page.getByRole('group', { name: '记忆类型' });
       for (const [label, kind] of [['知识', 'knowledge'], ['做法', 'procedure']]) {
         const [response] = await Promise.all([
@@ -674,17 +678,17 @@ async function exerciseMobile(errors) {
     await detail.waitFor({ state: 'hidden' });
     ok('375px 手机：从导航抽屉读真实列表，打开详情再返回');
 
-    await page.getByRole('button', exact('星图')).tap();
+    await page.getByRole('button', exact('按月查看')).tap();
     const node = page.getByTestId('mem-star-canvas').getByRole('button').filter({ hasText: SEED.corrected });
     await node.waitFor({ state: 'visible' });
     await shot(page, 'memory-mobile-stars');
     await node.tap();
     await detail.locator('.mem-inspector__text').and(detail.getByText(SEED.corrected, { exact: true })).waitFor();
     await shot(page, 'memory-mobile-star-detail');
-    await detail.getByRole('button', exact('回到星图')).tap();
+    await detail.getByRole('button', exact('回到按月查看')).tap();
     await node.waitFor({ state: 'visible' });
-    assert(await node.evaluate((element) => document.activeElement === element), '星图未恢复卡片焦点');
-    ok('375px 手机：打开真实星图条目的详情，返回后恢复卡片焦点');
+    assert(await node.evaluate((element) => document.activeElement === element), '按月查看时未恢复卡片焦点');
+    ok('375px 手机：按月查看真实条目，进入详情再返回后恢复卡片焦点');
   } finally {
     await context.close();
   }
@@ -695,16 +699,17 @@ async function exerciseContinuityControls(page) {
   await rail.getByTestId('nav-daily').click();
   await rail.getByTestId('nav-world').click();
   await page.waitForURL(`${webBase}/world`);
-  await page.getByText('更多生活记录', { exact: true }).click();
-  const controls = page.getByRole('region', { name: '联系与表达设置' });
+  const share = page.getByRole('region', { name: '主动分享状态' });
   const resource = '/v1/relationship/preferences';
   await browserResponse(page, 'PUT', `${resource}/pause`, () =>
-    controls.getByRole('button', { name: '暂停主动分享' }).click());
+    share.getByRole('button', { name: '暂停主动分享' }).click());
   assert((await apiJson(resource)).share_pause.paused, '未保存主动分享暂停');
   await browserResponse(page, 'PUT', `${resource}/pause`, () =>
-    controls.getByRole('button', { name: '恢复主动分享' }).click());
+    share.getByRole('button', { name: '恢复主动分享' }).click());
   assert(!(await apiJson(resource)).share_pause.paused, '未保存主动分享恢复');
 
+  await page.getByText('更多生活记录', { exact: true }).click();
+  const controls = page.getByRole('region', { name: '联系与表达设置' });
   const topic = '测试用青桐街旧约';
   await controls.getByLabel('不希望提起的话题').fill(topic);
   const created = await browserResponse(page, 'POST', `${resource}/boundary`, () =>
@@ -774,7 +779,7 @@ async function exerciseForget(page) {
     assert(list.total === 0 && list.memories.length === 0, `清理后 API 仍能读到条目：${query}`);
   }
   assert((await apiJson('/v1/core-memory')).items.length === 0, '清理后 API 仍返回核心记忆');
-  await switchTab(page, '记忆库');
+  await switchTab(page, '列表', 'content');
   await page.getByTestId('mem-list-empty').waitFor({ state: 'visible' });
   await switchTab(page, '核心记忆', 'core');
   await page.getByTestId('mem-core-empty').waitFor({ state: 'visible' });
@@ -794,8 +799,9 @@ async function exerciseSettings(page) {
   await page.goto(`${webBase}/settings/memory`, { waitUntil: 'domcontentloaded' });
   await page.waitForURL(`${webBase}/memory?tab=settings`);
   await field.waitFor({ state: 'visible' });
-  await switchTab(page, '记忆库');
+  await tabLinks(page).getByRole('link', exact('记忆库')).click();
   await page.waitForURL(`${webBase}/memory`);
+  await switchTab(page, '列表', 'content');
   await page.getByTestId('mem-list-empty').waitFor({ state: 'visible' });
   ok('学习设置：真实配置、分区和深链、旧路径重定向，以及返回记忆库');
 }
