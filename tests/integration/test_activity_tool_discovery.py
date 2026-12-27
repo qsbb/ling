@@ -670,6 +670,7 @@ async def test_snowluma_typed_album_pages_are_visible_only_through_their_own_ref
 
 @pytest.mark.parametrize("state", ["absent", "empty", "markdown", "python"])
 async def test_schedule_without_a_message_sees_current_options_and_can_rest(logged_in, state):
+    from ling.domains.activity.service import schedule_choice
     from ling.kernel.independent_activity import consider
     from tests.integration.test_computer_activity import Planner
     from tests.integration.test_solitude import _start
@@ -694,5 +695,40 @@ async def test_schedule_without_a_message_sees_current_options_and_can_rest(logg
     assert "private-note" not in str(menu) and "work-" not in str(menu)
     assert not any(k in str(menu) for k in ["相册", "QQ", "插件", "设备"])
     async with session_scope() as db:
+        assert schedule_choice(await db.get_one(ActivityRow, offer["source_activity_id"])) == "rest"
         assert not await db.scalar(select(IntentRow.id).where(IntentRow.kind == "act"))
+        assert not await db.scalar(select(Operation.id).where(Operation.kind == actions.KIND))
+
+
+@pytest.mark.parametrize(
+    ("proposal", "selected"),
+    [
+        ({"action": "act", "goal": "想看看昨天写下的故事"}, "act"),
+        ({"action": "simulate"}, "simulate"),
+        ({"action": "simulate", "goal": "想看看昨天写下的故事"}, None),
+    ],
+)
+async def test_taking_a_slot_and_actually_opening_something_need_different_evidence(
+    logged_in, proposal, selected
+):
+    from ling.domains.activity.service import schedule_choice
+    from ling.kernel.independent_activity import consider
+    from tests.integration.test_computer_activity import Planner
+    from tests.integration.test_solitude import _start
+
+    e = logged_in
+    now = utcnow()
+    offer = await _start(e, now, title="独处")
+    model = Planner(proposal)
+    await consider(e.settings, model, now=now, **offer)
+    assert len(model.menus) == 1
+    assert "simulate" in model.menus[0]["本次选择"] and "goal" in model.menus[0]["本次选择"]
+    async with session_scope() as db:
+        source = await db.get_one(ActivityRow, offer["source_activity_id"])
+        assert schedule_choice(source) == selected and not source.completion_evidence
+        actor = await db.scalar(select(IntentRow).where(IntentRow.kind == "act"))
+        if selected == "act":
+            assert actor.goal == proposal["goal"] and not actor.window_id and not actor.subject_id
+        else:
+            assert actor is None
         assert not await db.scalar(select(Operation.id).where(Operation.kind == actions.KIND))

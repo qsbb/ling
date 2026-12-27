@@ -88,6 +88,11 @@ MOTIVE = _SLOT_CHOICE + (
     "要动手落实这项计划、接着已有作品做一步或另做一件事，选 act。"
     "想略过这次机会，选 rest。"
 )
+_SLOT_MODE = (
+    "只选一种符合心意的方式。若想真的查阅、检查或保存，用 act 在 goal 里写清想做的事。"
+    '若只按原计划模拟参与，不会实际查阅或保存，原样返回 {"action":"simulate"}。'
+    "也可以略过或选其他行动。"
+)
 CHOOSE = "你在做自己的事。根据自己的目的、眼前的工具和上一步的真实结果选择下一步。资料是观察。"
 _END_TEXT = '得到所需结果后可返回 {"action":"finish"}，放弃用 {"action":"stop"}。'
 LIFE_ASSOCIATION_STOP = life_association.PROMPT + (
@@ -589,7 +594,14 @@ async def consider(
         )
         if context and any(item["可继续"] for item in initiatives["自己在做或做过的事"]):
             motive += "也可选 resume_work，用 target 指定一件可继续的事的 id 优先做下一步，不必重复立项。"
-    independent_prompt = motive + BODY_OPTIONS
+    simple = "simulate、rest" + ("、reread" if can_reread else "")
+    goals = "act 和 work" if enabled and context is not None else "act"
+    independent_prompt = (
+        motive + BODY_OPTIONS
+        + f"\n格式检查：如果 action 是 {simple}，仅输出 action 这一个字段。"
+        + ("reflect 只可另加 question。" if can_read else "")
+        + f"goal 只属于 {goals}。不要输出选择理由。"
+    )
     motive = independent_prompt
     decision_input = {**slot, **ongoing, **clues}
     if creative_options:
@@ -609,6 +621,8 @@ async def consider(
         # A private class/shift grants no free text, contact or device action.
         motive = _SLOT_CHOICE + '这次是固定安排。只返回 {"action":"simulate"} 或 {"action":"rest"} 略过。'
         decision_input = {**slot, "当前状态": clues["当前状态"]}
+    elif not creative_options:
+        decision_input["本次选择"] = _SLOT_MODE
     checks: _StreamChecks = {"recheck_authorization": recheck}
     choice = await _decision(
         settings, router, motive, decision_input,
@@ -632,6 +646,7 @@ async def consider(
                     {k: v for k, v in item.items() if k != "当时选用的灵感"}
                     for item in initiatives["自己在做或做过的事"]
                 ]
+        clean["本次选择"] = _SLOT_MODE
         choice = await _decision(
             settings, router, independent_prompt, clean,
             profile="life.action", **checks,
