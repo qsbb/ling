@@ -19,11 +19,12 @@ import re
 import time
 from collections import Counter
 from collections.abc import Awaitable, Callable, Collection, Coroutine, Sequence
-from dataclasses import asdict, dataclass, field, replace
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from functools import partial
 from typing import TYPE_CHECKING, Any, TypedDict, cast
 
+from jsonschema import Draft202012Validator
 from pydantic import ValidationError
 from sqlalchemy import delete, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
@@ -62,6 +63,8 @@ from ling.capabilities.tools import (
     MEMORY_SHARED_ARRANGEMENT_TOOL_ID,
     MEMORY_SOURCE_TOOL_ID,
     ToolOutcome,
+    ToolRisk,
+    ToolSpec,
     build_default_registry,
 )
 from ling.capabilities.web_search import (
@@ -161,7 +164,14 @@ from ling.kernel.private_interaction import FollowupStream
 from ling.kernel.reply_pressure import PressureReview, review_pressure
 from ling.kernel.self_recall import choose_recall, execute_recall, rejected
 from ling.kernel.stream_log import StreamLog
-from ling.kernel.tool_scope import external_allowed
+from ling.kernel.tool_discovery import (
+    DISCOVER,
+    ChatNavigation,
+    available_tokens,
+    fit_optional,
+    omit_stale_batches,
+)
+from ling.kernel.tool_scope import external_allowed, withdrawn_tools
 from ling.kernel.tool_view import EMERGENCY_STOP_FILENAME, EmergencyStopRegistry, compile_tool_view
 from ling.kernel.turn_settlement import (
     StagedReply,
@@ -189,11 +199,11 @@ from ling.ports.model import (
     kind_may_have_native_tools,
     profile_supports_native_tools,
 )
-from ling.ports.tool_ids import DEFAULT_TOOL_ALLOWLIST
+from ling.ports.tool_ids import BUILTIN_QUERY_IDS, DEFAULT_TOOL_ALLOWLIST
 
 if TYPE_CHECKING:
     from ling.capabilities.tag_specs import TurnEnvironment
-    from ling.capabilities.tools import ToolHandler, ToolRegistry, ToolResult, ToolSpec
+    from ling.capabilities.tools import ToolHandler, ToolRegistry, ToolResult
     from ling.capabilities.voice_reply import PreparedVoice, VoiceReplyService
     from ling.config import Settings
     from ling.domains.memory.service import MemoryHit
@@ -1829,7 +1839,7 @@ class TurnCoordinator:
                         from ling.kernel import mcp_tools
 
                         try:
-                            external_tool_defs.extend(mcp_tools.project(
+                            external_tool_defs.extend(await mcp_tools.project(
                                 self._settings, window, turn_id, user_text, audience.revision,
                             ))
                         except Exception:  # Unreadable third party registrations cannot block local conversation.
@@ -1851,6 +1861,7 @@ class TurnCoordinator:
                     except Exception:
                         logger.info("本轮无法读取设备目录")
                 work_view = None
+                channel_tools: list[tuple[ToolSpec, ToolHandler]] = []
                 turn_tools = qq_browse.specs() if qq_browse is not None else ()
                 turn_tools = (*turn_tools, *device_tools)
                 if ((window.channel in {"onebot", "qqbot"} or (window.tool_grants or {}).get("tools"))
@@ -1861,9 +1872,10 @@ class TurnCoordinator:
                         and not self._tool_protocol_error(config, profile, self._resolved_tool_target(config, profile)[1])):
                     from ling.kernel.channel_actions import project_tools
 
-                    turn_tools = (*turn_tools, *await project_tools(settings=self._settings, source=window,
+                    channel_tools = await project_tools(settings=self._settings, source=window,
                         subject=subject_id, origin="turn:" + turn_id, resolve=self._capability_resolver,
-                        initiative=self._initiative is not None))
+                        initiative=self._initiative is not None)
+                    turn_tools = (*turn_tools, *channel_tools)
                 if (self._settings and self._tool_registry is None and self._tool_calls_enabled is not False
                         and config.dialogue.tools_enabled and not self._emergency_stops.is_stopped(window_id)
                         and audience is not None and not audience.is_group and audience.mode is not IsolationMode.sealed
@@ -2036,6 +2048,18 @@ class TurnCoordinator:
                     # The optional group viewport has now been materialized.
                     await session.commit()
                 tool_ledger.turn_id = turn_id
+                watched_external = set(tool_ledger.external_tool_ids) - {WEB_SEARCH_TOOL_ID}
+                if (self._settings and audience and tool_ledger.registry and tool_ledger.navigation
+                        and (channel_tools or device_tools or watched_external)):
+                    tool_ledger.refresh = partial(
+                        withdrawn_tools, settings=self._settings, source_id=window_id, subject=subject_id,
+                        turn_id=turn_id, text=user_text, attempt=attempt, original=tool_ledger.registry,
+                        external_revision=tool_ledger.external_revision, privacy_revision=audience.revision,
+                        initiative=self._initiative is not None, resolve=self._capability_resolver,
+                        channel_ids={s.tool_id for s, _ in channel_tools},
+                        device_ids={s.tool_id for s, _ in device_tools},
+                        external_ids=watched_external,
+                    )
                 if "work_manage" in tool_ledger.turn_tool_ids:
                     tool_ledger.work_view = work_view
                 if qq_browse is not None:
@@ -2750,19 +2774,22 @@ class TurnCoordinator:
                     if self._initiative:
                         self._initiative.executed.extend(tool_ledger.executed)
                         self._initiative.results.extend(tool_ledger.forwarded)
-                        if tool_ledger.availability:
-                            self._initiative.offered.update(t.name for t in tool_ledger.availability.tools)
+                        self._initiative.offered.update(tool_ledger.offered)
                     if wire_rows or tool_ledger.forwarded or tool_ledger.enabled:
                         await self._attach_tool_transcript(
                             turn_id=turn_id, attempt=attempt, results=tool_ledger.forwarded,
                             evidence={
                                 "gate": tool_ledger.availability.reason if tool_ledger.availability else "unavailable",
-                                "eligible": [t.name for t in tool_ledger.availability.tools] if tool_ledger.availability else [],
+                                **tool_ledger.visibility_evidence(),
                                 "requests": wire_rows,
                                 "order": tool_ledger.order,
                                 "executed": [{k: v for k, v in e.items() if k != "provider_call_id"}
                                              for e in tool_ledger.executed],
-                                "rejected": [dict(tool_id=(e.get("tool_id","") if e.get("tool_id") in {d.name for d in (tool_ledger.availability.tools if tool_ledger.availability else ())} else "unoffered"), code=e.get("code","")) for e in tool_ledger.rejected],
+                                "rejected": [
+                                    {"tool_id": e["tool_id"] if e["tool_id"] in tool_ledger.offered else "unoffered",
+                                     "code": e["code"]}
+                                    for e in tool_ledger.rejected
+                                ],
                             },
                         )
 
@@ -5068,7 +5095,8 @@ class TurnCoordinator:
             return unavailable("no_explicit_tool", "当前没有开放此工具，操作未执行。")
         # external_tool_defs 由 async 调用方预先收集（spec + handler），
         # 在本轮的 registry 上同步注册，避免污染全局默认注册表。
-        if registry is not None and not explicit_tool_id and not external_paused:
+        if registry is not None and external_tool_defs and not explicit_tool_id and not external_paused:
+            registry = registry.fork()
             name_counts = Counter(spec.tool_id for spec, _ in external_tool_defs)
             for spec, handler in external_tool_defs:
                 if name_counts[spec.tool_id] != 1 or registry.spec(spec.tool_id) is not None:
@@ -5109,7 +5137,7 @@ class TurnCoordinator:
 
             from ling.models.native_tools import wire_tool_name
             names=[wire_tool_name(d.name) for d in definitions]
-            if len(set(names)) != len(names) or not all(re.fullmatch(r"[A-Za-z0-9_-]{1,64}", n) for n in names):
+            if DISCOVER in names or len(set(names)) != len(names) or not all(re.fullmatch(r"[A-Za-z0-9_-]{1,64}", n) for n in names):
                 raise ModelError(ModelErrorKind.error, "tool_name_conflict：工具名冲突或无法按协议编码")
         if not definitions:
             return _ToolLedger(
@@ -5122,6 +5150,9 @@ class TurnCoordinator:
             )
         return _ToolLedger(
             registry=registry,
+            navigation=ChatNavigation(
+                turn_id or new_id("turn"), self._initiative.wish if self._initiative else user_text,
+            ) if not explicit_tool_id else None,
             explicit_tool_id=explicit_tool_id,
             search_options=len(sources) if explicit_tool_id == WEB_SEARCH_TOOL_ID else 0,
             external_subject_id=audience.subject_id if audience else "",
@@ -5361,7 +5392,8 @@ class TurnCoordinator:
             return
 
         # ---- 工具轮次 ----
-        definitions = [asdict(tool) for tool in ledger.availability.tools] if ledger.availability else []
+        # Work may replace top-level fields. compile_tool_view copies the nested schemas.
+        definitions = [vars(tool).copy() for tool in ledger.availability.tools] if ledger.availability else []
         allowed_names = {tool["name"] for tool in definitions}
         # A continuous look can take one round trip per scroll/jump/return.
         # Use the existing total call budget, without extending other tools.
@@ -5430,45 +5462,81 @@ class TurnCoordinator:
                 candidate_text: list[str] = []
                 tool_finish = False
                 stop_active = self._emergency_stops.permit(window_id) != ledger.permit
-                step_tools = allowed_names if rounds.batches < MAX_TOOL_BATCHES else (
-                    set(ledger.turn_tool_ids) - {"work_manage"} or allowed_names
-                )
+                extended = ledger.turn_tool_ids - {"work_manage"}
+                step_tools = (allowed_names.intersection(extended)
+                              if rounds.batches >= MAX_TOOL_BATCHES and extended else allowed_names.copy())
+                if rounds.batches and ledger.refresh and ledger.navigation:
+                    unavailable = await ledger.refresh()
+                    if withdrawn := unavailable & allowed_names:
+                        allowed_names.difference_update(withdrawn)
+                        step_tools.difference_update(withdrawn)
+                        if omit_stale_batches(request_messages, withdrawn):
+                            ledger.navigation = ChatNavigation(ledger.navigation.scope, ledger.navigation.goal)
+                            ledger.lookup_bound = False
                 if ledger.work_view and "work_manage" in allowed_names:
                     await ledger.work_view.project(definitions, request_messages)
-                    if pending_results:
-                        pending_ids = {m.provider_call_id for m in pending_results}
-                        pending_results = [
-                            m for m in request_messages
-                            if m.role == "tool" and m.provider_call_id in pending_ids
-                        ]
-                request_tools = () if retry_group_format or refreshed_group else tuple(
-                    ToolDefinition(**tool) for tool in compile_tool_view(
-                        definitions, role="assistant", allowed_tools=step_tools, stop_active=stop_active,
-                    )
+                if pending_results:
+                    pending_ids = {m.provider_call_id for m in pending_results}
+                    pending_results = [
+                        m for m in request_messages
+                        if m.role == "tool" and m.provider_call_id in pending_ids
+                    ]
+                step_messages = request_messages
+                if ledger.pending_mcp:
+                    # A turn can register one application for each MCP grant. Report
+                    # only host facts for applications still present after revalidation.
+                    held = {ledger.pending_mcp[m.provider_call_id] for m in request_messages
+                            if m.role == "tool" and m.provider_call_id in ledger.pending_mcp}
+                    if held:
+                        step_tools.difference_update(held)
+                        step_messages = [ChatMessageIn("system", (
+                            "本轮标为 awaiting_confirmation 的操作还在等本人确认，尚未执行。"
+                            "它们没有返回任何资料，不能据此断定查询结果或宣称操作成功。"
+                        )), *request_messages]
+                prepare_view = partial(
+                    ledger.project, definitions, config, profile, step_messages, pinned_target,
+                    allowed=step_tools, stopped=stop_active or retry_group_format or refreshed_group,
+                    allow_search=rounds.batches + 1 < batch_limit and rounds.executed + 1 < MAX_TOOL_CALLS_PER_TURN,
+                    next_scope=extended if rounds.batches + 1 == MAX_TOOL_BATCHES and extended else None,
                 )
-                tool_stream_scope = _stream_privacy(request_messages, allow_fallback=allow_fallback)
+                # Only this turn owns the ledger. Large external schemas should not stall other windows.
+                request_tools = await asyncio.to_thread(prepare_view) if ledger.refresh else prepare_view()
+                if ledger.refresh and self._emergency_stops.permit(window_id) != ledger.permit:
+                    request_tools = ()
+                choice = (
+                    None if not request_tools else
+                    "required" if ledger.explicit_tool_id and not rounds.batches
+                    else "none" if rounds.batches >= batch_limit or rounds.executed >= MAX_TOOL_CALLS_PER_TURN else "auto"
+                )
+                advertised = request_tools if choice in ("auto", "required") else ()
+                recorded = False
+                tool_stream_scope = _stream_privacy(step_messages, allow_fallback=allow_fallback)
                 if pinned_target is not None:
                     tool_stream_scope["pinned_target"] = pinned_target
                 async for chunk, outcome in self._router.stream(
                     config,
                     profile=profile,
                     messages=await wire(
-                        request_messages, tool_stream_scope, renew=rounds.batches > 0 or retry_group_format or refreshed_group,
+                        step_messages, tool_stream_scope, renew=rounds.batches > 0 or retry_group_format or refreshed_group,
                     ),
                     tools=request_tools,
                     # 批次用满后必须**不再提调用**：预算没了就该说实话，
                     # 而不是再提出一批永远得不到执行的调用。
-                    tool_choice=(
-                        None if not request_tools else
-                        "required" if ledger.explicit_tool_id and not rounds.batches
-                        else "none" if rounds.batches >= batch_limit else "auto"
-                    ),
+                    tool_choice=choice,
                     # 本期不主动开并行：各家支持度不同，而"结果按提出顺序
                     # 回灌"已经能容纳乱序完成。留给供应商默认。
                     parallel_tool_calls=None,
                     **tool_stream_scope,
                 ):
                     state.observe(outcome)
+                    if not recorded:
+                        recorded = True
+                        ledger.offered.update(t.name for t in advertised)
+                        if ledger.navigation and (ledger.navigation.index or len(request_tools) != len(step_tools)):
+                            ledger.views.append({
+                                "eligible": len(step_tools), "presented": len(request_tools),
+                                "callable": len(advertised), "lookup": any(t.name == DISCOVER for t in advertised),
+                            })
                     if state.candidate and chunk.finish_reason in _INCOMPLETE_REASONS:
                         state.candidate.truncated = True
                     if pending_results:
@@ -5571,6 +5639,7 @@ class TurnCoordinator:
                         rounds=rounds,
                         step=rounds.batches,
                         proposals=proposals,
+                        advertised=advertised,
                         confirm_operation=requested_operation,
                         token=token,
                         queue=queue,
@@ -5642,6 +5711,7 @@ class TurnCoordinator:
         rounds: _ToolRounds,
         step: int,
         proposals: Sequence[ToolCall],
+        advertised: Sequence[ToolDefinition],
         confirm_operation: Callable[[dict[str, Any]], Awaitable[bool]] | None = None,
         token: object,
         queue: asyncio.Queue[TurnStreamEvent | None],
@@ -5649,6 +5719,7 @@ class TurnCoordinator:
     ) -> list[ChatMessageIn]:
         """只把有唯一协议 ID 的提议和对应结果加入续步 transcript。"""
         id_counts = Counter(call.provider_call_id for call in proposals)
+        step_view = {tool.name: tool for tool in advertised}
         accepted_calls: list[ToolCall] = []
         results: list[ChatMessageIn] = []
         seen_ids: set[str] = set()
@@ -5671,7 +5742,7 @@ class TurnCoordinator:
             diagnostic_id = new_ref()
             # Only local, public tool names. Plugin and MCP names can contain private identifiers.
             family = call.name if call.name in {
-                CLOCK_NOW_TOOL_ID, KNOWLEDGE_SEARCH_TOOL_ID, MEDIA_WATCH_VIDEO_TOOL_ID,
+                DISCOVER, CLOCK_NOW_TOOL_ID, KNOWLEDGE_SEARCH_TOOL_ID, MEDIA_WATCH_VIDEO_TOOL_ID,
                 MEMORY_CURRENT_FACT_TOOL_ID, MEMORY_SOURCE_TOOL_ID, WEB_SEARCH_TOOL_ID,
                 MEMORY_EXPERIENCE_TOOL_ID, MEMORY_SHARED_ARRANGEMENT_TOOL_ID,
                 "qq_send_msg", "qq_delete_msg", "qqbot_c2c_reply", "qqbot_recall_own",
@@ -5739,11 +5810,13 @@ class TurnCoordinator:
                 call.name == ledger.explicit_tool_id and len(accepted_calls) == 1
                 if ledger.explicit_tool_id
                 else call.name in self._tool_allowlist or call.name in ledger.external_tool_ids
-                or call.name in ledger.turn_tool_ids
+                or call.name in ledger.turn_tool_ids or call.name == DISCOVER
             )
-            if (spec is None or not spec.model_callable or not allowed
-                    or (step > MAX_TOOL_BATCHES and call.name not in ledger.turn_tool_ids - {"work_manage"})):
-                _reject("tool_not_available", "这一轮没有开放这个工具，未执行")
+            shown = step_view.get(call.name)
+            if (shown is None or spec is None or not spec.model_callable or not allowed
+                    or (step > MAX_TOOL_BATCHES and call.name not in ledger.turn_tool_ids - {"work_manage"}
+                        and call.name != DISCOVER)):
+                _reject("tool_not_available", "这一步没有开放这个工具，未执行。请以当前列出的定义为准。")
                 continue
             try:
                 args = call.parsed_arguments()
@@ -5751,6 +5824,11 @@ class TurnCoordinator:
                 _reject("invalid_arguments", str(exc), outcome="failed")
                 continue
             schema_problem = validate_tool_arguments(spec.input_schema, args)
+            # Discovery and narrowed QQ actions use this step's exact signature.
+            # Other domains also have live refusal paths (e.g. work delivery authority).
+            if ((call.name == DISCOVER or (spec.action_receipt and call.name.startswith("qq_")))
+                    and not Draft202012Validator(shown.parameters).is_valid(args)):
+                schema_problem = "参数不符合当前步骤的工具定义"
             if schema_problem:
                 _reject("invalid_arguments", schema_problem, outcome="failed")
                 continue
@@ -5814,9 +5892,14 @@ class TurnCoordinator:
             except TimeoutError:
                 _reject("turn_budget", "工具执行超过本轮剩余时间", outcome="timeout")
                 continue
-            if ledger.first_execution_step is None:
+            if call.name != DISCOVER and ledger.first_execution_step is None:
                 ledger.first_execution_step = step
             state = _result_state(spec, result)
+            if ledger.navigation and not ledger.explicit_tool_id and state in {"observed", "succeeded"}:
+                # Only infer object fields from an actual native observation that fits on the wire.
+                complete = (spec.action_receipt and call.name in ledger.turn_tool_ids
+                            and len(result.output) <= (spec.model_result_chars or TOOL_RESULT_MAX_CHARS))
+                ledger.navigation.observe(call.name, result.output if complete else "")
             disposition = {
                 "succeeded": "succeeded", "failed": "failed", "denied": "denied",
                 "rejected": "denied", "blocked": "denied", "awaiting_confirmation": "waiting",
@@ -5830,12 +5913,18 @@ class TurnCoordinator:
                    task=family, provider_id=metadata.get("source"),
                    code="timeout" if state == "timeout" else metadata.get("search_state", ""),
                    owner_only=True, duration_ms=int((time.monotonic() - started) * 1000))
-            ledger.note(
-                provider_call_id=provider_call_id,
-                tool_id=call.name,
-                outcome=state,
-                metadata=metadata,
-            )
+            if call.name == DISCOVER:
+                ledger.order.append("lookup")
+                page = json.loads(result.output) if state == "succeeded" else {}
+                ledger.lookups.append({"step": step, "status": page.get("status", state),
+                                       "matches": len(page.get("matches", ()))})
+            else:
+                ledger.note(
+                    provider_call_id=provider_call_id,
+                    tool_id=call.name,
+                    outcome=state,
+                    metadata=metadata,
+                )
             results.append(
                 _tool_result_message(
                     provider_call_id=provider_call_id,
@@ -5975,6 +6064,9 @@ def _encode_tool_results(
         # 失败之外也可能有附注（例如"这个接入方式不支持撤回"不是故障）。
         payload["detail"] = detail
     payload["error"] = error
+    if outcome == "awaiting_confirmation" and tool_id.startswith("mcp_"):
+        # A local review ticket is neither a dispatch nor a data source.
+        payload.update(executed=False, result_available=False)
     return json.dumps(payload, ensure_ascii=False)
 
 
@@ -6048,25 +6140,33 @@ def _tool_result_payload(
     - ``untrusted`` 来自 ``ToolResult``（它由 ``ToolSpec.output_untrusted`` 填）。
     """
     success = str(result.outcome) == "succeeded"
+    state = _result_state(spec, result)
+    listed = success and tool_id == DISCOVER
+    pending = state == "awaiting_confirmation" and spec.action_receipt and tool_id.startswith("mcp_")
     limit = int(spec.model_result_chars or TOOL_RESULT_MAX_CHARS)
-    data = result.output if success else ""
+    data = result.output if success and not pending else ""
     truncated = success and len(data) > limit
     if truncated:
         data = data[:limit]
     error = None
-    if not success:
+    if pending:
+        # Only a local review request exists. No remote data or observation time exists yet.
+        from ling.kernel.mcp_tools import WAIT_DETAIL
+
+        error = _tool_error(state, WAIT_DETAIL)
+    elif not success:
         error = _tool_error(str(result.outcome), result.detail or "工具没有成功完成")
     return _encode_tool_results(
         provider_call_id=call.provider_call_id,
         internal_call_id=result.call_id,
         tool_id=tool_id,
-        outcome=_result_state(spec,result),
+        outcome="catalogue" if listed else state,
         data=data,
         error=error,
         truncated=truncated,
-        untrusted=bool(result.untrusted),
-        observed_at=result.observed_at.isoformat() if result.observed_at else None,
-        detail=None if success else None,
+        untrusted=bool(result.untrusted) and not pending,
+        observed_at=result.observed_at.isoformat() if result.observed_at and not pending and not listed else None,
+        detail="仅查看工具目录，未执行列出的操作。" if listed else None,
     )
 
 
@@ -6397,6 +6497,13 @@ class _ToolLedger:
     before_call: Callable[[], Awaitable[None]] | None = None
     work_view: WorkView | None = None
     take_media: Callable[[], list[ChatMessageIn]] | None = None
+    navigation: ChatNavigation | None = None
+    lookup_bound: bool = False
+    refresh: Callable[[], Awaitable[set[str]]] | None = None
+    offered: set[str] = field(default_factory=set)
+    pending_mcp: dict[str, str] = field(default_factory=dict)
+    lookups: list[dict[str, Any]] = field(default_factory=list)
+    views: list[dict[str, int | bool]] = field(default_factory=list)
     availability: ToolAvailability | None = None
     registry: ToolRegistry | None = None
     explicit_tool_id: str = ""
@@ -6424,8 +6531,50 @@ class _ToolLedger:
     def enabled(self) -> bool:
         return bool(self.availability and self.availability.enabled)
 
+    def visibility_evidence(self) -> dict[str, Any]:
+        tools = self.availability.tools if self.availability else ()
+        if not self.views:
+            return {"eligible": [t.name for t in tools]}
+        # Even an owner-only prompt snapshot need not store a complete hidden plugin catalogue.
+        return {"eligible_count": len(tools), "offered": sorted(self.offered),
+                "discovery": self.views, "lookups": self.lookups}
+
+    def project(
+        self, definitions: list[dict[str, Any]], config: EffectiveConfig, profile: str,
+        messages: Sequence[ChatMessageIn], target: ModelTarget | None, *, allow_search: bool,
+        allowed: set[str], stopped: bool,
+        next_scope: frozenset[str] | None = None,
+    ) -> tuple[ToolDefinition, ...]:
+        tools = tuple(ToolDefinition(**t) for t in compile_tool_view(
+            definitions, role="assistant", allowed_tools=allowed, stop_active=stopped,
+        ))
+        if not self.navigation or not self.registry or not tools:
+            return tools
+        # These definitions also power other parts of the current conversation (e.g. the viewport).
+        fixed = {*BUILTIN_QUERY_IDS, *self.approved_private, "work_manage", "focus_conversation", "qq_view", "qq_open"}
+        pinned = tuple(t for t in tools if t.name in fixed)
+        optional = tuple(t for t in tools if t.name not in fixed)
+        view = self.navigation.project(
+            optional, budget=available_tokens(config, profile, messages, pinned, target),
+            allow_search=allow_search, next_scope=next_scope,
+        )
+        view = fit_optional(config, profile, messages, pinned, view, target)
+        if not self.navigation.index:
+            return tools if view else pinned
+        if any(t.name == DISCOVER for t in view) and not self.lookup_bound:
+            self.registry = self.registry.fork()
+            lookup = self.navigation.index.lookup
+            self.registry.register(ToolSpec(
+                DISCOVER, "1", lookup.description, ToolRisk.read_only, False, True,
+                input_schema=lookup.parameters, model_callable=True, output_untrusted=False,
+            ), self.navigation.lookup, replace=True)
+            self.lookup_bound = True
+        return (*pinned, *view)
+
     def note(self, *, provider_call_id: str, tool_id: str, outcome: str,
              metadata: dict[str, str] | None = None) -> None:
+        if tool_id.startswith("mcp_") and outcome == "awaiting_confirmation":
+            self.pending_mcp[provider_call_id] = tool_id
         self.order.append("executed")
         self.executed.append(
             {
@@ -6440,7 +6589,10 @@ class _ToolLedger:
         for message in messages:
             payload = json.loads(message.content)
             content = message.content
-            if str(payload["tool_id"]).startswith("mcp_"):
+            if payload["tool_id"] == DISCOVER:
+                content = json.dumps({"provider_call_id": payload["provider_call_id"], "tool_id": DISCOVER,
+                                      "outcome": payload["outcome"], "data": "[本轮目录，不留存]"}, ensure_ascii=False)
+            elif str(payload["tool_id"]).startswith("mcp_"):
                 content = json.dumps({"provider_call_id": payload["provider_call_id"], "tool_id": payload["tool_id"],
                                       "outcome": payload["outcome"], "data": "[第三方返回内容不留存]"})
             elif payload["tool_id"] in self.turn_tool_ids:

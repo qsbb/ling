@@ -168,7 +168,7 @@ class _StoredMcpServer(BaseModel):
     last_probed_at: str | None = None
     last_error: str | None = None
 
-    def to_public(self) -> McpServerRecord:
+    def to_public(self, *, only_tool: str | None = None) -> McpServerRecord:
         return McpServerRecord(
             id=self.id,
             generation=self.generation,
@@ -177,10 +177,17 @@ class _StoredMcpServer(BaseModel):
             enabled=self.enabled,
             auth_header_name=self.auth_header_name,
             has_auth_token=bool(self.auth_token),
-            tools=[tool.model_copy(deep=True) for tool in self.tools],
+            tools=[
+                tool.model_copy(deep=True) for tool in self.tools
+                if only_tool is None or tool.name == only_tool
+            ],
             last_probed_at=self.last_probed_at,
             last_error=self.last_error,
         )
+
+    def auth_headers(self) -> dict[str, str]:
+        header = (self.auth_header_name or "Authorization").strip()
+        return {header: self.auth_token} if header and self.auth_token else {}
 
 
 class _StoredRegistry(BaseModel):
@@ -595,12 +602,19 @@ class McpServerStore:
         """仅限内部调用工具时读取鉴权请求头，不对外暴露明文 Token。"""
         for item in self._load().servers:
             if item.id == server_id:
-                if item.auth_token:
-                    header_name = (item.auth_header_name or "Authorization").strip()
-                    if header_name:
-                        return {header_name: item.auth_token}
-                return {}
+                return item.auth_headers()
         return {}
+
+    def for_execution(
+        self, server_id: str, tool_name: str
+    ) -> tuple[McpServerRecord, dict[str, str]] | None:
+        """Internal only. Read the named grants and request headers from the same file version."""
+        matches = [s for s in self._load().servers if s.id == server_id]
+        if len(matches) != 1:
+            return None
+        server = matches[0]
+        # Preserve duplicate grants so that the caller can reject an ambiguous name.
+        return server.to_public(only_tool=tool_name), server.auth_headers()
 
     def register_server(
         self,

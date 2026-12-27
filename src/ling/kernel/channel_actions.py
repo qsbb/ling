@@ -600,14 +600,16 @@ async def project_tools(
     scope = Scope(source.actor_id, subject, source.id, origin, grant["revision"], binding(source))
     async with independent_session_scope() as db:
         try:
-            _, _, specs, permit = await _bound(db, scope, resolve, settings=settings)
+            _, connector, specs, permit = await _bound(db, scope, resolve, settings=settings)
             scope = replace(scope, permit=permit)
         except ScopeError:
             return []
     result: list[tuple[ToolSpec, ToolHandler]] = []
     actions = PRIVATE_ACTIONS.get(source.channel)
     paired = actions and all(k in specs and not specs[k].requires_confirmation for k in actions.writes)
+    revision = digest([scope.revision, scope.source_binding, permit, getattr(connector, "_qq_observed_version", None)])
     for name, spec in specs.items():
+        spec = replace(spec, binding_revision=revision)
         same_window = bool(actions and name == actions.send and not spec.requires_confirmation
                            and source.id == grant.get("target_window_id")
                            and source.visibility == "subject_private" and origin.startswith("turn:"))

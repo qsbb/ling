@@ -101,6 +101,8 @@ class ToolSpec:
     model_result_chars: int = 2000
     # Output carries an authoritative operation status; generic success means only the local handler returned.
     action_receipt: bool = False
+    # Local identity of a grant or endpoint. Never part of the model-facing definition.
+    binding_revision: str = field(default="", repr=False)
 
 
 @dataclass(frozen=True)

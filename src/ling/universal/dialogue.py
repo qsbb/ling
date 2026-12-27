@@ -159,6 +159,7 @@ def project(
             note += "。同轮分段时用不同 _part，省略为 1，重试保持相同"
         spec = ToolSpec(
             tool_id=opt.alias,
+            binding_revision=digest([opt.snapshot, opt.gate]),
             version="1.0.0",
             risk=ToolRisk.external_call,
             reversible=False,

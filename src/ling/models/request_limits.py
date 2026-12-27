@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from dataclasses import replace
 from typing import Any
 
@@ -15,6 +15,7 @@ from ling.ports.model import (
     ModelErrorKind,
     ModelRequest,
     ProviderKind,
+    ToolDefinition,
 )
 
 # No provider tokenizer, image dimensions or video duration is part of the port.
@@ -59,21 +60,59 @@ def _message_tokens(message: ChatMessageIn) -> int:
     return cost
 
 
-def _tool_tokens(request: ModelRequest) -> int:
-    if not request.tools:
+def _tool_payload(tool: ToolDefinition) -> dict[str, Any]:
+    return {"type": "function", "function": {
+        "name": tool.name, "description": tool.description,
+        "parameters": {"properties": {}, **tool.parameters, "type": "object"},
+        "strict": tool.strict,
+    }}
+
+
+def definition_tokens(tool: ToolDefinition) -> int:
+    return _json_tokens(_tool_payload(tool)) + 1  # Include the list separator.
+
+
+def tool_tokens(
+    tools: Sequence[ToolDefinition], choice: str | None = "auto", parallel: bool | None = None,
+) -> int:
+    if not tools:
         return 0
     return _json_tokens({
-        "tools": [
-            {"type": "function", "function": {
-                "name": tool.name, "description": tool.description,
-                "parameters": {"properties": {}, **tool.parameters, "type": "object"},
-                "strict": tool.strict,
-            }}
-            for tool in request.tools
-        ],
-        "tool_choice": request.tool_choice,
-        "parallel_tool_calls": request.parallel_tool_calls,
+        "tools": [_tool_payload(tool) for tool in tools],
+        "tool_choice": choice,
+        "parallel_tool_calls": parallel,
     })
+
+
+def _tool_tokens(request: ModelRequest) -> int:
+    return tool_tokens(request.tools, request.tool_choice, request.parallel_tool_calls)
+
+
+def _output_limits(
+    provider: ProviderConfig, model_id: str, requested: int | None = None,
+) -> tuple[int | None, int | None, int]:
+    model = next((m for m in provider.models if m.model_id == model_id), None)
+    window = model.context_window_tokens if model else None
+    caps = (requested, provider.max_output_effective(), model.max_output_tokens if model else None)
+    output = min((n for n in caps if n is not None), default=None)
+    if window is None:
+        return None, output, 0
+    if output is None and provider.kind == ProviderKind.anthropic:
+        from ling.models.anthropic import DEFAULT_MAX_TOKENS
+
+        output = DEFAULT_MAX_TOKENS
+    reserve = output if output is not None and output < window else max(1, window // 4)
+    return window, output, reserve
+
+
+def tool_headroom(
+    provider: ProviderConfig, model_id: str, messages: Sequence[ChatMessageIn],
+) -> int | None:
+    """Definition budget before sacrificing any history. The send boundary still has final say."""
+    window, _, reserve = _output_limits(provider, model_id)
+    if window is None:
+        return None
+    return max(0, window - reserve - _MESSAGE_OVERHEAD - sum(map(_message_tokens, messages)))
 
 
 def _turn_starts(messages: list[ChatMessageIn]) -> Iterator[int]:
@@ -117,19 +156,11 @@ def limit_request(
     request: ModelRequest, provider: ProviderConfig, *, evidence: dict[str, Any] | None = None,
 ) -> ModelRequest:
     """Combine the operation, provider and selected model caps at the send boundary."""
-    model = next((m for m in provider.models if m.model_id == request.model_id), None)
-    window = model.context_window_tokens if model else None
-    caps = (request.max_tokens, provider.max_output_effective(), model.max_output_tokens if model else None)
-    output = min((n for n in caps if n is not None), default=None)
+    window, output, reserve = _output_limits(provider, request.model_id, request.max_tokens)
     if window is None:
         # Unlisted IDs from older revisions and models without a configured
         # window keep their original messages and the adapter's default if unset.
         return replace(request, max_tokens=output)
-
-    if output is None and provider.kind == ProviderKind.anthropic:
-        from ling.models.anthropic import DEFAULT_MAX_TOKENS
-
-        output = DEFAULT_MAX_TOKENS
 
     messages = request.messages
     costs = [_message_tokens(message) for message in messages]
@@ -138,7 +169,6 @@ def limit_request(
     # inherited ceiling must not evict the entire conversation. In that case
     # reserve a quarter of the window for generation, allowing all free space
     # after fitting history. This is a packing preference, not an output cap.
-    reserve = output if output is not None and output < window else max(1, window // 4)
     changed: dict[int, ChatMessageIn | None] = {}
     dropped_sections = 0
     if size + reserve > window:

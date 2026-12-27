@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 from pathlib import Path
@@ -110,6 +111,7 @@ def register_tool_plugin(registry: ToolRegistry, plugin: ToolPlugin, *, text: st
         ToolSpec(
             tool_id=plugin.tool_id,
             version="1.0.0",
+            binding_revision=hashlib.sha256(plugin.model_dump_json().encode()).hexdigest(),
             description=(f"使用已授权的只读插件「{plugin.name}」，输入本轮用户原文片段。" if natural else "执行当前指令指定的只读插件。"),
             risk=ToolRisk.read_only,
             requires_confirmation=False,
