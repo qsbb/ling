@@ -9,6 +9,7 @@ import httpx
 
 from connectors.sdk.qq_contract import (
     ANSWER,
+    ARGUMENTS,
     CALL_INSPECT,
     CALL_WORK,
     DECLINE,
@@ -19,6 +20,40 @@ from connectors.sdk.qq_contract import (
     Proof,
 )
 from connectors.sdk.qq_host import Frame
+
+
+def profile_schema(model, locator):
+    """Export action names and a minimal, intentionally fictional entry for this device."""
+    schema = model.model_json_schema()
+    fields = schema["properties"]
+    for name in ("availability", "screens"):
+        fields[name]["propertyNames"] = {"enum": sorted(ARGUMENTS)}
+    fields["availability"].update(
+        description="各动作可用时的前台标记。示例中的控件名为虚构值，请按实际 QQ 版本替换。",
+        examples=[{OPEN_MINIAPP: locator("example_miniapps", "marker")}],
+    )
+    fields["screens"].update(
+        description="按动作列出可核实的页面。小程序示例从唯一入口打开，入口和结果页都要能读出应用全名。示例控件名须替换。",
+        examples=[
+            {
+                OPEN_MINIAPP: [
+                    {
+                        "page": "ready",
+                        "marker": locator("example_entry", "marker"),
+                        "target": locator("example_entry_name", "text"),
+                        "controls": {"commit": locator("example_open", "button")},
+                    },
+                    {
+                        "page": "evidence",
+                        "marker": locator("example_opened", "marker"),
+                        "target": locator("example_opened_name", "text"),
+                        "code": "miniapp_opened",
+                    },
+                ]
+            }
+        ],
+    )
+    return schema
 
 
 def extension_frame(task, s, page, frame, *, text, locate, many):

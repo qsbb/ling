@@ -116,6 +116,15 @@ SnowLuma 还可从空间主页、完整说说详情和空友爱看取得可分�
 
 在「工具与插件 → QQ 授权」选择已绑定的 OneBot 私窗，给这个窗口授权 `qq_client_open_miniapp`。展开「授权 QQ 客户端设备或只读核对申请」，选择同一窗口和已配对的设备，勾选「打开指定小程序」，每行填写一个在 QQ 内显示的全名并保存。它和按名称查联系人、群的名单独立。每次执行仍需确认。
 
+可在项目根目录离线查看两种设备的配置格式和小程序示例。这两条命令只输出 JSON，不连接设备。
+
+```sh
+python -m connectors.desktop.qq_windows --profile-schema
+python -m connectors.desktop.qq_android --profile-schema
+```
+
+将 `properties.availability.examples` 和 `properties.screens.examples` 作为字段示例，按对应 QQ 版本复核并替换所有 `example_` 控件。示例假设已经位于小程序入口，不能直接用于真实 QQ。
+
 Windows UIA 和 Android UIAutomator2 的 QQ 界面配置都须单独声明 `qq.client.open_miniapp`，包括唯一入口 `ready`、可独立核对名称的 `target`、入口按钮 `commit`，以及打开后有不同标记、同一名称的只读 `evidence` 页面（证据码 `miniapp_opened`）。如需搜索，配置专门的小程序查找页 `home`、`search`、`query_ready`，分别只允许进入查找、输入名称、核对后查找。只在当前 QQ 版本、账号和前台能够核实时使用。无法区分多个入口、无法读回或出现本人验证时，不继续点击。
 
 此操作打开指定名称的应用入口。它不会沿分享中的私有路径跳转到某个内页，也不代为登录、同意授权、支付或操作小程序内容。已经打开时只报告当前状态。点击后失去页面证据时保留未知，避免重复启动。

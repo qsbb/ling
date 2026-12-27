@@ -174,3 +174,34 @@ async def test_android_current_qq_only_no_replay_after_uncertain_open(fault):
             r["status"] == {"normal": "succeeded", "another": "denied", "timeout": "unknown"}[fault]
         )
         assert dev.clicks == (0 if fault == "another" else 1)
+
+
+@pytest.mark.parametrize("platform", ["windows", "android"])
+def test_exported_device_schema_documents_a_valid_miniapp_entry(platform, monkeypatch, capsys):
+    import json
+    import sys
+
+    from connectors.desktop import qq_android, qq_windows
+    from jsonschema import Draft202012Validator
+
+    if platform == "windows":
+        cli, model = qq_windows, Profile
+        source = synthetic(monkeypatch)[0].profile
+    else:
+        cli, model = qq_android, AndroidProfile
+        source = profile()
+    monkeypatch.setattr(sys, "argv", ["qq", "--profile-schema"])
+    cli.main()
+    spec = json.loads(capsys.readouterr().out)
+    Draft202012Validator.check_schema(spec)
+    payload = source.model_dump(mode="json")
+    for field in ["availability", "screens"]:
+        prop = spec["properties"][field]
+        assert OPEN_MINIAPP in prop["propertyNames"]["enum"] and "示例" in prop["description"]
+        payload[field] = prop["examples"][0]
+    Draft202012Validator(spec).validate(payload)
+    validated = model.model_validate(payload)
+    before, after = validated.screens[OPEN_MINIAPP]
+    assert before.page == "ready" and before.target and before.controls.keys() == {"commit"}
+    assert after.page == "evidence" and after.target and not after.controls
+    assert after.code == "miniapp_opened" and after.marker != before.marker

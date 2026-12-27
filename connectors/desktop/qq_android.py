@@ -38,7 +38,12 @@ from connectors.sdk.qq_contract import (
     Heartbeat,
     Strict,
 )
-from connectors.sdk.qq_extended import eligible_call_page, extension_frame, validate_extension
+from connectors.sdk.qq_extended import (
+    eligible_call_page,
+    extension_frame,
+    profile_schema,
+    validate_extension,
+)
 from connectors.sdk.qq_host import Frame, QQCompanion, input_deadline
 
 PACKAGE = "com.tencent.mobileqq"
@@ -549,7 +554,15 @@ def main():
     import sys
 
     if sys.argv[1:] == ["--profile-schema"]:
-        print(json.dumps(AndroidProfile.model_json_schema(), ensure_ascii=False, indent=2))
+
+        def example(name, role):
+            return {
+                "resource_id": PACKAGE + ":id/" + name,
+                "widget": "android.widget."
+                + {"marker": "FrameLayout", "text": "TextView", "button": "Button"}[role],
+            }
+
+        print(json.dumps(profile_schema(AndroidProfile, example), ensure_ascii=False, indent=2))
         return
     p = argparse.ArgumentParser(
         description="仅附着已经授权的本机 UiAutomator2 原生 QQ 测试会话；不安装、不登录、不发现设备。"

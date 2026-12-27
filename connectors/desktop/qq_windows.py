@@ -34,7 +34,12 @@ from connectors.sdk.qq_contract import (
     Heartbeat,
     Strict,
 )
-from connectors.sdk.qq_extended import eligible_call_page, extension_frame, validate_extension
+from connectors.sdk.qq_extended import (
+    eligible_call_page,
+    extension_frame,
+    profile_schema,
+    validate_extension,
+)
 from connectors.sdk.qq_host import Frame, QQCompanion, input_deadline
 
 Control = Literal["Text", "Edit", "Button", "CheckBox", "Pane", "Group", "ListItem", "Window"]
@@ -436,7 +441,14 @@ def main() -> None:
         description="已配对的 QQ Windows 前台操作端，不自动登录或猜测控件。"
     )
     if sys.argv[1:] == ["--profile-schema"]:
-        print(json.dumps(Profile.model_json_schema(), ensure_ascii=False, indent=2))
+
+        def example(name, role):
+            return {
+                "automation_id": name,
+                "control_type": {"marker": "Pane", "text": "Text", "button": "Button"}[role],
+            }
+
+        print(json.dumps(profile_schema(Profile, example), ensure_ascii=False, indent=2))
         return
     parser.epilog = (
         "仅在 Windows 安装 Ling 的 qq-desktop extra。用 --profile-schema 可离线导出合同格式。"
