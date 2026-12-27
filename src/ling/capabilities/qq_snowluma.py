@@ -363,7 +363,7 @@ def validate_result(action: str, p: dict[str, Any], data: Any) -> bool:
         return qq_flash.valid_result(action, p, data)
     if action in streams.CONTRACTS:
         return streams.valid_result(action, p, data)
-    if action in media.READS:
+    if action in media.READS or action == media.GENERATE:
         return media.valid_result(action, data)
     if action in albums.CONTRACTS:
         return albums.valid_result(action, p, data)

@@ -1,4 +1,4 @@
-"""Typed SnowLuma OCR, group narration, and refreshing a witnessed media segment."""
+"""Group narration on both vendors, plus SnowLuma OCR and media cache refresh."""
 
 from __future__ import annotations
 
@@ -17,7 +17,8 @@ SEND = "send_group_ai_record"
 OCR = "ocr_image"
 CACHED = {"get_image": {"image", "emoji"}, "get_record": {"audio"}}
 CACHED["get_file"] = CACHED["get_image"] | CACHED["get_record"]
-READS = {VOICE_LIST, GENERATE, OCR, *CACHED}
+READS = {VOICE_LIST, OCR, *CACHED}
+GROUP_VOICE = {VOICE_LIST, GENERATE, SEND}
 _VOICE = {"group_id": "string", "character": "string", "text": "string"}
 CONTRACTS: dict[str, tuple[dict[str, Any], str]] = {
     VOICE_LIST: ({"group_id": "string"}, "voices"),
@@ -28,7 +29,7 @@ CONTRACTS: dict[str, tuple[dict[str, Any], str]] = {
 }
 
 
-def schema(action: str) -> dict:
+def schema(action: str, *, sl: bool = True) -> dict:
     if action in CACHED:
         return obj(
             {
@@ -44,7 +45,15 @@ def schema(action: str) -> dict:
     if action == OCR:
         return obj({"resource_ref": REF}, ("resource_ref",))
     if action == VOICE_LIST:
-        return obj({"group_ref": REF, "start": {"type": "integer", "minimum": 0}})
+        properties = {"group_ref": REF, "start": {"type": "integer", "minimum": 0}}
+        if not sl:
+            properties["chat_type"] = {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 5,
+                "description": "默认 1 为朗读。其他模式仅浏览平台样本",
+            }
+        return obj(properties)
     return obj({"group_ref": REF, "voice_ref": REF, "text": TEXT}, ("voice_ref", "text"))
 
 
@@ -72,7 +81,7 @@ async def _cached(db: Any, s: BoundScope, action: str, args: dict) -> dict:
 
 
 async def parameters(
-    db: Any, c: Any, s: BoundScope, action: str, args: dict
+    db: Any, c: Any, s: BoundScope, action: str, args: dict, *, sl: bool = True
 ) -> tuple[dict[str, Any], str, str | None]:
     from ling.capabilities.qq_objects import selected_group, source_value
 
@@ -88,9 +97,13 @@ async def parameters(
             ref if ref.startswith("msg_") else None,
         )
     target = await selected_group(db, s, box, args)
-    p = {"group_id": target}
+    p: dict[str, Any] = {"group_id": target}
+    if action == VOICE_LIST and not sl:
+        p["chat_type"] = args.get("chat_type", 1)
     if action in {GENERATE, SEND}:
-        voice, _ = await get_ref(db, s, box, args["voice_ref"], {"sl_voice"}, target=target)
+        voice, _ = await get_ref(
+            db, s, box, args["voice_ref"], {"sl_voice" if sl else "nc_voice"}, target=target
+        )
         p.update(character=voice["id"], text=args["text"])
     return p, target, None
 
@@ -157,8 +170,18 @@ def _identity(url: str) -> tuple:
 
 
 async def observe(
-    db: Any, s: BoundScope, box: Any, action: str, args: dict, p: dict, data: Any
+    db: Any,
+    s: BoundScope,
+    box: Any,
+    action: str,
+    args: dict,
+    p: dict,
+    data: Any,
+    *,
+    sl: bool = True,
 ) -> dict | None:
+    if action in GROUP_VOICE and not valid_result(action, data):
+        return None
     if action == OCR:
         return {
             "language": clean(data["language"]),
@@ -200,32 +223,35 @@ async def observe(
                 db,
                 s,
                 box,
-                kind="sl_asset",
-                value={"url": data, "label": "合成朗读 · " + clean(p["text"])},
+                kind="sl_asset" if sl else "resource",
+                value={"url": data, "label": "合成朗读 · " + clean(p["text"])} if sl else data,
             ),
-            "sent": False,
+            "group_delivery": "unknown",
         }
     choices = [(group["type"], v) for group in data for v in group["characters"]]
     start = args.get("start", 0)
     rows = []
     for category, voice in choices[start : start + 30]:
         name = clean(voice["character_name"])
-        ref = await remember(
-            db,
-            s,
-            box,
-            kind="sl_voice",
-            target=p["group_id"],
-            value={"id": voice["character_id"], "name": name},
-        )
-        row = {"category": clean(category), "name": name, "voice_ref": ref}
+        row = {"category": clean(category), "name": name}
+        if p.get("chat_type", 1) == 1:
+            row["voice_ref"] = await remember(
+                db,
+                s,
+                box,
+                kind="sl_voice" if sl else "nc_voice",
+                target=p["group_id"],
+                value={"id": voice["character_id"], "name": name},
+            )
         if cdn_url(voice.get("preview_url")):
             row["preview_ref"] = await remember(
                 db,
                 s,
                 box,
-                kind="sl_asset",
-                value={"url": voice["preview_url"], "label": "音色样本 · " + name},
+                kind="sl_asset" if sl else "resource",
+                value={"url": voice["preview_url"], "label": "音色样本 · " + name}
+                if sl
+                else voice["preview_url"],
             )
         rows.append(row)
     out: dict[str, Any] = {"voices": rows}

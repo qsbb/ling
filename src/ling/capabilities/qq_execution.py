@@ -548,8 +548,10 @@ async def execute_onebot(
                 )
             elif sl and action in sl_streams.READS:
                 observed = await sl_streams.observe(db, s, keybox(connector), action, args, p, data)
-            elif sl and action in sl_media.READS:
-                observed = await sl_media.observe(db, s, keybox(connector), action, args, p, data)
+            elif action == sl_media.VOICE_LIST or (sl and action in sl_media.READS):
+                observed = await sl_media.observe(
+                    db, s, keybox(connector), action, args, p, data, sl=sl
+                )
             elif sl and action in sl_albums.READS:
                 observed = await sl_albums.observe(db, s, keybox(connector), action, args, p, data)
             elif sl and action in sl_files.READS:
@@ -581,6 +583,39 @@ async def execute_onebot(
             "bound_native_observation",
             "已读取当前授权范围的结果；不会因此标记聊天已读。",
             data=observed,
+        )
+    if action == sl_media.GENERATE:
+        # Both vendors use the same group publication primitive for get_ai_record
+        # and send_group_ai_record. An audio URL is not evidence of a silent preview.
+        if await connector.verified_recovery_receiver(refresh=True) != receiver:
+            return result(
+                "unknown", "write_account_rotated", "群朗读期间账号已变化，无法核对结果。"
+            )
+        async with session_scope() as db:
+            audio = await sl_media.observe(db, s, keybox(connector), action, args, p, data, sl=sl)
+        if not audio:
+            return result(
+                "unknown",
+                "group_voice_unverified",
+                "未取得可核实的音频，仍可能已发到群里。请勿补发。",
+            )
+        return result(
+            "submitted",
+            "group_voice_resource",
+            "已取得朗读音频，可能已发到群里。没有可核验或撤回的消息号，请勿补发。",
+            data=audio,
+        )
+    if (
+        not sl
+        and action == sl_media.SEND
+        and isinstance(data, dict)
+        and type(data.get("message_id")) is int
+        and data["message_id"] == 0
+    ):
+        return result(
+            "submitted",
+            "group_voice_no_receipt",
+            "平台已受理群朗读，返回占位号，无法核对或撤回，请勿补发。",
         )
     if sl and action == sl_streams.DOWNLOAD:
         if await connector.verified_recovery_receiver(refresh=True) != receiver:

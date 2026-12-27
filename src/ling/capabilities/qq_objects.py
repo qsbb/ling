@@ -121,8 +121,8 @@ async def parameters(
         return await qq_flash.parameters(db, c, s, action, args, sl=sl)
     if sl and action in streams.CONTRACTS:
         return await streams.parameters(db, c, s, action, args)
-    if types.get("snowluma") and action in media.CONTRACTS:
-        return await media.parameters(db, c, s, action, args)
+    if action in media.GROUP_VOICE or (sl and action in media.CONTRACTS):
+        return await media.parameters(db, c, s, action, args, sl=sl)
     if types.get("snowluma") and action in albums.CONTRACTS:
         return await albums.parameters(db, c, s, action, args)
     if types.get("snowluma") and action in files.CONTRACTS:

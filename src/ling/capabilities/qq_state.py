@@ -266,7 +266,7 @@ async def describe_review_refs(
                         f"群 {row.target} · 相册 {value['album']} · {kind} {value['name']}"
                         + (f" · 上传时间 {value['time']}" if value.get("time") else "")
                     )
-                elif row.kind == "sl_voice":
+                elif row.kind in {"sl_voice", "nc_voice"}:
                     result[label] = f"群 {row.target} · 朗读音色 · {value['name']}"
                 elif row.kind in {"sl_fileset", "sl_owned_set", "nc_fileset"}:
                     result[label] = "闪传文件集 · " + (value["label"] or "名称未提供")

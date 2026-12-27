@@ -518,6 +518,15 @@ async def test_all_noncompound_canonical_routes_emit_typed_native_payload(
                 example = {"message_id": "54321"}
             if a != "get_group_member_info":
                 res[a] = example
+            if a in {"get_ai_record", "send_group_ai_record"}:
+                res["get_ai_characters"] = [
+                    {
+                        "type": "日常",
+                        "characters": [{"character_id": "synthetic", "character_name": "明亮"}],
+                    }
+                ]
+                voices = await run("qq_get_ai_characters", {})
+                args = {"voice_ref": voices["data"]["voices"][0]["voice_ref"], "text": "示例"}
             if a == "get_flash_file_url":
                 res["get_flash_file_list"] = {
                     "result": 0,

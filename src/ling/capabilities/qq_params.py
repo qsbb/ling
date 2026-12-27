@@ -404,8 +404,8 @@ def plan_schema(action: str, types: dict[str, Any], tool_id: str) -> dict[str, A
         return qq_flash.schema(action, sl=bool(types.get("snowluma")))
     if types.get("snowluma") and action in streams.CONTRACTS:
         return streams.schema(action)
-    if types.get("snowluma") and action in media.CONTRACTS:
-        return media.schema(action)
+    if action in media.GROUP_VOICE or (types.get("snowluma") and action in media.CONTRACTS):
+        return media.schema(action, sl=bool(types.get("snowluma")))
     if types.get("snowluma") and action in albums.CONTRACTS:
         return albums.schema(action)
     if types.get("snowluma") and action in files.CONTRACTS:

@@ -538,3 +538,14 @@ def test_reject_unbound_ignored_or_ambiguous_parameters(action, params):
 )
 def test_bad_acknowledgements_do_not_become_handles_or_final_state(action, data):
     assert not sl.validate_result(action, EXAMPLES[action][0], data)
+
+
+def test_voice_synthesis_is_a_potential_group_publication_on_both_vendors():
+    from ling.capabilities.qq_catalog import row_for
+
+    for name in ("qq_get_ai_record", "qq_send_group_ai_record"):
+        row = row_for(name)
+        assert row["requires_confirmation"] and row["effect"] == "external_write"
+        assert row["retry"] == "never_repeat_without_evidence"
+        assert "4.18.42" in row["versions"] and sl.VERSION in row["versions"]
+    assert row_for("qq_get_ai_characters")["effect"] == "read_only"
