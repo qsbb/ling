@@ -76,6 +76,39 @@ async def test_older_facts_are_findable_but_not_a_substitute_for_current_ones(lo
             assert "明溪工坊" not in prompt and "听潮馆" not in prompt
 
 
+async def test_private_recall_preview_matches_personal_fact_time_and_window(logged_in):
+    env = logged_in
+    window, other = await _window(env), await _window(env)
+    cutoff = datetime.now(UTC) - timedelta(days=3)
+    async with session_scope() as db:
+        db.add_all([
+            _fact(env, "then", "我在听潮馆工作", slot="works_at", valid_until=cutoff, source_window_id=window),
+            _fact(env, "now", "我在明溪工坊工作", slot="works_at", valid_from=cutoff, source_window_id=window),
+            _fact(env, "elsewhere", "我在荷叶社工作", slot="works_at", valid_until=cutoff, source_window_id=other),
+        ])
+
+    async def preview(question, **options):
+        response = await env.client.post("/v1/memory/recall-debug", json={"query": question, **options})
+        assert response.status_code == 200, response.text
+        return response.json()
+
+    current = "我现在在哪儿上班？"
+    earlier = "我当年在哪上班？"
+    for question in (current, earlier, "换工作之前，我的单位叫什么？"):
+        past = question != current
+        prompt = await _ask(env, window, question)
+        result = await preview(question, window_id=window)
+        assert result["history_mode"] == past
+        assert result["strategy"] == ("past_fact" if past else "current_fact")
+        assert [hit["memory_id"] for hit in result["hits"]] == ["then" if past else "now"]
+        assert result["hits"][0]["text"] in prompt and "荷叶社" not in prompt
+
+    forced = await preview(current, window_id=window, include_history=True)
+    assert forced["history_mode"] and [hit["memory_id"] for hit in forced["hits"]] == ["then"]
+    aggregate = await preview(earlier)
+    assert not aggregate["history_mode"] and aggregate["strategy"] != "past_fact"
+
+
 async def test_unstructured_questions_keep_their_original_evidence(logged_in):
     env = logged_in
     window = await _window(env)

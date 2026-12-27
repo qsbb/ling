@@ -159,7 +159,7 @@ async def memory_recall_debug(
 ) -> dict:
     from ling.domains.audience import AudienceSnapshot, visibility_set
     from ling.domains.memory.archive_gists import choose, destinations
-    from ling.domains.memory.recall_query import current_fact_slot
+    from ling.domains.memory.recall_query import personal_fact_question
 
     response.headers["Cache-Control"] = "private, no-store"
     allowed = {Visibility.group_scope, Visibility.public}
@@ -184,12 +184,13 @@ async def memory_recall_debug(
     }
     secrets = {key: await config.read_secret(key) for key in provider_ids}
     service = MemoryService(session, config=effective, policy=effective.memory, secret_reader=secrets.get)
-    history = body.include_history or wants_history(body.query)
+    fact_request = personal_fact_question(body.query) if audience else None
+    history = body.include_history or (fact_request.past if fact_request else wants_history(body.query))
     result = await service.recall(
         subject_id=auth.user.subject_id, query=body.query, visibility_allow=allowed,
         source_filter=None if audience else lambda row: row.source_visibility in allowed,
         trace_window_id=body.window_id, audience=audience,
-        fact_slot=current_fact_slot(body.query) if audience else None,
+        fact_slot=fact_request.slot if fact_request else None,
         include_history=history, limit=limit, record_log=False, include_merged_subjects=False,
     )
     conflicting_ids = find_conflicting_hit_ids(result.hits)
