@@ -35,7 +35,7 @@
   padding: 0 8px;
   border-radius: 9px;
   color: var(--ink-soft);
-  background: rgba(38, 34, 29, 0.07);
+  background: var(--paper-sunken);
   letter-spacing: 0.02em;
 }
 
@@ -113,15 +113,15 @@
   min-height: 32px;
   padding: 0 14px;
   border-radius: 999px;
-  border: 1px solid rgba(38, 34, 29, 0.18);
-  background: #fff;
+  border: 1px solid var(--line-strong);
+  background: var(--control-bg);
   color: var(--ink);
   font-size: 13px;
   cursor: pointer;
 }
 
 .voice-message__toggle:hover {
-  border-color: rgba(38, 34, 29, 0.32);
+  border-color: var(--accent);
 }
 
 .voice-message__toggle:focus-visible {
@@ -145,7 +145,7 @@
   margin: 0;
   font-size: 12px;
   line-height: 1.6;
-  color: #96452f;
+  color: var(--danger);
   text-wrap: pretty;
 }
 

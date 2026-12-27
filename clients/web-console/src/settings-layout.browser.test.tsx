@@ -1227,6 +1227,36 @@ describe('侧栏外观', () => {
         ]);
         expect(paper).toBeTruthy();
         expect(bar).toBe(paper);
+        const textContrast = await root.evaluate(element => {
+          const style = getComputedStyle(element);
+          const context = document.createElement('canvas').getContext('2d')!;
+          function luminance(token: string) {
+            const color = style.getPropertyValue(token).trim();
+            if (!CSS.supports('color', color)) throw new Error(token + ' 缺少有效颜色');
+            context.fillStyle = color;
+            context.fillRect(0, 0, 1, 1);
+            const [r, g, b] = Array.from(context.getImageData(0, 0, 1, 1).data, value => {
+              const c = value / 255;
+              return c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4;
+            });
+            return 0.2126 * r! + 0.7152 * g! + 0.0722 * b!;
+          }
+          function contrast(fg: string, bg: string) {
+            const a = luminance(fg);
+            const b = luminance(bg);
+            return (Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05);
+          }
+          return {
+            基础文字: contrast('--ink', '--paper'),
+            辅助文字: contrast('--ink-faint', '--paper-sunken'),
+            消息时间: contrast('--ink-faint', '--user-bubble'),
+            选中项: contrast('--accent', '--accent-soft'),
+            主按钮: contrast('--accent-ink', '--accent'),
+          };
+        });
+        for (const [usage, ratio] of Object.entries(textContrast)) {
+          expect(ratio, [mode, palette, usage].join(' · ')).toBeGreaterThanOrEqual(4.5);
+        }
         colors.add(paper!);
       }
     }

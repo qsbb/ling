@@ -75,16 +75,6 @@
   margin-top: 3px;
 }
 
-.message--grouped .message__time {
-  opacity: 0.58;
-  transition: opacity 0.15s ease;
-}
-
-.message--grouped:hover .message__time,
-.message--grouped:focus-within .message__time {
-  opacity: 1;
-}
-
 /* ------------------------------------------------------------ 紧凑密度模式 */
 
 .messages__list--compact {

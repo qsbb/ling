@@ -139,7 +139,7 @@
   flex: 1 1 0;
 }
 
-/* 36px 圆角头像：暖纸低饱和色阶，网页会话用淡橄榄印记。 */
+/* 会话列表中的头像保持固定大小。 */
 .session__avatar {
   width: 36px;
   height: 36px;
@@ -152,22 +152,7 @@
   font-size: 14px;
   font-weight: 500;
   line-height: 1;
-  color: #fbf8f1;
-  background: #b6a992;
-  border: 1px solid transparent;
   user-select: none;
-}
-
-.session__avatar[data-tone='1'] {
-  background: #a89a86;
-}
-
-.session__avatar[data-tone='2'] {
-  background: #9da58f;
-}
-
-.session__avatar[data-tone='3'] {
-  background: #b3a08c;
 }
 
 .session__avatar[data-avatar-kind='web'] {
@@ -225,15 +210,14 @@
 }
 
 .session__channel[data-kind='group'] {
-  color: #6b5a3c;
-  border-color: #ddd0b6;
-  background: rgba(255, 252, 240, 0.75);
+  color: var(--accent);
+  border-color: color-mix(in srgb, var(--accent) 35%, var(--line));
+  background: var(--accent-soft);
 }
 
 .session__channel[data-kind='private'] {
-  color: #4f5f52;
-  border-color: #ccd6c8;
-  background: rgba(246, 251, 244, 0.75);
+  color: var(--ink-soft);
+  background: var(--paper-elevated);
 }
 
 .session__time {
@@ -556,41 +540,6 @@
   background: var(--accent-soft);
   border-color: color-mix(in srgb, var(--accent) 48%, var(--line));
   color: var(--ink);
-}
-
-:root[data-theme='dark'] .session__avatar {
-  color: #f6f2e8;
-  background: #6c6252;
-}
-
-:root[data-theme='dark'] .session__avatar[data-tone='1'] {
-  background: #5f584d;
-}
-
-:root[data-theme='dark'] .session__avatar[data-tone='2'] {
-  background: #5c6652;
-}
-
-:root[data-theme='dark'] .session__avatar[data-tone='3'] {
-  background: #6d5d50;
-}
-
-:root[data-theme='dark'] .session__avatar[data-avatar-kind='web'] {
-  background: var(--accent-soft);
-  border-color: color-mix(in srgb, var(--accent) 44%, var(--line));
-  color: var(--accent);
-}
-
-:root[data-theme='dark'] .session__channel[data-kind='group'] {
-  color: #e0bf78;
-  border-color: rgba(224, 191, 120, 0.34);
-  background: rgba(224, 191, 120, 0.1);
-}
-
-:root[data-theme='dark'] .session__channel[data-kind='private'] {
-  color: #b7cca3;
-  border-color: rgba(149, 173, 126, 0.34);
-  background: rgba(149, 173, 126, 0.12);
 }
 
 :root[data-theme='dark'] .session__more:hover,

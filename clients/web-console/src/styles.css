@@ -1269,15 +1269,15 @@ button {
   height: 36px;
   padding: 0 12px;
   border-radius: 999px;
-  border: 1px solid #d5c7ae;
-  background: #f6efdf;
+  border: 1px solid color-mix(in srgb, var(--warn) 36%, var(--line));
+  background: var(--warn-soft);
   color: var(--warn);
   font-size: 12.5px;
   flex: none;
 }
 
 .composer__stop:hover:not(:disabled) {
-  background: #f1e6cd;
+  background: color-mix(in srgb, var(--warn) 10%, var(--warn-soft));
 }
 
 .composer__hint {
@@ -3207,27 +3207,23 @@ button {
   text-overflow: ellipsis;
 }
 
-/* 成员头像：名字首字 + 稳定色号；她的头像沿用暖色底 */
+/* 会话列表与消息气泡使用相同的头像色号。 */
 .message__avatar--member {
   font-family: var(--font-serif);
   font-size: 11px;
   line-height: 1;
-  color: #fbf8f1;
-  border-color: transparent;
-  background: #b6a992;
 }
 
-.message__avatar--member[data-tone='1'] {
-  background: #a89a86;
+:is(.message__avatar--member, .session__avatar) {
+  --avatar-tone: var(--accent);
+  color: var(--ink);
+  background: color-mix(in srgb, var(--avatar-tone) 17%, var(--paper-elevated));
+  border: 1px solid color-mix(in srgb, var(--avatar-tone) 24%, var(--line));
 }
 
-.message__avatar--member[data-tone='2'] {
-  background: #9da58f;
-}
-
-.message__avatar--member[data-tone='3'] {
-  background: #b3a08c;
-}
+:is(.message__avatar--member, .session__avatar)[data-tone='1'] { --avatar-tone: var(--warn); }
+:is(.message__avatar--member, .session__avatar)[data-tone='2'] { --avatar-tone: var(--ok); }
+:is(.message__avatar--member, .session__avatar)[data-tone='3'] { --avatar-tone: var(--danger); }
 
 /*
  * 群成员 / 对方的泡泡比她的暗一档（与 `.message--inbound .message__bubble`
@@ -3631,11 +3627,11 @@ button {
 
 /* 夜间模式 */
 :root[data-theme='dark'] {
-  --ok: #78c28a;
+  --ok: #85d19d;
   --ok-soft: rgba(120, 194, 138, 0.14);
   --warn: #e0a85c;
   --warn-soft: rgba(224, 168, 92, 0.15);
-  --danger: #e07b72;
+  --danger: #ff978d;
   --danger-soft: rgba(224, 123, 114, 0.15);
   --shadow-soft: 0 10px 30px rgba(0, 0, 0, 0.42);
   --shadow-card: 0 2px 5px rgb(0 0 0 / 12%);

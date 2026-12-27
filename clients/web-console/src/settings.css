@@ -548,7 +548,7 @@
 .estop-bar__btn--release {
   background: var(--accent, #6a7258);
   border: 1px solid var(--accent, #6a7258);
-  color: #fcfaf6;
+  color: var(--accent-ink);
 }
 
 .estop-bar__btn--release:hover:not(:disabled) {
