@@ -87,6 +87,8 @@ async def _objects(db: AsyncSession, subject: str, focus: Gist | None) -> dict[s
 
 
 def _group(items: list[Pair], labels: dict[str, dict[str, str]], focus: Gist | None) -> list[Link]:
+    from ling.domains.memory.graph import MAX_TOPIC_EVENTS
+
     # Index the events once. A popular topic is one group, not a complete graph.
     buckets: dict[tuple[str, str, str], list[Pair]] = defaultdict(list)
     names: dict[str, str] = {}
@@ -114,6 +116,10 @@ def _group(items: list[Pair], labels: dict[str, dict[str, str]], focus: Gist | N
                 local.append((event, batch))
         for subset in scopes.values():
             pairs = subset + local
+            # A common phrase in thousands of boilerplate summaries cannot
+            # distinguish the stories. Reuse the graph's topical cluster size.
+            if reason == "topic" and len(pairs) > MAX_TOPIC_EVENTS:
+                continue
             ids = frozenset(e.id for e, _ in pairs)
             if (focus and focus.id not in ids) or len({b.id for _, b in pairs}) < 2:
                 continue

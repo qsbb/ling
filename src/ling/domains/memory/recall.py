@@ -781,7 +781,9 @@ async def _gist_hits(
                 select(Batch.id, Batch.window_id, Batch.visibility, Batch.kind, Batch.message_ids)
                 .where(*batch_filters).cte("gist_readable_batches").prefix_with("MATERIALIZED")
             )
-            batch_filters = (Gist.batch_id.in_(select(readable.c.id)),)
+            # Keep membership a boolean projection. A semi-join here can
+            # scan every readable id once for each summary before text ranking.
+            batch_filters = (Gist.batch_id.in_(select(readable.c.id)).is_(True),)
             cues = citation_matches(audience.window_id, readable, event_filters, terms, cue)
     query_rows = (
         select(Gist, Batch).join(Batch, Batch.id == Gist.batch_id)

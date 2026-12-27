@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 
 from sqlalchemy import String, and_, any_, bindparam, delete, func, or_, select
-from sqlalchemy.dialects.postgresql import ARRAY, array
+from sqlalchemy.dialects.postgresql import ARRAY
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ling.domains.memory.gist_store import MAX_SOURCE_LENGTH, TOPIC, enqueue, withdraw_shares
@@ -151,13 +151,14 @@ def is_covered(subject: str, dest: Destination | None = None, model_ref: str | N
             *_unfinished(subject), Batch.window_id == dest.window.id,
             Batch.basis["model_ref"].as_string().is_distinct_from(model_ref),
         ))
-    return select(Batch.id).where(
-        Batch.subject_id == subject, Batch.kind == "archive", Batch.import_ids.contains(array([MemoryRow.id])),
-        *current,
-    ).correlate(MemoryRow).exists() | select(MemoryGistDecision.event_id).where(
+    # Resolve the subject's sources once. A correlated array containment
+    # re-scans whole batches once per imported record on a freshly loaded DB.
+    covered = select(func.unnest(Batch.import_ids)).where(
+        Batch.subject_id == subject, Batch.kind == "archive", *current,
+    ).correlate(None).union_all(select(func.unnest(MemoryGistDecision.sources)).where(
         MemoryGistDecision.subject_id == subject, MemoryGistDecision.action != "ungroup",
-        MemoryRow.id == any_(MemoryGistDecision.sources),
-    ).correlate(MemoryRow).exists()
+    ).correlate(None))
+    return MemoryRow.id.in_(covered).is_(True)
 
 
 def candidates(subject: str, policy: MemoryPolicy, at: datetime, dest: Destination | None = None):

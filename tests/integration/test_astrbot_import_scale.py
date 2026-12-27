@@ -135,3 +135,64 @@ async def test_group_archive_cold_replay_and_analyzed_library(logged_in: TestEnv
             await session.execute(text(f"ANALYZE {table}"))
     assert (await post("128 analyzed", small, "preview"))["accepted"] == 128
     await check_replay("analyzed replay")
+
+
+async def test_private_summaries_recall_rare_cues_without_linking_boilerplate(logged_in: TestEnv, monkeypatch) -> None:
+    """A full LivingMemory export contains repeated templates and a few useful anchors."""
+    from datetime import timedelta
+
+    from sqlalchemy import update
+
+    from ling import worker
+    from ling.infra.models import Message, OutboxEvent, utcnow
+    from tests.integration.test_archive_gists import EARLY, GRAPH, HISTORY
+    from tests.integration.test_astrbot_archives import _commit, _lm, _lm_row, _preview
+    from tests.integration.test_memory_gist_retrieval import render
+    from tests.integration.test_memory_gists import GIST, consolidate
+
+    env, count = logged_in, 5_000
+    await _bind(env)
+    window = await consolidate(env, monkeypatch)
+    async with session_scope() as db:
+        await db.execute(update(Message).values(created_at=Message.created_at - timedelta(days=7)))
+
+    def record(i: int) -> dict:
+        stamp = (utcnow() - timedelta(minutes=count - i, days=23)).isoformat()
+        body = f"记下一件小事，给窗台上的小花浇水。编号{i}。"
+        if i == 0:
+            body = EARLY
+        if i == 1:
+            body = "记下一件小事，拍摄了白头鹎展翅的照片，第一次用手动对焦。"
+        return _lm_row(i + 1, body, storage_created_at=stamp, metadata={"status": "active", "create_time": stamp})
+
+    data = _lm(*(record(i) for i in range(count)))
+    preview = await _preview(env, data)
+    assert preview["accepted"] == count and preview["window_id"] == window
+    receipt = await _commit(env, data, preview)
+    assert receipt["queued"] == count
+    replay = await _preview(env, data)
+    assert replay["duplicates"] == count and not replay["confirmation_token"]
+    async with session_scope() as db:
+        tasks = list(await db.scalars(select(OutboxEvent.payload).where(
+            OutboxEvent.payload["imports"].is_not(None),
+        )))
+    for task in tasks:
+        await worker.handle_memory_gist(task)
+    async with session_scope() as db:
+        for table in ("memories", "memory_gists", "memory_gist_batches"):
+            await db.execute(text(f"ANALYZE {table}"))
+    assert (await env.client.get(HISTORY)).json()["imports"]["covered"] == count
+    for question, expected in (
+        ("还记得银杏树下的蓝色铅笔吗？", [EARLY, GIST]),
+        ("还记得那次拍摄白头鹎展翅的照片吗？", ["手动对焦"]),
+    ):
+        result, prompt = await render(env, window, question)
+        print("IMPORT-SCALE private recall ms", round(result.meta["recall_ms"]))
+        assert all(term in prompt for term in expected) and "浇水" not in prompt
+    graph = (await env.client.get(GRAPH, params={"part": "events", "limit": 100})).json()
+    assert graph["total_events"] == count + 1
+    [theme] = (await env.client.get(GRAPH, params={"part": "themes"})).json()["themes"]
+    assert theme["summary"] == "旧书店"
+    [story] = (await env.client.get("/v1/memory/gists", params={"q": "白头鹎"})).json()["items"]
+    result = await env.client.get(f"/v1/memory/gists/{story['id']}", params={"revision": story["revision"]})
+    assert result.status_code == 200 and not result.json().get("related")
