@@ -15,7 +15,7 @@ from typing import Any
 from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from ling.domains.memory.extract import SLOT_TEMPLATES
+from ling.domains.memory.extract import SLOT_TEMPLATES, WORK_ACTIVITY_PATTERN
 from ling.domains.memory.purge import has_open_purge
 from ling.domains.memory.service import is_single_value
 from ling.infra.models import MemoryRow
@@ -59,8 +59,11 @@ def _compile_slot_patterns() -> list[tuple[str, re.Pattern[str]]]:
             continue
         prefix, suffix = template.split("{0}", 1)
         prefix_core = prefix.rstrip()
-        suffix_core = suffix.lstrip()
-        pattern_str = f"^{re.escape(prefix_core)}\\s*(.+?)\\s*{re.escape(suffix_core)}$"
+        ending = rf"\s*{re.escape(suffix.lstrip())}"
+        if slot == "works_at":
+            # Both legacy and verb-specific labels compare the place alone.
+            ending = rf"(?:{ending}| (?:{WORK_ACTIVITY_PATTERN}))"
+        pattern_str = rf"^{re.escape(prefix_core)}\s*(.+?){ending}$"
         compiled.append((len(prefix_core), slot, re.compile(pattern_str)))
     compiled.sort(key=lambda item: (-item[0], item[1]))
     return [(slot, pat) for _, slot, pat in compiled]

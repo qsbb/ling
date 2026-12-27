@@ -523,7 +523,8 @@ async def _project_facts(
         )
         projection = f"{CURRENT_FACT_PREFIX}{slot}:{hashlib.sha256(repr(basis).encode()).hexdigest()}"
         projected[ident] = replace(
-            hit, text=Candidate(slot, value).text(), source_event_ids=[f"message:{message_id}", projection],
+            hit, text=Candidate(slot, value).text(source_text=text),
+            source_event_ids=[f"message:{message_id}", projection],
         )
     return projected
 

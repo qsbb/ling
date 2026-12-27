@@ -430,3 +430,20 @@ async def test_p2_c6_resolve_conflict_actions_and_ownership() -> None:
             target_memory_ids=["mem_g", "mem_other_subject"], now=now,
         )
     assert r_g.retracted is False
+
+
+@pytest.mark.parametrize("slot", [None, "works_at"])
+@pytest.mark.parametrize("activity", ["工作", "上班", "学习", "上学", "读书"])
+def test_activity_labels_keep_the_workplace_as_the_conflict_key(slot, activity):
+    legacy = _hit("old", "用户在 松影学院 工作/学习", fact_slot=slot)
+    same = _hit("same", f"用户在 松影学院 {activity}", fact_slot=slot)
+    other = _hit("other", f"用户在 听潮书院 {activity}", fact_slot=slot)
+    assert find_conflicting_hit_ids([legacy, same]) == set()
+    assert find_conflicting_hit_ids([legacy, other]) == {"old", "other"}
+    assert find_conflicting_hit_ids([same, other]) == {"same", "other"}
+
+
+def test_activity_in_free_prose_is_not_a_workplace_assertion():
+    assert not find_conflicting_hit_ids([
+        _hit("prose", "用户在认真工作"), _hit("job", "用户在 松影学院 工作/学习"),
+    ])

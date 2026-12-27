@@ -1074,7 +1074,7 @@ async def handle_memory_extract(payload: dict) -> None:
                 MemoryProposal(
                     proposal_id=f"auto:{turn_id}:{cand.slot}",
                     kind="assertion",
-                    text=cand.text(),
+                    text=cand.text(source_text=source_text),
                     origin=Origin.user_statement,
                     source_event_ids=source_ids,
                     visibility=Visibility(source_visibility),

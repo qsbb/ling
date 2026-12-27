@@ -99,6 +99,16 @@ _PAST = re.compile(r"^(?:我)?(?:以前|曾经|过去|原来)")
 FactOperation = Literal["assert", "change", "correct", "historical"]
 
 
+# The slot covers work and study. Keep the original verb only when the entire
+# assertion names this exact place; never copy surrounding private prose.
+WORK_ACTIVITY_PATTERN = r"工作|上班|上学|读书|学习"
+_WORK_STATEMENT = re.compile(
+    rf"(?:(?:{_CORRECTION.pattern})\s*[,，。:：]\s*)?"
+    r"我\s*(?:现在|目前|如今|已经)?在(?P<place>[^，,。！？!?；;\n]+?)"
+    rf"(?P<activity>{WORK_ACTIVITY_PATTERN})了?[。！!.]?"
+)
+
+
 def fact_operation(candidate: Candidate, user_text: str) -> FactOperation:
     clause = _value_clause(candidate.value, user_text).strip()
     if _CORRECTION.search(user_text):
@@ -133,7 +143,11 @@ class Candidate:
     # 模型给的可审计短理由（**不参与判定**，只留档）
     reason: str = ""
 
-    def text(self) -> str:
+    def text(self, *, source_text: str = "") -> str:
+        if self.slot == "works_at" and self.attribution == "user":
+            statement = _WORK_STATEMENT.fullmatch(source_text.strip())
+            if statement and statement["place"].strip() == self.value:
+                return f"用户在 {self.value} {statement['activity']}"
         return SLOT_TEMPLATES.get(self.slot, "用户提到 {0}").format(self.value)
 
 

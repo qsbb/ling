@@ -367,3 +367,32 @@ def test_relative_and_direct_preferences_use_different_grounds() -> None:
     assert not reported.accepted
     assert confirmed.accepted == [candidate]
     assert not gate(invalid_role, user_text="我喜欢猫").accepted
+
+
+@pytest.mark.parametrize("statement,activity", [
+    ("我在晴川印社工作。", "工作"),
+    ("上次我说错了，我在晴川印社上班。", "上班"),
+    ("我目前在 晴川印社 上学。", "上学"),
+    ("更正一下：我在晴川印社读书", "读书"),
+    ("我在晴川印社学习。", "学习"),
+])
+def test_workplace_keeps_only_the_activity_attested_by_the_user(statement, activity):
+    fact = Candidate("works_at", "晴川印社", reason="我猜是实习")
+    assert fact.text(source_text=statement) == f"用户在 晴川印社 {activity}"
+
+
+@pytest.mark.parametrize("statement", [
+    "我在晴川印社。", "我在晴川印社工作？", "我在晴川印社工作还是上学？",
+    "我以前在晴川印社工作。", "我不在晴川印社工作。", "我在晴川印社不工作。",
+    "同事说，我在晴川印社上学。", "我朋友在晴川印社读书。", "我打算在晴川印社工作。",
+    "我在晴川印社分店工作。", "我在晴川印社上班，才怪。", "如果我在晴川印社上班。",
+    "我在晴川印社工作，也在晴川印社学习。", "我在晴川印社工作的朋友。",
+])
+def test_workplace_does_not_infer_an_activity_from_an_ambiguous_source(statement):
+    fact = Candidate("works_at", "晴川印社", reason="工作")
+    assert fact.text(source_text=statement) == fact.text()
+
+
+def test_workplace_does_not_treat_a_third_party_as_the_speaker():
+    fact = Candidate("works_at", "晴川印社", attribution="third_party")
+    assert fact.text(source_text="我在晴川印社工作。") == fact.text()

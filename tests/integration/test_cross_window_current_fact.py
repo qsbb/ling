@@ -383,3 +383,34 @@ async def test_local_and_projected_pets_keep_their_own_source_rules(logged_in):
     text = await recall_current_fact({"slot": "has_pet"}, audience=audience, context_sources=new)
     assert "异窗花猫" not in text and "本窗小狗" in text
     assert new == {f"message:{direct}"}
+
+
+async def test_job_correction_keeps_the_stated_activity_without_borrowing_the_conversation(
+    logged_in, monkeypatch,
+):
+    env = logged_in
+    provider = ScriptedProvider(_reply)
+    install_provider(env, provider)
+    monkeypatch.setattr(worker, "_MEMORY_ROUTER", None)
+    monkeypatch.setattr(worker, "get_settings", lambda: env.settings)
+    await qq._consent(env, "memory.cross_device")
+    source, dest = await new_window(env), await new_window(env)
+    for index, words in enumerate(("我在晴川印社工作。", "上次我说错了，我在春晖学院上学。")):
+        response = await env.client.post(
+            f"/v1/sessions/{source}/turns", json={"client_turn_id": str(index), "text": words},
+        )
+        assert response.is_success
+        assert await worker.drain_outbox(only_topic="memory.extract") == 1
+    async with independent_session_scope() as session:
+        jobs = {r.value: r for r in await session.scalars(select(MemoryRow).filter_by(slot="works_at"))}
+        assert jobs["晴川印社"].text == "用户在 晴川印社 工作"
+        assert jobs["晴川印社"].retracted and jobs["春晖学院"].text == "用户在 春晖学院 上学"
+        # Reproject a legacy generic label using the verified message, never raw memory prose.
+        jobs["春晖学院"].text = "用户在 春晖学院 工作/学习，私聊补记晚钟。"
+
+    audience = await _snapshot(env, dest)
+    current = await recall_current_fact({"slot": "works_at"}, audience=audience)
+    assert "用户在 春晖学院 上学" in current
+    assert all(mark not in current for mark in ("晴川印社", "工作/学习", "晚钟", "说错了"))
+    await qq._consent(env, "memory.cross_device", granted=False)
+    assert "春晖学院" not in await recall_current_fact({"slot": "works_at"}, audience=audience)
