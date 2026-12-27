@@ -469,3 +469,49 @@ it('找不到分 P 时只提供重选，明确选中前不能提交', async () =
     expect([...invalid, ...errors]).toEqual([]);
   } finally { await page.close(); }
 }, 25_000);
+
+it('公开热门由她选择打开，邀请和翻页都不替她读作品', async () => {
+  const page = await browser.newPage({ viewport: { width: 320, height: 804 }, reducedMotion: 'reduce' });
+  try {
+    const errors = await fixture(page);
+    const home: Overview = videoHome('bilibili');
+    const posts: unknown[] = [];
+    page.setDefaultTimeout(4800);
+    await page.route('**/v1/media/videos/bilibili**', route => {
+      const req = route.request();
+      if (req.method() === 'GET') return route.fulfill({json: home});
+      const body = req.postDataJSON();
+      posts.push(body);
+      if (body.action === 'end' && home.session) {
+        home.last_session = { ...home.session, stage: 'ended', reason: '你结束了本轮' };
+        home.session = null;
+        return route.fulfill({json: home.last_session});
+      }
+      home.session = { id: 'round', version: 0, state: 'running', stage: 'choosing', reason: '', current: null,
+        count: 0, manual: false, not_before: null, items: [], popular: { page: body.popular_page, remaining: 12, more: true }};
+      return route.fulfill({json: home.session});
+    });
+    await page.goto(origin + '/dashboard?view=apps&app=bilibili');
+    const app = page.locator('.video-app');
+    const browse = app.getByRole('button', {name:'请她逛热门'});
+    await browse.waitFor();
+    expect(posts).toEqual([]);
+    await layout(page);
+    await browse.press('Enter');
+    await app.getByText('公开热门 · 第 1 页').waitFor();
+    await app.getByText('还有 12 条可以选择。').waitFor();
+    await app.getByText('本次已确认 0 批').waitFor();
+    expect(posts).toEqual([{request_id: expect.any(String), replay: false, popular_page: 1}]);
+    await layout(page);
+    await picture(page, 'video-popular-320');
+    await app.getByText('结束这次').click();
+    await app.getByText('邀她逛热门第 2 页').click();
+    await app.getByText('公开热门 · 第 2 页').waitFor();
+    expect(posts.at(-1)).toEqual({request_id: expect.any(String), replay: false, popular_page: 2});
+    home.capabilities.search = false;
+    await app.getByText('结束这次').click();
+    await app.getByText(/搜索已关/).waitFor();
+    expect(await app.getByRole('button', { name: /逛热门/ }).count()).toBe(0);
+    expect(errors).toEqual([]);
+  } finally { await page.close(); }
+}, 25_000);

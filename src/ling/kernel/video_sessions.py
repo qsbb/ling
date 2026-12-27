@@ -20,7 +20,7 @@ from ling.infra.models import ActivityRow, IdempotencyKey, LiveSessionRow, User
 from ling.infra.security import new_id
 from ling.infra.video_library import VideoItem
 from ling.kernel import activity_continuity as continuity
-from ling.kernel import video_reading
+from ling.kernel import video_popular, video_reading
 from ling.settings.user_preferences import owner_subject_id
 
 KIND = "video_browse"
@@ -165,13 +165,15 @@ async def offer(db, settings, config) -> list[str]:
         names.append("bilibili")
     if "douyin" in platforms and await clip_consent(db, owner, config):
         names.append("douyin")
+    if video_popular.enabled(settings, config):
+        names.append(video_popular.SOURCE)
     return names
 
 
 async def begin(
     db: AsyncSession, *, actor: str, subject: str, platform: str, now: datetime,
     item_id: str | None = None, request_id: str | None = None, replay: bool = False,
-    independent: ActivityRow | None = None, start_sec: int | None = None,
+    independent: ActivityRow | None = None, start_sec: int | None = None, popular_page: int | None = None,
 ) -> ActivityRow:
     await library.lock_shelf(db, actor)
     key = sha256(f"{actor}:{subject}:{request_id}".encode()).hexdigest()
@@ -181,16 +183,24 @@ async def begin(
         ))
         if prior and prior.result_ref:
             old = await db.get(ActivityRow, prior.result_ref)
-            if old and is_session(old) and old.checkpoint[KEY].get("requested_start") == start_sec and (
-                old.checkpoint[KEY]["platform"], old.checkpoint[KEY]["requested"], old.checkpoint[KEY]["replay"]
-            ) == (platform, item_id, replay):
+            original = old.checkpoint[KEY] if old and is_session(old) else {}
+            if old and original and (
+                original["platform"], original["requested"], original["replay"], original.get("requested_start"),
+                original.get("popular", {}).get("page"),
+            ) == (platform, item_id, replay, start_sec, popular_page):
                 return old
             raise library.ShelfChanged("邀请已经处理，请刷新")
     current = await active(db, actor)
     if current:
         raise library.ShelfChanged("已有一轮视频浏览，结束后可以重新邀请")
-    choices = await candidates(db, actor, subject, platform, item_id=item_id, replay=replay, start_sec=start_sec)
-    if not choices:
+    if popular_page is not None and (
+        platform != "bilibili" or item_id or replay or start_sec is not None or popular_page < 1
+    ):
+        raise library.ShelfChanged("热门浏览不能混用指定的作品或起点")
+    choices = [] if popular_page else await candidates(
+        db, actor, subject, platform, item_id=item_id, replay=replay, start_sec=start_sec,
+    )
+    if not popular_page and not choices:
         raise library.ShelfChanged("还没有可看的内容，请先添加建议或选择一条片库记录")
     generation = await library.generation(db, subject)
     video = {
@@ -198,6 +208,8 @@ async def begin(
         "requested": item_id, "requested_start": start_sec, "replay": replay, "current": None, "control": 0,
         "count": 0, "stage": "queued", "reason": "", "tried": [],
     }
+    if popular_page:
+        video["popular"] = {"page": popular_page, "cards": None}
     svc = ActivityService(db, actor_id=actor)
     if independent:
         row = independent
@@ -236,6 +248,8 @@ async def pause(db, row, reason: str, now: datetime, *, manual=False, due=None) 
 async def end(db, row: ActivityRow, now: datetime, reason: str, *, cancelled: bool = False) -> None:
     video = dict(row.checkpoint[KEY])
     video.pop("claim", None)
+    if popular := video.get("popular"):
+        video["popular"] = {"page": popular["page"], "more": bool(popular.get("more")), "cards": []}
     video.update(stage="ended", reason=reason, control=video["control"] + 1)
     cp = {**row.checkpoint, "step": row.checkpoint["step"] + 1, KEY: video}
     cp.pop("resume_scheduled", None)
@@ -281,4 +295,8 @@ def summary(row: ActivityRow) -> dict:
         "stage": v["stage"], "reason": v["reason"], "current": v["current"],
         "count": v["count"], "manual": v.get("manual", False),
         "not_before": row.checkpoint.get("not_before"),
+        "popular": {
+            "page": v["popular"]["page"], "more": bool(v["popular"].get("more")),
+            "remaining": len(v["popular"]["cards"]) if v["popular"]["cards"] is not None else None,
+        } if "popular" in v else None,
     }

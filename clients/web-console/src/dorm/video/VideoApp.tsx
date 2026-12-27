@@ -39,6 +39,7 @@ function Access({ data, close }: {data: Overview; close: () => void}) {
 
 type Controls = {
   data: Overview; busy: boolean; command: (action: Control) => void; invite: (id?: string) => void;
+  browse: (page: number) => void;
   add: () => void; open: (id: string) => void;
 };
 
@@ -63,6 +64,8 @@ function Now(props: Controls & {compact?: boolean}) {
   const front = s ? current : pending[0] ?? resume ?? recent[0];
   const canRead = data.platform === 'bilibili' ? capabilities.read : capabilities.can_analyze_uploads;
   const canInvite = !s && !other && canRead && (!!pending.length || !!resume);
+  const canBrowse = !s && !other && !compact && data.platform === 'bilibili' && capabilities.search && canRead;
+  const nextPage = last?.popular?.more ? last.popular.page + 1 : 1;
   const status = s ? stages[s.stage] : other ? '她在' + platformName[other] + '有一轮浏览' :
     pending.length ? '等她挑选' : resume ? '上次看到这里' : front ? '最近看过' : '还没有观看记录';
   const entries = s ? s.items.filter(i => i.id !== current?.id) : pending.filter(i => i.id !== front?.id);
@@ -76,6 +79,11 @@ function Now(props: Controls & {compact?: boolean}) {
           <strong className="vid-status" data-running={s?.state === 'running'} aria-live="polite">{status}</strong>
           {s && <small>本次已确认 {s.count} 批</small>}
         </div>
+        {s?.popular && <div>
+          <strong>公开热门 · 第 {s.popular.page} 页</strong>
+          <p>{s.popular.remaining == null ? '由她决定要不要打开这一页。' :
+            s.popular.remaining ? '还有 ' + s.popular.remaining + ' 条可以选择。' : '这页没有更多候选。'}</p>
+        </div>}
         {front ? <div className="vid-stack">
           <div><h2>{front.title}</h2><p>{metadata(front)}</p></div>
           <Progress item={front} />
@@ -95,10 +103,15 @@ function Now(props: Controls & {compact?: boolean}) {
             {pending.length ? '请她现在看' : '邀她继续'}
           </button>}
           {!compact && !s && !other && !front && <button className="button" onClick={() => goVideo('discover')}>去发现</button>}
+          {canBrowse && <button className={canInvite ? 'button' : 'button button--primary'}
+            disabled={busy} onClick={() => props.browse(nextPage)}>
+            {nextPage === 1 ? '请她逛热门' : '邀她逛热门第 ' + nextPage + ' 页'}
+          </button>}
           {!compact && front && <button className="button" onClick={() => open(front.id)}>查看详情</button>}
           {other && <button className="button" onClick={() => navigate('/dashboard?view=apps&app=' + other)}>查看{platformName[other]}</button>}
         </div>
-        {canInvite && !compact && <p>由她决定是否看，可能产生模型费用。</p>}
+        {canBrowse ? <p>每次只邀请她浏览一页公开热门。她可以跳过或结束，选片与理解可能产生模型费用。</p> :
+          canInvite && !compact && <p>由她决定是否看，可能产生模型费用。</p>}
       </section>
       {!s && last && <div className="vid-footnote">
         <strong>上一轮</strong><p>{last.reason} · 确认 {last.count} 批</p>
@@ -181,12 +194,12 @@ export function VideoApp({ platform, expanded, expand }: {platform: Platform; ex
       if (cause instanceof ApiError && cause.status > 0 && cause.status < 500) invitation.current = undefined;
     } finally { setBusy(false); changed(); }
   }
-  function invite(id?: string, replay = false, start?: number) {
-    const key = JSON.stringify([platform, id, replay, start]);
+  function invite(id?: string, replay = false, start?: number, popularPage?: number) {
+    const key = JSON.stringify([platform, id, replay, start, popularPage]);
     if (invitation.current?.key !== key) invitation.current = { key, token: createUuid() };
     const { token } = invitation.current;
     void run(async () => {
-      await videoApi.invite(platform, token, id, replay, start);
+      await videoApi.invite(platform, token, id, replay, start, popularPage);
       invitation.current = undefined;
     }, true);
   }
@@ -202,7 +215,8 @@ export function VideoApp({ platform, expanded, expand }: {platform: Platform; ex
   const badge = bili ? (data?.capabilities.search ? '公开搜索' : '搜索已关') +
     (data?.capabilities.read ? ' · 公开读取' : ' · 读取已关') : '原站链接 · 自有素材';
   const version = data ? revision + '/' + revisionKey([...data.pending, ...data.recent, ...(data.session?.items ?? [])]) : '';
-  const controls = { data: data!, busy, command, invite, open, add };
+  const browse = (page: number) => invite(undefined, false, undefined, page);
+  const controls = { data: data!, busy, command, invite, open, add, browse };
 
   return <div ref={root} tabIndex={-1} className="video-app vid-stack" data-platform={platform} data-compact={!expanded}>
     <ErrorNote error={error} retry={changed} />

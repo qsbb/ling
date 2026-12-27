@@ -59,6 +59,7 @@ from ling.kernel import (
     life_motives,
     schedule_activity,
     solitude,
+    video_popular,
     video_sessions,
 )
 from ling.kernel import activity_continuity as continuity
@@ -136,7 +137,8 @@ def action_formats(actions: list[str], *, private_draft: bool = False) -> str:
     if "search" in actions:
         prompt += '检索时填 query，格式示例：{"action":"search","query":"要查的关键词"}。'
     if video_sessions.ACTION in actions:
-        prompt += '想看看视频建议时用 {"action":"video_library","platform":"列出的来源之一"}。'
+        prompt += ('想看看视频时用 {"action":"video_library","platform":"列出的来源之一"}。'
+                   'bilibili_popular 是一页 B 站公开热门，其他来源为本地片库。')
     if private_draft and "save_work" in actions:
         prompt += '保存私稿用 {"action":"save_work","text":"完整的 Markdown 正文"}。'
     elif "save_work" in actions:
@@ -985,7 +987,7 @@ async def step(
             sources = await video_sessions.offer(session, settings, await solitude.config(session, settings))
             if sources:
                 context["工具"].append(video_sessions.ACTION)
-                context["有待选视频的片库"] = sources
+                context["可选视频来源"] = sources
         # A rescheduled activity can have no observation yet. It is still a continuation.
         if revision and context["上一步真实结果"] is None:
             context["续接活动"] = True
@@ -1327,13 +1329,15 @@ async def step(
             owner = await owner_subject_id(session)
             platform = decision.get("platform")
             if (not owner or not isinstance(platform, str) or set(decision) != {"action", "platform"}
-                    or platform not in context.get("有待选视频的片库", []) or emergency_stopped(settings)
+                    or platform not in context.get("可选视频来源", []) or emergency_stopped(settings)
                     or not await activity_search._self_initiated(session, row, await session.get(IntentRow, row.intent_id))):
                 await svc.transition(row.id, "paused", checkpoint={**cp, "outcome": "source_changed"}, now=now)
                 return
             try:
+                popular = platform == video_popular.SOURCE
                 await video_sessions.begin(
-                    session, actor=settings.actor_id, subject=owner, platform=platform, now=now, independent=row,
+                    session, actor=settings.actor_id, subject=owner, platform="bilibili" if popular else platform,
+                    now=now, independent=row, popular_page=1 if popular else None,
                 )
             except ShelfChanged:
                 await svc.transition(row.id, "paused", checkpoint={**cp, "outcome": "source_changed"}, now=now)

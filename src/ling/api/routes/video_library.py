@@ -30,7 +30,7 @@ from ling.domains.world.bili_video import (
 )
 from ling.infra.models import ActivityRow, Window, WindowDialogueOverride, utcnow
 from ling.infra.video_library import VideoItem, VideoObservation, VideoSamples
-from ling.kernel import video_review, video_sessions
+from ling.kernel import video_popular, video_review, video_sessions
 from ling.kernel.private_practice import emergency_stopped
 from ling.kernel.video_sources import resolve
 
@@ -76,6 +76,7 @@ class Invite(Input):
     item_id: str | None = None
     replay: bool = False
     start_sec: int | None = Field(None, strict=True, ge=0)
+    popular_page: int | None = Field(None, strict=True, ge=1, le=2147483647)
 
 
 class Command(Input):
@@ -171,6 +172,10 @@ async def invite(
         raise invalid("请指定保留了起点的 B 站分集")
     if emergency_stopped(settings):
         raise forbidden("自主工具已暂停")
+    if body.popular_page is not None and (
+        platform != "bilibili" or not video_popular.enabled(settings, await config.effective())
+    ):
+        raise forbidden("浏览热门需要启用 B 站搜索与视频读取")
     subject = auth.user.subject_id
     if platform == "douyin" and not await video_sessions.clip_consent(session, subject, await config.effective()):
         raise forbidden("请在权限与隐私中核对媒体描述和外部上传授权")
@@ -178,6 +183,7 @@ async def invite(
         row = await video_sessions.begin(
             session, actor=settings.actor_id, subject=subject, platform=platform, now=utcnow(),
             item_id=body.item_id, request_id=body.request_id, replay=body.replay, start_sec=body.start_sec,
+            popular_page=body.popular_page,
         )
     return await _session_view(session, row)
 

@@ -22,7 +22,7 @@ from ling.infra.models import ActivityRow, IntentRow
 from ling.infra.security import new_id
 from ling.infra.video_library import VideoItem, VideoObservation, VideoSuggestion
 from ling.kernel import activity_continuity as continuity
-from ling.kernel import activity_reading, activity_search, video_reading
+from ling.kernel import activity_reading, activity_search, video_popular, video_reading
 from ling.kernel import video_sessions as sessions
 from ling.kernel.behavior import request_behavior
 from ling.kernel.private_practice import emergency_stopped
@@ -101,6 +101,8 @@ async def _authority(db, settings, row, now):
     if video["platform"] == "bilibili":
         if not settings.bili_watch_enabled:
             raise Changed("B 站视频读取已关闭")
+        if "popular" in video and not video_popular.enabled(settings, cfg):
+            raise Changed("B 站公开搜索已关闭，浏览热门已暂停")
     else:
         consent = await sessions.clip_consent(db, subject, cfg)
         if consent is None:
@@ -182,7 +184,7 @@ async def _claim(settings, activity_id, revision, now):
         row = await _load(db, settings, activity_id, revision, now, lock=True)
         if not row:
             return None
-        video = dict(row.checkpoint[sessions.KEY])
+        video = deepcopy(row.checkpoint[sessions.KEY])
         if existing := video.get("claim"):
             if now < datetime.fromisoformat(existing["at"]) + timedelta(seconds=DEFAULT_LEASE_SECONDS):
                 return None
@@ -202,7 +204,11 @@ async def _claim(settings, activity_id, revision, now):
             await sessions.pause(db, row, str(exc), now)
             return None
         cards, options = await _cards(db, row, persona=stamp.persona, grant=stamp.media_grant)
-        if not cards:
+        page = video.get("popular")
+        if page and page.get("cards"):
+            page["cards"] = await video_popular.remaining(db, row.actor_id, video["subject"], page["cards"])
+        public = video_popular.choices(video)
+        if not cards and not public:
             if video["tried"] and video["reason"]:
                 await sessions.pause(db, row, video["reason"], now)
             else:
@@ -213,7 +219,7 @@ async def _claim(settings, activity_id, revision, now):
         sessions.replace_state(row, video)
         return Turn(row, token, revision, cfg, {
             "角色与兴趣": narrative, "当前时间": now.isoformat(), "候选": options,
-            "上次结果": video["reason"], "已确认批次": video["count"],
+            "上次结果": video["reason"], "已确认批次": video["count"], **public,
         }, stamp, cards)
 
 
@@ -226,6 +232,13 @@ async def _current(db, settings, turn: Turn, now, *, lock=False, claim_only=Fals
     _, _, stamp = await _authority(db, settings, row, now)
     if stamp != turn.stamp:
         raise Changed("人设、休息状态或授权已更新，请重新决定")
+    video = row.checkpoint[sessions.KEY]
+    if page := video.get("popular"):
+        pool = page.get("cards")
+        if page != turn.activity.checkpoint[sessions.KEY].get("popular") or (
+            pool and pool != await video_popular.remaining(db, row.actor_id, video["subject"], pool)
+        ):
+            raise Changed("热门片单已变更，请重新选择")
     cards, _ = await _cards(db, row, lock=lock)
     if set(cards) != set(turn.cards) or any(
         cards[i][1].revision != entry[1].revision for i, entry in turn.cards.items()
@@ -250,18 +263,55 @@ def _advance(db, row, video, now):
     continuity.enqueue(db, row, now)
 
 
+async def _browse(settings, turn: Turn, response, clock, check) -> None:
+    page = turn.activity.checkpoint[sessions.KEY].get("popular")
+    if not page:
+        raise Changed("本轮未选择公开热门")
+    await check()
+    listing = None
+    choice = None
+    if response == {"action": "popular"} and page["cards"] is None:
+        listing = await video_popular.listing(page["page"])
+    else:
+        choice = await video_popular.select_card(page, response)
+    async with session_scope() as db:
+        now = clock()
+        await ActivityService(db, actor_id=settings.actor_id)._lock_focus()
+        # Same order as shelf mutations: advisory lock before locking individual items.
+        await library.lock_shelf(db, settings.actor_id)
+        row = await _current(db, settings, turn, now, lock=True)
+        video = deepcopy(row.checkpoint[sessions.KEY])
+        if listing is not None:
+            cards, more = listing
+            cards = await video_popular.remaining(db, row.actor_id, video["subject"], cards)
+            video["popular"].update(cards=cards, more=more)
+            if not cards:
+                sessions.replace_state(row, video)
+                await sessions.end(db, row, now, "这一页没有新作品")
+                return
+            video["reason"] = f"取得 {len(cards)} 条新作品，尚未打开"
+        elif choice:
+            await video_popular.accept(db, row, video, choice)
+        _advance(db, row, video, now)
+
+
 async def _decide(settings, router, turn: Turn, clock, check) -> tuple[int, str] | None:
     if not router:
         raise Changed("当前没有可用的决策模型")
     await check()
     failures: list[str] = []
+    public = "热门待选" in turn.context or "可浏览热门" in turn.context
     response = await request_behavior(
-        router, turn.config, profile="life.action", prompt=PROMPT, observation=turn.context,
+        router, turn.config, profile="life.action", prompt=PROMPT + (video_popular.INSTRUCTION if public else ""),
+        observation=turn.context,
         require_stop=True, recheck_authorization=check, on_failure=failures.append,
     )
     video_reading.check_model(failures, "选片")
     number = response.get("number")
     action = response.get("action")
+    if action in ("popular", "pass", "open"):
+        await _browse(settings, turn, response, clock, check)
+        return None
     async with session_scope() as db:
         now = clock()
         await ActivityService(db, actor_id=settings.actor_id)._lock_focus()

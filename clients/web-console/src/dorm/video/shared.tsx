@@ -40,7 +40,8 @@ export function metadata(item: Item) {
   if (d.kind === 'album') return '自有图集 · ' + d.samples + ' 张';
   if (d.kind === 'clip') return '自有短片 · ' + d.samples + ' 个采样点';
   return [item.author, d.parts && d.parts > 1 ? 'P' + d.page + ' ' + (d.part_title ?? '') : '',
-    d.duration_sec ? stamp(d.duration_sec) : '', item.origin === 'autonomous' ? '她自己发现' : ''].filter(Boolean).join(' · ');
+    d.duration_sec ? stamp(d.duration_sec) : '', d.popular_page ? '公开热门' :
+      item.origin === 'autonomous' ? '她自己发现' : ''].filter(Boolean).join(' · ');
 }
 export function Progress({ item }: { item: Item }) {
   const proofs = Object.values(item.progress);

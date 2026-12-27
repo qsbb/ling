@@ -10,7 +10,7 @@ export type Evidence = {
 export type Description = {
   kind: 'bilibili' | 'link' | 'clip' | 'album'; url?: string; page?: number; parts?: number;
   part_title?: string; bvid?: string; cid?: number; duration_sec?: number;
-  tags?: string[]; category?: string; intro?: string; samples?: number; saved_starts?: number[];
+  tags?: string[]; category?: string; intro?: string; samples?: number; saved_starts?: number[]; popular_page?: number;
 };
 export type Suggestion = {
   id: string; message: string; start_sec: number; state: 'pending' | 'skipped' | 'later' | 'opened';
@@ -29,6 +29,7 @@ export type Detail = { item: Item; history: Observation[]; next: string | null }
 export type Session = {
   id: string; version: number; state: string; stage: 'queued' | 'paused' | 'reading' | 'choosing' | 'ended';
   reason: string; current: string | null; count: number; manual: boolean; not_before: string | null;
+  popular?: {page: number; more: boolean; remaining: number | null} | null;
 };
 export type Overview = {
   platform: Platform; pending: Item[]; recent: Item[]; session: (Session & { items: Item[] }) | null;
@@ -81,8 +82,8 @@ export const videoApi = {
     read<ReviewChoice>(home(platform) + '/reviews/' + encodeURIComponent(id), signal),
   change: (item: Item, action: Mutation, suggestion_id?: string, start_sec?: number) =>
     post<{item: Item | null}>(itemPath(item.platform, item.id), { action, revision: item.revision, suggestion_id, start_sec }),
-  invite: (platform: Platform, request_id: string, item_id?: string, replay = false, start_sec?: number) =>
-    post<Session>(home(platform) + '/sessions', { request_id, item_id, replay, start_sec }),
+  invite: (platform: Platform, request_id: string, item_id?: string, replay = false, start_sec?: number, popular_page?: number) =>
+    post<Session>(home(platform) + '/sessions', { request_id, item_id, replay, start_sec, popular_page }),
   control: (platform: Platform, session: Session, action: Control) =>
     post<Session>(home(platform) + '/sessions/' + encodeURIComponent(session.id), { action, version: session.version }),
   resolve: (platform: Platform, links: string[], signal?: AbortSignal) =>
