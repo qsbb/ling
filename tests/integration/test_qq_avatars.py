@@ -51,15 +51,20 @@ async def test_avatar_selects_only_images_and_honors_original_ordinal(setup, ven
                     window_id=w.id,
                     ordinal=ordinal,
                     kind=kind,
-                    platform_ref={"instance": c.instance_id, "receiver": "11111", "url": url},
+                    platform_ref={
+                        "instance": c.instance_id,
+                        "receiver": "11111",
+                        **({"url": url} if url else {"element_id": "74", "segment_type": "face"}),
+                    },
                 )
             )
 
     await attach(1, "audio", "https://gchat.qpic.cn/sample.amr")
+    await attach(3, "emoji", None)
     assert (await run(tool, args))["status"] == "submitted"
     await attach(2, "image", second)
     assert (await run(tool, args))["status"] == "denied"
-    for ordinal in (1, 3, -1, False, None):
+    for ordinal in (1, 3, 4, -1, False, None):
         assert (await run(tool, args | {"ordinal": ordinal}))["status"] == "denied"
     selected = args | {"ordinal": 2}
     assert (await run(tool, selected))["status"] == "submitted"

@@ -88,7 +88,13 @@ async def avatar_attachment(
 ) -> tuple[MessageAttachment, str]:
     """Use the same attachment selection for operator review and execution."""
     items = [a for a in await attachments(db, s, msg) if ordinal is None or a.ordinal == ordinal]
-    images = [a for a in items if a.kind in {"image", "emoji"}]
+    # OneBot face segments carry only a system emoji number, not a picture.
+    images = [
+        a
+        for a in items
+        if a.kind == "image"
+        or (a.kind == "emoji" and (a.platform_ref.get("url") or a.platform_ref.get("media_ref")))
+    ]
     selected = images or [a for a in items if a.kind == "file"]
     if len(selected) != 1:
         raise ScopeError("no_unique_scoped_image")
