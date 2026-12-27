@@ -171,12 +171,16 @@
   box-sizing: border-box;
 }
 
+.messages__list {
+  container: message-list / inline-size;
+}
+
 .message__quickbar {
   position: absolute;
   bottom: 100%;
   left: 0;
   z-index: 6;
-  display: inline-flex;
+  display: none;
   align-items: center;
   gap: 2px;
   padding: 2px 4px;
@@ -273,7 +277,7 @@
 }
 
 .message__mobile-more {
-  display: none;
+  display: inline-flex;
   appearance: none;
   align-items: center;
   justify-content: center;
@@ -283,7 +287,9 @@
   color: var(--ink-faint);
   font-size: 11.5px;
   line-height: 1;
-  padding: 2px 8px;
+  min-width: 44px;
+  min-height: 44px;
+  padding: 2px 10px;
   cursor: pointer;
   transition: background 0.14s ease, color 0.14s ease, border-color 0.14s ease;
 }
@@ -675,18 +681,15 @@
 
 /* ------------------------------------------------------------ 窄屏 / 触控适配 */
 
+/* 双侧栏或检查器打开后，消息栏还需容纳头像和完整快捷操作。 */
+@media (min-width: 901px) and (hover: hover) {
+  @container message-list (min-width: 404px) {
+    .message__quickbar { display: inline-flex; }
+    .message__mobile-more { display: none; }
+  }
+}
+
 @media (max-width: 900px), (hover: none) {
-  .message__quickbar {
-    display: none;
-  }
-
-  .message__mobile-more {
-    display: inline-flex;
-    min-width: 44px;
-    min-height: 44px;
-    padding-inline: 10px;
-  }
-
   .message__reaction-pill {
     min-width: 44px;
     min-height: 44px;

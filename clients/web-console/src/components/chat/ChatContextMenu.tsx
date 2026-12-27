@@ -50,7 +50,6 @@ export function ChatContextMenu({
 
   useEffect(() => {
     if (!open) return;
-    setCoords({ left: x, top: y });
     setActiveIndex(findNextEnabledIndex(items, 0, 1));
   }, [open, x, y, items]);
 
@@ -58,11 +57,11 @@ export function ChatContextMenu({
     if (!open) return;
     const el = menuRef.current;
     if (!el) return;
-    const rect = el.getBoundingClientRect();
     const vw = window.innerWidth || 1024;
     const vh = window.innerHeight || 768;
-    const width = rect.width || 184;
-    const height = rect.height || Math.max(44, items.length * 36 + 12);
+    // 用展开后的布局尺寸，避免进场动画的缩放令底端选项落到视口外。
+    const width = el.offsetWidth;
+    const height = el.offsetHeight;
     const clampedLeft = Math.max(VIEWPORT_MARGIN, Math.min(x, vw - width - VIEWPORT_MARGIN));
     const clampedTop = Math.max(VIEWPORT_MARGIN, Math.min(y, vh - height - VIEWPORT_MARGIN));
     setCoords((prev) =>

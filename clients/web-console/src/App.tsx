@@ -435,14 +435,18 @@ export function AppShell({
 
   const onArea = useAreaNavigation(user, onGo);
 
-  // 路由变化自动关闭浮层。带上 sessionId：`/s/a → /s/b` 也算换页。
+  // 进入聊天页后补全首个会话地址时，用户可能已重新打开导航。
+  // 切换页面或从一个具体会话切到另一个时才收起浮层。
   const isConversationPage = route.name === 'chat' || route.name === 'agentChat';
-  const routeKey = isConversationPage ? `${route.name}:${route.sessionId ?? ''}` : route.name;
+  const previousRoute = useRef(route);
   useEffect(() => {
-    overlay.close();
-    // 只在路由真的变了时收；overlay.close 是稳定引用。
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [routeKey]);
+    const previous = previousRoute.current;
+    previousRoute.current = route;
+    if (previous.name !== route.name || (
+      (previous.name === 'chat' || previous.name === 'agentChat') &&
+      isConversationPage && previous.sessionId !== null && previous.sessionId !== route.sessionId
+    )) overlay.close();
+  }, [route, isConversationPage, overlay.close]);
 
   /*
    * 旧地址重定向：`parseRoute` 只负责报告「这条旧地址该去哪」（返回

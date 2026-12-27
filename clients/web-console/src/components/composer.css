@@ -1,10 +1,11 @@
 /* -------------------------------------------------------------------------
-   输入区：一条横线里排完文字、附件、表情、语音、发送；
+   输入区：宽屏同行，窄屏文字在上方占满一行。
    上方按需挂载引用回复条、图片缩略图预览条、多选工具条与归档提示条。
    ---------------------------------------------------------------------- */
 
 .composer {
   position: relative;
+  container: composer / inline-size;
 }
 
 .composer--dragover .composer__box {
@@ -35,8 +36,30 @@
   padding: 9px 2px 7px;
 }
 
+.composer__box:has(.composer__input:focus-visible) {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+.composer__input:focus-visible { outline: none; }
+
 .composer__actions {
   gap: 4px;
+}
+
+/* 会话栏和主导航都展开时，桌面窗口也可能只剩窄栏。 */
+@container composer (max-width: 445px) {
+  .composer__box {
+    flex-wrap: wrap;
+    row-gap: 0;
+    align-items: center;
+  }
+  .composer__input {
+    flex: 0 0 100%;
+    order: -1;
+    padding: 6px 8px;
+  }
+  .composer__actions { margin-inline-start: auto; }
+  .composer__stop { min-height: 44px; padding-inline: 7px; }
 }
 
 .composer__file {

@@ -184,6 +184,7 @@ export function ChatPage({
   }, [chat.messages]);
 
   const session = chat.sessions.find((item) => item.session_id === chat.currentId) ?? null;
+  const noPlatformSession = platform && !chat.currentId;
   const readerSession = !platform && session?.channel === 'web' && !session.archived && !session.receive_only
     ? session.session_id : undefined;
   const invitationFor = useInvitations(user.role === 'owner' ? readerSession : undefined, chat.messages);
@@ -699,7 +700,7 @@ export function ChatPage({
               ) : null}
               <div className="chat-titlebar__titles">
                 <h1 className="chat-titlebar__title" data-testid="session-title" title={heading?.title}>
-                  {heading?.title ?? (platform ? '会话' : '和 Ling 聊')}
+                  {heading?.title ?? (platform ? '平台会话' : '和 Ling 聊')}
                 </h1>
                 <p className="chat-titlebar__sub">
                   {platform && session?.sending_account && chat.sessions.some((item) =>
@@ -743,7 +744,7 @@ export function ChatPage({
                 </button>
               )}
               {session && inspectorButton('search', 'chat-search-toggle', <SearchIcon />)}
-              {promptEnabled && inspectorButton('pov', 'chat-pov-toggle', <EyeIcon />)}
+              {promptEnabled && !noPlatformSession && inspectorButton('pov', 'chat-pov-toggle', <EyeIcon />)}
               {canEditPolicy && inspectorButton('settings', 'session-settings-toggle', <SettingsIcon size={19} />)}
               {heading && inspectorButton('overview', 'chat-overview-toggle', <MoreIcon />)}
             </div>
@@ -848,6 +849,16 @@ export function ChatPage({
                 <span className="spinner" aria-hidden="true" />
                 正在读取会话…
               </div>
+            ) : noPlatformSession ? (
+              chat.loadError ? null : (
+                <div className="messages__empty" role="status">
+                  <p className="messages__empty-title">{chat.sessions.length ? '请选择会话' : '暂无平台会话'}</p>
+                  <p className="messages__empty-text">{chat.sessions.length
+                    ? '从会话列表选择要查看的好友或群聊。'
+                    : '接入的平台收到消息后，会话会出现在这里。'}</p>
+                  <p className="messages__empty-text">想和 Ling 私聊，点顶部的「聊天」。</p>
+                </div>
+              )
             ) : (
               <MessageList
                 messages={chat.messages}
@@ -921,18 +932,20 @@ export function ChatPage({
           </div>
 
           {showScrollPill ? (
-            <button
-              type="button"
-              className={`chat-scroll-bottom${unreadWhileScrolledUp > 0 ? ' chat-scroll-bottom--unread' : ''}`}
-              data-testid="scroll-to-bottom"
-              aria-label={unreadWhileScrolledUp > 0 ? `查看 ${unreadWhileScrolledUp} 条新消息` : '回到底部'}
-              onClick={scrollToBottom}
-            >
-              {unreadWhileScrolledUp > 0 ? `↓ ${unreadWhileScrolledUp} 条新消息` : '↓ 回到底部'}
-            </button>
+            <div className="chat-scroll-anchor">
+              <button
+                type="button"
+                className={`chat-scroll-bottom${unreadWhileScrolledUp > 0 ? ' chat-scroll-bottom--unread' : ''}`}
+                data-testid="scroll-to-bottom"
+                aria-label={unreadWhileScrolledUp > 0 ? `查看 ${unreadWhileScrolledUp} 条新消息` : '回到底部'}
+                onClick={scrollToBottom}
+              >
+                {unreadWhileScrolledUp > 0 ? `↓ ${unreadWhileScrolledUp} 条新消息` : '↓ 回到底部'}
+              </button>
+            </div>
           ) : null}
 
-          {session?.receive_only && !selectionMode ? (
+          {noPlatformSession ? null : session?.receive_only && !selectionMode ? (
             <p className="chat-receive-only" role="status">仅接收和查看，本会话不会回复 QQ 消息。</p>
           ) : sendUnavailable && !session?.archived && !selectionMode ? (
             <p className="chat-receive-only" role="status">{sendUnavailable}</p>

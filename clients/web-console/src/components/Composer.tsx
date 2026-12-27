@@ -1,5 +1,5 @@
 import {
-  useCallback, useEffect, useImperativeHandle, useRef, useState,
+  useCallback, useEffect, useImperativeHandle, useLayoutEffect, useRef, useState,
   type ClipboardEvent, type DragEvent, type Ref,
 } from 'react';
 import { api } from '../api';
@@ -62,6 +62,11 @@ const ACCEPTED_IMAGE_MIMES = new Set([
   'image/webp',
   'image/gif',
 ]);
+
+function fitDraft(node: HTMLTextAreaElement) {
+  node.style.height = 'auto';
+  node.style.height = `${Math.min(node.scrollHeight, MAX_HEIGHT)}px`;
+}
 
 function isSupportedImageFile(file: File): boolean {
   if (ACCEPTED_IMAGE_MIMES.has(file.type.toLowerCase())) return true;
@@ -331,12 +336,24 @@ export function Composer({
     }
   }, [upload, platform]);
 
+  const showInput = !selectionBar && !archived;
+  useLayoutEffect(() => {
+    if (textareaRef.current) fitDraft(textareaRef.current);
+  }, [text, showInput]);
+
   useEffect(() => {
     const node = textareaRef.current;
-    if (!node) return;
-    node.style.height = 'auto';
-    node.style.height = `${Math.min(node.scrollHeight, MAX_HEIGHT)}px`;
-  }, [text]);
+    if (!node || typeof ResizeObserver === 'undefined') return;
+    // 侧栏切换也会让草稿换行。只处理宽度变化，忽略调整高度产生的回调。
+    let width = node.offsetWidth;
+    const observer = new ResizeObserver(() => {
+      if (node.offsetWidth === width) return;
+      width = node.offsetWidth;
+      fitDraft(node);
+    });
+    observer.observe(node);
+    return () => observer.disconnect();
+  }, [showInput]);
 
   const insertAtCursor = useCallback((snippet: string) => {
     const node = textareaRef.current;
