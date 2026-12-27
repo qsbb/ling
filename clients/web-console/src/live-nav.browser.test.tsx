@@ -294,6 +294,10 @@ async function open(
       await route.fulfill(json({ servers: [] }));
       return;
     }
+    if (pathname === '/v1/sessions') {
+      await route.fulfill(json({ sessions: [] }));
+      return;
+    }
     /*
      * 总览：这是一个**必须给对形状**的端点。`DashboardBody` 会解构
      * `data.sections.today_outline`——回 `{}` 就等于让整棵树在渲染时崩掉
@@ -349,6 +353,43 @@ async function url(page: Page, pattern: RegExp, timeout = 15_000): Promise<void>
 const sidenavLive = (page: Page) => page.locator('[data-testid="sidenav"] [data-testid="nav-live"]');
 
 describe('直播入口与工作台（真浏览器）', () => {
+  it('窄屏聊天时直播状态与停止都可点，取消确认后不请求停止', async ctx => {
+    if (skip(ctx)) return;
+    const { page } = await open('/chat', { current: {
+      ...EMPTY_CURRENT, navigation_visible: true,
+      session: { id: 'local-preview', role: 'host', mode: 'preview', state: 'preview',
+        stage_ready: true, obs_active: false, platform_live: false },
+    } });
+    const writes: string[] = [];
+    page.on('request', request => {
+      if (request.method() === 'POST' && new URL(request.url()).pathname.startsWith('/v1/live/')) {
+        writes.push(request.url());
+      }
+    });
+    const bar = page.getByTestId('live-header-status');
+    const stop = page.getByTestId('live-header-stop');
+    for (const width of [320, 375, 600, 900]) {
+      await page.setViewportSize({ width, height: 720 });
+      await visible(page.getByTestId('nav-open'));
+      await visible(page.getByRole('button', { name: '打开会话列表' }));
+      await visible(bar.getByRole('button', { name: /预览中/ }));
+      expect(await bar.evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
+      for (const button of await bar.getByRole('button').all()) {
+        const rect = (await button.boundingBox())!;
+        expect(rect.width).toBeGreaterThanOrEqual(44);
+        expect(rect.height).toBeGreaterThanOrEqual(44);
+        expect(rect.x + rect.width).toBeLessThanOrEqual(width);
+      }
+      await stop.click();
+      await visible(page.getByTestId('live-confirm-stop'));
+      await page.keyboard.press('Escape');
+      await gone(page.getByTestId('live-confirm-stop'));
+    }
+    expect(writes).toEqual([]);
+    await bar.getByRole('button', { name: /预览中/ }).click();
+    await url(page, /^\/live$/);
+  }, TIMEOUT);
+
   it('页面脚本加载失败时保留导航，刷新后回到原来的地址', async (ctx) => {
     if (skip(ctx)) return;
     const { page } = await open('/dashboard');

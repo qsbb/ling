@@ -182,13 +182,24 @@
     background: var(--paper);
   }
   .live-page .button,
-  .live-dialog .button,
-  .live-header > button { min-height: 44px; }
-  .live-header__stop { min-width: 44px; justify-content: center; }
+  .live-dialog .button { min-height: 44px; }
 }
 
-@media (max-width: 375px) {
-  .live-header__stop > span { display: none; }
+@media (max-width: 900px) {
+  .live-header > button { min-height: 44px; }
+  .live-header__stop { flex: none; min-width: 44px; justify-content: center; }
+}
+
+/* 聊天页同时有导航、会话、搜索。直播时为状态与停止操作留出完整一行。 */
+@media (max-width: 560px) {
+  .app-header:has(.live-header) {
+    height: auto;
+    flex-wrap: wrap;
+    padding-block: 4px 8px;
+    row-gap: 4px;
+  }
+  .live-header { flex-basis: 100%; }
+  .live-header__status { flex: 1; min-width: 0; }
 }
 
 :root[data-theme="dark"] .live-state,

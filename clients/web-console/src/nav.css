@@ -458,6 +458,8 @@
     display: inline-flex;
   }
 
+  .app-header .brand { flex: none; }
+
   .sidenav {
     display: none;
   }
@@ -506,6 +508,10 @@
   .sidebar__panel {
     z-index: var(--z-overlay-session);
   }
+}
+
+@media (max-width: 600px) {
+  .app-header { padding-inline: 10px; gap: 6px; }
 }
 
 @media (prefers-reduced-motion: reduce) {
