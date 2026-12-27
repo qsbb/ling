@@ -28,7 +28,7 @@ const aliases: Partial<Record<NavSectionId, string>> = {
   access: '出入许可 谁能使用 Ling 黑名单 白名单 群范围 群友互戳 围观互戳',
   model: '模型分配 生成 主备 角色职责 视频',
   tools: '工具活动 扩展 通用能力 工具调用 搜索 联网 浏览器 浏览网页 必应 Brave B站 B 站 bilibili 选视频 读取字幕',
-  dialogue: '对话与主动性 回复规则 免打扰 连发合并 直入处理 休息 私聊',
+  dialogue: '对话与主动性 回复规则 连发合并 休息 私聊 有空才回',
   world: '生活节奏 作息',
   persona: '角色设定 人格 身份 性格 说话风格',
   relationships: '人物 群聊 好感',
@@ -60,7 +60,12 @@ export function searchPages(owner: boolean, admin: boolean, term: string): Page[
   if (owner) pages.push({label:'近期性能',path:'/logs?metrics=full',aliases:'性能表 回复速度 发送耗时 数据库 PostgreSQL 连通性 系统性能'});
   if (owner) pages.push(
     {label: '语音设置', path: '/settings/dialogue?tab=voice', aliases: '音色 语音意愿 参考音频'},
-    {label: '群聊设置', path: '/settings/dialogue?tab=groups', aliases: '群聊回复 群聊发言 群聊性格 黑话'},
+    {label: '主动联系与免打扰', path: '/settings/dialogue?section=contact', aliases: '每日上限 免打扰时段'},
+    {label: '对话调试模式', path: '/settings/dialogue?section=debug', aliases: '直入处理'},
+    {label: '群互动', path: '/settings/dialogue?tab=groups&section=interaction', aliases: '群聊设置 群背景 群聊性格 跟读 戳一戳'},
+    {label: '群聊默认规则', path: '/settings/dialogue?tab=groups&section=defaults', aliases: '群聊回复 群聊发言 普通消息 接话上限'},
+    {label: '群聊账号设置', path: '/settings/dialogue?tab=groups&section=accounts', aliases: '接收账号'},
+    {label: '群黑话与梗', path: '/settings/dialogue?tab=groups&section=terms', aliases: '黑话 跨群使用'},
     {label: '表情包', path: '/settings/dialogue?tab=expressions', aliases: '表情与形象 贴图 审核 表情包自动采集 采集模式'},
     {label: '消息工具', path: '/extensions?tab=message-tools', aliases: '合并转发 主动贴表情 解析 发送权限'},
     {label: 'QQ 授权与回执', path: '/extensions?tab=qq', aliases: 'QQ 能力 窗口授权 撤回 消息回执'},

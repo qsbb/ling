@@ -1,4 +1,5 @@
-import { GroupAdvice } from './GroupAdvice';
+import { GroupAdvice, GroupLinks } from './GroupAdvice';
+import { ChoiceRow, EditorPane } from './EditorControls';
 /**
  * 对话设置「群聊」中的分群设置（QQ Phase 3，后端 `/v1/group-culture/*`）。
  *
@@ -57,11 +58,21 @@ export function groupLabel(groupId: string): string {
 
 /* ------------------------------------------------------------ 外壳：群列表 + 选择器 */
 
-export function GroupCulturePanel(): React.ReactElement {
+interface GroupCultureProps {
+  active: 'interaction' | 'terms' | null;
+  onInteractionChange?: (dirty: boolean) => void;
+  onTermsChange?: (dirty: boolean) => void;
+}
+
+export function GroupCulturePanel({ active, onInteractionChange, onTermsChange }: GroupCultureProps): React.ReactElement {
   const [groups, setGroups] = useState<GroupCultureSettings[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<ExplainedError | null>(null);
   const [selectedId, setSelectedId] = useState('');
+  useEffect(() => {
+    onInteractionChange?.(false);
+    onTermsChange?.(false);
+  }, [selectedId, onInteractionChange, onTermsChange]);
 
   const load = useCallback(async (signal?: AbortSignal) => {
     setLoading(true);
@@ -87,61 +98,37 @@ export function GroupCulturePanel(): React.ReactElement {
   }, [load]);
 
   const group = useMemo(() => groups.find((g) => g.group_id === selectedId) ?? null, [groups, selectedId]);
-  /** 回滚用的「改之前」要在发请求前同步拿到：setState 的 updater 可能延后执行。 */
-  const groupsRef = useRef(groups);
-  groupsRef.current = groups;
-
-  /**
-   * 设置的唯一写入口：两张卡片都经过这里。先乐观更新，失败回滚。
-   * 返回是否成功，调用方据此决定要不要提示「已保存」。
-   */
+  // 两个分区共用同一份群设置。只回填本次提交的键，避免晚到的回执覆盖另一次独立操作。
   const patchSettings = useCallback(
     async (groupId: string, patch: GroupCultureSettingsPatch): Promise<ExplainedError | null> => {
-      const before = groupsRef.current.find((g) => g.group_id === groupId);
-      if (before) {
-        const optimistic = { ...before, ...patch };
-        groupsRef.current = groupsRef.current.map((g) => (g.group_id === groupId ? optimistic : g));
-        setGroups(groupsRef.current);
-      }
       try {
         const saved = normalizeCulture(await api.updateGroupCultureSettings(groupId, patch));
-        setGroups((current) => current.map((g) => (g.group_id === groupId ? { ...saved, accounts: g.accounts } : g)));
+        const confirmed = Object.fromEntries(Object.keys(patch).map(key =>
+          [key, saved[key as keyof GroupCultureSettingsPatch]]));
+        setGroups(current => current.map(item => item.group_id === groupId
+          ? { ...item, ...confirmed, updated_at: saved.updated_at } : item));
         return null;
       } catch (err) {
-        if (before) setGroups((current) => current.map((g) => (g.group_id === groupId ? before : g)));
         return explainError(err);
       }
-    },
-    [],
+    }, [],
   );
 
   return (
-    <div className="gc" data-testid="group-culture-panel">
-      <section className="panel gc-card gc-picker" aria-labelledby="gc-picker-title">
-        <div className="gc-picker__row">
-          <div className="gc-picker__text">
-            <h2 id="gc-picker-title">QQ 群聊</h2>
-            <p className="panel__note">在这里补充群背景、调整互动偏好和管理黑话。</p>
-          </div>
-          {groups.length > 0 ? (
-            <label className="field gc-picker__select">
-              <span className="field__label">当前群</span>
-              <select
-                className="field__input gc-select"
-                value={selectedId}
-                data-testid="group-culture-select"
-                onChange={(e) => setSelectedId(e.target.value)}
-              >
-                {groups.map((g) => (
-                  <option key={g.group_id} value={g.group_id}>
-                    {groupLabel(g.group_id)}
-                    {g.updated_at ? '' : '（默认设置）'}
-                  </option>
-                ))}
-              </select>
-            </label>
-          ) : null}
-        </div>
+    <section className="gc editor-panel" data-testid="group-culture-panel" aria-labelledby="gc-picker-title">
+      <div className="gc-picker">
+        <h2 id="gc-picker-title">{active === 'terms' ? '群黑话与梗' : '群互动'}</h2>
+        {groups.length > 0 && (
+          <select aria-label="当前群"
+            value={selectedId} data-testid="group-culture-select"
+            onChange={e => setSelectedId(e.target.value)}>
+            {groups.map(g => (
+              <option key={g.group_id} value={g.group_id}>{groupLabel(g.group_id)}{g.updated_at ? '' : '（默认设置）'}</option>
+            ))}
+          </select>
+        )}
+      </div>
+      <div>
         {error ? <ErrorBanner error={error} onRetry={() => void load()} /> : null}
         {loading && groups.length === 0 ? <p className="page__hint">正在读取 QQ 群…</p> : null}
         {!loading && !error && groups.length === 0 ? (
@@ -149,15 +136,18 @@ export function GroupCulturePanel(): React.ReactElement {
             还没有可管理的 QQ 群。她加入群并收到群消息后，群会出现在这里。
           </div>
         ) : null}
-      </section>
-
-      {group ? (
-        <>
-          <GroupPersonalityCard key={`p:${group.group_id}`} group={group} onPatch={patchSettings} />
-          <GroupJargonManager key={`j:${group.group_id}`} group={group} onPatch={patchSettings} />
-        </>
-      ) : null}
-    </div>
+      </div>
+      {group && (
+        <React.Fragment key={group.group_id}>
+          <EditorPane active={active === 'interaction'}>
+            <GroupPersonalityCard group={group} onPatch={patchSettings} onDirtyChange={onInteractionChange} />
+          </EditorPane>
+          <EditorPane active={active === 'terms'}>
+            <GroupJargonManager group={group} onPatch={patchSettings} onDirtyChange={onTermsChange} />
+          </EditorPane>
+        </React.Fragment>
+      )}
+    </section>
   );
 }
 
@@ -165,18 +155,33 @@ type PatchFn = (groupId: string, patch: GroupCultureSettingsPatch) => Promise<Ex
 
 /* ------------------------------------------------------------ 群聊性格 */
 
-export function GroupPersonalityCard({ group, onPatch }: { group: GroupCultureSettings; onPatch: PatchFn }) {
-  const [draft, setDraft] = useState<PersonalityDraft>(() => personalityDraftFrom(group));
+interface GroupEditorProps {
+  group: GroupCultureSettings;
+  onPatch: PatchFn;
+  onDirtyChange?: (dirty: boolean) => void;
+}
+
+function GroupPersonalityCard({ group, onPatch, onDirtyChange }: GroupEditorProps) {
+  // 只保存本地修改。切群后重新打开时同一群的旧请求可能刚好返回。
+  const [edited, setEdited] = useState<PersonalityDraft | null>(null);
+  const draft = edited ?? personalityDraftFrom(group);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<ExplainedError | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
 
+  const accounts = group.accounts ?? [];
+  const [pending, setPending] = useState<Record<string, boolean>>({});
+  const trackAdvice = useCallback((id: string, dirty: boolean) => {
+    setPending(current => ({ ...current, [id]: dirty }));
+  }, []);
   const patch = personalityPatch(group, draft);
   const dirty = Object.keys(patch).length > 0;
+  const hasDraft = dirty || accounts.some(account => pending[account.session_id]);
+  useEffect(() => { onDirtyChange?.(hasDraft); }, [hasDraft, onDirtyChange]);
 
   async function save(event: FormEvent) {
     event.preventDefault();
-    if (!dirty) return;
+    if (!dirty || saving) return;
     setSaving(true);
     setError(null);
     setNotice(null);
@@ -186,74 +191,59 @@ export function GroupPersonalityCard({ group, onPatch }: { group: GroupCultureSe
       setError(failure);
       return;
     }
+    setEdited(null);
     setNotice('群互动偏好已保存。');
   }
 
   const update = (next: Partial<PersonalityDraft>) => {
     setNotice(null);
-    setDraft((current) => ({ ...current, ...next }));
+    setError(null);
+    const updated = { ...draft, ...next };
+    setEdited(Object.keys(personalityPatch(group, updated)).length ? updated : null);
   };
 
   return (
-    <section className="panel gc-card" data-testid="group-personality-card" aria-labelledby="gc-personality-title">
-      <div className="panel__head">
-        <div>
-          <h2 id="gc-personality-title">{groupLabel(group.group_id)} · 群互动</h2>
+    <div data-testid="group-personality-card">
+      {accounts.map(account => (
+        <div key={account.session_id} className="group-account" role="group" aria-label={'账号 ' + account.instance_id}>
+          <GroupAdvice sessionId={account.session_id} instanceId={account.instance_id} onDirtyChange={trackAdvice} />
+          {accounts.length > 1 && <GroupLinks sessionId={account.session_id} />}
         </div>
-      </div>
-      {group.accounts?.map(account =>
-        <GroupAdvice key={account.session_id} sessionId={account.session_id} />)}
-      {!group.accounts?.length && <p className="panel__note">确认接收账号后可给本群补充背景。</p>}
-
-      {error ? <ErrorBanner error={error} /> : null}
-      {notice ? <div className="banner banner--ok" role="status">{notice}</div> : null}
-
-      <form className="gc-personality" onSubmit={(e) => void save(e)}>
-        {group.activity_level !== 0.5 && <div className="gc-slider__hint">
-          旧版活跃度为 {Math.round(group.activity_level * 100)}，未填写背景时仍作为用户建议。
-          <button type="button" className="ghost-button" disabled={saving || draft.activity === 50}
-            onClick={() => update({ activity: 50 })}>移除旧建议</button>
-        </div>}
-        <label className="gc-slider__label">
-          <input type="checkbox" checked={draft.repeat !== 0}
-            onChange={e => update({ repeat: e.target.checked ? 20 : 0 })} />
-          允许跟读
-        </label>
-
-        <label className="gc-slider__label">
-          <input type="checkbox" checked={draft.poke !== 'ignore'}
-            onChange={e => update({ poke: e.target.checked ? 'auto' : 'ignore' })} />
-          允许回应戳一戳
-        </label>
-        {(draft.poke === 'poke_back' || draft.poke === 'banter') && (
-          <div className="gc-slider__hint">
-            {POKE_OPTIONS.find(o => o.value === draft.poke)?.hint}
-            <button type="button" className="btn" onClick={() => update({ poke: 'auto' })}>移除戳一戳建议</button>
+      ))}
+      {!accounts.length && <p className="panel__note">确认接收账号后可给本群补充背景。</p>}
+      <form className="gc-personality" onSubmit={e => void save(e)}>
+        {group.activity_level !== 0.5 && (
+          <div className="gc-legacy">
+            <span>旧版活跃度为 {Math.round(group.activity_level * 100)}，未填写背景时仍作为用户建议。</span>
+            <button type="button" className="button button--small" disabled={saving || draft.activity === 50}
+              onClick={() => update({ activity: 50 })}>{draft.activity === 50 ? '保存后移除' : '移除旧建议'}</button>
           </div>
         )}
-
-        <div className="panel__actions">
-          <button
-            type="submit"
-            className="btn btn--primary"
-            disabled={!dirty || saving}
-            data-testid="group-personality-save"
-          >
-            {saving ? '保存中…' : '保存互动偏好'}
-          </button>
-          {dirty ? (
-            <button
-              type="button"
-              className="btn btn--ghost"
-              disabled={saving}
-              onClick={() => setDraft(personalityDraftFrom(group))}
-            >
-              撤销改动
+        <ChoiceRow label="跟读群消息" options={['不允许', '允许']} value={draft.repeat !== 0} disabled={saving}
+          onChange={next => update({ repeat: next ? personalityDraftFrom(group).repeat || 20 : 0 })} />
+        <ChoiceRow label="回应戳一戳" options={['不允许', '允许']} value={draft.poke !== 'ignore'} disabled={saving}
+          onChange={next => update({ poke: !next ? 'ignore' : group.poke_preference === 'ignore' ? 'auto' : group.poke_preference })} />
+        {(draft.poke === 'poke_back' || draft.poke === 'banter') && (
+          <div className="gc-legacy">
+            <span>{POKE_OPTIONS.find(o => o.value === draft.poke)?.hint}</span>
+            <button type="button" className="button button--small" disabled={saving}
+              onClick={() => update({ poke: 'auto' })}>移除戳一戳建议</button>
+          </div>
+        )}
+        {error && <ErrorBanner error={error} />}
+        {notice && <small role="status">{notice}</small>}
+        {(dirty || saving) && (
+          <div className="group-actions">
+            <button type="button" className="button" disabled={saving}
+              onClick={() => update(personalityDraftFrom(group))}>撤销改动</button>
+            <button type="submit" className="button button--primary" disabled={saving} data-testid="group-personality-save">
+              {saving ? '保存中…' : '保存互动偏好'}
             </button>
-          ) : null}
-        </div>
+          </div>
+        )}
       </form>
-    </section>
+      {accounts.length === 1 && <GroupLinks sessionId={accounts[0]!.session_id} />}
+    </div>
   );
 }
 
@@ -284,7 +274,7 @@ export const MAX_MEANING_CHARS = 400;
 export const MAX_EXAMPLE_CHARS = 240;
 export const MAX_TONE_CHARS = 48;
 
-export function GroupJargonManager({ group, onPatch }: { group: GroupCultureSettings; onPatch: PatchFn }) {
+function GroupJargonManager({ group, onPatch, onDirtyChange }: GroupEditorProps) {
   const groupId = group.group_id;
   const [items, setItems] = useState<GroupJargonItem[]>([]);
   const [loading, setLoading] = useState(true);
@@ -297,9 +287,12 @@ export function GroupJargonManager({ group, onPatch }: { group: GroupCultureSett
   const [pendingDelete, setPendingDelete] = useState<string | null>(null);
   /** 卸载后（切群会换 key 重挂）晚到的响应不再写状态。 */
   const alive = useRef(true);
-  useEffect(() => () => {
-    alive.current = false;
+  useEffect(() => {
+    alive.current = true;
+    return () => { alive.current = false; };
   }, []);
+  const hasDraft = draft !== null;
+  useEffect(() => { onDirtyChange?.(hasDraft); }, [hasDraft, onDirtyChange]);
 
   const load = useCallback(async (signal?: AbortSignal) => {
     setLoading(true);
@@ -320,16 +313,20 @@ export function GroupJargonManager({ group, onPatch }: { group: GroupCultureSett
     return () => controller.abort();
   }, [load]);
 
-  const exportAllowed = group.allow_cross_group_export;
+  const [optimistic, setOptimistic] = useState<GroupCultureSettingsPatch>({});
+  const exportAllowed = optimistic.allow_cross_group_export ?? group.allow_cross_group_export;
 
   async function toggleSetting(key: 'jargon_learning_enabled' | 'allow_cross_group_export', value: boolean) {
     setActionError(null);
     setNotice(null);
     setBusyKey(key);
+    setOptimistic({ [key]: value });
     const failure = await onPatch(groupId, { [key]: value });
     if (!alive.current) return;
+    setOptimistic({});
     setBusyKey(null);
     if (failure) setActionError(failure);
+    else setNotice('群设置已保存。');
   }
 
   async function patchItem(
@@ -356,7 +353,7 @@ export function GroupJargonManager({ group, onPatch }: { group: GroupCultureSett
 
   async function submitDraft(event: FormEvent) {
     event.preventDefault();
-    if (!draft) return;
+    if (!draft || busyKey) return;
     const term = draft.term.trim();
     const meaning = draft.meaning.trim();
     if (!term) {
@@ -426,45 +423,26 @@ export function GroupJargonManager({ group, onPatch }: { group: GroupCultureSett
   const busy = busyKey !== null;
 
   return (
-    <section className="panel gc-card" data-testid="group-jargon-manager" aria-labelledby="gc-jargon-title">
-      <div className="panel__head">
-        <div>
-          <h2 id="gc-jargon-title">群黑话与梗</h2>
-          <p className="panel__note">「可跨群」的梗只在她和共同群友互动时带出，且不会透露来自哪个群。</p>
-        </div>
-      </div>
-
+    <section data-testid="group-jargon-manager" aria-label="群黑话与梗">
       <div className="gc-toolbar__switches">
-        <label className="switch gc-switch" title="从群聊里自动发现并记下新黑话">
-          <input
-            type="checkbox"
-            role="switch"
-            checked={group.jargon_learning_enabled}
-            disabled={busyKey === 'jargon_learning_enabled'}
-            data-testid="group-auto-learn-toggle"
-            onChange={(e) => void toggleSetting('jargon_learning_enabled', e.target.checked)}
-          />
-          自动学习黑话
+        <label className="gc-switch">
+          <span>自动学习黑话<small>从群聊中发现并记下新黑话。</small></span>
+          <input type="checkbox" role="switch" aria-label="自动学习黑话"
+            checked={optimistic.jargon_learning_enabled ?? group.jargon_learning_enabled}
+            disabled={busy} data-testid="group-auto-learn-toggle"
+            onChange={e => void toggleSetting('jargon_learning_enabled', e.target.checked)} />
         </label>
-        <label
-          className={`switch gc-switch${exportAllowed ? ' gc-switch--on' : ''}`}
-          title="允许把本群标为「可跨群」的梗，带到与共同群友的互动里"
-        >
-          <input
-            type="checkbox"
-            role="switch"
-            checked={exportAllowed}
-            disabled={busyKey === 'allow_cross_group_export'}
-            data-testid="group-cross-export-toggle"
-            onChange={(e) => void toggleSetting('allow_cross_group_export', e.target.checked)}
-          />
-          允许共同群友跨群带出本群梗
+        <label className="gc-switch">
+          <span>允许跨群使用本群梗<small>仅限标为「可跨群」的词条。只在和共同群友互动时使用，不透露来源群。</small></span>
+          <input type="checkbox" role="switch" aria-label="允许跨群使用本群梗"
+            checked={exportAllowed} disabled={busy} data-testid="group-cross-export-toggle"
+            onChange={e => void toggleSetting('allow_cross_group_export', e.target.checked)} />
         </label>
       </div>
 
       {!exportAllowed ? (
         <p className="gc__hint" data-testid="group-cross-export-off-hint">
-          跨群总开关已关闭：本群标为「可跨群」的词条暂不生效，只在本群使用。
+          已关闭跨群使用。保留词条原有标记，仅在本群生效。
         </p>
       ) : null}
 
@@ -477,7 +455,7 @@ export function GroupJargonManager({ group, onPatch }: { group: GroupCultureSett
           type="button"
           className="btn"
           data-testid="group-jargon-add"
-          disabled={busy || draft !== null}
+          disabled={busy || draft !== null || loading || !!loadError}
           onClick={() => {
             setFormError(null);
             setDraft({ ...EMPTY_DRAFT });
@@ -491,7 +469,7 @@ export function GroupJargonManager({ group, onPatch }: { group: GroupCultureSett
         <JargonForm
           draft={draft}
           error={formError}
-          saving={busyKey === 'form'}
+          saving={busy}
           onChange={setDraft}
           onCancel={() => {
             setDraft(null);
@@ -515,6 +493,7 @@ export function GroupJargonManager({ group, onPatch }: { group: GroupCultureSett
           {items.map((item) => {
             const dormant = item.visibility === 'cross_group_ok' && !crossGroupEffective(item, exportAllowed);
             const target = VISIBILITY_LABELS[nextVisibility(item.visibility)];
+            const editing = draft?.editingId === item.id;
             return (
               <li
                 key={item.id}
@@ -532,8 +511,8 @@ export function GroupJargonManager({ group, onPatch }: { group: GroupCultureSett
                       className={`gc-pill gc-pill--${item.visibility}${dormant ? ' gc-pill--dormant' : ''}`}
                       data-testid={`group-jargon-visibility-${item.id}`}
                       aria-label={`可见性：${VISIBILITY_LABELS[item.visibility]}，点击切换为${target}`}
-                      title={dormant ? '已标为可跨群，但本群跨群总开关关闭，暂不生效' : `点击切换为「${target}」`}
-                      disabled={busy}
+                      title={dormant ? (item.enabled ? '本群跨群使用已关闭' : '词条已停用') : `点击切换为「${target}」`}
+                      disabled={busy || editing}
                       onClick={() => void patchItem(item, { visibility: nextVisibility(item.visibility) }, `vis:${item.id}`)}
                     >
                       {VISIBILITY_LABELS[item.visibility] ?? item.visibility}
@@ -545,12 +524,13 @@ export function GroupJargonManager({ group, onPatch }: { group: GroupCultureSett
                   {item.usage_example ? <p className="gc-item__example">例：{item.usage_example}</p> : null}
                 </div>
                 <div className="gc-item__actions">
-                  <label className="switch switch--small" title={item.enabled ? '她会在群里用这个梗' : '已停用：她不会用'}>
+                  <label className="gc-item__switch" title={item.enabled ? '她会在群里用这个梗' : '已停用：她不会用'}>
                     <input
                       type="checkbox"
                       role="switch"
+                      aria-label={'启用「' + item.term + '」'}
                       checked={item.enabled}
-                      disabled={busy}
+                      disabled={busy || editing}
                       data-testid={`group-jargon-enabled-${item.id}`}
                       onChange={(e) => void patchItem(item, { enabled: e.target.checked }, `en:${item.id}`)}
                     />
@@ -562,12 +542,12 @@ export function GroupJargonManager({ group, onPatch }: { group: GroupCultureSett
                         type="button"
                         className="btn btn--danger-soft gc-btn-sm"
                         data-testid={`group-jargon-confirm-delete-${item.id}`}
-                        disabled={busyKey === `delete:${item.id}`}
+                        disabled={busy || editing}
                         onClick={() => void confirmDelete(item)}
                       >
                         确认删除
                       </button>
-                      <button type="button" className="btn btn--ghost gc-btn-sm" onClick={() => setPendingDelete(null)}>
+                      <button type="button" className="btn btn--ghost gc-btn-sm" disabled={busy || editing} onClick={() => setPendingDelete(null)}>
                         取消
                       </button>
                     </span>
@@ -577,7 +557,7 @@ export function GroupJargonManager({ group, onPatch }: { group: GroupCultureSett
                         type="button"
                         className="btn btn--ghost gc-btn-sm"
                         data-testid={`group-jargon-edit-${item.id}`}
-                        disabled={busy}
+                        disabled={busy || draft !== null}
                         onClick={() => {
                           setFormError(null);
                           setDraft({
@@ -596,7 +576,7 @@ export function GroupJargonManager({ group, onPatch }: { group: GroupCultureSett
                         type="button"
                         className="btn btn--ghost gc-btn-sm gc-btn-danger"
                         data-testid={`group-jargon-delete-${item.id}`}
-                        disabled={busy}
+                        disabled={busy || editing}
                         onClick={() => setPendingDelete(item.id)}
                       >
                         删除
@@ -632,6 +612,7 @@ function JargonForm({ draft, error, saving, onChange, onCancel, onSubmit }: Jarg
           <span className="field__label">词条{editing ? '（改名请删掉后重新新增）' : ''}</span>
           <input
             className="field__input"
+            disabled={saving}
             value={draft.term}
             maxLength={MAX_TERM_CHARS}
             placeholder="例如：典"
@@ -644,6 +625,7 @@ function JargonForm({ draft, error, saving, onChange, onCancel, onSubmit }: Jarg
           <span className="field__label">可见性</span>
           <select
             className="field__input gc-select"
+            disabled={saving}
             value={draft.visibility}
             data-testid="group-jargon-visibility-input"
             onChange={(e) => onChange({ ...draft, visibility: e.target.value as GroupJargonVisibility })}
@@ -656,6 +638,7 @@ function JargonForm({ draft, error, saving, onChange, onCancel, onSubmit }: Jarg
           <span className="field__label">释义</span>
           <input
             className="field__input"
+            disabled={saving}
             value={draft.meaning}
             maxLength={MAX_MEANING_CHARS}
             placeholder="这个梗是什么意思、什么时候用"
@@ -667,6 +650,7 @@ function JargonForm({ draft, error, saving, onChange, onCancel, onSubmit }: Jarg
           <span className="field__label">例句（可选）</span>
           <input
             className="field__input"
+            disabled={saving}
             value={draft.usage_example}
             maxLength={MAX_EXAMPLE_CHARS}
             placeholder="不带群友身份的短例句"
@@ -678,6 +662,7 @@ function JargonForm({ draft, error, saving, onChange, onCancel, onSubmit }: Jarg
           <span className="field__label">语气（可选）</span>
           <input
             className="field__input"
+            disabled={saving}
             value={draft.tone}
             maxLength={MAX_TONE_CHARS}
             placeholder="例如：调侃"

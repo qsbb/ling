@@ -102,7 +102,7 @@
   flex-shrink: 0;
 }
 .policy-more { border-top: 1px solid var(--line-hairline); }
-.policy-more summary, .group-accounts summary {
+.policy-more summary {
   display: flex;
   align-items: center;
   flex-wrap: wrap;
@@ -113,8 +113,8 @@
   font-size: 14px;
   font-weight: 550;
 }
-.policy-more summary::-webkit-details-marker, .group-accounts summary::-webkit-details-marker { display: none; }
-.policy-more summary::after, .group-accounts summary::after {
+.policy-more summary::-webkit-details-marker { display: none; }
+.policy-more summary::after {
   content: '';
   width: 7px;
   height: 7px;
@@ -123,7 +123,7 @@
   transform: rotate(45deg);
   margin-inline: auto 4px;
 }
-.policy-more[open] summary::after, .group-accounts[open] summary::after { transform: rotate(135deg); }
+.policy-more[open] summary::after { transform: rotate(135deg); }
 .policy-more summary { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; }
 .policy-more summary > span:last-child { color: var(--ink-soft); font-weight: 400; font-size: 13px; }
 .policy-more[open] summary > span:last-child { visibility: hidden; }
@@ -256,7 +256,7 @@
     padding-inline: 14px;
   }
   .tool-capabilities, .qq-capabilities { gap: 12px; }
-  .tool-capabilities, .dialogue-settings .gc { padding-bottom: 24px; }
+  .tool-capabilities { padding-bottom: 24px; }
   .qq-capabilities :is(button, select, input:not([type=checkbox])) { min-height: 44px; }
 }
 

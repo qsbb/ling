@@ -1,4 +1,4 @@
-import { useId, type ReactNode } from 'react';
+import { useEffect, useId, useState, type ReactNode } from 'react';
 import { ChevronIcon } from './Icons';
 import './editor-controls.css';
 
@@ -41,6 +41,13 @@ export function SectionEditor<K extends string>({
       </div>
     </div>
   );
+}
+
+/** 首次进入才加载。切换到同一对象的其他分区时保留已打开的表单。 */
+export function EditorPane({ active, children }: { active: boolean; children: ReactNode }) {
+  const [visited, setVisited] = useState(active);
+  useEffect(() => { if (active) setVisited(true); }, [active]);
+  return active || visited ? <div className="editor-pane" hidden={!active}>{children}</div> : null;
 }
 
 interface ChoiceProps {

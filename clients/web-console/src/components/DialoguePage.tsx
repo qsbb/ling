@@ -1,6 +1,6 @@
 import { groupDefaults, replyRules } from './DialogueRules';
 import { GroupAccounts } from './GroupAccounts';
-import { useCallback, useMemo, useRef, useState, type SetStateAction } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type SetStateAction } from 'react';
 import { explainError, type ExplainedError } from '../errors';
 import {
   blockingSaveReason,
@@ -17,6 +17,9 @@ import type { SettingsConfig } from '../types';
 import { PolicyForm, fieldKeyWithinSection } from './PolicyForm';
 import { navigate, useLocationHref } from '../route';
 import { dialogueTabFromHref, dialogueTabHref, type DialogueTab } from '../tabs';
+import { useDialogueSection } from './useDialogueSection';
+import { EditorPane, SectionEditor } from './EditorControls';
+import { ChatIcon, MemoryIcon, PersonaIcon, SlidersIcon } from './Icons';
 import { GroupCulturePanel } from './GroupCulturePanel';
 import { PageTabPanel, PageTabs, SectionHeader, type PageTabSpec } from './PageTabs';
 import { ConnectorsPage } from './ConnectorsPage';
@@ -36,7 +39,6 @@ const TABS: readonly PageTabSpec<DialogueTab>[] = [
 
 export function DialoguePage({ onBack }: DialoguePageProps) {
   const tab = dialogueTabFromHref(useLocationHref());
-  const [groupRevision, refreshAccounts] = useState(0);
   const [repliesDirty, setRepliesDirty] = useState(false);
   const [groupsDirty, setGroupsDirty] = useState(false);
   const tabs = TABS.map(item => ({
@@ -52,10 +54,7 @@ export function DialoguePage({ onBack }: DialoguePageProps) {
         <PolicyForm embedded title="回复规则" hint="" section="dialogue" editor={replyRules} onDirtyChange={setRepliesDirty} onBack={onBack} />
       </PageTabPanel>
       <PageTabPanel tab="groups" current={tab} keepMounted={groupsDirty}>
-        <PolicyForm embedded title="群聊" hint="" onPublished={() => refreshAccounts(n => n + 1)}
-          section="dialogue" editor={groupDefaults} onDirtyChange={setGroupsDirty} onBack={onBack} />
-        <GroupAccounts key={groupRevision} />
-        <GroupCulturePanel />
+        <GroupSettings onBack={onBack} onDirtyChange={setGroupsDirty} />
       </PageTabPanel>
       <PageTabPanel tab="voice" current={tab}>
         <VoicePolicy onBack={onBack} />
@@ -65,6 +64,37 @@ export function DialoguePage({ onBack }: DialoguePageProps) {
         <StickerExpressionPanel />
       </PageTabPanel>
     </section>
+  );
+}
+
+function GroupSettings({ onBack, onDirtyChange }: DialoguePageProps & { onDirtyChange: (dirty: boolean) => void }) {
+  const [current, setCurrent] = useDialogueSection('groups', ['interaction', 'terms', 'accounts', 'defaults']);
+  const [revision, refreshAccounts] = useState(0);
+  const [defaults, setDefaults] = useState(false);
+  const [accounts, setAccounts] = useState(false);
+  const [interaction, setInteraction] = useState(false);
+  const [terms, setTerms] = useState(false);
+  const dirty = defaults || accounts || interaction || terms;
+  useEffect(() => { onDirtyChange(dirty); }, [dirty, onDirtyChange]);
+  return (
+    <SectionEditor label="群聊分区" current={current} onSelect={setCurrent} sections={[
+      { key: 'defaults', label: '默认规则', icon: <SlidersIcon />, detail: '所有群聊', pending: defaults },
+      { key: 'accounts', label: '账号设置', icon: <PersonaIcon />, detail: '按接收账号调整', pending: accounts },
+      { key: 'interaction', label: '群互动', icon: <ChatIcon />, detail: '群背景与互动偏好', pending: interaction },
+      { key: 'terms', label: '群黑话与梗', icon: <MemoryIcon />, detail: '学习与使用范围', pending: terms },
+    ]}>
+      <EditorPane active={current === 'defaults'}>
+        <PolicyForm embedded title="群聊" hint="" onPublished={() => refreshAccounts(n => n + 1)}
+          section="dialogue" editor={groupDefaults} onDirtyChange={setDefaults} onBack={onBack} />
+      </EditorPane>
+      <EditorPane active={current === 'accounts'}>
+        <GroupAccounts revision={revision} onDirtyChange={setAccounts} />
+      </EditorPane>
+      <EditorPane active={current === 'interaction' || current === 'terms'}>
+        <GroupCulturePanel active={current === 'interaction' || current === 'terms' ? current : null}
+          onInteractionChange={setInteraction} onTermsChange={setTerms} />
+      </EditorPane>
+    </SectionEditor>
   );
 }
 

@@ -196,10 +196,10 @@ function installFakeBackend(options: FakeOptions = {}) {
   return { calls, jargon, groups };
 }
 
-async function renderPanel(options: FakeOptions = {}) {
+async function renderPanel(options: FakeOptions = {}, terms = true) {
   const backend = installFakeBackend(options);
-  render(<GroupCulturePanel />);
-  await screen.findByTestId('group-jargon-item-jrg_dian');
+  render(<GroupCulturePanel active={terms ? 'terms' : 'interaction'} />);
+  await screen.findByTestId(terms ? 'group-jargon-item-jrg_dian' : 'group-personality-card');
   return backend;
 }
 
@@ -286,31 +286,31 @@ describe('groupCulture helpers', () => {
 
 describe('GroupPersonalityCard', () => {
   it('shows the selected group personality and PATCHes only changed keys to that group', async () => {
-    const { calls } = await renderPanel();
+    const { calls } = await renderPanel({}, false);
     expect(screen.queryByTestId('group-activity-slider')).toBeNull();
-    const save = screen.getByTestId('group-personality-save') as HTMLButtonElement;
-    expect(save.disabled).toBe(true);
+    expect(screen.queryByTestId('group-personality-save')).toBeNull();
 
-    fireEvent.click(screen.getByLabelText('允许跟读'));
-    fireEvent.click(screen.getByLabelText('允许回应戳一戳'));
+    fireEvent.click(within(screen.getByRole('radiogroup', { name: '跟读群消息' })).getByRole('radio', { name: '不允许' }));
+    fireEvent.click(within(screen.getByRole('radiogroup', { name: '回应戳一戳' })).getByRole('radio', { name: '不允许' }));
     expect(screen.queryByTestId('group-poke-poke_back')).toBeNull();
-    fireEvent.click(save);
+    expect(calls.some(call => call.method === 'PATCH')).toBe(false);
+    fireEvent.click(screen.getByTestId('group-personality-save'));
 
     await screen.findByText('群互动偏好已保存。');
     const patch = calls.find((c) => c.method === 'PATCH');
     expect(patch?.url).toBe(`/v1/group-culture/${GROUP_A}/settings`);
     expect(patch?.body).toEqual({ repeat_willingness: 0, poke_preference: 'ignore' });
-    expect((screen.getByTestId('group-personality-save') as HTMLButtonElement).disabled).toBe(true);
+    expect(screen.queryByTestId('group-personality-save')).toBeNull();
   });
 
   it('switching group shows that group\'s own personality, dropping the unsaved draft', async () => {
-    await renderPanel();
-    fireEvent.click(screen.getByLabelText('允许跟读'));
+    await renderPanel({}, false);
+    fireEvent.click(within(screen.getByRole('radiogroup', { name: '跟读群消息' })).getByRole('radio', { name: '不允许' }));
     fireEvent.change(screen.getByTestId('group-culture-select'), { target: { value: GROUP_B } });
-    await screen.findByTestId('group-jargon-item-jrg_ye');
+    await screen.findByText(/旧版活跃度为 90/);
     expect(screen.getByText(/旧版活跃度为 90/)).toBeTruthy();
     expect(screen.getByText(/被戳时可以开个玩笑/)).toBeTruthy();
-    expect((screen.getByTestId('group-personality-save') as HTMLButtonElement).disabled).toBe(true);
+    expect(screen.queryByTestId('group-personality-save')).toBeNull();
   });
 });
 
@@ -459,7 +459,7 @@ describe('GroupJargonManager', () => {
 
   it('shows an empty state when there are no groups', async () => {
     vi.stubGlobal('fetch', vi.fn(async () => jsonResponse([])));
-    render(<GroupCulturePanel />);
+    render(<GroupCulturePanel active="interaction" />);
     await screen.findByTestId('group-culture-no-groups');
     expect(screen.queryByTestId('group-personality-card')).toBeNull();
   });

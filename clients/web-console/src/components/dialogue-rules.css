@@ -2,7 +2,8 @@
   padding-inline: max(24px, calc((100% - 956px) / 2));
   scroll-padding-block-end: 104px;
 }
-.page.settings-view.dialogue-settings:has(.domain-tabpanel:not([hidden]) > .policy-editor) {
+.page.settings-view.dialogue-settings:has(.domain-tabpanel:not([hidden]) > .policy-editor),
+.page.settings-view.dialogue-settings:has(.domain-tabpanel:not([hidden]) .editor-pane:not([hidden]) > .policy-editor) {
   padding-bottom: 0;
 }
 .dialogue-settings .section-header { border-bottom: 0; padding-bottom: 4px; }

@@ -1,4 +1,5 @@
-import { useState, type CSSProperties } from 'react';
+import type { CSSProperties } from 'react';
+import { useDialogueSection } from './useDialogueSection';
 import type { GroupLimit } from '../types';
 import { ChoiceRow, SectionEditor } from './EditorControls';
 import { describeLimit, GroupLimitInput, validLimit } from './GroupLimitInput';
@@ -28,7 +29,7 @@ export const replyRules: PolicyEditor = {
 
 function ReplyRules(props: PolicyEditorProps) {
   const { values, edit, saving, changed, issues, actions } = props;
-  const [current, setCurrent] = useState<'private' | 'contact' | 'debug'>('private');
+  const [current, setCurrent] = useDialogueSection('replies', ['private', 'contact', 'debug']);
   function state(keys: readonly string[]) {
     return { pending: keys.some(key => changed.has(key)), error: keys.some(key => issues.has(key)) };
   }
@@ -106,7 +107,7 @@ function DailyLimit({ values, edit, saving, issues }: PolicyEditorProps) {
   const key = 'proactive_daily_limit';
   const value = values[key] ?? '';
   const error = issues.get(key);
-  const position = error ? 0 : Number(value);
+  const position = typeof value === 'number' ? Math.min(20, Math.max(0, Math.round(value))) : 0;
   return (
     <div className="rule-daily">
       <div className="rule-heading">
@@ -139,6 +140,7 @@ function QuietHours({ values, edit, saving, issues }: PolicyEditorProps) {
   const end = Number(values.quiet_end_minute ?? 0);
   const error = issues.get('quiet_start_minute') ?? issues.get('quiet_end_minute');
   const length = (end - start + 1440) % 1440;
+  const intervals: [number, number][] = start < end ? [[start, end]] : start > end ? [[0, end], [start, 1440]] : [];
   const duration = [length >= 60 && Math.floor(length / 60) + ' 小时', length % 60 > 0 && length % 60 + ' 分钟']
     .filter(Boolean).join(' ');
   function timeInput(key: 'quiet_start_minute' | 'quiet_end_minute') {
@@ -166,8 +168,7 @@ function QuietHours({ values, edit, saving, issues }: PolicyEditorProps) {
       </div>
       {!error && <div className="rule-quiet__day" aria-hidden="true">
         <div className="rule-quiet__track">
-          {(start < end ? [[start, end] as const] : start > end ? [[0, end], [start, 1440]] as const : [])
-            .map(([a, b]) => <i key={a} style={{ left: a / 14.4 + '%', width: (b - a) / 14.4 + '%' }} />)}
+          {intervals.map(([a, b]) => <i key={a} style={{ left: a / 14.4 + '%', width: (b - a) / 14.4 + '%' }} />)}
         </div>
         <div className="rule-quiet__ticks">{['00', '06', '12', '18', '24'].map(hour => <span key={hour}>{hour}</span>)}</div>
       </div>}

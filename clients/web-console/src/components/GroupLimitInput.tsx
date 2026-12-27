@@ -1,4 +1,5 @@
 import type { GroupLimit } from '../types';
+import './group-limit.css';
 
 export function describeLimit(value: GroupLimit): string {
   if (value === 'unlimited') return '不限';

@@ -181,6 +181,7 @@ export function PolicyForm({
       const config = await api.settingsConfig();
       onConfigLoadedRef.current?.(config);
       const raw = { ...config[section] } as unknown as Values;
+      if (section === 'dialogue') raw.group_attention_deferred ??= true;
       if (section === 'dialogue' && !raw.private_reply_preference) {
         raw.private_reply_preference = (raw.private_may_stay_silent === false || raw.private_may_stay_silent === 0)
           ? '私聊时希望尽量得到回应。' : '';

@@ -1,0 +1,24 @@
+.group-limit-input,
+.group-limit-input__fields {
+  display: flex;
+  gap: .5rem;
+  flex-wrap: wrap;
+  align-items: center;
+  min-width: 0;
+}
+.group-limit-input select, .group-limit-input__fields input {
+  min-width: 0;
+  max-width: 100%;
+  padding: 7px 10px;
+  min-height: var(--control-height);
+  font: inherit;
+  font-size: 14px;
+  color: var(--ink);
+  background: var(--control-bg);
+  border: 1px solid var(--line-strong);
+  border-radius: 9px;
+}
+.group-limit-input__fields label { display: flex; align-items: center; gap: .35rem; white-space: nowrap; }
+.group-limit-input__fields input { width: 5.5rem; }
+.group-limit-input small { flex-basis: 100%; color: var(--ink-soft); }
+.group-limit-input small[role='status'] { color: var(--warn); }

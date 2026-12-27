@@ -388,6 +388,7 @@ describe('对话工具设置', () => {
     expect(replies).not.toHaveProperty('group_reply_delivery_enabled');
     expect(replies).not.toHaveProperty('voice');
     await page.getByTestId('dialogue-tab-groups').click();
+    await page.getByRole('button', { name: /^默认规则/ }).click();
     const disclosure = page.locator('.policy-more');
     await disclosure.locator('summary').waitFor();
     expect(await disclosure.evaluate(node => node.hasAttribute('open'))).toBe(false);
