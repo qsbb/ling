@@ -1572,6 +1572,7 @@ button {
 }
 
 .back-link {
+  min-height: 28px;
   display: inline-flex;
   align-items: center;
   gap: 6px;

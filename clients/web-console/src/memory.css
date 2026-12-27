@@ -1324,6 +1324,7 @@
 }
 
 .sleep-original__open {
+  min-height: 28px;
   border: 0;
   background: transparent;
   padding: 0;

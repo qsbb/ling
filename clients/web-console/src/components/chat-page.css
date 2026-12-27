@@ -270,6 +270,7 @@
 }
 
 .message__pin {
+  min-height: 28px;
   display: inline-flex;
   align-items: center;
   gap: 4px;

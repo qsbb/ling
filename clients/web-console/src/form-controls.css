@@ -176,8 +176,10 @@ input[type='file']:enabled:hover::file-selector-button { background: var(--accen
 }
 @media (max-width: 760px), (pointer: coarse) {
   :where(label:has(> input:is([type='checkbox'], [type='radio']))) { min-height: 44px; }
-  :where(input:not([type='checkbox'], [type='radio'], [type='range']), textarea, select) {
-    font-size: 16px;
+  /* 聚焦文本或选项时，让移动浏览器保留当前缩放比例。 */
+  :root :is(input:not([type='checkbox'], [type='radio'], [type='range'], [type='file'], [type='button'], [type='submit']),
+    textarea, select):enabled:not([readonly]) {
+    font-size: max(1rem, 16px);
   }
 }
 

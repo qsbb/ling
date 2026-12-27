@@ -25,7 +25,7 @@
  * 而重新生成会**替换令牌并中断在途任务**。所以它留在原地，只靠两个明确的
  * 出口清掉：点「我已粘贴好」/离开页面。「离开就清掉」由组件卸载保证。
  */
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
 import { ApiError, api } from '../api';
 import { navigate, useLocationHref } from '../route';
 import { PageTabs } from './PageTabs';
@@ -467,6 +467,7 @@ export function SubmitPanel({
   onCancel: (task: DesktopTask) => void;
   cancelBusy: boolean;
 }): React.ReactElement {
+  const noteId = useId();
   const [text, setText] = useState('');
   const [localError, setLocalError] = useState<string | null>(null);
   const [pendingId, setPendingId] = useState<string | null>(null);
@@ -518,7 +519,7 @@ export function SubmitPanel({
   return (
     <section className="desktop-card desktop-submit" data-testid="desktop-submit">
       <header className="desktop-card__head">
-        <h2 className="desktop-card__title">写一段测试文本</h2>
+        <h2 className="desktop-card__title"><label htmlFor={noteId}>写一段测试文本</label></h2>
         <span className="desktop-card__meta" data-testid="desktop-submit-count" data-over={overLimit ? 'true' : 'false'}>
           {length} / 2000
         </span>
@@ -526,6 +527,9 @@ export function SubmitPanel({
 
       <textarea
         className="desktop-textarea"
+        id={noteId}
+        aria-describedby={noteId + '-help'}
+        aria-invalid={overLimit || !!localError}
         data-testid="desktop-note"
         value={text}
         rows={5}
@@ -538,7 +542,7 @@ export function SubmitPanel({
         }}
       />
 
-      <p className="desktop-card__note">
+      <p className="desktop-card__note" id={noteId + '-help'}>
         文字会原样进入记事本编辑区并被逐字回读。换行、连续空格、中文与 emoji 都保留。
       </p>
 

@@ -329,6 +329,7 @@
 }
 
 .tl-seg__toggle {
+  min-height: 28px;
   flex: none;
   display: inline-flex;
   align-items: center;
