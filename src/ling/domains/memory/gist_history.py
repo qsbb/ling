@@ -96,6 +96,7 @@ async def _available(db: AsyncSession, subject: str) -> bool:
 
 async def preview(
     db: AsyncSession, subject: str, policy: MemoryPolicy, window_id: str | None = None,
+    *, model: dict[str, str] | None = None,
 ) -> dict:
     result = status(await db.get(Sweep, subject))
     if not await _available(db, subject):
@@ -104,7 +105,8 @@ async def preview(
     records = stmt.with_only_columns(reason.label("reason"), maintain_column_froms=True).subquery()
     rows = await db.execute(select(records.c.reason, func.count()).group_by(records.c.reason))
     counts = {reason: count for reason, count in rows}
-    imports = await archive_gists.preview(db, subject, policy, window_id)
+    imports = await archive_gists.preview(db, subject, policy, window_id, model_ref=model["model_ref"] if model else None)
+    imports["model"] = model
     result["imports"] = imports
     result["messages"] = counts.pop("eligible", 0)
     result["eligible"] = result["messages"] + imports["eligible"]
@@ -137,7 +139,8 @@ async def _queue(db: AsyncSession, row: Sweep) -> None:
 
 async def control(
     db: AsyncSession, subject: str, action: str, run: str | None,
-    *, scope: str = "all", window_id: str | None = None,
+    *, scope: str = "all", window_id: str | None = None, model_ref: str | None = None,
+    scope_ref: str | None = None, policy: MemoryPolicy | None = None,
 ) -> dict | None:
     await db.scalar(select(Subject.id).where(Subject.id == subject).with_for_update())
     row = await db.get(Sweep, subject, with_for_update=True)
@@ -151,6 +154,13 @@ async def control(
             dest = archive_gists.choose(await archive_gists.destinations(db, subject), window_id)
             if not dest and (window_id or scope == "imports"):
                 return None
+        approved: list[str] = []
+        if model_ref:
+            if not dest or not policy:
+                return None
+            digest, approved, _ = await archive_gists.model_scope(db, subject, policy, dest, model_ref)
+            if not approved or digest != scope_ref:
+                return None
         if row is None:
             row = Sweep(subject_id=subject)
             db.add(row)
@@ -158,6 +168,7 @@ async def control(
         row.selection = {
             "scope": scope, "window": dest.window.id if dest else None,
             "stamp": dest.stamp if dest else None, "projected": 0,
+            "model_ref": model_ref, "approved": approved,
         }
         row.cursor_at = row.cursor_id = None
         row.step = row.queued = row.skipped = 0
@@ -166,6 +177,8 @@ async def control(
     else:
         row.step += 1
         row.state = {"resume": "running", "pause": "paused", "cancel": "cancelled"}[action]
+        if row.state == "cancelled":
+            row.selection = {**(row.selection or {}), "approved": []}
     if row.state == "running":
         await _queue(db, row)
     return status(row)
@@ -216,14 +229,20 @@ async def _advance_imports(db: AsyncSession, row: Sweep, policy: MemoryPolicy) -
     if not dest or dest.stamp != selection.get("stamp"):
         # Revoked sources no longer belong in this scan. A new grant needs a fresh selection.
         row.state = "complete"
+        row.selection = {**selection, "approved": []}
         return 0
-    count, more = await archive_gists.project(
+    count, pending, more = await archive_gists.project(
         db, row.subject_id, dest, policy, through=row.through, limit=PAGE,
+        model_ref=selection.get("model_ref"), approved=selection.get("approved"),
     )
     row.step += 1
-    row.selection = {**selection, "projected": selection.get("projected", 0) + count}
+    row.queued += pending
+    row.selection = {
+        **selection, "projected": selection.get("projected", 0) + count,
+        "approved": selection.get("approved", []) if more else [],
+    }
     if more:
         await _queue(db, row)
     else:
         row.state = "complete"
-    return count
+    return count + pending

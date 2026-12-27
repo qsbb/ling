@@ -21,7 +21,7 @@ _PAGE = 32
 def _unfinished(subject: str, days: int) -> tuple:
     return (
         Batch.subject_id == subject, Batch.version > Batch.processed, Batch.sealed.is_(False),
-        Batch.kind.in_(("live", "history")), available_batch(ready=False, retention_days=days),
+        Batch.kind.in_(("live", "history", "archive")), available_batch(ready=False, retention_days=days),
     )
 
 

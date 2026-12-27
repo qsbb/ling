@@ -9,11 +9,12 @@ from fastapi import APIRouter, Query, Request, Response
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import select
 
-from ling.api.deps import CurrentAuth, DbSession
+from ling.api.deps import ConfigDep, CurrentAuth, DbSession
 from ling.api.errors import LingError
 from ling.api.guards import SameOriginWrite
 from ling.api.routes import memory_paging
 from ling.contracts.v1 import ErrorCode
+from ling.domains.memory import archive_model
 from ling.domains.memory import gist_library as library
 from ling.domains.memory.gist_proposal import validate_proposal
 from ling.infra.gist_privacy import available_batch
@@ -98,11 +99,21 @@ class Scan(BaseModel):
     run: str | None = None
     scope: Literal["all", "messages", "imports"] = "all"
     window_id: str | None = Field(None, min_length=1, max_length=64)
+    model_ref: str | None = Field(None, min_length=64, max_length=64)
+    scope_ref: str | None = Field(None, min_length=64, max_length=64)
+    allow_model_transfer: bool = Field(False, strict=True)
+
+
+async def _approved(config: ConfigDep, ref: str | None, allow: bool) -> None:
+    if not allow:
+        raise LingError(ErrorCode.forbidden, "请先确认整理模型和发送范围", status_code=403)
+    if not archive_model.approved(await config.effective(), ref):
+        raise LingError(ErrorCode.conflict, "整理模型已变更，请重新核对接收方", status_code=409)
 
 
 @router.get("/history")
 async def preview_history(
-    auth: CurrentAuth, session: DbSession, response: Response,
+    auth: CurrentAuth, session: DbSession, response: Response, config: ConfigDep,
     window_id: str | None = Query(None, min_length=1, max_length=64),
 ) -> dict:
     from ling.domains.memory.gist_history import preview
@@ -111,19 +122,29 @@ async def preview_history(
     policy = await published_memory_policy(session)
     if policy.gist_mode not in {"active", "shadow"}:
         raise _missing()
-    return await preview(session, auth.user.subject_id, policy, window_id)
+    return await preview(
+        session, auth.user.subject_id, policy, window_id, model=archive_model.destination(await config.effective()),
+    )
 
 
 @router.post("/history")
-async def history(body: Scan, auth: SameOriginWrite, session: DbSession) -> dict:
+async def history(body: Scan, auth: SameOriginWrite, session: DbSession, config: ConfigDep) -> dict:
     from ling.domains.memory.gist_history import control
 
-    if body.action in {"start", "resume"} and not (await published_memory_policy(session)).can_consolidate:
+    policy = await published_memory_policy(session)
+    if body.action in {"start", "resume"} and not policy.can_consolidate:
         raise _missing()
+    if body.model_ref or body.allow_model_transfer or body.scope_ref:
+        if body.action != "start" or not body.window_id or body.scope == "messages":
+            raise LingError(ErrorCode.invalid_request, "请选择接续导入记录的私聊", status_code=422)
+        await _approved(config, body.model_ref, body.allow_model_transfer)
     result = await control(
         session, auth.user.subject_id, body.action, body.run, scope=body.scope, window_id=body.window_id,
+        model_ref=body.model_ref, scope_ref=body.scope_ref, policy=policy,
     )
     if result is None:
+        if body.model_ref:
+            raise LingError(ErrorCode.conflict, "可整理的旧摘要已变化，请重新核对", status_code=409)
         raise _missing()
     return result
 
@@ -164,6 +185,7 @@ async def original(
             "role": "archive", "text": source.text, "at": source.created_at.isoformat(),
             "memory_id": source.id, "corrected": bool(source.supersedes),
             "source": (source.import_source or {}).get("source"),
+            "span": item.evidence.get("span") if not item.edited else None,
         }
     message = await session.scalar(select(Message).where(
         Message.id == refs[position], Message.window_id == batch.window_id,

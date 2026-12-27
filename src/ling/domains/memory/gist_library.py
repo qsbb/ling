@@ -230,6 +230,6 @@ async def prepare_history(db: AsyncSession, subject: str, policy: MemoryPolicy) 
     )
     dest = archive_gists.choose(await archive_gists.destinations(db, subject), None)
     if dest and queued < 32:
-        count, _ = await archive_gists.project(db, subject, dest, policy, through=utcnow(), limit=32 - queued)
+        count, _, _ = await archive_gists.project(db, subject, dest, policy, through=utcnow(), limit=32 - queued)
         queued += count
     return queued

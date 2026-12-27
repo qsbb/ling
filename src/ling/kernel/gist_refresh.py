@@ -7,13 +7,14 @@ from collections.abc import Awaitable, Callable
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from ling.domains.memory import archive_model
 from ling.domains.memory.gist_store import TOPIC, apply_proposal, materials
 from ling.domains.memory.purge import claim_still_valid
 from ling.infra.db import session_scope
 from ling.infra.gist_privacy import available_batch
 from ling.infra.models import MemoryGistBatch as Batch
-from ling.infra.models import Message, Subject, Window
-from ling.kernel import reflection
+from ling.infra.models import MemoryRow, Message, Subject, Window
+from ling.kernel import archive_generation, reflection
 from ling.kernel.gist_generation import generate
 from ling.kernel.gist_metrics import GistAttempt
 from ling.models.router import ModelRouter, RequestWithdrawn
@@ -111,23 +112,34 @@ async def _run(
             attempt.code = "model_unavailable"
             raise RuntimeError("记忆整理模型未就绪")
         subject, window_id = batch.subject_id, batch.window_id
-        messages, previous = await materials(db, batch)
         persona = await reflection.reflection_persona(db, batch.persona_id, group=group)
-        observation: dict = {
-            "persona": persona,
-            "messages": [
-                {"id": k, "role": m.role, "text": m.text, "speaker": "对方" if m.role == "user" else "角色本人"}
-                for k, m in messages.items()
-            ],
-            "previous": [
-                {"id": k, "title": e.title, "gist": e.gist, "detail": e.detail}
-                for k, e in previous.items()
-            ],
-        }
-        if group:
-            observation["audience"] = "这些发言来自同一位群成员，仅概括其在本群说过的事，不推测身份或私下偏好。"
-        ids = {k: m.id for k, m in messages.items()}
-        old = {k: e.id for k, e in previous.items()}
+        chunk = None
+        model_ref = None
+        if batch.kind == "archive":
+            basis = batch.basis or {}
+            model_ref = basis.get("model_ref")
+            if not archive_model.approved(cfg, model_ref) or len(batch.import_ids) != 1 or batch.message_ids:
+                raise RequestWithdrawn
+            source = await db.get_one(MemoryRow, batch.import_ids[0])
+            chunk = archive_generation.section(source.text, basis.get("cursor", 0))
+            ids, old = {}, {}
+        else:
+            messages, previous = await materials(db, batch)
+            observation: dict = {
+                "persona": persona,
+                "messages": [
+                    {"id": k, "role": m.role, "text": m.text, "speaker": "对方" if m.role == "user" else "角色本人"}
+                    for k, m in messages.items()
+                ],
+                "previous": [
+                    {"id": k, "title": e.title, "gist": e.gist, "detail": e.detail}
+                    for k, e in previous.items()
+                ],
+            }
+            if group:
+                observation["audience"] = "这些发言来自同一位群成员，仅概括其在本群说过的事，不推测身份或私下偏好。"
+            ids = {k: m.id for k, m in messages.items()}
+            old = {k: e.id for k, e in previous.items()}
 
     async def recheck() -> None:
         # No lock is held while waiting for the model. Reopen a short read
@@ -138,12 +150,17 @@ async def _run(
             current = await config(db).effective()
             if not current.memory.can_consolidate or not await db.scalar(await pending(db)):
                 raise RequestWithdrawn
+            if chunk and not archive_model.approved(current, model_ref):
+                raise RequestWithdrawn
             if current.revision != cfg.revision or persona != await reflection.reflection_persona(
                 db, batch.persona_id, group=group,
             ):
                 raise RuntimeError("记忆整理配置已变更")
 
-    proposal = await generate(router, cfg, observation, recheck=recheck, attempt=attempt)
+    if chunk:
+        events = await archive_generation.generate(router, cfg, chunk, persona, recheck=recheck, attempt=attempt)
+    else:
+        proposal = await generate(router, cfg, observation, recheck=recheck, attempt=attempt)
     attempt.code = "stale"
     async with session_scope() as db:
         await db.scalar(select(Subject.id).where(Subject.id == subject).with_for_update())
@@ -151,7 +168,12 @@ async def _run(
         await lock_dialogue_config(db)
         if not await claim_still_valid(db) or lease and not await lease.valid(db, topic=TOPIC):
             return
-        await db.execute(select(Message.id).where(Message.id.in_(ids.values())).order_by(Message.id).with_for_update())
+        if chunk:
+            locked = await db.get(MemoryRow, source.id, with_for_update=True)
+            if not locked:
+                return
+        else:
+            await db.execute(select(Message.id).where(Message.id.in_(ids.values())).order_by(Message.id).with_for_update())
         live = await db.scalar((await pending(db)).with_for_update())
         if not live:
             return
@@ -162,6 +184,13 @@ async def _run(
             db, live.persona_id, group=group,
         ):
             raise RuntimeError("记忆整理配置已变更")
+        if chunk:
+            if not archive_model.approved(current, model_ref) or live.basis != batch.basis:
+                raise RequestWithdrawn
+            assert locked is not None
+            count = await archive_generation.store(db, live, locked, chunk, events)
+            attempt.complete(count or 0, "page" if count is None else "stored" if count else "empty")
+            return
         messages, previous = await materials(db, live)
         if ids != {k: m.id for k, m in messages.items()} or old != {k: e.id for k, e in previous.items()}:
             return

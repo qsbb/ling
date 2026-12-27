@@ -11,13 +11,13 @@ import re
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 
-from sqlalchemy import any_, func, or_, select
-from sqlalchemy.dialects.postgresql import array
+from sqlalchemy import String, and_, any_, bindparam, delete, func, or_, select
+from sqlalchemy.dialects.postgresql import ARRAY, array
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from ling.domains.memory.gist_store import TOPIC, withdraw_shares
+from ling.domains.memory.gist_store import MAX_SOURCE_LENGTH, TOPIC, enqueue, withdraw_shares
 from ling.domains.memory.purge import current_generation, has_open_purge
-from ling.infra.gist_privacy import usable_import
+from ling.infra.gist_privacy import archive_fingerprint, usable_import
 from ling.infra.models import (
     MemoryGist,
     MemoryGistDecision,
@@ -134,9 +134,25 @@ def _matches(dest: Destination):
     )
 
 
-def _covered(subject: str):
+def _unfinished(subject: str):
+    return (
+        Batch.subject_id == subject, Batch.kind == "archive", Batch.processed < Batch.version,
+        Batch.sealed.is_(False),
+    )
+
+
+def _covered(subject: str, dest: Destination | None = None, model_ref: str | None = None):
+    # A changed model cannot consume a grant issued to the old destination.
+    # An explicit new scan can restart that work from the source, without mixing drafts.
+    current = []
+    if model_ref and dest:
+        current.append(~and_(
+            *_unfinished(subject), Batch.window_id == dest.window.id,
+            Batch.basis["model_ref"].as_string().is_distinct_from(model_ref),
+        ))
     return select(Batch.id).where(
         Batch.subject_id == subject, Batch.kind == "archive", Batch.import_ids.contains(array([MemoryRow.id])),
+        *current,
     ).correlate(MemoryRow).exists() | select(MemoryGistDecision.event_id).where(
         MemoryGistDecision.subject_id == subject, MemoryGistDecision.action != "ungroup",
         MemoryRow.id == any_(MemoryGistDecision.sources),
@@ -152,26 +168,50 @@ def candidates(subject: str, policy: MemoryPolicy, at: datetime, dest: Destinati
     return query.where(*_matches(dest)) if dest else query
 
 
+async def model_scope(
+    db: AsyncSession, subject: str, policy: MemoryPolicy, dest: Destination, model_ref: str,
+) -> tuple[str, list[str], int]:
+    # The import timestamp is historical. A new upload can predate the sweep,
+    # so a date cursor alone cannot restrict a grant to the previewed rows.
+    rows = await db.execute(candidates(subject, policy, utcnow(), dest).where(
+        ~_covered(subject, dest, model_ref), func.length(MemoryRow.text) > MAX_SUMMARY,
+    ).with_only_columns(archive_fingerprint(), func.length(MemoryRow.text)).order_by(MemoryRow.id))
+    versions: list[str] = []
+    chars = 0
+    for fingerprint, length in rows:
+        versions.append(fingerprint)
+        chars += length
+    digest = hashlib.sha256(json.dumps([subject, dest.stamp, model_ref, versions]).encode()).hexdigest()
+    return digest, versions, chars
+
+
 async def preview(
     db: AsyncSession, subject: str, policy: MemoryPolicy, window_id: str | None = None,
+    *, model_ref: str | None = None,
 ) -> dict:
     options = await destinations(db, subject)
     dest = choose(options, window_id)
     rows = await db.execute(candidates(subject, policy, utcnow(), dest).with_only_columns(
-        _covered(subject).label("done"), (func.length(MemoryRow.text) > MAX_SUMMARY).label("long"),
-        func.count(), maintain_column_froms=True,
+        _covered(subject, dest, model_ref).label("done"), (func.length(MemoryRow.text) > MAX_SUMMARY).label("long"),
+        func.count(), func.sum(func.length(MemoryRow.text)), maintain_column_froms=True,
     ).group_by("done", "long"))
-    ready = waiting = covered = 0
-    for done, long, count in rows:
+    ready = waiting = covered = chars = 0
+    for done, long, count, size in rows:
         if done:
             covered += count
         elif long:
             waiting += count
+            chars += size
         else:
             ready += count
+    scope_ref = None
+    if waiting and dest and model_ref:
+        scope_ref, versions, chars = await model_scope(db, subject, policy, dest, model_ref)
+        waiting = len(versions)
     return {
         "eligible": ready if dest else 0, "needs_window": 0 if dest else ready,
         "covered": covered, "needs_model": waiting, "windows": [d.public() for d in options],
+        "model_characters": chars, "section_length": MAX_SOURCE_LENGTH, "scope_ref": scope_ref,
         "window_id": dest.window.id if dest else None,
     }
 
@@ -207,24 +247,39 @@ def _event(row: MemoryRow, batch: Batch) -> MemoryGist:
 
 async def project(
     db: AsyncSession, subject: str, dest: Destination, policy: MemoryPolicy, *,
-    through: datetime, ids: list[str] | None = None, limit: int = 32,
-) -> tuple[int, bool]:
+    through: datetime, ids: list[str] | None = None, limit: int = 32, model_ref: str | None = None,
+    approved: list[str] | None = None,
+) -> tuple[int, int, bool]:
     """The caller holds the owner lock. Existing projections and decisions are coverage."""
     if not policy.can_consolidate:
-        return 0, False
+        return 0, 0, False
     stmt = candidates(subject, policy, through, dest).where(
-        ~_covered(subject), func.length(MemoryRow.text) <= MAX_SUMMARY,
+        ~_covered(subject, dest, model_ref),
     )
+    included = [func.length(MemoryRow.text) <= MAX_SUMMARY]
+    if model_ref and approved:
+        included.append(archive_fingerprint() == any_(bindparam("approved", approved, type_=ARRAY(String))))
+    stmt = stmt.where(or_(*included))
     if ids is not None:
         stmt = stmt.where(MemoryRow.id.in_(ids))
     rows = list(await db.scalars(stmt.order_by(MemoryRow.created_at, MemoryRow.id).limit(limit + 1).with_for_update()))
     access = await db.get(SessionPolicyRow, subject)
     pairs = [(row, _batch(row, dest, access.revision if access else 0, policy)) for row in rows[:limit]]
+    pending = [r.id for r, _ in pairs if len(r.text) > MAX_SUMMARY]
+    if pending:
+        await db.execute(delete(Batch).where(
+            *_unfinished(subject), Batch.window_id == dest.window.id, Batch.import_ids.overlap(pending),
+        ).execution_options(synchronize_session=False))
+        for row, batch in pairs:
+            if len(row.text) > MAX_SUMMARY:
+                batch.processed, batch.sealed = 0, False
+                batch.basis = {**(batch.basis or {}), "model_ref": model_ref}
+                await enqueue(db, batch)
     db.add_all(b for _, b in pairs)
     await db.flush()
-    db.add_all(_event(r, b) for r, b in pairs)
+    db.add_all(_event(r, b) for r, b in pairs if b.sealed)
     await db.flush()
-    return len(pairs), len(rows) > limit
+    return len(pairs) - len(pending), len(pending), len(rows) > limit
 
 
 async def queue_import(
@@ -245,14 +300,12 @@ async def process_import(db: AsyncSession, payload: dict, policy: MemoryPolicy) 
     if not dest or dest.stamp != payload["stamp"]:
         return 0
     ids = payload["imports"]
-    added, _ = await project(db, subject, dest, policy, through=utcnow(), ids=ids, limit=len(ids))
+    added, _, _ = await project(db, subject, dest, policy, through=utcnow(), ids=ids, limit=len(ids))
     return added
 
 
 async def invalidate(db: AsyncSession, ids: list[str]) -> None:
     if ids:
-        from sqlalchemy import delete
-
         affected = Batch.import_ids.overlap(ids)
         await withdraw_shares(db, affected, erase=True)
         await db.execute(delete(Batch).where(affected).execution_options(synchronize_session=False))
