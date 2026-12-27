@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import json
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, replace
 from datetime import timedelta
 from typing import Any
@@ -19,7 +20,7 @@ from sqlalchemy import func, select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from ling.capabilities import action_settlement
+from ling.capabilities import action_settlement, qq_activity
 from ling.capabilities.action_settlement import (
     ACTIVITY_TERMINAL,
     KIND,
@@ -600,7 +601,7 @@ async def project_tools(
     scope = Scope(source.actor_id, subject, source.id, origin, grant["revision"], binding(source))
     async with independent_session_scope() as db:
         try:
-            _, connector, specs, permit = await _bound(db, scope, resolve, settings=settings)
+            target, connector, specs, permit = await _bound(db, scope, resolve, settings=settings)
             scope = replace(scope, permit=permit)
         except ScopeError:
             return []
@@ -610,6 +611,10 @@ async def project_tools(
     revision = digest([scope.revision, scope.source_binding, permit, getattr(connector, "_qq_observed_version", None)])
     for name, spec in specs.items():
         spec = replace(spec, binding_revision=revision)
+        if name in qq_activity.LISTINGS:
+            spec = qq_activity.reader_spec(
+                spec, in_group=target.visibility == "group_scope", activity=origin.startswith("activity:")
+            )
         same_window = bool(actions and name == actions.send and not spec.requires_confirmation
                            and source.id == grant.get("target_window_id")
                            and source.visibility == "subject_private" and origin.startswith("turn:"))
@@ -820,6 +825,17 @@ async def propose(settings: Settings, scope: Scope, resolve, name: str, args: di
             },
             detail="等待管理员核对目标和参数" if spec.requires_confirmation else "已登记，尚未派发",
         )
+        if activity and target.visibility == "group_scope":
+            from ling.infra.models import ActivityRow
+
+            if name in qq_activity.PARENTS:
+                activity_id, _, number = scope.origin.removeprefix("activity:").rpartition(":")
+                row = await db.get(ActivityRow, activity_id)
+                if row and str(row.checkpoint.get("step")) == number:
+                    previous = row.checkpoint.get("observation") or {}
+                    if (previous.get("evidence_ref") and previous.get("status") == "observed"
+                            and await activity_receipt(db, settings, row, previous) == previous):
+                        op.payload["input_page"] = previous["evidence_ref"]
         db.add_all(
             [op, IdempotencyKey(id=new_id("idem"), scope=KIND, key=scope_key, result_ref=op.id)]
         )
@@ -958,7 +974,25 @@ async def dispatch(
         )
     # This commit marks the side-effect boundary. Never switch route/replay on lost acknowledgement.
     async def finish(report: dict) -> dict:
-        return await _finish(op_id, channel, report, expected=claim)
+        async def capture(db: AsyncSession) -> str | None:
+            from ling.capabilities import qq_execution, qq_state
+
+            if p["tool"] not in qq_activity.LISTINGS:
+                return None
+            try:
+                view = qq_execution.scope_for(connector, target, target.platform_account_ref, scope.subject)
+                return await qq_activity.capture(
+                    db, view, SecretBox(settings), op_id, p["tool"], report.get("data"),
+                    getattr(connector, "_qq_observed_version", None), args,
+                )
+            except qq_state.ScopeError:
+                return None  # The original observation stands even if no durable index is possible.
+
+        keep = (channel == "onebot" and target.visibility == "group_scope"
+                and scope.origin.startswith("activity:") and report.get("status") == "observed"
+                and report.get("operation_id", op_id) == op_id and not report.get("evidence_ref")
+                and report.get("evidence_type") == "bound_native_observation")
+        return await _finish(op_id, channel, report, expected=claim, capture=capture if keep else None)
 
     try:
         from connectors.desktop.qq_actions import qq_execution_settings
@@ -1024,12 +1058,16 @@ async def check_dispatch_claim(settings: Settings, op_id: str) -> None:
 
 
 async def _finish(
-    op_id: str, channel: str, result: dict, *, expected: str | None = None
+    op_id: str, channel: str, result: dict, *, expected: str | None = None,
+    capture: Callable[[AsyncSession], Awaitable[str | None]] | None = None,
 ) -> dict:
     async def record() -> dict:
         async with independent_session_scope() as db:
+            report = result
+            if capture and (ref := await capture(db)):
+                report = {**report, "evidence_ref": ref}
             settled = await action_settlement.settle_action(
-                db, op_id, channel, result, expected=expected
+                db, op_id, channel, report, expected=expected
             )
             if settled is None:
                 raise ScopeError("proposal_changed" if expected else "operation_not_found")
@@ -1180,6 +1218,7 @@ async def activity_receipt(db, settings, row, obs):
         or op.state not in ACTIVITY_TERMINAL
         or op.payload.get("origin") != f"activity:{row.id}:{offered}"
         or op.payload.get("tool") != obs.get("tool")
+        or not _permit_matches(settings, op.payload)
         or not await _current_grant(db, settings, op)
     ):
         return None
@@ -1211,6 +1250,34 @@ async def activity_receipt(db, settings, row, obs):
         "evidence_type": op.payload.get("evidence_type"),
         "evidence_ref": op.payload.get("evidence_ref"),
     }
+
+
+async def activity_listing(db, settings, row, obs, resolve) -> dict | None:
+    """Resolve only the original operation's visible group items. Never repeat the remote list call."""
+    from ling.capabilities import qq_execution, qq_state
+
+    if (not resolve or obs.get("tool") not in qq_activity.LISTINGS
+            or obs.get("evidence_type") != "bound_native_observation" or obs.get("status") != "observed"
+            or not obs.get("evidence_ref") or await activity_receipt(db, settings, row, obs) != obs):
+        return None
+    op = await db.get(Operation, obs["operation_id"])
+    target = await db.get(Window, op.payload["target"])
+    connector = resolve(target)
+    if inspect.isawaitable(connector):
+        connector = await connector
+    if (not connector or target.visibility != "group_scope" or target.id != op.payload["source"]
+            or target.channel != "onebot" or not target.platform_account_ref):
+        return None
+    try:
+        scope = qq_execution.scope_for(connector, target, target.platform_account_ref, op.subject_id)
+        live_account = getattr(connector, "verified_recovery_receiver", None)
+        if not live_account or await live_account() != target.platform_account_ref:
+            return None
+    except (qq_state.ScopeError, TimeoutError, ChannelError):
+        return None
+    return await qq_activity.reread(
+        db, scope, SecretBox(settings), obs, getattr(connector, "_qq_observed_version", None),
+    )
 
 
 async def resume_observed_activity(settings: Settings, op_id: str) -> None:

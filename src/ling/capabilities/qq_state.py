@@ -121,6 +121,65 @@ async def remember(
     return key
 
 
+def _available_refs(binding: BoundScope, target: str | None):
+    q = select(QQBoundReference).where(
+        QQBoundReference.actor == binding.actor,
+        QQBoundReference.instance == binding.db_instance,
+        QQBoundReference.receiver == binding.receiver,
+        QQBoundReference.window_id == binding.window_id,
+        QQBoundReference.subject == binding.subject,
+        QQBoundReference.expires > datetime.now(UTC),
+        QQBoundReference.claimed_by.is_(None),
+    )
+    if target is not None:
+        q = q.where(QQBoundReference.target == target)
+    return q.execution_options(populate_existing=True)
+
+
+async def _read_value(
+    db: AsyncSession, scope: BoundScope, box: SecretBox, row: QQBoundReference
+) -> Any:
+    if row.source_message:
+        from ling.infra.models import Message
+
+        msg = await db.get(Message, row.source_message, populate_existing=True)
+        if (
+            msg is None
+            or msg.window_id != scope.window_id
+            or msg.retracted_at is not None
+            or msg.recalled_at is not None
+            or msg.memory_hidden_at is not None
+        ):
+            raise ScopeError("source_withdrawn")
+    try:
+        return json.loads(box.decrypt(row.ciphertext))
+    except (InvalidTag, ValueError, UnicodeError):
+        # Rotation or corruption is not consent. Do not burn the one-use object.
+        raise ScopeError("unreadable_bound_source") from None
+
+
+async def verify_refs(
+    db: AsyncSession,
+    scope: BoundScope,
+    box: SecretBox,
+    refs: list[tuple[str, set[str]]],
+    *,
+    target: str,
+) -> None:
+    """Check a whole observation without claiming any child or changing its position."""
+    if not refs:
+        return
+    if any(not isinstance(key, str) or not key.startswith("qr_") for key, _ in refs):
+        raise ScopeError("unwitnessed_object")
+    q = _available_refs(scope, target).where(QQBoundReference.id.in_({key for key, _ in refs}))
+    rows = {row.id: row for row in await db.scalars(q)}
+    for key, kinds in refs:
+        row = rows.get(key)
+        if row is None or row.kind not in kinds:
+            raise ScopeError("scope_expired_or_used")
+        await _read_value(db, scope, box, row)
+
+
 async def get_ref(
     db: AsyncSession,
     scope: BoundScope,
@@ -135,39 +194,13 @@ async def get_ref(
     if not isinstance(ref, str) or not ref.startswith("qr_"):
         raise ScopeError("unwitnessed_object")
     binding = scope.for_account() if account_request else scope
-    q = select(QQBoundReference).where(
-        QQBoundReference.id == ref,
-        QQBoundReference.kind.in_(kinds),
-        QQBoundReference.actor == binding.actor,
-        QQBoundReference.instance == binding.db_instance,
-        QQBoundReference.receiver == binding.receiver,
-        QQBoundReference.window_id == binding.window_id,
-        QQBoundReference.subject == binding.subject,
-        QQBoundReference.expires > datetime.now(UTC),
-        QQBoundReference.claimed_by.is_(None),
+    q = _available_refs(binding, target).where(
+        QQBoundReference.id == ref, QQBoundReference.kind.in_(kinds)
     )
-    if target is not None:
-        q = q.where(QQBoundReference.target == target)
     row = await db.scalar(q)
     if row is None:
         raise ScopeError("scope_expired_or_used")
-    if row.source_message:
-        from ling.infra.models import Message
-
-        msg = await db.get(Message, row.source_message, populate_existing=True)
-        if (
-            msg is None
-            or msg.window_id != scope.window_id
-            or msg.retracted_at is not None
-            or msg.recalled_at is not None
-            or msg.memory_hidden_at is not None
-        ):
-            raise ScopeError("source_withdrawn")
-    try:
-        value = json.loads(box.decrypt(row.ciphertext))
-    except (InvalidTag, ValueError, UnicodeError):
-        # Rotation or corruption is not consent. Do not burn the one-use object.
-        raise ScopeError("unreadable_bound_source") from None
+    value = await _read_value(db, scope, box, row)
     if claim:
         claim_id = await db.scalar(
             update(QQBoundReference)

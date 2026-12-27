@@ -25,6 +25,7 @@ from ling.ports.computer_use import ComputerRequest
 
 ACTION = "computer_use"
 GOAL = TypeAdapter(c.Goal)
+MODE_LABELS = {"read": "只读", "operate": "操作窗口", "field": "替换选定编辑区"}
 
 
 @dataclass(frozen=True)
@@ -71,7 +72,7 @@ async def options(db, settings, cfg, now, *, only: str | None = None) -> dict[st
             checks.append("copy")
         if mode == "operate" and policy["scope"].get("artifact"):
             checks.append("artifact")
-        label = {"read": "只读", "operate": "操作窗口", "field": "替换选定编辑区"}[mode]
+        label = MODE_LABELS[mode]
         if policy["vision_model"]:
             label += "，沿用选留内容时只看控件" if only else "，按需看图"
         if computer_readings.grant_limit(grant, cfg, now):
