@@ -1195,6 +1195,7 @@ it('群聊的独处浏览由管理员单独开启，称呼和授权随窗口隔�
     const req = route.request(), id = req.url().split('/').at(-1);
     if (req.method() === 'PUT') {
       expect(id).toBe('w0');
+      expect(req.headers()['content-type']).toBe('application/json');
       if (fail) {
         fail = false;
         return route.fulfill({ status: 409, json: { error: { code: 'conflict', message: '版本变化' } } });

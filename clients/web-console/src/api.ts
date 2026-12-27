@@ -2875,11 +2875,11 @@ export const api = {
     return request('/v1/desktop/qq/grant',{cache:'no-store'});
   },
   saveQQDevice(grant:QQDeviceGrant): Promise<{granted:boolean}> {
-    return request('/v1/desktop/qq/grant',{method:'PUT',body:JSON.stringify(grant)});
+    return request('/v1/desktop/qq/grant', jsonInit('PUT', grant));
   },
   revokeQQDevice(): Promise<{granted:boolean}> {return request('/v1/desktop/qq/grant',{method:'DELETE'});},
   reconcileQQDevice(operation_id:string,group_number:string): Promise<{state:string;can_submit:boolean}> {
-    return request('/v1/desktop/qq/reconcile',{method:'POST',body:JSON.stringify({operation_id,group_number})});
+    return request('/v1/desktop/qq/reconcile', jsonInit('POST', { operation_id, group_number }));
   },
   qqCapabilities(): Promise<QQCapabilityOverview> {
     return request('/v1/settings/qq-capabilities', {cache:'no-store'});
@@ -2888,35 +2888,33 @@ export const api = {
     return request('/v1/settings/qq-capabilities/windows/' + encodeURIComponent(id), {cache:'no-store'});
   },
   setQQGrant(id: string, body: QQGrant): Promise<QQGrant> {
-    return request('/v1/settings/qq-capabilities/windows/' + encodeURIComponent(id), {method:'PUT', body:JSON.stringify(body)});
+    return request('/v1/settings/qq-capabilities/windows/' + encodeURIComponent(id), jsonInit('PUT', body));
   },
   qqOperation(id: string): Promise<QQOperation> {
     return request('/v1/settings/qq-capabilities/operations/' + encodeURIComponent(id), {cache:'no-store'});
   },
   qqDecision(id: string, decision: 'confirm'|'cancel', digest: string): Promise<QQOperation> {
     return request('/v1/settings/qq-capabilities/operations/' + encodeURIComponent(id) + '/' + decision,
-      {method:'POST', body:JSON.stringify({digest})});
+      jsonInit('POST', { digest }));
   },
   setNaturalGrant(id:string,revision:string,enabled:boolean):Promise<{revision:string;enabled:boolean}> {
-    return request('/v1/settings/tool-plugins/'+encodeURIComponent(id)+'/natural',{method:'PUT',body:JSON.stringify({revision,enabled})});
+    return request('/v1/settings/tool-plugins/'+encodeURIComponent(id)+'/natural', jsonInit('PUT', { revision, enabled }));
   },
   mcpReview(id: string): Promise<{server: string; name: string; arguments: Record<string, unknown>; digest: string}> {
     return request('/v1/settings/tool-activity/mcp/' + encodeURIComponent(id), { cache: 'no-store' });
   },
   mcpDecision(id: string, decision: 'confirm' | 'cancel', digest: string): Promise<{status: string}> {
     return request('/v1/settings/tool-activity/mcp/' + encodeURIComponent(id) + '/' + decision,
-      { method: 'POST', body: JSON.stringify({ digest }) });
+      jsonInit('POST', { digest }));
   },
   toolActivity(): Promise<import('./toolActivity').ToolActivity> {
     return request('/v1/settings/tool-activity', { cache: 'no-store' });
   },
   setToolLimit(id: string, revision: number, paused: boolean): Promise<import('./toolActivity').ToolScope> {
-    return request('/v1/settings/tool-activity/windows/' + encodeURIComponent(id), {
-      method: 'PUT', body: JSON.stringify({ revision, paused }),
-    });
+    return request('/v1/settings/tool-activity/windows/' + encodeURIComponent(id), jsonInit('PUT', { revision, paused }));
   },
   restoreTool(key: import('./toolActivity').LegacyLimit, revision: number): Promise<unknown> {
-    return request('/v1/settings/tool-activity/restore', { method: 'POST', body: JSON.stringify({ key, revision }) });
+    return request('/v1/settings/tool-activity/restore', jsonInit('POST', { key, revision }));
   },
   toolStatus(): Promise<{
     tools_enabled: boolean;
