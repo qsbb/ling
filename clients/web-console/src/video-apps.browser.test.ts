@@ -65,7 +65,7 @@ async function catalog(page: Page) {
       item.last_seen_at = '2026-10-14T10:30:00Z';
       item.progress.frames = { kind: 'frames', note: '画面里，橘色的灯光映在青灰色的路面上。',
         seen_ms: [12000, 14000, 16000, 18000], more: true };
-      item.suggestions[0]!.state = 'opened';
+      if (item.suggestions[0]) item.suggestions[0].state = 'opened';
       item.revision++;
       home.pending = [];
       home.recent = [item];
@@ -412,3 +412,23 @@ for (const width of [1440, 320]) {
     } finally { await page.close(); }
   }, 25_000);
 }
+
+it('同一分集的多个稍后看起点只邀请选中的一个', async () => {
+  const page = await browser.newPage({ viewport: { width: 390, height: 810 } });
+  try {
+    const errors = await fixture(page);
+    const { item, history, invalid } = await catalog(page);
+    item.saved = true;
+    item.details.saved_starts = [4, 8];
+    item.suggestions = [];
+    page.setDefaultTimeout(5000);
+    await page.goto(origin + '/dashboard?view=apps&app=bilibili&tab=library&item=work');
+    await page.getByText('稍后看 · 00:04', { exact: true }).waitFor();
+    const target = page.locator('.vid-between').filter({ has: page.getByText('稍后看 · 00:08', { exact: true }) });
+    await layout(page);
+    await target.getByText('从这里邀请').click();
+    await expect.poll(() => history.length).toBe(1);
+    expect(history[0]).toMatchObject({ path: '/sessions', payload: { item_id: 'work', start_sec: 8 } });
+    expect([...invalid, ...errors]).toEqual([]);
+  } finally { await page.close(); }
+}, 25_000);

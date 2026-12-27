@@ -59,7 +59,8 @@ export function ItemButton({ item, open, badge }: {item: Item; open: (id: string
       <strong>{item.title}</strong>
       <small>{metadata(item)}</small>
       <Progress item={item} />
-      <small className="vid-flags">{[badge, item.hidden && '不再推荐', item.favorite && '已收藏', item.saved && '稍后看',
+      <small className="vid-flags">{[badge, item.hidden && '不再推荐', item.favorite && '已收藏',
+        item.saved && (d.saved_starts?.length ? '稍后看 ' + d.saved_starts.map(stamp).join('、') : '稍后看'),
         !badge && item.suggestions.some(p => p.state === 'pending') && '待选'].filter(Boolean).join(' · ')}</small>
     </span>
     <span aria-hidden="true">›</span>

@@ -10,7 +10,7 @@ export type Evidence = {
 export type Description = {
   kind: 'bilibili' | 'link' | 'clip' | 'album'; url?: string; page?: number; parts?: number;
   part_title?: string; bvid?: string; cid?: number; duration_sec?: number;
-  tags?: string[]; category?: string; intro?: string; samples?: number;
+  tags?: string[]; category?: string; intro?: string; samples?: number; saved_starts?: number[];
 };
 export type Suggestion = {
   id: string; message: string; start_sec: number; state: 'pending' | 'skipped' | 'later' | 'opened';
@@ -45,7 +45,7 @@ export type Discovery = { source: 'search' | 'popular' | 'related'; query?: stri
 export type Materials = {
   title: string; comments: string[]; danmaku: string; subtitles: {start_sec: number; text: string}[]; intro: string;
 };
-export type Added = { line: number; issue?: string; changed?: boolean; item_id?: string };
+export type Added = { line: number; issue?: string; changed?: boolean; item_id?: string; start_sec?: number };
 export type Mutation = 'save' | 'unsave' | 'favorite' | 'unfavorite' | 'hide' | 'unhide' | 'withdraw' | 'remove';
 export type Control = 'pause' | 'resume' | 'end';
 export type ListResult = { items: Item[]; next: string | null };
@@ -78,10 +78,10 @@ export const videoApi = {
   },
   review: (platform: Platform, id: string, signal?: AbortSignal) =>
     read<ReviewChoice>(home(platform) + '/reviews/' + encodeURIComponent(id), signal),
-  change: (item: Item, action: Mutation, suggestion_id?: string) =>
-    post<{item: Item | null}>(itemPath(item.platform, item.id), { action, revision: item.revision, suggestion_id }),
-  invite: (platform: Platform, request_id: string, item_id?: string, replay = false) =>
-    post<Session>(home(platform) + '/sessions', { request_id, item_id, replay }),
+  change: (item: Item, action: Mutation, suggestion_id?: string, start_sec?: number) =>
+    post<{item: Item | null}>(itemPath(item.platform, item.id), { action, revision: item.revision, suggestion_id, start_sec }),
+  invite: (platform: Platform, request_id: string, item_id?: string, replay = false, start_sec?: number) =>
+    post<Session>(home(platform) + '/sessions', { request_id, item_id, replay, start_sec }),
   control: (platform: Platform, session: Session, action: Control) =>
     post<Session>(home(platform) + '/sessions/' + encodeURIComponent(session.id), { action, version: session.version }),
   resolve: (platform: Platform, links: string[], signal?: AbortSignal) =>

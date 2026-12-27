@@ -57,6 +57,7 @@ class Change(Input):
     revision: int = Field(strict=True, ge=1)
     action: Literal["save", "unsave", "favorite", "unfavorite", "hide", "unhide", "withdraw", "remove"]
     suggestion_id: str | None = None
+    start_sec: int | None = Field(None, strict=True, ge=0)
 
 
 class Discover(Input):
@@ -70,6 +71,7 @@ class Invite(Input):
     request_id: str = Field(min_length=1, max_length=128, pattern=r"^[0-9a-zA-Z._-]+$")
     item_id: str | None = None
     replay: bool = False
+    start_sec: int | None = Field(None, strict=True, ge=0)
 
 
 class Command(Input):
@@ -161,6 +163,8 @@ async def invite(
     platform: Platform, body: Invite, auth: OwnerWrite, session: DbSession, settings: SettingsDep, config: ConfigDep,
 ) -> dict:
     _readable(platform, settings)
+    if body.start_sec is not None and (not body.item_id or platform != "bilibili"):
+        raise invalid("请指定保留了起点的 B 站分集")
     if emergency_stopped(settings):
         raise forbidden("自主工具已暂停")
     subject = auth.user.subject_id
@@ -169,7 +173,7 @@ async def invite(
     with shelf_errors():
         row = await video_sessions.begin(
             session, actor=settings.actor_id, subject=subject, platform=platform, now=utcnow(),
-            item_id=body.item_id, request_id=body.request_id, replay=body.replay,
+            item_id=body.item_id, request_id=body.request_id, replay=body.replay, start_sec=body.start_sec,
         )
     return await _session_view(session, row)
 
@@ -335,7 +339,7 @@ async def add_items(
             except library.ShelfChanged as exc:
                 results.append({"line": r.line, "issue": str(exc)})
                 continue
-            results.append({"line": r.line, "item_id": item.id, "changed": changed})
+            results.append({"line": r.line, "item_id": item.id, "changed": changed, "start_sec": r.source.start_sec})
     return {"results": results}
 
 
@@ -351,7 +355,9 @@ async def change_item(
         ).with_for_update())
         if not item:
             raise not_found("这条记录已不可用")
-        await library.change(session, item, body.revision, body.action, body.suggestion_id)
+        if body.start_sec is not None and body.action != "unsave":
+            raise invalid("单独移除起点时请使用移出稍后看")
+        await library.change(session, item, body.revision, body.action, body.suggestion_id, body.start_sec)
     return {"item": (await _entries(session, [item]))[0] if body.action != "remove" else None}
 
 

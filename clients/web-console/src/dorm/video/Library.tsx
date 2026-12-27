@@ -78,7 +78,7 @@ function SourceInfo({ url }: {url: string}) {
 type DetailProps = {
   activity: string | null;
   data: Overview; id: string; revision: string; add: (url: string) => void; busy: boolean;
-  invite: (id: string, replay?: boolean) => void; changed: () => void; back: () => void;
+  invite: (id: string, replay?: boolean, start?: number) => void; changed: () => void; back: () => void;
   search: (request: Discovery) => void;
 };
 
@@ -100,12 +100,13 @@ export function WorkDetail({ data, id, activity, revision, invite, busy: locked,
   const canInvite = !data.session && !data.other_platform && !item.hidden && d.kind !== 'link' && canRead;
   const disabled = busy || writing || locked;
   const pending = item.suggestions.filter(s => s.state === 'pending');
-  const edit = async (action: Mutation, pick?: string) => {
+  const points = d.saved_starts ?? [];
+  const edit = async (action: Mutation, pick?: string, position?: number) => {
     if (disabled) return;
     setWriting(true);
     setActionError('');
     try {
-      await videoApi.change(item, action, pick);
+      await videoApi.change(item, action, pick, position);
       if (action === 'remove') back();
       changed();
     } catch (e) {
@@ -141,9 +142,19 @@ export function WorkDetail({ data, id, activity, revision, invite, busy: locked,
       <ErrorNote error={actionError} />
       <section className="vid-stack vid-section">
         <h3>本地片库</h3>
+        {points.map(start => <div key={start} className="vid-between">
+          <strong>稍后看 · {stamp(start)}</strong>
+          <div className="vid-actions">
+            {canInvite && (points.length > 1 || pending.length > 0) && !pending.some(s => s.start_sec === start) &&
+              <button className="button button--small" disabled={disabled}
+              onClick={() => invite(id, false, start)}>从这里邀请</button>}
+            {points.length > 1 && <button className="button button--small" disabled={disabled}
+              onClick={() => edit('unsave', undefined, start)}>移除起点</button>}
+          </div>
+        </div>)}
         <div className="vid-actions">
           <button className="button button--small" disabled={disabled} onClick={() => edit(item.saved ? 'unsave' : 'save')}>
-            {item.saved ? '移出稍后看' : '放入稍后看'}
+            {points.length > 1 ? '全部移出稍后看' : item.saved ? '移出稍后看' : '放入稍后看'}
           </button>
           <button className="button button--small" disabled={disabled} onClick={() => edit(item.favorite ? 'unfavorite' : 'favorite')}>
             {item.favorite ? '取消收藏' : '本地收藏'}
@@ -160,7 +171,11 @@ export function WorkDetail({ data, id, activity, revision, invite, busy: locked,
         {item.suggestions.map(s => <div key={s.id} className="vid-line">
           <div className="vid-between">
             <strong>{states[s.state]}{s.start_sec ? ' · 从 ' + stamp(s.start_sec) + ' 开始' : ''}</strong>
-            {s.state === 'pending' && <button className="button button--small" disabled={disabled} onClick={() => edit('withdraw', s.id)}>撤回建议</button>}
+            {s.state === 'pending' && <div className="vid-actions">
+              {d.kind === 'bilibili' && (pending.length > 1 || points.length > 0) && canInvite && <button className="button button--small"
+                disabled={disabled} onClick={() => invite(id, false, s.start_sec)}>从这里邀请</button>}
+              <button className="button button--small" disabled={disabled} onClick={() => edit('withdraw', s.id)}>撤回建议</button>
+            </div>}
           </div>
           {s.message && <p>{s.message}</p>}
         </div>)}

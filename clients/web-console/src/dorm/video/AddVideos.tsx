@@ -6,7 +6,7 @@ import { failure, videoApi, type Added, type Overview, type Preview } from './ap
 type Entry = Preview & { start: string; page: number };
 type Props = {
   data: Overview; initial: string; close: () => void; changed: () => void; open: (id: string) => void;
-  invite: (id?: string) => void; busy: boolean; shown: boolean; suspend: () => void;
+  invite: (id?: string, replay?: boolean, start?: number) => void; busy: boolean; shown: boolean; suspend: () => void;
 };
 
 function target(row: Entry) {
@@ -178,7 +178,7 @@ export function AddVideos({ data, initial, close, changed, open, invite, busy, s
               <input className="field__input" value={message} maxLength={300} disabled={disabled}
                 onChange={e => setMessage(e.target.value)} />
             </label>
-            <p>作品与留言会交给她的决策模型。她可以略过、留到稍后或分批看。稍后看只在本地保存分集。</p>
+            <p>推荐会把作品和留言交给她选择。稍后看只留下分集和起点，她之后也能挑选。两者都保存在 Ling。</p>
           </>}
           <div className="vid-actions">
             {bili && <button className="button button--primary" disabled={disabled || invalid} onClick={() => submit('suggest')}>递给她 · {ready.length} 条</button>}
@@ -198,7 +198,9 @@ export function AddVideos({ data, initial, close, changed, open, invite, busy, s
           {!!successes.length && submitted.action === 'suggest' && !data.session && !data.other_platform &&
             (bili || data.capabilities.can_analyze_uploads) &&
             <button className="button button--primary" disabled={disabled} onClick={() => {
-              close(); invite(successes.length === 1 ? successes[0]!.item_id : undefined);
+              close();
+              const only = successes.length === 1 ? successes[0] : undefined;
+              invite(only?.item_id, false, bili ? only?.start_sec : undefined);
             }}>请她现在看</button>}
           {successes.length === 1 && <button className="button" disabled={disabled} onClick={() => {
             close(); open(successes[0]!.item_id!);

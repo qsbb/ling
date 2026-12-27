@@ -151,6 +151,8 @@ async def _cards(db, row, *, lock=False, persona=None, grant=None):
         item = by_id.get(entry["item"])
         if entry.get("done") or not item:
             continue
+        if entry.get("bookmark") and entry["start"] not in library.saved_starts(item):
+            continue
         pick = next((p for p in picks.get(item.id, []) if p.id == entry["pick"]), None)
         if entry["pick"] and (not pick or pick.state not in ("pending", "opened")):
             continue
@@ -284,7 +286,7 @@ async def _decide(settings, router, turn: Turn, clock, check) -> tuple[int, str]
             if pick and pick.state == "pending":
                 pick.state = "skipped" if action == "skip" else "later"
             if action == "later":
-                item.saved = True
+                library.save_at(item, entry["start"])
             item.revision += 1
             video["reason"] = "她略过了这条" if action == "skip" else "她留到稍后看"
             _advance(db, row, video, now)

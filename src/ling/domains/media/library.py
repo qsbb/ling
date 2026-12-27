@@ -71,6 +71,24 @@ async def find_or_create(
     return item, True
 
 
+def saved_starts(item: VideoItem) -> list[int]:
+    if not item.saved or item.details["kind"] != "bilibili":
+        return []
+    return item.details.get("saved_starts") or [0]
+
+
+def save_at(item: VideoItem, position: int) -> bool:
+    if item.details["kind"] != "bilibili":
+        changed = not item.saved
+    else:
+        points = saved_starts(item)
+        changed = position not in points
+        if changed:
+            item.details = {**item.details, "saved_starts": sorted([*points, position])}
+    item.saved = True
+    return changed
+
+
 async def add(
     db: AsyncSession, actor: str, subject: str, source: Source, *, action: str, message: str,
 ) -> tuple[VideoItem, bool]:
@@ -93,11 +111,13 @@ async def add(
         elif pick.state != "pending" or pick.message != message:
             pick.message, pick.state = message, "pending"
             changed = True
-    elif action == "save" and not item.saved:
-        item.saved = True
-        changed = True
-    if item.details != source.details or item.title != source.title or item.author != source.author:
-        item.details, item.title, item.author = source.details, source.title[:240], source.author[:120]
+    elif action == "save":
+        changed = save_at(item, source.start_sec)
+    details = dict(source.details)
+    if points := saved_starts(item):
+        details["saved_starts"] = points
+    if item.details != details or item.title != source.title or item.author != source.author:
+        item.details, item.title, item.author = details, source.title[:240], source.author[:120]
         changed = True
     if changed and not created:
         item.revision += 1
@@ -181,21 +201,31 @@ def present(item: VideoItem, picks: list[VideoSuggestion]) -> dict:
 
 async def change(
     db: AsyncSession, item: VideoItem, revision: int, action: str,
-    suggestion_id: str | None = None,
+    suggestion_id: str | None = None, start_sec: int | None = None,
 ) -> None:
     if item.revision != revision:
         raise ShelfChanged("另一处已经更新了这条视频，请刷新后重试")
     if action == "remove":
         await db.delete(item)
         return
-    if action == "withdraw":
+    if action == "save":
+        save_at(item, 0)
+    elif action == "unsave":
+        points = saved_starts(item)
+        if start_sec is not None and start_sec not in points:
+            raise ShelfChanged("这个起点已移除，请刷新")
+        remaining = [p for p in points if p != start_sec] if start_sec is not None else []
+        item.saved = bool(remaining)
+        item.details = {k: v for k, v in item.details.items() if k != "saved_starts"}
+        if remaining:
+            item.details = {**item.details, "saved_starts": remaining}
+    elif action == "withdraw":
         pick = await db.get(VideoSuggestion, suggestion_id) if suggestion_id else None
         if not pick or pick.item_id != item.id or pick.state != "pending":
             raise ShelfChanged("这条建议已处理或已撤回")
         await db.delete(pick)
     else:
         field, value = {
-            "save": ("saved", True), "unsave": ("saved", False),
             "favorite": ("favorite", True), "unfavorite": ("favorite", False),
             "hide": ("hidden", True), "unhide": ("hidden", False),
         }[action]

@@ -18,7 +18,7 @@ from ling.domains.media.slot import DEFAULT_LEASE_SECONDS
 from ling.domains.memory.self_timeline import SelfTimelineService
 from ling.infra.models import ActivityRow, IdempotencyKey, LiveSessionRow, User
 from ling.infra.security import new_id
-from ling.infra.video_library import VideoItem, VideoSuggestion
+from ling.infra.video_library import VideoItem
 from ling.kernel import activity_continuity as continuity
 from ling.kernel import video_reading
 from ling.settings.user_preferences import owner_subject_id
@@ -99,7 +99,7 @@ async def clip_consent(db, subject: str, config) -> tuple[int, int] | None:
 
 async def candidates(
     db: AsyncSession, actor: str, subject: str, platform: str,
-    *, item_id: str | None = None, replay: bool = False,
+    *, item_id: str | None = None, replay: bool = False, start_sec: int | None = None,
 ) -> list[dict]:
     base = library.query_items(actor, subject, platform).where(
         ~VideoItem.hidden, VideoItem.details["kind"].as_string() != "link",
@@ -122,9 +122,15 @@ async def candidates(
             items.insert(0, pinned)
         by_item = await library.picks_for(db, items)
         for item in items:
-            picks: list[VideoSuggestion | None] = [p for p in by_item.get(item.id, []) if p.state == "pending"]
-            for pick in picks or [None]:
-                start = pick.start_sec if pick else 0
+            picks = {p.start_sec: p for p in by_item.get(item.id, []) if p.state == "pending"}
+            saved = library.saved_starts(item)
+            starts = list(dict.fromkeys([*picks, *saved]))
+            if item is pinned and start_sec is not None:
+                if start_sec not in starts:
+                    raise library.ShelfChanged("指定起点已撤回，请重新选择")
+                starts = [start_sec]
+            for start in starts or [0]:
+                pick = picks.get(start)
                 restart = replay and item is pinned
                 if not video_reading.available(item, start, replay=restart):
                     if not pick:
@@ -133,7 +139,7 @@ async def candidates(
                     restart = True
                 choices.append({
                     "item": item.id, "pick": pick.id if pick else None,
-                    "start": start, "restart": restart,
+                    "start": start, "restart": restart, "bookmark": not pick and start in saved,
                 })
         if len(batch) < 8:
             break
@@ -165,7 +171,7 @@ async def offer(db, settings, config) -> list[str]:
 async def begin(
     db: AsyncSession, *, actor: str, subject: str, platform: str, now: datetime,
     item_id: str | None = None, request_id: str | None = None, replay: bool = False,
-    independent: ActivityRow | None = None,
+    independent: ActivityRow | None = None, start_sec: int | None = None,
 ) -> ActivityRow:
     await library.lock_shelf(db, actor)
     key = sha256(f"{actor}:{subject}:{request_id}".encode()).hexdigest()
@@ -175,7 +181,7 @@ async def begin(
         ))
         if prior and prior.result_ref:
             old = await db.get(ActivityRow, prior.result_ref)
-            if old and is_session(old) and (
+            if old and is_session(old) and old.checkpoint[KEY].get("requested_start") == start_sec and (
                 old.checkpoint[KEY]["platform"], old.checkpoint[KEY]["requested"], old.checkpoint[KEY]["replay"]
             ) == (platform, item_id, replay):
                 return old
@@ -183,13 +189,13 @@ async def begin(
     current = await active(db, actor)
     if current:
         raise library.ShelfChanged("已有一轮视频浏览，结束后可以重新邀请")
-    choices = await candidates(db, actor, subject, platform, item_id=item_id, replay=replay)
+    choices = await candidates(db, actor, subject, platform, item_id=item_id, replay=replay, start_sec=start_sec)
     if not choices:
         raise library.ShelfChanged("还没有可看的内容，请先添加建议或选择一条片库记录")
     generation = await library.generation(db, subject)
     video = {
         "platform": platform, "subject": subject, "generation": generation, "queue": choices,
-        "requested": item_id, "replay": replay, "current": None, "control": 0,
+        "requested": item_id, "requested_start": start_sec, "replay": replay, "current": None, "control": 0,
         "count": 0, "stage": "queued", "reason": "", "tried": [],
     }
     svc = ActivityService(db, actor_id=actor)

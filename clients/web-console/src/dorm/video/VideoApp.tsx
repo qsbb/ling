@@ -181,12 +181,12 @@ export function VideoApp({ platform, expanded, expand }: {platform: Platform; ex
       if (cause instanceof ApiError && cause.status > 0 && cause.status < 500) invitation.current = undefined;
     } finally { setBusy(false); changed(); }
   }
-  function invite(id?: string, replay = false) {
-    const key = JSON.stringify([platform, id, replay]);
+  function invite(id?: string, replay = false, start?: number) {
+    const key = JSON.stringify([platform, id, replay, start]);
     if (invitation.current?.key !== key) invitation.current = { key, token: createUuid() };
     const { token } = invitation.current;
     void run(async () => {
-      await videoApi.invite(platform, token, id, replay);
+      await videoApi.invite(platform, token, id, replay, start);
       invitation.current = undefined;
     }, true);
   }

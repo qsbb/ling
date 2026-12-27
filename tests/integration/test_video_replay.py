@@ -90,3 +90,58 @@ async def test_different_persona_never_receives_prior_impressions(logged_in, mon
     await player.advance(0, "finish")
     assert "蓝色的街角" not in str(player.prompts[-1])
     assert (await logged_in.client.get(BILI + "/items/" + item)).json()["history"]
+
+
+async def test_multiple_saved_positions_preserve_each_other_and_match_only_the_invitation(logged_in, monkeypatch):
+    import asyncio
+
+    player = Playback(logged_in, monkeypatch)
+    client = logged_in.client
+    root = BILI + "/items"
+    links = [BV + "?p=2&t=8", BV + "?p=2&t=4"]
+
+    async def save(link):
+        response = await client.post(root, json={"action": "save", "links": [link]})
+        assert response.status_code == 200
+        return response.json()["results"][0]
+    first, other = await asyncio.gather(*(save(link) for link in links))
+    assert first["item_id"] == other["item_id"] and first["changed"] and other["changed"]
+    item = first["item_id"]
+    assert not (await save(links[0]))["changed"]
+    await player.enqueue([BV + "?p=2"])
+    path = root + "/" + item
+    original = (await client.get(path)).json()["item"]
+    assert original["details"]["saved_starts"] == [4, 8]
+    payload = {"request_id": "pinned", "item_id": item, "start_sec": 8}
+    result = await client.post(BILI + "/sessions", json=payload)
+    player.aid = result.json()["id"]
+    assert (await client.post(BILI + "/sessions", json={**payload, "start_sec": 4})).status_code == 409
+    await player.advance(0, "frames", 1)
+    assert [c["从第几秒开始"] for c in player.prompts[0]["候选"]] == [8]
+    assert player.seen == [{"本批画面位置（毫秒）": [8000, 10000]}]
+    await player.advance(1, "finish")
+    stale = {"action": "unsave", "start_sec": 8, "revision": original["revision"]}
+    assert (await client.post(path, json=stale)).status_code == 409
+    revision = (await client.get(path)).json()["item"]["revision"]
+    result = await client.post(path, json={**stale, "revision": revision})
+    remaining = result.json()["item"]
+    assert remaining["saved"] and remaining["details"]["saved_starts"] == [4]
+    assert (await client.post(BILI + "/sessions", json={**payload, "request_id": "gone"})).status_code == 409
+    assert remaining["suggestions"][0]["state"] == "pending"
+    assert remaining["progress"]["frames"]["seen_ms"] == [8000, 10000]
+
+
+async def test_removing_a_position_cancels_old_queued_read(logged_in, monkeypatch):
+    player = Playback(logged_in, monkeypatch)
+    client = logged_in.client
+    (item,) = await player.enqueue([BV + "?p=2&t=4"])
+    await player.start("leave", item)
+    await player.advance(0, "later", 1)
+    await player.advance(1, "finish")
+    path = BILI + "/items/" + item
+    work = (await client.get(path)).json()["item"]
+    assert work["details"]["saved_starts"] == [4]
+    await player.start("retry", item)
+    assert (await client.post(path, json={"action": "unsave", "start_sec": 4, "revision": work["revision"]})).status_code == 200
+    row = await player.advance(0, "frames", 1)
+    assert row.state == "cancelled" and player.downloads == [] and not player.seen
