@@ -10,6 +10,7 @@ import pytest
 
 from ling.domains.agenda.observation import ObservationRegistry, ObservationSource, OfferedFact
 from ling.kernel import phone_attention as phone
+from ling.kernel.attention_state import AttentionNow
 from ling.kernel.visibility import GROUP_VISIBILITY
 
 
@@ -39,9 +40,8 @@ async def test_phone_opening_receives_only_current_actor_observations(monkeypatc
     monkeypatch.setattr(phone, "_interest", AsyncMock(return_value=False))
     monkeypatch.setattr(phone, "current_worker_source", AsyncMock(return_value=True))
     monkeypatch.setattr(phone, "utcnow", lambda: at + timedelta(seconds=1))
-    from ling.domains.presence import body
-
-    monkeypatch.setattr(body, "rest", AsyncMock(return_value=SimpleNamespace(occupied=False)))
+    attention = AsyncMock(return_value=AttentionNow(version=("private-attention-id",)))
+    monkeypatch.setattr(phone, "current_attention", attention)
     monkeypatch.setattr(phone, "autonomous_life_paused", AsyncMock(return_value=paused))
 
     fact = OfferedFact("private-key", "self", "作者观察", "v1", label="空余位置", value=0)
@@ -84,7 +84,7 @@ async def test_phone_opening_receives_only_current_actor_observations(monkeypatc
     assert model["当前计划类别"] == "reading"
     assert "群通知" in model
     assert not any(secret in payload for secret in (
-        "private-window-id", "private-message-id", "private-key", "other actor secret",
+        "private-window-id", "private-message-id", "private-key", "other actor secret", "private-attention-id",
     ))
     assert await picked.authorized(session, settings.actor_id)
     if enabled and not paused:
@@ -94,5 +94,9 @@ async def test_phone_opening_receives_only_current_actor_observations(monkeypatc
         offered.remove(fact)
         assert not await picked.authorized(session, settings.actor_id)
         assert session.scalars.await_count == 2  # denied before touching the notice the third time
+        offered.append(fact)
     else:
         assert "facts" not in model and model["精力"] == 50 and not requests
+    attention.return_value = AttentionNow(version=("different-activity",))
+    assert not await picked.authorized(session, settings.actor_id)
+    assert session.scalars.await_count == 2
