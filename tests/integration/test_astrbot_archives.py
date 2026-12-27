@@ -359,6 +359,42 @@ async def test_explicit_persona_selection_and_no_direct_links_between_distinct_l
             assert len(item["related"]) == 1
 
 
+async def test_two_plugins_share_the_confirmed_bot_scope_without_inventing_a_source_id(logged_in, monkeypatch):
+    env, c = logged_in, logged_in.client
+    await _bind(env)
+    await consolidate(env, monkeypatch)
+    first = "在八角亭对面的小桥，发现了一只小刺猬。"
+    second = "小刺猬第二天回到了树丛里。"
+    native = _native_entry("hedgehog", content=first, persona_id=PERSONA)
+    data = _bundle(_lm(_lm_row(18, second)), _native_archive(native))
+    p = await _preview(env, data)
+    assert p["accepted"] == 2 and p["destination"]["bot_qq"] == BOT_QQ
+    await _commit(env, data, p)
+    await worker.handle_memory_gist(await _job())
+    # Checks use the owner's confirmed scope. The export itself still
+    # supplied no old bot identifier, so don't invent one in provenance.
+    async with session_scope() as db:
+        provenance = (await db.scalars(select(MemoryRow.import_source).where(MemoryRow.text == second))).one()
+        assert provenance["bot_qq"] == ""
+    old = [i for i in await _index(env) if i["kind"] == "archive"]
+    assert len(old) == 2
+    for item in old:
+        url = f"/v1/memory/gists/{item['id']}"
+        detail = (await c.get(url + "?revision=1")).json()
+        [neighbor] = detail["related"]
+        assert neighbor["via"] == "topic" and neighbor["label"] == "小刺猬"
+        result = await c.get(url + "/review", params={"revision": 1, "q": "刺猬"})
+        assert [i["gist"] for i in result.json()["items"]] == [second if detail["gist"] == first else first]
+    blocked = _native_archive(native, {"record_type": "acl_policy", "data": {
+        "window_scope": "private", "window_id": OWNER_QQ, "recall_enabled": 0,
+    }})
+    assert (await _preview(env, blocked, headers={"X-Ling-Import-Library": "other"}))["withdrawn"] == 0
+    restricted = await _preview(env, blocked)
+    assert restricted["withdrawn"] == 2
+    await _commit(env, blocked, restricted)
+    assert [i["kind"] for i in await _index(env)] == ["live"]
+
+
 async def test_mixed_migration_manifest_and_unattributed_rows(logged_in):
     from tests.integration.test_astrbot_memory_import import _archive, _record
 

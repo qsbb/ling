@@ -248,8 +248,9 @@ async def plan_restrictions(db: AsyncSession, archive: Archive, target: ImportTa
             peer_filter.append(info["scope"].as_string() == "private")
         elif scope == "group" and target.include_group:
             peer_filter.append(and_(info["scope"].as_string() == scope, info["group_id"].as_string() == peer))
+    scope_bot = func.coalesce(info["selected_bot_qq"].as_string(), info["bot_qq"].as_string())
     by_policy = and_(
-        or_(false(), *peer_filter), info["bot_qq"].as_string() == archive.source.bot_qq,
+        or_(false(), *peer_filter), scope_bot == archive.source.bot_qq,
         info["owner_qq"].as_string() == archive.source.owner_qq,
         func.coalesce(info["library"].as_string(), "") == target.library,
         func.coalesce(info["persona_id"].as_string(), "") == archive.source.persona_id,

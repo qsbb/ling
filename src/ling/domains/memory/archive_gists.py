@@ -45,7 +45,7 @@ def _archive_scope(row: MemoryRow) -> str:
     meta = row.import_source or {}
     parts = [
         row.source_account, meta.get("library", ""), meta.get("persona_id", ""),
-        meta.get("bot_qq"), meta.get("session_id"),
+        meta.get("bot_qq") or meta.get("selected_bot_qq", ""), meta.get("session_id"),
     ]
     return hashlib.sha256(json.dumps(parts).encode()).hexdigest()
 

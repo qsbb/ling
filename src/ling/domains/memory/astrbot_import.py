@@ -1021,6 +1021,8 @@ async def _insert_memories(
                 "platform": record.platform,
                 "session_id": record.session_id,
                 "bot_qq": record.owner_bot_id,
+                # The selected scope is not proof of a missing exporter field.
+                **({"selected_bot_qq": source.bot_qq} if source.bot_qq and not record.owner_bot_id else {}),
                 "owner_qq": source.owner_qq,
                 "occurred_at": record.occurred_at.isoformat() if record.occurred_at else None,
                 "created_at": record.created_at.isoformat(),
