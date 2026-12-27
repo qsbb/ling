@@ -13,6 +13,7 @@ from ling.capabilities import (
     qq_qzone_observation,
     qq_snowluma,
 )
+from ling.capabilities import qq_snowluma_files as sl_files
 from ling.capabilities import qq_snowluma_groups as sl_groups
 from ling.capabilities.qq_catalog import (
     field_types,
@@ -493,6 +494,8 @@ async def execute_onebot(
             observed: Any
             if capability == qq_contacts.LIKERS:
                 observed = await qq_contacts.likers(db, s, keybox(connector), data)
+            elif sl and action in sl_files.READS:
+                observed = await sl_files.observe(db, s, keybox(connector), action, args, p, data)
             elif sl and action in qq_contacts.READS:
                 observed = await qq_contacts.observe(db, s, keybox(connector), action, data)
             elif sl and action in sl_groups.READS:
@@ -611,6 +614,21 @@ async def execute_onebot(
             data={"own_message_ref": ref},
         )
     try:
+        if sl and action in sl_files.CONTRACTS:
+            if await connector.verified_recovery_receiver(refresh=True) != receiver:
+                return result(
+                    "unknown", "write_account_rotated", "文件操作期间账号改变，无法确认结果。"
+                )
+            found = await sl_files.readback(connector, action, p, data)
+            if found and await connector.verified_recovery_receiver(refresh=True) == receiver:
+                return result(
+                    "succeeded", "native_state_readback", "已在目标群目录核实文件或文件夹。"
+                )
+            return result(
+                "submitted",
+                "native_action_accepted",
+                "平台已接受文件操作，尚无最终状态的独立回读。",
+            )
         if await verify_effect(connector, s, action, p, target, sl=sl):
             return result("succeeded", "native_state_readback", "已从原账号读回目标状态。")
     except ChannelError:

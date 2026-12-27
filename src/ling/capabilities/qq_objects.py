@@ -64,10 +64,30 @@ async def source_value(db: Any, s: BoundScope, box: Any, ref: str, kind: str, ta
         if len(candidates) != 1:
             raise ScopeError("no_unique_scoped_asset")
         return candidates[0]
-    v, _ = await get_ref(db, s, box, ref, {kind}, target=target)
+    kinds = {kind, "sl_asset"} if kind == "resource" else {kind}
+    v, row = await get_ref(db, s, box, ref, kinds, target=target)
+    if row.kind == "sl_asset":
+        v = v["url"]
     if kind in {"resource", "url"} and not cdn_url(v):
         raise ScopeError("unsupported_resource_origin")
     return v
+
+
+def validate_resource_label(value: str) -> None:
+    # Filenames are labels, not paths. Never let one escape a platform destination.
+    if not value.strip() or re.search(r"[/\\:\x00-\x1f]", value) or value in {".", ".."}:
+        raise ScopeError("invalid_resource_label")
+
+
+async def selected_group(db: Any, s: BoundScope, box: Any, args: dict) -> str:
+    if ref := args.get("group_ref"):
+        raw, _ = await get_ref(db, s, box, ref, {"group"})
+        if not NUM.fullmatch(str(raw)) or (s.group and str(raw) != s.target):
+            raise ScopeError("wrong_group")
+        return str(raw)
+    if not s.group:
+        raise ScopeError("choose_witnessed_group")
+    return s.target
 
 
 async def parameters(
@@ -81,9 +101,12 @@ async def parameters(
     op_id: str,
 ) -> tuple[dict[str, Any], str, str | None]:
     from ling.capabilities import qq_contacts, qq_expressions
+    from ling.capabilities import qq_snowluma_files as files
     from ling.capabilities import qq_snowluma_groups as groups
     from ling.capabilities.qq_params import GROUP_ADMIN
 
+    if types.get("snowluma") and action in files.CONTRACTS:
+        return await files.parameters(db, c, s, action, args)
     if action == "set_friends_category":
         return await qq_contacts.move_friend(db, c, s, args), s.target, None
     if types.get("snowluma") and action in groups.MARK:
@@ -427,12 +450,9 @@ async def parameters(
         from ling.capabilities.qq_resources import stage_resource
 
         p["file"] = (await stage_resource(db, c, s, args["resource_ref"]))["path"]
-    # Filenames are labels, not paths. Never let a label escape a platform destination.
     for k in ("name", "file_name", "new_name", "folder_name"):
-        if k in p and (
-            not str(p[k]).strip() or re.search(r"[/\\:\x00-\x1f]", str(p[k])) or p[k] in {".", ".."}
-        ):
-            raise ScopeError("invalid_resource_label")
+        if k in p:
+            validate_resource_label(str(p[k]))
     return p, target, source
 
 

@@ -13,6 +13,7 @@ from copy import deepcopy
 from typing import Any, TypeGuard
 
 from ling.capabilities import qq_contacts, qq_expressions
+from ling.capabilities import qq_snowluma_files as files
 from ling.capabilities import qq_snowluma_groups as groups
 from ling.capabilities.qq_observation import MID, NUM, cdn_url
 from ling.capabilities.qq_params import native_schema, valid
@@ -80,6 +81,7 @@ _NODE = _segment("node", {"id": "string", "nickname?": '=""', "content?": "=[]"}
 # particular, SL defaults a missing group card/name to an empty string.
 _CONTRACTS: dict[str, tuple[dict[str, Any], str]] = {
     **groups.CONTRACTS,
+    **files.CONTRACTS,
     **qq_contacts.CONTRACTS,
     "fetch_sys_faces": ({}, "expression"),
     "search_sys_faces": ({"query": "string"}, "expression"),
@@ -167,11 +169,11 @@ _CONTRACTS: dict[str, tuple[dict[str, Any], str]] = {
     "_get_group_notice": (_GROUP, "notices"),
     "get_group_shut_list": (_GROUP, "muted"),
     "get_group_file_system_info": (_GROUP, "storage"),
-    "get_group_root_files": (_GROUP, "files"),
 }
 # Actions absent from the NapCat lock need their own product and evidence labels.
 EXCLUSIVE = {
     **groups.EXCLUSIVE,
+    **files.EXCLUSIVE,
     **qq_contacts.EXCLUSIVE,
     "fetch_sys_faces": ("R", "表情.按分组浏览系统表情", "使用 emoji_ref 发原生表情"),
     "search_sys_faces": (
@@ -263,9 +265,11 @@ def prepare(action: str, p: dict[str, Any]) -> dict[str, Any]:
             wire["message"] = [
                 {"type": "node", "data": {"id": node["data"]["id"]}} for node in p["message"]
             ]
-    if action in {"set_qq_avatar", "set_group_portrait", "add_custom_face"} and not cdn_url(
-        p["file"]
-    ):
+    if action in files.UPLOADS | {
+        "set_qq_avatar",
+        "set_group_portrait",
+        "add_custom_face",
+    } and not cdn_url(p["file"]):
         raise ScopeError("unsupported_resource_origin")
     if action == "set_qq_profile" and (not p or p.get("sex", 0) not in (0, 1, 2)):
         raise ScopeError("invalid_snowluma_profile")
@@ -310,6 +314,8 @@ def validate_result(action: str, p: dict[str, Any], data: Any) -> bool:
     if action not in _CONTRACTS:
         return False
     shape = _CONTRACTS[action][1]
+    if action in files.CONTRACTS:
+        return files.valid_result(shape, p, data)
     if action in qq_contacts.CONTRACTS and action in qq_contacts.READS:
         return qq_contacts.valid_result(shape, p, data)
     if action in groups.READS:
@@ -414,8 +420,6 @@ def validate_result(action: str, p: dict[str, Any], data: Any) -> bool:
         )
     if shape == "storage":
         return _numbers(data, "file_count", "limit_count", "used_space", "total_space")
-    if shape == "files":
-        return _rows(data.get("files")) and _rows(data.get("folders"))
     # get_*_info synthesizes empty group names / nicknames on a missing object.
     if shape == "group":
         return (

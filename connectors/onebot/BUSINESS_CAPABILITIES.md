@@ -21,7 +21,11 @@ python -m connectors.onebot.verify_qq_contracts 4.18.28 /path/to/copy/napcat.mjs
 
 4.18.41-local 在原生 API 中只报裸 `4.18.41`。确认是这个版本但没有对应包锁证明时，只走四版共同且签名相同的方法。完全无法识别包/版本时，不向模型挂出未核实的原生业务；目录仍能查条件，独立的已授权客户端通道不冒充原生支持。需要专属能力时，管理员可在原生端对**确切运行包**做上述核查，加 `--attest-root <共享登记目录> --key-file <专用发布密钥> --stable-instance <设置实例键> --runtime-instance <运行标识> --receiver <本账号> --endpoint <配置的API基址>`。签名、包哈希、绑定或有效期（一天）不符，不信任 fork 专有路由。绝不为了探测可用性调用一个写操作。
 
-SnowLuma 单独核对 `get_version_info` 的 `SnowLuma`、`2.4.2-node` 和 `v11` 三个字段。当前支持 140 个原生动作，其中 29 个涉及空间。对应的请求和回执规则见 `ling.capabilities.qq_snowluma` 和 `ling.capabilities.qq_qzone`。相同动作在两端的参数、消息号和回执可能不同。切换平台后，原平台的空间对象和翻页凭据不能沿用。
+SnowLuma 单独核对 `get_version_info` 的 `SnowLuma`、`2.4.2-node` 和 `v11` 三个字段。当前支持 151 个原生动作，其中 29 个涉及空间。对应的请求和回执规则见 `ling.capabilities.qq_snowluma` 和 `ling.capabilities.qq_qzone`。相同动作在两端的参数、消息号和回执可能不同。切换平台后，原平台的空间对象和翻页凭据不能沿用。
+
+## 群文件与私聊文件
+
+SnowLuma 可按页浏览群根目录和子目录，创建、改名或删除文件夹，上传、改名、移动、转存和删除文件。修改时重新核对原目录中的对象。移动或上传时省略目标文件夹表示根目录。群文件链接只接受指向所选文件的受支持 QQ 资源，返回本窗口内的短效引用。上传私聊文件会直接发给对方，须核对接收人和文件名。私聊文件接口直接返回的明文下载地址不作为可用资源。
 
 ## 资料与名片
 

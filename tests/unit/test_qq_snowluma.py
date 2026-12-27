@@ -258,6 +258,32 @@ EXAMPLES = {
         {"file_count": 0, "limit_count": 12, "used_space": 0, "total_space": 1234},
     ),
     "get_group_root_files": (GROUP, {"files": [], "folders": []}),
+    "get_group_files_by_folder": (GROUP | {"folder_id": "d"}, {"files": [], "folders": []}),
+    "get_group_file_url": (
+        GROUP | {"file_id": "/test", "busid": 102},
+        {"url": "https://gzc-dfsdown.mail.ftn.qq.com/ftn_handler/1234/?fname=/test"},
+    ),
+    "create_group_file_folder": (
+        GROUP | {"name": "共享", "parent_id": "/"},
+        {
+            "result": {"retCode": 0},
+            "groupItem": {"folderInfo": {"folderId": "a", "folderName": "共享"}},
+        },
+    ),
+    "delete_group_folder": (GROUP | {"folder_id": "a"}, None),
+    "rename_group_file_folder": (GROUP | {"folder_id": "a", "new_folder_name": "归档"}, None),
+    "delete_group_file": (GROUP | {"file_id": "f"}, None),
+    "trans_group_file": (GROUP | {"file_id": "f"}, {"ok": True}),
+    "move_group_file": (
+        GROUP | {"file_id": "f", "parent_directory": "/", "target_directory": "d"},
+        None,
+    ),
+    "rename_group_file": (
+        GROUP | {"file_id": "f", "current_parent_directory": "/", "new_name": "示例.txt"},
+        {"ok": True},
+    ),
+    "upload_group_file": (GROUP | IMAGE | {"folder_id": "/", "name": "群聊.png"}, {"file_id": "f"}),
+    "upload_private_file": (USER | IMAGE | {"name": "私聊.png"}, {"file_id": "f"}),
 }
 
 

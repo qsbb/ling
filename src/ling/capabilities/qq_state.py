@@ -242,6 +242,16 @@ async def describe_review_refs(
                         + "，发起人："
                         + str(value["applicant"])
                     )
+                elif row.kind == "sl_asset":
+                    result[label] = value["label"]
+                elif row.kind in {"sl_group_folder", "sl_group_file"}:
+                    from ling.capabilities.qq_observation import clean
+
+                    what = "文件夹" if row.kind == "sl_group_folder" else "文件"
+                    total = value.get("total_file_count")
+                    result[label] = f"群 {row.target} · {what} · {clean(value['name'])}" + (
+                        f"（含 {total} 个文件）" if total is not None else ""
+                    )
                 elif row.kind == "sl_category":
                     result[label] = "好友分组 · " + (value["label"] or str(value["id"]))
                 elif row.kind == "profile_liker":

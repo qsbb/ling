@@ -381,6 +381,7 @@ def window_scope_allowed(row: dict[str, Any], window: Any) -> bool:
                 "send_online_folder",
                 "get_friend_msg_history",
                 "get_private_file_url",
+                "upload_private_file",
                 "mark_private_msg_as_read",
                 "friend_poke",
             }
