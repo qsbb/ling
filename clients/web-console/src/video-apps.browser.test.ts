@@ -527,3 +527,84 @@ it('公开热门由她选择打开，邀请和翻页都不替她读作品', asyn
     expect(errors).toEqual([]);
   } finally { await page.close(); }
 }, 25_000);
+
+for (const width of [1440, 390, 320]) {
+  it(`公开发现跨页勾选，不重复取页，失败保留已选作品 · ${width}`, async () => {
+    const page = await browser.newPage({ viewport: { width, height: 850 }, reducedMotion: 'reduce' });
+    try {
+      const errors = await fixture(page);
+      await page.addInitScript(mode => localStorage.setItem('ling.theme', mode), width === 390 ? 'dark' : 'light');
+      page.setDefaultTimeout(4800);
+      const { history, invalid } = await catalog(page);
+      await page.goto(origin + '/dashboard?view=apps&app=bilibili&tab=discover');
+      const app = page.locator('.video-app');
+      await app.getByText('看热门').click();
+      await app.getByRole('checkbox', { name: '选择 水彩课 · 第 1 页' }).check();
+      await app.getByText('下一页').click();
+      await app.getByRole('checkbox', { name: '选择 水彩课 · 第 2 页' }).check();
+      await app.getByText('上一页').click();
+      expect(await app.getByRole('checkbox', { name: '选择 水彩课 · 第 1 页' }).isChecked()).toBe(true);
+      await app.getByText('下一页').click();
+      expect(history.map(row => row.payload.page)).toEqual([1, 2]);
+      await app.getByText('已选 2 / 8').click();
+      await layout(page);
+      await picture(page, 'video-selection-' + width);
+      await app.getByLabel('搜索 B 站').fill('限流');
+      await app.getByLabel('搜索 B 站').press('Enter');
+      await app.getByText('请至少 60 秒后再试').waitFor();
+      await app.getByText(/保留上次的结果/).waitFor();
+      await app.getByText('核对所选 · 2 条').click();
+      const dialog = app.getByRole('dialog');
+      expect(await dialog.getByLabel(/BV 号/).inputValue()).toBe(url + '\n' + url + 'x');
+      await dialog.getByText('核对作品').click();
+      await dialog.getByText('递给她 · 2 条').waitFor();
+      expect(history.at(-1)!.payload.links).toEqual([url, url + 'x']);
+      await dialog.getByText('关闭').click();
+      await app.getByRole('button', { name: '移出 水彩课 · 第 1 页' }).click();
+      await app.getByText('核对所选 · 1 条').waitFor();
+      await app.getByText('清空已选').click();
+      expect(await app.getByRole('checkbox', { name: /选择 水彩课/ }).isChecked()).toBe(false);
+      expect(history.some(row => row.path === '/items' || row.path === '/sessions')).toBe(false);
+      expect([...invalid, ...errors]).toEqual([]);
+    } finally { await page.close(); }
+  }, 25_000);
+}
+
+it('发现按核对上限多选，全重复的下一页停止，关闭读取权限后不保留选择', async () => {
+  const page = await browser.newPage({ viewport: { width: 1270, height: 900 }, reducedMotion: 'reduce' });
+  try {
+    const errors = await fixture(page);
+    const { home, history } = await catalog(page);
+    const hits = Array.from({length: 9}, (_, i) => ({ url: url + i, title: '水彩 ' + (i + 1), author: '', snippet: '' }));
+    const calls: number[] = [];
+    await page.route('**/v1/media/videos/bilibili/discover', route => {
+      const p = route.request().postDataJSON().page;
+      calls.push(p);
+      return route.fulfill({ json: {items: p === 1 ? hits : hits.slice().reverse(), next: p + 1} });
+    });
+    page.setDefaultTimeout(4800);
+    await page.goto(origin + '/dashboard?view=apps&app=bilibili&tab=discover');
+    const app = page.locator('.video-app');
+    await app.getByText('看热门').click();
+    const boxes = app.getByRole('checkbox');
+    for (let i = 0; i < 8; i++) await boxes.nth(i).check();
+    expect(await boxes.nth(8).isDisabled()).toBe(true);
+    await app.getByText('下一页').click();
+    await app.getByText('没有更多不同的作品了').waitFor();
+    expect(calls).toEqual([1,2]);
+    await boxes.first().uncheck();
+    await boxes.nth(8).check();
+    await app.getByText('核对所选 · 8 条').waitFor();
+    home.capabilities.read = false;
+    await app.getByLabel('刷新片库').click();
+    await app.getByText(/读取已关/).waitFor();
+    expect(await boxes.count()).toBe(0);
+    expect(await app.getByText(/核对所选/).count()).toBe(0);
+    home.capabilities.read = true;
+    await app.getByLabel('刷新片库').click();
+    await boxes.first().waitFor();
+    expect(await app.locator('input:checked').count()).toBe(0);
+    expect(history).toEqual([]);
+    expect(errors).toEqual([]);
+  } finally { await page.close(); }
+}, 25_000);

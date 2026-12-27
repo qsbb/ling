@@ -3,44 +3,72 @@ import { SearchIcon } from '../../components/Icons';
 import { failure, videoApi, type Discovery, type Hit, type Item, type Overview } from './api';
 import { ErrorNote, metadata, Original, Progress, usePages } from './shared';
 
+type ResultPage = { request: Discovery; items: Hit[]; next: number | null };
+
 export function SearchVideos({ enabled, read, add, related }: {
   enabled: boolean; read: boolean; add: (url: string) => void; related?: Discovery;
 }) {
   const [input, setInput] = useState('');
-  const [result, setResult] = useState<{ request: Discovery; items: Hit[]; next: number | null }>();
+  const [result, setResult] = useState<ResultPage>();
+  const [selected, setSelected] = useState<Hit[]>([]);
+  const pages = useRef(new Map<number, ResultPage>());
+  const heading = useRef<HTMLDivElement>(null);
+  const shouldScroll = useRef(false);
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
   const active = useRef<AbortController | null>(null);
   const previous = useRef<Discovery | undefined>(undefined);
-  async function discover(request: Discovery) {
+  async function discover(request: Discovery, paging = false) {
     if (!enabled) return;
     active.current?.abort();
     const controller = active.current = new AbortController();
-    setBusy(true);
     setError('');
+    const cached = paging && pages.current.get(request.page);
+    if (cached) {
+      shouldScroll.current = true;
+      setResult(cached);
+      setBusy(false);
+      return;
+    }
+    setBusy(true);
     try {
       const data = await videoApi.discover(request, controller.signal);
       if (controller.signal.aborted) return;
-      setResult(last => {
-        const repeated = last && last.request.source === request.source && last.request.query === request.query &&
-          request.page > last.request.page && data.items.every(h => last.items.some(p => p.url === h.url));
-        return repeated ? { ...last, next: null } : { request, ...data };
-      });
+      if (!paging) pages.current.clear();
+      const seen = new Set(Array.from(pages.current.values()).flatMap(page => page.items.map(hit => hit.url)));
+      const items = data.items.filter(hit => !seen.has(hit.url));
+      const page = paging && !items.length && result ? { ...result, next: null } :
+        { request, items, next: data.next };
+      pages.current.set(page.request.page, page);
+      shouldScroll.current = paging && page.request.page !== result?.request.page;
+      setResult(page);
     } catch (e) {
-      if (!controller.signal.aborted) { setError(failure(e)); setResult(undefined); }
+      if (!controller.signal.aborted) setError(failure(e));
     } finally {
       if (!controller.signal.aborted) setBusy(false);
     }
   }
+  useLayoutEffect(() => {
+    if (shouldScroll.current) heading.current?.scrollIntoView({ block: 'start' });
+    shouldScroll.current = false;
+  }, [result]);
   useEffect(() => () => active.current?.abort(), []);
   useEffect(() => {
-    if (!enabled) { active.current?.abort(); setResult(undefined); setBusy(false); }
+    if (!read || !enabled) setSelected([]);
+    if (!enabled) {
+      active.current?.abort();
+      pages.current.clear();
+      setResult(undefined);
+      setBusy(false);
+      setError('');
+    }
     if (enabled && related && previous.current !== related) {
       previous.current = related;
       setInput(related.query ?? '');
       void discover(related);
     }
-  }, [related, enabled]);
+  }, [related, enabled, read]);
+  const drop = (url: string) => setSelected(list => list.filter(hit => hit.url !== url));
   if (!enabled) return <div className="vid-empty">
     <h2>公开发现已关闭</h2>
     <p>可在<a href="/extensions?tab=capabilities">工具活动</a>中开启 B 站搜索。{read && '也可以直接粘贴作品链接。'}</p>
@@ -59,20 +87,44 @@ export function SearchVideos({ enabled, read, add, related }: {
     </form>
     {busy && <p role="status">正在读取公开列表…</p>}
     <ErrorNote error={error} />
+    {error && result && <p>暂时保留上次的结果和选择。</p>}
+    {read && selected.length > 0 && <div className="vid-selection">
+      <details>
+        <summary>已选 {selected.length} / 8</summary>
+        {selected.map(hit => <div className="vid-between" key={hit.url}>
+          <span>{hit.title || hit.url}</span>
+          <button className="button button--small button--ghost" aria-label={'移出 ' + (hit.title || hit.url)}
+            onClick={() => drop(hit.url)}>移出</button>
+        </div>)}
+      </details>
+      <div className="vid-actions">
+        <button className="button button--primary" onClick={() => add(selected.map(h => h.url).join('\n'))}>
+          核对所选 · {selected.length} 条
+        </button>
+        <button className="button button--ghost" onClick={() => setSelected([])}>清空已选</button>
+      </div>
+    </div>}
     {!result && !error && !busy && <div className="vid-empty">
       <h2>找一部值得一起聊的作品</h2>
       <p>按关键词找片，或者看看公开热门。搜索内容会发送给 B 站。</p>
     </div>}
     {result && <>
-      <div className="vid-between">
+      <div className="vid-between" ref={heading}>
         <strong>{result.request.source === 'search' ? '搜索 · ' + result.request.query :
           result.request.source === 'popular' ? '公开热门' : '相关作品'}</strong>
         <small>第 {result.request.page} 页</small>
       </div>
       {!result.items.length && <p>没有找到作品，可以换个关键词。</p>}
       <div className="vid-hits">
-        {result.items.map(hit => <article className="vid-hit" key={hit.url}>
-          <h3>{hit.title || '未提供标题'}</h3>
+        {result.items.map(hit => {
+          const checked = selected.some(h => h.url === hit.url);
+          return <article className="vid-hit" key={hit.url}>
+          <h3>{read ? <label className="vid-check">
+            <input type="checkbox" aria-label={'选择 ' + (hit.title || hit.url)} checked={checked}
+              disabled={!checked && selected.length >= 8}
+              onChange={event => event.target.checked ? setSelected(list => [...list, hit]) : drop(hit.url)} />
+            {hit.title || '未提供标题'}
+          </label> : hit.title || '未提供标题'}</h3>
           <small>{[hit.author, Number(hit.published_at) ? new Date(Number(hit.published_at) * 1000)
             .toLocaleDateString('zh-CN') : ''].filter(Boolean).join(' · ')}</small>
           {hit.snippet && <p className="vid-snippet">{hit.snippet}</p>}
@@ -80,14 +132,15 @@ export function SearchVideos({ enabled, read, add, related }: {
             {read && <button className="button button--small" onClick={() => add(hit.url)}>选分集与起点</button>}
             <Original url={hit.url} />
           </div>
-        </article>)}
+        </article>;
+        })}
       </div>
       <div className="vid-actions">
         {result.request.page > 1 && <button className="button" disabled={busy} onClick={() => {
-          void discover({ ...result.request, page: result.request.page - 1 });
+          void discover({ ...result.request, page: result.request.page - 1 }, true);
         }}>上一页</button>}
         {result.next && <button className="button" disabled={busy} onClick={() => {
-          void discover({ ...result.request, page: result.next! });
+          void discover({ ...result.request, page: result.next! }, true);
         }}>下一页</button>}
         {!result.next && result.items.length > 0 && <small>没有更多不同的作品了</small>}
       </div>
