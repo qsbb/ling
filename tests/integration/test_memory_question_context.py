@@ -186,3 +186,31 @@ async def test_kinship_aliases_resolve_in_queries_as_well_as_on_write(logged_in)
     for q in ("母亲的生日是哪一天？", "我母亲的生日是哪一天？"):
         prompt = await _ask(env, window, q)
         assert "立秋" in prompt and "元旦" not in prompt, q
+
+
+async def test_person_match_applies_to_episodes_and_preserves_linked_names(logged_in):
+    from ling.domains.memory.entities import EntityService
+    from ling.domains.memory.service import MemoryService
+
+    env = logged_in
+    window = await _window(env)
+    async with session_scope() as db:
+        memory = MemoryService(db)
+        for tag, phrase in (
+            ("mine", "用户：我养了一只秋田犬。"),
+            ("roommate", "用户：我的室友养了一只橘猫。"),
+            ("friend", "用户：同学简珊领养了一只流浪狗。"),
+        ):
+            episode = await memory.record_episode(
+                subject_id=env.subject_id, window_id=window, summary=phrase, source_event_ids=[tag],
+            )
+            if tag == "friend":
+                service = EntityService(db)
+                friend = await service.upsert(
+                    subject_id=env.subject_id, name="简珊", aliases=["小珊"], kind="person",
+                )
+                await service.link(memory_id=episode, entity_id=friend.id, record_type="experience")
+    response = await _ask(env, window, "还记得室友养了什么宠物吗？")
+    assert "橘猫" in response and "秋田犬" not in response and "流浪狗" not in response
+    response = await _ask(env, window, "还记得小珊养了什么宠物吗？")
+    assert "流浪狗" in response and "秋田犬" not in response and "橘猫" not in response

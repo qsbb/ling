@@ -942,6 +942,9 @@ async def recall(
         e.id for e in entities if e.kind == "person" and other
         and other in query_names(e)
     ]
+    # A shared nickname does not tell us which linked person was meant.
+    if len(person_ids) > 1:
+        person_ids = []
     associated = await _linked_ids(session, person_ids, "memory", rows)
     use_gists = service.policy.gist_mode == "active"
     records_on_request = service.policy.records_on_request
@@ -950,7 +953,8 @@ async def recall(
         if records_on_request and row.kind == "episode":
             continue
         # Overlap on a field like "birthday" alone cannot identify a person.
-        if other and row.kind == "assertion" and other not in row.text and row.id not in associated:
+        if (other and row.kind in {"assertion", "episode"}
+                and other not in row.text.casefold() and row.id not in associated):
             continue
         if row.visibility not in allowed or service._retention_expired(row, now):
             continue
@@ -978,11 +982,14 @@ async def recall(
             MemoryEpisode.occurred_at.desc(), MemoryEpisode.id.asc(),
         ).limit(_EPISODE_LIMIT)))
     diag.episode_fetched = len(episode_rows)
+    # A summary of the speaker's own message can also match the predicate alone.
+    associated_episodes = await _linked_ids(session, person_ids, "experience", episode_rows)
     episodes = [
         ep for ep in episode_rows if ep.visibility in allowed
         and not service._episode_retention_expired(ep, now)
         and (source_filter is None or source_filter(ep))
         and visible_to_audience(ep, audience)
+        and (not other or other in ep.summary.casefold() or ep.id in associated_episodes)
     ]
     diag.filtered_out = len(rows) - len(candidates) + len(episode_rows) - len(episodes)
 
@@ -1047,6 +1054,8 @@ async def recall(
             now=now, retention_days=service.policy.max_retention_days,
             half_life=service.policy.recency_half_life_days, diagnostics=diag,
         )
+        if other:
+            recalled = [h for h in recalled if other in h.text.casefold()]
         diag.recent_candidates = sum(h.kind == "recent" for h in recalled)
         eligible.extend(recalled)
     episode_order = {ep.id: i for i, ep in enumerate(episode_rows)}
